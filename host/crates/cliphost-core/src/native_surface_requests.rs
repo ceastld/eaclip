@@ -4108,6 +4108,7 @@ mod tests {
     fn native_menu_copy_node_works_without_target_and_does_not_replace_global_runners() {
         let f = fixture();
         let leaf = crate::bookmarks::BookmarkNode {
+            icon_profile: None,
             id: "bookmark".into(),
             title: "native bookmark".into(),
             url: "https://example.invalid/native-menu".into(),
@@ -4115,6 +4116,7 @@ mod tests {
         };
         let context = crate::menu_api::MenuBuildContext {
             bookmarks: Some(crate::bookmarks::BookmarkNode {
+                icon_profile: None,
                 id: "root".into(),
                 title: "root".into(),
                 url: String::new(),

@@ -5,7 +5,6 @@ use tokio::io::AsyncWriteExt;
 struct Peer {
     mode: AtomicUsize,
     calls: Mutex<Vec<String>>,
-    targets: Mutex<Vec<Value>>,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
     cancelled: tokio::sync::Notify,
@@ -16,7 +15,7 @@ async fn fixture() -> (tempfile::TempDir, HostState, Arc<Peer>, tokio::task::Joi
     let dir = tempfile::tempdir().unwrap();
     let host = HostState::open(AppPaths::from_data_root(dir.path().join("BetterClipTauri")), 28965).unwrap();
     host.favor_folder_create(&json!({"name":"Protected home"})).unwrap();
-    let peer = Arc::new(Peer { mode: AtomicUsize::new(0), calls: Mutex::new(Vec::new()), targets: Mutex::new(Vec::new()),
+    let peer = Arc::new(Peer { mode: AtomicUsize::new(0), calls: Mutex::new(Vec::new()),
         entered: tokio::sync::Notify::new(), release: tokio::sync::Notify::new(),
         cancelled: tokio::sync::Notify::new() });
     let (server, mut client) = tokio::io::duplex(65536);
@@ -34,26 +33,17 @@ async fn fixture() -> (tempfile::TempDir, HostState, Arc<Peer>, tokio::task::Joi
             if method == "quicker.ping" { reply.payload = Some(json!("pong")); }
             else {
                 control.calls.lock().push(method.into());
-                if method == "quicker.getBookmarksForTarget" { control.targets.lock().push(request.payload.clone().unwrap()); }
                 let mode = control.mode.load(Ordering::SeqCst);
                 if mode == 3 { control.entered.notify_one(); control.release.notified().await; }
                 // Withhold the response while still reading the caller's cancellation.
                 if mode == 4 { continue; }
-                if mode == 6 { reply = crate::pipe_rpc::PipeRpcMessage::error(request.id, "method_not_found", "Unknown method"); }
-                else if mode == 2 { reply = crate::pipe_rpc::PipeRpcMessage::error(request.id, "fixture", "browser failed"); }
+                if mode == 2 { reply = crate::pipe_rpc::PipeRpcMessage::error(request.id, "fixture", "browser failed"); }
                 else { reply.payload = Some(match method {
                     "quicker.evaluateExpression" => json!("true"),
                     "quicker.getCurrentBrowserTab" if mode == 1 => Value::Null,
                     "quicker.getCurrentBrowserTab" => json!({"Title":" 页面中文 ", "Url":" https://example.test/?x=1&y=中文 ", "Icon":" icon-data "}),
                     "quicker.getAllBrowserTabs" if mode == 1 => json!([]),
                     "quicker.getAllBrowserTabs" => json!((0..12).map(|i| json!({"Title":format!("Tab {i}"),"Url":format!("https://example.test/{i}"),"Icon":"tab-icon"})).chain([json!({"Url":" "})]).collect::<Vec<_>>()),
-                    "quicker.getBookmarkConnections" if mode == 5 => json!([{"Browser":"chrome","EnvName":"work","MainProcessId":11}]),
-                    "quicker.getBookmarkConnections" => json!([
-                        {"Browser":"chrome","EnvName":"work","MainProcessId":11},
-                        {"Browser":"msedge","EnvName":"personal","MainProcessId":22},
-                        {"Browser":"msedge","EnvName":"work","MainProcessId":33}]),
-                    "quicker.getBookmarksForTarget" if mode == 1 => json!(r#"[{"id":"0","children":[]}]"#),
-                    "quicker.getBookmarksForTarget" => json!(r#"[{"id":"0","children":[{"id":"7","title":"插件书签","url":"https://example.test/bookmark"}]}]"#),
                     _ => panic!("unexpected callback: {method}"),
                 }); }
             }
@@ -129,7 +119,7 @@ async fn collect_link_uses_current_browser_page_and_rejects_unavailable_results(
 }
 
 #[tokio::test]
-async fn browser_callbacks_populate_favorites_menus_and_bookmarks() {
+async fn browser_callbacks_populate_favorites_and_tabs() {
     let (_dir, host, peer, responding, serving) = fixture().await;
     let testing = host.clone();
     let control = peer.clone();
@@ -156,15 +146,11 @@ async fn browser_callbacks_populate_favorites_menus_and_bookmarks() {
         let links = saved.children.iter().map(|id| store.lock().get_favor(id).unwrap()).collect::<Vec<_>>();
         let saved_tab = links.iter().find(|item| item.body_text.as_deref()==Some("https://example.test/0")).unwrap();
         assert_eq!(saved_tab.icon, "tab-icon", "invoking a browser tab must persist its displayed favicon");
-        let bookmarks = testing.menu_create_session("bookmarks");
-        assert_eq!(bookmarks["root"]["items"][0]["title"], "插件书签");
-        assert_eq!(bookmarks["root"]["items"][0]["payload"]["id"], "7");
         control.mode.store(1, Ordering::SeqCst);
         assert!(testing.favor_add_link(&json!({"parentId":parent})).is_err());
         assert_eq!(store.lock().get_favor(parent).unwrap().children.len(), 2);
         let empty = testing.menu_nodes(&session, &node).unwrap();
         assert_eq!(empty["items"][0]["role"], "favor-add-open-tabs-empty");
-        assert!(testing.menu_create_session("bookmarks")["root"]["items"].as_array().unwrap().is_empty());
         control.mode.store(2, Ordering::SeqCst);
         let failed = testing.menu_nodes(&session, &node).unwrap();
         assert!(failed["items"][0]["description"].as_str().unwrap().contains("browser failed"));
@@ -239,50 +225,147 @@ async fn independent_menus_skip_bookmarks_and_favorite_expression_callbacks() {
             assert!(testing.menu_close_session(menu["sessionId"].as_str().unwrap()));
         }
     }).await.unwrap();
-    let unrelated_calls = peer.calls.lock().clone();
-    // A requested bookmark root must still query the connected plugin.
+    // Even a requested bookmark root must never query the connected plugin.
     let testing = host.clone();
     let bookmarks = tokio::task::spawn_blocking(move || testing.menu_create_session("bookmarks")).await.unwrap();
-    host.menu_close_session(bookmarks["sessionId"].as_str().unwrap());
+    let install = &bookmarks["root"]["items"][0];
+    assert_eq!(install["role"], "bookmark-install");
+    assert_eq!(install["isEnabled"], true);
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let recorded = opened.clone();
+    host.set_shell_open_runner(move |url| {
+        recorded.lock().push(url.to_owned());
+        Ok(())
+    });
+    let session_id = bookmarks["sessionId"].as_str().unwrap();
+    let node_id = install["id"].as_str().unwrap();
+    assert_eq!(host.menu_invoke(session_id, node_id, &json!({})).unwrap()["closeMenu"], true);
+    assert_eq!(*opened.lock(), [crate::bookmarks::INSTALL_GUIDE_URL]);
+    host.menu_close_session(session_id);
     let all_calls = peer.calls.lock().clone();
     responding.abort();
     let _ = responding.await;
     serving.await.unwrap().unwrap();
-    assert!(unrelated_calls.is_empty(), "unrelated menu callbacks: {unrelated_calls:?}");
-    assert_eq!(all_calls, ["quicker.getBookmarkConnections", "quicker.getBookmarksForTarget"]);
-    assert_eq!(bookmarks["root"]["items"][0]["title"], "插件书签");
+    assert!(all_calls.is_empty(), "unexpected Quicker callbacks: {all_calls:?}");
+    assert!(bookmarks["message"].as_str().unwrap().contains("OmniTrigger Browser"));
 }
 
+#[cfg(windows)]
 #[tokio::test]
-async fn bookmarks_target_selected_edge_environment_and_never_read_another_browser() {
-    let (_dir, host, peer, responding, serving) = fixture().await;
-    {
-        let mut inner = host.inner.lock();
-        inner.extras.menu_global.bookmark_browser = "msedge".into();
-        inner.extras.menu_global.bookmark_profile = "Default".into(); // File profile must not become extension environment.
-        inner.extras.menu_global.bookmark_environment = "work".into();
-    }
-    let testing = host.clone();
-    tokio::task::spawn_blocking(move || {
-        let sources = testing.bookmark_sources();
-        assert!(sources.extension);
-        assert_eq!(sources.sources[sources.current.unwrap()].profile, "work");
-        let menu = testing.menu_create_session("bookmarks");
-        assert_eq!(menu["root"]["items"][0]["title"], "插件书签");
+async fn standalone_bookmarks_share_connector_and_keep_selected_profile() {
+    use base64::Engine as _;
+    use omnitrigger_browser::{CHUNK_BYTES, broker, client::BrowserClient, framing, platform};
+
+    crate::clipboard::force_headless(true);
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = HostState::open(AppPaths::from_data_root(dir.path().join("BetterClipTauri")), 28965).unwrap();
+    let pipe = format!(r"\\.\pipe\cliphost-bookmarks-test-{}", uuid::Uuid::new_v4());
+    host.bookmark_test_pipe = Some(pipe.clone());
+    let endpoint = pipe.clone();
+    let broker_task = tokio::spawn(async move { broker::serve(&endpoint).await });
+    let mut extension = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(stream) = platform::connect(&pipe).await {
+                break stream;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }).await.unwrap();
-    assert_eq!(*peer.targets.lock(), [json!({"Browser":"msedge","EnvName":"work","MainProcessId":33})]);
-    peer.mode.store(5, Ordering::SeqCst);
-    let testing = host.clone();
-    let missing = tokio::task::spawn_blocking(move || testing.menu_create_session("bookmarks")).await.unwrap();
+    let extension_hello = |profile, session| json!({
+        "v":1, "type":"hello", "role":"extension", "browser_instance_id":profile,
+        "session_id":session, "name":"工作", "capabilities":{"methods":["bookmarks.getTree"]}
+    });
+    framing::write(&mut extension, &extension_hello("work", "work-session")).await.unwrap();
+    assert_eq!(framing::read(&mut extension).await.unwrap()["ok"], true);
+    let mut other = platform::connect(&pipe).await.unwrap();
+    framing::write(&mut other, &extension_hello("personal", "personal-session")).await.unwrap();
+    assert_eq!(framing::read(&mut other).await.unwrap()["ok"], true);
+
+    let serving_profile = tokio::spawn(async move {
+        let tree = json!([{"id":"0","children":[
+            {"id":"7","title":"工作书签","url":"https://example.test/bookmark"},
+            {"id":"8","title":"文".repeat(90_000),"url":"https://example.test/large"}
+        ]}]);
+        let bytes = serde_json::to_vec(&tree).unwrap();
+        for _ in 0..3 {
+            let call = framing::read(&mut extension).await.unwrap();
+            assert_eq!(call["method"], "bookmarks.getTree");
+            assert_eq!(call["args"], json!([]));
+            assert_eq!(call["browser_instance_id"], "work");
+            let id = &call["id"];
+            framing::write(&mut extension, &json!({"v":1,"type":"result.begin","id":id,"session_id":"work-session",
+                "total_bytes":bytes.len(),"chunk_count":bytes.len().div_ceil(CHUNK_BYTES)})).await.unwrap();
+            for (index, chunk) in bytes.chunks(CHUNK_BYTES).enumerate() {
+                let data = base64::engine::general_purpose::STANDARD.encode(chunk);
+                framing::write(&mut extension, &json!({"v":1,"type":"result.chunk","id":id,
+                    "session_id":"work-session","index":index,"data":data})).await.unwrap();
+                let ack = framing::read(&mut extension).await.unwrap();
+                assert_eq!(ack["type"], "result.ack");
+                assert_eq!(ack["index"], index);
+            }
+            framing::write(&mut extension, &json!({"v":1,"type":"result.end","id":id,"session_id":"work-session"})).await.unwrap();
+        }
+        let call = framing::read(&mut extension).await.unwrap();
+        assert_eq!(call["method"], "bookmarks.getFavicons");
+        assert_eq!(call["args"], json!([["7", "8"]]));
+        assert_eq!(call["browser_instance_id"], "work");
+        let icon = image::RgbaImage::from_pixel(32, 32, image::Rgba([25, 85, 155, 255]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        icon.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+        framing::write(&mut extension, &json!({"v":1,"type":"result","id":call["id"],"session_id":"work-session",
+            "ok":true, "has_value":true, "value":{"7":encoded,"8":"aW52YWxpZA=="}})).await.unwrap();
+        // Keep the connection alive until the broker has forwarded the last result.
+        extension
+    });
+
+    let checking = host.clone();
+    let custom = dir.path().join("Bookmarks");
+    std::fs::write(&custom, r#"{"roots":{"bookmark_bar":{"name":"书签栏","children":[{"name":"文件书签","url":"https://file.test"}]}}}"#).unwrap();
+    let custom_path = custom.to_string_lossy().into_owned();
+    tokio::task::spawn_blocking(move || {
+        assert!(checking.quicker_rpc.select().is_none());
+        let sources = checking.bookmark_sources();
+        assert_eq!(sources.profiles.len(), 2, "identical labels must remain distinct");
+        assert!(sources.current.is_none());
+        assert!(checking.menu_create_session("bookmarks")["message"].as_str().unwrap().contains("多个"));
+
+        checking.settings_form_update(&json!({"configId":"menu_global","values":{
+            "BookmarkBrowserInstanceId":"work", "ShowBookMarksMenu":true
+        }})).unwrap();
+        let sources = checking.bookmark_sources();
+        assert_eq!(sources.profiles[sources.current.unwrap()].browser_instance_id, "work");
+        let menu = checking.menu_create_session("bookmarks");
+        assert_eq!(menu["root"]["items"][0]["title"], "工作书签");
+        assert_eq!(menu["root"]["items"][0]["payload"]["id"], "7");
+        assert_eq!(menu["root"]["items"][1]["title"].as_str().unwrap().chars().count(), 90_000);
+        let favorites = checking.menu_create_session("favor");
+        let bookmarks = favorites["root"]["items"].as_array().unwrap().iter()
+            .find(|item| item["role"] == "bookmark").unwrap();
+        let children = checking.menu_nodes(favorites["sessionId"].as_str().unwrap(), bookmarks["id"].as_str().unwrap()).unwrap();
+        assert_eq!(children["items"][0]["title"], "工作书签");
+        assert_eq!(children["items"][0]["visual"]["bookmarkIcon"], json!({"profile":"work","id":"7"}));
+        assert_eq!(children["items"][0]["icon"], "fa:Light_Bookmark");
+
+        // A previously configured file never takes precedence over the extension.
+        checking.settings_form_update(&json!({"configId":"menu_global","values":{"BookmarkFilePath":custom_path}})).unwrap();
+        assert_eq!(checking.menu_create_session("bookmarks")["root"]["items"][0]["title"], "工作书签");
+        let icons = checking.bookmark_favicons("work", &["7".into(), "8".into()]);
+        assert_eq!(icons.len(), 1);
+        let image = image::load_from_memory(&icons["7"]).unwrap().into_rgba8();
+        assert_eq!(image[(0, 0)], image::Rgba([25, 85, 155, 255]));
+    }).await.unwrap();
+
+    drop(serving_profile.await.unwrap());
+    let mut client = BrowserClient::connect(&pipe, None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while client.profiles().await.unwrap().as_array().unwrap().len() != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    let missing = tokio::task::spawn_blocking(move || host.menu_create_session("bookmarks")).await.unwrap();
     assert!(missing["root"]["items"].as_array().unwrap().is_empty());
-    assert!(missing["message"].as_str().unwrap().contains("Microsoft Edge"));
-    assert_eq!(peer.targets.lock().len(), 1, "disconnected Edge must not target connected Chrome or read local files");
-    peer.mode.store(6, Ordering::SeqCst);
-    let testing = host.clone();
-    let unsupported = tokio::task::spawn_blocking(move || testing.menu_create_session("bookmarks")).await.unwrap();
-    assert!(unsupported["message"].as_str().unwrap().contains("更新插件"));
-    assert_eq!(peer.targets.lock().len(), 1, "an old plugin cannot silently use the untargeted callback");
-    responding.abort();
-    let _ = responding.await;
-    serving.await.unwrap().unwrap();
+    assert!(missing["message"].as_str().unwrap().contains("离线"));
+    drop(other);
+    broker_task.abort();
 }

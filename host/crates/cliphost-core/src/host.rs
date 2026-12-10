@@ -249,6 +249,8 @@ pub struct HostState {
     verb_rpc_listening: Arc<AtomicBool>,
     verb_rpc_stop: Arc<crate::pipe_rpc::StopSignal>,
     quicker_rpc: Arc<crate::quicker_rpc::Registry>,
+    #[cfg(all(test, windows))]
+    bookmark_test_pipe: Option<String>,
     lan: Arc<Mutex<LanRuntime>>,
     clipboard_sync: Arc<crate::clipboard_sync::SyncRuntime>,
     lan_running: Arc<AtomicBool>,
@@ -1441,6 +1443,8 @@ impl HostState {
             verb_rpc_listening: Arc::new(AtomicBool::new(false)),
             verb_rpc_stop: Arc::new(crate::pipe_rpc::StopSignal::default()),
             quicker_rpc,
+            #[cfg(all(test, windows))]
+            bookmark_test_pipe: None,
             lan: Arc::new(Mutex::new(lan)),
             clipboard_sync,
             lan_running: Arc::new(AtomicBool::new(false)),
@@ -2128,6 +2132,8 @@ impl HostState {
                     verb_rpc_listening: verb_rpc_listening.clone(),
                     verb_rpc_stop: verb_rpc_stop.clone(),
                     quicker_rpc: quicker_rpc.clone(),
+                    #[cfg(all(test, windows))]
+                    bookmark_test_pipe: None,
                     lan: lan.clone(),
                     clipboard_sync: clipboard_sync.clone(),
                     lan_running: lan_running.clone(),
@@ -9722,14 +9728,26 @@ impl HostState {
         }
     }
 
-    /// Local bookmark sources for the super menu's 书签 settings (2026-10-30).
+    fn bookmark_provider(&self) -> crate::omnitrigger_bookmarks::OmniTriggerBookmarks {
+        #[cfg(all(test, windows))]
+        if let Some(pipe) = &self.bookmark_test_pipe {
+            return crate::omnitrigger_bookmarks::OmniTriggerBookmarks::at_pipe(pipe.clone());
+        }
+        crate::omnitrigger_bookmarks::OmniTriggerBookmarks::discover()
+    }
+
+    /// Cached Chromium icons for the profile that supplied a visible bookmark row.
+    pub fn bookmark_favicons(&self, _profile: &str, _ids: &[String]) -> HashMap<String, Vec<u8>> {
+        #[cfg(windows)]
+        return self.bookmark_provider().favicons(_profile, _ids);
+        #[cfg(not(windows))]
+        HashMap::new()
+    }
+
+    /// Connected browser profiles for the super menu's bookmark settings.
     pub fn bookmark_sources(&self) -> crate::bookmarks::BookmarkSources {
         let cfg = self.inner.lock().extras.menu_global.clone();
-        if !cfg.bookmark_file_path.trim().is_empty() {
-            return crate::bookmarks::BookmarkSources { custom_file: true, ..Default::default() };
-        }
-        crate::bookmarks::extension_sources(&crate::quicker_bookmarks::QuickerBookmarks(self.quicker_rpc.select()),
-            &cfg.bookmark_browser, &cfg.bookmark_environment)
+        crate::bookmarks::extension_sources(&self.bookmark_provider(), &cfg.bookmark_browser_instance_id)
     }
 
     /// The file menu's hint line names where a plain folder click goes.
@@ -10016,13 +10034,10 @@ impl HostState {
                         && crate::quicker_action::menu_action_template(item.body_text.as_deref().unwrap_or(""), &item.execute_param)
                             == Some(crate::quicker_action::MenuActionTemplate::Bookmarks))));
             if needs_bookmarks {
-                let result = if !ctx.menu_cfg.bookmark_file_path.trim().is_empty() {
-                    crate::bookmarks::load_local_tree("", "", &ctx.menu_cfg.bookmark_file_path)
-                        .ok_or_else(|| "无法读取指定的 Bookmarks 文件，请检查路径和文件格式。".to_string())
-                } else {
-                    crate::bookmarks::load_extension_tree(&crate::quicker_bookmarks::QuickerBookmarks(self.quicker_rpc.select()),
-                        &ctx.menu_cfg.bookmark_browser, &ctx.menu_cfg.bookmark_environment)
-                };
+                let result = crate::bookmarks::load_extension_tree(
+                    &self.bookmark_provider(),
+                    &ctx.menu_cfg.bookmark_browser_instance_id,
+                );
                 match result { Ok(tree) => ctx.bookmarks = Some(tree), Err(error) => ctx.bookmark_error = Some(error) }
             }
         })
@@ -11163,6 +11178,10 @@ impl HostState {
                     // C# `LinkMenuItemWrapper.Execute` → `Browser.OpenUrl` (falls back to TryOpenFileOrUrl).
                     self.open_shell_target(url)?;
                 }
+                Ok(invoke_ok(true, "None", Value::Null))
+            }
+            Some("bookmark-install") => {
+                self.open_shell_target(crate::bookmarks::INSTALL_GUIDE_URL)?;
                 Ok(invoke_ok(true, "None", Value::Null))
             }
             Some("bookmark-folder") => {
@@ -21133,10 +21152,12 @@ mod tests {
         let host = HostState::open(AppPaths::from_data_root(dir.path().join("BetterClipTauri")), 28965).unwrap();
         let ctx = crate::menu_api::MenuBuildContext {
             bookmarks: Some(crate::bookmarks::BookmarkNode {
+                icon_profile: None,
                 id: "0".into(),
                 title: "浏览器书签".into(),
                 url: String::new(),
                 children: vec![crate::bookmarks::BookmarkNode {
+                    icon_profile: None,
                     id: "fixture-bookmark".into(),
                     title: "Test bookmark".into(),
                     url: "https://example.com".into(),

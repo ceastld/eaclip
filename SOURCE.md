@@ -4,7 +4,7 @@
 
 ## Windows x64
 
-需要 Rust 1.90.0、Visual Studio C++ Build Tools / Windows SDK 和 PowerShell 7。
+需要 Rust 1.91.0、Visual Studio C++ Build Tools / Windows SDK 和 PowerShell 7。
 
 ```powershell
 cd host

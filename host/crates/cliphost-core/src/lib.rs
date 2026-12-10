@@ -9,7 +9,7 @@ pub mod webdav_favorites;
 pub mod native_acceptance;
 
 pub mod bookmarks;
-mod quicker_bookmarks;
+mod omnitrigger_bookmarks;
 pub mod browser;
 pub mod cf_html;
 pub mod ceabox;

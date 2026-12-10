@@ -349,16 +349,9 @@ pub struct MenuGlobalSettings {
     pub show_window_menu_item: bool,
     pub expand_window_menu: bool,
     pub show_book_marks_menu: bool,
+    /// Stable ID advertised by the OmniTrigger Browser extension.
     #[serde(default)]
-    pub bookmark_browser: String,
-    /// Profile directory (`Default`, `Profile 1`) within `bookmark_browser`.
-    #[serde(default)]
-    pub bookmark_profile: String,
-    /// Extension environment name; independent of the local profile directory.
-    #[serde(default = "default_bookmark_environment")]
-    pub bookmark_environment: String,
-    #[serde(default)]
-    pub bookmark_file_path: String,
+    pub bookmark_browser_instance_id: String,
     pub grouping: bool,
     pub quick_load_submenu: bool,
     /// Small window thumbnail atop the window actions submenu (2026-10-23, off by default).
@@ -379,8 +372,6 @@ fn default_top_edge_dock_delay() -> i32 {
     120
 }
 
-fn default_bookmark_environment() -> String { "*".into() }
-
 impl Default for MenuGlobalSettings {
     fn default() -> Self {
         Self {
@@ -393,10 +384,7 @@ impl Default for MenuGlobalSettings {
             show_window_menu_item: true,
             expand_window_menu: true,
             show_book_marks_menu: false,
-            bookmark_browser: String::new(),
-            bookmark_profile: String::new(),
-            bookmark_environment: default_bookmark_environment(),
-            bookmark_file_path: String::new(),
+            bookmark_browser_instance_id: String::new(),
             grouping: false,
             quick_load_submenu: false,
             show_window_thumbnail: false,
@@ -794,9 +782,6 @@ pub fn menu_global_fields(cfg: &MenuGlobalSettings) -> Vec<Value> {
         f("ShowWindowMenuItem", tr("显示窗口菜单", "Window menu"), "", tr("显示条目", "Items"), "boolean", 7, json!(cfg.show_window_menu_item)),
         f("ExpandWindowMenu", tr("展开窗口菜单", "Expand windows"), "", tr("显示条目", "Items"), "boolean", 8, json!(cfg.expand_window_menu)),
         f("ShowBookMarksMenu", tr("显示浏览器书签", "Browser bookmarks"), "", tr("显示条目", "Items"), "boolean", 9, json!(cfg.show_book_marks_menu)),
-        enum_f("BookmarkBrowser", tr("书签浏览器", "Bookmark browser"), tr("通过 Quicker 已连接的浏览器扩展读取书签", "Read bookmarks through a browser extension connected to Quicker"), tr("浏览器书签", "Bookmarks"), 13, &cfg.bookmark_browser,
-            &[("", Text("自动（第一个发现的浏览器）", "Auto")), ("msedge", Text("Microsoft Edge", "Microsoft Edge")), ("chrome", Text("Google Chrome", "Google Chrome")), ("chromium", Text("Chromium", "Chromium")), ("vivaldi", Text("Vivaldi", "Vivaldi")), ("brave", Text("Brave", "Brave")), ("360chromex", Text("360 极速浏览器", "360 Chrome"))]),
-        f("BookmarkFilePath", tr("书签文件路径", "Bookmarks file"), tr("可选：指定文件将覆盖扩展来源；留空使用 Quicker 浏览器连接", "Optional file overrides the extension source; leave empty to use a Quicker browser connection"), tr("浏览器书签", "Bookmarks"), "text", 14, json!(cfg.bookmark_file_path)),
         f("Grouping", tr("按进程分组", "Group by process"), "", tr("窗口菜单分组", "Window groups"), "boolean", 10, json!(cfg.grouping)),
         f(
             "QuickLoadSubmenu",
@@ -966,16 +951,11 @@ pub fn apply_user(cfg: &mut UserSettings, values: &Value) {
 }
 
 pub fn apply_menu_global(cfg: &mut MenuGlobalSettings, values: &Value) {
-    if let Some(v) = take_str(values, "BookmarkBrowser") {
-        if v.len() <= 128 && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
-            // Another browser's profile name means nothing here.
-            if cfg.bookmark_browser != v { cfg.bookmark_profile.clear(); cfg.bookmark_environment = default_bookmark_environment(); }
-            cfg.bookmark_browser = v;
-        }
+    if let Some(id) = take_str(values, "BookmarkBrowserInstanceId")
+        .filter(|id| crate::bookmarks::valid_profile_id(id))
+    {
+        cfg.bookmark_browser_instance_id = id.into();
     }
-    take_str(values, "BookmarkProfile").inspect(|v| cfg.bookmark_profile = v.trim().into());
-    take_str(values, "BookmarkEnvironment").inspect(|v| cfg.bookmark_environment = v.into());
-    take_str(values, "BookmarkFilePath").inspect(|v| cfg.bookmark_file_path = v.trim().into());
 
     if let Some(v) = values
         .get("MenuFontSize")

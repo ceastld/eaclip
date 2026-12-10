@@ -4,6 +4,14 @@
 
 0.31.18、0.31.19、0.31.20、0.31.22、0.31.25、0.31.27 是未公开发布的候选版本，其内容分别由 0.31.21、0.31.23、0.31.26 和 0.31.28 承接，因此不单独列出。
 
+## 0.32.9（2026-12-09）
+
+[Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.9) · Windows x64
+
+- 文件菜单支持多选添加文件夹、直接插入分隔线和手动输入路径。
+- 超级菜单书签接入 OmniTrigger Browser，并优先显示浏览器缓存的网站图标。
+- 双列剪贴板的顶部搜索框居中，收藏标题只显示总条数。
+
 ## 0.32.8（2026-11-18）
 
 [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.8) · Windows x64

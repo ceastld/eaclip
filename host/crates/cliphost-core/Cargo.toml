@@ -47,3 +47,6 @@ ring = { version = "0.17.14", optional = true }
 windows = { workspace = true, features = ["Win32_UI_Controls_Dialogs"] }
 windows-core = { workspace = true }
 tempfile = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+omnitrigger-browser = { git = "https://github.com/ceastld/omnitrigger-browser", rev = "a5adc50022120cc4e6b0596bb56e14ed0ec2d02e" }

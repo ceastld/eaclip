@@ -145,6 +145,10 @@ fn slot<V: 'static>(key: ElementId, cx: &mut Context<V>) -> (Shared, ScrollHandl
     (slot.state, slot.handle)
 }
 
+pub(crate) fn scroll_handle<V: 'static>(key: impl Into<ElementId>, cx: &mut Context<V>) -> ScrollHandle {
+    slot(key.into(), cx).1
+}
+
 pub(crate) trait SmoothWheelExt: StatefulInteractiveElement + Sized {
     /// Animate whole wheel notches on this `overflow_y_scroll` element.
     /// Call on the element that tracks `handle`, before any other wheel

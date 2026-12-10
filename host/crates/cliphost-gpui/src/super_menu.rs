@@ -455,7 +455,7 @@ enum SettingControl {
 enum SettingLink {
     CustomDirs,
     TextActions,
-    BookmarkFile,
+    BookmarkInstall,
 }
 
 /// One in-menu setting; `config`/`key` are the existing settings form identities.
@@ -541,21 +541,8 @@ const BOOKMARK_SETTINGS: &[SettingSpec] = &[
         setting("menu_global", "ShowBookMarksMenu", ("在收藏中也显示书签", "Also show in Favorites"), SettingControl::Switch),
         ("收藏分类末尾附加当前来源的书签", "Appends the current source to Favorites"),
     ),
-    setting("menu_global", "BookmarkFilePath", ("指定 Bookmarks 文件", "Bookmarks file"), SettingControl::Link(SettingLink::BookmarkFile)),
+    setting("menu_global", "", ("扩展安装指南", "Extension setup guide"), SettingControl::Link(SettingLink::BookmarkInstall)),
 ];
-
-/// Letter tile colors for the browsers `bookmarks::local_sources` discovers.
-fn browser_mark(browser: &str) -> (&'static str, &'static str) {
-    match browser {
-        "msedge" => ("E", "#0c8ce9"),
-        "chrome" => ("C", "#e8453c"),
-        "chromium" => ("C", "#4c8bf5"),
-        "vivaldi" => ("V", "#ef3939"),
-        "brave" => ("B", "#fb542b"),
-        "360chromex" => ("3", "#2bb24c"),
-        _ => ("?", "#888888"),
-    }
-}
 
 const TEXT_SETTINGS: &[SettingSpec] = &[hinted(
     setting("textAction", "", ("管理文本操作", "Edit text actions"), SettingControl::Link(SettingLink::TextActions)),
@@ -749,7 +736,7 @@ fn icon_key(node: &Value) -> &'static str {
         "window" | "window-group" => "window",
         "setting" => "settings",
         "text" | "text-action" => "text",
-        "bookmark" | "bookmarks" | "favor-link" => "link",
+        "bookmark" | "bookmarks" | "bookmark-install" | "favor-link" => "link",
         "file" | "opened-folder" => "file",
         _ => "clipboard",
     }
@@ -762,6 +749,23 @@ fn node_icon_spec(node: &Value) -> Option<&str> {
         .then_some(spec)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct BookmarkIcon {
+    profile: String,
+    id: String,
+}
+
+impl BookmarkIcon {
+    fn of_node(node: &Value) -> Option<Self> {
+        let icon = &node["visual"]["bookmarkIcon"];
+        Some(Self {
+            profile: icon["profile"].as_str()?.to_owned(),
+            id: icon["id"].as_str()?.to_owned(),
+        })
+    }
+}
+
+const BOOKMARK_ICON_BATCH: usize = 24;
 const NODE_ICON_CACHE_LIMIT: usize = 512;
 const COLUMN_PADDING: f32 = 5.0;
 /// Window submenu header (icon, two-line title, app · exe) and its optional thumbnail.
@@ -1444,6 +1448,8 @@ pub struct SuperMenuWindow {
     /// Node icon specs resolved to images, keyed by (spec, dark). `None` is
     /// pending or failed; the row keeps its generic glyph either way.
     node_icons: HashMap<(String, bool), Option<Arc<Image>>>,
+    bookmark_icons: HashMap<BookmarkIcon, Option<Arc<Image>>>,
+    bookmark_icon_task: Option<Task<()>>,
     clips: Vec<Value>,
     clips_total: usize,
     clips_more: bool,
@@ -1547,6 +1553,8 @@ impl SuperMenuWindow {
             category_task: None,
             selected: 0,
             node_icons: HashMap::new(),
+            bookmark_icons: HashMap::new(),
+            bookmark_icon_task: None,
             window_thumbs: HashMap::new(),
             kill_confirm: None,
             settings_open: false,
@@ -1880,6 +1888,8 @@ impl SuperMenuWindow {
         }
         self.column_rects.borrow_mut().clear();
         self.category_wheel.retire();
+        self.bookmark_icons.clear();
+        self.bookmark_icon_task = None;
         self.session = None;
         self.serial = self.serial.wrapping_add(1);
         self.category_request = self.category_request.wrapping_add(1);
@@ -3342,10 +3352,65 @@ impl SuperMenuWindow {
         }
     }
 
+    fn request_bookmark_icons(&mut self, cx: &mut Context<Self>) {
+        if self.bookmark_icon_task.is_some() || self.session.is_none() {
+            return;
+        }
+        let mut visible = Vec::new();
+        for column in self.columns.iter().rev() {
+            let scroll = crate::smooth_wheel::scroll_handle(("super-column", column.entry), cx);
+            let first = scroll.top_item().saturating_sub(2);
+            let end = if scroll.bounds().size.height > px(0.0) {
+                scroll.bottom_item() + 3
+            } else {
+                BOOKMARK_ICON_BATCH
+            };
+            visible.extend(column.items.iter().skip(first).take(end.saturating_sub(first))
+                .filter_map(BookmarkIcon::of_node));
+        }
+        let mut wanted = Vec::new();
+        for icon in &visible {
+            if !self.bookmark_icons.contains_key(icon) && !wanted.contains(&icon)
+                && wanted.first().is_none_or(|first: &&BookmarkIcon| first.profile == icon.profile)
+            {
+                wanted.push(icon);
+                if wanted.len() == BOOKMARK_ICON_BATCH {
+                    break;
+                }
+            }
+        }
+        let Some(first) = wanted.first() else { return };
+        if self.bookmark_icons.len() + wanted.len() > NODE_ICON_CACHE_LIMIT {
+            self.bookmark_icons.retain(|key, _| visible.contains(key));
+        }
+        let profile = first.profile.clone();
+        let ids: Vec<_> = wanted.into_iter().map(|icon| icon.id.clone()).collect();
+        let host = self.host.clone();
+        self.bookmark_icon_task = Some(cx.spawn(async move |this, cx| {
+            let (profile, icons) = cx.background_executor().spawn(async move {
+                let mut images = host.bookmark_favicons(&profile, &ids);
+                let icons: Vec<_> = ids.into_iter().map(|id| {
+                    let image = images.remove(&id).and_then(crate::native_content::prepare_icon_bytes);
+                    (id, image)
+                }).collect();
+                (profile, icons)
+            }).await;
+            let _ = this.update(cx, |menu, cx| {
+                menu.bookmark_icon_task = None;
+                for (id, image) in icons {
+                    menu.bookmark_icons.insert(BookmarkIcon { profile: profile.clone(), id }, image);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     fn node_icon(&self, node: &Value, size: f32) -> Option<AnyElement> {
-        let image = node_icon_spec(node)
-            .and_then(|spec| self.node_icons.get(&(spec.to_string(), self.dark)))
-            .and_then(Option::as_ref);
+        let image = BookmarkIcon::of_node(node)
+            .and_then(|key| self.bookmark_icons.get(&key).and_then(Option::as_ref))
+            .or_else(|| node_icon_spec(node)
+                .and_then(|spec| self.node_icons.get(&(spec.to_string(), self.dark)))
+                .and_then(Option::as_ref));
         match image {
             Some(image) => Some(
                 img(image.clone())
@@ -4307,10 +4372,8 @@ impl SuperMenuWindow {
         cx.notify();
     }
 
-    /// One click switches which browser profile the 书签 category shows.
-    fn set_bookmark_source(&mut self, browser: String, profile: String, extension: bool, cx: &mut Context<Self>) {
-        let values = if extension { json!({ "BookmarkBrowser": browser, "BookmarkEnvironment": profile }) }
-            else { json!({ "BookmarkBrowser": browser, "BookmarkProfile": profile }) };
+    fn set_bookmark_source(&mut self, profile_id: String, cx: &mut Context<Self>) {
+        let values = json!({ "BookmarkBrowserInstanceId": profile_id });
         match self.host.settings_form_update(&json!({ "configId": "menu_global", "values": values })) {
             Ok(_) => {
                 self.load_setting_values();
@@ -4326,7 +4389,6 @@ impl SuperMenuWindow {
         cx.notify();
     }
 
-    /// 书签来源: one radio row per browser, and its profiles under the active one.
     fn request_bookmark_sources(&mut self, cx: &mut Context<Self>) {
         if !self.settings_open || self.category != Category::Bookmarks
             || self.bookmark_sources.borrow().is_some() || self.bookmark_sources_task.is_some() { return; }
@@ -4354,90 +4416,44 @@ impl SuperMenuWindow {
                 .child(tr("正在查找已连接的浏览器…", "Finding connected browsers…")).into_any_element());
             return rows;
         };
-        if sources.custom_file || sources.sources.is_empty() {
-            let note = if sources.custom_file {
-                tr("正在使用指定的 Bookmarks 文件；清空路径后可选择浏览器", "Using the configured Bookmarks file; clear it to pick a browser").to_string()
-            } else {
-                sources.error.clone().unwrap_or_else(|| tr("未发现已连接的浏览器，请打开浏览器并连接 Quicker 扩展", "No connected browsers; open a browser and connect its Quicker extension").to_string())
-            };
+        if let Some(error) = sources.error {
+            let note = error.message();
             rows.push(rsx! {
-                <div px={px(8.0)} py={px(6.0)} text_size={px(11.0)} line_height={px(16.0)} text_color={color(&t.text_secondary)}>{note}</div>
+                <div px={px(8.0)} py={px(6.0)} text_size={px(11.0)} line_height={px(16.0)}
+                    text_color={color(&t.text_secondary)}>{note}</div>
             }.into_any_element());
-        } else {
-            let current = sources.current.and_then(|index| sources.sources.get(index));
-            let mut browsers: Vec<&str> = Vec::new();
-            for source in &sources.sources {
-                if !browsers.contains(&source.browser.as_str()) {
-                    browsers.push(&source.browser);
-                }
+        }
+        for (index, profile) in sources.profiles.iter().enumerate() {
+            let active = sources.current == Some(index);
+            let target = profile.browser_instance_id.clone();
+            let name = if profile.name.trim().is_empty() {
+                tr("浏览器配置", "Browser profile")
+            } else {
+                &profile.name
+            };
+            let ambiguous_name = sources.profiles.iter().any(|other| {
+                other.browser_instance_id != target && other.name == profile.name
+            });
+            let detail = ambiguous_name.then(|| target.chars().take(8).collect::<String>());
+            let radio = if active {
+                div().flex_none().size(px(14.0)).rounded_full().border(px(4.0)).border_color(color(&t.accent)).bg(color(&t.background))
+            } else {
+                div().flex_none().size(px(14.0)).rounded_full().border(px(1.5)).border_color(color(&t.border))
+            };
+            let row = rsx! {
+                <div id={("super-bookmark-source", index)} flex items_center gap={px(10.0)} min_h={px(36.0)}
+                    px={px(8.0)} py={px(6.0)} rounded={px(7.0)} cursor_pointer />
             }
-            for (index, browser) in browsers.into_iter().enumerate() {
-                let profiles: Vec<_> = sources.sources.iter().filter(|s| s.browser == browser).collect();
-                let shown = current.filter(|c| c.browser == browser);
-                let active = shown.is_some();
-                let shown = shown.unwrap_or(profiles[0]);
-                let count = if active { shown.count } else { profiles.iter().map(|s| s.count).sum() };
-                let detail = if sources.extension {
-                    let environment = if shown.profile.is_empty() { tr("默认环境", "Default profile").to_string() } else { shown.profile.clone() };
-                    format!("Quicker · {} · {environment}", tr("已连接", "Connected"))
-                } else if profiles.len() > 1 {
-                    format!("{} {} · {count} {}", profiles.len(), tr("个配置", "profiles"), tr("个书签", "bookmarks"))
-                } else {
-                    format!("{} · {count} {}", shown.profile, tr("个书签", "bookmarks"))
-                };
-                let (mark, tint) = browser_mark(browser);
-                let target = (browser.to_string(), shown.profile.clone(), sources.extension);
-                let radio = if active {
-                    div().flex_none().size(px(14.0)).rounded_full().border(px(4.0)).border_color(color(&t.accent)).bg(color(&t.background))
-                } else {
-                    div().flex_none().size(px(14.0)).rounded_full().border(px(1.5)).border_color(color(&t.border))
-                };
-                let main = rsx! {
-                    <div id={("super-bookmark-source", index)} flex items_center gap={px(10.0)} min_h={px(42.0)} px={px(8.0)} py={px(6.0)}
-                        rounded={px(7.0)} cursor_pointer />
-                }
-                    .when(!active, |row| row.hover(move |style| style.bg(hover)))
-                    .child(rsx! {
-                        <div flex flex_none items_center justify_center size={px(22.0)} rounded={px(6.0)} text_size={px(11.5)}
-                            font_weight={gpui::FontWeight::BOLD} text_color={gpui::white()} bg={color(tint)}>{mark}</div>
-                    })
-                    .child(
-                        div().flex().flex_col().flex_1().min_w_0().gap(px(1.0)).text_size(px(12.0)).line_height(px(17.0))
-                            .child(shown.name.clone())
-                            .child(div().text_size(px(10.5)).line_height(px(14.0)).text_color(color(&t.text_muted)).child(detail)),
-                    )
-                    .child(radio)
-                    .on_click(cx.listener(move |menu, _, _, cx| {
-                        if !active {
-                            menu.set_bookmark_source(target.0.clone(), target.1.clone(), target.2, cx);
-                        }
-                    }));
-                let mut group = div().flex().flex_col().rounded(px(7.0)).when(active, |g| g.bg(color(&t.tab_active))).child(main);
-                if active && profiles.len() > 1 {
-                    let mut segmented = rsx! { <div flex p={px(2.0)} rounded={px(7.0)} bg={color(&t.secondary)} /> };
-                    for (profile_index, profile) in profiles.iter().enumerate() {
-                        let selected = profile.profile == shown.profile;
-                        let target = (browser.to_string(), profile.profile.clone(), sources.extension);
-                        let label = if profile.profile.is_empty() { tr("默认环境", "Default profile").to_string() } else { profile.profile.clone() };
-                        segmented = segmented.child(
-                            rsx! {
-                                <div id={("super-bookmark-profile", index * 64 + profile_index)} flex flex_1 min_w_0 items_center justify_center
-                                    h={px(24.0)} px={px(4.0)} rounded={px(5.0)} text_size={px(11.0)} overflow_hidden whitespace_nowrap
-                                    cursor_pointer>{label}</div>
-                            }
-                                .text_color(color(if selected { &t.text } else { &t.text_secondary }))
-                                .when(selected, |chip| chip.bg(color(&t.background)).font_weight(gpui::FontWeight::MEDIUM).shadow_sm())
-                                .on_click(cx.listener(move |menu, _, _, cx| {
-                                    if !selected {
-                                        menu.set_bookmark_source(target.0.clone(), target.1.clone(), target.2, cx);
-                                    }
-                                })),
-                        );
-                    }
-                    group = group.child(div().pl(px(40.0)).pr(px(8.0)).pb(px(8.0)).child(segmented));
-                }
-                rows.push(group.into_any_element());
-            }
+                .when(active, |row| row.bg(color(&t.tab_active)))
+                .when(!active, |row| row.hover(move |style| style.bg(hover)))
+                .child(
+                    div().flex().flex_col().flex_1().min_w_0().text_size(px(12.0))
+                        .child(name.to_owned())
+                        .children(detail.map(|id| div().text_size(px(10.5)).text_color(color(&t.text_muted)).child(id))),
+                )
+                .child(radio)
+                .on_click(cx.listener(move |menu, _, _, cx| menu.set_bookmark_source(target.clone(), cx)));
+            rows.push(row.into_any_element());
         }
         rows.push(rsx! { <div h={px(1.0)} mx={px(8.0)} my={px(4.0)} bg={color(&t.border)} /> }.into_any_element());
         rows
@@ -4454,9 +4470,8 @@ impl SuperMenuWindow {
                 self.host.open_settings_page("textAction");
                 self.dismiss(cx);
             }
-            // A typed path needs focus, which the NoActivate menu lacks.
-            SettingLink::BookmarkFile => {
-                self.host.open_settings_page("menu_global");
+            SettingLink::BookmarkInstall => {
+                cx.open_url(cliphost_core::bookmarks::INSTALL_GUIDE_URL);
                 self.dismiss(cx);
             }
         }
@@ -5044,11 +5059,7 @@ impl SuperMenuWindow {
                             .count();
                         format!("{count} {}", tr("个", "folders"))
                     }
-                    SettingLink::TextActions => String::new(),
-                    SettingLink::BookmarkFile => match value.as_str().map(str::trim).filter(|path| !path.is_empty()) {
-                        Some(path) => std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path).to_string(),
-                        None => tr("未设置", "Not set").to_string(),
-                    },
+                    SettingLink::TextActions | SettingLink::BookmarkInstall => String::new(),
                 };
                 row.cursor_pointer()
                     .hover(move |style| style.bg(hover))
@@ -5862,6 +5873,7 @@ impl Render for SuperMenuWindow {
         self.column_rects.borrow_mut().clear();
         self.bind_native_keyboard();
         self.request_node_icons(cx);
+        self.request_bookmark_icons(cx);
         self.request_window_thumbs(cx);
         window.set_window_title(tr("ClipHost GPUI · 超级菜单", "ClipHost GPUI · Super menu"));
         let width = f32::from(window.viewport_size().width);

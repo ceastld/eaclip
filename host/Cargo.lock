@@ -1032,7 +1032,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-app"
-version = "0.32.8"
+version = "0.32.9"
 dependencies = [
  "cliphost-core",
  "cliphost-http",
@@ -1055,7 +1055,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-bridge"
-version = "0.32.8"
+version = "0.32.9"
 dependencies = [
  "cliphost-core",
  "serde",
@@ -1066,7 +1066,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-cli"
-version = "0.32.8"
+version = "0.32.9"
 dependencies = [
  "blake3",
  "serde",
@@ -1077,7 +1077,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-core"
-version = "0.32.8"
+version = "0.32.9"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -1086,6 +1086,7 @@ dependencies = [
  "fancy-regex",
  "getrandom 0.2.17",
  "image",
+ "omnitrigger-browser",
  "open",
  "parking_lot",
  "rand 0.8.8",
@@ -1114,7 +1115,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-gpui"
-version = "0.32.8"
+version = "0.32.9"
 dependencies = [
  "anyhow",
  "axum",
@@ -1150,7 +1151,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-http"
-version = "0.32.8"
+version = "0.32.9"
 dependencies = [
  "axum",
  "chrono",
@@ -1174,7 +1175,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-updater"
-version = "0.32.8"
+version = "0.32.9"
 dependencies = [
  "reqwest",
  "rustls",
@@ -1191,7 +1192,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-webdav"
-version = "0.32.8"
+version = "0.32.9"
 dependencies = [
  "quick-xml 0.41.0",
  "reqwest",
@@ -4785,6 +4786,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2e5a6c098c7a3b6547378093f5cc30bc54fd361ce711e05293a5cc589562739b"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "omnitrigger-browser"
+version = "0.1.0"
+source = "git+https://github.com/ceastld/omnitrigger-browser?rev=a5adc50022120cc4e6b0596bb56e14ed0ec2d02e#a5adc50022120cc4e6b0596bb56e14ed0ec2d02e"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

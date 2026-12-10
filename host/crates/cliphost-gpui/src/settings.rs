@@ -176,8 +176,7 @@ fn main_page_search_schema(id: &str) -> Option<Value> {
 /// Stable field identities, independent of localized schema group labels.
 fn super_menu_field_section(key: &str) -> (usize, &'static str, &'static str) {
     match key {
-        // Bookmark source fields sit beside 显示浏览器书签 (2026-10-30).
-        "ShowSettingItem" | "ShowAdderMenuItem" | "ShowBookMarksMenu" | "BookmarkBrowser" | "BookmarkFilePath" =>
+        "ShowSettingItem" | "ShowAdderMenuItem" | "ShowBookMarksMenu" =>
             (1, "items", tr("显示条目", "Items")),
         "ShowWindowMenuItem" | "ExpandWindowMenu" | "Grouping" | "ShowWindowThumbnail" =>
             (2, "windows", tr("窗口菜单", "Window menu")),
@@ -736,6 +735,7 @@ pub struct SettingsForm {
     color_anchors: HashMap<String, Arc<Mutex<Option<Bounds<Pixels>>>>>,
     standalone_window: bool,
     lines: HashMap<String, Vec<Entity<SearchInput>>>,
+    line_picker_focus: FocusHandle,
     line_dragging: bool,
     line_drop_target: Option<(String, u64, bool)>,
     capture: Option<String>,
@@ -917,6 +917,31 @@ fn selected_picker_path(result: &Value) -> Option<&str> {
     result["path"]
         .as_str()
         .filter(|path| !path.trim().is_empty())
+}
+
+fn new_file_menu_folders<'a, 'b>(
+    result: &'a Value,
+    current: impl Iterator<Item = &'b str>,
+) -> Vec<&'a str> {
+    if result["cancelled"].as_bool() == Some(true) {
+        return Vec::new();
+    }
+    let path_key = |path: &str| {
+        path.trim()
+            .trim_matches('"')
+            .trim()
+            .trim_end_matches(['\\', '/'])
+            .replace('/', "\\")
+            .to_lowercase()
+    };
+    let mut seen: HashSet<_> = current.map(path_key).collect();
+    result["paths"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|path| !path.trim().is_empty() && seen.insert(path_key(path)))
+        .collect()
 }
 
 fn retire_system_route(route: &mut Option<String>) {
@@ -1420,6 +1445,7 @@ impl SettingsForm {
             color_anchors: HashMap::new(),
             standalone_window: false,
             lines: HashMap::new(),
+            line_picker_focus: cx.focus_handle(),
             line_dragging: false,
             line_drop_target: None,
             capture: None,
@@ -2634,6 +2660,7 @@ impl SettingsForm {
                 handles.push(slider.read(cx).focus_handle());
             }
             if let Some(rows) = self.lines.get(key) {
+                handles.push(self.line_picker_focus.clone());
                 handles.extend(rows.iter().map(|input| input.read(cx).focus_handle()));
             }
             if kind(field) == Kind::Tags {
@@ -3035,6 +3062,36 @@ impl SettingsForm {
         self.reorder_line(field, input, target, delta < 0, window, cx);
     }
 
+    fn append_picked_folders(
+        &mut self,
+        key: &str,
+        result: &Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if result["cancelled"].as_bool() == Some(true) {
+            return;
+        }
+        // A shortcut can change the saved list while the dialog is open.
+        // Reuse the clean-field refresh without discarding pending local edits.
+        self.authoritative_refresh_keys.insert(key.to_string());
+        self.refresh_authoritative_values(window, cx);
+        let current = self.lines.get(key).into_iter().flatten();
+        let folders = new_file_menu_folders(result, current.map(|row| row.read(cx).text()));
+        if folders.is_empty() && !self.failed_saves.contains(key) {
+            self.message = Some(FormMessage::Raw(
+                false,
+                tr("所选文件夹已在列表中。", "The selected folders are already in the list.").into(),
+            ));
+            return;
+        }
+        for path in folders {
+            let row = self.make_input(key, path.to_string(), window, cx);
+            self.lines.entry(key.to_string()).or_default().push(row);
+        }
+        self.commit_accepted_input(key, window, cx);
+    }
+
     // A current file/folder-picker reply commits through the existing write queue.
     // Picker lifecycle checks happen before it can reach this accepted path.
     fn commit_accepted_input(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -3394,15 +3451,20 @@ impl SettingsForm {
     }
 
     fn pick_path(&mut self, key: &str, picker: Kind, window: &mut Window, cx: &mut Context<Self>) {
-        if self.leave_locked || !self.field(key).is_some_and(|field| kind(field) == picker) {
+        if !self.folder_pickers.browse_enabled(key, self.leave_locked)
+            || !self.field(key).is_some_and(|field| kind(field) == picker)
+        {
             return;
         }
-        let Some(input) = self.inputs.get(key) else {
-            return;
+        let (initial, input_id, composing) = if picker == Kind::Lines {
+            (String::new(), None, self.composition_active(cx))
+        } else {
+            let Some(input) = self.inputs.get(key) else {
+                return;
+            };
+            let state = input.read(cx);
+            (state.text().to_string(), Some(input.entity_id()), state.is_composing())
         };
-        let initial = input.read(cx).text().to_string();
-        let input_id = input.entity_id();
-        let composing = input.read(cx).is_composing();
         #[cfg(windows)]
         let owner = match crate::platform::hwnd(window) {
             Ok(hwnd) => hwnd.0 as isize,
@@ -3458,43 +3520,50 @@ impl SettingsForm {
             let picked = crate::native_dialog::run(move || {
                 Ok(run_folder_picker(&provider_lease, || {
                     let params = json!({ "initialPath": initial });
-                    if picker == Kind::ImageFile {
-                        host.pick_image_file_native_window_guarded(
+                    match picker {
+                        Kind::Lines => host.pick_directories_native_window_guarded(
                             &params, &worker_request, || provider_lease.current(),
-                        )
-                    } else {
-                        host.pick_folder_native_window_guarded(
+                        ),
+                        Kind::ImageFile => host.pick_image_file_native_window_guarded(
                             &params, &worker_request, || provider_lease.current(),
-                        )
+                        ),
+                        _ => host.pick_folder_native_window_guarded(
+                            &params, &worker_request, || provider_lease.current(),
+                        ),
                     }
                 }))
             })
             .await
             .unwrap_or_else(|error| Some(Err(error)));
             let _ = this.update_in(cx, |this, window, cx| {
-                if !this.folder_pickers.owns(&key, &lease) {
+                let Some(current) = this.folder_pickers.finish(&key, &lease) else {
                     return;
-                }
-                let unchanged = this.inputs.get(&key).is_some_and(|input| {
-                    if input.entity_id() != input_id {
-                        return false;
-                    }
-                    let input = input.read(cx);
-                    !input.is_composing() && input.text() == initial_draft
-                });
-                if !lease.current()
+                };
+                this.pending_pickers = this.pending_pickers.saturating_sub(1);
+                let can_apply = match input_id {
+                    None => this.lines.contains_key(&key) && !this.composition_active(cx),
+                    Some(input_id) => this.inputs.get(&key).is_some_and(|input| {
+                        if input.entity_id() != input_id {
+                            return false;
+                        }
+                        let input = input.read(cx);
+                        !input.is_composing() && input.text() == initial_draft
+                    }),
+                };
+                if !current
                     || this.leave_locked
                     || this.generation != generation
                     || this.leave_epoch != leave_epoch
                     || !this.host.native_picker_window_is_current(&request)
-                    || !unchanged
+                    || !can_apply
                 {
-                    this.folder_pickers.finish(&key, &lease);
-                    this.pending_pickers = this.pending_pickers.saturating_sub(1);
                     cx.notify();
                     return;
                 }
                 match picked {
+                    Some(Ok(result)) if picker == Kind::Lines => {
+                        this.append_picked_folders(&key, &result, window, cx);
+                    }
                     Some(Ok(result)) => {
                         if let Some(path) = selected_picker_path(&result) {
                             if let Some(input) = this.inputs.get(&key) {
@@ -3510,10 +3579,6 @@ impl SettingsForm {
                     }
                     None => {}
                 }
-                // A selected setting is registered in the existing save queue
-                // before this picker ceases to keep the leave barrier pending.
-                this.folder_pickers.finish(&key, &lease);
-                this.pending_pickers = this.pending_pickers.saturating_sub(1);
                 cx.notify();
             });
         })
@@ -4292,10 +4357,91 @@ impl SettingsForm {
             Kind::Lines => {
                 let rows = self.lines.get(&key).cloned().unwrap_or_default();
                 let add_key = key.clone();
+                let separator_key = key.clone();
+                let pick_key = key.clone();
+                let picking = self.folder_pickers.is_pending(&key);
+                let actions_disabled = picking || self.leave_locked || self.composition_active(cx);
                 let can_drag = !self.leave_locked && !self.composition_active(cx);
                 rsx! {
                     <div flex flex_col gap={px(4.0)} w_full />
                 }
+                    .child(
+                        rsx! { <div flex flex_wrap gap={px(6.0)} /> }
+                            .child(
+                                self.small_button(
+                                    SharedString::from(format!("line-pick-{key}")),
+                                    if picking {
+                                        tr("选择中…", "Choosing…")
+                                    } else {
+                                        tr("选择文件夹…", "Choose folders…")
+                                    },
+                                    t,
+                                    cx,
+                                )
+                                .track_focus(&self.line_picker_focus)
+                                .focus(move |style| style.border_color(palette.focus_border))
+                                .when(actions_disabled, |button| button.opacity(0.55).cursor_default())
+                                .when(!actions_disabled, |button| {
+                                    let key = pick_key.clone();
+                                    button
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.pick_path(&pick_key, Kind::Lines, window, cx);
+                                        }))
+                                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                                            if this.line_picker_focus.is_focused(window)
+                                                && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                                            {
+                                                window.prevent_default();
+                                                cx.stop_propagation();
+                                                this.pick_path(&key, Kind::Lines, window, cx);
+                                            }
+                                        }))
+                                }),
+                            )
+                            .child(
+                                self.small_button(
+                                    SharedString::from(format!("line-separator-{key}")),
+                                    tr("插入分隔线", "Insert separator"),
+                                    t,
+                                    cx,
+                                )
+                                .when(actions_disabled, |button| button.opacity(0.55).cursor_default())
+                                .when(!actions_disabled, |button| {
+                                    button.on_click(cx.listener(move |this, _, window, cx| {
+                                        if this.leave_locked || this.folder_pickers.is_pending(&separator_key)
+                                            || this.composition_active(cx)
+                                        {
+                                            return;
+                                        }
+                                        let row = this.make_input(&separator_key, "---".into(), window, cx);
+                                        this.lines.entry(separator_key.clone()).or_default().push(row);
+                                        this.commit(&separator_key, window, cx);
+                                    }))
+                                }),
+                            )
+                            .child(
+                                self.small_button(
+                                    SharedString::from(format!("line-add-{key}")),
+                                    tr("手动输入路径", "Enter path manually"),
+                                    t,
+                                    cx,
+                                )
+                                .when(actions_disabled, |button| button.opacity(0.55).cursor_default())
+                                .when(!actions_disabled, |button| {
+                                    button.on_click(cx.listener(move |this, _, window, cx| {
+                                        if this.leave_locked || this.folder_pickers.is_pending(&add_key)
+                                            || this.composition_active(cx)
+                                        {
+                                            return;
+                                        }
+                                        let input = this.make_input(&add_key, String::new(), window, cx);
+                                        input.read(cx).focus_handle().focus(window);
+                                        this.lines.entry(add_key.clone()).or_default().push(input);
+                                        cx.notify();
+                                    }))
+                                }),
+                            ),
+                    )
                     .children(rows.iter().enumerate().map(|(index, input)| {
                         let key = key.clone();
                         let input_id = input.entity_id().as_u64();
@@ -4380,28 +4526,6 @@ impl SettingsForm {
                                 )),
                             )
                     }))
-                    .child(
-                        div().flex().child(
-                            self.small_button(
-                                SharedString::from(format!("line-add-{key}")),
-                                tr("添加一行", "Add a row"),
-                                t,
-                                cx,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    if this.leave_locked {
-                                        return;
-                                    }
-                                    let input =
-                                        this.make_input(&add_key, String::new(), window, cx);
-                                    input.read(cx).focus_handle().focus(window);
-                                    this.lines.entry(add_key.clone()).or_default().push(input);
-                                    cx.notify();
-                                },
-                            )),
-                        ),
-                    )
                     .into_any_element()
             }
             Kind::Tags => match &self.tag_editor {
@@ -7540,7 +7664,7 @@ mod tests {
         let fields = cliphost_core::extra_settings::menu_global_fields(&Default::default());
         let sections = fields.iter().map(|field| super_menu_field_section(field["key"].as_str().unwrap()).1).collect::<Vec<_>>();
         assert_eq!(sections.iter().filter(|id| **id == "general").count(), 7);
-        assert_eq!(sections.iter().filter(|id| **id == "items").count(), 5);
+        assert_eq!(sections.iter().filter(|id| **id == "items").count(), 3);
         assert_eq!(sections.iter().filter(|id| **id == "windows").count(), 4);
         assert_eq!(super_menu_field_section("FutureSetting").1, "general");
         assert_eq!(super_menu_field_section("TopEdgeDock").1, "general");
@@ -7567,6 +7691,20 @@ mod tests {
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].config_id, "menu_file");
         assert_eq!(schema["configLabel"], "文件菜单");
+    }
+
+    #[test]
+    fn file_menu_picker_appends_each_new_folder_once_in_selection_order() {
+        let selected = json!({"cancelled":false,"paths":[
+            r"C:\Saved", r"D:\资料", "d:/资料/", r"D:\Other"
+        ]});
+        let current = ["\"c:/saved/\"", "---", ""];
+        assert_eq!(
+            new_file_menu_folders(&selected, current.into_iter()),
+            [r"D:\资料", r"D:\Other"],
+        );
+        let cancelled = json!({"cancelled":true,"paths":[r"D:\Other"]});
+        assert!(new_file_menu_folders(&cancelled, current.into_iter()).is_empty());
     }
 
     #[test]

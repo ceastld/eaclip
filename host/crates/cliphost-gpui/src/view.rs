@@ -6193,6 +6193,12 @@ impl Render for ClipboardPreview {
         // Clipboard and favorites share the compact titlebar search.
         let titlebar_metrics =
             crate::titlebar_layout::history_titlebar_layout(viewport_width, &tokens);
+        let split = !self.favorites_active && self.phrase_enabled();
+        let search_offset = if split {
+            titlebar_metrics.centered_search_offset(viewport_width, &tokens)
+        } else {
+            0.0
+        };
         let wallpaper = self.window_background.snapshot();
         let wallpaper_layer = wallpaper.as_ref().map(|image| {
             crate::window_background::render_background_image(image, self.window_background.options())
@@ -6385,6 +6391,7 @@ impl Render for ClipboardPreview {
                 rsx! {
                     <div flex items_center gap={px(l.chip_gap)} flex_none min_w_0 overflow_hidden />
                 }
+                    .mr(px(search_offset))
                     .children(views.into_iter().map(|(key, zh, en)| {
                         // Icon navigation keeps more caption space for dragging.
                         let active = (key == "clipboard") != self.favorites_active;
@@ -6444,7 +6451,7 @@ impl Render for ClipboardPreview {
                     })),
             )
             .child(titlebar_search)
-            .child(div().flex_1().min_w(px(titlebar_metrics.drag_width)))
+            .child(div().flex_1().min_w(px(titlebar_metrics.drag_width - search_offset)))
             .child(
                 rsx! {
                     <div flex flex_none items_center gap={px(l.chrome_button_gap)} />
@@ -6693,7 +6700,6 @@ impl Render for ClipboardPreview {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| this.open_settings_route("/main/settings", cx))),
             );
-        let split = !self.favorites_active && self.phrase_enabled();
         if split || self.phrases.draft.is_some() || (self.list_settings.is_some() && self.phrase_enabled()) {
             self.sync_phrases(cx);
         }

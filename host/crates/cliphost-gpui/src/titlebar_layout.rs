@@ -8,6 +8,19 @@ pub struct TitlebarLayout {
     pub drag_width: f32,
 }
 
+fn navigation_width(tokens: &DesignTokens) -> f32 {
+    2.0 * tokens.titlebar_search.button_size + tokens.layout.chip_gap
+}
+
+impl TitlebarLayout {
+    /// Move spare caption space before the search, keeping the minimum drag area after it.
+    pub fn centered_search_offset(&self, width: f32, tokens: &DesignTokens) -> f32 {
+        let left = tokens.layout.title_bar_padding_x + navigation_width(tokens) + tokens.layout.title_bar_gap;
+        let spare = (self.drag_width - tokens.titlebar_search.min_drag_width).max(0.0);
+        ((width - self.search_width) / 2.0 - left).max(0.0).min(spare)
+    }
+}
+
 /// Reserve two navigation buttons, three window buttons and the gaps between
 /// navigation, search, drag area and window controls before sizing the search.
 /// Below the supported window width, search yields its minimum before controls
@@ -40,11 +53,10 @@ fn titlebar_layout_with_search(
     } else {
         0.0
     };
-    let navigation_width = 2.0 * titlebar.button_size + layout.chip_gap;
     let window_buttons_width = 3.0 * titlebar.button_size + 2.0 * layout.chrome_button_gap;
     let available = (width
         - 2.0 * layout.title_bar_padding_x
-        - navigation_width
+        - navigation_width(tokens)
         - window_buttons_width
         - 3.0 * layout.title_bar_gap)
         .max(0.0);
@@ -98,6 +110,23 @@ mod tests {
             assert_eq!(history.search_width + history.drag_width,
                 favorites.search_width + favorites.drag_width,
                 "history must preserve the same navigation/window-control reservation at {width} DIP");
+        }
+    }
+
+    #[test]
+    fn split_search_centers_on_the_divider_until_the_drag_area_reaches_its_minimum() {
+        let tokens = DesignTokens::from_json(TOKENS_JSON).unwrap();
+        for width in [300.0, 320.0, 360.0, 420.0, 480.0, 560.0, 761.0] {
+            let layout = history_titlebar_layout(width, &tokens);
+            let offset = layout.centered_search_offset(width, &tokens);
+            let center = 62.0 + offset + layout.search_width / 2.0;
+            let trailing = layout.drag_width - offset;
+            assert!(center <= width / 2.0 && trailing >= 48.0);
+            if width >= 420.0 {
+                assert_eq!(center, width / 2.0);
+            } else {
+                assert_eq!(trailing, 48.0);
+            }
         }
     }
 

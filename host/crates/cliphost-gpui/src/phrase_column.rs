@@ -844,6 +844,7 @@ impl ClipboardPreview {
                 .child(div().flex_1().min_h_0().relative().flex().flex_col().child(rows).child(scrollbar))
                 .children(self.phrase_drop_zone(t, cx)))
             .child(div().flex_none().h(px(l.footer_height)).flex().items_center().border_t_1().border_color(color(&t.border))
-                .text_size(px(tokens.typography.small_font_size)).text_color(ink).child(format!("{} {}", pane.rows.len(), tr("条收藏", "favorites")))).into_any_element()
+                .text_size(px(tokens.typography.small_font_size)).text_color(ink)
+                .child(cliphost_core::trf!("{} 条", "{} items", pane.rows.len()))).into_any_element()
     }
 }

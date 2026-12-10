@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-use crate::bookmarks::BookmarkNode;
+use crate::bookmarks::{BookmarkError, BookmarkNode};
 use crate::explorer::OpenedFolder;
 use crate::extra_settings::{FileMenuSettings, MenuGlobalSettings, UserIcon};
 use crate::favor_menu::{FavorMenuConfigItem, FavorMenuData, MenuTargetWindow};
@@ -218,7 +218,7 @@ pub struct MenuBuildContext {
     pub reopen_undo: Option<Value>,
     pub text_actions: Vec<Value>,
     pub bookmarks: Option<BookmarkNode>,
-    pub bookmark_error: Option<String>,
+    pub bookmark_error: Option<BookmarkError>,
     pub source_window_handle: i64,
     pub target_window_handle: i64,
     pub favor_menu: FavorMenuData,
@@ -275,11 +275,13 @@ impl MenuRegistry {
                     };
                     (items, extra, message)
                 }
-                None => (
-                    Vec::new(),
-                    HashMap::new(),
-                    ctx.bookmark_error.clone().unwrap_or_else(|| "无法获取浏览器书签，请检查 Quicker 扩展连接与书签权限。".into()),
-                ),
+                None => {
+                    let error = ctx.bookmark_error.unwrap_or(BookmarkError::Status(
+                        "无法获取浏览器书签，请检查 OmniTrigger Browser 扩展连接。",
+                    ));
+                    (bookmark_install_node(error).into_iter().collect(), HashMap::new(),
+                        error.message().into())
+                }
             },
             "reopen" => (
                 reopen_verb_root(&ctx.opened, &ctx.reopen_paths, &ctx.reopen_recorded_at, ctx.reopen_undo.as_ref()),
@@ -1186,7 +1188,7 @@ pub fn favor_root(ctx: &MenuBuildContext) -> (Vec<MenuItemNode>, HashMap<String,
     }
 
     if ctx.menu_cfg.show_book_marks_menu {
-        items.push(bookmark_session_root(ctx.bookmarks.as_ref()));
+        items.push(bookmark_session_root(ctx.bookmarks.as_ref(), ctx.bookmark_error));
     }
 
     if let Some(root) = root {
@@ -1547,6 +1549,9 @@ fn bookmark_node(node: &BookmarkNode) -> MenuItemNode {
         );
         item.has_context_menu = true;
         item.description = node.url.clone();
+        if let Some(profile) = &node.icon_profile {
+            item.visual = Some(json!({ "bookmarkIcon": { "profile": profile.as_ref(), "id": node.id } }));
+        }
         item
     }
 }
@@ -1697,17 +1702,28 @@ fn window_manage_folder_node() -> MenuItemNode {
 }
 
 fn bookmark_root_folder_node(ctx: &MenuBuildContext, item: &FavorRecord) -> MenuItemNode {
-    let mut node = bookmark_session_root(ctx.bookmarks.as_ref());
+    let mut node = bookmark_session_root(ctx.bookmarks.as_ref(), ctx.bookmark_error);
     if !item.name.trim().is_empty() {
         node.title = item.name.clone();
     }
     node
 }
 
-/// C# `ChromeBookMarkRootMenuItemWrapper`: HostRole is always `bookmark`, ICON_EARTH when icon empty.
-fn bookmark_session_root(tree: Option<&BookmarkNode>) -> MenuItemNode {
-    const ICON_EARTH: &str =
-        "https://files.getquicker.net/_icons/99A6D79D46C1F1E67869507DFA7D7032F6EA63E4.svg";
+fn bookmark_install_node(error: BookmarkError) -> Option<MenuItemNode> {
+    let BookmarkError::Setup(message) = error else { return None; };
+    let mut node = command_icon(
+        crate::i18n::tr("安装 OmniTrigger Browser 扩展", "Install OmniTrigger Browser extension"),
+        "bookmark-install",
+        json!({}),
+        "fa:Light_Globe",
+    );
+    node.description = message.into();
+    Some(node)
+}
+
+/// The Favorites shortcut uses a local globe icon for the bookmark root.
+fn bookmark_session_root(tree: Option<&BookmarkNode>, error: Option<BookmarkError>) -> MenuItemNode {
+    const ICON_EARTH: &str = "fa:Light_Globe";
     if let Some(tree) = tree {
         let mut node = bookmark_node(tree);
         node.role = Some("bookmark".into());
@@ -1716,7 +1732,8 @@ fn bookmark_session_root(tree: Option<&BookmarkNode>) -> MenuItemNode {
         }
         node
     } else {
-        command_icon("浏览器书签", "bookmark", json!({}), ICON_EARTH)
+        error.and_then(bookmark_install_node)
+            .unwrap_or_else(|| command_icon("浏览器书签", "bookmark", json!({}), ICON_EARTH))
     }
 }
 
@@ -2506,7 +2523,7 @@ pub fn open_or_show_window(hwnd: i64, exe_path: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bookmarks::parse_bookmarks_file;
+    use crate::bookmarks::parse_extension_tree;
     use tempfile::tempdir;
 
     fn lazy_bits(
@@ -2607,18 +2624,14 @@ mod tests {
 
     #[test]
     fn bookmarks_session_keeps_browsing_and_disables_unavailable_delete() {
-        let tree = parse_bookmarks_file(
-            r#"{
-              "roots": {
-                "bookmark_bar": {
-                  "name": "书签栏",
-                  "guid": "bar",
-                  "children": [{ "name": "Quicker", "url": "https://getquicker.net", "guid": "1" }]
-                }
-              }
-            }"#,
-        )
-        .unwrap();
+        let tree = parse_extension_tree(&json!([{
+            "id": "0",
+            "children": [{
+                "id": "bar",
+                "title": "书签栏",
+                "children": [{ "id": "1", "title": "Quicker", "url": "https://getquicker.net" }]
+            }]
+        }]), None).unwrap();
         let ctx = MenuBuildContext {
             bookmarks: Some(tree),
             ..MenuBuildContext::default()
@@ -2656,6 +2669,7 @@ mod tests {
     fn bookmarks_session_empty_tree_uses_csharp_empty_message() {
         let ctx = MenuBuildContext {
             bookmarks: Some(crate::bookmarks::BookmarkNode {
+                icon_profile: None,
                 id: "0".into(),
                 title: "浏览器书签".into(),
                 url: String::new(),
@@ -3651,18 +3665,14 @@ mod tests {
         assert!(folder_ctx.is_empty());
         let (nested_folder, _) = context_for(Some("bookmark-folder"), &json!({ "id": "1" }), &[], 0, None);
         assert!(nested_folder.is_empty());
-        let tree = parse_bookmarks_file(
-            r#"{
-              "roots": {
-                "bookmark_bar": { "name": "书签栏", "guid": "bar", "children": [] }
-              }
-            }"#,
-        )
-        .unwrap();
-        let root = bookmark_session_root(Some(&tree));
+        let tree = parse_extension_tree(&json!([{
+            "id": "0",
+            "children": [{ "id": "bar", "title": "书签栏", "children": [] }]
+        }]), None).unwrap();
+        let root = bookmark_session_root(Some(&tree), None);
         assert_eq!(root.role.as_deref(), Some("bookmark"));
         assert!(!root.has_context_menu);
-        assert!(root.icon.contains("99A6D79D46C1F1E67869507DFA7D7032F6EA63E4"));
+        assert_eq!(root.icon, "fa:Light_Globe");
     }
 
     #[test]
@@ -3879,6 +3889,7 @@ mod tests {
         assert_eq!(adder.invoke_mode, "None");
 
         let bookmark_folder = bookmark_node(&BookmarkNode {
+            icon_profile: None,
             id: "1".into(),
             title: "folder".into(),
             url: String::new(),

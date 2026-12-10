@@ -777,7 +777,7 @@ fn effective_fa_fill(foreground: &str) -> colors::RgbaColor {
 
 /// An icon worker produces a bounded, self-contained resource. Remote SVG is
 /// validated/rasterized here so drawing never resolves external SVG hrefs.
-fn prepare_icon_bytes(bytes: Vec<u8>) -> Option<Arc<Image>> {
+pub(crate) fn prepare_icon_bytes(bytes: Vec<u8>) -> Option<Arc<Image>> {
     let bytes = if icon_svg::is_svg_bytes(&bytes) {
         icon_svg::rasterize_icon_svg(&bytes).ok()?
     } else {
