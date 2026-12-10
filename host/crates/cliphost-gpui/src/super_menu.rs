@@ -6440,17 +6440,21 @@ mod tests {
         let low = category_strip_rect((EDGE, 1060.0), (1920.0, 1080.0));
         let (_, y) = settings_panel_origin(low, (1920.0, 1080.0), SETTINGS_PANEL_WIDTH);
         assert!(y < low.y && 1080.0 - EDGE - y >= SETTINGS_PANEL_PREFERRED_HEIGHT);
-        // Every in-menu setting maps to an existing settings form field.
+        // Keyed controls map to form fields. Standalone links have no field key.
         let global: Vec<_> = cliphost_core::extra_settings::menu_global_fields(&Default::default())
             .iter().map(|field| field["key"].as_str().unwrap().to_string()).collect();
         let file: Vec<_> = cliphost_core::extra_settings::file_menu_fields(&Default::default())
             .iter().map(|field| field["key"].as_str().unwrap().to_string()).collect();
         for category in Category::ALL {
             for spec in category_settings(category).iter().chain(GENERAL_SETTINGS) {
+                if spec.key.is_empty() {
+                    assert!(matches!(spec.control, SettingControl::Link(_)));
+                    continue;
+                }
                 match spec.config {
                     "menu_global" => assert!(global.contains(&spec.key.to_string()), "{}", spec.key),
                     "menu_file" => assert!(file.contains(&spec.key.to_string()), "{}", spec.key),
-                    _ => assert!(matches!(spec.control, SettingControl::Link(_))),
+                    _ => panic!("Unknown settings form: {}", spec.config),
                 }
             }
         }

@@ -20949,8 +20949,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(invoked["closeMenu"], true);
-        let bookmarks = host.menu_create_session("bookmarks");
-        assert_eq!(bookmarks["root"]["status"], "Error");
+        let bookmark_context = host.menu_build_context_with("bookmarks", "", |ctx| {
+            ctx.bookmark_error = Some(crate::bookmarks::BookmarkError::Setup("Extension unavailable"));
+        });
+        let bookmarks = host.menus.create_from_context("bookmarks", json!({}), &bookmark_context);
+        assert_eq!(bookmarks["root"]["status"], "Ready");
+        assert_eq!(bookmarks["root"]["items"][0]["role"], "bookmark-install");
         let window = host.menu_create_session("window");
         assert_eq!(window["action"], "window");
         assert_eq!(window["root"]["status"], "Ready");

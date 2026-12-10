@@ -736,6 +736,7 @@ pub struct SettingsForm {
     standalone_window: bool,
     lines: HashMap<String, Vec<Entity<SearchInput>>>,
     line_picker_focus: FocusHandle,
+    line_actions_focus: FocusHandle,
     line_dragging: bool,
     line_drop_target: Option<(String, u64, bool)>,
     capture: Option<String>,
@@ -762,8 +763,15 @@ pub struct SettingsForm {
 
 struct SettingsChoiceSession {
     key: String,
+    target: SettingsChoiceTarget,
     popup: Entity<SettingsChoicePopup>,
     _subscription: Subscription,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsChoiceTarget {
+    Field,
+    FileMenuActions(Option<u64>),
 }
 
 #[derive(Clone)]
@@ -1446,6 +1454,7 @@ impl SettingsForm {
             standalone_window: false,
             lines: HashMap::new(),
             line_picker_focus: cx.focus_handle(),
+            line_actions_focus: cx.focus_handle(),
             line_dragging: false,
             line_drop_target: None,
             capture: None,
@@ -2661,6 +2670,7 @@ impl SettingsForm {
             }
             if let Some(rows) = self.lines.get(key) {
                 handles.push(self.line_picker_focus.clone());
+                handles.push(self.line_actions_focus.clone());
                 handles.extend(rows.iter().map(|input| input.read(cx).focus_handle()));
             }
             if kind(field) == Kind::Tags {
@@ -2860,12 +2870,35 @@ impl SettingsForm {
         if options.is_empty() {
             return;
         }
+        self.show_choice_popup(
+            key,
+            SettingsChoiceTarget::Field,
+            field["value"].as_str().unwrap_or_default().to_string(),
+            options,
+            anchor,
+            self.choice_focus.get(key).cloned(),
+            window,
+            cx,
+        );
+    }
+
+    fn show_choice_popup(
+        &mut self,
+        key: &str,
+        target: SettingsChoiceTarget,
+        current: String,
+        options: Vec<SettingsChoiceOption>,
+        anchor: Bounds<Pixels>,
+        focus: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let theme = self.tokens.theme(self.dark).clone();
         let palette = self.palette(&theme);
         let popup = cx.new(|cx| {
             SettingsChoicePopup::new(
                 key.to_string(),
-                field["value"].as_str().unwrap_or_default().to_string(),
+                current,
                 options,
                 &theme,
                 palette,
@@ -2903,12 +2936,17 @@ impl SettingsForm {
                     SettingsChoiceEvent::Dismissed(SettingsChoiceDismissal::Outside)
                 );
                 if restore_focus {
-                    if let Some(focus) = this.choice_focus.get(&trigger_key) {
+                    if let Some(focus) = &focus {
                         window.focus(focus);
                     }
                 }
                 match event {
                     SettingsChoiceEvent::Chosen { key, value } => {
+                        if let SettingsChoiceTarget::FileMenuActions(line) = target {
+                            this.run_file_menu_action(key, line, value, window, cx);
+                            cx.notify();
+                            return;
+                        }
                         let accepted = this.field(key).is_some_and(|field| {
                             kind(field) == Kind::Choice
                                 && field["selectionItems"].as_array().is_some_and(|items| {
@@ -2933,6 +2971,7 @@ impl SettingsForm {
         self.color_popup = None;
         self.choice_popup = Some(SettingsChoiceSession {
             key: key.into(),
+            target,
             popup: popup.clone(),
             _subscription: subscription,
         });
@@ -3060,6 +3099,112 @@ impl SettingsForm {
         let to = from as isize + delta;
         let Some(target) = usize::try_from(to).ok().and_then(|to| rows.get(to)).map(|row| row.entity_id().as_u64()) else { return; };
         self.reorder_line(field, input, target, delta < 0, window, cx);
+    }
+
+    fn open_file_menu_actions(
+        &mut self,
+        key: &str,
+        line: Option<u64>,
+        anchor: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tab_locked(cx) || self.folder_pickers.is_pending(key) {
+            return;
+        }
+        let target = SettingsChoiceTarget::FileMenuActions(line);
+        let Some(rows) = self.lines.get(key) else {
+            return;
+        };
+        let option = |key: &str, name: &str| SettingsChoiceOption {
+            key: key.into(),
+            name: name.into(),
+            des: String::new(),
+        };
+        let (options, focus) = if let Some(id) = line {
+            let Some(index) = rows.iter().position(|row| row.entity_id().as_u64() == id) else {
+                return;
+            };
+            let mut actions = Vec::new();
+            if index > 0 {
+                actions.push(option("up", tr("上移", "Move up")));
+            }
+            if index + 1 < rows.len() {
+                actions.push(option("down", tr("下移", "Move down")));
+            }
+            actions.push(option("remove", tr("删除", "Remove")));
+            (actions, rows[index].read(cx).focus_handle())
+        } else {
+            (
+                vec![
+                    option("separator", tr("插入分隔线", "Insert separator")),
+                    option("manual", tr("手动输入路径", "Enter path manually")),
+                ],
+                self.line_actions_focus.clone(),
+            )
+        };
+        if self.choice_popup.as_ref().is_some_and(|session| session.key == key && session.target == target) {
+            self.choice_popup = None;
+            window.focus(&focus);
+            cx.notify();
+            return;
+        }
+        self.show_choice_popup(
+            key,
+            target,
+            String::new(),
+            options,
+            anchor,
+            Some(focus),
+            window,
+            cx,
+        );
+    }
+
+    fn run_file_menu_action(
+        &mut self,
+        key: &str,
+        line: Option<u64>,
+        action: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tab_locked(cx) || self.folder_pickers.is_pending(key) {
+            return;
+        }
+        match (line, action) {
+            (None, "separator" | "manual") => {
+                let manual = action == "manual";
+                let input = self.make_input(key, if manual { "" } else { "---" }.into(), window, cx);
+                self.lines.entry(key.to_string()).or_default().push(input.clone());
+                if manual {
+                    input.update(cx, |input, cx| {
+                        input.set_placeholder(tr("输入目录路径", "Enter a folder path"), cx);
+                    });
+                    input.read(cx).focus_handle().focus(window);
+                } else {
+                    self.commit(key, window, cx);
+                }
+            }
+            (Some(id), "up") => self.move_line(key, id, -1, window, cx),
+            (Some(id), "down") => self.move_line(key, id, 1, window, cx),
+            (Some(id), "remove") => {
+                let Some(rows) = self.lines.get_mut(key) else {
+                    return;
+                };
+                let Some(index) = rows.iter().position(|row| row.entity_id().as_u64() == id) else {
+                    return;
+                };
+                rows.remove(index);
+                if let Some(neighbor) = rows.get(index).or_else(|| rows.last()) {
+                    window.focus(&neighbor.read(cx).focus_handle());
+                } else {
+                    window.focus(&self.line_actions_focus);
+                }
+                self.commit(key, window, cx);
+            }
+            _ => {}
+        }
     }
 
     fn append_picked_folders(
@@ -3772,6 +3917,17 @@ impl SettingsForm {
         window: &Window,
         cx: &Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        self.input_frame(input, t, window, cx, false)
+    }
+
+    fn input_frame(
+        &self,
+        input: &Entity<SearchInput>,
+        t: &ThemeTokens,
+        window: &Window,
+        cx: &Context<Self>,
+        folder_row: bool,
+    ) -> gpui::Stateful<gpui::Div> {
         let focused = input.read(cx).focus_handle().is_focused(window);
         let palette = self.palette(t);
         let id = SharedString::from(format!("boxed-input-{}", input.entity_id().as_u64()));
@@ -3784,23 +3940,116 @@ impl SettingsForm {
         );
         let hover = self.hover_progress(&id, motion::FOCUS);
         // Focused is accent whether or not hovered (the accepted GPUI behavior).
-        let border = mix_hsla(
-            mix_hsla(
-                palette.control_border,
-                palette.control_hover_border,
-                hover,
-            ),
-            palette.focus_border,
-            focus,
-        );
+        let clear = gpui::transparent_black();
+        let (border, background) = if folder_row {
+            (
+                mix_hsla(clear, palette.focus_border, focus),
+                mix_hsla(clear, palette.control, focus),
+            )
+        } else {
+            (
+                mix_hsla(
+                    mix_hsla(palette.control_border, palette.control_hover_border, hover),
+                    palette.focus_border,
+                    focus,
+                ),
+                mix_hsla(palette.control, palette.control_hover, hover),
+            )
+        };
+        let separator = folder_row && !focused && cliphost_core::file_menu::is_separator_line(&input.read(cx).text());
         rsx! {
             <div id={id.clone()} flex flex_1 min_w_0 h={px(self.tokens.settings.control_height)}
                 rounded={px(8.0)} border_1 border_color={border}
-                bg={mix_hsla(palette.control, palette.control_hover, hover)} />
+                bg={background} />
         }
             .on_hover(Self::hover_listener(id, cx))
             .overflow_hidden()
-            .child(input.clone())
+            .when(separator, |frame| {
+                frame.relative().child(div().absolute().inset_0().flex().items_center().gap(px(8.0)).px(px(10.0))
+                    .text_size(px(12.0)).text_color(color(&t.text_muted))
+                    .child(tr("分隔线", "Separator"))
+                    .child(div().flex_1().h(px(1.0)).bg(palette.row_border)))
+            })
+            .child(if separator {
+                div().size_full().opacity(0.0).child(input.clone()).into_any_element()
+            } else {
+                input.clone().into_any_element()
+            })
+    }
+
+    fn line_icon_button(
+        &self,
+        id: SharedString,
+        glyph: &'static str,
+        label: &'static str,
+        width: f32,
+        t: &ThemeTokens,
+    ) -> gpui::Stateful<gpui::Div> {
+        let palette = self.palette(t);
+        div().id(id).relative().flex().items_center().justify_center().flex_none()
+            .w(px(width)).h(px(self.tokens.settings.control_height)).rounded(px(6.0))
+            .border_1().border_color(gpui::transparent_black())
+            .text_color(color(&t.text_muted)).text_size(px(16.0)).cursor_pointer()
+            .hover(|style| style.bg(palette.control_hover).text_color(color(&t.text)))
+            .child(glyph).tooltip(settings_help(label.into(), t.clone()))
+    }
+
+    fn file_menu_action_button(
+        &self,
+        key: &str,
+        line: Option<u64>,
+        anchor: Arc<Mutex<Option<Bounds<Pixels>>>>,
+        disabled: bool,
+        t: &ThemeTokens,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let target = SettingsChoiceTarget::FileMenuActions(line);
+        let popup = self.choice_popup.as_ref()
+            .filter(|session| session.key == key && session.target == target)
+            .map(|session| session.popup.clone());
+        let (id, label) = if let Some(id) = line {
+            (format!("line-more-{key}-{id}"), tr("条目操作（Shift+F10）", "Entry actions (Shift+F10)"))
+        } else {
+            (format!("line-more-{key}"), tr("目录列表操作", "Folder list actions"))
+        };
+        let trigger_bounds = anchor.clone();
+        let click_key = key.to_string();
+        self.line_icon_button(id.into(), "⋯", label, 30.0, t)
+            .child(gpui::canvas(move |bounds, _, cx| {
+                *trigger_bounds.lock().unwrap() = Some(bounds);
+                if let Some(popup) = &popup {
+                    popup.update(cx, |popup, cx| popup.set_anchor(bounds, cx));
+                }
+            }, |_, _, _, _| {}).absolute().inset_0().size_full())
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .when(disabled, |button| button.opacity(0.55).cursor_default())
+            .when(!disabled, |button| {
+                let key = key.to_string();
+                let click_bounds = anchor.clone();
+                button.on_click(cx.listener(move |this, _, window, cx| {
+                    let bounds = *click_bounds.lock().unwrap();
+                    if let Some(bounds) = bounds {
+                        this.open_file_menu_actions(&click_key, line, bounds, window, cx);
+                    }
+                }))
+                .when(line.is_none(), |button| {
+                    let focus_border = self.palette(t).focus_border;
+                    button.track_focus(&self.line_actions_focus)
+                        .focus(move |style| style.border_color(focus_border))
+                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                            if this.line_actions_focus.is_focused(window)
+                                && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                            {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                let bounds = *anchor.lock().unwrap();
+                                if let Some(bounds) = bounds {
+                                    this.open_file_menu_actions(&key, None, bounds, window, cx);
+                                }
+                            }
+                        }))
+                })
+            })
     }
 
     fn control(
@@ -4356,8 +4605,6 @@ impl SettingsForm {
             }
             Kind::Lines => {
                 let rows = self.lines.get(&key).cloned().unwrap_or_default();
-                let add_key = key.clone();
-                let separator_key = key.clone();
                 let pick_key = key.clone();
                 let picking = self.folder_pickers.is_pending(&key);
                 let actions_disabled = picking || self.leave_locked || self.composition_active(cx);
@@ -4398,62 +4645,28 @@ impl SettingsForm {
                                         }))
                                 }),
                             )
-                            .child(
-                                self.small_button(
-                                    SharedString::from(format!("line-separator-{key}")),
-                                    tr("插入分隔线", "Insert separator"),
-                                    t,
-                                    cx,
-                                )
-                                .when(actions_disabled, |button| button.opacity(0.55).cursor_default())
-                                .when(!actions_disabled, |button| {
-                                    button.on_click(cx.listener(move |this, _, window, cx| {
-                                        if this.leave_locked || this.folder_pickers.is_pending(&separator_key)
-                                            || this.composition_active(cx)
-                                        {
-                                            return;
-                                        }
-                                        let row = this.make_input(&separator_key, "---".into(), window, cx);
-                                        this.lines.entry(separator_key.clone()).or_default().push(row);
-                                        this.commit(&separator_key, window, cx);
-                                    }))
-                                }),
-                            )
-                            .child(
-                                self.small_button(
-                                    SharedString::from(format!("line-add-{key}")),
-                                    tr("手动输入路径", "Enter path manually"),
-                                    t,
-                                    cx,
-                                )
-                                .when(actions_disabled, |button| button.opacity(0.55).cursor_default())
-                                .when(!actions_disabled, |button| {
-                                    button.on_click(cx.listener(move |this, _, window, cx| {
-                                        if this.leave_locked || this.folder_pickers.is_pending(&add_key)
-                                            || this.composition_active(cx)
-                                        {
-                                            return;
-                                        }
-                                        let input = this.make_input(&add_key, String::new(), window, cx);
-                                        input.read(cx).focus_handle().focus(window);
-                                        this.lines.entry(add_key.clone()).or_default().push(input);
-                                        cx.notify();
-                                    }))
-                                }),
-                            ),
+                            .child(self.file_menu_action_button(
+                                &key, None, Arc::default(), actions_disabled, t, cx,
+                            )),
                     )
+                    .when(rows.is_empty(), |list| list.child(div().py(px(4.0))
+                        .text_size(px(12.0)).text_color(color(&t.text_muted))
+                        .child(tr("暂无自定义目录", "No custom folders"))))
                     .children(rows.iter().enumerate().map(|(index, input)| {
                         let key = key.clone();
                         let input_id = input.entity_id().as_u64();
                         let drag_key = key.clone();
                         let drop_key = key.clone();
-                        let up_key = key.clone();
-                        let down_key = key.clone();
+                        let keyboard_key = key.clone();
+                        let bounds = Arc::new(Mutex::new(None));
+                        let keyboard_bounds = bounds.clone();
+                        let input_focus = input.read(cx).focus_handle();
+                        let text = input.read(cx).text();
                         let drag = SettingsLineDrag {
                             owner: cx.entity_id().as_u64(), config_id: self.config_id.clone(),
                             generation: self.generation, field: key.clone(), input: input_id,
-                            title: if input.read(cx).text().trim() == "---" { tr("分隔线", "Separator").into() }
-                                else { input.read(cx).text().chars().take(80).collect() },
+                            title: if cliphost_core::file_menu::is_separator_line(&text) { tr("分隔线", "Separator").into() }
+                                else { text.chars().take(80).collect() },
                             background: color(&t.surface), foreground: color(&t.text),
                         };
                         let drag_owner = cx.weak_entity();
@@ -4462,6 +4675,7 @@ impl SettingsForm {
                             <div id={SharedString::from(format!("line-row-{key}-{input_id}"))}
                                 flex items_center gap={px(4.0)} />
                         }
+                            .when(index > 0 && drop.is_none(), |row| row.border_t_1().border_color(palette.row_border))
                             .when(drop == Some(true), |row| row.border_t_2().border_color(color(&t.accent)))
                             .when(drop == Some(false), |row| row.border_b_2().border_color(color(&t.accent)))
                             .on_drag_move(cx.listener(move |this, event: &gpui::DragMoveEvent<SettingsLineDrag>, _, cx| {
@@ -4478,10 +4692,24 @@ impl SettingsForm {
                                 let Some((_, _, before)) = this.line_drop_target.take().filter(|(field, id, _)| field == &drop_key && *id == input_id) else { return; };
                                 this.reorder_line(&drop_key, drag.input, input_id, before, window, cx);
                             }))
+                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                                if input_focus.is_focused(window) && event.keystroke.key == "f10"
+                                    && event.keystroke.modifiers.shift
+                                    && event.keystroke.modifiers.number_of_modifiers() == 1
+                                {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                    let bounds = *keyboard_bounds.lock().unwrap();
+                                    if let Some(bounds) = bounds {
+                                        this.open_file_menu_actions(&keyboard_key, Some(input_id), bounds, window, cx);
+                                    }
+                                }
+                            }))
                             .child(
-                                self.small_button(SharedString::from(format!("line-grip-{key}-{input_id}")), "⠿", t, cx)
-                                    .cursor(gpui::CursorStyle::OpenHand)
-                                    .when(can_drag, |handle| handle.on_drag(drag, move |drag: &SettingsLineDrag, _, _, cx| {
+                                self.line_icon_button(format!("line-grip-{key}-{input_id}").into(),
+                                    "⠿", tr("拖动排序", "Drag to reorder"), 20.0, t)
+                                    .cursor_default()
+                                    .when(can_drag, |handle| handle.cursor(gpui::CursorStyle::OpenHand).on_drag(drag, move |drag: &SettingsLineDrag, _, _, cx| {
                                         let _ = drag_owner.update(cx, |this, cx| {
                                             if !this.leave_locked && !this.composition_active(cx) && drag.generation == this.generation {
                                                 this.line_dragging = true;
@@ -4492,39 +4720,10 @@ impl SettingsForm {
                                         cx.new(|_| drag.clone())
                                     })),
                             )
-                            .child(rsx! {
-                                <div flex_1 min_w_0>
-                                    {self.boxed_input(input, t, window, cx)}
-                                </div>
-                            })
-                            .child(self.small_button(SharedString::from(format!("line-up-{key}-{input_id}")), "↑", t, cx)
-                                .when(index == 0, |button| button.opacity(0.4))
-                                .on_click(cx.listener(move |this, _, window, cx| this.move_line(&up_key, input_id, -1, window, cx))))
-                            .child(self.small_button(SharedString::from(format!("line-down-{key}-{input_id}")), "↓", t, cx)
-                                .when(index + 1 == rows.len(), |button| button.opacity(0.4))
-                                .on_click(cx.listener(move |this, _, window, cx| this.move_line(&down_key, input_id, 1, window, cx))))
-                            .child(
-                                self.small_button(
-                                    SharedString::from(format!("line-remove-{key}-{input_id}")),
-                                    tr("删除", "Remove"),
-                                    t,
-                                    cx,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        if this.leave_locked {
-                                            return;
-                                        }
-                                        if let Some(rows) = this.lines.get_mut(&key) {
-                                            if let Some(index) = rows.iter().position(|row| row.entity_id().as_u64() == input_id) {
-                                                rows.remove(index);
-                                            }
-                                        }
-                                        this.commit(&key, window, cx);
-                                        cx.notify();
-                                    },
-                                )),
-                            )
+                            .child(self.input_frame(input, t, window, cx, true))
+                            .child(self.file_menu_action_button(
+                                &key, Some(input_id), bounds, actions_disabled, t, cx,
+                            ))
                     }))
                     .into_any_element()
             }
