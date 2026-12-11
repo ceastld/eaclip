@@ -82,11 +82,51 @@ use model::{ContentProjection, MixedPart, StepProjection, TextProjection};
 
 pub use crate::overlay::html_view::{load_html_preview, LoadedHtml};
 
+/// Shares the last content line's height and reserves space beside the body.
+pub(crate) struct RowInformationCaption {
+    label: String,
+    width: f32,
+}
+
+impl RowInformationCaption {
+    const GAP: f32 = 8.0;
+    const FONT_SIZE: f32 = 10.0;
+
+    pub(crate) fn new(
+        label: String,
+        body_width: f32,
+        tokens: &DesignTokens,
+        window: &Window,
+    ) -> Self {
+        let text_width = crate::view::label_width(
+            &label,
+            Self::FONT_SIZE,
+            &tokens.typography.font_family,
+            window,
+        );
+        let width = (text_width.ceil() + 1.0).min(body_width * 0.45);
+        Self { label, width }
+    }
+
+    pub(crate) fn content_width(&self, body_width: f32) -> f32 {
+        (body_width - self.width - Self::GAP).max(1.0)
+    }
+
+    pub(crate) fn attach(self, content: gpui::Div, theme: &crate::preview::ThemeTokens) -> gpui::Div {
+        rsx! {
+            <div min_w_0 flex items_end gap={px(Self::GAP)}>
+                {content.flex_1().overflow_hidden()}
+                {information_caption(self.label, theme).w(px(self.width)).flex_none().text_right()}
+            </div>
+        }
+    }
+}
+
 /// A caption participates in the row layout, including for local-image previews.
 pub(crate) fn information_caption(label: String, theme: &crate::preview::ThemeTokens) -> gpui::Div {
     rsx! {
         <div ml_auto min_w_0 max_w_full whitespace_nowrap text_ellipsis overflow_hidden
-            text_size={px(10.)} line_height={px(14.)} font_weight={FontWeight::NORMAL}
+            text_size={px(RowInformationCaption::FONT_SIZE)} line_height={px(14.)} font_weight={FontWeight::NORMAL}
             text_color={color(&theme.text_muted)}>{label}</div>
     }
 }

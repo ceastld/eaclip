@@ -105,7 +105,7 @@ pub(crate) struct ContextState {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct FavoriteDisplay {
-    /// 详细: a second content line (body under a title, file folder, size).
+    /// 详细: supplemental body text and an inline character or file count.
     pub(crate) detailed: bool,
     pub(crate) show_time: bool,
     pub(crate) show_count: bool,

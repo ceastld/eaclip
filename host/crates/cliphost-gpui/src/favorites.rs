@@ -43,7 +43,7 @@ use crate::favorites_view_state::{
 use crate::{
     appearance::{
         self, AppearanceSettings, AppearanceSlot, HoverAction, HoverCommand, HoverHandler,
-        RowLayout, RowMetadata,
+        RowLayout, RowMetadata, RowStatistic,
     },
     input::{InputColors, SearchEvent, SearchInput},
     menu::{ContextMenuPopup, MenuAction, MenuEntry, SelectHandler},
@@ -3339,7 +3339,7 @@ impl NativeFavoritesView {
         &self,
         item: &FavorItemDto,
         width: f32,
-        raster_scale: f32,
+        window: &Window,
         hover_binding: Option<hover_binding::HoverBinding>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -3354,7 +3354,7 @@ impl NativeFavoritesView {
                 &theme.text,
             )
         });
-        self.render_favorite_content(item, width, raster_scale, hover_binding, loaded, cx)
+        self.render_favorite_content(item, width, window, hover_binding, loaded, cx)
     }
 
     pub(crate) fn sidebar_content(
@@ -3366,14 +3366,14 @@ impl NativeFavoritesView {
         binding: Option<hover_binding::HoverBinding>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.render_favorite_content(item, width, window.scale_factor(), binding, loaded, cx)
+        self.render_favorite_content(item, width, window, binding, loaded, cx)
     }
 
     fn render_favorite_content(
         &self,
         item: &FavorItemDto,
         width: f32,
-        raster_scale: f32,
+        window: &Window,
         hover_binding: Option<hover_binding::HoverBinding>,
         loaded: Option<&ContentResources>,
         cx: &mut Context<Self>,
@@ -3385,9 +3385,8 @@ impl NativeFavoritesView {
             self.favorite_metrics()
         };
         let detailed = self.sidebar.is_some() || self.memory.display.detailed;
-        let file_projection = (!item.is_folder && category(item) == Category::File)
-            .then(|| favorite_file_projection(item));
-        let display = favorite_display_text(item);
+        let kind = category(item);
+        let file_projection = (kind == Category::File).then(|| favorite_file_projection(item));
         let empty = ContentResources::default();
         let resources = loaded.unwrap_or(&empty);
         let single_image_entry = file_projection.as_ref().and_then(|projection| {
@@ -3401,7 +3400,31 @@ impl NativeFavoritesView {
                             .is_some_and(|info| info.exists == Some(false))
                 })
         });
-        let is_image_file = single_image_entry.is_some();
+        let statistic = match kind {
+            Category::Text if detailed => Some(RowStatistic::Characters(
+                item.text_length
+                    .map(|length| i64::from(length.max(0)))
+                    .unwrap_or_else(|| favorite_display_text(item).chars().count() as i64),
+            )),
+            Category::File if detailed && single_image_entry.is_none() => {
+                let count = if item.file_count > 0 {
+                    i64::from(item.file_count)
+                } else {
+                    file_projection
+                        .as_ref()
+                        .map_or(1, |projection| projection.total_entries.max(1) as i64)
+                };
+                Some(RowStatistic::Files(count))
+            }
+            _ => None,
+        };
+        let caption = appearance::row_information_label(appearance::RowInformation {
+            statistic,
+            image: None,
+        })
+        .map(|label| native_content::RowInformationCaption::new(label, width, &self.tokens, window));
+        let width = caption.as_ref().map_or(width, |caption| caption.content_width(width));
+        let raster_scale = window.scale_factor();
         let text_metrics = ContentMetrics {
             width,
             font_size: self.tokens.typography.font_size,
@@ -3423,7 +3446,7 @@ impl NativeFavoritesView {
                 self.dark,
                 self.content_open_handler(item, cx),
             ));
-        } else if category(item) == Category::Image {
+        } else if kind == Category::Image {
             content = if let Some(bitmap) = resources
                 .images
                 .get(PRIMARY_IMAGE_RESOURCE)
@@ -3540,48 +3563,10 @@ impl NativeFavoritesView {
                 self.content_open_handler(item, cx),
             ));
         }
-        // Sizes are rarely read: only 详细 shows them; folder counts live in
-        // the row's trailing details instead.
-        let badge = if item.is_folder || !detailed {
-            None
-        } else if category(item) == Category::Text {
-            Some(format!(
-                "{} {}",
-                item.text_length
-                    .map(|length| length.max(0) as usize)
-                    .unwrap_or_else(|| display.chars().count()),
-                tr("字符", "chars")
-            ))
-        } else if category(item) == Category::File && !is_image_file {
-            Some(format!(
-                "{} {}",
-                if item.file_count > 0 {
-                    item.file_count as usize
-                } else {
-                    file_projection
-                        .as_ref()
-                        .map(|projection| projection.total_entries)
-                        .unwrap_or_default()
-                        .max(1)
-                },
-                tr("个文件", "files")
-            ))
-        } else {
-            None
-        };
-        content
-            .when_some(badge, |content, badge| {
-                content.child(
-                    rsx! {
-                        <div flex justify_end
-                            text_size={px(10.0)} line_height={px(14.0)}
-                            text_color={color(&theme.text_muted)}>
-                            {badge}
-                        </div>
-                    },
-                )
-            })
-            .into_any_element()
+        if let Some(caption) = caption {
+            content = caption.attach(content, theme);
+        }
+        content.into_any_element()
     }
 
     fn row(
@@ -3707,7 +3692,7 @@ impl NativeFavoritesView {
         let content = self.row_content(
             &item,
             content_width,
-            window.scale_factor(),
+            window,
             hover_binding.clone(),
             cx,
         );

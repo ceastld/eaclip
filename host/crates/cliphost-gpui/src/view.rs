@@ -5616,13 +5616,11 @@ impl ClipboardPreview {
             image_info.preview = native_content::history_file_image_preview(files, resources).is_some();
         }
         let info = appearance::project_row_information(&row.item, appearance.layout, image_info);
-        let caption = appearance::row_information_label(info);
         let body_width = (row_width - 2.0 * (metrics.padding_x + metrics.border_width) - reserve).max(1.0);
-        let caption_width = caption.as_ref().map(|label| {
-            (label_width(label, 10., &tokens.typography.font_family, window).ceil() + 1.)
-                .min(body_width * 0.45)
+        let caption = appearance::row_information_label(info).map(|label| {
+            native_content::RowInformationCaption::new(label, body_width, &tokens, window)
         });
-        let available_width = (body_width - caption_width.map_or(0., |w| w + 8.)).max(1.);
+        let available_width = caption.as_ref().map_or(body_width, |caption| caption.content_width(body_width));
         if primary_image {
             let load_status = projection.as_ref().map(|projection| self.content_cache.load_status(
                 self.page_generation, &id, projection, resource_mode, foreground,
@@ -5794,10 +5792,8 @@ impl ClipboardPreview {
                 ));
             }
         }
-        if let Some((label, width)) = caption.zip(caption_width) {
-            content = div().min_w_0().flex().items_end().gap_x(px(8.))
-                .child(content.overflow_hidden())
-                .child(native_content::information_caption(label, t).w(px(width)).flex_none().text_right());
+        if let Some(caption) = caption {
+            content = caption.attach(content, t);
         }
         let view = cx.weak_entity();
         let menu_view = view.clone();
