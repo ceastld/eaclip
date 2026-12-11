@@ -437,8 +437,16 @@ jobs:
           path: .tmp/dependencies
 
       - uses: actions/download-artifact@v4
+        if: inputs.upload_bitiful
         with:
           pattern: rust-windows-assets-*
+          path: .tmp/assets
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        if: inputs.upload_bitiful
+        with:
+          pattern: rust-windows-installer-*
           path: .tmp/assets
           merge-multiple: true
 
@@ -468,6 +476,18 @@ jobs:
           [IO.Path]::GetDirectoryName([string]$cliInfo.executable) >> $env:GITHUB_PATH
           $cliInfo | ConvertTo-Json | Set-Content -LiteralPath .tmp/distribution-logs/quicker-cli.json -Encoding utf8NoBOM
 
+      - name: Mirror or reuse the selected portable packages and installers on Bitiful
+        if: inputs.upload_bitiful
+        env:
+          BITIFUL_ACCESS_KEY: ${{ secrets.BITIFUL_ACCESS_KEY }}
+          BITIFUL_SECRET_KEY: ${{ secrets.BITIFUL_SECRET_KEY }}
+          BITIFUL_BUCKET_NAME: ${{ secrets.BITIFUL_BUCKET_NAME }}
+        run: |
+          ./host/scripts/Publish-GitHubAssetsToBitiful.ps1 -AssetDirectory .tmp/assets `
+            -Version $env:RELEASE_VERSION -Architectures ($env:RELEASE_ARCHITECTURES -split ' ') `
+            -IncludeInstallers -OutputDirectory .tmp/bitiful-assets 2>&1 |
+            Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE '.tmp/distribution-logs/bitiful-assets-upload.log')
+
       - name: Publish or reuse selected architecture-specific host dependencies
         env:
           BITIFUL_ACCESS_KEY: ${{ secrets.BITIFUL_ACCESS_KEY }}
@@ -481,18 +501,6 @@ jobs:
             ./host/scripts/Publish-Dependency.ps1 @options 2>&1 |
               Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE ".tmp/distribution-logs/dependency-upload-$arch.log")
           }
-
-      - name: Mirror or reuse selected portable architectures on Bitiful
-        if: inputs.upload_bitiful
-        env:
-          BITIFUL_ACCESS_KEY: ${{ secrets.BITIFUL_ACCESS_KEY }}
-          BITIFUL_SECRET_KEY: ${{ secrets.BITIFUL_SECRET_KEY }}
-          BITIFUL_BUCKET_NAME: ${{ secrets.BITIFUL_BUCKET_NAME }}
-        run: |
-          ./host/scripts/Publish-GitHubAssetsToBitiful.ps1 -AssetDirectory .tmp/assets `
-            -Version $env:RELEASE_VERSION -Architectures ($env:RELEASE_ARCHITECTURES -split ' ') `
-            -OutputDirectory .tmp/bitiful-assets 2>&1 |
-            Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE '.tmp/distribution-logs/portable-assets-upload.log')
 
       - name: Clear the runner's Quicker login
         if: always() && inputs.publish_quicker

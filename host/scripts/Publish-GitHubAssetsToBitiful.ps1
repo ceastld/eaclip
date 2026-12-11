@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string]$AssetDirectory,
     [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version,
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [ValidateSet('x64', 'arm64')][string[]]$Architectures = @('x64', 'arm64')
+    [ValidateSet('x64', 'arm64')][string[]]$Architectures = @('x64', 'arm64'),
+    [switch]$IncludeInstallers
 )
 
 # Mirror the exact GitHub attachments, including ARM64, under a separate prefix.
@@ -26,7 +27,6 @@ try {
     foreach ($arch in $Architectures) {
         $stem = "eaclip-$Version-windows-$arch"
         $names = @("$stem.zip", "$stem.build-info.json", "$stem.SHA256SUMS.txt")
-        foreach ($name in $names) { [void]$expected.Add($name) }
         $info = Get-Content -LiteralPath (Join-Path $AssetDirectory $names[1]) -Raw | ConvertFrom-Json -AsHashtable
         $target = if ($arch -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
         if ($info.product -cne 'ClipHost Rust' -or $info.version -cne "$Version.0" -or
@@ -43,7 +43,17 @@ try {
             $checksums[$Matches[2]] = $Matches[1]
         }
         if ($checksums.Count -ne 2) { throw 'Incomplete release attachment checksums.' }
+        if ($IncludeInstallers) {
+            $installer = "$stem-setup.exe"
+            $installerChecksum = "$stem-setup.sha256"
+            $line = Get-Content -LiteralPath (Join-Path $AssetDirectory $installerChecksum) -Raw
+            $pattern = '^([0-9a-f]{64})  ' + [regex]::Escape($installer) + '\r?\n?\z'
+            if ($line -cnotmatch $pattern) { throw "Invalid installer checksum: $installerChecksum" }
+            $checksums[$installer] = $Matches[1]
+            $names += @($installer, $installerChecksum)
+        }
         foreach ($name in $names) {
+            [void]$expected.Add($name)
             $path = Join-Path $AssetDirectory $name
             $item = Get-Item -LiteralPath $path
             if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {

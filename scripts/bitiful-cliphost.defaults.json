@@ -1,0 +1,5 @@
+{
+  "endpointUrl": "https://s3.bitiful.net",
+  "region": "us-east-1",
+  "bucketName": "quicker-pkgs"
+}
