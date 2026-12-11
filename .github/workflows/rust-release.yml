@@ -288,6 +288,24 @@ jobs:
             -OutputDirectory .tmp/ci/logs/runtime-smoke 2>&1 |
             Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE '.tmp/ci/logs/runtime-smoke.log')
 
+      - name: Build the Windows installer from the verified GPUI payload
+        run: |
+          ./host/scripts/Build-GitHubInstaller.ps1 `
+            -PackageDirectory .tmp/ci/logs/runtime-smoke/extracted/ClipHost-Rust `
+            -OutputDirectory .tmp/installers -Version $env:RELEASE_VERSION -Architecture $env:RELEASE_ARCH 2>&1 |
+            Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE '.tmp/ci/logs/installer.log')
+
+      - name: Upload installer and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-windows-installer-${{ matrix.arch }}
+          overwrite: true
+          path: .tmp/installers/*
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
       - name: Upload release assets
         uses: actions/upload-artifact@v4
         with:
@@ -359,19 +377,27 @@ jobs:
           pattern: rust-windows-dependency-*
           path: .tmp/ci/antivirus-inputs/dependency
 
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rust-windows-installer-*
+          path: .tmp/ci/antivirus-inputs/installers
+
       - name: Refresh Defender signatures on the isolated scan runner
         run: Update-MpSignature -ErrorAction Stop
 
-      - name: Scan the original portable and dependency archives without remediation
+      - name: Scan the frozen installers and ZIPs without remediation
         env:
           BUILD_MATRIX: ${{ needs.prepare.outputs.matrix }}
         run: |
           # Raw-file scans work for both PE architectures on this x64 runner.
           # Do not rebuild, repack, or execute the payload; Defender policy applies.
           $archives = @(Get-ChildItem -LiteralPath .tmp/ci/antivirus-inputs -Recurse -File -Filter '*.zip')
-          $expected = @((ConvertFrom-Json $env:BUILD_MATRIX).include).Count * 2
-          if ($archives.Count -ne $expected) { throw "Expected $expected frozen archives; found $($archives.Count)." }
-          ./host/scripts/Test-ReleaseAntivirus.ps1 -Path $archives.FullName `
+          $installers = @(Get-ChildItem -LiteralPath .tmp/ci/antivirus-inputs/installers -Recurse -File -Filter '*-setup.exe')
+          $architectureCount = @((ConvertFrom-Json $env:BUILD_MATRIX).include).Count
+          if ($archives.Count -ne ($architectureCount * 2) -or $installers.Count -ne $architectureCount) {
+            throw "Expected two ZIPs and one installer per architecture; found $($archives.Count) ZIPs and $($installers.Count) installers."
+          }
+          ./host/scripts/Test-ReleaseAntivirus.ps1 -Path ($archives.FullName + $installers.FullName) `
             -OutputDirectory .tmp/ci/antivirus
 
       - name: Preserve antivirus evidence even when scanning fails
@@ -523,12 +549,18 @@ jobs:
           path: .tmp/assets
           merge-multiple: true
 
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rust-windows-installer-*
+          path: .tmp/assets
+          merge-multiple: true
+
       - name: Verify selected architectures and asset checksums
         run: |
           read -r -a architectures <<< "$RELEASE_ARCHITECTURES"
           python3 host/scripts/rust_release_assets.py local \
             --version "$RELEASE_VERSION" --asset-directory .tmp/assets \
-            --architectures "${architectures[@]}" \
+            --architectures "${architectures[@]}" --require-installers \
             --output-directory .tmp/release-assets-local
 
       - name: Create eaclip release without replacing an existing release
@@ -560,7 +592,7 @@ jobs:
           read -r -a architectures <<< "$RELEASE_ARCHITECTURES"
           python3 host/scripts/rust_release_assets.py remote \
             --version "$RELEASE_VERSION" --asset-directory .tmp/assets \
-            --architectures "${architectures[@]}" \
+            --architectures "${architectures[@]}" --require-installers \
             --output-directory .tmp/release-assets-remote "${options[@]}"
 
       - name: Upload publication receipt

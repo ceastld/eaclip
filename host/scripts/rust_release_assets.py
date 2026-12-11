@@ -76,8 +76,20 @@ def _write_json(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def validate_local_assets(version, asset_directory, architectures=("x64", "arm64")):
-    """Return a manifest after checking the exact three frozen files per architecture."""
+def _read_checksums(directory, checksum_name, payload_names):
+    checksums = {}
+    for line in (directory / checksum_name).read_text(encoding="utf-8-sig").splitlines():
+        match = re.fullmatch(r"([0-9a-fA-F]{64})  (.+)", line)
+        if not match or match[2] not in payload_names or match[2] in checksums:
+            raise AssetValidationError(f"Invalid or duplicate checksum entry: {checksum_name}")
+        checksums[match[2]] = match[1].lower()
+    if checksums.keys() != payload_names:
+        raise AssetValidationError(f"Incomplete checksums: {checksum_name}")
+    return checksums
+
+
+def validate_local_assets(version, asset_directory, architectures=("x64", "arm64"), *, require_installers=False):
+    """Verify the selected architectures, including installer pairs when present or required."""
     version = _version(version)
     architectures = _architectures(architectures)
     original = Path(asset_directory)
@@ -85,10 +97,15 @@ def validate_local_assets(version, asset_directory, architectures=("x64", "arm64
         raise AssetValidationError("The asset directory cannot be a link or junction")
     directory = original.resolve()
     expected_names = set()
+    installer_names = set()
     for arch in architectures:
         stem = f"eaclip-{version}-windows-{arch}"
         expected_names.update((f"{stem}.zip", f"{stem}.build-info.json", f"{stem}.SHA256SUMS.txt"))
+        installer_names.update((f"{stem}-setup.exe", f"{stem}-setup.sha256"))
     actual_names = {path.name for path in directory.iterdir()}
+    include_installers = require_installers or bool(actual_names & installer_names)
+    if include_installers:
+        expected_names.update(installer_names)
     if actual_names != expected_names:
         raise AssetValidationError("Expected exactly the selected architecture-specific release assets; "
                                    f"missing={sorted(expected_names - actual_names)}, "
@@ -111,15 +128,14 @@ def validate_local_assets(version, asset_directory, architectures=("x64", "arm64
                 raise AssetValidationError(f"{info_name}: {key} does not match {value!r}")
         if info.get("embeddedFrontend") is not False:
             raise AssetValidationError(f"{info_name}: embeddedFrontend must be false")
-        checksums = {}
-        for line in (directory / checksum_name).read_text(encoding="utf-8-sig").splitlines():
-            match = re.fullmatch(r"([0-9a-fA-F]{64})  (.+)", line)
-            if not match or match[2] not in payload_names or match[2] in checksums:
-                raise AssetValidationError(f"Invalid or duplicate checksum entry: {checksum_name}")
-            checksums[match[2]] = match[1].lower()
-        if checksums.keys() != payload_names:
-            raise AssetValidationError(f"Incomplete checksums: {checksum_name}")
-        for name in sorted(payload_names | {checksum_name}):
+        checksums = _read_checksums(directory, checksum_name, payload_names)
+        attachment_names = payload_names | {checksum_name}
+        if include_installers:
+            setup_name = f"{stem}-setup.exe"
+            setup_checksum_name = f"{stem}-setup.sha256"
+            checksums.update(_read_checksums(directory, setup_checksum_name, {setup_name}))
+            attachment_names.update((setup_name, setup_checksum_name))
+        for name in sorted(attachment_names):
             path = directory / name
             digest = _sha256(path)
             if name in checksums and checksums[name] != digest:
@@ -201,7 +217,8 @@ def _download_public_asset(asset, destination):
 
 
 def verify_remote_release(version, asset_directory, *, repository=REPOSITORY, expected_draft=False,
-                          architectures=("x64", "arm64"), output_directory, gh_executable="gh"):
+                          architectures=("x64", "arm64"), output_directory, gh_executable="gh",
+                          require_installers=False):
     """Read and download an existing Release, retaining a receipt even on failure.
 
     A new output directory is mandatory on every run. Public assets use anonymous
@@ -212,7 +229,7 @@ def verify_remote_release(version, asset_directory, *, repository=REPOSITORY, ex
                "repository": repository, "expectedDraft": expected_draft, "readOnly": True,
                "startedAtUtc": datetime.now(timezone.utc).isoformat(), "assets": []}
     try:
-        manifest = validate_local_assets(version, asset_directory, architectures)
+        manifest = validate_local_assets(version, asset_directory, architectures, require_installers=require_installers)
         _write_json(output / "local-manifest.json", manifest)
         if not re.fullmatch(r"[\w.-]+/[\w.-]+", repository):
             raise AssetValidationError("Invalid GitHub repository")
@@ -248,11 +265,11 @@ def verify_remote_release(version, asset_directory, *, repository=REPOSITORY, ex
         _write_json(output / "receipt.json", receipt)
 
 
-def _verify_local_to_directory(version, asset_directory, architectures, output_directory):
+def _verify_local_to_directory(version, asset_directory, architectures, output_directory, *, require_installers=False):
     output = _new_output_directory(output_directory)
     receipt = {"schema": SCHEMA, "mode": "local", "version": version, "status": "verifying"}
     try:
-        manifest = validate_local_assets(version, asset_directory, architectures)
+        manifest = validate_local_assets(version, asset_directory, architectures, require_installers=require_installers)
         _write_json(output / "local-manifest.json", manifest)
         receipt.update(status="verified", assets=manifest["files"])
         return receipt
@@ -270,16 +287,18 @@ def main(argv=None):
     parser.add_argument("--asset-directory", required=True)
     parser.add_argument("--output-directory", required=True)
     parser.add_argument("--architectures", nargs="+", choices=tuple(TARGETS), default=tuple(TARGETS))
+    parser.add_argument("--require-installers", action="store_true", help="Require one installer and checksum per architecture")
     parser.add_argument("--repository", default=REPOSITORY)
     parser.add_argument("--draft", action="store_true", help="Expect a draft; use authenticated gh downloads instead of anonymous HTTPS")
     args = parser.parse_args(argv)
     try:
         if args.mode == "local":
-            receipt = _verify_local_to_directory(args.version, args.asset_directory, args.architectures, args.output_directory)
+            receipt = _verify_local_to_directory(args.version, args.asset_directory, args.architectures,
+                                                 args.output_directory, require_installers=args.require_installers)
         else:
             receipt = verify_remote_release(args.version, args.asset_directory, repository=args.repository,
                                             expected_draft=args.draft, architectures=args.architectures,
-                                            output_directory=args.output_directory)
+                                            output_directory=args.output_directory, require_installers=args.require_installers)
         print(json.dumps({"status": receipt["status"], "version": args.version, "files": len(receipt["assets"]),
                           "receipt": str(Path(args.output_directory).resolve() / "receipt.json")}, separators=(",", ":")))
         return 0

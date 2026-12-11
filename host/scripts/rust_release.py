@@ -273,14 +273,11 @@ def verify_assets(plan_path, asset_directory, *, remote=False, root=ROOT):
     from rust_release_assets import validate_local_assets, verify_remote_release
     plan, plan_path = load_plan(plan_path, root)
     if plan['scope'] != 'full':
-        raise ReleaseError('Portable GitHub asset verification belongs to full plans; dependency ZIPs use their own frozen receipts.')
+        raise ReleaseError('GitHub asset verification belongs to full plans; dependency ZIPs use their own frozen receipts.')
     directory = check_directory(plan_path, 'remote-assets' if remote else 'local-assets')
     try:
         assets = available(Path(asset_directory))
-        names = [f'eaclip-{plan["version"]}-windows-{a["name"]}.{suffix}'
-                 for a in plan['profile']['architectures']
-                 for suffix in ('zip', 'build-info.json', 'SHA256SUMS.txt')]
-        inputs = input_stamp([assets / name for name in names])
+        inputs = input_stamp(sorted(assets.iterdir()))
         architectures = tuple(a['name'] for a in plan['profile']['architectures'])
         if remote:
             result = verify_remote_release(plan['version'], assets,
@@ -289,7 +286,7 @@ def verify_assets(plan_path, asset_directory, *, remote=False, root=ROOT):
                                            architectures=architectures)
         else:
             result = validate_local_assets(plan['version'], assets, architectures=architectures)
-        if input_stamp([assets / name for name in names]) != inputs:
+        if input_stamp(sorted(assets.iterdir())) != inputs:
             raise ReleaseError('Frozen assets changed while the check was running.')
         record = dict(schemaVersion=1, planId=plan['planId'], status='verified', inputs=inputs,
                       kind='remote-assets' if remote else 'local-assets', result=result)

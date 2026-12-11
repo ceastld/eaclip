@@ -186,6 +186,18 @@ class PlanTests(unittest.TestCase):
                     hashlib.sha256((directory / name).read_bytes()).hexdigest() + '  ' + name + '\n'
                     for name in (stem + '.zip', stem + '.build-info.json')), encoding='utf-8')
             manifest = assets.validate_local_assets('0.31.16', directory, architectures=selected)
+            self.assertEqual(3 * len(selected), len(manifest['files']))
+            with self.assertRaisesRegex(assets.AssetValidationError, 'missing=.*setup.exe'):
+                assets.validate_local_assets('0.31.16', directory, architectures=selected, require_installers=True)
+
+            for arch in selected:
+                stem = f'eaclip-0.31.16-windows-{arch}-setup'
+                installer = directory / (stem + '.exe')
+                installer.write_bytes(b'frozen installer fixture')
+                digest = hashlib.sha256(installer.read_bytes()).hexdigest()
+                (directory / (stem + '.sha256')).write_text(f'{digest}  {installer.name}\n', encoding='utf-8')
+            manifest = assets.validate_local_assets('0.31.16', directory, architectures=selected, require_installers=True)
+            self.assertEqual(5 * len(selected), len(manifest['files']))
             metadata = dict(tag_name=manifest['tag'], draft=False,
                 html_url='https://github.com/ceastld/eaclip/releases/tag/' + manifest['tag'],
                 assets=[dict(name=f['name'], state='uploaded', size=f['sizeBytes'],
@@ -203,6 +215,9 @@ class PlanTests(unittest.TestCase):
                         verified = release.read_json(result['receipt'])['result']
                         self.assertEqual({f['name'] for f in manifest['files']},
                                          {f['name'] for f in verified['assets' if remote else 'files']})
+            installer.write_bytes(b'changed installer fixture')
+            with self.assertRaisesRegex(assets.AssetValidationError, 'Checksum mismatch: .*setup.exe'):
+                assets.validate_local_assets('0.31.16', directory, architectures=selected, require_installers=True)
 
     def test_selected_commit_not_dirty_worktree_controls_version_and_notes(self):
         (self.root / 'host/Cargo.toml').write_text('[workspace.package]\nversion="9.9.9"\n')

@@ -2,7 +2,7 @@
 
 适用版本：eaclip / Rust ClipHost 0.31.12 及以后（GPUI 原生界面），按 0.32.0 编写。当前最新公开版本见 [eaclip Releases](https://github.com/ceastld/eaclip/releases/latest)。
 
-GPUI 版本**不需要 WebView2**，也不需要 .NET 运行时。**不安装 Quicker 也能使用**剪贴板历史与收藏（便携包直接运行）；Quicker 动作只是安装和唤起入口之一。
+GPUI 版本**不需要 WebView2**，也不需要 .NET 运行时。**不安装 Quicker 也能使用**剪贴板历史与收藏，可通过独立安装包或便携包运行。
 
 ## 下载架构
 
@@ -37,6 +37,12 @@ GPUI 版本**不需要 WebView2**，也不需要 .NET 运行时。**不安装 Qu
 
 便携包里还附带启动诊断入口 `Start-ClipHostDiagnostics.cmd`，用法见 [常见问题](faq.md#启动失败或闪退)。
 
+## 方式三：独立安装包
+
+1. 在支持独立安装包的 [eaclip Release](https://github.com/ceastld/eaclip/releases/latest) 下载 `eaclip-<版本>-windows-x64-setup.exe`。可用同名的 `-setup.sha256` 文件核对 SHA-256。
+2. 用普通用户权限运行安装包。默认目录为 `%LOCALAPPDATA%\Programs\ClipHostRust`。
+3. 安装完成后从 Windows 开始菜单打开 **eaclip**。
+
 ## 便携包与 Quicker 安装版能同时用吗？
 
 按程序代码核对的结论：
@@ -48,6 +54,7 @@ GPUI 版本**不需要 WebView2**，也不需要 .NET 运行时。**不安装 Qu
 ## 升级
 
 - 用 Quicker 安装的，运行「剪贴板 n10」时按动作要求的最低宿主版本自动更新。
+- 用独立安装包安装的，可以从托盘退出程序，再运行新版安装包。
 - 0.32.0 起可在 **设置 → 关于与更新** 检查新版本，点击 **更新并重启** 后在当前程序目录完成升级。自动检查不自动下载或安装。
 - 旧版首次升级至 0.32.0：通过 Quicker 动作，或先从托盘退出程序，再下载新版本 ZIP 完整解压替换。
 - 0.31.x 各版本说明均写明：升级**不移动用户数据**，继续读取原有历史、收藏、配置及图片目录，也不会自动迁移到实验中的新存储格式。
@@ -73,14 +80,13 @@ GPUI 版本**不需要 WebView2**，也不需要 .NET 运行时。**不安装 Qu
 
 ## 卸载
 
-程序没有单独的卸载程序，按下面步骤手动清理（依据程序代码整理）：
-
 1. **先在设置里关掉会改系统的选项**：
    - **设置 → 全局 → 系统 → 开机自启**：关闭，程序会删除注册表启动项。
    - 如果开过 **设置 → 触发 → 使用 Win+V 打开剪贴板**：先关闭它，程序会恢复系统 Win+V 剪贴板历史的注册表项，并提示重启资源管理器。
 2. **退出程序**：托盘图标右键 → 退出。
-3. **删除程序文件**：
-   - Quicker 安装版：删除 `%LOCALAPPDATA%\Programs\ClipHostRust`。
+3. **卸载程序。**
+   - 独立安装版可在 **Windows 设置 → 应用 → 已安装的应用** 中卸载 **eaclip**。
+   - 通过 Quicker 安装时，如果 Windows 中没有 eaclip 卸载入口，删除 `%LOCALAPPDATA%\Programs\ClipHostRust`。
    - 便携版：删除解压出来的整个目录。
 4. **（可选）删除数据**——删除后历史、收藏、配置无法恢复，建议先备份：
    - 数据文件夹（以 **设置 → 数据管理** 显示的位置为准，默认 `%LOCALAPPDATA%\BetterClipTauri`）。
