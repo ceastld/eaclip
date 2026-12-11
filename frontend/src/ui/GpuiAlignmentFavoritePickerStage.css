@@ -1,0 +1,35 @@
+.fp-stage { position: relative; }
+.fp-popup { position: absolute; z-index: 30; display: flex; flex-direction: column; box-sizing: border-box; padding: 5px; min-height: 0; border: 1px solid var(--gpui-borderSecondary); border-radius: 8px; background: var(--gpui-surface); color: var(--gpui-text); box-shadow: 0 7px 24px rgb(0 0 0 / .18); }
+.fp-heading { display: flex; align-items: center; flex: 0 0 30px; gap: 7px; padding: 0 5px; }
+.fp-heading > .gpui-align-icon { color: var(--gpui-textSecondary); }
+.fp-heading strong { font-size: 12px; font-weight: 600; }
+.fp-heading > span:not(.gpui-align-icon) { color: var(--gpui-textMuted); font-size: 11px; }
+.fp-heading button, .fp-search button { display: grid; place-items: center; flex: 0 0 auto; width: 24px; height: 24px; margin-left: auto; padding: 0; border-radius: 5px; color: var(--gpui-textMuted); }
+.fp-popup button:hover { background: var(--gpui-hover); }
+.fp-search { display: flex; flex: 0 0 30px; align-items: center; gap: 6px; margin: 3px 3px 4px; padding: 0 7px; border: 1px solid var(--gpui-border); border-radius: 5px; background: var(--gpui-secondary); color: var(--gpui-textMuted); }
+.fp-search:focus-within { border-color: var(--gpui-accent); }
+.fp-search input { flex: 1; min-width: 0; width: 0; height: 28px; padding: 0; border: 0; outline: 0; background: transparent; color: var(--gpui-text); font: inherit; }
+.fp-search input::placeholder { color: var(--gpui-textMuted); opacity: .7; }
+.fp-search button { width: 20px; height: 20px; }
+.fp-breadcrumbs { display: flex; flex: 0 0 auto; flex-wrap: wrap; align-items: center; gap: 1px; min-height: 30px; margin: 0 2px; padding: 2px 0 5px; border-bottom: 1px solid var(--gpui-border); font-size: 11px; line-height: 1.5; }
+.fp-breadcrumbs > span { display: inline-flex; align-items: center; gap: 1px; min-width: 0; max-width: 100%; color: var(--gpui-textMuted); }
+.fp-breadcrumbs button { min-height: 23px; padding: 2px 4px; border-radius: 4px; color: var(--gpui-textSecondary); text-align: left; overflow-wrap: anywhere; }
+.fp-breadcrumbs button[aria-current="location"] { color: var(--gpui-text); }
+.fp-breadcrumbs .fp-back { display: inline-flex; align-items: center; justify-content: center; width: 22px; padding: 0; }
+.fp-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--gpui-scrollbarThumb) transparent; }
+.fp-section-label { display: flex; align-items: center; padding: 8px 7px 5px; font-size: 10px; line-height: 1.4; color: var(--gpui-textMuted); }
+.fp-quick-section { padding-bottom: 5px; border-bottom: 1px solid var(--gpui-border); }
+.fp-quick-row, .fp-browse-row { display: flex; align-items: center; gap: 7px; width: 100%; min-height: 32px; padding: 7px; border-radius: 5px; text-align: left; line-height: 1.5; }
+.fp-quick-row { color: var(--gpui-textSecondary); }
+.fp-quick-row > .gpui-align-icon { align-self: flex-start; margin-top: 2px; color: var(--gpui-textMuted); }
+.fp-quick-row > span:not(.gpui-align-icon), .fp-browse-row > span:not(.gpui-align-icon) { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.fp-quick-row:focus-visible, .fp-browse-row:focus-visible { background: var(--gpui-hover); }
+.fp-browse-row > .gpui-align-icon { color: var(--gpui-textMuted); }
+.fp-browse-row > .gpui-align-icon:last-child { margin-left: auto; }
+.fp-empty { margin: 0; padding: 9px 7px 12px; color: var(--gpui-textMuted); font-size: 11px; line-height: 1.6; }
+.fp-destination { display: flex; flex: 0 0 auto; flex-direction: column; gap: 4px; margin-top: 4px; padding: 7px 5px 3px; border-top: 1px solid var(--gpui-border); }
+.fp-destination-label { color: var(--gpui-textMuted); font-size: 10px; line-height: 1.4; }
+.fp-destination-path { font-size: 11px; line-height: 1.5; color: var(--gpui-textSecondary); overflow-wrap: anywhere; }
+.fp-destination .fp-submit { display: inline-flex; align-items: center; justify-content: center; gap: 7px; flex: 0 0 30px; margin-top: 3px; border: 1px solid var(--gpui-borderSecondary); border-radius: 5px; background: var(--gpui-neutralActive); color: var(--gpui-text); font-size: 12px; }
+.fp-destination .fp-submit:hover:not(:disabled) { background: var(--gpui-tertiary); }
+.fp-destination .fp-submit:disabled { opacity: .4; background: var(--gpui-secondary); }

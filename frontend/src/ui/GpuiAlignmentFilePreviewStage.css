@@ -1,0 +1,35 @@
+.file-preview-design { max-width: 900px; color: var(--gpui-text); font-size: 12px; }
+.file-preview-design-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; margin-bottom: 12px; color: var(--gpui-textSecondary); }
+.file-preview-design-toolbar label { display: inline-flex; align-items: center; gap: 6px; }
+.file-preview-design-toolbar select { border: 1px solid var(--gpui-borderSecondary); border-radius: 5px; background: var(--gpui-surface); color: var(--gpui-text); padding: 3px 5px; }
+.file-preview-design-picker { cursor: pointer; color: var(--gpui-accent); text-decoration: underline; text-underline-offset: 3px; }
+.file-preview-design-picker input { width: 1px; height: 1px; opacity: 0; position: absolute; }
+.file-preview-design-picker:focus-within { outline: 1px solid var(--gpui-accent); outline-offset: 3px; }
+.file-preview-design-desktop { display: grid; grid-template-columns: 360px 346px; align-items: start; gap: 12px; padding: 32px 28px; overflow: auto; border: 1px solid var(--gpui-borderSecondary); border-radius: 12px; background: var(--gpui-secondary); }
+.file-preview-design-window { display: flex; flex-direction: column; min-height: 360px; border: 1px solid var(--gpui-border); border-radius: 8px; background: var(--gpui-background); box-shadow: 0 8px 28px #00000016; overflow: hidden; }
+.file-preview-design-window > nav { display: flex; align-items: center; gap: 8px; padding: 12px; font-size: 11px; color: var(--gpui-textSecondary); }
+.file-preview-design-window > nav b { font-weight: 500; color: var(--gpui-accent); }
+.file-preview-design-rows { flex: 1; padding: 0 8px; }
+.file-preview-design-rows > button { display: flex; width: 100%; align-items: center; gap: 10px; text-align: left; padding: 12px 10px; border: 0; border-radius: 6px; background: transparent; }
+.file-preview-design-rows > button:hover { background: var(--gpui-hover); }
+.file-preview-design-rows > button.is-selected { background: var(--gpui-neutralActive); }
+.file-preview-design-index { flex: none; width: 10px; color: var(--gpui-textMuted); font-size: 10px; }
+.file-preview-design-rows > button > span:last-child { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.file-preview-design-rows strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 500; }
+.file-preview-design-rows small { color: var(--gpui-textMuted); font-size: 11px; }
+.file-preview-design-window > footer { display: flex; align-items: center; justify-content: space-between; min-height: 34px; padding: 0 12px; border-top: 1px solid var(--gpui-border); color: var(--gpui-textMuted); font-size: 11px; }
+.file-preview-design-popup-slot { padding-top: 83px; min-height: 300px; }
+.file-preview-design-popup { width: 346px; box-sizing: border-box; padding: 12px; border: 1px solid var(--gpui-border); border-radius: 8px; background: var(--gpui-surface); box-shadow: 0 6px 20px #00000022; }
+.file-preview-design-media { display: flex; align-items: center; justify-content: center; width: 100%; overflow: hidden; border-radius: 3px; }
+.file-preview-design-media > img { display: block; max-width: 100%; max-height: 100%; object-fit: contain; }
+.file-preview-design-media > img.is-gif { image-rendering: pixelated; }
+.file-preview-design-placeholder { display: grid; min-height: 90px; place-items: center; color: var(--gpui-textMuted); font-size: 14px; }
+.file-preview-design-video { position: relative; max-width: 100%; padding: 0; overflow: hidden; border: 0; background: #18252c; }
+.file-preview-design-video > video { display: block; width: auto; height: auto; max-width: 100%; max-height: 320px; object-fit: contain; }
+.file-preview-design-play { display: flex; align-items: center; justify-content: center; position: absolute; left: 50%; top: 50%; width: 48px; height: 48px; transform: translate(-50%, -50%); border-radius: 50%; background: #000000b0; color: #fff; }
+.file-preview-design-video[aria-pressed="true"] .file-preview-design-play { opacity: 0; }
+.file-preview-design-video:hover .file-preview-design-play, .file-preview-design-video:focus-visible .file-preview-design-play { opacity: 1; }
+.file-preview-design-popup > footer { display: flex; flex-direction: column; padding-top: 12px; min-width: 0; }
+.file-preview-design-popup > footer strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 14px; line-height: 21px; font-weight: 500; }
+.file-preview-design-popup > footer > span { font-size: 14px; line-height: 21px; color: var(--gpui-textMuted); }
+.file-preview-design > p { margin: 12px 0 0; line-height: 1.7; color: var(--gpui-textMuted); font-size: 11px; }

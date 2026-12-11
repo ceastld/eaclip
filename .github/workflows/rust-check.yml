@@ -3,6 +3,7 @@ name: Rust Workspace Check
 on:
   push:
     branches:
+      - main
       - "codex/host-*"
   pull_request:
   workflow_dispatch:
@@ -33,15 +34,15 @@ jobs:
 
       - name: Install pinned Rust toolchain
         run: |
-          rustup toolchain install 1.90.0 --profile minimal --no-self-update
+          rustup toolchain install 1.91.0 --profile minimal --no-self-update
           if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed.' }
-          rustup override set 1.90.0
+          rustup override set 1.91.0
           if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain selection failed.' }
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: host -> target
-          key: host-layout-rust-1.90.0
+          key: host-layout-rust-1.91.0
 
       - name: Verify the default GPUI workspace entry
         working-directory: host
@@ -59,9 +60,7 @@ jobs:
           cargo check --locked -p cliphost-gpui --all-targets
           if ($LASTEXITCODE -ne 0) { throw 'GPUI target checking failed.' }
 
-      - name: Test frozen release plans and public document sync
+      - name: Test release plans
         run: |
           python -m unittest discover -s host/scripts -p test_rust_release.py -v
           if ($LASTEXITCODE -ne 0) { throw 'Frozen release plan tests failed.' }
-          python -m unittest discover -s host/scripts -p test_sync_eaclip_release_notes.py -v
-          if ($LASTEXITCODE -ne 0) { throw 'Public document sync tests failed.' }

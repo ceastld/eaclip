@@ -14,7 +14,7 @@ on:
         options: [x64, all, arm64]
         default: x64
       publish:
-        description: "Publish selected architectures to ceastld/eaclip (run from a matching rust-v tag)"
+        description: "Publish selected architectures from a matching rust-v tag in this repository"
         type: boolean
         default: false
       draft:
@@ -39,6 +39,7 @@ concurrency:
 
 jobs:
   prepare:
+    if: github.repository == 'ceastld/eaclip'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -62,7 +63,6 @@ jobs:
           RELEASE_DRAFT: ${{ inputs.draft }}
           UPLOAD_BITIFUL: ${{ inputs.upload_bitiful }}
           PUBLISH_QUICKER: ${{ inputs.publish_quicker }}
-          HAS_RELEASE_TOKEN: ${{ github.repository == 'ceastld/eaclip' || secrets.EACLIP_RELEASE_TOKEN != '' }}
           HAS_BITIFUL_ACCESS_KEY: ${{ secrets.BITIFUL_ACCESS_KEY != '' }}
           HAS_BITIFUL_SECRET_KEY: ${{ secrets.BITIFUL_SECRET_KEY != '' }}
           HAS_BITIFUL_BUCKET_NAME: ${{ secrets.BITIFUL_BUCKET_NAME != '' }}
@@ -95,25 +95,20 @@ jobs:
               raise SystemExit(f"Source tag must match Cargo version: expected {tag}")
           if os.environ["PUBLISH_REQUESTED"] == "true" and not is_tag:
               raise SystemExit(f"Publishing requires workflow_dispatch from the source tag {tag}")
-          if os.environ["PUBLISH_REQUESTED"] == "true":
-              if os.environ["HAS_RELEASE_TOKEN"] != "true":
-                  raise SystemExit("Configure EACLIP_RELEASE_TOKEN with Contents: write access to ceastld/eaclip before publishing")
-              if os.environ["RELEASE_DRAFT"] != "true":
-                  bitiful = os.environ["UPLOAD_BITIFUL"] == "true"
-                  quicker = os.environ["PUBLISH_QUICKER"] == "true"
-                  required = {}
-                  if bitiful:
-                      required.update({"BITIFUL_ACCESS_KEY": "HAS_BITIFUL_ACCESS_KEY",
-                                       "BITIFUL_SECRET_KEY": "HAS_BITIFUL_SECRET_KEY",
-                                       "BITIFUL_BUCKET_NAME": "HAS_BITIFUL_BUCKET_NAME"})
-                  if quicker:
-                      required.update({"QUICKER_CLI_READ_TOKEN": "HAS_QUICKER_READ_TOKEN",
-                                       "QUICKER_USERNAME": "HAS_QUICKER_USERNAME",
-                                       "QUICKER_PASSWORD": "HAS_QUICKER_PASSWORD"})
-                  missing = [name for name, key in required.items() if os.environ[key] != "true"]
-                  if missing:
-                      raise SystemExit("Configure the required Actions secrets before publishing: " + ", ".join(missing))
-          notes = pathlib.Path("release-notes/public") / f"{tag}.md"
+          if os.environ["PUBLISH_REQUESTED"] == "true" and os.environ["RELEASE_DRAFT"] != "true":
+              required = {}
+              if os.environ["UPLOAD_BITIFUL"] == "true":
+                  required.update({"BITIFUL_ACCESS_KEY": "HAS_BITIFUL_ACCESS_KEY",
+                                   "BITIFUL_SECRET_KEY": "HAS_BITIFUL_SECRET_KEY",
+                                   "BITIFUL_BUCKET_NAME": "HAS_BITIFUL_BUCKET_NAME"})
+              if os.environ["PUBLISH_QUICKER"] == "true":
+                  required.update({"QUICKER_CLI_READ_TOKEN": "HAS_QUICKER_READ_TOKEN",
+                                   "QUICKER_USERNAME": "HAS_QUICKER_USERNAME",
+                                   "QUICKER_PASSWORD": "HAS_QUICKER_PASSWORD"})
+              missing = [name for name, key in required.items() if os.environ[key] != "true"]
+              if missing:
+                  raise SystemExit("Configure the required Actions secrets before publishing: " + ", ".join(missing))
+          notes = pathlib.Path("release-notes") / f"{tag}.md"
           if not notes.is_file() or not notes.read_text(encoding="utf-8").strip():
               raise SystemExit(f"Missing or empty release notes: {notes}")
           heading = next((line for line in notes.read_text(encoding="utf-8").splitlines() if line.startswith("#")), "")
@@ -128,7 +123,7 @@ jobs:
       - name: Refuse to rebuild an already published release
         if: github.event_name == 'workflow_dispatch' && inputs.publish
         env:
-          GH_TOKEN: ${{ github.repository == 'ceastld/eaclip' && github.token || secrets.EACLIP_RELEASE_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: |
           set -euo pipefail
@@ -536,19 +531,12 @@ jobs:
             --architectures "${architectures[@]}" \
             --output-directory .tmp/release-assets-local
 
-      - name: Check public user docs before publishing
-        run: python3 host/scripts/sync_eaclip_release_notes.py --check-docs
-
       - name: Create eaclip release without replacing an existing release
         env:
-          GH_TOKEN: ${{ github.repository == 'ceastld/eaclip' && github.token || secrets.EACLIP_RELEASE_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           RELEASE_DRAFT: ${{ inputs.draft }}
         run: |
           set -euo pipefail
-          if [[ -z "$GH_TOKEN" ]]; then
-            echo 'Release authentication is unavailable. Cross-repository runs require EACLIP_RELEASE_TOKEN with Contents: write access to ceastld/eaclip.' >&2
-            exit 1
-          fi
           gh api --paginate 'repos/ceastld/eaclip/releases?per_page=100' --jq '.[].tag_name' > .tmp/existing-release-tags.txt
           if grep -Fxq -- "$RELEASE_TAG" .tmp/existing-release-tags.txt; then
             echo "Release $RELEASE_TAG already exists in ceastld/eaclip; inspect it before retrying." >&2
@@ -557,13 +545,14 @@ jobs:
           options=()
           if [[ "$RELEASE_DRAFT" == 'true' ]]; then options+=(--draft); fi
           gh release create "$RELEASE_TAG" --repo ceastld/eaclip \
+            --verify-tag \
             --title "ClipHost $RELEASE_VERSION (GPUI)" \
-            --notes-file "release-notes/public/$RELEASE_TAG.md" \
+            --notes-file "release-notes/$RELEASE_TAG.md" \
             "${options[@]}" .tmp/assets/*
 
       - name: Verify uploaded metadata and downloaded assets
         env:
-          GH_TOKEN: ${{ github.repository == 'ceastld/eaclip' && github.token || secrets.EACLIP_RELEASE_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           RELEASE_DRAFT: ${{ inputs.draft }}
         run: |
           options=()
@@ -595,41 +584,3 @@ jobs:
       release_tag: ${{ needs.publish.outputs.tag }}
     secrets:
       APP_UPDATES_DISPATCH_TOKEN: ${{ secrets.APP_UPDATES_DISPATCH_TOKEN }}
-
-  sync-release-notes:
-    if: always() && !cancelled() && needs.publish.result == 'success' && !inputs.draft
-    needs: publish
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    concurrency:
-      group: eaclip-release-documentation
-      cancel-in-progress: false
-    env:
-      RELEASE_TAG: ${{ needs.publish.outputs.tag }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-
-      - name: Synchronize public Release bodies and docs/user to the eaclip documentation
-        env:
-          GH_TOKEN: ${{ github.repository == 'ceastld/eaclip' && github.token || secrets.EACLIP_RELEASE_TOKEN }}
-          DOCS_SOURCE_IN_DESTINATION: ${{ github.repository == 'ceastld/eaclip' }}
-        run: |
-          options=()
-          if [[ "$DOCS_SOURCE_IN_DESTINATION" == 'true' ]]; then options+=(--source-in-destination); fi
-          python3 host/scripts/sync_eaclip_release_notes.py \
-            --tag "$RELEASE_TAG" --output-directory .tmp/release-notes-sync --apply "${options[@]}"
-
-      - name: Upload documentation candidates and synchronization receipt
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: eaclip-release-notes-attempt-${{ github.run_attempt }}
-          path: .tmp/release-notes-sync/
-          include-hidden-files: true
-          if-no-files-found: warn
-          retention-days: 14

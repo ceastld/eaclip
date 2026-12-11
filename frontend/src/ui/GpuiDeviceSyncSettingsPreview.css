@@ -1,0 +1,32 @@
+/* Fixed-sample preview of the same compact controls used by native settings. */
+.device-sync-settings-preview { width: 100%; min-width: 0; color: var(--gpui-text); font-size: var(--settings-preview-fontSize, 13px); line-height: 1.45; }
+.device-sync-settings-preview * { box-sizing: border-box; }
+.device-sync-settings-preview button, .device-sync-settings-preview input { font: inherit; color: inherit; }
+.device-sync-settings-preview button { cursor: pointer; }
+.device-sync-settings-preview button:focus-visible, .device-sync-settings-preview input:focus-visible { outline: 2px solid var(--gpui-accent); outline-offset: 3px; }
+.device-sync-settings-preview .dssp-card { width: 100%; min-width: 0; border: 1px solid var(--gpui-border); border-radius: var(--settings-preview-cardRadius, 8px); background: var(--gpui-surface); }
+.device-sync-settings-preview .dssp-master-row { display: flex; align-items: center; gap: 14px; padding: 12px; }
+.device-sync-settings-preview .dssp-control-copy { flex: 1; min-width: 0; }
+.device-sync-settings-preview .dssp-control-copy h2 { margin: 0; font-size: inherit; font-weight: 500; }
+.device-sync-settings-preview .dssp-control-copy p { margin: 4px 0 0; color: var(--gpui-textMuted); font-size: var(--settings-preview-descriptionFontSize, 12px); }
+.device-sync-settings-preview .dssp-switch { display: inline-flex; align-items: center; flex: none; justify-content: flex-start; width: var(--settings-preview-switchWidth, 32px); height: var(--settings-preview-switchHeight, 18px); padding: var(--settings-preview-switchPadding, 2px); border: 0; border-radius: 99px; background: var(--gpui-borderSecondary); transition: background-color 120ms ease; }
+.device-sync-settings-preview .dssp-switch > span { width: var(--settings-preview-switchThumb, 14px); height: var(--settings-preview-switchThumb, 14px); flex: none; border-radius: 50%; background: var(--gpui-surface); box-shadow: 0 1px 2px #0002; }
+.device-sync-settings-preview .dssp-switch.is-on { background: var(--gpui-accent); justify-content: flex-end; }
+.device-sync-settings-preview .dssp-content-row { display: flex; align-items: center; gap: 22px; padding: 8px 12px; border-top: 1px solid var(--gpui-border); }
+.device-sync-settings-preview .dssp-content-row > span { flex: none; white-space: nowrap; }
+.device-sync-settings-preview .dssp-content-choices { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 24px; min-width: 0; }
+.device-sync-settings-preview .dssp-content-choices label { display: inline-flex; flex: none; align-items: center; gap: 6px; min-height: 28px; cursor: pointer; white-space: nowrap; }
+.device-sync-settings-preview .dssp-content-choices input { width: 14px; height: 14px; margin: 0; accent-color: var(--gpui-accent); cursor: inherit; }
+.device-sync-settings-preview .dssp-content-choices input:disabled { opacity: 1; }
+.device-sync-settings-preview .dssp-devices-section { margin-top: 16px; }
+.device-sync-settings-preview .dssp-section-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; margin-bottom: 7px; }
+.device-sync-settings-preview .dssp-section-heading h3 { margin: 0; color: var(--gpui-textSecondary); font-size: inherit; font-weight: 500; }
+.device-sync-settings-preview .dssp-text-button { display: inline-flex; align-items: center; gap: 4px; min-height: 28px; padding: 2px 4px; border: 0; border-radius: 4px; background: transparent; color: var(--gpui-textSecondary); font-size: var(--settings-preview-descriptionFontSize, 12px); }
+.device-sync-settings-preview .dssp-text-button:hover { background: var(--gpui-hover); }
+.device-sync-settings-preview .dssp-device-row { display: flex; align-items: center; gap: 9px; min-width: 0; min-height: 40px; padding: 8px 12px; }
+.device-sync-settings-preview .dssp-device-row + .dssp-device-row { border-top: 1px solid var(--gpui-border); }
+.device-sync-settings-preview .dssp-device-row > .gpui-align-icon { flex: none; color: var(--gpui-textSecondary); }
+.device-sync-settings-preview .dssp-device-name { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.device-sync-settings-preview .dssp-device-status { display: inline-flex; align-items: center; flex: none; gap: 5px; color: var(--gpui-textMuted); font-size: 11px; white-space: nowrap; }
+.device-sync-settings-preview .dssp-status-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+@media (prefers-reduced-motion: reduce) { .device-sync-settings-preview * { transition: none !important; } }

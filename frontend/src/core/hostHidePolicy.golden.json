@@ -1,0 +1,687 @@
+{
+  "rules": [
+    {
+      "Id": "user-dismiss",
+      "triggers": [
+        "UserDismiss"
+      ],
+      "ParentId": "trigger-user",
+      "Label": "\u7F6E\u9876 / \u5F39\u5C42\u4E5F\u6321\u4E0D\u4F4F",
+      "window": "Hide",
+      "fake": "Clear",
+      "key": "NotApplicable"
+    },
+    {
+      "Id": "hidden",
+      "triggers": [
+        "Hidden"
+      ],
+      "ParentId": "trigger-hidden",
+      "Label": "\u505C\u7A97\u5916\u94A9",
+      "window": "None",
+      "fake": "Clear",
+      "key": "NotApplicable"
+    },
+    {
+      "Id": "shown-nofocus",
+      "triggers": [
+        "Shown"
+      ],
+      "ParentId": "trigger-shown",
+      "Label": "\u65E0\u7126\u70B9\u6A21\u5F0F",
+      "window": "None",
+      "fake": "Set",
+      "key": "NotApplicable"
+    },
+    {
+      "Id": "shown-activate",
+      "triggers": [
+        "Shown"
+      ],
+      "ParentId": "trigger-shown",
+      "Label": "\u666E\u901A\u6FC0\u6D3B",
+      "window": "None",
+      "fake": "Clear",
+      "key": "NotApplicable"
+    },
+    {
+      "Id": "deactivated-clear",
+      "triggers": [
+        "Deactivated"
+      ],
+      "ParentId": "trigger-deactivated",
+      "Label": "\u65E0\u5BBD\u9650 / \u65E0\u6D6E\u5C42",
+      "window": "None",
+      "fake": "Clear",
+      "key": "NotApplicable"
+    },
+    {
+      "Id": "deactivated-keep",
+      "triggers": [
+        "Deactivated"
+      ],
+      "ParentId": "trigger-deactivated",
+      "Label": "\u5BBD\u9650\u6216\u6D6E\u5C42",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "NotApplicable"
+    },
+    {
+      "Id": "key-pass-session",
+      "triggers": [
+        "KeyDown"
+      ],
+      "ParentId": "trigger-key",
+      "Label": "\u4F1A\u8BDD\u672A\u5F00\u6216\u4E0D\u53EF\u89C1",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "PassThrough"
+    },
+    {
+      "Id": "key-pass-dialog",
+      "triggers": [
+        "KeyDown"
+      ],
+      "ParentId": "trigger-key",
+      "Label": "\u81EA\u6709\u5BF9\u8BDD\u6846",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "PassThrough"
+    },
+    {
+      "Id": "key-pass-defer",
+      "triggers": [
+        "KeyDown"
+      ],
+      "ParentId": "trigger-key",
+      "Label": "\u53EF\u7F16\u8F91\u6846\u5DF2\u63A5\u7BA1",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "PassThrough"
+    },
+    {
+      "Id": "key-pass-mod",
+      "triggers": [
+        "KeyDown"
+      ],
+      "ParentId": "trigger-key",
+      "Label": "Ctrl / Alt / Win",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "PassThrough"
+    },
+    {
+      "Id": "key-pass-ready",
+      "triggers": [
+        "KeyDown"
+      ],
+      "ParentId": "trigger-key",
+      "Label": "WebView \u672A\u5C31\u7EEA",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "PassThrough"
+    },
+    {
+      "Id": "key-not-engaged",
+      "triggers": [
+        "KeyDown"
+      ],
+      "ParentId": "trigger-key",
+      "Label": "\u65E0\u5047\u7126\u70B9\u4E14\u6307\u9488\u5728\u5916",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "PassThrough"
+    },
+    {
+      "Id": "key-digit",
+      "triggers": [
+        "KeyDown"
+      ],
+      "ParentId": "key-engaged",
+      "Label": "\u6570\u5B57\u952E",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "SwallowDigit"
+    },
+    {
+      "Id": "key-esc",
+      "triggers": [
+        "KeyDown"
+      ],
+      "ParentId": "key-engaged",
+      "Label": "Esc",
+      "window": "Hide",
+      "fake": "Clear",
+      "key": "SwallowEscapeHide"
+    },
+    {
+      "Id": "key-nav",
+      "triggers": [
+        "KeyDown"
+      ],
+      "ParentId": "key-engaged",
+      "Label": "\u65B9\u5411 / Enter / Tab",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "SwallowNavigation"
+    },
+    {
+      "Id": "key-pass",
+      "triggers": [
+        "KeyDown"
+      ],
+      "ParentId": "key-engaged",
+      "Label": "\u5176\u5B83\u952E",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "PassThrough"
+    },
+    {
+      "Id": "not-visible",
+      "triggers": [
+        "Poll",
+        "Pointer",
+        "OutsideClick",
+        "ForegroundChange"
+      ],
+      "ParentId": "auto-gates",
+      "Label": "\u7A97\u53E3\u4E0D\u53EF\u89C1",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "NotApplicable"
+    },
+    {
+      "Id": "move-active",
+      "triggers": [
+        "Poll",
+        "Pointer",
+        "OutsideClick",
+        "ForegroundChange"
+      ],
+      "ParentId": "auto-gates",
+      "Label": "\u62D6\u52A8 / \u6539\u5C3A\u5BF8",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "NotApplicable"
+    },
+    {
+      "Id": "spa-modal",
+      "triggers": [
+        "Poll",
+        "Pointer",
+        "OutsideClick",
+        "ForegroundChange"
+      ],
+      "ParentId": "auto-gates",
+      "Label": "SPA \u5F39\u5C42\u5F00\u7740",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "NotApplicable"
+    },
+    {
+      "Id": "pointer-inside",
+      "triggers": [
+        "OutsideClick"
+      ],
+      "ParentId": "outside-click",
+      "Label": "\u5176\u5B9E\u70B9\u5728\u5BBF\u4E3B\u4E0A",
+      "window": "None",
+      "fake": "Set",
+      "key": "NotApplicable"
+    },
+    {
+      "Id": "pinned",
+      "triggers": [
+        "OutsideClick"
+      ],
+      "ParentId": "outside-click",
+      "Label": "\u7F6E\u9876",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "NotApplicable"
+    },
+    {
+      "Id": "foreground-not-edge",
+      "triggers": [
+        "ForegroundChange"
+      ],
+      "ParentId": "foreground",
+      "Label": "\u4E0D\u662F\u8D34\u8FB9\u6A21\u5F0F",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "NotApplicable"
+    },
+    {
+      "Id": "foreground-pointer-inside",
+      "triggers": [
+        "ForegroundChange"
+      ],
+      "ParentId": "foreground",
+      "Label": "\u5176\u5B9E\u70B9\u5728\u5BBF\u4E3B\u4E0A",
+      "window": "None",
+      "fake": "Set",
+      "key": "NotApplicable"
+    }
+  ],
+  "cases": [
+    {
+      "id": "user-dismiss",
+      "trigger": "UserDismiss",
+      "window": "Hide",
+      "fake": "Clear",
+      "key": "NotApplicable",
+      "path": [
+        "start",
+        "trigger-user",
+        "user-dismiss",
+        "result-hide"
+      ]
+    },
+    {
+      "id": "hidden",
+      "trigger": "Hidden",
+      "window": "None",
+      "fake": "Clear",
+      "key": "NotApplicable",
+      "path": [
+        "start",
+        "trigger-hidden",
+        "hidden",
+        "result-ff-clear"
+      ]
+    },
+    {
+      "id": "shown-nofocus",
+      "trigger": "Shown",
+      "window": "None",
+      "fake": "Set",
+      "key": "NotApplicable",
+      "path": [
+        "start",
+        "trigger-shown",
+        "shown-nofocus",
+        "result-ff-set"
+      ]
+    },
+    {
+      "id": "shown-activate",
+      "trigger": "Shown",
+      "window": "None",
+      "fake": "Clear",
+      "key": "NotApplicable",
+      "path": [
+        "start",
+        "trigger-shown",
+        "shown-activate",
+        "result-ff-clear"
+      ]
+    },
+    {
+      "id": "deactivated-clear",
+      "trigger": "Deactivated",
+      "window": "None",
+      "fake": "Clear",
+      "key": "NotApplicable",
+      "path": [
+        "start",
+        "trigger-deactivated",
+        "deactivated-clear",
+        "result-ff-clear"
+      ]
+    },
+    {
+      "id": "deactivated-keep",
+      "trigger": "Deactivated",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "NotApplicable",
+      "path": [
+        "start",
+        "trigger-deactivated",
+        "deactivated-keep",
+        "result-none"
+      ]
+    },
+    {
+      "id": "key-pass-session",
+      "trigger": "KeyDown",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "PassThrough",
+      "path": [
+        "start",
+        "trigger-key",
+        "key-pass-session",
+        "result-key"
+      ]
+    },
+    {
+      "id": "key-pass-dialog",
+      "trigger": "KeyDown",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "PassThrough",
+      "path": [
+        "start",
+        "trigger-key",
+        "key-pass-dialog",
+        "result-key"
+      ]
+    },
+    {
+      "id": "key-pass-defer",
+      "trigger": "KeyDown",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "PassThrough",
+      "path": [
+        "start",
+        "trigger-key",
+        "key-pass-defer",
+        "result-key"
+      ]
+    },
+    {
+      "id": "key-pass-mod",
+      "trigger": "KeyDown",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "PassThrough",
+      "path": [
+        "start",
+        "trigger-key",
+        "key-pass-mod",
+        "result-key"
+      ]
+    },
+    {
+      "id": "key-pass-ready",
+      "trigger": "KeyDown",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "PassThrough",
+      "path": [
+        "start",
+        "trigger-key",
+        "key-pass-ready",
+        "result-key"
+      ]
+    },
+    {
+      "id": "key-not-engaged",
+      "trigger": "KeyDown",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "PassThrough",
+      "path": [
+        "start",
+        "trigger-key",
+        "key-not-engaged",
+        "result-key"
+      ]
+    },
+    {
+      "id": "key-digit",
+      "trigger": "KeyDown",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "SwallowDigit",
+      "path": [
+        "start",
+        "trigger-key",
+        "key-engaged",
+        "key-digit",
+        "result-key"
+      ]
+    },
+    {
+      "id": "key-esc",
+      "trigger": "KeyDown",
+      "window": "Hide",
+      "fake": "Clear",
+      "key": "SwallowEscapeHide",
+      "path": [
+        "start",
+        "trigger-key",
+        "key-engaged",
+        "key-esc",
+        "result-key"
+      ]
+    },
+    {
+      "id": "key-nav",
+      "trigger": "KeyDown",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "SwallowNavigation",
+      "path": [
+        "start",
+        "trigger-key",
+        "key-engaged",
+        "key-nav",
+        "result-key"
+      ]
+    },
+    {
+      "id": "key-pass",
+      "trigger": "KeyDown",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "PassThrough",
+      "path": [
+        "start",
+        "trigger-key",
+        "key-engaged",
+        "key-pass",
+        "result-key"
+      ]
+    },
+    {
+      "id": "not-visible",
+      "trigger": "Poll",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "NotApplicable",
+      "path": [
+        "start",
+        "trigger-poll",
+        "not-visible",
+        "result-none"
+      ]
+    },
+    {
+      "id": "move-active",
+      "trigger": "Poll",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "NotApplicable",
+      "path": [
+        "start",
+        "trigger-poll",
+        "move-active",
+        "result-none"
+      ]
+    },
+    {
+      "id": "spa-modal",
+      "trigger": "OutsideClick",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "NotApplicable",
+      "path": [
+        "start",
+        "trigger-outside",
+        "spa-modal",
+        "result-none"
+      ]
+    },
+    {
+      "id": "pointer-inside",
+      "trigger": "OutsideClick",
+      "window": "None",
+      "fake": "Set",
+      "key": "NotApplicable",
+      "path": [
+        "start",
+        "trigger-outside",
+        "outside-click",
+        "pointer-inside",
+        "result-ff-set"
+      ]
+    },
+    {
+      "id": "pinned",
+      "trigger": "OutsideClick",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "NotApplicable",
+      "path": [
+        "start",
+        "trigger-outside",
+        "outside-click",
+        "pinned",
+        "result-none"
+      ]
+    },
+    {
+      "id": "foreground-not-edge",
+      "trigger": "ForegroundChange",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "NotApplicable",
+      "path": [
+        "start",
+        "trigger-foreground",
+        "foreground",
+        "foreground-not-edge",
+        "result-none"
+      ]
+    },
+    {
+      "id": "foreground-pointer-inside",
+      "trigger": "ForegroundChange",
+      "window": "None",
+      "fake": "Set",
+      "key": "NotApplicable",
+      "path": [
+        "start",
+        "trigger-foreground",
+        "foreground",
+        "foreground-pointer-inside",
+        "result-ff-set"
+      ]
+    },
+    {
+      "id": "mode-hide-hide",
+      "trigger": "Poll",
+      "window": "Hide",
+      "fake": "Clear",
+      "key": "NotApplicable",
+      "path": [
+        "start",
+        "trigger-poll",
+        "mode-hide",
+        "hide-hide",
+        "result-hide"
+      ]
+    },
+    {
+      "id": "mode-fold-collapse",
+      "trigger": "Pointer",
+      "window": "Collapse",
+      "fake": "Unchanged",
+      "key": "NotApplicable",
+      "path": [
+        "start",
+        "trigger-pointer",
+        "mode-fold",
+        "fold-collapse",
+        "result-collapse"
+      ]
+    },
+    {
+      "id": "mode-fold-expand",
+      "trigger": "Pointer",
+      "window": "Expand",
+      "fake": "Unchanged",
+      "key": "NotApplicable",
+      "path": [
+        "start",
+        "trigger-pointer",
+        "mode-fold",
+        "fold-expand",
+        "result-expand"
+      ]
+    },
+    {
+      "id": "mode-edge-tuck",
+      "trigger": "Poll",
+      "window": "EdgeHide",
+      "fake": "Unchanged",
+      "key": "NotApplicable",
+      "path": [
+        "start",
+        "trigger-poll",
+        "mode-edge",
+        "edge-tuck",
+        "result-edge"
+      ]
+    },
+    {
+      "id": "mode-edge-busy",
+      "trigger": "Poll",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "NotApplicable",
+      "path": [
+        "start",
+        "trigger-poll",
+        "mode-edge",
+        "edge-keep",
+        "result-none"
+      ]
+    },
+    {
+      "id": "key-pinned-hover",
+      "trigger": "KeyDown",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "SwallowDigit",
+      "path": [
+        "start",
+        "trigger-key",
+        "key-engaged",
+        "key-digit",
+        "result-key"
+      ]
+    },
+    {
+      "id": "outside-pinned-fold",
+      "trigger": "OutsideClick",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "NotApplicable",
+      "path": [
+        "start",
+        "trigger-outside",
+        "outside-click",
+        "pinned",
+        "result-none"
+      ]
+    },
+    {
+      "id": "key-collapsed-fold",
+      "trigger": "KeyDown",
+      "window": "None",
+      "fake": "Unchanged",
+      "key": "SwallowDigit",
+      "path": [
+        "start",
+        "trigger-key",
+        "key-engaged",
+        "key-digit",
+        "result-key"
+      ]
+    }
+  ]
+}

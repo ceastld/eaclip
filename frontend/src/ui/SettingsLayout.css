@@ -1,0 +1,109 @@
+/* A quiet settings surface. Dedicated editors keep their own layout. */
+.settings-page:not(.docs-page) {
+  --settings-inline-control-max-width: 260px;
+  background: var(--bg-page);
+}
+.main-host-shell { --main-host-sidebar-width: 146px; }
+.main-host-sidebar {
+  padding: 14px 8px;
+  background: color-mix(in srgb, var(--surface-primary) 65%, var(--bg-page));
+}
+.main-host-sidebar-group + .main-host-sidebar-group { margin-top: 18px; }
+.main-host-sidebar-section-label { margin: 0 0 6px; font-weight: 500; }
+.main-host-sidebar-link { min-height: 34px; padding: 8px 10px; gap: 9px; }
+.main-host-sidebar-link:not(.is-active) { color: var(--text-secondary); }
+.settings-page:not(.docs-page) .settings-nav-link {
+  border-color: transparent;
+  background: transparent;
+  border-radius: 8px;
+  padding: 9px 10px;
+  color: var(--text-secondary);
+}
+.settings-page:not(.docs-page) .settings-nav-link.is-active {
+  background: color-mix(in srgb, var(--border-accent) 10%, var(--surface-primary));
+  color: var(--border-accent);
+}
+.settings-page:not(.docs-page) .settings-scroll { padding: 20px 22px; }
+.settings-page-heading { margin-bottom: 20px; }
+.settings-page:not(.docs-page) .settings-section { container: settings-content / inline-size; }
+.settings-page .settings-page-heading h2 { margin: 0 0 6px; font-size: 20px; line-height: 1.3; font-weight: 600; }
+.settings-page .settings-page-heading p { margin: 0; color: var(--text-muted); }
+.settings-page .settings-group-heading {
+  font-size: 12px;
+  letter-spacing: 0;
+  color: var(--text-secondary);
+  margin-bottom: 9px;
+}
+.settings-page .settings-browse-group + .settings-browse-group {
+  margin-top: 20px;
+  padding-top: 0;
+  border-top: none;
+}
+.settings-page .settings-browse-group > .settings-flow-list {
+  border: 1px solid color-mix(in srgb, var(--border-primary) 75%, transparent);
+  border-radius: 10px;
+  background: var(--surface-primary);
+  padding: 0 14px;
+}
+.settings-page .settings-setting-row { padding: 12px 0; min-height: 52px; }
+.settings-page .settings-setting-stack-top { gap: 18px; }
+.settings-page .settings-setting-title-col { flex: 1 1 0; max-width: none; }
+.settings-page .settings-setting-title-inner { flex-wrap: nowrap; align-items: baseline; gap: 6px; }
+.settings-page .settings-setting-title { line-height: 1.45; word-break: normal; overflow-wrap: anywhere; }
+.settings-page .settings-setting-desc { margin-top: 4px; font-size: 11px; color: var(--text-muted); line-height: 1.5; }
+.settings-page .settings-setting-control { flex: 0 1 46%; }
+.settings-page .settings-setting-control:has(> .settings-switch) { flex-basis: 36px; flex-shrink: 0; }
+.settings-page .settings-setting-row:has(:is(.settings-control-stretch, .settings-folder-row--stretch, .settings-enum-picker--stretch, .settings-panel-style-picker, .settings-theme-mode-picker, .settings-hotkey-row--stretch, .settings-color-editor--stretch)) .settings-setting-control { flex-basis: auto; width: 100%; }
+.settings-page .settings-field-help-trigger { border-color: transparent; color: var(--text-muted); }
+.settings-page .settings-actions {
+  padding: 8px 20px;
+  min-height: 44px;
+  background: var(--bg-page);
+  gap: 7px;
+}
+.settings-save-summary { color: var(--text-secondary); font-size: 11px; }
+.settings-page .settings-actions > button {
+  margin-left: auto;
+  order: 2;
+  padding: 5px 9px;
+  border-radius: 7px;
+  font-size: 11px;
+  background: transparent;
+}
+.settings-page .settings-error { flex-basis: 100%; }
+html.has-window-background-image .settings-page .settings-browse-group > .settings-flow-list {
+  background: var(--host-glass-primary-strong);
+}
+html.has-window-background-image .settings-page .settings-setting-row {
+  margin-left: 0;
+  margin-right: 0;
+  width: 100%;
+  padding-left: 0;
+  padding-right: 0;
+}
+html.has-window-background-image .settings-page .settings-actions { background: transparent; }
+@container settings-content (max-width: 380px) {
+  .settings-page .settings-setting-row:has(:is(.settings-enum-picker, .settings-hotkey-row, .settings-color-editor)):not(:has(.settings-switch)) .settings-setting-stack-top {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .settings-page .settings-setting-row:has(:is(.settings-enum-picker, .settings-hotkey-row, .settings-color-editor)) .settings-setting-control { width: 100%; flex-basis: auto; }
+}
+@media (max-width: 700px) {
+  .main-host-shell { --main-host-sidebar-width: 122px; }
+  .main-host-sidebar-link { padding: 8px 6px; gap: 6px; }
+  .settings-page:not(.docs-page) .settings-scroll { padding: 14px; }
+}
+@media (max-width: 480px) {
+  .settings-page:not(.docs-page) .settings-scroll { padding: 10px; }
+  .settings-page .settings-page-heading h2 { font-size: 18px; }
+  .settings-page .settings-setting-stack-top { gap: 10px; }
+  .settings-page .settings-setting-title-col { flex: 1 1 0; max-width: none; }
+  .settings-page .settings-setting-control { flex: 0 1 44%; }
+  .settings-page .settings-setting-row:has(:is(.settings-enum-picker, .settings-hotkey-row, .settings-color-editor)):not(:has(.settings-switch)) .settings-setting-stack-top {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .settings-page .settings-setting-row:has(:is(.settings-enum-picker, .settings-hotkey-row, .settings-color-editor)) .settings-setting-control { width: 100%; flex-basis: auto; }
+  .settings-page .settings-browse-group > .settings-flow-list { padding: 0 10px; }
+}

@@ -23,7 +23,7 @@ RUST_ACTIONS = {'clip-main/clipboard-n10': 'clip toggle', 'clip-main/super-menu-
 GATES = ('source-and-version', 'executable-identity', 'payload-and-zip-sha256',
          'native-runtime', 'original-zip-antivirus', 'official-launcher-availability')
 EXTERNAL = {
-    'full': ('source-tests', 'antivirus', 'dependencies', 'release-docs', 'account-sync', 'runtime'),
+    'full': ('source-tests', 'antivirus', 'dependencies', 'account-sync', 'runtime'),
     'actions': ('official-dependencies', 'account-sync', 'runtime'),
     'dependencies': ('antivirus', 'official-launcher-availability', 'dependency-distribution'),
 }
@@ -107,7 +107,7 @@ def load_profile(root=ROOT):
     profile = read_json(root / PROFILE)
     if (profile.get('schemaVersion') != 1 or profile.get('product') != 'rust-gpui'
             or profile.get('renderer') != 'gpui' or profile.get('gateSet') != 'rust-gpui-v1'
-            or profile.get('sourceRepository') not in ('ceastld/eaclip', 'ceastld/CeaQuickerTools')
+            or profile.get('sourceRepository') != 'ceastld/eaclip'
             or profile.get('releaseRepository') != 'ceastld/eaclip'
             or profile.get('workflow') != 'rust-release.yml'):
         raise ReleaseError('Unsupported Rust release profile or publication target.')
@@ -118,7 +118,7 @@ def load_profile(root=ROOT):
             or any((a.get('target'), a.get('packageName')) != supported.get(a.get('name'))
                    for a in architectures)):
         raise ReleaseError('The Rust release profile requires unique supported native architectures.')
-    if profile['publicNotesPattern'] != 'release-notes/public/rust-v{version}.md':
+    if profile['publicNotesPattern'] != 'release-notes/rust-v{version}.md':
         raise ReleaseError('Rust releases require the explicit public Rust notes pattern.')
     if (profile['tagPattern'] != 'rust-v{version}' or profile['versionSource'] != 'host/Cargo.toml'
             or profile['launcherCompatibilityFile'] != 'host/launcher-compatibility.json'
@@ -163,7 +163,16 @@ def make_plan(*, root=ROOT, scope='full', source_ref='HEAD', version=None, notes
         notes = named_notes.read_text(encoding='utf-8-sig')
         notes_origin = {'kind': 'explicit-file', 'path': str(named_notes)}
     else:
-        notes = git(root, 'show', commit + ':' + notes_path) + '\n'
+        # Pre-migration tags kept the release input in a separate subdirectory.
+        historical_pattern = 'release-notes/public/rust-v{version}.md'
+        historical_path = historical_pattern.format(version=version)
+        notes = git(root, 'show', commit + ':' + historical_path, optional=True)
+        if notes is None:
+            notes = git(root, 'show', commit + ':' + notes_path)
+        else:
+            profile['publicNotesPattern'] = historical_pattern
+            notes_path = historical_path
+        notes += '\n'
         notes_origin = {'kind': 'git', 'path': notes_path, 'commit': commit}
     heading = next((line for line in notes.splitlines() if line.startswith('#')), '')
     if (not notes.strip() or not re.search(r'(?<![\d.])' + re.escape(version) + r'(?![\d.])', heading)

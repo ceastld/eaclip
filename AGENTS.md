@@ -1,0 +1,8 @@
+# eaclip 工程约定
+
+- Rust ClipHost + GPUI 在本仓库开发、审查和发布。历史 Legacy 0.8 与 C# 宿主留在私有仓库。公开提交只包含公开版源码、样例和资料，内部运维记录与凭据按私有约定保存。
+- `host/` 的默认 Cargo 成员是 `cliphost-gpui`。Tauri 是显式回退，`frontend/` 用于设计预览和回退构建。
+- Windows 开发与验证见 [SOURCE.md](SOURCE.md)。本地试用优先运行 `pwsh ./dev-cliphost-gpui.ps1 restart`，常规测试使用隔离数据根。运行原生宿主时保留产品单实例和现有数据位置。
+- Host Bridge 改方法先改 [IDL](tools/host-bridge/host-bridge.idl.yaml)，然后运行 `pwsh ./tools/host-bridge/codegen.ps1`。新功能与变更行为以 Rust 为准，保留既有 API 和数据兼容性。
+- 用户文档直接维护在 `docs/`，正式发布从本仓库匹配版本的标签构建，详见 [Rust 发布](host/docs/release.md)。
+- GitHub 问题归口 [QuickerHub/cea-action-issues](https://github.com/QuickerHub/cea-action-issues/issues)。

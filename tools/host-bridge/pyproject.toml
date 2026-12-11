@@ -1,0 +1,6 @@
+[project]
+name = "host-bridge-codegen"
+version = "0.1.0"
+description = "Generate HostBridge method constants from host-bridge.idl.yaml"
+requires-python = ">=3.11"
+dependencies = ["pyyaml>=6.0"]

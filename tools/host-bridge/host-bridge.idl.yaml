@@ -1,0 +1,602 @@
+# Single source of truth for ClipHost WebView Bridge methods.
+# Regenerate: pwsh tools/host-bridge/codegen.ps1  (or: uv run python tools/host-bridge/codegen.py)
+version: 1
+methods:
+  - id: Ping
+    name: host.ping
+    description: 连通性检测
+    httpMirror: null
+
+  - id: ClipWebSessionCreate
+    name: clip.webSession.create
+    description: 创建剪贴板列表 Web 会话
+    httpMirror: POST /api/clip/web-sessions
+
+  - id: ClipWebSessionDelete
+    name: clip.webSession.delete
+    description: 释放 Web 会话
+    httpMirror: DELETE /api/clip/web-sessions/{sessionId}
+
+  - id: ClipItemsSearch
+    name: clip.items.search
+    description: 分页搜索剪贴板项
+    httpMirror: POST /api/clip/items/search
+
+  - id: ClipItemsPaste
+    name: clip.items.paste
+    description: 粘贴单项到目标
+    httpMirror: POST /api/clip/items/{id}/paste
+
+  - id: ClipItemsPasteBatch
+    name: clip.items.paste.batch
+    description: 批量粘贴
+    httpMirror: POST /api/clip/items/paste
+
+  - id: ClipItemsPastePlainText
+    name: clip.items.paste.plainText
+    description: 以纯文本粘贴多项
+    httpMirror: POST /api/clip/items/paste/plain-text
+
+  - id: ClipItemsPasteStandardText
+    name: clip.items.paste.standardText
+    description: 以标准文本粘贴多项
+    httpMirror: POST /api/clip/items/paste/standard-text
+
+  - id: ClipItemsPinToggle
+    name: clip.items.pin.toggle
+    description: 切换置顶
+    httpMirror: POST /api/clip/items/{id}/pin/toggle
+
+  - id: ClipItemsDelete
+    name: clip.items.delete
+    description: 删除单项
+    httpMirror: DELETE /api/clip/items/{id}
+
+  - id: ClipItemsClearAll
+    name: clip.items.clear.all
+    description: 清空全部（延迟提交，可撤销）
+    httpMirror: DELETE /api/clip/items/all
+
+  - id: ClipItemsClearNonTop
+    name: clip.items.clear.nonTop
+    description: 清空非置顶（延迟提交，可撤销）
+    httpMirror: DELETE /api/clip/items/non-top
+
+  - id: ClipItemsClearCancel
+    name: clip.items.clear.cancel
+    description: 撤销待执行的剪贴板清空
+    httpMirror: POST /api/clip/items/clear/cancel
+    router: HandleItemsClearCancel
+
+  - id: ClipItemsClearPendingGet
+    name: clip.items.clear.pending.get
+    description: 查询待执行的剪贴板清空
+    httpMirror: GET /api/clip/items/clear/pending
+    router: HandleItemsClearPendingGet
+
+  - id: ClipItemsCopy
+    name: clip.items.copy
+    description: 复制到系统剪贴板
+    httpMirror: POST /api/clip/items/copy
+    router: HandleItemsCopy
+
+  - id: ClipItemsDetailGet
+    name: clip.items.detail.get
+    description: 剪贴板项详情
+    httpMirror: GET /api/clip/items/{id}/detail
+    router: HandleItemsDetailGet
+
+  - id: ClipItemsGetByIds
+    name: clip.items.getByIds
+    description: 按 id 批量取列表行 DTO（SourceCache 补齐）
+    httpMirror: POST /api/clip/items/get-by-ids
+    router: HandleItemsGetByIds
+
+  - id: ClipItemsPatch
+    name: clip.items.patch
+    description: 更新剪贴板项
+    httpMirror: PATCH /api/clip/items/{id}
+    router: HandleItemsPatch
+
+  - id: ClipItemsFilesList
+    name: clip.items.files.list
+    description: 剪贴板项文件列表
+    httpMirror: GET /api/clip/items/{id}/files
+    router: HandleItemsFilesList
+
+  - id: ClipItemsAddText
+    name: clip.items.addText
+    description: 添加文本剪贴项
+    httpMirror: POST /api/clip/items/add-text
+    router: HandleItemsAddText
+
+  - id: ClipItemsPinOverlay
+    name: clip.items.pinOverlay
+    description: Snipaste/PixPin 钉图
+    httpMirror: POST /api/clip/items/pin-overlay
+    router: HandleItemsPinOverlay
+
+  - id: ClipItemsCopyGif
+    name: clip.items.copyGif
+    description: 复制 GIF
+    httpMirror: POST /api/clip/items/{id}/copy-gif
+    router: HandleItemsCopyGif
+
+  - id: ClipItemsSplitLines
+    name: clip.items.splitLines
+    description: 按行拆分
+    httpMirror: POST /api/clip/items/{id}/split-lines
+    router: HandleItemsSplitLines
+
+  - id: ClipItemsSplitFiles
+    name: clip.items.splitFiles
+    description: 按文件拆分
+    httpMirror: POST /api/clip/items/{id}/split-files
+    router: HandleItemsSplitFiles
+
+  - id: ClipItemsReveal
+    name: clip.items.reveal
+    description: 资源管理器定位
+    httpMirror: POST /api/clip/items/{id}/reveal
+    router: HandleItemsReveal
+
+  - id: ClipItemsOpenPath
+    name: clip.items.openPath
+    description: 打开剪贴项内路径
+    httpMirror: POST /api/clip/items/{id}/open-path
+    router: HandleItemsOpenPath
+
+  - id: ClipShellOpenPath
+    name: clip.shell.openPath
+    description: Shell 打开本地路径
+    httpMirror: POST /api/clip/shell/open-path
+    router: HandleShellOpenPath
+
+  - id: ClipShellRevealPath
+    name: clip.shell.revealPath
+    description: Shell 在资源管理器中定位本地路径
+    httpMirror: POST /api/clip/shell/reveal-path
+    router: HandleShellRevealPath
+
+  - id: ClipShellOpenUri
+    name: clip.shell.openUri
+    description: Shell 打开 URI
+    httpMirror: POST /api/clip/shell/open-uri
+    router: HandleShellOpenUri
+
+  - id: ClipPathExistenceGet
+    name: clip.pathExistence.get
+    description: 检查本地路径是否存在
+    httpMirror: GET /api/clip/path-existence
+    router: HandlePathExistenceGet
+
+  - id: ClipItemsDistinct
+    name: clip.items.distinct
+    description: 去重剪贴项
+    httpMirror: POST /api/clip/items/distinct
+    router: HandleItemsDistinct
+
+  - id: ClipConfigGet
+    name: clip.config.get
+    description: 读取剪贴板 UI 配置
+    httpMirror: GET /api/clip/config
+
+  - id: ClipFilterViewGet
+    name: clip.filterView.get
+    description: 读取分类标签与高级筛选视图
+    httpMirror: GET /api/clip/filter-view
+
+  - id: ClipPinOverlayStatusGet
+    name: clip.pinOverlay.status.get
+    description: Snipaste/PixPin 可用状态
+    httpMirror: GET /api/clip/pin-overlay/status
+
+  - id: ClipSourceProcessesList
+    name: clip.sourceProcesses.list
+    description: 来源进程列表
+    httpMirror: GET /api/clip/source-processes
+
+  - id: ClipProcessFilterPresetsGet
+    backends: [tauri]
+    name: clip.processFilterPresets.get
+    description: 读取共享进程筛选预设及修订
+    httpMirror: GET /api/clip/process-filter-presets
+
+  - id: ClipProcessFilterPresetsSave
+    backends: [tauri]
+    name: clip.processFilterPresets.save
+    description: 按修订保存共享进程筛选预设
+    httpMirror: PUT /api/clip/process-filter-presets
+
+  - id: ClipProcessFilterPresetsImport
+    backends: [tauri]
+    name: clip.processFilterPresets.import
+    description: 合并已读取的旧 WebView 进程筛选预设并保留恢复源
+    httpMirror: POST /api/clip/process-filter-presets/import
+
+  - id: ClipWindowHide
+    name: clip.window.hide
+    description: 隐藏剪贴板窗口
+    httpMirror: POST /api/clip/window/hide
+
+  - id: ClipFifoPreview
+    name: clip.fifo.preview
+    description: 预览先进先出连续粘贴队列
+    httpMirror: POST /api/clip/fifo/preview
+
+  - id: ClipFifoArm
+    name: clip.fifo.arm
+    description: 武装先进先出连续粘贴队列
+    httpMirror: POST /api/clip/fifo/arm
+
+  - id: ClipFifoCancel
+    name: clip.fifo.cancel
+    description: 取消先进先出连续粘贴
+    httpMirror: POST /api/clip/fifo/cancel
+
+  - id: ClipFifoStatus
+    name: clip.fifo.status
+    description: 查询先进先出连续粘贴状态
+    httpMirror: GET /api/clip/fifo/status
+
+  - id: ClipItemsFavorite
+    name: clip.items.favorite
+    description: 将剪贴板项加入收藏
+    httpMirror: POST /api/clip/items/{id}/favorite
+
+  - id: FavorSearch
+    name: favor.search
+    description: 搜索收藏项
+    httpMirror: POST /api/clip/favorites/search
+
+  - id: FavorTreeGet
+    name: favor.tree.get
+    description: 收藏树（Rust 追加只读 orderedRootItems / childrenById）
+    httpMirror: GET /api/clip/favorites/tree
+
+  - id: FavorItemGet
+    name: favor.item.get
+    description: 收藏项详情
+    httpMirror: GET /api/clip/favorites/{id}
+
+  - id: FavorItemGetByIds
+    name: favor.item.getByIds
+    description: 按 id 批量取收藏列表行（SourceCache 补齐）
+    httpMirror: POST /api/clip/favorites/get-by-ids
+    router: HandleFavorItemGetByIds
+
+  - id: FavorItemCopy
+    name: favor.item.copy
+    description: 复制收藏到剪贴板
+    httpMirror: POST /api/clip/favorites/{id}/copy
+
+  - id: FavorItemPaste
+    name: favor.item.paste
+    description: 粘贴收藏项
+    httpMirror: POST /api/clip/favorites/{id}/paste
+
+  - id: FavorItemDelete
+    name: favor.item.delete
+    description: 删除收藏项
+    httpMirror: DELETE /api/clip/favorites/{id}
+
+  - id: FavorItemUpdate
+    name: favor.item.update
+    description: 更新收藏项（Rust 支持文件夹标题，保留目录结构）
+    httpMirror: PATCH /api/clip/favorites/{id}
+
+  - id: FavorFolderCreate
+    name: favor.folder.create
+    description: 新建收藏文件夹
+    httpMirror: POST /api/clip/favorites/folders
+
+  - id: FavorPathsAdd
+    name: favor.paths.add
+    description: 添加路径到收藏
+    httpMirror: POST /api/clip/favorites/add-paths
+
+  - id: FavorTextItemsAdd
+    name: favor.textItems.add
+    description: 添加文本项到收藏
+    httpMirror: POST /api/clip/favorites/add-text-items
+
+  - id: FavorLinkAdd
+    name: favor.link.add
+    description: 从浏览器标签页添加链接
+    httpMirror: POST /api/clip/favorites/add-link
+
+  - id: FavorClipboardPasteOptionsGet
+    name: favor.clipboardPasteOptions.get
+    description: 从剪贴板添加收藏的选项
+    httpMirror: GET /api/clip/favorites/clipboard-paste-options
+
+  - id: FavorFromClipboardAdd
+    name: favor.fromClipboard.add
+    description: 从系统剪贴板添加到收藏
+    httpMirror: POST /api/clip/favorites/add-from-clipboard
+
+  - id: FavorBatchDelete
+    name: favor.batchDelete
+    description: 批量删除收藏
+    httpMirror: POST /api/clip/favorites/batch-delete
+
+  - id: FavorAddText
+    name: favor.addText
+    description: 收藏工作流添加文本剪贴
+    httpMirror: POST /api/clip/favorites/add-text
+
+  - id: SettingsCatalogGet
+    name: settings.catalog.get
+    description: 设置页配置目录
+    httpMirror: GET /api/clip/configs
+
+  - id: SettingsFormGet
+    name: settings.form.get
+    description: 读取设置表单
+    httpMirror: GET /api/clip/configs/{configId}/form
+
+  - id: SettingsFormUpdate
+    name: settings.form.update
+    description: 保存设置表单
+    httpMirror: PUT /api/clip/configs/{configId}/form
+
+  - id: SettingsProcessOptionsSearch
+    name: settings.processOptions.search
+    description: 设置页进程筛选选项
+    httpMirror: GET /api/settings/process-options
+
+  - id: ClipConfigUpdate
+    name: clip.config.update
+    description: 更新剪贴板快捷配置
+    httpMirror: PUT /api/clip/config
+
+  - id: ClipFiltersGet
+    name: clip.filters.get
+    description: 剪贴板分类标签列表
+    httpMirror: GET /api/clip/filters
+
+  - id: PanelCatalogGet
+    name: panel.catalog.get
+    description: 超级面板目录
+    httpMirror: GET /api/panel/catalog
+
+  - id: PanelLayoutGet
+    name: panel.layout.get
+    description: 面板布局
+    httpMirror: GET /api/panel/layout
+
+  - id: PanelPageGet
+    name: panel.page.get
+    description: 面板页数据
+    httpMirror: GET /api/panel
+
+  - id: PanelItemInvoke
+    name: panel.item.invoke
+    description: 执行面板项
+    httpMirror: POST /api/panel/items/{itemId}/invoke
+
+  - id: PanelReorder
+    name: panel.reorder
+    description: 重排面板子项
+    httpMirror: POST /api/panel/reorder
+
+  - id: PanelMove
+    name: panel.move
+    description: 移动面板子项到另一收藏夹
+    httpMirror: POST /api/panel/move
+
+  - id: PanelShow
+    name: panel.show
+    description: 显示面板 Host 窗
+    httpMirror: POST /api/panel/show
+
+  - id: PanelContextMenu
+    name: panel.contextMenu
+    description: 显示面板上下文菜单
+    httpMirror: POST /api/panel/context-menu
+
+  - id: FavorCloudSyncStatusGet
+    name: favor.cloudSync.status.get
+    description: 收藏云同步状态
+    httpMirror: GET /api/clip/cloud-sync/favor/status
+
+  - id: FavorCloudSyncProgressGet
+    name: favor.cloudSync.progress.get
+    description: 云同步进度
+    httpMirror: GET /api/clip/cloud-sync/favor/progress
+
+  - id: FavorCloudSyncLogsGet
+    name: favor.cloudSync.logs.get
+    description: 云同步日志
+    httpMirror: GET /api/clip/cloud-sync/favor/logs
+
+  - id: FavorCloudSyncRun
+    name: favor.cloudSync.run
+    description: 手动云同步
+    httpMirror: POST /api/clip/cloud-sync/favor/sync
+
+  - id: FavorCloudSyncCleanup
+    name: favor.cloudSync.cleanup
+    description: 云同步清理
+    httpMirror: POST /api/clip/cloud-sync/favor/cleanup
+
+  - id: FavorCloudSyncPurge
+    name: favor.cloudSync.purge
+    description: 清空云端收藏同步数据
+    httpMirror: POST /api/clip/cloud-sync/favor/purge-cloud
+
+  - id: ClipUiPickFolder
+    name: clip.ui.pickFolder
+    description: 系统文件夹选择对话框
+    httpMirror: POST /api/clip/ui/pick-folder
+
+  - id: ClipUiPickFiles
+    name: clip.ui.pickFiles
+    description: 系统文件多选对话框
+    httpMirror: POST /api/clip/ui/pick-files
+
+  - id: ClipUiPickDirectories
+    name: clip.ui.pickDirectories
+    description: 系统文件夹多选对话框
+    httpMirror: POST /api/clip/ui/pick-directories
+
+  - id: FavorCollectDraftGet
+    name: favor.collectDraft.get
+    description: 读取收藏草稿（collect 流程）
+    httpMirror: GET /api/clip/collect/drafts/{draftId}
+
+  - id: FavorCollectDraftCommit
+    name: favor.collectDraft.commit
+    description: 提交收藏草稿
+    httpMirror: POST /api/clip/collect/drafts/{draftId}/commit
+
+  - id: FavorCollectDraftDiscard
+    name: favor.collectDraft.discard
+    description: 丢弃收藏草稿
+    httpMirror: DELETE /api/clip/collect/drafts/{draftId}
+
+  - id: QuickerStepsSummaryGet
+    name: quicker.steps.summary.get
+    description: 解析 Quicker 步骤剪贴板 JSON 的摘要
+    httpMirror: POST /api/quicker/steps/summary
+
+  - id: QuickerStepsPresentationGet
+    name: quicker.steps.presentation.get
+    description: 解析 Quicker 步骤剪贴板 JSON 的结构化展示
+    httpMirror: POST /api/quicker/steps/presentation
+
+  - id: QuickerActionMetadataBatchGet
+    name: quicker.action.metadata.batch.get
+    description: 批量解析 Quicker 动作元数据
+    httpMirror: POST /api/quicker/action-metadata/batch
+
+  - id: TextActionListGet
+    name: textAction.list.get
+    description: 文本操作列表
+    httpMirror: GET /api/clip/text-actions
+
+  - id: TextActionItemUpsert
+    name: textAction.item.upsert
+    description: 新建或更新文本操作
+    httpMirror: PUT /api/clip/text-actions/{id}
+
+  - id: TextActionItemDelete
+    name: textAction.item.delete
+    description: 删除文本操作
+    httpMirror: DELETE /api/clip/text-actions/{id}
+
+  - id: MobileSyncStatusGet
+    backends: [tauri]
+    name: mobileSync.status.get
+    description: 读取 Rust 手机剪贴板同步状态
+    httpMirror: GET /api/clip/mobile-sync
+
+  - id: MobileSyncConfigUpdate
+    backends: [tauri]
+    name: mobileSync.config.update
+    description: 更新 Rust 手机剪贴板同步开关与方向
+    httpMirror: POST /api/clip/mobile-sync
+
+  - id: MobileSyncInvitationGet
+    backends: [tauri]
+    name: mobileSync.invitation.get
+    description: 获取手机配对连接信息
+    httpMirror: GET /api/clip/mobile-sync/invitation
+
+  - id: MobileSyncClientForget
+    backends: [tauri]
+    name: mobileSync.client.forget
+    description: 撤销手机同步客户端凭据
+    httpMirror: DELETE /api/clip/mobile-sync/clients/{deviceId}
+
+  - id: DeviceSyncStatusGet
+    backends: [tauri]
+    name: deviceSync.status.get
+    description: 读取 Windows 局域网剪贴板同步总开关、全局文本图片选项与设备状态
+    httpMirror: null
+
+  - id: DeviceSyncConfigUpdate
+    backends: [tauri]
+    name: deviceSync.config.update
+    description: 配置 Windows 局域网剪贴板同步总开关及全局文本图片选项
+    httpMirror: null
+
+  - id: LanStatusGet
+    name: lan.status.get
+    description: 读取局域网互传状态与本机身份
+    httpMirror: null
+
+  - id: LanConfigUpdate
+    name: lan.config.update
+    description: 更新并应用局域网互传配置；Rust 的 receivedFilesToHistory 控制收到文件后加入剪贴板列表；deviceKindOverride 设置本机图标，peerDeviceKindOverrides 按设备 ID 局部更新已配对设备的图标覆盖，auto 恢复自动识别
+    httpMirror: null
+
+  - id: LanPairingCodeRefresh
+    name: lan.pairingCode.refresh
+    description: 刷新本机配对码
+    httpMirror: null
+
+  - id: LanPeersList
+    name: lan.peers.list
+    description: 列出已发现及已配对设备
+    httpMirror: null
+
+  - id: LanPeersDiscover
+    name: lan.peers.discover
+    description: 主动扫描局域网设备
+    httpMirror: null
+
+  - id: LanPeerPair
+    name: lan.peer.pair
+    description: 使用配对码建立双向信任
+    httpMirror: null
+
+  - id: LanPeerForget
+    name: lan.peer.forget
+    description: 解除设备配对
+    httpMirror: null
+
+  - id: LanConversationsList
+    name: lan.conversations.list
+    description: 列出所有设备群聊和设备私聊
+    httpMirror: null
+
+  - id: LanMessagesList
+    name: lan.messages.list
+    description: 读取局域网会话消息
+    httpMirror: null
+
+  - id: LanMessageSend
+    name: lan.message.send
+    description: 发送文本和文件消息
+    httpMirror: null
+
+  - id: LanClipItemsSend
+    name: lan.clipItems.send
+    description: 将剪贴板条目发送到局域网会话
+    httpMirror: null
+
+  - id: LanMessageRetry
+    name: lan.message.retry
+    description: 重试失败的消息投递
+    httpMirror: null
+
+  - id: LanMessageCancel
+    name: lan.message.cancel
+    description: 取消消息投递
+    httpMirror: null
+
+  - id: LanConversationRead
+    name: lan.conversation.read
+    description: 将会话标记为已读
+    httpMirror: null
+
+  - id: LanAttachmentOpen
+    name: lan.attachment.open
+    description: 打开已接收或已暂存附件
+    httpMirror: null
+
+  - id: LanAttachmentReveal
+    name: lan.attachment.reveal
+    description: 在资源管理器中定位附件
+    httpMirror: null

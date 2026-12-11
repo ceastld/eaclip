@@ -6,13 +6,13 @@
 
 ## 0.32.11（2026-12-11）
 
-[Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.11) · Windows x64
+[版本说明](../release-notes/rust-v0.32.11.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.11) · Windows x64
 
 - 收藏页和双列收藏侧栏的字符数、文件数与条目正文底部对齐，省去独立的统计行。
 
 ## 0.32.10（2026-12-09）
 
-[Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.10) · Windows x64
+[版本说明](../release-notes/rust-v0.32.10.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.10) · Windows x64
 
 - 简化文件菜单的自定义目录设置。支持多选添加、直接编辑和拖动，次要操作收进「⋯」。
 - 超级菜单书签接入 OmniTrigger Browser，并优先显示浏览器缓存的网站图标。
@@ -20,14 +20,14 @@
 
 ## 0.32.8（2026-11-18）
 
-[Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.8) · Windows x64
+[版本说明](../release-notes/rust-v0.32.8.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.8) · Windows x64
 
 - 开启「遮挡疑似密码和密钥」后，仅在收藏页和双列收藏侧栏中模糊敏感片段。
 - 修复悬浮提示出现白块的问题。悬浮预览和剪贴板历史显示原文。
 
 ## 0.32.7（2026-11-17）
 
-[Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.7) · Windows x64
+[版本说明](../release-notes/rust-v0.32.7.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.7) · Windows x64
 
 - 双列收藏支持快捷入口、共用搜索和批量拖入收藏，图片与悬浮预览和剪贴板列表对齐。
 - 新增可选的疑似密码与密钥遮挡。编辑、复制和存储仍使用原文。
@@ -35,7 +35,7 @@
 
 ## 0.32.6（2026-10-31）
 
-[Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.6) · Windows x64
+[版本说明](../release-notes/rust-v0.32.6.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.6) · Windows x64
 
 - 修复唤出剪贴板后可能马上消失的窗口焦点与隐藏竞态。
 - 优化历史图片缩略图尺寸与缓存；自动回顶默认开启，隐藏超过 0.5 秒后回顶并清除选中，快速重开保留位置。
@@ -44,7 +44,7 @@
 
 ## 0.32.5（2026-10-29）
 
-[Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.5) · Windows x64
+[版本说明](../release-notes/rust-v0.32.5.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.5) · Windows x64
 
 - 修复贴顶晾衣绳首次展开时触发内部错误、导致程序退出的问题。
 - 修复固定纸片、收起晾衣绳后的窗口与点击区域更新，避免收起区域继续拦截鼠标。
@@ -52,7 +52,7 @@
 
 ## 0.32.3（2026-10-29）
 
-[Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.3) · Windows x64
+[版本说明](../release-notes/rust-v0.32.3.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.3) · Windows x64
 
 - 修复隐藏剪贴板、菜单和提示窗后残留置顶状态的问题，同时保留可见主窗的置顶，并恢复伴随窗折叠、展开后的正确层级。
 - 超级菜单分类栏调整到菜单上方，切换分类和打开浏览栏时保持位置；设置按钮并入分类栏，右键分类可直达对应设置。
@@ -61,7 +61,7 @@
 
 ## 0.32.2（2026-10-28）
 
-[Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.2) · Windows x64
+[版本说明](../release-notes/rust-v0.32.2.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.2) · Windows x64
 
 - 减少后台轮询和空闲重绘，降低持续运行开销。
 - 文件菜单支持固定浏览与双目录，改进资源管理器重开历史的搜索、移除、撤销和排除目录。
@@ -70,7 +70,7 @@
 
 ## 0.32.1（2026-10-25）
 
-[Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.1) · Windows x64
+[版本说明](../release-notes/rust-v0.32.1.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.1) · Windows x64
 
 - 修复超级菜单意外展开贴边隐藏的剪贴板；改进悬浮预览的切换、位置、文件卡片和文本／代码内容。
 - 重做进程筛选与自定义分类弹层，保持操作按钮可见。
@@ -78,27 +78,27 @@
 
 ## 0.32.0（2026-10-24）
 
-[Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.0) · Windows x64
+[版本说明](../release-notes/rust-v0.32.0.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.0) · Windows x64
 
 - 首页、设置、帮助与设备管理集中到统一主界面，新增软件内检查更新与升级。
 - 升级超级菜单剪贴板双栏、窗口操作与就地设置，以及文本操作和历史列表快捷键。
 
 ## 0.31.31（2026-10-22）
 
-[Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.31.31) · Windows x64
+[版本说明](../release-notes/rust-v0.31.31.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.31.31) · Windows x64
 
 - 修复便捷粘贴加载期间快速操作丢失或错序、连续粘贴准备后的行操作，以及 E 和系统组合键的接管。
 - 修复松键后立即按 Esc 仍粘贴、单键快捷键和输入中断后的会话残留。
 
 ## 0.31.29（2026-10-22）
 
-[Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.31.29) · Windows x64
+[版本说明](../release-notes/rust-v0.31.29.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.31.29) · Windows x64
 
 - 兼容异常旧记录并改进数据库启动恢复，保留异常内容的只读保护。
 
 ## 0.31.28（2026-10-21）
 
-[Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.31.28) · Windows x64
+[版本说明](../release-notes/rust-v0.31.28.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.31.28) · Windows x64
 
 - 修复历史外观字段的新旧名称共存时启动失败；读取兼容旧名，保存时统一为单一字段，保留未知配置。
 - 窗口分类恢复普通列表与级联信息菜单，悬停查看和复制，右键进行窗口管理，移除窗口图片轮播。
@@ -108,7 +108,7 @@
 
 ## 0.31.26（2026-10-21）
 
-[Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.31.26) · Windows x64 / ARM64
+[版本说明](../release-notes/rust-v0.31.26.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.31.26) · Windows x64 / ARM64
 
 - 设备同步直接放入设置界面，一个总开关控制；初始开启，文本和图片分别可选，配对后直接使用。
 - 移除逐设备方向和接收动作的重复配置，旧的明确暂停状态保留。
@@ -116,7 +116,7 @@
 
 ## 0.31.24（2026-10-21）
 
-[Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.31.24) · Windows x64 / ARM64
+[版本说明](../release-notes/rust-v0.31.24.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.31.24) · Windows x64 / ARM64
 
 - 新增聚合搜索窗口，可同时查找收藏、剪贴板历史及已安装的 Quicker 动作，支持关键词与拼音；结果分批显示，较慢的动作查询不阻塞本地结果。
 - 改进搜索窗口的唤起聚焦、搜索栏拖动、默认居中和中英文显示；保留查询及同一会话内调整过的窗口位置。
@@ -128,7 +128,7 @@
 
 ## 0.31.23（2026-10-20）
 
-[Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.31.23) · Windows x64 / ARM64
+[版本说明](../release-notes/rust-v0.31.23.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.31.23) · Windows x64 / ARM64
 
 - 修复部分电脑开机早期自动启动时，可能提示 `overflow when subtracting duration from instant` 并退出的问题。
 - 修正采集状态及全局采集抑制状态的初始化，默认仍立即允许采集。
@@ -137,7 +137,7 @@
 
 ## 0.31.21（2026-10-20）
 
-[Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.31.21) · Windows x64 / ARM64
+[版本说明](../release-notes/rust-v0.31.21.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.31.21) · Windows x64 / ARM64
 
 - 新增 Windows 设备间可选剪贴板同步（文本、静态图片），总开关及每台设备的发送、接收初始关闭。
 - 每台设备可分别选择是否保存到历史、是否替换当前剪贴板；文件继续手动互传。
@@ -149,7 +149,7 @@
 
 ## 0.31.17（2026-10-19）
 
-[Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.31.17) · Windows x64 / ARM64
+[版本说明](../release-notes/rust-v0.31.17.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.31.17) · Windows x64 / ARM64
 
 - 修正显卡设备重建时的资源释放顺序，降低显示器恢复、显卡驱动重置时的崩溃风险。
 - 增加主窗口关闭、主动退出及正常结束的诊断记录（不含剪贴板正文）。
@@ -158,7 +158,7 @@
 
 ## 0.31.16（2026-10-18）
 
-[Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.31.16) · Windows x64 / ARM64
+[版本说明](../release-notes/rust-v0.31.16.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.31.16) · Windows x64 / ARM64
 
 - 历史条目使用更紧凑的右键菜单，整合常用操作、收藏和局域网发送。
 - 收藏支持保存到总目录、悬停选择指定目录和路径搜索，保存后显示位置并可撤销。
@@ -168,7 +168,7 @@
 
 ## 0.31.15（2026-10-16）
 
-[Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.31.15) · Windows x64 / ARM64
+[版本说明](../release-notes/rust-v0.31.15.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.31.15) · Windows x64 / ARM64
 
 - 文件对话框目录跳转不再向第三方进程加载辅助 DLL。
 - 限制本地 API 的浏览器访问来源，阻止外部网页读取剪贴板接口。
@@ -177,7 +177,7 @@
 
 ## 0.31.14（2026-10-16）
 
-[Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.31.14) · Windows x64 / ARM64
+[版本说明](../release-notes/rust-v0.31.14.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.31.14) · Windows x64 / ARM64
 
 - 修复按住 Alt 连续便捷粘贴时浮窗不出现或提前关闭；修复超级菜单窗口分类空闲后卡住。
 - 修正显示器断连 / 恢复时隐藏窗口被错误显示。
@@ -188,7 +188,7 @@
 
 ## 0.31.13（2026-10-15）
 
-[Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.31.13) · Windows x64 / ARM64
+[版本说明](../release-notes/rust-v0.31.13.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.31.13) · Windows x64 / ARM64
 
 - 新增 Windows ARM64 原生便携包。
 - 发布 Quicker 入口 DLL `0.31.14.1`：由 DLL 按系统原生架构选择并下载宿主，支持官方依赖与 Bitiful 两个来源。
@@ -198,7 +198,7 @@
 
 ## 0.31.12（2026-10-15）
 
-[Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.31.12) · Windows x64
+[版本说明](../release-notes/rust-v0.31.12.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.31.12) · Windows x64
 
 - 修复 Windows 程序文件与窗口缺少应用图标；托盘改用剪贴板产品图标。
 - 修正 Quicker V2 的旧宿主版本，使用 GPUI 原生界面。

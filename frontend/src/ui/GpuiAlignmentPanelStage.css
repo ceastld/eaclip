@@ -1,0 +1,65 @@
+/* Detached favorites panel proposal. All dimensions derive from the shared
+   clipboard tokens; no service or native-window behavior is attached here. */
+.panel-stage {
+  --panel-row-height: calc(var(--gpui-iconButtonSize) + var(--gpui-fileChipPaddingY) * 2);
+  --panel-row-padding-y: calc(var(--gpui-chipGap) * 3);
+  --panel-sidebar-min: calc(var(--gpui-iconSize) * 6);
+  --panel-sidebar-max: var(--gpui-minimalImageMaxHeight);
+  position: relative;
+}
+
+.panel-titlebar { gap: var(--gpui-titleBarGap); }
+.panel-title-icon { display: inline-flex; flex: none; color: var(--gpui-textSecondary); margin-left: var(--gpui-chipGap); }
+.panel-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--gpui-fontSize); color: var(--gpui-text); }
+.panel-titlebar .gpui-align-title-drag { min-width: var(--gpui-chipGap); }
+.panel-titlebar .next-window-actions { gap: var(--gpui-chromeButtonGap); }
+.panel-titlebar .next-window-actions button.is-on { color: var(--gpui-text); background: var(--gpui-neutralActive); }
+
+.panel-toolbar { gap: var(--gpui-toolbarGap); }
+.panel-back { display: inline-flex; align-items: center; justify-content: center; flex: none; width: var(--gpui-iconButtonSize); height: var(--gpui-iconButtonSize); padding: 0; border: 0; border-radius: var(--gpui-chipRadius); color: var(--gpui-textMuted); background: transparent; }
+.panel-back:hover:not(:disabled) { color: var(--gpui-text); background: var(--gpui-hover); }
+.panel-back:disabled { opacity: 0.4; }
+.panel-search { min-width: 0; gap: var(--gpui-toolbarGap); padding-left: var(--gpui-searchIconInset); padding-right: var(--gpui-searchInputPaddingX); }
+.panel-search input { font-size: var(--gpui-categoryFontSize); }
+
+.panel-body { display: flex; flex: 1 1 auto; min-height: 0; min-width: 0; }
+.panel-body > .next-scroll-area { flex: 1 1 auto; min-width: 0; }
+.panel-stage .panel-list { margin: 0; padding: var(--gpui-chipGap) 0 var(--gpui-toolbarGap); }
+.panel-row { position: relative; display: flex; align-items: center; gap: var(--gpui-searchIconInset); box-sizing: border-box; min-height: var(--panel-row-height); margin: 0 var(--gpui-rowInsetX); padding: var(--panel-row-padding-y) var(--gpui-minimalRowPaddingX); border-radius: var(--gpui-rowRadius); list-style: none; outline: none; cursor: default; }
+.panel-row::after { content: ""; position: absolute; left: var(--gpui-minimalRowPaddingX); right: var(--gpui-minimalRowPaddingX); bottom: calc(var(--gpui-rowDividerWidth) / -2); height: var(--gpui-rowDividerWidth); background: color-mix(in srgb, var(--gpui-border) 70%, transparent); pointer-events: none; }
+.panel-row:last-child::after,
+.panel-row.is-selected::after,
+.panel-row:hover::after,
+.panel-row:has(+ .panel-row.is-selected)::after,
+.panel-row:has(+ .panel-row:hover)::after { opacity: 0; }
+.panel-row:hover:not(.is-selected) { background: var(--gpui-hover); }
+.panel-row.is-selected { background: var(--gpui-neutralActive); }
+.panel-list:focus-visible { outline: none; }
+.panel-list:focus-visible .panel-row.is-selected { box-shadow: inset 0 0 0 var(--gpui-rowDividerWidth) var(--gpui-borderSecondary); }
+.panel-row.is-folder { cursor: pointer; }
+.panel-kind { display: inline-flex; flex: none; color: var(--gpui-textMuted); }
+.panel-row.is-folder .panel-kind { color: var(--gpui-textSecondary); }
+.panel-row-name { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--gpui-text); font-size: var(--gpui-fontSize); line-height: var(--gpui-lineHeight); }
+.panel-row-meta { display: inline-flex; align-items: center; gap: var(--gpui-toolbarGap); flex: none; color: var(--gpui-textMuted); font-size: var(--gpui-smallFontSize); font-variant-numeric: tabular-nums; }
+
+.panel-sidebar { flex: 0 0 clamp(var(--panel-sidebar-min), 25%, var(--panel-sidebar-max)); min-width: 0; overflow: auto; scrollbar-width: none; padding: var(--gpui-chipGap) var(--gpui-navGap) var(--gpui-toolbarGap) 0; margin-right: var(--gpui-chipGap); border-right: var(--gpui-rowDividerWidth) solid var(--gpui-border); }
+.panel-directory { display: flex; align-items: center; min-width: 0; height: var(--gpui-iconButtonSize); border-radius: var(--gpui-chipRadius); color: var(--gpui-textSecondary); }
+.panel-directory:hover:not(.is-active) { color: var(--gpui-text); background: var(--gpui-hover); }
+.panel-directory.is-active { color: var(--gpui-text); background: var(--gpui-neutralActive); }
+.panel-directory button { height: 100%; padding: 0; border: 0; color: inherit; background: transparent; }
+.panel-directory-icon { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 var(--gpui-inlineIconButtonSize); width: var(--gpui-inlineIconButtonSize); }
+.panel-directory-name { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; font-size: var(--gpui-categoryFontSize); }
+
+.panel-footer { position: relative; z-index: 5; gap: var(--gpui-navGap); padding-left: var(--gpui-chipGap); padding-right: var(--gpui-chipGap); }
+.panel-footer > button.is-on,
+.panel-footer > button.is-open { color: var(--gpui-text); background: var(--gpui-neutralActive); }
+.panel-count { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.panel-menu-backdrop { position: absolute; z-index: 4; inset: 0; }
+.panel-menu { top: auto; right: var(--gpui-chipGap); bottom: calc(100% + var(--gpui-navGap)); min-width: var(--gpui-searchRestWidth); padding: var(--gpui-navGap); border-radius: var(--gpui-searchRadius); }
+.panel-menu-group { display: flex; flex-direction: column; }
+.panel-footer .panel-menu button { justify-content: flex-start; gap: var(--gpui-searchIconInset); width: auto; height: var(--gpui-iconButtonSize); padding: 0 var(--gpui-searchIconInset); border-radius: var(--gpui-chipRadius); color: var(--gpui-textSecondary); font-size: var(--gpui-categoryFontSize); white-space: nowrap; }
+.panel-footer .panel-menu button .gpui-align-icon { color: var(--gpui-textMuted); }
+.panel-menu hr { margin: var(--gpui-navGap) var(--gpui-chipGap); border: 0; border-top: var(--gpui-rowDividerWidth) solid var(--gpui-border); }
+.panel-footer .is-refreshing .gpui-align-icon { animation: panel-refresh var(--gpui-scrollbar-fadeOutMs) ease-out; }
+@keyframes panel-refresh { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .panel-footer .is-refreshing .gpui-align-icon { animation: none; } }

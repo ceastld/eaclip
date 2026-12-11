@@ -1,0 +1,57 @@
+/* 2026-10-28 file menu open/close proposals: B pinned columns, C inline tree (fixed samples). */
+.fmx-hint-chevron { display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; border: 1px solid var(--gpui-border); border-radius: 3px; vertical-align: -3px; }
+.fmx-hint-chevron .gpui-align-icon { vertical-align: 0 !important; }
+
+/* The arrow is its own target: name = go there, arrow = look inside and fold again. */
+.fmx-pin { position: relative; display: inline-flex; flex: none; align-self: stretch; align-items: center; justify-content: center; width: 26px; margin-right: -6px; border-radius: 4px; color: var(--gpui-textMuted); cursor: pointer; }
+.fmx-pin::before { content: ""; position: absolute; left: 0; top: 7px; bottom: 7px; width: 1px; background: var(--gpui-border); opacity: 0; }
+.fm-row:hover .fmx-pin::before, .fm-row:focus-visible .fmx-pin::before { opacity: 1; }
+.fmx-pin:hover { color: var(--gpui-text); background: color-mix(in srgb, var(--gpui-text) 9%, transparent); }
+.fmx-pin:hover::before { opacity: 0 !important; }
+.fmx-pin.is-on { color: var(--gpui-accent); }
+.fmx-pin.is-on:hover { background: color-mix(in srgb, var(--gpui-accent) 16%, transparent); }
+.fmx-pin > .gpui-align-icon { transition: transform 140ms ease; }
+.fmx-pin.is-on > .gpui-align-icon { transform: rotate(180deg); }
+.fm-row.is-pinned { background: color-mix(in srgb, var(--gpui-accent) 14%, transparent); box-shadow: inset 2px 0 0 var(--gpui-accent); }
+.fm-row.is-pinned > .gpui-align-icon:first-child { color: var(--gpui-accent); }
+
+/* B: a peek is a floating cascade; pinned, the same element docks full height. */
+.fmx-root.is-browsing { box-shadow: 0 6px 18px -10px rgb(0 0 0 / .22); }
+.fmx-col.is-pinned { display: flex; flex-direction: column; padding: 0; overflow: hidden; }
+.fmx-col-header { display: flex; flex: none; align-items: center; gap: 7px; height: 34px; padding: 0 5px 0 10px; border-bottom: 1px solid var(--gpui-border); }
+.fmx-col-header > .gpui-align-icon { flex: none; color: var(--gpui-accent); }
+.fmx-col-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.fmx-col-count { flex: none; font-size: .86em; color: var(--gpui-textMuted); font-variant-numeric: tabular-nums; }
+.fmx-col-header > button { display: inline-flex; flex: none; align-items: center; justify-content: center; height: 24px; border: 0; border-radius: 4px; cursor: pointer; }
+.fmx-col-go { padding: 0 9px; color: var(--gpui-accent) !important; background: color-mix(in srgb, var(--gpui-accent) 12%, transparent); font-size: 11px !important; font-weight: 500; }
+.fmx-col-go:hover { background: color-mix(in srgb, var(--gpui-accent) 22%, transparent); }
+.fmx-col-close { width: 24px; color: var(--gpui-textMuted) !important; background: transparent; }
+.fmx-col-close:hover { color: var(--gpui-text) !important; background: var(--gpui-hover); }
+.fmx-col-body { flex: 1; min-height: 0; overflow: hidden auto; padding: 4px; scrollbar-width: thin; scrollbar-color: var(--gpui-scrollbarThumb) transparent; }
+.fmx-spine { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 10px 0; color: var(--gpui-textSecondary) !important; cursor: pointer; }
+.fmx-spine > .gpui-align-icon { flex: none; color: var(--gpui-accent); }
+.fmx-spine > span { overflow: hidden; writing-mode: vertical-rl; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.fmx-spine:hover { color: var(--gpui-text) !important; background: color-mix(in srgb, var(--gpui-hover) 60%, var(--gpui-background)); }
+
+/* C: an open folder sticks to the top while its children scroll beneath it. */
+/* No top padding: stuck rows start at the edge, so nothing peeks out above them. */
+.fmx-tree { padding-top: 0; overscroll-behavior: contain; }
+.fmx-tree > .fmx-node:first-child { margin-top: 4px; }
+.fmx-node { position: relative; }
+.fmx-tree-row.is-expanded { position: sticky; background: var(--gpui-background); }
+.fmx-tree-row.is-expanded:hover, .fmx-tree-row.is-expanded:focus-visible { background: color-mix(in srgb, var(--gpui-text) 7%, var(--gpui-background)); }
+.fmx-tree-row.is-expanded > .gpui-align-icon:first-child { color: var(--gpui-accent); }
+.fmx-children { position: relative; }
+.fmx-children::before { content: ""; position: absolute; left: var(--fmx-guide); top: 2px; bottom: 6px; width: 1px; background: color-mix(in srgb, var(--gpui-border) 85%, transparent); pointer-events: none; }
+.fmx-expand.is-on > .gpui-align-icon { transform: rotate(90deg); }
+.fmx-fold-all { flex: none; height: 19px; margin-left: 6px; padding: 0 8px; border: 1px solid var(--gpui-border); border-radius: 999px; color: var(--gpui-textSecondary); background: var(--gpui-background); font-size: 11px; cursor: pointer; pointer-events: auto; }
+.fmx-fold-all:hover { color: var(--gpui-text); background: var(--gpui-hover); }
+
+@media (prefers-reduced-motion: no-preference) {
+  .fmx-col { transition: left 170ms ease, top 170ms ease, width 170ms ease, height 170ms ease; }
+  .fmx-col-header { animation: fmx-header 150ms ease-out; }
+  .fmx-tree { transition: width 160ms ease; }
+  .fmx-children { animation: fmx-unfold 140ms ease-out; }
+}
+@keyframes fmx-header { from { opacity: 0; margin-top: -34px; } }
+@keyframes fmx-unfold { from { opacity: 0; transform: translateY(-4px); } }

@@ -1,0 +1,63 @@
+/* Proposed settings geometry, isolated from product routes until approved. */
+.settings-preview {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  grid-template-rows: var(--settings-preview-captionHeight) minmax(0, 1fr) var(--settings-preview-footerHeight);
+  font-size: var(--settings-preview-fontSize);
+  line-height: var(--settings-preview-bodyLineHeight);
+  user-select: none;
+}
+.settings-preview-caption { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; background: var(--gpui-surface); border-bottom: 1px solid var(--gpui-border); }
+.settings-preview-title { display: flex; align-items: center; padding-inline: var(--settings-preview-contentPaddingX); font-weight: 600; }
+.settings-preview-toolbar { display: flex; align-items: center; min-width: 0; gap: var(--settings-preview-searchGap); padding-left: var(--settings-preview-contentPaddingX); padding-right: var(--settings-preview-sidebarPadding); }
+.settings-preview-search { display: flex; align-items: center; flex: 0 1 var(--settings-preview-searchWidth); min-width: 0; height: var(--settings-preview-searchHeight); gap: var(--settings-preview-searchInnerGap); padding: 0 var(--settings-preview-searchPadding); border: 1px solid var(--gpui-border); border-radius: var(--settings-preview-searchRadius); color: var(--gpui-textMuted); background: var(--gpui-searchBackground); box-shadow: 0 0 0 var(--settings-preview-focusRingWidth) transparent; cursor: text; transition: border-color var(--settings-preview-focusMs), box-shadow var(--settings-preview-focusMs), background-color var(--settings-preview-focusMs); }
+.settings-preview-search:hover { border-color: var(--gpui-borderSecondary); }
+.settings-preview-search:focus-within { border-color: color-mix(in srgb, var(--gpui-accent) var(--settings-preview-focusBorderPercent), var(--gpui-border)); background: var(--gpui-surface); box-shadow: 0 0 0 var(--settings-preview-focusRingWidth) color-mix(in srgb, var(--gpui-accent) var(--settings-preview-focusRingPercent), transparent); }
+.settings-preview .settings-preview-search input { flex: 1; width: 0; min-width: 0; height: 100%; padding: 0; border: 0; outline: 0; border-radius: 0; box-shadow: none; background: transparent; color: var(--gpui-text); font-size: var(--settings-preview-searchFontSize); caret-color: var(--gpui-accent); }
+.settings-preview .settings-preview-search input:focus, .settings-preview .settings-preview-search input:focus-visible { border: 0; outline: 0; box-shadow: none; }
+.settings-preview-search input::placeholder { color: var(--gpui-textMuted); opacity: var(--settings-preview-placeholderOpacity); }
+.settings-preview-search button, .settings-preview-close { display: flex; align-items: center; justify-content: center; flex: 0 0 var(--settings-preview-actionSize); width: var(--settings-preview-actionSize); height: var(--settings-preview-actionSize); padding: 0; border: 0; border-radius: var(--settings-preview-actionRadius); background: transparent; color: var(--gpui-textMuted); }
+.settings-preview-search button:hover, .settings-preview-close:hover { background: var(--gpui-hover); color: var(--gpui-text); }
+.settings-preview-search .is-hidden { visibility: hidden; }
+.settings-preview-drag { flex: 1; min-width: var(--settings-preview-dragMinWidth); height: 100%; }
+.settings-preview-sidebar { min-width: var(--settings-preview-sidebarMinWidth); padding: var(--settings-preview-sidebarPaddingY) var(--settings-preview-sidebarPadding); overflow-y: auto; border-right: 1px solid var(--gpui-border); background: var(--gpui-background); scrollbar-width: thin; }
+.settings-preview-sidebar nav { display: flex; flex-direction: column; gap: var(--settings-preview-navigationGap); }
+.settings-preview .settings-preview-nav-item { position: relative; display: grid; grid-template-columns: var(--settings-preview-iconSize) minmax(var(--settings-preview-navigationLabelMinChars), max-content) minmax(var(--settings-preview-countWidth), max-content); align-items: center; column-gap: var(--settings-preview-navigationInnerGap); flex: none; height: var(--settings-preview-navigationHeight); padding: 0 var(--settings-preview-navigationPaddingX); border: 0; border-radius: var(--settings-preview-navigationRadius); background: transparent; color: var(--gpui-textSecondary); text-align: left; font-size: inherit; line-height: inherit; }
+.settings-preview-nav-item:hover { background: var(--gpui-hover); }
+.settings-preview .settings-preview-nav-item.is-active { background: color-mix(in srgb, var(--gpui-neutralActive) var(--settings-preview-selectionPercent), var(--gpui-background)); color: var(--gpui-text); }
+.settings-preview-nav-item.is-active::before { content: ""; position: absolute; left: 0; top: 50%; transform: translateY(-50%); width: var(--settings-preview-markerWidth); height: var(--settings-preview-markerHeight); background: var(--gpui-accent); border-radius: var(--settings-preview-markerWidth); }
+.settings-preview-nav-item.is-active > .gpui-align-icon { color: var(--gpui-accent); }
+/* Measure the semibold label even when idle, so changing selection never shifts the sidebar. */
+.settings-preview-nav-label { display: grid; white-space: nowrap; }
+.settings-preview-nav-label > span, .settings-preview-nav-label::after { grid-area: 1 / 1; }
+.settings-preview-nav-label::after { content: attr(data-label); visibility: hidden; font-weight: 600; }
+.settings-preview-nav-item.is-active .settings-preview-nav-label > span { font-weight: 600; }
+.settings-preview-count { visibility: hidden; text-align: right; font-size: var(--settings-preview-countFontSize); font-variant-numeric: tabular-nums; color: var(--gpui-textMuted); }
+.settings-preview-count.is-visible { visibility: visible; }
+.settings-preview-body { min-width: 0; min-height: 0; padding: var(--settings-preview-contentPaddingY) var(--settings-preview-contentPaddingX); overflow: auto; scrollbar-width: thin; }
+.settings-preview-group + .settings-preview-group { margin-top: var(--settings-preview-contentPaddingY); }
+.settings-preview-field-group + .settings-preview-field-group { margin-top: var(--settings-preview-contentPaddingY); }
+.settings-preview h2 { margin: 0 0 var(--settings-preview-groupGap); color: var(--gpui-text); font-size: var(--settings-preview-groupFontSize); font-weight: 600; }
+.settings-preview .settings-preview-search-heading { line-height: 1.5; overflow-wrap: anywhere; }
+.settings-preview-search-page { color: var(--gpui-textMuted); font-weight: 500; }
+.settings-preview-search-separator { color: var(--gpui-textMuted); font-weight: 400; }
+.settings-preview-card { padding: var(--settings-preview-cardInset); border: 1px solid var(--gpui-border); border-radius: var(--settings-preview-cardRadius); background: var(--gpui-surface); }
+.settings-preview-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--settings-preview-rowGap); min-height: var(--settings-preview-rowHeight); padding: var(--settings-preview-rowPaddingY) var(--settings-preview-rowPaddingX); }
+.settings-preview-row + .settings-preview-row { border-top: 1px solid color-mix(in srgb, var(--gpui-border) 60%, transparent); }
+.settings-preview-field-title { display: flex; align-items: center; gap: var(--settings-preview-helpGap); min-width: 0; }
+.settings-preview-field-title label { min-width: 0; overflow-wrap: break-word; }
+.settings-preview-help { display: inline-flex; justify-content: center; align-items: center; flex: 0 0 var(--settings-preview-helpSize); width: var(--settings-preview-helpSize); height: var(--settings-preview-helpSize); padding: 0; border: 1px solid var(--gpui-borderSecondary); border-radius: 50%; color: var(--gpui-textMuted); background: transparent; font-size: var(--settings-preview-helpFontSize); line-height: 1; }
+.settings-preview-field-help { grid-column: 1 / -1; margin: 0; color: var(--gpui-textMuted); font-size: var(--settings-preview-descriptionFontSize); }
+.settings-preview-switch { display: flex; align-items: center; width: var(--settings-preview-switchWidth); height: var(--settings-preview-switchHeight); padding: var(--settings-preview-switchPadding); border: 0; border-radius: var(--settings-preview-switchHeight); background: var(--gpui-borderSecondary); }
+.settings-preview-switch > span { width: var(--settings-preview-switchThumb); height: var(--settings-preview-switchThumb); border-radius: 50%; background: var(--gpui-surface); }
+.settings-preview-switch.is-on { justify-content: flex-end; background: var(--gpui-accent); }
+.settings-preview .settings-preview-number { width: var(--settings-preview-numberWidth); height: var(--settings-preview-controlHeight); padding: 0 var(--settings-preview-numberPadding); border: 1px solid var(--gpui-border); border-radius: var(--settings-preview-controlRadius); background: var(--gpui-searchBackground); color: var(--gpui-text); font-size: inherit; }
+.settings-preview-intro { margin-top: var(--settings-preview-contentPaddingY); }
+.settings-preview-intro p, .settings-preview-empty { margin: 0; color: var(--gpui-textMuted); font-size: var(--settings-preview-descriptionFontSize); line-height: var(--settings-preview-descriptionLineHeight); }
+.settings-preview-intro button { display: inline-flex; align-items: center; gap: var(--settings-preview-helpGap); margin-top: var(--settings-preview-groupGap); min-height: var(--settings-preview-controlHeight); padding: 0 var(--settings-preview-numberPadding); border: 1px solid var(--gpui-border); border-radius: var(--settings-preview-controlRadius); background: var(--gpui-surface); font-size: var(--settings-preview-descriptionFontSize); }
+.settings-preview-footer { display: flex; align-items: center; grid-column: 1 / -1; gap: var(--settings-preview-footerGap); padding: 0 var(--settings-preview-contentPaddingX); border-top: 1px solid var(--gpui-border); background: var(--gpui-surface); font-size: var(--settings-preview-descriptionFontSize); color: var(--gpui-textMuted); }
+.settings-preview-footer > span:nth-child(2) { flex: 1; }
+.settings-preview-saved { display: flex; align-items: center; gap: var(--settings-preview-helpGap); }
+.settings-preview-footer button { padding: 0; border: 0; background: transparent; color: var(--gpui-textSecondary); font-size: inherit; }
+.settings-preview-footer button:disabled { opacity: .4; cursor: default; }
+@media (prefers-reduced-motion: reduce) { .settings-preview-search { transition: none; } }

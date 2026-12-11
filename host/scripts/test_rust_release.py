@@ -29,7 +29,7 @@ class PlanTests(unittest.TestCase):
         (self.root / 'host/Cargo.toml').write_text('[workspace.package]\nversion="0.31.16"\n')
         (self.root / 'host/launcher-compatibility.json').write_text(json.dumps({
             'requiredLauncherVersion': '0.31.7.0', 'arm64RequiredLauncherVersion': '0.31.14.1'}))
-        notes = self.root / 'release-notes/public/rust-v0.31.16.md'
+        notes = self.root / 'release-notes/rust-v0.31.16.md'
         notes.parent.mkdir(parents=True)
         notes.write_text('# ClipHost 0.31.16\n\n- Reviewed change.\n', encoding='utf-8')
         self.registry = self.root.parent / 'workspace/registry.yaml'
@@ -77,14 +77,14 @@ class PlanTests(unittest.TestCase):
         self.assertNotEqual(release.git(self.root, 'rev-parse', 'HEAD'), plan['sourceCommit'])
         self.assertTrue(plan['sourceTagMatchedAtPlan'])
 
-    def test_legacy_private_source_plan_remains_readable(self):
-        self.profile['sourceRepository'] = 'ceastld/CeaQuickerTools'
-        (self.root / release.PROFILE).write_text(json.dumps(self.profile), encoding='utf-8')
-        plan, path = self.plan()
-        self.assertEqual('ceastld/CeaQuickerTools', release.load_plan(path, self.root)[0]['profile']['sourceRepository'])
-        # Updating the current profile does not rewrite or invalidate a frozen plan.
-        self.profile['sourceRepository'] = 'ceastld/eaclip'
-        (self.root / release.PROFILE).write_text(json.dumps(self.profile), encoding='utf-8')
+    def test_selected_old_tag_reads_historical_notes(self):
+        (self.root / 'release-notes/public').mkdir()
+        self.run_git('mv', 'release-notes/rust-v0.31.16.md', 'release-notes/public/rust-v0.31.16.md')
+        self.run_git('-c', 'user.name=Release test', '-c', 'user.email=release-test@example.invalid',
+                     'commit', '-qm', 'historical notes layout')
+        self.run_git('tag', 'old-notes-layout')
+        plan, path = self.plan(source_ref='old-notes-layout')
+        self.assertEqual('release-notes/public/rust-v{version}.md', plan['profile']['publicNotesPattern'])
         self.assertEqual(plan, release.load_plan(path, self.root)[0])
 
     def test_selected_old_tag_uses_legacy_paths_and_keeps_frozen_plan_readable(self):

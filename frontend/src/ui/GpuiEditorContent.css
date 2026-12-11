@@ -1,0 +1,89 @@
+.gpui-editor-content-host { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
+.gpui-editor-content-root, .gpui-editor-content-text { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; min-height: 0; gap: var(--gpui-editor-contentGap); overflow: hidden; }
+.gpui-editor-content-host button { display: inline-flex; align-items: center; justify-content: center; gap: var(--gpui-editor-contentControlGap); min-width: var(--gpui-editor-contentControlHeight); height: var(--gpui-editor-contentControlHeight); padding: 0 var(--gpui-editor-contentControlPaddingX); color: var(--gpui-textSecondary, var(--gpui-text)); background: var(--gpui-surface); border: var(--gpui-standardRowBorderWidth) solid var(--gpui-border); border-radius: var(--gpui-editor-contentControlRadius); font: inherit; font-size: var(--gpui-smallFontSize); cursor: pointer; }
+.gpui-editor-content-host button:hover { background: var(--gpui-hover); color: var(--gpui-text); }
+.gpui-editor-content-host button:focus-visible { outline: var(--gpui-editor-focusRingWidth) solid var(--gpui-accent); outline-offset: var(--gpui-editor-focusRingOffset); }
+.gpui-editor-content-host button:disabled { cursor: default; opacity: .35; }
+.gpui-editor-content-host input, .gpui-editor-content-host textarea { width: 100%; min-width: 0; box-sizing: border-box; padding: var(--gpui-editor-contentInputPaddingY) var(--gpui-editor-controlPaddingX); color: var(--gpui-text); background: var(--gpui-surface); border: var(--gpui-standardRowBorderWidth) solid var(--gpui-border); border-radius: var(--gpui-editor-contentControlRadius); font: inherit; line-height: 1.65; outline: none; user-select: text; }
+.gpui-editor-content-host input { min-height: var(--gpui-editor-contentInputHeight); }
+.gpui-editor-content-host textarea { display: block; resize: none; }
+.gpui-editor-content-host input:focus, .gpui-editor-content-host textarea:focus { border-color: var(--gpui-accent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--gpui-accent) 14%, transparent); }
+.gpui-editor-content-host input::placeholder, .gpui-editor-content-host textarea::placeholder { color: var(--gpui-textMuted); }
+.gpui-editor-content-field { display: flex; flex-direction: column; gap: var(--gpui-editor-contentFieldGap); min-width: 0; min-height: 0; }
+.gpui-editor-content-field-grow { flex: 1 1 auto; }
+.gpui-editor-content-field-grow > textarea { flex: 1 1 auto; min-height: var(--gpui-editor-contentBodyMinHeight); }
+.gpui-editor-content-field-head, .gpui-editor-content-toolbar { display: flex; flex: 0 0 auto; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--gpui-editor-contentFieldGap); min-width: 0; }
+.gpui-editor-content-field-head { color: var(--gpui-textSecondary, var(--gpui-text)); font-size: var(--gpui-smallFontSize); }
+.gpui-editor-content-stats, .gpui-editor-content-field-head small { color: var(--gpui-textMuted); font-size: var(--gpui-smallFontSize); font-variant-numeric: tabular-nums; font-weight: 400; }
+.gpui-editor-content-note { flex: 0 0 auto; margin: 0; color: var(--gpui-textMuted); font-size: var(--gpui-smallFontSize); line-height: 1.65; overflow-wrap: anywhere; }
+.gpui-editor-content-text-mono textarea, .gpui-editor-content-bulk textarea { font-family: Consolas, "Cascadia Code", ui-monospace, monospace; font-size: var(--gpui-editor-contentDetailFontSize); line-height: 1.7; tab-size: 2; }
+.gpui-editor-content-tabs { display: flex; flex: 0 0 auto; align-items: center; gap: var(--gpui-editor-contentTabGap); align-self: flex-start; max-width: 100%; padding: var(--gpui-editor-contentTabPadding); background: var(--gpui-secondary); border: var(--gpui-standardRowBorderWidth) solid var(--gpui-border); border-radius: var(--gpui-editor-contentCardRadius); }
+.gpui-editor-content-tabs button { min-width: 0; height: var(--gpui-editor-contentTabHeight); padding: 0 var(--gpui-editor-controlPaddingX); border: none; background: transparent; white-space: nowrap; }
+.gpui-editor-content-tabs button[aria-pressed="true"] { color: var(--gpui-text); background: var(--gpui-surface); box-shadow: 0 1px 3px #00000014; }
+.gpui-editor-content-tabs button[aria-pressed="true"]:hover { background: var(--gpui-surface); }
+.gpui-editor-content-rich { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; min-height: 0; }
+.gpui-editor-content-rich-placeholder { flex: 1 1 auto; min-height: var(--gpui-editor-contentBodyMinHeight); border: var(--gpui-standardRowBorderWidth) solid var(--gpui-border); border-radius: var(--gpui-editor-contentControlRadius); background: var(--gpui-surface); }
+.gpui-editor-content-rich .clip-item-html-rich { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; min-height: 0; }
+.gpui-editor-content-rich .clip-item-html-rich .quill { flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.gpui-editor-content-rich .ql-toolbar.ql-snow { flex: 0 0 auto; overflow: visible; padding: var(--gpui-editor-richToolbarPaddingY) var(--gpui-editor-richToolbarPaddingX); border: var(--gpui-standardRowBorderWidth) solid var(--gpui-border); border-bottom: none; border-radius: var(--gpui-editor-contentControlRadius) var(--gpui-editor-contentControlRadius) 0 0; background: var(--gpui-secondary); }
+.gpui-editor-content-rich .ql-snow.ql-toolbar .ql-formats { margin-right: var(--gpui-editor-richToolbarGroupGap); }
+.gpui-editor-content-rich .ql-snow.ql-toolbar button { display: inline-block; width: var(--gpui-editor-richToolWidth); min-width: 0; height: var(--gpui-editor-richToolHeight); padding: var(--gpui-editor-richToolPaddingY) var(--gpui-editor-richToolPaddingX); border: none; border-radius: var(--gpui-editor-richToolRadius); }
+.gpui-editor-content-rich .ql-snow.ql-toolbar button:hover { background: var(--gpui-hover); }
+.gpui-editor-content-rich .ql-container.ql-snow { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; border: var(--gpui-standardRowBorderWidth) solid var(--gpui-border); border-radius: 0 0 var(--gpui-editor-contentControlRadius) var(--gpui-editor-contentControlRadius); background: var(--gpui-surface); color: var(--gpui-text); font: inherit; }
+.gpui-editor-content-rich .ql-editor { flex: 1 1 auto; min-height: 0; padding: var(--gpui-editor-richPaddingY) var(--gpui-editor-richPaddingX); color: var(--gpui-text); line-height: 1.75; }
+.gpui-editor-content-rich .ql-editor h1, .gpui-editor-content-rich .ql-editor h2, .gpui-editor-content-rich .ql-editor h3 { line-height: 1.5; margin-bottom: var(--gpui-editor-richParagraphGap); }
+.gpui-editor-content-rich .ql-editor p, .gpui-editor-content-rich .ql-editor ul, .gpui-editor-content-rich .ql-editor ol { margin-bottom: var(--gpui-editor-richParagraphGap); }
+.gpui-editor-content-rich .ql-editor blockquote { border-left-color: var(--gpui-border); color: var(--gpui-textSecondary, var(--gpui-textMuted)); }
+.gpui-editor-content-rich .ql-editor a { color: var(--gpui-accent); }
+.gpui-editor-content-rich .ql-editor.ql-blank::before { color: var(--gpui-textMuted); font-style: normal; }
+.gpui-editor-content-rich .ql-snow .ql-stroke { stroke: var(--gpui-textSecondary, var(--gpui-text)); }
+.gpui-editor-content-rich .ql-snow .ql-fill { fill: var(--gpui-textSecondary, var(--gpui-text)); }
+.gpui-editor-content-rich .ql-snow .ql-picker { color: var(--gpui-textSecondary, var(--gpui-text)); }
+.gpui-editor-content-rich .ql-snow .ql-picker-options, .gpui-editor-content-rich .ql-snow .ql-tooltip { color: var(--gpui-text); background: var(--gpui-surface); border-color: var(--gpui-border); box-shadow: 0 3px 10px #00000024; }
+.gpui-editor-content-im-document { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; gap: var(--gpui-editor-imContentGap); overflow: auto; padding: var(--gpui-editor-imContentPadding); border: var(--gpui-standardRowBorderWidth) solid var(--gpui-border); border-radius: var(--gpui-editor-contentControlRadius); background: var(--gpui-surface); }
+.gpui-editor-content-im-text { display: flex; flex: 0 0 auto; flex-direction: column; gap: var(--gpui-editor-fieldGap); }
+.gpui-editor-content-im-text > span { color: var(--gpui-textMuted); font-size: var(--gpui-smallFontSize); }
+.gpui-editor-content-im-text textarea { padding: var(--gpui-editor-imTextPaddingY) var(--gpui-editor-imTextPaddingX); border-color: transparent; background: transparent; }
+.gpui-editor-content-im-text textarea:hover { border-color: var(--gpui-border); }
+.gpui-editor-content-im-text textarea:focus { border-color: var(--gpui-accent); }
+.gpui-editor-content-im-object { flex: 0 0 auto; margin: 0; border: var(--gpui-standardRowBorderWidth) solid var(--gpui-border); border-radius: var(--gpui-editor-contentControlRadius); overflow: hidden; }
+.gpui-editor-content-im-object img { display: block; width: 100%; max-height: var(--gpui-editor-imImageMaxHeight); object-fit: contain; background: var(--gpui-secondary); }
+.gpui-editor-content-im-object figcaption { display: flex; align-items: center; justify-content: space-between; gap: var(--gpui-editor-imCaptionGap); padding: var(--gpui-editor-imCaptionPaddingY) var(--gpui-editor-controlPaddingX); color: var(--gpui-textMuted); font-size: var(--gpui-smallFontSize); }
+.gpui-editor-content-im-object figcaption > span { display: inline-flex; align-items: center; gap: var(--gpui-editor-imCaptionIconGap); min-width: 0; overflow-wrap: anywhere; }
+.gpui-editor-content-im-object figcaption small { flex: 0 0 auto; font-size: var(--gpui-editor-contentMicroFontSize); }
+.gpui-editor-content-object-placeholder { display: flex; align-items: center; justify-content: center; height: var(--gpui-editor-contentEmptyMinHeight); color: var(--gpui-textMuted); background: var(--gpui-secondary); }
+.gpui-editor-content-toolbar-actions { display: flex; align-items: center; gap: var(--gpui-editor-contentControlGap); margin-left: auto; }
+.gpui-editor-content-section-label { color: var(--gpui-textSecondary, var(--gpui-text)); font-size: var(--gpui-smallFontSize); }
+.gpui-editor-content-section-label small { margin-left: var(--gpui-editor-contentControlGap); color: var(--gpui-textMuted); font-size: var(--gpui-smallFontSize); }
+.gpui-editor-content-file-list { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; gap: var(--gpui-editor-fileListGap); padding: var(--gpui-standardRowBorderWidth); overflow: auto; }
+.gpui-editor-content-file-row { flex: 0 0 auto; min-width: 0; padding: var(--gpui-editor-contentInputPaddingY) var(--gpui-editor-controlPaddingX); border: var(--gpui-standardRowBorderWidth) solid var(--gpui-border); border-radius: var(--gpui-editor-contentCardRadius); background: var(--gpui-surface); }
+.gpui-editor-content-file-head { display: flex; align-items: center; gap: var(--gpui-editor-contentFieldGap); min-width: 0; margin-bottom: var(--gpui-editor-fileHeadGap); color: var(--gpui-textSecondary, var(--gpui-text)); }
+.gpui-editor-content-file-head strong { flex: 1 1 auto; min-width: 0; font-size: var(--gpui-editor-contentDetailFontSize); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gpui-editor-content-file-actions { display: flex; flex: 0 0 auto; gap: var(--gpui-editor-fileActionGap); }
+.gpui-editor-content-file-actions button { width: var(--gpui-editor-fileActionSize); min-width: 0; height: var(--gpui-editor-fileActionSize); padding: 0; border: none; background: transparent; color: var(--gpui-textMuted); }
+.gpui-editor-content-file-actions button.gpui-editor-content-remove:hover { color: var(--gpui-error, #d96161); }
+.gpui-editor-content-file-path input { min-height: var(--gpui-editor-filePathHeight); padding: var(--gpui-editor-filePathPaddingY) var(--gpui-editor-filePathPaddingX); background: var(--gpui-secondary); border-color: transparent; font-size: var(--gpui-smallFontSize); }
+.gpui-editor-content-file-path input:hover { border-color: var(--gpui-border); }
+.gpui-editor-content-bulk { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; gap: var(--gpui-editor-fileBulkGap); }
+.gpui-editor-content-bulk > .gpui-editor-content-toolbar { align-items: flex-start; }
+.gpui-editor-content-bulk .gpui-editor-content-note { flex: 1 1 var(--gpui-editor-fileBulkNoteMinWidth); }
+.gpui-editor-content-image .pan-zoom-image-viewer { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; }
+.gpui-editor-content-image .pan-zoom-image-viewer-viewport { flex: 1 1 auto; min-height: var(--gpui-editor-imageViewportMinHeight); height: auto; max-height: none; border: var(--gpui-standardRowBorderWidth) solid var(--gpui-border); border-radius: var(--gpui-editor-contentCardRadius); background-color: var(--gpui-surface); background-image: linear-gradient(45deg, var(--gpui-secondary) 25%, transparent 25%), linear-gradient(-45deg, var(--gpui-secondary) 25%, transparent 25%), linear-gradient(45deg, transparent 75%, var(--gpui-secondary) 75%), linear-gradient(-45deg, transparent 75%, var(--gpui-secondary) 75%); background-size: var(--gpui-editor-imageCheckerSize) var(--gpui-editor-imageCheckerSize); background-position: 0 0, 0 calc(var(--gpui-editor-imageCheckerSize) / 2), calc(var(--gpui-editor-imageCheckerSize) / 2) calc(var(--gpui-editor-imageCheckerSize) / -2), calc(var(--gpui-editor-imageCheckerSize) / -2) 0; }
+.gpui-editor-content-image .pan-zoom-image-viewer-toolbar { flex-wrap: nowrap; gap: var(--gpui-editor-imageToolbarGap); bottom: var(--gpui-editor-imageToolbarOffset); padding: var(--gpui-editor-imageToolbarPaddingY) var(--gpui-editor-imageToolbarPaddingX); border: var(--gpui-standardRowBorderWidth) solid var(--gpui-border); border-radius: var(--gpui-editor-contentCardRadius); background: color-mix(in srgb, var(--gpui-surface) 95%, transparent); box-shadow: 0 2px 9px #00000020; }
+.gpui-editor-content-image .pan-zoom-image-viewer-tool { height: var(--gpui-editor-contentTabHeight); padding: 0 var(--gpui-editor-imageToolPaddingX); background: transparent; border-color: transparent; color: var(--gpui-text); font-size: var(--gpui-smallFontSize); }
+.gpui-editor-content-image .pan-zoom-image-viewer-pct { min-width: var(--gpui-editor-imagePercentMinWidth); color: var(--gpui-textMuted); font-size: var(--gpui-smallFontSize); }
+.gpui-editor-content-reference { display: flex; flex: 0 0 auto; align-items: center; gap: var(--gpui-editor-contentGap); min-width: 0; padding: var(--gpui-editor-referencePadding); border: var(--gpui-standardRowBorderWidth) solid var(--gpui-border); border-radius: var(--gpui-editor-contentCardRadius); background: var(--gpui-secondary); }
+.gpui-editor-content-reference-icon { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; width: var(--gpui-editor-referenceIconSize); height: var(--gpui-editor-referenceIconSize); color: var(--gpui-textSecondary, var(--gpui-text)); background: var(--gpui-surface); border: var(--gpui-standardRowBorderWidth) solid var(--gpui-border); border-radius: var(--gpui-editor-contentCardRadius); }
+.gpui-editor-content-reference > div { display: flex; flex: 1 1 auto; flex-direction: column; gap: var(--gpui-editor-fieldGap); min-width: 0; }
+.gpui-editor-content-reference strong { font-size: var(--gpui-editor-contentDetailFontSize); font-weight: 500; overflow-wrap: anywhere; }
+.gpui-editor-content-reference > div > span, .gpui-editor-content-reference > small { color: var(--gpui-textMuted); font-size: var(--gpui-smallFontSize); }
+.gpui-editor-content-folder-list { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; overflow: auto; border: var(--gpui-standardRowBorderWidth) solid var(--gpui-border); border-radius: var(--gpui-editor-contentCardRadius); background: var(--gpui-surface); }
+.gpui-editor-content-folder-item { display: flex; flex: 0 0 auto; align-items: center; gap: var(--gpui-editor-contentGap); min-height: var(--gpui-editor-folderRowHeight); padding: var(--gpui-editor-folderRowPaddingY) var(--gpui-editor-folderRowPaddingX); border-bottom: var(--gpui-standardRowBorderWidth) solid var(--gpui-border); }
+.gpui-editor-content-folder-item:last-child { border-bottom: none; }
+.gpui-editor-content-folder-item > .gpui-align-icon { flex: 0 0 auto; color: var(--gpui-textMuted); }
+.gpui-editor-content-folder-item > span:not(.gpui-align-icon) { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.gpui-editor-content-folder-item > small { flex: 0 0 auto; color: var(--gpui-textMuted); font-size: var(--gpui-editor-contentMicroFontSize); }
+.gpui-editor-content-empty { display: flex; flex: 1 1 auto; flex-direction: column; align-items: center; justify-content: center; gap: var(--gpui-editor-contentEmptyGap); min-height: var(--gpui-editor-contentEmptyMinHeight); padding: var(--gpui-editor-contentEmptyPaddingY) var(--gpui-editor-contentEmptyPaddingX); color: var(--gpui-textMuted); text-align: center; }
+.gpui-editor-content-empty p { margin: 0; font-size: var(--gpui-editor-contentDetailFontSize); line-height: 1.7; }
+.gpui-editor-content-readonly pre { flex: 1 1 auto; min-height: 0; margin: 0; padding: var(--gpui-editor-contentReadonlyPadding); overflow: auto; color: var(--gpui-textSecondary, var(--gpui-text)); background: var(--gpui-secondary); border: var(--gpui-standardRowBorderWidth) solid var(--gpui-border); border-radius: var(--gpui-editor-contentControlRadius); font: var(--gpui-editor-contentDetailFontSize)/1.7 Consolas, ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.gpui-editor-content-sr-only { position: absolute; width: var(--gpui-standardRowBorderWidth); height: var(--gpui-standardRowBorderWidth); margin: calc(-1 * var(--gpui-standardRowBorderWidth)); padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }

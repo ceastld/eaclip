@@ -1,0 +1,5 @@
+.gpui-favorite-content { display: flex; flex: 1 1 auto; min-width: 0; flex-direction: column; gap: 4px; --gpui-standard-text-lines: 1; --gpui-standard-text-weight: 400; }
+.gpui-favorite-content[data-detailed="true"] { --gpui-standard-text-lines: 3; }
+.gpui-favorite-content .is-link { color: var(--gpui-textSecondary); text-decoration: underline; text-underline-offset: 2px; }
+.gpui-favorite-secondary { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; white-space: pre-wrap; color: var(--gpui-textMuted); font-size: 12px; line-height: 1.5; }
+.gpui-favorite-content .gpui-standard-thumbnail { max-height: var(--list-preview-image-height, 160px); }

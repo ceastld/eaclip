@@ -1,0 +1,95 @@
+/* Item drag-out preview proposal (2026-10-27). Geometry mirrors DESKTOP / CLIP / TARGET. */
+.dpv-design { color: var(--gpui-text); font-size: 12px; }
+.dpv-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; margin-bottom: 12px; color: var(--gpui-textSecondary); }
+.dpv-toolbar label { display: inline-flex; align-items: center; gap: 6px; }
+.dpv-segmented { display: inline-flex; padding: 2px; border-radius: 7px; background: var(--gpui-secondary); }
+.dpv-segmented button { height: 26px; padding: 0 12px; border: 0; border-radius: 5px; font-size: 12px; color: var(--gpui-textSecondary) !important; background: transparent; }
+.dpv-segmented button.is-active { color: var(--gpui-text) !important; background: var(--gpui-background); box-shadow: 0 1px 2px rgb(0 0 0 / .12); font-weight: 500; }
+.dpv-range input { width: 140px; }
+.dpv-reset { height: 26px; padding: 0 10px; border: 1px solid var(--gpui-border); border-radius: 6px; color: var(--gpui-text) !important; background: var(--gpui-surface); }
+.dpv-hint { font-size: 11.5px; color: var(--gpui-textMuted); }
+
+.dpv-desktop { position: relative; overflow: hidden; border: 1px solid var(--gpui-borderSecondary); border-radius: 10px;
+  background: radial-gradient(circle at 78% 18%, color-mix(in srgb, var(--gpui-accent) 30%, transparent), transparent 42%),
+    linear-gradient(135deg, color-mix(in srgb, var(--gpui-secondary) 80%, #6b8fb8), color-mix(in srgb, var(--gpui-secondary) 70%, #b88a6b));
+  user-select: none; }
+.dpv-desktop.is-dragging { cursor: grabbing; }
+.dpv-desktop.is-over-target { cursor: copy; }
+.dpv-desktop.is-over-desktop { cursor: no-drop; }
+.dpv-desktop.is-dragging * { cursor: inherit !important; }
+
+/* The clipboard window: the real current list, clipped to its own frame. */
+.dpv-window { position: absolute; display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--gpui-border);
+  border-radius: 8px; background: var(--gpui-background); box-shadow: 0 10px 30px rgb(0 0 0 / .22); }
+.dpv-list { flex: 1; min-height: 0; overflow: hidden; padding: 0 8px; }
+.dpv-list .gpui-standard-row { cursor: grab; }
+
+/* Another program: a plain text editor accepting the drop. */
+.dpv-target { position: absolute; display: flex; flex-direction: column; overflow: hidden; border: 1px solid #c9ccd1; border-radius: 8px;
+  background: #fff; color: #1f2328; box-shadow: 0 12px 34px rgb(0 0 0 / .25); }
+.dpv-target > header { display: flex; align-items: center; gap: 8px; flex: 0 0 32px; padding: 0 12px; border-bottom: 1px solid #e3e5e8; background: #f3f4f6; font-size: 12px; color: #444; }
+.dpv-target > header i { margin-left: auto; width: 54px; height: 8px; border-radius: 4px; background: #d9dce0; }
+.dpv-app-icon { width: 14px; height: 14px; border-radius: 3px; background: linear-gradient(#5aa0ff, #2f6fd6); }
+.dpv-doc { position: relative; flex: 1; overflow: hidden; padding: 14px 18px; font: 13px/1.7 "Consolas", "Microsoft YaHei UI", monospace; }
+.dpv-doc p { margin: 0; white-space: pre-wrap; }
+.dpv-doc.is-drop { background: #f4f8ff; box-shadow: inset 0 0 0 2px #4f7cff55; }
+.dpv-inserted { margin-top: 6px; animation: dpv-in 200ms ease-out; }
+.dpv-inserted img { display: block; max-width: 240px; border-radius: 4px; }
+.dpv-inserted small { color: #888; }
+.dpv-caret { display: inline-block; width: 1px; height: 16px; margin-top: 4px; background: #1f2328; animation: dpv-blink 1s steps(1) infinite; }
+@keyframes dpv-blink { 50% { opacity: 0; } }
+@keyframes dpv-in { from { background: #dbe7ff; } }
+
+/* The preview popup: never inside either window. */
+.dpv-ghost { position: absolute; z-index: 10; pointer-events: none; }
+.dpv-ghost.is-return { transition: left 200ms cubic-bezier(.2, .8, .2, 1), top 200ms cubic-bezier(.2, .8, .2, 1), opacity 200ms; opacity: 0; }
+.dpv-ghost.is-snapshot.is-return { opacity: .9; }
+.dpv-ghost.is-drop { transition: opacity 120ms, transform 120ms; opacity: 0; transform: scale(.96); }
+.dpv-ghost.is-static { position: relative; }
+
+.dpv-snapshot { position: relative; opacity: var(--dpv-opacity); filter: drop-shadow(0 8px 18px rgb(0 0 0 / .28)); }
+/* Short rows keep their text; tall rows (images) fade over the last 64px. */
+.dpv-snapshot.is-fade .dpv-snapshot-row { --dpv-fade: linear-gradient(to bottom, #000 max(55%, calc(100% - 64px)), rgb(0 0 0 / .4));
+  -webkit-mask-image: var(--dpv-fade); mask-image: var(--dpv-fade); }
+.dpv-snapshot-row { position: relative; margin: 0 !important; padding: 0 !important; list-style: none; }
+.dpv-snapshot-row .gpui-standard-row { margin: 0; }
+.dpv-snapshot-row .gpui-standard-actions { visibility: hidden; }
+
+.dpv-layer { position: absolute; inset: 0; transform: translate(5px, 5px); border: 1px solid var(--gpui-border); border-radius: var(--gpui-standardRowRadius, 8px); background: var(--gpui-surface); opacity: .8; }
+.dpv-layer.is-back { transform: translate(10px, 10px); opacity: .55; }
+.dpv-count { position: absolute; top: -8px; right: -8px; z-index: 2; min-width: 20px; height: 20px; padding: 0 6px; box-sizing: border-box; border-radius: 10px;
+  background: var(--gpui-accent); color: #fff; font-size: 11px; font-weight: 600; line-height: 20px; text-align: center; box-shadow: 0 2px 6px rgb(0 0 0 / .25); }
+
+.dpv-card-stack { position: relative; width: max-content; max-width: 280px; }
+.dpv-card { position: relative; z-index: 1; box-sizing: border-box; min-width: 160px; max-width: 280px; padding: 9px 11px 10px; border: 1px solid var(--gpui-border);
+  border-radius: 10px; background: color-mix(in srgb, var(--gpui-surface) 94%, transparent); color: var(--gpui-text); box-shadow: 0 10px 26px rgb(0 0 0 / .26), 0 1px 3px rgb(0 0 0 / .1); }
+.dpv-card-stack .dpv-layer { border-radius: 10px; }
+.dpv-card > header { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; font-size: 11px; color: var(--gpui-textMuted); }
+.dpv-card > header.is-action { color: var(--gpui-accent); font-weight: 600; }
+.dpv-card p { margin: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; font-size: 12.5px; line-height: 1.5; word-break: break-all; }
+.dpv-card p.is-link { color: var(--gpui-accent); }
+.dpv-card figure { margin: 0; }
+.dpv-card figure img { display: block; max-width: 248px; max-height: 156px; border-radius: 6px; }
+.dpv-card figcaption { margin-top: 5px; font-size: 11px; color: var(--gpui-textMuted); }
+.dpv-card ul { margin: 0; padding: 0; list-style: none; }
+.dpv-card li { display: flex; align-items: center; gap: 7px; height: 24px; font-size: 12px; }
+.dpv-card li span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dpv-card li.is-more { color: var(--gpui-textMuted); font-size: 11px; }
+
+.dpv-label { max-width: 344px; padding: 6px 10px; overflow: hidden; border-radius: 6px; background: #353535; color: #fff; font-size: 12px;
+  white-space: nowrap; text-overflow: ellipsis; box-shadow: 0 4px 12px rgb(0 0 0 / .25); }
+
+.dpv-action { position: absolute; z-index: 11; padding: 3px 8px; border: 1px solid #c9ccd1; border-radius: 4px; background: #fff; color: #1f2328; font-size: 11.5px;
+  white-space: nowrap; pointer-events: none; box-shadow: 0 2px 6px rgb(0 0 0 / .18); }
+
+.dpv-heading { margin: 18px 0 8px; font-size: 12.5px; font-weight: 600; color: var(--gpui-textSecondary); }
+.dpv-gallery { display: flex; flex-wrap: wrap; gap: 12px; max-width: 1180px; }
+.dpv-sample { margin: 0; }
+.dpv-sample-backdrop { display: flex; align-items: flex-start; justify-content: center; box-sizing: border-box; width: 380px; min-height: 150px; padding: 22px 12px 18px;
+  border: 1px solid var(--gpui-borderSecondary); border-radius: 8px;
+  background: repeating-linear-gradient(to bottom, #fff 0 22px, #fff 22px, #eef0f3 22px 23px), #fff; }
+.dpv-sample figcaption { margin-top: 4px; font-size: 11px; color: var(--gpui-textMuted); }
+
+.dpv-rules { margin: 12px 0 0; padding-left: 18px; color: var(--gpui-textMuted); font-size: 11.5px; line-height: 1.75; max-width: 1180px; }
+.dpv-rules b { color: var(--gpui-textSecondary); font-weight: 600; }
+@media (prefers-reduced-motion: reduce) { .dpv-ghost, .dpv-inserted { transition: none !important; animation: none !important; } }

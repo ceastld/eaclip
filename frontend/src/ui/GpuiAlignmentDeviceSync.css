@@ -1,0 +1,13 @@
+.lan-sync-settings .lan-sync-toggle { width: 100%; min-width: 0; gap: 12px; }
+.lan-sync-settings .lan-sync-toggle .lan-row-text { flex: 1; min-width: 0; }
+.lan-sync-settings .lan-sync-toggle b { white-space: nowrap; }
+.lan-sync-settings .lan-sync-toggle small { white-space: normal; }
+.lan-sync-content { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 22px; min-width: 0; padding: 8px 12px; border-top: 1px solid var(--gpui-border); font-size: 12px; }
+.lan-sync-content > span { flex: none; white-space: nowrap; }
+.lan-sync-content label { display: inline-flex; align-items: center; flex: none; gap: 6px; min-height: 28px; white-space: nowrap; cursor: pointer; }
+.lan-sync-content input { width: 14px; height: 14px; margin: 0; accent-color: var(--gpui-accent); cursor: inherit; }
+.lan-sync-content input:disabled { opacity: 1; }
+.lan-sync-peer-status { display: flex; align-items: center; gap: 12px; min-width: 0; min-height: 36px; padding: 8px 12px; border-top: 1px solid var(--gpui-border); font-size: 12px; }
+.lan-sync-peer-status b { flex: 1; min-width: 0; font-weight: 400; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lan-sync-peer-status > span { flex: none; color: var(--gpui-textMuted); font-size: 11px; white-space: nowrap; }
+.lan-sync-file-heading { margin-top: 14px; }

@@ -1,0 +1,6 @@
+.gpui-settings-segments { display: flex; flex-wrap: wrap; min-width: 0; gap: 2px; padding: 3px; border: 1px solid var(--gpui-borderSecondary); border-radius: 8px; background: var(--gpui-background); }
+.gpui-settings-segments button { flex: 1 1 auto; min-width: 0; padding: 4px 8px; border: 1px solid transparent; border-radius: 5px; color: var(--gpui-textSecondary); background: transparent; font: inherit; font-size: 12px; white-space: nowrap; cursor: pointer; transition: background 160ms ease, color 160ms ease; }
+.gpui-settings-segments button:hover, .gpui-settings-segments button[aria-checked="true"] { background: var(--gpui-neutralActive); color: var(--gpui-text); }
+.gpui-settings-segments button[aria-checked="true"] { font-weight: 600; }
+.gpui-settings-segments button:focus-visible { outline: 1px solid var(--gpui-accent); outline-offset: -1px; }
+@media (prefers-reduced-motion: reduce) { .gpui-settings-segments button { transition: none; } }

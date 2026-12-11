@@ -1,0 +1,173 @@
+.gpui-editor-properties-page {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: var(--gpui-editor-propGap);
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  padding: var(--gpui-editor-propPaddingY) var(--gpui-editor-propPaddingX);
+  box-sizing: border-box;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scrollbar-color: var(--gpui-scrollbarThumb) transparent;
+  container: gpui-editor-properties / inline-size;
+}
+
+.gpui-editor-properties-overview {
+  display: flex;
+  flex: none;
+  align-items: flex-start;
+  gap: var(--gpui-editor-propOverviewGap);
+  min-width: 0;
+  padding-bottom: var(--gpui-editor-propOverviewGap);
+}
+
+.gpui-editor-properties-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: var(--gpui-editor-propBadgeSize);
+  height: var(--gpui-editor-propBadgeSize);
+  border: var(--gpui-standardRowBorderWidth) solid var(--gpui-border);
+  border-radius: var(--gpui-editor-propCardRadius);
+  background: var(--gpui-secondary);
+  color: var(--gpui-textSecondary);
+}
+
+.gpui-editor-properties-overview-text {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gpui-editor-propTextGap);
+  min-width: 0;
+}
+
+.gpui-editor-properties-kind {
+  color: var(--gpui-text);
+  font-size: var(--gpui-fontSize);
+  font-weight: 600;
+  line-height: var(--gpui-lineHeight);
+}
+
+.gpui-editor-properties-description {
+  margin: 0;
+  color: var(--gpui-textMuted);
+  font-size: var(--gpui-smallFontSize);
+  line-height: var(--gpui-lineHeight);
+  overflow-wrap: anywhere;
+}
+
+.gpui-editor-properties-card {
+  flex: none;
+  min-width: 0;
+  overflow: hidden;
+  border: var(--gpui-standardRowBorderWidth) solid var(--gpui-border);
+  border-radius: var(--gpui-editor-propCardRadius);
+  background: var(--gpui-surface);
+}
+
+.gpui-editor-properties-heading,
+.gpui-editor-properties-summary {
+  margin: 0;
+  padding: var(--gpui-editor-propRowPaddingY) var(--gpui-editor-propRowPaddingX);
+  color: var(--gpui-textSecondary);
+  font-size: var(--gpui-smallFontSize);
+  font-weight: 600;
+  line-height: var(--gpui-lineHeight);
+}
+
+.gpui-editor-properties-heading {
+  border-bottom: var(--gpui-standardRowBorderWidth) solid var(--gpui-border);
+}
+
+.gpui-editor-properties-rows {
+  margin: 0;
+}
+
+.gpui-editor-properties-row {
+  display: grid;
+  grid-template-columns: var(--gpui-editor-propLabelWidth) minmax(0, 1fr);
+  align-items: baseline;
+  gap: var(--gpui-editor-propRowGap);
+  min-width: 0;
+  padding: var(--gpui-editor-propRowPaddingY) var(--gpui-editor-propRowPaddingX);
+}
+
+.gpui-editor-properties-row + .gpui-editor-properties-row {
+  border-top: var(--gpui-standardRowBorderWidth) solid var(--gpui-borderSecondary, var(--gpui-border));
+}
+
+.gpui-editor-properties-label {
+  min-width: 0;
+  color: var(--gpui-textMuted);
+  font-size: var(--gpui-smallFontSize);
+  line-height: var(--gpui-lineHeight);
+  overflow-wrap: anywhere;
+}
+
+.gpui-editor-properties-value {
+  min-width: 0;
+  margin: 0;
+  color: var(--gpui-text);
+  font-size: var(--gpui-smallFontSize);
+  line-height: var(--gpui-lineHeight);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  cursor: text;
+}
+
+.gpui-editor-properties-value--mono {
+  font-family: var(--gpui-editor-propMonoFont, "Cascadia Code", Consolas, monospace);
+  font-variant-numeric: tabular-nums;
+}
+
+.gpui-editor-properties-value--empty {
+  color: var(--gpui-textMuted);
+  font-family: inherit;
+}
+
+.gpui-editor-properties-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--gpui-editor-propOverviewGap);
+  list-style: none;
+  cursor: pointer;
+}
+
+.gpui-editor-properties-summary::-webkit-details-marker {
+  display: none;
+}
+
+.gpui-editor-properties-summary:hover {
+  background: var(--gpui-hover);
+}
+
+.gpui-editor-properties-summary:focus-visible {
+  outline: var(--gpui-standardRowBorderWidth) solid var(--gpui-accent);
+  outline-offset: calc(-1 * var(--gpui-editor-focusRingOffset));
+}
+
+.gpui-editor-properties-chevron {
+  display: flex;
+  flex: none;
+  color: var(--gpui-textMuted);
+}
+
+.gpui-editor-properties-disclosure[open] > .gpui-editor-properties-summary {
+  border-bottom: var(--gpui-standardRowBorderWidth) solid var(--gpui-border);
+}
+
+.gpui-editor-properties-disclosure[open] > .gpui-editor-properties-summary .gpui-editor-properties-chevron {
+  transform: rotate(90deg);
+}
+
+@container gpui-editor-properties (max-width: 340px) {
+  .gpui-editor-properties-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--gpui-editor-propTextGap);
+  }
+}

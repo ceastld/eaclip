@@ -1,0 +1,155 @@
+/* 2026-10-28 proposal D: the file menu hangs on a line behind the top edge (fixed samples). */
+.fl-layer { --fl-cord: color-mix(in srgb, var(--gpui-text) 36%, transparent); }
+.fl-layer.is-dragging, .fl-layer.is-dragging * { cursor: grabbing !important; }
+.fl-layer > .fl-edge, .fl-layer > .fl-edge-hint, .fl-layer > .fl-thread, .fl-layer > .fl-tray, .fl-layer > .fl-ghost { pointer-events: none; }
+
+/* Preview only: marks the screen's top edge. */
+.fl-edge { position: absolute; left: 0; right: 0; top: 0; z-index: 2; height: 3px; background: repeating-linear-gradient(90deg, color-mix(in srgb, var(--gpui-accent) 50%, transparent) 0 6px, transparent 6px 12px); opacity: .6; transition: opacity 160ms ease; }
+.fl-edge.is-off { opacity: 0; }
+.fl-edge-hint { position: absolute; left: 50%; top: 12px; z-index: 2; display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 11px; border: 1px solid var(--gpui-border); border-radius: 999px; color: var(--gpui-textSecondary); background: var(--gpui-surface); box-shadow: 0 6px 16px -10px rgb(0 0 0 / .4); font-size: 11px; white-space: nowrap; transform: translateX(-50%); }
+
+/* Peek: a thin thread with pegs. It never takes a click. */
+.fl-thread { position: absolute; left: 0; right: 0; top: 0; z-index: 3; height: 16px; opacity: 0; transform: translateY(-8px); transition: opacity 140ms ease, transform 160ms ease; }
+.fl-thread.is-on { opacity: 1; transform: none; }
+.fl-thread svg { position: absolute; left: 0; top: 0; overflow: visible; }
+.fl-thread path { fill: none; stroke: var(--fl-cord); stroke-width: 1.4; }
+.fl-thread i { position: absolute; width: 4px; height: 8px; border-radius: 1.5px; background: color-mix(in srgb, var(--gpui-textSecondary) 75%, transparent); }
+.fl-thread i.is-on { background: var(--gpui-accent); }
+
+/* The dropped line: a soft frosted shelf, a sagging cord, tags clipped to it. */
+.fl-band { position: absolute; left: 0; right: 0; top: 0; z-index: 4; height: var(--fl-band); visibility: hidden; transform: translateY(calc(-100% - 16px)); transition: transform 190ms cubic-bezier(.4, 0, .6, 1), visibility 0s linear 190ms; }
+.fl-band.is-down { visibility: visible; transform: none; transition: transform 260ms cubic-bezier(.2, .9, .25, 1.04), visibility 0s; }
+.fl-band::before { content: ""; position: absolute; inset: 0 0 -22px; background: linear-gradient(to bottom, color-mix(in srgb, var(--gpui-background) 82%, transparent), color-mix(in srgb, var(--gpui-background) 46%, transparent) 72%, transparent); -webkit-backdrop-filter: blur(7px); backdrop-filter: blur(7px); -webkit-mask-image: linear-gradient(to bottom, #000 62%, transparent); mask-image: linear-gradient(to bottom, #000 62%, transparent); pointer-events: none; }
+.fl-cord { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
+.fl-cord path { fill: none; stroke: var(--fl-cord); stroke-width: 1.5; stroke-linecap: round; }
+.fl-line { position: absolute; left: 0; right: 0; top: 5px; display: flex; align-items: flex-start; gap: 10px; padding: 0 14px; }
+.fl-line.is-compact { gap: 6px; padding: 0 10px; }
+
+.fl-hang { position: relative; display: flex; flex: none; flex-direction: column; align-items: center; padding-top: 9px; }
+.fl-peg { position: absolute; left: 50%; top: 0; z-index: 1; width: 9px; height: 15px; margin-left: -4.5px; color: color-mix(in srgb, var(--gpui-textSecondary) 85%, transparent); pointer-events: none; }
+.fl-peg rect, .fl-clip-peg rect { fill: color-mix(in srgb, currentColor 26%, var(--gpui-surface)); stroke: currentColor; stroke-width: .9; }
+.fl-peg circle, .fl-clip-peg circle { fill: var(--gpui-surface); stroke: currentColor; stroke-width: .9; }
+.fl-peg.is-on { color: var(--gpui-accent); }
+
+.fl-tag, .fl-anchor-chip { transform-origin: 50% -9px; }
+.fl-tag { position: relative; display: inline-flex; align-items: center; gap: 6px; height: 30px; max-width: 132px; padding: 0 10px; border: 1px solid var(--gpui-border); border-radius: 8px; color: var(--gpui-text) !important; background: var(--gpui-surface); box-shadow: 0 7px 14px -9px rgb(0 0 0 / .42), 0 1px 2px rgb(0 0 0 / .07); font-size: 12px; white-space: nowrap; cursor: default !important; touch-action: none; }
+.fl-line.is-compact .fl-tag { max-width: 96px; padding: 0 8px; }
+.fl-tag > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.fl-tag > .gpui-align-icon, .fl-tag > .fe-drive-icon { color: var(--gpui-textMuted); }
+.fl-tag:hover, .fl-tag:focus-visible, .fl-tag.is-open { border-color: color-mix(in srgb, var(--gpui-accent) 50%, var(--gpui-border)); outline: 0; }
+.fl-tag.is-open > .gpui-align-icon, .fl-tag.is-open > .fe-drive-icon { color: var(--gpui-accent); }
+.fl-tag.is-pinned { box-shadow: inset 0 -2px 0 var(--gpui-accent), 0 7px 14px -9px rgb(0 0 0 / .42); }
+.fl-hang.is-lifted { animation: none !important; }
+.fl-hang.is-lifted .fl-tag { opacity: .38; border-style: dashed; box-shadow: none; animation: none !important; }
+.fl-live { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--gpui-accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--gpui-accent) 22%, transparent); }
+.fl-badge { flex: none; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; color: var(--gpui-textSecondary); background: color-mix(in srgb, var(--gpui-text) 9%, transparent); font-size: 10px; font-style: normal; line-height: 16px; text-align: center; font-variant-numeric: tabular-nums; }
+.fl-tag .fe-drive-icon.is-small { width: 18px; height: 16px; }
+.fl-tag.is-drive { height: 34px; padding-right: 9px; }
+.fl-drive { display: flex; flex-direction: column; gap: 3px; }
+.fl-drive b { font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1; }
+.fl-meter { position: relative; display: block; width: 30px; height: 4px; overflow: hidden; border-radius: 2px; background: color-mix(in srgb, var(--gpui-textMuted) 26%, transparent); }
+.fl-meter > i { position: absolute; inset: 0 auto 0 0; border-radius: inherit; background: var(--gpui-accent); }
+.fl-meter.is-low > i { background: var(--gpui-error); }
+.fl-meter.is-unknown { background: repeating-linear-gradient(90deg, color-mix(in srgb, var(--gpui-textMuted) 40%, transparent) 0 3px, transparent 3px 6px); }
+
+/* Recent files hang as a small fan of tiles, spread on hover. */
+.fl-fan { display: inline-flex; flex: none; padding-left: 7px; }
+.fl-fan > i { display: inline-flex; align-items: center; justify-content: center; width: 17px; height: 21px; margin-left: -7px; border: 1px solid var(--gpui-border); border-radius: 3px; color: var(--gpui-textSecondary); background: var(--gpui-background); transform: rotate(var(--fl-tilt)); transition: margin 160ms ease, transform 160ms ease; }
+.fl-tag:hover .fl-fan > i, .fl-tag.is-open .fl-fan > i { margin-left: -3px; transform: rotate(calc(var(--fl-tilt) * .5)) translateY(1px); }
+
+.fl-anchor-chip { display: inline-flex; align-items: center; gap: 6px; height: 30px; max-width: 220px; padding: 0 10px 0 9px; border: 1px dashed color-mix(in srgb, var(--gpui-accent) 55%, var(--gpui-border)); border-radius: 8px; color: var(--gpui-accent); background: color-mix(in srgb, var(--gpui-accent) 8%, var(--gpui-surface)); font-size: 11px; white-space: nowrap; }
+.fl-anchor-chip b { min-width: 0; overflow: hidden; color: var(--gpui-text); font-weight: 500; text-overflow: ellipsis; }
+.fl-anchor-chip em { flex: none; color: var(--gpui-textMuted); font-style: normal; }
+.fl-knot { position: relative; flex: none; width: 8px; height: 20px; }
+.fl-knot::after { content: ""; position: absolute; left: 1px; top: var(--fl-knot); width: 6px; height: 6px; border-radius: 50%; background: color-mix(in srgb, var(--gpui-textSecondary) 70%, transparent); }
+.fl-hooks { margin-left: auto; align-items: flex-end; }
+.fl-hook-row { display: inline-flex; align-items: center; gap: 6px; }
+.fl-add { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 30px; height: 30px; border: 1px dashed var(--gpui-border); border-radius: 50%; color: var(--gpui-textSecondary); background: var(--gpui-surface); }
+.fl-add:hover { color: var(--gpui-accent); border-color: var(--gpui-accent); }
+.fl-undo { display: inline-flex; align-items: center; gap: 8px; height: 26px; padding: 0 4px 0 10px; border: 1px solid var(--gpui-border); border-radius: 999px; color: var(--gpui-textSecondary); background: var(--gpui-surface); font-size: 11px; white-space: nowrap; }
+.fl-undo b { padding: 2px 8px; border-radius: 999px; color: var(--gpui-accent); background: color-mix(in srgb, var(--gpui-accent) 12%, transparent); font-weight: 500; }
+.fl-insert { position: absolute; z-index: 2; width: 2px; height: 42px; margin-left: -1px; border-radius: 1px; background: var(--gpui-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--gpui-accent) 20%, transparent); pointer-events: none; }
+
+/* A sheet hangs under its tag; the clothespin on top is the pin toggle. */
+.fl-sheet { position: absolute; z-index: 5; display: flex; flex-direction: column; border: 1px solid var(--gpui-border); border-radius: 10px; color: var(--gpui-text); background: var(--gpui-background); box-shadow: 0 18px 36px -16px rgb(0 0 0 / .45), 0 2px 6px rgb(0 0 0 / .08); font-size: var(--fm-font, 12px); }
+.fl-sheet.is-pinned { border-color: color-mix(in srgb, var(--gpui-accent) 38%, var(--gpui-border)); }
+.fl-sheet:focus { outline: 0; }
+.fl-sheet:focus-visible { outline: 1px solid var(--gpui-accent); outline-offset: -1px; }
+.fl-clip { position: absolute; left: 50%; top: -13px; z-index: 1; display: inline-flex; align-items: flex-start; justify-content: center; width: 24px; height: 24px; margin-left: -12px; padding: 0; border: 0; color: color-mix(in srgb, var(--gpui-textMuted) 90%, transparent) !important; background: transparent; }
+.fl-clip:hover { color: var(--gpui-text) !important; }
+.fl-clip.is-on { color: var(--gpui-accent) !important; }
+.fl-clip-peg { width: 12px; height: 21px; }
+.fl-sheet-head { display: flex; flex: none; align-items: center; gap: 5px; height: 38px; padding: 6px 6px 0 8px; border-bottom: 1px solid var(--gpui-border); }
+.fl-back { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 24px; height: 24px; border: 0; border-radius: 5px; color: var(--gpui-textSecondary) !important; background: transparent; }
+.fl-back:hover { color: var(--gpui-text) !important; background: var(--gpui-hover); }
+.fl-crumbs { display: flex; flex: 1; align-items: center; min-width: 0; overflow: hidden; white-space: nowrap; }
+.fl-crumbs > i { flex: none; margin: 0 1px; color: var(--gpui-textMuted); font-style: normal; }
+.fl-crumbs > button { min-width: 0; max-width: 110px; overflow: hidden; padding: 3px 4px; border: 0; border-radius: 4px; color: var(--gpui-textSecondary) !important; background: transparent; text-overflow: ellipsis; }
+.fl-crumbs > button:not(:disabled):hover { color: var(--gpui-text) !important; background: var(--gpui-hover); }
+.fl-crumbs > button:disabled { flex: 0 1 auto; color: var(--gpui-text) !important; font-weight: 600; cursor: default !important; }
+.fl-count { flex: none; font-size: .86em; color: var(--gpui-textMuted); font-variant-numeric: tabular-nums; }
+.fl-go { flex: none; height: 24px; padding: 0 9px; border: 0; border-radius: 4px; color: var(--gpui-accent) !important; background: color-mix(in srgb, var(--gpui-accent) 12%, transparent); font-size: 11px !important; font-weight: 500; }
+.fl-go:hover { background: color-mix(in srgb, var(--gpui-accent) 22%, transparent); }
+.fl-sheet-body { flex: 1; min-height: 0; overflow: hidden auto; padding: 4px; scrollbar-width: thin; scrollbar-color: var(--gpui-scrollbarThumb) transparent; }
+.fl-sheet-row { touch-action: none; }
+.fl-sheet-row > .fe-drive-icon { color: var(--gpui-textMuted); }
+.fl-row-act { position: relative; display: inline-flex; flex: none; align-self: stretch; align-items: center; justify-content: center; width: 24px; margin-right: -4px; border-radius: 4px; color: var(--gpui-textMuted); cursor: pointer; }
+.fl-row-act:hover { color: var(--gpui-text); background: color-mix(in srgb, var(--gpui-text) 9%, transparent); }
+.fl-row-in::before { content: ""; position: absolute; left: 0; top: 7px; bottom: 7px; width: 1px; background: var(--gpui-border); opacity: 0; }
+.fm-row:hover .fl-row-in::before, .fm-row:focus-visible .fl-row-in::before { opacity: 1; }
+.fl-row-in:hover::before { opacity: 0 !important; }
+
+/* Drag feedback. */
+.fl-tray { position: absolute; z-index: 6; display: flex; align-items: center; justify-content: center; gap: 8px; border: 1.5px dashed color-mix(in srgb, var(--gpui-error) 60%, var(--gpui-border)); border-radius: 10px; color: var(--gpui-error); background: color-mix(in srgb, var(--gpui-error) 7%, var(--gpui-background)); font-size: 12px; }
+.fl-tray.is-over { background: color-mix(in srgb, var(--gpui-error) 18%, var(--gpui-background)); }
+.fl-ghost { position: absolute; z-index: 9; display: inline-flex; align-items: center; gap: 7px; height: 30px; padding: 0 10px; border: 1px solid var(--gpui-border); border-radius: 8px; color: var(--gpui-text); background: color-mix(in srgb, var(--gpui-surface) 94%, transparent); box-shadow: 0 12px 24px -12px rgb(0 0 0 / .5); font-size: 12px; white-space: nowrap; }
+.fl-ghost > .gpui-align-icon { color: var(--gpui-textMuted); }
+.fl-ghost em { color: var(--gpui-textMuted); font-size: 11px; font-style: normal; }
+.fl-ghost.is-line em, .fl-ghost.is-desk em { color: var(--gpui-accent); }
+.fl-ghost.is-off em { color: var(--gpui-error); }
+.fl-ghost.is-blocked em { color: var(--gpui-textMuted); }
+
+/* The sample target window under the line. */
+.fl-desk { position: absolute; z-index: 0; display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--gpui-border); border-radius: 9px; color: var(--gpui-text); background: var(--gpui-background); box-shadow: 0 18px 40px -22px rgb(0 0 0 / .4); font-size: 12px; }
+.fl-desk.is-drop { outline: 2px dashed var(--gpui-accent); outline-offset: -3px; }
+.fl-desk-title { display: flex; flex: none; align-items: center; gap: 8px; height: 34px; padding-left: 12px; border-bottom: 1px solid var(--gpui-border); color: var(--gpui-textSecondary); background: var(--gpui-surface); }
+.fl-desk-title > span:not(.fl-desk-controls) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fl-desk-controls { display: flex; margin-left: auto; }
+.fl-desk-controls i { width: 42px; color: var(--gpui-textMuted); font-style: normal; text-align: center; }
+.fl-desk-address { display: flex; flex: none; align-items: center; gap: 5px; height: 30px; margin: 8px 10px 4px; padding: 0 10px; overflow: hidden; border: 1px solid var(--gpui-border); border-radius: 6px; color: var(--gpui-textSecondary); white-space: nowrap; }
+.fl-desk-address > i { color: var(--gpui-textMuted); font-style: normal; }
+.fl-desk-address > span:last-child { color: var(--gpui-text); }
+.fl-desk-address.is-pulse { animation: fl-pulse 1s ease-out; }
+.fl-desk-list { flex: 1; min-height: 0; overflow: hidden auto; padding: 2px 10px 8px; }
+.fl-desk-row { display: grid; grid-template-columns: 16px minmax(0, 1fr) 130px 72px; align-items: center; gap: 10px; width: 100%; height: 28px; padding: 0 8px; border: 0; border-radius: 5px; color: inherit; background: transparent; text-align: left; cursor: default !important; touch-action: none; }
+.fl-desk-row > .gpui-align-icon { color: var(--gpui-textMuted); }
+.fl-desk-row > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fl-desk-row > span:nth-child(n + 3) { color: var(--gpui-textMuted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.fl-desk-row:hover { background: var(--gpui-hover); }
+.fl-desk-row.is-selected { background: color-mix(in srgb, var(--gpui-accent) 14%, transparent); }
+.fl-desk-empty { margin: 18px 8px; color: var(--gpui-textMuted); }
+.fl-desk-save { display: flex; flex: none; align-items: center; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--gpui-border); color: var(--gpui-textSecondary); }
+.fl-desk-field { display: flex; flex: 1; align-items: center; height: 28px; padding: 0 8px; border: 1px solid var(--gpui-border); border-radius: 5px; color: var(--gpui-text); }
+.fl-desk-button { display: inline-flex; align-items: center; height: 28px; padding: 0 16px; border: 1px solid var(--gpui-border); border-radius: 5px; background: var(--gpui-surface); }
+.fl-desk-button.is-primary { border-color: var(--gpui-accent); color: #fff; background: var(--gpui-accent); }
+.fl-desk-code { display: flex; flex: 1; flex-direction: column; gap: 10px; padding: 18px 22px; }
+.fl-desk-code i { height: 8px; border-radius: 4px; background: color-mix(in srgb, var(--gpui-textMuted) 22%, transparent); }
+.fl-hint { z-index: 3; }
+
+@keyframes fl-pulse { from { border-color: var(--gpui-accent); background: color-mix(in srgb, var(--gpui-accent) 24%, transparent); } }
+@media (prefers-reduced-motion: no-preference) {
+  /* The drop swings the whole hanger around its peg; hover sways only the tag, so leaving never replays the drop. */
+  .fl-band.is-down .fl-hang { transform-origin: 50% 7px; animation: fl-swing 900ms cubic-bezier(.25, .6, .35, 1) both; animation-delay: calc(var(--i, 0) * 24ms); }
+  .fl-band.is-down .fl-tag:hover { animation: fl-sway 760ms ease-out; }
+  .fl-band.is-down .fl-tag.is-flash { animation: fl-flash 900ms ease-out; }
+  .fl-sheet { transition: left 180ms ease, top 230ms cubic-bezier(.2, .8, .25, 1); animation: fl-unfurl 200ms cubic-bezier(.2, .8, .25, 1); }
+  .fl-sheet-body { animation: fl-turn 150ms ease-out; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .fl-band, .fl-band.is-down { transition: visibility 0s; }
+}
+@keyframes fl-swing { 0% { opacity: 0; transform: translateY(-14px) rotate(-10deg); } 22% { opacity: 1; } 38% { transform: rotate(6deg); } 58% { transform: rotate(-3deg); } 78% { transform: rotate(1.2deg); } 100% { transform: none; } }
+@keyframes fl-sway { 25% { transform: rotate(3deg); } 55% { transform: rotate(-1.6deg); } 80% { transform: rotate(.6deg); } }
+@keyframes fl-flash { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--gpui-accent) 60%, transparent); transform: rotate(4deg); } 40% { transform: rotate(-2deg); } 100% { box-shadow: 0 0 0 10px transparent; transform: none; } }
+@keyframes fl-unfurl { from { clip-path: inset(-16px -24px 100% -24px round 10px); transform: translateY(-4px); } to { clip-path: inset(-16px -24px -48px -24px round 10px); transform: none; } }
+@keyframes fl-turn { from { opacity: 0; transform: translateX(10px); } }

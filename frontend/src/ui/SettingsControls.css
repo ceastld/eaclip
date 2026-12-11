@@ -1,0 +1,304 @@
+/* Settings controls only; widths and editor-specific layouts stay in app.css. */
+.settings-rich-text-mode {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.settings-rich-text-mode .settings-choice-option {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  box-sizing: border-box;
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 1px solid var(--settings-controls-border);
+  border-radius: 8px;
+  background: var(--settings-controls-surface);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 18px;
+  cursor: pointer;
+}
+
+.settings-rich-text-mode input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+}
+
+.settings-rich-text-mode .settings-choice-option:hover:not(.is-disabled) {
+  background: var(--settings-controls-hover);
+}
+
+.settings-rich-text-mode .settings-choice-option.is-selected {
+  background: var(--settings-controls-selected);
+  border-color: color-mix(in srgb, var(--border-accent) 60%, var(--settings-controls-border) 40%);
+}
+
+.settings-rich-text-mode .settings-choice-option:focus-within {
+  outline: 2px solid var(--border-accent);
+  outline-offset: 2px;
+}
+
+.settings-rich-text-mode .settings-choice-option.is-disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.settings-page,
+.settings-enum-picker-menu,
+.settings-process-names-menu {
+  --settings-controls-border: color-mix(in srgb, var(--border-primary) 80%, var(--border-secondary) 20%);
+  --settings-controls-surface: var(--surface-primary);
+  --settings-controls-hover: var(--surface-secondary);
+  --settings-controls-selected: color-mix(in srgb, var(--border-accent) 10%, var(--surface-primary) 90%);
+}
+
+.settings-page :is(
+  .settings-control-input,
+  .settings-control-select,
+  .settings-filterbox-input,
+  .settings-enum-picker-trigger,
+  .settings-folder-browse,
+  .settings-hotkey-clear,
+  .settings-number-preset-chip
+),
+.settings-process-names-menu .settings-control-input {
+  box-sizing: border-box;
+  border: 1px solid var(--settings-controls-border);
+  border-radius: 8px;
+  background: var(--settings-controls-surface);
+  color: var(--text-primary);
+  padding: 6px 10px;
+  font-size: 12px;
+  line-height: 18px;
+  box-shadow: none;
+}
+
+/* Textareas and wrapping process chips retain their natural height. */
+.settings-page :is(
+  input.settings-control-input,
+  select.settings-control-select,
+  .settings-filterbox-input,
+  .settings-enum-picker-trigger,
+  .settings-folder-browse,
+  .settings-hotkey-clear,
+  .settings-number-preset-chip,
+  .clip-clear-dialog-btn
+),
+.settings-process-names-menu input.settings-control-input {
+  box-sizing: border-box;
+  height: 32px;
+}
+
+.settings-page :is(.clip-clear-dialog-btn, .settings-color-swatch) {
+  border-radius: 8px;
+}
+
+.settings-page .clip-clear-dialog-btn:not(.warn):not(.danger) {
+  border-color: var(--settings-controls-border);
+  background: var(--settings-controls-surface);
+}
+
+.settings-page .settings-color-text {
+  padding-inline: 8px;
+  font-size: 11px;
+}
+
+.settings-page .settings-color-swatch {
+  border-color: var(--settings-controls-border);
+}
+
+.settings-page .settings-process-names-chips {
+  min-height: 32px;
+  border-radius: 8px;
+  border-color: var(--settings-controls-border);
+  background: var(--settings-controls-surface);
+}
+
+.settings-page :is(
+  .settings-enum-picker-trigger,
+  .settings-folder-browse,
+  .settings-hotkey-clear,
+  .settings-number-preset-chip,
+  .clip-clear-dialog-btn:not(.warn):not(.danger)
+):hover:not(:disabled) {
+  background: var(--settings-controls-hover);
+  border-color: var(--border-secondary);
+}
+
+.settings-page .settings-number-preset-chip.is-selected {
+  background: var(--settings-controls-selected);
+  border-color: color-mix(in srgb, var(--border-accent) 60%, var(--settings-controls-border) 40%);
+}
+
+.settings-page .settings-switch {
+  --settings-switch-w: 36px;
+  --settings-switch-h: 20px;
+  --settings-switch-thumb: 14px;
+  --settings-switch-inset: 2px;
+  border-color: var(--settings-controls-border);
+  background: var(--surface-tertiary);
+  transition: none;
+}
+
+.settings-page .settings-switch-thumb {
+  background: var(--text-muted);
+  box-shadow: none;
+  transition: none;
+}
+
+.settings-page .settings-switch.is-on {
+  border-color: var(--border-accent);
+  background: var(--border-accent);
+}
+
+.settings-page .settings-switch.is-on .settings-switch-thumb {
+  background: #fff;
+}
+
+.settings-page .settings-theme-mode-option {
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--settings-controls-border);
+  border-radius: 8px;
+  background: var(--settings-controls-surface);
+  box-shadow: none;
+  transition: none;
+}
+
+.settings-page .settings-theme-mode-option:hover {
+  background: var(--settings-controls-hover);
+  border-color: var(--border-secondary);
+}
+
+.settings-page .settings-theme-mode-option.is-selected {
+  border-color: color-mix(in srgb, var(--border-accent) 60%, var(--settings-controls-border) 40%);
+  background: var(--settings-controls-selected);
+  box-shadow: none;
+}
+
+.settings-page .settings-theme-mode-option-label {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.settings-page .settings-theme-thumb {
+  min-height: 44px;
+  padding: 6px;
+  gap: 4px;
+  border-radius: 6px;
+}
+
+.settings-page .settings-theme-thumb-bar {
+  height: 5px;
+}
+
+.settings-page .settings-theme-thumb-line {
+  height: 4px;
+}
+
+.settings-enum-picker-menu,
+.settings-process-names-menu {
+  border-color: var(--settings-controls-border);
+  border-radius: 8px;
+  background: var(--settings-controls-surface);
+  box-shadow: 0 4px 16px color-mix(in srgb, var(--text-primary) 12%, transparent);
+}
+
+.settings-enum-picker-menu {
+  padding: 4px;
+}
+
+.settings-enum-picker-menu .settings-enum-picker-option,
+.settings-process-names-menu .settings-process-names-menu-option {
+  box-sizing: border-box;
+  min-height: 32px;
+  padding: 6px 8px;
+  border-radius: 6px;
+}
+
+.settings-enum-picker-menu .settings-enum-picker-option:hover,
+.settings-process-names-menu .settings-process-names-menu-option:hover:not(:disabled) {
+  background: var(--settings-controls-hover);
+}
+
+.settings-enum-picker-menu .settings-enum-picker-option.is-selected {
+  background: var(--settings-controls-selected);
+}
+
+.settings-process-names-menu .settings-process-names-menu-search {
+  border-color: var(--settings-controls-border);
+}
+
+.settings-page :is(
+  .settings-control-input,
+  .settings-control-select,
+  .settings-filterbox-input,
+  .settings-enum-picker-trigger,
+  .settings-folder-browse,
+  .settings-hotkey-clear,
+  .settings-number-preset-chip,
+  .settings-color-swatch,
+  .settings-switch,
+  .settings-theme-mode-option,
+  .clip-clear-dialog-btn
+):focus-visible,
+.settings-process-names-menu .settings-control-input:focus-visible {
+  outline: 2px solid var(--border-accent);
+  outline-offset: 2px;
+  box-shadow: none;
+}
+
+.settings-enum-picker-menu .settings-enum-picker-option:focus-visible,
+.settings-process-names-menu .settings-process-names-menu-option:focus-visible {
+  outline: 2px solid var(--border-accent);
+  outline-offset: -2px;
+}
+
+/* Keep custom backgrounds in the existing glass palette, without extra effects. */
+html.has-window-background-image :is(
+  .settings-page,
+  .settings-enum-picker-menu,
+  .settings-process-names-menu
+) {
+  --settings-controls-border: color-mix(in srgb, var(--border-secondary) 65%, transparent);
+  --settings-controls-surface: var(--host-glass-secondary);
+  --settings-controls-hover: var(--host-glass-tertiary);
+  --settings-controls-selected: var(--host-glass-accent);
+}
+
+html.has-window-background-image .settings-page :is(
+  .settings-control-input,
+  .settings-control-select,
+  .settings-filterbox-input,
+  .settings-enum-picker-trigger,
+  .settings-process-names-chips,
+  .settings-folder-browse
+),
+html.has-window-background-image .settings-process-names-menu .settings-control-input {
+  border-color: var(--settings-controls-border);
+  background: var(--settings-controls-surface);
+}
+
+html.has-window-background-image :is(.settings-enum-picker-menu, .settings-process-names-menu) {
+  background: var(--host-glass-primary-strong);
+  border-color: var(--settings-controls-border);
+  box-shadow: 0 4px 16px color-mix(in srgb, var(--text-primary) 12%, transparent);
+}
+
+html.has-window-background-image .settings-enum-picker-menu .settings-enum-picker-option:hover,
+html.has-window-background-image .settings-process-names-menu .settings-process-names-menu-option:hover:not(:disabled) {
+  background: var(--settings-controls-hover);
+}
+
+html.has-window-background-image .settings-enum-picker-menu .settings-enum-picker-option.is-selected {
+  background: var(--settings-controls-selected);
+}
+
+html.has-window-background-image .settings-page .settings-folder-browse:hover:not(:disabled) {
+  background: var(--settings-controls-hover);
+  border-color: var(--border-secondary);
+}

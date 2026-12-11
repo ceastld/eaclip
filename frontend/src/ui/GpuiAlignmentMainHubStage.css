@@ -1,0 +1,75 @@
+/* Unified main window proposal. Reuses the settings window chrome and only adds
+   navigation groups, the home page and full-bleed feature pages. */
+.main-hub.no-footer { grid-template-rows: var(--settings-preview-captionHeight) minmax(0, 1fr); }
+.main-hub { position: relative; }
+.main-hub-brand { gap: 8px; }
+.main-hub-brand > .gpui-align-icon { color: var(--gpui-accent); }
+
+.main-hub-nav-group { display: flex; flex-direction: column; gap: var(--settings-preview-navigationGap); }
+.main-hub-nav-group + .main-hub-nav-group { margin-top: 6px; padding-top: 6px; border-top: 1px solid color-mix(in srgb, var(--gpui-border) 60%, transparent); }
+.main-hub-nav-heading { padding: 0 var(--settings-preview-navigationPaddingX) 2px; color: var(--gpui-textMuted); font-size: 11px; line-height: 18px; }
+.main-hub-nav-entry { display: flex; flex-direction: column; gap: 2px; }
+.main-hub .main-hub-nav-child { margin-left: 18px; min-height: 30px; height: 30px; font-size: var(--settings-preview-descriptionFontSize); }
+.main-hub .has-active-child { color: var(--gpui-text); }
+
+/* Feature pages fill the content area and keep their own internal toolbars. */
+.main-hub-embed { display: flex; min-width: 0; min-height: 0; overflow: hidden; }
+.main-hub-embed > .gpui-align-stage, .main-hub-embed > .text-rules-preview { width: 100%; height: 100%; flex: 1; box-shadow: none; border-radius: 0; }
+.main-hub-embed .lan-caption > strong, .main-hub-embed .text-rules-caption > strong, .main-hub-embed .text-rules-caption > .gpui-align-icon,
+.main-hub-embed .text-rules-caption > span:not(.text-rules-proposal) { display: none; }
+.main-hub-embed .text-rules-caption > .text-rules-proposal { display: none; }
+.main-hub-subpage { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
+.main-hub-subpage > .text-rules-preview { flex: 1; min-height: 0; width: 100%; height: auto; border-radius: 0; box-shadow: none; }
+.main-hub-breadcrumb { display: flex; align-items: center; gap: 6px; min-height: 38px; padding: 0 var(--settings-preview-contentPaddingX); border-bottom: 1px solid var(--gpui-border); color: var(--gpui-textMuted); font-size: var(--settings-preview-descriptionFontSize); }
+.main-hub-breadcrumb button { padding: 3px 0; border: 0; background: transparent; color: var(--gpui-textSecondary); font: inherit; }
+.main-hub-breadcrumb button:hover { color: var(--gpui-text); }
+
+.main-hub-muted { color: var(--gpui-textMuted); font-size: var(--settings-preview-descriptionFontSize); }
+.main-hub-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.main-hub-actions button, .main-hub-segment button { height: var(--settings-preview-controlHeight); padding: 0 10px; border: 1px solid var(--gpui-border); border-radius: var(--settings-preview-controlRadius); background: var(--gpui-surface); color: var(--gpui-textSecondary); font-size: var(--settings-preview-descriptionFontSize); }
+.main-hub-actions button:hover, .main-hub-segment button:hover { background: var(--gpui-hover); color: var(--gpui-text); }
+.main-hub-actions button.is-danger { color: var(--gpui-danger, #d9534f); }
+.main-hub-segment { display: flex; gap: 2px; padding: 2px; border-radius: calc(var(--settings-preview-controlRadius) + 2px); background: var(--gpui-searchBackground); }
+.main-hub-segment button { height: calc(var(--settings-preview-controlHeight) - 4px); border-color: transparent; background: transparent; }
+.main-hub-segment button[aria-checked="true"] { background: var(--gpui-surface); border-color: var(--gpui-border); color: var(--gpui-text); }
+.main-hub-path { padding: 2px 6px; border-radius: 4px; background: var(--gpui-searchBackground); color: var(--gpui-textSecondary); font-size: 11px; user-select: text; }
+.main-hub-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--gpui-accent); }
+
+/* Home */
+.main-hub-home { display: flex; flex-direction: column; gap: var(--settings-preview-contentPaddingY); }
+.main-hub-home > .settings-preview-group + .settings-preview-group { margin-top: 0; }
+.main-hub-hero { display: flex; flex-direction: column; gap: 2px; }
+.main-hub-hero > div { display: flex; align-items: center; gap: 10px; }
+.main-hub-hero strong { font-size: 18px; font-weight: 600; }
+.main-hub-hero small { color: var(--gpui-textMuted); font-size: var(--settings-preview-descriptionFontSize); }
+.main-hub-pill { display: inline-flex; align-items: center; gap: 5px; height: 20px; padding: 0 8px; border-radius: 10px; background: color-mix(in srgb, var(--gpui-accent) 12%, transparent); color: var(--gpui-accent); font-size: 11px; }
+.main-hub-pill > i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.main-hub-status { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+.main-hub .main-hub-tile { display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: auto auto; align-items: start; column-gap: 10px; row-gap: 8px; padding: 12px; border: 1px solid var(--gpui-border); border-radius: var(--settings-preview-cardRadius); background: var(--gpui-surface); color: var(--gpui-text); text-align: left; font-size: inherit; transition: border-color 120ms, background-color 120ms; }
+.main-hub-tile:hover { border-color: var(--gpui-borderSecondary); background: var(--gpui-hover); }
+.main-hub-tile > .gpui-align-icon { margin-top: 2px; color: var(--gpui-accent); }
+.main-hub-tile > span { display: flex; flex-direction: column; min-width: 0; }
+.main-hub-tile b { font-weight: 600; }
+.main-hub-tile small { overflow: hidden; color: var(--gpui-textMuted); font-size: var(--settings-preview-descriptionFontSize); text-overflow: ellipsis; white-space: nowrap; }
+.main-hub-tile em { grid-column: 2; display: inline-flex; align-items: center; gap: 2px; color: var(--gpui-textSecondary); font-size: var(--settings-preview-descriptionFontSize); font-style: normal; }
+.main-hub-launch { display: grid; grid-template-columns: repeat(auto-fit, minmax(60px, 1fr)); gap: 2px; }
+.main-hub-launch button { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; height: 64px; padding: 0 4px; border: 0; border-radius: var(--settings-preview-navigationRadius); background: transparent; color: var(--gpui-textSecondary); font-size: var(--settings-preview-descriptionFontSize); }
+.main-hub-launch button:hover { background: var(--gpui-hover); color: var(--gpui-text); }
+
+/* Help */
+.main-hub-help { display: grid; grid-template-columns: 160px minmax(0, 1fr); gap: 16px; min-height: 100%; }
+.main-hub-help nav { display: flex; flex-direction: column; gap: 2px; }
+.main-hub-help nav button { height: 30px; padding: 0 10px; border: 0; border-radius: var(--settings-preview-navigationRadius); background: transparent; color: var(--gpui-textSecondary); text-align: left; font-size: var(--settings-preview-descriptionFontSize); }
+.main-hub-help nav button:hover { background: var(--gpui-hover); }
+.main-hub-help nav button.is-active { background: var(--gpui-hover); color: var(--gpui-text); font-weight: 600; }
+.main-hub-help article p { margin: 0 0 8px; line-height: 1.7; }
+
+/* Unified search results */
+.main-hub-results { display: flex; flex-direction: column; gap: 14px; }
+.main-hub-results h3 { margin: 0 0 4px; color: var(--gpui-textMuted); font-size: 11px; font-weight: 400; }
+.main-hub-results section { display: flex; flex-direction: column; gap: 2px; }
+.main-hub-results button { display: grid; grid-template-columns: auto max-content minmax(0, 1fr); align-items: center; gap: 10px; height: 34px; padding: 0 10px; border: 0; border-radius: var(--settings-preview-navigationRadius); background: transparent; color: var(--gpui-text); text-align: left; font-size: inherit; }
+.main-hub-results button:hover { background: var(--gpui-hover); }
+.main-hub-results small { overflow: hidden; color: var(--gpui-textMuted); font-size: var(--settings-preview-descriptionFontSize); text-overflow: ellipsis; white-space: nowrap; }
+
+.main-hub-toast { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); padding: 6px 12px; border: 1px solid var(--gpui-border); border-radius: 6px; background: var(--gpui-surface); box-shadow: 0 4px 16px rgb(0 0 0 / .18); color: var(--gpui-text); font-size: 12px; pointer-events: none; }

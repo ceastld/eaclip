@@ -1,10 +1,19 @@
 # 源码与构建
 
-本仓库公开当前 Rust ClipHost / GPUI 宿主源码、共享资源、测试夹具和发布工作流。
+在本仓库直接开发和审查 Rust ClipHost / GPUI 版。Legacy 0.8 已结束常规维护，其源码和旧 Git 历史保留在原私有仓库。
 
 ## Windows x64
 
 需要 Rust 1.91.0、Visual Studio C++ Build Tools / Windows SDK 和 PowerShell 7。
+
+```powershell
+pwsh ./dev-cliphost-gpui.ps1 check
+pwsh ./dev-cliphost-gpui.ps1 restart
+```
+
+日常 `restart` 构建 Debug 版并启动后台进程。当前若已有另一个检出目录的开发宿主，先从托盘正常退出。隔离试用使用 `pwsh ./dev-cliphost-gpui.ps1 start -TestInstance -DataRoot (Join-Path $PWD '.tmp/test-data') -Port 29065`。
+
+在 `host/` 运行下面的命令可手工构建 Release 版。
 
 ```powershell
 cd host
@@ -14,11 +23,12 @@ cargo build --locked --release -p cliphost-gpui --bin cliphost-gpui --target x86
 正式发布由本仓库的 `Rust Windows Release` GitHub Actions 工作流从对应版本标签构建、验证与扫描。
 构建输出位于 `host/target/x86_64-pc-windows-msvc/release/`；发行便携包从 Releases 下载。
 
-本次公开范围为桌面宿主。同步功能留待后续，正式构建不启用 `private-sync`。
+正式构建使用公开功能配置，`private-sync` 保留给私用。
 示例只使用占位地址；实际服务入口应通过转发域名配置，凭据保存在部署环境或 Actions Secrets 中。
 
-`docs/user/` 是用户文档维护源，发布后同步到 `docs/`；`release-notes/public/` 是版本说明维护源。
-`frontend/src/docs/` 与 `ui-design/` 在此提供 GPUI 编译所需的共享内容和设计资源。
+用户文档直接维护在 [docs/](docs/README.md)，版本说明写入 `release-notes/rust-v<版本>.md`。发布工作流从同仓版本标签读取说明，README 的下载入口指向 GitHub 最新 Release。见 [发布说明](host/docs/release.md)。
+
+[Host Bridge IDL](tools/host-bridge/README.md) 管理 Rust 与 WebView 预览共用的接口名。`frontend/` 提供 UI 设计预览和 Tauri 回退界面，`ui-design/` 提供共享外观和素材。
 
 ## 目录
 
@@ -33,4 +43,4 @@ host/
   src-tauri/             # 显式选择的 Tauri 回退
 ```
 
-在 `host/` 直接运行 `cargo build` 默认构建 GPUI；Tauri 回退须显式选择 `-p cliphost-app`。
+在 `host/` 直接运行 `cargo build` 默认构建 GPUI。设计预览在 `frontend/` 执行 `npm ci` 和 `npm run dev`。显式构建 Tauri 回退时先安装前端依赖，再从仓库根执行 `pwsh ./host/Build-Standalone.ps1 -Renderer Tauri`。

@@ -1,0 +1,108 @@
+{
+  "history": [
+    {
+      "id": "agenda",
+      "title": "",
+      "kind": "TextClipItem",
+      "text": "下午三点在二楼会议室碰一下，带上最新的首页草稿。",
+      "filePaths": [],
+      "isTop": false,
+      "createTime": "2026-10-11T12:00:00Z",
+      "sourceProcessName": "WeChat.exe",
+      "description": "双列设计固定样例",
+      "thumbnail": null
+    },
+    {
+      "id": "brief",
+      "title": "",
+      "kind": "FileClipItem",
+      "text": "首页改版简报.pdf\n评审记录.docx",
+      "filePaths": [
+        "C:\\示例\\首页改版简报.pdf",
+        "C:\\示例\\评审记录.docx"
+      ],
+      "isTop": false,
+      "createTime": "2026-10-11T11:59:00Z",
+      "sourceProcessName": "explorer.exe",
+      "description": "双列设计固定样例",
+      "thumbnail": null
+    },
+    {
+      "id": "todo",
+      "title": "",
+      "kind": "TextClipItem",
+      "text": "本周待办\n整理访谈记录，周五前把第一版发给大家。",
+      "filePaths": [],
+      "isTop": false,
+      "createTime": "2026-10-11T11:58:00Z",
+      "sourceProcessName": "notepad.exe",
+      "description": "双列设计固定样例",
+      "thumbnail": null
+    },
+    {
+      "id": "link",
+      "title": "",
+      "kind": "TextClipItem",
+      "text": "https://example.com/design/review",
+      "filePaths": [],
+      "isTop": false,
+      "createTime": "2026-10-11T11:57:00Z",
+      "sourceProcessName": "msedge.exe",
+      "description": "双列设计固定样例",
+      "thumbnail": null
+    },
+    {
+      "id": "palette",
+      "title": "",
+      "kind": "ImageClipItem",
+      "text": "界面配色草稿",
+      "filePaths": [],
+      "isTop": false,
+      "createTime": "2026-10-11T11:56:00Z",
+      "sourceProcessName": "mspaint.exe",
+      "description": "双列设计固定样例",
+      "thumbnail": {
+        "width": 320,
+        "height": 180,
+        "label": "界面配色草稿",
+        "asset": "clip-main-thumbnail.png"
+      }
+    },
+    {
+      "id": "note",
+      "title": "",
+      "kind": "TextClipItem",
+      "text": "周五上午十点方便，我把日历邀请发给你。",
+      "filePaths": [],
+      "isTop": false,
+      "createTime": "2026-10-11T11:55:00Z",
+      "sourceProcessName": "WeChat.exe",
+      "description": "双列设计固定样例",
+      "thumbnail": null
+    },
+    {
+      "id": "copy",
+      "title": "",
+      "kind": "HtmlClipItem",
+      "text": "请在评审前补齐字号和配色说明。",
+      "filePaths": [],
+      "isTop": false,
+      "createTime": "2026-10-11T11:54:00Z",
+      "sourceProcessName": "winword.exe",
+      "description": "双列设计固定样例",
+      "thumbnail": null
+    },
+    {
+      "id": "time",
+      "title": "",
+      "kind": "TextClipItem",
+      "text": "周五 10:00—10:30",
+      "filePaths": [],
+      "isTop": false,
+      "createTime": "2026-10-11T11:53:00Z",
+      "sourceProcessName": "notepad.exe",
+      "description": "双列设计固定样例",
+      "thumbnail": null
+    }
+  ]
+}

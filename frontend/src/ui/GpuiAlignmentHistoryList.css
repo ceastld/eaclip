@@ -1,0 +1,93 @@
+/* Mirrors appearance.rs RowMetrics::new(Standard, Compact) and row_chrome.
+   Alpha values remain local CSS variables; geometry comes from shared tokens. */
+.next-stage .gpui-standard-list {
+  --gpui-standard-border-alpha: 70%;
+  --gpui-standard-hover-surface: 93%;
+  --gpui-standard-metadata-alpha: 0.8;
+  --gpui-standard-focus-alpha: 30%;
+  --gpui-standard-selected-ring-alpha: 18%;
+  --gpui-standard-action-hover-alpha: 10%;
+  --gpui-standard-danger-hover-alpha: 14%;
+  --gpui-standard-text-lines: 2;
+  --gpui-standard-text-weight: 500;
+  --gpui-standard-time-line-height: 1.2;
+  margin: 0;
+  padding: var(--gpui-listPaddingTop) 0 var(--gpui-listPaddingBottom);
+  list-style: none;
+}
+
+.gpui-standard-row {
+  position: relative;
+  padding: var(--gpui-standardRowPaddingY) var(--gpui-standardRowPaddingX);
+  margin: 0 0 var(--gpui-standardRowGap);
+  border: var(--gpui-standardRowBorderWidth) solid color-mix(in srgb, var(--gpui-border) var(--gpui-standard-border-alpha), transparent);
+  border-radius: var(--gpui-standardRowRadius);
+  background: var(--gpui-surface);
+  color: var(--gpui-text);
+  outline: none;
+  cursor: default;
+}
+
+.gpui-standard-row.is-selected { background: var(--gpui-neutralActive); border-color: color-mix(in srgb, var(--gpui-text) var(--gpui-standard-focus-alpha), transparent); box-shadow: 0 0 0 var(--gpui-standardRowBorderWidth) color-mix(in srgb, var(--gpui-text) var(--gpui-standard-selected-ring-alpha), transparent); }
+.gpui-standard-row:hover:not(.is-selected) { background: color-mix(in srgb, var(--gpui-surface) var(--gpui-standard-hover-surface), var(--gpui-text)); }
+.gpui-standard-row:focus-visible { outline: var(--gpui-standardRowBorderWidth) solid color-mix(in srgb, var(--gpui-text) var(--gpui-standard-focus-alpha), transparent); outline-offset: 0; }
+.gpui-standard-row.is-pinned::before { content: ""; position: absolute; left: 0; top: var(--gpui-pinInsetY); bottom: var(--gpui-pinInsetY); width: var(--gpui-pinWidth); border-radius: var(--gpui-standardRowPinRadius); background: var(--gpui-pin); }
+
+.gpui-standard-header { display: flex; align-items: center; justify-content: space-between; gap: var(--gpui-standardRowHeaderGap); min-height: var(--gpui-standardRowHeaderHeight); margin-bottom: var(--gpui-standardRowHeaderMarginBottom); }
+.gpui-standard-metadata { display: flex; flex: 1 1 auto; align-items: center; gap: var(--gpui-standardRowMetadataGap); min-width: var(--gpui-standardRowMetadataMinWidth); color: var(--gpui-textMuted); font-size: var(--gpui-smallFontSize); }
+.gpui-standard-index { flex: 0 0 auto; min-width: var(--gpui-rowIndexWidth); line-height: 1; opacity: var(--gpui-standard-metadata-alpha); font-variant-numeric: tabular-nums; }
+.gpui-standard-sync-source { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; width: var(--gpui-iconSize); height: var(--gpui-iconSize); color: var(--gpui-textMuted); opacity: var(--gpui-standard-metadata-alpha); }
+.gpui-standard-content { display: grid; grid-template-columns: minmax(0, 1fr) fit-content(45%); align-items: end; column-gap: 8px; min-width: 0; }
+.gpui-standard-statistic { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--gpui-textMuted); font-size: 10px; line-height: 14px; text-align: right; font-variant-numeric: tabular-nums; }
+.next-stage[data-list-layout="minimal"] .gpui-standard-content { display: block; }
+.next-stage[data-list-layout="minimal"] .gpui-standard-statistic { display: none; }
+.next-stage[data-list-process="false"] .gpui-standard-sync-source { display: none; }
+.gpui-standard-metadata time { flex: 0 0 auto; white-space: nowrap; line-height: var(--gpui-standard-time-line-height); opacity: var(--gpui-standard-metadata-alpha); }
+.gpui-standard-actions { display: flex; flex: 0 0 auto; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: var(--gpui-standardRowActionGap); visibility: hidden; }
+.gpui-standard-row:hover .gpui-standard-actions, .gpui-standard-row:focus-within .gpui-standard-actions { visibility: visible; }
+.gpui-standard-actions button { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; min-width: var(--gpui-standardRowActionSize); height: var(--gpui-standardRowActionSize); padding: 0 var(--gpui-standardRowActionPaddingX); border: 0; border-radius: var(--gpui-standardRowActionRadius); background: transparent; color: var(--gpui-textSecondary); }
+.gpui-standard-actions button:hover { color: var(--gpui-text); background: color-mix(in srgb, var(--gpui-text) var(--gpui-standard-action-hover-alpha), transparent); }
+.gpui-standard-actions button.is-danger:hover { color: var(--gpui-error); background: color-mix(in srgb, var(--gpui-error) var(--gpui-standard-danger-hover-alpha), transparent); }
+
+.gpui-standard-text { display: -webkit-box; min-width: 0; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: var(--gpui-standard-text-lines); color: var(--gpui-text); font-size: var(--gpui-fontSize); font-weight: var(--gpui-standard-text-weight); line-height: var(--gpui-lineHeight); white-space: pre-wrap; overflow-wrap: anywhere; }
+.gpui-standard-thumbnail { display: block; width: auto; height: auto; max-width: min(100%, var(--gpui-imageMaxWidth)); max-height: var(--gpui-imageMaxHeight); object-fit: contain; border-radius: var(--gpui-imageRadius); }
+.gpui-standard-files { display: flex; flex-wrap: wrap; gap: var(--gpui-fileChipGap); }
+.gpui-standard-file { display: inline-flex; align-items: center; gap: var(--gpui-fileChipGap); max-width: 100%; padding: var(--gpui-fileChipPaddingY) var(--gpui-fileChipPaddingX); border-radius: var(--gpui-fileChipRadius); background: var(--gpui-secondary); color: var(--gpui-textSecondary); font-size: var(--gpui-categoryFontSize); line-height: var(--gpui-standard-time-line-height); }
+.gpui-standard-file > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gpui-standard-empty { padding: var(--gpui-standardRowHeaderHeight) var(--gpui-standardRowPaddingX); color: var(--gpui-textMuted); font-size: var(--gpui-categoryFontSize); }
+.gpui-standard-empty.is-error { color: var(--gpui-error); }
+
+/* Opt-in proposal: the shortcut lives on its row, with no automatic bubble. */
+.keyboard-paste-index {
+  position: absolute;
+  top: var(--gpui-keyboard-index-top);
+  right: var(--gpui-keyboard-index-right);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: var(--gpui-row-index-width, var(--gpui-keyboard-index-size));
+  height: var(--gpui-keyboard-index-size);
+  border: 1px solid transparent;
+  border-radius: var(--gpui-keyboard-index-radius);
+  color: color-mix(in srgb, var(--gpui-textMuted) var(--gpui-keyboard-index-pausedTextAlpha), transparent);
+  font-size: var(--gpui-keyboard-index-fontSize);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  cursor: help;
+  transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease;
+}
+.keyboard-paste-index.is-active {
+  border-color: color-mix(in srgb, var(--gpui-accent) var(--gpui-keyboard-index-activeBorderAlpha), transparent);
+  background: color-mix(in srgb, var(--gpui-accent) var(--gpui-keyboard-index-activeBackgroundAlpha), var(--gpui-surface));
+  color: color-mix(in srgb, var(--gpui-accent) var(--gpui-keyboard-index-activeTextMix), var(--gpui-textSecondary));
+  font-weight: 500;
+}
+.keyboard-paste-index.is-ordinal { color: color-mix(in srgb, var(--gpui-textMuted) 80%, transparent); cursor: default; }
+.next-stage[data-keyboard-hint-style="rows"] .gpui-standard-actions { margin-right: calc(var(--gpui-row-index-width, var(--gpui-keyboard-index-size)) + var(--gpui-keyboard-index-actionGap)); }
+.next-stage[data-keyboard-hint-style="rows"][data-list-layout="minimal"] .gpui-standard-header { right: calc(var(--gpui-keyboard-index-right) + var(--gpui-row-index-width, var(--gpui-keyboard-index-size)) + var(--gpui-keyboard-index-actionGap)); }
+.next-stage[data-keyboard-hint-style="rows"][data-list-layout="minimal"] .gpui-standard-actions { margin-right: 0; }
+@media (prefers-reduced-motion: reduce) {
+  .keyboard-paste-index { transition: none; }
+}

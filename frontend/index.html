@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" href="data:," />
+    <title>IntelliTools Clipboard</title>
+    <style>
+      html, body, #root { width: 100%; height: 100%; margin: 0; color: #f4f4f4; }
+      html, body { background: #1b1b1b; }
+      /* Overlay HWNDs must stay see-through; #root used to keep the boot fill and paint a black plate. */
+      html.cliphost-copy-toast-overlay,
+      html.cliphost-copy-toast-overlay body,
+      html.cliphost-copy-toast-overlay #root,
+      html.cliphost-quick-paste-overlay,
+      html.cliphost-quick-paste-overlay body,
+      html.cliphost-quick-paste-overlay #root,
+      html.cliphost-super-menu-overlay,
+      html.cliphost-super-menu-overlay body,
+      html.cliphost-super-menu-overlay #root {
+        background: transparent !important;
+      }
+      #boot-fallback { height: 100%; display: grid; place-items: center; font: 13px "Segoe UI", sans-serif; color: #c8c8c8; }
+    </style>
+    <script>
+      (function () {
+        var path = (location.pathname || "").replace(/\/+$/, "") || "/";
+        var overlayClass =
+          path === "/overlay/copy-toast" || path.indexOf("/overlay/copy-toast/") === 0
+            ? "cliphost-copy-toast-overlay"
+            : path === "/overlay/quick-paste" || path.indexOf("/overlay/quick-paste/") === 0
+              ? "cliphost-quick-paste-overlay"
+              : path === "/overlay/super-menu" || path.indexOf("/overlay/super-menu/") === 0
+                ? "cliphost-super-menu-overlay"
+                : "";
+        if (overlayClass) {
+          document.documentElement.classList.add(overlayClass);
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root">
+      <div id="boot-fallback">正在打开…</div>
+    </div>
+    <script>
+      (function () {
+        var w = window;
+        var bootEarly = w.__INTELLITOOLS_HOST_BOOT__;
+        var isTauri = !!(
+          (bootEarly && String(bootEarly.hostKind || "").toLowerCase() === "tauri") ||
+          w.__CLIPHOST_FORCE_HTTP_RPC__ === true ||
+          w.__TAURI_INTERNALS__ ||
+          w.__TAURI__ ||
+          (w.ipc && typeof w.ipc.postMessage === "function") ||
+          (typeof navigator !== "undefined" && /Tauri/i.test(navigator.userAgent || ""))
+        );
+        if (isTauri) {
+          try {
+            document.documentElement.classList.add("clip-host-tauri");
+            document.documentElement.setAttribute("data-cliphost-host", "tauri");
+            sessionStorage.setItem("cliphost-host-kind", "tauri");
+          } catch (_) {}
+          w.__CLIPHOST_FORCE_HTTP_RPC__ = true;
+          var boot = w.__INTELLITOOLS_HOST_BOOT__;
+          if (!boot || typeof boot !== "object") {
+            boot = {
+              apiPort: 28965,
+              sourceWindowHandle: "0",
+              initialSpaRoute: "/clipboard",
+              hostKind: "tauri"
+            };
+            w.__INTELLITOOLS_HOST_BOOT__ = boot;
+          } else {
+            if (!boot.hostKind) boot.hostKind = "tauri";
+            if (typeof boot.apiPort !== "number") boot.apiPort = 28965;
+          }
+          if (typeof w.__INTELLITOOLS_LOCAL_API_PORT !== "number") {
+            w.__INTELLITOOLS_LOCAL_API_PORT = boot.apiPort;
+          }
+        }
+        var key = "cliphost-boot-reload";
+        function stillBooting() {
+          return Boolean(document.getElementById("boot-fallback"));
+        }
+        function reloadOnce() {
+          if (!stillBooting()) {
+            return;
+          }
+          try {
+            var n = Number(sessionStorage.getItem(key) || "0");
+            if (n >= 2) {
+              var el = document.getElementById("boot-fallback");
+              if (el) el.textContent = "界面未能加载，请重启 ClipHost";
+              return;
+            }
+            sessionStorage.setItem(key, String(n + 1));
+          } catch (_) {}
+          window.location.reload();
+        }
+        window.addEventListener("vite:preloadError", reloadOnce);
+        window.addEventListener("error", function (ev) {
+          if (ev.target && ev.target.tagName === "SCRIPT" && stillBooting()) {
+            reloadOnce();
+          }
+        }, true);
+        window.setTimeout(reloadOnce, 8000);
+      })();
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+  </html>

@@ -12,7 +12,7 @@
     {"name": "x64", "target": "x86_64-pc-windows-msvc", "packageName": "cea.cliphost.rust"}
   ],
   "launcherCompatibilityFile": "host/launcher-compatibility.json",
-  "publicNotesPattern": "release-notes/public/rust-v{version}.md",
+  "publicNotesPattern": "release-notes/rust-v{version}.md",
   "actionRegistry": "../quicker-workspace/config/publish.registry.yaml",
   "defaultActions": [
     {"key": "clip-main/clipboard-n10", "command": "clip toggle"},

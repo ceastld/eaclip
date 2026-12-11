@@ -1,0 +1,45 @@
+.gpui-favorite-editor {
+  position: fixed;
+  inset: auto;
+  transform: translate(-50%, -50%);
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--gpui-border);
+  border-radius: 12px;
+  color: var(--gpui-text);
+  background: var(--gpui-surface);
+  box-shadow: 0 14px 40px rgb(0 0 0 / .22);
+  font: inherit;
+}
+.gpui-favorite-editor::backdrop { background: rgb(22 28 40 / .22); }
+.gpui-favorite-editor form { display: flex; flex-direction: column; max-height: inherit; }
+.gpui-favorite-editor header { display: flex; align-items: center; gap: 9px; padding: 14px 16px 0; }
+.gpui-favorite-editor h2 { flex: 1; margin: 0; font-size: 15px; font-weight: 600; }
+.gpui-favorite-editor-mark {
+  display: grid; place-items: center; width: 29px; height: 29px; border-radius: 8px;
+  color: var(--gpui-pin); background: color-mix(in srgb, var(--gpui-pin) 12%, var(--gpui-surface));
+}
+.gpui-favorite-editor-fields { display: grid; gap: 12px; overflow-y: auto; padding: 15px 18px; }
+.gpui-favorite-editor-fields label { display: grid; gap: 5px; color: var(--gpui-textSecondary); font-size: 12px; }
+.gpui-favorite-editor-fields small { margin-left: 3px; color: var(--gpui-textMuted); font-size: 11px; }
+.gpui-favorite-editor-fields :is(input, textarea, select) {
+  width: 100%; min-width: 0; padding: 7px 9px; border: 1px solid var(--gpui-borderSecondary);
+  border-radius: 6px; color: var(--gpui-text); background: var(--gpui-surface); font: inherit;
+}
+.gpui-favorite-editor-fields textarea { resize: none; line-height: 1.6; font-size: 13px; }
+.gpui-favorite-editor-fields :is(textarea, input)::placeholder { color: var(--gpui-textMuted); }
+.gpui-favorite-editor-fields :is(input, textarea, select):focus { outline: 1px solid var(--gpui-accent); border-color: var(--gpui-accent); }
+.gpui-favorite-destination { position: relative; display: flex; align-items: center; }
+.gpui-favorite-destination .gpui-align-icon { position: absolute; left: 9px; pointer-events: none; }
+.gpui-favorite-destination select { padding-left: 32px; }
+.gpui-favorite-editor footer {
+  display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+  padding: 10px 18px; border-top: 1px solid var(--gpui-border); background: var(--gpui-background);
+}
+.gpui-favorite-editor footer button {
+  min-height: 30px; padding: 4px 13px; border: 1px solid var(--gpui-borderSecondary);
+  border-radius: 6px; background: var(--gpui-surface); color: var(--gpui-text); font: inherit; font-size: 12px;
+}
+.gpui-favorite-editor footer button[type="submit"] { border-color: transparent; background: var(--gpui-accent); color: white; }
+.gpui-favorite-editor footer button:disabled { opacity: .55; cursor: default; }

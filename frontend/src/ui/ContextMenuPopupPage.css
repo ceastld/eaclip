@@ -1,0 +1,18 @@
+html.cliphost-context-menu-popup,
+.cliphost-context-menu-popup body,
+.cliphost-context-menu-popup #root {
+  background: transparent !important;
+  background-image: none !important;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+html.cliphost-context-menu-popup::before {
+  display: none !important;
+}
+
+.cliphost-context-menu-popup .clip-context-menu {
+  max-height: calc(var(--context-menu-work-height, 100vh) - 16px);
+  overflow-y: auto;
+}

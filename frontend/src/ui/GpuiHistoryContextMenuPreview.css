@@ -1,0 +1,45 @@
+.gpui-history-menu-surface { box-sizing: border-box; position: fixed; z-index: 200; width: 280px; max-width: calc(100vw - 16px); max-height: calc(100dvh - 16px); padding: 4px; overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--gpui-borderSecondary); border-radius: 8px; background: var(--gpui-surface); color: var(--gpui-text); box-shadow: 0 12px 36px rgb(0 0 0 / .22), 0 2px 8px rgb(0 0 0 / .12); font-size: 12px; line-height: 1.45; user-select: none; scrollbar-width: thin; scrollbar-color: var(--gpui-scrollbarThumb) transparent; animation: ghcm-enter 120ms ease-out; }
+.ghcm-context { box-sizing: border-box; display: flex; align-items: center; gap: 7px; min-height: 30px; padding: 3px 5px 6px; }
+.ghcm-context-icon { display: flex; flex: 0 0 16px; height: 16px; color: var(--gpui-textSecondary); }
+.ghcm-context-copy { display: flex; align-items: center; flex: 1; min-width: 0; gap: 6px; }
+.ghcm-context-copy strong { flex-shrink: 0; font-size: 11px; font-weight: 500; }
+.ghcm-context-copy > span { min-width: 0; overflow: hidden; font-size: 10px; color: var(--gpui-textMuted); text-overflow: ellipsis; white-space: nowrap; }
+.ghcm-kind { flex: 0 0 auto; max-width: 64px; font-size: 10px; color: var(--gpui-textMuted); overflow-wrap: anywhere; }
+.ghcm-primary-strip { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 2px; padding: 2px; border: 1px solid var(--gpui-border); border-radius: 6px; background: var(--gpui-secondary); }
+.gpui-history-menu-surface .ghcm-action { box-sizing: border-box; position: relative; display: flex; align-items: center; gap: 8px; min-width: 0; margin: 0; border: 0; border-radius: 5px; background: transparent; color: var(--gpui-text); font: inherit; line-height: 1.45; text-align: left; cursor: pointer; transition: background-color 120ms ease-out; }
+.ghcm-action > .gpui-align-icon { flex-shrink: 0; color: var(--gpui-textSecondary); }
+.gpui-history-menu-surface .ghcm-action:hover, .gpui-history-menu-surface .ghcm-action:focus-visible { background: var(--gpui-hover); }
+.gpui-history-menu-surface .ghcm-action:focus-visible { outline: 1px solid var(--gpui-borderSecondary); outline-offset: -1px; }
+.gpui-history-menu-surface .ghcm-primary { justify-content: center; min-height: 32px; padding: 6px; }
+.ghcm-primary-strip .ghcm-action:last-child::before { content: ""; position: absolute; top: 7px; bottom: 7px; left: -2px; width: 1px; background: var(--gpui-border); }
+.gpui-history-menu-surface .ghcm-action.is-danger, .ghcm-action.is-danger > .gpui-align-icon { color: var(--gpui-error); }
+.gpui-history-menu-surface .ghcm-action.is-danger:hover, .gpui-history-menu-surface .ghcm-action.is-danger:focus-visible { background: color-mix(in srgb, var(--gpui-error) 10%, transparent); }
+.ghcm-pinned-dot { position: absolute; top: 4px; right: 5px; width: 4px; height: 4px; border-radius: 50%; background: var(--gpui-textSecondary); }
+.ghcm-section { padding: 3px 0; }
+.ghcm-secondary-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px; }
+.gpui-history-menu-surface .ghcm-secondary { min-height: 28px; max-width: 100%; padding: 5px 7px; font-size: 12px; }
+.ghcm-secondary:last-child:nth-child(odd) { grid-column: 1 / -1; }
+.ghcm-action-label { min-width: 0; overflow-wrap: anywhere; }
+.ghcm-location { border-top: 1px solid var(--gpui-border); }
+.ghcm-rows { padding: 3px 0; border-top: 1px solid var(--gpui-border); }
+.gpui-history-menu-surface .ghcm-row { width: 100%; min-height: 30px; padding: 5px 7px; font-size: 12px; }
+.ghcm-global { padding-top: 3px; border-top: 1px solid var(--gpui-border); }
+.ghcm-global .ghcm-action > .gpui-align-icon { color: var(--gpui-textMuted); }
+.ghcm-action-scope { flex-shrink: 0; margin-left: auto; font-size: 10px; color: var(--gpui-textMuted); }
+.ghcm-lan-row { display: flex; align-items: stretch; border-radius: 5px; }
+.ghcm-lan-row.is-expanded { background: var(--gpui-hover); }
+.ghcm-lan-row > .ghcm-row { flex: 1; width: auto; border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.gpui-history-menu-surface .ghcm-lan-expand { position: relative; display: grid; flex: 0 0 26px; place-items: center; width: 26px; padding: 0; border: 0; border-radius: 0 5px 5px 0; background: transparent; color: var(--gpui-textMuted); }
+.ghcm-lan-expand::before { content: ""; position: absolute; left: 0; top: 7px; bottom: 7px; width: 1px; background: var(--gpui-border); }
+.gpui-history-menu-surface .ghcm-lan-expand:hover { background: var(--gpui-hover); color: var(--gpui-text); }
+.gpui-history-menu-surface .ghcm-lan-expand:focus-visible { outline: 1px solid var(--gpui-borderSecondary); outline-offset: -1px; }
+.gpui-history-device-submenu { z-index: 201; width: 224px; }
+.ghcm-device-heading { display: flex; align-items: center; gap: 5px; min-height: 23px; padding: 0 7px; font-size: 10px; color: var(--gpui-textMuted); }
+.ghcm-device-heading > span { margin-left: auto; }
+.ghcm-device-list { margin-top: 3px; padding-top: 3px; border-top: 1px solid var(--gpui-border); }
+.ghcm-peer .ghcm-action-label { flex: 1; }
+.ghcm-peer-state { display: inline-flex; align-items: center; flex-shrink: 0; gap: 4px; margin-left: auto; color: var(--gpui-textMuted); font-size: 10px; }
+.ghcm-peer-state::before { content: ""; width: 4px; height: 4px; border-radius: 50%; background: var(--gpui-textMuted); }
+.ghcm-peer-state.is-online::before { background: var(--gpui-success, #22c55e); }
+@keyframes ghcm-enter { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .gpui-history-menu-surface { animation: none; } .gpui-history-menu-surface .ghcm-action { transition: none; } }
