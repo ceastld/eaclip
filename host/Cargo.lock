@@ -69,6 +69,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "alinko-updater"
+version = "0.1.0"
+source = "git+https://github.com/ceastld/alinko-updater?rev=ca9e9685867b3ca47701b09e572bac0fcd90ef4a#ca9e9685867b3ca47701b09e572bac0fcd90ef4a"
+dependencies = [
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "alloc-no-stdlib"
 version = "2.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1177,6 +1188,7 @@ dependencies = [
 name = "cliphost-updater"
 version = "0.32.11"
 dependencies = [
+ "alinko-updater",
  "reqwest",
  "rustls",
  "serde",

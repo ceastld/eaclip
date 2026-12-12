@@ -569,16 +569,12 @@ fn wait_for_exit(
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
-struct Change {
-    name: String,
-    had_original: bool,
-}
+use alinko_updater::transaction::{self, Change};
 
-fn replacement_names(old: &Manifest, new: &Manifest) -> BTreeSet<String> {
-    old.files
+fn managed_files(manifest: &Manifest) -> BTreeSet<String> {
+    manifest
+        .files
         .iter()
-        .chain(new.files.iter())
         .map(|f| f.name.clone())
         .chain(METADATA.iter().map(|s| s.to_string()))
         .collect()
@@ -586,54 +582,13 @@ fn replacement_names(old: &Manifest, new: &Manifest) -> BTreeSet<String> {
 
 fn replace_files(plan: &Plan, old: &Manifest, new: &Manifest) -> Result<Vec<Change>> {
     verify_payload(&plan.install_root, old)?;
-    let backup = plan.stage.join("rollback");
-    fs::create_dir(&backup)?;
-    let new_names: BTreeSet<_> = new
-        .files
-        .iter()
-        .map(|f| f.name.clone())
-        .chain(METADATA.iter().map(|s| s.to_string()))
-        .collect();
-    let mut changes = Vec::new();
-    let result = (|| {
-        for name in replacement_names(old, new) {
-            let destination = plan.install_root.join(&name);
-            let had_original = destination.exists();
-            if had_original {
-                reject_links(&destination)?;
-                if !destination.is_file() {
-                    return Err(invalid("安装目标不是普通文件"));
-                }
-            }
-            let incoming = plan.stage.join("payload").join(&name);
-            let replacement = plan.stage.join(format!("incoming-{name}"));
-            if new_names.contains(&name) {
-                reject_links(&incoming)?;
-                fs::copy(&incoming, &replacement)?;
-                OpenOptions::new()
-                    .write(true)
-                    .open(&replacement)?
-                    .sync_all()?;
-            }
-            // The durable journal precedes every mutation. Preserve rollback
-            // and journal even on success; they also explain interrupted updates.
-            let change = Change {
-                name: name.clone(),
-                had_original,
-            };
-            let journal = plan.stage.join("journal.jsonl");
-            let mut file = OpenOptions::new().create(true).append(true).open(journal)?;
-            serde_json::to_writer(&mut file, &change)?;
-            file.write_all(b"\n")?;
-            file.sync_all()?;
-            if had_original {
-                fs::rename(&destination, backup.join(&name))?;
-            }
-            changes.push(change);
-            if new_names.contains(&name) {
-                fs::rename(replacement, destination)?;
-            }
-        }
+    let changes = transaction::replace(
+        &plan.install_root,
+        &plan.stage,
+        &managed_files(old),
+        &managed_files(new),
+    )?;
+    let verify = (|| -> Result<()> {
         let actual = read_manifest(&plan.install_root)?;
         validate_manifest(&actual, &plan.new_version, true)?;
         verify_payload(&plan.install_root, &actual)?;
@@ -642,49 +597,17 @@ fn replace_files(plan: &Plan, old: &Manifest, new: &Manifest) -> Result<Vec<Chan
         }
         Ok(())
     })();
-    if let Err(error) = result {
-        match rollback(plan, &changes) {
-            Ok(()) => return Err(invalid(format!("替换失败，旧版文件已恢复：{error}"))),
-            Err(rollback) => {
-                return Err(invalid(format!(
-                    "替换失败：{error}；部分回滚失败：{rollback}"
-                )))
-            }
-        }
+    if let Err(error) = verify {
+        rollback(plan, &changes)?;
+        return Err(error);
     }
     Ok(changes)
 }
 
 fn rollback(plan: &Plan, changes: &[Change]) -> Result<()> {
     log(plan, "Rolling back program files; user data is untouched");
-    let mut failures = Vec::new();
-    for change in changes.iter().rev() {
-        let destination = plan.install_root.join(&change.name);
-        let result = (|| -> Result<()> {
-            if destination.exists() {
-                reject_links(&destination)?;
-                fs::remove_file(&destination)?;
-            }
-            if change.had_original {
-                let saved = plan.stage.join("rollback").join(&change.name);
-                reject_links(&saved)?;
-                fs::rename(saved, destination)?;
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            failures.push(format!("{}: {error}", change.name));
-        }
-    }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(invalid(format!(
-            "旧版备份保留在 {}：{}",
-            plan.stage.join("rollback").display(),
-            failures.join("；")
-        )))
-    }
+    transaction::rollback(&plan.install_root, &plan.stage, changes)?;
+    Ok(())
 }
 
 fn restart(plan: &Plan) -> Result<Child> {

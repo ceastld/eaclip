@@ -1,15 +1,9 @@
 use crate::package::{valid_hash, Version, MAX_ARCHIVE};
 use crate::{invalid, OfficialRelease, Result};
+use alinko_updater::{Manifest as ApiManifest, Product};
 use reqwest::blocking::Client;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
-use std::{
-    collections::HashMap,
-    fs::{self, File},
-    io::{Read, Write},
-    path::Path,
-    time::Duration,
-};
+use std::{collections::HashMap, io::Read, path::Path, time::Duration};
 
 const BITIFUL: &str = "https://quicker-pkgs.s3.bitiful.net";
 const GITHUB: &str = "https://api.github.com/repos/ceastld/eaclip/releases/latest";
@@ -71,50 +65,10 @@ fn bounded_get(client: &Client, address: &str, limit: u64) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ApiManifest {
-    product: String,
-    release: String,
-    version: String,
-    download_url: String,
-    sha256_sums_url: String,
-    sha256: Option<String>,
-    size: Option<u64>,
-    notes: Option<String>,
-}
-
 fn validate_api_manifest(manifest: &ApiManifest) -> Result<String> {
-    let release = Version::parse_release(&manifest.release)?;
-    if manifest.product != "eaclip"
-        || Version::parse(&manifest.version)? != release
-        || manifest.version != format!("{}.0", manifest.release)
-        || manifest
-            .size
-            .is_some_and(|size| size == 0 || size > MAX_ARCHIVE)
-        || manifest
-            .sha256
-            .as_deref()
-            .is_some_and(|hash| !valid_hash(hash))
-    {
-        return Err(invalid("版本检查API的产品、版本或摘要无效"));
-    }
-    let stem = format!("eaclip-{}-windows-x64", manifest.release);
-    let github = format!(
-        "https://github.com/ceastld/eaclip/releases/download/rust-v{}/{stem}",
-        manifest.release
-    );
-    let domestic = format!("{BITIFUL}/eaclip/rust-v{}/{stem}", manifest.release);
-    if ![format!("{github}.zip"), format!("{domestic}.zip")].contains(&manifest.download_url)
-        || ![
-            format!("{github}.SHA256SUMS.txt"),
-            format!("{domestic}.SHA256SUMS.txt"),
-        ]
-        .contains(&manifest.sha256_sums_url)
-    {
-        return Err(invalid("版本检查API的附件地址与正式版本不匹配"));
-    }
-    Ok(stem)
+    Product::EaClip.validate(manifest)?;
+    Version::parse_release(&manifest.release)?;
+    Ok(format!("eaclip-{}-windows-x64", manifest.release))
 }
 
 fn api_release(client: &Client) -> Result<OfficialRelease> {
@@ -124,7 +78,14 @@ fn api_release(client: &Client) -> Result<OfficialRelease> {
     let sha256 = match manifest.sha256 {
         Some(hash) => hash.to_lowercase(),
         None => {
-            let sums = bounded_get(client, &manifest.sha256_sums_url, 16 * 1024)?;
+            let sums = bounded_get(
+                client,
+                manifest
+                    .sha256_sums_url
+                    .as_deref()
+                    .ok_or_else(|| invalid("缺少摘要地址"))?,
+                16 * 1024,
+            )?;
             parse_sums(&sums, &stem)?[&format!("{stem}.zip")].clone()
         }
     };
@@ -368,7 +329,6 @@ fn download_with_fetch(
 ) -> Result<()> {
     let mut errors = Vec::new();
     for address in &release.download_urls {
-        let mut created = false;
         let attempt = (|| {
             let mut response = fetch(address)?;
             let length = response.content_length();
@@ -376,43 +336,22 @@ fn download_with_fetch(
                 return Err(invalid("更新包大小不匹配"));
             }
             let total = release.size.or(length);
-            let mut file = File::options()
-                .write(true)
-                .create_new(true)
-                .open(destination)?;
-            created = true;
-            let mut sha = Sha256::new();
-            let mut count = 0_u64;
-            let mut buffer = [0_u8; 64 * 1024];
-            loop {
-                let read = response.read(&mut buffer)?;
-                if read == 0 {
-                    break;
-                }
-                count += read as u64;
-                if count > MAX_ARCHIVE || total.is_some_and(|n| count > n) {
-                    return Err(invalid("更新包超过预期大小"));
-                }
-                file.write_all(&buffer[..read])?;
-                sha.update(&buffer[..read]);
-                progress(count, total);
-            }
-            file.sync_all()?;
-            if count == 0
-                || total.is_some_and(|n| count != n)
-                || format!("{:x}", sha.finalize()) != release.sha256
-            {
-                return Err(invalid("更新包SHA-256或大小校验失败"));
-            }
+            alinko_updater::download(
+                &mut response,
+                destination,
+                total,
+                &release.sha256,
+                |done, total| {
+                    progress(done, total);
+                    Ok(())
+                },
+            )?;
             Ok(())
         })();
         match attempt {
             Ok(()) => return Ok(()),
             Err(error) => {
                 errors.push(error.to_string());
-                if created && destination.exists() {
-                    fs::remove_file(destination)?;
-                }
             }
         }
     }

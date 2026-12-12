@@ -15,6 +15,7 @@ path = "src/bin/fixture.rs"
 required-features = ["test-support"]
 
 [dependencies]
+alinko-updater = { git = "https://github.com/ceastld/alinko-updater", rev = "ca9e9685867b3ca47701b09e572bac0fcd90ef4a" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
