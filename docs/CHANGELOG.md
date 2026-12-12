@@ -4,6 +4,14 @@
 
 0.31.18、0.31.19、0.31.20、0.31.22、0.31.25、0.31.27 以及 0.32.9 是未公开发布的候选版本，其内容分别由 0.31.21、0.31.23、0.31.26、0.31.28 和 0.32.10 承接，因此不单独列出。
 
+## 0.32.12（2026-12-12）
+
+[版本说明](../release-notes/rust-v0.32.12.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.12) · Windows x64
+
+- 剪贴板和收藏窗口的标题栏新增更新入口，「关于与更新」支持 Markdown 更新说明和可点击链接。
+- 首页支持通过系统浏览器登录 Alinko，登录用于确认身份。
+- Windows x64 提供独立安装包和便携 ZIP。
+
 ## 0.32.11（2026-12-11）
 
 [版本说明](../release-notes/rust-v0.32.11.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.11) · Windows x64
