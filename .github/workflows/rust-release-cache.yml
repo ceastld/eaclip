@@ -1,0 +1,44 @@
+name: Warm Windows Release dependencies
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "host/**/Cargo.toml"
+      - "host/Cargo.lock"
+      - "host/rust-toolchain.toml"
+      - "host/.cargo/**"
+      - ".github/actions/setup-release-rust/**"
+      - ".github/workflows/rust-release-cache.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-release-cache-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  warm:
+    if: github.repository == 'ceastld/eaclip' && github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      RUST_TARGET: x86_64-pc-windows-msvc
+      CARGO_INCREMENTAL: "0"
+      CLIPHOST_TAURI_HEADLESS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-release-rust
+        id: rust
+        with:
+          target: ${{ env.RUST_TARGET }}
+          profile: release
+      - name: Populate the cache without packaging or publishing
+        if: steps.rust.outputs.cache-hit != 'true'
+        working-directory: host
+        shell: pwsh
+        run: cargo build --locked --release -p cliphost-gpui --bin cliphost-gpui --target $env:RUST_TARGET

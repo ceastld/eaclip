@@ -60,7 +60,7 @@ jobs:
           cargo check --locked -p cliphost-gpui --all-targets
           if ($LASTEXITCODE -ne 0) { throw 'GPUI target checking failed.' }
 
-      - name: Test release plans
+      - name: Test release plans and update notifications
         run: |
-          python -m unittest discover -s host/scripts -p test_rust_release.py -v
-          if ($LASTEXITCODE -ne 0) { throw 'Frozen release plan tests failed.' }
+          python -m unittest discover -s host/scripts -p 'test_*.py' -v
+          if ($LASTEXITCODE -ne 0) { throw 'Release tests failed.' }

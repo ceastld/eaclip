@@ -307,6 +307,7 @@ pub enum ClipboardKeyboardMode {
 }
 
 struct HostInner {
+    alinko: Option<crate::alinko::Account>,
     file_history: Arc<Mutex<crate::file_history::VisibleFileHistory>>,
     input_companions: input_companion_cache::InputCompanionCache,
     input_can_tuck: bool,
@@ -1474,6 +1475,7 @@ impl HostState {
             native_history_shortcut_keys: Arc::new(input_routing::NativeHistoryShortcutKeys::default()),
             search_pages: Arc::new(Mutex::new(None)),
             inner: Arc::new(host_lock::HostLock::new(HostInner {
+                alinko: None,
                 input_companions: input_companion_cache::InputCompanionCache::default(),
                 input_can_tuck: false,
                 input_menu_cleanup: Vec::new(),
@@ -2456,6 +2458,27 @@ impl HostState {
 
     pub fn data_root(&self) -> PathBuf {
         self.inner.lock().paths.data_root.clone()
+    }
+
+    /// Native only. Never expose the session or authorization header through IPC.
+    pub fn alinko(&self) -> Option<crate::alinko::Account> {
+        self.inner.lock().alinko.clone()
+    }
+
+    pub fn start_alinko(&self, runtime: &tokio::runtime::Handle) -> Option<tokio::task::JoinHandle<()>> {
+        if cfg!(test) || crate::NATIVE_ACCEPTANCE_BUILD || crate::is_headless()
+            || std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() == Ok("1")
+            || self.require_external_effects("Alinko sign-in").is_err()
+        {
+            return None;
+        }
+        let mut inner = self.inner.lock();
+        if inner.alinko.is_some() {
+            return None;
+        }
+        let (account, task) = crate::alinko::Account::start(inner.paths.data_root.clone(), runtime);
+        inner.alinko = Some(account);
+        Some(task)
     }
 
     pub fn ping(&self) -> Value {

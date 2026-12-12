@@ -3,6 +3,7 @@
 //! `mainHostCommand`; navigation to sibling pages is requested from the parent.
 
 use super::*;
+use cliphost_core::alinko::{Account, AccountState, Error as AccountError};
 use gpui::{ClipboardItem, Div, EventEmitter};
 
 /// Asks SettingsWindow to open another page through its save/leave barrier.
@@ -22,6 +23,9 @@ pub(super) struct HomeSettingsPage {
     message: Option<(bool, String)>,
     leave_locked: bool,
     request: u64,
+    account: Option<Account>,
+    account_state: AccountState,
+    _account_watch: Option<Task<()>>,
     _watch: Task<()>,
 }
 
@@ -60,7 +64,25 @@ impl HomeSettingsPage {
                 break;
             }
         });
+        let account = host.alinko();
+        let mut account_state = AccountState::SignedOut(None);
+        let account_watch = account.as_ref().map(|account| {
+            let mut changes = account.subscribe();
+            account_state = changes.borrow_and_update().clone();
+            cx.spawn_in(window, async move |this, cx| {
+                while changes.changed().await.is_ok() {
+                    let state = changes.borrow_and_update().clone();
+                    if this.update_in(cx, |this, _, cx| {
+                        this.account_state = state;
+                        cx.notify();
+                    }).is_err() { break; }
+                }
+            })
+        });
         let mut page = Self {
+            account,
+            account_state,
+            _account_watch: account_watch,
             status: host.main_host_state_dto(),
             host,
             tokens,
@@ -234,6 +256,83 @@ impl HomeSettingsPage {
                 </div>
             })
     }
+
+    fn account_card(&self, t: &ThemeTokens, palette: SettingsPalette, cx: &Context<Self>) -> Div {
+        let enabled = self.account.is_some() && !self.leave_locked;
+        let accent = color(&t.accent);
+        let title = match &self.account_state {
+            AccountState::SignedIn(id) | AccountState::Offline(id) => id.display_name.clone(),
+            _ => tr("Alinko 账号", "Alinko account").to_string(),
+        };
+        let detail = match self.account_state {
+            AccountState::Loading => tr("正在恢复登录…", "Restoring your session…"),
+            AccountState::WaitingForBrowser => tr("请在浏览器中完成登录，5 分钟内有效。", "Finish signing in in your browser within 5 minutes."),
+            AccountState::Connecting => tr("正在验证账号…", "Verifying account…"),
+            AccountState::SigningOut => tr("正在退出…", "Signing out…"),
+            AccountState::SignedIn(_) => tr("已登录 Alinko · 登录不会自动上传剪贴板内容。", "Signed in to Alinko. Sign-in does not upload your clipboard."),
+            AccountState::Offline(_) => tr("无法连接 Alinko，已保留本机登录信息。", "Alinko is offline. Your local session is saved."),
+            AccountState::StorageError => tr("无法读取或保存登录信息，请重试或清除本机登录。", "Cannot access saved credentials. Retry or clear the local session."),
+            AccountState::SignedOut(Some(e)) => account_message(e),
+            AccountState::SignedOut(None) => tr("使用浏览器登录，不会自动上传剪贴板内容。", "Sign in using your browser. Your clipboard stays local."),
+        };
+        let button = |id: &'static str, label: &'static str, action: fn(&Account)| {
+            let mut controls = palette;
+            if matches!(self.account_state, AccountState::SignedOut(_)) {
+                controls.control_hover = accent.opacity(0.9);
+            }
+            self.button(id, label, false, t, controls)
+                .when(!enabled, |button| button.cursor_default())
+                .when(enabled, |button| button.on_click(cx.listener(move |this, _, _, _| {
+                    if !this.leave_locked {
+                        if let Some(account) = &this.account { action(account); }
+                    }
+                })))
+        };
+        let mut actions = div().flex().items_center().flex_wrap().gap(px(6.));
+        match self.account_state {
+            AccountState::SignedOut(_) => {
+                actions = actions.child(button("alinko-login", tr("登录 Alinko", "Sign in to Alinko"), Account::sign_in)
+                    .bg(accent).border_color(accent).text_color(gpui::white()));
+            }
+            AccountState::WaitingForBrowser => {
+                actions = actions.child(button("alinko-cancel", tr("取消登录", "Cancel sign-in"), Account::cancel));
+            }
+            AccountState::SignedIn(_) | AccountState::Offline(_) | AccountState::StorageError => {
+                if !matches!(self.account_state, AccountState::SignedIn(_)) {
+                    actions = actions.child(button("alinko-retry", tr("重试", "Retry"), Account::retry));
+                }
+                let label = if matches!(self.account_state, AccountState::StorageError) {
+                    tr("清除本机登录", "Clear local session")
+                } else {
+                    tr("退出登录", "Sign out")
+                };
+                actions = actions.child(button("alinko-logout", label, Account::sign_out));
+            }
+            _ => {}
+        }
+        let s = &self.tokens.settings;
+        div().w_full().min_w_0().flex_none().flex().items_center().flex_wrap().gap(px(12.))
+            .p(px(s.row_padding_x)).rounded(px(s.card_radius)).border_1().border_color(palette.card_border).bg(palette.card)
+            .child(div().size(px(34.)).flex_none().rounded_full().bg(color(&t.accent).opacity(0.12))
+                .flex().items_center().justify_center()
+                .child(svg().path(self.icon("cloud")).size(px(21.)).text_color(color(&t.accent))))
+            .child(div().flex_1().min_w(px(156.)).flex().flex_col().gap(px(3.))
+                .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).truncate().child(title))
+                .child(div().text_size(px(12.)).text_color(palette.description).child(detail)))
+            .child(actions)
+    }
+}
+
+fn account_message(error: AccountError) -> &'static str {
+    match error {
+        AccountError::Browser => tr("无法打开浏览器或接收登录结果，请重试。", "Cannot open the browser or receive the sign-in result. Try again."),
+        AccountError::Timeout => tr("登录已超时，请重新登录。", "Sign-in timed out. Try again."),
+        AccountError::Denied => tr("未获得登录授权。", "Authorization was declined."),
+        AccountError::Network => tr("无法连接账号中心，请检查网络后重试。", "Cannot reach Alinko. Check your network and retry."),
+        AccountError::Expired => tr("登录已过期，请重新登录。", "Session expired. Sign in again."),
+        AccountError::LocalLogoutOnly => tr("已在本机退出，未能在账号中心撤销会话。", "Signed out locally. Could not revoke the session on Alinko."),
+        _ => tr("账号验证失败，请检查系统时间后重新登录。", "Account verification failed. Check the system clock and retry."),
+    }
 }
 
 impl Render for HomeSettingsPage {
@@ -375,6 +474,7 @@ impl Render for HomeSettingsPage {
 
         rsx! { <div w_full min_w_0 flex_none flex flex_col gap={px(20.0)} text_color={color(&t.text)} /> }
             .child(hero)
+            .child(self.account_card(&t, palette, cx))
             .children(self.message.as_ref().map(|(error, message)| {
                 widgets::note(message.clone(), palette).text_color(color(if *error { &t.error } else { &t.accent }))
             }))

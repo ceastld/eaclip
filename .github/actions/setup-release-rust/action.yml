@@ -1,0 +1,53 @@
+name: Set up native Rust for Windows release jobs
+description: Install the pinned workspace toolchain and isolate the runner's temporary files.
+inputs:
+  target:
+    description: Native Windows target triple
+    required: true
+  profile:
+    description: Cargo profile (test or release)
+    required: true
+outputs:
+  cache-hit:
+    description: Whether the exact release dependency cache was restored
+    value: ${{ steps.dependencies.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - name: Set up isolated files and install the workspace toolchain
+      shell: pwsh
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        $temp = Join-Path $env:GITHUB_WORKSPACE '.tmp/ci/tests'
+        $logs = Join-Path $env:GITHUB_WORKSPACE '.tmp/ci/logs'
+        New-Item -ItemType Directory -Force -Path $temp, $logs | Out-Null
+        "TEMP=$temp" >> $env:GITHUB_ENV
+        "TMP=$temp" >> $env:GITHUB_ENV
+        $pin = Get-Content -Raw -LiteralPath host/rust-toolchain.toml
+        if ($pin -notmatch '(?m)^channel\s*=\s*"(\d+\.\d+\.\d+)"') { throw 'Expected a pinned Rust version.' }
+        $env:RUSTUP_TOOLCHAIN = "$($Matches[1])-$env:TARGET"
+        "RUSTUP_TOOLCHAIN=$env:RUSTUP_TOOLCHAIN" >> $env:GITHUB_ENV
+        rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --target $env:TARGET --no-self-update 2>&1 |
+          Tee-Object -FilePath (Join-Path $logs 'toolchain-install.log')
+        if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed.' }
+        rustup show 2>&1 | Tee-Object -FilePath (Join-Path $logs 'toolchain.log')
+        if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain inspection failed.' }
+        rustup target list --installed 2>&1 | Tee-Object -Append -FilePath (Join-Path $logs 'toolchain.log')
+        if ($LASTEXITCODE -ne 0) { throw 'Rust target inspection failed.' }
+        $hostLine = & rustc -vV | Where-Object { $_ -like 'host: *' }
+        if ($LASTEXITCODE -ne 0 -or $hostLine -cne "host: $env:TARGET") {
+          throw "Expected a native $env:TARGET toolchain; got $hostLine"
+        }
+
+    # A tag cannot read another tag's cache. Only trusted main runs populate
+    # this cache. The test runner does not need the large Release target tree.
+    - name: Restore Release dependencies
+      if: inputs.profile == 'release'
+      id: dependencies
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: host -> target
+        shared-key: gpui-release-${{ inputs.target }}
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+        cache-bin: false

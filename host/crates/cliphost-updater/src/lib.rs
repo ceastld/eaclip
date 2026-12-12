@@ -146,6 +146,17 @@ impl UpdateService {
         lock(&self.snapshot).clone()
     }
 
+    /// A successful check retains a release only when it is newer. A failed
+    /// check alone (or a development build) must never enable installation.
+    pub fn installable_version(&self) -> Option<String> {
+        if !lock(&self.snapshot).install_allowed {
+            return None;
+        }
+        lock(&self.release)
+            .as_ref()
+            .map(|release| release.version.clone())
+    }
+
     pub fn check(&self) -> Result<UpdateSnapshot> {
         let _busy = self
             .operation
@@ -164,6 +175,10 @@ impl UpdateService {
 
     fn check_inner(&self) -> Result<UpdateSnapshot> {
         let release = download::check_for_version(&self.config.current_version)?;
+        self.record_release(release)
+    }
+
+    fn record_release(&self, release: OfficialRelease) -> Result<UpdateSnapshot> {
         let newer =
             Version::parse(&release.version)? > Version::parse(&self.config.current_version)?;
         let mut state = lock(&self.snapshot);

@@ -8,14 +8,41 @@ pub struct TitlebarLayout {
     pub drag_width: f32,
 }
 
-fn navigation_width(tokens: &DesignTokens) -> f32 {
-    2.0 * tokens.titlebar_search.button_size + tokens.layout.chip_gap
+pub struct TitlebarControls {
+    pub gap: f32,
+    pub nav_gap: f32,
+    pub chrome_gap: f32,
+    pub search_left: f32,
+    pub controls_left: f32,
+    pub sizing: TitlebarLayout,
+}
+
+/// The update button is a fourth caption control. At 300 DIP reclaim only
+/// gaps, keeping the 24 DIP targets, 90 DIP search and 48 DIP drag region.
+pub fn history_controls(width: f32, tokens: &DesignTokens, update: bool) -> TitlebarControls {
+    let layout = &tokens.layout;
+    let b = tokens.titlebar_search.button_size;
+    let compact = update && width < 340.;
+    let gap = if compact { 2. } else { layout.title_bar_gap };
+    let nav_gap = if compact { 0. } else { layout.chip_gap };
+    let chrome_gap = if compact { 0. } else { layout.chrome_button_gap };
+    let search_left = layout.title_bar_padding_x + 2. * b + nav_gap + gap;
+    let buttons = if update { 4. } else { 3. };
+    let controls_left = width - layout.title_bar_padding_x - buttons * b - (buttons - 1.) * chrome_gap;
+    let available = controls_left - search_left - 2. * gap;
+    let sizing = size_search(available, tokens, 128., 90.);
+    TitlebarControls { gap, nav_gap, chrome_gap, search_left, controls_left, sizing }
 }
 
 impl TitlebarLayout {
     /// Move spare caption space before the search, keeping the minimum drag area after it.
     pub fn centered_search_offset(&self, width: f32, tokens: &DesignTokens) -> f32 {
-        let left = tokens.layout.title_bar_padding_x + navigation_width(tokens) + tokens.layout.title_bar_gap;
+        let left = tokens.layout.title_bar_padding_x + 2. * tokens.titlebar_search.button_size
+            + tokens.layout.chip_gap + tokens.layout.title_bar_gap;
+        self.center_offset(width, left, tokens)
+    }
+
+    pub fn center_offset(&self, width: f32, left: f32, tokens: &DesignTokens) -> f32 {
         let spare = (self.drag_width - tokens.titlebar_search.min_drag_width).max(0.0);
         ((width - self.search_width) / 2.0 - left).max(0.0).min(spare)
     }
@@ -26,8 +53,9 @@ impl TitlebarLayout {
 /// Below the supported window width, search yields its minimum before controls
 /// overflow; this calculation does not change the product's minimum window size.
 pub fn titlebar_layout(width: f32, tokens: &DesignTokens) -> TitlebarLayout {
-    titlebar_layout_with_search(
-        width,
+    let controls = history_controls(width, tokens, false);
+    size_search(
+        controls.controls_left - controls.search_left - 2. * controls.gap,
         tokens,
         tokens.titlebar_search.preferred_search_width,
         tokens.titlebar_search.min_search_width,
@@ -37,29 +65,21 @@ pub fn titlebar_layout(width: f32, tokens: &DesignTokens) -> TitlebarLayout {
 /// Confirmed history search: compact at rest and while focused. Favorites keep
 /// the shared search tokens above (frontend `.next-titlebar--keyboard-preview`).
 pub fn history_titlebar_layout(width: f32, tokens: &DesignTokens) -> TitlebarLayout {
-    titlebar_layout_with_search(width, tokens, 128.0, 90.0)
+    history_controls(width, tokens, false).sizing
 }
 
-fn titlebar_layout_with_search(
-    width: f32,
+fn size_search(
+    available: f32,
     tokens: &DesignTokens,
     preferred_search_width: f32,
     min_search_width: f32,
 ) -> TitlebarLayout {
-    let layout = &tokens.layout;
     let titlebar = tokens.titlebar_search;
-    let width = if width.is_finite() {
-        width.max(0.0)
+    let available = if available.is_finite() {
+        available.max(0.0)
     } else {
         0.0
     };
-    let window_buttons_width = 3.0 * titlebar.button_size + 2.0 * layout.chrome_button_gap;
-    let available = (width
-        - 2.0 * layout.title_bar_padding_x
-        - navigation_width(tokens)
-        - window_buttons_width
-        - 3.0 * layout.title_bar_gap)
-        .max(0.0);
     let search_width = preferred_search_width
         .min((available - titlebar.min_drag_width).max(min_search_width))
         .min(available);
@@ -73,6 +93,21 @@ fn titlebar_layout_with_search(
 mod tests {
     use super::*;
     use crate::preview::TOKENS_JSON;
+
+    #[test]
+    fn update_fits_without_clipping_window_buttons_or_losing_drag_space() {
+        let tokens = DesignTokens::from_json(TOKENS_JSON).unwrap();
+        for width in [300., 320., 339., 340., 420., 480., 560.] {
+            let bar = history_controls(width, &tokens, true);
+            let offset = bar.sizing.center_offset(width, bar.search_left, &tokens);
+            assert!(bar.sizing.search_width >= 90.);
+            assert!(bar.sizing.drag_width - offset >= 48.);
+            assert_eq!(bar.controls_left + 4. * 24. + 3. * bar.chrome_gap, width - 6.);
+            if width >= 480. {
+                assert_eq!(bar.search_left + offset + bar.sizing.search_width / 2., width / 2.);
+            }
+        }
+    }
 
     #[test]
     fn confirmed_titlebar_widths_keep_search_stable_and_reserve_native_drag_space() {

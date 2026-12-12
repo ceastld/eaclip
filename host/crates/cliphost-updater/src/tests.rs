@@ -15,6 +15,43 @@ pub(crate) fn temporary() -> tempfile::TempDir {
         .unwrap()
 }
 
+#[test]
+fn update_button_requires_a_newer_release_and_a_supported_installation() {
+    use crate::{invalid, lock, OfficialRelease, UpdateConfig, UpdateService};
+    let temp = temporary();
+    let service = UpdateService::new(UpdateConfig {
+        current_version: "0.32.9".into(),
+        executable: temp.path().join("cliphost-app.exe"),
+        data_root: temp.path().join("data"),
+        api_port: 0,
+        allow_install: false,
+    })
+    .unwrap();
+    let record = |version: &str| {
+        service.record_release(OfficialRelease {
+            version: version.into(),
+            download_urls: Vec::new(),
+            sha256: "ab".repeat(32),
+            size: None,
+            release_url: String::new(),
+            release_notes: None,
+            source: "fixture".into(),
+        }).unwrap();
+    };
+    assert_eq!(service.installable_version(), None);
+    record("0.32.10.0");
+    assert_eq!(service.installable_version(), None);
+    lock(&service.snapshot).install_allowed = true;
+    assert_eq!(service.installable_version().as_deref(), Some("0.32.10.0"));
+    service.fail(&invalid("download interrupted"));
+    assert!(service.installable_version().is_some());
+    for version in ["0.32.9.0", "0.32.8.0"] {
+        record(version);
+        service.fail(&invalid("check failed"));
+        assert_eq!(service.installable_version(), None);
+    }
+}
+
 pub(crate) fn fake_pe(marker: u8) -> Vec<u8> {
     let mut bytes = vec![marker; 128];
     bytes[..2].copy_from_slice(b"MZ");

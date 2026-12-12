@@ -261,6 +261,8 @@ pub struct ClipboardPreview {
     history_content_drag: Option<crate::favorite_drag::ContentDrag>,
     drag_tab_hover: Option<Instant>,
     maintenance: Option<Task<()>>,
+    titlebar_update: Option<crate::settings::TitlebarUpdate>,
+    update_watch: Option<Task<()>>,
     window_state: Value,
     configuration: Value,
     window_background: crate::window_background::BackgroundState,
@@ -580,6 +582,8 @@ impl ClipboardPreview {
             history_content_drag: None,
             drag_tab_hover: None,
             maintenance: None,
+            titlebar_update: None,
+            update_watch: None,
             window_state: Value::Null,
             configuration: Value::Null,
             window_background: crate::window_background::BackgroundState::default(),
@@ -2130,6 +2134,19 @@ impl ClipboardPreview {
             return;
         };
         let mut events = service.subscribe();
+        let mut updates = crate::settings::subscribe_titlebar_update();
+        self.titlebar_update = updates.borrow_and_update().clone();
+        self.update_watch = Some(cx.spawn(async move |this, cx| {
+            while updates.changed().await.is_ok() {
+                let notice = updates.borrow_and_update().clone();
+                if this.update(cx, |this, cx| {
+                    if this.titlebar_update != notice {
+                        this.titlebar_update = notice;
+                        cx.notify();
+                    }
+                }).is_err() { break; }
+            }
+        }));
         let chrome = service.host().chrome_command_notifier();
         let local = Arc::new(tokio::sync::Notify::new());
         let local_observer = local.clone();
@@ -5354,6 +5371,46 @@ impl ClipboardPreview {
         true
     }
 
+    #[cfg(debug_assertions)]
+    pub fn preview_titlebar_update(&mut self) {
+        if cliphost_core::is_headless() {
+            self.titlebar_update = Some(crate::settings::TitlebarUpdate {
+                version: "0.32.12".into(), busy: false, retry: false,
+            });
+        }
+    }
+
+    fn update_button(
+        &self, notice: &crate::settings::TitlebarUpdate, t: &ThemeTokens, cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let version = notice.version.clone();
+        let hint = if notice.busy {
+            tr("正在更新…", "Updating…")
+        } else if notice.retry {
+            tr("更新未完成，点击重试并重启", "Update failed. Retry and restart")
+        } else {
+            tr("点击更新并重启", "Update and restart")
+        };
+        div().id("titlebar-update").relative().flex_none().flex().items_center().justify_center()
+            .size(px(self.tokens.titlebar_search.button_size)).rounded_full()
+            .bg(rgb(0x1075dc)).child(caption_exclusion())
+            .tooltip(preference_tooltip(format!("{version} · {hint}").into(), t.clone()))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(notice.busy, |button| button.opacity(0.65))
+            .when(!notice.busy, |button| button.cursor_pointer()
+                .hover(|style| style.bg(rgb(0x0964c5)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if !this.exit_pending {
+                        if let Some(host) = this.model.host() {
+                            crate::settings::apply_titlebar_update(host, &version);
+                        }
+                    }
+                })))
+            .child(self.icon(if notice.busy || notice.retry { "refresh" } else { "cloud-download" },
+                self.tokens.layout.chrome_icon_size, gpui::white()))
+    }
+
     fn tool_button(
         &self,
         id: &str,
@@ -6187,11 +6244,13 @@ impl Render for ClipboardPreview {
         let l = &tokens.layout;
         let viewport_width = f32::from(window.viewport_size().width);
         // Clipboard and favorites share the compact titlebar search.
-        let titlebar_metrics =
-            crate::titlebar_layout::history_titlebar_layout(viewport_width, &tokens);
+        let controls = crate::titlebar_layout::history_controls(
+            viewport_width, &tokens, self.titlebar_update.is_some(),
+        );
+        let titlebar_metrics = controls.sizing;
         let split = !self.favorites_active && self.phrase_enabled();
         let search_offset = if split {
-            titlebar_metrics.centered_search_offset(viewport_width, &tokens)
+            titlebar_metrics.center_offset(viewport_width, controls.search_left, &tokens)
         } else {
             0.0
         };
@@ -6370,7 +6429,7 @@ impl Render for ClipboardPreview {
         };
         let titlebar = rsx! {
             <div relative flex items_center justify_between h={px(l.title_bar_height)}
-                px={px(l.title_bar_padding_x)} gap={px(l.title_bar_gap)} flex_none
+                px={px(l.title_bar_padding_x)} gap={px(controls.gap)} flex_none
                 bg={titlebar_background} border_b_1 border_color={titlebar_border} />
         }
             .child(
@@ -6385,7 +6444,7 @@ impl Render for ClipboardPreview {
             )
             .child(
                 rsx! {
-                    <div flex items_center gap={px(l.chip_gap)} flex_none min_w_0 overflow_hidden />
+                    <div flex items_center gap={px(controls.nav_gap)} flex_none min_w_0 overflow_hidden />
                 }
                     .mr(px(search_offset))
                     .children(views.into_iter().map(|(key, zh, en)| {
@@ -6450,8 +6509,9 @@ impl Render for ClipboardPreview {
             .child(div().flex_1().min_w(px(titlebar_metrics.drag_width - search_offset)))
             .child(
                 rsx! {
-                    <div flex flex_none items_center gap={px(l.chrome_button_gap)} />
+                    <div flex flex_none items_center gap={px(controls.chrome_gap)} />
                 }
+                    .children(self.titlebar_update.as_ref().map(|notice| self.update_button(notice, t, cx)))
                     .child(
                         self.tool_button(
                             "pin",

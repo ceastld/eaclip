@@ -22,7 +22,7 @@ const iconUrls = import.meta.glob<string>("../../../ui-design/assets/*.svg", {
 });
 
 export const NEXT_ICON_NAMES = [
-  "search", "filter", "all", "pin-top", "text", "image", "file", "code", "pin", "gear",
+  "search", "filter", "all", "pin-top", "text", "image", "file", "code", "pin", "gear", "cloud-download", "cloud",
   "collapse", "pause", "play", "close", "more", "plus", "delete", "panel-right", "sliders", "paste",
   "link", "folder-closed", "folder-open", "chevron-right", "sort", "layout-sidebar", "open-panel", "copy", "edit", "star", "tree", "list", "clipboard", "refresh", "chevron-left", "desktop", "laptop", "phone", "arrow-up", "arrow-down", "keyboard"
 ] as const satisfies readonly (keyof typeof tokens.icons)[];
@@ -82,9 +82,15 @@ type NextStageProps = {
 
 export type StageView = "clipboard" | "favorites";
 
-export type TitlebarUpdateNotice = { version: string; onOpen: () => void };
+export type TitlebarUpdateNotice = { version: string; onApply: () => void };
 
-function UpdateNotice({ version, onOpen }: TitlebarUpdateNotice): JSX.Element {
+function UpdateNotice({ version, onApply }: TitlebarUpdateNotice): JSX.Element {
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (!busy) return;
+    const timer = window.setTimeout(onApply, 1500);
+    return () => window.clearTimeout(timer);
+  }, [busy, onApply]);
   const tooltipId = useId();
   const buttonRef = useRef<HTMLButtonElement>(null);
   const [tooltip, setTooltip] = useState<{ root: Element; top: number; right: number } | null>(null);
@@ -112,15 +118,14 @@ function UpdateNotice({ version, onOpen }: TitlebarUpdateNotice): JSX.Element {
     };
   }, [tooltip]);
   return <span className="titlebar-update-notice">
-    <button ref={buttonRef} type="button" className="titlebar-update-button" aria-label={`发现新版本 ${version}，查看更新`}
-      aria-describedby={tooltip ? tooltipId : undefined} onClick={onOpen}
+    <button ref={buttonRef} type="button" className="titlebar-update-button" aria-label={`更新到 ${version} 并重启`}
+      aria-describedby={tooltip ? tooltipId : undefined} disabled={busy} onClick={() => setBusy(true)}
       onMouseEnter={showTooltip} onFocus={showTooltip} onBlur={() => setTooltip(null)}
       onMouseLeave={() => { if (document.activeElement !== buttonRef.current) setTooltip(null); }}>
-      <span className="titlebar-update-mark"><NextIcon name="arrow-up" size={12} /></span>
-      <span className="titlebar-update-dot" aria-hidden />
+      <NextIcon name={busy ? "refresh" : "cloud-download"} size={layout.chromeIconSize} />
     </button>
     {tooltip && createPortal(<span className="titlebar-update-tooltip" id={tooltipId} role="tooltip" style={{ top: tooltip.top, right: tooltip.right }}>
-      <strong>{`新版本 ${version}`}</strong><span>点击查看更新</span>
+      <strong>{`新版本 ${version}`}</strong><span>{busy ? "正在更新…" : "点击更新并重启"}</span>
     </span>, tooltip.root)}
   </span>;
 }

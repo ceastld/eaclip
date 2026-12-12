@@ -403,6 +403,9 @@ impl NativeHost {
             && !cliphost_core::NATIVE_ACCEPTANCE_BUILD
             && std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() != Ok("1")
         {
+            if let Some(task) = host.start_alinko(runtime.handle()) {
+                tasks.push(task);
+            }
             tasks.push(runtime.spawn(crate::settings::run_automatic_update_checks(host.clone())));
         }
         if !options.isolated {

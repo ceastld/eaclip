@@ -42,7 +42,11 @@ jobs:
     if: github.repository == 'ceastld/eaclip'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     outputs:
+      superseded: ${{ steps.queued.outputs.superseded }}
       version: ${{ steps.release.outputs.version }}
       tag: ${{ steps.release.outputs.tag }}
       matrix: ${{ steps.release.outputs.matrix }}
@@ -120,6 +124,28 @@ jobs:
               output.write("architectures=" + " ".join(item["arch"] for item in matrix["include"]) + "\n")
           PY
 
+      # A formal dispatch usually follows the tag push by a few seconds.
+      # It waits on the same ref lock. Yield before provisioning Windows VMs.
+      - name: Check for a queued manual run of this exact tag
+        id: queued
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          endpoint="repos/$GITHUB_REPOSITORY/actions/workflows/rust-release.yml/runs?event=workflow_dispatch&head_sha=$GITHUB_SHA&per_page=30"
+          if ! runs=$(gh api "$endpoint"); then
+            echo "::warning::Cannot inspect the queue. Keeping the automatic build."
+          elif jq -e --arg tag "$RELEASE_TAG" --arg sha "$GITHUB_SHA" '
+            any(.workflow_runs[];
+              .head_branch == $tag and .head_sha == $sha and .event == "workflow_dispatch" and
+              (.status == "pending" or .status == "queued" or .status == "requested"))
+          ' <<< "$runs" >/dev/null; then
+            echo "superseded=true" >> "$GITHUB_OUTPUT"
+            echo "A manual release run is queued for $RELEASE_TAG at $GITHUB_SHA. Skipping the duplicate push build." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Refuse to rebuild an already published release
         if: github.event_name == 'workflow_dispatch' && inputs.publish
         env:
@@ -134,14 +160,12 @@ jobs:
             exit 1
           fi
 
-  build:
+  test:
+    if: needs.prepare.outputs.superseded != 'true'
+    name: Windows ${{ matrix.arch }} regressions
     needs: prepare
-    name: Windows ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 180
-    permissions:
-      contents: read
-      actions: read
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
@@ -150,9 +174,6 @@ jobs:
         shell: pwsh
     env:
       RUST_TARGET: ${{ matrix.target }}
-      RELEASE_ARCH: ${{ matrix.arch }}
-      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-      RUSTUP_TOOLCHAIN: 1.90.0-${{ matrix.target }}
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -163,48 +184,10 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - name: Preserve frozen artifacts after distribution has started
-        if: github.run_attempt > 1
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $raw = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/jobs?filter=all&per_page=100" --paginate --slurp
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot verify prior distribution attempts; refusing to replace frozen artifacts.' }
-          $pages = ($raw -join "`n") | ConvertFrom-Json
-          $started = @($pages | ForEach-Object { $_.jobs } | Where-Object {
-            $_.name -cin @('distribute', 'publish') -and $_.conclusion -cne 'skipped' -and $_.started_at
-          })
-          if ($started.Count -gt 0) {
-            throw 'Distribution or publishing already started for this run. Preserve its original artifacts and rerun only failed distribution/publish jobs.'
-          }
-
-      - name: Prepare isolated test files and logs
-        run: |
-          $testTemp = Join-Path $env:GITHUB_WORKSPACE '.tmp/ci/tests'
-          New-Item -ItemType Directory -Force -Path $testTemp, '.tmp/ci/logs' | Out-Null
-          "TEMP=$testTemp" >> $env:GITHUB_ENV
-          "TMP=$testTemp" >> $env:GITHUB_ENV
-
-      - name: Install pinned native Rust toolchain
-        run: |
-          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --target $env:RUST_TARGET 2>&1 |
-            Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE '.tmp/ci/logs/toolchain-install.log')
-          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed.' }
-          rustup show 2>&1 | Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE '.tmp/ci/logs/toolchain.log')
-          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain inspection failed.' }
-          rustup target list --installed 2>&1 | Tee-Object -Append -FilePath (Join-Path $env:GITHUB_WORKSPACE '.tmp/ci/logs/toolchain.log')
-          if ($LASTEXITCODE -ne 0) { throw 'Rust target inspection failed.' }
-          $hostLine = & rustc -vV | Where-Object { $_ -like 'host: *' }
-          if ($LASTEXITCODE -ne 0 -or $hostLine -cne "host: $env:RUST_TARGET") {
-            throw "Expected a native $env:RUST_TARGET toolchain; got $hostLine"
-          }
-
-      - name: Restore native Rust dependency cache
-        uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup-release-rust
         with:
-          workspaces: host -> target
-          key: host-layout-${{ matrix.target }}-rust-1.90.0
-          cache-on-failure: true
+          target: ${{ matrix.target }}
+          profile: test
 
       - name: Run native core, bridge, HTTP, GPUI and updater library regressions
         working-directory: host
@@ -240,12 +223,62 @@ jobs:
             Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE '.tmp/ci/logs/shutdown-diagnostics-tests.log')
           if ($LASTEXITCODE -ne 0) { throw 'Shutdown diagnostics regression failed.' }
 
-      - name: Free test build files before Release compilation
-        working-directory: host
+      - name: Upload regression logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-windows-${{ matrix.arch }}-test-logs-attempt-${{ github.run_attempt }}
+          path: .tmp/ci/logs/*.log
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
+
+  build:
+    if: needs.prepare.outputs.superseded != 'true'
+    needs: prepare
+    name: Windows ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RUST_TARGET: ${{ matrix.target }}
+      RELEASE_ARCH: ${{ matrix.arch }}
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+      CARGO_INCREMENTAL: "0"
+      CLIPHOST_TAURI_HEADLESS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Preserve frozen artifacts after distribution has started
+        if: github.run_attempt > 1
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          cargo clean --profile dev --target $env:RUST_TARGET 2>&1 |
-            Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE '.tmp/ci/logs/clean.log')
-          if ($LASTEXITCODE -ne 0) { throw 'Test build cleanup failed.' }
+          $raw = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/jobs?filter=all&per_page=100" --paginate --slurp
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot verify prior distribution attempts; refusing to replace frozen artifacts.' }
+          $pages = ($raw -join "`n") | ConvertFrom-Json
+          $started = @($pages | ForEach-Object { $_.jobs } | Where-Object {
+            $_.name -cin @('distribute', 'publish') -and $_.conclusion -cne 'skipped' -and $_.started_at
+          })
+          if ($started.Count -gt 0) {
+            throw 'Distribution or publishing already started for this run. Preserve its original artifacts and rerun only failed distribution/publish jobs.'
+          }
+
+      - uses: ./.github/actions/setup-release-rust
+        with:
+          target: ${{ matrix.target }}
+          profile: release
 
       - name: Build GPUI Release and prepare architecture-specific assets
         run: |
@@ -338,7 +371,7 @@ jobs:
           retention-days: 14
           compression-level: 0
 
-      - name: Upload build and test logs
+      - name: Upload build and smoke test logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -411,7 +444,7 @@ jobs:
 
   distribute:
     if: github.event_name == 'workflow_dispatch' && inputs.publish && !inputs.draft && (inputs.upload_bitiful || inputs.publish_quicker)
-    needs: [prepare, build, antivirus]
+    needs: [prepare, test, build, antivirus]
     runs-on: windows-2022
     timeout-minutes: 45
     concurrency:
@@ -533,8 +566,8 @@ jobs:
           retention-days: 14
 
   publish:
-    if: always() && !failure() && !cancelled() && github.event_name == 'workflow_dispatch' && inputs.publish && needs.prepare.result == 'success' && needs.build.result == 'success' && needs.antivirus.result == 'success' && (needs.distribute.result == 'success' || needs.distribute.result == 'skipped')
-    needs: [prepare, build, antivirus, distribute]
+    if: always() && !failure() && !cancelled() && github.event_name == 'workflow_dispatch' && inputs.publish && needs.prepare.result == 'success' && needs.test.result == 'success' && needs.build.result == 'success' && needs.antivirus.result == 'success' && (needs.distribute.result == 'success' || needs.distribute.result == 'skipped')
+    needs: [prepare, test, build, antivirus, distribute]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

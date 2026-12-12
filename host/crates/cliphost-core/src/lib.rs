@@ -8,6 +8,9 @@ pub mod webdav_favorites;
 #[cfg(feature = "native-acceptance")]
 pub mod native_acceptance;
 
+pub mod alinko;
+#[cfg(windows)]
+mod windows_dpapi;
 pub mod bookmarks;
 mod omnitrigger_bookmarks;
 pub mod browser;

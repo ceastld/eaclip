@@ -255,12 +255,8 @@ export function GpuiAlignmentPage(): JSX.Element {
   }, { replace: true });
   const updateNotice = updateHintAvailable ? {
     version: "0.31.31",
-    onOpen: () => setParams((current) => {
-      const next = new URLSearchParams(current);
-      next.set("view", "settings"); next.set("settingsPage", "about"); next.set("updatePreview", "available");
-      next.delete("width"); next.delete("height"); next.delete("bare");
-      return next;
-    }, { replace: true })
+    // The design stage only simulates completion. It never calls the updater.
+    onApply: () => updateParam("updateHint", "")
   } : undefined;
   const setKeyboardScenario = (scenario: "active" | "external" | "typing" | "search" | "editing" | "folded") => setParams((current) => {
     const next = new URLSearchParams(current);

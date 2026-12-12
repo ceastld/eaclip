@@ -36,6 +36,7 @@ pub mod keyboard_paste_status;
 mod history_sync_source;
 mod lan_companion;
 pub mod management;
+mod markdown;
 pub mod instance;
 pub mod menu;
 pub mod motion;

@@ -21,7 +21,7 @@ type Field = { id: string; page: string; label: Copy; kind: "toggle" | "number" 
 // Transfer conversations stay beside the clipboard window.
 const GROUPS: { label: Copy | null; pages: Page[] }[] = [
   { label: null, pages: [
-    { id: "home", label: ["首页", "Home"], icon: "layout-sidebar", kind: "home", keywords: "概览 状态 快捷 日志 重启 退出 托盘 Quicker overview status" }
+    { id: "home", label: ["首页", "Home"], icon: "layout-sidebar", kind: "home", keywords: "概览 状态 快捷 日志 重启 退出 托盘 账号 登录 Alinko account login Quicker overview status" }
   ] },
   { label: ["设置", "Settings"], pages: [
     { id: "global", label: ["全局", "Global"], icon: "sliders", kind: "settings" },
@@ -81,6 +81,7 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
   const [menuAnchor, setMenuAnchor] = useState<SuperMenuAnchorRequest>({ id: "general", generation: 0 });
   const [folders, setFolders] = useState(["D:\\Work\\Projects", "D:\\Work\\References"]);
   const [deviceSync, setDeviceSync] = useState(createDeviceSyncSettingsPreviewState);
+  const [accountPreview, setAccountPreview] = useState(false);
   const [article, setArticle] = useState("start");
   const [toast, setToast] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -138,6 +139,17 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
     <section className="main-hub-hero">
       <div><strong>ClipHost</strong><span className="main-hub-pill"><i />{copy(["正在运行", "Running"])}</span></div>
       <small>0.31.31 · {copy(["剪贴板监听中", "Watching clipboard"])}</small>
+    </section>
+    <section className="main-hub-account">
+      <span><NextIcon name="cloud" size={21} /></span>
+      <div><strong>{accountPreview ? copy(["示例用户", "Example user"]) : copy(["Alinko 账号", "Alinko account"])}</strong>
+        <small>{accountPreview
+          ? copy(["已登录 Alinko · 登录不会自动上传剪贴板内容。", "Signed in to Alinko. Sign-in does not upload your clipboard."])
+          : copy(["使用浏览器登录，不会自动上传剪贴板内容。", "Sign in using your browser. Your clipboard stays local."])}</small>
+      </div>
+      <button type="button" className={accountPreview ? "" : "primary"} onClick={() => setAccountPreview(!accountPreview)}>
+        {accountPreview ? copy(["退出登录", "Sign out"]) : copy(["登录 Alinko", "Sign in to Alinko"])}
+      </button>
     </section>
     <section className="main-hub-status" aria-label={copy(["状态", "Status"])}>
       {([

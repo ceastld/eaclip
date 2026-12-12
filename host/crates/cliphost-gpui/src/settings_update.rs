@@ -2,13 +2,38 @@
 //! Network, package verification and helper startup never run in a GPUI render.
 
 use super::*;
+use crate::markdown::{https_link, MarkdownPalette, MarkdownView};
 use cliphost_updater::{PreparedUpdate, UpdateConfig, UpdatePhase, UpdateService, UpdateSnapshot};
 use std::path::PathBuf;
+use std::sync::LazyLock;
+use tokio::sync::watch;
 
 #[path = "update_schedule.rs"]
 mod schedule;
 
 static UPDATE_RUNTIME: OnceLock<Arc<UpdateRuntime>> = OnceLock::new();
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TitlebarUpdate {
+    pub version: String,
+    pub busy: bool,
+    pub retry: bool,
+}
+
+// The titlebar can be created before the service, or reopened long after a
+// successful check. Keep the latest offer without polling or starting a check.
+static TITLEBAR_UPDATE: LazyLock<watch::Sender<Option<TitlebarUpdate>>> =
+    LazyLock::new(|| watch::Sender::new(None));
+
+pub(crate) fn subscribe_titlebar_update() -> watch::Receiver<Option<TitlebarUpdate>> {
+    TITLEBAR_UPDATE.subscribe()
+}
+
+pub(crate) fn apply_titlebar_update(host: Arc<HostState>, version: &str) {
+    if let Some(runtime) = UPDATE_RUNTIME.get() {
+        runtime.start_action(UpdateAction::Apply, host, false, Some(version));
+    }
+}
 
 /// Owned by NativeHost's runtime, independent of whether settings is open.
 pub(crate) async fn run_automatic_update_checks(host: Arc<HostState>) {
@@ -51,8 +76,22 @@ struct UpdateRuntimeState {
 #[derive(Clone, Copy)]
 enum UpdateAction {
     Check,
-    Download,
-    Install,
+    Apply,
+}
+
+impl UpdateRuntimeState {
+    fn installable_version(&self) -> Option<String> {
+        self.service.as_ref()?.installable_version()
+    }
+
+    fn publish_titlebar(&self) {
+        let notice = self.installable_version().map(|version| TitlebarUpdate {
+            version,
+            busy: self.busy || self.awaiting_exit,
+            retry: self.error.is_some() && !self.busy,
+        });
+        TITLEBAR_UPDATE.send_replace(notice);
+    }
 }
 
 impl UpdateRuntime {
@@ -112,14 +151,20 @@ impl UpdateRuntime {
     }
 
     fn start(self: &Arc<Self>, action: UpdateAction, host: Arc<HostState>) {
-        self.start_action(action, host, false);
+        self.start_action(action, host, false, None);
     }
 
     fn start_automatic_check(self: &Arc<Self>, host: Arc<HostState>) {
-        self.start_action(UpdateAction::Check, host, true);
+        self.start_action(UpdateAction::Check, host, true, None);
     }
 
-    fn start_action(self: &Arc<Self>, action: UpdateAction, host: Arc<HostState>, automatic: bool) {
+    fn start_action(
+        self: &Arc<Self>,
+        action: UpdateAction,
+        host: Arc<HostState>,
+        automatic: bool,
+        expected_version: Option<&str>,
+    ) {
         let mut state = self.state.lock().unwrap();
         if state.busy || state.awaiting_exit || (automatic && state.prepared.is_some()) {
             return;
@@ -130,42 +175,36 @@ impl UpdateRuntime {
             return;
         };
         let prepared = state.prepared.clone();
+        if matches!(action, UpdateAction::Apply) {
+            let Some(version) = service.installable_version() else {
+                return;
+            };
+            if expected_version.is_some_and(|expected| expected != version) {
+                return;
+            }
+        }
         if matches!(action, UpdateAction::Check) {
             state.prepared = None;
         }
         state.busy = true;
         state.error = None;
+        state.publish_titlebar();
         drop(state);
         if automatic {
             tracing::info!(target: "cliphost_gpui::updates", "Starting automatic update check");
         }
         let runtime = self.clone();
         std::thread::spawn(move || {
-            let result: Result<Option<Arc<PreparedUpdate>>, String> = match action {
-                UpdateAction::Check => service
-                    .check()
-                    .map(|_| None)
-                    .map_err(|error| error.to_string()),
-                UpdateAction::Download => service
-                    .download_and_prepare()
-                    .map_err(|error| error.to_string())
+            let result = match action {
+                UpdateAction::Check => service.check().map(|_| ()),
+                UpdateAction::Apply => prepared
+                    .map(Ok)
+                    .unwrap_or_else(|| service.download_and_prepare().map(Arc::new))
                     .and_then(|prepared| {
-                        let prepared = Arc::new(prepared);
-                        // Keep the verified package for a retry if helper
-                        // startup or an unsaved draft prevents restarting.
+                        // Keep the verified package for a retry after a failed
+                        // helper handshake or a blocked exit.
                         runtime.state.lock().unwrap().prepared = Some(prepared.clone());
-                        service
-                            .spawn_install_helper(&prepared)
-                            .map(|_| Some(prepared))
-                            .map_err(|error| error.to_string())
-                    }),
-                UpdateAction::Install => prepared
-                    .ok_or_else(|| tr("请先下载更新。", "Download the update first.").to_string())
-                    .and_then(|prepared| {
-                        service
-                            .spawn_install_helper(&prepared)
-                            .map(|_| Some(prepared))
-                            .map_err(|error| error.to_string())
+                        service.spawn_install_helper(&prepared)
                     }),
             };
             if automatic {
@@ -176,20 +215,15 @@ impl UpdateRuntime {
             }
             let mut state = runtime.state.lock().unwrap();
             state.busy = false;
-            match result {
-                Ok(prepared) => {
-                    if let Some(prepared) = prepared {
-                        state.prepared = Some(prepared);
-                    }
-                    if matches!(action, UpdateAction::Download | UpdateAction::Install) {
-                        state.awaiting_exit = true;
-                        drop(state);
-                        // The root flushes every editor and settings queue. It
-                        // authorizes the helper only after that barrier succeeds.
-                        host.chrome_web_action(&json!({"kind":"mainHostCommand","command":"exit"}));
-                    }
-                }
-                Err(error) => state.error = Some(error),
+            let restart = result.is_ok() && matches!(action, UpdateAction::Apply);
+            state.awaiting_exit = restart;
+            state.error = result.err().map(|error| error.to_string());
+            state.publish_titlebar();
+            drop(state);
+            if restart {
+                // Only the root may authorize the helper, after all editors
+                // and settings queues have passed the save barrier.
+                host.chrome_web_action(&json!({"kind":"mainHostCommand","command":"exit"}));
             }
         });
     }
@@ -252,9 +286,12 @@ pub(crate) fn update_exit_cancelled(error: &str) {
                     state.error.as_deref().unwrap_or_default()
                 ));
             }
+            state.publish_titlebar();
         });
     } else {
-        runtime.state.lock().unwrap().busy = false;
+        let mut state = runtime.state.lock().unwrap();
+        state.busy = false;
+        state.publish_titlebar();
     }
 }
 
@@ -273,6 +310,7 @@ pub(super) struct UpdateSettingsPage {
     dark: bool,
     palette: Option<SettingsPalette>,
     leave_locked: bool,
+    release_notes: MarkdownView,
     check_focus: FocusHandle,
     action_focus: FocusHandle,
     release_focus: FocusHandle,
@@ -291,23 +329,23 @@ impl UpdateSettingsPage {
     ) -> Self {
         let runtime = UpdateRuntime::shared(&host);
         let watch = cx.spawn_in(window, async move |this, cx| {
-            let mut previous = String::new();
+            let mut previous = None;
             loop {
                 Timer::after(Duration::from_millis(200)).await;
                 if this
                     .update_in(cx, |this, _, cx| {
                         let snapshot = this.runtime.snapshot();
                         let state = this.runtime.state.lock().unwrap();
-                        let current = format!(
-                            "{:?}|{}|{:?}|{}|{}",
+                        let current = (
                             snapshot.as_ref().map(|s| s.phase),
                             snapshot.as_ref().map_or(0, |s| s.downloaded_bytes),
-                            state.error,
+                            snapshot.map(|s| (s.latest_version, s.release_url, s.release_notes)),
+                            state.error.clone(),
                             state.busy,
-                            state.awaiting_exit
+                            state.awaiting_exit,
                         );
-                        if previous != current {
-                            previous = current;
+                        if previous.as_ref() != Some(&current) {
+                            previous = Some(current);
                             cx.notify();
                         }
                     })
@@ -324,6 +362,7 @@ impl UpdateSettingsPage {
             dark,
             palette: None,
             leave_locked: false,
+            release_notes: MarkdownView::default(),
             check_focus: cx.focus_handle(),
             action_focus: cx.focus_handle(),
             release_focus: cx.focus_handle(),
@@ -353,14 +392,11 @@ impl UpdateSettingsPage {
         let snapshot = self.runtime.snapshot();
         let state = self.runtime.state.lock().unwrap();
         let mut handles = vec![self.check_focus.clone()];
-        if snapshot.as_ref().is_some_and(|s| s.install_allowed)
-            && (state.prepared.is_some()
-                || snapshot.as_ref().is_some_and(|s| {
-                    s.latest_version.is_some()
-                        && matches!(s.phase, UpdatePhase::Available | UpdatePhase::Error)
-                }))
-        {
+        if state.installable_version().is_some() {
             handles.push(self.action_focus.clone());
+        }
+        if !self.leave_locked {
+            handles.extend_from_slice(self.release_notes.focus_handles());
         }
         if snapshot.as_ref().is_some_and(|s| s.release_url.is_some()) {
             handles.push(self.release_focus.clone());
@@ -391,13 +427,13 @@ impl UpdateSettingsPage {
             let _ = host.shell_open_path(&json!({"path":path}));
         });
     }
-    fn open_release(&self, uri: String) {
+    fn open_release(&self, uri: &str) {
         if self.leave_locked {
             return;
         }
-        if !url::Url::parse(&uri).is_ok_and(|url| url.scheme() == "https") {
+        let Some(uri) = https_link(uri) else {
             return;
-        }
+        };
         let host = self.host.clone();
         std::thread::spawn(move || {
             let _ = host.shell_open_uri(&json!({"uri":uri}));
@@ -485,7 +521,7 @@ fn service_message(message: &str) -> String {
 }
 
 impl Render for UpdateSettingsPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.tokens.clone();
         let t = tokens.theme(self.dark);
         let s = &tokens.settings;
@@ -494,15 +530,11 @@ impl Render for UpdateSettingsPage {
         let state = self.runtime.state.lock().unwrap();
         let busy = state.busy || state.awaiting_exit || self.leave_locked;
         let error = state.error.clone();
-        let prepared = state.prepared.is_some();
+        let available = state.installable_version().is_some();
         let awaiting_exit = state.awaiting_exit;
         drop(state);
         let install_allowed = snapshot.as_ref().is_some_and(|s| s.install_allowed);
         let phase = snapshot.as_ref().map_or(UpdatePhase::Idle, |s| s.phase);
-        let available = snapshot
-            .as_ref()
-            .is_some_and(|s| s.latest_version.is_some())
-            && matches!(phase, UpdatePhase::Available | UpdatePhase::Error);
         let status = if awaiting_exit {
             tr("正在保存并重启更新…", "Saving and restarting to update…")
         } else if error.is_some() {
@@ -575,12 +607,8 @@ impl Render for UpdateSettingsPage {
                     }))
             }),
         );
-        if prepared || (available && install_allowed) {
-            let action = if prepared {
-                UpdateAction::Install
-            } else {
-                UpdateAction::Download
-            };
+        if available {
+            let action = UpdateAction::Apply;
             buttons = buttons.child(
                 self.button(
                     "settings-update-apply",
@@ -621,14 +649,33 @@ impl Render for UpdateSettingsPage {
         if snapshot.is_some() && !install_allowed && phase != UpdatePhase::Idle {
             card = card.child(widgets::note(tr("当前为开发或非标准安装位置，可以检查更新；请从正式安装版完成软件更新。", "This is a development build or a nonstandard location. You can check for updates; install updates from the installed release."),p));
         }
-        if let Some(notes) = snapshot
-            .as_ref()
-            .and_then(|s| s.release_notes.as_ref())
-            .filter(|notes| !notes.trim().is_empty())
-        {
+        self.release_notes.set_source(
+            snapshot
+                .as_ref()
+                .and_then(|s| s.release_notes.as_deref())
+                .unwrap_or_default(),
+            cx,
+        );
+        if !self.release_notes.is_empty() {
+            let page = cx.weak_entity();
+            let notes = self.release_notes.render(
+                "settings-update-markdown",
+                MarkdownPalette {
+                    text: p.description,
+                    heading: color(&t.text),
+                    link: color(&t.accent),
+                    border: p.row_border,
+                    code_background: p.control,
+                    focus_background: p.control_hover,
+                },
+                window,
+                (!self.leave_locked).then_some(move |url: &str, cx: &mut App| {
+                    let _ = page.update(cx, |this, _| this.open_release(url));
+                }),
+            );
             card = card.child(rsx! { <div min_w_0 flex flex_col gap={px(6.0)} border_t_1 border_color={p.row_border} pt={px(12.0)}>
                 <div text_size={px(12.0)} font_weight={FontWeight::MEDIUM}>{tr("更新说明", "Release notes")}</div>
-                <div min_w_0 text_size={px(12.0)} line_height={relative(1.5)} text_color={p.description}>{notes.clone()}</div>
+                {notes}
             </div> });
         }
         if let Some(uri) = snapshot.as_ref().and_then(|s| s.release_url.clone()) {
@@ -643,13 +690,13 @@ impl Render for UpdateSettingsPage {
                     t,
                     p,
                 )
-                .on_click(cx.listener(move |this, _, _, _| this.open_release(uri.clone())))
+                .on_click(cx.listener(move |this, _, _, _| this.open_release(&uri)))
                 .on_key_down(cx.listener(
                     move |this, event: &KeyDownEvent, window, cx| {
                         if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                             window.prevent_default();
                             cx.stop_propagation();
-                            this.open_release(keyboard_uri.clone());
+                            this.open_release(&keyboard_uri);
                         }
                     },
                 )),

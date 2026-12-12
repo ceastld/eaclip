@@ -35,7 +35,7 @@ mod fixture {
         platform,
         preview::{DesignTokens, TOKENS_JSON},
         service::{NativeHost, NativeHostOptions},
-        titlebar_layout::history_titlebar_layout,
+        titlebar_layout::history_controls,
         view::{ClipboardPreview, UiModel},
         DesignAssets,
     };
@@ -49,6 +49,7 @@ mod fixture {
         width: f32,
         height: f32,
         favorites: bool,
+        update_available: bool,
         verify_focus: bool,
         verify_keyboard_ownership: bool,
         output: PathBuf,
@@ -62,6 +63,7 @@ mod fixture {
                 width: 420.0,
                 height: 560.0,
                 favorites: false,
+                update_available: false,
                 verify_focus: false,
                 verify_keyboard_ownership: false,
                 output: PathBuf::new(),
@@ -90,6 +92,7 @@ mod fixture {
                             _ => bail!("--view requires clipboard or favorites"),
                         }
                     }
+                    "--update-available" => value.update_available = true,
                     "--verify-focus" => value.verify_focus = true,
                     "--verify-keyboard-ownership" => value.verify_keyboard_ownership = true,
                     "--output" => {
@@ -106,6 +109,7 @@ mod fixture {
                     }
                     "--help" | "-h" => {
                         println!("titlebar_visual --theme dark|light --width 300|420 --height 560 --view clipboard|favorites --output <absolute repository .tmp directory> --exit-after-ms 5000 [--verify-focus | --verify-keyboard-ownership]");
+                        println!("--update-available draws a local example only. No update request or install.");
                         println!("Fresh data only. No clipboard capture, global hooks, RPC, OLE or global input injection; a private loopback HTTP listener is reported.");
                         println!("--verify-focus sends directed native messages only to this fixture's HWND, blocks native activation, and exits after checks (timeout at least 20000 ms). Physical IME and native dragging are not verified.");
                         println!("--verify-keyboard-ownership simulates Core routing and observes the real GPUI query/status entities. It installs no hooks and sends no native input; physical keyboard, mouse and IME behavior are not verified.");
@@ -288,6 +292,7 @@ mod fixture {
         window: &gpui::Window,
         tokens: &DesignTokens,
         favorites: bool,
+        update_available: bool,
     ) -> Result<Value> {
         use windows::Win32::{
             Foundation::{LPARAM, POINT, RECT, WPARAM},
@@ -299,15 +304,16 @@ mod fixture {
         let scale = window.scale_factor();
         let l = &tokens.layout;
         let b = tokens.titlebar_search.button_size;
-        let sizing = history_titlebar_layout(width, tokens);
-        let search_left = l.title_bar_padding_x + 2.0 * b + l.chip_gap + l.title_bar_gap;
-        let controls_left = width - l.title_bar_padding_x - 3.0 * b - 2.0 * l.chrome_button_gap;
+        let bar = history_controls(width, tokens, update_available);
+        let sizing = bar.sizing;
+        let search_left = bar.search_left;
+        let controls_left = bar.controls_left + if update_available { b + bar.chrome_gap } else { 0. };
         let y = l.title_bar_height / 2.0;
         let mut samples = vec![
             ("clipboard", l.title_bar_padding_x + b / 2.0, 1),
             (
                 "favorites",
-                l.title_bar_padding_x + b + l.chip_gap + b / 2.0,
+                l.title_bar_padding_x + b + bar.nav_gap + b / 2.0,
                 1,
             ),
             ("search-left-padding", search_left + 2.0, 1),
@@ -327,7 +333,7 @@ mod fixture {
                 "drag",
                 search_left
                     + sizing.search_width
-                    + l.title_bar_gap
+                    + bar.gap
                     + if favorites {
                         sizing.drag_width / 2.0
                     } else {
@@ -338,17 +344,19 @@ mod fixture {
             ("pin", controls_left + b / 2.0, 1),
             (
                 "collapse",
-                controls_left + b + l.chrome_button_gap + b / 2.0,
+                controls_left + b + bar.chrome_gap + b / 2.0,
                 1,
             ),
             (
                 "close",
-                controls_left + 2.0 * (b + l.chrome_button_gap) + b / 2.0,
+                controls_left + 2.0 * (b + bar.chrome_gap) + b / 2.0,
                 1,
             ),
         ];
-        if !favorites {
-            samples.push(("keyboard-status", controls_left - l.title_bar_gap - 12.0, 1));
+        if update_available {
+            samples.push(("update", bar.controls_left + b / 2.0, 1));
+        } else if !favorites {
+            samples.push(("drag-right", controls_left - bar.gap - 12.0, 2));
         }
         let mut values = vec![];
         unsafe {
@@ -394,7 +402,7 @@ mod fixture {
     }
 
     #[cfg(not(windows))]
-    fn native_report(_: &gpui::Window, _: &DesignTokens, _: bool) -> Result<Value> {
+    fn native_report(_: &gpui::Window, _: &DesignTokens, _: bool, _: bool) -> Result<Value> {
         Ok(json!({"supported":false,"reason":"WM_NCHITTEST requires Windows"}))
     }
 
@@ -1092,6 +1100,7 @@ mod fixture {
                 let mut preview = ClipboardPreview::new(tokens, UiModel::Live(live), options.dark,
                     "all".into(), String::new(), true, false, started, window, cx);
                 preview.enable_diagnostics();
+                if options.update_available { preview.preview_titlebar_update(); }
                 preview
             })).expect("create isolated titlebar fixture");
             let route = if options.favorites { "/favorites?folderId=titlebar-a" } else { "/clipboard" };
@@ -1139,7 +1148,7 @@ mod fixture {
                             "viewport":{"width":f32::from(viewport.width),"height":f32::from(viewport.height),"scaleFactor":window.scale_factor()},
                             "httpListener":{"address":"127.0.0.1","port":port,"privateEphemeral":true},
                             "discardedStartupCommands":discarded_startup_commands,"nativePlacementPending":pending,"shownWithoutActivation":shown,
-                            "native":native_report(window,&evidence_tokens,favorites).unwrap_or_else(|error|json!({"error":error.to_string()})),
+                            "native":native_report(window,&evidence_tokens,favorites,options.update_available).unwrap_or_else(|error|json!({"error":error.to_string()})),
                             "main":main,"nativeError":platform::take_error(window).ok().flatten(),"selfExit":self_exit})
                     });
                     let mut finished_focus = false;

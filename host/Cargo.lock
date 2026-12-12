@@ -1043,7 +1043,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-app"
-version = "0.32.11"
+version = "0.32.12"
 dependencies = [
  "cliphost-core",
  "cliphost-http",
@@ -1066,7 +1066,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-bridge"
-version = "0.32.11"
+version = "0.32.12"
 dependencies = [
  "cliphost-core",
  "serde",
@@ -1077,7 +1077,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-cli"
-version = "0.32.11"
+version = "0.32.12"
 dependencies = [
  "blake3",
  "serde",
@@ -1088,8 +1088,9 @@ dependencies = [
 
 [[package]]
 name = "cliphost-core"
-version = "0.32.11"
+version = "0.32.12"
 dependencies = [
+ "axum",
  "base64 0.22.1",
  "blake3",
  "chrono",
@@ -1105,6 +1106,7 @@ dependencies = [
  "regex",
  "regex-automata",
  "regex-syntax",
+ "reqwest",
  "rfd",
  "ring",
  "rsa",
@@ -1122,11 +1124,12 @@ dependencies = [
  "uuid",
  "windows 0.58.0",
  "windows-core 0.58.0",
+ "zeroize",
 ]
 
 [[package]]
 name = "cliphost-gpui"
-version = "0.32.11"
+version = "0.32.12"
 dependencies = [
  "anyhow",
  "axum",
@@ -1142,6 +1145,7 @@ dependencies = [
  "html5ever",
  "image",
  "log",
+ "pulldown-cmark",
  "raw-window-handle",
  "regex",
  "resvg",
@@ -1162,7 +1166,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-http"
-version = "0.32.11"
+version = "0.32.12"
 dependencies = [
  "axum",
  "chrono",
@@ -1186,7 +1190,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-updater"
-version = "0.32.11"
+version = "0.32.12"
 dependencies = [
  "alinko-updater",
  "reqwest",
@@ -1204,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-webdav"
-version = "0.32.11"
+version = "0.32.12"
 dependencies = [
  "quick-xml 0.41.0",
  "reqwest",
@@ -5396,6 +5400,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulldown-cmark"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e8bbe1a966bd2f362681a44f6edce3c2310ac21e4d5067a6e7ec396297a6ea0"
+dependencies = [
+ "bitflags 2.13.2",
+ "memchr",
+ "unicase",
+]
+
+[[package]]
 name = "pulp"
 version = "0.22.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5837,6 +5852,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",

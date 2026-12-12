@@ -42,6 +42,13 @@
 .main-hub-hero > div { display: flex; align-items: center; gap: 10px; }
 .main-hub-hero strong { font-size: 18px; font-weight: 600; }
 .main-hub-hero small { color: var(--gpui-textMuted); font-size: var(--settings-preview-descriptionFontSize); }
+.main-hub-account { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding: 12px; border: 1px solid var(--gpui-border); border-radius: var(--settings-preview-cardRadius); background: var(--gpui-surface); }
+.main-hub-account > span { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 50%; background: color-mix(in srgb, var(--gpui-accent) 12%, transparent); color: var(--gpui-accent); }
+.main-hub-account > div { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 156px; }
+.main-hub-account strong { font-size: 14px; font-weight: 600; }
+.main-hub-account small { font-size: 12px; color: var(--gpui-textMuted); }
+.main-hub-account button { border: 1px solid var(--gpui-border); background: var(--gpui-surface); border-radius: 8px; color: var(--gpui-textSecondary); padding: 6px 10px; font-size: 12px; }
+.main-hub-account button.primary { color: white; border-color: var(--gpui-accent); background: var(--gpui-accent); }
 .main-hub-pill { display: inline-flex; align-items: center; gap: 5px; height: 20px; padding: 0 8px; border-radius: 10px; background: color-mix(in srgb, var(--gpui-accent) 12%, transparent); color: var(--gpui-accent); font-size: 11px; }
 .main-hub-pill > i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .main-hub-status { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }

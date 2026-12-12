@@ -30,6 +30,10 @@ cargo build --locked --release -p cliphost-gpui --bin cliphost-gpui --target x86
 
 [Host Bridge IDL](tools/host-bridge/README.md) 管理 Rust 与 WebView 预览共用的接口名。`frontend/` 提供 UI 设计预览和 Tauri 回退界面，`ui-design/` 提供共享外观和素材。
 
+## 账号与同步开发
+
+Windows 原生宿主的 Alinko 登录、会话恢复和同步任务身份约定见 [Alinko 账号](host/docs/alinko-account.md)。
+
 ## 目录
 
 `host/` 是 Rust 工作区，默认成员为 `crates/cliphost-gpui`。
