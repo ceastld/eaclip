@@ -56,6 +56,76 @@ class PlanTests(unittest.TestCase):
     def plan(self, **args):
         return release.make_plan(root=self.root, **args)
 
+    def test_v2_uses_frozen_identity_version_notes_and_preview_by_default(self):
+        self.registry.write_text(self.registry.read_text().replace('    title: Clipboard',
+            '    title: Clipboard\n    v2ActionId: 10000000-0000-4000-a000-000000000002'))
+        plan, path = self.plan(scope='actions')
+        self.registry.unlink()
+        def submit(payload):
+            ids = [dict(actionId=a['actionId'], sharedActionId=a['sharedActionId']) for a in payload['actions']]
+            published = [dict(id=a['sharedActionId'], revision=9) for a in ids] if payload['mode'] == 'publish' else []
+            return dict(mode=payload['mode'], actions=ids, published=published, plan='digest',
+                        account='untouched' if payload['mode'] == 'preview' else 'saved')
+        with patch.object(release, 'post_v2_update', side_effect=submit) as post:
+            preview = release.update_actions_v2(path, root=self.root)
+            body = post.call_args.args[0]
+            self.assertEqual('preview', body['mode'])
+            self.assertIn('Reviewed change.', body['changeLog'])
+            self.assertEqual([a['v2ActionId'] for a in plan['actions']], [a['actionId'] for a in body['actions']])
+            self.assertNotEqual(plan['actions'][0]['actionId'], body['actions'][0]['actionId'])
+            self.assertEqual(['clip toggle', 'menu'], [a['clipHost']['command'] for a in body['actions']])
+            self.assertEqual('0.31.16.0', body['actions'][0]['clipHost']['version'])
+            self.assertEqual('0.31.14.1', body['actions'][0]['clipHost']['minimumLauncherVersion'])
+            result = release.update_actions_v2(path, 'publish', preview['plan'], root=self.root)
+            self.assertEqual('digest', post.call_args.args[0]['expectedPlan'])
+            self.assertEqual(2, len(result['published']))
+            self.assertTrue(release.status(path, root=self.root)['toolPerformedPublication'])
+            self.assertNotIn('changeLog', release.read_json(result['receipt']))
+            self.run_git('tag', '-d', plan['tag'])
+            with self.assertRaises(release.ReleaseError):
+                release.update_actions_v2(path, 'apply', root=self.root)
+            self.assertEqual(2, post.call_count)
+
+    def test_v2_resume_only_publishes_unfinished_frozen_targets(self):
+        plan, path = self.plan(scope='actions')
+        first, last = plan['actions']
+        completed = dict(id=first['v2SharedActionId'], revision=8)
+        remaining = dict(actionId=last['v2ActionId'], sharedActionId=last['v2SharedActionId'], expectedRevision=9,
+                         expectedShareRevision=6, expectedMetadataVersion=5, expectedArtifactHash='b' * 64)
+        progress = dict(account='saved', published=[completed], recovery=dict(mode='preview', actions=[remaining]))
+        with patch.object(release, 'post_v2_update', side_effect=release.V2UpdateError('Conflict', progress)):
+            with self.assertRaisesRegex(release.ReleaseError, 'ResumeFrom'):
+                release.update_actions_v2(path, 'publish', root=self.root)
+        state = release.status(path, root=self.root)
+        self.assertTrue(state['toolPerformedPublication'])
+        self.assertEqual('interrupted', state['checks'][0]['status'])
+        receipt = Path(state['checks'][0]['receipt'])
+        result = dict(mode='publish', account='unchanged', plan='digest', actions=[remaining],
+                      published=[dict(id=last['v2SharedActionId'], revision=7)])
+        with patch.object(release, 'post_v2_update', return_value=result) as post:
+            saved = release.update_actions_v2(path, 'publish', root=self.root, resume_from=receipt)
+            self.assertEqual([remaining], post.call_args.args[0]['actions'])
+            self.assertIn('Reviewed change.', post.call_args.args[0]['changeLog'])
+            self.assertEqual([completed], saved['previouslyPublished'])
+            self.assertEqual(2, len(release.read_json(saved['receipt'])['published']))
+            data = release.read_json(receipt)
+            data['recovery']['actions'][0]['defaults'] = {'x': 'unexpected'}
+            receipt.write_text(json.dumps(data), encoding='utf-8')
+            with self.assertRaises(release.ReleaseError):
+                release.update_actions_v2(path, root=self.root, resume_from=receipt)
+            post.assert_called_once()
+
+    def test_v2_does_not_submit_dependency_plans_or_forward_tokens_off_machine(self):
+        _, path = self.plan(scope='dependencies')
+        with patch.object(release, 'post_v2_update') as post:
+            with self.assertRaises(release.ReleaseError):
+                release.update_actions_v2(path, root=self.root)
+            post.assert_not_called()
+        with patch.object(release.os, 'environ', dict(QUICKER_ACCOUNT_TOKEN='fake',
+                                                    QUICKER_NEXT_SERVER='https://example.invalid')):
+            with self.assertRaises(release.ReleaseError):
+                release.post_v2_update({})
+
     def test_plan_freezes_tag_notes_and_both_action_identities(self):
         plan, path = self.plan()
         self.assertTrue(plan['sourceTagMatchedAtPlan'])

@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('plan', 'status', 'verify-assets', 'verify-actions')]
+    [ValidateSet('plan', 'status', 'verify-assets', 'verify-actions', 'update-actions-v2')]
     [string]$Mode = 'plan',
     [ValidateSet('full', 'actions', 'dependencies')][string]$Scope = 'full',
     [string]$SourceRef = 'HEAD',
@@ -12,9 +12,13 @@ param(
     [string]$AssetDirectory = '',
     [string]$EvidenceDirectory = '',
     [string[]]$ActionKeys = @(),
-    [switch]$Remote
+    [switch]$Remote,
+    [ValidateSet('preview', 'apply', 'publish')][string]$ActionMode = 'preview',
+    [string]$ExpectedPlan = '',
+    [string]$ResumeFrom = ''
 )
 $ErrorActionPreference = 'Stop'
+if ($ResumeFrom -and $Mode -ne 'update-actions-v2') { throw 'ResumeFrom requires update-actions-v2.' }
 $taskArguments = @('-X', 'utf8', (Join-Path $PSScriptRoot 'host/scripts/rust_release.py'), $Mode)
 if ($Mode -eq 'plan') {
     $taskArguments += @('--scope', $Scope, '--source-ref', $SourceRef)
@@ -24,8 +28,13 @@ if ($Mode -eq 'plan') {
     foreach ($taskKey in $ActionKeys) { $taskArguments += @('--action', $taskKey) }
 }
 else {
-    if (!$PlanPath) { throw '-PlanPath is required for status and verification.' }
+    if (!$PlanPath) { throw '-PlanPath is required for status, verification and action updates.' }
     $taskArguments += @('--plan', $PlanPath)
+    if ($Mode -eq 'update-actions-v2') {
+        $taskArguments += @('--action-mode', $ActionMode)
+        if ($ExpectedPlan) { $taskArguments += @('--expected-plan', $ExpectedPlan) }
+        if ($ResumeFrom) { $taskArguments += @('--resume-from', $ResumeFrom) }
+    }
     if ($AssetDirectory) { $taskArguments += @('--asset-directory', $AssetDirectory) }
     if ($EvidenceDirectory) { $taskArguments += @('--evidence-directory', $EvidenceDirectory) }
     if ($Remote) { $taskArguments += '--remote' }

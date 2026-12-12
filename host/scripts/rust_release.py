@@ -1,4 +1,4 @@
-"""Frozen Rust/n10 release plans and reusable read-only checks. No publish side effects.
+"""Frozen Rust/n10 release plans, read-only checks and explicit V2 action updates.
 
 Only Python's standard library is needed. Normal stdout is one compact JSON record;
 large evidence stays in the selected plan directory, never in an agent response.
@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -208,7 +209,9 @@ def make_plan(*, root=ROOT, scope='full', source_ref='HEAD', version=None, notes
         if key not in registry:
             raise ReleaseError(f'Missing registered Rust action: {key}')
         entry = registry[key]
-        for field in ('actionId', 'sharedActionId'):
+        for field in ('actionId', 'sharedActionId', 'v2ActionId', 'v2SharedActionId'):
+            if field.startswith('v2') and field not in entry:
+                continue
             try:
                 if str(uuid.UUID(entry[field])) != entry[field].lower():
                     raise ValueError()
@@ -216,9 +219,11 @@ def make_plan(*, root=ROOT, scope='full', source_ref='HEAD', version=None, notes
                 raise ReleaseError(f'Invalid {field} for {key}') from error
         actions.append(dict(key=key, title=entry['title'], actionId=entry['actionId'],
                             sharedActionId=entry['sharedActionId'], command=definitions[key]['command'],
+                            v2ActionId=entry.get('v2ActionId', entry['actionId']),
+                            v2SharedActionId=entry.get('v2SharedActionId', entry['sharedActionId']),
                             minimumLauncherVersion=max(compat.values(), key=lambda v: tuple(map(int, v.split('.'))))))
-    for field in ('actionId', 'sharedActionId'):
-        if len({item[field] for item in actions}) != len(actions):
+    for field in ('actionId', 'sharedActionId', 'v2ActionId', 'v2SharedActionId'):
+        if len({item[field].lower() for item in actions}) != len(actions):
             raise ReleaseError('Two release actions point to the same identity.')
     tag = profile['tagPattern'].format(version=version)
     tag_commit = git(root, 'rev-parse', '--verify', 'refs/tags/' + tag + '^{commit}', optional=True)
@@ -336,6 +341,7 @@ def verify_actions(plan_path, evidence_directory, *, root=ROOT):
 def status(plan_path, *, root=ROOT):
     plan, plan_path = load_plan(plan_path, root)
     checks = {}
+    published_v2 = False
     # Only this plan's explicit check directory; never scan account/config folders.
     base = plan_path.parent / 'checks'
     if base.exists():
@@ -353,6 +359,8 @@ def status(plan_path, *, root=ROOT):
                 if record.get('planId') != plan['planId']:
                     raise ReleaseError('Check receipt belongs to a different frozen plan.')
                 state = record.get('status', 'failed')
+                if record['kind'] == 'v2-publish' and (state == 'published' or record.get('published')):
+                    published_v2 = True
                 if state == 'verified':
                     try:
                         if input_stamp([i['path'] for i in record['inputs']]) != record['inputs']:
@@ -369,7 +377,127 @@ def status(plan_path, *, root=ROOT):
                 sourceTagMatches=current_tag_commit == plan['sourceCommit'],
                 actions=[a['key'] for a in plan['actions']], checks=list(checks.values()),
                 externalStages=[dict(stage=item, status='not-automated') for item in plan['externalStages']],
-                toolPerformedPublication=False)
+                toolPerformedPublication=published_v2)
+
+
+class V2UpdateError(ReleaseError):
+    def __init__(self, message, progress):
+        super().__init__(message)
+        self.progress = progress
+
+
+def post_v2_update(payload):
+    token = os.environ.get('QUICKER_ACCOUNT_TOKEN', '')
+    server = os.environ.get('QUICKER_NEXT_SERVER', 'http://127.0.0.1:5088')
+    match = re.fullmatch(r'http://127\.0\.0\.1:([0-9]{1,5})', server)
+    if not match or not 0 < int(match[1]) < 65536:
+        raise ReleaseError('Use the loopback Quicker Next server http://127.0.0.1:port.')
+    if not token.isascii() or not re.fullmatch(r'[^\s,]+', token):
+        raise ReleaseError('Set QUICKER_ACCOUNT_TOKEN to the account access token.')
+    # Direct loopback connection, without proxies, cookies or redirects.
+    connection = http.client.HTTPConnection('127.0.0.1', int(match[1]), timeout=120)
+    try:
+        connection.request('POST', '/api/v1/actions/update', json.dumps(payload).encode('utf-8'),
+                           {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token})
+        response = connection.getresponse()
+        result = json.loads(response.read())
+        if response.status != 200:
+            message = f"V2 update HTTP {response.status}: {result.get('error')}".replace(token, '[redacted]')
+            raise V2UpdateError(message, result.get('progress') or {})
+        return result
+    except (http.client.HTTPException, json.JSONDecodeError, OSError) as error:
+        raise ReleaseError('V2 result unconfirmed. Check account and share revisions before retrying.') from error
+    finally:
+        connection.close()
+
+
+def recovery_targets(actions, record):
+    """Only replay a verified suffix of this plan, without accepting edits from the receipt."""
+    done = record['published']
+    remaining = record['recovery']['actions']
+    if not remaining or len(done) + len(remaining) != len(actions):
+        raise ReleaseError('Incomplete V2 recovery receipt.')
+    for original, receipt in zip(actions, done):
+        if (original['sharedActionId'].lower() != receipt['id'] or type(receipt['revision']) is not int
+                or receipt['revision'] <= 0):
+            raise ReleaseError('Published V2 receipt does not match the frozen actions.')
+    keys = ('expectedRevision', 'expectedShareRevision', 'expectedMetadataVersion')
+    for original, target in zip(actions[len(done):], remaining):
+        if (set(target) != {'actionId', 'sharedActionId', 'expectedArtifactHash', *keys}
+                or any(target[k] != original[k].lower() for k in ('actionId', 'sharedActionId'))
+                or any(type(target[k]) is not int or target[k] < 0 for k in keys)
+                or not re.fullmatch(r'[a-f0-9]{64}', target['expectedArtifactHash'])):
+            raise ReleaseError('Unexpected V2 recovery identity, version or content.')
+    return remaining
+
+
+def update_actions_v2(plan_path, mode='preview', expected_plan=None, *, root=ROOT, resume_from=None):
+    plan, path = load_plan(plan_path, root)
+    if mode not in ('preview', 'apply', 'publish') or not plan['actions'] or plan['scope'] == 'dependencies':
+        raise ReleaseError('V2 action updates require an actions or full plan and an explicit valid mode.')
+    if (mode != 'preview' and git(Path(root), 'rev-parse', '--verify', 'refs/tags/' + plan['tag'] + '^{commit}',
+                                  optional=True) != plan['sourceCommit']):
+        raise ReleaseError('The release tag does not match the frozen source commit.')
+    notes = available(path.parent / plan['notes']['file']).read_bytes()
+    if digest_bytes(notes) != plan['notes']['sha256']:
+        raise ReleaseError('Frozen public notes changed.')
+    actions = []
+    for action in plan['actions']:
+        if action['key'] not in RUST_ACTIONS or RUST_ACTIONS[action['key']] != action['command']:
+            raise ReleaseError('Unexpected Rust action entry point.')
+        actions.append(dict(actionId=action.get('v2ActionId', action['actionId']),
+                            sharedActionId=action.get('v2SharedActionId', action['sharedActionId']),
+                            clipHost=dict(command=action['command'], version=plan['hostVersion'],
+                                          minimumLauncherVersion=action['minimumLauncherVersion'], updateGlobals=True)))
+    all_actions = actions
+    previous = []
+    if resume_from:
+        file = available(Path(resume_from))
+        if mode == 'apply' or file.parent.parent != path.parent / 'checks/v2-publish' or file.name != 'result.json':
+            raise ReleaseError('Resume requires a V2 publish receipt from this plan and preview or publish mode.')
+        record = read_json(file)
+        if record.get('planId') != plan['planId'] or record.get('status') != 'interrupted':
+            raise ReleaseError('Resume requires an interrupted receipt from this plan.')
+        actions = recovery_targets(all_actions, record)
+        previous = record['published']
+    payload = dict(mode=mode, changeLog=notes.decode('utf-8-sig').strip(), actions=actions)
+    if expected_plan:
+        payload['expectedPlan'] = expected_plan
+    directory = check_directory(path, 'v2-' + mode) if mode != 'preview' else None
+    try:
+        result = post_v2_update(payload)
+    except V2UpdateError as error:
+        progress = error.progress
+        if mode != 'publish' or not progress.get('recovery'):
+            raise ReleaseError(f"{error} Account result: {progress.get('account', 'untouched')}.") from error
+        completed = previous + [dict(id=a['id'], revision=a['revision']) for a in progress['published']]
+        interrupted = dict(schemaVersion=1, planId=plan['planId'], kind='v2-publish', status='interrupted',
+                           published=completed, recovery=dict(actions=progress['recovery']['actions']))
+        recovery_targets(all_actions, interrupted)
+        receipt = directory / 'result.json'
+        write_json(receipt, interrupted)
+        raise ReleaseError(f'{error} Check remote revisions. Resume with -ResumeFrom "{receipt}".') from error
+    expected = [a['sharedActionId'].lower() for a in actions] if mode == 'publish' else []
+    if (result.get('mode') != mode or not result.get('plan')
+            or result.get('account') not in (('untouched',) if mode == 'preview' else ('saved', 'unchanged'))
+            or [(a['actionId'], a['sharedActionId']) for a in result['actions']]
+            != [(a['actionId'].lower(), a['sharedActionId'].lower()) for a in actions]
+            or [a['id'] for a in result['published']] != expected
+            or any(not isinstance(a.get('revision'), int) or a['revision'] < 1 for a in result['published'])):
+        raise ReleaseError('V2 response does not match the frozen action identities. Check remote revisions.')
+    if directory:
+        receipt = directory / 'result.json'
+        try:
+            write_json(receipt, dict(schemaVersion=1, planId=plan['planId'], kind='v2-' + mode,
+                                     status='published' if mode == 'publish' else result['account'],
+                                     revisions=result.get('revisions', {}),
+                                     published=previous + [dict(id=a['id'], revision=a['revision']) for a in result['published']]))
+        except OSError as error:
+            raise ReleaseError('V2 update succeeded but the receipt could not be saved. Check remote revisions.') from error
+        result['receipt'] = str(receipt)
+    if previous:
+        result['previouslyPublished'] = previous
+    return dict(status='ok', planId=plan['planId'], **result)
 
 
 def main(argv=None):
@@ -382,7 +510,7 @@ def main(argv=None):
     plan.add_argument('--notes-file')
     plan.add_argument('--output-directory')
     plan.add_argument('--action', action='append')
-    for name in ('status', 'verify-assets', 'verify-actions'):
+    for name in ('status', 'verify-assets', 'verify-actions', 'update-actions-v2'):
         command = commands.add_parser(name)
         command.add_argument('--plan', required=True)
         if name == 'verify-assets':
@@ -390,6 +518,10 @@ def main(argv=None):
             command.add_argument('--remote', action='store_true')
         if name == 'verify-actions':
             command.add_argument('--evidence-directory', required=True)
+        if name == 'update-actions-v2':
+            command.add_argument('--action-mode', choices=('preview', 'apply', 'publish'), default='preview')
+            command.add_argument('--expected-plan')
+            command.add_argument('--resume-from')
     args = parser.parse_args(argv)
     try:
         if args.command == 'plan':
@@ -401,6 +533,8 @@ def main(argv=None):
                           sourceTagMatchedAtPlan=value['sourceTagMatchedAtPlan'], actions=[a['key'] for a in value['actions']])
         elif args.command == 'status':
             result = status(args.plan)
+        elif args.command == 'update-actions-v2':
+            result = update_actions_v2(args.plan, args.action_mode, args.expected_plan, resume_from=args.resume_from)
         elif args.command == 'verify-assets':
             result = verify_assets(args.plan, args.asset_directory, remote=args.remote)
         else:
