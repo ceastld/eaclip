@@ -25,3 +25,36 @@ GitHub Release 为每个所选架构提供便携 ZIP、构建信息与便携校�
 补传已发布版本时，从对应 Actions run 取回原资产、依赖回执和 Defender 记录。核验标签 SHA 与摘要后，使用 `Publish-GitHubAssetsToBitiful.ps1` 上传原附件，有原始安装附件时传入 `-IncludeInstallers`。使用 `Import-PreparedPublication.ps1` 校验并重定位宿主依赖，再通过 `Publish-Dependency.ps1 -UploadPrepared -OssOnly` 补传 Bitiful。镜像回读通过后可从 eaclip 手动运行 **Notify update API**，输入原 Release 标签以刷新更新源。
 
 维护者可从 eaclip 根执行 `pwsh ./release-cliphost-rust.ps1 plan -Scope full -SourceRef rust-v<版本>`，固定源码、版本说明、发布范围和兼容入口版本。包含 Quicker 动作的计划从同级 Quicker 工作区读取动作登记。只核对依赖可使用 `-Scope dependencies`。计划与回执默认位于仓库的 `.tmp/`。
+
+### 更新 Quicker V2 动作
+
+在本机启动 Quicker Next 的 `npm start`，通过凭据管理器将账号访问令牌注入当前进程的 `QUICKER_ACCOUNT_TOKEN`。服务默认位于 `http://127.0.0.1:5088`。也可用 `node cli.mjs serve --api-only` 启动独立接口，调用端设置 `$env:QUICKER_NEXT_SERVER = 'http://127.0.0.1:5089'`。无需运行 Quicker.exe。
+
+动作登记默认沿用 `actionId`、`sharedActionId`。如果 V2 对应其他条目，可在生成计划前为相应动作填写 `v2ActionId`、`v2SharedActionId`。计划生成后不会再跟随登记表变化。
+
+```powershell
+# $tag 为已发布宿主的标签，已有 full 或 actions 计划时直接复用它的 planPath
+$plan = pwsh ./release-cliphost-rust.ps1 plan -Scope actions -SourceRef $tag | ConvertFrom-Json
+$preview = pwsh ./release-cliphost-rust.ps1 update-actions-v2 -PlanPath $plan.planPath | ConvertFrom-Json
+$preview.actions
+$preview.items
+# 已核对宿主包、启动器可用性和更新日志后执行。仅写回账号可把 publish 改成 apply
+pwsh ./release-cliphost-rust.ps1 update-actions-v2 -PlanPath $plan.planPath -ActionMode publish -ExpectedPlan $preview.plan
+```
+
+默认只预览。写入前检查发布标签仍指向计划提交。两个入口共用的 CeaCore_Run、ClipHost 只写回一次，其他引用它们的账号动作也会使用新宿主。只更新 `rust_version`，启动器低于最低版本或入口调用参数不符时停止。发布使用冻结的公开说明，保留已有分享的展示信息与可见范围。成功回执保存在计划旁的 `checks/v2-apply` 或 `checks/v2-publish`，可用 `status` 查看。
+
+账号保存与两次分享分别提交。中断后先核对账号和已有分享。若错误提示中给出 `-ResumeFrom` 路径，可按下面的流程继续。脚本从原计划读取更新日志，只提交未完成的分享，先前的成功回执会合并保留。没有收到完整响应或账号保存结果未确认时，不能直接续发。
+
+```powershell
+$status = pwsh ./release-cliphost-rust.ps1 status -PlanPath $plan.planPath | ConvertFrom-Json
+$receipt = $status.checks | Where-Object { $_.kind -eq 'v2-publish' -and $_.status -eq 'interrupted' }
+if (!$receipt) { throw '没有可用的续发回执' }
+$retry = @('update-actions-v2', '-PlanPath', $plan.planPath, '-ResumeFrom', $receipt.receipt)
+$review = pwsh ./release-cliphost-rust.ps1 @retry | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or !$review.plan) { throw '请核对远端修订号和动作依赖' }
+$review.actions
+pwsh ./release-cliphost-rust.ps1 @retry -ActionMode publish -ExpectedPlan $review.plan
+```
+
+动作、公共子程序或分享已经变化时，续发会停止。若服务实际已完成提交但回执丢失，先核对当前分享，避免重复创建版本。V2 回执不替代 `verify-actions` 的证据，也不表示依赖分发、安装和运行验证已完成。
