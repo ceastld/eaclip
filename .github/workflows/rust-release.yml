@@ -1,4 +1,5 @@
 name: Rust Windows Release
+run-name: Rust Windows Release · ${{ github.ref_name }} · ${{ inputs.publish && (inputs.draft && '草稿' || '发布') || '验包' }}
 
 on:
   push:
@@ -157,6 +158,8 @@ jobs:
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: |
           set -euo pipefail
+          target=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$RELEASE_TAG" --jq .sha)
+          [[ "$target" == "$GITHUB_SHA" ]] || { echo "::error::标签与构建提交不一致"; exit 1; }
           mkdir -p .tmp/ci
           gh api --paginate 'repos/ceastld/eaclip/releases?per_page=100' --jq '.[].tag_name' > .tmp/ci/existing-release-tags.txt
           if grep -Fxq -- "$RELEASE_TAG" .tmp/ci/existing-release-tags.txt; then
@@ -463,6 +466,16 @@ jobs:
       UPLOAD_BITIFUL: ${{ inputs.upload_bitiful && inputs.mirror_host_dependencies }}
       RELEASE_ARCHITECTURES: ${{ needs.prepare.outputs.architectures }}
     steps:
+      - name: 分发前复核远端标签
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          target=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$RELEASE_TAG" --jq .sha)
+          [[ "$target" == "$GITHUB_SHA" ]] || { echo "::error::标签已变化，停止分发"; exit 1; }
+
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
@@ -615,6 +628,8 @@ jobs:
           RELEASE_DRAFT: ${{ inputs.draft }}
         run: |
           set -euo pipefail
+          target=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$RELEASE_TAG" --jq .sha)
+          [[ "$target" == "$GITHUB_SHA" ]] || { echo "::error::标签已变化，停止发布"; exit 1; }
           gh api --paginate 'repos/ceastld/eaclip/releases?per_page=100' --jq '.[].tag_name' > .tmp/existing-release-tags.txt
           if grep -Fxq -- "$RELEASE_TAG" .tmp/existing-release-tags.txt; then
             echo "Release $RELEASE_TAG already exists in ceastld/eaclip; inspect it before retrying." >&2

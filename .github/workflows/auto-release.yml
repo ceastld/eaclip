@@ -1,0 +1,92 @@
+name: Auto Release
+
+on:
+  workflow_run:
+    workflows: ["Rust Workspace Check"]
+    branches: [main]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  request:
+    if: >-
+      github.repository == 'ceastld/eaclip' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.path == '.github/workflows/rust-check.yml' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_sha == github.sha &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      tag: ${{ steps.request.outputs.tag }}
+    steps:
+      # 只读本次 CI 的产物名称，不下载或执行产物。
+      - name: 查找版本递增请求
+        id: request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_RUN: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.expired == false) | .name | select(startswith("release-request-")) | ltrimstr("release-request-")')
+          if [[ -z "$tag" ]]; then
+            echo "本次 CI 无发布请求。" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          [[ "$tag" =~ ^rust-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
+            echo "::error::发布请求重复或版本号无效"
+            exit 1
+          }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  dispatch:
+    needs: request
+    if: needs.request.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: auto-release-${{ needs.request.outputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: 核对 main、创建标签并启动发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.request.outputs.tag }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          existing=$(gh api "$api/git/matching-refs/tags/$TAG" --jq '.[] | .ref')
+          if grep -Fxq "refs/tags/$TAG" <<< "$existing"; then
+            target=$(gh api "$api/commits/refs%2Ftags%2F$TAG" --jq .sha)
+            if [[ "$target" != "$GITHUB_SHA" ]]; then
+              echo "::error::$TAG 已指向其他提交，拒绝移动。"
+              exit 1
+            fi
+            echo "::notice::$TAG 已存在，不修改标签或重复发起发布。"
+            exit 0
+          fi
+          releases=$(gh api --paginate "$api/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "$TAG" <<< "$releases"; then
+            echo "::error::$TAG 已有发布记录或草稿"
+            exit 1
+          fi
+          head=$(gh api "$api/git/ref/heads/main" --jq .object.sha)
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            echo "::notice::main 已更新，跳过旧提交。"
+            exit 0
+          fi
+          gh api -X POST "$api/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent
+          # GITHUB_TOKEN 创建标签不会触发 push 工作流，显式发起一次标签发布。
+          gh workflow run rust-release.yml -R "$GITHUB_REPOSITORY" --ref "$TAG" -f publish=true \
+            -f architectures=x64 -f draft=false -f upload_bitiful=true \
+            -f mirror_host_dependencies=false -f publish_quicker=false
+          echo "已提交 [$TAG 的发布任务]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/workflows/rust-release.yml)，源码 $GITHUB_SHA。" >> "$GITHUB_STEP_SUMMARY"
