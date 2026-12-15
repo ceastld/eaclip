@@ -3,7 +3,7 @@ import { NextIcon } from "./GpuiAlignmentNextStage";
 import { useFavoriteRowActions } from "./GpuiFavoriteRowActions";
 import { GpuiFavoriteTextEditor } from "./GpuiFavoriteTextEditor";
 import { GpuiFavoriteContent } from "./GpuiFavoriteContent";
-import { favoriteFolders, findFolder, flatten, useFavoritePreview } from "./gpuiFavoritePreview";
+import { favoriteFolders, findFolder, flatten, openCloudFavoritesEditor, useFavoritePreview } from "./gpuiFavoritePreview";
 import "./GpuiPhraseColumn.css";
 import { LAN_DESIGN_CLIP_MIME } from "./GpuiAlignmentLanStage";
 import type { GpuiAlignmentHistoryListProps } from "./GpuiAlignmentHistoryList";
@@ -39,6 +39,8 @@ export function GpuiPhraseColumn({ visible, query, dragged, onDropComplete }: {
           className={`next-chip${node === active ? " is-active" : ""}`} aria-pressed={node === active}
           onClick={() => { setFolderId(node.id); list.current?.scrollTo({ top: 0 }); }}>{node.title}</button>)}
       </div>
+      <button type="button" className="next-more" aria-label="打开云端编辑器" title="打开云端编辑器"
+        onClick={openCloudFavoritesEditor}><NextIcon name="cloud" /></button>
       <button type="button" className="next-more" aria-label="添加文本收藏" title="添加文本收藏"
         aria-haspopup="dialog" onClick={() => setAdding(true)}><NextIcon name="plus" size={14} /></button>
     </div>

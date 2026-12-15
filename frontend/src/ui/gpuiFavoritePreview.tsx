@@ -1,5 +1,9 @@
 import { createContext, useContext, useState, type ReactNode } from "react";
 
+export function openCloudFavoritesEditor(): void {
+  window.open("https://alinko.cc/favorites", "_blank", "noopener,noreferrer");
+}
+
 export type FavoriteKind = "folder" | "text" | "image" | "file" | "link";
 export type FavoriteHoverKey = "paste" | "copy" | "edit" | "delete";
 type Display = { detailed: boolean; showTime: boolean; showCount: boolean; hover: FavoriteHoverKey[] };

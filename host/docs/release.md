@@ -6,6 +6,8 @@ Rust 源码、用户文档和发布说明在 eaclip 同一仓库评审。修改�
 2. 从该标签运行 [Rust Windows Release](https://github.com/ceastld/eaclip/actions/workflows/rust-release.yml)。推送标签默认构建，正式发布使用 `workflow_dispatch` 及 `publish=true`。默认 x64。发布 job 使用同仓的 GitHub Actions 令牌，Quicker、Bitiful 和更新 API 按各自配置读取凭据。
 3. 检查对应标签 SHA、构建产物、扫描结果和分发验证回执。常规发行按所选范围上传 GitHub、Quicker 官方依赖与 Bitiful，随后更新两项 Quicker n10 动作。相同版本的恢复复用已验证产物。
 
+只通过软件更新渠道发布时，设置 `publish=true`、`draft=false`、`publish_quicker=false` 和 `mirror_host_dependencies=false`。保留 `upload_bitiful=true` 可镜像 GitHub 安装包和便携包，同时保持 Quicker 官方依赖、镜像依赖版本与动作不变。更新清单面向使用常规更新源的客户端，安装需用户确认。
+
 推送标签后可立即从同一标签手动发起正式发布。自动任务在申请 Windows runner 前检查队列，若同一标签、同一 SHA 已有手动任务排队，就让手动任务完成构建。若自动构建已经开始，后来的手动任务仍要等待。自动构建本身不会发布。
 
 ## 并行验证与缓存

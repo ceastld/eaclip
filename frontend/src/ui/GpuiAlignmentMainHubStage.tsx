@@ -10,6 +10,7 @@ import { GpuiUpdateSettingsPreview } from "./GpuiUpdateSettingsPreview";
 import "./GpuiAlignmentSettingsStage.css";
 import "./GpuiAlignmentMainHubStage.css";
 import { GpuiAlignmentReopenStage } from "./GpuiAlignmentReopenStage";
+import { openCloudFavoritesEditor } from "./gpuiFavoritePreview";
 
 type Language = "zh" | "en";
 type Copy = readonly [string, string];
@@ -21,7 +22,7 @@ type Field = { id: string; page: string; label: Copy; kind: "toggle" | "number" 
 // Transfer conversations stay beside the clipboard window.
 const GROUPS: { label: Copy | null; pages: Page[] }[] = [
   { label: null, pages: [
-    { id: "home", label: ["首页", "Home"], icon: "layout-sidebar", kind: "home", keywords: "概览 状态 快捷 日志 重启 退出 托盘 账号 登录 Alinko account login Quicker overview status" }
+    { id: "home", label: ["首页", "Home"], icon: "layout-sidebar", kind: "home", keywords: "概览 状态 快捷 日志 重启 退出 托盘 账号 登录 云端收藏 云端编辑器 容量 Alinko account login cloud favorites cloud editor capacity Quicker overview status" }
   ] },
   { label: ["设置", "Settings"], pages: [
     { id: "global", label: ["全局", "Global"], icon: "sliders", kind: "settings" },
@@ -82,6 +83,8 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
   const [folders, setFolders] = useState(["D:\\Work\\Projects", "D:\\Work\\References"]);
   const [deviceSync, setDeviceSync] = useState(createDeviceSyncSettingsPreviewState);
   const [accountPreview, setAccountPreview] = useState(false);
+  const [favoritesSync, setFavoritesSync] = useState<"off" | "on" | "paused">("off");
+  const [confirmMerge, setConfirmMerge] = useState(false);
   const [article, setArticle] = useState("start");
   const [toast, setToast] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -96,6 +99,7 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
 
   const page = PAGES.find((item) => item.id === selected) ?? PAGES[0];
   const open = (id: string) => {
+    setConfirmMerge(false);
     setSelected(id); setQuery(""); onPage?.(id);
     if (id === "menu") setMenuAnchor((current) => ({ id: "general", generation: current.generation + 1 }));
   };
@@ -135,29 +139,72 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
   </section>;
   const fieldsCard = (title: Copy, id: string) => card(title, FIELDS.filter((field) => field.page === id).map(fieldRow));
 
+  const cloudHelp = copy([
+    "同步收藏、目录、图片和富文本内嵌资源，普通文件仅同步路径。本机收藏只绑定一个账号，暂停或退出登录后仍保留。\n最多 10000 项 · 附件上限 256 MiB · 单个上限 64 MiB",
+    "Sync favorites, folders, images and embedded resources. Other files sync as paths. The local library stays linked to one account and is kept when you pause or sign out.\nUp to 10000 items · 256 MiB of attachments · 64 MiB per file"
+  ]);
+  const cloudStatus = !accountPreview ? copy(["登录后可同步和在线编辑收藏", "Sign in to sync and edit favorites online"])
+    : favoritesSync === "off" ? copy(["未开启同步", "Sync off"])
+    : (favoritesSync === "paused" ? copy(["已暂停 · ", "Paused · "]) : "")
+      + copy(["上次同步 12-13 03:01:27 · 39 项", "Last synced 12-13 03:01:27 · 39 items"]);
   const home = () => <div className="main-hub-home">
-    <section className="main-hub-hero">
-      <div><strong>ClipHost</strong><span className="main-hub-pill"><i />{copy(["正在运行", "Running"])}</span></div>
-      <small>0.31.31 · {copy(["剪贴板监听中", "Watching clipboard"])}</small>
-    </section>
-    <section className="main-hub-account">
-      <span><NextIcon name="cloud" size={21} /></span>
-      <div><strong>{accountPreview ? copy(["示例用户", "Example user"]) : copy(["Alinko 账号", "Alinko account"])}</strong>
-        <small>{accountPreview
-          ? copy(["已登录 Alinko · 登录不会自动上传剪贴板内容。", "Signed in to Alinko. Sign-in does not upload your clipboard."])
-          : copy(["使用浏览器登录，不会自动上传剪贴板内容。", "Sign in using your browser. Your clipboard stays local."])}</small>
+    <section className="main-hub-overview">
+      <div className="main-hub-hero">
+        <div><strong>ClipHost</strong><small>0.31.31</small><span className="main-hub-pill"><i />{copy(["剪贴板监听中", "Capturing"])}</span></div>
+        <div className="main-hub-actions">
+          {accountPreview && <span title={copy(["在「跨设备」中管理剪贴板同步", "Manage clipboard sync under Devices"])}>
+            {copy(["示例用户", "Example user"])}
+          </span>}
+          <button type="button" className={accountPreview ? "" : "primary"}
+            title={accountPreview ? undefined : copy(["登录后可选择开启云端收藏同步。登录不会自动上传剪贴板内容。", "Sign in to enable optional favorites sync. Signing in does not upload your clipboard."])}
+            onClick={() => { setConfirmMerge(false); setAccountPreview(!accountPreview); }}>
+            {accountPreview ? copy(["退出登录", "Sign out"]) : copy(["登录 Alinko", "Sign in to Alinko"])}
+          </button>
+        </div>
       </div>
-      <button type="button" className={accountPreview ? "" : "primary"} onClick={() => setAccountPreview(!accountPreview)}>
-        {accountPreview ? copy(["退出登录", "Sign out"]) : copy(["登录 Alinko", "Sign in to Alinko"])}
-      </button>
+      <div className="settings-preview-card">
+        <div className="settings-preview-row main-hub-cloud">
+          <div className="main-hub-cloud-info">
+            <NextIcon name="cloud" size={20} />
+            <div>
+              <div className="settings-preview-field-title"><strong>{copy(["云端收藏", "Cloud favorites"])}</strong>
+                <span className="settings-preview-help" title={cloudHelp} aria-label={cloudHelp}>?</span>
+              </div>
+              <small>{cloudStatus}</small>
+            </div>
+          </div>
+          {accountPreview && <div className="main-hub-actions">
+            {favoritesSync === "on" ? <>
+              <button type="button" onClick={() => setToast(copy(["已同步（样例）", "Synced (sample)"]))}>{copy(["立即同步", "Sync now"])}</button>
+              <button type="button" onClick={() => setFavoritesSync("paused")}>{copy(["暂停同步", "Pause"])}</button>
+            </> : !confirmMerge && <button type="button" onClick={() => setConfirmMerge(true)}>
+              {favoritesSync === "paused" ? copy(["恢复同步", "Resume sync"]) : copy(["开启同步", "Enable sync"])}
+            </button>}
+            <button type="button" className={confirmMerge ? "" : "primary"} onClick={openCloudFavoritesEditor}
+              title={favoritesSync === "on"
+                ? copy(["在浏览器中使用 Alinko 账号。保存的修改会同步到已开启同步的电脑。", "Use your Alinko account in the browser. Saved changes sync to computers with sync enabled."])
+                : copy(["在浏览器中使用 Alinko 账号。首次上传本机收藏，请先开启同步。", "Use your Alinko account in the browser. Enable sync to upload local favorites for the first time."])}>
+              {copy(["打开云端编辑器", "Open cloud editor"])}
+            </button>
+          </div>}
+        </div>
+        {accountPreview && confirmMerge && <div className="settings-preview-row main-hub-cloud-confirm">
+          <small>{copy(["首次合并保留两端独有的收藏。同一收藏夹沿用云端名称和归属，合并成员。不同正文保留副本。之后自动双向同步，云端由服务端加密保存。",
+            "First sync keeps items unique to either device. Matching folders use the cloud name and parent and combine their members. Conflicting content is kept as a copy. Two-way sync follows, with server-side encryption."])}</small>
+          <div className="main-hub-actions">
+            <button type="button" onClick={() => setConfirmMerge(false)}>{copy(["取消", "Cancel"])}</button>
+            <button type="button" className="primary" onClick={() => { setFavoritesSync("on"); setConfirmMerge(false); }}>{copy(["确认合并并同步", "Merge and sync"])}</button>
+          </div>
+        </div>}
+      </div>
     </section>
     <section className="main-hub-status" aria-label={copy(["状态", "Status"])}>
       {([
-        ["clipboard", ["剪贴板", "Clipboard"], ["查看与粘贴历史", "Browse and paste history"], ["打开", "Open"], () => launch(copy(["剪贴板", "Clipboard"]))],
-        ["laptop", ["跨设备", "Devices"], ["配对设备与同步剪贴板", "Pair devices and sync clipboard"], ["设置", "Settings"], () => open("devices")],
-        ["refresh", ["软件更新", "Updates"], ["当前版本 0.31.31", "Version 0.31.31"], ["查看", "View"], () => open("about")]
-      ] as const).map(([icon, title, detail, action, run]) => <button key={icon} type="button" className="main-hub-tile" onClick={run}>
-        <NextIcon name={icon} size={18} /><span><b>{copy(title)}</b><small>{copy(detail)}</small></span><em>{copy(action)}<NextIcon name="chevron-right" size={12} /></em>
+        ["clipboard", ["剪贴板", "Clipboard"], ["查看与粘贴历史", "Browse and paste history"], () => launch(copy(["剪贴板", "Clipboard"]))],
+        ["laptop", ["跨设备", "Devices"], ["连接设备与同步剪贴板", "Connect devices and sync clipboard"], () => open("devices")],
+        ["refresh", ["软件更新", "Updates"], ["检查与安装新版本", "Check and install updates"], () => open("about")]
+      ] as const).map(([icon, title, detail, run]) => <button key={icon} type="button" className="main-hub-tile" title={copy(detail)} onClick={run}>
+        <NextIcon name={icon} size={18} /><b>{copy(title)}</b><NextIcon name="chevron-right" size={12} />
       </button>)}
     </section>
     {card(["快捷打开", "Quick open"], <div className="main-hub-launch">

@@ -4,6 +4,10 @@ mod browser;
 mod oauth;
 mod vault;
 
+pub(crate) fn http_client() -> Result<reqwest::Client> {
+    oauth::client()
+}
+
 use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -118,6 +122,13 @@ pub struct Account {
 }
 
 impl Account {
+    #[cfg(test)]
+    pub(crate) fn fixture(identity: Identity) -> (Self, watch::Sender<AccountState>) {
+        let (commands, _) = mpsc::channel(1);
+        let (tx, state) = watch::channel(AccountState::SignedIn(identity));
+        (Self { commands, state }, tx)
+    }
+
     pub(crate) fn start(
         root: PathBuf,
         runtime: &tokio::runtime::Handle,

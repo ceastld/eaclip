@@ -172,7 +172,7 @@ fn validate(c: Claims, tokens: &Tokens, proof: Proof<'_>, now: u64) -> Result<Id
     })
 }
 
-fn client() -> Result<Client> {
+pub(super) fn client() -> Result<Client> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     Client::builder()
         .https_only(true)

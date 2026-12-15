@@ -811,6 +811,17 @@ impl ClipboardPreview {
                 }))
             })
             .when(!can_add, |e| e.opacity(0.45));
+        let cloud_editor = self
+            .tool_button("phrase-cloud-editor", "cloud", ink, false, t)
+            .tooltip(preference_tooltip(
+                tr("打开云端编辑器", "Open cloud editor").into(),
+                t.clone(),
+            ))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(host) = this.model.host() {
+                    crate::favorites::open_cloud_editor(&host, cx);
+                }
+            }));
         let status = self.favorites.as_ref().and_then(|view| view.read(cx).sidebar_error())
             .or_else(|| pane.error.clone())
             .or_else(|| pane.search_error.clone())
@@ -837,7 +848,7 @@ impl ClipboardPreview {
             });
         rsx! { <div flex_1 min_w_0 min_h_0 flex flex_col px={px(l.content_padding_x)} py={px(l.content_padding_y)}
             border_l_1 border_color={color(&t.border)} bg={color(&t.surface)}>
-            <div flex_none h={px(l.toolbar_height)} flex items_center gap={px(l.chip_gap)}>{star}{tabs}{add}</div>
+            <div flex_none h={px(l.toolbar_height)} flex items_center gap={px(l.chip_gap)}>{star}{tabs}{cloud_editor}{add}</div>
         </div> }.when_some(self.favorites.as_ref().map(|view| view.read(cx).sidebar_focus()), |pane, focus| pane.track_focus(&focus))
             .child(div().flex_1().min_h_0().relative().flex().flex_col()
                 .children(status.map(|msg| div().p_2().text_color(ink).child(msg)))

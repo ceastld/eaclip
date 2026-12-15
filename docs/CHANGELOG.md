@@ -4,6 +4,14 @@
 
 0.31.18、0.31.19、0.31.20、0.31.22、0.31.25、0.31.27 以及 0.32.9 是未公开发布的候选版本，其内容分别由 0.31.21、0.31.23、0.31.26、0.31.28 和 0.32.10 承接，因此不单独列出。
 
+## 0.32.13（2026-12-15）
+
+[版本说明](../release-notes/rust-v0.32.13.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.13) · Windows x64
+
+- 首页可开启云端收藏，登录同一 Alinko 账号的电脑可以同步收藏和图片。
+- 首页、收藏页和专栏收藏都可打开[网页编辑器](https://alinko.cc/favorites)。
+- 开启同步后，桌面端在托盘中也能接收更新通知。重连后自动核对版本。
+
 ## 0.32.12（2026-12-12）
 
 [版本说明](../release-notes/rust-v0.32.12.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.12) · Windows x64
