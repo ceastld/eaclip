@@ -16,6 +16,40 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  release-request:
+    name: 校验版本与发布说明
+    if: >-
+      github.repository == 'ceastld/eaclip' &&
+      (github.event_name == 'pull_request' ||
+       (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            host/scripts
+            release-notes
+      - run: python3 -m unittest discover -s host/scripts -p 'test_release_request.py' -v
+      - name: 对比推送前或 PR 基线的产品版本
+        id: request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUSH_BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python3 host/scripts/release_request.py
+      - name: 仅主分支版本递增时登记发布请求
+        if: >-
+          github.event_name == 'push' && steps.request.outputs.tag != '' &&
+          !contains(github.event.head_commit.message, '[skip release]')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-request-${{ steps.request.outputs.tag }}
+          path: ${{ steps.request.outputs.notes }}
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+
   check:
     if: github.repository == 'ceastld/eaclip' && github.event.repository.private == false
     runs-on: windows-2022

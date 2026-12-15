@@ -2,13 +2,25 @@
 
 Rust 源码、用户文档和发布说明在 eaclip 同一仓库评审。修改版本时，更新 `host/Cargo.toml` 和 `host/Cargo.lock`，并将面向用户的版本说明提交到 `release-notes/rust-v<版本>.md`。维护 [用户更新记录](../../docs/CHANGELOG.md) 时链接到相应 Release 及版本说明。
 
-1. 验证 x64 及本次相关变更，选择 eaclip 的发布提交并创建匹配 Cargo 版本的 `rust-v<版本>` 标签。
-2. 从该标签运行 [Rust Windows Release](https://github.com/ceastld/eaclip/actions/workflows/rust-release.yml)。推送标签默认构建，正式发布使用 `workflow_dispatch` 及 `publish=true`。默认 x64。发布 job 使用同仓的 GitHub Actions 令牌，Quicker、Bitiful 和更新 API 按各自配置读取凭据。
-3. 检查对应标签 SHA、构建产物、扫描结果和分发验证回执。常规发行按所选范围上传 GitHub、Quicker 官方依赖与 Bitiful，随后更新两项 Quicker n10 动作。相同版本的恢复复用已验证产物。
+## 自动发布 Windows x64 软件包
+
+1. 一次推送或合并包含递增的三段数字版本、锁文件和对应的发布说明。Rust Workspace Check 对比整次推送前后的版本，检查说明标题和正文。PR 只校验，合入 `main` 后才登记发布请求。
+2. CI 通过且提交仍是 `main` 最新提交后，[Auto Release](../../.github/workflows/auto-release.yml) 自动创建 `rust-v<版本>` 并从该标签启动一次 [Rust Windows Release](https://github.com/ceastld/eaclip/actions/workflows/rust-release.yml)。无需另推标签或再手动运行。分发和公开前会复核远端标签提交。
+3. 自动发布仅面向软件更新渠道。发布 x64 安装包与便携包到 GitHub 和 Bitiful，并通知更新 API。Quicker 官方依赖、镜像依赖和账号动作保持不变。分别确认检查、自动打标签和发布任务的结果，核对扫描和分发回执。
+
+## 暂缓、恢复和其他渠道
+
+需要暂缓、生成草稿、选择其他架构或同步发布 Quicker 依赖时，在推送的最后一条提交信息中加入 `[skip release]`（PR 合并时写入合并提交）。确认目标提交已通过检查，手动创建匹配的标签并从该标签运行正式发布。若 CI 失败后另推了修复提交或主分支已前进，也可按此方式发布选定的已验证提交。
+
+自动流程不会移动或重复发布已有标签。若已建标签但调度失败，先核对标签提交、任务队列、草稿与远端分发状态。尚未开始分发时，可用以下命令恢复同样的软件更新渠道，替换其中的版本号。已开始分发的运行应保留原始产物和回执，只重跑失败的分发或发布任务。
+
+```powershell
+gh workflow run rust-release.yml --ref rust-vX.Y.Z -f publish=true -f architectures=x64 -f draft=false -f upload_bitiful=true -f mirror_host_dependencies=false -f publish_quicker=false
+```
 
 只通过软件更新渠道发布时，设置 `publish=true`、`draft=false`、`publish_quicker=false` 和 `mirror_host_dependencies=false`。保留 `upload_bitiful=true` 可镜像 GitHub 安装包和便携包，同时保持 Quicker 官方依赖、镜像依赖版本与动作不变。更新清单面向使用常规更新源的客户端，安装需用户确认。
 
-推送标签后可立即从同一标签手动发起正式发布。自动任务在申请 Windows runner 前检查队列，若同一标签、同一 SHA 已有手动任务排队，就让手动任务完成构建。若自动构建已经开始，后来的手动任务仍要等待。自动构建本身不会发布。
+手动推送标签默认只构建。可以立即从同一标签发起正式发布。标签构建在申请 Windows runner 前检查队列，若同一标签、同一 SHA 已有手动任务排队，就让手动任务完成构建。若标签构建已经开始，后来的手动任务仍要等待。
 
 ## 并行验证与缓存
 
