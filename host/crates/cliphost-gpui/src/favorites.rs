@@ -74,6 +74,17 @@ const PAGE_SIZE: usize = 100;
 const REFRESH_DEBOUNCE: Duration = Duration::from_millis(70);
 pub(crate) const PRIMARY_IMAGE_RESOURCE: &str = "favorite-primary-image";
 
+pub(crate) fn open_cloud_editor(host: &Arc<HostState>, cx: &gpui::App) {
+    let host = host.clone();
+    cx.background_executor()
+        .spawn(async move {
+            if let Err(error) = host.open_account_favorites_editor() {
+                host.show_host_toast(&error, "error", None, None, None);
+            }
+        })
+        .detach();
+}
+
 #[cfg(windows)]
 pub(crate) fn favorite_hover_plan(item: &FavorItemDto) -> crate::hover::RowHoverContent {
     row_hover_content(
@@ -3894,7 +3905,7 @@ impl NativeFavoritesView {
     }
 
     /// Footer (DESIGN 2026-10-14): sidebar toggle and count on the left; add,
-    /// sort, list/tree, panel, list display and app settings on the right.
+    /// sort, list/tree, panel, cloud editor, list display and app settings on the right.
     fn footer(
         &self,
         tokens: &DesignTokens,
@@ -3995,6 +4006,10 @@ impl NativeFavoritesView {
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.emit(FavoritesEvent::OpenPanel(this.folder.clone().unwrap_or_default()))
                     })),
+            )
+            .child(
+                button("favorite-cloud-editor", "cloud", false, tr("打开云端编辑器", "Open cloud editor"))
+                    .on_click(cx.listener(|this, _, _, cx| open_cloud_editor(&this.host, cx))),
             )
             .child(
                 button("favorite-list-settings", "sliders", self.display_panel, tr("列表显示设置", "List style"))

@@ -2,7 +2,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import tokens from "../../../ui-design/clip-main.tokens.json";
 import { NextIcon, NextTitlebar, StageSearch, OverlayScrollArea, type NextIconName, type StageView, type TitlebarUpdateNotice } from "./GpuiAlignmentNextStage";
 
-import { findFolder, findParent, flatten, folderBranch, label, useFavoritePreview, type FavoriteKind as Kind, type FavoriteNode as Node } from "./gpuiFavoritePreview";
+import { findFolder, findParent, flatten, folderBranch, label, openCloudFavoritesEditor, useFavoritePreview, type FavoriteKind as Kind, type FavoriteNode as Node } from "./gpuiFavoritePreview";
 import { useFavoriteRowActions, FAVORITE_HOVER_KEYS as HOVER_KEYS } from "./GpuiFavoriteRowActions";
 import { GpuiFavoriteTextEditor } from "./GpuiFavoriteTextEditor";
 import { GpuiFavoriteContent } from "./GpuiFavoriteContent";
@@ -250,6 +250,7 @@ export function GpuiAlignmentFavoritesStage({ onView, paused, onPausedChange, la
             <NextIcon name={tree ? "list" : "tree"} />
           </button>
           <button type="button" aria-label="打开面板" title="打开面板"><NextIcon name="open-panel" /></button>
+          <button type="button" aria-label="打开云端编辑器" title="打开云端编辑器" onClick={openCloudFavoritesEditor}><NextIcon name="cloud" /></button>
           <button type="button" className={menu === "display" ? "is-open" : ""} aria-haspopup="dialog" aria-expanded={menu === "display"}
             aria-label="列表显示设置" title="列表显示设置" onClick={() => setMenu((current) => current === "display" ? null : "display")}>
             <NextIcon name="sliders" />

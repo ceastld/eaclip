@@ -230,6 +230,207 @@ fn portable_files_are_bounded_and_cloud_directories_and_folders_are_issues() {
 }
 
 #[test]
+fn account_favorites_files_are_paths_only_across_stores_and_restarts() {
+    let limits = Limits::account();
+    for source_document in [false, true] {
+        let (_a, paths, store) = fixture(source_document);
+        let private = paths.data_root.join("private.txt");
+        fs::write(&private, b"ordinary file contents").unwrap();
+        let mut file = favorite("file", "路径收藏");
+        file.kind = crate::model::ClipKind::FileClipItem;
+        file.file_paths = vec![
+            private.to_string_lossy().into_owned(),
+            paths
+                .data_root
+                .join("missing")
+                .to_string_lossy()
+                .into_owned(),
+            paths.data_root.to_string_lossy().into_owned(),
+        ];
+        store.replace_favors(&[file.clone()]).unwrap();
+        if source_document {
+            let tx = store.connection().unchecked_transaction().unwrap();
+            let mut raw: Value = serde_json::from_str(
+                &tx.query_row(
+                    "SELECT Data FROM main.favor_item WHERE Id='file'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            raw["Item"]["Obsolete"] = json!({"APath":private});
+            restore_document(&tx, &file, &raw).unwrap();
+            tx.commit().unwrap();
+        }
+        let bundle = export_favorites(&store, &paths, &limits).unwrap();
+        assert!(bundle.issues.is_empty());
+        assert!(bundle.blobs.is_empty());
+        assert_eq!(bundle.entries["favor/file"]["resources"], json!({}));
+        fs::remove_file(&private).unwrap();
+        for target_document in [false, true] {
+            let (_b, target_paths, target) = fixture(target_document);
+            let before = export_favorites(&target, &target_paths, &limits).unwrap();
+            apply_favorites(
+                &target,
+                &target_paths,
+                &plan(&bundle, before.revision),
+                &limits,
+            )
+            .unwrap();
+            drop(target);
+            let target = AppStore::open(&target_paths.db).unwrap();
+            assert_eq!(
+                target.get_favor("file").unwrap().file_paths,
+                file.file_paths
+            );
+            let after = export_favorites(&target, &target_paths, &limits).unwrap();
+            assert!(after.issues.is_empty());
+            assert!(after.blobs.is_empty());
+            assert_eq!(after.entries, bundle.entries);
+
+            let local = target_paths.data_root.join("local.txt");
+            fs::write(&local, b"local-only bytes").unwrap();
+            let mut renamed = target.get_favor("file").unwrap();
+            renamed.file_paths = vec![local.to_string_lossy().into_owned()];
+            target.save_favor(&renamed).unwrap();
+            let edited = export_favorites(&target, &target_paths, &limits).unwrap();
+            assert_eq!(
+                edited.entries["favor/file"]["record"]["filePaths"],
+                json!([local])
+            );
+            assert!(edited.issues.is_empty());
+            assert!(edited.blobs.is_empty());
+        }
+    }
+}
+
+#[test]
+fn synced_images_require_the_exact_location_and_original_image_bytes() {
+    let (_root, paths, _store) = fixture(false);
+    let image = paths.image_library.join("test.png");
+    image::RgbaImage::new(2, 3).save(&image).unwrap();
+    let png = fs::read(&image).unwrap();
+    let hash = digest(&png);
+    let root = attachment_root(&paths);
+    let path = root.join(&hash).join("test.png");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, &png).unwrap();
+    assert!(!paths.is_allowed_image_content_file(&path));
+    assert_eq!(read_synced_image(&paths, &path).unwrap(), png);
+    for dir in [
+        root.join("nested").join(&hash),
+        paths.data_root.join(&hash),
+        root.join("bad-hash"),
+        root.join(digest(b"another file")),
+    ] {
+        fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("test.png");
+        fs::write(&other, &png).unwrap();
+        assert!(read_synced_image(&paths, &other).is_err());
+    }
+    fs::write(&path, b"changed").unwrap();
+    assert!(read_synced_image(&paths, &path).is_err());
+    let not_image = root.join(digest(b"text")).join("text.png");
+    fs::create_dir_all(not_image.parent().unwrap()).unwrap();
+    fs::write(&not_image, b"text").unwrap();
+    assert!(read_synced_image(&paths, &not_image).is_err());
+}
+
+#[test]
+fn account_favorites_preserve_image_resources_without_rewriting_file_paths() {
+    let limits = Limits::account();
+    let (_a, paths, store) = fixture(true);
+    let path = paths.image_library.join("image.png");
+    fs::write(&path, b"image bytes").unwrap();
+    let mut file = favorite("file", "图片路径");
+    file.kind = crate::model::ClipKind::FileClipItem;
+    file.file_paths = vec![path.to_string_lossy().into_owned()];
+    file.icon = file.file_paths[0].clone();
+    let mut image = favorite("image", "图片");
+    image.kind = crate::model::ClipKind::ImageClipItem;
+    image.image_path = Some(file.icon.clone());
+    let mut html = favorite("html", "图文");
+    html.kind = crate::model::ClipKind::HtmlClipItem;
+    html.html_data = Some(format!(
+        "<img src='{}'>",
+        url::Url::from_file_path(&path).unwrap()
+    ));
+    store.replace_favors(&[file.clone(), image, html]).unwrap();
+    let source = export_favorites(&store, &paths, &limits).unwrap();
+    assert!(source.issues.is_empty());
+    assert_eq!(source.blobs.len(), 1);
+    fs::remove_file(&path).unwrap();
+    for document in [false, true] {
+        let (_b, target_paths, target) = fixture(document);
+        let before = export_favorites(&target, &target_paths, &limits).unwrap();
+        let mut bad = plan(&source, before.revision.clone());
+        bad.entries.get_mut("favor/html").unwrap()["resources"] = json!({});
+        assert!(apply_favorites(&target, &target_paths, &bad, &limits).is_err());
+        apply_favorites(
+            &target,
+            &target_paths,
+            &plan(&source, before.revision),
+            &limits,
+        )
+        .unwrap();
+        drop(target);
+        let target = AppStore::open(&target_paths.db).unwrap();
+        let current = target.get_favor("file").unwrap();
+        assert_eq!(current.file_paths, file.file_paths);
+        assert_ne!(current.icon, file.icon);
+        assert_eq!(fs::read(&current.icon).unwrap(), b"image bytes");
+        let after = export_favorites(&target, &target_paths, &limits).unwrap();
+        assert!(after.issues.is_empty());
+        assert_eq!(after.entries, source.entries);
+        assert_eq!(after.blobs, source.blobs);
+    }
+}
+
+#[test]
+fn account_favorites_revocation_before_commit_restores_rows_and_roots() {
+    let limits = Limits::account();
+    let (_a, paths, store) = fixture(false);
+    store.replace_favors(&[folder("new", &[])]).unwrap();
+    config(&paths, &["new"]);
+    let source = export_favorites(&store, &paths, &limits).unwrap();
+    let (_b, target_paths, target) = fixture(true);
+    target.replace_favors(&[folder("old", &[])]).unwrap();
+    config(&target_paths, &["old"]);
+    let before = export_favorites(&target, &target_paths, &limits).unwrap();
+    let error = apply_favorites_checked(
+        &target,
+        &target_paths,
+        &plan(&source, before.revision.clone()),
+        &limits,
+        || {
+            if roots_from(read_config(&target_paths)?.as_ref())? == ["new"] {
+                return Err("signed out".into());
+            }
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error, "signed out");
+    let after = export_favorites(&target, &target_paths, &limits).unwrap();
+    assert_eq!(before.revision, after.revision);
+    assert_eq!(after.roots, ["old"]);
+    assert_eq!(target.kv_get("webdav.dev.applied-token").unwrap(), None);
+    assert!(!target_paths.data_root.join(JOURNAL).exists());
+}
+
+#[test]
+fn account_favorites_incomplete_local_lists_cannot_be_exported_as_deletions() {
+    let (_dir, paths, store) = fixture(false);
+    store.replace_favors(&[folder("folder", &[])]).unwrap();
+    store
+        .connection()
+        .execute("UPDATE favor_item SET children='invalid'", [])
+        .unwrap();
+    assert!(export_favorites(&store, &paths, &Limits::account()).is_err());
+}
+
+#[test]
 fn portable_attachment_integrity_and_stale_apply_leave_existing_data() {
     let (_a, paths, store) = fixture(false);
     let image = paths.image_library.join("a.png");

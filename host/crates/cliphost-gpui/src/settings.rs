@@ -158,6 +158,7 @@ fn main_page_search_schema(id: &str) -> Option<Value> {
     let (label, fields) = match id {
         HOME_PAGE => (tr("首页", "Home"), json!([
             {"key":"alinko","label":tr("Alinko 账号", "Alinko account"),"description":"账号 登录 登出 退出登录 身份 alinko account sign in sign out login"},
+            {"key":"cloudFavorites","label":tr("云端收藏", "Cloud favorites"),"description":"云端收藏 云收藏 账号收藏 云存储 云端编辑器 浏览器编辑 容量 cloud favorites cloud storage cloud editor browser editor capacity"},
             {"key":"quickOpen","label":tr("快捷打开", "Quick open"),"description":"剪贴板 超级面板 超级菜单 书签 文件 窗口 收藏 clipboard panel super menu bookmarks"},
             {"key":"windowBehavior","label":tr("窗口行为", "Window"),"description":"托盘图标 关闭主界面 后台运行 缩小到托盘 退出程序 tray icon close behavior background"},
             {"key":"runtime","label":tr("程序管理", "App"),"description":"从 Quicker 打开剪贴板 查看日志 复制日志 重启 退出 运行状态 log restart exit status"}
@@ -6191,6 +6192,11 @@ impl SettingsWindow {
     }
 
     fn sync_devices_page_activity(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(page) = &self.home_page {
+            let active = !self.closed && self.leave.is_none()
+                && self.active == HOME_PAGE && !self.search_query.is_active();
+            page.update(cx, |page, cx| page.set_active(active, cx));
+        }
         #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
         if let Some(page) = &self.webdav_page {
             let active = !self.closed && self.leave.is_none()
@@ -7816,6 +7822,8 @@ mod tests {
         let order = [HOME_PAGE, DEVICES_PAGE, HELP_PAGE, TEXT_ACTIONS_PAGE].map(String::from).to_vec();
         for (query, page) in [("互传", DEVICES_PAGE), ("同步", DEVICES_PAGE), ("配对码", DEVICES_PAGE),
             ("登录", HOME_PAGE), ("Alinko", HOME_PAGE), ("sign out", HOME_PAGE),
+            ("云端收藏", HOME_PAGE), ("cloud favorites", HOME_PAGE),
+            ("云端编辑器", HOME_PAGE), ("cloud editor", HOME_PAGE),
             ("托盘", HOME_PAGE), ("重启", HOME_PAGE), ("命令", HELP_PAGE), ("正则", TEXT_ACTIONS_PAGE)] {
             assert_eq!(index.matches(query, &order).first().map(|item| item.config_id.as_str()), Some(page), "{query}");
         }

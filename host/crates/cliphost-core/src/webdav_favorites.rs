@@ -1,4 +1,4 @@
-//! Portable favorite snapshots. Network IO belongs to the WebDAV worker.
+//! Portable favorite snapshots shared by the account and WebDAV workers.
 //!
 //! Canonical source documents and local materializations are kept separately:
 //! downloading an attachment must never manufacture another remote edit.
@@ -18,14 +18,16 @@ use std::{
 };
 
 const SHADOW_KEY: &str = "webdav-favorites:portable-shadow:v1";
+const ACCOUNT_SHADOW_KEY: &str = "account-favorites:portable-shadow:v1";
 const APPLY_RECEIPT: &str = "webdav-favorites:last-apply:v1";
-const JOURNAL: &str = "webdav-favorites-apply-journal.json";
+pub(crate) const JOURNAL: &str = "webdav-favorites-apply-journal.json";
 
 #[derive(Debug, Clone)]
 pub struct Limits {
     pub max_items: usize,
     pub max_file_bytes: u64,
     pub max_total_bytes: u64,
+    account_mode: bool,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -33,9 +35,28 @@ impl Default for Limits {
             max_items: 10_000,
             max_file_bytes: 64 * 1024 * 1024,
             max_total_bytes: 256 * 1024 * 1024,
+            account_mode: false,
         }
     }
 }
+
+impl Limits {
+    pub fn account() -> Self {
+        Self {
+            account_mode: true,
+            ..Self::default()
+        }
+    }
+
+    fn shadow_key(&self) -> &'static str {
+        if self.account_mode {
+            ACCOUNT_SHADOW_KEY
+        } else {
+            SHADOW_KEY
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncIssue {
     pub item_id: String,
@@ -159,7 +180,26 @@ fn local_snapshot(
     store: &AppStore,
     tx: &Transaction<'_>,
     roots: &[String],
+    limits: &Limits,
 ) -> Result<(BTreeMap<String, Value>, String), String> {
+    if store.is_document_store() {
+        if store.document_recovery_status().map_err(err)?["readOnly"] == true {
+            return Err("Favorite storage is in read-only recovery mode.".into());
+        }
+    } else {
+        // The normal view tolerates malformed arrays by displaying an empty
+        // list. A snapshot must never convert that fallback into a deletion.
+        let mut statement = tx
+            .prepare("SELECT file_paths, children FROM main.favor_item")
+            .map_err(err)?;
+        let mut rows = statement.query([]).map_err(err)?;
+        while let Some(row) = rows.next().map_err(err)? {
+            for column in [0, 1] {
+                let raw: String = row.get(column).map_err(err)?;
+                serde_json::from_str::<Vec<String>>(&raw).map_err(err)?;
+            }
+        }
+    }
     let records = store.list_favors().map_err(err)?;
     let documents: BTreeMap<String, Value> = if store.is_document_store() {
         let mut stmt = tx
@@ -177,11 +217,28 @@ fn local_snapshot(
     } else {
         BTreeMap::new()
     };
+    if store.is_document_store() && documents.len() != records.len() {
+        return Err("Incomplete favorite document snapshot.".into());
+    }
     let mut local = BTreeMap::new();
     let mut revisions = BTreeMap::new();
-    for record in records {
+    for mut record in records {
         revisions.insert(record.id.clone(), record.storage_revision.clone());
-        local.insert(record.id.clone(), json!({"record":serde_json::to_value(&record).map_err(err)?,"document":documents.get(&record.id)}));
+        let document = documents.get(&record.id);
+        if limits.account_mode && store.is_document_store() {
+            // The live cache can still contain transient values (e.g. a file
+            // preview in bodyText). Use the same authoritative document as a
+            // freshly opened store to avoid publishing a change on restart.
+            record = crate::csharp_store_document::parse_favor(
+                &record.id,
+                document.ok_or("Incomplete favorite document snapshot.")?,
+            )
+            .map_err(err)?;
+        }
+        local.insert(
+            record.id.clone(),
+            json!({"record":serde_json::to_value(&record).map_err(err)?,"document":document}),
+        );
     }
     let revision = digest(
         &serde_json::to_vec(&json!({"local":local,"tokens":revisions,"roots":roots}))
@@ -241,12 +298,12 @@ pub fn export_favorites(
     }
     let tx = store.connection().unchecked_transaction().map_err(err)?;
     let roots = roots_from(read_config(paths)?.as_ref())?;
-    let (local, revision) = local_snapshot(store, &tx, &roots)?;
+    let (local, revision) = local_snapshot(store, &tx, &roots, limits)?;
     if local.len() > limits.max_items {
         return Err("Favorite count exceeds synchronization budget.".into());
     }
     let shadows: BTreeMap<String, Shadow> = store
-        .kv_get(SHADOW_KEY)
+        .kv_get(limits.shadow_key())
         .map_err(err)?
         .map(|s| serde_json::from_str(&s).map_err(err))
         .transpose()?
@@ -284,6 +341,7 @@ pub fn export_favorites(
         });
     }
     let mut fingerprints = BTreeMap::new();
+    let mut total_bytes = 0u64;
     for (id, current) in local {
         let old = shadows.get(&id);
         let canonical =
@@ -299,21 +357,7 @@ pub fn export_favorites(
             resources: BTreeMap::new(),
         };
         let record: FavorRecord = serde_json::from_value(portable.record.clone()).map_err(err)?;
-        let mut references = BTreeSet::new();
-        if let Some(path) = &record.image_path {
-            if !path.is_empty() {
-                references.insert(path.clone());
-            }
-        }
-        references.extend(record.file_paths.iter().filter(|s| !s.is_empty()).cloned());
-        if is_path_icon(&record.icon) {
-            references.insert(record.icon.clone());
-        }
-        if let Some(raw) = &portable.document {
-            let mut images = std::collections::HashSet::new();
-            crate::paths::collect_image_path_tokens(raw, &mut images);
-            references.extend(images);
-        }
+        let mut references = attachment_paths(&record, portable.document.as_ref(), limits);
         let mut rich = to_clip(&record);
         if let Err(_reason) =
             crate::csharp_import_assets::rewrite_embedded_images(&mut rich, &mut |path| {
@@ -327,7 +371,7 @@ pub fn export_favorites(
                 reason: "rich_text_resource_not_portable".into(),
             });
         }
-        for reference in references {
+        for reference in references.into_iter().filter(|path| !path.is_empty()) {
             let previous = old.and_then(|s| s.portable.resources.get(&reference));
             let attempt = (|| {
                 let path = local_resource_path(paths, &reference, old)?;
@@ -339,11 +383,12 @@ pub fn export_favorites(
                 }) {
                     return Err("Managed attachment differs from its immutable identity.".into());
                 }
-                let total: u64 = result.blobs.values().map(|b| b.len() as u64).sum();
-                if !result.blobs.contains_key(&hash)
-                    && total.saturating_add(bytes.len() as u64) > limits.max_total_bytes
-                {
-                    return Err("Attachment total exceeds synchronization budget.".into());
+                if !result.blobs.contains_key(&hash) {
+                    let next = total_bytes.saturating_add(bytes.len() as u64);
+                    if next > limits.max_total_bytes {
+                        return Err("Attachment total exceeds synchronization budget.".into());
+                    }
+                    total_bytes = next;
                 }
                 let resource = Resource {
                     sha256: hash.clone(),
@@ -392,6 +437,32 @@ fn to_clip(record: &FavorRecord) -> ClipRecord {
 fn is_path_icon(text: &str) -> bool {
     !text.is_empty() && (Path::new(text).is_absolute() || text.starts_with("file:"))
 }
+
+fn attachment_paths(
+    record: &FavorRecord,
+    document: Option<&Value>,
+    limits: &Limits,
+) -> BTreeSet<String> {
+    let mut paths = BTreeSet::new();
+    if let Some(path) = record.image_path.as_ref().filter(|path| !path.is_empty()) {
+        paths.insert(path.clone());
+    }
+    if is_path_icon(&record.icon) {
+        paths.insert(record.icon.clone());
+    }
+    // Only active, modeled image fields authorize account uploads. A stale
+    // APath in a legacy FileList document may refer to an ordinary file.
+    if !limits.account_mode {
+        paths.extend(record.file_paths.iter().cloned());
+        if let Some(raw) = document {
+            let mut images = std::collections::HashSet::new();
+            crate::paths::collect_image_path_tokens(raw, &mut images);
+            paths.extend(images);
+        }
+    }
+    paths
+}
+
 fn extension(path: &Path) -> String {
     path.extension()
         .and_then(|s| s.to_str())
@@ -508,6 +579,13 @@ fn safe_attachment_name(source: &str, resource: &Resource) -> String {
     };
     let candidate = decoded.as_deref().unwrap_or_else(|| Path::new(source));
     let name = candidate.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if valid_attachment_name(name) {
+        name.to_owned()
+    } else {
+        format!("{}.{}", resource.sha256, resource.extension)
+    }
+}
+fn valid_attachment_name(name: &str) -> bool {
     let base = name
         .split('.')
         .next()
@@ -525,7 +603,7 @@ fn safe_attachment_name(source: &str, resource: &Resource) -> String {
             )
         })
     });
-    let safe = !name.is_empty()
+    !name.is_empty()
         && name != "."
         && name != ".."
         && name.len() <= 240
@@ -534,12 +612,7 @@ fn safe_attachment_name(source: &str, resource: &Resource) -> String {
         && !device
         && !name.chars().any(|c| {
             c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-        });
-    if safe {
-        name.to_owned()
-    } else {
-        format!("{}.{}", resource.sha256, resource.extension)
-    }
+        })
 }
 fn validate_resource_identity(resource: &Resource) -> Result<(), String> {
     if !valid_hash(&resource.sha256)
@@ -554,12 +627,33 @@ fn validate_resource_identity(resource: &Resource) -> Result<(), String> {
     }
     Ok(())
 }
+fn attachment_root(paths: &AppPaths) -> PathBuf {
+    paths.data_root.join("WebDavSync").join("attachments")
+}
+
+// Account and WebDAV imports share immutable, content-addressed attachments.
+// Allow only the exact published layout, never the entire data directory.
+pub(crate) fn read_synced_image(paths: &AppPaths, path: &Path) -> Result<Vec<u8>, String> {
+    let invalid = "Not a managed favorite image.";
+    let parent = path.parent().ok_or(invalid)?;
+    let hash = parent.file_name().and_then(|v| v.to_str()).ok_or(invalid)?;
+    let name = path.file_name().and_then(|v| v.to_str()).ok_or(invalid)?;
+    if !valid_hash(hash)
+        || !valid_attachment_name(name)
+        || parent.parent() != Some(attachment_root(paths).as_path())
+    {
+        return Err(invalid.into());
+    }
+    let bytes = read_bounded_local(path, Limits::default().max_file_bytes)?;
+    if digest(&bytes) != hash || image::guess_format(&bytes).is_err() {
+        return Err(invalid.into());
+    }
+    Ok(bytes)
+}
+
 fn managed_path(paths: &AppPaths, resource: &Resource, source: &str) -> Result<PathBuf, String> {
     validate_resource_identity(resource)?;
-    Ok(paths
-        .data_root
-        .join("WebDavSync")
-        .join("attachments")
+    Ok(attachment_root(paths)
         .join(&resource.sha256)
         .join(safe_attachment_name(source, resource)))
 }
@@ -807,32 +901,10 @@ pub fn validate_portable(
                 return Err("Attachment length validation failed.".into());
             }
         }
-        let require = |path: &str| -> Result<(), String> {
-            if source.resources.contains_key(path) {
-                Ok(())
-            } else {
-                Err("Attachment reference is not portable.".into())
-            }
-        };
-        if let Some(path) = record.image_path.as_deref().filter(|p| !p.is_empty()) {
-            require(path)?;
-        }
-        for path in &record.file_paths {
-            require(path)?;
-        }
-        if is_path_icon(&record.icon) {
-            require(&record.icon)?;
-        }
-        if let Some(raw) = &source.document {
-            let mut references = std::collections::HashSet::new();
-            crate::paths::collect_image_path_tokens(raw, &mut references);
-            for path in references {
-                require(&path)?;
-            }
-        }
+        let mut required = attachment_paths(&record, source.document.as_ref(), limits);
         let mut rich = to_clip(&record);
         crate::csharp_import_assets::rewrite_embedded_images(&mut rich, &mut |path| {
-            require(path)?;
+            required.insert(path.to_owned());
             // Only exercise the markup codec. This syntactically absolute path
             // is never opened and is not retained in any snapshot.
             Ok(if cfg!(windows) {
@@ -843,12 +915,31 @@ pub fn validate_portable(
             .into())
         })
         .map_err(|_| "rich_text_resource_not_portable".to_owned())?;
-        crate::csharp_store_document::write_document(
+        if required
+            .iter()
+            .any(|path| !source.resources.contains_key(path))
+        {
+            return Err("Attachment reference is not portable.".into());
+        }
+        if limits.account_mode && required.len() != source.resources.len() {
+            return Err("Unexpected resource in account favorites.".into());
+        }
+        let projected = crate::csharp_store_document::write_document(
             "favor_item",
             &source.record,
             source.document.as_ref(),
         )
         .map_err(err)?;
+        if limits.account_mode && source.document.is_some() {
+            // The legacy link reader can fall back to Item.Icon when the
+            // record-level override is empty. Never let that fallback add a
+            // path that wasn't present in the validated resource manifest.
+            let reloaded =
+                crate::csharp_store_document::parse_favor(&record.id, &projected).map_err(err)?;
+            if is_path_icon(&reloaded.icon) && reloaded.icon != record.icon {
+                return Err("Unexpected local icon reference in account favorites.".into());
+            }
+        }
         records.insert(record.id.clone(), record);
     }
     validate_graph(&records, roots)
@@ -881,6 +972,17 @@ pub fn apply_favorites(
     plan: &ApplyPlan,
     limits: &Limits,
 ) -> Result<(), String> {
+    apply_favorites_checked(store, paths, plan, limits, || Ok(()))
+}
+
+pub(crate) fn apply_favorites_checked(
+    store: &AppStore,
+    paths: &AppPaths,
+    plan: &ApplyPlan,
+    limits: &Limits,
+    check: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    check()?;
     recover_apply(store, paths)?;
     if store.is_core_store() {
         return Err("WebDAV adapter does not activate isolated core2 storage.".into());
@@ -901,7 +1003,7 @@ pub fn apply_favorites(
     if plan
         .receipt
         .as_ref()
-        .is_some_and(|(k, _)| k == SHADOW_KEY || k == APPLY_RECEIPT)
+        .is_some_and(|(k, _)| k == SHADOW_KEY || k == ACCOUNT_SHADOW_KEY || k == APPLY_RECEIPT)
     {
         return Err("Reserved synchronization receipt key.".into());
     }
@@ -919,8 +1021,9 @@ pub fn apply_favorites(
     if !before_bundle.issues.is_empty() {
         return Err("Local favorite resources are incomplete; favorites were not applied.".into());
     }
+    check()?;
     let previous_shadows: BTreeMap<String, Shadow> = store
-        .kv_get(SHADOW_KEY)
+        .kv_get(limits.shadow_key())
         .map_err(err)?
         .map(|raw| serde_json::from_str(&raw).map_err(err))
         .transpose()?
@@ -990,11 +1093,13 @@ pub fn apply_favorites(
                 record.image_path = Some(resolve(path)?);
             }
         }
-        record.file_paths = record
-            .file_paths
-            .iter()
-            .map(|p| resolve(p))
-            .collect::<Result<_, _>>()?;
+        if !limits.account_mode {
+            record.file_paths = record
+                .file_paths
+                .iter()
+                .map(|p| resolve(p))
+                .collect::<Result<_, _>>()?;
+        }
         if is_path_icon(&record.icon) {
             record.icon = resolve(&record.icon)?;
         }
@@ -1008,7 +1113,9 @@ pub fn apply_favorites(
             .document
             .clone()
             .map(|mut raw| {
-                map_raw_paths(&mut raw, &mapping);
+                if !limits.account_mode {
+                    map_raw_paths(&mut raw, &mapping);
+                }
                 crate::csharp_store_document::write_document(
                     "favor_item",
                     &serde_json::to_value(&record).map_err(err)?,
@@ -1031,7 +1138,7 @@ pub fn apply_favorites(
         let tx = store.connection().unchecked_transaction().map_err(err)?;
         let before = read_config(paths)?;
         let roots = roots_from(before.as_ref())?;
-        let (before_local, actual) = local_snapshot(store, &tx, &roots)?;
+        let (before_local, actual) = local_snapshot(store, &tx, &roots, limits)?;
         let expected: LocalRevision = serde_json::from_str(&plan.expected_revision)
             .map_err(|_| "Invalid local synchronization revision.")?;
         if actual != expected.rows {
@@ -1049,6 +1156,7 @@ pub fn apply_favorites(
             }
         }
         let after = set_roots(before.clone().unwrap_or_else(|| json!({})), &plan.roots)?;
+        check()?;
         crate::config_file::save(
             &journal_path,
             &ApplyJournal {
@@ -1085,7 +1193,7 @@ pub fn apply_favorites(
                 }
             }
         }
-        let (local, _) = local_snapshot(store, &tx, &plan.roots)?;
+        let (local, _) = local_snapshot(store, &tx, &plan.roots, limits)?;
         let shadows: BTreeMap<String, Shadow> = portable
             .into_iter()
             .map(|(id, p)| {
@@ -1098,7 +1206,10 @@ pub fn apply_favorites(
             })
             .collect();
         store
-            .kv_set(SHADOW_KEY, &serde_json::to_string(&shadows).map_err(err)?)
+            .kv_set(
+                limits.shadow_key(),
+                &serde_json::to_string(&shadows).map_err(err)?,
+            )
             .map_err(err)?;
         store.kv_set(APPLY_RECEIPT, &operation_id).map_err(err)?;
         if let Some((key, value)) = &plan.receipt {
@@ -1111,6 +1222,9 @@ pub fn apply_favorites(
         if before.as_ref() != Some(&after) {
             crate::config_file::save(&config_path(paths), &after)?;
         }
+        // A session can expire or sign out during disk IO. An early return
+        // rolls back the DB receipt and recovery restores the old root order.
+        check()?;
         tx.commit().map_err(err)
     })();
     match outcome {
@@ -1168,6 +1282,6 @@ pub fn recover_apply(store: &AppStore, paths: &AppPaths) -> Result<(), String> {
 #[path = "webdav_favorites_tests.rs"]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "webdav-sync-dev"))]
 #[path = "webdav_favorites_integration_tests.rs"]
 mod integration_tests;

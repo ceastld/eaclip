@@ -3,7 +3,6 @@
 pub const NATIVE_ACCEPTANCE_BUILD: bool = cfg!(feature = "native-acceptance");
 #[cfg(all(feature = "webdav-sync-dev", not(debug_assertions)))]
 compile_error!("webdav-sync-dev is restricted to Debug development builds");
-#[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
 pub mod webdav_favorites;
 #[cfg(feature = "native-acceptance")]
 pub mod native_acceptance;

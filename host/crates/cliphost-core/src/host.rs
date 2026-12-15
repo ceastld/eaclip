@@ -218,6 +218,8 @@ mod device_sync_pull;
 mod device_sync_tests;
 #[path = "favorites_drag.rs"]
 mod favorites_drag;
+#[path = "account_favorites.rs"]
+mod account_favorites;
 #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
 #[path = "webdav_sync_host.rs"]
 mod webdav_sync_host;
@@ -262,6 +264,7 @@ pub struct HostState {
     clipboard_operation: Arc<Mutex<()>>,
     file_menu_operation: Arc<Mutex<()>>,
     settings_operation: Arc<Mutex<()>>,
+    account_favorites: Arc<account_favorites::Runtime>,
     #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
     webdav_operation: Arc<Mutex<()>>,
     #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
@@ -1286,6 +1289,11 @@ impl HostState {
         })?;
         let isolated_core = store.is_core_store();
         let background_services = !isolated_core && !keyboard_qa;
+        if !isolated_core && paths.data_root.join(crate::webdav_favorites::JOURNAL).exists() {
+            store.finish_projection().map_err(|e| e.to_string())?;
+            crate::webdav_favorites::recover_apply(&store, &paths)?;
+            extras.favor = crate::config_compat::load(&paths.configs.join("FavorConfig.json"))?;
+        }
         if favorites_drag::has_pending_recovery(&paths) {
             store.finish_projection().map_err(|e| e.to_string())?;
             if store.document_recovery_status().map_err(|e| e.to_string())?["readOnly"] != true {
@@ -1457,6 +1465,7 @@ impl HostState {
             clipboard_operation: Arc::new(Mutex::new(())),
             file_menu_operation: Arc::new(Mutex::new(())),
             settings_operation: Arc::new(Mutex::new(())),
+            account_favorites: Arc::default(),
             #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
             webdav_operation: Arc::new(Mutex::new(())),
             #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
@@ -2098,6 +2107,7 @@ impl HostState {
         let clipboard_operation = self.clipboard_operation.clone();
         let file_menu_operation = self.file_menu_operation.clone();
         let settings_operation = self.settings_operation.clone();
+        let account_favorites = self.account_favorites.clone();
         #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
         let webdav_operation = self.webdav_operation.clone();
         #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
@@ -2147,6 +2157,7 @@ impl HostState {
                     clipboard_operation: clipboard_operation.clone(),
                     file_menu_operation: file_menu_operation.clone(),
                     settings_operation: settings_operation.clone(),
+                    account_favorites: account_favorites.clone(),
                     #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
                     webdav_operation: webdav_operation.clone(),
                     #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
@@ -2737,6 +2748,7 @@ impl HostState {
     }
 
     fn emit_favorites_changed(&self, upsert_ids: &[String], remove_ids: &[String]) {
+        self.account_favorites.changed.notify_one();
         self.push_event(
             "favoritesChanged",
             favorites_changed_delta(upsert_ids, remove_ids),
@@ -8033,11 +8045,17 @@ impl HostState {
         };
         let item = store.lock().get_favor(id).map_err(|_| "Not an image.".to_string())?;
         let path = nonempty_image_path(&item.image_path)?;
-        let allowed = paths.is_allowed_image_content_file(std::path::Path::new(&path));
+        let file = Path::new(&path);
+        let allowed = paths.is_allowed_image_content_file(file);
+        if !allowed && item.kind == ClipKind::ImageClipItem && !store.lock().is_core_store() {
+            let bytes = crate::webdav_favorites::read_synced_image(&paths, file)?;
+            return Ok((bytes, crate::window_background::resolve_content_type(file).to_string()));
+        }
         self.read_managed_image_file(item.kind, &path, allowed)
     }
 
-    /// Native hover cache can validate a file revision without reading or decoding it again.
+    /// Library files need just a revision probe. Synced attachments outside
+    /// the library must also match the digest before we hand out a path.
     pub fn hover_image_file(&self, id: &str, favorite: bool) -> Result<PathBuf, String> {
         let (store, paths) = {
             let inner = self.inner.lock();
@@ -8051,14 +8069,22 @@ impl HostState {
             (item.kind, item.image_path)
         };
         let file = PathBuf::from(nonempty_image_path(&path)?);
-        if store.lock().is_core_store() {
+        if kind != ClipKind::ImageClipItem {
+            return Err("Not an image.".into());
+        }
+        let core = store.lock().is_core_store();
+        if !paths.is_allowed_image_content_file(&file) {
+            if !favorite || core {
+                return Err("Not an image.".into());
+            }
+            crate::webdav_favorites::read_synced_image(&paths, &file)?;
+            return Ok(file);
+        }
+        if core {
             let resolver = crate::storage_core::resources::ResourceResolver::from_data_root(&paths.data_root)?;
             drop(resolver.open_local(&file.to_string_lossy(), crate::storage_core::resources::LocatorBase::Absolute)?);
         }
-        if kind != ClipKind::ImageClipItem
-            || !paths.is_allowed_image_content_file(&file)
-            || !file.is_file()
-        {
+        if !file.is_file() {
             return Err("Not an image.".into());
         }
         Ok(file)
