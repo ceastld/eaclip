@@ -110,6 +110,7 @@ enum ClipboardColumn {
 
 /// Clip settings surfaced in the footer popover, in the web panel's order.
 const LIST_SETTINGS_KEYS: &[&str] = &[
+    "ClipListFontSizePx",
     "ClipListSeparatePinnedUi",
     "ClipListImageHoverPreviewEnabled",
     "ClipListImagePreviewMaxHeightPx",
@@ -5756,6 +5757,12 @@ impl ClipboardPreview {
                 ),
             });
         } else {
+            let text_metrics = ContentMetrics {
+                width: available_width,
+                font_size: settings.font_size_px as f32,
+                line_height: metrics.text_line_height,
+                max_lines: metrics.text_max_lines,
+            };
             if let Some(projection) = projection {
                 let owner = cx.weak_entity();
                 let generation = self.page_generation;
@@ -5810,12 +5817,7 @@ impl ClipboardPreview {
                     &id,
                     &projection,
                     resources,
-                    ContentMetrics {
-                        width: available_width,
-                        font_size: tokens.typography.font_size,
-                        line_height: metrics.text_line_height,
-                        max_lines: metrics.text_max_lines,
-                    },
+                    text_metrics,
                     image_max_height,
                     window.scale_factor(),
                     &tokens,
@@ -5852,7 +5854,7 @@ impl ClipboardPreview {
                 content = content.child(native_content::render_secondary_content(
                     &id,
                     &summary,
-                    available_width,
+                    text_metrics,
                     settings.density == crate::appearance::Density::Relaxed,
                     &tokens,
                     self.dark,
@@ -6121,6 +6123,7 @@ impl ClipboardPreview {
                 })
             })
             .collect();
+        let appearance = AppearanceSettings::from_config(&self.configuration);
         let mut report = json!({ "mode": if matches!(self.model, UiModel::Live(_)) {"live"} else {"fixture"}, "theme": if self.dark {"dark"} else {"light"},
             "language": i18n::displayed_language().wire_name(), "searchPlaceholder": "",
             "categoryLabels": self.tabs.iter().map(|tab| &tab.label).collect::<Vec<_>>(),
@@ -6141,8 +6144,9 @@ impl ClipboardPreview {
                 "selectedIds":self.selected_ids,"activeId":self.selected_id},
             "input": self.search.read(cx).diagnostics(), "error": self.error,
             "selectedIds": self.selected_ids, "notice": self.notice,
-            "listAppearance":{"slot":AppearanceSettings::from_config(&self.configuration).slot.as_str(),
-                "density":AppearanceSettings::from_config(&self.configuration).density.as_str(),
+            "listAppearance":{"slot":appearance.slot.as_str(),
+                "fontSizePx":appearance.font_size_px,
+                "density":appearance.density.as_str(),
                 "scope":"clipboard list; favorites use their existing header layout"},
             "processFilters":{"loaded":self.process_loaded,"initialized":self.process_initialized,
                 "activeId":self.process_selection.active_id,"spec":self.process_selection.spec(&self.process_presets),

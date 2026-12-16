@@ -433,7 +433,7 @@
   },
   "listSettingsPopover": {
     "width": 336,
-    "height": 376,
+    "height": 448,
     "inset": 12,
     "anchorGap": 8,
     "radius": 10,

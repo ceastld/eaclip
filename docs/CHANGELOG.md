@@ -4,6 +4,12 @@
 
 0.31.18、0.31.19、0.31.20、0.31.22、0.31.25、0.31.27 以及 0.32.9 是未公开发布的候选版本，其内容分别由 0.31.21、0.31.23、0.31.26、0.31.28 和 0.32.10 承接，因此不单独列出。
 
+## 0.32.16（2026-12-16）
+
+[版本说明](../release-notes/rust-v0.32.16.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.16) · Windows x64
+
+- 在右下角「列表显示设置 → 列表外观」中可调整[列表字体大小](settings.md#剪贴板)。剪贴板历史、收藏列表和收藏侧栏共用字号，切换外观预设时保留。
+
 ## 0.32.15（2026-12-16）
 
 [版本说明](../release-notes/rust-v0.32.15.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.15) · Windows x64

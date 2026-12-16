@@ -291,7 +291,7 @@ pub(crate) fn favorite_bitmap_resources(host: &HostState, id: &str, height: u32)
 
 fn favorite_row_settings(settings: &AppearanceSettings) -> AppearanceSettings {
     // DESIGN 2026-10-14: favorites always use the quiet hairline rows; only
-    // density follows the shared list setting. Their own display options
+    // density and font size follow the shared list settings. Their own display options
     // (FavoriteDisplay) decide lines, trailing details and hover keys.
     let mut custom = settings.resolved();
     custom.chrome = appearance::ItemChrome::Hairline;
@@ -3438,7 +3438,7 @@ impl NativeFavoritesView {
         let raster_scale = window.scale_factor();
         let text_metrics = ContentMetrics {
             width,
-            font_size: self.tokens.typography.font_size,
+            font_size: self.appearance.font_size_px as f32,
             line_height: metrics.text_line_height,
             max_lines: metrics.text_max_lines,
         };
@@ -3497,7 +3497,7 @@ impl NativeFavoritesView {
             content = content.child(
                 rsx! {
                     <div flex items_center gap_2>
-                        <div flex_1 min_w_0 text_size={px(11.0)} text_ellipsis>
+                        <div flex_1 min_w_0 text_size={px(text_metrics.file_name_font_size())} text_ellipsis>
                             {entry.name.clone()}
                         </div>
                         {self.open_file_button(
@@ -3567,7 +3567,7 @@ impl NativeFavoritesView {
             content = content.child(native_content::render_secondary_content(
                 &item.id,
                 &summary,
-                width,
+                text_metrics,
                 self.appearance.density == crate::appearance::Density::Relaxed,
                 &self.tokens,
                 self.dark,
@@ -3756,7 +3756,7 @@ impl NativeFavoritesView {
             self.window_background_enabled,
         )
         .cursor_pointer()
-        .text_size(px(self.tokens.typography.font_size))
+        .text_size(px(settings.font_size_px as f32))
         .line_height(relative(metrics.text_line_height))
         .child(
             rsx! {
@@ -4993,14 +4993,15 @@ mod tests {
 
     #[test]
     fn favorite_rows_use_hairline_style_and_their_own_hover_keys() {
-        let settings = AppearanceSettings::from_config(&json!({"clipListAppearanceSlot":"custom",
+        let settings = AppearanceSettings::from_config(&json!({"clipListAppearanceSlot":"custom","clipListFontSizePx":18,
             "clipListLayoutDensity":"relaxed","clipListCustomAppearance":{"chrome":"flush","layout":"standard",
             "showProcess":true,"showTime":true,"hoverActions":["favorite","pin"]}}));
-        // DESIGN 2026-10-14: quiet hairline rows; only density follows the clipboard list.
+        // Favorites keep hairline rows while sharing density and text size.
         let effective = favorite_row_settings(&settings);
         assert_eq!(effective.resolved().layout, RowLayout::Minimal);
         assert_eq!(effective.resolved().chrome, appearance::ItemChrome::Hairline);
         assert_eq!(effective.density, settings.density);
+        assert_eq!(effective.font_size_px, 18);
         assert!(!effective.resolved().show_process);
         assert!(!effective.resolved().show_time);
         let defaults = FavoriteDisplay::default().hover;

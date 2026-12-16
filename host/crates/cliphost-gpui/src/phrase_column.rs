@@ -320,6 +320,7 @@ impl ClipboardPreview {
         cx: &mut Context<Self>,
     ) {
         assert!(matches!(self.model, UiModel::Fixture(_)) && cliphost_core::is_headless());
+        self.configuration["clipListFontSizePx"] = host.config_get()["clipListFontSizePx"].clone();
         self.configuration["clipListPhraseColumn"] = json!(true);
         self.configuration["clipListPhraseFolderId"] = json!(folder);
         self.phrases.tree = PhraseSnapshot::parse(host.favor_tree().expect("disposable favorites"))
@@ -679,7 +680,7 @@ impl ClipboardPreview {
             self.dark, selected, false, false, last, self.snapshot, self.window_background.snapshot().is_some(),
         )
         .cursor_pointer()
-        .text_size(px(tokens.typography.font_size))
+        .text_size(px(settings.font_size_px as f32))
         .line_height(relative(metrics.text_line_height))
         .child(content)
         .children(toolbar.map(|buttons| div().absolute().top(px(3.)).right(px(metrics.padding_x)).child(buttons)))

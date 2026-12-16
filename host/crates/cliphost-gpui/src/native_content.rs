@@ -1028,6 +1028,17 @@ pub struct ContentMetrics {
     pub max_lines: usize,
 }
 
+impl ContentMetrics {
+    // Preserve the original 13 / 12 / 11 px hierarchy at the default size.
+    fn secondary_font_size(self) -> f32 {
+        (self.font_size - 1.0).max(cliphost_core::ClipConfigDto::MIN_LIST_FONT_SIZE_PX as f32)
+    }
+
+    pub(crate) fn file_name_font_size(self) -> f32 {
+        (self.font_size - 2.0).max(cliphost_core::ClipConfigDto::MIN_LIST_FONT_SIZE_PX as f32)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum ContentRole {
     Primary,
@@ -1243,7 +1254,7 @@ pub fn render_content_with_bindings(
             }
         }
         ContentProjection::Steps(steps) => {
-            render_steps(steps, resources, metrics.width, tokens, dark, observer)
+            render_steps(steps, resources, metrics.width, 12.0, tokens, dark, observer)
         }
         ContentProjection::Files(files) => file_view::render_files(
             item_id, files, resources, metrics, 160.0, 1.0, tokens, dark, on_open, observer, None,
@@ -1326,6 +1337,9 @@ pub fn render_history_content_with_raster_scale(
     history_thumbnail_wrapper: Option<HistoryThumbnailWrapper>,
 ) -> AnyElement {
     match projection {
+        ContentProjection::Steps(steps) => render_steps(
+            steps, resources, metrics.width, metrics.secondary_font_size(), tokens, dark, observer,
+        ),
         ContentProjection::Files(files) => file_view::render_files(
             item_id,
             files,
@@ -1410,14 +1424,13 @@ pub fn render_text_content(
     )
 }
 
-/// Existing list secondary text: `.summary-text` is 12px, normal weight, two
-/// lines, with 1.4 compact / 1.48 relaxed line height. Its projection must be
-/// prepared from the host's existing summary, never used as an action payload.
+/// Two lines of normal-weight summary text, with 1.4 compact / 1.48 relaxed
+/// line height. Use the host's existing summary, never as an action payload.
 /// Keep this separate from smallFontSize, which also controls chrome metadata.
 pub fn render_secondary_content(
     item_id: &str,
     projection: &TextProjection,
-    width: f32,
+    metrics: ContentMetrics,
     relaxed: bool,
     tokens: &DesignTokens,
     dark: bool,
@@ -1432,8 +1445,8 @@ pub fn render_secondary_content(
             ContentRole::Secondary,
             projection,
             ContentMetrics {
-                width,
-                font_size: 12.0,
+                width: metrics.width,
+                font_size: metrics.secondary_font_size(),
                 line_height: if relaxed { 1.48 } else { 1.4 },
                 max_lines: 2,
             },
@@ -1567,6 +1580,7 @@ fn render_steps(
     steps: &StepProjection,
     resources: &ContentResources,
     width: f32,
+    font_size: f32,
     tokens: &DesignTokens,
     dark: bool,
     observer: Option<ContentPaintObserver>,
@@ -1667,7 +1681,7 @@ fn render_steps(
         });
     }
     rsx! {
-        <div relative w={px(width.max(1.0))} min_w_0 pr={px(54.0)} text_size={px(12.0)}
+        <div relative w={px(width.max(1.0))} min_w_0 pr={px(54.0)} text_size={px(font_size)}
             line_height={relative(1.35)}>
             {lines}
         </div>
@@ -1864,6 +1878,15 @@ impl Element for LinkedText {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_secondary_text_and_filenames_scale_with_a_readable_floor() {
+        for (font_size, summary, filename) in [(10., 10., 10.), (13., 12., 11.), (24., 23., 22.)] {
+            let metrics = ContentMetrics { width: 300., font_size, line_height: 1.45, max_lines: 2 };
+            assert_eq!(metrics.secondary_font_size(), summary);
+            assert_eq!(metrics.file_name_font_size(), filename);
+        }
+    }
 
     #[test]
     fn vector_attributes_and_raw_fill_spec_detection_are_safe() {

@@ -146,6 +146,7 @@ pub struct ClipConfigDto {
     pub auto_sort_after_paste: Option<bool>,
     pub clip_list_image_hover_preview_enabled: bool,
     pub clip_list_image_preview_max_height_px: i32,
+    pub clip_list_font_size_px: i32,
     pub clip_list_layout_density: String,
     pub clip_list_display_mode: String,
     pub clip_list_appearance_slot: Option<String>,
@@ -258,6 +259,14 @@ impl Default for ClipListCustomAppearanceDto {
 }
 
 impl ClipConfigDto {
+    pub const DEFAULT_LIST_FONT_SIZE_PX: i32 = 13;
+    pub const MIN_LIST_FONT_SIZE_PX: i32 = 10;
+    pub const MAX_LIST_FONT_SIZE_PX: i32 = 24;
+
+    pub fn clamp_list_font_size_px(size: i64) -> i32 {
+        size.clamp(Self::MIN_LIST_FONT_SIZE_PX.into(), Self::MAX_LIST_FONT_SIZE_PX.into()) as i32
+    }
+
     pub fn clip_list_execute_mode_name(&self) -> &'static str {
         match self.clip_list_execute_mode {
             2 => "copythendoubleclickpaste",
@@ -298,6 +307,7 @@ impl Default for ClipConfigDto {
             auto_sort_after_paste: Some(false),
             clip_list_image_hover_preview_enabled: false,
             clip_list_image_preview_max_height_px: 160,
+            clip_list_font_size_px: Self::DEFAULT_LIST_FONT_SIZE_PX,
             clip_list_layout_density: "compact".into(),
             clip_list_display_mode: "standard".into(),
             clip_list_appearance_slot: Some("standard".into()),

@@ -9,6 +9,8 @@ import type { NextIcon as NextIconComponent } from "./GpuiAlignmentNextStage";
 import "./GpuiListSettingsPopover.css";
 import { favoriteFolders, useFavoritePreview } from "./gpuiFavoritePreview";
 
+export const CLIP_LIST_FONT_SIZE = { min: 10, max: 24, default: tokens.typography.fontSize } as const;
+
 function PhraseFolderSetting({ english }: { english: boolean }) {
   const { items, sourceId, setSourceId } = useFavoritePreview();
   return <label className="lsp-row lsp-phrase-source"><span>{english ? "Source folder" : "分类来源收藏夹"}</span>
@@ -19,6 +21,7 @@ function PhraseFolderSetting({ english }: { english: boolean }) {
 
 export type ListSettingsPreview = {
   density: "compact" | "relaxed";
+  fontSize: number;
   slot: ClipListAppearanceSlot;
   custom: ClipListAppearance;
   separatePinned: boolean;
@@ -32,7 +35,7 @@ export type ListSettingsPreview = {
 };
 
 export function initialListSettingsPreview(): ListSettingsPreview {
-  return { density: "compact", slot: "standard", custom: { ...CLIP_LIST_APPEARANCE_SIMPLE },
+  return { density: "compact", fontSize: CLIP_LIST_FONT_SIZE.default, slot: "standard", custom: { ...CLIP_LIST_APPEARANCE_SIMPLE },
     separatePinned: true, hoverPreview: true, imageHeight: 160, noFocus: true, dismiss: "edgeHide", execute: 1,
     idleReturnToTop: true, idleReturnSeconds: 60 };
 }
@@ -55,6 +58,33 @@ function Toggle({ label, value, help, onChange }: {
   </label>;
 }
 
+function PixelSetting({ id, label, help, english, value, min, max, step, onChange }: {
+  id: string; label: string; help: string; english: boolean;
+  value: number; min: number; max: number; step: number; onChange: (value: number) => void;
+}) {
+  const [draft, setDraft] = useState(String(value));
+  useEffect(() => setDraft(String(value)), [value]);
+  const clamp = (n: number) => Math.max(min, Math.min(max, Math.round(n)));
+  const current = draft.trim() && Number.isFinite(Number(draft)) ? clamp(Number(draft)) : value;
+  const commit = (delta = 0) => {
+    const next = clamp(current + delta);
+    setDraft(String(next));
+    if (next !== value) onChange(next);
+  };
+  const button = (increase: boolean) => <button type="button"
+    aria-label={(english ? (increase ? "Increase " : "Decrease ") : (increase ? "增大" : "减小")) + label}
+    disabled={increase ? current >= max : current <= min}
+    onMouseDown={(event) => event.preventDefault()} onClick={() => commit(increase ? step : -step)}>
+    {increase ? "+" : "−"}</button>;
+  return <div className="lsp-row"><label htmlFor={id}>{label}<span className="lsp-help" tabIndex={0} title={help}>?</span></label>
+    <div className="lsp-stepper">{button(false)}
+      <input id={id} aria-label={label} type="number" min={min} max={max} step={step} value={draft}
+        onChange={(event) => setDraft(event.target.value)} onBlur={() => commit()}
+        onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }} />
+      <span>px</span>{button(true)}</div>
+  </div>;
+}
+
 export function GpuiListSettingsPopover({ value, onChange, initiallyOpen = false, onMoreSettings, phraseColumn, Icon: NextIcon }: {
   value: ListSettingsPreview; onChange: (value: ListSettingsPreview) => void;
   initiallyOpen?: boolean; onMoreSettings?: () => void;
@@ -69,7 +99,6 @@ export function GpuiListSettingsPopover({ value, onChange, initiallyOpen = false
   const [categoryDemo, setCategoryDemo] = useState(false);
   const [position, setPosition] = useState<CSSProperties>({});
   const [portalRoot, setPortalRoot] = useState<HTMLElement | null>(null);
-  const [heightDraft, setHeightDraft] = useState(String(value.imageHeight));
   const [idleSecondsDraft, setIdleSecondsDraft] = useState(String(value.idleReturnSeconds));
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -79,13 +108,7 @@ export function GpuiListSettingsPopover({ value, onChange, initiallyOpen = false
   const close = (restoreFocus = false) => { setOpen(false); if (restoreFocus) triggerRef.current?.focus({ preventScroll: true }); };
   const dismissOptions = hideModeChoices(english);
   const executeOptions = pasteModeChoices(english);
-  useEffect(() => setHeightDraft(String(value.imageHeight)), [value.imageHeight]);
   useEffect(() => setIdleSecondsDraft(String(value.idleReturnSeconds)), [value.idleReturnSeconds]);
-  const commitHeight = () => {
-    const parsed = Number(heightDraft);
-    const next = heightDraft.trim() && Number.isFinite(parsed) ? Math.max(40, Math.min(640, Math.round(parsed))) : value.imageHeight;
-    setHeightDraft(String(next)); update({ imageHeight: next });
-  };
   const commitIdleSeconds = () => {
     const parsed = Number(idleSecondsDraft);
     const next = idleSecondsDraft.trim() && Number.isFinite(parsed)
@@ -182,15 +205,15 @@ export function GpuiListSettingsPopover({ value, onChange, initiallyOpen = false
               <label key={key}><input type="checkbox" checked={value.custom.hoverActions.includes(key)} onChange={(event) => custom({ hoverActions: event.target.checked ? [...value.custom.hoverActions, key] : value.custom.hoverActions.filter((action) => action !== key) })} />{label}</label>)}</div>
           </details>}
           <div className="lsp-divider" />
+          <PixelSetting id={`${id}-font-size`} english={english} label={text("字体大小", "Font size")}
+            help={text("调整剪贴板历史和收藏列表的正文字号，范围 10–24 px，默认 13 px。", "Text size in clipboard history and favorites, from 10 to 24 px. Default is 13 px.")}
+            min={CLIP_LIST_FONT_SIZE.min} max={CLIP_LIST_FONT_SIZE.max} step={1}
+            value={value.fontSize} onChange={(fontSize) => update({ fontSize })} />
           <Toggle label="置顶项单独分栏" value={value.separatePinned} help="将置顶条目单独显示在一个分栏中。" onChange={(separatePinned) => update({ separatePinned })} />
           <Toggle label="图片与视频悬停预览" value={value.hoverPreview} onChange={(hoverPreview) => update({ hoverPreview })} />
-          <div className="lsp-row"><label htmlFor={`${id}-height`}>图片预览高度<span className="lsp-help" tabIndex={0} title="列表内图片的最大显示高度，范围 40–640 px。">?</span></label>
-            <div className="lsp-stepper"><button type="button" aria-label="减小图片预览高度" disabled={value.imageHeight <= 40} onClick={() => update({ imageHeight: Math.max(40, value.imageHeight - 10) })}>−</button>
-              <input id={`${id}-height`} type="number" min={40} max={640} step={10} value={heightDraft}
-                onChange={(event) => setHeightDraft(event.target.value)} onBlur={commitHeight}
-                onKeyDown={(event) => { if (event.key === "Enter") { commitHeight(); event.currentTarget.blur(); } }} />
-              <span>px</span><button type="button" aria-label="增大图片预览高度" disabled={value.imageHeight >= 640} onClick={() => update({ imageHeight: Math.min(640, value.imageHeight + 10) })}>+</button></div>
-          </div>
+          <PixelSetting id={`${id}-height`} english={english} label={text("图片预览高度", "Image height")}
+            help={text("列表内图片的最大显示高度，范围 40–640 px。", "Maximum image height in the list, from 40–640 px.")}
+            min={40} max={640} step={10} value={value.imageHeight} onChange={(imageHeight) => update({ imageHeight })} />
           <button type="button" className="lsp-category-link" onClick={() => setCategoryDemo((current) => !current)}>自定义分类标签<NextIcon name="chevron-right" size={14} /></button>
           {categoryDemo && <div className="lsp-demo-note" role="status">分类标签编辑沿用现有入口，此处仅预览列表设置。</div>}
         </> : <>

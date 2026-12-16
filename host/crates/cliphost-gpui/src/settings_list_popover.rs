@@ -4,7 +4,8 @@
 use gpui_rsx::rsx;
 use super::*;
 
-const APPEARANCE_KEYS: [&str; 3] = [
+const APPEARANCE_KEYS: [&str; 4] = [
+    "ClipListFontSizePx",
     "ClipListSeparatePinnedUi",
     "ClipListImageHoverPreviewEnabled",
     "ClipListImagePreviewMaxHeightPx",
@@ -244,6 +245,7 @@ impl SettingsForm {
         let key = field["key"].as_str().unwrap_or_default();
         let stacked = kind(field) == Kind::Choice;
         let label = match key {
+            "ClipListFontSizePx" => tr("字体大小", "Font size"),
             "ClipListSeparatePinnedUi" => tr("置顶项单独分栏", "Pinned tab"),
             "ClipListImagePreviewMaxHeightPx" => tr("图片预览高度", "Image height"),
             "ClipListExecuteMode" => tr("粘贴方式", "Paste on"),

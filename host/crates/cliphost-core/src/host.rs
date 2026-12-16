@@ -3715,6 +3715,12 @@ impl HostState {
                 cfg.max_item_size = cfg.max_item_size.max(1);
             }
         }
+        if let Some(size) = params.get("clipListFontSizePx")
+            .or_else(|| params.get("ClipListFontSizePx"))
+            .and_then(Value::as_i64)
+        {
+            cfg.clip_list_font_size_px = ClipConfigDto::clamp_list_font_size_px(size);
+        }
         if let Some(value) = take_bool(params, "maskSensitiveText", "MaskSensitiveText") {
             cfg.mask_sensitive_text = value;
         }
@@ -16573,6 +16579,7 @@ fn load_config(paths: &AppPaths) -> Result<ClipConfigDto, String> {
     let mut config: ClipConfigDto = crate::config_compat::load(&paths.configs.join("ClipConfig.json"))?;
     if config.max_item_size < 1 { return Err("ClipConfig.MaxItemSize 必须至少为 1，未使用默认值。".into()) }
     config.auto_scroll_to_top_idle_seconds = config.auto_scroll_to_top_idle_seconds.clamp(1, 86_400);
+    config.clip_list_font_size_px = ClipConfigDto::clamp_list_font_size_px(config.clip_list_font_size_px.into());
     Ok(config)
 }
 
@@ -25549,6 +25556,42 @@ mod tests {
         assert_eq!(reopened.ui_language(), crate::i18n::LanguageMode::English);
         reopened.config_update(&json!({ "UiLanguage": "fr" })).unwrap();
         assert_eq!(reopened.config_get()["uiLanguage"], "system");
+    }
+
+    #[test]
+    fn clip_list_font_size_is_shared_bounded_and_persisted() {
+        crate::clipboard::force_headless(true);
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::from_data_root(dir.path().join("BetterClipTauri"));
+        paths.ensure().unwrap();
+        let file = paths.configs.join("ClipConfig.json");
+        std::fs::write(&file, r#"{"ClipListLayoutDensity":"relaxed"}"#).unwrap();
+        let host = HostState::open(paths.clone(), 28965).unwrap();
+        assert_eq!(host.config_get()["clipListFontSizePx"], 13);
+        host.config_update(&json!({"clipListFontSizePx": 1})).unwrap();
+        assert_eq!(host.config_get()["clipListFontSizePx"], 10);
+        host.settings_form_update(&json!({
+            "configId": "clip", "values": {"ClipListFontSizePx": 99}
+        })).unwrap();
+        assert_eq!(host.config_get()["clipListFontSizePx"], 24);
+        host.drain_push_events();
+        let form = host.settings_form_update(&json!({
+            "configId": "clip", "values": {"ClipListFontSizePx": 18}
+        })).unwrap();
+        let field = form["fields"].as_array().unwrap().iter()
+            .find(|field| field["key"] == "ClipListFontSizePx").unwrap();
+        assert_eq!(field["value"], 18);
+        assert!(host.drain_push_events().iter().any(|(name, value)| {
+            name == "clipConfigChanged" && value["clipListFontSizePx"] == 18
+        }));
+        host.config_update(&json!({"clipListAppearanceSlot": "simple"})).unwrap();
+        drop(host);
+        let reopened = HostState::open(paths.clone(), 28965).unwrap();
+        assert_eq!(reopened.config_get()["clipListFontSizePx"], 18);
+        assert_eq!(reopened.config_get()["clipListLayoutDensity"], "relaxed");
+        drop(reopened);
+        std::fs::write(&file, r#"{"ClipListFontSizePx":1000}"#).unwrap();
+        assert_eq!(load_config(&paths).unwrap().clip_list_font_size_px, 24);
     }
 
     #[test]

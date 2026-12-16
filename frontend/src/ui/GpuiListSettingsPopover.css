@@ -80,6 +80,9 @@
 .next-stage[data-list-layout="minimal"] .gpui-standard-index { opacity: .5; }
 .next-stage[data-list-layout="minimal"] .gpui-standard-row:hover .gpui-standard-metadata { display: none; }
 .next-stage .gpui-standard-thumbnail { max-height: var(--list-preview-image-height, var(--gpui-imageMaxHeight)); }
+.next-stage[data-list-density] .gpui-standard-text { font-size: var(--list-preview-font-size); }
+.next-stage[data-list-density] .gpui-standard-file { font-size: max(10px, var(--list-preview-font-size) - 2px); }
+.next-stage[data-list-density] .gpui-favorite-secondary { font-size: max(10px, var(--list-preview-font-size) - 1px); }
 @keyframes lsp-enter { from { opacity: 0; transform: translateY(5px) scale(.99); } to { opacity: 1; transform: none; } }
 
 @media (prefers-reduced-motion: reduce) { .list-settings-popover { animation: none; } .lsp-switch, .lsp-switch::after { transition: none; } }

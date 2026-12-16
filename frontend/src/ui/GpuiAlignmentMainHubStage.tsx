@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import tokens from "../../../ui-design/clip-main.tokens.json";
+import { CLIP_LIST_FONT_SIZE } from "./GpuiListSettingsPopover";
 import { NextIcon, type NextIconName } from "./GpuiAlignmentNextStage";
 import { GpuiAlignmentLanStage } from "./GpuiAlignmentLanStage";
 import { GpuiAlignmentTextActionsStage } from "./GpuiAlignmentTextActionsStage";
@@ -16,7 +17,7 @@ type Language = "zh" | "en";
 type Copy = readonly [string, string];
 type Kind = "home" | "feature" | "settings" | "support";
 type Page = { id: string; label: Copy; icon: NextIconName; kind: Kind; keywords?: string };
-type Field = { id: string; page: string; label: Copy; kind: "toggle" | "number" | "choice"; value: boolean | number | string; options?: Copy[] };
+type Field = { id: string; page: string; label: Copy; kind: "toggle" | "number" | "choice"; value: boolean | number | string; options?: Copy[]; min?: number; max?: number };
 
 // Proposal only: settings contain device pairing and secondary tool management.
 // Transfer conversations stay beside the clipboard window.
@@ -54,6 +55,8 @@ const FIELDS: Field[] = [
   { id: "digits", page: "quickPaste", label: ["数字键粘贴", "Number-key paste"], kind: "toggle", value: true },
   { id: "plain", page: "quickPaste", label: ["默认粘贴为纯文本", "Paste plain text"], kind: "toggle", value: false },
   { id: "historyLimit", page: "clip", label: ["历史记录上限", "History limit"], kind: "number", value: 2000 },
+  { id: "clipListFontSizePx", page: "clip", label: ["列表字体大小", "List font size"], kind: "number",
+    value: CLIP_LIST_FONT_SIZE.default, min: CLIP_LIST_FONT_SIZE.min, max: CLIP_LIST_FONT_SIZE.max },
   { id: "images", page: "clip", label: ["记录图片", "Record images"], kind: "toggle", value: true },
   { id: "syncEnabled", page: "devices", label: ["剪贴板同步", "Clipboard sync"], kind: "toggle", value: true },
   { id: "syncImages", page: "devices", label: ["同步图片", "Sync images"], kind: "toggle", value: true },
@@ -127,7 +130,12 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
     <div className="settings-preview-field-title"><label htmlFor={`hub-${field.id}`}>{copy(field.label)}</label></div>
     {field.kind === "toggle" ? <button id={`hub-${field.id}`} type="button" role="switch" aria-checked={Boolean(value(field))}
       className={`settings-preview-switch${value(field) ? " is-on" : ""}`} onClick={() => setValue(field.id, !value(field))}><span /></button>
-      : field.kind === "number" ? <input id={`hub-${field.id}`} className="settings-preview-number" type="number" min={1}
+      : field.kind === "number" ? <input id={`hub-${field.id}`} className="settings-preview-number" type="number" min={field.min ?? 1} max={field.max}
+        onBlur={(event) => {
+          if (field.min == null || field.max == null) return;
+          const n = event.target.valueAsNumber;
+          setValue(field.id, Number.isFinite(n) ? Math.min(field.max, Math.max(field.min, Math.round(n))) : field.value);
+        }}
         value={Number(value(field))} onChange={(event) => setValue(field.id, Number(event.target.value))} />
       : <div className="main-hub-segment" role="radiogroup" aria-label={copy(field.label)}>{field.options!.map((option, index) => {
         const id = index === 0 ? (field.id === "theme" ? "system" : "tray") : field.id === "theme" ? (index === 1 ? "light" : "dark") : "exit";

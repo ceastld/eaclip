@@ -530,13 +530,24 @@ fn clip_fields(cfg: &ClipConfigDto, filters: &[crate::dto::ClipFilterItemDto]) -
             cfg.clip_list_execute_mode_name(),
             EXECUTE_MODE_ITEMS,
         ),
+        number_field(
+            "ClipListFontSizePx",
+            tr("列表字体大小", "List font size"),
+            tr("调整剪贴板历史和收藏列表的正文字号，范围 10–24 px，默认 13 px。", "Text size in clipboard history and favorites, from 10 to 24 px. Default is 13 px."),
+            tr("粘贴", "Paste"),
+            21,
+            cfg.clip_list_font_size_px,
+            ClipConfigDto::MIN_LIST_FONT_SIZE_PX,
+            ClipConfigDto::MAX_LIST_FONT_SIZE_PX,
+            1,
+        ),
         field(
             "ClipListSeparatePinnedUi",
             tr("单独分栏显示置顶项", "Pinned tab"),
             tr("开启后使用「置顶」分栏；关闭后置顶项混排于各分类列表。", "Show a Pinned tab when enabled; otherwise include pinned items in each category."),
             tr("粘贴", "Paste"),
             "boolean",
-            21,
+            22,
             json!(cfg.clip_list_separate_pinned_ui),
         ),
         field(
@@ -545,7 +556,7 @@ fn clip_fields(cfg: &ClipConfigDto, filters: &[crate::dto::ClipFilterItemDto]) -
             tr("悬停图片、GIF 或视频文件时显示预览。GIF 自动播放，视频点击后静音播放；关闭后保留文字提示。", "Preview images, GIFs and video files on hover. GIFs animate automatically; click a video to play it muted. Text tooltips remain when disabled."),
             tr("粘贴", "Paste"),
             "boolean",
-            22,
+            23,
             json!(cfg.clip_list_image_hover_preview_enabled),
         ),
         number_field(
@@ -553,7 +564,7 @@ fn clip_fields(cfg: &ClipConfigDto, filters: &[crate::dto::ClipFilterItemDto]) -
             tr("列表图片预览最大高度", "Max image height"),
             tr("历史列表中图片缩略图的最大显示高度（像素）。", "Maximum height of image thumbnails in history, in pixels."),
             tr("粘贴", "Paste"),
-            23,
+            24,
             cfg.clip_list_image_preview_max_height_px,
             40,
             640,
@@ -564,7 +575,7 @@ fn clip_fields(cfg: &ClipConfigDto, filters: &[crate::dto::ClipFilterItemDto]) -
             tr("列表布局密度", "Density"),
             tr("紧凑为默认列表间距；宽松模式增大条目内边距与标题/正文区块间距，便于阅读与点击。", "Compact uses the default spacing. Relaxed adds padding and space between title and content for easier reading and clicking."),
             tr("粘贴", "Paste"),
-            24,
+            25,
             &cfg.clip_list_layout_density,
             LAYOUT_DENSITY_ITEMS,
         ),
@@ -574,7 +585,7 @@ fn clip_fields(cfg: &ClipConfigDto, filters: &[crate::dto::ClipFilterItemDto]) -
             "",
             tr("常规", "General"),
             "boolean",
-            25,
+            26,
             json!(cfg.do_not_remind_on_clear),
         ),
         number_field(
@@ -582,7 +593,7 @@ fn clip_fields(cfg: &ClipConfigDto, filters: &[crate::dto::ClipFilterItemDto]) -
             tr("按行拆分最大行数，超过了会提示", "Split prompt threshold"),
             tr("按行拆分为多条历史时，超过此行数将提示确认。", "Ask for confirmation when splitting text into more than this many history items."),
             tr("常规", "General"),
-            26,
+            27,
             cfg.split_lines_max_count,
             10,
             5000,
@@ -594,7 +605,7 @@ fn clip_fields(cfg: &ClipConfigDto, filters: &[crate::dto::ClipFilterItemDto]) -
             tr("在收藏列表和收藏侧栏中模糊遮挡疑似密码和密钥。剪贴板历史、悬浮预览和编辑框显示原文。", "Blur suspected passwords and keys in favorites lists and the favorites sidebar. Clipboard history, hover previews and editors show the original text."),
             tr("常规", "General"),
             "boolean",
-            27,
+            28,
             json!(cfg.mask_sensitive_text),
         ),
     ];
@@ -950,6 +961,7 @@ mod tests {
                 "StandardPaste",
                 "UsingNumberKeyToPaste",
                 "ClipListExecuteMode",
+                "ClipListFontSizePx",
                 "ClipListSeparatePinnedUi",
                 "ClipListImageHoverPreviewEnabled",
                 "ClipListImagePreviewMaxHeightPx",
@@ -965,6 +977,12 @@ mod tests {
                 "ClipMonitorOn" | "EnableEdgeHide" | "UiThemeMode" | "FontFamilyString" | "ShowWindowLocation"
             )
         }));
+        let font = fields.iter().find(|f| f["key"] == "ClipListFontSizePx").unwrap();
+        assert_eq!(font["inputType"], "number");
+        assert_eq!(font["value"], 13);
+        assert_eq!(font["min"], 10);
+        assert_eq!(font["max"], 24);
+        assert_eq!(font["step"], 1);
         let max_item = fields.iter().find(|f| f["key"] == "MaxItemSize").unwrap();
         assert_eq!(max_item["formEditor"], "numberPresets");
         assert!(max_item["max"].is_null());

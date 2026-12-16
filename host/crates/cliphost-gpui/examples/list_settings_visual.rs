@@ -50,6 +50,7 @@ mod fixture {
         return_top: bool,
         return_top_reset: bool,
         appearance: Option<String>,
+        font_size: Option<i32>,
         phrase_view: Option<String>,
         favorite_feedback: Option<String>,
         hold_favorite_feedback: bool,
@@ -71,6 +72,7 @@ mod fixture {
                 return_top: false,
                 return_top_reset: false,
                 appearance: None,
+                font_size: None,
                 phrase_view: None,
                 favorite_feedback: None,
                 hold_favorite_feedback: false,
@@ -122,6 +124,9 @@ mod fixture {
                         options.return_top = true;
                         options.return_top_reset = true;
                     }
+                    "--font-size" => {
+                        options.font_size = Some(args.next().context("--font-size requires pixels")?.parse()?);
+                    }
                     "--appearance" => {
                         let appearance = args.next().context("--appearance requires standard, simple, custom-all or custom-empty")?;
                         if !matches!(appearance.as_str(), "standard" | "simple" | "custom-all" | "custom-empty") {
@@ -157,6 +162,7 @@ mod fixture {
                     }
                     "--help" | "-h" => {
                         println!("list_settings_visual --theme dark|light --width 420 --height 560 [--behavior] [--custom] [--favorite-feedback root|nested|undone [--hold-favorite-feedback]] [--context-menu-layout --appearance standard|simple|custom-all|custom-empty] [--report <repository .tmp/report.json>] [--exit-after-ms 10000]");
+                        println!("--font-size PX sets the list font through the disposable clipboard settings form.");
                         println!("--favorite-feedback seeds the production feedback bubble over fixed rows instead of opening list settings.");
                         println!("--hold-favorite-feedback explicitly freezes that fixture bubble for static capture; without it production expiry remains active.");
                         println!("--phrase-view column|scroll|all|editor renders the favorites column, two overflowing lists, or the add dialog over disposable favorites.");
@@ -432,6 +438,10 @@ mod fixture {
         cliphost_core::force_headless(true);
         set_language(if options.english { LanguageMode::English } else { LanguageMode::Chinese });
         let host = Arc::new(HostState::open(paths.clone(), 29065).map_err(|error| anyhow!(error))?);
+        if let Some(size) = options.font_size {
+            host.settings_form_update(&json!({"configId":"clip","values":{"ClipListFontSizePx":size}}))
+                .map_err(anyhow::Error::msg)?;
+        }
         let phrase_fixture = if let Some(mode) = &options.phrase_view {
             let create = |parent: &str, name: &str| -> Result<String> {
                 let value = host.favor_folder_create(&json!({"parentId":parent,"title":name})).map_err(anyhow::Error::msg)?;
@@ -495,7 +505,8 @@ mod fixture {
         Application::new().with_assets(DesignAssets).run(move |cx| {
             let feedback_for_view = options.favorite_feedback.clone();
             let appearance = options.appearance.clone().unwrap_or_else(|| "standard".into());
-            let layout_configuration = menu_layout_configuration(&appearance);
+            let mut layout_configuration = menu_layout_configuration(&appearance);
+            layout_configuration["clipListFontSizePx"] = host.config_get()["clipListFontSizePx"].clone();
             let handle = cx.open_window(WindowOptions { titlebar: None,
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(60.0),px(80.0)),size(px(options.width),px(options.height))))),
                 focus:false,show:false,window_min_size:Some(size(px(300.0),px(250.0))),..Default::default()
@@ -539,6 +550,7 @@ mod fixture {
             cx.on_window_closed(|cx| { if cx.windows().is_empty() { cx.quit(); } }).detach();
             cx.spawn(async move |cx| {
                 let mut shown = false;
+                let mut popover_shown_at = None;
                 let mut capture_result = None;
                 let mut reset_capture_result = None;
                 let mut return_top_before = None;
@@ -561,6 +573,11 @@ mod fixture {
                             shown = true;
                         }
                         let mut main = view.report(window,cx);
+                        // A background window can stop redrawing partway through the entrance animation.
+                        if shown && main["listSettings"]["open"] == true && capture_result.is_none() {
+                            popover_shown_at.get_or_insert_with(Instant::now);
+                            cx.notify();
+                        }
                         if matches!(options.phrase_view.as_deref(), Some("scroll" | "all")) {
                             main["phraseScroll"] = view.phrase_scroll_visual();
                         }
@@ -621,6 +638,7 @@ mod fixture {
                     });
                     let Ok(mut value) = result else { break };
                     if capture_result.is_none() && shown && (!options.return_top || return_top_before.is_some())
+                        && popover_shown_at.is_none_or(|at| at.elapsed() >= Duration::from_millis(500))
                         && (options.choice.is_none() || choice_opened_at.is_some_and(|opened: Instant| opened.elapsed() >= Duration::from_millis(500)))
                         && !value["nativePlacementPending"].as_bool().unwrap_or(true)
                         && started.elapsed() >= Duration::from_millis(1250) {

@@ -11,6 +11,7 @@
 /// without creating a window, host, database, API listener or clipboard monitor.
 pub mod model {
     use chrono::{DateTime, Datelike, TimeZone};
+    use cliphost_core::ClipConfigDto;
     use serde_json::{json, Value};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,8 +252,9 @@ pub mod model {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct AppearanceSettings {
         pub slot: AppearanceSlot,
-        /// Global density is intentionally separate from the three slots.
+        /// Density and text size are shared across all three slots.
         pub density: Density,
+        pub font_size_px: i32,
         pub custom: Appearance,
         pub image_max_height_px: i32,
     }
@@ -262,6 +264,7 @@ pub mod model {
             Self {
                 slot: AppearanceSlot::Standard,
                 density: Density::Compact,
+                font_size_px: ClipConfigDto::DEFAULT_LIST_FONT_SIZE_PX,
                 custom: Appearance::simple(),
                 image_max_height_px: 160,
             }
@@ -276,6 +279,10 @@ pub mod model {
                     config["clipListDisplayMode"].as_str(),
                 ),
                 density: Density::normalize(config["clipListLayoutDensity"].as_str()),
+                font_size_px: config["clipListFontSizePx"]
+                    .as_i64()
+                    .map(ClipConfigDto::clamp_list_font_size_px)
+                    .unwrap_or(ClipConfigDto::DEFAULT_LIST_FONT_SIZE_PX),
                 custom: Appearance::normalize_custom(config.get("clipListCustomAppearance")),
                 image_max_height_px: normalize_image_max_height(
                     config["clipListImagePreviewMaxHeightPx"].as_f64(),
@@ -730,6 +737,16 @@ pub mod model {
                 (6.0, 4.0, 1.0, 6.0, 3, 92.0)
             );
             assert_eq!(metrics.text_line_height, 1.52);
+        }
+
+        #[test]
+        fn list_font_size_follows_config_across_presets() {
+            assert_eq!(AppearanceSettings::from_config(&json!({})).font_size_px, 13);
+            let mut settings = AppearanceSettings::from_config(&json!({"clipListFontSizePx": 19}));
+            for slot in [AppearanceSlot::Simple, AppearanceSlot::Custom, AppearanceSlot::Standard] {
+                settings.apply_edit(AppearanceEdit::Slot(slot));
+                assert_eq!(settings.font_size_px, 19);
+            }
         }
 
         #[test]

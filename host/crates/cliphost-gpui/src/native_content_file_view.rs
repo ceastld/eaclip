@@ -291,7 +291,7 @@ fn single_file_caption(
     item_id: &str,
     entry: &FileEntryProjection,
     minimal: bool,
-    width: f32,
+    metrics: ContentMetrics,
     tokens: &DesignTokens,
     dark: bool,
     on_open: OpenHandler,
@@ -300,8 +300,8 @@ fn single_file_caption(
     let name = model::collapse_inline_whitespace(&entry.name);
     if minimal {
         return rsx! {
-            <div id={"history-image-file-caption"} max_w={px(positive(width))} min_w_0
-                text_size={px(12.0)} line_height={relative(1.35)}
+            <div id={"history-image-file-caption"} max_w={px(positive(metrics.width))} min_w_0
+                text_size={px(metrics.secondary_font_size())} line_height={relative(1.35)}
                 font_weight={FontWeight::NORMAL} text_color={color(&t.text_secondary)}
                 whitespace_nowrap text_ellipsis overflow_hidden />
         }
@@ -311,9 +311,9 @@ fn single_file_caption(
     }
     rsx! {
         <div id={"history-image-file-footer"} flex items_center gap={px(4.0)}
-            max_w={px(positive(width))} min_w_0 pl={px(8.0)} pr={px(4.0)} py={px(2.0)} border_1
+            max_w={px(positive(metrics.width))} min_w_0 pl={px(8.0)} pr={px(4.0)} py={px(2.0)} border_1
             rounded={px(6.0)} border_color={color(&t.border_secondary).opacity(0.60)}
-            bg={color(&t.tertiary).opacity(0.75)} text_size={px(11.0)}
+            bg={color(&t.tertiary).opacity(0.75)} text_size={px(metrics.file_name_font_size())}
             line_height={relative(1.3)} />
     }
         .tooltip(tooltip(entry.path.clone()))
@@ -333,7 +333,7 @@ fn file_chip(
     item_id: &str,
     entry: &FileEntryProjection,
     resources: &ContentResources,
-    width: f32,
+    metrics: ContentMetrics,
     show_size: bool,
     show_metadata: bool,
     minimal: bool,
@@ -406,7 +406,7 @@ fn file_chip(
             "history-file-chip-{item_id}-{}",
             entry.original_index
         ))}
-            flex items_center gap={px(6.0)} max_w={px(positive(width))} min_w_0 px={px(6.0)}
+            flex items_center gap={px(6.0)} max_w={px(positive(metrics.width))} min_w_0 px={px(6.0)}
             py={px(2.0)} rounded={px(6.0)} />
     }
         // Minimal rows use a borderless field-coloured chip.
@@ -418,7 +418,7 @@ fn file_chip(
         .when_some(reveal.clone(), |chip, group| {
             chip.group(group).bg(color(&t.secondary))
         })
-        .text_size(px(11.0))
+        .text_size(px(metrics.file_name_font_size()))
         .line_height(relative(1.3))
         .font_weight(FontWeight::MEDIUM)
         .text_color(color(&t.text_secondary))
@@ -497,7 +497,7 @@ pub(super) fn render_files(
             item_id,
             entry,
             minimal,
-            metrics.width,
+            metrics,
             tokens,
             dark,
             on_open,
@@ -557,7 +557,7 @@ pub(super) fn render_file_chips(
             item_id,
             entry,
             resources,
-            width,
+            ContentMetrics { width, ..metrics },
             !is_image && index + 1 == preview_len && !overflow,
             show_metadata,
             minimal,

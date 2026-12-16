@@ -345,7 +345,7 @@ export function GpuiAlignmentNextStage(props: NextStageProps): JSX.Element {
       data-list-density={listSettings.density} data-list-chrome={appearance.chrome} data-list-layout={appearance.layout} data-list-time={appearance.showTime}
       data-list-process={appearance.showProcess}
       data-keyboard-hint-style={rowHintPreview ? "rows" : undefined}
-      style={{ "--list-preview-image-height": `${listSettings.imageHeight}px` } as CSSProperties}>
+      style={{ "--list-preview-image-height": `${listSettings.imageHeight}px`, "--list-preview-font-size": `${listSettings.fontSize}px` } as CSSProperties}>
       {previewHidden && <div className="keyboard-preview-reopen"><span>剪贴板已隐藏，数字键恢复正常输入</span>
         <button type="button" onClick={() => { setPreviewHidden(false); stageRef.current?.focus(); }}>重新唤出</button></div>}
       <NextTitlebar view="clipboard" onView={onView} paused={paused} onPausedChange={onPausedChange}
