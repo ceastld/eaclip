@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{title} · Alinko</title>
+  <style>{style}</style>
+</head>
+<body data-state="{state}">
+  <main>
+    <div class="connection" aria-hidden="true">
+      <div class="logo">
+        <svg viewBox="0 0 64 64" fill="none">
+          <path fill="#5156ec" d="M4 49 23 12q3-6 9-6t9 6l19 37q3 7-4 7H46L32 28 18 56H8q-7 0-4-7Z"/>
+          <path fill="#8c85ff" d="M24 11Q27 6 32 6q6 0 9 6l19 37q3 7-4 7H46Z"/>
+          <path fill="#31c4c0" d="M25 54q-3-8 4-12 7-3 13-1l4 15H30q-3 0-5-2Z"/>
+        </svg>
+      </div>
+      <svg class="status" width="24" height="24" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="11" fill="currentColor"/>
+        <path d="{symbol}" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+      </svg>
+      <div class="logo">
+        <svg viewBox="0 0 48 48" fill="none">
+          <rect x="5" y="5" width="35" height="39" rx="4" fill="#f4c573" stroke="#bf8843" stroke-width="1.5"/>
+          <path d="M15 6h3a4.5 4.5 0 0 1 9 0h3v6H15z" fill="#455669" stroke="#455669" stroke-width="2" stroke-linejoin="round"/>
+          <circle cx="22.5" cy="6.5" r="1.8" fill="#fff"/>
+          <rect x="17" y="20" width="28" height="26" rx="2" fill="#f1f8ff" stroke="#627c93" stroke-width="2" stroke-dasharray="4 2"/>
+        </svg>
+      </div>
+    </div>
+    <h1>{title}</h1>
+    <p class="message">{message}</p>
+
+    <div class="panel">
+      <div class="scope">
+        <h2>Alinko 账号权限</h2>
+        <div class="permission">
+          <svg aria-hidden="true" viewBox="0 0 20 20">
+            <circle cx="10" cy="6" r="3.5"/>
+            <path d="M3.5 17a6.5 6.5 0 0 1 13 0"/>
+          </svg>
+          <div>
+            <strong>读取基本资料</strong>
+            <p>识别你的账号并显示昵称。</p>
+          </div>
+        </div>
+        <div class="permission">
+          <svg aria-hidden="true" viewBox="0 0 20 20">
+            <rect x="2" y="3" width="16" height="11" rx="1.5"/>
+            <path d="M10 14v3m-4 0h8"/>
+          </svg>
+          <div>
+            <strong>保持登录状态</strong>
+            <p>允许 BetterClip 在本机自动续期登录凭证。</p>
+          </div>
+        </div>
+      </div>
+      <div class="action" role="status">
+        <button type="button" hidden>关闭此标签页</button>
+        <p id="hint">请手动关闭此标签页<span>，或按 <kbd>Ctrl</kbd> + <kbd>W</kbd></span>。</p>
+      </div>
+    </div>
+
+    <footer>
+      <svg aria-hidden="true" viewBox="0 0 20 20">
+        <rect x="3.5" y="8" width="13" height="10" rx="2"/>
+        <path d="M6 8V6a4 4 0 1 1 8 0v2"/>
+      </svg>
+      <span>Alinko 账号服务 · account.alinko.cc</span>
+    </footer>
+  </main>
+  <script>{script}</script>
+</body>
+</html>
