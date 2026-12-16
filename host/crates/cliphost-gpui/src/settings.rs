@@ -54,6 +54,8 @@ use webdav::WebDavSettingsPage;
 #[path = "settings_home.rs"]
 mod home;
 use home::{HomeEvent, HomeSettingsPage};
+#[path = "onboarding.rs"]
+pub(crate) mod onboarding;
 #[path = "settings_update.rs"]
 mod updates;
 use updates::UpdateSettingsPage;
@@ -161,6 +163,7 @@ fn main_page_search_schema(id: &str) -> Option<Value> {
             {"key":"cloudFavorites","label":tr("云端收藏", "Cloud favorites"),"description":"云端收藏 云收藏 账号收藏 云存储 云端编辑器 浏览器编辑 容量 cloud favorites cloud storage cloud editor browser editor capacity"},
             {"key":"quickOpen","label":tr("快捷打开", "Quick open"),"description":"剪贴板 超级面板 超级菜单 书签 文件 窗口 收藏 clipboard panel super menu bookmarks"},
             {"key":"windowBehavior","label":tr("窗口行为", "Window"),"description":"托盘图标 关闭主界面 后台运行 缩小到托盘 退出程序 tray icon close behavior background"},
+            {"key":"onboarding","label":tr("首次使用引导", "Getting started"),"description":"首次使用引导 新手引导 初始设置 入门 getting started setup onboarding"},
             {"key":"runtime","label":tr("程序管理", "App"),"description":"从 Quicker 打开剪贴板 查看日志 复制日志 重启 退出 运行状态 log restart exit status"}
         ])),
         DEVICES_PAGE => (tr("跨设备", "Devices"), json!([
@@ -7824,6 +7827,7 @@ mod tests {
             ("登录", HOME_PAGE), ("Alinko", HOME_PAGE), ("sign out", HOME_PAGE),
             ("云端收藏", HOME_PAGE), ("cloud favorites", HOME_PAGE),
             ("云端编辑器", HOME_PAGE), ("cloud editor", HOME_PAGE),
+            ("新手引导", HOME_PAGE), ("getting started", HOME_PAGE),
             ("托盘", HOME_PAGE), ("重启", HOME_PAGE), ("命令", HELP_PAGE), ("正则", TEXT_ACTIONS_PAGE)] {
             assert_eq!(index.matches(query, &order).first().map(|item| item.config_id.as_str()), Some(page), "{query}");
         }

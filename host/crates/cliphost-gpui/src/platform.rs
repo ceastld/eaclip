@@ -1889,6 +1889,23 @@ pub fn activate(window: &gpui::Window) -> Result<(), String> {
     post_native(window, Box::new(raw_activate))
 }
 
+/// A launcher may have supplied SW_HIDE. Use the normal temporary raise
+/// without claiming the main settings HWND or its keyboard ownership.
+pub(crate) fn present_setup(window: &mut gpui::Window) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if cfg!(debug_assertions) && cliphost_core::is_headless() {
+            return show_no_activate(window);
+        }
+        post_native(window, Box::new(|hwnd| raw_present_main(hwnd, false)))
+    }
+    #[cfg(not(windows))]
+    {
+        window.activate_window();
+        Ok(())
+    }
+}
+
 /// Explicit settings/management presentation, dispatched outside GPUI borrows.
 /// Release fake-focus keyboard routing only after native activation succeeds.
 #[cfg(windows)]

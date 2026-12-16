@@ -673,6 +673,16 @@ impl Render for HomeSettingsPage {
             tr("暂时无法打开", "Unavailable")
         };
         let runtime = widgets::card([
+            row(tr("首次使用引导", "Getting started"),
+                self.button("home-onboarding", tr("打开引导", "Open setup"), false, &t, palette)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.leave_locked {
+                            if let Err(error) = onboarding::open(this.host.clone(), false, cx) {
+                                this.message = Some((true, error));
+                                cx.notify();
+                            }
+                        }
+                    })).into_any_element()),
             row(tr("从 Quicker 打开剪贴板", "Open clipboard from Quicker"),
                 widgets::description(palette).child(quicker).into_any_element()),
             row(tr("遇到问题时查看日志", "View logs to investigate a problem"), rsx! { <div flex flex_wrap justify_end gap={px(6.0)} /> }

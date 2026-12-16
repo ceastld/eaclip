@@ -214,6 +214,12 @@ impl NativeHost {
         }
         paths.ensure().map_err(|error| error.to_string())?;
         init_tracing(&paths.logs);
+        // Opening the core creates the database even for a sign-in launch.
+        if !options.isolated && !options.headless {
+            if let Err(error) = crate::settings::onboarding::prepare(&paths) {
+                tracing::warn!(%error, "Could not queue first-run setup");
+            }
+        }
         // Headless is a process mode, not a temporary guard: delayed core work
         // must continue skipping OS clipboard, registry and input operations.
         let runtime = Builder::new_multi_thread()

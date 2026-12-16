@@ -25,6 +25,7 @@ pub struct NativeWindow {
     motion: Option<EdgeMotion>,
     last_hide_poll: Option<Instant>,
     initialized: bool,
+    defer_first_show: bool,
     posted_work_pending: bool,
 }
 
@@ -66,6 +67,7 @@ impl NativeWindow {
             motion: None,
             last_hide_poll: None,
             initialized: false,
+            defer_first_show: crate::settings::onboarding::pending(host),
             posted_work_pending: true,
         };
         host.set_host_hwnd(hwnd);
@@ -166,6 +168,15 @@ impl NativeWindow {
                 break;
             };
             let command = task.command();
+            // Sign-in and background recovery must stay silent. Let the view
+            // handle the first explicit Show through its normal epoch check.
+            if self.defer_first_show && command == ChromeCommand::Show
+                && host.chrome_task_explicit_presentation(task)
+            {
+                self.defer_first_show = false;
+                ui.push(task);
+                break;
+            }
             if !native_command(command) {
                 ui.push(task);
                 continue;

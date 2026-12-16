@@ -1,0 +1,330 @@
+//! First-run setup for the native clipboard. Sign-in can start the host long
+//! before the user first asks to see the list, so persist that pending intent.
+use super::{hotkey_chord, hotkey_display, widgets};
+use crate::{
+    preview::{DesignTokens, ThemeTokens, TOKENS_JSON},
+    view::{color, history_click_action},
+};
+use cliphost_core::{global_hotkey, i18n::tr, paths::AppPaths, HostState};
+use gpui::{
+    div, prelude::*, px, size, App, Bounds, Context, Div, FocusHandle, FontWeight, KeyDownEvent, Window,
+    WindowBounds, WindowOptions,
+};
+use serde_json::{json, Value};
+use std::{fs, io, path::Path, sync::Arc};
+
+#[path = "onboarding_view.rs"]
+mod view;
+
+#[cfg(test)]
+#[path = "onboarding_tests.rs"]
+mod tests;
+
+const PENDING: &str = "first-run.pending";
+const TOGGLE: &str = "HotkeyClipToggle";
+
+pub(crate) fn prepare(paths: &AppPaths) -> io::Result<()> {
+    // Also leave config-only profiles alone, even when their database was removed.
+    if !paths.db.try_exists()? && fs::read_dir(&paths.configs)?.next().is_none() {
+        fs::File::create_new(paths.configs.join(PENDING))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn pending(host: &HostState) -> bool {
+    host.data_root().join("Configs").join(PENDING).is_file()
+}
+
+fn complete(configs: &Path) -> io::Result<()> {
+    match fs::remove_file(configs.join(PENDING)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Welcome,
+    Shortcut,
+    Paste,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Choices {
+    theme: String,
+    launch: bool,
+    shortcut: String,
+    mode: i64,
+}
+
+fn binding(statuses: &Value) -> Option<&Value> {
+    statuses.as_array()?.iter().find(|s| s["configKey"] == TOGGLE)
+}
+
+fn validate_shortcut(chord: &str, statuses: &Value) -> Result<String, &'static str> {
+    let chord = global_hotkey::normalize(chord);
+    if !global_hotkey::try_to_native(&chord).is_some_and(|(m, _)| m.ctrl || m.alt || m.win) {
+        return Err(tr("请搭配 Ctrl、Alt 或 Win 键。", "Include Ctrl, Alt or Win."));
+    }
+    if chord == global_hotkey::WIN_V_CHORD {
+        return Err(tr("请在「设置 → 触发」中单独开启 Win + V。", "Enable Win + V in Settings → Triggers."));
+    }
+    if statuses
+        .as_array()
+        .is_some_and(|items| items.iter().any(|s| s["configKey"] != TOGGLE && s["chord"] == chord))
+    {
+        return Err(tr(
+            "这个组合键已分配给其他功能，请换一个。",
+            "Another command uses this shortcut. Try a different one.",
+        ));
+    }
+    Ok(chord)
+}
+
+impl Choices {
+    fn read(host: &HostState) -> Result<Self, String> {
+        let config = host.config_get();
+        let global = host.settings_form_get(&json!({"configId":"homeGlobal"}))?;
+        let launch = global["fields"]
+            .as_array()
+            .and_then(|fields| fields.iter().find(|f| f["key"] == "LaunchAtStartup"))
+            .and_then(|field| field["value"].as_bool())
+            .ok_or_else(|| tr("无法读取开机自启设置。", "Could not read the startup setting.").to_string())?;
+        let statuses = host.hotkey_binding_statuses();
+        Ok(Self {
+            theme: config["uiThemeMode"].as_str().unwrap_or("auto").to_lowercase(),
+            launch,
+            shortcut: binding(&statuses).and_then(|s| s["chord"].as_str()).unwrap_or_default().into(),
+            mode: config["clipListExecuteMode"].as_i64().unwrap_or(1),
+        })
+    }
+
+    // Send only edited fields. A separate settings window may have made
+    // unrelated changes while this user was previewing the guide.
+    fn save(&self, original: &Self, host: &HostState) -> Result<(), (Step, String)> {
+        if self.shortcut != original.shortcut {
+            let statuses = host.hotkey_binding_statuses();
+            validate_shortcut(&self.shortcut, &statuses).map_err(|e| (Step::Shortcut, e.into()))?;
+            let update = |key: &str| {
+                host.settings_form_update(&json!({
+                    "configId":"trigger","values":{(TOGGLE):key}
+                }))
+                .map_err(|e| (Step::Shortcut, e))
+            };
+            update(&self.shortcut)?;
+            if !binding(&host.hotkey_binding_statuses()).is_some_and(|s| s["state"] == "Registered") {
+                // RegisterHotKey can fail after the settings form is persisted.
+                let previous = binding(&statuses).and_then(|s| s["chord"].as_str()).unwrap_or_default();
+                update(previous)?;
+                return Err((
+                    Step::Shortcut,
+                    tr(
+                        "无法注册这个快捷键，可能已被占用。请更换或恢复原设置。",
+                        "Shortcut unavailable. Choose another or restore your previous shortcut.",
+                    )
+                    .into(),
+                ));
+            }
+        }
+        let mut patch = serde_json::Map::new();
+        if self.theme != original.theme {
+            patch.insert("UiThemeMode".into(), json!(self.theme));
+        }
+        if self.launch != original.launch {
+            patch.insert("LaunchAtStartup".into(), json!(self.launch));
+        }
+        if !patch.is_empty() {
+            host.settings_form_update(&json!({"configId":"global","values":patch}))
+                .map_err(|e| (Step::Welcome, e))?;
+        }
+        if self.mode != original.mode {
+            host.settings_form_update(&json!({"configId":"clip","values":{"ClipListExecuteMode":self.mode}}))
+                .map_err(|e| (Step::Paste, e))?;
+        }
+        Ok(())
+    }
+}
+
+struct Setup {
+    host: Arc<HostState>,
+    first_run: bool,
+    tokens: DesignTokens,
+    custom_theme: Option<ThemeTokens>,
+    focus: FocusHandle,
+    step: Step,
+    original: Choices,
+    draft: Choices,
+    recording: bool,
+    trial: Option<&'static str>,
+    saving: bool,
+    error: Option<String>,
+}
+
+pub(crate) fn open(host: Arc<HostState>, first_run: bool, cx: &mut App) -> Result<(), String> {
+    if let Some(handle) = cx.windows().iter().find_map(|h| h.downcast::<Setup>()) {
+        return handle
+            .update(cx, |setup, window, cx| {
+                setup.first_run |= first_run;
+                cx.notify();
+                crate::platform::present_setup(window)
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    let original = Choices::read(&host)?;
+    let tokens = DesignTokens::from_json(TOKENS_JSON)?;
+    let custom_theme = (original.theme == "custom")
+        .then(|| crate::custom_theme::resolved_tokens(&tokens, &host.config_get()).themes.light);
+    let bounds = Bounds::centered(None, size(px(656.), px(496.)), cx);
+    let handle = cx
+        .open_window(
+            WindowOptions {
+                titlebar: None,
+                focus: false,
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(520.), px(360.))),
+                ..Default::default()
+            },
+            move |window, cx| {
+                window.set_window_title(tr("eaclip · 使用引导", "eaclip · Getting started"));
+                if let Err(error) = crate::platform::register_probe_window(window) {
+                    log::warn!("Setup window registration failed: {error}");
+                }
+                let view = cx.new(|cx| {
+                    let focus = cx.focus_handle();
+                    focus.focus(window);
+                    Setup {
+                        host,
+                        first_run,
+                        tokens,
+                        custom_theme,
+                        focus,
+                        step: Step::Welcome,
+                        draft: original.clone(),
+                        original,
+                        recording: false,
+                        trial: None,
+                        saving: false,
+                        error: None,
+                    }
+                });
+                let weak = view.downgrade();
+                window.on_window_should_close(cx, move |window, cx| {
+                    let _ = weak.update(cx, |this, _| this.dismiss(window));
+                    false
+                });
+                view
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    handle
+        .update(cx, |_, window, _| {
+            let result = crate::platform::present_setup(window);
+            if result.is_err() {
+                window.remove_window();
+            }
+            result
+        })
+        .map_err(|e| e.to_string())?
+}
+
+impl Setup {
+    fn dismiss(&self, window: &mut Window) {
+        if self.saving {
+            return;
+        }
+        if let Err(error) = complete(&self.host.data_root().join("Configs")) {
+            log::warn!("Could not dismiss first-run marker: {error}");
+        }
+        window.remove_window();
+        if self.first_run {
+            self.host.request_show();
+        }
+    }
+
+    fn go(&mut self, step: Step, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        self.recording = false;
+        self.error = None;
+        self.step = step;
+        cx.notify();
+    }
+
+    fn choose_shortcut(&mut self, chord: &str, cx: &mut Context<Self>) {
+        match validate_shortcut(chord, &self.host.hotkey_binding_statuses()) {
+            Ok(key) => {
+                self.draft.shortcut = key;
+                self.recording = false;
+                self.error = None;
+            }
+            Err(message) => self.error = Some(message.into()),
+        }
+        cx.notify();
+    }
+
+    fn advance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.recording || self.saving {
+            return;
+        }
+        match self.step {
+            Step::Welcome => return self.go(Step::Shortcut, cx),
+            Step::Shortcut => return self.go(Step::Paste, cx),
+            Step::Paste => {}
+        }
+        self.saving = true;
+        self.error = None;
+        cx.notify();
+        let host = self.host.clone();
+        let draft = self.draft.clone();
+        let original = self.original.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { draft.save(&original, &host) }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.saving = false;
+                match result {
+                    Ok(()) => this.dismiss(window),
+                    Err((step, error)) => {
+                        this.go(step, cx);
+                        if let Ok(current) = Choices::read(&this.host) {
+                            this.original = current;
+                        }
+                        this.error = Some(error);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.is_held || self.saving {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let modifiers = &event.keystroke.modifiers;
+        if self.recording {
+            cx.stop_propagation();
+            if key == "escape" {
+                self.go(Step::Shortcut, cx);
+            } else if let Some(chord) = hotkey_chord(key, modifiers) {
+                self.choose_shortcut(&chord, cx);
+            } else if !matches!(key, "shift" | "control" | "alt" | "platform" | "function" | "capslock") {
+                self.error =
+                    Some(tr("暂不支持这个键，请换一个。", "This key is unsupported. Try another.").into());
+                cx.notify();
+            }
+        } else if !modifiers.modified() {
+            match key {
+                "escape" => self.dismiss(window),
+                "enter" => self.advance(window, cx),
+                "left" if self.step == Step::Paste => self.go(Step::Shortcut, cx),
+                "left" if self.step == Step::Shortcut => self.go(Step::Welcome, cx),
+                "right" if self.step != Step::Paste => self.advance(window, cx),
+                _ => return,
+            }
+            cx.stop_propagation();
+        }
+    }
+}

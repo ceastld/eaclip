@@ -1,0 +1,102 @@
+use super::*;
+
+#[test]
+fn new_profile_stays_pending_until_dismissal_even_after_background_bootstrap() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = AppPaths::from_data_root(root.path().into());
+    paths.ensure().unwrap();
+    prepare(&paths).unwrap();
+    let marker = paths.configs.join(PENDING);
+    assert!(marker.is_file());
+    fs::write(&paths.db, []).unwrap();
+    prepare(&paths).unwrap();
+    assert!(marker.is_file());
+    complete(&paths.configs).unwrap();
+    complete(&paths.configs).unwrap();
+    prepare(&paths).unwrap();
+    assert!(!marker.exists());
+}
+
+#[test]
+fn upgrade_legacy_database_and_config_only_profiles_are_not_new() {
+    for existing in ["userdata.db", "Configs/GlobalConfig.json", "Configs/ClipConfig.json"] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_data_root(root.path().into());
+        paths.ensure().unwrap();
+        fs::write(root.path().join(existing), b"existing").unwrap();
+        prepare(&paths).unwrap();
+        assert!(!paths.configs.join(PENDING).exists(), "{existing}");
+    }
+}
+
+#[test]
+fn recorder_normalizes_keys_and_protects_other_commands_and_windows_history() {
+    let statuses = json!([
+        {"configKey": TOGGLE, "chord": "Ctrl+Oem3"},
+        {"configKey":"HotkeyQuickPaste", "chord": "Alt+Oem3"},
+    ]);
+    assert_eq!(validate_shortcut("Ctrl+`", &statuses).unwrap(), global_hotkey::DEFAULT_CLIP_TOGGLE);
+    assert_eq!(validate_shortcut("alt+ctrl+v", &statuses).unwrap(), "Ctrl+Alt+V");
+    for invalid in ["V", "Shift+V", "Win+V", "Alt+`", "Ctrl+bogus"] {
+        assert!(validate_shortcut(invalid, &statuses).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn practice_matches_the_history_list_for_each_click() {
+    for (mode, single, double) in
+        [(1, Some("paste"), None), (2, Some("copy"), Some("paste")), (3, None, Some("paste"))]
+    {
+        assert_eq!(history_click_action(mode, 1), single);
+        assert_eq!(history_click_action(mode, 2), double);
+        assert_eq!(history_click_action(mode, 3), None);
+    }
+}
+
+#[test]
+fn setup_saves_only_edits_and_recovers_when_hotkey_registration_fails() {
+    // Keep the headless flag and OS service guards out of the shared test process.
+    const CHILD: &str = "EACLIP_SETUP_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env(CHILD, "1")
+            .env("CLIPHOST_TAURI_HEADLESS", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let paths = AppPaths::from_data_root(root.path().into());
+    paths.ensure().unwrap();
+    prepare(&paths).unwrap();
+    cliphost_core::force_headless(true);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let host = HostState::open(paths.clone(), 0).unwrap();
+    assert!(pending(&host));
+    let start = Choices::read(&host).unwrap();
+    assert_eq!(start.shortcut, global_hotkey::DEFAULT_CLIP_TOGGLE);
+    let mut draft = start.clone();
+    draft.theme = "dark".into();
+    draft.mode = 2;
+    draft.launch = !start.launch;
+    draft.shortcut = "Ctrl+Alt+V".into();
+    // Headless deliberately has no Win32 listener.
+    assert_eq!(draft.save(&start, &host).unwrap_err().0, Step::Shortcut);
+    assert_eq!(Choices::read(&host).unwrap(), start);
+    draft.shortcut.clone_from(&start.shortcut);
+    draft.save(&start, &host).unwrap();
+    assert_eq!(Choices::read(&host).unwrap(), draft);
+    start.save(&start, &host).unwrap();
+    assert_eq!(Choices::read(&host).unwrap(), draft);
+    complete(&paths.configs).unwrap();
+    host.flush_for_shutdown();
+    drop(host);
+    let reopened = HostState::open(paths, 0).unwrap();
+    assert!(!pending(&reopened));
+    assert_eq!(Choices::read(&reopened).unwrap(), draft);
+    reopened.flush_for_shutdown();
+}

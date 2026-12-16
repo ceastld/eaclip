@@ -2698,6 +2698,21 @@ impl ClipboardPreview {
             }
         }
         match task.command() {
+            ChromeCommand::Show => {
+                // Only the first-run presentation is delegated by NativeWindow.
+                // Retire keyboard ownership before focusing the setup window.
+                host.window_hide();
+                cx.defer(move |cx| {
+                    if crate::settings::onboarding::pending(&host) {
+                        if let Err(error) = crate::settings::onboarding::open(host.clone(), true, cx) {
+                            log::warn!("Could not open first-run setup: {error}");
+                        } else {
+                            return;
+                        }
+                    }
+                    host.request_show();
+                });
+            }
             ChromeCommand::ShowQuickPaste => {
                 cx.defer_in(window, move |this, _, cx| {
                     if !host.prepare_chrome_task(task) {
@@ -6047,11 +6062,8 @@ impl ClipboardPreview {
                     cx.notify();
                     return;
                 }
-                let count = event.click_count();
-                if count == 1 && mode == 1 || count == 2 && matches!(mode, 2 | 3) {
-                    this.execute_selected("paste", cx);
-                } else if count == 1 && mode == 2 {
-                    this.execute_selected("copy", cx);
+                if let Some(operation) = history_click_action(mode, event.click_count()) {
+                    this.execute_selected(operation, cx);
                 }
                 cx.notify();
             });
@@ -7205,6 +7217,14 @@ enum HistoryClickRoute {
     List,
     SelectionOnly,
     Lan,
+}
+
+pub(crate) fn history_click_action(mode: i64, count: usize) -> Option<&'static str> {
+    match (mode, count) {
+        (1, 1) | (2 | 3, 2) => Some("paste"),
+        (2, 1) => Some("copy"),
+        _ => None,
+    }
 }
 
 fn history_click_route(lan_open: bool, event: &gpui::ClickEvent) -> HistoryClickRoute {

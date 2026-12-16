@@ -4,6 +4,12 @@
 
 0.31.18、0.31.19、0.31.20、0.31.22、0.31.25、0.31.27 以及 0.32.9 是未公开发布的候选版本，其内容分别由 0.31.21、0.31.23、0.31.26、0.31.28 和 0.32.10 承接，因此不单独列出。
 
+## 0.32.15（2026-12-16）
+
+[版本说明](../release-notes/rust-v0.32.15.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.15) · Windows x64
+
+- 新增[首次使用引导](install.md#首次使用引导)，可设置主题、开机自启和快捷键，并用示例记录练习不同的粘贴方式。已有用户可在设置首页打开。
+
 ## 0.32.14（2026-12-16）
 
 [版本说明](../release-notes/rust-v0.32.14.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.14) · Windows x64
