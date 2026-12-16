@@ -1,0 +1,163 @@
+:root {
+  color-scheme: light dark;
+  --background: #fff;
+  --subtle: #f6f8fa;
+  --line: #d1d9e0;
+  --ink: #1f2328;
+  --secondary: #59636e;
+  --green: #1f883d;
+  --hover: #1c7836;
+  --pressed: #196c30;
+  --focus: #0969da;
+  font: 1rem/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #0d1117;
+    --subtle: #151b23;
+    --line: #3d444d;
+    --ink: #f0f6fc;
+    --secondary: #a3adb8;
+    --focus: #58a6ff;
+  }
+}
+
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  display: grid;
+  justify-items: center;
+  padding: clamp(32px, 15vh, 168px) min(5vw, 24px) 32px;
+  color: var(--ink);
+  background: var(--background);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+main { width: min(100%, 28rem); }
+.connection {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.logo {
+  display: grid;
+  place-items: center;
+  width: min(20vw, 76px);
+  aspect-ratio: 1;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 2px 5px #1f232814;
+}
+.logo svg { width: 58%; }
+.connection::before, .connection::after {
+  content: "";
+  width: min(10vw, 44px);
+  border-top: 2px dashed var(--line);
+}
+.logo:first-child { order: -1; }
+.logo:last-child { order: 1; }
+.status { color: var(--secondary); }
+[data-state="received"] .status { color: var(--green); }
+[data-state="invalid"] .status { color: #cf222e; }
+
+h1 { margin: 24px 0 0; font-size: 1.5rem; line-height: 1.35; font-weight: 600; text-wrap: balance; }
+p { margin: 0; color: var(--secondary); font-size: .875rem; }
+.message { margin-top: 8px; text-wrap: balance; }
+
+.panel {
+  margin-top: 24px;
+  text-align: left;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}
+h2 {
+  margin: 0;
+  padding: 12px 20px;
+  font-size: .875rem;
+  font-weight: 600;
+  background: var(--subtle);
+  border-bottom: 1px solid var(--line);
+  border-radius: 6px 6px 0 0;
+}
+.permission {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 16px 0;
+  margin-inline: 20px;
+}
+.permission + .permission { border-top: 1px solid var(--line); }
+.permission svg, footer svg {
+  width: 1.25rem;
+  flex: none;
+  color: var(--secondary);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+.permission svg { margin-top: .125rem; }
+strong { display: block; font-size: .9375rem; font-weight: 600; }
+.permission p { margin-top: 2px; }
+.action {
+  padding: 16px 20px;
+  border-top: 1px solid var(--line);
+  text-align: center;
+}
+button {
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  background: var(--green);
+  color: #fff;
+  font: inherit;
+  font-size: .9375rem;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid #1b1f2426;
+  border-radius: 6px;
+  box-shadow: inset 0 1px #ffffff1a, 0 1px 0 #1f23280a;
+}
+button:hover { background: var(--hover); }
+button:active { background: var(--pressed); }
+button:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+#hint { padding-block: 10px; }
+kbd { padding: 1px 4px; background: var(--subtle); border: 1px solid var(--line); border-radius: 4px; }
+
+footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 20px;
+  font-size: .8125rem;
+  color: var(--secondary);
+}
+footer svg { width: 1rem; }
+body:not([data-state="received"]) .scope { display: none; }
+body:not([data-state="received"]) :is(.panel, .action) { padding: 0; border: 0; }
+body:not([data-state="received"]) button { color: var(--ink); background: var(--subtle); border-color: var(--line); }
+body:not([data-state="received"]) button:hover { border-color: var(--secondary); }
+body:not([data-state="received"]) button:active { background: var(--line); }
+
+@media (pointer: coarse) {
+  #hint span { display: none; }
+}
+@media (max-height: 600px) {
+  body { padding-block: 24px; }
+  .logo { width: 56px; }
+  h1, .panel, footer { margin-top: 16px; }
+  .permission { padding-block: 12px; }
+}
+@media (max-height: 450px) {
+  body { padding-block: 12px; }
+  .logo { width: 44px; }
+  h1 { font-size: 1.25rem; margin-top: 8px; }
+  .message, footer { margin-top: 4px; }
+  .panel { margin-top: 10px; }
+  .permission, h2, .action { padding-block: 8px; }
+}

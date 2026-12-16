@@ -7,7 +7,10 @@ use axum::{
     routing::get,
     Router,
 };
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine,
+};
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::oneshot};
@@ -96,6 +99,77 @@ struct Callback {
     done: parking_lot::Mutex<Option<oneshot::Sender<Result<String>>>>,
 }
 
+enum CallbackPage {
+    Received,
+    Denied,
+    Invalid,
+    Gone,
+}
+
+impl IntoResponse for CallbackPage {
+    fn into_response(self) -> Response {
+        // The app still needs to exchange the code and validate the session.
+        let (status, state, title, message, symbol) = match self {
+            Self::Received => (
+                StatusCode::OK,
+                "received",
+                "BetterClip 已收到授权",
+                "请返回桌面应用查看登录结果。",
+                "m6.5 12 3.5 3.5 7.5-7.5",
+            ),
+            Self::Denied => (
+                StatusCode::OK,
+                "denied",
+                "未完成授权",
+                "如需登录，请返回 BetterClip 重试。",
+                "M7 12h10",
+            ),
+            Self::Invalid => (
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                "登录链接无效",
+                "请从 BetterClip 重新发起登录。",
+                "M12 6.5v6m0 4.5v.1",
+            ),
+            Self::Gone => (
+                StatusCode::GONE,
+                "gone",
+                "登录请求已结束",
+                "请返回 BetterClip 查看结果或重新登录。",
+                "M12 6v6l4 2",
+            ),
+        };
+        // Browsers normalize HTML line endings before checking inline CSP hashes.
+        let style = include_str!("browser/callback.css").replace("\r\n", "\n");
+        let script = include_str!("browser/callback.js").replace("\r\n", "\n");
+        let policy = format!(
+            "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; \
+             style-src 'sha256-{}'; script-src 'sha256-{}'",
+            STANDARD.encode(Sha256::digest(&style)),
+            STANDARD.encode(Sha256::digest(&script)),
+        );
+        let page = format!(
+            include_str!("browser/callback.html"),
+            state = state,
+            symbol = symbol,
+            title = title,
+            message = message,
+            style = style,
+            script = script,
+        );
+        (
+            status,
+            [
+                ("cache-control", "no-store"),
+                ("referrer-policy", "no-referrer"),
+                ("content-security-policy", &policy),
+            ],
+            Html(page),
+        )
+            .into_response()
+    }
+}
+
 async fn callback(
     State(cb): State<Arc<Callback>>,
     headers: HeaderMap,
@@ -106,24 +180,20 @@ async fn callback(
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
     let Some(result) = cb.attempt.parse(host, query.as_deref().unwrap_or("")) else {
-        return StatusCode::BAD_REQUEST.into_response();
+        return CallbackPage::Invalid.into_response();
     };
-    let message = if result.is_ok() {
-        "已收到授权，请返回 BetterClip 查看登录结果。"
+    let page = if result.is_ok() {
+        CallbackPage::Received
     } else {
-        "未完成授权，可以关闭此页面。"
+        CallbackPage::Denied
     };
     let Some(done) = cb.done.lock().take() else {
-        return StatusCode::GONE.into_response();
+        return CallbackPage::Gone.into_response();
     };
     if done.send(result).is_err() {
-        return StatusCode::GONE.into_response();
+        return CallbackPage::Gone.into_response();
     }
-    ([
-        ("cache-control", "no-store"),
-        ("referrer-policy", "no-referrer"),
-        ("content-security-policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"),
-    ], Html(format!("<!doctype html><meta charset=utf-8><title>BetterClip</title><h1>BetterClip</h1><p>{message}</p>"))).into_response()
+    page.into_response()
 }
 
 pub(super) async fn authorize() -> Result<(Arc<Attempt>, String)> {
@@ -202,6 +272,9 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+            let html = r.text().await.unwrap();
+            assert!(html.contains("<h1>登录链接无效</h1>"));
+            assert!(!html.contains(&a.state));
         }
         let url = format!("{}?state={}&code=fixture-code", a.redirect, a.state);
         assert_eq!(
@@ -216,9 +289,59 @@ mod tests {
         );
         let r = client.get(&url).send().await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);
-        assert!(!r.text().await.unwrap().contains("fixture-code"));
+        assert_eq!(r.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(r.headers()[header::REFERRER_POLICY], "no-referrer");
+        let csp = r.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let html = r.text().await.unwrap();
+        assert!(html.contains("<h1>BetterClip 已收到授权</h1>"));
+        assert!(!html.contains("登录成功"));
+        assert!(!html.contains("fixture-code"));
+        assert!(!html.contains(&a.state));
+        assert!(csp.contains("default-src 'none'"));
+        for tag in ["style", "script"] {
+            let (_, rest) = html.split_once(&format!("<{tag}>")).unwrap();
+            let (content, _) = rest.split_once(&format!("</{tag}>")).unwrap();
+            let hash = STANDARD.encode(Sha256::digest(content.replace("\r\n", "\n")));
+            assert!(csp.contains(&format!("{tag}-src 'sha256-{hash}'")));
+        }
         assert_eq!(server.await.unwrap().unwrap(), "fixture-code");
         assert!(client.get(url).send().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn denial_and_repeated_callback_show_distinct_pages() {
+        let attempt = Arc::new(Attempt::new(41234).unwrap());
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, attempt.host.parse().unwrap());
+        let query = format!("state={}&error=fixture-denial", attempt.state);
+        let (done, received) = oneshot::channel();
+        let cb = Arc::new(Callback {
+            attempt,
+            done: parking_lot::Mutex::new(Some(done)),
+        });
+        for (status, title) in [
+            (StatusCode::OK, "未完成授权"),
+            (StatusCode::GONE, "登录请求已结束"),
+        ] {
+            let response = callback(
+                State(cb.clone()),
+                headers.clone(),
+                RawQuery(Some(query.clone())),
+            )
+            .await;
+            assert_eq!(response.status(), status);
+            let body = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            let html = std::str::from_utf8(&body).unwrap();
+            assert!(html.contains(&format!("<h1>{title}</h1>")));
+            assert!(!html.contains("fixture-denial"));
+            assert!(!html.contains(&cb.attempt.state));
+        }
+        assert_eq!(received.await.unwrap(), Err(Error::Denied));
     }
 
     #[test]
