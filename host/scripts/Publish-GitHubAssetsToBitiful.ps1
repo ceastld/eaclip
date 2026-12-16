@@ -82,7 +82,8 @@ try {
         $env:BITIFUL_ENDPOINT_URL.Trim().TrimEnd('/') -cne $defaults.endpointUrl.TrimEnd('/')) {
         throw 'Release mirroring requires the configured quicker-pkgs Bitiful destination.'
     }
-    if (@($plans | Where-Object status -cne 'same').Count -gt 0) {
+    $needsUpload = @($plans | Where-Object status -cne 'same').Count -gt 0
+    if ($needsUpload) {
         foreach ($credential in @('BITIFUL_ACCESS_KEY', 'BITIFUL_SECRET_KEY')) {
             if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($credential))) {
                 throw "$credential is not configured."
@@ -90,22 +91,61 @@ try {
         }
     }
     New-Item -ItemType Directory -Path $OutputDirectory | Out-Null
+    $uploaderDirectory = Join-Path $OutputDirectory 'uploader'
+    $uploader = Join-Path $uploaderDirectory 'BitifulUpload.dll'
+    if ($needsUpload) {
+        # Build once before starting either transfer. Workers never share writable build outputs.
+        & dotnet build (Join-Path $clipRoot 'tools/BitifulUpload/BitifulUpload.csproj') -c Release `
+            --artifacts-path (Join-Path $OutputDirectory 'uploader-build') --output $uploaderDirectory | Out-Host
+        if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $uploader -PathType Leaf)) {
+            throw 'Cannot prepare the Bitiful uploader.'
+        }
+    }
     $receiptPath = Join-Path $OutputDirectory 'bitiful-assets.json'
     $results = [Collections.Generic.List[object]]::new()
-    foreach ($plan in $plans) {
-        $status = 'already-present'
-        if ($plan.status -cne 'same') {
-            & dotnet run --project (Join-Path $clipRoot 'tools/BitifulUpload/BitifulUpload.csproj') -c Release `
-                --artifacts-path (Join-Path $OutputDirectory 'uploader-build') -- upload --file "$($plan.localPath):$($plan.remoteKey)"
-            if ($LASTEXITCODE -ne 0) { throw 'Bitiful release upload failed. Check the remote object before retrying.' }
-            Assert-ClipHostBitifulObjectHash -Client $client -RemoteKey $plan.remoteKey -LocalPath $plan.localPath -ExpectedHash $plan.sha256
-            $status = 'uploaded'
+    $helper = Join-Path $PSScriptRoot 'BitifulPublication.ps1'
+    # Upload the installer alongside the portable ZIP. Each group keeps its
+    # checksum behind the verified payload. All files have passed preflight.
+    $groups = $plans | Group-Object { $_.remoteKey -cmatch '-setup\.(exe|sha256)$' }
+    $groups | ForEach-Object -Parallel {
+        $ErrorActionPreference = 'Stop'
+        . $using:helper
+        $reader = [Net.Http.HttpClient]::new()
+        try {
+            foreach ($plan in $_.Group) {
+                $elapsed = [Diagnostics.Stopwatch]::StartNew()
+                $status = 'already-present'
+                if ($plan.status -cne 'same') {
+                    Write-Host "Uploading $($plan.remoteKey) ($($plan.sizeBytes) bytes)"
+                    # A lost PUT response is resolved by readback, never by sending a second PUT.
+                    $PSNativeCommandUseErrorActionPreference = $false
+                    & dotnet $using:uploader upload --file "$($plan.localPath):$($plan.remoteKey)" 2>&1 |
+                        ForEach-Object { Write-Host "$_" }
+                    $exitCode = $LASTEXITCODE
+                    Assert-ClipHostBitifulObjectHash -Client $reader -RemoteKey $plan.remoteKey `
+                        -LocalPath $plan.localPath -ExpectedHash $plan.sha256
+                    if ($exitCode -ne 0) {
+                        Write-Warning "Upload returned $exitCode but the remote bytes match: $($plan.remoteKey)"
+                    }
+                    $status = 'uploaded'
+                }
+                [pscustomobject]@{ remoteKey=$plan.remoteKey; status=$status; sha256=$plan.sha256
+                    sizeBytes=$plan.sizeBytes; elapsedMs=$elapsed.ElapsedMilliseconds }
+            }
+        } catch {
+            # Let the independent group finish and preserve its verified receipts.
+            Write-Warning "Bitiful mirror group stopped: $($_.Exception.Message)"
+        } finally {
+            $reader.Dispose()
         }
-        $results.Add([ordered]@{ remoteKey=$plan.remoteKey; status=$status; sha256=$plan.sha256; sizeBytes=$plan.sizeBytes })
+    } -ThrottleLimit 2 | ForEach-Object {
+        # Only the parent writes the receipt, including partial successes.
+        $results.Add($_)
         [ordered]@{ version=$Version; files=$results.ToArray() } | ConvertTo-Json -Depth 8 |
             Set-Content -LiteralPath $receiptPath -Encoding utf8NoBOM
-        Write-Host "Bitiful release asset verified: $($plan.remoteKey) ($status)"
+        Write-Host "Bitiful release asset verified: $($_.remoteKey) ($($_.status), $($_.elapsedMs) ms)"
     }
+    if ($results.Count -ne $plans.Count) { throw 'Incomplete Bitiful mirror. Check the partial receipt before resuming.' }
     Write-Output $receiptPath
 } finally {
     $client.Dispose()

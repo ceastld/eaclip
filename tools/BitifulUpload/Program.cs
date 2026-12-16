@@ -54,6 +54,13 @@ internal static class Program
                 Key = item.RemoteKey,
                 FilePath = item.LocalPath,
             };
+            var lastReport = System.Diagnostics.Stopwatch.StartNew();
+            request.StreamTransferProgress += (_, progress) =>
+            {
+                if (lastReport.Elapsed < TimeSpan.FromSeconds(30)) return;
+                Console.WriteLine($"Sending {item.RemoteKey}: {progress.TransferredBytes}/{progress.TotalBytes} bytes");
+                lastReport.Restart();
+            };
 
             try
             {

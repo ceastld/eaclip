@@ -70,13 +70,14 @@ def read_archive(tag):
     return verified_archive(release, tag)
 
 
-def matches(manifest, version, archive):
+def matches(manifest, version, archive, *, require_mirror=False):
     if (manifest.get("product") != "eaclip" or manifest.get("release") != version
             or manifest.get("version") != version + ".0"):
         return False
     tag = "rust-v" + version
-    bases = (f"https://github.com/{REPO}/releases/download/{tag}",
-             f"https://quicker-pkgs.s3.bitiful.net/eaclip/{tag}")
+    bases = [f"https://quicker-pkgs.s3.bitiful.net/eaclip/{tag}"]
+    if not require_mirror:
+        bases.append(f"https://github.com/{REPO}/releases/download/{tag}")
     stem = archive["name"].removesuffix(".zip")
     return (manifest.get("sha256") == archive["digest"][7:].lower()
             and manifest.get("size") == archive["size"]
@@ -85,31 +86,38 @@ def matches(manifest, version, archive):
                     for base in bases))
 
 
-def wait_for_api(version, archive):
+def read_manifest():
+    request = Request(API, headers={"User-Agent": HEADERS["User-Agent"], "Cache-Control": "no-cache"})
+    with urlopen(request, timeout=12) as response:
+        data = response.read(65537)
+    if len(data) > 65536:
+        raise ValueError("Update manifest exceeds the client size limit")
+    manifest = json.loads(data)
+    if not isinstance(manifest, dict):
+        raise ValueError("Expected an update manifest")
+    return manifest
+
+
+def deployed(manifest, version, archive, *, require_mirror=False):
+    actual = manifest.get("release")
+    if (manifest.get("product") == "eaclip" and isinstance(actual, str)
+            and re.fullmatch(VERSION, actual)
+            and tuple(map(int, actual.split("."))) > tuple(map(int, version.split(".")))):
+        # A delayed mirror must never switch a newer release back to this tag.
+        return matches(manifest, actual, read_archive("rust-v" + actual))
+    return matches(manifest, version, archive, require_mirror=require_mirror)
+
+
+def wait_for_api(version, archive, *, require_mirror=False):
     # Only the publisher polls, with a bounded wait and no credentials.
     deadline = time.monotonic() + 300
-    request = Request(API, headers={"User-Agent": HEADERS["User-Agent"], "Cache-Control": "no-cache"})
     while True:
         try:
-            with urlopen(request, timeout=12) as response:
-                data = response.read(65537)
-            if len(data) > 65536:
-                raise ValueError("Update manifest exceeds the client size limit")
-            manifest = json.loads(data)
-            if not isinstance(manifest, dict):
-                raise ValueError("Expected an update manifest")
-            actual = manifest.get("release")
-            if (manifest.get("product") == "eaclip" and isinstance(actual, str)
-                    and re.fullmatch(VERSION, actual)
-                    and tuple(map(int, actual.split("."))) > tuple(map(int, version.split(".")))):
-                # Late notifications may observe a newer release. Authenticate
-                # its ZIP as well instead of trusting a version string alone.
-                archive = read_archive("rust-v" + actual)
-                version = actual
-            if matches(manifest, version, archive):
+            manifest = read_manifest()
+            if deployed(manifest, version, archive, require_mirror=require_mirror):
                 print(f'Verified deployed API: {manifest["version"]}')
                 return
-            message = f'last reported release: {actual}'
+            message = f'last reported release: {manifest.get("release")}, mirror required: {require_mirror}'
         except (OSError, HTTPException, ValueError) as error:
             message = str(error)
         if time.monotonic() + 10 >= deadline:
@@ -124,6 +132,11 @@ def main():
     if not os.environ.get("DISPATCH_TOKEN"):
         raise ValueError("Configure APP_UPDATES_DISPATCH_TOKEN for ceastld/app-updates")
     archive = read_archive(tag)
+    version = tag.removeprefix("rust-v")
+    prefer_mirror = os.environ.get("PREFER_MIRROR") == "true"
+    if prefer_mirror and deployed(read_manifest(), version, archive, require_mirror=True):
+        print("The update API already serves the verified mirror or a newer release.")
+        return
     payload = {"event_type": "release-published",
                "client_payload": {"product": "eaclip", "repository": REPO, "tag": tag}}
     try:
@@ -137,7 +150,7 @@ def main():
         print(f"Dispatch returned {error.code}. Checking the public manifest before any manual retry.")
     except (OSError, HTTPException):
         print("Dispatch result unknown. Checking the public manifest without resending.")
-    wait_for_api(tag.removeprefix("rust-v"), archive)
+    wait_for_api(version, archive, require_mirror=prefer_mirror)
 
 
 if __name__ == "__main__":

@@ -32,9 +32,39 @@ class NotificationTests(unittest.TestCase):
         }
         env = patch("notify_update_api.os.environ", {
             "RELEASE_TAG": self.tag, "GH_TOKEN": "reader", "DISPATCH_TOKEN": "sender",
+            "PREFER_MIRROR": "false",
         })
         env.start()
         self.addCleanup(env.stop)
+
+    @patch("notify_update_api.time.sleep")
+    @patch("notify_update_api.urlopen")
+    def test_first_notification_accepts_github_then_refresh_waits_for_verified_mirror(self, fetch, sleep):
+        base = f"https://github.com/ceastld/eaclip/releases/download/{self.tag}/{self.stem}"
+        github = dict(self.manifest, downloadUrl=base + ".zip", sha256SumsUrl=base + ".SHA256SUMS.txt")
+        fetch.side_effect = [response(self.release), response(), response(github)]
+        notify.main()
+        sleep.assert_not_called()
+        fetch.reset_mock()
+        fetch.side_effect = [response(self.release), response(github), response(), response(github),
+                             response(dict(self.manifest, sha256="0" * 64)), response(self.manifest)]
+        with patch.dict(notify.os.environ, PREFER_MIRROR="true"):
+            notify.main()
+        self.assertEqual([c.args[0].get_method() for c in fetch.call_args_list],
+                         ["GET", "GET", "POST", "GET", "GET", "GET"])
+        self.assertEqual(sleep.call_count, 2)
+
+    @patch.dict("notify_update_api.os.environ", PREFER_MIRROR="true")
+    @patch("notify_update_api.urlopen")
+    def test_refresh_skips_already_mirrored_and_verified_newer_versions(self, fetch):
+        newer = json.loads(json.dumps(self.release).replace("0.32.11", "0.32.12"))
+        manifest = json.loads(json.dumps(self.manifest).replace("0.32.11", "0.32.12"))
+        fetch.side_effect = [response(self.release), response(self.manifest),
+                             response(self.release), response(manifest), response(newer)]
+        notify.main()
+        notify.main()
+        self.assertEqual(fetch.call_count, 5)
+        self.assertTrue(all(c.args[0].get_method() == "GET" for c in fetch.call_args_list))
 
     @patch("notify_update_api.time.sleep")
     @patch("notify_update_api.urlopen")

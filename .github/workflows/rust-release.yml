@@ -52,6 +52,11 @@ jobs:
       actions: read
     outputs:
       superseded: ${{ steps.queued.outputs.superseded }}
+      # Keep explicit dependency releases on the ordered distribution path.
+      separate_mirror: >-
+        ${{ github.event_name == 'workflow_dispatch' && inputs.publish && !inputs.draft &&
+            inputs.architectures == 'x64' && inputs.upload_bitiful && !inputs.publish_quicker &&
+            !inputs.mirror_host_dependencies && 'true' || 'false' }}
       version: ${{ steps.release.outputs.version }}
       tag: ${{ steps.release.outputs.tag }}
       matrix: ${{ steps.release.outputs.matrix }}
@@ -276,10 +281,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Cannot verify prior distribution attempts; refusing to replace frozen artifacts.' }
           $pages = ($raw -join "`n") | ConvertFrom-Json
           $started = @($pages | ForEach-Object { $_.jobs } | Where-Object {
-            $_.name -cin @('distribute', 'publish') -and $_.conclusion -cne 'skipped' -and $_.started_at
+            $_.name -cin @('distribute', 'publish', 'mirror') -and $_.conclusion -cne 'skipped' -and $_.started_at
           })
           if ($started.Count -gt 0) {
-            throw 'Distribution or publishing already started for this run. Preserve its original artifacts and rerun only failed distribution/publish jobs.'
+            throw 'Distribution or publishing already started for this run. Preserve its original artifacts and rerun only failed jobs.'
           }
 
       - uses: ./.github/actions/setup-release-rust
@@ -450,7 +455,7 @@ jobs:
           retention-days: 14
 
   distribute:
-    if: github.event_name == 'workflow_dispatch' && inputs.publish && !inputs.draft && (inputs.upload_bitiful || inputs.publish_quicker)
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && !inputs.draft && (inputs.upload_bitiful || inputs.publish_quicker) && needs.prepare.outputs.separate_mirror != 'true'
     needs: [prepare, test, build, antivirus]
     runs-on: windows-2022
     timeout-minutes: 45
@@ -675,5 +680,69 @@ jobs:
     uses: ./.github/workflows/notify-update-api.yml
     with:
       release_tag: ${{ needs.publish.outputs.tag }}
+    secrets:
+      APP_UPDATES_DISPATCH_TOKEN: ${{ secrets.APP_UPDATES_DISPATCH_TOKEN }}
+
+  # Software-only x64: users can update from GitHub while the mirror catches up.
+  # Rerunning this job cannot trigger a build or a second GitHub Release.
+  mirror:
+    needs: [prepare, publish]
+    if: always() && !cancelled() && needs.publish.result == 'success' && needs.prepare.outputs.separate_mirror == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: rust-windows-assets-x64
+          path: .tmp/assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: rust-windows-installer-x64
+          path: .tmp/assets
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Verify tag and frozen files against the public Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.publish.outputs.tag }}
+        run: |
+          set -euo pipefail
+          target=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$RELEASE_TAG" --jq .sha)
+          [[ "$target" == "$GITHUB_SHA" ]] || { echo "::error::标签已变化，停止镜像"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" > .tmp/release.json
+          python host/scripts/verify_mirror_source.py .tmp/release.json .tmp/assets "$RELEASE_TAG"
+      - name: Mirror verified software packages on Bitiful
+        shell: pwsh
+        env:
+          BITIFUL_ACCESS_KEY: ${{ secrets.BITIFUL_ACCESS_KEY }}
+          BITIFUL_SECRET_KEY: ${{ secrets.BITIFUL_SECRET_KEY }}
+          BITIFUL_BUCKET_NAME: ${{ secrets.BITIFUL_BUCKET_NAME }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          ./host/scripts/Publish-GitHubAssetsToBitiful.ps1 -AssetDirectory .tmp/assets `
+            -Version $env:RELEASE_VERSION -Architectures x64 -IncludeInstallers -OutputDirectory .tmp/bitiful-assets
+      - name: Upload mirror receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-windows-mirror-attempt-${{ github.run_attempt }}
+          path: .tmp/bitiful-assets/bitiful-assets.json
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
+
+  refresh-mirror:
+    needs: [publish, notify-update-api, mirror]
+    if: always() && !cancelled() && needs.publish.result == 'success' && needs.notify-update-api.result == 'success' && needs.mirror.result == 'success'
+    uses: ./.github/workflows/notify-update-api.yml
+    with:
+      release_tag: ${{ needs.publish.outputs.tag }}
+      prefer_mirror: true
     secrets:
       APP_UPDATES_DISPATCH_TOKEN: ${{ secrets.APP_UPDATES_DISPATCH_TOKEN }}
