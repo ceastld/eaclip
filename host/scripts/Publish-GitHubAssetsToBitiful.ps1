@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version,
     [Parameter(Mandatory)][string]$OutputDirectory,
     [ValidateSet('x64', 'arm64')][string[]]$Architectures = @('x64', 'arm64'),
-    [switch]$IncludeInstallers
+    [switch]$IncludeInstallers,
+    [switch]$UseRelay
 )
 
 # Mirror the exact GitHub attachments, including ARM64, under a separate prefix.
@@ -93,7 +94,12 @@ try {
     New-Item -ItemType Directory -Path $OutputDirectory | Out-Null
     $uploaderDirectory = Join-Path $OutputDirectory 'uploader'
     $uploader = Join-Path $uploaderDirectory 'BitifulUpload.dll'
-    if ($needsUpload) {
+    $relay = Join-Path $PSScriptRoot 'bitiful_relay.py'
+    $viaRelay = $UseRelay.IsPresent -and ![string]::IsNullOrWhiteSpace($env:EACLIP_MIRROR_API)
+    if ($viaRelay -and ($Architectures.Count -ne 1 -or $Architectures[0] -cne 'x64')) {
+        throw 'The release relay only handles verified public x64 attachments.'
+    }
+    if ($needsUpload -and !$viaRelay) {
         # Build once before starting either transfer. Workers never share writable build outputs.
         & dotnet build (Join-Path $clipRoot 'tools/BitifulUpload/BitifulUpload.csproj') -c Release `
             --artifacts-path (Join-Path $OutputDirectory 'uploader-build') --output $uploaderDirectory | Out-Host
@@ -119,8 +125,13 @@ try {
                     Write-Host "Uploading $($plan.remoteKey) ($($plan.sizeBytes) bytes)"
                     # A lost PUT response is resolved by readback, never by sending a second PUT.
                     $PSNativeCommandUseErrorActionPreference = $false
-                    & dotnet $using:uploader upload --file "$($plan.localPath):$($plan.remoteKey)" 2>&1 |
-                        ForEach-Object { Write-Host "$_" }
+                    if ($using:viaRelay) {
+                        & python -B $using:relay $plan.localPath $plan.remoteKey $plan.sha256 2>&1 |
+                            ForEach-Object { Write-Host "$($plan.remoteKey) $_" }
+                    } else {
+                        & dotnet $using:uploader upload --file "$($plan.localPath):$($plan.remoteKey)" 2>&1 |
+                            ForEach-Object { Write-Host "$_" }
+                    }
                     $exitCode = $LASTEXITCODE
                     Assert-ClipHostBitifulObjectHash -Client $reader -RemoteKey $plan.remoteKey `
                         -LocalPath $plan.localPath -ExpectedHash $plan.sha256

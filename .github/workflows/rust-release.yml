@@ -703,7 +703,16 @@ jobs:
         with:
           name: rust-windows-installer-x64
           path: .tmp/assets
+      - name: Prepare short-lived mirror signatures
+        id: relay
+        if: env.HAS_RELAY == 'true'
+        continue-on-error: true
+        env:
+          HAS_RELAY: ${{ secrets.EACLIP_MIRROR_API != '' }}
+        shell: pwsh
+        run: python -m pip install --disable-pip-version-check "--only-binary=:all:" botocore==1.40.16
       - uses: actions/setup-dotnet@v4
+        if: steps.relay.outcome != 'success'
         with:
           dotnet-version: 8.0.x
       - name: Verify tag and frozen files against the public Release
@@ -720,13 +729,14 @@ jobs:
       - name: Mirror verified software packages on Bitiful
         shell: pwsh
         env:
+          EACLIP_MIRROR_API: ${{ steps.relay.outcome == 'success' && secrets.EACLIP_MIRROR_API || '' }}
           BITIFUL_ACCESS_KEY: ${{ secrets.BITIFUL_ACCESS_KEY }}
           BITIFUL_SECRET_KEY: ${{ secrets.BITIFUL_SECRET_KEY }}
           BITIFUL_BUCKET_NAME: ${{ secrets.BITIFUL_BUCKET_NAME }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           ./host/scripts/Publish-GitHubAssetsToBitiful.ps1 -AssetDirectory .tmp/assets `
-            -Version $env:RELEASE_VERSION -Architectures x64 -IncludeInstallers -OutputDirectory .tmp/bitiful-assets
+            -Version $env:RELEASE_VERSION -Architectures x64 -IncludeInstallers -UseRelay -OutputDirectory .tmp/bitiful-assets
       - name: Upload mirror receipt
         if: always()
         uses: actions/upload-artifact@v4

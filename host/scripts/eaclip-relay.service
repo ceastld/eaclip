@@ -1,0 +1,33 @@
+[Unit]
+Description=eaclip HTTPS Bitiful upload relay
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=eaclip-relay
+Group=eaclip-relay
+ExecStart=/usr/bin/python3 -I -B /opt/eaclip-relay/worker.py
+LoadCredential=hmac:/etc/eaclip-relay/hmac
+LoadCredential=cert.pem:/etc/eaclip-relay/cert.pem
+LoadCredential=key.pem:/etc/eaclip-relay/key.pem
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=165
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+UMask=0077
+MemoryMax=384M
+TasksMax=32
+LimitNOFILE=512
+
+[Install]
+WantedBy=multi-user.target

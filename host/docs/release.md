@@ -46,7 +46,24 @@ GitHub Release 为每个所选架构提供便携 ZIP、构建信息与便携校�
 
 维护者可从 eaclip 根执行 `pwsh ./release-cliphost-rust.ps1 plan -Scope full -SourceRef rust-v<版本>`，固定源码、版本说明、发布范围和兼容入口版本。包含 Quicker 动作的计划从同级 Quicker 工作区读取动作登记。只核对依赖可使用 `-Scope dependencies`。计划与回执默认位于仓库的 `.tmp/`。
 
-### 更新 Quicker V2 动作
+## x64 软件镜像上传 API
+
+常规 x64 软件发布使用独立的 [HTTPS 中转服务](../scripts/bitiful_relay_worker.py)。GitHub runner 先核对公开 Release 和原始构建产物，再检查 Bitiful 对象。已有文件的大小和 SHA-256 一致时直接复用，发现冲突时停止写入。其他架构和显式依赖分发沿用原有路径。
+
+对每个缺失附件，[发布端](../scripts/bitiful_relay.py) 签发有效期 300 秒、限定对象路径、Content-MD5 和 `If-None-Match: *` 的 PUT，通过 HTTPS 向 `POST /v1/eaclip/mirror` 发送 JSON。请求携带目标键、大小、SHA-256、MD5、预签名参数、时间戳和随机数。服务校验 HMAC、60 秒时间窗口和重复请求，只从本仓库的固定公开下载地址取回对应版本的 x64 附件。核对内容后上传至固定存储桶，runner 再从公开地址回读确认。服务不持有 Bitiful 长期密钥或 GitHub 令牌。
+
+### 部署和轮换
+
+1. 在 Linux 主机准备 Python 3.11 以上版本、aiohttp 和无登录权限的系统用户 `eaclip-relay`。将 `host/scripts/bitiful_relay_worker.py` 安装到 `/opt/eaclip-relay/worker.py`，由 root 管理。服务监听 TCP 9443，最多同时处理 4 个上传，每个附件上限 128 MiB。
+2. 在仅 root 可读的 `/etc/eaclip-relay/` 中放置 `cert.pem`、`key.pem` 和 `hmac`。证书须包含服务器 IPv4 地址的 IP SAN，HMAC 密钥使用独立生成的 32 字节随机数，以十六进制保存。TLS 私钥只留在服务器上。
+3. 将 [systemd 单元](../scripts/eaclip-relay.service) 安装到 `/etc/systemd/system/`，执行 `systemctl daemon-reload` 和 `systemctl enable --now eaclip-relay`。更新程序或凭据后执行 `systemctl restart eaclip-relay`。用对应证书验证 `GET /healthz` 返回 200，未签名的 JSON 上传请求应返回 401。
+4. 在 GitHub Actions 的 `EACLIP_MIRROR_API` Secret 中保存 JSON 对象，字段为 `host`（IPv4 地址）、`cert`（固定信任的 PEM 证书）和 `hmac`（同一十六进制密钥）。轮换证书或 HMAC 时在无发布任务的时段同步更新两端。发布不需要服务器登录权限。
+
+### 故障处理
+
+日志中的 `Relay PUT 200` 分别列出取回和上传耗时。未配置 Secret 或签名依赖准备失败时使用原有直接上传工具。若 API 在建立连接前不可达，可从 runner 直接发送同一笔签名 PUT。证书校验或认证失败时检查两端配置。发送请求后若响应丢失，先回读核对，无法确认时保留回执并停止，不自动重复上传。修复后单独重跑 `mirror`。
+
+## 更新 Quicker V2 动作
 
 在本机启动 Quicker Next 的 `npm start`，通过凭据管理器将账号访问令牌注入当前进程的 `QUICKER_ACCOUNT_TOKEN`。服务默认位于 `http://127.0.0.1:5088`。也可用 `node cli.mjs serve --api-only` 启动独立接口，调用端设置 `$env:QUICKER_NEXT_SERVER = 'http://127.0.0.1:5089'`。无需运行 Quicker.exe。
 
