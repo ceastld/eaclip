@@ -124,6 +124,34 @@ fn native_paste_uses_captured_target_and_allows_its_own_dismissal() {
 }
 
 #[test]
+fn native_paste_preserves_input_failure_for_history_plain_text_and_favorites() {
+    for kind in ["history", "plain", "favorite"] {
+        let f = fixture();
+        let request = f.host.capture_native_paste(None).unwrap();
+        let writes = f.writes.clone();
+        f.host.set_input_runner(move |job| {
+            if writes.load(Ordering::SeqCst) == 0 {
+                job() // allow activation
+            } else {
+                Err("paste shortcut blocked".into())
+            }
+        });
+        let result = match kind {
+            "history" => f.host.paste_native(&json!({"id":f.id}), &request),
+            "plain" => f.host.paste_native_items(&json!({"ids":[f.id]}), &request, true),
+            _ => {
+                f.host.favorite_from_clip(&json!({"id":f.id})).unwrap();
+                let id = f.host.store().lock().list_favors().unwrap()[0].id.clone();
+                f.host.favor_paste_native(&json!({"id":id}), &request)
+            }
+        };
+        assert_eq!(result.unwrap_err(), "paste shortcut blocked", "{kind}");
+        assert_eq!(f.writes.load(Ordering::SeqCst), 1);
+        assert_eq!(f.host.store().lock().get_clip(&f.id).unwrap().usage_count, 0);
+    }
+}
+
+#[test]
 fn native_paste_collapsed_fold_digit_uses_the_existing_paste_pipeline() {
     let fixture = fixture();
     {

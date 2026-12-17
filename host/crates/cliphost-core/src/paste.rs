@@ -4,6 +4,10 @@ use crate::input_target::InputTarget;
 use crate::text_actions::apply as apply_text_action;
 
 #[cfg(windows)]
+#[path = "paste_recovery.rs"]
+mod recovery;
+
+#[cfg(windows)]
 // Shared by every generated event and preserved by partial-send key releases.
 pub(crate) const HOST_KEYBOARD_INPUT_TAG: usize = 0x4348_5253;
 
@@ -65,6 +69,13 @@ pub const QUICK_PASTE_ENTER_DELAY_MS: u64 = 30;
 
 const MODIFIER_RELEASE_TIMEOUT_MS: u64 = 2000;
 
+#[cfg(windows)]
+fn modifiers_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    [0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C]
+        .into_iter().any(|vk| unsafe { GetAsyncKeyState(vk) < 0 })
+}
+
 /// A release of one chord modifier must not turn Ctrl+V into Alt/Shift/Win+Ctrl+V.
 /// Wait on the input worker without releasing keys the user still holds.
 pub(crate) fn wait_for_modifier_release_to(target: InputTarget) -> Result<(), String> {
@@ -84,11 +95,7 @@ pub(crate) fn wait_for_modifier_release_to_with_guard(
         || { guard()?; target.verify_for_paste() },
         || {
             #[cfg(windows)]
-            unsafe {
-                use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-                [0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C]
-                    .into_iter().any(|vk| GetAsyncKeyState(vk) < 0)
-            }
+            { modifiers_down() }
             #[cfg(not(windows))]
             { false }
         },
@@ -165,33 +172,37 @@ pub(crate) fn send_paste_with_guard(opts: &PasteOptions, mut verify: impl FnMut(
     target.verify_for_paste()?;
     let (process, _) = foreground_target();
     let delay = resolve_paste_delay_ms(opts.delay_ms, &process);
-    dispatch_paste_input(delay.max(0) as u64, &opts.extra_shift_insert, || {
+    let (receiver, shift_insert) = prepare_paste_input(delay.max(0) as u64, &opts.extra_shift_insert, || {
         verify()?;
-        target.verify_for_paste()?;
-        verify_clipboard_sequence(opts.expected_clipboard_sequence, crate::clipboard::sequence_number())
-    }, sleep_input_delay, foreground_target, |shift_insert| {
-        if shift_insert {
-            send_shift_insert()
-        } else {
-            send_ctrl_v()
-        }
-    })
+        let receiver = target.resolve_for_paste()?;
+        verify_clipboard_sequence(opts.expected_clipboard_sequence, crate::clipboard::sequence_number())?;
+        Ok(receiver)
+    }, sleep_input_delay, foreground_target)?;
+    #[cfg(windows)]
+    {
+        recovery::send(receiver, shift_insert, opts.expected_clipboard_sequence, verify)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (receiver, shift_insert);
+        Err("paste is Windows-only".into())
+    }
 }
 
-fn dispatch_paste_input(
+fn prepare_paste_input<T>(
     delay_ms: u64,
     extra_shift_insert: &str,
-    verify: impl FnMut() -> Result<(), String>,
+    mut verify: impl FnMut() -> Result<T, String>,
     wait: impl FnOnce(u64),
-    mut foreground: impl FnMut() -> (String, String),
-    send: impl FnOnce(bool) -> Result<(), String>,
-) -> Result<(), String> {
-    dispatch_checked_input(delay_ms, verify, wait, || {
-        // The user can change apps during the configured delay. Choose the
-        // shortcut for the application that will actually receive this paste.
-        let (process, class_name) = foreground();
-        send(should_use_shift_insert(&process, &class_name, extra_shift_insert))
-    })
+    foreground: impl FnOnce() -> (String, String),
+) -> Result<(T, bool), String> {
+    verify()?;
+    if delay_ms > 0 { wait(delay_ms); }
+    // Follow foreground changes during the configured delay, then pin the
+    // actual receiver for the entire shortcut (including any zero-event retry).
+    let receiver = verify()?;
+    let (process, class_name) = foreground();
+    Ok((receiver, should_use_shift_insert(&process, &class_name, extra_shift_insert)))
 }
 
 fn verify_clipboard_sequence(expected: Option<u32>, current: u32) -> Result<(), String> {
@@ -540,10 +551,13 @@ pub fn send_enter() -> Result<(), String> {
 
 #[cfg(windows)]
 fn send_keyboard_inputs(inputs: &[windows::Win32::UI::Input::KeyboardAndMouse::INPUT]) -> Result<(), String> {
+    send_keyboard_inputs_with(inputs, send_input_batch)
+}
+
+#[cfg(windows)]
+fn send_input_batch(batch: &[windows::Win32::UI::Input::KeyboardAndMouse::INPUT]) -> u32 {
     use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT};
-    send_keyboard_inputs_with(inputs, |batch| unsafe {
-        SendInput(batch, std::mem::size_of::<INPUT>() as i32)
-    })
+    unsafe { SendInput(batch, std::mem::size_of::<INPUT>() as i32) }
 }
 
 /// SendInput returns an event count, not a success boolean. A partial chord must
@@ -554,8 +568,17 @@ fn send_keyboard_inputs_with(
     inputs: &[windows::Win32::UI::Input::KeyboardAndMouse::INPUT],
     mut send: impl FnMut(&[windows::Win32::UI::Input::KeyboardAndMouse::INPUT]) -> u32,
 ) -> Result<(), String> {
+    let sent = send(inputs);
+    finish_keyboard_inputs(inputs, sent as usize, send)
+}
+
+#[cfg(windows)]
+fn finish_keyboard_inputs(
+    inputs: &[windows::Win32::UI::Input::KeyboardAndMouse::INPUT],
+    sent: usize,
+    mut send: impl FnMut(&[windows::Win32::UI::Input::KeyboardAndMouse::INPUT]) -> u32,
+) -> Result<(), String> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_KEYBOARD, KEYEVENTF_KEYUP};
-    let sent = send(inputs) as usize;
     if sent == inputs.len() {
         return Ok(());
     }
@@ -707,17 +730,16 @@ mod tests {
         ] {
             let process = Cell::new(before);
             let waited = Cell::new(false);
-            dispatch_paste_input(40, "custom", || Ok(()), |delay| {
+            let (receiver, shift_insert) = prepare_paste_input(40, "custom", || Ok(process.get()), |delay| {
                 assert_eq!(delay, 40);
                 waited.set(true);
                 process.set(after);
             }, || {
                 assert!(waited.get(), "shortcut target was read before the paste delay");
                 (process.get().into(), "ConsoleWindowClass".into())
-            }, |shift_insert| {
-                assert_eq!(shift_insert, expected_shift_insert, "{before} -> {after}");
-                Ok(())
             }).unwrap();
+            assert_eq!(receiver, after);
+            assert_eq!(shift_insert, expected_shift_insert, "{before} -> {after}");
         }
     }
 

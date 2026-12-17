@@ -3137,8 +3137,7 @@ impl HostState {
         let target = request.target;
         self.qp_tuck_host_for_paste();
         self.run_input(move || target.activate_for_paste())?;
-        self.paste_via_clipboard(opts, move || crate::clipboard_payload::prepare_text(&text))
-            .map_err(|_| "Operation failed.".to_string())?;
+        self.paste_via_clipboard(opts, move || crate::clipboard_payload::prepare_text(&text))?;
         for item in &items {
             self.touch_clip_usage(&item.id);
         }
@@ -3230,8 +3229,7 @@ impl HostState {
                 }
                 crate::clipboard_payload::prepare_text_and_files(&text, &files)
             }
-        })
-        .map_err(|_| "Operation failed.".to_string())?;
+        })?;
         for item in items {
             self.touch_clip_usage(&item.id);
         }
@@ -3260,8 +3258,7 @@ impl HostState {
         }
         let mut opts = paste_options_from_config(&self.inner.lock().config);
         opts.expected_target = Some(self.prepare_window_for_paste_from(self.resolve_paste_sender(params))?);
-        self.paste_via_clipboard(opts, move || crate::clipboard_payload::prepare_text(&text))
-        .map_err(|_| "Operation failed.".to_string())?;
+        self.paste_via_clipboard(opts, move || crate::clipboard_payload::prepare_text(&text))?;
         for item in &items {
             self.touch_clip_usage(&item.id);
         }
