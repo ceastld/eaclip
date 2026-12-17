@@ -98,3 +98,5 @@ jobs:
         run: |
           python -m unittest discover -s host/scripts -p 'test_*.py' -v
           if ($LASTEXITCODE -ne 0) { throw 'Release tests failed.' }
+          ./host/scripts/Test-CliRelease.ps1
+          ./host/scripts/Test-NextPackage.ps1

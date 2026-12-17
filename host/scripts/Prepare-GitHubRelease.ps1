@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][string]$PackageDirectory,
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [Parameter(Mandatory)][ValidateSet('x64', 'arm64')][string]$ExpectedArchitecture
+    [Parameter(Mandatory)][ValidateSet('x64', 'arm64')][string]$ExpectedArchitecture,
+    [string]$CliDirectory
 )
 
 # Prepare public release assets from a validated standalone package. No account,
@@ -80,4 +81,9 @@ Copy-Item -LiteralPath $infoPath -Destination $manifest
 @($archive, $manifest) | ForEach-Object {
     '{0}  {1}' -f (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant(), [IO.Path]::GetFileName($_)
 } | Set-Content -LiteralPath (Join-Path $OutputDirectory "$stem.SHA256SUMS.txt") -Encoding utf8NoBOM
-[ordered]@{ version=$version; architecture=$ExpectedArchitecture; target=$expectedTarget; archive=$archive; manifest=$manifest } | ConvertTo-Json
+$result = [ordered]@{ version=$version; architecture=$ExpectedArchitecture; target=$expectedTarget; archive=$archive; manifest=$manifest }
+if ($CliDirectory) {
+    . (Join-Path $PSScriptRoot 'CliRelease.ps1')
+    $result.cliArchive = New-ClipHostCliRelease -Directory $CliDirectory -HostInfo $info -AssetDirectory $OutputDirectory
+}
+$result | ConvertTo-Json

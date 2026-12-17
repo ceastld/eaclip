@@ -1,5 +1,5 @@
-//! Quicker callbacks share the inbound verb pipe. Never hold a host lock while
-//! waiting for a callback: the plugin may call back into ClipHost before replying.
+//! The desktop command pipe accepts Clip requests only. An inbound client does
+//! not become a provider of actions, expressions or other Quicker callbacks.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -62,17 +62,7 @@ impl Session {
     }
 
     pub(crate) fn call(&self, method: &str, payload: Value, timeout: Duration) -> Reply {
-        self.call_inner(method, payload, timeout, None, None)
-    }
-
-    /// Read-only searches stop waiting as soon as the query is retired. Remove
-    /// the pending ID before notifying the peer, so a queued write or late
-    /// response cannot revive it. Ordinary/action callbacks keep their deadline.
-    pub(crate) fn call_cancellable(
-        &self, method: &str, payload: Value, timeout: Duration,
-        is_cancelled: &dyn Fn() -> bool,
-    ) -> Reply {
-        self.call_inner(method, payload, timeout, None, Some(is_cancelled))
+        self.call_inner(method, payload, timeout, None)
     }
 
     /// Accepted native actions can retire while waiting for this queue or for
@@ -81,16 +71,13 @@ impl Session {
         &self, method: &str, payload: Value, timeout: Duration,
         verify: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
     ) -> Reply {
-        self.call_inner(method, payload, timeout, Some(verify), None)
+        self.call_inner(method, payload, timeout, Some(verify))
     }
 
     fn call_inner(
         &self, method: &str, payload: Value, timeout: Duration,
         verify: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
-        is_cancelled: Option<&dyn Fn() -> bool>,
     ) -> Reply {
-        let cancelled = || is_cancelled.is_some_and(|check| check());
-        if cancelled() { return Err("Quicker RPC 搜索已取消。".into()); }
         let deadline = Instant::now() + timeout;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -103,7 +90,6 @@ impl Session {
                 return Err("Quicker RPC 请求队列已满。".into());
             }
             if let Some(verify) = &verify { verify()?; }
-            if cancelled() { return Err("Quicker RPC 搜索已取消。".into()); }
             state.pending.insert(id, sender);
             if self
                 .outbound
@@ -118,30 +104,16 @@ impl Session {
                 return Err("Quicker RPC 发送队列不可用。".into());
             }
         }
-        loop {
-            if cancelled() {
-                self.state.lock().pending.remove(&id);
-                self.send(PipeRpcMessage::cancel(id));
-                return Err("Quicker RPC 搜索已取消。".into());
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let wait = if is_cancelled.is_some() {
-                remaining.min(Duration::from_millis(10))
-            } else { remaining };
-            match receiver.recv_timeout(wait) {
-                Ok(reply) => return if cancelled() {
-                    Err("Quicker RPC 搜索已取消。".into())
-                } else { reply },
-                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
-                Err(_) => {
+        match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(reply) => reply,
+            Err(_) => {
                 self.state.lock().pending.remove(&id);
                 // Best effort cancellation; never resend an action after timeout.
                 self.send(PipeRpcMessage::cancel(id));
-                return Err(format!(
+                Err(format!(
                     "Quicker RPC 调用超时：{method}（{} 秒）。",
                     timeout.as_secs_f32()
-                ));
-                }
+                ))
             }
         }
     }
@@ -393,6 +365,39 @@ async fn read_loop(
     Ok(())
 }
 
+pub(crate) async fn serve_inbound(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    registry: Arc<Registry>,
+    pipe: &str,
+    stop: Arc<StopSignal>,
+    dispatch: Dispatch,
+) -> Result<(), String> {
+    let (session, receiver) = Session::new(pipe);
+    serve_session(stream, registry, session, receiver, stop, dispatch).await
+}
+
+async fn serve_session(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    registry: Arc<Registry>,
+    session: Arc<Session>,
+    receiver: async_mpsc::Receiver<Outbound>,
+    stop: Arc<StopSignal>,
+    dispatch: Dispatch,
+) -> Result<(), String> {
+    registry.sessions.lock().push(session.clone());
+    let _registration = Registration { registry, session: session.clone() };
+    let (reader, writer) = tokio::io::split(stream);
+    tokio::select! {
+        result = read_loop(reader, session.clone(), dispatch) => result,
+        result = write_loop(writer, receiver, session.clone()) => result,
+        _ = stop.wait() => Ok(()),
+        _ = session.disconnected.wait() => Ok(()),
+    }
+}
+
+// Existing compatibility tests inject a callback peer over an in-memory
+// duplex stream. This handshake is absent from desktop builds and listeners.
+#[cfg(test)]
 pub(crate) async fn serve(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     registry: Arc<Registry>,
@@ -401,13 +406,6 @@ pub(crate) async fn serve(
     dispatch: Dispatch,
 ) -> Result<(), String> {
     let (session, receiver) = Session::new(pipe);
-    registry.sessions.lock().push(session.clone());
-    let _registration = Registration {
-        registry,
-        session: session.clone(),
-    };
-    let (reader, writer) = tokio::io::split(stream);
-    // This task is selected (not detached), so closing the stream also stops binding.
     let bind_session = session.clone();
     let bind = async move {
         for _ in 0..40 {
@@ -428,11 +426,8 @@ pub(crate) async fn serve(
         std::future::pending::<()>().await;
     };
     tokio::select! {
-        result = read_loop(reader, session.clone(), dispatch) => result,
-        result = write_loop(writer, receiver, session.clone()) => result,
+        result = serve_session(stream, registry, session, receiver, stop, dispatch) => result,
         _ = bind => Ok(()),
-        _ = stop.wait() => Ok(()),
-        _ = session.disconnected.wait() => Ok(()),
     }
 }
 
@@ -581,42 +576,6 @@ mod tests {
         session.complete(reply(req1.id, json!("one")));
         assert_eq!(first.await.unwrap().unwrap(), "one");
         assert_eq!(second.await.unwrap().unwrap(), "two");
-        assert!(session.state.lock().pending.is_empty());
-    }
-
-    #[tokio::test]
-    async fn retired_search_stops_waiting_sends_cancel_and_does_not_consume_late_reply() {
-        let (session, mut outbound) = Session::new("test");
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let client = session.clone();
-        let check = cancelled.clone();
-        let call = tokio::task::spawn_blocking(move || client.call_cancellable(
-            "quicker.searchActions", Value::Null, Duration::from_secs(30),
-            &|| check.load(Ordering::Acquire),
-        ));
-        let request = outbound.recv().await.unwrap().message;
-        cancelled.store(true, Ordering::Release);
-        let result = tokio::time::timeout(Duration::from_secs(1), call).await.unwrap().unwrap();
-        assert!(result.unwrap_err().contains("取消"));
-        let cancel = outbound.recv().await.unwrap().message;
-        assert_eq!((cancel.type_name.as_str(), cancel.id), ("cancel", request.id));
-        assert!(session.state.lock().pending.is_empty());
-        session.complete(reply(request.id, json!("late")));
-        assert!(session.state.lock().pending.is_empty());
-        let client = session.clone();
-        let next = tokio::task::spawn_blocking(move || client.call("ping", Value::Null, INTERACTIVE_TIMEOUT));
-        let request = outbound.recv().await.unwrap().message;
-        session.complete(reply(request.id, json!("ready")));
-        assert_eq!(next.await.unwrap().unwrap(), "ready");
-        assert!(outbound.try_recv().is_err(), "cancellation never retries a request");
-    }
-
-    #[test]
-    fn retired_search_does_not_enqueue_any_rpc() {
-        let (session, mut outbound) = Session::new("test");
-        assert!(session.call_cancellable("quicker.searchActions", Value::Null,
-            INTERACTIVE_TIMEOUT, &|| true).unwrap_err().contains("取消"));
-        assert!(outbound.try_recv().is_err());
         assert!(session.state.lock().pending.is_empty());
     }
 

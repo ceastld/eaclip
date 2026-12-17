@@ -1,4 +1,5 @@
 use crate::{
+    favorite_image,
     options::{Action, Options},
     Failure,
 };
@@ -37,7 +38,7 @@ fn transport(error: io::Error) -> Failure {
     Failure::new("transport_error", error, 6)
 }
 
-fn plain_file(path: &Path) -> bool {
+pub(super) fn plain_file(path: &Path) -> bool {
     // Inspect ancestors before the file itself; never hydrate cloud placeholders.
     if path.components().any(|part| {
         let name = part.as_os_str().to_string_lossy().to_lowercase();
@@ -73,29 +74,7 @@ struct HostTarget {
 }
 
 fn append_argument(line: &mut Vec<u16>, value: &std::ffi::OsStr) {
-    if !line.is_empty() {
-        line.push(b' ' as u16);
-    }
-    line.push(b'"' as u16);
-    let mut slashes = 0;
-    for unit in value.encode_wide() {
-        if unit == b'\\' as u16 {
-            slashes += 1;
-            continue;
-        }
-        line.extend(std::iter::repeat_n(
-            b'\\' as u16,
-            if unit == b'"' as u16 {
-                2 * slashes + 1
-            } else {
-                slashes
-            },
-        ));
-        slashes = 0;
-        line.push(unit);
-    }
-    line.extend(std::iter::repeat_n(b'\\' as u16, 2 * slashes));
-    line.push(b'"' as u16);
+    crate::command_line::append_quoted(line, value.encode_wide());
 }
 
 fn launch(host: &HostTarget, script_test: bool) -> Result<(), Failure> {
@@ -304,6 +283,10 @@ async fn call(
         &json!({"Version":1,"Type":"request","Id":id,"Method":method,"Payload":payload}),
     )
     .await?;
+    read_reply(stream, id).await
+}
+
+async fn read_reply(stream: &mut NamedPipeClient, id: i64) -> Result<Value, Failure> {
     loop {
         let reply = read_frame(stream).await?;
         if field(&reply, "Version", "version") != 1 {
@@ -325,11 +308,31 @@ async fn call(
         match field(&reply, "Type", "type").as_str() {
             Some("response") => return Ok(field(&reply, "Payload", "payload").clone()),
             Some("error") => {
+                if field(&reply, "ErrorCode", "errorCode")
+                    == crate::invocation::FAVORITE_TEXT_REJECTED
+                {
+                    return Err(Failure::new(
+                        crate::invocation::FAVORITE_TEXT_REJECTED,
+                        "Text favorite rejected.",
+                        5,
+                    ));
+                }
+                if field(&reply, "ErrorCode", "errorCode")
+                    == crate::invocation::FAVORITE_IMAGE_REJECTED
+                {
+                    return Err(Failure::new(
+                        crate::invocation::FAVORITE_IMAGE_REJECTED,
+                        field(&reply, "ErrorMessage", "errorMessage")
+                            .as_str()
+                            .unwrap_or("Image rejected."),
+                        5,
+                    ));
+                }
                 return Err(Failure::new(
                     "remote_error",
                     field(&reply, "ErrorMessage", "errorMessage"),
                     5,
-                ))
+                ));
             }
             _ => return Err(local("Invalid RPC response type.")),
         }
@@ -369,9 +372,81 @@ async fn connect(
     }
 }
 
+fn require_image_host(info: &Value, test: bool, status: bool) -> Result<(), Failure> {
+    if info["favorite_image_version"] != 1
+        || info["test_profile"] != test
+        || (test && info["capture_enabled"] != false)
+    {
+        return Err(local(
+            "ClipHost does not support favorite PNG import in the selected profile.",
+        ));
+    }
+    if status
+        && (info["favorite_image_status_version"] != 1 || !info["capture_enabled"].is_boolean())
+    {
+        return Err(local("ClipHost does not support favorite image status."));
+    }
+    Ok(())
+}
+
+fn add_image_capabilities(result: &mut Value, action: &Action, info: &Value) {
+    if info["favorite_image_version"] == 1
+        && matches!(
+            action,
+            Action::Status | Action::FavoriteImage(_) | Action::FavoriteImageStatus(_)
+        )
+    {
+        result["favoriteImageVersion"] = json!(1);
+        if matches!(action, Action::Status) {
+            result["expectedHostPidSupported"] = json!(true);
+        }
+        if info["favorite_image_status_version"] == 1 && !matches!(action, Action::FavoriteImage(_))
+        {
+            result["favoriteImageStatusVersion"] = json!(1);
+        }
+    }
+}
+
+fn timeout() -> Failure {
+    Failure::new(
+        "timeout",
+        "The host deadline expired; a submitted command is not retried.",
+        4,
+    )
+}
+
 pub fn run(options: Options) -> Result<Value, Failure> {
+    let image_import = matches!(&options.action, Action::FavoriteImage(_));
+    let image_status = matches!(&options.action, Action::FavoriteImageStatus(_));
+    let image_command = image_import || image_status;
+    let text_status = matches!(&options.action, Action::FavoriteTextStatus(_));
+    let text_command = text_status || matches!(&options.action, Action::FavoriteText(_));
+    let favorite_command = image_command || text_command;
+    if favorite_command {
+        if !options.no_start || options.target.is_some() {
+            return Err(local(
+                "Favorite commands require a running host without target context.",
+            ));
+        }
+        favorite_image::check_volume(
+            options
+                .host
+                .as_deref()
+                .ok_or_else(|| local("Missing explicit host."))?,
+        )?;
+        favorite_image::check_volume(
+            options
+                .expected_root
+                .as_deref()
+                .ok_or_else(|| local("Missing explicit data root."))?,
+        )?;
+    }
     // Capture the external foreground before creating or showing a host window.
-    let foreground = unsafe { GetForegroundWindow() } as isize as i64;
+    let foreground = if favorite_command || matches!(options.action, Action::Status) {
+        0
+    } else {
+        (unsafe { GetForegroundWindow() }) as isize as i64
+    };
     let expected_root = options
         .expected_root
         .as_deref()
@@ -408,6 +483,15 @@ pub fn run(options: Options) -> Result<Value, Failure> {
             let began = Instant::now();
             let (mut stream, started) = connect(&options, &allowed, &pipe).await?;
             let (pid, image) = peer(&stream, &allowed)?;
+            let expected_pid = match &options.action {
+                Action::FavoriteText(text) | Action::FavoriteTextStatus(text) => {
+                    Some(text.expected_host_pid)
+                }
+                Action::FavoriteImage(import) => import.expected_host_pid,
+                Action::FavoriteImageStatus(query) => query.expected_host_pid,
+                _ => None,
+            };
+            favorite_image::verify_host_pid(expected_pid, pid)?;
             let version = call(&mut stream, 1, "cliphost.getFileVersion", Value::Null).await?;
             if !version.is_string() {
                 return Err(local("The host returned an invalid version."));
@@ -422,8 +506,24 @@ pub fn run(options: Options) -> Result<Value, Failure> {
                 let actual = info["data_root"]
                     .as_str()
                     .ok_or_else(|| local("Invalid explicit invocation information."))?;
+                if image_command {
+                    require_image_host(&info, options.script_test, image_status)?;
+                }
+                if text_command
+                    && (info["favorite_text_version"] != 1
+                        || info["favorite_text_status_version"] != 1
+                        || info["test_profile"] != options.script_test
+                        || !info["capture_enabled"].is_boolean())
+                {
+                    return Err(local(
+                        "ClipHost does not support text favorites in this profile.",
+                    ));
+                }
+                if favorite_command {
+                    favorite_image::check_volume(Path::new(actual))?;
+                }
                 if info["schema_version"] != 1
-                    || info["target_context_version"] != 1
+                    || (!favorite_command && info["target_context_version"] != 1)
                     || !crate::invocation::same_root(root, Path::new(actual)).map_err(local)?
                 {
                     return Err(local(
@@ -440,10 +540,91 @@ pub fn run(options: Options) -> Result<Value, Failure> {
                 response["result"]["testProfile"] = info["test_profile"].clone();
                 response["result"]["captureEnabled"] = info["capture_enabled"].clone();
                 response["result"]["dataRoot"] = json!(actual);
-                response["result"]["targetContextVersion"] = json!(1);
+                add_image_capabilities(&mut response["result"], &options.action, &info);
+                if (text_command || matches!(options.action, Action::Status))
+                    && info["favorite_text_version"] == 1
+                    && info["favorite_text_status_version"] == 1
+                {
+                    response["result"]["favoriteTextVersion"] = json!(1);
+                    response["result"]["favoriteTextStatusVersion"] = json!(1);
+                    response["result"]["expectedHostPidSupported"] = json!(true);
+                }
+                if !favorite_command {
+                    response["result"]["targetContextVersion"] = json!(1);
+                }
             }
             let (method, payload) = match &options.action {
                 Action::Status | Action::Start => return Ok(response),
+                Action::FavoriteText(text) | Action::FavoriteTextStatus(text) => {
+                    let root = expected_root
+                        .as_deref()
+                        .ok_or_else(|| local("Missing explicit data root."))?;
+                    let payload = text.payload(
+                        root,
+                        options.script_test,
+                        text_status,
+                        options.timeout.saturating_sub(began.elapsed()),
+                    )?;
+                    if began.elapsed() >= options.timeout {
+                        return Err(timeout());
+                    }
+                    let method = if text_status {
+                        crate::invocation::FAVORITE_TEXT_STATUS_METHOD
+                    } else {
+                        crate::invocation::FAVORITE_TEXT_METHOD
+                    };
+                    submitted = !text_status;
+                    let reply = call(&mut stream, 3, method, payload).await?;
+                    let receipt = text.receipt(&reply, text_status)?;
+                    response["result"]
+                        .as_object_mut()
+                        .unwrap()
+                        .extend(receipt.as_object().unwrap().clone());
+                    response["state"] = json!(if text_status { "checked" } else { "confirmed" });
+                    response["submitted"] = json!(submitted);
+                    response["message"] = json!(format!(
+                        "Text favorite: {}.",
+                        receipt["status"].as_str().unwrap()
+                    ));
+                    return Ok(response);
+                }
+                Action::FavoriteImageStatus(query) => {
+                    let root = expected_root
+                        .as_deref()
+                        .ok_or_else(|| local("Missing explicit data root."))?;
+                    let payload = query.payload(root, options.script_test)?;
+                    let reply = call(
+                        &mut stream,
+                        3,
+                        crate::invocation::FAVORITE_IMAGE_STATUS_METHOD,
+                        payload,
+                    )
+                    .await?;
+                    let (receipt, message) = query.receipt(reply)?;
+                    response["result"].as_object_mut().unwrap().extend(receipt);
+                    response["state"] = json!("checked");
+                    response["submitted"] = json!(false);
+                    response["message"] = json!(message);
+                    return Ok(response);
+                }
+                Action::FavoriteImage(image) => {
+                    let root = expected_root
+                        .as_deref()
+                        .ok_or_else(|| local("Missing explicit data root."))?;
+                    let (frame, info) = image.prepare(root, options.script_test, 3)?;
+                    // Local file IO and encoding are synchronous. Never submit after their deadline.
+                    if began.elapsed() >= options.timeout {
+                        return Err(timeout());
+                    }
+                    submitted = true;
+                    stream.write_all(&frame).await.map_err(transport)?;
+                    drop(frame);
+                    let receipt = image.receipt(&info, read_reply(&mut stream, 3).await?)?;
+                    response["result"].as_object_mut().unwrap().extend(receipt);
+                    response["state"] = json!("confirmed");
+                    response["message"] = json!("ClipHost verified the favorite PNG.");
+                    return Ok(response);
+                }
                 Action::Quit => ("cliphost.requestGracefulShutdown", Value::Null),
                 Action::Verb(line) if options.target.is_some() => (
                     crate::invocation::RUN_METHOD,
@@ -519,16 +700,24 @@ pub fn run(options: Options) -> Result<Value, Failure> {
         .await
     });
     result
-        .unwrap_or_else(|_| {
-            Err(Failure::new(
-                "timeout",
-                "The host deadline expired; a submitted command is not retried.",
-                4,
-            ))
-        })
+        .unwrap_or_else(|_| Err(timeout()))
         .map_err(|mut error| {
-            error.submitted =
-                submitted && (options.target.is_some() || error.code != "remote_error");
+            if text_command && error.code == "remote_error" {
+                error.message = "ClipHost could not verify the text favorite.".into();
+            }
+            if image_status
+                && matches!(
+                    error.code,
+                    "remote_error" | crate::invocation::FAVORITE_IMAGE_REJECTED
+                )
+            {
+                error.message = "ClipHost could not check the favorite image status.".into();
+            }
+            error.submitted = submitted
+                && (image_import
+                    || text_command
+                    || options.target.is_some()
+                    || error.code != "remote_error");
             error
         })
 }
@@ -537,6 +726,80 @@ pub fn run(options: Options) -> Result<Value, Failure> {
 mod tests {
     use super::*;
     use tokio::net::windows::named_pipe::ServerOptions;
+
+    #[test]
+    fn favorite_image_status_advertises_pid_check_only_with_host_support() {
+        let info = json!({"favorite_image_version":1});
+        let mut result = json!({});
+        add_image_capabilities(&mut result, &Action::Status, &info);
+        assert_eq!(
+            result,
+            json!({"favoriteImageVersion":1, "expectedHostPidSupported":true})
+        );
+        for unsupported in [json!({}), json!({"favorite_image_version":2})] {
+            let mut result = json!({});
+            add_image_capabilities(&mut result, &Action::Status, &unsupported);
+            assert_eq!(result, json!({}));
+        }
+        let mut result = json!({});
+        add_image_capabilities(&mut result, &Action::Start, &info);
+        assert_eq!(result, json!({}));
+    }
+
+    #[test]
+    fn favorite_image_status_needs_both_capabilities_and_a_matching_profile() {
+        let query = Action::FavoriteImageStatus(Box::new(favorite_image::FavoriteImageStatus {
+            request_id: "a".repeat(32),
+            expected_host_pid: None,
+            sha256: None,
+            parent_id: None,
+            title: None,
+        }));
+        let info = json!({"test_profile":true, "capture_enabled":false,
+            "favorite_image_version":1, "favorite_image_status_version":1});
+        assert!(require_image_host(&info, true, true).is_ok());
+        assert!(require_image_host(&info, false, true).is_err());
+        let mut normal = info.clone();
+        normal["test_profile"] = json!(false);
+        normal["capture_enabled"] = json!(true);
+        assert!(require_image_host(&normal, false, true).is_ok());
+        normal["capture_enabled"] = json!({"private":"ignored"});
+        assert!(require_image_host(&normal, false, true).is_err());
+        for action in [&Action::Status, &query] {
+            let mut result = json!({});
+            add_image_capabilities(&mut result, action, &info);
+            assert_eq!(result["favoriteImageVersion"], 1);
+            assert_eq!(result["favoriteImageStatusVersion"], 1);
+            for field in ["favorite_image_version", "favorite_image_status_version"] {
+                for version in [json!(null), json!(2), json!("1")] {
+                    let mut unsupported = info.clone();
+                    unsupported[field] = version;
+                    assert!(require_image_host(&unsupported, true, true).is_err());
+                    let mut result = json!({});
+                    add_image_capabilities(&mut result, action, &unsupported);
+                    assert!(result.get("favoriteImageStatusVersion").is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn favorite_image_checks_profile_and_capability_before_reading_the_file() {
+        let mut info =
+            json!({"test_profile":false,"favorite_image_version":1,"capture_enabled":true});
+        assert!(require_image_host(&info, false, false).is_ok());
+        assert!(require_image_host(&info, true, false).is_err());
+        info["test_profile"] = json!(true);
+        assert!(require_image_host(&info, false, false).is_err());
+        assert!(require_image_host(&info, true, false).is_err());
+        info["capture_enabled"] = json!(false);
+        assert!(require_image_host(&info, true, false).is_ok());
+        for field in ["capture_enabled", "favorite_image_version", "test_profile"] {
+            let mut invalid = info.clone();
+            invalid.as_object_mut().unwrap().remove(field);
+            assert!(require_image_host(&invalid, true, false).is_err());
+        }
+    }
 
     #[test]
     fn real_pipe_handles_callbacks_partial_frames_and_bounded_stalls() {

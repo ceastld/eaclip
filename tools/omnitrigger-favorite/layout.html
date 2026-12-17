@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'; connect-src 'none'; img-src data:">
+<title>Clip 图片收藏 · OmniTrigger 动作配置</title>
+<style>
+:root{color-scheme:light dark;--page:#f3f5f9;--paper:#fff;--text:#182140;--note:#56637c;--line:#dce2ed;--field:#fff;--accent:#334dd4;--ink:#fff;--active:#182753;--pale:#e2e9ff;--bad:#b53725;--ok:#007454;--track:#bcd5ff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--page);color:var(--text);font:15px/1.7 system-ui,"Microsoft YaHei",sans-serif}
+header,main,footer{width:min(960px,92vw);margin:auto}
+header{display:flex;align-items:center;gap:12px;padding:30px 0 20px;border-bottom:1px solid var(--line);font-size:16px;font-weight:650}
+header span{margin-left:auto;font-size:13px;color:var(--ok);display:flex;align-items:center;gap:6px}
+svg{width:20px;height:20px;stroke-width:1.8;stroke:currentColor;fill:none;stroke-linecap:round;stroke-linejoin:round;vertical-align:middle;flex:none}
+.brand{width:34px;height:34px;background:#334dd4;color:white;border-radius:10px;padding:6px}
+h1,h2,p{margin:0}h1{font-size:clamp(28px,4vw,36px);line-height:1.3;letter-spacing:-.02em}
+h2{font-size:19px;line-height:1.5}
+.intro{padding:34px 0 24px}.intro p{margin-top:9px;font-size:15px;color:var(--note)}
+.grid{display:grid;grid-template-columns:1.45fr 1fr;gap:22px;align-items:start}
+form,aside{background:var(--paper);border:1px solid var(--line);border-radius:18px;padding:26px 28px;box-shadow:0 4px 12px #24396104;min-width:0}
+.head{display:flex;align-items:center;gap:10px;margin-bottom:18px}
+#count{margin-left:auto;font:600 13px ui-monospace,monospace;background:var(--pale);color:var(--accent);padding:4px 10px;border-radius:99px}
+input,button{font:inherit}input{background:var(--field);border:1px solid var(--line);width:100%;border-radius:9px;padding:11px 13px;display:block;line-height:1.5;font:14px/1.6 Consolas,monospace;color:inherit;margin:6px 0 3px}
+input::placeholder{color:var(--note);opacity:.83}
+label{display:block;font-weight:600;margin-top:18px;font-size:14px}
+.option{display:flex;align-items:center;gap:9px;cursor:pointer}
+.option input{width:17px;height:17px;flex:none;margin:0;padding:0;cursor:pointer;accent-color:var(--accent)}
+#selection-hint{margin:4px 0 0 26px}
+input[aria-invalid="true"]{border-color:var(--bad)}.bad{color:var(--bad)}
+:focus-visible{outline:3px solid var(--track);outline-offset:2px}
+small{display:block;font-size:13px;line-height:1.6;color:var(--note)}
+.buttons{display:flex;gap:12px;margin-top:24px}
+button{border-radius:10px;padding:10px 20px;cursor:pointer;background:var(--paper);border:1px solid var(--line);color:var(--text);font-weight:600;display:flex;align-items:center;justify-content:center;gap:8px}
+button:hover{filter:brightness(.95)}
+.primary{flex:1;background:var(--accent);color:var(--ink);border-color:transparent}
+#status:not(:empty){margin-top:14px;color:var(--accent)}
+aside{padding:0;overflow:hidden}
+.summary{background:var(--active);color:white;padding:24px 26px}
+.summary h2{font-weight:600;display:flex;align-items:center;gap:10px}
+.summary p{font-size:14px;color:#d4dfff;margin-top:9px}
+ol{list-style:none;counter-reset:steps;padding:0;margin:22px 24px}
+li{position:relative;padding-left:36px;margin-top:17px;counter-increment:steps;font-size:14px;color:var(--note);overflow-wrap:anywhere}
+li:before{position:absolute;left:0;top:0;content:counter(steps);width:25px;line-height:25px;background:var(--pale);color:var(--accent);border-radius:50%;text-align:center;font-size:13px;font-weight:650}
+li b{display:block;color:var(--text);font-size:15px;margin-bottom:3px}
+code{font: .94em Consolas,monospace}
+footer{font-size:13px;color:var(--note);padding:24px 0 36px;display:flex;align-items:flex-start;gap:8px}
+footer svg{width:16px;height:16px;margin-top:3px}
+@media(max-width:770px){.grid{grid-template-columns:1fr}.intro{padding:24px 0 18px}form,.summary{padding:22px}header{padding:20px 0 14px;font-size:14px}header span{font-size:12px}ol{margin:20px}.buttons{gap:8px}button{padding:10px 14px}}
+@media(prefers-color-scheme:dark){:root{--page:#10141e;--paper:#191f2d;--text:#edf1fd;--note:#b7c2db;--line:#354058;--field:#141a26;--accent:#9eb3ff;--pale:#243153;--active:#233568;--ink:#142045;--bad:#ff9886;--ok:#72d9bf;--track:#688cf0}}
+</style>
+</head>
+<body>
+<header>
+<svg viewBox="0 0 24 24" class="brand" aria-hidden="true"><rect x="7" y="7" width="14" height="14" rx="3"/><path d="M3 16V6a3 3 0 0 1 3-3h10M11 14l2 2 4-5"/></svg>
+Clip 图片收藏 <span><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 1 1 8 0v3M12 15v2"/></svg>本地离线生成</span>
+</header>
+<main>
+<div class="intro"><h1>配置图片收藏动作</h1><p>填写三条 Windows 路径，生成 OmniTrigger 动作包。默认只开启检查，勾选后可收藏资源管理器中的 PNG。</p></div>
+<div class="grid">
+<form id="paths" autocomplete="off" novalidate>
+<div class="head"><h2>Clip 本机路径</h2><span id="count" aria-label="格式正确的路径数">0 / 3</span></div>
+<label for="cli">命令行工具</label>
+<input id="cli" aria-describedby="cli-hint" placeholder="D:\Clip\cli\eaclip-cli.exe" data-info="填写支持图片收藏和 --expected-host-pid 的 eaclip-cli.exe 完整路径。" spellcheck="false" required>
+<small id="cli-hint"></small>
+<label for="host">宿主程序</label>
+<input id="host" aria-describedby="host-hint" placeholder="D:\Clip\cliphost-app.exe" data-info="支持 cliphost-app.exe 和 cliphost-gpui.exe。" spellcheck="false" required>
+<small id="host-hint"></small>
+<label for="dataRoot">数据目录</label>
+<input id="dataRoot" aria-describedby="dataRoot-hint" placeholder="D:\数据\Clip" data-info="在 Clip 设置的「数据管理」中复制「当前生效」路径。" spellcheck="false" required>
+<small id="dataRoot-hint"></small>
+<label class="option" for="selectionEnabled"><input id="selectionEnabled" type="checkbox" aria-describedby="selection-hint">启用资源管理器选图收藏</label>
+<small id="selection-hint">仅限一张本地 PNG。确认后保存副本，无需 RaiShot，截图仍关闭。</small>
+<div class="buttons"><button class="primary" type="submit"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4M12 3v12m-5-5 5 5 5-5"/></svg>下载动作包</button><button id="clear" type="button">清空</button></div>
+<small role="status" id="status"></small>
+</form>
+<aside>
+<div class="summary" aria-live="polite"><h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3 6v6c0 4 4 8 9 10 5-2 9-6 9-10V6ZM8 12l3 3 5-6"/></svg><span id="mode">只开启检查</span></h2><p id="summary">截图、写入收藏和自动释放原图均已关闭。检查会读取程序状态和文件回传能力。</p></div>
+<ol id="capture-steps">
+<li><b>解压四个文件</b>在配置文件旁的 <code>actions</code> 目录下新建独立子目录。升级时暂停旧绑定，只保留一份动作包。</li>
+<li><b>运行「检查截图收藏」</b>启动 Clip，启用 RaiShot 插件。在动作库重新加载，选择检查动作，用 <code>{}</code> 运行当前草稿。</li>
+<li><b>查看两个组件的结果</b>旧宿主可能显示「未验证」。若两端均为 <code>ready</code>，再考虑将 <code>main.mjs</code> 中的 <code>enabled</code> 改为 <code>true</code>。</li>
+</ol>
+<ol id="selection-steps" hidden>
+<li><b>解压四个文件</b>解压到配置文件旁 <code>actions</code> 目录的独立子目录。升级时暂停旧绑定，只保留一份动作包。</li>
+<li><b>绑定选图动作</b>启动 Clip，在 OmniTrigger 动作库重新加载，给「收藏选中的 PNG 到 Clip」绑定快捷键。</li>
+<li><b>选一张本地 PNG</b>在资源管理器中选中图片并按快捷键。确认后 Clip 会收藏副本，原文件保持不变。</li>
+</ol>
+</aside>
+</div>
+</main>
+<footer><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7h.01"/></svg>页面只检查路径格式，不访问本机文件。生成的 ZIP 含有本机路径，请勿公开分享。选图收藏需要支持 inspect-image 的 Clip 命令行工具。</footer>
+<script>/*PACK*/</script>
+</body>
+</html>

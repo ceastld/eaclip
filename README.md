@@ -4,6 +4,7 @@ eaclip 是 Windows 剪贴板管理器。这是 Rust / GPUI 版的主开发仓库
 
 - [源码与构建](SOURCE.md)
 - [下载最新版本](https://github.com/ceastld/eaclip/releases/latest)
+- [在 Quicker 中安装「剪贴板」](https://getquicker.net/Sharedaction?code=9ec53d43-5539-4571-6886-08d8c752bfcb)
 - [更新记录](docs/CHANGELOG.md)
 - [问题反馈与功能建议](https://github.com/QuickerHub/cea-action-issues/issues)
 - [使用说明与常见问题](docs/README.md)

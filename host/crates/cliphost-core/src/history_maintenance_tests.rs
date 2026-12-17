@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, fs};
 
 fn fixture() -> (tempfile::TempDir, HostState, rusqlite::Connection) {
     crate::clipboard::force_headless(true);
@@ -53,6 +53,33 @@ fn schedule_cleanup(host: &HostState) {
     let mut inner = host.inner.lock();
     inner.cleanup_pending = true;
     inner.last_cleanup_at = Instant::now() - CLEANUP_SAMPLE;
+}
+
+#[test]
+fn history_maintenance_reopening_a_native_store_keeps_history_over_the_saved_limit() {
+    crate::clipboard::force_headless(true);
+    let dir = tempfile::tempdir().unwrap();
+    let paths = AppPaths::from_data_root(dir.path().join("early-rust"));
+    paths.ensure().unwrap();
+    let config_path = paths.configs.join("ClipConfig.json");
+    fs::write(&config_path, br#"{"maxItemSize":1}"#).unwrap();
+    let store = AppStore::open(&paths.db).unwrap();
+    let entries = ["older Rust item", "newer Rust item"].map(|text| {
+        let item = ClipRecord::new_text(text, "fixture");
+        store.insert_clip(&item, true).unwrap();
+        item.id
+    });
+    drop(store);
+
+    let host = HostState::open(paths.clone(), 28965).unwrap();
+    schedule_cleanup(&host);
+    host.poll_history_cleanup();
+    host.flush_for_shutdown();
+    assert_eq!(ids(&host), BTreeSet::from(entries));
+    let saved_config: ClipConfigDto = crate::config_compat::load(&config_path).unwrap();
+    assert_eq!(saved_config.max_item_size, 1);
+    drop(host);
+    assert_eq!(AppStore::open(&paths.db).unwrap().counts().unwrap(), (2, 0));
 }
 
 #[test]

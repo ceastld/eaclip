@@ -1079,8 +1079,20 @@ impl AppStore {
         self.insert_favors_checked_at(std::slice::from_ref(item), index)
     }
 
-    pub fn insert_favors_checked_at(&self, items: &[FavorRecord], mut index: i32) -> Result<(), StoreError> {
+    pub fn insert_favors_checked_at(&self, items: &[FavorRecord], index: i32) -> Result<(), StoreError> {
+        self.insert_favors_with_receipt(items, index, None)
+    }
+
+    /// Keep the request fingerprint after deletion so a retry cannot restore a deleted favorite.
+    pub(crate) fn insert_favorite_once(&self, item: &FavorRecord, key: &str, fingerprint: &str) -> Result<(), StoreError> {
+        self.insert_favors_with_receipt(std::slice::from_ref(item), -1, Some((key, fingerprint)))
+    }
+
+    fn insert_favors_with_receipt(&self, items: &[FavorRecord], mut index: i32, receipt: Option<(&str, &str)>) -> Result<(), StoreError> {
         let transaction = self.conn.unchecked_transaction()?;
+        if let Some((key, value)) = receipt {
+            self.conn.execute("INSERT INTO kv(key,value) VALUES(?1,?2)", params![key, value])?;
+        }
         for item in items {
             if let Some(parent) = &item.parent_id {
                 if !self.get_favor(parent)?.is_folder {

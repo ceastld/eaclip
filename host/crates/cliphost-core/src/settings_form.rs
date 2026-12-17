@@ -424,7 +424,7 @@ fn clip_fields(cfg: &ClipConfigDto, filters: &[crate::dto::ClipFilterItemDto]) -
         field(
             "ShowCopyMessage",
             tr("剪贴板改变时提示", "Copy alerts"),
-            tr("剪贴板改变时显示提示（需 ClipHost 在运行）。位置由下方「提示位置」控制。与「触发自定义动作」互不影响，可同时开启。", "Show a notification when the clipboard changes while ClipHost is running. The position option below controls its placement. Notifications and custom actions can both be enabled."),
+            tr("ClipHost 运行时，剪贴板内容改变会显示提示。可在下方选择提示位置。", "Show a notification when the clipboard changes while ClipHost is running. Choose its position below."),
             tr("复制", "Copy"),
             "checkbox",
             9,
@@ -440,15 +440,6 @@ fn clip_fields(cfg: &ClipConfigDto, filters: &[crate::dto::ClipFilterItemDto]) -
             TOAST_PLACEMENT_ITEMS,
         ),
         field(
-            "ClipChangedActionId",
-            tr("剪贴板改变时触发自定义动作", "Action on copy"),
-            tr("填写 Quicker 自定义动作的 ID（不是动作名称）。与上方「剪贴板改变时提示」互不影响，可同时开启。优先经 Quicker 插件 RPC 调用；插件未连接时回退到 quicker:runaction 协议（需本机已安装并注册 Quicker）。", "Enter the Quicker action ID. Works independently of notifications. Uses Quicker plugin RPC, or falls back to quicker:runaction when the plugin is disconnected (requires Quicker installed and registered)."),
-            tr("复制", "Copy"),
-            "text",
-            11,
-            json!(cfg.clip_changed_action_id),
-        ),
-        field(
             "IgnoreWhiteSpace",
             tr("忽略空白剪贴板内容", "Skip blank content"),
             tr("当剪贴板内容是换行符, 制表符, 空白符等字符的时候, 忽略, 不收藏", "Skip content containing only whitespace, tabs or line breaks."),
@@ -460,7 +451,10 @@ fn clip_fields(cfg: &ClipConfigDto, filters: &[crate::dto::ClipFilterItemDto]) -
         field(
             "TextProcessExpresstion",
             tr("预处理表达式", "Preprocess"),
-            tr("剪贴板出现文本时先执行表达式再收藏。须以 $= 或 $$ 开头（与 Quicker 相同）；$= 内可用变量 text 表示剪贴板文本。", "Evaluate an expression before saving clipboard text. Start with $= or $$, as in Quicker; $= can use the text variable for clipboard content."),
+            tr(
+                "保存前在本机处理文本。用 $${text}! 给原文加叹号，$={text} 表示原文。直接填写固定文字会替换原文。留空、处理失败或结果为空时保留原文。",
+                "Process text locally before saving. $${text}! adds an exclamation mark and $={text} keeps the original. Plain text replaces the original. A blank setting, failure or empty result keeps the original.",
+            ),
             tr("复制", "Copy"),
             "text",
             13,
@@ -951,7 +945,6 @@ mod tests {
                 "AllowDuplicateCopy",
                 "ShowCopyMessage",
                 "CopyToastPlacement",
-                "ClipChangedActionId",
                 "IgnoreWhiteSpace",
                 "TextProcessExpresstion",
                 "DefaultPasteDelay",
@@ -1016,6 +1009,24 @@ mod tests {
                 .unwrap()["step"],
             50
         );
+    }
+
+    #[test]
+    fn clip_form_keeps_legacy_action_private_and_describes_local_processing() {
+        let config: ClipConfigDto = serde_json::from_value(json!({
+            "ClipChangedActionId": "legacy-id",
+            "TextProcessExpresstion": "$${text}!",
+        })).unwrap();
+        let fields = clip_fields(&config, &[]);
+        assert!(!fields.iter().any(|field| field["key"] == "ClipChangedActionId"));
+        assert!(!serde_json::to_string(&fields).unwrap().contains("legacy-id"));
+        assert_eq!(config.clip_changed_action_id, "legacy-id");
+        let preprocess = fields.iter().find(|field| field["key"] == "TextProcessExpresstion").unwrap();
+        assert_eq!(preprocess["value"], "$${text}!");
+        let description = preprocess["description"].as_str().unwrap();
+        assert!(description.contains("$${text}!"));
+        assert!(!description.contains("Quicker"));
+        assert!(fields.iter().any(|field| field["key"] == "ShowCopyMessage"));
     }
 
     #[test]

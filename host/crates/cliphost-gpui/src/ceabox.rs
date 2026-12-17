@@ -38,10 +38,27 @@ use crate::{
 
 const PAGE_SIZE: usize = 100;
 const FIXTURE_JSON: &str = include_str!("../../../../ui-design/ceabox.fixture.json");
-const SEARCH_PLACEHOLDER: Text = Text("搜索收藏、剪贴板、动作…", "Search favorites, clipboard and actions…");
+const SEARCH_SOURCES: [CeaBoxSource; 3] = [
+    CeaBoxSource::All,
+    CeaBoxSource::Favorite,
+    CeaBoxSource::Clipboard,
+];
+const SEARCH_PLACEHOLDER: Text = Text("搜索收藏和剪贴板历史…", "Search favorites and clipboard history…");
+const EMPTY_SEARCH_HINT: Text = Text(
+    "输入关键词搜索收藏和剪贴板历史",
+    "Enter a keyword to search favorites and clipboard history",
+);
+
+#[cfg(any(debug_assertions, test))]
+fn fixture_item(value: &Value) -> CeaBoxItem {
+    let mut value = value.clone();
+    value["target"] = json!({"source":value["source"], "id":value["id"]});
+    value["isFolder"] = Value::Bool(false);
+    serde_json::from_value(value).expect("CeaBox fixture items match the typed DTO")
+}
 
 /// Dropping the UI task alone cannot interrupt a synchronous worker. This lease
-/// retires scans and the in-flight action RPC on query changes and view teardown.
+/// retires local scans on query changes and view teardown.
 #[derive(Default)]
 struct SearchLease(Arc<AtomicBool>);
 impl Drop for SearchLease {
@@ -81,7 +98,6 @@ fn source_name(source: CeaBoxSource) -> &'static str {
         CeaBoxSource::All => "全部",
         CeaBoxSource::Favorite => "收藏",
         CeaBoxSource::Clipboard => "剪贴板",
-        CeaBoxSource::Action => "动作",
     }
 }
 
@@ -91,7 +107,6 @@ fn source_label(source: CeaBoxSource) -> Text {
         CeaBoxSource::All => Text("全部", "All"),
         CeaBoxSource::Favorite => Text("收藏", "Favorites"),
         CeaBoxSource::Clipboard => Text("剪贴板", "Clipboard"),
-        CeaBoxSource::Action => Text("动作", "Actions"),
     }
 }
 
@@ -124,9 +139,6 @@ fn icon_name(item: &CeaBoxItem) -> &'static str {
     if item.is_folder {
         return "folder";
     }
-    if item.source == CeaBoxSource::Action {
-        return "play";
-    }
     let kind = item.kind.to_ascii_lowercase();
     if kind == "actionclipitem" {
         "play"
@@ -146,7 +158,6 @@ fn icon_name(item: &CeaBoxItem) -> &'static str {
 fn action_label(item: Option<&CeaBoxItem>) -> Text {
     match item {
         Some(item) if item.is_folder => Text("打开", "Open"),
-        Some(item) if item.source == CeaBoxSource::Action => Text("运行", "Run"),
         Some(item)
             if item.source == CeaBoxSource::Favorite
                 && item.kind.eq_ignore_ascii_case("ActionClipItem") =>
@@ -553,12 +564,7 @@ impl CeaBoxWindow {
             .as_array()
             .into_iter()
             .flatten()
-            .map(|value| {
-                let mut value = value.clone();
-                value["target"] = json!({"source":value["source"], "id":value["id"]});
-                value["isFolder"] = Value::Bool(false);
-                serde_json::from_value(value).expect("CeaBox fixture items match the typed DTO")
-            })
+            .map(fixture_item)
             .collect();
         this.source = source;
         this.query = query.into();
@@ -1229,14 +1235,10 @@ impl CeaBoxWindow {
             if selected { normal } else { color(&t.hover) },
             window,
         );
-        let context = item
-            .context
-            .strip_prefix("Quicker 动作 / ")
-            .unwrap_or(&item.context);
-        let context = if context == source_name(item.source) || context == "Quicker 动作" {
+        let context = if item.context == source_name(item.source) {
             ""
         } else {
-            context
+            item.context.as_str()
         };
         let meta = rsx! { <div flex items_center gap={px(6.0)} min_w_0 text_size={px(p.meta_font_size)} text_color={color(&t.text_muted)} /> }
             .child(rsx! { <div flex flex_none items_center gap={px(3.0)} /> }
@@ -1258,7 +1260,7 @@ impl CeaBoxWindow {
         let click_key = key.clone();
         let hover_key = row_id.clone();
         let icon = icon_name(&item);
-        let icon_color = if icon == "link" || item.source == CeaBoxSource::Action {
+        let icon_color = if icon == "link" {
             color(&t.accent)
         } else {
             color(&t.text_secondary)
@@ -1372,12 +1374,7 @@ impl Render for CeaBoxWindow {
             .child(self.icon_button("ceabox-close", "close", tr("关闭 CeaBox（Esc）", "Close CeaBox (Esc)"), false, window, cx)
                 .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx)))));
         let mut tabs = rsx! { <div h={px(p.filter_height)} flex_none px={px(12.0)} flex items_center gap={px(3.0)} border_b_1 border_color={color(&t.border).opacity(0.65)} /> };
-        for source in [
-            CeaBoxSource::All,
-            CeaBoxSource::Favorite,
-            CeaBoxSource::Clipboard,
-            CeaBoxSource::Action,
-        ] {
+        for source in SEARCH_SOURCES {
             let active = self.source == source;
             let key: SharedString = format!("ceabox-source-{}", source_name(source)).into();
             let background = self.background(
@@ -1448,7 +1445,7 @@ impl Render for CeaBoxWindow {
         if self.items.is_empty() {
             results = results.child(rsx! { <div flex_1 min_h_0 px={px(24.0)} flex flex_col items_center justify_center gap={px(9.0)} text_color={color(&t.text_muted)}>
                 <div text_size={px(13.0)}>{if self.loading { tr("正在搜索…", "Searching…") } else if self.error.is_some() { tr("搜索暂不可用", "Search unavailable") } else if self.query.trim().is_empty() { tr("还没有常用内容", "No common items yet") } else { tr("没有找到匹配内容", "No matches") }}</div>
-                <div text_size={px(12.0)}>{if self.loading { String::new() } else { self.error.clone().unwrap_or_else(|| if self.query.trim().is_empty() { tr("输入关键词搜索收藏、剪贴板和动作", "Search favorites, clipboard and actions by keyword").into() } else { tr("换个关键词，或试试其他来源", "Try another keyword or source").into() }) }}</div>
+                <div text_size={px(12.0)}>{if self.loading { String::new() } else { self.error.clone().unwrap_or_else(|| if self.query.trim().is_empty() { EMPTY_SEARCH_HINT.get().into() } else { tr("换个关键词，或试试其他来源", "Try another keyword or source").into() }) }}</div>
             </div> });
         } else {
             let weak = cx.weak_entity();
@@ -1554,27 +1551,37 @@ mod localization_tests {
     use cliphost_core::i18n::{tr_for, LanguageMode};
 
     #[test]
+    fn ceabox_fixture_uses_both_local_sources_and_resolves_default_rows() {
+        let fixture: Value = serde_json::from_str(FIXTURE_JSON).unwrap();
+        let items: Vec<_> = fixture["items"].as_array().unwrap().iter().map(fixture_item).collect();
+        let sources: HashSet<_> = items.iter().map(|item| item.source).collect();
+        assert_eq!(sources, HashSet::from([CeaBoxSource::Favorite, CeaBoxSource::Clipboard]));
+        for id in fixture["defaultItemIds"].as_array().unwrap() {
+            assert!(items.iter().any(|item| item.id == id.as_str().unwrap()));
+        }
+    }
+
+    #[test]
     fn ceabox_source_and_search_labels_resolve_both_languages() {
-        for (source, chinese, english) in [
-            (CeaBoxSource::All, "全部", "All"),
-            (CeaBoxSource::Favorite, "收藏", "Favorites"),
-            (CeaBoxSource::Clipboard, "剪贴板", "Clipboard"),
-            (CeaBoxSource::Action, "动作", "Actions"),
-        ] {
+        let expected = [("全部", "All"), ("收藏", "Favorites"), ("剪贴板", "Clipboard")];
+        for (source, (chinese, english)) in SEARCH_SOURCES.into_iter().zip(expected) {
             let Text(zh, en) = source_label(source);
+            assert_eq!(source_name(source), chinese);
             assert_eq!(tr_for(LanguageMode::Chinese, zh, en), chinese);
             assert_eq!(tr_for(LanguageMode::English, zh, en), english);
         }
         let Text(zh, en) = SEARCH_PLACEHOLDER;
-        assert_eq!(tr_for(LanguageMode::Chinese, zh, en), "搜索收藏、剪贴板、动作…");
-        assert_eq!(tr_for(LanguageMode::English, zh, en), "Search favorites, clipboard and actions…");
+        assert_eq!(tr_for(LanguageMode::Chinese, zh, en), "搜索收藏和剪贴板历史…");
+        assert_eq!(tr_for(LanguageMode::English, zh, en), "Search favorites and clipboard history…");
+        let Text(zh, en) = EMPTY_SEARCH_HINT;
+        assert_eq!(tr_for(LanguageMode::Chinese, zh, en), "输入关键词搜索收藏和剪贴板历史");
+        assert_eq!(tr_for(LanguageMode::English, zh, en), "Enter a keyword to search favorites and clipboard history");
     }
 
     #[test]
     fn ceabox_action_labels_translate_without_changing_targets_or_selection_keys() {
         for (source, kind, is_folder, chinese, english) in [
             (CeaBoxSource::Favorite, "FolderClipItem", true, "打开", "Open"),
-            (CeaBoxSource::Action, "ActionClipItem", false, "运行", "Run"),
             (CeaBoxSource::Favorite, "ActionClipItem", false, "运行", "Run"),
             (CeaBoxSource::Favorite, "LinkClipItem", false, "打开", "Open"),
             (CeaBoxSource::Favorite, "FileClipItem", false, "打开", "Open"),
@@ -1653,12 +1660,12 @@ mod streaming_tests {
 
     #[test]
     fn streaming_reorder_keeps_the_selected_source_and_id() {
-        let keys = ["收藏:a", "剪贴板:a", "动作:b"].map(str::to_owned);
+        let keys = ["收藏:a", "剪贴板:a", "剪贴板:b"].map(str::to_owned);
         assert_eq!(
             retain_selection(Some("剪贴板:a".into()), 0, &keys),
             Some("剪贴板:a".into())
         );
-        let reordered = ["动作:b", "收藏:a", "剪贴板:a"].map(str::to_owned);
+        let reordered = ["剪贴板:b", "收藏:a", "剪贴板:a"].map(str::to_owned);
         assert_eq!(
             retain_selection(Some("剪贴板:a".into()), 1, &reordered),
             Some("剪贴板:a".into())
@@ -1667,10 +1674,10 @@ mod streaming_tests {
 
     #[test]
     fn removed_selection_uses_its_nearest_row_and_empty_results_clear_it() {
-        let keys = ["收藏:a", "动作:b"].map(str::to_owned);
+        let keys = ["收藏:a", "剪贴板:b"].map(str::to_owned);
         assert_eq!(
             retain_selection(Some("剪贴板:removed".into()), 90, &keys),
-            Some("动作:b".into())
+            Some("剪贴板:b".into())
         );
         assert_eq!(
             retain_selection(Some("剪贴板:removed".into()), 1, &[]),

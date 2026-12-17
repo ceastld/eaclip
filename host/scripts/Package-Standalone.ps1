@@ -5,12 +5,16 @@ param(
     [ValidateSet('Gpui', 'Tauri')][string]$Renderer = 'Gpui',
     [ValidateSet('', 'x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc')][string]$Target = '',
     [switch]$IncludeNativeSymbols,
-    [switch]$IncludeCli
+    [switch]$IncludeCli,
+    [switch]$SeparateCli
 )
 
 $ErrorActionPreference = 'Stop'
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
 $zip = $OutputDirectory.TrimEnd('\', '/') + '.zip'
+if ($IncludeCli -and $SeparateCli) { throw 'Choose either -SeparateCli or -IncludeCli.' }
+$cliDirectory = if ($SeparateCli) { $OutputDirectory.TrimEnd('\', '/') + '-cli' } else { $OutputDirectory }
+if ($SeparateCli -and (Test-Path -LiteralPath $cliDirectory)) { throw 'The separate CLI directory already exists.' }
 if ((Test-Path -LiteralPath $OutputDirectory) -or (Test-Path -LiteralPath $zip)) {
     throw 'Choose a new output directory and archive path; existing packages are not overwritten.'
 }
@@ -25,7 +29,7 @@ $artifacts = @($records | Where-Object {
 if ($artifacts.Count -ne 1) { throw "Expected one desktop executable; see $BuildLog" }
 $artifact = $artifacts[0]
 $cliArtifact = $null
-if ($IncludeCli) {
+if ($IncludeCli -or $SeparateCli) {
     . (Join-Path $PSScriptRoot 'StandaloneCliPayload.ps1')
     $cliArtifact = Get-ClipHostStandaloneCliArtifact -Records $records -ApplicationExecutable $artifact.executable
 }
@@ -122,8 +126,10 @@ try {
     $destination = [IO.File]::Open($exe, [IO.FileMode]::CreateNew)
     try { $source.CopyTo($destination) } finally { $destination.Dispose() }
     if ($cliPayload) {
+        # 旧版更新器只接受原有主程序文件集合。独立 CLI 与宿主复用本次验证过的运行库。
+        if ($SeparateCli) { New-Item -ItemType Directory -Path $cliDirectory | Out-Null }
         $cliPayload.stream.Position = 0
-        $destination = [IO.File]::Open((Join-Path $OutputDirectory 'eaclip-cli.exe'), [IO.FileMode]::CreateNew)
+        $destination = [IO.File]::Open((Join-Path $cliDirectory 'eaclip-cli.exe'), [IO.FileMode]::CreateNew)
         try { $cliPayload.stream.CopyTo($destination) } finally { $destination.Dispose() }
     }
     if ($symbols) {
@@ -132,9 +138,13 @@ try {
         $destination = [IO.File]::Open((Join-Path $OutputDirectory $codeView.Name), [IO.FileMode]::CreateNew)
         try { $symbols.CopyTo($destination) } finally { $destination.Dispose() }
     }
+    $runtimeDirectories = if ($SeparateCli) { @($OutputDirectory, $cliDirectory) } else { @($OutputDirectory) }
     foreach ($runtimeSource in $runtimeSources) {
-        $destination = [IO.File]::Open((Join-Path $OutputDirectory $runtimeSource.file.Name), [IO.FileMode]::CreateNew)
-        try { $runtimeSource.stream.CopyTo($destination) } finally { $destination.Dispose() }
+        foreach ($folder in $runtimeDirectories) {
+            $runtimeSource.stream.Position = 0
+            $destination = [IO.File]::Open((Join-Path $folder $runtimeSource.file.Name), [IO.FileMode]::CreateNew)
+            try { $runtimeSource.stream.CopyTo($destination) } finally { $destination.Dispose() }
+        }
     }
 } finally {
     if ($symbols) { $symbols.Dispose() }

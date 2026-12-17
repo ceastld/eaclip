@@ -28,7 +28,7 @@ export function GpuiDeviceSyncSettingsPreview({ language, value, onChange, showD
     <div className="dssp-card">
       <div className="dssp-master-row">
         <div className="dssp-control-copy"><h2>{copy(["剪贴板同步", "Clipboard sync"])}</h2>
-          <p id={`${id}-note`}>{copy(["配对后自动同步所选内容", "Automatically sync selected content after pairing"])}</p></div>
+          <p id={`${id}-note`}>{copy(["手动配对后自动同步。同账号设备需登录后另行开启。", "Manual pairs sync automatically. Sign in to enable account sync."])}</p></div>
         <button type="button" role="switch" aria-label={copy(["剪贴板同步", "Clipboard sync"])} aria-checked={value.enabled}
           aria-describedby={`${id}-note`} className={`dssp-switch${value.enabled ? " is-on" : ""}`}
           onClick={() => onChange({ ...value, enabled: !value.enabled })}><span aria-hidden="true" /></button>

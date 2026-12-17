@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use crate::{
     input::{InputColors, SearchEvent, SearchInput},
     preview::{DesignTokens, ThemeTokens},
-    settings::SettingsForm,
+    settings::{SettingsForm, SettingsPalette},
     view::color,
     window_background::{PreparedBackground, WindowBackgroundOptions},
 };
@@ -34,6 +34,8 @@ pub use lan::{HistorySendFailure, SharedHistorySend};
 pub(crate) use lan::{LanManagementEvent, LanManagementPage};
 #[path = "management_help.rs"]
 mod help;
+#[path = "management_data.rs"]
+mod data;
 
 /// Root gates new LAN actions before awaiting this on normal exit/restart.
 pub async fn flush_management_lan_writes() -> Result<(), String> {
@@ -47,6 +49,14 @@ const WEPAY: &[u8] = include_bytes!("../../../../packaging/about/wepay.png");
 
 fn string(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().to_string()
+}
+
+pub(crate) fn local_command_status(status: &Value) -> &'static str {
+    match status["verbRpcListenerReady"].as_bool() {
+        Some(true) => tr("已就绪", "Ready"),
+        Some(false) => tr("未就绪", "Not ready"),
+        None => "—",
+    }
 }
 
 fn close_main(host: &HostState) {
@@ -172,6 +182,9 @@ pub struct ManagementPage {
     dark: bool,
     page: String,
     embedded_data: bool,
+    data_palette: Option<SettingsPalette>,
+    editing_folder: bool,
+    change_folder_focus: gpui::FocusHandle,
     data_leave_locked: bool,
     data_save_error: Option<String>,
     data_clear_error: Option<String>,
@@ -244,10 +257,12 @@ impl ManagementPage {
             input.set_double_click_clears(false);
             input
         });
-        let folder_sub = cx.subscribe_in(&folder, window, |this, _, event, _, cx| {
+        let folder_sub = cx.subscribe_in(&folder, window, |this, _, event, window, cx| {
             if matches!(event, SearchEvent::Changed(_)) {
                 this.draft_revision += 1;
                 cx.notify();
+            } else if matches!(event, SearchEvent::Escape) && this.editing_folder {
+                this.cancel_folder_edit(window, cx);
             }
         });
         let search_sub = cx.subscribe_in(&search, window, |this, input, event, _, cx| {
@@ -307,6 +322,9 @@ impl ManagementPage {
             dark,
             page: page_from_route(route).into(),
             embedded_data: false,
+            data_palette: None,
+            editing_folder: false,
+            change_folder_focus: cx.focus_handle(),
             data_leave_locked: false,
             data_save_error: None,
             data_clear_error: None,
@@ -381,8 +399,14 @@ impl ManagementPage {
         }
     }
 
-    pub fn data_focus_handle(&self, cx: &App) -> gpui::FocusHandle {
-        self.folder.read(cx).focus_handle()
+    pub fn data_focus_handle(&self, cx: &App) -> Option<gpui::FocusHandle> {
+        if self.folder_overridden() || self.reset_confirm {
+            None
+        } else if self.editing_folder {
+            Some(self.folder.read(cx).focus_handle())
+        } else {
+            Some(self.change_folder_focus.clone())
+        }
     }
 
     /// The unified main window gates new LAN actions during exit like the
@@ -475,7 +499,7 @@ impl ManagementPage {
                 if this.generation != generation {
                     return;
                 }
-                if this.draft_revision == revision && !this.is_composing(cx) {
+                if !this.editing_folder && this.draft_revision == revision && !this.is_composing(cx) {
                     let path = string(&paths, "sidecarOverridePath");
                     this.folder
                         .update(cx, |input, cx| input.set_text(path, window, cx));
@@ -490,8 +514,7 @@ impl ManagementPage {
     }
 
     fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.data_leave_locked || self.is_composing(cx)
-            || self.picking || self.saving || self.loading || self.paths["envOverrideActive"] == true {
+        if !self.can_edit_folder() || self.is_composing(cx) {
             return;
         }
         let owner = match crate::platform::hwnd(window) {
@@ -561,8 +584,7 @@ impl ManagementPage {
     }
 
     fn save_location(&mut self, values: Value, window: &mut Window, cx: &mut Context<Self>) {
-        if self.data_leave_locked || self.is_composing(cx)
-            || self.saving || self.loading || self.picking || self.paths["envOverrideActive"] == true {
+        if !self.can_edit_folder() || self.is_composing(cx) {
             return;
         }
         self.saving = true;
@@ -600,8 +622,13 @@ impl ManagementPage {
                         this.message = Some((false, messages.join("\n")));
                         if this.draft_revision == revision && !this.is_composing(cx) {
                             let path = string(&paths, "sidecarOverridePath");
+                            let changed = path != string(&this.paths, "sidecarOverridePath");
                             this.folder
                                 .update(cx, |input, cx| input.set_text(path, window, cx));
+                            if changed && this.editing_folder {
+                                this.editing_folder = false;
+                                this.change_folder_focus.focus(window);
+                            }
                         }
                         this.paths = paths;
                     }
@@ -809,185 +836,6 @@ impl ManagementPage {
             .into_any_element()
     }
 
-    fn data_view(&self, t: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
-        let locked = self.paths["envOverrideActive"] == true;
-        let busy = self.data_leave_locked || self.loading || self.saving || self.picking;
-        let editable = !locked && !busy;
-        let current = string(&self.paths, "dataRoot");
-        let legacy = string(&self.paths, "legacyDataRoot");
-        let legacy_error = string(&self.paths, "legacyDataError");
-        let active = self.paths["legacyDataRootActive"] == true;
-        let mut page = rsx! {
-            <div w_full min_w_0 flex_none flex flex_col gap={px(10.)}>
-                <div font_weight={FontWeight::SEMIBOLD}>
-                    {tr("数据位置", "Data folder")}
-                </div>
-            </div>
-        }
-            .child(div().text_color(color(&t.text_muted)).child(if locked {
-                tr("环境变量覆盖", "Environment override")
-            } else if string(&self.paths, "sidecarOverridePath").is_empty() {
-                tr("内置默认", "Default")
-            } else {
-                tr("自定义", "Custom")
-            }))
-            .child(div().child(format!("{} {current}", tr("当前生效：", "Current: "))));
-        if locked {
-            page = page.child(tr(
-                "环境变量已覆盖路径，无法在界面修改。",
-                "The path is controlled by an environment variable.",
-            ));
-        } else {
-            page = page.child(self.folder.clone()).child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .child(
-                        self.button(
-                            "pick-data",
-                            if self.picking {
-                                tr("选择中…", "Choosing…")
-                            } else {
-                                tr("浏览", "Browse")
-                            },
-                            editable,
-                            t,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| this.pick_folder(window, cx))),
-                    )
-                    .child(
-                        self.button(
-                            "save-data",
-                            if self.saving {
-                                tr("保存中…", "Saving…")
-                            } else {
-                                tr("保存", "Save")
-                            },
-                            editable,
-                            t,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if !this.folder.read(cx).is_composing() {
-                                let path = this.folder.read(cx).text().trim().to_string();
-                                this.save_location(json!({"dataFolder": path}), window, cx);
-                            }
-                        })),
-                    )
-                    .child(
-                        self.button("reset-data", tr("恢复默认", "Reset default"), editable, t)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if !this.data_leave_locked && !this.saving
-                                    && !this.picking
-                                    && this.paths["envOverrideActive"] != true
-                                {
-                                    this.reset_confirm = true;
-                                    cx.notify();
-                                }
-                            })),
-                    ),
-            );
-        }
-        page = page.child(div().text_color(color(&t.text_muted)).child(tr("保存后可能需重启，不会自动迁移已有数据。", "A restart may be required. Existing data is kept in its current folder.")))
-            .child(div().flex().flex_wrap().gap(px(8.)).children([("dataRoot", tr("打开数据", "Open data")), ("logFolder", tr("日志", "Logs")), ("sidecarDirectory", tr("配置", "Config"))].into_iter().map(|(key, label)| {
-                let path = string(&self.paths, key); let enabled = !path.is_empty();
-                self.button(format!("open-{key}"), label, enabled, t).on_click(cx.listener(move |this, _, window, cx| this.open_target(path.clone(), false, window, cx)))
-            })).child(self.action_button("latest-log", tr("最新日志", "Latest log"), "openLog", t, cx))
-                .child(self.button("copy-log", tr("复制日志", "Copy log"), true, t).on_click(cx.listener(|this, _, window, cx| this.copy_log(window, cx)))))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(tr("旧版数据", "Legacy data")))
-            .child(self.button("use-legacy-data", if active { tr("正在使用", "In use") } else { tr("使用旧数据目录", "Use legacy folder") }, editable && !legacy.is_empty() && !active, t)
-                .on_click(cx.listener(|this, _, window, cx| { if !string(&this.paths, "legacyDataRoot").is_empty() && this.paths["legacyDataRootActive"] != true { this.save_location(json!({"useLegacyDataRoot": true}), window, cx); } })))
-            .child(div().text_color(color(if legacy_error.is_empty() { &t.text_secondary } else { &t.error })).child(if !legacy_error.is_empty() { legacy_error } else if legacy.is_empty() { tr("未检测到旧版数据库。", "No legacy database detected.").into() } else { legacy }))
-            .child(div().text_color(color(&t.text_muted)).child(if active { tr("历史、收藏和图片直接使用此目录。", "History, favorites and images use this directory directly.") } else { tr("切换后重启，直接使用原有历史、收藏和图片。当前目录的数据会保留。", "Restart to use the existing history, favorites and images directly. The current directory is retained.") }));
-        if self.reset_confirm {
-            page = page.child(rsx! {
-                <div p={px(10.)} border_1 border_color={color(&t.border)} flex flex_col
-                    gap={px(8.)}>
-                    {tr("恢复内置默认数据位置？保存后需重启，不会自动迁移已有数据。", "Restore the built-in data location? Restart is required; existing data stays in place.")}
-                </div>
-            }
-                .child(div().flex().gap(px(8.))
-                    .child(self.button("cancel-reset", tr("取消", "Cancel"), !busy, t).on_click(cx.listener(|this, _, _, cx| { this.reset_confirm = false; cx.notify(); })))
-                    .child(self.button("confirm-reset", tr("恢复默认", "Reset default"), editable, t).on_click(cx.listener(|this, _, window, cx| this.save_location(json!({"dataFolder": ""}), window, cx))))));
-        }
-        page = page
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(tr("剪贴板维护", "History cleanup")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .children(
-                        [
-                            (true, tr("清空非置顶", "Clear unpinned")),
-                            (false, tr("清空全部", "Clear all")),
-                        ]
-                        .into_iter()
-                        .map(|(non_top, label)| {
-                            self.button(
-                                format!("clear:{non_top}"),
-                                label,
-                                !self.clearing && self.pending_clear.is_null(),
-                                t,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    if !this.data_leave_locked && !this.clearing && this.pending_clear.is_null() {
-                                        this.clear_confirm = Some(non_top);
-                                        cx.notify();
-                                    }
-                                },
-                            ))
-                        }),
-                    )
-                    .child(self.action_button(
-                        "restart-data",
-                        tr("重启程序", "Restart"),
-                        "restart",
-                        t,
-                        cx,
-                    )),
-            );
-        if let Some(non_top) = self.clear_confirm {
-            page = page.child(rsx! {
-                <div p={px(10.)} border_1 border_color={color(&t.error)} flex flex_col
-                    gap={px(8.)} />
-            }
-                .child(if non_top { tr("将立即隐藏所有非置顶记录；约 5 秒内可撤销，超时后永久删除。", "Hide all unpinned records now; undo within about 5 seconds before permanent deletion.") } else { tr("将立即隐藏全部记录（含置顶）；约 5 秒内可撤销，超时后永久删除。", "Hide all records including pinned records now; undo within about 5 seconds before permanent deletion.") })
-                .child(div().flex().gap(px(8.))
-                    .child(self.button("cancel-clear", tr("取消", "Cancel"), !self.clearing, t).on_click(cx.listener(|this, _, _, cx| { if !this.clearing { this.clear_confirm = None; cx.notify(); } })))
-                    .child(self.button("confirm-clear", tr("确认清空", "Confirm clear"), !self.clearing, t).on_click(cx.listener(|this, _, window, cx| this.clear(false, window, cx))))));
-        }
-        if !self.pending_clear.is_null() {
-            let deadline = self.pending_clear["expiresAtUnixMs"].as_i64().unwrap_or(0);
-            let remaining =
-                ((deadline - chrono::Utc::now().timestamp_millis()).max(0) + 999) / 1000;
-            page = page.child(
-                rsx! {
-                    <div flex items_center gap={px(8.)}>
-                        {format!(
-                        "{} {} · {}s",
-                        tr("待清空：", "Pending clear:"),
-                        self.pending_clear["itemCount"],
-                        remaining
-                    )}
-                    </div>
-                }
-                    .child(
-                        self.button("undo-clear", tr("撤销", "Undo"), !self.clearing, t)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.clear(true, window, cx)),
-                            ),
-                    ),
-            );
-        }
-        page.into_any_element()
-    }
-
     fn home_view(&self, t: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
         let mut page = rsx! {
             <div flex flex_col gap={px(12.)}>
@@ -1006,7 +854,10 @@ impl ManagementPage {
                 .children([("super", tr("超级菜单", "Super Menu")), ("bookmarks", tr("书签", "Bookmarks")), ("file", tr("文件", "Files")), ("window", tr("窗口", "Windows")), ("text", tr("文本", "Text")), ("favor", tr("收藏", "Favorites")), ("clipboard", tr("剪贴板菜单", "Clipboard menu"))].into_iter().map(|(menu, label)| {
                     self.button(format!("home-menu:{menu}"), label, true, t).on_click(cx.listener(move |this, _, window, cx| this.command(json!({"kind": "mainHostCommand", "command": "openMenu", "menu": menu}), window, cx)))
                 })))
-            .child(div().child(format!("Quicker RPC: {} · Verb RPC: {}", if self.status["quickerRpcConnected"] == true { tr("已连接", "Connected") } else { tr("未连接", "Offline") }, if self.status["verbRpcListenerReady"] == true { tr("已就绪", "Ready") } else { tr("未就绪", "Not ready") })));
+            .child(div().child(format!("{} · {}",
+                tr("本地命令接口", "Local command interface"),
+                local_command_status(&self.status),
+            )));
         let show_tray = self.status["showTrayIcon"] != false;
         let background = self.status["closeBehavior"] != "ExitApplication";
         page = page.child(div().font_weight(FontWeight::SEMIBOLD).child(tr("窗口行为", "Window")))
@@ -1036,7 +887,7 @@ impl Render for ManagementPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.tokens.theme(self.dark).clone();
         let content = match self.page.as_str() {
-            "data" => self.data_view(&t, cx),
+            "data" => self.data_view(&t, window, cx),
             "docs" => self.docs_view(window, cx),
             "lan" => self.lan.clone().into_any_element(),
             _ => self.home_view(&t, cx),
@@ -1437,6 +1288,16 @@ impl Render for ManagementWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_command_status_tracks_the_listener_only() {
+        assert_eq!(local_command_status(&Value::Null), "—");
+        for ready in [false, true] {
+            let state = json!({"verbRpcListenerReady":ready, "quickerRpcConnected":!ready});
+            let expected = if ready { tr("已就绪", "Ready") } else { tr("未就绪", "Not ready") };
+            assert_eq!(local_command_status(&state), expected);
+        }
+    }
 
     #[test]
     fn command_catalog_uses_existing_examples_and_preserves_windows_paths() {

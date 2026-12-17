@@ -11,6 +11,7 @@ pub(super) fn entries(
     items: &[&ClipboardItemDto],
     count: usize,
     providers: (bool, bool),
+    raishot_available: bool,
 ) -> Vec<MenuEntry> {
     let single = count == 1;
     let multi = count > 1;
@@ -86,6 +87,9 @@ pub(super) fn entries(
                 "copy-as-gif",
                 tr("复制为 GIF", "Copy as GIF"),
             ));
+            if raishot_available && items.len() == 1 && !item.id.is_empty() {
+                entries.extend(MenuAction::raishot_rows());
+            }
         }
         let text = if item.summary.is_empty() {
             &item.display_text
@@ -218,7 +222,7 @@ mod tests {
     fn mixed_selection_reveal_uses_the_actual_first_item_and_keeps_text_paste_once() {
         let text = item("TextClipItem", false);
         let file = item("FileClipItem", false);
-        let text_first = keys(&entries(&[&text, &file], 2, (false, false)));
+        let text_first = keys(&entries(&[&text, &file], 2, (false, false), false));
         assert!(!text_first.contains(&"reveal-file"));
         assert!(!text_first.contains(&"edit"));
         assert!(text_first.contains(&"reverse-paste"));
@@ -230,10 +234,10 @@ mod tests {
             1
         );
         assert!(!text_first.contains(&"paste-standard-text"));
-        let file_first = keys(&entries(&[&file, &text], 2, (false, false)));
+        let file_first = keys(&entries(&[&file, &text], 2, (false, false), false));
         assert!(file_first.contains(&"reveal-file"));
         assert!(file_first.contains(&"reveal-folder"));
-        let files = keys(&entries(&[&file], 1, (false, false)));
+        let files = keys(&entries(&[&file], 1, (false, false), false));
         assert!(!files.contains(&"paste-plain-text"));
         assert!(files.contains(&"fifo-paste"));
     }
@@ -247,10 +251,35 @@ mod tests {
             (vec![&plain], tr("置顶", "Pin")),
             (vec![&pinned, &plain], tr("切换置顶", "Toggle pin")),
         ] {
-            let result = entries(&items, items.len(), (true, false));
+            let result = entries(&items, items.len(), (true, false), false);
             assert!(result.iter().any(|entry| matches!(entry, MenuEntry::Action(action) if action.key == "pin-toggle" && action.label == label)));
             assert!(keys(&result).contains(&"pin-snipaste"));
             assert!(!keys(&result).contains(&"pin-pixpin"));
+        }
+    }
+
+    #[test]
+    fn raishot_history_requires_one_resolved_image_and_available_tool() {
+        let image = item("ImageClipItem", false);
+        let mut file = item("FileClipItem", false);
+        file.file_paths = vec!["image.png".into()];
+        let text = item("TextClipItem", false);
+        let mut missing = item("ImageClipItem", false);
+        missing.id.clear();
+        for (items, count, available, shown) in [
+            (vec![&image], 1, true, true),
+            (vec![&image], 1, false, false),
+            (vec![&file], 1, true, false),
+            (vec![&text], 1, true, false),
+            (vec![&missing], 1, true, false),
+            (vec![&image, &text], 2, true, false),
+            (vec![&image], 2, true, false),
+            (vec![], 1, true, false),
+        ] {
+            let actions = keys(&entries(&items, count, (false, false), available));
+            assert_eq!(actions.contains(&"raishot-pin"), shown);
+            assert_eq!(actions.contains(&"raishot-edit"), shown);
+            assert_eq!(actions.contains(&"raishot-ocr"), shown);
         }
     }
 

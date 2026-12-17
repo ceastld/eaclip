@@ -380,8 +380,8 @@ impl Render for DeviceSyncSettingsPage {
                     ))
                     .child(widgets::note(
                         tr(
-                            "配对后自动同步。",
-                            "Sync starts automatically after pairing.",
+                            "手动配对后自动同步。同账号设备需登录后另行开启。",
+                            "Manual pairs sync automatically. Sign in to enable account sync.",
                         ),
                         palette,
                     )),

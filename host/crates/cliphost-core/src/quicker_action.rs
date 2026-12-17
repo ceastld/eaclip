@@ -1,41 +1,6 @@
 //! C# `QuickerActionRpcForwarder` URI fallback (`quicker:runaction:{id}?{params}`).
 //! ClipHost starts without Quicker; ShellExecute of the protocol handler is optional, same as C#.
 
-type BackgroundAction = Box<dyn FnOnce() + Send + 'static>;
-
-/// A slow protocol handler must not hold the clipboard monitor. Keep ordering and
-/// bound pending work; the worker owns no host reference while the queue is idle.
-#[derive(Default)]
-pub(crate) struct ClipboardActionQueue {
-    sender: parking_lot::Mutex<Option<std::sync::mpsc::SyncSender<BackgroundAction>>>,
-}
-
-impl ClipboardActionQueue {
-    pub(crate) fn submit(&self, action: impl FnOnce() + Send + 'static) -> Result<(), String> {
-        let mut sender = self.sender.lock();
-        if sender.is_none() {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<BackgroundAction>(64);
-            std::thread::Builder::new()
-                .name("clipboard-actions".into())
-                .spawn(move || {
-                    for action in rx {
-                        action();
-                    }
-                })
-                .map_err(|error| format!("无法启动剪贴板动作线程：{error}"))?;
-            *sender = Some(tx);
-        }
-        match sender.as_ref().unwrap().try_send(Box::new(action)) {
-            Ok(()) => Ok(()),
-            Err(std::sync::mpsc::TrySendError::Full(_)) => Err("剪贴板动作队列已满。".into()),
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                *sender = None;
-                Err("剪贴板动作线程已停止。".into())
-            }
-        }
-    }
-}
-
 /// Practical ShellExecute URI size; keep action id intact and trim oversized clipboard summaries.
 pub const MAX_URI_PARAM_LENGTH: usize = 1800;
 
@@ -301,40 +266,6 @@ mod tests {
             ),
             None
         );
-    }
-
-    #[test]
-    fn clipboard_action_queue_preserves_order_and_rejects_overflow_without_blocking() {
-        use std::sync::mpsc;
-        use std::time::Duration;
-        let queue = ClipboardActionQueue::default();
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        queue
-            .submit(move || {
-                entered_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            })
-            .unwrap();
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let (finished_tx, finished_rx) = mpsc::channel();
-        for index in 0..64 {
-            let finished = finished_tx.clone();
-            queue
-                .submit(move || {
-                    finished.send(index).unwrap();
-                })
-                .unwrap();
-        }
-        let overflow = queue.submit(|| panic!("rejected job must not run"));
-        release_tx.send(()).unwrap();
-        assert_eq!(overflow.unwrap_err(), "剪贴板动作队列已满。");
-        for index in 0..64 {
-            assert_eq!(
-                finished_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-                index
-            );
-        }
     }
 
     #[test]

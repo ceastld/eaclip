@@ -4,6 +4,11 @@ use crate::invocation::{self, BoundVerb, TargetSnapshot};
 use serde_json::{json, Value};
 use std::{path::Path, sync::atomic::Ordering};
 
+#[path = "favorite_image.rs"]
+mod favorite_image;
+#[path = "favorite_text.rs"]
+mod favorite_text;
+
 impl HostState {
     /// Script-test startup must not consult the inherited legacy QA parent or
     /// touch descendants before their fixed-tree/link checks. New roots remain
@@ -54,7 +59,9 @@ impl HostState {
     }
 
     pub(crate) fn invocation_info(&self) -> Result<Value, String> {
-        Ok(json!({"schema_version":1, "target_context_version":1,
+        Ok(json!({"schema_version":1, "target_context_version":1, "favorite_image_version":1,
+            "favorite_image_status_version":1,
+            "favorite_text_version":1, "favorite_text_status_version":1,
             "data_root":invocation::checked_root(&self.data_root())?,
             "test_profile":self.keyboard_input_qa,
             "capture_enabled":self.inner.lock().config.clip_monitor_on}))

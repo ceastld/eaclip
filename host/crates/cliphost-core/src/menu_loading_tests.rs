@@ -43,6 +43,47 @@ fn super_menu_fixture() -> (tempfile::TempDir, HostState) {
 }
 
 #[test]
+fn super_menu_reads_nested_csharp_children_like_the_favorites_panel() {
+    let (_dir, host) = super_menu_fixture();
+    let store = host.store();
+    // Legacy folders may list their ordered children without a reverse ParentId.
+    for (id, children, item) in [
+        ("home", json!(["links"]), json!({"ObjType": 100})),
+        ("links", json!(["site", "nested"]), json!({"ObjType": 100})),
+        ("nested", json!(["site"]), json!({"ObjType": 100})),
+        ("site", json!([]), json!({"ObjType": 20, "Url": "https://example.test/"})),
+    ] {
+        let record = crate::csharp_store_document::parse_favor(id, &json!({
+            "Id": id, "Title": id, "CreateTime": "2026-01-01T00:00:00Z",
+            "Item": item, "Children": children, "ParentId": null,
+        })).unwrap();
+        store.lock().insert_favor(&record).unwrap();
+    }
+    let before = host.favor_tree().unwrap();
+    assert_eq!(before["childrenById"]["links"], json!(["site", "nested"]));
+    {
+        let mut inner = host.inner.lock();
+        inner.extras.favor_menu.default_favorite1 = "home".into();
+        inner.extras.menu_global.show_menu_location = "MouseAround".into();
+    }
+    let menu = host.request_super_menu_loading(None, |host, _| {
+        host.menu_build_context_with("super", "", |_| {})
+    }).unwrap().join().unwrap();
+    assert_eq!(host.super_menu_state_detail()["style"]["showMenuLocation"], 10);
+    let session = menu["sessionId"].as_str().unwrap();
+    let links = menu["root"]["items"].as_array().unwrap().iter()
+        .find(|item| item["payload"]["favorId"] == "links").unwrap();
+    let page = host.menu_nodes(session, links["id"].as_str().unwrap()).unwrap();
+    assert_eq!(page["status"], "Ready", "{page}");
+    assert_eq!(page["items"][0]["payload"]["url"], "https://example.test/");
+    let nested = &page["items"][1];
+    assert_eq!(nested["payload"]["favorId"], "nested");
+    let inner = host.menu_nodes(session, nested["id"].as_str().unwrap()).unwrap();
+    assert_eq!(inner["items"][0]["payload"]["favorId"], "site");
+    assert_eq!(host.favor_tree().unwrap(), before);
+}
+
+#[test]
 fn super_menu_trigger_returns_before_loading_and_keeps_the_captured_target() {
     let (_dir, host) = super_menu_fixture();
     let (started, ready) = mpsc::channel();

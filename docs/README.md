@@ -4,12 +4,14 @@ eaclip 是 Windows 剪贴板管理工具（程序名 ClipHost，Rust + GPUI 原�
 
 | 文档 | 内容 |
 | --- | --- |
-| [安装与配置](install.md) | Quicker「剪贴板 n10」安装、x64 便携包、与安装版共存、数据位置、开机自启、卸载 |
+| [安装与配置](install.md) | Quicker「剪贴板」安装、x64 便携包、与安装版共存、数据位置、开机自启、卸载 |
 | [使用说明](usage.md) | 打开窗口、托盘、粘贴、便捷粘贴、收藏、聚合搜索、超级菜单、局域网配对 / 互传与设备同步 |
+| [收藏 PNG 图片](favorite-image.md) | 从资源管理器选图、截图或命令行收藏，核对重复请求和回执 |
 | [功能清单](features.md) | 按设置页列出当前版本的功能，以及尚未开放的功能 |
 | [快捷键](hotkeys.md) | 全局快捷键默认值、窗口内按键、CapsLock 引导键、鼠标操作 |
 | [设置说明](settings.md) | 设置页各分类的选项、默认值和取值范围 |
-| [常见问题](faq.md) | 打不开、闪退诊断、安全软件告警、「剪贴板」与「剪贴板 n10」区别等 |
+| [用 RaiShot 识别文字、贴图或编辑](raishot.md) | 校对历史或收藏图片中的文字，另存到收藏夹 |
+| [常见问题](faq.md) | 打不开、闪退诊断、安全软件告警、从旧动作迁移 |
 | [已知问题](known-issues.md) | 当前版本已知限制、尚未确认根因的问题、旧版（0.30.x）问题 |
 | [更新记录](CHANGELOG.md) | eaclip 公开发布的版本（0.31.12 起） |
 
@@ -19,8 +21,7 @@ eaclip 是 Windows 剪贴板管理工具（程序名 ClipHost，Rust + GPUI 原�
 | --- | --- |
 | eaclip | 剪贴板产品的公开发布名。当前下载包名为 `eaclip-<版本>-windows-x64.zip`；历史 ARM64 包保留 |
 | ClipHost / `cliphost-app.exe` | 程序本体（Rust + GPUI 原生界面，不需要 WebView2，也不需要 .NET） |
-| 剪贴板 n10 | Quicker 里用来安装、启动这个程序的动作 |
-| 超级菜单 n10 | Quicker 里打开超级菜单的配套动作，使用同一个宿主程序 |
+| [剪贴板](https://getquicker.net/Sharedaction?code=9ec53d43-5539-4571-6886-08d8c752bfcb) | Quicker 里安装、唤起 eaclip 的动作，右键可打开超级菜单 |
 | 旧版 ClipHost（0.30.x） | 以前的 .NET + WebView 版本，已被 0.31.x 取代，不再更新 |
 
 ## 下载与反馈

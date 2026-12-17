@@ -250,11 +250,15 @@ impl EditorWindow {
                     .child(self.content_text_field(tr("运行参数", "Arguments"), cx));
             }
             "StepClipItem" if self.target.is_favorite() => {
-                let count = serde_json::from_str::<Value>(&self.draft.step_data)
-                    .ok()
-                    .and_then(|value| value.as_array().map(Vec::len));
-                let label = count
-                    .map(|count| format!("{count} {}", tr("个步骤", "steps")))
+                let label = crate::favorites::step_counts(&self.draft.step_data)
+                    .or_else(|| {
+                        let text = self.draft.step_data.trim_start();
+                        if !text.starts_with('[') || text.len() > 128 * 1024 {
+                            return None;
+                        }
+                        let count = serde_json::from_str::<Value>(text).ok()?.as_array()?.len();
+                        Some(format!("{count} {}", tr("个步骤", "steps")))
+                    })
                     .unwrap_or_else(|| tr("步骤数据", "Step data").into());
                 content = content
                     .child(self.content_reference(

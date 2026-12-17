@@ -23,14 +23,14 @@ type Field = { id: string; page: string; label: Copy; kind: "toggle" | "number" 
 // Transfer conversations stay beside the clipboard window.
 const GROUPS: { label: Copy | null; pages: Page[] }[] = [
   { label: null, pages: [
-    { id: "home", label: ["首页", "Home"], icon: "layout-sidebar", kind: "home", keywords: "概览 状态 快捷 日志 重启 退出 托盘 账号 登录 邮箱注册 云端收藏 云端编辑器 容量 Alinko account login register sign up cloud favorites cloud editor capacity Quicker overview status" }
+    { id: "home", label: ["首页", "Home"], icon: "layout-sidebar", kind: "home", keywords: "概览 状态 快捷 日志 重启 退出 托盘 账号 登录 邮箱注册 云端收藏 云端编辑器 容量 本地命令接口 Alinko account login register sign up cloud favorites cloud editor capacity local command interface CLI overview status" }
   ] },
   { label: ["设置", "Settings"], pages: [
     { id: "global", label: ["全局", "Global"], icon: "sliders", kind: "settings" },
     { id: "trigger", label: ["触发", "Triggers"], icon: "filter", kind: "settings" },
     { id: "quickPaste", label: ["便捷粘贴", "Quick paste"], icon: "paste", kind: "settings" },
     { id: "clip", label: ["剪贴板", "Clipboard"], icon: "clipboard", kind: "settings" },
-    { id: "devices", label: ["跨设备", "Devices"], icon: "laptop", kind: "settings", keywords: "局域网 互传 连接 附近设备 配对码 同步 手机 lan transfer pairing connections sync" },
+    { id: "devices", label: ["跨设备", "Devices"], icon: "laptop", kind: "settings", keywords: "局域网互传 设备发现与互传 设备互传 连接 附近设备 配对码 同账号设备 跨网发现 直连 同步 手机 Alinko VPN lan transfer pairing connections sync discovery" },
     { id: "panel", label: ["面板", "Panel"], icon: "star", kind: "settings" },
     { id: "explorer", label: ["资源管理器", "Explorer"], icon: "all", kind: "feature", keywords: "重开 历史 目录 排除 reopen history folders" },
     { id: "menu", label: ["超级菜单", "Super menu"], icon: "list", kind: "settings", keywords: "文件菜单 书签 窗口 文本菜单 text menu" }
@@ -69,10 +69,11 @@ const HELP_ARTICLES: { id: string; title: Copy; summary: Copy }[] = [
   { id: "start", title: ["快速上手", "Getting started"], summary: ["打开剪贴板、收藏与超级面板的常用方式。", "Common ways to open clipboard, favorites and panels."] },
   { id: "keys", title: ["快捷键与数字粘贴", "Shortcuts & number paste"], summary: ["列表、编辑与便捷粘贴中的键盘操作。", "Keyboard use in the list, editor and quick paste."] },
   { id: "menu", title: ["超级菜单", "Super menu"], summary: ["文件、窗口、文本与书签菜单的触发和配置。", "Triggers and setup for file, window, text and bookmark menus."] },
-  { id: "commands", title: ["命令参考", "Command reference"], summary: ["Quicker 动作可调用的全部命令与参数。", "All commands and parameters callable from Quicker actions."] }
+  { id: "commands", title: ["命令参考", "Command reference"], summary: ["查看 Clip 支持的本地命令和参数。", "Browse local Clip commands and their parameters."] }
 ];
 
 const normalizePage = (id: string): string => ["lan", "deviceSync"].includes(id) ? "devices" : id;
+const SAMPLE_DATA_FOLDER = "C:\\Users\\Alex\\Documents\\Quicker\\Ceastld";
 
 export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPage, onOpenClipboard }: {
   language: Language; initialPage?: string; onPage?: (id: string) => void; onOpenClipboard?: () => void;
@@ -84,10 +85,15 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
   const [menuValues, setMenuValues] = useState<SuperMenuPreviewValues>({});
   const [menuAnchor, setMenuAnchor] = useState<SuperMenuAnchorRequest>({ id: "general", generation: 0 });
   const [folders, setFolders] = useState(["D:\\Work\\Projects", "D:\\Work\\References"]);
+  const [folderDraft, setFolderDraft] = useState<string | null>(null);
+  const [resetFolder, setResetFolder] = useState(false);
+  const [clearScope, setClearScope] = useState<"unpinned" | "all" | null>(null);
   const [deviceSync, setDeviceSync] = useState(createDeviceSyncSettingsPreviewState);
   const [accountPreview, setAccountPreview] = useState(false);
   const [favoritesSync, setFavoritesSync] = useState<"off" | "on" | "paused">("off");
   const [confirmMerge, setConfirmMerge] = useState(false);
+  const [accountSync, setAccountSync] = useState(false);
+  const [disconnected, setDisconnected] = useState<string[]>([]);
   const [article, setArticle] = useState("start");
   const [toast, setToast] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -164,7 +170,7 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
             {copy(["示例用户", "Example user"])}
           </span>}
           <button type="button" className={accountPreview ? "" : "primary"}
-            title={accountPreview ? undefined : copy(["可在浏览器中登录或用邮箱注册。登录不会自动上传剪贴板内容。", "Sign in or register by email in your browser. Signing in does not upload your clipboard."])}
+            title={accountPreview ? undefined : copy(["可在浏览器中登录或用邮箱注册。登录后自动查找同账号设备，云端收藏和剪贴板同步可分别开启。", "Sign in or register by email in your browser to discover your devices. Favorites and clipboard sync are optional and independent."])}
             onClick={() => { setConfirmMerge(false); setAccountPreview(!accountPreview); }}>
             {accountPreview ? copy(["退出登录", "Sign out"]) : copy(["登录", "Sign in"])}
           </button>
@@ -223,7 +229,7 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
     </div>)}
     {card(["窗口行为", "Window"], FIELDS.filter((field) => field.page === "home").map(fieldRow))}
     {card(["程序管理", "App"], <>
-      <div className="settings-preview-row"><span>{copy(["从 Quicker 打开剪贴板", "Open clipboard from Quicker"])}</span><span className="main-hub-muted">{copy(["已连接，可以使用", "Connected and ready"])}</span></div>
+      <div className="settings-preview-row"><span>{copy(["本地命令接口", "Local command interface"])}</span><span className="main-hub-muted">{copy(["已就绪", "Ready"])}</span></div>
       <div className="settings-preview-row"><span>{copy(["遇到问题时查看日志", "View logs to investigate a problem"])}</span><span className="main-hub-actions">
         <button type="button" onClick={() => open("data")}>{copy(["查看日志", "View log"])}</button>
         <button type="button" onClick={() => setToast(copy(["已复制日志（样例）", "Log copied (sample)"]))}>{copy(["复制日志", "Copy log"])}</button>
@@ -235,18 +241,77 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
     </>)}
   </div>;
 
-  const data = () => <>
-    {card(["数据位置", "Data folder"], <>
-      <div className="settings-preview-row"><span>{copy(["当前生效", "Current"])}</span><code className="main-hub-path">%LOCALAPPDATA%\ClipHostRust\data</code></div>
-      <div className="settings-preview-row"><span className="main-hub-muted">{copy(["保存后可能需重启，不会自动迁移已有数据。", "A restart may be required. Existing data stays in place."])}</span>
-        <span className="main-hub-actions"><button type="button">{copy(["浏览", "Browse"])}</button><button type="button">{copy(["恢复默认", "Reset default"])}</button></span></div>
-    </>)}
-    {card(["打开", "Open"], <div className="settings-preview-row"><span>{copy(["数据、日志与配置目录", "Data, log and config folders"])}</span>
-      <span className="main-hub-actions"><button type="button">{copy(["打开数据", "Open data"])}</button><button type="button">{copy(["日志", "Logs"])}</button><button type="button">{copy(["配置", "Config"])}</button></span></div>)}
-    {card(["旧版数据", "Legacy data"], <div className="settings-preview-row"><span className="main-hub-muted">{copy(["未检测到旧版数据库。", "No legacy database detected."])}</span><span /></div>)}
-    {card(["剪贴板维护", "History cleanup"], <div className="settings-preview-row"><span>{copy(["清空历史记录", "Clear history"])}</span>
-      <span className="main-hub-actions"><button type="button">{copy(["清空非置顶", "Clear unpinned"])}</button><button type="button" className="is-danger">{copy(["清空全部", "Clear all"])}</button></span></div>)}
-  </>;
+  const data = () => {
+    const heading = (icon: NextIconName, label: Copy) => <span className="hub-data-title"><NextIcon name={icon} size={16} />{copy(label)}</span>;
+    const folderLink = (label: Copy) => <button type="button" className="hub-data-link" onClick={() => launch(copy(label))}>{copy(["打开目录", "Open folder"])}</button>;
+    const cancel = () => resetFolder ? setResetFolder(false) : setFolderDraft(null);
+    const preview = (action: "folder" | "clear") => {
+      if (action === "folder") {
+        setResetFolder(false);
+        setFolderDraft(null);
+      } else {
+        setClearScope(null);
+      }
+      setToast(copy(["设计预览不会修改数据", "Preview does not change data"]));
+    };
+    return <div className="hub-data">
+      {card(["数据位置", "Data location"], <>
+        <div className="settings-preview-row hub-data-current">
+          <div>
+            <div className="hub-data-heading">{heading("folder-open", ["历史、收藏和图片", "History, favorites and images"])}
+              <span className="hub-data-status">{copy(["使用旧版目录", "Using legacy folder"])}</span>
+            </div>
+            <div className="hub-data-path" title={SAMPLE_DATA_FOLDER}>
+              {!resetFolder && folderDraft?.trim() === SAMPLE_DATA_FOLDER ? copy(["留空使用默认目录", "Leave blank to use the default folder"])
+                : <>{folderDraft !== null && !resetFolder && copy(["当前目录 ", "Current folder "])}{SAMPLE_DATA_FOLDER}</>}
+            </div>
+          </div>
+          <div className="main-hub-actions">
+            {folderDraft === null && <button type="button" onClick={() => setFolderDraft(SAMPLE_DATA_FOLDER)}>{copy(["更改…", "Change…"])}</button>}
+            {folderLink(["数据目录", "Data folder"])}
+          </div>
+        </div>
+        {folderDraft !== null && <div className="settings-preview-row hub-data-editor">
+          {resetFolder ? <small>{copy(["恢复默认目录并重启？已有数据会保留在原目录。", "Restore the default folder and restart? Existing data stays in place."])}</small>
+            : <div className="main-hub-actions">
+              <input aria-label={copy(["数据位置", "Data folder"])} autoFocus value={folderDraft} onChange={(event) => setFolderDraft(event.target.value)}
+                onKeyDown={(event) => { if (event.key === "Escape" && !event.nativeEvent.isComposing) cancel(); }}
+                placeholder={copy(["留空使用内置默认", "Leave blank for the built-in location"])} />
+              <button type="button" onClick={() => setFolderDraft("D:\\ClipHost")}>{copy(["浏览…", "Browse…"])}</button>
+            </div>}
+          <div className="main-hub-actions">
+            {!resetFolder && <button type="button" className="hub-data-link" onClick={() => setResetFolder(true)}>{copy(["恢复默认", "Restore default"])}</button>}
+            <button type="button" onClick={cancel}>{copy(["取消", "Cancel"])}</button>
+            <button type="button" className="hub-data-save" onClick={() => preview("folder")}>{resetFolder ? copy(["恢复默认", "Restore default"]) : copy(["保存", "Save"])}</button>
+          </div>
+        </div>}
+        <div className="settings-preview-row">{heading("gear", ["配置文件", "Configuration"])}
+          <div className="main-hub-actions">{folderLink(["配置目录", "Config folder"])}</div></div>
+        <div className="settings-preview-row">{heading("file", ["运行日志", "Logs"])}
+          <div className="main-hub-actions">
+            <button type="button" className="hub-data-link" onClick={() => launch(copy(["最新日志", "Latest log"]))}>{copy(["查看最新", "View latest"])}</button>
+            <button type="button" className="hub-data-link" onClick={() => setToast(copy(["已复制日志（样例）", "Log copied (sample)"]))}>{copy(["复制日志", "Copy log"])}</button>
+            {folderLink(["日志目录", "Log folder"])}
+          </div>
+        </div>
+      </>)}
+      {card(["维护", "Maintenance"], <>
+        <div className="settings-preview-row">{heading("refresh", ["ClipHost", "ClipHost"])}
+          <div className="main-hub-actions"><button type="button" onClick={() => setToast(copy(["设计预览不会重启", "Preview does not restart"]))}>{copy(["重启程序", "Restart"])}</button></div>
+        </div>
+        <div className={clearScope ? "settings-preview-row hub-data-editor" : "settings-preview-row"}>
+          {heading("clipboard", ["剪贴板历史", "Clipboard history"])}
+          {clearScope && <small className="hub-data-warning">{clearScope === "unpinned"
+            ? copy(["清空所有非置顶记录？可在 5 秒内撤销，之后将永久删除。", "Clear all unpinned records? You have 5 seconds to undo before permanent deletion."])
+            : copy(["清空全部记录（含置顶）？可在 5 秒内撤销，之后将永久删除。", "Clear all records, including pinned items? You have 5 seconds to undo before permanent deletion."])}</small>}
+          <div className="main-hub-actions">
+            <button type="button" onClick={() => setClearScope(clearScope ? null : "unpinned")}>{clearScope ? copy(["取消", "Cancel"]) : copy(["清空非置顶", "Clear unpinned"])}</button>
+            <button type="button" className="is-danger" onClick={() => clearScope ? preview("clear") : setClearScope("all")}>{clearScope ? copy(["确认清空", "Confirm clear"]) : copy(["清空全部", "Clear all"])}</button>
+          </div>
+        </div>
+      </>)}
+    </div>;
+  };
 
   const help = () => {
     const current = HELP_ARTICLES.find((item) => item.id === article) ?? HELP_ARTICLES[0];
@@ -272,9 +337,33 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
     if (needle) return results();
     switch (page.id) {
       case "home": return home();
-      case "devices": return <GpuiAlignmentLanStage scenario="ready" settingsOnly settingsContent={
+      case "devices": return <GpuiAlignmentLanStage scenario="ready" settingsOnly accountOnline={accountPreview} settingsContent={running => <>
         <GpuiDeviceSyncSettingsPreview language={language} value={deviceSync} onChange={setDeviceSync} showDevices={false} />
-      } />;
+        {accountPreview && <section className="lan-connection-section">
+          <div className="lan-section-heading"><h3>{copy(["同账号设备", "Account devices"])}{running && <small>2</small>}</h3></div>
+          <div className="lan-card">
+            <div className="lan-row">
+              <span className="lan-row-text"><b>{copy(["同步到同账号设备", "Sync with account devices"])}</b>
+                <small>{!running ? copy(["开启互传后自动查找设备", "Turn on sharing to find devices"]) : !accountSync ? copy(["仅连接设备，不自动传输剪贴板", "Connect without syncing the clipboard"]) : deviceSync.enabled
+                  ? copy(["两端开启后同步上方所选内容", "Enable on both devices to sync selected content"])
+                  : copy(["剪贴板同步总开关已关闭", "Clipboard sync is paused"])}</small></span>
+              <button type="button" className={`lan-switch${accountSync ? " is-on" : ""}`} role="switch" aria-checked={accountSync}
+                aria-label={copy(["同步到同账号设备", "Sync with account devices"])} onClick={() => setAccountSync(!accountSync)}><span /></button>
+            </div>
+            {running && [copy(["书房电脑", "Study PC"]), copy(["出差笔记本", "Travel laptop"])].map((name, index) => {
+              const blocked = disconnected.includes(name);
+              return <div className="lan-row lan-paired-row" key={name}>
+                <span className="lan-tile"><NextIcon name={index ? "laptop" : "desktop"} size={18} /><i className={!index && !blocked ? "is-online" : ""} /></span>
+                <span className="lan-row-text"><b>{name}</b><small>{blocked ? copy(["已停止自动连接", "Auto-connect off"]) : index ?
+                  copy(["账号在线 · 暂未直连", "Online · No direct route"]) : copy(["已直连", "Connected directly"])}</small></span>
+                <button type="button" className="lan-text-button" onClick={() => setDisconnected(blocked ? disconnected.filter(x => x !== name) : [...disconnected, name])}>
+                  {blocked ? copy(["恢复连接", "Reconnect"]) : index ? copy(["忽略", "Ignore"]) : copy(["断开", "Disconnect"])}</button>
+              </div>;
+            })}
+          </div>
+          <p className="lan-section-note">{running ? copy(["支持跨网发现。传输需直连，如局域网或 VPN。", "Transfers need a direct route such as LAN or VPN."]) : copy(["在另一台电脑登录同一 Alinko 账号，无需输入配对码。", "Sign in to the same Alinko account on another PC. No code needed."])}</p>
+        </section>}
+      </>} />;
       case "textActions": return <div className="main-hub-subpage">
         <nav className="main-hub-breadcrumb" aria-label={copy(["设置位置", "Settings location"])}>
           <button type="button" onClick={() => { open("menu"); setMenuAnchor((current) => ({ id: "text-actions", generation: current.generation + 1 })); }}>{copy(["超级菜单", "Super menu"])}</button>
@@ -339,8 +428,10 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
     </aside>
     <main ref={bodyRef} className={embedded ? "main-hub-embed" : "settings-preview-body"}>{body()}</main>
     {footer ? <footer className="settings-preview-footer">
-      <span className="settings-preview-saved"><i className="main-hub-dot" />{copy(["修改后自动保存", "Auto-saved"])}</span>
-      <span /><button type="button" disabled>{copy(["撤销修改", "Undo"])}</button>
+      <span className="settings-preview-saved"><i className="main-hub-dot" />{page.id === "data" && !needle
+        ? copy(["更改数据位置需重启，已有数据不会自动迁移。", "Changing folders requires a restart. Existing data stays in place."])
+        : copy(["修改后自动保存", "Auto-saved"])}</span>
+      {(page.id !== "data" || needle) && <><span /><button type="button" disabled>{copy(["撤销修改", "Undo"])}</button></>}
     </footer> : null}
     {toast && <div className="main-hub-toast" role="status">{toast}</div>}
   </section>;

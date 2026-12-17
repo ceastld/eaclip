@@ -210,6 +210,8 @@ mod clipboard_sync_host;
 pub use clipboard_sync_host::RelayObservation;
 #[path = "device_sync_host.rs"]
 mod device_sync_host;
+#[path = "account_devices.rs"]
+pub(crate) mod account_devices;
 #[cfg(feature = "private-sync")]
 #[path = "device_sync_pull.rs"]
 mod device_sync_pull;
@@ -434,7 +436,6 @@ struct HostInner {
     vv_tab_pending: Option<PendingTextInstruction>,
     vv_tab_generation: u64,
     last_quicker_action_uri: Option<String>,
-    clipboard_actions: Arc<crate::quicker_action::ClipboardActionQueue>,
     /// C# `ClipDataService._cleanupTrigger` pending Sample tick.
     cleanup_pending: bool,
     last_cleanup_at: Instant,
@@ -1308,15 +1309,14 @@ impl HostState {
         // any monitor starts: every store user waits for it, startup does not.
         let defer_projection = store.is_document_store()
             && store.source_clip_count().map_err(|e| e.to_string())? <= i64::from(config.max_item_size);
-        if !defer_projection {
+        let startup_history_limit = if defer_projection {
+            config.max_item_size
+        } else {
             store.finish_projection().map_err(|e| e.to_string())?;
-            if store.is_document_store() || store.is_core_store() {
-                // Reusing an old database is not permission to prune existing history,
-                // even when its persisted limit is below the current record count.
-                // An explicit settings change can lower the limit through confirmation.
-                config.max_item_size = config.max_item_size.max(store.counts().map_err(|e| e.to_string())?.0);
-            }
-        }
+            // Never prune existing history on startup, even when the saved limit is
+            // below the current count. Users can lower the limit in settings.
+            config.max_item_size.max(store.counts().map_err(|e| e.to_string())?.0)
+        };
         let store = Arc::new(Mutex::new(store));
         if defer_projection {
             let (locked_tx, locked_rx) = std::sync::mpsc::channel();
@@ -1343,6 +1343,7 @@ impl HostState {
         if apply_csharp_clip_config_post_init(&mut config) {
             let _ = save_clip_config(&paths.configs.join("ClipConfig.json"), &config);
         }
+        config.max_item_size = startup_history_limit;
         let enable_no_focus_mode = config.enable_no_focus_mode;
         let allow_dup = Arc::new(AtomicBool::new(config.allow_duplicate_copy));
         let monitor_on = Arc::new(AtomicBool::new(config.clip_monitor_on));
@@ -1397,6 +1398,7 @@ impl HostState {
         let identity = LanIdentity::load_or_create(&paths.configs.join("LanShare").join("identity.json"));
         tracing::info!(elapsed_ms = identity_started.elapsed().as_millis(), "LAN identity initialized");
         let mut lan = LanRuntime {
+            links: Default::default(),
             identity,
             enabled: false,
             alias: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "ClipHost-Tauri".into()),
@@ -1436,7 +1438,8 @@ impl HostState {
             // or observe the user's clipboard. Persisted sync state stays intact.
             lan.enabled = false;
             clipboard_sync.raw_enabled.store(false, Ordering::Relaxed);
-        } else if (clipboard_sync.state.lock().durable.enabled || device_sync_ready) && !lan.enabled {
+        } else if (clipboard_sync.state.lock().durable.enabled || device_sync_ready)
+            && !lan.enabled && lan.links.preference != Some(false) {
             lan.enabled = true;
             lan.save_settings()?;
         }
@@ -1703,7 +1706,6 @@ impl HostState {
                 vv_tab_pending: None,
                 vv_tab_generation: 0,
                 last_quicker_action_uri: None,
-                clipboard_actions: Arc::new(crate::quicker_action::ClipboardActionQueue::default()),
                 cleanup_pending: false,
                 file_history: Arc::new(Mutex::new(crate::file_history::VisibleFileHistory::default())),
                 last_cleanup_at: Instant::now(),
@@ -2326,12 +2328,13 @@ impl HostState {
         let Some(payload) = self.load_lan_payload(message_id) else {
             return;
         };
-        let peer = self
-            .lan
-            .lock()
-            .discovered
-            .get(device_id)
-            .cloned();
+        // A queued transfer cannot follow a device across accounts or a
+        // manual re-pairing. Old deliveries without a binding are manual.
+        let binding = payload["deliveries"].as_array().into_iter().flatten()
+            .find(|d| d["id"] == delivery_id).and_then(|d| d["accountBinding"].as_str());
+        let peer = self.lan.lock().discovered.get(device_id)
+            .filter(|peer| peer.trusted() && peer.account_key.as_deref()
+                .map(crate::lan::sha256_utf8_hex).as_deref() == binding).cloned();
         let Some(peer) = peer else {
             let _ = self.map_lan_delivery(delivery_id, |delivery| {
                 let attempts = delivery.get("attemptCount").and_then(|v| v.as_i64()).unwrap_or(1);
@@ -6704,8 +6707,13 @@ impl HostState {
             let mut lan = self.lan.lock();
             let previous = lan.clone();
             lan.apply_device_preferences(params)?;
+            if let Err(error) = lan.links.apply(params) {
+                *lan = previous;
+                return Err(error);
+            }
             if let Some(enabled) = params.get("enabled").and_then(|v| v.as_bool()) {
                 lan.enabled = enabled;
+                lan.links.preference = Some(enabled);
             }
             if let Some(alias) = params.get("deviceAlias").and_then(|v| v.as_str()) {
                 lan.alias = crate::lan::LanRuntime::normalize_alias(alias);
@@ -6737,8 +6745,18 @@ impl HostState {
             }
             if lan.enabled != previous.enabled || lan.port != previous.port {
                 self.lan_listener_error.lock().take();
+                lan.links.wake.notify_one();
+            }
+            if !lan.enabled {
+                lan.discovered.retain(|_, peer| peer.account_key.is_none());
+            } else if let Some(id) = params["accountBlock"].as_str() {
+                lan.discovered.retain(|k, peer| k != id || peer.account_key.is_none());
+            }
+            if params.get("accountUnblock").is_some() {
+                lan.links.probe.notify_one();
             }
         }
+        self.refresh_account_sync();
         let _ = self.clipboard_sync.devices.changes.send(());
         Ok(self.lan_status())
     }
@@ -6777,10 +6795,15 @@ impl HostState {
     }
 
     pub fn lan_info(&self) -> Value {
+        self.lan_info_for_peer(None)
+    }
+
+    pub fn lan_info_for_peer(&self, authorization: Option<&str>) -> Value {
         let lan = &self.lan.lock();
-        let value = serde_json::to_value(lan.discovery_packet("announce")).unwrap_or(Value::Null);
-        #[cfg(feature = "private-sync")]
-        let mut value = value;
+        let mut value = serde_json::to_value(lan.discovery_packet("announce")).unwrap_or(Value::Null);
+        if let Some(key) = lan.links.verified_key(authorization).filter(|_| lan.enabled) {
+            value["accountKey"] = json!(key);
+        }
         #[cfg(feature = "private-sync")]
         { value["capabilities"] = json!(["text", "image", "pull"]); }
         value
@@ -6860,6 +6883,7 @@ impl HostState {
             lan.discovered.insert(
             device_id.clone(),
             crate::lan::LanDiscoveredPeer {
+                account_key: None,
                 clipboard_transport: transport,
                 device_id: device_id.clone(),
                 alias,
@@ -6951,6 +6975,7 @@ impl HostState {
             lan.discovered.insert(
             device_id.clone(),
             crate::lan::LanDiscoveredPeer {
+                account_key: None,
                 clipboard_transport: crate::lan::ClipboardTransport::Push,
                 device_id: device_id.clone(),
                 alias,
@@ -6992,7 +7017,7 @@ impl HostState {
         self.require_external_effects("discover or contact LAN peers")?;
         // C# `DiscoverPeersAsync` requires `_runtime.IsRunning` (HTTPS listener up).
         if !self.lan_running.load(Ordering::Relaxed) {
-            return Err("请先启用局域网互传。".into());
+            return Err("请先开启设备互传。".into());
         }
         self.lan.lock().pending_kind = Some("query".into());
         thread::sleep(crate::lan::DISCOVER_REPLY_WAIT);
@@ -7018,7 +7043,7 @@ impl HostState {
             .lock()
             .discovered
             .values()
-            .filter(|peer| peer.trusted() && !peer.is_pull())
+            .filter(|peer| peer.account_key.is_none() && peer.trusted() && !peer.is_pull())
             .cloned()
             .collect();
         let probes = paired.into_iter().filter_map(|peer| {
@@ -7148,6 +7173,15 @@ impl HostState {
         self.require_external_effects("change paired LAN identities")?;
         let id = req_id(params).or_else(|_| req_str(params, "deviceId"))?;
         let mut lan = self.lan.lock();
+        let account = lan.links.has_device(&id);
+        if account {
+            drop(lan);
+            self.lan_config_update(&json!({"accountBlock":id}))?;
+            lan = self.lan.lock();
+            if !lan.discovered.get(&id).is_some_and(|peer| peer.paired) {
+                return Ok(json!({"ok":true}));
+            }
+        }
         let ok = lan.update_peers(|lan| Ok(lan.forget(&id)))?;
         drop(lan);
         self.device_sync_forget_peer(&id)?;
@@ -7392,7 +7426,7 @@ impl HostState {
     pub fn lan_send(&self, params: &Value) -> Result<Value, String> {
         self.require_external_effects("send or upload LAN content")?;
         if !self.lan.lock().enabled {
-            return Err("请先启用局域网互传。".into());
+            return Err("请先开启设备互传。".into());
         }
         let conversation = params
             .get("conversationId")
@@ -7454,6 +7488,7 @@ impl HostState {
                 json!({
                     "id": format!("{id}:{}", peer.device_id),
                     "targetDeviceId": peer.device_id,
+                    "accountBinding": peer.account_key.as_deref().map(crate::lan::sha256_utf8_hex),
                     "targetAlias": peer.alias,
                     "status": "queued",
                     "attemptCount": 0,
@@ -10224,6 +10259,11 @@ impl HostState {
         super_menu_detail_unlocked(&inner)
     }
 
+    /// Current display settings, without rebuilding the active menu or copying its rows.
+    pub fn super_menu_style(&self) -> Value {
+        crate::menu_api::style_from_config(&self.inner.lock().extras.menu_global)
+    }
+
     /// WebView `kind=clipSuperMenu` messages (C# overlay postMessage).
     pub fn super_menu_web_action(&self, body: &Value) -> Value {
         let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("");
@@ -11492,28 +11532,6 @@ impl HostState {
         Ok(())
     }
 
-    fn maybe_run_clip_changed_action(&self, item: &ClipRecord) {
-        let (action_id, queue) = {
-            let inner = self.inner.lock();
-            (inner.config.clip_changed_action_id.clone(), inner.clipboard_actions.clone())
-        };
-        if action_id.trim().is_empty() { return; }
-        let summary = item.csharp_summary();
-        let host = self.clone();
-        if let Err(error) = queue.submit(move || {
-            if let Err(error) = host.run_quicker_action(&action_id, &summary) {
-                host.report_clip_changed_action_failure(&error);
-            }
-        }) {
-            self.report_clip_changed_action_failure(&error);
-        }
-    }
-
-    fn report_clip_changed_action_failure(&self, error: &str) {
-        tracing::warn!(%error, "Clipboard change action failed; clipboard item remains saved");
-        self.popup_warning(&crate::trf!("剪贴内容已保存，Quicker 动作未启动：{error}", "Clipboard content saved; Quicker action could not start: {error}"));
-    }
-
     fn copy_toast_placement_token(raw: &str) -> &'static str {
         match raw.replace(['_', '-'], "").to_ascii_lowercase().as_str() {
             "topright" => "top-right",
@@ -11723,9 +11741,8 @@ impl HostState {
     }
 
     fn on_clipboard_item_saved(&self, item: &ClipRecord) {
-        // C# CollectClipItem: copy toast after save; clip-changed action is independent.
+        // 旧配置仍可往返保存，采集后的通知不会把剪贴内容交给外部动作。
         self.maybe_show_copy_toast(item);
-        self.maybe_run_clip_changed_action(item);
     }
 
     pub fn menu_set_value(&self, session_id: &str, node_id: &str) -> Result<Value, String> {
@@ -19090,11 +19107,11 @@ mod tests {
         std::env::set_var("CLIPHOST_TAURI_HEADLESS", "1");
         let dir = tempdir().unwrap();
         let host = HostState::open(AppPaths::from_data_root(dir.path().join("BetterClipTauri")), 28965).unwrap();
-        assert_eq!(host.lan_discover().unwrap_err(), "请先启用局域网互传。");
+        assert_eq!(host.lan_discover().unwrap_err(), "请先开启设备互传。");
         let err = host.lan_send(&json!({ "text": "nobody" })).unwrap_err();
-        assert!(err.contains("请先启用局域网互传"), "{err}");
+        assert!(err.contains("请先开启设备互传"), "{err}");
         host.lan_config_update(&json!({ "enabled": true })).unwrap();
-        assert_eq!(host.lan_discover().unwrap_err(), "请先启用局域网互传。");
+        assert_eq!(host.lan_discover().unwrap_err(), "请先开启设备互传。");
         let err = host.lan_send(&json!({ "text": "nobody" })).unwrap_err();
         assert!(err.contains("还没有已配对设备"), "{err}");
 
@@ -19214,7 +19231,7 @@ mod tests {
         assert!(added.is_ok());
         assert!(deleted.is_ok());
         // This fixture does not enable LAN or start any network listener.
-        assert_eq!(sent.unwrap_err(), "请先启用局域网互传。");
+        assert_eq!(sent.unwrap_err(), "请先开启设备互传。");
     }
 
     #[test]
@@ -24715,31 +24732,27 @@ mod tests {
     }
 
     #[test]
-    fn handle_clipboard_runs_clip_changed_action() {
+    fn legacy_clip_changed_action_keeps_notifications_without_shell_launch() {
         crate::clipboard::force_headless(true);
-        std::env::set_var("CLIPHOST_TAURI_HEADLESS", "1");
         let dir = tempdir().unwrap();
         let host = HostState::open(AppPaths::from_data_root(dir.path().join("BetterClipTauri")), 28965).unwrap();
-        host.settings_form_update(&json!({
-            "configId": "clip",
-            "values": {
-                "clipChangedActionId": "changed-action-id",
-                "ShowCopyMessage": true
-            }
-        }))
-        .unwrap();
+        let mut legacy = serde_json::to_value(&host.inner.lock().config).unwrap();
+        legacy.as_object_mut().unwrap().remove("clipChangedActionId");
+        legacy["ClipChangedActionId"] = json!("changed-action-id");
+        legacy["showCopyMessage"] = json!(true);
+        host.inner.lock().config = serde_json::from_value(legacy).unwrap();
+        assert_eq!(host.config_get()["clipChangedActionId"], "changed-action-id");
+        let (launched, calls) = mpsc::channel();
+        host.set_shell_open_runner(move |_| { let _ = launched.send(()); Ok(()) });
+        let _ = host.drain_push_events();
         let _guard = crate::clipboard::install_test_snapshot(ClipboardSnapshot {
             text: Some("clip-changed-body".into()),
             ..ClipboardSnapshot::default()
         });
         let captured = host.handle_clipboard().unwrap();
         assert_eq!(captured["captured"], true);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while host.inner.lock().last_quicker_action_uri.is_none() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
-        let uri = host.inner.lock().last_quicker_action_uri.clone().unwrap();
-        assert_eq!(uri, "quicker:runaction:changed-action-id?clip-changed-body");
+        assert!(host.drain_push_events().iter().any(|(name, event)|
+            name == "clipChanged" && event["items"][0]["id"] == captured["id"]));
         assert_eq!(host.inner.lock().toast.visible, true);
         assert_eq!(
             host.inner.lock().toast.last_item_id.as_deref(),
@@ -24761,65 +24774,63 @@ mod tests {
             text: Some("no-toast-body".into()),
             ..ClipboardSnapshot::default()
         });
-        host.handle_clipboard().unwrap();
+        let second = host.handle_clipboard().unwrap();
+        assert_eq!(second["captured"], true);
         assert_eq!(host.inner.lock().toast.visible, false);
         assert!(host.take_toast_push().is_none());
+        let store = host.store();
+        for (result, body) in [(&captured, "clip-changed-body"), (&second, "no-toast-body")] {
+            let item = store.lock().get_clip(result["id"].as_str().unwrap()).unwrap();
+            assert_eq!(item.body_text.as_deref(), Some(body));
+        }
+        assert_eq!(host.config_get()["clipChangedActionId"], "changed-action-id");
+        assert!(matches!(calls.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout)));
+        assert!(host.inner.lock().last_quicker_action_uri.is_none());
     }
 
-    #[test]
-    fn quicker_launch_pending_callback_does_not_block_saving_later_copies() {
+    #[tokio::test]
+    async fn legacy_clip_changed_action_does_not_dispatch_to_connected_peer() {
+        use tokio::io::AsyncWriteExt;
+
         crate::clipboard::force_headless(true);
         let dir = tempdir().unwrap();
         let host = HostState::open(AppPaths::from_data_root(dir.path().join("BetterClipTauri")), 28965).unwrap();
-        host.inner.lock().config.clip_changed_action_id = "capture-first".into();
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let release_rx = Mutex::new(release_rx);
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let observed = calls.clone();
-        host.set_shell_open_runner(move |uri| {
-            observed.lock().push(uri.to_string());
-            if uri.contains("capture-first?") {
-                entered_tx.send(()).unwrap();
-                release_rx.lock().recv_timeout(Duration::from_secs(15)).unwrap();
-                Err("callback launch rejected".into())
-            } else { Ok(()) }
-        });
-        let capture = host.clone();
-        let (saved_tx, saved_rx) = mpsc::channel();
-        let pending = thread::spawn(move || {
-            let _snapshot = crate::clipboard::install_test_snapshot(ClipboardSnapshot {
-                text: Some("first captured text".into()), ..ClipboardSnapshot::default()
-            });
-            saved_tx.send(capture.handle_clipboard()).unwrap();
-        });
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let saved = saved_rx.recv_timeout(Duration::from_secs(2));
-        let later = if saved.is_ok() {
-            host.inner.lock().config.clip_changed_action_id = "capture-next".into();
-            let _snapshot = crate::clipboard::install_test_snapshot(ClipboardSnapshot {
-                text: Some("second captured text".into()), ..ClipboardSnapshot::default()
-            });
-            Some(host.handle_clipboard().unwrap())
-        } else { None };
-        release_tx.send(()).unwrap();
-        pending.join().unwrap();
-        let first = saved.expect("slow optional action blocked the capture caller").unwrap();
-        let second = later.unwrap();
-        assert_eq!(first["captured"], true);
-        assert_eq!(second["captured"], true);
-        let store = host.inner.lock().store.clone();
-        assert_eq!(store.lock().get_clip(first["id"].as_str().unwrap()).unwrap().body_text.as_deref(), Some("first captured text"));
-        assert_eq!(store.lock().get_clip(second["id"].as_str().unwrap()).unwrap().body_text.as_deref(), Some("second captured text"));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while host.inner.lock().last_quicker_action_uri.as_deref() != Some("quicker:runaction:capture-next?second captured text") && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(host.inner.lock().last_quicker_action_uri.as_deref(), Some("quicker:runaction:capture-next?second captured text"));
-        assert_eq!(*calls.lock(), ["quicker:runaction:capture-first?first captured text", "quicker:runaction:capture-next?second captured text"]);
-        let warning = host.take_toast_push().unwrap();
-        assert_eq!(warning["kind"], "warning");
-        assert!(warning["message"].as_str().unwrap().contains("callback launch rejected"));
+        let capture = {
+            let mut inner = host.inner.lock();
+            inner.config.clip_changed_action_id = "legacy-callback".into();
+            inner.config.show_copy_message = true;
+            inner.capture.clone()
+        };
+        let (launched, calls) = mpsc::channel();
+        host.set_shell_open_runner(move |_| { let _ = launched.send(()); Ok(()) });
+
+        // 仅在内存中连接一个能接收旧回调的对端，确认保存通知不会发送动作或正文。
+        let (server, mut peer) = tokio::io::duplex(65536);
+        let serving = tokio::spawn(crate::quicker_rpc::serve(
+            server, host.quicker_rpc(), "fixture",
+            Arc::new(crate::pipe_rpc::StopSignal::default()), Arc::new(|_| None),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut response = crate::quicker_rpc::read_message(&mut peer).await.unwrap().unwrap();
+            response.type_name = "response".into();
+            response.method = None;
+            response.payload = Some(json!("pong"));
+            peer.write_all(&crate::pipe_rpc::encode_frame(&response).unwrap()).await.unwrap();
+            while host.quicker_rpc.select().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+
+        let item = ClipRecord::new_text("monitor callback fixture", "fixture.exe");
+        let saved = host.store().lock().persist_capture(&item, false, |_| false).unwrap();
+        capture.notify_captured(saved.clone());
+        assert_eq!(host.take_toast_push().unwrap()["clipItem"]["id"], saved.id);
+        assert!(tokio::time::timeout(Duration::from_millis(100),
+            crate::quicker_rpc::read_message(&mut peer)).await.is_err());
+        assert!(matches!(calls.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(host.inner.lock().last_quicker_action_uri.is_none());
+        drop(peer);
+        serving.await.unwrap().unwrap();
     }
 
     #[test]

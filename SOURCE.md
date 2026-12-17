@@ -30,6 +30,22 @@ cargo build --locked --release -p cliphost-gpui --bin cliphost-gpui --target x86
 
 [Host Bridge IDL](tools/host-bridge/README.md) 管理 Rust 与 WebView 预览共用的接口名。`frontend/` 提供 UI 设计预览和 Tauri 回退界面，`ui-design/` 提供共享外观和素材。
 
+## 选图收藏的离线验证
+
+在仓库根运行 `node --test tests/omnitrigger-favorite.test.mjs tests/omnitrigger-setup.test.mjs`，检查动作、拒绝路径和离线生成的 ZIP。使用 Node.js 22.2 以上。
+
+要在 Windows 验证实际 CLI、隔离宿主与数据库，另开一个临时 PowerShell 进程，在 `host/` 运行下列命令。测试只启用临时数据目录的专用管道，使用合成 PNG 和模拟选区。脚本会丢弃一次真实保存回执，验证动作只查一次、没有重复写入或释放文件。另测进程号变化、图片被替换、移除源文件后核对收藏以及同一请求的幂等性。
+
+```powershell
+cargo build --locked -p cliphost-cli --bin eaclip-cli
+if ($LASTEXITCODE -ne 0) { throw 'CLI 构建失败' }
+$target = (cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json).target_directory
+$env:EACLIP_TEST_CLI = Join-Path $target 'debug/eaclip-cli.exe'
+$env:EACLIP_TEST_ADAPTER = (Resolve-Path -LiteralPath ../tools/omnitrigger-favorite/roundtrip.mjs).Path
+$env:CLIPHOST_TAURI_VERB_PIPE = '1'
+cargo test --locked -p cliphost-core --lib -- favorite_image_real_cli_roundtrip favorite_image_node_adapter_roundtrip --ignored --nocapture --test-threads=1
+```
+
 ## 账号与同步开发
 
 Windows 原生宿主的 Alinko 登录、会话恢复和同步任务身份约定见 [Alinko 账号](host/docs/alinko-account.md)。

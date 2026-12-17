@@ -4,6 +4,14 @@
 
 0.31.18、0.31.19、0.31.20、0.31.22、0.31.25、0.31.27 以及 0.32.9 是未公开发布的候选版本，其内容分别由 0.31.21、0.31.23、0.31.26、0.31.28 和 0.32.10 承接，因此不单独列出。
 
+## 0.32.20（2026-12-17）
+
+[版本说明](../release-notes/rust-v0.32.20.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.20) · Windows x64
+
+- [同账号设备](usage.md#连接同账号设备)可以跨网络发现彼此，支持直连互传和按需开启的剪贴板同步。
+- 支持用 [RaiShot](raishot.md) 识别图片文字并收藏、贴图或编辑。提供独立命令行工具，可从[本地 PNG 创建收藏](favorite-image.md)。
+- 精简数据管理页面，超级菜单支持实时调整显示尺寸。聚合搜索只查本机历史与收藏，复制时不再自动运行旧版配置的 Quicker 动作。
+
 ## 0.32.19（2026-12-17）
 
 [版本说明](../release-notes/rust-v0.32.19.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.19) · Windows x64

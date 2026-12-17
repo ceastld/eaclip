@@ -2132,8 +2132,8 @@ impl LanManagementPage {
                 if show_error && !this.status.is_object() {
                     this.error = Some(
                         tr(
-                            "读取局域网互传状态失败",
-                            "Failed to load LAN sharing status",
+                            "读取设备互传状态失败",
+                            "Failed to load device sharing status",
                         )
                         .into(),
                     );

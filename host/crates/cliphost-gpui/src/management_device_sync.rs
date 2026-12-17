@@ -64,12 +64,13 @@ impl LanManagementPage {
     pub(super) fn sync_toggle_value(&self, id: &str) -> Option<bool> {
         Some(match id.strip_prefix("overlay:sync:")? {
             "enabled" => self.device_sync["enabled"] == true,
+            "account" => self.status["accountSyncEnabled"] == true,
             "receivedFilesToHistory" => self.status["receivedFilesToHistory"] == true,
             _ => return None,
         })
     }
 
-    fn sync_switch(
+    pub(super) fn sync_switch(
         &mut self,
         id: String,
         on: bool,
@@ -186,8 +187,8 @@ impl LanManagementPage {
             tr("正在读取…", "Loading…")
         } else {
             tr(
-                "与已配对设备自动同步",
-                "Sync automatically with paired devices",
+                "手动配对的设备默认参与同步",
+                "Manually paired devices sync by default",
             )
         };
         let mut settings = rsx! {

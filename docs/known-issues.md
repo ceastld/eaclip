@@ -6,7 +6,7 @@
 
 ### 安全软件与签名
 
-- 程序**尚未配置可信发布者代码签名**，部分安全软件可能告警。0.31.15 起已去掉跨进程加载 DLL 等容易被误报的做法，但尚未取得卡巴斯基复测确认。建议只从 [eaclip Releases](https://github.com/ceastld/eaclip/releases) 或「剪贴板 n10」获取，并核对 SHA-256。
+- 程序**尚未配置可信发布者代码签名**，部分安全软件可能告警。0.31.15 起已去掉跨进程加载 DLL 等容易被误报的做法，但尚未取得卡巴斯基复测确认。建议通过 [eaclip Releases](https://github.com/ceastld/eaclip/releases) 或 Quicker [剪贴板](https://getquicker.net/Sharedaction?code=9ec53d43-5539-4571-6886-08d8c752bfcb) 获取，并核对 SHA-256。
 
 ### ARM64
 
@@ -75,6 +75,6 @@
 
 > 待确认：上述 0.30.x 问题在 0.31.x 中是否都已不再出现（多数源于 WebView / .NET 宿主，但未逐项复测）。
 
-## legacy 0.8.x（「剪贴板」稳定版 / 「剪贴板 pre」）
+## Legacy 0.8.x（历史版本）
 
 与本产品是不同的程序。与企业微信共存时的卡死 / 闪退有长期跟踪（[#105](https://github.com/QuickerHub/cea-action-issues/issues/105)），根因尚未确认。这类问题请转给作者。

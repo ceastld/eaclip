@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "title": "CeaBox",
-  "description": "固定虚构样例，仅用于搜索界面设计，不读取用户收藏、剪贴板或动作。",
+  "description": "固定虚构样例，仅用于搜索界面设计，不读取用户收藏或剪贴板。",
   "defaultItemIds": [
     "favorite-project-docs",
     "favorite-project-notes",
@@ -32,7 +32,7 @@
       "kind": "text",
       "title": "项目会议记录",
       "subtitle": "已整理 · 本周需求评审结论",
-      "content": "Atlas 项目 · 需求评审\n\n1. 搜索结果同时展示收藏、剪贴板和动作。\n2. 同等匹配时优先展示收藏，保留内容来源。\n3. 下次评审确认窄窗口和键盘操作。\n\n待办：整理项目文档，补充交付清单。",
+      "content": "Atlas 项目 · 需求评审\n\n1. 搜索结果同时展示收藏和剪贴板历史。\n2. 同等匹配时优先展示收藏，保留内容来源。\n3. 下次评审确认窄窗口和键盘操作。\n\n待办：整理项目文档，补充交付清单。",
       "context": "工作 / Atlas / 会议记录",
       "time": "常用",
       "aliases": ["xiangmu", "xiangmuhuiyi", "huiyijilu", "hyjl", "meeting"]
@@ -157,39 +157,6 @@
       "context": "文件资源管理器 · 演示资料 / 交付",
       "time": "昨天 17:48",
       "aliases": ["jiaofu", "shuoming", "wenjian", "pdf", "delivery"]
-    },
-    {
-      "id": "action-open-project",
-      "source": "action",
-      "kind": "action",
-      "title": "打开项目目录",
-      "subtitle": "动作 · 定位 Atlas 的本地工作目录",
-      "content": "工作目录：E:\\演示资料\\Atlas\n\n在文件资源管理器中打开项目目录，方便查找需求文档、设计素材与交付文件。",
-      "context": "工作效率",
-      "time": "常用动作",
-      "aliases": ["xiangmu", "dakai", "xiangmumulu", "dkxm", "open", "project"]
-    },
-    {
-      "id": "action-meeting-summary",
-      "source": "action",
-      "kind": "action",
-      "title": "整理会议纪要",
-      "subtitle": "动作 · 将项目笔记整理成固定格式",
-      "content": "将项目评审中的临时记录整理成统一格式：\n\n会议结论\n待办事项与负责人\n下一次评审时间",
-      "context": "文本处理",
-      "time": "最近使用",
-      "aliases": ["huiyi", "jiyao", "xiangmu", "meeting", "summary"]
-    },
-    {
-      "id": "action-project-check",
-      "source": "action",
-      "kind": "action",
-      "title": "运行项目检查",
-      "subtitle": "动作 · 查看构建与检查的示例步骤",
-      "content": "项目检查步骤\n1. 检查代码格式与类型。\n2. 验证固定样例。\n3. 汇总检查结果，写入项目记录。",
-      "context": "开发工具",
-      "time": "最近使用",
-      "aliases": ["xiangmu", "jiancha", "yunxing", "project", "check"]
     }
   ]
 }

@@ -398,7 +398,7 @@ export function GpuiAlignmentNextStage(props: NextStageProps): JSX.Element {
           <button type="button" aria-label={editorOpen ? "关闭编辑" : "打开编辑"} title={editorOpen ? "关闭编辑" : "打开编辑"}
             aria-pressed={!!editorOpen} className={editorOpen ? "is-active" : undefined} onClick={onToggleEditor}><NextIcon name="panel-right" /></button>
           <button type="button" aria-label="超级菜单" title="超级菜单" onClick={onOpenSuperMenu}><NextIcon name="all" /></button>
-          <button type="button" aria-label="局域网互传" title="局域网互传" aria-pressed={!!props.lanOpen} className={props.lanOpen ? "is-active" : undefined} onClick={onOpenLan}><NextIcon name="desktop" /></button>
+          <button type="button" aria-label="设备互传" title="设备互传" aria-pressed={!!props.lanOpen} className={props.lanOpen ? "is-active" : undefined} onClick={onOpenLan}><NextIcon name="desktop" /></button>
           <GpuiListSettingsPopover value={listSettings} onChange={setListSettings} phraseColumn={props.phraseColumn} initiallyOpen={props.listSettingsInitiallyOpen} onMoreSettings={props.onOpenSettings} Icon={NextIcon} />
           {titlebarSearch && <button type="button" aria-label="设置" title="设置（含帮助与关于）" onClick={props.onOpenSettings}><NextIcon name="gear" /></button>}
         </footer>

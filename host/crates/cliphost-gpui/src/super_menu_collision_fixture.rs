@@ -496,7 +496,10 @@ fn open_menu_settings(
         configure(menu, window, Scenario {
             name: "in-menu-settings", width: 900., anchor_x: 12., depth: 1,
         }, cx)?;
-        menu.settings_switch_bounds.borrow_mut().clear();
+        // Collision cases force a 280 DIP column. Settings start with the
+        // persisted dimensions, as they do when opening a real menu.
+        menu.state["style"] = menu.host.super_menu_style();
+        menu.settings_control_bounds.borrow_mut().clear();
         let size = (f32::from(window.viewport_size().width), f32::from(window.viewport_size().height));
         let gear = strip_gear_rect(menu.strip_rect(size));
         Ok(point(px(gear.x + gear.width / 2.), px(gear.y + gear.height / 2.)))
@@ -515,7 +518,7 @@ fn click_thumbnail_setting(
     draw(handle, cx)?;
     let (at, before) = handle.update(cx, |menu, _, _| -> anyhow::Result<_> {
         let key = menu.session.as_ref().context("No settings menu session")?;
-        let rect = menu.settings_switch_bounds.borrow().get(&1).copied()
+        let rect = menu.settings_control_bounds.borrow().get(&1).copied()
             .context("Window-thumbnail switch was not painted")?;
         let value = menu.settings_values.get(&("menu_global", "ShowWindowThumbnail".to_string()))
             .and_then(Value::as_bool).context("Missing live thumbnail setting")?;
@@ -525,6 +528,54 @@ fn click_thumbnail_setting(
     ensure!(handle.update(cx, |menu, _, _| menu.busy && menu.category_task.is_some())?,
         "Actual switch click did not schedule the menu rebuild");
     Ok(before)
+}
+
+fn check_live_dimensions(
+    handle: WindowHandle<SuperMenuWindow>, config_path: &Path, cx: &mut impl gpui::AppContext,
+) -> anyhow::Result<Value> {
+    draw(handle, cx)?;
+    let (session, entry, initial_height) = handle.update(cx, |menu, _, cx| {
+        menu.columns.push(Column::from_page("collision-0-0".into(), "children", 280., &page(1, 2)));
+        cx.notify();
+        (menu.session.clone(), menu.columns[1].entry, menu.row_bounds.borrow()[&(0, 0)].size.height)
+    })?;
+    for (key, style, start, step, clicks) in [
+        ("MenuFontSize", "menuFontSize", 12, 1, 7),
+        ("MenuMaxWidth", "menuMaxWidth", 300, 10, 4),
+    ] {
+        let index = super::GENERAL_SETTINGS.iter().position(|spec| spec.key == key).unwrap();
+        let rect = handle.update(cx, |menu, _, _| menu.settings_control_bounds.borrow()[&index])?;
+        // Reuse the original coordinates, as for repeated clicks without moving the mouse.
+        for i in 1..=clicks + 1 {
+            let decrease = i > clicks;
+            let x = if decrease { rect.left() + px(13.) } else { rect.right() - px(13.) };
+            dispatch_left_click(handle, point(x, rect.center().y), cx)?;
+            // Also exercise two presses delivered within a single frame.
+            if i != 2 { draw(handle, cx)?; }
+            let expected = f64::from(start + step * if decrease { clicks - 1 } else { i });
+            handle.update(cx, |menu, _, _| -> anyhow::Result<()> {
+                ensure!(menu.settings_open && menu.settings_general && !menu.busy
+                    && menu.category_task.is_none() && menu.session == session
+                    && menu.columns.get(1).is_some_and(|col| col.entry == entry),
+                    "{key} click {i} dismissed the editor or recreated the menu");
+                let actual = menu.settings_control_bounds.borrow()[&index];
+                ensure!(actual == rect, "{key} control moved from {rect:?} to {actual:?}");
+                ensure!(menu.setting_value(&super::GENERAL_SETTINGS[index]).as_f64() == Some(expected)
+                    && menu.state["style"][style].as_f64() == Some(expected), "{key} click {i} lost its preview");
+                Ok(())
+            })??;
+        }
+    }
+    let saved: Value = serde_json::from_slice(&fs::read(config_path)?)?;
+    ensure!(saved["MenuFontSize"].as_f64() == Some(18.) && saved["MenuMaxWidth"].as_f64() == Some(330.),
+        "Menu dimensions were not saved");
+    handle.update(cx, |menu, _, _| {
+        let height = menu.row_bounds.borrow()[&(0, 0)].size.height;
+        let width = menu.column_rects.borrow()[&0].width;
+        ensure!(height > initial_height && width == 330., "Painted menu dimensions did not change");
+        Ok(json!({"name":"in-menu-live-dimensions","passed":true,"fontSize":18,"width":width,
+            "heightBefore":f32::from(initial_height),"heightAfter":f32::from(height)}))
+    })?
 }
 
 fn finish_thumbnail_setting(
@@ -837,6 +888,13 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
                 Timer::after(Duration::from_millis(200)).await;
                 click_category_control(handle, (84., 21.), cx)?;
                 ensure!(handle.update(cx, |menu, _, _| menu.settings_general)?, "General tab not selected");
+                let dimensions = check_live_dimensions(handle, &settings_file, cx)?;
+                dispatch_left_click(handle, point(px(5.), px(5.)), cx)?;
+                ensure!(handle.update(cx, |menu, _, _| !menu.settings_open && menu.session.is_some())?,
+                    "Outside click should close just the settings panel");
+                open_menu_settings(handle, cx)?;
+                Timer::after(Duration::from_millis(200)).await;
+                click_category_control(handle, (84., 21.), cx)?;
                 // Hide Bookmarks, Favorites, Files and Clipboard. Only hiding
                 // the current Window tab should require a new core session.
                 for offset in [(64., 124.), (272., 90.), (170., 90.), (272., 124.)] {
@@ -858,12 +916,14 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
                 click_category_control(handle, (64., 90.), cx)?;
                 let config: Value = serde_json::from_slice(&fs::read(&settings_file)?)?;
                 ensure!(config["VisibleCategories"] == "window,text", "Failed to restore Window from the flyout: {}", config["VisibleCategories"]);
+                ensure!(handle.update(cx, |menu, _, cx| menu.handle_key("escape", true, false, cx)
+                    && !menu.settings_open && menu.session.is_some())?, "Escape should close just the settings panel");
                 handle.update(cx, |menu, _, cx| { menu.retire(cx); cx.notify(); })?;
                 let categories = json!({"name":"in-menu-category-selection","passed":true,
                     "persisted":config["VisibleCategories"],"isolation":cx.update(|cx| isolation(&host, handle, before, cx))??});
                 {
                     let mut report = result.lock().unwrap();
-                    report["settingsCases"] = json!([checked, categories]);
+                    report["settingsCases"] = json!([checked, dimensions, categories]);
                     write_report(&report_path, &report)?;
                 }
                 result.lock().unwrap()["uiHandlerRoutingVerified"] = json!(true);
@@ -890,7 +950,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
         report["error"]
     );
     println!(
-        "4 collision/hover, 20 UI handler routing, 1 delete acceptance, 2 successful replies and 2 persisted menu-setting cases passed (OS activation not tested): {}",
+        "4 collision/hover, 20 UI handler routing, 1 delete acceptance, 2 successful replies and 3 persisted menu-setting cases passed (OS activation not tested): {}",
         locations.report.display()
     );
     Ok(())

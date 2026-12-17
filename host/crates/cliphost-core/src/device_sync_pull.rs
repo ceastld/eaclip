@@ -1,14 +1,7 @@
 //! Client-only LAN peers share the desktop device authority and latest-copy
 //! queue. They never create a second mobile grant or an outbound callback.
 use super::*;
-use crate::{clipboard_sync::SyncKind, device_sync::{DeviceState, Delivery, TTL}};
-
-fn valid_job(state: &DeviceState, job: &Delivery) -> bool {
-    state.durable.enabled && state.durable.allows(job.event.kind)
-        && state.generation == job.generation
-        && state.current_key.as_deref() == Some(job.content_key.as_str())
-        && job.started.elapsed() < TTL
-}
+use crate::clipboard_sync::SyncKind;
 
 impl HostState {
     pub fn device_sync_poll_subscribe(&self) -> tokio::sync::broadcast::Receiver<()> {
@@ -36,7 +29,7 @@ impl HostState {
         }
         let cursor = state.durable.sequence;
         if after > cursor { return Ok(json!({"cursor":cursor,"events":[],"reset":true})); }
-        let valid = state.outgoing.get(id).is_some_and(|job| valid_job(&state, job));
+        let valid = state.outgoing.get(id).is_some_and(|job| state.is_current_copy(job));
         if !valid { state.outgoing.remove(id); }
         let mut events = Vec::new();
         if let Some(job) = state.outgoing.get_mut(id).filter(|job| job.event.origin_seq > after) {
@@ -52,7 +45,7 @@ impl HostState {
         let _lan = self.device_sync_pull_lan(id, auth)?;
         let state = self.clipboard_sync.devices.state.lock();
         let authorized = state.durable.peers.contains_key(id) && state.outgoing.get(id).is_some_and(|job| {
-            valid_job(&state, job) && job.event.kind == SyncKind::Image && job.event.sha256 == hash
+            state.is_current_copy(job) && job.event.kind == SyncKind::Image && job.event.sha256 == hash
         });
         if !authorized { return Err("Sync media is not authorized for this device.".into()); }
         crate::clipboard_sync::read_media(&self.clipboard_sync, hash)
@@ -71,7 +64,7 @@ impl HostState {
         if !state.durable.enabled || !state.durable.peers.contains_key(id) {
             return Err("Device clipboard synchronization is disabled.".into());
         }
-        if state.outgoing.get(id).is_some_and(|job| job.event.event_id == event_id && valid_job(&state, job)) {
+        if state.outgoing.get(id).is_some_and(|job| job.event.event_id == event_id && state.is_current_copy(job)) {
             state.outgoing.remove(id);
             if status == "failed" {
                 state.errors.insert(id.into(), params["error"].as_str().unwrap_or("The peer could not apply the synchronized clipboard.").into());

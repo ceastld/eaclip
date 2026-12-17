@@ -46,34 +46,6 @@ pub struct NativeCeaBoxExecuteRequest {
     target: Option<InputTarget>,
 }
 
-#[derive(Clone, serde::Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct ActionSearchPage {
-    #[serde(alias = "items")]
-    items: Vec<ActionSearchItem>,
-    #[serde(alias = "total")]
-    total: usize,
-    #[serde(alias = "hasMore")]
-    has_more: bool,
-}
-
-#[derive(Clone, serde::Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct ActionSearchItem {
-    #[serde(alias = "id")]
-    id: String,
-    #[serde(default, alias = "title")]
-    title: String,
-    #[serde(default, alias = "description")]
-    description: String,
-    #[serde(default, alias = "context")]
-    context: String,
-    #[serde(default, alias = "score")]
-    score: Option<i32>,
-    #[serde(default, alias = "lastEditTimeUtc")]
-    last_edit_time_utc: Option<String>,
-}
-
 impl HostState {
     pub fn ceabox_native_snapshot(&self) -> CeaBoxNativeSnapshot {
         let inner = self.inner.lock();
@@ -260,11 +232,6 @@ impl HostState {
         let accepted = request.clone();
         let guard: Arc<dyn Fn() -> Result<(), String> + Send + Sync> =
             Arc::new(move || host.verify_ceabox_request(&accepted));
-        if target.source == CeaBoxSource::Action {
-            self.begin_ceabox_effect(request)?;
-            self.run_quicker_action_guarded(&target.id, "", guard)?;
-            return Ok(json!({"ok": true}));
-        }
         let store = self.store();
         let (clip, favorite) = match target.source {
             CeaBoxSource::Favorite => {
@@ -408,35 +375,6 @@ fn source_status(source: CeaBoxSource, message: Option<&str>) -> CeaBoxSourceSta
     }
 }
 
-fn parse_action_search_page(
-    value: Value,
-    skip: usize,
-    take: usize,
-    previous_total: Option<usize>,
-) -> Result<ActionSearchPage, String> {
-    let page: ActionSearchPage =
-        serde_json::from_value(value).map_err(|_| "Invalid Quicker action search response.")?;
-    let end = skip
-        .checked_add(page.items.len())
-        .ok_or("Invalid Quicker action search page bounds.")?;
-    // The callback contract uses C# int totals and scores in the shared 0..1000
-    // range. Never let malformed peer values overflow an aggregate or invent
-    // missing pages. A catalog changed between pages is retried by a new query.
-    if page.total > i32::MAX as usize
-        || page.items.len() > take
-        || page.total < end
-        || page.has_more != (end < page.total)
-        || previous_total.is_some_and(|total| total != page.total)
-        || page
-            .items
-            .iter()
-            .any(|item| item.score.is_some_and(|score| !(0..=1000).contains(&score)))
-    {
-        return Err("Invalid Quicker action search page bounds.".into());
-    }
-    Ok(page)
-}
-
 fn retire_execution(state: &mut CeaBoxRuntime) {
     state.execution_generation = state.execution_generation.wrapping_add(1);
     state.execution_claimed = false;
@@ -538,15 +476,11 @@ mod tests {
             page.items[0].target,
             target(CeaBoxSource::Favorite, "favorite-id")
         );
-        assert!(page
-            .sources
-            .iter()
-            .any(|status| status.source == CeaBoxSource::Action && !status.available));
-        assert!(page
-            .sources
-            .iter()
-            .filter(|status| status.source != CeaBoxSource::Action)
-            .all(|status| status.available));
+        assert_eq!(page.sources.len(), 2);
+        assert!(page.sources.iter().all(|status| status.available));
+        for source in [CeaBoxSource::Favorite, CeaBoxSource::Clipboard] {
+            assert!(page.sources.iter().any(|status| status.source == source));
+        }
         let scoped = f
             .host
             .ceabox_search("项目", CeaBoxSource::Clipboard, 0, 20)
@@ -762,11 +696,8 @@ mod tests {
         assert!(updates[0].complete);
     }
 
-    async fn assert_slow_action_source_streaming(
-        cancel: bool,
-        lock_local: bool,
-        source: CeaBoxSource,
-    ) {
+    #[tokio::test]
+    async fn aggregate_never_queries_a_connected_legacy_host() {
         use crate::pipe_rpc::{encode_frame, PipeRpcMessage};
         use tokio::io::AsyncWriteExt;
 
@@ -803,7 +734,7 @@ mod tests {
         let serving = tokio::spawn(crate::quicker_rpc::serve(
             server,
             f.host.quicker_rpc(),
-            "ceabox-slow-action-memory-only",
+            "ceabox-isolation-memory-only",
             Arc::new(crate::pipe_rpc::StopSignal::default()),
             Arc::new(|_| None),
         ));
@@ -817,127 +748,21 @@ mod tests {
         })
         .await
         .unwrap();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let cancellation = cancelled.clone();
-        let local_store = f.host.store();
-        let mut local_lock = lock_local.then(|| local_store.lock());
         let host = f.host.clone();
-        let (updates, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let search = tokio::task::spawn_blocking(move || {
-            host.ceabox_search_stream(
-                "项目",
-                source,
-                0,
-                20,
-                || cancellation.load(Ordering::Acquire),
-                |update| {
-                    updates.send(update).unwrap();
-                },
-            )
+            host.ceabox_search("项目", CeaBoxSource::All, 0, 20)
         });
-        let action = receive(&mut peer).await;
-        assert_eq!(action.method.as_deref(), Some("quicker.searchActions"));
-        if lock_local {
-            reply(
-                &mut peer,
-                action.id,
-                json!({"Items":[{"Id":"real-action","Title":"项目","Score":1000}],
-                "Total":1,"HasMore":false}),
-            )
-            .await;
-            let first = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(first.page.items.iter().any(|item| item.id == "real-action"));
-            if source == CeaBoxSource::Action {
-                let page = tokio::time::timeout(Duration::from_secs(1), search)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(page.total, 1);
-            } else {
-                assert!(!first.complete);
-                assert!(!search.is_finished());
-                drop(local_lock.take());
-                let page = search.await.unwrap().unwrap().unwrap();
-                assert_eq!(page.total, 2);
-                assert!(page.items.iter().any(|item| item.id == "local-first"));
-            }
-            drop(local_lock.take());
-            drop(peer);
-            serving.await.unwrap().unwrap();
-            return;
-        }
-        let first = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!first.complete);
-        assert!(first.page.items.iter().any(|item| item.id == "local-first"));
-        assert!(
-            !search.is_finished(),
-            "local page must not wait for the action reply"
-        );
-        if cancel {
-            cancelled.store(true, Ordering::Release);
-            let frame = receive(&mut peer).await;
-            assert_eq!(frame.type_name, "cancel");
-            assert_eq!(frame.id, action.id);
-            assert!(search.await.unwrap().unwrap().is_none());
-            while let Ok(update) = receiver.try_recv() {
-                assert!(!update.complete);
-            }
-            assert!(
-                tokio::time::timeout(
-                    Duration::from_millis(30),
-                    crate::quicker_rpc::read_message(&mut peer)
-                )
-                .await
-                .is_err(),
-                "cancelled queries must not request another action page"
-            );
-        } else {
-            reply(
-                &mut peer,
-                action.id,
-                json!({"Items":[{"Id":"real-action","Title":"项目","Score":1000}],
-                "Total":1,"HasMore":false}),
-            )
-            .await;
-            let page = search.await.unwrap().unwrap().unwrap();
-            assert_eq!(page.total, 2);
-            assert!(page.items.iter().any(|item| item.id == "real-action"));
-            let mut complete = false;
-            while let Ok(update) = receiver.try_recv() {
-                complete |= update.complete;
-            }
-            assert!(complete);
-        }
+        let page = tokio::select! {
+            biased;
+            frame = receive(&mut peer) => panic!("local search sent a request: {:?}", frame.method),
+            result = search => result.unwrap().unwrap(),
+        };
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].id, "local-first");
+        assert_eq!(page.sources.len(), 2);
+        assert!(page.sources.iter().all(|status| status.available));
         drop(peer);
         serving.await.unwrap().unwrap();
-    }
-
-    #[tokio::test]
-    async fn local_partial_results_arrive_while_the_action_source_is_blocked() {
-        assert_slow_action_source_streaming(false, false, CeaBoxSource::All).await;
-    }
-
-    #[tokio::test]
-    async fn cancelling_the_slow_action_source_retires_its_rpc_and_final_snapshot() {
-        assert_slow_action_source_streaming(true, false, CeaBoxSource::All).await;
-    }
-
-    #[tokio::test]
-    async fn action_results_arrive_while_the_local_store_is_blocked() {
-        assert_slow_action_source_streaming(false, true, CeaBoxSource::All).await;
-    }
-
-    #[tokio::test]
-    async fn action_scope_finishes_without_waiting_for_the_local_store() {
-        assert_slow_action_source_streaming(false, true, CeaBoxSource::Action).await;
     }
 
     #[test]
@@ -994,7 +819,7 @@ mod tests {
             }
             assert_eq!(
                 f.host
-                    .execute_native_ceabox(&request, &target(CeaBoxSource::Action, "never-run"))
+                    .execute_native_ceabox(&request, &target(CeaBoxSource::Clipboard, "never-run"))
                     .unwrap_err(),
                 RETIRED,
                 "{retire}"
@@ -1010,7 +835,7 @@ mod tests {
         assert_eq!(
             other
                 .host
-                .execute_native_ceabox(&request, &target(CeaBoxSource::Action, "never-run"))
+                .execute_native_ceabox(&request, &target(CeaBoxSource::Favorite, "never-run"))
                 .unwrap_err(),
             RETIRED
         );
@@ -1048,7 +873,7 @@ mod tests {
         f.host.ceabox_hide();
         while f.host.take_chrome_command().is_some() {}
         let before = f.host.ceabox_native_snapshot();
-        f.host.execute_ceabox_verb(VerbAction::None, "action".into(), None).unwrap();
+        f.host.execute_ceabox_verb(VerbAction::None, "clipboard".into(), None).unwrap();
         let after = f.host.ceabox_native_snapshot();
         assert!(!after.visible);
         assert_eq!(after.generation, before.generation);
@@ -1207,8 +1032,13 @@ mod tests {
     }
 
     #[test]
-    fn ceabox_action_retired_while_waiting_for_store_authority_never_launches() {
+    fn ceabox_favorite_retired_while_waiting_for_store_never_launches() {
         let f = fixture();
+        let mut clip = ClipRecord::new_text("https://example.invalid/", "");
+        clip.kind = ClipKind::LinkClipItem;
+        let mut favor = FavorRecord::from_clip(&clip, None);
+        favor.id = "must-not-run".into();
+        f.host.store().lock().insert_favor(&favor).unwrap();
         let launched = Arc::new(AtomicUsize::new(0));
         let count = launched.clone();
         f.host.set_shell_open_runner(move |_| {
@@ -1220,10 +1050,10 @@ mod tests {
         let locked = store.lock();
         let host = f.host.clone();
         let worker = thread::spawn(move || {
-            host.execute_native_ceabox(&request, &target(CeaBoxSource::Action, "must-not-run"))
+            host.execute_native_ceabox(&request, &target(CeaBoxSource::Favorite, "must-not-run"))
         });
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !f.host.ceabox_native_snapshot().executing {
+        while !f.host.inner.lock().ceabox.execution_claimed {
             assert!(
                 Instant::now() < deadline,
                 "worker did not reach its authority check"
@@ -1260,59 +1090,5 @@ mod tests {
             .unwrap_err();
         assert!(error.contains(RETIRED));
         assert_eq!(*launched.lock(), ["first.fake"]);
-    }
-
-    #[test]
-    fn ceabox_peer_page_rejects_overflow_scores_missing_pages_and_catalog_changes() {
-        let item = json!({"Id":"real-id", "Title":"项目", "Score":1000});
-        assert!(parse_action_search_page(
-            json!({"Items":[item],"Total":usize::MAX,"HasMore":true}),
-            0,
-            100,
-            None
-        )
-        .is_err());
-        assert!(parse_action_search_page(
-            json!({"Items":[item],"Total":100,"HasMore":false}),
-            0,
-            100,
-            None
-        )
-        .is_err());
-        assert!(parse_action_search_page(
-            json!({"Items":[item],"Total":1,"HasMore":true}),
-            0,
-            100,
-            None
-        )
-        .is_err());
-        assert!(parse_action_search_page(
-            json!({"Items":[item],"Total":1,"HasMore":false}),
-            0,
-            100,
-            Some(2)
-        )
-        .is_err());
-        assert!(parse_action_search_page(
-            json!({"Items":[{"Id":"real-id","Score":i32::MAX}],"Total":1,"HasMore":false}),
-            0,
-            100,
-            None
-        )
-        .is_err());
-        assert!(parse_action_search_page(
-            json!({"Items":[item],"Total":1,"HasMore":false}),
-            0,
-            100,
-            None
-        )
-        .is_ok());
-        assert!(parse_action_search_page(
-            json!({"Items":[],"Total":0,"HasMore":false}),
-            0,
-            100,
-            None
-        )
-        .is_ok());
     }
 }

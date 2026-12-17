@@ -1575,17 +1575,7 @@ pub fn favor_tree_with(
         favors: favors.to_vec(),
         ..MenuBuildContext::default()
     };
-    let mut extra = HashMap::new();
-    let roots = build_favor_level(&by_parent_map(favors), None, &mut extra, &ctx);
-    (roots, extra)
-}
-
-fn by_parent_map(favors: &[FavorRecord]) -> HashMap<Option<String>, Vec<&FavorRecord>> {
-    let mut by_parent: HashMap<Option<String>, Vec<&FavorRecord>> = HashMap::new();
-    for item in favors {
-        by_parent.entry(item.parent_id.clone()).or_default().push(item);
-    }
-    by_parent
+    build_favor_level(favors, None, &ctx)
 }
 
 fn favor_command_node(item: &FavorRecord, user_icon: &UserIcon) -> MenuItemNode {
@@ -1771,29 +1761,67 @@ fn text_menu_root_folder_node(item: &FavorRecord) -> MenuItemNode {
     node
 }
 
+/// Use the same ordered Children plus ParentId fallback as the favorites panel
+/// at every depth. Shared folders are valid, so a global visited set would
+/// incorrectly hide them on the second path.
 fn build_favor_level(
-    by_parent: &HashMap<Option<String>, Vec<&FavorRecord>>,
-    parent: Option<String>,
-    extra: &mut HashMap<String, MenuItemNode>,
+    favors: &[FavorRecord],
+    parent: Option<&str>,
     ctx: &MenuBuildContext,
-) -> Vec<MenuItemNode> {
-    let Some(items) = by_parent.get(&parent) else {
-        return Vec::new();
+) -> (Vec<MenuItemNode>, HashMap<String, MenuItemNode>) {
+    let by_id: HashMap<_, _> = favors.iter().map(|item| (item.id.as_str(), item)).collect();
+    let children = crate::panel::effective_children(favors);
+    let children_of = |id: &str| {
+        children.get(id).into_iter().flatten()
+            .filter_map(|child| by_id.get(child.as_str()).copied())
+            .collect::<Vec<_>>()
     };
-    let mut nodes = Vec::new();
-    for item in items {
-        if item.is_folder {
-            let children = build_favor_level(by_parent, Some(item.id.clone()), extra, ctx);
-            let child_ids: Vec<String> = children.iter().map(|c| c.id.clone()).collect();
-            for child in children {
-                extra.insert(child.id.clone(), child);
-            }
-            nodes.push(favor_folder_node(item, child_ids, &ctx.user_icon));
-        } else {
-            nodes.extend(favor_leaf_nodes(item, ctx));
-        }
+    let roots = if let Some(id) = parent {
+        children_of(id)
+    } else {
+        let referenced: std::collections::HashSet<_> = children.values().flatten().collect();
+        favors.iter().filter(|item| item.parent_id.as_deref().is_none_or(str::is_empty)
+            && !referenced.contains(&item.id)).collect()
+    };
+
+    // Build bottom-up without recursing on untrusted folder depth. None means
+    // an ancestor is still being built (a back edge), Some caches a shared page.
+    let mut pages: HashMap<&str, Option<Vec<String>>> = HashMap::new();
+    if let Some(id) = parent {
+        pages.insert(id, None);
     }
-    nodes
+    let mut extra = HashMap::new();
+    let mut stack = Vec::new();
+    let mut remaining = roots.into_iter();
+    let mut nodes = Vec::new();
+    loop {
+        if let Some(item) = remaining.next() {
+            if !item.is_folder {
+                nodes.extend(favor_leaf_nodes(item, ctx));
+                continue;
+            }
+            match pages.get(item.id.as_str()) {
+                Some(None) => continue,
+                Some(Some(ids)) => nodes.push(favor_folder_node(item, ids.clone(), &ctx.user_icon)),
+                None => {
+                    pages.insert(&item.id, None);
+                    stack.push((item, remaining, nodes));
+                    remaining = children_of(&item.id).into_iter();
+                    nodes = Vec::new();
+                }
+            }
+            continue;
+        }
+        let Some((folder, siblings, mut level)) = stack.pop() else {
+            return (nodes, extra);
+        };
+        let ids: Vec<_> = nodes.iter().map(|child| child.id.clone()).collect();
+        extra.extend(nodes.into_iter().map(|child| (child.id.clone(), child)));
+        pages.insert(&folder.id, Some(ids.clone()));
+        level.push(favor_folder_node(folder, ids, &ctx.user_icon));
+        remaining = siblings;
+        nodes = level;
+    }
 }
 
 fn favor_folder_node(item: &FavorRecord, child_ids: Vec<String>, user_icon: &UserIcon) -> MenuItemNode {
@@ -1826,31 +1854,7 @@ fn favor_children_of(
     parent_id: &str,
     ctx: &MenuBuildContext,
 ) -> (Vec<MenuItemNode>, HashMap<String, MenuItemNode>) {
-    let mut extra = HashMap::new();
-    let by_parent = by_parent_map(favors);
-    if let Some(folder) = favors.iter().find(|f| f.id == parent_id) {
-        if !folder.children.is_empty() {
-            let mut nodes = Vec::new();
-            for id in &folder.children {
-                let Some(item) = favors.iter().find(|f| f.id == *id) else {
-                    continue;
-                };
-                if item.is_folder {
-                    let children = build_favor_level(&by_parent, Some(item.id.clone()), &mut extra, ctx);
-                    let child_ids: Vec<String> = children.iter().map(|c| c.id.clone()).collect();
-                    for child in children {
-                        extra.insert(child.id.clone(), child);
-                    }
-                    nodes.push(favor_folder_node(item, child_ids, &ctx.user_icon));
-                } else {
-                    nodes.extend(favor_leaf_nodes(item, ctx));
-                }
-            }
-            return (nodes, extra);
-        }
-    }
-    let nodes = build_favor_level(&by_parent, Some(parent_id.to_string()), &mut extra, ctx);
-    (nodes, extra)
+    build_favor_level(favors, Some(parent_id), ctx)
 }
 
 fn materialize_lazy(lazy: &LazyKind, bits: &LazySessionBits) -> (Vec<MenuItemNode>, HashMap<String, MenuItemNode>) {
@@ -3527,6 +3531,35 @@ mod tests {
             icon: String::new(),
             execute_param: String::new(),
         }
+    }
+
+    #[test]
+    fn favor_pages_keep_shared_folders_and_order_without_following_cycles() {
+        let mut older = rec("older", Some("shared"), false, "older", &[]);
+        older.sub_index = 2;
+        let ctx = MenuBuildContext {
+            favors: vec![
+                rec("home", None, true, "home", &["left", "right"]),
+                rec("left", None, true, "left", &["shared"]),
+                rec("right", None, true, "right", &["shared"]),
+                rec("shared", None, true, "shared", &["explicit", "missing", "shared", "home"]),
+                older,
+                rec("fallback", Some("shared"), false, "fallback", &[]),
+                rec("explicit", Some("shared"), false, "explicit", &[]),
+            ],
+            ..Default::default()
+        };
+        let (roots, extra) = favor_children_of(&ctx.favors, "home", &ctx);
+        assert_eq!(roots.len(), 2);
+        for root in &roots {
+            let folder = &extra[&root.child_ids[0]];
+            assert_eq!(folder.title, "shared");
+            let titles: Vec<_> = folder.child_ids.iter().map(|id| extra[id].title.as_str()).collect();
+            assert_eq!(titles, ["explicit", "fallback", "older"]);
+        }
+        let (roots, _) = favor_tree(&ctx.favors[..3]);
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].title, "home");
     }
 
     #[test]

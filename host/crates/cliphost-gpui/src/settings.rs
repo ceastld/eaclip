@@ -39,7 +39,7 @@ mod settings_visual;
 use settings_visual::SettingsGeometry;
 pub(crate) use settings_visual::SettingsPalette;
 #[path = "settings_widgets.rs"]
-mod settings_widgets;
+pub(crate) mod settings_widgets;
 use settings_widgets as widgets;
 #[path = "settings_quick_paste.rs"]
 mod quick_paste_help;
@@ -128,6 +128,11 @@ const HELP_PAGE: &str = "help";
 /// Navigation entry for the retained text actions manager (`textAction`).
 const TEXT_ACTIONS_PAGE: &str = "textActions";
 
+/// The desktop service owns the runtime. Settings can schedule authenticated
+/// browser launches without constructing a second Tokio runtime.
+pub(crate) struct SettingsRuntime(pub tokio::runtime::Handle);
+impl gpui::Global for SettingsRuntime {}
+
 /// Pages rendered by a dedicated native view instead of a schema form.
 fn native_settings_page(id: &str) -> bool {
     matches!(id, DATA_PAGE | DEVICES_PAGE | UPDATE_PAGE | HOME_PAGE | HELP_PAGE | TEXT_ACTIONS_PAGE | "user")
@@ -164,11 +169,11 @@ fn main_page_search_schema(id: &str) -> Option<Value> {
             {"key":"quickOpen","label":tr("快捷打开", "Quick open"),"description":"剪贴板 超级面板 超级菜单 书签 文件 窗口 收藏 clipboard panel super menu bookmarks"},
             {"key":"windowBehavior","label":tr("窗口行为", "Window"),"description":"托盘图标 关闭主界面 后台运行 缩小到托盘 退出程序 tray icon close behavior background"},
             {"key":"onboarding","label":tr("首次使用引导", "Getting started"),"description":"首次使用引导 新手引导 初始设置 入门 getting started setup onboarding"},
-            {"key":"runtime","label":tr("程序管理", "App"),"description":"从 Quicker 打开剪贴板 查看日志 复制日志 重启 退出 运行状态 log restart exit status"}
+            {"key":"runtime","label":tr("程序管理", "App"),"description":"本地命令接口 查看日志 复制日志 重启 退出 运行状态 local command interface CLI log restart exit status"}
         ])),
         DEVICES_PAGE => (tr("跨设备", "Devices"), json!([
-            {"key":"pairing","label":tr("配对设备与连接", "Pair & connect"),"description":"局域网 互传 设备 配对码 连接 附近设备 手机 LAN transfer pair devices connections"},
-            {"key":"sync","label":tr("剪贴板同步", "Clipboard sync"),"description":"设备同步 文本 图片 自动同步 sync text images automatic"}
+            {"key":"pairing","label":tr("设备发现与互传", "Device discovery and sharing"),"description":"局域网互传 设备互传 配对码 连接 附近设备 同账号设备 跨网发现 直连 手机 Alinko LAN VPN transfer pair devices connections"},
+            {"key":"sync","label":tr("剪贴板同步", "Clipboard sync"),"description":"设备同步 同步到同账号设备 文本 图片 自动同步 sync text images automatic"}
         ])),
         TEXT_ACTIONS_PAGE => (tr("文本操作", "Text actions"), json!([
             {"key":"rules","label":tr("管理文本操作", "Edit text actions"),"description":"文本操作 规则 正则 替换 清理 格式 模板 text actions rules regex replace"}
@@ -5339,7 +5344,7 @@ impl SettingsWindow {
         }
         if !self.search_query.is_active() && self.active == DATA_PAGE {
             if let Some(page) = &self.data_page {
-                handles.push(page.read(cx).data_focus_handle(cx));
+                handles.extend(page.read(cx).data_focus_handle(cx));
             }
         }
         if !self.search_query.is_active() && self.active == "user" {
@@ -5540,7 +5545,11 @@ impl SettingsWindow {
             form.update(cx, |form, cx| form.set_theme(dark, cx));
         }
         if let Some(page) = &self.data_page {
-            page.update(cx, |page, cx| page.set_design_tokens(self.tokens.clone(), dark, cx));
+            let palette = self.palette(self.tokens.theme(dark));
+            page.update(cx, |page, cx| {
+                page.set_data_palette(palette, cx);
+                page.set_design_tokens(self.tokens.clone(), dark, cx);
+            });
         }
         if let Some(page) = &self.reopen_page { page.update(cx, |page, cx| page.set_design_tokens(self.tokens.clone(), dark, cx)); }
         if let Some(page) = &self.lan_page {
@@ -5659,7 +5668,11 @@ impl SettingsWindow {
             });
         }
         if let Some(page) = &self.data_page {
-            page.update(cx, |page, cx| page.set_design_tokens(self.tokens.clone(), self.dark, cx));
+            let palette = self.palette(self.tokens.theme(self.dark));
+            page.update(cx, |page, cx| {
+                page.set_data_palette(palette, cx);
+                page.set_design_tokens(self.tokens.clone(), self.dark, cx);
+            });
         }
         if let Some(page) = &self.lan_page {
             page.update(cx, |page, cx| page.set_design_tokens(self.tokens.clone(), self.dark, cx));
@@ -6116,7 +6129,12 @@ impl SettingsWindow {
             return;
         }
         let (host, tokens, dark) = (self.host.clone(), self.tokens.clone(), self.dark);
-        let page = cx.new(|cx| ManagementPage::new_embedded_data(host, tokens, dark, window, cx));
+        let palette = self.palette(tokens.theme(dark));
+        let page = cx.new(|cx| {
+            let mut page = ManagementPage::new_embedded_data(host, tokens, dark, window, cx);
+            page.set_data_palette(palette, cx);
+            page
+        });
         self.data_observer = Some(cx.observe_in(&page, window, |this, _, window, cx| {
             this.drain_deferred_search(window, cx);
             cx.notify();
@@ -6980,8 +6998,8 @@ impl SettingsWindow {
                 self.apply_pending_route(window, cx);
                 self.maybe_scroll_to_system(cx);
                 if page == DATA_PAGE {
-                    if let Some(page) = &self.data_page {
-                        page.read(cx).data_focus_handle(cx).focus(window);
+                    if let Some(focus) = self.data_page.as_ref().and_then(|page| page.read(cx).data_focus_handle(cx)) {
+                        focus.focus(window);
                     }
                 }
             }
@@ -7348,7 +7366,7 @@ impl Render for SettingsWindow {
             // Give the form Entity and its following guidance one definite
             // width. Percentage-only intrinsic sizing can measure the form
             // at min-content width and place the next card over its rows.
-            .when(!searching && matches!(self.active.as_str(), "user" | "menu_global" | DEVICES_PAGE), |flow| {
+            .when(!searching && matches!(self.active.as_str(), "user" | "menu_global" | DEVICES_PAGE | DATA_PAGE), |flow| {
                 flow.w(px((geometry.content_width - 2.0 * (padding - geometry.content_padding)).max(0.0).min(760.0)))
             });
         if !searching && self.active == "menu_global" {
@@ -7563,8 +7581,8 @@ impl Render for SettingsWindow {
                     </div>
                     <div text_size={px(s.description_font_size)} line_height={relative(1.6)}
                         text_color={color(&t.text_muted)}>
-                        {tr("管理此设备与附近设备的连接，互传消息在剪贴板右侧收发。",
-                            "Manage connections with nearby devices. Send and receive messages on the right of the clipboard window.")}
+                        {tr("登录同一 Alinko 账号可跨网发现设备。互传和同步需要直连。",
+                            "Sign in to the same Alinko account to find devices across networks. Sharing and sync require a direct connection.")}
                     </div>
                 </div>
             });
@@ -7674,12 +7692,16 @@ impl Render for SettingsWindow {
         } else {
             self.active == "clip"
         };
+        let data_locked = !searching && self.active == DATA_PAGE
+            && self.data_page.as_ref().is_some_and(|page| page.read(cx).folder_overridden());
         let status = if let Some(error) = &status_error {
             format!("{}{error}", tr("保存失败：", "Save failed: "))
         } else if self.pending_writes(cx) || self.leave.is_some() {
             tr("正在保存…", "Saving…").into()
+        } else if data_locked {
+            tr("数据位置由环境变量指定，无法在此修改。", "The data folder is set by an environment variable and cannot be edited here.").into()
         } else if !searching && self.active == DATA_PAGE {
-            tr("数据位置需点击保存并确认", "Save and confirm data location changes").into()
+            tr("更改数据位置需重启，已有数据不会自动迁移。", "Changing folders requires a restart. Existing data stays in place.").into()
         } else if !searching && self.active == "menu_global" && self.super_menu_actions_expanded {
             tr("选项自动保存；文本操作需点击保存", "Options save automatically; save text actions explicitly").into()
         } else if categories_visible {
@@ -7717,7 +7739,7 @@ impl Render for SettingsWindow {
                     .on_click(cx.listener(|this, _, window, cx| this.undo_to_session_baseline(window, cx))))
                 .child(tr("撤销修改", "Undo"))
                 .tooltip(settings_help(tr("恢复为进入当前分类时的配置，包含已自动保存的修改；切换分类后更新基准。", "Restore settings from when this category was opened, including saved changes. Switching categories resets the baseline.").into(), t.clone()))))
-            .child(rsx! {
+            .children((!data_locked).then(|| rsx! {
                 <div id={"settings-save-help"} flex_none cursor_pointer>
                     {"ⓘ"}
                 </div>
@@ -7728,7 +7750,7 @@ impl Render for SettingsWindow {
                     tr("分类标签仅在点击分类编辑器的保存按钮后更新。其余选项自动保存；关闭设置不会自动提交分类草稿。", "Category tabs update only when you click Save in the category editor. Other options save automatically; closing settings does not submit category drafts.")
                 } else {
                     tr("每个字段独立保存。输入框失去焦点时保存；切换分类、关闭或退出时等待所有已打开设置保存完成。", "Each field saves separately. Text saves when it loses focus. Switching categories, closing or exiting waits for all opened settings to save.")
-                }.into(), t.clone())));
+                }.into(), t.clone()))));
         // Overlay bar shared with the history list (DESIGN 2026-10-14 tokens
         // `scrollbar`): the WebView settings page shows a scrollbar too.
         let scrollbar_owner = cx.weak_entity();
@@ -7844,13 +7866,18 @@ mod tests {
         }
         let order = [HOME_PAGE, DEVICES_PAGE, HELP_PAGE, TEXT_ACTIONS_PAGE].map(String::from).to_vec();
         for (query, page) in [("互传", DEVICES_PAGE), ("同步", DEVICES_PAGE), ("配对码", DEVICES_PAGE),
+            ("同账号设备", DEVICES_PAGE), ("跨网发现", DEVICES_PAGE), ("局域网互传", DEVICES_PAGE),
             ("登录", HOME_PAGE), ("注册", HOME_PAGE), ("register", HOME_PAGE), ("Alinko", HOME_PAGE), ("sign out", HOME_PAGE),
             ("云端收藏", HOME_PAGE), ("cloud favorites", HOME_PAGE),
             ("云端编辑器", HOME_PAGE), ("cloud editor", HOME_PAGE),
+            ("本地命令接口", HOME_PAGE), ("local command interface", HOME_PAGE),
             ("新手引导", HOME_PAGE), ("getting started", HOME_PAGE),
-            ("托盘", HOME_PAGE), ("重启", HOME_PAGE), ("命令", HELP_PAGE), ("正则", TEXT_ACTIONS_PAGE)] {
+            ("托盘", HOME_PAGE), ("重启", HOME_PAGE), ("正则", TEXT_ACTIONS_PAGE)] {
             assert_eq!(index.matches(query, &order).first().map(|item| item.config_id.as_str()), Some(page), "{query}");
         }
+        let commands = index.matches("命令", &order);
+        assert!(commands.iter().any(|item| item.config_id == HOME_PAGE));
+        assert!(commands.iter().any(|item| item.config_id == HELP_PAGE));
     }
 
     #[test]

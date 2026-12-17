@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "id": "rust-n10",
+  "id": "eaclip",
   "product": "rust-gpui",
   "sourceRepository": "ceastld/eaclip",
   "releaseRepository": "ceastld/eaclip",
@@ -15,10 +15,9 @@
   "publicNotesPattern": "release-notes/rust-v{version}.md",
   "actionRegistry": "../quicker-workspace/config/publish.registry.yaml",
   "defaultActions": [
-    {"key": "clip-main/clipboard-n10", "command": "clip toggle"},
-    {"key": "clip-main/super-menu-n10", "command": "menu"}
+    {"key": "eaclip/clipboard", "command": "clip toggle"}
   ],
-  "distributionDefaults": {"github": true, "official": true, "bitiful": true},
+  "distributionDefaults": {"github": true, "official": false, "bitiful": true},
   "gateSet": "rust-gpui-v1",
   "stateRoot": ".tmp/rust-releases"
 }

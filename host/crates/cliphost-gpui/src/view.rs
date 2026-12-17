@@ -36,6 +36,9 @@ use list_preferences::{preference_tooltip, preset_writer, AppearanceWrites, Pres
 #[path = "phrase_column.rs"]
 mod phrase_column;
 
+#[path = "image_ocr.rs"]
+mod image_ocr;
+
 #[path = "list_settings.rs"]
 mod list_settings;
 #[path = "filter_popover.rs"]
@@ -354,6 +357,8 @@ pub struct ClipboardPreview {
     menu_lease: Option<(u64, Vec<String>)>,
     menu_anchor: Option<(i32, i32)>,
     pin_overlay: (bool, bool),
+    raishot_available: bool,
+    image_ocr_pending: Option<u64>,
     history_removals: crate::history_removal::RemovalTracker,
     history_delete_pending: HashSet<String>,
     history_refill_target: Option<usize>,
@@ -666,6 +671,8 @@ impl ClipboardPreview {
             menu_lease: None,
             menu_anchor: None,
             pin_overlay: (false, false),
+            raishot_available: false,
+            image_ocr_pending: None,
             history_removals: crate::history_removal::RemovalTracker::default(),
             history_delete_pending: HashSet::new(),
             history_refill_target: None,
@@ -1097,6 +1104,7 @@ impl ClipboardPreview {
         let subscription = cx.subscribe_in(&entity, window, |this, _, event, window, cx| {
             match event {
                 FavoritesEvent::AddTextInFolder(parent) => this.open_phrase_draft(parent.clone(), false, window, cx),
+                FavoritesEvent::RecognizeImage(id, request) => this.recognize_image(id.clone(), true, request.clone(), cx),
                 FavoritesEvent::Edit(id) => this.open_editor(id.clone(), true, cx),
                 FavoritesEvent::OpenSettings => this.open_settings_route("/main/settings", cx),
                 FavoritesEvent::SwitchPrimaryTab => this.set_clipboard_route(
@@ -2134,6 +2142,9 @@ impl ClipboardPreview {
         let UiModel::Live(service) = &self.model else {
             return;
         };
+        if let Ok(runtime) = service.runtime_handle() {
+            cx.set_global(crate::settings::SettingsRuntime(runtime));
+        }
         let mut events = service.subscribe();
         let mut updates = crate::settings::subscribe_titlebar_update();
         self.titlebar_update = updates.borrow_and_update().clone();
@@ -2573,12 +2584,14 @@ impl ClipboardPreview {
                                 this.refresh(cx);
                             }
                         }
-                        if favorites_changed { this.invalidate_phrases(cx); }
-                        if favorites_changed && this.favorites_active {
+                        if favorites_changed {
+                            this.invalidate_phrases(cx);
+                            let active = this.favorites_active;
                             if let Some(favorites) = &this.favorites {
                                 favorites.update(cx, |favorites, cx| {
+                                    // A sync can replace the backing file while the tab is hidden.
                                     favorites.invalidate_content_resources(favorite_invalidations.as_ref(), cx);
-                                    favorites.refresh(cx);
+                                    if active { favorites.refresh(cx); }
                                 });
                             }
                         }
@@ -3192,7 +3205,7 @@ impl ClipboardPreview {
         let items: Vec<_> = ids.iter()
             .filter_map(|id| self.page.rows.iter().find(|row| row.item.id == *id))
             .map(|row| &row.item).collect();
-        history_context_menu::entries(&items, ids.len(), self.pin_overlay)
+        history_context_menu::entries(&items, ids.len(), self.pin_overlay, self.raishot_available)
     }
 
     fn open_row_menu(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -3344,7 +3357,7 @@ impl ClipboardPreview {
     }
 
     fn run_menu_action(&mut self, key: &'static str, ids: Vec<String>, cx: &mut Context<Self>) {
-        if self.exit_pending {
+        if self.exit_pending || (key == "raishot-ocr" && self.image_ocr_pending.is_some()) {
             return;
         }
         self.action_reply_sequence = self.action_reply_sequence.wrapping_add(1);
@@ -3353,7 +3366,13 @@ impl ClipboardPreview {
         };
         let first = ids.first().cloned().unwrap_or_default();
         let count = ids.len();
-        let clipboard_request = if matches!(
+        let raishot = MenuAction::raishot_mode(key);
+        if raishot.is_some() && (count != 1 || !self.raishot_available || first.is_empty()
+            || !self.page.rows.iter().any(|row| row.item.id == first && row.item.kind == "ImageClipItem"))
+        {
+            return;
+        }
+        let clipboard_request = if raishot.is_some() || matches!(
             key,
             "copy-only" | "copy-as-gif" | "pin-snipaste" | "pin-pixpin"
         ) {
@@ -3368,6 +3387,17 @@ impl ClipboardPreview {
         } else {
             None
         };
+        if let Some(mode) = raishot {
+            let request = clipboard_request.expect("captured image source");
+            if mode == "ocr" {
+                self.recognize_image(first, false, request, cx);
+                return;
+            }
+            self.run_host(false, None, cx, move |host| {
+                host.send_image_to_raishot_native(&first, false, mode, &request)
+            });
+            return;
+        }
         match key {
             "add-text" => self.open_history_dialog(HistoryDialog::AddText, cx),
             "clear-history" => self.open_history_dialog(HistoryDialog::Clear(None), cx),
@@ -3693,11 +3723,12 @@ impl ClipboardPreview {
             return;
         };
         cx.spawn(async move |this, cx| {
-            let status = cx
+            let (status, raishot_available) = cx
                 .background_executor()
-                .spawn(async move { host.pin_overlay_status() })
+                .spawn(async move { (host.pin_overlay_status(), host.raishot_available()) })
                 .await;
             let _ = this.update(cx, |this, _| {
+                this.raishot_available = raishot_available;
                 this.pin_overlay = (
                     status["snipasteAvailable"].as_bool().unwrap_or(false),
                     status["pixPinAvailable"].as_bool().unwrap_or(false),
@@ -6748,7 +6779,7 @@ impl Render for ClipboardPreview {
             .child(
                 self.tool_button("lan-share", "desktop", color(if lan_open { &t.text } else { &t.text_muted }), false, t)
                     .when(lan_open, |button| button.bg(neutral))
-                    .tooltip(preference_tooltip(tr("局域网互传", "Transfer").into(), t.clone()))
+                    .tooltip(preference_tooltip(tr("设备互传", "Device sharing").into(), t.clone()))
                     .on_click(cx.listener(|this, _, _, cx| this.open_settings_route("/main/lan", cx))),
             )
             .child(
@@ -7169,6 +7200,12 @@ impl Render for ClipboardPreview {
             })
             .relative()
             .children(favorite_feedback)
+            .when(self.image_ocr_pending == Some(self.native_session), |e| {
+                e.child(div().absolute().left(px(12.)).bottom(px(38.))
+                    .px_3().py_2().rounded_md().bg(color(&t.surface)).border_1()
+                    .border_color(color(&t.border_secondary)).text_color(color(&t.accent))
+                    .text_size(px(12.)).child(tr("正在本机识别文字…", "Recognizing text locally…")))
+            })
             .children(list_settings)
             .children(filter_panel)
             .children(more_menu)

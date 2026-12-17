@@ -104,6 +104,7 @@ pub(crate) fn favorite_hover_plan(item: &FavorItemDto) -> crate::hover::RowHover
 #[derive(Debug, Clone)]
 pub enum FavoritesEvent {
     Edit(String),
+    RecognizeImage(String, cliphost_core::host::NativeClipboardActionRequest),
     /// Empty means the existing home panel; a folder id navigates that panel.
     OpenPanel(String),
     /// The root opens the same shared list appearance/settings UI as history.
@@ -614,6 +615,24 @@ impl FavoriteTree {
     }
 }
 
+// 编辑本地步骤收藏时，限制实时预览的解析开销。
+pub(crate) fn step_counts(body: &str) -> Option<String> {
+    if body.len() > 128 * 1024 {
+        return None;
+    }
+    let info = cliphost_core::quicker_steps::analyze(body);
+    if info["previewLines"].as_array()?.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} {} · {} {}",
+        info["stepCount"].as_u64()?,
+        tr("步启用", "enabled steps"),
+        info["variableCount"].as_u64()?,
+        tr("个变量", "variables")
+    ))
+}
+
 enum Dialog {
     CreateFolder,
     Rename {
@@ -731,6 +750,13 @@ pub struct NativeFavoritesView {
     more: Option<Task<()>>,
     menu: Option<WindowHandle<ContextMenuPopup>>,
     menu_lease: Option<(u64, String)>,
+    raishot_available: bool,
+    raishot_probe: Option<Task<()>>,
+}
+
+// The favorites list uses the short object kind, unlike history and favorite details.
+fn raishot_image(item: &FavorItemDto) -> bool {
+    !item.is_folder && !item.id.is_empty() && item.kind == "Image"
 }
 
 impl EventEmitter<FavoritesEvent> for NativeFavoritesView {}
@@ -1127,6 +1153,8 @@ impl NativeFavoritesView {
             more: None,
             menu: None,
             menu_lease: None,
+            raishot_available: false,
+            raishot_probe: None,
         };
         view._subscriptions.push(cx.on_app_quit(|this, cx| {
             this.remember_view_memory();
@@ -1145,6 +1173,7 @@ impl NativeFavoritesView {
             });
         });
         view.load_view_memory(cx);
+        view.refresh_raishot(cx);
         view
     }
 
@@ -1332,6 +1361,7 @@ impl NativeFavoritesView {
 
     pub fn resume(&mut self, cx: &mut Context<Self>) {
         self.active = true;
+        self.refresh_raishot(cx);
         self.refresh(cx);
     }
 
@@ -2149,6 +2179,17 @@ impl NativeFavoritesView {
         self.active || self.sidebar.is_some()
     }
 
+    pub(crate) fn accepts_image_draft(&self, id: &str, cx: &gpui::App) -> bool {
+        self.actions_presented() && !self.busy && self.dialog.is_none()
+            && self.menu_lease.is_none() && !self.search.read(cx).is_composing()
+            && self.presented_item(id).is_some_and(raishot_image)
+    }
+
+    pub(crate) fn image_draft_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.error = Some(error);
+        cx.notify();
+    }
+
     // The two presentations are mutually exclusive. Use the tree that produced
     // the clicked row, even if the full page last visited another directory.
     fn action_tree(&self) -> &FavoriteTree {
@@ -2758,10 +2799,22 @@ impl NativeFavoritesView {
         });
     }
 
+    fn refresh_raishot(&mut self, cx: &mut Context<Self>) {
+        let host = self.host.clone();
+        self.raishot_probe = Some(cx.spawn(async move |this, cx| {
+            let available = cx
+                .background_executor()
+                .spawn(async move { host.raishot_available() })
+                .await;
+            let _ = this.update(cx, |this, _| this.raishot_available = available);
+        }));
+    }
+
     fn row_menu(&mut self, id: String, cx: &mut Context<Self>) {
         let Some(item) = self.action_tree().items.get(&id) else { return; };
         let is_folder = item.is_folder;
         let has_files = !item.file_paths.is_empty();
+        let is_image = raishot_image(item);
         if self.active {
             if self.selected_path.last() != Some(&id) { self.selected_path = self.canonical_path(&id); }
             self.selected = id.clone();
@@ -2777,6 +2830,13 @@ impl NativeFavoritesView {
         ]);
         entries.push(MenuAction::row("rename", tr("重命名", "Rename")));
         entries.push(MenuAction::row("move", tr("移动到…", "Move to…")));
+        if is_image {
+            // Keep the open menu immutable; the next menu will use the new snapshot.
+            self.refresh_raishot(cx);
+            if self.raishot_available {
+                entries.extend(MenuAction::raishot_rows());
+            }
+        }
         if is_folder {
             entries.push(MenuAction::row(
                 "open-panel",
@@ -2834,6 +2894,27 @@ impl NativeFavoritesView {
             ContextMenuPopup::hide(menu, cx);
         }
         if !self.host.release_native_context_menu(lease) || !self.actions_presented() {
+            return;
+        }
+        if let Some(mode) = MenuAction::raishot_mode(key) {
+            if self.busy || !self.raishot_available || !self.presented_item(&id).is_some_and(raishot_image) {
+                return;
+            }
+            let request = match self.host.capture_native_clipboard_action(None) {
+                Ok(request) => request,
+                Err(error) => {
+                    self.error = Some(error);
+                    cx.notify();
+                    return;
+                }
+            };
+            if mode == "ocr" {
+                cx.emit(FavoritesEvent::RecognizeImage(id, request));
+            } else {
+                self.run(false, cx, move |host| {
+                    host.send_image_to_raishot_native(&id, true, mode, &request)
+                });
+            }
             return;
         }
         match key {
@@ -4764,6 +4845,23 @@ mod tests {
             "isFolder":folder,"childrenCount":0,"createTime":"2026-10-12T00:00:00Z","updateTime":"2026-10-12T00:00:00Z",
             "sourceProcessName":"","fileCount":0,"filePaths":[],"textLength":null,"imRichOrigin":null,"imRichSegments":[]})).unwrap()
     }
+    #[test]
+    fn raishot_favorites_use_list_image_kind_without_file_paths() {
+        let mut row = item("img", "", false);
+        assert!(!raishot_image(&row));
+        row.kind = "Image".into();
+        assert!(raishot_image(&row));
+        row.is_folder = true;
+        assert!(!raishot_image(&row));
+        row.is_folder = false;
+        row.kind = "File".into();
+        row.file_paths = vec!["file.png".into()];
+        assert!(!raishot_image(&row));
+        row.kind = "Image".into();
+        row.id.clear();
+        assert!(!raishot_image(&row));
+    }
+
     fn tree(items: Vec<FavorItemDto>) -> FavoriteTree {
         FavoriteTree {
             drag_revision: String::new(),
@@ -4915,6 +5013,17 @@ mod tests {
         assert_eq!(decode_query("%E4%B8%AD%E6%96%87+%F0%9F%98%80"), "中文 😀");
         assert_eq!(decode_query("%invalid"), "%invalid");
         assert_eq!(decode_query("%FF"), "%FF");
+    }
+
+    #[test]
+    fn step_favorite_counts_include_disabled_children_only_when_active() {
+        let body = r#"{"Steps":[{"StepRunnerKey":"sys:assign"},
+            {"stepRunnerKey":"sys:if","Enabled":false,"ifSteps":[{"stepRunnerKey":"sys:assign"}]}],
+            "Variables":[{"Key":"a"},{"key":"b"}]}"#;
+        let counts = step_counts(body).unwrap();
+        assert!(counts.starts_with("1 ") && counts.contains("· 2 "));
+        assert!(step_counts(r#"{"operationType":"xAction"}"#).is_none());
+        assert!(step_counts(&"a".repeat(128 * 1024 + 1)).is_none());
     }
 
     #[test]

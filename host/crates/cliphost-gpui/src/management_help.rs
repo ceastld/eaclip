@@ -886,7 +886,6 @@ fn software_view(page: &ManagementPage, t: &ThemeTokens) -> AnyElement {
             .into_any_element();
     }
     let host = &page.info["clipHost"];
-    let quicker = &page.info["quicker"];
     let version = if host["fileVersion"].is_null() {
         &host["assemblyVersion"]
     } else {
@@ -912,6 +911,10 @@ fn software_view(page: &ManagementPage, t: &ThemeTokens) -> AnyElement {
             },
         ),
         (tr("运行时", "Runtime"), format_value(&host["runtime"])),
+        (
+            tr("本地命令接口", "Local command interface"),
+            super::local_command_status(&page.status).to_string(),
+        ),
     ];
     for (label, value) in rows {
         root = root.child(
@@ -923,57 +926,6 @@ fn software_view(page: &ManagementPage, t: &ThemeTokens) -> AnyElement {
                     <div flex_1 min_w_0>{value}</div>
                 </div>
             },
-        );
-    }
-    root = root.child(
-        rsx! {
-            <div pt={px(9.)} font_weight={FontWeight::SEMIBOLD}>
-                {tr("Quicker 插件", "Quicker plugin")}
-            </div>
-        },
-    );
-    if quicker["connected"] == true {
-        for (label, value) in [
-            (
-                tr("连接状态", "Connection"),
-                tr("已连接", "Connected").to_string(),
-            ),
-            (
-                tr("插件版本", "Plugin version"),
-                format_value(&quicker["pluginVersion"]),
-            ),
-            (
-                tr("Quicker 版本", "Quicker version"),
-                format_value(&quicker["quickerVersion"]),
-            ),
-            (
-                tr("RPC 协议版本", "RPC version"),
-                format_value(&quicker["protocolVersion"]),
-            ),
-        ] {
-            root = root.child(
-                rsx! {
-                    <div flex gap={px(12.)}>
-                        <div w={px(130.)} flex_none text_color={color(&t.text_muted)}>
-                            {label}
-                        </div>
-                        <div flex_1 min_w_0>{value}</div>
-                    </div>
-                },
-            );
-        }
-    } else {
-        let hint = quicker["error"]
-            .as_str()
-            .or_else(|| quicker["hint"].as_str())
-            .unwrap_or(tr(
-                "未连接到 Quicker 插件。",
-                "Not connected to the Quicker plugin.",
-            ));
-        root = root.child(
-            div()
-                .text_color(color(&t.text_muted))
-                .child(hint.to_string()),
         );
     }
     root.into_any_element()

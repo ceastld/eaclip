@@ -4,6 +4,9 @@
 
 use super::*;
 
+#[path = "native_raishot.rs"]
+mod raishot;
+
 impl HostState {
     pub fn shell_open_path_native(
         &self,

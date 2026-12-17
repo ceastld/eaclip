@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$PublicationDirectory,
-    [ValidatePattern('^\d+\.\d+\.\d+\.\d+$')][string]$ExpectedVersion
+    [ValidatePattern('^\d+\.\d+\.\d+\.\d+$')][string]$ExpectedVersion,
+    [ValidateSet('x64','arm64')][string]$ExpectedArchitecture
 )
 
 # Restore paths after downloading a frozen publication artifact on another
@@ -9,6 +10,13 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = [IO.Path]::GetFullPath($PublicationDirectory)
+if ($ExpectedArchitecture) {
+    # The CI matrix expects exactly one GPUI host, even for mirror-only runs.
+    # Check the frozen ZIP and both manifests before relocating any paths.
+    $options = @{ PublicationDirectory=$root; ValidateOnly=$true; ExpectedArchitecture=$ExpectedArchitecture.ToLowerInvariant() }
+    if ($ExpectedVersion) { $options.ExpectedVersion = $ExpectedVersion }
+    & (Join-Path $PSScriptRoot 'Export-NextPackage.ps1') @options
+}
 $receiptPath = Join-Path $root 'publication.json'
 $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json -AsHashtable
 if ([string]$receipt.version -notmatch '^\d+\.\d+\.\d+\.\d+$' -or

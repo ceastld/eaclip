@@ -65,6 +65,14 @@ impl LegacyDataSources {
                     if !root.is_absolute() {
                         return Err("旧版数据位置配置必须是绝对路径。".into());
                     }
+                    let is_builtin_default = self
+                        .csharp_default
+                        .as_ref()
+                        .is_some_and(|default| crate::data_location::same_path(&root, default));
+                    if !is_builtin_default {
+                        require_existing_database(&root)?;
+                        return Ok(Some(root));
+                    }
                     if has_database(&root)? {
                         return Ok(Some(root));
                     }
@@ -112,24 +120,21 @@ pub(crate) fn data_root_value(value: &serde_json::Value) -> Option<&str> {
 pub(crate) fn require_existing_database(root: &Path) -> Result<(), String> {
     if !has_database(root)? {
         return Err(format!(
-            "旧版数据目录 {} 中没有 userdata.db 文件。",
+            "数据目录 {} 中没有 userdata.db，无法打开原数据库。若数据在外置或网络驱动器，请重新连接后再启动。",
             root.display()
         ));
     }
-    fs::File::open(root.join("userdata.db"))
-        .map_err(|e| format!("旧版数据库 {} 不可读: {e}", root.display()))?;
+    let db = root.join("userdata.db");
+    fs::File::open(&db).map_err(|e| format!("数据库 {} 不可读: {e}", db.display()))?;
     Ok(())
 }
 
-fn has_database(root: &Path) -> Result<bool, String> {
+pub(crate) fn has_database(root: &Path) -> Result<bool, String> {
     let database = root.join("userdata.db");
     match fs::metadata(&database) {
         Ok(metadata) => Ok(metadata.is_file()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(format!(
-            "无法检查旧版数据库 {}: {error}",
-            database.display()
-        )),
+        Err(error) => Err(format!("无法检查数据库 {}: {error}", database.display())),
     }
 }
 

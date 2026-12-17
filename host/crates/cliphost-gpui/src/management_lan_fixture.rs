@@ -64,6 +64,7 @@ mod native {
         width: f32,
         height: f32,
         devices: bool,
+        account_devices: bool,
         devices_bottom: bool,
         companion: bool,
         icon_override: String,
@@ -84,6 +85,7 @@ mod native {
                 width: 900.,
                 height: 640.,
                 devices: false,
+                account_devices: false,
                 devices_bottom: false,
                 companion: false,
                 icon_override: "auto".into(),
@@ -101,7 +103,7 @@ mod native {
                         "Offline production LAN page preview (Windows Debug)\n\
                         --output EXISTING_ABSOLUTE_REPO_TMP_RUN (required; fresh run/data)\n\
                         --scenario ready|unpaired|disabled|error --theme dark|light\n\
-                        --width 320..1600 DIP --height DIP --devices --devices-bottom --companion\n\
+                        --width 320..1600 DIP --height DIP --devices --account-devices --devices-bottom --companion\n\
                         --icon-override auto|desktop|laptop|phone\n\
                         --conversation work|home|all --content full|media|batch|short-text|import-error\n\
                         short-text requires ready and height >= 640 (all five messages painted)\n\
@@ -111,6 +113,11 @@ mod native {
                         Always no-activate; real sends/configuration actions are blocked."
                     );
                     return Ok(None);
+                }
+                if argument == "--account-devices" {
+                    options.account_devices = true;
+                    options.devices = true;
+                    continue;
                 }
                 if argument == "--devices" {
                     options.devices = true;
@@ -368,6 +375,14 @@ mod native {
             "certificateFingerprint":"OFFLINE FIXTURE · 38:AF:42:9D:6A:11"});
         if options.scenario == "error" {
             status["error"] = json!("端口 29766 被占用，请更换端口后重试。");
+        }
+        if options.account_devices {
+            status["accountDiscovery"] = json!(if enabled { "online" } else { "disabled" });
+            status["accountSyncEnabled"] = json!(false);
+            status["accountDevices"] = if enabled { json!([
+                {"deviceId":"desk","alias":"书房电脑","deviceKind":"desktop","direct":true},
+                {"deviceId":"travel","alias":"出差笔记本","deviceKind":"laptop","direct":false},
+            ]) } else { json!([]) };
         }
         let peers = vec![
             peer(

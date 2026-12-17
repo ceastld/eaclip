@@ -184,7 +184,7 @@ pub(super) fn client() -> Result<Client> {
         .map_err(|_| Error::Network)
 }
 
-async fn body(mut response: Response) -> Result<Zeroizing<Vec<u8>>> {
+pub(super) async fn body(mut response: Response) -> Result<Zeroizing<Vec<u8>>> {
     let mut data = Zeroizing::new(Vec::new());
     while let Some(chunk) = response.chunk().await.map_err(|_| Error::Network)? {
         if data.len() + chunk.len() > 256 * 1024 {

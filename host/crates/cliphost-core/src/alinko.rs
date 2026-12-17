@@ -1,6 +1,7 @@
 //! Alinko identity for the native host. Only public state goes to settings.
 //! One worker owns the rotating session. Signing in never starts data sync.
 mod browser;
+pub(crate) mod devices;
 mod oauth;
 mod vault;
 

@@ -191,7 +191,8 @@ async (page) => {
       await waitValue(query);
       await waitQuery(query);
       const sourceGroup = page.getByRole("group", { name: "搜索来源", exact: true });
-      for (const source of ["收藏", "剪贴板", "动作", "全部"]) {
+      assert(await sourceGroup.getByRole("button").count() === 3, "Unexpected search sources.");
+      for (const [source, expected] of [["收藏", "favorite"], ["剪贴板", "clipboard"], ["全部", "favorite,clipboard"]]) {
         const button = sourceGroup.getByRole("button", { name: source, exact: true });
         await button.click();
         await page.waitForFunction((label) => {
@@ -200,6 +201,9 @@ async (page) => {
             .some((element) => element.textContent === label && element.getAttribute("aria-pressed") === "true");
         }, source);
         await expectEditing(query);
+        const rows = await stage.locator("[data-ceabox-source]").evaluateAll((elements) =>
+          elements.map((element) => element.dataset.ceaboxSource));
+        assert(rows.join(",") === expected, "Unexpected local results for " + source);
       }
       await theme.getByRole("radio", { name: "深色", exact: true }).click();
       await waitParam("theme", "dark");

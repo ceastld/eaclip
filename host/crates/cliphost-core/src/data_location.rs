@@ -1,6 +1,6 @@
 //! The existing data-folder settings flow: validate, confirm, persist, restart.
 use crate::paths::data_bootstrap::{
-    data_root_value, require_existing_database, strip_utf8_bom, LegacyDataSources,
+    data_root_value, has_database, require_existing_database, strip_utf8_bom, LegacyDataSources,
 };
 use crate::paths::{AppPaths, DATA_ROOT_ENV, DATA_ROOT_SIDECAR_FILE};
 use serde_json::{json, Value};
@@ -24,6 +24,7 @@ pub(crate) struct DataLocation {
 struct PersistedChoice {
     root: PathBuf,
     use_default: bool,
+    expect_database: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -87,7 +88,17 @@ impl DataLocation {
         {
             return Err("数据位置配置的默认目录路径不一致。".into());
         }
-        Ok(Some(PersistedChoice { root, use_default }))
+        let expect_database = match value.get("expectDatabase") {
+            Some(Value::Bool(value)) => *value,
+            // Previously only automatic adoption of an existing database wrote this marker.
+            None => value.get("useDefault") == Some(&Value::Bool(false)),
+            Some(_) => return Err("数据位置配置的数据库标记无效。".into()),
+        };
+        Ok(Some(PersistedChoice {
+            root,
+            use_default,
+            expect_database,
+        }))
     }
 
     pub fn normalize_root(&self, root: &Path) -> Result<PathBuf, String> {
@@ -119,26 +130,41 @@ impl DataLocation {
         }
         // An existing but unreadable/invalid pointer must never silently select an empty database.
         if let Some(choice) = self.read_choice()? {
-            return self.normalize_root(&choice.root);
+            let root = self.normalize_root(&choice.root).map_err(|error| {
+                format!(
+                    "无法使用已保存的数据目录 {}：{error}",
+                    choice.root.display()
+                )
+            })?;
+            if choice.expect_database {
+                require_existing_database(&root)?;
+            }
+            return Ok(root);
         }
         let default = self
             .default_root
             .as_ref()
             .ok_or("LOCALAPPDATA is not set")?;
-        let sources = match &self.legacy_sources {
-            Some(sources) => sources.clone(),
-            None => LegacyDataSources::from_default_root(default)?,
+        // Early Rust releases could use the built-in database without writing a sidecar.
+        let root = if has_database(default)? {
+            Some(default.clone())
+        } else {
+            match &self.legacy_sources {
+                Some(sources) => sources.clone(),
+                None => LegacyDataSources::from_default_root(default)?,
+            }
+            .select_existing()?
         };
-        let root = self.normalize_root(
-            &sources
-                .select_existing()?
-                .unwrap_or_else(|| default.clone()),
-        )?;
+        let expect_database = root.is_some();
+        let root = self.normalize_root(root.as_deref().unwrap_or(default))?;
+        if expect_database {
+            require_existing_database(&root)?;
+        }
         let use_default = same_path(&root, default);
         // Persist only the choice, without probing writability or creating the old data directory.
         crate::config_file::save(
             &self.sidecar_path()?,
-            &json!({"dataRoot":root,"useDefault":use_default}),
+            &json!({"dataRoot":root,"useDefault":use_default,"expectDatabase":expect_database}),
         )?;
         Ok(root)
     }
@@ -183,15 +209,23 @@ impl DataLocation {
             // Catch read-only or inaccessible destinations before saving the next startup path.
             tempfile::NamedTempFile::new_in(&root)
                 .map_err(|e| format!("数据文件夹不可写 {}: {e}", root.display()))?;
-            crate::config_file::save(&path, &json!({"dataRoot":root}))
+            let expect_database = has_database(&root)?;
+            crate::config_file::save(
+                &path,
+                &json!({"dataRoot":root,"expectDatabase":expect_database}),
+            )
         } else {
             let root = self.normalize_root(
                 self.default_root
                     .as_ref()
                     .ok_or("LOCALAPPDATA is not set")?,
             )?;
-            crate::config_file::save(&path, &json!({"dataRoot":root,"useDefault":true}))
-                .map_err(|e| format!("恢复默认数据位置失败: {e}"))
+            let expect_database = has_database(&root)?;
+            crate::config_file::save(
+                &path,
+                &json!({"dataRoot":root,"useDefault":true,"expectDatabase":expect_database}),
+            )
+            .map_err(|e| format!("恢复默认数据位置失败: {e}"))
         }
     }
 
@@ -333,7 +367,7 @@ fn comparison(path: &Path) -> String {
     }
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     comparison(a) == comparison(b)
 }
 fn same_or_under(path: &Path, parent: &Path) -> bool {

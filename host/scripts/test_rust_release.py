@@ -1,13 +1,16 @@
 """Offline frozen-plan and scope contracts. No account, network or publication writes."""
 import copy
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib.util
 import json
 from pathlib import Path
 import subprocess
 import tempfile
+from threading import Barrier
 import unittest
 from unittest.mock import patch
+import uuid
 import zipfile
 
 SPEC = importlib.util.spec_from_file_location('rust_release', Path(__file__).with_name('rust_release.py'))
@@ -23,7 +26,13 @@ class PlanTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name) / 'clip'
         (self.root / 'host').mkdir(parents=True)
-        self.profile = release.read_json(release.ROOT / release.PROFILE)
+        self.current_profile = release.read_json(release.ROOT / release.PROFILE)
+        self.current_actions = release.RUST_ACTIONS
+        self.profile = copy.deepcopy(self.current_profile)
+        # Keep the historical two-action fixture to exercise partial batch recovery.
+        batch = {'clip-main/clipboard-n10': 'clip toggle', 'clip-main/super-menu-n10': 'menu'}
+        self.profile['defaultActions'] = [dict(key=key, command=command) for key, command in batch.items()]
+        self.enterContext(patch.object(release, 'RUST_ACTIONS', batch))
         self.profile['actionRegistry'] = '../workspace/registry.yaml'
         (self.root / release.PROFILE).write_text(json.dumps(self.profile), encoding='utf-8')
         (self.root / 'host/Cargo.toml').write_text('[workspace.package]\nversion="0.31.16"\n')
@@ -56,17 +65,57 @@ class PlanTests(unittest.TestCase):
     def plan(self, **args):
         return release.make_plan(root=self.root, **args)
 
+    @staticmethod
+    def reply(payload, *, applied=False):
+        # Two actions share an updated program. Each also references a distinct
+        # unchanged program that is invisible when only the other one is retried.
+        shared = '4b76503a-85c4-4233-bf49-6d7dd6dd3f7b'
+        changes = not applied and any('clipHost' in a for a in payload['actions'])
+        actions = [dict(actionId=a['actionId'].lower(), sharedActionId=a['sharedActionId'].lower(),
+                        shareRevision=a.get('expectedShareRevision', 6), metadataVersion=5,
+                        artifactHash='b' * 64, dependencies=[
+                            dict(id=shared, revision=11 if changes else 12),
+                            dict(id=str(uuid.uuid5(uuid.NAMESPACE_OID, a['actionId'])), revision=7)])
+                   for a in payload['actions']]
+        items = [dict(key='1:' + a['actionId'], revision=9, changes=[]) for a in actions]
+        items.extend(dict(key='2:' + a['dependencies'][1]['id'], revision=7, changes=[]) for a in actions)
+        items.append(dict(key='2:' + shared, revision=11 if changes else 12, changes=['variables'] if changes else []))
+        result = dict(mode=payload['mode'], actions=actions, plan='a' * 64, items=items,
+                    published=[dict(id=a['sharedActionId'], revision=9) for a in actions]
+                    if payload['mode'] == 'publish' else [],
+                    account='untouched' if payload['mode'] == 'preview' else 'saved' if changes else 'unchanged')
+        if payload['mode'] != 'preview':
+            result['revisions'] = {item['key']: item['revision'] + int(bool(item['changes'])) for item in items}
+        return result
+
+    def interrupt(self, plan, path):
+        first, last = plan['actions']
+        completed = dict(id=first['v2SharedActionId'], revision=8)
+        remaining = dict(actionId=last['v2ActionId'], sharedActionId=last['v2SharedActionId'], expectedRevision=9,
+                         expectedShareRevision=6, expectedMetadataVersion=5, expectedArtifactHash='b' * 64)
+        progress = dict(account='saved', published=[completed], recovery=dict(mode='preview', actions=[remaining]),
+                        pendingShare=remaining['sharedActionId'])
+
+        def submit(payload):
+            if payload['mode'] == 'preview':
+                return self.reply(payload)
+            progress['revisions'] = self.reply(payload)['revisions']
+            raise release.V2UpdateError('Conflict', progress)
+
+        with patch.object(release, 'post_v2_update', side_effect=submit):
+            with self.assertRaisesRegex(release.ReleaseError, 'ResumeFrom'):
+                release.update_actions_v2(path, 'publish', root=self.root)
+        state = release.status(path, root=self.root)
+        self.assertTrue(state['toolPerformedPublication'])
+        self.assertEqual('interrupted', state['checks'][0]['status'])
+        return Path(state['checks'][0]['receipt']), completed, remaining
+
     def test_v2_uses_frozen_identity_version_notes_and_preview_by_default(self):
         self.registry.write_text(self.registry.read_text().replace('    title: Clipboard',
             '    title: Clipboard\n    v2ActionId: 10000000-0000-4000-a000-000000000002'))
         plan, path = self.plan(scope='actions')
         self.registry.unlink()
-        def submit(payload):
-            ids = [dict(actionId=a['actionId'], sharedActionId=a['sharedActionId']) for a in payload['actions']]
-            published = [dict(id=a['sharedActionId'], revision=9) for a in ids] if payload['mode'] == 'publish' else []
-            return dict(mode=payload['mode'], actions=ids, published=published, plan='digest',
-                        account='untouched' if payload['mode'] == 'preview' else 'saved')
-        with patch.object(release, 'post_v2_update', side_effect=submit) as post:
+        with patch.object(release, 'post_v2_update', side_effect=self.reply) as post:
             preview = release.update_actions_v2(path, root=self.root)
             body = post.call_args.args[0]
             self.assertEqual('preview', body['mode'])
@@ -76,44 +125,410 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(['clip toggle', 'menu'], [a['clipHost']['command'] for a in body['actions']])
             self.assertEqual('0.31.16.0', body['actions'][0]['clipHost']['version'])
             self.assertEqual('0.31.14.1', body['actions'][0]['clipHost']['minimumLauncherVersion'])
+            self.assertTrue(all(a['clipHost']['upgradeOnly'] is True for a in body['actions']))
             result = release.update_actions_v2(path, 'publish', preview['plan'], root=self.root)
-            self.assertEqual('digest', post.call_args.args[0]['expectedPlan'])
+            self.assertEqual(preview['plan'], post.call_args.args[0]['expectedPlan'])
             self.assertEqual(2, len(result['published']))
             self.assertTrue(release.status(path, root=self.root)['toolPerformedPublication'])
             self.assertNotIn('changeLog', release.read_json(result['receipt']))
             self.run_git('tag', '-d', plan['tag'])
             with self.assertRaises(release.ReleaseError):
                 release.update_actions_v2(path, 'apply', root=self.root)
-            self.assertEqual(2, post.call_count)
+            self.assertEqual(3, post.call_count)
 
     def test_v2_resume_only_publishes_unfinished_frozen_targets(self):
         plan, path = self.plan(scope='actions')
-        first, last = plan['actions']
-        completed = dict(id=first['v2SharedActionId'], revision=8)
-        remaining = dict(actionId=last['v2ActionId'], sharedActionId=last['v2SharedActionId'], expectedRevision=9,
-                         expectedShareRevision=6, expectedMetadataVersion=5, expectedArtifactHash='b' * 64)
-        progress = dict(account='saved', published=[completed], recovery=dict(mode='preview', actions=[remaining]))
-        with patch.object(release, 'post_v2_update', side_effect=release.V2UpdateError('Conflict', progress)):
-            with self.assertRaisesRegex(release.ReleaseError, 'ResumeFrom'):
-                release.update_actions_v2(path, 'publish', root=self.root)
-        state = release.status(path, root=self.root)
-        self.assertTrue(state['toolPerformedPublication'])
-        self.assertEqual('interrupted', state['checks'][0]['status'])
-        receipt = Path(state['checks'][0]['receipt'])
-        result = dict(mode='publish', account='unchanged', plan='digest', actions=[remaining],
-                      published=[dict(id=last['v2SharedActionId'], revision=7)])
-        with patch.object(release, 'post_v2_update', return_value=result) as post:
-            saved = release.update_actions_v2(path, 'publish', root=self.root, resume_from=receipt)
+        receipt, completed, remaining = self.interrupt(plan, path)
+        interrupted = release.read_json(receipt)
+        self.assertEqual(2, interrupted['schemaVersion'])
+        self.assertEqual([7, 7, 9, 9, 12], sorted(interrupted['revisions'].values()))
+        with patch.object(release, 'post_v2_update', side_effect=self.reply) as post:
+            with self.assertRaisesRegex(release.ReleaseError, 'ResumeFrom.*ExpectedPlan'):
+                release.update_actions_v2(path, 'publish', root=self.root, resume_from=receipt)
+            post.assert_not_called()
+            review = release.update_actions_v2(path, root=self.root, resume_from=receipt)
+            self.assertEqual(['preview', 'preview'], [c.args[0]['mode'] for c in post.call_args_list])
+            self.assertEqual([completed], review['previouslyPublished'])
+            post.reset_mock()
+            saved = release.update_actions_v2(path, 'publish', review['plan'], root=self.root, resume_from=receipt)
+            prefix, suffix, submit = [call.args[0] for call in post.call_args_list]
+            self.assertEqual(['preview', 'preview', 'publish'], [p['mode'] for p in (prefix, suffix, submit)])
+            self.assertEqual(8, prefix['actions'][0]['expectedShareRevision'])
+            self.assertEqual(9, prefix['actions'][0]['expectedRevision'])
+            self.assertEqual(completed['id'], prefix['actions'][0]['sharedActionId'])
+            self.assertEqual('a' * 64, submit['expectedPlan'])
             self.assertEqual([remaining], post.call_args.args[0]['actions'])
             self.assertIn('Reviewed change.', post.call_args.args[0]['changeLog'])
             self.assertEqual([completed], saved['previouslyPublished'])
-            self.assertEqual(2, len(release.read_json(saved['receipt'])['published']))
-            data = release.read_json(receipt)
-            data['recovery']['actions'][0]['defaults'] = {'x': 'unexpected'}
-            receipt.write_text(json.dumps(data), encoding='utf-8')
-            with self.assertRaises(release.ReleaseError):
+            finished = release.read_json(saved['receipt'])
+            self.assertEqual(2, len(finished['published']))
+            self.assertEqual(interrupted['revisions'], finished['revisions'])
+            self.assertEqual(interrupted['dependencies'], finished['dependencies'])
+            self.assertEqual(finished['revisions'], saved['revisions'])
+            with self.assertRaisesRegex(release.ReleaseError, 'latest'):
                 release.update_actions_v2(path, root=self.root, resume_from=receipt)
+            self.assertEqual(3, post.call_count)
+
+    def test_v2_frozen_preview_mismatch_and_invalid_digest_never_write(self):
+        _, path = self.plan(scope='actions')
+        with patch.object(release, 'post_v2_update', side_effect=self.reply) as post:
+            for bad in ('', ' ', 'F' * 64, 'c' * 63):
+                with self.assertRaises(release.ReleaseError):
+                    release.update_actions_v2(path, 'publish', bad, root=self.root)
+            post.assert_not_called()
+            with self.assertRaisesRegex(release.ReleaseError, 'preview plan'):
+                release.update_actions_v2(path, 'apply', 'c' * 64, root=self.root)
             post.assert_called_once()
+            self.assertEqual('preview', post.call_args.args[0]['mode'])
+            self.assertFalse((path.parent / 'checks').exists())
+
+    def test_v2_resume_rechecks_prefix_suffix_and_referenced_programs_without_writes(self):
+        plan, path = self.plan(scope='actions')
+        receipt, _, _ = self.interrupt(plan, path)
+        for partition in (0, 1):
+            for drift in ('action', 'private', 'shared', 'missing', 'changes'):
+                def submit(payload):
+                    self.assertEqual('preview', payload['mode'])
+                    result = self.reply(payload)
+                    if result['actions'][0]['actionId'] == plan['actions'][partition]['v2ActionId']:
+                        action, private, shared = result['items']
+                        refs = result['actions'][0]['dependencies']
+                        if drift == 'action':
+                            action['revision'] += 1
+                        elif drift == 'private':
+                            private['revision'] = refs[1]['revision'] = 10
+                        elif drift == 'shared':
+                            shared['revision'] = refs[0]['revision'] = 13
+                        elif drift == 'missing':
+                            result['items'].remove(private)
+                            refs.pop()
+                        else:
+                            action['changes'] = ['variables']
+                    return result
+
+                with self.subTest(partition=partition, drift=drift), patch.object(release, 'post_v2_update', side_effect=submit) as post:
+                    with self.assertRaises(release.ReleaseError):
+                        release.update_actions_v2(path, 'publish', 'a' * 64, root=self.root, resume_from=receipt)
+                    self.assertEqual(partition + 1, post.call_count)
+        self.assertEqual(1, release.status(path, root=self.root)['checks'][0]['attempts'])
+
+    def test_v2_repeated_interruption_preserves_the_original_batch(self):
+        plan, path = self.plan(scope='actions')
+        receipt, first, remaining = self.interrupt(plan, path)
+        initial = release.read_json(receipt)
+
+        def conflict(payload):
+            result = self.reply(payload)
+            if payload['mode'] == 'preview':
+                return result
+            self.assertEqual([remaining], payload['actions'])
+            raise release.V2UpdateError('Conflict', dict(account='unchanged', revisions=result['revisions'],
+                published=[], recovery=dict(mode='preview', actions=[remaining])))
+
+        with patch.object(release, 'post_v2_update', side_effect=conflict):
+            with self.assertRaisesRegex(release.ReleaseError, 'ResumeFrom'):
+                release.update_actions_v2(path, 'publish', 'a' * 64, root=self.root, resume_from=receipt)
+        latest, retry = release.latest_v2_attempt(plan, path)
+        self.assertNotEqual(latest, receipt)
+        self.assertEqual([first], retry['published'])
+        self.assertEqual(initial['revisions'], retry['revisions'])
+        self.assertEqual(initial['dependencies'], retry['dependencies'])
+        self.assertNotIn('pendingShare', retry)
+        with patch.object(release, 'post_v2_update', side_effect=self.reply):
+            result = release.update_actions_v2(path, 'publish', root=self.root, resume_from=latest)
+        self.assertEqual(initial['revisions'], result['revisions'])
+
+    def test_v2_old_and_incomplete_records_cannot_invent_prefix_revisions(self):
+        plan, path = self.plan(scope='actions')
+        receipt, _, _ = self.interrupt(plan, path)
+        data = release.read_json(receipt)
+        key = '1:' + plan['actions'][0]['v2ActionId']
+        with patch.object(release, 'post_v2_update') as post:
+            for mutation in (
+                    lambda r: r.pop('revisions'),
+                    lambda r: r.pop('dependencies'),
+                    lambda r: r['revisions'].pop(key),
+                    lambda r: r['revisions'].pop(r['dependencies'][key][0]),
+                    lambda r: r['revisions'].update({key: True}),
+                    lambda r: r['revisions'].update({key: 2**53}),
+                    lambda r: r['recovery']['actions'][0].update(expectedRevision=10)):
+                damaged = copy.deepcopy(data)
+                mutation(damaged)
+                receipt.write_text(json.dumps(damaged), encoding='utf-8')
+                with self.assertRaises(release.ReleaseError):
+                    release.status(path, root=self.root)
+                with self.assertRaises(release.ReleaseError):
+                    release.update_actions_v2(path, root=self.root, resume_from=receipt)
+            data.pop('revisions')
+            data.pop('dependencies')
+            receipt.write_text(json.dumps(dict(data, status='unconfirmed')), encoding='utf-8')
+            with self.assertRaises(release.ReleaseError):
+                release.status(path, root=self.root)
+            data['schemaVersion'] = 1
+            receipt.write_text(json.dumps(data), encoding='utf-8')
+            self.assertEqual('interrupted', release.status(path, root=self.root)['checks'][0]['status'])
+            with self.assertRaisesRegex(release.ReleaseError, 'Legacy'):
+                release.update_actions_v2(path, 'publish', root=self.root, resume_from=receipt)
+            self.assertEqual(data, release.read_json(receipt))
+            post.assert_not_called()
+
+    def test_v2_second_interruption_cannot_replace_the_frozen_body(self):
+        plan, path = self.plan(scope='actions')
+        receipt, _, remaining = self.interrupt(plan, path)
+
+        def conflict(payload):
+            result = self.reply(payload)
+            if payload['mode'] == 'preview':
+                return result
+            self.assertEqual([remaining], payload['actions'])
+            altered = dict(remaining, expectedArtifactHash='c' * 64)
+            raise release.V2UpdateError('Conflict', dict(account='unchanged', revisions=result['revisions'],
+                published=[], recovery=dict(mode='preview', actions=[altered])))
+
+        with patch.object(release, 'post_v2_update', side_effect=conflict) as post:
+            with self.assertRaisesRegex(release.ReleaseError, 'recovery does not match'):
+                release.update_actions_v2(path, 'publish', 'a' * 64, root=self.root, resume_from=receipt)
+            self.assertEqual(['preview', 'preview', 'publish'], [c.args[0]['mode'] for c in post.call_args_list])
+        _, pending = release.latest_v2_attempt(plan, path)
+        self.assertEqual('unconfirmed', pending['status'])
+        self.assertNotIn('recovery', pending)
+        self.assertEqual([remaining], release.read_json(receipt)['recovery']['actions'])
+
+    def test_v2_resumed_success_with_missing_item_stays_unconfirmed(self):
+        plan, path = self.plan(scope='actions')
+        receipt, _, _ = self.interrupt(plan, path)
+
+        def missing(payload):
+            result = self.reply(payload)
+            if payload['mode'] == 'publish':
+                del result['revisions'][result['items'][-1]['key']]
+            return result
+
+        with patch.object(release, 'post_v2_update', side_effect=missing):
+            with self.assertRaises(release.ReleaseError):
+                release.update_actions_v2(path, 'publish', 'a' * 64, root=self.root, resume_from=receipt)
+        _, pending = release.latest_v2_attempt(plan, path)
+        self.assertEqual('unconfirmed', pending['status'])
+        self.assertEqual(release.read_json(receipt)['revisions'], pending['revisions'])
+
+    def test_v2_pending_is_durable_before_post_and_blocks_another_writer(self):
+        _, path = self.plan(scope='actions')
+        writes = []
+
+        def submit(payload):
+            result = self.reply(payload, applied='apply' in writes)
+            if payload['mode'] != 'preview':
+                writes.append(payload['mode'])
+                self.assertEqual('a' * 64, payload['expectedPlan'])
+                pending = release.status(path, root=self.root)
+                latest = next(c for c in pending['checks'] if c['kind'] == 'v2-' + payload['mode'])
+                self.assertEqual('unconfirmed', release.read_json(latest['receipt'])['status'])
+                self.assertFalse(pending['toolPerformedPublication'])
+                with patch.object(release, 'post_v2_update') as blocked:
+                    for other in ('apply', 'publish'):
+                        with self.assertRaises(release.ReleaseError):
+                            release.update_actions_v2(path, other, root=self.root)
+                    blocked.assert_not_called()
+            return result
+
+        with patch.object(release, 'post_v2_update', side_effect=submit):
+            release.update_actions_v2(path, 'apply', root=self.root)
+            release.update_actions_v2(path, 'publish', root=self.root)
+        self.assertEqual(['apply', 'publish'], writes)
+
+    def test_v2_publish_after_apply_requires_same_batch_without_further_changes(self):
+        for status in ('saved', 'unchanged'):
+            plan, path = self.plan(scope='actions', output_directory=self.root / '.tmp' / status)
+            with patch.object(release, 'post_v2_update',
+                              side_effect=lambda p: self.reply(p, applied=status == 'unchanged')):
+                applied = release.update_actions_v2(path, 'apply', root=self.root)
+            self.assertEqual(status, applied['account'])
+
+            for drift in ('action', 'dependency', 'bindings', 'changes', 'original'):
+                def preview(payload):
+                    self.assertEqual('preview', payload['mode'])
+                    result = self.reply(payload, applied=drift != 'original')
+                    first, second = result['actions']
+                    if drift == 'action':
+                        result['items'][0]['revision'] += 1
+                    elif drift == 'dependency':
+                        result['items'][-1]['revision'] = 13
+                        first['dependencies'][0]['revision'] = second['dependencies'][0]['revision'] = 13
+                    elif drift == 'bindings':
+                        first['dependencies'], second['dependencies'] = second['dependencies'], first['dependencies']
+                    elif drift == 'changes':
+                        result['items'][-1]['changes'] = ['variables']
+                    return result
+
+                with self.subTest(status=status, drift=drift), patch.object(release, 'post_v2_update', side_effect=preview) as post:
+                    with self.assertRaisesRegex(release.ReleaseError, 'last confirmed account revision'):
+                        release.update_actions_v2(path, 'publish', root=self.root)
+                    post.assert_called_once()
+                    self.assertEqual(Path(applied['receipt']), release.latest_v2_attempt(plan, path)[0])
+
+            with patch.object(release, 'post_v2_update', side_effect=lambda p: self.reply(p, applied=True)) as post:
+                result = release.update_actions_v2(path, 'publish', 'a' * 64, root=self.root)
+                self.assertEqual(['preview', 'publish'], [c.args[0]['mode'] for c in post.call_args_list])
+            self.assertEqual('unchanged', result['account'])
+            self.assertEqual(applied['revisions'], result['revisions'])
+            self.assertEqual(2, len(result['published']))
+
+    def test_v2_legacy_apply_cannot_prove_dependencies_before_publish(self):
+        _, path = self.plan(scope='actions')
+        with patch.object(release, 'post_v2_update', side_effect=self.reply):
+            receipt = Path(release.update_actions_v2(path, 'apply', root=self.root)['receipt'])
+        data = release.read_json(receipt)
+        data.pop('dependencies')
+        data['schemaVersion'] = 1
+        receipt.write_text(json.dumps(data), encoding='utf-8')
+        self.assertEqual('saved', release.status(path, root=self.root)['checks'][0]['status'])
+        with patch.object(release, 'post_v2_update') as post:
+            with self.assertRaisesRegex(release.ReleaseError, 'Legacy V2 apply'):
+                release.update_actions_v2(path, 'publish', 'a' * 64, root=self.root)
+            post.assert_not_called()
+
+    def test_v2_concurrent_previews_can_claim_only_one_submission(self):
+        _, path = self.plan(scope='actions')
+        ready = Barrier(2, timeout=10)
+        writes = []
+
+        def submit(payload):
+            if payload['mode'] == 'preview':
+                ready.wait()
+            else:
+                writes.append(payload['mode'])
+            return self.reply(payload)
+
+        def attempt(mode):
+            try:
+                release.update_actions_v2(path, mode, root=self.root)
+                return 'accepted'
+            except release.ReleaseError as error:
+                self.assertRegex(str(error), 'progress changed|submission is in progress')
+                return 'blocked'
+
+        with patch.object(release, 'post_v2_update', side_effect=submit), ThreadPoolExecutor(2) as workers:
+            self.assertCountEqual(['accepted', 'blocked'], workers.map(attempt, ['publish', 'apply']))
+        self.assertEqual(1, len(writes))
+
+    def test_v2_unknown_result_supersedes_an_older_interruption(self):
+        plan, path = self.plan(scope='actions')
+        receipt, _, _ = self.interrupt(plan, path)
+
+        def submit(payload):
+            if payload['mode'] == 'preview':
+                return self.reply(payload)
+            raise release.ReleaseError('Connection lost')
+
+        with patch.object(release, 'post_v2_update', side_effect=submit):
+            with self.assertRaisesRegex(release.ReleaseError, 'Connection lost'):
+                release.update_actions_v2(path, 'publish', 'a' * 64, root=self.root, resume_from=receipt)
+        latest = release.status(path, root=self.root)['checks'][0]
+        self.assertEqual(('unconfirmed', 2), (latest['status'], latest['attempts']))
+        self.assertNotEqual(receipt, Path(latest['receipt']))
+        release.check_directory(path, 'v2-publish')  # Old clients could leave empty directories.
+        self.assertEqual('unconfirmed', release.status(path, root=self.root)['checks'][0]['status'])
+        with patch.object(release, 'post_v2_update') as post:
+            for mode in ('preview', 'publish'):
+                with self.assertRaises(release.ReleaseError):
+                    release.update_actions_v2(path, mode, root=self.root, resume_from=receipt)
+            post.assert_not_called()
+        _, reviewed = self.plan(scope='actions', action_keys=['clip-main/super-menu-n10'],
+                                output_directory=self.root / '.tmp' / 'reviewed-retry')
+        with patch.object(release, 'post_v2_update', side_effect=self.reply):
+            new = release.update_actions_v2(reviewed, 'publish', root=self.root)
+        self.assertEqual([plan['actions'][1]['v2SharedActionId']], [item['id'] for item in new['published']])
+        self.assertTrue(receipt.is_file())
+
+    def test_v2_unconfirmed_account_or_false_progress_is_not_recoverable(self):
+        for i, failure in enumerate(('account', 'prefix', 'suffix', 'metadata', 'pending', 'missing', 'unchanged', 'extra')):
+            plan, path = self.plan(scope='actions', output_directory=self.root / '.tmp' / str(i))
+            first, last = plan['actions']
+            row = dict(actionId=last['v2ActionId'], sharedActionId=last['v2SharedActionId'],
+                       expectedRevision=9, expectedShareRevision=6, expectedMetadataVersion=5, expectedArtifactHash='b' * 64)
+            progress = dict(account='saved', published=[dict(id=first['v2SharedActionId'], revision=8)],
+                            recovery=dict(mode='preview', actions=[row]))
+            if failure == 'account':
+                progress['account'] = 'unconfirmed'
+            elif failure == 'prefix':
+                progress['published'][0]['revision'] = 6
+            elif failure == 'suffix':
+                row['expectedRevision'] = 8
+            elif failure == 'metadata':
+                row['expectedMetadataVersion'] = 3
+            elif failure == 'pending':
+                progress['pendingShare'] = first['v2SharedActionId']
+
+            def submit(payload):
+                if payload['mode'] == 'preview':
+                    return self.reply(payload)
+                result = self.reply(payload)
+                saved = progress['revisions'] = result['revisions']
+                if failure == 'missing':
+                    del saved['1:' + first['v2ActionId']]
+                elif failure == 'unchanged':
+                    saved[result['items'][-1]['key']] = 11
+                elif failure == 'extra':
+                    saved['extra'] = 99
+                raise release.V2UpdateError('Conflict', progress)
+
+            with self.subTest(failure=failure), patch.object(release, 'post_v2_update', side_effect=submit):
+                with self.assertRaises(release.ReleaseError):
+                    release.update_actions_v2(path, 'publish', root=self.root)
+                current = release.status(path, root=self.root)
+                self.assertFalse(current['toolPerformedPublication'])
+                self.assertEqual('unconfirmed', current['checks'][0]['status'])
+
+    def test_v2_changed_completed_share_or_tampered_suffix_stops_before_submit(self):
+        plan, path = self.plan(scope='actions')
+        receipt, _, _ = self.interrupt(plan, path)
+
+        def changed(payload):
+            result = self.reply(payload)
+            result['actions'][0]['shareRevision'] += 1
+            return result
+
+        with patch.object(release, 'post_v2_update', side_effect=changed) as post:
+            with self.assertRaises(release.ReleaseError):
+                release.update_actions_v2(path, 'publish', 'a' * 64, root=self.root, resume_from=receipt)
+            post.assert_called_once()
+            self.assertEqual('preview', post.call_args.args[0]['mode'])
+        data = release.read_json(receipt)
+        with patch.object(release, 'post_v2_update') as post:
+            for mutation in (
+                    lambda r: r.update(pendingShare='other'),
+                    lambda r: r.update(schemaVersion=True),
+                    lambda r: r['published'][0].update(revision=True),
+                    lambda r: r['recovery']['actions'][0].update(defaults={'x': 'unexpected'}),
+                    lambda r: r['recovery']['actions'][0].update(expectedRevision=2**53)):
+                edited = copy.deepcopy(data)
+                mutation(edited)
+                receipt.write_text(json.dumps(edited), encoding='utf-8')
+                with self.assertRaises(release.ReleaseError):
+                    release.update_actions_v2(path, root=self.root, resume_from=receipt)
+            post.assert_not_called()
+
+    def test_v2_invalid_or_replayed_receipt_stays_unconfirmed(self):
+        for i, bad in enumerate((True, 1.5, 0, 5, 6, 2**53, 'reversed', 'plan')):
+            _, path = self.plan(scope='actions', output_directory=self.root / '.tmp' / str(i))
+
+            def submit(payload):
+                result = self.reply(payload)
+                if payload['mode'] == 'publish':
+                    if bad == 'reversed':
+                        result['published'].reverse()
+                    elif bad == 'plan':
+                        result['plan'] = 'd' * 64
+                    else:
+                        result['published'][0]['revision'] = bad
+                return result
+
+            with self.subTest(bad=bad), patch.object(release, 'post_v2_update', side_effect=submit):
+                with self.assertRaises(release.ReleaseError):
+                    release.update_actions_v2(path, 'publish', root=self.root)
+                state = release.status(path, root=self.root)
+                self.assertFalse(state['toolPerformedPublication'])
+                self.assertEqual('unconfirmed', state['checks'][0]['status'])
 
     def test_v2_does_not_submit_dependency_plans_or_forward_tokens_off_machine(self):
         _, path = self.plan(scope='dependencies')
@@ -127,7 +542,7 @@ class PlanTests(unittest.TestCase):
                 release.post_v2_update({})
 
     def test_plan_freezes_tag_notes_and_both_action_identities(self):
-        plan, path = self.plan()
+        plan, path = self.plan(scope='actions')
         self.assertTrue(plan['sourceTagMatchedAtPlan'])
         self.assertEqual('ceastld/eaclip', plan['profile']['sourceRepository'])
         self.assertEqual(['x64'], [a['name'] for a in plan['profile']['architectures']])
@@ -209,7 +624,7 @@ class PlanTests(unittest.TestCase):
         worktree.parent.mkdir(parents=True)
         self.run_git('worktree', 'add', '--detach', str(worktree), 'HEAD')
         self.addCleanup(lambda: self.run_git('worktree', 'remove', '--force', str(worktree)))
-        plan, _ = release.make_plan(root=worktree)
+        plan, _ = release.make_plan(root=worktree, scope='actions')
         self.assertEqual('menu', plan['actions'][1]['command'])
         self.assertEqual('217847a2-2a0c-4396-9e14-61f4742ee16b', plan['actions'][1]['actionId'])
 
@@ -297,7 +712,7 @@ class PlanTests(unittest.TestCase):
             self.plan(version='9.9.9')
 
     def test_changed_registry_does_not_retarget_existing_plan(self):
-        plan, path = self.plan()
+        plan, path = self.plan(scope='actions')
         self.registry.write_text('not a registry', encoding='utf-8')
         self.assertEqual(plan['actions'], release.load_plan(path, self.root)[0]['actions'])
 
@@ -309,7 +724,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(original, path.read_bytes())
 
     def test_tampered_plan_or_notes_refuse_resume(self):
-        plan, path = self.plan()
+        plan, path = self.plan(scope='actions')
         plan['actions'][0]['actionId'] = plan['actions'][1]['actionId']
         path.write_text(json.dumps(plan), encoding='utf-8')
         with self.assertRaises(release.ReleaseError):
@@ -330,7 +745,33 @@ class PlanTests(unittest.TestCase):
         for keys in (['clip-main/panel-n10'], ['clip-legacy/super-menu'],
                      ['clip-main/clipboard-n10'] * 2, []):
             with self.subTest(keys=keys), self.assertRaises(release.ReleaseError):
-                self.plan(action_keys=keys)
+                self.plan(scope='actions', action_keys=keys)
+
+    def test_current_profile_releases_from_git_and_only_targets_the_stable_clipboard_on_request(self):
+        profile = self.current_profile
+        profile['actionRegistry'] = '../workspace/registry.yaml'
+        (self.root / release.PROFILE).write_text(json.dumps(profile), encoding='utf-8')
+        self.registry.unlink()
+        with patch.object(release, 'RUST_ACTIONS', self.current_actions):
+            full, _ = self.plan()
+            self.assertEqual([], full['actions'])
+            self.assertIn('update-feed', full['externalStages'])
+            self.assertNotIn('dependencies', full['externalStages'])
+            self.assertNotIn('official-launcher-availability', full['gates'])
+            with self.assertRaises(release.ReleaseError):
+                self.plan(action_keys=['eaclip/clipboard'])
+
+            self.registry.write_text('''eaclip:
+  clipboard:
+    title: Clipboard
+    sharedActionId: 9ec53d43-5539-4571-6886-08d8c752bfcb
+    actionId: ec5f9b1d-9e0a-44de-a431-56d6899b3575
+''', encoding='utf-8')
+            plan, _ = self.plan(scope='actions')
+            self.assertEqual(['eaclip/clipboard'], [a['key'] for a in plan['actions']])
+            self.assertEqual('9ec53d43-5539-4571-6886-08d8c752bfcb', plan['actions'][0]['sharedActionId'])
+            with self.assertRaises(release.ReleaseError):
+                self.plan(scope='actions', action_keys=['clip-main/clipboard-n10'])
 
     def test_invalid_or_duplicate_registry_identity_is_rejected(self):
         original = self.registry.read_text(encoding='utf-8')
@@ -340,7 +781,7 @@ class PlanTests(unittest.TestCase):
                      original + '  super-menu-n10:\n    title: Duplicate\n'):
             self.registry.write_text(text, encoding='utf-8')
             with self.assertRaises(release.ReleaseError):
-                self.plan()
+                self.plan(scope='actions')
 
     def test_profile_cannot_disable_safety_gate_or_change_release_repository(self):
         for key, value in (('gateSet', 'none'), ('releaseRepository', 'other/repo'),

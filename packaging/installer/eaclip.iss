@@ -16,6 +16,11 @@ WizardStyle=modern
 
 [Files]
 Source: "{#PackageDirectory}\*"; DestDir: "{app}"; Flags: ignoreversion
+#ifdef CliDirectory
+Source: "{#CliDirectory}\eaclip-cli.exe"; DestDir: "{app}\cli"; Flags: ignoreversion
+Source: "{#CliDirectory}\*.dll"; DestDir: "{app}\cli"; Flags: ignoreversion
+Source: "{#CliDirectory}\build-info.json"; DestDir: "{app}\cli"; Flags: ignoreversion
+#endif
 
 [Icons]
 Name: "{userprograms}\eaclip"; Filename: "{app}\cliphost-app.exe"; WorkingDir: "{app}"

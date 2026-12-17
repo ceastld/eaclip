@@ -1,5 +1,5 @@
 //! Typed, bounded results for the native CeaBox aggregate search.
-//! Ranking is pure; storage and Quicker callbacks live in the host adapter.
+//! Ranking is pure. The host reads favorites and clipboard history from the local store.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
@@ -18,7 +18,6 @@ pub enum CeaBoxSource {
     All,
     Favorite,
     Clipboard,
-    Action,
 }
 
 impl CeaBoxSource {
@@ -26,7 +25,6 @@ impl CeaBoxSource {
         match value.trim().to_ascii_lowercase().as_str() {
             "favorite" | "favor" | "favorites" => Self::Favorite,
             "clipboard" | "clip" | "history" => Self::Clipboard,
-            "action" | "actions" => Self::Action,
             _ => Self::All,
         }
     }
@@ -36,7 +34,6 @@ impl CeaBoxSource {
             Self::All => "all",
             Self::Favorite => "favorite",
             Self::Clipboard => "clipboard",
-            Self::Action => "action",
         }
     }
 
@@ -95,12 +92,12 @@ pub struct CeaBoxSearchUpdate {
     pub elapsed_ms: u64,
 }
 
+// Independent reference scorer for parity tests of the prepared matcher.
+#[cfg(test)]
 pub(crate) fn field_score(text: &str, query: &str, title: bool) -> i32 {
     if query.is_empty() || text.is_empty() {
         return 0;
     }
-    // Match the callback's NFKC/case/whitespace ranking normalization. Source
-    // qualification still uses its established matcher before reaching here.
     let text = crate::clip_fuzzy::normalize_for_search(text)
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -174,7 +171,6 @@ impl Ord for Ranked {
 /// At most one requested prefix is retained, even when all history matches.
 #[derive(Clone)]
 pub(crate) struct Collector {
-    query: String,
     skip: usize,
     take: usize,
     total: usize,
@@ -184,12 +180,11 @@ pub(crate) struct Collector {
 }
 
 impl Collector {
-    pub(crate) fn new(query: &str, skip: usize, take: usize) -> Result<Self, String> {
+    fn new(skip: usize, take: usize) -> Result<Self, String> {
         if skip > MAX_PAGE_OFFSET {
             return Err("搜索页码超出范围，请缩小搜索条件。".into());
         }
         Ok(Self {
-            query: crate::clip_fuzzy::normalize_for_search(query),
             skip,
             take: take.clamp(1, MAX_PAGE_SIZE),
             total: 0,
@@ -201,8 +196,8 @@ impl Collector {
 
     /// Retain the legal pagination prefix once, so subsequent pages can use the
     /// same ranking instead of rescanning and reparsing the entire store.
-    pub(crate) fn cached(query: &str, skip: usize, take: usize) -> Result<Self, String> {
-        let mut collector = Self::new(query, skip, take)?;
+    pub(crate) fn cached(skip: usize, take: usize) -> Result<Self, String> {
+        let mut collector = Self::new(skip, take)?;
         collector.retain = MAX_PAGE_OFFSET + MAX_PAGE_SIZE;
         Ok(collector)
     }
@@ -220,24 +215,6 @@ impl Collector {
 
     pub(crate) fn has_matches(&self) -> bool {
         self.total > 0
-    }
-
-    /// Callers have already qualified the record using the existing source matcher.
-    pub(crate) fn add(&mut self, item: CeaBoxItem, secondary: &str, time: i64) {
-        let title = item.title.clone();
-        self.add_with_title(item, &title, secondary, time);
-    }
-
-    pub(crate) fn add_with_title(
-        &mut self,
-        item: CeaBoxItem,
-        title: &str,
-        secondary: &str,
-        time: i64,
-    ) {
-        let score =
-            field_score(title, &self.query, true).max(field_score(secondary, &self.query, false));
-        self.add_with_score(item, score, time);
     }
 
     pub(crate) fn add_with_score(&mut self, item: CeaBoxItem, score: i32, time: i64) {
@@ -263,7 +240,7 @@ impl Collector {
         }
     }
 
-    /// Action RPC returns only its own ranked prefix; its total remains exact.
+    /// Empty history queries decode only the visible prefix but keep the exact total.
     pub(crate) fn add_unmaterialized(&mut self, count: usize) {
         self.total = self.total.saturating_add(count);
     }
@@ -271,42 +248,21 @@ impl Collector {
     /// Clone only the requested page, not the retained pagination prefix, when
     /// publishing a stream update.
     pub(crate) fn snapshot(&self, sources: Vec<CeaBoxSourceStatus>) -> CeaBoxPage {
-        self.snapshot_merged(None, sources)
-    }
-
-    /// Action ranks remain separate from the reusable local ranking. Their
-    /// ordinals follow every local ordinal, preserving the original stable tie
-    /// order even when the action source finishes before local scanning.
-    pub(crate) fn snapshot_merged(
-        &self,
-        actions: Option<&Self>,
-        sources: Vec<CeaBoxSourceStatus>,
-    ) -> CeaBoxPage {
-        let mut best: Vec<_> = self.best.iter().map(|item| (&item.0, 0usize)).collect();
-        if let Some(actions) = actions {
-            best.extend(actions.best.iter().map(|item| (&item.0, self.next_ordinal)));
-        }
-        let compare = |a: &(&Ranked, usize), b: &(&Ranked, usize)| {
-            b.0.score
-                .cmp(&a.0.score)
-                .then(b.0.time.cmp(&a.0.time))
-                .then((a.0.ordinal + a.1).cmp(&(b.0.ordinal + b.1)))
-        };
+        let mut best: Vec<_> = self.best.iter().map(|item| &item.0).collect();
+        let compare = |a: &&Ranked, b: &&Ranked| b.cmp(a);
         let requested = self.prefix_len();
         if best.len() > requested {
             best.select_nth_unstable_by(requested, compare);
             best.truncate(requested);
         }
         best.sort_unstable_by(compare);
-        let total = self
-            .total
-            .saturating_add(actions.map_or(0, |actions| actions.total));
+        let total = self.total;
         CeaBoxPage {
             items: best
                 .into_iter()
                 .skip(self.skip)
                 .take(self.take)
-                .map(|(ranked, _)| ranked.item.clone())
+                .map(|ranked| ranked.item.clone())
                 .collect(),
             total,
             skip: self.skip,
@@ -316,7 +272,8 @@ impl Collector {
         }
     }
 
-    pub(crate) fn finish(self, sources: Vec<CeaBoxSourceStatus>) -> CeaBoxPage {
+    #[cfg(test)]
+    fn finish(self, sources: Vec<CeaBoxSourceStatus>) -> CeaBoxPage {
         let mut best: Vec<_> = self.best.into_iter().map(|item| item.0).collect();
         best.sort_by(|a, b| b.cmp(a));
         let items = best
@@ -464,14 +421,14 @@ mod tests {
 
     #[test]
     fn matching_favorites_win_but_literal_exact_beats_boosted_partial() {
-        let mut c = Collector::new("项目", 0, 20).unwrap();
-        c.add(row("clip-exact", CeaBoxSource::Clipboard, "项目"), "", 0);
-        c.add(
-            row("favor-prefix", CeaBoxSource::Favorite, "项目材料"),
-            "",
-            1,
-        );
-        c.add(row("favor-exact", CeaBoxSource::Favorite, "项目"), "", 0);
+        let mut c = Collector::new(0, 20).unwrap();
+        for (id, source, title, time) in [
+            ("clip-exact", CeaBoxSource::Clipboard, "项目", 0),
+            ("favor-prefix", CeaBoxSource::Favorite, "项目材料", 1),
+            ("favor-exact", CeaBoxSource::Favorite, "项目", 0),
+        ] {
+            c.add_with_score(row(id, source, title), field_score(title, "项目", true), time);
+        }
         let page = c.finish(vec![]);
         assert_eq!(
             page.items
@@ -492,9 +449,9 @@ mod tests {
 
     #[test]
     fn ranking_keeps_stable_ties_and_only_requested_prefix() {
-        let mut c = Collector::new("", 2, 2).unwrap();
+        let mut c = Collector::new(2, 2).unwrap();
         for id in 0..30 {
-            c.add(row(&id.to_string(), CeaBoxSource::Action, "动作"), "", 0);
+            c.add_with_score(row(&id.to_string(), CeaBoxSource::Clipboard, "记录"), 0, 0);
         }
         assert_eq!(c.best.len(), 4);
         let page = c.finish(vec![]);
@@ -513,7 +470,7 @@ mod tests {
     #[test]
     fn streaming_snapshot_partition_equals_the_final_fully_ranked_page() {
         for (skip, take) in [(0, 20), (37, 25), (150, 50), (400, 100)] {
-            let mut collector = Collector::cached("项目", skip, take).unwrap();
+            let mut collector = Collector::cached(skip, take).unwrap();
             for index in 0..550 {
                 collector.add_with_score(
                     row(
@@ -534,41 +491,6 @@ mod tests {
             assert_eq!(snapshot.items, final_page.items);
             assert_eq!(snapshot.total, final_page.total);
             assert_eq!(snapshot.has_more, final_page.has_more);
-        }
-    }
-
-    #[test]
-    fn concurrent_action_merge_preserves_local_ties_and_full_ranking_pagination() {
-        for (skip, take) in [(0, 20), (10, 40), (70, 20)] {
-            let mut local = Collector::cached("", skip, take).unwrap();
-            let mut actions = Collector::cached("", 0, 100).unwrap();
-            for index in 0..60 {
-                actions.add_with_score(
-                    row(&format!("action-{index}"), CeaBoxSource::Action, ""),
-                    500,
-                    0,
-                );
-            }
-            for index in 0..60 {
-                local.add_with_score(
-                    row(&format!("local-{index}"), CeaBoxSource::Clipboard, ""),
-                    500,
-                    0,
-                );
-            }
-            let mut serial = local.clone();
-            for index in 0..60 {
-                serial.add_with_score(
-                    row(&format!("action-{index}"), CeaBoxSource::Action, ""),
-                    500,
-                    0,
-                );
-            }
-            let merged = local.snapshot_merged(Some(&actions), Vec::new());
-            let final_serial = serial.finish(Vec::new());
-            assert_eq!(merged.items, final_serial.items);
-            assert_eq!(merged.total, final_serial.total);
-            assert_eq!(merged.has_more, final_serial.has_more);
         }
     }
 
@@ -599,48 +521,26 @@ mod tests {
 
     #[test]
     fn page_limits_and_source_aliases_are_explicit() {
-        assert!(Collector::new("", MAX_PAGE_OFFSET + 1, 1).is_err());
-        assert_eq!(
-            Collector::new("", 0, usize::MAX).unwrap().take,
-            MAX_PAGE_SIZE
-        );
+        assert!(Collector::new(MAX_PAGE_OFFSET + 1, 1).is_err());
+        assert_eq!(Collector::new(0, usize::MAX).unwrap().take, MAX_PAGE_SIZE);
         assert_eq!(CeaBoxSource::parse("favor"), CeaBoxSource::Favorite);
         assert_eq!(CeaBoxSource::parse("clip"), CeaBoxSource::Clipboard);
+        assert!(
+            serde_json::from_str::<CeaBoxExecutionTarget>(r#"{"source":"action","id":"obsolete"}"#)
+                .is_err()
+        );
     }
 
     #[test]
-    fn three_sources_share_one_ranking_and_keep_their_real_execution_ids() {
-        let mut collector = Collector::new("项目", 0, 3).unwrap();
-        collector.add(
-            row("history-real-id", CeaBoxSource::Clipboard, "项目"),
-            "",
-            3,
-        );
-        collector.add(
-            row("favorite-real-id", CeaBoxSource::Favorite, "项目"),
-            "",
-            1,
-        );
-        collector.add_with_score(row("action-real-id", CeaBoxSource::Action, "项目"), 1000, 2);
+    fn local_sources_share_one_ranking_and_keep_their_real_execution_ids() {
+        let mut collector = Collector::new(0, 3).unwrap();
+        collector.add_with_score(row("history-real-id", CeaBoxSource::Clipboard, "项目"), 1000, 3);
+        collector.add_with_score(row("favorite-real-id", CeaBoxSource::Favorite, "项目"), 1000, 1);
         let page = collector.finish(vec![]);
-        assert_eq!(page.total, 3);
-        assert_eq!(
-            page.items
-                .iter()
-                .map(|item| item.source)
-                .collect::<Vec<_>>(),
-            [
-                CeaBoxSource::Favorite,
-                CeaBoxSource::Clipboard,
-                CeaBoxSource::Action
-            ]
-        );
-        assert_eq!(
-            page.items[2].target,
-            CeaBoxExecutionTarget {
-                source: CeaBoxSource::Action,
-                id: "action-real-id".into()
-            }
-        );
+        assert_eq!(page.total, 2);
+        assert_eq!(page.items[0].target.source, CeaBoxSource::Favorite);
+        assert_eq!(page.items[0].target.id, "favorite-real-id");
+        assert_eq!(page.items[1].target.source, CeaBoxSource::Clipboard);
+        assert_eq!(page.items[1].target.id, "history-real-id");
     }
 }

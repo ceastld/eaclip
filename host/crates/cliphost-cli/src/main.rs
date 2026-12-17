@@ -1,4 +1,7 @@
 //! A console client, never a second clipboard engine or GUI application.
+mod command_line;
+mod favorite_image;
+mod favorite_text;
 #[path = "../../../shared/invocation.rs"]
 mod invocation;
 mod options;
@@ -31,7 +34,7 @@ impl Failure {
 fn main() -> std::process::ExitCode {
     let began = Instant::now();
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-    let machine = arguments.iter().any(|value| value == "--json");
+    let machine = options::wants_json(&arguments);
     let result = options::Options::parse(arguments).and_then(|options| match options {
         options::Parsed::Help => {
             println!("{}", options::HELP);
@@ -41,6 +44,11 @@ fn main() -> std::process::ExitCode {
             println!("eaclip-cli {}", env!("CARGO_PKG_VERSION"));
             Ok(None)
         }
+        options::Parsed::Checked => Ok(Some(json!({
+            "ok":true, "state":"validated", "scope":"arguments_only", "submitted":false,
+            "message":"CLI arguments validated. No host or file was accessed."
+        }))),
+        options::Parsed::InspectImage(path) => favorite_image::inspect(&path).map(Some),
         options::Parsed::Run(options) => run(options).map(Some),
     });
     match result {
@@ -58,7 +66,7 @@ fn main() -> std::process::ExitCode {
             if machine {
                 println!(
                     "{}",
-                    json!({"ok":false,"state":if error.submitted {"unknown"} else {"failed"},
+                    json!({"ok":false,"state":if error.submitted && !matches!(error.code, invocation::FAVORITE_IMAGE_REJECTED | invocation::FAVORITE_TEXT_REJECTED) {"unknown"} else {"failed"},
                     "submitted":error.submitted,"error":{"code":error.code,"message":error.message},
                     "totalMs":began.elapsed().as_secs_f64()*1000.0})
                 );

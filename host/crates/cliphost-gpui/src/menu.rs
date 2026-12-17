@@ -35,6 +35,23 @@ pub struct MenuAction {
 }
 
 impl MenuAction {
+    pub(crate) fn raishot_rows() -> [MenuEntry; 3] {
+        [
+            Self::row("raishot-pin", tr("RaiShot 贴图", "Pin with RaiShot")),
+            Self::row("raishot-edit", tr("用 RaiShot 编辑", "Edit with RaiShot")),
+            Self::row("raishot-ocr", tr("识别文字并收藏…", "Recognize and save text…")),
+        ]
+    }
+
+    pub(crate) fn raishot_mode(key: &str) -> Option<&'static str> {
+        match key {
+            "raishot-pin" => Some("pin"),
+            "raishot-edit" => Some("edit"),
+            "raishot-ocr" => Some("ocr"),
+            _ => None,
+        }
+    }
+
     pub fn row(key: &'static str, label: impl Into<String>) -> MenuEntry {
         MenuEntry::Action(Self {
             key,
@@ -76,9 +93,9 @@ impl MenuAction {
             "favorite" => "star",
             // Item 置顶 matches the hover action; 贴图 keeps the pushpin.
             "pin-toggle" => "pin-top",
-            "pin-snipaste" | "pin-pixpin" => "pin",
+            "pin-snipaste" | "pin-pixpin" | "raishot-pin" => "pin",
             "delete" => "delete",
-            "edit" => "edit",
+            "edit" | "raishot-edit" => "edit",
             "reveal-file" => "file",
             "reveal-folder" => "folder-open",
             "lan-share" => "cloud",
@@ -86,7 +103,7 @@ impl MenuAction {
             "scroll-top" => "level-up",
             // Favorites 「添加」 menu (DESIGN 2026-10-14) and panel add tiles.
             "add-clipboard" => "clipboard",
-            "add-text" => "text",
+            "add-text" | "raishot-ocr" => "text",
             "add-batch-text" => "list",
             "add-files" => "file",
             "add-directories" => "folder-open",
@@ -599,6 +616,26 @@ impl Render for ContextMenuPopup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raishot_rows_keep_distinct_labels_icons_and_commands() {
+        let expected = [
+            ("pin", "pin", tr("RaiShot 贴图", "Pin with RaiShot")),
+            ("edit", "edit", tr("用 RaiShot 编辑", "Edit with RaiShot")),
+            ("ocr", "text", tr("识别文字并收藏…", "Recognize and save text…")),
+        ];
+        assert_eq!(MenuAction::raishot_rows().len(), expected.len());
+        for (entry, (mode, icon, label)) in MenuAction::raishot_rows().into_iter().zip(expected) {
+            let MenuEntry::Action(action) = entry else { panic!("expected a menu row") };
+            assert!(!action.tile && !action.danger);
+            assert_eq!(action.label, label);
+            assert_eq!(action.icon(), Some(icon));
+            assert_eq!(MenuAction::raishot_mode(action.key), Some(mode));
+        }
+        for key in ["edit", "pin-toggle", "pin-snipaste", "pin-pixpin", "raishot-open"] {
+            assert_eq!(MenuAction::raishot_mode(key), None);
+        }
+    }
 
     fn primary() -> Vec<MenuEntry> {
         vec![

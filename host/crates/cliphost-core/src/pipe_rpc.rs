@@ -172,6 +172,10 @@ pub fn dispatch(host: &HostState, method: &str, payload: &Value) -> Result<Value
         }
         crate::invocation::INFO_METHOD => host.invocation_info(),
         crate::invocation::RUN_METHOD => host.run_bound_verb(payload),
+        crate::invocation::FAVORITE_IMAGE_METHOD => host.import_favorite_png(payload),
+        crate::invocation::FAVORITE_IMAGE_STATUS_METHOD => host.favorite_png_status(payload),
+        crate::invocation::FAVORITE_TEXT_METHOD => host.import_favorite_text(payload),
+        crate::invocation::FAVORITE_TEXT_STATUS_METHOD => host.favorite_text_status(payload),
         METHOD_RUN_VERB => {
             let line = payload
                 .get("Line")
@@ -204,8 +208,8 @@ pub fn handle_inbound(host: &HostState, incoming: &PipeRpcMessage) -> Option<Pip
         TYPE_CANCEL => None,
         TYPE_REQUEST => {
             let method = incoming.method.clone().unwrap_or_default();
-            let payload = incoming.payload.clone().unwrap_or(Value::Null);
-            match dispatch(host, &method, &payload) {
+            let payload = incoming.payload.as_ref().unwrap_or(&Value::Null);
+            match dispatch(host, &method, payload) {
                 Ok(payload) => Some(PipeRpcMessage {
                     version: PROTOCOL_VERSION,
                     type_name: TYPE_RESPONSE.into(),
@@ -225,12 +229,27 @@ pub fn handle_inbound(host: &HostState, incoming: &PipeRpcMessage) -> Option<Pip
                     id: incoming.id,
                     method: None,
                     payload: None,
-                    error_code: Some(if err.contains("Unknown pipe RPC method") {
+                    // Only explicit pre-publication rejection codes. A failed
+                    // readback or interrupted write may already have committed.
+                    error_code: Some(if method == crate::invocation::FAVORITE_IMAGE_METHOD
+                        && matches!(err.as_str(), "invalid_favorite_image_parent" | "invalid_favorite_png"
+                            | "favorite_image_digest_mismatch" | "invalid_favorite_image_dimensions"
+                            | "favorite_image_profile_mismatch" | "favorite_image_deleted") {
+                        crate::invocation::FAVORITE_IMAGE_REJECTED.into()
+                    } else if method == crate::invocation::FAVORITE_TEXT_METHOD
+                        && matches!(err.as_str(), "invalid_favorite_text_request" | "invalid_favorite_text_parent"
+                            | "favorite_text_profile_mismatch" | "favorite_text_read_only"
+                            | "favorite_text_request_conflict" | "favorite_text_deleted") {
+                        crate::invocation::FAVORITE_TEXT_REJECTED.into()
+                    } else if err.contains("Unknown pipe RPC method") {
                         "method_not_found".into()
                     } else {
                         "remote_error".into()
                     }),
-                    error_message: Some(err),
+                    error_message: Some(if matches!(method.as_str(), crate::invocation::FAVORITE_TEXT_METHOD
+                        | crate::invocation::FAVORITE_TEXT_STATUS_METHOD) {
+                        "Favorite text request failed.".into()
+                    } else { err }),
                 }),
             }
         }
@@ -239,7 +258,10 @@ pub fn handle_inbound(host: &HostState, incoming: &PipeRpcMessage) -> Option<Pip
 }
 
 fn script_method_allowed(method: &str) -> bool {
-    matches!(method, METHOD_VERSION | METHOD_SHUTDOWN | crate::invocation::INFO_METHOD | crate::invocation::RUN_METHOD)
+    matches!(method, METHOD_VERSION | METHOD_SHUTDOWN | crate::invocation::INFO_METHOD
+        | crate::invocation::RUN_METHOD | crate::invocation::FAVORITE_IMAGE_METHOD
+        | crate::invocation::FAVORITE_IMAGE_STATUS_METHOD | crate::invocation::FAVORITE_TEXT_METHOD
+        | crate::invocation::FAVORITE_TEXT_STATUS_METHOD)
 }
 
 fn handle_script_inbound(host: &HostState, incoming: &PipeRpcMessage) -> Option<PipeRpcMessage> {
@@ -361,7 +383,7 @@ async fn listen_loop(
                 let (callback_host, name, stop) = (host.clone(), pipe_name.clone(), stop.clone());
                 let explicit_script = name.starts_with(crate::invocation::TEST_PIPE_PREFIX);
                 sessions.spawn(async move {
-                    crate::quicker_rpc::serve(connected, registry, &name, stop,
+                    crate::quicker_rpc::serve_inbound(connected, registry, &name, stop,
                         Arc::new(move |request| if explicit_script { handle_script_inbound(&callback_host, request) } else { handle_inbound(&callback_host, request) })).await
                 });
             }
@@ -596,53 +618,41 @@ mod tests {
                 }
             }).await.unwrap();
         }
-        async fn ping(peer: &mut tokio::net::windows::named_pipe::NamedPipeClient) -> PipeRpcMessage {
-            let message = tokio::time::timeout(std::time::Duration::from_secs(3),
-                crate::quicker_rpc::read_message(peer)).await.unwrap().unwrap().unwrap();
-            assert_eq!(message.method.as_deref(), Some("quicker.ping"));
-            message
-        }
-        async fn pong(peer: &mut tokio::net::windows::named_pipe::NamedPipeClient, id: i64) {
+        async fn version_only(peer: &mut tokio::net::windows::named_pipe::NamedPipeClient, id: i64) {
             use tokio::io::AsyncWriteExt;
-            let mut reply = PipeRpcMessage::request(id, "", json!("pong"));
-            reply.type_name = TYPE_RESPONSE.into();
-            reply.method = None;
-            peer.write_all(&encode_frame(&reply).unwrap()).await.unwrap();
+            let request = PipeRpcMessage::request(id, METHOD_VERSION, Value::Null);
+            peer.write_all(&encode_frame(&request).unwrap()).await.unwrap();
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(3),
+                crate::quicker_rpc::read_message(peer)).await.unwrap().unwrap().unwrap();
+            assert_eq!(reply.type_name, TYPE_RESPONSE, "client must never receive a callback request");
+            assert_eq!(reply.id, id);
+            assert_eq!(reply.payload, Some(json!(env!("CARGO_PKG_VERSION"))));
         }
         wait_state(&host, false, false).await;
         assert!(host.take_main_host_connection_update().is_none());
         let mut peer = ClientOptions::new().open(&path).unwrap();
-        let request = ping(&mut peer).await;
-        let update = host.take_main_host_connection_update().unwrap();
-        assert_eq!(update["verbRpcClientConnected"], true);
-        assert_eq!(update["quickerRpcConnected"], false);
-        assert!(host.take_main_host_connection_update().is_none());
-        pong(&mut peer, request.id).await;
-        wait_state(&host, true, true).await;
-        assert_eq!(host.take_main_host_connection_update().unwrap()["quickerRpcConnected"], true);
-        assert_eq!(host.main_window_state_dto()["quickerRpcConnected"], true);
-        assert!(host.take_main_host_connection_update().is_none());
-
-        let mut second = ClientOptions::new().open(&path).unwrap();
-        let request = ping(&mut second).await;
-        drop(peer);
-        // Closing one ready client must leave the other inbound client connected.
         wait_state(&host, true, false).await;
         let update = host.take_main_host_connection_update().unwrap();
         assert_eq!(update["verbRpcClientConnected"], true);
         assert_eq!(update["quickerRpcConnected"], false);
-        pong(&mut second, request.id).await;
-        wait_state(&host, true, true).await;
-        assert_eq!(host.take_main_host_connection_update().unwrap()["quickerRpcConnected"], true);
+        // A newly connected, idle client must not receive an unsolicited ping.
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(100),
+            crate::quicker_rpc::read_message(&mut peer)).await.is_err());
+        version_only(&mut peer, 11).await;
+        let mut second = ClientOptions::new().open(&path).unwrap();
+        version_only(&mut second, 12).await;
+        drop(peer);
+        version_only(&mut second, 13).await;
+        assert!(host.quicker_rpc().select().is_none());
+        assert!(host.take_main_host_connection_update().is_none());
         drop(second);
         wait_state(&host, false, false).await;
         assert_eq!(host.take_main_host_connection_update().unwrap()["verbRpcClientConnected"], false);
 
         let mut peer = ClientOptions::new().open(&path).unwrap();
-        let request = ping(&mut peer).await;
-        pong(&mut peer, request.id).await;
-        wait_state(&host, true, true).await;
-        assert_eq!(host.take_main_host_connection_update().unwrap()["quickerRpcConnected"], true);
+        version_only(&mut peer, 14).await;
+        wait_state(&host, true, false).await;
+        assert_eq!(host.take_main_host_connection_update().unwrap()["verbRpcClientConnected"], true);
         stop.request();
         tokio::time::timeout(std::time::Duration::from_secs(1), listening)
             .await
@@ -672,6 +682,9 @@ mod script_endpoint_tests {
         assert!(!script_method_allowed("quicker.runAction"));
         assert!(script_method_allowed(crate::invocation::RUN_METHOD));
         assert!(script_method_allowed(crate::invocation::INFO_METHOD));
+        assert!(script_method_allowed(crate::invocation::FAVORITE_IMAGE_STATUS_METHOD));
+        assert!(script_method_allowed(crate::invocation::FAVORITE_TEXT_METHOD));
+        assert!(script_method_allowed(crate::invocation::FAVORITE_TEXT_STATUS_METHOD));
         assert!(script_method_allowed(METHOD_VERSION));
         assert!(script_method_allowed(METHOD_SHUTDOWN));
     }

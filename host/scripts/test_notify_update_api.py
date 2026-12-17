@@ -99,6 +99,29 @@ class NotificationTests(unittest.TestCase):
         notify.main()
         self.assertEqual(fetch.call_count, 3)
 
+    @patch("notify_update_api.urlopen")
+    def test_arm_only_published_event_does_not_dispatch_or_poll_x64(self, fetch):
+        arm = json.loads(json.dumps(self.release).replace("windows-x64", "windows-arm64"))
+        fetch.side_effect = [response(arm)]
+        with patch.dict(notify.os.environ, {"DISPATCH_TOKEN": ""}):
+            notify.main()
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(fetch.call_args.args[0].get_method(), "GET")
+        # Late x64 confirmation still requires an x64 archive even for a newer version.
+        with self.assertRaises(ValueError):
+            notify.verified_archive(arm, self.tag)
+        for rows in ([], arm["assets"][1:], arm["assets"] + [self.release["assets"][1]]):
+            with self.assertRaises(ValueError):
+                notify.verified_archive(dict(arm, assets=rows), self.tag, skip_arm_only=True)
+
+    def test_cli_sidecar_and_arm_files_do_not_replace_the_x64_archive(self):
+        arm = json.loads(json.dumps(self.release).replace("windows-x64", "windows-arm64"))
+        cli = dict(self.release["assets"][0], name=self.stem + "-cli.zip")
+        mixed = dict(self.release, assets=[cli, *arm["assets"], *self.release["assets"]])
+        self.assertEqual(notify.verified_archive(mixed, self.tag, skip_arm_only=True)["name"], self.stem + ".zip")
+        with self.assertRaises(ValueError):
+            notify.verified_archive(dict(self.release, assets=[cli, *arm["assets"]]), self.tag, skip_arm_only=True)
+
     def test_release_identity_and_download_metadata(self):
         archive = notify.verified_archive(self.release, self.tag)
         for patch_data in ({"draft": True}, {"prerelease": True}, {"assets": [archive]},

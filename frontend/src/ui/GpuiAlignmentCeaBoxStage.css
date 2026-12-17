@@ -34,7 +34,6 @@
 .ceabox-row:hover:not(.is-selected) { background: var(--gpui-hover); }
 .ceabox-row.is-selected { background: color-mix(in srgb, var(--gpui-neutralActive) 78%, var(--gpui-surface)); border-color: color-mix(in srgb, var(--gpui-border) 44%, transparent); }
 .ceabox-item-icon { display: grid; place-items: center; flex: 0 0 var(--ceabox-iconBoxSize); width: var(--ceabox-iconBoxSize); height: var(--ceabox-iconBoxSize); color: var(--gpui-textSecondary); opacity: .78; }
-.ceabox-row.source-action .ceabox-item-icon { color: var(--gpui-accent); opacity: .85; }
 .ceabox-row.kind-link .ceabox-item-icon { color: var(--gpui-accent); opacity: .8; }
 .ceabox-item-copy { display: flex; flex: 1; flex-direction: column; justify-content: center; min-width: 0; gap: 4px; }
 .ceabox-item-title { display: block; overflow: hidden; color: var(--gpui-text); font-size: var(--ceabox-titleFontSize); line-height: 1.35; font-weight: 500; white-space: nowrap; text-overflow: ellipsis; }

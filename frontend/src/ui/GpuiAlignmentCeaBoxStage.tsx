@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import tokens from "../../../ui-design/clip-main.tokens.json";
 import { NextIcon, OverlayScrollArea, type NextIconName } from "./GpuiAlignmentNextStage";
-import { filterCeaBoxPreviewItems, type CeaBoxPreviewItem, type CeaBoxPreviewSource } from "./ceaboxPreviewModel";
+import { ceaBoxPreviewSources, filterCeaBoxPreviewItems, type CeaBoxPreviewItem, type CeaBoxPreviewSource } from "./ceaboxPreviewModel";
 import "./GpuiAlignmentCeaBoxStage.css";
 
 type Props = {
@@ -10,15 +10,9 @@ type Props = {
   previewState: "ready" | "empty" | "loading" | "error";
 };
 
-const sources: readonly { id: CeaBoxPreviewSource; label: string }[] = [
-  { id: "all", label: "全部" },
-  { id: "favorite", label: "收藏" },
-  { id: "clipboard", label: "剪贴板" },
-  { id: "action", label: "动作" }
-];
-const sourceLabels = { favorite: "收藏", clipboard: "剪贴板", action: "动作" } as const;
+const sourceLabels: Record<CeaBoxPreviewSource, string> = { all: "全部", favorite: "收藏", clipboard: "剪贴板" };
 const itemIcons: Record<CeaBoxPreviewItem["kind"], NextIconName> = {
-  text: "text", link: "link", file: "file", image: "image", code: "code", action: "play"
+  text: "text", link: "link", file: "file", image: "image", code: "code"
 };
 
 function MatchText({ text, query }: { text: string; query: string }): JSX.Element {
@@ -31,8 +25,8 @@ function MatchText({ text, query }: { text: string; query: string }): JSX.Elemen
     ? <mark key={index}>{part}</mark> : part)}</>;
 }
 
-const actionLabel = (item: CeaBoxPreviewItem | undefined) => item?.source === "action"
-  ? "运行" : item?.source === "favorite" && item.kind === "link" ? "打开" : "粘贴";
+const actionLabel = (item: CeaBoxPreviewItem | undefined) =>
+  item?.source === "favorite" && (item.kind === "link" || item.kind === "file") ? "打开" : "粘贴";
 
 /** A local design proposal. Every result and action stays inside the fixture. */
 export function GpuiAlignmentCeaBoxStage({ query, onQuery, previewState }: Props): JSX.Element {
@@ -108,7 +102,7 @@ export function GpuiAlignmentCeaBoxStage({ query, onQuery, previewState }: Props
       <span className="ceabox-drag-handle" title="拖动 CeaBox 窗口"><NextIcon name="search" size={16} /></span>
       <input ref={inputRef} aria-label="聚合搜索" role="combobox" aria-autocomplete="list" aria-expanded={results.length > 0}
         aria-controls={listId} aria-activedescendant={selected ? `${id}-${selected.id}` : undefined} value={query}
-        placeholder="搜索收藏、剪贴板、动作…" autoComplete="off" spellCheck={false}
+        placeholder="搜索收藏和剪贴板历史…" autoComplete="off" spellCheck={false}
         onChange={(event) => onQuery(event.target.value, composingRef.current)}
         onCompositionStart={() => { composingRef.current = true; }}
         onCompositionEnd={(event) => { composingRef.current = false; onQuery(event.currentTarget.value); }} />
@@ -123,8 +117,8 @@ export function GpuiAlignmentCeaBoxStage({ query, onQuery, previewState }: Props
 
     <div className="ceabox-sourcebar">
       <div className="ceabox-source-tabs" role="group" aria-label="搜索来源">
-        {sources.map((tab) => <button key={tab.id} type="button" aria-pressed={source === tab.id}
-          onClick={() => { setSource(tab.id); inputRef.current?.focus({ preventScroll: true }); }}>{tab.label}</button>)}
+        {ceaBoxPreviewSources.map((id) => <button key={id} type="button" aria-pressed={source === id}
+          onClick={() => { setSource(id); inputRef.current?.focus({ preventScroll: true }); }}>{sourceLabels[id]}</button>)}
       </div>
       {(source === "all" || source === "favorite") && <span className="ceabox-favorite-priority" title="同等匹配时收藏优先">
         <NextIcon name="star" size={11} /><span>收藏优先</span>
@@ -148,11 +142,11 @@ export function GpuiAlignmentCeaBoxStage({ query, onQuery, previewState }: Props
                   {item.source === "favorite" && <NextIcon name="star" size={10} />}{sourceLabels[item.source]}
                 </span>
                 <span className="ceabox-meta-divider">·</span>
-                <span className="ceabox-item-context">{item.source === "action" ? item.context : item.context || item.subtitle}</span>
+                <span className="ceabox-item-context">{item.context || item.subtitle}</span>
               </span>
             </span>
             <span className="ceabox-item-tail">
-              <span className="ceabox-item-time">{item.source === "clipboard" ? item.time : item.source === "favorite" ? item.kind === "link" ? "链接" : item.kind === "file" ? "文件" : "" : ""}</span>
+              <span className="ceabox-item-time">{item.source === "clipboard" ? item.time : item.kind === "link" ? "链接" : item.kind === "file" ? "文件" : ""}</span>
               <span className="ceabox-return" aria-hidden>↵</span>
             </span>
           </li>)}
@@ -161,7 +155,7 @@ export function GpuiAlignmentCeaBoxStage({ query, onQuery, previewState }: Props
           {previewState === "loading" ? <><span className="ceabox-loading" /><strong>正在搜索…</strong></>
             : previewState === "error" ? <><NextIcon name="refresh" size={22} /><strong>搜索暂不可用</strong><span>请稍后重试</span></>
               : <><NextIcon name="search" size={25} /><strong>{query.trim() ? "没有找到匹配内容" : "还没有常用内容"}</strong>
-                <span>{query.trim() ? "换个关键词，或试试其他来源" : "输入关键词搜索收藏、剪贴板和动作"}</span>
+                <span>{query.trim() ? "换个关键词，或试试其他来源" : "输入关键词搜索收藏和剪贴板历史"}</span>
                 {query && <button type="button" onClick={() => { onQuery(""); inputRef.current?.focus(); }}>清空搜索</button>}</>}
         </div>}
       </OverlayScrollArea>

@@ -409,7 +409,7 @@ impl LanDiscoveryInterface {
 
 pub fn local_discovery_interfaces() -> Result<Vec<LanDiscoveryInterface>, String> {
     #[cfg(windows)]
-    { ipv4_interfaces_from_adapters() }
+    { ipv4_interfaces_from_adapters(false) }
     #[cfg(not(windows))]
     {
         // The existing fallback has no prefix; do not invent a broadcast subnet.
@@ -429,9 +429,17 @@ fn primary_ipv4() -> Option<std::net::Ipv4Addr> {
     }
 }
 
-/// C# `NetworkInterface.GetAllNetworkInterfaces` IPv4 filter: Up, not loopback/tunnel.
+/// Point-to-point tunnel addresses are valid for authenticated unicast.
+/// Keep them out of the existing broadcast/multicast discovery paths.
+pub(crate) fn account_interfaces() -> Result<Vec<LanDiscoveryInterface>, String> {
+    #[cfg(windows)]
+    { ipv4_interfaces_from_adapters(true) }
+    #[cfg(not(windows))]
+    { local_discovery_interfaces() }
+}
+
 #[cfg(windows)]
-fn ipv4_interfaces_from_adapters() -> Result<Vec<LanDiscoveryInterface>, String> {
+fn ipv4_interfaces_from_adapters(include_tunnels: bool) -> Result<Vec<LanDiscoveryInterface>, String> {
     use std::net::Ipv4Addr;
     use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
     use windows::Win32::NetworkManagement::IpHelper::{
@@ -459,7 +467,7 @@ fn ipv4_interfaces_from_adapters() -> Result<Vec<LanDiscoveryInterface>, String>
                     let a = &*adapter;
                     if a.OperStatus == IfOperStatusUp
                         && a.IfType != IF_TYPE_SOFTWARE_LOOPBACK
-                        && a.IfType != IF_TYPE_TUNNEL
+                        && (include_tunnels || a.IfType != IF_TYPE_TUNNEL)
                     {
                         let mut unicast = a.FirstUnicastAddress;
                         while !unicast.is_null() {
@@ -669,6 +677,9 @@ pub enum ClipboardTransport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LanDiscoveredPeer {
+    /// Ephemeral Alinko membership. Never restore this trust from disk.
+    #[serde(skip)]
+    pub account_key: Option<String>,
     #[serde(default)]
     pub clipboard_transport: ClipboardTransport,
     pub device_id: String,
@@ -759,6 +770,7 @@ impl PairingCode {
 
 #[derive(Debug, Clone)]
 pub struct LanRuntime {
+    pub(crate) links: crate::host::account_devices::Links,
     pub identity: LanIdentity,
     pub enabled: bool,
     pub alias: String,
@@ -804,10 +816,11 @@ impl LanRuntime {
         let prev = self.discovered.get(&packet.device_id);
         // A client-only peer has no callback identity. Unauthenticated UDP
         // cannot upgrade it to a server or replace its paired credentials.
-        if prev.is_some_and(LanDiscoveredPeer::is_pull) {
+        if prev.is_some_and(|p| p.is_pull() || p.account_key.is_some()) {
             return false;
         }
         let peer = LanDiscoveredPeer {
+            account_key: None,
             clipboard_transport: ClipboardTransport::Push,
             device_id: packet.device_id.clone(),
             alias: packet.alias.chars().take(64).collect(),
@@ -845,6 +858,7 @@ impl LanRuntime {
         inbound_token_hash: Option<String>,
     ) -> Option<LanDiscoveredPeer> {
         let peer = self.discovered.get_mut(device_id)?;
+        peer.account_key = None;
         peer.paired = true;
         peer.token = Some(outbound_token);
         if inbound_token_hash.is_some() {
@@ -860,7 +874,7 @@ impl LanRuntime {
         let peers: Vec<LanDiscoveredPeer> = self
             .discovered
             .values()
-            .filter(|p| p.paired)
+            .filter(|p| p.paired && p.account_key.is_none())
             .cloned()
             .collect();
         crate::config_file::save(&self.peers_path, &peers)
@@ -954,6 +968,7 @@ impl LanRuntime {
         };
         if let Some(enabled) = value.get("enabled").and_then(|v| v.as_bool()) {
             self.enabled = enabled;
+            self.links.preference = Some(enabled);
         }
         if let Some(alias) = value.get("deviceAlias").and_then(|v| v.as_str()) {
             self.alias = alias.to_string();
@@ -978,6 +993,7 @@ impl LanRuntime {
         if let Some(enabled) = value.get("receivedFilesToHistory").and_then(Value::as_bool) {
             self.received_files_to_history = enabled;
         }
+        self.links.load(&value);
         self.device_presentation.load_preferences(&value);
         self.normalize_settings();
     }
@@ -986,7 +1002,9 @@ impl LanRuntime {
         #[cfg(test)]
         crate::host::lan_persistence_tests::before_save();
         let body = json!({
-            "enabled": self.enabled,
+            "enabled": self.links.preference.or_else(|| self.links.scope.is_none().then_some(self.enabled)),
+            "accountSync": self.links.sync,
+            "accountBlocked": self.links.blocked,
             "deviceAlias": self.alias,
             "port": self.port,
             "inboxFolder": self.inbox,
@@ -1053,6 +1071,7 @@ impl LanRuntime {
                     "lastSeenAtUtc": p.last_seen_at_utc,
                     "online": online,
                     "paired": paired,
+                    "accountLinked": p.account_key.is_some(),
                     "pairingAvailable": p.pairing_available,
                     "clipboardTransport": p.clipboard_transport,
                     "supportsManualTransfer": !p.is_pull(),
@@ -1071,6 +1090,9 @@ impl LanRuntime {
         json!({
             "enabled": self.enabled,
             "running": running,
+            "accountDiscovery": self.links.status,
+            "accountSyncEnabled": self.links.sync_allowed(),
+            "accountDevices": self.links.rows(self),
             "port": self.port,
             "deviceId": self.identity.device_id,
             "deviceAlias": self.alias,
@@ -1810,6 +1832,7 @@ mod tests {
     #[test]
     fn probe_dead_peer_returns_none() {
         let peer = LanDiscoveredPeer {
+            account_key: None,
             device_id: "dead".into(),
             alias: "desk".into(),
             base_url: "https://127.0.0.1:1".into(),
@@ -1844,6 +1867,7 @@ mod tests {
         runtime.discovered.insert(
             "peer1".into(),
             LanDiscoveredPeer {
+                account_key: None,
                 device_id: "peer1".into(),
                 alias: "desk".into(),
                 base_url: "https://127.0.0.1:29766".into(),
@@ -1948,6 +1972,7 @@ mod tests {
         runtime.discovered.insert(
             "peer1".into(),
             LanDiscoveredPeer {
+                account_key: None,
                 device_id: "peer1".into(),
                 alias: "desk".into(),
                 base_url: "https://10.0.0.2:29766".into(),
@@ -1975,6 +2000,7 @@ mod tests {
         runtime.discovered.insert(
             "stale".into(),
             LanDiscoveredPeer {
+                account_key: None,
                 device_id: "stale".into(),
                 alias: "gone".into(),
                 base_url: "https://10.0.0.8:29766".into(),
@@ -1993,6 +2019,7 @@ mod tests {
         runtime.discovered.insert(
             "paired-old".into(),
             LanDiscoveredPeer {
+                account_key: None,
                 device_id: "paired-old".into(),
                 alias: "keep".into(),
                 base_url: "https://10.0.0.9:29766".into(),
@@ -2160,6 +2187,7 @@ mod tests {
             .join(Uuid::new_v4().simple().to_string());
         let _ = std::fs::create_dir_all(dir.join("Temp"));
         LanRuntime {
+            links: Default::default(),
             identity: LanIdentity::generate(),
             enabled: true,
             alias: "local".into(),

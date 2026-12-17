@@ -72,6 +72,7 @@ fn fixture() -> (tempfile::TempDir, HostState, String) {
     host.lan.lock().discovered.insert(
         "windows-peer".into(),
         crate::lan::LanDiscoveredPeer {
+            account_key: None,
             device_id: "windows-peer".into(),
             alias: "Windows peer".into(),
             base_url: "https://127.0.0.1:29999".into(),
@@ -598,6 +599,68 @@ fn device_sync_content_marker_is_checked_and_excluded_copy_resets_dedup() {
 }
 
 #[test]
+fn device_sync_excluded_copy_revokes_in_flight_delivery_even_when_same_key_returns() {
+    let (_root, host, _) = fixture();
+    let sync = &host.clipboard_sync;
+    let peer = "windows-peer";
+    let copy = crate::clipboard::ClipboardSnapshot {
+        png: Some(image()),
+        ..Default::default()
+    };
+    let excluded = crate::clipboard::ClipboardSnapshot {
+        exclude_monitor: true,
+        ..Default::default()
+    };
+    sync.observe(1, &copy).unwrap();
+    let take = || {
+        let mut state = sync.devices.state.lock();
+        let job = state.outgoing.remove(peer).unwrap();
+        assert!(state.in_flight.insert(peer.into()));
+        assert!(state.delivery_current(&job));
+        job
+    };
+    let first = take();
+    // A repeat observation without an intervening copy keeps the original retry valid.
+    sync.observe(2, &copy).unwrap();
+    {
+        let mut state = sync.devices.state.lock();
+        assert!(state.delivery_current(&first));
+        state.finish_delivery(peer.into(), first.clone(), Err("temporary".into()), false);
+    }
+    let old = take();
+    assert!(old.retried);
+    assert_eq!(old.event.event_id, first.event.event_id);
+    sync.observe(3, &excluded).unwrap();
+    {
+        let mut state = sync.devices.state.lock();
+        assert!(state.current_key.is_none());
+        assert!(!state.delivery_current(&old));
+        // Pause at the same-key transition before media I/O and sequence persistence.
+        state.replace_current_copy(Some(old.content_key.clone()));
+        assert_eq!(state.durable.sequence, old.event.origin_seq);
+        assert!(!state.delivery_current(&old));
+        state.finish_delivery(peer.into(), old.clone(), Err("stale".into()), false);
+        assert!(state.outgoing.is_empty());
+        assert!(!state.in_flight.contains(peer));
+        assert_eq!(state.errors[peer], "temporary");
+    }
+    sync.observe(4, &excluded).unwrap();
+    sync.observe(5, &copy).unwrap();
+    let mut state = sync.devices.state.lock();
+    let current = &state.outgoing[peer];
+    assert_eq!(current.content_key, old.content_key);
+    assert_eq!(current.event.origin_seq, old.event.origin_seq + 1);
+    assert!(state.delivery_current(current));
+    assert!(!state.delivery_current(&old));
+    // An old failure arriving after the new job has left the queue cannot resurrect it.
+    let _newer = state.outgoing.remove(peer).unwrap();
+    state.in_flight.insert(peer.into());
+    state.finish_delivery(peer.into(), old, Err("stale".into()), false);
+    assert!(state.outgoing.is_empty());
+    assert_eq!(state.errors[peer], "temporary");
+}
+
+#[test]
 fn device_sync_same_pixels_different_png_encoding_share_only_exact_pixel_identity() {
     let original = image();
     let rgba = image::load_from_memory(&original).unwrap().to_rgba8();
@@ -831,6 +894,74 @@ fn device_sync_pull_pair_rejects_wrong_code_callback_and_transport() {
         assert!(host.lan_accept_inbound_pair(&request).is_err());
         assert!(!host.lan.lock().discovered.contains_key("android-peer"));
     }
+}
+
+#[cfg(feature = "private-sync")]
+#[test]
+fn device_sync_excluded_copy_revokes_old_pull_event_and_media_grant() {
+    let (_root, host, _) = fixture();
+    let peer = "android-peer";
+    let auth = pair_pull(&host, peer);
+    let sync = &host.clipboard_sync;
+    let copy = crate::clipboard::ClipboardSnapshot {
+        png: Some(image()),
+        ..Default::default()
+    };
+    sync.observe(1, &copy).unwrap();
+    let old = sync.devices.state.lock().outgoing[peer].clone();
+    let hash = &old.event.sha256;
+    assert!(host.device_sync_pull_blob(peer, &auth, hash).is_ok());
+    sync.observe(2, &crate::clipboard::ClipboardSnapshot {
+        exclude_monitor: true,
+        ..Default::default()
+    }).unwrap();
+    assert!(host.device_sync_pull_blob(peer, &auth, hash).is_err());
+    sync.observe(3, &copy).unwrap();
+    let latest = {
+        let mut state = sync.devices.state.lock();
+        let latest = state.outgoing.insert(peer.into(), old.clone()).unwrap();
+        assert_eq!(latest.content_key, old.content_key);
+        assert_ne!(latest.event.event_id, old.event.event_id);
+        latest
+    };
+    // Simulate a late stale queue entry. Neither reading nor acknowledging it is valid.
+    assert!(host.device_sync_pull_blob(peer, &auth, hash).is_err());
+    host.device_sync_pull_ack(peer, &auth, &json!({
+        "eventId":old.event.event_id, "status":"failed", "error":"stale"
+    })).unwrap();
+    assert!(!sync.devices.state.lock().errors.contains_key(peer));
+    let poll = || host.device_sync_poll(peer, &auth, 0, true).unwrap();
+    assert_eq!(poll()["events"], json!([]));
+    assert!(sync.devices.state.lock().outgoing.insert(peer.into(), latest.clone()).is_none());
+    assert_eq!(poll()["events"][0]["eventId"], latest.event.event_id);
+    assert!(host.device_sync_pull_blob(peer, &auth, hash).is_ok());
+}
+
+#[cfg(feature = "private-sync")]
+#[test]
+fn device_sync_foreground_pull_survives_push_timeout_only_for_current_copy() {
+    let (_root, host, _) = fixture();
+    let id = "foreground-phone";
+    let auth = pair_pull(&host, id);
+    let sync = &host.clipboard_sync;
+    let png = image();
+    let hash = crate::model::sha256_hex(&png);
+    sync.observe(1, &crate::clipboard::ClipboardSnapshot {
+        png: Some(png), ..Default::default()
+    }).unwrap();
+    {
+        let mut state = sync.devices.state.lock();
+        state.outgoing.get_mut(id).unwrap().started -= std::time::Duration::from_secs(3600);
+        assert!(!state.delivery_current(&state.outgoing[id]));
+    }
+    assert!(host.device_sync_pull_blob(id, &auth, &hash).is_ok());
+    let event = host.device_sync_poll(id, &auth, 0, true).unwrap();
+    assert_eq!(event["events"][0]["replay"], true);
+    sync.observe(2, &crate::clipboard::ClipboardSnapshot {
+        text: Some("newer".into()), ..Default::default()
+    }).unwrap();
+    assert!(host.device_sync_pull_blob(id, &auth, &hash).is_err());
+    assert_eq!(host.device_sync_poll(id, &auth, 0, true).unwrap()["events"][0]["text"], "newer");
 }
 
 #[cfg(feature = "private-sync")]

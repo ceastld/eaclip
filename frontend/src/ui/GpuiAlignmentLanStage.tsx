@@ -157,9 +157,10 @@ function FileItem({ attachment, available, transfer, state, details, onPreview, 
 }
 
 /** In-memory proposal. Recent copy uses fixtures; pasted files stay local. No host API or upload. */
-export function GpuiAlignmentLanStage({ scenario, onScenario, docked = false, settingsOnly = false, settingsContent, visible = true, onClose, onOpenConnections, dragItems = [], onHistorySender }: {
+export function GpuiAlignmentLanStage({ scenario, onScenario, docked = false, settingsOnly = false, accountOnline = false, settingsContent, visible = true, onClose, onOpenConnections, dragItems = [], onHistorySender }: {
   scenario: LanScenario; onScenario?: (value: LanScenario) => void; docked?: boolean; settingsOnly?: boolean; visible?: boolean; onClose?: () => void; dragItems?: LanDockClipItem[];
-  settingsContent?: ReactNode;
+  accountOnline?: boolean;
+  settingsContent?: (running: boolean) => ReactNode;
   onOpenConnections?: () => void;
   onHistorySender?: (sender?: (id: string) => void) => void;
 }): JSX.Element {
@@ -537,6 +538,9 @@ export function GpuiAlignmentLanStage({ scenario, onScenario, docked = false, se
   };
 
   const codeLive = running && codeSeconds > 0;
+  const discoveryStatus = service === "error" ? `启动失败 · 端口 ${port} 被占用`
+    : !running ? "已关闭 · 互传和剪贴板同步暂停"
+    : accountOnline ? "已开启 · 同账号设备和附近设备可发现本机" : "已开启 · 附近设备可发现本机";
   const toggleService = () => service === "error" ? retryStart() : changeService(running ? "disabled" : "running");
   const pairCandidates = [
     ...NEARBY_PEERS.filter((target) => !peers.some((peer) => peer.id === target.id)).map((peer) => ({ peer, note: "可配对", available: true })),
@@ -549,10 +553,10 @@ export function GpuiAlignmentLanStage({ scenario, onScenario, docked = false, se
   </form>;
   const connectionsPanel = <div className="lan-connections">
     {(docked || settingsOnly) && <div className={`lan-service-card${running ? " is-on" : ""}${service === "error" ? " is-error" : ""}`}>
-      <span className="lan-row-text"><b>局域网互传</b><small>{running ? "已开启 · 附近设备可以发现此设备" : service === "error" ? `启动失败 · 端口 ${port} 被占用` : "已关闭 · 其他设备无法发现此设备"}</small></span>
-      <button type="button" className={`lan-switch${running ? " is-on" : ""}`} role="switch" aria-checked={running} aria-label={running ? "关闭局域网互传" : "开启局域网互传"} onClick={toggleService} title={running ? "关闭局域网互传" : "开启局域网互传"}><span /></button>
+      <span className="lan-row-text"><b>设备发现与互传</b><small>{discoveryStatus}</small></span>
+      <button type="button" className={`lan-switch${running ? " is-on" : ""}`} role="switch" aria-checked={running} aria-label={running ? "关闭设备发现与互传" : "开启设备发现与互传"} onClick={toggleService} title={running ? "关闭设备发现与互传" : "开启设备发现与互传"}><span /></button>
     </div>}
-    {settingsOnly && settingsContent}
+    {settingsOnly && settingsContent?.(running)}
 
     <section className="lan-connection-section" aria-labelledby="lan-section-local">
       <div className="lan-section-heading"><h3 id="lan-section-local">此设备</h3></div>
@@ -625,7 +629,7 @@ export function GpuiAlignmentLanStage({ scenario, onScenario, docked = false, se
       <div>
         <label>本机设备名称<input value={nameDraft} maxLength={40} onChange={(event) => setNameDraft(event.target.value)} /></label>
         <label>监听端口<input value={portDraft} inputMode="numeric" onChange={(event) => setPortDraft(event.target.value)} /></label>
-        {settingsError ? <p className="lan-inline-error" role="alert">{settingsError}</p> : <p className="lan-help-text">设备名称供附近设备识别。修改仅在本次预览中生效。</p>}
+        {settingsError ? <p className="lan-inline-error" role="alert">{settingsError}</p> : <p className="lan-help-text">其他设备会看到此名称。修改仅在本次预览中生效。</p>}
         <button type="button" className="lan-button" onClick={saveSettings}>保存</button>
       </div>
     </details>
@@ -634,7 +638,7 @@ export function GpuiAlignmentLanStage({ scenario, onScenario, docked = false, se
 
   if (settingsOnly) return <section className="lan-preview lan-settings-preview" aria-label="跨设备设置设计预览">
     <header className="lan-settings-heading"><h2>跨设备</h2>
-      <p role="status">{toast || "管理此设备与附近设备的连接，互传消息在剪贴板右侧收发。"}</p>
+      <p role="status">{toast || "登录同一 Alinko 账号可跨网发现设备。互传和同步需要直连。"}</p>
     </header>
     {connectionsPanel}
   </section>;
@@ -649,19 +653,19 @@ export function GpuiAlignmentLanStage({ scenario, onScenario, docked = false, se
         <span className="lan-device-icon"><NextIcon name={peerIcon(peer)} size={20} /><i className={peer.online ? "is-online" : ""} /></span><span><b>{peer.name}</b><small>{peer.online ? "在线" : "离线"}{!peer.paired ? " · 已解除配对" : ""}</small></span>
       </button>)}
     </nav>
-    {!currentPaired.length && <p className="lan-sidebar-hint">添加同一局域网中的设备，配对后即可互传。</p>}
+    {!currentPaired.length && <p className="lan-sidebar-hint">登录同一账号或用配对码添加附近设备。</p>}
     <div className="lan-this-device"><NextIcon name={localDeviceIcon} /><span><b>{localDevice.name}</b><small>此设备</small></span></div>
   </>;
 
-  return <section className={`gpui-align-stage lan-preview${docked ? " is-docked" : ""}`} data-gpui-alignment-stage="lan" aria-label={docked ? "右侧局域网互传设计预览" : "局域网互传设计预览"} onDragEnter={dragOver} onDragOver={dragOver} onDragLeave={dragLeave} onDrop={dropClip}>
+  return <section className={`gpui-align-stage lan-preview${docked ? " is-docked" : ""}`} data-gpui-alignment-stage="lan" aria-label={docked ? "右侧设备互传设计预览" : "设备互传设计预览"} onDragEnter={dragOver} onDragOver={dragOver} onDragLeave={dragLeave} onDrop={dropClip}>
     <div className="lan-main-surface" ref={mainSurfaceRef}>
       <header className="lan-caption">
-        <strong>局域网互传</strong>
+        <strong>设备互传</strong>
         {!docked && <span className={`lan-service-state${service === "error" ? " is-error" : ""}`}><i className={running ? "is-online" : ""} />{running ? "互传已开启" : service === "error" ? "启动失败" : "互传已关闭"}</span>}
         <span className="lan-caption-space" />
         <button type="button" className={`${docked ? "lan-icon-button" : "lan-text-button"} lan-connections-trigger`} aria-label="设备与连接" title="设备与连接" onClick={() => openConnections()}><NextIcon name="sliders" />{!docked && "设备与连接"}</button>
-        {!docked && <button type="button" className={`lan-switch${running ? " is-on" : ""}`} role="switch" aria-checked={running} aria-label={running ? "关闭局域网互传" : "开启局域网互传"} onClick={() => service === "error" ? retryStart() : changeService(running ? "disabled" : "running")} title={running ? "关闭局域网互传" : "开启局域网互传"}><span /></button>}
-        {docked && <button type="button" className="lan-icon-button lan-dock-close" aria-label="关闭局域网互传面板" title="关闭局域网互传面板 · Esc" onClick={onClose}><NextIcon name="close" /></button>}
+        {!docked && <button type="button" className={`lan-switch${running ? " is-on" : ""}`} role="switch" aria-checked={running} aria-label={running ? "关闭设备发现与互传" : "开启设备发现与互传"} onClick={() => service === "error" ? retryStart() : changeService(running ? "disabled" : "running")} title={running ? "关闭设备发现与互传" : "开启设备发现与互传"}><span /></button>}
+        {docked && <button type="button" className="lan-icon-button lan-dock-close" aria-label="关闭设备互传面板" title="关闭设备互传面板 · Esc" onClick={onClose}><NextIcon name="close" /></button>}
       </header>
       <div className="lan-workspace">
         {!docked && <aside className="lan-sidebar">{sessions}</aside>}
@@ -685,7 +689,7 @@ export function GpuiAlignmentLanStage({ scenario, onScenario, docked = false, se
             <div className="lan-messages" ref={listRef} role="log" aria-label={`${selectedName}的消息记录`} onScroll={() => {
               const list = listRef.current; if (list) setNearBottom(list.scrollHeight - list.scrollTop - list.clientHeight < 42);
             }}>
-              {currentPaired.length === 0 && peers.length === 0 ? <div className="lan-first-use"><span className="lan-empty-icon"><NextIcon name="desktop" size={30} /></span><h3>把内容发到另一台电脑</h3><p>在两台电脑上开启互传，添加设备并完成一次配对。</p><button type="button" className="lan-button" onClick={() => openConnections()}><NextIcon name="plus" />添加设备</button><small>同一局域网内使用，无需登录。</small></div> : <>
+              {currentPaired.length === 0 && peers.length === 0 ? <div className="lan-first-use"><span className="lan-empty-icon"><NextIcon name="desktop" size={30} /></span><h3>把内容发到另一台电脑</h3><p>在两台电脑上开启互传并登录同一 Alinko 账号，即可自动查找设备。</p><button type="button" className="lan-button" onClick={() => openConnections()}><NextIcon name="plus" />添加设备</button><small>同一局域网内也可用配对码连接，无需登录。</small></div> : <>
                 <div className="lan-day-label">今天 · 固定样例</div>
                 {!messages.length && <div className="lan-empty-history"><h3>已准备好互传</h3><p>输入文字，或添加图片和文件开始发送。</p></div>}
                 {messages.map((message, index) => {

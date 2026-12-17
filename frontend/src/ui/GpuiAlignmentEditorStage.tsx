@@ -138,7 +138,7 @@ export function GpuiAlignmentEditorStage({
   };
   const closeLan = () => {
     setOpen(false);
-    window.requestAnimationFrame(() => clipboardRef.current?.querySelector<HTMLButtonElement>('button[aria-label="局域网互传"]')?.focus());
+    window.requestAnimationFrame(() => clipboardRef.current?.querySelector<HTMLButtonElement>('button[aria-label="设备互传"]')?.focus());
   };
   const updateDraft = (change: Partial<EditorDraft>) => {
     if (!item || !draft) return;

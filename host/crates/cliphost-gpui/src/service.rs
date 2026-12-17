@@ -412,7 +412,8 @@ impl NativeHost {
             if let Some(task) = host.start_alinko(runtime.handle()) {
                 tasks.push(task);
                 if let Some(account) = host.alinko() {
-                    tasks.push(runtime.spawn(host.as_ref().clone().run_account_favorites(account)));
+                    tasks.push(runtime.spawn(host.as_ref().clone().run_account_favorites(account.clone())));
+                    tasks.push(runtime.spawn(host.as_ref().clone().run_account_devices(account)));
                 }
             }
             tasks.push(runtime.spawn(crate::settings::run_automatic_update_checks(host.clone())));

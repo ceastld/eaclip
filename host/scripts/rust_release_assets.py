@@ -17,11 +17,18 @@ import sys
 from urllib.parse import quote
 import urllib.request
 import zipfile
+import zlib
 
 
 REPOSITORY = "ceastld/eaclip"
 TARGETS = {"x64": "x86_64-pc-windows-msvc", "arm64": "aarch64-pc-windows-msvc"}
 SCHEMA = "cliphost.rust-release-assets.v1"
+CLI_PREFIX = "eaclip-cli/"
+CLI_EXE = "eaclip-cli.exe"
+CLI_INFO = "build-info.json"
+MAX_CLI_ZIP = 128 * 1024 * 1024
+MAX_CLI_EXPANDED = 256 * 1024 * 1024
+MAX_CLI_INFO = 1024 * 1024
 
 
 class AssetValidationError(RuntimeError):
@@ -43,7 +50,7 @@ def _architectures(values):
 
 def _regular(path):
     info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x441400:
         raise AssetValidationError(f"Release assets must be ordinary files: {path.name}")
     return info
 
@@ -63,11 +70,14 @@ def _read_json(path):
         raise AssetValidationError(f"Invalid JSON: {path.name}") from error
 
 
-def _reject_archive_symbols(path):
+def _reject_archive_symbols(path, *, separate_cli=False):
     try:
         with zipfile.ZipFile(path) as archive:
             if any(Path(entry.filename).suffix.lower() == ".pdb" for entry in archive.infolist()):
                 raise AssetValidationError(f"Public release ZIP cannot contain PDB files: {path.name}")
+            if separate_cli and any(Path(entry.filename.replace("\\", "/")).name.lower() == CLI_EXE
+                                    for entry in archive.infolist()):
+                raise AssetValidationError("Keep the CLI outside the legacy portable ZIP")
     except zipfile.BadZipFile as error:
         raise AssetValidationError(f"Invalid release ZIP: {path.name}") from error
 
@@ -88,24 +98,121 @@ def _read_checksums(directory, checksum_name, payload_names):
     return checksums
 
 
-def validate_local_assets(version, asset_directory, architectures=("x64", "arm64"), *, require_installers=False):
-    """Verify the selected architectures, including installer pairs when present or required."""
+def _cli_checksum(directory, name):
+    checksum = (directory / name).with_suffix(".sha256")
+    if _regular(checksum).st_size > 512:
+        raise AssetValidationError(f"Oversized CLI checksum: {checksum.name}")
+    match = re.fullmatch(rb"([0-9a-f]{64})  " + re.escape(name.encode("ascii")) + rb"(?:\r?\n)?",
+                         checksum.read_bytes())
+    if not match:
+        raise AssetValidationError(f"Invalid CLI checksum: {checksum.name}")
+    return match[1].decode("ascii")
+
+
+def _payload_records(info, *, host):
+    rows = info.get("files")
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 64:
+        raise AssetValidationError("Expected a bounded payload file list")
+    seen, records = set(), {}
+    for row in rows:
+        name = row.get("name") if isinstance(row, dict) else None
+        if (not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}", name)
+                or name.lower() in seen):
+            raise AssetValidationError("Invalid or duplicate payload name")
+        seen.add(name.lower())
+        if host and name.lower() == CLI_EXE:
+            raise AssetValidationError("Keep the CLI outside the legacy host manifest")
+        if not name.lower().endswith(".dll"):
+            if host:
+                continue
+            if name != CLI_EXE:
+                raise AssetValidationError("Unexpected non-DLL payload in CLI manifest")
+        size, digest = row.get("sizeBytes"), row.get("sha256")
+        if (type(size) is not int or not 0 < size <= MAX_CLI_EXPANDED or not isinstance(digest, str)
+                or not re.fullmatch("[0-9a-f]{64}", digest)):
+            raise AssetValidationError("Invalid payload size or SHA-256")
+        records[name] = (size, digest)
+    if host and "vcruntime140.dll" not in seen:
+        raise AssetValidationError("The host must declare vcruntime140.dll")
+    return records
+
+
+def _unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise AssetValidationError("Duplicate CLI manifest field")
+    return result
+
+
+def _verify_cli_archive(path, host_info, version, arch):
+    """Stream the CLI ZIP without extracting it. Only the host runtime DLLs may accompany the CLI."""
+    runtime = _payload_records(host_info, host=True)
+    allowed = {CLI_INFO, CLI_EXE, *runtime}
+    try:
+        with zipfile.ZipFile(path) as archive:
+            entries = {}
+            total = 0
+            for member in archive.infolist():
+                name = member.filename.removeprefix(CLI_PREFIX)
+                kind = stat.S_IFMT(member.external_attr >> 16)
+                if (not member.filename.startswith(CLI_PREFIX) or member.orig_filename != member.filename
+                        or name in entries
+                        or member.flag_bits & 1 or member.external_attr & 0x400
+                        or member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)):
+                    raise AssetValidationError("Invalid or duplicate CLI ZIP member")
+                if name == "":
+                    if member.file_size or kind not in (0, stat.S_IFDIR, stat.S_IFREG):
+                        raise AssetValidationError("Invalid CLI ZIP directory")
+                elif (name not in allowed or kind not in (0, stat.S_IFREG)
+                      or member.external_attr & 0x10 or member.file_size <= 0):
+                    raise AssetValidationError("Unexpected CLI ZIP payload")
+                total += member.file_size
+                if total > MAX_CLI_EXPANDED or (name == CLI_INFO and member.file_size > MAX_CLI_INFO):
+                    raise AssetValidationError("CLI ZIP contents exceed size limits")
+                entries[name] = member
+            if entries.keys() - {""} != allowed:
+                raise AssetValidationError("Incomplete CLI ZIP payload")
+            info = json.loads(archive.read(entries[CLI_INFO]).decode("utf-8-sig"), object_pairs_hook=_unique_fields)
+            expected = dict(product="eaclip-cli", version=version, architecture=arch,
+                            target=TARGETS[arch], executable=CLI_EXE)
+            if not isinstance(info, dict) or any(info.get(k) != v for k, v in expected.items()):
+                raise AssetValidationError("CLI build-info does not match the selected release")
+            records = _payload_records(info, host=False)
+            if records.keys() != allowed - {CLI_INFO} or any(records[k] != v for k, v in runtime.items()):
+                raise AssetValidationError("CLI file list or runtime DLLs differ from the host manifest")
+            for name, (size, digest) in records.items():
+                with archive.open(entries[name]) as stream:
+                    if (entries[name].file_size != size or hashlib.file_digest(stream, "sha256").hexdigest() != digest
+                            or stream.tell() != size):
+                        raise AssetValidationError(f"CLI payload size or SHA-256 mismatch: {name}")
+    except (zipfile.BadZipFile, ValueError, EOFError, RecursionError, NotImplementedError, zlib.error) as error:
+        raise AssetValidationError(f"Invalid CLI ZIP: {path.name}") from error
+
+
+def validate_local_assets(version, asset_directory, architectures=("x64", "arm64"), *,
+                          require_installers=False, require_cli=False):
+    """Verify all selected architectures, including each optional asset pair when present or required."""
     version = _version(version)
     architectures = _architectures(architectures)
     original = Path(asset_directory)
-    if original.is_symlink() or getattr(original.stat(), "st_file_attributes", 0) & 0x400:
+    if original.is_symlink() or getattr(original.stat(), "st_file_attributes", 0) & 0x441400:
         raise AssetValidationError("The asset directory cannot be a link or junction")
     directory = original.resolve()
     expected_names = set()
     installer_names = set()
+    cli_names = set()
     for arch in architectures:
         stem = f"eaclip-{version}-windows-{arch}"
         expected_names.update((f"{stem}.zip", f"{stem}.build-info.json", f"{stem}.SHA256SUMS.txt"))
         installer_names.update((f"{stem}-setup.exe", f"{stem}-setup.sha256"))
+        cli_names.update((f"{stem}-cli.zip", f"{stem}-cli.sha256"))
     actual_names = {path.name for path in directory.iterdir()}
     include_installers = require_installers or bool(actual_names & installer_names)
     if include_installers:
         expected_names.update(installer_names)
+    include_cli = require_cli or bool(actual_names & cli_names)
+    if include_cli:
+        expected_names.update(cli_names)
     if actual_names != expected_names:
         raise AssetValidationError("Expected exactly the selected architecture-specific release assets; "
                                    f"missing={sorted(expected_names - actual_names)}, "
@@ -135,13 +242,21 @@ def validate_local_assets(version, asset_directory, architectures=("x64", "arm64
             setup_checksum_name = f"{stem}-setup.sha256"
             checksums.update(_read_checksums(directory, setup_checksum_name, {setup_name}))
             attachment_names.update((setup_name, setup_checksum_name))
+        cli_name = f"{stem}-cli.zip"
+        if include_cli:
+            if _regular(directory / cli_name).st_size > MAX_CLI_ZIP:
+                raise AssetValidationError(f"Oversized CLI archive: {cli_name}")
+            checksums[cli_name] = _cli_checksum(directory, cli_name)
+            attachment_names.update((cli_name, f"{stem}-cli.sha256"))
         for name in sorted(attachment_names):
             path = directory / name
             digest = _sha256(path)
             if name in checksums and checksums[name] != digest:
                 raise AssetValidationError(f"Checksum mismatch: {name}")
-            if name.endswith(".zip"):
-                _reject_archive_symbols(path)
+            if name == cli_name:
+                _verify_cli_archive(path, info, version, arch)
+            elif name.endswith(".zip"):
+                _reject_archive_symbols(path, separate_cli=include_cli)
             files.append({"name": name, "path": str(path), "architecture": arch,
                           "sizeBytes": path.stat().st_size, "sha256": digest})
     return {"schema": SCHEMA, "version": version, "tag": f"rust-v{version}",
@@ -218,7 +333,7 @@ def _download_public_asset(asset, destination):
 
 def verify_remote_release(version, asset_directory, *, repository=REPOSITORY, expected_draft=False,
                           architectures=("x64", "arm64"), output_directory, gh_executable="gh",
-                          require_installers=False):
+                          require_installers=False, require_cli=False):
     """Read and download an existing Release, retaining a receipt even on failure.
 
     A new output directory is mandatory on every run. Public assets use anonymous
@@ -229,7 +344,8 @@ def verify_remote_release(version, asset_directory, *, repository=REPOSITORY, ex
                "repository": repository, "expectedDraft": expected_draft, "readOnly": True,
                "startedAtUtc": datetime.now(timezone.utc).isoformat(), "assets": []}
     try:
-        manifest = validate_local_assets(version, asset_directory, architectures, require_installers=require_installers)
+        manifest = validate_local_assets(version, asset_directory, architectures,
+                                         require_installers=require_installers, require_cli=require_cli)
         _write_json(output / "local-manifest.json", manifest)
         if not re.fullmatch(r"[\w.-]+/[\w.-]+", repository):
             raise AssetValidationError("Invalid GitHub repository")
@@ -265,11 +381,13 @@ def verify_remote_release(version, asset_directory, *, repository=REPOSITORY, ex
         _write_json(output / "receipt.json", receipt)
 
 
-def _verify_local_to_directory(version, asset_directory, architectures, output_directory, *, require_installers=False):
+def _verify_local_to_directory(version, asset_directory, architectures, output_directory, *,
+                               require_installers=False, require_cli=False):
     output = _new_output_directory(output_directory)
     receipt = {"schema": SCHEMA, "mode": "local", "version": version, "status": "verifying"}
     try:
-        manifest = validate_local_assets(version, asset_directory, architectures, require_installers=require_installers)
+        manifest = validate_local_assets(version, asset_directory, architectures,
+                                         require_installers=require_installers, require_cli=require_cli)
         _write_json(output / "local-manifest.json", manifest)
         receipt.update(status="verified", assets=manifest["files"])
         return receipt
@@ -288,17 +406,20 @@ def main(argv=None):
     parser.add_argument("--output-directory", required=True)
     parser.add_argument("--architectures", nargs="+", choices=tuple(TARGETS), default=tuple(TARGETS))
     parser.add_argument("--require-installers", action="store_true", help="Require one installer and checksum per architecture")
+    parser.add_argument("--require-cli", action="store_true", help="Require a separate CLI ZIP and checksum per architecture")
     parser.add_argument("--repository", default=REPOSITORY)
     parser.add_argument("--draft", action="store_true", help="Expect a draft; use authenticated gh downloads instead of anonymous HTTPS")
     args = parser.parse_args(argv)
     try:
         if args.mode == "local":
             receipt = _verify_local_to_directory(args.version, args.asset_directory, args.architectures,
-                                                 args.output_directory, require_installers=args.require_installers)
+                                                 args.output_directory, require_installers=args.require_installers,
+                                                 require_cli=args.require_cli)
         else:
             receipt = verify_remote_release(args.version, args.asset_directory, repository=args.repository,
                                             expected_draft=args.draft, architectures=args.architectures,
-                                            output_directory=args.output_directory, require_installers=args.require_installers)
+                                            output_directory=args.output_directory, require_installers=args.require_installers,
+                                            require_cli=args.require_cli)
         print(json.dumps({"status": receipt["status"], "version": args.version, "files": len(receipt["assets"]),
                           "receipt": str(Path(args.output_directory).resolve() / "receipt.json")}, separators=(",", ":")))
         return 0

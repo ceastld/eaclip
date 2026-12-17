@@ -45,11 +45,16 @@ def github(request):
         time.sleep(delay)
 
 
-def verified_archive(release, tag):
+def verified_archive(release, tag, *, skip_arm_only=False):
     if (release["draft"] or release["prerelease"] or release["tag_name"] != tag
             or release["html_url"] != f"https://github.com/{REPO}/releases/tag/{tag}"):
         raise ValueError("Expected a public stable eaclip Release")
-    stem = f'eaclip-{tag.removeprefix("rust-v")}-windows-x64'
+    prefix = f'eaclip-{tag.removeprefix("rust-v")}-windows-'
+    # A published event or a manual retry can bypass the release workflow's matrix guard.
+    # Only skip a complete ARM64 release. Partial x64 attachments must still fail validation.
+    arm_only = skip_arm_only and bool(release["assets"]) and all(
+        a["name"].startswith(prefix + "arm64") for a in release["assets"])
+    stem = prefix + ("arm64" if arm_only else "x64")
     assets = {}
     for suffix in (".zip", ".build-info.json", ".SHA256SUMS.txt"):
         matches = [a for a in release["assets"] if a["name"] == stem + suffix]
@@ -59,15 +64,15 @@ def verified_archive(release, tag):
     archive = assets[".zip"]
     if not re.fullmatch(r"sha256:[a-fA-F0-9]{64}", archive.get("digest") or ""):
         raise ValueError("Missing GitHub ZIP digest")
-    return archive
+    return None if arm_only else archive
 
 
-def read_archive(tag):
+def read_archive(tag, *, skip_arm_only=False):
     release = github(Request(
         f"https://api.github.com/repos/{REPO}/releases/tags/{tag}",
         headers={**HEADERS, "Authorization": "Bearer " + os.environ["GH_TOKEN"]},
     ))
-    return verified_archive(release, tag)
+    return verified_archive(release, tag, skip_arm_only=skip_arm_only)
 
 
 def matches(manifest, version, archive, *, require_mirror=False):
@@ -129,9 +134,12 @@ def main():
     tag = os.environ["RELEASE_TAG"]
     if not re.fullmatch("rust-v" + VERSION, tag):
         raise ValueError("Expected a stable Rust release tag")
+    archive = read_archive(tag, skip_arm_only=True)
+    if archive is None:
+        print("ARM64-only release verified. No x64 update notification is needed.")
+        return
     if not os.environ.get("DISPATCH_TOKEN"):
         raise ValueError("Configure APP_UPDATES_DISPATCH_TOKEN for ceastld/app-updates")
-    archive = read_archive(tag)
     version = tag.removeprefix("rust-v")
     prefer_mirror = os.environ.get("PREFER_MIRROR") == "true"
     if prefer_mirror and deployed(read_manifest(), version, archive, require_mirror=True):

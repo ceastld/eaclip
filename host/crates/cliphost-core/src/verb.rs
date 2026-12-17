@@ -301,7 +301,6 @@ pub fn parse_line(line: &str) -> Result<HostVerb, String> {
 
 fn parse_search(args: &[String]) -> Result<HostVerb, String> {
     let mut action = VerbAction::Show;
-    let mut source = "all".to_string();
     let mut index = 1;
     if let Some(parsed) = args.get(index).and_then(|value| VerbAction::parse(value)) {
         if !matches!(parsed, VerbAction::Show | VerbAction::Hide | VerbAction::Toggle
@@ -311,25 +310,11 @@ fn parse_search(args: &[String]) -> Result<HostVerb, String> {
         action = parsed;
         index += 1;
     }
-    while let Some(value) = args.get(index) {
-        let scope = match value.as_str() {
-            "--focus-search" => { index += 1; continue; }
-            "--source" | "-t" | "--tab" => {
-                index += 1;
-                args.get(index).ok_or("search source is required")?.as_str()
-            }
-            other => other,
-        };
-        source = match scope.to_ascii_lowercase().as_str() {
-            "all" => "all",
-            "clip" | "clipboard" => "clipboard",
-            "favor" | "favorite" | "favorites" => "favorite",
-            "action" | "actions" => "action",
-            _ => return Err(format!("unknown search source: {scope}")),
-        }.into();
-        index += 1;
-    }
-    Ok(HostVerb::Search { action, source })
+    let source = crate::invocation::local_search_source(args[index..].iter().map(String::as_str))?;
+    Ok(HostVerb::Search {
+        action,
+        source: source.into(),
+    })
 }
 
 fn parse_clip(args: &[String]) -> Result<HostVerb, String> {
@@ -681,8 +666,14 @@ mod tests {
 
     #[test]
     fn ceabox_sources_and_toggle_keep_command_compatibility() {
-        for (line, source) in [("search clip", "clipboard"), ("search favor", "favorite"),
-            ("ceabox show --source action", "action"), ("search show -t favor --focus-search", "favorite")] {
+        for (line, source) in [
+            ("search clip", "clipboard"),
+            ("search favor", "favorite"),
+            ("ceabox show --source all", "all"),
+            ("search show -t favor --focus-search", "favorite"),
+            ("ceabox --tab favorites", "favorite"),
+            ("search --source CLIPBOARD", "clipboard"),
+        ] {
             assert_eq!(parse_line(line).unwrap(), HostVerb::Search { action: VerbAction::Show, source: source.into() });
         }
         assert_eq!(parse_line("search show_or_hide").unwrap(), HostVerb::Search {
@@ -690,6 +681,20 @@ mod tests {
         });
         assert!(parse_line("search show --source").is_err());
         assert!(parse_line("search show --source typo").is_err());
+    }
+
+    #[test]
+    fn ceabox_rejects_removed_sources_before_routing() {
+        for line in [
+            "ceabox show --source action",
+            "search actions",
+            "search show_or_hide -t ACTION",
+            "ceabox toggle --tab Actions --source all",
+            r#"search --focus-search --source "action""#,
+        ] {
+            let error = parse_line(line).unwrap_err();
+            assert!(error.contains("unknown search source"), "{line}: {error}");
+        }
     }
 
     #[test]

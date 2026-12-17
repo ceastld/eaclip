@@ -9,7 +9,7 @@ description = "ClipHost Tauri domain: C#-aligned models, store, config, FIFO, hi
 [features]
 webdav-sync-dev = ["dep:cliphost-webdav"]
 # Private Relay and Android transports are excluded from public builds.
-private-sync = ["dep:ring"]
+private-sync = []
 # Explicit isolated desktop verification; never part of the normal package.
 native-acceptance = ["parking_lot/deadlock_detection"]
 # Enables cross-crate contention fixtures only; normal application builds omit it.
@@ -46,7 +46,8 @@ unicode-normalization = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 getrandom = "0.2"
-ring = { version = "0.17.14", optional = true }
+ring = "0.17.14"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 windows = { workspace = true, features = ["Win32_UI_Controls_Dialogs"] }
 windows-core = { workspace = true }
 tempfile = { workspace = true }

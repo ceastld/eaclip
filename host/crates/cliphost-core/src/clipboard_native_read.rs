@@ -72,6 +72,59 @@ struct Session {
     text_read: bool,
 }
 
+// These permissions only govern collection. Explicit clipboard reads for paste
+// do not opt the payload into either history or device sync.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CaptureTargets {
+    history: bool,
+    upload: bool,
+}
+
+impl CaptureTargets {
+    fn restrict(self, excluded: bool, mut allows: impl FnMut(&str) -> bool) -> Self {
+        Self {
+            history: self.history && !excluded && allows("CanIncludeInClipboardHistory"),
+            upload: self.upload && !excluded && allows("CanUploadToCloudClipboard"),
+        }
+    }
+
+    fn upload_observer(self, sequence: u32, observer: Option<&CaptureHub>) -> Option<&CaptureHub> {
+        if self.upload { return observer; }
+        // Revoke pending sends before any fallible history reads. Never send
+        // even a remote origin marker to the blocked observer.
+        observer?.notify_raw_snapshot(sequence, &ClipboardSnapshot { exclude_monitor: true, ..Default::default() });
+        None
+    }
+}
+
+// Windows may round up the allocation. Read just the leading DWORD while
+// OpenClipboard is held, never allocate a buffer sized by the clipboard owner.
+fn permission_value(handle: HANDLE) -> Option<u32> {
+    use windows::Win32::{Foundation::HGLOBAL, System::Memory::{GlobalLock, GlobalSize, GlobalUnlock}};
+    if handle.is_invalid() { return None; }
+    unsafe {
+        let memory = HGLOBAL(handle.0);
+        if GlobalSize(memory) < std::mem::size_of::<u32>() { return None; }
+        let pointer = GlobalLock(memory);
+        if pointer.is_null() { return None; }
+        let value = pointer.cast::<u32>().read_unaligned();
+        let _ = GlobalUnlock(memory);
+        Some(u32::from_le(value))
+    }
+}
+
+fn clipboard_permission(name: &str) -> bool {
+    use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
+    unsafe {
+        let format = RegisterClipboardFormatW(&windows::core::HSTRING::from(name));
+        if format == 0 { return false; }
+        // An absent hint preserves the user's setting. A present hint that
+        // cannot be read is not permission to collect.
+        IsClipboardFormatAvailable(format).is_err()
+            || GetClipboardData(format).ok().and_then(permission_value) == Some(1)
+    }
+}
+
 impl Session {
     fn new(monitor_only: bool, expected: Option<u32>) -> Self {
         Self { sequence: expected, monitor_only, skipped: false, files_read: false, image_read: false, text_read: false }
@@ -106,19 +159,26 @@ impl Session {
         }).map(Option::flatten)
     }
 
-    fn preamble(&mut self) -> Result<ClipboardSnapshot, ClipboardReadFailure> {
-        let mut snapshot = ClipboardSnapshot::default();
-        snapshot.exclude_monitor = self.copy(None, || format_available(FMT_EXCLUDE))?.unwrap_or(false);
+    fn targets(&mut self, requested: CaptureTargets) -> Result<CaptureTargets, ClipboardReadFailure> {
+        let targets = self.copy(None, || {
+            requested.restrict(format_available(FMT_EXCLUDE), clipboard_permission)
+        })?.unwrap_or_default();
         #[cfg(all(feature = "native-acceptance", not(test)))]
         {
-            snapshot.exclude_monitor = !crate::native_acceptance::capture_allowed(
+            // Tagged fixtures set all exclusion hints to keep them off the
+            // user's real history and cloud clipboard.
+            let _ = targets;
+            let allowed = crate::native_acceptance::capture_allowed(
                 self.registered("ClipHost.NativeCaptureFixture")?.as_deref());
+            return Ok(if allowed { requested } else { CaptureTargets::default() });
         }
-        // Excluded monitored copies must not request even a delayed content format.
-        if self.skipped || (self.monitor_only && snapshot.exclude_monitor) { return Ok(snapshot); }
-        snapshot.sync_origin = self.registered(crate::clipboard_sync::ORIGIN_FORMAT)?
-            .and_then(|bytes| decode_clipboard_bytes(&bytes));
-        Ok(snapshot)
+        #[cfg(not(all(feature = "native-acceptance", not(test))))]
+        Ok(targets)
+    }
+
+    fn sync_origin(&mut self) -> Result<Option<String>, ClipboardReadFailure> {
+        Ok(self.registered(crate::clipboard_sync::ORIGIN_FORMAT)?
+            .and_then(|bytes| decode_clipboard_bytes(&bytes)))
     }
 
     fn text(&mut self, snapshot: &mut ClipboardSnapshot) -> Result<(), ClipboardReadFailure> {
@@ -258,8 +318,14 @@ impl Session {
 
 pub(super) fn snapshot(monitor_only: bool, expected: Option<u32>) -> Result<ClipboardRead, ClipboardReadFailure> {
     let mut session = Session::new(monitor_only, expected);
-    let mut snapshot = session.preamble()?;
+    let mut snapshot = ClipboardSnapshot::default();
+    snapshot.exclude_monitor = if monitor_only {
+        !session.targets(CaptureTargets { history: true, upload: false })?.history
+    } else {
+        session.copy(None, || format_available(FMT_EXCLUDE))?.unwrap_or(false)
+    };
     if !session.skipped && !(monitor_only && snapshot.exclude_monitor) {
+        snapshot.sync_origin = session.sync_origin()?;
         snapshot.wechat_rich = session.registered(FMT_WECHAT)?.and_then(|bytes| decode_im_clipboard_bytes(&bytes));
         snapshot.qq_rich = session.registered(FMT_QQ)?.and_then(|bytes| decode_im_clipboard_bytes(&bytes));
         snapshot.html = session.registered(FMT_HTML)?.and_then(|bytes| decode_cf_html_bytes(&bytes));
@@ -293,19 +359,25 @@ pub(super) fn capture(
     monitored_copy: Option<&PendingMonitoredCopy>, observer: Option<&CaptureHub>, collect_history: bool,
 ) -> Result<(u32, Option<ClipRecord>), ClipboardReadFailure> {
     let mut session = Session::new(monitored_copy.is_some(), monitored_copy.map(|copy| copy.sequence));
-    let mut snapshot = session.preamble()?;
+    let targets = session.targets(CaptureTargets {
+        history: collect_history,
+        upload: observer.is_some_and(|hub| hub.raw_enabled.load(Ordering::Relaxed)),
+    })?;
     if session.skipped { return Ok((session.sequence.unwrap_or_default(), None)); }
+    let observer = targets.upload_observer(session.sequence.unwrap_or_default(), observer);
+    if !targets.history && observer.is_none() { return Ok((session.sequence.unwrap_or_default(), None)); }
+    let mut snapshot = ClipboardSnapshot { sync_origin: session.sync_origin()?, ..Default::default() };
     if crate::device_sync::origin_needs_validation(&snapshot) {
         // Only our new content-bound marker needs this bounded sync payload
         // check. No HTML, IM rich text, files' contents or OLE formats are read.
         session.sync_snapshot(&mut snapshot)?;
         crate::device_sync::validate_snapshot_origin(&mut snapshot);
     }
-    if snapshot.exclude_monitor || (monitored_copy.is_some() && snapshot.sync_origin.is_some()) {
+    if monitored_copy.is_some() && snapshot.sync_origin.is_some() {
         if let Some(observer) = observer { observer.notify_raw_snapshot(session.sequence.unwrap_or_default(), &snapshot); }
         return Ok((session.sequence.unwrap_or_default(), None));
     }
-    let item = if collect_history {
+    let item = if targets.history {
         capture_in_order(source_process, collect_quicker, |bucket| {
             if bucket == '0' {
                 return capture_text_in_order(|candidate| {
@@ -319,10 +391,10 @@ pub(super) fn capture(
                 ignore_white_space, text_process_expr, bucket, transform))
         })?
     } else { None };
-    if observer.is_some_and(|hub| hub.raw_enabled.load(Ordering::Relaxed)) {
+    if let Some(observer) = observer {
         session.sync_snapshot(&mut snapshot)?;
+        observer.notify_raw_snapshot(session.sequence.unwrap_or_default(), &snapshot);
     }
-    if let Some(observer) = observer { observer.notify_raw_snapshot(session.sequence.unwrap_or_default(), &snapshot); }
     Ok((session.sequence.unwrap_or_default(), item))
 }
 

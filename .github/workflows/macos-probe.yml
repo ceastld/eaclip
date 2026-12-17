@@ -1,0 +1,98 @@
+name: macOS build probe
+
+# The dedicated branch permits a first run before workflow_dispatch is on main.
+on:
+  push:
+    branches: [codex/macos-probe]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-probe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    runs-on: macos-26
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: host
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check native Apple Silicon toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          rustup toolchain install 1.91.0 --profile minimal --no-self-update
+          rustc -vV
+          rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
+          cargo --version
+
+      - name: Inspect GPUI features for the default binary
+        run: |
+          cargo tree --locked -p cliphost-gpui -e normal --depth 1 --prefix none \
+            --format '{p}|{f}' | grep '^gpui v' | tee "$RUNNER_TEMP/gpui.txt"
+          if ! grep -Eq '[|,]font-kit(,|$)' "$RUNNER_TEMP/gpui.txt"; then
+            echo '::warning::GPUI selects NoopTextSystem on Mac. Fixture inspection does not test font rendering.'
+          fi
+
+      - name: Check core without opening the clipboard
+        id: core
+        run: cargo check --locked -p cliphost-core --lib
+
+      - name: Verify Metal compiler and linker
+        run: |
+          cd "$RUNNER_TEMP"
+          cat > probe.metal <<'METAL'
+          #include <metal_stdlib>
+          kernel void probe(device uint *p [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+              p[i] = i;
+          }
+          METAL
+          compile_probe() {
+            xcrun --sdk macosx metal -c probe.metal -o probe.air &&
+              xcrun --sdk macosx metallib probe.air -o probe.metallib
+          }
+          if ! compile_probe; then
+            xcodebuild -downloadComponent metalToolchain
+            compile_probe
+          fi
+
+      - name: Link the native GPUI binary
+        run: cargo build --locked -p cliphost-gpui --bin cliphost-gpui
+
+      - name: Verify Chinese fixture search without starting the host or opening a window
+        timeout-minutes: 2
+        run: |
+          python3 - <<'PY'
+          import json
+          import subprocess
+
+          command = ["target/debug/cliphost-gpui", "--fixture", "--inspect",
+                     "--language", "zh-CN", "--type", "text", "--query", "快速复制"]
+          report = json.loads(subprocess.check_output(command, timeout=30))
+          if report["mode"] != "fixture" or report["productionHostStarted"] is not False:
+              raise SystemExit("Expected isolated fixture mode")
+          if not any(row["item"]["id"] == "fixture-short" for row in report["page"]["rows"]):
+              raise SystemExit("Missing Chinese search result in clip-main.fixture.json")
+          print("Chinese search passed. Desktop rendering and general pasteboard access remain untested.")
+          PY
+
+      - name: Run core deduplication tests
+        if: ${{ !cancelled() && steps.core.outcome == 'success' }}
+        run: |
+          cargo test --locked -p cliphost-core --lib clip_dedupe::tests:: | tee "$RUNNER_TEMP/dedupe.txt"
+          grep -E 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/dedupe.txt"

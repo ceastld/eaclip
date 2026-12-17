@@ -113,7 +113,7 @@ impl IntoResponse for CallbackPage {
                 StatusCode::OK,
                 "received",
                 "EaClip 已收到授权",
-                "请返回桌面应用查看登录结果。",
+                "请返回 EaClip 查看登录结果。",
                 "m6.5 12 3.5 3.5 7.5-7.5",
             ),
             Self::Denied => (

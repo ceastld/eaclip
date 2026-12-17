@@ -22,6 +22,25 @@ fn plan(root: &Path, stage: &Path) -> Plan {
 }
 
 #[test]
+fn restart_refuses_to_launch_when_the_original_database_is_unavailable() {
+    let temp = temporary();
+    let root = temp.path().join("installation");
+    make_package(&root, "1.0.0.0", 1);
+    let stage = root
+        .join(".cliphost-updates")
+        .join(uuid::Uuid::new_v4().to_string());
+    make_package(&stage.join("payload"), "2.0.0.0", 2);
+    let plan = plan(&root, &stage);
+
+    let error = restart(&plan).unwrap_err().to_string();
+    assert!(
+        error.contains("userdata.db") && error.contains("原数据库"),
+        "{error}"
+    );
+    assert!(!plan.data_root.exists());
+}
+
+#[test]
 fn authorized_replacement_can_restore_every_file_and_preserves_user_data() {
     let temp = temporary();
     let root = temp.path().join("installation");

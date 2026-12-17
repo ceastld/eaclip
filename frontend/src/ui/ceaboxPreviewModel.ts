@@ -1,11 +1,12 @@
 import fixture from "../../../ui-design/ceabox.fixture.json";
 
-export type CeaBoxPreviewSource = "all" | "favorite" | "clipboard" | "action";
+export const ceaBoxPreviewSources = ["all", "favorite", "clipboard"] as const;
+export type CeaBoxPreviewSource = typeof ceaBoxPreviewSources[number];
 
 export type CeaBoxPreviewItem = {
   id: string;
   source: Exclude<CeaBoxPreviewSource, "all">;
-  kind: "text" | "link" | "file" | "image" | "code" | "action";
+  kind: "text" | "link" | "file" | "image" | "code";
   title: string;
   subtitle: string;
   content: string;
@@ -14,7 +15,7 @@ export type CeaBoxPreviewItem = {
   aliases: string[];
 };
 
-/** Fictional, local-only design data; no clipboard, action or host APIs are used. */
+/** Fictional, local-only design data. No clipboard or host APIs are used. */
 export const ceaBoxPreviewItems = fixture.items as CeaBoxPreviewItem[];
 
 const defaultItemIds = new Set(fixture.defaultItemIds);

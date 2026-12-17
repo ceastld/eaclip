@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)][string]$OutputDirectory,
     [ValidateSet('x64', 'arm64')][string[]]$Architectures = @('x64', 'arm64'),
     [switch]$IncludeInstallers,
+    [switch]$IncludeCli,
     [switch]$UseRelay
 )
 
@@ -20,6 +21,17 @@ if (Test-Path -LiteralPath $OutputDirectory) { throw "Output already exists: $Ou
 if (!$Architectures.Count -or @($Architectures | Select-Object -Unique).Count -ne $Architectures.Count) {
     throw 'Select at least one architecture without duplicates.'
 }
+function Get-ReleaseAssetPath([string]$Name) {
+    $path = Join-Path $AssetDirectory $Name
+    $item = Get-Item -LiteralPath $path
+    if ($item.PSIsContainer -or ([int]$item.Attributes -band 0x441400)) {
+        throw 'Release attachments must be ordinary local files.'
+    }
+    return $path
+}
+$pairedSuffixes = @()
+if ($IncludeInstallers) { $pairedSuffixes += 'setup.exe' }
+if ($IncludeCli) { $pairedSuffixes += 'cli.zip' }
 $expected = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 $files = [Collections.Generic.List[object]]::new()
 $heldFiles = [Collections.Generic.List[IO.Stream]]::new()
@@ -28,7 +40,7 @@ try {
     foreach ($arch in $Architectures) {
         $stem = "eaclip-$Version-windows-$arch"
         $names = @("$stem.zip", "$stem.build-info.json", "$stem.SHA256SUMS.txt")
-        $info = Get-Content -LiteralPath (Join-Path $AssetDirectory $names[1]) -Raw | ConvertFrom-Json -AsHashtable
+        $info = Get-Content -LiteralPath (Get-ReleaseAssetPath $names[1]) -Raw | ConvertFrom-Json -AsHashtable
         $target = if ($arch -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
         if ($info.product -cne 'ClipHost Rust' -or $info.version -cne "$Version.0" -or
             $info.architecture -cne $arch -or $info.target -cne $target -or
@@ -36,7 +48,7 @@ try {
             throw "Release asset metadata does not match $arch $Version."
         }
         $checksums = @{}
-        foreach ($line in Get-Content -LiteralPath (Join-Path $AssetDirectory $names[2])) {
+        foreach ($line in Get-Content -LiteralPath (Get-ReleaseAssetPath $names[2])) {
             if ($line -cnotmatch '^([0-9a-f]{64})  (.+)$' -or
                 @($names[0], $names[1]) -cnotcontains $Matches[2] -or $checksums.ContainsKey($Matches[2])) {
                 throw 'Invalid or duplicate release attachment checksum.'
@@ -44,22 +56,25 @@ try {
             $checksums[$Matches[2]] = $Matches[1]
         }
         if ($checksums.Count -ne 2) { throw 'Incomplete release attachment checksums.' }
-        if ($IncludeInstallers) {
-            $installer = "$stem-setup.exe"
-            $installerChecksum = "$stem-setup.sha256"
-            $line = Get-Content -LiteralPath (Join-Path $AssetDirectory $installerChecksum) -Raw
-            $pattern = '^([0-9a-f]{64})  ' + [regex]::Escape($installer) + '\r?\n?\z'
-            if ($line -cnotmatch $pattern) { throw "Invalid installer checksum: $installerChecksum" }
-            $checksums[$installer] = $Matches[1]
-            $names += @($installer, $installerChecksum)
+        foreach ($suffix in $pairedSuffixes) {
+            $attachment = "$stem-$suffix"
+            $checksum = [IO.Path]::ChangeExtension($attachment, 'sha256')
+            $checksumPath = Get-ReleaseAssetPath $checksum
+            if ($suffix -ceq 'cli.zip') {
+                # Match the exact ASCII bytes checked by rust_release_assets.py, without BOM detection.
+                if ((Get-Item -LiteralPath $checksumPath).Length -gt 512) { throw "Oversized CLI checksum: $checksum" }
+                $line = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($checksumPath))
+            } else {
+                $line = Get-Content -LiteralPath $checksumPath -Raw
+            }
+            $pattern = '^([0-9a-f]{64})  ' + [regex]::Escape($attachment) + '(?:\r?\n)?\z'
+            if (!$line -or $line -cnotmatch $pattern) { throw "Invalid attachment checksum: $checksum" }
+            $checksums[$attachment] = $Matches[1]
+            $names += @($attachment, $checksum)
         }
         foreach ($name in $names) {
             [void]$expected.Add($name)
-            $path = Join-Path $AssetDirectory $name
-            $item = Get-Item -LiteralPath $path
-            if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                throw 'Release attachments must be ordinary files.'
-            }
+            $path = Get-ReleaseAssetPath $name
             $stream = [IO.File]::OpenRead($path)
             $heldFiles.Add($stream)
             $hash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -99,7 +114,9 @@ try {
     if ($viaRelay -and ($Architectures.Count -ne 1 -or $Architectures[0] -cne 'x64')) {
         throw 'The release relay only handles verified public x64 attachments.'
     }
-    if ($needsUpload -and !$viaRelay) {
+    # The deployed relay accepts the original five host/installer assets.
+    # Use the existing direct uploader for the separate CLI pair.
+    if ($needsUpload -and (!$viaRelay -or $IncludeCli)) {
         # Build once before starting either transfer. Workers never share writable build outputs.
         & dotnet build (Join-Path $clipRoot 'tools/BitifulUpload/BitifulUpload.csproj') -c Release `
             --artifacts-path (Join-Path $OutputDirectory 'uploader-build') --output $uploaderDirectory | Out-Host
@@ -125,7 +142,7 @@ try {
                     Write-Host "Uploading $($plan.remoteKey) ($($plan.sizeBytes) bytes)"
                     # A lost PUT response is resolved by readback, never by sending a second PUT.
                     $PSNativeCommandUseErrorActionPreference = $false
-                    if ($using:viaRelay) {
+                    if ($using:viaRelay -and $plan.remoteKey -cnotmatch '-cli\.(zip|sha256)$') {
                         & python -B $using:relay $plan.localPath $plan.remoteKey $plan.sha256 2>&1 |
                             ForEach-Object { Write-Host "$($plan.remoteKey) $_" }
                     } else {

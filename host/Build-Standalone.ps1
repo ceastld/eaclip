@@ -4,7 +4,8 @@ param(
     [ValidateSet('Gpui', 'Tauri')][string]$Renderer = 'Gpui',
     [ValidateSet('x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc')][string]$Target,
     [switch]$IncludeNativeSymbols,
-    [switch]$IncludeCli
+    [switch]$IncludeCli,
+    [switch]$SeparateCli
 )
 
 # Build a separate Rust desktop package. Does not install, launch, stop a host,
@@ -33,6 +34,10 @@ $ClipRepoRoot = [IO.Path]::GetFullPath((Join-Path $rustRoot '..'))
 $run = Join-Path $ClipRepoRoot ('.tmp/cliphost-standalone-build-' + [guid]::NewGuid().ToString('N'))
 if (!$OutputDirectory) { $OutputDirectory = Join-Path $run 'ClipHost-Rust' }
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
+if ($SeparateCli -and $IncludeCli) { throw 'Choose either -SeparateCli or -IncludeCli.' }
+if ($SeparateCli -and (Test-Path -LiteralPath ($OutputDirectory.TrimEnd('\', '/') + '-cli'))) {
+    throw 'The separate CLI output directory already exists.'
+}
 $zip = $OutputDirectory.TrimEnd('\', '/') + '.zip'
 if (Test-Path -LiteralPath $OutputDirectory) { throw "Output already exists: $OutputDirectory. Choose a new directory." }
 if (Test-Path -LiteralPath $zip) { throw "Archive already exists: $zip. Choose a new directory." }
@@ -57,10 +62,10 @@ try {
     $application = if ($Renderer -eq 'Gpui') { 'cliphost-gpui' } else { 'cliphost-app' }
     $buildArgs = @('build', '--locked', '--release', '--package', $application, '--bin', $application, '--target', $Target)
     if ($Renderer -eq 'Tauri') { $buildArgs += @('--features', 'custom-protocol') }
-    if ($IncludeCli) { $buildArgs += @('--package', 'cliphost-cli', '--bin', 'eaclip-cli') }
+    if ($IncludeCli -or $SeparateCli) { $buildArgs += @('--package', 'cliphost-cli', '--bin', 'eaclip-cli') }
     $buildArgs += '--message-format=json-render-diagnostics'
     & cargo @buildArgs `
         1> $buildLog 2> (Join-Path $run 'cargo.stderr.log')
     if ($LASTEXITCODE -ne 0) { throw "Rust build failed. See $run/cargo.stderr.log" }
-    & (Join-Path $rustRoot 'scripts/Package-Standalone.ps1') -BuildLog $buildLog -OutputDirectory $OutputDirectory -Renderer $Renderer -Target $Target -IncludeNativeSymbols:$IncludeNativeSymbols -IncludeCli:$IncludeCli
+    & (Join-Path $rustRoot 'scripts/Package-Standalone.ps1') -BuildLog $buildLog -OutputDirectory $OutputDirectory -Renderer $Renderer -Target $Target -IncludeNativeSymbols:$IncludeNativeSymbols -IncludeCli:$IncludeCli -SeparateCli:$SeparateCli
 } finally { Pop-Location }

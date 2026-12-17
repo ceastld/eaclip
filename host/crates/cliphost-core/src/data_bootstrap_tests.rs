@@ -33,7 +33,7 @@ fn pointer(path: &Path, value: serde_json::Value) {
 }
 
 #[test]
-fn bootstrap_prefers_release_custom_root_and_preserves_existing_rust_data() {
+fn bootstrap_prefers_release_custom_root_over_other_legacy_roots() {
     let (dir, location, sources) = fixture();
     let custom = dir.path().join("自定义-data");
     database(&custom, b"existing C# data");
@@ -42,10 +42,6 @@ fn bootstrap_prefers_release_custom_root_and_preserves_existing_rust_data() {
         b"older document data",
     );
     database(sources.csharp_default.as_ref().unwrap(), b"other C# data");
-    database(
-        location.default_root.as_ref().unwrap(),
-        b"existing Rust data",
-    );
     pointer(
         sources.csharp_sidecar.as_ref().unwrap(),
         json!({"DataRoot":custom}),
@@ -60,10 +56,6 @@ fn bootstrap_prefers_release_custom_root_and_preserves_existing_rust_data() {
         fs::read(custom.join("userdata.db")).unwrap(),
         b"existing C# data"
     );
-    assert_eq!(
-        fs::read(location.default_root.as_ref().unwrap().join("userdata.db")).unwrap(),
-        b"existing Rust data"
-    );
     assert_eq!(fs::read(pointer_path).unwrap(), bom_pointer);
     // A later pointer change never silently changes the already selected database.
     pointer(
@@ -71,6 +63,31 @@ fn bootstrap_prefers_release_custom_root_and_preserves_existing_rust_data() {
         json!({"dataRoot":sources.csharp_default}),
     );
     assert_eq!(location.resolve().unwrap(), custom);
+}
+
+#[test]
+fn bootstrap_keeps_early_rust_database_when_both_generations_exist_without_rust_sidecar() {
+    let (dir, location, sources) = fixture();
+    let rust_root = location.default_root.as_ref().unwrap();
+    let old_root = dir.path().join("old-csharp");
+    database(rust_root, b"original Rust data");
+    database(&old_root, b"original C# data");
+    pointer(
+        sources.csharp_sidecar.as_ref().unwrap(),
+        json!({"dataRoot":old_root}),
+    );
+
+    assert_eq!(location.resolve().unwrap(), *rust_root);
+    assert!(location.override_path().unwrap().is_none());
+    assert_eq!(location.legacy_data_root().unwrap(), Some(old_root.clone()));
+    assert_eq!(
+        fs::read(rust_root.join("userdata.db")).unwrap(),
+        b"original Rust data"
+    );
+    assert_eq!(
+        fs::read(old_root.join("userdata.db")).unwrap(),
+        b"original C# data"
+    );
 }
 
 #[test]
@@ -95,8 +112,47 @@ fn bootstrap_uses_redirected_documents_and_persists_choice_without_moving_files(
         .join("userdata.db")
         .exists());
     fs::remove_file(documents.join("userdata.db")).unwrap();
+    let error = location.resolve().unwrap_err();
+    assert!(error.contains("userdata.db"), "{error}");
+    assert_eq!(fs::read(location.sidecar_path().unwrap()).unwrap(), saved);
+    database(documents, b"document database");
     assert_eq!(location.resolve().unwrap(), *documents);
     assert_eq!(fs::read(location.sidecar_path().unwrap()).unwrap(), saved);
+}
+
+#[test]
+fn bootstrap_retries_unavailable_recorded_csharp_data_before_adopting_any_other_library() {
+    let (dir, location, sources) = fixture();
+    let old_root = dir.path().join("offline-csharp");
+    pointer(
+        sources.csharp_sidecar.as_ref().unwrap(),
+        json!({"dataRoot":old_root}),
+    );
+    database(
+        sources.documents_root.as_ref().unwrap(),
+        b"older documents database",
+    );
+    assert!(location.resolve().unwrap_err().contains("offline-csharp"));
+    assert!(!location.sidecar_path().unwrap().exists());
+    assert!(!old_root.exists());
+
+    database(&old_root, b"restored C# data");
+    assert_eq!(location.resolve().unwrap(), old_root);
+}
+
+#[test]
+fn bootstrap_previous_automatic_rust_sidecar_still_expects_the_adopted_database() {
+    let (dir, location, _) = fixture();
+    let old_root = dir.path().join("offline-legacy");
+    let sidecar = location.sidecar_path().unwrap();
+    pointer(&sidecar, json!({"dataRoot":old_root,"useDefault":false}));
+    let original = fs::read(&sidecar).unwrap();
+    assert!(location.resolve().unwrap_err().contains("offline-legacy"));
+    assert_eq!(fs::read(&sidecar).unwrap(), original);
+    assert!(!old_root.exists());
+
+    database(&old_root, b"restored data");
+    assert_eq!(location.resolve().unwrap(), old_root);
 }
 
 #[test]

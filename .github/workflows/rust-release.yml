@@ -27,9 +27,9 @@ on:
         type: boolean
         default: true
       mirror_host_dependencies:
-        description: "Also mirror Quicker host dependencies when uploading to Bitiful"
+        description: "Refresh the Quicker installation dependency on Bitiful (optional)"
         type: boolean
-        default: true
+        default: false
       publish_quicker:
         description: "For a public release, publish selected architecture-specific Quicker host dependencies"
         type: boolean
@@ -221,6 +221,13 @@ jobs:
             Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE '.tmp/ci/logs/display-change-tests.log')
           if ($LASTEXITCODE -ne 0) { throw 'Native display recovery integration regression failed.' }
 
+      - name: Run native CLI regressions
+        working-directory: host
+        run: |
+          cargo test --locked --target $env:RUST_TARGET -p cliphost-cli --bin eaclip-cli -- --test-threads=1 2>&1 |
+            Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE '.tmp/ci/logs/cli-tests.log')
+          if ($LASTEXITCODE -ne 0) { throw 'CLI regression failed.' }
+
       - name: Run DirectX resource lifecycle regression
         working-directory: host
         run: |
@@ -295,13 +302,18 @@ jobs:
       - name: Build GPUI Release and prepare architecture-specific assets
         run: |
           $packageDirectory = ".tmp/release/ClipHost-Rust-$env:RELEASE_ARCH"
-          ./host/Build-Standalone.ps1 -Renderer Gpui -Target $env:RUST_TARGET `
+          ./host/Build-Standalone.ps1 -Renderer Gpui -SeparateCli -Target $env:RUST_TARGET `
             -OutputDirectory $packageDirectory 2>&1 |
             Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE '.tmp/ci/logs/package.log')
           ./host/scripts/Test-GpuiExecutableIdentity.ps1 `
             -ExecutablePath (Join-Path $packageDirectory 'cliphost-app.exe') 2>&1 |
             Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE '.tmp/ci/logs/executable-identity.json')
-          ./host/scripts/Prepare-GitHubRelease.ps1 -PackageDirectory $packageDirectory `
+          $cliDirectory = "$packageDirectory-cli"
+          $cliVersion = & (Join-Path $cliDirectory 'eaclip-cli.exe') --version
+          if ($LASTEXITCODE -ne 0 -or @($cliVersion).Count -ne 1 -or $cliVersion -cne "eaclip-cli $env:RELEASE_VERSION") {
+            throw 'The CLI must run natively and report the same version as the host.'
+          }
+          ./host/scripts/Prepare-GitHubRelease.ps1 -PackageDirectory $packageDirectory -CliDirectory $cliDirectory `
             -OutputDirectory .tmp/assets -ExpectedArchitecture $env:RELEASE_ARCH 2>&1 |
             Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE '.tmp/ci/logs/assets.log')
 
@@ -337,6 +349,7 @@ jobs:
         run: |
           ./host/scripts/Build-GitHubInstaller.ps1 `
             -PackageDirectory .tmp/ci/logs/runtime-smoke/extracted/ClipHost-Rust `
+            -CliDirectory ".tmp/release/ClipHost-Rust-$env:RELEASE_ARCH-cli" `
             -OutputDirectory .tmp/installers -Version $env:RELEASE_VERSION -Architecture $env:RELEASE_ARCH 2>&1 |
             Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE '.tmp/ci/logs/installer.log')
 
@@ -439,8 +452,8 @@ jobs:
           $archives = @(Get-ChildItem -LiteralPath .tmp/ci/antivirus-inputs -Recurse -File -Filter '*.zip')
           $installers = @(Get-ChildItem -LiteralPath .tmp/ci/antivirus-inputs/installers -Recurse -File -Filter '*-setup.exe')
           $architectureCount = @((ConvertFrom-Json $env:BUILD_MATRIX).include).Count
-          if ($archives.Count -ne ($architectureCount * 2) -or $installers.Count -ne $architectureCount) {
-            throw "Expected two ZIPs and one installer per architecture; found $($archives.Count) ZIPs and $($installers.Count) installers."
+          if ($archives.Count -ne ($architectureCount * 3) -or $installers.Count -ne $architectureCount) {
+            throw "Expected host, CLI and dependency ZIPs plus one installer per architecture; found $($archives.Count) ZIPs and $($installers.Count) installers."
           }
           ./host/scripts/Test-ReleaseAntivirus.ps1 -Path ($archives.FullName + $installers.FullName) `
             -OutputDirectory .tmp/ci/antivirus
@@ -457,6 +470,9 @@ jobs:
   distribute:
     if: github.event_name == 'workflow_dispatch' && inputs.publish && !inputs.draft && (inputs.upload_bitiful || inputs.publish_quicker) && needs.prepare.outputs.separate_mirror != 'true'
     needs: [prepare, test, build, antivirus]
+    outputs:
+      # A later retry of just the Next export must read the original distribution attempt.
+      receipt_attempt: ${{ github.run_attempt }}
     runs-on: windows-2022
     timeout-minutes: 45
     concurrency:
@@ -487,6 +503,7 @@ jobs:
           persist-credentials: false
 
       - uses: actions/download-artifact@v4
+        if: inputs.publish_quicker || (inputs.upload_bitiful && inputs.mirror_host_dependencies)
         with:
           pattern: rust-windows-dependency-*
           path: .tmp/dependencies
@@ -509,13 +526,24 @@ jobs:
         with:
           dotnet-version: 8.0.x
 
+      - name: Verify the complete attachment set before mirroring
+        if: inputs.upload_bitiful
+        run: |
+          $architectures = @($env:RELEASE_ARCHITECTURES -split ' ')
+          python host/scripts/rust_release_assets.py local `
+            --version $env:RELEASE_VERSION --asset-directory .tmp/assets `
+            --architectures @architectures --require-installers --require-cli `
+            --output-directory .tmp/mirror-assets-local
+          if ($LASTEXITCODE -ne 0) { throw 'Release asset verification failed before mirroring.' }
+
       - name: Validate and relocate the frozen dependency receipt
+        if: inputs.publish_quicker || (inputs.upload_bitiful && inputs.mirror_host_dependencies)
         run: |
           New-Item -ItemType Directory -Force -Path .tmp/distribution-logs | Out-Null
           foreach ($arch in ($env:RELEASE_ARCHITECTURES -split ' ')) {
             ./host/scripts/Import-PreparedPublication.ps1 `
               -PublicationDirectory ".tmp/dependencies/rust-windows-dependency-$arch" `
-              -ExpectedVersion "${env:RELEASE_VERSION}.0" 2>&1 |
+              -ExpectedVersion "${env:RELEASE_VERSION}.0" -ExpectedArchitecture $arch 2>&1 |
               Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE ".tmp/distribution-logs/import-$arch.log")
           }
 
@@ -538,9 +566,10 @@ jobs:
           BITIFUL_SECRET_KEY: ${{ secrets.BITIFUL_SECRET_KEY }}
           BITIFUL_BUCKET_NAME: ${{ secrets.BITIFUL_BUCKET_NAME }}
         run: |
+          New-Item -ItemType Directory -Force -Path .tmp/distribution-logs | Out-Null
           ./host/scripts/Publish-GitHubAssetsToBitiful.ps1 -AssetDirectory .tmp/assets `
             -Version $env:RELEASE_VERSION -Architectures ($env:RELEASE_ARCHITECTURES -split ' ') `
-            -IncludeInstallers -OutputDirectory .tmp/bitiful-assets 2>&1 |
+            -IncludeInstallers -IncludeCli -OutputDirectory .tmp/bitiful-assets 2>&1 |
             Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE '.tmp/distribution-logs/bitiful-assets-upload.log')
 
       - name: Publish or reuse selected architecture-specific host dependencies
@@ -582,6 +611,7 @@ jobs:
             .tmp/dependencies/*/bitiful-upload.json
             .tmp/dependencies/*/quicker-upload.json
             .tmp/bitiful-assets/bitiful-assets.json
+            .tmp/mirror-assets-local/*.json
             .tmp/distribution-logs/*.log
             .tmp/distribution-logs/quicker-cli.json
           include-hidden-files: true
@@ -624,7 +654,7 @@ jobs:
           read -r -a architectures <<< "$RELEASE_ARCHITECTURES"
           python3 host/scripts/rust_release_assets.py local \
             --version "$RELEASE_VERSION" --asset-directory .tmp/assets \
-            --architectures "${architectures[@]}" --require-installers \
+            --architectures "${architectures[@]}" --require-installers --require-cli \
             --output-directory .tmp/release-assets-local
 
       - name: Create eaclip release without replacing an existing release
@@ -642,6 +672,8 @@ jobs:
           fi
           options=()
           if [[ "$RELEASE_DRAFT" == 'true' ]]; then options+=(--draft); fi
+          # Older x64 clients fall back to /releases/latest and require the standard x64 ZIP.
+          if [[ "$RELEASE_ARCHITECTURES" == 'arm64' ]]; then options+=(--latest=false); fi
           gh release create "$RELEASE_TAG" --repo ceastld/eaclip \
             --verify-tag \
             --title "ClipHost $RELEASE_VERSION (GPUI)" \
@@ -658,7 +690,7 @@ jobs:
           read -r -a architectures <<< "$RELEASE_ARCHITECTURES"
           python3 host/scripts/rust_release_assets.py remote \
             --version "$RELEASE_VERSION" --asset-directory .tmp/assets \
-            --architectures "${architectures[@]}" --require-installers \
+            --architectures "${architectures[@]}" --require-installers --require-cli \
             --output-directory .tmp/release-assets-remote "${options[@]}"
 
       - name: Upload publication receipt
@@ -674,8 +706,52 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  next-package:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && !inputs.draft && inputs.publish_quicker && needs.distribute.result == 'success' && needs.publish.result == 'success'
+    needs: [prepare, distribute, publish]
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rust-windows-dependency-*
+          path: .tmp/dependencies
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rust-windows-distribution-attempt-${{ needs.distribute.outputs.receipt_attempt }}
+          path: .tmp/distribution
+
+      - name: Verify the official receipts and export only the Next package fields
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_ARCHITECTURES: ${{ needs.prepare.outputs.architectures }}
+        run: |
+          New-Item -ItemType Directory -Path .tmp/next -ErrorAction Stop | Out-Null
+          foreach ($arch in ($env:RELEASE_ARCHITECTURES -split ' ')) {
+            $dir = "dependencies/rust-windows-dependency-$arch"
+            ./host/scripts/Export-NextPackage.ps1 -PublicationDirectory ".tmp/$dir" `
+              -OfficialReceipt ".tmp/distribution/$dir/quicker-upload.json" `
+              -ExpectedVersion "${env:RELEASE_VERSION}.0" -ExpectedArchitecture $arch `
+              -NextPackageOut ".tmp/next/clip-$arch.json"
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-windows-next-${{ needs.prepare.outputs.version }}-attempt-${{ github.run_attempt }}
+          path: .tmp/next/clip-*.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+
   notify-update-api:
-    if: always() && !cancelled() && needs.publish.result == 'success' && !inputs.draft
+    if: always() && !cancelled() && needs.publish.result == 'success' && !inputs.draft && inputs.architectures != 'arm64'
     needs: publish
     uses: ./.github/workflows/notify-update-api.yml
     with:
@@ -712,7 +788,6 @@ jobs:
         shell: pwsh
         run: python -m pip install --disable-pip-version-check "--only-binary=:all:" botocore==1.40.16
       - uses: actions/setup-dotnet@v4
-        if: steps.relay.outcome != 'success'
         with:
           dotnet-version: 8.0.x
       - name: Verify tag and frozen files against the public Release
@@ -736,7 +811,7 @@ jobs:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           ./host/scripts/Publish-GitHubAssetsToBitiful.ps1 -AssetDirectory .tmp/assets `
-            -Version $env:RELEASE_VERSION -Architectures x64 -IncludeInstallers -UseRelay -OutputDirectory .tmp/bitiful-assets
+            -Version $env:RELEASE_VERSION -Architectures x64 -IncludeInstallers -IncludeCli -UseRelay -OutputDirectory .tmp/bitiful-assets
       - name: Upload mirror receipt
         if: always()
         uses: actions/upload-artifact@v4

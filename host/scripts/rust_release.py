@@ -1,4 +1,4 @@
-"""Frozen Rust/n10 release plans, read-only checks and explicit V2 action updates.
+"""Frozen eaclip release plans, read-only checks and explicit V2 action updates.
 
 Only Python's standard library is needed. Normal stdout is one compact JSON record;
 large evidence stays in the selected plan directory, never in an agent response.
@@ -20,11 +20,12 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 PROFILE = 'host/release-profile.json'
-RUST_ACTIONS = {'clip-main/clipboard-n10': 'clip toggle', 'clip-main/super-menu-n10': 'menu'}
-GATES = ('source-and-version', 'executable-identity', 'payload-and-zip-sha256',
-         'native-runtime', 'original-zip-antivirus', 'official-launcher-availability')
+RUST_ACTIONS = {'eaclip/clipboard': 'clip toggle'}
+APP_GATES = ('source-and-version', 'executable-identity', 'payload-and-zip-sha256',
+             'native-runtime', 'original-zip-antivirus')
+GATES = (*APP_GATES, 'official-launcher-availability')
 EXTERNAL = {
-    'full': ('source-tests', 'antivirus', 'dependencies', 'account-sync', 'runtime'),
+    'full': ('source-tests', 'antivirus', 'runtime', 'github-release', 'update-feed'),
     'actions': ('official-dependencies', 'account-sync', 'runtime'),
     'dependencies': ('antivirus', 'official-launcher-availability', 'dependency-distribution'),
 }
@@ -184,17 +185,13 @@ def make_plan(*, root=ROOT, scope='full', source_ref='HEAD', version=None, notes
         if not isinstance(value, str) or not re.fullmatch(r'\d+\.\d+\.\d+\.\d+', value):
             raise ReleaseError('Invalid frozen launcher compatibility version.')
     definitions = {item['key']: item for item in profile['defaultActions']}
-    if len(definitions) != len(profile['defaultActions']):
-        raise ReleaseError('Duplicate default action key.')
-    selected = list(action_keys) if action_keys is not None else list(definitions)
-    if len(selected) != len(set(selected)) or set(selected) - definitions.keys():
-        raise ReleaseError('Action selection contains duplicates or an action outside the Rust profile.')
-    if scope == 'dependencies':
-        if action_keys:
-            raise ReleaseError('Dependency-only plans cannot publish actions.')
-        selected = []
-    elif not selected:
-        raise ReleaseError('Action/full plans require an explicit nonempty action scope.')
+    selected = []
+    if scope == 'actions':
+        selected = list(action_keys) if action_keys is not None else list(definitions)
+        if not selected or len(selected) != len(set(selected)) or set(selected) - definitions.keys():
+            raise ReleaseError('Select a nonempty action scope from the current Rust profile.')
+    elif action_keys is not None:
+        raise ReleaseError('Action selection requires --scope actions.')
     registry = {}
     if selected:
         registry_path = root / profile['actionRegistry']
@@ -234,7 +231,7 @@ def make_plan(*, root=ROOT, scope='full', source_ref='HEAD', version=None, notes
                 launcherCompatibility=compat, actions=actions,
                 notes=dict(file='public-notes.md', origin=notes_origin,
                            sha256=digest_bytes(notes.encode('utf-8'))),
-                gates=list(GATES), externalStages=list(EXTERNAL[scope]))
+                gates=list(APP_GATES if scope == 'full' else GATES), externalStages=list(EXTERNAL[scope]))
     plan['planId'] = digest_json(plan)
     directory = inside_scratch(root, Path(output_directory) if output_directory else
                                root / profile['stateRoot'] / (version + '-' + scope))
@@ -249,10 +246,16 @@ def load_plan(path, root=ROOT):
     plan = read_json(path)
     frozen = dict(plan)
     plan_id = frozen.pop('planId', None)
+    scope = plan.get('scope')
+    gates = [list(GATES)]
+    if scope == 'full':
+        # Previously frozen application plans included the optional Quicker gate.
+        gates.append(list(APP_GATES))
     if (plan.get('schemaVersion') != 1 or plan.get('product') != 'rust-gpui'
+            or scope not in tuple(EXTERNAL)
             or plan_id != digest_json(frozen) or plan.get('profileSha256') != digest_json(plan['profile'])
             or Path(plan['repoRoot']).resolve() != Path(root).resolve()
-            or plan.get('gates') != list(GATES)):
+            or plan.get('gates') not in gates):
         raise ReleaseError('Frozen plan identity or content changed. Create a new plan after review.')
     if plan['notes']['file'] != 'public-notes.md':
         raise ReleaseError('Unexpected frozen notes path.')
@@ -338,6 +341,42 @@ def verify_actions(plan_path, evidence_directory, *, root=ROOT):
                 actions=[dict(key=item['key'], status=item['status']) for item in results])
 
 
+V2_WRITES = ('v2-apply', 'v2-publish')
+
+
+def check_receipt(plan, attempt):
+    kind = attempt.parent.name
+    path = available(attempt / 'result.json')
+    if not path.exists():
+        # Older versions left an empty attempt on a lost response. It must
+        # supersede any previous interrupted receipt, too.
+        if kind in V2_WRITES:
+            return dict(kind=kind, planId=plan['planId'], status='unconfirmed')
+        return None
+    record = read_json(path)
+    if (not isinstance(record, dict) or record.get('planId') != plan['planId']
+            or record.get('kind') != kind):
+        raise ReleaseError('Check receipt belongs to a different frozen plan or operation.')
+    if kind in V2_WRITES:
+        rows = record.get('published')
+        expected = [a.get('v2SharedActionId', a['sharedActionId']).lower() for a in plan['actions']]
+        state = record.get('status')
+        states = ('unconfirmed', 'interrupted', 'published') if kind == 'v2-publish' else ('unconfirmed', 'saved', 'unchanged')
+        if (type(record.get('schemaVersion')) is not int or record['schemaVersion'] not in (1, 2) or state not in states
+                or not isinstance(rows, list) or len(rows) > len(expected) or (kind == 'v2-apply' and rows)
+                or (state == 'published' and len(rows) != len(expected))
+                or any(not isinstance(row, dict) or set(row) != {'id', 'revision'}
+                       or row['id'] != share or not v2_revision(row['revision'], 1)
+                       for row, share in zip(rows, expected))):
+            raise ReleaseError('Invalid V2 receipt status, target order or revision. Check remote revisions.')
+        if record['schemaVersion'] == 2:
+            if state != 'unconfirmed' or rows or 'revisions' in record or 'dependencies' in record:
+                check_v2_scope(plan['actions'], record.get('revisions'), record.get('dependencies'))
+            if state == 'interrupted' and kind == 'v2-publish':
+                recovery_targets(plan['actions'], record)
+    return record
+
+
 def status(plan_path, *, root=ROOT):
     plan, plan_path = load_plan(plan_path, root)
     checks = {}
@@ -352,12 +391,12 @@ def status(plan_path, *, root=ROOT):
                 continue
             for attempt in sorted(kind.iterdir()):
                 available(attempt)
-                path = attempt / 'result.json'
-                if not path.exists():
+                if not attempt.is_dir():
                     continue
-                record = read_json(path)
-                if record.get('planId') != plan['planId']:
-                    raise ReleaseError('Check receipt belongs to a different frozen plan.')
+                path = attempt / 'result.json'
+                record = check_receipt(plan, attempt)
+                if record is None:
+                    continue
                 state = record.get('status', 'failed')
                 if record['kind'] == 'v2-publish' and (state == 'published' or record.get('published')):
                     published_v2 = True
@@ -370,6 +409,10 @@ def status(plan_path, *, root=ROOT):
                 previous = checks.get(record['kind'], {})
                 checks[record['kind']] = dict(kind=record['kind'], status=state, receipt=str(path),
                                              attempts=previous.get('attempts', 0) + 1)
+    publish, apply = checks.get('v2-publish'), checks.get('v2-apply')
+    if (publish and apply and publish['status'] == 'interrupted'
+            and Path(apply['receipt']).parent.name >= Path(publish['receipt']).parent.name):
+        publish['status'] = 'superseded'
     current_tag_commit = git(Path(root), 'rev-parse', '--verify', 'refs/tags/' + plan['tag'] + '^{commit}', optional=True)
     return dict(status='incomplete', planId=plan['planId'], scope=plan['scope'],
                 version=plan['version'], sourceCommit=plan['sourceCommit'],
@@ -411,30 +454,192 @@ def post_v2_update(payload):
         connection.close()
 
 
+def latest_v2_attempt(plan, path):
+    attempts = []
+    for kind in V2_WRITES:
+        base = available(path.parent / 'checks' / kind)
+        if base.exists():
+            attempts.extend(p for p in base.iterdir() if available(p).is_dir())
+    if not attempts:
+        return None
+    latest = max(attempts, key=lambda p: p.name)
+    return latest / 'result.json', check_receipt(plan, latest)
+
+
+def save_v2_receipt(path, record):
+    # Never expose partial JSON. A crash before replacement leaves the
+    # unconfirmed marker (or an empty, equally blocking attempt directory).
+    temporary = available(path.with_name('result.tmp'))
+    with temporary.open('x', encoding='utf-8', newline='\n') as stream:
+        json.dump(record, stream, ensure_ascii=False, indent=2)
+        stream.write('\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+
+
+def claim_v2_attempt(plan, path, mode, prior, previous):
+    # Serialize only the compare-and-record step. The OS releases this
+    # per-plan lock on close, including when the process dies.
+    with available(path.parent / 'v2-submit.lock').open('a+b') as lock:
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise ReleaseError('Another V2 submission is in progress.') from error
+        if latest_v2_attempt(plan, path) != prior:
+            raise ReleaseError('V2 progress changed since preview. Check the latest attempt.')
+        kind = 'v2-' + mode
+        directory = check_directory(path, kind)
+        if prior and directory.name <= prior[0].parent.name:
+            raise ReleaseError('Cannot order V2 attempts. Check the system clock before submitting.')
+        receipt = directory / 'result.json'
+        pending = dict(schemaVersion=2, planId=plan['planId'], kind=kind, status='unconfirmed', published=previous)
+        if prior and prior[1].get('status') == 'interrupted':
+            pending.update(revisions=prior[1]['revisions'], dependencies=prior[1]['dependencies'])
+        save_v2_receipt(receipt, pending)
+    return receipt
+
+
+def v2_revision(value, minimum=0):
+    return type(value) is int and minimum <= value <= 2**53 - 1
+
+
+def v2_action_key(action):
+    return '1:' + action.get('v2ActionId', action['actionId']).lower()
+
+
+def check_v2_scope(actions, revisions, dependencies):
+    """Each action owns a set of references. A shared program has just one account revision."""
+    roots = {v2_action_key(action) for action in actions}
+    if (not isinstance(revisions, dict) or len(revisions) > 100
+            or not isinstance(dependencies, dict) or set(dependencies) != roots):
+        raise ReleaseError('Missing V2 action or dependency revisions.')
+    expected = roots.copy()
+    for refs in dependencies.values():
+        if (not isinstance(refs, list) or len(refs) > 100
+                or any(not isinstance(key, str) or not re.fullmatch(r'2:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', key)
+                       or not uuid.UUID(key[2:]).int for key in refs)
+                or refs != sorted(set(refs))):
+            raise ReleaseError('Invalid V2 dependency identities.')
+        expected.update(refs)
+    if set(revisions) != expected or not all(v2_revision(n) for n in revisions.values()):
+        raise ReleaseError('Invalid or incomplete V2 account revisions.')
+
+
+def preview_scope(actions, result, frozen):
+    items = result.get('items')
+    if not isinstance(items, list) or len(items) > 100:
+        raise ReleaseError('V2 preview did not return the account items.')
+    revisions, dependencies, changed = {}, {}, set()
+    for item in items:
+        if (not isinstance(item, dict) or not isinstance(item.get('key'), str) or item['key'] in revisions
+                or not v2_revision(item.get('revision')) or not isinstance(item.get('changes'), list)):
+            raise ReleaseError('Invalid V2 preview item.')
+        revisions[item['key']] = item['revision']
+        if item['changes']:
+            changed.add(item['key'])
+    for action, row in zip(actions, result['actions']):
+        key = v2_action_key(action)
+        refs = row.get('dependencies')
+        if (not isinstance(refs, list) or len(refs) > 100
+                or ('expectedRevision' in action and action['expectedRevision'] != revisions.get(key))):
+            raise ReleaseError('V2 action revision or references changed.')
+        dependencies[key] = []
+        for ref in refs:
+            if (not isinstance(ref, dict) or not isinstance(ref.get('id'), str)
+                    or not v2_revision(ref.get('revision')) or revisions.get('2:' + ref['id']) != ref['revision']):
+                raise ReleaseError('V2 dependency does not match its account item.')
+            dependencies[key].append('2:' + ref['id'])
+        dependencies[key].sort()
+    check_v2_scope(actions, revisions, dependencies)
+    if frozen and (changed or any(frozen['revisions'].get(k) != n for k, n in revisions.items())
+                   or any(frozen['dependencies'].get(k) != refs for k, refs in dependencies.items())):
+        raise ReleaseError('V2 action or referenced subprogram changed since the last confirmed account revision.')
+    return revisions, dependencies, changed
+
+
+def saved_scope(progress, preview, frozen):
+    before, dependencies, changed = preview
+    saved = progress.get('revisions')
+    if (not isinstance(saved, dict) or set(saved) != set(before)
+            or progress.get('account') != ('saved' if changed else 'unchanged')
+            or any(not v2_revision(saved[k]) or (saved[k] <= n if k in changed else saved[k] != n)
+                   for k, n in before.items())):
+        raise ReleaseError('V2 saved revisions do not match the preview. Check remote revisions.')
+    # A resume checks both partitions but submits only the unchanged suffix.
+    # Never substitute that smaller map for the originally saved batch.
+    if frozen:
+        return dict(revisions=frozen['revisions'], dependencies=frozen['dependencies'])
+    return dict(revisions=saved, dependencies=dependencies)
+
+
 def recovery_targets(actions, record):
     """Only replay a verified suffix of this plan, without accepting edits from the receipt."""
-    done = record['published']
-    remaining = record['recovery']['actions']
-    if not remaining or len(done) + len(remaining) != len(actions):
+    done = record.get('published')
+    recovery = record.get('recovery')
+    remaining = recovery.get('actions') if isinstance(recovery, dict) else None
+    if (not isinstance(done, list) or not isinstance(remaining, list)
+            or not remaining or len(done) + len(remaining) != len(actions)):
         raise ReleaseError('Incomplete V2 recovery receipt.')
-    for original, receipt in zip(actions, done):
-        if (original['sharedActionId'].lower() != receipt['id'] or type(receipt['revision']) is not int
-                or receipt['revision'] <= 0):
-            raise ReleaseError('Published V2 receipt does not match the frozen actions.')
     keys = ('expectedRevision', 'expectedShareRevision', 'expectedMetadataVersion')
     for original, target in zip(actions[len(done):], remaining):
-        if (set(target) != {'actionId', 'sharedActionId', 'expectedArtifactHash', *keys}
-                or any(target[k] != original[k].lower() for k in ('actionId', 'sharedActionId'))
-                or any(type(target[k]) is not int or target[k] < 0 for k in keys)
+        if (not isinstance(target, dict) or set(target) != {'actionId', 'sharedActionId', 'expectedArtifactHash', *keys}
+                or target['actionId'] != original.get('v2ActionId', original['actionId']).lower()
+                or target['sharedActionId'] != original.get('v2SharedActionId', original['sharedActionId']).lower()
+                or any(not v2_revision(target[k]) for k in keys) or not target['expectedShareRevision']
+                or target['expectedRevision'] != record['revisions'][v2_action_key(original)]
+                or not isinstance(target['expectedArtifactHash'], str)
                 or not re.fullmatch(r'[a-f0-9]{64}', target['expectedArtifactHash'])):
             raise ReleaseError('Unexpected V2 recovery identity, version or content.')
+    if 'pendingShare' in record and record['pendingShare'] != remaining[0]['sharedActionId']:
+        raise ReleaseError('Pending share is not the first remaining action.')
     return remaining
+
+
+def verified_publications(actions, published, before):
+    if not isinstance(published, list) or len(published) != len(actions):
+        raise ReleaseError('Unexpected V2 publication count. Check remote revisions.')
+    receipts = []
+    for action, row, preview in zip(actions, published, before):
+        if (not isinstance(row, dict) or row.get('id') != action['sharedActionId'].lower()
+                or not v2_revision(row.get('revision'), 1) or row['revision'] <= preview['shareRevision']):
+            raise ReleaseError('V2 share identity or revision did not advance. Check remote revisions.')
+        receipts.append(dict(id=row['id'], revision=row['revision']))
+    return receipts
+
+
+def validate_v2_response(payload, result):
+    mode = payload['mode']
+    actions = payload['actions']
+    rows = result.get('actions') if isinstance(result, dict) else None
+    if (not isinstance(rows, list) or len(rows) != len(actions) or result.get('mode') != mode
+            or not isinstance(result.get('plan'), str) or not re.fullmatch(r'[a-f0-9]{64}', result['plan'])
+            or ('expectedPlan' in payload and result['plan'] != payload['expectedPlan'])
+            or result.get('account') not in (('untouched',) if mode == 'preview' else ('saved', 'unchanged'))
+            or (mode != 'publish' and result.get('published') != [])):
+        raise ReleaseError('V2 response does not match the preview plan. Check remote revisions.')
+    for action, row in zip(actions, rows):
+        if (not isinstance(row, dict) or any(row.get(k) != action[k].lower() for k in ('actionId', 'sharedActionId'))
+                or not v2_revision(row.get('shareRevision'), 1)
+                or not v2_revision(row.get('metadataVersion'))
+                or ('expectedShareRevision' in action and row['shareRevision'] != action['expectedShareRevision'])
+                or ('expectedMetadataVersion' in action and row['metadataVersion'] != action['expectedMetadataVersion'])
+                or ('expectedArtifactHash' in action and row.get('artifactHash') != action['expectedArtifactHash'])):
+            raise ReleaseError('V2 response does not match the frozen action identities or revisions.')
 
 
 def update_actions_v2(plan_path, mode='preview', expected_plan=None, *, root=ROOT, resume_from=None):
     plan, path = load_plan(plan_path, root)
-    if mode not in ('preview', 'apply', 'publish') or not plan['actions'] or plan['scope'] == 'dependencies':
-        raise ReleaseError('V2 action updates require an actions or full plan and an explicit valid mode.')
+    if mode not in ('preview', 'apply', 'publish') or not plan['actions'] or plan['scope'] != 'actions':
+        raise ReleaseError('V2 action updates require an explicit actions plan and a valid mode.')
+    if expected_plan is not None and (not isinstance(expected_plan, str) or not re.fullmatch(r'[a-f0-9]{64}', expected_plan)):
+        raise ReleaseError('ExpectedPlan must be the SHA-256 digest from a successful V2 preview.')
     if (mode != 'preview' and git(Path(root), 'rev-parse', '--verify', 'refs/tags/' + plan['tag'] + '^{commit}',
                                   optional=True) != plan['sourceCommit']):
         raise ReleaseError('The release tag does not match the frozen source commit.')
@@ -448,53 +653,98 @@ def update_actions_v2(plan_path, mode='preview', expected_plan=None, *, root=ROO
         actions.append(dict(actionId=action.get('v2ActionId', action['actionId']),
                             sharedActionId=action.get('v2SharedActionId', action['sharedActionId']),
                             clipHost=dict(command=action['command'], version=plan['hostVersion'],
-                                          minimumLauncherVersion=action['minimumLauncherVersion'], updateGlobals=True)))
+                                          minimumLauncherVersion=action['minimumLauncherVersion'],
+                                          updateGlobals=True, upgradeOnly=True)))
     all_actions = actions
     previous = []
-    if resume_from:
+    frozen = None
+    change_log = notes.decode('utf-8-sig').strip()
+    latest = latest_v2_attempt(plan, path) if mode != 'preview' or resume_from is not None else None
+    if resume_from is not None:
         file = available(Path(resume_from))
-        if mode == 'apply' or file.parent.parent != path.parent / 'checks/v2-publish' or file.name != 'result.json':
-            raise ReleaseError('Resume requires a V2 publish receipt from this plan and preview or publish mode.')
-        record = read_json(file)
-        if record.get('planId') != plan['planId'] or record.get('status') != 'interrupted':
-            raise ReleaseError('Resume requires an interrupted receipt from this plan.')
-        actions = recovery_targets(all_actions, record)
-        previous = record['published']
-    payload = dict(mode=mode, changeLog=notes.decode('utf-8-sig').strip(), actions=actions)
-    if expected_plan:
+        if (mode == 'apply' or not latest or latest[0] != file or latest[1].get('status') != 'interrupted'
+                or file.parent.parent != path.parent / 'checks/v2-publish'):
+            raise ReleaseError('Resume requires the latest interrupted V2 publish receipt from this plan.')
+        frozen = latest[1]
+        if frozen['schemaVersion'] != 2:
+            raise ReleaseError('Legacy V2 receipt lacks the original account revisions. Review the remote state and '
+                               'create a new plan for only the unfinished actions.')
+        if mode == 'publish' and 'pendingShare' in frozen and expected_plan is None:
+            raise ReleaseError('The previous share submission is unconfirmed. Check the remote share, preview with '
+                               '-ResumeFrom and provide the reviewed -ExpectedPlan before publishing.')
+        actions = recovery_targets(all_actions, frozen)
+        previous = frozen['published']
+        if previous:
+            # A suffix preview alone would miss a deleted or replaced earlier share.
+            check = dict(mode='preview', changeLog=change_log, actions=[
+                dict(actionId=a['actionId'], sharedActionId=a['sharedActionId'], expectedShareRevision=r['revision'],
+                     expectedRevision=frozen['revisions'][v2_action_key(a)])
+                for a, r in zip(all_actions, previous)])
+            prefix = post_v2_update(check)
+            validate_v2_response(check, prefix)
+            preview_scope(check['actions'], prefix, frozen)
+    elif latest and (latest[1].get('kind') != 'v2-apply' or latest[1].get('status') not in ('saved', 'unchanged')):
+        raise ReleaseError('V2 submission already attempted. Check the latest receipt and remote revisions before retrying.')
+    elif latest and mode == 'publish':
+        # After a confirmed apply, publishing must not silently write the account a second time.
+        frozen = latest[1]
+        if frozen['schemaVersion'] != 2:
+            raise ReleaseError('Legacy V2 apply receipt lacks dependency evidence. Check remote revisions and '
+                               'create a new reviewed plan before publishing.')
+
+    payload = dict(mode='preview', changeLog=change_log, actions=actions)
+    if expected_plan is not None:
         payload['expectedPlan'] = expected_plan
-    directory = check_directory(path, 'v2-' + mode) if mode != 'preview' else None
+    preview = post_v2_update(payload)
+    validate_v2_response(payload, preview)
+    scope = preview_scope(actions, preview, frozen)
+    if mode == 'preview':
+        if previous:
+            preview['previouslyPublished'] = previous
+        return dict(status='ok', planId=plan['planId'], **preview)
+
+    payload = dict(payload, mode=mode, expectedPlan=preview['plan'])
+    if git(Path(root), 'rev-parse', '--verify', 'refs/tags/' + plan['tag'] + '^{commit}', optional=True) != plan['sourceCommit']:
+        raise ReleaseError('Release tag changed during preview. Do not submit the stale plan.')
+    receipt = claim_v2_attempt(plan, path, mode, latest, previous)
     try:
         result = post_v2_update(payload)
     except V2UpdateError as error:
         progress = error.progress
-        if mode != 'publish' or not progress.get('recovery'):
-            raise ReleaseError(f"{error} Account result: {progress.get('account', 'untouched')}.") from error
-        completed = previous + [dict(id=a['id'], revision=a['revision']) for a in progress['published']]
-        interrupted = dict(schemaVersion=1, planId=plan['planId'], kind='v2-publish', status='interrupted',
-                           published=completed, recovery=dict(actions=progress['recovery']['actions']))
-        recovery_targets(all_actions, interrupted)
-        receipt = directory / 'result.json'
-        write_json(receipt, interrupted)
+        if (mode != 'publish' or not isinstance(progress, dict)
+                or not isinstance(progress.get('recovery'), dict) or progress['recovery'].get('mode') != 'preview'
+                or not isinstance(progress.get('revisions'), dict)
+                or progress.get('account') not in ('saved', 'unchanged')
+                or not isinstance(progress.get('published'), list)):
+            raise ReleaseError(f'{error} V2 result unconfirmed. Check account and share revisions.') from error
+        done = len(progress['published'])
+        completed = previous + verified_publications(actions[:done], progress['published'], preview['actions'])
+        interrupted = dict(schemaVersion=2, planId=plan['planId'], kind='v2-publish', status='interrupted',
+                           published=completed, recovery=dict(actions=progress['recovery'].get('actions')),
+                           **saved_scope(progress, scope, frozen))
+        if 'pendingShare' in progress:
+            interrupted['pendingShare'] = progress['pendingShare']
+        remaining = recovery_targets(all_actions, interrupted)
+        for target, before in zip(remaining, preview['actions'][done:]):
+            if (target['expectedShareRevision'] != before['shareRevision']
+                    or target['expectedMetadataVersion'] != before['metadataVersion']
+                    or (frozen and target['expectedArtifactHash'] != before.get('artifactHash'))):
+                raise ReleaseError('V2 recovery does not match the preview and saved revisions.') from error
+        save_v2_receipt(receipt, interrupted)
         raise ReleaseError(f'{error} Check remote revisions. Resume with -ResumeFrom "{receipt}".') from error
-    expected = [a['sharedActionId'].lower() for a in actions] if mode == 'publish' else []
-    if (result.get('mode') != mode or not result.get('plan')
-            or result.get('account') not in (('untouched',) if mode == 'preview' else ('saved', 'unchanged'))
-            or [(a['actionId'], a['sharedActionId']) for a in result['actions']]
-            != [(a['actionId'].lower(), a['sharedActionId'].lower()) for a in actions]
-            or [a['id'] for a in result['published']] != expected
-            or any(not isinstance(a.get('revision'), int) or a['revision'] < 1 for a in result['published'])):
-        raise ReleaseError('V2 response does not match the frozen action identities. Check remote revisions.')
-    if directory:
-        receipt = directory / 'result.json'
-        try:
-            write_json(receipt, dict(schemaVersion=1, planId=plan['planId'], kind='v2-' + mode,
+    validate_v2_response(payload, result)
+    if preview_scope(actions, result, frozen) != scope:
+        raise ReleaseError('V2 result references different account items. Check remote revisions.')
+    saved = saved_scope(result, scope, frozen)
+    confirmed = verified_publications(actions, result['published'], preview['actions']) if mode == 'publish' else []
+    try:
+        save_v2_receipt(receipt, dict(schemaVersion=2, planId=plan['planId'], kind='v2-' + mode,
                                      status='published' if mode == 'publish' else result['account'],
-                                     revisions=result.get('revisions', {}),
-                                     published=previous + [dict(id=a['id'], revision=a['revision']) for a in result['published']]))
-        except OSError as error:
-            raise ReleaseError('V2 update succeeded but the receipt could not be saved. Check remote revisions.') from error
-        result['receipt'] = str(receipt)
+                                     published=previous + confirmed, **saved))
+    except OSError as error:
+        raise ReleaseError('V2 update succeeded but the receipt could not be saved. Check remote revisions.') from error
+    result['receipt'] = str(receipt)
+    result['revisions'] = saved['revisions']
     if previous:
         result['previouslyPublished'] = previous
     return dict(status='ok', planId=plan['planId'], **result)

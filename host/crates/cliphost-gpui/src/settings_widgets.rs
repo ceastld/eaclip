@@ -10,6 +10,12 @@ use crate::{
 };
 
 const CARD_INSET: f32 = 4.0;
+const COLUMN_WIDTH: f32 = 760.0;
+
+pub(crate) fn row_width(viewport: f32, tokens: &SettingsTokens) -> f32 {
+    let width = super::SettingsGeometry::new(viewport, tokens).content_width;
+    (width.min(COLUMN_WIDTH) - 2.0 * (tokens.row_padding_x + 1.0)).max(0.0)
+}
 
 /// SettingsThemeModePicker.tsx, with the compact SettingsControls.css metrics.
 pub(super) fn theme_thumbnail(variant: &str, theme: &ThemeTokens) -> Div {
@@ -51,7 +57,7 @@ pub(super) fn theme_thumbnail(variant: &str, theme: &ThemeTokens) -> Div {
 /// One bounded content column serves every category and search.
 pub(super) fn page_column() -> Div {
     rsx! {
-        <div w_full max_w={px(760.0)} min_w_0 flex_none flex flex_col gap={px(20.0)} />
+        <div w_full max_w={px(COLUMN_WIDTH)} min_w_0 flex_none flex flex_col gap={px(20.0)} />
     }
 }
 
@@ -79,7 +85,7 @@ pub(super) fn segmented(palette: SettingsPalette) -> Div {
 }
 
 /// A group heading followed by a card or another settings surface.
-pub(super) fn section(
+pub(crate) fn section(
     title: impl Into<SharedString>,
     tokens: &SettingsTokens,
     theme: &ThemeTokens,
@@ -99,7 +105,7 @@ pub(super) fn section(
 }
 
 /// Keep separators outside hoverable rows, including translucent backgrounds.
-pub(super) fn card(
+pub(crate) fn card(
     rows: impl IntoIterator<Item = AnyElement>,
     tokens: &SettingsTokens,
     palette: SettingsPalette,
@@ -125,7 +131,7 @@ pub(super) fn card(
 }
 
 /// The compact popover keeps its original row height and vertical padding.
-pub(super) fn row(stacked: bool, compact: bool, tokens: &SettingsTokens) -> Div {
+pub(crate) fn row(stacked: bool, compact: bool, tokens: &SettingsTokens) -> Div {
     let padding_y = if compact { tokens.row_padding_y } else { 8.0 };
     let min_height = if compact {
         tokens.control_height + 2.0 * tokens.row_padding_y
@@ -162,7 +168,7 @@ pub(super) fn label(compact: bool, theme: &ThemeTokens) -> Div {
         .text_color(color(&theme.text))
 }
 
-pub(super) fn description(palette: SettingsPalette) -> Div {
+pub(crate) fn description(palette: SettingsPalette) -> Div {
     rsx! {
         <div min_w_0 flex_none text_size={px(12.0)} line_height={px(18.0)}
             text_color={palette.description} />

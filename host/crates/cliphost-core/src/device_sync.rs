@@ -106,16 +106,68 @@ pub(crate) struct Delivery {
     pub generation: u64,
 }
 pub(crate) struct DeviceState {
+    /// Active, opted-in account peers never enter the durable manual list.
+    pub account_peers: HashSet<String>,
     pub durable: DeviceDurable,
     pub generation: u64,
     pub revision: u64,
     pub native_sequence: Option<u32>,
     pub current_key: Option<String>,
+    /// Only a committed local copy authorizes delivery. A matching content key
+    /// alone can belong to a remote copy or an image still being prepared.
+    outgoing_sequence: Option<u64>,
     pub pending: HashMap<String, DevicePending>,
     pub outgoing: HashMap<String, Delivery>,
     pub in_flight: HashSet<String>,
     pub errors: HashMap<String, String>,
     pub error: Option<String>,
+}
+impl DeviceState {
+    pub fn replace_current_copy(&mut self, key: Option<String>) {
+        self.outgoing_sequence = None;
+        self.outgoing.clear();
+        self.current_key = key;
+    }
+
+    pub fn delivery_current(&self, job: &Delivery) -> bool {
+        self.is_current_copy(job) && job.started.elapsed() < TTL
+    }
+
+    // A foreground-only phone can return after the push retry window. Keep
+    // exactly the current, unacknowledged copy, with all revocation checks.
+    pub fn is_current_copy(&self, job: &Delivery) -> bool {
+        self.durable.enabled
+            && self.durable.allows(job.event.kind)
+            && self.generation == job.generation
+            && self.outgoing_sequence == Some(job.event.origin_seq)
+            && self.current_key.as_deref() == Some(job.content_key.as_str())
+    }
+
+    pub fn finish_delivery(
+        &mut self,
+        id: String,
+        mut job: Delivery,
+        result: Result<(), String>,
+        terminal_failure: bool,
+    ) {
+        self.in_flight.remove(&id);
+        if !self.delivery_current(&job) {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                self.errors.remove(&id);
+            }
+            Err(error) => {
+                self.errors.insert(id.clone(), error);
+                if !terminal_failure {
+                    job.retried = true;
+                    job.due = Instant::now() + Duration::from_secs(3);
+                    self.outgoing.entry(id).or_insert(job);
+                }
+            }
+        }
+    }
 }
 pub(crate) struct DeviceSyncRuntime {
     pub changes: tokio::sync::broadcast::Sender<()>,
@@ -150,11 +202,13 @@ impl DeviceSyncRuntime {
             path,
             receive_operation: Mutex::new(()),
             state: Mutex::new(DeviceState {
+                account_peers: HashSet::new(),
                 durable,
                 generation: 1,
                 revision: 0,
                 native_sequence: None,
                 current_key: None,
+                outgoing_sequence: None,
                 pending: HashMap::new(),
                 outgoing: HashMap::new(),
                 in_flight: HashSet::new(),
@@ -170,7 +224,7 @@ impl DeviceSyncRuntime {
         let state = self.state.lock();
         state.durable.enabled
             && (state.durable.text_enabled || state.durable.image_enabled)
-            && !state.durable.peers.is_empty()
+            && (!state.durable.peers.is_empty() || !state.account_peers.is_empty())
     }
     pub fn register_paired_peers<'a>(&self, ids: impl Iterator<Item = &'a str>) {
         let mut state = self.state.lock();
@@ -211,8 +265,7 @@ impl DeviceSyncRuntime {
             Err(error) => {
                 let mut state = self.state.lock();
                 if state.generation == generation && state.revision == revision {
-                    state.current_key = None;
-                    state.outgoing.clear();
+                    state.replace_current_copy(None);
                 }
                 return Err(error);
             }
@@ -222,16 +275,16 @@ impl DeviceSyncRuntime {
             return Ok(());
         }
         if snapshot.sync_origin.is_some() {
-            state.current_key = key;
-            state.outgoing.clear();
+            state.replace_current_copy(key);
             return Ok(());
         }
         if key.is_some() && key == state.current_key {
             return Ok(());
         }
-        state.current_key = key;
+        // Revoke old jobs before unlocking for media I/O. A duplicate above
+        // deliberately keeps the same delivery and any pending retry.
+        state.replace_current_copy(key);
         if state.current_key.is_none() {
-            state.outgoing.clear();
             return Ok(());
         }
         let kind = if snapshot.png.is_some() {
@@ -240,12 +293,10 @@ impl DeviceSyncRuntime {
             SyncKind::Text
         };
         if !state.durable.allows(kind) {
-            state.outgoing.clear();
             return Ok(());
         }
-        let peers: Vec<_> = state.durable.peers.keys().cloned().collect();
+        let peers: Vec<_> = state.durable.peers.keys().chain(&state.account_peers).cloned().collect();
         if peers.is_empty() {
-            state.outgoing.clear();
             return Ok(());
         }
         drop(state);
@@ -288,9 +339,10 @@ impl DeviceSyncRuntime {
         event.validate()?;
         if let Err(error) = self.save(&state) {
             state.durable.sequence = previous;
-            state.current_key = None;
+            state.replace_current_copy(None);
             return Err(error);
         }
+        state.outgoing_sequence = Some(event.origin_seq);
         let content_key = state.current_key.clone().unwrap();
         for id in peers {
             state.outgoing.insert(

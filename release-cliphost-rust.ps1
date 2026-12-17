@@ -18,7 +18,14 @@ param(
     [string]$ResumeFrom = ''
 )
 $ErrorActionPreference = 'Stop'
-if ($ResumeFrom -and $Mode -ne 'update-actions-v2') { throw 'ResumeFrom requires update-actions-v2.' }
+if ($PSBoundParameters.ContainsKey('ResumeFrom') -and
+    ($Mode -ne 'update-actions-v2' -or [string]::IsNullOrWhiteSpace($ResumeFrom))) {
+    throw 'ResumeFrom requires update-actions-v2 and a nonempty receipt path.'
+}
+if ($PSBoundParameters.ContainsKey('ExpectedPlan') -and
+    ($Mode -ne 'update-actions-v2' -or $ExpectedPlan -cnotmatch '^[a-f0-9]{64}\z')) {
+    throw 'ExpectedPlan requires update-actions-v2 and the digest from a successful preview.'
+}
 $taskArguments = @('-X', 'utf8', (Join-Path $PSScriptRoot 'host/scripts/rust_release.py'), $Mode)
 if ($Mode -eq 'plan') {
     $taskArguments += @('--scope', $Scope, '--source-ref', $SourceRef)

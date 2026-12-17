@@ -324,8 +324,8 @@ impl HomeSettingsPage {
                 actions = actions.child(button("alinko-login", tr("登录", "Sign in"), Account::sign_in)
                     .bg(accent).border_color(accent).text_color(gpui::white())
                     .tooltip(settings_help(tr(
-                        "可在浏览器中登录或用邮箱注册。登录不会自动上传剪贴板内容。",
-                        "Sign in or register by email in your browser. Signing in does not upload your clipboard."
+                        "可在浏览器中登录或用邮箱注册。登录后自动查找同账号设备，云端收藏和剪贴板同步可分别开启。",
+                        "Sign in or register by email in your browser to discover your devices. Favorites and clipboard sync are optional and independent."
                     ).into(), t.clone())));
             }
             AccountState::WaitingForBrowser => {
@@ -667,11 +667,6 @@ impl Render for HomeSettingsPage {
             row(tr("关闭主界面时", "On close"), close_choice.into_any_element()),
         ], &s, palette);
 
-        let quicker = if self.status["verbRpcListenerReady"] == true {
-            tr("可以使用", "Ready")
-        } else {
-            tr("暂时无法打开", "Unavailable")
-        };
         let runtime = widgets::card([
             row(tr("首次使用引导", "Getting started"),
                 self.button("home-onboarding", tr("打开引导", "Open setup"), false, &t, palette)
@@ -683,8 +678,8 @@ impl Render for HomeSettingsPage {
                             }
                         }
                     })).into_any_element()),
-            row(tr("从 Quicker 打开剪贴板", "Open clipboard from Quicker"),
-                widgets::description(palette).child(quicker).into_any_element()),
+            row(tr("本地命令接口", "Local command interface"),
+                widgets::description(palette).child(crate::management::local_command_status(&self.status)).into_any_element()),
             row(tr("遇到问题时查看日志", "View logs to investigate a problem"), rsx! { <div flex flex_wrap justify_end gap={px(6.0)} /> }
                 .child(self.button("home-log", tr("查看日志", "View log"), false, &t, palette)
                     .on_click(cx.listener(|this, _, window, cx| this.host_command("openLog", window, cx))))

@@ -250,14 +250,54 @@ pub fn project_clip_for_io(
 
 /// Validate a local existing path without following links or hydrating files.
 pub fn validate_local_file(path: &Path) -> Result<(), String> {
-    drop(checked_open(&absolute_lexical(path)?, None)?);
+    drop(open_local_read_only(path)?);
     Ok(())
+}
+
+/// Retain the verified read handle instead of reopening a checked name.
+pub(crate) fn open_local_read_only(path: &Path) -> Result<File, String> {
+    checked_open(&absolute_lexical(path)?, None)
+}
+
+/// Pin every existing directory until a private file handed to another
+/// process has been closed. Reject mapped drives before reading metadata.
+#[cfg(windows)]
+pub(crate) fn hold_local_directory(path: &Path) -> Result<(PathBuf, Vec<File>), String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{core::PCWSTR, Win32::Storage::FileSystem::GetDriveTypeW};
+    let absolute = absolute_lexical(path)?;
+    reject_cloud_components(&absolute)?;
+    let mut held = Vec::new();
+    for dir in absolute.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        if held.is_empty() {
+            let volume: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+            // SAFETY: volume is a NUL-terminated absolute drive root.
+            if !matches!(unsafe { GetDriveTypeW(PCWSTR(volume.as_ptr())) }, 2 | 3 | 6) {
+                return Err("resource_nonlocal_volume".into());
+            }
+        }
+        safe_metadata(&fs::symlink_metadata(dir).map_err(io_error)?)?;
+        let guard = OpenOptions::new().access_mode(0x80).share_mode(3)
+            .custom_flags(0x0200_0000 | 0x0020_0000 | 0x0010_0000).open(dir).map_err(io_error)?;
+        let meta = guard.metadata().map_err(io_error)?;
+        safe_metadata(&meta)?;
+        if !meta.is_dir() { return Err("resource_ancestor_not_directory".into()); }
+        held.push(guard);
+    }
+    validate_opened_path(held.last().ok_or("resource_root_missing")?, &absolute)?;
+    Ok((absolute, held))
 }
 
 /// Read one explicitly selected local file through the same link, placeholder
 /// and opened-handle checks as resource IO, without hydrating cloud files.
 pub(crate) fn read_local_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let mut file = checked_open(&absolute_lexical(path)?, None)?;
+    read_pinned_local_file_bounded(path, max_bytes).map(|(_, bytes)| bytes)
+}
+
+/// Keep the checked handle alive through a second database identity check.
+pub(crate) fn read_pinned_local_file_bounded(path: &Path, max_bytes: u64) -> Result<(File, Vec<u8>), String> {
+    let mut file = open_local_read_only(path)?;
     if file.metadata().map_err(io_error)?.len() > max_bytes {
         return Err("resource_size_limit".into());
     }
@@ -265,24 +305,32 @@ pub(crate) fn read_local_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec
     Read::by_ref(&mut file).take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes).map_err(io_error)?;
     if bytes.len() as u64 > max_bytes { return Err("resource_size_limit".into()); }
-    Ok(bytes)
+    Ok((file, bytes))
 }
 
 /// The preferred filename is retained when vacant; collisions use a fresh name.
 pub fn publish_bytes(directory: &Path, preferred_name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
-    publish_bytes_with_policy(directory, preferred_name, bytes, PublicationPolicy::IsolatedLocal)
+    publish_bytes_with_policy(directory, preferred_name, bytes, PublicationPolicy::IsolatedLocal, Collision::Rename)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Collision { Rename, Reject }
+
+/// A request-derived name remains reserved even when its database row is gone.
+pub(crate) fn publish_bytes_once(directory: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    publish_bytes_with_policy(directory, name, bytes, PublicationPolicy::IsolatedLocal, Collision::Reject)
 }
 
 /// Atomic publication for an existing application location. This preserves the
 /// ordinary capture path contract (including configured UNC/link locations);
 /// it is not an isolation check and must never replace the checked core API.
 pub fn publish_bytes_compatible(directory: &Path, preferred_name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
-    publish_bytes_with_policy(directory, preferred_name, bytes, PublicationPolicy::ExistingLocation)
+    publish_bytes_with_policy(directory, preferred_name, bytes, PublicationPolicy::ExistingLocation, Collision::Rename)
 }
 
-fn publish_bytes_with_policy(directory: &Path, preferred_name: &str, bytes: &[u8], policy: PublicationPolicy) -> Result<PathBuf, String> {
+fn publish_bytes_with_policy(directory: &Path, preferred_name: &str, bytes: &[u8], policy: PublicationPolicy, collision: Collision) -> Result<PathBuf, String> {
     policy.check_size(bytes.len() as u64)?;
-    publish_with_policy(directory, preferred_name, policy, |file| {
+    publish_with_collision(directory, preferred_name, policy, collision, |file| {
         file.write_all(bytes).map_err(io_error)?;
         file.flush().map_err(io_error)?;
         file.seek(SeekFrom::Start(0)).map_err(io_error)?;
@@ -374,6 +422,13 @@ fn publish_with_policy(
     directory: &Path, preferred_name: &str, policy: PublicationPolicy,
     write: impl FnOnce(&mut File) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
+    publish_with_collision(directory, preferred_name, policy, Collision::Rename, write)
+}
+
+fn publish_with_collision(
+    directory: &Path, preferred_name: &str, policy: PublicationPolicy, on_collision: Collision,
+    write: impl FnOnce(&mut File) -> Result<(), String>,
+) -> Result<PathBuf, String> {
     validate_filename(preferred_name)?;
     let directory = publication_directory(directory, policy)?;
     ensure_publication_directory(&directory, policy)?;
@@ -423,6 +478,7 @@ fn publish_with_policy(
                 let collision = error.error.kind() == std::io::ErrorKind::AlreadyExists;
                 stage = error.file;
                 if !collision { return Err(io_error(error.error)); }
+                if on_collision == Collision::Reject { return Err("resource_name_reserved".into()); }
             }
         }
     }

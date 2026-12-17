@@ -11,7 +11,6 @@ const INDEX_DOCUMENT_LIMIT: usize = 10_000;
 const INDEX_TEXT_BUDGET: usize = 8 * 1024 * 1024;
 const INDEX_SINGLE_TEXT_LIMIT: usize = 64 * 1024;
 const PAGE_CACHE_LIMIT: usize = 2;
-const ACTION_CACHE_LIFETIME: Duration = Duration::from_millis(750);
 
 struct ClipDocument {
     search: PreparedClip,
@@ -33,95 +32,8 @@ struct LocalPage {
     sources: Vec<CeaBoxSourceStatus>,
 }
 
-struct ActionPage {
-    query: String,
-    session: usize,
-    at: Instant,
-    items: Vec<ActionSearchItem>,
-    total: usize,
-}
-
-type ActionResult = Result<Option<(Vec<ActionSearchItem>, usize)>, String>;
-
-struct ActionStream {
-    receiver: Option<mpsc::Receiver<ActionResult>>,
-    collector: ceabox::Collector,
-    status: Option<CeaBoxSourceStatus>,
-}
-
-impl ActionStream {
-    fn poll(&mut self, query: &str) -> bool {
-        let Some(receiver) = self.receiver.as_ref() else {
-            return false;
-        };
-        let result = match receiver.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return false,
-            Err(mpsc::TryRecvError::Disconnected) => Err("Quicker action worker stopped.".into()),
-        };
-        self.receiver = None;
-        match result {
-            Ok(Some((items, total))) => {
-                let materialized = items.len();
-                for action in items {
-                    let source = CeaBoxSource::Action;
-                    let score =
-                        action.score.unwrap_or_else(|| {
-                            ceabox::field_score(&action.title, query, true)
-                                .max(ceabox::field_score(&action.description, query, false))
-                        });
-                    let time = action
-                        .last_edit_time_utc
-                        .as_deref()
-                        .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
-                        .map_or(0, |time| time.timestamp_millis());
-                    self.collector.add_with_score(
-                        ceabox::CeaBoxItem {
-                            id: action.id.clone(),
-                            source,
-                            kind: "ActionClipItem".into(),
-                            title: action.title,
-                            context: action.context,
-                            time: action.last_edit_time_utc.unwrap_or_default(),
-                            is_folder: false,
-                            target: CeaBoxExecutionTarget {
-                                source,
-                                id: action.id,
-                            },
-                        },
-                        score,
-                        time,
-                    );
-                }
-                self.collector
-                    .add_unmaterialized(total.saturating_sub(materialized));
-                self.status = Some(source_status(CeaBoxSource::Action, None));
-            }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::debug!(%error, "CeaBox action source unavailable");
-                let message = if error.contains("method_not_found") {
-                    "Quicker 插件需要更新后搜索动作"
-                } else if error == "Quicker is not connected." {
-                    "Quicker 未连接"
-                } else {
-                    "Quicker 动作搜索暂不可用"
-                };
-                self.status = Some(source_status(CeaBoxSource::Action, Some(message)));
-            }
-        }
-        true
-    }
-
-    fn sources(&self, locals: &[CeaBoxSourceStatus]) -> Vec<CeaBoxSourceStatus> {
-        let mut sources = locals.to_vec();
-        sources.extend(self.status.clone());
-        sources
-    }
-}
-
-/// Owned by one HostState. Locks cover cache metadata only, never database,
-/// text matching, callback waits or UI publication.
+/// Owned by one HostState. Cache locks never cover database reads, text
+/// matching or UI publication.
 #[derive(Default)]
 pub(super) struct SearchCache {
     stamp: Option<(u64, i64)>,
@@ -132,7 +44,6 @@ pub(super) struct SearchCache {
     text_bytes: usize,
     favorite_text_bytes: usize,
     pages: VecDeque<LocalPage>,
-    actions: VecDeque<ActionPage>,
 }
 
 impl SearchCache {
@@ -204,21 +115,12 @@ impl SearchCache {
     }
 }
 
-/// Waiting for the store is also cancellable: stale keystrokes must not queue
+/// Waiting for the store is cancellable: stale keystrokes must not queue
 /// behind a store writer and then perform a full scan after becoming obsolete.
 fn read_store<T>(
     store: &Arc<Mutex<AppStore>>,
     cancelled: &dyn Fn() -> bool,
     read: impl FnOnce(&AppStore) -> Result<T, StoreError>,
-) -> Result<Option<T>, String> {
-    read_store_progress(store, cancelled, read, || {})
-}
-
-fn read_store_progress<T>(
-    store: &Arc<Mutex<AppStore>>,
-    cancelled: &dyn Fn() -> bool,
-    read: impl FnOnce(&AppStore) -> Result<T, StoreError>,
-    mut progress: impl FnMut(),
 ) -> Result<Option<T>, String> {
     loop {
         if cancelled() {
@@ -230,7 +132,6 @@ fn read_store_progress<T>(
             }
             return read(&store).map(Some).map_err(|error| error.to_string());
         }
-        progress();
     }
 }
 
@@ -247,10 +148,9 @@ impl HostState {
             .ok_or_else(|| RETIRED.into())
     }
 
-    /// Each update replaces the requested bounded page. Local results appear
-    /// without waiting for the optional Quicker source; no callback runs under
-    /// a host/store/cache lock. Cancellation returns `Ok(None)` and emits no
-    /// final snapshot. The caller still owns query-generation publication guards.
+    /// Each update replaces the bounded page of local results. No callback
+    /// runs under a host/store/cache lock. Cancellation returns `Ok(None)`
+    /// without a final snapshot. The caller owns query-generation guards.
     pub fn ceabox_search_stream(
         &self,
         query: &str,
@@ -263,7 +163,7 @@ impl HostState {
         let started = Instant::now();
         let query = normalize_query(query);
         let prepared = PreparedQuery::new(&query);
-        let mut collector = ceabox::Collector::cached(&query, skip, take)?;
+        let mut collector = ceabox::Collector::cached(skip, take)?;
         if is_cancelled() {
             return Ok(None);
         }
@@ -280,93 +180,47 @@ impl HostState {
                 inner.ceabox.search_cache.clone(),
             )
         };
-        thread::scope(|scope| {
-            let mut actions = ActionStream {
-                receiver: None,
-                collector: ceabox::Collector::cached(&query, 0, ceabox::MAX_PAGE_SIZE)?,
-                status: None,
-            };
-            if source.includes(CeaBoxSource::Action) {
-                if query.is_empty() && source == CeaBoxSource::All {
-                    actions.status = Some(source_status(
-                        CeaBoxSource::Action,
-                        self.quicker_rpc
-                            .select()
-                            .is_none()
-                            .then_some("Quicker 未连接"),
-                    ));
-                } else {
-                    let (sender, receiver) = mpsc::sync_channel(1);
-                    actions.receiver = Some(receiver);
-                    let query_ref = query.as_str();
-                    let cancel_ref = &is_cancelled;
-                    let cache_ref = &cache;
-                    let needed = collector.prefix_len();
-                    scope.spawn(move || {
-                        let result =
-                            self.ceabox_action_prefix(query_ref, needed, cache_ref, cancel_ref);
-                        let _ = sender.send(result);
-                    });
-                }
-            }
+        let page = {
             let mut sources = Vec::new();
             let mut last_update = started
                 .checked_sub(Duration::from_secs(1))
                 .unwrap_or(started);
-            let mut publish = |collector: &ceabox::Collector,
-                               sources: &[CeaBoxSourceStatus],
-                               force: bool| {
-                let action_changed = actions.poll(&query);
-                if !is_cancelled()
-                    && (collector.has_matches() || actions.collector.has_matches())
-                    && (force
-                        || action_changed
-                        || last_update.elapsed() >= Duration::from_millis(16))
-                {
-                    emit(CeaBoxSearchUpdate {
-                        page: collector
-                            .snapshot_merged(Some(&actions.collector), actions.sources(sources)),
-                        complete: false,
-                        elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
-                    });
-                    last_update = Instant::now();
-                }
-            };
+            let mut publish =
+                |collector: &ceabox::Collector, sources: &[CeaBoxSourceStatus], force: bool| {
+                    if !is_cancelled()
+                        && collector.has_matches()
+                        && (force || last_update.elapsed() >= Duration::from_millis(16))
+                    {
+                        emit(CeaBoxSearchUpdate {
+                            page: collector.snapshot(sources.to_vec()),
+                            complete: false,
+                            elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                        });
+                        last_update = Instant::now();
+                    }
+                };
             // Validate the version bucket under the same short store authority
             // boundary as stamp acquisition, so an old query cannot reset a newer
             // index after pausing between these two operations.
-            let (stamp, cached_page) = if source == CeaBoxSource::Action {
-                ((0, 0), None)
-            } else {
-                let Some(result) = read_store_progress(
-                    &store,
-                    &is_cancelled,
-                    |store| {
-                        let stamp = store.change_stamp()?;
-                        let mut cache = cache.lock();
-                        cache.validate(stamp, &roots);
-                        let page = cache
-                            .pages
-                            .iter()
-                            .find(|page| {
-                                page.query == query
-                                    && page.source == source
-                                    && page.hidden == hidden
-                            })
-                            .map(|page| (page.collector.clone(), page.sources.clone()));
-                        Ok((stamp, page))
-                    },
-                    || publish(&collector, &sources, false),
-                )?
-                else {
-                    return Ok(None);
-                };
-                result
+            let Some((stamp, cached_page)) = read_store(&store, &is_cancelled, |store| {
+                let stamp = store.change_stamp()?;
+                let mut cache = cache.lock();
+                cache.validate(stamp, &roots);
+                let page = cache
+                    .pages
+                    .iter()
+                    .find(|page| {
+                        page.query == query && page.source == source && page.hidden == hidden
+                    })
+                    .map(|page| (page.collector.clone(), page.sources.clone()));
+                Ok((stamp, page))
+            })?
+            else {
+                return Ok(None);
             };
             if let Some((cached, cached_sources)) = cached_page {
                 collector = cached.for_page(skip, take);
                 sources = cached_sources;
-                publish(&collector, &sources, true);
             } else {
                 if source.includes(CeaBoxSource::Favorite) {
                     let result = (|| -> Result<bool, String> {
@@ -486,12 +340,8 @@ impl HostState {
                         let keys = match cached_keys {
                             Some(keys) => keys,
                             None => {
-                                let Some(mut keys) = read_store_progress(
-                                    &store,
-                                    &is_cancelled,
-                                    AppStore::list_clip_keys,
-                                    || publish(&collector, &sources, false),
-                                )?
+                                let Some(mut keys) =
+                                    read_store(&store, &is_cancelled, AppStore::list_clip_keys)?
                                 else {
                                     return Ok(false);
                                 };
@@ -545,12 +395,9 @@ impl HostState {
                                 (documents, missing)
                             };
                             if !missing.is_empty() {
-                                let Some(records) = read_store_progress(
-                                    &store,
-                                    &is_cancelled,
-                                    |store| store.list_clips_by_ids(&missing),
-                                    || publish(&collector, &sources, false),
-                                )?
+                                let Some(records) = read_store(&store, &is_cancelled, |store| {
+                                    store.list_clips_by_ids(&missing)
+                                })?
                                 else {
                                     return Ok(false);
                                 };
@@ -626,10 +473,7 @@ impl HostState {
                 }
                 // Recheck the authoritative store stamp before retaining a ranking
                 // that was built outside the store lock from several decode batches.
-                if source != CeaBoxSource::Action
-                    && read_store_progress(&store, &is_cancelled, AppStore::change_stamp, || {
-                        publish(&collector, &sources, false)
-                    })? == Some(stamp)
+                if read_store(&store, &is_cancelled, AppStore::change_stamp)? == Some(stamp)
                     && sources.iter().all(|source| source.available)
                 {
                     let mut cache = cache.lock();
@@ -648,124 +492,82 @@ impl HostState {
                     }
                 }
             }
-
-            if is_cancelled() {
-                return Ok(None);
-            }
-            drop(publish);
-            while actions.receiver.is_some() {
-                if is_cancelled() {
-                    return Ok(None);
-                }
-                if !actions.poll(&query) {
-                    thread::sleep(Duration::from_millis(5));
-                }
-            }
-            if is_cancelled() {
-                return Ok(None);
-            }
-            let page =
-                collector.snapshot_merged(Some(&actions.collector), actions.sources(&sources));
-            emit(CeaBoxSearchUpdate {
-                page: page.clone(),
-                complete: true,
-                elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
-            });
-            Ok(Some(page))
-        })
-    }
-
-    fn ceabox_action_prefix(
-        &self,
-        query: &str,
-        needed: usize,
-        cache: &Arc<Mutex<SearchCache>>,
-        is_cancelled: &dyn Fn() -> bool,
-    ) -> Result<Option<(Vec<ActionSearchItem>, usize)>, String> {
-        let session = self
-            .quicker_rpc
-            .select()
-            .ok_or("Quicker is not connected.")?;
-        let session_key = Arc::as_ptr(&session) as usize;
-        let mut items = Vec::new();
-        let mut total = 0;
-        {
-            let mut cache = cache.lock();
-            cache.actions.retain(|page| {
-                page.at.elapsed() < ACTION_CACHE_LIFETIME && page.session == session_key
-            });
-            if let Some(page) = cache.actions.iter().find(|page| page.query == query) {
-                total = page.total;
-                items = page.items.clone();
-                if items.len() >= needed || items.len() >= total {
-                    items.truncate(needed);
-                    return Ok(Some((items, total)));
-                }
-            }
-        }
-        let deadline = Instant::now() + crate::quicker_rpc::INTERACTIVE_TIMEOUT;
-        let mut seen: HashSet<_> = items.iter().map(|item| item.id.clone()).collect();
-        while items.len() < needed {
-            if is_cancelled() {
-                return Ok(None);
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err("Quicker action search timed out.".into());
-            }
-            let take = (needed - items.len()).min(500);
-            let value = session.call_cancellable(
-                "quicker.searchActions",
-                json!({ "Query": query, "Skip": items.len(), "Take": take }),
-                remaining,
-                is_cancelled,
-            )?;
-            if is_cancelled() {
-                return Ok(None);
-            }
-            let page = parse_action_search_page(
-                value,
-                items.len(),
-                take,
-                (!items.is_empty()).then_some(total),
-            )?;
-            total = page.total;
-            let count = page.items.len();
-            for item in page.items {
-                if item.id.trim().is_empty() || !seen.insert(item.id.clone()) {
-                    return Err("Invalid Quicker action search identifiers.".into());
-                }
-                items.push(item);
-            }
-            if !page.has_more || items.len() >= total {
-                break;
-            }
-            if count == 0 {
-                return Err("Quicker action search did not advance.".into());
-            }
-        }
+            collector.snapshot(sources)
+        };
         if is_cancelled() {
             return Ok(None);
         }
-        let mut cache = cache.lock();
-        cache
-            .actions
-            .retain(|page| !(page.query == query && page.session == session_key));
-        cache.actions.push_front(ActionPage {
-            query: query.into(),
-            session: session_key,
-            at: Instant::now(),
-            items: items.clone(),
-            total,
+        emit(CeaBoxSearchUpdate {
+            page: page.clone(),
+            complete: true,
+            elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
         });
-        cache.actions.truncate(PAGE_CACHE_LIMIT);
-        Ok(Some((items, total)))
+        Ok(Some(page))
     }
 }
 
 #[cfg(test)]
 mod cache_version_tests {
     use super::*;
+    use std::{sync::mpsc, thread};
+
+    #[test]
+    fn all_streams_favorites_then_history_and_reuses_the_local_page() {
+        crate::clipboard::force_headless(true);
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join(".tmp");
+        std::fs::create_dir_all(&parent).unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("ceabox-local-")
+            .tempdir_in(parent)
+            .unwrap();
+        let host = HostState::open_isolated_visual(
+            AppPaths::from_data_root(root.path().to_path_buf()),
+            29065,
+        )
+        .unwrap();
+        let clip = ClipRecord::new_text("本地检索样本", "sample.exe");
+        let favorite = FavorRecord::from_clip(&clip, None);
+        host.store().lock().insert_clips(&[clip]).unwrap();
+        host.store().lock().insert_favor(&favorite).unwrap();
+
+        for cached in [false, true] {
+            let mut updates = Vec::new();
+            let page = host
+                .ceabox_search_stream(
+                    "本地检索样本",
+                    CeaBoxSource::All,
+                    0,
+                    20,
+                    || false,
+                    |update| updates.push(update),
+                )
+                .unwrap()
+                .unwrap();
+            if cached {
+                assert_eq!(updates.len(), 1);
+            } else {
+                assert!(!updates[0].complete);
+                assert_eq!(updates[0].page.total, 1);
+                assert_eq!(updates[0].page.items[0].source, CeaBoxSource::Favorite);
+            }
+            assert_eq!(updates.iter().filter(|update| update.complete).count(), 1);
+            assert!(updates.last().unwrap().complete);
+            assert_eq!(updates.last().unwrap().page.items, page.items);
+            assert_eq!(page.total, 2);
+            assert_eq!(page.sources.len(), 2);
+            for source in [CeaBoxSource::Favorite, CeaBoxSource::Clipboard] {
+                assert!(page
+                    .sources
+                    .iter()
+                    .any(|s| s.source == source && s.available));
+                assert!(page.items.iter().any(|item| item.source == source));
+            }
+        }
+    }
 
     #[test]
     fn overlapping_versions_cannot_borrow_each_others_search_documents() {

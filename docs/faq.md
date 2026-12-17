@@ -6,7 +6,7 @@
 
 ## 不装 Quicker 能用吗？
 
-能。下载便携包解压运行即可使用剪贴板历史、收藏、超级菜单和局域网功能。Quicker 只是安装 / 唤起入口之一；"收集Quicker步骤"、"剪贴板改变时触发自定义动作"和聚合搜索里的 Quicker 动作来源需要 Quicker。
+能。下载便携包解压运行即可使用剪贴板历史、收藏、聚合搜索、超级菜单和局域网功能。聚合搜索只查本地收藏和历史。手动启动已收藏的 Quicker 动作仍需安装 Quicker。
 
 ## 应该下载 x64 还是 ARM64？
 
@@ -83,23 +83,15 @@
 
 目前不能。当前正式版没有手机同步入口，也没有公开发布的手机客户端。
 
-## 「剪贴板」和「剪贴板 n10」有什么区别？
+## 如何从旧动作迁移？
 
-根据源码仓库的产品划分：
+现在统一使用 [剪贴板](https://getquicker.net/Sharedaction?code=9ec53d43-5539-4571-6886-08d8c752bfcb)。已安装同名动作的用户可以在 Quicker 里直接更新。剪贴板 pre、剪贴板 n10 和超级菜单 n10 已归档，原用户可以换用「剪贴板」。超级菜单在新动作的右键菜单中打开。
 
-| | 「剪贴板 n10」 | 「剪贴板」（稳定版）/「剪贴板 pre」 |
-| --- | --- | --- |
-| 产品线 | ClipHost 独立进程（本文档所述的 eaclip）。0.31.x 为 Rust + GPUI；更早的 0.30.x 为 .NET + WebView | legacy 0.8.x，运行在 Quicker 进程内的 WPF 插件 |
-| 运行方式 | 单独的 `cliphost-app.exe`，托盘常驻，不装 Quicker 也能用 | 随 Quicker 运行 |
-| 更新 | 持续更新，新功能都在这条线 | 独立维护、独立发版 |
-
-建议：新用户使用「剪贴板 n10」（或 eaclip 便携包）。本文档只适用于「剪贴板 n10」/ eaclip。
-
-> 待确认：动作库里「剪贴板」稳定版当前对应的具体版本与维护计划；它与「剪贴板 n10」能否同时开启、是否会共用同一份数据（n10 首次启动会自动沿用 `文档\Quicker\Ceastld` 等旧数据目录）。
+退出正在运行的 Legacy 旧版后再切换。首次启动会检测可用的旧数据目录，详情见 [安装与配置](install.md#数据位置)。以后通过 eaclip 的「关于与更新」安装软件更新。
 
 ## 旧版（0.30.x，.NET）报错怎么办？
 
-0.30.x 是旧的 .NET + WebView 版本，已不再更新。例如 0.30.35 发布包缺少 `IntelliTools.Quicker.dll`，会报 `FileLoadException`（HRESULT `0x80131047`）导致子程序无法加载，0.30.36 已修复。遇到旧版问题，建议直接通过「剪贴板 n10」升级到 0.31.x。更多见 [已知问题 · 旧版](known-issues.md#旧版030x问题)。
+0.30.x 是旧的 .NET + WebView 版本，已结束维护。可以通过 [剪贴板](https://getquicker.net/Sharedaction?code=9ec53d43-5539-4571-6886-08d8c752bfcb) 或 [eaclip Releases](https://github.com/ceastld/eaclip/releases/latest) 安装 Rust 版。旧版报错见 [已知问题 · 旧版](known-issues.md#旧版030x问题)。
 
 ## 和"BetterClip（Ctrl+Alt+V）"是什么关系？
 

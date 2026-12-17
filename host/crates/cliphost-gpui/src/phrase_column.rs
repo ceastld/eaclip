@@ -83,6 +83,7 @@ impl Default for PhraseState {
 pub(super) struct PhraseDraft {
     title: Entity<SearchInput>,
     body: Entity<MultilineInput>,
+    from_image: bool,
     target: String,
     scope: Option<String>,
     picking: bool,

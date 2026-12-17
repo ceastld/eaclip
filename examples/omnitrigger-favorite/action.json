@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "id": "local.capture-favorite",
+  "name": "Clip 图片收藏",
+  "version": "0.2.0",
+  "actions": [
+    {
+      "id": "capture-favorite",
+      "title": "截图收藏到 Clip",
+      "version": 1,
+      "runtime": "script",
+      "entry": "main.mjs",
+      "single_instance": true
+    },
+    {
+      "id": "check-favorite",
+      "title": "检查截图收藏",
+      "version": 1,
+      "runtime": "script",
+      "entry": "check.mjs",
+      "single_instance": true
+    },
+    {
+      "id": "favorite-selected-png",
+      "title": "收藏选中的 PNG 到 Clip",
+      "version": 1,
+      "runtime": "script",
+      "entry": "selected.mjs",
+      "single_instance": true
+    }
+  ]
+}

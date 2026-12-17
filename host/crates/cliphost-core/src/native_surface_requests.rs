@@ -1903,11 +1903,14 @@ impl HostState {
                 let action_id = crate::quicker_action::action_id_from_payload(
                     item.body_text.as_deref().unwrap_or(""),
                 )?;
-                self.verify_super_menu_lifecycle(request)?;
-                if request.target.is_some() {
-                    self.activate_native_menu_target(request)?;
-                }
-                self.run_quicker_action(&action_id, &item.execute_param)?;
+                // Launching an action doesn't read the original window's selection
+                // or send it input. Guard the menu through RPC/URI dispatch without
+                // requiring or reactivating the old foreground window.
+                self.run_quicker_action_guarded(
+                    &action_id,
+                    &item.execute_param,
+                    self.super_menu_action_guard(request),
+                )?;
             }
             _ => {
                 self.verify_super_menu_request(request, native_paste_foreground())?;
@@ -4036,6 +4039,41 @@ mod tests {
                 i32::from(!retire)
             );
             assert!(f.host.inner.lock().qp.last_simulated_text.is_none());
+        }
+    }
+
+    #[test]
+    fn native_menu_favorite_action_needs_a_live_menu_but_no_window_activation() {
+        for target in [42, 0] {
+            let f = fixture();
+            let store = f.host.store();
+            let mut action = store.lock().get_favor(&f.favor).unwrap();
+            action.kind = ClipKind::ActionClipItem;
+            action.body_text = Some(r#"{"Id":"test-action","Title":"文本处理"}"#.into());
+            action.execute_param = "保留 参数".into();
+            store.lock().save_favor(&action).unwrap();
+            let context = crate::menu_api::MenuBuildContext {
+                favors: store.lock().list_favors().unwrap(),
+                ..Default::default()
+            };
+            let (request, created) = menu_fixture(&f, "favor", context, target);
+            let node = root_role(&created, "favor");
+            let (send, launches) = std::sync::mpsc::channel();
+            f.host.set_shell_open_runner(move |uri| {
+                send.send(uri.to_string()).unwrap();
+                Ok(())
+            });
+            f.host.inner.lock().last_non_host_fg = 43;
+            let result = f.host.menu_invoke_native(&node, &json!({}), &request).unwrap();
+            assert_eq!(result["closeMenu"], true);
+            assert_eq!(launches.try_recv().unwrap(), "quicker:runaction:test-action?保留 参数");
+            assert_eq!(f.inputs.load(Ordering::SeqCst), 0);
+            assert_eq!(f.writes.load(Ordering::SeqCst), 0);
+            assert!(f.host.menu_invoke_native_after_node(&node, &request, || {
+                f.host.super_menu_hide_session();
+            }).is_err());
+            assert!(launches.try_recv().is_err());
+            assert_eq!(store.lock().get_usage(&crate::store::favor_usage_key(&f.favor)).unwrap().usage_count, 1);
         }
     }
 

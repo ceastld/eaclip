@@ -1,6 +1,15 @@
 //! One focused text editor for both the favorites page and the clipboard column.
 use super::*;
 
+impl PhraseState {
+    fn accepts_text(&self, folder: &str, body: &str, from_image: bool) -> bool {
+        self.ready
+            && (!from_image || (!self.loading && !self.dirty && self.error.is_none()))
+            && self.tree.folder_exists(folder)
+            && !body.trim().is_empty()
+    }
+}
+
 impl ClipboardPreview {
     pub(in crate::view) fn wait_for_phrase_save_on_exit(&mut self) -> bool {
         if let Some(draft) = self.phrases.draft.as_mut().filter(|draft| draft.saving) {
@@ -14,6 +23,17 @@ impl ClipboardPreview {
         &mut self,
         target: String,
         compact: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_text_draft(target, compact, None, window, cx);
+    }
+
+    pub(in crate::view) fn open_text_draft(
+        &mut self,
+        target: String,
+        compact: bool,
+        recognized: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -38,6 +58,7 @@ impl ClipboardPreview {
             input.set_placeholder(tr("默认使用正文首行", "Defaults to the first line"), cx);
             input
         });
+        let from_image = recognized.is_some();
         let body = cx.new(|cx| {
             let mut input = MultilineInput::new(window, cx);
             input.set_colors(colors, cx);
@@ -46,6 +67,9 @@ impl ClipboardPreview {
                 tr("输入或粘贴要收藏的文字…", "Type or paste text to save…"),
                 cx,
             );
+            if let Some(text) = recognized {
+                input.set_text(text, window, cx);
+            }
             input
         });
         let subscriptions = vec![
@@ -72,6 +96,7 @@ impl ClipboardPreview {
         self.phrases.draft = Some(PhraseDraft {
             title,
             body,
+            from_image,
             target,
             scope: compact.then(|| self.phrases.source.clone()),
             picking: false,
@@ -80,6 +105,9 @@ impl ClipboardPreview {
             error: None,
             _subscriptions: subscriptions,
         });
+        if from_image {
+            self.invalidate_phrases(cx);
+        }
         self.sync_overlay_guard();
         cx.notify();
     }
@@ -116,24 +144,26 @@ impl ClipboardPreview {
         let Some(host) = self.model.host() else {
             return;
         };
-        let Some(draft) = &mut self.phrases.draft else {
+        let Some(draft) = &self.phrases.draft else {
             return;
         };
         if draft.saving || draft.title.read(cx).is_composing() || draft.body.read(cx).is_composing()
         {
             return;
         }
-        let body = draft.body.read(cx).text().to_owned();
-        if body.trim().is_empty()
-            || !self.phrases.ready
-            || !self.phrases.tree.folder_exists(&draft.target)
+        if !self
+            .phrases
+            .accepts_text(&draft.target, draft.body.read(cx).text(), draft.from_image)
         {
             return;
         }
-        let (target, title, compact) = (
+        let draft = self.phrases.draft.as_mut().expect("checked active draft");
+        let body = draft.body.read(cx).text().to_owned();
+        let (target, title, compact, from_image) = (
             draft.target.clone(),
             draft.title.read(cx).text().to_owned(),
             draft.scope.is_some(),
+            draft.from_image,
         );
         draft.saving = true;
         draft
@@ -182,6 +212,11 @@ impl ClipboardPreview {
                                 window,
                                 cx,
                             );
+                        } else if from_image {
+                            this.show_notice(
+                                tr("已收藏识别文字", "Recognized text saved").into(),
+                                cx,
+                            );
                         }
                     }
                     Err(error) => {
@@ -210,12 +245,18 @@ impl ClipboardPreview {
         let tokens = self.clipboard_tokens();
         let t = tokens.theme(self.dark);
         let enabled = !draft.saving
-            && self.phrases.ready
-            && self.phrases.tree.folder_exists(&draft.target)
-            && !draft.body.read(cx).text().trim().is_empty();
+            && self.phrases.accepts_text(
+                &draft.target,
+                draft.body.read(cx).text(),
+                draft.from_image,
+            );
         let card_width = (f32::from(window.viewport_size().width) - 24.).clamp(100., 392.);
         let card_height = (f32::from(window.viewport_size().height) - 24.).max(130.);
-        let caption = tr("添加文本收藏", "Add text");
+        let caption = if draft.from_image {
+            tr("核对识别文字", "Review recognized text")
+        } else {
+            tr("添加文本收藏", "Add text")
+        };
         let close = self
             .tool_button("phrase-close", "close", color(&t.text_muted), false, t)
             .on_click(cx.listener(|this, _, window, cx| this.close_phrase_draft(window, cx)));
@@ -328,5 +369,29 @@ impl ClipboardPreview {
                 cx.stop_propagation();
             }
         })).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).into_any_element())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raishot_draft_requires_fresh_folders_and_reviewable_content() {
+        let mut state = PhraseState::default();
+        let can_save = |s: &PhraseState| s.accepts_text("", "校对后\n第二行", true);
+        assert!(!can_save(&state));
+        state.ready = true;
+        assert!(!can_save(&state));
+        state.dirty = false;
+        state.loading = true;
+        assert!(!can_save(&state));
+        state.loading = false;
+        state.error = Some("offline".into());
+        assert!(!can_save(&state));
+        state.error = None;
+        assert!(can_save(&state));
+        assert!(!state.accepts_text("", "  \n ", true));
+        assert!(!state.accepts_text("removed-folder", "123", true));
     }
 }

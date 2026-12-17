@@ -101,9 +101,9 @@ mod fixture {
                         if !matches!(
                             options.page.as_str(),
                             "global" | "quickPaste" | "clip" | "menu_global" | "menu_file" | "textAction" | "deviceSync"
-                                | "home" | "devices" | "lan" | "textActions"
+                                | "home" | "devices" | "lan" | "textActions" | "dataLocation"
                         ) {
-                            bail!("--page requires global, quickPaste, clip, menu_global, menu_file, textAction, deviceSync, home, devices, lan or textActions");
+                            bail!("--page requires global, quickPaste, clip, menu_global, menu_file, textAction, deviceSync, home, devices, lan, textActions or dataLocation");
                         }
                     }
                     "--scenario" => {
@@ -163,7 +163,7 @@ mod fixture {
                             Some(args.next().context("--report requires a path")?.into());
                     }
                     "--help" | "-h" => {
-                        println!("settings_structure_visual --theme light|dark --language zh-CN|en --page global|quickPaste|clip|menu_global|menu_file|textAction|deviceSync|home|devices|lan|textActions --width 640 --height 600 --choice ClipListLayoutDensity --scroll-y 300 --scroll-after-open 350 --exit-after-ms 10000 --report .tmp/report.json");
+                        println!("settings_structure_visual --theme light|dark --language zh-CN|en --page global|quickPaste|clip|menu_global|menu_file|textAction|deviceSync|home|devices|lan|textActions|dataLocation --width 640 --height 600 --choice ClipListLayoutDensity --scroll-y 300 --scroll-after-open 350 --exit-after-ms 10000 --report .tmp/report.json");
                         println!("--scenario super-menu --page menu_global --exit-after-ms 20000 verifies real tab clicks, rapid navigation, a pixel wheel and retained forms across old menu routes.");
                         println!("--lan-enabled enables only this fresh disposable host's LAN configuration for pairing-code rendering; no network host or discovery service is started (Windows only).");
                         println!("--lan-running-fixture requires --lan-enabled and simulates only the running status flag, without a listener, to verify automatic pairing-code renewal.");
@@ -822,7 +822,14 @@ mod fixture {
         // has a headless guard. Explicit AppPaths never resolves product data.
         cliphost_core::force_headless(true);
         set_language(options.language);
-        let host = Arc::new(HostState::open(paths, 29065).map_err(|error| anyhow!(error))?);
+        // The data page also queries the sidecar and legacy locations. Keep
+        // those lookups inside the disposable root.
+        let host = if options.page == "dataLocation" {
+            HostState::open_isolated_visual(paths, 29065)
+        } else {
+            HostState::open(paths, 29065)
+        };
+        let host = Arc::new(host.map_err(|error| anyhow!(error))?);
         if options.lan_enabled {
             // This fresh root has no peers or queued messages. Changing its
             // configuration never starts NativeHost or HTTP/UDP discovery;

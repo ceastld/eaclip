@@ -441,6 +441,7 @@ fn apply(plan: &Plan, session: &str) -> Result<()> {
     if parent.exited()? {
         return Err(invalid("原程序在准备握手前已退出，更新未授权"));
     }
+    require_database(&plan.data_root)?;
     write_new(
         &marker(&plan.stage, "ready", session),
         plan.token.as_bytes(),
@@ -611,6 +612,8 @@ fn rollback(plan: &Plan, changes: &[Change]) -> Result<()> {
 }
 
 fn restart(plan: &Plan) -> Result<Child> {
+    // The explicit data-root argument bypasses the application's normal location check.
+    require_database(&plan.data_root)?;
     let mut command = Command::new(&plan.executable);
     command
         .arg("--data-root")
@@ -625,6 +628,21 @@ fn restart(plan: &Plan) -> Result<Child> {
         .current_dir(&plan.install_root);
     hide(&mut command);
     Ok(command.spawn()?)
+}
+
+fn require_database(root: &Path) -> Result<()> {
+    let path = root.join("userdata.db");
+    let unavailable = |reason: &str| {
+        invalid(format!(
+            "原数据库 {} 不可用（{reason}）。请确认数据盘已连接后重试。",
+            path.display()
+        ))
+    };
+    let file = File::open(&path).map_err(|error| unavailable(&error.to_string()))?;
+    if !file.metadata()?.is_file() {
+        return Err(unavailable("不是数据库文件"));
+    }
+    Ok(())
 }
 
 fn restart_old(plan: &Plan) -> Result<Child> {

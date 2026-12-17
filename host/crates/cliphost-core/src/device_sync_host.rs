@@ -76,10 +76,11 @@ impl HostState {
                     .ok_or("deviceId must be a string.")
             })
             .transpose()?;
+        let mut manual_peer = None;
         if let Some(id) = peer {
-            if !self.lan.lock().discovered.get(id).is_some_and(|p| p.paired) {
-                return Err("Device is not paired.".into());
-            }
+            let lan = self.lan.lock();
+            let paired = lan.discovered.get(id).filter(|p| p.paired).ok_or("Device is not paired.")?;
+            if paired.account_key.is_none() { manual_peer = Some(id); }
         } else if [
             "sendEnabled",
             "receiveEnabled",
@@ -122,7 +123,7 @@ impl HostState {
             state.durable.enabled = enabling;
             state.durable.text_enabled = text_enabled;
             state.durable.image_enabled = image_enabled;
-            if let Some(id) = peer {
+            if let Some(id) = manual_peer {
                 if state.durable.peers.len() >= 32 && !state.durable.peers.contains_key(id) {
                     state.durable = previous;
                     return Err("Too many configured sync devices.".into());
@@ -139,8 +140,7 @@ impl HostState {
             }
             state.generation = state.generation.wrapping_add(1);
             state.pending.clear();
-            state.outgoing.clear();
-            state.current_key = None;
+            state.replace_current_copy(None);
             state.error = None;
         }
         self.device_sync_refresh_raw_capture();
@@ -149,7 +149,7 @@ impl HostState {
         self.push_event("deviceSyncChanged", status.clone());
         Ok(status)
     }
-    fn device_sync_refresh_raw_capture(&self) {
+    pub(super) fn device_sync_refresh_raw_capture(&self) {
         let raw = self.clipboard_sync.devices.needs_raw_capture()
             || self.clipboard_sync.state.lock().durable.enabled
             || self.clipboard_sync.private_capture_enabled();
@@ -170,7 +170,11 @@ impl HostState {
         if !self.clipboard_sync.devices.enabled() {
             return Err("Device clipboard synchronization is disabled.".into());
         }
-        if let Some(peer) = self.lan.lock().discovered.get_mut(&id) {
+        let mut lan = self.lan.lock();
+        if lan.discovered.get(&id).is_some_and(|peer| peer.account_key.is_some()) && !lan.links.sync_allowed() {
+            return Err("Account clipboard synchronization is disabled.".into());
+        }
+        if let Some(peer) = lan.discovered.get_mut(&id) {
             if peer.is_pull() { peer.last_seen_at_utc = Utc::now(); peer.online = true; }
         }
         Ok(id)
@@ -180,6 +184,7 @@ impl HostState {
         let runtime = &self.clipboard_sync.devices;
         let enabled = {
             let mut state = runtime.state.lock();
+            state.account_peers.remove(id);
             if state.error.is_some() {
                 return Ok(());
             }
@@ -190,8 +195,7 @@ impl HostState {
             // Re-pairing rotates credentials and invalidates old work.
             state.generation = state.generation.wrapping_add(1);
             state.pending.clear();
-            state.outgoing.clear();
-            state.current_key = None;
+            state.replace_current_copy(None);
             state.errors.remove(id);
             runtime.save(&state)?;
             state.durable.enabled
@@ -377,6 +381,7 @@ impl HostState {
                     .get(&pending.event.origin_device_id)
                     .is_some_and(|peer| {
                         peer.trusted()
+                            && (peer.account_key.is_none() || lan.links.sync_allowed())
                             && peer.inbound_token_hash.as_deref() == Some(&pending.token_hash)
                             && if peer.is_pull() { pending.fingerprint.is_empty() } else {
                                 peer.certificate_fingerprint == pending.fingerprint
@@ -607,7 +612,7 @@ impl HostState {
                         |sequence| {
                             let mut state = runtime.state.lock();
                             state.native_sequence = sequence;
-                            state.current_key = Some(applied_key.clone());
+                            state.replace_current_copy(Some(applied_key.clone()));
                             Ok(())
                         },
                         pending.native_sequence,
@@ -686,10 +691,14 @@ impl HostState {
                     continue;
                 }
                 let delivery = {
-                    let push_peers: std::collections::HashSet<_> = lan.lock().discovered.values()
-                        .filter(|peer| peer.trusted() && !peer.is_pull()).map(|peer| peer.device_id.clone()).collect();
+                    let mut push_peers = std::collections::HashSet::new();
+                    let mut pull_peers = std::collections::HashSet::new();
+                    for peer in lan.lock().discovered.values().filter(|peer| peer.trusted()) {
+                        let peers = if peer.is_pull() { &mut pull_peers } else { &mut push_peers };
+                        peers.insert(peer.device_id.clone());
+                    }
                     let mut state = sync.devices.state.lock();
-                    state.outgoing.retain(|_, job| job.started.elapsed() < TTL);
+                    state.outgoing.retain(|id, job| pull_peers.contains(id) || job.started.elapsed() < TTL);
                     let id = if state.in_flight.len() >= 4 {
                         None
                     } else {
@@ -697,7 +706,8 @@ impl HostState {
                             .outgoing
                             .iter()
                             .filter(|(id, job)| {
-                                push_peers.contains(*id) && !state.in_flight.contains(*id) && job.due <= Instant::now()
+                                push_peers.contains(*id) && !state.in_flight.contains(*id)
+                                    && job.due <= Instant::now() && state.delivery_current(job)
                             })
                             .min_by_key(|(_, job)| job.due)
                             .map(|(id, _)| id.clone())
@@ -709,7 +719,7 @@ impl HostState {
                         })
                     })
                 };
-                let Some((id, mut job)) = delivery else {
+                let Some((id, job)) = delivery else {
                     continue;
                 };
                 let notifications = notifications.clone();
@@ -731,17 +741,15 @@ impl HostState {
                         });
                         let state = sync.devices.state.lock();
                         still_paired
-                            && state.durable.enabled
-                            && state.durable.allows(job.event.kind)
-                            && state.generation == job.generation
-                            && state.current_key.as_deref() == Some(job.content_key.as_str())
-                            && state.durable.peers.contains_key(&id)
+                            && state.delivery_current(&job)
+                            && if peer.as_ref().is_some_and(|p| p.account_key.is_some()) {
+                                state.account_peers.contains(&id)
+                            } else {
+                                state.durable.peers.contains_key(&id)
+                            }
                     };
                     let mut terminal_failure = false;
                     let result = (|| {
-                        if !authorized() {
-                            return Err("Device sync permission changed.".into());
-                        }
                         let peer = peer.as_ref().ok_or("Device is not paired.")?;
                         if !peer.paired
                             || peer.paired_certificate_fingerprint.as_deref()
@@ -760,13 +768,17 @@ impl HostState {
                         let mut event = serde_json::to_value(&job.event).unwrap();
                         event["replay"] =
                             json!(job.retried || job.started.elapsed() > Duration::from_secs(5));
+                        let body = serde_json::to_vec(&event).unwrap();
+                        if !authorized() {
+                            return Err("Device sync permission changed.".into());
+                        }
                         let response = crate::lan::https_device_sync_request(
                             &host,
                             port,
                             "POST",
                             &format!("{}/events", device_sync::PREFIX),
                             &peer.certificate_fingerprint,
-                            &serde_json::to_vec(&event).unwrap(),
+                            &body,
                             "application/json",
                             &headers,
                         )?;
@@ -832,25 +844,7 @@ impl HostState {
                         }
                         Ok::<(), String>(())
                     })();
-                    let mut state = sync.devices.state.lock();
-                    state.in_flight.remove(&id);
-                    match result {
-                        Ok(()) => {
-                            state.errors.remove(&id);
-                        }
-                        Err(error) => {
-                            state.errors.insert(id.clone(), error);
-                            job.retried = true;
-                            job.due = Instant::now() + Duration::from_secs(3);
-                            if !terminal_failure
-                                && state.durable.enabled
-                                && state.generation == job.generation
-                            {
-                                state.outgoing.entry(id).or_insert(job);
-                            }
-                        }
-                    }
-                    drop(state);
+                    sync.devices.state.lock().finish_delivery(id, job, result, terminal_failure);
                     if let Some(inner) = notifications.upgrade() {
                         let capture = inner.lock().capture.clone();
                         capture.push("deviceSyncChanged", json!({"reason":"delivery"}));

@@ -382,6 +382,9 @@ const STRIP_CONTENT_GAP: f32 = 14.0;
 const STRIP_MIN_CONTENT: f32 = 360.0;
 const SETTINGS_PANEL_WIDTH: f32 = 340.0;
 const SETTINGS_PANEL_GAP: f32 = 8.0;
+/// Near the left edge, allow several width steps without separating the
+/// editor from the menu by the entire 200 DIP adjustment range.
+const SETTINGS_WIDTH_RESERVE: f32 = 48.0;
 /// A flyout beside the strip may rise to keep about this much height.
 const SETTINGS_PANEL_PREFERRED_HEIGHT: f32 = 500.0;
 
@@ -434,21 +437,96 @@ fn content_top(strip: Rect) -> f32 {
     if strip.height == 0.0 { strip.y } else { strip.y + strip.height + STRIP_CONTENT_GAP }
 }
 
-/// The strip sits just above the pointer where the menu first opened.
-/// 2026-10-28: it depends on nothing that changes inside one opening (the
-/// host keeps that anchor across category switches, docked file panels
-/// shrink to fit), so clicking it never moves it; menus place around it.
-fn category_strip_rect(anchor: (f32, f32), size: (f32, f32), strip_width: f32) -> Rect {
+const MENU_MAX_WIDTH: f32 = 500.0;
+const MENU_MAX_FONT: f32 = 30.0;
+
+fn column_metrics(style: &Value) -> (f32, f32) {
+    let width = style["menuMaxWidth"].as_f64().unwrap_or(280.0) as f32;
+    let font = style["menuFontSize"].as_f64().unwrap_or(13.0) as f32;
+    (width.clamp(160.0, MENU_MAX_WIDTH), font.clamp(10.0, MENU_MAX_FONT))
+}
+
+const TEXT_PANEL_SIZE: (f32, f32) = (560.0, 500.0);
+const CLIPBOARD_PANEL_SIZE: (f32, f32) = (780.0, 530.0);
+
+fn row_icon_size(category: Category, style: &Value, node: &Value) -> f32 {
+    let size = node["visual"]["iconSize"].as_f64()
+        .or_else(|| style["iconSize"].as_f64())
+        .unwrap_or(16.0).clamp(8.0, 64.0) as f32;
+    match category {
+        Category::File | Category::Clipboard => size.min(14.0),
+        Category::Window if node["visual"]["window"].is_null()
+            && node["visual"]["windowGroup"].is_null() => size.min(16.0),
+        _ => size,
+    }
+}
+
+fn row_content_height(node: &Value, font: f32, icon: f32) -> f32 {
+    // Window groups have an application name and a second line for the
+    // recent title. Both lines must fit before the footer is laid out.
+    let mut text = font * 1.25;
+    if node["visual"]["windowGroup"].is_object() {
+        text += (font - 2.0).max(9.0) * 1.3;
+    }
+    text.ceil().max(20.0).max(icon)
+}
+
+fn row_height(category: Category, style: &Value, node: &Value, font: f32) -> f32 {
+    if node["kind"] == "Separator" {
+        7.0
+    } else {
+        row_content_height(node, font, row_icon_size(category, style, node)) + 8.0
+    }
+}
+
+fn column_body_height(category: Category, style: &Value, col: &Column, font: f32) -> f32 {
+    let rows: f32 = col.items.iter().map(|node| row_height(category, style, node, font)).sum();
+    (rows + 16.0 + if col.cursor.is_some() { 34.0 } else { 0.0 }).max(70.0)
+}
+
+fn opening_panel_size(category: Category, style: &Value, root: &Column) -> (f32, f32) {
+    match category {
+        Category::Text => TEXT_PANEL_SIZE,
+        Category::Clipboard => CLIPBOARD_PANEL_SIZE,
+        _ => {
+            let (width, font) = column_metrics(style);
+            let hint = if category == Category::Window && !root.items.is_empty() { WINDOW_HINT_HEIGHT } else { 0.0 };
+            (width, column_body_height(category, style, root, font) + hint)
+        }
+    }
+}
+
+/// Position the opening panel in work-area DIPs. The wider strip may need
+/// to slide left independently to keep the panel under the pointer.
+fn category_layout(
+    pointer: (f32, f32), size: (f32, f32), location: Option<i64>, panel: (f32, f32),
+    strip_width: f32,
+) -> (Rect, f32) {
     let width = strip_width.min((size.0 - EDGE * 2.0).max(1.0));
     let height = if width == 0.0 { 0.0 } else { STRIP_HEIGHT };
     let overhead = if width == 0.0 { 0.0 } else { STRIP_HEIGHT + STRIP_CONTENT_GAP };
-    let max_y = size.1 - EDGE - STRIP_MIN_CONTENT - overhead;
-    Rect {
+    // Numeric ShowMenuLocation values from menu_api::style_from_config.
+    let center = match location {
+        Some(5) => Some((size.0 / 2.0, size.1 / 2.0)),
+        Some(10) => Some(pointer),
+        _ => None, // Default and MouseRightBottom
+    };
+    let (anchor, reserve) = if let Some((x, y)) = center {
+        let w = panel.0.min((size.0 - EDGE * 2.0).max(1.0));
+        let h = panel.1.min((size.1 - EDGE * 2.0 - overhead).max(1.0));
+        let left = (x - w / 2.0).clamp(EDGE, (size.0 - EDGE - w).max(EDGE));
+        ((left, y - h / 2.0), h)
+    } else {
+        (pointer, STRIP_MIN_CONTENT)
+    };
+    let max_y = size.1 - EDGE - reserve - overhead;
+    let strip = Rect {
         x: anchor.0.clamp(EDGE, (size.0 - width - EDGE).max(EDGE)),
         y: (anchor.1 - overhead).clamp(EDGE, max_y.max(EDGE)),
         width,
         height,
-    }
+    };
+    (strip, if center.is_some() { anchor.0 } else { strip.x })
 }
 
 // 2026-10-31 top-edge dock: resting at the top screen edge shows the
@@ -579,8 +657,8 @@ const GENERAL_SETTINGS: &[SettingSpec] = &[
     hinted(setting("menu_global", "CategoryBarMode", ("分类栏", "Category bar"), SettingControl::Choice(&[
         ("auto", "自动", "Auto"), ("labels", "图文", "Icons & text"), ("icons", "仅图标", "Icons"),
     ])), ("自动模式下，只选一项时隐藏分类栏，五项及以上只显示图标", "Auto hides the bar for one tab and uses icons for five or more")),
-    setting("menu_global", "MenuFontSize", ("字体大小", "Font size"), SettingControl::Stepper { min: 12.0, max: 30.0, step: 1.0 }),
-    setting("menu_global", "MenuMaxWidth", ("菜单宽度", "Menu width"), SettingControl::Stepper { min: 300.0, max: 500.0, step: 10.0 }),
+    setting("menu_global", "MenuFontSize", ("字体大小", "Font size"), SettingControl::Stepper { min: 12.0, max: MENU_MAX_FONT as f64, step: 1.0 }),
+    setting("menu_global", "MenuMaxWidth", ("菜单宽度", "Menu width"), SettingControl::Stepper { min: 300.0, max: MENU_MAX_WIDTH as f64, step: 10.0 }),
     hinted(setting("menu_global", "MaxSingleLoadCount", ("子菜单每批条目", "Items per load"), SettingControl::Stepper { min: 5.0, max: 50.0, step: 5.0 }),
         ("向下滚动时追加同样条数", "Scrolling down loads the same number again")),
     hinted(setting("menu_global", "QuickLoadSubmenu", ("快速加载子菜单", "Load all submenu items"), SettingControl::Switch),
@@ -1447,13 +1525,13 @@ fn clip_row_view(item: &Value) -> ClipRowView {
 fn clipboard_hub_rect(size: (f32, f32), x: f32, y: f32) -> Rect {
     clamp_rect(
         Rect {
-            // Shares the strip's left edge, like every other category.
+            // Shares the opening anchor with every other category.
             x,
             y,
-            width: 780.0,
+            width: CLIPBOARD_PANEL_SIZE.0,
             // Keep the hub below the category strip instead of clamping a
             // full-height panel upward over it on shorter displays.
-            height: 530.0_f32.min((size.1 - y - EDGE).max(1.0)),
+            height: CLIPBOARD_PANEL_SIZE.1.min((size.1 - y - EDGE).max(1.0)),
         },
         size,
     )
@@ -1534,6 +1612,7 @@ pub struct SuperMenuWindow {
     state: Value,
     category: Category,
     visible_categories: Vec<Category>,
+    opening_size: (f32, f32),
     category_wheel: CategoryWheel,
     columns: Vec<Column>,
     status: String,
@@ -1618,7 +1697,7 @@ pub struct SuperMenuWindow {
     bookmark_sources: RefCell<Option<cliphost_core::bookmarks::BookmarkSources>>,
     bookmark_sources_task: Option<Task<()>>,
     #[cfg(all(windows, debug_assertions))]
-    settings_switch_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    settings_control_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     /// A docked opening shows its menu once a card was hovered or clicked.
     dock_engaged: bool,
     dock_hover: Option<Category>,
@@ -1643,6 +1722,7 @@ impl SuperMenuWindow {
             state: Value::Null,
             category: Category::Favor,
             visible_categories: Category::ALL.to_vec(),
+            opening_size: (0.0, 0.0),
             category_wheel: CategoryWheel::default(),
             columns: Vec::new(),
             status: String::new(),
@@ -1667,7 +1747,7 @@ impl SuperMenuWindow {
             bookmark_sources: RefCell::default(),
             bookmark_sources_task: None,
             #[cfg(all(windows, debug_assertions))]
-            settings_switch_bounds: Rc::default(),
+            settings_control_bounds: Rc::default(),
             dock_engaged: false,
             dock_hover: None,
             dock_hover_task: None,
@@ -2151,9 +2231,11 @@ impl SuperMenuWindow {
         if key == self.session {
             return;
         }
+        // Category switches replace the core session. Keep the initial
+        // panel dimensions so the strip never moves under a tab click.
+        let switching = self.category_task.is_some();
         // The host event and the background task can each deliver the new
         // session first. Restore the settings editor in the shared sync path.
-        let switching = self.category_task.is_some();
         let next = Category::from_action(&state["action"]);
         let keep_settings = switching && self.settings_open;
         let general = self.settings_general && (self.category == next || self.settings_strip.is_some());
@@ -2175,6 +2257,9 @@ impl SuperMenuWindow {
             0.0,
             &state["root"],
         )];
+        if !switching {
+            self.opening_size = opening_panel_size(self.category, &state["style"], &self.columns[0]);
+        }
         self.status = text(&state, "message");
         self.state = state;
         self.keyboard_request = self.session.as_ref().and_then(|key| {
@@ -2204,6 +2289,8 @@ impl SuperMenuWindow {
             self.load_dirs(cx);
         }
         if keep_settings {
+            // The user may have adjusted the font while this category was loading.
+            self.state["style"] = self.host.super_menu_style();
             self.open_settings();
             self.settings_general |= general;
             self.settings_strip = settings_strip;
@@ -3614,33 +3701,13 @@ impl SuperMenuWindow {
         let active = enabled(&node);
         let t = self.tokens.theme(self.dark);
         let hover = color(&t.hover);
-        let mut font = self.state["style"]["menuFontSize"]
-            .as_f64()
-            .unwrap_or(13.0)
-            .clamp(10.0, 24.0) as f32;
-        if matches!(self.category, Category::File | Category::Clipboard) {
-            font = font.min(12.0);
-        }
-        let mut icon_size = node["visual"]["iconSize"]
-            .as_f64()
-            .or_else(|| self.state["style"]["iconSize"].as_f64())
-            .unwrap_or(16.0)
-            .clamp(8.0, 64.0) as f32;
-        if matches!(self.category, Category::File | Category::Clipboard) {
-            icon_size = icon_size.min(14.0);
-        }
-        // Window submenus use one 16 DIP command glyph; app icons keep the menu size.
-        if self.category == Category::Window
-            && node["visual"]["window"].is_null()
-            && node["visual"]["windowGroup"].is_null()
-        {
-            icon_size = icon_size.min(16.0);
-        }
+        let (_, font) = column_metrics(&self.state["style"]);
+        let icon_size = row_icon_size(self.category, &self.state["style"], &node);
         let expanded = self
             .columns
             .get(index + 1)
             .is_some_and(|col| col.parent == node["id"].as_str().unwrap_or(""));
-        let content_height = (font * 1.25).max(20.0);
+        let content_height = row_content_height(&node, font, icon_size);
         let row_bounds = self.row_bounds.clone();
         let mut item = rsx! {
             <div id={("super-node", index * 100_000 + row)} relative flex flex_none items_center gap={px(8.0)}
@@ -4097,21 +4164,7 @@ impl SuperMenuWindow {
         anchor: (f32, f32),
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let mut width = self.state["style"]["menuMaxWidth"]
-            .as_f64()
-            .unwrap_or(280.0)
-            .clamp(160.0, 500.0) as f32;
-        if matches!(self.category, Category::File | Category::Clipboard) {
-            width = width.min(240.0);
-        }
-        let mut font = self.state["style"]["menuFontSize"]
-            .as_f64()
-            .unwrap_or(13.0)
-            .clamp(10.0, 24.0) as f32;
-        if matches!(self.category, Category::File | Category::Clipboard) {
-            font = font.min(12.0);
-        }
-        let row_height = (font * 1.25).max(20.0) + 8.0;
+        let (width, font) = column_metrics(&self.state["style"]);
         let mut previous = first;
         let mut side = CascadeSide::Right;
         let mut result = Vec::new();
@@ -4144,10 +4197,7 @@ impl SuperMenuWindow {
                 // before scrolling, up to the remaining screen space.
                 (size.1 - EDGE - col.anchor_y.max(anchor.1)).max(70.0)
             } else {
-                (col.items.len() as f32 * row_height
-                    + 16.0
-                    + if col.cursor.is_some() { 34.0 } else { 0.0 })
-                .max(70.0)
+                column_body_height(self.category, &self.state["style"], col, font)
             };
             // The strip sits right above the menu, so tall columns of any
             // category scroll below it instead of being clamped up over it.
@@ -4209,15 +4259,17 @@ impl SuperMenuWindow {
                     col.message.clone()
                 }));
             } else {
+                let mut y = rect.y;
                 for (row, node) in col.items.iter().enumerate() {
                     card = card.child(self.node_row(
                         index,
                         row,
                         node,
                         // Nominal fallback until the row has been painted.
-                        rect.y + row as f32 * row_height,
+                        y,
                         cx,
                     ));
+                    y += row_height(self.category, &self.state["style"], node, font);
                 }
             }
             if col.status == "Error" {
@@ -4339,7 +4391,7 @@ impl SuperMenuWindow {
         let t = self.tokens.theme(self.dark);
         rsx! {
             <div flex_none mt={px(2.0)} px={px(8.0)} pt={px(5.0)} pb={px(2.0)} border_t_1 border_color={color(&t.border)}
-                text_size={px(10.5)} text_color={color(&t.text_muted)} whitespace_nowrap overflow_hidden text_ellipsis>{label}</div>
+                text_size={px(10.5)} line_height={px(16.0)} text_color={color(&t.text_muted)} whitespace_nowrap overflow_hidden text_ellipsis>{label}</div>
         }
     }
 
@@ -4451,10 +4503,14 @@ impl SuperMenuWindow {
             let Ok(form) = self.host.settings_form_get(&json!({ "configId": config })) else {
                 continue;
             };
-            for field in form["fields"].as_array().into_iter().flatten() {
-                if let Some(key) = field["key"].as_str() {
-                    self.settings_values.insert((config, key.to_string()), field["value"].clone());
-                }
+            self.cache_setting_fields(config, &form);
+        }
+    }
+
+    fn cache_setting_fields(&mut self, config: &'static str, form: &Value) {
+        for field in form["fields"].as_array().into_iter().flatten() {
+            if let Some(key) = field["key"].as_str() {
+                self.settings_values.insert((config, key.to_string()), field["value"].clone());
             }
         }
     }
@@ -4473,14 +4529,25 @@ impl SuperMenuWindow {
         }
     }
 
-    /// Saves through the settings form (same validation and files as the main
-    /// window), then rebuilds the menu so the change shows next to the panel.
+    /// Apply display edits to the existing presentation. Only changes to the
+    /// menu contents or loading policy need a replacement registry session.
     fn set_menu_setting(&mut self, spec: SettingSpec, value: Value, cx: &mut Context<Self>) {
         let mut values = serde_json::Map::new();
         values.insert(spec.key.to_string(), value);
         match self.host.settings_form_update(&json!({ "configId": spec.config, "values": values })) {
-            Ok(_) => {
-                self.load_setting_values();
+            Ok(form) => {
+                self.cache_setting_fields(spec.config, &form);
+                if matches!(spec.key, "MenuFontSize" | "MenuMaxWidth" | "ShowMenuLocation"
+                    | "TopEdgeDock" | "TopEdgeDockDelay")
+                {
+                    if spec.key == "MenuMaxWidth" {
+                        let strip = self.strip_rect(self.overlay_size());
+                        self.settings_strip = Some(self.settings_span(strip));
+                    }
+                    self.state["style"] = self.host.super_menu_style();
+                    cx.notify();
+                    return;
+                }
                 if matches!(spec.key, "VisibleCategories" | "CategoryBarMode") {
                     // Keep the controls under the pointer while the strip changes
                     // width. No need to reload folders/bookmarks for a layout edit.
@@ -4639,15 +4706,20 @@ impl SuperMenuWindow {
             self.state["style"]["categoryBarMode"].as_str().unwrap_or("auto"), width)
     }
 
-    fn strip_rect(&self, size: (f32, f32)) -> Rect {
+    fn layout(&self, size: (f32, f32)) -> (Rect, f32) {
         if self.docked() {
-            return dock_strip_rect(self.overlay_anchor().0, size, self.dock_origin, self.visible_categories.len());
+            let strip = dock_strip_rect(self.overlay_anchor().0, size, self.dock_origin, self.visible_categories.len());
+            return (strip, strip.x);
         }
         let width = match self.strip_mode(size.0) {
             StripMode::Hidden => 0.0,
             mode => strip_width(&self.visible_categories, mode == StripMode::Icons),
         };
-        category_strip_rect(self.overlay_anchor(), size, width)
+        category_layout(self.overlay_anchor(), size, self.state["style"]["showMenuLocation"].as_i64(), self.opening_size, width)
+    }
+
+    fn strip_rect(&self, size: (f32, f32)) -> Rect {
+        self.layout(size).0
     }
 
     fn docked(&self) -> bool {
@@ -4859,12 +4931,22 @@ impl SuperMenuWindow {
         row.child(animate(self.visible_categories.len(), gear)).into_any_element()
     }
 
-    /// Every category opens at the same point below the strip's left edge, so
+    /// Every category opens at the same point below the strip, so
     /// switching category only changes what extends to the right. Docked file
     /// panels share the root's top edge and fit the height left below it.
     fn menu_anchor(&self, size: (f32, f32)) -> (f32, f32) {
-        let strip = self.strip_rect(size);
-        (strip.x, content_top(strip))
+        let (strip, mut x) = self.layout(size);
+        // Grow left into free space before moving a right-hand editor.
+        if self.settings_open && self.settings_general {
+            if let Some(span) = self.settings_strip {
+                let right = span.x + span.width;
+                if right + SETTINGS_PANEL_GAP + SETTINGS_PANEL_WIDTH <= size.0 - EDGE {
+                    let (width, _) = column_metrics(&self.state["style"]);
+                    x = x.min((right - width).max(EDGE));
+                }
+            }
+        }
+        (x, content_top(strip))
     }
 
     /// Category tabs, a divider and the settings gear in one pill above the menu.
@@ -4987,7 +5069,16 @@ impl SuperMenuWindow {
     }
 
     fn settings_span(&self, strip: Rect) -> Rect {
-        let root = self.column_rects.borrow().get(&0).copied();
+        let mut root = self.column_rects.borrow().get(&0).copied();
+        // Reserve once, before the first width edit. Subsequent clicks use
+        // the retained span until the menu actually outgrows it.
+        if self.settings_strip.is_none() {
+            if let Some(rect) = &mut root {
+                let limit = self.overlay_size().0 - EDGE - SETTINGS_PANEL_WIDTH - SETTINGS_PANEL_GAP;
+                let needed = (EDGE + MENU_MAX_WIDTH).min(limit) - (rect.x + rect.width);
+                rect.width += needed.clamp(0.0, SETTINGS_WIDTH_RESERVE);
+            }
+        }
         settings_span(strip, self.settings_strip, root)
     }
 
@@ -5105,6 +5196,15 @@ impl SuperMenuWindow {
         }
     }
 
+    #[cfg(all(windows, debug_assertions))]
+    fn setting_bounds_probe(&self, index: usize) -> impl IntoElement {
+        let bounds = self.settings_control_bounds.clone();
+        canvas(
+            move |rect, _, _| { bounds.borrow_mut().insert(index, rect); },
+            |_, _, _, _| {},
+        ).absolute().size_full()
+    }
+
     fn setting_row(&self, index: usize, spec: SettingSpec, cx: &mut Context<Self>) -> AnyElement {
         let t = self.tokens.theme(self.dark);
         let hover = color(&t.hover);
@@ -5151,11 +5251,7 @@ impl SuperMenuWindow {
                     }.bg(if on { gpui::white() } else { color(&t.background) }));
                 #[cfg(all(windows, debug_assertions))]
                 {
-                    let bounds = self.settings_switch_bounds.clone();
-                    track = track.child(canvas(
-                        move |rect, _, _| { bounds.borrow_mut().insert(index, rect); },
-                        |_, _, _, _| {},
-                    ).absolute().size_full());
+                    track = track.child(self.setting_bounds_probe(index));
                 }
                 if disabled {
                     track = track.opacity(0.45);
@@ -5180,7 +5276,13 @@ impl SuperMenuWindow {
                     };
                     button = if enabled {
                         button.cursor_pointer().hover(move |style| style.bg(hover)).on_click(cx.listener(move |menu, _, _, cx| {
-                            menu.set_menu_setting(spec, json!(next), cx);
+                            // Repeated clicks can arrive before the next paint.
+                            let current = menu.setting_value(&spec).as_f64().unwrap_or(min);
+                            let next = (current + offset).clamp(min, max);
+                            if next != current {
+                                let value = if spec.key == "MaxSingleLoadCount" { json!(next as i64) } else { json!(next) };
+                                menu.set_menu_setting(spec, value, cx);
+                            }
                         }))
                     } else {
                         button.opacity(0.35)
@@ -5193,6 +5295,8 @@ impl SuperMenuWindow {
                     }
                     stepper = stepper.child(button);
                 }
+                #[cfg(all(windows, debug_assertions))]
+                let stepper = stepper.relative().child(self.setting_bounds_probe(index));
                 row.child(label).child(stepper).into_any_element()
             }
             SettingControl::Choice(options) => {
@@ -6196,9 +6300,9 @@ impl Render for SuperMenuWindow {
         match self.category {
             Category::Text => {
                 if let Some(launcher) = &self.text_launcher {
-                    let panel_width = 560.0_f32.min((width - EDGE * 2.0).max(1.0));
-                    let panel_height = 500.0_f32.min((height - content_top - EDGE).max(1.0));
-                    let panel_x = strip.x.clamp(EDGE, (width - panel_width - EDGE).max(EDGE));
+                    let panel_width = TEXT_PANEL_SIZE.0.min((width - EDGE * 2.0).max(1.0));
+                    let panel_height = TEXT_PANEL_SIZE.1.min((height - content_top - EDGE).max(1.0));
+                    let panel_x = menu_anchor.0.clamp(EDGE, (width - panel_width - EDGE).max(EDGE));
                     let panel_y = content_top;
                     root = root.child(rsx! {
                         <div id={"super-text-actions-panel"} absolute left={px(panel_x)} top={px(panel_y)}
@@ -6212,7 +6316,7 @@ impl Render for SuperMenuWindow {
                 }
             }
             Category::Clipboard => {
-                let hub = clipboard_hub_rect(size, strip.x, content_top);
+                let hub = clipboard_hub_rect(size, menu_anchor.0, content_top);
                 self.column_rects.borrow_mut().insert(1, hub);
                 root = root
                     .child(self.clipboard_hub(hub, cx))
@@ -6358,7 +6462,63 @@ mod tests {
     }
 
     fn category_strip_rect(anchor: (f32, f32), size: (f32, f32)) -> Rect {
-        super::category_strip_rect(anchor, size, strip_width(&Category::ALL, false))
+        category_layout(anchor, size, None, (300.0, 300.0), strip_width(&Category::ALL, false)).0
+    }
+
+    #[test]
+    fn menu_columns_honor_the_full_configured_font_and_width_range() {
+        let mut config = cliphost_core::extra_settings::MenuGlobalSettings::default();
+        let page = json!({"items":[{"kind":"Command"},{"kind":"Command"}]});
+        let column = Column::from_page(String::new(), "children", 0.0, &page);
+        for (font, width) in [(12.0, 300.0), (25.0, 350.0), (30.0, 500.0)] {
+            config.menu_font_size = font;
+            config.menu_max_width = width;
+            let style = cliphost_core::menu_api::style_from_config(&config);
+            assert_eq!(column_metrics(&style), (width as f32, font as f32));
+            for category in [Category::Favor, Category::Window, Category::File, Category::Bookmarks] {
+                let (w, h) = opening_panel_size(category, &style, &column);
+                assert_eq!(w, width as f32);
+                assert!(h >= 2.0 * (font as f32 * 1.25 + 8.0));
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_window_rows_leave_room_for_both_titles_and_the_hint() {
+        let group = json!({"kind":"Folder", "visual":{"windowGroup":{"app":"Edge","recent":"Example"}}});
+        let page = json!({"items":[group, group, {"kind":"Folder","visual":{"window":{"title":"Other"}}}]});
+        let column = Column::from_page(String::new(), "children", 0.0, &page);
+        let style = json!({"menuFontSize":12, "menuMaxWidth":300, "iconSize":20});
+        let size = opening_panel_size(Category::Window, &style, &column);
+        assert_eq!(size, (300.0, 2.0 * 36.0 + 28.0 + 16.0 + WINDOW_HINT_HEIGHT));
+        assert_eq!(opening_panel_size(Category::File, &style, &column).0, 300.0);
+        assert_eq!(opening_panel_size(Category::Clipboard, &style, &column), CLIPBOARD_PANEL_SIZE);
+        assert_eq!(opening_panel_size(Category::Text, &style, &column), TEXT_PANEL_SIZE);
+    }
+
+    #[test]
+    fn menu_location_centers_the_opening_panel_and_keeps_the_strip_on_screen() {
+        let pointer = (600.0, 400.0);
+        let size = (1920.0, 1080.0);
+        let panel = (300.0, 240.0);
+        for (location, expected) in [
+            (0, pointer), (11, pointer), (10, (450.0, 280.0)), (5, (810.0, 420.0)),
+        ] {
+            for width in [0.0, strip_width(&Category::ALL, true), strip_width(&Category::ALL, false)] {
+                let (strip, x) = category_layout(pointer, size, Some(location), panel, width);
+                assert_eq!((x, content_top(strip)), expected);
+            }
+        }
+        for panel in [panel, TEXT_PANEL_SIZE, CLIPBOARD_PANEL_SIZE, (300.0, 5000.0)] {
+            for pointer in [(0.0, 0.0), size] {
+                let (strip, x) = category_layout(pointer, size, Some(10), panel, strip_width(&Category::ALL, false));
+                let y = content_top(strip);
+                assert!(strip.x >= EDGE && strip.x + strip.width <= size.0 - EDGE);
+                assert!(strip.y >= EDGE && y < size.1 - EDGE);
+                assert_eq!(x, if pointer.0 == 0.0 { EDGE } else { size.0 - EDGE - panel.0 });
+                assert!(y + panel.1.min(size.1 - 2.0 * EDGE - STRIP_HEIGHT - STRIP_CONTENT_GAP) <= size.1 - EDGE);
+            }
+        }
     }
 
     #[test]
@@ -6402,7 +6562,7 @@ mod tests {
         assert_eq!(strip_mode(&Category::ALL, Window, "labels", 360.0), StripMode::Icons);
         assert_eq!(strip_mode(&[File], File, "auto", 900.0), StripMode::Hidden);
         assert_eq!(strip_mode(&[File], File, "labels", 900.0), StripMode::Labels);
-        let hidden = super::category_strip_rect((100., 0.), (900., 600.), 0.);
+        let (hidden, _) = category_layout((100., 0.), (900., 600.), None, (240., 400.), 0.);
         assert_eq!((hidden.width, hidden.height, content_top(hidden)), (0., 0., EDGE));
         let dock = dock_strip_rect(450., (900., 600.), 1, visible.len());
         assert_eq!(dock.x + DOCK_CARD_WIDTH * 1.5 + DOCK_CARD_GAP, 450.);

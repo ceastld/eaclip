@@ -14,6 +14,137 @@ thread_local! { static DECODE_PROBE: RefCell<Option<Box<dyn Fn()>>> = RefCell::n
 pub(super) fn before_decode() { DECODE_PROBE.with(|probe| { if let Some(probe) = probe.borrow().as_ref() { probe(); } }); }
 
 #[test]
+fn clipboard_privacy_targets_are_independent_and_never_enable_collection() {
+    let both = CaptureTargets { history: true, upload: true };
+    for history in [false, true] {
+        for upload in [false, true] {
+            let requested = CaptureTargets { history, upload };
+            assert_eq!(requested.restrict(true, |_| panic!("global exclusion must win")), CaptureTargets::default());
+            assert_eq!(requested.restrict(false, |name| {
+                match name {
+                    "CanIncludeInClipboardHistory" => assert!(history),
+                    "CanUploadToCloudClipboard" => assert!(upload),
+                    _ => panic!("unexpected format {name}"),
+                }
+                true
+            }), requested);
+            assert_eq!(both.restrict(false, |name| match name {
+                "CanIncludeInClipboardHistory" => history,
+                "CanUploadToCloudClipboard" => upload,
+                _ => panic!("unexpected format {name}"),
+            }), requested);
+        }
+    }
+}
+
+#[test]
+fn clipboard_privacy_reads_only_the_leading_dword_from_owned_memory() {
+    use windows::Win32::Foundation::GlobalFree;
+    assert_eq!(permission_value(HANDLE::default()), None);
+    for value in [0u32, 1, 2, u32::MAX] {
+        unsafe {
+            let memory = GlobalAlloc(GMEM_MOVEABLE, 64).unwrap();
+            let pointer = GlobalLock(memory);
+            assert!(!pointer.is_null());
+            std::ptr::write_bytes(pointer.cast::<u8>(), 0xff, 64);
+            pointer.cast::<u32>().write_unaligned(value.to_le());
+            let _ = GlobalUnlock(memory);
+            let read = permission_value(HANDLE(memory.0));
+            let _ = GlobalFree(memory);
+            assert_eq!(read, Some(value));
+        }
+    }
+}
+
+#[test]
+fn clipboard_privacy_blocked_upload_only_forwards_an_empty_invalidation() {
+    let hub = CaptureHub::default();
+    let count = Arc::new(AtomicUsize::new(0));
+    let received = count.clone();
+    hub.set_on_raw_snapshot(move |seq, snapshot| {
+        assert_eq!(seq, 42);
+        assert!(snapshot.exclude_monitor);
+        assert!(snapshot.sync_origin.is_none() && snapshot.text.is_none() && snapshot.html.is_none());
+        assert!(snapshot.png.is_none() && snapshot.files.is_empty());
+        received.fetch_add(1, Ordering::SeqCst);
+    });
+    for history in [false, true] {
+        let blocked = CaptureTargets { history, upload: false };
+        assert!(blocked.upload_observer(42, Some(&hub)).is_none());
+        let permitted = CaptureTargets { history, upload: true };
+        assert!(permitted.upload_observer(43, Some(&hub)).is_some());
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+#[ignore = "requires create-only non-visible private window station; never accesses WinSta0 clipboard"]
+fn clipboard_privacy_private_station_history_and_upload() {
+    assert_eq!(std::env::var("CLIPHOST_RUN_PRIVATE_CLIPBOARD_TESTS").as_deref(), Ok("1"));
+    let station = private_station::PrivateStation::create().expect("Private clipboard required");
+    station.verify_current().unwrap();
+    struct ReaderCleanup;
+    impl Drop for ReaderCleanup { fn drop(&mut self) { release_reader_window(); } }
+    let _cleanup = ReaderCleanup;
+    let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.tmp")).unwrap();
+    let hwnd = reader_window().unwrap();
+    let raw = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let received = raw.clone();
+    let hub = CaptureHub::default();
+    hub.set_raw_enabled(true);
+    hub.set_on_raw_snapshot(move |seq, snapshot| {
+        received.lock().unwrap().push((seq, snapshot.clone()));
+    });
+    let text = "private station only";
+    let bytes = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+    for (history, upload, excluded, expect_history, expect_upload) in [
+        (None, None, false, true, true),
+        (Some(0u32), Some(1u32), false, false, true),
+        (Some(1), Some(0), false, true, false),
+        (Some(0), Some(0), false, false, false),
+        (Some(1), Some(1), false, true, true),
+        (Some(2), None, false, false, true),
+        (None, Some(2), false, true, false),
+        (Some(1), Some(1), true, false, false),
+    ] {
+        station.verify_current().unwrap();
+        unsafe {
+            OpenClipboard(hwnd).unwrap();
+            let _close = Close::new(None);
+            EmptyClipboard().unwrap();
+            publish(CF_UNICODETEXT, &bytes);
+            for (name, value) in [
+                ("CanIncludeInClipboardHistory", history),
+                ("CanUploadToCloudClipboard", upload),
+                (FMT_EXCLUDE, excluded.then_some(0)),
+            ] {
+                if let Some(value) = value {
+                    let format = windows::Win32::System::DataExchange::RegisterClipboardFormatW(&HSTRING::from(name));
+                    assert_ne!(format, 0);
+                    publish(format, &value.to_le_bytes());
+                }
+            }
+        }
+        let flags = (history, upload, excluded);
+        for collect_history in [true, false] {
+            let (seq, record) = capture(dir.path(), "fixture.exe", true, false, "", &|_, _| None,
+                None, Some(&hub), collect_history).unwrap();
+            assert_eq!(record.and_then(|item| item.body_text).as_deref(),
+                (collect_history && expect_history).then_some(text), "history {flags:?}");
+            let mut received = raw.lock().unwrap();
+            assert_eq!(received.len(), 1);
+            let (observed, snapshot) = received.pop().unwrap();
+            assert_eq!(observed, seq);
+            assert_eq!(snapshot.exclude_monitor, !expect_upload, "upload {flags:?}");
+            assert_eq!(snapshot.text.as_deref(), expect_upload.then_some(text), "payload {flags:?}");
+            assert!(snapshot.sync_origin.is_none());
+        }
+        // An explicit local paste is independent of automatic collection.
+        assert_eq!(lan_paste().unwrap().text.as_deref(), Some(text));
+    }
+}
+
+#[test]
 #[ignore = "requires create-only non-visible private window station; never accesses WinSta0 clipboard"]
 fn clipboard_read_safety_private_station_native_capture() {
     assert_eq!(std::env::var("CLIPHOST_RUN_PRIVATE_CLIPBOARD_TESTS").as_deref(), Ok("1"), "Explicit isolated fixture authorization is required");

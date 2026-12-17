@@ -465,7 +465,7 @@ fn dispatch(
         return match result{Ok(value)=>json_ok(value),Err(error)=>json_err(409,&error)};
     }
     if req.method == "GET" && req.path == "/cliplink/v1/info" {
-        return json_ok(host.lan_info());
+        return json_ok(host.lan_info_for_peer(header(req, "Authorization")));
     }
     if req.method == "POST" && req.path == "/cliplink/v1/pair" {
         let body = match parse_json_body(&req.body, MAX_PAIR_JSON_BYTES) {

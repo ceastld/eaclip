@@ -595,7 +595,7 @@ impl Render for LanManagementPage {
             .when(!self.embedded, |caption| caption.child(
                 rsx! {
                     <div text_size={px(12.)} font_weight={FontWeight::SEMIBOLD}>
-                        {tr("局域网互传", "Transfer")}
+                        {tr("设备互传", "Device sharing")}
                     </div>
                 },
             ));
@@ -903,7 +903,7 @@ impl Render for LanManagementPage {
                     gap={px(10.)} text_size={px(13.)} />
             }
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(if first {tr("把内容发到另一台电脑", "Send content to another device")}else{tr("已准备好互传", "Ready to share")}))
-                .child(div().max_w(px(285.)).text_color(color(&t.text_secondary)).child(if first {tr("在两台设备上开启互传，添加设备并完成一次配对。", "Enable sharing on both devices, then add and pair the other device.")}else{tr("输入文字，或添加图片和文件开始发送。", "Type text or add images and files to start sending.")}));
+                .child(div().max_w(px(285.)).text_color(color(&t.text_secondary)).child(if first {tr("在两台电脑上开启互传并登录同一 Alinko 账号，即可自动查找设备。", "Turn on sharing and sign in to the same Alinko account on both computers to find each other.")}else{tr("输入文字，或添加图片和文件开始发送。", "Type text or add images and files to start sending.")}));
             if first {
                 let add = self
                     .control(
@@ -919,8 +919,8 @@ impl Render for LanManagementPage {
                     rsx! {
                         <div text_size={px(11.)} text_color={color(&t.text_muted)}>
                             {tr(
-                            "同一局域网内使用，无需登录。",
-                            "Use on the same LAN. No sign-in required.",
+                            "同一局域网内也可用配对码连接，无需登录。",
+                            "On the same LAN, pair by code without signing in.",
                         )}
                         </div>
                     },
@@ -1725,6 +1725,15 @@ mod history_import_feedback_tests {
     }
 }
 
+fn discovery_summary(account: &str) -> &'static str {
+    match account {
+        "online" => tr("已开启 · 同账号设备和附近设备可发现本机", "On · Visible to your devices and nearby devices"),
+        "connecting" => tr("已开启 · 正在查找同账号设备…", "On · Looking for your devices…"),
+        "offline" => tr("已开启 · 同账号设备发现暂不可用", "On · Account discovery unavailable"),
+        _ => tr("已开启 · 附近设备可发现本机", "On · Visible to nearby devices"),
+    }
+}
+
 fn device_icon(value: &Value) -> &'static str {
     match value["deviceKind"].as_str().unwrap_or_default() {
         "laptop" => "laptop",
@@ -1839,6 +1848,18 @@ fn strict_config(alias: &str, port: &str, enabled: bool) -> Result<Value, String
 #[cfg(test)]
 mod alignment_tests {
     use super::*;
+
+    #[test]
+    fn discovery_summary_only_claims_account_visibility_when_online() {
+        let nearby = discovery_summary("");
+        let online = discovery_summary("online");
+        assert_ne!(nearby, online);
+        assert_eq!(discovery_summary("disabled"), nearby);
+        for state in ["connecting", "offline"] {
+            assert_ne!(discovery_summary(state), online);
+            assert_ne!(discovery_summary(state), nearby);
+        }
+    }
 
     #[test]
     fn rapid_messages_require_same_sender_and_a_forward_thirty_second_window() {
@@ -2464,8 +2485,9 @@ impl LanManagementPage {
         } else {
             // Grouped cards with one row shape (tile / two text lines / trailing action),
             // matching the confirmed `GpuiAlignmentLanStage` drawer.
-            let running = self.status["running"] == true;
+            let running = enabled && self.status["running"] == true;
             let failed = enabled && !running && !text(&self.status, "error").is_empty();
+            let discovery = text(&self.status, "accountDiscovery");
             let pad = if self.companion { 6. } else { 8. };
             let drawer_width = if self.settings_only { f32::from(window.viewport_size().width) - 256. }
                 else { (f32::from(window.viewport_size().width) - pad * 2.).min(398.) };
@@ -2480,14 +2502,16 @@ impl LanManagementPage {
                     .min_h(px(if self.settings_only { 18. } else { 16. })).p(px(2.)).rounded_full().border_0()
                     .flex().items_center().when(enabled, |v| v.justify_end())
                     .bg(if enabled { color(&t.accent) } else { color(&t.border_secondary) })
-                    .tooltip(tooltip(if enabled { tr("关闭局域网互传", "Stop sharing") } else { tr("开启局域网互传", "Start sharing") }.into(), self.tokens.clone(), self.dark))
+                    .tooltip(tooltip(if enabled { tr("关闭设备发现与互传", "Turn off discovery and sharing") } else { tr("开启设备发现与互传", "Turn on discovery and sharing") }.into(), self.tokens.clone(), self.dark))
                     .child(div().size(px(if self.settings_only { 14. } else { 12. })).rounded_full().bg(color(&t.surface)));
                 let (tint, detail) = if running {
-                    (Some(color(&t.accent)), tr("已开启 · 附近设备可以发现此设备", "On · Nearby devices can find this one").to_string())
+                    (Some(color(&t.accent)), discovery_summary(&discovery).to_string())
                 } else if failed {
                     (Some(color(&t.error)), format!("{} · {}", tr("启动失败", "Start failed"), text(&self.status, "error")))
+                } else if enabled {
+                    (None, tr("正在启动设备互传…", "Starting device sharing…").to_string())
                 } else {
-                    (None, tr("已关闭 · 其他设备无法发现此设备", "Off · Other devices can’t find this one").to_string())
+                    (None, tr("已关闭 · 互传和剪贴板同步暂停", "Off · Sharing and clipboard sync paused").to_string())
                 };
                 // Tint by alpha over the surface: an HSLA mix from neutral grey
                 // (hue 0) to the accent would sweep through magenta.
@@ -2496,7 +2520,7 @@ impl LanManagementPage {
                     Some(tint) => (tint.opacity(if failed { 0.40 } else { 0.35 }), tint.opacity(if failed { 0.06 } else { 0.07 })),
                     None => (color(&t.border), gpui::transparent_black()),
                 };
-                let mut text_column = row_text(tr("局域网互传", "Transfer"), detail, t);
+                let mut text_column = row_text(tr("设备发现与互传", "Device discovery and sharing"), detail, t);
                 if failed { text_column = text_column.text_color(color(&t.error)); }
                 body = body.child(
                     div().flex_none().rounded(px(8.)).border_1().border_color(border).bg(color(&t.surface)).overflow_hidden()
@@ -2513,6 +2537,53 @@ impl LanManagementPage {
                 }
             } else {
                 body = body.child(self.sync_global_card(t, window, cx));
+            }
+
+            if !discovery.is_empty() {
+                let devices = self.status["accountDevices"].as_array().cloned().unwrap_or_default();
+                let count = (!devices.is_empty()).then(|| devices.len().to_string());
+                let on = self.status["accountSyncEnabled"] == true;
+                let toggle = self.sync_switch(
+                    "overlay:sync:account".into(), on, true,
+                    Action::Config(json!({"accountSyncEnabled": !on})), t, window, cx,
+                );
+                let detail = match discovery.as_str() {
+                    "disabled" => tr("开启互传后自动查找设备", "Turn on sharing to find devices"),
+                    "offline" => tr("设备服务暂不可用，正在重试", "Device service unavailable. Retrying…"),
+                    "connecting" => tr("正在查找同账号设备…", "Looking for your devices…"),
+                    _ if !on => tr("仅连接设备，不自动传输剪贴板", "Connect without syncing the clipboard"),
+                    _ if self.device_sync["enabled"] != true => tr("剪贴板同步总开关已关闭", "Clipboard sync is paused"),
+                    _ => tr("两端开启后同步上方所选内容", "Enable on both devices to sync selected content"),
+                };
+                let mut linked = card(t).child(device_row()
+                    .child(row_text(tr("同步到同账号设备", "Sync with account devices"), detail, t))
+                    .child(toggle));
+                for peer in &devices {
+                    let id = text(peer, "deviceId");
+                    let blocked = peer["blocked"] == true;
+                    let manual = peer["manual"] == true;
+                    let direct = peer["direct"] == true && (!blocked || manual);
+                    let detail = if manual { tr("已手动配对", "Manually paired") }
+                        else if blocked { tr("已停止自动连接", "Auto-connect off") }
+                        else if direct { tr("已直连", "Connected directly") }
+                        else { tr("账号在线 · 暂未直连", "Online · No direct route") };
+                    let mut row = device_row().border_t_1().border_color(color(&t.border))
+                        .child(self.device_tile(device_icon(peer), Some(direct), t))
+                        .child(row_text(text(peer, "alias"), detail, t));
+                    if !manual {
+                        let label = if blocked { tr("恢复连接", "Reconnect") } else if direct { tr("断开", "Disconnect") } else { tr("忽略", "Ignore") };
+                        let config = if blocked { json!({"accountUnblock":id}) } else { json!({"accountBlock":id}) };
+                        row = row.child(self.control(format!("overlay:account:{id}"), label, !self.busy, t, window, cx,
+                            move |this, window, cx| this.run(Action::Config(config.clone()), window, cx)));
+                    }
+                    linked = linked.child(row);
+                }
+                let hint = if devices.is_empty() {
+                    tr("在另一台电脑登录同一 Alinko 账号，无需输入配对码。", "Sign in to the same Alinko account on another PC. No code needed.")
+                } else {
+                    tr("支持跨网发现。传输需直连，如局域网或 VPN。", "Transfers need a direct route such as LAN or VPN.")
+                };
+                body = body.child(section(heading(tr("同账号设备", "Account devices"), count, t), linked).child(note(hint, 8., t)));
             }
 
             // This device: identity row + pairing code.
@@ -2656,7 +2727,7 @@ impl LanManagementPage {
             );
 
             // Paired devices.
-            let peers = self.peers.iter().filter(|p| p["paired"] == true).cloned().collect::<Vec<_>>();
+            let peers = self.peers.iter().filter(|p| p["paired"] == true && p["accountLinked"] != true).cloned().collect::<Vec<_>>();
             let count = (!peers.is_empty()).then(|| peers.len().to_string());
             let mut paired_card = card(t).w_full().flex_none();
             if peers.is_empty() {
@@ -2708,7 +2779,8 @@ impl LanManagementPage {
                 }
                 paired_card = paired_card.child(group);
             }
-            body = body.child(section(heading(tr("已配对设备", "Paired devices"), count, t), paired_card));
+            let paired_label = if discovery.is_empty() { tr("已配对设备", "Paired devices") } else { tr("手动配对设备", "Manual pairs") };
+            body = body.child(section(heading(paired_label, count, t), paired_card));
             if !self.settings_only {
                 body = body.child(self.received_files_card(t, window, cx));
             }
@@ -2742,7 +2814,7 @@ impl LanManagementPage {
                         .child(field(tr("本机设备名称", "Device name"), self.alias.clone().into_any_element()))
                         .child(field(tr("监听端口", "Port"), self.port.clone().into_any_element()))
                         .child(div().text_size(px(11.)).text_color(color(&t.text_muted))
-                            .child(tr("设备名称供附近设备识别。", "Nearby devices identify this one by its name.")))
+                            .child(tr("其他设备会看到此名称。", "Other devices see this name.")))
                         .child(div().flex().justify_end().child(save)),
                 );
             }
