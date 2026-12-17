@@ -161,6 +161,8 @@ fn configure(
     menu.state["hostDpiScaleY"] = json!(1.);
     menu.state["overlayLeftPx"] = json!(0.);
     menu.state["overlayTopPx"] = json!(0.);
+    menu.state["overlayWidthPx"] = json!(scenario.width);
+    menu.state["overlayHeightPx"] = json!(640.);
     menu.state["anchorScreenX"] = json!(scenario.anchor_x);
     menu.state["anchorScreenY"] = json!(320.);
     let size = (
@@ -557,6 +559,21 @@ fn finish_thumbnail_setting(
     Ok(observation)
 }
 
+/// Click inside the real flyout. Recompute its origin after each click since
+/// switching from five icons to four labelled tabs can move the panel.
+fn click_category_control(
+    handle: WindowHandle<SuperMenuWindow>, offset: (f32, f32), cx: &mut impl gpui::AppContext,
+) -> anyhow::Result<()> {
+    draw(handle, cx)?;
+    let at = handle.update(cx, |menu, window, _| {
+        let size = (f32::from(window.viewport_size().width), f32::from(window.viewport_size().height));
+        let span = menu.settings_span(menu.strip_rect(size));
+        let (x, y) = super::settings_panel_origin(span, size, super::SETTINGS_PANEL_WIDTH);
+        point(px(x + offset.0), px(y + offset.1))
+    })?;
+    dispatch_left_click(handle, at, cx)
+}
+
 fn clip_delete_acceptance_case(
     handle: WindowHandle<SuperMenuWindow>,
     cx: &mut impl gpui::AppContext,
@@ -816,9 +833,37 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
                 let mut checked = finish_thumbnail_setting(handle, &previous, &settings_file, cx)?;
                 checked["isolation"] = cx.update(|cx| isolation(&host, handle, before, cx))??;
                 checked["passed"] = json!(true);
+                open_menu_settings(handle, cx)?;
+                Timer::after(Duration::from_millis(200)).await;
+                click_category_control(handle, (84., 21.), cx)?;
+                ensure!(handle.update(cx, |menu, _, _| menu.settings_general)?, "General tab not selected");
+                // Hide Bookmarks, Favorites, Files and Clipboard. Only hiding
+                // the current Window tab should require a new core session.
+                for offset in [(64., 124.), (272., 90.), (170., 90.), (272., 124.)] {
+                    click_category_control(handle, offset, cx)?;
+                }
+                ensure!(handle.update(cx, |menu, _, _| !menu.busy && menu.visible_categories == [Category::Window, Category::Text])?,
+                    "Editing other tabs reloaded the menu or lost the selection");
+                click_category_control(handle, (64., 90.), cx)?;
+                for _ in 0..100 {
+                    Timer::after(Duration::from_millis(50)).await;
+                    if !handle.update(cx, |menu, _, _| menu.category_task.is_some())? { break; }
+                }
+                ensure!(handle.update(cx, |menu, _, _| menu.settings_open && menu.settings_general
+                    && menu.category == Category::Text && menu.strip_rect(menu.overlay_size()).height == 0.)?,
+                    "Single remaining menu did not replace the active category with its editor still open");
+                click_category_control(handle, (170., 124.), cx)?; // Last tab cannot be unchecked.
+                ensure!(handle.update(cx, |menu, _, _| menu.settings_open && menu.visible_categories == [Category::Text])?,
+                    "Clicking the last tab should keep it selected and the flyout open");
+                click_category_control(handle, (64., 90.), cx)?;
+                let config: Value = serde_json::from_slice(&fs::read(&settings_file)?)?;
+                ensure!(config["VisibleCategories"] == "window,text", "Failed to restore Window from the flyout: {}", config["VisibleCategories"]);
+                handle.update(cx, |menu, _, cx| { menu.retire(cx); cx.notify(); })?;
+                let categories = json!({"name":"in-menu-category-selection","passed":true,
+                    "persisted":config["VisibleCategories"],"isolation":cx.update(|cx| isolation(&host, handle, before, cx))??});
                 {
                     let mut report = result.lock().unwrap();
-                    report["settingsCases"] = json!([checked]);
+                    report["settingsCases"] = json!([checked, categories]);
                     write_report(&report_path, &report)?;
                 }
                 result.lock().unwrap()["uiHandlerRoutingVerified"] = json!(true);
@@ -845,7 +890,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
         report["error"]
     );
     println!(
-        "4 collision/hover, 20 UI handler routing, 1 delete acceptance, 2 successful replies and 1 persisted menu-setting case passed (OS activation not tested): {}",
+        "4 collision/hover, 20 UI handler routing, 1 delete acceptance, 2 successful replies and 2 persisted menu-setting cases passed (OS activation not tested): {}",
         locations.report.display()
     );
     Ok(())

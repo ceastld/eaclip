@@ -246,10 +246,11 @@ pub(crate) fn capture(hwnd_value: isize, path: &Path) -> anyhow::Result<Value> {
 pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
     let (mut output, mut dark) = (None, true);
     let mut scenario = "file".to_string();
+    let mut categories = None;
     let mut args = arguments.into_iter();
     while let Some(key) = args.next() {
         if matches!(key.as_str(), "--help" | "-h") {
-            println!("super_menu_style --output FRESH_ABSOLUTE_REPO_TMP_DIRECTORY [--theme dark|light] [--scenario file|favor|bookmarks|text|clipboard|window-root|window-info|window-management]\nFixed rows; own-HWND PNG; no input or native services.");
+            println!("super_menu_style --output FRESH_ABSOLUTE_REPO_TMP_DIRECTORY [--theme dark|light] [--categories window,file,text] [--scenario file|favor|bookmarks|text|clipboard|window-root|window-info|window-management|window-general-settings]\nFixed rows; own-HWND PNG; no input or native services.");
             return Ok(());
         }
         let value = args
@@ -257,6 +258,11 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
             .with_context(|| format!("{key} requires a value"))?;
         match key.as_str() {
             "--output" => output = Some(PathBuf::from(value)),
+            "--categories" => {
+                let ids: Vec<_> = value.split(',').map(str::to_owned).collect();
+                ensure!(ids.iter().all(|id| cliphost_core::extra_settings::MENU_CATEGORIES.contains(&id.as_str())), "Invalid category");
+                categories = Some(ids);
+            }
             "--scenario" => {
                 ensure!([
                     "file", "favor", "bookmarks", "text", "clipboard",
@@ -280,6 +286,10 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
         HostState::open(AppPaths::from_data_root(run.join("data")), 29065)
             .map_err(|error| anyhow!(error))?,
     );
+    if let Some(ids) = categories {
+        host.settings_form_update(&json!({"configId":"menu_global","values":{"VisibleCategories":ids.join(",")}}))
+            .map_err(|error| anyhow!(error))?;
+    }
     let tokens = DesignTokens::from_json(TOKENS_JSON).map_err(|error| anyhow!(error))?;
     let before = unsafe { GetForegroundWindow().0 as usize };
     let report = Arc::new(Mutex::new(json!({"complete":false,"passed":false,
@@ -293,7 +303,8 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
     // Window rows carry real app and command icons (2026-10-23 design).
     let window_icons = scenario.starts_with("window-");
     Application::new().with_assets(DesignAssets).run(move |cx| {
-        let bounds = Bounds::centered(None, size(px(680.), px(540.)), cx);
+        let viewport = if scenario == "window-general-settings" { (900., 680.) } else { (680., 540.) };
+        let bounds = Bounds::centered(None, size(px(viewport.0), px(viewport.1)), cx);
         let view_host = host.clone();
         let handle = cx.open_window(WindowOptions { titlebar:None, focus:false, show:false,
             is_resizable:false, is_minimizable:false, window_bounds:Some(WindowBounds::Windowed(bounds)),
@@ -302,13 +313,14 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
             .expect("Open isolated menu fixture");
         let setup = handle.update(cx, |menu, window, cx| -> anyhow::Result<()> {
             platform::set_no_activate(window, true).map_err(|error|anyhow!(error))?;
-            platform::set_geometry(window, None, Some((680., 540.))).map_err(|error|anyhow!(error))?;
+            platform::set_geometry(window, None, Some((viewport.0.into(), viewport.1.into()))).map_err(|error|anyhow!(error))?;
             let hwnd = platform::hwnd(window).map_err(|error|anyhow!(error))?;
             // Text session uses only fresh settings and our explicit target;
             // replace every displayed node before showing the fixture.
             menu.host.menu_create_session_ex("text", "", hwnd.0 as i64, hwnd.0 as i64);
             menu.retire(cx);
             menu.state = menu.host.super_menu_state_detail();
+            menu.visible_categories = Category::visible(&menu.state["style"]["visibleCategories"]);
             menu.session = SessionKey::from_state(&menu.state);
             menu.category = match scenario.as_str() {
                 "favor" => Category::Favor,

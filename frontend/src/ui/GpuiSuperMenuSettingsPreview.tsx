@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type Dispatch, type ReactNode
 import { isFileMenuSeparatorLine, moveFileMenuLine } from "../core/fileMenuPaths";
 import { NextIcon } from "./GpuiAlignmentNextStage";
 import { SettingsPreviewGroupHeading } from "./SettingsPreviewGroupHeading";
+import { SuperMenuCategoryPicker } from "./SuperMenuCategoryPicker";
 import { SUPER_MENU_SETTINGS_SECTIONS, type SettingsCopy, type SuperMenuField } from "./gpuiSuperMenuSettingsSamples";
 import "./GpuiSuperMenuSettingsPreview.css";
 
@@ -149,9 +150,16 @@ export function GpuiSuperMenuSettingsPreview({ language, query, anchorRequest, v
         aria-label={`${copy(field.label)} ${copy(["说明", "Help"])}`} aria-expanded={help === field.id}
         onClick={() => setHelp(help === field.id ? null : field.id)}>?</button>}
     </div>
-    {field.kind === "toggle" ? <button id={`super-menu-${field.id}`} type="button" role="switch" aria-label={copy(field.label)}
+    {field.kind === "categories" ? <SuperMenuCategoryPicker language={language}
+      value={String(values[field.id] ?? field.value)} onChange={(next) => onValue(field.id, next)} />
+      : field.kind === "toggle" ? <button id={`super-menu-${field.id}`} type="button" role="switch" aria-label={copy(field.label)}
       aria-checked={Boolean(values[field.id] ?? field.value)} className={`settings-preview-switch${values[field.id] ?? field.value ? " is-on" : ""}`}
       onClick={() => onValue(field.id, !(values[field.id] ?? field.value))}><span /></button>
+      : field.id === "CategoryBarMode" ? <div className="super-menu-bar-modes" role="group" aria-label={copy(field.label)}>
+        {field.options?.map((option) => <button type="button" key={option.value}
+          aria-pressed={(values[field.id] ?? field.value) === option.value}
+          onClick={() => onValue(field.id, option.value)}>{copy(option.label)}</button>)}
+      </div>
       : field.kind === "choice" ? <select id={`super-menu-${field.id}`} className="super-menu-preview-select"
         value={String(values[field.id] ?? field.value)} onChange={(event) => onValue(field.id, event.target.value)}>
         {field.options?.map((option) => <option key={option.value} value={option.value}>{copy(option.label)}</option>)}

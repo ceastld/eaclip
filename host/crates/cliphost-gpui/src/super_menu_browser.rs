@@ -442,6 +442,9 @@ impl SuperMenuWindow {
             return None;
         }
         let above = strip.y - FILE_HINT_ABOVE_GAP - FILE_HINT_HEIGHT >= EDGE;
+        if !above && strip.height == 0.0 {
+            return None;
+        }
         let room_right = size.0 - EDGE - (strip.x + strip.width + FILE_HINT_GAP);
         let room_left = strip.x - FILE_HINT_GAP - EDGE;
         let right = room_right >= 360.0 || room_right >= room_left;

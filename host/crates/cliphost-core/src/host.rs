@@ -9885,7 +9885,10 @@ impl HostState {
 
     /// Unqualified triggers return to the category the user last left.
     fn super_menu_reopen_action(&self) -> &'static str {
-        self.inner.lock().super_menu.last_category.unwrap_or("super")
+        let inner = self.inner.lock();
+        let visible = crate::extra_settings::menu_categories(&inner.extras.menu_global.visible_categories);
+        inner.super_menu.last_category.filter(|id| visible.contains(id))
+            .unwrap_or_else(|| if visible.contains(&"favor") { "super" } else { visible[0] })
     }
 
     #[cfg(test)]
@@ -9932,6 +9935,8 @@ impl HostState {
     }
 
     pub fn menu_create_session_ex(&self, action: &str, files: &str, source_hwnd: i64, target_hwnd: i64) -> Value {
+        // The home page and some launchers explicitly send "super".
+        let action = if action.trim().eq_ignore_ascii_case("super") { self.super_menu_reopen_action() } else { action };
         self.menu_create_session_loading(action, files, source_hwnd, target_hwnd, |host, files| host.menu_build_context(action, files))
     }
 
@@ -10035,7 +10040,11 @@ impl HostState {
             inner.super_menu.dpi_scale_y = overlay.dpi_scale_y;
             inner.super_menu.shown_at = Some(Instant::now());
             inner.super_menu.content_suppress_until = None;
-            if let Some(category) = super_menu_category(action) {
+            // A dedicated command can still open a hidden menu without taking
+            // over the next hotkey or dock invocation.
+            if let Some(category) = super_menu_category(action).filter(|id| {
+                crate::extra_settings::menu_categories(&inner.extras.menu_global.visible_categories).contains(id)
+            }) {
                 inner.super_menu.last_category = Some(category);
             }
             push_chrome(&mut inner, ChromeCommand::ShowSuperMenu);

@@ -9,16 +9,8 @@ import { GpuiAlignmentFileMenuPin, GpuiAlignmentFileMenuTree } from "./GpuiAlign
 import { GpuiAlignmentFileMenuLine } from "./GpuiAlignmentFileMenuLine";
 import { DEFAULT_SUPER_MENU_SETTINGS, SuperMenuSettingsGear, SuperMenuSettingsPanel, type SuperMenuSettings } from "./GpuiAlignmentSuperMenuSettings";
 import "./GpuiAlignmentWindowMenuStage.css";
+import { MENU_CATEGORIES, visibleMenuCategories, type MenuCategoryId as MenuCategory } from "./SuperMenuCategoryPicker";
 
-const MENU_CATEGORIES = [
-  { id: "window", label: "窗口", icon: "all" },
-  { id: "file", label: "文件", icon: "folder-open" },
-  { id: "favor", label: "收藏", icon: "star" },
-  { id: "bookmarks", label: "书签", icon: "list" },
-  { id: "text", label: "文本", icon: "text" },
-  { id: "clipboard", label: "剪贴板", icon: "clipboard" }
-] as const satisfies readonly { id: string; label: string; icon: NextIconName }[];
-type MenuCategory = (typeof MENU_CATEGORIES)[number]["id"];
 const CATEGORY_WHEEL_THRESHOLD = 40;
 const CATEGORY_WHEEL_IDLE_MS = 200;
 const CATEGORY_WHEEL_INTERVAL_MS = 120;
@@ -114,7 +106,6 @@ const FILE_LAYOUT_LABELS: Record<FileLayout, string> = { next: "当前", toggle:
 // confirmed 670×88 bar for comparison.
 type MenuBarLayout = "strip" | "top";
 const STRIP_TOP = 62;
-const STRIP_ICON_ONLY_BELOW = 560;
 const SETTINGS_PANEL_WIDTH = 340;
 const SETTINGS_PANEL_PREFERRED_HEIGHT = 500;
 
@@ -150,6 +141,9 @@ export function GpuiAlignmentWindowMenuStage(): JSX.Element {
   const [menuSettings, setMenuSettings] = useState<SuperMenuSettings>(() => ({ ...DEFAULT_SUPER_MENU_SETTINGS,
     grouping: stageParams.get("windowGroup") === "1", showWindowThumbnail: stageParams.get("windowPreview") === "1", preferInternalBrowser: fileBrowserLayout }));
   const [settingsOpen, setSettingsOpen] = useState(stageParams.get("menuSettings") === "1");
+  const [editingWidth, setEditingWidth] = useState<number | null>(null);
+  const visible = visibleMenuCategories(menuSettings.visibleCategories);
+  const hideStrip = menuBar === "strip" && visible.length === 1 && menuSettings.categoryBarMode === "auto";
   const winKeys = useRef<((event: KeyboardEvent<HTMLElement>) => boolean) | null>(null);
   const categoryRef = useRef<HTMLElement>(null);
   const categoryWheel = useRef({ accumulated: 0, direction: 0, mode: -1, lastEvent: 0, lastSwitch: -Infinity });
@@ -256,15 +250,15 @@ export function GpuiAlignmentWindowMenuStage(): JSX.Element {
       cancelClose();
       setSubmenu(null);
       setCategory((current) => {
-        const index = MENU_CATEGORIES.findIndex((item) => item.id === current);
-        return MENU_CATEGORIES[(index + direction + MENU_CATEGORIES.length) % MENU_CATEGORIES.length].id;
+        const index = visible.findIndex((item) => item.id === current);
+        return visible[(index + direction + visible.length) % visible.length].id;
       });
     };
     // React's delegated wheel listener is passive; the category gesture must
     // not also scroll the surrounding design workbench.
     bar.addEventListener("wheel", onWheel, { passive: false });
     return () => bar.removeEventListener("wheel", onWheel);
-  }, [dismissed, menuBar]);
+  }, [dismissed, menuBar, menuSettings.visibleCategories, hideStrip, fileLayout]);
   useLayoutEffect(() => {
     // The strip sizes to its labels; the settings flyout docks to its right end.
     const width = stripRef.current?.offsetWidth ?? 0;
@@ -280,10 +274,15 @@ export function GpuiAlignmentWindowMenuStage(): JSX.Element {
     setNotice("");
   }
   function cancelClose(): void { clearTimeout(closeTimer.current); }
-  function toggleSettings(open: boolean): void { setSettingsOpen(open); setStageParam("menuSettings", open ? "1" : null); }
+  function toggleSettings(open: boolean): void { setEditingWidth(null); setSettingsOpen(open); setStageParam("menuSettings", open ? "1" : null); }
   function changeSetting<K extends keyof SuperMenuSettings>(key: K, value: SuperMenuSettings[K]): void {
+    if (key === "visibleCategories" || key === "categoryBarMode") setEditingWidth(stripRight - stripLeft);
+    if (key === "visibleCategories") {
+      const next = visibleMenuCategories(String(value));
+      if (!next.some((item) => item.id === category)) changeCategory(next.find((item) => item.id === "favor")?.id ?? next[0].id);
+    }
     setMenuSettings((old) => ({ ...old, [key]: value }));
-    setNotice(`预览：已保存「${String(key)}」并刷新菜单`);
+    setNotice(key === "visibleCategories" || key === "categoryBarMode" ? "分类栏已更新 · 固定样例" : `预览：已保存「${String(key)}」并刷新菜单`);
   }
   function leaveMenus(): void { cancelClose(); closeTimer.current = setTimeout(() => setSubmenu(null), 240); }
   function openMenu(id: string, mode: Submenu["mode"], fromHover = false): void {
@@ -302,7 +301,7 @@ export function GpuiAlignmentWindowMenuStage(): JSX.Element {
     setDismissed(true);
   }
   function reset(): void {
-    cancelClose(); setWindows(SAMPLE_WINDOWS.map((sample) => ({ ...sample }))); setSubmenu(null); setConfirmProcess(null); setDismissed(false); setNotice(""); setClipEpoch((old) => old + 1); changeCategory(category === "clipboard" ? "clipboard" : "window");
+    cancelClose(); setWindows(SAMPLE_WINDOWS.map((sample) => ({ ...sample }))); setSubmenu(null); setConfirmProcess(null); setDismissed(false); setNotice(""); setClipEpoch((old) => old + 1); changeCategory(category === "clipboard" ? "clipboard" : visible[0].id);
   }
   function copy(label: string, value: string): void { setNotice(`预览：复制${label} · ${value}`); }
   function dismissBrowserMenu(): void {
@@ -431,7 +430,10 @@ export function GpuiAlignmentWindowMenuStage(): JSX.Element {
   // 2026-10-28: switching category never moves the strip, and every category's
   // content starts at the same top below it; only widths differ to the right.
   const stripLeft = 12;
-  const stripRight = stripLeft + stripWidth;
+  const stripRight = stripLeft + Math.max(stripWidth, editingWidth ?? 0, category === "file" ? 240 : menuSettings.menuMaxWidth);
+  const labelledWidth = 51 + visible.reduce((sum, item) => sum + (item.id === "clipboard" ? 83 : 70), 0);
+  const iconsOnly = menuSettings.categoryBarMode === "icons" || (menuSettings.categoryBarMode === "auto" && visible.length >= 5)
+    || labelledWidth > size.width - 24;
   // The file target/hint line rides in the strip row instead of pushing the
   // file root 20px lower than the other categories.
   // 2026-10-30 (GPUI `file_hint`): a solid capsule floating 6px above the
@@ -449,7 +451,7 @@ export function GpuiAlignmentWindowMenuStage(): JSX.Element {
     : settingsBeside ? { left: stripRight + 8, top: besideTop, maxHeight: size.height - besideTop - 46 }
     : settingsLeft ? { left: stripLeft - 8 - SETTINGS_PANEL_WIDTH, top: besideTop, maxHeight: size.height - besideTop - 46 }
     : { left: Math.max(12, size.width - SETTINGS_PANEL_WIDTH - 12), top: STRIP_TOP + 48, maxHeight: size.height - STRIP_TOP - 48 - 46 };
-  const categoryTabs = MENU_CATEGORIES.map((item) => <button type="button" role="tab" key={item.id} className={`wt-category${category === item.id ? " is-active" : ""}`}
+  const categoryTabs = visible.map((item) => <button type="button" role="tab" key={item.id} aria-label={item.label} className={`wt-category${category === item.id ? " is-active" : ""}`}
     aria-selected={category === item.id} title={stripBar ? `${item.label}（右键：${item.label}设置）` : item.label} onMouseDown={(event) => event.preventDefault()} onClick={() => changeCategory(item.id)}
     onContextMenu={stripBar ? (event) => { event.preventDefault(); changeCategory(item.id); toggleSettings(true); } : undefined}>
     <NextIcon name={item.icon} size={stripBar ? 15 : 28} /><span>{item.label}</span>
@@ -463,7 +465,7 @@ export function GpuiAlignmentWindowMenuStage(): JSX.Element {
     onPointerDown={(event) => { if (event.target === event.currentTarget) { setSubmenu(null); toggleSettings(false); } }}>
     {dismissed ? <div className="wt-dismissed"><p>超级菜单已收起</p><button type="button" className="wt-reopen" onClick={() => { setDismissed(false); setNotice(""); }}>重新打开</button></div> : <>
       {/* D stands in for the whole screen: its line replaces the menu chrome. */}
-      {category === "file" && fileLayout === "line" ? null : stripBar ? <div className={`wt-strip${size.width < STRIP_ICON_ONLY_BELOW ? " is-icon-only" : ""}`} ref={stripRef} style={{ left: stripLeft, top: STRIP_TOP }}>
+      {hideStrip || (category === "file" && fileLayout === "line") ? null : stripBar ? <div className={`wt-strip${iconsOnly ? " is-icon-only" : ""}`} ref={stripRef} style={{ left: stripLeft, top: STRIP_TOP }}>
         <nav className="wt-categories" role="tablist" aria-label="超级菜单分类" ref={categoryRef}
           onPointerLeave={() => { categoryWheel.current.accumulated = 0; categoryWheel.current.direction = 0; }}>{categoryTabs}</nav>
         <span className="wt-strip-divider" aria-hidden />
@@ -477,7 +479,7 @@ export function GpuiAlignmentWindowMenuStage(): JSX.Element {
         menuFont={menuSettings.menuFontSize} menuWidth={menuSettings.menuMaxWidth} keyHandler={winKeys} stageSize={size}
         onNotice={setNotice} onDismiss={() => setDismissed(true)} />}
       {((category === "file" && fileLayout === "menu") || category === "favor" || category === "bookmarks" || category === "text") && <SampleMenu category={category} settings={menuSettings} stageHeight={size.height} />}
-      {settingsOpen && <SuperMenuSettingsPanel key={category} category={category} settings={menuSettings} onChange={changeSetting} onClose={() => toggleSettings(false)}
+      {settingsOpen && <SuperMenuSettingsPanel category={category} settings={menuSettings} onChange={changeSetting} onClose={() => toggleSettings(false)}
         onLink={(target) => setNotice(target === "dirs" ? "预览：打开自定义目录管理（原「管理自定义目录」按钮）" : target === "bookmarkInstall" ? "预览：打开 OmniTrigger Browser 扩展安装指南" : "预览：打开文本操作管理")}
         onOpenAll={() => setNotice("预览：打开主界面 · 设置 → 超级菜单")}
         style={settingsStyle} />}

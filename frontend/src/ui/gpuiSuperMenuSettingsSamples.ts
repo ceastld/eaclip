@@ -1,11 +1,12 @@
 // Static settings samples from the Rust schemas. No host connection or writes.
+import { ALL_CATEGORIES } from "./SuperMenuCategoryPicker";
 export type SettingsCopy = readonly [string, string];
 
 export type SuperMenuField = {
   id: string;
   label: SettingsCopy;
   description?: SettingsCopy;
-  kind: "toggle" | "number" | "choice" | "text";
+  kind: "toggle" | "number" | "choice" | "text" | "categories";
   value: boolean | number | string;
   min?: number;
   max?: number;
@@ -25,6 +26,13 @@ export const SUPER_MENU_SETTINGS_SECTIONS: SuperMenuSection[] = [
     id: "general",
     label: ["常规", "General"],
     fields: [
+      { id: "VisibleCategories", label: ["显示的分类", "Visible categories"], kind: "categories", value: ALL_CATEGORIES,
+        description: ["选择分类栏和贴顶菜单中的标签，至少保留一项。隐藏不影响单独打开窗口、文件、收藏、书签、文本或剪贴板。",
+          "Choose tabs for the bar and top-edge dock. Keep at least one. Hidden menus can still be opened directly."] },
+      { id: "CategoryBarMode", label: ["分类栏", "Category bar"], kind: "choice", value: "auto",
+        description: ["自动模式下，只有一项时隐藏分类栏，五项及以上只显示图标。可在这里重新开启分类。",
+          "Auto hides the bar for one category and shows only icons for five or more. Restore categories here."],
+        options: [{ value: "auto", label: ["自动", "Auto"] }, { value: "labels", label: ["图文", "Icons & text"] }, { value: "icons", label: ["仅图标", "Icons"] }] },
       {
         id: "MenuFontSize",
         label: ["字体大小", "Font size"],
@@ -85,7 +93,7 @@ export const SUPER_MENU_SETTINGS_SECTIONS: SuperMenuSection[] = [
     label: ["显示条目", "Items"],
     fields: [
       { id: "ShowAdderMenuItem", label: ["显示添加收藏菜单", "Add to favorites"], kind: "toggle", value: true },
-      { id: "ShowBookMarksMenu", label: ["显示浏览器书签", "Browser bookmarks"], kind: "toggle", value: false }
+      { id: "ShowBookMarksMenu", label: ["在收藏中显示书签", "Show bookmarks in Favorites"], kind: "toggle", value: false }
     ]
   },
   {

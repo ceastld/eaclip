@@ -5,6 +5,7 @@ import { applyStoredClipAppearance, clipApi, readStoredClipAppearanceRevision } 
 import { FilterBox } from "./FilterBox";
 import type { ConfigCatalogItemDto, ConfigFormFieldDto, ConfigFormMessageDto, ConfigFormResponse } from "../core/apiClient";
 import { mergeSettingsSaveResponse } from "../core/settingsSaveResponse";
+import { SuperMenuCategoryPicker } from "./SuperMenuCategoryPicker";
 import { CeaClipThemeChangeEvent } from "../core/clipThemePalette";
 import { readThemeDomRevision } from "../core/uiThemeMode";
 import { parseSettingsFormEditorKind, SettingsFormEditorKind } from "../core/settingsFormEditor";
@@ -868,6 +869,11 @@ export function SettingFieldEditor(props: SettingFieldEditorProps): JSX.Element 
   });
   if (custom) {
     return custom;
+  }
+
+  if (configId === "menu_global" && field.key === "VisibleCategories") {
+    return <SuperMenuCategoryPicker language={field.label === "Visible categories" ? "en" : "zh"}
+      value={String(field.value ?? "")} onChange={onChange} />;
   }
 
   if (field.inputType === "boolean") {

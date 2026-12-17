@@ -337,9 +337,31 @@ impl UserSettings {
     }
 }
 
+pub const MENU_CATEGORIES: [&str; 6] = ["window", "file", "favor", "bookmarks", "text", "clipboard"];
+
+fn all_menu_categories() -> String {
+    MENU_CATEGORIES.join(",")
+}
+
+/// Keep the visual order independent of the order in which boxes were checked.
+/// An empty or unrecognized selection must never strand the hotkey.
+pub fn menu_categories(values: &str) -> Vec<&'static str> {
+    let selected: Vec<_> = MENU_CATEGORIES.into_iter()
+        .filter(|id| values.split(',').any(|v| v.trim() == *id)).collect();
+    if selected.is_empty() { MENU_CATEGORIES.to_vec() } else { selected }
+}
+
+fn default_category_bar_mode() -> String {
+    "auto".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct MenuGlobalSettings {
+    #[serde(default = "all_menu_categories")]
+    pub visible_categories: String,
+    #[serde(default = "default_category_bar_mode")]
+    pub category_bar_mode: String,
     pub menu_font_size: f64,
     pub menu_max_width: f64,
     pub max_single_load_count: i32,
@@ -375,6 +397,8 @@ fn default_top_edge_dock_delay() -> i32 {
 impl Default for MenuGlobalSettings {
     fn default() -> Self {
         Self {
+            visible_categories: all_menu_categories(),
+            category_bar_mode: default_category_bar_mode(),
             menu_font_size: 12.0,
             menu_max_width: 300.0,
             max_single_load_count: 15,
@@ -750,6 +774,21 @@ pub fn user_fields(cfg: &UserSettings) -> Vec<Value> {
 
 pub fn menu_global_fields(cfg: &MenuGlobalSettings) -> Vec<Value> {
     vec![
+        {
+            // Form values are scalars. Store stable action IDs independently of the UI language.
+            let mut categories = f("VisibleCategories", tr("显示的分类", "Visible categories"),
+                tr("选择分类栏和贴顶菜单中的标签，至少保留一项。隐藏不影响单独打开窗口、文件、收藏、书签、文本或剪贴板。",
+                    "Choose tabs for the bar and top-edge dock. Keep at least one. Hidden menus can still be opened directly."),
+                "", "text", 0, json!(menu_categories(&cfg.visible_categories).join(",")));
+            categories["stretchControl"] = json!(true);
+            categories
+        },
+        enum_f("CategoryBarMode", tr("分类栏", "Category bar"),
+            tr("自动模式下，只有一项时隐藏分类栏，五项及以上只显示图标。可在这里重新开启分类。",
+                "Auto hides the bar for one category and shows only icons for five or more. Restore categories here."),
+            "", 0, &cfg.category_bar_mode, &[
+                ("auto", Text("自动", "Auto")), ("labels", Text("图文", "Icons & text")), ("icons", Text("仅图标", "Icons")),
+            ]),
         num_f("MenuFontSize", tr("字体大小", "Font size"), "", "", 1, json!(cfg.menu_font_size), 12.0, 30.0, 1.0),
         num_f("MenuMaxWidth", tr("菜单最大宽度", "Max width"), "", "", 2, json!(cfg.menu_max_width), 300.0, 500.0, 10.0),
         num_f(
@@ -781,7 +820,7 @@ pub fn menu_global_fields(cfg: &MenuGlobalSettings) -> Vec<Value> {
         f("ShowAdderMenuItem", tr("显示添加收藏菜单", "Add to favorites"), "", tr("显示条目", "Items"), "boolean", 6, json!(cfg.show_adder_menu_item)),
         f("ShowWindowMenuItem", tr("显示窗口菜单", "Window menu"), "", tr("显示条目", "Items"), "boolean", 7, json!(cfg.show_window_menu_item)),
         f("ExpandWindowMenu", tr("展开窗口菜单", "Expand windows"), "", tr("显示条目", "Items"), "boolean", 8, json!(cfg.expand_window_menu)),
-        f("ShowBookMarksMenu", tr("显示浏览器书签", "Browser bookmarks"), "", tr("显示条目", "Items"), "boolean", 9, json!(cfg.show_book_marks_menu)),
+        f("ShowBookMarksMenu", tr("在收藏中显示书签", "Show bookmarks in Favorites"), "", tr("显示条目", "Items"), "boolean", 9, json!(cfg.show_book_marks_menu)),
         f("Grouping", tr("按进程分组", "Group by process"), "", tr("窗口菜单分组", "Window groups"), "boolean", 10, json!(cfg.grouping)),
         f(
             "QuickLoadSubmenu",
@@ -951,6 +990,12 @@ pub fn apply_user(cfg: &mut UserSettings, values: &Value) {
 }
 
 pub fn apply_menu_global(cfg: &mut MenuGlobalSettings, values: &Value) {
+    if let Some(ids) = values["VisibleCategories"].as_str() {
+        cfg.visible_categories = menu_categories(ids).join(",");
+    }
+    if let Some(mode @ ("auto" | "labels" | "icons")) = values["CategoryBarMode"].as_str() {
+        cfg.category_bar_mode = mode.into();
+    }
     if let Some(id) = take_str(values, "BookmarkBrowserInstanceId")
         .filter(|id| crate::bookmarks::valid_profile_id(id))
     {
@@ -1068,6 +1113,21 @@ mod tests {
         assert!(cfg.prefer_internal_browser, "partial writes must preserve the preference");
         apply_file_menu(&mut cfg, &json!({"PreferInternalBrowser": false}));
         assert!(!cfg.prefer_internal_browser);
+    }
+
+    #[test]
+    fn super_menu_old_and_unrecognized_tabs_remain_reachable() {
+        let mut old = serde_json::to_value(MenuGlobalSettings::default()).unwrap();
+        old.as_object_mut().unwrap().remove("VisibleCategories");
+        old.as_object_mut().unwrap().remove("CategoryBarMode");
+        let mut cfg: MenuGlobalSettings = serde_json::from_value(old).unwrap();
+        assert_eq!(cfg.visible_categories, all_menu_categories());
+        assert_eq!(cfg.category_bar_mode, "auto");
+        for ids in ["", "bad,1"] {
+            apply_menu_global(&mut cfg, &json!({"VisibleCategories":ids,"CategoryBarMode":"bad"}));
+            assert_eq!(cfg.visible_categories, all_menu_categories());
+            assert_eq!(cfg.category_bar_mode, "auto");
+        }
     }
 
     #[test]

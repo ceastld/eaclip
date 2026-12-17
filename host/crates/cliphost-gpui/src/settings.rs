@@ -283,6 +283,7 @@ fn segmented_settings_choice(config_id: &str, key: &str) -> bool {
     matches!((config_id, key),
         ("clip", "DismissBehavior" | "ClipListExecuteMode" | "ClipListLayoutDensity" | "CopyToastPlacement")
         | ("global", "UiLanguage")
+        | ("menu_global", "CategoryBarMode")
         | ("quickPaste", "MouseWheelTrigger"))
 }
 
@@ -392,6 +393,7 @@ fn settings_pages(host: &HostState) -> Vec<(String, String)> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
+    MenuCategories,
     Switch,
     Choice,
     Number,
@@ -440,6 +442,7 @@ fn refresh_schema_message(message: &mut Option<FormMessage>, form: &Value) {
 fn kind(field: &Value) -> Kind {
     let editor = field["formEditor"].as_str().unwrap_or("default");
     match (field["inputType"].as_str().unwrap_or(""), editor) {
+        ("text", _) if field["key"] == "VisibleCategories" => Kind::MenuCategories,
         (_, "hotkey") => Kind::Hotkey,
         (_, "fileMenuPaths") => Kind::Lines,
         (_, "filterItems") => Kind::Tags,
@@ -735,6 +738,7 @@ pub struct SettingsForm {
     slider_search_input: Option<WeakEntity<SearchInput>>,
     color_focus: HashMap<String, FocusHandle>,
     choice_focus: HashMap<String, FocusHandle>,
+    category_focus: Vec<FocusHandle>,
     choice_anchors: HashMap<String, Arc<Mutex<Option<Bounds<Pixels>>>>>,
     choice_popup: Option<SettingsChoiceSession>,
     /// Mutually exclusive with `choice_popup`. Every site that clears one
@@ -1455,6 +1459,7 @@ impl SettingsForm {
             slider_search_input: None,
             color_focus: HashMap::new(),
             choice_focus: HashMap::new(),
+            category_focus: Vec::new(),
             choice_anchors: HashMap::new(),
             choice_popup: None,
             color_popup: None,
@@ -2381,6 +2386,7 @@ impl SettingsForm {
             self.sliders.clear();
             self.color_focus.clear();
             self.choice_focus.clear();
+            self.category_focus.clear();
             self.choice_anchors.clear();
             self.choice_popup = None;
             self.color_popup = None;
@@ -2392,6 +2398,10 @@ impl SettingsForm {
             for field in self.fields.clone() {
                 let key = field["key"].as_str().unwrap_or_default().to_string();
                 match kind(&field) {
+                    Kind::MenuCategories => {
+                        self.category_focus = cliphost_core::extra_settings::MENU_CATEGORIES
+                            .iter().map(|_| cx.focus_handle().tab_stop(true)).collect();
+                    }
                     Kind::Slider => {
                         if let Some(domain) = slider_domain(&field) {
                             let theme = self.tokens.theme(self.dark).clone();
@@ -2662,6 +2672,9 @@ impl SettingsForm {
                 .is_some_and(|keys| !keys.contains(key))
             {
                 continue;
+            }
+            if kind(field) == Kind::MenuCategories {
+                handles.extend(self.category_focus.iter().cloned());
             }
             if let Some(focus) = self
                 .choice_focus
@@ -4086,6 +4099,11 @@ impl SettingsForm {
                 .child(step("+")).into_any_element();
         }
         match kind(field) {
+            Kind::MenuCategories => crate::super_menu::category_picker(
+                &field["value"], t, &self.category_focus, cx, move |this, value, window, cx| {
+                    this.save("VisibleCategories", value, window, cx);
+                },
+            ).into_any_element(),
             Kind::Switch => {
                 if self.list_settings_popover {
                     return self.list_settings_switch(field, t, cx).into_any_element();
@@ -4807,10 +4825,12 @@ impl SettingsForm {
                     | Kind::Folder
                     | Kind::ImageFile
                     | Kind::Lines
+                    | Kind::MenuCategories
                     | Kind::Tags
             )
             || (geometry.stack_controls && matches!(kind(field), Kind::Choice | Kind::Hotkey | Kind::Number))
             || (kind(field) == Kind::Color && geometry.row_inner_width < 320.0)
+            || (self.config_id == "menu_global" && field["key"] == "CategoryBarMode" && geometry.inline_control_width < 250.0)
             || (kind(field) == Kind::Choice
                 && full_width_settings_choice(
                     &self.config_id,
@@ -7879,7 +7899,10 @@ mod tests {
     fn super_menu_field_projection_preserves_every_field_and_separates_window_options() {
         let fields = cliphost_core::extra_settings::menu_global_fields(&Default::default());
         let sections = fields.iter().map(|field| super_menu_field_section(field["key"].as_str().unwrap()).1).collect::<Vec<_>>();
-        assert_eq!(sections.iter().filter(|id| **id == "general").count(), 7);
+        assert_eq!(sections.iter().filter(|id| **id == "general").count(), 9);
+        assert_eq!(kind(&fields[0]), Kind::MenuCategories);
+        assert_eq!(fields[1]["key"], "CategoryBarMode");
+        assert!(segmented_settings_choice("menu_global", "CategoryBarMode"));
         assert_eq!(sections.iter().filter(|id| **id == "items").count(), 3);
         assert_eq!(sections.iter().filter(|id| **id == "windows").count(), 4);
         assert_eq!(super_menu_field_section("FutureSetting").1, "general");

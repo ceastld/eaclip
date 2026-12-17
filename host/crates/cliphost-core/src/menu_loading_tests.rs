@@ -121,6 +121,33 @@ fn super_menu_trigger_reopens_the_last_left_category() {
 }
 
 #[test]
+fn super_menu_custom_tabs_survive_restart_and_skip_hidden_categories() {
+    let (dir, host) = super_menu_fixture();
+    host.execute_verb("menu favor").unwrap();
+    host.settings_form_update(&json!({"configId":"menu_global","values":{
+        "VisibleCategories":"text,file,file,unknown", "CategoryBarMode":"icons",
+        "ShowBookMarksMenu":true
+    }})).unwrap();
+    assert_eq!(host.super_menu_reopen_action(), "file");
+    assert_eq!(host.execute_verb("menu").unwrap()["action"], "file");
+    assert_eq!(host.execute_verb("menu text").unwrap()["action"], "text");
+    assert_eq!(host.execute_verb("menu favor").unwrap()["action"], "favor");
+    assert_eq!(host.execute_verb("menu super").unwrap()["action"], "text");
+    let state = host.super_menu_state_detail();
+    assert_eq!(state["style"]["visibleCategories"], "file,text");
+    assert_eq!(state["style"]["categoryBarMode"], "icons");
+    drop(host);
+
+    let restarted = HostState::open(AppPaths::from_data_root(dir.path().join("data")), 28965).unwrap();
+    assert_eq!(restarted.super_menu_reopen_action(), "file");
+    let form = restarted.settings_form_get(&json!({"configId":"menu_global"})).unwrap();
+    let field = |key: &str| &form["fields"].as_array().unwrap().iter().find(|f| f["key"] == key).unwrap()["value"];
+    assert_eq!(field("VisibleCategories"), "file,text");
+    assert_eq!(field("CategoryBarMode"), "icons");
+    assert_eq!(field("ShowBookMarksMenu"), true);
+}
+
+#[test]
 fn super_menu_category_switch_keeps_the_opening_anchor() {
     let (_dir, host) = super_menu_fixture();
     let created = host.request_super_menu_loading(None, |_, _| Default::default()).unwrap().join().unwrap();

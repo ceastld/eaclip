@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { NextIcon } from "./GpuiAlignmentNextStage";
+import { ALL_CATEGORIES, SuperMenuCategoryPicker, type MenuCategoryId } from "./SuperMenuCategoryPicker";
 import "./GpuiAlignmentSuperMenuSettings.css";
 
 // In-menu settings proposal (2026-10-23). The trailing "设置" row was a WPF
@@ -9,9 +10,9 @@ import "./GpuiAlignmentSuperMenuSettings.css";
 // controls (switch, stepper, segmented) so the NoActivate menu needs no focus.
 // Text fields (file filter) stay in the main settings window.
 
-export type MenuCategoryId = "window" | "file" | "favor" | "bookmarks" | "text" | "clipboard";
-
 export type SuperMenuSettings = {
+  visibleCategories: string;
+  categoryBarMode: "auto" | "labels" | "icons";
   menuFontSize: number;
   menuMaxWidth: number;
   maxSingleLoadCount: number;
@@ -35,6 +36,8 @@ export type SuperMenuSettings = {
 };
 
 export const DEFAULT_SUPER_MENU_SETTINGS: SuperMenuSettings = {
+  visibleCategories: ALL_CATEGORIES,
+  categoryBarMode: "auto",
   menuFontSize: 12,
   menuMaxWidth: 300,
   maxSingleLoadCount: 15,
@@ -138,7 +141,7 @@ function categorySection(category: MenuCategoryId, s: SuperMenuSettings, set: Ch
         <Row label="显示窗口菜单"><Switch label="显示窗口菜单" on={s.showWindowMenuItem} onChange={(on) => set("showWindowMenuItem", on)} /></Row>
         <Row label="直接展开窗口列表" hint="关闭时收进「窗口管理」子菜单" disabled={!s.showWindowMenuItem}>
           <Switch label="直接展开窗口列表" on={s.expandWindowMenu} disabled={!s.showWindowMenuItem} onChange={(on) => set("expandWindowMenu", on)} /></Row>
-        <Row label="显示浏览器书签"><Switch label="显示浏览器书签" on={s.showBookMarksMenu} onChange={(on) => set("showBookMarksMenu", on)} /></Row>
+        <Row label="在收藏中显示书签"><Switch label="在收藏中显示书签" on={s.showBookMarksMenu} onChange={(on) => set("showBookMarksMenu", on)} /></Row>
       </>;
     case "bookmarks": {
       const [browser, profile] = bookmarkSourceParts(s.bookmarkSource);
@@ -198,6 +201,15 @@ export function SuperMenuSettingsPanel({ category, settings, onChange, onClose, 
     </div>
     <div className="sms-body">
       {active === "category" ? categorySection(category, s, onChange, onLink) : <>
+        <Row label="显示的分类" stacked>
+          <SuperMenuCategoryPicker compact value={s.visibleCategories} onChange={(value) => onChange("visibleCategories", value)} />
+        </Row>
+        <Row label="分类栏" stacked hint={s.categoryBarMode === "auto" && !s.visibleCategories.includes(",")
+          ? "分类栏已隐藏，可到「设置 → 超级菜单」重新选择分类"
+          : "自动模式下，只选一项时隐藏分类栏，五项及以上只显示图标"}>
+          <Segmented label="分类栏" value={s.categoryBarMode} onChange={(mode) => onChange("categoryBarMode", mode)}
+            options={[["auto", "自动"], ["labels", "图文"], ["icons", "仅图标"]]} />
+        </Row>
         <Row label="字体大小"><Stepper label="字体大小" value={s.menuFontSize} min={12} max={30} step={1} onChange={(value) => onChange("menuFontSize", value)} /></Row>
         <Row label="菜单宽度"><Stepper label="菜单宽度" value={s.menuMaxWidth} min={300} max={500} step={10} onChange={(value) => onChange("menuMaxWidth", value)} /></Row>
         <Row label="子菜单每批条目" hint="向下滚动时追加同样条数"><Stepper label="子菜单每批条目" value={s.maxSingleLoadCount} min={5} max={50} step={5} onChange={(value) => onChange("maxSingleLoadCount", value)} /></Row>

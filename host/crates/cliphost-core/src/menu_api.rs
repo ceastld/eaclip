@@ -673,6 +673,8 @@ fn page_size_of(cfg: &MenuGlobalSettings) -> usize {
 
 pub fn style_from_config(cfg: &MenuGlobalSettings) -> Value {
     json!({
+        "visibleCategories": cfg.visible_categories,
+        "categoryBarMode": cfg.category_bar_mode,
         "menuFontSize": cfg.menu_font_size,
         "iconSize": icon_size_from_font(cfg.menu_font_size),
         "menuMaxWidth": cfg.menu_max_width,

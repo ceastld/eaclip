@@ -109,9 +109,21 @@ impl Category {
         Self::Clipboard,
     ];
 
-    fn adjacent(self, direction: i32) -> Self {
-        let index = Self::ALL.iter().position(|category| *category == self).unwrap() as i32;
-        Self::ALL[(index + direction).rem_euclid(Self::ALL.len() as i32) as usize]
+    fn visible(value: &Value) -> Vec<Self> {
+        let ids = cliphost_core::extra_settings::menu_categories(value.as_str().unwrap_or_default());
+        Self::ALL.into_iter().filter(|category| ids.contains(&category.action())).collect()
+    }
+
+    fn adjacent(self, visible: &[Self], direction: i32) -> Self {
+        let Some(index) = visible.iter().position(|category| *category == self) else { return self };
+        visible[(index as i32 + direction).rem_euclid(visible.len() as i32) as usize]
+    }
+
+    fn toggled(self, visible: &[Self]) -> Option<Value> {
+        let ids: Vec<_> = Self::ALL.into_iter()
+            .filter(|category| visible.contains(category) != (*category == self))
+            .map(Self::action).collect();
+        (!ids.is_empty()).then(|| json!(ids.join(",")))
     }
 
     fn from_action(value: &Value) -> Self {
@@ -173,6 +185,56 @@ impl Category {
             Self::Clipboard => "clipboard",
         }
     }
+}
+
+/// Shared by the full settings form and the non-activating menu flyout.
+pub(crate) fn category_picker<V: 'static>(
+    value: &Value, t: &crate::preview::ThemeTokens, focus: &[FocusHandle], cx: &Context<V>,
+    change: impl Fn(&mut V, Value, &mut Window, &mut Context<V>) + Copy + 'static,
+) -> gpui::Div {
+    let visible = Category::visible(value);
+    let compact = focus.is_empty();
+    let mut group = div().flex().w_full().flex_wrap().gap(px(6.0));
+    for (index, category) in Category::ALL.into_iter().enumerate() {
+        let checked = visible.contains(&category);
+        let next = category.toggled(&visible);
+        let accent = color(&t.accent);
+        let hover = color(&t.hover);
+        let chip = div().id(SharedString::from(format!("menu-category-{}", category.action())))
+            .flex().flex_none().items_center().justify_center().gap(px(5.0))
+            .h(px(if compact { 28.0 } else { 30.0 })).rounded(px(6.0))
+            .when(compact, |chip| chip.w(px(99.0)))
+            .when(!compact, |chip| chip.px(px(9.0)))
+            .border_1().border_color(if checked { accent.opacity(0.48) } else { color(&t.border) })
+            .bg(color(if checked { &t.tab_active } else { &t.background }))
+            .text_color(color(if checked { &t.text } else { &t.text_secondary }))
+            .text_size(px(if compact { 11.5 } else { 13.0 })).whitespace_nowrap()
+            .child(div().size(px(13.0)).flex_none().flex().items_center().justify_center()
+                .rounded(px(3.0)).border_1().border_color(if checked { accent } else { color(&t.text_muted) })
+                .when(checked, |mark| mark.bg(accent).text_color(gpui::white()).text_size(px(10.0)).child("✓")))
+            .child(category.label())
+            .when_some(focus.get(index), |chip, handle| {
+                let handle = handle.clone();
+                let toggle = next.clone();
+                chip.track_focus(&handle).focus(move |style| style.border_color(accent))
+                    .on_mouse_down(MouseButton::Left, move |_, window, _| handle.focus(window))
+                    .on_key_down(cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
+                        if matches!(event.keystroke.key.as_str(), "space" | "enter") && !event.keystroke.modifiers.modified() {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            if let Some(value) = &toggle { change(view, value.clone(), window, cx); }
+                        }
+                    }))
+            });
+        group = group.child(if let Some(next) = next {
+            chip.cursor_pointer().hover(move |style| style.bg(hover).border_color(accent))
+                .on_click(cx.listener(move |view, _, window, cx| change(view, next.clone(), window, cx)))
+        } else {
+            chip.cursor_default().tooltip(crate::settings::settings_help(
+                tr("至少保留一个分类", "Keep at least one category").into(), t.clone()))
+        });
+    }
+    group
 }
 
 #[derive(Clone, Debug)]
@@ -301,7 +363,7 @@ fn column_rect(
 // 2026-10-28: the overlay covers the monitor but the menu opens at the
 // pointer, so the category strip rides directly above the menu instead of the
 // screen top, and the settings gear is its last cell (ui-design `.wt-strip`,
-// `.sms-gear--strip`). All six categories share one strip.
+// `.sms-gear--strip`). The strip sizes to the selected categories.
 const STRIP_HEIGHT: f32 = 40.0;
 const STRIP_PADDING: f32 = 4.0;
 const STRIP_TAB_HEIGHT: f32 = 30.0;
@@ -314,8 +376,6 @@ const STRIP_LABEL_SIZE: f32 = 12.5;
 /// The 1px divider before the gear plus 4px on either side.
 const STRIP_DIVIDER: f32 = 9.0;
 const STRIP_GEAR: f32 = 30.0;
-/// Below this overlay width the strip shows icons only.
-const STRIP_ICON_ONLY_BELOW: f32 = 560.0;
 /// Strip bottom to every category's first row (the file hint sits beside the strip).
 const STRIP_CONTENT_GAP: f32 = 14.0;
 /// Room kept below the strip, so a pointer near the bottom still gets a menu.
@@ -344,28 +404,50 @@ fn strip_tab_width(category: Category, icon_only: bool) -> f32 {
     }
 }
 
-fn strip_width(icon_only: bool) -> f32 {
-    let tabs: f32 = Category::ALL.iter().map(|category| strip_tab_width(*category, icon_only)).sum();
-    // Padding and the 1px border on both sides.
+fn strip_width(visible: &[Category], icon_only: bool) -> f32 {
+    let tabs: f32 = visible.iter().map(|category| strip_tab_width(*category, icon_only)).sum();
+    // Padding, border and gaps on both sides of the divider.
     (STRIP_PADDING + 1.0) * 2.0
         + tabs
-        + STRIP_TAB_GAP * (Category::ALL.len() - 1) as f32
+        + STRIP_TAB_GAP * (visible.len() + 1) as f32
         + STRIP_DIVIDER
         + STRIP_GEAR
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StripMode { Hidden, Icons, Labels }
+
+fn strip_mode(visible: &[Category], current: Category, mode: &str, width: f32) -> StripMode {
+    // A command targeting a hidden menu opens just that menu.
+    if !visible.contains(&current) || (mode == "auto" && visible.len() == 1) {
+        StripMode::Hidden
+    } else if mode == "icons" || (mode != "labels" && visible.len() >= 5)
+        || strip_width(visible, false) > width - EDGE * 2.0
+    {
+        StripMode::Icons
+    } else {
+        StripMode::Labels
+    }
+}
+
+fn content_top(strip: Rect) -> f32 {
+    if strip.height == 0.0 { strip.y } else { strip.y + strip.height + STRIP_CONTENT_GAP }
 }
 
 /// The strip sits just above the pointer where the menu first opened.
 /// 2026-10-28: it depends on nothing that changes inside one opening (the
 /// host keeps that anchor across category switches, docked file panels
 /// shrink to fit), so clicking it never moves it; menus place around it.
-fn category_strip_rect(anchor: (f32, f32), size: (f32, f32)) -> Rect {
-    let width = strip_width(size.0 < STRIP_ICON_ONLY_BELOW).min((size.0 - EDGE * 2.0).max(1.0));
-    let max_y = size.1 - EDGE - STRIP_MIN_CONTENT - STRIP_CONTENT_GAP - STRIP_HEIGHT;
+fn category_strip_rect(anchor: (f32, f32), size: (f32, f32), strip_width: f32) -> Rect {
+    let width = strip_width.min((size.0 - EDGE * 2.0).max(1.0));
+    let height = if width == 0.0 { 0.0 } else { STRIP_HEIGHT };
+    let overhead = if width == 0.0 { 0.0 } else { STRIP_HEIGHT + STRIP_CONTENT_GAP };
+    let max_y = size.1 - EDGE - STRIP_MIN_CONTENT - overhead;
     Rect {
         x: anchor.0.clamp(EDGE, (size.0 - width - EDGE).max(EDGE)),
-        y: (anchor.1 - STRIP_CONTENT_GAP - STRIP_HEIGHT).clamp(EDGE, max_y.max(EDGE)),
+        y: (anchor.1 - overhead).clamp(EDGE, max_y.max(EDGE)),
         width,
-        height: STRIP_HEIGHT,
+        height,
     }
 }
 
@@ -393,16 +475,16 @@ const DOCK_LEAVE: Duration = Duration::from_millis(450);
 /// Pointer slack around the cards that still counts as on them.
 const DOCK_SLACK: f32 = 24.0;
 
-fn dock_strip_width() -> f32 {
-    let cards = Category::ALL.len() as f32;
+fn dock_strip_width(count: usize) -> f32 {
+    let cards = count as f32;
     cards * DOCK_CARD_WIDTH + (cards - 1.0) * DOCK_CARD_GAP + DOCK_GEAR_GAP + DOCK_GEAR
 }
 
 /// The card of the category the dock opened on (`origin`) sits under the
 /// pointer that rested at the edge, so moving straight down keeps it and the
 /// other cards are a sideways move away. Clamped on screen.
-fn dock_strip_rect(anchor_x: f32, size: (f32, f32), origin: usize) -> Rect {
-    let width = dock_strip_width().min((size.0 - EDGE * 2.0).max(1.0));
+fn dock_strip_rect(anchor_x: f32, size: (f32, f32), origin: usize, count: usize) -> Rect {
+    let width = dock_strip_width(count).min((size.0 - EDGE * 2.0).max(1.0));
     let card_center = origin as f32 * (DOCK_CARD_WIDTH + DOCK_CARD_GAP) + DOCK_CARD_WIDTH / 2.0;
     Rect {
         x: (anchor_x - card_center).clamp(EDGE, (size.0 - width - EDGE).max(EDGE)),
@@ -427,6 +509,18 @@ fn strip_gear_rect(strip: Rect) -> Rect {
     }
 }
 
+/// The compact strip can be narrower than the menu. Protect both, and
+/// retain the previous span while a user unchecks several tabs in a row.
+fn settings_span(strip: Rect, previous: Option<Rect>, root: Option<Rect>) -> Rect {
+    let mut span = previous.unwrap_or(strip);
+    for rect in [Some(strip), root].into_iter().flatten().filter(|rect| rect.width > 0.) {
+        let right = (span.x + span.width).max(rect.x + rect.width);
+        span.x = span.x.min(rect.x);
+        span.width = right - span.x;
+    }
+    span
+}
+
 /// Settings fly out beside the gear, never over the menu below the strip;
 /// without room on either side they drop below the strip at the screen edge.
 /// Beside the strip they may rise above it when the pointer is low.
@@ -444,6 +538,7 @@ fn settings_panel_origin(strip: Rect, size: (f32, f32), width: f32) -> (f32, f32
 
 #[derive(Clone, Copy)]
 enum SettingControl {
+    Categories,
     Switch,
     Stepper { min: f64, max: f64, step: f64 },
     /// (stored value, zh, en)
@@ -480,6 +575,10 @@ const fn hinted(mut spec: SettingSpec, hint: (&'static str, &'static str)) -> Se
 }
 
 const GENERAL_SETTINGS: &[SettingSpec] = &[
+    setting("menu_global", "VisibleCategories", ("显示的分类", "Visible categories"), SettingControl::Categories),
+    hinted(setting("menu_global", "CategoryBarMode", ("分类栏", "Category bar"), SettingControl::Choice(&[
+        ("auto", "自动", "Auto"), ("labels", "图文", "Icons & text"), ("icons", "仅图标", "Icons"),
+    ])), ("自动模式下，只选一项时隐藏分类栏，五项及以上只显示图标", "Auto hides the bar for one tab and uses icons for five or more")),
     setting("menu_global", "MenuFontSize", ("字体大小", "Font size"), SettingControl::Stepper { min: 12.0, max: 30.0, step: 1.0 }),
     setting("menu_global", "MenuMaxWidth", ("菜单宽度", "Menu width"), SettingControl::Stepper { min: 300.0, max: 500.0, step: 10.0 }),
     hinted(setting("menu_global", "MaxSingleLoadCount", ("子菜单每批条目", "Items per load"), SettingControl::Stepper { min: 5.0, max: 50.0, step: 5.0 }),
@@ -532,7 +631,7 @@ const FAVOR_SETTINGS: &[SettingSpec] = &[
         requires: Some("ShowWindowMenuItem"),
         ..setting("menu_global", "ExpandWindowMenu", ("直接展开窗口列表", "Expand window list"), SettingControl::Switch)
     },
-    setting("menu_global", "ShowBookMarksMenu", ("显示浏览器书签", "Browser bookmarks"), SettingControl::Switch),
+    setting("menu_global", "ShowBookMarksMenu", ("在收藏中显示书签", "Show bookmarks in Favorites"), SettingControl::Switch),
 ];
 
 /// Below the 书签来源 picker (`bookmark_source_rows`), 2026-10-30.
@@ -1434,6 +1533,7 @@ pub struct SuperMenuWindow {
     session: Option<SessionKey>,
     state: Value,
     category: Category,
+    visible_categories: Vec<Category>,
     category_wheel: CategoryWheel,
     columns: Vec<Column>,
     status: String,
@@ -1510,6 +1610,7 @@ pub struct SuperMenuWindow {
     kill_confirm: Option<KillConfirm>,
     /// In-menu settings panel; values are the settings form's current fields.
     settings_open: bool,
+    settings_strip: Option<Rect>,
     settings_general: bool,
     settings_values: HashMap<(&'static str, String), Value>,
     settings_reload_pending: bool,
@@ -1541,6 +1642,7 @@ impl SuperMenuWindow {
             session: None,
             state: Value::Null,
             category: Category::Favor,
+            visible_categories: Category::ALL.to_vec(),
             category_wheel: CategoryWheel::default(),
             columns: Vec::new(),
             status: String::new(),
@@ -1558,6 +1660,7 @@ impl SuperMenuWindow {
             window_thumbs: HashMap::new(),
             kill_confirm: None,
             settings_open: false,
+            settings_strip: None,
             settings_general: false,
             settings_values: HashMap::new(),
             settings_reload_pending: false,
@@ -2048,12 +2151,24 @@ impl SuperMenuWindow {
         if key == self.session {
             return;
         }
+        // The host event and the background task can each deliver the new
+        // session first. Restore the settings editor in the shared sync path.
+        let switching = self.category_task.is_some();
+        let next = Category::from_action(&state["action"]);
+        let keep_settings = switching && self.settings_open;
+        let general = self.settings_general && (self.category == next || self.settings_strip.is_some());
+        let settings_strip = self.settings_strip;
+        let pending = std::mem::take(&mut self.settings_reload_pending) && switching;
         let keep_dirs = self.dirs_open
             && self.category == Category::File
-            && Category::from_action(&state["action"]) == Category::File;
+            && next == Category::File;
         self.retire(cx);
         self.session = key;
-        self.category = Category::from_action(&state["action"]);
+        self.category = next;
+        // Additional clicks during a reload are newer than its snapshot.
+        if !pending {
+            self.visible_categories = Category::visible(&state["style"]["visibleCategories"]);
+        }
         self.columns = vec![Column::from_page(
             String::new(),
             "children",
@@ -2075,7 +2190,7 @@ impl SuperMenuWindow {
             self.dock_engaged = false;
         } else if !self.dock_engaged {
             self.dock_epoch = self.dock_epoch.wrapping_add(1);
-            self.dock_origin = Category::ALL.iter().position(|category| *category == self.category).unwrap_or(0);
+            self.dock_origin = self.visible_categories.iter().position(|category| *category == self.category).unwrap_or(0);
             self.dock_leaving = false;
             self.watch_dock(cx);
         }
@@ -2087,6 +2202,14 @@ impl SuperMenuWindow {
         if keep_dirs {
             self.dirs_open = true;
             self.load_dirs(cx);
+        }
+        if keep_settings {
+            self.open_settings();
+            self.settings_general |= general;
+            self.settings_strip = settings_strip;
+        }
+        if pending {
+            self.change_category(self.selected_category(), cx);
         }
         cx.notify();
     }
@@ -2234,30 +2357,18 @@ impl SuperMenuWindow {
                 if menu.category_request != request || menu.session.as_ref() != Some(&key) {
                     return;
                 }
-                menu.category_task = None;
                 menu.busy = false;
                 match result {
                     Ok(_) => {
-                        let keep_settings = menu.settings_open;
-                        let general = menu.settings_general;
-                        let same_category = menu.category == category;
                         let state = menu.host.super_menu_state_detail();
                         menu.sync(state, cx);
-                        if keep_settings {
-                            menu.open_settings();
-                            if same_category {
-                                menu.settings_general = general;
-                            }
-                        }
-                        if std::mem::take(&mut menu.settings_reload_pending) {
-                            menu.change_category(menu.category, cx);
-                        }
                     }
                     Err(error) if menu.current(&key) => {
+                        menu.category_task = None;
                         menu.status = error;
                         cx.notify();
                     }
-                    Err(_) => {}
+                    Err(_) => menu.category_task = None,
                 }
             });
         }));
@@ -4327,6 +4438,7 @@ impl SuperMenuWindow {
 
     fn open_settings(&mut self) {
         self.settings_open = true;
+        self.settings_strip = None;
         self.settings_general = category_settings(self.category).is_empty();
         self.load_setting_values();
     }
@@ -4351,6 +4463,16 @@ impl SuperMenuWindow {
         self.settings_values.get(&(spec.config, spec.key.to_string())).cloned().unwrap_or(Value::Null)
     }
 
+    fn selected_category(&self) -> Category {
+        if self.visible_categories.contains(&self.category) {
+            self.category
+        } else if self.visible_categories.contains(&Category::Favor) {
+            Category::Favor
+        } else {
+            self.visible_categories[0]
+        }
+    }
+
     /// Saves through the settings form (same validation and files as the main
     /// window), then rebuilds the menu so the change shows next to the panel.
     fn set_menu_setting(&mut self, spec: SettingSpec, value: Value, cx: &mut Context<Self>) {
@@ -4359,10 +4481,30 @@ impl SuperMenuWindow {
         match self.host.settings_form_update(&json!({ "configId": spec.config, "values": values })) {
             Ok(_) => {
                 self.load_setting_values();
+                if matches!(spec.key, "VisibleCategories" | "CategoryBarMode") {
+                    // Keep the controls under the pointer while the strip changes
+                    // width. No need to reload folders/bookmarks for a layout edit.
+                    let strip = self.strip_rect(self.overlay_size());
+                    self.settings_strip = Some(self.settings_span(strip));
+                    let saved = self.setting_value(&spec);
+                    if spec.key == "VisibleCategories" {
+                        self.visible_categories = Category::visible(&saved);
+                        self.state["style"]["visibleCategories"] = saved;
+                        self.dock_origin = self.visible_categories.iter()
+                            .position(|category| *category == self.category).unwrap_or(0);
+                        self.category_wheel.clear_pending();
+                    } else {
+                        self.state["style"]["categoryBarMode"] = saved;
+                    }
+                    if !self.busy && self.selected_category() == self.category {
+                        cx.notify();
+                        return;
+                    }
+                }
                 if self.busy {
                     self.settings_reload_pending = true;
                 } else {
-                    self.change_category(self.category, cx);
+                    self.change_category(self.selected_category(), cx);
                     // The rebuild is quick; don't flash the category "加载中…" status.
                     self.status.clear();
                 }
@@ -4492,11 +4634,20 @@ impl SuperMenuWindow {
         )
     }
 
+    fn strip_mode(&self, width: f32) -> StripMode {
+        strip_mode(&self.visible_categories, self.category,
+            self.state["style"]["categoryBarMode"].as_str().unwrap_or("auto"), width)
+    }
+
     fn strip_rect(&self, size: (f32, f32)) -> Rect {
         if self.docked() {
-            return dock_strip_rect(self.overlay_anchor().0, size, self.dock_origin);
+            return dock_strip_rect(self.overlay_anchor().0, size, self.dock_origin, self.visible_categories.len());
         }
-        category_strip_rect(self.overlay_anchor(), size)
+        let width = match self.strip_mode(size.0) {
+            StripMode::Hidden => 0.0,
+            mode => strip_width(&self.visible_categories, mode == StripMode::Icons),
+        };
+        category_strip_rect(self.overlay_anchor(), size, width)
     }
 
     fn docked(&self) -> bool {
@@ -4646,7 +4797,7 @@ impl SuperMenuWindow {
                     cell.top(px(-DOCK_TRAVEL * (1.0 - t))).opacity((local * 2.5).min(1.0))
                 }).into_any_element()
         };
-        for (index, category) in Category::ALL.into_iter().enumerate() {
+        for (index, category) in self.visible_categories.iter().copied().enumerate() {
             let active = category == self.category && self.dock_engaged;
             let card = rsx! {
                 <div flex flex_col flex_none items_center justify_center gap={px(4.0)}
@@ -4705,7 +4856,7 @@ impl SuperMenuWindow {
             .bg(color(&t.surface))
             .on_mouse_down(MouseButton::Left, cx.listener(|menu, _, _, cx| menu.engage_dock(cx)))
             .child(gear);
-        row.child(animate(Category::ALL.len(), gear)).into_any_element()
+        row.child(animate(self.visible_categories.len(), gear)).into_any_element()
     }
 
     /// Every category opens at the same point below the strip's left edge, so
@@ -4713,7 +4864,7 @@ impl SuperMenuWindow {
     /// panels share the root's top edge and fit the height left below it.
     fn menu_anchor(&self, size: (f32, f32)) -> (f32, f32) {
         let strip = self.strip_rect(size);
-        (strip.x, strip.y + strip.height + STRIP_CONTENT_GAP)
+        (strip.x, content_top(strip))
     }
 
     /// Category tabs, a divider and the settings gear in one pill above the menu.
@@ -4724,7 +4875,7 @@ impl SuperMenuWindow {
         let t = self.tokens.theme(self.dark);
         let presentation = self.value_presentation;
         let wheel_key = self.session.clone();
-        let icon_only = size.0 < STRIP_ICON_ONLY_BELOW;
+        let icon_only = self.strip_mode(size.0) == StripMode::Icons;
         let hover = color(&t.hover);
         let mut pill = rsx! {
             <div id={"super-categories"} absolute flex items_center
@@ -4753,10 +4904,11 @@ impl SuperMenuWindow {
                 }
                 if let Some(direction) = menu.category_wheel.step(event.delta, Instant::now()) {
                     menu.content_pointer();
-                    menu.change_category(menu.category.adjacent(direction), cx);
+                    let next = menu.category.adjacent(&menu.visible_categories, direction);
+                    if next != menu.category { menu.change_category(next, cx); }
                 }
             }));
-        for category in Category::ALL {
+        for category in self.visible_categories.iter().copied() {
             let active = category == self.category;
             let mut tab = rsx! {
                 <div flex flex_none items_center gap={px(STRIP_LABEL_GAP)} h={px(STRIP_TAB_HEIGHT)}
@@ -4834,10 +4986,15 @@ impl SuperMenuWindow {
             .into_any_element()
     }
 
+    fn settings_span(&self, strip: Rect) -> Rect {
+        let root = self.column_rects.borrow().get(&0).copied();
+        settings_span(strip, self.settings_strip, root)
+    }
+
     fn settings_panel(&self, strip: Rect, size: (f32, f32), cx: &mut Context<Self>) -> AnyElement {
         let t = self.tokens.theme(self.dark);
         let width = SETTINGS_PANEL_WIDTH.min((size.0 - EDGE * 2.0).max(1.0));
-        let (x, y) = settings_panel_origin(strip, size, width);
+        let (x, y) = settings_panel_origin(self.settings_span(strip), size, width);
         let own = category_settings(self.category);
         let specs = if own.is_empty() || self.settings_general { GENERAL_SETTINGS } else { own };
         let mut head = rsx! {
@@ -4890,8 +5047,8 @@ impl SuperMenuWindow {
             body = body.child(self.setting_row(index, spec, cx));
         }
         let page = match self.category {
-            Category::File => "menu_file",
-            Category::Text => "textAction",
+            Category::File if !self.settings_general => "menu_file",
+            Category::Text if !self.settings_general => "textAction",
             _ => "menu_global",
         };
         let accent = color(&t.accent);
@@ -4961,6 +5118,9 @@ impl SuperMenuWindow {
             </div>
         };
         if let Some(hint) = spec.hint {
+            let hint = if spec.key == "CategoryBarMode" && self.visible_categories.len() == 1 && value == "auto" {
+                ("分类栏已隐藏，可到「设置 → 超级菜单」重新选择分类", "Bar hidden. Restore tabs in Settings → Super menu.")
+            } else { hint };
             label = label.child(rsx! {
                 <div text_size={px(10.5)} line_height={px(14.0)} text_color={color(&t.text_muted)}>{tr(hint.0, hint.1)}</div>
             });
@@ -4973,6 +5133,12 @@ impl SuperMenuWindow {
                 rounded={px(6.0)} />
         };
         match spec.control {
+            SettingControl::Categories => {
+                let choices = category_picker(&value, t, &[], cx, move |menu, value, _, cx| {
+                    menu.set_menu_setting(spec, value, cx);
+                });
+                row.flex_col().items_start().gap(px(6.0)).child(label.w_full()).child(choices).into_any_element()
+            }
             SettingControl::Switch => {
                 let on = value.as_bool() == Some(true);
                 let mut track = rsx! {
@@ -5925,7 +6091,7 @@ impl Render for SuperMenuWindow {
         )
         .absolute()
         .size_full();
-        let content_top = strip.y + strip.height + STRIP_CONTENT_GAP;
+        let content_top = content_top(strip);
         let menu_anchor = self.menu_anchor(size);
         let mut root = div()
             .id("super-menu-overlay")
@@ -6021,7 +6187,9 @@ impl Render for SuperMenuWindow {
         if self.session.is_none() {
             return root;
         }
-        root = root.child(self.category_strip(strip, size, cx));
+        if strip.height > 0.0 {
+            root = root.child(self.category_strip(strip, size, cx));
+        }
         if self.dock_waiting() {
             return root;
         }
@@ -6103,14 +6271,14 @@ mod tests {
     fn the_dock_puts_the_opening_category_under_the_pointer_and_stays_on_screen() {
         let size = (1600.0, 900.0);
         let file = Category::ALL.iter().position(|category| *category == Category::File).unwrap();
-        let middle = dock_strip_rect(800.0, size, file);
+        let middle = dock_strip_rect(800.0, size, file, Category::ALL.len());
         assert_eq!(middle.y, DOCK_TOP);
         let file_left = middle.x + file as f32 * (DOCK_CARD_WIDTH + DOCK_CARD_GAP);
         assert!(file_left < 800.0 && 800.0 < file_left + DOCK_CARD_WIDTH, "the file card is under the pointer");
-        let last = dock_strip_rect(800.0, size, Category::ALL.len() - 1);
+        let last = dock_strip_rect(800.0, size, Category::ALL.len() - 1, Category::ALL.len());
         assert!(last.x < middle.x, "a later card shifts the row left");
-        assert_eq!(dock_strip_rect(0.0, size, file).x, EDGE);
-        let right = dock_strip_rect(1600.0, size, 0);
+        assert_eq!(dock_strip_rect(0.0, size, file, Category::ALL.len()).x, EDGE);
+        let right = dock_strip_rect(1600.0, size, 0, Category::ALL.len());
         assert_eq!(right.x + right.width, 1600.0 - EDGE);
         assert!(on_dock(middle, (800.0, 0.0)), "the resting pointer is on the dock");
         assert!(on_dock(middle, (middle.x - 10.0, middle.y + middle.height + 10.0)));
@@ -6189,6 +6357,10 @@ mod tests {
         assert_eq!(node_icon_spec(&json!({})), None);
     }
 
+    fn category_strip_rect(anchor: (f32, f32), size: (f32, f32)) -> Rect {
+        super::category_strip_rect(anchor, size, strip_width(&Category::ALL, false))
+    }
+
     #[test]
     fn category_strip_rides_above_the_pointer_inside_every_viewport() {
         // Mid-screen: the strip ends just above the pointer, so the menu's
@@ -6208,8 +6380,34 @@ mod tests {
             }
         }
         // Narrow overlays drop the labels; the labelled strip fits the CJK names.
-        assert!(strip_width(true) < strip_width(false));
+        assert!(strip_width(&Category::ALL, true) < strip_width(&Category::ALL, false));
         assert!(strip_label_width("剪贴板") >= STRIP_LABEL_SIZE * 3.0);
+    }
+
+    #[test]
+    fn custom_categories_drive_width_wheel_dock_and_single_menu_layout() {
+        use Category::*;
+        let visible = Category::visible(&json!("clipboard,window,text,text"));
+        assert_eq!(visible, [Window, Text, Clipboard]);
+        assert_eq!(Window.adjacent(&visible, 1), Text);
+        assert_eq!(Window.adjacent(&visible, -1), Clipboard);
+        assert_eq!(Text.toggled(&visible), Some(json!("window,clipboard")));
+        assert_eq!(File.toggled(&visible), Some(json!("window,file,text,clipboard")));
+        assert_eq!(Text.toggled(&[Text]), None);
+        assert_eq!(strip_mode(&visible, Window, "auto", 900.0), StripMode::Labels);
+        assert_eq!(strip_mode(&visible, Window, "icons", 900.0), StripMode::Icons);
+        assert_eq!(strip_mode(&visible, Bookmarks, "labels", 900.0), StripMode::Hidden);
+        assert_eq!(strip_mode(&Category::ALL, Window, "auto", 900.0), StripMode::Icons);
+        assert_eq!(strip_mode(&Category::ALL, Window, "labels", 900.0), StripMode::Labels);
+        assert_eq!(strip_mode(&Category::ALL, Window, "labels", 360.0), StripMode::Icons);
+        assert_eq!(strip_mode(&[File], File, "auto", 900.0), StripMode::Hidden);
+        assert_eq!(strip_mode(&[File], File, "labels", 900.0), StripMode::Labels);
+        let hidden = super::category_strip_rect((100., 0.), (900., 600.), 0.);
+        assert_eq!((hidden.width, hidden.height, content_top(hidden)), (0., 0., EDGE));
+        let dock = dock_strip_rect(450., (900., 600.), 1, visible.len());
+        assert_eq!(dock.x + DOCK_CARD_WIDTH * 1.5 + DOCK_CARD_GAP, 450.);
+        assert_eq!(dock.width, DOCK_CARD_WIDTH * 3. + DOCK_CARD_GAP * 2. + DOCK_GEAR_GAP + DOCK_GEAR);
+        assert!(strip_width(&visible, false) < strip_width(&Category::ALL, false));
     }
 
     #[test]
@@ -6219,10 +6417,10 @@ mod tests {
         let lines = |x, y| gpui::ScrollDelta::Lines(gpui::point(x, y));
         let mut category = Category::Window;
         for expected in [Category::File, Category::Favor, Category::Bookmarks, Category::Text, Category::Clipboard, Category::Window] {
-            category = category.adjacent(wheel.step(lines(0.0, -3.0), now).unwrap());
+            category = category.adjacent(&Category::ALL, wheel.step(lines(0.0, -3.0), now).unwrap());
             assert_eq!(category, expected);
         }
-        assert_eq!(category.adjacent(wheel.step(lines(0.0, 3.0), now).unwrap()), Category::Clipboard);
+        assert_eq!(category.adjacent(&Category::ALL, wheel.step(lines(0.0, 3.0), now).unwrap()), Category::Clipboard);
         assert_eq!(wheel.step(lines(3.0, 0.1), now), None);
         assert_eq!(wheel.step(lines(0.0, f32::NAN), now), None);
     }
@@ -6416,6 +6614,15 @@ mod tests {
 
     #[test]
     fn settings_fly_out_beside_the_strip_without_covering_the_menu() {
+        let short = Rect { x: 24., y: 72., width: 249., height: 40. };
+        let root = Rect { x: 24., y: 126., width: 300., height: 280. };
+        let span = settings_span(short, None, Some(root));
+        assert_eq!(span.width, 300.);
+        let expanded = Rect { width: 344., ..short };
+        let wider = settings_span(expanded, Some(span), Some(root));
+        assert_eq!(wider, expanded);
+        assert_eq!(settings_span(short, Some(wider), Some(root)), wider);
+        assert_eq!(settings_panel_origin(wider, (900., 640.), 340.).0, 376.);
         for size in [(1920.0, 1080.0), (800.0, 600.0), (440.0, 420.0)] {
             for anchor in [(EDGE, 300.0), (size.0 * 0.5, 300.0), (size.0, 300.0)] {
                 let strip = category_strip_rect(anchor, size);

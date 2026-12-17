@@ -13,6 +13,14 @@
 .super-menu-preview-section > .settings-preview-card + .settings-preview-card { margin-top: var(--settings-preview-rowGap); }
 .super-menu-preview-section h3 { margin: 0; color: var(--gpui-text); font-weight: 500; font-size: var(--settings-preview-groupFontSize); }
 .super-menu-preview .settings-preview-row { min-height: var(--settings-preview-rowHeight); }
+.super-menu-preview-row:has(.menu-category-picker) { grid-template-columns: minmax(0, 1fr); }
+.super-menu-bar-modes { display: flex; width: 260px; max-width: 100%; gap: 2px; padding: 3px; border-radius: 8px; border: 1px solid var(--gpui-border); background: var(--gpui-background); }
+.super-menu-bar-modes button { flex: 1; border: 0; padding: 6px 4px; border-radius: 5px; font-size: 13px; white-space: nowrap; color: var(--gpui-textSecondary); background: transparent; }
+.super-menu-bar-modes button[aria-pressed="true"] { color: var(--gpui-text); background: var(--gpui-tabActive); font-weight: 600; }
+@container super-menu-settings (max-width: 610px) {
+  .super-menu-preview-row:has(.super-menu-bar-modes) { grid-template-columns: minmax(0, 1fr); }
+  .super-menu-bar-modes { width: 100%; }
+}
 .super-menu-preview-launch { margin-bottom: var(--settings-preview-rowGap); }
 .super-menu-preview-launch p, .super-menu-preview-text-actions p, .super-menu-preview-muted { margin: var(--settings-preview-groupGap) 0 0; color: var(--gpui-textMuted); font-size: var(--settings-preview-descriptionFontSize); line-height: var(--settings-preview-descriptionLineHeight); }
 .super-menu-preview-launch > button, .super-menu-preview-folder-actions > button, .super-menu-preview-text-actions > button { display: inline-flex; align-items: center; justify-content: center; gap: var(--settings-preview-helpGap); min-height: var(--settings-preview-controlHeight); padding: 0 var(--settings-preview-numberPadding); border: 1px solid var(--gpui-border); border-radius: var(--settings-preview-controlRadius); background: var(--gpui-surface); color: var(--gpui-textSecondary); font-size: var(--settings-preview-descriptionFontSize); }
