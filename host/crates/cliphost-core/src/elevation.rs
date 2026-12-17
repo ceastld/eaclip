@@ -207,7 +207,7 @@ fn prompt_restart_yes_no(owner_hwnd: isize) -> bool {
             MessageBoxW(
                 owner,
                 PCWSTR(text.as_ptr()),
-                w!("BetterClip"),
+                w!("EaClip"),
                 MB_YESNO | MB_ICONQUESTION,
             )
         };

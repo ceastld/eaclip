@@ -102,7 +102,7 @@ export function resolveMainHostTitleBarContextLabel(pathname: string): string {
     return "局域网互传";
   }
 
-  return "BetterClip";
+  return "EaClip";
 }
 
 export function buildMainHostSettingsConfigRoute(configId: string): string {

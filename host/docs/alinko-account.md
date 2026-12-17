@@ -1,11 +1,11 @@
-# BetterClip 的 Alinko 账号
+# EaClip 的 Alinko 账号
 
 Windows GPUI 主界面的首页提供登录和退出。登录后可以单独开启云端收藏。登录本身不会开启同步。用户操作见[设置说明](../../docs/settings.md#alinko-账号)。
 
 ## 登录与会话
 
 - [账号服务](../crates/cliphost-core/src/alinko.rs) 由正常的 GPUI 宿主启动。隔离实例、无界面测试和验收构建不加载真实会话。设置页订阅账号状态，切换页面不会中断登录。
-- [浏览器登录](../crates/cliphost-core/src/alinko/browser.rs) 使用系统默认浏览器、授权码和 PKCE S256。每次申请使用独立的随机 state、nonce 和 verifier。只监听 `127.0.0.1` 的临时端口，回调路径是 `/oauth/callback`。用户取消或 5 分钟内未授权时停止等待。
+- [浏览器登录](../crates/cliphost-core/src/alinko/browser.rs) 在系统默认浏览器打开 `https://alinko.cc/account?app=eaclip`，支持直接登录或在同一页面用邮箱注册。临时端口、state、nonce 和 PKCE S256 挑战值放在 URL 片段中。账号中心固定客户端、权限和本机回调路径，完成授权后仅向本机返回授权码、state 和发行方。每次申请使用独立的随机 state、nonce 和 verifier。只监听 `127.0.0.1` 的临时端口，回调路径是 `/oauth/callback`。用户取消或 5 分钟内未授权时停止等待。
 - [OIDC 校验](../crates/cliphost-core/src/alinko/oauth.rs) 使用固定的 [Alinko 发行方](https://account.alinko.cc/.well-known/openid-configuration)、公开客户端 `eaclip` 和该发行方的 JWKS。校验签名、受众、用户标识、组织、时间和登录请求的绑定。客户端不持有应用密钥，也不接收用户密码。
 - [本机保存](../crates/cliphost-core/src/alinko/vault.rs) 使用 Windows 当前用户 DPAPI，将会话原子写入 `%LOCALAPPDATA%\Alinko\BetterClip\<数据目录摘要>.session`。不同数据目录使用独立的文件和保护上下文。不要把这些文件纳入数据迁移、备份或跨设备同步。
 - 有效会话在启动时直接恢复。临近过期的会话在恢复或请求授权时续期。没有常驻的账号轮询。网络不可用时保留加密会话，失效或身份不一致时停止使用。退出先清除本机凭据，再尝试撤销此应用的授权。
@@ -30,7 +30,7 @@ Windows GPUI 主界面的首页提供登录和退出。登录后可以单独开�
 
 首页、收藏页和专栏收藏共用一个桌面端入口，在默认浏览器中打开 [alinko.cc/favorites](https://alinko.cc/favorites)。网页按 Alinko 主站的登录状态建立会话。服务端按当前版本计算变更，使用与桌面端相同的版本检查和事务。详见[网页编辑器](../../services/favorites/README.md#网页编辑器)。
 
-编辑器和收藏服务随 Alinko 主站发布。OAuth 和桌面同步接口使用账号域名。
+编辑器和收藏服务随 Alinko 主站发布。登录、注册使用主站账号中心。令牌签发、校验、撤销和桌面同步接口继续使用账号服务域名。
 
 在 `host/` 运行以下命令验证本地合并和真实 HTTP 回环。回环测试需要将 `ALINKO_FAVORITES_DIR` 设置为 Alinko 主站检出目录下 `services/favorites` 的绝对路径，使用 Node.js 22 和临时签名、内存数据库。只测试本机逻辑时可省略 `--include-ignored`。
 

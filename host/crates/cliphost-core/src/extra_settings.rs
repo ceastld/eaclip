@@ -636,7 +636,7 @@ pub fn home_global_fields(cfg: &GlobalAppConfig) -> Vec<Value> {
         f(
             "LaunchAtStartup",
             tr("开机自启", "Start at login"),
-            tr("启用后将在当前用户登录 Windows 时自动启动 BetterClip。", "Start BetterClip when the current user signs in to Windows."),
+            tr("启用后将在当前用户登录 Windows 时自动启动 EaClip。", "Start EaClip when the current user signs in to Windows."),
             tr("系统", "System"),
             "boolean",
             1,

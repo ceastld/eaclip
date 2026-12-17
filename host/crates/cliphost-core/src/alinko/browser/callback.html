@@ -21,11 +21,17 @@
         <path d="{symbol}" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
       </svg>
       <div class="logo">
-        <svg viewBox="0 0 48 48" fill="none">
-          <rect x="5" y="5" width="35" height="39" rx="4" fill="#f4c573" stroke="#bf8843" stroke-width="1.5"/>
-          <path d="M15 6h3a4.5 4.5 0 0 1 9 0h3v6H15z" fill="#455669" stroke="#455669" stroke-width="2" stroke-linejoin="round"/>
-          <circle cx="22.5" cy="6.5" r="1.8" fill="#fff"/>
-          <rect x="17" y="20" width="28" height="26" rx="2" fill="#f1f8ff" stroke="#627c93" stroke-width="2" stroke-dasharray="4 2"/>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none">
+          <defs>
+            <linearGradient id="clip" x1="6" y1="2" x2="41" y2="46" gradientUnits="userSpaceOnUse">
+              <stop stop-color="#638aff"/>
+              <stop offset="1" stop-color="#4841d7"/>
+            </linearGradient>
+          </defs>
+          <rect width="48" height="48" rx="13" fill="url(#clip)"/>
+          <rect x="9" y="13" width="19" height="24" rx="4" fill="#73e2e1" transform="rotate(-12 18.5 25)"/>
+          <path d="M16 14a5 5 0 0 1 5-5h12a5 5 0 0 1 5 5v22a1.5 1.5 0 0 1-2.2 1.3L27 32.5l-8.8 4.8A1.5 1.5 0 0 1 16 36Z" fill="#fff"/>
+          <path d="m22 21 3.4 3.4L32 17.8" stroke="#5156ec" stroke-linecap="round" stroke-linejoin="round" stroke-width="3"/>
         </svg>
       </div>
     </div>
@@ -52,7 +58,7 @@
           </svg>
           <div>
             <strong>保持登录状态</strong>
-            <p>允许 BetterClip 在本机自动续期登录凭证。</p>
+            <p>允许 EaClip 在本机自动续期登录凭证。</p>
           </div>
         </div>
       </div>
@@ -67,7 +73,7 @@
         <rect x="3.5" y="8" width="13" height="10" rx="2"/>
         <path d="M6 8V6a4 4 0 1 1 8 0v2"/>
       </svg>
-      <span>Alinko 账号服务 · account.alinko.cc</span>
+      <span>Alinko 账号中心 · alinko.cc/account</span>
     </footer>
   </main>
   <script>{script}</script>

@@ -158,7 +158,7 @@ fn show_prompt(message: &str, ask_restart_explorer: bool, owner_hwnd: isize) -> 
         } else {
             MB_OK | MB_ICONINFORMATION
         };
-        let rc = unsafe { MessageBoxW(owner, PCWSTR(text.as_ptr()), w!("BetterClip"), flags) };
+        let rc = unsafe { MessageBoxW(owner, PCWSTR(text.as_ptr()), w!("EaClip"), flags) };
         ask_restart_explorer && rc == IDYES
     }
     #[cfg(not(windows))]

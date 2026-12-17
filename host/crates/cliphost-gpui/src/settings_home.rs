@@ -321,11 +321,11 @@ impl HomeSettingsPage {
         }
         match self.account_state {
             AccountState::SignedOut(_) => {
-                actions = actions.child(button("alinko-login", tr("登录 Alinko", "Sign in to Alinko"), Account::sign_in)
+                actions = actions.child(button("alinko-login", tr("登录", "Sign in"), Account::sign_in)
                     .bg(accent).border_color(accent).text_color(gpui::white())
                     .tooltip(settings_help(tr(
-                        "登录后可选择开启云端收藏同步。登录不会自动上传剪贴板内容。",
-                        "Sign in to enable optional favorites sync. Signing in does not upload your clipboard."
+                        "可在浏览器中登录或用邮箱注册。登录不会自动上传剪贴板内容。",
+                        "Sign in or register by email in your browser. Signing in does not upload your clipboard."
                     ).into(), t.clone())));
             }
             AccountState::WaitingForBrowser => {
@@ -396,7 +396,7 @@ impl HomeSettingsPage {
                 cloud_summary(&self.cloud_status, self.cloud_saving)
             }
             AccountState::Loading => tr("正在恢复登录…", "Restoring your session…").into(),
-            AccountState::WaitingForBrowser => tr("请在浏览器中完成登录，5 分钟内有效。", "Finish signing in in your browser within 5 minutes.").into(),
+            AccountState::WaitingForBrowser => tr("请在浏览器中登录或注册，5 分钟内有效。", "Sign in or register in your browser within 5 minutes.").into(),
             AccountState::Connecting => tr("正在验证账号…", "Verifying account…").into(),
             AccountState::SigningOut => tr("正在退出…", "Signing out…").into(),
             AccountState::Offline(_) => tr("无法连接 Alinko，已保留本机登录信息。", "Alinko is offline. Your local session is saved.").into(),

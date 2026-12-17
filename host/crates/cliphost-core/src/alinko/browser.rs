@@ -1,5 +1,5 @@
 //! Native authorization code flow. The port and PKCE material live for one attempt.
-use super::{Error, Result, CLIENT_ID, ISSUER};
+use super::{Error, Result, ISSUER};
 use axum::{
     extract::{RawQuery, State},
     http::{header, HeaderMap, StatusCode},
@@ -30,7 +30,7 @@ pub(super) struct Attempt {
     pub verifier: Zeroizing<String>,
     pub nonce: String,
     state: String,
-    host: String,
+    port: u16,
 }
 
 impl Attempt {
@@ -41,29 +41,28 @@ impl Attempt {
             verifier: Zeroizing::new(random()?),
             state: random()?,
             nonce: random()?,
-            host,
+            port,
         })
     }
 
     fn url(&self) -> Url {
-        let mut url = Url::parse(&format!("{ISSUER}/login/oauth/authorize")).unwrap();
+        // The account page supplies the fixed client, scope and loopback path.
+        // Keep per-attempt values out of the web server's request URL.
+        let mut url = Url::parse("https://alinko.cc/account?app=eaclip").unwrap();
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(self.verifier.as_bytes()));
-        url.query_pairs_mut().extend_pairs([
-            ("client_id", CLIENT_ID),
-            ("response_type", "code"),
-            ("redirect_uri", &self.redirect),
-            ("scope", "openid profile offline_access"),
-            ("state", &self.state),
-            ("nonce", &self.nonce),
-            ("code_challenge_method", "S256"),
-            ("code_challenge", &challenge),
-        ]);
+        let fragment = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("port", &self.port.to_string())
+            .append_pair("state", &self.state)
+            .append_pair("nonce", &self.nonce)
+            .append_pair("code_challenge", &challenge)
+            .finish();
+        url.set_fragment(Some(&fragment));
         url
     }
 
     // Unrelated localhost requests must not consume the user's pending login.
     fn parse(&self, host: &str, query: &str) -> Option<Result<String>> {
-        if host != self.host || query.len() > 8192 {
+        if host != format!("127.0.0.1:{}", self.port) || query.len() > 8192 {
             return None;
         }
         let (mut state, mut code, mut error, mut issuer) = (None, None, None, None);
@@ -113,7 +112,7 @@ impl IntoResponse for CallbackPage {
             Self::Received => (
                 StatusCode::OK,
                 "received",
-                "BetterClip 已收到授权",
+                "EaClip 已收到授权",
                 "请返回桌面应用查看登录结果。",
                 "m6.5 12 3.5 3.5 7.5-7.5",
             ),
@@ -121,21 +120,21 @@ impl IntoResponse for CallbackPage {
                 StatusCode::OK,
                 "denied",
                 "未完成授权",
-                "如需登录，请返回 BetterClip 重试。",
+                "如需登录，请返回 EaClip 重试。",
                 "M7 12h10",
             ),
             Self::Invalid => (
                 StatusCode::BAD_REQUEST,
                 "invalid",
                 "登录链接无效",
-                "请从 BetterClip 重新发起登录。",
+                "请从 EaClip 重新发起登录。",
                 "M12 6.5v6m0 4.5v.1",
             ),
             Self::Gone => (
                 StatusCode::GONE,
                 "gone",
                 "登录请求已结束",
-                "请返回 BetterClip 查看结果或重新登录。",
+                "请返回 EaClip 查看结果或重新登录。",
                 "M12 6v6l4 2",
             ),
         };
@@ -246,9 +245,19 @@ mod tests {
         let socket = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let a = Arc::new(Attempt::new(socket.local_addr().unwrap().port()).unwrap());
         let url = a.url();
-        let params: std::collections::HashMap<_, _> = url.query_pairs().collect();
-        assert_eq!(params["code_challenge_method"], "S256");
-        assert_eq!(params["redirect_uri"], a.redirect);
+        assert_eq!(
+            &url[..url::Position::AfterQuery],
+            "https://alinko.cc/account?app=eaclip"
+        );
+        let params: std::collections::HashMap<_, _> =
+            url::form_urlencoded::parse(url.fragment().unwrap().as_bytes()).collect();
+        assert_eq!(params.len(), 4);
+        assert_eq!(params["state"], a.state);
+        assert_eq!(params["nonce"], a.nonce);
+        assert_eq!(
+            format!("http://127.0.0.1:{}/oauth/callback", params["port"]),
+            a.redirect
+        );
         assert_eq!(
             params["code_challenge"],
             URL_SAFE_NO_PAD.encode(Sha256::digest(a.verifier.as_bytes()))
@@ -296,7 +305,7 @@ mod tests {
             .unwrap()
             .to_owned();
         let html = r.text().await.unwrap();
-        assert!(html.contains("<h1>BetterClip 已收到授权</h1>"));
+        assert!(html.contains("<h1>EaClip 已收到授权</h1>"));
         assert!(!html.contains("登录成功"));
         assert!(!html.contains("fixture-code"));
         assert!(!html.contains(&a.state));
@@ -315,7 +324,7 @@ mod tests {
     async fn denial_and_repeated_callback_show_distinct_pages() {
         let attempt = Arc::new(Attempt::new(41234).unwrap());
         let mut headers = HeaderMap::new();
-        headers.insert(header::HOST, attempt.host.parse().unwrap());
+        headers.insert(header::HOST, "127.0.0.1:41234".parse().unwrap());
         let query = format!("state={}&error=fixture-denial", attempt.state);
         let (done, received) = oneshot::channel();
         let cb = Arc::new(Callback {
@@ -348,7 +357,10 @@ mod tests {
     fn denial_requires_matching_state() {
         let a = Attempt::new(41234).unwrap();
         assert_eq!(
-            a.parse(&a.host, &format!("state={}&error=access_denied", a.state)),
+            a.parse(
+                "127.0.0.1:41234",
+                &format!("state={}&error=access_denied", a.state)
+            ),
             Some(Err(Error::Denied))
         );
         assert!(a

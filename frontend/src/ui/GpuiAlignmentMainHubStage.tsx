@@ -23,7 +23,7 @@ type Field = { id: string; page: string; label: Copy; kind: "toggle" | "number" 
 // Transfer conversations stay beside the clipboard window.
 const GROUPS: { label: Copy | null; pages: Page[] }[] = [
   { label: null, pages: [
-    { id: "home", label: ["首页", "Home"], icon: "layout-sidebar", kind: "home", keywords: "概览 状态 快捷 日志 重启 退出 托盘 账号 登录 云端收藏 云端编辑器 容量 Alinko account login cloud favorites cloud editor capacity Quicker overview status" }
+    { id: "home", label: ["首页", "Home"], icon: "layout-sidebar", kind: "home", keywords: "概览 状态 快捷 日志 重启 退出 托盘 账号 登录 邮箱注册 云端收藏 云端编辑器 容量 Alinko account login register sign up cloud favorites cloud editor capacity Quicker overview status" }
   ] },
   { label: ["设置", "Settings"], pages: [
     { id: "global", label: ["全局", "Global"], icon: "sliders", kind: "settings" },
@@ -164,9 +164,9 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
             {copy(["示例用户", "Example user"])}
           </span>}
           <button type="button" className={accountPreview ? "" : "primary"}
-            title={accountPreview ? undefined : copy(["登录后可选择开启云端收藏同步。登录不会自动上传剪贴板内容。", "Sign in to enable optional favorites sync. Signing in does not upload your clipboard."])}
+            title={accountPreview ? undefined : copy(["可在浏览器中登录或用邮箱注册。登录不会自动上传剪贴板内容。", "Sign in or register by email in your browser. Signing in does not upload your clipboard."])}
             onClick={() => { setConfirmMerge(false); setAccountPreview(!accountPreview); }}>
-            {accountPreview ? copy(["退出登录", "Sign out"]) : copy(["登录 Alinko", "Sign in to Alinko"])}
+            {accountPreview ? copy(["退出登录", "Sign out"]) : copy(["登录", "Sign in"])}
           </button>
         </div>
       </div>

@@ -1,4 +1,4 @@
-//! The issuer, client, JWKS and endpoints are fixed by the BetterClip registration.
+//! The issuer, client, JWKS and endpoints are fixed by the EaClip registration.
 //! No client secret, cookies, redirects, or response bodies in diagnostics.
 use super::{browser::Attempt, Error, Identity, Result, Session, CLIENT_ID, ISSUER};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
@@ -177,7 +177,7 @@ pub(super) fn client() -> Result<Client> {
     Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("BetterClip/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("EaClip/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(18))
         .build()
