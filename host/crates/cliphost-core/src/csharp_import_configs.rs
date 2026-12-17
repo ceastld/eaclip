@@ -7,7 +7,7 @@ use std::{
 
 use serde_json::{json, Map, Value};
 
-use crate::dto::{ClipConfigDto, ClipFilterItemDto, ClipListCustomAppearanceDto};
+use crate::dto::{ClipConfigDto, ClipListCustomAppearanceDto};
 use crate::settings_form::QuickPasteConfig;
 
 const WHITELIST: [&str; 4] = [
@@ -87,7 +87,7 @@ pub(crate) fn prepare_configs(
     if let Some(value) = archive.get("ClipFilterConfig.json") {
         result.push(prepared(
             "Configs/ClipFilterConfig.json",
-            &filter_config(value)?,
+            &json!({"FilterItems":crate::config_compat::parse_filters(value)?}),
         )?);
     }
     if let Some(value) = archive.get("QuickPasteConfig.json") {
@@ -268,25 +268,6 @@ fn quick_paste_config(source: &Value) -> Result<Value, String> {
     let config: QuickPasteConfig = serde_json::from_value(value)
         .map_err(|e| format!("QuickPasteConfig 字段类型不兼容：{e}"))?;
     serde_json::to_value(config).map_err(|e| e.to_string())
-}
-
-fn filter_config(source: &Value) -> Result<Value, String> {
-    let rows = field(source, "FilterItems")?.ok_or("ClipFilterConfig 缺少 FilterItems。")?;
-    let rows = rows
-        .as_array()
-        .ok_or("ClipFilterConfig.FilterItems 必须是数组。")?;
-    for row in rows {
-        if !row.is_object() {
-            return Err("ClipFilterConfig.FilterItems 包含非对象项。".into());
-        }
-        let mapped = merge_known(
-            serde_json::to_value(ClipFilterItemDto::default()).map_err(|e| e.to_string())?,
-            row,
-        )?;
-        serde_json::from_value::<ClipFilterItemDto>(mapped)
-            .map_err(|e| format!("剪贴板分类字段类型不兼容：{e}"))?;
-    }
-    Ok(json!({"FilterItems":crate::clip_filter::parse_form_value(&Value::Array(rows.clone()))}))
 }
 
 fn text_action_config(source: &Value) -> Result<Value, String> {
@@ -513,6 +494,41 @@ mod tests {
             fs::read(configs.join("ClipConfig.json")).unwrap(),
             source_bytes
         );
+    }
+
+    #[test]
+    fn csharp_import_configs_accepts_legacy_filter_null_strings_and_preserves_source() {
+        let root = tempfile::tempdir().unwrap();
+        let configs = root.path().join("Configs");
+        fs::create_dir(&configs).unwrap();
+        let path = configs.join("ClipFilterConfig.json");
+        let source = json!({"filterItems":[
+            {"Id":null,"DisplayName":null,"Type":null,"ItemType":4,"Icon":null,"Future":7},
+            {"ID":"docs","displayName":"工作文件","type":null,"ITEMTYPE":8},
+            {"id":null,"DisplayName":"纯文本","type":null}
+        ]});
+        let mut bytes = vec![0xef, 0xbb, 0xbf];
+        bytes.extend(serde_json::to_vec(&source).unwrap());
+        fs::write(&path, &bytes).unwrap();
+
+        let prepared = prepare_configs(root.path(), 0).unwrap();
+        let active = read_prepared(&prepared, "Configs/ClipFilterConfig.json");
+        let rows = &active["FilterItems"];
+        assert_eq!(rows.as_array().unwrap().len(), 3);
+        assert_eq!(rows[0]["type"], "image");
+        assert_eq!(rows[0]["displayName"], "");
+        assert_eq!(rows[0]["icon"], "");
+        assert!(rows[0].get("Future").is_none());
+        assert_eq!(rows[1]["id"], "docs");
+        assert_eq!(rows[1]["type"], "file");
+        assert_eq!(rows[1]["displayName"], "工作文件");
+        assert_eq!(rows[2]["type"], "plaintext");
+        assert_ne!(rows[0]["id"], rows[2]["id"]);
+        assert_eq!(
+            read_prepared(&prepared, "migration/source-configs.json")["ClipFilterConfig.json"],
+            source
+        );
+        assert_eq!(fs::read(path).unwrap(), bytes);
     }
 
     #[test]

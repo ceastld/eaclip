@@ -128,6 +128,32 @@ fn report_json<T: serde::Serialize>(report: &T) -> Value {
 }
 
 #[test]
+fn legacy_filter_null_strings_survive_dry_run_import_and_reopen() {
+    use cliphost_core::{AppPaths, HostState};
+    cliphost_core::clipboard::force_headless(true);
+    let fixture = Fixture::new();
+    let configs = fixture.source.join("Configs");
+    fs::create_dir(&configs).unwrap();
+    fs::write(configs.join("ClipFilterConfig.json"), br#"{"FilterItems":[
+        {"Id":null,"DisplayName":null,"Type":null,"ItemType":4,"Icon":null},
+        {"Id":"docs","DisplayName":"Docs","Type":null,"ItemType":8}
+    ]}"#).unwrap();
+    let original = snapshot(&fixture.source);
+    import_csharp_data(&fixture.source, &fixture.destination, true).unwrap();
+    assert!(!fixture.destination.exists());
+    import_csharp_data(&fixture.source, &fixture.destination, false).unwrap();
+    let paths = AppPaths::from_data_root(fixture.destination.clone());
+    let tabs = HostState::open(paths.clone(), 28965).unwrap().filters_get();
+    assert_eq!(tabs[0]["type"], "image");
+    assert!(!tabs[0]["id"].as_str().unwrap().is_empty());
+    assert_eq!(tabs[1]["id"], "docs");
+    assert_eq!(tabs[1]["type"], "file");
+    assert_eq!(tabs[2]["type"], "url");
+    assert_eq!(HostState::open(paths, 28965).unwrap().filters_get(), tabs);
+    assert_eq!(snapshot(&fixture.source), original);
+}
+
+#[test]
 fn import_preserves_csharp_payloads_tree_metadata_usage_and_copies_shared_image_once() {
     let fixture = Fixture::new();
     let before = snapshot(&fixture.source);

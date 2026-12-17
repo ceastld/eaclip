@@ -54,11 +54,9 @@ pub(crate) fn load_hotkeys(configs: &Path) -> Result<crate::settings_form::Globa
         .map_err(|error| format!("GlobalConfig 快捷键字段不兼容：{error}"))
 }
 
-pub(crate) fn load_filters(path: &Path) -> Result<Vec<crate::dto::ClipFilterItemDto>, String> {
-    let Some(source) = read(path)? else {
-        return Ok(crate::clip_filter::create_default_tabs());
-    };
-    let rows = field(&source, "FilterItems")?
+/// Both in-place startup and staged C# import must accept the same legacy tabs.
+pub(crate) fn parse_filters(source: &Value) -> Result<Vec<crate::dto::ClipFilterItemDto>, String> {
+    let rows = field(source, "FilterItems")?
         .and_then(Value::as_array)
         .ok_or("ClipFilterConfig.FilterItems 必须是数组。")?;
     let defaults = serde_json::to_value(crate::dto::ClipFilterItemDto::default())
@@ -73,7 +71,14 @@ pub(crate) fn load_filters(path: &Path) -> Result<Vec<crate::dto::ClipFilterItem
                 .map_err(|e| format!("剪贴板分类字段不兼容：{e}"))
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let mut tabs = crate::clip_filter::normalize(rows);
+    Ok(crate::clip_filter::normalize(rows))
+}
+
+pub(crate) fn load_filters(path: &Path) -> Result<Vec<crate::dto::ClipFilterItemDto>, String> {
+    let Some(source) = read(path)? else {
+        return Ok(crate::clip_filter::create_default_tabs());
+    };
+    let mut tabs = parse_filters(&source)?;
     let url_default_added = match field(&source, "RustUrlFilterDefaultAdded")? {
         None => false,
         Some(Value::Bool(added)) => *added,
@@ -257,6 +262,8 @@ fn nullable_default(file: &str, key: &str) -> Option<Value> {
             Some(json!(crate::global_hotkey::DEFAULT_FAVOR_TOGGLE))
         }
         ("filemenuconfig.json", "files") => Some(json!("")),
+        // An empty Type lets clip_filter::repair infer the category from ItemType or DisplayName.
+        ("clipfilterconfig.json", "id" | "displayname" | "type" | "icon") => Some(json!("")),
         (
             "clipconfig.json",
             "blacklist"
@@ -666,7 +673,9 @@ fn merge_preserving(file: &str, parent: &str, old: &Value, new: &Value) -> Resul
             .map(|(index, item)| {
                 let id = item
                     .as_object()
-                    .and_then(|obj| obj.get("id").or_else(|| obj.get("Id")));
+                    .and_then(|obj| obj.get("id").or_else(|| obj.get("Id")))
+                    // A null ID cannot identify a row across edits or migrations.
+                    .filter(|id| !id.is_null());
                 let previous = id
                     .and_then(|id| {
                         old.iter()
@@ -934,6 +943,69 @@ mod tests {
         let form = restarted.settings_form_get(&json!({"configId":"global"})).unwrap();
         let field = form["fields"].as_array().unwrap().iter().find(|field| field["key"] == "WindowBackgroundColor").unwrap();
         assert_eq!(field["value"], "#FFABCDEF");
+    }
+
+    #[test]
+    fn legacy_filter_null_strings_allow_host_startup_and_restart() {
+        crate::clipboard::force_headless(true);
+        let dir = fixture_directory();
+        let paths = crate::AppPaths::from_data_root(dir.path().join("data"));
+        paths.ensure().unwrap();
+        let path = paths.configs.join("ClipFilterConfig.json");
+        let rows = json!([
+            {"Id":null, "DisplayName":null, "Type":null, "ItemType":4, "Future":1},
+            {"Id":"docs", "DisplayName":"工作文件", "Type":null, "ItemType":8, "Future":7},
+            {"id":null, "displayName":"纯文本", "type":null, "icon":null}
+        ]);
+        let mut bytes = BOM.to_vec();
+        bytes.extend(serde_json::to_vec(&json!({"FilterItems":rows})).unwrap());
+        fs::write(&path, bytes).unwrap();
+
+        let host = crate::HostState::open(paths.clone(), 28965).unwrap();
+        let tabs = host.filters_get();
+        assert_eq!(tabs.as_array().unwrap().len(), 4);
+        assert!(!tabs[0]["id"].as_str().unwrap().is_empty());
+        assert_eq!(tabs[0]["displayName"], "");
+        assert_eq!(tabs[0]["type"], "image");
+        assert_eq!(tabs[1]["id"], "docs");
+        assert_eq!(tabs[1]["displayName"], "工作文件");
+        assert_eq!(tabs[1]["type"], "file");
+        assert!(!tabs[2]["id"].as_str().unwrap().is_empty());
+        assert_ne!(tabs[0]["id"], tabs[2]["id"]);
+        assert_eq!(tabs[2]["type"], "plaintext");
+        assert_eq!(tabs[2]["icon"], "");
+        assert_eq!(tabs[3]["type"], "url");
+        drop(host);
+
+        let migrated = fs::read(&path).unwrap();
+        assert!(migrated.starts_with(BOM));
+        let saved = parse(&path, &migrated).unwrap();
+        assert_eq!(
+            &saved["FilterItems"].as_array().unwrap()[..3],
+            rows.as_array().unwrap()
+        );
+        let restarted = crate::HostState::open(paths, 28965).unwrap();
+        let reloaded = restarted.filters_get();
+        assert_eq!(reloaded[2]["type"], "plaintext");
+        assert_eq!(reloaded[3]["id"], tabs[3]["id"]);
+        assert_eq!(fs::read(&path).unwrap(), migrated);
+    }
+
+    #[test]
+    fn invalid_filter_field_types_still_fail_without_migrating() {
+        for row in [
+            json!({"Type":42}),
+            json!({"DisplayName":false}),
+            json!({"ItemType":null}),
+            json!({"StarType":null}),
+            json!({"Id":null, "id":"duplicate"}),
+            Value::Null,
+        ] {
+            let (_dir, path) = fixture("ClipFilterConfig.json", &json!({"FilterItems":[row]}), false);
+            let before = fs::read(&path).unwrap();
+            assert!(load_filters(&path).is_err());
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
     }
 
     #[test]
