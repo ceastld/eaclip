@@ -193,41 +193,6 @@ function collapseSeparators(items: SuperMenuNode[]): SuperMenuNode[] {
   return out;
 }
 
-function WindowCardPreview(props: {
-  node: SuperMenuNode;
-  selected: boolean;
-}): JSX.Element {
-  const { node, selected } = props;
-  const hwnd = node.payload?.windowHandle;
-  const [failed, setFailed] = useState(false);
-  const src =
-    !failed && typeof hwnd === "number" && hwnd > 0
-      ? menuApi.windowThumbnailUrl(hwnd, selected ? 420 : 320)
-      : null;
-
-  useEffect(() => {
-    setFailed(false);
-  }, [hwnd, node.id]);
-
-  if (src) {
-    return (
-      <img
-        className="super-hub-card-thumb"
-        src={src}
-        alt=""
-        draggable={false}
-        onError={() => setFailed(true)}
-      />
-    );
-  }
-
-  return (
-    <div className="super-hub-card-icon-fallback">
-      <IconControl file={node.icon} size={56} />
-    </div>
-  );
-}
-
 type SuperHubProps = {
   /** Host-pushed session (often favor/super); hub may replace per-category. */
   seedSession: SuperMenuSessionSnapshot | null;
@@ -1065,7 +1030,7 @@ export function SuperHub(props: SuperHubProps): JSX.Element {
                           </span>
                         </div>
                         <div className="super-hub-card-preview">
-                          <WindowCardPreview node={w} selected={selectedCard} />
+                          <IconControl file={w.icon} size={56} />
                         </div>
                       </div>
                     </div>

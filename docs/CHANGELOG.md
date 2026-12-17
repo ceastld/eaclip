@@ -4,6 +4,12 @@
 
 0.31.18、0.31.19、0.31.20、0.31.22、0.31.25、0.31.27 以及 0.32.9 是未公开发布的候选版本，其内容分别由 0.31.21、0.31.23、0.31.26、0.31.28 和 0.32.10 承接，因此不单独列出。
 
+## 0.32.21（2026-12-17）
+
+[版本说明](../release-notes/rust-v0.32.21.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.21) · Windows x64
+
+- 修复关闭窗口缩略图后仍在后台抓取预览的问题。为避免部分应用出现绘图错误，暂时停用超级菜单的窗口缩略图。剪贴板历史和图片预览不受影响。
+
 ## 0.32.20（2026-12-17）
 
 [版本说明](../release-notes/rust-v0.32.20.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.20) · Windows x64

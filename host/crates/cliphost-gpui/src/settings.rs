@@ -191,7 +191,7 @@ fn super_menu_field_section(key: &str) -> (usize, &'static str, &'static str) {
     match key {
         "ShowSettingItem" | "ShowAdderMenuItem" | "ShowBookMarksMenu" =>
             (1, "items", tr("显示条目", "Items")),
-        "ShowWindowMenuItem" | "ExpandWindowMenu" | "Grouping" | "ShowWindowThumbnail" =>
+        "ShowWindowMenuItem" | "ExpandWindowMenu" | "Grouping" =>
             (2, "windows", tr("窗口菜单", "Window menu")),
         _ => (0, "general", tr("常规", "General")),
     }
@@ -7931,12 +7931,12 @@ mod tests {
         assert_eq!(fields[1]["key"], "CategoryBarMode");
         assert!(segmented_settings_choice("menu_global", "CategoryBarMode"));
         assert_eq!(sections.iter().filter(|id| **id == "items").count(), 3);
-        assert_eq!(sections.iter().filter(|id| **id == "windows").count(), 4);
+        assert_eq!(sections.iter().filter(|id| **id == "windows").count(), 3);
         assert_eq!(super_menu_field_section("FutureSetting").1, "general");
         assert_eq!(super_menu_field_section("TopEdgeDock").1, "general");
         assert_eq!(super_menu_field_section("TopEdgeDockDelay").1, "general");
         assert_eq!(super_menu_field_section("ShowWindowMenuItem").1, "windows");
-        assert_eq!(super_menu_field_section("ShowWindowThumbnail").1, "windows");
+        assert!(fields.iter().all(|field| field["key"] != "ShowWindowThumbnail"));
     }
 
     #[test]

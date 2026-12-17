@@ -103,13 +103,6 @@ export const SUPER_MENU_SETTINGS_SECTIONS: SuperMenuSection[] = [
       { id: "ShowWindowMenuItem", label: ["显示窗口菜单", "Window menu"], kind: "toggle", value: true },
       { id: "ExpandWindowMenu", label: ["展开窗口菜单", "Expand windows"], kind: "toggle", value: true },
       { id: "Grouping", label: ["按进程分组", "Group by process"], kind: "toggle", value: false },
-      {
-        id: "ShowWindowThumbnail",
-        label: ["悬停显示窗口缩略图", "Hover thumbnails"],
-        description: ["提案：在窗口操作菜单顶部显示小尺寸缩略图，默认关闭", "Proposal: a small thumbnail atop the window actions menu; off by default"],
-        kind: "toggle",
-        value: false
-      }
     ]
   },
   {

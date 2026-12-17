@@ -376,7 +376,7 @@ pub struct MenuGlobalSettings {
     pub bookmark_browser_instance_id: String,
     pub grouping: bool,
     pub quick_load_submenu: bool,
-    /// Small window thumbnail atop the window actions submenu (2026-10-23, off by default).
+    /// Retain the stored preference for compatibility while window previews are suspended.
     #[serde(default)]
     pub show_window_thumbnail: bool,
     /// 2026-10-31 top-edge Super menu dock (replaces the file line); a global
@@ -831,15 +831,6 @@ pub fn menu_global_fields(cfg: &MenuGlobalSettings) -> Vec<Value> {
             11,
             json!(cfg.quick_load_submenu),
         ),
-        f(
-            "ShowWindowThumbnail",
-            tr("悬停显示窗口缩略图", "Hover thumbnails"),
-            tr("在窗口操作菜单顶部显示小尺寸缩略图", "Show a small thumbnail atop the window actions menu."),
-            tr("窗口菜单分组", "Window groups"),
-            "boolean",
-            12,
-            json!(cfg.show_window_thumbnail),
-        ),
         f("TopEdgeDock", tr("贴顶超级菜单", "Top-edge Super menu"),
             tr("指针停在屏幕顶边时弹出超级菜单分类按钮，悬停按钮切换菜单；全屏程序时不触发。", "Resting the pointer at the top screen edge shows the Super menu category buttons; hover a button to open its menu. Off while a full-screen program is in front."),
             "", "boolean", 13, json!(cfg.top_edge_dock)),
@@ -1128,6 +1119,19 @@ mod tests {
             assert_eq!(cfg.visible_categories, all_menu_categories());
             assert_eq!(cfg.category_bar_mode, "auto");
         }
+    }
+
+    #[test]
+    fn legacy_window_thumbnail_preference_stays_inert_and_roundtrips() {
+        let mut cfg = MenuGlobalSettings::default();
+        apply_menu_global(&mut cfg, &json!({"ShowWindowThumbnail": true}));
+        let saved = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(saved["ShowWindowThumbnail"], true);
+        let restored: MenuGlobalSettings = serde_json::from_value(saved).unwrap();
+        assert_eq!(crate::menu_api::style_from_config(&restored)["windowThumbnail"], false);
+        let fields = menu_global_fields(&restored);
+        assert!(!fields.iter().any(|field| field["key"] == "ShowWindowThumbnail"));
+        assert!(fields.iter().any(|field| field["key"] == "Grouping"));
     }
 
     #[test]

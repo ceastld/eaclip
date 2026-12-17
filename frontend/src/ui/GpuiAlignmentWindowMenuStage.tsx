@@ -139,7 +139,7 @@ export function GpuiAlignmentWindowMenuStage(): JSX.Element {
   const [windowLayout, setWindowLayout] = useState<"next" | "current">(stageParams.get("windowLayout") === "current" ? "current" : "next");
   // 2026-10-23 in-menu settings: live values replace the trailing "设置" row.
   const [menuSettings, setMenuSettings] = useState<SuperMenuSettings>(() => ({ ...DEFAULT_SUPER_MENU_SETTINGS,
-    grouping: stageParams.get("windowGroup") === "1", showWindowThumbnail: stageParams.get("windowPreview") === "1", preferInternalBrowser: fileBrowserLayout }));
+    grouping: stageParams.get("windowGroup") === "1", preferInternalBrowser: fileBrowserLayout }));
   const [settingsOpen, setSettingsOpen] = useState(stageParams.get("menuSettings") === "1");
   const [editingWidth, setEditingWidth] = useState<number | null>(null);
   const visible = visibleMenuCategories(menuSettings.visibleCategories);
@@ -475,7 +475,7 @@ export function GpuiAlignmentWindowMenuStage(): JSX.Element {
           onPointerLeave={() => { categoryWheel.current.accumulated = 0; categoryWheel.current.direction = 0; }}>{categoryTabs}</nav>
         <SuperMenuSettingsGear open={settingsOpen} onToggle={() => toggleSettings(!settingsOpen)} style={{ left: gearLeft, top: 34 }} />
       </>}
-      {category === "window" && windowLayout === "next" && <GpuiAlignmentWindowMenuNext key={clipEpoch} grouping={menuSettings.grouping} preview={menuSettings.showWindowThumbnail}
+      {category === "window" && windowLayout === "next" && <GpuiAlignmentWindowMenuNext key={clipEpoch} grouping={menuSettings.grouping} preview={false}
         menuFont={menuSettings.menuFontSize} menuWidth={menuSettings.menuMaxWidth} keyHandler={winKeys} stageSize={size}
         onNotice={setNotice} onDismiss={() => setDismissed(true)} />}
       {((category === "file" && fileLayout === "menu") || category === "favor" || category === "bookmarks" || category === "text") && <SampleMenu category={category} settings={menuSettings} stageHeight={size.height} />}

@@ -679,7 +679,7 @@ pub fn style_from_config(cfg: &MenuGlobalSettings) -> Value {
         "iconSize": icon_size_from_font(cfg.menu_font_size),
         "menuMaxWidth": cfg.menu_max_width,
         "showMenuLocation": show_menu_location_code(&cfg.show_menu_location),
-        "windowThumbnail": cfg.show_window_thumbnail,
+        "windowThumbnail": crate::window_thumb::ENABLED && cfg.show_window_thumbnail,
     })
 }
 

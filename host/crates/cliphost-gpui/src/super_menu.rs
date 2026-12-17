@@ -678,8 +678,6 @@ const GENERAL_SETTINGS: &[SettingSpec] = &[
 const WINDOW_SETTINGS: &[SettingSpec] = &[
     hinted(setting("menu_global", "Grouping", ("按进程分组", "Group by process"), SettingControl::Switch),
         ("同一应用的多个窗口合为一组", "Windows of one app share a row")),
-    hinted(setting("menu_global", "ShowWindowThumbnail", ("悬停显示窗口缩略图", "Window thumbnail on hover"), SettingControl::Switch),
-        ("在操作菜单顶部显示小图；Alt+Tab 已有大预览", "A small image atop the actions menu")),
 ];
 
 const FILE_SETTINGS: &[SettingSpec] = &[
@@ -960,6 +958,10 @@ fn window_check(node: &Value) -> bool {
     node["kind"].as_str() == Some("Check")
         && node["role"].as_str().is_some_and(|role| role.starts_with("window-"))
         && node_icon_spec(node).is_some()
+}
+
+fn window_thumbnails_enabled(style: &Value) -> bool {
+    cliphost_core::window_thumb::ENABLED && style["windowThumbnail"].as_bool() == Some(true)
 }
 
 fn window_handle(node: &Value) -> i64 {
@@ -4179,7 +4181,7 @@ impl SuperMenuWindow {
                 .filter(|node| window_visual(node).is_some());
             let thumbnail = window_parent.is_some()
                 && col.collection == "children"
-                && self.state["style"]["windowThumbnail"].as_bool() == Some(true);
+                && window_thumbnails_enabled(&self.state["style"]);
             let window_hint = if self.category != Category::Window || col.items.is_empty() {
                 None
             } else if index == 0 {
@@ -4397,7 +4399,7 @@ impl SuperMenuWindow {
 
     /// Thumbnails for open window-actions submenus, captured off the UI thread.
     fn request_window_thumbs(&mut self, cx: &mut Context<Self>) {
-        if self.category != Category::Window || self.state["style"]["windowThumbnail"].as_bool() != Some(true) {
+        if self.category != Category::Window || !window_thumbnails_enabled(&self.state["style"]) {
             return;
         }
         let mut wanted = Vec::new();
@@ -6825,6 +6827,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn stale_window_style_cannot_enable_previews() {
+        assert!(!window_thumbnails_enabled(&json!({"windowThumbnail": true})));
+        let keys: Vec<_> = category_settings(Category::Window).iter().map(|spec| spec.key).collect();
+        assert!(keys.contains(&"Grouping"));
+        assert!(!keys.contains(&"ShowWindowThumbnail"));
     }
 
     #[test]

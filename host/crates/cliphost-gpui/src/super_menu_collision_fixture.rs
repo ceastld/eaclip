@@ -511,17 +511,19 @@ fn open_menu_settings(
     Ok(())
 }
 
-fn click_thumbnail_setting(
+fn click_grouping_setting(
     handle: WindowHandle<SuperMenuWindow>,
     cx: &mut impl gpui::AppContext,
 ) -> anyhow::Result<Value> {
     draw(handle, cx)?;
     let (at, before) = handle.update(cx, |menu, _, _| -> anyhow::Result<_> {
         let key = menu.session.as_ref().context("No settings menu session")?;
-        let rect = menu.settings_control_bounds.borrow().get(&1).copied()
-            .context("Window-thumbnail switch was not painted")?;
-        let value = menu.settings_values.get(&("menu_global", "ShowWindowThumbnail".to_string()))
-            .and_then(Value::as_bool).context("Missing live thumbnail setting")?;
+        let index = super::WINDOW_SETTINGS.iter().position(|spec| spec.key == "Grouping")
+            .context("Missing grouping switch")?;
+        let rect = menu.settings_control_bounds.borrow().get(&index).copied()
+            .context("Grouping switch was not painted")?;
+        let value = menu.settings_values.get(&("menu_global", "Grouping".to_string()))
+            .and_then(Value::as_bool).context("Missing live grouping setting")?;
         Ok((rect.center(), json!({"sessionId":key.id,"generation":key.generation,"expected":!value})))
     })??;
     dispatch_left_click(handle, at, cx)?;
@@ -578,7 +580,7 @@ fn check_live_dimensions(
     })?
 }
 
-fn finish_thumbnail_setting(
+fn finish_grouping_setting(
     handle: WindowHandle<SuperMenuWindow>,
     before: &Value,
     config_path: &Path,
@@ -588,9 +590,9 @@ fn finish_thumbnail_setting(
     let observation = handle.update(cx, |menu, _, _| {
         let key = menu.session.as_ref();
         json!({"name":"in-menu-switch-persists-and-rebuilds",
-            "expected":before["expected"],"persisted":persisted["ShowWindowThumbnail"],
-            "style":menu.state["style"]["windowThumbnail"],
-            "displayedValue":menu.settings_values.get(&("menu_global", "ShowWindowThumbnail".to_string())),
+            "expected":before["expected"],"persisted":persisted["Grouping"],
+            "windowThumbnail":menu.state["style"]["windowThumbnail"],
+            "displayedValue":menu.settings_values.get(&("menu_global", "Grouping".to_string())),
             "sessionChanged":key.is_some_and(|key| key.id != before["sessionId"].as_str().unwrap_or("")
                 || Some(i64::from(key.generation)) != before["generation"].as_i64()),
             "sessionCurrent":key.is_some_and(|key| menu.current(key)),
@@ -599,9 +601,9 @@ fn finish_thumbnail_setting(
             "scope":"Actual hidden GPUI gear/switch events, settings form, disk JSON and rebuilt core session; no global input or window capture"})
     })?;
     ensure!(observation["persisted"] == before["expected"]
-        && observation["style"] == before["expected"]
+        && observation["windowThumbnail"] == false
         && observation["displayedValue"] == before["expected"],
-        "Settings disk/style/panel values disagree: {observation}");
+        "Grouping did not persist or previews were enabled: {observation}");
     ensure!(observation["sessionChanged"] == true && observation["sessionCurrent"] == true
         && observation["settingsOpen"] == true && observation["generalTab"] == false
         && observation["category"] == "window" && observation["busy"] == false
@@ -873,7 +875,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
                 }
                 open_menu_settings(handle, cx)?;
                 Timer::after(Duration::from_millis(200)).await;
-                let previous = click_thumbnail_setting(handle, cx)?;
+                let previous = click_grouping_setting(handle, cx)?;
                 for _ in 0..100 {
                     Timer::after(Duration::from_millis(50)).await;
                     if !handle.update(cx, |menu, _, _| menu.category_task.is_some())? {
@@ -881,7 +883,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
                     }
                 }
                 draw(handle, cx)?;
-                let mut checked = finish_thumbnail_setting(handle, &previous, &settings_file, cx)?;
+                let mut checked = finish_grouping_setting(handle, &previous, &settings_file, cx)?;
                 checked["isolation"] = cx.update(|cx| isolation(&host, handle, before, cx))??;
                 checked["passed"] = json!(true);
                 open_menu_settings(handle, cx)?;

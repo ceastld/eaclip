@@ -8,6 +8,11 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
+// Suspended after Quicker #43311. WM_PRINT can make another application draw
+// into a process-local DC. Keep all entry points inert, including old clients.
+// dib_bgra is also used for clipboard images and file icons and must stay active.
+pub const ENABLED: bool = false;
+
 const STORE_WIDTH: i32 = 420;
 const LIVE_FRESHNESS: Duration = Duration::from_secs(12);
 const MAX_ENTRIES: usize = 48;
@@ -272,7 +277,7 @@ fn acquire_capture() -> Option<CaptureGuard> {
 }
 
 pub fn try_get_cached_or_capture(hwnd: isize, max_width: i32) -> Option<Vec<u8>> {
-    if hwnd == 0 {
+    if !ENABLED || hwnd == 0 {
         return None;
     }
     if !is_window(hwnd) {
@@ -299,7 +304,7 @@ pub fn try_get_cached_or_capture(hwnd: isize, max_width: i32) -> Option<Vec<u8>>
 
 /// C# `WindowThumbnailCapture.TryWarmCapture`.
 pub fn try_warm_capture(hwnd: isize, min_age: Duration) -> bool {
-    if hwnd == 0 || crate::clipboard::is_headless() || !is_window(hwnd) || is_iconic(hwnd) {
+    if !ENABLED || hwnd == 0 || crate::clipboard::is_headless() || !is_window(hwnd) || is_iconic(hwnd) {
         return false;
     }
     if let Some(existing) = cache().lock().get(&hwnd) {
@@ -316,7 +321,7 @@ pub fn try_warm_capture(hwnd: isize, min_age: Duration) -> bool {
 
 /// C# `WindowThumbnailWarmupHostedService.Suggest`.
 pub fn suggest(hwnd: isize) {
-    if hwnd == 0 || crate::clipboard::is_headless() {
+    if !ENABLED || hwnd == 0 || crate::clipboard::is_headless() {
         return;
     }
     let mut q = priority().lock();
@@ -328,7 +333,7 @@ pub fn suggest(hwnd: isize) {
 
 /// C# `SuggestVisibleWindowList`.
 pub fn suggest_visible_windows() {
-    if crate::clipboard::is_headless() {
+    if !ENABLED || crate::clipboard::is_headless() {
         return;
     }
     prune_dead();
@@ -338,7 +343,7 @@ pub fn suggest_visible_windows() {
 }
 
 pub fn ensure_warmup() {
-    if crate::clipboard::is_headless() {
+    if !ENABLED || crate::clipboard::is_headless() {
         return;
     }
     static STARTED: OnceLock<()> = OnceLock::new();
@@ -1350,12 +1355,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn zero_hwnd_is_empty() {
-        crate::clipboard::force_headless(true);
+    fn suspended_previews_skip_cache_lookup_and_background_work() {
+        // A stale HWND would normally be checked and evicted even in headless mode.
+        let hwnd = -42;
+        super::put(hwnd, vec![1, 2, 3], 420);
         assert!(super::try_get_cached_or_capture(0, 360).is_none());
-        assert!(!super::try_warm_capture(1, Duration::from_secs(20)));
-        super::suggest(1);
+        assert!(super::try_get_cached_or_capture(hwnd, 360).is_none());
+        assert!(super::cache().lock().remove(&hwnd).is_some());
+        assert!(!super::try_warm_capture(hwnd, Duration::ZERO));
+        super::suggest(hwnd);
         super::suggest_visible_windows();
         super::ensure_warmup();
+        assert!(super::priority().lock().is_empty());
     }
 }

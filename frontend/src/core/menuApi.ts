@@ -125,12 +125,6 @@ export const menuApi = {
     );
   },
 
-  /** Window preview JPEG; host may serve last cached frame when minimized. */
-  windowThumbnailUrl(hwnd: number, maxWidth = 360): string {
-    const base = getApiBase();
-    return `${base}/menu/window-thumbnail?hwnd=${encodeURIComponent(String(hwnd))}&w=${encodeURIComponent(String(maxWidth))}`;
-  },
-
   closeSession(sessionId: string): Promise<void> {
     return menuRequest<void>(`/menu/sessions/${encodeURIComponent(sessionId)}`, {
       method: "DELETE"

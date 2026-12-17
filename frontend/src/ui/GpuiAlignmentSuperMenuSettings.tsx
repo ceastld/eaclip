@@ -19,7 +19,6 @@ export type SuperMenuSettings = {
   showMenuLocation: "NA" | "CenterScreen" | "MouseAround" | "MouseRightBottom";
   quickLoadSubmenu: boolean;
   grouping: boolean;
-  showWindowThumbnail: boolean;
   showAdderMenuItem: boolean;
   showWindowMenuItem: boolean;
   expandWindowMenu: boolean;
@@ -44,7 +43,6 @@ export const DEFAULT_SUPER_MENU_SETTINGS: SuperMenuSettings = {
   showMenuLocation: "NA",
   quickLoadSubmenu: false,
   grouping: false,
-  showWindowThumbnail: false,
   showAdderMenuItem: true,
   showWindowMenuItem: true,
   expandWindowMenu: true,
@@ -121,7 +119,6 @@ function categorySection(category: MenuCategoryId, s: SuperMenuSettings, set: Ch
     case "window":
       return <>
         <Row label="按进程分组" hint="同一应用的多个窗口合为一组"><Switch label="按进程分组" on={s.grouping} onChange={(on) => set("grouping", on)} /></Row>
-        <Row label="悬停显示窗口缩略图" hint="在操作菜单顶部显示小图；Alt+Tab 已有大预览"><Switch label="悬停显示窗口缩略图" on={s.showWindowThumbnail} onChange={(on) => set("showWindowThumbnail", on)} /></Row>
       </>;
     case "file":
       return <>

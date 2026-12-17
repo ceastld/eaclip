@@ -1390,7 +1390,6 @@ impl HostState {
             None
         };
         if background_services {
-            crate::window_thumb::ensure_warmup();
             crate::file_menu_extract::start_recent_files_service();
         }
         tracing::info!(elapsed_ms = startup.elapsed().as_millis(), "Host storage and monitors initialized");
@@ -9501,7 +9500,7 @@ impl HostState {
     fn on_foreground_hwnd(&self, fg: isize) {
         let host_hwnd = self.inner.lock().host_hwnd;
         let related = crate::host_hit_test::host_related_hwnd(host_hwnd, fg);
-        let (hide_changed, prev, emit) = {
+        let (hide_changed, emit) = {
             let mut inner = self.inner.lock();
             inner.foreground_is_host_related = related
                 || (inner.host_hwnd != 0 && fg == inner.host_hwnd)
@@ -9544,11 +9543,9 @@ impl HostState {
             } else {
                 false
             };
-            (prev != 0 && prev != fg, prev, emit)
+            (prev != 0 && prev != fg, emit)
         };
         if hide_changed {
-            crate::window_thumb::suggest(prev);
-            crate::window_thumb::suggest(fg);
             // Retain quick-paste/FIFO fallback bookkeeping without constraining
             // clipboard keyboard ownership to this foreground window.
             let live = if crate::clipboard::is_headless() { fg } else { crate::window_menu::foreground_hwnd() };
@@ -10050,9 +10047,6 @@ impl HostState {
         }
         let style = crate::menu_api::style_from_config(&ctx.menu_cfg);
         let created = self.menus.create_from_context(&action, style, &ctx);
-        if action.eq_ignore_ascii_case("window") {
-            crate::window_thumb::suggest_visible_windows();
-        }
         {
             let mut inner = self.inner.lock();
             if inner.super_menu.generation != generation {

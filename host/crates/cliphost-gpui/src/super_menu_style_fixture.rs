@@ -266,7 +266,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
             "--scenario" => {
                 ensure!([
                     "file", "favor", "bookmarks", "text", "clipboard",
-                    "window-root", "window-info", "window-management", "window-thumbnail", "window-kill-confirm",
+                    "window-root", "window-info", "window-management", "window-kill-confirm",
                     "window-settings", "file-settings", "window-general-settings",
                 ].contains(&value.as_str()), "Invalid scenario");
                 scenario = value;
@@ -351,7 +351,6 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
                 menu.category = Category::Window;
                 menu.state["style"]["menuMaxWidth"] = json!(300.);
                 menu.state["style"]["menuFontSize"] = json!(12.);
-                menu.state["style"]["windowThumbnail"] = json!(scenario == "window-thumbnail");
                 menu.state["anchorScreenY"] = json!(126.);
                 menu.columns = vec![Column::from_page("".into(), "children", 126., &root)];
                 if scenario != "window-root" {
