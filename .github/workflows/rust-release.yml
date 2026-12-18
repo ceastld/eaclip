@@ -26,6 +26,10 @@ on:
         description: "For a public release, mirror release assets to Bitiful"
         type: boolean
         default: true
+      upload_cnb:
+        description: "For a public release, mirror the portable and host dependency ZIPs to CNB"
+        type: boolean
+        default: true
       mirror_host_dependencies:
         description: "Refresh the Quicker installation dependency on Bitiful (optional)"
         type: boolean
@@ -705,6 +709,19 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 14
+
+  mirror-cnb:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && !inputs.draft && inputs.upload_cnb
+    needs: publish
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/mirror-cnb.yml
+    with:
+      release_tag: ${{ needs.publish.outputs.tag }}
+      source_run_id: ${{ github.run_id }}
+    secrets:
+      CNB_RELEASE_TOKEN: ${{ secrets.CNB_RELEASE_TOKEN }}
 
   next-package:
     if: github.event_name == 'workflow_dispatch' && inputs.publish && !inputs.draft && inputs.publish_quicker && needs.distribute.result == 'success' && needs.publish.result == 'success'

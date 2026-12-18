@@ -6,7 +6,7 @@ Rust 源码、用户文档和发布说明在 eaclip 同一仓库评审。修改�
 
 1. 一次推送或合并包含递增的三段数字版本、锁文件和对应的发布说明。Rust Workspace Check 对比整次推送前后的版本，检查说明标题和正文。PR 只校验，合入 `main` 后才登记发布请求。
 2. CI 通过且提交仍是 `main` 最新提交后，[Auto Release](../../.github/workflows/auto-release.yml) 自动创建 `rust-v<版本>` 并从该标签启动一次 [Rust Windows Release](https://github.com/ceastld/eaclip/actions/workflows/rust-release.yml)。无需另推标签或再手动运行。分发和公开前会复核远端标签提交。
-3. 自动发布仅面向软件更新渠道。x64 安装包和便携包在 GitHub 发布并下载复核后，更新通知和 Bitiful 镜像并行执行。Quicker 官方依赖、镜像依赖和账号动作保持不变。分别确认检查、自动打标签和发布任务的结果，核对扫描和分发回执。
+3. x64 安装包和便携包在 GitHub 发布并下载复核后，更新通知、Bitiful 镜像和 CNB 镜像并行执行。分别确认检查、自动打标签和发布任务的结果，核对扫描和分发回执。
 
 ## 暂缓、恢复和其他渠道
 
@@ -68,6 +68,14 @@ GitHub Release 为每个所选架构提供便携 ZIP、构建信息与便携校�
 手动补传已发布版本时，从对应 Actions run 取回原资产、相关回执和 Defender 记录。核验标签 SHA 与摘要后，使用 `Publish-GitHubAssetsToBitiful.ps1` 上传原附件，有原始安装附件时传入 `-IncludeInstallers`。仅在需要补传宿主依赖时，使用 `Import-PreparedPublication.ps1` 校验并重定位宿主依赖，再通过 `Publish-Dependency.ps1 -UploadPrepared -OssOnly` 补传 Bitiful。镜像回读通过后可从 eaclip 主分支手动运行 **Notify update API**，输入原 Release 标签并勾选 `prefer_mirror` 以刷新和验证镜像地址。
 
 官方与镜像分发在上传前都按架构导入。手工补传单架构宿主时，给 `Import-PreparedPublication.ps1` 同时传入 `-ExpectedVersion`（四段版本）和 `-ExpectedArchitecture x64` 或 `-ExpectedArchitecture arm64`。本地校验只接受一个对应架构的宿主包，核对版本清单、ZIP 内构建信息和文件摘要。失败时保留原回执。未指定架构的通用导入仍可处理旧包、启动器和组合包。可运行 `pwsh ./host/scripts/Test-NextPackage.ps1` 离线验证。
+
+## CNB Release 镜像
+
+GitHub Release 的附件复核通过后，`mirror-cnb` 将所选架构的 EaClip 便携 ZIP 和 ClipHost Rust 依赖 ZIP 同步到 [`alinko-downloads/eaclip`](https://cnb.cool/alinko-downloads/eaclip/-/releases)。镜像使用同一次构建的产物和同名标签。ARM64 的依赖附件名为 `ClipHostRust-arm64.<版本>.0.zip`，与 x64 依赖分开。镜像任务独立于软件更新通知和 Quicker 动作发布。
+
+CNB 仓库使用社区免费额度。将具有 `repo-release:rw` 权限的 CNB 令牌存入 GitHub Actions Secret `CNB_RELEASE_TOKEN`。默认开启 `upload_cnb`，手动发布时可关闭。任务会匿名回读公开附件并核对 SHA-256，一致时复用，发现同名内容冲突时停止。报告保存在 `rust-cnb-mirror-attempt-*`。
+
+需要补传或重新校验时，可在保留原始构建附件的 14 天内运行 **Mirror Windows ZIPs to CNB**，填入 GitHub Release 标签和原 **Rust Windows Release** 的 run ID。勾选 `verify_only` 时只验证公开下载，无需令牌。补传会复用已有附件，无需重建、重发 GitHub Release 或调整动作版本。
 
 ## x64 软件镜像上传 API
 

@@ -1,0 +1,132 @@
+name: Mirror Windows ZIPs to CNB
+run-name: Mirror Windows ZIPs to CNB · ${{ inputs.release_tag }}
+
+on:
+  workflow_call:
+    inputs:
+      release_tag:
+        type: string
+        required: true
+      source_run_id:
+        type: string
+        required: true
+      verify_only:
+        type: boolean
+        default: false
+    secrets:
+      CNB_RELEASE_TOKEN:
+        required: false
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing public eaclip release tag
+        type: string
+        required: true
+      source_run_id:
+        description: Original Rust Windows Release run ID with the frozen ZIPs
+        type: string
+        required: true
+      verify_only:
+        description: Read back public CNB ZIPs without uploading or using the secret
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  mirror:
+    if: github.repository == 'ceastld/eaclip'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency:
+      group: cnb-release-${{ inputs.release_tag }}
+      cancel-in-progress: false
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify original run, tag and GitHub Release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^rust-v[0-9]+\.[0-9]+\.[0-9]+$ && "$SOURCE_RUN_ID" =~ ^[0-9]+$ ]]
+          mkdir -p .tmp/cnb
+          repo="repos/$GITHUB_REPOSITORY"
+          commit=$(gh api "$repo/commits/refs%2Ftags%2F$RELEASE_TAG" --jq .sha)
+          gh api "$repo/actions/runs/$SOURCE_RUN_ID" | jq -e --arg tag "$RELEASE_TAG" --arg sha "$commit" --arg repo "$GITHUB_REPOSITORY" '
+            .head_branch == $tag and .head_sha == $sha and .head_repository.full_name == $repo and
+            .path == ".github/workflows/rust-release.yml" and .event == "workflow_dispatch"
+          ' > /dev/null
+          gh api --paginate "$repo/actions/runs/$SOURCE_RUN_ID/jobs?per_page=100" | jq -es '
+            any(.[].jobs[]; .name == "publish" and .conclusion == "success")
+          ' > /dev/null
+          gh api "$repo/releases/tags/$RELEASE_TAG" > .tmp/cnb/github.json
+          jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag and .draft == false and .prerelease == false' .tmp/cnb/github.json > /dev/null
+          version=${RELEASE_TAG#rust-v}
+          x64=$(jq --arg file "eaclip-$version-windows-x64.zip" 'any(.assets[]; .name == $file)' .tmp/cnb/github.json)
+          arm64=$(jq --arg file "eaclip-$version-windows-arm64.zip" 'any(.assets[]; .name == $file)' .tmp/cnb/github.json)
+          architectures=()
+          if [[ "$x64" == true ]]; then architectures+=(x64); fi
+          if [[ "$arm64" == true ]]; then architectures+=(arm64); fi
+          [[ "${#architectures[@]}" -gt 0 ]]
+          latest=$(gh api "$repo/releases/latest" --jq .tag_name)
+          echo "architectures=${architectures[*]}" >> "$GITHUB_OUTPUT"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.source_run_id }}
+          pattern: rust-windows-assets-*
+          path: .tmp/cnb/assets
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.source_run_id }}
+          pattern: rust-windows-dependency-*
+          path: .tmp/cnb/dependencies
+
+      - name: Verify frozen host dependency archives
+        shell: pwsh
+        env:
+          RELEASE_ARCHITECTURES: ${{ steps.release.outputs.architectures }}
+        run: |
+          foreach ($arch in ($env:RELEASE_ARCHITECTURES -split ' ')) {
+            ./host/scripts/Export-NextPackage.ps1 -ValidateOnly `
+              -PublicationDirectory ".tmp/cnb/dependencies/rust-windows-dependency-$arch" `
+              -ExpectedArchitecture $arch -ExpectedVersion ($env:RELEASE_TAG.Substring(6) + '.0')
+          }
+
+      - name: Mirror or reuse ZIPs and verify the anonymous downloads
+        env:
+          CNB_RELEASE_TOKEN: ${{ !inputs.verify_only && secrets.CNB_RELEASE_TOKEN || '' }}
+          VERIFY_ONLY: ${{ inputs.verify_only || false }}
+          LATEST_TAG: ${{ steps.release.outputs.latest }}
+          RELEASE_ARCHITECTURES: ${{ steps.release.outputs.architectures }}
+        run: |
+          set -euo pipefail
+          options=()
+          if [[ "$VERIFY_ONLY" == true ]]; then options+=(--verify-only); fi
+          read -r -a architectures <<< "$RELEASE_ARCHITECTURES"
+          python3 host/scripts/mirror_cnb_release.py .tmp/cnb "$RELEASE_TAG" "$LATEST_TAG" \
+            "${options[@]}" --architectures "${architectures[@]}"
+          jq -r '.assets[] | "- [\(.name)](\(.url)) · \(.status) · SHA-256 `\(.sha256)`"' \
+            .tmp/cnb/verified.json >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-cnb-mirror-attempt-${{ github.run_attempt }}
+          path: .tmp/cnb/verified.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
