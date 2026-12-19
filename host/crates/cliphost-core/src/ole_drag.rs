@@ -164,7 +164,7 @@ fn payload_from_single(
             fill_image_formats(&mut payload, &item.file_paths[0], target_process);
         }
         ClipKind::FileClipItem => {
-            payload.files = crate::clipboard::file_clip_existing_paths(item);
+            payload.files = crate::clipboard::copy_files_existing(&item.file_paths);
         }
         ClipKind::ImageClipItem => {
             if let Some(path) = item.image_path.as_deref().filter(|s| !s.is_empty()) {
@@ -1382,7 +1382,7 @@ mod tests {
     }
 
     #[test]
-    fn single_file_clip_skips_directories() {
+    fn single_file_clip_preserves_directories_in_order() {
         let dir = super::fixture_directory();
         let file = dir.path().join("a.txt");
         std::fs::write(&file, b"x").unwrap();
@@ -1395,8 +1395,7 @@ mod tests {
             folder.to_string_lossy().into_owned(),
         ];
         let drag = payload(std::slice::from_ref(&item), false);
-        assert_eq!(drag.files.len(), 1);
-        assert!(drag.files[0].ends_with("a.txt"));
+        assert_eq!(drag.files, item.file_paths);
         assert!(drag.text.is_empty());
     }
 

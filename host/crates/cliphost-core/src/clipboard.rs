@@ -654,10 +654,7 @@ pub fn write_files(paths: &[String]) -> Result<(), String> {
 pub(crate) fn copy_files_existing(paths: &[String]) -> Vec<String> {
     paths
         .iter()
-        .filter(|p| {
-            let path = Path::new(p.as_str());
-            path.is_file() || path.is_dir()
-        })
+        .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() || m.is_dir()))
         .cloned()
         .collect()
 }
@@ -1827,6 +1824,7 @@ pub(crate) fn file_clip_item_is_single_image(item: &ClipRecord) -> bool {
     item.kind == ClipKind::FileClipItem
         && item.file_paths.len() == 1
         && is_image_file_extension(&item.file_paths[0])
+        && Path::new(&item.file_paths[0]).is_file()
 }
 
 /// C# `FileClipItem.SetToDataObject` routes a single image path through `ImageClipItem`.
@@ -1867,15 +1865,6 @@ pub(crate) fn set_to_data_object_unicode(
             standard_paste,
         )),
     }
-}
-
-/// C# `FileClipItem.SetToDataObject` HDROP: `File.Exists` only (directories skipped).
-pub(crate) fn file_clip_existing_paths(item: &ClipRecord) -> Vec<String> {
-    item.file_paths
-        .iter()
-        .filter(|p| Path::new(p).is_file())
-        .cloned()
-        .collect()
 }
 
 pub(crate) fn classify_image_paste_target(process: &str, file_len: u64) -> ImagePasteTarget {
@@ -3016,9 +3005,12 @@ mod tests {
 
     #[test]
     fn file_clip_single_image_routes_like_image_clipitem() {
-        let mut file = ClipRecord::new_text(r"D:\shot.png", "t");
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("shot.png");
+        std::fs::write(&image, b"fixture").unwrap();
+        let mut file = ClipRecord::new_text("", "t");
         file.kind = ClipKind::FileClipItem;
-        file.file_paths = vec![r"D:\shot.png".into()];
+        file.file_paths = vec![image.display().to_string()];
         assert!(file_clip_item_is_single_image(&file));
         assert!(writes_as_image_clip(&file));
         file.file_paths = vec![r"D:\notes.txt".into()];
@@ -3081,21 +3073,6 @@ mod tests {
         file.kind = ClipKind::FileClipItem;
         file.file_paths = vec!["D:\\missing.txt".into()];
         assert_eq!(set_to_data_object_unicode(&file, false, false), None);
-        assert!(file_clip_existing_paths(&file).is_empty());
-
-        let dir = tempdir().unwrap();
-        let existing = dir.path().join("a.txt");
-        std::fs::write(&existing, b"x").unwrap();
-        let folder = dir.path().join("sub");
-        std::fs::create_dir(&folder).unwrap();
-        file.file_paths = vec![
-            existing.to_string_lossy().into_owned(),
-            folder.to_string_lossy().into_owned(),
-            dir.path().join("nope.txt").to_string_lossy().into_owned(),
-        ];
-        let hdrop = file_clip_existing_paths(&file);
-        assert_eq!(hdrop.len(), 1);
-        assert!(hdrop[0].ends_with("a.txt"));
     }
 
     #[test]

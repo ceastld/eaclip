@@ -420,6 +420,8 @@ pub struct FixtureItem {
     #[serde(default)]
     pub is_top: bool,
     pub create_time: DateTime<Utc>,
+    #[serde(default)]
+    pub last_access: Option<DateTime<Utc>>,
     pub source_process_name: String,
     #[serde(default)]
     pub description: String,
@@ -640,8 +642,8 @@ fn to_record(item: &FixtureItem, id: String, sub_index: i32) -> ClipRecord {
         } else {
             hash_text(&item.text)
         },
-        last_access: None,
-        usage_count: 0,
+        last_access: item.last_access,
+        usage_count: i32::from(item.last_access.is_some()),
         execute_param: String::new(),
         description: item.description.clone(),
         perceptual_hash: String::new(),

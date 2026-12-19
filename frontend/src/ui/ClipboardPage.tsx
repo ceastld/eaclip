@@ -73,6 +73,7 @@ import { ClipListFileChipIcon } from "./ClipListFileChipIcon";
 import { ClipListItemHoverActions } from "./ClipListItemHoverActions";
 import { renderHighlightedTextWithLinks } from "./clipInlineLinkRender";
 import { ClipListItemMinimalRow } from "./ClipListItemMinimalRow";
+import { ClipHistoryMarker } from "./ClipHistoryMarker";
 import { ClipStepListPreview, hasStepPresentationContent } from "./ClipStepListPreview";
 import { flattenListHighlightForClamp } from "./clipListRowDisplay";
 import {
@@ -581,6 +582,7 @@ function clipItemDtoListFingerprint(x: ClipItemDto): string {
     isTop: x.isTop,
     kind: x.kind,
     createTime: x.createTime,
+    lastAccess: x.lastAccess,
     title: x.title,
     summary: x.summary,
     displayText: x.displayText,
@@ -1662,6 +1664,10 @@ export function ClipboardPage(): JSX.Element {
             // Invalidate even when refreshes coalesce: an older detail GET
             // must not overwrite this delta in the shared SourceCache.
             listRequestSeqRef.current += 1;
+            if (payload?.usedId) {
+              // An idsMatch refresh would otherwise reuse the pre-paste timestamp.
+              removeClipSourceIds([payload.usedId]);
+            }
             if (payload?.op === "delta") {
               if (payload.items?.length) {
                 upsertClipSourceItems(payload.items);
@@ -4522,6 +4528,7 @@ export function ClipboardPage(): JSX.Element {
               }}
               title={tooltipFullText}
             >
+              <ClipHistoryMarker item={item} />
               <div className="item-header">
                 <div className="item-title-wrap">
                   <span className="item-index">{index + 1}</span>

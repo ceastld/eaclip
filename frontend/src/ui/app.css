@@ -7429,6 +7429,25 @@ html.has-window-background-image .app.clipboard-page .toolbar .category-tabs but
   container-name: clip-item;
 }
 
+.clip-history-marker {
+  position: absolute;
+  left: 1px;
+  top: 5px;
+  bottom: 5px;
+  width: 2px;
+  border-radius: 1px;
+  pointer-events: none;
+}
+
+.item-top > .clip-history-marker,
+.gpui-standard-row.is-pinned > .clip-history-marker {
+  left: 5px;
+}
+
+.item-top.item--minimal > .clip-history-marker {
+  left: 4px;
+}
+
 /* Pinned: a short accent bar on the left edge (all shells), not a full gold frame. */
 .item-top::before {
   content: "";

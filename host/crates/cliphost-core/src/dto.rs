@@ -24,6 +24,8 @@ pub struct ClipboardItemDto {
     pub file_paths: Vec<String>,
     pub is_top: bool,
     pub create_time: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_access: Option<DateTime<Utc>>,
     pub kind: String,
     pub source_process_name: String,
     pub has_details: bool,
@@ -432,6 +434,7 @@ pub fn clip_to_dto(item: &ClipRecord, query: Option<&str>) -> ClipboardItemDto {
         file_paths,
         is_top: item.is_top,
         create_time: item.create_time,
+        last_access: item.last_access,
         kind: item.kind.as_str().into(),
         source_process_name: item.source_process_name.clone(),
         has_details: true,

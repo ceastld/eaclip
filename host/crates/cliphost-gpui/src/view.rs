@@ -251,6 +251,7 @@ pub struct ClipboardPreview {
     page_generation: u64,
     pending: Option<Task<()>>,
     page_pending: Option<Task<()>>,
+    marker_expiry: Option<(chrono::DateTime<chrono::Utc>, Task<()>)>,
     native: Option<NativeWindow>,
     #[cfg(windows)]
     interactions: SharedInteractions,
@@ -574,6 +575,7 @@ impl ClipboardPreview {
             page_generation: 0,
             pending: None,
             page_pending: None,
+            marker_expiry: None,
             native: None,
             #[cfg(windows)]
             interactions: Rc::new(std::cell::RefCell::new(None)),
@@ -2184,6 +2186,7 @@ impl ClipboardPreview {
                 let mut favorites_changed = false;
                 let mut history_invalidations = Some(HashSet::new());
                 let mut history_removals = Some(HashSet::new());
+                let mut usage_updates = HashMap::new();
                 let mut favorite_invalidations = Some(HashSet::new());
                 let mut configuration_changed = false;
                 let mut settings_changed = false;
@@ -2194,6 +2197,15 @@ impl ClipboardPreview {
                 loop {
                     match first_event.take().unwrap_or_else(|| events.try_recv()) {
                         Ok(event) => {
+                            if event.name == "clipChanged" {
+                                if let (Some(id), Some(used)) = (
+                                    event.data["usedId"].as_str(),
+                                    event.data["ts"].as_i64().and_then(chrono::DateTime::from_timestamp_millis),
+                                ) {
+                                    usage_updates.insert(id.to_owned(), used);
+                                    continue;
+                                }
+                            }
                             if matches!(
                                 event.name.as_str(),
                                 "lan.share.changed" | "lan.peers.changed" | "deviceSyncChanged"
@@ -2565,6 +2577,22 @@ impl ClipboardPreview {
                             || this.favorite_lease.is_some_and(|lease| !host.native_context_menu_is_current(lease))
                         {
                             this.close_menu(cx);
+                        }
+                        if !usage_updates.is_empty() {
+                            // Leave the list and keyboard session intact when only a marker changes.
+                            if this.advanced.usage_filter != 0 || this.advanced.sort_type != 0
+                                || this.loading || this.page_pending.is_some()
+                            {
+                                changed = true;
+                                history_removals = None;
+                            } else {
+                                for row in &mut this.page.rows {
+                                    if let Some(&time) = usage_updates.get(&row.item.id) {
+                                        row.item.last_access = Some(time);
+                                    }
+                                }
+                                cx.notify();
+                            }
                         }
                         if changed {
                             if let Some(ids) = history_removals {
@@ -5622,12 +5650,29 @@ impl ClipboardPreview {
     }
 
     fn row(
-        &self,
+        &mut self,
         index: usize,
         row: PreviewRow,
+        now: chrono::DateTime<chrono::Utc>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let marker = appearance::history_marker(row.item.create_time, row.item.last_access, now);
+        if let Some((_, expires)) = marker {
+            // One timer for the earliest visible expiry, even if the list stays open.
+            if matches!(self.model, UiModel::Live(_))
+                && self.marker_expiry.as_ref().is_none_or(|(deadline, _)| expires < *deadline)
+            {
+                let delay = (expires - now).to_std().unwrap_or_default();
+                self.marker_expiry = Some((expires, cx.spawn(async move |this, cx| {
+                    Timer::after(delay).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.marker_expiry = None;
+                        cx.notify();
+                    });
+                })));
+            }
+        }
         if self.stats_enabled {
             let mut stats = self.stats.lock().unwrap();
             stats.rows_built += 1;
@@ -6102,6 +6147,12 @@ impl ClipboardPreview {
             });
         })
         .child(row_content)
+        .when_some(marker, |element, (color, _)| {
+            // Standard rows already use the first 3 px for the pin.
+            let left = if row.item.is_top && !minimal { 5.0 } else { 1.0 };
+            element.child(div().absolute().left(px(left)).top(px(5.0)).bottom(px(5.0))
+                .w(px(2.0)).rounded(px(1.0)).bg(rgb(color)))
+        })
         .children(appearance::render_row_number(
             index, self.keyboard_paste_active, self.keyboard_paste_amount,
             self.keyboard_paste_reason.as_deref().unwrap_or_default(), &tokens, self.dark,
@@ -6360,10 +6411,15 @@ impl Render for ClipboardPreview {
             visible_strip_entries(&strip_widths, &strip_required, strip_available, l.chip_gap);
         let tab_count = self.tabs.len();
         let weak = cx.weak_entity();
+        let now = match &self.model {
+            UiModel::Live(_) => chrono::Utc::now(),
+            UiModel::Fixture(model) => model.fixture().items.iter().map(|item| item.create_time)
+                .max().unwrap_or_else(chrono::Utc::now),
+        };
         let list = list(self.list.clone(), move |index, window, cx| {
             weak.update(cx, |this, cx| {
                 let row = this.page.rows[index].clone();
-                this.row(index, row, window, cx)
+                this.row(index, row, now, window, cx)
             })
             .unwrap_or_else(|_| div().into_any_element())
         })

@@ -90,6 +90,7 @@ export interface ClipItemDto {
   kind: string;
   sourceProcessName: string;
   createTime: string;
+  lastAccess?: string;
   hasDetails: boolean;
   /** Server: on-disk image file size for ImageClipItem list rows (bytes). */
   imageSizeBytes?: number | null;

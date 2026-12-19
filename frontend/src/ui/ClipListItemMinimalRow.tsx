@@ -7,6 +7,7 @@ import type { ClipListItemHoverPrimaryAction } from "../core/clipListExecuteMode
 import { isStepClipKind } from "../core/clipKindUi";
 import { isLocalImageFilePath } from "../core/localImagePath";
 import { ClipListFileChipIcon } from "./ClipListFileChipIcon";
+import { ClipHistoryMarker } from "./ClipHistoryMarker";
 import { ClipListItemHoverActions } from "./ClipListItemHoverActions";
 import { ClipListLocalImagePreview } from "./ClipListLocalImagePreview";
 import { ClipStepListPreview, hasStepPresentationContent } from "./ClipStepListPreview";
@@ -152,6 +153,7 @@ export function ClipListItemMinimalRow(props: ClipListItemMinimalRowProps): JSX.
       }}
       title={tooltipFullText}
     >
+      <ClipHistoryMarker item={item} />
       <div className="item-minimal-row">
         <div
           className={`item-minimal-body${showListImagePreview ? " item-minimal-body--image" : ""}${

@@ -4,6 +4,7 @@ import type { ClipItemDto } from "./apiClient";
 export type ClipChangedEventPayload = {
   ts?: number;
   op?: "delta" | "reload";
+  usedId?: string;
   items?: ClipItemDto[];
   /** Removed ids when op=delta */
   ids?: string[];

@@ -608,10 +608,39 @@ pub mod model {
         }
     }
 
+    /// Legacy ClipItem.TipColor tracks the more recent of capture and use.
+    /// Re-copying a deduplicated item keeps its older usage history.
+    pub(crate) fn history_marker(
+        created: DateTime<chrono::Utc>,
+        last_access: Option<DateTime<chrono::Utc>>,
+        now: DateTime<chrono::Utc>,
+    ) -> Option<(u32, DateTime<chrono::Utc>)> {
+        let (color, time) = match last_access {
+            Some(used) if used > created => (0x00ceff, used),
+            _ => (0xff0000, created),
+        };
+        let expires = time.checked_add_signed(chrono::Duration::minutes(10))?;
+        (now < expires).then_some((color, expires))
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
         use chrono::Utc;
+
+        #[test]
+        fn history_marker_tracks_latest_action_and_expires_after_ten_minutes() {
+            let now = Utc::now();
+            let recent = now - chrono::Duration::minutes(9);
+            let old = now - chrono::Duration::minutes(10);
+            let expires = now + chrono::Duration::minutes(1);
+            for prior in [None, Some(old), Some(recent)] {
+                assert_eq!(history_marker(recent, prior, now), Some((0xff0000, expires)));
+            }
+            assert_eq!(history_marker(old, Some(recent), now), Some((0x00ceff, expires)));
+            assert_eq!(history_marker(old, None, now), None);
+            assert_eq!(history_marker(old, Some(recent), expires), None);
+        }
 
         #[test]
         fn immutable_slots_and_legacy_values_match_web() {

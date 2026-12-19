@@ -7,6 +7,7 @@ import { LAN_DESIGN_CLIP_MIME } from "./GpuiAlignmentLanStage";
 import { keyboardPasteIndexWidth, KeyboardPasteIndexContext, KeyboardPasteIndexPreview } from "./KeyboardPasteIndexPreview";
 import { syncSourcePreviewIcon } from "./syncSourcePreview";
 import { formatListImageMetaLine } from "./clipListRowDisplay";
+import { ClipHistoryMarker } from "./ClipHistoryMarker";
 import { useSearchParams } from "react-router-dom";
 
 type HistoryItem = Omit<(typeof fixture.items)[number], "filePaths"> & { filePaths: string[]; subIndex: number };
@@ -120,6 +121,7 @@ export function GpuiAlignmentHistoryList({
               const options = event.currentTarget.parentElement?.querySelectorAll<HTMLElement>(".gpui-standard-row");
               options?.[target]?.focus();
             }}>
+            <ClipHistoryMarker item={item} fixtureNow={fixtureNow} />
             <div className="gpui-standard-header">
               <div className="gpui-standard-metadata">
                 {!indexPreview && <span className="gpui-standard-index">{index + 1}</span>}

@@ -380,11 +380,7 @@ pub(crate) fn prepare_text_and_files(
 
 fn text_and_files_payload(text: &str, paths: &[String]) -> Result<Payload, String> {
     let mut payload = Payload::default();
-    let existing: Vec<_> = paths
-        .iter()
-        .filter(|path| Path::new(path).exists())
-        .cloned()
-        .collect();
+    let existing = clipboard::copy_files_existing(paths);
     if !text.is_empty() {
         payload.unicode(text);
     }
@@ -433,7 +429,7 @@ fn record_payload(
 ) -> Result<Payload, String> {
     require_output_projection(item)?;
     let existing = if item.kind == ClipKind::FileClipItem {
-        let files = clipboard::file_clip_existing_paths(item);
+        let files = clipboard::copy_files_existing(&item.file_paths);
         if files.is_empty() {
             return Err("No existing files to copy.".into());
         }
@@ -988,6 +984,42 @@ mod tests {
     }
 
     #[test]
+    fn pinned_folder_payload_is_a_file_drop_even_with_an_image_extension() {
+        let dir = isolated_payload_root();
+        for name in ["置顶目录", "相册.png"] {
+            let folder = dir.path().join(name);
+            std::fs::create_dir(&folder).unwrap();
+            let mut item = ClipRecord::new_text("", "explorer.exe");
+            item.kind = ClipKind::FileClipItem;
+            item.is_top = true;
+            item.file_paths = vec![folder.display().to_string()];
+            for process in ["explorer.exe", "WeChat.exe"] {
+                let payload = record_payload(&item, false, false, false, process).unwrap();
+                assert_eq!(payload.0.len(), 1);
+                assert_eq!(
+                    &bytes(&payload, Format::Standard(15))[20..],
+                    [utf16(&item.file_paths[0]), vec![0, 0]].concat()
+                );
+                #[cfg(windows)]
+                {
+                    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+                    // Ask the Shell to read the prepared handle without opening the system clipboard.
+                    let prepared = payload.prepare().unwrap();
+                    let (_, memory) = &prepared.formats[0];
+                    let drop = HDROP(memory.0.0);
+                    let mut path = vec![0; item.file_paths[0].encode_utf16().count() + 1];
+                    // SAFETY: prepared owns the unlocked DROPFILES allocation for both calls.
+                    unsafe {
+                        assert_eq!(DragQueryFileW(drop, u32::MAX, None), 1);
+                        let len = DragQueryFileW(drop, 0, Some(&mut path)) as usize;
+                        assert_eq!(String::from_utf16(&path[..len]).unwrap(), item.file_paths[0]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn file_payload_filters_missing_paths_and_serializes_wide_dropfiles() {
         let dir = isolated_payload_root();
         let path = dir.path().join("中文 🦀.txt");
@@ -1012,7 +1044,7 @@ mod tests {
         assert_eq!(&drop[16..20], &1u32.to_le_bytes());
         assert_eq!(
             &drop[20..],
-            [utf16(&path.display().to_string()), vec![0, 0]].concat()
+            [utf16(&item.file_paths[1]), utf16(&item.file_paths[2]), vec![0, 0]].concat()
         );
         item.file_paths = vec![missing.clone()];
         assert!(record_payload(&item, false, false, false, "").is_err());

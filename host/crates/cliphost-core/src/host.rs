@@ -3278,7 +3278,14 @@ impl HostState {
 
     fn touch_clip_usage(&self, id: &str) {
         let store = self.inner.lock().store.clone();
-        let _ = store.lock().update_usage(&crate::store::clip_usage_key(id));
+        let usage = store.lock().update_usage(&crate::store::clip_usage_key(id));
+        if let Some(time) = usage.ok().and_then(|info| info.last_use_time) {
+            // Usage can change the order or filter. Clients with a stable list
+            // can apply the timestamp without fetching or replacing its content.
+            self.push_event("clipChanged", json!({
+                "op": "reload", "usedId": id, "ts": time.timestamp_millis()
+            }));
+        }
     }
 
     fn touch_favor_usage(&self, id: &str) {
@@ -24677,7 +24684,17 @@ mod tests {
             0
         );
         assert_eq!(store.lock().get_clip(&clip_id).unwrap().usage_count, 0);
+        assert!(!host.drain_push_events().iter().any(|(_, data)| data.get("usedId").is_some()));
         host.paste_item(&json!({ "id": clip_id })).unwrap();
+        let event = host.drain_push_events().into_iter()
+            .find(|(name, data)| name == "clipChanged" && data["usedId"] == clip_id)
+            .expect("successful paste signals the used row").1;
+        let session = host.create_session();
+        let page = host.search_items(&json!({"webSessionId":session["sessionId"]})).unwrap();
+        let used = &page["items"][0];
+        assert_eq!(used["id"], clip_id);
+        let last_access = serde_json::from_value::<chrono::DateTime<Utc>>(used["lastAccess"].clone()).unwrap();
+        assert_eq!(event["ts"], last_access.timestamp_millis());
         assert_eq!(
             store.lock().get_usage(&crate::store::clip_usage_key(&clip_id)).unwrap().usage_count,
             1
