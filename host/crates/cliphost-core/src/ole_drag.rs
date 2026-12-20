@@ -182,8 +182,8 @@ fn fill_image_formats(payload: &mut OleDragPayload, path: &str, process: &str) {
         crate::clipboard::ImagePasteTarget::FileDropOnly => {
             payload.files = vec![path.to_string()];
         }
-        crate::clipboard::ImagePasteTarget::QqImage => {
-            // C# `SetQQImage` always uses `QQ_Unicode_RichEdit_Format`.
+        crate::clipboard::ImagePasteTarget::QqImage | crate::clipboard::ImagePasteTarget::WeCom => {
+            // Keep the existing OLE drag contract separate from clipboard paste.
             payload.qq_rich = Some(crate::im_rich::qq_image_envelope(path));
         }
         crate::clipboard::ImagePasteTarget::BitmapAndFile => {

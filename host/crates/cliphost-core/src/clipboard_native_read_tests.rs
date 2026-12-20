@@ -223,6 +223,74 @@ fn clipboard_read_safety_private_station_native_capture() {
     })).unwrap()).unwrap();
 }
 
+#[test]
+#[ignore = "requires a private window station, never accesses WinSta0 clipboard"]
+fn wecom_private_station_temp_image_bypasses_delayed_bitmap_and_pastes_pixels() {
+    assert_eq!(std::env::var("CLIPHOST_RUN_PRIVATE_CLIPBOARD_TESTS").as_deref(), Ok("1"));
+    let station = private_station::PrivateStation::create().expect("Private clipboard required");
+    station.verify_current().unwrap();
+    let desktop = station.desktop;
+    // Destroy both TLS windows on their own thread before restoring the station.
+    thread::spawn(move || {
+        private_station::attach(desktop).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("企业微信图片.png");
+        let png = bgra32_to_png_opaque(&[10, 20, 30, 255], 1, 1).unwrap();
+        std::fs::write(&path, &png).unwrap();
+        let owner = Owner::start_payload(desktop, false, false, Some(path.clone()));
+        let hub = CaptureHub::default();
+        hub.set_raw_enabled(true);
+        let observed = Arc::new(AtomicUsize::new(0));
+        let notified = observed.clone();
+        hub.set_on_raw_snapshot(move |_, snapshot| {
+            assert_eq!(snapshot.files.len(), 1);
+            notified.fetch_add(1, Ordering::SeqCst);
+        });
+        let start = Instant::now();
+        let (_, item) = capture(dir.path(), "wxwork.exe", true, false, "", &|_, _| None, None, Some(&hub), true).unwrap();
+        let elapsed = start.elapsed();
+        eprintln!("WeCom capture {elapsed:?}, delayed renders: {}", owner.rendered.load(Ordering::SeqCst));
+        assert_eq!(owner.rendered.load(Ordering::SeqCst), 0);
+        assert_eq!(observed.load(Ordering::SeqCst), 1);
+        assert!(elapsed < Duration::from_secs(1));
+        let item = item.unwrap();
+        assert_eq!(item.kind, ClipKind::ImageClipItem);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(std::fs::read(item.image_path.as_ref().unwrap()).unwrap(), png);
+        drop(owner);
+
+        // Expired cache entries still fall back to real pixels. Do not
+        // accidentally accept the text accompanying the image.
+        let dib = encode_dib_from_bytes(&png).unwrap();
+        unsafe {
+            OpenClipboard(reader_window().unwrap()).unwrap();
+            let _close = Close::new(None);
+            EmptyClipboard().unwrap();
+            publish_file_drop(&path);
+            publish(CF_DIB, &dib);
+            publish(CF_UNICODETEXT, &[65, 0, 0, 0]);
+        }
+        let (_, fallback) = capture(dir.path(), "wxwork.exe", true, false, "", &|_, _| None, None, None, true).unwrap();
+        let fallback = fallback.unwrap();
+        assert_eq!(fallback.kind, ClipKind::ImageClipItem);
+        let bitmap = image::open(fallback.image_path.unwrap()).unwrap().to_rgba8();
+        assert_eq!(bitmap.get_pixel(0, 0).0, [30, 20, 10, 255]);
+
+        let prepared = crate::clipboard_payload::prepare_record_for_process(
+            &item, false, false, false, "WXWork.exe",
+        ).unwrap();
+        std::fs::remove_file(item.image_path.unwrap()).unwrap();
+        prepared.write().unwrap();
+        let mut session = Session::new(false, None);
+        let dib = session.standard(CF_DIB).unwrap().unwrap();
+        assert_eq!(&dib[40..44], &[10, 20, 30, 255]);
+        assert!(session.registered(FMT_PNG).unwrap().unwrap().starts_with(&png));
+        assert!(session.standard(CF_HDROP).unwrap().is_none());
+        assert!(session.registered(FMT_QQ).unwrap().is_none());
+        assert!(session.copy(Some(CF_BITMAP), || unsafe { GetClipboardData(CF_BITMAP).is_ok() }).unwrap().unwrap());
+    }).join().unwrap();
+}
+
 fn install_decode_probe(desktop: isize, available: Arc<AtomicUsize>) {
     DECODE_PROBE.with(|probe| *probe.borrow_mut() = Some(Box::new(move || {
         let available = available.clone();
@@ -271,12 +339,12 @@ struct Owner {
 struct OwnerState { rendered: Arc<AtomicUsize>, image_with_delayed_text: bool }
 impl Owner {
     fn start(desktop: isize, exclude: bool) -> Self {
-        Self::start_payload(desktop, exclude, false)
+        Self::start_payload(desktop, exclude, false, None)
     }
     fn start_image_with_delayed_text(desktop: isize) -> Self {
-        Self::start_payload(desktop, false, true)
+        Self::start_payload(desktop, false, true, None)
     }
-    fn start_payload(desktop: isize, exclude: bool, image_with_delayed_text: bool) -> Self {
+    fn start_payload(desktop: isize, exclude: bool, image_with_delayed_text: bool, file: Option<PathBuf>) -> Self {
         let rendered = Arc::new(AtomicUsize::new(0));
         let state = OwnerState { rendered: rendered.clone(), image_with_delayed_text };
         let (ready, receive) = mpsc::sync_channel(1);
@@ -303,6 +371,9 @@ impl Owner {
                 // NULL is the documented delayed-render advertisement (the generated
                 // windows Result wrapper sees its NULL return as an error).
                 let _ = SetClipboardData(CF_DIB, HANDLE::default());
+            }
+            if let Some(path) = file {
+                publish_file_drop(&path);
             }
             if exclude {
                 let format = windows::Win32::System::DataExchange::RegisterClipboardFormatW(&HSTRING::from(FMT_EXCLUDE));
@@ -353,6 +424,14 @@ unsafe extern "system" fn owner_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPA
         _ => DefWindowProcW(hwnd, message, w, l),
     }
 }
+unsafe fn publish_file_drop(path: &Path) {
+    let mut drop_files = vec![0u8; 20];
+    drop_files[..4].copy_from_slice(&20u32.to_le_bytes());
+    drop_files[16..20].copy_from_slice(&1u32.to_le_bytes());
+    drop_files.extend(path.to_str().unwrap().encode_utf16().chain([0, 0]).flat_map(u16::to_le_bytes));
+    publish(CF_HDROP, &drop_files);
+}
+
 unsafe fn publish(format: u32, bytes: &[u8]) {
     let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).unwrap();
     let pointer = GlobalLock(memory);

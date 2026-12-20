@@ -197,6 +197,28 @@ impl Session {
         Ok(())
     }
 
+    // WXWork can advertise both a disposable image file and a delayed bitmap.
+    // Asking for even a synthesized DIBV5 can synchronously enter its renderer
+    // while the system clipboard is locked. Keep PNG first. For bitmap fallback
+    // only, try the single validated local cache file after closing the clipboard.
+    fn wecom_cached_image(
+        &mut self, snapshot: &mut ClipboardSnapshot, blobs: &Path, source: &str,
+    ) -> Result<Option<ClipRecord>, ClipboardReadFailure> {
+        use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+        if self.image_read { return Ok(None); }
+        let candidate = self.copy(None, || unsafe {
+            IsClipboardFormatAvailable(CF_HDROP).is_ok()
+                && !format_available(FMT_PNG)
+                && IsClipboardFormatAvailable(CF_DIB).is_ok()
+        })?.unwrap_or(false);
+        if !candidate { return Ok(None); }
+        self.files(snapshot)?;
+        if snapshot.files.len() != 1 { return Ok(None); }
+        let file = file_drop_record(&snapshot.files, source);
+        // An expired or invalid cache entry must not hide a usable bitmap.
+        Ok(crate::volatile_images::snapshot_volatile_image(&file, blobs).ok().flatten())
+    }
+
     fn image_once(&mut self) -> Result<(Option<Vec<u8>>, bool, u32), ClipboardReadFailure> {
         let mut png = self.registered(FMT_PNG)?;
         if png.is_none() {
@@ -385,6 +407,11 @@ pub(super) fn capture(
                     Ok::<_, ClipboardReadFailure>(try_capture_text_candidate(&snapshot, blobs, source_process,
                         ignore_white_space, text_process_expr, candidate, transform))
                 });
+            }
+            if bucket == '4' && process_stem(source_process) == "wxwork" {
+                if let Some(image) = session.wecom_cached_image(&mut snapshot, blobs, source_process)? {
+                    return Ok(after_csharp_preprocess(image, text_process_expr, ignore_white_space, transform));
+                }
             }
             session.bucket(bucket, &mut snapshot)?;
             Ok::<_, ClipboardReadFailure>(try_capture_bucket(&snapshot, blobs, source_process,

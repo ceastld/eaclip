@@ -990,6 +990,14 @@ fn is_browser_process(stem: &str) -> bool {
     )
 }
 
+fn file_drop_record(files: &[String], source: &str) -> ClipRecord {
+    let mut item = ClipRecord::new_text(files.join("\n"), source);
+    item.kind = ClipKind::FileClipItem;
+    item.file_paths = files.to_vec();
+    item.content_hash = hash_files(files);
+    item
+}
+
 pub(crate) fn try_capture_bucket(
     snap: &ClipboardSnapshot,
     blobs: &Path,
@@ -1015,10 +1023,7 @@ pub(crate) fn try_capture_bucket(
             after_csharp_preprocess(item, text_process_expr, ignore_white_space, transform)
         }),
         '3' if !snap.files.is_empty() => {
-            let mut item = ClipRecord::new_text(snap.files.join("\n"), source_process);
-            item.kind = ClipKind::FileClipItem;
-            item.file_paths = snap.files.clone();
-            item.content_hash = hash_files(&snap.files);
+            let mut item = file_drop_record(&snap.files, source_process);
             match crate::volatile_images::snapshot_volatile_image(&item, blobs) {
                 Ok(Some(snapshot)) => item = snapshot,
                 Ok(None) => {},
@@ -1791,6 +1796,7 @@ unsafe fn read_hdrop_handle(hdrop: windows::Win32::UI::Shell::HDROP) -> Vec<Stri
 pub(crate) enum ImagePasteTarget {
     FileDropOnly,
     QqImage,
+    WeCom,
     BitmapAndFile,
 }
 
@@ -1872,7 +1878,10 @@ pub(crate) fn classify_image_paste_target(process: &str, file_len: u64) -> Image
     if matches!(stem.as_str(), "explorer" | "winword" | "powerpnt") {
         return ImagePasteTarget::FileDropOnly;
     }
-    if matches!(stem.as_str(), "qq" | "wechat" | "weixin" | "tim" | "wxwork") {
+    if stem == "wxwork" {
+        return ImagePasteTarget::WeCom;
+    }
+    if matches!(stem.as_str(), "qq" | "wechat" | "weixin" | "tim") {
         return ImagePasteTarget::QqImage;
     }
     if file_len < 2 * 1024 * 1024 {
@@ -1887,7 +1896,11 @@ pub fn encode_dib_from_path(path: &str) -> Result<Vec<u8>, String> {
 }
 
 pub(crate) fn encode_dib_from_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?.to_rgba8();
+    encode_dib(image::load_from_memory(bytes).map_err(|e| e.to_string())?)
+}
+
+pub(crate) fn encode_dib(image: image::DynamicImage) -> Result<Vec<u8>, String> {
+    let img = image.into_rgba8();
     let width = i32::try_from(img.width()).map_err(|_| "image is too wide")?;
     let height = i32::try_from(img.height()).map_err(|_| "image is too high")?;
     if width <= 0 || height <= 0 {
@@ -3223,7 +3236,7 @@ mod tests {
     }
 
     #[test]
-    fn image_paste_target_matches_csharp_window_classes() {
+    fn image_paste_target_routes_wecom_separately_from_qq() {
         assert_eq!(
             classify_image_paste_target("explorer.exe", 100),
             ImagePasteTarget::FileDropOnly
@@ -3250,7 +3263,11 @@ mod tests {
         );
         assert_eq!(
             classify_image_paste_target("WXWork.exe", 100),
-            ImagePasteTarget::QqImage
+            ImagePasteTarget::WeCom
+        );
+        assert_eq!(
+            classify_image_paste_target("wxwork.exe", 3 * 1024 * 1024),
+            ImagePasteTarget::WeCom
         );
         assert_eq!(
             classify_image_paste_target("chrome.exe", 100),

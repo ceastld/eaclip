@@ -51,6 +51,18 @@ impl Payload {
                     &crate::im_rich::qq_image_envelope(path),
                 );
             }
+            ImagePasteTarget::WeCom => {
+                // WXWork may ignore the QQ envelope or treat CF_HDROP as a file
+                // attachment. Publish pixels alone when we can preserve the image.
+                if let Some((dib, png)) = wecom_bitmap(Path::new(path)) {
+                    self.0.push((Format::Standard(8), dib));
+                    if let Some(png) = png {
+                        self.0.push((Format::Registered("PNG"), png));
+                    }
+                } else {
+                    self.files(&[path.to_string()]);
+                }
+            }
             ImagePasteTarget::BitmapAndFile => {
                 // Keep the existing file-drop fallback if decoding fails. Read
                 // once so PNG and DIB represent the same file snapshot.
@@ -94,6 +106,41 @@ impl Payload {
         #[cfg(not(windows))]
         Err("clipboard write is Windows-only".into())
     }
+}
+
+/// Decode one bounded local snapshot before OpenClipboard. Keep animations,
+/// inaccessible files and oversized images as the original file drop.
+fn wecom_bitmap(path: &Path) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    use crate::clipboard_sync::{MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS};
+    use image::{DynamicImage, ImageDecoder, ImageFormat};
+    use std::io::Cursor;
+
+    let bytes = crate::storage_core::resources::read_local_file_bounded(path, MAX_IMAGE_BYTES as u64).ok()?;
+    let format = image::guess_format(&bytes).ok()?;
+    let input = Cursor::new(bytes.as_slice());
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_IMAGE_PIXELS * 8);
+    let mut decoder: Box<dyn ImageDecoder + '_> = match format {
+        ImageFormat::Png => {
+            let png = image::codecs::png::PngDecoder::with_limits(input, limits.clone()).ok()?;
+            if png.is_apng().ok()? { return None; }
+            Box::new(png)
+        }
+        ImageFormat::WebP => {
+            let webp = image::codecs::webp::WebPDecoder::new(input).ok()?;
+            if webp.has_animation() { return None; }
+            Box::new(webp)
+        }
+        ImageFormat::Jpeg | ImageFormat::Bmp => {
+            Box::new(image::ImageReader::with_format(input, format).into_decoder().ok()?)
+        }
+        _ => return None,
+    };
+    let (width, height) = decoder.dimensions();
+    if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS { return None; }
+    decoder.set_limits(limits).ok()?;
+    let dib = clipboard::encode_dib(DynamicImage::from_decoder(decoder).ok()?).ok()?;
+    Some((dib, (format == ImageFormat::Png).then_some(bytes)))
 }
 
 fn utf16(text: &str) -> Vec<u8> {
@@ -539,7 +586,7 @@ mod tests {
     }
 
     fn isolated_payload_root() -> tempfile::TempDir {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.tmp");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap().join(".tmp");
         std::fs::create_dir_all(&root).unwrap();
         tempfile::Builder::new()
             .prefix("native-clipboard-payload-")
@@ -1076,6 +1123,66 @@ mod tests {
     }
 
     #[test]
+    fn wecom_pastes_pixels_without_private_formats_or_a_file_attachment() {
+        let dir = isolated_payload_root();
+        let path = dir.path().join("截图 & 原图.png");
+        image::RgbaImage::from_pixel(2, 1, image::Rgba([1, 2, 3, 128]))
+            .save(&path)
+            .unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let mut item = image_record(&path);
+        for process in ["wxwork.exe", r"C:\Program Files (x86)\WXWork\WXWork.exe"] {
+            for kind in [ClipKind::ImageClipItem, ClipKind::FileClipItem] {
+                item.kind = kind;
+                item.file_paths = vec![path.display().to_string()];
+                let payload = record_payload(&item, true, false, false, process).unwrap();
+                assert_eq!(payload.0[0].0, Format::Standard(8));
+                assert_eq!(&payload.0[0].1[40..], &[3, 2, 1, 128, 3, 2, 1, 128]);
+                assert_eq!(bytes(&payload, Format::Registered("PNG")), original);
+                assert_eq!(payload.0.len(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn wecom_decodes_static_jpeg_and_webp_even_with_a_png_suffix() {
+        let dir = isolated_payload_root();
+        let path = dir.path().join("image.png");
+        for format in [image::ImageFormat::Jpeg, image::ImageFormat::WebP] {
+            image::RgbImage::from_pixel(3, 2, image::Rgb([40, 50, 60]))
+                .save_with_format(&path, format)
+                .unwrap();
+            let payload = record_payload(&image_record(&path), false, false, false, "WXWork.exe").unwrap();
+            assert_eq!(payload.0.len(), 1);
+            assert_eq!(payload.0[0].0, Format::Standard(8), "{format:?}");
+            assert_eq!(payload.0[0].1.len(), 40 + 3 * 2 * 4);
+        }
+    }
+
+    #[test]
+    fn wecom_decodes_large_bitmaps_and_keeps_animated_or_invalid_files_intact() {
+        let dir = isolated_payload_root();
+        let path = dir.path().join("image.bmp");
+        image::RgbImage::from_pixel(1024, 768, image::Rgb([4, 5, 6]))
+            .save(&path)
+            .unwrap();
+        assert!(path.metadata().unwrap().len() > 2 * 1024 * 1024);
+        let prepare = || record_payload(&image_record(&path), false, false, false, "WXWork.exe").unwrap();
+        let payload = prepare();
+        assert_eq!(payload.0.len(), 1);
+        assert_eq!(payload.0[0].0, Format::Standard(8));
+        assert_eq!(&payload.0[0].1[40..44], &[6, 5, 4, 255]);
+
+        // A file-drop capture can have a .png suffix regardless of its actual type.
+        image::RgbaImage::new(2, 1).save_with_format(&path, image::ImageFormat::Gif).unwrap();
+        let mut expected = Payload::default();
+        expected.files(&[path.display().to_string()]);
+        assert_eq!(prepare().0, expected.0);
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\ntruncated").unwrap();
+        assert_eq!(prepare().0, expected.0);
+    }
+
+    #[test]
     fn image_payload_preserves_app_routing_and_invalid_bitmap_file_fallback() {
         let dir = isolated_payload_root();
         let path = dir.path().join("image.png");
@@ -1093,7 +1200,6 @@ mod tests {
             "wechat.exe",
             "weixin.exe",
             "tim.exe",
-            "wxwork.exe",
         ] {
             let payload = record_payload(&item, false, false, false, process).unwrap();
             assert_eq!(payload.0.len(), 1);
@@ -1132,6 +1238,7 @@ mod tests {
                 "chrome.exe",
                 "qq.exe",
                 "wechat.exe",
+                "wxwork.exe",
                 "explorer.exe",
                 "winword.exe",
             ] {
