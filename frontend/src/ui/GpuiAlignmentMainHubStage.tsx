@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { settingsSections, matchesSettingsLayout, settingsFieldLabel } from "./settingsLayout";
+import { SettingsQuickPasteShortcutsNote } from "./SettingsQuickPasteShortcutsNote";
 import tokens from "../../../ui-design/clip-main.tokens.json";
 import { CLIP_LIST_FONT_SIZE } from "./GpuiListSettingsPopover";
 import { NextIcon, type NextIconName } from "./GpuiAlignmentNextStage";
@@ -17,7 +19,7 @@ type Language = "zh" | "en";
 type Copy = readonly [string, string];
 type Kind = "home" | "feature" | "settings" | "support";
 type Page = { id: string; label: Copy; icon: NextIconName; kind: Kind; keywords?: string };
-type Field = { id: string; page: string; label: Copy; kind: "toggle" | "number" | "choice"; value: boolean | number | string; options?: Copy[]; min?: number; max?: number };
+type Field = { id: string; page: string; label: Copy; kind: "toggle" | "number" | "choice" | "text"; value: boolean | number | string; options?: Copy[]; min?: number; max?: number };
 
 // Proposal only: settings contain device pairing and secondary tool management.
 // Transfer conversations stay beside the clipboard window.
@@ -25,15 +27,17 @@ const GROUPS: { label: Copy | null; pages: Page[] }[] = [
   { label: null, pages: [
     { id: "home", label: ["首页", "Home"], icon: "layout-sidebar", kind: "home", keywords: "概览 状态 快捷 日志 重启 退出 托盘 账号 登录 邮箱注册 云端收藏 云端编辑器 容量 本地命令接口 Alinko account login register sign up cloud favorites cloud editor capacity local command interface CLI overview status" }
   ] },
-  { label: ["设置", "Settings"], pages: [
-    { id: "global", label: ["全局", "Global"], icon: "sliders", kind: "settings" },
-    { id: "trigger", label: ["触发", "Triggers"], icon: "filter", kind: "settings" },
-    { id: "quickPaste", label: ["便捷粘贴", "Quick paste"], icon: "paste", kind: "settings" },
+  { label: ["基本设置", "Basics"], pages: [
     { id: "clip", label: ["剪贴板", "Clipboard"], icon: "clipboard", kind: "settings" },
-    { id: "devices", label: ["跨设备", "Devices"], icon: "laptop", kind: "settings", keywords: "局域网互传 设备发现与互传 设备互传 连接 附近设备 配对码 同账号设备 跨网发现 直连 同步 手机 Alinko VPN lan transfer pairing connections sync discovery" },
-    { id: "panel", label: ["面板", "Panel"], icon: "star", kind: "settings" },
+    { id: "trigger", label: ["快捷键与唤起", "Shortcuts"], icon: "keyboard", kind: "settings", keywords: "触发 Triggers" },
+    { id: "global", label: ["启动与外观", "Startup & theme"], icon: "sliders", kind: "settings", keywords: "全局 系统 Global" }
+  ] },
+  { label: ["功能与工具", "Features"], pages: [
+    { id: "quickPaste", label: ["便捷粘贴", "Quick paste"], icon: "paste", kind: "settings" },
+    { id: "panel", label: ["收藏面板", "Favorites panel"], icon: "star", kind: "settings" },
+    { id: "menu", label: ["超级菜单", "Super menu"], icon: "list", kind: "settings", keywords: "文件菜单 书签 窗口 文本菜单 text menu" },
     { id: "explorer", label: ["资源管理器", "Explorer"], icon: "all", kind: "feature", keywords: "重开 历史 目录 排除 reopen history folders" },
-    { id: "menu", label: ["超级菜单", "Super menu"], icon: "list", kind: "settings", keywords: "文件菜单 书签 窗口 文本菜单 text menu" }
+    { id: "devices", label: ["跨设备", "Devices"], icon: "laptop", kind: "settings", keywords: "局域网互传 设备发现与互传 设备互传 连接 附近设备 配对码 同账号设备 跨网发现 直连 同步 手机 Alinko VPN lan transfer pairing connections sync discovery" },
   ] },
   { label: ["数据与支持", "Data & help"], pages: [
     { id: "data", label: ["数据管理", "Data"], icon: "folder-open", kind: "support", keywords: "数据位置 日志 配置 旧版 清空 备份" },
@@ -44,23 +48,77 @@ const GROUPS: { label: Copy | null; pages: Page[] }[] = [
 const TEXT_ACTIONS_PAGE: Page = { id: "textActions", label: ["文本操作", "Text actions"], icon: "text", kind: "feature", keywords: "超级菜单 文本菜单 规则 正则 翻译 rules text menu" };
 const PAGES = [...GROUPS.flatMap((group) => group.pages), TEXT_ACTIONS_PAGE];
 
+const choice = (page: string, id: string, label: Copy, options: Copy[], value = 0): Field =>
+  ({ id, page, label, kind: "choice", options, value: String(value) });
+const toggle = (page: string, id: string, label: Copy, value = false): Field =>
+  ({ id, page, label, kind: "toggle", value });
+const number = (page: string, id: string, label: Copy, value: number, min = 0, max?: number): Field =>
+  ({ id, page, label, kind: "number", value, min, max });
+const textField = (page: string, id: string, label: Copy, value = ""): Field =>
+  ({ id, page, label, kind: "text", value });
+const positions: Copy[] = [["自动", "Auto"], ["屏幕中心", "Center"], ["鼠标周围", "Near cursor"], ["鼠标右下", "Below cursor"]];
+const actions: Copy[] = [["打开", "Open"], ["复制", "Copy"], ["粘贴", "Paste"]];
 const FIELDS: Field[] = [
-  { id: "startup", page: "global", label: ["开机自启", "Start at login"], kind: "toggle", value: true },
-  { id: "admin", page: "global", label: ["以管理员身份运行", "Run as admin"], kind: "toggle", value: true },
-  { id: "theme", page: "global", label: ["界面主题", "Theme"], kind: "choice", value: "system", options: [["跟随系统", "System"], ["浅色", "Light"], ["深色", "Dark"]] },
+  toggle("global", "LaunchAtStartup", ["开机自启", "Start at login"], true),
+  toggle("global", "RunAsAdministrator", ["以管理员身份运行", "Run as admin"]),
+  choice("global", "UiThemeMode", ["界面主题", "Theme"], [["跟随系统", "System"], ["浅色", "Light"], ["深色", "Dark"], ["自定义", "Custom"]]),
+  choice("global", "UiLanguage", ["界面语言", "Language"], [["跟随系统", "System"], ["中文", "中文"], ["English", "English"]]),
+  textField("global", "WindowBackgroundColor", ["背景色", "Background"], "#FFFFFF"),
+  textField("global", "FontForegroundColor", ["前景色", "Foreground"], "#000000"),
+  textField("global", "WindowBackgroundImagePath", ["窗口背景图", "Background image"]),
+  number("global", "WindowBackgroundBlend", ["背景混合比例", "Blend"], 70, 0, 100),
+  toggle("global", "WindowBackgroundFrostedGlass", ["背景毛玻璃", "Blur"], true),
   { id: "tray", page: "home", label: ["显示托盘图标", "Tray icon"], kind: "toggle", value: true },
   { id: "closeMain", page: "home", label: ["关闭主界面时", "When closing main window"], kind: "choice", value: "tray", options: [["缩小到托盘", "Minimize to tray"], ["退出程序", "Exit"]] },
-  { id: "hotkey", page: "trigger", label: ["鼠标中键打开剪贴板", "Middle click opens clipboard"], kind: "toggle", value: true },
-  { id: "edge", page: "trigger", label: ["贴边自动展开", "Expand at screen edge"], kind: "toggle", value: false },
-  { id: "digits", page: "quickPaste", label: ["数字键粘贴", "Number-key paste"], kind: "toggle", value: true },
-  { id: "plain", page: "quickPaste", label: ["默认粘贴为纯文本", "Paste plain text"], kind: "toggle", value: false },
-  { id: "historyLimit", page: "clip", label: ["历史记录上限", "History limit"], kind: "number", value: 2000 },
-  { id: "clipListFontSizePx", page: "clip", label: ["列表字体大小", "List font size"], kind: "number",
-    value: CLIP_LIST_FONT_SIZE.default, min: CLIP_LIST_FONT_SIZE.min, max: CLIP_LIST_FONT_SIZE.max },
-  { id: "images", page: "clip", label: ["记录图片", "Record images"], kind: "toggle", value: true },
+  textField("trigger", "HotkeyClipToggle", ["显示/隐藏剪贴板窗口", "Toggle clipboard"], "Ctrl + `"),
+  textField("trigger", "HotkeyFavorToggle", ["收藏面板", "Favorites panel"], "Ctrl + Shift + `"),
+  textField("trigger", "HotkeySuperMenu", ["打开超级菜单", "Open Super menu"], "Win + `"),
+  toggle("trigger", "UseWinVShortcut", ["使用 Win+V 打开剪贴板", "Use Win+V"]),
+  choice("trigger", "ShowWindowLocation", ["打开剪贴板窗口时的位置", "Window position"], positions, 3),
+  toggle("trigger", "EnableVvTabTextInstruction", ["文本指令 vv+Tab / vvv", "Type vv+Tab / vvv"]),
+  textField("quickPaste", "HotkeyQuickPaste", ["便捷粘贴", "Quick paste"], "Alt + `"),
+  choice("quickPaste", "MouseWheelTrigger", ["鼠标侧键 + 滚轮", "Side button + wheel"], [["关闭", "Off"], ["侧键 X1", "X1"], ["侧键 X2", "X2"]]),
+  number("quickPaste", "ListLimit", ["非置顶条数", "Unpinned items"], 25, 3, 50),
+  toggle("quickPaste", "RememberSelection", ["记忆选中项", "Remember selection"], true),
+  number("quickPaste", "SelectionMemorySeconds", ["记忆有效期（秒）", "Remember for (s)"], 10, 0, 300),
+  number("quickPaste", "BurstGapSeconds", ["爆发间隔（秒）", "Burst gap (s)"], 45, 0, 300),
+  number("quickPaste", "MaxQueueLength", ["队列上限", "Queue limit"], 12, 1, 50),
+  number("quickPaste", "SessionIdleSeconds", ["空闲超时（秒）", "Idle timeout (s)"], 60, 10, 600),
+  choice("clip", "ClipListExecuteMode", ["粘贴方式", "Paste on"], [["单击", "Click"], ["复制+双击", "Copy + 2×"], ["双击", "2× click"]]),
+  choice("clip", "DismissBehavior", ["隐藏方式", "Hide mode"], [["常规", "Normal"], ["贴边", "Edge"], ["折叠", "Fold"]]),
+  number("clip", "MaxItemSize", ["记录历史条目上限", "History limit"], 100, 1),
+  toggle("clip", "PlainTextPasteByDefault", ["富文本默认处理方式", "Rich text mode"]),
+  toggle("clip", "UsingNumberKeyToPaste", ["使用数字键进行粘贴", "Number-key paste"], true),
+  toggle("clip", "PasteWithNewLine", ["粘贴文本时自动换行", "Append newline"]),
+  toggle("clip", "StandardPaste", ["默认规范粘贴", "Normalize paste"]),
+  number("clip", "DefaultPasteDelay", ["粘贴前延迟", "Paste delay"], 0, 0, 2000),
+  textField("clip", "UseShiftInsertToPasteProc", ["使用 Shift+Insert 粘贴的进程", "Apps using Shift+Insert"]),
+  toggle("clip", "AllowDuplicateCopy", ["允许重复复制", "Allow duplicate copies"]),
+  toggle("clip", "IgnoreWhiteSpace", ["忽略空白剪贴板内容", "Ignore whitespace"]),
+  toggle("clip", "ShowCopyMessage", ["剪贴板改变时提示", "Notify on copy"]),
+  choice("clip", "CopyToastPlacement", ["提示位置", "Notification position"], [["屏幕右下", "Bottom right"], ["屏幕右上", "Top right"], ["底部居中", "Bottom center"]]),
+  number("clip", "ClipListFontSizePx", ["列表字体大小", "List font size"], CLIP_LIST_FONT_SIZE.default, CLIP_LIST_FONT_SIZE.min, CLIP_LIST_FONT_SIZE.max),
+  choice("clip", "ClipListLayoutDensity", ["列表布局密度", "Density"], [["紧凑", "Compact"], ["宽松", "Relaxed"]]),
+  toggle("clip", "ClipListImageHoverPreviewEnabled", ["图片与视频悬停预览", "Image and video hover previews"]),
+  number("clip", "ClipListImagePreviewMaxHeightPx", ["列表图片预览最大高度", "Max image height"], 160, 40, 640),
+  toggle("clip", "ClipListSeparatePinnedUi", ["单独分栏显示置顶项", "Pinned tab"]),
+  toggle("clip", "ClearFilterWhileHide", ["隐藏窗口后清空筛选", "Clear filters on hide"]),
+  textField("clip", "FilterItems", ["分类标签", "Tabs"], "文本 · 图片 · 文件"),
+  toggle("clip", "EnableNoFocusMode", ["无焦点模式", "Keep app focus"], true),
+  toggle("clip", "AutoScrollToTop", ["自动回到顶部", "Auto-return to top"], true),
+  number("clip", "AutoScrollToTopIdleSeconds", ["闲置时间（秒）", "Idle time (s)"], 60, 1, 86400),
+  textField("clip", "BlackList", ["黑名单", "Blocked apps"]),
+  toggle("clip", "MaskSensitiveText", ["遮挡疑似密码和密钥", "Mask passwords and keys"]),
+  toggle("clip", "DoNotRemindOnClear", ["清空时不提示", "Skip clear prompt"]),
+  number("clip", "SplitLinesMaxCount", ["按行拆分最大行数", "Split limit"], 500, 10, 5000),
+  textField("clip", "TextProcessExpresstion", ["预处理表达式", "Preprocessing expression"]),
+  toggle("clip", "CollectQuickerSteps", ["收集Quicker步骤", "Record Quicker steps"], true),
   { id: "syncEnabled", page: "devices", label: ["剪贴板同步", "Clipboard sync"], kind: "toggle", value: true },
   { id: "syncImages", page: "devices", label: ["同步图片", "Sync images"], kind: "toggle", value: true },
-  { id: "panelFollow", page: "panel", label: ["面板跟随鼠标", "Panel follows pointer"], kind: "toggle", value: true },
+  choice("panel", "PanelStyle", ["面板样式", "Panel style"], [["网格", "Grid"], ["列表", "List"], ["紧凑", "Compact"], ["仅图标", "Icons"]], 1),
+  choice("panel", "ShowWindowLocation1", ["打开超级面板时的位置", "Position"], positions, 3),
+  choice("panel", "FolderDefaultClickAction", ["文件夹单击默认行为", "Folder click"], actions),
+  choice("panel", "FileDefaultClickAction", ["文件单击默认行为", "File click"], actions),
   { id: "record", page: "explorer", label: ["记录资源管理器历史", "Record folder history"], kind: "toggle", value: true },
   { id: "reopen", page: "explorer", label: ["重开菜单显示数量", "Folders in Reopen"], kind: "number", value: 10 }
 ];
@@ -79,6 +137,8 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
   language: Language; initialPage?: string; onPage?: (id: string) => void; onOpenClipboard?: () => void;
 }): JSX.Element {
   const copy = (value: Copy) => value[language === "en" ? 1 : 0];
+  const lang = language === "en" ? 1 : 0;
+  const labelFor = (field: Field) => settingsFieldLabel(field.id, copy(field.label), lang);
   const [selected, setSelected] = useState(PAGES.some((page) => page.id === normalizePage(initialPage)) ? normalizePage(initialPage) : "home");
   const [query, setQuery] = useState("");
   const [values, setValues] = useState<Record<string, boolean | number | string>>({});
@@ -99,7 +159,7 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
   const inputRef = useRef<HTMLInputElement>(null);
   const bodyRef = useRef<HTMLElement>(null);
   useEffect(() => { if (PAGES.some((page) => page.id === normalizePage(initialPage))) setSelected(normalizePage(initialPage)); }, [initialPage]);
-  useEffect(() => { bodyRef.current?.scrollTo({ top: 0 }); }, [selected]);
+  useEffect(() => { bodyRef.current?.scrollTo({ top: 0 }); }, [selected, query]);
   useEffect(() => {
     if (!toast) return;
     const timer = window.setTimeout(() => setToast(null), 1800);
@@ -120,7 +180,8 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
 
   const needle = query.trim().toLocaleLowerCase();
   const pageHits = needle ? PAGES.filter((item) => [copy(item.label), item.keywords ?? "", item.id].join(" ").toLocaleLowerCase().includes(needle)) : [];
-  const fieldHits = needle ? FIELDS.filter((field) => [copy(field.label), field.id].join(" ").toLocaleLowerCase().includes(needle)) : [];
+  const fieldHits = needle ? FIELDS.filter((field) => [copy(field.label), field.id].join(" ").toLocaleLowerCase().includes(needle)
+    || matchesSettingsLayout(field.page, field.id, needle, lang)) : [];
   const articleHits = needle ? HELP_ARTICLES.filter((item) => [copy(item.title), copy(item.summary)].join(" ").toLocaleLowerCase().includes(needle)) : [];
   const pageCount = (id: string) => (pageHits.some((item) => item.id === id) ? 1 : 0)
     + (id === "menu" && pageHits.some((item) => item.id === "textActions") ? 1 : 0)
@@ -133,9 +194,11 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
   })) as CSSProperties;
 
   const fieldRow = (field: Field) => <div className="settings-preview-row" key={field.id}>
-    <div className="settings-preview-field-title"><label htmlFor={`hub-${field.id}`}>{copy(field.label)}</label></div>
+    <div className="settings-preview-field-title"><label htmlFor={`hub-${field.id}`}>{labelFor(field)}</label></div>
     {field.kind === "toggle" ? <button id={`hub-${field.id}`} type="button" role="switch" aria-checked={Boolean(value(field))}
       className={`settings-preview-switch${value(field) ? " is-on" : ""}`} onClick={() => setValue(field.id, !value(field))}><span /></button>
+      : field.kind === "text" ? <input type="text" id={`hub-${field.id}`} className="hub-setting-text" value={String(value(field))}
+        onChange={(event) => setValue(field.id, event.target.value)} />
       : field.kind === "number" ? <input id={`hub-${field.id}`} className="settings-preview-number" type="number" min={field.min ?? 1} max={field.max}
         onBlur={(event) => {
           if (field.min == null || field.max == null) return;
@@ -144,14 +207,35 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
         }}
         value={Number(value(field))} onChange={(event) => setValue(field.id, Number(event.target.value))} />
       : <div className="main-hub-segment" role="radiogroup" aria-label={copy(field.label)}>{field.options!.map((option, index) => {
-        const id = index === 0 ? (field.id === "theme" ? "system" : "tray") : field.id === "theme" ? (index === 1 ? "light" : "dark") : "exit";
+        const id = field.id === "closeMain" ? (index ? "exit" : "tray") : String(index);
         return <button key={id} type="button" role="radio" aria-checked={value(field) === id} onClick={() => setValue(field.id, id)}>{copy(option)}</button>;
       })}</div>}
   </div>;
   const card = (title: Copy, rows: ReactNode, extra?: ReactNode) => <section className="settings-preview-group">
     <h2>{copy(title)}</h2>{extra}<div className="settings-preview-card">{rows}</div>
   </section>;
-  const fieldsCard = (title: Copy, id: string) => card(title, FIELDS.filter((field) => field.page === id).map(fieldRow));
+  const fieldsCard = (id: string) => {
+    const fields = FIELDS.filter((field) => field.page === id);
+    const groups = (id === "global" ? ["homeGlobal", "global"] : [id])
+      .flatMap((pageId) => settingsSections(pageId, fields, (field) => field.id, lang).groups);
+    const extra = groups.filter((group) => group.hint);
+    return <>
+      {groups.filter((group) => !group.hint).map(({ title, items }) => <section key={title} className="settings-preview-group">
+        <h2>{title}</h2><div className="settings-preview-card">{items.map(fieldRow)}</div>
+      </section>)}
+      {extra.length > 0 && <div className="settings-preview-card hub-details">
+        {extra.map(({ title, hint, items }) => <details key={items[0].id} onToggle={(event) => {
+          if (event.currentTarget.open) event.currentTarget.scrollIntoView({ block: "nearest" });
+        }}>
+          <summary>{title}<small>{hint}</small></summary>{items.map(fieldRow)}
+        </details>)}
+        {id === "quickPaste" && <details><summary>{copy(["快捷操作", "Quick actions"])}</summary><SettingsQuickPasteShortcutsNote /></details>}
+      </div>}
+      {id === "trigger" && <button className="hub-related" onClick={() => open("quickPaste")}>{copy(["便捷粘贴快捷键与鼠标侧键", "Quick paste shortcut & mouse buttons"])}</button>}
+      {id === "global" && <button className="hub-related" onClick={() => open("home")}>{copy(["首页 · 托盘图标与关闭行为", "Home · Tray icon & closing behavior"])}</button>}
+      {id === "panel" && <button className="hub-related" onClick={() => open("trigger")}>{copy(["修改收藏面板快捷键", "Change the Favorites panel shortcut"])}</button>}
+    </>;
+  };
 
   const cloudHelp = copy([
     "同步收藏、目录、图片和富文本内嵌资源，普通文件仅同步路径。本机收藏只绑定一个账号，暂停或退出登录后仍保留。\n最多 10000 项 · 附件上限 256 MiB · 单个上限 64 MiB",
@@ -214,7 +298,7 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
     </section>
     <section className="main-hub-status" aria-label={copy(["状态", "Status"])}>
       {([
-        ["clipboard", ["剪贴板", "Clipboard"], ["查看与粘贴历史", "Browse and paste history"], () => launch(copy(["剪贴板", "Clipboard"]))],
+        ["clipboard", ["剪贴板设置", "Clipboard settings"], ["调整粘贴方式、历史上限和列表显示", "Adjust pasting, history and list display"], () => open("clip")],
         ["laptop", ["跨设备", "Devices"], ["连接设备与同步剪贴板", "Connect devices and sync clipboard"], () => open("devices")],
         ["refresh", ["软件更新", "Updates"], ["检查与安装新版本", "Check and install updates"], () => open("about")]
       ] as const).map(([icon, title, detail, run]) => <button key={icon} type="button" className="main-hub-tile" title={copy(detail)} onClick={run}>
@@ -227,7 +311,7 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
         ["paste", ["剪贴板菜单", "Clipboard menu"]]] as const)
         .map(([icon, label]) => <button key={copy(label)} type="button" onClick={() => launch(copy(label))}><NextIcon name={icon} size={18} /><span>{copy(label)}</span></button>)}
     </div>)}
-    {card(["窗口行为", "Window"], FIELDS.filter((field) => field.page === "home").map(fieldRow))}
+    {card(["托盘与关闭", "Tray & close"], FIELDS.filter((field) => field.page === "home").map(fieldRow))}
     {card(["程序管理", "App"], <>
       <div className="settings-preview-row"><span>{copy(["本地命令接口", "Local command interface"])}</span><span className="main-hub-muted">{copy(["已就绪", "Ready"])}</span></div>
       <div className="settings-preview-row"><span>{copy(["遇到问题时查看日志", "View logs to investigate a problem"])}</span><span className="main-hub-actions">
@@ -287,6 +371,8 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
         </div>}
         <div className="settings-preview-row">{heading("gear", ["配置文件", "Configuration"])}
           <div className="main-hub-actions">{folderLink(["配置目录", "Config folder"])}</div></div>
+      </>)}
+      {card(["维护", "Maintenance"], <>
         <div className="settings-preview-row">{heading("file", ["运行日志", "Logs"])}
           <div className="main-hub-actions">
             <button type="button" className="hub-data-link" onClick={() => launch(copy(["最新日志", "Latest log"]))}>{copy(["查看最新", "View latest"])}</button>
@@ -294,11 +380,11 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
             {folderLink(["日志目录", "Log folder"])}
           </div>
         </div>
-      </>)}
-      {card(["维护", "Maintenance"], <>
         <div className="settings-preview-row">{heading("refresh", ["ClipHost", "ClipHost"])}
           <div className="main-hub-actions"><button type="button" onClick={() => setToast(copy(["设计预览不会重启", "Preview does not restart"]))}>{copy(["重启程序", "Restart"])}</button></div>
         </div>
+      </>)}
+      {card(["清空历史", "Clear history"], <>
         <div className={clearScope ? "settings-preview-row hub-data-editor" : "settings-preview-row"}>
           {heading("clipboard", ["剪贴板历史", "Clipboard history"])}
           {clearScope && <small className="hub-data-warning">{clearScope === "unpinned"
@@ -327,8 +413,11 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
     {!pageHits.length && !fieldHits.length && !articleHits.length && <p className="settings-preview-empty">{copy(["没有匹配的功能或设置", "No matching tools or settings"])}</p>}
     {pageHits.length > 0 && <section><h3>{copy(["页面", "Pages"])}</h3>{pageHits.map((item) => <button key={item.id} type="button" onClick={() => open(item.id)}>
       <NextIcon name={item.icon} /><span>{copy(item.label)}</span><small>{copy(item.id === "textActions" ? ["超级菜单", "Super menu"] : GROUPS.find((group) => group.pages.includes(item))?.label ?? ["首页", "Home"])}</small></button>)}</section>}
-    {fieldHits.length > 0 && <section><h3>{copy(["设置项", "Settings"])}</h3>{fieldHits.map((field) => <button key={field.id} type="button" onClick={() => open(field.page)}>
-      <NextIcon name="sliders" /><span>{copy(field.label)}</span><small>{copy(PAGES.find((item) => item.id === field.page)!.label)}</small></button>)}</section>}
+    {PAGES.map((item) => {
+      const hits = fieldHits.filter((field) => field.page === item.id);
+      return hits.length ? <section key={item.id}><h3>{copy(item.label)}</h3>
+        <div className="settings-preview-card">{hits.map(fieldRow)}</div></section> : null;
+    })}
     {articleHits.length > 0 && <section><h3>{copy(["帮助", "Help"])}</h3>{articleHits.map((item) => <button key={item.id} type="button" onClick={() => { open("help"); setArticle(item.id); }}>
       <NextIcon name="file" /><span>{copy(item.title)}</span><small>{copy(item.summary)}</small></button>)}</section>}
   </div>;
@@ -371,7 +460,6 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
         </nav>
         <GpuiAlignmentTextActionsStage initialMode="manage" />
       </div>;
-      case "global": return <>{fieldsCard(["系统", "System"], "global")}</>;
       case "explorer": return <GpuiAlignmentReopenStage language={language} initialMode="manage" embedded onFileMenuSettings={() => {
         open("menu"); setMenuAnchor((current) => ({ id: "files", generation: current.generation + 1 }));
       }} />;
@@ -380,7 +468,7 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
       case "data": return data();
       case "help": return help();
       case "about": return <GpuiUpdateSettingsPreview language={language} />;
-      default: return fieldsCard(page.label, page.id);
+      default: return fieldsCard(page.id);
     }
   };
   const embedded = !needle && page.kind === "feature";

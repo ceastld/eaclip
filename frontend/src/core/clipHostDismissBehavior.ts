@@ -3,13 +3,12 @@ export type ClipHostDismissBehavior = "hide" | "edgeHide" | "fold";
 export function normalizeClipHostDismissBehavior(value: unknown): ClipHostDismissBehavior {
   const raw = typeof value === "string" ? value.trim() : "";
   switch (raw.toLowerCase()) {
-    case "hide":
-      return "hide";
+    case "edgehide":
+      return "edgeHide";
     case "fold":
       return "fold";
-    case "edgehide":
     default:
-      return "edgeHide";
+      return "hide";
   }
 }
 

@@ -573,9 +573,9 @@ impl Render for HomeSettingsPage {
             </div>
         };
         let tiles = rsx! { <div w_full flex flex_wrap gap={px(8.0)} /> }
-            .child(self.tile("clipboard", "clipboard", tr("剪贴板", "Clipboard"),
-                tr("查看与粘贴历史", "Browse and paste history"), &t, palette)
-                .on_click(cx.listener(|this, _, window, cx| this.host_command("openClipboard", window, cx))))
+            .child(self.tile("clipboard", "clipboard", tr("剪贴板设置", "Clipboard settings"),
+                tr("调整粘贴方式、历史上限和列表显示", "Adjust pasting, history and list display"), &t, palette)
+                .on_click(cx.listener(|this, _, _, cx| if !this.leave_locked { cx.emit(HomeEvent::Open("clip")) })))
             .child(self.tile("devices", "laptop", tr("跨设备", "Devices"),
                 tr("连接设备与同步剪贴板", "Connect devices and sync clipboard"), &t, palette)
                 .on_click(cx.listener(|this, _, _, cx| if !this.leave_locked { cx.emit(HomeEvent::Open(DEVICES_PAGE)) })))
@@ -704,7 +704,7 @@ impl Render for HomeSettingsPage {
             .child(tiles)
             .child(widgets::section(tr("快捷打开", "Quick open"), &s, &t)
                 .child(widgets::card([launch.into_any_element()], &s, palette)))
-            .child(widgets::section(tr("窗口行为", "Window"), &s, &t).child(behavior))
+            .child(widgets::section(tr("托盘与关闭", "Tray & close"), &s, &t).child(behavior))
             .child(widgets::section(tr("程序管理", "App"), &s, &t).child(runtime))
     }
 }

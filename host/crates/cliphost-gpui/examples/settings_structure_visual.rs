@@ -47,12 +47,15 @@ mod fixture {
         height: f32,
         page: String,
         choice: Option<String>,
+        expand: Option<String>,
+        query: Option<String>,
         scroll_y: f32,
         scroll_after_open: Option<f32>,
         language: LanguageMode,
         exit_after_ms: u64,
         report: Option<PathBuf>,
         super_menu_scenario: bool,
+        clipboard_scenario: bool,
         lan_enabled: bool,
         lan_running_fixture: bool,
     }
@@ -65,12 +68,15 @@ mod fixture {
                 height: 600.0,
                 page: "global".into(),
                 choice: None,
+                expand: None,
+                query: None,
                 scroll_y: 0.0,
                 scroll_after_open: None,
                 language: LanguageMode::Chinese,
                 exit_after_ms: 10_000,
                 report: None,
                 super_menu_scenario: false,
+                clipboard_scenario: false,
                 lan_enabled: false,
                 lan_running_fixture: false,
             };
@@ -100,17 +106,18 @@ mod fixture {
                             args.next().context("--page requires a settings category")?;
                         if !matches!(
                             options.page.as_str(),
-                            "global" | "quickPaste" | "clip" | "menu_global" | "menu_file" | "textAction" | "deviceSync"
-                                | "home" | "devices" | "lan" | "textActions" | "dataLocation"
+                            "global" | "trigger" | "onboarding" | "quickPaste" | "clip" | "panel" | "user" | "menu_global" | "menu_file" | "textAction" | "deviceSync"
+                                | "home" | "devices" | "lan" | "textActions" | "dataLocation" | "help" | "about"
                         ) {
-                            bail!("--page requires global, quickPaste, clip, menu_global, menu_file, textAction, deviceSync, home, devices, lan, textActions or dataLocation");
+                            bail!("--page requires global, trigger, onboarding, quickPaste, clip, panel, user, menu_global, menu_file, textAction, deviceSync, home, devices, lan, textActions, dataLocation, help or about");
                         }
                     }
                     "--scenario" => {
-                        if args.next().as_deref() != Some("super-menu") {
-                            bail!("--scenario requires super-menu");
+                        match args.next().as_deref() {
+                            Some("super-menu") => options.super_menu_scenario = true,
+                            Some("clipboard") => options.clipboard_scenario = true,
+                            _ => bail!("--scenario requires super-menu or clipboard"),
                         }
-                        options.super_menu_scenario = true;
                     }
                     "--lan-enabled" => {
                         if !cfg!(windows) {
@@ -131,6 +138,8 @@ mod fixture {
                             _ => bail!("--language requires zh-CN or en"),
                         };
                     }
+                    "--expand" => options.expand = Some(args.next().context("--expand requires a field key")?),
+                    "--query" => options.query = Some(args.next().context("--query requires a search term")?),
                     "--choice" => {
                         options.choice =
                             Some(args.next().context("--choice requires a field key")?);
@@ -163,7 +172,8 @@ mod fixture {
                             Some(args.next().context("--report requires a path")?.into());
                     }
                     "--help" | "-h" => {
-                        println!("settings_structure_visual --theme light|dark --language zh-CN|en --page global|quickPaste|clip|menu_global|menu_file|textAction|deviceSync|home|devices|lan|textActions|dataLocation --width 640 --height 600 --choice ClipListLayoutDensity --scroll-y 300 --scroll-after-open 350 --exit-after-ms 10000 --report .tmp/report.json");
+                        println!("settings_structure_visual --theme light|dark --language zh-CN|en --page global|trigger|onboarding|quickPaste|clip|panel|user|menu_global|menu_file|textAction|deviceSync|home|devices|lan|textActions|dataLocation|help|about --width 640 --height 600 --expand ClipListLayoutDensity --query font --choice ShowWindowLocation --scroll-y 300 --scroll-after-open 350 --exit-after-ms 10000 --report .tmp/report.json");
+                        println!("--scenario clipboard probes the 900x640 Chinese clipboard settings with in-window clicks, keys and search.");
                         println!("--scenario super-menu --page menu_global --exit-after-ms 20000 verifies real tab clicks, rapid navigation, a pixel wheel and retained forms across old menu routes.");
                         println!("--lan-enabled enables only this fresh disposable host's LAN configuration for pairing-code rendering; no network host or discovery service is started (Windows only).");
                         println!("--lan-running-fixture requires --lan-enabled and simulates only the running status flag, without a listener, to verify automatic pairing-code renewal.");
@@ -178,6 +188,15 @@ mod fixture {
             }
             if options.scroll_after_open.is_some() && options.choice.is_none() {
                 bail!("--scroll-after-open requires --choice");
+            }
+            if options.clipboard_scenario {
+                ensure!(!options.super_menu_scenario && options.choice.is_none() && options.query.is_none()
+                    && options.expand.is_none() && options.scroll_y == 0.,
+                    "Run the clipboard scenario on its own");
+                options.page = "clip".into();
+                options.language = LanguageMode::Chinese;
+                options.width = 900.;
+                options.height = 640.;
             }
             if options.super_menu_scenario {
                 if options.page == "global" {
@@ -266,7 +285,7 @@ mod fixture {
             "lanRunningSimulated":options.lan_running_fixture,
             "settings":settings.diagnostics(cx),
             "choiceKey":options.choice,
-            "scenario":if options.super_menu_scenario { "super-menu" } else { "static" },
+            "scenario":if options.super_menu_scenario { "super-menu" } else if options.clipboard_scenario { "clipboard" } else { "static" },
             "requestedScrollY":options.scroll_y,
             "requestedScrollAfterOpen":options.scroll_after_open,
             "choiceGeometry":settings.settings_choice_visual_diagnostics(cx),
@@ -297,6 +316,7 @@ mod fixture {
         stable_polls: usize,
         wheel_before: Option<f64>,
         entities: serde_json::Map<String, Value>,
+        manager_verified: bool,
         cases: Vec<Value>,
         error: Option<String>,
         complete: bool,
@@ -366,6 +386,51 @@ mod fixture {
                 cx,
             );
         })?;
+        Ok(())
+    }
+
+    // Only dispatch to this non-activating fixture. No global input or clipboard is involved.
+    fn clipboard_step(
+        step: usize, handle: WindowHandle<SettingsWindow>, value: &Value, cx: &mut impl AppContext,
+    ) -> Result<()> {
+        #[cfg(windows)]
+        ensure!(value["native"]["noActivate"] == true && value["native"]["isForeground"] == false);
+        let settings = &value["settings"];
+        let fields = settings["visibleClipKeys"].as_array().context("Missing clipboard projection")?;
+        let has = |key: &str| fields.iter().any(|field| field == key);
+        let key = |name: &str, cx: &mut _| AnyWindowHandle::from(handle).update(cx, |_, window, cx| {
+            window.dispatch_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
+                keystroke: gpui::Keystroke { key: name.into(), ..Default::default() },
+                is_held: false,
+            }), cx);
+        });
+        match step {
+            0 => {
+                ensure!(fields.len() == 3 && has("MaxItemSize"));
+                dispatch_click(handle, (250., 345.), cx)?;
+            }
+            1 => {
+                ensure!(has("PlainTextPasteByDefault") && !has("FilterItems"));
+                ensure!(settings["scrollOffsetY"].as_f64().is_some_and(|y| y < -1.),
+                    "Expanded controls should be scrolled into view");
+                key("enter", cx)?;
+            }
+            2 => {
+                ensure!(fields.len() == 3);
+                key("tab", cx)?;
+            }
+            3 => key("space", cx)?,
+            4 => {
+                ensure!(has("ShowCopyMessage") && !has("PlainTextPasteByDefault"));
+                handle.update(cx, |view, window, cx| view.reveal_settings_visual(None, Some("纯文本"), window, cx))?;
+            }
+            5 => {
+                ensure!(fields.len() == 1 && has("PlainTextPasteByDefault"));
+                handle.update(cx, |view, window, cx| view.reveal_settings_visual(None, Some(""), window, cx))?;
+            }
+            6 => ensure!(has("ShowCopyMessage") && has("MaxItemSize") && !has("PlainTextPasteByDefault")),
+            _ => unreachable!(),
+        }
         Ok(())
     }
 
@@ -460,7 +525,7 @@ mod fixture {
 
     impl SuperMenuScenario {
         fn report(&self) -> Value {
-            json!({"requested":true,"complete":self.complete,"passed":self.complete && self.error.is_none(),
+            json!({"requested":true,"managerVerified":self.manager_verified,"complete":self.complete,"passed":self.complete && self.error.is_none(),
                 "completedSteps":self.step,"expectedSteps":MENU_STEPS.len(),"cases":self.cases,"error":self.error,
                 "dispatch":"own-window GPUI MouseDown/MouseUp and pixel ScrollWheel; no system input",
                 "retainedFormEntityIds":self.entities})
@@ -478,6 +543,21 @@ mod fixture {
             }
             let settings = &value["settings"];
             let menu = &settings["superMenu"];
+            // The textAction deep link opens the full manager. Check the retained
+            // editor, then click its breadcrumb and verify the original anchor below.
+            if settings["textActionsManager"] == true && self.waiting_since.is_some() {
+                ensure!(MENU_STEPS[self.step] == ("route", "text-actions"));
+                ensure!(settings["superMenuActionsExpanded"] == true
+                    && settings["formEntityIds"]["textAction"].is_number()
+                    && menu["pendingSection"].is_null(), "Expected a settled text actions manager");
+                if !self.manager_verified {
+                    let previous = self.cases.last().context("Missing parent menu")?;
+                    let (x, y, _, height) = finite_bounds(&previous["superMenu"]["navScrollBounds"])?;
+                    dispatch_click(handle, (x + 40., y + height / 2.), cx)?;
+                    self.manager_verified = true;
+                }
+                return Ok(());
+            }
             if value["elapsedMs"].as_u64().unwrap_or_default() < 1000
                 || settings["schemaLoading"] == true
                 || menu["sections"]
@@ -642,8 +722,8 @@ mod fixture {
             }
             if kind == "route" && target == "text-actions" {
                 ensure!(
-                    settings["superMenuActionsExpanded"] == true && ids.contains_key("textAction"),
-                    "Old textAction route must expand the retained native manager"
+                    self.manager_verified && ids.contains_key("textAction") && settings["textActionsManager"] == false,
+                    "Old textAction route must open the retained manager and return to the text-actions heading"
                 );
             }
             let stem = report
@@ -850,6 +930,44 @@ mod fixture {
             // Pure AtomicBool + in-process event; never binds TCP/UDP.
             host.lan_set_running(true);
         }
+        if options.page == "onboarding" {
+            // Exercise the real first -> second step inside the isolated GPUI window.
+            let output = report.clone();
+            Application::new().with_assets(DesignAssets).run(move |cx| {
+                let handle = cliphost_gpui::settings::show_onboarding_visual(host, cx);
+                handle.update(cx, |_, window, _| {
+                    platform::set_geometry(window, None, Some((options.width.into(), options.height.into())))
+                }).unwrap().unwrap();
+                cx.spawn(async move |cx| {
+                    Timer::after(Duration::from_millis(450)).await;
+                    handle.update(cx, |_, window, cx| {
+                        window.dispatch_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
+                            keystroke: gpui::Keystroke { key: "right".into(), ..Default::default() },
+                            is_held: false,
+                        }), cx);
+                    }).unwrap();
+                    Timer::after(Duration::from_millis(650)).await;
+                    let (hwnd, native) = handle.update(cx, |_, window, _| {
+                        #[cfg(windows)]
+                        let hwnd = platform::hwnd(window).unwrap().0 as isize;
+                        #[cfg(not(windows))]
+                        let hwnd = 0;
+                        (hwnd, native_report(window).unwrap())
+                    }).unwrap();
+                    let screenshot = capture(hwnd, &output.with_extension("png")).unwrap();
+                    let result = json!({"page":"onboarding", "native":native, "screenshot":screenshot});
+                    fs::write(output, result.to_string()).unwrap();
+                    cx.update(|cx| cx.quit()).ok();
+                }).detach();
+            });
+            #[cfg(windows)]
+            {
+                let result: Value = serde_json::from_slice(&fs::read(report)?)?;
+                ensure!(result["native"]["isForeground"] == false && result["native"]["noActivate"] == true
+                    && result["screenshot"]["nonuniform"] == true, "Setup fixture must render without activation");
+            }
+            return Ok(());
+        }
         let pairing_code_before_open = options.lan_running_fixture
             .then(|| host.lan_status()["pairingCode"]["code"].as_str().unwrap_or_default().to_owned());
         let pairing_host = host.clone();
@@ -861,6 +979,7 @@ mod fixture {
         let expected_choice = options.choice.clone();
         let expect_scroll_after_open = options.scroll_after_open.is_some();
         let expect_super_menu_scenario = options.super_menu_scenario;
+        let expect_clipboard_scenario = options.clipboard_scenario;
         let screenshot = report.with_extension("png");
         let scrolled_screenshot = report.with_extension("scrolled.png");
         Application::new().with_assets(DesignAssets).run(move |cx| {
@@ -902,6 +1021,8 @@ mod fixture {
                 let mut screenshot_result: Option<Value> = None;
                 let mut scrolled_screenshot_result: Option<Value> = None;
                 let mut menu_scenario = SuperMenuScenario::default();
+                let mut clip_step = 0;
+                let mut clip_error = None;
                 let mut pairing_code_changed_on_open = false;
                 loop {
                     Timer::after(Duration::from_millis(250)).await;
@@ -912,6 +1033,7 @@ mod fixture {
                             && settings.settings_choice_visual_diagnostics(cx)["formsReady"] == true
                             && started.elapsed() >= Duration::from_millis(500)
                         {
+                            settings.reveal_settings_visual(options.expand.as_deref().or(options.choice.as_deref()), options.query.as_deref(), window, cx);
                             // Old menu routes have a real anchor request. The
                             // default zero probe must not cancel that request.
                             if !options.super_menu_scenario
@@ -969,6 +1091,16 @@ mod fixture {
                     // Retain authority only in memory; reports never disclose
                     // the before/after pairing codes or their expiration data.
                     value["pairingCodeChangedOnOpen"] = json!(pairing_code_changed_on_open);
+                    if options.clipboard_scenario && started.elapsed() >= Duration::from_secs(1)
+                        && value["settings"]["schemaLoading"] == false {
+                        if clip_step < 7 && clip_error.is_none() {
+                            match clipboard_step(clip_step, handle, &value, cx) {
+                                Ok(()) => clip_step += 1,
+                                Err(error) => clip_error = Some(error.to_string()),
+                            }
+                        }
+                        value["clipboardScenario"] = json!({"completedSteps":clip_step, "error":clip_error, "passed":clip_step == 7});
+                    }
                     if options.super_menu_scenario {
                         if let Err(error) = menu_scenario.tick(handle, &value, &report, cx) {
                             menu_scenario.error = Some(format!("{error:#}"));
@@ -1020,6 +1152,9 @@ mod fixture {
             .detach();
         });
         let final_value: Value = serde_json::from_slice(&fs::read(&final_report)?)?;
+        if expect_clipboard_scenario {
+            ensure!(final_value["clipboardScenario"]["passed"] == true, "Clipboard scenario failed: {}", final_value["clipboardScenario"]);
+        }
         if expect_super_menu_scenario && final_value["superMenuScenario"]["passed"] != true {
             bail!(
                 "super-menu scenario did not pass all real input and route assertions: {}; see {}",

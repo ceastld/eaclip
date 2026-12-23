@@ -79,9 +79,12 @@ fn setup_saves_only_edits_and_recovers_when_hotkey_registration_fails() {
     assert!(pending(&host));
     let start = Choices::read(&host).unwrap();
     assert_eq!(start.shortcut, global_hotkey::DEFAULT_CLIP_TOGGLE);
+    assert_eq!(start.dismiss, DismissBehavior::Hide);
+    assert_eq!(host.config_get()["enableEdgeHide"], false);
     let mut draft = start.clone();
     draft.theme = "dark".into();
     draft.mode = 2;
+    draft.dismiss = DismissBehavior::EdgeHide;
     draft.launch = !start.launch;
     draft.shortcut = "Ctrl+Alt+V".into();
     // Headless deliberately has no Win32 listener.
@@ -98,5 +101,20 @@ fn setup_saves_only_edits_and_recovers_when_hotkey_registration_fails() {
     let reopened = HostState::open(paths, 0).unwrap();
     assert!(!pending(&reopened));
     assert_eq!(Choices::read(&reopened).unwrap(), draft);
+    assert_eq!(reopened.config_get()["enableEdgeHide"], true);
+
+    // An untouched guide must not undo a settings edit made in another window.
+    reopened.settings_form_update(&json!({"configId":"clip","values":{"DismissBehavior":"fold"}})).unwrap();
+    let mut paste_only = draft.clone();
+    paste_only.mode = 3;
+    paste_only.save(&draft, &reopened).unwrap();
+    let folded = Choices::read(&reopened).unwrap();
+    assert_eq!(folded.dismiss, DismissBehavior::Fold);
+    assert_eq!(folded.mode, 3);
+    assert_eq!(reopened.config_get()["enableEdgeHide"], false);
+    let mut normal = folded.clone();
+    normal.dismiss = DismissBehavior::Hide;
+    normal.save(&folded, &reopened).unwrap();
+    assert_eq!(Choices::read(&reopened).unwrap(), normal);
     reopened.flush_for_shutdown();
 }

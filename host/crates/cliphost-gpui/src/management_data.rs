@@ -96,23 +96,21 @@ impl ManagementPage {
             tr("配置文件", "Configuration"),
             actions().child(view.open_folder("sidecarDirectory")),
         ));
-        locations.push(
-            view.row(
-                "file",
-                tr("运行日志", "Logs"),
-                actions()
-                    .child(view.action(
-                        "latest-log",
-                        tr("查看最新", "View latest"),
-                        Link,
-                        true,
-                        |page, window, cx| {
-                            page.command(json!({"kind":"mainHostCommand", "command":"openLog"}), window, cx)
-                        },
-                    ))
-                    .child(view.action("copy-log", tr("复制日志", "Copy log"), Link, true, Self::copy_log))
-                    .child(view.open_folder("logFolder")),
-            ),
+        let logs = view.row(
+            "file",
+            tr("运行日志", "Logs"),
+            actions()
+                .child(view.action(
+                    "latest-log",
+                    tr("查看最新", "View latest"),
+                    Link,
+                    true,
+                    |page, window, cx| {
+                        page.command(json!({"kind":"mainHostCommand", "command":"openLog"}), window, cx)
+                    },
+                ))
+                .child(view.action("copy-log", tr("复制日志", "Copy log"), Link, true, Self::copy_log))
+                .child(view.open_folder("logFolder")),
         );
 
         let restart = view.row(
@@ -145,11 +143,13 @@ impl ManagementPage {
             )
             .child(
                 widgets::section(tr("维护", "Maintenance"), s, theme).child(widgets::card(
-                    [restart, view.history()],
+                    [logs, restart],
                     s,
                     view.palette,
                 )),
             )
+            .child(widgets::section(tr("清空历史", "Clear history"), s, theme)
+                .child(widgets::card([view.history()], s, view.palette)))
             .into_any_element()
     }
 }

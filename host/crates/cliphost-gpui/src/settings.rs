@@ -29,6 +29,8 @@ use crate::crisp_svg::svg;
 use crate::smooth_wheel::{self, SmoothWheelExt};
 use serde_json::{json, Map, Value};
 
+#[path = "settings_layout.rs"]
+mod settings_layout;
 #[path = "settings_search.rs"]
 mod settings_search;
 use settings_search::{
@@ -56,6 +58,8 @@ mod home;
 use home::{HomeEvent, HomeSettingsPage};
 #[path = "onboarding.rs"]
 pub(crate) mod onboarding;
+#[cfg(debug_assertions)]
+pub use onboarding::show_onboarding_visual;
 #[path = "settings_update.rs"]
 mod updates;
 use updates::UpdateSettingsPage;
@@ -143,10 +147,10 @@ fn full_bleed_settings_page(id: &str) -> bool {
     matches!(id, HELP_PAGE | "user")
 }
 
-/// Sidebar groups of the unified main window: home, settings, data & support.
 fn settings_nav_group(id: &str) -> usize {
-    match id {
+    match settings_navigation_id(id) {
         HOME_PAGE => 0,
+        "global" | "trigger" | "clip" => 1,
         DATA_PAGE | HELP_PAGE | UPDATE_PAGE => 3,
         _ => 2,
     }
@@ -154,10 +158,23 @@ fn settings_nav_group(id: &str) -> usize {
 
 fn settings_nav_group_label(group: usize) -> Option<&'static str> {
     match group {
-        2 => Some(tr("设置", "Settings")),
+        1 => Some(tr("基本设置", "Basics")),
+        2 => Some(tr("功能与工具", "Features")),
         3 => Some(tr("数据与支持", "Data & help")),
         _ => None,
     }
+}
+
+fn settings_nav_order(id: &str) -> (usize, usize) {
+    let order = match settings_navigation_id(id) {
+        "clip" | "quickPaste" | DATA_PAGE => 0,
+        "trigger" | "panel" | HELP_PAGE => 1,
+        "global" | "menu_global" | UPDATE_PAGE => 2,
+        "user" => 3,
+        DEVICES_PAGE => 4,
+        _ => 5,
+    };
+    (settings_nav_group(id), order)
 }
 
 /// Search metadata for main window pages, so one search finds tools and settings.
@@ -167,13 +184,22 @@ fn main_page_search_schema(id: &str) -> Option<Value> {
             {"key":"alinko","label":tr("Alinko 账号", "Alinko account"),"description":"账号 登录 邮箱注册 登出 退出登录 身份 alinko account sign in sign out login register sign up"},
             {"key":"cloudFavorites","label":tr("云端收藏", "Cloud favorites"),"description":"云端收藏 云收藏 账号收藏 云存储 云端编辑器 浏览器编辑 容量 cloud favorites cloud storage cloud editor browser editor capacity"},
             {"key":"quickOpen","label":tr("快捷打开", "Quick open"),"description":"剪贴板 超级面板 超级菜单 书签 文件 窗口 收藏 clipboard panel super menu bookmarks"},
-            {"key":"windowBehavior","label":tr("窗口行为", "Window"),"description":"托盘图标 关闭主界面 后台运行 缩小到托盘 退出程序 tray icon close behavior background"},
+            {"key":"windowBehavior","label":tr("托盘与关闭", "Tray & close"),"description":"窗口行为 托盘图标 关闭主界面 后台运行 缩小到托盘 退出程序 tray icon close behavior background"},
             {"key":"onboarding","label":tr("首次使用引导", "Getting started"),"description":"首次使用引导 新手引导 初始设置 入门 getting started setup onboarding"},
             {"key":"runtime","label":tr("程序管理", "App"),"description":"本地命令接口 查看日志 复制日志 重启 退出 运行状态 local command interface CLI log restart exit status"}
         ])),
         DEVICES_PAGE => (tr("跨设备", "Devices"), json!([
             {"key":"pairing","label":tr("设备发现与互传", "Device discovery and sharing"),"description":"局域网互传 设备互传 配对码 连接 附近设备 同账号设备 跨网发现 直连 手机 Alinko LAN VPN transfer pair devices connections"},
-            {"key":"sync","label":tr("剪贴板同步", "Clipboard sync"),"description":"设备同步 同步到同账号设备 文本 图片 自动同步 sync text images automatic"}
+            {"key":"sync","label":tr("剪贴板同步", "Clipboard sync"),"description":"设备同步 同步到同账号设备 文本 图片 自动同步 sync text images automatic"},
+            {"key":"receive","label":tr("接收文件", "Received files"),"description":"收到文件后加入剪贴板列表 received files clipboard"},
+            {"key":"advanced","label":tr("高级连接设置", "Connection settings"),"description":"监听端口 本机设备名称 本机名称 port device name"}
+        ])),
+        "user" => (tr("资源管理器", "Explorer"), json!([
+            {"key":"SaveReOpenHistory","label":tr("记录资源管理器历史", "Record folder history"),"description":"最近关闭的文件夹 重开历史 记录开关 explorer reopen folders history"},
+            {"key":"exclusions","label":tr("不再记录 · 排除目录", "Excluded folders"),"description":"排除规则 忽略文件夹 不再记录此目录 exclusions ignore folders"},
+            {"key":"ReOpenHistoryLimit","label":tr("记录设置 · 历史上限", "History settings · History limit"),"description":"历史记录上限 保留条数 history limit"},
+            {"key":"ReOpenMenuLimit","label":tr("记录设置 · 菜单显示数量", "History settings · Menu items"),"description":"重开菜单显示数量 reopen menu limit"},
+            {"key":"ReOpenShowMenu","label":tr("记录设置 · 显示快捷重开窗", "History settings · Show quick window"),"description":"重开动作 直接重开最近目录 快捷窗 reopen quick window"}
         ])),
         TEXT_ACTIONS_PAGE => (tr("文本操作", "Text actions"), json!([
             {"key":"rules","label":tr("管理文本操作", "Edit text actions"),"description":"文本操作 规则 正则 替换 清理 格式 模板 text actions rules regex replace"}
@@ -184,17 +210,6 @@ fn main_page_search_schema(id: &str) -> Option<Value> {
         _ => return None,
     };
     Some(json!({"configLabel":label,"fields":fields}))
-}
-
-/// Stable field identities, independent of localized schema group labels.
-fn super_menu_field_section(key: &str) -> (usize, &'static str, &'static str) {
-    match key {
-        "ShowSettingItem" | "ShowAdderMenuItem" | "ShowBookMarksMenu" =>
-            (1, "items", tr("显示条目", "Items")),
-        "ShowWindowMenuItem" | "ExpandWindowMenu" | "Grouping" =>
-            (2, "windows", tr("窗口菜单", "Window menu")),
-        _ => (0, "general", tr("常规", "General")),
-    }
 }
 
 fn super_menu_route_section(config_id: &str) -> Option<&'static str> {
@@ -306,7 +321,7 @@ fn settings_window_tokens(
 
 fn settings_nav_icon(id: &str) -> &'static str {
     match id {
-        "trigger" => "filter",
+        "trigger" => "keyboard",
         "quickPaste" => "paste",
         "clip" => "clipboard",
         "panel" => "star",
@@ -391,8 +406,8 @@ fn settings_pages(host: &HostState) -> Vec<(String, String)> {
         (HOME_PAGE.into(), tr("首页", "Home").into()),
         (TEXT_ACTIONS_PAGE.into(), tr("文本操作", "Text actions").into()),
     ]);
-    // Stable: catalog order is kept inside each sidebar group.
-    pages.sort_by_key(|(id, _)| settings_nav_group(id));
+    // Stable sort keeps linked forms beside their visible page.
+    pages.sort_by_key(|(id, _)| settings_nav_order(id));
     pages
 }
 
@@ -737,6 +752,8 @@ pub struct SettingsForm {
     search_keys: Option<HashSet<String>>,
     /// Search results mix pages, so group titles name their page.
     search_label: Option<String>,
+    disclosures: settings_layout::DisclosureState,
+    content_scroll: Option<ScrollHandle>,
     super_menu_sections: Option<SuperMenuSections>,
     inputs: HashMap<String, Entity<SearchInput>>,
     sliders: HashMap<String, Entity<SettingsSlider>>,
@@ -1458,6 +1475,8 @@ impl SettingsForm {
             tag_undo_error: None,
             search_keys,
             search_label: None,
+            disclosures: Default::default(),
+            content_scroll: None,
             super_menu_sections: None,
             inputs: HashMap::new(),
             sliders: HashMap::new(),
@@ -2015,10 +2034,7 @@ impl SettingsForm {
             self.leave_epoch = self.leave_epoch.wrapping_add(1);
         }
         self.leave_locked = locked;
-        for (key, slider) in &self.sliders {
-            let enabled = !locked && self.search_keys.as_ref().is_none_or(|keys| keys.contains(key));
-            slider.update(cx, |slider, cx| slider.set_enabled(enabled, cx));
-        }
+        self.sync_slider_visibility(cx);
         if locked {
             self.line_dragging = false;
             self.line_drop_target = None;
@@ -2292,6 +2308,7 @@ impl SettingsForm {
     ) {
         self.retire_sliders(cx);
         if self.config_id != config_id {
+            self.disclosures = Default::default();
             self.authoritative_refresh_all = false;
             self.authoritative_refresh_keys.clear();
         }
@@ -2588,10 +2605,8 @@ impl SettingsForm {
             self.choice_popup = None;
             self.color_popup = None;
             self.search_keys = keys;
-            for (key, slider) in &self.sliders {
-                let visible = self.search_keys.as_ref().is_none_or(|keys| keys.contains(key));
-                slider.update(cx, |slider, cx| slider.set_enabled(visible && !self.leave_locked, cx));
-            }
+            self.disclosures.reveal = None;
+            self.sync_slider_visibility(cx);
             cx.notify();
         }
     }
@@ -2669,57 +2684,40 @@ impl SettingsForm {
 
     fn tab_focus_handles(&self, cx: &App) -> Vec<FocusHandle> {
         let mut handles = Vec::new();
-        for field in self.display_fields() {
-            let key = field["key"].as_str().unwrap_or_default();
-            if self
-                .search_keys
-                .as_ref()
-                .is_some_and(|keys| !keys.contains(key))
-            {
-                continue;
-            }
-            if kind(field) == Kind::MenuCategories {
-                handles.extend(self.category_focus.iter().cloned());
-            }
-            if let Some(focus) = self
-                .choice_focus
-                .get(key)
-                .or_else(|| self.color_focus.get(key))
-            {
-                handles.push(focus.clone());
-            }
-            if let Some(input) = self.inputs.get(key) {
-                handles.push(input.read(cx).focus_handle());
-            }
-            if let Some(slider) = self.sliders.get(key) {
-                handles.push(slider.read(cx).focus_handle());
-            }
-            if let Some(rows) = self.lines.get(key) {
-                handles.push(self.line_picker_focus.clone());
-                handles.push(self.line_actions_focus.clone());
-                handles.extend(rows.iter().map(|input| input.read(cx).focus_handle()));
-            }
-            if kind(field) == Kind::Tags {
-                if let Some((editor, _)) = &self.tag_editor {
-                    handles.extend(editor.read(cx).input_focus_handles(cx));
+        for group in self.groups() {
+            handles.extend(self.group_focus(&group));
+            if !self.group_open(&group) { continue; }
+            for field in group.fields {
+                let key = field["key"].as_str().unwrap_or_default();
+                if kind(field) == Kind::MenuCategories {
+                    handles.extend(self.category_focus.iter().cloned());
+                }
+                if let Some(focus) = self
+                    .choice_focus
+                    .get(key)
+                    .or_else(|| self.color_focus.get(key))
+                {
+                    handles.push(focus.clone());
+                }
+                if let Some(input) = self.inputs.get(key) {
+                    handles.push(input.read(cx).focus_handle());
+                }
+                if let Some(slider) = self.sliders.get(key) {
+                    handles.push(slider.read(cx).focus_handle());
+                }
+                if let Some(rows) = self.lines.get(key) {
+                    handles.push(self.line_picker_focus.clone());
+                    handles.push(self.line_actions_focus.clone());
+                    handles.extend(rows.iter().map(|input| input.read(cx).focus_handle()));
+                }
+                if kind(field) == Kind::Tags {
+                    if let Some((editor, _)) = &self.tag_editor {
+                        handles.extend(editor.read(cx).input_focus_handles(cx));
+                    }
                 }
             }
         }
         handles
-    }
-
-    fn display_fields(&self) -> Vec<&Value> {
-        let mut fields: Vec<_> = self.fields.iter().collect();
-        if self.config_id == "menu_global" {
-            // GPUI opens super menu settings from its gear, not a trailing row.
-            fields.retain(|field| field["key"] != "ShowSettingItem");
-        }
-        if self.config_id == "menu_global" && self.super_menu_sections.is_some() {
-            fields.sort_by_key(|field| super_menu_field_section(field["key"].as_str().unwrap_or_default()).0);
-        } else if self.config_id == "menu_file" {
-            fields.sort_by_key(|field| field["key"] != "Files");
-        }
-        fields
     }
 
     fn composition_active(&self, cx: &App) -> bool {
@@ -4266,6 +4264,9 @@ impl SettingsForm {
                                         SharedString::from(format!("choice-{key}-{value}")),
                                         label, &value.to_ascii_lowercase(), active, t, cx,
                                     ).on_click(cx.listener(move |this, _, window, cx| {
+                                        if !this.leave_locked && value == "custom" && this.search_keys.is_none() {
+                                            this.expand_field("WindowBackgroundColor", cx);
+                                        }
                                         if !active {
                                             this.save(&key, json!(value), window, cx)
                                         }
@@ -4834,6 +4835,8 @@ impl SettingsForm {
                     | Kind::Tags
             )
             || (geometry.stack_controls && matches!(kind(field), Kind::Choice | Kind::Hotkey | Kind::Number))
+            || (self.standalone_window && self.config_id == "clip" && geometry.inline_control_width < 230.
+                && matches!(field["key"].as_str(), Some("ClipListExecuteMode" | "DismissBehavior" | "MaxItemSize")))
             || (kind(field) == Kind::Color && geometry.row_inner_width < 320.0)
             || (self.config_id == "menu_global" && field["key"] == "CategoryBarMode" && geometry.inline_control_width < 250.0)
             || (kind(field) == Kind::Choice
@@ -4848,7 +4851,11 @@ impl SettingsForm {
             field["key"].as_str().unwrap_or_default(),
             self.compact,
         );
-        let field_label = field["label"].as_str().unwrap_or_default().to_string();
+        let field_label = field["key"].as_str()
+            .filter(|_| self.standalone_window && !self.compact)
+            .and_then(settings_layout::term)
+            .and_then(|term| term.label())
+            .or_else(|| field["label"].as_str()).unwrap_or_default().to_string();
         // 给标签保留可收缩的宽度，短标题的问号紧跟文字，长标题仍可换行。
         let label_width = crate::view::label_width(
             &field_label,
@@ -4980,6 +4987,7 @@ impl Render for SettingsForm {
             }
             return root.child(actions.clone()).into_any_element();
         }
+        self.prepare_disclosures(cx);
         let tokens = self.tokens.clone();
         let t = tokens.theme(self.dark);
         let s = &tokens.settings;
@@ -5019,7 +5027,7 @@ impl Render for SettingsForm {
         let sectioned = self.config_id == "menu_global"
             && self.super_menu_sections.is_some() && self.search_keys.is_none();
         let mut launcher = None;
-        if self.config_id == "menu_global" {
+        if self.config_id == "menu_global" && self.search_keys.is_none() {
             launcher = Some(
                 rsx! {
                     <div w_full min_w_0 flex_none flex flex_col items_start gap={px(8.0)} />
@@ -5039,8 +5047,8 @@ impl Render for SettingsForm {
                         })),
                     )
                     .child(widgets::description(palette).child(tr(
-                        "可直接打开测试；独立唤起的全局快捷键可在“触发”设置中修改。",
-                        "Open it here to test. Change its global shortcut in Trigger settings.",
+                        "在「快捷键与唤起」中修改超级菜单快捷键。",
+                        "Change the Super menu shortcut in Shortcuts.",
                     )))
                 .into_any_element(),
             );
@@ -5063,30 +5071,32 @@ impl Render for SettingsForm {
                     }),
             ).into_any_element();
         }
-        // Groups keep the server's field order; consecutive fields share a card.
-        let mut groups: Vec<(String, Vec<Value>)> = Vec::new();
-        for field in self.display_fields() {
-            if self
-                .search_keys
-                .as_ref()
-                .is_some_and(|keys| !keys.contains(field["key"].as_str().unwrap_or_default()))
-            {
+        // Consecutive disclosure rows share a compact card. Search renders each
+        // matching group directly without changing the user's expansion state.
+        let reveal = self.disclosures.reveal.take();
+        let mut details = Vec::new();
+        for group in self.groups() {
+            if let Some(disclosure) = group.disclosure {
+                let header = self.disclosure_row(disclosure, t, window, cx);
+                if !self.group_open(&group) {
+                    details.push(header);
+                    continue;
+                }
+                let mut rows = vec![header];
+                if group.fields.is_empty() {
+                    rows.push(quick_paste_help::shortcuts(s, t, palette).into_any_element());
+                }
+                rows.extend(group.fields.iter().map(|field|
+                    self.row(field, false, t, window, cx).into_any_element()));
+                let group_rows = widgets::card_rows(rows, s, palette)
+                    .when(reveal == Some(disclosure.id), |rows| self.reveal_rows(rows, cx));
+                details.push(group_rows.into_any_element());
                 continue;
             }
-            let group = if sectioned {
-                super_menu_field_section(field["key"].as_str().unwrap_or_default()).1.to_string()
-            } else {
-                field["group"].as_str().unwrap_or_default().to_string()
-            };
-            match groups.last_mut() {
-                Some((name, items)) if *name == group => items.push(field.clone()),
-                _ => groups.push((group, vec![field.clone()])),
+            if !details.is_empty() {
+                root = root.child(widgets::card(std::mem::take(&mut details), s, palette));
             }
-        }
-        for (group, fields) in groups {
-            let quick_paste_help = self.config_id == "quickPaste"
-                && !self.compact && self.search_keys.is_none()
-                && fields.iter().any(|field| field["key"] == "ListLimit");
+            let fields = group.fields;
             if self.list_settings_popover {
                 match fields.first().and_then(|field| field["key"].as_str()) {
                     Some("EnableNoFocusMode") => {
@@ -5106,21 +5116,23 @@ impl Render for SettingsForm {
                 root = root.child(rsx! {
                     <div w_full min_w_0 flex_none flex flex_col />
                 }.children(rows));
-            } else if sectioned {
-                let title = super_menu_field_section(fields[0]["key"].as_str().unwrap_or_default()).2;
-                let mut section = widgets::section(title, s, t).relative()
-                    .child(self.super_menu_sections.as_ref().unwrap().section_marker(&group));
-                if group == "general" {
-                    section = section.children(launcher.take());
+            } else {
+                let title = settings_search_group_title(self.search_label.as_deref(), group.title);
+                let mut section = widgets::section(title, s, t);
+                if sectioned {
+                    if let Some(anchor) = group.anchor {
+                        section = section.relative()
+                            .child(self.super_menu_sections.as_ref().unwrap().section_marker(anchor));
+                        if anchor == "general" {
+                            section = section.children(launcher.take());
+                        }
+                    }
                 }
                 root = root.child(section.child(widgets::card(rows, s, palette)));
-            } else {
-                let title = settings_search_group_title(self.search_label.as_deref(), &group);
-                root = root.child(widgets::section(title, s, t).child(widgets::card(rows, s, palette)));
             }
-            if quick_paste_help {
-                root = root.child(quick_paste_help::shortcuts(s, t, palette));
-            }
+        }
+        if !details.is_empty() {
+            root = root.child(widgets::card(details, s, palette));
         }
         if self.motion.borrow().any_active(Instant::now()) {
             window.request_animation_frame();
@@ -5216,6 +5228,12 @@ impl SettingsWindow {
             .collect();
         json!({
             "activeCategory":self.active,
+            "scrollOffsetY":f32::from(self.scroll.offset().y),
+            "visibleClipKeys":self.forms.get("clip").map(|form| {
+                let form = form.read(cx);
+                form.fields.iter().filter_map(|field| field["key"].as_str())
+                    .filter(|key| form.field_visible(key)).collect::<Vec<_>>()
+            }),
             "textActionsManager":self.text_actions_manager,
             "query":self.search_query.query(),
             "inputQuery":self.search_input.read(cx).text(),
@@ -5256,6 +5274,25 @@ impl SettingsWindow {
         assert!(scroll_y.is_finite() && scroll_y >= 0.0);
         self.scroll.set_offset(point(px(0.0), px(-scroll_y)));
         cx.notify();
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn reveal_settings_visual(&mut self, key: Option<&str>, query: Option<&str>,
+        window: &mut Window, cx: &mut Context<Self>) {
+        assert!(cliphost_core::is_headless());
+        if let Some(key) = key {
+            for form in self.visible_forms() {
+                form.update(cx, |form, cx| {
+                    form.expand_field(key, cx);
+                    // The static fixture has its own explicit --scroll-y.
+                    form.disclosures.reveal = None;
+                });
+            }
+        }
+        if let Some(query) = query {
+            self.search_input.update(cx, |input, cx| input.set_text(query.to_string(), window, cx));
+            self.search(query.to_string(), window, cx);
+        }
     }
 
     #[cfg(debug_assertions)]
@@ -5303,20 +5340,18 @@ impl SettingsWindow {
             if native_settings_page(&self.active) {
                 return Vec::new();
             }
+            if self.text_actions_manager {
+                return self.forms.get("textAction").cloned().into_iter().collect();
+            }
             let mut forms = vec![self.form.clone()];
             if self.active == "global" {
                 if let Some(system) = self.forms.get(SYSTEM_PAGE) {
-                    forms.push(system.clone());
+                    forms.insert(0, system.clone());
                 }
             }
             if self.active == "menu_global" {
                 if let Some(file) = self.forms.get("menu_file") {
                     forms.push(file.clone());
-                }
-                if self.super_menu_actions_expanded {
-                    if let Some(actions) = self.forms.get("textAction") {
-                        forms.push(actions.clone());
-                    }
                 }
             }
             forms
@@ -5336,7 +5371,7 @@ impl SettingsWindow {
             return;
         }
         let mut handles = vec![self.search_input.read(cx).focus_handle()];
-        if !self.search_query.is_active() && self.active == "menu_global" {
+        if !self.search_query.is_active() && !self.text_actions_manager && self.active == "menu_global" {
             handles.extend(self.super_menu_sections.focus_handles());
         }
         for form in self.visible_forms() {
@@ -6034,6 +6069,7 @@ impl SettingsWindow {
     ) {
         form.update(cx, |form, _| {
             form.standalone_window = true;
+            form.content_scroll = Some(self.scroll.clone());
             form.slider_search_input = Some(self.search_input.downgrade());
             if id == "menu_global" {
                 form.super_menu_sections = Some(self.super_menu_sections.clone());
@@ -6452,6 +6488,22 @@ impl SettingsWindow {
                             let result = if id == UPDATE_PAGE { Ok(updates::search_schema()) }
                                 else if let Some(schema) = main_page_search_schema(&id) { Ok(schema) }
                                 else { host.settings_form_get(&json!({ "configId": id })) };
+                            let result = result.map(|mut schema| {
+                                // Only metadata is used for the dedicated data page.
+                                if id == DATA_PAGE {
+                                    if let Some(fields) = schema["fields"].as_array_mut() {
+                                        fields.extend([
+                                            json!({"key":"maintenance", "label":tr("维护", "Maintenance"),
+                                                "description":tr("运行日志、查看最新日志、复制日志、重启程序", "Logs, view latest, copy logs, restart")}),
+                                            json!({"key":"configuration", "label":tr("数据位置", "Data location"),
+                                                "description":tr("打开配置文件目录", "Open configuration folder")}),
+                                            json!({"key":"clearHistory", "label":tr("清空历史", "Clear history"),
+                                                "description":tr("清空剪贴板历史、清空非置顶、清空全部记录", "Clear clipboard history, clear unpinned, clear all")}),
+                                        ]);
+                                    }
+                                }
+                                schema
+                            });
                             (id, label, result)
                         })
                         .collect::<Vec<_>>()
@@ -6630,7 +6682,7 @@ impl SettingsWindow {
             for (id, form) in &self.forms {
                 let item = matches.iter().find(|item| item.config_id == *id);
                 let keys = item.map(|item| item.field_keys.clone()).unwrap_or_default();
-                let label = item.map(|item| item.label.clone());
+                let label = item.map(|item| settings_layout::page_label(id).unwrap_or(&item.label).to_string());
                 form.update(cx, |form, cx| form.set_search_keys(Some(keys), label, cx));
             }
         } else {
@@ -7081,7 +7133,12 @@ impl Render for SettingsWindow {
         let nav_active = if self.text_actions_manager { TEXT_ACTIONS_PAGE } else { self.active.as_str() }.to_string();
         let full_bleed = !searching && (self.text_actions_manager || full_bleed_settings_page(&self.active));
         let sidebar_width = geometry.sidebar_width;
-        let super_menu_visible = !searching && self.active == "menu_global";
+        let super_menu_visible = !searching && !self.text_actions_manager && self.active == "menu_global";
+        if self.text_actions_manager {
+            // The manager occupies the body. The parent scroll view cannot complete a jump
+            // until its breadcrumb brings it back and requests the text-actions heading.
+            self.super_menu_sections.cancel_jump();
+        }
         let padding = if super_menu_visible { 22.0 } else { geometry.content_padding };
         if !super_menu_visible {
             self.super_menu_sections.clear_layout();
@@ -7206,7 +7263,7 @@ impl Render for SettingsWindow {
             .overflow_y_scroll()
             .smooth_scroll("settings-pages", cx)
             .px(px(s.sidebar_padding))
-            .py(px(12.0))
+            .py(px(8.0))
             .flex()
             .flex_col()
             .gap(px(2.0))
@@ -7248,6 +7305,7 @@ impl Render for SettingsWindow {
                                 }))
                     }) {
                     let group = settings_nav_group(id);
+                    let label = settings_layout::page_label(id).unwrap_or(label).to_string();
                     if !searching && previous_group != Some(group) {
                         if let Some(heading) = settings_nav_group_label(group) {
                             rows.push(rsx! {
@@ -7256,7 +7314,7 @@ impl Render for SettingsWindow {
                                     {heading}
                                 </div>
                             }
-                                .when(previous_group.is_some(), |heading| heading.mt(px(6.0)).pt(px(8.0))
+                                .when(previous_group.is_some(), |heading| heading.mt(px(4.0)).pt(px(4.0))
                                     .border_t_1().border_color(palette.row_border))
                                 .into_any_element());
                         }
@@ -7285,6 +7343,8 @@ impl Render for SettingsWindow {
                             self.hover_progress(&nav_id)
                         };
                         widgets::navigation_row(s)
+                            .when(f32::from(window.viewport_size().height) < 640. || self.active == "menu_global",
+                                |row| row.min_h(px(34.)).py(px(5.)))
                             .id(nav_id.clone())
                             .when(active, |item| {
                                 item.bg(palette.control_hover).text_color(color(&t.text))
@@ -7337,7 +7397,7 @@ impl Render for SettingsWindow {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.select(&page, window, cx)
                             }))
-                            .tooltip(settings_help(label.clone(), t.clone()))
+                            .tooltip(settings_help(label, t.clone()))
                             .into_any_element()
                     });
                     if id == "menu_global" && !searching && self.active == "menu_global" {
@@ -7454,12 +7514,11 @@ impl Render for SettingsWindow {
                 );
             }
             for item in visible {
-                if matches!(item.config_id.as_str(), HOME_PAGE | DEVICES_PAGE | HELP_PAGE | TEXT_ACTIONS_PAGE) {
+                if let Some(metadata) = main_page_search_schema(&item.config_id) {
                     let target = item.config_id.clone();
                     let open_id = SharedString::from(format!("settings-open-result-{target}"));
                     let open_hover = self.hover_progress(&open_id);
-                    let fields = main_page_search_schema(&target)
-                        .and_then(|schema| schema["fields"].as_array().cloned())
+                    let fields = metadata["fields"].as_array()
                         .into_iter().flatten()
                         .filter(|field| field["key"].as_str().is_some_and(|key| item.field_keys.contains(key)))
                         .filter_map(|field| field["label"].as_str().map(str::to_string))
@@ -7610,6 +7669,21 @@ impl Render for SettingsWindow {
                 }
             }
             flow = flow.child(self.form.clone());
+            let related = match self.active.as_str() {
+                "trigger" => Some(("quickPaste", tr("便捷粘贴快捷键与鼠标侧键", "Quick paste shortcut & mouse buttons"))),
+                "global" => Some((HOME_PAGE, tr("首页 · 托盘图标与关闭行为", "Home · Tray icon & closing behavior"))),
+                "panel" => Some(("trigger", tr("修改收藏面板快捷键", "Change the Favorites panel shortcut"))),
+                _ => None,
+            };
+            if let Some((target, label)) = related {
+                flow = flow.child(div().flex().child(
+                    div().id("settings-related").flex().items_center().gap(px(6.)).cursor_pointer()
+                        .text_size(px(13.)).text_color(color(&t.accent))
+                        .child(label)
+                        .child(svg().path(tokens.icons.get("chevron-right").cloned().unwrap_or_default()).size(px(12.)))
+                        .on_click(cx.listener(move |this, _, window, cx| this.navigate(target, window, cx)))
+                ));
+            }
             if self.active == "menu_global" {
                 if let Some(file) = self.forms.get("menu_file") {
                     flow = flow.child(
@@ -7690,8 +7764,11 @@ impl Render for SettingsWindow {
                     && settings_scope_includes(self.search_query.scope(), &item.config_id)
             })
         } else {
-            self.active == "clip"
+            self.active == "clip" && self.form.read(cx).field_visible("FilterItems")
         };
+        let pending_tabs = !categories_visible && self.active == "clip" && self.forms.get("clip")
+            .and_then(|form| form.read(cx).tag_editor.as_ref())
+            .is_some_and(|(editor, _)| editor.read(cx).has_unsaved_tabs(cx));
         let data_locked = !searching && self.active == DATA_PAGE
             && self.data_page.as_ref().is_some_and(|page| page.read(cx).folder_overridden());
         let status = if let Some(error) = &status_error {
@@ -7704,6 +7781,8 @@ impl Render for SettingsWindow {
             tr("更改数据位置需重启，已有数据不会自动迁移。", "Changing folders requires a restart. Existing data stays in place.").into()
         } else if !searching && self.active == "menu_global" && self.super_menu_actions_expanded {
             tr("选项自动保存；文本操作需点击保存", "Options save automatically; save text actions explicitly").into()
+        } else if pending_tabs {
+            tr("分类标签尚未保存，请在「分类与置顶」中保存", "Unsaved tabs. Save in Tabs & pins.").into()
         } else if categories_visible {
             tr("分类标签需点击保存", "Save category tabs explicitly").into()
         } else {
@@ -7746,7 +7825,7 @@ impl Render for SettingsWindow {
             }
                 .tooltip(settings_help(if !searching && self.active == DATA_PAGE {
                     tr("数据位置仅在点击保存并确认后更改。切换分类保留本次设置会话的路径草稿；关闭不会自动提交目录更改。", "Data location changes only after Save and confirmation. Switching categories retains the path draft for this settings session; closing does not submit it.")
-                } else if categories_visible {
+                } else if categories_visible || pending_tabs {
                     tr("分类标签仅在点击分类编辑器的保存按钮后更新。其余选项自动保存；关闭设置不会自动提交分类草稿。", "Category tabs update only when you click Save in the category editor. Other options save automatically; closing settings does not submit category drafts.")
                 } else {
                     tr("每个字段独立保存。输入框失去焦点时保存；切换分类、关闭或退出时等待所有已打开设置保存完成。", "Each field saves separately. Text saves when it loses focus. Switching categories, closing or exiting waits for all opened settings to save.")
@@ -7783,7 +7862,7 @@ impl Render for SettingsWindow {
         } else { rsx! {
             <div flex_1 min_w_0 h_full flex flex_col />
         }
-            .children((!searching && self.active == "menu_global").then(|| self.render_super_menu_tabs(window, cx)))
+            .children(super_menu_visible.then(|| self.render_super_menu_tabs(window, cx)))
             .child(
                 rsx! {
                     <div relative flex_1 min_w_0 min_h_0 flex flex_col />
@@ -7842,10 +7921,10 @@ mod tests {
     fn main_window_pages_group_navigation_and_join_search() {
         let mut pages: Vec<(String, String)> = [HELP_PAGE, "global", DATA_PAGE, DEVICES_PAGE, HOME_PAGE, UPDATE_PAGE, TEXT_ACTIONS_PAGE, "clip"]
             .into_iter().map(|id| (id.to_string(), id.to_string())).collect();
-        pages.sort_by_key(|(id, _)| settings_nav_group(id));
+        pages.sort_by_key(|(id, _)| settings_nav_order(id));
         assert_eq!(
             pages.iter().filter(|(id, _)| sidebar_settings_page(id)).map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
-            vec![HOME_PAGE, "global", DEVICES_PAGE, "clip", HELP_PAGE, DATA_PAGE, UPDATE_PAGE]
+            vec![HOME_PAGE, "clip", "global", DEVICES_PAGE, DATA_PAGE, HELP_PAGE, UPDATE_PAGE]
         );
         assert!(!sidebar_settings_page(TEXT_ACTIONS_PAGE));
         assert!(!sidebar_settings_page("textAction"));
@@ -7925,17 +8004,19 @@ mod tests {
     #[test]
     fn super_menu_field_projection_preserves_every_field_and_separates_window_options() {
         let fields = cliphost_core::extra_settings::menu_global_fields(&Default::default());
-        let sections = fields.iter().map(|field| super_menu_field_section(field["key"].as_str().unwrap()).1).collect::<Vec<_>>();
+        let section = |key| settings_layout::section("menu_global", key)
+            .and_then(|group| group.anchor.as_deref()).unwrap_or("general");
+        let sections: Vec<_> = fields.iter().map(|field| section(field["key"].as_str().unwrap())).collect();
         assert_eq!(sections.iter().filter(|id| **id == "general").count(), 9);
         assert_eq!(kind(&fields[0]), Kind::MenuCategories);
         assert_eq!(fields[1]["key"], "CategoryBarMode");
         assert!(segmented_settings_choice("menu_global", "CategoryBarMode"));
         assert_eq!(sections.iter().filter(|id| **id == "items").count(), 3);
         assert_eq!(sections.iter().filter(|id| **id == "windows").count(), 3);
-        assert_eq!(super_menu_field_section("FutureSetting").1, "general");
-        assert_eq!(super_menu_field_section("TopEdgeDock").1, "general");
-        assert_eq!(super_menu_field_section("TopEdgeDockDelay").1, "general");
-        assert_eq!(super_menu_field_section("ShowWindowMenuItem").1, "windows");
+        assert_eq!(section("FutureSetting"), "general");
+        assert_eq!(section("TopEdgeDock"), "general");
+        assert_eq!(section("TopEdgeDockDelay"), "general");
+        assert_eq!(section("ShowWindowMenuItem"), "windows");
         assert!(fields.iter().all(|field| field["key"] != "ShowWindowThumbnail"));
     }
 

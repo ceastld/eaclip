@@ -63,6 +63,8 @@ export const SUPER_MENU_SETTINGS_SECTIONS: SuperMenuSection[] = [
           { value: "MouseRightBottom", label: ["鼠标右下", "Below cursor"] }
         ]
       },
+      { id: "TopEdgeDock", label: ["贴顶超级菜单", "Top-edge menu"], kind: "toggle", value: false },
+      { id: "TopEdgeDockDelay", label: ["贴顶弹出延迟（毫秒）", "Top-edge delay (ms)"], kind: "number", value: 120, min: 0, max: 1000, step: 50 },
       {
         id: "MaxSingleLoadCount",
         label: ["子菜单加载条目", "Items per load"],
@@ -90,7 +92,7 @@ export const SUPER_MENU_SETTINGS_SECTIONS: SuperMenuSection[] = [
   },
   {
     id: "items",
-    label: ["显示条目", "Items"],
+    label: ["收藏与书签", "Favorites & bookmarks"],
     fields: [
       { id: "ShowAdderMenuItem", label: ["显示添加收藏菜单", "Add to favorites"], kind: "toggle", value: true },
       { id: "ShowBookMarksMenu", label: ["在收藏中显示书签", "Show bookmarks in Favorites"], kind: "toggle", value: false }
@@ -110,7 +112,8 @@ export const SUPER_MENU_SETTINGS_SECTIONS: SuperMenuSection[] = [
     label: ["文件菜单", "File menu"],
     kind: "file-menu",
     fields: [
-      { id: "ExpandOpenedFolder", label: ["展开 打开的文件夹", "Expand open folders"], kind: "toggle", value: true },
+      { id: "PreferInternalBrowser", label: ["文件夹优先在自有浏览器打开", "Built-in folder browser"], kind: "toggle", value: false },
+      { id: "ExpandOpenedFolder", label: ["展开已打开的文件夹", "Expand open folders"], kind: "toggle", value: true },
       {
         id: "FileSortType",
         label: ["排序方式", "Sort order"],

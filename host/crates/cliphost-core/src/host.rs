@@ -16928,20 +16928,8 @@ fn merge_config(cfg: &mut ClipConfigDto, params: &Value) {
     {
         cfg.allow_duplicate_copy = v;
     }
-    if let Some(v) = params
-        .get("dismissBehavior")
-        .or_else(|| params.get("DismissBehavior"))
-        .and_then(|v| v.as_str())
-    {
-        cfg.dismiss_behavior = DismissBehavior::parse(v).as_str().into();
-    }
-    if let Some(v) = params
-        .get("enableEdgeHide")
-        .or_else(|| params.get("EnableEdgeHide"))
-        .and_then(|v| v.as_bool())
-    {
-        cfg.enable_edge_hide = v;
-    }
+    // Keep the legacy flag aligned for edits from settings and first-run setup too.
+    apply_list_dismiss(cfg, params);
     if let Some(v) = params
         .get("enableNoFocusMode")
         .or_else(|| params.get("EnableNoFocusMode"))
@@ -20048,6 +20036,7 @@ mod tests {
         {
             let mut inner = host.inner.lock();
             inner.config.dismiss_behavior = "EdgeHide".into();
+            inner.config.enable_edge_hide = true;
             inner.window_visible = true;
             inner.window_pinned = false;
             inner.host_hwnd = 1;

@@ -981,7 +981,8 @@ mod tests {
         assert!(max_item["max"].is_null());
         assert_eq!(max_item["presets"], json!([25.0, 100.0, 500.0, 9999.0]));
         let dismiss = fields.iter().find(|f| f["key"] == "DismissBehavior").unwrap();
-        assert_eq!(dismiss["value"], "edgehide");
+        assert_eq!(dismiss["value"], "hide");
+        assert_eq!(dismiss["options"][0], "hide");
         assert_eq!(dismiss["options"][1], "edgehide");
         let auto_scroll = fields.iter().find(|f| f["key"] == "AutoScrollToTop").unwrap();
         assert_eq!(auto_scroll["inputType"], "boolean");

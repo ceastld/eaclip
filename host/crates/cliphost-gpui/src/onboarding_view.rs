@@ -58,7 +58,7 @@ impl Setup {
         let accent = color(&t.accent);
         let steps = [
             (Step::Welcome, tr("外观", "Look")),
-            (Step::Shortcut, tr("快捷键", "Shortcut")),
+            (Step::Shortcut, tr("打开与隐藏", "Open & hide")),
             (Step::Paste, tr("粘贴", "Paste")),
         ];
         let drag = div()
@@ -252,10 +252,52 @@ impl Setup {
             .when(selected, |d| d.bg(color(&t.accent)).child(self.icon("check", 12., color(&t.surface))))
     }
 
-    fn shortcut(&self, t: &ThemeTokens, cx: &Context<Self>) -> Div {
+    fn mode_card(
+        &self, id: &'static str, active: bool, title: &'static str, detail: &'static str, t: &ThemeTokens,
+    ) -> Stateful<Div> {
+        choice(id, active, t)
+            .flex_col()
+            .gap(px(5.))
+            .p(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title)
+                    .child(self.indicator(active, t)),
+            )
+            .child(div().text_size(px(12.)).text_color(color(&t.text_muted)).child(detail))
+    }
+
+    fn hide_options(&self, t: &ThemeTokens, cx: &Context<Self>) -> Div {
+        let modes = [
+            (DismissBehavior::Hide, "hide", tr("常规", "Normal"),
+                tr("完全隐藏，按快捷键再打开", "Hide completely. Use the shortcut to reopen.")),
+            (DismissBehavior::EdgeHide, "edge", tr("贴边", "Edge"),
+                tr("靠边时收起，移到边缘展开", "Tuck at the screen edge. Hover to reopen.")),
+            (DismissBehavior::Fold, "fold", tr("折叠", "Fold"),
+                tr("只留标题栏，移入展开", "Keep the title bar. Hover to expand.")),
+        ];
+        div().flex().flex_col().flex_none().gap(px(10.))
+            .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD)
+                .child(tr("窗口失去焦点时", "When the window loses focus")))
+            .child(div().flex().gap(px(10.)).children(modes.into_iter().map(|(mode, id, title, detail)| {
+                self.mode_card(id, self.draft.dismiss == mode, title, detail, t)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.saving {
+                            this.draft.dismiss = mode;
+                            cx.notify();
+                        }
+                    }))
+            })))
+    }
+
+    fn shortcut(&self, t: &ThemeTokens, compact: bool, cx: &Context<Self>) -> Div {
         let recording = self.recording;
         let keys = hotkey_display(&self.draft.shortcut);
-        let mut display = div().flex().justify_center().items_center().gap(px(8.)).h(px(54.));
+        let mut display = div().flex().flex_wrap().items_center().gap(px(8.)).min_h(px(44.));
         if recording || keys.is_empty() {
             display = display.text_size(px(17.)).text_color(color(&t.accent)).child(if recording {
                 tr("按下新的组合键…", "Press your shortcut…")
@@ -288,10 +330,12 @@ impl Setup {
         }
         let panel = div()
             .flex()
-            .flex_col()
+            .flex_wrap()
+            .flex_none()
             .items_center()
-            .gap(px(14.))
-            .py(px(22.))
+            .justify_between()
+            .gap(px(10.))
+            .p(px(if compact { 8. } else { 12. }))
             .rounded(px(12.))
             .border_1()
             .border_color(color(if recording { &t.accent } else { &t.border }))
@@ -300,6 +344,7 @@ impl Setup {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap(px(10.))
                     .child(
                         button(
@@ -361,25 +406,32 @@ impl Setup {
         div()
             .flex()
             .flex_col()
-            .gap(px(20.))
-            .child(heading(
-                tr("随时打开剪贴板", "Open your clipboard anywhere"),
-                tr(
-                    "在要粘贴的位置按下快捷键，就能调出历史。再按一次即可收起。",
-                    "Press the shortcut where you want to paste. Press it again to hide history.",
-                ),
-                t,
-            ))
+            .gap(px(if compact { 10. } else { 14. }))
+            .child(if compact {
+                div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD)
+                    .child(tr("按快捷键打开或隐藏剪贴板", "Show or hide with a shortcut"))
+            } else {
+                heading(
+                    tr("打开与隐藏剪贴板", "Show and hide the clipboard"),
+                    tr(
+                        "在要粘贴的位置按下快捷键，再按一次即可隐藏。",
+                        "Press the shortcut where you want to paste. Press it again to hide the window.",
+                    ),
+                    t,
+                )
+            })
             .child(panel)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
+                    .text_size(px(13.))
                     .text_color(color(if failed { &t.warning } else { &t.text_muted }))
                     .child(self.icon("keyboard", 18., color(&t.text_muted)))
                     .child(hint),
             )
+            .child(self.hide_options(t, cx))
     }
 
     fn paste(&self, t: &ThemeTokens, cx: &Context<Self>) -> Div {
@@ -389,21 +441,7 @@ impl Setup {
             (3, "double", tr("双击粘贴", "Double-click"), tr("单击只选中", "One click selects")),
         ];
         let options = div().flex().gap(px(10.)).children(modes.into_iter().map(|(mode, id, title, desc)| {
-            let active = self.draft.mode == mode;
-            choice(id, active, t)
-                .flex_col()
-                .gap(px(5.))
-                .p(px(12.))
-                .child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .items_center()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title)
-                        .child(self.indicator(active, t)),
-                )
-                .child(div().text_size(px(12.)).text_color(color(&t.text_muted)).child(desc))
+            self.mode_card(id, self.draft.mode == mode, title, desc, t)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.saving {
                         return;
@@ -553,9 +591,10 @@ impl Render for Setup {
             (Some(theme), "custom") => theme,
             _ => self.tokens.theme(dark),
         };
+        let compact = window.viewport_size().height < px(460.);
         let page = match self.step {
             Step::Welcome => self.welcome(t, cx),
-            Step::Shortcut => self.shortcut(t, cx),
+            Step::Shortcut => self.shortcut(t, compact, cx),
             Step::Paste => self.paste(t, cx),
         };
         div()
@@ -572,10 +611,19 @@ impl Render for Setup {
             .on_key_down(cx.listener(Self::key_down))
             .child(self.header(t, cx))
             .child(
-                div().id("setup-page").flex_1().min_h_0().overflow_y_scroll().child(
+                div().id(match self.step {
+                    Step::Welcome => "setup-welcome",
+                    Step::Shortcut => "setup-shortcut",
+                    Step::Paste => "setup-paste",
+                }).flex_1().min_h_0().overflow_y_scroll().child(
                     div()
                         .min_h_full()
-                        .p(px(30.))
+                        .px(px(30.))
+                        .py(px(match self.step {
+                            Step::Shortcut if compact => 10.,
+                            Step::Shortcut => 16.,
+                            _ => 30.,
+                        }))
                         .flex()
                         .flex_col()
                         .justify_center()

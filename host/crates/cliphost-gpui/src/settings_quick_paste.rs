@@ -88,6 +88,5 @@ pub(super) fn shortcuts(
             .child(widgets::description(palette).child(description))
             .into_any_element()
     });
-    widgets::section(tr("快捷操作", "Quick actions"), tokens, theme)
-        .child(widgets::card(rows, tokens, palette))
+    div().w_full().min_w_0().flex_none().flex().flex_col().children(rows)
 }

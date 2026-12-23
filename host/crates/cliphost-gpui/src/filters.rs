@@ -1406,9 +1406,13 @@ impl FilterTabsEditor {
         self.body_scroll.clone()
     }
 
+    pub(crate) fn has_unsaved_tabs(&self, cx: &gpui::App) -> bool {
+        self.serialized(cx, false) != self.baseline
+    }
+
     #[cfg(debug_assertions)]
     pub fn diagnostics(&self, cx: &gpui::App) -> Value {
-        json!({"rows":self.rows.len(),"dirty":self.serialized(cx, false) != self.baseline,
+        json!({"rows":self.rows.len(),"dirty":self.has_unsaved_tabs(cx),
             "undo":self.undo.as_ref().map(|undo| match undo {
                 EditorUndo::Removed { .. } => "removed",
                 EditorUndo::Defaults { .. } => "defaults",
@@ -2186,7 +2190,7 @@ impl Render for FilterTabsEditor {
         let t = tokens.theme(self.dark);
         let palette = SettingsPalette::new(t);
         let editable = self.can_edit(cx);
-        let dirty = self.serialized(cx, false) != self.baseline;
+        let dirty = self.has_unsaved_tabs(cx);
         let type_width = if self.width < 430.0 { 104.0 } else { 136.0 };
         let rows = self
             .rows

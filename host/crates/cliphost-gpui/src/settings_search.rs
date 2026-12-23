@@ -49,10 +49,19 @@ impl SettingsSearchIndex {
             .flatten()
             .filter_map(|field| {
                 let key = field["key"].as_str()?.to_string();
-                if key.is_empty() {
+                if key.is_empty() || (config_id == "menu_global" && key == "ShowSettingItem") {
                     return None;
                 }
                 let mut haystacks = vec![label.to_lowercase()];
+                if let Some(section) = super::settings_layout::section(config_id, &key) {
+                    haystacks.push(section.title().to_lowercase());
+                    if let Some(page) = super::settings_layout::page_label(config_id) {
+                        haystacks.push(page.to_lowercase());
+                    }
+                }
+                if let Some(term) = super::settings_layout::term(&key) {
+                    haystacks.extend(term.label().into_iter().chain(term.aliases.as_deref()).map(str::to_lowercase));
+                }
                 for property in ["group", "key", "label", "description"] {
                     if let Some(value) = field
                         .get(property)

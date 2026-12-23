@@ -36,7 +36,7 @@ export type ListSettingsPreview = {
 
 export function initialListSettingsPreview(): ListSettingsPreview {
   return { density: "compact", fontSize: CLIP_LIST_FONT_SIZE.default, slot: "standard", custom: { ...CLIP_LIST_APPEARANCE_SIMPLE },
-    separatePinned: true, hoverPreview: true, imageHeight: 160, noFocus: true, dismiss: "edgeHide", execute: 1,
+    separatePinned: true, hoverPreview: true, imageHeight: 160, noFocus: true, dismiss: "hide", execute: 1,
     idleReturnToTop: true, idleReturnSeconds: 60 };
 }
 

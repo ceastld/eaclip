@@ -218,6 +218,10 @@ fn clip_config(source: Option<&Value>, history_count: i32) -> Result<Value, Stri
             value["clipListCustomAppearance"] = custom;
         }
     }
+    if let Some(source) = source.and_then(Value::as_object) {
+        normalize_enum(&mut value, "dismissBehavior", &["Hide", "EdgeHide", "Fold"])?;
+        crate::config_compat::complete_dismiss_fields(source, value.as_object_mut().unwrap());
+    }
     normalize_enum(&mut value, "clipListLayoutDensity", &["compact", "relaxed"])?;
     normalize_enum(&mut value, "clipListDisplayMode", &["standard", "minimal"])?;
     normalize_enum(
@@ -421,6 +425,18 @@ mod tests {
                 .1,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn imported_dismiss_behavior_retains_explicit_edge_preferences() {
+        for source in [json!({"DismissBehavior":1}), json!({"EnableEdgeHide":true})] {
+            let config = clip_config(Some(&source), 1).unwrap();
+            assert_eq!(config["dismissBehavior"], "EdgeHide");
+            assert_eq!(config["enableEdgeHide"], true);
+        }
+        let config = clip_config(None, 1).unwrap();
+        assert_eq!(config["dismissBehavior"], "Hide");
+        assert_eq!(config["enableEdgeHide"], false);
     }
 
     #[test]

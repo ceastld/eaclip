@@ -110,11 +110,20 @@ pub(crate) fn card(
     tokens: &SettingsTokens,
     palette: SettingsPalette,
 ) -> Div {
-    let mut card = rsx! {
-        <div w_full min_w_0 flex_none flex flex_col p={px(CARD_INSET)}
-            rounded={px(tokens.card_radius)} border_1
-            border_color={palette.card_border} bg={palette.card} />
-    };
+    card_rows(rows, tokens, palette)
+        .p(px(CARD_INSET))
+        .rounded(px(tokens.card_radius))
+        .border_1()
+        .border_color(palette.card_border)
+        .bg(palette.card)
+}
+
+pub(super) fn card_rows(
+    rows: impl IntoIterator<Item = AnyElement>,
+    tokens: &SettingsTokens,
+    palette: SettingsPalette,
+) -> Div {
+    let mut card = div().w_full().min_w_0().flex_none().flex().flex_col();
     for (index, row) in rows.into_iter().enumerate() {
         if index > 0 {
             card = card.child(

@@ -646,9 +646,9 @@ impl FavorRecord {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum DismissBehavior {
+    #[default]
     Hide,
     Fold,
-    #[default]
     EdgeHide,
 }
 
@@ -662,7 +662,7 @@ impl DismissBehavior {
     }
 
     pub fn parse(value: &str) -> Self {
-        Self::try_parse(value).unwrap_or(Self::EdgeHide)
+        Self::try_parse(value).unwrap_or_default()
     }
 
     /// C# `Enum.TryParse<ClipHostDismissBehavior>(..., ignoreCase: true)`.

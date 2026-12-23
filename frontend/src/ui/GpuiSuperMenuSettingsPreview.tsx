@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { isFileMenuSeparatorLine, moveFileMenuLine } from "../core/fileMenuPaths";
+import { settingsSections, matchesSettingsLayout } from "./settingsLayout";
 import { NextIcon } from "./GpuiAlignmentNextStage";
 import { SettingsPreviewGroupHeading } from "./SettingsPreviewGroupHeading";
 import { SuperMenuCategoryPicker } from "./SuperMenuCategoryPicker";
@@ -66,7 +67,8 @@ export function GpuiSuperMenuSettingsPreview({ language, query, anchorRequest, v
   const linkRefs = useRef(new Map<string, HTMLAnchorElement>());
   const pending = useRef<{ id: string; top: number } | null>(null);
   const sections = SUPER_MENU_SETTINGS_SECTIONS.map((section) => ({ ...section,
-    fields: section.fields.filter((field) => !query || matchesSuperMenuField(field, section.label, query, language))
+    fields: section.fields.filter((field) => !query || matchesSuperMenuField(field, section.label, query, language)
+      || matchesSettingsLayout(section.kind === "file-menu" ? "menu_file" : "menu_global", field.id, query, language === "en" ? 1 : 0))
   })).filter((section) => !query || section.fields.length > 0
     || (section.kind === "file-menu" && matchesSuperMenuFolders(query, language))
     || (section.kind === "text-actions" && copy(section.label).toLocaleLowerCase().includes(query)));
@@ -189,7 +191,7 @@ export function GpuiSuperMenuSettingsPreview({ language, query, anchorRequest, v
       <SettingsPreviewGroupHeading page={query ? copy(["超级菜单", "Super menu"]) : undefined} group={copy(section.label)} language={language} />
       {section.id === "general" && !query && <div className="super-menu-preview-launch">
         <button type="button" disabled title={copy(["设计样例", "Design sample"])}>{copy(["打开超级菜单", "Open super menu"])}</button>
-        <p>{copy(["独立快捷键在「触发」设置中修改。", "Change the global shortcut in Triggers."])} <button type="button" className="super-menu-preview-inline-link" onClick={onTrigger}>{copy(["触发设置", "Triggers settings"])}</button></p>
+        <p>{copy(["在「快捷键与唤起」中修改超级菜单快捷键。", "Change the Super menu shortcut in Shortcuts."])} <button type="button" className="super-menu-preview-inline-link" onClick={onTrigger}>{copy(["快捷键与唤起", "Shortcuts"])}</button></p>
       </div>}
       {section.kind === "file-menu" && (!query || matchesSuperMenuFolders(query, language)) && <div className="super-menu-preview-folders settings-preview-card">
         <div className="super-menu-preview-folder-heading">
@@ -238,7 +240,14 @@ export function GpuiSuperMenuSettingsPreview({ language, query, anchorRequest, v
           </div>)}
         </div>
       </div>}
-      {section.fields.length > 0 && <div className="settings-preview-card">{section.fields.map(renderField)}</div>}
+      {settingsSections(section.kind === "file-menu" ? "menu_file" : "menu_global", section.fields, (field) => field.id,
+        language === "en" ? 1 : 0).groups.map(({ title, hint, anchor, items }) =>
+        hint && !query ? <div key={title} className="settings-preview-card hub-details">
+          <details><summary>{title}<small>{hint}</small></summary>{items.map(renderField)}</details>
+        </div> : <div key={title}>
+          {!anchor && <SettingsPreviewGroupHeading group={title} language={language} />}
+          <div className="settings-preview-card">{items.map(renderField)}</div>
+        </div>)}
       {section.kind === "text-actions" && <div className="settings-preview-card super-menu-preview-text-actions">
         <p>{copy(["管理超级菜单中使用的替换、正则和其他文本处理动作。", "Manage replacement, regular expression and other text actions used in the super menu."])}</p>
         <button type="button" disabled={!onManageTextActions} onClick={onManageTextActions}>{copy(["管理文本操作", "Edit text actions"])}<NextIcon name="chevron-right" size={12} /></button>

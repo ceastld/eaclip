@@ -16,6 +16,7 @@ import {
   normalizeSettingsGroup,
   SettingsFieldGroupList
 } from "./settingsFieldGroups";
+import { settingsSections, matchesSettingsLayout, settingsPageLabel, settingsFieldLabel } from "./settingsLayout";
 import { SettingsEnumPicker } from "./SettingsEnumPicker";
 import { postClipboardHostChrome } from "../core/clipboardHostChrome";
 import { postSettingsHostChrome } from "../core/settingsHostChrome";
@@ -1129,10 +1130,10 @@ export const RUN_AS_ADMINISTRATOR_FIELD_KEY = "RunAsAdministrator";
 
 /** Preferred left-nav order when the API returns configs in an arbitrary sequence. */
 const SETTINGS_CATALOG_ORDER: readonly string[] = [
-  GLOBAL_SETTINGS_CONFIG_ID,
-  TRIGGER_SETTINGS_CONFIG_ID,
-  "quickPaste",
   "clip",
+  TRIGGER_SETTINGS_CONFIG_ID,
+  GLOBAL_SETTINGS_CONFIG_ID,
+  "quickPaste",
   "mobileSync",
   "panel",
   SUPER_MENU_SETTINGS_CONFIG_ID,
@@ -1156,6 +1157,12 @@ function isQuickPasteSelectionMemorySecondsVisible(
 
   const rememberField = formsByConfigId[configId]?.fields.find((f) => f.key === "RememberSelection");
   return rememberField?.inputType === "boolean" ? rememberField.value === true : true;
+}
+
+// The fallback host keeps startup options on Home.
+function browseLabel(id: string, label: string): string {
+  const lang = /[一-龥]/.test(label) ? 0 : 1;
+  return id === "global" ? ["外观与语言", "Theme & language"][lang] : settingsPageLabel(id, label, lang);
 }
 
 function sortSettingsCatalog(configs: ConfigCatalogItemDto[]): ConfigCatalogItemDto[] {
@@ -1459,7 +1466,9 @@ export function SettingsLayout({
   }, [embedInMainHost, configs, settingsConfigPath]);
 
   const activeEntry = activeConfigId ? formsByConfigId[activeConfigId] : undefined;
-  const selectedConfigLabel = activeEntry?.configLabel ?? configs.find((config) => config.id === activeConfigId)?.label ?? "设置";
+  const originalLabel = activeEntry?.configLabel ?? configs.find((config) => config.id === activeConfigId)?.label ?? "设置";
+  const selectedConfigLabel = browseLabel(activeConfigId, originalLabel);
+  const languageIndex = /[一-龥]/.test(originalLabel) ? 0 : 1;
 
   useEffect(() => {
     if (embedInMainHost) {
@@ -1505,7 +1514,8 @@ export function SettingsLayout({
     const flat: FieldRowModel[] = [];
     for (const entry of Object.values(formsByConfigId)) {
       for (const field of entry.fields) {
-        if (fieldMatchesQuery(searchNeedle, field, entry.configLabel)) {
+        if (fieldMatchesQuery(searchNeedle, field, entry.configLabel)
+          || matchesSettingsLayout(entry.configId, field.key, searchNeedle, /[一-龥]/.test(entry.configLabel) ? 0 : 1)) {
           flat.push({ configId: entry.configId, configLabel: entry.configLabel, field });
         }
       }
@@ -1554,10 +1564,10 @@ export function SettingsLayout({
       ? formsByConfigId[searchScopeConfigId].configLabel
       : "";
 
-  const groupedBrowseFields = useMemo(
-    () => groupFieldsBySettingsGroup(activeEntry?.fields ?? []),
-    [activeEntry]
-  );
+  const groupedBrowseFields = useMemo(() => {
+    const { groups, remaining } = settingsSections(activeConfigId, activeEntry?.fields ?? [], (field) => field.key, languageIndex);
+    return [...groups, ...groupFieldsBySettingsGroup(remaining).map(([title, items]) => ({ title, items, hint: undefined }))];
+  }, [activeConfigId, activeEntry, languageIndex]);
 
   const groupedPanelHostEmbedFields = useMemo(
     () => groupPanelHostEmbedFieldRows(collectPanelHostEmbedFieldRows(formsByConfigId)),
@@ -2250,11 +2260,15 @@ export function SettingsLayout({
     const usePanelPlacementComposite = !searchNeedle && model.configId === "panel";
 
     if (useClipPlacementComposite && isClipWindowPlacementCompositeField(model.configId, model.field.key)) {
-      return null;
+      return !embedInPanelHost && model.field.key === "ShowWindowLocation" ? <ClipWindowPlacementSettings
+        key={model.field.key} fields={formsByConfigId[model.configId]?.fields ?? []}
+        onChange={(key, value) => updateFieldValue(model.configId, key, value)} /> : null;
     }
 
     if (usePanelPlacementComposite && isPanelWindowPlacementCompositeField(model.configId, model.field.key)) {
-      return null;
+      return !embedInPanelHost && model.field.key === "ShowWindowLocation1" ? <PanelWindowPlacementSettings
+        key={model.field.key} fields={formsByConfigId[model.configId]?.fields ?? []}
+        onChange={(key, value) => updateFieldValue(model.configId, key, value)} /> : null;
     }
 
     if (!isQuickPasteSelectionMemorySecondsVisible(model.configId, model.field.key, formsByConfigId)) {
@@ -2281,7 +2295,9 @@ export function SettingsLayout({
       <SettingsItemRow
         key={`${model.configId}-${model.field.key}`}
         rowId={rowId}
-        field={model.field}
+        field={embedInPanelHost || model.field.key === "PlainTextPasteByDefault" ? model.field : {
+          ...model.field, label: settingsFieldLabel(model.field.key, model.field.label, /[一-龥]/.test(model.configLabel) ? 0 : 1)
+        }}
         titleAccessory={
           showRunAsAdminBadge ? (
             <HostElevationBadge status={hostElevationStatus} standardDetailTitle={hostElevationStandardTitle} />
@@ -2292,7 +2308,7 @@ export function SettingsLayout({
       </SettingsItemRow>
     );
 
-    if (useClipPlacementComposite && shouldRenderClipWindowPlacementBlock(model.configId, model.field.key)) {
+    if (embedInPanelHost && useClipPlacementComposite && shouldRenderClipWindowPlacementBlock(model.configId, model.field.key)) {
       const entry = formsByConfigId[model.configId];
       return (
         <>
@@ -2306,7 +2322,7 @@ export function SettingsLayout({
       );
     }
 
-    if (usePanelPlacementComposite && shouldRenderPanelWindowPlacementBlock(model.configId, model.field.key)) {
+    if (embedInPanelHost && usePanelPlacementComposite && shouldRenderPanelWindowPlacementBlock(model.configId, model.field.key)) {
       const entry = formsByConfigId[model.configId];
       return (
         <>
@@ -2338,7 +2354,7 @@ export function SettingsLayout({
   const navPickerOptions = useMemo(() => {
     const items = sidebarNavConfigs.map((cfg) => ({
       key: cfg.id,
-      name: cfg.label,
+      name: browseLabel(cfg.id, cfg.label),
       des: ""
     }));
     if (searchNeedle && !searchScopeConfigId) {
@@ -2424,7 +2440,7 @@ export function SettingsLayout({
                 }}
                 onClick={() => onSearchNavClick(cfg.id)}
               >
-                {cfg.label}
+                {browseLabel(cfg.id, cfg.label)}
               </NavLink>
             ))
           )}
@@ -2450,8 +2466,7 @@ export function SettingsLayout({
         <div className="settings-scroll">
           {embedInMainHost && !searchNeedle ? (
             <header className="settings-page-heading">
-              <h2>{activeConfigId === "global" ? "个性化" : selectedConfigLabel}</h2>
-              <p>按你的习惯调整，修改后自动保存。</p>
+              <h2>{selectedConfigLabel}</h2>
             </header>
           ) : null}
           {loading ? (
@@ -2527,36 +2542,28 @@ export function SettingsLayout({
                   {error ? "设置项未能加载。" : "当前分类没有可显示的设置项。"}
                 </p>
               ) : null}
-              {activeConfigId === "quickPaste" ? (
-                groupedBrowseFields.map(([group, fields]) => (
-                  <div key={group}>
-                    <SettingsFieldGroupList
-                      groups={[[group, fields]]}
-                      sortFields={(a, b) => a.order - b.order}
-                      renderField={(field) =>
-                        renderFieldRow({
-                          configId: activeConfigId,
-                          configLabel: selectedConfigLabel,
-                          field
-                        }) ?? <></>
-                      }
-                    />
-                    {group === "常规" ? <SettingsQuickPasteShortcutsNote /> : null}
-                  </div>
-                ))
-              ) : (
-                <SettingsFieldGroupList
-                  groups={groupedBrowseFields}
-                  sortFields={(a, b) => a.order - b.order}
-                  renderField={(field) =>
-                    renderFieldRow({
-                      configId: activeConfigId,
-                      configLabel: selectedConfigLabel,
-                      field
-                    }) ?? <></>
-                  }
-                />
-              )}
+              {groupedBrowseFields.map(({ title, hint, items }) => {
+                const rows = items.map((field) => renderFieldRow({
+                  configId: activeConfigId, configLabel: selectedConfigLabel, field
+                }));
+                if (!rows.some(Boolean)) return null;
+                const key = activeConfigId + "-" + items[0].key;
+                if (hint) return <details className="settings-browse-group settings-details" key={key}
+                  onToggle={(event) => {
+                    if (event.currentTarget.open) event.currentTarget.scrollIntoView({ block: "nearest" });
+                  }}>
+                  <summary>{title}<small>{hint}</small></summary>
+                  <div className="settings-flow-list">{rows}</div>
+                </details>;
+                return <section key={key} className="settings-browse-group">
+                  <h3 className="settings-group-heading">{title}</h3>
+                  <div className="settings-flow-list">{rows}</div>
+                </section>;
+              })}
+              {activeConfigId === "quickPaste" && activeEntry && <details className="settings-browse-group settings-details">
+                <summary>{languageIndex ? "Quick actions" : "快捷操作"}</summary>
+                <SettingsQuickPasteShortcutsNote />
+              </details>}
             </div>
           )}
         </div>

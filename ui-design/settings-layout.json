@@ -1,0 +1,86 @@
+{
+  "pages": {
+    "global": ["启动与外观", "Startup & theme"],
+    "trigger": ["快捷键与唤起", "Shortcuts"],
+    "panel": ["收藏面板", "Favorites panel"]
+  },
+  "sections": {
+    "homeGlobal": [
+      { "title": ["启动与权限", "Startup & permissions"], "keys": ["LaunchAtStartup", "RunAsAdministrator"] }
+    ],
+    "global": [
+      { "title": ["主题与语言", "Theme & language"], "keys": ["UiThemeMode", "UiLanguage"] },
+      { "title": ["自定义颜色", "Custom colors"], "hint": ["背景色、前景色", "Background, foreground"], "keys": ["WindowBackgroundColor", "FontForegroundColor"] },
+      { "title": ["窗口背景图", "Background image"], "hint": ["图片、混合比例、毛玻璃", "Image, blend, blur"], "keys": ["WindowBackgroundImagePath", "WindowBackgroundBlend", "WindowBackgroundFrostedGlass"] }
+    ],
+    "trigger": [
+      { "title": ["全局快捷键", "Global shortcuts"], "keys": ["HotkeyClipToggle", "UseWinVShortcut", "HotkeyFavorToggle", "HotkeySuperMenu"] },
+      { "title": ["打开剪贴板时", "When opening the clipboard"], "keys": ["ShowWindowLocation"] },
+      { "title": ["文本指令", "Text triggers"], "hint": ["输入 vv+Tab 或 vvv 唤起剪贴板", "Type vv+Tab or vvv"], "keys": ["EnableVvTabTextInstruction"] }
+    ],
+    "clip": [
+      { "title": ["常用设置", "Frequently used"], "keys": ["ClipListExecuteMode", "DismissBehavior", "MaxItemSize"] },
+      { "title": ["粘贴与格式", "Paste & formatting"], "hint": ["纯文本、数字键、换行、延迟", "Plain text, number keys, newlines, delay"], "keys": ["PlainTextPasteByDefault", "UsingNumberKeyToPaste", "PasteWithNewLine", "StandardPaste", "DefaultPasteDelay", "UseShiftInsertToPasteProc"] },
+      { "title": ["复制与通知", "Copy & notifications"], "hint": ["重复内容、空白内容、复制提示", "Duplicates, whitespace, copy alerts"], "keys": ["AllowDuplicateCopy", "IgnoreWhiteSpace", "ShowCopyMessage", "CopyToastPlacement"] },
+      { "title": ["列表与预览", "List & previews"], "hint": ["字号、密度、图片和视频预览", "Font size, density, images and video"], "keys": ["ClipListFontSizePx", "ClipListLayoutDensity", "ClipListImageHoverPreviewEnabled", "ClipListImagePreviewMaxHeightPx"] },
+      { "title": ["分类与置顶", "Tabs & pins"], "hint": ["分类标签、置顶分栏、清空筛选", "Tabs, pinned items, reset filters"], "keys": ["ClipListSeparatePinnedUi", "ClearFilterWhileHide", "FilterItems"] },
+      { "title": ["窗口与滚动", "Window & scrolling"], "hint": ["无焦点模式、自动回到顶部", "Focus, scroll to top"], "keys": ["EnableNoFocusMode", "AutoScrollToTop", "AutoScrollToTopIdleSeconds"] },
+      { "title": ["隐私与清空", "Privacy & clearing"], "hint": ["黑名单、收藏内容遮挡、清空确认", "Blocked apps, masking, clear prompt"], "keys": ["BlackList", "MaskSensitiveText", "DoNotRemindOnClear"] },
+      { "title": ["内容处理", "Content processing"], "hint": ["按行拆分、预处理表达式、Quicker 步骤", "Split lines, expressions, Quicker steps"], "keys": ["SplitLinesMaxCount", "TextProcessExpresstion", "CollectQuickerSteps"] }
+    ],
+    "quickPaste": [
+      { "title": ["快捷键与鼠标", "Keyboard & mouse"], "keys": ["HotkeyQuickPaste", "MouseWheelTrigger"] },
+      { "title": ["列表与选择记忆", "List & selection memory"], "keys": ["ListLimit", "RememberSelection", "SelectionMemorySeconds"] },
+      { "title": ["连续粘贴", "Paste queue"], "hint": ["间隔、队列上限、空闲超时", "Burst gap, queue limit, timeout"], "keys": ["BurstGapSeconds", "MaxQueueLength", "SessionIdleSeconds"] }
+    ],
+    "panel": [
+      { "title": ["外观与位置", "Appearance & position"], "keys": ["PanelStyle", "ShowWindowLocation1"] },
+      { "title": ["单击操作", "Click actions"], "keys": ["FolderDefaultClickAction", "FileDefaultClickAction"] }
+    ],
+    "menu_global": [
+      { "title": ["常规", "General"], "anchor": "general", "keys": ["VisibleCategories", "CategoryBarMode", "ShowMenuLocation", "MenuFontSize", "MenuMaxWidth"] },
+      { "title": ["贴顶唤起", "Top edge"], "hint": ["贴顶超级菜单、弹出延迟", "Top-edge menu, delay"], "keys": ["TopEdgeDock", "TopEdgeDockDelay"] },
+      { "title": ["子菜单加载", "Submenu loading"], "hint": ["每次加载条数、一次加载全部", "Batch size, load all"], "keys": ["MaxSingleLoadCount", "QuickLoadSubmenu"] },
+      { "title": ["收藏与书签", "Favorites & bookmarks"], "anchor": "items", "keys": ["ShowAdderMenuItem", "ShowBookMarksMenu", "ShowSettingItem"] },
+      { "title": ["窗口菜单", "Window menu"], "anchor": "windows", "keys": ["ShowWindowMenuItem", "ExpandWindowMenu", "Grouping"] }
+    ],
+    "menu_file": [
+      { "title": ["目录与打开方式", "Folders & opening"], "keys": ["Files", "PreferInternalBrowser", "ExpandOpenedFolder"] },
+      { "title": ["排序与显示", "Sort & display"], "keys": ["FileSortType", "ShowType", "SplitDirAndFile", "ShowExtension"] },
+      { "title": ["文件筛选", "File filters"], "hint": ["隐藏文件、文件名匹配", "Hidden files, name pattern"], "keys": ["ShowHiddenFiles", "FileSearchParttern"] }
+    ]
+  },
+  "terms": {
+    "MaxItemSize": {"label": ["历史记录上限", "History limit"], "aliases": "历史记录上限 最多保存 历史条数 保存条数 保留条数 历史数量 条数限制 容量 history size retention"},
+    "BlackList": {"label": ["忽略这些应用（黑名单）", "Ignore copies from these apps"], "aliases": "排除应用 忽略程序 不记录 排除进程 不收集 blacklist exclude apps"},
+    "MaskSensitiveText": {"label": ["遮挡收藏中的疑似密码和密钥", "Mask passwords and keys in favorites"], "aliases": "隐私 保护密码 隐藏密码 收藏遮挡 模糊 打码 password blur"},
+    "ClipListExecuteMode": {"label": ["列表粘贴方式", "Paste on"], "aliases": "点击操作 单击粘贴 双击粘贴 鼠标 click double click"},
+    "PlainTextPasteByDefault": {"label": ["富文本只保留文字", "Keep only text from rich content"], "aliases": "纯文本 无格式 粘贴为纯文本 纯文本粘贴 仅文字 去格式 去除格式 保留格式 只粘贴文字 plain text formatting"},
+    "DismissBehavior": {"label": ["窗口隐藏方式", "Hide mode"], "aliases": "失焦 收起 贴边隐藏 自动隐藏 自动折叠 auto hide"},
+    "EnableNoFocusMode": {"aliases": "不抢焦点 焦点 focus"},
+    "ClipListFontSizePx": {"aliases": "字号 字体大小 文字大小 font"},
+    "ClipListLayoutDensity": {"aliases": "行距 行高 间距 density"},
+    "FilterItems": {"aliases": "分类管理 标签栏 添加分类 修改分类 重命名 排序 tabs filters"},
+    "ShowCopyMessage": {"label": ["复制时显示提示", "Notify on copy"], "aliases": "复制通知 复制提示 弹窗 提醒 toast"},
+    "AllowDuplicateCopy": {"aliases": "去重 重复记录 duplicate"},
+    "UseWinVShortcut": {"aliases": "win v winv win+v 系统剪贴板"},
+    "ShowWindowLocation": {"aliases": "窗口位置 打开位置 显示位置 弹出位置 跟随鼠标"},
+    "HotkeyQuickPaste": {"label": ["便捷粘贴快捷键", "Quick paste shortcut"], "aliases": "热键 快捷键 hotkey shortcut"},
+    "LaunchAtStartup": {"aliases": "开机启动 开机自动启动 自启动 启动项 autostart startup"},
+    "UiThemeMode": {"aliases": "夜间模式 暗色模式 黑暗模式 深色模式 皮肤 dark mode"},
+    "WindowBackgroundImagePath": {"aliases": "壁纸 更换背景 wallpaper"},
+    "UiLanguage": {"aliases": "语言切换 中文 英文 language english"},
+    "Files": {"aliases": "常用目录 添加文件夹 路径 favorites folders"},
+    "dataFolder": {"aliases": "数据位置 存储位置 数据目录 数据路径 历史目录 storage location"},
+    "HotkeyClipToggle": {"aliases": "热键 快捷键 hotkey shortcut"},
+    "HotkeySuperMenu": {"aliases": "热键 快捷键 hotkey shortcut"},
+    "HotkeyFavorToggle": {"aliases": "热键 快捷键 hotkey shortcut"},
+    "DefaultPasteDelay": {"label": ["粘贴前延迟（毫秒）", "Paste delay (ms)"]},
+    "SplitLinesMaxCount": {"label": ["拆分超过此行数时询问", "Confirm splits above (lines)"]},
+    "CollectQuickerSteps": {"label": ["记录 Quicker 动作步骤", "Record Quicker steps"]},
+    "AutoScrollToTopIdleSeconds": {"label": ["闲置多久后回到顶部（秒）", "Scroll to top after (s)"]},
+    "ListLimit": {"label": ["显示的非置顶条数", "Unpinned items to show"]},
+    "BurstGapSeconds": {"label": ["相邻复制的最大间隔（秒）", "Max gap between copies (s)"]},
+    "ExpandOpenedFolder": {"label": ["展开已打开的文件夹", "Expand open folders"]}
+  }
+}

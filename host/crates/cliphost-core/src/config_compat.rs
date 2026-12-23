@@ -308,6 +308,7 @@ fn normalize(file: &str, parent: &str, source: &Value, defaults: &Value) -> Resu
         }
     }
     if file.eq_ignore_ascii_case("ClipConfig.json") && parent.is_empty() {
+        complete_dismiss_fields(source, &mut result);
         let flat = custom_fields()
             .iter()
             .any(|(old, _)| source.keys().any(|key| key.eq_ignore_ascii_case(old)));
@@ -344,6 +345,17 @@ fn normalize(file: &str, parent: &str, source: &Value, defaults: &Value) -> Resu
         }
     }
     Ok(Value::Object(result))
+}
+
+/// Older profiles may store only one of the two fields. Derive the missing
+/// side before post-init can mistake a new default for an explicit opt-out.
+pub(crate) fn complete_dismiss_fields(source: &Map<String, Value>, result: &mut Map<String, Value>) {
+    let has = |name: &str| source.keys().any(|key| key.eq_ignore_ascii_case(name));
+    if !has("dismissBehavior") && result.get("enableEdgeHide") == Some(&Value::Bool(true)) {
+        result.insert("dismissBehavior".into(), json!("EdgeHide"));
+    } else if !has("enableEdgeHide") && result.get("dismissBehavior").and_then(Value::as_str) == Some("EdgeHide") {
+        result.insert("enableEdgeHide".into(), json!(true));
+    }
 }
 
 fn custom_fields() -> &'static [(&'static str, &'static str)] {
@@ -758,6 +770,26 @@ mod tests {
                 .filter(|name| name.eq_ignore_ascii_case(wire) || name.eq_ignore_ascii_case(rust))
                 .map(String::as_str).collect::<Vec<_>>();
             assert_eq!(names, [wire]);
+        }
+    }
+
+    #[test]
+    fn dismiss_defaults_preserve_single_field_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ClipConfig.json");
+        for (source, mode, edge) in [
+            (json!({}), "Hide", false),
+            (json!({"EnableEdgeHide":true}), "EdgeHide", true),
+            (json!({"enableEdgeHide":false}), "Hide", false),
+            (json!({"DismissBehavior":1}), "EdgeHide", true),
+            (json!({"dismissBehavior":"edgehide"}), "EdgeHide", true),
+            (json!({"DismissBehavior":2}), "Fold", false),
+            (json!({"DismissBehavior":0}), "Hide", false),
+        ] {
+            fs::write(&path, source.to_string()).unwrap();
+            let cfg: ClipConfigDto = load(&path).unwrap();
+            assert_eq!(cfg.dismiss_behavior, mode, "{source}");
+            assert_eq!(cfg.enable_edge_hide, edge, "{source}");
         }
     }
 

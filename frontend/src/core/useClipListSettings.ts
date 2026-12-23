@@ -57,7 +57,7 @@ export function useClipListSettings(options: UseClipListSettingsOptions = {}) {
   const [enableNoFocusMode, setEnableNoFocusMode] = useState(true);
   const [usingNumberKeyToPaste, setUsingNumberKeyToPaste] = useState(true);
   const configPushRevisionRef = useRef(0);
-  const [dismissBehavior, setDismissBehavior] = useState<ClipHostDismissBehavior>("edgeHide");
+  const [dismissBehavior, setDismissBehavior] = useState<ClipHostDismissBehavior>("hide");
   const [separatePinnedUi, setSeparatePinnedUi] = useState(false);
   const [clipListImageHoverPreviewEnabled, setClipListImageHoverPreviewEnabled] = useState(false);
   const [bottomToolbarSettingsOpen, setBottomToolbarSettingsOpen] = useState(false);
@@ -81,7 +81,7 @@ export function useClipListSettings(options: UseClipListSettingsOptions = {}) {
     setClipListLayoutDensity(normalizeClipListLayoutDensity(config.clipListLayoutDensity));
     setAppearanceSlot(appearanceSlotFromLegacyDisplayMode(config.clipListAppearanceSlot, config.clipListDisplayMode));
     setCustomAppearance(normalizeClipListCustomAppearance(config.clipListCustomAppearance));
-    setDismissBehavior(normalizeClipHostDismissBehavior(config.dismissBehavior ?? (config.enableEdgeHide === false ? "hide" : "edgeHide")));
+    setDismissBehavior(normalizeClipHostDismissBehavior(config.dismissBehavior ?? (config.enableEdgeHide === true ? "edgeHide" : "hide")));
     setEnableNoFocusMode(config.enableNoFocusMode !== false);
     setUsingNumberKeyToPaste(config.usingNumberKeyToPaste !== false);
   }, []);
@@ -294,10 +294,10 @@ export function useClipListSettings(options: UseClipListSettingsOptions = {}) {
         try {
           const cfg = await clipApi.getConfig();
           setDismissBehavior(
-            normalizeClipHostDismissBehavior(cfg.dismissBehavior ?? (cfg.enableEdgeHide === false ? "hide" : "edgeHide"))
+            normalizeClipHostDismissBehavior(cfg.dismissBehavior ?? (cfg.enableEdgeHide === true ? "edgeHide" : "hide"))
           );
         } catch {
-          setDismissBehavior("edgeHide");
+          setDismissBehavior(dismissBehavior);
         }
       }
     },

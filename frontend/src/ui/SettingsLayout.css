@@ -107,3 +107,15 @@ html.has-window-background-image .settings-page .settings-actions { background: 
   .settings-page .settings-setting-row:has(:is(.settings-enum-picker, .settings-hotkey-row, .settings-color-editor)) .settings-setting-control { width: 100%; flex-basis: auto; }
   .settings-page .settings-browse-group > .settings-flow-list { padding: 0 10px; }
 }
+
+.settings-page .settings-details > summary {
+  cursor: pointer;
+  padding: 8px 12px;
+  border-radius: 6px;
+  font-size: 14px;
+  font-weight: 500;
+}
+.settings-page .settings-details > summary:hover { background: var(--surface-primary); }
+.settings-page .settings-details > summary small { margin-left: 14px; font-size: 12px; color: var(--text-muted); font-weight: 400; }
+.settings-page .settings-details[open] > summary small { display: none; }
+.settings-page .settings-details + .settings-details { margin-top: 4px; }

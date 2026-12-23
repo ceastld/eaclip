@@ -1,0 +1,517 @@
+//! Present existing controls by task. The shared layout has no defaults, values or save rules.
+use super::*;
+
+#[derive(serde::Deserialize)]
+pub(super) struct Section {
+    title: [String; 2],
+    hint: Option<[String; 2]>,
+    pub(super) anchor: Option<String>,
+    keys: Vec<String>,
+}
+
+impl Section {
+    pub(super) fn title(&self) -> &str {
+        tr(&self.title[0], &self.title[1])
+    }
+
+    // The leading field is stable across locale changes.
+    fn disclosure(&self) -> Option<Disclosure<'_>> {
+        let hint = self.hint.as_ref()?;
+        Some(Disclosure {
+            id: self.keys.first()?,
+            title: self.title(),
+            hint: tr(&hint[0], &hint[1]),
+        })
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Layout {
+    sections: HashMap<String, Vec<Section>>,
+    pages: HashMap<String, [String; 2]>,
+    terms: HashMap<String, Term>,
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct Term {
+    label: Option<[String; 2]>,
+    pub(super) aliases: Option<String>,
+}
+
+impl Term {
+    pub(super) fn label(&self) -> Option<&str> {
+        self.label.as_ref().map(|pair| tr(&pair[0], &pair[1]))
+    }
+}
+
+fn layout() -> &'static Layout {
+    static LAYOUT: OnceLock<Layout> = OnceLock::new();
+    LAYOUT.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../../ui-design/settings-layout.json"))
+            .expect("valid built-in settings layout")
+    })
+}
+
+fn sections(page: &str) -> &'static [Section] {
+    layout()
+        .sections
+        .get(page)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+pub(super) fn term(key: &str) -> Option<&'static Term> {
+    layout().terms.get(key)
+}
+
+pub(super) fn section(page: &str, key: &str) -> Option<&'static Section> {
+    sections(page)
+        .iter()
+        .find(|section| section.keys.iter().any(|k| k == key))
+}
+
+pub(super) fn page_label(id: &str) -> Option<&'static str> {
+    let labels = layout()
+        .pages
+        .get(if id == SYSTEM_PAGE { "global" } else { id })?;
+    Some(tr(&labels[0], &labels[1]))
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Disclosure<'a> {
+    pub(super) id: &'a str,
+    title: &'a str,
+    hint: &'a str,
+}
+
+fn quick_help() -> Disclosure<'static> {
+    Disclosure {
+        id: "quick-help",
+        title: tr("快捷操作", "Quick actions"),
+        hint: tr(
+            "选取、连续粘贴与取消的按键说明",
+            "Selecting, queuing and cancelling",
+        ),
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DisclosureState {
+    open: HashSet<&'static str>,
+    pub(super) reveal: Option<&'static str>,
+    focus: HashMap<&'static str, FocusHandle>,
+}
+
+pub(super) struct Group<'a> {
+    pub(super) title: &'a str,
+    pub(super) anchor: Option<&'static str>,
+    pub(super) disclosure: Option<Disclosure<'static>>,
+    pub(super) fields: Vec<&'a Value>,
+}
+
+fn groups<'a>(
+    page: &str,
+    fields: &'a [Value],
+    standalone: bool,
+    search: Option<&HashSet<String>>,
+) -> Vec<Group<'a>> {
+    let mut remaining: Vec<_> = fields
+        .iter()
+        .filter(|field| {
+            let key = field["key"].as_str().unwrap_or_default();
+            !(page == "menu_global" && key == "ShowSettingItem")
+                && search.is_none_or(|keys| keys.contains(key))
+        })
+        .collect();
+    let mut groups: Vec<Group> = Vec::new();
+    if standalone {
+        for section in sections(page) {
+            let mut items = Vec::new();
+            for key in &section.keys {
+                if let Some(index) = remaining.iter().position(|field| field["key"] == *key) {
+                    items.push(remaining.remove(index));
+                }
+            }
+            if items.is_empty() {
+                continue;
+            }
+            groups.push(Group {
+                title: section.title(),
+                anchor: section.anchor.as_deref(),
+                disclosure: section.disclosure().filter(|_| search.is_none()),
+                fields: items,
+            });
+        }
+        if page == "quickPaste" && search.is_none() && !groups.is_empty() {
+            groups.push(Group {
+                title: quick_help().title,
+                anchor: None,
+                disclosure: Some(quick_help()),
+                fields: Vec::new(),
+            });
+        }
+    }
+    // Preserve embedded projections and any new fields not yet in the layout.
+    for field in remaining {
+        let title = field["group"].as_str().unwrap_or_default();
+        match groups.last_mut() {
+            Some(group) if group.title == title && group.disclosure.is_none() => {
+                group.fields.push(field)
+            }
+            _ => groups.push(Group {
+                title,
+                anchor: None,
+                disclosure: None,
+                fields: vec![field],
+            }),
+        }
+    }
+    groups
+}
+
+impl SettingsForm {
+    pub(super) fn groups(&self) -> Vec<Group<'_>> {
+        groups(
+            &self.config_id,
+            &self.fields,
+            self.standalone_window && !self.compact,
+            self.search_keys.as_ref(),
+        )
+    }
+
+    pub(super) fn group_open(&self, group: &Group) -> bool {
+        group
+            .disclosure
+            .is_none_or(|d| self.disclosures.open.contains(d.id))
+    }
+
+    pub(super) fn group_focus(&self, group: &Group) -> Option<FocusHandle> {
+        self.disclosures.focus.get(group.disclosure?.id).cloned()
+    }
+
+    pub(super) fn field_visible(&self, key: &str) -> bool {
+        if let Some(keys) = &self.search_keys {
+            return keys.contains(key);
+        }
+        !self.standalone_window
+            || self.compact
+            || section(&self.config_id, key)
+                .and_then(Section::disclosure)
+                .is_none_or(|d| self.disclosures.open.contains(d.id))
+    }
+
+    pub(super) fn expand_field(&mut self, key: &str, cx: &mut Context<Self>) {
+        if let Some(d) = section(&self.config_id, key).and_then(Section::disclosure) {
+            if self.disclosures.open.insert(d.id) {
+                self.disclosures.reveal = Some(d.id);
+                self.sync_slider_visibility(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn toggle_section(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.leave_locked
+            || self.projection_busy(cx)
+            || self.search_keys.is_some()
+            || self.sliders.values().any(|s| s.read(cx).is_interacting())
+        {
+            return;
+        }
+        if let Some(focus) = self.disclosures.focus.get(id) {
+            focus.focus(window);
+        }
+        self.disclosures.reveal = if self.disclosures.open.remove(id) {
+            None
+        } else {
+            self.disclosures.open.insert(id);
+            Some(id)
+        };
+        self.sync_slider_visibility(cx);
+        cx.notify();
+    }
+
+    // Use actual laid-out rows so a group opened at the bottom reveals its
+    // controls, keeping the heading in view even for a tall category editor.
+    pub(super) fn reveal_rows(&self, rows: gpui::Div, cx: &Context<Self>) -> gpui::Div {
+        let Some(scroll) = self.content_scroll.clone() else {
+            return rows;
+        };
+        let owner = cx.entity_id();
+        rows.on_children_prepainted(move |bounds, _, cx| {
+            let (Some(first), Some(last)) = (bounds.first(), bounds.last()) else {
+                return;
+            };
+            let view = scroll.bounds();
+            let inset = px(8.);
+            let delta =
+                (last.bottom() + inset - view.bottom()).min(first.top() - view.top() - inset);
+            if delta > px(0.) {
+                let offset = scroll.offset();
+                scroll.set_offset(point(offset.x, offset.y - delta));
+                cx.defer(move |cx| cx.notify(owner));
+            }
+        })
+    }
+
+    pub(super) fn sync_slider_visibility(&self, cx: &mut Context<Self>) {
+        for (key, slider) in &self.sliders {
+            let enabled = !self.leave_locked && self.field_visible(key);
+            slider.update(cx, |slider, cx| slider.set_enabled(enabled, cx));
+        }
+    }
+
+    pub(super) fn disclosure_row(
+        &self,
+        d: Disclosure<'static>,
+        t: &ThemeTokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let open = self.disclosures.open.contains(d.id);
+        let focus = &self.disclosures.focus[d.id];
+        let palette = self.palette(t);
+        let id = SharedString::from(format!("settings-section-{}-{}", self.config_id, d.id));
+        let hover = self.hover_progress(&id, motion::HOVER);
+        let narrow = widgets::row_width(
+            f32::from(window.viewport_size().width),
+            &self.tokens.settings,
+        ) < 410.;
+        div()
+            .id(id.clone())
+            .w_full()
+            .min_w_0()
+            .min_h(px(34.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .track_focus(focus)
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .focus(move |style| style.border_color(palette.focus_border))
+            .bg(mix_hsla(
+                gpui::transparent_black(),
+                palette.row_hover,
+                hover,
+            ))
+            .on_hover(Self::hover_listener(id, cx))
+            .child(
+                svg()
+                    .path(
+                        self.tokens
+                            .icons
+                            .get(if open {
+                                "chevron-down"
+                            } else {
+                                "chevron-right"
+                            })
+                            .cloned()
+                            .unwrap_or_default(),
+                    )
+                    .size(px(13.))
+                    .flex_none()
+                    .text_color(if open {
+                        color(&t.accent)
+                    } else {
+                        palette.description
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .gap(px(if narrow { 2. } else { 12. }))
+                    .when(narrow, |row| row.flex_col())
+                    .when(!narrow, |row| row.items_center())
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(14.))
+                            .line_height(px(20.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .when(!narrow, |label| {
+                                label.min_w(px(if displayed_language() == LanguageMode::English {
+                                    160.
+                                } else {
+                                    90.
+                                }))
+                            })
+                            .text_color(color(&t.text))
+                            .child(d.title),
+                    )
+                    .when(!open, |row| {
+                        row.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .line_height(px(18.))
+                                .text_color(palette.description)
+                                .child(d.hint),
+                        )
+                    }),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| this.toggle_section(d.id, window, cx)))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if !event.keystroke.modifiers.modified()
+                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                {
+                    if !event.is_held {
+                        this.toggle_section(d.id, window, cx);
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
+            .into_any_element()
+    }
+
+    pub(super) fn prepare_disclosures(&mut self, cx: &mut Context<Self>) {
+        if !self.standalone_window || self.compact {
+            return;
+        }
+        for d in sections(&self.config_id)
+            .iter()
+            .filter_map(Section::disclosure)
+            .chain((self.config_id == "quickPaste").then(quick_help))
+        {
+            self.disclosures
+                .focus
+                .entry(d.id)
+                .or_insert_with(|| cx.focus_handle().tab_stop(true));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn schema(id: &str) -> Value {
+        cliphost_core::settings_form::build_form(
+            id,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            "",
+            &Default::default(),
+            &[],
+        )
+    }
+
+    #[test]
+    fn layout_covers_live_schemas_once_and_keeps_future_fields_reachable() {
+        for page in [
+            "global",
+            SYSTEM_PAGE,
+            "trigger",
+            "clip",
+            "quickPaste",
+            "panel",
+            "menu_global",
+            "menu_file",
+        ] {
+            let mut fields = schema(page)["fields"].as_array().unwrap().clone();
+            let mut expected: Vec<_> = fields.iter().map(|f| f["key"].as_str().unwrap()).collect();
+            let mut layout: Vec<_> = sections(page)
+                .iter()
+                .flat_map(|s| s.keys.iter().map(String::as_str))
+                .collect();
+            layout.sort();
+            expected.sort();
+            assert_eq!(layout, expected, "{page}");
+            fields.push(json!({"key":"Future","group":"New"}));
+            let groups = groups(page, &fields, true, None);
+            let keys: Vec<_> = groups
+                .iter()
+                .flat_map(|g| g.fields.iter().map(|f| f["key"].as_str().unwrap()))
+                .collect();
+            assert!(keys.contains(&"Future"));
+            assert_eq!(
+                keys.len(),
+                fields.len() - usize::from(page == "menu_global")
+            );
+            assert!(!keys.contains(&"ShowSettingItem"));
+            assert_eq!(keys.len(), keys.iter().collect::<HashSet<_>>().len());
+        }
+    }
+
+    #[test]
+    fn collapsed_fields_are_searchable_without_changing_the_embedded_list() {
+        let data = schema("clip");
+        let fields = data["fields"].as_array().unwrap();
+        let normal = groups("clip", fields, true, None);
+        let common: Vec<_> = normal
+            .iter()
+            .filter(|g| g.disclosure.is_none())
+            .flat_map(|g| g.fields.iter().map(|f| f["key"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            common,
+            ["ClipListExecuteMode", "DismissBehavior", "MaxItemSize"]
+        );
+        let mut index = SettingsSearchIndex::default();
+        index_settings_schema(&mut index, "clip", "", &data);
+        for (query, key) in [
+            ("纯文本", "PlainTextPasteByDefault"),
+            ("排除应用", "BlackList"),
+            ("字号", "ClipListFontSizePx"),
+            ("去重", "AllowDuplicateCopy"),
+            ("分类管理", "FilterItems"),
+            ("auto hide", "DismissBehavior"),
+            (
+                section("clip", "ClipListLayoutDensity").unwrap().title(),
+                "ClipListLayoutDensity",
+            ),
+        ] {
+            let hits = index.matches(query, &["clip".into()]);
+            let results = groups("clip", fields, true, Some(&hits[0].field_keys));
+            assert!(results.iter().all(|g| g.disclosure.is_none()));
+            assert!(
+                results
+                    .iter()
+                    .flat_map(|g| &g.fields)
+                    .any(|field| field["key"] == key),
+                "{query}"
+            );
+        }
+        let embedded = groups("clip", fields, false, None);
+        assert!(embedded.iter().all(|g| g.disclosure.is_none()));
+        assert!(embedded
+            .iter()
+            .flat_map(|g| g.fields.iter().copied())
+            .eq(fields.iter()));
+    }
+
+    #[test]
+    fn merged_pages_keep_old_search_terms_and_do_not_offer_hidden_menu_controls() {
+        let mut index = SettingsSearchIndex::default();
+        let order = ["global", SYSTEM_PAGE, "trigger", "menu_global"].map(str::to_owned);
+        for id in &order {
+            index_settings_schema(&mut index, id, "", &schema(id));
+        }
+        assert_eq!(
+            index.matches(page_label("global").unwrap(), &order).len(),
+            2
+        );
+        assert_eq!(index.matches("开机启动", &order)[0].config_id, SYSTEM_PAGE);
+        assert_eq!(
+            index.matches(tr("触发", "Triggers"), &order)[0].config_id,
+            "trigger"
+        );
+        assert!(index.matches("ShowSettingItem", &order).is_empty());
+        let explorer = main_page_search_schema("user").unwrap();
+        index.upsert("user", "", &explorer);
+        assert!(
+            index.matches(tr("排除目录", "Excluded folders"), &["user".into()])[0]
+                .field_keys
+                .contains("exclusions")
+        );
+    }
+}

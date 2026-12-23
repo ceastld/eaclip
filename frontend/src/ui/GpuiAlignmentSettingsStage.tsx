@@ -32,7 +32,7 @@ const PAGES: Page[] = [
       description: ["便捷粘贴在此秒数内再次打开时保留选中项；超时后回到第一项。", "Keep the selection when reopening quick paste within this many seconds; after that, return to the first item."] }
   ] },
   { id: "clip", label: ["剪贴板", "Clipboard"], icon: "clipboard", group: ["控制", "Behavior"], fields: [
-    { id: "DismissBehavior", label: ["隐藏方式", "Hide mode"], kind: "choice", value: "edgeHide" },
+    { id: "DismissBehavior", label: ["隐藏方式", "Hide mode"], kind: "choice", value: "hide" },
     { id: "ClipListExecuteMode", label: ["粘贴方式", "Paste on"], kind: "choice", value: 1 },
     { id: "EnableNoFocusMode", label: ["无焦点模式", "Keep app focus"], kind: "toggle", value: true,
       description: ["开启时剪贴板窗口不抢焦点即可输入；关闭后打开窗口会激活并聚焦搜索框。", "Allow typing without taking focus. When off, opening the window activates it and focuses search."] },

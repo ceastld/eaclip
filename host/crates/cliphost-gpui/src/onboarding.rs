@@ -5,7 +5,7 @@ use crate::{
     preview::{DesignTokens, ThemeTokens, TOKENS_JSON},
     view::{color, history_click_action},
 };
-use cliphost_core::{global_hotkey, i18n::tr, paths::AppPaths, HostState};
+use cliphost_core::{global_hotkey, i18n::tr, paths::AppPaths, DismissBehavior, HostState};
 use gpui::{
     div, prelude::*, px, size, App, Bounds, Context, Div, FocusHandle, FontWeight, KeyDownEvent, Window,
     WindowBounds, WindowOptions,
@@ -54,6 +54,7 @@ struct Choices {
     theme: String,
     launch: bool,
     shortcut: String,
+    dismiss: DismissBehavior,
     mode: i64,
 }
 
@@ -67,7 +68,7 @@ fn validate_shortcut(chord: &str, statuses: &Value) -> Result<String, &'static s
         return Err(tr("请搭配 Ctrl、Alt 或 Win 键。", "Include Ctrl, Alt or Win."));
     }
     if chord == global_hotkey::WIN_V_CHORD {
-        return Err(tr("请在「设置 → 触发」中单独开启 Win + V。", "Enable Win + V in Settings → Triggers."));
+        return Err(tr("请在「设置 → 快捷键与唤起」中单独开启 Win + V。", "Enable Win + V in Settings → Shortcuts."));
     }
     if statuses
         .as_array()
@@ -95,6 +96,7 @@ impl Choices {
             theme: config["uiThemeMode"].as_str().unwrap_or("auto").to_lowercase(),
             launch,
             shortcut: binding(&statuses).and_then(|s| s["chord"].as_str()).unwrap_or_default().into(),
+            dismiss: DismissBehavior::parse(config["dismissBehavior"].as_str().unwrap_or_default()),
             mode: config["clipListExecuteMode"].as_i64().unwrap_or(1),
         })
     }
@@ -137,9 +139,18 @@ impl Choices {
             host.settings_form_update(&json!({"configId":"global","values":patch}))
                 .map_err(|e| (Step::Welcome, e))?;
         }
+        let mut clip = serde_json::Map::new();
+        let changed_dismiss = self.dismiss != original.dismiss;
+        if changed_dismiss {
+            clip.insert("DismissBehavior".into(), json!(self.dismiss.as_str()));
+        }
         if self.mode != original.mode {
-            host.settings_form_update(&json!({"configId":"clip","values":{"ClipListExecuteMode":self.mode}}))
-                .map_err(|e| (Step::Paste, e))?;
+            clip.insert("ClipListExecuteMode".into(), json!(self.mode));
+        }
+        if !clip.is_empty() {
+            let step = if changed_dismiss { Step::Shortcut } else { Step::Paste };
+            host.settings_form_update(&json!({"configId":"clip","values":clip}))
+                .map_err(|e| (step, e))?;
         }
         Ok(())
     }
@@ -180,6 +191,7 @@ pub(crate) fn open(host: Arc<HostState>, first_run: bool, cx: &mut App) -> Resul
             WindowOptions {
                 titlebar: None,
                 focus: false,
+                show: !(cfg!(debug_assertions) && cliphost_core::is_headless()),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(520.), px(360.))),
                 ..Default::default()
@@ -218,13 +230,25 @@ pub(crate) fn open(host: Arc<HostState>, first_run: bool, cx: &mut App) -> Resul
         .map_err(|e| e.to_string())?;
     handle
         .update(cx, |_, window, _| {
-            let result = crate::platform::present_setup(window);
+            let result = if cfg!(debug_assertions) && cliphost_core::is_headless() {
+                crate::platform::set_no_activate(window, true)
+                    .and_then(|_| crate::platform::show_no_activate(window))
+            } else {
+                crate::platform::present_setup(window)
+            };
             if result.is_err() {
                 window.remove_window();
             }
             result
         })
         .map_err(|e| e.to_string())?
+}
+
+#[cfg(debug_assertions)]
+pub fn show_onboarding_visual(host: Arc<HostState>, cx: &mut App) -> gpui::AnyWindowHandle {
+    assert!(cliphost_core::is_headless());
+    open(host, true, cx).expect("create disposable setup window");
+    cx.windows().into_iter().find(|h| h.downcast::<Setup>().is_some()).expect("setup window")
 }
 
 impl Setup {
