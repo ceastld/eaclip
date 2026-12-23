@@ -9,21 +9,51 @@ const BITIFUL: &str = "https://quicker-pkgs.s3.bitiful.net";
 const GITHUB: &str = "https://api.github.com/repos/ceastld/eaclip/releases/latest";
 const UPDATE_API: &str = "https://update.alinko.cc/eaclip/version.json";
 
-fn allowed_url(value: &url::Url) -> bool {
+const CNB_DOWNLOAD: &str = "https://cnb.cool/alinko-downloads/eaclip/-/releases/download/";
+
+// Every metadata source validates the version before we derive the two ZIPs.
+// Keep the public manifest readable by clients that only understand GitHub and Bitiful.
+fn archive_urls(version: &str) -> Vec<String> {
+    let path = format!("rust-v{version}/eaclip-{version}-windows-x64.zip");
+    vec![
+        format!("{CNB_DOWNLOAD}{path}"),
+        format!("https://github.com/ceastld/eaclip/releases/download/{path}"),
+    ]
+}
+
+fn trusted_https(value: &url::Url) -> bool {
     value.scheme() == "https"
         && value.username().is_empty()
         && value.password().is_none()
         && value.port().is_none_or(|p| p == 443)
-        && matches!(
-            value.host_str(),
-            Some(
-                "update.alinko.cc"
-                    | "quicker-pkgs.s3.bitiful.net"
-                    | "api.github.com"
-                    | "github.com"
-                    | "release-assets.githubusercontent.com"
-                    | "objects.githubusercontent.com"
-            )
+}
+
+fn allowed_url(value: &url::Url) -> bool {
+    trusted_https(value)
+        && (value.as_str().starts_with(CNB_DOWNLOAD)
+            || matches!(
+                value.host_str(),
+                Some(
+                    "update.alinko.cc"
+                        | "quicker-pkgs.s3.bitiful.net"
+                        | "api.github.com"
+                        | "github.com"
+                        | "release-assets.githubusercontent.com"
+                        | "objects.githubusercontent.com"
+                )
+            ))
+}
+
+fn allowed_redirect(origin: &url::Url, target: &url::Url) -> bool {
+    if origin.as_str().starts_with(CNB_DOWNLOAD) {
+        return trusted_https(target)
+            && target.host_str() == Some("asset.cnb.cool")
+            && target.path().starts_with("/assets/");
+    }
+    allowed_url(target)
+        && !matches!(
+            target.host_str(),
+            Some("cnb.cool" | "quicker-pkgs.s3.bitiful.net")
         )
 }
 
@@ -36,7 +66,12 @@ fn client(timeout: Duration) -> Result<Client> {
         .connect_timeout(Duration::from_secs(12))
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 5 || !allowed_url(attempt.url()) {
+            if attempt.previous().len() >= 5
+                || !attempt
+                    .previous()
+                    .first()
+                    .is_some_and(|origin| allowed_redirect(origin, attempt.url()))
+            {
                 attempt.error("更新源重定向不可信")
             } else {
                 attempt.follow()
@@ -89,19 +124,9 @@ fn api_release(client: &Client) -> Result<OfficialRelease> {
             parse_sums(&sums, &stem)?[&format!("{stem}.zip")].clone()
         }
     };
-    let github = format!(
-        "https://github.com/ceastld/eaclip/releases/download/rust-v{}/{stem}.zip",
-        manifest.release
-    );
-    let domestic = format!("{BITIFUL}/eaclip/rust-v{}/{stem}.zip", manifest.release);
-    let alternate = if manifest.download_url == github {
-        domestic
-    } else {
-        github
-    };
     Ok(OfficialRelease {
         version: manifest.version,
-        download_urls: vec![manifest.download_url, alternate],
+        download_urls: archive_urls(&manifest.release),
         sha256,
         size: manifest.size,
         release_url: format!(
@@ -140,12 +165,7 @@ fn domestic_from_pointer(client: &Client, pointer: Pointer) -> Result<OfficialRe
     let sums = parse_sums(&sums, &stem)?;
     Ok(OfficialRelease {
         version: pointer.version,
-        download_urls: vec![
-            format!("{base}.zip"),
-            format!(
-                "https://github.com/ceastld/eaclip/releases/download/rust-v{version}/{stem}.zip"
-            ),
-        ],
+        download_urls: archive_urls(&version),
         sha256: sums[&format!("{stem}.zip")].clone(),
         size: None,
         release_url: format!("https://github.com/ceastld/eaclip/releases/tag/rust-v{version}"),
@@ -250,7 +270,7 @@ fn parse_github(release: GithubRelease) -> Result<OfficialRelease> {
     }
     Ok(OfficialRelease {
         version: format!("{version}.0"),
-        download_urls: vec![format!("{BITIFUL}/eaclip/rust-v{version}/{name}"), address],
+        download_urls: archive_urls(version),
         sha256: hash.to_lowercase(),
         size: Some(asset.size),
         release_url,
@@ -264,44 +284,28 @@ pub fn check_official_release() -> Result<OfficialRelease> {
     let client = client(Duration::from_secs(12))?;
     with_fallbacks(
         || api_release(&client),
-        || domestic_release(&client),
         || github_release(&client),
+        || domestic_release(&client),
     )
 }
 
 fn with_fallbacks(
     api: impl FnOnce() -> Result<OfficialRelease>,
-    domestic: impl FnOnce() -> Result<OfficialRelease>,
     github: impl FnOnce() -> Result<OfficialRelease>,
+    domestic: impl FnOnce() -> Result<OfficialRelease>,
 ) -> Result<OfficialRelease> {
     let api_error = match api() {
         Ok(release) => return Ok(release),
         Err(error) => error,
     };
-    match domestic() {
+    match github() {
         Ok(release) => Ok(release),
-        Err(domestic) => github().map_err(|github| {
+        Err(github) => domestic().map_err(|domestic| {
             invalid(format!(
-                "检查更新失败。版本API：{api_error}；国内源：{domestic}；GitHub：{github}"
+                "检查更新失败。版本API：{api_error}；GitHub：{github}；国内源：{domestic}"
             ))
         }),
     }
-}
-
-pub(crate) fn check_for_version(current: &str) -> Result<OfficialRelease> {
-    let domestic = check_official_release()?;
-    if Version::parse(&domestic.version)? > Version::parse(current)? || domestic.source != "Bitiful"
-    {
-        return Ok(domestic);
-    }
-    // A mirror may lag when a release deliberately skips its upload. Failure
-    // of this supplementary check does not make the domestic source unusable.
-    if let Ok(github) = github_release(&client(Duration::from_secs(8))?) {
-        if Version::parse(&github.version)? > Version::parse(&domestic.version)? {
-            return Ok(github);
-        }
-    }
-    Ok(domestic)
 }
 
 pub(crate) fn download_archive(
@@ -409,6 +413,36 @@ mod tests {
     }
 
     #[test]
+    fn free_archive_order_and_scoped_cnb_redirects() {
+        let urls = archive_urls("0.32.24");
+        assert_eq!(urls, [
+            "https://cnb.cool/alinko-downloads/eaclip/-/releases/download/rust-v0.32.24/eaclip-0.32.24-windows-x64.zip",
+            "https://github.com/ceastld/eaclip/releases/download/rust-v0.32.24/eaclip-0.32.24-windows-x64.zip",
+        ]);
+        let url = |s: &str| url::Url::parse(s).unwrap();
+        let cnb = url(&urls[0]);
+        let asset = url("https://asset.cnb.cool/assets/t/archive");
+        assert!(allowed_url(&cnb));
+        assert!(allowed_redirect(&cnb, &asset));
+        assert!(!allowed_url(&asset));
+        assert!(!allowed_redirect(&url(UPDATE_API), &asset));
+        assert!(!allowed_redirect(&url(UPDATE_API), &cnb));
+        assert!(!allowed_url(&url(
+            "https://cnb.cool/other/eaclip/-/releases/download/file.zip"
+        )));
+        for target in [
+            "http://asset.cnb.cool/assets/a",
+            "https://asset.cnb.cool.example.org/assets/a",
+            "https://asset.cnb.cool:444/assets/a",
+            "https://x@asset.cnb.cool/assets/a",
+            "https://asset.cnb.cool/other/a",
+            "https://quicker-pkgs.s3.bitiful.net/eaclip/file.zip",
+        ] {
+            assert!(!allowed_redirect(&cnb, &url(target)), "{target}");
+        }
+    }
+
+    #[test]
     fn api_manifest_accepts_deployed_schema_and_inline_hash() {
         let mut manifest = api_manifest();
         assert_eq!(
@@ -459,29 +493,29 @@ mod tests {
     fn api_success_does_not_query_legacy_sources_and_failure_falls_back() {
         let release = with_fallbacks(
             || Ok(fake_release("Cloudflare")),
-            || panic!("successful API must not query Bitiful"),
             || panic!("successful API must not query GitHub"),
+            || panic!("successful API must not query Bitiful"),
         )
         .unwrap();
         assert_eq!(release.source, "Cloudflare");
         let release = with_fallbacks(
             || Err(invalid("API unavailable")),
-            || Ok(fake_release("Bitiful")),
-            || panic!("successful Bitiful fallback must not query GitHub"),
-        )
-        .unwrap();
-        assert_eq!(release.source, "Bitiful");
-        let release = with_fallbacks(
-            || Err(invalid("API unavailable")),
-            || Err(invalid("Bitiful unavailable")),
             || Ok(fake_release("GitHub")),
+            || panic!("successful GitHub fallback must not query Bitiful"),
         )
         .unwrap();
         assert_eq!(release.source, "GitHub");
+        let release = with_fallbacks(
+            || Err(invalid("API unavailable")),
+            || Err(invalid("GitHub unavailable")),
+            || Ok(fake_release("Bitiful")),
+        )
+        .unwrap();
+        assert_eq!(release.source, "Bitiful");
         let error = with_fallbacks(
             || Err(invalid("API unavailable")),
-            || Err(invalid("Bitiful unavailable")),
             || Err(invalid("GitHub unavailable")),
+            || Err(invalid("Bitiful unavailable")),
         )
         .unwrap_err()
         .to_string();

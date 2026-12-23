@@ -64,6 +64,19 @@ GPUI 版本**不需要 WebView2**，也不需要 .NET 运行时。**不安装 Qu
 
 ## 升级
 
+[查看最新正式版](https://github.com/ceastld/eaclip/releases/latest) · [GitHub 历史版本](https://github.com/ceastld/eaclip/releases) · [CNB 国内镜像](https://cnb.cool/alinko-downloads/eaclip/-/releases) · [线上更新清单](https://update.alinko.cc/eaclip/version.json)
+
+**检查版本**时只读取一份小清单。清单里的 `downloadUrl` 和 `sha256SumsUrl` 指向 GitHub，兼容已安装的旧客户端。
+
+**点击「更新并重启」后**，下载顺序取决于正在运行的版本。
+
+- 0.32.24 使用清单中的 GitHub 便携 ZIP，下载失败时仍会尝试原有的 Bitiful 备用地址。
+- 支持 CNB 的新版客户端优先下载 [CNB](https://cnb.cool/alinko-downloads/eaclip/-/releases) 上同标签、同文件名的便携 ZIP。镜像暂未同步、下载失败或校验不通过时，改从 GitHub 下载。两处都使用同一份 SHA-256 校验，校验失败的文件不会安装。
+
+在 CNB 手动下载时，选择 `eaclip-<版本>-windows-x64.zip`。名称以 `ClipHostRust` 开头的是 Quicker 宿主依赖包。
+
+### 升级方式
+
 - 用 Quicker 安装的，也通过 eaclip 的「关于与更新」检查并安装宿主新版。
 - 用独立安装包安装的，可以从托盘退出程序，再运行新版安装包。
 - 0.32.0 起可在 **设置 → 关于与更新** 检查新版本，点击 **更新并重启** 后在当前程序目录完成升级。自动检查不自动下载或安装。

@@ -15,7 +15,7 @@ Rust 源码、用户文档和发布说明在 eaclip 同一仓库评审。修改�
 自动流程不会移动或重复发布已有标签。若已建标签但调度失败，先核对标签提交、任务队列、草稿与远端分发状态。尚未开始分发时，可用以下命令恢复同样的软件更新渠道，替换其中的版本号。已开始分发的运行应保留原始产物和回执，只重跑失败的分发或发布任务。
 
 ```powershell
-gh workflow run rust-release.yml --ref rust-vX.Y.Z -f publish=true -f architectures=x64 -f draft=false -f upload_bitiful=true -f mirror_host_dependencies=false -f publish_quicker=false
+gh workflow run rust-release.yml --ref rust-vX.Y.Z -f publish=true -f architectures=x64 -f draft=false -f upload_cnb=true -f upload_bitiful=true -f mirror_host_dependencies=false -f publish_quicker=false
 ```
 
 ## Quicker 安装入口
@@ -53,9 +53,9 @@ gh workflow run rust-release.yml --ref rust-vX.Y.Z -f publish=true -f architectu
 
 常规 x64 软件发布在 GitHub 附件复核通过后启动以下任务。
 
-- `notify-update-api` 通知 `app-updates` 并回读公开版本清单。ZIP 摘要、大小和下载地址匹配后即可确认客户端能检查到更新。镜像未就绪时先使用 GitHub，客户端检查频率不变。
+- `notify-update-api` 通知 `app-updates` 并回读公开版本清单。ZIP 摘要、大小和下载地址匹配后即可确认客户端能检查到更新。清单中的 ZIP 和校验文件固定使用 GitHub Release 地址，保持旧客户端兼容。
 - `mirror` 核对标签提交、原始构建附件和公开 Release 的摘要。安装包与便携包并行上传，各自回读校验后再上传对应校验文件。镜像失败时已公开的 GitHub 下载仍可使用，发布工作流会报告失败。
-- 两者成功后，`refresh-mirror` 检查清单，仍在使用 GitHub 时再通知一次，并确认 ZIP 和校验文件地址都已切换到 Bitiful。清单已指向校验通过的镜像或已验证的更高版本时跳过重复通知。
+- `mirror-cnb` 复核并同步便携 ZIP 和 Quicker 依赖 ZIP。支持 CNB 的客户端根据已验证的版本号构造同名下载地址，优先尝试 CNB，其次是 GitHub。镜像同步无需改写更新清单。
 
 若镜像失败，核对回执后在原运行中单独重跑 `mirror`，沿用同一次构建的附件。已存在且一致的文件会跳过，内容冲突时停止写入。若通知超时，先检查更新服务运行记录，恢复后只重跑失败的通知任务。保留已发布文件和原始构建，避免重跑整个工作流。
 
@@ -63,9 +63,9 @@ gh workflow run rust-release.yml --ref rust-vX.Y.Z -f publish=true -f architectu
 
 GitHub Release 为每个所选架构提供便携 ZIP、构建信息与便携校验文件、独立 CLI 及其摘要，以及 `eaclip-<版本>-windows-<架构>-setup.exe` 和对应的 `-setup.sha256`。Windows runner 使用 Inno Setup 6 打包。Defender 扫描安装 EXE 和三种 ZIP，发布任务校验附件摘要，上传后下载复核。
 
-公开发布默认启用 `upload_bitiful`。在 eaclip 的 Actions Secrets 配置 `BITIFUL_ACCESS_KEY`、`BITIFUL_SECRET_KEY`、`BITIFUL_BUCKET_NAME`。选择其他架构或同时分发 Quicker 依赖时仍先完成所选分发，再公开 GitHub Release。启用宿主依赖镜像时，先上传和回读便携及安装附件，再分发宿主依赖 ZIP 和推进其 Bitiful 版本指针。镜像附件位于 `eaclip/rust-v<版本>/`。更新 API 对照已发布 GitHub Release 的摘要验证 Bitiful ZIP 和校验文件，验证通过后将 Bitiful 作为软件内更新首选，GitHub 作为后备。
+公开发布默认启用 `upload_bitiful`。在 eaclip 的 Actions Secrets 配置 `BITIFUL_ACCESS_KEY`、`BITIFUL_SECRET_KEY`、`BITIFUL_BUCKET_NAME`。选择其他架构或同时分发 Quicker 依赖时仍先完成所选分发，再公开 GitHub Release。启用宿主依赖镜像时，先上传和回读便携及安装附件，再分发宿主依赖 ZIP 和推进其 Bitiful 版本指针。镜像附件位于 `eaclip/rust-v<版本>/`。Bitiful 保留给旧客户端和独立分发渠道。0.32.24 在清单指定的 GitHub 下载失败后仍会尝试 Bitiful。
 
-手动补传已发布版本时，从对应 Actions run 取回原资产、相关回执和 Defender 记录。核验标签 SHA 与摘要后，使用 `Publish-GitHubAssetsToBitiful.ps1` 上传原附件，有原始安装附件时传入 `-IncludeInstallers`。仅在需要补传宿主依赖时，使用 `Import-PreparedPublication.ps1` 校验并重定位宿主依赖，再通过 `Publish-Dependency.ps1 -UploadPrepared -OssOnly` 补传 Bitiful。镜像回读通过后可从 eaclip 主分支手动运行 **Notify update API**，输入原 Release 标签并勾选 `prefer_mirror` 以刷新和验证镜像地址。
+手动补传已发布版本时，从对应 Actions run 取回原资产、相关回执和 Defender 记录。核验标签 SHA 与摘要后，使用 `Publish-GitHubAssetsToBitiful.ps1` 上传原附件，有原始安装附件时传入 `-IncludeInstallers`。仅在需要补传宿主依赖时，使用 `Import-PreparedPublication.ps1` 校验并重定位宿主依赖，再通过 `Publish-Dependency.ps1 -UploadPrepared -OssOnly` 补传 Bitiful。如需补发版本通知，从 eaclip 主分支手动运行 **Notify update API** 并输入原 Release 标签，核对[公开清单](https://update.alinko.cc/eaclip/version.json)中的 GitHub 链接和摘要。
 
 官方与镜像分发在上传前都按架构导入。手工补传单架构宿主时，给 `Import-PreparedPublication.ps1` 同时传入 `-ExpectedVersion`（四段版本）和 `-ExpectedArchitecture x64` 或 `-ExpectedArchitecture arm64`。本地校验只接受一个对应架构的宿主包，核对版本清单、ZIP 内构建信息和文件摘要。失败时保留原回执。未指定架构的通用导入仍可处理旧包、启动器和组合包。可运行 `pwsh ./host/scripts/Test-NextPackage.ps1` 离线验证。
 

@@ -24,7 +24,7 @@ class NotificationTests(unittest.TestCase):
                         "digest": "sha256:" + "a" * 64}
                        for suffix in (".zip", ".SHA256SUMS.txt", ".build-info.json")],
         }
-        url = f"https://quicker-pkgs.s3.bitiful.net/eaclip/{self.tag}/{self.stem}"
+        url = f"https://github.com/ceastld/eaclip/releases/download/{self.tag}/{self.stem}"
         self.manifest = {
             "product": "eaclip", "release": "0.32.11", "version": "0.32.11.0",
             "size": 321, "sha256": "a" * 64, "downloadUrl": url + ".zip",
@@ -32,39 +32,22 @@ class NotificationTests(unittest.TestCase):
         }
         env = patch("notify_update_api.os.environ", {
             "RELEASE_TAG": self.tag, "GH_TOKEN": "reader", "DISPATCH_TOKEN": "sender",
-            "PREFER_MIRROR": "false",
         })
         env.start()
         self.addCleanup(env.stop)
 
     @patch("notify_update_api.time.sleep")
     @patch("notify_update_api.urlopen")
-    def test_first_notification_accepts_github_then_refresh_waits_for_verified_mirror(self, fetch, sleep):
-        base = f"https://github.com/ceastld/eaclip/releases/download/{self.tag}/{self.stem}"
-        github = dict(self.manifest, downloadUrl=base + ".zip", sha256SumsUrl=base + ".SHA256SUMS.txt")
-        fetch.side_effect = [response(self.release), response(), response(github)]
-        notify.main()
-        sleep.assert_not_called()
-        fetch.reset_mock()
-        fetch.side_effect = [response(self.release), response(github), response(), response(github),
+    def test_waits_for_both_github_links_and_verified_bytes(self, fetch, sleep):
+        old = f"https://quicker-pkgs.s3.bitiful.net/eaclip/{self.tag}/{self.stem}"
+        stale = dict(self.manifest, downloadUrl=old + ".zip", sha256SumsUrl=old + ".SHA256SUMS.txt")
+        fetch.side_effect = [response(self.release), response(), response(stale),
+                             response(dict(self.manifest, sha256SumsUrl=stale["sha256SumsUrl"])),
                              response(dict(self.manifest, sha256="0" * 64)), response(self.manifest)]
-        with patch.dict(notify.os.environ, PREFER_MIRROR="true"):
-            notify.main()
+        notify.main()
         self.assertEqual([c.args[0].get_method() for c in fetch.call_args_list],
-                         ["GET", "GET", "POST", "GET", "GET", "GET"])
-        self.assertEqual(sleep.call_count, 2)
-
-    @patch.dict("notify_update_api.os.environ", PREFER_MIRROR="true")
-    @patch("notify_update_api.urlopen")
-    def test_refresh_skips_already_mirrored_and_verified_newer_versions(self, fetch):
-        newer = json.loads(json.dumps(self.release).replace("0.32.11", "0.32.12"))
-        manifest = json.loads(json.dumps(self.manifest).replace("0.32.11", "0.32.12"))
-        fetch.side_effect = [response(self.release), response(self.manifest),
-                             response(self.release), response(manifest), response(newer)]
-        notify.main()
-        notify.main()
-        self.assertEqual(fetch.call_count, 5)
-        self.assertTrue(all(c.args[0].get_method() == "GET" for c in fetch.call_args_list))
+                         ["GET", "POST", "GET", "GET", "GET", "GET"])
+        self.assertEqual(sleep.call_count, 3)
 
     @patch("notify_update_api.time.sleep")
     @patch("notify_update_api.urlopen")

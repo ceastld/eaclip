@@ -182,7 +182,9 @@ def upload(token, release_id, expected):
 
 def mirror_assets(assets, token, tag, latest, title, verify_only):
     release = None if verify_only else get_release(token, tag, latest, title)
-    existing = {item["name"] for item in release.get("assets", [])} if release else set()
+    # A newly created release may report null until the first asset is registered.
+    registered = release.get("assets") if release else None
+    existing = {item["name"] for item in registered or []}
     for item in assets:
         url = f"{CNB_SITE}/download/{tag}/{item.name}"
         status = "verified" if verify_only else "reused"

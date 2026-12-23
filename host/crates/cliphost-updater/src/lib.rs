@@ -174,7 +174,7 @@ impl UpdateService {
     }
 
     fn check_inner(&self) -> Result<UpdateSnapshot> {
-        let release = download::check_for_version(&self.config.current_version)?;
+        let release = download::check_official_release()?;
         self.record_release(release)
     }
 

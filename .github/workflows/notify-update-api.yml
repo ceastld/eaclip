@@ -7,18 +7,11 @@ on:
         description: 'Existing published Rust release tag'
         required: true
         type: string
-      prefer_mirror:
-        description: 'Refresh and verify the Bitiful URLs after mirroring'
-        type: boolean
-        default: false
   workflow_call:
     inputs:
       release_tag:
         required: true
         type: string
-      prefer_mirror:
-        type: boolean
-        default: false
     secrets:
       APP_UPDATES_DISPATCH_TOKEN:
         required: true
@@ -41,7 +34,6 @@ jobs:
       - name: Notify app-updates and confirm the public x64 manifest
         env:
           RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
-          PREFER_MIRROR: ${{ inputs.prefer_mirror || false }}
           GH_TOKEN: ${{ github.token }}
           DISPATCH_TOKEN: ${{ secrets.APP_UPDATES_DISPATCH_TOKEN }}
         run: python3 host/scripts/notify_update_api.py

@@ -28,7 +28,7 @@ class MirrorAssetsTest(unittest.TestCase):
 
     @patch("mirror_cnb_release.time.sleep")
     @patch("mirror_cnb_release.upload")
-    @patch("mirror_cnb_release.get_release", return_value={"id": "r1", "assets": []})
+    @patch("mirror_cnb_release.get_release", return_value={"id": "r1", "assets": None})
     @patch("mirror_cnb_release.verify_public", side_effect=[False, False, True])
     def test_missing_attachment_is_uploaded_once_then_verified(self, verify, _release, upload, _sleep):
         self.assertEqual(self.mirror()[0]["status"], "uploaded")

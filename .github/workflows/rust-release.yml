@@ -711,7 +711,8 @@ jobs:
           retention-days: 14
 
   mirror-cnb:
-    if: github.event_name == 'workflow_dispatch' && inputs.publish && !inputs.draft && inputs.upload_cnb
+    # A software-only release skips distribute. Gate this on the verified publication itself.
+    if: always() && !cancelled() && needs.publish.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.publish && !inputs.draft && inputs.upload_cnb
     needs: publish
     permissions:
       contents: read
@@ -838,13 +839,3 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 14
-
-  refresh-mirror:
-    needs: [publish, notify-update-api, mirror]
-    if: always() && !cancelled() && needs.publish.result == 'success' && needs.notify-update-api.result == 'success' && needs.mirror.result == 'success'
-    uses: ./.github/workflows/notify-update-api.yml
-    with:
-      release_tag: ${{ needs.publish.outputs.tag }}
-      prefer_mirror: true
-    secrets:
-      APP_UPDATES_DISPATCH_TOKEN: ${{ secrets.APP_UPDATES_DISPATCH_TOKEN }}
