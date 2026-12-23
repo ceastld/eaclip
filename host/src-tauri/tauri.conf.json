@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "ClipHost Tauri",
+  "productName": "EaClip",
   "version": "0.31.10",
   "identifier": "net.getquicker.cliphost.tauri",
   "build": {
@@ -12,7 +12,7 @@
         {
         "label": "clipboard",
         "create": false,
-        "title": "ClipHost (Tauri)",
+        "title": "EaClip",
         "width": 420,
         "height": 760,
         "decorations": false,
@@ -63,7 +63,7 @@
       {
         "label": "main",
         "create": false,
-        "title": "ClipHost",
+        "title": "EaClip",
         "width": 760,
         "height": 580,
         "minWidth": 680,

@@ -560,7 +560,7 @@ impl Render for HomeSettingsPage {
         let header = rsx! {
             <div w_full flex_none flex flex_wrap items_center justify_between gap={px(8.0)}>
                 <div flex items_center flex_wrap gap={px(10.0)}>
-                    <div text_size={px(18.0)} font_weight={FontWeight::SEMIBOLD}>{"ClipHost"}</div>
+                    <div text_size={px(18.0)} font_weight={FontWeight::SEMIBOLD}>{"EaClip"}</div>
                     {widgets::description(palette).child(version)}
                     <div h={px(20.0)} px={px(8.0)} flex items_center gap={px(5.0)} rounded_full
                         bg={color(&t.accent).opacity(0.12)} text_size={px(11.0)}
@@ -686,7 +686,7 @@ impl Render for HomeSettingsPage {
                 .child(self.button("home-copy-log", tr("复制日志", "Copy log"), false, &t, palette)
                     .on_click(cx.listener(|this, _, window, cx| this.copy_log(window, cx))))
                 .into_any_element()),
-            row(tr("重启或退出剪贴板", "Restart or quit ClipHost"), rsx! { <div flex flex_wrap justify_end gap={px(6.0)} /> }
+            row(tr("重启或退出剪贴板", "Restart or quit EaClip"), rsx! { <div flex flex_wrap justify_end gap={px(6.0)} /> }
                 .child(self.button("home-restart", tr("重启", "Restart"), false, &t, palette)
                     .on_click(cx.listener(|this, _, window, cx| this.host_command("restart", window, cx))))
                 .child(self.button("home-exit", tr("退出", "Exit"), true, &t, palette)

@@ -1041,7 +1041,7 @@ impl ManagementWindow {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    window.set_window_title(tr("ClipHost 管理", "ClipHost"));
+                    window.set_window_title(tr("EaClip 管理", "EaClip"));
                     #[cfg(windows)]
                     if let Ok(hwnd) = crate::platform::hwnd(window) {
                         host.set_main_hwnd(hwnd.0 as isize);
@@ -1251,7 +1251,7 @@ impl Render for ManagementWindow {
                     .child(
                         rsx! {
                             <div text_size={px(12.)} text_color={color(&t.text_secondary)}>
-                                {tr("ClipHost 管理", "ClipHost")}
+                                {tr("EaClip 管理", "EaClip")}
                             </div>
                         },
                     )

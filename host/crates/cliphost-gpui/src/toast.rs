@@ -737,8 +737,8 @@ impl CopyToastOverlay {
                         },
                         |window, cx| {
                             window.set_window_title(tr(
-                                "ClipHost GPUI · 复制提示",
-                                "ClipHost GPUI · Copy notification",
+                                "EaClip · 复制提示",
+                                "EaClip · Copy notification",
                             ));
                             cx.new(|cx| Self::new(window_host, tokens.clone(), dark, window, cx))
                         },
@@ -2054,8 +2054,8 @@ impl CopyToastOverlay {
 impl Render for CopyToastOverlay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_window_title(tr(
-            "ClipHost GPUI · 复制提示",
-            "ClipHost GPUI · Copy notification",
+            "EaClip · 复制提示",
+            "EaClip · Copy notification",
         ));
         let placement = self
             .cards

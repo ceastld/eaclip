@@ -424,7 +424,7 @@ fn clip_fields(cfg: &ClipConfigDto, filters: &[crate::dto::ClipFilterItemDto]) -
         field(
             "ShowCopyMessage",
             tr("剪贴板改变时提示", "Copy alerts"),
-            tr("ClipHost 运行时，剪贴板内容改变会显示提示。可在下方选择提示位置。", "Show a notification when the clipboard changes while ClipHost is running. Choose its position below."),
+            tr("EaClip 运行时，剪贴板内容改变会显示提示。可在下方选择提示位置。", "Show a notification when the clipboard changes while EaClip is running. Choose its position below."),
             tr("复制", "Copy"),
             "checkbox",
             9,
@@ -633,7 +633,7 @@ fn quick_paste_fields(cfg: &QuickPasteConfig, hotkeys: &GlobalHotkeys) -> Vec<Va
         enum_field(
             "MouseWheelTrigger",
             tr("鼠标侧键 + 滚轮", "Side button + wheel"),
-            tr("按住所选侧键并滚动滚轮，打开便捷粘贴并切换条目；松开侧键粘贴选中项，右键取消。未滚动的侧键单击在松开时执行原操作；滚轮手势由 ClipHost 接管。", "Hold the selected side button and scroll to open quick paste and select an item. Release to paste; right-click to cancel. A side-button click without scrolling keeps its original action."),
+            tr("按住所选侧键并滚动滚轮，打开便捷粘贴并切换条目；松开侧键粘贴选中项，右键取消。未滚动的侧键单击在松开时执行原操作；滚轮手势由 EaClip 接管。", "Hold the selected side button and scroll to open quick paste and select an item. Release to paste; right-click to cancel. A side-button click without scrolling keeps its original action."),
             tr("快捷键", "Shortcuts"),
             2,
             &cfg.mouse_wheel_trigger,
@@ -742,7 +742,7 @@ fn trigger_fields(hotkeys: &GlobalHotkeys, clip: &ClipConfigDto) -> Vec<Value> {
             let mut hotkey = field(
                 "HotkeySuperMenu",
                 tr("打开超级菜单", "Open Super menu"),
-                tr("在任意应用中直接打开超级菜单，可切换窗口、文件、收藏、书签、文本和剪贴板。无需先打开剪贴板窗口，也不依赖 Quicker。留空表示禁用。", "Open Super menu from any app, with Windows, Files, Favorites, Bookmarks, Text and Clipboard categories. ClipHost must be running; Quicker is optional. Leave blank to disable."),
+                tr("在任意应用中直接打开超级菜单，可切换窗口、文件、收藏、书签、文本和剪贴板。无需先打开剪贴板窗口，也不依赖 Quicker。留空表示禁用。", "Open Super menu from any app, with Windows, Files, Favorites, Bookmarks, Text and Clipboard categories. EaClip must be running; Quicker is optional. Leave blank to disable."),
                 tr("快捷键", "Shortcuts"),
                 "text",
                 3,
@@ -763,7 +763,7 @@ fn trigger_fields(hotkeys: &GlobalHotkeys, clip: &ClipConfigDto) -> Vec<Value> {
         field(
             "UseWinVShortcut",
             tr("使用 Win+V 打开剪贴板", "Use Win+V"),
-            tr("通过注册表禁用系统 Win+V 剪贴板历史并接管该快捷键。修改后需重启 Windows 资源管理器后生效。", "Disable Windows clipboard history through the registry and use Win+V for ClipHost. Requires restarting Windows Explorer to take effect."),
+            tr("通过注册表禁用系统 Win+V 剪贴板历史并接管该快捷键。修改后需重启 Windows 资源管理器后生效。", "Disable Windows clipboard history through the registry and use Win+V for EaClip. Requires restarting Windows Explorer to take effect."),
             tr("触发", "Triggers"),
             "boolean",
             5,
@@ -772,7 +772,7 @@ fn trigger_fields(hotkeys: &GlobalHotkeys, clip: &ClipConfigDto) -> Vec<Value> {
         field(
             "EnableVvTabTextInstruction",
             tr("文本指令 vv+Tab / vvv", "Type vv+Tab / vvv"),
-            tr("在任意输入框输入 vv 后按 Tab，或连按三次 v，自动退格删除已输入字母并显示剪贴板窗口。需 ClipHost 在运行。", "Type vv then Tab, or v three times, in any text field. ClipHost removes the typed letters and opens the clipboard window. Requires ClipHost running."),
+            tr("在任意输入框输入 vv 后按 Tab，或连按三次 v，自动退格删除已输入字母并显示剪贴板窗口。需 EaClip 在运行。", "Type vv then Tab, or v three times, in any text field. EaClip removes the typed letters and opens the clipboard window. Requires EaClip running."),
             tr("触发", "Triggers"),
             "boolean",
             6,

@@ -1,8 +1,8 @@
 [Setup]
 AppId=eaclip.ClipHostRust
-AppName=eaclip
+AppName=EaClip
 AppVersion={#ReleaseVersion}
-AppPublisher=eaclip
+AppPublisher=EaClip
 AppPublisherURL=https://github.com/ceastld/eaclip
 DefaultDirName={localappdata}\Programs\ClipHostRust
 DisableProgramGroupPage=yes
@@ -23,4 +23,4 @@ Source: "{#CliDirectory}\build-info.json"; DestDir: "{app}\cli"; Flags: ignoreve
 #endif
 
 [Icons]
-Name: "{userprograms}\eaclip"; Filename: "{app}\cliphost-app.exe"; WorkingDir: "{app}"
+Name: "{userprograms}\EaClip"; Filename: "{app}\cliphost-app.exe"; WorkingDir: "{app}"

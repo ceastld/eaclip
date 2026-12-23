@@ -6147,7 +6147,7 @@ impl Render for SuperMenuWindow {
         self.request_node_icons(cx);
         self.request_bookmark_icons(cx);
         self.request_window_thumbs(cx);
-        window.set_window_title(tr("ClipHost GPUI · 超级菜单", "ClipHost GPUI · Super menu"));
+        window.set_window_title(tr("EaClip · 超级菜单", "EaClip · Super menu"));
         let width = f32::from(window.viewport_size().width);
         let height = f32::from(window.viewport_size().height);
         let size = (width, height);

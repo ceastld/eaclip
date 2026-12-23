@@ -1,6 +1,6 @@
-# eaclip
+# EaClip
 
-eaclip 是 Windows 剪贴板管理器。这是 Rust / GPUI 版的主开发仓库，也是安装包、便携包和更新说明的发布仓库。
+EaClip 是 Windows 剪贴板管理器。这是 Rust / GPUI 版的主开发仓库，也是安装包、便携包和更新说明的发布仓库。
 
 ## 下载与版本记录
 

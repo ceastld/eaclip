@@ -1,6 +1,6 @@
 # 收藏一张 PNG 图片
 
-适用于 Windows 版 CLI 和 ClipHost 0.32.20 及以上版本。从资源管理器选图还需要 CLI 支持 `inspect-image`。请先启动自己的 ClipHost，确认它使用的数据目录。导入会保存一份图片副本，不改原文件、剪贴板或剪贴板历史。需要快捷键时可以直接跳到[配置 OmniTrigger 动作](#配置-omnitrigger-动作)。
+适用于 Windows 版 CLI 和 EaClip 0.32.20 及以上版本。从资源管理器选图还需要 CLI 支持 `inspect-image`。请先启动自己的 EaClip，确认它使用的数据目录。导入会保存一份图片副本，不改原文件、剪贴板或剪贴板历史。需要快捷键时可以直接跳到[配置 OmniTrigger 动作](#配置-omnitrigger-动作)。
 
 ## 导入示例
 

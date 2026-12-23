@@ -74,7 +74,7 @@ pub fn verb_line(mut args: impl Iterator<Item = OsString>) -> Result<String, &'s
             | "setting"
             | "menu"
     ) {
-        return Err("Expected a single supported ClipHost verb after --.");
+        return Err("Expected a single supported EaClip verb after --.");
     }
     let args: Vec<_> = args.collect();
     if name.eq_ignore_ascii_case("collect") {

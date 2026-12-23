@@ -261,7 +261,7 @@ impl HoverCard {
                     ..Default::default()
                 },
                 |window, cx| {
-                    window.set_window_title(tr("ClipHost GPUI · 悬浮预览", "ClipHost GPUI · Hover preview"));
+                    window.set_window_title(tr("EaClip · 悬浮预览", "EaClip · Hover preview"));
                     cx.new(|_| Self::new(host, tokens))
                 },
             ) {

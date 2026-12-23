@@ -235,7 +235,7 @@ fn peer(stream: &NamedPipeClient, allowed: &[HostTarget]) -> Result<(u32, PathBu
                 .eq_ignore_ascii_case(canonical.as_os_str())
         }) {
             return Err(local(format!(
-                "Unexpected ClipHost executable: {}. Use --host to explicitly select it.",
+                "Unexpected EaClip executable: {}. Use --host to explicitly select it.",
                 path.display()
             )));
         }
@@ -351,7 +351,7 @@ async fn connect(
             Err(error) if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {
                 if !launched {
                     if options.no_start {
-                        return Err(Failure::new("not_running", "ClipHost is not running.", 3));
+                        return Err(Failure::new("not_running", "EaClip is not running.", 3));
                     }
                     let host = allowed.first().ok_or_else(|| {
                         Failure::new(
@@ -378,13 +378,13 @@ fn require_image_host(info: &Value, test: bool, status: bool) -> Result<(), Fail
         || (test && info["capture_enabled"] != false)
     {
         return Err(local(
-            "ClipHost does not support favorite PNG import in the selected profile.",
+            "EaClip does not support favorite PNG import in the selected profile.",
         ));
     }
     if status
         && (info["favorite_image_status_version"] != 1 || !info["capture_enabled"].is_boolean())
     {
-        return Err(local("ClipHost does not support favorite image status."));
+        return Err(local("EaClip does not support favorite image status."));
     }
     Ok(())
 }
@@ -497,7 +497,7 @@ pub fn run(options: Options) -> Result<Value, Failure> {
                 return Err(local("The host returned an invalid version."));
             }
             let connection_ms = began.elapsed().as_secs_f64() * 1000.0;
-            let mut response = json!({"ok":true,"state":"ready","message":"ClipHost is ready.",
+            let mut response = json!({"ok":true,"state":"ready","message":"EaClip is ready.",
                 "result":{"processId":pid,"executable":image,"version":version,"started":started},
                 "connectMs":connection_ms});
             if let Some(root) = &expected_root {
@@ -516,7 +516,7 @@ pub fn run(options: Options) -> Result<Value, Failure> {
                         || !info["capture_enabled"].is_boolean())
                 {
                     return Err(local(
-                        "ClipHost does not support text favorites in this profile.",
+                        "EaClip does not support text favorites in this profile.",
                     ));
                 }
                 if favorite_command {
@@ -622,7 +622,7 @@ pub fn run(options: Options) -> Result<Value, Failure> {
                     let receipt = image.receipt(&info, read_reply(&mut stream, 3).await?)?;
                     response["result"].as_object_mut().unwrap().extend(receipt);
                     response["state"] = json!("confirmed");
-                    response["message"] = json!("ClipHost verified the favorite PNG.");
+                    response["message"] = json!("EaClip verified the favorite PNG.");
                     return Ok(response);
                 }
                 Action::Quit => ("cliphost.requestGracefulShutdown", Value::Null),
@@ -689,12 +689,12 @@ pub fn run(options: Options) -> Result<Value, Failure> {
                 submitted = false; // A definite rejection is not an ambiguous transport failure.
                 return Err(Failure::new(
                     "command_rejected",
-                    "ClipHost rejected the command.",
+                    "EaClip rejected the command.",
                     5,
                 ));
             }
             response["state"] = json!("accepted");
-            response["message"] = json!("Command accepted by ClipHost.");
+            response["message"] = json!("Command accepted by EaClip.");
             Ok(response)
         })
         .await
@@ -703,7 +703,7 @@ pub fn run(options: Options) -> Result<Value, Failure> {
         .unwrap_or_else(|_| Err(timeout()))
         .map_err(|mut error| {
             if text_command && error.code == "remote_error" {
-                error.message = "ClipHost could not verify the text favorite.".into();
+                error.message = "EaClip could not verify the text favorite.".into();
             }
             if image_status
                 && matches!(
@@ -711,7 +711,7 @@ pub fn run(options: Options) -> Result<Value, Failure> {
                     "remote_error" | crate::invocation::FAVORITE_IMAGE_REJECTED
                 )
             {
-                error.message = "ClipHost could not check the favorite image status.".into();
+                error.message = "EaClip could not check the favorite image status.".into();
             }
             error.submitted = submitted
                 && (image_import

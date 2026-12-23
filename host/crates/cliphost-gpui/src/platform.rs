@@ -676,8 +676,8 @@ fn raw_activate(hwnd: windows::Win32::Foundation::HWND) -> Result<(), String> {
     unsafe {
         if GetForegroundWindow() != hwnd && !SetForegroundWindow(hwnd).as_bool() {
             return Err(tr(
-                "Windows 未将前台焦点交给 ClipHost。",
-                "Windows did not grant foreground focus to ClipHost.",
+                "Windows 未将前台焦点交给 EaClip。",
+                "Windows did not grant foreground focus to EaClip.",
             )
             .into());
         }
@@ -693,8 +693,8 @@ fn raw_activate(hwnd: windows::Win32::Foundation::HWND) -> Result<(), String> {
             || !(info.hwndFocus == hwnd || IsChild(hwnd, info.hwndFocus).as_bool())
         {
             return Err(tr(
-                "未确认 ClipHost 的原生输入焦点。",
-                "ClipHost native input focus was not confirmed.",
+                "未确认 EaClip 的原生输入焦点。",
+                "EaClip native input focus was not confirmed.",
             )
             .into());
         }
@@ -1500,7 +1500,7 @@ unsafe fn dispatch_native(hwnd: windows::Win32::Foundation::HWND) {
             continue;
         }
         if let Err(error) = (job.callback)(hwnd) {
-            eprintln!("ClipHost native window: {error}");
+            eprintln!("EaClip native window: {error}");
             NATIVE_QUEUE.with(|queues| {
                 queues
                     .borrow_mut()

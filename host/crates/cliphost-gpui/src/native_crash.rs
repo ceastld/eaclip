@@ -61,7 +61,7 @@ mod windows_impl {
     static MESSAGE_WRITTEN: MessageStorage = MessageStorage(UnsafeCell::new([0; MESSAGE_CAPACITY]));
     static MESSAGE_UNWRITTEN: MessageStorage =
         MessageStorage(UnsafeCell::new([0; MESSAGE_CAPACITY]));
-    const TITLE: [u16; 22] = ascii_wide(b"ClipHost native error\0");
+    const TITLE: &[u16] = &ascii_wide(b"EaClip native error\0");
 
     const fn ascii_wide<const N: usize>(bytes: &[u8; N]) -> [u16; N] {
         let mut result = [0; N];
@@ -149,7 +149,7 @@ mod windows_impl {
         append_wide(
             &mut message,
             &mut position,
-            "ClipHost 遇到无法继续的原生异常。\n\n异常代码：0x".encode_utf16(),
+            "EaClip 遇到无法继续的原生异常。\n\n异常代码：0x".encode_utf16(),
         );
         let code_offset = position;
         append_wide(

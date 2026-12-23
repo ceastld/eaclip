@@ -79,7 +79,7 @@ fn wait_for_parent(parent: Parent, timeout_ms: u32) -> Result<(), String> {
         }
         match unsafe { WaitForSingleObject(handle, timeout_ms) } {
             WAIT_OBJECT_0 => Ok(()),
-            WAIT_TIMEOUT => Err("Previous ClipHost did not exit; replacement was not started.".into()),
+            WAIT_TIMEOUT => Err("Previous EaClip did not exit; replacement was not started.".into()),
             _ => Err(format!("Restart wait failed: {}", windows_core::Error::from_win32())),
         }
     })();

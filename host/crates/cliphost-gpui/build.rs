@@ -105,11 +105,11 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "FileDescription", "ClipHost\0"
+            VALUE "FileDescription", "EaClip\0"
             VALUE "FileVersion", "{major}.{minor}.{patch}.0\0"
             VALUE "InternalName", "cliphost-gpui\0"
             VALUE "OriginalFilename", "cliphost-app.exe\0"
-            VALUE "ProductName", "ClipHost\0"
+            VALUE "ProductName", "EaClip\0"
             VALUE "ProductVersion", "{major}.{minor}.{patch}.0\0"
         END
     END

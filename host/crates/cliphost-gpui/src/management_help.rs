@@ -893,7 +893,7 @@ fn software_view(page: &ManagementPage, t: &ThemeTokens) -> AnyElement {
     };
     let mut root = rsx! {
         <div flex flex_col gap={px(7.)}>
-            <div font_weight={FontWeight::SEMIBOLD}>{"ClipHost"}</div>
+            <div font_weight={FontWeight::SEMIBOLD}>{"EaClip"}</div>
         </div>
     };
     let rows = [

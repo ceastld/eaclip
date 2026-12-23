@@ -604,7 +604,7 @@ export function GpuiAlignmentLanStage({ scenario, onScenario, docked = false, se
             </div>
           </>}
       </div>
-      <p className="lan-help-text">找不到设备？确认两台设备在同一局域网、对方已开启互传，并允许 ClipHost 通过防火墙。</p>
+      <p className="lan-help-text">找不到设备？确认两台设备在同一局域网、对方已开启互传，并允许 EaClip 通过防火墙。</p>
     </section>
 
     <section className="lan-connection-section" aria-labelledby="lan-section-paired">

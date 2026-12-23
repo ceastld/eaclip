@@ -113,7 +113,7 @@ impl Options {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--help" | "-h" => {
-                    println!("ClipHost GPUI — native clipboard host\n\nDefault: real history/capture/paste, selected product data root, single instance.\n--background (start at sign-in without showing the clipboard)\n--fixture (isolated design preview, no host or capture)\n--theme dark|light --language system|zh-CN|en --appearance standard|simple (fixture only) --query TEXT --type all|text|image|file|top\n--width DIP --height DIP --no-focus\n--stress --snapshot --inspect (fixture only)\n--data-root PATH --api-port PORT\n--test-instance (requires explicit isolated data root, no shared RPC/LAN)\n--script-test-instance (Debug native explicit-root profile; private target-validated RPC only)\n--headless (isolated core testing only)\n--exit-after-ms N --report PATH (explicit QA diagnostics)");
+                    println!("EaClip — native clipboard host\n\nDefault: real history/capture/paste, selected product data root, single instance.\n--background (start at sign-in without showing the clipboard)\n--fixture (isolated design preview, no host or capture)\n--theme dark|light --language system|zh-CN|en --appearance standard|simple (fixture only) --query TEXT --type all|text|image|file|top\n--width DIP --height DIP --no-focus\n--stress --snapshot --inspect (fixture only)\n--data-root PATH --api-port PORT\n--test-instance (requires explicit isolated data root, no shared RPC/LAN)\n--script-test-instance (Debug native explicit-root profile; private target-validated RPC only)\n--headless (isolated core testing only)\n--exit-after-ms N --report PATH (explicit QA diagnostics)");
                     return Ok(None);
                 }
                 "--theme" => {
@@ -531,9 +531,9 @@ fn run() -> Result<(), String> {
                         view_options.dark
                     };
                     window.set_window_title(if matches!(model, UiModel::Live(_)) {
-                        "ClipHost GPUI"
+                        "EaClip"
                     } else {
-                        tr("ClipHost GPUI · 设计预览", "ClipHost GPUI · Design preview")
+                        tr("EaClip · 设计预览", "EaClip · Design preview")
                     });
                     cx.new(|cx| {
                         startup_diagnostics::phase("gpui.preview.construct");
@@ -661,7 +661,7 @@ fn main() {
     // The same verified package executable performs the staged replacement in
     // helper mode. Handle this before touching GPUI, product data or instances.
     if let Some(result) = cliphost_updater::maybe_apply_update_from_args() {
-        if let Err(error) = result { eprintln!("ClipHost update: {error}"); std::process::exit(1); }
+        if let Err(error) = result { eprintln!("EaClip update: {error}"); std::process::exit(1); }
         return;
     }
     startup_diagnostics::initialize();
@@ -679,7 +679,7 @@ fn main() {
     if let Err(error) = run() {
         let _ = std::io::Write::write_fmt(
             &mut std::io::stderr(),
-            format_args!("ClipHost GPUI: {error}\n"),
+            format_args!("EaClip: {error}\n"),
         );
         startup_diagnostics::run_failed(&error);
         std::process::exit(1);

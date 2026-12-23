@@ -67,7 +67,7 @@ fn excerpt(value: &str, max_chars: usize, max_lines: usize) -> (String, bool) {
 
 pub(crate) fn show_run_failure(allowed: bool, reason: &str, location: Option<&Path>, saved: bool) {
     if allowed && claim_failure_dialog() {
-        native_message_box("ClipHost 启动失败", &message(reason, None, location, saved));
+        native_message_box("EaClip 启动失败", &message(reason, None, location, saved));
     }
 }
 
@@ -80,7 +80,7 @@ pub(crate) fn show_panic(
 ) {
     if allowed && claim_failure_dialog() {
         native_message_box(
-            "ClipHost 内部错误",
+            "EaClip 内部错误",
             &message(reason, stack, location, saved),
         );
     }

@@ -608,7 +608,7 @@ pub fn run() {
     let run_started = std::time::Instant::now();
     let background_launch = cliphost_core::startup::is_background_launch(std::env::args().skip(1));
     if let Err(error) = cliphost_core::process_restart::wait_for_predecessor() {
-        eprintln!("ClipHost restart aborted: {error}");
+        eprintln!("EaClip restart aborted: {error}");
         std::process::exit(1);
     }
     if std::env::var("CLIPHOST_TAURI_ALLOW_DIALOGS").is_err() {
@@ -733,7 +733,7 @@ pub fn run() {
             });
             let vite_base = resolve_frontend_dev_base();
             if let Some(base) = vite_base.as_deref() {
-                tracing::info!("ClipHost Tauri loading Vite SPA at {base}");
+                tracing::info!("EaClip loading Vite SPA at {base}");
             }
             app.manage(WindowLoading::new(port, vite_base));
             app.manage(webview_recovery::Service::default());
@@ -1093,7 +1093,7 @@ pub fn run() {
             }
         })
         .build(context)
-        .expect("build ClipHost Tauri")
+        .expect("build EaClip")
         .run(|app, event| {
             // Rebuilding a failed browser can temporarily remove every window.
             // A tray host exits only through its explicit shutdown path.
@@ -1171,12 +1171,12 @@ fn install_tray(app: &mut tauri::App, host: &HostState) -> Result<(), Box<dyn st
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &clipboard, &favorites, &settings, &help, &quit])?;
     // A tray does not inherit the executable/window icon automatically.
-    let icon = app.default_window_icon().cloned().ok_or("Missing embedded ClipHost icon")?;
+    let icon = app.default_window_icon().cloned().ok_or("Missing embedded EaClip icon")?;
     let tray = TrayIconBuilder::with_id("main")
         .icon(icon)
         .menu(&menu)
         .show_menu_on_left_click(false)
-        .tooltip("ClipHost Tauri")
+        .tooltip("EaClip")
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => navigate(app, "/main/home"),
             "clipboard" => navigate(app, "/clipboard"),
@@ -1577,7 +1577,7 @@ fn apply_chrome(app: &tauri::AppHandle, host: &HostState, task: ChromeTask) {
         if let Err(error) = ensure_window_created(app, host, label) {
             tracing::error!(%error, label, "Host window creation failed");
             if label != "copy-toast" {
-                host.show_host_toast(&format!("窗口打开失败：{error}"), "error", Some("ClipHost"), None, None);
+                host.show_host_toast(&format!("窗口打开失败：{error}"), "error", Some("EaClip"), None, None);
             }
             return;
         }

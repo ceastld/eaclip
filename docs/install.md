@@ -1,6 +1,6 @@
 # 安装与配置
 
-适用版本：eaclip / Rust ClipHost 0.31.12 及以后（GPUI 原生界面），按 0.32.0 编写。当前最新公开版本见 [eaclip Releases](https://github.com/ceastld/eaclip/releases/latest)。
+适用版本：EaClip 0.31.12 及以后（GPUI 原生界面），按 0.32.0 编写。当前最新公开版本见 [EaClip Releases](https://github.com/ceastld/eaclip/releases/latest)。
 
 GPUI 版本**不需要 WebView2**，也不需要 .NET 运行时。**不安装 Quicker 也能使用**剪贴板历史与收藏，可通过独立安装包或便携包运行。
 
@@ -14,11 +14,11 @@ GPUI 版本**不需要 WebView2**，也不需要 .NET 运行时。**不安装 Qu
 
 1. 在 Quicker 中安装 [剪贴板](https://getquicker.net/Sharedaction?code=9ec53d43-5539-4571-6886-08d8c752bfcb)。已经安装同名动作时，直接更新原动作。
 2. 首次运行动作会安装可自更新的 x64 宿主，程序位于 `%LOCALAPPDATA%\Programs\ClipHostRust`。之后运行动作可显示或隐藏剪贴板窗口，右键菜单可打开超级菜单。
-3. 在 eaclip 的「关于与更新」中检查并安装最新版。来自剪贴板 pre、剪贴板 n10 或超级菜单 n10 的用户可以改用这一个动作。若 Legacy 仍在运行，先退出旧版再切换。
+3. 在 EaClip 的「关于与更新」中检查并安装最新版。来自剪贴板 pre、剪贴板 n10 或超级菜单 n10 的用户可以改用这一个动作。若 Legacy 仍在运行，先退出旧版再切换。
 
 ## 方式二：便携包
 
-1. 打开 [eaclip Releases](https://github.com/ceastld/eaclip/releases/latest)，下载 `eaclip-<版本>-windows-x64.zip`。
+1. 打开 [EaClip Releases](https://github.com/ceastld/eaclip/releases/latest)，下载 `eaclip-<版本>-windows-x64.zip`。
 2. 可选：用同名的 `.SHA256SUMS.txt` 核对 ZIP 的 SHA-256。
 3. **完整解压整个目录**，运行 `cliphost-app.exe`，不要单独拿出 EXE（同目录 DLL 需要保留）。
 
@@ -28,7 +28,7 @@ GPUI 版本**不需要 WebView2**，也不需要 .NET 运行时。**不安装 Qu
 
 1. 在支持独立安装包的 [eaclip Release](https://github.com/ceastld/eaclip/releases/latest) 下载 `eaclip-<版本>-windows-x64-setup.exe`。可用同名的 `-setup.sha256` 文件核对 SHA-256。
 2. 用普通用户权限运行安装包。默认目录为 `%LOCALAPPDATA%\Programs\ClipHostRust`。
-3. 安装完成后从 Windows 开始菜单打开 **eaclip**。
+3. 安装完成后从 Windows 开始菜单打开 **EaClip**。
 
 ## 首次使用引导
 
@@ -77,12 +77,12 @@ GPUI 版本**不需要 WebView2**，也不需要 .NET 运行时。**不安装 Qu
 
 ### 升级方式
 
-- 用 Quicker 安装的，也通过 eaclip 的「关于与更新」检查并安装宿主新版。
+- 用 Quicker 安装的，也通过 EaClip 的「关于与更新」检查并安装宿主新版。
 - 用独立安装包安装的，可以从托盘退出程序，再运行新版安装包。
 - 0.32.0 起可在 **设置 → 关于与更新** 检查新版本，点击 **更新并重启** 后在当前程序目录完成升级。自动检查不自动下载或安装。
 - 旧版首次升级至 0.32.0：通过 Quicker 动作，或先从托盘退出程序，再下载新版本 ZIP 完整解压替换。
 - 0.31.x 各版本说明均写明：升级**不移动用户数据**，继续读取原有历史、收藏、配置及图片目录，也不会自动迁移到实验中的新存储格式。
-- 若启动提示数据库里有尚未升级的旧表，先用 Legacy 0.8 打开原库完成旧版转换，再退出旧版并启动 eaclip。
+- 若启动提示数据库里有尚未升级的旧表，先用 Legacy 0.8 打开原库完成旧版转换，再退出旧版并启动 EaClip。
 - 从 .NET 版 ClipHost 切换后，局域网互传会使用新的设备身份和会话列表，需要重新配对。旧会话记录和已接收的文件仍保存在原数据目录。
 
 ## 数据位置
@@ -113,8 +113,8 @@ GPUI 版本**不需要 WebView2**，也不需要 .NET 运行时。**不安装 Qu
    - 如果开过 **设置 → 快捷键与唤起 → 使用 Win+V 打开剪贴板**：先关闭它，程序会恢复系统 Win+V 剪贴板历史的注册表项，并提示重启资源管理器。
 2. **退出程序**：托盘图标右键 → 退出。
 3. **卸载程序。**
-   - 独立安装版可在 **Windows 设置 → 应用 → 已安装的应用** 中卸载 **eaclip**。
-   - 通过 Quicker 安装时，如果 Windows 中没有 eaclip 卸载入口，删除 `%LOCALAPPDATA%\Programs\ClipHostRust`。
+   - 独立安装版可在 **Windows 设置 → 应用 → 已安装的应用** 中卸载 **EaClip**。
+   - 通过 Quicker 安装时，如果 Windows 中没有 EaClip 卸载入口，删除 `%LOCALAPPDATA%\Programs\ClipHostRust`。
    - 便携版：删除解压出来的整个目录。
 4. **（可选）删除数据**——删除后历史、收藏、配置无法恢复，建议先备份：
    - 数据文件夹（以 **设置 → 数据管理** 显示的位置为准，默认 `%LOCALAPPDATA%\BetterClipTauri`）。

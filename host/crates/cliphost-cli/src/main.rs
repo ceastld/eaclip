@@ -87,7 +87,7 @@ fn run(options: options::Options) -> Result<Value, Failure> {
 fn run(_: options::Options) -> Result<Value, Failure> {
     Err(Failure::new(
         "unsupported_platform",
-        "ClipHost CLI currently supports Windows.",
+        "EaClip CLI currently supports Windows.",
         6,
     ))
 }

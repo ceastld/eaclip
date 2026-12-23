@@ -1400,7 +1400,7 @@ impl HostState {
             links: Default::default(),
             identity,
             enabled: false,
-            alias: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "ClipHost-Tauri".into()),
+            alias: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "EaClip".into()),
             port: DEFAULT_LAN_PORT,
             pairing: PairingCode::fresh(),
             discovered: HashMap::new(),
@@ -2617,7 +2617,7 @@ impl HostState {
                 self.show_host_toast(
                     &crate::trf!(
                         "数据库中有 {count} 条异常记录已隔离，程序已以只读保护启动，可查看正常条目。原始数据完整保留，请修复后重启程序。",
-                        "{count} invalid database records were isolated. ClipHost started in read-only protection and can display valid items. Original data is preserved; repair it and restart ClipHost."
+                        "{count} invalid database records were isolated. EaClip started in read-only protection and can display valid items. Original data is preserved; repair it and restart EaClip."
                     ),
                     "warning", Some(tr("数据库只读保护", "Database read-only protection")), Some(12000), None,
                 );
@@ -2627,7 +2627,7 @@ impl HostState {
                 tracing::error!(%error, "Database document projection did not become available");
                 self.popup_error(tr(
                     "数据库加载失败，原始数据已保留。请检查启动日志，处理数据库问题后重启程序。",
-                    "The database could not be loaded. Original data is preserved. Check the startup log, resolve the database error, and restart ClipHost.",
+                    "The database could not be loaded. Original data is preserved. Check the startup log, resolve the database error, and restart EaClip.",
                 ));
             }
         }
@@ -2719,7 +2719,7 @@ impl HostState {
     fn restart_with_launch(&self, prefer_medium: bool, launch: impl FnOnce(bool) -> Result<(), String>) -> Value {
         self.flush_for_shutdown();
         if let Err(error) = launch(prefer_medium) {
-            tracing::warn!(%error, "ClipHost restart failed; retaining current process");
+            tracing::warn!(%error, "EaClip restart failed; retaining current process");
             self.show_host_toast("重启失败，当前程序继续运行。", "error", Some("restart"), Some(4200), None);
             return json!({ "ok": false, "restart": false, "error": error });
         }
@@ -12969,11 +12969,11 @@ impl HostState {
                 if verb == "relay-sync" { return self.relay_verb(&line); }
                 if verb == "setting" {
                     tracing::warn!(
-                        "ClipHost setting verb: unsupported page (line: {line})."
+                        "EaClip setting verb: unsupported page (line: {line})."
                     );
                 } else {
                     tracing::info!(
-                        "ClipHost verb stub: no handler for verb {verb} (line: {line}). Placeholder until routed in ClipHost."
+                        "EaClip verb stub: no handler for verb {verb} (line: {line}). Placeholder until routed in EaClip."
                     );
                 }
                 Ok(verb_ok(json!({})))

@@ -746,7 +746,7 @@ function ProductAppShell(): JSX.Element {
                       </button>
                     </div>
                     {portPickerOpen ? (
-                      <div className="app-dev-port-picker" aria-label="探测到的 ClipHost 端口">
+                      <div className="app-dev-port-picker" aria-label="探测到的 EaClip 端口">
                         {discoveredPorts.length === 0 ? (
                           <div className="app-dev-port-picker-status">未发现可用端口</div>
                         ) : (

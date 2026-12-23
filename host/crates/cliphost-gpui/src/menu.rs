@@ -344,8 +344,8 @@ impl ContextMenuPopup {
                         },
                         |window, cx| {
                             window.set_window_title(tr(
-                                "ClipHost GPUI · 菜单",
-                                "ClipHost GPUI · Menu",
+                                "EaClip · 菜单",
+                                "EaClip · Menu",
                             ));
                             cx.new(|_| Self {
                                 host: Some(host.clone()),
@@ -455,7 +455,7 @@ impl Render for ContextMenuPopup {
         if self.history.is_some() {
             return self.render_history(window, cx);
         }
-        window.set_window_title(tr("ClipHost GPUI · 菜单", "ClipHost GPUI · Menu"));
+        window.set_window_title(tr("EaClip · 菜单", "EaClip · Menu"));
         let t = self.tokens.theme(self.dark).clone();
         let content_width = self.card_width - 12.0;
         let text = color(&t.text);

@@ -59,7 +59,7 @@
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ v: 1, kind: "clipHostWindow", host: "clipboard", action: "escapeUnhandled", escapeToken })
-        }).catch(function (error) { console.error("ClipHost Escape failed", error); });
+        }).catch(function (error) { console.error("EaClip Escape failed", error); });
       }, 0);
     }, true);
   }

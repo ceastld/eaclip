@@ -323,7 +323,7 @@ async fn read_loop(
                     session.send(PipeRpcMessage::error(
                         id,
                         "remote_error",
-                        "ClipHost RPC is busy.",
+                        "EaClip RPC is busy.",
                     ));
                     continue;
                 };
@@ -352,7 +352,7 @@ async fn read_loop(
                             Err(_) => session.send(PipeRpcMessage::error(
                                 id,
                                 "remote_error",
-                                "ClipHost RPC handler failed.",
+                                "EaClip RPC handler failed.",
                             )),
                             Ok(None) => {}
                         }

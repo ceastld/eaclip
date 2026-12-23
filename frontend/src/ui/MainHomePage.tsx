@@ -178,13 +178,13 @@ export function MainHomePage(): JSX.Element {
           <h2 className="main-home-meta-label">Quicker 连接</h2>
           <dl className="main-home-status-compact">
             <div className="main-home-status-row">
-              <dt>Quicker → ClipHost</dt>
+              <dt>Quicker → EaClip</dt>
               <dd className={`main-home-status-value is-${rpcStatusTone(rpc.verbRpcStatusText)}`}>
                 {rpc.verbRpcStatusText}
               </dd>
             </div>
             <div className="main-home-status-row">
-              <dt>ClipHost → Quicker</dt>
+              <dt>EaClip → Quicker</dt>
               <dd className={`main-home-status-value is-${rpcStatusTone(rpc.quickerRpcStatusText)}`}>
                 {rpc.quickerRpcStatusText}
               </dd>

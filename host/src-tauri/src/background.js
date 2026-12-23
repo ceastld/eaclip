@@ -46,7 +46,7 @@
       }
     } catch (error) {
       // A failed call can retry on the next theme change; never block resize.
-      console.warn("ClipHost native background sync failed", error);
+      console.warn("EaClip native background sync failed", error);
     } finally {
       running = false;
     }

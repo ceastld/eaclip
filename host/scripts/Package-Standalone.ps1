@@ -195,7 +195,7 @@ After success, choose DEST in the existing data-folder setting and restart to us
 '@
 } else { '' }
 @"
-ClipHost Rust — standalone Windows build
+EaClip — standalone Windows build
 
 Architecture: $architecture ($($image.target)). Use the package matching your Windows device architecture.
 Extract the entire folder and run cliphost-app.exe. Keep the included VC runtime DLLs beside it.
@@ -221,7 +221,7 @@ For an additional feedback ZIP, double-click Start-ClipHostDiagnostics.cmd.
 It records the exit code, startup errors and related Windows crash events.
 The ZIP is saved under %LocalAppData%\ClipHostRust\diagnostics; send it with your report.
 Clipboard contents, databases and account credentials are not collected or uploaded.
-An existing ClipHost process is left running; diagnostics do not stop or restart it.
+An existing EaClip process is left running; diagnostics do not stop or restart it.
 
 $migrationInstructions
 "@ | Set-Content (Join-Path $OutputDirectory 'README.txt') -Encoding utf8NoBOM

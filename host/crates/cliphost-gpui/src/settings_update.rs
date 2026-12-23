@@ -297,7 +297,7 @@ pub(crate) fn update_exit_cancelled(error: &str) {
 
 pub(super) fn search_schema() -> Value {
     json!({"configLabel":tr("关于与更新", "Updates"),"fields":[
-        {"key":"version","label":tr("版本与检查更新", "Version & updates"),"description":"ClipHost update 更新 升级 新版本 发行说明 release notes download 下载 重启 restart"},
+        {"key":"version","label":tr("版本与检查更新", "Version & updates"),"description":"EaClip update 更新 升级 新版本 发行说明 release notes download 下载 重启 restart"},
         {"key":"installPath","label":tr("程序安装位置", "App folder"),"description":"安装目录 路径 exe installation path Program Files"},
         {"key":"dataRoot","label":tr("数据位置", "Data folder"),"description":"历史 收藏 数据目录 data directory history favorites"}
     ]})
@@ -550,7 +550,7 @@ impl Render for UpdateSettingsPage {
         let mut card = rsx! { <div w_full min_w_0 flex_none flex flex_col gap={px(12.0)} p={px(s.row_padding_x)}
             rounded={px(s.card_radius)} border_1 border_color={p.card_border} bg={p.card}>
             <div flex flex_wrap items_center gap={px(8.0)}>
-                <div text_size={px(16.0)} font_weight={FontWeight::SEMIBOLD}>{"ClipHost"}</div>
+                <div text_size={px(16.0)} font_weight={FontWeight::SEMIBOLD}>{"EaClip"}</div>
                 <div text_size={px(12.0)} text_color={p.description}>{format!("{} {}{}", tr("当前版本", "Version"), env!("CARGO_PKG_VERSION"), if cfg!(debug_assertions) { " · Debug" } else { "" })}</div>
             </div>
             <div text_size={px(13.0)} line_height={relative(1.45)} text_color={color(&t.text)}>{status}</div>

@@ -388,7 +388,7 @@ pub fn bind_loopback_with_fallback(
     Err(last_err.unwrap_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::AddrInUse,
-            "no ClipHost Tauri loopback port available",
+            "no EaClip loopback port available",
         )
     }))
 }
@@ -399,7 +399,7 @@ pub async fn serve_listener(
 ) -> Result<(), std::io::Error> {
     let listener = tokio::net::TcpListener::from_std(listener)?;
     tracing::info!(
-        "ClipHost Tauri loopback listening on {}",
+        "EaClip loopback listening on {}",
         listener.local_addr()?
     );
     axum::serve(listener, router(state)).await
@@ -1881,7 +1881,7 @@ async fn debug_toast(State(state): State<HttpState>, Json(body): Json<Value>) ->
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("ClipHost debug toast");
+        .unwrap_or("EaClip debug toast");
     let kind = body
         .get("kind")
         .and_then(|v| v.as_str())

@@ -62,7 +62,7 @@ export const quickPasteDevPreviewItems: readonly ClipItemDto[] = [
     kind: "TextClipItem",
     title: "长文本",
     displayText:
-      "快捷粘贴界面用于在按住 Alt 时预览最近剪贴记录，并通过连按反引号切换条目。松开 Alt 后粘贴当前选中项。此样例用于浏览器开发预览，无需连接 ClipHost。",
+      "快捷粘贴界面用于在按住 Alt 时预览最近剪贴记录，并通过连按反引号切换条目。松开 Alt 后粘贴当前选中项。此样例用于浏览器开发预览，无需连接 EaClip。",
     summary: "快捷粘贴界面用于在按住 Alt 时预览最近剪贴记录",
     textLength: 96,
     isTop: true

@@ -5,7 +5,7 @@ use crate::{
 };
 use std::{ffi::OsString, path::PathBuf, time::Duration};
 
-pub const HELP: &str = "eaclip-cli — independent ClipHost command-line client
+pub const HELP: &str = "eaclip-cli — independent EaClip command-line client
 
 Usage: eaclip-cli <command> [options]
   status | ping              Query the running host; never start it
@@ -36,7 +36,7 @@ Usage: eaclip-cli <command> [options]
   settings                   Open settings
   menu                       Show the super menu
   quit                       Request graceful shutdown; never starts a host
-  verb <LINE>                Execute one existing ClipHost verb, e.g. \"clip show --focus-search\"
+  verb <LINE>                Execute one existing EaClip verb, e.g. \"clip show --focus-search\"
   verb -- <VERB> [ARG ...]   Pass host arguments individually, e.g. verb -- collect text --data \"A B\"
                              Put CLI options (including --json) before the separator.
                              Limit search with verb -- search --source all|clipboard|favorite.

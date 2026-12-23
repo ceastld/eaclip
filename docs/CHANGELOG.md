@@ -4,6 +4,13 @@
 
 0.31.18、0.31.19、0.31.20、0.31.22、0.31.25、0.31.27 以及 0.32.9 是未公开发布的候选版本，其内容分别由 0.31.21、0.31.23、0.31.26、0.31.28 和 0.32.10 承接，因此不单独列出。
 
+## 0.32.25（2026-12-24）
+
+[版本说明](../release-notes/rust-v0.32.25.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.25) · Windows x64
+
+- 软件中显示的产品名统一为 EaClip，原有程序路径、历史记录和设置保持不变。
+- 应用内更新优先从 CNB 下载，失败时自动切换到 GitHub。
+
 ## 0.32.24（2026-12-23）
 
 [版本说明](../release-notes/rust-v0.32.24.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.24) · Windows x64

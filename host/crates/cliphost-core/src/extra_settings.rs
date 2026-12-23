@@ -600,7 +600,7 @@ pub fn global_appearance_fields(cfg: &GlobalAppConfig) -> Vec<Value> {
             let mut field = f(
                 "WindowBackgroundImagePath",
                 tr("窗口背景图", "Background image"),
-                tr("ClipHost 剪贴板/面板 WebView 页面全屏背景图（由前端 CSS 渲染）；留空表示仅使用背景色。", "Background image for clipboard and panel web pages, rendered by CSS. Leave blank to use only the background color."),
+                tr("EaClip 剪贴板/面板 WebView 页面全屏背景图（由前端 CSS 渲染）；留空表示仅使用背景色。", "Background image for clipboard and panel web pages, rendered by CSS. Leave blank to use only the background color."),
                 tr("外观", "Style"),
                 "text",
                 4,

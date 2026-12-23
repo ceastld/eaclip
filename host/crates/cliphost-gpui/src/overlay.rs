@@ -699,8 +699,8 @@ impl QuickPasteOverlay {
                             false
                         });
                         window.set_window_title(tr(
-                            "ClipHost GPUI · 便捷粘贴",
-                            "ClipHost GPUI · Quick paste",
+                            "EaClip · 便捷粘贴",
+                            "EaClip · Quick paste",
                         ));
                         cx.new(|_| Self::new_presenter(host.clone(), state.clone(), tokens, dark))
                     },
@@ -1839,8 +1839,8 @@ impl Render for QuickPasteOverlay {
             if changed { cx.notify(); }
         });
         window.set_window_title(tr(
-            "ClipHost GPUI · 便捷粘贴",
-            "ClipHost GPUI · Quick paste",
+            "EaClip · 便捷粘贴",
+            "EaClip · Quick paste",
         ));
         // `hide_cleared` paints this into the hidden HWND, so a later show can
         // never compose the previous session's layout at the new rect.

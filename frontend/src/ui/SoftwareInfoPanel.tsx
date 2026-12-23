@@ -69,7 +69,7 @@ export function SoftwareInfoPanel(): JSX.Element {
   return (
     <div className="doc-software-info">
       <section className="doc-software-info-section">
-        <h2>ClipHost</h2>
+        <h2>EaClip</h2>
         <dl className="doc-software-info-list">
           <InfoRow label="版本" value={clipHostVersion} />
           <InfoRow label="程序集版本" value={info.clipHost.assemblyVersion} />

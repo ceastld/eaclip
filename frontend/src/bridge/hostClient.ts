@@ -76,6 +76,7 @@ export function isBridgeFallbackError(error: unknown): boolean {
 
   const message = (error as Error)?.message ?? "";
   return (
+    message.includes("无法连接 EaClip RPC") ||
     message.includes("无法连接 ClipHost RPC") ||
     message.includes("RPC 服务不可用") ||
     message.includes("RPC HTTP 404") ||

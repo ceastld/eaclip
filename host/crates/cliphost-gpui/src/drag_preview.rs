@@ -148,7 +148,7 @@ fn open(cx: &mut App) -> Option<WindowHandle<DragPreview>> {
                 ..Default::default()
             },
             |window, cx| {
-                window.set_window_title(tr("ClipHost GPUI · 拖动预览", "ClipHost GPUI · Drag preview"));
+                window.set_window_title(tr("EaClip · 拖动预览", "EaClip · Drag preview"));
                 // The app's UI font (GPUI's default would miss CJK widths)
                 // and accents for the count badge.
                 let tokens = crate::preview::DesignTokens::from_json(crate::preview::TOKENS_JSON).ok();

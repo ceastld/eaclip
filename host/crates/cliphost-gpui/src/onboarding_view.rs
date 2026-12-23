@@ -80,7 +80,7 @@ impl Setup {
                     .justify_center()
                     .child(self.icon("clipboard", 18., color(&t.surface))),
             )
-            .child(div().font_weight(FontWeight::BOLD).text_size(px(16.)).child("eaclip"))
+            .child(div().font_weight(FontWeight::BOLD).text_size(px(16.)).child("EaClip"))
             .child(div().flex_1())
             .children(steps.into_iter().enumerate().map(|(index, (step, label))| {
                 let current = step == self.step;
@@ -228,7 +228,7 @@ impl Setup {
             .flex_col()
             .gap(px(20.))
             .child(heading(
-                tr("欢迎使用 eaclip", "Welcome to eaclip"),
+                tr("欢迎使用 EaClip", "Welcome to EaClip"),
                 tr(
                     "复制过的文字、图片和文件会留在本机历史中。先选一个喜欢的主题。",
                     "Find copied text, images and files in your local history. Choose a theme to start.",
@@ -399,8 +399,8 @@ impl Setup {
             )
         } else {
             tr(
-                "也可以单击任务栏托盘里的 eaclip 图标打开历史。",
-                "You can also open history from the eaclip tray icon.",
+                "也可以单击任务栏托盘里的 EaClip 图标打开历史。",
+                "You can also open history from the EaClip tray icon.",
             )
         };
         div()

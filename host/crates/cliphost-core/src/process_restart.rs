@@ -29,7 +29,7 @@ fn launch_for_mode(
 ) -> Result<(), String> {
     if prefer_medium {
         return if medium() { Ok(()) }
-            else { Err("Cannot launch an ordinary-permission ClipHost through the desktop Explorer; current instance retained.".into()) };
+            else { Err("Cannot launch an ordinary-permission EaClip through the desktop Explorer; current instance retained.".into()) };
     }
     normal()
 }
@@ -111,7 +111,7 @@ pub fn notify_spawn_failed_if_possible() {
             let _ = MessageBoxW(
                 HWND::default(),
                 PCWSTR(text.as_ptr()),
-                w!("ClipHost"),
+                w!("EaClip"),
                 MB_OK | MB_ICONWARNING,
             );
         }

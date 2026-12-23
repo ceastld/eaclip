@@ -2722,8 +2722,8 @@ impl LanManagementPage {
             }
             body = body.child(
                 section(heading(tr("添加附近设备", "Add nearby device"), None, t).children(scan), nearby_card)
-                    .child(note(tr("找不到设备？确认两台设备在同一局域网、对方已开启互传，并允许 ClipHost 通过防火墙。",
-                        "Can’t find a device? Check both are on the same LAN with sharing on, and that the firewall allows ClipHost."), 8., t)),
+                    .child(note(tr("找不到设备？确认两台设备在同一局域网、对方已开启互传，并允许 EaClip 通过防火墙。",
+                        "Can’t find a device? Check both are on the same LAN with sharing on, and that the firewall allows EaClip."), 8., t)),
             );
 
             // Paired devices.

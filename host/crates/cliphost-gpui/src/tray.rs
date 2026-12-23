@@ -21,7 +21,7 @@ impl TrayGuard {
             .spawn(move || unsafe {
                 if let Err(error) = win::run(host, &ready) {
                     let _ = ready.send(Err(error.clone()));
-                    eprintln!("ClipHost tray: {error}");
+                    eprintln!("EaClip tray: {error}");
                 }
             })
             .map_err(|error| error.to_string())?;
@@ -97,7 +97,7 @@ mod win {
     const LANGUAGE_TIMER: usize = 1;
 
     fn tooltip() -> &'static str {
-        tr("ClipHost GPUI · 剪贴板", "ClipHost GPUI · Clipboard")
+        tr("EaClip · 剪贴板", "EaClip · Clipboard")
     }
 
     struct TrayState {
@@ -130,7 +130,7 @@ mod win {
         // Resource 1 is the same product icon GPUI loads for its window class.
         // LoadIconW returns a shared resource handle; do not destroy it.
         let icon = LoadIconW(Some(instance), PCWSTR(1 as _))
-            .map_err(|error| format!("Could not load the ClipHost product icon: {error}"))?;
+            .map_err(|error| format!("Could not load the EaClip product icon: {error}"))?;
         let mut state = Box::new(TrayState {
             host,
             icon,
@@ -141,7 +141,7 @@ mod win {
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             class_name,
-            w!("ClipHost GPUI tray"),
+            w!("EaClip tray"),
             WINDOW_STYLE(0),
             0,
             0,
@@ -156,7 +156,7 @@ mod win {
         if state.host.show_tray_icon() && !notify_icon(hwnd, &state, NIM_ADD) {
             let _ = DestroyWindow(hwnd);
             let _ = UnregisterClassW(class_name, Some(instance));
-            return Err("Could not add the ClipHost tray icon.".into());
+            return Err("Could not add the EaClip tray icon.".into());
         }
         state.visible.set(state.host.show_tray_icon());
         // The GPUI maintenance loop applies language changes to the shared
@@ -239,7 +239,7 @@ mod win {
                         WM_LBUTTONUP | WM_LBUTTONDBLCLK => state.host.request_show(),
                         WM_RBUTTONUP | WM_CONTEXTMENU => {
                             if let Err(error) = show_menu(hwnd, state) {
-                                eprintln!("ClipHost tray menu: {error}");
+                                eprintln!("EaClip tray menu: {error}");
                             }
                         }
                         _ => {}

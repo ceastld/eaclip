@@ -35,7 +35,7 @@ type WindowSample = {
 
 const TRIGGER_WINDOW = "code-project";
 const SAMPLE_WINDOWS: WindowSample[] = [
-  { id: TRIGGER_WINDOW, title: "ClipHost — Visual Studio Code", app: "VS Code", processId: 4208, processName: "Code.exe", processPath: "C:\\Program Files\\Microsoft VS Code\\Code.exe", handle: "0x000A032E", className: "Chrome_WidgetWin_1", kind: "code", topmost: false, opacity: 100, minimized: false, maximized: false },
+  { id: TRIGGER_WINDOW, title: "EaClip — Visual Studio Code", app: "VS Code", processId: 4208, processName: "Code.exe", processPath: "C:\\Program Files\\Microsoft VS Code\\Code.exe", handle: "0x000A032E", className: "Chrome_WidgetWin_1", kind: "code", topmost: false, opacity: 100, minimized: false, maximized: false },
   { id: "code-notes", title: "设计说明 — Visual Studio Code", app: "VS Code", processId: 4208, processName: "Code.exe", processPath: "C:\\Program Files\\Microsoft VS Code\\Code.exe", handle: "0x000B0442", className: "Chrome_WidgetWin_1", kind: "code", topmost: true, opacity: 85, minimized: false, maximized: false },
   { id: "browser-design", title: "界面参考 — Microsoft Edge", app: "Microsoft Edge", processId: 7360, processName: "msedge.exe", processPath: "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe", handle: "0x000C057A", className: "Chrome_WidgetWin_1", kind: "browser", topmost: false, opacity: 100, minimized: false, maximized: true },
   { id: "browser-docs", title: "开发文档 — Microsoft Edge", app: "Microsoft Edge", processId: 7360, processName: "msedge.exe", processPath: "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe", handle: "0x000C0620", className: "Chrome_WidgetWin_1", kind: "browser", topmost: false, opacity: 100, minimized: false, maximized: false },

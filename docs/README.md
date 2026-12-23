@@ -1,6 +1,6 @@
-# eaclip（Cea 剪贴板）使用文档
+# EaClip（Cea 剪贴板）使用文档
 
-eaclip 是 Windows 剪贴板管理工具（程序名 ClipHost，Rust + GPUI 原生界面）。本目录是它的使用说明，适用于 **0.32.0**。
+EaClip 是 Windows 剪贴板管理工具，采用 Rust 和 GPUI 原生界面。从 **0.32.25** 开始，软件中原来显示的 ClipHost 统一改为 EaClip。
 
 | 文档 | 内容 |
 | --- | --- |
@@ -13,18 +13,18 @@ eaclip 是 Windows 剪贴板管理工具（程序名 ClipHost，Rust + GPUI 原�
 | [用 RaiShot 识别文字、贴图或编辑](raishot.md) | 校对历史或收藏图片中的文字，另存到收藏夹 |
 | [常见问题](faq.md) | 打不开、闪退诊断、安全软件告警、从旧动作迁移 |
 | [已知问题](known-issues.md) | 当前版本已知限制、尚未确认根因的问题、旧版（0.30.x）问题 |
-| [更新记录](CHANGELOG.md) | eaclip 公开发布的版本（0.31.12 起） |
+| [更新记录](CHANGELOG.md) | EaClip 公开发布的版本（0.31.12 起） |
 
 ## 名称对照
 
 | 名称 | 说明 |
 | --- | --- |
-| eaclip | 剪贴板产品的公开发布名。当前下载包名为 `eaclip-<版本>-windows-x64.zip`；历史 ARM64 包保留 |
-| ClipHost / `cliphost-app.exe` | 程序本体（Rust + GPUI 原生界面，不需要 WebView2，也不需要 .NET） |
-| [剪贴板](https://getquicker.net/Sharedaction?code=9ec53d43-5539-4571-6886-08d8c752bfcb) | Quicker 里安装、唤起 eaclip 的动作，右键可打开超级菜单 |
+| EaClip | 剪贴板产品的公开发布名。当前下载包名为 `eaclip-<版本>-windows-x64.zip`；历史 ARM64 包保留 |
+| `cliphost-app.exe` | 程序本体（Rust + GPUI 原生界面，不需要 WebView2，也不需要 .NET） |
+| [剪贴板](https://getquicker.net/Sharedaction?code=9ec53d43-5539-4571-6886-08d8c752bfcb) | Quicker 里安装、唤起 EaClip 的动作，右键可打开超级菜单 |
 | 旧版 ClipHost（0.30.x） | 以前的 .NET + WebView 版本，已被 0.31.x 取代，不再更新 |
 
 ## 下载与反馈
 
-- 下载：[eaclip Releases](https://github.com/ceastld/eaclip/releases/latest)
+- 下载：[EaClip Releases](https://github.com/ceastld/eaclip/releases/latest)
 - 问题反馈与功能建议：[QuickerHub/cea-action-issues](https://github.com/QuickerHub/cea-action-issues/issues)

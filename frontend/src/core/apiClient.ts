@@ -1001,8 +1001,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       throw new Error(
         import.meta.env.DEV
           ? isDevApiPortOverrideActive()
-            ? `无法连接后端（直连 127.0.0.1:${getLocalApiPortForProduction()}），请确认 ClipHost 在该端口已启动。`
-            : `无法连接后端（Vite 已将 /api 代理到 127.0.0.1:${getLocalApiPortForProduction()}），请确认 ClipHost 已启动。`
+            ? `无法连接后端（直连 127.0.0.1:${getLocalApiPortForProduction()}），请确认 EaClip 在该端口已启动。`
+            : `无法连接后端（Vite 已将 /api 代理到 127.0.0.1:${getLocalApiPortForProduction()}），请确认 EaClip 已启动。`
           : formatProdBackendUnreachableMessage()
       );
     }

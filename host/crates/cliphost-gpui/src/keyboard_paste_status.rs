@@ -495,8 +495,8 @@ impl KeyboardPasteStatus {
                         },
                         move |window, cx| {
                             window.set_window_title(tr(
-                                "ClipHost GPUI · 数字键提示",
-                                "ClipHost GPUI · Number paste help",
+                                "EaClip · 数字键提示",
+                                "EaClip · Number paste help",
                             ));
                             cx.new(|_| KeyboardPasteBubble {
                                 owner,

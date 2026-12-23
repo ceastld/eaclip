@@ -334,7 +334,7 @@ export function getLocalWebSocketUrl(clipSessionQuery: string): string {
 
 export function formatProdBackendUnreachableMessage(): string {
   const port = getLocalApiPortForProduction();
-  return `后端 API 不可达（127.0.0.1:${port}），请确认 ClipHost 已启动或检查端口配置。`;
+  return `后端 API 不可达（127.0.0.1:${port}），请确认 EaClip 已启动或检查端口配置。`;
 }
 
 /** Authoritative loopback API port from host.ping — keeps HTTP helpers aligned with WebView bridge. */

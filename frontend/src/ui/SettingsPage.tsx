@@ -1207,7 +1207,7 @@ export function HostElevationBadge(props: {
     return (
       <span
         className="settings-elevation-badge settings-elevation-badge--elevated"
-        title="当前 ClipHost 进程已提升为管理员令牌"
+        title="当前 EaClip 进程已提升为管理员令牌"
       >
         已提权
       </span>
@@ -1218,7 +1218,7 @@ export function HostElevationBadge(props: {
       className="settings-elevation-badge settings-elevation-badge--standard"
       title={
         standardDetailTitle?.trim() ||
-        "当前 ClipHost 进程为标准用户权限（未提升管理员）"
+        "当前 EaClip 进程为标准用户权限（未提升管理员）"
       }
     >
       未提权
@@ -1387,7 +1387,7 @@ export function SettingsLayout({
       }
       if (h.coldStartElevationSuppressed) {
         setHostElevationStandardTitle(
-          "DEBUG 构建默认不做冷启动提权。已勾选「以管理员身份运行」时：设置环境变量 CEA_CLIPHOST_ALLOW_DEBUG_ELEVATION=1 后重启本进程，或改用 Release；亦可右键「以管理员身份运行」启动 ClipHost。令牌检测仍以进程实际提升为准。"
+          "DEBUG 构建默认不做冷启动提权。已勾选「以管理员身份运行」时：设置环境变量 CEA_CLIPHOST_ALLOW_DEBUG_ELEVATION=1 后重启本进程，或改用 Release；亦可右键「以管理员身份运行」启动 EaClip。令牌检测仍以进程实际提升为准。"
         );
       } else {
         setHostElevationStandardTitle(undefined);

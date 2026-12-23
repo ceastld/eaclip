@@ -26,7 +26,7 @@ pub fn verify_host_pid(expected: Option<u32>, pid: u32) -> Result<(), crate::Fai
     if expected.is_some_and(|expected| expected != pid) {
         return Err(crate::Failure::new(
             "host_changed",
-            "ClipHost changed since the status check. Verify the running host again.",
+            "EaClip changed since the status check. Verify the running host again.",
             6,
         ));
     }
@@ -316,7 +316,7 @@ mod transfer {
             let bad = || {
                 Failure::new(
                     "unverified_receipt",
-                    "ClipHost returned an invalid favorite image status.",
+                    "EaClip returned an invalid favorite image status.",
                     6,
                 )
             };
@@ -423,7 +423,7 @@ mod transfer {
             let bad = || {
                 Failure::new(
                     "unverified_receipt",
-                    "ClipHost did not confirm the requested favorite image.",
+                    "EaClip did not confirm the requested favorite image.",
                     6,
                 )
             };

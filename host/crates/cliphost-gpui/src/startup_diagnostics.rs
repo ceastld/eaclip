@@ -280,7 +280,7 @@ pub(crate) fn initialize() {
             Ok((log, _)) => {
                 let _ = ACTIVE.set(log);
             }
-            Err(error) => eprintln!("ClipHost startup diagnostics could not be opened: {error}"),
+            Err(error) => eprintln!("EaClip startup diagnostics could not be opened: {error}"),
         }
     }
     // A read-only/missing diagnostic directory must not disable error dialogs.

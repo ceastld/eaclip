@@ -199,7 +199,7 @@ impl ContextMenuPopup {
                         ..Default::default()
                     },
                     |window, cx| {
-                        window.set_window_title(tr("ClipHost GPUI · 菜单", "ClipHost GPUI · Menu"));
+                        window.set_window_title(tr("EaClip · 菜单", "EaClip · Menu"));
                         cx.new(|_| Self {
                             host: Some(host.clone()),
                             tokens: tokens.clone(),

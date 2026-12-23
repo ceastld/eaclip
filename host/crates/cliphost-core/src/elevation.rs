@@ -340,7 +340,7 @@ fn elevate_with_uac_and_exit(exe: &Path) {
         let _ = MessageBoxW(
             HWND::default(),
             PCWSTR(text.as_ptr()),
-            w!("ClipHost"),
+            w!("EaClip"),
             MB_OK | MB_ICONWARNING,
         );
         std::process::exit(1);

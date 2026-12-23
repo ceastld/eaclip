@@ -14,7 +14,7 @@ class ReleaseRequestTests(unittest.TestCase):
     def test_only_product_version_increase_requests_release(self):
         previous = manifest("1.9.9")
         self.assertIsNone(release_request(previous, previous + '[dependencies]\na = "2.0.0"', None))
-        self.assertEqual(self.plan("1.10.0", "# ClipHost 1.10.0\n\n- 更新"),
+        self.assertEqual(self.plan("1.10.0", "# EaClip 1.10.0\n\n- 更新"),
                          ("rust-v1.10.0", "release-notes/rust-v1.10.0.md"))
 
     def test_rejects_downgrade_invalid_version_and_wrong_or_empty_notes(self):

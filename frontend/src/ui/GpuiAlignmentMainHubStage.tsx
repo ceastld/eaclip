@@ -248,7 +248,7 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
   const home = () => <div className="main-hub-home">
     <section className="main-hub-overview">
       <div className="main-hub-hero">
-        <div><strong>ClipHost</strong><small>0.31.31</small><span className="main-hub-pill"><i />{copy(["剪贴板监听中", "Capturing"])}</span></div>
+        <div><strong>EaClip</strong><small>0.31.31</small><span className="main-hub-pill"><i />{copy(["剪贴板监听中", "Capturing"])}</span></div>
         <div className="main-hub-actions">
           {accountPreview && <span title={copy(["在「跨设备」中管理剪贴板同步", "Manage clipboard sync under Devices"])}>
             {copy(["示例用户", "Example user"])}
@@ -318,7 +318,7 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
         <button type="button" onClick={() => open("data")}>{copy(["查看日志", "View log"])}</button>
         <button type="button" onClick={() => setToast(copy(["已复制日志（样例）", "Log copied (sample)"]))}>{copy(["复制日志", "Copy log"])}</button>
       </span></div>
-      <div className="settings-preview-row"><span>{copy(["重启或退出剪贴板", "Restart or quit ClipHost"])}</span><span className="main-hub-actions">
+      <div className="settings-preview-row"><span>{copy(["重启或退出剪贴板", "Restart or quit EaClip"])}</span><span className="main-hub-actions">
         <button type="button" onClick={() => setToast(copy(["设计预览不会重启", "Preview does not restart"]))}>{copy(["重启", "Restart"])}</button>
         <button type="button" className="is-danger" onClick={() => setToast(copy(["设计预览不会退出", "Preview does not exit"]))}>{copy(["退出", "Exit"])}</button>
       </span></div>
@@ -361,7 +361,7 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
               <input aria-label={copy(["数据位置", "Data folder"])} autoFocus value={folderDraft} onChange={(event) => setFolderDraft(event.target.value)}
                 onKeyDown={(event) => { if (event.key === "Escape" && !event.nativeEvent.isComposing) cancel(); }}
                 placeholder={copy(["留空使用内置默认", "Leave blank for the built-in location"])} />
-              <button type="button" onClick={() => setFolderDraft("D:\\ClipHost")}>{copy(["浏览…", "Browse…"])}</button>
+              <button type="button" onClick={() => setFolderDraft("D:\\EaClip")}>{copy(["浏览…", "Browse…"])}</button>
             </div>}
           <div className="main-hub-actions">
             {!resetFolder && <button type="button" className="hub-data-link" onClick={() => setResetFolder(true)}>{copy(["恢复默认", "Restore default"])}</button>}
@@ -380,7 +380,7 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
             {folderLink(["日志目录", "Log folder"])}
           </div>
         </div>
-        <div className="settings-preview-row">{heading("refresh", ["ClipHost", "ClipHost"])}
+        <div className="settings-preview-row">{heading("refresh", ["EaClip", "EaClip"])}
           <div className="main-hub-actions"><button type="button" onClick={() => setToast(copy(["设计预览不会重启", "Preview does not restart"]))}>{copy(["重启程序", "Restart"])}</button></div>
         </div>
       </>)}
@@ -477,7 +477,7 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
   return <section className={`gpui-align-stage settings-preview main-hub${embedded ? " is-embedded" : ""}${footer ? "" : " no-footer"}`} style={style}
     lang={language === "en" ? "en" : "zh-CN"} data-gpui-alignment-stage aria-label={copy(["统一主界面设计预览", "Unified main window preview"])}>
     <header className="settings-preview-caption">
-      <div className="settings-preview-title main-hub-brand"><NextIcon name="clipboard" size={15} />ClipHost</div>
+      <div className="settings-preview-title main-hub-brand"><NextIcon name="clipboard" size={15} />EaClip</div>
       <div className="settings-preview-toolbar">
         <div className="settings-preview-search" onClick={() => inputRef.current?.focus()}>
           <NextIcon name="search" size={14} />

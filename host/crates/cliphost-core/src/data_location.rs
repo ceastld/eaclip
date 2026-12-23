@@ -108,7 +108,7 @@ impl DataLocation {
         if !AppPaths::from_data_root(root.clone()).is_isolated_from_csharp()
             || !AppPaths::from_data_root(physical.clone()).is_isolated_from_csharp()
         {
-            return Err("不能把 ClipHost 数据目录设为 GPUI BetterClipRs 的数据目录。".into());
+            return Err("不能把 EaClip 数据目录设为 GPUI BetterClipRs 的数据目录。".into());
         }
         if let Some(program) = &self.program_directory {
             let program = physical_path(&normalize_absolute(program)?)?;
@@ -398,7 +398,7 @@ pub(crate) fn confirm_change(owner_hwnd: isize) -> bool {
             MessageBoxW(
                 HWND(owner_hwnd as *mut _),
                 PCWSTR(text.as_ptr()),
-                w!("ClipHost"),
+                w!("EaClip"),
                 MB_YESNO | MB_ICONQUESTION,
             ) == IDYES
         }

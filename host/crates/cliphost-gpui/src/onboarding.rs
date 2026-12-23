@@ -197,7 +197,7 @@ pub(crate) fn open(host: Arc<HostState>, first_run: bool, cx: &mut App) -> Resul
                 ..Default::default()
             },
             move |window, cx| {
-                window.set_window_title(tr("eaclip · 使用引导", "eaclip · Getting started"));
+                window.set_window_title(tr("EaClip · 使用引导", "EaClip · Getting started"));
                 if let Err(error) = crate::platform::register_probe_window(window) {
                     log::warn!("Setup window registration failed: {error}");
                 }

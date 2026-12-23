@@ -1806,7 +1806,7 @@ export function ClipboardPage(): JSX.Element {
       ) {
         listRequestSeqRef.current += 1;
         listFetchInFlightRef.current = 0;
-        setError("无法连接 ClipHost RPC");
+        setError("无法连接 EaClip RPC");
       }
       if (!listBootstrapReady || listFetchInFlightRef.current !== 0) {
         return;

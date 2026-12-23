@@ -201,7 +201,7 @@ function Test-DiagnosticEventMatch($Event, [string]$ExePath, [int[]]$RelevantPid
 }
 
 function Invoke-ClipHostDiagnostics {
-    if ($env:OS -ne 'Windows_NT') { throw 'ClipHost diagnostics requires Windows.' }
+    if ($env:OS -ne 'Windows_NT') { throw 'EaClip diagnostics requires Windows.' }
     $diagnosticsRoot = Join-Path $env:LOCALAPPDATA 'ClipHostRust\diagnostics'
     Assert-DiagnosticLocalPath $diagnosticsRoot
     New-Item -ItemType Directory -Path $diagnosticsRoot -Force | Out-Null
@@ -252,9 +252,9 @@ function Invoke-ClipHostDiagnostics {
         }
         if ($before.Count -gt 0) {
             $report.launchSkipped = $true
-            Write-Host 'ClipHost is already running. Collecting its current state without starting another instance.'
+            Write-Host 'EaClip is already running. Collecting its current state without starting another instance.'
         } else {
-            Write-Host 'Starting ClipHost once and collecting startup diagnostics...'
+            Write-Host 'Starting EaClip once and collecting startup diagnostics...'
             try {
                 $process = Start-Process -FilePath $exe -WorkingDirectory ([IO.Path]::GetDirectoryName($exe)) -WindowStyle Hidden -PassThru `
                     -RedirectStandardOutput (Join-Path $output 'stdout.log') -RedirectStandardError (Join-Path $output 'stderr.log')
@@ -348,7 +348,7 @@ function Invoke-ClipHostDiagnostics {
     $reportedPath = $ExecutablePath
     if ($null -ne $report.executable) { $reportedPath = $report.executable.path }
     $summary = @(
-        'ClipHost startup diagnostics', ('Status: ' + $report.status), ('Executable: ' + $reportedPath),
+        'EaClip startup diagnostics', ('Status: ' + $report.status), ('Executable: ' + $reportedPath),
         ('Native architecture: ' + $report.nativeArchitecture), ('Started PID: ' + $report.startedPid),
         ('Exit code: ' + $report.exitCode + ' / ' + $report.exitCodeHex),
         ('Last health readiness verified against the executable process: ' + $report.lastReadyVerified),

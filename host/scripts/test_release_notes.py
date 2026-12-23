@@ -14,7 +14,7 @@ def manifest(*arches):
 
 class ReleaseNotesTests(unittest.TestCase):
     changes = "### 改进\n\n- 按用途查找设置。"
-    notes = "# ClipHost 0.32.24\n\n" + changes
+    notes = "# EaClip 0.32.24\n\n" + changes
     published = date(2026, 12, 23)
 
     def test_only_selected_architectures_and_user_downloads(self):

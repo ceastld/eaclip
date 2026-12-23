@@ -685,7 +685,7 @@ jobs:
           if [[ "$RELEASE_ARCHITECTURES" == 'arm64' ]]; then options+=(--latest=false); fi
           gh release create "$RELEASE_TAG" --repo ceastld/eaclip \
             --verify-tag \
-            --title "ClipHost $RELEASE_VERSION" \
+            --title "EaClip $RELEASE_VERSION" \
             --notes-file .tmp/release-body.md \
             "${options[@]}" .tmp/assets/*
 

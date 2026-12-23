@@ -208,7 +208,7 @@ export class WebViewTransport implements HostTransport {
       const timeoutMs = rpcFetchTimeoutMs(method);
       const hardTimer = timeoutMs === undefined ? undefined : window.setTimeout(() => {
         finish(() => {
-          const httpError = new Error("无法连接 ClipHost RPC") as Error & { code?: string };
+          const httpError = new Error("无法连接 EaClip RPC") as Error & { code?: string };
           httpError.code = "RPC_UNAVAILABLE";
           reject(httpError);
         });
@@ -273,7 +273,7 @@ export class HttpTransport implements HostTransport {
         (error instanceof DOMException && error.name === "AbortError") ||
         (error instanceof Error && error.name === "TimeoutError");
       const httpError = new Error(
-        aborted ? "无法连接 ClipHost RPC" : "无法连接 ClipHost RPC，请确认 ClipHost 已启动"
+        aborted ? "无法连接 EaClip RPC" : "无法连接 EaClip RPC，请确认 EaClip 已启动"
       ) as Error & { code?: string };
       httpError.code = "RPC_UNAVAILABLE";
       throw httpError;
@@ -295,7 +295,7 @@ export class HttpTransport implements HostTransport {
       const parsedMessage = parseRpcHttpErrorMessage(text);
       const httpError = new Error(
         parsedMessage ||
-          (response.status >= 500 ? "无法连接 ClipHost RPC" : `RPC HTTP ${response.status}`)
+          (response.status >= 500 ? "无法连接 EaClip RPC" : `RPC HTTP ${response.status}`)
       ) as Error & { code?: string };
       if (
         response.status === 404 ||

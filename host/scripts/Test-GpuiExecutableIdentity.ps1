@@ -48,7 +48,7 @@ try {
         throw 'The numeric Windows file/product version does not match the embedded Cargo version.'
     }
     $identity = [ordered]@{
-        ProductName = 'ClipHost'; FileDescription = 'ClipHost'
+        ProductName = 'EaClip'; FileDescription = 'EaClip'
         InternalName = 'cliphost-gpui'; OriginalFilename = 'cliphost-app.exe'
     }
     foreach ($field in $identity.Keys) {

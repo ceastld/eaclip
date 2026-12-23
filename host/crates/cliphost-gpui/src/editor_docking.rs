@@ -708,7 +708,7 @@ mod win {
         if message == SYNC && is_editor {
             if wp.0 == generation {
                 if let Err(error) = synchronize(dock.editor, generation) {
-                    eprintln!("ClipHost editor docking: {error}");
+                    eprintln!("EaClip editor docking: {error}");
                 }
             }
             return LRESULT(0);
@@ -813,7 +813,7 @@ mod win {
                     CreateWindowExW(
                         WS_EX_NOACTIVATE,
                         w!("STATIC"),
-                        w!("ClipHost editor docking hidden fixture"),
+                        w!("EaClip editor docking hidden fixture"),
                         WS_POPUP,
                         rect.left,
                         rect.top,

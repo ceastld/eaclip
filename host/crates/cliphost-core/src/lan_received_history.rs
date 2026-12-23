@@ -138,7 +138,7 @@ fn received_file_clip(payload: &Value, inbox: &Path) -> Result<ClipRecord, Strin
         }
         paths.push(path.to_string_lossy().into_owned());
     }
-    let mut clip = ClipRecord::new_text("", "ClipHost");
+    let mut clip = ClipRecord::new_text("", "EaClip");
     // Length-prefix the components so peer/message boundaries cannot collide.
     clip.id = format!(
         "lan-file-{}",

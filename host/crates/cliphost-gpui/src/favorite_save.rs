@@ -146,8 +146,8 @@ impl FavoriteSavePopup {
                     },
                     |window, cx| {
                         window.set_window_title(tr(
-                            "ClipHost GPUI · 选择收藏夹",
-                            "ClipHost GPUI · Choose favorite folder",
+                            "EaClip · 选择收藏夹",
+                            "EaClip · Choose favorite folder",
                         ));
                         cx.new(|cx| {
                             Self::new(

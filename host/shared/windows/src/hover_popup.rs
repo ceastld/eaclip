@@ -516,7 +516,7 @@ mod win {
         });
         let hwnd = match CreateWindowExW(
             WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
-            class.lpszClassName, w!("ClipHost hover preview"), WS_POPUP,
+            class.lpszClassName, w!("EaClip hover preview"), WS_POPUP,
             0, 0, 1, 1, None, None, module,
             Some(&*ui as *const Ui as *const _),
         ) {

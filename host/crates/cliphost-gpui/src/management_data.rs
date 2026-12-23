@@ -115,7 +115,7 @@ impl ManagementPage {
 
         let restart = view.row(
             "refresh",
-            "ClipHost",
+            "EaClip",
             actions().child(view.action(
                 "restart-data",
                 tr("重启程序", "Restart"),

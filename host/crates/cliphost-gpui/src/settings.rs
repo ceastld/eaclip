@@ -5805,7 +5805,7 @@ impl SettingsWindow {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    window.set_window_title("ClipHost");
+                    window.set_window_title("EaClip");
                     #[cfg(windows)]
                     if let Ok(hwnd) = crate::platform::hwnd(window) {
                         host.set_main_hwnd(hwnd.0 as isize);
@@ -5952,7 +5952,7 @@ impl SettingsWindow {
                 .update_in(cx, |this, window, cx| {
                     if language_changed {
                         this.pages = settings_pages(&this.host);
-                        window.set_window_title("ClipHost");
+                        window.set_window_title("EaClip");
                         for form in this.forms.values() {
                             form.update(cx, |form, cx| form.refresh_language_schema(cx));
                         }
@@ -7228,7 +7228,7 @@ impl Render for SettingsWindow {
                             .path(tokens.icons.get("clipboard").cloned().unwrap_or_default())
                             .size(px(l.chrome_icon_size))
                             .text_color(color(&t.accent))}
-                        {"ClipHost"}
+                        {"EaClip"}
                     </div>
                 },
             )

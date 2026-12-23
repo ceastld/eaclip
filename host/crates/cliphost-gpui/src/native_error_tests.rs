@@ -78,7 +78,7 @@ fn focus_refusal_after_successful_show_is_not_a_failed_presentation() {
     let stamp = host.native_clipboard_activation_stamp();
     enqueue_native(fixture.hwnd, Box::new(move |hwnd| {
         raw_show_clipboard(hwnd, &host, stamp, true, true,
-            |_| Err("Windows did not grant foreground focus to ClipHost.".into()))
+            |_| Err("Windows did not grant foreground focus to EaClip.".into()))
     }));
     unsafe { dispatch_native(fixture.hwnd); }
     assert!(unsafe { IsWindowVisible(fixture.hwnd) }.as_bool());

@@ -99,10 +99,10 @@ function Publish-ClipHostQuickerDependency([string]$PublicationDirectory) {
     }
     $version = ($receipt.version.Split('.')[0..2] -join '.')
     $descriptions = @{
-        'cea.cliphost.rust' = 'ClipHost Rust 独立剪贴板宿主。'
-        'cea.cliphost.rust.arm64' = 'ClipHost Rust ARM64 独立剪贴板宿主。'
-        'cea.clip.quicker.rust' = 'ClipHost Rust 的 Quicker V1 启动器。'
-        'cea.clip.quicker.rust.net10' = 'ClipHost Rust 的 Quicker V2 启动器。'
+        'cea.cliphost.rust' = 'EaClip 独立剪贴板宿主。'
+        'cea.cliphost.rust.arm64' = 'EaClip ARM64 独立剪贴板宿主。'
+        'cea.clip.quicker.rust' = 'EaClip 的 Quicker V1 启动器。'
+        'cea.clip.quicker.rust.net10' = 'EaClip 的 Quicker V2 启动器。'
     }
     $archives = [Collections.Generic.List[object]]::new()
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)

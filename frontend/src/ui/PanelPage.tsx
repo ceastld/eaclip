@@ -441,7 +441,7 @@ export function PanelPage(): JSX.Element {
             panelMissing ? "未找到超级面板" : "面板加载失败",
             panelMissing
               ? "请在收藏中创建顶层收藏夹。"
-              : loadError || "请检查 ClipHost 是否已启动。"
+              : loadError || "请检查 EaClip 是否已启动。"
           )
         ) : null}
       </section>

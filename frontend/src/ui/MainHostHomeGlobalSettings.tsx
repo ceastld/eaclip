@@ -55,7 +55,7 @@ export function MainHostHomeGlobalSettings(): JSX.Element {
       }
       if (h.coldStartElevationSuppressed) {
         setHostElevationStandardTitle(
-          "DEBUG 构建默认不做冷启动提权。已勾选「以管理员身份运行」时：设置环境变量 CEA_CLIPHOST_ALLOW_DEBUG_ELEVATION=1 后重启本进程，或改用 Release；亦可右键「以管理员身份运行」启动 ClipHost。令牌检测仍以进程实际提升为准。"
+          "DEBUG 构建默认不做冷启动提权。已勾选「以管理员身份运行」时：设置环境变量 CEA_CLIPHOST_ALLOW_DEBUG_ELEVATION=1 后重启本进程，或改用 Release；亦可右键「以管理员身份运行」启动 EaClip。令牌检测仍以进程实际提升为准。"
         );
       } else {
         setHostElevationStandardTitle(undefined);

@@ -38,7 +38,7 @@ export function GpuiUpdateSettingsPreview({ language, initialAvailable = false }
     error: ["暂时无法下载，请稍后重试", "Download unavailable. Please try again."]
   };
   return <section className="update-preview" aria-label={copy(["关于与更新", "Updates"])}>
-    <div className="update-preview-product"><strong>ClipHost</strong>
+    <div className="update-preview-product"><strong>EaClip</strong>
       <span>{phase === "latest" ? "0.31.31" : "0.31.30"} · Windows x64</span></div>
     <div className="settings-preview-card update-preview-card">
       <div className="update-preview-action">

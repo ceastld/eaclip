@@ -54,7 +54,7 @@ export const commandDocCatalogItems: DocCommandItem[] = [
     command: "clip",
     label: "剪贴板",
     description:
-      "剪贴板窗口显示/隐藏、监听开关、手动处理变更、钉住等。实际由 ClipHost 执行时需能连上宿主进程。",
+      "剪贴板窗口显示/隐藏、监听开关、手动处理变更、钉住等。实际由 EaClip 执行时需能连上宿主进程。",
     exampleSections: [
       {
         title: "窗口与页签",
