@@ -661,6 +661,11 @@ jobs:
             --architectures "${architectures[@]}" --require-installers --require-cli \
             --output-directory .tmp/release-assets-local
 
+      - name: Prepare downloads and changes for the selected architectures
+        run: |
+          python3 host/scripts/release_notes.py .tmp/release-assets-local/local-manifest.json \
+            "release-notes/$RELEASE_TAG.md" .tmp/release-body.md
+
       - name: Create eaclip release without replacing an existing release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -680,8 +685,8 @@ jobs:
           if [[ "$RELEASE_ARCHITECTURES" == 'arm64' ]]; then options+=(--latest=false); fi
           gh release create "$RELEASE_TAG" --repo ceastld/eaclip \
             --verify-tag \
-            --title "ClipHost $RELEASE_VERSION (GPUI)" \
-            --notes-file "release-notes/$RELEASE_TAG.md" \
+            --title "ClipHost $RELEASE_VERSION" \
+            --notes-file .tmp/release-body.md \
             "${options[@]}" .tmp/assets/*
 
       - name: Verify uploaded metadata and downloaded assets
@@ -704,6 +709,7 @@ jobs:
           name: rust-windows-publication-attempt-${{ github.run_attempt }}
           path: |
             .tmp/existing-release-tags.txt
+            .tmp/release-body.md
             .tmp/release-assets-local/*.json
             .tmp/release-assets-remote/*.json
           include-hidden-files: true

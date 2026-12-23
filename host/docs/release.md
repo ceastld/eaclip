@@ -2,6 +2,12 @@
 
 Rust 源码、用户文档和发布说明在 eaclip 同一仓库评审。修改版本时，更新 `host/Cargo.toml` 和 `host/Cargo.lock`，并将面向用户的版本说明提交到 `release-notes/rust-v<版本>.md`。维护 [用户更新记录](../../docs/CHANGELOG.md) 时链接到相应 Release 及版本说明。
 
+## 发布页排版
+
+在 `release-notes/rust-v<版本>.md` 首行写 `# ClipHost <版本>`。正文按需使用 `### 新增`、`### 改进` 和 `### 修复`，每条写明用户能看到的变化。省略空分类以及手写下载链接。示例见 [0.32.24](../../release-notes/rust-v0.32.24.md)。
+
+发布时，[排版脚本](../scripts/release_notes.py) 根据校验通过的附件清单生成下载表，每种已构建的 Windows 架构占一列。安装版和便携版各占一行，表下显示北京时间的发布日期和更新说明。独立 CLI、构建信息和校验文件仍可在 Assets 中下载。应用内的更新说明只显示正文。
+
 ## 自动发布 Windows x64 软件包
 
 1. 一次推送或合并包含递增的三段数字版本、锁文件和对应的发布说明。Rust Workspace Check 对比整次推送前后的版本，检查说明标题和正文。PR 只校验，合入 `main` 后才登记发布请求。
