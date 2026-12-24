@@ -451,7 +451,7 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
         folders={folders} onFolders={setFolders} onValue={(id, next) => setMenuValues((current) => ({ ...current, [id]: next }))}
         onTrigger={() => open("trigger")} onExplorer={() => open("explorer")} onManageTextActions={() => open("textActions")} />;
       case "data": return data();
-      case "help": return <HelpHub language={language} version="0.32.26" preview={setToast} />;
+      case "help": return <HelpHub language={language} version="0.32.27" preview={setToast} />;
       case "about": return <GpuiUpdateSettingsPreview language={language} />;
       default: return fieldsCard(page.id);
     }

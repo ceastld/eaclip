@@ -77,12 +77,16 @@ fn sweep_legacy(peer: &Path) {
 
 impl LanReceiver {
     pub(crate) fn sweep_inactive(&mut self) {
-        if self.last_sweep.is_some_and(|t| t.elapsed() < SWEEP) {
+        self.sweep_inactive_at(Instant::now());
+    }
+
+    fn sweep_inactive_at(&mut self, now: Instant) {
+        if self.last_sweep.is_some_and(|t| now.duration_since(t) < SWEEP) {
             return;
         }
-        self.last_sweep = Some(Instant::now());
+        self.last_sweep = Some(now);
         self.sessions
-            .retain(|_, s| s.last_activity.elapsed() < IDLE);
+            .retain(|_, s| now.duration_since(s.last_activity) < IDLE);
         let root = self.lan_root.join("Temp");
         if !directory(&root) {
             return;
@@ -154,9 +158,10 @@ mod tests {
         receiver.sweep_inactive();
         assert!(live.exists() && legacy.join("other").exists());
         assert!(!abandoned.exists() && !legacy.join("file.part").exists());
-        receiver.sessions.get_mut("peer:msg").unwrap().last_activity = Instant::now() - IDLE;
-        receiver.last_sweep = None;
-        receiver.sweep_inactive();
+        // Windows runners can have less than one day of uptime. Advance
+        // the sweep clock to the expiration boundary instead of backdating it.
+        let expires = receiver.sessions["peer:msg"].last_activity + IDLE;
+        receiver.sweep_inactive_at(expires);
         assert!(!live.exists() && receiver.sessions.is_empty());
     }
 }
