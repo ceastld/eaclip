@@ -747,18 +747,25 @@ impl EditorProtection {
 
     fn acquire_kind(host: Arc<HostState>, editor: bool) -> Self {
         ACTIVE_INPUT_WINDOWS.fetch_add(1, Ordering::AcqRel);
-        host.chrome_web_action(&json!({ "kind":"clipboardHostChrome", "sourceHostWindow":"clipboard", "route":"/clipboard", "isClipboardEditing":true }));
-        host.apply_window_action_for("setSpaModalOpen", true, "clipboard");
+        Self::set_editing(&host, true);
         Self { host, editor }
+    }
+
+    fn set_editing(host: &HostState, editing: bool) {
+        host.chrome_web_action(&json!({
+            "kind": "clipboardHostChrome",
+            "sourceHostWindow": "clipboard",
+            "route": host.native_clipboard_route(),
+            "isClipboardEditing": editing,
+        }));
+        host.apply_window_action_for("setSpaModalOpen", editing, "clipboard");
     }
 }
 impl Drop for EditorProtection {
     fn drop(&mut self) {
         if self.editor { ACTIVE_EDITORS.fetch_sub(1, Ordering::AcqRel); }
         if ACTIVE_INPUT_WINDOWS.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.host.chrome_web_action(&json!({ "kind":"clipboardHostChrome", "sourceHostWindow":"clipboard", "route":"/clipboard", "isClipboardEditing":false }));
-            self.host
-                .apply_window_action_for("setSpaModalOpen", false, "clipboard");
+            Self::set_editing(&self.host, false);
         }
     }
 }
@@ -2624,6 +2631,19 @@ impl Render for EditorWindow {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn editor_protection_preserves_the_active_clipboard_tab() {
+        cliphost_core::force_headless(true);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = cliphost_core::AppPaths::from_data_root(dir.path().join("data"));
+        let host = Arc::new(HostState::open(paths, 0).unwrap());
+        host.chrome_web_action(&json!({"kind": "clipboardHostChrome", "route": "/favorites"}));
+        let guard = EditorProtection::acquire(host.clone());
+        assert_eq!(host.native_clipboard_route(), "/favorites");
+        drop(guard);
+        assert_eq!(host.native_clipboard_route(), "/favorites");
+    }
 
     #[test]
     fn toolbar_toggle_closes_only_a_clean_settled_editor() {

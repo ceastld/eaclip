@@ -44,4 +44,4 @@ Quicker 入口 DLL 继续独立管理，复用 `0.31.14.1`；x64 最低兼容要
 
 设备同步已完成定向逻辑、回环 TLS 与隔离界面检查；这些检查不能替代真实两台 Windows 收发、系统剪贴板读回、微信或系统同步并存、锁屏／睡眠／断线现场行为。物理输入法、OLE 拖放、跨显示器拖动及生产透明合成仍保留相应验证边界。程序尚未配置可信发布者代码签名，也未取得卡巴斯基复测确认。
 
-问题反馈与功能建议请提交到 [统一反馈仓库](https://github.com/QuickerHub/cea-action-issues/issues)。
+问题反馈与功能建议请提交到 [eaclip Issues](https://github.com/ceastld/eaclip/issues)。

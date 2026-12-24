@@ -26,4 +26,4 @@
 
 文件对话框的定向回归及两个自建另存为窗口已验证目录跳转和原文件名保留；本地接口回归与 GPUI 构建通过。正式产物按两种架构分别执行原生回归、隔离启动、载荷与运行库校验，并对原 ZIP 扫描后再分发。完整中文输入法、物理拖放、第三方应用回贴和 ARM64 桌面操作仍按实际验收结果记录，不以隔离启动检查代替。
 
-问题反馈与功能建议请提交到 [统一反馈仓库](https://github.com/QuickerHub/cea-action-issues/issues)。
+问题反馈与功能建议请提交到 [eaclip Issues](https://github.com/ceastld/eaclip/issues)。

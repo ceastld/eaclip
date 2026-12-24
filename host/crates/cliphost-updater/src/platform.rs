@@ -87,6 +87,7 @@ mod native {
     // This is the exact named gate used by RustClipHostLauncher.RunPackage.
     // It serializes self-update, Quicker package sync and Quicker cold launch.
     pub(crate) struct InstallGate(HANDLE);
+    const STARTUP: &str = "Local\\ClipHostRust_Startup_28965";
     impl InstallGate {
         pub(crate) fn acquire(root: &Path, fixture: bool) -> Result<Self> {
             use sha2::{Digest, Sha256};
@@ -96,12 +97,24 @@ mod native {
                     Sha256::digest(root.to_string_lossy().as_bytes())
                 )
             } else {
-                "Local\\ClipHostRust_Startup_28965".into()
+                STARTUP.into()
             };
+            Self::lock(&mutex_name, 3000)
+        }
+
+        pub(crate) fn try_startup() -> Result<Self> {
+            Self::lock(STARTUP, 0)
+        }
+
+        pub(crate) fn try_dependency(architecture: &str) -> Result<Self> {
+            Self::lock(&format!("Local\\ClipHostRust_Dependency_{architecture}"), 0)
+        }
+
+        fn lock(mutex_name: &str, timeout: u32) -> Result<Self> {
             let name: Vec<_> = mutex_name.encode_utf16().chain(Some(0)).collect();
             let handle = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }
                 .map_err(|e| invalid(format!("无法建立安装互斥锁：{e}")))?;
-            let result = unsafe { WaitForSingleObject(handle, 3000) };
+            let result = unsafe { WaitForSingleObject(handle, timeout) };
             if result != WAIT_OBJECT_0 && result != WAIT_ABANDONED {
                 unsafe {
                     let _ = CloseHandle(handle);
@@ -110,6 +123,32 @@ mod native {
             }
             Ok(Self(handle))
         }
+    }
+    pub(crate) fn quicker_packages() -> Option<std::path::PathBuf> {
+        use windows::Win32::{
+            Storage::FileSystem::GetDriveTypeW,
+            System::Com::CoTaskMemFree,
+            UI::Shell::{FOLDERID_Documents, SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY},
+        };
+        let raw = unsafe {
+            SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DONT_VERIFY, HANDLE::default())
+                .ok()?
+        };
+        let path = unsafe { raw.to_string() };
+        unsafe { CoTaskMemFree(Some(raw.0.cast())) };
+        let path = std::path::PathBuf::from(path.ok()?);
+        let std::path::Component::Prefix(prefix) = path.components().next()? else {
+            return None;
+        };
+        let std::path::Prefix::Disk(letter) = prefix.kind() else {
+            return None;
+        };
+        // Documents may be redirected to a network share or a mapped drive.
+        let drive = [letter as u16, b':' as u16, b'\\' as u16, 0];
+        if unsafe { GetDriveTypeW(PCWSTR(drive.as_ptr())) } != 3 {
+            return None;
+        }
+        Some(path.join("Quicker").join("_packages"))
     }
     impl Drop for InstallGate {
         fn drop(&mut self) {

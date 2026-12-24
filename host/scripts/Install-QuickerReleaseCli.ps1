@@ -85,16 +85,22 @@ if (![string]::IsNullOrWhiteSpace($env:QUICKER_CLI_READ_TOKEN)) {
     $ghEnvironment.GH_TOKEN = $env:QUICKER_CLI_READ_TOKEN
     $ghEnvironment.GITHUB_TOKEN = $null
 }
-$null = Invoke-QuickerInstallerProcess -FileName $gh -Arguments @(
-    'release', 'download', $releaseTag, '--repo', 'QuickerHub/quicker',
-    '--pattern', $assetName, '--dir', $destination
-) -Environment $ghEnvironment -FailureMessage 'Could not download the pinned Quicker CLI release.'
 $archive = Join-Path $destination $assetName
-if (!(Test-Path -LiteralPath $archive -PathType Leaf) -or
-    (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expectedSha256) {
-    throw 'Pinned Quicker CLI archive SHA-256 mismatch.'
+try {
+    $null = Invoke-QuickerInstallerProcess -FileName $gh -Arguments @(
+        'release', 'download', $releaseTag, '--repo', 'QuickerHub/quicker',
+        '--pattern', $assetName, '--dir', $destination
+    ) -Environment $ghEnvironment -FailureMessage 'Could not download the pinned Quicker CLI release.'
+    if (!(Test-Path -LiteralPath $archive -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expectedSha256) {
+        throw 'Pinned Quicker CLI archive SHA-256 mismatch.'
+    }
+    Expand-Archive -LiteralPath $archive -DestinationPath $destination
+} finally {
+    if (Test-Path -LiteralPath $archive -PathType Leaf) {
+        Remove-Item -LiteralPath $archive -Force
+    }
 }
-Expand-Archive -LiteralPath $archive -DestinationPath $destination
 $executable = Join-Path $destination 'win-x64/quicker.exe'
 $assembly = Join-Path $destination 'win-x64/quicker.dll'
 foreach ($path in @($executable, $assembly,

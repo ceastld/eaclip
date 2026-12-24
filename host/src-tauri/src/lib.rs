@@ -653,11 +653,8 @@ pub fn run() {
             tracing::info!(elapsed_ms = run_started.elapsed().as_millis(), "Host Tauri setup entered");
             let preferred_port = cliphost_core::resolve_listen_port();
             let (port, http_listener) = cliphost_http::bind_loopback_with_fallback(preferred_port)?;
-            let host = HostState::open(paths, port).map_err(std::io::Error::other)?;
-            if background_launch {
-                // Match the native visibility before hooks, tray or RPC can toggle it.
-                host.dismiss_native_window("clipboard");
-            }
+            let host = HostState::open_for_launch(paths, port, background_launch)
+                .map_err(std::io::Error::other)?;
             host.set_window_runtime_ready(false);
             app.manage(host.clone());
             #[cfg(windows)]
@@ -2140,8 +2137,10 @@ mod tests {
         use cliphost_core::{ChromeCommand, HostState, paths::AppPaths};
         cliphost_core::clipboard::force_headless(true);
         let root = tempfile::tempdir().unwrap();
-        let host = HostState::open(AppPaths::from_data_root(root.path().to_path_buf()), 28965).unwrap();
-        host.dismiss_native_window("clipboard");
+        let host = HostState::open_for_launch(
+            AppPaths::from_data_root(root.path().to_path_buf()), 28965, true,
+        ).unwrap();
+        assert!(host.take_chrome_task().is_none());
         super::update_page_input_readiness(&host, "clipboard", tauri::webview::PageLoadEvent::Finished);
         assert!(!host.hide_snapshot().visible);
         while let Some(task) = host.take_chrome_task() {

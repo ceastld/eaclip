@@ -166,7 +166,7 @@ fn settings_nav_group_label(group: usize) -> Option<&'static str> {
 }
 
 fn settings_nav_order(id: &str) -> (usize, usize) {
-    let order = match settings_navigation_id(id) {
+    let order = match settings_page_id(id) {
         "clip" | "quickPaste" | DATA_PAGE => 0,
         "trigger" | "panel" | HELP_PAGE => 1,
         "global" | "menu_global" | UPDATE_PAGE => 2,
@@ -205,7 +205,7 @@ fn main_page_search_schema(id: &str) -> Option<Value> {
             {"key":"rules","label":tr("管理文本操作", "Edit text actions"),"description":"文本操作 规则 正则 替换 清理 格式 模板 text actions rules regex replace"}
         ])),
         HELP_PAGE => (tr("帮助", "Help"), json!([
-            {"key":"docs","label":tr("使用说明与命令参考", "Guides & commands"),"description":"帮助 文档 说明 命令 快捷键 关于 赞赏 help docs usage commands shortcuts"}
+            {"key":"docs","label":tr("软件核心与使用帮助", "Project & help"),"description":"帮助 官网 文档 说明 命令 快捷键 关于 赞赏 开源 项目源码 更新记录 使用引导 常见问题 问题反馈 作者 help docs usage commands shortcuts source github feedback faq changelog"}
         ])),
         _ => return None,
     };
@@ -221,7 +221,9 @@ fn super_menu_route_section(config_id: &str) -> Option<&'static str> {
     }
 }
 
-fn settings_navigation_id(config_id: &str) -> &str {
+/// The retained editor opened by a route. Explorer owns its own history and
+/// save lifecycle even though its sidebar parent is Super menu.
+fn settings_page_id(config_id: &str) -> &str {
     if matches!(config_id, SYSTEM_PAGE | "system") {
         "global"
     } else if matches!(config_id, LAN_PAGE | "deviceSync") {
@@ -233,7 +235,13 @@ fn settings_navigation_id(config_id: &str) -> &str {
     }
 }
 
-/// Text actions retain searchable/deep-link metadata, but are a child of Super menu.
+fn settings_navigation_id(config_id: &str) -> &str {
+    match settings_page_id(config_id) {
+        "user" => "menu_global",
+        page => page,
+    }
+}
+
 fn sidebar_settings_page(id: &str) -> bool {
     id != TEXT_ACTIONS_PAGE && settings_navigation_id(id) == id
 }
@@ -253,7 +261,7 @@ fn settings_search_group_title(page: Option<&str>, group: &str) -> String {
 }
 
 fn settings_search_label(config_id: &str, label: &str) -> String {
-    if config_id == "menu_file" {
+    if matches!(config_id, "menu_file" | "user") {
         format!("{} · {label}", tr("超级菜单", "Super menu"))
     } else {
         label.to_string()
@@ -261,7 +269,7 @@ fn settings_search_label(config_id: &str, label: &str) -> String {
 }
 
 fn index_settings_schema(index: &mut SettingsSearchIndex, id: &str, label: &str, schema: &Value) {
-    if id == "menu_file" {
+    if matches!(id, "menu_file" | "user") {
         // The index prefers configLabel over its fallback label. Decorate the
         // metadata itself, while the persisted schema/config ID stays intact.
         let mut metadata = schema.clone();
@@ -325,7 +333,7 @@ fn settings_nav_icon(id: &str) -> &'static str {
         "quickPaste" => "paste",
         "clip" => "clipboard",
         "panel" => "star",
-        "user" => "all",
+        "user" => "folder-open",
         "menu_global" => "list",
         "menu_file" => "file",
         DATA_PAGE => "folder-open",
@@ -354,7 +362,7 @@ fn settings_schema_pages(
         .iter()
         .filter(|(id, _)| {
             searchable_settings_page(id)
-                || (id == "textAction" && active.is_some_and(|id| settings_navigation_id(id) == "menu_global"))
+                || (id == "textAction" && active.is_some_and(|id| settings_page_id(id) == "menu_global"))
         })
         .cloned()
         .collect()
@@ -5377,6 +5385,11 @@ impl SettingsWindow {
         for form in self.visible_forms() {
             handles.extend(form.read(cx).tab_focus_handles(cx));
         }
+        if !self.search_query.is_active() && self.active == HELP_PAGE {
+            if let Some(page) = &self.data_page {
+                handles.extend(page.read(cx).help_focus_handles(cx));
+            }
+        }
         if !self.search_query.is_active() && self.active == DATA_PAGE {
             if let Some(page) = &self.data_page {
                 handles.extend(page.read(cx).data_focus_handle(cx));
@@ -5755,7 +5768,7 @@ impl SettingsWindow {
             self.retire_system_request();
             self.pending_route = Some(route.to_string());
             self.navigate(&page, window, cx);
-            if self.leave.is_none() && self.active == settings_navigation_id(&page) {
+            if self.leave.is_none() && self.active == settings_page_id(&page) {
                 self.apply_pending_route(window, cx);
             }
         }
@@ -5902,7 +5915,7 @@ impl SettingsWindow {
             .is_some_and(|page| settings_navigation_id(page) == "global" && page != "global");
         let requested_super_section = page.as_deref().and_then(super_menu_route_section);
         let active = page
-            .map(|page| settings_navigation_id(&page).to_string())
+            .map(|page| settings_page_id(&page).to_string())
             .filter(|page| pages.iter().any(|(id, _)| id == page))
             .or_else(|| pages.first().map(|(id, _)| id.clone()))
             .unwrap_or_else(|| "global".into());
@@ -6770,7 +6783,7 @@ impl SettingsWindow {
         let system_requested = page == SYSTEM_PAGE || page == "system";
         let text_actions_manager = page == "textAction";
         let section = super_menu_route_section(page);
-        let page = settings_navigation_id(page);
+        let page = settings_page_id(page);
         if !self.pages.iter().any(|(id, _)| id == page) {
             return;
         }
@@ -6810,7 +6823,7 @@ impl SettingsWindow {
             let Some(page) = settings_page_from_route(&route) else {
                 return;
             };
-            if settings_navigation_id(&page) != self.active {
+            if settings_page_id(&page) != self.active {
                 return;
             }
             if page == SYSTEM_PAGE {
@@ -7072,31 +7085,43 @@ impl SettingsWindow {
 }
 
 impl SettingsWindow {
-    /// The text actions manager reuses the retained form and its save/IME leave
-    /// barrier; it does not create a second editor or persistence session.
+    fn super_menu_child_body(&self, page: &'static str, body: impl IntoElement, cx: &Context<Self>) -> AnyElement {
+        let t = self.tokens.theme(self.dark);
+        let (back_id, label) = if page == "user" {
+            ("settings-explorer-parent", tr("资源管理器", "Explorer"))
+        } else {
+            ("settings-text-actions-parent", tr("文本操作", "Text actions"))
+        };
+        rsx! { <div flex_1 min_w_0 min_h_0 flex flex_col overflow_hidden /> }
+            .child(rsx! {
+                <div flex_none min_h={px(38.0)} px={px(self.tokens.settings.content_padding_x)}
+                    flex items_center gap={px(6.0)} border_b_1 border_color={self.palette(t).row_border}
+                    text_size={px(self.tokens.settings.description_font_size)} text_color={color(&t.text_muted)} />
+            }
+                .child(div().id(back_id).cursor_pointer().py(px(6.0))
+                    .text_color(color(&t.text_secondary)).hover(|el| el.text_color(color(&t.accent)))
+                    .child(tr("超级菜单", "Super menu"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if page == "user" {
+                            this.navigate("menu_file", window, cx);
+                        } else {
+                            this.super_menu_actions_expanded = false;
+                            this.navigate("menu_global", window, cx);
+                            this.request_super_menu_section("text-actions", cx);
+                        }
+                    })))
+                .child(svg().path(self.tokens.icons.get("chevron-right").cloned().unwrap_or_default())
+                    .size(px(12.0)).text_color(color(&t.text_muted)))
+                .child(label))
+            .child(body)
+            .into_any_element()
+    }
+
     fn text_actions_manager_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
         match self.forms.get("textAction").and_then(|form| form.read(cx).text_actions.clone()) {
             Some(actions) => {
                 actions.update(cx, |actions, cx| actions.set_embedded(false, cx));
-                let t = self.tokens.theme(self.dark);
-                rsx! { <div flex_1 min_w_0 min_h_0 flex flex_col overflow_hidden /> }
-                    .child(rsx! {
-                        <div flex_none min_h={px(38.0)} px={px(self.tokens.settings.content_padding_x)}
-                            flex items_center gap={px(6.0)} border_b_1 border_color={self.palette(t).row_border}
-                            text_size={px(self.tokens.settings.description_font_size)} text_color={color(&t.text_muted)} />
-                    }
-                        .child(div().id("settings-text-actions-parent").cursor_pointer()
-                            .text_color(color(&t.text_secondary))
-                            .child(tr("超级菜单", "Super menu"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.super_menu_actions_expanded = false;
-                                this.navigate("menu_global", window, cx);
-                                this.request_super_menu_section("text-actions", cx);
-                            })))
-                        .child(svg().path(self.tokens.icons.get("chevron-right").cloned().unwrap_or_default()).size(px(12.0)))
-                        .child(tr("文本操作", "Text actions")))
-                    .child(actions)
-                    .into_any_element()
+                self.super_menu_child_body(TEXT_ACTIONS_PAGE, actions, cx)
             }
             None => div().p(px(24.0)).child(tr("正在读取文本操作…", "Loading text actions…")).into_any_element(),
         }
@@ -7343,7 +7368,8 @@ impl Render for SettingsWindow {
                             self.hover_progress(&nav_id)
                         };
                         widgets::navigation_row(s)
-                            .when(f32::from(window.viewport_size().height) < 640. || self.active == "menu_global",
+                            // Reserve space for both child rows without moving the parent on click.
+                            .when(f32::from(window.viewport_size().height) < 672.,
                                 |row| row.min_h(px(34.)).py(px(5.)))
                             .id(nav_id.clone())
                             .when(active, |item| {
@@ -7397,27 +7423,32 @@ impl Render for SettingsWindow {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.select(&page, window, cx)
                             }))
-                            .tooltip(settings_help(label, t.clone()))
+                            .when(id != "menu_global", |row| row.tooltip(settings_help(label, t.clone())))
                             .into_any_element()
                     });
-                    if id == "menu_global" && !searching && self.active == "menu_global" {
-                        let active = self.text_actions_manager;
-                        rows.push(
-                            widgets::navigation_row(s)
-                                .id("page-text-actions-child")
-                                .ml(px(18.0)).min_h(px(30.0)).h(px(30.0))
-                                .text_size(px(s.description_font_size))
-                                .text_color(color(if active { &t.text } else { &t.text_secondary }))
-                                .when(active, |row| row.bg(palette.control_hover)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(widgets::navigation_marker(t)))
-                                .when(!active, |row| row.hover(|style| style.bg(palette.control_hover)))
-                                .child(svg().path(tokens.icons.get("text").cloned().unwrap_or_default())
-                                    .size(px(14.0)).flex_none().text_color(color(if active { &t.accent } else { &t.text_muted })))
-                                .child(tr("文本操作", "Text actions"))
-                                .on_click(cx.listener(|this, _, window, cx| this.navigate(TEXT_ACTIONS_PAGE, window, cx)))
-                                .into_any_element(),
-                        );
+                    if id == "menu_global" && !searching && settings_navigation_id(&self.active) == id {
+                        for (page, row_id, label) in [
+                            ("user", "page-explorer-child", tr("资源管理器", "Explorer")),
+                            (TEXT_ACTIONS_PAGE, "page-text-actions-child", tr("文本操作", "Text actions")),
+                        ] {
+                            let active = nav_active == page;
+                            rows.push(
+                                widgets::navigation_row(s)
+                                    .id(row_id)
+                                    .ml(px(18.0)).min_h(px(30.0)).h(px(30.0))
+                                    .text_size(px(s.description_font_size))
+                                    .text_color(color(if active { &t.text } else { &t.text_secondary }))
+                                    .when(active, |row| row.bg(palette.control_hover)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(widgets::navigation_marker(t)))
+                                    .when(!active, |row| row.hover(|style| style.bg(palette.control_hover)))
+                                    .child(svg().path(tokens.icons.get(settings_nav_icon(page)).cloned().unwrap_or_default())
+                                        .size(px(14.0)).flex_none().text_color(color(if active { &t.accent } else { &t.text_muted })))
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, window, cx| this.navigate(page, window, cx)))
+                                    .into_any_element(),
+                            );
+                        }
                     }
                 }
                 rows
@@ -7689,7 +7720,15 @@ impl Render for SettingsWindow {
                     flow = flow.child(
                         widgets::section(tr("文件菜单", "File menu"), s, t).relative()
                             .child(self.super_menu_sections.section_marker("files"))
-                            .child(file.clone()),
+                            .child(file.clone())
+                            .child(div().flex().child(
+                                div().id("settings-open-explorer").flex().items_center().gap(px(6.)).py(px(5.))
+                                    .cursor_pointer().text_size(px(13.)).text_color(color(&t.accent))
+                                    .child(tr("资源管理器 · 历史记录与排除目录", "Explorer · History and excluded folders"))
+                                    .child(svg().path(tokens.icons.get("chevron-right").cloned().unwrap_or_default())
+                                        .size(px(12.)).text_color(color(&t.accent)))
+                                    .on_click(cx.listener(|this, _, window, cx| this.navigate("user", window, cx)))
+                            )),
                     );
                 }
                 let mut actions_section = widgets::section(tr("文本操作", "Text actions"), s, t)
@@ -7721,36 +7760,6 @@ impl Render for SettingsWindow {
                     );
                 }
                 flow = flow.child(actions_section);
-            }
-            if self.active == "user" {
-                let help = widgets::row(true, false, s)
-                    .child(widgets::description(palette).child(tr(
-                        "在“打开”或“另存为”窗口中唤起文件菜单，再选择目标文件夹，即可切换到该目录。常用目录可以在文件菜单设置中维护。",
-                        "Open the File menu while an Open or Save As dialog is active, then choose a folder to navigate there. Manage your usual folders in File menu settings.",
-                    )))
-                    .child(
-                        rsx! {
-                            <div id={"settings-explorer-file-menu"} min_h={px(s.control_height)}
-                                px={px(10.0)} py={px(5.0)} flex_none flex items_center
-                                rounded={px(8.0)} border_1 border_color={palette.control_border}
-                                bg={palette.control} text_size={px(12.0)}
-                                text_color={color(&t.text_secondary)} cursor_pointer />
-                        }
-                            .hover(|style| style.bg(palette.control_hover))
-                            .child(tr("文件菜单设置", "File menu settings"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.navigate("menu_file", window, cx);
-                            })),
-                    );
-                let reopen = widgets::row(true, false, s)
-                    .child(widgets::description(palette).child(tr(
-                        "最近关闭的文件夹会出现在文件菜单的“打开的文件夹 → 重开”中。关闭记录后，已有历史仍可使用；数量设置会自动保存。",
-                        "Recently closed folders appear under Open folders → Reopen in the File menu. Turning recording off keeps existing history available. Limits save automatically.",
-                    )));
-                flow = flow.child(
-                    widgets::section(tr("文件夹跳转与重开", "Browse & reopen folders"), s, t)
-                        .child(widgets::card([help.into_any_element(), reopen.into_any_element()], s, palette)),
-                );
             }
         }
         let status_error = self
@@ -7849,7 +7858,9 @@ impl Render for SettingsWindow {
         let full_bleed_body = full_bleed.then(|| if self.text_actions_manager {
             self.text_actions_manager_body(cx)
         } else if self.active == "user" {
-            self.reopen_page.clone().map_or_else(|| div().into_any_element(), |page| page.into_any_element())
+            self.reopen_page.clone().map_or_else(|| div().into_any_element(), |page| {
+                self.super_menu_child_body("user", div().flex_1().min_h_0().overflow_hidden().child(page), cx)
+            })
         } else {
             self.data_page.clone().map_or_else(|| div().into_any_element(), |page| page.into_any_element())
         });
@@ -7954,6 +7965,9 @@ mod tests {
             ("托盘", HOME_PAGE), ("重启", HOME_PAGE), ("正则", TEXT_ACTIONS_PAGE)] {
             assert_eq!(index.matches(query, &order).first().map(|item| item.config_id.as_str()), Some(page), "{query}");
         }
+        for query in ["软件核心", "项目源码", "更新记录", "常见问题", "问题反馈", "github"] {
+            assert!(index.matches(query, &order).iter().any(|item| item.config_id == HELP_PAGE), "{query}");
+        }
         let commands = index.matches("命令", &order);
         assert!(commands.iter().any(|item| item.config_id == HOME_PAGE));
         assert!(commands.iter().any(|item| item.config_id == HELP_PAGE));
@@ -7994,11 +8008,28 @@ mod tests {
             assert_eq!(super_menu_route_section(requested), Some("text-actions"));
             assert_eq!(super_menu_route_section(requested), super_menu_route_section(&resolved));
         }
-        assert_eq!(settings_navigation_id("user"), "user");
-        assert!(!settings_scope_includes(Some("menu_global"), "user"));
-        assert_eq!(settings_navigation_match_count("menu_global", [("menu_global", 4), ("menu_file", 3), ("clip", 8)]), 7);
+        assert_eq!(settings_navigation_id("user"), "menu_global");
+        assert!(!sidebar_settings_page("user"));
+        assert!(settings_scope_includes(Some("menu_global"), "user"));
+        assert_eq!(settings_navigation_match_count("menu_global", [("menu_global", 4), ("menu_file", 3), ("user", 2), ("clip", 8)]), 9);
         let pages = vec![("menu_global".into(), "超级菜单".into()), ("textAction".into(), "文本操作".into())];
         assert!(settings_schema_pages(&pages, Some("menu_global")).iter().any(|(id, _)| id == "textAction"));
+    }
+
+    #[test]
+    fn explorer_search_and_deep_links_open_the_retained_manager() {
+        let mut index = SettingsSearchIndex::default();
+        let schema = main_page_search_schema("user").unwrap();
+        index_settings_schema(&mut index, "user", "", &schema);
+        for query in [tr("超级菜单", "Super menu"), tr("资源管理器", "Explorer"), tr("排除目录", "Excluded folders")] {
+            let results = index.matches(query, &["user".into()]);
+            assert_eq!(results.len(), 1, "{query}");
+            assert_eq!(settings_page_id(&results[0].config_id), "user");
+        }
+        let route = settings_page_from_route("/main/settings/user").unwrap();
+        assert_eq!(settings_page_id(&route), "user");
+        assert!(native_settings_page(&route) && full_bleed_settings_page(&route));
+        assert_eq!(settings_page_id("menu_file"), "menu_global");
     }
 
     #[test]

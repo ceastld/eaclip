@@ -24,6 +24,7 @@
 .settings-preview-sidebar nav { display: flex; flex-direction: column; gap: var(--settings-preview-navigationGap); }
 .settings-preview .settings-preview-nav-item { position: relative; display: grid; grid-template-columns: var(--settings-preview-iconSize) minmax(var(--settings-preview-navigationLabelMinChars), max-content) minmax(var(--settings-preview-countWidth), max-content); align-items: center; column-gap: var(--settings-preview-navigationInnerGap); flex: none; height: var(--settings-preview-navigationHeight); padding: 0 var(--settings-preview-navigationPaddingX); border: 0; border-radius: var(--settings-preview-navigationRadius); background: transparent; color: var(--gpui-textSecondary); text-align: left; font-size: inherit; line-height: inherit; }
 .settings-preview-nav-item:hover { background: var(--gpui-hover); }
+.settings-preview .settings-preview-nav-child { margin-left: 18px; height: 30px; font-size: var(--settings-preview-descriptionFontSize); }
 .settings-preview .settings-preview-nav-item.is-active { background: color-mix(in srgb, var(--gpui-neutralActive) var(--settings-preview-selectionPercent), var(--gpui-background)); color: var(--gpui-text); }
 .settings-preview-nav-item.is-active::before { content: ""; position: absolute; left: 0; top: 50%; transform: translateY(-50%); width: var(--settings-preview-markerWidth); height: var(--settings-preview-markerHeight); background: var(--gpui-accent); border-radius: var(--settings-preview-markerWidth); }
 .settings-preview-nav-item.is-active > .gpui-align-icon { color: var(--gpui-accent); }

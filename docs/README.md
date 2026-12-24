@@ -1,6 +1,8 @@
 # EaClip（Cea 剪贴板）使用文档
 
-EaClip 是 Windows 剪贴板管理工具，采用 Rust 和 GPUI 原生界面。从 **0.32.25** 开始，软件中原来显示的 ClipHost 统一改为 EaClip。
+EaClip 是开源的 Windows 剪贴板管理器。你可以搜索复制过的文字、图片和文件，收藏常用内容，或在设备之间传送内容。
+
+第一次使用可以从[安装与配置](install.md)开始。已经安装的用户可以打开主窗口的 **帮助**，查看版本、重新打开首次使用引导或搜索命令示例。
 
 | 文档 | 内容 |
 | --- | --- |
@@ -27,4 +29,4 @@ EaClip 是 Windows 剪贴板管理工具，采用 Rust 和 GPUI 原生界面。�
 ## 下载与反馈
 
 - 下载：[EaClip Releases](https://github.com/ceastld/eaclip/releases/latest)
-- 问题反馈与功能建议：[QuickerHub/cea-action-issues](https://github.com/QuickerHub/cea-action-issues/issues)
+- 在 [EaClip Issues](https://github.com/ceastld/eaclip/issues) 反馈问题或提出功能建议

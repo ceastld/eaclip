@@ -17,5 +17,5 @@ Windows x64 用户安装时选 `-setup.exe`。免安装使用请下载 `eaclip-<
 - [源码与构建](SOURCE.md)
 - [在 Quicker 中安装「剪贴板」](https://getquicker.net/Sharedaction?code=9ec53d43-5539-4571-6886-08d8c752bfcb)
 - [更新记录](docs/CHANGELOG.md)
-- [问题反馈与功能建议](https://github.com/QuickerHub/cea-action-issues/issues)
+- [问题反馈与功能建议](https://github.com/ceastld/eaclip/issues)
 - [使用说明与常见问题](docs/README.md)

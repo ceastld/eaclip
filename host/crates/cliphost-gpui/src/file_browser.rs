@@ -22,7 +22,10 @@ use gpui::{
     EventEmitter, FocusHandle, KeyDownEvent, ListAlignment, ListState, MouseButton, SharedString,
     Stateful, Subscription, Task, Window, WindowBounds, WindowHandle, WindowOptions,
 };
-use gpui_rsx::rsx;
+mod listing;
+mod preview;
+mod workspace;
+use listing::{next_cursor, Field, Layout, Popup, View, Workspace};
 use serde_json::{json, Value};
 
 use crate::{
@@ -76,20 +79,29 @@ pub enum FileBrowserEvent {
     ToggleFileMenu(String),
 }
 
-/// Docked inside the super menu (2026-10-26): the menu's root column is the
-/// sidebar, so a panel shows one header row, its list and an action footer.
+/// Docked panes keep their own navigation and view state. The parent owns
+/// split geometry, the target window and file-menu commands.
 struct EmbeddedBrowser {
     lease: Option<NativeFileBrowserPanelLease>,
     width: f32,
     reload_on_resume: bool,
     can_split: bool,
+    split: bool,
     go_label: String,
     in_file_menu: bool,
 }
 
 impl EmbeddedBrowser {
     fn new(width: f32) -> Self {
-        Self { lease: None, width, reload_on_resume: false, can_split: false, go_label: String::new(), in_file_menu: false }
+        Self {
+            lease: None,
+            width,
+            reload_on_resume: false,
+            can_split: false,
+            split: false,
+            go_label: String::new(),
+            in_file_menu: false,
+        }
     }
 }
 
@@ -106,8 +118,7 @@ enum Row {
     Label(&'static str, usize),
     Places(Vec<BrowserPlace>),
     Drives(Vec<BrowserDrive>),
-    Entry(usize),
-    Hint,
+    Entries(std::ops::Range<usize>),
 }
 
 fn path_title(path: &str) -> String {
@@ -259,9 +270,11 @@ pub struct FileBrowserWindow {
     home_loaded: bool,
     fixture: bool,
     embedded: Option<EmbeddedBrowser>,
-    filter_open: bool,
-    detail: bool,
-    more_open: bool,
+    // Cursor positions index the filtered entries, independent of wrapping.
+    order: Vec<usize>,
+    visible: Vec<usize>,
+    workspace: Workspace,
+    preview: preview::FilePreview,
 }
 
 impl EventEmitter<FileBrowserEvent> for FileBrowserWindow {}
@@ -301,14 +314,18 @@ impl FileBrowserWindow {
                             this.cursor = None;
                             this.reproject(cx);
                         }
-                        SearchEvent::Submit => this.open_cursor(window, cx),
+                        SearchEvent::Submit => {
+                            if this.cursor.is_some() {
+                                this.open_cursor(window, cx);
+                            } else if !this.visible.is_empty() {
+                                this.cursor = Some(0);
+                                this.reveal_cursor();
+                                this.focus.focus(window);
+                                cx.notify();
+                            }
+                        }
                         SearchEvent::Escape => {
-                            this.filter
-                                .update(cx, |input, cx| input.set_text(String::new(), window, cx));
-                            this.filter_open = false;
-                            this.query.clear();
-                            this.reproject(cx);
-                            this.focus.focus(window);
+                            this.clear_filter(window, cx);
                         }
                     },
                 ),
@@ -368,9 +385,10 @@ impl FileBrowserWindow {
             home_loaded: false,
             fixture: false,
             embedded: None,
-            filter_open: false,
-            detail: false,
-            more_open: false,
+            order: Vec::new(),
+            visible: Vec::new(),
+            workspace: Workspace::default(),
+            preview: preview::FilePreview::default(),
         };
         this.configure_inputs(cx);
         this
@@ -409,13 +427,11 @@ impl FileBrowserWindow {
                 embedded.reload_on_resume = false;
                 reload
             });
-            if reload { self.reload(cx); }
-            self.ensure_sidebar_home(false, cx);
-            if self.path.is_empty() && self.home_loaded && !self.fixture {
-                self.drive_queue = self.home.drives.iter().filter(|d| d.kind == "fixed" && d.capacity.is_none())
-                    .cloned().map(|d| (self.epoch, d)).collect();
-                self.pump_drives(cx);
+            if reload {
+                self.reload(cx);
             }
+            self.ensure_sidebar_home(false, cx);
+            self.queue_drive_details(cx);
             self.focus_embedded(window, cx);
             cx.notify();
         }
@@ -474,10 +490,22 @@ impl FileBrowserWindow {
 
     /// Parent-owned chrome: whether a second panel fits, the footer verb for
     /// the accepted target, and the current folder's file-menu membership.
-    pub fn set_embedded_chrome(&mut self, can_split: bool, go_label: &str, in_file_menu: bool, cx: &mut Context<Self>) {
+    pub fn set_embedded_chrome(
+        &mut self,
+        can_split: bool,
+        split: bool,
+        go_label: &str,
+        in_file_menu: bool,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(embedded) = &mut self.embedded {
-            if embedded.can_split != can_split || embedded.go_label != go_label || embedded.in_file_menu != in_file_menu {
+            if embedded.can_split != can_split
+                || embedded.split != split
+                || embedded.go_label != go_label
+                || embedded.in_file_menu != in_file_menu
+            {
                 embedded.can_split = can_split;
+                embedded.split = split;
                 embedded.go_label = go_label.to_string();
                 embedded.in_file_menu = in_file_menu;
                 cx.notify();
@@ -490,20 +518,19 @@ impl FileBrowserWindow {
         if self.loading || self.error.is_some() {
             return None;
         }
-        if let Some(Row::Entry(index)) = self.cursor.and_then(|index| self.rows.get(index)) {
-            if let Some(entry) = self.entries.get(*index).filter(|entry| entry.is_dir) {
-                return Some(entry.path.clone());
-            }
+        if let Some(entry) = self.selected_entry().filter(|entry| entry.is_dir) {
+            return Some(entry.path.clone());
         }
         (!self.path.is_empty()).then(|| self.path.clone())
     }
 
     fn open_filter(&mut self, text: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.filter_open = true;
-        self.more_open = false;
+        self.workspace.popup = None;
+        self.address_editing = false;
         if let Some(text) = text {
             let next = format!("{}{text}", self.query);
-            self.filter.update(cx, |input, cx| input.set_text(next.clone(), window, cx));
+            self.filter
+                .update(cx, |input, cx| input.set_text(next.clone(), window, cx));
             self.query = next;
             self.cursor = None;
             self.reproject(cx);
@@ -516,6 +543,10 @@ impl FileBrowserWindow {
         if self.embedded.is_some() && self.current() {
             self.navigate(path.to_string(), true, window, cx);
         }
+    }
+
+    pub fn contains_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx)
     }
 
     pub fn focus_embedded(&self, window: &mut Window, cx: &App) {
@@ -675,12 +706,12 @@ impl FileBrowserWindow {
         for input in [&self.address, &self.filter] {
             input.update(cx, |input, cx| {
                 input.set_colors(colors, cx);
-                input.set_metrics(30.0, 11.0, 0.0, cx);
+                input.set_metrics(28.0, 12.0, 0.0, cx);
                 input.set_double_click_clears(false);
             });
         }
         self.filter.update(cx, |input, cx| {
-            input.set_placeholder(tr("筛选当前目录名称", "Filter names in this folder"), cx)
+            input.set_placeholder(tr("筛选当前目录  (Ctrl+F)", "Filter folder  (Ctrl+F)"), cx)
         });
         self.address.update(cx, |input, cx| {
             input.set_placeholder(tr("输入文件夹路径", "Enter a folder path"), cx)
@@ -708,6 +739,8 @@ impl FileBrowserWindow {
         if let Some(embedded) = &mut self.embedded {
             embedded.reload_on_resume |= self.loading;
         }
+        self.workspace.popup = None;
+        self.preview = Default::default();
         self.active = false;
         self.epoch = self.epoch.wrapping_add(1);
         self.pending_directory = None;
@@ -764,8 +797,7 @@ impl FileBrowserWindow {
         }
         self.path = path;
         self.address_editing = false;
-        self.filter_open = false;
-        self.more_open = false;
+        self.workspace.popup = None;
         self.query.clear();
         self.cursor = None;
         self.error = None;
@@ -777,9 +809,9 @@ impl FileBrowserWindow {
             input.set_text(String::new(), window, cx);
             input.set_placeholder(
                 if self.path.is_empty() {
-                    tr("筛选主页位置", "Filter Home locations")
+                    tr("筛选主页位置  (Ctrl+F)", "Filter places  (Ctrl+F)")
                 } else {
-                    tr("筛选当前目录名称", "Filter names in this folder")
+                    tr("筛选当前目录  (Ctrl+F)", "Filter folder  (Ctrl+F)")
                 },
                 cx,
             );
@@ -804,9 +836,13 @@ impl FileBrowserWindow {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
+        self.preview = Default::default();
         self.epoch = self.epoch.wrapping_add(1);
         self.loading = true;
         self.entries.clear();
+        self.order.clear();
+        self.visible.clear();
+        self.cursor = None;
         self.rows.clear();
         self.list.reset(0);
         self.error = None;
@@ -823,6 +859,7 @@ impl FileBrowserWindow {
             self.ensure_sidebar_home(true, cx);
             return;
         }
+        self.queue_drive_details(cx);
         self.pump_directory(cx);
         cx.notify();
     }
@@ -847,22 +884,15 @@ impl FileBrowserWindow {
                         if !this.home_loaded || (this.current() && this.path.is_empty()) {
                             this.home = home;
                             this.home_loaded = true;
-                            if this.current() && this.path.is_empty() {
-                                this.loading = false;
-                                this.error = None;
-                                this.drive_queue = this
-                                    .home
-                                    .drives
-                                    .iter()
-                                    .filter(|drive| drive.kind == "fixed")
-                                    .cloned()
-                                    .map(|drive| (this.epoch, drive))
-                                    .collect();
-                                this.pump_drives(cx);
-                                this.reproject_preserving(cx);
-                            }
                             if this.current() {
-                                cx.notify();
+                                this.queue_drive_details(cx);
+                                if this.path.is_empty() {
+                                    this.loading = false;
+                                    this.error = None;
+                                    this.reproject_preserving(cx);
+                                } else {
+                                    cx.notify();
+                                }
                             }
                         }
                     }
@@ -912,6 +942,7 @@ impl FileBrowserWindow {
                         Ok(directory) => {
                             this.path = directory.path;
                             this.entries = directory.entries;
+                            this.order = this.workspace.sort.order(&this.entries);
                         }
                         Err(error) => this.error = Some(error),
                     }
@@ -924,8 +955,23 @@ impl FileBrowserWindow {
         self.directory_tasks.push((id, task));
     }
 
+    fn queue_drive_details(&mut self, cx: &mut Context<Self>) {
+        if self.fixture || !self.home_loaded {
+            return;
+        }
+        self.drive_queue = self
+            .home
+            .drives
+            .iter()
+            .filter(|drive| drive.kind == "fixed" && drive.capacity.is_none())
+            .cloned()
+            .map(|drive| (self.epoch, drive))
+            .collect();
+        self.pump_drives(cx);
+    }
+
     fn pump_drives(&mut self, cx: &mut Context<Self>) {
-        if !self.current() || !self.path.is_empty() {
+        if !self.current() {
             return;
         }
         let in_flight = self
@@ -965,11 +1011,7 @@ impl FileBrowserWindow {
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     this.drive_tasks.retain(|(work, _, _)| *work != id);
-                    if this.current()
-                        && this.display == display
-                        && this.epoch == epoch
-                        && this.path.is_empty()
-                    {
+                    if this.current() && this.display == display && this.epoch == epoch {
                         if let Ok(drive) = result {
                             if let Some(current) = this
                                 .home
@@ -980,7 +1022,13 @@ impl FileBrowserWindow {
                                 *current = drive;
                             }
                         }
-                        this.reproject_preserving(cx);
+                        if this.path.is_empty() {
+                            this.reproject_preserving(cx);
+                        } else {
+                            // Volume metadata belongs to the sidebar. Never
+                            // reset a directory's scroll position or selection.
+                            cx.notify();
+                        }
                     }
                     this.pump_drives(cx);
                 });
@@ -993,6 +1041,7 @@ impl FileBrowserWindow {
     fn reproject(&mut self, cx: &mut Context<Self>) {
         let query = self.query.trim().to_lowercase();
         self.rows.clear();
+        self.visible.clear();
         if !self.loading && self.error.is_none() {
             if self.path.is_empty() {
                 let places = self
@@ -1012,37 +1061,75 @@ impl FileBrowserWindow {
                 if !places.is_empty() {
                     self.rows
                         .push(Row::Label(tr("常用位置", "Places"), places.len()));
-                    let per_row = if self.embedded.is_some() { 1 } else { 2 };
                     self.rows
-                        .extend(places.chunks(per_row).map(|items| Row::Places(items.to_vec())));
+                        .extend(places.chunks(2).map(|items| Row::Places(items.to_vec())));
                 }
                 if !drives.is_empty() {
-                    self.rows.push(Row::Label(
-                        tr("设备和驱动器", "Drives"),
-                        drives.len(),
-                    ));
-                    let per_row = if self.embedded.is_some() { 1 } else { self.columns };
+                    self.rows
+                        .push(Row::Label(tr("设备和驱动器", "Drives"), drives.len()));
                     self.rows.extend(
                         drives
-                            .chunks(per_row)
+                            .chunks(self.columns)
                             .map(|items| Row::Drives(items.to_vec())),
                     );
                 }
-                if !self.rows.is_empty() && self.embedded.is_none() {
-                    self.rows.push(Row::Hint);
-                }
             } else {
-                self.rows.extend(
-                    self.entries
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, item)| item.name.to_lowercase().contains(&query))
-                        .map(|(index, _)| Row::Entry(index)),
-                );
+                self.visible
+                    .extend(self.order.iter().copied().filter(|&index| {
+                        query.is_empty() || self.entries[index].name.to_lowercase().contains(&query)
+                    }));
+                self.wrap_entries();
             }
         }
         self.list.reset(self.rows.len());
-        self.cursor = self.cursor.filter(|index| *index < self.rows.len());
+        self.cursor = self.cursor.filter(|index| *index < self.visible.len());
+        cx.notify();
+    }
+
+    fn wrap_entries(&mut self) {
+        self.rows.clear();
+        let len = self.visible.len();
+        self.rows.extend(
+            (0..len)
+                .step_by(self.columns)
+                .map(|i| Row::Entries(i..(i + self.columns).min(len))),
+        );
+    }
+
+    fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter
+            .update(cx, |input, cx| input.set_text(String::new(), window, cx));
+        self.query.clear();
+        self.cursor = None;
+        self.reproject(cx);
+        self.focus.focus(window);
+    }
+
+    fn selected_entry(&self) -> Option<&BrowserEntry> {
+        self.entries.get(*self.visible.get(self.cursor?)?)
+    }
+
+    fn reveal_cursor(&self) {
+        if let Some(position) = self.cursor {
+            self.list.scroll_to_reveal_item(position / self.columns);
+        }
+    }
+
+    fn change_sort(&mut self, field: Field, cx: &mut Context<Self>) {
+        self.workspace.popup = None;
+        let selected = self.cursor.and_then(|pos| self.visible.get(pos).copied());
+        self.workspace.sort.change(field);
+        self.order = self.workspace.sort.order(&self.entries);
+        self.reproject(cx);
+        self.cursor = selected.and_then(|entry| self.visible.iter().position(|&i| i == entry));
+        self.reveal_cursor();
+    }
+
+    fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
+        self.workspace.view = view;
+        self.workspace.popup = None;
+        self.list.reset(self.rows.len());
+        self.reveal_cursor();
         cx.notify();
     }
 
@@ -1057,6 +1144,7 @@ impl FileBrowserWindow {
         if self.is_composing(cx) {
             return;
         }
+        self.workspace.popup = None;
         self.address_editing = true;
         self.address.update(cx, |input, cx| {
             input.set_text(self.path.clone(), window, cx);
@@ -1071,10 +1159,8 @@ impl FileBrowserWindow {
     }
 
     fn open_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(Row::Entry(index)) = self.cursor.and_then(|index| self.rows.get(index)) {
-            if let Some(entry) = self.entries.get(*index).cloned() {
-                self.open_entry(entry, window, cx);
-            }
+        if let Some(entry) = self.selected_entry().cloned() {
+            self.open_entry(entry, window, cx);
         }
     }
 
@@ -1146,21 +1232,62 @@ impl FileBrowserWindow {
         }
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
+        if self.embedded.is_some()
+            && modifiers.control
+            && modifiers.number_of_modifiers() == 1
+            && key == "w"
+        {
+            if !event.is_held {
+                cx.emit(FileBrowserEvent::Close);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if self.preview.expanded {
+            if matches!(key, "escape" | "space" | "enter") {
+                self.preview.expanded = false;
+                cx.notify();
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         let text_focused = self.address.read(cx).focus_handle().is_focused(window)
             || self.filter.read(cx).focus_handle().is_focused(window);
         let typed = event.keystroke.key_char.as_deref().filter(|text| {
             let mut chars = text.chars();
-            chars.next().is_some_and(|ch| !ch.is_whitespace() && !ch.is_control()) && chars.next().is_none()
+            chars
+                .next()
+                .is_some_and(|ch| !ch.is_whitespace() && !ch.is_control())
+                && chars.next().is_none()
         });
         if modifiers.control && !modifiers.alt && !modifiers.shift && key == "l" {
             self.edit_address(window, cx);
-        } else if self.embedded.is_some() && modifiers.control && !modifiers.alt && !modifiers.shift && key == "f" {
+        } else if modifiers.control && !modifiers.alt && !modifiers.shift && key == "f" {
             self.open_filter(None, window, cx);
-        } else if self.embedded.is_some() && !text_focused && !modifiers.control && !modifiers.alt
-            && !modifiers.platform && typed.is_some()
+        } else if modifiers.control
+            && modifiers.shift
+            && !modifiers.alt
+            && !text_focused
+            && matches!(key, "2" | "5" | "6")
+            && !self.path.is_empty()
         {
-            // Type-to-filter, like the docked design; IME text still starts
-            // from the filter button so composition stays inside an input.
+            self.set_view(
+                match key {
+                    "2" => View::Grid,
+                    "5" => View::List,
+                    _ => View::Details,
+                },
+                cx,
+            );
+        } else if !text_focused
+            && !modifiers.control
+            && !modifiers.alt
+            && !modifiers.platform
+            && typed.is_some()
+        {
+            // Composition stays inside the filter input.
             self.open_filter(typed.map(str::to_string), window, cx);
         } else if modifiers.alt
             && !modifiers.control
@@ -1175,8 +1302,23 @@ impl FileBrowserWindow {
                 self.navigate(parent_path(&self.path), true, window, cx);
             }
         } else if modifiers.number_of_modifiers() == 0 {
-            if key == "escape" && self.more_open {
-                self.more_open = false;
+            if matches!(key, "escape" | "tab") && self.workspace.popup.is_some() {
+                self.workspace.popup = None;
+                cx.notify();
+            } else if key == "escape"
+                && self.embedded.is_some()
+                && (!text_focused || (!self.address_editing && self.query.is_empty()))
+            {
+                // A persistent preview/filter is part of the browser, not
+                // another modal layer requiring an extra Escape.
+                self.dismiss(window, cx);
+            } else if key == "escape" && !text_focused && !self.query.is_empty() {
+                self.clear_filter(window, cx);
+            } else if !text_focused
+                && (key == "space" || (key == "escape" && self.workspace.info))
+                && !self.path.is_empty()
+            {
+                self.workspace.info = !self.workspace.info;
                 cx.notify();
             } else if key == "escape" && !text_focused {
                 self.dismiss(window, cx);
@@ -1184,18 +1326,16 @@ impl FileBrowserWindow {
                 self.navigate(parent_path(&self.path), true, window, cx);
             } else if key == "f5" {
                 self.reload(cx);
-            } else if !text_focused
-                && matches!(key, "up" | "down")
-                && !self.path.is_empty()
-                && !self.rows.is_empty()
+            } else if (!text_focused || self.filter.read(cx).focus_handle().is_focused(window))
+                && (matches!(key, "up" | "down")
+                    || (!text_focused
+                        && (matches!(key, "home" | "end")
+                            || (self.workspace.view == View::Grid
+                                && matches!(key, "left" | "right")))))
+                && !self.visible.is_empty()
             {
-                self.cursor = Some(if key == "down" {
-                    self.cursor
-                        .map_or(0, |index| (index + 1).min(self.rows.len() - 1))
-                } else {
-                    self.cursor.unwrap_or(0).saturating_sub(1)
-                });
-                self.list.scroll_to_reveal_item(self.cursor.unwrap());
+                self.cursor = next_cursor(self.cursor, self.visible.len(), self.columns, key);
+                self.reveal_cursor();
                 cx.notify();
             } else if key == "enter" && !text_focused {
                 self.open_cursor(window, cx);
@@ -1337,501 +1477,13 @@ impl FileBrowserWindow {
             .child(body)
     }
 
-    fn sidebar(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.tokens.theme(self.dark);
-        let p = self.tokens.file_browser_proposal;
-        let mut column = div()
-            .id("file-browser-sidebar")
-            .w(px(if narrow {
-                p.narrow_sidebar_width
-            } else {
-                p.sidebar_width
-            }))
-            .h_full()
-            .flex_none()
-            .overflow_y_scroll()
-            .p(px(8.0))
-            .border_r_1()
-            .border_color(color(&t.border))
-            .bg(color(&t.surface));
-        let row = |id: String, name: String, active: bool, icon: AnyElement| {
-            div()
-                .id(SharedString::from(id))
-                .h(px(34.0))
-                .w_full()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .px(px(10.0))
-                .mb(px(2.0))
-                .rounded(px(5.0))
-                .text_size(px(12.0))
-                .text_color(color(if active { &t.accent } else { &t.text_secondary }))
-                .bg(if active {
-                    color(&t.tab_active)
-                } else {
-                    gpui::transparent_black()
-                })
-                .cursor_pointer()
-                .hover(|style| style.bg(color(&t.hover)))
-                .child(icon)
-                .child(div().flex_1().min_w_0().truncate().child(name))
-        };
-        column = column.child(
-            row(
-                "file-browser-home".into(),
-                tr("主页", "Home").into(),
-                self.path.is_empty(),
-                self.icon("all", 17.0).into_any_element(),
-            )
-            .on_click(
-                cx.listener(|this, _, window, cx| this.navigate(String::new(), true, window, cx)),
-            ),
-        );
-        column = column.child(
-            div()
-                .mt(px(18.0))
-                .mb(px(8.0))
-                .px(px(10.0))
-                .text_size(px(10.0))
-                .text_color(color(&t.text_muted))
-                .child(tr("常用位置", "Places")),
-        );
-        for (index, place) in self.home.places.iter().enumerate() {
-            let path = place.path.clone();
-            let active = self.path.eq_ignore_ascii_case(&path);
-            column = column.child(
-                row(
-                    format!("file-browser-place-{index}"),
-                    place.name.clone(),
-                    active,
-                    self.icon(place_icon(&place.kind), 17.0).into_any_element(),
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.navigate(path.clone(), true, window, cx)
-                })),
-            );
-        }
-        column = column.child(
-            div()
-                .mt(px(18.0))
-                .mb(px(8.0))
-                .px(px(10.0))
-                .text_size(px(10.0))
-                .text_color(color(&t.text_muted))
-                .child(tr("磁盘", "Drives")),
-        );
-        for (index, drive) in self.home.drives.iter().enumerate() {
-            let path = drive.path.clone();
-            let active =
-                !self.path.is_empty() && self.path.to_lowercase().starts_with(&path.to_lowercase());
-            column = column.child(
-                row(
-                    format!("file-browser-drive-{index}"),
-                    drive.name.clone(),
-                    active,
-                    self.drive_icon(drive, true).into_any_element(),
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.navigate(path.clone(), true, window, cx)
-                })),
-            );
-        }
-        column.into_any_element()
-    }
-
-    fn render_row(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(row) = self.rows.get(index).cloned() else {
-            return div().into_any_element();
-        };
-        let t = self.tokens.theme(self.dark).clone();
-        if self.embedded.is_some() {
-            return self.render_docked_row(index, row, cx);
-        }
-        match row {
-            Row::Label(label, count) => div()
-                .w_full()
-                .h(px(if label == tr("设备和驱动器", "Drives") {
-                    55.0
-                } else {
-                    43.0
-                }))
-                .pt(px(12.0))
-                .px(px(10.0))
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .text_size(px(12.0))
-                .child(label)
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(color(&t.text_muted))
-                        .child(count.to_string()),
-                )
-                .into_any_element(),
-            Row::Hint => div()
-                .w_full()
-                .h(px(55.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(8.0))
-                .text_size(px(10.0))
-                .text_color(color(&t.text_muted))
-                .child(self.icon("keyboard", 15.0))
-                .child(tr(
-                    "Ctrl+L 输入路径  ·  Alt+← 返回",
-                    "Ctrl+L Enter path  ·  Alt+← Back",
-                ))
-                .into_any_element(),
-            Row::Places(places) => {
-                let mut row = div()
-                    .w_full()
-                    .h(px(69.0))
-                    .px(px(10.0))
-                    .pb(px(8.0))
-                    .flex()
-                    .gap(px(12.0));
-                for (cell, place) in places.into_iter().enumerate() {
-                    let path = place.path.clone();
-                    row = row.child(
-                        div()
-                            .id(SharedString::from(format!("file-place-{index}-{cell}")))
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .px(px(12.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(13.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(color(&t.border))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(color(&t.hover)))
-                            .child(
-                                self.icon(place_icon(&place.kind), 23.0)
-                                    .text_color(color(&t.accent)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
-                                    .child(div().text_size(px(12.0)).truncate().child(place.name))
-                                    .child(
-                                        div()
-                                            .text_size(px(10.0))
-                                            .text_color(color(&t.text_muted))
-                                            .truncate()
-                                            .child(path_title(&path)),
-                                    ),
-                            )
-                            .child(
-                                self.icon("chevron-right", 13.0)
-                                    .text_color(color(&t.text_muted)),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.navigate(path.clone(), true, window, cx)
-                            })),
-                    );
-                }
-                if cell_count_from_row(&self.rows[index]) == 1 {
-                    row = row.child(div().flex_1());
-                }
-                row.into_any_element()
-            }
-            Row::Drives(drives) => {
-                let count = drives.len();
-                let mut row = div()
-                    .w_full()
-                    .h(px(116.0))
-                    .px(px(10.0))
-                    .pb(px(11.0))
-                    .flex()
-                    .gap(px(12.0));
-                for (cell, drive) in drives.into_iter().enumerate() {
-                    let path = drive.path.clone();
-                    let mut info = div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(7.0))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .truncate()
-                                .child(drive.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.0))
-                                .text_color(color(&t.text_muted))
-                                .child(if drive.system {
-                                    tr("本地磁盘 · 系统", "Local drive · System")
-                                } else {
-                                    drive_kind(&drive.kind)
-                                }),
-                        );
-                    if let Some(capacity) = &drive.capacity {
-                        let used = if capacity.total_bytes == 0 {
-                            0.0
-                        } else {
-                            (1.0 - capacity.free_bytes.min(capacity.total_bytes) as f32
-                                / capacity.total_bytes as f32)
-                                .clamp(0.0, 1.0)
-                        };
-                        info = info
-                            .child(
-                                div()
-                                    .h(px(5.0))
-                                    .w_full()
-                                    .rounded(px(3.0))
-                                    .bg(color(&t.tertiary))
-                                    .overflow_hidden()
-                                    .child(
-                                        div().h_full().w(relative(used)).rounded(px(3.0)).bg(
-                                            color(if used >= 0.9 { &t.error } else { &t.accent }),
-                                        ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap(px(6.0))
-                                    .text_size(px(10.0))
-                                    .text_color(color(&t.text_muted))
-                                    .child(format!(
-                                        "{} {}",
-                                        display_size(capacity.free_bytes),
-                                        tr("可用", "free")
-                                    ))
-                                    .child(div().flex_1())
-                                    .child(format!(
-                                        "{} {}",
-                                        tr("共", "of"),
-                                        display_size(capacity.total_bytes)
-                                    )),
-                            );
-                    } else {
-                        info = info.child(
-                            div()
-                                .text_size(px(10.0))
-                                .text_color(color(&t.text_muted))
-                                .child(tr("容量暂不可用", "Capacity unavailable")),
-                        );
-                    }
-                    row = row.child(
-                        div()
-                            .id(SharedString::from(format!("file-drive-{index}-{cell}")))
-                            .h_full()
-                            .flex_1()
-                            .min_w_0()
-                            .px(px(12.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(12.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(color(&t.border))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(color(&t.hover)))
-                            .child(self.drive_icon(&drive, false))
-                            .child(info)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.navigate(path.clone(), true, window, cx)
-                            })),
-                    );
-                }
-                if self.columns == 2 && count == 1 {
-                    row = row.child(div().flex_1());
-                }
-                row.into_any_element()
-            }
-            Row::Entry(entry_index) => {
-                let Some(entry) = self.entries.get(entry_index).cloned() else {
-                    return div().into_any_element();
-                };
-                let narrow = self.content_width(window)
-                    <= self.tokens.file_browser_proposal.narrow_breakpoint;
-                let selected = self.cursor == Some(index);
-                let open = entry.clone();
-                div()
-                    .id(SharedString::from(format!("file-entry-{entry_index}")))
-                    .h(px(self.tokens.file_browser_proposal.row_height))
-                    .px(px(8.0))
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .rounded(px(4.0))
-                    .bg(if selected {
-                        color(&t.selected)
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .hover(|style| style.bg(color(&t.hover)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .text_size(px(11.0))
-                            .child(
-                                self.icon(entry_icon(&entry), 19.0)
-                                    .text_color(color(&t.accent)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(entry.name.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(if narrow { 112.0 } else { 135.0 }))
-                            .flex_none()
-                            .text_size(px(10.0))
-                            .text_color(color(&t.text_muted))
-                            .truncate()
-                            .child(display_time(entry.modified_unix_ms)),
-                    )
-                    .when(!narrow, |row| {
-                        row.child(
-                            div()
-                                .w(px(91.0))
-                                .flex_none()
-                                .text_size(px(10.0))
-                                .text_color(color(&t.text_muted))
-                                .truncate()
-                                .child(kind_label(&entry)),
-                        )
-                    })
-                    .child(
-                        div()
-                            .w(px(65.0))
-                            .flex_none()
-                            .flex()
-                            .justify_end()
-                            .text_size(px(10.0))
-                            .text_color(color(&t.text_muted))
-                            .child(
-                                entry
-                                    .size_bytes
-                                    .map(display_size)
-                                    .unwrap_or_else(|| "—".into()),
-                            ),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                            this.cursor = Some(index);
-                            this.address_editing = false;
-                            this.focus.focus(window);
-                            cx.notify();
-                            if event.click_count == 2 {
-                                this.open_entry(open.clone(), window, cx);
-                            }
-                        }),
-                    )
-                    .into_any_element()
-            }
-        }
-    }
-
-    fn render_address(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.tokens.theme(self.dark);
-        let mut row = div()
-            .id("file-browser-address")
-            .flex_1()
-            .min_w(px(100.0))
-            .h(px(33.0))
-            .px(px(4.0))
-            .rounded(px(5.0))
-            .border_1()
-            .border_color(color(if self.address_editing {
-                &t.accent
-            } else {
-                &t.border
-            }))
-            .bg(color(&t.search_background))
-            .flex()
-            .items_center()
-            .overflow_hidden();
-        if self.address_editing {
-            return row.child(self.address.clone()).into_any_element();
-        }
-        row = row.child(
-            self.icon_button("file-address-home", "desktop", true)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.navigate(String::new(), true, window, cx)
-                })),
-        );
-        if self.path.is_empty() {
-            row = row.child(
-                self.button("file-address-home-name", tr("主页", "Home"))
-                    .border_0()
-                    .on_click(cx.listener(|this, _, window, cx| this.edit_address(window, cx))),
-            );
-        } else {
-            let mut crumbs = Vec::new();
-            let mut path = self.path.clone();
-            while !path.is_empty() && crumbs.len() < 128 {
-                crumbs.push((path_title(&path), path.clone()));
-                let parent = parent_path(&path);
-                if parent == path {
-                    break;
-                }
-                path = parent;
-            }
-            crumbs.reverse();
-            for (index, (title, path)) in crumbs.into_iter().enumerate() {
-                row = row
-                    .child(
-                        self.icon("chevron-right", 11.0)
-                            .text_color(color(&t.text_muted)),
-                    )
-                    .child(
-                        self.button(SharedString::from(format!("file-crumb-{index}")), title)
-                            .min_w_0()
-                            .px(px(6.0))
-                            .border_0()
-                            .truncate()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.navigate(path.clone(), true, window, cx)
-                            })),
-                    );
-            }
-        }
-        row.child(div().flex_1().min_w(px(0.0)))
-            .child(
-                self.icon_button("file-address-edit", "edit", true)
-                    .on_click(cx.listener(|this, _, window, cx| this.edit_address(window, cx))),
-            )
-            .into_any_element()
-    }
-
     fn item_count(&self) -> usize {
+        if !self.path.is_empty() {
+            return self.visible.len();
+        }
         self.rows
             .iter()
             .map(|row| match row {
-                Row::Entry(_) => 1,
                 Row::Places(items) => items.len(),
                 Row::Drives(items) => items.len(),
                 _ => 0,
@@ -1840,7 +1492,7 @@ impl FileBrowserWindow {
     }
 
     pub fn diagnostics(&self, cx: &App) -> Value {
-        json!({"active":self.active,"path":self.path,"loading":self.loading,"error":self.error,"feedback":self.feedback,"display":self.display,"epoch":self.epoch,"historyIndex":self.history_index,"history":self.history,"rows":self.rows.len(),"scrollItem":self.list.logical_scroll_top().item_ix,"scrollOffset":f32::from(self.list.logical_scroll_top().offset_in_item),"items":self.item_count(),"selected":self.cursor,"query":self.query,"addressEditing":self.address_editing,"directoryWorkers":self.directory_tasks.len(),"driveWorkers":self.drive_tasks.len(),"opening":self.opening,"fixture":self.fixture,"embedded":self.embedded.is_some(),"embeddedWidth":self.embedded.as_ref().map(|embedded|embedded.width),"panelLeaseCurrent":self.embedded.as_ref().and_then(|embedded|embedded.lease.as_ref()).is_some_and(|lease|self.host.file_browser_panel_lease_is_current(lease)),"address":self.address.read(cx).diagnostics(),"filter":self.filter.read(cx).diagnostics()})
+        json!({"active":self.active,"path":self.path,"loading":self.loading,"error":self.error,"feedback":self.feedback,"display":self.display,"epoch":self.epoch,"historyIndex":self.history_index,"history":self.history,"rows":self.rows.len(),"scrollItem":self.list.logical_scroll_top().item_ix,"scrollOffset":f32::from(self.list.logical_scroll_top().offset_in_item),"items":self.item_count(),"selected":self.cursor,"selectedPath":self.selected_entry().map(|entry| &entry.path),"view":format!("{:?}",self.workspace.view),"columns":self.columns,"sort":format!("{:?}",self.workspace.sort.field),"descending":self.workspace.sort.descending,"info":self.workspace.info,"previewLabel":self.preview_label(),"previewExpanded":self.preview.expanded,"query":self.query,"addressEditing":self.address_editing,"directoryWorkers":self.directory_tasks.len(),"driveWorkers":self.drive_tasks.len(),"opening":self.opening,"fixture":self.fixture,"embedded":self.embedded.is_some(),"embeddedWidth":self.embedded.as_ref().map(|embedded|embedded.width),"panelLeaseCurrent":self.embedded.as_ref().and_then(|embedded|embedded.lease.as_ref()).is_some_and(|lease|self.host.file_browser_panel_lease_is_current(lease)),"address":self.address.read(cx).diagnostics(),"filter":self.filter.read(cx).diagnostics()})
     }
 
     #[cfg(debug_assertions)]
@@ -1915,975 +1567,12 @@ impl FileBrowserWindow {
             );
         }
         self.pending_directory = None;
+        // Mirror the name ordering supplied by browser_read_directory.
+        self.entries.sort_by_cached_key(|entry| {
+            (!entry.is_dir, entry.name.to_lowercase(), entry.name.clone())
+        });
+        self.order = self.workspace.sort.order(&self.entries);
         self.reproject(cx);
-    }
-}
-fn cell_count_from_row(row: &Row) -> usize {
-    match row {
-        Row::Places(items) => items.len(),
-        _ => 0,
-    }
-}
-
-impl FileBrowserWindow {
-    fn docked_button(&self, id: impl Into<SharedString>, icon: &str, enabled: bool) -> Stateful<gpui::Div> {
-        self.icon_button(id, icon, enabled).w(px(26.0)).h(px(26.0)).rounded(px(5.0))
-    }
-
-    fn capacity_bar(&self, used: f32, width: f32, height: f32) -> gpui::Div {
-        let t = self.tokens.theme(self.dark);
-        div()
-            .w(px(width))
-            .h(px(height))
-            .flex_none()
-            .rounded(px(height / 2.0))
-            .bg(color(&t.tertiary))
-            .overflow_hidden()
-            .child(div().h_full().w(relative(used)).bg(color(if used >= 0.9 { &t.error } else { &t.accent })))
-    }
-
-    fn render_docked_row(&mut self, index: usize, row: Row, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.tokens.theme(self.dark).clone();
-        match row {
-            Row::Label(label, _) => div()
-                .w_full()
-                .h(px(28.0))
-                .px(px(8.0))
-                .pb(px(4.0))
-                .flex()
-                .items_end()
-                .text_size(px(10.5))
-                .text_color(color(&t.text_muted))
-                .child(label)
-                .into_any_element(),
-            Row::Hint => div().into_any_element(),
-            Row::Places(places) => {
-                let mut row = div().w_full().flex().flex_col();
-                for (cell, place) in places.into_iter().enumerate() {
-                    let path = place.path.clone();
-                    row = row.child(
-                        div()
-                            .id(SharedString::from(format!("file-docked-place-{index}-{cell}")))
-                            .h(px(30.0))
-                            .px(px(8.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(9.0))
-                            .rounded(px(5.0))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(color(&t.hover)))
-                            .child(self.icon(place_icon(&place.kind), 16.0).text_color(color(&t.accent)))
-                            .child(div().flex_1().min_w_0().truncate().text_size(px(12.0)).child(place.name))
-                            .child(div().flex_none().text_size(px(11.0)).text_color(color(&t.text_muted)).child(path_title(&path)))
-                            .on_click(cx.listener(move |this, _, window, cx| this.navigate(path.clone(), true, window, cx))),
-                    );
-                }
-                row.into_any_element()
-            }
-            Row::Drives(drives) => {
-                let mut row = div().w_full().flex().flex_col();
-                for (cell, drive) in drives.into_iter().enumerate() {
-                    let path = drive.path.clone();
-                    let capacity = match &drive.capacity {
-                        Some(capacity) => {
-                            let used = if capacity.total_bytes == 0 {
-                                0.0
-                            } else {
-                                (1.0 - capacity.free_bytes.min(capacity.total_bytes) as f32 / capacity.total_bytes as f32).clamp(0.0, 1.0)
-                            };
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(self.capacity_bar(used, 120.0, 5.0))
-                                .child(format!("{} {}{} {}", display_size(capacity.free_bytes), tr("可用", "free"),
-                                    tr("，共", ", of"), display_size(capacity.total_bytes)))
-                        }
-                        None => div().child(tr("容量暂不可用", "Capacity unavailable")),
-                    };
-                    row = row.child(
-                        div()
-                            .id(SharedString::from(format!("file-docked-drive-{index}-{cell}")))
-                            .h(px(44.0))
-                            .px(px(8.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(11.0))
-                            .rounded(px(5.0))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(color(&t.hover)))
-                            .child(self.drive_icon(&drive, true))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(5.0))
-                                    .child(div().truncate().text_size(px(12.0)).child(drive.name.clone()))
-                                    .child(capacity.text_size(px(10.5)).text_color(color(&t.text_muted))),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| this.navigate(path.clone(), true, window, cx))),
-                    );
-                }
-                row.into_any_element()
-            }
-            Row::Entry(entry_index) => {
-                let Some(entry) = self.entries.get(entry_index).cloned() else {
-                    return div().into_any_element();
-                };
-                let selected = self.cursor == Some(index);
-                let detail = self.detail;
-                let open = entry.clone();
-                let meta = |width: f32, text: String, end: bool| {
-                    div()
-                        .w(px(width))
-                        .flex_none()
-                        .flex()
-                        .when(end, |cell| cell.justify_end())
-                        .text_size(px(11.0))
-                        .text_color(color(&t.text_muted))
-                        .truncate()
-                        .child(text)
-                };
-                div()
-                    .id(SharedString::from(format!("file-docked-entry-{entry_index}")))
-                    .h(px(28.0))
-                    .px(px(8.0))
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(9.0))
-                    .rounded(px(5.0))
-                    .bg(if selected { color(&t.selected) } else { gpui::transparent_black() })
-                    .hover(|style| style.bg(color(&t.hover)))
-                    .child(self.icon(entry_icon(&entry), 16.0).text_color(color(if entry.is_dir { &t.accent } else { &t.text_muted })))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.0)).child(entry.name.clone()))
-                    .when(detail, |row| {
-                        row.child(meta(106.0, display_time(entry.modified_unix_ms), false))
-                            .child(meta(84.0, kind_label(&entry).to_string(), false))
-                            .child(meta(60.0, entry.size_bytes.map(display_size).unwrap_or_else(|| "—".into()), true))
-                    })
-                    .when(!detail && !entry.is_dir, |row| {
-                        row.child(meta(72.0, entry.size_bytes.map(display_size).unwrap_or_default(), true))
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                            this.more_open = false;
-                            if event.modifiers.control && open.is_dir {
-                                // Ctrl+click opens beside this panel, like the menu column.
-                                if this.current() && !this.is_composing(cx) {
-                                    cx.emit(FileBrowserEvent::OpenPanel(open.path.clone()));
-                                }
-                                return;
-                            }
-                            this.cursor = Some(index);
-                            this.address_editing = false;
-                            this.focus.focus(window);
-                            cx.notify();
-                            if event.click_count == 2 {
-                                this.open_entry(open.clone(), window, cx);
-                            }
-                        }),
-                    )
-                    .into_any_element()
-            }
-        }
-    }
-
-    fn docked_crumbs(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.tokens.theme(self.dark);
-        if self.address_editing {
-            return div()
-                .flex_1()
-                .min_w_0()
-                .h(px(28.0))
-                .px(px(4.0))
-                .rounded(px(5.0))
-                .border_1()
-                .border_color(color(&t.accent))
-                .bg(color(&t.search_background))
-                .flex()
-                .items_center()
-                .overflow_hidden()
-                .child(self.address.clone())
-                .into_any_element();
-        }
-        let mut crumbs = Vec::new();
-        let mut path = self.path.clone();
-        while !path.is_empty() && crumbs.len() < 128 {
-            crumbs.push((path_title(&path), path.clone()));
-            let parent = parent_path(&path);
-            if parent == path {
-                break;
-            }
-            path = parent;
-        }
-        crumbs.reverse();
-        let shown: Vec<Option<(String, String)>> = if crumbs.len() > 3 {
-            let tail = crumbs.split_off(crumbs.len() - 2);
-            vec![Some(crumbs[0].clone()), None].into_iter().chain(tail.into_iter().map(Some)).collect()
-        } else {
-            crumbs.into_iter().map(Some).collect()
-        };
-        let count = shown.len();
-        let mut row = div()
-            .id("file-docked-crumbs")
-            .flex_1()
-            .min_w_0()
-            .h(px(28.0))
-            .px(px(2.0))
-            .flex()
-            .items_center()
-            .overflow_hidden()
-            .rounded(px(5.0))
-            .hover(|style| style.bg(color(&t.hover).opacity(0.5)))
-            .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
-                if event.click_count() == 2 {
-                    this.edit_address(window, cx);
-                }
-            }))
-            .child(
-                div()
-                    .id("file-docked-home")
-                    .h(px(24.0))
-                    .px(px(6.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(color(&t.hover)))
-                    .child(self.icon("desktop", 14.0).text_color(color(&t.text_muted)))
-                    .when(self.path.is_empty(), |home| {
-                        home.child(div().text_size(px(12.0)).font_weight(gpui::FontWeight::SEMIBOLD).child(tr("此电脑", "This PC")))
-                    })
-                    .tooltip(crate::settings::settings_help(tr("此电脑", "This PC").to_string(), t.clone()))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.navigate(String::new(), true, window, cx);
-                    })),
-            );
-        for (index, crumb) in shown.into_iter().enumerate() {
-            let last = index + 1 == count;
-            let keep = last || index == 0;
-            let button = div()
-                .id(SharedString::from(format!("file-docked-crumb-{index}")))
-                .h(px(24.0))
-                .px(px(6.0))
-                .min_w(px(20.0))
-                .rounded(px(4.0))
-                .flex()
-                .items_center()
-                .text_size(px(12.0))
-                .truncate()
-                .cursor_pointer()
-                .hover(|style| style.bg(color(&t.hover)))
-                .text_color(color(if last { &t.text } else { &t.text_secondary }))
-                .when(last, |crumb| crumb.font_weight(gpui::FontWeight::SEMIBOLD));
-            let button = match crumb {
-                Some((title, path)) => button.child(title).on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.navigate(path.clone(), true, window, cx);
-                })),
-                None => button.child("…").on_click(cx.listener(|this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.edit_address(window, cx);
-                })),
-            };
-            row = row.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .min_w_0()
-                    .when(keep, |pair| pair.flex_shrink_0())
-                    .when(last, |pair| pair.max_w(relative(0.62)))
-                    .child(self.icon("chevron-right", 10.0).text_color(color(&t.text_muted)))
-                    .child(button.min_w_0()),
-            );
-        }
-        row.into_any_element()
-    }
-
-    fn more_item(&self, id: &'static str, icon: &str, label: &'static str, checked: bool, enabled: bool) -> Stateful<gpui::Div> {
-        let t = self.tokens.theme(self.dark);
-        div()
-            .id(id)
-            .h(px(28.0))
-            .px(px(8.0))
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .rounded(px(4.0))
-            .text_size(px(12.0))
-            .opacity(if enabled { 1.0 } else { 0.4 })
-            .when(enabled, |item| item.cursor_pointer().hover(|style| style.bg(color(&t.hover))))
-            .child(self.icon(icon, 14.0).text_color(color(&t.text_muted)))
-            .child(div().flex_1().child(label))
-            .when(checked, |item| item.child("✓"))
-    }
-
-    fn render_docked(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.tokens.theme(self.dark).clone();
-        let (can_split, go_label, in_file_menu) = self
-            .embedded
-            .as_ref()
-            .map(|embedded| (embedded.can_split, embedded.go_label.clone(), embedded.in_file_menu))
-            .unwrap_or_default();
-        let filter_visible = self.filter_open || !self.query.is_empty();
-        let filter = if filter_visible {
-            div()
-                .w(px(150.0))
-                .min_w(px(96.0))
-                .flex_shrink()
-                .h(px(28.0))
-                .px(px(6.0))
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .rounded(px(5.0))
-                .border_1()
-                .border_color(color(&t.border))
-                .bg(color(&t.search_background))
-                .overflow_hidden()
-                .child(self.icon("search", 13.0).text_color(color(&t.text_muted)))
-                .child(div().flex_1().min_w_0().child(self.filter.clone()))
-                .when(!self.query.is_empty(), |filter| {
-                    filter.child(
-                        self.icon_button("file-docked-clear", "close", true)
-                            .w(px(18.0))
-                            .h(px(18.0))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.query.clear();
-                                this.filter_open = false;
-                                this.filter.update(cx, |input, cx| input.set_text(String::new(), window, cx));
-                                this.reproject(cx);
-                                this.focus.focus(window);
-                            })),
-                    )
-                })
-                .into_any_element()
-        } else {
-            self.docked_button("file-docked-filter", "search", true)
-                .tooltip(crate::settings::settings_help(tr("筛选（直接输入或 Ctrl+F）", "Filter (type or Ctrl+F)").to_string(), t.clone()))
-                .on_click(cx.listener(|this, _, window, cx| this.open_filter(None, window, cx)))
-                .into_any_element()
-        };
-        let header = div()
-            .h(px(40.0))
-            .flex_none()
-            .px(px(6.0))
-            .flex()
-            .items_center()
-            .gap(px(2.0))
-            .border_b_1()
-            .border_color(color(&t.border))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .mr(px(2.0))
-                    .child(self.docked_button("file-browser-back", "chevron-left", self.history_index > 0)
-                        .on_click(cx.listener(|this, _, window, cx| this.history_move(true, window, cx))))
-                    .child(self.docked_button("file-browser-forward", "chevron-right", self.history_index + 1 < self.history.len())
-                        .on_click(cx.listener(|this, _, window, cx| this.history_move(false, window, cx))))
-                    .child(self.docked_button("file-browser-up", "arrow-up", !self.path.is_empty())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if !this.path.is_empty() {
-                                this.navigate(parent_path(&this.path), true, window, cx);
-                            }
-                        }))),
-            )
-            .child(self.docked_crumbs(cx))
-            .child(filter)
-            .when(can_split, |header| {
-                header.child(
-                    self.docked_button("file-docked-split", "open-panel", true)
-                        .tooltip(crate::settings::settings_help(tr("并排打开（Ctrl+单击文件夹）", "Open side by side (Ctrl+click a folder)").to_string(), t.clone()))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.current() && !this.is_composing(cx) {
-                                cx.emit(FileBrowserEvent::OpenPanel(this.path.clone()));
-                            }
-                        })),
-                )
-            })
-            .child(
-                self.docked_button("file-docked-more", "more", true)
-                    .when(self.more_open, |button| button.bg(color(&t.hover)))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.more_open = !this.more_open;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                self.docked_button("file-docked-close", "close", true)
-                    .tooltip(crate::settings::settings_help(tr("关闭浏览栏", "Close this panel").to_string(), t.clone()))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(FileBrowserEvent::Close))),
-            );
-        let mut body = div()
-            .relative()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .px(px(4.0))
-            .pt(px(4.0));
-        if self.loading || self.error.is_some() || self.rows.is_empty() {
-            let text = if self.loading {
-                tr("正在读取目录…", "Loading…")
-            } else if self.error.is_some() {
-                tr("无法访问此位置", "Unable to access this location")
-            } else if self.query.is_empty() {
-                tr("此文件夹为空", "Empty folder")
-            } else {
-                tr("没有匹配的项目", "No matches")
-            };
-            let mut state = div()
-                .flex_1()
-                .min_h_0()
-                .px(px(20.0))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(8.0))
-                .text_color(color(&t.text_muted))
-                .child(self.icon(if self.query.is_empty() { "folder-open" } else { "search" }, 28.0))
-                .child(div().text_size(px(13.0)).text_color(color(&t.text)).child(text));
-            if let Some(error) = &self.error {
-                state = state
-                    .child(div().max_w(px(280.0)).text_size(px(11.0)).child(error.clone()))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(6.0))
-                            .child(self.button("file-browser-error-parent", tr("返回上一级", "Go up"))
-                                .on_click(cx.listener(|this, _, window, cx| this.navigate(parent_path(&this.path), true, window, cx))))
-                            .child(self.button("file-browser-error-retry", tr("重试", "Retry"))
-                                .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))),
-                    );
-            } else if !self.query.is_empty() && !self.loading {
-                state = state.child(div().text_size(px(11.0)).child(tr(
-                    "只筛选当前文件夹的名称，不搜索子文件夹。",
-                    "Filters only this folder, without searching subfolders.",
-                )));
-            }
-            body = body.child(state);
-        } else {
-            if self.detail && !self.path.is_empty() {
-                body = body.child(
-                    div()
-                        .h(px(26.0))
-                        .flex_none()
-                        .px(px(8.0))
-                        .mb(px(2.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(9.0))
-                        .border_b_1()
-                        .border_color(color(&t.border))
-                        .text_size(px(10.5))
-                        .text_color(color(&t.text_muted))
-                        .child(div().flex_1().min_w_0().pl(px(25.0)).child(tr("名称", "Name")))
-                        .child(div().w(px(106.0)).flex_none().child(tr("修改日期", "Modified")))
-                        .child(div().w(px(84.0)).flex_none().child(tr("类型", "Type")))
-                        .child(div().w(px(60.0)).flex_none().flex().justify_end().child(tr("大小", "Size"))),
-                );
-            }
-            let weak = cx.weak_entity();
-            let virtual_list = list(self.list.clone(), move |index, window, cx| {
-                weak.update(cx, |this, cx| this.render_row(index, window, cx))
-                    .unwrap_or_else(|_| div().into_any_element())
-            })
-            .flex_1()
-            .min_h_0()
-            .w_full();
-            let weak = cx.weak_entity();
-            let changed = Rc::new(move |_: &mut Window, cx: &mut App| {
-                let _ = weak.update(cx, |_, cx| cx.notify());
-            });
-            body = body.child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .pb(px(4.0))
-                    .child(virtual_list)
-                    .child(self.scrollbar.render(
-                        "file-browser-scrollbar",
-                        ScrollbarTarget::List(self.list.clone()),
-                        self.epoch,
-                        ScrollbarStyle { ink: color(&t.text_muted), metrics: self.tokens.scrollbar, always_visible: false },
-                        changed,
-                    )),
-            );
-        }
-        let target = self.go_target();
-        let go_text = if go_label.is_empty() { tr("打开", "Open").to_string() } else { go_label };
-        let footer = div()
-            .h(px(40.0))
-            .flex_none()
-            .pl(px(12.0))
-            .pr(px(6.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .border_t_1()
-            .border_color(color(&t.border))
-            .text_size(px(11.0))
-            .text_color(color(&t.text_muted))
-            .child(div().flex_none().child(if self.loading {
-                tr("正在读取…", "Reading…").to_string()
-            } else if self.error.is_some() {
-                tr("位置不可用", "Location unavailable").to_string()
-            } else if self.opening {
-                tr("正在打开…", "Opening…").to_string()
-            } else {
-                format!("{} {}{}", self.item_count(), tr("项", "items"),
-                    if self.cursor.is_some() { tr(" · 已选 1 项", " · 1 selected") } else { "" })
-            }))
-            .child(
-                div()
-                    .id("file-docked-go")
-                    .min_w_0()
-                    .h(px(28.0))
-                    .px(px(12.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .rounded(px(5.0))
-                    .bg(color(&t.accent))
-                    .text_color(gpui::white())
-                    .text_size(px(12.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .opacity(if target.is_some() { 1.0 } else { 0.4 })
-                    .when(target.is_some(), |button| button.cursor_pointer().hover(|style| style.opacity(0.88)))
-                    .child(self.icon("folder-open", 13.0).text_color(gpui::white()))
-                    .child(div().min_w_0().truncate().child(match &target {
-                        Some(path) => format!("{go_text}「{}」", path_title(path)),
-                        None => go_text,
-                    }))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(path) = this.go_target().filter(|_| this.current() && !this.is_composing(cx)) {
-                            cx.emit(FileBrowserEvent::Go(path));
-                        }
-                    })),
-            );
-        let has_path = !self.path.is_empty();
-        let mut root = div()
-            .id("file-browser-root")
-            .relative()
-            .size_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .track_focus(&self.focus)
-            .font_family(self.tokens.typography.font_family.clone())
-            .text_color(color(&t.text))
-            .bg(color(&t.background))
-            .capture_key_down(cx.listener(|this, event, window, cx| this.key_down(event, window, cx)))
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                if this.more_open {
-                    this.more_open = false;
-                    cx.notify();
-                }
-            }))
-            .child(header)
-            .child(body);
-        if let Some(feedback) = &self.feedback {
-            root = root.child(
-                div()
-                    .flex_none()
-                    .min_h(px(32.0))
-                    .px(px(12.0))
-                    .py(px(6.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .border_t_1()
-                    .border_color(color(&t.border))
-                    .bg(color(&t.tab_active))
-                    .text_size(px(11.0))
-                    .child(div().flex_1().min_w_0().child(feedback.clone()))
-                    .child(self.icon_button("file-browser-dismiss-feedback", "close", true).w(px(22.0)).h(px(22.0))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.feedback = None;
-                            cx.notify();
-                        }))),
-            );
-        }
-        root = root.child(footer);
-        if self.more_open {
-            root = root.child(
-                div()
-                    .id("file-docked-more-menu")
-                    .occlude()
-                    .absolute()
-                    .top(px(36.0))
-                    .right(px(34.0))
-                    .w(px(176.0))
-                    .p(px(4.0))
-                    .flex()
-                    .flex_col()
-                    .rounded(px(7.0))
-                    .border_1()
-                    .border_color(color(&t.border))
-                    .bg(color(&t.background))
-                    .shadow_lg()
-                    .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
-                    .child(self.more_item("file-docked-detail", "list", tr("详细信息", "Details"), self.detail, true)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.detail = !this.detail;
-                            this.more_open = false;
-                            cx.notify();
-                        })))
-                    .child(self.more_item("file-docked-copy", "copy", tr("复制路径", "Copy path"), false, has_path)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.more_open = false;
-                            if !this.path.is_empty() && this.current() {
-                                cx.emit(FileBrowserEvent::CopyPath(this.path.clone()));
-                            }
-                            cx.notify();
-                        })))
-                    .child(self.more_item(
-                        "file-docked-menu",
-                        if in_file_menu { "delete" } else { "star" },
-                        if in_file_menu { tr("从文件菜单移除", "Remove from file menu") } else { tr("加入文件菜单", "Add to file menu") },
-                        false,
-                        has_path,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.more_open = false;
-                        if !this.path.is_empty() && this.current() {
-                            cx.emit(FileBrowserEvent::ToggleFileMenu(this.path.clone()));
-                        }
-                        cx.notify();
-                    }))),
-            );
-        }
-        root.into_any_element()
-    }
-}
-
-impl Render for FileBrowserWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.tokens.theme(self.dark).clone();
-        let p = self.tokens.file_browser_proposal;
-        let narrow = self.content_width(window) <= p.narrow_breakpoint;
-        let columns = if narrow { 1 } else { 2 };
-        if self.columns != columns {
-            self.columns = columns;
-            self.reproject(cx);
-        }
-        if self.embedded.is_some() {
-            return self.render_docked(cx);
-        }
-        let title = rsx! { <div h={px(p.caption_height)} flex_none flex items_center gap={px(9.0)} pl={px(15.0)} bg={color(&t.surface)} border_b_1 border_color={color(&t.border)} /> }
-            .child(self.icon("folder-open", 17.0).text_color(color(&t.accent)))
-            .child(div().id("file-browser-caption").flex_1().min_w_0().h_full().flex().items_center().gap(px(15.0)).text_size(px(12.0)).child(tr("文件", "Files")).child(div().text_size(px(11.0)).text_color(color(&t.text_muted)).truncate().child(path_title(&self.path)))
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                    if !this.current() || this.is_composing(cx) { return; }
-                    let result = if this.fixture { platform::begin_owned_move_at_client(window, event.position) }
-                    else { let owner = this.host.clone(); let generation = this.display;
-                        let _guard = platform::guard_condition(move || { let state = owner.file_browser_snapshot(); state.visible && state.generation == generation });
-                        platform::begin_host_move_at_client(window, &this.host, "file-browser", event.position)
-                    };
-                    if let Err(error) = result { this.feedback = Some(error); cx.notify(); }
-                    cx.stop_propagation();
-                })))
-            .child(self.button("file-browser-minimize", "—").w(px(40.0)).h_full().border_0().rounded_none().on_click(|_, window, _| window.minimize_window()))
-            .child(self.button("file-browser-maximize", "□").w(px(40.0)).h_full().border_0().rounded_none().on_click(|_, window, _| window.zoom_window()))
-            .child(self.icon_button("file-browser-close", "close", true).w(px(40.0)).h_full().rounded_none().on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx))));
-        let mut filter = div()
-            .w(px(if narrow { 158.0 } else { 188.0 }))
-            .h(px(33.0))
-            .flex_none()
-            .px(px(9.0))
-            .flex()
-            .items_center()
-            .gap(px(7.0))
-            .rounded(px(5.0))
-            .border_1()
-            .border_color(color(&t.border))
-            .bg(color(&t.search_background))
-            .child(self.icon("search", 15.0).text_color(color(&t.text_muted)))
-            .child(div().flex_1().min_w_0().child(self.filter.clone()));
-        if !self.query.is_empty() {
-            filter = filter.child(
-                self.icon_button("file-browser-clear", "close", true)
-                    .w(px(19.0))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.query.clear();
-                        this.filter
-                            .update(cx, |input, cx| input.set_text(String::new(), window, cx));
-                        this.reproject(cx);
-                    })),
-            );
-        }
-        let navigation = rsx! { <div h={px(p.navigation_height)} flex_none px={px(11.0)} flex items_center gap={px(if narrow { 6.0 } else { 11.0 })} bg={color(&t.surface)} border_b_1 border_color={color(&t.border)} /> }
-            .child(div().flex().flex_none().gap(px(2.0))
-                .child(self.icon_button("file-browser-back", "chevron-left", self.history_index > 0).on_click(cx.listener(|this, _, window, cx| this.history_move(true, window, cx))))
-                .child(self.icon_button("file-browser-forward", "chevron-right", self.history_index + 1 < self.history.len()).on_click(cx.listener(|this, _, window, cx| this.history_move(false, window, cx))))
-                .child(self.icon_button("file-browser-up", "arrow-up", !self.path.is_empty()).on_click(cx.listener(|this, _, window, cx| { if !this.path.is_empty() { this.navigate(parent_path(&this.path), true, window, cx); } }))))
-            .child(self.render_address(cx)).child(filter);
-        let mut contents = div()
-            .relative()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .px(px(if narrow { 8.0 } else { 15.0 }))
-            .pt(px(if self.path.is_empty() { 13.0 } else { 20.0 }));
-        if !self.path.is_empty() {
-            contents = contents.child(
-                div()
-                    .flex_none()
-                    .mx(px(7.0))
-                    .mb(px(18.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(15.0))
-                    .child(div().text_size(px(15.0)).child(path_title(&self.path)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(10.0))
-                            .text_color(color(&t.text_muted))
-                            .child(self.path.clone()),
-                    ),
-            );
-        }
-        if self.loading || self.error.is_some() || self.rows.is_empty() {
-            let empty_text = if self.loading {
-                tr("正在读取目录…", "Loading…")
-            } else if self.error.is_some() {
-                tr("无法访问此位置", "Unable to access this location")
-            } else if self.query.is_empty() {
-                tr("此文件夹为空", "Empty folder")
-            } else {
-                tr("没有匹配的文件", "No files found")
-            };
-            let mut state = div()
-                .flex_1()
-                .min_h_0()
-                .px(px(20.0))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(11.0))
-                .text_color(color(&t.text_muted))
-                .child(self.icon(
-                    if self.query.is_empty() {
-                        "folder-open"
-                    } else {
-                        "search"
-                    },
-                    34.0,
-                ))
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .text_color(color(&t.text_secondary))
-                        .child(empty_text),
-                );
-            if let Some(error) = &self.error {
-                state = state
-                    .child(
-                        div()
-                            .max_w(px(390.0))
-                            .text_size(px(11.0))
-                            .child(error.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(8.0))
-                            .child(
-                                self.button("file-browser-error-parent", tr("返回上一级", "Go up"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.navigate(parent_path(&this.path), true, window, cx)
-                                    })),
-                            )
-                            .child(
-                                self.button("file-browser-error-retry", tr("重试", "Retry"))
-                                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
-                            ),
-                    );
-            } else if !self.query.is_empty() && !self.loading {
-                state = state.child(div().text_size(px(11.0)).child(tr(
-                    "仅筛选当前目录，不搜索子文件夹。",
-                    "Filters only this folder, without searching subfolders.",
-                )));
-            }
-            contents = contents.child(state);
-        } else {
-            if !self.path.is_empty() {
-                contents = contents.child(
-                    div()
-                        .h(px(29.0))
-                        .flex_none()
-                        .px(px(8.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .border_b_1()
-                        .border_color(color(&t.border))
-                        .text_size(px(10.0))
-                        .text_color(color(&t.text_muted))
-                        .child(div().flex_1().min_w_0().child(tr("名称 ↑", "Name ↑")))
-                        .child(
-                            div()
-                                .w(px(if narrow { 112.0 } else { 135.0 }))
-                                .flex_none()
-                                .child(tr("修改日期", "Modified")),
-                        )
-                        .when(!narrow, |row| {
-                            row.child(div().w(px(91.0)).flex_none().child(tr("类型", "Type")))
-                        })
-                        .child(
-                            div()
-                                .w(px(65.0))
-                                .flex_none()
-                                .flex()
-                                .justify_end()
-                                .child(tr("大小", "Size")),
-                        )
-                );
-            }
-            let weak = cx.weak_entity();
-            let virtual_list = list(self.list.clone(), move |index, window, cx| {
-                weak.update(cx, |this, cx| this.render_row(index, window, cx))
-                    .unwrap_or_else(|_| div().into_any_element())
-            })
-            .flex_1()
-            .min_h_0()
-            .w_full();
-            let weak = cx.weak_entity();
-            let changed = Rc::new(move |_: &mut Window, cx: &mut App| {
-                let _ = weak.update(cx, |_, cx| cx.notify());
-            });
-            contents = contents.child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .pb(px(8.0))
-                    .child(virtual_list)
-                    .child(self.scrollbar.render(
-                        "file-browser-scrollbar",
-                        ScrollbarTarget::List(self.list.clone()),
-                        self.epoch,
-                        ScrollbarStyle {
-                            ink: color(&t.text_muted),
-                            metrics: self.tokens.scrollbar,
-                            always_visible: false,
-                        },
-                        changed,
-                    )),
-            );
-        }
-        let mut root = div()
-            .id("file-browser-root")
-            .size_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .track_focus(&self.focus)
-            .font_family(self.tokens.typography.font_family.clone())
-            .text_color(color(&t.text))
-            .bg(color(&t.background))
-            .capture_key_down(
-                cx.listener(|this, event, window, cx| this.key_down(event, window, cx)),
-            )
-            .when(self.embedded.is_none(), |root| root.child(title))
-            .child(navigation)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .flex()
-                    .child(self.sidebar(narrow, cx))
-                    .child(contents),
-            );
-        if let Some(feedback) = &self.feedback {
-            root = root.child(
-                div()
-                    .flex_none()
-                    .min_h(px(35.0))
-                    .px(px(14.0))
-                    .py(px(7.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(12.0))
-                    .border_t_1()
-                    .border_color(color(&t.border))
-                    .bg(color(&t.tab_active))
-                    .text_size(px(11.0))
-                    .child(div().flex_1().min_w_0().child(feedback.clone()))
-                    .child(
-                        self.icon_button("file-browser-dismiss-feedback", "close", true)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.feedback = None;
-                                cx.notify();
-                            })),
-                    ),
-            );
-        }
-        root.child(
-            div()
-                .h(px(p.footer_height))
-                .flex_none()
-                .px(px(14.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .border_t_1()
-                .border_color(color(&t.border))
-                .bg(color(&t.surface))
-                .text_size(px(10.0))
-                .text_color(color(&t.text_muted))
-                .child(if self.loading {
-                    tr("正在读取…", "Reading…").into()
-                } else if self.error.is_some() {
-                    tr("位置不可用", "Location unavailable").into()
-                } else if self.opening {
-                    tr("正在打开…", "Opening…").into()
-                } else {
-                    format!(
-                        "{} {}{}",
-                        self.item_count(),
-                        tr("个项目", "items"),
-                        if self.cursor.is_some() {
-                            tr("   已选中 1 项", "   1 selected")
-                        } else {
-                            ""
-                        }
-                    )
-                })
-                .child(if self.path.is_empty() {
-                    tr("单击位置进入", "Click a location to browse")
-                } else {
-                    tr(
-                        "双击打开 · Backspace 上一级",
-                        "Double-click to open · Backspace Go up",
-                    )
-                }),
-        )
-        .into_any_element()
     }
 }
 

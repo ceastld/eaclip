@@ -28,4 +28,4 @@ Windows 双机已验证文本与图片双向同步、重复内容去重、接收
 
 设备同步配置的简化界面仍处于设计预览，本版继续使用现有设置入口。真实微信客户端、三台以上设备、物理输入法及 ARM64 第三方应用回贴未由上述检查替代。
 
-问题反馈与功能建议请提交到 [统一反馈仓库](https://github.com/QuickerHub/cea-action-issues/issues)。
+问题反馈与功能建议请提交到 [eaclip Issues](https://github.com/ceastld/eaclip/issues)。

@@ -23,4 +23,4 @@
 
 新增回归覆盖计时起点附近的初始化及临时暂停到期边界。正式附件按两种架构检查回归、隔离启动、文件身份与载荷，并扫描原始分发 ZIP。
 
-用户反馈电脑上的实际开机自启效果仍待后续反馈确认。问题反馈与功能建议请提交到 [统一反馈仓库](https://github.com/QuickerHub/cea-action-issues/issues)。
+用户反馈电脑上的实际开机自启效果仍待后续反馈确认。问题反馈与功能建议请提交到 [eaclip Issues](https://github.com/ceastld/eaclip/issues)。

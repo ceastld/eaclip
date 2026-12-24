@@ -15,7 +15,7 @@
     ],
     "trigger": [
       { "title": ["全局快捷键", "Global shortcuts"], "keys": ["HotkeyClipToggle", "UseWinVShortcut", "HotkeyFavorToggle", "HotkeySuperMenu"] },
-      { "title": ["打开剪贴板时", "When opening the clipboard"], "keys": ["ShowWindowLocation"] },
+      { "title": ["打开剪贴板时", "When opening the clipboard"], "keys": ["ShowWindowLocation", "RememberClipboardTab"] },
       { "title": ["文本指令", "Text triggers"], "hint": ["输入 vv+Tab 或 vvv 唤起剪贴板", "Type vv+Tab or vvv"], "keys": ["EnableVvTabTextInstruction"] }
     ],
     "clip": [

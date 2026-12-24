@@ -148,3 +148,80 @@ fn process_identity_is_pinned_to_path_and_creation_time() {
     assert!(!process.exited().unwrap());
     assert!(platform::Process::open(std::process::id(), &current, Some(creation + 1)).is_err());
 }
+
+#[test]
+fn failed_preparation_cleans_partial_files_and_live_retry_is_pinned() {
+    let temp = temporary();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let stages = root.join(".cliphost-updates");
+    fs::create_dir(&stages).unwrap();
+    let result: Result<()> = cleanup::with_stage(&stages, |stage, _lease| {
+        fs::write(stage.join("package.zip"), b"download")?;
+        make_package(&stage.join("payload"), "2.0.0", 2);
+        fs::create_dir(stage.join("helper"))?;
+        fs::write(stage.join("helper").join(HELPER), "partial")?;
+        Err(invalid("fixture"))
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read_dir(&stages).unwrap().count(), 0);
+
+    let (stage, lease) = cleanup::with_stage(&stages, |stage, lease| {
+        fs::write(stage.join("package.zip"), "busy")?;
+        Ok((stage.to_owned(), lease))
+    })
+    .unwrap();
+    cleanup::maintain(&root);
+    assert!(stage.join("package.zip").exists());
+    drop(lease);
+    cleanup::maintain(&root);
+    assert!(!stage.exists());
+}
+
+#[test]
+fn cleanup_deduplicates_successes_preserves_unresolved_rollback_and_foreign_files() {
+    let temp = temporary();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    make_package(&root, "1.0.0.0", 1);
+    let stages = root.join(".cliphost-updates");
+    let create = |version: &str, time, status: &str| {
+        let stage = stages.join(uuid::Uuid::new_v4().to_string());
+        make_package(&stage.join("payload"), version, 2);
+        make_package(&stage.join("rollback"), "1.0.0.0", 1);
+        let mut plan = plan(&root, &stage);
+        plan.new_version = version.into();
+        fs::write(stage.join("plan.json"), serde_json::to_vec(&plan).unwrap()).unwrap();
+        let outcome = Outcome {
+            status: status.into(),
+            version: version.into(),
+            log_path: stage.join("update.log"),
+            message: "fixture".into(),
+            time_unix: time,
+        };
+        fs::write(
+            marker(&stage, "result", &uuid::Uuid::new_v4().to_string()),
+            serde_json::to_vec(&outcome).unwrap(),
+        )
+        .unwrap();
+        stage
+    };
+    let failed = create("1.0.5", 1, "failed");
+    let old = create("1.0.8", 2, "updated");
+    let duplicate = create("1.0.9.0", 3, "updated");
+    let first = create("1.0.9", 4, "updated");
+    let second = create("1.0.10", 5, "updated");
+    let foreign = create("1.0.11", 6, "updated");
+    fs::write(foreign.join("personal"), "keep").unwrap();
+    cleanup::maintain(&root);
+    assert!(!old.exists() && !duplicate.exists());
+    for stage in [&first, &second, &failed, &foreign] {
+        assert!(stage.join("rollback").join(EXE).exists());
+    }
+    assert!(!second.join("payload").exists());
+    assert!(foreign.join("personal").exists());
+    let active = create("1.0.12", 7, "updated");
+    let mut current = plan(&root, &active);
+    current.new_version = "1.0.12".into();
+    cleanup::prune(&root, Some(&current));
+    assert!(!first.exists());
+    assert!(active.exists() && second.exists());
+}

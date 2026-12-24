@@ -48,7 +48,8 @@ const PAGES: Page[] = [
     { id: "deviceSync.imageEnabled", label: ["图片", "Images"], kind: "toggle", value: true }
   ] },
   { id: "panel", label: ["收藏夹", "Favorites"], icon: "star", group: ["收藏夹", "Favorites"], fields: [] },
-  { id: "user", label: ["资源管理器", "Explorer"], icon: "all", group: ["历史记录", "History"], fields: [
+  { id: "menu_global", label: ["超级菜单", "Super menu"], icon: "list", group: ["超级菜单", "Super menu"], fields: [] },
+  { id: "user", label: ["资源管理器", "Explorer"], icon: "folder-open", group: ["历史记录", "History"], fields: [
     { id: "record", label: ["记录资源管理器历史", "Record folder history"], kind: "toggle", value: true,
       description: ["关闭文件夹窗口或标签页后记录该目录；修改立即生效。关闭后停止新增，已有记录仍可在「重开」菜单中使用。", "Record folders when their File Explorer window or tab closes. Changes apply immediately. Turning this off stops new records while keeping existing history available in Reopen."] },
     { id: "limit", label: ["历史记录上限", "History limit"], kind: "number", value: 200,
@@ -56,7 +57,6 @@ const PAGES: Page[] = [
     { id: "reopen", label: ["重开菜单显示数量", "Folders in Reopen"], kind: "number", value: 10,
       description: ["「重开」菜单最多显示的最近关闭目录数，不包含当前已打开的目录，且不超过历史记录上限。", "Maximum recently closed folders shown in Reopen, excluding folders that are currently open. Cannot exceed the history limit."] }
   ] },
-  { id: "menu_global", label: ["超级菜单", "Super menu"], icon: "list", group: ["超级菜单", "Super menu"], fields: [] },
   { id: "menu_file", label: ["文件菜单", "File menu"], icon: "file", group: ["文件菜单", "File menu"], fields: [] },
   { id: "dataLocation", label: ["数据管理", "Data"], icon: "folder-open", group: ["数据管理", "Data"], fields: [] },
   { id: "about", label: ["关于与更新", "Updates"], icon: "refresh", group: ["关于与更新", "Updates"], fields: [] }
@@ -103,7 +103,7 @@ export function GpuiAlignmentSettingsStage({ language, initialPage = "user", ini
     if (needle && !nextNeedle) setSelected(selectedBeforeSearch.current);
     setQuery(value);
   };
-  const match = (page: Page, field: Field) => [copy(page.label), copy(field.group ?? page.group), copy(field.label), field.id,
+  const match = (page: Page, field: Field) => [page.id === "user" ? copy(["超级菜单", "Super menu"]) : "", copy(page.label), copy(field.group ?? page.group), copy(field.label), field.id,
     field.description ? copy(field.description) : ""].join(" ").toLocaleLowerCase().includes(needle);
   const menuCount = Number(matchesSuperMenuFolders(needle, language)) + SUPER_MENU_SETTINGS_SECTIONS.reduce((count, section) => count
     + section.fields.filter((field) => matchesSuperMenuField(field, section.label, needle, language)).length
@@ -112,7 +112,8 @@ export function GpuiAlignmentSettingsStage({ language, initialPage = "user", ini
     ? Number(!needle || "关于与更新 版本 安装位置 数据目录 检查更新 下载 重试 about version install data folder check updates download retry".includes(needle))
     : page.id === "menu_global" ? menuCount : page.fields.filter((field) => match(page, field)).length]));
   const total = [...counts.values()].reduce((sum, value) => sum + value, 0);
-  const visible = PAGES.filter((page) => selected === "all" || page.id === selected)
+  const showMenuChildren = !needle && (selected === "user" || selected === "menu_global");
+  const visible = PAGES.filter((page) => selected === "all" || page.id === selected || (needle && selected === "menu_global" && page.id === "user"))
     .filter((page) => !needle || selected !== "all" || (counts.get(page.id) ?? 0) > 0)
     .map((page) => ({ ...page, fields: page.fields.filter((field) => !needle || match(page, field)) }));
   const fieldGroups = (page: Page) => {
@@ -132,7 +133,8 @@ export function GpuiAlignmentSettingsStage({ language, initialPage = "user", ini
   })) as CSSProperties;
 
   const navigation = (id: string, label: string, icon: NextIconName, count: number) => <button
-    type="button" key={id} className={`settings-preview-nav-item${selected === id ? " is-active" : ""}`}
+    type="button" key={id} className={`settings-preview-nav-item${selected === id ? " is-active" : ""}${id === "user" ? " settings-preview-nav-child" : ""}`}
+    aria-expanded={id === "menu_global" ? showMenuChildren : undefined}
     aria-current={selected === id ? "page" : undefined} title={label}
     onClick={() => openPage(id)}>
     <NextIcon name={icon} />
@@ -161,7 +163,9 @@ export function GpuiAlignmentSettingsStage({ language, initialPage = "user", ini
     <aside className="settings-preview-sidebar">
       <nav aria-label={copy(["设置分类", "Settings categories"])}>
         {needle && navigation("all", copy(["全部结果", "All results"]), "search", total)}
-        {PAGES.map((page) => navigation(page.id, copy(page.label), page.icon, counts.get(page.id) ?? 0))}
+        {PAGES.filter(page => page.id !== "menu_file" && (page.id !== "user" || showMenuChildren))
+          .map(page => navigation(page.id, copy(page.label), page.icon,
+            (counts.get(page.id) ?? 0) + (page.id === "menu_global" ? counts.get("user") ?? 0 : 0)))}
       </nav>
     </aside>
     <main className="settings-preview-body">
@@ -171,9 +175,13 @@ export function GpuiAlignmentSettingsStage({ language, initialPage = "user", ini
         value={deviceSync} onChange={setDeviceSync} />
         : page.id === "menu_global" ? <GpuiSuperMenuSettingsPreview key={page.id} language={language}
         query={needle} anchorRequest={menuAnchorRequest} values={values}
-        folders={folders} onFolders={setFolders}
+        folders={folders} onFolders={setFolders} onExplorer={() => openPage("user")}
         onValue={(id, value) => setValues((current) => ({ ...current, [id]: value }))} onTrigger={() => openPage("trigger")} />
         : <section className="settings-preview-group" key={page.id}>
+        {page.id === "user" && !needle && <nav className="main-hub-breadcrumb" aria-label={copy(["设置位置", "Settings location"])}>
+          <button type="button" onClick={() => openPage("menu_file")}>{copy(["超级菜单", "Super menu"])}</button>
+          <NextIcon name="chevron-right" size={12} /><span>{copy(page.label)}</span>
+        </nav>}
         {page.fields.length > 0 ? fieldGroups(page).map((group) => <section className="settings-preview-field-group" key={group.label[0]}>
         <SettingsPreviewGroupHeading page={needle ? copy(page.label) : undefined} group={copy(group.label)} language={language} />
         <div className="settings-preview-card">{group.fields.map((field) => <div className="settings-preview-row" key={field.id}>

@@ -7,4 +7,4 @@
 - Windows 开发与验证见 [SOURCE.md](SOURCE.md)。本地试用优先运行 `pwsh ./dev-cliphost-gpui.ps1 restart`，常规测试使用隔离数据根。运行原生宿主时保留产品单实例和现有数据位置。
 - Host Bridge 改方法先改 [IDL](tools/host-bridge/host-bridge.idl.yaml)，然后运行 `pwsh ./tools/host-bridge/codegen.ps1`。新功能与变更行为以 Rust 为准，保留既有 API 和数据兼容性。
 - 用户文档直接维护在 `docs/`，正式发布从本仓库匹配版本的标签构建，详见 [Rust 发布](host/docs/release.md)。
-- GitHub 问题归口 [QuickerHub/cea-action-issues](https://github.com/QuickerHub/cea-action-issues/issues)。
+- 剪贴板及其配套动作的问题和功能建议统一在 [eaclip Issues](https://github.com/ceastld/eaclip/issues) 查找、提交和跟踪。已解决的问题无需迁移或重新建档。

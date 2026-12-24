@@ -1,0 +1,47 @@
+.help-hub {
+  --help-border: var(--gpui-border, var(--border-primary));
+  --help-card: var(--gpui-surface, var(--surface-primary));
+  --help-muted: var(--gpui-textMuted, var(--text-muted));
+  --help-accent: var(--gpui-accent, var(--border-accent));
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  max-width: 760px;
+  margin: 0 auto;
+  color: var(--gpui-text, var(--text-primary));
+  font-size: 13px;
+  outline: none;
+  container: help / inline-size;
+}
+.help-hub h2 { margin: 0 0 8px; font-size: 13px; font-weight: 600; }
+.help-hub small, .help-arrow { color: var(--help-muted); font-size: 12px; line-height: 1.45; }
+.help-hub .gpui-align-icon { display: inline-block; flex: none; mask: center / contain no-repeat; background: var(--help-accent); }
+.help-identity, .help-actions, .help-hub .help-button, .help-hub .help-tile { display: flex; align-items: center; gap: 10px; }
+.help-actions { flex-wrap: wrap; gap: 8px; }
+.help-core, .help-hub .help-button, .help-hub .help-tile {
+  border-radius: 10px;
+  border: 1px solid var(--help-border);
+  background: var(--help-card);
+  color: inherit;
+  text-align: left;
+  font: inherit;
+}
+.help-core { padding: 12px 14px; }
+.help-identity { margin-bottom: 10px; }
+.help-identity strong { font-size: 20px; font-weight: 600; margin-right: 6px; }
+.help-identity small:last-child { display: block; margin-top: 2px; }
+.help-hub .help-button { min-height: 32px; padding: 4px 10px; gap: 6px; font-size: 12px; border-radius: 7px; }
+.help-tools { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.help-hub .help-tile { padding: 9px 12px; min-height: 60px; overflow-wrap: anywhere; }
+.help-tile > span:nth-child(2) { flex: 1; min-width: 0; }
+.help-tile strong { font-size: 14px; font-weight: 600; }
+.help-tile small { display: block; margin-top: 3px; }
+.help-hub :is(.help-button, .help-tile):not(:disabled):hover { background: var(--gpui-hover, var(--surface-tertiary)); cursor: pointer; }
+.help-hub button:focus-visible { outline: 2px solid var(--help-accent); outline-offset: 1px; }
+@container help (max-width: 460px) {
+  .help-hub .help-tile { min-height: 42px; }
+  .help-tile small { display: none; }
+}
+@container help (max-width: 330px) {
+  .help-tools { grid-template-columns: 1fr; }
+}

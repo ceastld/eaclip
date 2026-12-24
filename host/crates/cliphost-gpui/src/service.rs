@@ -241,14 +241,13 @@ impl NativeHost {
                 #[cfg(not(debug_assertions))]
                 { return Err("Keyboard QA requires a Debug build.".into()); }
             } else {
-                HostState::open(paths, port)?
+                HostState::open_for_launch(paths, port, options.background)?
             };
             Arc::new(state)
         };
         host.set_window_runtime_ready(false);
-        if options.background {
-            // The core and HWND must agree before shortcuts, RPC or HTTP can
-            // observe this instance. The first explicit toggle will then show it.
+        if options.background && (keyboard_qa || options.core_copy_acceptance) {
+            // The separate acceptance constructors start in foreground mode.
             host.window_hide();
         }
         let session = host
@@ -911,6 +910,11 @@ mod tests {
             "Sign-in startup must leave core visibility hidden"
         );
         assert!(!state.hide_snapshot().no_focus_session_active);
+        assert!(!state.hide_snapshot().has_fake_focus);
+        assert!(
+            state.take_chrome_command().is_none(),
+            "a hidden startup needs no native Show or Hide"
+        );
         state.request_toggle(false);
         assert!(
             state.hide_snapshot().visible,

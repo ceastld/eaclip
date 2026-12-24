@@ -211,6 +211,71 @@ fn native_navigation_restores_hidden_or_folded_clipboard_without_stealing_focus(
 }
 
 #[test]
+fn remember_clipboard_tab_applies_to_show_and_toggle_without_replaying_navigation() {
+    crate::clipboard::force_headless(true);
+    let dir = tempdir().unwrap();
+    let host = HostState::open(AppPaths::from_data_root(dir.path().join("data")), 28965).unwrap();
+    let report_route = |route: &str| {
+        host.chrome_web_action(&json!({
+            "kind": "clipboardHostChrome", "sourceHostWindow": "clipboard", "route": route
+        }));
+    };
+    report_route("/favorites");
+    host.execute_verb("clip show").unwrap();
+    assert_eq!(host.take_pending_nav("clipboard").as_deref(), Some("/clipboard"));
+
+    host.settings_form_update(&json!({
+        "configId": "trigger", "values": { "RememberClipboardTab": true }
+    })).unwrap();
+    for (current, command, expected) in [
+        ("/favorites?itemId=a&focusSearch=1", "clip show", "/favorites"),
+        ("/favorites/new?draftId=old", "clip toggle", "/favorites"),
+        ("/favorites#folder", "clip show --tab none", "/favorites"),
+        ("/favorites", "clip show --focus-search", "/favorites?focusSearch=1"),
+        ("/favorites", "clip show -t clip", "/clipboard"),
+        ("/clipboard", "clip toggle", "/clipboard"),
+        ("/clipboard", "clip toggle --tab favor", "/favorites"),
+        ("/clipboard", "favor show", "/favorites"),
+        ("/quick-edit?id=old", "clip show", "/clipboard"),
+    ] {
+        report_route(current);
+        host.window_hide();
+        host.execute_verb(command).unwrap();
+        assert!(host.hide_snapshot().visible);
+        assert_eq!(host.take_pending_nav("clipboard").as_deref(), Some(expected), "{current} → {command}");
+    }
+
+    report_route("/favorites");
+    host.execute_verb("clip toggle").unwrap();
+    assert!(!host.hide_snapshot().visible);
+    assert!(host.take_pending_nav("clipboard").is_none());
+    host.inner.lock().config.enable_no_focus_mode = false;
+    host.execute_verb("clip toggle").unwrap();
+    assert_eq!(host.take_pending_nav("clipboard").as_deref(), Some("/favorites?focusSearch=1"));
+}
+
+#[test]
+fn remember_clipboard_tab_persists_the_preference_but_starts_on_history() {
+    crate::clipboard::force_headless(true);
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_data_root(dir.path().join("data"));
+    let host = HostState::open(paths.clone(), 28965).unwrap();
+    host.settings_form_update(&json!({
+        "configId": "trigger", "values": { "RememberClipboardTab": true }
+    })).unwrap();
+    host.chrome_web_action(&json!({"kind": "clipboardHostChrome", "route": "/favorites"}));
+    drop(host);
+
+    let host = HostState::open(paths, 28965).unwrap();
+    let form = host.settings_form_get(&json!({"configId": "trigger"})).unwrap();
+    let field = form["fields"].as_array().unwrap().iter()
+        .find(|field| field["key"] == "RememberClipboardTab").unwrap();
+    assert_eq!(field["value"], true);
+    host.execute_verb("clip show").unwrap();
+    assert_eq!(host.take_pending_nav("clipboard").as_deref(), Some("/clipboard"));
+}
+
+#[test]
 fn native_main_navigation_keeps_clipboard_hidden() {
     crate::clipboard::force_headless(true);
     let dir = tempdir().unwrap();

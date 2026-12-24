@@ -383,7 +383,8 @@ function Invoke-ClipHostDiagnostics {
     Write-Host ('Last health readiness verified: ' + $report.lastReadyVerified)
     if ($null -ne $report.exitCode) { Write-Host ('Exit code: ' + $report.exitCode + ' / ' + $report.exitCodeHex) }
     Write-Host ('Feedback ZIP: ' + $zip)
-    Write-Host 'Send this ZIP to the developer to investigate the startup failure.'
+    Write-Host 'Report startup failures at https://github.com/ceastld/eaclip/issues'
+    Write-Host 'Issues are public. Remove personal information before sharing logs or the ZIP.'
     if (-not $NoOpen) {
         try { Start-Process -FilePath 'explorer.exe' -ArgumentList ('/select,"' + $zip + '"') -ErrorAction Stop | Out-Null }
         catch { Write-Host ('Could not open File Explorer. The ZIP remains at: ' + $zip) }

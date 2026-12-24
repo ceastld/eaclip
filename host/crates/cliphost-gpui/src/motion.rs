@@ -69,6 +69,9 @@ pub const HOVER: Duration = Duration::from_millis(120);
 pub const FOCUS: Duration = Duration::from_millis(140);
 /// Control surface background/border/shadow (`160ms ease`).
 pub const SURFACE: Duration = Duration::from_millis(160);
+/// Indeterminate progress only (`.titlebar-update-spinner`, 900ms linear).
+pub const TITLEBAR_UPDATE_TURN: Duration = Duration::from_millis(900);
+pub const TITLEBAR_UPDATE_FRAME: Duration = Duration::from_millis(33);
 /// Small popups and menu columns entering (`120ms ease-out`).
 pub const POPUP_ENTER: Duration = Duration::from_millis(120);
 /// Footer list-settings proposal `.list-settings-popover` (`140ms ease-out`).

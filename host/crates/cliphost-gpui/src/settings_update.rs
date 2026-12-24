@@ -16,8 +16,67 @@ static UPDATE_RUNTIME: OnceLock<Arc<UpdateRuntime>> = OnceLock::new();
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TitlebarUpdate {
     pub version: String,
-    pub busy: bool,
-    pub retry: bool,
+    pub phase: UpdatePhase,
+    pub percent: Option<u8>,
+}
+
+impl TitlebarUpdate {
+    pub fn busy(&self) -> bool {
+        !matches!(self.phase, UpdatePhase::Available | UpdatePhase::Error)
+    }
+
+    pub fn tooltip(&self) -> String {
+        let hint = match (self.phase, self.percent) {
+            (UpdatePhase::Available, _) => tr("点击更新并重启", "Update and restart"),
+            (UpdatePhase::Error, _) => tr("更新未完成，点击重试并重启", "Update failed. Retry and restart"),
+            (UpdatePhase::Ready, _) => tr("正在准备重启…", "Preparing to restart…"),
+            (UpdatePhase::Downloading, Some(percent)) => {
+                return format!("{} · {} · {percent}%", self.version, tr("正在下载更新", "Downloading"));
+            }
+            (phase, _) => phase_label(phase),
+        };
+        format!("{} · {hint}", self.version)
+    }
+
+    fn set_progress(&mut self, phase: UpdatePhase, percent: Option<u8>) -> bool {
+        if self.phase == phase && self.percent == percent {
+            return false;
+        }
+        self.phase = phase;
+        self.percent = percent;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titlebar_only_notifies_for_visible_changes_and_clears_stale_percentages() {
+        let mut notice = TitlebarUpdate {
+            version: "1.2.3".into(),
+            phase: UpdatePhase::Available,
+            percent: None,
+        };
+        assert!(!notice.busy());
+        assert!(notice.set_progress(UpdatePhase::Downloading, None));
+        assert!(notice.busy());
+        assert!(!notice.tooltip().contains('%'));
+        assert!(notice.set_progress(UpdatePhase::Downloading, Some(42)));
+        assert!(notice.tooltip().contains("42%"));
+        assert!(!notice.set_progress(UpdatePhase::Downloading, Some(42)));
+        assert!(notice.set_progress(UpdatePhase::Downloading, None)); // mirror retry
+        assert!(!notice.tooltip().contains('%'));
+        assert!(notice.set_progress(UpdatePhase::Downloading, Some(100)));
+        for phase in [UpdatePhase::Verifying, UpdatePhase::Ready, UpdatePhase::Installing] {
+            assert!(notice.set_progress(phase, None));
+            assert!(notice.busy());
+            assert!(!notice.tooltip().contains('%'));
+        }
+        assert!(notice.set_progress(UpdatePhase::Error, None));
+        assert!(!notice.busy());
+    }
 }
 
 // The titlebar can be created before the service, or reopened long after a
@@ -84,11 +143,11 @@ impl UpdateRuntimeState {
         self.service.as_ref()?.installable_version()
     }
 
-    fn publish_titlebar(&self) {
+    fn publish_titlebar(&self, phase: UpdatePhase) {
         let notice = self.installable_version().map(|version| TitlebarUpdate {
             version,
-            busy: self.busy || self.awaiting_exit,
-            retry: self.error.is_some() && !self.busy,
+            phase,
+            percent: None,
         });
         TITLEBAR_UPDATE.send_replace(notice);
     }
@@ -174,7 +233,7 @@ impl UpdateRuntime {
             self.start_initialization();
             return;
         };
-        let prepared = state.prepared.clone();
+        let mut prepared = None;
         if matches!(action, UpdateAction::Apply) {
             let Some(version) = service.installable_version() else {
                 return;
@@ -182,13 +241,18 @@ impl UpdateRuntime {
             if expected_version.is_some_and(|expected| expected != version) {
                 return;
             }
-        }
-        if matches!(action, UpdateAction::Check) {
+            prepared = state.prepared.clone();
+        } else {
+            // Release the old stage lock before checking and pruning the cache.
             state.prepared = None;
         }
         state.busy = true;
         state.error = None;
-        state.publish_titlebar();
+        state.publish_titlebar(match action {
+            UpdateAction::Check => UpdatePhase::Checking,
+            UpdateAction::Apply if prepared.is_some() => UpdatePhase::Ready,
+            UpdateAction::Apply => UpdatePhase::Downloading,
+        });
         drop(state);
         if automatic {
             tracing::info!(target: "cliphost_gpui::updates", "Starting automatic update check");
@@ -199,7 +263,15 @@ impl UpdateRuntime {
                 UpdateAction::Check => service.check().map(|_| ()),
                 UpdateAction::Apply => prepared
                     .map(Ok)
-                    .unwrap_or_else(|| service.download_and_prepare().map(Arc::new))
+                    .unwrap_or_else(|| {
+                        service.download_and_prepare_with_progress(|phase, percent| {
+                            // The operation is serialized. Notify the view only when the
+                            // visible percentage or phase changes, not for every chunk.
+                            TITLEBAR_UPDATE.send_if_modified(|notice| {
+                                notice.as_mut().is_some_and(|n| n.set_progress(phase, percent))
+                            });
+                        }).map(Arc::new)
+                    })
                     .and_then(|prepared| {
                         // Keep the verified package for a retry after a failed
                         // helper handshake or a blocked exit.
@@ -218,7 +290,13 @@ impl UpdateRuntime {
             let restart = result.is_ok() && matches!(action, UpdateAction::Apply);
             state.awaiting_exit = restart;
             state.error = result.err().map(|error| error.to_string());
-            state.publish_titlebar();
+            state.publish_titlebar(if restart {
+                UpdatePhase::Installing
+            } else if state.error.is_some() {
+                UpdatePhase::Error
+            } else {
+                UpdatePhase::Available
+            });
             drop(state);
             if restart {
                 // Only the root may authorize the helper, after all editors
@@ -286,18 +364,18 @@ pub(crate) fn update_exit_cancelled(error: &str) {
                     state.error.as_deref().unwrap_or_default()
                 ));
             }
-            state.publish_titlebar();
+            state.publish_titlebar(UpdatePhase::Error);
         });
     } else {
         let mut state = runtime.state.lock().unwrap();
         state.busy = false;
-        state.publish_titlebar();
+        state.publish_titlebar(UpdatePhase::Error);
     }
 }
 
 pub(super) fn search_schema() -> Value {
     json!({"configLabel":tr("关于与更新", "Updates"),"fields":[
-        {"key":"version","label":tr("版本与检查更新", "Version & updates"),"description":"EaClip update 更新 升级 新版本 发行说明 release notes download 下载 重启 restart"},
+        {"key":"version","label":tr("版本与检查更新", "Version & updates"),"description":"EaClip update 更新 升级 新版本 发行说明 更新记录 更新历史 changelog release notes download 下载 重启 restart"},
         {"key":"installPath","label":tr("程序安装位置", "App folder"),"description":"安装目录 路径 exe installation path Program Files"},
         {"key":"dataRoot","label":tr("数据位置", "Data folder"),"description":"历史 收藏 数据目录 data directory history favorites"}
     ]})
@@ -313,6 +391,7 @@ pub(super) struct UpdateSettingsPage {
     release_notes: MarkdownView,
     check_focus: FocusHandle,
     action_focus: FocusHandle,
+    history_focus: FocusHandle,
     release_focus: FocusHandle,
     install_focus: FocusHandle,
     data_focus: FocusHandle,
@@ -365,6 +444,7 @@ impl UpdateSettingsPage {
             release_notes: MarkdownView::default(),
             check_focus: cx.focus_handle(),
             action_focus: cx.focus_handle(),
+            history_focus: cx.focus_handle(),
             release_focus: cx.focus_handle(),
             install_focus: cx.focus_handle(),
             data_focus: cx.focus_handle(),
@@ -396,6 +476,7 @@ impl UpdateSettingsPage {
             handles.push(self.action_focus.clone());
         }
         if !self.leave_locked {
+            handles.push(self.history_focus.clone());
             handles.extend_from_slice(self.release_notes.focus_handles());
         }
         if snapshot.as_ref().is_some_and(|s| s.release_url.is_some()) {
@@ -456,6 +537,21 @@ impl UpdateSettingsPage {
             .track_focus(focus).focus(|style| style.border_color(p.focus_border))
             .when(!enabled, |button| button.opacity(0.5))
             .when(enabled, |button| button.cursor_pointer().hover(|style| style.bg(if primary {color(&t.accent)} else {p.control_hover})))
+    }
+    fn release_link(
+        &self, id: &'static str, label: &'static str, focus: &FocusHandle, uri: String,
+        t: &ThemeTokens, p: SettingsPalette, cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let keyboard_uri = uri.clone();
+        self.button(id, label, focus, !self.leave_locked, false, t, p)
+            .on_click(cx.listener(move |this, _, _, _| this.open_release(&uri)))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.open_release(&keyboard_uri);
+                }
+            }))
     }
     fn path_row(
         &self,
@@ -632,6 +728,10 @@ impl Render for UpdateSettingsPage {
                 }),
             );
         }
+        buttons = buttons.child(self.release_link(
+            "settings-update-history", tr("更新记录 ↗", "Update history ↗"),
+            &self.history_focus, crate::management::CHANGELOG_URL.to_string(), t, p, cx,
+        ));
         card = card.child(buttons);
         if let Some(error) = error {
             card = card.child(rsx! { <div min_w_0 text_size={px(12.0)} line_height={relative(1.45)} text_color={color(&t.error)}>{error}</div> });
@@ -673,34 +773,19 @@ impl Render for UpdateSettingsPage {
                     let _ = page.update(cx, |this, _| this.open_release(url));
                 }),
             );
-            card = card.child(rsx! { <div min_w_0 flex flex_col gap={px(6.0)} border_t_1 border_color={p.row_border} pt={px(12.0)}>
+            // Measure Markdown against the card interior even while the parent
+            // column is resolving its percentage width and maximum width.
+            let notes_width = widgets::row_width(f32::from(window.viewport_size().width), s);
+            card = card.child(rsx! { <div w={px(notes_width)} min_w_0 flex flex_col gap={px(6.0)} border_t_1 border_color={p.row_border} pt={px(12.0)}>
                 <div text_size={px(12.0)} font_weight={FontWeight::MEDIUM}>{tr("更新说明", "Release notes")}</div>
                 {notes}
             </div> });
         }
         if let Some(uri) = snapshot.as_ref().and_then(|s| s.release_url.clone()) {
-            let keyboard_uri = uri.clone();
-            card = card.child(
-                self.button(
-                    "settings-update-release-notes",
-                    tr("查看更新说明", "Release notes"),
-                    &self.release_focus,
-                    !self.leave_locked,
-                    false,
-                    t,
-                    p,
-                )
-                .on_click(cx.listener(move |this, _, _, _| this.open_release(&uri)))
-                .on_key_down(cx.listener(
-                    move |this, event: &KeyDownEvent, window, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                            this.open_release(&keyboard_uri);
-                        }
-                    },
-                )),
-            );
+            card = card.child(self.release_link(
+                "settings-update-release-notes", tr("原始发布说明 ↗", "Original release notes ↗"),
+                &self.release_focus, uri, t, p, cx,
+            ));
         }
         let install_path = snapshot
             .as_ref()

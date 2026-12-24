@@ -529,10 +529,96 @@ impl Engine {
         if pending.token != token {
             return Err(SyncError::InvalidAcknowledgement);
         }
+        let changed = self.state.base_commit.as_ref() != Some(&pending.commit_id);
         self.state.base_commit = Some(pending.commit_id.clone());
         self.state.pending = None;
         self.state.outbox = None;
-        self.persist()
+        self.persist()?;
+        if changed {
+            // Housekeeping must never turn a durable acknowledgement into an error.
+            let _ = self.prune_object_cache();
+        }
+        Ok(())
+    }
+
+    // Only the current snapshot needs to be recoverable offline. Historical
+    // revisions and commits can be fetched by id if a later merge needs them.
+    fn prune_object_cache(&mut self) -> Result<(), SyncError> {
+        if self.state.pending.is_some() || self.state.outbox.is_some() {
+            return Ok(());
+        }
+        let Some(id) = self.state.base_commit.clone() else {
+            return Ok(());
+        };
+        let objects = self.root.join("objects");
+        for dir in objects
+            .ancestors()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            let name = dir
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            if name.starts_with("onedrive")
+                || name.starts_with("icloud")
+                || name == "dropbox"
+                || !plain_cache_entry(&fs::symlink_metadata(dir)?)
+            {
+                return Ok(());
+            }
+        }
+        // A failed state replacement may be the only copy of a recovery ticket.
+        for entry in fs::read_dir(&self.root)? {
+            if entry?
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".webdav-pending-")
+            {
+                return Ok(());
+            }
+        }
+        if !plain_cache_entry(&fs::symlink_metadata(self.cache_path(&id)?)?) {
+            return Ok(());
+        }
+        let commit = self.read_commit(&CacheOnly, &id)?;
+        let mut live = BTreeSet::from([&id]);
+        live.extend(commit.entries.values());
+        for manifest in commit.blobs.values() {
+            live.extend(manifest.chunks.iter().map(|c| &c.id));
+        }
+        for conflict in commit.conflicts.values() {
+            live.extend([&conflict.left, &conflict.right]);
+            live.extend(conflict.base.iter());
+        }
+        for entry in fs::read_dir(objects)?.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !valid_id(&name) || live.contains(&name) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() || !plain_cache_entry(&meta) {
+                continue;
+            }
+            let Ok(bytes) = read_bounded(&path, MAX_ENCRYPTED_OBJECT_BYTES) else {
+                continue;
+            };
+            if ["commit", "revision", "chunk"]
+                .iter()
+                .any(|kind| self.decrypt_object(kind, &name, &bytes).is_ok())
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
+        Ok(())
     }
 
     /// Leave all published and local versions intact while abandoning only an
@@ -1225,6 +1311,17 @@ fn object_path(kind: &str, id: &str) -> Result<String, SyncError> {
     Ok(format!("{directory}/{}/{}", &id[..2], id))
 }
 
+fn plain_cache_entry(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x441400 != 0 {
+            return false;
+        }
+    }
+    !meta.is_symlink()
+}
+
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, SyncError> {
     let file = fs::File::open(path)?;
     if file.metadata()?.len() > limit as u64 {
@@ -1247,7 +1344,15 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), SyncError> {
     temporary.write_all(bytes)?;
     temporary.as_file().sync_all()?;
     persist_with_retry_using(temporary, path, |file, path| file.persist(path).map(|_| ()))
-        .map_err(preserve_failed_replace)?;
+        .map_err(|error| {
+            if path.file_name().is_some_and(|n| n == "state.enc") {
+                preserve_failed_replace(error)
+            } else {
+                // A failed cache write can be retried from the source. Let
+                // NamedTempFile remove this copy, including on permanent denial.
+                SyncError::Io(error.error)
+            }
+        })?;
     Ok(())
 }
 

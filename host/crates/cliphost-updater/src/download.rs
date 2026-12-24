@@ -333,6 +333,8 @@ fn download_with_fetch(
 ) -> Result<()> {
     let mut errors = Vec::new();
     for address in &release.download_urls {
+        // A retry or mirror switch starts a fresh transfer.
+        progress(0, release.size);
         let attempt = (|| {
             let mut response = fetch(address)?;
             let length = response.content_length();

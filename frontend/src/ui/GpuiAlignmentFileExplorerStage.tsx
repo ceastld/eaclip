@@ -5,7 +5,7 @@ import { NextIcon, type NextIconName } from "./GpuiAlignmentNextStage";
 import "./GpuiAlignmentFileExplorerStage.css";
 
 type PreviewState = "ready" | "loading" | "empty" | "error";
-export type Entry = { name: string; folder?: boolean; modified: string; kind: string; size?: string; icon?: NextIconName };
+export type Entry = { name: string; folder?: boolean; bytes?: number; modified: string; kind: string; size?: string; icon?: NextIconName };
 export type Place = { name: string; path: string; icon: NextIconName; detail: string };
 export type Drive = { name: string; path: string; kind: string; free?: string; total?: string; used?: number; system?: boolean; cloud?: boolean };
 type Props = {
@@ -46,7 +46,7 @@ function projectEntry(entry: FixtureEntry): Entry {
   const extension = entry.name.split(".").pop()?.toLowerCase() ?? "";
   const labels: Record<string, string> = { txt: "文本文档", md: "Markdown 文档", docx: "Word 文档", pdf: "PDF 文档", png: "PNG 图像", jpg: "JPEG 图像", zip: "ZIP 压缩文件", url: "Internet 快捷方式" };
   const icons: Record<string, NextIconName> = { image: "image", video: "image", code: "code", pdf: "text", link: "link" };
-  return { name: entry.name, folder: entry.isDir, modified: formatFixtureDate(entry.modifiedUnixMs),
+  return { name: entry.name, folder: entry.isDir, bytes: entry.sizeBytes ?? undefined, modified: formatFixtureDate(entry.modifiedUnixMs),
     kind: entry.isDir ? "文件夹" : labels[extension] ?? "文件", size: entry.sizeBytes == null ? undefined : formatFixtureBytes(entry.sizeBytes),
     icon: entry.isDir ? "folder-closed" : icons[entry.kind] ?? (extension === "txt" || extension === "docx" ? "text" : "file") };
 }
@@ -85,10 +85,121 @@ export function DriveIcon({ system = false, cloud = false, small = false }: { sy
   </svg>;
 }
 
-/** Local, fixed-data proposal for a future GPUI file window. */
+export type BrowserOptions = {
+  view: "details" | "list" | "grid";
+  sort: "name" | "modified" | "kind" | "bytes";
+  descending: boolean;
+  info: boolean;
+  sidebar?: boolean;
+};
+export const initialBrowserOptions: BrowserOptions = { view: "details", sort: "name", descending: false, info: false };
+const fields = [["name", "名称"], ["modified", "修改日期"], ["kind", "类型"], ["bytes", "大小"]] as const;
+type DisplayProps = { options: BrowserOptions; change: (options: BrowserOptions) => void };
+
+export function browserSort(entries: Entry[], options: BrowserOptions): Entry[] {
+  const { sort, descending } = options;
+  return [...entries].sort((a, b) => {
+    if (!!a.folder !== !!b.folder) return a.folder ? -1 : 1;
+    const x = a[sort] ?? 0, y = b[sort] ?? 0;
+    const result = x < y ? -1 : x > y ? 1 : 0;
+    return (descending ? -result : result) || a.name.localeCompare(b.name, "zh-CN", { numeric: true });
+  });
+}
+
+function byField(options: BrowserOptions, sort: BrowserOptions["sort"]): BrowserOptions {
+  return { ...options, sort, descending: options.sort === sort ? !options.descending : sort === "modified" || sort === "bytes" };
+}
+
+export function BrowserTools({ options, change }: DisplayProps): JSX.Element {
+  const sortMenu = useRef<HTMLDetailsElement>(null);
+  return <div className="fe-tools">
+    <details ref={sortMenu} onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }}
+      onKeyDown={(event) => { if (event.key === "Escape" && event.currentTarget.open) { event.stopPropagation(); event.currentTarget.open = false; } }}>
+      <summary title="排序" aria-label="排序"><NextIcon name="sort" size={16} /></summary>
+      <div>{fields.map(([key, name]) => <button type="button" key={key} aria-pressed={options.sort === key}
+        onClick={() => { change(byField(options, key)); if (sortMenu.current) sortMenu.current.open = false; }}>
+        <NextIcon name={options.sort === key ? options.descending ? "arrow-down" : "arrow-up" : "sort"} size={14} />{name}
+      </button>)}</div>
+    </details>
+    {([["details", "详细信息", "list"], ["list", "紧凑列表", "list"], ["grid", "大图标", "all"]] as const).map(([view, title, icon]) =>
+      <button type="button" key={view} title={title} aria-label={title} aria-pressed={options.view === view}
+        onClick={() => change({ ...options, view })}>{view === "details" ? <span className="fe-details-icon" /> : <NextIcon name={icon} size={15} />}</button>)}
+    <button type="button" title="预览和信息（空格）" aria-label="预览和信息" aria-pressed={options.info}
+      onClick={() => change({ ...options, info: !options.info })}><NextIcon name="panel-right" size={16} /></button>
+  </div>;
+}
+
+export function BrowserColumns({ options, change, table }: DisplayProps & { table?: boolean }): JSX.Element {
+  const Cell = table ? "th" : "span";
+  return <>{fields.map(([key, name]) => <Cell key={key} aria-sort={table && options.sort === key ? options.descending ? "descending" : "ascending" : undefined}>
+    <button type="button" onClick={() => change(byField(options, key))}>{name}
+      {options.sort === key && <NextIcon name={options.descending ? "arrow-down" : "arrow-up"} size={11} />}</button>
+  </Cell>)}</>;
+}
+
+export function BrowserSidebar({ location, navigate, history, options }: {
+  location: string; navigate: (path: string) => void; history: string[]; options: BrowserOptions;
+}): JSX.Element {
+  const recent = [...new Set(history.filter(path => path !== HOME && path !== location).reverse())].slice(0, 6);
+  return <nav className="fe-rail" data-open={options.sidebar} aria-label="文件位置">
+    <button type="button" aria-current={location === HOME} onClick={() => navigate(HOME)}><NextIcon name="desktop" size={16} />主页</button>
+    <strong>常用位置</strong>
+    <div>{places.map(place => <button type="button" key={place.path} title={place.path} aria-current={location === place.path}
+      onClick={() => navigate(place.path)}><NextIcon name={place.icon} size={17} />{place.name}</button>)}</div>
+    <strong>此电脑</strong>
+    {drives.map(drive => <button type="button" key={drive.path} title={drive.name} aria-current={location.startsWith(drive.path)} onClick={() => navigate(drive.path)}>
+      <DriveIcon small cloud={drive.cloud} /><span>{drive.path.slice(0, 2)} {drive.name.replace(/ \(.+\)$/, "")}
+      {drive.used != null && <i style={{ width: `${100 * drive.used}%`, background: drive.used >= .9 ? "var(--gpui-error)" : "var(--gpui-accent)" }} />}</span>
+    </button>)}
+    {!!recent.length && <strong>最近访问</strong>}
+    {recent.map(path => <button type="button" key={path} title={path} onClick={() => navigate(path)}><NextIcon name="folder-closed" size={14} /><span>{locationName(path)}</span></button>)}
+  </nav>;
+}
+
+// Use the same embedded samples as the isolated GPUI preview. Fixture
+// filenames are never resolved against the local filesystem.
+const previewImage = new URL("../../../ui-design/assets/clip-main-thumbnail.png", import.meta.url).href;
+const previewText = "# 项目资料\n\n## 设计稿\n- 界面参考图\n- 图标与配色\n\n## 交付\n- 核对深色与浅色主题\n- 检查窄窗口布局";
+
+export function BrowserInfo({ location, entry, close }: { location: string; entry?: Entry; close: () => void }): JSX.Element {
+  const path = entry ? joinPath(location, entry.name) : location;
+  const image = !entry?.folder && entry?.icon === "image";
+  const text = !entry?.folder && !!entry?.name.match(/\.(?:txt|md|log|json|csv|rs|js|ts)$/i);
+  const viewer = useRef<HTMLDialogElement>(null);
+  return <aside className={`fe-info${image || text ? " has-preview" : ""}`}>
+    {image ? <>
+      <button type="button" className="fe-preview-image" aria-label="放大图片" onClick={() => viewer.current?.showModal()}>
+        <img src={previewImage} alt={entry.name} />
+      </button>
+      <dialog ref={viewer} className="fe-picture" aria-label={entry.name} onClick={() => viewer.current?.close()}
+        onKeyDown={event => {
+          event.stopPropagation();
+          if (event.key === " " || event.key === "Enter") { event.preventDefault(); viewer.current?.close(); }
+        }}>
+        <header>{entry.name}<button type="button" aria-label="收起图片"><NextIcon name="close" size={16} /></button></header>
+        <img src={previewImage} alt={entry.name} />
+      </dialog>
+    </> : text ? <pre className="fe-preview-text">{previewText}</pre> : <NextIcon name={entry?.icon ?? "folder-closed"} size={34} />}
+    <div><strong>{entry?.name ?? locationName(location)}</strong>
+      {image && <span>320 × 180 px</span>}
+      {text && <span>{entry?.name.endsWith(".md") ? "Markdown" : "Text"} · UTF-8</span>}
+      <span>{[entry?.kind ?? "文件夹", entry?.size].filter(Boolean).join(" · ")}</span>
+      {entry?.modified && <span>{entry.modified}</span>}<span title={path}>{path}</span>
+    </div>
+    <button type="button" className="fe-info-close" aria-label="关闭预览" onClick={close}><NextIcon name="close" size={13} /></button>
+  </aside>;
+}
+
+export function toggleSidebar(panel: HTMLElement, options: BrowserOptions): BrowserOptions {
+  return { ...options, sidebar: !panel.querySelector<HTMLElement>(".fe-rail")?.offsetWidth };
+}
+
+/** Isolated preview of the GPUI file window. */
 export function GpuiAlignmentFileExplorerStage({ initialLocation = HOME, previewState = "ready", presentation = "window", openRequest, onDismiss, onLocationChange, onOpenInNewPanel }: Props): JSX.Element {
   const [history, setHistory] = useState([normalizePath(initialLocation)]);
   const [historyIndex, setHistoryIndex] = useState(0);
+  const [options, change] = useState(initialBrowserOptions);
+  const filterRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<string>();
   const [pathEditing, setPathEditing] = useState(false);
@@ -106,8 +217,8 @@ export function GpuiAlignmentFileExplorerStage({ initialLocation = HOME, preview
   const available = isHome || knownFolderPaths.has(location);
   const isError = previewState === "error" || errorPaths.has(location) || !available;
   const allEntries = directories[location] ?? [];
-  const entries = useMemo(() => previewState === "empty" ? [] : allEntries.filter((entry) => entry.name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()))
-    .sort((left, right) => Number(!!right.folder) - Number(!!left.folder) || left.name.localeCompare(right.name, "zh-CN", { numeric: true })), [allEntries, query, previewState]);
+  const entries = useMemo(() => previewState === "empty" ? [] : browserSort(allEntries.filter((entry) => entry.name.toLowerCase().includes(query.trim().toLowerCase())), options),
+    [allEntries, query, previewState, options]);
   const visiblePlaces = places.filter((place) => `${place.name} ${place.detail}`.toLowerCase().includes(query.trim().toLowerCase()));
   const visibleDrives = drives.filter((drive) => drive.name.toLowerCase().includes(query.trim().toLowerCase()));
   const itemCount = previewState === "empty" ? 0 : isHome ? visiblePlaces.length + visibleDrives.length : entries.length;
@@ -142,6 +253,8 @@ export function GpuiAlignmentFileExplorerStage({ initialLocation = HOME, preview
     const target = event.target as HTMLElement;
     const editing = !!target.closest("input, textarea, [contenteditable=true]");
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "l") { event.preventDefault(); event.stopPropagation(); editPath(); return; }
+    if (event.ctrlKey && event.key.toLowerCase() === "f") { event.preventDefault(); filterRef.current?.focus(); return; }
+    if (!editing && !isHome && event.key === " " && !target.closest("button,summary")) { event.preventDefault(); change({ ...options, info: !options.info }); return; }
     if (event.altKey && ["ArrowLeft", "ArrowRight", "ArrowUp"].includes(event.key)) {
       event.preventDefault(); event.stopPropagation();
       if (event.key === "ArrowLeft") back(); else if (event.key === "ArrowRight") forward(); else if (!isHome) navigate(parentPath(location));
@@ -171,23 +284,31 @@ export function GpuiAlignmentFileExplorerStage({ initialLocation = HOME, preview
   return <div className={`file-explorer-preview${presentation === "menu" ? " file-explorer-preview--menu" : ""}`} data-file-browser-presentation={presentation} ref={rootRef} tabIndex={0} onKeyDown={onKeyDown}
     style={Object.fromEntries(Object.entries(tokens.fileBrowserProposal).map(([key, value]) => [`--fe-${key}`, `${value}px`])) as CSSProperties}
     onCompositionStart={() => { composingRef.current = true; }} onCompositionEnd={() => { composingRef.current = false; }}>
-    {presentation === "window" && <header className="fe-titlebar">
-      <span className="fe-app-icon"><NextIcon name="folder-open" size={17} /></span><strong>文件</strong>
-      <span className="fe-title-location">{locationName(location)}</span>
+    <header className="fe-titlebar">
+      {presentation === "window" && <span className="fe-app-icon"><NextIcon name="folder-open" size={17} /></span>}
+      <div className="fe-navigation-buttons">
+        <button type="button" className="fe-icon-button" disabled={historyIndex === 0} aria-label="后退" onClick={back}><NextIcon name="chevron-left" /></button>
+        <button type="button" className="fe-icon-button" disabled={historyIndex >= history.length - 1} aria-label="前进" onClick={forward}><NextIcon name="chevron-right" /></button>
+        <button type="button" className="fe-icon-button" aria-label="刷新" onClick={() => { setSelected(undefined); listRef.current?.scrollTo(0, 0); }}><NextIcon name="refresh" /></button>
+        <button type="button" className="fe-icon-button fe-toggle" aria-label="切换侧栏" onClick={() => change(toggleSidebar(rootRef.current!, options))}><NextIcon name="layout-sidebar" /></button>
+      </div>
       <span className="fe-title-drag" />
-      <div className="fe-window-actions">
+      <label className="fe-filter"><NextIcon name="search" size={15} /><input ref={filterRef} aria-label={isHome ? "筛选主页位置" : "筛选当前目录名称"} placeholder={isHome ? "筛选主页位置  (Ctrl+F)" : "筛选当前目录  (Ctrl+F)"} value={query} onChange={(event) => { setQuery(event.target.value); setSelected(undefined); }} />
+        {query && <button type="button" aria-label="清除筛选" onClick={() => setQuery("")}><NextIcon name="close" size={12} /></button>}
+      </label>
+      <span className="fe-title-drag" />
+      {presentation === "window" && <div className="fe-window-actions">
         <button type="button" title="最小化" aria-label="最小化" onClick={() => setNotice("演示：最小化文件窗口")}><span className="fe-minimize" /></button>
         <button type="button" title="最大化" aria-label="最大化" onClick={() => setNotice("演示：最大化文件窗口")}><span className="fe-maximize" /></button>
         <button type="button" title="关闭" aria-label="关闭文件窗口" onClick={() => setNotice("演示：关闭文件窗口，超级菜单仍可继续使用")}><NextIcon name="close" size={15} /></button>
-      </div>
-    </header>}
-    <div className="fe-navigation">
-      <div className="fe-navigation-buttons">
-        <button type="button" className="fe-icon-button" disabled={historyIndex === 0} aria-label="后退" title="后退（Alt+←）" onClick={back}><NextIcon name="chevron-left" /></button>
-        <button type="button" className="fe-icon-button" disabled={historyIndex === history.length - 1} aria-label="前进" title="前进（Alt+→）" onClick={forward}><NextIcon name="chevron-right" /></button>
+      </div>}
+    </header>
+    <div className="fe-body">
+      <BrowserSidebar options={options} navigate={navigate} history={history.slice(0, historyIndex)} location={location} />
+      <div className="fe-sheet">
+      <div className="fe-navigation">
         <button type="button" className="fe-icon-button" disabled={isHome} aria-label="上一级" title="上一级（Alt+↑）" onClick={() => navigate(parentPath(location))}><NextIcon name="arrow-up" /></button>
-      </div>
-      <div className={`fe-address${pathEditing ? " is-editing" : ""}`} onDoubleClick={editPath}>
+        <div className={`fe-address${pathEditing ? " is-editing" : ""}`} onDoubleClick={editPath}>
         {pathEditing ? <input ref={pathRef} aria-label="文件夹路径" value={pathDraft} onChange={(event) => setPathDraft(event.target.value)}
           onBlur={() => setPathEditing(false)} onKeyDown={(event) => {
             if (event.nativeEvent.isComposing || composingRef.current || event.keyCode === 229) return;
@@ -199,18 +320,9 @@ export function GpuiAlignmentFileExplorerStage({ initialLocation = HOME, preview
           <button type="button" className="fe-address-edit" aria-label="输入路径" title="输入路径（Ctrl+L）" onClick={editPath}><NextIcon name="edit" size={13} /></button>
         </>}
       </div>
-      <label className="fe-filter"><NextIcon name="search" size={15} /><input aria-label={isHome ? "筛选主页位置" : "筛选当前目录名称"} placeholder={isHome ? "筛选主页位置" : "筛选当前目录名称"} value={query} onChange={(event) => { setQuery(event.target.value); setSelected(undefined); }} />
-        {query && <button type="button" aria-label="清除筛选" onClick={() => setQuery("")}><NextIcon name="close" size={12} /></button>}
-      </label>
-    </div>
-    <div className="fe-body">
-      <nav className="fe-sidebar" aria-label="文件位置">
-        <button type="button" className={isHome ? "is-active" : ""} aria-current={isHome ? "page" : undefined} onClick={() => navigate(HOME)}><NextIcon name="all" size={17} /><span>主页</span></button>
-        <div className="fe-sidebar-label">常用位置</div>
-        {places.map((place) => <button type="button" key={place.path} className={location === place.path ? "is-active" : ""} aria-current={location === place.path ? "page" : undefined} onClick={() => navigate(place.path)}><span className={place.name === "下载" ? "fe-download-icon" : ""}><NextIcon name={place.icon} size={17} /></span><span>{place.name}</span></button>)}
-        <div className="fe-sidebar-label">磁盘</div>
-        {drives.map((drive) => <button type="button" key={drive.path} className={location.startsWith(drive.path) ? "is-active" : ""} onClick={() => navigate(drive.path)} title={drive.name}><DriveIcon small cloud={drive.cloud} /><span>{drive.name}</span></button>)}
-      </nav>
+      {!isHome && <BrowserTools options={options} change={change} />}
+      </div>
+      <div className="fe-content">
       <main className={`fe-main${isHome ? " is-home" : ""}`} ref={listRef} aria-label={isHome ? "文件主页" : `${locationName(location)}中的文件`}>
         {previewState === "loading" ? <div className="fe-empty" role="status"><span className="fe-loading-ring" /><strong>正在读取{isHome ? "位置" : "目录"}…</strong><p>文件列表会在读取完成后显示</p></div>
           : isError ? <div className="fe-empty"><NextIcon name="folder-closed" size={34} /><strong>{location === "G:\\" ? "云端磁盘暂不可用" : "无法访问此位置"}</strong><p>{errorMessages[location] ?? "这个路径不在演示目录中，或当前不可访问。"}</p><code>{isHome ? "主页" : location}</code><div><button type="button" onClick={() => navigate(parentPath(location))}>返回上一级</button><button type="button" onClick={() => setNotice("演示：已重新尝试，此位置仍暂不可用")}><NextIcon name="refresh" size={14} />重试</button></div></div>
@@ -220,13 +332,15 @@ export function GpuiAlignmentFileExplorerStage({ initialLocation = HOME, preview
             {itemCount === 0 && <div className="fe-home-no-match">没有匹配的位置 <button type="button" onClick={() => setQuery("")}>清除筛选</button></div>}
             <div className="fe-home-hint"><NextIcon name="keyboard" size={15} /><span>Ctrl+L 输入路径<span className="fe-hint-separator">·</span>Alt+← 返回</span></div>
           </> : <div className="fe-directory">
-            <div className="fe-directory-title"><h1>{locationName(location)}</h1><span>{isHome ? "主页" : location}</span></div>
-            <table className="fe-files"><thead><tr><th scope="col">名称<NextIcon name="arrow-up" size={12} /></th><th scope="col">修改日期</th><th scope="col">类型</th><th scope="col">大小</th></tr></thead><tbody>{entries.map((entry) => <tr key={entry.name} className={selected === entry.name ? "is-selected" : ""} aria-selected={selected === entry.name} tabIndex={0} onClick={() => setSelected(entry.name)} onFocus={() => setSelected(entry.name)} onDoubleClick={() => openEntry(entry)}><td><div className="fe-entry-name"><NextIcon name={entry.folder ? "folder-closed" : entry.icon ?? "file"} size={19} /><span title={entry.name}>{entry.name}</span>{entry.folder && onOpenInNewPanel && <button type="button" className="fe-open-panel" aria-label={`在新面板中打开 ${entry.name}`} title="在新面板中打开" onMouseDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); if (event.detail <= 1) onOpenInNewPanel(joinPath(location, entry.name)); }} onDoubleClick={(event) => { event.preventDefault(); event.stopPropagation(); }}><NextIcon name="open-panel" size={14} /></button>}</div></td><td>{entry.modified}</td><td>{entry.kind}</td><td>{entry.size ?? "—"}</td></tr>)}</tbody></table>
+            <table className={`fe-files fe-${options.view}`}><thead><tr><BrowserColumns table options={options} change={change} /></tr></thead><tbody>{entries.map((entry) => <tr key={entry.name} className={selected === entry.name ? "is-selected" : ""} aria-selected={selected === entry.name} tabIndex={0} onClick={() => setSelected(entry.name)} onFocus={() => setSelected(entry.name)} onDoubleClick={() => openEntry(entry)}><td><div className={`fe-entry-name${entry.folder ? " is-folder" : ""}`}><NextIcon name={entry.folder ? "folder-closed" : entry.icon ?? "file"} size={19} /><span title={entry.name}>{entry.name}</span>{entry.folder && onOpenInNewPanel && <button type="button" className="fe-open-panel" aria-label={`在新面板中打开 ${entry.name}`} title="在新面板中打开" onMouseDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); if (event.detail <= 1) onOpenInNewPanel(joinPath(location, entry.name)); }} onDoubleClick={(event) => { event.preventDefault(); event.stopPropagation(); }}><NextIcon name="open-panel" size={14} /></button>}</div></td><td>{entry.modified}</td><td>{entry.kind}</td><td>{entry.size ?? "—"}</td></tr>)}</tbody></table>
             {entries.length === 0 && <div className="fe-empty fe-directory-empty"><NextIcon name={query ? "search" : "folder-open"} size={33} /><strong>{query ? "没有匹配的文件" : "此文件夹为空"}</strong><p>{query ? "只筛选当前目录中的名称，不搜索子文件夹。" : "可以继续浏览左侧的其他位置。"}</p>{query && <button type="button" onClick={() => setQuery("")}>清除筛选</button>}</div>}
           </div>}
       </main>
-    </div>
+      {!isHome && options.info && <BrowserInfo location={location} entry={entries.find(item => item.name === selected)} close={() => change({ ...options, info: false })} />}
+      </div>
     {notice && <div className="fe-notice" role="status"><span>{notice}</span><button type="button" aria-label="关闭提示" onClick={() => setNotice("")}><NextIcon name="close" size={13} /></button></div>}
-    <footer className="fe-status"><span>{previewState === "loading" ? "正在读取…" : isError ? "位置不可用" : `${itemCount} 个项目`}{selected && !isError ? <span className="fe-status-selected">已选中 1 项</span> : null}</span><span>{isHome ? "单击位置进入" : "双击打开 · Backspace 上一级"}</span></footer>
+    <footer className="fe-status"><span>{previewState === "loading" ? "正在读取…" : isError ? "位置不可用" : `${itemCount} 个项目`}{selected && !isError ? <span className="fe-status-selected">已选中 1 项</span> : null}</span><span>{isHome ? "单击位置进入" : "空格 预览 · 双击打开"}</span></footer>
+      </div>
+    </div>
   </div>;
 }

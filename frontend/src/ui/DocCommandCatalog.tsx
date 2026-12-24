@@ -38,7 +38,7 @@ function matchesFilter(item: DocCommandItem, query: string): boolean {
   return false;
 }
 
-function DocCommandExampleTables({ sections }: { sections: DocCommandExampleSection[] }): JSX.Element {
+function DocCommandExampleTables({ sections, copy }: { sections: DocCommandExampleSection[]; copy: typeof copyTextToClipboard }): JSX.Element {
   const [copiedRowId, setCopiedRowId] = useState<string | null>(null);
   const clearCopiedTimerRef = useRef<number | null>(null);
 
@@ -52,7 +52,7 @@ function DocCommandExampleTables({ sections }: { sections: DocCommandExampleSect
   );
 
   const onCopyLine = useCallback(async (rowId: string, line: string) => {
-    const ok = await copyTextToClipboard(line);
+    const ok = await copy(line);
     if (!ok) {
       return;
     }
@@ -64,7 +64,7 @@ function DocCommandExampleTables({ sections }: { sections: DocCommandExampleSect
       setCopiedRowId(null);
       clearCopiedTimerRef.current = null;
     }, 2000);
-  }, []);
+  }, [copy]);
 
   return (
     <div className="doc-command-example-tables">
@@ -102,7 +102,7 @@ function DocCommandExampleTables({ sections }: { sections: DocCommandExampleSect
   );
 }
 
-export function DocCommandCatalog(): JSX.Element {
+export function DocCommandCatalog({ copy = copyTextToClipboard }: { copy?: typeof copyTextToClipboard } = {}): JSX.Element {
   const [filter, setFilter] = useState("");
   const [selectedCommand, setSelectedCommand] = useState<string | null>(
     () => commandDocCatalogItems[0]?.command ?? null
@@ -200,7 +200,7 @@ export function DocCommandCatalog(): JSX.Element {
               </div>
               {effectiveSelected.description ? <p>{effectiveSelected.description}</p> : null}
               {effectiveSelected.exampleSections && effectiveSelected.exampleSections.length > 0 ? (
-                <DocCommandExampleTables sections={effectiveSelected.exampleSections} />
+                <DocCommandExampleTables copy={copy} sections={effectiveSelected.exampleSections} />
               ) : null}
             </div>
           )}

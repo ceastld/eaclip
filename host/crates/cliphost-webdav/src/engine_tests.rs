@@ -125,6 +125,30 @@ fn encrypted_collection_preserves_unknown_fields_and_original_bytes() {
 }
 
 #[test]
+fn cache_reclaims_only_authenticated_obsolete_objects_after_acknowledgement() {
+    let temp = tempfile::tempdir().unwrap();
+    let remote = Memory::default();
+    let key = RecoveryKey::generate().unwrap();
+    let mut a = engine(temp.path(), &key);
+    a.create(&remote).unwrap();
+    let mut source = applied(&mut a, &remote, &initial()).snapshot;
+    let old = a.cache_path(a.state.base_commit.as_ref().unwrap()).unwrap();
+    let foreign = a.cache_path(&"a".repeat(64)).unwrap();
+    fs::write(&foreign, b"unrelated").unwrap();
+    source.entries.get_mut("favor/first").unwrap()["name"] = json!("updated");
+    let prepared = a.prepare(&remote, &source).unwrap();
+    a.prune_object_cache().unwrap();
+    assert!(old.exists());
+    assert_eq!(a.pending().unwrap().unwrap().snapshot, source);
+    a.acknowledge(&prepared.token).unwrap();
+    assert!(!old.exists());
+    assert_eq!(fs::read(foreign).unwrap(), b"unrelated");
+    let base = a.state.base_commit.clone().unwrap();
+    let current = a.read_commit(&CacheOnly, &base).unwrap();
+    assert_eq!(a.materialize(&CacheOnly, &current).unwrap().0, source);
+}
+
+#[test]
 fn three_offline_devices_merge_disjoint_edits_without_reuploading_blobs() {
     let temp = tempfile::tempdir().unwrap();
     let remote = Memory::default();

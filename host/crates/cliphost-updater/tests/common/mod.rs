@@ -62,7 +62,13 @@ pub fn serve_once(
             .set_write_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let mut request = [0_u8; 8192];
-        stream.read(&mut request).unwrap();
+        let mut used = 0;
+        while !request[..used].windows(4).any(|end| end == b"\r\n\r\n") {
+            assert!(used < request.len(), "oversized fixture request");
+            let count = stream.read(&mut request[used..]).unwrap();
+            assert!(count > 0, "incomplete fixture request");
+            used += count;
+        }
         if redirect {
             let _ = write!(stream, "HTTP/1.1 302 Found\r\nLocation: http://192.0.2.1:9/never-contact\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;

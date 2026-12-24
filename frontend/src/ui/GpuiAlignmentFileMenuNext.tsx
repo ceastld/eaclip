@@ -1,13 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type MutableRefObject } from "react";
 import { NextIcon, type NextIconName } from "./GpuiAlignmentNextStage";
-import { DriveIcon, HOME, directories, drives, errorMessages, joinPath, locationName, normalizePath, parentPath, places, type Drive, type Entry } from "./GpuiAlignmentFileExplorerStage";
+import { BrowserColumns, BrowserInfo, BrowserSidebar, BrowserTools, browserSort, initialBrowserOptions, toggleSidebar, type BrowserOptions,
+  DriveIcon, HOME, directories, drives, errorMessages, joinPath, locationName, normalizePath, parentPath, places, type Drive, type Entry } from "./GpuiAlignmentFileExplorerStage";
 import type { SuperMenuSettings } from "./GpuiAlignmentSuperMenuSettings";
 import "./GpuiAlignmentFileMenuNext.css";
 
-// 2026-10-26 proposal: the file menu's root column is the only navigator and
-// the browser docks to its right, so the menu and the file window are never
-// shown one-instead-of-the-other. Fixed samples only; nothing touches the disk.
-
+// Uses the same fixed samples and view controls as the standalone preview.
 export type FileMenuTarget = "dialog" | "explorer" | "other";
 export const FILE_MENU_TARGETS: readonly { id: FileMenuTarget; label: string }[] = [
   { id: "dialog", label: "另存为" }, { id: "explorer", label: "资源管理器" }, { id: "other", label: "其它应用" }
@@ -39,7 +37,7 @@ export type MenuItem = {
   source?: "custom" | "opened" | "drive"; drive?: Drive; meta?: string; disabled?: boolean;
 };
 type Cascade = { owner: string; source: { group?: "opened" | "recent"; path?: string }; top: number };
-type Pane = { id: string; history: string[]; index: number; query: string; filtering: boolean; selected?: string; detail: boolean; editing: boolean; draft: string };
+type Pane = { id: string; history: string[]; index: number; query: string; filtering: boolean; selected?: string; options: BrowserOptions; editing: boolean; draft: string };
 type ListItem = { key: string; label: string; path: string; folder: boolean; entry?: Entry; place?: (typeof places)[number]; drive?: Drive };
 
 export function leaf(path: string): string { return path.slice(path.lastIndexOf("\\") + 1); }
@@ -66,7 +64,7 @@ export function cascadeItems(source: Cascade["source"]): MenuItem[] {
     : { key: joinPath(path, entry.name), icon: entry.icon ?? "file", label: entry.name, path: joinPath(path, entry.name), file: true, meta: entry.size });
 }
 function newPane(id: string, path: string): Pane {
-  return { id, history: [normalizePath(path)], index: 0, query: "", filtering: false, detail: false, editing: false, draft: "" };
+  return { id, history: [normalizePath(path)], index: 0, query: "", filtering: false, options: initialBrowserOptions, editing: false, draft: "" };
 }
 function paneLocation(pane: Pane): string { return pane.history[pane.index] ?? HOME; }
 export function itemMeta(item: MenuItem): JSX.Element | null {
@@ -133,8 +131,12 @@ export function GpuiAlignmentFileMenuNext({ visible, settings, target, stageSize
   const rootWidth = Math.min(settings.menuMaxWidth, Math.max(200, Math.round(stageSize.width * 0.3)));
   const rootLeft = 12;
   const paneLeft = rootLeft + rootWidth + GAP;
-  const paneArea = stageSize.width - paneLeft - 12;
-  const canSplit = paneArea >= PANE_MIN_WIDTH * 2 + 8;
+  const returnRow = useRef<string>();
+  const workspace = !toggle && browsing;
+  const availableWidth = stageSize.width - 48;
+  const stacked = availableWidth < 2 * (360 + 6 + 2) + 6;
+  const canSplit = toggle ? stageSize.width - paneLeft - 12 >= PANE_MIN_WIDTH * 2 + 8
+    : availableWidth >= 374 && stageSize.height - 48 >= 50 + (stacked ? 566 : 280);
   const rowHeight = Math.max(28, Math.round(settings.menuFontSize * 1.25 + 10));
 
   const rootItems = fileMenuRootItems(customDirs, settings.expandOpenedFolder);
@@ -166,12 +168,12 @@ export function GpuiAlignmentFileMenuNext({ visible, settings, target, stageSize
     return () => window.removeEventListener("pointerdown", fold, true);
   }, [toggle, browsing, visible]);
   useEffect(() => {
-    // Hidden content keeps its panes, but must not keep a transient menu or
-    // the keyboard focus that belongs to the visible stage.
     if (visible) return;
+    cancelTimers();
     setCascades([]); setMoreMenu(undefined);
+    if (!toggle) { setPanes([]); setActivePane(undefined); }
     if (rootRef.current?.contains(document.activeElement)) (document.activeElement as HTMLElement).blur();
-  }, [visible]);
+  }, [visible, toggle]);
   useEffect(() => {
     if (!cascades.length) return;
     const close = (event: PointerEvent) => { if (!(event.target instanceof Element && event.target.closest(".fm-root"))) setCascades([]); };
@@ -211,10 +213,17 @@ export function GpuiAlignmentFileMenuNext({ visible, settings, target, stageSize
     if (delay <= 0) apply(); else openTimer.current = setTimeout(apply, delay);
   }
 
-  function addPane(path: string, split: boolean): void {
+  function addPane(path: string, split: boolean, source = active?.id): void {
+    cancelTimers();
     const location = normalizePath(path);
-    if (panes.length && !(split && panes.length < 2 && canSplit)) {
-      navigatePane((active ?? panes[0]).id, location);
+    if (!browsing) {
+      returnRow.current = cascades[0]?.owner ?? focusableRoot.find(item => item.path && folderMatch(location, item.path))?.key;
+    } else if (!toggle && split && !canSplit && panes.length === 1) {
+      onNotice("当前屏幕空间不足，无法并排浏览");
+      return;
+    } else if (!(split && panes.length < 2 && canSplit)) {
+      const other = !toggle && split ? panes.find(pane => pane.id !== source) : undefined;
+      navigatePane(other?.id ?? active!.id, location);
       return;
     }
     const id = `pane-${nextPane.current++}`;
@@ -237,7 +246,7 @@ export function GpuiAlignmentFileMenuNext({ visible, settings, target, stageSize
     setPanes(remaining);
     setMoreMenu(undefined);
     if (activePane === id) setActivePane(remaining[0]?.id);
-    const current = remaining.length ? undefined : focusKey ?? focusableRoot.find((item) => item.folder)?.key;
+    const current = remaining.length ? undefined : focusKey ?? returnRow.current ?? focusableRoot.find((item) => item.folder)?.key;
     requestAnimationFrame(() => { if (remaining[0]) paneBodies.current.get(remaining[0].id)?.focus({ preventScroll: true }); else if (current) rootRows.current.get(current)?.focus({ preventScroll: true }); });
   }
   function closeAllPanes(focusKey?: string): void {
@@ -374,11 +383,11 @@ export function GpuiAlignmentFileMenuNext({ visible, settings, target, stageSize
         ...drives.map((drive): ListItem => ({ key: drive.path, label: drive.name, path: drive.path, folder: true, drive }))]
         .filter((item) => item.label.toLocaleLowerCase().includes(query));
     }
-    return sortEntries(directories[location] ?? []).filter((entry) => entry.name.toLocaleLowerCase().includes(query))
+    return browserSort(directories[location] ?? [], pane.options).filter((entry) => entry.name.toLocaleLowerCase().includes(query))
       .map((entry) => ({ key: entry.name, label: entry.name, path: joinPath(location, entry.name), folder: !!entry.folder, entry }));
   }
   function openListItem(pane: Pane, item: ListItem, split = false): void {
-    if (item.folder) { if (split) addPane(item.path, true); else navigatePane(pane.id, item.path); }
+    if (item.folder) { if (split) addPane(item.path, true, pane.id); else navigatePane(pane.id, item.path); }
     else onNotice(`预览：用默认应用打开「${item.label}」`);
   }
   function editPath(pane: Pane): void {
@@ -403,6 +412,10 @@ export function GpuiAlignmentFileMenuNext({ visible, settings, target, stageSize
     }
     if (event.ctrlKey || event.metaKey || event.altKey) return false;
     if (event.target !== body) return false;
+    if (location !== HOME && event.key === " ") {
+      updatePane(pane.id, old => ({ ...old, options: { ...old.options, info: !old.options.info } }));
+      return true;
+    }
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       if (!items.length) return true;
       const index = items.findIndex((item) => item.key === pane.selected);
@@ -413,12 +426,12 @@ export function GpuiAlignmentFileMenuNext({ visible, settings, target, stageSize
     }
     if (event.key === "Enter") { const item = items.find((candidate) => candidate.key === pane.selected); if (item) openListItem(pane, item); return true; }
     if (event.key === "Backspace") { if (location !== HOME) navigatePane(pane.id, parentPath(location)); return true; }
-    if (event.key === "ArrowLeft") {
-      const current = (toggle ? owner : focusableRoot.find((item) => isCurrent(item))) ?? focusableRoot.find((item) => item.folder);
+    if (toggle && event.key === "ArrowLeft") {
+      const current = owner ?? focusableRoot.find((item) => item.folder);
       if (current) rootRows.current.get(current.key)?.focus();
       return true;
     }
-    if (event.key === "Escape" && pane.query) { updatePane(pane.id, (old) => ({ ...old, query: "", filtering: false })); return true; }
+    if (toggle && event.key === "Escape" && pane.query) { updatePane(pane.id, (old) => ({ ...old, query: "", filtering: false })); return true; }
     if (event.key.length === 1 && event.key !== " " && !event.nativeEvent.isComposing) { startFilter(pane, event.key); return true; }
     return false;
   }
@@ -428,12 +441,15 @@ export function GpuiAlignmentFileMenuNext({ visible, settings, target, stageSize
     const target = event.target as HTMLElement;
     const paneElement = target.closest<HTMLElement>("[data-fm-pane]");
     const pane = paneElement ? panes.find((candidate) => candidate.id === paneElement.dataset.fmPane) : undefined;
+    if (workspace && active && event.ctrlKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "w") {
+      event.preventDefault(); event.stopPropagation();
+      closePane((pane ?? active).id);
+      return;
+    }
     const row = target.closest<HTMLElement>("[data-fm-level]");
     const handled = pane ? paneKeys(event, pane) : row ? rowKeys(event, row) : false;
     if (handled) { event.preventDefault(); event.stopPropagation(); return; }
     if (event.key === "Escape" && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
-      // Local states close first; the last Escape hides the whole super menu
-      // and keeps the docked browser for the next time it opens.
       event.preventDefault(); event.stopPropagation();
       if (moreMenu) setMoreMenu(undefined);
       else if (cascades.length) setCascades([]);
@@ -451,7 +467,7 @@ export function GpuiAlignmentFileMenuNext({ visible, settings, target, stageSize
     return <nav className="fm-crumbs" aria-label="当前位置" onDoubleClick={(event) => { if (event.target === event.currentTarget) editPath(pane); }}>
       <button type="button" className="fm-crumb fm-crumb-home" title="此电脑" aria-label="此电脑" onClick={() => navigatePane(pane.id, HOME)}><NextIcon name="desktop" size={14} />{location === HOME && <span>此电脑</span>}</button>
       {shown.map((crumb, index) => <span className="fm-crumb-pair" key={crumb?.path ?? `gap-${index}`}><NextIcon name="chevron-right" size={10} />
-        {crumb ? <button type="button" className="fm-crumb" title={crumb.path} onClick={() => navigatePane(pane.id, crumb.path)}>{crumb.label}</button>
+        {crumb ? <button type="button" className="fm-crumb" title={crumb.path} onClick={() => crumb.path === location ? editPath(pane) : navigatePane(pane.id, crumb.path)}>{crumb.label}</button>
           : <button type="button" className="fm-crumb" title="输入路径（Ctrl+L）" onClick={() => editPath(pane)}>…</button>}
       </span>)}
     </nav>;
@@ -464,6 +480,9 @@ export function GpuiAlignmentFileMenuNext({ visible, settings, target, stageSize
     const selected = items.find((item) => item.key === pane.selected);
     const actionTarget = selected?.folder ? selected : isHome ? undefined : { label: locationName(location), path: location };
     const inMenu = customDirs.some((path) => path.toLowerCase() === location.toLowerCase());
+    const options = pane.options;
+    const change = (next: BrowserOptions) => updatePane(pane.id, old => ({ ...old, options: next }));
+    const detail = !isHome && options.view === "details";
     const isActive = panes.length > 1 && pane.id === active?.id;
     return <section key={pane.id} className={`fm-pane${isActive ? " is-active" : ""}`} data-fm-pane={pane.id} aria-label={`浏览栏：${locationName(location)}`}
       onPointerDownCapture={() => setActivePane(pane.id)} onFocusCapture={() => setActivePane(pane.id)}>
@@ -471,18 +490,11 @@ export function GpuiAlignmentFileMenuNext({ visible, settings, target, stageSize
         <div className="fm-nav">
           <button type="button" disabled={pane.index === 0} title="后退（Alt+←）" aria-label="后退" onClick={() => updatePane(pane.id, (old) => ({ ...old, index: old.index - 1, query: "", filtering: false, selected: undefined }))}><NextIcon name="chevron-left" size={14} /></button>
           <button type="button" disabled={pane.index >= pane.history.length - 1} title="前进（Alt+→）" aria-label="前进" onClick={() => updatePane(pane.id, (old) => ({ ...old, index: old.index + 1, query: "", filtering: false, selected: undefined }))}><NextIcon name="chevron-right" size={14} /></button>
-          <button type="button" disabled={isHome} title="上一级（Alt+↑）" aria-label="上一级" onClick={() => navigatePane(pane.id, parentPath(location))}><NextIcon name="arrow-up" size={14} /></button>
+          <button type="button" aria-label="刷新" title="刷新" onClick={() => { paneBodies.current.get(pane.id)?.scrollTo(0, 0); updatePane(pane.id, old => ({ ...old, selected: undefined })); }}><NextIcon name="refresh" size={15} /></button>
+          <button type="button" className="fe-toggle" aria-label="切换侧栏" onClick={event => change(toggleSidebar(event.currentTarget.closest<HTMLElement>(".fm-pane")!, options))}><NextIcon name="layout-sidebar" size={15} /></button>
         </div>
-        {pane.editing ? <input className="fm-path-input" aria-label="文件夹路径" value={pane.draft} autoFocus onFocus={(event) => event.currentTarget.select()}
-          onChange={(event) => updatePane(pane.id, (old) => ({ ...old, draft: event.target.value }))}
-          onBlur={() => updatePane(pane.id, (old) => ({ ...old, editing: false }))}
-          onKeyDown={(event) => {
-            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-            if (event.key === "Enter") { event.preventDefault(); event.stopPropagation(); navigatePane(pane.id, pane.draft); }
-            if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); updatePane(pane.id, (old) => ({ ...old, editing: false })); paneBodies.current.get(pane.id)?.focus(); }
-          }} /> : crumbs(pane)}
-        {pane.filtering || pane.query ? <label className="fm-filter"><NextIcon name="search" size={13} />
-          <input aria-label="筛选当前文件夹" placeholder="筛选当前文件夹" value={pane.query} autoFocus={pane.filtering} ref={(element) => { if (element) filterInputs.current.set(pane.id, element); else filterInputs.current.delete(pane.id); }}
+        <label className="fm-filter"><NextIcon name="search" size={13} />
+          <input aria-label="筛选当前文件夹" placeholder="筛选当前目录  (Ctrl+F)" value={pane.query} autoFocus={pane.filtering} ref={(element) => { if (element) filterInputs.current.set(pane.id, element); else filterInputs.current.delete(pane.id); }}
             onChange={(event) => updatePane(pane.id, (old) => ({ ...old, query: event.target.value, selected: undefined }))}
             onBlur={() => { if (!pane.query) updatePane(pane.id, (old) => ({ ...old, filtering: false })); }}
             onKeyDown={(event) => {
@@ -491,13 +503,12 @@ export function GpuiAlignmentFileMenuNext({ visible, settings, target, stageSize
               if (event.key === "ArrowDown" || event.key === "Enter") { event.preventDefault(); event.stopPropagation(); if (items[0]) updatePane(pane.id, (old) => ({ ...old, selected: old.selected ?? items[0].key })); paneBodies.current.get(pane.id)?.focus(); }
             }} />
           {pane.query && <button type="button" aria-label="清除筛选" onMouseDown={(event) => event.preventDefault()} onClick={() => updatePane(pane.id, (old) => ({ ...old, query: "", filtering: false }))}><NextIcon name="close" size={11} /></button>}
-        </label> : <button type="button" className="fm-tool" title="筛选（直接输入或 Ctrl+F）" aria-label="筛选当前文件夹" onClick={() => startFilter(pane)}><NextIcon name="search" size={14} /></button>}
+        </label>
         {panes.length < 2 && <button type="button" className="fm-tool" disabled={!canSplit} title={canSplit ? "并排打开（Ctrl+单击文件夹）" : "窗口太窄，无法并排"} aria-label="并排打开"
           onClick={() => addPane(location, true)}><NextIcon name="open-panel" size={14} /></button>}
         <button type="button" className="fm-tool" data-fm-more-toggle title="更多" aria-label="更多" aria-haspopup="menu" aria-expanded={moreMenu === pane.id} onClick={() => setMoreMenu(moreMenu === pane.id ? undefined : pane.id)}><NextIcon name="more" size={14} /></button>
-        <button type="button" className="fm-tool" title="关闭浏览栏" aria-label="关闭浏览栏" onClick={() => closePane(pane.id)}><NextIcon name="close" size={13} /></button>
+        {(toggle || panes.length > 1) && <button type="button" className="fm-tool" title="关闭浏览栏" aria-label="关闭浏览栏" onClick={() => closePane(pane.id)}><NextIcon name="close" size={13} /></button>}
         {moreMenu === pane.id && <div className="fm-more" role="menu" aria-label="浏览栏更多操作">
-          <button type="button" role="menuitemcheckbox" aria-checked={pane.detail} onClick={() => { updatePane(pane.id, (old) => ({ ...old, detail: !old.detail })); setMoreMenu(undefined); }}><NextIcon name="list" size={14} /><span>详细信息</span>{pane.detail && <span aria-hidden>✓</span>}</button>
           <button type="button" role="menuitem" disabled={isHome} onClick={() => { onNotice(`预览：复制路径 ${location}`); setMoreMenu(undefined); }}><NextIcon name="copy" size={14} /><span>复制路径</span></button>
           <button type="button" role="menuitem" disabled={isHome} onClick={() => {
             setCustomDirs((old) => inMenu ? old.filter((path) => path.toLowerCase() !== location.toLowerCase()) : [...old, location]);
@@ -505,7 +516,23 @@ export function GpuiAlignmentFileMenuNext({ visible, settings, target, stageSize
           }}><NextIcon name={inMenu ? "delete" : "star"} size={14} /><span>{inMenu ? "从文件菜单移除" : "加入文件菜单"}</span></button>
         </div>}
       </header>
-      <div className={`fm-pane-body${pane.detail && !isHome ? " is-detail" : ""}`} tabIndex={0} role="listbox" aria-label={`${locationName(location)}中的项目`}
+      <div className="fe-body">
+        <BrowserSidebar location={location} history={pane.history.slice(0, pane.index)} options={options} navigate={path => navigatePane(pane.id, path)} />
+        <div className="fe-sheet">
+          <div className="fe-navigation">
+            <button type="button" className="fm-tool" disabled={isHome} title="上一级（Alt+↑）" aria-label="上一级" onClick={() => navigatePane(pane.id, parentPath(location))}><NextIcon name="arrow-up" size={15} /></button>
+        {pane.editing ? <input className="fm-path-input" aria-label="文件夹路径" value={pane.draft} autoFocus onFocus={(event) => event.currentTarget.select()}
+          onChange={(event) => updatePane(pane.id, (old) => ({ ...old, draft: event.target.value }))}
+          onBlur={() => updatePane(pane.id, (old) => ({ ...old, editing: false }))}
+          onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+            if (event.key === "Enter") { event.preventDefault(); event.stopPropagation(); navigatePane(pane.id, pane.draft); }
+            if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); updatePane(pane.id, (old) => ({ ...old, editing: false })); paneBodies.current.get(pane.id)?.focus(); }
+          }} /> : crumbs(pane)}
+            {!isHome && <BrowserTools options={options} change={change} />}
+          </div>
+          <div className="fe-content">
+      <div className={`fm-pane-body${detail ? " is-detail" : !isHome && options.view === "grid" ? " is-grid" : ""}`} tabIndex={0} role="listbox" aria-label={`${locationName(location)}中的项目`}
         aria-activedescendant={selected ? `${pane.id}-${selected.key}` : undefined}
         ref={(element) => { if (element) paneBodies.current.set(pane.id, element); else paneBodies.current.delete(pane.id); }}>
         {error ? <div className="fm-state"><NextIcon name="folder-closed" size={30} /><strong>{location === "G:\\" ? "云端磁盘暂不可用" : "无法访问此位置"}</strong><p>{error}</p>
@@ -523,25 +550,29 @@ export function GpuiAlignmentFileMenuNext({ visible, settings, target, stageSize
                   : <span className="fm-drive-capacity"><span>未读取容量</span></span>}</span></div>; })}
             {!items.length && <div className="fm-state is-inline"><p>没有匹配的位置</p></div>}
           </> : <>
-            {pane.detail && <div className="fm-columns" aria-hidden><span>名称</span><span>修改日期</span><span>类型</span><span>大小</span></div>}
+            {detail && <div className="fm-columns"><BrowserColumns options={options} change={change} /></div>}
             {items.map((item) => <div key={item.key} id={`${pane.id}-${item.key}`} role="option" aria-selected={pane.selected === item.key} data-fm-entry={item.key} title={item.label}
-              className={`fm-entry${pane.selected === item.key ? " is-selected" : ""}`}
+              className={`fm-entry${item.folder ? " is-folder" : ""}${pane.selected === item.key ? " is-selected" : ""}`}
               onClick={(event) => { if (event.ctrlKey || event.metaKey) { if (item.folder) openListItem(pane, item, true); } else updatePane(pane.id, (old) => ({ ...old, selected: item.key })); paneBodies.current.get(pane.id)?.focus({ preventScroll: true }); }}
               onDoubleClick={() => openListItem(pane, item)}>
               <NextIcon name={item.folder ? "folder-closed" : item.entry?.icon ?? "file"} size={16} /><span className="fm-entry-name">{item.label}</span>
-              {pane.detail ? <><span className="fm-entry-meta">{item.entry?.modified}</span><span className="fm-entry-meta">{item.entry?.kind}</span><span className="fm-entry-meta is-size">{item.entry?.size ?? "—"}</span></>
+              {detail ? <><span className="fm-entry-meta">{item.entry?.modified}</span><span className="fm-entry-meta">{item.entry?.kind}</span><span className="fm-entry-meta is-size">{item.entry?.size ?? "—"}</span></>
                 : <span className="fm-entry-meta">{item.folder ? "" : item.entry?.size}</span>}
             </div>)}
             {!items.length && <div className="fm-state"><NextIcon name={pane.query ? "search" : "folder-open"} size={28} /><strong>{pane.query ? "没有匹配的项目" : "此文件夹为空"}</strong><p>{pane.query ? "只筛选当前文件夹的名称，不搜索子文件夹。" : "可以从左侧换一个位置。"}</p>{pane.query && <div><button type="button" onClick={() => updatePane(pane.id, (old) => ({ ...old, query: "", filtering: false }))}>清除筛选</button></div>}</div>}
           </>}
       </div>
+      {!isHome && options.info && <BrowserInfo location={location} entry={selected?.entry} close={() => change({ ...options, info: false })} />}
+      </div>
       <footer className="fm-pane-footer">
         <span>{error ? "位置不可用" : `${items.length} 项`}{selected && !error ? " · 已选 1 项" : ""}</span>
         <button type="button" className="fm-go" disabled={!actionTarget || !!error} title={`${route.verb} · 目标 ${route.window}`}
-          onClick={() => { if (!actionTarget) return; onNotice(`预览：${route.verb}「${actionTarget.label}」 · 目标 ${route.window}；浏览栏保留`); onDismiss(); }}>
+          onClick={() => { if (!actionTarget) return; onNotice(`预览：${route.verb}「${actionTarget.label}」 · 目标 ${route.window}`); onDismiss(); }}>
           <NextIcon name="folder-open" size={13} /><span>{route.verb}{actionTarget ? `「${actionTarget.label}」` : ""}</span>
         </button>
       </footer>
+      </div>
+      </div>
     </section>;
   }
 
@@ -551,7 +582,7 @@ export function GpuiAlignmentFileMenuNext({ visible, settings, target, stageSize
     : clickBrowses ? <>单击 在浏览栏打开<i>·</i>悬停 展开</>
     : <>单击 {route.verb}<i>·</i>悬停 展开<i>·</i><NextIcon name="open-panel" size={11} /> 在浏览栏打开</>;
   const columnMax = stageSize.height - TOP - BOTTOM;
-  return <div className="fm-layer" ref={rootRef} hidden={!visible} aria-hidden={!visible} onKeyDown={onKeyDown}
+  return <div className={workspace ? "fm-layer is-browsing" : "fm-layer"} ref={rootRef} hidden={!visible} aria-hidden={!visible} onKeyDown={onKeyDown}
     style={{ "--fm-font": `${settings.menuFontSize}px` } as CSSProperties}>
     {hintAt && <div className="fm-hint" style={hintAt}>
       <span className="fm-target" title={`菜单打开时的目标窗口：${route.window}`}><NextIcon name={target === "dialog" ? "file" : target === "explorer" ? "folder-open" : "all"} size={11} />{route.window}</span>{hint}
@@ -572,7 +603,19 @@ export function GpuiAlignmentFileMenuNext({ visible, settings, target, stageSize
     })}
     {toggle && browsing && bridgeTop != null && <div className={`fm-bridge${ownerExact ? "" : " is-ancestor"}`} aria-hidden
       style={{ left: rootLeft + rootWidth - 6, top: bridgeTop, width: GAP + 7, height: rowHeight }} />}
-    {browsing && <div className="fm-panes" style={{ left: paneLeft, top: TOP, right: 12, bottom: BOTTOM }}
+    {workspace && <div className="fm-backdrop" onPointerDown={event => { if (event.target === event.currentTarget) onDismiss(); }}>
+      <section className="fm-workspace" role="dialog" aria-modal="true" aria-label="文件浏览"
+        style={{ maxWidth: panes.length > 1 && !stacked ? 1280 : 960 }}>
+        <header className="fm-workspace-bar">
+          <button type="button" onClick={() => closeAllPanes(returnRow.current)}><NextIcon name="chevron-left" size={15} />返回文件菜单</button>
+          <span>{target === "dialog" ? "文件对话框" : target === "explorer" ? "资源管理器" : "文件浏览"} · {route.window}</span>
+          {availableWidth > 690 && (canSplit || panes.length > 1) && <small>{panes.length > 1 ? "Ctrl+W 关闭当前栏" : "Ctrl+单击文件夹并排浏览"}</small>}
+          <button type="button" aria-label="关闭超级菜单" onClick={onDismiss}>关闭<small>Esc</small><NextIcon name="close" size={14} /></button>
+        </header>
+        <div className={stacked ? "fm-panes is-stacked" : "fm-panes"}>{panes.map(renderPane)}</div>
+      </section>
+    </div>}
+    {toggle && browsing && <div className="fm-panes" style={{ left: paneLeft, top: TOP, right: 12, bottom: BOTTOM }}
       onPointerEnter={() => { if (cascades.length) scheduleClose(); }}>
       {panes.map(renderPane)}
     </div>}

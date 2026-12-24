@@ -603,7 +603,7 @@ fn safe_metadata(metadata: &Metadata) -> Result<(), String> {
     Ok(())
 }
 
-fn inspect_path(path: &Path) -> Result<Option<Metadata>, String> {
+pub(crate) fn inspect_path(path: &Path) -> Result<Option<Metadata>, String> {
     reject_cloud_components(path)?;
     let mut current = PathBuf::new();
     let mut parts = path.components().peekable();
@@ -624,7 +624,7 @@ fn inspect_path(path: &Path) -> Result<Option<Metadata>, String> {
     Ok(last)
 }
 
-fn ensure_directory(path: &Path) -> Result<(), String> {
+pub(crate) fn ensure_directory(path: &Path) -> Result<(), String> {
     reject_cloud_components(path)?;
     let mut current = PathBuf::new();
     for part in path.components() {

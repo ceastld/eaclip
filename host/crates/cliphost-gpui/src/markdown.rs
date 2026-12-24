@@ -129,7 +129,9 @@ impl MarkdownRender<'_> {
                         .items_start()
                         .gap(px(6.0))
                         .child(div().flex_none().min_w(px(10.0)).child(marker))
-                        .child(div().flex_1().min_w_0().child(self.block(item)))
+                        // A zero flex basis can wrap the item at zero width during
+                        // intrinsic layout, before the settings column has a width.
+                        .child(div().flex_auto().min_w_0().child(self.block(item)))
                 }))
                 .into_any_element(),
             Block::Item(blocks) => self.blocks(blocks).into_any_element(),

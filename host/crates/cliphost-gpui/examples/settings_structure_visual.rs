@@ -904,7 +904,7 @@ mod fixture {
         set_language(options.language);
         // The data page also queries the sidecar and legacy locations. Keep
         // those lookups inside the disposable root.
-        let host = if options.page == "dataLocation" {
+        let host = if matches!(options.page.as_str(), "dataLocation" | "help" | "about") {
             HostState::open_isolated_visual(paths, 29065)
         } else {
             HostState::open(paths, 29065)

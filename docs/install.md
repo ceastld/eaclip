@@ -13,7 +13,7 @@ GPUI 版本**不需要 WebView2**，也不需要 .NET 运行时。**不安装 Qu
 ## 方式一：通过 Quicker 动作「剪贴板」
 
 1. 在 Quicker 中安装 [剪贴板](https://getquicker.net/Sharedaction?code=9ec53d43-5539-4571-6886-08d8c752bfcb)。已经安装同名动作时，直接更新原动作。
-2. 首次运行动作会安装可自更新的 x64 宿主，程序位于 `%LOCALAPPDATA%\Programs\ClipHostRust`。之后运行动作可显示或隐藏剪贴板窗口，右键菜单可打开超级菜单。
+2. 首次运行时，Quicker 下载启动器。启动器检查本机的 EaClip，缺少程序、版本过低或文件损坏时才下载安装包。程序位于 `%LOCALAPPDATA%\Programs\ClipHostRust`。之后运行动作可显示或隐藏剪贴板窗口，右键菜单可打开超级菜单。
 3. 在 EaClip 的「关于与更新」中检查并安装最新版。来自剪贴板 pre、剪贴板 n10 或超级菜单 n10 的用户可以改用这一个动作。若 Legacy 仍在运行，先退出旧版再切换。
 
 ## 方式二：便携包
@@ -26,7 +26,7 @@ GPUI 版本**不需要 WebView2**，也不需要 .NET 运行时。**不安装 Qu
 
 ## 方式三：独立安装包
 
-1. 在支持独立安装包的 [eaclip Release](https://github.com/ceastld/eaclip/releases/latest) 下载 `eaclip-<版本>-windows-x64-setup.exe`。可用同名的 `-setup.sha256` 文件核对 SHA-256。
+1. 在支持独立安装包的 [EaClip Release](https://github.com/ceastld/eaclip/releases/latest) 下载 `eaclip-<版本>-windows-x64-setup.exe`。可用同名的 `-setup.sha256` 文件核对 SHA-256。
 2. 用普通用户权限运行安装包。默认目录为 `%LOCALAPPDATA%\Programs\ClipHostRust`。
 3. 安装完成后从 Windows 开始菜单打开 **EaClip**。
 
@@ -85,6 +85,14 @@ GPUI 版本**不需要 WebView2**，也不需要 .NET 运行时。**不安装 Qu
 - 若启动提示数据库里有尚未升级的旧表，先用 Legacy 0.8 打开原库完成旧版转换，再退出旧版并启动 EaClip。
 - 从 .NET 版 ClipHost 切换后，局域网互传会使用新的设备身份和会话列表，需要重新配对。旧会话记录和已接收的文件仍保存在原数据目录。
 
+### 下载文件会自动清理吗？
+
+支持内置更新的正式版会在启动后和后续检查更新时清理缓存。即使无法联网，也会先做本地清理。
+
+- 更新包通过校验并解压后即删除 ZIP。程序目录下的 `.cliphost-updates` 最多保留最近两个成功更新版本的回滚备份。未保存的内容导致更新取消时，可直接重试。重新检查更新或下次启动后会清理已放弃的下载。
+- `文档\Quicker\_packages` 中，旧启动器留下的 EaClip 安装包按架构、启动器按 Quicker 版本分别保留最高两个可识别的版本目录。同一目录的 DLL 修订版一起保留。其他动作的包不会被清理。
+- 正在使用的文件会留到后续检查。未完成回滚的备份、无法确认归属的文件、链接和云端占位文件会保留。自行下载的安装包、历史、收藏和局域网收件箱也不在清理范围内。
+
 ## 数据位置
 
 在 **设置 → 数据管理 → 数据文件夹** 查看或修改。
@@ -103,7 +111,7 @@ GPUI 版本**不需要 WebView2**，也不需要 .NET 运行时。**不安装 Qu
 
 | 选项 | 默认 | 说明 |
 | --- | --- | --- |
-| 开机自启 | 开启 | 当前用户登录 Windows 时在后台启动（只进托盘，不弹窗口）。写入当前用户的注册表启动项 `IntelliTools.ClipHost` |
+| 开机自启 | 开启 | 登录 Windows 时只在后台运行，不显示剪贴板、收藏或首次使用引导。即使选择了贴边隐藏或折叠，也要等第一次手动唤起后才显示窗口并恢复相应行为。注册表启动项为 `IntelliTools.ClipHost` |
 | 以管理员身份运行 | 关闭 | 冷启动时尝试管理员权限；更改后按提示重启 |
 
 ## 卸载
@@ -127,4 +135,4 @@ GPUI 版本**不需要 WebView2**，也不需要 .NET 运行时。**不安装 Qu
 - 自启项：在 `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run` 里删除名为 `IntelliTools.ClipHost` 的值（也可在任务管理器"启动应用"里禁用）。
 - Win+V：在 `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced` 的 `DisabledHotkeys` 值里去掉字母 `V`，然后重启资源管理器。修改注册表有风险，不熟悉的话可以重新运行程序、关掉选项后再删除。
 
-> 待确认：Quicker 依赖库在本机缓存的入口 DLL / 安装包是否需要、以及如何手动清理。
+> 如果仍通过 Quicker 使用剪贴板，请保留依赖目录，避免下次使用时需要重新下载。

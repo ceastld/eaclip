@@ -9,15 +9,16 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-struct PreferenceTooltip {
-    text: String,
+struct PreferenceTooltip<F> {
+    text: F,
     theme: crate::preview::ThemeTokens,
+    top_inset: gpui::Pixels,
 }
-impl gpui::Render for PreferenceTooltip {
+impl<F: Fn(&gpui::App) -> String + 'static> gpui::Render for PreferenceTooltip<F> {
     fn render(
         &mut self,
         _: &mut gpui::Window,
-        _: &mut gpui::Context<Self>,
+        cx: &mut gpui::Context<Self>,
     ) -> impl gpui::IntoElement {
         use gpui::prelude::*;
         gpui::div()
@@ -30,18 +31,36 @@ impl gpui::Render for PreferenceTooltip {
             .bg(crate::view::color(&self.theme.surface))
             .text_size(gpui::px(12.))
             .text_color(crate::view::color(&self.theme.text))
-            .child(self.text.clone())
+            .child((self.text)(cx))
+            .when(self.top_inset > gpui::px(0.), |label| gpui::div().pt(self.top_inset).child(label))
     }
 }
 pub fn preference_tooltip(
     text: String,
     theme: crate::preview::ThemeTokens,
 ) -> impl Fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyView + 'static {
-    move |_, cx| {
-        use gpui::AppContext;
+    live_preference_tooltip(move |_| text.clone(), theme, gpui::px(0.))
+}
+
+// GPUI keeps an open tooltip alive while its button is re-rendered.
+pub(super) fn live_preference_tooltip(
+    text: impl Fn(&gpui::App) -> String + Clone + 'static,
+    theme: crate::preview::ThemeTokens,
+    min_y: gpui::Pixels,
+) -> impl Fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyView + 'static {
+    move |window, cx| {
+        use gpui::{px, AppContext};
+        // GPUI anchors one pixel below the pointer. Leave the indicator clear
+        // when expanded, and retain the built-in placement in folded windows.
+        let top_inset = if min_y > px(0.) && window.viewport_size().height > min_y + px(36.) {
+            (min_y - window.mouse_position().y - px(1.)).max(px(0.))
+        } else {
+            px(0.)
+        };
         cx.new(|_| PreferenceTooltip {
             text: text.clone(),
             theme: theme.clone(),
+            top_inset,
         })
         .into()
     }

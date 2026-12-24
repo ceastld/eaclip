@@ -222,6 +222,8 @@ class StandaloneCliAssets(unittest.TestCase):
         with patch.object(assets, "_run_gh", return_value=json.dumps(upstream)), \
                 patch.object(assets, "_download_public_asset", side_effect=download):
             result = assets.verify_remote_release(VERSION, self.assets, output_directory=self.root / "remote")
+        self.assertEqual({"local-manifest.json", "release.json", "receipt.json"},
+                         {p.name for p in (self.root / "remote").iterdir()})
         self.assertEqual({f["name"] for f in manifest["files"]}, {f["name"] for f in result["assets"]})
         row = next(a for a in upstream["assets"] if a["name"].endswith("arm64-cli.zip"))
         for changes in (dict(size=1), dict(state="pending"), dict(digest="sha256:"+"f"*64),
@@ -247,6 +249,7 @@ class StandaloneCliAssets(unittest.TestCase):
             assets.verify_remote_release(VERSION, self.assets, architectures=["x64"], require_cli=True,
                                          output_directory=self.root / "tampered")
         self.assertEqual("failed", json.loads((self.root / "tampered/receipt.json").read_text())["status"])
+        self.assertFalse(any(p.is_dir() for p in (self.root / "tampered").iterdir()))
 
 
 if __name__ == "__main__":

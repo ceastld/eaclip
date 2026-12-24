@@ -3,9 +3,9 @@
 //! Home only resolves known-folder addresses and the logical-drive mask/type.
 //! Volume labels/capacity are a separate blocking request, and a directory
 //! request enumerates exactly the location the user entered. Call these on
-//! bounded workers; none of these functions creates a menu session or opens
-//! file contents. `DirEntry::metadata` does not follow links and uses the
-//! enumeration snapshot on Windows rather than probing every child path.
+//! bounded workers. Only `browser_preview_bytes` reads selected file contents.
+//! `DirEntry::metadata` does not follow links and uses the enumeration snapshot
+//! on Windows rather than probing every child path.
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -409,6 +409,90 @@ fn read_directory_with(
     })
 }
 
+/// Read a bounded prefix of one explicitly selected, local file. Call only on
+/// a background worker. Recheck the snapshot before reading: the directory
+/// listing may be old and a file can be replaced by a link or placeholder.
+pub fn browser_preview_bytes(entry: &BrowserEntry, limit: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+
+    let unavailable = || {
+        tr(
+            "文件不可用，请刷新目录",
+            "File unavailable. Refresh the folder.",
+        )
+        .to_string()
+    };
+    let local_only = || tr("仅预览本机普通文件", "Only local files can be previewed").to_string();
+    let normalized = browser_normalize_path(&entry.path)?;
+    let path = Path::new(&normalized);
+    if entry.is_dir
+        || entry.kind == "link"
+        || entry.size_bytes.is_none()
+        || normalized.starts_with(r"\\")
+        || path.components().any(|part| {
+            let component = part.as_os_str().to_string_lossy().to_ascii_lowercase();
+            component.starts_with("onedrive")
+                || component == "dropbox"
+                || component.starts_with("icloud")
+        })
+    {
+        return Err(local_only());
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    let _mode = native::ErrorMode::suppress_device_dialogs();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let drive = wide_path(&normalized[..3]);
+        if !matches!(unsafe { native::GetDriveTypeW(drive.as_ptr()) }, 2 | 3 | 6) {
+            return Err(local_only());
+        }
+        // OPEN_REPARSE_POINT | OPEN_NO_RECALL, including a last-moment swap.
+        options.custom_flags(0x0020_0000 | 0x0010_0000);
+    }
+    let check = |meta: &fs::Metadata| -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if unavailable_placeholder(meta.file_attributes()) {
+                return Err(local_only());
+            }
+        }
+        if metadata_is_link(meta) {
+            return Err(local_only());
+        }
+        Ok(())
+    };
+    // Check from the root down so a junction cannot redirect a later probe.
+    for component in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let meta = fs::symlink_metadata(component).map_err(|_| unavailable())?;
+        check(&meta)?;
+        if component == path && !meta.is_file() {
+            return Err(local_only());
+        }
+    }
+    let file = options.open(path).map_err(|_| unavailable())?;
+    let meta = file.metadata().map_err(|_| unavailable())?;
+    check(&meta)?;
+    if !meta.is_file()
+        || Some(meta.len()) != entry.size_bytes
+        || entry
+            .modified_unix_ms
+            .is_some_and(|timestamp| meta.modified().ok().and_then(unix_millis) != Some(timestamp))
+    {
+        return Err(unavailable());
+    }
+    let count = meta.len().min(limit as u64) as usize;
+    let mut bytes = vec![0; count];
+    file.take(count as u64)
+        .read_exact(&mut bytes)
+        .map_err(|_| unavailable())?;
+    Ok(bytes)
+}
+
 fn directory_error(error: &std::io::Error) -> String {
     format!(
         "{} {error}",
@@ -573,6 +657,22 @@ mod native {
 mod tests {
     use super::*;
     use std::{collections::HashMap, time::Duration};
+
+    #[test]
+    fn preview_is_bounded_and_rejects_stale_entries_and_nonlocal_paths() {
+        let root = fixture();
+        let name = root.path().join("notes.txt");
+        fs::write(&name, b"preview data").unwrap();
+        let directory = browser_read_directory(root.path().to_str().unwrap()).unwrap();
+        let mut entry = directory.entries[0].clone();
+        assert_eq!(browser_preview_bytes(&entry, 7).unwrap(), b"preview");
+        fs::write(&name, b"changed").unwrap();
+        assert!(browser_preview_bytes(&entry, 20).is_err());
+        entry.path = r"\\server\share\test.jpg".into();
+        assert!(browser_preview_bytes(&entry, 20).is_err());
+        entry.path = r"C:\OneDrive - Work\test.png".into();
+        assert!(browser_preview_bytes(&entry, 20).is_err());
+    }
 
     fn fixture() -> tempfile::TempDir {
         let temporary = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.tmp");

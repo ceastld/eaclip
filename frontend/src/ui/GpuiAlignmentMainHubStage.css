@@ -19,7 +19,7 @@
 .main-hub-embed .text-rules-caption > span:not(.text-rules-proposal) { display: none; }
 .main-hub-embed .text-rules-caption > .text-rules-proposal { display: none; }
 .main-hub-subpage { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
-.main-hub-subpage > .text-rules-preview { flex: 1; min-height: 0; width: 100%; height: auto; border-radius: 0; box-shadow: none; }
+.main-hub-subpage > :is(.text-rules-preview, .reopen-preview) { flex: 1; min-height: 0; width: 100%; height: auto; border-radius: 0; box-shadow: none; }
 .main-hub-breadcrumb { display: flex; align-items: center; gap: 6px; min-height: 38px; padding: 0 var(--settings-preview-contentPaddingX); border-bottom: 1px solid var(--gpui-border); color: var(--gpui-textMuted); font-size: var(--settings-preview-descriptionFontSize); }
 .main-hub-breadcrumb button { padding: 3px 0; border: 0; background: transparent; color: var(--gpui-textSecondary); font: inherit; }
 .main-hub-breadcrumb button:hover { color: var(--gpui-text); }
@@ -89,14 +89,6 @@
 .hub-data-editor input { min-width: 0; flex: 1; height: var(--settings-preview-controlHeight); padding-inline: 8px; font-size: 13px; border: 1px solid var(--gpui-border); border-radius: 6px; background: var(--gpui-searchBackground); color: var(--gpui-text); }
 .hub-data-editor input:focus { outline: 0; border-color: var(--gpui-accent); }
 .hub-data .hub-data-warning, .hub-data button.is-danger { color: var(--gpui-error); }
-
-/* Help */
-.main-hub-help { display: grid; grid-template-columns: 160px minmax(0, 1fr); gap: 16px; min-height: 100%; }
-.main-hub-help nav { display: flex; flex-direction: column; gap: 2px; }
-.main-hub-help nav button { height: 30px; padding: 0 10px; border: 0; border-radius: var(--settings-preview-navigationRadius); background: transparent; color: var(--gpui-textSecondary); text-align: left; font-size: var(--settings-preview-descriptionFontSize); }
-.main-hub-help nav button:hover { background: var(--gpui-hover); }
-.main-hub-help nav button.is-active { background: var(--gpui-hover); color: var(--gpui-text); font-weight: 600; }
-.main-hub-help article p { margin: 0 0 8px; line-height: 1.7; }
 
 /* Unified search results */
 .main-hub-results { display: flex; flex-direction: column; gap: 14px; }

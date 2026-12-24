@@ -1,5 +1,5 @@
-//! Retained browser entities docked beside the file menu's root column
-//! (2026-10-26): the menu is the sidebar, at most two panels sit side by side.
+//! Focused file browsing in the menu's own HWND. The original menu is hidden
+//! while browsing and restored at its initial anchor on explicit return.
 use super::*;
 use crate::file_browser::{FileBrowserEvent, FileBrowserWindow};
 
@@ -11,40 +11,49 @@ pub(super) struct BrowserPanel {
 }
 
 pub(super) const MAX_BROWSER_PANELS: usize = 2;
-const PANEL_MIN_WIDTH: f32 = 360.0;
-const SINGLE_DOCK_WIDTH: f32 = 640.0;
-const SPLIT_DOCK_WIDTH: f32 = 1100.0;
-pub(super) const DOCK_MAX_HEIGHT: f32 = 720.0;
-const PANEL_GAP: f32 = 8.0;
-const FILE_HINT_HEIGHT: f32 = 26.0;
-/// Strip edge to the target/hint line beside it.
-const FILE_HINT_GAP: f32 = 12.0;
-/// Strip top to the hint floating above it.
-const FILE_HINT_ABOVE_GAP: f32 = 6.0;
-/// Below this the line would show little more than a clipped target chip.
-const FILE_HINT_MIN_WIDTH: f32 = 120.0;
+/// Browsing is a separate view of the same overlay. The pointer only anchors
+/// the originating menu, never the size or direction of the browser.
+const BACKDROP_INSET: f32 = 24.0;
+const HEADER_HEIGHT: f32 = 44.0;
+const PANE_INSET: f32 = 6.0;
+const PANE_BORDER: f32 = 1.0;
+const PANE_GAP: f32 = 6.0;
+const PANE_MIN_WIDTH: f32 = 360.0;
+const PANE_MIN_HEIGHT: f32 = 280.0;
 
-/// The docked area beside the root column. Like a cascade it prefers the
-/// right and turns left only when that side cannot hold one readable panel.
-pub(super) fn dock_area(root: Rect, count: usize, size: (f32, f32)) -> Rect {
-    let height = (size.1 - EDGE - root.y).clamp(1.0, DOCK_MAX_HEIGHT);
-    let right_x = root.x + root.width + GAP;
-    let right_space = size.0 - EDGE - right_x;
-    let left_space = root.x - GAP - EDGE;
-    let want = if count >= 2 { SPLIT_DOCK_WIDTH } else { SINGLE_DOCK_WIDTH };
-    if right_space >= PANEL_MIN_WIDTH || right_space >= left_space {
-        Rect { x: right_x, y: root.y, width: right_space.min(want).max(1.0), height }
-    } else {
-        let width = left_space.min(want).max(1.0);
-        Rect { x: root.x - GAP - width, y: root.y, width, height }
+#[derive(Clone, Copy, Debug)]
+struct BrowserLayout {
+    frame: Rect,
+    pane_width: f32,
+    stacked: bool,
+    can_split: bool,
+}
+
+fn browser_layout(size: (f32, f32), split: bool) -> BrowserLayout {
+    let (w, h) = size;
+    let available = (w - 2.0 * BACKDROP_INSET).max(1.0);
+    let stacked = available < 2.0 * (PANE_MIN_WIDTH + PANE_INSET + 2.0 * PANE_BORDER) + PANE_GAP;
+    let horizontal = split && !stacked;
+    let width = available.min(if horizontal { 1280.0 } else { 960.0 });
+    let height = (h - 2.0 * BACKDROP_INSET).clamp(1.0, 700.0);
+    let inner = width - 2.0 * PANE_INSET;
+    let pane = if horizontal { (inner - PANE_GAP) / 2.0 } else { inner };
+    BrowserLayout {
+        frame: Rect { x: (w - width) / 2.0, y: (h - height) / 2.0, width, height },
+        pane_width: (pane - 2.0 * PANE_BORDER).max(1.0),
+        stacked: split && stacked,
+        can_split: !split && pane >= PANE_MIN_WIDTH + 2.0 * PANE_BORDER
+            && height >= HEADER_HEIGHT + PANE_INSET + if stacked {
+                2.0 * PANE_MIN_HEIGHT + PANE_GAP
+            } else { PANE_MIN_HEIGHT },
     }
 }
 
-fn split_fits(root: Rect, size: (f32, f32)) -> bool {
-    let right = size.0 - EDGE - (root.x + root.width + GAP);
-    let left = root.x - GAP - EDGE;
-    right.max(left) >= PANEL_MIN_WIDTH * 2.0 + PANEL_GAP
-}
+// Strip edge to the target hint when still in the file menu.
+const FILE_HINT_HEIGHT: f32 = 26.0;
+const FILE_HINT_GAP: f32 = 12.0;
+const FILE_HINT_ABOVE_GAP: f32 = 6.0;
+const FILE_HINT_MIN_WIDTH: f32 = 120.0;
 
 /// A row that can be shown in the docked browser: real directories only.
 pub(super) fn browse_path(node: &Value) -> Option<String> {
@@ -69,18 +78,41 @@ impl SuperMenuWindow {
         self.browser_panels.iter().any(|p| p.browser.read(cx).is_composing(cx))
     }
 
-    fn root_rect(&self, size: (f32, f32)) -> Rect {
-        self.column_rects.borrow().get(&0).copied().unwrap_or(Rect {
-            x: EDGE,
-            y: EDGE,
-            width: 240.0,
-            height: 1.0,
-        })
-        .clamp_to(size)
+    fn can_split(&self, size: (f32, f32)) -> bool {
+        browser_layout(size, self.browser_panels.len() == MAX_BROWSER_PANELS).can_split
     }
 
-    fn can_split(&self, size: (f32, f32)) -> bool {
-        self.browser_panels.len() < MAX_BROWSER_PANELS && split_fits(self.root_rect(size), size)
+    // Native preference, context commands and the inline browse button all
+    // enter here. In particular the async browsePath route can still have
+    // a live submenu and a pending hover card when the reply arrives.
+    fn enter_browser(&mut self) {
+        self.cancel_file_preview();
+        self.columns.truncate(1);
+        self.column_tasks.retain(|index, _| *index == 0);
+        self.row_bounds.borrow_mut().clear();
+        self.dock_hover = None;
+        self.dock_hover_task = None;
+        self.settings_open = false;
+        self.dirs_open = false;
+        self.status.clear();
+    }
+
+    pub(super) fn discard_browsers(&mut self, cx: &mut Context<Self>) {
+        self.suspend_browsers(cx);
+        self.browser_panels.clear();
+        self.browser_active = None;
+        self.browser_pending_path = None;
+        self.browser_pending_split = false;
+    }
+
+    fn return_to_file_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.discard_browsers(cx);
+        self.status.clear();
+        self.prepared_category = None;
+        if let Err(error) = self.prepare_category_input(window, cx) {
+            self.status = error;
+        }
+        cx.notify();
     }
 
     /// Target kind and title for the accepted menu, cached per session.
@@ -160,16 +192,14 @@ impl SuperMenuWindow {
             f32::from(window.viewport_size().width),
             f32::from(window.viewport_size().height),
         );
-        let area = dock_area(self.root_rect(size), self.browser_panels.len(), size);
-        let count = self.browser_panels.len() as f32;
-        let width = ((area.width - PANEL_GAP * (count - 1.0)) / count).max(1.0);
-        let can_split = self.can_split(size);
+        let split = self.browser_panels.len() > 1;
+        let layout = browser_layout(size, split);
         let verb = Self::folder_verb(self.folder_target().0);
         for panel in &self.browser_panels {
             let in_menu = self.host.file_menu_contains(panel.browser.read(cx).current_path());
             panel.browser.update(cx, |browser, cx| {
-                browser.set_embedded_width(width, cx);
-                browser.set_embedded_chrome(can_split, verb, in_menu, cx);
+                browser.set_embedded_width(layout.pane_width, cx);
+                browser.set_embedded_chrome(layout.can_split, split, verb, in_menu, cx);
             });
         }
     }
@@ -178,8 +208,6 @@ impl SuperMenuWindow {
     /// focused browsing input; later requests reuse or split the panels.
     pub(super) fn browse_from_menu(&mut self, path: String, split: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_file_preview();
-        self.columns.truncate(1);
-        self.column_tasks.retain(|index, _| *index == 0);
         if self.browsing() {
             self.open_in_browser(&path, split, window, cx);
             self.focus_active_browser(window, cx);
@@ -200,17 +228,19 @@ impl SuperMenuWindow {
             f32::from(window.viewport_size().width),
             f32::from(window.viewport_size().height),
         );
-        let target = self
-            .browser_panels
-            .iter()
-            .find(|p| Some(p.id) == self.browser_active)
-            .or(self.browser_panels.first())
-            .map(|p| p.browser.clone());
-        match target {
-            Some(browser) if !(split && self.can_split(size)) => {
-                browser.update(cx, |browser, cx| browser.navigate_embedded(path, window, cx));
-            }
-            _ => self.add_browser(path, window, cx),
+        self.enter_browser();
+        if self.browser_panels.is_empty() || (split && self.can_split(size)) {
+            self.add_browser(path, window, cx);
+        } else if split && self.browser_panels.len() == 1 {
+            self.status = tr("当前屏幕空间不足，无法并排浏览", "Not enough space to split").to_string();
+        } else {
+            // In a split, Ctrl+click loads the opposite pane without replacing
+            // the directory the user clicked in.
+            let target = self.browser_panels.iter()
+                .find(|panel| (Some(panel.id) == self.browser_active) != split)
+                .unwrap_or(&self.browser_panels[0]);
+            self.browser_active = Some(target.id);
+            target.browser.update(cx, |browser, cx| browser.navigate_embedded(path, window, cx));
         }
         self.maintain_browser_geometry(window, cx);
     }
@@ -280,30 +310,25 @@ impl SuperMenuWindow {
     }
 
     fn close_browser(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(index) = self.browser_panels.iter().position(|p| p.id == id) {
-            self.browser_panels[index]
-                .browser
-                .update(cx, |b, cx| b.suspend_embedded(cx));
-            self.browser_panels.remove(index);
-            if self.browser_active == Some(id) {
-                self.browser_active = self.browser_panels.last().map(|p| p.id);
-            }
-            if self.browser_panels.is_empty() {
-                // Back to the plain menu: hand keyboard focus back to the
-                // accepted target and resume the native key hook.
-                self.prepared_category = None;
-                if let Err(error) = self.prepare_category_input(window, cx) {
-                    self.status = error;
-                }
-            } else {
-                self.focus_active_browser(window, cx);
-            }
-            cx.notify();
+        let Some(index) = self.browser_panels.iter().position(|p| p.id == id) else { return; };
+        if self.browser_panels.len() == 1 {
+            self.return_to_file_menu(window, cx);
+            return;
         }
+        let closed = self.browser_panels.remove(index);
+        closed.browser.update(cx, |b, cx| b.suspend_embedded(cx));
+        self.browser_active = self.browser_panels.first().map(|p| p.id);
+        self.maintain_browser_geometry(window, cx);
+        self.focus_active_browser(window, cx);
+        cx.notify();
     }
 
-    fn activate_browser(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.browser_active != Some(id) && self.browser_panels.iter().any(|p| p.id == id) {
+    fn activate_browser(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.browser_panels.iter().find(|panel| panel.id == id) else { return; };
+        if !panel.browser.read(cx).contains_focus(window, cx) {
+            panel.browser.read(cx).focus_embedded(window, cx);
+        }
+        if self.browser_active != Some(id) {
             self.browser_active = Some(id);
             cx.notify();
         }
@@ -387,49 +412,87 @@ impl SuperMenuWindow {
     }
 
     pub(super) fn browser_workspace(&self, size: (f32, f32), cx: &mut Context<Self>) -> AnyElement {
-        let area = dock_area(self.root_rect(size), self.browser_panels.len(), size);
-        let t = self.tokens.theme(self.dark);
         let two = self.browser_panels.len() > 1;
-        let mut workspace = div()
-            .id("file-dock")
-            .absolute()
-            .left(px(area.x))
-            .top(px(area.y))
-            .w(px(area.width))
-            .h(px(area.height))
-            .flex()
-            .gap(px(PANEL_GAP));
+        let layout = browser_layout(size, two);
+        let frame = layout.frame;
+        let t = self.tokens.theme(self.dark);
+        let (kind, title) = self.folder_target();
+        let target = match kind {
+            "dialog" => tr("文件对话框", "File dialog"),
+            "explorer" => tr("资源管理器", "Explorer"),
+            _ => tr("文件浏览", "Files"),
+        };
+        let back = div()
+            .id("file-workspace-back")
+            .h(px(30.0)).flex_none().px(px(9.0)).rounded(px(6.0))
+            .flex().items_center().gap(px(6.0)).cursor_pointer()
+            .text_color(color(&t.text)).hover(|s| s.bg(color(&t.tertiary)))
+            .children(self.icon("chevron-left", 15.0))
+            .child(tr("返回文件菜单", "Back to file menu"))
+            .on_click(cx.listener(|menu, _, window, cx| {
+                menu.return_to_file_menu(window, cx);
+            }));
+        let exit = div()
+            .id("file-workspace-exit")
+            .h(px(30.0)).px(px(10.0)).rounded(px(6.0)).flex_none()
+            .flex().items_center().gap(px(8.0)).cursor_pointer()
+            .bg(color(&t.surface)).hover(|s| s.bg(color(&t.error).opacity(0.18)))
+            .child(tr("关闭", "Close"))
+            .when(frame.width > 420.0, |el| el.child(
+                div().text_size(px(10.5)).text_color(color(&t.text_muted)).child("Esc")
+            ))
+            .children(self.icon("close", 14.0))
+            .on_click(cx.listener(|menu, _, _, cx| menu.dismiss(cx)));
+        let header = div().h(px(HEADER_HEIGHT)).flex_none().px(px(9.0))
+            .flex().items_center().gap(px(10.0)).text_size(px(12.0))
+            .child(back)
+            .child(div().w(px(1.0)).h(px(14.0)).flex_none().bg(color(&t.border)))
+            .child(div().flex_1().min_w_0().truncate().text_color(color(&t.text_secondary))
+                .child(if !self.status.is_empty() {
+                    self.status.clone()
+                } else if title.is_empty() || kind == "other" {
+                    target.to_string()
+                } else { format!("{target} · {title}") }))
+            .when(frame.width > 690.0 && (two || layout.can_split), |el| el.child(
+                div().text_color(color(&t.text_muted)).text_size(px(11.0))
+                    .child(if two { tr("Ctrl+W 关闭当前栏", "Ctrl+W Close pane") }
+                        else { tr("Ctrl+单击文件夹并排浏览", "Ctrl+click a folder to split") })
+            ))
+            .child(exit);
+        let mut panes = div().flex_1().min_h_0().min_w_0().w_full().flex()
+            .when(layout.stacked, |row| row.flex_col())
+            .px(px(PANE_INSET)).pb(px(PANE_INSET)).gap(px(PANE_GAP));
         for panel in &self.browser_panels {
             let id = panel.id;
             let active = two && Some(id) == self.browser_active;
-            workspace = workspace.child(
-                self.panel(SharedString::from(format!("file-panel-{id}")))
-                    .occlude()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .overflow_hidden()
-                    .when(active, |panel| panel.border_color(color(&t.accent).opacity(0.7)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |menu, _, _, cx| {
-                            menu.activate_browser(id, cx);
-                            menu.content_pointer();
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |menu, _, _, cx| {
-                            menu.activate_browser(id, cx);
-                            menu.content_pointer();
-                            cx.stop_propagation();
-                        }),
-                    )
+            panes = panes.child(
+                div()
+                    .id(SharedString::from(format!("file-panel-{id}")))
+                    .relative().flex_1().min_w_0().min_h_0().overflow_hidden()
+                    .rounded(px(12.0)).border_1()
+                    .border_color(if active { color(&t.accent) } else { color(&t.border) })
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |menu, _, window, cx| {
+                        menu.activate_browser(id, window, cx);
+                    }))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |menu, _, window, cx| {
+                        menu.activate_browser(id, window, cx);
+                    }))
                     .child(panel.browser.clone()),
             );
         }
-        workspace.into_any_element()
+        self.panel("file-workspace")
+            .absolute().occlude().overflow_hidden()
+            .left(px(frame.x)).top(px(frame.y)).w(px(frame.width)).h(px(frame.height))
+            .border_0().rounded(px(14.0)).bg(color(&t.background))
+            .on_mouse_down(MouseButton::Left, cx.listener(|menu, _, _, cx| {
+                menu.content_pointer();
+                cx.stop_propagation();
+            }))
+            .on_mouse_down(MouseButton::Right, cx.listener(|menu, _, _, cx| {
+                menu.content_pointer();
+                cx.stop_propagation();
+            }))
+            .child(header).child(panes).into_any_element()
     }
 
     /// The accepted target and what a click does, floating just above the strip
@@ -466,10 +529,7 @@ impl SuperMenuWindow {
         // (gesture key-cap, what it does); the capsule clips trailing segments first.
         let open_here = tr("在浏览栏打开", "opens here");
         let hover = (tr("悬停", "Hover"), tr("展开", "expands"));
-        let segments: Vec<(&str, &str)> = if self.browsing() {
-            vec![(tr("单击", "Click"), open_here), (tr("Ctrl+单击", "Ctrl+click"), tr("并排", "side by side")),
-                (tr("底部按钮", "Footer"), verb)]
-        } else if kind != "dialog" && self.host.file_menu_prefers_internal_browser() {
+        let segments: Vec<(&str, &str)> = if kind != "dialog" && self.host.file_menu_prefers_internal_browser() {
             vec![(tr("单击", "Click"), open_here), hover]
         } else {
             vec![(tr("单击", "Click"), verb), hover, ("⇢", open_here)]
@@ -479,14 +539,14 @@ impl SuperMenuWindow {
             "explorer" => "folder-open",
             _ => "all",
         };
-        // Above, it starts at the strip's left edge and may run past its end;
-        // beside, near the right edge it grows leftwards from the strip's start.
+        // Shift left near the right edge so the primary action stays readable.
         let hint = if above {
+            let x = strip.x.min((size.0 - EDGE - 480.0).max(EDGE));
             div()
                 .absolute()
                 .top(px(strip.y - FILE_HINT_ABOVE_GAP - FILE_HINT_HEIGHT))
-                .left(px(strip.x))
-                .max_w(px((size.0 - EDGE - strip.x).max(1.0)))
+                .left(px(x))
+                .max_w(px((size.0 - EDGE - x).max(1.0)))
         } else {
             let hint = div().absolute().top(px(strip.y + (strip.height - FILE_HINT_HEIGHT) * 0.5));
             if right {
@@ -563,40 +623,36 @@ impl SuperMenuWindow {
     }
 }
 
-trait ClampTo {
-    fn clamp_to(self, size: (f32, f32)) -> Self;
-}
-
-impl ClampTo for Rect {
-    fn clamp_to(self, size: (f32, f32)) -> Self {
-        clamp_rect(self, size)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn docked_browser_prefers_the_right_and_turns_left_at_the_edge() {
-        let size = (1600.0, 900.0);
-        let root = Rect { x: 200.0, y: 160.0, width: 240.0, height: 300.0 };
-        let one = dock_area(root, 1, size);
-        assert_eq!((one.x, one.y, one.width), (root.x + root.width + GAP, 160.0, SINGLE_DOCK_WIDTH));
-        assert_eq!(one.height, (900.0 - EDGE - 160.0_f32).min(DOCK_MAX_HEIGHT));
-        assert_eq!(dock_area(Rect { y: 300.0, ..root }, 1, size).height, 900.0 - EDGE - 300.0);
-        let two = dock_area(root, 2, size);
-        assert_eq!(two.width, SPLIT_DOCK_WIDTH);
-        assert!(split_fits(root, size));
-        // A root near the right edge docks the browser on its left.
-        let right = Rect { x: 1300.0, ..root };
-        let left = dock_area(right, 1, size);
-        assert!(left.x + left.width <= right.x - GAP + 0.5);
-        assert!(left.width >= PANEL_MIN_WIDTH);
-        // A cramped viewport keeps one panel and refuses a split.
-        let small = (900.0, 640.0);
-        assert!(!split_fits(Rect { x: 12.0, ..root }, small));
-        assert_eq!(dock_area(root, 1, (1600.0, 2000.0)).height, DOCK_MAX_HEIGHT);
+    fn browser_stays_centered_and_clear_of_work_area_edges() {
+        for (w, h) in [(640., 440.), (800., 600.), (1160., 700.), (1536., 864.), (2560., 1440.)] {
+            for split in [false, true] {
+                let layout = browser_layout((w, h), split);
+                let frame = layout.frame;
+                assert!(frame.x >= BACKDROP_INSET && frame.y >= BACKDROP_INSET);
+                assert_eq!(frame.x * 2. + frame.width, w);
+                assert_eq!(frame.y * 2. + frame.height, h);
+                assert!(layout.pane_width >= PANE_MIN_WIDTH);
+                assert_eq!(frame.height, (h - BACKDROP_INSET * 2.).min(700.));
+            }
+        }
+    }
+
+    #[test]
+    fn split_uses_the_entire_viewport_and_measures_the_inner_pane() {
+        let normal = browser_layout((1160., 700.), false);
+        assert!(normal.can_split);
+        let split = browser_layout((1160., 700.), true);
+        assert!(!split.stacked && !split.can_split);
+        assert_eq!(2. * (split.pane_width + 2. * PANE_BORDER + PANE_INSET) + PANE_GAP, split.frame.width);
+        assert_eq!(normal.frame.y, split.frame.y);
+        assert!(browser_layout((660., 900.), false).can_split);
+        assert!(browser_layout((660., 900.), true).stacked);
+        assert!(!browser_layout((640., 440.), false).can_split);
     }
 
     #[test]
@@ -690,7 +746,16 @@ pub fn run_visual_fixture() -> anyhow::Result<()> {
                         opened = true;
                     } else if !opened && began.elapsed() >= Duration::from_millis(900) {
                         opened = true;
-                        menu.browse_from_menu("D:\\项目".into(), false, window, cx);
+                        // Exercise the delayed native browsePath route with
+                        // a cascade already painted over the destination.
+                        if smoke {
+                            menu.columns.push(Column::from_page("fixture".into(), "children", 0., &Value::Null));
+                            menu.browser_pending_path = Some("D:\\项目".into());
+                            menu.prepared_category = None;
+                            menu.prepare_category_input(window, cx).expect("open pending browser");
+                        } else {
+                            menu.browse_from_menu("D:\\项目".into(), false, window, cx);
+                        }
                         if split {
                             menu.browse_from_menu("C:\\Users\\demo\\Documents".into(), true, window, cx);
                         }
@@ -708,14 +773,18 @@ pub fn run_visual_fixture() -> anyhow::Result<()> {
                     if smoke && opened && !tested && menu.browser_panels.len() == if split { 2 } else { 1 } {
                         tested = true;
                         let first = menu.browser_panels[0].browser.clone();
+                        let clean_entry = menu.columns.len() == 1 && menu.browser_pending_path.is_none();
                         menu.browse_from_menu("C:\\Users\\demo\\Documents".into(), true, window, cx);
                         let second = menu.browser_panels.last().unwrap().browser.clone();
                         let first_path = first.read(cx).current_path().to_string();
                         let second_path = second.read(cx).current_path().to_string();
                         let capped = { menu.browse_from_menu("D:\\素材".into(), true, window, cx); menu.browser_panels.len() };
+                        let source_preserved = second.read(cx).current_path() == second_path
+                            && first.read(cx).current_path() == "D:\\素材";
+                        let before_suspend = first.read(cx).current_path().to_owned();
                         menu.suspend_browsers(cx);
                         menu.prepare_browsers(window, cx).expect("resume fixture");
-                        let preserved = first.read(cx).current_path() == first_path;
+                        let preserved = first.read(cx).current_path() == before_suspend;
                         let last = menu.browser_panels.last().unwrap().id;
                         menu.close_browser(last, window, cx);
                         let one_left = menu.browser_panels.len() == 1;
@@ -723,13 +792,21 @@ pub fn run_visual_fixture() -> anyhow::Result<()> {
                         menu.close_browser(only, window, cx);
                         smoke_result = json!({"independentPaths": first_path != second_path, "atMostTwoPanels": capped == MAX_BROWSER_PANELS,
                             "retainedAfterSuspend": preserved, "closeOneKeepsOther": one_left, "closingAllReturnsToMenu": !menu.browsing(),
-                            "rootColumnKept": !menu.columns.is_empty()});
+                            "rootColumnKept": !menu.columns.is_empty(), "cleanEntry": clean_entry,
+                            "returnedToLiveMenu": menu.session.as_ref().is_some_and(|key| menu.current(key)) && menu.text_focus_task.is_none(),
+                            "otherPaneKeepsSource": source_preserved});
                         menu.browse_from_menu("D:\\项目".into(), false, window, cx);
                     }
                     menu.maintain_browser_geometry(window, cx);
                     json!({"pid":std::process::id(),"hwnd":platform::hwnd(window).ok().map(|h| h.0 as isize),
                         "clientWidth":f32::from(window.viewport_size().width),"clientHeight":f32::from(window.viewport_size().height),
+                        "sessionCurrent":menu.session.as_ref().is_some_and(|key| menu.current(key)),
                         "root":menu.column_rects.borrow().get(&0).map(|r| json!([r.x, r.y, r.width, r.height])),
+                        "workspace":menu.browsing().then(|| {
+                            let layout = browser_layout((f32::from(window.viewport_size().width), f32::from(window.viewport_size().height)), menu.browser_panels.len() == 2);
+                            let r = layout.frame;
+                            json!({"frame":[r.x,r.y,r.width,r.height], "stacked":layout.stacked, "paneWidth":layout.pane_width})
+                        }),
                         "active":menu.browser_active,"panels":menu.browser_panels.iter().map(|p| json!({"id":p.id,
                             "browser":p.browser.read(cx).diagnostics(cx)})).collect::<Vec<_>>(),
                         "nativeError":platform::take_error(window).ok().flatten(),"smoke":smoke_result,"syntheticFilesystem":true,"isolatedCore":true})

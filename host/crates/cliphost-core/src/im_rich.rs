@@ -74,14 +74,13 @@ pub fn uses_wechat_envelope(raw: &str) -> bool {
 }
 
 pub fn origin_from_process(name: &str) -> ImRichOrigin {
-    let stem = name
+    let file = name
         .rsplit(['\\', '/'])
         .next()
         .unwrap_or(name)
         .trim()
-        .trim_end_matches(".exe")
-        .trim_end_matches(".EXE");
-    match stem.to_ascii_lowercase().as_str() {
+        .to_ascii_lowercase();
+    match file.strip_suffix(".exe").unwrap_or(&file) {
         "qq" | "tim" => ImRichOrigin::Qq,
         "wechat" | "weixin" => ImRichOrigin::WeChat,
         "wxwork" => ImRichOrigin::Wework,
@@ -337,6 +336,63 @@ pub fn build_envelope(
         (QQ_OPEN, QQ_CLOSE)
     };
     format!("{open}{}{close}", fragments.join(&sep))
+}
+
+/// Build from the ordered selection, never the deduplicated file-drop list.
+/// Only insert newlines between records, including when a record is itself rich.
+pub(crate) fn mixed_paste_envelope(
+    items: &[crate::model::ClipRecord],
+    origin: ImRichOrigin,
+) -> Option<String> {
+    use crate::model::ClipKind;
+
+    let mut segments = Vec::new();
+    for item in items {
+        if !segments.is_empty() {
+            segments.push(text_seg("\r\n"));
+        }
+        match item.kind {
+            ClipKind::TextClipItem | ClipKind::HtmlClipItem => {
+                let text = item.body_text.as_deref().filter(|s| !s.is_empty())?;
+                document::validate_xml_chars(text).ok()?;
+                segments.push(text_seg(text));
+            }
+            ClipKind::ImageClipItem => {
+                segments.push(local_image_segment(item.image_path.as_deref()?)?);
+            }
+            ClipKind::FileClipItem if crate::clipboard::file_clip_item_is_single_image(item) => {
+                segments.push(local_image_segment(&item.file_paths[0])?);
+            }
+            ClipKind::QQRichTextItem => {
+                let raw = item.qq_rich_text.as_deref()?;
+                let source = resolve_origin(&item.source_process_name, raw);
+                let doc = ImRichDocument::parse(raw, document_origin(source)).ok()?;
+                let before = segments.len();
+                for node in doc.nodes().iter().filter(|node| !node.is_metadata()) {
+                    segments.push(match node.kind() {
+                        RichNodeKind::Text if node.can_edit_text() => {
+                            document::validate_xml_chars(node.text()).ok()?;
+                            text_seg(node.text())
+                        }
+                        RichNodeKind::Image => local_image_segment(node.path())?,
+                        // Never publish a partial rich representation that hides other content.
+                        _ => return None,
+                    });
+                }
+                if before == segments.len() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(build_envelope(&segments, origin, false))
+}
+
+fn local_image_segment(path: &str) -> Option<ImRichSegment> {
+    document::validate_xml_chars(path).ok()?;
+    crate::storage_core::resources::validate_local_file(Path::new(path)).ok()?;
+    Some(path_seg(ImRichSegmentKind::Image, path))
 }
 
 pub fn rewrite_for_origin(raw: &str, origin: ImRichOrigin) -> String {
@@ -669,15 +725,20 @@ fn already_in_blobs(path: &Path, blobs: &Path) -> bool {
 
 fn segment_to_edit_element(segment: &ImRichSegment, wechat: bool) -> String {
     match segment.kind {
-        ImRichSegmentKind::Text | ImRichSegmentKind::Placeholder => edit_element_xml(
-            if wechat {
-                WECHAT_TYPE_TEXT
-            } else {
-                QQ_TYPE_TEXT
-            },
-            Some(&segment.text),
-            None,
-        ),
+        ImRichSegmentKind::Text | ImRichSegmentKind::Placeholder => {
+            let code = if wechat { WECHAT_TYPE_TEXT } else { QQ_TYPE_TEXT };
+            let mut text = segment.text.as_str();
+            let mut xml = String::new();
+            // QQ and Weixin read only the first CDATA section in an EditElement.
+            // Keep "]]" and ">" in adjacent elements without an item separator.
+            while let Some(index) = text.find("]]>") {
+                let (part, rest) = text.split_at(index + 2);
+                xml.push_str(&edit_element_xml(code, Some(part), None));
+                text = rest;
+            }
+            xml.push_str(&edit_element_xml(code, Some(text), None));
+            xml
+        }
         ImRichSegmentKind::Image => edit_element_xml(
             if wechat {
                 WECHAT_TYPE_IMAGE

@@ -330,14 +330,14 @@ mod win {
                     // The existing verb context preserves the verified external
                     // target even when the clipboard owned focus before the menu.
                     state.host.execute_verb_with_context(
-                        "clip show",
+                        "clip show -t clip",
                         Some(&cliphost_core::verb::VerbRunContext {
                             target_window_handle: external as i64,
                             ..Default::default()
                         }),
                     )?;
                 }
-                SHOW => state.host.request_show(),
+                SHOW => state.host.show_web_route("/clipboard"),
                 FAVORITES => state.host.show_web_route("/favorites"),
                 MAIN => state.host.show_web_route("/main/home"),
                 SUPER_MENU => state.host.request_super_menu()?,

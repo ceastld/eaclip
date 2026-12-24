@@ -1151,6 +1151,12 @@ impl HostState {
     }
 
     pub fn open(paths: AppPaths, api_port: u16) -> Result<Self, String> {
+        Self::open_for_launch(paths, api_port, false)
+    }
+
+    /// Decide visibility before installing input hooks, hotkeys or other
+    /// observers. A sign-in launch has never presented a clipboard window.
+    pub fn open_for_launch(paths: AppPaths, api_port: u16, background: bool) -> Result<Self, String> {
         // Configuration compatibility may write its own migration markers.
         // Reject an unsupported store before allowing any such side effect;
         // do not run legacy AppStore migrations until preferences are valid.
@@ -1161,7 +1167,7 @@ impl HostState {
         // probe. This loader normalizes in memory and performs no writes.
         let _ = load_config(&paths)?;
         crate::storage_v2::check_runtime_database(&paths.db)?;
-        Self::open_with_store(paths, api_port, AppStore::open_unprojected)
+        Self::open_with_store_services(paths, api_port, AppStore::open_unprojected, false, background)
     }
 
     /// Explicit acceptance entry only: a migrated copy never becomes the
@@ -1203,12 +1209,13 @@ impl HostState {
         Ok(AppPaths::from_data_root(root))
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "native-acceptance"))]
     fn open_with_store(
         paths: AppPaths,
         api_port: u16,
         open_store: fn(&std::path::Path) -> Result<AppStore, crate::store::StoreError>,
     ) -> Result<Self, String> {
-        Self::open_with_store_services(paths, api_port, open_store, false)
+        Self::open_with_store_services(paths, api_port, open_store, false, false)
     }
 
     /// Debug-only native rendering against an explicitly validated fixture.
@@ -1221,10 +1228,10 @@ impl HostState {
             return Err("Visual QA requires headless services and a separate port.".into());
         }
         validate_isolated_core_copy_tree(&paths)?;
-        // The validated explicit fixture uses the ordinary store format. The
-        // final flag disables background services and production root memory;
-        // headless mode additionally keeps real hooks and effects disabled.
-        Self::open_with_store_services(paths, api_port, AppStore::open_unprojected, true)
+        // The fixture uses the ordinary store format. QA mode disables
+        // background services and production root memory. Headless mode
+        // additionally keeps real hooks and effects disabled.
+        Self::open_with_store_services(paths, api_port, AppStore::open_unprojected, true, false)
     }
 
     /// Debug keyboard acceptance keeps the real input hooks, but never starts
@@ -1233,7 +1240,7 @@ impl HostState {
     #[cfg(debug_assertions)]
     pub fn open_keyboard_input_qa(paths: AppPaths, api_port: u16) -> Result<Self, String> {
         Self::validate_keyboard_input_qa(&paths, api_port)?;
-        Self::open_with_store_services(paths, api_port, AppStore::open_unprojected, true)
+        Self::open_with_store_services(paths, api_port, AppStore::open_unprojected, true, false)
     }
 
     #[cfg(debug_assertions)]
@@ -1251,6 +1258,7 @@ impl HostState {
         api_port: u16,
         open_store: fn(&std::path::Path) -> Result<AppStore, crate::store::StoreError>,
         keyboard_qa: bool,
+        background: bool,
     ) -> Result<Self, String> {
         let startup = Instant::now();
         #[cfg(test)]
@@ -1344,7 +1352,7 @@ impl HostState {
             let _ = save_clip_config(&paths.configs.join("ClipConfig.json"), &config);
         }
         config.max_item_size = startup_history_limit;
-        let enable_no_focus_mode = config.enable_no_focus_mode;
+        let initial_no_focus_session = !background && config.enable_no_focus_mode;
         let allow_dup = Arc::new(AtomicBool::new(config.allow_duplicate_copy));
         let monitor_on = Arc::new(AtomicBool::new(config.clip_monitor_on));
         let deferred_hidden = Arc::new(Mutex::new(HashSet::new()));
@@ -1511,7 +1519,7 @@ impl HostState {
                 fifo_last_activity: None,
                 fifo_suppress: 0,
                 fifo_generation: 0,
-                window_visible: true,
+                window_visible: !background,
                 text_actions,
                 cloud_logs: Vec::new(),
                 cloud_op: CloudOpProgress::default(),
@@ -1664,8 +1672,8 @@ impl HostState {
                 edge_tucked: false,
                 clipboard_motion_generation: 0,
                 foreground_is_host_related: false,
-                has_host_fake_focus: enable_no_focus_mode,
-                no_focus_session_active: enable_no_focus_mode,
+                has_host_fake_focus: initial_no_focus_session,
+                no_focus_session_active: initial_no_focus_session,
                 clipboard_keyboard_mode: ClipboardKeyboardMode::Full,
                 clipboard_search_active: false,
                 native_history_shortcuts_enabled: false,
@@ -3225,11 +3233,7 @@ impl HostState {
             if owned.len() == 1 {
                 crate::paste::prepare_copy_record(&owned[0], &copy_opts)
             } else {
-                let (text, files) = crate::ole_drag::multi_items_text_and_files(&owned);
-                if text.is_empty() && files.is_empty() {
-                    return Err("Operation failed.".into());
-                }
-                crate::clipboard_payload::prepare_text_and_files(&text, &files)
+                crate::clipboard_payload::prepare_multi_paste(&owned, copy_opts.plain_text)
             }
         })?;
         for item in items {
@@ -7034,6 +7038,9 @@ impl HostState {
     /// C# `LanShareDiscoveryService` 10s timer: expire unpaired UDP peers, then HTTPS presence.
     pub fn lan_on_discovery_tick(&self) {
         if self.require_external_effects("poll LAN discovery").is_err() { return; }
+        if let Some(mut receiver) = self.lan_receiver().try_lock() {
+            receiver.sweep_inactive();
+        }
         {
             let mut lan = self.lan.lock();
             lan.expire_unpaired_discovered();
@@ -7375,8 +7382,9 @@ impl HostState {
             if target.exists() {
                 target = month.join(format!("{}-{}", attachment.id, name));
             }
-            std::fs::rename(source, &target).or_else(|_| std::fs::copy(source, &target).map(|_| ()))
-                .map_err(|e| e.to_string())?;
+            if target.exists() || std::fs::rename(source.as_ref(), &target).is_err() {
+                target = crate::storage_core::resources::publish_copy_compatible(source, &month, &name)?;
+            }
             attachments.push(json!({
                 "id": attachment.id,
                 "name": name,
@@ -7408,7 +7416,6 @@ impl HostState {
         self.store().lock()
             .insert_lan_message(&session.request.id, &conversation_id, &payload.to_string())
             .map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_dir_all(session.folder);
         self.inner.lock().capture.push(
             crate::lan::SHARE_CHANGED_EVENT,
             json!({ "messageId": message_id, "conversationId": conversation_id }),
@@ -12848,11 +12855,27 @@ impl HostState {
         line: &str,
         ctx: Option<&crate::verb::VerbRunContext>,
     ) -> Result<Value, String> {
-        use crate::verb::{verb_ok, HostVerb};
+        use crate::verb::{verb_ok, HostVerb, VerbAction};
+        let verb = crate::verb::parse_line(line)?;
+        // Quicker may auto-run after Windows startup or a manual invocation.
+        // Do not toggle an existing session, expand a tucked/folded window,
+        // or leave navigation and focus requests for the user's first show.
+        if ctx.is_some_and(|context| context.is_automatic_run) {
+            let activation = match &verb {
+                HostVerb::Clip { action, .. } => Some(action),
+                HostVerb::Favor { action, id, .. } if id.is_empty() => Some(action),
+                _ => None,
+            };
+            if let Some(action @ (VerbAction::Show | VerbAction::Toggle | VerbAction::ShowOrHide)) = activation {
+                return Ok(verb_ok(json!({
+                    "action": action.as_str(), "shown": false, "skipped": "autorun"
+                })));
+            }
+        }
         if let Some(hwnd) = ctx.map(|c| c.target_window_handle).filter(|&h| h != 0) {
             self.inner.lock().last_non_host_fg = hwnd as isize;
         }
-        match crate::verb::parse_line(line)? {
+        match verb {
             HostVerb::Empty => Ok(verb_ok(json!({}))),
             HostVerb::Search { action, source } => self.execute_ceabox_verb(action, source, ctx),
             HostVerb::Clip {
@@ -12993,11 +13016,18 @@ impl HostState {
     /// `focusSearch` is on when the verb asked for it, or when no-focus mode is off.
     fn queue_clip_window_nav(&self, tab: &str, focus_search: bool) {
         let mut inner = self.inner.lock();
-        let route = clip_show_web_route(
-            tab,
-            focus_search,
-            inner.config.enable_no_focus_mode,
-        );
+        // Remember only the primary tab. Replaying a full route could reopen a
+        // collection draft, select an old item or steal focus from the paste target.
+        let tab = if inner.config.remember_clipboard_tab
+            && (tab.is_empty() || tab.eq_ignore_ascii_case("none"))
+            && inner.ui.clipboard_route.strip_prefix("/favorites")
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with(['/', '?', '#']))
+        {
+            "favor"
+        } else {
+            tab
+        };
+        let route = clip_show_web_route(tab, focus_search, inner.config.enable_no_focus_mode);
         inner.ui.pending_nav.insert("clipboard", route);
     }
 
@@ -16979,6 +17009,9 @@ fn merge_config(cfg: &mut ClipConfigDto, params: &Value) {
     if let Some(v) = take_bool(params, "useWinVShortcut", "UseWinVShortcut") {
         cfg.use_win_v_shortcut = v;
     }
+    if let Some(v) = take_bool(params, "rememberClipboardTab", "RememberClipboardTab") {
+        cfg.remember_clipboard_tab = v;
+    }
     if let Some(v) = take_bool(params, "pasteWithNewLine", "PasteWithNewLine") {
         cfg.paste_with_new_line = v;
     }
@@ -17668,7 +17701,7 @@ mod tests {
         // this nonblocking hint conservatively return true during assertions.
         let host = HostState::open_with_store_services(
             AppPaths::from_data_root(root.path().join("BetterClipTauri")),
-            29065, AppStore::open_unprojected, true,
+            29065, AppStore::open_unprojected, true, false,
         ).unwrap();
         host.window_hide();
         host.inner.lock().chrome.clear();
@@ -20147,25 +20180,36 @@ mod tests {
     }
 
     #[test]
-    fn clip_show_automatic_run_uses_na_location_like_csharp() {
+    fn automatic_run_does_not_move_or_expand_an_existing_clipboard() {
         crate::clipboard::force_headless(true);
         std::env::set_var("CLIPHOST_TAURI_HEADLESS", "1");
         let dir = tempdir().unwrap();
         let host = HostState::open(AppPaths::from_data_root(dir.path().join("BetterClipTauri")), 28965).unwrap();
-        host.execute_verb("clip show").unwrap();
-        assert_eq!(host.inner.lock().ui.pending_show_loc, None);
-
+        host.execute_verb("clip show --loc m2").unwrap();
+        while host.take_chrome_command().is_some() {}
         let auto = crate::verb::VerbRunContext {
             is_automatic_run: true,
+            target_window_handle: 88,
             ..Default::default()
         };
-        host.execute_verb_with_context("clip show", Some(&auto)).unwrap();
-        assert_eq!(host.inner.lock().ui.pending_show_loc.as_deref(), Some("NA"));
-        assert_eq!(host.place_main_window(200, 100), None);
-
-        host.execute_verb_with_context("clip show --loc m2", Some(&auto))
-            .unwrap();
-        assert_eq!(host.inner.lock().ui.pending_show_loc.as_deref(), Some("m2"));
+        for (tucked, folded) in [(false, false), (true, false), (false, true)] {
+            {
+                let mut inner = host.inner.lock();
+                inner.edge_tucked = tucked;
+                inner.is_collapsed = folded;
+                inner.last_non_host_fg = 77;
+            }
+            for cmd in ["clip show", "clip toggle", "clip show_or_hide --loc m1", "favor show"] {
+                let result = host.execute_verb_with_context(cmd, Some(&auto)).unwrap();
+                assert_eq!(result["skipped"], "autorun", "{cmd}");
+                assert!(host.take_chrome_command().is_none());
+                let inner = host.inner.lock();
+                assert!(inner.window_visible);
+                assert_eq!((inner.edge_tucked, inner.is_collapsed), (tucked, folded));
+                assert_eq!(inner.last_non_host_fg, 77);
+                assert_eq!(inner.ui.pending_show_loc.as_deref(), Some("m2"));
+            }
+        }
 
         let targeted = crate::verb::VerbRunContext {
             target_window_handle: 99,
@@ -20176,25 +20220,36 @@ mod tests {
     }
 
     #[test]
-    fn clip_show_automatic_run_skips_show_when_host_closed_like_csharp() {
+    fn background_launch_stays_private_until_an_explicit_toggle() {
         crate::clipboard::force_headless(true);
         std::env::set_var("CLIPHOST_TAURI_HEADLESS", "1");
         let dir = tempdir().unwrap();
-        let host = HostState::open(AppPaths::from_data_root(dir.path().join("BetterClipTauri")), 28965).unwrap();
-        host.inner.lock().window_visible = false;
-        while host.take_chrome_command().is_some() {}
+        let host = HostState::open_for_launch(
+            AppPaths::from_data_root(dir.path().join("BetterClipTauri")), 28965, true,
+        ).unwrap();
         let auto = crate::verb::VerbRunContext {
             is_automatic_run: true,
             ..Default::default()
         };
-        host.execute_verb_with_context("clip show", Some(&auto)).unwrap();
-        assert_eq!(host.inner.lock().window_visible, false);
-        assert_eq!(host.inner.lock().is_collapsed, false);
-        assert_eq!(host.take_pending_nav("clipboard").as_deref(), Some("/clipboard"));
-        assert!(
-            host.take_chrome_command().is_none(),
-            "C# ShowWindow returns before Show when automatic-run and IsWindowOpen is false"
-        );
+        for mode in ["Hide", "Fold", "EdgeHide"] {
+            host.inner.lock().config.dismiss_behavior = mode.into();
+            for cmd in ["clip show", "clip toggle", "clip show_or_hide", "favor toggle"] {
+                let result = host.execute_verb_with_context(cmd, Some(&auto)).unwrap();
+                assert_eq!(result["shown"], false);
+                host.set_pointer_in_host(true);
+                host.poll_hide();
+                let snapshot = host.hide_snapshot();
+                assert!(!snapshot.visible && !snapshot.is_collapsed);
+                assert!(!snapshot.no_focus_session_active && !snapshot.has_fake_focus);
+                assert!(host.take_pending_nav("clipboard").is_none());
+                assert!(host.take_chrome_command().is_none(), "unexpected window work for {mode} {cmd}");
+            }
+        }
+        assert!(host.inner.lock().config.clip_monitor_on);
+        assert_eq!(host.execute_verb("clip toggle").unwrap()["shown"], true);
+        assert!(host.native_clipboard_list_presented());
+        assert!(host.take_pending_nav("clipboard").is_some());
+        assert_eq!(host.inner.lock().config.dismiss_behavior, "EdgeHide");
     }
 
     #[test]

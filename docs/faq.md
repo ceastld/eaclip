@@ -10,11 +10,11 @@
 
 ## 应该下载 x64 还是 ARM64？
 
-按 Windows 系统架构选择：Intel / AMD 电脑选 x64，Windows on ARM 电脑选 ARM64。详见 [安装与配置](install.md#选哪种架构)。
+当前常规发布提供 Windows x64 包，适用于 Intel / AMD 64 位电脑。历史 ARM64 包已停止更新，详见[下载架构](install.md#下载架构)。
 
 ## 怎么看自己的版本？
 
-主窗口 → **帮助** 里的"软件信息"页显示当前运行的版本。Quicker 安装版的程序在 `%LOCALAPPDATA%\Programs\ClipHostRust`。
+打开主窗口的 **帮助**，在 **软件核心** 里查看 EaClip 旁的版本号。反馈问题时可以点击 **复制版本信息**，再把它粘贴到问题描述里。也可以在 **关于与更新** 查看当前版本和安装位置。
 
 ## 便携包解压后打不开
 
@@ -26,8 +26,8 @@
 ## 启动失败或闪退
 
 1. 启动错误或程序崩溃（Rust panic）时会弹出原生错误框，显示原因、诊断日志位置和栈摘要；按 `Ctrl` + `C` 可复制内容。
-2. 双击便携包里的 `Start-ClipHostDiagnostics.cmd`（Quicker 安装版的程序目录通常是 `%LOCALAPPDATA%\Programs\ClipHostRust`）。诊断结束后把提示的反馈 ZIP 和复现说明一起发送。
-3. 诊断输出在 `%LOCALAPPDATA%\ClipHostRust\diagnostics`，**不会自动上传**；不采集剪贴板正文、历史 / 收藏数据库、账号凭据或完整配置，但日志里可能含本机路径，发送前可自行查看。
+2. 双击便携包里的 `Start-ClipHostDiagnostics.cmd`（Quicker 安装版的程序目录通常是 `%LOCALAPPDATA%\Programs\ClipHostRust`）。诊断结束后，按[问题反馈](#问题反馈)中的说明提交复现步骤。
+3. 诊断输出在 `%LOCALAPPDATA%\ClipHostRust\diagnostics`，**不会自动上传**；不采集剪贴板正文、历史 / 收藏数据库、账号凭据或完整配置，但日志里可能含本机路径，公开前请检查并移除隐私信息。
 4. 程序日志在数据文件夹的 `logs` 子目录里。
 
 已有 EaClip 进程时，诊断只采集现况，不会重启或结束它。
@@ -38,7 +38,7 @@
 
 ## 杀毒软件（如卡巴斯基）报毒
 
-0.31.15 起已移除文件对话框导航时向其它进程加载 DLL 的做法，并限制本地接口的浏览器访问来源；发布前会对原始 ZIP 做 Defender 扫描。但程序**尚未配置可信发布者代码签名**，也尚未取得卡巴斯基复测确认，不能保证所有安全软件都不再告警。请从 [eaclip Releases](https://github.com/ceastld/eaclip/releases) 或 Quicker 动作获取程序，并可用 SHA-256 核对。
+0.31.15 起已移除文件对话框导航时向其它进程加载 DLL 的做法，并限制本地接口的浏览器访问来源；发布前会对原始 ZIP 做 Defender 扫描。但程序**尚未配置可信发布者代码签名**，也尚未取得卡巴斯基复测确认，不能保证所有安全软件都不再告警。请从 [EaClip Releases](https://github.com/ceastld/eaclip/releases) 或 Quicker 动作获取程序，并可用 SHA-256 核对。
 
 ## 升级会丢数据吗？
 
@@ -58,7 +58,7 @@
 
 ## 提示"旧数据库格式不受支持"
 
-请通过 [反馈仓库](https://github.com/QuickerHub/cea-action-issues/issues) 联系作者。作者可按需提供只读的结构采集脚本 `Get-ClipHostStorageSchema.cmd`：只读取表名和列名，不读取内容、不修改数据库。
+请在 [EaClip Issues](https://github.com/ceastld/eaclip/issues) 提交错误提示，无需上传数据库。作者可按需提供只读的结构采集脚本 `Get-ClipHostStorageSchema.cmd`。它只读取表名和列名，不读取内容，也不修改数据库。
 
 ## 快捷键没反应
 
@@ -66,6 +66,19 @@
 - 到 **设置 → 快捷键与唤起** / **设置 → 便捷粘贴** 查看该快捷键是否被留空，或是否提示与其它快捷键 / 软件冲突。
 - `Win` + `V` 需要开启"使用 Win+V 打开剪贴板"并**重启 Windows 资源管理器**。
 - 列表里的 `A` / `B` / `C`、`M` 等按键在当前版本不存在，见 [快捷键 · 当前版本没有的按键](hotkeys.md#当前版本没有的按键)。
+
+## 按行拆分后，怎么看哪些行已经粘贴过？
+
+从 0.32.22 起，右键多行文本选择 **按行拆分**，每条新记录左侧都会显示红色细条。从历史列表粘贴某一行后，只有该行变成浅蓝色，即使两行内容相同也能区分。每条标记从该条记录最后一次操作起保留 10 分钟，无需单独开启。
+
+如果设置了「单击复制、双击粘贴」，请双击要粘贴的行。单击只复制，不会变蓝。旧版用户可在剪贴板的 [关于与更新](settings.md#关于与更新) 中检查更新。
+
+## 为什么开机后会弹出剪贴板历史？怎么静默启动？
+
+Quicker 启动时自动运行「剪贴板」动作，相当于手动点了一次动作，会打开原本隐藏的历史面板。要让剪贴板在登录 Windows 后只在后台记录，按以下两步设置。
+
+1. 在 Quicker 设置中找到「自动运行动作」（2.0 位于「自动触发」下），停用或删除「启动后运行」里的「剪贴板」任务。保留面板上的动作和 Quicker 自身的开机启动设置。
+2. 右键点击「剪贴板」动作，选择 **设置 → 启动与外观 → 启动与权限**，开启 [开机自启](install.md#开机自启与权限)。下次登录时面板会保持隐藏，需要时再点击动作或按快捷键打开。
 
 ## 暂停记录能定时吗？
 
@@ -87,11 +100,11 @@
 
 现在统一使用 [剪贴板](https://getquicker.net/Sharedaction?code=9ec53d43-5539-4571-6886-08d8c752bfcb)。已安装同名动作的用户可以在 Quicker 里直接更新。剪贴板 pre、剪贴板 n10 和超级菜单 n10 已归档，原用户可以换用「剪贴板」。超级菜单在新动作的右键菜单中打开。
 
-退出正在运行的 Legacy 旧版后再切换。首次启动会检测可用的旧数据目录，详情见 [安装与配置](install.md#数据位置)。以后通过 eaclip 的「关于与更新」安装软件更新。
+退出正在运行的 Legacy 旧版后再切换。首次启动会检测可用的旧数据目录，详情见 [安装与配置](install.md#数据位置)。以后通过 EaClip 的「关于与更新」安装软件更新。
 
 ## 旧版（0.30.x，.NET）报错怎么办？
 
-0.30.x 是旧的 .NET + WebView 版本，已结束维护。可以通过 [剪贴板](https://getquicker.net/Sharedaction?code=9ec53d43-5539-4571-6886-08d8c752bfcb) 或 [eaclip Releases](https://github.com/ceastld/eaclip/releases/latest) 安装 Rust 版。旧版报错见 [已知问题 · 旧版](known-issues.md#旧版030x问题)。
+0.30.x 是旧的 .NET + WebView 版本，已结束维护。可以通过 [剪贴板](https://getquicker.net/Sharedaction?code=9ec53d43-5539-4571-6886-08d8c752bfcb) 或 [EaClip Releases](https://github.com/ceastld/eaclip/releases/latest) 安装 Rust 版。旧版报错见 [已知问题 · 旧版](known-issues.md#旧版030x问题)。
 
 ## 和"BetterClip（Ctrl+Alt+V）"是什么关系？
 
@@ -99,4 +112,8 @@
 
 ## 问题反馈
 
-[QuickerHub/cea-action-issues](https://github.com/QuickerHub/cea-action-issues/issues)。反馈时请附版本号、Windows 版本、x64 / ARM64、复现步骤；需要时附诊断 ZIP。**不要公开贴含隐私的剪贴板内容。**
+请到 [EaClip Issues](https://github.com/ceastld/eaclip/issues) 搜索已有问题。找到相同问题时可直接补充信息，没找到时可新建 Issue。功能建议也在这里提交。
+
+报告故障时，请附上 EaClip 版本、Windows 版本、系统架构（x64 或 ARM64）、复现步骤和错误提示。
+
+**Issue 公开可见。** 请勿粘贴含隐私的剪贴板内容。如需附上截图、日志或诊断 ZIP，请先移除敏感信息。

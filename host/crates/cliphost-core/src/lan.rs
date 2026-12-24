@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+#[path = "lan_receive_cache.rs"]
+mod receive_cache;
+
 pub const PROTOCOL: &str = "cea-clip-link";
 pub const PROTOCOL_VERSION: i32 = 1;
 pub const ALL_CONVERSATION_ID: &str = "all";
@@ -647,8 +650,8 @@ pub struct ReceiveSession {
     pub sender_device_id: String,
     pub request: LanPrepareMessageRequest,
     pub folder: PathBuf,
-    pub uploaded: HashMap<String, PathBuf>,
-    pub created_at: Instant,
+    pub uploaded: HashMap<String, Arc<tempfile::TempPath>>,
+    last_activity: Instant,
 }
 
 pub fn fixed_time_eq_hex(a: &str, b: &str) -> bool {
@@ -1118,11 +1121,12 @@ impl LanRuntime {
 pub struct LanReceiver {
     sessions: HashMap<String, ReceiveSession>,
     lan_root: PathBuf,
+    last_sweep: Option<Instant>,
 }
 
 impl LanReceiver {
     pub fn new(lan_root: PathBuf) -> Self {
-        Self { sessions: HashMap::new(), lan_root }
+        Self { sessions: HashMap::new(), lan_root, last_sweep: None }
     }
 
     fn session_key(device_id: &str, message_id: &str) -> String {
@@ -1141,7 +1145,8 @@ impl LanReceiver {
         }
         validate_prepare(&request, auth_device, max_file_size)?;
         let key = Self::session_key(auth_device, &request.id);
-        if let Some(existing) = self.sessions.get(&key) {
+        if let Some(existing) = self.sessions.get_mut(&key) {
+            existing.last_activity = Instant::now();
             let required: Vec<String> = request
                 .attachments
                 .iter()
@@ -1154,21 +1159,20 @@ impl LanReceiver {
                 "requiredAttachmentIds": required,
             }));
         }
-        let folder = self
-            .lan_root
-            .join("Temp")
-            .join(safe_identifier(auth_device)?)
-            .join(safe_identifier(&request.id)?);
+        safe_identifier(auth_device)?;
+        let folder = self.lan_root.join("Temp");
         #[cfg(test)]
         crate::host::lan_receive_tests::before_receive_io();
-        let _ = std::fs::create_dir_all(&folder);
+        if !request.attachments.is_empty() {
+            crate::storage_core::resources::ensure_directory(&folder).map_err(|e| format!("io:{e}"))?;
+        }
         let session = ReceiveSession {
             session_id: Uuid::new_v4().simple().to_string(),
             sender_device_id: auth_device.to_string(),
             request: request.clone(),
             folder,
             uploaded: HashMap::new(),
-            created_at: Instant::now(),
+            last_activity: Instant::now(),
         };
         let required: Vec<String> = request.attachments.iter().map(|a| a.id.clone()).collect();
         let session_id = session.session_id.clone();
@@ -1218,12 +1222,9 @@ impl LanReceiver {
         if !fixed_time_eq_hex(&attachment.sha256, &actual) {
             return Err("附件 SHA-256 校验失败。".into());
         }
-        let path = session.folder.join(format!("{}.part", attachment_id));
-        if let Err(err) = std::fs::write(&path, body) {
-            let _ = std::fs::remove_file(&path);
-            return Err(format!("io:{err}"));
-        }
-        session.uploaded.insert(attachment.id, path);
+        let path = receive_cache::write_part(&session.folder, body).map_err(|e| format!("io:{e}"))?;
+        session.uploaded.insert(attachment.id, Arc::new(path));
+        session.last_activity = Instant::now();
         Ok(())
     }
 
@@ -1253,7 +1254,7 @@ impl LanReceiver {
         if let Some(session) = self.sessions.remove(&Self::session_key(auth_device, message_id)) {
             #[cfg(test)]
             crate::host::lan_receive_tests::before_receive_io();
-            let _ = std::fs::remove_dir_all(session.folder);
+            drop(session);
         }
     }
 }

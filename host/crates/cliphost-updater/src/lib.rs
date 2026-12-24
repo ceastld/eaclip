@@ -1,10 +1,13 @@
 //! Explicit, verified updates for the native Windows release. No background installs.
 //! The helper is the *currently installed* executable copied outside the replacement
 //! set. It cannot replace files until both the safe-exit token and process exit exist.
+mod cleanup;
 mod download;
 mod install;
 mod package;
 mod platform;
+#[cfg(any(windows, test))]
+mod quicker_cache;
 
 use package::{validate_installed, Version};
 use serde::{Deserialize, Serialize};
@@ -93,6 +96,8 @@ pub struct PreparedUpdate {
     pub log_path: PathBuf,
     pub(crate) plan_sha256: String,
     pub(crate) session: Arc<Mutex<Option<String>>>,
+    // A cancelled exit may retry with the very same validated payload.
+    pub(crate) _lease: Arc<fs::File>,
 }
 
 pub struct UpdateService {
@@ -174,6 +179,15 @@ impl UpdateService {
     }
 
     fn check_inner(&self) -> Result<UpdateSnapshot> {
+        // Runs on startup and subsequent checks, even when the network is down.
+        // If Quicker or the install helper is busy, retry at the next check.
+        #[cfg(windows)]
+        if !cfg!(debug_assertions) && self.config.allow_install && self.snapshot().install_allowed {
+            if let Ok(_gate) = platform::InstallGate::try_startup() {
+                install::cleanup::maintain(&self.snapshot().install_path);
+                quicker_cache::maintain(&self.config);
+            }
+        }
         let release = download::check_official_release()?;
         self.record_release(release)
     }
@@ -202,18 +216,30 @@ impl UpdateService {
     }
 
     pub fn download_and_prepare(&self) -> Result<PreparedUpdate> {
+        self.download_and_prepare_with_progress(|_, _| {})
+    }
+
+    /// Reports phase changes and download percentages on the worker thread.
+    /// A missing percentage means the transfer has no measurable progress yet.
+    pub fn download_and_prepare_with_progress(
+        &self,
+        progress: impl FnMut(UpdatePhase, Option<u8>),
+    ) -> Result<PreparedUpdate> {
         let _busy = self
             .operation
             .try_lock()
             .map_err(|_| invalid("已有更新操作正在进行"))?;
-        let result = self.prepare_inner();
+        let result = self.prepare_inner(progress);
         if let Err(error) = &result {
             self.fail(error);
         }
         result
     }
 
-    fn prepare_inner(&self) -> Result<PreparedUpdate> {
+    fn prepare_inner(
+        &self,
+        mut progress: impl FnMut(UpdatePhase, Option<u8>),
+    ) -> Result<PreparedUpdate> {
         if !self.snapshot().install_allowed {
             return Err(invalid(
                 "当前为开发实例或程序目录校验未通过，请使用正式安装版更新",
@@ -243,20 +269,29 @@ impl UpdateService {
         } else {
             fs::create_dir(&stages)?;
         }
-        let stage = stages.join(uuid::Uuid::new_v4().to_string());
-        fs::create_dir(&stage)?;
-        self.set_phase(UpdatePhase::Downloading, "正在下载更新…");
-        let archive = stage.join("package.zip");
-        download::download_archive(&release, &archive, |downloaded, total| {
-            let mut state = lock(&self.snapshot);
-            state.downloaded_bytes = downloaded;
-            state.total_bytes = total;
+        #[cfg(windows)]
+        if let Ok(_gate) = platform::InstallGate::try_startup() {
+            install::cleanup::maintain(root);
+        }
+        let prepared = install::cleanup::with_stage(&stages, |stage, lease| {
+            self.set_phase(UpdatePhase::Downloading, "正在下载更新…");
+            let archive = stage.join("package.zip");
+            download::download_archive(&release, &archive, |downloaded, total| {
+                let mut state = lock(&self.snapshot);
+                state.downloaded_bytes = downloaded;
+                state.total_bytes = total;
+                drop(state);
+                progress(UpdatePhase::Downloading, download_percent(downloaded, total));
+            })?;
+            self.set_phase(UpdatePhase::Verifying, "正在校验更新包…");
+            progress(UpdatePhase::Verifying, None);
+            let manifest =
+                package::extract_archive(&archive, &stage.join("payload"), &release.version)?;
+            let _ = fs::remove_file(archive);
+            install::prepare(&self.config, stage, &manifest, lease)
         })?;
-        self.set_phase(UpdatePhase::Verifying, "正在校验更新包…");
-        let payload = stage.join("payload");
-        let manifest = package::extract_archive(&archive, &payload, &release.version)?;
-        let prepared = install::prepare(&self.config, &stage, &manifest)?;
         self.set_phase(UpdatePhase::Ready, "更新已校验，正在准备安全重启…");
+        progress(UpdatePhase::Ready, None);
         Ok(prepared)
     }
 
@@ -295,6 +330,11 @@ impl UpdateService {
     fn fail(&self, error: &UpdateError) {
         self.set_phase(UpdatePhase::Error, &error.to_string());
     }
+}
+
+fn download_percent(downloaded: u64, total: Option<u64>) -> Option<u8> {
+    let total = total.filter(|&size| size > 0 && downloaded > 0)?;
+    Some((u128::from(downloaded.min(total)) * 100 / u128::from(total)) as u8)
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

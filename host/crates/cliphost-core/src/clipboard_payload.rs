@@ -425,6 +425,51 @@ pub(crate) fn prepare_text_and_files(
     text_and_files_payload(text, paths)?.prepare()
 }
 
+/// Only direct multi-paste has a destination. Copy, dragging, and explicit
+/// plain-text paste keep their original, target-independent representations.
+pub(crate) fn prepare_multi_paste(
+    items: &[ClipRecord],
+    plain_only: bool,
+) -> Result<PreparedClipboard, String> {
+    for item in items {
+        require_output_projection(item)?;
+    }
+    if clipboard::is_headless() {
+        let (text, files) = crate::ole_drag::multi_items_text_and_files(items);
+        if text.is_empty() && files.is_empty() {
+            return Err("Operation failed.".into());
+        }
+        return Ok(PreparedClipboard::default());
+    }
+    multi_paste_payload(items, plain_only, || clipboard::foreground_target().0)?.prepare()
+}
+
+fn multi_paste_payload(
+    items: &[ClipRecord],
+    plain_only: bool,
+    target_process: impl FnOnce() -> String,
+) -> Result<Payload, String> {
+    use crate::im_rich::{self, ImRichOrigin};
+
+    let (text, files) = crate::ole_drag::multi_items_text_and_files(items);
+    let mut payload = text_and_files_payload(&text, &files)?;
+    if plain_only || text.is_empty() || files.is_empty() {
+        return Ok(payload);
+    }
+    // QQ and Weixin choose the images alone from CF_HDROP + CF_UNICODETEXT.
+    // Both prefer their own rich format when all three are present.
+    let origin = im_rich::origin_from_process(&target_process());
+    let format = match origin {
+        ImRichOrigin::Qq => "QQ_Unicode_RichEdit_Format",
+        ImRichOrigin::WeChat | ImRichOrigin::Wework => "WeChat_RichEdit_Format",
+        ImRichOrigin::Unknown => return Ok(payload),
+    };
+    if let Some(xml) = im_rich::mixed_paste_envelope(items, origin) {
+        payload.utf8(format, &xml);
+    }
+    Ok(payload)
+}
+
 fn text_and_files_payload(text: &str, paths: &[String]) -> Result<Payload, String> {
     let mut payload = Payload::default();
     let existing = clipboard::copy_files_existing(paths);
@@ -930,6 +975,113 @@ mod tests {
         item.kind = ClipKind::ImageClipItem;
         item.image_path = Some(path.display().to_string());
         item
+    }
+
+    #[test]
+    fn multi_paste_preserves_order_and_duplicates_alongside_standard_formats() {
+        use crate::im_rich::{parse_segments, ImRichOrigin};
+        let dir = isolated_payload_root();
+        let path = dir.path().join("图 & 1.png");
+        std::fs::write(&path, b"fixture").unwrap();
+        let image = image_record(&path);
+        let first = "甲 & <xml> ]]> 🦀";
+        let mut html = ClipRecord::new_text("乙", "browser");
+        html.kind = ClipKind::HtmlClipItem;
+        html.html_data = Some("<b>乙</b>".into());
+        let items = [image.clone(), ClipRecord::new_text(first, "editor"), image, html];
+        let (text, paths) = crate::ole_drag::multi_items_text_and_files(&items);
+        assert_eq!(paths.len(), 1);
+        assert_eq!(text, format!("{first}\r\n乙"));
+        let standard = text_and_files_payload(&text, &paths).unwrap();
+        for (process, format, origin, code) in [
+            (r"C:\Tencent\QQ.Exe", "QQ_Unicode_RichEdit_Format", ImRichOrigin::Qq, 3),
+            ("Weixin.exe", "WeChat_RichEdit_Format", ImRichOrigin::WeChat, 1),
+            ("WeChat", "WeChat_RichEdit_Format", ImRichOrigin::WeChat, 1),
+            ("WXWork.EXE", "WeChat_RichEdit_Format", ImRichOrigin::Wework, 1),
+        ] {
+            let payload = multi_paste_payload(&items, false, || process.to_owned()).unwrap();
+            assert_eq!(payload.0.len(), 3);
+            assert_eq!(payload.0[..2], standard.0);
+            let xml = published_rich(&payload, format);
+            assert_eq!(xml.matches(&format!("type=\"{code}\" filepath=")).count(), 2);
+            assert!(xml.contains("图 &amp; 1.png"));
+            let parts = parse_segments(xml, origin);
+            assert_eq!(parts.len(), 8);
+            assert_eq!(parts[0].path, paths[0]);
+            assert_eq!(parts[2].text, "甲 & <xml> ]]");
+            assert_eq!(parts[3].text, "> 🦀");
+            assert_eq!(parts[5].path, paths[0]);
+            assert_eq!(parts[7].text, "乙");
+            for i in [1, 4, 6] {
+                assert_eq!(parts[i].text, "\r\n");
+            }
+        }
+    }
+
+    #[test]
+    fn multi_paste_keeps_inline_images_within_a_rich_record() {
+        use crate::im_rich::{parse_segments, ImRichOrigin};
+        let dir = isolated_payload_root();
+        let path = dir.path().join("a.png");
+        std::fs::write(&path, b"fixture").unwrap();
+        let xml = format!(
+            r#"<QQRichEditFormat><Info version="1001"/><EditElement type="0">A</EditElement><EditElement type="3" filepath="{}"/><EditElement type="0">B</EditElement></QQRichEditFormat>"#,
+            path.display()
+        );
+        let rich = rich_record(&xml, "QQ.exe");
+        let mut file = ClipRecord::new_text("", "explorer");
+        file.kind = ClipKind::FileClipItem;
+        file.file_paths = vec![path.display().to_string()];
+        let payload = multi_paste_payload(&[rich, file], false, || "Weixin".into()).unwrap();
+        let xml = published_rich(&payload, "WeChat_RichEdit_Format");
+        let parts = parse_segments(xml, ImRichOrigin::WeChat);
+        assert_eq!(parts.len(), 5);
+        assert_eq!(parts[0].text, "A");
+        assert_eq!(parts[1].path, path.to_string_lossy());
+        assert_eq!(parts[2].text, "B");
+        assert_eq!(parts[3].text, "\r\n");
+        assert_eq!(parts[4].path, path.to_string_lossy());
+    }
+
+    #[test]
+    fn multi_paste_does_not_replace_generic_or_incomplete_selections() {
+        let dir = isolated_payload_root();
+        let path = dir.path().join("one.png");
+        std::fs::write(&path, b"fixture").unwrap();
+        let text = ClipRecord::new_text("text", "QQ.exe");
+        let image = image_record(&path);
+        let mixed = [text.clone(), image.clone()];
+        let standard = |items: &[ClipRecord]| {
+            let (text, paths) = crate::ole_drag::multi_items_text_and_files(items);
+            text_and_files_payload(&text, &paths).unwrap().0
+        };
+        for process in ["", "QQBrowser.exe", "NotWeixin.exe", "explorer.exe"] {
+            let payload = multi_paste_payload(&mixed, false, || process.to_owned()).unwrap();
+            assert_eq!(payload.0, standard(&mixed));
+        }
+        let no_lookup = || panic!("no target needed");
+        assert_eq!(multi_paste_payload(&mixed, true, no_lookup).unwrap().0, standard(&mixed));
+        for items in [[text.clone(), text.clone()], [image.clone(), image.clone()]] {
+            assert_eq!(multi_paste_payload(&items, false, no_lookup).unwrap().0, standard(&items));
+        }
+        let file_path = dir.path().join("a.txt");
+        std::fs::write(&file_path, b"content").unwrap();
+        let mut file = ClipRecord::new_text("", "explorer");
+        file.kind = ClipKind::FileClipItem;
+        file.file_paths = vec![file_path.display().to_string()];
+        for extra in [
+            file,
+            image_record(&dir.path().join("missing.png")),
+            ClipRecord::new_text("bad\u{1}xml", "fixture"),
+            rich_record("<QQRichEditFormat><Unknown/></QQRichEditFormat>", "QQ"),
+        ] {
+            let items = [text.clone(), extra, image.clone()];
+            let payload = multi_paste_payload(&items, false, || "qq.exe".into()).unwrap();
+            assert_eq!(payload.0, standard(&items));
+        }
+        let mut canonical = image;
+        canonical.storage_revision = Some("core2:synthetic".into());
+        assert!(prepare_multi_paste(&[text, canonical], false).is_err());
     }
 
     #[test]

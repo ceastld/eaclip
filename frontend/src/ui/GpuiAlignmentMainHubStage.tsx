@@ -12,6 +12,7 @@ import { createDeviceSyncSettingsPreviewState } from "./deviceSyncSettingsPrevie
 import { GpuiUpdateSettingsPreview } from "./GpuiUpdateSettingsPreview";
 import "./GpuiAlignmentSettingsStage.css";
 import "./GpuiAlignmentMainHubStage.css";
+import { HelpHub } from "./HelpHub";
 import { GpuiAlignmentReopenStage } from "./GpuiAlignmentReopenStage";
 import { openCloudFavoritesEditor } from "./gpuiFavoritePreview";
 
@@ -36,17 +37,20 @@ const GROUPS: { label: Copy | null; pages: Page[] }[] = [
     { id: "quickPaste", label: ["便捷粘贴", "Quick paste"], icon: "paste", kind: "settings" },
     { id: "panel", label: ["收藏面板", "Favorites panel"], icon: "star", kind: "settings" },
     { id: "menu", label: ["超级菜单", "Super menu"], icon: "list", kind: "settings", keywords: "文件菜单 书签 窗口 文本菜单 text menu" },
-    { id: "explorer", label: ["资源管理器", "Explorer"], icon: "all", kind: "feature", keywords: "重开 历史 目录 排除 reopen history folders" },
     { id: "devices", label: ["跨设备", "Devices"], icon: "laptop", kind: "settings", keywords: "局域网互传 设备发现与互传 设备互传 连接 附近设备 配对码 同账号设备 跨网发现 直连 同步 手机 Alinko VPN lan transfer pairing connections sync discovery" },
   ] },
   { label: ["数据与支持", "Data & help"], pages: [
     { id: "data", label: ["数据管理", "Data"], icon: "folder-open", kind: "support", keywords: "数据位置 日志 配置 旧版 清空 备份" },
-    { id: "help", label: ["帮助", "Help"], icon: "file", kind: "support", keywords: "文档 命令 快捷键 docs" },
+    { id: "help", label: ["帮助", "Help"], icon: "file", kind: "support", keywords: "软件核心 官网 开源 项目源码 更新记录 文档 命令 快捷键 常见问题 首次使用引导 问题反馈 作者 docs help github feedback faq commands shortcuts changelog" },
     { id: "about", label: ["关于与更新", "Updates"], icon: "refresh", kind: "support", keywords: "版本 更新 下载 version" }
   ] }
 ];
-const TEXT_ACTIONS_PAGE: Page = { id: "textActions", label: ["文本操作", "Text actions"], icon: "text", kind: "feature", keywords: "超级菜单 文本菜单 规则 正则 翻译 rules text menu" };
-const PAGES = [...GROUPS.flatMap((group) => group.pages), TEXT_ACTIONS_PAGE];
+const MENU_CHILDREN: Page[] = [
+  { id: "explorer", label: ["资源管理器", "Explorer"], icon: "folder-open", kind: "feature", keywords: "超级菜单 重开 历史 目录 排除 super menu reopen history folders" },
+  { id: "textActions", label: ["文本操作", "Text actions"], icon: "text", kind: "feature", keywords: "超级菜单 文本菜单 规则 正则 翻译 rules text menu" }
+];
+const PAGES = [...GROUPS.flatMap((group) => group.pages), ...MENU_CHILDREN];
+const parentId = (id: string) => MENU_CHILDREN.some(item => item.id === id) ? "menu" : id;
 
 const choice = (page: string, id: string, label: Copy, options: Copy[], value = 0): Field =>
   ({ id, page, label, kind: "choice", options, value: String(value) });
@@ -75,6 +79,7 @@ const FIELDS: Field[] = [
   textField("trigger", "HotkeySuperMenu", ["打开超级菜单", "Open Super menu"], "Win + `"),
   toggle("trigger", "UseWinVShortcut", ["使用 Win+V 打开剪贴板", "Use Win+V"]),
   choice("trigger", "ShowWindowLocation", ["打开剪贴板窗口时的位置", "Window position"], positions, 3),
+  toggle("trigger", "RememberClipboardTab", ["重新打开时保留上次页签", "Keep the last tab when reopening"]),
   toggle("trigger", "EnableVvTabTextInstruction", ["文本指令 vv+Tab / vvv", "Type vv+Tab / vvv"]),
   textField("quickPaste", "HotkeyQuickPaste", ["便捷粘贴", "Quick paste"], "Alt + `"),
   choice("quickPaste", "MouseWheelTrigger", ["鼠标侧键 + 滚轮", "Side button + wheel"], [["关闭", "Off"], ["侧键 X1", "X1"], ["侧键 X2", "X2"]]),
@@ -123,14 +128,7 @@ const FIELDS: Field[] = [
   { id: "reopen", page: "explorer", label: ["重开菜单显示数量", "Folders in Reopen"], kind: "number", value: 10 }
 ];
 
-const HELP_ARTICLES: { id: string; title: Copy; summary: Copy }[] = [
-  { id: "start", title: ["快速上手", "Getting started"], summary: ["打开剪贴板、收藏与超级面板的常用方式。", "Common ways to open clipboard, favorites and panels."] },
-  { id: "keys", title: ["快捷键与数字粘贴", "Shortcuts & number paste"], summary: ["列表、编辑与便捷粘贴中的键盘操作。", "Keyboard use in the list, editor and quick paste."] },
-  { id: "menu", title: ["超级菜单", "Super menu"], summary: ["文件、窗口、文本与书签菜单的触发和配置。", "Triggers and setup for file, window, text and bookmark menus."] },
-  { id: "commands", title: ["命令参考", "Command reference"], summary: ["查看 Clip 支持的本地命令和参数。", "Browse local Clip commands and their parameters."] }
-];
-
-const normalizePage = (id: string): string => ["lan", "deviceSync"].includes(id) ? "devices" : id;
+const normalizePage = (id: string): string => id === "user" ? "explorer" : ["lan", "deviceSync"].includes(id) ? "devices" : id;
 const SAMPLE_DATA_FOLDER = "C:\\Users\\Alex\\Documents\\Quicker\\Ceastld";
 
 export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPage, onOpenClipboard }: {
@@ -154,7 +152,6 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
   const [confirmMerge, setConfirmMerge] = useState(false);
   const [accountSync, setAccountSync] = useState(false);
   const [disconnected, setDisconnected] = useState<string[]>([]);
-  const [article, setArticle] = useState("start");
   const [toast, setToast] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const bodyRef = useRef<HTMLElement>(null);
@@ -167,10 +164,10 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
   }, [toast]);
 
   const page = PAGES.find((item) => item.id === selected) ?? PAGES[0];
-  const open = (id: string) => {
+  const open = (id: string, section: SuperMenuAnchorRequest["id"] = "general") => {
     setConfirmMerge(false);
     setSelected(id); setQuery(""); onPage?.(id);
-    if (id === "menu") setMenuAnchor((current) => ({ id: "general", generation: current.generation + 1 }));
+    if (id === "menu") setMenuAnchor((current) => ({ id: section, generation: current.generation + 1 }));
   };
   // External windows stay separate; the preview only reports what would open.
   const launch = (label: string) => label === copy(["剪贴板", "Clipboard"]) && onOpenClipboard
@@ -182,10 +179,9 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
   const pageHits = needle ? PAGES.filter((item) => [copy(item.label), item.keywords ?? "", item.id].join(" ").toLocaleLowerCase().includes(needle)) : [];
   const fieldHits = needle ? FIELDS.filter((field) => [copy(field.label), field.id].join(" ").toLocaleLowerCase().includes(needle)
     || matchesSettingsLayout(field.page, field.id, needle, lang)) : [];
-  const articleHits = needle ? HELP_ARTICLES.filter((item) => [copy(item.title), copy(item.summary)].join(" ").toLocaleLowerCase().includes(needle)) : [];
-  const pageCount = (id: string) => (pageHits.some((item) => item.id === id) ? 1 : 0)
-    + (id === "menu" && pageHits.some((item) => item.id === "textActions") ? 1 : 0)
-    + fieldHits.filter((field) => field.page === id).length + (id === "help" ? articleHits.length : 0);
+  const pageCount = (id: string) => pageHits.filter(item => parentId(item.id) === id).length
+    + fieldHits.filter(field => parentId(field.page) === id).length;
+  const menuExpanded = !needle && parentId(selected) === "menu";
 
   const style = Object.fromEntries(Object.entries(tokens.settingsNavigationProposal).map(([key, raw]) => {
     const unit = key.endsWith("Ms") ? "ms" : key.endsWith("Chars") ? "em" : key.endsWith("Percent") ? "%"
@@ -399,27 +395,15 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
     </div>;
   };
 
-  const help = () => {
-    const current = HELP_ARTICLES.find((item) => item.id === article) ?? HELP_ARTICLES[0];
-    return <div className="main-hub-help">
-      <nav aria-label={copy(["帮助文章", "Help articles"])}>{HELP_ARTICLES.map((item) => <button key={item.id} type="button"
-        className={item.id === current.id ? "is-active" : ""} onClick={() => setArticle(item.id)}>{copy(item.title)}</button>)}</nav>
-      <article><h2>{copy(current.title)}</h2><p>{copy(current.summary)}</p>
-        <p className="main-hub-muted">{copy(["正文沿用现有离线帮助内容；此处只展示放入主界面后的位置与导航。", "Body reuses the existing offline help; this shows only its place in the main window."])}</p></article>
-    </div>;
-  };
-
   const results = () => <div className="main-hub-results">
-    {!pageHits.length && !fieldHits.length && !articleHits.length && <p className="settings-preview-empty">{copy(["没有匹配的功能或设置", "No matching tools or settings"])}</p>}
+    {!pageHits.length && !fieldHits.length && <p className="settings-preview-empty">{copy(["没有匹配的功能或设置", "No matching tools or settings"])}</p>}
     {pageHits.length > 0 && <section><h3>{copy(["页面", "Pages"])}</h3>{pageHits.map((item) => <button key={item.id} type="button" onClick={() => open(item.id)}>
-      <NextIcon name={item.icon} /><span>{copy(item.label)}</span><small>{copy(item.id === "textActions" ? ["超级菜单", "Super menu"] : GROUPS.find((group) => group.pages.includes(item))?.label ?? ["首页", "Home"])}</small></button>)}</section>}
+      <NextIcon name={item.icon} /><span>{copy(item.label)}</span><small>{copy(parentId(item.id) === "menu" && item.id !== "menu" ? ["超级菜单", "Super menu"] : GROUPS.find((group) => group.pages.includes(item))?.label ?? ["首页", "Home"])}</small></button>)}</section>}
     {PAGES.map((item) => {
       const hits = fieldHits.filter((field) => field.page === item.id);
       return hits.length ? <section key={item.id}><h3>{copy(item.label)}</h3>
         <div className="settings-preview-card">{hits.map(fieldRow)}</div></section> : null;
     })}
-    {articleHits.length > 0 && <section><h3>{copy(["帮助", "Help"])}</h3>{articleHits.map((item) => <button key={item.id} type="button" onClick={() => { open("help"); setArticle(item.id); }}>
-      <NextIcon name="file" /><span>{copy(item.title)}</span><small>{copy(item.summary)}</small></button>)}</section>}
   </div>;
 
   const body = (): ReactNode => {
@@ -453,20 +437,21 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
           <p className="lan-section-note">{running ? copy(["支持跨网发现。传输需直连，如局域网或 VPN。", "Transfers need a direct route such as LAN or VPN."]) : copy(["在另一台电脑登录同一 Alinko 账号，无需输入配对码。", "Sign in to the same Alinko account on another PC. No code needed."])}</p>
         </section>}
       </>} />;
+      case "explorer":
       case "textActions": return <div className="main-hub-subpage">
         <nav className="main-hub-breadcrumb" aria-label={copy(["设置位置", "Settings location"])}>
-          <button type="button" onClick={() => { open("menu"); setMenuAnchor((current) => ({ id: "text-actions", generation: current.generation + 1 })); }}>{copy(["超级菜单", "Super menu"])}</button>
-          <NextIcon name="chevron-right" size={12} /><span>{copy(TEXT_ACTIONS_PAGE.label)}</span>
+          <button type="button" onClick={() => open("menu", page.id === "explorer" ? "files" : "text-actions")}>{copy(["超级菜单", "Super menu"])}</button>
+          <NextIcon name="chevron-right" size={12} /><span>{copy(page.label)}</span>
         </nav>
-        <GpuiAlignmentTextActionsStage initialMode="manage" />
+        {page.id === "explorer"
+          ? <GpuiAlignmentReopenStage language={language} initialMode="manage" embedded onFileMenuSettings={() => open("menu", "files")} />
+          : <GpuiAlignmentTextActionsStage initialMode="manage" />}
       </div>;
-      case "explorer": return <GpuiAlignmentReopenStage language={language} initialMode="manage" embedded onFileMenuSettings={() => {
-        open("menu"); setMenuAnchor((current) => ({ id: "files", generation: current.generation + 1 }));
-      }} />;
       case "menu": return <GpuiSuperMenuSettingsPreview language={language} query="" anchorRequest={menuAnchor} values={menuValues}
-        folders={folders} onFolders={setFolders} onValue={(id, next) => setMenuValues((current) => ({ ...current, [id]: next }))} onTrigger={() => open("trigger")} onManageTextActions={() => open("textActions")} />;
+        folders={folders} onFolders={setFolders} onValue={(id, next) => setMenuValues((current) => ({ ...current, [id]: next }))}
+        onTrigger={() => open("trigger")} onExplorer={() => open("explorer")} onManageTextActions={() => open("textActions")} />;
       case "data": return data();
-      case "help": return help();
+      case "help": return <HelpHub language={language} version="0.32.26" preview={setToast} />;
       case "about": return <GpuiUpdateSettingsPreview language={language} />;
       default: return fieldsCard(page.id);
     }
@@ -497,18 +482,18 @@ export function GpuiAlignmentMainHubStage({ language, initialPage = "home", onPa
           {group.pages.map((item) => {
             const label = copy(item.label);
             const active = !needle && selected === item.id;
-            return <div key={item.id} className="main-hub-nav-entry"><button type="button" className={`settings-preview-nav-item${active ? " is-active" : ""}${item.id === "menu" && selected === "textActions" ? " has-active-child" : ""}`}
-              aria-current={active ? "page" : undefined} aria-expanded={item.id === "menu" ? selected === "menu" || selected === "textActions" : undefined} title={label} onClick={() => open(item.id)}>
+            return <div key={item.id} className="main-hub-nav-entry"><button type="button" className={`settings-preview-nav-item${active ? " is-active" : ""}${item.id === "menu" && menuExpanded && !active ? " has-active-child" : ""}`}
+              aria-current={active ? "page" : undefined} aria-expanded={item.id === "menu" ? menuExpanded : undefined} title={label} onClick={() => open(item.id)}>
               <NextIcon name={item.icon} />
               <span className="settings-preview-nav-label" data-label={label}><span>{label}</span></span>
               {needle ? <span className="settings-preview-count is-visible">{pageCount(item.id) || ""}</span>
                 : <span className="settings-preview-count" />}
             </button>
-              {item.id === "menu" && !needle && ["menu", "textActions"].includes(selected) && <button type="button"
-                className={`settings-preview-nav-item main-hub-nav-child${selected === "textActions" ? " is-active" : ""}`}
-                aria-current={selected === "textActions" ? "page" : undefined} onClick={() => open("textActions")}>
-                <NextIcon name="text" size={14} /><span className="settings-preview-nav-label">{copy(TEXT_ACTIONS_PAGE.label)}</span>
-              </button>}
+              {item.id === "menu" && menuExpanded && MENU_CHILDREN.map(child => <button key={child.id} type="button"
+                className={`settings-preview-nav-item main-hub-nav-child${selected === child.id ? " is-active" : ""}`}
+                aria-current={selected === child.id ? "page" : undefined} onClick={() => open(child.id)}>
+                <NextIcon name={child.icon} size={14} /><span className="settings-preview-nav-label">{copy(child.label)}</span>
+              </button>)}
             </div>;
           })}
         </div>)}

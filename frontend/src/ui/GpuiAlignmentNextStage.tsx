@@ -85,12 +85,25 @@ export type StageView = "clipboard" | "favorites";
 export type TitlebarUpdateNotice = { version: string; onApply: () => void };
 
 function UpdateNotice({ version, onApply }: TitlebarUpdateNotice): JSX.Element {
-  const [busy, setBusy] = useState(false);
+  // Fixed preview only. GPUI uses the updater's phase and byte counts.
+  const [started, setStarted] = useState<number | null>(null);
+  const [elapsed, setElapsed] = useState(0);
+  const busy = started !== null;
   useEffect(() => {
-    if (!busy) return;
-    const timer = window.setTimeout(onApply, 1500);
-    return () => window.clearTimeout(timer);
-  }, [busy, onApply]);
+    if (started === null) return;
+    const timer = window.setInterval(() => {
+      const ms = performance.now() - started;
+      if (ms < 6000) setElapsed(ms);
+      else {
+        window.clearInterval(timer);
+        onApply();
+      }
+    }, 80);
+    return () => window.clearInterval(timer);
+  }, [started, onApply]);
+  const percent = elapsed >= 480 && elapsed < 4480 ? Math.floor((elapsed - 480) / 40) : null;
+  const hint = !busy ? "点击更新并重启" : percent !== null ? `正在下载更新 · ${percent}%`
+    : elapsed < 480 ? "正在下载更新…" : elapsed < 5360 ? "正在校验更新包…" : "正在保存并重启更新…";
   const tooltipId = useId();
   const buttonRef = useRef<HTMLButtonElement>(null);
   const [tooltip, setTooltip] = useState<{ root: Element; top: number; right: number } | null>(null);
@@ -117,15 +130,20 @@ function UpdateNotice({ version, onApply }: TitlebarUpdateNotice): JSX.Element {
       window.removeEventListener("resize", dismiss);
     };
   }, [tooltip]);
-  return <span className="titlebar-update-notice">
-    <button ref={buttonRef} type="button" className="titlebar-update-button" aria-label={`更新到 ${version} 并重启`}
-      aria-describedby={tooltip ? tooltipId : undefined} disabled={busy} onClick={() => setBusy(true)}
-      onMouseEnter={showTooltip} onFocus={showTooltip} onBlur={() => setTooltip(null)}
-      onMouseLeave={() => { if (document.activeElement !== buttonRef.current) setTooltip(null); }}>
-      <NextIcon name={busy ? "refresh" : "cloud-download"} size={layout.chromeIconSize} />
+  return <span className="titlebar-update-notice" onMouseEnter={showTooltip}
+    onMouseLeave={() => { if (document.activeElement !== buttonRef.current) setTooltip(null); }}>
+    <button ref={buttonRef} type="button" className="titlebar-update-button" aria-label={busy ? hint : `更新到 ${version} 并重启`}
+      aria-describedby={tooltip ? tooltipId : undefined} disabled={busy} onClick={() => setStarted(performance.now())}
+      onFocus={showTooltip} onBlur={event => { if (!event.currentTarget.parentElement?.matches(":hover")) setTooltip(null); }}>
+      {busy ? <svg className={percent === null ? "titlebar-update-spinner" : undefined} aria-hidden="true"
+        width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="2">
+        <circle cx="9" cy="9" r="8" opacity=".32" />
+        <circle cx="9" cy="9" r="8" pathLength="100" strokeDasharray={`${percent ?? 30} 100`}
+          strokeLinecap="round" transform="rotate(-90 9 9)" />
+      </svg> : <NextIcon name="cloud-download" size={layout.chromeIconSize} />}
     </button>
     {tooltip && createPortal(<span className="titlebar-update-tooltip" id={tooltipId} role="tooltip" style={{ top: tooltip.top, right: tooltip.right }}>
-      <strong>{`新版本 ${version}`}</strong><span>{busy ? "正在更新…" : "点击更新并重启"}</span>
+      <strong>{`新版本 ${version}`}</strong><span>{hint}</span>
     </span>, tooltip.root)}
   </span>;
 }

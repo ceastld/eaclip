@@ -215,11 +215,13 @@ Quicker integration is optional; cloud synchronization is currently disabled.
 
 Normal startup errors and ordinary Rust panics show a native error dialog.
 Press Ctrl+C in the dialog to copy its details. The full available stack is in the startup log
-under %LocalAppData%\ClipHostRust\diagnostics. PDB files are not required for feedback:
-send the error and logs; developers can analyze addresses using matching archived symbols.
+under %LocalAppData%\ClipHostRust\diagnostics. PDB files are not required.
+Report issues and suggest features at https://github.com/ceastld/eaclip/issues
+Include your version and steps to reproduce the problem.
 For an additional feedback ZIP, double-click Start-ClipHostDiagnostics.cmd.
 It records the exit code, startup errors and related Windows crash events.
-The ZIP is saved under %LocalAppData%\ClipHostRust\diagnostics; send it with your report.
+The ZIP is saved under %LocalAppData%\ClipHostRust\diagnostics.
+GitHub issues are public. Remove personal information from logs and ZIP files before sharing.
 Clipboard contents, databases and account credentials are not collected or uploaded.
 An existing EaClip process is left running; diagnostics do not stop or restart it.
 

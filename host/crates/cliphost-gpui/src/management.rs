@@ -1,4 +1,4 @@
-//! Data management, offline help and LAN pages. SettingsWindow embeds one
+//! Data management, help and LAN pages. SettingsWindow embeds one
 //! instance as the unified main window; the standalone window is retained.
 //! All mutations use HostState;
 //! selecting a data directory delegates confirmation/restart to dataLocation.
@@ -34,6 +34,7 @@ pub use lan::{HistorySendFailure, SharedHistorySend};
 pub(crate) use lan::{LanManagementEvent, LanManagementPage};
 #[path = "management_help.rs"]
 mod help;
+pub(crate) use help::CHANGELOG_URL;
 #[path = "management_data.rs"]
 mod data;
 
@@ -42,7 +43,6 @@ pub async fn flush_management_lan_writes() -> Result<(), String> {
     lan::flush_writes().await
 }
 
-const USAGE: &str = include_str!("../../../../frontend/src/docs/clipboard-usage.mdx");
 const COMMANDS: &str = include_str!("../../../../frontend/src/docs/commandsCatalogData.ts");
 const ALIPAY: &[u8] = include_bytes!("../../../../packaging/about/alipay.png");
 const WEPAY: &[u8] = include_bytes!("../../../../packaging/about/wepay.png");
@@ -146,36 +146,6 @@ fn command_catalog() -> Result<Vec<Value>, String> {
     serde_json::from_str(&output).map_err(|error| error.to_string())
 }
 
-fn usage_lines() -> Vec<(u8, String)> {
-    let mut importing = false;
-    USAGE
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            if line.starts_with("import ") {
-                importing = true;
-            }
-            if importing {
-                if line.ends_with(';') {
-                    importing = false;
-                }
-                return None;
-            }
-            if line.is_empty() || line.starts_with('<') || line.starts_with("| ---") {
-                return None;
-            }
-            let heading = line.chars().take_while(|ch| *ch == '#').count() as u8;
-            Some((
-                heading,
-                line.trim_start_matches('#')
-                    .trim()
-                    .replace("**", "")
-                    .replace('`', ""),
-            ))
-        })
-        .collect()
-}
-
 pub struct ManagementPage {
     host: Arc<HostState>,
     tokens: DesignTokens,
@@ -191,7 +161,6 @@ pub struct ManagementPage {
     generation: u64,
     draft_revision: u64,
     paths: Value,
-    info: Value,
     status: Value,
     pending_clear: Value,
     loading: bool,
@@ -331,7 +300,6 @@ impl ManagementPage {
             generation: 0,
             draft_revision: 0,
             paths: Value::Null,
-            info: Value::Null,
             status: Value::Null,
             pending_clear: Value::Null,
             loading: false,
@@ -491,9 +459,9 @@ impl ManagementPage {
         let host = self.host.clone();
         self.loading = true;
         cx.spawn_in(window, async move |this, cx| {
-            let (paths, info) = cx
+            let paths = cx
                 .background_executor()
-                .spawn(async move { (host.data_paths(), host.app_info()) })
+                .spawn(async move { host.data_paths() })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.generation != generation {
@@ -505,7 +473,6 @@ impl ManagementPage {
                         .update(cx, |input, cx| input.set_text(path, window, cx));
                 }
                 this.paths = paths;
-                this.info = info;
                 this.loading = false;
                 cx.notify();
             });
@@ -902,8 +869,7 @@ impl Render for ManagementPage {
                 </div>
             };
         }
-        // Help fills the unified main window's content area beside its own
-        // contents list; the window supplies caption, navigation and search.
+        // Help owns scrolling, including its local command and support panels.
         if self.embedded_data && self.page == "docs" {
             return rsx! {
                 <div size_full flex flex_col text_size={px(13.)} text_color={color(&t.text)} />
@@ -1334,16 +1300,5 @@ mod tests {
         for route in ["/main/docs", "/main/home", "/main/lan", "/main/settings/clip", "/main/database"] {
             assert_eq!(data_settings_route(route), None, "{route}");
         }
-    }
-
-    #[test]
-    fn offline_usage_does_not_render_mdx_imports_as_product_text() {
-        let lines = usage_lines();
-        assert!(lines
-            .iter()
-            .any(|(heading, line)| *heading == 1 && line == "剪贴板使用说明"));
-        assert!(!lines
-            .iter()
-            .any(|(_, line)| line.contains("import ") || line.contains("<Note")));
     }
 }

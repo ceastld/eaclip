@@ -6,6 +6,8 @@ use std::{
 
 static SHOWN: AtomicBool = AtomicBool::new(false);
 
+pub(crate) const REPORT_HINT: &str = "按 Ctrl+C 可复制错误信息。公开反馈前请移除隐私信息。\r\nhttps://github.com/ceastld/eaclip/issues";
+
 fn claim_dialog(shown: &AtomicBool, allowed: bool) -> bool {
     allowed
         && shown
@@ -35,7 +37,8 @@ fn message(reason: &str, stack: Option<&str>, location: Option<&Path>, saved: bo
             text.push_str(&format!("诊断位置：{}\r\n", path.display()));
         }
     }
-    text.push_str("按 Ctrl+C 可复制本窗口内容，用于反馈错误。\r\n");
+    text.push_str(REPORT_HINT);
+    text.push_str("\r\n");
     if let Some(stack) = stack {
         text.push_str("\r\nRust 调用栈：\r\n");
         let (visible, truncated) = excerpt(stack, 2_000, 12);
@@ -132,6 +135,7 @@ mod tests {
         );
         assert!(text.contains("database incompatible") && text.contains("startup.jsonl"));
         assert!(text.contains("Ctrl+C"));
+        assert!(text.contains("https://github.com/ceastld/eaclip/issues"));
         assert!(!text.contains("Rust 调用栈"));
     }
 

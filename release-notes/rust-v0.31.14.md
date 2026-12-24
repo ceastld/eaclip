@@ -42,4 +42,4 @@
 
 原生回归与隔离启动检查覆盖窗口状态、包架构、随包运行库及基础健康启动；完整中文输入法、物理拖放、第三方应用回贴及长期双屏息屏场景继续按实际验证结果记录。文件对话框的部分原生增强仍仅有 x64 实现，ARM64 完整 Quicker 桌面流程仍待实机验证。
 
-问题反馈与功能建议请提交到 [统一反馈仓库](https://github.com/QuickerHub/cea-action-issues/issues)。
+问题反馈与功能建议请提交到 [eaclip Issues](https://github.com/ceastld/eaclip/issues)。

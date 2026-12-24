@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import "./GpuiUpdateSettingsPreview.css";
+import { updateHistoryUrl } from "./HelpHub";
 
 type Phase = "idle" | "checking" | "available" | "downloading" | "preparing" | "restarting" | "latest" | "error";
 type Copy = readonly [string, string];
@@ -7,6 +8,7 @@ type Copy = readonly [string, string];
 export function GpuiUpdateSettingsPreview({ language, initialAvailable = false }: { language: "zh" | "en"; initialAvailable?: boolean }): JSX.Element {
   const copy = (value: Copy) => value[language === "en" ? 1 : 0];
   const [phase, setPhase] = useState<Phase>(initialAvailable ? "available" : "idle");
+  const [showHistory, setShowHistory] = useState(false);
   const [progress, setProgress] = useState(0);
   useEffect(() => {
     if (phase === "checking") {
@@ -48,14 +50,17 @@ export function GpuiUpdateSettingsPreview({ language, initialAvailable = false }
           else setPhase("checking");
         }}>{copy(phase === "available" ? ["更新并重启", "Update & restart"]
           : busy ? ["请稍候", "Please wait"] : phase === "error" ? ["重试", "Retry"] : ["检查更新", "Check updates"])}</button>
+        <button type="button" onClick={() => setShowHistory(!showHistory)} aria-expanded={showHistory}>
+          {copy(["更新记录 ↗", "Update history ↗"])}</button>
       </div>
+      {showHistory && <p className="update-preview-hint">{copy(["将在浏览器中打开 ", "Would open "])}{updateHistoryUrl}</p>}
       {phase === "downloading" && <progress max={100} value={progress} aria-label={copy(["下载进度", "Download progress"])} />}
       {available && <div className="update-preview-notes">
         <span>{copy(["更新内容", "What's new"])}</span>
         <p>{copy(["修复便捷粘贴的键盘响应与退出行为，提升日常使用稳定性。", "Fixes quick paste keyboard handling and exit behavior for more reliable everyday use."])}</p>
       </div>}
       <p className="update-preview-hint">{copy(["更新后自动重新打开，历史与设置会保留。", "The app reopens after updating. Your history and settings are kept."])}</p>
-      <p className="update-preview-hint">{copy(["启动后与运行期间每 2 小时自动检查，也可手动检查；下载与安装需点击更新按钮。", "Checks run after startup and every 2 hours. Manual checks remain available; downloading and installing require clicking update."])}</p>
+      <p className="update-preview-hint">{copy(["启动后与运行期间每 5 小时自动检查，也可手动检查；下载与安装需点击更新按钮。", "Checks run after startup and every 5 hours. Manual checks remain available; downloading and installing require clicking update."])}</p>
     </div>
     <dl className="update-preview-paths">
       <div><dt>{copy(["安装位置", "Installed in"])}</dt><dd>{"C:\\Users\\Example\\AppData\\Local\\Programs\\ClipHostRust"}</dd></div>

@@ -1,12 +1,14 @@
 # 已知问题
 
-按 0.31.28 整理。来源：各版本发布说明里的修复与已知限制、[反馈仓库](https://github.com/QuickerHub/cea-action-issues/issues) 的 issue、程序代码中的行为约束。"已修复"的条目请先确认用户版本。
+本文按 0.31.28 的发布说明、用户反馈和程序行为整理。请先核对所用版本。
+
+如果在最新版仍能复现，请按[反馈说明](faq.md#问题反馈)到 [EaClip Issues](https://github.com/ceastld/eaclip/issues) 提交。下文的旧工单链接仅供查阅。
 
 ## 当前版本（0.31.x）的已知限制
 
 ### 安全软件与签名
 
-- 程序**尚未配置可信发布者代码签名**，部分安全软件可能告警。0.31.15 起已去掉跨进程加载 DLL 等容易被误报的做法，但尚未取得卡巴斯基复测确认。建议通过 [eaclip Releases](https://github.com/ceastld/eaclip/releases) 或 Quicker [剪贴板](https://getquicker.net/Sharedaction?code=9ec53d43-5539-4571-6886-08d8c752bfcb) 获取，并核对 SHA-256。
+- 程序**尚未配置可信发布者代码签名**，部分安全软件可能告警。0.31.15 起已去掉跨进程加载 DLL 等容易被误报的做法，但尚未取得卡巴斯基复测确认。建议通过 [EaClip Releases](https://github.com/ceastld/eaclip/releases) 或 Quicker [剪贴板](https://getquicker.net/Sharedaction?code=9ec53d43-5539-4571-6886-08d8c752bfcb) 获取，并核对 SHA-256。
 
 ### ARM64
 
@@ -59,7 +61,7 @@
 
 | 问题 | 状态 |
 | --- | --- |
-| WPS 表格复制后历史多一行空白、默认粘贴回 WPS 出错、单元格前多单引号（[#104](https://github.com/QuickerHub/cea-action-issues/issues/104)，用户称「剪贴板」稳定版和 n10 都有） | 作者用 WPS 12.1 和 Office 未复现；需要用户提供 WPS 版本或当时的剪贴板数据。临时办法：用右键"纯文本粘贴" |
+| WPS 表格复制后历史多一行空白、默认粘贴回 WPS 出错、单元格前多单引号（[#104](https://github.com/QuickerHub/cea-action-issues/issues/104)，用户称「剪贴板」稳定版和 n10 都有） | 作者用 WPS 12.1 和 Office 未复现；可补充 WPS 版本和能复现问题的脱敏示例。临时办法：用右键"纯文本粘贴" |
 | 数字键粘贴有时多条、有时一条，之后按数字变成输入数字（[#101](https://github.com/QuickerHub/cea-action-issues/issues/101)） | 用户未提供版本，未确认是否影响 0.31.x |
 
 ## 旧版（0.30.x）问题
@@ -77,4 +79,4 @@
 
 ## Legacy 0.8.x（历史版本）
 
-与本产品是不同的程序。与企业微信共存时的卡死 / 闪退有长期跟踪（[#105](https://github.com/QuickerHub/cea-action-issues/issues/105)），根因尚未确认。这类问题请转给作者。
+与本产品是不同的程序。与企业微信共存时曾有卡死 / 闪退报告（[#105](https://github.com/QuickerHub/cea-action-issues/issues/105)），根因尚未确认。

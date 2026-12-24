@@ -971,7 +971,7 @@ fn infer_qq_origin(raw: &str, children: &[Range<usize>]) -> Result<RichOrigin, R
     })
 }
 
-fn validate_xml_chars(text: &str) -> Result<(), RichEditError> {
+pub(super) fn validate_xml_chars(text: &str) -> Result<(), RichEditError> {
     if text.chars().all(|ch| matches!(ch as u32, 0x9 | 0xa | 0xd | 0x20..=0xd7ff | 0xe000..=0xfffd | 0x10000..=0x10ffff)) { Ok(()) }
     else { Err(RichEditError::InvalidXmlCharacter) }
 }

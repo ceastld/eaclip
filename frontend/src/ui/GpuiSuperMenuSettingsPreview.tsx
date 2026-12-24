@@ -18,6 +18,7 @@ type Props = {
   onFolders: Dispatch<SetStateAction<string[]>>;
   onValue: (id: string, value: boolean | number | string) => void;
   onTrigger: () => void;
+  onExplorer: () => void;
   onManageTextActions?: () => void;
 };
 
@@ -55,7 +56,7 @@ function FolderActions({ label, children }: { label: string; children: ReactNode
   </details>;
 }
 
-export function GpuiSuperMenuSettingsPreview({ language, query, anchorRequest, values, folders, onFolders, onValue, onTrigger, onManageTextActions }: Props): JSX.Element {
+export function GpuiSuperMenuSettingsPreview({ language, query, anchorRequest, values, folders, onFolders, onValue, onTrigger, onExplorer, onManageTextActions }: Props): JSX.Element {
   const copy = (value: SettingsCopy) => value[language === "en" ? 1 : 0];
   const [active, setActive] = useState("general");
   const [help, setHelp] = useState<string | null>(null);
@@ -248,6 +249,11 @@ export function GpuiSuperMenuSettingsPreview({ language, query, anchorRequest, v
           {!anchor && <SettingsPreviewGroupHeading group={title} language={language} />}
           <div className="settings-preview-card">{items.map(renderField)}</div>
         </div>)}
+      {section.kind === "file-menu" && !query && <div>
+        <button type="button" className="super-menu-preview-inline-link" onClick={onExplorer}>
+          {copy(["资源管理器 · 历史记录与排除目录", "Explorer · History and excluded folders"])} <NextIcon name="chevron-right" size={12} />
+        </button>
+      </div>}
       {section.kind === "text-actions" && <div className="settings-preview-card super-menu-preview-text-actions">
         <p>{copy(["管理超级菜单中使用的替换、正则和其他文本处理动作。", "Manage replacement, regular expression and other text actions used in the super menu."])}</p>
         <button type="button" disabled={!onManageTextActions} onClick={onManageTextActions}>{copy(["管理文本操作", "Edit text actions"])}<NextIcon name="chevron-right" size={12} /></button>

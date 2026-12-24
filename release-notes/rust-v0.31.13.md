@@ -37,4 +37,4 @@ ARM64 便携包另有 [Bitiful 备用下载](https://quicker-pkgs.s3.bitiful.net
 
 ARM64 已通过原生编译、隔离环境中的基础健康启动、随包 VC 运行库加载和正常退出检查。完整桌面交互、输入法、OLE 与第三方应用回贴仍待实机验证；文件对话框的部分原生增强目前仅提供 x64 实现。
 
-问题反馈与功能建议请提交到 [统一反馈仓库](https://github.com/QuickerHub/cea-action-issues/issues)。
+问题反馈与功能建议请提交到 [eaclip Issues](https://github.com/ceastld/eaclip/issues)。

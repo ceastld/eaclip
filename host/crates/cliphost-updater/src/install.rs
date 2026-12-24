@@ -18,6 +18,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+pub(crate) mod cleanup;
 const HELPER: &str = "cliphost-updater.exe";
 const WAIT_EXIT: Duration = Duration::from_secs(180);
 
@@ -66,10 +67,11 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
         .write(true)
         .create_new(true)
         .open(&temporary)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    let result = platform::publish_new_file(&temporary, path);
+    let result = written
+        .map_err(Into::into)
+        .and_then(|()| platform::publish_new_file(&temporary, path));
     if result.is_err() {
         let _ = fs::remove_file(temporary);
     }
@@ -80,8 +82,9 @@ pub(crate) fn prepare(
     config: &UpdateConfig,
     stage: &Path,
     new_manifest: &Manifest,
+    lease: File,
 ) -> Result<PreparedUpdate> {
-    prepare_inner(config, stage, new_manifest, false)
+    prepare_inner(config, stage, new_manifest, false, lease)
 }
 
 #[cfg(feature = "test-support")]
@@ -90,7 +93,7 @@ pub(crate) fn prepare_fixture(
     stage: &Path,
     new_manifest: &Manifest,
 ) -> Result<PreparedUpdate> {
-    prepare_inner(config, stage, new_manifest, true)
+    prepare_inner(config, stage, new_manifest, true, cleanup::lease(stage)?)
 }
 
 fn prepare_inner(
@@ -98,6 +101,7 @@ fn prepare_inner(
     stage: &Path,
     new_manifest: &Manifest,
     test_fixture: bool,
+    lease: File,
 ) -> Result<PreparedUpdate> {
     let root = config
         .executable
@@ -154,6 +158,7 @@ fn prepare_inner(
         log_path: stage.join("update.log"),
         plan_sha256: hash_file(&plan_path)?,
         session: Arc::new(Mutex::new(None)),
+        _lease: Arc::new(lease),
     })
 }
 
@@ -511,34 +516,9 @@ fn apply(plan: &Plan, session: &str) -> Result<()> {
         plan,
         "Update complete; verified new version, renderer, data root and runtime readiness",
     );
-    cleanup_download(plan);
+    cleanup::discard_download(&plan.stage);
+    cleanup::prune(&plan.install_root, Some(plan));
     Ok(())
-}
-
-fn cleanup_download(plan: &Plan) {
-    // Remove only the known flat download/payload. Keep the old program,
-    // journal and logs for recovery. Loaded helper binaries remain until exit.
-    let archive = plan.stage.join("package.zip");
-    if archive.exists() && reject_links(&archive).is_ok() {
-        let _ = fs::remove_file(archive);
-    }
-    let payload = plan.stage.join("payload");
-    let cleanup = (|| -> Result<()> {
-        reject_links(&payload)?;
-        for entry in fs::read_dir(&payload)? {
-            let path = entry?.path();
-            reject_links(&path)?;
-            if !fs::metadata(&path)?.is_file() {
-                return Err(invalid("暂存目录包含未知子目录"));
-            }
-            fs::remove_file(path)?;
-        }
-        fs::remove_dir(payload)?;
-        Ok(())
-    })();
-    if let Err(error) = cleanup {
-        log(plan, &format!("Non-fatal staging cleanup: {error}"));
-    }
 }
 
 fn wait_for_exit(

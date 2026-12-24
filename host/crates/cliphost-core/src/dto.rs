@@ -196,6 +196,8 @@ pub struct ClipConfigDto {
     pub standard_paste: bool,
     #[serde(default, alias = "UseWinVShortcut")]
     pub use_win_v_shortcut: bool,
+    #[serde(default, alias = "RememberClipboardTab")]
+    pub remember_clipboard_tab: bool,
     #[serde(default, alias = "PasteWithNewLine")]
     pub paste_with_new_line: bool,
     #[serde(default = "default_split_max", alias = "SplitLinesMaxCount")]
@@ -340,6 +342,7 @@ impl Default for ClipConfigDto {
             plain_text_paste_by_default: false,
             standard_paste: false,
             use_win_v_shortcut: false,
+            remember_clipboard_tab: false,
             paste_with_new_line: false,
             split_lines_max_count: 500,
             show_window_location: default_show_window_location(),

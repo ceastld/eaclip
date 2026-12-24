@@ -22,6 +22,9 @@ use windows_numerics::Vector2;
 
 use crate::*;
 
+#[path = "direct_write_fallback.rs"]
+mod font_fallback;
+
 #[derive(Debug)]
 struct FontInfo {
     font_family: String,
@@ -186,11 +189,11 @@ impl DirectWriteTextSystem {
     pub(crate) fn new(directx_devices: &DirectXDevices) -> Result<Self> {
         let components = DirectWriteComponent::new(directx_devices)?;
         let system_font_collection = unsafe {
-            let mut result = std::mem::zeroed();
+            let mut result = None;
             components
                 .factory
                 .GetSystemFontCollection(false, &mut result, true)?;
-            result.unwrap()
+            result.context("DirectWrite returned no system font collection")?
         };
         let custom_font_set = unsafe { components.builder.CreateFontSet()? };
         let custom_font_collection = unsafe {
@@ -231,7 +234,7 @@ impl PlatformTextSystem for DirectWriteTextSystem {
             Ok(*font_id)
         } else {
             let mut lock = RwLockUpgradableReadGuard::upgrade(lock);
-            let font_id = lock.select_font(font);
+            let font_id = lock.select_font(font)?;
             lock.font_selections.insert(font.clone(), font_id);
             Ok(font_id)
         }
@@ -445,60 +448,84 @@ impl DirectWriteState {
     }
 
     unsafe fn update_system_font_collection(&mut self) {
-        let mut collection = unsafe { std::mem::zeroed() };
+        let mut collection = None;
         if unsafe {
             self.components
                 .factory
                 .GetSystemFontCollection(false, &mut collection, true)
                 .log_err()
                 .is_some()
-        } {
-            self.system_font_collection = collection.unwrap();
+        } && let Some(collection) = collection
+        {
+            self.system_font_collection = collection;
         }
     }
 
-    fn select_font(&mut self, target_font: &Font) -> FontId {
-        unsafe {
-            if target_font.family == ".SystemUIFont" {
-                let family = self.system_ui_font_name.clone();
-                self.find_font_id(
-                    family.as_ref(),
-                    target_font.weight,
-                    target_font.style,
-                    &target_font.features,
-                    target_font.fallbacks.as_ref(),
-                )
-                .unwrap()
+    fn select_font(&mut self, target: &Font) -> Result<FontId> {
+        let system = self.system_ui_font_name.clone();
+        let requested = font_name_with_fallbacks(&target.family, &system);
+        let id = font_fallback::select(requested, &system, |family| unsafe {
+            if family == requested {
+                // Includes custom fonts and one refresh of the system collection.
+                let id = self.find_font_id(
+                    family,
+                    target.weight,
+                    target.style,
+                    &target.features,
+                    target.fallbacks.as_ref(),
+                );
+                #[cfg(any(test, feature = "test-support"))]
+                if id.is_none() && target.family != ".SystemUIFont" {
+                    panic!("ERROR: {} font not found!", target.family);
+                }
+                id
             } else {
-                let family = self.system_ui_font_name.clone();
-                self.find_font_id(
-                    font_name_with_fallbacks(target_font.family.as_ref(), family.as_ref()),
-                    target_font.weight,
-                    target_font.style,
-                    &target_font.features,
-                    target_font.fallbacks.as_ref(),
+                self.get_font_id_from_font_collection(
+                    family,
+                    target.weight,
+                    target.style,
+                    &target.features,
+                    target.fallbacks.as_ref(),
+                    true,
                 )
-                .unwrap_or_else(|| {
-                    #[cfg(any(test, feature = "test-support"))]
-                    {
-                        panic!("ERROR: {} font not found!", target_font.family);
-                    }
-                    #[cfg(not(any(test, feature = "test-support")))]
-                    {
-                        log::error!("{} not found, use {} instead.", target_font.family, family);
-                        self.get_font_id_from_font_collection(
-                            family.as_ref(),
-                            target_font.weight,
-                            target_font.style,
-                            &target_font.features,
-                            target_font.fallbacks.as_ref(),
-                            true,
-                        )
-                        .unwrap()
-                    }
-                })
             }
+        })
+        .or_else(|| self.last_resort_font())
+        .with_context(|| {
+            format!(
+                "No usable Windows font for {:?} (icon font {:?})",
+                target.family, system
+            )
+        })?;
+
+        let resolved = &self.fonts[id.0].font_family;
+        if resolved != requested {
+            log::warn!(
+                "Font {:?} unavailable (Windows icon font {:?}), using {:?}",
+                target.family,
+                system,
+                resolved
+            );
         }
+        Ok(id)
+    }
+
+    fn last_resort_font(&mut self) -> Option<FontId> {
+        font_fallback::installed_text_families(self.system_font_collection.clone()).find_map(
+            |names| {
+                let family = get_name(names, &self.components.locale).log_err()?;
+                unsafe {
+                    self.get_font_id_from_font_collection(
+                        &family,
+                        FontWeight::NORMAL,
+                        FontStyle::Normal,
+                        &FontFeatures::default(),
+                        None,
+                        true,
+                    )
+                }
+            },
+        )
     }
 
     unsafe fn find_font_id(
@@ -1480,7 +1507,13 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
         {
             *id
         } else {
-            context.text_system.select_font(&font_struct)
+            context
+                .text_system
+                .select_font(&font_struct)
+                .map_err(|err| {
+                    log::error!("DirectWrite glyph run: {err}");
+                    windows::core::Error::from_hresult(E_FAIL)
+                })?
         };
 
         let glyph_ids = unsafe { std::slice::from_raw_parts(glyphrun.glyphIndices, glyph_count) };
@@ -1832,8 +1865,12 @@ fn get_system_ui_font_name() -> SharedString {
             // Segoe UI is the Windows font intended for user interface text strings.
             "Segoe UI".into()
         } else {
-            let font_name = String::from_utf16_lossy(&info.lfFaceName);
-            font_name.trim_matches(char::from(0)).to_owned().into()
+            let end = info
+                .lfFaceName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(info.lfFaceName.len());
+            String::from_utf16_lossy(&info.lfFaceName[..end]).into()
         };
         log::info!("Use {} as UI font.", font_family);
         font_family

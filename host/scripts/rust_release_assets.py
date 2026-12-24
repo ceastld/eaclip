@@ -14,6 +14,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 from urllib.parse import quote
 import urllib.request
 import zipfile
@@ -357,20 +358,21 @@ def verify_remote_release(version, asset_directory, *, repository=REPOSITORY, ex
         _write_json(output / "release.json", release)
         checked = validate_remote_release(release, manifest, expected_draft=expected_draft, repository=repository)
         receipt.update(tag=manifest["tag"], url=release.get("html_url"), draft=release["draft"])
-        downloaded = output / "downloaded"
-        downloaded.mkdir()
-        if expected_draft:
-            _run_gh(["release", "download", manifest["tag"], "--repo", repository, "--dir", str(downloaded)], gh_executable)
-        for asset in checked:
-            path = downloaded / asset["name"]
-            if not expected_draft:
-                _download_public_asset(asset, path)
-            info = _regular(path)
-            if info.st_size != asset["sizeBytes"] or _sha256(path) != asset["sha256"]:
-                raise AssetValidationError(f"Downloaded SHA-256/size mismatch: {asset['name']}")
-            receipt["assets"].append(asset)
-        if {path.name for path in downloaded.iterdir()} != {asset["name"] for asset in checked}:
-            raise AssetValidationError("Downloaded files do not match the exact prepared assets")
+        # Keep the verification receipt and manifests, including on failure.
+        with tempfile.TemporaryDirectory(dir=output, prefix="download-") as work:
+            downloaded = Path(work)
+            if expected_draft:
+                _run_gh(["release", "download", manifest["tag"], "--repo", repository, "--dir", work], gh_executable)
+            for asset in checked:
+                path = downloaded / asset["name"]
+                if not expected_draft:
+                    _download_public_asset(asset, path)
+                info = _regular(path)
+                if info.st_size != asset["sizeBytes"] or _sha256(path) != asset["sha256"]:
+                    raise AssetValidationError(f"Downloaded SHA-256/size mismatch: {asset['name']}")
+                receipt["assets"].append(asset)
+            if {path.name for path in downloaded.iterdir()} != {asset["name"] for asset in checked}:
+                raise AssetValidationError("Downloaded files do not match the exact prepared assets")
         receipt["status"] = "verified"
         return receipt
     except Exception as error:

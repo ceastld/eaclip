@@ -50,6 +50,7 @@ mod fixture {
         height: f32,
         favorites: bool,
         update_available: bool,
+        update_progress: Option<u8>,
         verify_focus: bool,
         verify_keyboard_ownership: bool,
         output: PathBuf,
@@ -64,6 +65,7 @@ mod fixture {
                 height: 560.0,
                 favorites: false,
                 update_available: false,
+                update_progress: None,
                 verify_focus: false,
                 verify_keyboard_ownership: false,
                 output: PathBuf::new(),
@@ -93,6 +95,12 @@ mod fixture {
                         }
                     }
                     "--update-available" => value.update_available = true,
+                    "--update-progress" => {
+                        let percent: u8 = args.next().context("--update-progress requires 0..100")?.parse()?;
+                        if percent > 100 { bail!("--update-progress requires 0..100"); }
+                        value.update_available = true;
+                        value.update_progress = Some(percent);
+                    }
                     "--verify-focus" => value.verify_focus = true,
                     "--verify-keyboard-ownership" => value.verify_keyboard_ownership = true,
                     "--output" => {
@@ -110,6 +118,7 @@ mod fixture {
                     "--help" | "-h" => {
                         println!("titlebar_visual --theme dark|light --width 300|420 --height 560 --view clipboard|favorites --output <absolute repository .tmp directory> --exit-after-ms 5000 [--verify-focus | --verify-keyboard-ownership]");
                         println!("--update-available draws a local example only. No update request or install.");
+                        println!("--update-progress 0..100 previews the spinner at 0 or the download ring at 1..100.");
                         println!("Fresh data only. No clipboard capture, global hooks, RPC, OLE or global input injection; a private loopback HTTP listener is reported.");
                         println!("--verify-focus sends directed native messages only to this fixture's HWND, blocks native activation, and exits after checks (timeout at least 20000 ms). Physical IME and native dragging are not verified.");
                         println!("--verify-keyboard-ownership simulates Core routing and observes the real GPUI query/status entities. It installs no hooks and sends no native input; physical keyboard, mouse and IME behavior are not verified.");
@@ -1100,7 +1109,7 @@ mod fixture {
                 let mut preview = ClipboardPreview::new(tokens, UiModel::Live(live), options.dark,
                     "all".into(), String::new(), true, false, started, window, cx);
                 preview.enable_diagnostics();
-                if options.update_available { preview.preview_titlebar_update(); }
+                if options.update_available { preview.preview_titlebar_update(None); }
                 preview
             })).expect("create isolated titlebar fixture");
             let route = if options.favorites { "/favorites?folderId=titlebar-a" } else { "/clipboard" };
@@ -1120,6 +1129,7 @@ mod fixture {
             }).detach();
             cx.spawn(async move |cx| {
                 let mut shown = false;
+                let mut download_percent = options.update_progress;
                 let mut focus_checks = verify_focus.then(|| FocusScenario::new(options.favorites));
                 let mut ownership_checks = verify_keyboard_ownership.then(OwnershipScenario::new);
                 // Keep this guard alive across GPUI's deferred focus handoff.
@@ -1136,6 +1146,13 @@ mod fixture {
                             platform::set_no_activate(window, true).expect("retain no-activate fixture");
                             platform::show_no_activate(window).expect("show own fixture without activation or z-order change");
                             shown = true;
+                        } else if shown && !pending {
+                            // Model a click after the asynchronous Show. Hidden windows
+                            // deliberately do not schedule GPUI animation frames.
+                            if let Some(percent) = download_percent.take() {
+                                view.preview_titlebar_update(Some(percent));
+                                cx.notify();
+                            }
                         }
                         let viewport = window.viewport_size();
                         if verify_keyboard_ownership { window.refresh(); }

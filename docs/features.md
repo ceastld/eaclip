@@ -93,7 +93,7 @@
 ## 诊断
 
 - 启动失败或 panic 时显示原生错误框（可 `Ctrl` + `C` 复制）
-- 便携包附带 `Start-ClipHostDiagnostics.cmd`，生成可发送的反馈 ZIP
+- 便携包附带 `Start-ClipHostDiagnostics.cmd`，生成诊断 ZIP。提交前请阅读[问题反馈](faq.md#问题反馈)
 
 ## 尚未开放的功能
 

@@ -761,12 +761,21 @@ fn trigger_fields(hotkeys: &GlobalHotkeys, clip: &ClipConfigDto) -> Vec<Value> {
             SHOW_WINDOW_LOCATION_ITEMS,
         ),
         field(
+            "RememberClipboardTab",
+            tr("重新打开时保留上次页签", "Keep the last tab when reopening"),
+            tr("上次停在收藏页时，再次唤起窗口仍显示收藏。指定打开剪贴板或收藏的命令不受影响。", "If you left the window on Favorites, it reopens there. Commands that specify Clipboard or Favorites still open that tab."),
+            tr("触发", "Triggers"),
+            "boolean",
+            5,
+            json!(clip.remember_clipboard_tab),
+        ),
+        field(
             "UseWinVShortcut",
             tr("使用 Win+V 打开剪贴板", "Use Win+V"),
             tr("通过注册表禁用系统 Win+V 剪贴板历史并接管该快捷键。修改后需重启 Windows 资源管理器后生效。", "Disable Windows clipboard history through the registry and use Win+V for EaClip. Requires restarting Windows Explorer to take effect."),
             tr("触发", "Triggers"),
             "boolean",
-            5,
+            6,
             json!(clip.use_win_v_shortcut),
         ),
         field(
@@ -775,7 +784,7 @@ fn trigger_fields(hotkeys: &GlobalHotkeys, clip: &ClipConfigDto) -> Vec<Value> {
             tr("在任意输入框输入 vv 后按 Tab，或连按三次 v，自动退格删除已输入字母并显示剪贴板窗口。需 EaClip 在运行。", "Type vv then Tab, or v three times, in any text field. EaClip removes the typed letters and opens the clipboard window. Requires EaClip running."),
             tr("触发", "Triggers"),
             "boolean",
-            6,
+            7,
             json!(clip.enable_vv_tab_text_instruction),
         ),
     ]
@@ -1054,6 +1063,7 @@ mod tests {
                 "HotkeyFavorToggle",
                 "HotkeySuperMenu",
                 "ShowWindowLocation",
+                "RememberClipboardTab",
                 "UseWinVShortcut",
                 "EnableVvTabTextInstruction",
             ]
@@ -1064,6 +1074,8 @@ mod tests {
         assert_eq!(form["fields"][2]["formEditor"], "hotkey");
         assert_eq!(form["fields"][3]["value"], "mouserightbottom");
         assert_eq!(form["fields"][3]["options"][3], "mouserightbottom");
+        assert_eq!(form["fields"][4]["inputType"], "boolean");
+        assert_eq!(form["fields"][4]["value"], false);
     }
 
     #[test]

@@ -26,4 +26,4 @@ Windows 双机日常测试已验证文本、图片同步与类型开关，并模
 
 上述模拟不代表真实微信客户端已经验收，也不保证同时启用多个同步工具时所有内容变化都能合并。
 
-问题反馈与功能建议请提交到 [统一反馈仓库](https://github.com/QuickerHub/cea-action-issues/issues)。
+问题反馈与功能建议请提交到 [eaclip Issues](https://github.com/ceastld/eaclip/issues)。

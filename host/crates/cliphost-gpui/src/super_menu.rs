@@ -2067,6 +2067,10 @@ impl SuperMenuWindow {
 
     fn retire(&mut self, cx: &mut Context<Self>) {
         self.suspend_browsers(cx);
+        // Browsers belong to this presentation. A fresh hotkey invocation
+        // must not restore an invisible panel, draft or stale destination.
+        self.browser_panels.clear();
+        self.browser_active = None;
         self.file_preview_ticket = None;
         if let Some(owner) = self.file_preview_owner.take() {
             owner.retire();
@@ -2123,14 +2127,19 @@ impl SuperMenuWindow {
         let Some(key) = self.session.clone().filter(|key| self.current(key)) else { return Ok(()); };
         if self.prepared_category.as_ref() == Some(&key) { return Ok(()); }
         if self.category == Category::File && (self.browsing() || self.browser_pending_path.is_some()) {
+            // Cancel any pending keyboard hand-back from a rapid return/reopen.
+            self.text_focus_task = None;
             self.prepare_browsers(window, cx)?;
             let host = self.host.clone();
             let current = key.clone();
             let _guard = platform::guard_condition(move || current.is_current(&host));
             platform::set_no_activate(window, false)?;
-            if !cliphost_core::is_headless() { platform::show(window, true, true)?; }
+            if !cliphost_core::is_headless() {
+                platform::show(window, true, true)?;
+                // Only hand focus back if we actually took OS focus.
+                self.text_had_focus = true;
+            }
             self.focus_active_browser(window, cx);
-            self.text_had_focus = true;
             self.bind_native_keyboard();
         } else if self.category == Category::Text {
             if self.text_launcher.is_none() {
@@ -2246,6 +2255,10 @@ impl SuperMenuWindow {
         let keep_dirs = self.dirs_open
             && self.category == Category::File
             && next == Category::File;
+        if !switching {
+            self.browser_pending_path = None;
+            self.browser_pending_split = false;
+        }
         self.retire(cx);
         self.session = key;
         self.category = next;
@@ -3775,20 +3788,9 @@ impl SuperMenuWindow {
                     menu.preview_file(index, row, &hover_node, window);
                     return;
                 }
-                if menu.category == Category::File && index == 0 && menu.browsing() {
-                    // The root column is the docked browser's sidebar: hover
-                    // never covers the panels. A clicked group can be swapped
-                    // for another group; any other row closes it.
-                    if menu.columns.len() > 1 && enabled(&hover_node) {
-                        if expandable(&hover_node) && !primary_invokes(&hover_node) {
-                            let y = menu.row_anchor(index, row, y);
-                            menu.open_column(index, hover_node.clone(), false, y, cx);
-                        } else {
-                            menu.columns.truncate(1);
-                            menu.column_tasks.retain(|task_index, _| *task_index == 0);
-                            cx.notify();
-                        }
-                    }
+                // The browser owns the overlay. Ignore late hover callbacks
+                // from menu rows painted before the switch.
+                if menu.category == Category::File && menu.browsing() {
                     return;
                 }
                 if *hovered && enabled(&hover_node) {
@@ -3822,11 +3824,9 @@ impl SuperMenuWindow {
                 if invoke_node["kind"].as_str() == Some("Value") {
                     return;
                 }
-                // With panels docked, a folder click opens there (Ctrl: side by
-                // side); the footer sends the folder to the accepted target.
-                if menu.category == Category::File && menu.browsing() {
+                if menu.category == Category::File && event.modifiers().control {
                     if let Some(path) = browser_workspace::browse_path(&invoke_node) {
-                        menu.browse_from_menu(path, event.modifiers().control, window, cx);
+                        menu.browse_from_menu(path, false, window, cx);
                         return;
                     }
                 }
@@ -3942,17 +3942,7 @@ impl SuperMenuWindow {
             .then(|| browser_workspace::browse_path(&node))
             .flatten()
         {
-            if self.browsing() {
-                let current = self
-                    .browser_panels
-                    .iter()
-                    .find(|p| Some(p.id) == self.browser_active)
-                    .is_some_and(|p| p.browser.read(cx).current_path().eq_ignore_ascii_case(path.trim_end_matches('\\'))
-                        || p.browser.read(cx).current_path().eq_ignore_ascii_case(&path));
-                if current {
-                    item = item.bg(color(&t.accent).opacity(0.14)).border_l_2().border_color(color(&t.accent));
-                }
-            } else if !self.host.file_menu_prefers_internal_browser() || self.folder_target().0 == "dialog" {
+            if !self.host.file_menu_prefers_internal_browser() || self.folder_target().0 == "dialog" {
                 let group = SharedString::from(format!("super-row-{index}-{row}"));
                 let browse_key = self.session.clone();
                 let middle_key = self.session.clone();
@@ -4933,9 +4923,7 @@ impl SuperMenuWindow {
         row.child(animate(self.visible_categories.len(), gear)).into_any_element()
     }
 
-    /// Every category opens at the same point below the strip, so
-    /// switching category only changes what extends to the right. Docked file
-    /// panels share the root's top edge and fit the height left below it.
+    /// Categories share an anchor. File browsing uses its own centered frame.
     fn menu_anchor(&self, size: (f32, f32)) -> (f32, f32) {
         let (strip, mut x) = self.layout(size);
         // Grow left into free space before moving a right-hand editor.
@@ -6271,6 +6259,17 @@ impl Render for SuperMenuWindow {
                 }),
             )
             .on_key_down(cx.listener(move |menu, event: &gpui::KeyDownEvent, _, cx| {
+                // Bubble fallback for clicks on non-input chrome. The focused
+                // child gets first refusal for editing, IME and image expansion.
+                if menu.render_current(&key_down_key, presentation)
+                    && menu.category == Category::File && menu.browsing()
+                    && event.keystroke.key == "escape" && !event.keystroke.modifiers.modified()
+                    && !menu.browser_composing(cx)
+                {
+                    menu.dismiss(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if menu.render_current(&key_down_key, presentation)
                     && menu.category != Category::Text
                     && !(menu.category == Category::File && menu.browsing())
@@ -6292,6 +6291,12 @@ impl Render for SuperMenuWindow {
             }));
         if self.session.is_none() {
             return root;
+        }
+        // One hit-test surface at a time. Neither cascades, hover cards,
+        // category switches nor the old floating status cover the browser.
+        if self.category == Category::File && self.browsing() {
+            return root.bg(gpui::black().opacity(if self.dark { 0.24 } else { 0.14 }))
+                .child(self.browser_workspace(size, cx));
         }
         if strip.height > 0.0 {
             root = root.child(self.category_strip(strip, size, cx));
@@ -6328,11 +6333,7 @@ impl Render for SuperMenuWindow {
                 let tree = self.tree(size, menu_anchor, cx);
                 let root_rect = self.column_rects.borrow().get(&0).copied();
                 if root_rect.is_some() && self.category == Category::File {
-                    // Panels first: cascades from the root still paint above them.
                     root = root.children(self.file_hint(strip, size));
-                    if self.browsing() {
-                        root = root.child(self.browser_workspace(size, cx));
-                    }
                 }
                 root = root.children(tree);
             }

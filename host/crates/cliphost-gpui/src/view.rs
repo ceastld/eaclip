@@ -268,6 +268,7 @@ pub struct ClipboardPreview {
     maintenance: Option<Task<()>>,
     titlebar_update: Option<crate::settings::TitlebarUpdate>,
     update_watch: Option<Task<()>>,
+    update_spinner: Option<Task<()>>,
     window_state: Value,
     configuration: Value,
     window_background: crate::window_background::BackgroundState,
@@ -592,6 +593,7 @@ impl ClipboardPreview {
             maintenance: None,
             titlebar_update: None,
             update_watch: None,
+            update_spinner: None,
             window_state: Value::Null,
             configuration: Value::Null,
             window_background: crate::window_background::BackgroundState::default(),
@@ -5447,32 +5449,91 @@ impl ClipboardPreview {
     }
 
     #[cfg(debug_assertions)]
-    pub fn preview_titlebar_update(&mut self) {
+    pub fn preview_titlebar_update(&mut self, download_percent: Option<u8>) {
+        use cliphost_updater::UpdatePhase;
         if cliphost_core::is_headless() {
             self.titlebar_update = Some(crate::settings::TitlebarUpdate {
-                version: "0.32.12".into(), busy: false, retry: false,
+                version: "0.32.12".into(),
+                phase: if download_percent.is_some() { UpdatePhase::Downloading } else { UpdatePhase::Available },
+                percent: download_percent.filter(|&value| value > 0),
             });
         }
+    }
+
+    fn sync_update_spinner(&mut self, cx: &mut Context<Self>) {
+        let animate = self.titlebar_update.as_ref().is_some_and(|n| n.busy() && n.percent.is_none())
+            && !crate::motion::reduced_motion()
+            && self.model.host().is_some_and(|host| host.hide_snapshot().visible);
+        if !animate {
+            self.update_spinner = None;
+        } else if self.update_spinner.is_none() {
+            // A full refresh-rate loop would also redraw the history list at 240 Hz.
+            self.update_spinner = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    Timer::after(crate::motion::TITLEBAR_UPDATE_FRAME).await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() { break; }
+                }
+            }));
+        }
+    }
+
+    fn update_ring(&self, percent: Option<u8>) -> impl IntoElement + 'static {
+        use gpui::{canvas, fill, outline, point, size, Bounds, PathBuilder};
+        use std::f32::consts::TAU;
+
+        let start = if self.update_spinner.is_some() {
+            (self.started.elapsed().as_secs_f64() / crate::motion::TITLEBAR_UPDATE_TURN.as_secs_f64()).fract() as f32
+        } else { 0.0 };
+        canvas(|_, _, _| {}, move |bounds, _, window, _| {
+            let white = gpui::white();
+            let stroke = px(2.0);
+            let track = if percent == Some(100) { white } else { white.opacity(0.32) };
+            window.paint_quad(outline(bounds, track, Default::default())
+                .corner_radii(px(9.0)).border_widths(stroke));
+            if percent == Some(100) { return; }
+
+            let sweep = f32::from(percent.unwrap_or(30)) / 100.0;
+            // Clockwise from twelve o'clock, matching the 18px SVG in UpdateNotice.
+            let at = |turn: f32| {
+                let (sin, cos) = (turn * TAU).sin_cos();
+                bounds.center() + point(px(8.0 * sin), px(-8.0 * cos))
+            };
+            let from = at(start);
+            let to = at(start + sweep);
+            if sweep > 0.0 {
+                let mut arc = PathBuilder::stroke(stroke);
+                arc.move_to(from);
+                arc.arc_to(point(px(8.0), px(8.0)), px(0.0), sweep > 0.5, true, to);
+                if let Ok(path) = arc.build() { window.paint_path(path, white); }
+            }
+            for end in [from, to] {
+                window.paint_quad(fill(Bounds::centered_at(end, size(stroke, stroke)), white)
+                    .corner_radii(px(1.0)));
+            }
+        }).size(px(18.0))
     }
 
     fn update_button(
         &self, notice: &crate::settings::TitlebarUpdate, t: &ThemeTokens, cx: &Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let version = notice.version.clone();
-        let hint = if notice.busy {
-            tr("正在更新…", "Updating…")
-        } else if notice.retry {
-            tr("更新未完成，点击重试并重启", "Update failed. Retry and restart")
+        let owner = cx.weak_entity();
+        let button_bottom = (self.tokens.layout.title_bar_height + self.tokens.titlebar_search.button_size) / 2.0;
+        let content = if notice.busy() {
+            self.update_ring(notice.percent).into_any_element()
         } else {
-            tr("点击更新并重启", "Update and restart")
+            let icon = if notice.phase == cliphost_updater::UpdatePhase::Error { "refresh" } else { "cloud-download" };
+            self.icon(icon, self.tokens.layout.chrome_icon_size, gpui::white()).into_any_element()
         };
         div().id("titlebar-update").relative().flex_none().flex().items_center().justify_center()
             .size(px(self.tokens.titlebar_search.button_size)).rounded_full()
             .bg(rgb(0x1075dc)).child(caption_exclusion())
-            .tooltip(preference_tooltip(format!("{version} · {hint}").into(), t.clone()))
+            .tooltip(list_preferences::live_preference_tooltip(move |cx| {
+                owner.upgrade().and_then(|view| view.read(cx).titlebar_update.as_ref().map(|update| update.tooltip()))
+                    .unwrap_or_default()
+            }, t.clone(), px(button_bottom + 8.0)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .when(notice.busy, |button| button.opacity(0.65))
-            .when(!notice.busy, |button| button.cursor_pointer()
+            .when(!notice.busy(), |button| button.cursor_pointer()
                 .hover(|style| style.bg(rgb(0x0964c5)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
@@ -5482,8 +5543,7 @@ impl ClipboardPreview {
                         }
                     }
                 })))
-            .child(self.icon(if notice.busy || notice.retry { "refresh" } else { "cloud-download" },
-                self.tokens.layout.chrome_icon_size, gpui::white()))
+            .child(content)
     }
 
     fn tool_button(
@@ -6299,6 +6359,7 @@ impl Render for ClipboardPreview {
         self.sync_overlay_guard();
         self.sync_native_interactions(cx);
         self.sync_keyboard_paste_status(window, cx);
+        self.sync_update_spinner(cx);
         let keyboard_motion_now = Instant::now();
         self.keyboard_paste_amount = self.keyboard_paste_motion.value((),
             if self.keyboard_paste_active { 1.0 } else { 0.0 },

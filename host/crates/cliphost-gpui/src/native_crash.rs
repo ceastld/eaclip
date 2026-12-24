@@ -174,15 +174,21 @@ mod windows_impl {
             append_wide(&mut message, &mut position, path.as_os_str().encode_wide());
         }
         append_wide(
-            &mut message,
-            &mut position,
-            "\n\n程序即将退出。请将日志发给开发者。\n按 Ctrl+C 可复制此错误提示。\n原生故障未采集 Rust 调用栈。".encode_utf16(),
-        );
-        append_wide(
             &mut message_unwritten,
             &mut unwritten_position,
-            "本次原生异常未能写入日志。\n按 Ctrl+C 可复制此错误提示并反馈，也可截图。\n原生故障未采集 Rust 调用栈。\n程序即将退出。".encode_utf16(),
+            "本次原生异常未能写入日志。".encode_utf16(),
         );
+        for (buffer, offset) in [
+            (&mut message, &mut position),
+            (&mut message_unwritten, &mut unwritten_position),
+        ] {
+            append_wide(
+                buffer,
+                offset,
+                "\n原生故障未采集 Rust 调用栈。\n程序即将退出。\n\n".encode_utf16(),
+            );
+            append_wide(buffer, offset, crate::crash_dialog::REPORT_HINT.encode_utf16());
+        }
 
         // The owned append handle deliberately lasts until process termination.
         // A single WriteFile uses FILE_APPEND_DATA without a Rust file mutex.

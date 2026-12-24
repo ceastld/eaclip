@@ -33,4 +33,4 @@ Quicker 入口继续使用已发布的 `0.31.14.1` DLL；x64 最低兼容要求�
 
 正式附件按两种架构分别完成回归、隔离启动、文件身份和载荷校验，并对原始分发 ZIP 扫描后发布。隔离检查不代替中文输入法、物理拖放、第三方应用回贴、真实显卡重置或 ARM64 桌面操作验收。程序尚未配置可信发布者代码签名，也未取得卡巴斯基复测确认。
 
-问题反馈与功能建议请提交到 [统一反馈仓库](https://github.com/QuickerHub/cea-action-issues/issues)。
+问题反馈与功能建议请提交到 [eaclip Issues](https://github.com/ceastld/eaclip/issues)。

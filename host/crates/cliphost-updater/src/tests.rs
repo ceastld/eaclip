@@ -16,6 +16,18 @@ pub(crate) fn temporary() -> tempfile::TempDir {
 }
 
 #[test]
+fn download_progress_waits_for_bytes_and_never_rounds_up_to_complete() {
+    use crate::download_percent;
+    assert_eq!(download_percent(0, Some(120)), None);
+    assert_eq!(download_percent(25, None), None);
+    assert_eq!(download_percent(25, Some(0)), None);
+    assert_eq!(download_percent(75, Some(120)), Some(62));
+    assert_eq!(download_percent(999, Some(1000)), Some(99));
+    assert_eq!(download_percent(u64::MAX, Some(u64::MAX)), Some(100));
+    assert_eq!(download_percent(121, Some(120)), Some(100));
+}
+
+#[test]
 fn update_button_requires_a_newer_release_and_a_supported_installation() {
     use crate::{invalid, lock, OfficialRelease, UpdateConfig, UpdateService};
     let temp = temporary();

@@ -93,7 +93,7 @@
 - `M` 打开右键菜单——请直接右键条目。
 - 列表里的 `Ctrl` + `Space` 切换单行选中。
 
-尚未提供的绑定请通过 [反馈仓库](https://github.com/QuickerHub/cea-action-issues/issues) 提交建议；未列出的按键不表示已经提供。
+如需新增快捷键绑定，请在 [EaClip Issues](https://github.com/ceastld/eaclip/issues) 提交建议。
 
 ## 鼠标操作
 
@@ -141,4 +141,4 @@
 | `Ctrl` + `Z` | 在 6 秒撤销期限内恢复刚取下的标签 |
 | `Esc` | 逐层返回或收起；拖动标签时取消当前拖动 |
 
-展开、固定与拖放说明见 [贴顶晾衣绳用法](usage.md#贴顶晾衣绳)。
+展开、固定与拖放说明见 [贴顶超级菜单](usage.md#贴顶超级菜单)。
