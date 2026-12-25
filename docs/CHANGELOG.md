@@ -4,6 +4,12 @@
 
 0.31.18、0.31.19、0.31.20、0.31.22、0.31.25、0.31.27、0.32.9 和 0.32.26 是未公开发布的候选版本，其内容分别由 0.31.21、0.31.23、0.31.26、0.31.28、0.32.10 和 0.32.27 承接，因此不单独列出。
 
+## 0.32.28（2026-12-26）
+
+[版本说明](../release-notes/rust-v0.32.28.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.28) · Windows x64
+
+- 版本检查改用 EaClip 更新清单和 GitHub，更新包通过 CNB 和 GitHub 下载，停止访问缤纷云。
+
 ## 0.32.27（2026-12-24）
 
 [版本说明](../release-notes/rust-v0.32.27.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/rust-v0.32.27) · Windows x64
