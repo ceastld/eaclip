@@ -4,7 +4,9 @@ cbuffer GlobalParams: register(b0) {
     float4 gamma_ratios;
     float2 global_viewport_size;
     float grayscale_enhanced_contrast;
-    uint _pad;
+    uint rounded_content;
+    float2 render_target_origin;
+    uint2 _pad;
 };
 
 Texture2D<float4> t_sprite: register(t0);
@@ -87,7 +89,7 @@ static const float M_PI_F = 3.141592653f;
 static const float3 GRAYSCALE_FACTORS = float3(0.2126f, 0.7152f, 0.0722f);
 
 float4 to_device_position_impl(float2 position) {
-    float2 device_position = position / global_viewport_size * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    float2 device_position = (position - render_target_origin) / global_viewport_size * float2(2.0, -2.0) + float2(-1.0, 1.0);
     return float4(device_position, 0., 1.);
 }
 
@@ -270,7 +272,7 @@ float4 to_device_position_transformed(float2 unit_vertex, Bounds bounds,
                                       TransformationMatrix transformation) {
     float2 position = unit_vertex * bounds.size + bounds.origin;
     float2 transformed = mul(position, transformation.rotation_scale) + transformation.translation;
-    float2 device_position = transformed / global_viewport_size * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    float2 device_position = (transformed - render_target_origin) / global_viewport_size * float2(2.0, -2.0) + float2(-1.0, 1.0);
     return float4(device_position, 0.0, 1.0);
 }
 
@@ -518,7 +520,7 @@ QuadVertexOutput quad_vertex(uint vertex_id: SV_VertexID, uint quad_id: SV_Insta
 
 float4 quad_fragment(QuadFragmentInput input): SV_Target {
     Quad quad = quads[input.quad_id];
-    float4 background_color = gradient_color(quad.background, input.position.xy, quad.bounds,
+    float4 background_color = gradient_color(quad.background, (input.position.xy + render_target_origin), quad.bounds,
     input.background_solid, input.background_color0, input.background_color1);
 
     bool unrounded = quad.corner_radii.top_left == 0.0 &&
@@ -537,7 +539,7 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
 
     float2 size = quad.bounds.size;
     float2 half_size = size / 2.;
-    float2 the_point = input.position.xy - quad.bounds.origin;
+    float2 the_point = (input.position.xy + render_target_origin) - quad.bounds.origin;
     float2 center_to_point = the_point - half_size;
 
     // Signed distance field threshold for inclusion of pixels. 0.5 is the
@@ -864,7 +866,7 @@ float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
 
     float2 half_size = shadow.bounds.size / 2.;
     float2 center = shadow.bounds.origin + half_size;
-    float2 point0 = input.position.xy - center;
+    float2 point0 = (input.position.xy + render_target_origin) - center;
     float corner_radius = pick_corner_radius(point0, shadow.corner_radii);
 
     // The signal is only non-zero in a limited range, so don't waste samples
@@ -948,9 +950,26 @@ float4 path_rasterization_fragment(PathFragmentInput input): SV_Target {
     GradientColor gradient = prepare_gradient_color(
         background.tag, background.color_space, background.solid, background.colors);
 
-    float4 color = gradient_color(background, input.position.xy, bounds,
+    float4 color = gradient_color(background, (input.position.xy + render_target_origin), bounds,
         gradient.solid, gradient.color0, gradient.color1);
     return float4(color.rgb * color.a * alpha, alpha * color.a);
+}
+
+float4 premultiply(float4 color) {
+    return float4(color.rgb * color.a, color.a);
+}
+
+float4 sample_premultiplied_sprite(float2 source_position, AtlasTile tile) {
+    float2 centered = source_position - 0.5;
+    int2 base = int2(floor(centered));
+    float2 weight = frac(centered);
+    int2 last = tile.bounds.size - int2(1, 1);
+    int2 origin = tile.bounds.origin;
+    float4 a = premultiply(t_sprite.Load(int3(origin + clamp(base, int2(0, 0), last), 0)));
+    float4 b = premultiply(t_sprite.Load(int3(origin + clamp(base + int2(1, 0), int2(0, 0), last), 0)));
+    float4 c = premultiply(t_sprite.Load(int3(origin + clamp(base + int2(0, 1), int2(0, 0), last), 0)));
+    float4 d = premultiply(t_sprite.Load(int3(origin + clamp(base + int2(1, 1), int2(0, 0), last), 0)));
+    return lerp(lerp(a, b, weight.x), lerp(c, d, weight.x), weight.y);
 }
 
 /*
@@ -961,14 +980,23 @@ float4 path_rasterization_fragment(PathFragmentInput input): SV_Target {
 
 struct PathSprite {
     Bounds bounds;
+    Bounds intermediate_bounds;
+    Bounds brush_bounds;
+    Bounds brush_tile;
+    float4 tint;
+    uint image;
+    uint coverage_union;
+    uint2 padding;
 };
 
 struct PathSpriteVertexOutput {
     float4 position: SV_Position;
     float2 texture_coords: TEXCOORD0;
+    nointerpolation uint sprite_id: TEXCOORD1;
 };
 
 StructuredBuffer<PathSprite> path_sprites: register(t1);
+Texture2D<float4> t_path_brush: register(t2);
 
 PathSpriteVertexOutput path_sprite_vertex(uint vertex_id: SV_VertexID, uint sprite_id: SV_InstanceID) {
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
@@ -978,16 +1006,53 @@ PathSpriteVertexOutput path_sprite_vertex(uint vertex_id: SV_VertexID, uint spri
     float4 device_position = to_device_position(unit_vertex, sprite.bounds);
 
     float2 screen_position = sprite.bounds.origin + unit_vertex * sprite.bounds.size;
-    float2 texture_coords = screen_position / global_viewport_size;
+    float2 texture_coords = (screen_position - sprite.intermediate_bounds.origin) / sprite.intermediate_bounds.size;
 
     PathSpriteVertexOutput output;
     output.position = device_position;
     output.texture_coords = texture_coords;
+    output.sprite_id = sprite_id;
     return output;
 }
 
 float4 path_sprite_fragment(PathSpriteVertexOutput input): SV_Target {
-    return t_sprite.Sample(s_sprite, input.texture_coords);
+    float4 mask = t_sprite.Sample(s_sprite, input.texture_coords);
+    PathSprite sprite = path_sprites[input.sprite_id];
+    if (sprite.image == 0) {
+        if (sprite.coverage_union != 0) {
+            // 遮罩只含几何覆盖率，单笔颜色与透明度在此处合成一次。
+            float alpha = mask.a * sprite.tint.a;
+            return float4(sprite.tint.rgb * alpha, alpha);
+        }
+        return mask;
+    }
+    float2 atlas_size;
+    t_path_brush.GetDimensions(atlas_size.x, atlas_size.y);
+    float2 unit = ((input.position.xy + render_target_origin) - sprite.brush_bounds.origin) / sprite.brush_bounds.size;
+    float2 texel = sprite.brush_tile.origin + unit * sprite.brush_tile.size;
+    texel = clamp(texel, sprite.brush_tile.origin + 0.5,
+                  sprite.brush_tile.origin + sprite.brush_tile.size - 0.5);
+    if (rounded_content != 0u) {
+        // 组内图像画刷保留透明 RGB 的预乘插值；coverage/tint 只作用一次。
+        float2 centered = texel - 0.5;
+        int2 base = int2(floor(centered));
+        float2 weight = frac(centered);
+        int2 first = int2(sprite.brush_tile.origin);
+        int2 last = int2(sprite.brush_tile.origin + sprite.brush_tile.size) - int2(1, 1);
+        float4 a = premultiply(t_path_brush.Load(int3(clamp(base, first, last), 0)));
+        float4 b = premultiply(t_path_brush.Load(int3(clamp(base + int2(1, 0), first, last), 0)));
+        float4 c = premultiply(t_path_brush.Load(int3(clamp(base + int2(0, 1), first, last), 0)));
+        float4 d = premultiply(t_path_brush.Load(int3(clamp(base + int2(1, 1), first, last), 0)));
+        float4 color = lerp(lerp(a, b, weight.x), lerp(c, d, weight.x), weight.y);
+        return color * mask.a * (sprite.coverage_union != 0u ? sprite.tint.a : 1.0);
+    }
+    float4 color = t_path_brush.Sample(s_sprite, texel / atlas_size);
+    float alpha = color.a * mask.a;
+    if (sprite.coverage_union != 0) {
+        // 图像已含原图×笔色，仅追加一次路径透明度，不把 AA 烘焙进画刷。
+        alpha *= sprite.tint.a;
+    }
+    return float4(color.rgb * alpha, alpha);
 }
 
 /*
@@ -1046,7 +1111,7 @@ float4 underline_fragment(UnderlineFragmentInput input): SV_Target {
         float half_thickness = underline.thickness * 0.5;
         float2 origin = underline.bounds.origin;
 
-        float2 st = ((input.position.xy - origin) / underline.bounds.size.y) - float2(0., 0.5);
+        float2 st = (((input.position.xy + render_target_origin) - origin) / underline.bounds.size.y) - float2(0., 0.5);
         float frequency = (M_PI_F * WAVE_FREQUENCY * underline.thickness) / underline.bounds.size.y;
         float amplitude = (underline.thickness * WAVE_HEIGHT_RATIO) / underline.bounds.size.y;
 
@@ -1127,7 +1192,8 @@ float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Targe
 
 struct PolychromeSprite {
     uint order;
-    uint pad;
+    // Rust 侧复用原 pad 的 4 字节；0 保留线性采样，1 为精确最近邻。
+    uint image_sampling;
     uint grayscale;
     float opacity;
     Bounds bounds;
@@ -1169,14 +1235,167 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
 
 float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
     PolychromeSprite sprite = poly_sprites[input.sprite_id];
-    float4 sample = t_sprite.Sample(s_sprite, input.tile_position);
-    float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+    bool nearest = sprite.image_sampling == 1u;
+    float4 sample;
+    if (nearest) {
+        // SV_Position 为物理像素中心，与 CPU 导出的 floor(源像素坐标) 一致。
+        // 直接读取当前 tile 内的像素，既不插值硬 alpha，也不采到 atlas 邻图。
+        float2 source_position = ((input.position.xy + render_target_origin) - sprite.bounds.origin)
+            * float2(sprite.tile.bounds.size) / sprite.bounds.size;
+        int2 texel = clamp(int2(floor(source_position)), int2(0, 0),
+            sprite.tile.bounds.size - int2(1, 1));
+        sample = t_sprite.Load(int3(sprite.tile.bounds.origin + texel, 0));
+    } else {
+        // 线性过滤只延拓当前图块的边缘像素，不能混入 atlas 邻图或空隙。
+        float2 atlas_size;
+        t_sprite.GetDimensions(atlas_size.x, atlas_size.y);
+        float2 first_texel = (float2(sprite.tile.bounds.origin) + 0.5) / atlas_size;
+        float2 last_texel = (float2(sprite.tile.bounds.origin)
+            + float2(sprite.tile.bounds.size) - 0.5) / atlas_size;
+        sample = t_sprite.Sample(s_sprite, clamp(input.tile_position, first_texel, last_texel));
+    }
+    float edge_alpha = 1.0;
+    if (!nearest || sprite.corner_radii.top_left > 0.0
+        || sprite.corner_radii.top_right > 0.0
+        || sprite.corner_radii.bottom_right > 0.0
+        || sprite.corner_radii.bottom_left > 0.0) {
+        float distance = quad_sdf((input.position.xy + render_target_origin), sprite.bounds, sprite.corner_radii);
+        edge_alpha = saturate(0.5 - distance);
+    }
 
     float4 color = sample;
     if ((sprite.grayscale & 0xFFu) != 0u) {
         float3 grayscale = dot(color.rgb, GRAYSCALE_FACTORS);
         color = float4(grayscale, sample.a);
     }
-    color.a *= sprite.opacity * saturate(0.5 - distance);
+    color.a *= sprite.opacity * edge_alpha;
     return color;
+}
+
+/*
+**
+**              Grouped polychrome sprites (premultiplied interpolation)
+**
+*/
+PolychromeSpriteVertexOutput grouped_polychrome_sprite_vertex(uint vertex_id: SV_VertexID, uint sprite_id: SV_InstanceID) {
+    return polychrome_sprite_vertex(vertex_id, sprite_id);
+}
+
+float4 grouped_polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
+    PolychromeSprite sprite = poly_sprites[input.sprite_id];
+    float2 position = input.position.xy + render_target_origin;
+    float2 source_position = (position - sprite.bounds.origin)
+        * float2(sprite.tile.bounds.size) / sprite.bounds.size;
+    bool nearest = sprite.image_sampling == 1u;
+    float4 color;
+    if (nearest) {
+        // 已在 CPU 的物理目标格采样时保持 exact；不重新插值半透明边缘。
+        int2 texel = clamp(int2(floor(source_position)), int2(0, 0),
+            sprite.tile.bounds.size - int2(1, 1));
+        color = premultiply(t_sprite.Load(int3(sprite.tile.bounds.origin + texel, 0)));
+    } else {
+        color = sample_premultiplied_sprite(source_position, sprite.tile);
+    }
+    float edge_alpha = 1.0;
+    if (!nearest || sprite.corner_radii.top_left > 0.0
+        || sprite.corner_radii.top_right > 0.0
+        || sprite.corner_radii.bottom_right > 0.0
+        || sprite.corner_radii.bottom_left > 0.0) {
+        edge_alpha = saturate(0.5 - quad_sdf(position, sprite.bounds, sprite.corner_radii));
+    }
+    if ((sprite.grayscale & 0xFFu) != 0u) {
+        color.rgb = dot(color.rgb, GRAYSCALE_FACTORS);
+    }
+    // 颜色已经预乘，RGB 与 alpha 同时乘 opacity/coverage，以 ONE source blend 复合。
+    return color * sprite.opacity * edge_alpha;
+}
+
+/*
+**
+**              Rounded content group composition
+**
+*/
+struct RoundedContentSprite {
+    Bounds bounds; // 整数物理 ROI；纹理像素与窗口像素中心严格一一对应。
+    Bounds contour_bounds;
+    Bounds clip_bounds;
+    Corners corner_radii;
+    Corners corner_radii_y;
+    uint has_mask;
+    uint3 padding;
+};
+
+StructuredBuffer<RoundedContentSprite> rounded_content_sprites: register(t1);
+
+struct RoundedContentVertexOutput {
+    float4 position: SV_Position;
+    nointerpolation uint sprite_id: TEXCOORD0;
+    float4 clip_distance: SV_ClipDistance;
+};
+struct RoundedContentFragmentInput {
+    float4 position: SV_Position;
+    nointerpolation uint sprite_id: TEXCOORD0;
+};
+
+RoundedContentVertexOutput rounded_content_group_vertex(uint vertex_id: SV_VertexID, uint sprite_id: SV_InstanceID) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    RoundedContentSprite sprite = rounded_content_sprites[sprite_id];
+    RoundedContentVertexOutput output;
+    output.position = to_device_position(unit_vertex, sprite.bounds);
+    output.sprite_id = sprite_id;
+    output.clip_distance = distance_from_clip_rect(unit_vertex, sprite.bounds, sprite.clip_bounds);
+    return output;
+}
+
+// 与贴图 CPU 的 8x8 像素中心覆盖一致：分别保留两轴半径，不把椭圆改成圆。
+bool rounded_content_contains(float2 position, RoundedContentSprite sprite) {
+    float2 local = position - sprite.contour_bounds.origin;
+    float2 dimensions = sprite.contour_bounds.size;
+    if (any(local < 0.0) || any(local > dimensions)) { return false; }
+    float2 centered = local - dimensions * 0.5;
+    float2 radius = min(float2(pick_corner_radius(centered, sprite.corner_radii),
+        pick_corner_radius(centered, sprite.corner_radii_y)), dimensions * 0.5);
+    if (radius.x == 0.0 || radius.y == 0.0) { return true; }
+    float2 q = max(abs(centered) - (dimensions * 0.5 - radius), 0.0) / radius;
+    return dot(q, q) <= 1.0;
+}
+
+float rounded_content_coverage(float2 position, RoundedContentSprite sprite) {
+    float2 local = position - sprite.contour_bounds.origin;
+    float2 dimensions = sprite.contour_bounds.size;
+    if (any(local + 0.5 <= 0.0) || any(local - 0.5 >= dimensions)) { return 0.0; }
+    float2 centered = local - dimensions * 0.5;
+    float2 radius = min(float2(pick_corner_radius(centered, sprite.corner_radii),
+        pick_corner_radius(centered, sprite.corner_radii_y)), dimensions * 0.5);
+    // 完全在直边内部且不接近圆角边缘时免采样；边缘用原 64 个固定样本。
+    if (all(local >= 0.5) && all(local <= dimensions - 0.5) && all(abs(centered) >= 0.5)) {
+        if (radius.x == 0.0 || radius.y == 0.0) { return 1.0; }
+        float2 q = max(abs(centered) - (dimensions * 0.5 - radius), 0.0) / radius;
+        float reach = length(0.5 / radius);
+        float distance = length(q);
+        if (distance <= 1.0 - reach) { return 1.0; }
+        if (distance >= 1.0 + reach) { return 0.0; }
+    }
+    uint covered = 0u;
+    [unroll] for (uint y = 0u; y < 8u; ++y) {
+        [unroll] for (uint x = 0u; x < 8u; ++x) {
+            float2 sample_position = position - 0.5 + (float2(x, y) + 0.5) / 8.0;
+            covered += rounded_content_contains(sample_position, sprite) ? 1u : 0u;
+        }
+    }
+    return float(covered) / 64.0;
+}
+
+float4 rounded_content_group_fragment(RoundedContentFragmentInput input): SV_Target {
+    RoundedContentSprite sprite = rounded_content_sprites[input.sprite_id];
+    float2 position = input.position.xy + render_target_origin;
+    int2 texel = int2(floor(position - sprite.bounds.origin));
+    float4 color = t_sprite.Load(int3(texel, 0));
+    float coverage = rounded_content_coverage(position, sprite);
+    if (sprite.has_mask != 0u) {
+        // 白色路径 union 已在 GPU 完成，mask和颜色使用相同整数ROI texel。
+        coverage *= t_path_brush.Load(int3(texel, 0)).a;
+    }
+    // 已合成完底图与全部矢量层后一次加轮廓覆盖，嵌套组独立隔离。
+    return color * coverage;
 }

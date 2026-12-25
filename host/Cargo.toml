@@ -32,7 +32,7 @@ serde_json = "1"
 thiserror = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde", "clock"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "=0.40.2", features = ["bundled", "fallible_uint"] }
 blake3 = "1"
 sha2 = "0.10"
 rcgen = "0.13"
@@ -144,3 +144,21 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 panic = "unwind"
+
+# Local link-size probe. Keep Clip panic recovery and RaiShot CPU-intensive codecs.
+[profile.fusion]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+
+[profile.fusion.package.rustshot]
+opt-level = 2
+codegen-units = 16
+[profile.fusion.package.rustshot-gif-codec]
+opt-level = 3
+[profile.fusion.package.gif]
+opt-level = 3
+[profile.fusion.package.weezl]
+opt-level = 3

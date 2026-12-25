@@ -10,7 +10,7 @@ mod tests;
 
 use rusqlite::{
     backup::{Backup, StepResult},
-    params, Connection, DatabaseName, OpenFlags,
+    params, Connection, MAIN_DB, OpenFlags,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -215,7 +215,7 @@ pub fn build_candidate_with_source_aliases(
     let snapshot = backup_snapshot(&source_connection, started, observer)?;
     let (source_snapshot_sha256, source_archive_sha256) = {
         let bytes = snapshot
-            .serialize(DatabaseName::Main)
+            .serialize(MAIN_DB)
             .map_err(|e| e.to_string())?;
         if bytes.len() as u64 > MAX_CANDIDATE_SOURCE_BYTES {
             return Err("WAL 快照超过候选转换器内存安全上限，未开始全量转换。".into());

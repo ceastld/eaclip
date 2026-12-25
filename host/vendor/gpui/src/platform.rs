@@ -72,6 +72,19 @@ pub use app_menu::*;
 pub use keyboard::*;
 pub use keystroke::*;
 
+/// Snapshot a native key while processing its message on the owning Windows thread.
+/// This preserves the keyboard layout and modifiers for later dispatch_event replay.
+#[cfg(target_os = "windows")]
+pub fn snapshot_windows_keystroke(virtual_key: u16, lparam: isize) -> Option<Keystroke> {
+    windows::snapshot_native_keystroke(virtual_key, lparam)
+}
+
+/// Snapshot thread-local Windows modifiers without modifying the system keyboard state.
+#[cfg(target_os = "windows")]
+pub fn snapshot_windows_modifiers() -> crate::Modifiers {
+    windows::current_modifiers()
+}
+
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub(crate) use linux::*;
 #[cfg(target_os = "macos")]
@@ -506,6 +519,14 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_close(&self, callback: Box<dyn FnOnce()>);
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn draw(&self, scene: &Scene);
+    /// 按需读取下一次实际绘制的帧缓冲区域，坐标为窗口客户区物理像素。
+    fn request_frame_capture(&self, _region: [u32; 4]) -> Result<()> {
+        Err(anyhow::anyhow!("当前平台不支持读取窗口帧缓冲"))
+    }
+    /// 每次请求的紧密 BGRA 结果只能取走一次；未完成时返回 None。
+    fn take_frame_capture(&self) -> Option<Result<Vec<u8>>> {
+        None
+    }
     fn completed_frame(&self) {}
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
 
@@ -557,6 +578,28 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn gpu_specs(&self) -> Option<GpuSpecs>;
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
+
+    /// 本帧是否注册了文本输入处理器；没有时平台可关闭输入法，避免单键快捷键触发组字。
+    fn set_ime_enabled(&self, _enabled: bool) {}
+
+    /// 移动原生窗口前按目标客户区物理矩形更新逻辑尺寸、原点并调整交换链，
+    /// 使随后的绘制即为新尺寸；调用方 Present 后再移动窗口。不支持的平台返回错误。
+    fn prepare_content_bounds(&self, _bounds: Bounds<DevicePixels>) -> Result<()> {
+        Err(anyhow::anyhow!("prepare_content_bounds is not supported"))
+    }
+
+    /// 等 GPU 执行完已提交的绘制命令；超时或平台不支持时返回 false。
+    fn wait_for_gpu(&self, _timeout: Duration) -> bool {
+        false
+    }
+
+    /// 下一次绘制只渲染、不 Present，由 `present_deferred` 提交；不支持的平台照常 Present。
+    fn defer_next_present(&self) {}
+
+    /// 提交推迟的帧并清除推迟标记；没有待提交帧或不支持时返回 false。
+    fn present_deferred(&self) -> bool {
+        false
+    }
 
     #[cfg(any(test, feature = "test-support"))]
     fn as_test(&mut self) -> Option<&mut TestWindow> {
@@ -1511,6 +1554,15 @@ pub enum CursorStyle {
     /// A cursor indicating that the operation will result in a context menu
     /// corresponds to the CSS cursor value `context-menu`
     ContextualMenu,
+
+    /// A cursor indicating that the item can be moved in any direction
+    /// corresponds to the CSS cursor value `move`
+    ResizeAll,
+
+    /// A caller-owned native cursor handle (Windows `HCURSOR`).
+    /// The caller keeps the handle alive while any window may still use it;
+    /// other platforms fall back to the default cursor.
+    Native(isize),
 
     /// Hide the cursor
     None,

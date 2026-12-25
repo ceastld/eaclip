@@ -20,6 +20,9 @@ pub(crate) type PathVertex_ScaledPixels = PathVertex<ScaledPixels>;
 
 pub(crate) type DrawOrder = u32;
 
+#[cfg(windows)]
+use std::sync::{Arc, atomic::AtomicU64};
+
 #[derive(Default)]
 pub(crate) struct Scene {
     pub(crate) paint_operations: Vec<PaintOperation>,
@@ -32,6 +35,10 @@ pub(crate) struct Scene {
     pub(crate) monochrome_sprites: Vec<MonochromeSprite>,
     pub(crate) polychrome_sprites: Vec<PolychromeSprite>,
     pub(crate) surfaces: Vec<PaintSurface>,
+    #[cfg(windows)]
+    rounded_content_groups: usize,
+    #[cfg(windows)]
+    grouped_batches: Vec<GroupedBatch>,
 }
 
 impl Scene {
@@ -46,6 +53,11 @@ impl Scene {
         self.monochrome_sprites.clear();
         self.polychrome_sprites.clear();
         self.surfaces.clear();
+        #[cfg(windows)]
+        {
+            self.rounded_content_groups = 0;
+            self.grouped_batches.clear();
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -62,6 +74,48 @@ impl Scene {
     pub fn pop_layer(&mut self) {
         self.layer_stack.pop();
         self.paint_operations.push(PaintOperation::EndLayer);
+    }
+
+    /// A compositing barrier, rather than a draw-order layer. Every child keeps
+    /// its original paint order until the group is composited once by Windows.
+    #[cfg(windows)]
+    pub(crate) fn push_rounded_content_group(&mut self, group: RoundedContentGroup) -> usize {
+        self.rounded_content_groups += 1;
+        let index = self.paint_operations.len();
+        self.paint_operations
+            .push(PaintOperation::StartRoundedContentGroup(group));
+        index
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn set_rounded_content_ready(&mut self, index: usize, ready: bool) -> bool {
+        match self.paint_operations.get_mut(index) {
+            Some(PaintOperation::StartRoundedContentGroup(group)) => {
+                group.content_ready = ready;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 保留层内容未完整绘制时撤销本次键，renderer 只合成本帧、不登记可复用内容。
+    #[cfg(windows)]
+    pub(crate) fn clear_retained_key(&mut self, index: usize) {
+        if let Some(PaintOperation::StartRoundedContentGroup(RoundedContentGroup {
+            retained: Some(op),
+            ..
+        })) = self.paint_operations.get_mut(index)
+        {
+            op.key = 0;
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn pop_rounded_content_group(&mut self) {
+        // Even an unmatched end must reach the renderer's balance validation.
+        self.rounded_content_groups += 1;
+        self.paint_operations
+            .push(PaintOperation::EndRoundedContentGroup);
     }
 
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
@@ -120,11 +174,92 @@ impl Scene {
                 PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
                 PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
                 PaintOperation::EndLayer => self.pop_layer(),
+                #[cfg(windows)]
+                PaintOperation::StartRoundedContentGroup(group) => {
+                    self.push_rounded_content_group(group.clone());
+                }
+                #[cfg(windows)]
+                PaintOperation::EndRoundedContentGroup => self.pop_rounded_content_group(),
             }
         }
     }
 
+    /// Group boundaries are barriers. Adjacent compatible primitives may batch,
+    /// but typed arrays retain insertion order and paths never need re-cloning.
+    #[cfg(windows)]
+    fn finish_grouped_batches(&mut self) {
+        const MAX_BATCH: usize = 4096;
+        self.grouped_batches.clear();
+        let mut offsets = [0_usize; 7];
+        for operation in &self.paint_operations {
+            let (kind, texture, isolated) = match operation {
+                PaintOperation::StartRoundedContentGroup(group) => {
+                    self.grouped_batches
+                        .push(GroupedBatch::Start(group.clone()));
+                    continue;
+                }
+                PaintOperation::EndRoundedContentGroup => {
+                    self.grouped_batches.push(GroupedBatch::End);
+                    continue;
+                }
+                PaintOperation::StartLayer(_) | PaintOperation::EndLayer => continue,
+                PaintOperation::Primitive(primitive) => match primitive {
+                    Primitive::Shadow(_) => (PrimitiveKind::Shadow, None, false),
+                    Primitive::Quad(_) => (PrimitiveKind::Quad, None, false),
+                    Primitive::Path(path) => (
+                        PrimitiveKind::Path,
+                        None,
+                        path.image.is_some() || path.coverage_union,
+                    ),
+                    Primitive::Underline(_) => (PrimitiveKind::Underline, None, false),
+                    Primitive::MonochromeSprite(sprite) => (
+                        PrimitiveKind::MonochromeSprite,
+                        Some(sprite.tile.texture_id),
+                        false,
+                    ),
+                    Primitive::PolychromeSprite(sprite) => (
+                        PrimitiveKind::PolychromeSprite,
+                        Some(sprite.tile.texture_id),
+                        false,
+                    ),
+                    Primitive::Surface(_) => (PrimitiveKind::Surface, None, false),
+                },
+            };
+            let index = offsets[kind as usize];
+            offsets[kind as usize] += 1;
+            if !isolated {
+                if let Some(GroupedBatch::Primitives {
+                    kind: previous,
+                    range,
+                    texture: previous_texture,
+                    isolated: false,
+                }) = self.grouped_batches.last_mut()
+                {
+                    if *previous == kind
+                        && *previous_texture == texture
+                        && range.end == index
+                        && range.len() < MAX_BATCH
+                    {
+                        range.end += 1;
+                        continue;
+                    }
+                }
+            }
+            self.grouped_batches.push(GroupedBatch::Primitives {
+                kind,
+                range: index..index + 1,
+                texture,
+                isolated,
+            });
+        }
+    }
+
     pub fn finish(&mut self) {
+        #[cfg(windows)]
+        if self.rounded_content_groups > 0 {
+            self.finish_grouped_batches();
+            return;
+        }
         self.shadows.sort_by_key(|shadow| shadow.order);
         self.quads.sort_by_key(|quad| quad.order);
         self.paths.sort_by_key(|path| path.order);
@@ -144,7 +279,14 @@ impl Scene {
         allow(dead_code)
     )]
     pub(crate) fn batches(&self) -> impl Iterator<Item = PrimitiveBatch<'_>> {
-        BatchIterator {
+        #[cfg(windows)]
+        if self.rounded_content_groups > 0 {
+            return SceneBatchIterator::Grouped {
+                scene: self,
+                iterator: self.grouped_batches.iter(),
+            };
+        }
+        SceneBatchIterator::Sorted(BatchIterator {
             shadows: &self.shadows,
             shadows_start: 0,
             shadows_iter: self.shadows.iter().peekable(),
@@ -166,7 +308,7 @@ impl Scene {
             surfaces: &self.surfaces,
             surfaces_start: 0,
             surfaces_iter: self.surfaces.iter().peekable(),
-        }
+        })
     }
 }
 
@@ -193,6 +335,373 @@ pub(crate) enum PaintOperation {
     Primitive(Primitive),
     StartLayer(Bounds<ScaledPixels>),
     EndLayer,
+    #[cfg(windows)]
+    StartRoundedContentGroup(RoundedContentGroup),
+    #[cfg(windows)]
+    EndRoundedContentGroup,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug)]
+pub(crate) struct RoundedContentGroup {
+    pub(crate) bounds: Bounds<ScaledPixels>,
+    pub(crate) clip_bounds: Bounds<ScaledPixels>,
+    pub(crate) corner_radii: Corners<ScaledPixels>,
+    pub(crate) corner_radii_y: Corners<ScaledPixels>,
+    pub(crate) mask: Option<Arc<Path<ScaledPixels>>>,
+    pub(crate) completion: Option<Arc<AtomicU64>>,
+    pub(crate) content_ready: bool,
+    /// 跨帧保留的内容层；`None` 为普通逐帧圆角组。
+    pub(crate) retained: Option<RetainedOp>,
+}
+
+/// 一次保留层绘制请求。`id` 每次 paint 唯一，同一 Scene 重复 Present 时据此直接复用。
+#[cfg(windows)]
+#[derive(Clone, Debug)]
+pub(crate) struct RetainedOp {
+    pub(crate) layer: Arc<crate::RetainedLayer>,
+    pub(crate) id: u64,
+    /// 本次完成后纹理内容的键；0 表示内容不完整，不能被后续帧复用。
+    pub(crate) key: u64,
+    pub(crate) mode: crate::RetainedPaint,
+}
+
+#[cfg(all(test, windows))]
+mod rounded_content_group_tests {
+    use super::*;
+
+    fn bounds(x: f32) -> Bounds<ScaledPixels> {
+        Bounds::new(
+            point(ScaledPixels(x), ScaledPixels(2.)),
+            crate::size(ScaledPixels(80.), ScaledPixels(60.)),
+        )
+    }
+    fn group() -> RoundedContentGroup {
+        RoundedContentGroup {
+            bounds: bounds(1.25),
+            clip_bounds: bounds(1.25),
+            corner_radii: Corners::all(ScaledPixels(5.)),
+            corner_radii_y: Corners::all(ScaledPixels(7.)),
+            mask: None,
+            completion: None,
+            content_ready: true,
+            retained: None,
+        }
+    }
+    fn quad(x: f32) -> Quad {
+        Quad {
+            bounds: bounds(x),
+            content_mask: ContentMask { bounds: bounds(0.) },
+            ..Quad::default()
+        }
+    }
+    fn image() -> PolychromeSprite {
+        PolychromeSprite {
+            order: 0,
+            image_sampling: 1,
+            grayscale: false,
+            opacity: 0.5,
+            bounds: bounds(3.),
+            content_mask: ContentMask { bounds: bounds(0.) },
+            corner_radii: Default::default(),
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: 0,
+                    kind: crate::AtlasTextureKind::Polychrome,
+                },
+                tile_id: crate::TileId(1),
+                padding: 0,
+                bounds: Bounds::new(
+                    point(crate::DevicePixels(0), crate::DevicePixels(0)),
+                    crate::size(crate::DevicePixels(8), crate::DevicePixels(8)),
+                ),
+            },
+        }
+    }
+    fn sequence(scene: &Scene) -> Vec<&'static str> {
+        scene
+            .batches()
+            .map(|batch| match batch {
+                PrimitiveBatch::StartRoundedContentGroup(_) => "begin",
+                PrimitiveBatch::EndRoundedContentGroup => "end",
+                PrimitiveBatch::Quads(values) => {
+                    assert!(!values.is_empty());
+                    "quad"
+                }
+                PrimitiveBatch::Paths(values) => {
+                    assert_eq!(values.len(), 1);
+                    "path"
+                }
+                PrimitiveBatch::PolychromeSprites { sprites, .. } => {
+                    assert_eq!(sprites.len(), 1);
+                    "image"
+                }
+                _ => panic!("夹具只绘制真实quad/path/image"),
+            })
+            .collect()
+    }
+
+    #[::core::prelude::v1::test]
+    fn actual_scene_groups_preserve_mixed_image_path_order_and_path_identity() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0.));
+        scene.push_rounded_content_group(group());
+        scene.insert_primitive(image());
+        let mut path = Path::new(point(Pixels(2.), Pixels(2.)));
+        path.line_to(point(Pixels(10.), Pixels(2.)));
+        path.line_to(point(Pixels(10.), Pixels(10.)));
+        let mut path = path.scale(1.);
+        path.content_mask = ContentMask { bounds: bounds(0.) };
+        assert!(!path.vertices.is_empty());
+        scene.insert_primitive(path);
+        scene.insert_primitive(quad(4.));
+        scene.pop_rounded_content_group();
+        scene.insert_primitive(quad(5.));
+        scene.finish();
+        assert_eq!(
+            sequence(&scene),
+            ["quad", "begin", "image", "path", "quad", "end", "quad"]
+        );
+        let actual = scene
+            .batches()
+            .find_map(|batch| match batch {
+                PrimitiveBatch::Paths(paths) => Some(paths[0].id),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(actual.0, scene.paths[0].id.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn actual_scene_nested_groups_and_sort_layers_replay_without_cross_group_batches() {
+        let mut original = Scene::default();
+        original.push_layer(bounds(0.));
+        original.push_rounded_content_group(group());
+        original.insert_primitive(quad(1.));
+        original.push_rounded_content_group(group());
+        original.insert_primitive(image());
+        original.pop_rounded_content_group();
+        original.insert_primitive(quad(2.));
+        original.pop_rounded_content_group();
+        original.pop_layer();
+        original.finish();
+        let mut target = Scene::default();
+        target.replay(0..original.len(), &original);
+        target.finish();
+        assert_eq!(
+            sequence(&target),
+            ["begin", "quad", "begin", "image", "end", "quad", "end"]
+        );
+        assert_eq!(sequence(&target), sequence(&original));
+        assert!(
+            matches!(target.batches().next(), Some(PrimitiveBatch::StartRoundedContentGroup(g)) if g.corner_radii_y.top_left.0 == 7.)
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn actual_scene_partial_child_replay_keeps_current_parent_group_and_clear_restores_batching() {
+        let mut original = Scene::default();
+        original.push_rounded_content_group(group());
+        original.insert_primitive(quad(1.));
+        original.insert_primitive(quad(2.));
+        original.pop_rounded_content_group();
+        let mut target = Scene::default();
+        target.push_rounded_content_group(group());
+        target.replay(1..3, &original);
+        target.pop_rounded_content_group();
+        target.finish();
+        assert_eq!(sequence(&target), ["begin", "quad", "end"]);
+        assert!(
+            target
+                .batches()
+                .any(|batch| matches!(batch, PrimitiveBatch::Quads(quads) if quads.len() == 2))
+        );
+        target.clear();
+        target.insert_primitive(quad(3.));
+        target.insert_primitive(quad(4.));
+        target.finish();
+        assert!(
+            target
+                .batches()
+                .all(|batch| matches!(batch, PrimitiveBatch::Quads(_)))
+        );
+        assert_eq!(target.len(), 2);
+        assert_eq!(target.rounded_content_groups, 0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn actual_scene_unbalanced_end_is_not_dropped_by_sorted_batching() {
+        let mut scene = Scene::default();
+        scene.pop_rounded_content_group();
+        scene.insert_primitive(quad(1.));
+        scene.finish();
+        assert_eq!(sequence(&scene), ["end", "quad"]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn actual_scene_adjacent_batches_are_bounded_and_do_not_cross_compositing_barriers() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(1.));
+        scene.insert_primitive(quad(2.));
+        scene.push_rounded_content_group(group());
+        for _ in 0..5000 {
+            scene.insert_primitive(quad(3.));
+        }
+        scene.pop_rounded_content_group();
+        scene.insert_primitive(quad(4.));
+        scene.finish();
+        let counts: Vec<_> = scene
+            .batches()
+            .map(|batch| match batch {
+                PrimitiveBatch::Quads(quads) => quads.len(),
+                PrimitiveBatch::StartRoundedContentGroup(_) => 0,
+                PrimitiveBatch::EndRoundedContentGroup => usize::MAX,
+                _ => panic!("只包含quad"),
+            })
+            .collect();
+        assert_eq!(counts, [2, 0, 4096, 904, usize::MAX, 1]);
+        assert_eq!(scene.quads.len(), 5003);
+    }
+
+    #[::core::prelude::v1::test]
+    fn actual_scene_image_batches_keep_atlas_identity_and_cached_partial_replay() {
+        let mut original = Scene::default();
+        original.push_rounded_content_group(group());
+        original.insert_primitive(image());
+        original.insert_primitive(image());
+        let mut other = image();
+        other.tile.texture_id.index = 1;
+        original.insert_primitive(other);
+        original.pop_rounded_content_group();
+        original.finish();
+        let mut replayed = Scene::default();
+        replayed.replay(0..original.len(), &original);
+        replayed.finish();
+        let images: Vec<_> = replayed
+            .batches()
+            .filter_map(|batch| match batch {
+                PrimitiveBatch::PolychromeSprites {
+                    texture_id,
+                    sprites,
+                } => Some((texture_id.index, sprites.len())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images, [(0, 2), (1, 1)]);
+        assert_eq!(replayed.polychrome_sprites[2].tile.texture_id.index, 1);
+    }
+    #[::core::prelude::v1::test]
+    fn actual_scene_polygon_mask_and_cpu_ready_snapshot_survive_nested_replay() {
+        let mut path = Path::new(crate::point(crate::px(-3.75), crate::px(5.25)));
+        path.line_to(crate::point(crate::px(20.5), crate::px(5.25)));
+        path.line_to(crate::point(crate::px(20.5), crate::px(30.75)));
+        let mask = Arc::new(path.scale(1.25));
+        let completion = Arc::new(AtomicU64::new(0));
+        let mut outer = group();
+        outer.mask = Some(mask.clone());
+        outer.completion = Some(completion.clone());
+        outer.content_ready = false;
+        let mut original = Scene::default();
+        let outer_index = original.push_rounded_content_group(outer);
+        original.insert_primitive(quad(1.));
+        let child_index = original.push_rounded_content_group(group());
+        original.insert_primitive(quad(2.));
+        original.pop_rounded_content_group();
+        assert!(original.set_rounded_content_ready(outer_index, true));
+        assert!(original.set_rounded_content_ready(child_index, false));
+        assert!(!original.set_rounded_content_ready(outer_index + 1, false));
+        assert!(!original.set_rounded_content_ready(usize::MAX, false));
+        original.pop_rounded_content_group();
+        original.finish();
+        let mut replayed = Scene::default();
+        replayed.replay(0..original.len(), &original);
+        replayed.finish();
+        let groups: Vec<_> = replayed
+            .batches()
+            .filter_map(|batch| match batch {
+                PrimitiveBatch::StartRoundedContentGroup(group) => Some(group),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(groups.len(), 2);
+        assert!(groups[0].content_ready);
+        assert!(!groups[1].content_ready);
+        assert!(Arc::ptr_eq(groups[0].mask.as_ref().unwrap(), &mask));
+        assert!(Arc::ptr_eq(
+            groups[0].completion.as_ref().unwrap(),
+            &completion
+        ));
+        assert!(groups[1].mask.is_none());
+        assert_eq!(
+            groups[0].mask.as_ref().unwrap().vertices[0].xy_position.x.0,
+            -3.75 * 1.25
+        );
+        assert!(original.set_rounded_content_ready(outer_index, false));
+        assert!(groups[0].content_ready);
+        assert_eq!(completion.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+}
+
+#[cfg(windows)]
+enum GroupedBatch {
+    Start(RoundedContentGroup),
+    End,
+    Primitives {
+        kind: PrimitiveKind,
+        range: Range<usize>,
+        texture: Option<AtlasTextureId>,
+        isolated: bool,
+    },
+}
+
+enum SceneBatchIterator<'a> {
+    Sorted(BatchIterator<'a>),
+    #[cfg(windows)]
+    Grouped {
+        scene: &'a Scene,
+        iterator: slice::Iter<'a, GroupedBatch>,
+    },
+}
+
+impl<'a> Iterator for SceneBatchIterator<'a> {
+    type Item = PrimitiveBatch<'a>;
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Sorted(iterator) => iterator.next(),
+            #[cfg(windows)]
+            Self::Grouped { scene, iterator } => Some(match iterator.next()? {
+                GroupedBatch::Start(group) => {
+                    PrimitiveBatch::StartRoundedContentGroup(group.clone())
+                }
+                GroupedBatch::End => PrimitiveBatch::EndRoundedContentGroup,
+                GroupedBatch::Primitives {
+                    kind,
+                    range,
+                    texture,
+                    ..
+                } => {
+                    let range = range.clone();
+                    match kind {
+                        PrimitiveKind::Shadow => PrimitiveBatch::Shadows(&scene.shadows[range]),
+                        PrimitiveKind::Quad => PrimitiveBatch::Quads(&scene.quads[range]),
+                        PrimitiveKind::Path => PrimitiveBatch::Paths(&scene.paths[range]),
+                        PrimitiveKind::Underline => {
+                            PrimitiveBatch::Underlines(&scene.underlines[range])
+                        }
+                        PrimitiveKind::MonochromeSprite => PrimitiveBatch::MonochromeSprites {
+                            texture_id: texture.expect("sprite texture was recorded"),
+                            sprites: &scene.monochrome_sprites[range],
+                        },
+                        PrimitiveKind::PolychromeSprite => PrimitiveBatch::PolychromeSprites {
+                            texture_id: texture.expect("sprite texture was recorded"),
+                            sprites: &scene.polychrome_sprites[range],
+                        },
+                        PrimitiveKind::Surface => PrimitiveBatch::Surfaces(&scene.surfaces[range]),
+                    }
+                }
+            }),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -335,10 +844,17 @@ impl<'a> Iterator for BatchIterator<'a> {
             PrimitiveKind::Path => {
                 let paths_start = self.paths_start;
                 let mut paths_end = paths_start + 1;
+                let isolated_path = self.paths[paths_start].image.is_some()
+                    || self.paths[paths_start].coverage_union;
                 self.paths_iter.next();
                 while self
                     .paths_iter
-                    .next_if(|path| (path.order, batch_kind) < max_order_and_kind)
+                    .next_if(|path| {
+                        !isolated_path
+                            && path.image.is_none()
+                            && !path.coverage_union
+                            && (path.order, batch_kind) < max_order_and_kind
+                    })
                     .is_some()
                 {
                     paths_end += 1;
@@ -433,6 +949,10 @@ impl<'a> Iterator for BatchIterator<'a> {
     allow(dead_code)
 )]
 pub(crate) enum PrimitiveBatch<'a> {
+    #[cfg(windows)]
+    StartRoundedContentGroup(RoundedContentGroup),
+    #[cfg(windows)]
+    EndRoundedContentGroup,
     Shadows(&'a [Shadow]),
     Quads(&'a [Quad]),
     Paths(&'a [Path<ScaledPixels>]),
@@ -638,7 +1158,8 @@ impl From<MonochromeSprite> for Primitive {
 #[repr(C)]
 pub(crate) struct PolychromeSprite {
     pub order: DrawOrder,
-    pub pad: u32, // align to 8 bytes
+    // 复用原有对齐字段，保持 GPU 结构步长：0 为线性，1 为 Windows 精确最近邻。
+    pub image_sampling: u32,
     pub grayscale: bool,
     pub opacity: f32,
     pub bounds: Bounds<ScaledPixels>,
@@ -680,9 +1201,22 @@ pub struct Path<P: Clone + Debug + Default + PartialEq> {
     pub(crate) content_mask: ContentMask<P>,
     pub(crate) vertices: Vec<PathVertex<P>>,
     pub(crate) color: Background,
+    /// 单条路径先合并三角形覆盖率，最终合成时仅应用一次颜色和透明度。
+    pub(crate) coverage_union: bool,
+    /// 已含解析 AA fringe 的路径按像素中心求覆盖，避免 MSAA 的质心偏移重复平滑。
+    pub(crate) analytic_coverage: bool,
+    pub(crate) image: Option<PathImage<P>>,
     start: Point<P>,
     current: Point<P>,
     contour_count: usize,
+}
+
+/// 图像仅提供画刷颜色；路径覆盖率仍由矢量三角形与解析边缘产生。
+#[derive(Clone, Debug)]
+pub(crate) struct PathImage<P: Clone + Debug + Default + PartialEq> {
+    pub(crate) bounds: Bounds<P>,
+    pub(crate) clip_bounds: Bounds<P>,
+    pub(crate) tile: AtlasTile,
 }
 
 impl Path<Pixels> {
@@ -700,6 +1234,9 @@ impl Path<Pixels> {
             },
             content_mask: Default::default(),
             color: Default::default(),
+            coverage_union: false,
+            analytic_coverage: false,
+            image: None,
             contour_count: 0,
         }
     }
@@ -720,6 +1257,13 @@ impl Path<Pixels> {
             current: self.current.scale(factor),
             contour_count: self.contour_count,
             color: self.color,
+            coverage_union: self.coverage_union,
+            analytic_coverage: self.analytic_coverage,
+            image: self.image.as_ref().map(|image| PathImage {
+                bounds: image.bounds.scale(factor),
+                clip_bounds: image.clip_bounds.scale(factor),
+                tile: image.tile.clone(),
+            }),
         }
     }
 

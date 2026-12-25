@@ -1,4 +1,4 @@
-use crate::{DevicePixels, Pixels, Result, SharedString, Size, size};
+use crate::{size, DevicePixels, Pixels, Result, SharedString, Size};
 use smallvec::SmallVec;
 
 use image::{Delay, Frame};
@@ -65,6 +65,16 @@ impl RenderImage {
             scale_factor: 1.0,
             data: data.into(),
         }
+    }
+
+    /// Move out the sole frame of an unscaled image, preserving its buffer and metadata.
+    /// Return the complete image unchanged when the frame count or scale is unsupported.
+    pub fn try_into_single_frame(mut self) -> std::result::Result<image::Frame, Self> {
+        if self.frame_count() != 1 || self.scale_factor != 1.0 {
+            return Err(self);
+        }
+
+        Ok(self.data.pop().expect("single frame checked"))
     }
 
     /// Convert this image into a byte slice.

@@ -963,8 +963,17 @@ impl App {
                     // this didn't cause any issues on non windows platforms as it seems we always won the race to on_request_frame
                     // on windows we quite frequently lose the race and return a window that has never rendered, which leads to a crash
                     // where DispatchTree::root_node_id asserts on empty nodes
+                    let trace_started = std::env::var_os("RUSTSHOT_STARTUP_TRACE")
+                        .is_some()
+                        .then(std::time::Instant::now);
                     let clear = window.draw(cx);
                     clear.clear();
+                    if let Some(started) = trace_started {
+                        println!(
+                            "{{\"phase\":\"startup_stage\",\"stage\":\"gpui_initial_draw\",\"duration_ms\":{:.3}}}",
+                            started.elapsed().as_secs_f64() * 1000.
+                        );
+                    }
 
                     cx.window_handles.insert(id, window.handle);
                     cx.windows.get_mut(id).unwrap().replace(Box::new(window));

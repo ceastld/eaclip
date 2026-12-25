@@ -60,6 +60,46 @@ pub use prompts::*;
 
 pub(crate) const DEFAULT_WINDOW_SIZE: Size<Pixels> = size(px(1536.), px(864.));
 
+/// 每次保留层 paint 的唯一编号；0 保留给“尚无内容”。
+#[cfg(target_os = "windows")]
+static RETAINED_PAINT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A texture slot kept by the Windows renderer across frames for static content.
+/// The owner keeps the `Arc`; dropping it lets the renderer free the texture.
+#[cfg(target_os = "windows")]
+#[derive(Debug, Default)]
+pub struct RetainedLayer {
+    pub(crate) ready: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(target_os = "windows")]
+impl RetainedLayer {
+    /// Creates an empty slot.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Key of the content the renderer texture currently holds; 0 when nothing is reusable.
+    pub fn ready_key(&self) -> u64 {
+        self.ready.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// How a retained layer is painted this frame.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetainedPaint {
+    /// Clear the texture and paint the content.
+    Rebuild,
+    /// Paint on top of the content published with this key.
+    Append {
+        /// Key the texture must currently hold.
+        base: u64,
+    },
+    /// Composite the existing content; nothing is painted.
+    Reuse,
+}
+
 /// Represents the two different phases when dispatching events.
 #[derive(Default, Copy, Clone, Debug, Eq, PartialEq)]
 pub enum DispatchPhase {
@@ -675,6 +715,14 @@ pub(crate) struct DeferredDraw {
     absolute_offset: Point<Pixels>,
     prepaint_range: Range<PrepaintStateIndex>,
     paint_range: Range<PaintIndex>,
+}
+
+enum ImagePaintMode {
+    Snap,
+    #[cfg(target_os = "windows")]
+    Exact,
+    #[cfg(target_os = "windows")]
+    NearestExact,
 }
 
 pub(crate) struct Frame {
@@ -1294,8 +1342,11 @@ impl Window {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct DispatchEventResult {
+/// Result of dispatching a platform input event through the window.
+pub struct DispatchEventResult {
+    /// Whether the event may continue to other handlers.
     pub propagate: bool,
+    /// Whether the default platform behavior was prevented.
     pub default_prevented: bool,
 }
 
@@ -1393,6 +1444,44 @@ impl Window {
             self.refreshing = true;
             self.invalidator.set_dirty(true);
         }
+    }
+
+    /// 请求读取下一次重新绘制的窗口帧缓冲。
+    /// region 为客户区物理像素 [x, y, width, height]；结果不包含桌面合成或外部窗口。
+    /// 平时不读回 GPU 数据，未取走上一请求的结果前不能再次请求。
+    pub fn request_frame_capture(&mut self, region: [u32; 4]) -> Result<()> {
+        if !self.invalidator.not_drawing() {
+            return Err(anyhow!("不能在绘制过程中请求读取帧缓冲"));
+        }
+        let [x, y, width, height] = region;
+        let dpi = f64::from(self.scale_factor());
+        let physical_width = (f64::from(f32::from(self.viewport_size.width)) * dpi).round();
+        let physical_height = (f64::from(f32::from(self.viewport_size.height)) * dpi).round();
+        if width == 0
+            || height == 0
+            || !physical_width.is_finite()
+            || !physical_height.is_finite()
+            || physical_width <= 0.
+            || physical_height <= 0.
+            || physical_width > f64::from(u32::MAX)
+            || physical_height > f64::from(u32::MAX)
+            || x.checked_add(width)
+                .is_none_or(|right| right > physical_width as u32)
+            || y.checked_add(height)
+                .is_none_or(|bottom| bottom > physical_height as u32)
+        {
+            return Err(anyhow!("帧缓冲读取区域超出窗口客户区"));
+        }
+        self.platform_window.request_frame_capture(region)?;
+        self.refresh();
+        // 下一帧回调先于 draw 执行，确保读取来自新绘制而非旧 swapchain 内容。
+        self.on_next_frame(|window, _| window.refresh());
+        Ok(())
+    }
+
+    /// 取走帧缓冲请求的紧密预乘 BGRA 结果；未完成或已取走时返回 None。
+    pub fn take_frame_capture(&mut self) -> Option<Result<Vec<u8>>> {
+        self.platform_window.take_frame_capture()
     }
 
     /// Close this window.
@@ -1724,6 +1813,35 @@ impl Window {
         self.platform_window.resize(size);
     }
 
+    /// Windows：移动原生窗口前先按目标客户区物理矩形更新视口并调整交换链，
+    /// 随后的绘制即为新尺寸。调用方 Present 并等 GPU 后再移动窗口，
+    /// 新内容与窗口位置才能落在同一合成帧；真实 WM_SIZE 同尺寸时不再重建交换链。
+    pub fn prepare_content_bounds(
+        &mut self,
+        bounds: Bounds<DevicePixels>,
+        cx: &mut App,
+    ) -> Result<()> {
+        self.platform_window.prepare_content_bounds(bounds)?;
+        self.bounds_changed(cx);
+        Ok(())
+    }
+
+    /// 等 GPU 执行完已提交的绘制（含最近一次 Present）；超时或平台不支持时返回 false。
+    pub fn wait_for_gpu(&self, timeout: Duration) -> bool {
+        self.platform_window.wait_for_gpu(timeout)
+    }
+
+    /// Windows：下一次绘制只渲染、不 Present，由 `present_deferred` 在调用方选定的时刻提交，
+    /// 例如紧接一次合成之后，与移动原生窗口一起进入下一合成帧。
+    pub fn defer_next_present(&self) {
+        self.platform_window.defer_next_present();
+    }
+
+    /// 提交推迟的帧并清除推迟标记；没有待提交帧或平台不支持时返回 false。
+    pub fn present_deferred(&self) -> bool {
+        self.platform_window.present_deferred()
+    }
+
     /// Returns whether or not the window is currently fullscreen
     pub fn is_fullscreen(&self) -> bool {
         self.platform_window.is_fullscreen()
@@ -1957,10 +2075,15 @@ impl Window {
         self.next_frame.window_active = self.active.get();
 
         // Register requested input handler with the platform window.
-        if let Some(input_handler) = self.next_frame.input_handlers.pop() {
-            self.platform_window
-                .set_input_handler(input_handler.unwrap());
-        }
+        let has_input_handler =
+            if let Some(input_handler) = self.next_frame.input_handlers.pop() {
+                self.platform_window
+                    .set_input_handler(input_handler.unwrap());
+                true
+            } else {
+                false
+            };
+        self.platform_window.set_ime_enabled(has_input_handler);
 
         self.layout_engine.as_mut().unwrap().clear();
         self.text_system().finish_frame();
@@ -2830,6 +2953,172 @@ impl Window {
         result
     }
 
+    /// Composite children first, then apply rounded vector coverage once.
+    #[cfg(target_os = "windows")]
+    pub fn with_rounded_content_group<R>(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        corner_radii_y: Corners<Pixels>,
+        paint: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.with_rounded_content_group_masked(bounds, corner_radii, corner_radii_y, None, paint)
+    }
+
+    /// Apply an optional tessellated polygon mask to the complete content group.
+    /// The mask is geometry only; no CPU bitmap is produced or read back.
+    #[cfg(target_os = "windows")]
+    pub fn with_rounded_content_group_masked<R>(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        corner_radii_y: Corners<Pixels>,
+        mask: Option<Path<Pixels>>,
+        paint: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.with_rounded_content_group_impl(
+            bounds,
+            corner_radii,
+            corner_radii_y,
+            mask,
+            None,
+            paint,
+            |_| true,
+        )
+    }
+
+    /// Track a real content frame. Zero means not ready; after successful drawing,
+    /// binding restoration and Present the renderer publishes physical width/height.
+    /// The paint callback must validate its current source/plan/scene and return true
+    /// only after actual content upload and painting succeeded, without placeholders.
+    #[cfg(target_os = "windows")]
+    pub fn with_rounded_content_group_masked_tracked(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        corner_radii_y: Corners<Pixels>,
+        mask: Option<Path<Pixels>>,
+        completion: Arc<std::sync::atomic::AtomicU64>,
+        paint: impl FnOnce(&mut Self) -> bool,
+    ) -> bool {
+        self.with_rounded_content_group_impl(
+            bounds,
+            corner_radii,
+            corner_radii_y,
+            mask,
+            Some(completion),
+            paint,
+            |ready| *ready,
+        )
+    }
+
+    #[cfg(target_os = "windows")]
+    #[allow(clippy::too_many_arguments)]
+    fn with_rounded_content_group_impl<R>(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        corner_radii_y: Corners<Pixels>,
+        mask: Option<Path<Pixels>>,
+        completion: Option<Arc<std::sync::atomic::AtomicU64>>,
+        paint: impl FnOnce(&mut Self) -> R,
+        ready: impl FnOnce(&R) -> bool,
+    ) -> R {
+        self.invalidator.debug_assert_paint();
+        if let Some(completion) = &completion {
+            completion.store(0, std::sync::atomic::Ordering::Release);
+        }
+        let scale = self.scale_factor();
+        let clip = self
+            .content_mask()
+            .bounds
+            .intersect(&Bounds::new(point(px(0.), px(0.)), self.viewport_size()));
+        let mask = Self::prepare_content_group_mask(mask, scale, clip);
+        let tracked = completion.is_some();
+        let index =
+            self.next_frame
+                .scene
+                .push_rounded_content_group(crate::scene::RoundedContentGroup {
+                    bounds: bounds.scale(scale),
+                    clip_bounds: clip.scale(scale),
+                    corner_radii: corner_radii.scale(scale),
+                    corner_radii_y: corner_radii_y.scale(scale),
+                    mask,
+                    completion,
+                    content_ready: !tracked,
+                    retained: None,
+                });
+        let result = paint(self);
+        self.next_frame
+            .scene
+            .set_rounded_content_ready(index, ready(&result));
+        self.next_frame.scene.pop_rounded_content_group();
+        result
+    }
+
+    /// Paint static content once into a texture kept across frames, then only composite it.
+    /// `Reuse` paints nothing; `Append` draws onto the content published as `base`;
+    /// `Rebuild` clears first. `paint` returns false when content is incomplete: the frame
+    /// still shows it, but the texture is not published for reuse.
+    #[cfg(target_os = "windows")]
+    pub fn paint_retained_layer(
+        &mut self,
+        layer: &Arc<RetainedLayer>,
+        key: u64,
+        mode: RetainedPaint,
+        bounds: Bounds<Pixels>,
+        paint: impl FnOnce(&mut Self) -> bool,
+    ) -> bool {
+        self.invalidator.debug_assert_paint();
+        let scale = self.scale_factor();
+        let clip = self
+            .content_mask()
+            .bounds
+            .intersect(&Bounds::new(point(px(0.), px(0.)), self.viewport_size()));
+        let index =
+            self.next_frame
+                .scene
+                .push_rounded_content_group(crate::scene::RoundedContentGroup {
+                    bounds: bounds.scale(scale),
+                    clip_bounds: clip.scale(scale),
+                    corner_radii: Corners::default(),
+                    corner_radii_y: Corners::default(),
+                    mask: None,
+                    completion: None,
+                    content_ready: true,
+                    retained: Some(crate::scene::RetainedOp {
+                        layer: layer.clone(),
+                        id: RETAINED_PAINT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                        key,
+                        mode,
+                    }),
+                });
+        let complete = mode == RetainedPaint::Reuse || paint(self);
+        if !complete {
+            self.next_frame.scene.clear_retained_key(index);
+        }
+        self.next_frame.scene.pop_rounded_content_group();
+        complete
+    }
+
+    #[cfg(target_os = "windows")]
+    fn prepare_content_group_mask(
+        mask: Option<Path<Pixels>>,
+        scale: f32,
+        clip: Bounds<Pixels>,
+    ) -> Option<Arc<Path<ScaledPixels>>> {
+        mask.map(|path| {
+            let mut path = path.scale(scale);
+            path.content_mask = ContentMask {
+                bounds: clip.scale(scale),
+            };
+            path.color = crate::rgba(0xffffffff).into();
+            path.image = None;
+            path.coverage_union = true;
+            Arc::new(path)
+        })
+    }
+
     /// Paint one or more drop shadows into the scene for the next frame at the current z-index.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
@@ -2899,6 +3188,64 @@ impl Window {
         self.next_frame
             .scene
             .insert_primitive(path.scale(scale_factor));
+    }
+
+    /// Paint overlapping triangles as one vector path with a solid color on Windows.
+    /// The analytic coverage is combined before applying color and opacity once.
+    #[cfg(target_os = "windows")]
+    pub fn paint_path_union(&mut self, mut path: Path<Pixels>, color: crate::Rgba) {
+        path.coverage_union = true;
+        self.paint_path(path, color);
+    }
+
+    /// Paint a path which already contains analytic antialias fringes, using pixel-center
+    /// coverage instead of an additional MSAA resolve. Triangles are combined before color.
+    #[cfg(target_os = "windows")]
+    pub fn paint_path_analytic_union(&mut self, mut path: Path<Pixels>, color: crate::Rgba) {
+        path.coverage_union = true;
+        path.analytic_coverage = true;
+        self.paint_path(path, color);
+    }
+
+    /// Paint a vector path with a screen-aligned BGRA image brush on Windows.
+    /// Image pixels provide color only; the path retains vector coverage at the current DPI.
+    #[cfg(target_os = "windows")]
+    pub fn paint_path_image(
+        &mut self,
+        mut path: Path<Pixels>,
+        bounds: Bounds<Pixels>,
+        data: Arc<RenderImage>,
+        clip_bounds: Bounds<Pixels>,
+        opacity: f32,
+        _cx: &mut App,
+    ) -> Result<()> {
+        self.invalidator.debug_assert_paint();
+        let params = RenderImageParams {
+            image_id: data.id,
+            frame_index: 0,
+        };
+        let tile = self
+            .sprite_atlas
+            .get_or_insert_with(&params.into(), &mut || {
+                Ok(Some((
+                    data.size(0),
+                    Cow::Borrowed(data.as_bytes(0).expect("image frame")),
+                )))
+            })?
+            .expect("image brush exists");
+        path.content_mask = self.content_mask();
+        path.color = Background::from(crate::rgba(0xffffffff))
+            .opacity(opacity.clamp(0., 1.) * self.element_opacity());
+        path.coverage_union = true;
+        path.image = Some(crate::scene::PathImage {
+            bounds,
+            clip_bounds,
+            tile,
+        });
+        self.next_frame
+            .scene
+            .insert_primitive(path.scale(self.scale_factor()));
+        Ok(())
     }
 
     /// Paint an underline into the scene for the next frame at the current z-index.
@@ -3077,7 +3424,7 @@ impl Window {
 
             self.next_frame.scene.insert_primitive(PolychromeSprite {
                 order: 0,
-                pad: 0,
+                image_sampling: 0,
                 grayscale: false,
                 bounds,
                 corner_radii: Default::default(),
@@ -3164,7 +3511,76 @@ impl Window {
         frame_index: usize,
         grayscale: bool,
     ) -> Result<()> {
+        self.paint_image_internal(
+            bounds,
+            corner_radii,
+            data,
+            frame_index,
+            grayscale,
+            ImagePaintMode::Snap,
+        )
+    }
+
+    /// Paint an image at exact fractional bounds, aligned with vector canvas coordinates.
+    #[cfg(target_os = "windows")]
+    pub fn paint_image_exact(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        frame_index: usize,
+        grayscale: bool,
+    ) -> Result<()> {
+        self.paint_image_internal(
+            bounds,
+            corner_radii,
+            data,
+            frame_index,
+            grayscale,
+            ImagePaintMode::Exact,
+        )
+    }
+
+    /// 按精确分数坐标绘制最近邻图像，保留源像素与硬遮罩的边界。
+    /// 零圆角矩形不增加外框抗锯齿，避免相邻图像分块在缩放时出现透明接缝。
+    /// 仅在绘制阶段调用；frame_index 必须有效。普通图像继续使用线性采样。
+    #[cfg(target_os = "windows")]
+    pub fn paint_image_nearest_exact(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        frame_index: usize,
+        grayscale: bool,
+    ) -> Result<()> {
+        self.paint_image_internal(
+            bounds,
+            corner_radii,
+            data,
+            frame_index,
+            grayscale,
+            ImagePaintMode::NearestExact,
+        )
+    }
+
+    fn paint_image_internal(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        frame_index: usize,
+        grayscale: bool,
+        mode: ImagePaintMode,
+    ) -> Result<()> {
         self.invalidator.debug_assert_paint();
+
+        let (snap, image_sampling) = match mode {
+            ImagePaintMode::Snap => (true, 0),
+            #[cfg(target_os = "windows")]
+            ImagePaintMode::Exact => (false, 0),
+            #[cfg(target_os = "windows")]
+            ImagePaintMode::NearestExact => (false, 1),
+        };
 
         let scale_factor = self.scale_factor();
         let bounds = bounds.scale(scale_factor);
@@ -3191,11 +3607,15 @@ impl Window {
 
         self.next_frame.scene.insert_primitive(PolychromeSprite {
             order: 0,
-            pad: 0,
+            image_sampling,
             grayscale,
-            bounds: bounds
-                .map_origin(|origin| origin.floor())
-                .map_size(|size| size.ceil()),
+            bounds: if snap {
+                bounds
+                    .map_origin(|origin| origin.floor())
+                    .map_size(|size| size.ceil())
+            } else {
+                bounds
+            },
             content_mask,
             corner_radii,
             tile,
@@ -5143,5 +5563,33 @@ pub fn outline(
         border_widths: (1.).into(),
         border_color: border_color.into(),
         border_style,
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod content_group_mask_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn actual_content_group_mask_scales_geometry_once_and_uses_opaque_fixed_clip() {
+        let mut path = Path::new(point(px(-3.75), px(5.25)));
+        path.line_to(point(px(20.5), px(5.25)));
+        path.line_to(point(px(20.5), px(30.75)));
+        path.color = crate::rgba(0x20204080).into();
+        let before = path.clone();
+        let clip = Bounds::new(point(px(0.25), px(0.75)), size(px(100.5), px(81.25)));
+        let result = Window::prepare_content_group_mask(Some(path.clone()), 1.5, clip).unwrap();
+        assert_eq!(result.vertices.len(), before.vertices.len());
+        for (actual, source) in result.vertices.iter().zip(&before.vertices) {
+            assert_eq!(actual.xy_position, source.xy_position.scale(1.5));
+            assert_eq!(actual.st_position, source.st_position);
+        }
+        assert_eq!(result.content_mask.bounds, clip.scale(1.5));
+        assert_eq!(result.color, Background::from(crate::rgba(0xffffffff)));
+        assert!(result.coverage_union);
+        assert!(result.image.is_none());
+        assert_eq!(path.vertices[0].xy_position, before.vertices[0].xy_position);
+        assert_eq!(path.color, before.color);
+        assert!(Window::prepare_content_group_mask(None, 1.5, clip).is_none());
     }
 }

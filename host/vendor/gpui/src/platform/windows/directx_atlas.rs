@@ -1,6 +1,7 @@
 use collections::FxHashMap;
 use etagere::BucketedAtlasAllocator;
 use parking_lot::Mutex;
+use std::time::Instant;
 use windows::Win32::Graphics::{
     Direct3D11::{
         D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
@@ -22,6 +23,7 @@ struct DirectXAtlasState {
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+    trace_startup: bool,
 }
 
 struct DirectXAtlasTexture {
@@ -41,6 +43,7 @@ impl DirectXAtlas {
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
             tiles_by_key: Default::default(),
+            trace_startup: std::env::var_os("RUSTSHOT_STARTUP_TRACE").is_some(),
         }))
     }
 
@@ -99,11 +102,37 @@ impl PlatformAtlas for DirectXAtlas {
             let Some((size, bytes)) = build()? else {
                 return Ok(None);
             };
+            // 仅计首次大图 cache-miss；缓存命中和正常运行不读环境变量或计时。
+            let trace_image = lock.trace_startup
+                && matches!(key.texture_kind(), AtlasTextureKind::Polychrome)
+                && size.width.0 > 0
+                && size.height.0 > 0
+                && i64::from(size.width.0) * i64::from(size.height.0) >= 65_536;
+            let allocate_started = trace_image.then(Instant::now);
             let tile = lock
                 .allocate(size, key.texture_kind())
                 .ok_or_else(|| anyhow::anyhow!("failed to allocate"))?;
+            let allocate_ms =
+                allocate_started.map(|started| started.elapsed().as_secs_f64() * 1000.);
             let texture = lock.texture(tile.texture_id);
+            let upload_started = trace_image.then(Instant::now);
             texture.upload(&lock.device_context, tile.bounds, &bytes);
+            let upload_ms = upload_started.map(|started| started.elapsed().as_secs_f64() * 1000.);
+            // 两段测量完成后再输出，日志 IO 不夹在 allocation 与 UpdateSubresource 之间。
+            if let (Some(allocate_ms), Some(upload_ms)) = (allocate_ms, upload_ms) {
+                println!(
+                    "{{\"phase\":\"startup_stage\",\"stage\":\"gpui_atlas_image_allocate\",\"width\":{},\"height\":{},\"bytes\":{},\"duration_ms\":{allocate_ms:.3}}}",
+                    size.width.0,
+                    size.height.0,
+                    bytes.len(),
+                );
+                println!(
+                    "{{\"phase\":\"startup_stage\",\"stage\":\"gpui_atlas_image_upload\",\"width\":{},\"height\":{},\"bytes\":{},\"duration_ms\":{upload_ms:.3}}}",
+                    size.width.0,
+                    size.height.0,
+                    bytes.len(),
+                );
+            }
             lock.tiles_by_key.insert(key.clone(), tile.clone());
             Ok(Some(tile))
         }

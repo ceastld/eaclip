@@ -43,7 +43,7 @@ impl WindowsWindowInner {
         lparam: LPARAM,
     ) -> LRESULT {
         let handled = match msg {
-            WM_ACTIVATE => self.handle_activate_msg(wparam),
+            WM_ACTIVATE => self.handle_activate_msg(handle, wparam),
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle, lparam),
             WM_SIZE => self.handle_size_msg(handle, wparam, lparam),
@@ -109,7 +109,7 @@ impl WindowsWindowInner {
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
             WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
-            WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(lparam),
+            WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(handle, lparam),
             WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
             WM_GPUI_REQUEST_FRAME
@@ -276,6 +276,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_destroy_msg(&self, handle: HWND) -> Option<isize> {
+        self.begin_native_destroy();
         let callback = {
             let mut lock = self.state.borrow_mut();
             lock.callbacks.close.take()
@@ -344,12 +345,19 @@ impl WindowsWindowInner {
 
     fn handle_syskeydown_msg(&self, handle: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
         let mut lock = self.state.borrow_mut();
-        let input = handle_key_event(handle, wparam, lparam, &mut lock, |keystroke| {
-            PlatformInput::KeyDown(KeyDownEvent {
-                keystroke,
-                is_held: lparam.0 & (0x1 << 30) > 0,
-            })
-        })?;
+        let input = handle_key_event(
+            handle,
+            WM_SYSKEYDOWN,
+            wparam,
+            lparam,
+            &mut lock,
+            |keystroke| {
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke,
+                    is_held: lparam.0 & (0x1 << 30) > 0,
+                })
+            },
+        )?;
         let mut func = lock.callbacks.input.take()?;
         drop(lock);
 
@@ -370,9 +378,14 @@ impl WindowsWindowInner {
 
     fn handle_syskeyup_msg(&self, handle: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
         let mut lock = self.state.borrow_mut();
-        let input = handle_key_event(handle, wparam, lparam, &mut lock, |keystroke| {
-            PlatformInput::KeyUp(KeyUpEvent { keystroke })
-        })?;
+        let input = handle_key_event(
+            handle,
+            WM_SYSKEYUP,
+            wparam,
+            lparam,
+            &mut lock,
+            |keystroke| PlatformInput::KeyUp(KeyUpEvent { keystroke }),
+        )?;
         let mut func = lock.callbacks.input.take()?;
         drop(lock);
         func(input);
@@ -386,12 +399,19 @@ impl WindowsWindowInner {
     // https://superuser.com/questions/1455762/ctrl-shift-number-key-combination-has-stopped-working-for-a-few-numbers
     fn handle_keydown_msg(&self, handle: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
         let mut lock = self.state.borrow_mut();
-        let Some(input) = handle_key_event(handle, wparam, lparam, &mut lock, |keystroke| {
-            PlatformInput::KeyDown(KeyDownEvent {
-                keystroke,
-                is_held: lparam.0 & (0x1 << 30) > 0,
-            })
-        }) else {
+        let Some(input) = handle_key_event(
+            handle,
+            WM_KEYDOWN,
+            wparam,
+            lparam,
+            &mut lock,
+            |keystroke| {
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke,
+                    is_held: lparam.0 & (0x1 << 30) > 0,
+                })
+            },
+        ) else {
             return Some(1);
         };
         drop(lock);
@@ -423,9 +443,14 @@ impl WindowsWindowInner {
 
     fn handle_keyup_msg(&self, handle: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
         let mut lock = self.state.borrow_mut();
-        let Some(input) = handle_key_event(handle, wparam, lparam, &mut lock, |keystroke| {
-            PlatformInput::KeyUp(KeyUpEvent { keystroke })
-        }) else {
+        let Some(input) = handle_key_event(
+            handle,
+            WM_KEYUP,
+            wparam,
+            lparam,
+            &mut lock,
+            |keystroke| PlatformInput::KeyUp(KeyUpEvent { keystroke }),
+        ) else {
             return Some(1);
         };
 
@@ -761,8 +786,12 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
+    fn handle_activate_msg(self: &Rc<Self>, handle: HWND, wparam: WPARAM) -> Option<isize> {
         let activated = wparam.loword() > 0;
+        if activated {
+            // 静止指针不保证收到新的 WM_SETCURSOR；只刷新已缓存的光标，App 回调仍延迟。
+            self.apply_current_cursor_if_owned(handle);
+        }
         let this = self.clone();
         self.executor
             .spawn(async move {
@@ -1071,21 +1100,59 @@ impl WindowsWindowInner {
         None
     }
 
-    fn handle_cursor_changed(&self, lparam: LPARAM) -> Option<isize> {
+    fn handle_cursor_changed(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
         let mut state = self.state.borrow_mut();
-        let had_cursor = state.current_cursor.is_some();
-
-        state.current_cursor = if lparam.0 == 0 {
+        let cursor = if lparam.0 == 0 {
             None
         } else {
             Some(HCURSOR(lparam.0 as _))
         };
+        let changed = state.current_cursor.map(|cursor| cursor.0) != cursor.map(|cursor| cursor.0);
+        state.current_cursor = cursor;
+        self.native_cursor.set(cursor);
+        drop(state);
 
-        if had_cursor != state.current_cursor.is_some() {
-            unsafe { SetCursor(state.current_cursor) };
+        // 鼠标捕获期间不会收到 WM_SETCURSOR，可见光标之间也必须立即切换。
+        // 此消息广播给全部 GPUI 窗口；只允许真正拥有指针的窗口更新系统光标。
+        if changed {
+            self.apply_current_cursor_if_owned(handle);
         }
 
         Some(0)
+    }
+
+    fn apply_current_cursor_if_owned(&self, handle: HWND) {
+        // 激活和 WM_SETCURSOR 可在 state 被借用时重入；只复制独立 Cell 的句柄。
+        // 不重入 App，也不跨 Win32 调用持有 RefCell 借用。
+        let cursor = self.native_cursor.get();
+        if Self::owns_pointer(handle) {
+            // None 是合法的隐藏光标请求；Native 句柄由应用持有并保证存活。
+            unsafe { SetCursor(cursor) };
+        }
+    }
+
+    fn owns_pointer(handle: HWND) -> bool {
+        unsafe {
+            let captured = GetCapture();
+            if captured == handle {
+                return true;
+            }
+            if !captured.is_invalid() {
+                return false;
+            }
+            // GetCapture 只观察本线程；前台其它线程捕获鼠标时，不能因物理命中本窗而抢光标。
+            let mut foreground = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            if GetGUIThreadInfo(0, &mut foreground).is_err()
+                || (!foreground.hwndCapture.is_invalid() && foreground.hwndCapture != handle)
+            {
+                return false;
+            }
+            let mut point = POINT::default();
+            GetCursorPos(&mut point).is_ok() && WindowFromPoint(point) == handle
+        }
     }
 
     fn handle_set_cursor(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
@@ -1104,9 +1171,7 @@ impl WindowsWindowInner {
         {
             return None;
         }
-        unsafe {
-            SetCursor(self.state.borrow().current_cursor);
-        };
+        self.apply_current_cursor_if_owned(handle);
         Some(1)
     }
 
@@ -1221,7 +1286,30 @@ impl WindowsWindowInner {
             force_render,
         });
         self.state.borrow_mut().callbacks.request_frame = Some(request_frame);
-        unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+        // RustShot：ValidateRect 只清客户区。隐藏窗口的更新区域还可能带着非客户区（窗框）、
+        // 待擦除或内部绘制标志，不调 BeginPaint 时它们永远留着，系统每秒数万次重发 WM_PAINT，
+        // 主线程在 GetMessage 内核里空转（长截图编辑期间隐藏的采集面板实测如此）。
+        // 一并清除；下一个 vsync 仍会照常失效并驱动隐藏窗口的预备帧。
+        unsafe {
+            RedrawWindow(
+                Some(handle),
+                None,
+                None,
+                RDW_VALIDATE | RDW_NOFRAME | RDW_NOERASE | RDW_NOINTERNALPAINT,
+            )
+            .ok()
+            .log_err()
+        };
+        // RustShot：不可见窗口上 RedrawWindow／ValidateRect 是空操作。窗口在带着更新区域时
+        // 经样式位变为不可见（而非 ShowWindow 隐藏），区域会一直留着，WM_PAINT 无限重发、
+        // 饿死同线程其它窗口的绘制（长截图裁剪窗只在拖动时才出帧）。BeginPaint 总能清除。
+        if unsafe { GetUpdateRect(handle, None, false) }.as_bool() {
+            let mut paint = PAINTSTRUCT::default();
+            unsafe {
+                BeginPaint(handle, &mut paint);
+                let _ = EndPaint(handle, &paint);
+            }
+        }
         Some(0)
     }
 
@@ -1319,6 +1407,7 @@ fn translate_message(handle: HWND, wparam: WPARAM, lparam: LPARAM) {
 
 fn handle_key_event<F>(
     handle: HWND,
+    message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
     state: &mut WindowsWindowState,
@@ -1329,12 +1418,17 @@ where
 {
     let virtual_key = VIRTUAL_KEY(wparam.loword());
     let modifiers = current_modifiers();
+    let physical_key = decode_windows_modifier_key_event(message, wparam.0, lparam.0);
 
     match virtual_key {
         VK_SHIFT | VK_CONTROL | VK_MENU | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN => {
-            if state
-                .last_reported_modifiers
-                .is_some_and(|prev_modifiers| prev_modifiers == modifiers)
+            let is_alt_edge = physical_key.is_some_and(|event| {
+                matches!(event.key, ModifierKey::LeftAlt | ModifierKey::RightAlt)
+            });
+            if !is_alt_edge
+                && state
+                    .last_reported_modifiers
+                    .is_some_and(|prev_modifiers| prev_modifiers == modifiers)
             {
                 return None;
             }
@@ -1342,6 +1436,7 @@ where
             Some(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
                 modifiers,
                 capslock: current_capslock(),
+                physical_key,
             }))
         }
         VK_PACKET => {
@@ -1360,6 +1455,7 @@ where
             Some(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
                 modifiers,
                 capslock,
+                physical_key,
             }))
         }
         vkey => {
@@ -1423,6 +1519,26 @@ fn parse_immutable(vkey: VIRTUAL_KEY) -> Option<String> {
         }
         .to_string(),
     )
+}
+
+pub(crate) fn snapshot_native_keystroke(virtual_key: u16, lparam: isize) -> Option<Keystroke> {
+    let key = VIRTUAL_KEY(virtual_key);
+    if matches!(
+        key,
+        VK_SHIFT
+            | VK_CONTROL
+            | VK_MENU
+            | VK_LMENU
+            | VK_RMENU
+            | VK_LWIN
+            | VK_RWIN
+            | VK_PACKET
+            | VK_PROCESSKEY
+            | VK_CAPITAL
+    ) {
+        return None;
+    }
+    parse_normal_key(key, LPARAM(lparam), current_modifiers())
 }
 
 fn parse_normal_key(

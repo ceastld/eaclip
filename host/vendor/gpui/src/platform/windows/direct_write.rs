@@ -1,4 +1,4 @@
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, sync::Arc, time::Instant};
 
 use ::util::ResultExt;
 use anyhow::{Context, Result};
@@ -13,7 +13,10 @@ use windows::{
             Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, Direct3D11::*, DirectWrite::*,
             Dxgi::Common::*, Gdi::LOGFONTW,
         },
-        System::SystemServices::LOCALE_NAME_MAX_LENGTH,
+        System::{
+            Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
+            SystemServices::LOCALE_NAME_MAX_LENGTH,
+        },
         UI::WindowsAndMessaging::*,
     },
     core::*,
@@ -35,6 +38,58 @@ struct FontInfo {
 }
 
 pub(crate) struct DirectWriteTextSystem(RwLock<DirectWriteState>);
+
+/// 仅转移 windows 0.61 绑定声明为 Send + Sync 的系统字体接口。
+/// 自定义 TextRenderer、可变字体 builder/loader 和 GPU context 都在主线程组装。
+pub(crate) struct PreparedSystemFonts {
+    factory: IDWriteFactory5,
+    collection: IDWriteFontCollection1,
+}
+
+struct FontPreparationCom;
+
+impl FontPreparationCom {
+    fn new() -> Result<Self> {
+        // 独立准备线程使用 MTA；S_OK 与 S_FALSE 均须配对 CoUninitialize。
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }
+            .context("Initializing COM for system font preparation")?;
+        Ok(Self)
+    }
+}
+
+impl Drop for FontPreparationCom {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+fn trace_font_stage(stage: &str, started: Instant) {
+    if std::env::var_os("RUSTSHOT_STARTUP_TRACE").is_some() {
+        println!(
+            "{{\"phase\":\"startup_stage\",\"stage\":\"{stage}\",\"duration_ms\":{:.3}}}",
+            started.elapsed().as_secs_f64() * 1000.
+        );
+    }
+}
+
+fn create_font_factory() -> Result<IDWriteFactory5> {
+    let started = Instant::now();
+    let factory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) };
+    trace_font_stage("gpui_font_factory", started);
+    factory.context("Creating shared DirectWrite factory")
+}
+
+fn system_font_collection(factory: &IDWriteFactory5) -> Result<IDWriteFontCollection1> {
+    let started = Instant::now();
+    let result = (|| {
+        let mut collection = None;
+        // 保留每次会话立即检查字体安装变化的原语义，不用缓存替代 true。
+        unsafe { factory.GetSystemFontCollection(false, &mut collection, true) }?;
+        collection.context("DirectWrite returned no system font collection")
+    })();
+    trace_font_stage("gpui_font_collection", started);
+    result
+}
 
 struct DirectWriteComponent {
     locale: String,
@@ -74,9 +129,13 @@ struct FontIdentifier {
 
 impl DirectWriteComponent {
     pub fn new(directx_devices: &DirectXDevices) -> Result<Self> {
+        let factory = create_font_factory()?;
+        Self::from_factory(directx_devices, factory)
+    }
+
+    fn from_factory(directx_devices: &DirectXDevices, factory: IDWriteFactory5) -> Result<Self> {
         // todo: ideally this would not be a large unsafe block but smaller isolated ones for easier auditing
         unsafe {
-            let factory: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             // The `IDWriteInMemoryFontFileLoader` here is supported starting from
             // Windows 10 Creators Update, which consequently requires the entire
             // `DirectWriteTextSystem` to run on `win10 1703`+.
@@ -104,6 +163,13 @@ impl DirectWriteComponent {
 
 impl GPUState {
     fn new(directx_devices: &DirectXDevices) -> Result<Self> {
+        let started = Instant::now();
+        let result = Self::new_impl(directx_devices);
+        trace_font_stage("gpui_font_gpu_initialize", started);
+        result
+    }
+
+    fn new_impl(directx_devices: &DirectXDevices) -> Result<Self> {
         let device = directx_devices.device.clone();
         let device_context = directx_devices.device_context.clone();
 
@@ -186,15 +252,46 @@ impl GPUState {
 }
 
 impl DirectWriteTextSystem {
+    /// 这个函数没有设备参数，不能在准备线程触碰 immediate context 或窗口。
+    pub(crate) fn prepare_system_fonts() -> Result<PreparedSystemFonts> {
+        let started = Instant::now();
+        let result = (|| {
+            let _com = FontPreparationCom::new()?;
+            let factory = create_font_factory()?;
+            let collection = system_font_collection(&factory)?;
+            Ok(PreparedSystemFonts {
+                factory,
+                collection,
+            })
+        })();
+        trace_font_stage("gpui_font_cpu_prepare", started);
+        result
+    }
+
     pub(crate) fn new(directx_devices: &DirectXDevices) -> Result<Self> {
+        let started = Instant::now();
         let components = DirectWriteComponent::new(directx_devices)?;
-        let system_font_collection = unsafe {
-            let mut result = None;
-            components
-                .factory
-                .GetSystemFontCollection(false, &mut result, true)?;
-            result.context("DirectWrite returned no system font collection")?
-        };
+        let system_font_collection = system_font_collection(&components.factory)?;
+        let result = Self::from_components(components, system_font_collection);
+        trace_font_stage("gpui_font_text_initialize", started);
+        result
+    }
+
+    pub(crate) fn new_with_system_fonts(
+        directx_devices: &DirectXDevices,
+        fonts: PreparedSystemFonts,
+    ) -> Result<Self> {
+        let started = Instant::now();
+        let components = DirectWriteComponent::from_factory(directx_devices, fonts.factory)?;
+        let result = Self::from_components(components, fonts.collection);
+        trace_font_stage("gpui_font_text_initialize", started);
+        result
+    }
+
+    fn from_components(
+        components: DirectWriteComponent,
+        system_font_collection: IDWriteFontCollection1,
+    ) -> Result<Self> {
         let custom_font_set = unsafe { components.builder.CreateFontSet()? };
         let custom_font_collection = unsafe {
             components

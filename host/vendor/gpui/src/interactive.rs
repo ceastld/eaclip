@@ -50,6 +50,69 @@ impl InputEvent for KeyUpEvent {
 }
 impl KeyEvent for KeyUpEvent {}
 
+/// The native modifier key associated with a platform event.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ModifierKey {
+    /// The left Alt key.
+    LeftAlt,
+    /// The right Alt key.
+    RightAlt,
+    /// A non-Alt modifier or CapsLock key.
+    Other,
+}
+
+/// The native modifier key transition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ModifierKeyPhase {
+    /// The key was pressed.
+    Down,
+    /// The key was released.
+    Up,
+}
+
+/// Native modifier metadata, independent of the aggregate modifier state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ModifierKeyEvent {
+    /// The modifier key that generated the event.
+    pub key: ModifierKey,
+    /// The native key transition.
+    pub phase: ModifierKeyPhase,
+    /// Whether this is a repeated key down.
+    pub is_repeat: bool,
+}
+
+/// Decode modifier metadata from an already received Windows key message.
+/// This does not query or change keyboard state, or identify hardware input.
+pub fn decode_windows_modifier_key_event(
+    message: u32,
+    key: usize,
+    value: isize,
+) -> Option<ModifierKeyEvent> {
+    let phase = match message {
+        0x0100 | 0x0104 => ModifierKeyPhase::Down, // WM_KEYDOWN / WM_SYSKEYDOWN
+        0x0101 | 0x0105 => ModifierKeyPhase::Up,   // WM_KEYUP / WM_SYSKEYUP
+        _ => return None,
+    };
+    let key = match key {
+        0x12 => {
+            if value as usize & (1 << 24) != 0 {
+                ModifierKey::RightAlt
+            } else {
+                ModifierKey::LeftAlt
+            }
+        }
+        0xa4 => ModifierKey::LeftAlt,
+        0xa5 => ModifierKey::RightAlt,
+        0x10 | 0x11 | 0x14 | 0x5b | 0x5c | 0xa0..=0xa3 => ModifierKey::Other,
+        _ => return None,
+    };
+    Some(ModifierKeyEvent {
+        key,
+        phase,
+        is_repeat: phase == ModifierKeyPhase::Down && value as usize & (1 << 30) != 0,
+    })
+}
+
 /// The modifiers changed event equivalent for the platform.
 #[derive(Clone, Debug, Default)]
 pub struct ModifiersChangedEvent {
@@ -57,6 +120,8 @@ pub struct ModifiersChangedEvent {
     pub modifiers: Modifiers,
     /// The new state of the capslock key
     pub capslock: Capslock,
+    /// Native modifier key metadata; snapshots and simulated changes use None.
+    pub physical_key: Option<ModifierKeyEvent>,
 }
 
 impl Sealed for ModifiersChangedEvent {}

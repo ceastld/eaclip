@@ -255,21 +255,32 @@ mod windows {
     };
 
     pub(super) fn build() {
-        for name in [
-            "GPUI_FXC_PATH",
-            "PATH",
-            "HOST",
-            "WindowsSdkDir",
-            "WindowsSdkVerBinPath",
-            "WindowsSDKVersion",
-            "ProgramFiles(x86)",
-            "ProgramFiles",
+        println!("cargo:rustc-check-cfg=cfg(gpui_precompiled_shaders)");
+        println!("cargo:rerun-if-env-changed=GPUI_FXC_PATH");
+        println!("cargo:rerun-if-env-changed=PATH");
+        let shader_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap())
+            .join("src/platform/windows");
+        for source in [
+            "shaders.hlsl",
+            "color_text_raster.hlsl",
+            "alpha_correction.hlsl",
         ] {
-            println!("cargo:rerun-if-env-changed={name}");
+            println!(
+                "cargo:rerun-if-changed={}",
+                shader_dir.join(source).display()
+            );
         }
-        // Compile HLSL shaders
-        #[cfg(not(debug_assertions))]
-        compile_shaders();
+
+        // Debug 有 SDK 时也在构建期编译，避免首次窗口同步等待 HLSL 编译。
+        // 缺 SDK 的 Debug 仍使用同次构建内置源码；Release 保留原失败语义。
+        if let Some(fxc_path) = find_fxc_compiler() {
+            compile_shaders(&fxc_path);
+            // 所有入口成功生成后才允许 renderer 使用预编译字节码。
+            println!("cargo:rustc-cfg=gpui_precompiled_shaders");
+        } else {
+            #[cfg(not(debug_assertions))]
+            panic!("Failed to find fxc.exe");
+        }
 
         // Embed the Windows manifest and resource file
         #[cfg(feature = "windows-manifest")]
@@ -288,15 +299,10 @@ mod windows {
     }
 
     /// You can set the `GPUI_FXC_PATH` environment variable to specify the path to the fxc.exe compiler.
-    fn compile_shaders() {
+    fn compile_shaders(fxc_path: &str) {
         let shader_path = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap())
             .join("src/platform/windows/shaders.hlsl");
         let out_dir = std::env::var("OUT_DIR").unwrap();
-
-        println!("cargo:rerun-if-changed={}", shader_path.display());
-
-        // Check if fxc.exe is available
-        let fxc_path = find_fxc_compiler();
 
         // Define all modules
         let modules = [
@@ -307,6 +313,8 @@ mod windows {
             "underline",
             "monochrome_sprite",
             "polychrome_sprite",
+            "grouped_polychrome_sprite",
+            "rounded_content_group",
         ];
 
         let rust_binding_path = format!("{}/shaders_bytes.rs", out_dir);
@@ -318,7 +326,7 @@ mod windows {
             compile_shader_for_module(
                 module,
                 &out_dir,
-                &fxc_path,
+                fxc_path,
                 shader_path.to_str().unwrap(),
                 &rust_binding_path,
             );
@@ -330,7 +338,7 @@ mod windows {
             compile_shader_for_module(
                 "emoji_rasterization",
                 &out_dir,
-                &fxc_path,
+                fxc_path,
                 shader_path.to_str().unwrap(),
                 &rust_binding_path,
             );
@@ -338,16 +346,12 @@ mod windows {
     }
 
     /// You can set the `GPUI_FXC_PATH` environment variable to specify the path to the fxc.exe compiler.
-    fn find_fxc_compiler() -> PathBuf {
-        // An explicit override is authoritative, including when it is invalid.
-        if let Some(path) = std::env::var_os("GPUI_FXC_PATH") {
-            let path = PathBuf::from(path);
-            assert!(
-                path.is_file(),
-                "GPUI_FXC_PATH must name an existing fxc.exe file: {}",
-                path.display()
-            );
-            return path;
+    fn find_fxc_compiler() -> Option<String> {
+        // Check environment variable
+        if let Ok(path) = std::env::var("GPUI_FXC_PATH") {
+            if Path::new(&path).exists() {
+                return Some(path);
+            }
         }
 
         // Try to find in PATH
@@ -355,82 +359,34 @@ mod windows {
         if let Ok(output) = std::process::Command::new("where.exe")
             .arg("fxc.exe")
             .output()
-            && output.status.success()
         {
-            for line in String::from_utf8_lossy(&output.stdout).lines() {
-                let path = PathBuf::from(line.trim());
-                if path.is_file() {
-                    return path;
+            if output.status.success() {
+                if let Some(path) = String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .find(|path| Path::new(path).is_file())
+                {
+                    return Some(path.to_string());
                 }
             }
         }
 
-        let mut bin_dirs = Vec::new();
-        if let Some(path) = std::env::var_os("WindowsSdkVerBinPath") {
-            bin_dirs.push(PathBuf::from(path));
-        }
-        let mut sdk_roots = Vec::new();
-        if let Some(path) = std::env::var_os("WindowsSdkDir") {
-            sdk_roots.push(PathBuf::from(path));
-        }
-        for name in ["ProgramFiles(x86)", "ProgramFiles"] {
-            if let Some(path) = std::env::var_os(name) {
-                sdk_roots.push(PathBuf::from(path).join("Windows Kits/10"));
-            }
-        }
-        for root in sdk_roots {
-            let bin = root.join("bin");
-            if let Ok(version) = std::env::var("WindowsSDKVersion") {
-                bin_dirs.push(bin.join(version.trim_end_matches(['\\', '/'])));
-            }
-            let mut versions: Vec<_> = fs::read_dir(&bin)
-                .into_iter()
-                .flatten()
-                .filter_map(Result::ok)
-                .filter_map(|entry| {
-                    let name = entry.file_name();
-                    let version = name
-                        .to_str()?
-                        .split('.')
-                        .map(str::parse::<u32>)
-                        .collect::<Result<Vec<_>, _>>()
-                        .ok()?;
-                    entry.path().is_dir().then_some((version, entry.path()))
-                })
-                .collect();
-            versions.sort_by(|a, b| b.0.cmp(&a.0));
-            bin_dirs.extend(versions.into_iter().map(|(_, path)| path));
-            bin_dirs.push(bin);
+        // Check the default path
+        if Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\fxc.exe")
+            .exists()
+        {
+            return Some(
+                r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\fxc.exe".to_string(),
+            );
         }
 
-        // fxc runs on the build host, even when Cargo targets a different CPU.
-        // ARM64 Windows can also run the x64/x86 SDK tools when necessary.
-        let host = std::env::var("HOST").expect("Cargo build host");
-        let architectures: &[&str] = if host.starts_with("aarch64-") {
-            &["arm64", "x64", "x86"]
-        } else if host.starts_with("x86_64-") {
-            &["x64", "x86"]
-        } else {
-            &["x86"]
-        };
-        for architecture in architectures {
-            for bin in &bin_dirs {
-                let path = bin.join(architecture).join("fxc.exe");
-                if path.is_file() {
-                    return path;
-                }
-            }
-        }
-
-        panic!(
-            "Failed to find fxc.exe for build host {host}; install the Windows SDK or set GPUI_FXC_PATH"
-        );
+        None
     }
 
     fn compile_shader_for_module(
         module: &str,
         out_dir: &str,
-        fxc_path: &Path,
+        fxc_path: &str,
         shader_path: &str,
         rust_binding_path: &str,
     ) {
@@ -462,27 +418,29 @@ mod windows {
     }
 
     fn compile_shader_impl(
-        fxc_path: &Path,
+        fxc_path: &str,
         entry_point: &str,
         output_path: &str,
         var_name: &str,
         shader_path: &str,
         target: &str,
     ) {
-        let output = Command::new(fxc_path)
-            .args([
-                "/T",
-                target,
-                "/E",
-                entry_point,
-                "/Fh",
-                output_path,
-                "/Vn",
-                var_name,
-                "/O3",
-                shader_path,
-            ])
-            .output();
+        let mut command = Command::new(fxc_path);
+        command.args([
+            "/T",
+            target,
+            "/E",
+            entry_point,
+            "/Fh",
+            output_path,
+            "/Vn",
+            var_name,
+        ]);
+        #[cfg(debug_assertions)]
+        command.args(["/Od", "/Zi"]);
+        #[cfg(not(debug_assertions))]
+        command.arg("/O3");
+        let output = command.arg(shader_path).output();
 
         match output {
             Ok(result) => {

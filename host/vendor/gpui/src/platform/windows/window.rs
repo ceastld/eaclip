@@ -1,7 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     num::NonZeroIsize,
     path::PathBuf,
     rc::{Rc, Weak},
@@ -21,7 +21,13 @@ use windows::{
         Foundation::*,
         Graphics::Gdi::*,
         System::{Com::*, LibraryLoader::*, Ole::*, SystemServices::*},
-        UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+        UI::{
+            Controls::*,
+            HiDpi::*,
+            Input::{Ime::*, KeyboardAndMouse::*},
+            Shell::*,
+            WindowsAndMessaging::*,
+        },
     },
     core::*,
 };
@@ -63,8 +69,14 @@ pub struct WindowsWindowState {
 pub(crate) struct WindowsWindowInner {
     pub(crate) frame_request: Arc<FrameRequest>,
     hwnd: HWND,
+    drop_target_registered: Cell<bool>,
+    native_destroyed: Cell<bool>,
     pub(super) this: Weak<Self>,
     drop_target_helper: IDropTargetHelper,
+    // 原生消息可在 state 被借用时重入；光标句柄镜像独立于 RefCell。
+    pub(crate) native_cursor: Cell<Option<HCURSOR>>,
+    // 输入法关联状态；None 表示仍为系统默认关联。
+    ime_enabled: Cell<Option<bool>>,
     pub(crate) state: RefCell<WindowsWindowState>,
     pub(crate) system_settings: RefCell<WindowsSystemSettings>,
     pub(crate) handle: AnyWindowHandle,
@@ -207,6 +219,18 @@ impl WindowsWindowState {
 }
 
 impl WindowsWindowInner {
+    fn unregister_drop_target(&self) {
+        if self.drop_target_registered.replace(false) {
+            unsafe { RevokeDragDrop(self.hwnd) }.log_err();
+        }
+    }
+
+    pub(crate) fn begin_native_destroy(&self) {
+        // OLE 的 DropTarget 强持窗口；必须在有效 HWND 和关闭回调之前撤销。
+        self.native_destroyed.set(true);
+        self.unregister_drop_target();
+    }
+
     fn new(context: &mut WindowCreateContext, hwnd: HWND, cs: &CREATESTRUCTW) -> Result<Rc<Self>> {
         let state = RefCell::new(WindowsWindowState::new(
             hwnd,
@@ -222,8 +246,12 @@ impl WindowsWindowInner {
         Ok(Rc::new_cyclic(|this| Self {
             frame_request: FrameRequest::new(hwnd.0 as usize, context.frame_sender.clone()),
             hwnd,
+            drop_target_registered: Cell::new(false),
+            native_destroyed: Cell::new(false),
             this: this.clone(),
             drop_target_helper: context.drop_target_helper.clone(),
+            native_cursor: Cell::new(context.current_cursor),
+            ime_enabled: Cell::new(None),
             state,
             handle: context.handle,
             hide_title_bar: context.hide_title_bar,
@@ -305,6 +333,13 @@ impl WindowsWindowInner {
         let Some(open_status) = self.state.borrow_mut().initial_placement.take() else {
             return Ok(());
         };
+        // RustShot 的无激活首建窗口可能已由原生 SetWindowPos 显示并校正尺寸。
+        // 再次 activate 必须保留其实际位置，不能重放初建的小窗口范围。
+        if matches!(open_status.state, WindowOpenState::Windowed)
+            && unsafe { IsWindowVisible(self.hwnd) }.as_bool()
+        {
+            return Ok(());
+        }
         match open_status.state {
             WindowOpenState::Maximized => unsafe {
                 SetWindowPlacement(self.hwnd, &open_status.placement)
@@ -367,6 +402,7 @@ impl WindowsWindow {
         params: WindowParams,
         creation_info: WindowCreationInfo,
     ) -> Result<Self> {
+        let trace = std::env::var_os("RUSTSHOT_STARTUP_TRACE").is_some();
         let WindowCreationInfo {
             frame_sender,
             icon,
@@ -380,7 +416,9 @@ impl WindowsWindow {
             disable_direct_composition,
             directx_devices,
         } = creation_info;
+        let stage = trace.then(Instant::now);
         register_window_class(icon);
+        trace_window_stage("gpui_window_class", stage);
         let hide_title_bar = params
             .titlebar
             .as_ref()
@@ -421,7 +459,9 @@ impl WindowsWindow {
         } else {
             WindowsDisplay::primary_monitor().unwrap()
         };
+        let stage = trace.then(Instant::now);
         let appearance = system_appearance().unwrap_or_default();
+        trace_window_stage("gpui_window_appearance", stage);
         let mut context = WindowCreateContext {
             frame_sender,
             inner: None,
@@ -441,6 +481,7 @@ impl WindowsWindow {
             disable_direct_composition,
             directx_devices,
         };
+        let stage = trace.then(Instant::now);
         let creation_result = unsafe {
             CreateWindowExW(
                 dwexstyle,
@@ -462,10 +503,16 @@ impl WindowsWindow {
         // so check the inner result first.
         let this = context.inner.take().unwrap()?;
         let hwnd = creation_result?;
+        trace_window_stage("gpui_window_native_create", stage);
 
+        let stage = trace.then(Instant::now);
         register_drag_drop(&this)?;
+        trace_window_stage("gpui_window_drag_drop", stage);
+        let stage = trace.then(Instant::now);
         configure_dwm_dark_mode(hwnd, appearance);
         this.state.borrow_mut().border_offset.update(hwnd)?;
+        trace_window_stage("gpui_window_dwm_border", stage);
+        let stage = trace.then(Instant::now);
         let placement = retrieve_window_placement(
             hwnd,
             display,
@@ -482,7 +529,17 @@ impl WindowsWindow {
             });
         }
 
+        trace_window_stage("gpui_window_placement", stage);
         Ok(Self(this))
+    }
+}
+
+fn trace_window_stage(stage: &str, started: Option<Instant>) {
+    if let Some(started) = started {
+        println!(
+            "{{\"phase\":\"startup_stage\",\"stage\":\"{stage}\",\"duration_ms\":{:.3}}}",
+            started.elapsed().as_secs_f64() * 1000.
+        );
     }
 }
 
@@ -512,12 +569,32 @@ impl Drop for WindowsWindow {
             .executor
             .spawn(async move {
                 let handle = this.hwnd;
-                unsafe {
-                    RevokeDragDrop(handle).log_err();
-                    DestroyWindow(handle).log_err();
+                // 原生 X/Alt+F4 已销毁的句柄不可再操作，也可能已被其它窗口复用。
+                if !this.native_destroyed.get() {
+                    this.unregister_drop_target();
+                    unsafe { DestroyWindow(handle) }.log_err();
                 }
             })
             .detach();
+    }
+}
+
+/// 交接原生首屏时需要成功 Present 的证据；失败绘制不能撤掉可用的首屏。
+fn mark_presented(hwnd: HWND, (width, height): (u32, u32)) {
+    unsafe {
+        let serial = GetPropW(hwnd, windows::core::w!("RustShot.GpuiPresentSerial")).0 as usize;
+        SetPropW(
+            hwnd,
+            windows::core::w!("RustShot.GpuiPresentSerial"),
+            Some(HANDLE(serial.wrapping_add(1).max(1) as *mut _)),
+        )
+        .log_err();
+        SetPropW(
+            hwnd,
+            windows::core::w!("RustShot.GpuiPresentSize"),
+            Some(HANDLE(((width << 16) | height) as usize as *mut _)),
+        )
+        .log_err();
     }
 }
 
@@ -858,7 +935,35 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        self.0.state.borrow_mut().renderer.draw(scene).log_err();
+        let mut state = self.0.state.borrow_mut();
+        if state.renderer.draw(scene).log_err().is_some() && !state.renderer.present_pending() {
+            mark_presented(self.0.hwnd, state.renderer.physical_size());
+        }
+    }
+
+    fn defer_next_present(&self) {
+        self.0.state.borrow_mut().renderer.defer_next_present();
+    }
+
+    fn present_deferred(&self) -> bool {
+        let mut state = self.0.state.borrow_mut();
+        let presented = state.renderer.present_deferred();
+        if presented {
+            mark_presented(self.0.hwnd, state.renderer.physical_size());
+        }
+        presented
+    }
+
+    fn request_frame_capture(&self, region: [u32; 4]) -> Result<()> {
+        self.0
+            .state
+            .borrow_mut()
+            .renderer
+            .request_frame_capture(region)
+    }
+
+    fn take_frame_capture(&self) -> Option<Result<Vec<u8>>> {
+        self.0.state.borrow_mut().renderer.take_frame_capture()
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
@@ -875,6 +980,45 @@ impl PlatformWindow for WindowsWindow {
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {
         // There is no such thing on Windows.
+    }
+
+    fn prepare_content_bounds(&self, bounds: Bounds<DevicePixels>) -> Result<()> {
+        let mut lock = self.0.state.borrow_mut();
+        let scale_factor = lock.scale_factor;
+        // 交换链调整失败时不改有效尺寸；之后真实 WM_SIZE 同尺寸会直接跳过重建。
+        lock.renderer.resize(bounds.size)?;
+        lock.logical_size = bounds.size.to_pixels(scale_factor);
+        lock.origin = logical_point(
+            bounds.origin.x.0 as f32,
+            bounds.origin.y.0 as f32,
+            scale_factor,
+        );
+        Ok(())
+    }
+
+    fn wait_for_gpu(&self, timeout: Duration) -> bool {
+        self.0.state.borrow().renderer.wait_for_gpu(timeout)
+    }
+
+    fn set_ime_enabled(&self, enabled: bool) {
+        if self.0.ime_enabled.replace(Some(enabled)) == Some(enabled) {
+            return;
+        }
+        let hwnd = self.0.hwnd;
+        unsafe {
+            if enabled {
+                // 恢复窗口的默认输入法上下文。
+                let _ = ImmAssociateContextEx(hwnd, HIMC::default(), IACE_DEFAULT);
+            } else {
+                // 没有文本输入目标时解除关联，单键快捷键直接作为按键到达，不进入组字。
+                let ctx = ImmGetContext(hwnd);
+                if !ctx.is_invalid() {
+                    let _ = ImmNotifyIME(ctx, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+                    let _ = ImmReleaseContext(hwnd, ctx);
+                }
+                let _ = ImmAssociateContextEx(hwnd, HIMC::default(), 0);
+            }
+        }
     }
 }
 
@@ -1168,6 +1312,8 @@ fn register_window_class(icon_handle: HICON) {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(window_procedure),
             hIcon: icon_handle,
+            // 原生创建/默认消息尚无窗口状态时使用普通光标，避免保留上一窗口的忙光标。
+            hCursor: load_cursor(CursorStyle::Arrow).unwrap_or_default(),
             lpszClassName: PCWSTR(WINDOW_CLASS_NAME.as_ptr()),
             style: CS_HREDRAW | CS_VREDRAW,
             hInstance: get_module_handle().into(),
@@ -1261,6 +1407,7 @@ fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
         RegisterDragDrop(window_handle, &drag_drop_handler)
             .context("unable to register drag-drop event")?;
     }
+    window.drop_target_registered.set(true);
     Ok(())
 }
 

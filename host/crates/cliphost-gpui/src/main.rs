@@ -657,7 +657,42 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-fn main() {
+#[cfg(feature = "fusion-size")]
+mod fusion_cli;
+#[cfg(feature = "fusion-size")]
+mod fusion_gpui;
+#[cfg(feature = "fusion-size")]
+mod fusion_resident;
+
+// 同一文件映像按程序名选择角色，测试时用本机硬链接复用映像。
+#[cfg(feature = "fusion-size")]
+fn dispatch_role() -> Option<std::process::ExitCode> {
+    let exe = std::env::current_exe().ok()?;
+    let role = exe.file_name()?.to_str()?.to_ascii_lowercase();
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--fusion-role")) {
+        println!("{role}");
+        return Some(std::process::ExitCode::SUCCESS);
+    }
+    match role.as_str() {
+        "raishot.exe" => fusion_resident::run(),
+        "raishot-gpui.exe" => fusion_gpui::run(),
+        "raishot-cli.exe" => fusion_cli::run(),
+        "eaclip-cli.exe" => return Some(cliphost_cli::cli_main()),
+        _ => return None,
+    }
+    Some(std::process::ExitCode::SUCCESS)
+}
+
+fn main() -> std::process::ExitCode {
+    #[cfg(feature = "fusion-size")]
+    if let Some(result) = dispatch_role() {
+        return result;
+    }
+    clip_main();
+    std::process::ExitCode::SUCCESS
+}
+
+fn clip_main() {
     // The same verified package executable performs the staged replacement in
     // helper mode. Handle this before touching GPUI, product data or instances.
     if let Some(result) = cliphost_updater::maybe_apply_update_from_args() {

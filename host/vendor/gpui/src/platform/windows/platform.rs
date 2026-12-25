@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::Arc,
+    time::Instant,
 };
 
 use ::util::{ResultExt, paths::SanitizedPath};
@@ -94,7 +95,45 @@ impl WindowsPlatform {
         unsafe {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
         }
-        let directx_devices = DirectXDevices::new().context("Creating DirectX devices")?;
+        // RustShot：与 D3D 创建设备重叠检查系统字体，窗口/OLE/GPU context 留在主 STA。
+        // 只发送系统字体 factory/collection；准备线程没有 DirectXDevices 或 renderer。
+        let serial_fonts = std::env::var("RUSTSHOT_GPUI_SERIAL_FONTS").as_deref() == Ok("1");
+        let font_preparation = if serial_fonts {
+            None
+        } else {
+            match std::thread::Builder::new()
+                .name("gpui-system-fonts".into())
+                .spawn(DirectWriteTextSystem::prepare_system_fonts)
+            {
+                Ok(task) => Some(task),
+                Err(error) => {
+                    log::warn!(
+                        "Unable to start system font preparation; using serial path: {error}"
+                    );
+                    None
+                }
+            }
+        };
+        let directx_devices = DirectXDevices::new();
+        // 即使 D3D 初始化失败也先回收短任务，不留下脱离平台生命周期的后台线程。
+        let system_fonts = font_preparation.map(|task| {
+            let join_started = Instant::now();
+            let result = task
+                .join()
+                .map_err(|_| anyhow!("System font preparation thread panicked"))
+                .and_then(|result| result);
+            if std::env::var_os("RUSTSHOT_STARTUP_TRACE").is_some() {
+                println!(
+                    "{{\"phase\":\"startup_stage\",\"stage\":\"gpui_font_join\",\"duration_ms\":{:.3}}}",
+                    join_started.elapsed().as_secs_f64() * 1000.
+                );
+                if result.is_err() {
+                    println!("{{\"phase\":\"gpui_font_fallback\",\"reason\":\"prepare_failed\"}}");
+                }
+            }
+            result
+        });
+        let directx_devices = directx_devices.context("Creating DirectX devices")?;
         let (main_sender, main_receiver) = flume::unbounded::<Runnable>();
         let validation_number = if usize::BITS == 64 {
             rand::random::<u64>() as usize
@@ -102,10 +141,26 @@ impl WindowsPlatform {
             rand::random::<u32>() as usize
         };
         let raw_window_handles = Arc::new(RwLock::new(SmallVec::new()));
-        let text_system = Arc::new(
-            DirectWriteTextSystem::new(&directx_devices)
-                .context("Error creating DirectWriteTextSystem")?,
-        );
+        let (text_system, font_mode) = match system_fonts {
+            Some(Ok(fonts)) => (
+                DirectWriteTextSystem::new_with_system_fonts(&directx_devices, fonts),
+                "parallel",
+            ),
+            Some(Err(error)) => {
+                // 后台 COM/字体错误或 panic 不改变原主线程初始化与设备回退行为。
+                log::warn!("System font preparation failed; using serial path: {error}");
+                (DirectWriteTextSystem::new(&directx_devices), "fallback")
+            }
+            None => (
+                DirectWriteTextSystem::new(&directx_devices),
+                if serial_fonts { "serial" } else { "fallback" },
+            ),
+        };
+        let text_system = Arc::new(text_system.context("Error creating DirectWriteTextSystem")?);
+        if std::env::var_os("RUSTSHOT_STARTUP_TRACE").is_some() {
+            // 报告完成后真正使用的路径；线程失败不能伪装成并行对照样本。
+            println!("{{\"phase\":\"gpui_font_mode\",\"mode\":\"{font_mode}\"}}");
+        }
         register_platform_window_class();
         let mut context = PlatformWindowCreateContext {
             inner: None,

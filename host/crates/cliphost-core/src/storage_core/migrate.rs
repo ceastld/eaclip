@@ -4,7 +4,7 @@ use super::{install_aux_guards, register_writer, schema_checksum, WriteScope, AU
 use crate::storage_v2::{self as safe, convert::{self, ArchivedRow, ConvertedItem, SourceFormat}, protected_archive};
 pub use crate::storage_v2::{MigrationOptions, MigrationProgress};
 use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone, Utc};
-use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, DatabaseName};
+use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, MAIN_DB};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, time::Instant};
@@ -99,7 +99,7 @@ pub fn build_candidate_with_settings(options: &MigrationOptions, settings: &Migr
     let original_files = safe::seal_tree(&source)?;
     let version: i64 = input.query_row("PRAGMA data_version", [], |r| r.get(0)).map_err(err)?;
     let snapshot = safe::backup_snapshot(&input, started, observer)?;
-    let serialized = snapshot.serialize(DatabaseName::Main).map_err(err)?;
+    let serialized = snapshot.serialize(MAIN_DB).map_err(err)?;
     if serialized.len() as u64 > LIMIT { return Err("CORE_SOURCE_LIMIT: committed WAL snapshot exceeds 256 MiB".into()); }
     let source_snapshot_sha256 = safe::hash_bytes(&serialized);
     let protected = protected_archive::protect(&serialized)?;

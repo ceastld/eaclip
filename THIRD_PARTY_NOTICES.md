@@ -1,5 +1,9 @@
 # 第三方组件许可
 
+## 融合体积实验
+
+实验构建使用 [RaiShot 1da9dab](https://github.com/ceastld/raishot/tree/1da9dab988baec71d8e2f4fdcf8e0a4c92b6b897) 的程序入口和图形库补丁。保留其 [MIT 许可](host/vendor/RaiShot-LICENSE.txt)、[第三方声明](https://github.com/ceastld/raishot/blob/1da9dab988baec71d8e2f4fdcf8e0a4c92b6b897/THIRD_PARTY_NOTICES.md) 和 GPUI 的 [Apache-2.0 许可](host/vendor/gpui/LICENSE-APACHE)。仅供本机测量，不作发行。
+
 ## 图标压缩
 
 [miniz_oxide](https://github.com/Frommi/miniz_oxide) 0.9.1 用于构建时压缩图标目录和运行时按需解压。上游以 MIT、Zlib 或 Apache-2.0 许可提供，本项目选用 [Zlib 许可](https://github.com/Frommi/miniz_oxide/blob/4e582392df3a739d2b0dfd2c537dc33e8942be38/miniz_oxide/LICENSE-ZLIB.md)，未修改其源码。

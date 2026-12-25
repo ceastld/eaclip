@@ -281,6 +281,12 @@ package = "gpui_http_client"
 
 [dependencies.image]
 version = "0.25.1"
+# 使用系统 AVIF 解码路径，剪贴板只需写 PNG，不需要 AVIF 编码器。
+default-features = false
+features = [
+    "rayon", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg",
+    "png", "pnm", "qoi", "tga", "tiff", "webp",
+]
 
 [dependencies.inventory]
 version = "0.3.19"
