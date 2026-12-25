@@ -17,7 +17,7 @@
   "defaultActions": [
     {"key": "eaclip/clipboard", "command": "clip toggle"}
   ],
-  "distributionDefaults": {"github": true, "official": false, "bitiful": true},
+  "distributionDefaults": {"github": true, "official": false, "cnb": true, "bitiful": false},
   "gateSet": "rust-gpui-v1",
   "stateRoot": ".tmp/rust-releases"
 }

@@ -12,7 +12,7 @@ Rust 源码、用户文档和发布说明在 eaclip 同一仓库评审。修改�
 
 1. 一次推送或合并包含递增的三段数字版本、锁文件和对应的发布说明。Rust Workspace Check 对比整次推送前后的版本，检查说明标题和正文。PR 只校验，合入 `main` 后才登记发布请求。
 2. CI 通过且提交仍是 `main` 最新提交后，[Auto Release](../../.github/workflows/auto-release.yml) 自动创建 `rust-v<版本>` 并从该标签启动一次 [Rust Windows Release](https://github.com/ceastld/eaclip/actions/workflows/rust-release.yml)。无需另推标签或再手动运行。分发和公开前会复核远端标签提交。
-3. x64 安装包和便携包在 GitHub 发布并下载复核后，更新通知、Bitiful 镜像和 CNB 镜像并行执行。分别确认检查、自动打标签和发布任务的结果，核对扫描和分发回执。
+3. x64 安装包和便携包在 GitHub 发布并下载复核后，更新通知和 CNB 镜像并行执行。分别确认检查、自动打标签和发布任务的结果，核对扫描和分发回执。
 
 ## 暂缓、恢复和其他渠道
 
@@ -21,7 +21,7 @@ Rust 源码、用户文档和发布说明在 eaclip 同一仓库评审。修改�
 自动流程不会移动或重复发布已有标签。若已建标签但调度失败，先核对标签提交、任务队列、草稿与远端分发状态。尚未开始分发时，可用以下命令恢复同样的软件更新渠道，替换其中的版本号。已开始分发的运行应保留原始产物和回执，只重跑失败的分发或发布任务。
 
 ```powershell
-gh workflow run rust-release.yml --ref rust-vX.Y.Z -f publish=true -f architectures=x64 -f draft=false -f upload_cnb=true -f upload_bitiful=true -f mirror_host_dependencies=false -f publish_quicker=false
+gh workflow run rust-release.yml --ref rust-vX.Y.Z -f publish=true -f architectures=x64 -f draft=false -f upload_cnb=true -f publish_quicker=false
 ```
 
 ## Quicker 安装入口
@@ -29,7 +29,7 @@ gh workflow run rust-release.yml --ref rust-vX.Y.Z -f publish=true -f architectu
 主入口是 [剪贴板](https://getquicker.net/Sharedaction?code=9ec53d43-5539-4571-6886-08d8c752bfcb)，登记为 `eaclip/clipboard`。它负责首次安装和唤起，右键可打开超级菜单。原「超级菜单」及配套的分类、搜索和操作动作沿用各自的分享链接，作为共用 eaclip 的快捷方式。剪贴板老版本、剪贴板 n10 和超级菜单 n10 的页面保留迁移入口。
 
 - **更新应用**走常规流程。GitHub Release 的说明也是应用内的更新说明。
-- **更新安装依赖**时勾选 `publish_quicker`。需要 Bitiful 备用依赖时同时勾选 `mirror_host_dependencies`。确认启动器和依赖可下载后，再按需提高动作指定的安装基线。
+- **更新安装依赖**时勾选 `publish_quicker`。只向 Quicker 官方库分发启动器和宿主依赖。确认启动器和依赖可下载后，再按需提高动作指定的安装基线。
 - **更新动作**仅在对应入口的安装、唤起、命令或菜单变化时进行。配套快捷方式沿用主动作的安装基线，应用发版时无需重发。
 
 ### 从 Quicker V2 发布兼容动作
@@ -53,27 +53,26 @@ gh workflow run rust-release.yml --ref rust-vX.Y.Z -f publish=true -f architectu
 
 不要在正式流程用本地选项 `-IncludeCli` 把命令行文件混进主程序包。0.32.4 至 0.32.6 的便携更新器拒绝该文件名。保留主程序 ZIP 和原有两行 SHA256SUMS 格式，启动器依赖也只收主程序目录。主程序升级时不会更新独立的命令行目录，脚本需要单独确认工具版本。
 
-在仓库根运行 `pwsh ./host/scripts/Test-CliRelease.ps1` 可用两种架构的合成文件核对附件。安装了 Inno Setup 6 时可加 `-CompileInstaller` 验证安装器编译和摘要。测试不会运行生成的安装器。发布校验使用 `rust_release_assets.py local` 和 `remote` 的 `--require-installers --require-cli`，每种架构必须有七份附件。镜像补传时，带独立 CLI 的批次在 `Publish-GitHubAssetsToBitiful.ps1` 中同时传 `-IncludeCli`。旧批次按原始附件核验，不补造缺少的文件。
+在仓库根运行 `pwsh ./host/scripts/Test-CliRelease.ps1` 可用两种架构的合成文件核对附件。安装了 Inno Setup 6 时可加 `-CompileInstaller` 验证安装器编译和摘要。测试不会运行生成的安装器。发布校验使用 `rust_release_assets.py local` 和 `remote` 的 `--require-installers --require-cli`，每种架构必须有七份附件。旧批次按原始附件核验，不补造缺少的文件。
 
 ## 确认用户可更新
 
 常规 x64 软件发布在 GitHub 附件复核通过后启动以下任务。
 
 - `notify-update-api` 通知 `app-updates` 并回读公开版本清单。ZIP 摘要、大小和下载地址匹配后即可确认客户端能检查到更新。清单中的 ZIP 和校验文件固定使用 GitHub Release 地址，保持旧客户端兼容。
-- `mirror` 核对标签提交、原始构建附件和公开 Release 的摘要。安装包与便携包并行上传，各自回读校验后再上传对应校验文件。镜像失败时已公开的 GitHub 下载仍可使用，发布工作流会报告失败。
 - `mirror-cnb` 复核并同步便携 ZIP 和 Quicker 依赖 ZIP。支持 CNB 的客户端根据已验证的版本号构造同名下载地址，优先尝试 CNB，其次是 GitHub。镜像同步无需改写更新清单。
 
-若镜像失败，核对回执后在原运行中单独重跑 `mirror`，沿用同一次构建的附件。已存在且一致的文件会跳过，内容冲突时停止写入。若通知超时，先检查更新服务运行记录，恢复后只重跑失败的通知任务。保留已发布文件和原始构建，避免重跑整个工作流。
+若镜像失败，核对回执后在原运行中单独重跑 `mirror-cnb`，沿用同一次构建的附件。已存在且一致的文件会跳过，内容冲突时停止写入。若通知超时，先检查更新服务运行记录，恢复后只重跑失败的通知任务。保留已发布文件和原始构建，避免重跑整个工作流。
 
 纯 ARM64 的手动发行不设置为 Latest，也不触发仅受理 x64 附件的更新通知。选中 x64 或双架构时，通知仍使用原来的 x64 便携 ZIP。
 
 GitHub Release 为每个所选架构提供便携 ZIP、构建信息与便携校验文件、独立 CLI 及其摘要，以及 `eaclip-<版本>-windows-<架构>-setup.exe` 和对应的 `-setup.sha256`。Windows runner 使用 Inno Setup 6 打包。Defender 扫描安装 EXE 和三种 ZIP，发布任务校验附件摘要，上传后下载复核。
 
-公开发布默认启用 `upload_bitiful`。在 eaclip 的 Actions Secrets 配置 `BITIFUL_ACCESS_KEY`、`BITIFUL_SECRET_KEY`、`BITIFUL_BUCKET_NAME`。选择其他架构或同时分发 Quicker 依赖时仍先完成所选分发，再公开 GitHub Release。启用宿主依赖镜像时，先上传和回读便携及安装附件，再分发宿主依赖 ZIP 和推进其 Bitiful 版本指针。镜像附件位于 `eaclip/rust-v<版本>/`。Bitiful 保留给旧客户端和独立分发渠道。0.32.24 在清单指定的 GitHub 下载失败后仍会尝试 Bitiful。
+当前发布仅使用 GitHub Release、CNB 和按需启用的 Quicker 官方依赖库。发布流程不再上传或回读 Bitiful。若必须从旧标签恢复，请先检查该标签的工作流。旧版工作流仍有 Bitiful 默认开关，需显式关闭软件和宿主依赖镜像。不要直接重跑旧的 Bitiful 任务。
 
-手动补传已发布版本时，从对应 Actions run 取回原资产、相关回执和 Defender 记录。核验标签 SHA 与摘要后，使用 `Publish-GitHubAssetsToBitiful.ps1` 上传原附件，有原始安装附件时传入 `-IncludeInstallers`。仅在需要补传宿主依赖时，使用 `Import-PreparedPublication.ps1` 校验并重定位宿主依赖，再通过 `Publish-Dependency.ps1 -UploadPrepared -OssOnly` 补传 Bitiful。如需补发版本通知，从 eaclip 主分支手动运行 **Notify update API** 并输入原 Release 标签，核对[公开清单](https://update.alinko.cc/eaclip/version.json)中的 GitHub 链接和摘要。
+如需补发版本通知，从 eaclip 主分支手动运行 **Notify update API** 并输入原 Release 标签，核对[公开清单](https://update.alinko.cc/eaclip/version.json)中的 GitHub 链接和摘要。
 
-官方与镜像分发在上传前都按架构导入。手工补传单架构宿主时，给 `Import-PreparedPublication.ps1` 同时传入 `-ExpectedVersion`（四段版本）和 `-ExpectedArchitecture x64` 或 `-ExpectedArchitecture arm64`。本地校验只接受一个对应架构的宿主包，核对版本清单、ZIP 内构建信息和文件摘要。失败时保留原回执。未指定架构的通用导入仍可处理旧包、启动器和组合包。可运行 `pwsh ./host/scripts/Test-NextPackage.ps1` 离线验证。
+Quicker 官方依赖在上传前按架构导入。手工补传单架构宿主时，给 `Import-PreparedPublication.ps1` 同时传入 `-ExpectedVersion`（四段版本）和 `-ExpectedArchitecture x64` 或 `-ExpectedArchitecture arm64`。本地校验只接受一个对应架构的宿主包，核对版本清单、ZIP 内构建信息和文件摘要。失败时保留原回执。未指定架构的通用导入仍可处理旧包、启动器和组合包。可运行 `pwsh ./host/scripts/Test-NextPackage.ps1` 离线验证。
 
 ## CNB Release 镜像
 
@@ -82,23 +81,6 @@ GitHub Release 的附件复核通过后，`mirror-cnb` 将所选架构的 EaClip
 CNB 仓库使用社区免费额度。将具有 `repo-release:rw` 权限的 CNB 令牌存入 GitHub Actions Secret `CNB_RELEASE_TOKEN`。默认开启 `upload_cnb`，手动发布时可关闭。任务会匿名回读公开附件并核对 SHA-256，一致时复用，发现同名内容冲突时停止。报告保存在 `rust-cnb-mirror-attempt-*`。
 
 需要补传或重新校验时，可在保留原始构建附件的 14 天内运行 **Mirror Windows ZIPs to CNB**，填入 GitHub Release 标签和原 **Rust Windows Release** 的 run ID。勾选 `verify_only` 时只验证公开下载，无需令牌。补传会复用已有附件，无需重建、重发 GitHub Release 或调整动作版本。
-
-## x64 软件镜像上传 API
-
-常规 x64 软件发布使用独立的 [HTTPS 中转服务](../scripts/bitiful_relay_worker.py)。GitHub runner 先核对公开 Release 和原始构建产物，再检查 Bitiful 对象。已有文件的大小和 SHA-256 一致时直接复用，发现冲突时停止写入。其他架构和显式依赖分发沿用原有路径。
-
-对每个缺失附件，[发布端](../scripts/bitiful_relay.py) 签发有效期 300 秒、限定对象路径、Content-MD5 和 `If-None-Match: *` 的 PUT，通过 HTTPS 向 `POST /v1/eaclip/mirror` 发送 JSON。请求携带目标键、大小、SHA-256、MD5、预签名参数、时间戳和随机数。服务校验 HMAC、60 秒时间窗口和重复请求，只从本仓库的固定公开下载地址取回对应版本的 x64 附件。核对内容后上传至固定存储桶，runner 再从公开地址回读确认。服务不持有 Bitiful 长期密钥或 GitHub 令牌。
-
-### 部署和轮换
-
-1. 在 Linux 主机准备 Python 3.11 以上版本、aiohttp 和无登录权限的系统用户 `eaclip-relay`。将 `host/scripts/bitiful_relay_worker.py` 安装到 `/opt/eaclip-relay/worker.py`，由 root 管理。服务监听 TCP 9443，最多同时处理 4 个上传，每个附件上限 128 MiB。
-2. 在仅 root 可读的 `/etc/eaclip-relay/` 中放置 `cert.pem`、`key.pem` 和 `hmac`。证书须包含服务器 IPv4 地址的 IP SAN，HMAC 密钥使用独立生成的 32 字节随机数，以十六进制保存。TLS 私钥只留在服务器上。
-3. 将 [systemd 单元](../scripts/eaclip-relay.service) 安装到 `/etc/systemd/system/`，执行 `systemctl daemon-reload` 和 `systemctl enable --now eaclip-relay`。更新程序或凭据后执行 `systemctl restart eaclip-relay`。用对应证书验证 `GET /healthz` 返回 200，未签名的 JSON 上传请求应返回 401。
-4. 在 GitHub Actions 的 `EACLIP_MIRROR_API` Secret 中保存 JSON 对象，字段为 `host`（IPv4 地址）、`cert`（固定信任的 PEM 证书）和 `hmac`（同一十六进制密钥）。轮换证书或 HMAC 时在无发布任务的时段同步更新两端。发布不需要服务器登录权限。
-
-### 故障处理
-
-日志中的 `Relay PUT 200` 分别列出取回和上传耗时。未配置 Secret 或签名依赖准备失败时使用原有直接上传工具。若 API 在建立连接前不可达，可从 runner 直接发送同一笔签名 PUT。证书校验或认证失败时检查两端配置。发送请求后若响应丢失，先回读核对，无法确认时保留回执并停止，不自动重复上传。修复后单独重跑 `mirror`。
 
 ## 更新 Quicker V2 动作
 

@@ -87,6 +87,5 @@ jobs:
           gh api -X POST "$api/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent
           # GITHUB_TOKEN 创建标签不会触发 push 工作流，显式发起一次标签发布。
           gh workflow run rust-release.yml -R "$GITHUB_REPOSITORY" --ref "$TAG" -f publish=true \
-            -f architectures=x64 -f draft=false -f upload_cnb=true -f upload_bitiful=true \
-            -f mirror_host_dependencies=false -f publish_quicker=false
+            -f architectures=x64 -f draft=false -f upload_cnb=true -f publish_quicker=false
           echo "已提交 [$TAG 的发布任务]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/workflows/rust-release.yml)，源码 $GITHUB_SHA。" >> "$GITHUB_STEP_SUMMARY"

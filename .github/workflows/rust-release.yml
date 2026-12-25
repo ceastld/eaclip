@@ -22,18 +22,10 @@ on:
         description: "Create the GitHub Release as a draft"
         type: boolean
         default: false
-      upload_bitiful:
-        description: "For a public release, mirror release assets to Bitiful"
-        type: boolean
-        default: true
       upload_cnb:
         description: "For a public release, mirror the portable and host dependency ZIPs to CNB"
         type: boolean
         default: true
-      mirror_host_dependencies:
-        description: "Refresh the Quicker installation dependency on Bitiful (optional)"
-        type: boolean
-        default: false
       publish_quicker:
         description: "For a public release, publish selected architecture-specific Quicker host dependencies"
         type: boolean
@@ -56,11 +48,6 @@ jobs:
       actions: read
     outputs:
       superseded: ${{ steps.queued.outputs.superseded }}
-      # Keep explicit dependency releases on the ordered distribution path.
-      separate_mirror: >-
-        ${{ github.event_name == 'workflow_dispatch' && inputs.publish && !inputs.draft &&
-            inputs.architectures == 'x64' && inputs.upload_bitiful && !inputs.publish_quicker &&
-            !inputs.mirror_host_dependencies && 'true' || 'false' }}
       version: ${{ steps.release.outputs.version }}
       tag: ${{ steps.release.outputs.tag }}
       matrix: ${{ steps.release.outputs.matrix }}
@@ -79,11 +66,7 @@ jobs:
           BUILD_ARCHITECTURES: ${{ inputs.architectures || (github.ref_type == 'branch' && startsWith(github.ref_name, 'codex/arm64-') && 'arm64') || 'x64' }}
           PUBLISH_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
           RELEASE_DRAFT: ${{ inputs.draft }}
-          UPLOAD_BITIFUL: ${{ inputs.upload_bitiful }}
           PUBLISH_QUICKER: ${{ inputs.publish_quicker }}
-          HAS_BITIFUL_ACCESS_KEY: ${{ secrets.BITIFUL_ACCESS_KEY != '' }}
-          HAS_BITIFUL_SECRET_KEY: ${{ secrets.BITIFUL_SECRET_KEY != '' }}
-          HAS_BITIFUL_BUCKET_NAME: ${{ secrets.BITIFUL_BUCKET_NAME != '' }}
           HAS_QUICKER_READ_TOKEN: ${{ secrets.QUICKER_CLI_READ_TOKEN != '' }}
           HAS_QUICKER_USERNAME: ${{ secrets.QUICKER_USERNAME != '' }}
           HAS_QUICKER_PASSWORD: ${{ secrets.QUICKER_PASSWORD != '' }}
@@ -115,10 +98,6 @@ jobs:
               raise SystemExit(f"Publishing requires workflow_dispatch from the source tag {tag}")
           if os.environ["PUBLISH_REQUESTED"] == "true" and os.environ["RELEASE_DRAFT"] != "true":
               required = {}
-              if os.environ["UPLOAD_BITIFUL"] == "true":
-                  required.update({"BITIFUL_ACCESS_KEY": "HAS_BITIFUL_ACCESS_KEY",
-                                   "BITIFUL_SECRET_KEY": "HAS_BITIFUL_SECRET_KEY",
-                                   "BITIFUL_BUCKET_NAME": "HAS_BITIFUL_BUCKET_NAME"})
               if os.environ["PUBLISH_QUICKER"] == "true":
                   required.update({"QUICKER_CLI_READ_TOKEN": "HAS_QUICKER_READ_TOKEN",
                                    "QUICKER_USERNAME": "HAS_QUICKER_USERNAME",
@@ -292,7 +271,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Cannot verify prior distribution attempts; refusing to replace frozen artifacts.' }
           $pages = ($raw -join "`n") | ConvertFrom-Json
           $started = @($pages | ForEach-Object { $_.jobs } | Where-Object {
-            $_.name -cin @('distribute', 'publish', 'mirror') -and $_.conclusion -cne 'skipped' -and $_.started_at
+            $_.name -cin @('distribute', 'publish') -and $_.conclusion -cne 'skipped' -and $_.started_at
           })
           if ($started.Count -gt 0) {
             throw 'Distribution or publishing already started for this run. Preserve its original artifacts and rerun only failed jobs.'
@@ -472,7 +451,7 @@ jobs:
           retention-days: 14
 
   distribute:
-    if: github.event_name == 'workflow_dispatch' && inputs.publish && !inputs.draft && (inputs.upload_bitiful || inputs.publish_quicker) && needs.prepare.outputs.separate_mirror != 'true'
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && !inputs.draft && inputs.publish_quicker
     needs: [prepare, test, build, antivirus]
     outputs:
       # A later retry of just the Next export must read the original distribution attempt.
@@ -487,8 +466,6 @@ jobs:
         shell: pwsh
     env:
       RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-      PUBLISH_QUICKER: ${{ inputs.publish_quicker }}
-      UPLOAD_BITIFUL: ${{ inputs.upload_bitiful && inputs.mirror_host_dependencies }}
       RELEASE_ARCHITECTURES: ${{ needs.prepare.outputs.architectures }}
     steps:
       - name: 分发前复核远端标签
@@ -507,41 +484,15 @@ jobs:
           persist-credentials: false
 
       - uses: actions/download-artifact@v4
-        if: inputs.publish_quicker || (inputs.upload_bitiful && inputs.mirror_host_dependencies)
         with:
           pattern: rust-windows-dependency-*
           path: .tmp/dependencies
-
-      - uses: actions/download-artifact@v4
-        if: inputs.upload_bitiful
-        with:
-          pattern: rust-windows-assets-*
-          path: .tmp/assets
-          merge-multiple: true
-
-      - uses: actions/download-artifact@v4
-        if: inputs.upload_bitiful
-        with:
-          pattern: rust-windows-installer-*
-          path: .tmp/assets
-          merge-multiple: true
 
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
 
-      - name: Verify the complete attachment set before mirroring
-        if: inputs.upload_bitiful
-        run: |
-          $architectures = @($env:RELEASE_ARCHITECTURES -split ' ')
-          python host/scripts/rust_release_assets.py local `
-            --version $env:RELEASE_VERSION --asset-directory .tmp/assets `
-            --architectures @architectures --require-installers --require-cli `
-            --output-directory .tmp/mirror-assets-local
-          if ($LASTEXITCODE -ne 0) { throw 'Release asset verification failed before mirroring.' }
-
       - name: Validate and relocate the frozen dependency receipt
-        if: inputs.publish_quicker || (inputs.upload_bitiful && inputs.mirror_host_dependencies)
         run: |
           New-Item -ItemType Directory -Force -Path .tmp/distribution-logs | Out-Null
           foreach ($arch in ($env:RELEASE_ARCHITECTURES -split ' ')) {
@@ -552,7 +503,6 @@ jobs:
           }
 
       - name: Install and sign in to the pinned Quicker release CLI
-        if: inputs.publish_quicker
         env:
           QUICKER_CLI_READ_TOKEN: ${{ secrets.QUICKER_CLI_READ_TOKEN }}
           QUICKER_USERNAME: ${{ secrets.QUICKER_USERNAME }}
@@ -563,36 +513,16 @@ jobs:
           [IO.Path]::GetDirectoryName([string]$cliInfo.executable) >> $env:GITHUB_PATH
           $cliInfo | ConvertTo-Json | Set-Content -LiteralPath .tmp/distribution-logs/quicker-cli.json -Encoding utf8NoBOM
 
-      - name: Mirror or reuse the selected portable packages and installers on Bitiful
-        if: inputs.upload_bitiful
-        env:
-          BITIFUL_ACCESS_KEY: ${{ secrets.BITIFUL_ACCESS_KEY }}
-          BITIFUL_SECRET_KEY: ${{ secrets.BITIFUL_SECRET_KEY }}
-          BITIFUL_BUCKET_NAME: ${{ secrets.BITIFUL_BUCKET_NAME }}
-        run: |
-          New-Item -ItemType Directory -Force -Path .tmp/distribution-logs | Out-Null
-          ./host/scripts/Publish-GitHubAssetsToBitiful.ps1 -AssetDirectory .tmp/assets `
-            -Version $env:RELEASE_VERSION -Architectures ($env:RELEASE_ARCHITECTURES -split ' ') `
-            -IncludeInstallers -IncludeCli -OutputDirectory .tmp/bitiful-assets 2>&1 |
-            Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE '.tmp/distribution-logs/bitiful-assets-upload.log')
-
       - name: Publish or reuse selected architecture-specific host dependencies
-        if: inputs.publish_quicker || (inputs.upload_bitiful && inputs.mirror_host_dependencies)
-        env:
-          BITIFUL_ACCESS_KEY: ${{ secrets.BITIFUL_ACCESS_KEY }}
-          BITIFUL_SECRET_KEY: ${{ secrets.BITIFUL_SECRET_KEY }}
-          BITIFUL_BUCKET_NAME: ${{ secrets.BITIFUL_BUCKET_NAME }}
         run: |
           foreach ($arch in ($env:RELEASE_ARCHITECTURES -split ' ')) {
-            $options = @{ UploadPrepared=$true; OutputDirectory=".tmp/dependencies/rust-windows-dependency-$arch" }
-            if ($env:PUBLISH_QUICKER -ne 'true') { $options.OssOnly = $true }
-            elseif ($env:UPLOAD_BITIFUL -ne 'true') { $options.QuickerOnly = $true }
-            ./host/scripts/Publish-Dependency.ps1 @options 2>&1 |
+            ./host/scripts/Publish-Dependency.ps1 -UploadPrepared -QuickerOnly `
+              -OutputDirectory ".tmp/dependencies/rust-windows-dependency-$arch" 2>&1 |
               Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE ".tmp/distribution-logs/dependency-upload-$arch.log")
           }
 
       - name: Clear the runner's Quicker login
-        if: always() && inputs.publish_quicker
+        if: always()
         run: |
           $cli = Join-Path $env:GITHUB_WORKSPACE '.tmp/quicker-cli/win-x64/quicker.exe'
           if (Test-Path -LiteralPath $cli -PathType Leaf) {
@@ -612,10 +542,7 @@ jobs:
           name: rust-windows-distribution-attempt-${{ github.run_attempt }}
           path: |
             .tmp/dependencies/*/publication.json
-            .tmp/dependencies/*/bitiful-upload.json
             .tmp/dependencies/*/quicker-upload.json
-            .tmp/bitiful-assets/bitiful-assets.json
-            .tmp/mirror-assets-local/*.json
             .tmp/distribution-logs/*.log
             .tmp/distribution-logs/quicker-cli.json
           include-hidden-files: true
@@ -782,66 +709,3 @@ jobs:
       release_tag: ${{ needs.publish.outputs.tag }}
     secrets:
       APP_UPDATES_DISPATCH_TOKEN: ${{ secrets.APP_UPDATES_DISPATCH_TOKEN }}
-
-  # Software-only x64: users can update from GitHub while the mirror catches up.
-  # Rerunning this job cannot trigger a build or a second GitHub Release.
-  mirror:
-    needs: [prepare, publish]
-    if: always() && !cancelled() && needs.publish.result == 'success' && needs.prepare.outputs.separate_mirror == 'true'
-    runs-on: windows-2022
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: rust-windows-assets-x64
-          path: .tmp/assets
-      - uses: actions/download-artifact@v4
-        with:
-          name: rust-windows-installer-x64
-          path: .tmp/assets
-      - name: Prepare short-lived mirror signatures
-        id: relay
-        if: env.HAS_RELAY == 'true'
-        continue-on-error: true
-        env:
-          HAS_RELAY: ${{ secrets.EACLIP_MIRROR_API != '' }}
-        shell: pwsh
-        run: python -m pip install --disable-pip-version-check "--only-binary=:all:" botocore==1.40.16
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 8.0.x
-      - name: Verify tag and frozen files against the public Release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.publish.outputs.tag }}
-        run: |
-          set -euo pipefail
-          target=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$RELEASE_TAG" --jq .sha)
-          [[ "$target" == "$GITHUB_SHA" ]] || { echo "::error::标签已变化，停止镜像"; exit 1; }
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" > .tmp/release.json
-          python host/scripts/verify_mirror_source.py .tmp/release.json .tmp/assets "$RELEASE_TAG"
-      - name: Mirror verified software packages on Bitiful
-        shell: pwsh
-        env:
-          EACLIP_MIRROR_API: ${{ steps.relay.outcome == 'success' && secrets.EACLIP_MIRROR_API || '' }}
-          BITIFUL_ACCESS_KEY: ${{ secrets.BITIFUL_ACCESS_KEY }}
-          BITIFUL_SECRET_KEY: ${{ secrets.BITIFUL_SECRET_KEY }}
-          BITIFUL_BUCKET_NAME: ${{ secrets.BITIFUL_BUCKET_NAME }}
-          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          ./host/scripts/Publish-GitHubAssetsToBitiful.ps1 -AssetDirectory .tmp/assets `
-            -Version $env:RELEASE_VERSION -Architectures x64 -IncludeInstallers -IncludeCli -UseRelay -OutputDirectory .tmp/bitiful-assets
-      - name: Upload mirror receipt
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: rust-windows-mirror-attempt-${{ github.run_attempt }}
-          path: .tmp/bitiful-assets/bitiful-assets.json
-          include-hidden-files: true
-          if-no-files-found: warn
-          retention-days: 14

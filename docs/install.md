@@ -66,12 +66,12 @@ GPUI 版本**不需要 WebView2**，也不需要 .NET 运行时。**不安装 Qu
 
 [查看最新正式版](https://github.com/ceastld/eaclip/releases/latest) · [GitHub 历史版本](https://github.com/ceastld/eaclip/releases) · [CNB 国内镜像](https://cnb.cool/alinko-downloads/eaclip/-/releases) · [线上更新清单](https://update.alinko.cc/eaclip/version.json)
 
-**检查版本**时只读取一份小清单。清单里的 `downloadUrl` 和 `sha256SumsUrl` 指向 GitHub，兼容已安装的旧客户端。
+**检查版本**时先读取 [EaClip 更新清单](https://update.alinko.cc/eaclip/version.json)，失败时再查询 GitHub 最新正式版。两个来源都不可用时，当前版本会提示检查失败，已安装的程序可以继续使用。
 
 **点击「更新并重启」后**，下载顺序取决于正在运行的版本。
 
-- 0.32.24 使用清单中的 GitHub 便携 ZIP，下载失败时仍会尝试原有的 Bitiful 备用地址。
-- 支持 CNB 的新版客户端优先下载 [CNB](https://cnb.cool/alinko-downloads/eaclip/-/releases) 上同标签、同文件名的便携 ZIP。镜像暂未同步、下载失败或校验不通过时，改从 GitHub 下载。两处都使用同一份 SHA-256 校验，校验失败的文件不会安装。
+- 0.32.24 及更早的版本仍可能请求旧的备用下载地址。如果自动升级失败，可以从上方的 GitHub 或 CNB 入口手动更新。
+- 从 0.32.25 起，客户端优先下载 [CNB](https://cnb.cool/alinko-downloads/eaclip/-/releases) 上同标签、同文件名的便携 ZIP。镜像暂未同步、下载失败或校验不通过时，改从 GitHub 下载。两处都使用同一份 SHA-256 校验，校验失败的文件不会安装。
 
 在 CNB 手动下载时，选择 `eaclip-<版本>-windows-x64.zip`。名称以 `ClipHostRust` 开头的是 Quicker 宿主依赖包。
 

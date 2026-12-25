@@ -26,12 +26,7 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'UploadPrepared')][switch]$UploadPrepared,
     [Parameter(ParameterSetName = 'Prepare')]
     [Parameter(ParameterSetName = 'PrepareLaunchers')]
-    [Parameter(ParameterSetName = 'UploadPrepared')][switch]$OssOnly,
-    [Parameter(ParameterSetName = 'Prepare')]
-    [Parameter(ParameterSetName = 'PrepareLaunchers')]
-    [Parameter(ParameterSetName = 'UploadPrepared')][switch]$QuickerOnly,
-    [Parameter(Mandatory, ParameterSetName = 'Credentials')][switch]$CheckUploadCredentials,
-    [string]$EnvFile
+    [Parameter(ParameterSetName = 'UploadPrepared')][switch]$QuickerOnly
 )
 
 # Prepare independent Rust dependencies; explicit uploads include the official library.
@@ -39,42 +34,16 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if (!$IsWindows) { throw 'Run with PowerShell 7 on Windows.' }
-# Load only this uploader's settings; do not evaluate dotenv syntax or import account logins.
-# Existing process settings take precedence, as with a preconfigured upload shell.
-if ($EnvFile) {
-    $uploadSettings = @('BITIFUL_ACCESS_KEY', 'BITIFUL_SECRET_KEY', 'BITIFUL_BUCKET_NAME',
-        'BITIFUL_ENDPOINT_URL', 'BITIFUL_REGION')
-    foreach ($line in [IO.File]::ReadLines([IO.Path]::GetFullPath($EnvFile))) {
-        if ($line -notmatch '^\s*(?:export\s+)?([A-Z_]+)\s*=\s*(.*?)\s*$') { continue }
-        $name = $Matches[1]
-        if ($uploadSettings -cnotcontains $name -or
-            ![string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) { continue }
-        $value = $Matches[2]
-        if ($value.Length -ge 2 -and
-            (($value[0] -eq '"' -and $value[-1] -eq '"') -or
-             ($value[0] -eq "'" -and $value[-1] -eq "'"))) {
-            $value = $value.Substring(1, $value.Length - 2)
-        }
-        [Environment]::SetEnvironmentVariable($name, $value)
-    }
-}
-if ($CheckUploadCredentials) {
-    [ordered]@{
-        accessKeyPresent = ![string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable('BITIFUL_ACCESS_KEY'))
-        secretKeyPresent = ![string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable('BITIFUL_SECRET_KEY'))
-    } | ConvertTo-Json
-    return
-}
 $rustRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $clipRoot = [IO.Path]::GetFullPath((Join-Path $rustRoot '..'))
 $ClipRepoRoot = $clipRoot
 if (!$OutputDirectory) {
     $OutputDirectory = Join-Path $ClipRepoRoot ('.tmp/cliphost-rust-dependencies-' + [guid]::NewGuid().ToString('N'))
 }
-if (($OssOnly -or $QuickerOnly) -and !$Upload -and !$UploadPrepared) {
-    throw '-OssOnly and -QuickerOnly require -Upload or -UploadPrepared.'
+# Retain -QuickerOnly for existing callers. It is now the only upload mode.
+if ($QuickerOnly -and !$Upload -and !$UploadPrepared) {
+    throw '-QuickerOnly requires -Upload or -UploadPrepared.'
 }
-if ($OssOnly -and $QuickerOnly) { throw '-OssOnly and -QuickerOnly cannot be combined.' }
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
 $receiptPath = Join-Path $OutputDirectory 'publication.json'
 
@@ -259,132 +228,8 @@ if (!$UploadPrepared) {
 }
 
 if ($Upload -or $UploadPrepared) {
-    if ($QuickerOnly) {
-        # The first DLL is acquired by Quicker's built-in dependency download.
-        # Official-only publication must not inspect or require Bitiful secrets.
-        . (Join-Path $PSScriptRoot 'Publish-QuickerDependency.ps1')
-        Publish-ClipHostQuickerDependency -PublicationDirectory $OutputDirectory
-        Write-Output $receiptPath
-        return
-    }
-    foreach ($credential in @('BITIFUL_ACCESS_KEY', 'BITIFUL_SECRET_KEY')) {
-        if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($credential))) {
-            throw "$credential is not configured; use -CheckUploadCredentials for a value-free check."
-        }
-    }
-    # Only non-secret defaults are reused. Credentials remain in the process environment.
-    $defaults = Get-Content -LiteralPath (Join-Path $clipRoot 'scripts/bitiful-cliphost.defaults.json') -Raw | ConvertFrom-Json
-    foreach ($setting in @(@('BITIFUL_BUCKET_NAME', 'bucketName'), @('BITIFUL_ENDPOINT_URL', 'endpointUrl'), @('BITIFUL_REGION', 'region'))) {
-        if (![Environment]::GetEnvironmentVariable($setting[0])) {
-            [Environment]::SetEnvironmentVariable($setting[0], [string]$defaults.($setting[1]))
-        }
-    }
-    if ([Environment]::GetEnvironmentVariable('BITIFUL_BUCKET_NAME').Trim() -cne $defaults.bucketName -or
-        [Environment]::GetEnvironmentVariable('BITIFUL_ENDPOINT_URL').Trim().TrimEnd('/') -cne $defaults.endpointUrl.TrimEnd('/')) {
-        throw 'This dependency publisher requires the configured quicker-pkgs Bitiful destination.'
-    }
-    $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
-    $requiredLauncher = if ($receipt.PSObject.Properties.Name -ccontains 'requiredLauncherVersion') {
-        [string]$receipt.requiredLauncherVersion
-    } else { [string]$receipt.launcherVersion }
-    if ([string]$receipt.launcherVersion -notmatch '^\d+\.\d+\.\d+\.\d+$' -or
-        $requiredLauncher -notmatch '^\d+\.\d+\.\d+\.\d+$' -or
-        [version]$requiredLauncher -gt [version]$receipt.launcherVersion) {
-        throw 'Invalid prepared launcher compatibility version.'
-    }
-    . (Join-Path $PSScriptRoot 'BitifulPublication.ps1')
-    # Inspect every frozen object and remote version before the first mutation.
-    # Hold local files open against writes until all upload stages finish.
-    $plan = [Collections.Generic.List[object]]::new()
-    $lockedFiles = [Collections.Generic.List[IO.FileStream]]::new()
-    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    $allowed = @('cea.cliphost.rust', 'cea.cliphost.rust.arm64', 'cea.clip.quicker.rust', 'cea.clip.quicker.rust.net10')
-    $remoteClient = [Net.Http.HttpClient]::new()
-    try {
-        # Entry DLLs are acquired from Quicker's official dependency library.
-        # A host mirror must not require another copy of those DLLs on Bitiful.
-        # The official publisher below verifies the compatible launcher pair.
-        foreach ($package in ($receipt.packages | Sort-Object {
-            switch ($_.packageName) {
-                'cea.clip.quicker.rust' { 0 }
-                'cea.clip.quicker.rust.net10' { 1 }
-                default { 2 }
-            }
-        })) {
-            if ($allowed -cnotcontains $package.packageName -or !$seen.Add($package.packageName) -or
-                $package.version -cne $receipt.version) { throw 'Unexpected, duplicate, or mismatched upload package.' }
-            $files = @{}
-            foreach ($file in $package.uploads) {
-                $path = [IO.Path]::GetFullPath($file.localPath)
-                if (!$path.StartsWith($OutputDirectory.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar,
-                        [StringComparison]::OrdinalIgnoreCase) -or
-                    $file.remoteKey -cne ($package.packageName + '/' + [IO.Path]::GetFileName($path))) {
-                    throw 'Prepared publication paths or checksums changed; upload cancelled.'
-                }
-                $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-                $lockedFiles.Add($stream)
-                if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant() -cne $file.sha256) {
-                    throw 'Prepared publication paths or checksums changed; upload cancelled.'
-                }
-                $isManifest = [IO.Path]::GetFileName($path) -ceq 'version.json'
-                if (!$isManifest) {
-                    $baseName = if ($package.packageName -in @('cea.cliphost.rust', 'cea.cliphost.rust.arm64')) { 'ClipHostRust' } else { 'IntelliTools' }
-                    if ([IO.Path]::GetFileName($path) -cne "$baseName.$($receipt.version).zip") {
-                        throw 'Unexpected versioned archive; upload cancelled.'
-                    }
-                }
-                $kind = if ($isManifest) { 'manifest' } else { 'archive' }
-                if ($files.ContainsKey($kind)) { throw 'Expected one archive and one version.json per dependency.' }
-                $state = Get-ClipHostBitifulObjectState -Client $remoteClient -RemoteKey $file.remoteKey `
-                    -LocalPath $path -ExpectedHash $file.sha256 -VersionManifest:$isManifest
-                if ($isManifest -and $state.version -cne $receipt.version) {
-                    throw 'Prepared version.json does not match the publication version.'
-                }
-                $files[$kind] = $state
-            }
-            if ($files.Count -ne 2) { throw 'Expected one archive and one version.json per dependency.' }
-            $plan.Add($files)
-        }
-        $launcherOnlyReceipt = $receipt.PSObject.Properties.Name -ccontains 'publicationKind' -and $receipt.publicationKind -ceq 'launchers'
-        if ($launcherOnlyReceipt) {
-            if ($seen.Count -ne 2 -or !$seen.Contains('cea.clip.quicker.rust') -or !$seen.Contains('cea.clip.quicker.rust.net10')) {
-                throw 'A launcher-only publication must include exactly both launcher packages.'
-            }
-        } elseif (!$seen.Contains('cea.cliphost.rust') -and !$seen.Contains('cea.cliphost.rust.arm64')) {
-            throw 'Prepared publication must include the Rust host.'
-        }
-        $uploader = Join-Path $clipRoot 'tools/BitifulUpload/BitifulUpload.csproj'
-        $verified = [Collections.Generic.List[object]]::new()
-        foreach ($packagePlan in $plan) {
-            # Never advance a pointer until its ZIP was uploaded and downloaded successfully.
-            # Each invocation contains one object: a failure cannot publish the next object.
-            foreach ($kind in @('archive', 'manifest')) {
-                $file = $packagePlan[$kind]
-                if ($file.status -ceq 'same') {
-                    Write-Host "Already present with identical checksum: $($file.remoteKey)"
-                } else {
-                    & dotnet run --project $uploader -c Release --artifacts-path (Join-Path $OutputDirectory 'uploader-build') -- upload `
-                        --file "$($file.localPath):$($file.remoteKey)"
-                    if ($LASTEXITCODE -ne 0) { throw "Dependency upload failed: $LASTEXITCODE. Check remote state before retrying." }
-                    Assert-ClipHostBitifulObjectHash -Client $remoteClient -RemoteKey $file.remoteKey `
-                        -LocalPath $file.localPath -ExpectedHash $file.sha256
-                }
-                $verified.Add([ordered]@{ remoteKey=$file.remoteKey; sha256=$file.sha256
-                    sizeBytes=$file.sizeBytes; status=$(if ($file.status -ceq 'same') { 'already-present' } else { 'uploaded' }) })
-                Write-PackageJson ([ordered]@{ version=$receipt.version; files=@($verified.ToArray()) }) `
-                    (Join-Path $OutputDirectory 'bitiful-upload.json')
-            }
-        }
-    } finally {
-        $remoteClient.Dispose()
-        foreach ($stream in $lockedFiles) { $stream.Dispose() }
-    }
-    if (!$OssOnly) {
-        . (Join-Path $PSScriptRoot 'Publish-QuickerDependency.ps1')
-        Publish-ClipHostQuickerDependency -PublicationDirectory $OutputDirectory
-    } else {
-        Write-Host 'Bitiful backup source verified. Official dependency and launcher availability were not checked (-OssOnly).'
-    }
+    . (Join-Path $PSScriptRoot 'Publish-QuickerDependency.ps1')
+    Publish-ClipHostQuickerDependency -PublicationDirectory $OutputDirectory
 }
 
 Write-Output $receiptPath
