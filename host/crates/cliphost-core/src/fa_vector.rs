@@ -1,15 +1,31 @@
 //! Font Awesome 5 vectors aligned with C# `FontAwesome5IconPathProvider`.
 //! Unknown specs 404 like C# `HandleFaVector`.
 
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use serde_json::{json, Value};
 
+#[cfg(test)]
 #[path = "fa_vector_data.rs"]
 mod fa_vector_data;
 
-use fa_vector_data::{FaEntry, ICONS};
+#[derive(serde::Deserialize)]
+struct FaEntry {
+    icon: String,
+    style: String,
+    path: String,
+    width: i32,
+    height: i32,
+}
+
+struct Block {
+    last: &'static str,
+    data: &'static [u8],
+    len: usize,
+    entries: OnceLock<Vec<FaEntry>>,
+}
+
+include!(concat!(env!("OUT_DIR"), "/icon_blocks.rs"));
 
 const DEFAULT_FILL: &str = "#A0A0A0";
 
@@ -32,7 +48,10 @@ pub fn parse_spec(raw: &str) -> Option<(String, String)> {
     if text.is_empty() {
         return None;
     }
-    if text.get(..3).is_some_and(|prefix| prefix.eq_ignore_ascii_case("fa:")) {
+    if text
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("fa:"))
+    {
         text = text[3..].trim();
     }
     if text.is_empty() {
@@ -56,15 +75,14 @@ pub fn parse_spec(raw: &str) -> Option<(String, String)> {
 }
 
 fn lookup_entry(icon: &str) -> Option<&'static FaEntry> {
-    static MAP: OnceLock<HashMap<String, &'static FaEntry>> = OnceLock::new();
-    MAP.get_or_init(|| {
-        ICONS
-            .iter()
-            .map(|entry| (entry.icon.to_ascii_lowercase(), entry))
-            .collect()
-    })
-    .get(&icon.to_ascii_lowercase())
-    .copied()
+    let key = icon.to_ascii_lowercase();
+    let block = BLOCKS.get(BLOCKS.partition_point(|b| b.last < key.as_str()))?;
+    let entries = block.entries.get_or_init(|| {
+        let bytes = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(block.data, block.len)
+            .expect("embedded icon block");
+        serde_json::from_slice(&bytes).expect("embedded icon entries")
+    });
+    entries.iter().find(|e| e.icon.eq_ignore_ascii_case(icon))
 }
 
 pub fn try_get_vector(spec: &str) -> Option<Value> {
@@ -81,12 +99,30 @@ pub fn try_get_vector(spec: &str) -> Option<Value> {
 }
 
 pub fn catalog_len() -> usize {
-    ICONS.len()
+    ICON_COUNT
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compressed_catalog_matches_every_original_entry() {
+        assert_eq!(catalog_len(), fa_vector_data::ICONS.len());
+        let packed: usize = BLOCKS.iter().map(|b| b.data.len()).sum();
+        let paths: usize = fa_vector_data::ICONS.iter().map(|e| e.path.len()).sum();
+        assert!(packed < paths / 2, "{packed} bytes for {paths} path bytes");
+        for expected in fa_vector_data::ICONS {
+            let actual = lookup_entry(&expected.icon.to_ascii_uppercase()).unwrap();
+            assert_eq!(actual.icon, expected.icon);
+            assert_eq!(actual.style, expected.style);
+            assert_eq!(actual.path, expected.path);
+            assert_eq!(
+                (actual.width, actual.height),
+                (expected.width, expected.height)
+            );
+        }
+    }
 
     #[test]
     fn missing_spec_is_none() {

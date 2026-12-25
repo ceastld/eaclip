@@ -1100,6 +1100,7 @@ dependencies = [
  "fancy-regex",
  "getrandom 0.2.17",
  "image",
+ "miniz_oxide 0.9.1",
  "omnitrigger-browser",
  "open",
  "parking_lot",

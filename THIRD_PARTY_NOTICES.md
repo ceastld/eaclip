@@ -1,4 +1,10 @@
-# 更新组件许可
+# 第三方组件许可
+
+## 图标压缩
+
+[miniz_oxide](https://github.com/Frommi/miniz_oxide) 0.9.1 用于构建时压缩图标目录和运行时按需解压。上游以 MIT、Zlib 或 Apache-2.0 许可提供，本项目选用 [Zlib 许可](https://github.com/Frommi/miniz_oxide/blob/4e582392df3a739d2b0dfd2c537dc33e8942be38/miniz_oxide/LICENSE-ZLIB.md)，未修改其源码。
+
+## 更新组件
 
 [alinko-updater](https://github.com/ceastld/alinko-updater) 用于更新清单、下载校验和可回滚安装。
 
