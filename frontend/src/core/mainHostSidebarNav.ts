@@ -1,4 +1,3 @@
-import { CLOUD_SYNC_UI_VISIBLE } from "./cloudSyncFeature";
 import { MOBILE_SYNC_UI_VISIBLE } from "./mobileSyncFeature";
 import {
   buildMainHostSettingsConfigRoute,
@@ -7,15 +6,13 @@ import {
   MAIN_HOST_HOME_ROUTE,
   MAIN_HOST_LAN_ROUTE,
   MAIN_HOST_MENU_CONFIG_IDS,
-  MAIN_HOST_SETTINGS_ROUTE,
-  MAIN_HOST_SYNC_ROUTE
+  MAIN_HOST_SETTINGS_ROUTE
 } from "./mainHostTitleBar";
 import type { FaIconGlyph } from "../ui/clipListItemFaIcons";
 import { faLightComment, faLightPaste } from "../ui/clipListItemFaIcons";
 import {
   faLightBolt,
   faLightClipboard,
-  faLightCloud,
   faLightHdd,
   faLightHome,
   faLightListOl,
@@ -76,16 +73,6 @@ export function buildMainHostSidebarNav(availableConfigIds: ReadonlySet<string>)
       to: buildMainHostSettingsConfigRoute(menuEntryIds[0] ?? "menu_global"),
       icon: faLightListOl,
       matchPaths: menuEntryIds.map((id) => buildMainHostSettingsConfigRoute(id))
-    });
-  }
-
-  if (CLOUD_SYNC_UI_VISIBLE) {
-    items.push({
-      id: "sync",
-      label: "云同步",
-      to: MAIN_HOST_SYNC_ROUTE,
-      end: true,
-      icon: faLightCloud
     });
   }
 

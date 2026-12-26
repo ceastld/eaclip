@@ -6,5 +6,3 @@ export const CLIPBOARD_QQ_GROUP_NUMBER = "824753837";
  * 将完整 URL 粘贴到下方常量（勿用 tencent://，WebView 内由 ClipHost 通过 shell 打开）。
  */
 export const CLIPBOARD_QQ_GROUP_JOIN_URL = "https://qm.qq.com/q/krMDRGFtLO";
-
-export const CLIPBOARD_QQ_GROUP_JOIN_LABEL = "点击加入 QQ 群";

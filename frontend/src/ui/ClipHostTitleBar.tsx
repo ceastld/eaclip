@@ -13,10 +13,9 @@ import {
 } from "../core/clipHostEnvironment";
 import { postPanelHostCommand } from "../core/panelHostChrome";
 import {
-  isPanelHostSubChromeRoute,
+  isPanelHostSettingsRoute,
   isPanelHostTitleBarRoute,
   buildPanelHostRoute,
-  PANEL_CLOUD_SYNC_ROUTE,
   PANEL_SETTINGS_ROUTE
 } from "../core/panelHostTitleBar";
 import {
@@ -53,7 +52,7 @@ import {
 import { executeClipHostVerb } from "../core/clipHostVerbClient";
 import { requestMainHostOpenRoute } from "../core/mainHostChrome";
 import { useDevPreviewSimulatedWindowDrag } from "./DevPreviewSimulatedWindow";
-import { ClipListItemFaIcon, faLightCloud, faLightListOl } from "./clipListItemFaIcons";
+import { ClipListItemFaIcon, faLightListOl } from "./clipListItemFaIcons";
 
 function TitleBarIcon({ icon }: { icon: string }): JSX.Element {
   switch (icon) {
@@ -116,8 +115,6 @@ function TitleBarIcon({ icon }: { icon: string }): JSX.Element {
           />
         </svg>
       );
-    case "cloud-sync":
-      return <ClipListItemFaIcon glyph={faLightCloud} size={14} className="clip-host-titlebar-fa" />;
     case "super-menu":
       return <ClipListItemFaIcon glyph={faLightListOl} size={14} className="clip-host-titlebar-fa" />;
     case "settings":
@@ -164,7 +161,7 @@ export function ClipHostTitleBar(): JSX.Element | null {
   const pathname = location.pathname || "/";
   const panelHostSearch = location.search || "";
   const panelHostChrome = isPanelHostTitleBarRoute(pathname);
-  const panelSubChromeView = isPanelHostSubChromeRoute(pathname);
+  const panelSubChromeView = isPanelHostSettingsRoute(pathname);
   const appHostChrome = isAppHostTitleBarRoute(pathname) && !panelHostChrome;
   const mainHostChrome = isMainHostTitleBarRoute(pathname);
   const [chromeSpec, setChromeSpec] = useState<ClipHostTitleBarChromeSpec>(() => {
@@ -288,10 +285,6 @@ export function ClipHostTitleBar(): JSX.Element | null {
 
   const onRightButtonClick = useCallback(
     (btn: ClipHostTitleBarButtonSpec) => {
-      if (btn.id === "cloud-sync") {
-        navigate(buildPanelHostRoute(PANEL_CLOUD_SYNC_ROUTE, panelHostSearch));
-        return;
-      }
       const checked = resolveToggleChecked(btn.id, btn, hostState);
       switch (btn.id) {
         case "back":

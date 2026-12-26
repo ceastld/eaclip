@@ -115,7 +115,7 @@ export function isDevApiPortOverrideActive(): boolean {
   return readDevApiPortOverride() !== null;
 }
 
-/** Matches ClipHostBridgePorts.DefaultRpcPortOffset in IntelliTools.ClipHost. */
+/** 与 cliphost-core 的 paths::DEFAULT_RPC_PORT_OFFSET 保持一致。 */
 export const CLIPHOST_RPC_PORT_OFFSET = 1;
 
 /** Default when no query param / session / Vite env override (matches ClipHostLocalApi.DefaultPort). */

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "ClipHost Tauri desktop host (coexists with C# IntelliTools.ClipHost)"
+description = "EaClip Tauri fallback desktop host"
 
 [features]
 # Standalone cargo builds can open the bundled SPA without a running Vite server.

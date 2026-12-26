@@ -41,10 +41,6 @@ export type ClipHostWindowStateDetail = {
   /** true = clipboard monitor paused (title-bar pause toggle checked). */
   isMonitorPaused?: boolean;
   frontendLoadHint?: string | null;
-  quickerRpcStatusText?: string;
-  verbRpcStatusText?: string;
-  quickerRpcConnected?: boolean;
-  verbRpcClientConnected?: boolean;
   verbRpcListenerReady?: boolean;
   closeBehavior?: string;
   showTrayIcon?: boolean;

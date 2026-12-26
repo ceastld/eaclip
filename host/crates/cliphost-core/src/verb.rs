@@ -174,7 +174,6 @@ pub enum HostVerb {
         slot: Option<String>,
         all: bool,
         force: bool,
-        slot_refs: Vec<String>,
     },
     Collect {
         kind: String,
@@ -408,20 +407,8 @@ fn parse_sync(args: &[String]) -> HostVerb {
     let action = args.get(1).cloned().unwrap_or_else(|| "check".into());
     let all = args.iter().any(|a| a.eq_ignore_ascii_case("--all"));
     let force = args.iter().any(|a| a.eq_ignore_ascii_case("--force"));
-    let slot_refs: Vec<String> = args
-        .iter()
-        .skip(2)
-        .filter(|a| !a.eq_ignore_ascii_case("--force") && !a.eq_ignore_ascii_case("--all") && !a.starts_with('-'))
-        .cloned()
-        .collect();
-    let slot = slot_refs.first().cloned();
-    HostVerb::Sync {
-        action,
-        slot,
-        all,
-        force,
-        slot_refs,
-    }
+    let slot = args.iter().skip(2).find(|arg| !arg.starts_with('-')).cloned();
+    HostVerb::Sync { action, slot, all, force }
 }
 
 fn parse_collect(args: &[String]) -> Result<HostVerb, String> {
@@ -775,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_parses_all_force_and_orphan_refs() {
+    fn legacy_sync_preserves_the_first_slot_and_flags() {
         assert_eq!(
             parse_line("sync pull --all --force").unwrap(),
             HostVerb::Sync {
@@ -783,7 +770,6 @@ mod tests {
                 slot: None,
                 all: true,
                 force: true,
-                slot_refs: vec![],
             }
         );
         assert_eq!(
@@ -793,7 +779,6 @@ mod tests {
                 slot: Some("cea.favor.a".into()),
                 all: false,
                 force: false,
-                slot_refs: vec!["cea.favor.a".into(), "cea.favor.b".into()],
             }
         );
     }

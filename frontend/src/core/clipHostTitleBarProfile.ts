@@ -1,6 +1,5 @@
 import {
   DEFAULT_PANEL_TITLEBAR_RIGHT,
-  isPanelHostCloudSyncRoute,
   isPanelHostSettingsRoute,
   isPanelHostTitleBarRoute,
   PANEL_TITLEBAR_RIGHT_ON_SETTINGS
@@ -36,15 +35,6 @@ export function resolveClipHostTitleBarProfile(pathname: string): ClipHostTitleB
   if (isPanelHostSettingsRoute(pathname)) {
     return {
       title: "面板设置",
-      canGoBack: true,
-      showNav: false,
-      rightButtons: PANEL_TITLEBAR_RIGHT_ON_SETTINGS
-    };
-  }
-
-  if (isPanelHostCloudSyncRoute(pathname)) {
-    return {
-      title: "云同步",
       canGoBack: true,
       showNav: false,
       rightButtons: PANEL_TITLEBAR_RIGHT_ON_SETTINGS

@@ -24,15 +24,6 @@ export interface ClipAppInfoDto {
     isDebugConfiguration?: boolean;
     runtime?: string | null;
   };
-  quicker: {
-    connected: boolean;
-    pipe?: string;
-    protocolVersion?: number;
-    quickerVersion?: string | null;
-    pluginVersion?: string | null;
-    hint?: string;
-    error?: string;
-  };
 }
 
 /** Matches ClipHost <c>GET /api/health/latest-log</c>. */
@@ -580,114 +571,6 @@ export interface FavorListResponse {
 export interface FavorTreeResponse {
   rootItems: string[];
   items: Record<string, FavorItemDto>;
-}
-
-export interface FavorCloudSyncStatusDto {
-  slotId: string;
-  status: number | string;
-  localRev: number;
-  cloudRev: number;
-  localCount: number;
-  cloudCount: number;
-  cloudUpdatedAtUtc?: string | null;
-  message: string;
-}
-
-export interface FavorCloudSyncStatusResponse {
-  rpcConnected: boolean;
-  hint?: string;
-  error?: string;
-  status?: FavorCloudSyncStatusDto;
-  cloudSyncHostEnabled?: boolean;
-  cloudSyncDisabledReason?: string;
-  autoSyncEnabled?: boolean;
-  lastAutoSyncUtc?: string | null;
-  /** Tauri coexistence transport; never implies Quicker RPC. */
-  backend?: string;
-}
-
-export interface FavorCloudSyncResultResponse {
-  slotId: string;
-  success: boolean;
-  message: string;
-  changeReport?: CloudSyncSessionReportDto | null;
-}
-
-export interface CloudSyncChangeEntryDto {
-  kind: string;
-  slotId: string;
-  favorId: string;
-  label: string;
-}
-
-export interface CloudSyncSessionReportDto {
-  pulledDeletions: CloudSyncChangeEntryDto[];
-  pulledItems: CloudSyncChangeEntryDto[];
-  pushedDeletions: CloudSyncChangeEntryDto[];
-  pushedItems: CloudSyncChangeEntryDto[];
-  summary: string;
-  hasChanges?: boolean;
-}
-
-export interface FavorCloudCleanupResultResponse {
-  slotId: string;
-  success: boolean;
-  legacyPurged: boolean;
-  deletionsPushed: number;
-  orphansRemoved: number;
-  orphansRemoveFailed: number;
-  liveRefreshed: number;
-  localMetaPurged: number;
-  message: string;
-}
-
-export interface FavorCloudPurgeResultResponse {
-  slotId: string;
-  success: boolean;
-  manifestSlotsRemoved: number;
-  dataKeysDeleted: number;
-  dataKeysDeleteFailed: number;
-  localMetaSlotsRemoved: number;
-  message: string;
-}
-
-export interface FavorCloudSyncProgressResponse {
-  active: boolean;
-  operation: string;
-  phase: string;
-  message: string;
-  current: number;
-  total: number;
-  elapsedMs: number;
-}
-
-export interface CloudSyncLogEntryDto {
-  utc: string;
-  level: string;
-  phase: string;
-  message: string;
-  slotId: string;
-}
-
-export interface FavorCloudSyncLogsResponse {
-  logFilePath: string;
-  entries: CloudSyncLogEntryDto[];
-}
-
-export interface HealthCloudSyncProbeResponse {
-  ok?: boolean;
-  rpcConnected?: boolean;
-  protocolVersion?: number;
-  cloudSyncSupported?: boolean;
-  manifestKey?: string;
-  manifestFound?: boolean;
-  manifestLength?: number;
-  cloudError?: string | null;
-  hint?: string | null;
-  error?: string | null;
-  backend?: string;
-  folderReady?: boolean;
-  registeredSlots?: string[];
 }
 
 export interface FavorEditRequest {
@@ -1379,29 +1262,6 @@ export const clipApi = {
   },
   addFavoriteFromClipboard(payload?: FavorAddFromClipboardRequest | null): Promise<CountResultResponse> {
     return callHost<CountResultResponse>(HostBridgeMethods.FavorFromClipboardAdd, payload ?? {});
-  },
-  getFavorCloudSyncStatus(): Promise<FavorCloudSyncStatusResponse> {
-    return callHost<FavorCloudSyncStatusResponse>(HostBridgeMethods.FavorCloudSyncStatusGet);
-  },
-  getFavorCloudSyncProgress(): Promise<FavorCloudSyncProgressResponse> {
-    return callHost<FavorCloudSyncProgressResponse>(HostBridgeMethods.FavorCloudSyncProgressGet);
-  },
-  getFavorCloudSyncLogs(limit = 200): Promise<FavorCloudSyncLogsResponse> {
-    return callHost<FavorCloudSyncLogsResponse>(HostBridgeMethods.FavorCloudSyncLogsGet, { limit });
-  },
-  syncFavorCloud(): Promise<FavorCloudSyncResultResponse> {
-    return callHost<FavorCloudSyncResultResponse>(HostBridgeMethods.FavorCloudSyncRun);
-  },
-  cleanupFavorCloud(): Promise<FavorCloudCleanupResultResponse> {
-    return callHost<FavorCloudCleanupResultResponse>(HostBridgeMethods.FavorCloudSyncCleanup);
-  },
-  purgeFavorCloud(): Promise<FavorCloudPurgeResultResponse> {
-    return callHost<FavorCloudPurgeResultResponse>(HostBridgeMethods.FavorCloudSyncPurge, {
-      confirmed: true
-    });
-  },
-  getCloudSyncProbe(): Promise<HealthCloudSyncProbeResponse> {
-    return request<HealthCloudSyncProbeResponse>("/health/cloud-sync");
   },
   getCollectDraft(draftId: string): Promise<CollectDraftDetailResponse> {
     return tryBridgeOrHttp(

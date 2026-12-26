@@ -36,8 +36,6 @@ pub mod device_sync;
 mod clipboard_payload;
 mod clipboard_text;
 mod quicker_wire;
-pub mod cloud_sync;
-mod cloud_rpc;
 pub mod dto;
 pub mod elevation;
 pub mod extra_settings;

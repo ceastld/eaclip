@@ -1,5 +1,4 @@
-//! Generated from C# `PinyinConverter`. Do not edit by hand;
-//! run `uv run host/scripts/gen_pinyin_data.py`.
+//! 从旧版 C# `PinyinConverter` 导出的拼音表，勿手动修改数据。
 
 pub(crate) static GLOBAL: &[&str] = &[
     "yi",

@@ -1,4 +1,5 @@
-//! Opt-in cross-language test. Run scripts/Test-LanInterop.ps1 to build the C# peer.
+//! 跨语言互操作测试。将 CLIPHOST_LAN_INTEROP_PEER 设为 C# 测试程序路径，
+//! CLIPHOST_LAN_INTEROP_ROOT 设为新建的空目录，两者均须位于仓库 .tmp 下。
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -119,7 +120,7 @@ fn rust_receipt(host: &HostState, id: &Value) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires compiled C# peer; run scripts/Test-LanInterop.ps1"]
+#[ignore = "requires CLIPHOST_LAN_INTEROP_PEER and CLIPHOST_LAN_INTEROP_ROOT"]
 async fn csharp_rust_lan_interop() {
     cliphost_core::force_headless(true);
     std::env::set_var("CLIPHOST_TAURI_HEADLESS", "1");

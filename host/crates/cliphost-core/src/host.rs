@@ -341,8 +341,6 @@ struct HostInner {
     fifo_generation: u64,
     window_visible: bool,
     text_actions: Vec<Value>,
-    cloud_logs: Vec<Value>,
-    cloud_op: CloudOpProgress,
     panel_layout: Value,
     #[allow(dead_code)]
     monitor: Option<ClipboardMonitor>,
@@ -461,17 +459,6 @@ struct HostInner {
 struct CollectDraftEntry {
     item: FavorRecord,
     expires: Instant,
-}
-
-#[derive(Default)]
-struct CloudOpProgress {
-    active: bool,
-    operation: String,
-    phase: String,
-    message: String,
-    current: i32,
-    total: i32,
-    started: Option<Instant>,
 }
 
 const COLLECT_DRAFT_TTL: Duration = Duration::from_secs(30 * 60);
@@ -1544,8 +1531,6 @@ impl HostState {
                 fifo_generation: 0,
                 window_visible: !background,
                 text_actions,
-                cloud_logs: Vec::new(),
-                cloud_op: CloudOpProgress::default(),
                 panel_layout: json!({ "pages": [] }),
                 monitor,
                 explorer_monitor,
@@ -2726,26 +2711,13 @@ impl HostState {
                 "runtime": if std::env::var("CLIPHOST_UI_RENDERER").as_deref() == Ok("gpui") { "gpui+rust" } else { "tauri+rust" },
                 "backend": "tauri",
             },
-            "quicker": self.quicker_payload(
-                "Start IntelliTools in Quicker and wait for the verb-pipe connection.",
-            ),
+            "quicker": self.quicker_status(),
         })
     }
 
+    // 旧客户端读取的兼容字段。桌面命令管道只接收入站命令。
     pub fn quicker_status(&self) -> Value {
-        self.quicker_payload(
-            "Start IntelliTools in Quicker so the Quicker-side pipe RPC session can connect.",
-        )
-    }
-
-    fn quicker_payload(&self, hint: &str) -> Value {
-        let pipe = self.quicker_rpc.connected_pipe();
-        json!({
-            "connected": pipe.is_some(),
-            "pipes": VERB_RPC_PIPES,
-            "pipe": pipe.as_deref().unwrap_or(VERB_RPC_PIPE_V1),
-            "hint": if pipe.is_some() { "" } else { hint },
-        })
+        json!({ "connected": false, "pipes": VERB_RPC_PIPES, "pipe": VERB_RPC_PIPE_V1, "hint": "" })
     }
 
     pub(crate) fn quicker_rpc(&self) -> Arc<crate::quicker_rpc::Registry> {
@@ -2775,10 +2747,6 @@ impl HostState {
         self.push_event("hostShutdown", json!({ "source": "verb-rpc" }));
         // Let the native runtime revoke OLE targets before COM/DLL teardown.
         self.enqueue_chrome(ChromeCommand::Exit);
-    }
-
-    pub fn health_cloud_sync_probe(&self, include_manifest: bool) -> Value {
-        crate::cloud_rpc::probe(&self.quicker_rpc, include_manifest)
     }
 
     pub fn fa_vector(&self, spec: &str) -> Option<Value> {
@@ -5871,243 +5839,11 @@ impl HostState {
         Ok(json!({ "ok": true }))
     }
 
-    pub fn cloud_status(&self) -> Value {
-        crate::cloud_rpc::status(&self.quicker_rpc)
-    }
+    pub const LEGACY_SYNC_DISABLED: &'static str = "旧版收藏云同步已停用。";
 
-    pub fn cloud_progress(&self) -> Value {
-        let inner = self.inner.lock();
-        let elapsed_ms = inner
-            .cloud_op
-            .started
-            .map(|started| started.elapsed().as_millis() as i64)
-            .unwrap_or(0);
-        json!({
-            "active": inner.cloud_op.active,
-            "operation": inner.cloud_op.operation,
-            "phase": inner.cloud_op.phase,
-            "message": inner.cloud_op.message,
-            "current": inner.cloud_op.current,
-            "total": inner.cloud_op.total,
-            "elapsedMs": elapsed_ms,
-        })
-    }
-
-    pub fn cloud_logs(&self, params: &Value) -> Value {
-        let limit = params
-            .get("limit")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(200)
-            .clamp(1, 500) as usize;
-        let (path, entries) = {
-            let inner = self.inner.lock();
-            let path = inner.paths.logs.join("cloud-sync.jsonl");
-            let entries: Vec<Value> = inner.cloud_logs.iter().rev().take(limit).rev().cloned().collect();
-            (path, entries)
-        };
-        json!({ "logFilePath": path, "entries": entries })
-    }
-
-    pub fn cloud_run(&self) -> Result<Value, String> {
-        Err(crate::cloud_rpc::DISABLED_REASON.into())
-    }
-
-    pub fn cloud_execute(
-        &self, _action: &str, slot: Option<&str>, _all: bool, _force: bool, _slot_refs: &[String],
-    ) -> Value {
-        self.popup_warning(crate::cloud_rpc::DISABLED_REASON);
-        crate::cloud_rpc::disabled_result(slot)
-    }
-
-    // Keep the earlier folder engine as a test fixture, never a product cloud backend.
-    #[cfg(test)]
-    fn cloud_execute_folder_fixture(
-        &self,
-        action: &str,
-        slot: Option<&str>,
-        all: bool,
-        force: bool,
-        slot_refs: &[String],
-    ) -> Value {
-        let device = self.lan.lock().identity.device_id.clone();
-        let (root, store) = {
-            let inner = self.inner.lock();
-            (inner.paths.data_root.clone(), inner.store.clone())
-        };
-        let folder = crate::cloud_sync::CloudFolder::open(&root, device);
-        let favors = store.lock().list_favors().unwrap_or_default();
-        self.begin_cloud_op(action, "prepare", "正在准备云同步…", favors.len() as i32);
-        let result = match action.to_ascii_lowercase().as_str() {
-            "check" => folder.check(slot, all, &favors),
-            "list" => folder.list_slots(&favors),
-            "probe" => folder.probe(),
-            "pull" => match folder.pull(slot, all, force, &favors) {
-                Ok((value, applies, report)) => {
-                    self.apply_favor_cloud(applies);
-                    self.append_cloud_log("info", "pull", &report.summary());
-                    value
-                }
-                Err(err) => self.cloud_fail(&err),
-            },
-            "push" => match folder.push(slot, all, force, &favors) {
-                Ok((value, report)) => {
-                    self.append_cloud_log("info", "push", &report.summary());
-                    value
-                }
-                Err(err) => self.cloud_fail(&err),
-            },
-            "run" | "sync" => match folder.pull(None, true, force, &favors) {
-                Ok((pull_value, applies, pull_report)) => {
-                    self.apply_favor_cloud(applies);
-                    let favors = store.lock().list_favors().unwrap_or_default();
-                    match folder.push(None, true, force, &favors) {
-                        Ok((push_value, push_report)) => {
-                            let summary = format!("{}\n{}", pull_report.summary(), push_report.summary());
-                            self.append_cloud_log("info", "run", summary.trim());
-                            json!({
-                                "slotId": crate::cloud_sync::FAVOR_SLOT,
-                                "success": true,
-                                "status": push_value.get("status").cloned().or_else(|| pull_value.get("status").cloned()).unwrap_or(Value::Null),
-                                "changeReport": {
-                                    "pulledDeletions": pull_report.to_json()["pulledDeletions"],
-                                    "pulledItems": pull_report.to_json()["pulledItems"],
-                                    "pushedDeletions": push_report.to_json()["pushedDeletions"],
-                                    "pushedItems": push_report.to_json()["pushedItems"],
-                                    "summary": summary.trim(),
-                                    "hasChanges": pull_report.has_changes() || push_report.has_changes(),
-                                },
-                                "message": summary.trim(),
-                            })
-                        }
-                        Err(err) => self.cloud_fail(&err),
-                    }
-                }
-                Err(err) => self.cloud_fail(&err),
-            },
-            "cleanup" | "cleanup-favor" => match folder.cleanup() {
-                Ok(value) => {
-                    self.append_cloud_log("info", "cleanup", value["message"].as_str().unwrap_or("cleanup"));
-                    value
-                }
-                Err(err) => self.cloud_fail(&err),
-            },
-            "purge" | "purge-favor-cloud" => match folder.purge() {
-                Ok(value) => {
-                    self.append_cloud_log("info", "purge", value["message"].as_str().unwrap_or("purge"));
-                    value
-                }
-                Err(err) => self.cloud_fail(&err),
-            },
-            "purge-legacy-favor" => folder
-                .purge_legacy_aggregate()
-                .unwrap_or_else(|err| self.cloud_fail(&err)),
-            "purge-orphan-favor-data" => {
-                let mut refs = slot_refs.to_vec();
-                if let Some(slot) = slot {
-                    if !refs.iter().any(|item| item == slot) {
-                        refs.push(slot.to_string());
-                    }
-                }
-                folder
-                    .purge_orphan_slots(&refs)
-                    .unwrap_or_else(|err| self.cloud_fail(&err))
-            }
-            other => json!({
-                "success": false,
-                "slotId": crate::cloud_sync::FAVOR_SLOT,
-                "message": format!(
-                    "用法: sync check <cea.slot>|--all | sync pull|push <cea.slot>|--all [--force]\n未知动作: {other}"
-                ),
-            }),
-        };
-        self.end_cloud_op();
-        result
-    }
-
-    #[cfg(test)]
-    fn begin_cloud_op(&self, operation: &str, phase: &str, message: &str, total: i32) {
-        let mut inner = self.inner.lock();
-        inner.cloud_op = CloudOpProgress {
-            active: true,
-            operation: operation.into(),
-            phase: phase.into(),
-            message: message.into(),
-            current: 0,
-            total,
-            started: Some(Instant::now()),
-        };
-    }
-
-    #[cfg(test)]
-    fn end_cloud_op(&self) {
-        let mut inner = self.inner.lock();
-        inner.cloud_op.active = false;
-        inner.cloud_op.phase = "done".into();
-    }
-
-    #[cfg(test)]
-    fn cloud_fail(&self, err: &str) -> Value {
-        self.append_cloud_log("error", "run", err);
-        json!({
-            "slotId": crate::cloud_sync::FAVOR_SLOT,
-            "success": false,
-            "status": { "slotId": crate::cloud_sync::FAVOR_SLOT, "status": "Unavailable", "message": err },
-            "message": err,
-        })
-    }
-
-    #[cfg(test)]
-    fn apply_favor_cloud(&self, applies: Vec<crate::cloud_sync::FavorApply>) {
-        if applies.is_empty() {
-            return;
-        }
-        let store = self.inner.lock().store.clone();
-        let db = store.lock();
-        for apply in applies {
-            match apply {
-                crate::cloud_sync::FavorApply::ReplaceAll(items) => {
-                    let _ = db.replace_favors(&items);
-                }
-                crate::cloud_sync::FavorApply::Upsert(item) => {
-                    let _ = db.upsert_favor(&item);
-                }
-                crate::cloud_sync::FavorApply::Delete(id) => {
-                    let _ = db.delete_favor(&id);
-                }
-            }
-        }
-    }
-
-    #[cfg(test)]
-    fn append_cloud_log(&self, level: &str, phase: &str, message: &str) {
-        let entry = json!({
-            "utc": Utc::now(),
-            "level": level,
-            "phase": phase,
-            "message": message,
-            "slotId": crate::cloud_sync::FAVOR_SLOT,
-        });
-        let path = {
-            let mut inner = self.inner.lock();
-            inner.cloud_logs.push(entry.clone());
-            if inner.cloud_logs.len() > 500 {
-                let extra = inner.cloud_logs.len() - 500;
-                inner.cloud_logs.drain(0..extra);
-            }
-            inner.paths.logs.join("cloud-sync.jsonl")
-        };
-        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            use std::io::Write;
-            let _ = writeln!(file, "{entry}");
-        }
-    }
-
-    pub fn cloud_cleanup(&self) -> Result<Value, String> {
-        Err(crate::cloud_rpc::DISABLED_REASON.into())
-    }
-
-    pub fn cloud_purge(&self) -> Result<Value, String> {
-        Err(crate::cloud_rpc::DISABLED_REASON.into())
+    fn legacy_sync_result(&self, slot: Option<&str>) -> Value {
+        self.popup_warning(Self::LEGACY_SYNC_DISABLED);
+        json!({ "slotId": slot.unwrap_or("cea.favor"), "success": false, "message": Self::LEGACY_SYNC_DISABLED })
     }
 
     pub fn pick_folder(&self, params: &Value) -> Result<Value, String> {
@@ -13018,29 +12754,11 @@ impl HostState {
                 focus_search,
             } => self.execute_favor_verb(action, id, all, focus_search, ctx),
             HostVerb::FavorSync { action, force } => {
-                let body = self.cloud_execute(
-                    &action,
-                    Some(crate::cloud_sync::FAVOR_SLOT),
-                    false,
-                    force,
-                    &[],
-                );
+                let body = self.legacy_sync_result(None);
                 Ok(verb_ok(json!({ "action": action, "force": force, "cloud": body })))
             }
-            HostVerb::Sync {
-                action,
-                slot,
-                all,
-                force,
-                slot_refs,
-            } => {
-                let body = self.cloud_execute(
-                    &action,
-                    slot.as_deref(),
-                    all,
-                    force,
-                    &slot_refs,
-                );
+            HostVerb::Sync { action, slot, all, force } => {
+                let body = self.legacy_sync_result(slot.as_deref());
                 Ok(verb_ok(json!({
                     "action": action,
                     "slot": slot,
@@ -19581,152 +19299,6 @@ mod tests {
     }
 
     #[test]
-    fn folder_fixture_pulls_ahead_slot_into_store() {
-        crate::clipboard::force_headless(true);
-        std::env::set_var("CLIPHOST_TAURI_HEADLESS", "1");
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("BetterClipTauri");
-        let host = HostState::open(AppPaths::from_data_root(root.clone()), 28965).unwrap();
-        let remote = crate::model::FavorRecord {
-            storage_revision: None,
-            id: "cloud1".into(),
-            parent_id: None,
-            is_folder: false,
-            name: "from-cloud".into(),
-            kind: ClipKind::TextClipItem,
-            body_text: Some("pulled".into()),
-            file_paths: Vec::new(),
-            image_path: None,
-            children: Vec::new(),
-            create_time: Utc::now(),
-            update_time: Utc::now(),
-            source_clip_id: None,
-            html_data: None,
-            html_source_url: None,
-            qq_rich_text: None,
-            source_process_name: String::new(),
-            sub_index: 0,
-            icon: String::new(),
-            execute_param: String::new(),
-        };
-        let slot_dir = root.join("cloud").join("slots");
-        std::fs::create_dir_all(&slot_dir).unwrap();
-        std::fs::write(
-            slot_dir.join("cea.favor.json"),
-            serde_json::to_string(&[remote]).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(
-            root.join("cloud").join("manifest.json"),
-            serde_json::json!({
-                "v": 1,
-                "slots": {
-                    "cea.favor": {
-                        "rev": 2,
-                        "hash": "remote-hash",
-                        "updatedAtUtc": Utc::now(),
-                        "deviceId": "other",
-                        "itemCount": 1,
-                        "schema": "favor-v1"
-                    }
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        host.cloud_execute_folder_fixture("run", None, true, false, &[]);
-        let tree = host.favor_tree().unwrap();
-        let items = tree["items"].as_object().unwrap();
-        assert!(items.contains_key("cloud1"), "{tree}");
-        let pulled = json!({"cloud":host.cloud_execute_folder_fixture("check", Some("cea.favor"), false, false, &[])});
-        assert_eq!(pulled["cloud"]["status"]["status"], "UpToDate", "{pulled}");
-    }
-
-    #[test]
-    fn folder_fixture_check_push_pull_item_and_force_conflict() {
-        crate::clipboard::force_headless(true);
-        std::env::set_var("CLIPHOST_TAURI_HEADLESS", "1");
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("BetterClipTauri");
-        let host = HostState::open(AppPaths::from_data_root(root.clone()), 28965).unwrap();
-        host.favor_add_text_items(&json!({ "text": "local-favor" })).unwrap();
-        let checked = json!({"cloud":host.cloud_execute_folder_fixture("check", Some("cea.favor"), false, false, &[])});
-        assert_eq!(checked["cloud"]["status"]["status"], "LocalAhead", "{checked}");
-        let pushed = json!({"cloud":host.cloud_execute_folder_fixture("push", Some("cea.favor"), false, false, &[])});
-        assert_eq!(pushed["cloud"]["success"], true, "{pushed}");
-        let item = crate::model::FavorRecord {
-            storage_revision: None,
-            id: "item-cloud".into(),
-            parent_id: None,
-            is_folder: false,
-            name: "from-item-slot".into(),
-            kind: ClipKind::TextClipItem,
-            body_text: Some("per-id".into()),
-            file_paths: Vec::new(),
-            image_path: None,
-            children: Vec::new(),
-            create_time: Utc::now(),
-            update_time: Utc::now(),
-            source_clip_id: None,
-            html_data: None,
-            html_source_url: None,
-            qq_rich_text: None,
-            source_process_name: String::new(),
-            sub_index: 0,
-            icon: String::new(),
-            execute_param: String::new(),
-        };
-        let slot_id = crate::cloud_sync::favor_item_slot("item-cloud");
-        let slot_dir = root.join("cloud").join("slots");
-        std::fs::create_dir_all(&slot_dir).unwrap();
-        std::fs::write(
-            slot_dir.join(format!("{slot_id}.json")),
-            serde_json::to_string_pretty(&item).unwrap(),
-        )
-        .unwrap();
-        let mut manifest: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(root.join("cloud").join("manifest.json")).unwrap(),
-        )
-        .unwrap();
-        manifest["slots"][&slot_id] = serde_json::json!({
-            "rev": 4,
-            "hash": "item-remote",
-            "updatedAtUtc": Utc::now(),
-            "deviceId": "other",
-            "itemCount": 1,
-            "schema": "FavorItem/2"
-        });
-        std::fs::write(
-            root.join("cloud").join("manifest.json"),
-            serde_json::to_string_pretty(&manifest).unwrap(),
-        )
-        .unwrap();
-        let pull = json!({"cloud":host.cloud_execute_folder_fixture("pull", Some(&slot_id), false, false, &[])});
-        assert_eq!(pull["cloud"]["success"], true, "{pull}");
-        let tree = host.favor_tree().unwrap();
-        assert!(tree["items"].as_object().unwrap().contains_key("item-cloud"), "{tree}");
-        let mut manifest: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(root.join("cloud").join("manifest.json")).unwrap(),
-        )
-        .unwrap();
-        manifest["slots"]["cea.favor"]["hash"] = serde_json::json!("other-device");
-        std::fs::write(
-            root.join("cloud").join("manifest.json"),
-            serde_json::to_string_pretty(&manifest).unwrap(),
-        )
-        .unwrap();
-        host.favor_add_text_items(&json!({ "text": "local-changed" })).unwrap();
-        let conflict = json!({"cloud":host.cloud_execute_folder_fixture("push", Some("cea.favor"), false, false, &[])});
-        assert_eq!(conflict["cloud"]["success"], false, "{conflict}");
-        assert!(
-            conflict["cloud"]["message"].as_str().unwrap_or("").contains("--force"),
-            "{conflict}"
-        );
-        let forced = json!({"cloud":host.cloud_execute_folder_fixture("push", Some("cea.favor"), false, true, &[])});
-        assert_eq!(forced["cloud"]["success"], true, "{forced}");
-    }
-
-    #[test]
     fn fifo_arm_status_and_host_show_cancel() {
         crate::clipboard::force_headless(true);
         std::env::set_var("CLIPHOST_TAURI_HEADLESS", "1");
@@ -19820,22 +19392,8 @@ mod tests {
         assert_eq!(info["quicker"]["connected"], false);
         assert_eq!(info["quicker"]["pipes"][0], crate::paths::VERB_RPC_PIPE_V1);
         assert_eq!(info["quicker"]["pipe"], crate::paths::VERB_RPC_PIPE_V1);
-        assert_eq!(
-            info["quicker"]["hint"],
-            "Start IntelliTools in Quicker and wait for the verb-pipe connection."
-        );
-        assert_eq!(
-            host.quicker_status()["hint"],
-            "Start IntelliTools in Quicker so the Quicker-side pipe RPC session can connect."
-        );
-        assert!(host.quicker_status().get("listening").is_none());
-        assert!(host.quicker_status().get("optional").is_none());
-        assert!(info["quicker"].get("listening").is_none());
-        assert!(info["quicker"].get("optional").is_none());
+        assert_eq!(info["quicker"]["hint"], "");
         assert_ne!(info["quicker"]["pipes"][0], crate::paths::CSHARP_VERB_RPC_PIPE_V1);
-        let probe = host.health_cloud_sync_probe(false);
-        assert_eq!(probe["rpcConnected"], false);
-        assert_eq!(probe["ok"], false);
         let paths = host.data_paths();
         assert_eq!(paths["envOverrideActive"], std::env::var(crate::paths::DATA_ROOT_ENV).is_ok());
         assert!(paths.get("sidecarFilePath").is_some());
@@ -20992,7 +20550,7 @@ mod tests {
     }
 
     #[test]
-    fn favor_copy_rejects_folder_and_cloud_logs_match_csharp() {
+    fn favor_copy_rejects_folder_and_copies_text() {
         crate::clipboard::force_headless(true);
         std::env::set_var("CLIPHOST_TAURI_HEADLESS", "1");
         let dir = tempdir().unwrap();
@@ -21001,13 +20559,6 @@ mod tests {
         assert!(host.favor_copy(&json!({ "id": folder["id"] })).is_err());
         host.favor_add_text_items(&json!({ "text": "favor-copy" })).unwrap();
         assert_eq!(host.favor_copy(&json!({ "id": host.favor_search(&json!({ "query": "favor-copy", "take": 1 })).unwrap()["items"][0]["id"] })).unwrap()["ok"], true);
-        assert_eq!(host.cloud_run().unwrap_err(), crate::cloud_rpc::DISABLED_REASON);
-        let logs = host.cloud_logs(&json!({ "limit": 10 }));
-        assert!(logs["logFilePath"].as_str().unwrap().contains("cloud-sync.jsonl"));
-        assert!(logs["entries"].as_array().unwrap().is_empty());
-        let progress = host.cloud_progress();
-        assert_eq!(progress["active"], false);
-        assert!(progress.get("elapsedMs").is_some());
         let meta = host.quicker_metadata_batch(&json!({ "actionIds": ["a"] })).unwrap();
         assert!(meta.as_array().unwrap().is_empty());
     }
@@ -21219,8 +20770,6 @@ mod tests {
             .unwrap()
             .iter()
             .any(|item| item["role"] == "favor-add" || item["role"] == "setting"));
-        assert_eq!(host.cloud_cleanup().unwrap_err(), crate::cloud_rpc::DISABLED_REASON);
-        assert_eq!(host.cloud_purge().unwrap_err(), crate::cloud_rpc::DISABLED_REASON);
     }
 
     #[test]

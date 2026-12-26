@@ -1,7 +1,4 @@
-/**
- * Static command documentation for commands.mdx (DocCommandCatalog).
- * Mirrors IntelliTools.Public.Verb (*Verb.cs) and CommandRunner.Convert legacy aliases.
- */
+/** 帮助中心的命令目录，包含兼容的旧命令别名。 */
 
 export interface DocCommandExampleRow {
   line: string;

@@ -62,7 +62,6 @@ export const faLightHdd: FaIconGlyph = {
 
 export {
   faLightClipboard,
-  faLightCloud,
   faLightListOl
 } from "./clipListItemFaIcons";
 

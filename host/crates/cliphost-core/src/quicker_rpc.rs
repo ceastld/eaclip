@@ -16,7 +16,6 @@ use crate::pipe_rpc::{decode_frame, encode_frame, PipeRpcMessage, StopSignal, MA
 pub(crate) const INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const BROWSER_TIMEOUT: Duration = Duration::from_secs(4);
 pub(crate) const ACTION_TIMEOUT: Duration = Duration::from_secs(8);
-pub(crate) const BACKGROUND_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_PENDING: usize = 64;
 const MAX_INBOUND: usize = 16;
 type Reply = Result<Value, String>;
@@ -205,10 +204,6 @@ impl Registry {
                 }
             })
             .cloned()
-    }
-
-    pub(crate) fn connected_pipe(&self) -> Option<String> {
-        self.select().map(|session| session.pipe.clone())
     }
 
     pub(crate) fn disconnect_all(&self) {
@@ -787,7 +782,6 @@ mod tests {
         assert_eq!(host.main_host_state_dto()["quickerRpcConnected"], false);
         send(&mut peer, reply(ping.id, json!("pong"))).await;
         ready(&host.quicker_rpc()).await;
-        assert_eq!(host.quicker_status()["connected"], true);
         let caller = host.clone();
         let call = tokio::task::spawn_blocking(move || {
             caller.quicker_metadata_batch(&json!({"actionIds":["test-id"]}))
@@ -826,7 +820,6 @@ mod tests {
         assert_eq!(dto["previewLines"][0]["disabled"], true);
         drop(peer);
         serving.await.unwrap().unwrap();
-        assert_eq!(host.quicker_status()["connected"], false);
         assert_eq!(host.main_host_state_dto()["verbRpcClientConnected"], false);
         assert_eq!(host.main_window_state_dto()["quickerRpcConnected"], false);
         assert_eq!(

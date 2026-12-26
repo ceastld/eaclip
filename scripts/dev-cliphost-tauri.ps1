@@ -1,5 +1,5 @@
 #!/usr/bin/env pwsh
-# ClipHost Tauri (coexist) — does not stop C# IntelliTools.ClipHost
+# EaClip Tauri 回退宿主
 param(
     [Parameter(Position = 0)]
     [ValidateSet('start', 'check', 'test', 'status')]
@@ -23,7 +23,7 @@ $env:BETTERCLIP_TAURI_DATA_ROOT = if ($env:BETTERCLIP_TAURI_DATA_ROOT) {
 }
 
 Write-Host "ClipHost Tauri data: $($env:BETTERCLIP_TAURI_DATA_ROOT)"
-Write-Host "ClipHost Tauri port: $Port (C# ClipHost stays on 28865)"
+Write-Host "ClipHost Tauri port: $Port"
 
 Set-Location $HostRoot
 switch ($Action) {

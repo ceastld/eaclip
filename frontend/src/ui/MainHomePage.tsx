@@ -9,15 +9,13 @@ const MainHostHomeGlobalSettings = lazy(() =>
 );
 
 type MainHostRpcSnapshot = {
-  quickerRpcStatusText: string;
-  verbRpcStatusText: string;
+  verbRpcListenerReady: boolean;
   closeBehavior: "MinimizeToTray" | "ExitApplication" | string;
   showTrayIcon: boolean;
 };
 
 const DEFAULT_RPC: MainHostRpcSnapshot = {
-  quickerRpcStatusText: "未连接",
-  verbRpcStatusText: "未就绪",
+  verbRpcListenerReady: false,
   closeBehavior: "MinimizeToTray",
   showTrayIcon: true
 };
@@ -41,17 +39,6 @@ function openHostMenu(menu: string): void {
   void executeClipHostVerb(`menu ${menu}`);
 }
 
-function rpcStatusTone(text: string): "ok" | "warn" | "muted" {
-  const normalized = text.trim().toLowerCase();
-  if (!normalized || normalized.includes("未") || normalized.includes("失败") || normalized.includes("断开")) {
-    return "warn";
-  }
-  if (normalized.includes("连接") || normalized.includes("就绪") || normalized.includes("正常") || normalized === "处理中") {
-    return "ok";
-  }
-  return "muted";
-}
-
 export function MainHomePage(): JSX.Element {
   const [rpc, setRpc] = useState<MainHostRpcSnapshot>(DEFAULT_RPC);
   const [logCopied, setLogCopied] = useState(false);
@@ -65,25 +52,10 @@ export function MainHomePage(): JSX.Element {
           return;
         }
 
-        const extended = detail as typeof detail & {
-          quickerRpcConnected?: boolean;
-          verbRpcListenerReady?: boolean;
-          verbRpcClientConnected?: boolean;
-          quickerRpcStatusText?: string;
-          verbRpcStatusText?: string;
-          closeBehavior?: string;
-          showTrayIcon?: boolean;
-        };
-
         setRpc({
-          // Status flags carry the state; Rust's legacy text can be a long
-          // diagnostic hint, which must not become a right-aligned status label.
-          quickerRpcStatusText: extended.quickerRpcConnected === true ? "已连接" : "未连接",
-          verbRpcStatusText: extended.verbRpcListenerReady === true
-            ? (extended.verbRpcClientConnected === true ? "处理中" : "已就绪")
-            : "未就绪",
-          closeBehavior: extended.closeBehavior ?? DEFAULT_RPC.closeBehavior,
-          showTrayIcon: extended.showTrayIcon ?? DEFAULT_RPC.showTrayIcon
+          verbRpcListenerReady: detail.verbRpcListenerReady === true,
+          closeBehavior: detail.closeBehavior ?? DEFAULT_RPC.closeBehavior,
+          showTrayIcon: detail.showTrayIcon ?? DEFAULT_RPC.showTrayIcon
         });
       }),
     []
@@ -175,24 +147,15 @@ export function MainHomePage(): JSX.Element {
 
       <section className="main-home-section main-home-meta-row" aria-label="状态与系统">
         <div className="main-home-meta-col">
-          <h2 className="main-home-meta-label">Quicker 连接</h2>
+          <h2 className="main-home-meta-label">本地命令</h2>
           <dl className="main-home-status-compact">
             <div className="main-home-status-row">
-              <dt>Quicker → EaClip</dt>
-              <dd className={`main-home-status-value is-${rpcStatusTone(rpc.verbRpcStatusText)}`}>
-                {rpc.verbRpcStatusText}
-              </dd>
-            </div>
-            <div className="main-home-status-row">
-              <dt>EaClip → Quicker</dt>
-              <dd className={`main-home-status-value is-${rpcStatusTone(rpc.quickerRpcStatusText)}`}>
-                {rpc.quickerRpcStatusText}
+              <dt>命令接口</dt>
+              <dd className={`main-home-status-value ${rpc.verbRpcListenerReady ? "is-ok" : "is-warn"}`}>
+                {rpc.verbRpcListenerReady ? "已就绪" : "未就绪"}
               </dd>
             </div>
           </dl>
-          {rpc.quickerRpcStatusText === "未连接" ? (
-            <p className="main-home-connection-hint">在 Quicker 中启动 IntelliTools。</p>
-          ) : null}
         </div>
 
         <div className="main-home-meta-col">

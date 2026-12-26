@@ -98,7 +98,7 @@ export function MainHostSidebar(): JSX.Element {
       <nav className="main-host-sidebar-nav" aria-label="导航">
         {[
           { label: "常用", ids: ["home", "global", "trigger", "quickPaste", "clip"] },
-          { label: "工具与连接", ids: ["mobileSync", "lan", "panel", "textAction", "menu", "sync"] },
+          { label: "工具与连接", ids: ["mobileSync", "lan", "panel", "textAction", "menu"] },
           { label: "管理", ids: ["data", "docs"] }
         ].map((group) => {
           const items = group.ids.flatMap((id) => navItems.filter((item) => item.id === id));

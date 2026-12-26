@@ -11,8 +11,6 @@ import {
   buildClipHostPortCandidatesFromBase
 } from "./src/core/clipHostPortCandidates";
 import react from "@vitejs/plugin-react";
-import mdx from "@mdx-js/rollup";
-import remarkGfm from "remark-gfm";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -212,7 +210,6 @@ export default defineConfig(({ mode }) => {
           });
         }
       },
-      { enforce: "pre", ...mdx({ remarkPlugins: [remarkGfm] }) },
       react()
     ],
     server: {
@@ -264,7 +261,7 @@ export default defineConfig(({ mode }) => {
       }
     },
     optimizeDeps: {
-      include: ["@mdx-js/react", "react-quill", "quill"],
+      include: ["react-quill", "quill"],
       esbuildOptions: {
         target: "esnext"
       }
@@ -275,7 +272,7 @@ export default defineConfig(({ mode }) => {
     build: {
       outDir: "dist",
       emptyOutDir: true,
-      // CodeMirror / MDX bundles assume modern syntax; legacy targets break esbuild transpile.
+      // CodeMirror bundles assume modern syntax.
       target: "esnext"
     }
   };

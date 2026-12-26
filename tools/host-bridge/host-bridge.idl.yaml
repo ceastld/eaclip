@@ -397,33 +397,27 @@ methods:
 
   - id: FavorCloudSyncStatusGet
     name: favor.cloudSync.status.get
-    description: 收藏云同步状态
-    httpMirror: GET /api/clip/cloud-sync/favor/status
+    description: 兼容旧版收藏同步，固定返回已停用
 
   - id: FavorCloudSyncProgressGet
     name: favor.cloudSync.progress.get
-    description: 云同步进度
-    httpMirror: GET /api/clip/cloud-sync/favor/progress
+    description: 兼容旧版收藏同步，固定返回空闲
 
   - id: FavorCloudSyncLogsGet
     name: favor.cloudSync.logs.get
-    description: 云同步日志
-    httpMirror: GET /api/clip/cloud-sync/favor/logs
+    description: 兼容旧版收藏同步，固定返回空日志
 
   - id: FavorCloudSyncRun
     name: favor.cloudSync.run
-    description: 手动云同步
-    httpMirror: POST /api/clip/cloud-sync/favor/sync
+    description: 旧版收藏同步已停用，返回错误
 
   - id: FavorCloudSyncCleanup
     name: favor.cloudSync.cleanup
-    description: 云同步清理
-    httpMirror: POST /api/clip/cloud-sync/favor/cleanup
+    description: 旧版收藏同步已停用，不执行清理
 
   - id: FavorCloudSyncPurge
     name: favor.cloudSync.purge
-    description: 清空云端收藏同步数据
-    httpMirror: POST /api/clip/cloud-sync/favor/purge-cloud
+    description: 旧版收藏同步已停用，不删除数据
 
   - id: ClipUiPickFolder
     name: clip.ui.pickFolder

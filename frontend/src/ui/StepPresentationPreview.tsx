@@ -84,7 +84,7 @@ export function StepPresentationPreview({
   if (!hasContent && !loading) {
     return (
       <p className="clip-item-editor-muted clip-item-editor-step-preview-empty">
-        连接 Quicker 插件后可预览步骤图标与摘要。
+        暂无可预览的步骤。
       </p>
     );
   }

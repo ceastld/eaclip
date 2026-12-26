@@ -1,4 +1,4 @@
-//! Independent native OLE receiver for Test-OleDragWorkflow.ps1. No clipboard
+//! Independent native OLE receiver for drag-and-drop tests. No clipboard
 //! access, file opening, network listeners or calls into the host drag provider.
 #[cfg(not(windows))]
 fn main() {

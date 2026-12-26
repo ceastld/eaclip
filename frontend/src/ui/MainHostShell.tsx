@@ -1,15 +1,11 @@
 import { lazy, Suspense, useEffect } from "react";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 
-import { CLOUD_SYNC_UI_VISIBLE } from "../core/cloudSyncFeature";
 import { clearMainHostSearchQuery } from "../core/mainHostSearchChrome";
 import { MAIN_HOST_HOME_ROUTE, MAIN_HOST_SETTINGS_ROUTE } from "../core/mainHostTitleBar";
 
 import { MainHostSidebar } from "./MainHostSidebar";
 
-const CloudSyncPage = lazy(() =>
-  import("./CloudSyncPage").then((module) => ({ default: module.CloudSyncPage }))
-);
 const DocsPage = lazy(() =>
   import("./DocsPage").then((module) => ({ default: module.DocsPage }))
 );
@@ -55,11 +51,6 @@ export function MainHostShell(): JSX.Element {
             <Route path="lan" element={<LanSharePage />} />
             <Route path="settings/*" element={<MainHostSettingsPage />} />
             <Route path="docs" element={<DocsPage />} />
-            {CLOUD_SYNC_UI_VISIBLE ? (
-              <Route path="sync" element={<CloudSyncPage />} />
-            ) : (
-              <Route path="sync/*" element={<Navigate to={MAIN_HOST_HOME_ROUTE} replace />} />
-            )}
             <Route index element={<Navigate to="home" replace />} />
             <Route
               path="*"

@@ -1,5 +1,5 @@
 //! Isolated, offline rendering of the production LAN management page.
-//! Build in Debug; run through scripts/Test-GpuiLanPreview.ps1.
+//! 在 host/ 下运行 `cargo run -p cliphost-gpui --example lan_visual -- --help` 查看参数。
 
 #[cfg(not(all(windows, debug_assertions)))]
 fn main() {

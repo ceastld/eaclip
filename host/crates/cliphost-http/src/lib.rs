@@ -74,7 +74,7 @@ pub fn router(state: HttpState) -> Router {
         .route("/api/health/data-paths", get(data_paths))
         .route("/api/health/latest-log", get(latest_log))
         .route("/api/health/restart", post(restart))
-        .route("/api/health/cloud-sync", get(cloud_sync))
+        .route("/api/health/cloud-sync", get(legacy_cloud_sync))
         .route("/api/health/quicker", get(quicker))
         .route("/api/clip/pin-overlay/status", get(pin_overlay_status))
         .route("/api/clip/path-existence", get(path_existence))
@@ -541,21 +541,8 @@ async fn restart(State(state): State<HttpState>, body: Option<Json<Value>>) -> R
     blocking_host_work(move || Json(state.host.restart(prefer_medium)).into_response()).await
 }
 
-#[derive(Deserialize, Default)]
-struct CloudSyncQuery {
-    #[serde(default, alias = "includeManifest")]
-    include_manifest: Option<String>,
-}
-
-async fn cloud_sync(State(state): State<HttpState>, Query(query): Query<CloudSyncQuery>) -> Json<Value> {
-    let include = query
-        .include_manifest
-        .as_deref()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    // A plugin can remain connected while its cloud request waits. Keep the
-    // request executor free for window actions, cancellation and progress.
-    Json(tokio::task::spawn_blocking(move || state.host.health_cloud_sync_probe(include))
-        .await.unwrap_or_else(|error| serde_json::json!({"ok":false,"error":error.to_string()})))
+async fn legacy_cloud_sync() -> Json<Value> {
+    Json(serde_json::json!({ "ok": false, "rpcConnected": false, "hint": HostState::LEGACY_SYNC_DISABLED }))
 }
 
 async fn pin_overlay_status(State(state): State<HttpState>) -> Response {
@@ -576,8 +563,8 @@ async fn path_existence(State(state): State<HttpState>, Query(query): Query<Path
     ).into_response()).await
 }
 
-async fn quicker(State(state): State<HttpState>) -> Response {
-    blocking_host_work(move || Json(state.host.quicker_status()).into_response()).await
+async fn quicker(State(state): State<HttpState>) -> Json<Value> {
+    Json(state.host.quicker_status())
 }
 
 async fn clip_image(method: Method, State(state): State<HttpState>, Path(id): Path<String>) -> Response {
@@ -3987,25 +3974,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn leftover_rest_and_cloud_probe_match_csharp_keys() {
-        let app = router(test_state());
-        let probe = app
-            .oneshot(
-                axum::http::Request::builder()
-                    .uri("/api/health/cloud-sync")
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(probe.status(), StatusCode::OK);
-        let probe_body: Value = serde_json::from_slice(
-            &axum::body::to_bytes(probe.into_body(), usize::MAX).await.unwrap(),
-        )
-        .unwrap();
-        assert_eq!(probe_body["rpcConnected"], false);
-        assert_eq!(probe_body["ok"], false);
-
+    async fn legacy_status_and_pin_overlay_keep_response_keys() {
         let quicker = router(test_state())
             .oneshot(
                 axum::http::Request::builder()
@@ -4021,10 +3990,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(quicker_body["connected"], false);
-        assert_eq!(
-            quicker_body["hint"],
-            "Start IntelliTools in Quicker so the Quicker-side pipe RPC session can connect."
-        );
+        assert_eq!(quicker_body["hint"], "");
         assert!(quicker_body.get("listening").is_none());
         assert!(quicker_body.get("optional").is_none());
         assert!(quicker_body.get("pipes").is_some());

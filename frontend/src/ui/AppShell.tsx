@@ -8,10 +8,9 @@ import { discoverClipHostApiPorts } from "../core/clipHostPortDiscovery";
 import { getInitialSpaRoute, isClipHostTitleBarVisible, isDevPreviewShellEnabled } from "../core/clipHostEnvironment";
 import { useClipHostWebView } from "../core/useClipHostWebView";
 import { PANEL_HOST_SETTINGS_EVENT } from "../core/panelHostChrome";
-import { isPanelHostSettingsRoute, PANEL_CLOUD_SYNC_ROUTE, PANEL_SETTINGS_ROUTE, buildPanelHostRoute } from "../core/panelHostTitleBar";
+import { isPanelHostSettingsRoute, PANEL_SETTINGS_ROUTE, buildPanelHostRoute } from "../core/panelHostTitleBar";
 import { isAppHostTitleBarRoute } from "../core/appHostTitleBar";
 import { isMainHostTitleBarRoute, MAIN_HOST_HOME_ROUTE } from "../core/mainHostTitleBar";
-import { CLOUD_SYNC_UI_VISIBLE } from "../core/cloudSyncFeature";
 import { getLocalApiPortForProduction, setDevApiPortOverride } from "../core/localBackendEndpoint";
 import { MainHostShell } from "./MainHostShell";
 import { ClipHostTitleBar } from "./ClipHostTitleBar";
@@ -40,7 +39,7 @@ import {
   faLightPlug,
   faLightSlidersH
 } from "./devPreviewSidebarIcons";
-import { faLightCloud, faLightCog, faLightEdit, faLightListOl, faLightStar } from "./clipListItemFaIcons";
+import { faLightCog, faLightEdit, faLightListOl, faLightStar } from "./clipListItemFaIcons";
 import { faLightHome, faLightQuestionCircle, faLightUser } from "./mainHostSidebarIcons";
 import { ClipboardFavoritesKeepAlive } from "./ClipboardFavoritesKeepAlive";
 import { AppErrorBoundary } from "./AppErrorBoundary";
@@ -71,9 +70,6 @@ const SuperMenuOverlayPage = lazyWithRetry(() =>
 );
 const ContextMenuPopupPage = lazyWithRetry(() =>
   import("./ContextMenuPopupPage").then((module) => ({ default: module.ContextMenuPopupPage }))
-);
-const CloudSyncPage = lazyWithRetry(() =>
-  import("./CloudSyncPage").then((module) => ({ default: module.CloudSyncPage }))
 );
 const PanelHostSettingsPage = lazyWithRetry(() =>
   import("./PanelHostSettingsPage").then((module) => ({ default: module.PanelHostSettingsPage }))
@@ -144,8 +140,7 @@ const MAIN_HOST_DEBUG_NAV_ITEMS: readonly DebugNavItem[] = [
   { to: MAIN_HOST_HOME_ROUTE, label: "首页", glyph: faLightHome },
   { to: "/main/settings", label: "设置", glyph: faLightCog },
   { to: "/main/settings/menu_global", label: "菜单", glyph: faLightListOl },
-  { to: "/main/docs", label: "帮助", glyph: faLightQuestionCircle },
-  { to: "/main/sync", label: "云同步", glyph: faLightCloud }
+  { to: "/main/docs", label: "帮助", glyph: faLightQuestionCircle }
 ];
 
 const APP_HOST_DEBUG_NAV_ITEMS: readonly DebugNavItem[] = [
@@ -154,13 +149,11 @@ const APP_HOST_DEBUG_NAV_ITEMS: readonly DebugNavItem[] = [
   { to: "/settings/clip", label: "剪贴板", glyph: faLightClipboard },
   { to: "/settings/panel", label: "面板", glyph: faLightThLarge },
   { to: "/settings/user", label: "用户", glyph: faLightUser },
-  { to: "/docs", label: "帮助", glyph: faLightQuestionCircle },
-  { to: "/sync", label: "云同步", glyph: faLightCloud }
+  { to: "/docs", label: "帮助", glyph: faLightQuestionCircle }
 ];
 
 const PANEL_DEBUG_NAV_ITEMS: readonly DebugNavItem[] = [
   { to: "/panel", label: "超级面板", glyph: faLightThLarge },
-  { to: PANEL_CLOUD_SYNC_ROUTE, label: "云同步", glyph: faLightCloud },
   { to: "/panel/settings", label: "面板设置", glyph: faLightSlidersH },
 ];
 
@@ -352,7 +345,6 @@ function ProductAppShell(): JSX.Element {
       return;
     }
     if (isAppHostTitleBarRoute(path)) {
-      // App hub title bar is owned by SettingsLayout / Docs / CloudSync pages.
       return;
     }
     postClipboardHostChrome(`${path}${location.search || ""}`, false);
@@ -515,7 +507,7 @@ function ProductAppShell(): JSX.Element {
           : isAppHostRoute
             ? "app"
             : "clipboard";
-  const devPreviewNavItems = (
+  const devPreviewNavItems: readonly DebugNavItem[] =
     devPreviewWindowMode === "quick-paste" ||
     devPreviewWindowMode === "copy-toast" ||
     devPreviewWindowMode === "super-menu"
@@ -526,8 +518,7 @@ function ProductAppShell(): JSX.Element {
           ? PANEL_DEBUG_NAV_ITEMS
           : devPreviewWindowMode === "app"
             ? APP_HOST_DEBUG_NAV_ITEMS
-            : CLIPBOARD_DEBUG_NAV_ITEMS
-  ).filter((item) => CLOUD_SYNC_UI_VISIBLE || !item.to.includes("/sync"));
+            : CLIPBOARD_DEBUG_NAV_ITEMS;
 
   const selectDevPreviewWindowMode = useCallback(
     (mode: DevPreviewWindowMode) => {
@@ -582,17 +573,9 @@ function ProductAppShell(): JSX.Element {
         <Route path="/docs" element={<Navigate to="/main/docs" replace />} />
         <Route path="/main/*" element={<MainHostShell />} />
         <Route path="/panel/settings/*" element={<PanelHostSettingsPage />} />
-        {CLOUD_SYNC_UI_VISIBLE ? (
-          <Route path="/panel/sync" element={<CloudSyncPage embedInPanelHost />} />
-        ) : (
-          <Route path="/panel/sync/*" element={<Navigate to="/panel" replace />} />
-        )}
+        <Route path="/panel/sync/*" element={<Navigate to="/panel" replace />} />
         <Route path="/panel" element={<PanelPage />} />
-        {CLOUD_SYNC_UI_VISIBLE ? (
-          <Route path="/sync" element={<Navigate to="/main/sync" replace />} />
-        ) : (
-          <Route path="/sync/*" element={<Navigate to={MAIN_HOST_HOME_ROUTE} replace />} />
-        )}
+        <Route path="/sync/*" element={<Navigate to={MAIN_HOST_HOME_ROUTE} replace />} />
       </Route>
     </Routes>
   );

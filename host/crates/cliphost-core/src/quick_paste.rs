@@ -1,5 +1,4 @@
-//! Quick-paste chord / session machine aligned with
-//! `src/IntelliTools.ClipHost/Hosting/QuickPaste-commit-logic.md`.
+//! 便捷粘贴的组合键识别与会话状态机。
 
 use std::collections::HashSet;
 use std::time::Duration;

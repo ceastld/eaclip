@@ -177,12 +177,12 @@ Rust 路由与契约位于 [cliphost-bridge](../host/crates/cliphost-bridge/src/
 | `panel.move` | 移动面板子项到另一收藏夹 | `POST /api/panel/move` |
 | `panel.show` | 显示面板 Host 窗 | `POST /api/panel/show` |
 | `panel.contextMenu` | 显示面板上下文菜单 | `POST /api/panel/context-menu` |
-| `favor.cloudSync.status.get` | 收藏云同步状态 | `GET /api/clip/cloud-sync/favor/status` |
-| `favor.cloudSync.progress.get` | 云同步进度 | `GET /api/clip/cloud-sync/favor/progress` |
-| `favor.cloudSync.logs.get` | 云同步日志 | `GET /api/clip/cloud-sync/favor/logs` |
-| `favor.cloudSync.run` | 手动云同步 | `POST /api/clip/cloud-sync/favor/sync` |
-| `favor.cloudSync.cleanup` | 云同步清理 | `POST /api/clip/cloud-sync/favor/cleanup` |
-| `favor.cloudSync.purge` | 清空云端收藏同步数据 | `POST /api/clip/cloud-sync/favor/purge-cloud` |
+| `favor.cloudSync.status.get` | 兼容旧版收藏同步，固定返回已停用 | — |
+| `favor.cloudSync.progress.get` | 兼容旧版收藏同步，固定返回空闲 | — |
+| `favor.cloudSync.logs.get` | 兼容旧版收藏同步，固定返回空日志 | — |
+| `favor.cloudSync.run` | 旧版收藏同步已停用，返回错误 | — |
+| `favor.cloudSync.cleanup` | 旧版收藏同步已停用，不执行清理 | — |
+| `favor.cloudSync.purge` | 旧版收藏同步已停用，不删除数据 | — |
 | `clip.ui.pickFolder` | 系统文件夹选择对话框 | `POST /api/clip/ui/pick-folder` |
 | `clip.ui.pickFiles` | 系统文件多选对话框 | `POST /api/clip/ui/pick-files` |
 | `clip.ui.pickDirectories` | 系统文件夹多选对话框 | `POST /api/clip/ui/pick-directories` |

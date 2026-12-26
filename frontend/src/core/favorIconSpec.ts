@@ -14,7 +14,7 @@ export type ParsedFavorIconSpec = {
   url?: string;
 };
 
-/** Icons must exist in src/IntelliTools.IconPathData/IconSelection.txt (or embedded panel FA glyphs). */
+/** 默认图标须收录在 cliphost-core 的 fa_vector_data.rs 或前端的 panelFaGlyphs.ts 中。 */
 const DEFAULT_KIND_FA: Readonly<Record<string, string>> = {
   Text: "fa:Light_Text",
   File: "fa:Light_File",

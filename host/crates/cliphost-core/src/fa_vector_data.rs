@@ -1,5 +1,5 @@
 //! Generated from C# `EFontAwesomeIcon` + supplemental step icons.
-//! Do not edit by hand; run `uv run host/scripts/gen_fa_vector.py`.
+//! 数据由旧版生成器导出，构建时由 build.rs 分块压缩。
 
 pub(crate) struct FaEntry {
     pub icon: &'static str,

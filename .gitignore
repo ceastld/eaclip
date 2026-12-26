@@ -2,8 +2,6 @@
 .tmp/
 .dev/
 target/
-host/target/
-host-tauri/target/
 node_modules/
 frontend/dist/
 frontend/.intellitools-vite-dev.port

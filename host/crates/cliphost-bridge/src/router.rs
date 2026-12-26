@@ -179,12 +179,21 @@ fn dispatch(state: &HostState, method: &str, params: &Value) -> Result<Value, St
         HostBridgeMethods::PANEL_MOVE => state.panel_move(params),
         HostBridgeMethods::PANEL_SHOW => state.panel_show(params),
         HostBridgeMethods::PANEL_CONTEXT_MENU => state.panel_context_menu(params),
-        HostBridgeMethods::FAVOR_CLOUD_SYNC_STATUS_GET => Ok(state.cloud_status()),
-        HostBridgeMethods::FAVOR_CLOUD_SYNC_PROGRESS_GET => Ok(state.cloud_progress()),
-        HostBridgeMethods::FAVOR_CLOUD_SYNC_LOGS_GET => Ok(state.cloud_logs(params)),
-        HostBridgeMethods::FAVOR_CLOUD_SYNC_RUN => state.cloud_run(),
-        HostBridgeMethods::FAVOR_CLOUD_SYNC_CLEANUP => state.cloud_cleanup(),
-        HostBridgeMethods::FAVOR_CLOUD_SYNC_PURGE => state.cloud_purge(),
+        // 旧客户端仍会请求这些方法。仅保留响应格式，不启动同步或读写旧数据。
+        HostBridgeMethods::FAVOR_CLOUD_SYNC_STATUS_GET => Ok(serde_json::json!({
+            "rpcConnected": false, "cloudSyncHostEnabled": false,
+            "cloudSyncDisabledReason": HostState::LEGACY_SYNC_DISABLED, "hint": HostState::LEGACY_SYNC_DISABLED,
+            "autoSyncEnabled": false, "lastAutoSyncUtc": null, "status": null, "error": null
+        })),
+        HostBridgeMethods::FAVOR_CLOUD_SYNC_PROGRESS_GET => Ok(serde_json::json!({
+            "active": false, "operation": "", "phase": "", "message": "", "current": 0, "total": 0, "elapsedMs": 0
+        })),
+        HostBridgeMethods::FAVOR_CLOUD_SYNC_LOGS_GET => Ok(serde_json::json!({
+            "logFilePath": state.data_root().join("logs").join("cloud-sync.jsonl"), "entries": []
+        })),
+        HostBridgeMethods::FAVOR_CLOUD_SYNC_RUN
+        | HostBridgeMethods::FAVOR_CLOUD_SYNC_CLEANUP
+        | HostBridgeMethods::FAVOR_CLOUD_SYNC_PURGE => Err(HostState::LEGACY_SYNC_DISABLED.into()),
         HostBridgeMethods::CLIP_UI_PICK_FOLDER => state.pick_folder(params),
         HostBridgeMethods::CLIP_UI_PICK_FILES => state.pick_files(params),
         HostBridgeMethods::CLIP_UI_PICK_DIRECTORIES => state.pick_directories(params),
@@ -453,7 +462,7 @@ mod tests {
         for method in ["favor.cloudSync.run", "favor.cloudSync.cleanup", "favor.cloudSync.purge"] {
             let response = handle_request(&host, &serde_json::json!({"id":"cloud-gate","method":method,"params":{"confirmed":true}}).to_string());
             assert!(!response.ok, "{method}");
-            assert_eq!(response.error.unwrap().message, "云同步功能暂时下架。");
+            assert_eq!(response.error.unwrap().message, HostState::LEGACY_SYNC_DISABLED);
             assert!(response.result.is_none());
         }
         let response = handle_request(&host, r#"{"id":"cloud-status","method":"favor.cloudSync.status.get"}"#);
