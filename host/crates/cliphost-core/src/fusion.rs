@@ -1,6 +1,6 @@
-//! 截图操作由当前映像的短生命周期子进程承载。这里是所有 UI 和全局触发器的共同边界。
+//! 主窗口接收导航请求，后台截图线程独占原生消息泵和截图子进程。
 use crate::{host::HostState, i18n::tr};
-use std::process::Command;
+use std::sync::OnceLock;
 
 pub const RELEASES_URL: &str = "https://github.com/ceastld/eaclip/releases?q=fusion-v";
 pub const WORKER_ARG: &str = "--raishot-worker";
@@ -16,60 +16,56 @@ pub const ACTIONS: [&str; 9] = [
     "settings",
 ];
 
-fn worker_args(action: &str) -> Result<&'static [&'static str], String> {
+pub struct Runtime {
+    pub dispatch: fn(&str) -> Result<(), String>,
+    pub register_pin: fn(u32),
+}
+static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+
+pub fn install(runtime: Runtime) -> Result<(), String> {
+    RUNTIME.set(runtime).map_err(|_| "截图服务已启动".into())
+}
+pub(crate) fn register_pin(pid: u32) {
+    if let Some(runtime) = RUNTIME.get() {
+        (runtime.register_pin)(pid);
+    }
+}
+
+/// Only known destinations may be requested from a worker. The host applies its
+/// regular navigation and pending-save barrier even for external activations.
+pub fn destination(action: &str) -> Option<&'static str> {
     match action {
-        "capture" => Ok(&["--capture"]),
-        "fullscreen" => Ok(&["--fullscreen"]),
-        "all-screens" => Ok(&["--all-screens"]),
-        "record" => Ok(&["--record"]),
-        "ocr" => Ok(&["--ocr"]),
-        "pin" => Ok(&["--pin-clipboard"]),
-        "pins" => Ok(&["--settings", "--page", "pins"]),
-        "history" => Ok(&["--history"]),
-        "settings" => Ok(&["--settings", "--page", "settings"]),
-        _ => Err(tr("不支持的截图操作", "Unknown capture action").into()),
+        "history" | "gallery" => Some("shot-gallery"),
+        "pins" => Some("shot-pins"),
+        "settings" | "general" => Some("shot-general"),
+        "help" => Some("shot-help"),
+        "tools" => Some("shot-tools"),
+        "quick-actions" => Some("shot-quick-actions"),
+        "hotkeys" => Some("shot-hotkeys"),
+        _ => None,
     }
-}
-
-fn uses_screen(action: &str) -> bool {
-    matches!(
-        action,
-        "capture" | "fullscreen" | "all-screens" | "record" | "ocr"
-    )
-}
-
-fn start(action: &str, hide: &[isize]) -> Result<(), String> {
-    if action == "updates" {
-        return open::that_detached(RELEASES_URL).map_err(|err| err.to_string());
-    }
-    let args = worker_args(action)?;
-    let mut command = Command::new(std::env::current_exe().map_err(|err| err.to_string())?);
-    command.arg(WORKER_ARG).args(args);
-    if !hide.is_empty() {
-        command.env(
-            "EACLIP_HIDE_BEFORE_CAPTURE",
-            hide.iter()
-                .map(isize::to_string)
-                .collect::<Vec<_>>()
-                .join(","),
-        );
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let child = command.spawn().map_err(|err| err.to_string())?;
-    #[cfg(windows)]
-    unsafe {
-        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id());
-    }
-    drop(child);
-    Ok(())
 }
 
 impl HostState {
+    pub fn open_capture_page(&self, page: &str) {
+        if let Some(dest) = destination(page) {
+            self.show_web_route(&format!("/main/settings/{dest}"));
+        }
+    }
+
+    pub fn prepare_fusion_capture(&self) -> Result<(), String> {
+        let handles = self.fusion_window_handles();
+        self.window_hide();
+        self.dismiss_native_window("main");
+        self.dismiss_native_window("panel");
+        wait_for_windows(&handles)
+    }
+
     pub fn launch_fusion(&self, action: &str) -> Result<(), String> {
+        if destination(action).is_some() {
+            self.open_capture_page(action);
+            return Ok(());
+        }
         if crate::clipboard::is_headless() {
             return Err(tr(
                 "隔离预览不启动外部窗口",
@@ -77,16 +73,17 @@ impl HostState {
             )
             .into());
         }
-        let handles = if uses_screen(action) {
-            let handles = self.fusion_window_handles();
-            self.window_hide();
-            self.dismiss_native_window("main");
-            self.dismiss_native_window("panel");
-            Some(handles)
+        let result = if action == "updates" {
+            open::that_detached(RELEASES_URL).map_err(|err| err.to_string())
+        } else if let Some(runtime) = RUNTIME.get() {
+            (runtime.dispatch)(action)
         } else {
-            None
+            Err(tr(
+                "截图服务尚未就绪，请稍后重试。",
+                "Capture is not ready yet. Try again shortly.",
+            )
+            .into())
         };
-        let result = start(action, handles.as_ref().map_or(&[][..], |h| &h[..]));
         if let Err(message) = &result {
             self.show_host_toast(
                 message,
@@ -100,39 +97,34 @@ impl HostState {
     }
 }
 
-// 主进程的隐藏命令由 GPUI 事件循环异步完成。只在子进程等，避免阻塞绘制线程。
+// Wait on the resident's background thread so the GPUI thread can retire both windows.
 #[cfg(windows)]
-pub fn wait_until_hidden() -> Result<(), String> {
+fn wait_for_windows(handles: &[isize]) -> Result<(), String> {
     use std::time::{Duration, Instant};
     use windows::Win32::{
         Foundation::HWND, Graphics::Dwm::DwmFlush, UI::WindowsAndMessaging::IsWindowVisible,
     };
-    let Ok(raw) = std::env::var("EACLIP_HIDE_BEFORE_CAPTURE") else {
-        return Ok(());
-    };
-    let handles: Vec<_> = raw
-        .split(',')
-        .take(3)
-        .filter_map(|s| s.parse::<isize>().ok())
-        .filter(|h| *h != 0)
-        .collect();
     let started = Instant::now();
     while handles
         .iter()
-        .any(|h| unsafe { IsWindowVisible(HWND(*h as _)).as_bool() })
+        .any(|h| *h != 0 && unsafe { IsWindowVisible(HWND(*h as _)).as_bool() })
     {
         if started.elapsed() >= Duration::from_millis(1600) {
             return Err(tr(
-                "窗口尚未隐藏，请重试截图",
-                "Window still visible. Please try again.",
+                "请先保存或取消修改，再重试截图。",
+                "Apply or cancel pending changes before capturing.",
             )
             .into());
         }
-        std::thread::sleep(Duration::from_millis(12));
+        std::thread::sleep(Duration::from_millis(10));
     }
     unsafe {
         let _ = DwmFlush();
     }
+    Ok(())
+}
+#[cfg(not(windows))]
+fn wait_for_windows(_: &[isize]) -> Result<(), String> {
     Ok(())
 }
 
@@ -140,21 +132,24 @@ pub fn wait_until_hidden() -> Result<(), String> {
 mod tests {
     use super::*;
     #[test]
-    fn fusion_actions_are_distinct_and_unknown_input_cannot_start_capture() {
-        use std::collections::HashSet;
-        let args: HashSet<_> = ACTIONS
-            .map(|id| worker_args(id).unwrap())
-            .into_iter()
-            .collect();
-        assert_eq!(args.len(), ACTIONS.len());
-        for unknown in ["", "--capture", "--exit", "pin --settings", "updates"] {
-            assert!(worker_args(unknown).is_err());
+    fn fusion_routes_are_internal_and_distinct_from_capture_commands() {
+        assert_eq!(destination("history"), destination("gallery"));
+        assert_eq!(destination("pins"), Some("shot-pins"));
+        assert_eq!(destination("settings"), Some("shot-general"));
+        assert_eq!(destination("tools"), Some("shot-tools"));
+        assert_eq!(destination("quick-actions"), Some("shot-quick-actions"));
+        for name in [
+            "",
+            "capture",
+            "fullscreen",
+            "pin",
+            "record",
+            "ocr",
+            "quick:ocr-copy",
+            "--exit",
+            "../../data",
+        ] {
+            assert!(destination(name).is_none());
         }
-        assert!(uses_screen("record") && uses_screen("ocr"));
-        assert!(!uses_screen("pin") && !uses_screen("history"));
-        assert_eq!(
-            worker_args("pins").unwrap(),
-            ["--settings", "--page", "pins"]
-        );
     }
 }

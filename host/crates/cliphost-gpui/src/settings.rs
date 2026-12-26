@@ -130,6 +130,15 @@ const DEVICES_PAGE: &str = "devices";
 const UPDATE_PAGE: &str = "about";
 /// Unified main window pages hosted beside the settings categories.
 const HOME_PAGE: &str = "home";
+#[cfg(feature = "fusion")]
+#[path = "fusion_pages.rs"]
+mod fusion_pages;
+fn capture_page(id: &str) -> bool {
+    #[cfg(feature = "fusion")]
+    return fusion_pages::find(id).is_some();
+    #[cfg(not(feature = "fusion"))]
+    { let _ = id; false }
+}
 const LAN_PAGE: &str = "lan";
 const HELP_PAGE: &str = "help";
 /// Navigation entry for the retained text actions manager (`textAction`).
@@ -142,17 +151,21 @@ impl gpui::Global for SettingsRuntime {}
 
 /// Pages rendered by a dedicated native view instead of a schema form.
 fn native_settings_page(id: &str) -> bool {
-    matches!(id, DATA_PAGE | DEVICES_PAGE | UPDATE_PAGE | HOME_PAGE | HELP_PAGE | TEXT_ACTIONS_PAGE | "user")
+    capture_page(id) || matches!(id, DATA_PAGE | DEVICES_PAGE | UPDATE_PAGE | HOME_PAGE | HELP_PAGE | TEXT_ACTIONS_PAGE | "user")
 }
 
 /// Pages that fill the content area with their own toolbar and scrolling.
 fn full_bleed_settings_page(id: &str) -> bool {
-    matches!(id, HELP_PAGE | "user")
+    capture_page(id) || matches!(id, HELP_PAGE | "user")
 }
 
 fn settings_nav_group(id: &str) -> usize {
     match settings_navigation_id(id) {
         HOME_PAGE => 0,
+        #[cfg(feature = "fusion")]
+        "shot-gallery" | "shot-pins" | "shot-tools" | "shot-quick-actions" => 0,
+        #[cfg(feature = "fusion")]
+        "shot-capture" => 1,
         "global" | "trigger" | "clip" => 1,
         DATA_PAGE | HELP_PAGE | UPDATE_PAGE => 3,
         _ => 2,
@@ -170,6 +183,9 @@ fn settings_nav_group_label(group: usize) -> Option<&'static str> {
 
 fn settings_nav_order(id: &str) -> (usize, usize) {
     let order = match settings_page_id(id) {
+        HOME_PAGE => 0,
+        "shot-gallery" => 1, "shot-pins" => 2,
+        "shot-tools" => 3, "shot-quick-actions" => 4, "shot-capture" => 3,
         "clip" | "quickPaste" | DATA_PAGE => 0,
         "trigger" | "panel" | HELP_PAGE => 1,
         "global" | "menu_global" | UPDATE_PAGE => 2,
@@ -182,6 +198,8 @@ fn settings_nav_order(id: &str) -> (usize, usize) {
 
 /// Search metadata for main window pages, so one search finds tools and settings.
 fn main_page_search_schema(id: &str) -> Option<Value> {
+    #[cfg(feature = "fusion")]
+    if let Some(schema) = fusion_pages::schema(id) { return Some(schema); }
     let (label, fields) = match id {
         HOME_PAGE => (tr("首页", "Home"), json!([
             {"key":"alinko","label":tr("Alinko 账号", "Alinko account"),"description":"账号 登录 邮箱注册 登出 退出登录 身份 alinko account sign in sign out login register sign up"},
@@ -243,6 +261,8 @@ fn settings_page_id(config_id: &str) -> &str {
 }
 
 fn settings_navigation_id(config_id: &str) -> &str {
+    #[cfg(feature = "fusion")]
+    if let Some(page) = fusion_pages::find(config_id) { return page.parent; }
     match settings_page_id(config_id) {
         "user" => "menu_global",
         page => page,
@@ -335,6 +355,8 @@ fn settings_window_tokens(
 }
 
 fn settings_nav_icon(id: &str) -> &'static str {
+    #[cfg(feature = "fusion")]
+    if let Some(page) = fusion_pages::find(id) { return page.icon; }
     match id {
         "trigger" => "keyboard",
         "quickPaste" => "paste",
@@ -421,6 +443,13 @@ fn settings_pages(host: &HostState) -> Vec<(String, String)> {
         (HOME_PAGE.into(), tr("首页", "Home").into()),
         (TEXT_ACTIONS_PAGE.into(), tr("文本操作", "Text actions").into()),
     ]);
+    #[cfg(feature = "fusion")]
+    {
+        if let Some((_, label)) = pages.iter_mut().find(|(id,_)| id == HOME_PAGE) {
+            *label = tr("工作台", "Workspace").into();
+        }
+        pages.extend(fusion_pages::PAGES.iter().map(|p| (p.id.into(), p.title().into())));
+    }
     // Stable sort keeps linked forms beside their visible page.
     pages.sort_by_key(|(id, _)| settings_nav_order(id));
     pages
@@ -623,6 +652,7 @@ pub fn settings_page_from_route(route: &str) -> Option<String> {
         .strip_prefix("/main/settings")
         .or_else(|| path.strip_prefix("/settings"))?;
     let page = rest.trim_start_matches('/');
+    if capture_page(page) { return Some(page.to_string()); }
     if page.is_empty() {
         return Some("global".into());
     }
@@ -1582,6 +1612,8 @@ impl SettingsForm {
             })
             .collect::<Result<_, String>>()?;
         order_undo_values(&self.config_id, &mut plan, &self.undo_baseline);
+        #[cfg(feature = "fusion")]
+        self.check_embedded_undo(&plan)?;
         Ok(plan)
     }
 
@@ -5066,6 +5098,8 @@ pub struct SettingsWindow {
     webdav_observer: Option<Subscription>,
     update_page: Option<Entity<UpdateSettingsPage>>,
     update_observer: Option<Subscription>,
+    #[cfg(feature = "fusion")]
+    shot: Option<rustshot::embedded_view::Workspace>,
     home_page: Option<Entity<HomeSettingsPage>>,
     home_subscriptions: Vec<Subscription>,
     schemas: HashMap<String, Value>,
@@ -5319,6 +5353,7 @@ impl SettingsWindow {
         {
             return;
         }
+        if capture_page(&self.active) && !self.search_query.is_active() { return; }
         if self.active == "user" && !self.search_query.is_active() {
             if let Some(page) = &self.reopen_page {
                 if page.read(cx).has_overlay() {
@@ -5913,6 +5948,8 @@ impl SettingsWindow {
             webdav_page: None,
             #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
             webdav_observer: None,
+            #[cfg(feature = "fusion")]
+            shot: None,
             home_page: None,
             home_subscriptions: Vec::new(),
             device_sync_observer: None,
@@ -6081,6 +6118,8 @@ impl SettingsWindow {
     /// Creates or refreshes the dedicated native view while retaining its drafts.
     /// Pairing uses a settings-only entity; conversations stay beside history.
     fn ensure_native_page(&mut self, page: &str, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(feature = "fusion")]
+        if capture_page(page) { self.ensure_workspace(window,cx); return; }
         match page {
             "user" => self.ensure_reopen_page(window, cx),
             DEVICES_PAGE => self.ensure_devices_page(window, cx),
@@ -6509,6 +6548,14 @@ impl SettingsWindow {
             return;
         }
         self.deferred_search.take_when_ready(true);
+        #[cfg(feature = "fusion")]
+        if capture_page(&self.active) && !query.trim().is_empty() && !self.search_query.is_active() {
+            if !self.check_workspace_leave(window,cx) {
+                self.search_input.update(cx, |input,cx| input.set_text(String::new(), window,cx));
+                return;
+            }
+            if let Some(shot) = &mut self.shot { shot.suspend(window,cx); }
+        }
         if self.search_query.set_query(query) {
             self.window_message = None;
             self.cancel_super_menu_section_jump(cx);
@@ -6768,6 +6815,8 @@ impl SettingsWindow {
     }
 
     fn request_leave(&mut self, leave: SettingsLeave, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(feature = "fusion")]
+        if !self.closed && !self.check_workspace_leave(window,cx) { return; }
         if matches!(leave, SettingsLeave::Close { .. }) {
             self.retire_system_request();
         }
@@ -6917,6 +6966,10 @@ impl SettingsWindow {
         self.search_input
             .update(cx, |input, cx| input.set_read_only(false, cx));
         self.window_message = None;
+        #[cfg(feature = "fusion")]
+        if capture_page(&self.active) {
+            if let Some(shot) = &mut self.shot { shot.suspend(window,cx); }
+        }
         match leave {
             SettingsLeave::Select { page, section } => {
                 self.text_actions_manager = section == Some("text-actions");
@@ -7047,7 +7100,9 @@ impl Render for SettingsWindow {
         let matches = &self.search_results;
         let searching = self.search_query.is_active();
         // The text actions manager keeps `menu_global` as its form category.
-        let nav_active = if self.text_actions_manager { TEXT_ACTIONS_PAGE } else { self.active.as_str() }.to_string();
+        let nav_active = if self.text_actions_manager { TEXT_ACTIONS_PAGE }
+            else if capture_page(&self.active) { settings_navigation_id(&self.active) }
+            else { self.active.as_str() }.to_string();
         let full_bleed = !searching && (self.text_actions_manager || full_bleed_settings_page(&self.active));
         let sidebar_width = geometry.sidebar_width;
         let super_menu_visible = !searching && !self.text_actions_manager && self.active == "menu_global";
@@ -7261,11 +7316,11 @@ impl Render for SettingsWindow {
                         };
                         widgets::navigation_row(s)
                             // Reserve space for both child rows without moving the parent on click.
-                            .when(f32::from(window.viewport_size().height) < 672.,
+                            .when(cfg!(feature="fusion") || f32::from(window.viewport_size().height) < 672.,
                                 |row| row.min_h(px(34.)).py(px(5.)))
                             .id(nav_id.clone())
                             .when(active, |item| {
-                                item.bg(palette.control_hover).text_color(color(&t.text))
+                                item.bg(if cfg!(feature = "fusion") {palette.selected} else {palette.control_hover}).text_color(color(&t.text))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(widgets::navigation_marker(t))
                             })
@@ -7547,6 +7602,8 @@ impl Render for SettingsWindow {
                     );
                 }
             }
+        } else if capture_page(&self.active) {
+            // Render the live workspace below without a second scroll view.
         } else if self.active == UPDATE_PAGE {
             if let Some(page) = &self.update_page {
                 flow = flow.child(page.clone());
@@ -7756,6 +7813,10 @@ impl Render for SettingsWindow {
         } else {
             self.data_page.clone().map_or_else(|| div().into_any_element(), |page| page.into_any_element())
         });
+        #[cfg(feature = "fusion")]
+        let full_bleed_body = if let Some(page) = fusion_pages::find(&self.active).filter(|_| !searching) {
+            Some(self.shot_body(page, (f32::from(window.viewport_size().width)-sidebar_width).max(1.), window, cx))
+        } else { full_bleed_body };
         let content = if let Some(body) = full_bleed_body {
             rsx! { <div flex_1 min_w_0 h_full flex flex_col overflow_hidden /> }
                 .children(self.window_message.as_ref().map(|message| {

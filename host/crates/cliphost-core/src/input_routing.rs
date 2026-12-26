@@ -681,6 +681,23 @@ impl HostState {
         button: QuickPasteMouseButton,
         down: bool,
     ) -> bool {
+        self.input_side_button_with_foreground(inner, button, down, crate::window_menu::foreground_hwnd)
+    }
+
+    pub(super) fn input_side_button_with_foreground(
+        &self,
+        inner: &mut HostInner,
+        button: QuickPasteMouseButton,
+        down: bool,
+        foreground: impl Fn() -> isize,
+    ) -> bool {
+        // Let the focused recorder see the whole side-button chord. A press
+        // already owned by Quick paste must still receive its paired release.
+        if down && !inner.qp.mouse.is_held()
+            && inner.shortcut_recorder.upgrade().is_some_and(|r| r.active(foreground()))
+        {
+            return false;
+        }
         let released_mouse_session =
             matches!(inner.qp.hook_source, QuickPasteInputSource::Mouse(_))
                 && inner
@@ -700,7 +717,7 @@ impl HostState {
         let (verdict, action) = inner.qp.mouse.handle_button(button, down);
         match action {
             MouseGestureAction::Armed => {
-                inner.qp.mouse_press_foreground = crate::window_menu::foreground_hwnd();
+                inner.qp.mouse_press_foreground = foreground();
             }
             MouseGestureAction::Commit => {
                 let generation = inner.qp.hook_generation;

@@ -38,7 +38,7 @@ pub(crate) const TOOLS: [Tool; 9] = [
     tool!("ocr", "ocr", "识别文字", "OCR"),
     tool!("pin", "pin", "贴图", "Pin"),
     tool!("pins", "pins", "贴图管理", "Pins"),
-    tool!("history", "history", "截图历史", "History"),
+    tool!("history", "image", "图库", "Library"),
     tool!("settings", "gear", "截图设置", "Settings"),
 ];
 
@@ -62,6 +62,9 @@ impl Tool {
     }
 
     pub fn title(self) -> &'static str {
+        if self.action == "history" {
+            return Text("图库", "Library").get();
+        }
         self.binding()
             .map_or(Text("截图设置", "Capture settings"), |b| b.label)
             .get()
@@ -72,7 +75,15 @@ impl Tool {
     }
 
     pub fn shortcut(self, statuses: &Value) -> Option<String> {
-        shortcut(statuses, self.binding()?.key)
+        self.binding()
+            .and_then(|binding| shortcut(statuses, binding.key))
+            .or_else(|| {
+                if cfg!(test) || cliphost_core::is_headless() {
+                    None
+                } else {
+                    rustshot::embedded_resident::shortcut_label(self.action)
+                }
+            })
     }
 
     pub fn label(self, statuses: &Value, gap: &str) -> String {

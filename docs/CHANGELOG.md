@@ -4,6 +4,13 @@
 
 0.31.18、0.31.19、0.31.20、0.31.22、0.31.25、0.31.27、0.32.9 和 0.32.26 是未公开发布的候选版本，其内容分别由 0.31.21、0.31.23、0.31.26、0.31.28、0.32.10 和 0.32.27 承接，因此不单独列出。
 
+## 0.34.0 融合版（2026-12-26）
+
+[版本说明](../release-notes/fusion-v0.34.0.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/fusion-v0.34.0) · Windows x64
+
+- [工作台](fusion.md) 内可浏览图库、管理贴图、处理图片和运行快捷动作。各项截图设置与帮助直接在主窗口打开。
+- 保留现有键位，补充前缀键和鼠标组合、冲突检查、贴图恢复及快捷动作托盘菜单。
+
 ## 0.33.1 融合版（2026-12-26）
 
 [版本说明](../release-notes/fusion-v0.33.1.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/fusion-v0.33.1) · Windows x64

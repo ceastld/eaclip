@@ -1,0 +1,283 @@
+//! A single page directory drives navigation, search and embedded content.
+use super::*;
+use rustshot::embedded_view::Workspace;
+
+pub(super) struct Page {
+    pub id: &'static str,
+    pub parent: &'static str,
+    pub icon: &'static str,
+    title: [&'static str; 2],
+    keys: &'static str,
+}
+
+impl Page {
+    pub fn title(&self) -> &'static str {
+        tr(self.title[0], self.title[1])
+    }
+    pub fn route(&self) -> &'static str {
+        self.id.strip_prefix("shot-").expect("capture route")
+    }
+}
+
+macro_rules! page {
+    ($id:literal, $parent:literal, $icon:literal, $zh:literal, $en:literal, $keys:literal) => {
+        Page {
+            id: concat!("shot-", $id),
+            parent: $parent,
+            icon: $icon,
+            title: [$zh, $en],
+            keys: $keys,
+        }
+    };
+}
+
+#[rustfmt::skip]
+pub(super) const PAGES: &[Page] = &[
+    page!("gallery","shot-gallery","image","图库","Library","截图历史 图片库 录屏 视频 查看器 多选 筛选 最近 截屏 媒体 相册 library history capture recording video image viewer"),
+    page!("pins","shot-pins","pins","贴图管理","Pins","贴图 分组 穿透 恢复 锁定 重新打开 贴图工作区 显示器 pin groups workspace restore"),
+    page!("tools","shot-tools","grid","图片工具","Image tools","图片 对照 比较 拼图 拼接 转 PDF 批量导出 分割 取色 测量 识别条码 生成二维码 转 GIF 打开图片 视频 compare stitch split export merge barcode QR code measure"),
+    page!("quick-actions","shot-quick-actions","play","快捷动作","Quick actions","自定义 快捷动作 截图配方 识别并复制 快速保存 热键 快捷键 运行 quick action workflow recipe"),
+    page!("capture","shot-capture","capture","截图与标注","Capture","截图与标注 框选 放大镜 辅助线 自动吸附 完成动作 双击 编辑 capture selection magnifier annotation finish"),
+    page!("pin","shot-capture","pin","贴图","Pinning","贴图设置 边框 阴影 贴图比例 缩放 启动恢复 pinning restore zoom border shadow"),
+    page!("translation","shot-capture","ocr","翻译","Translate","翻译 OCR 识别 提供方 翻译引擎 图片翻译 译文 language translation text recognition provider"),
+    page!("save","shot-capture","folder-open","保存与输出","Output","保存与输出 保存位置 文件名 目录 格式 导出 模板 save naming folder path export output"),
+    page!("toolbar","shot-capture","sliders","工具栏","Toolbar","标注 工具栏顺序 按钮 分组 自定义 toolbar customization buttons layout"),
+    page!("general","shot-capture","settings","截图偏好","General","保存截图历史 在本机保留历史 theme appearance capture preferences archive"),
+    page!("hotkeys","trigger","keyboard","高级触发","Advanced triggers","截图快捷键 贴图热键 鼠标侧键 前缀键 滚轮 切换分组 触发器 CapsLock hotkeys shortcuts triggers mouse wheel prefix"),
+    page!("help","help","file","截图帮助","Capture help","截图操作 帮助与快捷键 录制标注 贴图操作 按键提示 操作说明 help keyboard guide"),
+];
+
+pub(super) fn find(id: &str) -> Option<&'static Page> {
+    PAGES.iter().find(|p| p.id == id)
+}
+
+pub(super) fn schema(id: &str) -> Option<Value> {
+    let page = find(id)?;
+    Some(
+        json!({"configLabel":page.title(),"fields":[{"key":page.route(),"label":page.title(),"description":page.keys}]}),
+    )
+}
+
+impl SettingsWindow {
+    pub(super) fn ensure_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shot.is_some() {
+            return;
+        }
+        let host = self.host.clone();
+        let mut workspace = Workspace::new(window, cx);
+        workspace.on_navigate(move |page| host.open_capture_page(page));
+        self.shot = Some(workspace);
+    }
+
+    pub(super) fn check_workspace_leave(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if find(&self.active).is_some() && self.shot.as_ref().is_some_and(|s| !s.can_leave(cx)) {
+            let error = tr(
+                "请先保存或取消当前编辑，或关闭图片工具。",
+                "Apply or cancel your changes, or close the image tool first.",
+            )
+            .to_owned();
+            self.window_message = Some(error.clone());
+            self.pending_route = None;
+            self.resolve_close(Err(error));
+            self.retain_save_error(window);
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn shot_body(
+        &mut self,
+        page: &'static Page,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.tokens.theme(self.dark);
+        let palette = self.palette(theme);
+        let title = color(&theme.text);
+        let muted = color(&theme.text_secondary);
+        let accent = color(&theme.accent);
+        let mut column = div()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden();
+        let tab = |key: &'static str, label: &'static str| {
+            let active = page.id == key;
+            div()
+                .id(SharedString::from(format!("section-{key}")))
+                .flex_none()
+                .min_h(px(31.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .rounded(px(7.))
+                .text_size(px(13.))
+                .text_color(muted)
+                .when(active, |d| {
+                    d.bg(palette.selected)
+                        .text_color(title)
+                        .font_weight(FontWeight::SEMIBOLD)
+                })
+                .when(!active, |d| {
+                    d.cursor_pointer()
+                        .hover(move |d| d.bg(palette.control_hover))
+                })
+                .child(label)
+                .on_click(cx.listener(move |this, _, window, cx| this.navigate(key, window, cx)))
+        };
+        let strip = div()
+            .w_full()
+            .flex_none()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(3.))
+            .px(px(16.))
+            .py(px(9.))
+            .border_b_1()
+            .border_color(palette.row_border);
+        if page.parent == "shot-capture" {
+            column = column.child(
+                strip
+                    .children(
+                        PAGES
+                            .iter()
+                            .filter(|p| p.parent == "shot-capture")
+                            .map(|p| {
+                                tab(
+                                    p.id,
+                                    match p.id {
+                                        "shot-capture" => tr("截图", "Capture"),
+                                        "shot-general" => tr("常规", "General"),
+                                        _ => p.title(),
+                                    },
+                                )
+                            }),
+                    )
+                    .child(tab("shot-help", tr("帮助", "Help"))),
+            );
+        } else if page.id == "shot-hotkeys" || page.id == "shot-help" {
+            let (target, name) = if page.id == "shot-hotkeys" {
+                ("trigger/capture", tr("快捷键与唤起", "Shortcuts"))
+            } else {
+                ("shot-capture", tr("截图与标注", "Capture"))
+            };
+            column = column.child(
+                strip.child(
+                    div()
+                        .id("shot-return")
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_color(accent)
+                        .text_size(px(13.))
+                        .py(px(5.))
+                        .child(
+                            svg()
+                                .path(
+                                    self.tokens
+                                        .icons
+                                        .get("chevron-left")
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                )
+                                .size(px(14.))
+                                .text_color(accent),
+                        )
+                        .child(name)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.navigate(target, window, cx)
+                        })),
+                ),
+            );
+        }
+        let page_view = self
+            .shot
+            .as_mut()
+            .expect("initialized capture workspace")
+            .panel(
+                page.route(),
+                self.dark,
+                cliphost_core::i18n::is_english(),
+                width,
+                window,
+                cx,
+            );
+        column
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(page_view),
+            )
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fusion_native_pages_share_navigation_and_search() {
+        let mut unique = HashSet::new();
+        for page in PAGES {
+            assert!(unique.insert(page.id));
+            assert!(Workspace::accepts(page.route()), "{}", page.id);
+            assert_eq!(
+                settings_page_from_route(&format!("/main/settings/{}", page.id)).as_deref(),
+                Some(page.id)
+            );
+            assert!(native_settings_page(page.id) && full_bleed_settings_page(page.id));
+            assert!(sidebar_settings_page(page.parent));
+            assert_eq!(settings_navigation_id(page.id), page.parent);
+            assert!(main_page_search_schema(page.id).is_some());
+        }
+        for action in [
+            "gallery",
+            "history",
+            "pins",
+            "settings",
+            "general",
+            "tools",
+            "quick-actions",
+            "help",
+            "hotkeys",
+        ] {
+            assert!(find(cliphost_core::fusion::destination(action).unwrap()).is_some());
+        }
+        let mut index = SettingsSearchIndex::default();
+        for page in PAGES {
+            index.upsert(page.id, page.title(), &schema(page.id).unwrap());
+        }
+        let order = PAGES.iter().map(|p| p.id.to_string()).collect::<Vec<_>>();
+        for (term, dest) in [
+            ("拼接", "shot-tools"),
+            ("PDF", "shot-tools"),
+            ("翻译引擎", "shot-translation"),
+            ("CapsLock", "shot-hotkeys"),
+            ("截图历史", "shot-gallery"),
+        ] {
+            assert!(
+                index
+                    .matches(term, &order)
+                    .iter()
+                    .any(|item| item.config_id == dest),
+                "{term}"
+            );
+        }
+    }
+}

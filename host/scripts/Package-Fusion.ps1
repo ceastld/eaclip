@@ -97,7 +97,9 @@ Copy-Item -LiteralPath (Join-Path $root 'host/vendor/gpui/LICENSE-APACHE') -Dest
 EaClip 融合版 $Version · Windows x64
 
 请先退出独立版 EaClip，再启动 cliphost-app.exe。两个版本共用剪贴板数据和单实例。
-截图沿用 RaiShot 图库和偏好。可退出独立版 RaiShot，避免触发键冲突。
+点剪贴板底部齿轮或运行 cliphost-app.exe --workspace 打开工作台。
+从左侧打开图库、贴图管理、图片工具和快捷动作，在「快捷键与唤起 → 截图与录屏」中配置触发方式。
+沿用 RaiShot 图库和偏好，独立版热键不会自动启用。建议先退出独立版 RaiShot。
 请保留整个文件夹。已包含 VC++ 和 ONNX Runtime，OCR 模型首次使用时按需下载。
 
 版本与问题反馈 https://github.com/ceastld/eaclip

@@ -71,6 +71,8 @@ impl TriggerTab {
 pub(super) struct Capture {
     key: String,
     receipt: Arc<Recording>,
+    #[cfg(feature = "fusion")]
+    _embedded: Option<rustshot::embedded_triggers::Recording>,
 }
 
 impl std::ops::Deref for Capture {
@@ -239,7 +241,8 @@ impl SettingsForm {
                 .justify_center()
                 .when(narrow, |chip| chip.px(px(3.)).flex_basis(px(72.)))
                 .when(tab == self.trigger_tab, |chip| {
-                    chip.bg(palette.selected).border_color(palette.selected_border)
+                    chip.bg(palette.selected)
+                        .border_color(palette.selected_border)
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.trigger_tab_focus.focus(window);
@@ -249,18 +252,49 @@ impl SettingsForm {
         let help = match self.trigger_tab {
             TriggerTab::Keyboard => tr("点按组合键即可修改。Esc 取消，Backspace 清除。", "Select a shortcut to change it. Esc cancels, Backspace clears."),
             #[cfg(feature = "fusion")]
-            TriggerTab::Capture => tr("截图快捷键默认留空。点按录入，Esc 取消，Backspace 清除。", "Capture shortcuts start unassigned. Select to record. Esc cancels, Backspace clears."),
+            TriggerTab::Capture => tr("点按录入，Backspace 清除。在高级触发中可为同一操作添加前缀键或鼠标组合。", "Select to record, Backspace to clear. Add prefix keys or mouse combinations for the same action in Advanced triggers."),
             TriggerTab::Gestures => tr("选择如何用鼠标或输入文字唤起工具。", "Choose how mouse gestures and typed text open tools."),
             TriggerTab::Window => tr("这些设置只影响剪贴板窗口。", "These options apply to the clipboard window."),
         };
-        div()
+        let header = div()
             .w_full()
             .flex_none()
             .flex()
             .flex_col()
             .gap(px(8.))
             .child(tabs)
-            .child(widgets::description(palette).child(help))
+            .child(widgets::description(palette).child(help));
+        #[cfg(feature = "fusion")]
+        let header = header.when(self.trigger_tab == TriggerTab::Capture, |header| {
+            let links = [
+                (
+                    "/main/settings/shot-hotkeys",
+                    tr("高级触发", "Advanced triggers"),
+                ),
+                (
+                    "/main/settings/shot-quick-actions",
+                    tr("快捷动作", "Quick actions"),
+                ),
+            ];
+            header.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .children(links.into_iter().map(|(route, name)| {
+                        self.chip(route.into(), name.into(), false, false, t, cx)
+                            .text_color(color(&t.accent))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.leave_locked {
+                                    this.capture = None;
+                                    this.host.show_web_route(route);
+                                    cx.notify();
+                                }
+                            }))
+                    })),
+            )
+        });
+        header
     }
 
     pub(super) fn local_shortcuts(&self, t: &ThemeTokens) -> gpui::Div {
@@ -312,9 +346,13 @@ impl SettingsForm {
         #[cfg(not(windows))]
         let hwnd = 0;
         self.trigger_issue = None;
+        // Drop previous subscriptions before arming the new recording on the same HWND.
+        self.capture = None;
         self.capture = Some(Capture {
             key: key.to_owned(),
             receipt: self.host.begin_shortcut_recording(hwnd),
+            #[cfg(feature = "fusion")]
+            _embedded: rustshot::embedded_triggers::Recording::begin(hwnd),
         });
         window.focus(&self.capture_focus);
         cx.notify();
@@ -348,12 +386,40 @@ impl SettingsForm {
         }
     }
 
+    // Undo bypasses the editor. Re-check the whole plan before enqueuing
+    // any changes, including a key reassigned on the advanced page.
+    #[cfg(feature = "fusion")]
+    pub(super) fn check_embedded_undo(&self, plan: &[(String, Value, bool)]) -> Result<(), String> {
+        if matches!(
+            self.config_id.as_str(),
+            "trigger" | "quickPaste" | "hotkeys"
+        ) {
+            for (key, value, write) in plan {
+                if *write {
+                    crate::host_fusion_triggers::validate(key, value)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_shortcut_edit(
         &mut self,
         key: &str,
         value: &Value,
         cx: &mut Context<Self>,
     ) -> bool {
+        #[cfg(feature = "fusion")]
+        if let Err(message) = crate::host_fusion_triggers::validate(key, value) {
+            if key == "MouseWheelTrigger" {
+                self.host
+                    .show_host_toast(&message, "warning", None, Some(4200), None);
+            } else {
+                self.trigger_issue = Some((key.to_owned(), message));
+            }
+            cx.notify();
+            return false;
+        }
         if global_hotkey::shortcut(key).is_none() {
             return true;
         }

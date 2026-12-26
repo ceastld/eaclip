@@ -9,14 +9,29 @@ pub struct DesignAssets;
 
 impl AssetSource for DesignAssets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
-        Ok(embedded_asset(path).map(Cow::Borrowed))
+        if let Some(bytes) = embedded_asset(path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
+        }
+        #[cfg(feature = "fusion")]
+        return rustshot::embedded_view::IconAssets.load(path);
+        #[cfg(not(feature = "fusion"))]
+        Ok(None)
     }
 
     fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
-        Ok(ASSET_NAMES
+        let names = ASSET_NAMES
             .iter()
             .filter(|name| name.starts_with(path))
             .map(|name| SharedString::from(*name))
-            .collect())
+            .collect::<Vec<_>>();
+        #[cfg(feature = "fusion")]
+        let names = {
+            let mut merged = names;
+            merged.extend(rustshot::embedded_view::IconAssets.list(path)?);
+            merged.sort_unstable();
+            merged.dedup();
+            merged
+        };
+        Ok(names)
     }
 }

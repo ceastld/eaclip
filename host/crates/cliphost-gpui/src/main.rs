@@ -386,6 +386,13 @@ fn run() -> Result<(), String> {
     } else {
         None
     };
+    #[cfg(feature = "fusion")]
+    if options.test_instance || options.script_test_instance || options.headless {
+        if let Some(root) = options.data_root.as_ref() {
+            std::env::set_var("RUSTSHOT_DATA_DIR", root.join("capture"));
+            std::env::set_var("RUSTSHOT_QA_NO_RESIDENT_NOTIFY", "1");
+        }
+    }
     startup_diagnostics::phase("native_host.open");
     let service = if options.fixture {
         None
@@ -488,6 +495,11 @@ fn run() -> Result<(), String> {
     let running_service = service.clone();
     // Retain the tray worker even when its icon starts hidden: the worker
     // applies later visibility preferences without restarting the host.
+    #[cfg(feature = "fusion")]
+    let capture_service = match &service {
+        Some(service) if !service.isolated() => Some(fusion_worker::attach(service.state())?),
+        _ => None,
+    };
     startup_diagnostics::phase("tray.start");
     let _tray = match &service {
         Some(service) if !service.isolated() => Some(TrayGuard::start(&service.state())?),
@@ -666,6 +678,8 @@ fn run() -> Result<(), String> {
             .detach();
         }
     });
+    #[cfg(feature = "fusion")]
+    drop(capture_service);
     startup_diagnostics::phase("native_host.shutdown");
     if let Some(service) = service {
         service.shutdown();

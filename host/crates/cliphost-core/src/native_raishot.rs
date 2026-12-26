@@ -489,6 +489,8 @@ mod native {
             .name("clip-raishot".into())
             .spawn(move || {
                 let _program_guard = guard;
+                #[cfg(feature = "fusion")]
+                let pin = transfer.mode == Mode::Pin;
                 let launch = transfer.checked_command(&host, &request, &exe).and_then(
                     |(mut command, snapshot)| {
                         command
@@ -503,6 +505,8 @@ mod native {
                         let _ = sent.send(Err(error));
                     }
                     Ok((mut child, _snapshot)) => {
+                        #[cfg(feature = "fusion")]
+                        if pin { crate::fusion::register_pin(child.id()); }
                         #[cfg(feature = "fusion")]
                         unsafe {
                             let _ =

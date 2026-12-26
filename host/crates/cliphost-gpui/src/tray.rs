@@ -98,6 +98,8 @@ mod win {
     const TRIGGERS: usize = 10;
     #[cfg(feature = "fusion")]
     const FIRST_TOOL: usize = 20;
+    #[cfg(feature = "fusion")]
+    const FIRST_EXTRA: usize = 100;
     const LANGUAGE_TIMER: usize = 1;
 
     fn tooltip() -> &'static str {
@@ -273,7 +275,11 @@ mod win {
     }
 
     #[cfg(feature = "fusion")]
-    unsafe fn append_capture_tools(menu: HMENU, host: &HostState) -> Result<(), String> {
+    unsafe fn append_capture_tools(
+        menu: HMENU,
+        host: &HostState,
+        extras: &mut Vec<String>,
+    ) -> Result<(), String> {
         let statuses = host.hotkey_binding_statuses();
         let tools = crate::fusion_tools::TOOLS;
         let label = |text: &str| text.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
@@ -293,8 +299,93 @@ mod win {
                 AppendMenuW(submenu, MF_SEPARATOR, 0, None).map_err(|error| error.to_string())?;
             }
             let item = label(&tool.label(&statuses, "\t"));
-            AppendMenuW(submenu, MF_STRING, FIRST_TOOL + index, PCWSTR(item.as_ptr()))
-                .map_err(|error| error.to_string())?;
+            AppendMenuW(
+                submenu,
+                MF_STRING,
+                FIRST_TOOL + index,
+                PCWSTR(item.as_ptr()),
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        for (action, zh, en) in [
+            ("tools", "图片工具", "Image tools"),
+            ("help", "截图帮助", "Capture help"),
+        ] {
+            let text = label(tr(zh, en));
+            AppendMenuW(
+                submenu,
+                MF_STRING,
+                FIRST_EXTRA + extras.len(),
+                PCWSTR(text.as_ptr()),
+            )
+            .map_err(|error| error.to_string())?;
+            extras.push(action.to_string());
+        }
+        let pins = [
+            ("pin-file", "打开图片贴图…", "Pin file…"),
+            (
+                "pin-restore",
+                "恢复最近关闭的贴图",
+                "Restore last closed pin",
+            ),
+            (
+                "pin-toggle",
+                "显示或隐藏当前分组",
+                "Show or hide current group",
+            ),
+            ("pin-previous", "上一个分组", "Previous group"),
+            ("pin-next", "下一个分组", "Next group"),
+            ("pin-interact", "恢复贴图交互", "Restore interaction"),
+            ("pin-show-all", "显示全部贴图", "Show all pins"),
+            ("pin-hide-all", "隐藏全部贴图", "Hide all pins"),
+            ("pin-close-all", "关闭全部贴图", "Close all pins"),
+            ("pins", "贴图管理", "Manage pins"),
+        ]
+        .into_iter()
+        .map(|(action, zh, en)| (action.into(), tr(zh, en).to_string()))
+        .collect::<Vec<_>>();
+        let mut recipes = rustshot::embedded_resident::quick_actions()
+            .into_iter()
+            .map(|(id, title)| (format!("quick:{id}"), title))
+            .collect::<Vec<_>>();
+        recipes.push((
+            "quick-actions".into(),
+            tr("管理快捷动作…", "Manage actions…").into(),
+        ));
+        for (title, actions) in [
+            (tr("贴图", "Pins"), pins),
+            (tr("快捷动作", "Quick actions"), recipes),
+        ] {
+            let sub = CreatePopupMenu().map_err(|e| e.to_string())?;
+            let title = label(title);
+            if let Err(err) = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(title.as_ptr())) {
+                let _ = DestroyMenu(sub);
+                return Err(err.to_string());
+            }
+            for (index, (action, title)) in actions.into_iter().enumerate() {
+                if index > 0
+                    && matches!(
+                        action.as_str(),
+                        "pin-toggle" | "pin-show-all" | "pins" | "quick-actions"
+                    )
+                {
+                    AppendMenuW(sub, MF_SEPARATOR, 0, None).map_err(|e| e.to_string())?;
+                }
+                let mut title = title.replace('&', "&&").replace(['\r', '\n', '\t'], " ");
+                if let Some(key) = rustshot::embedded_resident::shortcut_label(&action) {
+                    title.push('\t');
+                    title.push_str(&key);
+                }
+                let text = label(&title);
+                AppendMenuW(
+                    sub,
+                    MF_STRING,
+                    FIRST_EXTRA + extras.len(),
+                    PCWSTR(text.as_ptr()),
+                )
+                .map_err(|e| e.to_string())?;
+                extras.push(action);
+            }
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, None).map_err(|error| error.to_string())
     }
@@ -316,6 +407,8 @@ mod win {
         };
         let target = cliphost_core::input_target::InputTarget::capture(external).ok();
         let menu = CreatePopupMenu().map_err(|error| error.to_string())?;
+        #[cfg(feature = "fusion")]
+        let mut extra_actions = Vec::new();
         let result = (|| {
             for (id, zh, en) in [
                 (MAIN, "打开主窗口", "Open main window"),
@@ -333,7 +426,7 @@ mod win {
                     .map_err(|error| error.to_string())?;
                 #[cfg(feature = "fusion")]
                 if id == SHOW {
-                    append_capture_tools(menu, &state.host)?;
+                    append_capture_tools(menu, &state.host, &mut extra_actions)?;
                 }
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, None).map_err(|error| error.to_string())?;
@@ -357,14 +450,16 @@ mod win {
             .0 as usize;
             let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             #[cfg(feature = "fusion")]
-            if let Some(tool) = action.checked_sub(FIRST_TOOL).and_then(|index| crate::fusion_tools::TOOLS.get(index).copied()) {
+            if let Some(action) = action.checked_sub(FIRST_TOOL)
+                .and_then(|index| crate::fusion_tools::TOOLS.get(index).map(|tool| tool.action))
+                .or_else(|| action.checked_sub(FIRST_EXTRA).and_then(|index|extra_actions.get(index).map(String::as_str))) {
                 // A screenshot doesn't require a paste destination. An elevated
                 // foreground may refuse activation without blocking capture.
                 if IsWindow(Some(foreground)).as_bool() {
                     let _ = SetForegroundWindow(foreground);
                 }
                 state.host.notify_accessibility_foreground();
-                return state.host.launch_fusion(tool.action);
+                return state.host.launch_fusion(action);
             }
             if action != EXIT {
                 if foreground.0 as isize == external {

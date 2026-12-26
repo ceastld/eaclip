@@ -332,3 +332,51 @@ fn shortcut_recording_passes_quick_paste_only_in_the_editor_and_releases_on_drop
         assert_eq!(calls.load(Ordering::Acquire), 0);
     }
 }
+
+#[cfg(feature = "fusion")]
+#[test]
+fn fusion_validates_normalized_bindings_before_committing_a_batch() {
+    let (_directory, host, _) = fixture();
+    let snapshot = || {
+        let (keys, wheel) = host.fusion_shortcut_reservations();
+        (keys.into_iter().map(|(_, chord)| chord).collect::<Vec<_>>(), wheel)
+    };
+    let previous = snapshot();
+    host.set_fusion_shortcut_validator(|key, _| Err(key.to_owned()));
+    for (values, key) in [
+        (json!({"HotkeyCaptureHistory": "Alt+F7", "MouseWheelTrigger": "x1"}), "HotkeyCaptureHistory"),
+        (json!({"HotkeyShowClipboard": "Ctrl+F9"}), "HotkeyClipToggle"),
+        (json!({"MouseWheelTrigger": "x2"}), "MouseWheelTrigger"),
+        (json!({"UseWinVShortcut": true}), "UseWinVShortcut"),
+    ] {
+        let update = json!({"configId": "trigger", "values": values});
+        assert_eq!(host.settings_form_update(&update).unwrap_err(), key);
+        assert_eq!(snapshot(), previous);
+    }
+}
+
+#[test]
+fn focused_recorder_reserves_side_button_but_does_not_steal_pending_release() {
+    #[cfg(windows)]
+    let _input_globals = crate::hooks::input_globals_test::exclusive();
+    let (_directory, host, calls) = fixture();
+    let button = QuickPasteMouseButton::X1;
+    let recording = host.begin_shortcut_recording(77);
+    let mut inner = host.inner.lock();
+    inner.qp.mouse.configure(Some(button));
+    for down in [true, false] {
+        assert!(!host.input_side_button_with_foreground(&mut inner, button, down, || 77));
+        assert!(!inner.qp.mouse.is_held());
+    }
+    assert!(!host.input_side_button_with_foreground(&mut inner, button, true, || 78));
+    assert!(inner.qp.mouse.is_held());
+    let _ = inner.qp.mouse.handle_wheel(-120);
+    inner.qp.mouse.cancel();
+    assert!(host.input_side_button_with_foreground(&mut inner, button, false, || 77));
+    assert!(!inner.qp.mouse.is_held());
+    drop(recording);
+    assert!(!host.input_side_button_with_foreground(&mut inner, button, true, || 77));
+    assert!(inner.qp.mouse.is_held());
+    assert!(!host.input_side_button_with_foreground(&mut inner, button, false, || 77));
+    assert_eq!(calls.load(Ordering::Acquire), 0);
+}

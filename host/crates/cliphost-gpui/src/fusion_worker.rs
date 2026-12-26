@@ -33,9 +33,7 @@ pub(super) fn dispatch() -> Option<ExitCode> {
     let Ok(args) = args else {
         return Some(ExitCode::FAILURE);
     };
-    let result = fusion::wait_until_hidden()
-        .map_err(Box::<dyn std::error::Error>::from)
-        .and_then(|_| rustshot::embedded::run(&args));
+    let result = rustshot::embedded::run(&args);
     Some(match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -59,4 +57,87 @@ fn check() -> Result<(), Box<dyn std::error::Error>> {
         return Err("截图工作进程自检失败".into());
     }
     Ok(())
+}
+
+pub(super) fn attach(
+    host: std::sync::Arc<cliphost_core::HostState>,
+) -> Result<rustshot::embedded_resident::Guard, String> {
+    use rustshot::embedded_resident as resident;
+    cliphost_gpui::host_fusion_triggers::install(&host);
+    let routing = std::sync::Arc::downgrade(&host);
+    let capture = routing.clone();
+    let feedback = routing.clone();
+    let guard = resident::start(
+        move |name| {
+            if let Some(host) = routing.upgrade() {
+                host.open_capture_page(name);
+            }
+        },
+        move || {
+            capture
+                .upgrade()
+                .ok_or_else(|| "宿主已退出".to_string())?
+                .prepare_fusion_capture()
+        },
+        move |message, failed| {
+            if let Some(host) = feedback.upgrade() {
+                host.show_host_toast(
+                    message,
+                    if failed { "error" } else { "success" },
+                    None,
+                    Some(if failed { 4800 } else { 2300 }),
+                    None,
+                );
+            }
+        },
+    )?;
+    fusion::install(fusion::Runtime {
+        dispatch: resident::dispatch,
+        register_pin: resident::register_pin,
+    })?;
+    Ok(guard)
+}
+
+/// 跟热键验收一样，只在单独的测试进程、空配置下启动真实的消息线程。
+#[cfg(test)]
+#[test]
+#[ignore = "requires an isolated Windows process"]
+fn fusion_resident_round_trip() {
+    use rustshot::embedded_resident as resident;
+    use std::{sync::mpsc, time::Duration};
+    assert_eq!(
+        std::env::var("CLIPHOST_RUN_RESIDENT_TEST").as_deref(),
+        Ok("1")
+    );
+    let root = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::channel();
+    // 该用例使用 --exact 单独运行，在创建事件线程之前设置配置路径。
+    unsafe {
+        std::env::set_var("RUSTSHOT_DATA_DIR", root.path());
+        std::env::set_var("RUSTSHOT_QA_NO_RESIDENT_NOTIFY", "1");
+        std::env::set_var("RUSTSHOT_CAPTURE_STANDBY", "0");
+    }
+    let guard = resident::start(
+        move |page| {
+            let _ = tx.send(page);
+        },
+        || Err("Unexpected capture during navigation".into()),
+        |_, _| {},
+    )
+    .unwrap();
+    assert!(resident::quick_actions()
+        .iter()
+        .any(|(id, _)| id == "ocr-copy"));
+    assert!(resident::dispatch("quick:missing").is_err());
+    for (action, page) in [
+        ("history", "gallery"),
+        ("pins", "pins"),
+        ("settings", "general"),
+    ] {
+        resident::dispatch(action).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(4)).unwrap(), page);
+        assert!(fusion::destination(page).is_some());
+    }
+    drop(guard);
+    assert!(resident::dispatch("history").is_err());
 }

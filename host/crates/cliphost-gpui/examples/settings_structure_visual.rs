@@ -56,6 +56,7 @@ mod fixture {
         report: Option<PathBuf>,
         super_menu_scenario: bool,
         clipboard_scenario: bool,
+        fusion_scenario: bool,
         lan_enabled: bool,
         lan_running_fixture: bool,
     }
@@ -77,6 +78,7 @@ mod fixture {
                 report: None,
                 super_menu_scenario: false,
                 clipboard_scenario: false,
+                fusion_scenario: false,
                 lan_enabled: false,
                 lan_running_fixture: false,
             };
@@ -108,7 +110,9 @@ mod fixture {
                             options.page.as_str(),
                             "global" | "trigger" | "trigger/gestures" | "trigger/window" | "trigger/keyboard" | "onboarding" | "quickPaste" | "clip" | "panel" | "user" | "menu_global" | "menu_file" | "textAction" | "deviceSync"
                                 | "home" | "devices" | "lan" | "textActions" | "dataLocation" | "help" | "about"
-                        ) && !(cfg!(feature = "fusion") && options.page == "trigger/capture") {
+                        ) && !(cfg!(feature = "fusion") && (options.page == "trigger/capture" ||
+                            (options.page.starts_with("shot-") && cliphost_gpui::settings::settings_page_from_route(
+                                &format!("/main/settings/{}", options.page)).is_some()))) {
                             bail!("--page requires global, trigger, trigger/keyboard, trigger/capture (fusion), trigger/gestures, trigger/window, onboarding, quickPaste, clip, panel, user, menu_global, menu_file, textAction, deviceSync, home, devices, lan, textActions, dataLocation, help or about");
                         }
                     }
@@ -116,7 +120,8 @@ mod fixture {
                         match args.next().as_deref() {
                             Some("super-menu") => options.super_menu_scenario = true,
                             Some("clipboard") => options.clipboard_scenario = true,
-                            _ => bail!("--scenario requires super-menu or clipboard"),
+                            Some("fusion") if cfg!(feature="fusion") => options.fusion_scenario = true,
+                            _ => bail!("--scenario requires super-menu, clipboard or fusion (fusion builds)"),
                         }
                     }
                     "--lan-enabled" => {
@@ -172,7 +177,8 @@ mod fixture {
                             Some(args.next().context("--report requires a path")?.into());
                     }
                     "--help" | "-h" => {
-                        println!("settings_structure_visual --theme light|dark --language zh-CN|en --page global|trigger|trigger/keyboard|trigger/capture (fusion)|trigger/gestures|trigger/window|onboarding|quickPaste|clip|panel|user|menu_global|menu_file|textAction|deviceSync|home|devices|lan|textActions|dataLocation|help|about --width 640 --height 600 --expand ClipListLayoutDensity --query font --choice ShowWindowLocation --scroll-y 300 --scroll-after-open 350 --exit-after-ms 10000 --report .tmp/report.json");
+                        println!("settings_structure_visual --theme light|dark --language zh-CN|en --page home|shot-gallery|shot-tools|shot-pins|shot-capture|shot-quick-actions|global|trigger|trigger/keyboard|trigger/capture (fusion)|trigger/gestures|trigger/window|onboarding|quickPaste|clip|panel|user|menu_global|menu_file|textAction|deviceSync|home|devices|lan|textActions|dataLocation|help|about --width 640 --height 600 --expand ClipListLayoutDensity --query font --choice ShowWindowLocation --scroll-y 300 --scroll-after-open 350 --exit-after-ms 10000 --report .tmp/report.json");
+                        println!("--scenario fusion checks real workbench clicks and capture settings routes in one 1000x730 window.");
                         println!("--scenario clipboard probes the 900x640 Chinese clipboard settings with in-window clicks, keys and search.");
                         println!("--scenario super-menu --page menu_global --exit-after-ms 20000 verifies real tab clicks, rapid navigation, a pixel wheel and retained forms across old menu routes.");
                         println!("--lan-enabled enables only this fresh disposable host's LAN configuration for pairing-code rendering; no network host or discovery service is started (Windows only).");
@@ -188,6 +194,15 @@ mod fixture {
             }
             if options.scroll_after_open.is_some() && options.choice.is_none() {
                 bail!("--scroll-after-open requires --choice");
+            }
+            if options.fusion_scenario {
+                ensure!(!options.super_menu_scenario && !options.clipboard_scenario &&
+                    options.choice.is_none() && options.query.is_none() && options.expand.is_none());
+                options.page = "home".into();
+                options.language = LanguageMode::Chinese;
+                options.width = 1000.;
+                options.height = 730.;
+                options.exit_after_ms = options.exit_after_ms.max(20_000);
             }
             if options.clipboard_scenario {
                 ensure!(!options.super_menu_scenario && options.choice.is_none() && options.query.is_none()
@@ -285,7 +300,7 @@ mod fixture {
             "lanRunningSimulated":options.lan_running_fixture,
             "settings":settings.diagnostics(cx),
             "choiceKey":options.choice,
-            "scenario":if options.super_menu_scenario { "super-menu" } else if options.clipboard_scenario { "clipboard" } else { "static" },
+            "scenario":if options.super_menu_scenario { "super-menu" } else if options.clipboard_scenario { "clipboard" } else if options.fusion_scenario { "fusion" } else { "static" },
             "requestedScrollY":options.scroll_y,
             "requestedScrollAfterOpen":options.scroll_after_open,
             "choiceGeometry":settings.settings_choice_visual_diagnostics(cx),
@@ -293,6 +308,17 @@ mod fixture {
             "nativeError":platform::take_error(window).ok().flatten()
         })
     }
+
+    // All coordinates target the test window in DIP. No global pointer or key injection.
+    const FUSION_STEPS: &[(&str, Option<(f32, f32)>)] = &[
+        ("home", None), ("shot-gallery", Some((270., 336.))),
+        ("shot-pins", Some((68., 139.))), ("shot-tools", Some((68., 176.))),
+        ("shot-quick-actions", Some((68., 212.))), ("shot-capture", Some((68., 388.))),
+        ("shot-pin", Some((247., 69.))), ("shot-translation", None),
+        ("shot-save", None), ("shot-toolbar", None), ("shot-general", None),
+        ("shot-help", None), ("shot-capture", Some((235., 69.))), ("shot-hotkeys", None),
+        ("trigger", Some((235., 69.))), ("shot-gallery", None), ("home", Some((70., 69.))),
+    ];
 
     const MENU_SECTIONS: [&str; 5] = ["general", "items", "windows", "files", "text-actions"];
     const MENU_STEPS: [(&str, &str); 10] = [
@@ -880,6 +906,16 @@ mod fixture {
             .canonicalize()?;
         let root = isolated_root(&repo)?;
         let report = report_path(&repo, &root, options.report.as_deref())?;
+        #[cfg(feature = "fusion")]
+        {
+            // Never load the daily library or send requests to a running resident.
+            std::env::set_var("RUSTSHOT_DATA_DIR", root.join("capture"));
+            std::env::set_var("RUSTSHOT_QA_NO_RESIDENT_NOTIFY", "1");
+            if let Some(paths) = std::env::var_os("EACLIP_PREVIEW_IMAGES") {
+                rustshot::embedded_view::seed_preview(&std::env::split_paths(&paths).collect::<Vec<_>>())
+                    .map_err(|err| anyhow!(err.to_string()))?;
+            }
+        }
         let paths = AppPaths::from_data_root(root.clone());
         fs::create_dir(&paths.configs)?;
         let config = GlobalAppConfig {
@@ -979,6 +1015,7 @@ mod fixture {
         let expected_choice = options.choice.clone();
         let expect_scroll_after_open = options.scroll_after_open.is_some();
         let expect_super_menu_scenario = options.super_menu_scenario;
+        let expect_fusion_scenario = options.fusion_scenario;
         let expect_clipboard_scenario = options.clipboard_scenario;
         let screenshot = report.with_extension("png");
         let scrolled_screenshot = report.with_extension("scrolled.png");
@@ -1021,6 +1058,9 @@ mod fixture {
                 let mut screenshot_result: Option<Value> = None;
                 let mut scrolled_screenshot_result: Option<Value> = None;
                 let mut menu_scenario = SuperMenuScenario::default();
+                let mut fusion_step = 0;
+                let mut fusion_at = started;
+                let mut fusion_error = None;
                 let mut clip_step = 0;
                 let mut clip_error = None;
                 let mut pairing_code_changed_on_open = false;
@@ -1091,6 +1131,38 @@ mod fixture {
                     // Retain authority only in memory; reports never disclose
                     // the before/after pairing codes or their expiration data.
                     value["pairingCodeChangedOnOpen"] = json!(pairing_code_changed_on_open);
+                    if options.fusion_scenario {
+                        if fusion_step < FUSION_STEPS.len() && fusion_error.is_none()
+                            && started.elapsed() > Duration::from_secs(2)
+                            && fusion_at.elapsed() >= Duration::from_millis(650)
+                        {
+                            let (expected, _) = FUSION_STEPS[fusion_step];
+                            let mut step = || -> Result<()> {
+                                ensure!(value["settings"]["activeCategory"] == expected,
+                                    "expected {expected}, got {}", value["settings"]["activeCategory"]);
+                                let png = report.with_extension(format!("{fusion_step}-{expected}.png"));
+                                let frame = capture(value["hwnd"].as_i64().unwrap_or_default() as isize, &png)?;
+                                ensure!(frame["nonuniform"] == true, "blank {expected} frame");
+                                if let Some(&(page, click)) = FUSION_STEPS.get(fusion_step+1) {
+                                    if let Some(at) = click {
+                                        dispatch_click(handle, at, cx)?;
+                                    } else {
+                                        handle.update(cx, |settings, window, cx| {
+                                            settings.set_route(&format!("/main/settings/{page}"),window,cx);
+                                        })?;
+                                    }
+                                }
+                                Ok(())
+                            };
+                            match (step)() {
+                                Ok(()) => fusion_step += 1,
+                                Err(err) => fusion_error = Some(format!("{err:#}")),
+                            }
+                            fusion_at = Instant::now();
+                        }
+                        value["fusionScenario"] = json!({"completedSteps":fusion_step, "error":fusion_error,
+                            "passed":fusion_step == FUSION_STEPS.len()});
+                    }
                     if options.clipboard_scenario && started.elapsed() >= Duration::from_secs(1)
                         && value["settings"]["schemaLoading"] == false {
                         if clip_step < 7 && clip_error.is_none() {
@@ -1152,6 +1224,10 @@ mod fixture {
             .detach();
         });
         let final_value: Value = serde_json::from_slice(&fs::read(&final_report)?)?;
+        if expect_fusion_scenario {
+            ensure!(final_value["fusionScenario"]["passed"] == true,
+                "Fusion scenario failed: {}",final_value["fusionScenario"]);
+        }
         if expect_clipboard_scenario {
             ensure!(final_value["clipboardScenario"]["passed"] == true, "Clipboard scenario failed: {}", final_value["clipboardScenario"]);
         }

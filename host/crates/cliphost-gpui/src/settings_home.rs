@@ -30,6 +30,8 @@ pub(super) struct HomeSettingsPage {
     account: Option<Account>,
     account_state: AccountState,
     active: bool,
+    #[cfg(feature = "fusion")]
+    management_expanded: bool,
     cloud_status: Value,
     cloud_confirming: bool,
     cloud_saving: bool,
@@ -105,6 +107,8 @@ impl HomeSettingsPage {
             account,
             account_state,
             active: true,
+            #[cfg(feature = "fusion")]
+            management_expanded: false,
             cloud_status: Value::Null,
             cloud_confirming: false,
             cloud_saving: false,
@@ -281,6 +285,7 @@ impl HomeSettingsPage {
             .child(label.into())
     }
 
+    #[cfg(not(feature = "fusion"))]
     fn tile(
         &self,
         id: &'static str,
@@ -580,7 +585,7 @@ impl Render for HomeSettingsPage {
         let header = rsx! {
             <div w_full flex_none flex flex_wrap items_center justify_between gap={px(8.0)}>
                 <div flex items_center flex_wrap gap={px(10.0)}>
-                    <div text_size={px(18.0)} font_weight={FontWeight::SEMIBOLD}>{"EaClip"}</div>
+                    <div text_size={px(18.0)} font_weight={FontWeight::SEMIBOLD}>{if cfg!(feature = "fusion") {tr("工作台", "Workspace")}else{"EaClip"}}</div>
                     {widgets::description(palette).child(version)}
                     <div h={px(20.0)} px={px(8.0)} flex items_center gap={px(5.0)} rounded_full
                         bg={color(&t.accent).opacity(0.12)} text_size={px(11.0)}
@@ -724,9 +729,13 @@ impl Render for HomeSettingsPage {
             .child(tiles)
             .child(widgets::section(tr("快捷打开", "Quick open"), &s, &t)
                 .child(widgets::card([launch.into_any_element()], &s, palette)));
-        page
+        #[cfg(feature = "fusion")]
+        let (page, expanded) = (page.child(self.workspace_footer(&t, palette, cx)), self.management_expanded);
+        #[cfg(not(feature = "fusion"))]
+        let expanded = true;
+        page.when(expanded,|page|page
             .child(widgets::section(tr("托盘与关闭", "Tray & close"), &s, &t).child(behavior))
-            .child(widgets::section(tr("程序管理", "App"), &s, &t).child(runtime))
+            .child(widgets::section(tr("程序管理", "App"), &s, &t).child(runtime)))
     }
 }
 

@@ -311,6 +311,9 @@ pub enum ClipboardKeyboardMode {
     Released,
 }
 
+#[cfg(feature = "fusion")]
+type FusionShortcutValidator = fn(&str, &Value) -> Result<(), String>;
+
 struct HostInner {
     alinko: Option<crate::alinko::Account>,
     file_history: Arc<Mutex<crate::file_history::VisibleFileHistory>>,
@@ -348,6 +351,8 @@ struct HostInner {
     qp_hook_enabled: bool,
     hotkey_statuses: Vec<crate::global_hotkey::BindingStatus>,
     shortcut_recorder: std::sync::Weak<crate::global_hotkey::Recording>,
+    #[cfg(feature = "fusion")]
+    fusion_shortcut_validator: Option<FusionShortcutValidator>,
     toast: ToastRuntime,
     super_menu: SuperMenuRuntime,
     ceabox: native_ceabox::CeaBoxRuntime,
@@ -1581,6 +1586,8 @@ impl HostState {
                 qp_hook_enabled: !keyboard_qa,
                 hotkey_statuses: Vec::new(),
                 shortcut_recorder: Default::default(),
+                #[cfg(feature = "fusion")]
+                fusion_shortcut_validator: None,
                 toast: ToastRuntime {
                     visible: false,
                     hovered: false,
@@ -1970,6 +1977,25 @@ impl HostState {
         if mouse_changed && mouse_button.is_some() {
             crate::hooks::request_quick_paste_mouse_priority();
         }
+    }
+
+    /// The editor checks immediately. Validate queued saves and bridge requests
+    /// again at commit time, outside the input lock and before changing any files.
+    #[cfg(feature = "fusion")]
+    pub fn set_fusion_shortcut_validator(&self, check: FusionShortcutValidator) {
+        self.inner.lock().fusion_shortcut_validator = Some(check);
+    }
+
+    /// Snapshot configured bindings under one lock, even when Windows reports a
+    /// temporary registration failure. A second recorder must still respect them.
+    #[cfg(feature = "fusion")]
+    pub fn fusion_shortcut_reservations(&self) -> (Vec<(String, String)>, String) {
+        let inner = self.inner.lock();
+        let shortcuts = crate::global_hotkey::SHORTCUTS.iter().filter_map(|entry| {
+            let chord = entry.chord(&inner.hotkeys, inner.config.use_win_v_shortcut);
+            (!chord.trim().is_empty()).then(|| (entry.label.get().to_owned(), chord.to_owned()))
+        }).collect();
+        (shortcuts, inner.qp_config.mouse_wheel_trigger.clone())
     }
 
     pub fn shortcut_status(&self, key: &str) -> Option<crate::global_hotkey::BindingStatus> {
@@ -3765,6 +3791,13 @@ impl HostState {
             cfg.use_win_v_shortcut = false;
         }
         if cfg.use_win_v_shortcut != previous_win_v {
+            #[cfg(feature = "fusion")]
+            if cfg.use_win_v_shortcut {
+                let validator = self.inner.lock().fusion_shortcut_validator;
+                if let Some(check) = validator {
+                    check("UseWinVShortcut", &Value::Bool(true))?;
+                }
+            }
             self.require_external_effects("change system Win+V integration")?;
         }
         if cfg.run_as_administrator != self.inner.lock().config.run_as_administrator {
@@ -5098,6 +5131,24 @@ impl HostState {
                 let mut hotkeys = prev_hotkeys.clone();
                 settings_form::apply_quick_paste(&mut qp, &values);
                 settings_form::apply_hotkeys(&mut hotkeys, &values);
+                #[cfg(feature = "fusion")]
+                {
+                    let (validator, previous_wheel) = {
+                        let inner = self.inner.lock();
+                        (inner.fusion_shortcut_validator, inner.qp_config.mouse_wheel_trigger.clone())
+                    };
+                    if let Some(check) = validator {
+                        for entry in crate::global_hotkey::SHORTCUTS {
+                            let chord = entry.chord(&hotkeys, prev_win_v);
+                            if !chord.is_empty() && chord != entry.chord(&prev_hotkeys, prev_win_v) {
+                                check(entry.key, &Value::String(chord.to_owned()))?;
+                            }
+                        }
+                        if qp.mouse_wheel_trigger != previous_wheel {
+                            check("MouseWheelTrigger", &Value::String(qp.mouse_wheel_trigger.clone()))?;
+                        }
+                    }
+                }
                 let paths = self.inner.lock().paths.clone();
                 let mut files = vec![
                     (paths.configs.join("QuickPasteConfig.json"), serde_json::to_value(&qp).map_err(|e| e.to_string())?),

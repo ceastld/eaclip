@@ -171,7 +171,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     capture("HotkeyCapturePins", 16, "pins", Text("贴图管理", "Manage pins"),
         Text("打开贴图工作区。", "Open the pin workspace.")),
     #[cfg(feature = "fusion")]
-    capture("HotkeyCaptureHistory", 17, "history", Text("截图历史", "Capture history"),
+    capture("HotkeyCaptureHistory", 17, "history", Text("图库", "Library"),
         Text("查看之前的截图与录屏。", "Browse previous captures and recordings.")),
 ];
 

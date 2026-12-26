@@ -46,7 +46,7 @@ jobs:
           if (!$fxc) { throw '缺少 Windows SDK 的 FXC。' }
           $env:GPUI_FXC_PATH = $fxc.FullName
           "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
-          cargo test --locked --target $env:RUST_TARGET -p cliphost-core -p cliphost-gpui --features fusion --lib --bins --jobs 3 -- --test-threads=1 shortcut fusion settings:: global_hotkey trigger native_raishot raishot_rows
+          cargo test --locked --target $env:RUST_TARGET -p cliphost-core -p cliphost-gpui --features fusion --lib --bins --jobs 3 -- --test-threads=1 shortcut fusion settings:: global_hotkey trigger native_raishot raishot_rows focused_recorder
       - name: 在隔离的 Windows 桌面验证截图热键注册与事件分派
         working-directory: host
         env:
@@ -57,6 +57,11 @@ jobs:
           $receipt = Get-Content -LiteralPath ../.tmp/global-hotkey-event-pump/result.json -Raw | ConvertFrom-Json
           if (!$receipt.queuedBeforeStartupRegistered) { throw '缺少 Windows 注册回执。' }
           $receipt | Format-List
+      - name: 验证截图服务启动、主窗口路由与退出
+        working-directory: host
+        env:
+          CLIPHOST_RUN_RESIDENT_TEST: "1"
+        run: cargo test --locked --target $env:RUST_TARGET -p cliphost-gpui --features fusion --bin cliphost-gpui --jobs 3 -- --ignored --exact fusion_worker::fusion_resident_round_trip --test-threads=1
       - name: 验证独立版仍可构建
         working-directory: host
         run: cargo check --locked --target $env:RUST_TARGET -p cliphost-gpui --jobs 3

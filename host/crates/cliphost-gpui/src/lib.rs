@@ -11,6 +11,8 @@ mod super_menu_dock;
 mod file_line_trigger;
 #[cfg(feature = "fusion")]
 mod fusion_tools;
+#[cfg(feature = "fusion")]
+pub mod host_fusion_triggers;
 pub mod custom_theme;
 pub mod editor;
 pub mod drag_drop;
