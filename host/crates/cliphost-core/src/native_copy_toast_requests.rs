@@ -216,6 +216,13 @@ impl HostState {
             )
         };
         let item = store.lock().get_clip(&id).map_err(item_not_found)?;
+        #[cfg(feature = "fusion")]
+        if action == "pin" && params["provider"] == crate::overlay_row_actions::FUSION_PIN {
+            self.verify_copy_toast_request(request, foreground(), false)?;
+            let guard = self.copy_toast_request_guard(request, false);
+            self.pin_history_image_guarded(&item, guard)?;
+            return Ok(json!({"ok":true,"consumed":true}));
+        }
         let item = if action == "favorite" {item} else {
             store.lock().core_io_clip(&item).map_err(|e|e.to_string())?
         };

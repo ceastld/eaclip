@@ -1060,7 +1060,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-app"
-version = "0.34.5"
+version = "0.34.6"
 dependencies = [
  "cliphost-core",
  "cliphost-http",
@@ -1083,7 +1083,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-bridge"
-version = "0.34.5"
+version = "0.34.6"
 dependencies = [
  "cliphost-core",
  "serde",
@@ -1094,7 +1094,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-cli"
-version = "0.34.5"
+version = "0.34.6"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -1107,7 +1107,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-core"
-version = "0.34.5"
+version = "0.34.6"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1150,7 +1150,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-gpui"
-version = "0.34.5"
+version = "0.34.6"
 dependencies = [
  "anyhow",
  "axum",
@@ -1188,7 +1188,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-http"
-version = "0.34.5"
+version = "0.34.6"
 dependencies = [
  "axum",
  "chrono",
@@ -1212,7 +1212,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-updater"
-version = "0.34.5"
+version = "0.34.6"
 dependencies = [
  "alinko-updater 0.1.0 (git+https://github.com/ceastld/alinko-updater?rev=ca9e9685867b3ca47701b09e572bac0fcd90ef4a)",
  "reqwest",
@@ -1230,7 +1230,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-webdav"
-version = "0.34.5"
+version = "0.34.6"
 dependencies = [
  "quick-xml 0.41.0",
  "reqwest",
@@ -4952,12 +4952,12 @@ dependencies = [
 [[package]]
 name = "omnitrigger-core"
 version = "0.1.0"
-source = "git+https://github.com/ceastld/raishot?rev=2419652831b3eeca3b34e14b60ec9fbb8ceb18f5#2419652831b3eeca3b34e14b60ec9fbb8ceb18f5"
+source = "git+https://github.com/ceastld/raishot?rev=989e4d785d51282481f8bf5699c5650780969c0a#989e4d785d51282481f8bf5699c5650780969c0a"
 
 [[package]]
 name = "omnitrigger-windows"
 version = "0.1.0"
-source = "git+https://github.com/ceastld/raishot?rev=2419652831b3eeca3b34e14b60ec9fbb8ceb18f5#2419652831b3eeca3b34e14b60ec9fbb8ceb18f5"
+source = "git+https://github.com/ceastld/raishot?rev=989e4d785d51282481f8bf5699c5650780969c0a#989e4d785d51282481f8bf5699c5650780969c0a"
 dependencies = [
  "omnitrigger-core",
  "windows 0.61.3",
@@ -6532,7 +6532,7 @@ dependencies = [
 [[package]]
 name = "rustshot"
 version = "0.4.23"
-source = "git+https://github.com/ceastld/raishot?rev=2419652831b3eeca3b34e14b60ec9fbb8ceb18f5#2419652831b3eeca3b34e14b60ec9fbb8ceb18f5"
+source = "git+https://github.com/ceastld/raishot?rev=989e4d785d51282481f8bf5699c5650780969c0a#989e4d785d51282481f8bf5699c5650780969c0a"
 dependencies = [
  "alinko-updater 0.1.0 (git+https://github.com/ceastld/alinko-updater?rev=5f5789fd187f022975c0b80f42f665969b909da5)",
  "embed-resource",
@@ -6578,7 +6578,7 @@ dependencies = [
 [[package]]
 name = "rustshot-gif-codec"
 version = "0.1.0"
-source = "git+https://github.com/ceastld/raishot?rev=2419652831b3eeca3b34e14b60ec9fbb8ceb18f5#2419652831b3eeca3b34e14b60ec9fbb8ceb18f5"
+source = "git+https://github.com/ceastld/raishot?rev=989e4d785d51282481f8bf5699c5650780969c0a#989e4d785d51282481f8bf5699c5650780969c0a"
 
 [[package]]
 name = "rustversion"

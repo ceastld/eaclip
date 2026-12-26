@@ -153,6 +153,8 @@ pub struct ManagementPage {
     page: String,
     embedded_data: bool,
     data_palette: Option<SettingsPalette>,
+    #[cfg(feature = "fusion")]
+    storage: data::StorageState,
     editing_folder: bool,
     change_folder_focus: gpui::FocusHandle,
     data_leave_locked: bool,
@@ -292,6 +294,8 @@ impl ManagementPage {
             page: page_from_route(route).into(),
             embedded_data: false,
             data_palette: None,
+            #[cfg(feature = "fusion")]
+            storage: data::StorageState::default(),
             editing_folder: false,
             change_folder_focus: cx.focus_handle(),
             data_leave_locked: false,

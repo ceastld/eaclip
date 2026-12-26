@@ -4,6 +4,12 @@ use crate::settings::{settings_help, settings_widgets as widgets};
 use gpui::{Div, KeyDownEvent, Stateful};
 use unicode_segmentation::UnicodeSegmentation;
 
+#[cfg(feature = "fusion")]
+#[path = "management_storage.rs"]
+mod storage;
+#[cfg(feature = "fusion")]
+pub(super) use storage::StorageState;
+
 // Preserve both ends, even for an unusually long final directory name.
 // Only the displayed label is shortened. Commands and tooltips use the original.
 fn folder_label(path: &str, fits: impl Fn(&str) -> bool) -> String {
@@ -75,7 +81,14 @@ impl ManagementPage {
         cx.notify();
     }
 
-    pub(super) fn data_view(&self, theme: &ThemeTokens, window: &Window, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn data_view(
+        &mut self,
+        theme: &ThemeTokens,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        #[cfg(feature = "fusion")]
+        self.load_usage(false, cx);
         let view = DataView {
             page: self,
             window,
@@ -88,14 +101,19 @@ impl ManagementPage {
         if self.editing_folder && !self.folder_overridden() {
             locations.push(view.editor());
         }
+        #[cfg(not(feature = "fusion"))]
         if let Some(legacy) = view.legacy_folder() {
             locations.push(legacy);
         }
-        locations.push(view.row(
+        let config = view.row(
             "gear",
             tr("配置文件", "Configuration"),
             actions().child(view.open_folder("sidecarDirectory")),
-        ));
+        );
+        #[cfg(not(feature = "fusion"))]
+        locations.push(config);
+        #[cfg(feature = "fusion")]
+        view.append_media(&mut locations);
         let logs = view.row(
             "file",
             tr("运行日志", "Logs"),
@@ -127,6 +145,22 @@ impl ManagementPage {
             )),
         );
         let s = &self.tokens.settings;
+        #[cfg(feature = "fusion")]
+        let (folders, maintenance, history) = (
+            widgets::section("", s, theme).child(view.storage_heading()),
+            view.legacy_folder().into_iter().chain([config, logs, restart]).collect::<Vec<_>>(),
+            vec![view.history(), view.scope_row()],
+        );
+        #[cfg(not(feature = "fusion"))]
+        let (folders, maintenance, history) = (
+            widgets::section(tr("数据位置", "Data location"), s, theme),
+            vec![logs, restart],
+            vec![view.history()],
+        );
+        let maintenance = widgets::section(tr("维护", "Maintenance"), s, theme)
+            .child(widgets::card(maintenance, s, view.palette));
+        let history = widgets::section(tr("清空历史", "Clear history"), s, theme)
+            .child(widgets::card(history, s, view.palette));
         div()
             .w_full()
             .min_w_0()
@@ -134,22 +168,14 @@ impl ManagementPage {
             .flex()
             .flex_col()
             .gap(px(20.))
-            .child(
-                widgets::section(tr("数据位置", "Data location"), s, theme).child(widgets::card(
-                    locations,
-                    s,
-                    view.palette,
-                )),
-            )
-            .child(
-                widgets::section(tr("维护", "Maintenance"), s, theme).child(widgets::card(
-                    [logs, restart],
-                    s,
-                    view.palette,
-                )),
-            )
-            .child(widgets::section(tr("清空历史", "Clear history"), s, theme)
-                .child(widgets::card([view.history()], s, view.palette)))
+            .child(folders.child(widgets::card(locations, s, view.palette)))
+            .map(|sections| {
+                if cfg!(feature = "fusion") {
+                    sections.child(history).child(maintenance)
+                } else {
+                    sections.child(maintenance).child(history)
+                }
+            })
             .into_any_element()
     }
 }
@@ -275,7 +301,13 @@ impl DataView<'_, '_> {
             .into_any_element()
     }
 
-    fn path_label(&self, id: &'static str, path: String, prefix: &str, buttons: &[&str]) -> Stateful<Div> {
+    fn path_label(
+        &self,
+        id: impl Into<SharedString>,
+        path: String,
+        prefix: &str,
+        buttons: &[&str],
+    ) -> Stateful<Div> {
         let measure = |text: &str| {
             crate::view::label_width(text, 12., &self.page.tokens.typography.font_family, self.window)
         };
@@ -288,9 +320,13 @@ impl DataView<'_, '_> {
             + self.page.tokens.settings.row_gap;
         let width = (self.width - controls).max(FOLDER_BASIS).min(self.width);
         let available = width - 26. - measure(prefix) - 2.;
-        let label = folder_label(&path, |s| measure(s) <= available);
+        #[cfg(feature = "fusion")]
+        let display = path.strip_prefix(r"\\?\").filter(|s| s.as_bytes().get(1) == Some(&b':')).unwrap_or(&path);
+        #[cfg(not(feature = "fusion"))]
+        let display = path.as_str();
+        let label = folder_label(display, |s| measure(s) <= available);
         widgets::description(self.palette)
-            .id(id)
+            .id(id.into())
             .pl(px(26.))
             .whitespace_nowrap()
             .overflow_hidden()
@@ -331,8 +367,8 @@ impl DataView<'_, '_> {
                 .whitespace_nowrap()
                 .tooltip(settings_help(
                     tr(
-                        "此目录存放剪贴板历史、收藏和图片。截图图库单独存储。",
-                        "This folder holds clipboard history, favorites and images. The capture library is stored separately.",
+                        "统计剪贴板与收藏数据库、图片和附件。更改目录不会迁移截图、贴图或录屏。",
+                        "Includes clipboard and favorites databases, images and attachments. Changing it leaves captures, pins and recordings in place.",
                     )
                     .into(),
                     t.clone(),
@@ -346,6 +382,8 @@ impl DataView<'_, '_> {
             .into_any_element()
         };
         let title = actions().child(heading).child(badge);
+        #[cfg(feature = "fusion")]
+        let title = title.children(self.clipboard_size());
         let can_change = !locked && !page.editing_folder;
         let change = tr("更改…", "Change…");
         let mut info = folder_info().child(title);

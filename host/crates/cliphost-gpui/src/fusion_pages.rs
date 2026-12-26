@@ -36,14 +36,15 @@ pub(super) const PAGES: &[Page] = &[
     page!("gallery","shot-gallery","image","图库","Library","截图历史 图片库 录屏 视频 查看器 多选 筛选 最近 截屏 媒体 相册 library history capture recording video image viewer"),
     page!("pins","shot-pins","pins","贴图管理","Pins","贴图 分组 穿透 恢复 锁定 重新打开 贴图工作区 显示器 pin groups workspace restore"),
     page!("tools","shot-tools","grid","图片工具","Image tools","图片 对照 比较 拼图 拼接 转 PDF 批量导出 分割 取色 测量 识别条码 生成二维码 转 GIF 打开图片 视频 compare stitch split export merge barcode QR code measure"),
-    page!("quick-actions","shot-quick-actions","play","快捷动作","Quick actions","自定义 快捷动作 截图配方 识别并复制 快速保存 热键 快捷键 运行 quick action workflow recipe"),
+    page!("quick-actions","shot-quick-actions","play","快捷动作","Quick actions","自定义 编辑动作 采集方式 输出步骤 截图配方 识别并复制 快速保存 运行 quick action workflow recipe editor"),
     page!("capture","shot-capture","capture","截图与标注","Capture","截图与标注 框选 放大镜 辅助线 自动吸附 完成动作 双击 编辑 capture selection magnifier annotation finish"),
     page!("pin","shot-capture","pin","贴图","Pinning","贴图设置 边框 阴影 贴图比例 缩放 启动恢复 pinning restore zoom border shadow"),
     page!("translation","shot-capture","ocr","翻译","Translate","翻译 OCR 识别 提供方 翻译引擎 图片翻译 译文 language translation text recognition provider"),
     page!("save","shot-capture","folder-open","保存与输出","Output","保存与输出 保存位置 文件名 目录 格式 导出 模板 save naming folder path export output"),
     page!("toolbar","shot-capture","sliders","工具栏","Toolbar","标注 工具栏顺序 按钮 分组 自定义 toolbar customization buttons layout"),
     page!("general","shot-capture","settings","截图偏好","General","保存截图历史 在本机保留历史 theme appearance capture preferences archive"),
-    page!("hotkeys","trigger","keyboard","高级触发","Advanced triggers","截图快捷键 贴图热键 鼠标侧键 前缀键 滚轮 切换分组 触发器 CapsLock hotkeys shortcuts triggers mouse wheel prefix"),
+    page!("hotkeys","trigger","keyboard","更多组合","Extra bindings","高级触发 截图快捷键 贴图热键 鼠标侧键 前缀键 滚轮 切换分组 触发器 CapsLock hotkeys shortcuts advanced triggers mouse wheel prefix"),
+    page!("action-keys","trigger","keyboard","动作快捷键","Action shortcuts","快捷动作快捷键 快捷动作热键 动作绑定 按键 录入 组合键 quick action shortcuts hotkeys bindings"),
     page!("help","help","file","截图帮助","Capture help","截图操作 帮助与快捷键 录制标注 贴图操作 按键提示 操作说明 help keyboard guide"),
 ];
 
@@ -164,12 +165,8 @@ impl SettingsWindow {
                     )
                     .child(tab("shot-help", tr("帮助", "Help"))),
             );
-        } else if page.id == "shot-hotkeys" || page.id == "shot-help" {
-            let (target, name) = if page.id == "shot-hotkeys" {
-                ("trigger/capture", tr("快捷键与唤起", "Shortcuts"))
-            } else {
-                ("shot-capture", tr("截图与标注", "Capture"))
-            };
+        } else if page.id == "shot-help" {
+            let (target, name) = ("shot-capture", tr("截图与标注", "Capture"));
             column = column.child(
                 strip.child(
                     div()
@@ -256,9 +253,15 @@ mod tests {
             "quick-actions",
             "help",
             "hotkeys",
+            "action-keys",
         ] {
             assert!(find(cliphost_core::fusion::destination(action).unwrap()).is_some());
         }
+        for child in ["shot-hotkeys", "shot-action-keys"] {
+            assert_eq!(settings_navigation_id(child), "trigger");
+            assert!(!sidebar_settings_page(child));
+        }
+        assert!(sidebar_settings_page("shot-quick-actions"));
         let mut index = SettingsSearchIndex::default();
         for page in PAGES {
             index.upsert(page.id, page.title(), &schema(page.id).unwrap());
@@ -269,6 +272,8 @@ mod tests {
             ("PDF", "shot-tools"),
             ("翻译引擎", "shot-translation"),
             ("CapsLock", "shot-hotkeys"),
+            ("快捷动作快捷键", "shot-action-keys"),
+            ("编辑动作", "shot-quick-actions"),
             ("截图历史", "shot-gallery"),
         ] {
             assert!(

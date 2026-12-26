@@ -180,7 +180,7 @@ mod fixture {
                             Some(args.next().context("--report requires a path")?.into());
                     }
                     "--help" | "-h" => {
-                        println!("settings_structure_visual --theme light|dark --language zh-CN|en --page home|shot-gallery|shot-tools|shot-pins|shot-capture|shot-quick-actions|global|trigger|trigger/keyboard|trigger/capture (fusion)|trigger/gestures|trigger/window|onboarding|quickPaste|clip|panel|user|menu_global|menu_file|textAction|deviceSync|home|devices|lan|textActions|dataLocation|help|about [--default-size | --width 640 --height 600] --expand ClipListLayoutDensity --query font --choice ShowWindowLocation --scroll-y 300 --scroll-after-open 350 --exit-after-ms 10000 --report .tmp/report.json");
+                        println!("settings_structure_visual --theme light|dark --language zh-CN|en --page home|shot-gallery|shot-tools|shot-pins|shot-capture|shot-quick-actions|shot-hotkeys|shot-action-keys|global|trigger|trigger/keyboard|trigger/capture (fusion)|trigger/gestures|trigger/window|onboarding|quickPaste|clip|panel|user|menu_global|menu_file|textAction|deviceSync|home|devices|lan|textActions|dataLocation|help|about [--default-size | --width 640 --height 600] --expand ClipListLayoutDensity --query font --choice ShowWindowLocation --scroll-y 300 --scroll-after-open 350 --exit-after-ms 10000 --report .tmp/report.json");
                         println!("--scenario fusion checks real workbench clicks and capture settings routes in one 1000x730 window.");
                         println!("--scenario clipboard probes the 900x640 Chinese clipboard settings with in-window clicks, keys and search.");
                         println!("--scenario super-menu --page menu_global --exit-after-ms 20000 verifies real tab clicks, rapid navigation, a pixel wheel and retained forms across old menu routes.");
@@ -321,7 +321,10 @@ mod fixture {
         ("shot-pin", Some((247., 69.))), ("shot-translation", None),
         ("shot-save", None), ("shot-toolbar", None), ("shot-general", None),
         ("shot-help", None), ("shot-capture", Some((235., 69.))), ("shot-hotkeys", None),
-        ("trigger", Some((235., 69.))), ("shot-gallery", None),
+        // Move between the host recorder, workflow shortcuts and additional combinations.
+        ("trigger", Some((318., 69.))), ("shot-action-keys", Some((481., 69.))),
+        ("shot-hotkeys", Some((397., 69.))), ("trigger", Some((235., 69.))),
+        ("dataLocation", None), ("shot-gallery", None),
         // Recordings, More, New and Tools. Dismiss each popup inside our own toolbar.
         ("shot-gallery", Some((352., 74.))),
         ("shot-gallery", Some((963., 74.))), ("shot-gallery", Some((470., 74.))),

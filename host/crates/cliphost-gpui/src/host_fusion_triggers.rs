@@ -56,8 +56,8 @@ pub(crate) fn validate(key: &str, value: &Value) -> Result<(), String> {
     };
     if key == "MouseWheelTrigger" {
         return Err(cliphost_core::trf!(
-            "侧键已用于「{}」，请先在高级触发中修改。",
-            "Side button is assigned to {}. Change it in Advanced triggers first.",
+            "侧键已用于「{}」，请先在「更多组合」中修改。",
+            "Side button is assigned to {}. Change it under Extra bindings first.",
             label
         ));
     }

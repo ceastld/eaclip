@@ -179,6 +179,182 @@ fn icon_for(key: &str) -> &'static str {
     }
 }
 
+/// Keep the same tab strip mounted while switching between the settings form
+/// and the embedded recorders. Only the four form tabs share a SettingsForm.
+#[cfg(feature = "fusion")]
+mod navigation {
+    use super::*;
+
+    const ROUTES: [&str; 6] = [
+        "trigger/keyboard",
+        "trigger/capture",
+        "shot-hotkeys",
+        "shot-action-keys",
+        "trigger/gestures",
+        "trigger/window",
+    ];
+
+    fn active_index(page: &str, form_tab: TriggerTab) -> Option<usize> {
+        ROUTES.iter().position(|&route| {
+            if page == "trigger" {
+                TriggerTab::for_route(route) == Some(form_tab)
+            } else {
+                page == route
+            }
+        })
+    }
+
+    fn label(route: &str, compact: bool) -> &'static str {
+        match route {
+            "shot-hotkeys" if compact => tr("组合", "Extra"),
+            "shot-action-keys" if compact => tr("动作", "Actions"),
+            "trigger/gestures" if compact => tr("输入", "Input"),
+            "trigger/window" if compact => tr("窗口", "Local"),
+            _ => TriggerTab::for_route(route)
+                .map(|tab| tab.label(compact))
+                .unwrap_or_else(|| {
+                    fusion_pages::find(route)
+                        .expect("trigger destination")
+                        .title()
+                }),
+        }
+    }
+
+    fn next(index: usize, key: &str) -> Option<usize> {
+        match key {
+            "left" => Some((index + ROUTES.len() - 1) % ROUTES.len()),
+            "right" => Some((index + 1) % ROUTES.len()),
+            _ => None,
+        }
+    }
+
+    impl SettingsWindow {
+        fn switch_trigger_page(
+            &mut self,
+            index: usize,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) {
+            if self.leave.is_some() || self.closed {
+                return;
+            }
+            let route = ROUTES[index];
+            self.navigate(route, window, cx);
+            // request_leave blurs the window on an accepted transition. Restore
+            // the persistent strip afterwards without stealing a failed editor's focus.
+            if self.leave.is_some() || self.active == settings_page_id(route) {
+                self.trigger_strip_focus.focus(window);
+                if self.active == "trigger" && self.leave.is_none() {
+                    self.scroll.set_offset(point(px(0.), px(0.)));
+                }
+            }
+        }
+
+        pub(in super::super) fn trigger_navigation(
+            &self,
+            width: f32,
+            cx: &Context<Self>,
+        ) -> Option<AnyElement> {
+            if self.search_query.is_active() || settings_navigation_id(&self.active) != "trigger" {
+                return None;
+            }
+            let active = active_index(&self.active, self.form.read(cx).trigger_tab)?;
+            let t = self.tokens.theme(self.dark);
+            let palette = self.palette(t);
+            let compact = width < 650.;
+            let narrow = width < 420.;
+            let border = palette.focus_border;
+            let text = color(&t.text);
+            let muted = color(&t.text_secondary);
+            Some(
+                div()
+                    .id("trigger-tabs")
+                    .w_full()
+                    .min_w_0()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(if narrow { 1. } else { 3. }))
+                    .px(px(if narrow { 8. } else { 16. }))
+                    .py(px(9.))
+                    .border_b_1()
+                    .border_color(palette.row_border)
+                    .track_focus(&self.trigger_strip_focus)
+                    .focus(move |s| s.border_color(border))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        let Some(index) = next(active, &event.keystroke.key) else {
+                            return;
+                        };
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        this.switch_trigger_page(index, window, cx);
+                    }))
+                    .children(ROUTES.into_iter().enumerate().map(|(index, route)| {
+                        let name = label(route, compact);
+                        div()
+                            .id(SharedString::from(format!(
+                                "trigger-tab-{}",
+                                route.trim_start_matches("trigger/")
+                            )))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .h(px(31.))
+                            .px(px(if narrow {
+                                4.
+                            } else if compact {
+                                7.
+                            } else {
+                                10.
+                            }))
+                            .text_size(px(if narrow { 12. } else { 13. }))
+                            .whitespace_nowrap()
+                            .rounded(px(7.))
+                            .text_color(muted)
+                            .when(index == active, |s| {
+                                s.bg(palette.selected)
+                                    .text_color(text)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .when(index != active, |s| {
+                                s.cursor_pointer()
+                                    .hover(move |s| s.bg(palette.control_hover))
+                            })
+                            .when(compact, |s| {
+                                s.tooltip(settings_help(label(route, false).into(), t.clone()))
+                            })
+                            .child(name)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.switch_trigger_page(index, window, cx)
+                            }))
+                    }))
+                    .into_any_element(),
+            )
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn fusion_trigger_strip_roundtrips_routes_and_wraps_at_both_ends() {
+        assert_eq!(next(0, "left"), Some(ROUTES.len() - 1));
+        assert_eq!(next(ROUTES.len() - 1, "right"), Some(0));
+        assert_eq!(next(0, "tab"), None);
+        assert_eq!(
+            active_index("shot-quick-actions", TriggerTab::Keyboard),
+            None
+        );
+        for (i, route) in ROUTES.into_iter().enumerate() {
+            let parsed = settings_page_from_route(&format!("/main/settings/{route}")).unwrap();
+            assert_eq!(parsed, route);
+            let tab = TriggerTab::for_route(route).unwrap_or_default();
+            assert_eq!(active_index(settings_page_id(route), tab), Some(i));
+            assert_eq!(settings_navigation_id(route), "trigger");
+            assert!(!label(route, true).is_empty());
+        }
+    }
+}
+
 impl SettingsForm {
     pub(super) fn show_trigger_tabs(&self) -> bool {
         self.config_id == "trigger"
@@ -206,6 +382,16 @@ impl SettingsForm {
         cx: &Context<Self>,
     ) -> gpui::Div {
         let palette = self.palette(t);
+        let help = match self.trigger_tab {
+            TriggerTab::Keyboard => tr("点按组合键即可修改。Esc 取消，Backspace 清除。", "Select a shortcut to change it. Esc cancels, Backspace clears."),
+            #[cfg(feature = "fusion")]
+            TriggerTab::Capture => tr("点按录入，Backspace 清除。前缀键和鼠标组合可在「更多组合」中设置。", "Select to record, Backspace to clear. Use Extra bindings for prefix keys and mouse combinations."),
+            TriggerTab::Gestures => tr("选择如何用鼠标或输入文字唤起工具。", "Choose how mouse gestures and typed text open tools."),
+            TriggerTab::Window => tr("这些设置只影响剪贴板窗口。", "These options apply to the clipboard window."),
+        };
+        if cfg!(feature = "fusion") {
+            return widgets::description(palette).child(help);
+        }
         let narrow = widgets::row_width(
             f32::from(window.viewport_size().width),
             &self.tokens.settings,
@@ -249,52 +435,14 @@ impl SettingsForm {
                     this.select_trigger_tab(tab, cx);
                 }))
             }));
-        let help = match self.trigger_tab {
-            TriggerTab::Keyboard => tr("点按组合键即可修改。Esc 取消，Backspace 清除。", "Select a shortcut to change it. Esc cancels, Backspace clears."),
-            #[cfg(feature = "fusion")]
-            TriggerTab::Capture => tr("点按录入，Backspace 清除。在高级触发中可为同一操作添加前缀键或鼠标组合。", "Select to record, Backspace to clear. Add prefix keys or mouse combinations for the same action in Advanced triggers."),
-            TriggerTab::Gestures => tr("选择如何用鼠标或输入文字唤起工具。", "Choose how mouse gestures and typed text open tools."),
-            TriggerTab::Window => tr("这些设置只影响剪贴板窗口。", "These options apply to the clipboard window."),
-        };
-        let header = div()
+        div()
             .w_full()
             .flex_none()
             .flex()
             .flex_col()
             .gap(px(8.))
             .child(tabs)
-            .child(widgets::description(palette).child(help));
-        #[cfg(feature = "fusion")]
-        let header = header.when(self.trigger_tab == TriggerTab::Capture, |header| {
-            let links = [
-                (
-                    "/main/settings/shot-hotkeys",
-                    tr("高级触发", "Advanced triggers"),
-                ),
-                (
-                    "/main/settings/shot-quick-actions",
-                    tr("快捷动作", "Quick actions"),
-                ),
-            ];
-            header.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .children(links.into_iter().map(|(route, name)| {
-                        self.chip(route.into(), name.into(), false, false, t, cx)
-                            .text_color(color(&t.accent))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.leave_locked {
-                                    this.capture = None;
-                                    this.host.show_web_route(route);
-                                    cx.notify();
-                                }
-                            }))
-                    })),
-            )
-        });
-        header
+            .child(widgets::description(palette).child(help))
     }
 
     pub(super) fn local_shortcuts(&self, t: &ThemeTokens) -> gpui::Div {

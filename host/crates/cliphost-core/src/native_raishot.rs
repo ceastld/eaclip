@@ -57,6 +57,30 @@ mod install {
 #[path = "raishot_ocr.rs"]
 mod ocr;
 
+// 历史与收藏受剪贴板窗口的输入票据保护。浮窗持有各自的生命周期，
+// 不能借用（或重新打开）剪贴板窗口来通过检查。
+#[cfg(windows)]
+trait ImageTicket: Send {
+    fn verify(&self, host: &HostState) -> Result<(), String>;
+}
+
+#[cfg(windows)]
+impl ImageTicket for NativeClipboardActionRequest {
+    fn verify(&self, host: &HostState) -> Result<(), String> {
+        host.verify_native_shell_request(self)
+    }
+}
+
+#[cfg(feature = "fusion")]
+type OverlayGuard = std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+#[cfg(all(windows, feature = "fusion"))]
+impl ImageTicket for OverlayGuard {
+    fn verify(&self, _: &HostState) -> Result<(), String> {
+        self()
+    }
+}
+
 impl HostState {
     /// 只在后台刷新菜单快照，执行时再次核验安装。
     pub fn raishot_available(&self) -> bool {
@@ -71,11 +95,8 @@ impl HostState {
     }
 
     #[cfg(windows)]
-    fn checked_raishot(
-        &self,
-        request: &NativeClipboardActionRequest,
-    ) -> Result<install::Install, String> {
-        self.verify_native_shell_request(request)?;
+    fn checked_raishot(&self, request: &impl ImageTicket) -> Result<install::Install, String> {
+        request.verify(self)?;
         if self.keyboard_input_qa || crate::clipboard::is_headless() {
             return Err(tr(
                 "测试实例不启动 RaiShot。",
@@ -111,6 +132,28 @@ impl HostState {
         #[cfg(not(windows))]
         {
             let _ = (id, favorite, request);
+            Err(tr("仅支持 Windows。", "Windows only.").into())
+        }
+    }
+
+    /// 浮窗只允许贴出已接受的单张历史图片，不支持调用方传入任意路径或命令。
+    #[cfg(feature = "fusion")]
+    pub(in crate::host) fn pin_history_image_guarded(
+        &self,
+        item: &crate::model::ClipRecord,
+        guard: OverlayGuard,
+    ) -> Result<Value, String> {
+        #[cfg(windows)]
+        {
+            let install = self.checked_raishot(&guard)?;
+            let program = install.cli().to_owned();
+            let transfer =
+                native::Transfer::prepare_overlay(self, item, &guard, &std::env::temp_dir())?;
+            native::start(self.clone(), guard, transfer, program, install)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (item, guard);
             Err(tr("仅支持 Windows。", "Windows only.").into())
         }
     }
@@ -226,31 +269,32 @@ mod native {
             }
             let store = host.store();
             let db = store.lock();
-            let (kind, path, revision, content_hash, parent) = if favorite {
+            let (path, revision, content_hash, parent) = if favorite {
                 let row = db.get_favor(id).map_err(|_| invalid())?;
-                if row.is_folder {
+                if row.is_folder || row.kind != ClipKind::ImageClipItem {
                     return Err(invalid());
                 }
-                (
-                    row.kind,
-                    row.image_path,
-                    row.storage_revision,
-                    None,
-                    row.parent_id,
-                )
+                let path = if cfg!(feature = "fusion") && db.is_core_store() {
+                    db.core_output_favor(&row)
+                        .map_err(|_| invalid())?
+                        .image_path
+                } else {
+                    row.image_path
+                };
+                (path, row.storage_revision, None, row.parent_id)
             } else {
                 let row = db.get_clip(id).map_err(|_| invalid())?;
-                (
-                    row.kind,
-                    row.image_path,
-                    row.storage_revision,
-                    Some(row.content_hash),
-                    None,
-                )
+                if row.kind != ClipKind::ImageClipItem {
+                    return Err(invalid());
+                }
+                // 核心库可能保存相对定位符。只投影到当前数据目录，CAS 仍取原记录。
+                let path = if cfg!(feature = "fusion") && db.is_core_store() {
+                    db.core_output_clip(&row).map_err(|_| invalid())?.image_path
+                } else {
+                    row.image_path
+                };
+                (path, row.storage_revision, Some(row.content_hash), None)
             };
-            if kind != ClipKind::ImageClipItem {
-                return Err(invalid());
-            }
             Ok(Self {
                 locator: path.filter(|p| !p.is_empty()).ok_or_else(invalid)?,
                 revision,
@@ -361,10 +405,10 @@ mod native {
             host: &HostState,
             id: &str,
             favorite: bool,
-            request: &NativeClipboardActionRequest,
+            request: &impl ImageTicket,
             dir: &Path,
         ) -> Result<Self, String> {
-            host.verify_native_shell_request(request)?;
+            request.verify(host)?;
             let source = Source::lookup(host, id, favorite)?;
             let paths = host.inner.lock().paths.clone();
             if !paths.is_allowed_image_content_file(Path::new(&source.locator)) {
@@ -395,7 +439,7 @@ mod native {
                 }
             }
             let suffix = extension(&bytes)?;
-            host.verify_native_shell_request(request)?;
+            request.verify(host)?;
             let snapshot = Snapshot::create(dir, &bytes, suffix)?;
             Ok(Self {
                 id: id.into(),
@@ -405,15 +449,11 @@ mod native {
                 snapshot,
             })
         }
-        fn verify(
-            &self,
-            host: &HostState,
-            request: &NativeClipboardActionRequest,
-        ) -> Result<(), String> {
+        fn verify(&self, host: &HostState, request: &impl ImageTicket) -> Result<(), String> {
             if self.source != Source::lookup(host, &self.id, self.favorite)? {
                 return Err(changed());
             }
-            host.verify_native_shell_request(request)
+            request.verify(host)
         }
 
         pub(super) fn recognize(
@@ -441,7 +481,7 @@ mod native {
             id: &str,
             favorite: bool,
             mode: Mode,
-            request: &NativeClipboardActionRequest,
+            request: &impl ImageTicket,
             dir: &Path,
         ) -> Result<Self, String> {
             Ok(Self {
@@ -450,10 +490,33 @@ mod native {
             })
         }
 
+        #[cfg(feature = "fusion")]
+        pub(super) fn prepare_overlay(
+            host: &HostState,
+            item: &crate::model::ClipRecord,
+            guard: &OverlayGuard,
+            dir: &Path,
+        ) -> Result<Self, String> {
+            if item.kind != ClipKind::ImageClipItem || item.id.is_empty() {
+                return Err(invalid());
+            }
+            let transfer = Self::prepare(host, &item.id, false, Mode::Pin, guard, dir)?;
+            // 便捷粘贴在按下时选择，松开时才执行。期间同 ID 的替换也须拒绝。
+            let source = &transfer.image.source;
+            if source.revision != item.storage_revision
+                || source.content_hash.as_deref() != Some(item.content_hash.as_str())
+                || (source.revision.is_none()
+                    && item.image_path.as_deref() != Some(source.locator.as_str()))
+            {
+                return Err(changed());
+            }
+            Ok(transfer)
+        }
+
         fn checked_command(
             self,
             host: &HostState,
-            request: &NativeClipboardActionRequest,
+            request: &impl ImageTicket,
             exe: &Path,
         ) -> Result<(Command, Snapshot), String> {
             let mut cmd = Command::new(exe);
@@ -478,7 +541,7 @@ mod native {
 
     pub(super) fn start(
         host: HostState,
-        request: NativeClipboardActionRequest,
+        request: impl ImageTicket + 'static,
         transfer: Transfer,
         exe: PathBuf,
         guard: impl Send + 'static,
@@ -499,6 +562,7 @@ mod native {
                             .map_err(|_| failed())
                     },
                 );
+                drop(request);
                 drop(host);
                 match launch {
                     Err(error) => {
@@ -824,6 +888,68 @@ mod native {
                 fs::read(f.favorite.image_path.as_ref().unwrap()).unwrap(),
                 original
             );
+        }
+
+        #[cfg(feature = "fusion")]
+        #[test]
+        fn fusion_overlay_snapshot_uses_its_own_ticket_and_rejects_retirement() {
+            use std::sync::{
+                atomic::{AtomicBool, Ordering},
+                Arc,
+            };
+            let f = fixture();
+            let item = f.host.store().lock().get_clip(&f.history.id).unwrap();
+            f.host.inner.lock().window_visible = false;
+            f.host
+                .set_clipboard_ui_runner(|_| panic!("snapshot must not change the clipboard"));
+            f.host
+                .set_input_runner(|_| panic!("snapshot must not inject input"));
+            let live = Arc::new(AtomicBool::new(true));
+            let check = live.clone();
+            let guard: OverlayGuard = Arc::new(move || {
+                check
+                    .load(Ordering::Acquire)
+                    .then_some(())
+                    .ok_or_else(|| "retired".into())
+            });
+            let prepare = |record: &ClipRecord| {
+                Transfer::prepare_overlay(&f.host, record, &guard, f.root.path())
+            };
+            let exe = std::env::current_exe().unwrap();
+            let transfer = prepare(&item).unwrap();
+            let path = transfer.image.snapshot.path.clone();
+            let (command, snapshot) = transfer.checked_command(&f.host, &guard, &exe).unwrap();
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                [
+                    std::ffi::OsStr::new(crate::fusion::WORKER_ARG),
+                    std::ffi::OsStr::new("--pin-file"),
+                    path.as_os_str(),
+                ]
+            );
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                fs::read(f.history.image_path.as_ref().unwrap()).unwrap()
+            );
+            drop(snapshot);
+            assert!(!path.exists());
+
+            let mut stale = item.clone();
+            stale.content_hash = "different".into();
+            assert!(prepare(&stale).is_err());
+            let mut stale = item.clone();
+            stale.storage_revision = Some("changed".into());
+            assert!(prepare(&stale).is_err());
+            let mut renamed = item.clone();
+            renamed.kind = ClipKind::FileClipItem;
+            assert!(prepare(&renamed).is_err());
+
+            let transfer = prepare(&item).unwrap();
+            let path = transfer.image.snapshot.path.clone();
+            live.store(false, Ordering::Release);
+            assert!(transfer.checked_command(&f.host, &guard, &exe).is_err());
+            assert!(!path.exists());
+            assert!(prepare(&item).is_err());
         }
 
         #[cfg(feature = "fusion")]

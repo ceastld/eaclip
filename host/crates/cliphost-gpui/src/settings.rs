@@ -2704,7 +2704,7 @@ impl SettingsForm {
 
     fn tab_focus_handles(&self, cx: &App) -> Vec<FocusHandle> {
         let mut handles = Vec::new();
-        if self.show_trigger_tabs() {
+        if !cfg!(feature = "fusion") && self.show_trigger_tabs() {
             handles.push(self.trigger_tab_focus.clone());
         }
         for group in self.groups() {
@@ -5136,6 +5136,8 @@ pub struct SettingsWindow {
     update_observer: Option<Subscription>,
     #[cfg(feature = "fusion")]
     shot: Option<rustshot::embedded_view::Workspace>,
+    #[cfg(feature = "fusion")]
+    trigger_strip_focus: FocusHandle,
     home_page: Option<Entity<HomeSettingsPage>>,
     home_subscriptions: Vec<Subscription>,
     schemas: HashMap<String, Value>,
@@ -5332,6 +5334,10 @@ impl SettingsWindow {
             return;
         }
         let mut handles = vec![self.search_input.read(cx).focus_handle()];
+        #[cfg(feature = "fusion")]
+        if !self.search_query.is_active() && settings_navigation_id(&self.active) == "trigger" {
+            handles.push(self.trigger_strip_focus.clone());
+        }
         if !self.search_query.is_active() && !self.text_actions_manager && self.active == "menu_global" {
             handles.extend(self.super_menu_sections.focus_handles());
         }
@@ -5389,7 +5395,19 @@ impl SettingsWindow {
         {
             return;
         }
-        if capture_page(&self.active) && !self.search_query.is_active() { return; }
+        if capture_page(&self.active) && !self.search_query.is_active() {
+            #[cfg(feature = "fusion")]
+            if settings_navigation_id(&self.active) == "trigger"
+                && !self.shot.as_ref().is_some_and(|s| s.is_editing_input(cx) || s.is_overlay_open(cx))
+            {
+                if let Some(reverse) = settings_tab_direction(event) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    self.move_tab_focus(reverse, window, cx);
+                }
+            }
+            return;
+        }
         if self.active == "user" && !self.search_query.is_active() {
             if let Some(page) = &self.reopen_page {
                 if page.read(cx).has_overlay() {
@@ -6013,6 +6031,8 @@ impl SettingsWindow {
             webdav_observer: None,
             #[cfg(feature = "fusion")]
             shot: None,
+            #[cfg(feature = "fusion")]
+            trigger_strip_focus: cx.focus_handle().tab_stop(true),
             home_page: None,
             home_subscriptions: Vec::new(),
             device_sync_observer: None,
@@ -7895,8 +7915,14 @@ impl Render for SettingsWindow {
         let full_bleed_body = if let Some(page) = fusion_pages::find(&self.active).filter(|_| !searching) {
             Some(self.shot_body(page, (f32::from(window.viewport_size().width)-sidebar_width).max(1.), window, cx))
         } else { full_bleed_body };
+        #[cfg(feature = "fusion")]
+        let trigger_strip =
+            self.trigger_navigation(f32::from(window.viewport_size().width) - sidebar_width, cx);
+        #[cfg(not(feature = "fusion"))]
+        let trigger_strip: Option<AnyElement> = None;
         let content = if let Some(body) = full_bleed_body {
             rsx! { <div flex_1 min_w_0 h_full flex flex_col overflow_hidden /> }
+                .children(trigger_strip)
                 .children(self.window_message.as_ref().map(|message| {
                     widgets::note(message.clone(), palette).py(px(8.0)).text_color(color(&t.error))
                 }))
@@ -7904,6 +7930,7 @@ impl Render for SettingsWindow {
         } else { rsx! {
             <div flex_1 min_w_0 h_full flex flex_col />
         }
+            .children(trigger_strip)
             .children(super_menu_visible.then(|| self.render_super_menu_tabs(window, cx)))
             .child(
                 rsx! {

@@ -2,6 +2,9 @@
 use crate::{host::HostState, i18n::tr};
 use std::sync::OnceLock;
 
+#[path = "fusion_storage.rs"]
+pub mod storage;
+
 pub const RELEASES_URL: &str = "https://github.com/ceastld/eaclip/releases?q=fusion-v";
 pub const WORKER_ARG: &str = "--raishot-worker";
 pub const ACTIONS: [&str; 9] = [
@@ -44,6 +47,7 @@ pub fn destination(action: &str) -> Option<&'static str> {
         "tools" => Some("shot-tools"),
         "quick-actions" => Some("shot-quick-actions"),
         "hotkeys" => Some("shot-hotkeys"),
+        "action-keys" => Some("shot-action-keys"),
         _ => None,
     }
 }
@@ -156,6 +160,8 @@ mod tests {
         assert_eq!(destination("general"), Some("shot-general"));
         assert_eq!(destination("tools"), Some("shot-tools"));
         assert_eq!(destination("quick-actions"), Some("shot-quick-actions"));
+        assert_eq!(destination("hotkeys"), Some("shot-hotkeys"));
+        assert_eq!(destination("action-keys"), Some("shot-action-keys"));
         for name in [
             "",
             "capture",

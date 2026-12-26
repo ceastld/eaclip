@@ -35,7 +35,7 @@ pub(crate) const TOOLS: [Tool; 9] = [
     tool!("fullscreen", "desktop", "全屏截图", "Full screen"),
     tool!("all-screens", "multi-screen", "所有屏幕", "All displays"),
     tool!("record", "record", "录屏", "Record"),
-    tool!("ocr", "ocr", "识别文字", "OCR"),
+    tool!("ocr", "ocr", "识别并复制", "OCR & copy"),
     tool!("pin", "pin", "贴图", "Pin"),
     tool!("pins", "pins", "贴图管理", "Pins"),
     tool!("history", "image", "图库", "Library"),

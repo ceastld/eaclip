@@ -164,12 +164,32 @@ pub fn pinable(item: &RowItem) -> bool {
     windows_path(&line).is_some() && !line.starts_with('~') && local_raster(&line)
 }
 
+/// Only a stored image has a checked, immutable snapshot to hand to the worker.
+/// File/path rows retain the external-provider behavior.
+pub fn pin_provider<'a>(kind: &str, external: Option<&'a str>) -> Option<&'a str> {
+    if cfg!(feature = "fusion") && kind == "ImageClipItem" {
+        Some(FUSION_PIN)
+    } else {
+        external.filter(|provider| matches!(*provider, "snipaste" | "pixpin"))
+    }
+}
+
+pub const FUSION_PIN: &str = "fusion";
+
+pub fn external_pin_provider(snipaste: bool, pixpin: bool) -> Option<&'static str> {
+    if snipaste {
+        Some("snipaste")
+    } else if pixpin {
+        Some("pixpin")
+    } else {
+        None
+    }
+}
+
 pub fn auto_row_actions(item: &RowItem, provider: Option<&str>) -> Vec<RowAction> {
     let mut automatic = Vec::new();
     if pinable(item) {
-        if let Some(provider) =
-            provider.filter(|provider| matches!(*provider, "snipaste" | "pixpin"))
-        {
+        if let Some(provider) = pin_provider(&item.kind, provider) {
             automatic.push(RowActionKind::Pin {
                 provider: provider.to_string(),
             });
@@ -294,6 +314,7 @@ mod tests {
             file_paths: vec!["C:\\a.png".into()],
             ..Default::default()
         };
+        #[cfg(not(feature = "fusion"))]
         assert_eq!(
             row_actions(&image, ["auto", "auto"], None),
             vec![RowAction {
@@ -313,6 +334,31 @@ mod tests {
         assert_eq!(actions[0].kind.name(), "pin");
         assert_eq!(actions[1].kind.name(), "open");
     }
+    #[cfg(feature = "fusion")]
+    #[test]
+    fn fusion_pins_stored_images_without_an_external_provider_and_honors_slots() {
+        let image = RowItem {
+            kind: "ImageClipItem".into(),
+            ..Default::default()
+        };
+        for provider in [None, Some("snipaste"), Some("pixpin")] {
+            let actions = row_actions(&image, ["auto", "auto"], provider);
+            assert_eq!(
+                actions,
+                vec![RowAction {
+                    shortcut: 1,
+                    kind: RowActionKind::Pin {
+                        provider: FUSION_PIN.into()
+                    },
+                }]
+            );
+            assert!(row_actions(&image, ["none", "open"], provider).is_empty());
+        }
+        assert_eq!(pin_provider("FileClipItem", None), None);
+        assert_eq!(pin_provider("FileClipItem", Some("pixpin")), Some("pixpin"));
+        assert_eq!(pin_provider("TextClipItem", Some(FUSION_PIN)), None);
+    }
+
     #[test]
     fn local_image_text_and_multifile_have_frontend_availability() {
         let image_text = RowItem {

@@ -914,15 +914,13 @@ impl CopyToastOverlay {
                         if !work_identity.live() {
                             return (Vec::new(), ContentResources::default());
                         }
-                        let status = host.pin_overlay_status();
-                        let provider = if status["snipasteAvailable"] == true {
-                            Some("snipaste")
-                        } else if status["pixPinAvailable"] == true {
-                            Some("pixpin")
-                        } else {
+                        let row = row_item(&item);
+                        let external = if cfg!(feature = "fusion") && row.kind == "ImageClipItem" {
                             None
+                        } else {
+                            crate::overlay::actions::external_provider(&host.pin_overlay_status())
                         };
-                        let actions = auto_row_actions(&row_item(&item), provider);
+                        let actions = auto_row_actions(&row, external);
                         if !work_identity.live() {
                             return (actions, ContentResources::default());
                         }
@@ -1470,6 +1468,9 @@ impl CopyToastOverlay {
 
     fn action_label(&self, action: &RowActionKind) -> String {
         match action {
+            RowActionKind::Pin { provider } if provider == crate::overlay::actions::FUSION_PIN => {
+                crate::overlay::actions::pin_label(provider).into()
+            }
             RowActionKind::Pin { provider } => format!(
                 "{} {}",
                 if provider == "snipaste" {

@@ -1301,6 +1301,13 @@ fn open_target(item: &Value) -> Option<OpenTarget> {
     Some(OpenTarget::Uri(uri))
 }
 
+fn selected_pin_provider(item: &Value, external: Option<&'static str>) -> Option<&'static str> {
+    if !can_pin(item) {
+        return None;
+    }
+    crate::overlay::actions::pin_provider(item["kind"].as_str()?, external)
+}
+
 fn can_pin(item: &Value) -> bool {
     if item["kind"].as_str() == Some("ImageClipItem") {
         return true;
@@ -3081,7 +3088,7 @@ impl SuperMenuWindow {
                 if !menu.current(&key) || menu.value_presentation != presentation || menu.category != Category::Clipboard { return; }
                 menu.load_task = None;
                 match result { Ok((page, pin)) => {
-                    menu.pin_provider = if pin["snipasteAvailable"].as_bool() == Some(true) { Some("snipaste") } else if pin["pixPinAvailable"].as_bool() == Some(true) { Some("pixpin") } else { None };
+                    menu.pin_provider = crate::overlay::actions::external_provider(&pin);
                     menu.clips = array(&page, "items"); menu.selected = menu.selected.min(menu.clips.len().saturating_sub(1));
                     menu.accept_clip_page(&page); menu.load_clip_preview(cx); menu.request_clip_thumbs(cx);
                 }, Err(error) => menu.status = error }
@@ -3293,7 +3300,7 @@ impl SuperMenuWindow {
         let host = self.host.clone();
         let id = text(&item, "id");
         let id_after = id.clone();
-        let pin_provider = self.pin_provider;
+        let pin_provider = selected_pin_provider(&item, self.pin_provider);
         let open = open_target(&item);
         self.action_task = Some(cx.spawn(async move |this, cx| {
             let load_key = key.clone();
@@ -3316,9 +3323,16 @@ impl SuperMenuWindow {
                         ),
                         "copy" => host.copy_items(&json!({ "ids": [id] })),
                         "delete" => host.delete_item(&json!({ "id": id })),
-                        "pin" => host.pin_overlay(
-                            &json!({ "ids": [id], "provider": pin_provider.unwrap_or("snipaste") }),
-                        ),
+                        "pin" => match pin_provider {
+                            #[cfg(feature = "fusion")]
+                            Some(crate::overlay::actions::FUSION_PIN) => {
+                                host.pin_super_menu_image(&id, &action_request)
+                            }
+                            Some(provider) => {
+                                host.pin_overlay(&json!({ "ids": [id], "provider": provider }))
+                            }
+                            None => Err(tr("贴图操作不可用", "Pinning is unavailable").into()),
+                        },
                         "open" => {
                             let detail = host.detail(&json!({ "id": id }))?;
                             if !load_key.is_current(&host) {
@@ -5914,8 +5928,8 @@ impl SuperMenuWindow {
             {
                 entries.push(("simulate", "keyboard", tr("模拟输入", "Type text")));
             }
-            if self.pin_provider.is_some() && can_pin(item) {
-                entries.push(("pin", "pin", tr("贴图", "Pin image")));
+            if let Some(provider) = selected_pin_provider(item, self.pin_provider) {
+                entries.push(("pin", "pin", crate::overlay::actions::pin_label(provider)));
             }
             if open_target(item).is_some() {
                 entries.push(("open", "open-panel", tr("打开", "Open")));
@@ -7067,6 +7081,25 @@ mod tests {
         let small = image::load_from_memory(&thumb.image.bytes).unwrap();
         assert!(small.width() <= HUB_THUMB_PIXELS.0 && small.height() <= HUB_THUMB_PIXELS.1);
         assert!(hub_thumbnail(b"not an image".to_vec()).is_none());
+    }
+
+    #[cfg(feature = "fusion")]
+    #[test]
+    fn fusion_super_menu_pins_selected_image_without_a_running_provider() {
+        let image = json!({"kind":"ImageClipItem", "id":"selected"});
+        for external in [None, Some("snipaste"), Some("pixpin")] {
+            assert_eq!(
+                selected_pin_provider(&image, external),
+                Some(crate::overlay::actions::FUSION_PIN)
+            );
+        }
+        let files =
+            json!({"kind":"FileClipItem","fileCount":2,"filePaths":["C:\\a.png","C:\\b.png"]});
+        assert_eq!(selected_pin_provider(&files, Some("pixpin")), None);
+        assert_eq!(
+            selected_pin_provider(&json!({"kind":"TextClipItem"}), None),
+            None
+        );
     }
 
     #[test]

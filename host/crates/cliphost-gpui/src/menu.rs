@@ -40,10 +40,14 @@ impl MenuAction {
         let (pin, edit) = (tr("贴到屏幕", "Pin to screen"), tr("标注图片", "Annotate image"));
         #[cfg(not(feature = "fusion"))]
         let (pin, edit) = (tr("RaiShot 贴图", "Pin with RaiShot"), tr("用 RaiShot 编辑", "Edit with RaiShot"));
+        #[cfg(feature = "fusion")]
+        let ocr = tr("图片识别并收藏…", "Read image and save text…");
+        #[cfg(not(feature = "fusion"))]
+        let ocr = tr("识别文字并收藏…", "Recognize and save text…");
         [
             Self::row("raishot-pin", pin),
             Self::row("raishot-edit", edit),
-            Self::row("raishot-ocr", tr("识别文字并收藏…", "Recognize and save text…")),
+            Self::row("raishot-ocr", ocr),
         ]
     }
 
@@ -632,7 +636,7 @@ mod tests {
         let expected = [
             ("pin", "pin", tr("贴到屏幕", "Pin to screen")),
             ("edit", "edit", tr("标注图片", "Annotate image")),
-            ("ocr", "ocr", tr("识别文字并收藏…", "Recognize and save text…")),
+            ("ocr", "ocr", tr("图片识别并收藏…", "Read image and save text…")),
         ];
         #[cfg(not(feature = "fusion"))]
         let expected = [

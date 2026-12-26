@@ -162,7 +162,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     capture("HotkeyCaptureRecord", 13, "record", Text("屏幕录制", "Record screen"),
         Text("选择区域录屏。", "Select an area to record.")),
     #[cfg(feature = "fusion")]
-    capture("HotkeyCaptureOcr", 14, "ocr", Text("识别并复制文字", "Recognize and copy text"),
+    capture("HotkeyCaptureOcr", 14, "ocr", Text("框选识别并复制", "Capture and copy text"),
         Text("选择屏幕区域，OCR 识别文字后复制到剪贴板。", "Select a region and copy its text to the clipboard with OCR.")),
     #[cfg(feature = "fusion")]
     capture("HotkeyCapturePin", 15, "pin", Text("剪贴板贴图", "Pin from clipboard"),

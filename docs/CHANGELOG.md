@@ -6,6 +6,14 @@
 
 融合版 0.34.2 为未公开发布的候选版本，菜单调整已合入 0.34.3。
 
+## 0.34.6 融合版（2026-12-26）
+
+[版本说明](../release-notes/fusion-v0.34.6.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/fusion-v0.34.6) · Windows x64
+
+- 便捷粘贴、复制通知和超级菜单用内置贴图打开选中的单张图片。框选识别与图片识别按输出用途区分。
+- 「快捷键与唤起」统一管理普通键位、附加组合和动作快捷键。「快捷动作」保留流程编辑和运行，折叠与主菜单重复的原始预设。
+- 数据管理统一查看剪贴板、截图、贴图和录屏的目录与用量，明确清理范围。
+
 ## 0.34.5 融合版（2026-12-26）
 
 [版本说明](../release-notes/fusion-v0.34.5.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/fusion-v0.34.5) · Windows x64

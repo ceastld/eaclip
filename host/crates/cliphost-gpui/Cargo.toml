@@ -14,7 +14,7 @@ native-acceptance = ["cliphost-core/native-acceptance"]
 test-support = ["cliphost-core/test-support", "gpui/image-cache-diagnostics"]
 
 [dependencies]
-rustshot = { git = "https://github.com/ceastld/raishot", rev = "2419652831b3eeca3b34e14b60ec9fbb8ceb18f5", optional = true }
+rustshot = { git = "https://github.com/ceastld/raishot", rev = "989e4d785d51282481f8bf5699c5650780969c0a", optional = true }
 gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
 gpui-rsx = "=0.5.1"
 cliphost-core = { workspace = true }

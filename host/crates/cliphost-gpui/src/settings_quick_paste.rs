@@ -57,10 +57,17 @@ pub(super) fn shortcuts(
         ),
         (
             tr("图片贴图", "Pin image"),
-            tr(
-                "图片条目可点击浮窗中的“贴图”，需要先运行 Snipaste 或 PixPin。",
-                "For an image, click Pin in the overlay. Snipaste or PixPin must be running.",
-            ),
+            if cfg!(feature = "fusion") {
+                tr(
+                    "选择图片条目，点击“贴到屏幕”。使用选中的图片，保留当前剪贴板内容。",
+                    "Select an image and click Pin to screen. The clipboard stays unchanged.",
+                )
+            } else {
+                tr(
+                    "图片条目可点击浮窗中的“贴图”，需要先运行 Snipaste 或 PixPin。",
+                    "For an image, click Pin in the overlay. Snipaste or PixPin must be running.",
+                )
+            },
         ),
         (
             "Esc",

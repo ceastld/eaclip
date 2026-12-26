@@ -1,9 +1,5 @@
 //! JSON view adapter for the core's pure native overlay action model.
-// Keep this shared source usable before the coordinator publishes the module
-// from cliphost-core/lib.rs. No clipboard or input work lives in this adapter.
-#[path = "../../cliphost-core/src/overlay_row_actions.rs"]
-mod model;
-pub use model::*;
+pub use cliphost_core::overlay_row_actions::*;
 
 use serde_json::Value;
 
@@ -27,20 +23,29 @@ pub fn row_item(item: &Value) -> RowItem {
     }
 }
 
-pub fn available_actions(item: &Value, state: &Value) -> Vec<RowAction> {
-    let provider = if state["snipasteAvailable"].as_bool() == Some(true) {
-        Some("snipaste")
-    } else if state["pixPinAvailable"].as_bool() == Some(true) {
-        Some("pixpin")
+pub fn external_provider(state: &Value) -> Option<&'static str> {
+    external_pin_provider(
+        state["snipasteAvailable"] == true,
+        state["pixPinAvailable"] == true,
+    )
+}
+
+pub fn pin_label(provider: &str) -> &'static str {
+    use cliphost_core::i18n::tr;
+    if provider == FUSION_PIN {
+        tr("贴到屏幕", "Pin to screen")
     } else {
-        None
-    };
+        tr("贴图", "Pin image")
+    }
+}
+
+pub fn available_actions(item: &Value, state: &Value) -> Vec<RowAction> {
     row_actions(
         &row_item(item),
         [
             state["shortcut1Action"].as_str().unwrap_or("auto"),
             state["shortcut2Action"].as_str().unwrap_or("auto"),
         ],
-        provider,
+        external_provider(state),
     )
 }

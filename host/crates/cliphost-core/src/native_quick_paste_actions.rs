@@ -44,13 +44,10 @@ fn selected_actions(
     inner: &HostInner,
     item: &ClipRecord,
 ) -> Vec<crate::overlay_row_actions::RowAction> {
-    let provider = if inner.qp.snipaste_available {
-        Some("snipaste")
-    } else if inner.qp.pixpin_available {
-        Some("pixpin")
-    } else {
-        None
-    };
+    let provider = crate::overlay_row_actions::external_pin_provider(
+        inner.qp.snipaste_available,
+        inner.qp.pixpin_available,
+    );
     row_actions(
         &record_row(item),
         [
@@ -296,12 +293,24 @@ impl HostState {
         opts: PasteOptions,
     ) -> Result<(), String> {
         self.verify_qp_row_request(request)?;
-        let projected=self.store().lock().core_io_clip(item).map_err(|e|e.to_string())?;
-        let item=&projected;
         let host = self.clone();
         let ticket = request.clone();
         let guard: Arc<dyn Fn() -> Result<(), String> + Send + Sync> =
             Arc::new(move || host.verify_qp_row_request(&ticket));
+        #[cfg(feature = "fusion")]
+        if matches!(action, RowActionKind::Pin { provider } if provider == crate::overlay_row_actions::FUSION_PIN)
+        {
+            // Use the accepted record before any disposable I/O projection drops its revision.
+            self.pin_history_image_guarded(item, guard)?;
+            self.touch_clip_usage(&item.id);
+            return Ok(());
+        }
+        let projected = self
+            .store()
+            .lock()
+            .core_io_clip(item)
+            .map_err(|e| e.to_string())?;
+        let item = &projected;
         match action {
             RowActionKind::Simulate => {
                 let text = resolve_simulate_text(item);
@@ -602,6 +611,33 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[cfg(feature = "fusion")]
+    #[test]
+    fn fusion_quick_paste_arms_native_pin_for_image_and_honors_disabled_slot() {
+        let (_root, host, _body, inputs) = fixture();
+        {
+            let mut inner = host.inner.lock();
+            inner.qp.items[0].kind = ClipKind::ImageClipItem;
+            inner.qp_config.shortcut1_action = "auto".into();
+            inner.qp.snipaste_available = true;
+        }
+        host.set_clipboard_ui_runner(|_| panic!("arming cannot write to clipboard"));
+        host.qp_arm_native_shortcut(1);
+        {
+            let mut inner = host.inner.lock();
+            let armed = inner.qp.armed.as_ref().unwrap();
+            assert_eq!(armed.kind, "pin");
+            assert_eq!(
+                armed.pin_provider.as_deref(),
+                Some(crate::overlay_row_actions::FUSION_PIN)
+            );
+            inner.qp_config.shortcut1_action = "none".into();
+        }
+        host.qp_arm_native_shortcut(1);
+        assert!(host.inner.lock().qp.armed.is_none());
+        assert_eq!(inputs.load(Ordering::SeqCst), 0);
     }
 
     #[test]

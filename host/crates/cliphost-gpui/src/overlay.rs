@@ -1329,10 +1329,10 @@ impl QuickPasteOverlay {
                 .as_str()
                 .is_some_and(|id| Some(id) == item["id"].as_str())
                 && self.state["armedKind"].as_str() == Some(action.kind.name());
-            let label = match action.kind.name() {
-                "pin" => tr("贴图", "Pin image"),
-                "simulate" => tr("模拟输入", "Type text"),
-                _ => tr("打开", "Open"),
+            let label = match &action.kind {
+                actions::RowActionKind::Pin { provider } => actions::pin_label(provider),
+                actions::RowActionKind::Simulate => tr("模拟输入", "Type text"),
+                actions::RowActionKind::Open { .. } => tr("打开", "Open"),
             };
             let shortcut = action.shortcut;
             let now = Instant::now();

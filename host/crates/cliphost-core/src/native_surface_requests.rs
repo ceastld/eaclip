@@ -1149,6 +1149,18 @@ impl HostState {
         Arc::new(move || host.verify_super_menu_request(&request, native_paste_foreground()))
     }
 
+    #[cfg(feature = "fusion")]
+    pub fn pin_super_menu_image(
+        &self,
+        id: &str,
+        request: &NativeSuperMenuRequest,
+    ) -> Result<Value, String> {
+        let guard = self.super_menu_action_guard(request);
+        guard()?;
+        let item = self.store().lock().get_clip(id).map_err(item_not_found)?;
+        self.pin_history_image_guarded(&item, guard)
+    }
+
     pub fn paste_super_menu_clip(
         &self,
         id: &str,

@@ -12,7 +12,7 @@ const CLIPS: [Command; 3] = [
 ];
 const CAPTURES: [Command; 3] = [
     ("record", "record", "录屏", "Record"),
-    ("ocr", "ocr", "识别文字", "OCR"),
+    ("ocr", "ocr", "识别并复制", "OCR & copy"),
     ("pin", "pin", "剪贴板贴图", "Pin"),
 ];
 const LINKS: [Command; 4] = [
