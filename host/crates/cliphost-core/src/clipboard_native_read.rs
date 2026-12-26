@@ -220,7 +220,7 @@ impl Session {
     }
 
     fn image_once(&mut self) -> Result<(Option<Vec<u8>>, bool, u32), ClipboardReadFailure> {
-        let mut png = self.registered(FMT_PNG)?;
+        let mut png = self.registered(FMT_PNG)?.and_then(dib_png::registered);
         if png.is_none() {
             if let Some(bytes) = self.standard(CF_DIBV5)? {
                 let bitmap = dibv5_bitmap_fallback(&bytes, || {
@@ -229,8 +229,12 @@ impl Session {
                     }).map(Option::flatten)
                 })?;
                 png = match bitmap {
-                    Some(bitmap) => decode_image(bitmap,
-                        |(pixels, width, height)| bgra32_to_png_opaque(&pixels, width, height)),
+                    // This fallback only applies to an unambiguous sRGB declaration
+                    // with ambiguous WPF pixels. Keep the original rendering intent.
+                    Some(bitmap) => decode_image(bitmap, |(pixels, width, height)| {
+                        let color = DibColor::from_v5(&bytes, bytes.len())?;
+                        bgra32_to_png(&pixels, width, height, color)
+                    }),
                     None => decode_image(bytes, dibv5_to_png),
                 };
             }

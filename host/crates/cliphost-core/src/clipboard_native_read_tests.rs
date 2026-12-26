@@ -224,6 +224,103 @@ fn clipboard_read_safety_private_station_native_capture() {
 }
 
 #[test]
+fn registered_png_and_v5_profiles_survive_owned_windows_memory() {
+    use crate::clipboard::dib_tests::{v5, with_profile};
+    use image::ImageDecoder;
+    use windows::Win32::Foundation::GlobalFree;
+
+    // Only use memory allocated by the test. No clipboard access.
+    fn copied(bytes: &[u8]) -> Vec<u8> {
+        unsafe {
+            let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len() + 19).unwrap();
+            let pointer = GlobalLock(memory);
+            assert!(!pointer.is_null());
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.cast(), bytes.len());
+            std::ptr::write_bytes(pointer.cast::<u8>().add(bytes.len()), 0xFB, 19);
+            let _ = GlobalUnlock(memory);
+            let result = lock_bytes(HANDLE(memory.0));
+            let _ = GlobalFree(memory);
+            result.unwrap()
+        }
+    }
+
+    let icc = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    let dib = with_profile(v5(1, 1, 0, &[9, 8, 7, 255], false), 0x4D42_4544, &icc);
+    let encoded = dibv5_to_png(copied(&dib)).unwrap();
+    let mut decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(&encoded)).unwrap();
+    assert_eq!(decoder.icc_profile().unwrap().as_deref(), Some(icc.as_slice()));
+    let png = dib_png::registered(copied(&encoded)).unwrap();
+    assert_eq!(png, encoded);
+    let dir = tempfile::tempdir().unwrap();
+    let item = item_from_snapshot(ClipboardSnapshot {
+        png: Some(png), ..Default::default()
+    }, dir.path(), "fixture.exe").unwrap();
+    assert_eq!(std::fs::read(item.image_path.unwrap()).unwrap(), encoded);
+
+    for length in [0, 8, 16, 33, encoded.len() - 12, encoded.len() - 1] {
+        assert!(dib_png::registered(copied(&encoded[..length])).is_none());
+    }
+    let mut repeated = encoded.clone();
+    repeated.splice(33..33, encoded[8..33].iter().copied());
+    assert!(dib_png::registered(copied(&repeated)).is_none());
+    let mut invalid = encoded;
+    invalid[33..37].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert!(dib_png::registered(copied(&invalid)).is_none());
+}
+
+#[test]
+#[ignore = "requires a private non-interactive window station and an isolated test process"]
+fn private_station_color_profile_capture() {
+    use crate::clipboard::dib_tests::{v5, with_profile};
+    use image::ImageDecoder;
+
+    assert_eq!(std::env::var("CLIPHOST_RUN_PRIVATE_CLIPBOARD_TESTS").as_deref(), Ok("1"));
+    let station = private_station::PrivateStation::create().expect("Private clipboard required");
+    station.verify_current().unwrap();
+    struct ReaderCleanup;
+    impl Drop for ReaderCleanup { fn drop(&mut self) { release_reader_window(); } }
+    let _cleanup = ReaderCleanup;
+    let hwnd = reader_window().unwrap();
+    let icc = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    let dib = with_profile(v5(1, 1, 0, &[1, 2, 3, 255], false), 0x4D42_4544, &icc);
+    let original = dibv5_to_png(with_profile(
+        v5(1, 1, 0xFF00_0000, &[7, 8, 9, 64], false), 0x4D42_4544, &icc,
+    )).unwrap();
+    let mut padded = original.clone();
+    padded.extend_from_slice(&[0xFB; 19]);
+    for (registered, expected) in [
+        (None, [1, 2, 3, 255]),
+        (Some(padded.as_slice()), [7, 8, 9, 64]),
+        (Some(&original[..33]), [1, 2, 3, 255]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        station.verify_current().unwrap();
+        unsafe {
+            OpenClipboard(hwnd).unwrap();
+            let _close = Close::new(None);
+            EmptyClipboard().unwrap();
+            publish(CF_DIBV5, &dib);
+            if let Some(bytes) = registered {
+                let format = windows::Win32::System::DataExchange::RegisterClipboardFormatW(&HSTRING::from(FMT_PNG));
+                assert_ne!(format, 0);
+                publish(format, bytes);
+            }
+        }
+        station.verify_current().unwrap();
+        let (_, item) = capture(dir.path(), "fixture.exe", true, false, "", &|_, _| None,
+            None, None, true).unwrap();
+        let saved = std::fs::read(item.unwrap().image_path.unwrap()).unwrap();
+        let mut decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(&saved)).unwrap();
+        assert_eq!(decoder.icc_profile().unwrap().as_deref(), Some(icc.as_slice()));
+        assert_eq!(image::load_from_memory(&saved).unwrap().to_rgba8().into_raw(), expected);
+        if expected[3] == 64 {
+            assert_eq!(saved.len(), original.len(), "clipboard allocation tail was included");
+            assert_eq!(saved, original);
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires a private window station, never accesses WinSta0 clipboard"]
 fn wecom_private_station_temp_image_bypasses_delayed_bitmap_and_pastes_pixels() {
     assert_eq!(std::env::var("CLIPHOST_RUN_PRIVATE_CLIPBOARD_TESTS").as_deref(), Ok("1"));

@@ -25,6 +25,10 @@ mod native_read;
 #[path = "clipboard_monitor_wait.rs"]
 mod monitor_wait;
 
+#[path = "clipboard_png.rs"]
+mod dib_png;
+use dib_png::Color as DibColor;
+
 #[cfg(test)]
 #[path = "clipboard_read_safety_tests.rs"]
 mod read_safety_tests;
@@ -1990,17 +1994,13 @@ fn copy_bitmap_pixels_open(handle: windows::Win32::Foundation::HANDLE) -> Option
 }
 
 fn bgra32_to_png_opaque(bgra: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
-    let mut rgba = Vec::with_capacity(bgra.len());
-    for chunk in bgra.chunks_exact(4) {
-        rgba.extend_from_slice(&[chunk[2], chunk[1], chunk[0], 255]);
-    }
-    let img = image::RgbaImage::from_raw(width, height, rgba)?;
-    let mut out = Vec::new();
-    let mut cursor = std::io::Cursor::new(&mut out);
-    image::DynamicImage::ImageRgba8(img)
-        .write_to(&mut cursor, image::ImageFormat::Png)
-        .ok()?;
-    Some(out)
+    bgra32_to_png(bgra, width, height, DibColor::Unspecified)
+}
+
+fn bgra32_to_png(bgra: &[u8], width: u32, height: u32, color: DibColor<'_>) -> Option<Vec<u8>> {
+    // CF_BITMAP yields top-down rows without reliable alpha.
+    let (width, height) = (i32::try_from(width).ok()?, i32::try_from(height).ok()?);
+    dib_pixels_to_png(width, -height, 32, false, bgra, color)
 }
 
 /// A packed opaque V5 can contain either ordinary mask-colored pixels plus
@@ -2014,7 +2014,7 @@ fn dibv5_ambiguous_opaque_size(bytes: &[u8]) -> Option<(u32, u32)> {
         || u16::from_le_bytes(bytes[14..16].try_into().ok()?) != 32
         || word(16) != BI_BITFIELDS || word(32) != 0
         || word(40) != 0x00FF_0000 || word(44) != 0x0000_FF00 || word(48) != 0x0000_00FF
-        || word(52) != 0 || word(56) != 0x7352_4742 || word(112) != 0 || word(116) != 0
+        || word(52) != 0 || word(56) != dib_png::LCS_SRGB || word(112) != 0 || word(116) != 0
     { return None; }
     let width = i32::from_le_bytes(bytes[4..8].try_into().ok()?);
     let height = i32::from_le_bytes(bytes[8..12].try_into().ok()?);
@@ -2053,19 +2053,25 @@ pub(crate) fn dibv5_to_png(bytes: Vec<u8>) -> Option<Vec<u8>> {
     let planes = u16::from_le_bytes(bytes[12..14].try_into().ok()?);
     let bit_count = u16::from_le_bytes(bytes[14..16].try_into().ok()?);
     let compression = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
-    if planes != 1 || bit_count != 32 || compression != BI_BITFIELDS {
+    if planes != 1 {
         return None;
     }
-    let red_mask = u32::from_le_bytes(bytes[40..44].try_into().ok()?);
-    let green_mask = u32::from_le_bytes(bytes[44..48].try_into().ok()?);
-    let blue_mask = u32::from_le_bytes(bytes[48..52].try_into().ok()?);
-    let alpha_mask = u32::from_le_bytes(bytes[52..56].try_into().ok()?);
-    if red_mask != 0x00FF_0000 || green_mask != 0x0000_FF00 || blue_mask != 0x0000_00FF
-        || !matches!(alpha_mask, 0 | 0xFF00_0000)
-    {
-        return None;
-    }
-    let pixel_bytes = dib_pixel_bytes(width, height_raw, 32)?;
+    let keep_alpha = match (compression, bit_count) {
+        (BI_BITFIELDS, 32) => {
+            let mask = |offset: usize| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+            if mask(40) != 0x00FF_0000 || mask(44) != 0x0000_FF00 || mask(48) != 0x0000_00FF
+                || !matches!(mask(52), 0 | 0xFF00_0000)
+            {
+                return None;
+            }
+            mask(52) != 0
+        }
+        // BI_RGB has no channel masks. Do not reinterpret a conflicting
+        // bitfields header or take the unused fourth byte as transparency.
+        (BI_RGB, 24 | 32) if bytes[40..56] == [0; 16] => false,
+        _ => return None,
+    };
+    let pixel_bytes = dib_pixel_bytes(width, height_raw, bit_count)?;
     let image_bytes = u32::from_le_bytes(bytes[20..24].try_into().ok()?) as usize;
     if image_bytes != 0 && image_bytes != pixel_bytes {
         return None;
@@ -2073,26 +2079,9 @@ pub(crate) fn dibv5_to_png(bytes: Vec<u8>) -> Option<Vec<u8>> {
     let colors_used = u32::from_le_bytes(bytes[32..36].try_into().ok()?) as usize;
     let pixel_offset = BITMAPV5HEADER_SIZE.checked_add(colors_used.checked_mul(4)?)?;
     let pixel_end = pixel_offset.checked_add(pixel_bytes)?;
-    let color_space = u32::from_le_bytes(bytes[56..60].try_into().ok()?);
-    let profile_offset = u32::from_le_bytes(bytes[112..116].try_into().ok()?) as usize;
-    let profile_bytes = u32::from_le_bytes(bytes[116..120].try_into().ok()?) as usize;
-
-    if pixel_end > bytes.len() {
-        return None;
-    }
-    if profile_offset != 0 || profile_bytes != 0 {
-        // Packed DIB profiles follow the pixels. Never mistake profile bytes
-        // for image data or use an out-of-bounds/overlapping profile declaration.
-        if !matches!(color_space, 0x4C49_4E4B | 0x4D42_4544) || profile_bytes == 0
-            || profile_offset < pixel_end
-            || profile_offset.checked_add(profile_bytes)? > bytes.len()
-        {
-            return None;
-        }
-    }
-    // GlobalSize may exceed the requested size. Extra bytes alone do not
-    // establish another pixel start or invalidate a complete standard bitmap.
-    dib_pixels_to_png(width, height_raw, 32, alpha_mask != 0, &bytes[pixel_offset..pixel_end])
+    let pixels = bytes.get(pixel_offset..pixel_end)?;
+    let color = DibColor::from_v5(&bytes, pixel_end)?;
+    dib_pixels_to_png(width, height_raw, bit_count, keep_alpha, pixels, color)
 }
 
 pub(crate) fn dib_to_png(bytes: Vec<u8>) -> Option<Vec<u8>> {
@@ -2134,7 +2123,7 @@ pub(crate) fn dib_to_png(bytes: Vec<u8>) -> Option<Vec<u8>> {
     if pixel_offset > bytes.len() {
         return None;
     }
-    dib_pixels_to_png(width, height_raw, bit_count, keep_alpha, &bytes[pixel_offset..])
+    dib_pixels_to_png(width, height_raw, bit_count, keep_alpha, &bytes[pixel_offset..], DibColor::Unspecified)
 }
 
 fn dib_pixel_bytes(width: i32, height_raw: i32, bit_count: u16) -> Option<usize> {
@@ -2156,62 +2145,40 @@ fn dib_pixels_to_png(
     bit_count: u16,
     keep_alpha: bool,
     pixels: &[u8],
+    color: DibColor<'_>,
 ) -> Option<Vec<u8>> {
     let expected = dib_pixel_bytes(width, height_raw, bit_count)?;
-    if pixels.len() < expected {
-        return None;
-    }
+    let pixels = pixels.get(..expected)?;
     let width = width as u32;
     let height = height_raw.unsigned_abs();
     let stride = expected / height as usize;
-    let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
-    let bottom_up = height_raw > 0;
+    // Preserve every alpha value when transparency is present. For opaque
+    // images, omit the entire channel instead of compressing a fourth byte.
+    let alpha = keep_alpha && bit_count == 32 && pixels.chunks_exact(4).any(|p| p[3] != 255);
+    let channels = if alpha { 4 } else { 3 };
+    let mut rgb = Vec::with_capacity(width as usize * height as usize * channels);
+    let pixel_size = usize::from(bit_count / 8);
     for y in 0..height as usize {
-        let src_y = if bottom_up {
-            height as usize - 1 - y
-        } else {
-            y
-        };
-        let row = &pixels[src_y * stride..];
-        for x in 0..width as usize {
-            let dst = (y * width as usize + x) * 4;
+        let src_y = if height_raw > 0 { height as usize - 1 - y } else { y };
+        let row = &pixels[src_y * stride..][..width as usize * pixel_size];
+        for pixel in row.chunks_exact(pixel_size) {
             match bit_count {
-                32 => {
-                    let i = x * 4;
-                    rgba[dst] = row[i + 2];
-                    rgba[dst + 1] = row[i + 1];
-                    rgba[dst + 2] = row[i];
-                    rgba[dst + 3] = if keep_alpha { row[i + 3] } else { 255 };
-                }
-                24 => {
-                    let i = x * 3;
-                    rgba[dst] = row[i + 2];
-                    rgba[dst + 1] = row[i + 1];
-                    rgba[dst + 2] = row[i];
-                    rgba[dst + 3] = 255;
+                32 | 24 => {
+                    rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+                    if alpha {
+                        rgb.push(pixel[3]);
+                    }
                 }
                 16 => {
-                    let i = x * 2;
-                    let px = u16::from_le_bytes([row[i], row[i + 1]]);
-                    let r5 = (px >> 10) & 0x1F;
-                    let g5 = (px >> 5) & 0x1F;
-                    let b5 = px & 0x1F;
-                    rgba[dst] = ((r5 as u32 * 255) / 31) as u8;
-                    rgba[dst + 1] = ((g5 as u32 * 255) / 31) as u8;
-                    rgba[dst + 2] = ((b5 as u32 * 255) / 31) as u8;
-                    rgba[dst + 3] = 255;
+                    let px = u16::from_le_bytes([pixel[0], pixel[1]]);
+                    let expand = |v: u16| (((v & 0x1F) * 255) / 31) as u8;
+                    rgb.extend_from_slice(&[expand(px >> 10), expand(px >> 5), expand(px)]);
                 }
                 _ => return None,
             }
         }
     }
-    let img = image::RgbaImage::from_raw(width, height, rgba)?;
-    let mut out = Vec::new();
-    let mut cursor = std::io::Cursor::new(&mut out);
-    image::DynamicImage::ImageRgba8(img)
-        .write_to(&mut cursor, image::ImageFormat::Png)
-        .ok()?;
-    Some(out)
+    dib_png::encode(&rgb, width, height, alpha, color)
 }
 
 #[cfg(windows)]

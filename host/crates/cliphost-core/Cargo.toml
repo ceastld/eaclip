@@ -31,6 +31,7 @@ rsa = { workspace = true }
 rustls = { workspace = true }
 chrono = { workspace = true }
 image = { workspace = true }
+png = "0.18.1"
 open = { workspace = true }
 parking_lot = { workspace = true }
 regex = { workspace = true }
@@ -60,3 +61,6 @@ omnitrigger-browser = { git = "https://github.com/ceastld/omnitrigger-browser", 
 [build-dependencies]
 miniz_oxide = "0.9.1"
 serde_json = { workspace = true }
+
+[dev-dependencies]
+moxcms = "0.8.1"

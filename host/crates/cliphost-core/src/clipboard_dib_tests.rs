@@ -7,7 +7,13 @@ fn set_u32(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
-fn v5(width: u32, height: i32, alpha_mask: u32, rgba: &[u8], repeated_masks: bool) -> Vec<u8> {
+pub(super) fn v5(
+    width: u32,
+    height: i32,
+    alpha_mask: u32,
+    rgba: &[u8],
+    repeated_masks: bool,
+) -> Vec<u8> {
     assert_eq!(
         rgba.len(),
         width as usize * height.unsigned_abs() as usize * 4
@@ -112,7 +118,12 @@ fn dibv5_ambiguous_wpf_uses_independent_bitmap_for_real_seed11_pixels() {
         })
         .unwrap()
         .unwrap();
-        let png = bgra32_to_png_opaque(&bitmap.0, bitmap.1, bitmap.2).unwrap();
+        let color = DibColor::from_v5(&bytes, bytes.len()).unwrap();
+        let png = bgra32_to_png(&bitmap.0, bitmap.1, bitmap.2, color).unwrap();
+        assert_eq!(
+            png_info(&png).srgb,
+            Some(png::SrgbRenderingIntent::Perceptual)
+        );
         assert_eq!(reads, 1);
         assert_eq!(
             image::load_from_memory(&png).unwrap().to_rgba8().into_raw(),
@@ -315,4 +326,165 @@ fn dibv5_profiles_are_only_allowed_after_complete_standard_pixels() {
         set_u32(&mut invalid, offset, value);
         assert!(dibv5_to_png(invalid).is_none());
     }
+}
+
+pub(super) fn with_profile(mut dib: Vec<u8>, color_space: u32, profile: &[u8]) -> Vec<u8> {
+    let start = dib.len() as u32;
+    set_u32(&mut dib, 56, color_space);
+    set_u32(&mut dib, 112, start);
+    set_u32(&mut dib, 116, profile.len() as u32);
+    dib.extend_from_slice(profile);
+    dib
+}
+
+fn png_info(bytes: &[u8]) -> png::Info<'static> {
+    png::Decoder::new(std::io::Cursor::new(bytes))
+        .read_info()
+        .unwrap()
+        .info()
+        .clone()
+}
+
+#[test]
+fn dibv5_embedded_rgb_profile_survives_conversion_drop_and_history() {
+    use image::ImageDecoder;
+
+    let icc = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    let rgba = [13, 24, 35, 127, 40, 65, 80, 255];
+    let mut bytes = v5(1, -2, 0xFF00_0000, &rgba, false);
+    set_u32(&mut bytes, 32, 1);
+    bytes.splice(124..124, [8, 7, 6, 0]);
+    let mut bytes = with_profile(bytes, 0x4D42_4544, &icc);
+    // GlobalSize may include unrelated allocation padding after the profile.
+    bytes.extend_from_slice(&[0xFE; 13]);
+    let png = crate::host::HostState::decode_native_drop_dib(&bytes, true).unwrap();
+    let info = png_info(&png);
+    assert!(info.srgb.is_none());
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+    let mut reader = image::codecs::png::PngDecoder::new(std::io::Cursor::new(&png)).unwrap();
+    assert_eq!(
+        reader.icc_profile().unwrap().as_deref(),
+        Some(icc.as_slice())
+    );
+    assert_eq!(rgba_from_v5(bytes), rgba);
+    assert!(!crate::image_identity::pixel_identity_png(&png));
+
+    let dir = tempfile::tempdir().unwrap();
+    let item = item_from_snapshot(
+        ClipboardSnapshot {
+            png: Some(png.clone()),
+            ..Default::default()
+        },
+        dir.path(),
+        "browser.exe",
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(item.image_path.unwrap()).unwrap(), png);
+}
+
+#[test]
+fn dibv5_srgb_maps_windows_rendering_intent_and_omits_opaque_alpha() {
+    let rgba = [12, 23, 34, 255];
+    for (windows, expected) in [(1, 2), (2, 1), (4, 0), (8, 3), (0, 0)] {
+        let mut dib = v5(1, 1, 0xFF00_0000, &rgba, false);
+        set_u32(&mut dib, 108, windows);
+        let png = dibv5_to_png(dib).unwrap();
+        let info = png_info(&png);
+        assert_eq!(info.srgb.map(|v| v as u8), Some(expected));
+        assert!(info.icc_profile.is_none());
+        assert_eq!(info.color_type, png::ColorType::Rgb);
+        assert!(crate::image_identity::pixel_identity_png(&png));
+        assert_eq!(
+            image::load_from_memory(&png).unwrap().to_rgba8().into_raw(),
+            rgba
+        );
+    }
+}
+
+#[test]
+fn dibv5_uncompressed_rgb_with_profile_ignores_padding_and_reserved_bytes() {
+    let icc = moxcms::ColorProfile::new_adobe_rgb().encode().unwrap();
+    assert_eq!(
+        moxcms::ColorProfile::new_from_slice(&icc)
+            .unwrap()
+            .color_space,
+        moxcms::DataColorSpace::Rgb
+    );
+    for depth in [24u16, 32] {
+        let mut dib = v5(1, 2, 0, &[1, 2, 3, 81, 4, 5, 6, 72], false);
+        dib[14..16].copy_from_slice(&depth.to_le_bytes());
+        set_u32(&mut dib, 16, BI_RGB);
+        dib[40..56].fill(0);
+        let png = dibv5_to_png(with_profile(dib, 0x4D42_4544, &icc)).unwrap();
+        let info = png_info(&png);
+        assert_eq!(info.icc_profile.as_deref(), Some(icc.as_slice()));
+        assert_eq!(info.color_type, png::ColorType::Rgb);
+        assert_eq!(
+            image::load_from_memory(&png).unwrap().to_rgba8().into_raw(),
+            [1, 2, 3, 255, 4, 5, 6, 255]
+        );
+    }
+}
+
+#[test]
+fn dibv5_never_follows_links_or_labels_unknown_and_malformed_profiles() {
+    let rgba = [1, 2, 3, 255];
+    let dib = v5(1, 1, 0, &rgba, false);
+    let mut unknown = dib.clone();
+    set_u32(&mut unknown, 56, 0);
+    let valid = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    let mut fixtures = vec![
+        unknown,
+        with_profile(dib.clone(), 0x4C49_4E4B, b"never-open.icc\0"),
+        with_profile(dib.clone(), 0x4D42_4544, &[1, 2, 3, 4]),
+    ];
+    for (offset, data) in [
+        (0, 12u32.to_be_bytes()),
+        (16, *b"GRAY"),
+        (36, *b"oops"),
+        (128, u32::MAX.to_be_bytes()),
+        (136, u32::MAX.to_be_bytes()),
+        (140, u32::MAX.to_be_bytes()),
+    ] {
+        let mut bad = valid.clone();
+        bad[offset..offset + 4].copy_from_slice(&data);
+        fixtures.push(with_profile(dib.clone(), 0x4D42_4544, &bad));
+    }
+    for bytes in fixtures {
+        let png = dibv5_to_png(bytes).unwrap();
+        let info = png_info(&png);
+        assert!(info.icc_profile.is_none() && info.srgb.is_none());
+        assert_eq!(
+            image::load_from_memory(&png).unwrap().to_rgba8().into_raw(),
+            rgba
+        );
+    }
+}
+
+#[test]
+fn dibv5_opaque_pixels_take_less_space_than_unneeded_rgba() {
+    use rand::{RngCore, SeedableRng};
+
+    let mut rgba = vec![0; 256 * 256 * 4];
+    rand::rngs::StdRng::seed_from_u64(711).fill_bytes(&mut rgba);
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel[3] = 255;
+    }
+    let dib = v5(256, -256, 0, &rgba, false);
+    let png = dibv5_to_png(dib).unwrap();
+    let image = image::RgbaImage::from_raw(256, 256, rgba.clone()).unwrap();
+    let mut old = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image)
+        .write_to(&mut old, image::ImageFormat::Png)
+        .unwrap();
+    eprintln!(
+        "Opaque PNG bytes, RGBA {} vs capture {}",
+        old.get_ref().len(),
+        png.len()
+    );
+    assert!(png.len() < old.get_ref().len());
+    assert_eq!(
+        image::load_from_memory(&png).unwrap().to_rgba8().into_raw(),
+        rgba
+    );
 }
