@@ -6,6 +6,14 @@
 
 融合版 0.34.2 为未公开发布的候选版本，菜单调整已合入 0.34.3。
 
+## 0.34.4 融合版（2026-12-26）
+
+[版本说明](../release-notes/fusion-v0.34.4.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/fusion-v0.34.4) · Windows x64
+
+- 图库和图片工具共用单行筛选栏，窄窗口自动精简按钮。主窗口按显示器工作区和缩放调整初始大小。
+- 无位置记录的图片和文字贴图默认在当前屏幕工作区居中。保留截图原位和已有贴图的位置，原区域脱离所有屏幕时重新适配。
+- 工作台键位直达对应编辑页，统一截图设置入口，标明剪贴板数据的存储范围。
+
 ## 0.34.3 融合版（2026-12-26）
 
 [版本说明](../release-notes/fusion-v0.34.3.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/fusion-v0.34.3) · Windows x64

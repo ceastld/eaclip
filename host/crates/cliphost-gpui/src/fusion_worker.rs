@@ -132,7 +132,7 @@ fn fusion_resident_round_trip() {
     for (action, page) in [
         ("history", "gallery"),
         ("pins", "pins"),
-        ("settings", "general"),
+        ("settings", "settings"),
     ] {
         resident::dispatch(action).unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(4)).unwrap(), page);

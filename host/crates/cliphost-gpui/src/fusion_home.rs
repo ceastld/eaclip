@@ -149,14 +149,14 @@ impl HomeSettingsPage {
             gpui::rgb(if self.dark { 0x65d8cf } else { 0x087e82 }).into();
         let enabled = self.active && !self.leave_locked;
         let hero = |capture: bool| {
-            let (id, icon, title, subtitle, tint, shortcut, tools) = if capture {
+            let (id, icon, title, subtitle, tint, (shortcut, shortcut_page), tools) = if capture {
                 (
                     CAPTURE.action,
                     CAPTURE.icon,
                     tr("区域截图", "Capture region"),
                     " ",
                     secondary_accent,
-                    CAPTURE.shortcut(&statuses),
+                    CAPTURE.shortcut_with_page(&statuses),
                     CAPTURES,
                 )
             } else {
@@ -166,8 +166,11 @@ impl HomeSettingsPage {
                     tr("剪贴板", "Clipboard"),
                     tr("浏览与粘贴历史记录", "Browse and paste history"),
                     primary,
-                    shortcut(&statuses, "HotkeyClipToggle")
-                        .or_else(|| shortcut(&statuses, "UseWinVShortcut")),
+                    (
+                        shortcut(&statuses, "HotkeyClipToggle")
+                            .or_else(|| shortcut(&statuses, "UseWinVShortcut")),
+                        "trigger",
+                    ),
                     CLIPS,
                 )
             };
@@ -275,15 +278,7 @@ impl HomeSettingsPage {
                 ))
                 .child(div().min_w_0().truncate().child(key))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.invoke_workspace_action(
-                        if capture {
-                            "trigger/capture"
-                        } else {
-                            "trigger"
-                        },
-                        window,
-                        cx,
-                    )
+                    this.invoke_workspace_action(shortcut_page, window, cx)
                 }));
             let lower = div()
                 .flex()

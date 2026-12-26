@@ -318,10 +318,46 @@ fn settings_navigation_match_count<'a>(
         .sum()
 }
 
-/// The unified main window hosts settings, device pairing and help at the
-/// confirmed 900 x 640 design size.
+#[cfg(not(feature = "fusion"))]
 fn settings_default_size(height: f32, min_width: f32, min_height: f32) -> (f32, f32) {
     (900.0_f32.max(min_width), height.max(640.0).max(min_height))
+}
+
+/// Reserve 900 logical pixels for the gallery and tools regardless of language.
+#[cfg(feature = "fusion")]
+fn fusion_default_bounds(
+    sidebar_width: f32,
+    height: f32,
+    min: gpui::Size<Pixels>,
+    work: Option<cliphost_core::window_place::OverlayWorkArea>,
+    cx: &App,
+) -> Bounds<Pixels> {
+    let preferred = size(
+        px(sidebar_width + 900.).max(min.width),
+        px(height.max(760.)).max(min.height),
+    );
+    work.and_then(|area| fit_workspace(preferred, min, area))
+        .unwrap_or_else(|| Bounds::centered(None, preferred, cx))
+}
+
+#[cfg(feature = "fusion")]
+fn fit_workspace(
+    preferred: gpui::Size<Pixels>,
+    min: gpui::Size<Pixels>,
+    area: cliphost_core::window_place::OverlayWorkArea,
+) -> Option<Bounds<Pixels>> {
+    let axis = |physical: f64, dpi: f64, preferred: Pixels, min: Pixels| {
+        let span = (physical / dpi).floor() as f32;
+        if !span.is_finite() || span <= 0. {
+            return None;
+        }
+        let extent = preferred.min(px(span - 32.)).max(min);
+        Some((px(span * 0.5), extent))
+    };
+    let (x, w) = axis(area.work.width, area.dpi_scale_x, preferred.width, min.width)?;
+    let (y, h) = axis(area.work.height, area.dpi_scale_y, preferred.height, min.height)?;
+    // GPUI applies WINDOWPLACEMENT in primary monitor workspace coordinates.
+    Some(Bounds::centered_at(point(x, y), size(w, h)))
 }
 
 fn full_width_settings_choice(config_id: &str, key: &str) -> bool {
@@ -5727,9 +5763,20 @@ impl SettingsWindow {
             }
         }
         let s = &tokens.settings;
-        let (width, height) = settings_default_size(s.height, s.min_width, s.min_height);
-        let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
         let min = size(px(s.min_width), px(s.min_height));
+        #[cfg(feature = "fusion")]
+        let bounds = fusion_default_bounds(
+            SettingsGeometry::sidebar_width(s),
+            s.height,
+            min,
+            cliphost_core::window_place::overlay_work_area_from_point(0, 0),
+            cx,
+        );
+        #[cfg(not(feature = "fusion"))]
+        let bounds = {
+            let (width, height) = settings_default_size(s.height, s.min_width, s.min_height);
+            Bounds::centered(None, size(px(width), px(height)), cx)
+        };
         let handle = cx
             .open_window(
                 WindowOptions {
@@ -5770,8 +5817,17 @@ impl SettingsWindow {
             .update(cx, |this, window, _| {
                 if background_qa {
                     let result = crate::platform::register_probe_window(window)
-                        .and_then(|_| crate::platform::set_no_activate(window, true))
-                        .and_then(|_| crate::platform::show_no_activate(window));
+                        .and_then(|_| crate::platform::set_no_activate(window, true));
+                    // Hidden QA windows skip GPUI's initial SetWindowPlacement.
+                    #[cfg(feature = "fusion")]
+                    let result = result.and_then(|_| {
+                        crate::platform::set_geometry(
+                            window,
+                            None,
+                            Some((f32::from(bounds.size.width).into(), f32::from(bounds.size.height).into())),
+                        )
+                    });
+                    let result = result.and_then(|_| crate::platform::show_no_activate(window));
                     if result.is_err() {
                         window.remove_window();
                     }
@@ -8230,6 +8286,34 @@ mod tests {
         assert!(action.is_some());
     }
 
+    #[cfg(feature = "fusion")]
+    #[test]
+    fn fusion_main_window_fits_scaled_work_area_without_raising_minimum() {
+        use cliphost_core::{edge_hide::Rect, window_place::OverlayWorkArea};
+        let min = size(px(560.), px(420.));
+        let fit = |width, height, scale, preferred| {
+            fit_workspace(
+                size(px(preferred), px(760.)),
+                min,
+                OverlayWorkArea {
+                    work: Rect { left: 0., top: 0., width, height },
+                    dpi_scale_x: scale,
+                    dpi_scale_y: scale,
+                },
+            )
+        };
+        let full = fit(1920., 1030., 1.25, 1060.).unwrap();
+        assert_eq!(full.size, size(px(1060.), px(760.)));
+        assert_eq!(full.origin, point(px(238.), px(32.)));
+        assert_eq!(fit(1920., 1030., 1.25, 1117.).unwrap().size.width, px(1117.));
+        let small = fit(1280., 900., 1.25, 1060.).unwrap();
+        assert_eq!(small.size, size(px(992.), px(688.)));
+        assert_eq!(small.origin, point(px(16.), px(16.)));
+        assert_eq!(fit(570., 440., 1., 1060.).unwrap().size, min);
+        assert!(fit(1920., 1080., 0., 1060.).is_none());
+    }
+
+    #[cfg(not(feature = "fusion"))]
     #[test]
     fn main_window_default_preserves_minimum_and_explicit_larger_height() {
         assert_eq!(settings_default_size(580.0, 560.0, 420.0), (900.0, 640.0));

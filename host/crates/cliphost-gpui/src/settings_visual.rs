@@ -17,17 +17,21 @@ pub(super) struct SettingsGeometry {
 }
 
 impl SettingsGeometry {
-    pub(super) fn new(viewport_width: f32, settings: &SettingsTokens) -> Self {
-        // SettingsLayout.css uses max-width: 700px for the narrower sidebar
-        // and padding. The row container, not the viewport, controls stacking.
-        let narrow = viewport_width <= 700.0;
+    pub(super) fn sidebar_width(settings: &SettingsTokens) -> f32 {
         // Keep the longest current label and its search count on one line.
         // The former 122 DIP breakpoint wrapped 资源管理器 and clipped English.
         let sidebar_min = match cliphost_core::i18n::displayed_language() {
             cliphost_core::i18n::LanguageMode::English => 217.0,
             _ => 160.0,
         };
-        let sidebar_width = settings.sidebar_width.max(sidebar_min);
+        settings.sidebar_width.max(sidebar_min)
+    }
+
+    pub(super) fn new(viewport_width: f32, settings: &SettingsTokens) -> Self {
+        // SettingsLayout.css uses max-width: 700px for the narrower sidebar
+        // and padding. The row container, not the viewport, controls stacking.
+        let narrow = viewport_width <= 700.0;
+        let sidebar_width = Self::sidebar_width(settings);
         let content_padding = if narrow {
             14.0
         } else {

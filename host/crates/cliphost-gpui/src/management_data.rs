@@ -325,12 +325,27 @@ impl DataView<'_, '_> {
             .text_color(color(&t.accent))
             .bg(color(&t.accent).opacity(0.10))
             .child(status);
-        let title = actions()
-            .child(self.heading(
+        let heading = if cfg!(feature = "fusion") {
+            self.heading("folder-open", tr("剪贴板数据", "Clipboard data"))
+                .id("clipboard-data-scope")
+                .whitespace_nowrap()
+                .tooltip(settings_help(
+                    tr(
+                        "此目录存放剪贴板历史、收藏和图片。截图图库单独存储。",
+                        "This folder holds clipboard history, favorites and images. The capture library is stored separately.",
+                    )
+                    .into(),
+                    t.clone(),
+                ))
+                .into_any_element()
+        } else {
+            self.heading(
                 "folder-open",
                 tr("历史、收藏和图片", "History, favorites and images"),
-            ))
-            .child(badge);
+            )
+            .into_any_element()
+        };
+        let title = actions().child(heading).child(badge);
         let can_change = !locked && !page.editing_folder;
         let change = tr("更改…", "Change…");
         let mut info = folder_info().child(title);

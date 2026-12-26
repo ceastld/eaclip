@@ -37,7 +37,8 @@ pub fn destination(action: &str) -> Option<&'static str> {
     match action {
         "history" | "gallery" => Some("shot-gallery"),
         "pins" => Some("shot-pins"),
-        "settings" | "general" => Some("shot-general"),
+        "settings" => Some("shot-capture"),
+        "general" => Some("shot-general"),
         "help" => Some("shot-help"),
         "tools" => Some("shot-tools"),
         "quick-actions" => Some("shot-quick-actions"),
@@ -135,7 +136,8 @@ mod tests {
     fn fusion_routes_are_internal_and_distinct_from_capture_commands() {
         assert_eq!(destination("history"), destination("gallery"));
         assert_eq!(destination("pins"), Some("shot-pins"));
-        assert_eq!(destination("settings"), Some("shot-general"));
+        assert_eq!(destination("settings"), Some("shot-capture"));
+        assert_eq!(destination("general"), Some("shot-general"));
         assert_eq!(destination("tools"), Some("shot-tools"));
         assert_eq!(destination("quick-actions"), Some("shot-quick-actions"));
         for name in [

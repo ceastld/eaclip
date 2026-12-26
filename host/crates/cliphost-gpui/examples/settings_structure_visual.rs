@@ -45,6 +45,7 @@ mod fixture {
         dark: bool,
         width: f32,
         height: f32,
+        default_size: bool,
         page: String,
         choice: Option<String>,
         expand: Option<String>,
@@ -65,6 +66,7 @@ mod fixture {
         fn parse() -> Result<Option<Self>> {
             let mut options = Self {
                 dark: false,
+                default_size: false,
                 width: 640.0,
                 height: 600.0,
                 page: "global".into(),
@@ -92,6 +94,7 @@ mod fixture {
                             _ => bail!("--theme requires light or dark"),
                         };
                     }
+                    "--default-size" => options.default_size = true,
                     "--width" | "--height" => {
                         let value: f32 = args.next().context("size requires a value")?.parse()?;
                         if !value.is_finite() || !(400.0..=1600.0).contains(&value) {
@@ -177,7 +180,7 @@ mod fixture {
                             Some(args.next().context("--report requires a path")?.into());
                     }
                     "--help" | "-h" => {
-                        println!("settings_structure_visual --theme light|dark --language zh-CN|en --page home|shot-gallery|shot-tools|shot-pins|shot-capture|shot-quick-actions|global|trigger|trigger/keyboard|trigger/capture (fusion)|trigger/gestures|trigger/window|onboarding|quickPaste|clip|panel|user|menu_global|menu_file|textAction|deviceSync|home|devices|lan|textActions|dataLocation|help|about --width 640 --height 600 --expand ClipListLayoutDensity --query font --choice ShowWindowLocation --scroll-y 300 --scroll-after-open 350 --exit-after-ms 10000 --report .tmp/report.json");
+                        println!("settings_structure_visual --theme light|dark --language zh-CN|en --page home|shot-gallery|shot-tools|shot-pins|shot-capture|shot-quick-actions|global|trigger|trigger/keyboard|trigger/capture (fusion)|trigger/gestures|trigger/window|onboarding|quickPaste|clip|panel|user|menu_global|menu_file|textAction|deviceSync|home|devices|lan|textActions|dataLocation|help|about [--default-size | --width 640 --height 600] --expand ClipListLayoutDensity --query font --choice ShowWindowLocation --scroll-y 300 --scroll-after-open 350 --exit-after-ms 10000 --report .tmp/report.json");
                         println!("--scenario fusion checks real workbench clicks and capture settings routes in one 1000x730 window.");
                         println!("--scenario clipboard probes the 900x640 Chinese clipboard settings with in-window clicks, keys and search.");
                         println!("--scenario super-menu --page menu_global --exit-after-ms 20000 verifies real tab clicks, rapid navigation, a pixel wheel and retained forms across old menu routes.");
@@ -200,9 +203,10 @@ mod fixture {
                     options.choice.is_none() && options.query.is_none() && options.expand.is_none());
                 options.page = "home".into();
                 options.language = LanguageMode::Chinese;
+                options.default_size = false;
                 options.width = 1000.;
                 options.height = 730.;
-                options.exit_after_ms = options.exit_after_ms.max(20_000);
+                options.exit_after_ms = options.exit_after_ms.max(30_000);
             }
             if options.clipboard_scenario {
                 ensure!(!options.super_menu_scenario && options.choice.is_none() && options.query.is_none()
@@ -289,7 +293,7 @@ mod fixture {
             "fixture":"settings-structure-visual", "pid":std::process::id(), "hwnd":hwnd,
             "theme":if options.dark {"dark"} else {"light"}, "page":options.page,
             "language":if options.language == LanguageMode::English { "en" } else { "zh-CN" }, "dataRoot":root,
-            "width":options.width, "height":options.height,
+            "width":options.width, "height":options.height, "defaultSize":options.default_size,
             "viewport":{"width":f32::from(viewport.width),"height":f32::from(viewport.height)},
             "scaleFactor":window.scale_factor(), "elapsedMs":started.elapsed().as_millis(),
             "exitAfterMs":options.exit_after_ms, "selfExitRequested":self_exit,
@@ -317,7 +321,13 @@ mod fixture {
         ("shot-pin", Some((247., 69.))), ("shot-translation", None),
         ("shot-save", None), ("shot-toolbar", None), ("shot-general", None),
         ("shot-help", None), ("shot-capture", Some((235., 69.))), ("shot-hotkeys", None),
-        ("trigger", Some((235., 69.))), ("shot-gallery", None), ("home", Some((70., 69.))),
+        ("trigger", Some((235., 69.))), ("shot-gallery", None),
+        // Recordings, More, New and Tools. Dismiss each popup inside our own toolbar.
+        ("shot-gallery", Some((352., 74.))),
+        ("shot-gallery", Some((963., 74.))), ("shot-gallery", Some((470., 74.))),
+        ("shot-gallery", Some((905., 74.))), ("shot-gallery", Some((470., 74.))),
+        ("shot-gallery", Some((831., 74.))), ("shot-gallery", Some((470., 74.))),
+        ("home", Some((70., 69.))),
     ];
 
     const MENU_SECTIONS: [&str; 5] = ["general", "items", "windows", "files", "text-actions"];
@@ -1008,8 +1018,10 @@ mod fixture {
             .then(|| host.lan_status()["pairingCode"]["code"].as_str().unwrap_or_default().to_owned());
         let pairing_host = host.clone();
         let mut tokens = DesignTokens::from_json(TOKENS_JSON).map_err(|error| anyhow!(error))?;
-        tokens.settings.width = options.width;
-        tokens.settings.height = options.height;
+        if !options.default_size {
+            tokens.settings.width = options.width;
+            tokens.settings.height = options.height;
+        }
         let started = Instant::now();
         let final_report = report.clone();
         let expected_choice = options.choice.clone();
@@ -1031,18 +1043,20 @@ mod fixture {
             )
             .expect("create non-activating isolated SettingsWindow");
             let handle = handle.expect("settings window handle");
-            // Hidden startup can inherit a work-area-sized client. Establish
-            // the requested capture geometry through the own-HWND dispatcher.
-            handle
-                .update(cx, |_, window, _| {
-                    platform::set_geometry(
-                        window,
-                        None,
-                        Some((f64::from(options.width), f64::from(options.height))),
-                    )
-                })
-                .expect("access settings preview")
-                .expect("set preview client size");
+            if !options.default_size {
+                // Hidden startup can inherit a work-area-sized client. Establish
+                // the requested capture geometry through the own-HWND dispatcher.
+                handle
+                    .update(cx, |_, window, _| {
+                        platform::set_geometry(
+                            window,
+                            None,
+                            Some((f64::from(options.width), f64::from(options.height))),
+                        )
+                    })
+                    .expect("access settings preview")
+                    .expect("set preview client size");
+            }
             cx.on_window_closed(|cx| {
                 if cx.windows().is_empty() {
                     cx.quit();

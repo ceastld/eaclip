@@ -74,16 +74,32 @@ impl Tool {
         self.short.get()
     }
 
+    fn resolve_shortcut(
+        self,
+        statuses: &Value,
+        advanced: impl FnOnce() -> Option<String>,
+    ) -> (Option<String>, &'static str) {
+        if let Some(keys) = self.binding().and_then(|b| shortcut(statuses, b.key)) {
+            (Some(keys), "trigger/capture")
+        } else if let Some(keys) = advanced().filter(|keys| !keys.trim().is_empty()) {
+            (Some(keys), "shot-hotkeys")
+        } else {
+            (None, "trigger/capture")
+        }
+    }
+
+    pub fn shortcut_with_page(self, statuses: &Value) -> (Option<String>, &'static str) {
+        self.resolve_shortcut(statuses, || {
+            if cfg!(test) || cliphost_core::is_headless() {
+                None
+            } else {
+                rustshot::embedded_resident::shortcut_label(self.action)
+            }
+        })
+    }
+
     pub fn shortcut(self, statuses: &Value) -> Option<String> {
-        self.binding()
-            .and_then(|binding| shortcut(statuses, binding.key))
-            .or_else(|| {
-                if cfg!(test) || cliphost_core::is_headless() {
-                    None
-                } else {
-                    rustshot::embedded_resident::shortcut_label(self.action)
-                }
-            })
+        self.shortcut_with_page(statuses).0
     }
 
     pub fn label(self, statuses: &Value, gap: &str) -> String {
@@ -144,6 +160,31 @@ mod tests {
         }
         assert!(menu_tool("raishot-pin").is_none());
         assert!(menu_tool("raishot-ocr").is_none());
+    }
+
+    #[test]
+    fn capture_badge_opens_the_editor_for_the_displayed_shortcut() {
+        let mut status = json!([{
+            "configKey": "HotkeyCapture", "state": "Registered", "chord": "Ctrl+Oem3"
+        }]);
+        let advanced = || Some("CapsLock + A".to_owned());
+        assert_eq!(
+            CAPTURE.resolve_shortcut(&status, advanced),
+            (Some("Ctrl+`".to_owned()), "trigger/capture")
+        );
+        status[0]["state"] = json!("Failed");
+        assert_eq!(
+            CAPTURE.resolve_shortcut(&status, advanced),
+            (advanced(), "shot-hotkeys")
+        );
+        assert_eq!(
+            CAPTURE.shortcut_with_page(&Value::Null),
+            (None, "trigger/capture")
+        );
+        assert_eq!(
+            CAPTURE.resolve_shortcut(&status, || Some(" ".to_owned())),
+            (None, "trigger/capture")
+        );
     }
 
     #[test]
