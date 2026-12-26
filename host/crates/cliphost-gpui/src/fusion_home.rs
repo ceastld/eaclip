@@ -13,7 +13,7 @@ const CLIPS: [Command; 3] = [
 const CAPTURES: [Command; 3] = [
     ("record", "record", "录屏", "Record"),
     ("ocr", "ocr", "识别文字", "OCR"),
-    ("pin", "pin", "贴图", "Pin"),
+    ("pin", "pin", "剪贴板贴图", "Pin"),
 ];
 const LINKS: [Command; 4] = [
     ("shot-gallery", "image", "图库", "Library"),

@@ -70,8 +70,27 @@ impl TrayGuard {
 }
 
 #[cfg(windows)]
+mod commands {
+    pub(super) const SHOW: usize = 1;
+    pub(super) const HIDE: usize = 2;
+    pub(super) const EXIT: usize = 3;
+    pub(super) const MAIN: usize = 4;
+    pub(super) const FAVORITES: usize = 5;
+    pub(super) const SETTINGS: usize = 6;
+    pub(super) const HELP: usize = 7;
+    pub(super) const SUPER_MENU: usize = 8;
+    pub(super) const LAN_SHARE: usize = 9;
+    #[cfg(feature = "fusion")]
+    pub(super) const TRIGGERS: usize = 10;
+}
+
+#[cfg(all(windows, feature = "fusion"))]
+#[path = "fusion_tray.rs"]
+mod fusion;
+
+#[cfg(windows)]
 mod win {
-    use super::*;
+    use super::{commands::*, *};
     use cliphost_core::i18n::{set_language, tr};
     use std::cell::{Cell, RefCell};
     use std::sync::mpsc::SyncSender;
@@ -85,21 +104,6 @@ mod win {
     };
 
     const CALLBACK: u32 = WM_APP + 317;
-    const SHOW: usize = 1;
-    const HIDE: usize = 2;
-    const EXIT: usize = 3;
-    const MAIN: usize = 4;
-    const FAVORITES: usize = 5;
-    const SETTINGS: usize = 6;
-    const HELP: usize = 7;
-    const SUPER_MENU: usize = 8;
-    const LAN_SHARE: usize = 9;
-    #[cfg(feature = "fusion")]
-    const TRIGGERS: usize = 10;
-    #[cfg(feature = "fusion")]
-    const FIRST_TOOL: usize = 20;
-    #[cfg(feature = "fusion")]
-    const FIRST_EXTRA: usize = 100;
     const LANGUAGE_TIMER: usize = 1;
 
     fn tooltip() -> &'static str {
@@ -274,120 +278,26 @@ mod win {
         DefWindowProcW(hwnd, message, wp, lp)
     }
 
-    #[cfg(feature = "fusion")]
-    unsafe fn append_capture_tools(
-        menu: HMENU,
-        host: &HostState,
-        extras: &mut Vec<String>,
-    ) -> Result<(), String> {
-        let statuses = host.hotkey_binding_statuses();
-        let tools = crate::fusion_tools::TOOLS;
-        let label = |text: &str| text.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
-        let capture = label(&tools[0].label(&statuses, "\t"));
-        AppendMenuW(menu, MF_STRING, FIRST_TOOL, PCWSTR(capture.as_ptr()))
-            .map_err(|error| error.to_string())?;
-        let more = label(tr("截图与录屏", "Capture tools"));
-        let submenu = CreatePopupMenu().map_err(|error| error.to_string())?;
-        // Attach first: DestroyMenu on the parent will also clean up this
-        // submenu if appending any of its children fails.
-        if let Err(error) = AppendMenuW(menu, MF_POPUP, submenu.0 as usize, PCWSTR(more.as_ptr())) {
-            let _ = DestroyMenu(submenu);
-            return Err(error.to_string());
-        }
-        for (index, tool) in tools.into_iter().enumerate().skip(1) {
-            if matches!(tool.action, "pin" | "settings") {
-                AppendMenuW(submenu, MF_SEPARATOR, 0, None).map_err(|error| error.to_string())?;
-            }
-            let item = label(&tool.label(&statuses, "\t"));
-            AppendMenuW(
-                submenu,
-                MF_STRING,
-                FIRST_TOOL + index,
-                PCWSTR(item.as_ptr()),
-            )
-            .map_err(|error| error.to_string())?;
-        }
-        for (action, zh, en) in [
-            ("tools", "图片工具", "Image tools"),
-            ("help", "截图帮助", "Capture help"),
+    #[cfg(not(feature = "fusion"))]
+    unsafe fn append_clipboard_menu(menu: HMENU) -> Result<(), String> {
+        for (id, zh, en) in [
+            (MAIN, "打开主窗口", "Open main window"),
+            (SHOW, "剪贴板", "Clipboard"),
+            (FAVORITES, "收藏", "Favorites"),
+            (SUPER_MENU, "超级菜单", "Super menu"),
+            (LAN_SHARE, "设备互传", "Device sharing"),
+            (SETTINGS, "设置", "Settings"),
+            (HELP, "帮助", "Help"),
         ] {
-            let text = label(tr(zh, en));
-            AppendMenuW(
-                submenu,
-                MF_STRING,
-                FIRST_EXTRA + extras.len(),
-                PCWSTR(text.as_ptr()),
-            )
+            let label: Vec<u16> = tr(zh, en).encode_utf16().chain(Some(0)).collect();
+            AppendMenuW(menu, MF_STRING, id, PCWSTR(label.as_ptr()))
+                .map_err(|error| error.to_string())?;
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, None).map_err(|error| error.to_string())?;
+        let exit: Vec<u16> = tr("退出", "Exit").encode_utf16().chain(Some(0)).collect();
+        AppendMenuW(menu, MF_STRING, EXIT, PCWSTR(exit.as_ptr()))
             .map_err(|error| error.to_string())?;
-            extras.push(action.to_string());
-        }
-        let pins = [
-            ("pin-file", "打开图片贴图…", "Pin file…"),
-            (
-                "pin-restore",
-                "恢复最近关闭的贴图",
-                "Restore last closed pin",
-            ),
-            (
-                "pin-toggle",
-                "显示或隐藏当前分组",
-                "Show or hide current group",
-            ),
-            ("pin-previous", "上一个分组", "Previous group"),
-            ("pin-next", "下一个分组", "Next group"),
-            ("pin-interact", "恢复贴图交互", "Restore interaction"),
-            ("pin-show-all", "显示全部贴图", "Show all pins"),
-            ("pin-hide-all", "隐藏全部贴图", "Hide all pins"),
-            ("pin-close-all", "关闭全部贴图", "Close all pins"),
-            ("pins", "贴图管理", "Manage pins"),
-        ]
-        .into_iter()
-        .map(|(action, zh, en)| (action.into(), tr(zh, en).to_string()))
-        .collect::<Vec<_>>();
-        let mut recipes = rustshot::embedded_resident::quick_actions()
-            .into_iter()
-            .map(|(id, title)| (format!("quick:{id}"), title))
-            .collect::<Vec<_>>();
-        recipes.push((
-            "quick-actions".into(),
-            tr("管理快捷动作…", "Manage actions…").into(),
-        ));
-        for (title, actions) in [
-            (tr("贴图", "Pins"), pins),
-            (tr("快捷动作", "Quick actions"), recipes),
-        ] {
-            let sub = CreatePopupMenu().map_err(|e| e.to_string())?;
-            let title = label(title);
-            if let Err(err) = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(title.as_ptr())) {
-                let _ = DestroyMenu(sub);
-                return Err(err.to_string());
-            }
-            for (index, (action, title)) in actions.into_iter().enumerate() {
-                if index > 0
-                    && matches!(
-                        action.as_str(),
-                        "pin-toggle" | "pin-show-all" | "pins" | "quick-actions"
-                    )
-                {
-                    AppendMenuW(sub, MF_SEPARATOR, 0, None).map_err(|e| e.to_string())?;
-                }
-                let mut title = title.replace('&', "&&").replace(['\r', '\n', '\t'], " ");
-                if let Some(key) = rustshot::embedded_resident::shortcut_label(&action) {
-                    title.push('\t');
-                    title.push_str(&key);
-                }
-                let text = label(&title);
-                AppendMenuW(
-                    sub,
-                    MF_STRING,
-                    FIRST_EXTRA + extras.len(),
-                    PCWSTR(text.as_ptr()),
-                )
-                .map_err(|e| e.to_string())?;
-                extras.push(action);
-            }
-        }
-        AppendMenuW(menu, MF_SEPARATOR, 0, None).map_err(|error| error.to_string())
+        Ok(())
     }
 
     unsafe fn show_menu(hwnd: HWND, state: &TrayState) -> Result<(), String> {
@@ -406,35 +316,21 @@ mod win {
             foreground.0 as isize
         };
         let target = cliphost_core::input_target::InputTarget::capture(external).ok();
+        let mut point = POINT::default();
+        GetCursorPos(&mut point).map_err(|error| error.to_string())?;
         let menu = CreatePopupMenu().map_err(|error| error.to_string())?;
+        // The native items reference these bitmaps until DestroyMenu below.
         #[cfg(feature = "fusion")]
-        let mut extra_actions = Vec::new();
+        let mut fusion = super::fusion::FusionMenu::new(point, theme);
         let result = (|| {
-            for (id, zh, en) in [
-                (MAIN, "打开主窗口", "Open main window"),
-                (SHOW, "剪贴板", "Clipboard"),
-                (FAVORITES, "收藏", "Favorites"),
-                (SUPER_MENU, "超级菜单", "Super menu"),
-                (LAN_SHARE, "设备互传", "Device sharing"),
-                #[cfg(feature = "fusion")]
-                (TRIGGERS, "快捷键与唤起", "Shortcuts & triggers"),
-                (SETTINGS, "设置", "Settings"),
-                (HELP, "帮助", "Help"),
-            ] {
-                let label: Vec<u16> = tr(zh, en).encode_utf16().chain(Some(0)).collect();
-                AppendMenuW(menu, MF_STRING, id, PCWSTR(label.as_ptr()))
-                    .map_err(|error| error.to_string())?;
-                #[cfg(feature = "fusion")]
-                if id == SHOW {
-                    append_capture_tools(menu, &state.host, &mut extra_actions)?;
-                }
-            }
-            AppendMenuW(menu, MF_SEPARATOR, 0, None).map_err(|error| error.to_string())?;
-            let exit: Vec<u16> = tr("退出", "Exit").encode_utf16().chain(Some(0)).collect();
-            AppendMenuW(menu, MF_STRING, EXIT, PCWSTR(exit.as_ptr()))
-                .map_err(|error| error.to_string())?;
-            let mut point = POINT::default();
-            GetCursorPos(&mut point).map_err(|error| error.to_string())?;
+            #[cfg(not(feature = "fusion"))]
+            append_clipboard_menu(menu)?;
+            #[cfg(feature = "fusion")]
+            fusion.populate(
+                menu,
+                &state.host.hotkey_binding_statuses(),
+                rustshot::embedded_resident::quick_actions(),
+            ).map_err(|e| e.to_string())?;
             // Win32 requires a foreground menu owner for outside-click dismissal.
             // Its temporary own-process HWND must not become a paste destination.
             let _ = SetForegroundWindow(hwnd);
@@ -450,9 +346,7 @@ mod win {
             .0 as usize;
             let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             #[cfg(feature = "fusion")]
-            if let Some(action) = action.checked_sub(FIRST_TOOL)
-                .and_then(|index| crate::fusion_tools::TOOLS.get(index).map(|tool| tool.action))
-                .or_else(|| action.checked_sub(FIRST_EXTRA).and_then(|index|extra_actions.get(index).map(String::as_str))) {
+            if let Some(action) = fusion.action(action) {
                 // A screenshot doesn't require a paste destination. An elevated
                 // foreground may refuse activation without blocking capture.
                 if IsWindow(Some(foreground)).as_bool() {
@@ -490,6 +384,9 @@ mod win {
                 LAN_SHARE => state.host.show_web_route("/main/lan"),
                 #[cfg(feature = "fusion")]
                 TRIGGERS => state.host.show_web_route("/main/settings/trigger"),
+                #[cfg(feature = "fusion")]
+                SETTINGS => state.host.show_web_route("/main/settings/global"),
+                #[cfg(not(feature = "fusion"))]
                 SETTINGS => state.host.show_web_route("/main/settings"),
                 HELP => state.host.show_web_route("/main/docs"),
                 HIDE => {

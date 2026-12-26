@@ -4,6 +4,13 @@
 
 0.31.18、0.31.19、0.31.20、0.31.22、0.31.25、0.31.27、0.32.9 和 0.32.26 是未公开发布的候选版本，其内容分别由 0.31.21、0.31.23、0.31.26、0.31.28、0.32.10 和 0.32.27 承接，因此不单独列出。
 
+## 0.34.1 融合版（2026-12-26）
+
+[版本说明](../release-notes/fusion-v0.34.1.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/fusion-v0.34.1) · Windows x64
+
+- [托盘菜单](fusion.md#托盘菜单) 恢复图标，截图、录屏、识别文字和剪贴板贴图可直接启动。剪贴板功能合并到一个子菜单。
+- 工作台明确标出「剪贴板贴图」，与截图后贴图和贴图管理分开。
+
 ## 0.34.0 融合版（2026-12-26）
 
 [版本说明](../release-notes/fusion-v0.34.0.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/fusion-v0.34.0) · Windows x64

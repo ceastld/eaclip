@@ -70,6 +70,8 @@ pub mod text_action_launcher;
 pub mod titlebar_layout;
 pub mod tray;
 mod tray_theme;
+#[cfg(all(windows, feature = "fusion"))]
+mod fusion_tray_icons;
 pub mod view;
 pub mod window_background;
 pub mod window_glass;
