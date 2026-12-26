@@ -688,7 +688,8 @@ fn bootstrap_instance<T>(
     reacquire: impl FnOnce() -> Result<T, String>,
 ) -> Result<(AppPaths, T), String> {
     let paths = prepare_paths()?;
-    if isolated {
+    // A temporary library's settings must not relaunch the host as administrator.
+    if isolated || paths.is_data_fallback() {
         return Ok((paths, initial_claim));
     }
     // ensure_elevated can launch and exit. The child's single-instance probe

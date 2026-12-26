@@ -79,7 +79,10 @@ fn bootstrap_keeps_early_rust_database_when_both_generations_exist_without_rust_
 
     assert_eq!(location.resolve().unwrap(), *rust_root);
     assert!(location.override_path().unwrap().is_none());
-    assert_eq!(location.legacy_data_root().unwrap(), Some(old_root.clone()));
+    assert_eq!(
+        location.legacy_data_root(None).unwrap(),
+        Some(old_root.clone())
+    );
     assert_eq!(
         fs::read(rust_root.join("userdata.db")).unwrap(),
         b"original Rust data"
@@ -112,8 +115,13 @@ fn bootstrap_uses_redirected_documents_and_persists_choice_without_moving_files(
         .join("userdata.db")
         .exists());
     fs::remove_file(documents.join("userdata.db")).unwrap();
-    let error = location.resolve().unwrap_err();
-    assert!(error.contains("userdata.db"), "{error}");
+    let default = location.default_root.as_ref().unwrap();
+    database(default, b"existing default database");
+    let paths = location.resolve_paths().unwrap();
+    assert_eq!(&paths.data_root, default);
+    assert_eq!(paths.fallback_from.as_ref(), Some(documents));
+    assert_eq!(fs::read(&paths.db).unwrap(), b"existing default database");
+    assert!(!documents.join("userdata.db").exists());
     assert_eq!(fs::read(location.sidecar_path().unwrap()).unwrap(), saved);
     database(documents, b"document database");
     assert_eq!(location.resolve().unwrap(), *documents);
@@ -123,7 +131,7 @@ fn bootstrap_uses_redirected_documents_and_persists_choice_without_moving_files(
 #[test]
 fn bootstrap_retries_unavailable_recorded_csharp_data_before_adopting_any_other_library() {
     let (dir, location, sources) = fixture();
-    let old_root = dir.path().join("offline-csharp");
+    let old_root = dir.path().join("Documents/Quicker/Ceastld");
     pointer(
         sources.csharp_sidecar.as_ref().unwrap(),
         json!({"dataRoot":old_root}),
@@ -132,12 +140,28 @@ fn bootstrap_retries_unavailable_recorded_csharp_data_before_adopting_any_other_
         sources.documents_root.as_ref().unwrap(),
         b"older documents database",
     );
-    assert!(location.resolve().unwrap_err().contains("offline-csharp"));
-    assert!(!location.sidecar_path().unwrap().exists());
+    let legacy_pointer = sources.csharp_sidecar.as_ref().unwrap();
+    let original = fs::read(legacy_pointer).unwrap();
+    let default = location.default_root.as_ref().unwrap();
+    let paths = location.resolve_paths().unwrap();
+    assert_eq!(&paths.data_root, default);
+    assert_eq!(paths.fallback_from.as_ref(), Some(&old_root));
+    assert_eq!(location.override_path().unwrap().as_ref(), Some(&old_root));
+    assert!(!paths.db.exists());
+    database(default, b"recorded during fallback");
+    assert_eq!(&location.resolve().unwrap(), default);
     assert!(!old_root.exists());
+    assert!(location
+        .legacy_data_root(None)
+        .unwrap_err()
+        .contains("没有 userdata.db"));
 
     database(&old_root, b"restored C# data");
-    assert_eq!(location.resolve().unwrap(), old_root);
+    let restored = location.resolve_paths().unwrap();
+    assert_eq!(restored.data_root, old_root);
+    assert!(restored.fallback_from.is_none());
+    assert_eq!(fs::read(paths.db).unwrap(), b"recorded during fallback");
+    assert_eq!(fs::read(legacy_pointer).unwrap(), original);
 }
 
 #[test]
@@ -147,12 +171,76 @@ fn bootstrap_previous_automatic_rust_sidecar_still_expects_the_adopted_database(
     let sidecar = location.sidecar_path().unwrap();
     pointer(&sidecar, json!({"dataRoot":old_root,"useDefault":false}));
     let original = fs::read(&sidecar).unwrap();
-    assert!(location.resolve().unwrap_err().contains("offline-legacy"));
+    let paths = location.resolve_paths().unwrap();
+    assert_eq!(Some(&paths.data_root), location.default_root.as_ref());
+    assert_eq!(paths.fallback_from.as_ref(), Some(&old_root));
     assert_eq!(fs::read(&sidecar).unwrap(), original);
     assert!(!old_root.exists());
 
     database(&old_root, b"restored data");
     assert_eq!(location.resolve().unwrap(), old_root);
+}
+
+#[test]
+fn bootstrap_fallback_respects_explicit_default_and_new_custom_folders() {
+    let (dir, location, _) = fixture();
+    let default = location.default_root.as_ref().unwrap();
+    let original = dir.path().join("unavailable");
+    let sidecar = location.sidecar_path().unwrap();
+    pointer(&sidecar, json!({"dataRoot":original,"expectDatabase":true}));
+    assert_eq!(&location.resolve().unwrap(), default);
+    location.write_override(None).unwrap();
+    database(&original, b"restored later");
+    let paths = location.resolve_paths().unwrap();
+    assert_eq!(&paths.data_root, default);
+    assert!(paths.fallback_from.is_none());
+
+    let new_folder = dir.path().join("new-empty");
+    location.write_override(Some(&new_folder)).unwrap();
+    let paths = location.resolve_paths().unwrap();
+    assert_eq!(paths.data_root, new_folder);
+    assert!(paths.fallback_from.is_none());
+}
+
+#[test]
+fn bootstrap_never_creates_a_replacement_at_the_missing_database_path() {
+    let (_dir, location, _) = fixture();
+    let default = location.default_root.as_ref().unwrap();
+    let sidecar = location.sidecar_path().unwrap();
+    pointer(
+        &sidecar,
+        json!({"dataRoot":default,"useDefault":true,"expectDatabase":true}),
+    );
+    let saved = fs::read(&sidecar).unwrap();
+    assert!(location.resolve().unwrap_err().contains("没有 userdata.db"));
+    assert!(!default.join("userdata.db").exists());
+    assert_eq!(fs::read(sidecar).unwrap(), saved);
+}
+
+#[test]
+fn bootstrap_does_not_redirect_invalid_or_locked_database_files() {
+    let (dir, location, _) = fixture();
+    let custom = dir.path().join("custom");
+    let sidecar = location.sidecar_path().unwrap();
+    pointer(&sidecar, json!({"dataRoot":custom,"expectDatabase":true}));
+    let db = custom.join("userdata.db");
+    fs::create_dir_all(&db).unwrap();
+    assert!(location.resolve().is_err());
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::remove_dir(&db).unwrap();
+        database(&custom, b"locked");
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&db)
+            .unwrap();
+        assert!(location.resolve().unwrap_err().contains("不可读"));
+        drop(held);
+        assert_eq!(location.resolve().unwrap(), custom);
+    }
+    assert!(!location.default_root.unwrap().join("userdata.db").exists());
 }
 
 #[test]

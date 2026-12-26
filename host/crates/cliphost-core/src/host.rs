@@ -327,6 +327,7 @@ struct HostInner {
     input_menu_cleanup: Vec<String>,
     paths: AppPaths,
     data_location: crate::data_location::DataLocation,
+    data_fallback_notice_pending: bool,
     store: Arc<Mutex<AppStore>>,
     config: ClipConfigDto,
     filters: Vec<ClipFilterItemDto>,
@@ -1280,6 +1281,7 @@ impl HostState {
             return Err("不可使用其它后端的数据目录。".into());
         }
         paths.ensure().map_err(|e| e.to_string())?;
+        let using_fallback = paths.is_data_fallback();
         let clipboard_normal_size = crate::window_state::load(&paths.data_root, crate::window_state::CLIP_WINDOW)
             .as_ref().and_then(crate::window_state::clipboard_normal_size)
             .unwrap_or((420.0, 760.0));
@@ -1313,6 +1315,11 @@ impl HostState {
         })?;
         let isolated_core = store.is_core_store();
         let background_services = !isolated_core && !keyboard_qa;
+        if background_services {
+            if let Err(error) = crate::data_location::DataLocation::confirm_opened_database(&paths) {
+                tracing::warn!(%error, "Could not record successful database initialization");
+            }
+        }
         if !isolated_core && paths.data_root.join(crate::webdav_favorites::JOURNAL).exists() {
             store.finish_projection().map_err(|e| e.to_string())?;
             crate::webdav_favorites::recover_apply(&store, &paths)?;
@@ -1522,6 +1529,7 @@ impl HostState {
                         require_explicit_root: true,
                     }
                 } else { crate::data_location::DataLocation::from_environment() },
+                data_fallback_notice_pending: using_fallback,
                 paths,
                 store,
                 config,
@@ -1820,7 +1828,8 @@ impl HostState {
                 if changed { capture.push(crate::lan::PEERS_CHANGED_EVENT, json!({"reason":"deviceKind"})); }
             });
         }
-        if background_services {
+        // Temporary settings must not replace the user's Windows sign-in preference.
+        if background_services && !using_fallback {
             crate::startup::apply(host.inner.lock().extras.global.launch_at_startup);
         }
         // C# `ClipDataService` ctor `TriggerCleanUp()` — first Sample fires after CleanupDebounce.
@@ -2543,6 +2552,10 @@ impl HostState {
         self.inner.lock().paths.data_root.clone()
     }
 
+    pub fn is_data_fallback(&self) -> bool {
+        self.inner.lock().paths.is_data_fallback()
+    }
+
     /// Native only. Never expose the session or authorization header through IPC.
     pub fn alinko(&self) -> Option<crate::alinko::Account> {
         self.inner.lock().alinko.clone()
@@ -2639,7 +2652,7 @@ impl HostState {
             (db.is_document_store(), recovery)
         };
         let sidecar_dir = location.default_root.clone();
-        let (legacy_root, legacy_error) = match location.legacy_data_root() {
+        let (legacy_root, legacy_error) = match location.legacy_data_root(paths.fallback_from.as_deref()) {
             Ok(root) => (root, None),
             Err(error) => (None, Some(error)),
         };
@@ -2647,6 +2660,7 @@ impl HostState {
             .is_some_and(|root| location.same_data_root(root, &paths.data_root));
         json!({
             "dataRoot": paths.data_root,
+            "fallbackFrom": paths.fallback_from,
             "db": paths.db,
             "builtInDefaultDataRoot": sidecar_dir.clone(),
             "sidecarDirectory": sidecar_dir,
@@ -5095,15 +5109,13 @@ impl HostState {
                 if let Some(filters) = filters { self.inner.lock().filters = filters; }
             }
             "global" | "homeGlobal" => {
-                let previous_run_as = self.inner.lock().extras.global.run_as_administrator;
                 let mut extras = self.inner.lock().extras.clone();
+                let previous_run_as = extras.global.run_as_administrator;
+                let previous_launch = extras.global.launch_at_startup;
                 crate::extra_settings::apply_global(&mut extras.global, &values);
-                {
-                    let current = self.inner.lock().extras.global.clone();
-                    if extras.global.launch_at_startup != current.launch_at_startup
-                        || extras.global.run_as_administrator != current.run_as_administrator {
-                        self.require_external_effects("change sign-in or elevation integration")?;
-                    }
+                let launch_changed = previous_launch != extras.global.launch_at_startup;
+                if launch_changed || extras.global.run_as_administrator != previous_run_as {
+                    self.require_external_effects("change sign-in or elevation integration")?;
                 }
                 let paths = self.inner.lock().paths.clone();
                 let mut cfg = self.inner.lock().config.clone();
@@ -5124,7 +5136,9 @@ impl HostState {
                     event
                 };
                 self.push_event("clipConfigChanged", config_event);
-                if self.require_external_effects("update sign-in registration").is_ok() {
+                // Saving unrelated settings in the temporary profile must not change Windows sign-in.
+                if (!paths.is_data_fallback() || launch_changed)
+                    && self.require_external_effects("update sign-in registration").is_ok() {
                     crate::startup::apply(launch);
                 }
                 // C# `ClipHostRunAsAdministratorRestartUi` after persist (global + homeGlobal).
@@ -12646,7 +12660,7 @@ impl HostState {
             }
         }
         let _ = self.fifo_cancel_with_reason("host-window");
-        {
+        let notify_fallback = {
             let mut inner = self.inner.lock();
             inner.clipboard_escape_session = Uuid::new_v4();
             inner.clipboard_activation_generation = inner.clipboard_activation_generation.wrapping_add(1);
@@ -12657,6 +12671,16 @@ impl HostState {
             inner.expand_grace_until_ms =
                 chrono::Utc::now().timestamp_millis() + crate::hide_policy::EXPAND_GRACE_MS;
             push_chrome_with_presentation(&mut inner, ChromeCommand::Show, !automatic);
+            !automatic && std::mem::take(&mut inner.data_fallback_notice_pending)
+        };
+        if notify_fallback {
+            self.show_host_toast(
+                tr(
+                    "未找到原数据库。重启时会重试，新记录保存在默认目录。可在「数据管理」中查看位置。",
+                    "Original database not found. EaClip will retry on restart. New entries stay in the default folder. See Data for both folders.",
+                ),
+                "warning", Some(tr("临时使用默认目录", "Temporarily using the default folder")), Some(12000), None,
+            );
         }
         // C# `OnHostIsVisibleChanged(true)`: begin no-focus session when the setting is on.
         self.begin_no_focus_session_if_enabled();

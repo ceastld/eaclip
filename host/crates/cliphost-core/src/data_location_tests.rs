@@ -18,6 +18,185 @@ fn fixture() -> (tempfile::TempDir, HostState, DataLocation) {
 }
 
 #[test]
+fn data_location_confirms_new_custom_folder_only_after_opening_the_store() {
+    let (dir, _host, location) = fixture();
+    let root = dir.path().join("new-library");
+    let sidecar = location.sidecar_path().unwrap();
+    location.write_override(Some(&root)).unwrap();
+    let initial = fs::read(&sidecar).unwrap();
+    let paths = location.resolve_paths().unwrap();
+    assert_eq!(paths.data_root, root);
+    assert!(!paths.db.exists());
+    fs::create_dir_all(&paths.configs).unwrap();
+    let config = paths.configs.join("ClipConfig.json");
+    fs::write(&config, "{").unwrap();
+    assert!(HostState::open(paths, 28966).is_err());
+    assert_eq!(fs::read(&sidecar).unwrap(), initial);
+    fs::remove_file(config).unwrap();
+
+    let paths = location.resolve_paths().unwrap();
+    assert_eq!(paths.data_root, root);
+    drop(HostState::open(paths, 28966).unwrap());
+    let saved = fs::read(&sidecar).unwrap();
+    let choice: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(choice["expectDatabase"], true);
+    assert_eq!(choice["dataRoot"], json!(root));
+    assert!(location
+        .resolve_paths()
+        .unwrap()
+        .pending_database_choice
+        .is_none());
+}
+
+// No background host tasks here: on Windows they may still hold the file open
+// when the test simulates taking the database offline between launches.
+fn initialize_database(paths: &AppPaths) {
+    paths.ensure().unwrap();
+    let _store = AppStore::open(&paths.db).unwrap();
+    DataLocation::confirm_opened_database(paths).unwrap();
+}
+
+#[test]
+fn data_location_retries_a_newly_confirmed_custom_database() {
+    let (dir, _host, location) = fixture();
+    let root = dir.path().join("new-library");
+    location.write_override(Some(&root)).unwrap();
+    let paths = location.resolve_paths().unwrap();
+    initialize_database(&paths);
+    let sidecar = location.sidecar_path().unwrap();
+    let saved = fs::read(&sidecar).unwrap();
+    let db = paths.db;
+    let backup = root.join("offline.db");
+    fs::rename(&db, &backup).unwrap();
+    let fallback = location.resolve_paths().unwrap();
+    assert_eq!(fallback.fallback_from.as_ref(), Some(&root));
+    assert!(fallback.pending_database_choice.is_none());
+    assert_eq!(fs::read(&sidecar).unwrap(), saved);
+    fs::rename(backup, db).unwrap();
+    assert_eq!(location.resolve().unwrap(), root);
+}
+
+#[test]
+fn data_location_new_default_is_protected_only_after_first_open() {
+    let (_dir, _host, location) = fixture();
+    let default = location.default_root.as_ref().unwrap();
+    let paths = location.resolve_paths().unwrap();
+    assert_eq!(&paths.data_root, default);
+    assert!(!paths.db.exists());
+    assert_eq!(&location.resolve().unwrap(), default);
+    initialize_database(&paths);
+    assert!(location.override_path().unwrap().is_none());
+    fs::rename(default.join("userdata.db"), default.join("offline.db")).unwrap();
+    assert!(location.resolve().unwrap_err().contains("没有 userdata.db"));
+}
+
+#[test]
+#[cfg(windows)]
+fn data_location_missing_drive_is_allowed_only_for_a_saved_database() {
+    let (_dir, _host, location) = fixture();
+    let drives = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
+    assert_ne!(drives, 0);
+    let Some(letter) = (b'D'..=b'Z')
+        .rev()
+        .find(|&c| drives & (1 << (c - b'A')) == 0)
+    else {
+        return;
+    };
+    let root = std::path::PathBuf::from(format!(r"{}:\EaClip\Library", char::from(letter)));
+    assert!(location.normalize_root(&root).is_err());
+    let sidecar = location.sidecar_path().unwrap();
+    let save = |expected| {
+        crate::config_file::save(
+            &sidecar,
+            &json!({"dataRoot": root, "expectDatabase": expected}),
+        )
+        .unwrap()
+    };
+    save(false);
+    assert!(location.resolve_paths().is_err());
+    save(true);
+    let paths = location.resolve_paths().unwrap();
+    assert_eq!(paths.fallback_from.as_ref(), Some(&root));
+    assert_eq!(Some(paths.data_root), location.default_root);
+    assert_eq!(location.override_path().unwrap(), Some(root));
+}
+
+#[test]
+fn data_location_confirmation_respects_newer_choices_and_explicit_paths() {
+    let (dir, _host, mut location) = fixture();
+    let first = location.resolve_paths().unwrap();
+    let other = dir.path().join("another");
+    location.write_override(Some(&other)).unwrap();
+    let sidecar = location.sidecar_path().unwrap();
+    let saved = fs::read(&sidecar).unwrap();
+    drop(HostState::open(first, 28966).unwrap());
+    assert_eq!(fs::read(&sidecar).unwrap(), saved);
+
+    location.environment_override = Some(other.to_string_lossy().into_owned());
+    let explicit = location.resolve_paths().unwrap();
+    assert!(explicit.pending_database_choice.is_none());
+    drop(HostState::open(explicit, 28966).unwrap());
+    assert_eq!(fs::read(sidecar).unwrap(), saved);
+}
+
+#[test]
+fn data_location_fallback_starts_quietly_and_keeps_the_two_histories_separate() {
+    let (dir, _host, mut location) = fixture();
+    let old = dir.path().join("Documents").join("Quicker").join("Ceastld");
+    let legacy = dir.path().join("application-data-root.json");
+    fs::write(&legacy, json!({"DataRoot": old}).to_string()).unwrap();
+    location.legacy_sources.as_mut().unwrap().csharp_sidecar = Some(legacy);
+    let default = location.default_root.as_ref().unwrap();
+
+    let fallback =
+        HostState::open_for_launch(location.resolve_paths().unwrap(), 28966, true).unwrap();
+    fallback.inner.lock().data_location = location.clone();
+    assert!(fallback.is_data_fallback());
+    let status = fallback.data_paths();
+    assert_eq!(status["dataRoot"], json!(default));
+    assert_eq!(status["fallbackFrom"], json!(old));
+    assert_eq!(status["sidecarOverridePath"], json!(old));
+    assert!(status["legacyDataError"].is_null());
+    assert!(default.join("userdata.db").is_file());
+    assert!(!old.exists());
+    assert!(!fallback.inner.lock().toast.visible);
+    fallback.request_show();
+    let generation = {
+        let inner = fallback.inner.lock();
+        assert_eq!(
+            inner.toast.pending_push.as_ref().unwrap()["kind"],
+            "warning"
+        );
+        inner.toast.generation
+    };
+    fallback.request_show();
+    assert_eq!(fallback.inner.lock().toast.generation, generation);
+    fallback
+        .add_text(&json!({"text":"during fallback"}))
+        .unwrap();
+    drop(fallback);
+
+    let original = HostState::open(AppPaths::from_data_root(old.clone()), 28967).unwrap();
+    original
+        .add_text(&json!({"text":"original history"}))
+        .unwrap();
+    drop(original);
+    let recovered = HostState::open(location.resolve_paths().unwrap(), 28968).unwrap();
+    recovered.inner.lock().data_location = location.clone();
+    assert!(!recovered.is_data_fallback());
+    assert_eq!(recovered.data_root(), old);
+    assert!(recovered.data_paths()["fallbackFrom"].is_null());
+    let entries = recovered.store().lock().list_clips().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].body_text.as_deref(), Some("original history"));
+    location.write_override(None).unwrap();
+    let saved = HostState::open(location.resolve_paths().unwrap(), 28969).unwrap();
+    let entries = saved.store().lock().list_clips().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].body_text.as_deref(), Some("during fallback"));
+}
+
+#[test]
 fn data_location_form_cancel_save_reset_and_next_start_preserve_original_data() {
     let (dir, host, location) = fixture();
     let original = host.inner.lock().paths.data_root.clone();

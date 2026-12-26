@@ -37,6 +37,18 @@ fn folder_label(path: &str, fits: impl Fn(&str) -> bool) -> String {
     shorten(lo)
 }
 
+fn data_folder_status(paths: &Value) -> &'static str {
+    if paths["fallbackFrom"].is_string() {
+        tr("临时使用默认目录", "Temporarily using default")
+    } else if paths["legacyDataRootActive"] == true {
+        tr("使用旧版目录", "Using legacy folder")
+    } else if string(paths, "sidecarOverridePath").is_empty() {
+        tr("默认", "Default")
+    } else {
+        tr("自定义", "Custom")
+    }
+}
+
 impl ManagementPage {
     pub(crate) fn set_data_palette(&mut self, palette: SettingsPalette, cx: &mut Context<Self>) {
         self.data_palette = Some(palette);
@@ -338,17 +350,14 @@ impl DataView<'_, '_> {
         let page = self.page;
         let paths = &page.paths;
         let current = string(paths, "dataRoot");
+        let original = paths["fallbackFrom"].as_str();
         let locked = page.folder_overridden();
         let status = if page.loading && current.is_empty() {
             tr("加载中…", "Loading…")
         } else if locked {
             tr("只读", "Read-only")
-        } else if paths["legacyDataRootActive"] == true {
-            tr("使用旧版目录", "Using legacy folder")
-        } else if string(paths, "sidecarOverridePath").is_empty() {
-            tr("默认", "Default")
         } else {
-            tr("自定义", "Custom")
+            data_folder_status(paths)
         };
         let t = self.theme;
         let badge = div()
@@ -386,6 +395,8 @@ impl DataView<'_, '_> {
         let title = title.children(self.clipboard_size());
         let can_change = !locked && !page.editing_folder;
         let change = tr("更改…", "Change…");
+        let labels = [tr("打开目录", "Open folder"), change];
+        let buttons = if can_change { &labels[..] } else { &labels[..1] };
         let mut info = folder_info().child(title);
         if !current.is_empty() {
             let editing = page.editing_folder && !locked && !page.reset_confirm;
@@ -396,15 +407,26 @@ impl DataView<'_, '_> {
                         .child(tr("留空使用默认目录", "Leave blank to use the default folder")),
                 );
             } else {
-                let prefix = if editing {
+                let prefix = if editing || original.is_some() {
                     tr("当前目录  ", "Current folder  ")
                 } else {
                     ""
                 };
-                let labels = [tr("打开目录", "Open folder"), change];
-                let buttons = if can_change { &labels[..] } else { &labels[..1] };
                 info = info.child(self.path_label("active-data-path", current, prefix, buttons));
             }
+        }
+        if let Some(path) = original {
+            info = info
+                .child(self.path_label(
+                    "original-data-path",
+                    path.to_owned(),
+                    tr("原目录  ", "Original folder  "),
+                    buttons,
+                ))
+                .child(widgets::description(self.palette).pl(px(26.)).child(tr(
+                    "重启后会再次尝试打开原目录。新记录仍留在默认目录。",
+                    "EaClip will retry the original folder on restart. New entries stay in the default folder.",
+                )));
         }
         let mut controls = actions();
         if can_change {
@@ -695,6 +717,16 @@ impl DataView<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_status_takes_precedence_over_the_saved_custom_folder() {
+        let mut paths = json!({"sidecarOverridePath": "old", "fallbackFrom": "old"});
+        assert_eq!(data_folder_status(&paths), tr("临时使用默认目录", "Temporarily using default"));
+        paths["fallbackFrom"] = Value::Null;
+        assert_eq!(data_folder_status(&paths), tr("自定义", "Custom"));
+        paths["legacyDataRootActive"] = Value::Bool(true);
+        assert_eq!(data_folder_status(&paths), tr("使用旧版目录", "Using legacy folder"));
+    }
 
     #[test]
     fn data_folder_label_keeps_the_root_and_folder_without_splitting_graphemes() {

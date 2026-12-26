@@ -45,6 +45,8 @@ export interface ClipLatestLogDto {
 /** Matches ClipHost <c>GET /api/health/data-paths</c>. */
 export interface ClipDataPathsDto {
   dataRoot: string;
+  /** Missing original database folder to retry on the next launch. */
+  fallbackFrom?: string | null;
   builtInDefaultDataRoot: string;
   sidecarDirectory: string;
   sidecarFilePath: string;

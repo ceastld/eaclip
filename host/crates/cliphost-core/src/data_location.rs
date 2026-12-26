@@ -1,6 +1,7 @@
 //! The existing data-folder settings flow: validate, confirm, persist, restart.
 use crate::paths::data_bootstrap::{
-    data_root_value, has_database, require_existing_database, strip_utf8_bom, LegacyDataSources,
+    data_root_value, has_database, readable_database, require_existing_database, strip_utf8_bom,
+    LegacyDataSources,
 };
 use crate::paths::{AppPaths, DATA_ROOT_ENV, DATA_ROOT_SIDECAR_FILE};
 use serde_json::{json, Value};
@@ -25,6 +26,7 @@ struct PersistedChoice {
     root: PathBuf,
     use_default: bool,
     expect_database: bool,
+    source: Value,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -65,8 +67,11 @@ impl DataLocation {
     }
 
     fn read_choice(&self) -> Result<Option<PersistedChoice>, String> {
-        let path = self.sidecar_path()?;
-        let bytes = match fs::read(&path) {
+        Self::read_choice_at(&self.sidecar_path()?)
+    }
+
+    fn read_choice_at(path: &Path) -> Result<Option<PersistedChoice>, String> {
+        let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(format!("读取数据位置配置 {} 失败: {error}", path.display())),
@@ -81,9 +86,8 @@ impl DataLocation {
             Some(_) => return Err("数据位置配置的默认目录标记无效。".into()),
         };
         if use_default
-            && !self
-                .default_root
-                .as_ref()
+            && !path
+                .parent()
                 .is_some_and(|default| same_path(&root, default))
         {
             return Err("数据位置配置的默认目录路径不一致。".into());
@@ -98,13 +102,37 @@ impl DataLocation {
             root,
             use_default,
             expect_database,
+            source: value,
         }))
     }
 
+    /// A new folder can start empty until its store opens successfully. Re-read
+    /// the saved choice so a late startup cannot overwrite a newer selection.
+    pub(crate) fn confirm_opened_database(paths: &AppPaths) -> Result<(), String> {
+        let Some(path) = &paths.pending_database_choice else {
+            return Ok(());
+        };
+        let Some(mut choice) = Self::read_choice_at(path)? else {
+            return Ok(());
+        };
+        if choice.expect_database
+            || !same_path(&normalize_absolute(&choice.root)?, &paths.data_root)
+            || !has_database(&paths.data_root)?
+        {
+            return Ok(());
+        }
+        choice.source["expectDatabase"] = Value::Bool(true);
+        crate::config_file::save(path, &choice.source)
+    }
+
     pub fn normalize_root(&self, root: &Path) -> Result<PathBuf, String> {
+        self.checked_root(root, false)
+    }
+
+    fn checked_root(&self, root: &Path, expect_database: bool) -> Result<PathBuf, String> {
         let root = normalize_absolute(root)?;
         // Resolve existing ancestors so junctions cannot redirect into GPUI or program files.
-        let physical = physical_path(&root)?;
+        let physical = resolve_physical_path(&root, expect_database)?;
         if !AppPaths::from_data_root(root.clone()).is_isolated_from_csharp()
             || !AppPaths::from_data_root(physical.clone()).is_isolated_from_csharp()
         {
@@ -119,9 +147,45 @@ impl DataLocation {
         Ok(root)
     }
 
+    #[cfg(test)]
     pub fn resolve(&self) -> Result<PathBuf, String> {
+        self.resolve_paths().map(|paths| paths.data_root)
+    }
+
+    fn startup_paths(&self, root: &Path, expect_database: bool) -> Result<AppPaths, String> {
+        if expect_database && !readable_database(root)? {
+            let default = self
+                .default_root
+                .as_deref()
+                .ok_or("LOCALAPPDATA is not set")?;
+            let default = self.normalize_root(default)?;
+            // An alias of the original folder is not a safe fallback: opening
+            // a new database there would also mask a temporarily missing file.
+            if same_path(
+                &resolve_physical_path(root, true)?,
+                &physical_path(&default)?,
+            ) {
+                return Err(format!(
+                    "默认数据目录 {} 中没有 userdata.db。请恢复原数据库后再启动。",
+                    default.display()
+                ));
+            }
+            let mut paths = AppPaths::from_data_root(default);
+            paths.fallback_from = Some(root.to_path_buf());
+            return Ok(paths);
+        }
+        let mut paths = AppPaths::from_data_root(root.to_path_buf());
+        if !expect_database {
+            paths.pending_database_choice = Some(self.sidecar_path()?);
+        }
+        Ok(paths)
+    }
+
+    pub fn resolve_paths(&self) -> Result<AppPaths, String> {
         if let Some(raw) = &self.environment_override {
-            return self.normalize_root(Path::new(raw));
+            return self
+                .normalize_root(Path::new(raw))
+                .map(AppPaths::from_data_root);
         }
         if self.require_explicit_root {
             return Err(format!(
@@ -130,16 +194,15 @@ impl DataLocation {
         }
         // An existing but unreadable/invalid pointer must never silently select an empty database.
         if let Some(choice) = self.read_choice()? {
-            let root = self.normalize_root(&choice.root).map_err(|error| {
-                format!(
-                    "无法使用已保存的数据目录 {}：{error}",
-                    choice.root.display()
-                )
-            })?;
-            if choice.expect_database {
-                require_existing_database(&root)?;
-            }
-            return Ok(root);
+            let root = self
+                .checked_root(&choice.root, choice.expect_database)
+                .map_err(|error| {
+                    format!(
+                        "无法使用已保存的数据目录 {}：{error}",
+                        choice.root.display()
+                    )
+                })?;
+            return self.startup_paths(&root, choice.expect_database);
         }
         let default = self
             .default_root
@@ -153,24 +216,26 @@ impl DataLocation {
                 Some(sources) => sources.clone(),
                 None => LegacyDataSources::from_default_root(default)?,
             }
-            .select_existing()?
+            .select_candidate()?
         };
         let expect_database = root.is_some();
-        let root = self.normalize_root(root.as_deref().unwrap_or(default))?;
-        if expect_database {
-            require_existing_database(&root)?;
-        }
+        let root = self.checked_root(root.as_deref().unwrap_or(default), expect_database)?;
+        let paths = self.startup_paths(&root, expect_database)?;
         let use_default = same_path(&root, default);
-        // Persist only the choice, without probing writability or creating the old data directory.
+        // Remember the original choice even during fallback. Otherwise the new default
+        // database would permanently mask a restored legacy library on the next launch.
         crate::config_file::save(
             &self.sidecar_path()?,
             &json!({"dataRoot":root,"useDefault":use_default,"expectDatabase":expect_database}),
         )?;
-        Ok(root)
+        Ok(paths)
     }
 
     /// Recheck the old candidates without changing this process's active root or saved choice.
-    pub fn legacy_data_root(&self) -> Result<Option<PathBuf>, String> {
+    pub fn legacy_data_root(
+        &self,
+        already_shown: Option<&Path>,
+    ) -> Result<Option<PathBuf>, String> {
         if self.require_explicit_root {
             return Ok(None);
         }
@@ -183,7 +248,10 @@ impl DataLocation {
             )?,
         };
         sources
-            .select_existing()?
+            .select_candidate()?
+            // During fallback the settings page already shows this folder with
+            // restart instructions. Don't offer a duplicate switch or error.
+            .filter(|root| !already_shown.is_some_and(|shown| same_path(root, shown)))
             .map(|root| {
                 let root = self.normalize_root(&root)?;
                 require_existing_database(&root)?;
@@ -262,7 +330,7 @@ impl DataLocation {
         }
         let requested = if use_legacy {
             let root = self
-                .legacy_data_root()?
+                .legacy_data_root(None)?
                 .ok_or("没有检测到含 userdata.db 的旧版数据目录。")?;
             if current_root.is_some_and(|current| self.same_data_root(&root, current)) {
                 return Ok(ApplyResult::Unchanged);
@@ -328,6 +396,10 @@ fn normalize_absolute(path: &Path) -> Result<PathBuf, String> {
 }
 
 fn physical_path(path: &Path) -> Result<PathBuf, String> {
+    resolve_physical_path(path, false)
+}
+
+fn resolve_physical_path(path: &Path, allow_missing_drive: bool) -> Result<PathBuf, String> {
     let mut ancestor = path.to_path_buf();
     let mut suffix = Vec::new();
     loop {
@@ -339,6 +411,15 @@ fn physical_path(path: &Path) -> Result<PathBuf, String> {
                 return Ok(resolved);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // A saved library on a detached drive has no existing ancestor.
+                // Keep its absolute name for retry only. Manual paths must resolve.
+                if allow_missing_drive
+                    && ancestor.parent().is_none()
+                    && matches!(ancestor.components().next(), Some(Component::Prefix(prefix))
+                        if matches!(prefix.kind(), std::path::Prefix::Disk(_)))
+                {
+                    return Ok(path.to_owned());
+                }
                 suffix.push(
                     ancestor
                         .file_name()

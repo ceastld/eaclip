@@ -33,7 +33,9 @@ impl LegacyDataSources {
         })
     }
 
-    pub fn select_existing(&self) -> Result<Option<PathBuf>, String> {
+    /// A recorded custom folder takes precedence even if its database is missing.
+    /// Startup may use the default temporarily. A manual switch still requires the file.
+    pub fn select_candidate(&self) -> Result<Option<PathBuf>, String> {
         if let Some(root) = &self.environment_override {
             let failure = |reason: &str| {
                 format!(
@@ -69,11 +71,7 @@ impl LegacyDataSources {
                         .csharp_default
                         .as_ref()
                         .is_some_and(|default| crate::data_location::same_path(&root, default));
-                    if !is_builtin_default {
-                        require_existing_database(&root)?;
-                        return Ok(Some(root));
-                    }
-                    if has_database(&root)? {
+                    if !is_builtin_default || has_database(&root)? {
                         return Ok(Some(root));
                     }
                 }
@@ -117,15 +115,31 @@ pub(crate) fn data_root_value(value: &serde_json::Value) -> Option<&str> {
         .filter(|v| !v.is_empty())
 }
 
+/// Only a missing file permits startup in a different folder. Keep permission,
+/// sharing and invalid file errors visible to the user.
+pub(crate) fn readable_database(root: &Path) -> Result<bool, String> {
+    let db = root.join("userdata.db");
+    let file = match fs::File::open(&db) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("数据库 {} 不可读: {error}", db.display())),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|e| format!("无法检查数据库 {}: {e}", db.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("数据库 {} 不是普通文件。", db.display()));
+    }
+    Ok(true)
+}
+
 pub(crate) fn require_existing_database(root: &Path) -> Result<(), String> {
-    if !has_database(root)? {
+    if !readable_database(root)? {
         return Err(format!(
             "数据目录 {} 中没有 userdata.db，无法打开原数据库。若数据在外置或网络驱动器，请重新连接后再启动。",
             root.display()
         ));
     }
-    let db = root.join("userdata.db");
-    fs::File::open(&db).map_err(|e| format!("数据库 {} 不可读: {e}", db.display()))?;
     Ok(())
 }
 

@@ -60,6 +60,10 @@ pub enum PathsError {
 #[derive(Debug, Clone)]
 pub struct AppPaths {
     pub data_root: PathBuf,
+    /// Saved folder to retry next launch while this process uses the default.
+    pub(crate) fallback_from: Option<PathBuf>,
+    /// Sidecar to confirm only after successfully opening a newly selected database.
+    pub(crate) pending_database_choice: Option<PathBuf>,
     pub db: PathBuf,
     pub blobs: PathBuf,
     pub configs: PathBuf,
@@ -74,9 +78,14 @@ pub struct AppPaths {
 }
 
 impl AppPaths {
+    pub fn is_data_fallback(&self) -> bool {
+        self.fallback_from.is_some()
+    }
+
     pub fn resolve() -> Result<Self, PathsError> {
-        crate::data_location::DataLocation::from_environment().resolve()
-            .map(Self::from_data_root).map_err(PathsError::InvalidRoot)
+        crate::data_location::DataLocation::from_environment()
+            .resolve_paths()
+            .map_err(PathsError::InvalidRoot)
     }
 
     pub fn default_sidecar_dir() -> Option<PathBuf> {
@@ -101,6 +110,8 @@ impl AppPaths {
     pub fn from_data_root(data_root: PathBuf) -> Self {
         let image_library = data_root.join("Image");
         Self {
+            fallback_from: None,
+            pending_database_choice: None,
             db: data_root.join("userdata.db"),
             blobs: data_root.join("blobs"),
             image_temp: image_library.join("Temp"),

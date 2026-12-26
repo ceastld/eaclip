@@ -13,6 +13,9 @@ function resolveLocationMode(paths: ClipDataPathsDto): string {
   if (paths.envOverrideActive) {
     return "环境变量覆盖";
   }
+  if (paths.fallbackFrom) {
+    return "临时使用默认目录";
+  }
   if (paths.sidecarOverridePath.trim()) {
     return "自定义";
   }
@@ -218,6 +221,12 @@ export function MainHostDataPage(): JSX.Element {
           <span className="main-host-data-meta">{loading ? "…" : locationMode}</span>
         </div>
 
+        {paths?.fallbackFrom ? (
+          <p className="main-host-data-alert is-notice">
+            未在 {paths.fallbackFrom} 找到原数据库。重启时会重试，新记录仍保存在 {effectiveRoot}。
+          </p>
+        ) : null}
+
         {envLocked ? (
           <input
             type="text"
@@ -312,7 +321,7 @@ export function MainHostDataPage(): JSX.Element {
           ) : null}
         </div>
 
-        {paths && "legacyDataRoot" in paths ? (
+        {paths && "legacyDataRoot" in paths && (!paths.fallbackFrom || paths.legacyDataRoot || paths.legacyDataError) ? (
           <div className="main-host-data-legacy">
             <div className="main-host-data-legacy-heading">
               <span className="main-host-data-label">旧版数据</span>
