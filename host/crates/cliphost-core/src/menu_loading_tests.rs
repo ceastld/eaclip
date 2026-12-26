@@ -229,6 +229,11 @@ fn super_menu_category_switch_keeps_the_opening_anchor() {
 #[test]
 fn bare_menu_verb_reopens_the_category_shared_with_the_hotkey() {
     let (dir, host) = super_menu_fixture();
+    // This case exercises every opt-in tab. Hidden tabs have a separate fallback test.
+    host.settings_form_update(&json!({
+        "configId": "menu_global",
+        "values": {"VisibleCategories": crate::extra_settings::MENU_CATEGORIES.join(",")}
+    })).unwrap();
     let first = host.execute_verb("menu").unwrap();
     assert_eq!(first["action"], "super");
     assert_eq!(host.super_menu_reopen_action(), "favor");
