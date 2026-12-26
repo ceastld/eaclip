@@ -110,12 +110,18 @@ jobs:
           CARGO_PROFILE_TEST_DEBUG: "0"
           CARGO_PROFILE_DEV_DEBUG: "0"
         run: |
+          # File-drop tests compare the TEMP path to the path of the opened
+          # handle. Avoid the runner account's abbreviated Windows profile path.
+          $scratch = Join-Path $env:RUNNER_TEMP 'eaclip-clipboard-tests'
+          $env:TEMP = (New-Item -ItemType Directory -Path $scratch -Force).FullName
+          $env:TMP = $env:TEMP
           cargo test --locked -p cliphost-core --features fusion --lib -- data_bootstrap data_location clipboard:: --test-threads=2
-          if ($LASTEXITCODE -ne 0) { throw 'Database or clipboard tests failed.' }
+          $suite = $LASTEXITCODE
           # Run alone so switching the process window station cannot affect another test.
           $env:CLIPHOST_RUN_PRIVATE_CLIPBOARD_TESTS = '1'
           cargo test --locked -p cliphost-core --features fusion --lib -- --ignored --exact clipboard::native_read::tests::private_station_color_profile_capture --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'Private clipboard color profile capture failed.' }
+          if ($suite -ne 0) { throw 'Database or clipboard tests failed.' }
 
       - name: Test release plans and update notifications
         run: |
