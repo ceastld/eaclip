@@ -52,7 +52,7 @@ Windows 原生宿主的 Alinko 登录、会话恢复和同步任务身份约定�
 
 ## 目录
 
-`host/` 是 Rust 工作区，默认成员为 `crates/cliphost-gpui`。
+`host/` 是 Rust 工作区，默认成员为 `crates/cliphost-gpui`。在 EaClip 的 `main` 统一开发剪贴板与截图功能。Windows x64 默认构建包括同仓的 [截图引擎](host/crates/rustshot/README.md)，共享一个 Cargo.lock、一份 GPUI 和一个应用入口。截图引擎使用已有的数据目录与消息类标识。更改引擎后直接在此仓库测试并发布。
 
 ```text
 host/

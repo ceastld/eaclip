@@ -28,6 +28,11 @@ $artifacts = @($records | Where-Object {
 })
 if ($artifacts.Count -ne 1) { throw "Expected one desktop executable; see $BuildLog" }
 $artifact = $artifacts[0]
+$withCapture = $Renderer -eq 'Gpui' -and $artifact.features -ccontains 'fusion'
+if ($withCapture) {
+    . (Join-Path $PSScriptRoot 'StandaloneCapturePayload.ps1')
+    Assert-ClipHostCaptureArtifact -Records $records
+}
 $cliArtifact = $null
 if ($IncludeCli -or $SeparateCli) {
     . (Join-Path $PSScriptRoot 'StandaloneCliPayload.ps1')
@@ -55,6 +60,9 @@ try {
     . (Join-Path $PSScriptRoot 'Read-NativeSymbols.ps1')
     $image = Read-ClipHostPortableExecutable -Stream $source
     $architecture = $image.architecture
+    if ($Renderer -eq 'Gpui' -and ($architecture -eq 'x64') -ne $withCapture) {
+        throw 'GPUI 正式包的截图功能与目标架构不匹配。'
+    }
     if ($cliArtifact) {
         $cliPayload = Open-ClipHostStandaloneCliPayload -CliExecutable $cliArtifact.executable -ApplicationExecutable $artifact.executable -Architecture $architecture
     }
@@ -157,6 +165,7 @@ try {
 foreach ($name in @('Start-ClipHostDiagnostics.ps1', 'Start-ClipHostDiagnostics.cmd')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $OutputDirectory $name)
 }
+$captureInfo = if ($withCapture) { Add-ClipHostCapturePayload -Directory $OutputDirectory }
 $files = @(Get-ChildItem -LiteralPath $OutputDirectory -File | Sort-Object Name | ForEach-Object {
     [ordered]@{ name=$_.Name; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(); sizeBytes=$_.Length }
 })
@@ -174,6 +183,9 @@ $standaloneInfo = [ordered]@{
     vcRuntimeExcluded=$excludedRuntimeFiles.ToArray()
     rustc=(& rustc --version); cargo=(& cargo --version)
 }
+if ($withCapture) {
+    foreach ($key in $captureInfo.Keys) { $standaloneInfo[$key] = $captureInfo[$key] }
+}
 foreach ($key in $packageCompatibility.Keys) { $standaloneInfo[$key] = $packageCompatibility[$key] }
 $standaloneInfo | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $OutputDirectory 'build-info.json') -Encoding utf8NoBOM
 $cliInstructions = if ($IncludeCli) { '脚本入口 eaclip-cli.exe 已包含在此目录及 files 校验清单中；与主程序一同保留。' } else { '' }
@@ -182,6 +194,13 @@ $rendererRequirements = if ($Renderer -eq 'Gpui') {
 } else {
     'Microsoft Edge WebView2 Runtime must be installed on the target computer.'
 }
+$captureInstructions = if ($withCapture) {
+@'
+双击 cliphost-app.exe 启动，使用托盘的「工作台」或 --workspace 打开主窗口。
+在「动作与触发」设置截图、贴图、录屏及自定义动作。沿用原有图库与贴图偏好。
+请完整解压并保留随附的运行库和许可。OCR 模型会在首次使用时按需下载。
+'@
+} else { '' }
 $migrationInstructions = if ($Renderer -eq 'Tauri') {
 @'
 Optional C# / upgraded WPF data import to a separate folder (no merge):
@@ -201,6 +220,7 @@ Architecture: $architecture ($($image.target)). Use the package matching your Wi
 Extract the entire folder and run cliphost-app.exe. Keep the included VC runtime DLLs beside it.
 Node.js, Rust and a running Vite server are not required.
 $rendererRequirements
+$captureInstructions
 $cliInstructions
 
 Data: reuse the saved Rust location. On first update, detect and remember an existing C# / WPF data folder,

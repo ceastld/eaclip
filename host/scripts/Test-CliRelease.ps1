@@ -44,6 +44,10 @@ try {
         Copy-Item -LiteralPath $dll -Destination $app
         $main = Join-Path $app 'cliphost-app.exe'
         New-TestImage $main $machine
+        if ($arch -ceq 'x64') {
+            New-TestImage (Join-Path $app 'onnxruntime.dll') $machine
+            New-TestImage (Join-Path $app 'onnxruntime_providers_shared.dll') $machine
+        }
         $info = [ordered]@{
             product='ClipHost Rust'; version="$version.0"; architecture=$arch; target=$target
             profile='release'; renderer='gpui'; embeddedFrontend=$false; executable='cliphost-app.exe'

@@ -68,7 +68,7 @@ fn validate_shortcut(chord: &str, statuses: &Value) -> Result<String, &'static s
         return Err(tr("请搭配 Ctrl、Alt 或 Win 键。", "Include Ctrl, Alt or Win."));
     }
     if chord == global_hotkey::WIN_V_CHORD {
-        return Err(tr("请在「设置 → 快捷键与唤起」中单独开启 Win + V。", "Enable Win + V in Settings → Shortcuts."));
+        return Err(tr("请在「设置 → 动作与触发」中单独开启 Win + V。", "Enable Win + V in Settings → Shortcuts."));
     }
     if statuses
         .as_array()

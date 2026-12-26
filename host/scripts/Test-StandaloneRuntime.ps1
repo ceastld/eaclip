@@ -96,6 +96,14 @@ foreach ($line in Get-Content -LiteralPath (Join-Path $package 'SHA256SUMS.txt')
     $innerHashes[$Matches[2]] = $Matches[1]
 }
 if ($innerHashes.Count -ne @($info.files).Count) { throw 'Incomplete package checksum list.' }
+$nonBinary = @('Start-ClipHostDiagnostics.ps1', 'Start-ClipHostDiagnostics.cmd')
+# 旧版已冻结的便携包无截图运行库，仍按其原始清单验包。
+$hasCapture = $info.ContainsKey('ocrRuntime')
+if ($hasCapture) {
+    . (Join-Path $PSScriptRoot 'StandaloneCapturePayload.ps1')
+    Assert-ClipHostCapturePayload -Directory $package -Info $info
+    $nonBinary += @(Get-ClipHostCaptureNoticeNames)
+}
 $payloads = @(foreach ($file in $info.files) {
     $path = Join-Path $package $file.name
     $item = Get-Item -LiteralPath $path
@@ -113,7 +121,7 @@ $payloads = @(foreach ($file in $info.files) {
         $symbolStream = [IO.File]::OpenRead($path)
         try { Assert-ClipHostNativePdb -CodeView $codeView -Stream $symbolStream -Name $file.name }
         finally { $symbolStream.Dispose() }
-    } elseif ($file.name -cnotin @('Start-ClipHostDiagnostics.ps1', 'Start-ClipHostDiagnostics.cmd')) {
+    } elseif ($file.name -cnotin $nonBinary) {
         throw "Unexpected nonbinary package payload: $($file.name)"
     }
     [ordered]@{ name=$file.name; sha256=$sha; architecture=$payloadArchitecture }
@@ -138,6 +146,10 @@ $result = [ordered]@{
 }
 $loader = $null
 try {
+    if ($hasCapture) {
+        $loader = Start-Process -FilePath $exe -ArgumentList '--fusion-check' -WindowStyle Hidden -PassThru
+        if (!$loader.WaitForExit(30000) -or $loader.ExitCode -ne 0) { throw '截图工作进程自检失败。' }
+    }
     $report = Join-Path $OutputDirectory 'fixture-report.json'
     $loader = Start-Process -FilePath $exe -ArgumentList @('--fixture', '--inspect', '--report', ('"' + $report + '"')) -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput (Join-Path $OutputDirectory 'fixture.stdout.log') -RedirectStandardError (Join-Path $OutputDirectory 'fixture.stderr.log')

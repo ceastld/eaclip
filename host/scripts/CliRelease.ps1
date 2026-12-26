@@ -16,7 +16,9 @@ function Get-ClipHostCliReleaseInfo {
     $release = $Matches[1]
     $expected = @{}
     foreach ($file in $HostInfo.files) {
-        if ($file.name -notlike '*.dll') { continue }
+        # 命令行客户端只与宿主共享 VC 运行库，OCR 由桌面宿主处理。
+        if ($file.name -notlike '*.dll' -or
+            $file.name -in @('onnxruntime.dll', 'onnxruntime_providers_shared.dll')) { continue }
         if ($file.name -notmatch '^[a-z0-9_.-]+\.dll$' -or $expected.ContainsKey($file.name)) {
             throw 'Invalid or duplicate runtime in the standalone manifest.'
         }

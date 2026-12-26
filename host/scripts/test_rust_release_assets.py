@@ -34,9 +34,12 @@ def runtime(arch):
     return {"vcruntime140.dll": arch.encode(), "msvcp140.dll": b"other runtime"}
 
 
-def portable(directory, arch, *, installer=False, embedded_cli=False):
+def portable(directory, arch, *, installer=False, embedded_cli=False, ocr=False):
     base = stem(arch)
     payload = {"cliphost-app.exe": b"host", **runtime(arch)}
+    if ocr:
+        payload.update({"onnxruntime.dll": b"model runtime", "onnxruntime_providers_shared.dll": b"providers",
+                        "LICENSE-ONNXRuntime.txt": b"license"})
     if embedded_cli:
         payload["eaclip-cli.exe"] = b"not a legacy-compatible package"
     info = dict(product="ClipHost Rust", version=VERSION + ".0", renderer="gpui", profile="release",
@@ -102,6 +105,15 @@ class StandaloneCliAssets(unittest.TestCase):
 
     def validate(self, arches=("x64",), **options):
         return assets.validate_local_assets(VERSION, self.assets, arches, **options)
+
+    def test_host_ocr_is_not_a_cli_dependency(self):
+        portable(self.assets, "x64", ocr=True)
+        cli(self.assets)
+        self.assertEqual(len(self.validate(require_cli=True)["files"]), 5)
+        for name in ("onnxruntime.dll", "onnxruntime_providers_shared.dll"):
+            cli(self.assets, extra=[("eaclip-cli/" + name, b"unexpected")])
+            with self.assertRaises(assets.AssetValidationError):
+                self.validate(require_cli=True)
 
     def test_legacy_and_new_pairs_are_independent(self):
         for installer in (False, True):

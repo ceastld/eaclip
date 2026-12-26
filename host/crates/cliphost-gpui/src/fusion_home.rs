@@ -15,11 +15,10 @@ const CAPTURES: [Command; 3] = [
     ("ocr", "ocr", "识别并复制", "OCR & copy"),
     ("pin", "pin", "剪贴板贴图", "Pin"),
 ];
-const LINKS: [Command; 4] = [
+const LINKS: [Command; 3] = [
     ("shot-gallery", "image", "图库", "Library"),
     ("shot-pins", "pins", "贴图管理", "Pins"),
     ("shot-tools", "grid", "图片工具", "Image tools"),
-    ("shot-quick-actions", "play", "快捷动作", "Quick actions"),
 ];
 const MENUS: [Command; 4] = [
     ("clipboardMenu", "clipboard", "剪贴板菜单", "Clip menu"),
@@ -126,15 +125,10 @@ impl HomeSettingsPage {
                             .size(px(14.))
                             .text_color(palette.description),
                     )
-                    .child(tr("融合版更新", "Fusion updates"))
+                    .child(tr("关于与更新", "Updates"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if !this.leave_locked {
-                            let host = this.host.clone();
-                            cx.background_executor()
-                                .spawn(async move {
-                                    let _ = host.launch_fusion("updates");
-                                })
-                                .detach();
+                            cx.emit(HomeEvent::Open(UPDATE_PAGE));
                         }
                     })),
             )
@@ -422,7 +416,7 @@ impl HomeSettingsPage {
             .child(
                 div().flex().items_center().gap(px(14.)).children(
                     [
-                        ("trigger", "keyboard", "快捷键与唤起", "Shortcuts"),
+                        ("trigger", "keyboard", "动作与触发", "Actions & triggers"),
                         ("shot-capture", "sliders", "截图设置", "Capture settings"),
                     ]
                     .map(|(id, icon, zh, en)| {

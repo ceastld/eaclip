@@ -17,7 +17,31 @@ pub(super) enum TriggerTab {
     Window,
 }
 
+#[cfg(feature = "fusion")]
+#[path = "settings_action_rows.rs"]
+mod action_rows;
+#[cfg(feature = "fusion")]
+pub(super) use action_rows::ActionRows;
+
 impl TriggerTab {
+    pub(super) fn actions(self) -> bool {
+        #[cfg(feature = "fusion")]
+        return matches!(self, Self::Capture | Self::Keyboard);
+        #[cfg(not(feature = "fusion"))]
+        false
+    }
+
+    pub(super) fn includes(self, anchor: Option<&str>) -> bool {
+        self.matches(anchor) || (self.actions() && matches!(anchor, Some("keyboard" | "capture")))
+    }
+
+    #[cfg(feature = "fusion")]
+    pub(super) fn flow_filter(route: &str) -> Option<bool> {
+        Self::for_route(route)
+            .filter(|t| t.actions())
+            .map(|_| matches!(route, "shot-quick-actions" | "shot-action-keys"))
+    }
+
     const ALL: &'static [Self] = &[
         Self::Keyboard,
         #[cfg(feature = "fusion")]
@@ -41,6 +65,13 @@ impl TriggerTab {
     }
 
     pub(super) fn for_route(page: &str) -> Option<Self> {
+        #[cfg(feature = "fusion")]
+        if matches!(
+            page,
+            "shot-quick-actions" | "shot-action-keys" | "trigger/actions"
+        ) {
+            return Some(Self::Keyboard);
+        }
         if page == "trigger" {
             return Some(Self::Keyboard);
         }
@@ -180,16 +211,14 @@ fn icon_for(key: &str) -> &'static str {
 }
 
 /// Keep the same tab strip mounted while switching between the settings form
-/// and the embedded recorders. Only the four form tabs share a SettingsForm.
+/// and the embedded recorders. The first tab hosts the shared action list.
 #[cfg(feature = "fusion")]
 mod navigation {
     use super::*;
 
-    const ROUTES: [&str; 6] = [
-        "trigger/keyboard",
-        "trigger/capture",
+    const ROUTES: [&str; 4] = [
+        "trigger/actions",
         "shot-hotkeys",
-        "shot-action-keys",
         "trigger/gestures",
         "trigger/window",
     ];
@@ -198,6 +227,7 @@ mod navigation {
         ROUTES.iter().position(|&route| {
             if page == "trigger" {
                 TriggerTab::for_route(route) == Some(form_tab)
+                    || (form_tab.actions() && route == "trigger/actions")
             } else {
                 page == route
             }
@@ -207,7 +237,7 @@ mod navigation {
     fn label(route: &str, compact: bool) -> &'static str {
         match route {
             "shot-hotkeys" if compact => tr("组合", "Extra"),
-            "shot-action-keys" if compact => tr("动作", "Actions"),
+            "trigger/actions" => tr("动作列表", "Actions"),
             "trigger/gestures" if compact => tr("输入", "Input"),
             "trigger/window" if compact => tr("窗口", "Local"),
             _ => TriggerTab::for_route(route)
@@ -344,6 +374,9 @@ mod navigation {
             active_index("shot-quick-actions", TriggerTab::Keyboard),
             None
         );
+        assert_eq!(active_index("trigger", TriggerTab::Capture), Some(0));
+        assert_eq!(TriggerTab::flow_filter("trigger/capture"), Some(false));
+        assert_eq!(TriggerTab::flow_filter("trigger/gestures"), None);
         for (i, route) in ROUTES.into_iter().enumerate() {
             let parsed = settings_page_from_route(&format!("/main/settings/{route}")).unwrap();
             assert_eq!(parsed, route);
@@ -370,6 +403,8 @@ impl SettingsForm {
         self.capture = None;
         self.trigger_issue = None;
         self.choice_popup = None;
+        #[cfg(feature = "fusion")]
+        self.action_rows.close();
         self.trigger_tab = tab;
         self.sync_slider_visibility(cx);
         cx.notify();
@@ -668,6 +703,10 @@ impl SettingsForm {
         window: &Window,
         cx: &Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        #[cfg(feature = "fusion")]
+        if self.config_id == "trigger" {
+            return self.unified_action_row(field, t, window, cx);
+        }
         let key = field["key"].as_str().unwrap_or_default();
         let palette = self.palette(t);
         let narrow = widgets::row_width(
@@ -844,6 +883,22 @@ impl SettingsForm {
                     this.start_recording(&click, window, cx);
                 }
             }));
+        #[cfg(feature = "fusion")]
+        if self.config_id == "trigger" {
+            let recorder = recorder.when(capturing, |d| {
+                d.on_mouse_down_out(cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                    this.capture = None;
+                    this.trigger_issue = None;
+                    cx.notify();
+                }))
+            });
+            return div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .child(recorder)
+                .into_any_element();
+        }
         let mut row = div()
             .w_full()
             .min_w_0()

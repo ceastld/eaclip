@@ -62,6 +62,10 @@ try {
     $application = if ($Renderer -eq 'Gpui') { 'cliphost-gpui' } else { 'cliphost-app' }
     $buildArgs = @('build', '--locked', '--release', '--package', $application, '--bin', $application, '--target', $Target)
     if ($Renderer -eq 'Tauri') { $buildArgs += @('--features', 'custom-protocol') }
+    # 现有 OCR 运行库清单仅覆盖原生 x64。ARM64 仍生成原生剪贴板包。
+    if ($Renderer -eq 'Gpui' -and $Target -eq 'aarch64-pc-windows-msvc') {
+        $buildArgs += '--no-default-features'
+    }
     if ($IncludeCli -or $SeparateCli) { $buildArgs += @('--package', 'cliphost-cli', '--bin', 'eaclip-cli') }
     $buildArgs += '--message-format=json-render-diagnostics'
     & cargo @buildArgs `

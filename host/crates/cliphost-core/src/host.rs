@@ -70,6 +70,11 @@ mod script_invocation;
 mod file_history_host;
 #[path = "reopen_host.rs"]
 mod reopen_host;
+#[cfg(feature = "fusion")]
+#[path = "fusion_tray_settings.rs"]
+mod fusion_tray_settings;
+#[cfg(feature = "fusion")]
+pub use fusion_tray_settings::FusionTraySettings;
 #[path = "file_line_host.rs"]
 pub mod file_line_host;
 #[path = "input_gaps.rs"]
@@ -353,6 +358,8 @@ struct HostInner {
     shortcut_recorder: std::sync::Weak<crate::global_hotkey::Recording>,
     #[cfg(feature = "fusion")]
     fusion_shortcut_validator: Option<FusionShortcutValidator>,
+    #[cfg(feature = "fusion")]
+    fusion_tray: Arc<FusionTraySettings>,
     toast: ToastRuntime,
     super_menu: SuperMenuRuntime,
     ceabox: native_ceabox::CeaBoxRuntime,
@@ -1287,6 +1294,8 @@ impl HostState {
             qp_config.mouse_wheel_trigger.clear();
         }
         let hotkeys = crate::config_compat::load_hotkeys(&paths.configs)?;
+        #[cfg(feature = "fusion")]
+        let fusion_tray = Arc::new(FusionTraySettings::load(&paths.configs));
         let mut extras = load_extra_settings(&paths)?;
         // Older global preferences have no language field. Retain a language saved
         // in ClipConfig rather than replacing it with the new global default.
@@ -1650,6 +1659,8 @@ impl HostState {
                 },
                 qp_config,
                 hotkeys,
+                #[cfg(feature = "fusion")]
+                fusion_tray,
                 extras,
                 ceabox: native_ceabox::CeaBoxRuntime::default(),
                 reopen: native_reopen::ReopenRuntime::default(),

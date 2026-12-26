@@ -37,7 +37,7 @@ pub(super) fn dispatch() -> Option<ExitCode> {
     Some(match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("RaiShot: {err}");
+            eprintln!("EaClip: {err}");
             if args != ["--check"] {
                 rustshot::report_error(&err.to_string());
             }

@@ -8,7 +8,7 @@ use serde_json::Value;
 mod install;
 
 // The embedded worker lives in this image. Never search the registry, PATH,
-// or a second product's installation for the fusion edition.
+// or a second product's installation when running the embedded worker.
 #[cfg(all(windows, feature = "fusion"))]
 mod install {
     use super::tr;
@@ -39,8 +39,8 @@ mod install {
 
     pub(super) fn acquire() -> Result<Install, String> {
         let invalid = tr(
-            "无法访问融合版程序，请确认它位于本机目录。",
-            "Cannot access the Fusion executable. Check its local folder.",
+            "无法访问 EaClip，请确认程序位于本机目录。",
+            "Cannot access the EaClip executable. Check its local folder.",
         );
         let image = std::env::current_exe().map_err(|_| invalid)?;
         let (_, mut guards) =
@@ -99,8 +99,8 @@ impl HostState {
         request.verify(self)?;
         if self.keyboard_input_qa || crate::clipboard::is_headless() {
             return Err(tr(
-                "测试实例不启动 RaiShot。",
-                "Test instances cannot launch RaiShot.",
+                "测试实例不启动图片工具。",
+                "Test instances cannot launch image tools.",
             )
             .into());
         }
@@ -318,8 +318,8 @@ mod native {
             ImageFormat::Tiff => "tiff",
             _ => {
                 return Err(tr(
-                    "RaiShot 暂不支持交接这种图片。",
-                    "This format is not supported for RaiShot handoff.",
+                    "暂不支持这种图片格式。",
+                    "This image format is not supported.",
                 )
                 .into())
             }

@@ -5,7 +5,7 @@ use crate::{
     fusion_tray_icons::MenuIcons,
     tray_theme::ThemeMode,
 };
-use cliphost_core::i18n::tr;
+use cliphost_core::{host::FusionTraySettings, i18n::tr};
 use serde_json::Value;
 use windows::{
     core::{Result, PCWSTR},
@@ -136,34 +136,45 @@ impl FusionMenu {
         root: HMENU,
         statuses: &Value,
         recipes: Vec<(String, String)>,
+        visibility: &FusionTraySettings,
     ) -> Result<()> {
         let separator = |menu| AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        self.tool(root, statuses, "capture", "region-rect")?;
-        let _ = SetMenuDefaultItem(root, FIRST_ACTION as u32, 0);
-        let screens = self.group(root, "monitor", tr("全屏截图", "Capture screen"))?;
-        self.tool(screens, statuses, "fullscreen", "monitor")?;
-        self.tool(screens, statuses, "all-screens", "monitors")?;
-        self.tool(root, statuses, "record", "record")?;
-        self.tool(root, statuses, "ocr", "ocr")?;
-
-        let quick = self.group(root, "sparkle", tr("快捷动作", "Quick actions"))?;
-        for (id, title) in &recipes {
-            self.extra(quick, &format!("quick:{id}"), quick_icon(id), title)?;
+        let visible = |key: &str| visibility.visible(key).unwrap_or(true);
+        if visible("capture") {
+            self.tool(root, statuses, "capture", "region-rect")?;
+            let _ = SetMenuDefaultItem(root, FIRST_ACTION as u32, 0);
+        }
+        if visible("fullscreen") || visible("all-screens") {
+            let screens = self.group(root, "monitor", tr("全屏截图", "Capture screen"))?;
+            if visible("fullscreen") {
+                self.tool(screens, statuses, "fullscreen", "monitor")?;
+            }
+            if visible("all-screens") {
+                self.tool(screens, statuses, "all-screens", "monitors")?;
+            }
+        }
+        for (action, icon) in [("record", "record"), ("ocr", "ocr")] {
+            if visible(action) {
+                self.tool(root, statuses, action, icon)?;
+            }
         }
         if !recipes.is_empty() {
-            separator(quick)?;
+            let quick = self.group(root, "sparkle", tr("动作流程", "Workflows"))?;
+            for (id, title) in &recipes {
+                self.extra(quick, &format!("quick:{id}"), quick_icon(id), title)?;
+            }
         }
-        self.extra(
-            quick,
-            "quick-actions",
-            "sliders",
-            tr("管理快捷动作…", "Manage actions…"),
-        )?;
 
-        separator(root)?;
-        self.tool(root, statuses, "pin", "copy")?;
+        if !self.actions.is_empty() {
+            separator(root)?;
+        }
+        if visible("pin") {
+            self.tool(root, statuses, "pin", "copy")?;
+        }
         let pins = self.group(root, "pin", tr("贴图", "Pins"))?;
-        self.tool(pins, statuses, "pins", "layers")?;
+        if visible("pins") {
+            self.tool(pins, statuses, "pins", "layers")?;
+        }
         self.extra(
             pins,
             "pin-file",
@@ -206,34 +217,42 @@ impl FusionMenu {
             "close",
             tr("关闭全部贴图", "Close all pins"),
         )?;
-        self.tool(root, statuses, "history", "images")?;
+        if visible("history") {
+            self.tool(root, statuses, "history", "images")?;
+        }
         self.extra(root, "tools", "apps", tr("图片工具", "Image tools"))?;
 
         // Left click still opens the clipboard directly. Keep its secondary commands together.
         separator(root)?;
         let clip = self.group(root, "layers", tr("剪贴板", "Clipboard"))?;
-        self.item(
-            clip,
-            SHOW,
-            "copy",
-            tr("打开剪贴板", "Open clipboard"),
-            shortcut(statuses, "HotkeyClipToggle")
-                .or_else(|| shortcut(statuses, "UseWinVShortcut")),
-        )?;
-        self.item(
-            clip,
-            FAVORITES,
-            "star",
-            tr("收藏", "Favorites"),
-            shortcut(statuses, "HotkeyFavorToggle"),
-        )?;
-        self.item(
-            clip,
-            SUPER_MENU,
-            "grid",
-            tr("超级菜单", "Super menu"),
-            shortcut(statuses, "HotkeySuperMenu"),
-        )?;
+        if visible("HotkeyClipToggle") {
+            self.item(
+                clip,
+                SHOW,
+                "copy",
+                tr("打开剪贴板", "Open clipboard"),
+                shortcut(statuses, "HotkeyClipToggle")
+                    .or_else(|| shortcut(statuses, "UseWinVShortcut")),
+            )?;
+        }
+        if visible("HotkeyFavorToggle") {
+            self.item(
+                clip,
+                FAVORITES,
+                "star",
+                tr("收藏", "Favorites"),
+                shortcut(statuses, "HotkeyFavorToggle"),
+            )?;
+        }
+        if visible("HotkeySuperMenu") {
+            self.item(
+                clip,
+                SUPER_MENU,
+                "grid",
+                tr("超级菜单", "Super menu"),
+                shortcut(statuses, "HotkeySuperMenu"),
+            )?;
+        }
         self.item(
             clip,
             LAN_SHARE,
@@ -248,7 +267,7 @@ impl FusionMenu {
             prefs,
             TRIGGERS,
             "keyboard",
-            tr("快捷键与唤起", "Shortcuts & triggers"),
+            tr("动作与触发", "Actions & triggers"),
             None,
         )?;
         self.item(
@@ -304,6 +323,68 @@ mod tests {
     }
 
     #[test]
+    fn fusion_tray_can_hide_all_action_rows_without_empty_groups_or_dangling_commands() {
+        for show_display in [false, true] {
+            let mut hidden = vec![
+                "capture",
+                "fullscreen",
+                "record",
+                "ocr",
+                "pin",
+                "pins",
+                "history",
+                "clipboard",
+                "favorites",
+                "super-menu",
+                "settings",
+                "exit",
+                "help",
+                "tools",
+                "pin-file",
+            ];
+            if !show_display {
+                hidden.push("all-screens");
+            }
+            let prefs: FusionTraySettings =
+                serde_json::from_value(serde_json::json!({ "HiddenActions": hidden })).unwrap();
+            let mut popup = FusionMenu {
+                actions: Vec::new(),
+                icons: MenuIcons::for_test(16, false),
+            };
+            let mut items = BTreeMap::new();
+            unsafe {
+                let root = CreatePopupMenu().unwrap();
+                popup.populate(root, &Value::Null, vec![], &prefs).unwrap();
+                inspect(root, 0, &mut items);
+                DestroyMenu(root).unwrap();
+            }
+            let has = |name: &str| items.keys().any(|id| popup.action(*id) == Some(name));
+            for name in [
+                "capture",
+                "fullscreen",
+                "record",
+                "ocr",
+                "pin",
+                "pins",
+                "history",
+                "quick-actions",
+            ] {
+                assert!(!has(name), "{name}");
+            }
+            assert_eq!(has("all-screens"), show_display);
+            for name in ["tools", "settings", "pin-file", "help"] {
+                assert!(has(name), "{name}");
+            }
+            for id in [SHOW, FAVORITES, SUPER_MENU] {
+                assert!(!items.contains_key(&id));
+            }
+            for id in [MAIN, EXIT, SETTINGS, TRIGGERS, HELP, LAN_SHARE] {
+                assert!(items.contains_key(&id));
+            }
+        }
+    }
+
+    #[test]
     fn fusion_tray_keeps_capture_first_and_every_action_reachable() {
         for (size, dark, actions) in [
             (16, false, vec![]),
@@ -325,7 +406,14 @@ mod tests {
             let first;
             unsafe {
                 let root = CreatePopupMenu().unwrap();
-                popup.populate(root, &statuses, actions.clone()).unwrap();
+                popup
+                    .populate(
+                        root,
+                        &statuses,
+                        actions.clone(),
+                        &FusionTraySettings::default(),
+                    )
+                    .unwrap();
                 first = GetMenuItemID(root, 0) as usize;
                 inspect(root, 0, &mut items);
                 DestroyMenu(root).unwrap();
@@ -368,7 +456,6 @@ mod tests {
                 "pin-close-all",
                 "settings",
                 "help",
-                "quick-actions",
             ] {
                 assert_eq!(row(cmd).0, 1);
             }

@@ -2,6 +2,7 @@
 resolver = "2"
 default-members = ["crates/cliphost-gpui"]
 members = [
+    "crates/rustshot",
     "crates/cliphost-core",
     "crates/cliphost-bridge",
     "crates/cliphost-http",
@@ -13,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.34.6"
+version = "0.34.7"
 edition = "2021"
 license = "MIT"
 rust-version = "1.90"
@@ -138,27 +139,19 @@ opt-level = 3
 [profile.dev.package.blake3]
 opt-level = 3
 
-# Keep native/HTTP panic recovery while removing unused cross-crate code.
+# 单个桌面程序使用体积优化，截图与编解码保留热点优化。
 [profile.release]
-opt-level = 3
-lto = "thin"
-codegen-units = 1
-panic = "unwind"
-
-# Windows x64 融合版保留宿主的异常恢复与截图编解码热点优化。
-[profile.fusion]
-inherits = "release"
 opt-level = "s"
 lto = "thin"
 codegen-units = 1
 panic = "unwind"
 
-[profile.fusion.package.rustshot]
+[profile.release.package.rustshot]
 opt-level = 2
 codegen-units = 16
-[profile.fusion.package.rustshot-gif-codec]
+[profile.release.package.rustshot-gif-codec]
 opt-level = 3
-[profile.fusion.package.gif]
+[profile.release.package.gif]
 opt-level = 3
-[profile.fusion.package.weezl]
+[profile.release.package.weezl]
 opt-level = 3

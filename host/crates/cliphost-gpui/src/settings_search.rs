@@ -55,6 +55,10 @@ impl SettingsSearchIndex {
                     return None;
                 }
                 let mut haystacks = vec![label.to_lowercase()];
+                #[cfg(feature = "fusion")]
+                if config_id == "trigger" {
+                    haystacks.push("快捷键与唤起 快捷键 托盘 shortcuts".into());
+                }
                 if let Some(section) = super::settings_layout::section(config_id, &key) {
                     haystacks.push(section.title().to_lowercase());
                     if let Some(page) = super::settings_layout::page_label(config_id) {

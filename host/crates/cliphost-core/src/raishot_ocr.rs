@@ -21,15 +21,11 @@ const OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
 const TEXT_LIMIT: usize = 64 * 1024;
 
 fn invalid() -> String {
-    tr(
-        "无法读取 RaiShot 的识别结果。",
-        "Could not read the RaiShot OCR result.",
-    )
-    .into()
+    tr("无法读取识别结果。", "Could not read the OCR result.").into()
 }
 
 fn timeout() -> String {
-    tr("RaiShot 文字识别超时。", "RaiShot OCR timed out.").into()
+    tr("文字识别超时。", "OCR timed out.").into()
 }
 
 fn failed() -> String {
@@ -101,7 +97,7 @@ fn read_output(
         }
         if pending as usize > limit - output.len() {
             return Err(tr(
-                "RaiShot 识别结果过大，请缩小图片范围。",
+                "识别结果过大，请缩小图片范围。",
                 "The OCR result is too large. Crop the image and try again.",
             )
             .into());
@@ -182,8 +178,8 @@ pub(super) fn recognize(exe: &Path, image: &Path) -> Result<String, String> {
             let _ = child.kill();
             if wait(&mut child, 2_000).is_err() {
                 return Err(tr(
-                    "无法确认 RaiShot 识别进程已退出。",
-                    "Could not confirm the RaiShot OCR process exited.",
+                    "无法确认识别进程已退出。",
+                    "Could not confirm the OCR process exited.",
                 )
                 .into());
             }

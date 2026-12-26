@@ -75,6 +75,8 @@ pub(super) fn section(page: &str, key: &str) -> Option<&'static Section> {
 }
 
 pub(super) fn page_label(id: &str) -> Option<&'static str> {
+    #[cfg(feature = "fusion")]
+    if id == "trigger" { return Some(tr("动作与触发", "Actions & triggers")); }
     let labels = layout()
         .pages
         .get(if id == SYSTEM_PAGE { "global" } else { id })?;
@@ -183,7 +185,11 @@ impl SettingsForm {
             self.search_keys.as_ref(),
         );
         if self.show_trigger_tabs() {
-            groups.retain(|group| self.trigger_tab.matches(group.anchor));
+            groups.retain(|group| self.trigger_tab.includes(group.anchor));
+            #[cfg(feature = "fusion")]
+            if self.trigger_tab.actions() {
+                groups.sort_by_key(|group| group.anchor != Some("capture"));
+            }
         }
         groups
     }
@@ -202,7 +208,7 @@ impl SettingsForm {
         if let Some(keys) = &self.search_keys {
             return keys.contains(key);
         }
-        if self.show_trigger_tabs() && !self.trigger_tab.matches(
+        if self.show_trigger_tabs() && !self.trigger_tab.includes(
             section("trigger", key).and_then(|g| g.anchor.as_deref())
         ) {
             return false;

@@ -79,8 +79,8 @@ pub(super) fn shortcuts(
         (
             tr("鼠标侧键 + 滚轮", "Side button + wheel"),
             tr(
-                "在「快捷键与唤起 → 鼠标与输入」选择 X1 或 X2 后，按住该侧键并滚动以打开和切换条目；松开侧键粘贴，右键或 Esc 取消。未滚动时保留侧键原有行为。",
-                "Choose X1 or X2 in Shortcuts → Gestures, then hold it and scroll to open and select. Release the side button to paste; right-click or Esc to cancel. Without scrolling, the side button keeps its original behavior.",
+                "在「鼠标与输入」选择 X1 或 X2 后，按住该侧键并滚动以打开和切换条目；松开侧键粘贴，右键或 Esc 取消。未滚动时保留侧键原有行为。",
+                "Choose X1 or X2 in Gestures, then hold it and scroll to open and select. Release the side button to paste; right-click or Esc to cancel. Without scrolling, the side button keeps its original behavior.",
             ),
         ),
     ];

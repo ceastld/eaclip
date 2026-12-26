@@ -30,6 +30,10 @@ function New-TestPackage([string]$Arch, [string]$Case) {
         'cliphost-app.exe'=[Encoding]::UTF8.GetBytes("synthetic app $Arch")
         'vcruntime140.dll'=[Encoding]::UTF8.GetBytes("synthetic runtime $Arch")
     }
+    if (!$arm) {
+        $payload['onnxruntime.dll'] = [Encoding]::UTF8.GetBytes('synthetic OCR runtime')
+        $payload['onnxruntime_providers_shared.dll'] = [Encoding]::UTF8.GetBytes('synthetic OCR provider')
+    }
     $build = @{
         format='cliphost-build-v1'; version='1.2.3'; renderer='gpui'; target=$target; opt_level='3'
         native_acceptance='false'; embedded_frontend='false'; custom_protocol='false'
@@ -41,6 +45,10 @@ function New-TestPackage([string]$Arch, [string]$Case) {
         files=@(foreach ($name in $payload.Keys) {
             @{name=$name; sizeBytes=$payload[$name].Length; sha256=(Get-TestHash $payload[$name])}
         })
+    }
+    if (!$arm) {
+        # 模拟随正式宿主清单保留的长许可文本，确保冻结校验仍接受该格式。
+        $info['thirdPartyNotices'] = @{ 'THIRD-PARTY-ONNXRuntime.txt' = 'x' * 340000 }
     }
     $manifest = [ordered]@{
         packageName=$package; version=$version; release='1.2.3'; build=([version]$version).Revision; ClipHostRust=$version

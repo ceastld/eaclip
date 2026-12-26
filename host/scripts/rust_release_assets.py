@@ -132,6 +132,10 @@ def _payload_records(info, *, host):
         if (type(size) is not int or not 0 < size <= MAX_CLI_EXPANDED or not isinstance(digest, str)
                 or not re.fullmatch("[0-9a-f]{64}", digest)):
             raise AssetValidationError("Invalid payload size or SHA-256")
+        # Only the desktop host needs the native OCR backend. Validate its
+        # records above, but never require or allow these files in the CLI ZIP.
+        if host and name.lower() in ("onnxruntime.dll", "onnxruntime_providers_shared.dll"):
+            continue
         records[name] = (size, digest)
     if host and "vcruntime140.dll" not in seen:
         raise AssetValidationError("The host must declare vcruntime140.dll")

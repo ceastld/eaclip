@@ -5,7 +5,6 @@ use std::sync::OnceLock;
 #[path = "fusion_storage.rs"]
 pub mod storage;
 
-pub const RELEASES_URL: &str = "https://github.com/ceastld/eaclip/releases?q=fusion-v";
 pub const WORKER_ARG: &str = "--raishot-worker";
 pub const ACTIONS: [&str; 9] = [
     "capture",
@@ -44,6 +43,7 @@ pub fn destination(action: &str) -> Option<&'static str> {
         "settings" => Some("shot-capture"),
         "general" => Some("shot-general"),
         "help" => Some("shot-help"),
+        "updates" => Some("about"),
         "tools" => Some("shot-tools"),
         "quick-actions" => Some("shot-quick-actions"),
         "hotkeys" => Some("shot-hotkeys"),
@@ -90,9 +90,7 @@ impl HostState {
             )
             .into());
         }
-        let result = if action == "updates" {
-            open::that_detached(RELEASES_URL).map_err(|err| err.to_string())
-        } else if let Some(runtime) = RUNTIME.get() {
+        let result = if let Some(runtime) = RUNTIME.get() {
             if from_workspace {
                 (runtime.dispatch_from_workspace)(action)
             } else {
@@ -159,6 +157,7 @@ mod tests {
         assert_eq!(destination("settings"), Some("shot-capture"));
         assert_eq!(destination("general"), Some("shot-general"));
         assert_eq!(destination("tools"), Some("shot-tools"));
+        assert_eq!(destination("updates"), Some("about"));
         assert_eq!(destination("quick-actions"), Some("shot-quick-actions"));
         assert_eq!(destination("hotkeys"), Some("shot-hotkeys"));
         assert_eq!(destination("action-keys"), Some("shot-action-keys"));

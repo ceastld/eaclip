@@ -96,10 +96,6 @@ pub(crate) fn apply_titlebar_update(host: Arc<HostState>, version: &str) {
 
 /// Owned by NativeHost's runtime, independent of whether settings is open.
 pub(crate) async fn run_automatic_update_checks(host: Arc<HostState>) {
-    // 独立版清单不包含截图运行库，融合版单独发布。
-    if cfg!(feature = "fusion") {
-        return;
-    }
     let updater = OnceLock::<Arc<UpdateRuntime>>::new();
     schedule::run(
         || {
@@ -173,7 +169,7 @@ impl UpdateRuntime {
                     data_root: host.data_root(),
                     api_port: host.api_port(),
                 });
-                if !cfg!(feature = "fusion") { runtime.start_initialization(); }
+                runtime.start_initialization();
                 runtime
             })
             .clone()
@@ -213,7 +209,6 @@ impl UpdateRuntime {
         service.map(|service| service.snapshot())
     }
 
-    #[cfg(not(feature = "fusion"))]
     fn start(self: &Arc<Self>, action: UpdateAction, host: Arc<HostState>) {
         self.start_action(action, host, false, None);
     }
@@ -413,7 +408,6 @@ impl UpdateSettingsPage {
     ) -> Self {
         let runtime = UpdateRuntime::shared(&host);
         let watch = cx.spawn_in(window, async move |this, cx| {
-            if cfg!(feature = "fusion") { return; }
             let mut previous = None;
             loop {
                 Timer::after(Duration::from_millis(200)).await;
@@ -502,12 +496,6 @@ impl UpdateSettingsPage {
         if self.leave_locked {
             return;
         }
-        #[cfg(feature = "fusion")]
-        {
-            let _ = action;
-            let _ = self.host.launch_fusion("updates");
-        }
-        #[cfg(not(feature = "fusion"))]
         self.runtime.start(action, self.host.clone());
         cx.notify();
     }
@@ -643,9 +631,7 @@ impl Render for UpdateSettingsPage {
         drop(state);
         let install_allowed = snapshot.as_ref().is_some_and(|s| s.install_allowed);
         let phase = snapshot.as_ref().map_or(UpdatePhase::Idle, |s| s.phase);
-        let status = if cfg!(feature = "fusion") {
-            tr("融合版单独发布。请下载新版安装包进行更新。", "Fusion has its own releases. Download the latest Fusion installer to update.")
-        } else if awaiting_exit {
+        let status = if awaiting_exit {
             tr("正在保存并重启更新…", "Saving and restarting to update…")
         } else if error.is_some() {
             tr(
@@ -660,7 +646,7 @@ impl Render for UpdateSettingsPage {
         let mut card = rsx! { <div w_full min_w_0 flex_none flex flex_col gap={px(12.0)} p={px(s.row_padding_x)}
             rounded={px(s.card_radius)} border_1 border_color={p.card_border} bg={p.card}>
             <div flex flex_wrap items_center gap={px(8.0)}>
-                <div text_size={px(16.0)} font_weight={FontWeight::SEMIBOLD}>{if cfg!(feature = "fusion") { tr("EaClip 融合版", "EaClip Fusion") } else { "EaClip" }}</div>
+                <div text_size={px(16.0)} font_weight={FontWeight::SEMIBOLD}>{"EaClip"}</div>
                 <div text_size={px(12.0)} text_color={p.description}>{format!("{} {}{}", tr("当前版本", "Version"), env!("CARGO_PKG_VERSION"), if cfg!(debug_assertions) { " · Debug" } else { "" })}</div>
             </div>
             <div text_size={px(13.0)} line_height={relative(1.45)} text_color={color(&t.text)}>{status}</div>
@@ -694,9 +680,7 @@ impl Render for UpdateSettingsPage {
         let mut buttons = rsx! { <div flex flex_wrap items_center gap={px(8.0)} /> }.child(
             self.button(
                 "settings-update-check",
-                if cfg!(feature = "fusion") {
-                    tr("查看融合版下载 ↗", "Fusion downloads ↗")
-                } else if error.is_some() {
+                if error.is_some() {
                     tr("重试检查", "Retry check")
                 } else {
                     tr("检查更新", "Check updates")
@@ -745,10 +729,8 @@ impl Render for UpdateSettingsPage {
             );
         }
         buttons = buttons.child(self.release_link(
-            "settings-update-history", if cfg!(feature = "fusion") { tr("本版说明 ↗", "Release notes ↗") } else { tr("更新记录 ↗", "Update history ↗") },
-            &self.history_focus, if cfg!(feature = "fusion") {
-                concat!("https://github.com/ceastld/eaclip/releases/tag/fusion-v", env!("CARGO_PKG_VERSION")).to_string()
-            } else { crate::management::CHANGELOG_URL.to_string() }, t, p, cx,
+            "settings-update-history", tr("更新记录 ↗", "Update history ↗"),
+            &self.history_focus, crate::management::CHANGELOG_URL.to_string(), t, p, cx,
         ));
         card = card.child(buttons);
         if let Some(error) = error {

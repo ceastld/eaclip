@@ -16,12 +16,14 @@ if ($info.version -cne "$Version.0" -or $info.architecture -cne $Architecture -o
     throw 'Expected the verified GPUI payload for the release version and architecture.'
 }
 
-$cliOptions = @()
+$installerOptions = @()
+# 只有 x64 宿主提供工作台，ARM64 保留原有的默认入口。
+if ($Architecture -eq 'x64') { $installerOptions += '/DWorkspaceShortcut=1' }
 if ($CliDirectory) {
     . (Join-Path $PSScriptRoot 'CliRelease.ps1')
     $CliDirectory = [IO.Path]::GetFullPath($CliDirectory)
     $null = Get-ClipHostCliReleaseInfo -Directory $CliDirectory -HostInfo $info -WithManifest
-    $cliOptions += "/DCliDirectory=$CliDirectory"
+    $installerOptions += "/DCliDirectory=$CliDirectory"
 }
 $compiler = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
 if (!$compiler) {
@@ -39,7 +41,7 @@ $installer = Join-Path $OutputDirectory "$stem.exe"
 $targetArchitecture = if ($Architecture -eq 'arm64') { 'arm64' } else { 'x64compatible' }
 $script = Join-Path $PSScriptRoot '../../packaging/installer/eaclip.iss'
 & $compiler /Qp "/O$OutputDirectory" "/F$stem" "/DReleaseVersion=$Version" `
-    "/DTargetArchitecture=$targetArchitecture" "/DPackageDirectory=$PackageDirectory" @cliOptions $script
+    "/DTargetArchitecture=$targetArchitecture" "/DPackageDirectory=$PackageDirectory" @installerOptions $script
 if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $installer -PathType Leaf)) {
     throw 'Inno Setup did not produce the expected installer.'
 }

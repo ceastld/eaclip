@@ -2,6 +2,7 @@
 
 - [云端编辑器](https://alinko.cc/favorites)和收藏服务自 2026-12-14 起在 Alinko 主站仓库的 `services/favorites/` 统一开发，合入主分支后由 Alinko CI 发布。桌面端启动、同步和协议往返测试留在本仓库，见[网页编辑](host/docs/alinko-account.md#网页编辑)。
 
+- 在 `main` 统一开发 EaClip。截图、标注、贴图和录屏在 `host/crates/rustshot` 维护，跟随主程序一起测试和发布。正式版使用 `rust-v` 标签，保留历史数据目录。
 - Rust ClipHost + GPUI 在本仓库开发、审查和发布。历史 Legacy 0.8 与 C# 宿主留在私有仓库。公开提交只包含公开版源码、样例和资料，内部运维记录与凭据按私有约定保存。
 - `host/` 的默认 Cargo 成员是 `cliphost-gpui`。Tauri 是显式回退，`frontend/` 用于设计预览和回退构建。
 - Windows 开发与验证见 [SOURCE.md](SOURCE.md)。本地试用优先运行 `pwsh ./dev-cliphost-gpui.ps1 restart`，常规测试使用隔离数据根。运行原生宿主时保留产品单实例和现有数据位置。

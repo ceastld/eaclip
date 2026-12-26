@@ -184,12 +184,24 @@ jobs:
           target: ${{ matrix.target }}
           profile: test
 
+      - name: 选择 Windows SDK 着色器编译器
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" -File |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw '缺少 Windows SDK 的 FXC。' }
+          "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+          "RUST_MIN_STACK=33554432" >> $env:GITHUB_ENV
+          "CARGO_BUILD_JOBS=3" >> $env:GITHUB_ENV
+
       - name: Run native core, bridge, HTTP, GPUI and updater library regressions
         working-directory: host
         run: |
           # Hosted Windows runs elevated without a normal interactive Shell token.
           # These two tests require that token; keep their desktop validation separate.
-          cargo test --locked --no-fail-fast --target $env:RUST_TARGET `
+          $features = @()
+          if ($env:RUST_TARGET -eq 'aarch64-pc-windows-msvc') { $features = @('--no-default-features') }
+          cargo test --locked @features --no-fail-fast --target $env:RUST_TARGET `
             -p cliphost-core -p cliphost-bridge -p cliphost-http -p cliphost-gpui -p cliphost-updater `
             --lib -- --test-threads=1 `
             --skip process_restart::tests::restart_shell_balances_com_after_success_and_failure `
@@ -197,10 +209,36 @@ jobs:
             Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE '.tmp/ci/logs/tests.log')
           if ($LASTEXITCODE -ne 0) { throw 'Native Rust library regressions failed.' }
 
+      - name: 验证截图引擎、贴图、动作编辑和额外组合
+        if: matrix.arch == 'x64'
+        working-directory: host
+        run: |
+          cargo test --locked --target $env:RUST_TARGET -p rustshot --features embedded-host --lib -- --test-threads=1 action_rows_ extra_triggers_hide_only_operations_with_primary_bindings settings_quick_actions:: embedded_view::tests brand_titles_and_user_agent_use_display_name clipboard_placement
+          if ($LASTEXITCODE -ne 0) { throw '截图动作测试失败。' }
+      - name: 在隔离的 Windows 桌面验证截图热键注册与事件分派
+        if: matrix.arch == 'x64'
+        working-directory: host
+        env:
+          CLIPHOST_RUN_PRIVATE_HOTKEY_TESTS: "1"
+        run: |
+          cargo test --locked --target $env:RUST_TARGET -p cliphost-core -p cliphost-gpui --features fusion --lib --bins --jobs 3 -- --ignored --exact global_hotkey::native_tests::global_hotkey_private_desktop_event_pump --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw '独立桌面热键测试失败。' }
+          $receipt = Get-Content -LiteralPath ../.tmp/global-hotkey-event-pump/result.json -Raw | ConvertFrom-Json
+          if (!$receipt.queuedBeforeStartupRegistered) { throw '缺少 Windows 注册回执。' }
+          $receipt | Format-List
+      - name: 验证截图服务启动、主窗口路由与退出
+        if: matrix.arch == 'x64'
+        working-directory: host
+        env:
+          CLIPHOST_RUN_RESIDENT_TEST: "1"
+        run: cargo test --locked --target $env:RUST_TARGET -p cliphost-gpui --features fusion --bin cliphost-gpui --jobs 3 -- --ignored --exact fusion_worker::fusion_resident_round_trip --test-threads=1
+
       - name: Run display recovery integration regression
         working-directory: host
         run: |
-          cargo test --locked --target $env:RUST_TARGET -p cliphost-gpui --test display_change -- --test-threads=1 2>&1 |
+          $features = @()
+          if ($env:RUST_TARGET -eq 'aarch64-pc-windows-msvc') { $features = @('--no-default-features') }
+          cargo test --locked @features --target $env:RUST_TARGET -p cliphost-gpui --test display_change -- --test-threads=1 2>&1 |
             Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE '.tmp/ci/logs/display-change-tests.log')
           if ($LASTEXITCODE -ne 0) { throw 'Native display recovery integration regression failed.' }
 
@@ -214,14 +252,18 @@ jobs:
       - name: Run DirectX resource lifecycle regression
         working-directory: host
         run: |
-          cargo test --locked --target $env:RUST_TARGET -p cliphost-gpui --test directx_resource_lifecycle -- --test-threads=1 2>&1 |
+          $features = @()
+          if ($env:RUST_TARGET -eq 'aarch64-pc-windows-msvc') { $features = @('--no-default-features') }
+          cargo test --locked @features --target $env:RUST_TARGET -p cliphost-gpui --test directx_resource_lifecycle -- --test-threads=1 2>&1 |
             Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE '.tmp/ci/logs/directx-resource-lifecycle-tests.log')
           if ($LASTEXITCODE -ne 0) { throw 'DirectX resource lifecycle regression failed.' }
 
       - name: Run shutdown diagnostics regression
         working-directory: host
         run: |
-          cargo test --locked --target $env:RUST_TARGET -p cliphost-gpui --bin cliphost-gpui startup_diagnostics -- --test-threads=1 2>&1 |
+          $features = @()
+          if ($env:RUST_TARGET -eq 'aarch64-pc-windows-msvc') { $features = @('--no-default-features') }
+          cargo test --locked @features --target $env:RUST_TARGET -p cliphost-gpui --bin cliphost-gpui startup_diagnostics -- --test-threads=1 2>&1 |
             Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE '.tmp/ci/logs/shutdown-diagnostics-tests.log')
           if ($LASTEXITCODE -ne 0) { throw 'Shutdown diagnostics regression failed.' }
 
@@ -282,6 +324,16 @@ jobs:
           target: ${{ matrix.target }}
           profile: release
 
+      - name: 选择 Windows SDK 着色器编译器
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" -File |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw '缺少 Windows SDK 的 FXC。' }
+          "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+          "RUST_MIN_STACK=33554432" >> $env:GITHUB_ENV
+          "CARGO_BUILD_JOBS=3" >> $env:GITHUB_ENV
+
       - name: Build GPUI Release and prepare architecture-specific assets
         run: |
           $packageDirectory = ".tmp/release/ClipHost-Rust-$env:RELEASE_ARCH"
@@ -335,6 +387,15 @@ jobs:
             -CliDirectory ".tmp/release/ClipHost-Rust-$env:RELEASE_ARCH-cli" `
             -OutputDirectory .tmp/installers -Version $env:RELEASE_VERSION -Architecture $env:RELEASE_ARCH 2>&1 |
             Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE '.tmp/ci/logs/installer.log')
+
+      - name: 验证全新安装、历史版本与双安装目录升级
+        if: matrix.arch == 'x64'
+        run: |
+          ./host/scripts/Test-GitHubInstallerUpgrade.ps1 `
+            -Installer ".tmp/installers/eaclip-$env:RELEASE_VERSION-windows-x64-setup.exe" `
+            -Version $env:RELEASE_VERSION `
+            -PackageDirectory .tmp/ci/logs/runtime-smoke/extracted/ClipHost-Rust `
+            -CliDirectory ".tmp/release/ClipHost-Rust-x64-cli"
 
       - name: Upload installer and checksum
         uses: actions/upload-artifact@v4

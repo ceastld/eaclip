@@ -85,7 +85,18 @@ pub(crate) fn safe_name(name: &str) -> bool {
     }
     matches!(
         name,
-        EXE | "eaclip-cli.exe" | "Start-ClipHostDiagnostics.ps1" | "Start-ClipHostDiagnostics.cmd"
+        EXE | "eaclip-cli.exe"
+            | "Start-ClipHostDiagnostics.ps1"
+            | "Start-ClipHostDiagnostics.cmd"
+            | "onnxruntime.dll"
+            | "onnxruntime_providers_shared.dll"
+            | "LICENSE-ONNXRuntime.txt"
+            | "THIRD-PARTY-ONNXRuntime.txt"
+            | "THIRD_PARTY_NOTICES.md"
+            | "LICENSE-RaiShot.txt"
+            | "THIRD_PARTY_NOTICES-RaiShot.md"
+            | "LICENSE-OmniTrigger.txt"
+            | "LICENSE-GPUI-APACHE.txt"
     ) || {
         let n = name.to_ascii_lowercase();
         n == name

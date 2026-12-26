@@ -6,6 +6,12 @@
 
 融合版 0.34.2 为未公开发布的候选版本，菜单调整已合入 0.34.3。
 
+## [EaClip 0.34.7](https://github.com/ceastld/eaclip/releases/tag/rust-v0.34.7)
+
+- 在正式版内使用截图、贴图、标注、文字识别、录屏与图库。
+- 「动作与触发」合并动作编辑、按键录入与托盘显隐，支持按动作添加组合触发。
+- 升级保留历史、偏好、贴图和已有按键。从旧版首次升级请使用安装包。
+
 ## 0.34.6 融合版（2026-12-26）
 
 [版本说明](../release-notes/fusion-v0.34.6.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/fusion-v0.34.6) · Windows x64

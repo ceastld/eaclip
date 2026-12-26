@@ -7,6 +7,7 @@ rust-version.workspace = true
 description = "Native ClipHost GPUI rendering and frontend design alignment"
 
 [features]
+default = ["fusion"]
 fusion = ["dep:rustshot", "rustshot/embedded-host", "cliphost-core/fusion"]
 webdav-sync-dev = ["cliphost-core/webdav-sync-dev", "cliphost-http/webdav-sync-dev"]
 private-sync = ["cliphost-core/private-sync", "cliphost-http/private-sync"]
@@ -14,7 +15,7 @@ native-acceptance = ["cliphost-core/native-acceptance"]
 test-support = ["cliphost-core/test-support", "gpui/image-cache-diagnostics"]
 
 [dependencies]
-rustshot = { git = "https://github.com/ceastld/raishot", rev = "989e4d785d51282481f8bf5699c5650780969c0a", optional = true }
+rustshot = { path = "../rustshot", optional = true }
 gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
 gpui-rsx = "=0.5.1"
 cliphost-core = { workspace = true }

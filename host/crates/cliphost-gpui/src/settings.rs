@@ -163,7 +163,7 @@ fn settings_nav_group(id: &str) -> usize {
     match settings_navigation_id(id) {
         HOME_PAGE => 0,
         #[cfg(feature = "fusion")]
-        "shot-gallery" | "shot-pins" | "shot-tools" | "shot-quick-actions" => 0,
+        "shot-gallery" | "shot-pins" | "shot-tools" => 0,
         #[cfg(feature = "fusion")]
         "shot-capture" => 1,
         "global" | "trigger" | "clip" => 1,
@@ -185,7 +185,7 @@ fn settings_nav_order(id: &str) -> (usize, usize) {
     let order = match settings_page_id(id) {
         HOME_PAGE => 0,
         "shot-gallery" => 1, "shot-pins" => 2,
-        "shot-tools" => 3, "shot-quick-actions" => 4, "shot-capture" => 3,
+        "shot-tools" => 3, "shot-capture" => 3,
         "clip" | "quickPaste" | DATA_PAGE => 0,
         "trigger" | "panel" | HELP_PAGE => 1,
         "global" | "menu_global" | UPDATE_PAGE => 2,
@@ -205,7 +205,7 @@ fn main_page_search_schema(id: &str) -> Option<Value> {
             {"key":"alinko","label":tr("Alinko 账号", "Alinko account"),"description":"账号 登录 邮箱注册 登出 退出登录 身份 alinko account sign in sign out login register sign up"},
             {"key":"cloudFavorites","label":tr("云端收藏", "Cloud favorites"),"description":"云端收藏 云收藏 账号收藏 云存储 云端编辑器 浏览器编辑 容量 cloud favorites cloud storage cloud editor browser editor capacity"},
             {"key":"quickOpen","label":tr("快捷打开", "Quick open"),"description":if cfg!(feature = "fusion") {
-                "剪贴板 超级面板 超级菜单 书签 文件 窗口 收藏 截图 贴图 录屏 OCR 历史 截图设置 融合版更新 clipboard panel super menu bookmarks capture pin recording ocr history settings fusion updates"
+                "剪贴板 超级面板 超级菜单 书签 文件 窗口 收藏 截图 贴图 录屏 OCR 历史 截图设置 更新 clipboard panel super menu bookmarks capture pin recording ocr history settings updates"
             } else { "剪贴板 超级面板 超级菜单 书签 文件 窗口 收藏 clipboard panel super menu bookmarks" }},
             {"key":"windowBehavior","label":tr("托盘与关闭", "Tray & close"),"description":"窗口行为 托盘图标 关闭主界面 后台运行 缩小到托盘 退出程序 tray icon close behavior background"},
             {"key":"onboarding","label":tr("首次使用引导", "Getting started"),"description":"首次使用引导 新手引导 初始设置 入门 getting started setup onboarding"},
@@ -688,6 +688,8 @@ pub fn settings_page_from_route(route: &str) -> Option<String> {
         .strip_prefix("/main/settings")
         .or_else(|| path.strip_prefix("/settings"))?;
     let page = rest.trim_start_matches('/');
+    #[cfg(feature = "fusion")]
+    if page == "shot-action-keys" { return Some("shot-quick-actions".to_owned()); }
     if capture_page(page) { return Some(page.to_string()); }
     if page.is_empty() {
         return Some("global".into());
@@ -772,6 +774,8 @@ pub struct SettingsForm {
     capture: Option<settings_triggers::Capture>,
     trigger_tab: TriggerTab,
     trigger_tab_focus: FocusHandle,
+    #[cfg(feature = "fusion")]
+    action_rows: settings_triggers::ActionRows,
     trigger_issue: Option<(String, String)>,
     capture_focus: FocusHandle,
     tag_editor: Option<(Entity<FilterTabsEditor>, Subscription)>,
@@ -1507,6 +1511,8 @@ impl SettingsForm {
             capture: None,
             trigger_tab: Default::default(),
             trigger_tab_focus: cx.focus_handle().tab_stop(true),
+            #[cfg(feature = "fusion")]
+            action_rows: Default::default(),
             trigger_issue: None,
             capture_focus,
             tag_editor: None,
@@ -5000,8 +5006,8 @@ impl Render for SettingsForm {
                         })),
                     )
                     .child(widgets::description(palette).child(tr(
-                        "在「快捷键与唤起」中修改超级菜单快捷键。",
-                        "Change the Super menu shortcut in Shortcuts.",
+                        "点击超级菜单的快捷键即可重新录入。",
+                        "Select the Super menu shortcut to record a new one.",
                     )))
                 .into_any_element(),
             );
@@ -5024,7 +5030,7 @@ impl Render for SettingsForm {
                     }),
             ).into_any_element();
         }
-        if self.show_trigger_tabs() {
+        if self.show_trigger_tabs() && !self.trigger_tab.actions() {
             root = root.gap(px(14.)).child(self.trigger_tabs(t, window, cx));
         }
         // Consecutive disclosure rows share a compact card. Search renders each
@@ -5073,7 +5079,11 @@ impl Render for SettingsForm {
                     <div w_full min_w_0 flex_none flex flex_col />
                 }.children(rows));
             } else {
-                let title = settings_search_group_title(self.search_label.as_deref(), group.title);
+                let group_title = if self.show_trigger_tabs() && self.trigger_tab.actions()
+                    && fields.iter().any(|field| field["key"] == "HotkeyClipToggle") {
+                    tr("剪贴板与菜单", "Clipboard & menus")
+                } else { group.title };
+                let title = settings_search_group_title(self.search_label.as_deref(), group_title);
                 let mut section = widgets::section(title, s, t);
                 if sectioned {
                     if let Some(anchor) = group.anchor {
@@ -5136,6 +5146,8 @@ pub struct SettingsWindow {
     update_observer: Option<Subscription>,
     #[cfg(feature = "fusion")]
     shot: Option<rustshot::embedded_view::Workspace>,
+    #[cfg(feature = "fusion")]
+    action_filter: Option<bool>,
     #[cfg(feature = "fusion")]
     trigger_strip_focus: FocusHandle,
     home_page: Option<Entity<HomeSettingsPage>>,
@@ -5393,6 +5405,11 @@ impl SettingsWindow {
                 .iter()
                 .any(|form| form.read(cx).composition_active(cx))
         {
+            return;
+        }
+        #[cfg(feature = "fusion")]
+        if self.active == "trigger" && !self.search_query.is_active()
+            && self.shot.as_ref().is_some_and(|s| s.is_editing_input(cx) || s.is_overlay_open(cx)) {
             return;
         }
         if capture_page(&self.active) && !self.search_query.is_active() {
@@ -5808,7 +5825,7 @@ impl SettingsWindow {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    window.set_window_title(if cfg!(feature = "fusion") { tr("EaClip 融合版", "EaClip Fusion") } else { "EaClip" });
+                    window.set_window_title("EaClip");
                     #[cfg(windows)]
                     if let Ok(hwnd) = crate::platform::hwnd(window) {
                         host.set_main_hwnd(hwnd.0 as isize);
@@ -5913,6 +5930,8 @@ impl SettingsWindow {
             .as_deref()
             .is_some_and(|page| settings_navigation_id(page) == "global" && page != "global");
         let requested_super_section = page.as_deref().and_then(super_menu_route_section);
+        #[cfg(feature = "fusion")]
+        let requested_flows = page.as_deref().and_then(TriggerTab::flow_filter);
         let requested_trigger_tab = page.as_deref().and_then(TriggerTab::for_route);
         let active = page
             .map(|page| settings_page_id(&page).to_string())
@@ -5968,7 +5987,7 @@ impl SettingsWindow {
                 .update_in(cx, |this, window, cx| {
                     if language_changed {
                         this.pages = settings_pages(&this.host);
-                        window.set_window_title(if cfg!(feature = "fusion") { tr("EaClip 融合版", "EaClip Fusion") } else { "EaClip" });
+                        window.set_window_title("EaClip");
                         for form in this.forms.values() {
                             form.update(cx, |form, cx| form.refresh_language_schema(cx));
                         }
@@ -6031,6 +6050,8 @@ impl SettingsWindow {
             webdav_observer: None,
             #[cfg(feature = "fusion")]
             shot: None,
+            #[cfg(feature = "fusion")]
+            action_filter: requested_flows,
             #[cfg(feature = "fusion")]
             trigger_strip_focus: cx.focus_handle().tab_stop(true),
             home_page: None,
@@ -6632,7 +6653,7 @@ impl SettingsWindow {
         }
         self.deferred_search.take_when_ready(true);
         #[cfg(feature = "fusion")]
-        if capture_page(&self.active) && !query.trim().is_empty() && !self.search_query.is_active() {
+        if (capture_page(&self.active) || self.active == "trigger") && !query.trim().is_empty() && !self.search_query.is_active() {
             if !self.check_workspace_leave(window,cx) {
                 self.search_input.update(cx, |input,cx| input.set_text(String::new(), window,cx));
                 return;
@@ -6796,6 +6817,14 @@ impl SettingsWindow {
         if page == TEXT_ACTIONS_PAGE {
             self.navigate("textAction", window, cx);
             return;
+        }
+        #[cfg(feature = "fusion")]
+        if TriggerTab::for_route(page).is_some() {
+            if !self.check_workspace_leave(window, cx) { return; }
+            if self.active == "trigger" && TriggerTab::flow_filter(page).is_none() {
+                if let Some(shot) = &self.shot { shot.suspend(window, cx); }
+            }
+            self.action_filter = TriggerTab::flow_filter(page);
         }
         if let Some(tab) = TriggerTab::for_route(page) {
             self.ensure_form("trigger", window, cx).update(cx, |form, cx| {
@@ -7050,7 +7079,7 @@ impl SettingsWindow {
             .update(cx, |input, cx| input.set_read_only(false, cx));
         self.window_message = None;
         #[cfg(feature = "fusion")]
-        if capture_page(&self.active) {
+        if capture_page(&self.active) || self.active == "trigger" {
             if let Some(shot) = &mut self.shot { shot.suspend(window,cx); }
         }
         match leave {
@@ -7298,7 +7327,7 @@ impl Render for SettingsWindow {
                     <div flex flex_none w={px(sidebar_width)} h_full px={px(16.0)} items_center
                         gap={px(8.0)} text_size={px(13.0)} text_color={color(&t.text_secondary)}>
                         {product_icon}
-                        {if cfg!(feature = "fusion") { tr("EaClip 融合版", "EaClip Fusion") } else { "EaClip" }}
+                        {"EaClip"}
                     </div>
                 },
             )
@@ -7827,10 +7856,17 @@ impl Render for SettingsWindow {
             .is_some_and(|(editor, _)| editor.read(cx).has_unsaved_tabs(cx));
         let data_locked = !searching && self.active == DATA_PAGE
             && self.data_page.as_ref().is_some_and(|page| page.read(cx).folder_overridden());
+        let action_list = !searching && self.active == "trigger" && self.form.read(cx).trigger_tab.actions();
         let status = if let Some(error) = &status_error {
             format!("{}{error}", tr("保存失败：", "Save failed: "))
         } else if self.pending_writes(cx) || self.leave.is_some() {
             tr("正在保存…", "Saving…").into()
+        } else if action_list {
+            if f32::from(window.viewport_size().width) < 800. {
+                tr("流程需保存", "Save edited flows").into()
+            } else {
+                tr("快捷键与托盘自动保存，编辑流程请点保存。", "Shortcuts and tray auto-save. Save edited flows manually.").into()
+            }
         } else if data_locked {
             tr("数据位置由环境变量指定，无法在此修改。", "The data folder is set by an environment variable and cannot be edited here.").into()
         } else if !searching && self.active == DATA_PAGE {
@@ -7872,14 +7908,18 @@ impl Render for SettingsWindow {
                 .when(!undo_enabled, |button| button.opacity(0.45))
                 .when(undo_enabled, |button| button.cursor_pointer().on_hover(Self::hover_listener(undo_id, cx))
                     .on_click(cx.listener(|this, _, window, cx| this.undo_to_session_baseline(window, cx))))
-                .child(tr("撤销修改", "Undo"))
-                .tooltip(settings_help(tr("恢复为进入当前分类时的配置，包含已自动保存的修改；切换分类后更新基准。", "Restore settings from when this category was opened, including saved changes. Switching categories resets the baseline.").into(), t.clone()))))
+                .child(if action_list { tr("撤销内置键位", "Undo built-in keys") } else { tr("撤销修改", "Undo") })
+                .tooltip(settings_help(if action_list {
+                    tr("仅恢复内置快捷键和唤起设置。已保存的动作流程和托盘设置保持不变。", "Restore only built-in shortcuts and triggers. Keeps flows and tray settings.")
+                } else { tr("恢复为进入当前分类时的配置，包含已自动保存的修改；切换分类后更新基准。", "Restore settings from when this category was opened, including saved changes. Switching categories resets the baseline.") }.into(), t.clone()))))
             .children((!data_locked).then(|| rsx! {
                 <div id={"settings-save-help"} flex_none cursor_pointer>
                     {"ⓘ"}
                 </div>
             }
-                .tooltip(settings_help(if !searching && self.active == DATA_PAGE {
+                .tooltip(settings_help(if action_list {
+                    tr("按下组合键录入。Esc 取消，Backspace 清除。点击托盘按钮切换显示。", "Press a shortcut to record. Esc cancels, Backspace clears. Select Tray to toggle visibility.")
+                } else if !searching && self.active == DATA_PAGE {
                     tr("数据位置仅在点击保存并确认后更改。切换分类保留本次设置会话的路径草稿；关闭不会自动提交目录更改。", "Data location changes only after Save and confirmation. Switching categories retains the path draft for this settings session; closing does not submit it.")
                 } else if categories_visible || pending_tabs {
                     tr("分类标签仅在点击分类编辑器的保存按钮后更新。其余选项自动保存；关闭设置不会自动提交分类草稿。", "Category tabs update only when you click Save in the category editor. Other options save automatically; closing settings does not submit category drafts.")
@@ -7912,7 +7952,10 @@ impl Render for SettingsWindow {
             self.data_page.clone().map_or_else(|| div().into_any_element(), |page| page.into_any_element())
         });
         #[cfg(feature = "fusion")]
-        let full_bleed_body = if let Some(page) = fusion_pages::find(&self.active).filter(|_| !searching) {
+        let full_bleed_body = if action_list {
+            let width = (f32::from(window.viewport_size().width) - sidebar_width).max(1.);
+            Some(self.action_body(width, window, cx))
+        } else if let Some(page) = fusion_pages::find(&self.active).filter(|_| !searching) {
             Some(self.shot_body(page, (f32::from(window.viewport_size().width)-sidebar_width).max(1.), window, cx))
         } else { full_bleed_body };
         #[cfg(feature = "fusion")]
@@ -7927,6 +7970,7 @@ impl Render for SettingsWindow {
                     widgets::note(message.clone(), palette).py(px(8.0)).text_color(color(&t.error))
                 }))
                 .child(rsx! { <div flex_1 min_w_0 min_h_0 flex flex_col overflow_hidden /> }.child(body))
+                .children(action_list.then_some(footer))
         } else { rsx! {
             <div flex_1 min_w_0 h_full flex flex_col />
         }

@@ -119,12 +119,19 @@ function Prepare-RustDependency {
     if ((Get-PackageHash $exe) -cne $info.sha256) { throw 'Standalone executable checksum changed.' }
     $payload = Join-Path $OutputDirectory "$packageName/payload"
     New-Item -ItemType Directory -Path $payload -Force | Out-Null
+    $noticeNames = @()
+    $notices = [ordered]@{}
+    if ($info.ContainsKey('ocrRuntime')) {
+        . (Join-Path $PSScriptRoot 'StandaloneCapturePayload.ps1')
+        Assert-ClipHostCapturePayload -Directory $sourceRoot -Info $info
+        $noticeNames = @(Get-ClipHostCaptureNoticeNames)
+    }
     $copied = @(foreach ($file in $info.files) {
         $name = [string]$file.name
         if ([IO.Path]::GetFileName($name) -cne $name -or $name.Contains('/') -or
             ($name -cne 'cliphost-app.exe' -and $name -cne 'eaclip-cli.exe' -and [IO.Path]::GetExtension($name) -ine '.dll' -and
              [IO.Path]::GetExtension($name) -ine '.pdb' -and
-             $name -cnotin @('Start-ClipHostDiagnostics.ps1', 'Start-ClipHostDiagnostics.cmd'))) {
+             $name -cnotin $noticeNames -and $name -cnotin @('Start-ClipHostDiagnostics.ps1', 'Start-ClipHostDiagnostics.cmd'))) {
             throw "Unexpected standalone payload file: $name"
         }
         $inputPath = Join-Path $sourceRoot $name
@@ -133,6 +140,13 @@ function Prepare-RustDependency {
             $hash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($hash -cne $file.sha256 -or $stream.Length -ne $file.sizeBytes) {
                 throw "Standalone payload checksum changed: $name"
+            }
+            if ($name -cin $noticeNames) {
+                # 旧启动器仅允许原生程序和 DLL。校验后的许可全文随已有清单一同分发。
+                $stream.Position = 0
+                $reader = [IO.StreamReader]::new($stream, [Text.UTF8Encoding]::new($false, $true), $true, 4096, $true)
+                try { $notices.Add($name, $reader.ReadToEnd()) } finally { $reader.Dispose() }
+                continue
             }
             if ([IO.Path]::GetExtension($name) -ieq '.pdb') {
                 $codeView = Read-ClipHostCodeViewIdentity -Path $exe
@@ -158,6 +172,10 @@ function Prepare-RustDependency {
     $info['renderer'] = $Renderer.ToLowerInvariant()
     # Existing launchers read this field as the compatibility floor, not the build version.
     $info['launcherVersion'] = $RequiredLauncherVersion
+    if ($noticeNames.Count) {
+        if ($notices.Count -ne $noticeNames.Count) { throw '缺少第三方声明。' }
+        $info['thirdPartyNotices'] = $notices
+    }
     $info['files'] = $copied
     $info['executableBuild'] = $executableBuild
     Write-PackageJson $info (Join-Path $payload 'build-info.json')

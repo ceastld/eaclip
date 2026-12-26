@@ -116,7 +116,7 @@ impl Options {
             match arg.as_str() {
                 "--help" | "-h" => {
                     #[cfg(feature = "fusion")]
-                    println!("EaClip Fusion: --workspace (open clipboard and screen capture actions)");
+                    println!("--workspace (open the EaClip workspace)");
                     println!("EaClip — native clipboard host\n\nDefault: real history/capture/paste, selected product data root, single instance.\n--background (start at sign-in without showing the clipboard)\n--fixture (isolated design preview, no host or capture)\n--theme dark|light --language system|zh-CN|en --appearance standard|simple (fixture only) --query TEXT --type all|text|image|file|top\n--width DIP --height DIP --no-focus\n--stress --snapshot --inspect (fixture only)\n--data-root PATH --api-port PORT\n--test-instance (requires explicit isolated data root, no shared RPC/LAN)\n--script-test-instance (Debug native explicit-root profile; private target-validated RPC only)\n--headless (isolated core testing only)\n--exit-after-ms N --report PATH (explicit QA diagnostics)");
                     return Ok(None);
                 }
@@ -242,7 +242,7 @@ impl Options {
         }
         if options.workspace && (options.background || options.fixture || options.script_test_instance
             || options.core_copy_acceptance || options.qa_keyboard_input || options.qa_content_fixture.is_some()) {
-            return Err("--workspace requires a foreground Fusion instance.".into());
+            return Err("--workspace requires a foreground EaClip instance.".into());
         }
         if options.no_focus && !options.fixture {
             return Err(
@@ -553,7 +553,7 @@ fn run() -> Result<(), String> {
                         view_options.dark
                     };
                     window.set_window_title(if matches!(model, UiModel::Live(_)) {
-                        if cfg!(feature = "fusion") { tr("EaClip 融合版", "EaClip Fusion") } else { "EaClip" }
+                        "EaClip"
                     } else {
                         tr("EaClip · 设计预览", "EaClip · Design preview")
                     });
@@ -691,6 +691,15 @@ fn run() -> Result<(), String> {
 mod fusion_worker;
 
 fn main() -> std::process::ExitCode {
+    // Consume update-helper requests, including malformed combinations, before
+    // starting any capture worker, GPUI, product data or instance arbitration.
+    if let Some(result) = cliphost_updater::maybe_apply_update_from_args() {
+        if let Err(error) = result {
+            eprintln!("EaClip update: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+        return std::process::ExitCode::SUCCESS;
+    }
     #[cfg(feature = "fusion")]
     if let Some(result) = fusion_worker::dispatch() {
         return result;
@@ -700,13 +709,6 @@ fn main() -> std::process::ExitCode {
 }
 
 fn clip_main() {
-    // The same verified package executable performs the staged replacement in
-    // helper mode. Handle this before touching GPUI, product data or instances.
-    #[cfg(not(feature = "fusion"))]
-    if let Some(result) = cliphost_updater::maybe_apply_update_from_args() {
-        if let Err(error) = result { eprintln!("EaClip update: {error}"); std::process::exit(1); }
-        return;
-    }
     startup_diagnostics::initialize();
     if startup_diagnostics::interactive_failures_allowed() {
         if let Err(error) = native_crash::install(startup_diagnostics::active_log_path(), true) {

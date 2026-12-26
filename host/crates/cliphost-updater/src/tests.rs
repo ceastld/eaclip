@@ -178,6 +178,61 @@ fn archive_validates_payload_and_rejects_traversal_unknown_and_case_duplicates()
 }
 
 #[test]
+fn archive_accepts_capture_runtime_and_notices_only_as_verified_payloads() {
+    let temp = temporary();
+    let root = temp.path().join("source");
+    let version = "1.2.3.0";
+    let mut info = make_package(&root, version, 1);
+    let zip = temp.path().join("package.zip");
+    archive(&root, &zip, Some("ClipHost-Rust/onnxruntime.dll"));
+    assert!(package::extract_archive(&zip, &temp.path().join("unlisted"), version).is_err());
+    for name in [
+        "onnxruntime.dll",
+        "onnxruntime_providers_shared.dll",
+        "LICENSE-ONNXRuntime.txt",
+        "THIRD-PARTY-ONNXRuntime.txt",
+        "THIRD_PARTY_NOTICES.md",
+        "LICENSE-RaiShot.txt",
+        "THIRD_PARTY_NOTICES-RaiShot.md",
+        "LICENSE-OmniTrigger.txt",
+        "LICENSE-GPUI-APACHE.txt",
+    ] {
+        let bytes = if name.ends_with(".dll") {
+            fake_pe(2)
+        } else {
+            name.as_bytes().to_vec()
+        };
+        fs::write(root.join(name), &bytes).unwrap();
+        info.files.push(PayloadFile {
+            name: name.to_owned(),
+            sha256: format!("{:x}", Sha256::digest(&bytes)),
+            size_bytes: bytes.len() as u64,
+        });
+    }
+    fs::write(
+        root.join(package::MANIFEST),
+        serde_json::to_vec(&info).unwrap(),
+    )
+    .unwrap();
+    archive(&root, &zip, None);
+    let target = temp.path().join("valid");
+    package::extract_archive(&zip, &target, version).unwrap();
+    let app = target.join(package::EXE);
+    package::validate_installed(&app, version).unwrap();
+    fs::write(target.join("onnxruntime.dll"), fake_pe(3)).unwrap();
+    assert!(package::validate_installed(&app, version).is_err());
+    for name in [
+        "onnxruntime_providers_cuda.dll",
+        "onnxruntime-copy.dll",
+        "ONNXRUNTIME.dll",
+        "LICENSE-unknown.txt",
+        "../THIRD_PARTY_NOTICES.md",
+    ] {
+        assert!(!package::safe_name(name));
+    }
+}
+
+#[test]
 fn archive_rejects_wrong_version_hash_architecture_and_links() {
     let temp = temporary();
     let root = temp.path().join("source");

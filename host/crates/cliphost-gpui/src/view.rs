@@ -117,7 +117,7 @@ const SETTINGS_ROUTE: &str = if cfg!(feature = "fusion") {
 pub(crate) fn settings_tip(default: &'static str) -> &'static str {
     if cfg!(feature = "fusion") {
         tr(
-            "主窗口与设置 · 右键打开快捷键与唤起",
+            "主窗口与设置 · 右键打开动作与触发",
             "Home and settings · Right-click for shortcuts and triggers",
         )
     } else {

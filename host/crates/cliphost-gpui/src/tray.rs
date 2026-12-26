@@ -4,6 +4,16 @@
 
 use cliphost_core::HostState;
 
+#[cfg(feature = "fusion")]
+pub(crate) fn action_visible(host: &HostState, key: &str) -> Option<bool> {
+    host.fusion_tray_settings().visible(key)
+}
+
+#[cfg(feature = "fusion")]
+pub(crate) fn set_action_visible(host: &HostState, key: &str, visible: bool) -> Result<(), String> {
+    host.set_fusion_tray_action_visible(key, visible)
+}
+
 #[cfg(windows)]
 pub struct TrayGuard {
     hwnd: isize,
@@ -108,7 +118,7 @@ mod win {
 
     fn tooltip() -> &'static str {
         #[cfg(feature = "fusion")]
-        let text = tr("EaClip 融合版 · 剪贴板与截图", "EaClip Fusion · Clipboard & Capture");
+        let text = tr("EaClip · 剪贴板与截图", "EaClip · Clipboard & Capture");
         #[cfg(not(feature = "fusion"))]
         let text = tr("EaClip · 剪贴板", "EaClip · Clipboard");
         text
@@ -359,6 +369,7 @@ mod win {
                 menu,
                 &state.host.hotkey_binding_statuses(),
                 rustshot::embedded_resident::quick_actions(),
+                &state.host.fusion_tray_settings(),
             ).map_err(|e| e.to_string())?;
             // Win32 requires a foreground menu owner for outside-click dismissal.
             // Its temporary own-process HWND must not become a paste destination.

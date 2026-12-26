@@ -154,14 +154,10 @@ if ($LASTEXITCODE -ne 0) { throw '续发未确认，请重新核对本次记录�
 
 若最新记录仍为 `unconfirmed`，请求可能还在执行，也可能已成功但丢失回执。脚本不会自动重试，也不会使用更早的中断记录。请先确认原进程已结束并逐项核查远端结果。若确有未完成的动作，保留原记录，另选新的 `-OutputDirectory`，用 `-ActionKeys` 限定未完成项并重新审核。不同计划目录之间不共享提交状态。V2 回执不替代 `verify-actions` 的证据，也不表示依赖分发、安装和运行验证已完成。
 
-## Windows x64 融合版
+## Windows x64 截图功能
 
-融合版的代码、版本和发布说明由 `codex/fusion-release` 分支维护。该分支推送后由 [融合版工作流](../../.github/workflows/fusion-release.yml) 运行触发、设置、图片交接和工作进程的定向测试，并在非输入桌面注册、替换和释放真实热键，在独立进程和临时数据目录中验证常驻服务启动、导航及退出，然后检查不启用融合功能的构建。主程序以 `fusion` 特性启用固定提交的 RaiShot 库。常规使用仍只有一个托盘和一套全局快捷键，工作进程用同一份可执行文件的 `--raishot-worker` 模式运行。
+`cliphost-gpui` 默认启用同仓的 `rustshot` 库。使用同一个 `rust-v` 标签、更新清单和安装器。构建清单校验链接的本地模块，打包时纳入 OCR 运行库和许可。CI 除宿主回归测试外，还在隔离桌面验证热键及截图服务，在临时环境验证新装、升级与双版本共存。
 
-更新工作区版本、锁文件、`release-notes/fusion-v<版本>.md` 及更新记录。将对应提交标记为 `fusion-v<版本>` 后，工作流从标签执行 Windows x64 的 `fusion` 配置构建、分发文件清点、许可收集、运行库摘要核对、Inno Setup 打包、Defender 扫描和临时试装。使用 `--fusion-check` 可在不打开剪贴板或截取桌面的情况下验证主程序与截图子进程。
+在 `host` 目录用 `cargo run --locked -p cliphost-gpui --example settings_structure_visual -- --scenario fusion --exit-after-ms 50000` 验收主窗口切页。此调试用例使用隔离目录，仅捕获自身测试窗口。可用 `EACLIP_PREVIEW_IMAGES` 传入以分号分隔的本地测试图片路径。
 
-融合版的程序资源组 1 和安装器使用 [fusion.ico](../resources/fusion.ico)。工作台标题栏使用 [小尺寸 PNG](../resources/fusion-title.png)。更换图标时编辑 [标准矢量稿](../resources/fusion.svg) 和 [小尺寸矢量稿](../resources/fusion-small.svg)，然后在仓库根目录用带 RSVG 的 ImageMagick 7 运行 `pwsh ./host/scripts/Export-FusionIcon.ps1`。提交生成的 ICO 和 PNG，构建时无需额外软件。独立版继续使用 `icon.ico`。
-
-在 `host` 目录用 `cargo run --locked -p cliphost-gpui --features fusion --example settings_structure_visual -- --scenario fusion` 验收主窗口实际点击和切页。该调试用例使用隔离目录，可用 `EACLIP_PREVIEW_IMAGES` 传入以分号分隔的本地测试图片路径。程序仅捕获自身测试窗口。
-
-确认同一提交上的任务全部通过，下载 `eaclip-fusion-windows-x64`，核对 `build-info.json` 中的提交、版本及 SHA256SUMS。由该标签创建独立 GitHub Release，关闭 Latest，附上安装包、便携 ZIP、构建清单和校验文件。发布后下载复核。融合版不写入独立版更新清单。安装与切换说明见[融合版](../../docs/fusion.md)。
+应用和安装器使用 [图标](../resources/fusion.ico)，标题栏使用 [小尺寸图标](../resources/fusion-title.png)。要更换图标，请编辑 [矢量稿](../resources/fusion.svg) 和 [小尺寸矢量稿](../resources/fusion-small.svg)，在仓库根目录使用支持 RSVG 的 ImageMagick 7 运行 `pwsh ./host/scripts/Export-FusionIcon.ps1`，提交生成的 ICO 和 PNG。
