@@ -106,10 +106,10 @@ mod fixture {
                             args.next().context("--page requires a settings category")?;
                         if !matches!(
                             options.page.as_str(),
-                            "global" | "trigger" | "onboarding" | "quickPaste" | "clip" | "panel" | "user" | "menu_global" | "menu_file" | "textAction" | "deviceSync"
+                            "global" | "trigger" | "trigger/gestures" | "trigger/window" | "trigger/keyboard" | "onboarding" | "quickPaste" | "clip" | "panel" | "user" | "menu_global" | "menu_file" | "textAction" | "deviceSync"
                                 | "home" | "devices" | "lan" | "textActions" | "dataLocation" | "help" | "about"
-                        ) {
-                            bail!("--page requires global, trigger, onboarding, quickPaste, clip, panel, user, menu_global, menu_file, textAction, deviceSync, home, devices, lan, textActions, dataLocation, help or about");
+                        ) && !(cfg!(feature = "fusion") && options.page == "trigger/capture") {
+                            bail!("--page requires global, trigger, trigger/keyboard, trigger/capture (fusion), trigger/gestures, trigger/window, onboarding, quickPaste, clip, panel, user, menu_global, menu_file, textAction, deviceSync, home, devices, lan, textActions, dataLocation, help or about");
                         }
                     }
                     "--scenario" => {
@@ -172,7 +172,7 @@ mod fixture {
                             Some(args.next().context("--report requires a path")?.into());
                     }
                     "--help" | "-h" => {
-                        println!("settings_structure_visual --theme light|dark --language zh-CN|en --page global|trigger|onboarding|quickPaste|clip|panel|user|menu_global|menu_file|textAction|deviceSync|home|devices|lan|textActions|dataLocation|help|about --width 640 --height 600 --expand ClipListLayoutDensity --query font --choice ShowWindowLocation --scroll-y 300 --scroll-after-open 350 --exit-after-ms 10000 --report .tmp/report.json");
+                        println!("settings_structure_visual --theme light|dark --language zh-CN|en --page global|trigger|trigger/keyboard|trigger/capture (fusion)|trigger/gestures|trigger/window|onboarding|quickPaste|clip|panel|user|menu_global|menu_file|textAction|deviceSync|home|devices|lan|textActions|dataLocation|help|about --width 640 --height 600 --expand ClipListLayoutDensity --query font --choice ShowWindowLocation --scroll-y 300 --scroll-after-open 350 --exit-after-ms 10000 --report .tmp/report.json");
                         println!("--scenario clipboard probes the 900x640 Chinese clipboard settings with in-window clicks, keys and search.");
                         println!("--scenario super-menu --page menu_global --exit-after-ms 20000 verifies real tab clicks, rapid navigation, a pixel wheel and retained forms across old menu routes.");
                         println!("--lan-enabled enables only this fresh disposable host's LAN configuration for pairing-code rendering; no network host or discovery service is started (Windows only).");

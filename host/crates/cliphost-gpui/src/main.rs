@@ -720,6 +720,17 @@ fn clip_main() {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "fusion")]
+    #[test]
+    fn fusion_workspace_launch_stays_separate_from_clipboard_and_login() {
+        assert!(parse(&["--workspace"]).workspace);
+        assert!(!parse(&[]).workspace);
+        assert!(!parse(&["--background"]).workspace);
+        for incompatible in ["--background", "--fixture", "--inspect"] {
+            assert!(Options::parse_from(["--workspace", incompatible].map(str::to_owned)).is_err());
+        }
+    }
+
     fn parse(args: &[&str]) -> Options {
         Options::parse_from(args.iter().map(|arg| (*arg).to_string()))
             .unwrap()

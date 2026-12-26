@@ -202,6 +202,11 @@ impl SettingsForm {
         if let Some(keys) = &self.search_keys {
             return keys.contains(key);
         }
+        if self.show_trigger_tabs() && !self.trigger_tab.matches(
+            section("trigger", key).and_then(|g| g.anchor.as_deref())
+        ) {
+            return false;
+        }
         !self.standalone_window
             || self.compact
             || section(&self.config_id, key)

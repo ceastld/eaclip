@@ -229,7 +229,9 @@ fn super_menu_route_section(config_id: &str) -> Option<&'static str> {
 /// The retained editor opened by a route. Explorer owns its own history and
 /// save lifecycle even though its sidebar parent is Super menu.
 fn settings_page_id(config_id: &str) -> &str {
-    if matches!(config_id, SYSTEM_PAGE | "system") {
+    if TriggerTab::for_route(config_id).is_some() {
+        "trigger"
+    } else if matches!(config_id, SYSTEM_PAGE | "system") {
         "global"
     } else if matches!(config_id, LAN_PAGE | "deviceSync") {
         DEVICES_PAGE
@@ -624,6 +626,14 @@ pub fn settings_page_from_route(route: &str) -> Option<String> {
     if page.is_empty() {
         return Some("global".into());
     }
+    if let Some((parent, tab)) = page.split_once('/') {
+        if parent.eq_ignore_ascii_case("trigger") || parent.eq_ignore_ascii_case("hotkeys") {
+            let page = format!("trigger/{}", tab.to_ascii_lowercase());
+            if TriggerTab::for_route(&page).is_some() {
+                return Some(page);
+            }
+        }
+    }
     let page = page.split('/').next().unwrap_or(page);
     // The navigation entry opens the retained manager of the `textAction` form.
     if page.eq_ignore_ascii_case(TEXT_ACTIONS_PAGE) {
@@ -1012,7 +1022,7 @@ impl SettingsUndoBaseline {
 }
 
 fn inline_settings_description(config_id: &str, key: &str, compact: bool) -> bool {
-    // 普通说明统一收进帮助；此项按产品约定直接说明富文本输出的影响范围。
+    // Keep trigger side effects and rich text output scope visible before enabling them.
     !compact && ((config_id == "clip" && key == "PlainTextPasteByDefault")
         || (config_id == "trigger" && matches!(key,
             "UseWinVShortcut" | "EnableVvTabTextInstruction" | "MouseWheelTrigger"
@@ -1368,6 +1378,7 @@ impl SettingsForm {
         });
         let blur = cx.on_blur(&capture_focus, window, |this, _, cx| {
             if this.capture.take().is_some() {
+                this.trigger_issue = None;
                 cx.notify();
             }
         });
@@ -5786,6 +5797,7 @@ impl SettingsWindow {
             .as_deref()
             .is_some_and(|page| settings_navigation_id(page) == "global" && page != "global");
         let requested_super_section = page.as_deref().and_then(super_menu_route_section);
+        let requested_trigger_tab = page.as_deref().and_then(TriggerTab::for_route);
         let active = page
             .map(|page| settings_page_id(&page).to_string())
             .filter(|page| pages.iter().any(|(id, _)| id == page))
@@ -5799,6 +5811,9 @@ impl SettingsWindow {
         let form = cx.new(|cx| {
             let mut form = SettingsForm::new(form_host, form_tokens, dark, None, window, cx);
             form.load(form_id, window, cx);
+            if let Some(tab) = requested_trigger_tab {
+                form.select_trigger_tab(tab, cx);
+            }
             form
         });
         let search_input = cx.new(|cx| {
@@ -6652,9 +6667,7 @@ impl SettingsWindow {
             self.navigate("textAction", window, cx);
             return;
         }
-        let tab = TriggerTab::for_route(page);
-        let page = if tab.is_some() { "trigger" } else { page };
-        if let Some(tab) = tab {
+        if let Some(tab) = TriggerTab::for_route(page) {
             self.ensure_form("trigger", window, cx).update(cx, |form, cx| {
                 form.select_trigger_tab(tab, cx);
             });
@@ -8896,6 +8909,27 @@ mod tests {
         }
         // The former management help route opens the unified main window.
         assert_eq!(settings_page_from_route("/main/docs").as_deref(), Some(HELP_PAGE));
+    }
+
+    #[test]
+    fn shortcut_route_preserves_subpage_but_loads_the_single_trigger_form() {
+        for (path, page, tab) in [
+            ("/settings/trigger", "trigger", TriggerTab::Keyboard),
+            ("/main/settings/trigger/keyboard/", "trigger/keyboard", TriggerTab::Keyboard),
+            ("/main/settings/hotkeys/gestures?from=tray", "trigger/gestures", TriggerTab::Gestures),
+            ("/settings/TRIGGER/WINDOW#lists", "trigger/window", TriggerTab::Window),
+            ("/main/settings/trigger/unknown", "trigger", TriggerTab::Keyboard),
+            #[cfg(feature = "fusion")]
+            ("/main/settings/trigger/capture", "trigger/capture", TriggerTab::Capture),
+            #[cfg(not(feature = "fusion"))]
+            ("/main/settings/trigger/capture", "trigger", TriggerTab::Keyboard),
+        ] {
+            let parsed = settings_page_from_route(path).unwrap();
+            assert_eq!(parsed, page, "{path}");
+            assert_eq!(TriggerTab::for_route(&parsed), Some(tab));
+            assert_eq!(settings_page_id(&parsed), "trigger");
+            assert_eq!(settings_navigation_id(&parsed), "trigger");
+        }
     }
 
     #[test]

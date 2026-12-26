@@ -397,7 +397,19 @@ fn f_key(rest: &str) -> Option<(&'static str, u32)> {
     }
 }
 
+fn legacy_config(clip: &str, favor: &str, qp: &str, menu: &str) -> GlobalHotkeys {
+    GlobalHotkeys {
+        hotkey_show_clipboard: clip.into(),
+        hotkey_favor_toggle: favor.into(),
+        hotkey_quick_paste: qp.into(),
+        hotkey_super_menu: menu.into(),
+        #[cfg(feature = "fusion")]
+        capture_shortcuts: Default::default(),
+    }
+}
+
 /// C# `ClipHostGlobalHotkeyHostedService.ApplyBindingsCore` without the HWND.
+/// Keep the five original status slots for callers of this compatibility API.
 pub fn plan_bindings(
     clip_toggle: &str,
     favor_toggle: &str,
@@ -406,15 +418,10 @@ pub fn plan_bindings(
     use_win_v: bool,
     listener_ready: bool,
 ) -> Vec<BindingStatus> {
-    let config = GlobalHotkeys {
-        hotkey_show_clipboard: clip_toggle.into(),
-        hotkey_favor_toggle: favor_toggle.into(),
-        hotkey_quick_paste: quick_paste.into(),
-        hotkey_super_menu: super_menu.into(),
-        #[cfg(feature = "fusion")]
-        capture_shortcuts: Default::default(),
-    };
-    plan_configured_bindings(&config, use_win_v, listener_ready)
+    let config = legacy_config(clip_toggle, favor_toggle, quick_paste, super_menu);
+    let mut statuses = plan_configured_bindings(&config, use_win_v, listener_ready);
+    statuses.truncate(5);
+    statuses
 }
 
 pub(crate) fn plan_configured_bindings(
@@ -422,106 +429,38 @@ pub(crate) fn plan_configured_bindings(
     use_win_v: bool,
     listener_ready: bool,
 ) -> Vec<BindingStatus> {
-    let mut seen = Vec::new();
+    let mut seen = std::collections::HashMap::<String, &'static str>::new();
     SHORTCUTS.iter().map(|entry| {
-        let chord = entry.chord(config, use_win_v);
-        if entry.command == Command::QuickPaste {
-            return plan_quick_paste_binding(chord, &mut seen);
+        let label = entry.label.0;
+        let raw = entry.chord(config, use_win_v);
+        let chord = normalize(raw);
+        let display = format_display(&chord);
+        let (state, message) = if raw.trim().is_empty() {
+            (BindingState::Disabled, format!("{label}全局快捷键已禁用。"))
+        } else if chord.is_empty() {
+            (BindingState::Failed, format!("{label} 快捷键无法识别，请重新设置。"))
+        } else if let Some(previous) = seen.get(&chord) {
+            (BindingState::Failed, format!("{label} 快捷键 {display} 与其他命令重复，已分配给「{previous}」。"))
+        } else {
+            // Reserve before registration so a failed shortcut never falls
+            // through and starts a different command that shares the chord.
+            seen.insert(chord.clone(), label);
+            if entry.command == Command::QuickPaste {
+                (BindingState::Registered, format!("便捷粘贴已启用。按住 {display} 预览，松开粘贴。"))
+            } else if listener_ready {
+                (BindingState::Registered, format!("{label} 快捷键已注册为 {display}。"))
+            } else {
+                (BindingState::Failed, format!("{label} 快捷键 {display} 注册失败：监听器未初始化。"))
+            }
+        };
+        BindingStatus {
+            config_key: entry.key.into(),
+            label: label.into(),
+            chord,
+            state,
+            message,
         }
-        plan_register_binding(entry.key, entry.label.0, chord, &mut seen, listener_ready)
     }).collect()
-}
-
-fn plan_register_binding(
-    config_key: &str,
-    label: &str,
-    chord: &str,
-    seen: &mut Vec<String>,
-    listener_ready: bool,
-) -> BindingStatus {
-    let normalized = normalize(chord);
-    if normalized.is_empty() {
-        return BindingStatus {
-            config_key: config_key.into(),
-            label: label.into(),
-            chord: String::new(),
-            state: BindingState::Disabled,
-            message: format!("{label} 全局快捷键已禁用。"),
-        };
-    }
-    let display = format_display(&normalized);
-    if seen
-        .iter()
-        .any(|existing| existing.eq_ignore_ascii_case(&normalized))
-    {
-        return BindingStatus {
-            config_key: config_key.into(),
-            label: label.into(),
-            chord: normalized,
-            state: BindingState::Failed,
-            message: format!("{label} 快捷键 {display} 与其他命令重复，未注册。"),
-        };
-    }
-    seen.push(normalized.clone());
-    if !listener_ready {
-        return BindingStatus {
-            config_key: config_key.into(),
-            label: label.into(),
-            chord: normalized,
-            state: BindingState::Failed,
-            message: format!("{label} 快捷键 {display} 注册失败：监听器未初始化。"),
-        };
-    }
-    BindingStatus {
-        config_key: config_key.into(),
-        label: label.into(),
-        chord: normalized,
-        state: BindingState::Registered,
-        message: format!("{label} 快捷键已注册为 {display}。"),
-    }
-}
-
-fn plan_quick_paste_binding(chord: &str, seen: &mut Vec<String>) -> BindingStatus {
-    let normalized = normalize(chord);
-    if normalized.is_empty() {
-        return BindingStatus {
-            config_key: "HotkeyQuickPaste".into(),
-            label: "便捷粘贴".into(),
-            chord: String::new(),
-            state: BindingState::Disabled,
-            message: "便捷粘贴全局快捷键已禁用。".into(),
-        };
-    }
-    let display = format_display(&normalized);
-    if seen
-        .iter()
-        .any(|existing| existing.eq_ignore_ascii_case(&normalized))
-    {
-        return BindingStatus {
-            config_key: "HotkeyQuickPaste".into(),
-            label: "便捷粘贴".into(),
-            chord: normalized,
-            state: BindingState::Failed,
-            message: format!("便捷粘贴快捷键 {display} 与其他命令重复，未启用。"),
-        };
-    }
-    seen.push(normalized.clone());
-    if try_to_native(&normalized).is_none() {
-        return BindingStatus {
-            config_key: "HotkeyQuickPaste".into(),
-            label: "便捷粘贴".into(),
-            chord: normalized,
-            state: BindingState::Failed,
-            message: format!("便捷粘贴快捷键 {display} 无法识别，未启用。"),
-        };
-    }
-    BindingStatus {
-        config_key: "HotkeyQuickPaste".into(),
-        label: "便捷粘贴".into(),
-        chord: normalized,
-        state: BindingState::Registered,
-        message: "便捷粘贴已启用（按住 Alt，` 下一条，Q 上一条，1/2 选操作，D 删除，E 粘贴并回车，F 连续粘贴，松开 Alt 粘贴）。".into(),
-    }
 }
 
 pub fn apply_win32_results(statuses: &mut [BindingStatus], results: &[(i32, i32)]) {
@@ -616,17 +555,9 @@ pub fn changed_config_keys(
     next_win_v: bool,
     form_id: &str,
 ) -> Vec<String> {
-    let config = |clip: &str, favor: &str, qp: &str, menu: &str| GlobalHotkeys {
-        hotkey_show_clipboard: clip.into(),
-        hotkey_favor_toggle: favor.into(),
-        hotkey_quick_paste: qp.into(),
-        hotkey_super_menu: menu.into(),
-        #[cfg(feature = "fusion")]
-        capture_shortcuts: Default::default(),
-    };
     changes(
-        &config(prev_clip, prev_favor, prev_qp, prev_super_menu),
-        &config(next_clip, next_favor, next_qp, next_super_menu),
+        &legacy_config(prev_clip, prev_favor, prev_qp, prev_super_menu),
+        &legacy_config(next_clip, next_favor, next_qp, next_super_menu),
         previous_win_v, next_win_v, form_id,
     )
 }

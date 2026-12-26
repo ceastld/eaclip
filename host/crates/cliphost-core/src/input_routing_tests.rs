@@ -314,3 +314,21 @@ fn input_busy_registry_release_is_retired_without_replaying_the_key() {
     assert_eq!(calls.load(Ordering::Acquire), 0);
     assert!(host.try_dispatch_input_key_for_foreground(key(0xC0, true, true), 0));
 }
+
+#[test]
+fn shortcut_recording_passes_quick_paste_only_in_the_editor_and_releases_on_drop() {
+    #[cfg(windows)]
+    let _input_globals = crate::hooks::input_globals_test::exclusive();
+    for switch_window in [false, true] {
+        let (_directory, host, calls) = fixture();
+        let mut receipt = Some(host.begin_shortcut_recording(77));
+        for down in [true, false] {
+            assert!(!host.try_dispatch_input_key_for_foreground(key(0xC0, down, true), 77));
+        }
+        assert_eq!(host.inner.lock().qp.machine.phase, QuickPastePhase::Idle);
+        let target = if switch_window { 78 } else { drop(receipt.take()); 77 };
+        assert!(host.try_dispatch_input_key_for_foreground(key(0xC0, true, true), target));
+        assert_ne!(host.inner.lock().qp.machine.phase, QuickPastePhase::Idle);
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+    }
+}

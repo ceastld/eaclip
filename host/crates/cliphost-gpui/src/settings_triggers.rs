@@ -48,7 +48,16 @@ impl TriggerTab {
         Self::ALL.iter().copied().find(|tab| tab.id() == name)
     }
 
-    fn label(self) -> &'static str {
+    fn label(self, narrow: bool) -> &'static str {
+        if narrow {
+            return match self {
+                Self::Keyboard => tr("剪贴板", "Clips"),
+                #[cfg(feature = "fusion")]
+                Self::Capture => tr("截图", "Capture"),
+                Self::Gestures => tr("鼠标与输入", "Input"),
+                Self::Window => tr("窗口内", "Window"),
+            };
+        }
         match self {
             Self::Keyboard => tr("剪贴板与菜单", "Clipboard"),
             #[cfg(feature = "fusion")]
@@ -221,14 +230,17 @@ impl SettingsForm {
             .children(TriggerTab::ALL.iter().copied().map(|tab| {
                 self.chip(
                     format!("trigger-tab-{}", tab.id()).into(),
-                    tab.label().into(),
+                    tab.label(narrow).into(),
                     self.trigger_tab == tab,
                     true,
                     t,
                     cx,
                 )
                 .justify_center()
-                .when(narrow, |chip| chip.flex_none())
+                .when(narrow, |chip| chip.px(px(3.)).flex_basis(px(72.)))
+                .when(tab == self.trigger_tab, |chip| {
+                    chip.bg(palette.selected).border_color(palette.selected_border)
+                })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.trigger_tab_focus.focus(window);
                     this.select_trigger_tab(tab, cx);
@@ -363,8 +375,16 @@ impl SettingsForm {
         };
         window.prevent_default();
         cx.stop_propagation();
-        let name = event.keystroke.key.as_str();
-        let mods = &event.keystroke.modifiers;
+        if event.is_held {
+            return;
+        }
+        // GPUI folds Shift into punctuation on Windows. The layout mapper
+        // recovers the original key and modifier before WPF normalization.
+        let stroke = cx
+            .keyboard_mapper()
+            .map_key_equivalent(event.keystroke.clone(), false);
+        let name = stroke.key();
+        let mods = stroke.modifiers();
         let plain = !(mods.control || mods.alt || mods.shift || mods.platform);
         if plain && name == "escape" {
             self.stop_recording(window, cx);
@@ -404,6 +424,10 @@ impl SettingsForm {
             if other == key {
                 return Some(message.clone());
             }
+        }
+        // Isolated visual previews deliberately have no Windows listener.
+        if cfg!(debug_assertions) && cliphost_core::is_headless() {
+            return None;
         }
         let status = self.host.shortcut_status(key)?;
         let current = if key == "UseWinVShortcut" && field["value"] == true {
@@ -575,7 +599,7 @@ impl SettingsForm {
                     d.track_focus(focus)
                         .focus(move |s| s.border_color(palette.focus_border))
                         .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                            if event.keystroke.modifiers.modified() {
+                            if event.is_held || event.keystroke.modifiers.modified() {
                                 return;
                             }
                             match event.keystroke.key.as_str() {

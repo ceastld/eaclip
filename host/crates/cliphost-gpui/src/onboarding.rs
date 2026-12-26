@@ -326,8 +326,9 @@ impl Setup {
         if event.is_held || self.saving {
             return;
         }
-        let key = event.keystroke.key.as_str();
-        let modifiers = &event.keystroke.modifiers;
+        let stroke = cx.keyboard_mapper().map_key_equivalent(event.keystroke.clone(), false);
+        let key = stroke.key();
+        let modifiers = stroke.modifiers();
         if self.recording {
             cx.stop_propagation();
             if key == "escape" {

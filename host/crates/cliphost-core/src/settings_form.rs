@@ -227,7 +227,7 @@ const SHOW_WINDOW_LOCATION_ITEMS: &[(&str, Text, Text)] = &[
     ("mouserightbottom", Text("鼠标右下", "Below cursor"), Text("", "")),
 ];
 
-const NUMBER_KEY_PASTE_DESCRIPTION: Text = Text("例如，主键盘上的数字，或者小键盘上的数字键都可以\n输入1就粘贴第1项\n输入9就粘贴第9项\n输入0就粘贴第10项", "Use number keys on the keyboard or numpad.\n1 pastes the first item.\n9 pastes the ninth item.\n0 pastes the tenth item.");
+const NUMBER_KEY_PASTE_DESCRIPTION: Text = Text("按 1 至 9 粘贴对应条目，按 0 粘贴第 10 项。支持小键盘。", "Press 1–9 to paste an item or 0 for the tenth. Numpad keys also work.");
 
 pub fn catalog() -> Value {
     json!({
@@ -614,7 +614,7 @@ fn wheel_field(cfg: &QuickPasteConfig, order: i32) -> Value {
     enum_field(
         "MouseWheelTrigger",
         tr("鼠标侧键 + 滚轮", "Side button + wheel"),
-        tr("按住所选侧键并滚动滚轮，打开便捷粘贴并切换条目；松开侧键粘贴选中项，右键取消。未滚动的侧键单击在松开时执行原操作；滚轮手势由 EaClip 接管。", "Hold the selected side button and scroll to open quick paste and select an item. Release to paste; right-click to cancel. A side-button click without scrolling keeps its original action."),
+        tr("按住侧键并滚动以选取条目，松开粘贴，右键取消。单击侧键仍执行原操作。", "Hold and scroll to select. Release to paste or right-click to cancel. A click alone keeps its usual action."),
         tr("快捷键", "Shortcuts"),
         order,
         &cfg.mouse_wheel_trigger,
@@ -650,8 +650,10 @@ fn shortcut_field(entry: &crate::global_hotkey::Shortcut, hotkeys: &GlobalHotkey
 fn quick_paste_fields(cfg: &QuickPasteConfig, hotkeys: &GlobalHotkeys) -> Vec<Value> {
     // Keep the original form keys for bridge clients. Native settings project both
     // triggers into the single shortcut editor.
+    let mut quick = shortcut_field(crate::global_hotkey::shortcut("HotkeyQuickPaste").unwrap(), hotkeys, 1);
+    quick["group"] = json!(tr("快捷键", "Shortcuts"));
     vec![
-        shortcut_field(crate::global_hotkey::shortcut("HotkeyQuickPaste").unwrap(), hotkeys, 1),
+        quick,
         wheel_field(cfg, 2),
         number_field(
             "ListLimit",

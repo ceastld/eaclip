@@ -46,7 +46,7 @@ jobs:
           if (!$fxc) { throw '缺少 Windows SDK 的 FXC。' }
           $env:GPUI_FXC_PATH = $fxc.FullName
           "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
-          cargo test --locked --target $env:RUST_TARGET -p cliphost-core -p cliphost-gpui --features fusion --lib --jobs 3 -- --test-threads=1 shortcut fusion settings:: global_hotkey trigger native_raishot raishot_rows
+          cargo test --locked --target $env:RUST_TARGET -p cliphost-core -p cliphost-gpui --features fusion --lib --bins --jobs 3 -- --test-threads=1 shortcut fusion settings:: global_hotkey trigger native_raishot raishot_rows
       - name: 验证独立版仍可构建
         working-directory: host
         run: cargo check --locked --target $env:RUST_TARGET -p cliphost-gpui --jobs 3

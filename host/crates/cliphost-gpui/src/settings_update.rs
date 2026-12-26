@@ -213,6 +213,7 @@ impl UpdateRuntime {
         service.map(|service| service.snapshot())
     }
 
+    #[cfg(not(feature = "fusion"))]
     fn start(self: &Arc<Self>, action: UpdateAction, host: Arc<HostState>) {
         self.start_action(action, host, false, None);
     }

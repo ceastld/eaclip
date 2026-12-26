@@ -2,6 +2,8 @@
 
 EaClip 是 Windows 剪贴板管理器。这是 Rust / GPUI 版的主开发仓库，也是安装包、便携包和更新说明的发布仓库。
 
+[EaClip 融合版](docs/fusion.md) 将剪贴板与 RaiShot 的截图、录屏、贴图和文字识别放在同一个工作台中，提供[单独的 Windows x64 安装包和便携版](https://github.com/ceastld/eaclip/releases/tag/fusion-v0.33.0)。
+
 ## 下载与版本记录
 
 | 入口 | 可以查看或下载的内容 |
