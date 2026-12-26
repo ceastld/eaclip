@@ -1,0 +1,728 @@
+//! Group global bindings separately from gestures and in-window keys.
+//! All edits use SettingsForm's existing per-field queue and undo lifecycle.
+use super::*;
+use cliphost_core::global_hotkey::{self, BindingState, Recording, WIN_V_CHORD};
+
+pub(super) fn moved_to_trigger(page: &str, key: &str) -> bool {
+    page == "quickPaste" && matches!(key, "HotkeyQuickPaste" | "MouseWheelTrigger")
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) enum TriggerTab {
+    #[default]
+    Keyboard,
+    #[cfg(feature = "fusion")]
+    Capture,
+    Gestures,
+    Window,
+}
+
+impl TriggerTab {
+    const ALL: &'static [Self] = &[
+        Self::Keyboard,
+        #[cfg(feature = "fusion")]
+        Self::Capture,
+        Self::Gestures,
+        Self::Window,
+    ];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Keyboard => "keyboard",
+            #[cfg(feature = "fusion")]
+            Self::Capture => "capture",
+            Self::Gestures => "gestures",
+            Self::Window => "window",
+        }
+    }
+
+    pub(super) fn matches(self, anchor: Option<&str>) -> bool {
+        self.id() == anchor.unwrap_or("keyboard")
+    }
+
+    pub(super) fn for_route(page: &str) -> Option<Self> {
+        if page == "trigger" {
+            return Some(Self::Keyboard);
+        }
+        let name = page.strip_prefix("trigger/")?;
+        Self::ALL.iter().copied().find(|tab| tab.id() == name)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Keyboard => tr("剪贴板与菜单", "Clipboard"),
+            #[cfg(feature = "fusion")]
+            Self::Capture => tr("截图与录屏", "Capture"),
+            Self::Gestures => tr("鼠标与输入", "Gestures"),
+            Self::Window => tr("窗口内", "In window"),
+        }
+    }
+}
+
+pub(super) struct Capture {
+    key: String,
+    receipt: Arc<Recording>,
+}
+
+impl std::ops::Deref for Capture {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.key
+    }
+}
+
+pub(super) fn hotkey_chord(key: &str, modifiers: &gpui::Modifiers) -> Option<String> {
+    let mut parts = Vec::new();
+    for (on, name) in [
+        (modifiers.control, "Ctrl"),
+        (modifiers.alt, "Alt"),
+        (modifiers.shift, "Shift"),
+        (modifiers.platform, "Win"),
+    ] {
+        if on {
+            parts.push(name);
+        }
+    }
+    parts.push(key);
+    let chord = global_hotkey::normalize(&parts.join("+"));
+    (!chord.is_empty()).then_some(chord)
+}
+
+pub(super) fn hotkey_display(chord: &str) -> String {
+    let display = global_hotkey::format_display(chord);
+    if display.is_empty() {
+        chord.to_string()
+    } else {
+        display.replace('+', " + ")
+    }
+}
+
+fn conflict(chord: &str, label: &str) -> String {
+    cliphost_core::trf!(
+        "{} 已分配给「{}」，请换一个组合键。",
+        "{} is assigned to {}. Try another combination.",
+        hotkey_display(chord),
+        label
+    )
+}
+
+fn check_edit(fields: &[Value], key: &str, value: &Value) -> Result<(), String> {
+    let chord = if key == "UseWinVShortcut" {
+        if value != true {
+            return Ok(());
+        }
+        WIN_V_CHORD.to_string()
+    } else {
+        let raw = value.as_str().unwrap_or_default();
+        if raw.is_empty() {
+            return Ok(());
+        }
+        let chord = global_hotkey::normalize(raw);
+        let Some((mods, vk)) = global_hotkey::try_to_native(&chord) else {
+            return Err(tr("无法识别这个按键。", "This key is unsupported.").into());
+        };
+        if chord == WIN_V_CHORD {
+            return Err(tr(
+                "请在「系统快捷键」中单独启用 Win + V。",
+                "Enable Win + V under Windows shortcut.",
+            )
+            .into());
+        }
+        // A bare letter would make ordinary typing impossible across all applications.
+        if mods.native_flags() == 0 && !matches!(vk, 0x70..=0x87 | 0x2C) {
+            return Err(tr(
+                "请搭配修饰键，或单独使用功能键。",
+                "Include a modifier or use a function key.",
+            )
+            .into());
+        }
+        chord
+    };
+    for field in fields {
+        let other = field["key"].as_str().unwrap_or_default();
+        if other != key
+            && kind(field) == Kind::Hotkey
+            && global_hotkey::normalize(&text_value(field)) == chord
+        {
+            return Err(conflict(&chord, field["label"].as_str().unwrap_or(other)));
+        }
+    }
+    Ok(())
+}
+
+fn icon_for(key: &str) -> &'static str {
+    match key {
+        "HotkeyClipToggle" => "clipboard",
+        "HotkeyFavorToggle" => "star",
+        "HotkeyQuickPaste" => "paste",
+        "HotkeySuperMenu" => "list",
+        "HotkeyCapture" => "capture",
+        "HotkeyCaptureFullscreen" => "desktop",
+        "HotkeyCaptureAllScreens" => "multi-screen",
+        "HotkeyCaptureRecord" => "record",
+        "HotkeyCaptureOcr" => "ocr",
+        "HotkeyCapturePin" => "pin",
+        "HotkeyCapturePins" => "pins",
+        "HotkeyCaptureHistory" => "history",
+        _ => "keyboard",
+    }
+}
+
+impl SettingsForm {
+    pub(super) fn show_trigger_tabs(&self) -> bool {
+        self.config_id == "trigger"
+            && self.standalone_window
+            && !self.compact
+            && self.search_keys.is_none()
+    }
+
+    pub(super) fn select_trigger_tab(&mut self, tab: TriggerTab, cx: &mut Context<Self>) {
+        if self.leave_locked {
+            return;
+        }
+        self.capture = None;
+        self.trigger_issue = None;
+        self.choice_popup = None;
+        self.trigger_tab = tab;
+        self.sync_slider_visibility(cx);
+        cx.notify();
+    }
+
+    pub(super) fn trigger_tabs(
+        &self,
+        t: &ThemeTokens,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let palette = self.palette(t);
+        let narrow = widgets::row_width(
+            f32::from(window.viewport_size().width),
+            &self.tokens.settings,
+        ) < 440.;
+        let tabs = widgets::segmented(palette)
+            .id("trigger-tabs")
+            .track_focus(&self.trigger_tab_focus)
+            .focus(move |s| s.border_color(palette.focus_border))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let all = TriggerTab::ALL;
+                let index = all
+                    .iter()
+                    .position(|&tab| tab == this.trigger_tab)
+                    .unwrap_or(0);
+                let next = match event.keystroke.key.as_str() {
+                    "left" => (index + all.len() - 1) % all.len(),
+                    "right" => (index + 1) % all.len(),
+                    _ => return,
+                };
+                window.prevent_default();
+                cx.stop_propagation();
+                this.select_trigger_tab(all[next], cx);
+            }))
+            .children(TriggerTab::ALL.iter().copied().map(|tab| {
+                self.chip(
+                    format!("trigger-tab-{}", tab.id()).into(),
+                    tab.label().into(),
+                    self.trigger_tab == tab,
+                    true,
+                    t,
+                    cx,
+                )
+                .justify_center()
+                .when(narrow, |chip| chip.flex_none())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.trigger_tab_focus.focus(window);
+                    this.select_trigger_tab(tab, cx);
+                }))
+            }));
+        let help = match self.trigger_tab {
+            TriggerTab::Keyboard => tr("点按组合键即可修改。Esc 取消，Backspace 清除。", "Select a shortcut to change it. Esc cancels, Backspace clears."),
+            #[cfg(feature = "fusion")]
+            TriggerTab::Capture => tr("截图快捷键默认留空。点按录入，Esc 取消，Backspace 清除。", "Capture shortcuts start unassigned. Select to record. Esc cancels, Backspace clears."),
+            TriggerTab::Gestures => tr("选择如何用鼠标或输入文字唤起工具。", "Choose how mouse gestures and typed text open tools."),
+            TriggerTab::Window => tr("这些设置只影响剪贴板窗口。", "These options apply to the clipboard window."),
+        };
+        div()
+            .w_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(tabs)
+            .child(widgets::description(palette).child(help))
+    }
+
+    pub(super) fn local_shortcuts(&self, t: &ThemeTokens) -> gpui::Div {
+        let s = &self.tokens.settings;
+        let palette = self.palette(t);
+        let rows = [
+            ("Ctrl + F", tr("搜索", "Search")),
+            (
+                "↑ / ↓",
+                tr("选择上一条或下一条", "Select previous or next item"),
+            ),
+            ("← / →", tr("切换分类", "Switch category")),
+            (
+                "Tab",
+                tr("切换剪贴板与收藏", "Switch between Clipboard and Favorites"),
+            ),
+            ("Enter", tr("粘贴选中项", "Paste selection")),
+            ("Ctrl + C", tr("复制选中项", "Copy selection")),
+            ("Ctrl + P", tr("置顶或取消置顶", "Toggle pin")),
+            ("Esc", tr("关闭窗口", "Close window")),
+        ]
+        .into_iter()
+        .map(|(key, action)| {
+            div()
+                .w_full()
+                .px(px(12.))
+                .py(px(8.))
+                .flex()
+                .gap(px(12.))
+                .items_center()
+                .text_size(px(13.))
+                .text_color(color(&t.text))
+                .child(div().flex_1().min_w_0().child(action))
+                .child(div().text_color(palette.description).child(key))
+                .into_any_element()
+        });
+        widgets::section(tr("列表快捷键 · 固定", "List shortcuts · fixed"), s, t)
+            .child(widgets::card(rows, s, palette))
+    }
+
+    fn start_recording(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.leave_locked || !self.field_visible(key) {
+            return;
+        }
+        #[cfg(windows)]
+        let hwnd = crate::platform::hwnd(window)
+            .map(|hwnd| hwnd.0 as isize)
+            .unwrap_or_default();
+        #[cfg(not(windows))]
+        let hwnd = 0;
+        self.trigger_issue = None;
+        self.capture = Some(Capture {
+            key: key.to_owned(),
+            receipt: self.host.begin_shortcut_recording(hwnd),
+        });
+        window.focus(&self.capture_focus);
+        cx.notify();
+    }
+
+    fn stop_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(capture) = self.capture.take() {
+            if let Some(focus) = self.choice_focus.get(&capture.key) {
+                focus.focus(window);
+            }
+            self.trigger_issue = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn poll_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(capture) = self.capture.as_ref() else {
+            return;
+        };
+        let Some(command) = capture.receipt.take_pressed() else {
+            return;
+        };
+        if command.key == capture.key {
+            self.stop_recording(window, cx);
+        } else if let Some(status) = self.host.shortcut_status(command.key) {
+            self.trigger_issue = Some((
+                capture.key.clone(),
+                conflict(&status.chord, command.label.get()),
+            ));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn validate_shortcut_edit(
+        &mut self,
+        key: &str,
+        value: &Value,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if global_hotkey::shortcut(key).is_none() {
+            return true;
+        }
+        if let Err(error) = check_edit(&self.fields, key, value) {
+            self.trigger_issue = Some((key.to_owned(), error));
+            cx.notify();
+            return false;
+        }
+        self.trigger_issue = None;
+        true
+    }
+
+    fn capture_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.leave_locked {
+            return;
+        }
+        let Some(key) = self.capture.as_ref().map(|c| c.key.clone()) else {
+            return;
+        };
+        window.prevent_default();
+        cx.stop_propagation();
+        let name = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+        let plain = !(mods.control || mods.alt || mods.shift || mods.platform);
+        if plain && name == "escape" {
+            self.stop_recording(window, cx);
+            return;
+        }
+        let chord = if plain && matches!(name, "backspace" | "delete") {
+            String::new()
+        } else if let Some(chord) = hotkey_chord(name, mods) {
+            chord
+        } else {
+            if !matches!(
+                name,
+                "shift" | "control" | "alt" | "platform" | "function" | "capslock"
+            ) {
+                self.trigger_issue = Some((
+                    key,
+                    tr(
+                        "无法识别这个按键，请换一个。",
+                        "Unsupported key. Try another.",
+                    )
+                    .into(),
+                ));
+                cx.notify();
+            }
+            return;
+        };
+        let value = json!(chord);
+        if self.validate_shortcut_edit(&key, &value, cx) {
+            self.stop_recording(window, cx);
+            self.enqueue_save(&key, value, window, cx);
+        }
+    }
+
+    pub(super) fn shortcut_issue(&self, field: &Value) -> Option<String> {
+        let key = field["key"].as_str()?;
+        if let Some((other, message)) = &self.trigger_issue {
+            if other == key {
+                return Some(message.clone());
+            }
+        }
+        let status = self.host.shortcut_status(key)?;
+        let current = if key == "UseWinVShortcut" && field["value"] == true {
+            WIN_V_CHORD.to_string()
+        } else {
+            global_hotkey::normalize(&text_value(field))
+        };
+        if status.state == BindingState::Failed && status.chord == current {
+            return Some(
+                tr(
+                    &status.message,
+                    "Unavailable. Try a different shortcut or close the app using it.",
+                )
+                .into(),
+            );
+        }
+        None
+    }
+
+    pub(super) fn shortcut_row(
+        &self,
+        field: &Value,
+        t: &ThemeTokens,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let key = field["key"].as_str().unwrap_or_default();
+        let palette = self.palette(t);
+        let narrow = widgets::row_width(
+            f32::from(window.viewport_size().width),
+            &self.tokens.settings,
+        ) < 420.;
+        let capturing = self.capture.as_deref() == Some(key);
+        let label = field["label"].as_str().unwrap_or_default().to_string();
+        let hint = field["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let error = self.shortcut_issue(field);
+        let id = SharedString::from(format!("trigger-row-{key}"));
+        let hover = self.hover_progress(&id, motion::HOVER);
+        let title = div()
+            .id(SharedString::from(format!("trigger-label-{key}")))
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .when(!narrow, |d| d.flex_1())
+            .child(
+                svg()
+                    .path(
+                        self.tokens
+                            .icons
+                            .get(icon_for(key))
+                            .cloned()
+                            .unwrap_or_default(),
+                    )
+                    .size(px(16.))
+                    .flex_none()
+                    .text_color(if capturing {
+                        color(&t.accent)
+                    } else {
+                        color(&t.text_secondary)
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .text_color(color(&t.text))
+                    .child(label),
+            )
+            .tooltip(settings_help(hint, t.clone()));
+        let line = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_none()
+            .gap(px(8.))
+            .when(narrow, |d| d.flex_col())
+            .when(!narrow, |d| d.items_center())
+            .child(title)
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_none()
+                    .when(narrow, |d| d.w_full())
+                    .when(!narrow, |d| d.w(px(238.)))
+                    .child(self.shortcut_control(field, t, cx)),
+            );
+        div()
+            .id(id.clone())
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .rounded(px(6.))
+            .px(px(12.))
+            .py(px(6.))
+            .bg(if capturing {
+                palette.selected
+            } else {
+                mix_hsla(gpui::transparent_black(), palette.row_hover, hover)
+            })
+            .on_hover(Self::hover_listener(id, cx))
+            .child(line)
+            .when_some(error, |d, error| {
+                d.child(
+                    widgets::description(palette)
+                        .text_color(color(&t.error))
+                        .child(error),
+                )
+            })
+    }
+
+    pub(super) fn shortcut_control(
+        &self,
+        field: &Value,
+        t: &ThemeTokens,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let key = field["key"].as_str().unwrap_or_default().to_string();
+        let capturing = self.capture.as_deref() == Some(&key);
+        let value = text_value(field);
+        let default = global_hotkey::shortcut(&key)
+            .map(|s| s.default_chord())
+            .unwrap_or_default();
+        let palette = self.palette(t);
+        let id = SharedString::from(format!("hotkey-{key}"));
+        let hover = self.hover_progress(&id, motion::HOVER);
+        let click = key.clone();
+        let keyboard = key.clone();
+        let recorder = div()
+            .id(id.clone())
+            .min_w_0()
+            .flex_1()
+            .min_h(px(32.))
+            .flex()
+            .flex_wrap()
+            .justify_center()
+            .items_center()
+            .gap(px(4.))
+            .px(px(6.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(if capturing {
+                palette.focus_border
+            } else {
+                mix_hsla(palette.control_border, palette.control_hover_border, hover)
+            })
+            .bg(mix_hsla(palette.control, palette.control_hover, hover))
+            .text_size(px(12.))
+            .line_height(px(18.))
+            .cursor_pointer()
+            .on_hover(Self::hover_listener(id, cx))
+            .when(capturing, |d| {
+                d.track_focus(&self.capture_focus)
+                    .on_key_down(cx.listener(Self::capture_key))
+                    .text_color(color(&t.accent))
+                    .child(tr("请按下组合键…", "Press shortcut…"))
+            })
+            .when(!capturing, |d| {
+                d.when_some(self.choice_focus.get(&key), |d, focus| {
+                    d.track_focus(focus)
+                        .focus(move |s| s.border_color(palette.focus_border))
+                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.modifiers.modified() {
+                                return;
+                            }
+                            match event.keystroke.key.as_str() {
+                                "enter" | "space" => this.start_recording(&keyboard, window, cx),
+                                "backspace" | "delete" => {
+                                    this.save(&keyboard, json!(""), window, cx)
+                                }
+                                _ => return,
+                            }
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        }))
+                })
+                .when(value.is_empty(), |d| {
+                    d.text_color(palette.description)
+                        .child(tr("点击设置", "Set shortcut"))
+                })
+                .when(!value.is_empty(), |d| {
+                    d.text_color(color(&t.text))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(hotkey_display(&value))
+                })
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this.capture.as_deref() == Some(&click) {
+                    this.stop_recording(window, cx);
+                } else {
+                    this.start_recording(&click, window, cx);
+                }
+            }));
+        let mut row = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(recorder);
+        let clear = !value.is_empty();
+        let reset = !default.is_empty() && default != value;
+        for (enabled, icon, label, chord) in [
+            (reset, "refresh", tr("恢复默认", "Restore default"), default),
+            (clear, "close", tr("清除快捷键", "Clear shortcut"), ""),
+        ] {
+            let mut slot = div().size(px(28.)).flex_none();
+            if enabled {
+                let key = key.clone();
+                let id = SharedString::from(format!("shortcut-{icon}-{key}"));
+                let hover = self.hover_progress(&id, motion::HOVER);
+                slot = slot.child(
+                    div()
+                        .id(id.clone())
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .bg(mix_hsla(
+                            gpui::transparent_black(),
+                            palette.control_hover,
+                            hover,
+                        ))
+                        .on_hover(Self::hover_listener(id, cx))
+                        .child(
+                            svg()
+                                .path(self.tokens.icons.get(icon).cloned().unwrap_or_default())
+                                .size(px(14.))
+                                .text_color(color(&t.text_secondary)),
+                        )
+                        .tooltip(settings_help(label.into(), t.clone()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.stop_recording(window, cx);
+                            this.save(&key, json!(chord), window, cx);
+                        })),
+                );
+            }
+            row = row.child(slot);
+        }
+        row.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn schema(page: &str) -> Value {
+        cliphost_core::settings_form::build_form(
+            page,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            "",
+            &Default::default(),
+            &[],
+        )
+    }
+
+    #[test]
+    fn shortcut_editor_rejects_conflicts_and_protects_normal_typing() {
+        let form = schema("trigger");
+        let fields = form["fields"].as_array().unwrap();
+        for duplicate in ["Alt+Oem3", "Win+Oem3", "Ctrl+Shift+Oem3", "Win+V"] {
+            assert!(check_edit(fields, "HotkeyClipToggle", &json!(duplicate)).is_err());
+        }
+        for invalid in ["Q", "2", "Tab", "Unknown", "Ctrl+Invalid"] {
+            assert!(check_edit(fields, "HotkeyClipToggle", &json!(invalid)).is_err());
+        }
+        for valid in ["", "Ctrl+Oem3", "Ctrl+Shift+X", "F12", "PrintScreen"] {
+            assert!(check_edit(fields, "HotkeyClipToggle", &json!(valid)).is_ok());
+        }
+        assert!(check_edit(fields, "UseWinVShortcut", &json!(true)).is_ok());
+        assert_eq!(
+            hotkey_chord("left", &Default::default()).as_deref(),
+            Some("Left")
+        );
+        assert_eq!(hotkey_display("Ctrl+OemMinus"), "Ctrl + -");
+    }
+
+    #[test]
+    fn shortcut_tabs_cover_all_global_bindings_and_leave_search_results_accessible() {
+        let form = schema("trigger");
+        for field in form["fields"].as_array().unwrap() {
+            let key = field["key"].as_str().unwrap();
+            let section = settings_layout::section("trigger", key).unwrap();
+            let count = TriggerTab::ALL
+                .iter()
+                .filter(|tab| tab.matches(section.anchor.as_deref()))
+                .count();
+            assert_eq!(count, 1, "{key}");
+            assert_eq!(
+                TriggerTab::for_route(&format!("trigger/{}", section.anchor.as_deref().unwrap()))
+                    .unwrap()
+                    .id(),
+                section.anchor.as_deref().unwrap()
+            );
+        }
+        let mut index = SettingsSearchIndex::default();
+        index.upsert("trigger", "", &form);
+        index.upsert("quickPaste", "", &schema("quickPaste"));
+        let ids = ["trigger".to_string(), "quickPaste".to_string()];
+        let matches = index.matches("MouseWheelTrigger", &ids);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].config_id, "trigger");
+        assert_eq!(
+            !index.matches("HotkeyCaptureOcr", &ids).is_empty(),
+            cfg!(feature = "fusion")
+        );
+    }
+}

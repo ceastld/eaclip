@@ -62,6 +62,9 @@ pub struct GlobalHotkeys {
     pub hotkey_quick_paste: String,
     #[serde(default = "default_super_menu_hotkey")]
     pub hotkey_super_menu: String,
+    #[cfg(feature = "fusion")]
+    #[serde(default)]
+    pub capture_shortcuts: std::collections::BTreeMap<String, String>,
 }
 
 fn default_favor_hotkey() -> String {
@@ -87,6 +90,8 @@ impl Default for GlobalHotkeys {
             hotkey_favor_toggle: default_favor_hotkey(),
             hotkey_quick_paste: default_quick_paste_hotkey(),
             hotkey_super_menu: default_super_menu_hotkey(),
+            #[cfg(feature = "fusion")]
+            capture_shortcuts: Default::default(),
         }
     }
 }
@@ -292,7 +297,7 @@ pub fn build_form(
     let (label, fields) = match config_id {
         "clip" => (tr("剪贴板", "Clipboard"), clip_fields(clip, filters)),
         "quickPaste" => (tr("便捷粘贴", "Quick paste"), quick_paste_fields(quick_paste, hotkeys)),
-        "trigger" | "hotkeys" => (tr("触发", "Triggers"), trigger_fields(hotkeys, clip)),
+        "trigger" | "hotkeys" => (tr("触发", "Triggers"), trigger_fields(hotkeys, clip, quick_paste, &extras.menu_global)),
         "global" => (tr("全局", "Global"), crate::extra_settings::global_appearance_fields(&extras.global)),
         "homeGlobal" => (tr("系统", "System"), crate::extra_settings::home_global_fields(&extras.global)),
         "dataLocation" => (tr("数据管理", "Data"), data_location_fields(data_root)),
@@ -506,15 +511,7 @@ fn clip_fields(cfg: &ClipConfigDto, filters: &[crate::dto::ClipFilterItemDto]) -
             18,
             json!(cfg.standard_paste),
         ),
-        field(
-            "UsingNumberKeyToPaste",
-            tr("使用数字键进行粘贴", "Number-key paste"),
-            NUMBER_KEY_PASTE_DESCRIPTION.get(),
-            tr("粘贴", "Paste"),
-            "checkbox",
-            19,
-            json!(cfg.using_number_key_to_paste),
-        ),
+        number_paste_field(cfg, 19),
         enum_field(
             "ClipListExecuteMode",
             tr("粘贴方式", "Paste on"),
@@ -613,36 +610,49 @@ fn clip_fields(cfg: &ClipConfigDto, filters: &[crate::dto::ClipFilterItemDto]) -
     fields
 }
 
+fn wheel_field(cfg: &QuickPasteConfig, order: i32) -> Value {
+    enum_field(
+        "MouseWheelTrigger",
+        tr("鼠标侧键 + 滚轮", "Side button + wheel"),
+        tr("按住所选侧键并滚动滚轮，打开便捷粘贴并切换条目；松开侧键粘贴选中项，右键取消。未滚动的侧键单击在松开时执行原操作；滚轮手势由 EaClip 接管。", "Hold the selected side button and scroll to open quick paste and select an item. Release to paste; right-click to cancel. A side-button click without scrolling keeps its original action."),
+        tr("快捷键", "Shortcuts"),
+        order,
+        &cfg.mouse_wheel_trigger,
+        &[
+            ("none", Text("关闭", "Off"), Text("保留鼠标侧键原有行为。", "Keep the mouse side button's original behavior.")),
+            ("x1", Text("鼠标侧键 X1", "X1"), Text("按住 X1 滚动滚轮打开或切换，松开 X1 粘贴，右键取消。", "Hold X1 and scroll to open or select; release X1 to paste; right-click to cancel.")),
+            ("x2", Text("鼠标侧键 X2", "X2"), Text("按住 X2 滚动滚轮打开或切换，松开 X2 粘贴，右键取消。", "Hold X2 and scroll to open or select; release X2 to paste; right-click to cancel.")),
+        ],
+    )
+}
+
+fn number_paste_field(cfg: &ClipConfigDto, order: i32) -> Value {
+    field(
+        "UsingNumberKeyToPaste",
+        tr("使用数字键进行粘贴", "Number-key paste"),
+        NUMBER_KEY_PASTE_DESCRIPTION.get(),
+        tr("粘贴", "Paste"),
+        "checkbox",
+        order,
+        json!(cfg.using_number_key_to_paste),
+    )
+}
+
+fn shortcut_field(entry: &crate::global_hotkey::Shortcut, hotkeys: &GlobalHotkeys, order: i32) -> Value {
+    let mut hotkey = field(
+        entry.key, entry.label.get(), entry.hint.get(), tr("全局快捷键", "Global shortcuts"),
+        "text", order, json!(entry.chord(hotkeys, false)),
+    );
+    hotkey["formEditor"] = json!("hotkey");
+    hotkey
+}
+
 fn quick_paste_fields(cfg: &QuickPasteConfig, hotkeys: &GlobalHotkeys) -> Vec<Value> {
-    // C# `BuildQuickPasteForm`: global HotkeyQuickPaste (formEditor hotkey) then
-    // `BuildFields(QuickPasteConfig)` excluding Browsable(false) Shortcut1/2 / D / E / Q.
+    // Keep the original form keys for bridge clients. Native settings project both
+    // triggers into the single shortcut editor.
     vec![
-        {
-            let mut hotkey = field(
-                "HotkeyQuickPaste",
-                tr("便捷粘贴", "Quick paste"),
-                tr("按住快捷键弹出最近剪贴板预览，松开即粘贴选中项；滚轮或方向键切换条目。留空表示禁用。", "Hold the shortcut to preview recent clipboard items; release to paste. Use the wheel or arrow keys to select. Leave blank to disable."),
-                tr("快捷键", "Shortcuts"),
-                "text",
-                1,
-                json!(hotkeys.hotkey_quick_paste),
-            );
-            hotkey["formEditor"] = json!("hotkey");
-            hotkey
-        },
-        enum_field(
-            "MouseWheelTrigger",
-            tr("鼠标侧键 + 滚轮", "Side button + wheel"),
-            tr("按住所选侧键并滚动滚轮，打开便捷粘贴并切换条目；松开侧键粘贴选中项，右键取消。未滚动的侧键单击在松开时执行原操作；滚轮手势由 EaClip 接管。", "Hold the selected side button and scroll to open quick paste and select an item. Release to paste; right-click to cancel. A side-button click without scrolling keeps its original action."),
-            tr("快捷键", "Shortcuts"),
-            2,
-            &cfg.mouse_wheel_trigger,
-            &[
-                ("none", Text("关闭", "Off"), Text("保留鼠标侧键原有行为。", "Keep the mouse side button's original behavior.")),
-                ("x1", Text("鼠标侧键 X1", "X1"), Text("按住 X1 滚动滚轮打开或切换，松开 X1 粘贴，右键取消。", "Hold X1 and scroll to open or select; release X1 to paste; right-click to cancel.")),
-                ("x2", Text("鼠标侧键 X2", "X2"), Text("按住 X2 滚动滚轮打开或切换，松开 X2 粘贴，右键取消。", "Hold X2 and scroll to open or select; release X2 to paste; right-click to cancel.")),
-            ],
-        ),
+        shortcut_field(crate::global_hotkey::shortcut("HotkeyQuickPaste").unwrap(), hotkeys, 1),
+        wheel_field(cfg, 2),
         number_field(
             "ListLimit",
             tr("非置顶条数", "Unpinned items"),
@@ -710,47 +720,19 @@ fn quick_paste_fields(cfg: &QuickPasteConfig, hotkeys: &GlobalHotkeys) -> Vec<Va
     ]
 }
 
-fn trigger_fields(hotkeys: &GlobalHotkeys, clip: &ClipConfigDto) -> Vec<Value> {
-    vec![
-        {
-            let mut hotkey = field(
-                "HotkeyClipToggle",
-                tr("显示/隐藏剪贴板窗口", "Toggle clipboard"),
-                tr("全局快捷键，执行 clip toggle。留空表示禁用。", "Global shortcut for clip toggle. Leave blank to disable."),
-                tr("快捷键", "Shortcuts"),
-                "text",
-                1,
-                json!(hotkeys.hotkey_show_clipboard),
-            );
-            hotkey["formEditor"] = json!("hotkey");
-            hotkey
-        },
-        {
-            let mut hotkey = field(
-                "HotkeyFavorToggle",
-                tr("收藏面板", "Favorites panel"),
-                tr("全局快捷键，显示或隐藏收藏面板。留空表示禁用。", "Global shortcut to show or hide favorites. Leave blank to disable."),
-                tr("快捷键", "Shortcuts"),
-                "text",
-                2,
-                json!(hotkeys.hotkey_favor_toggle),
-            );
-            hotkey["formEditor"] = json!("hotkey");
-            hotkey
-        },
-        {
-            let mut hotkey = field(
-                "HotkeySuperMenu",
-                tr("打开超级菜单", "Open Super menu"),
-                tr("在任意应用中直接打开超级菜单，可切换窗口、文件、收藏、书签、文本和剪贴板。无需先打开剪贴板窗口，也不依赖 Quicker。留空表示禁用。", "Open Super menu from any app, with Windows, Files, Favorites, Bookmarks, Text and Clipboard categories. EaClip must be running; Quicker is optional. Leave blank to disable."),
-                tr("快捷键", "Shortcuts"),
-                "text",
-                3,
-                json!(hotkeys.hotkey_super_menu),
-            );
-            hotkey["formEditor"] = json!("hotkey");
-            hotkey
-        },
+fn trigger_fields(
+    hotkeys: &GlobalHotkeys,
+    clip: &ClipConfigDto,
+    quick_paste: &QuickPasteConfig,
+    menu: &crate::extra_settings::MenuGlobalSettings,
+) -> Vec<Value> {
+    use crate::global_hotkey::{shortcut, Command, SHORTCUTS};
+    // Preserve the first seven fields and their order for existing clients.
+    let win_v = shortcut("UseWinVShortcut").unwrap();
+    let mut fields = vec![
+        shortcut_field(shortcut("HotkeyClipToggle").unwrap(), hotkeys, 1),
+        shortcut_field(shortcut("HotkeyFavorToggle").unwrap(), hotkeys, 2),
+        shortcut_field(shortcut("HotkeySuperMenu").unwrap(), hotkeys, 3),
         enum_field(
             "ShowWindowLocation",
             tr("打开剪贴板窗口时的位置", "Window position"),
@@ -770,9 +752,9 @@ fn trigger_fields(hotkeys: &GlobalHotkeys, clip: &ClipConfigDto) -> Vec<Value> {
             json!(clip.remember_clipboard_tab),
         ),
         field(
-            "UseWinVShortcut",
-            tr("使用 Win+V 打开剪贴板", "Use Win+V"),
-            tr("通过注册表禁用系统 Win+V 剪贴板历史并接管该快捷键。修改后需重启 Windows 资源管理器后生效。", "Disable Windows clipboard history through the registry and use Win+V for EaClip. Requires restarting Windows Explorer to take effect."),
+            win_v.key,
+            win_v.label.get(),
+            win_v.hint.get(),
             tr("触发", "Triggers"),
             "boolean",
             6,
@@ -787,7 +769,22 @@ fn trigger_fields(hotkeys: &GlobalHotkeys, clip: &ClipConfigDto) -> Vec<Value> {
             7,
             json!(clip.enable_vv_tab_text_instruction),
         ),
-    ]
+    ];
+    for entry in SHORTCUTS {
+        if matches!(entry.command, Command::Clipboard | Command::Favorites | Command::WinV | Command::SuperMenu) {
+            continue;
+        }
+        fields.push(shortcut_field(entry, hotkeys, fields.len() as i32 + 1));
+    }
+    fields.push(wheel_field(quick_paste, fields.len() as i32 + 1));
+    fields.push(number_paste_field(clip, fields.len() as i32 + 1));
+    for mut field in crate::extra_settings::menu_global_fields(menu) {
+        if matches!(field["key"].as_str(), Some("TopEdgeDock" | "TopEdgeDockDelay")) {
+            field["order"] = json!(fields.len() + 1);
+            fields.push(field);
+        }
+    }
+    fields
 }
 
 fn data_location_fields(data_root: &str) -> Vec<Value> {
@@ -836,21 +833,8 @@ pub fn apply_quick_paste(cfg: &mut QuickPasteConfig, values: &Value) {
 }
 
 pub fn apply_hotkeys(hotkeys: &mut GlobalHotkeys, values: &Value) {
-    if let Some(v) = values.get("HotkeyQuickPaste").and_then(|v| v.as_str()) {
-        hotkeys.hotkey_quick_paste = crate::global_hotkey::normalize(v);
-    }
-    if let Some(v) = values
-        .get("HotkeyClipToggle")
-        .or_else(|| values.get("HotkeyShowClipboard"))
-        .and_then(|v| v.as_str())
-    {
-        hotkeys.hotkey_show_clipboard = crate::global_hotkey::normalize(v);
-    }
-    if let Some(v) = values.get("HotkeyFavorToggle").and_then(|v| v.as_str()) {
-        hotkeys.hotkey_favor_toggle = crate::global_hotkey::normalize(v);
-    }
-    if let Some(v) = values.get("HotkeySuperMenu").and_then(|v| v.as_str()) {
-        hotkeys.hotkey_super_menu = crate::global_hotkey::normalize(v);
+    for entry in crate::global_hotkey::SHORTCUTS {
+        entry.apply(hotkeys, values);
     }
 }
 
@@ -1057,7 +1041,7 @@ mod tests {
             .map(|f| f["key"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(
-            keys,
+            &keys[..7],
             vec![
                 "HotkeyClipToggle",
                 "HotkeyFavorToggle",

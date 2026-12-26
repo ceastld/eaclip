@@ -49,7 +49,9 @@ impl SettingsSearchIndex {
             .flatten()
             .filter_map(|field| {
                 let key = field["key"].as_str()?.to_string();
-                if key.is_empty() || (config_id == "menu_global" && key == "ShowSettingItem") {
+                if key.is_empty() || (config_id == "menu_global" && key == "ShowSettingItem")
+                    || super::settings_triggers::moved_to_trigger(config_id, &key)
+                {
                     return None;
                 }
                 let mut haystacks = vec![label.to_lowercase()];

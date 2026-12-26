@@ -3,7 +3,26 @@
 
 use std::path::Path;
 
-pub type ActivationReceiver = tokio::sync::mpsc::UnboundedReceiver<()>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activation {
+    Clipboard,
+    Workspace,
+}
+
+pub type ActivationReceiver = tokio::sync::mpsc::UnboundedReceiver<Activation>;
+
+// Only the explicit start-menu command selects the workspace. Never execute arbitrary forwarded verbs.
+#[cfg(any(windows, test))]
+fn activation_target(payload: &[u8]) -> Activation {
+    if cfg!(feature = "fusion")
+        && payload.strip_suffix(&[0]).and_then(|data| std::str::from_utf8(data).ok())
+            .and_then(|args| args.split('|').nth(2)) == Some("--workspace")
+    {
+        Activation::Workspace
+    } else {
+        Activation::Clipboard
+    }
+}
 
 pub const PRODUCT_IDENTIFIER: &str = "net.getquicker.cliphost.tauri";
 pub const EXISTING_INSTANCE_PREFIX: &str = "EXISTING_INSTANCE:";
@@ -106,7 +125,7 @@ mod windows_impl {
     };
 
     const COPYDATA_ID: usize = 1542;
-    static RECEIVERS: OnceLock<Mutex<HashMap<isize, tokio::sync::mpsc::UnboundedSender<()>>>> = OnceLock::new();
+    static RECEIVERS: OnceLock<Mutex<HashMap<isize, tokio::sync::mpsc::UnboundedSender<super::Activation>>>> = OnceLock::new();
 
     fn wide(value: &str) -> Vec<u16> {
         value.encode_utf16().chain(Some(0)).collect()
@@ -169,7 +188,7 @@ mod windows_impl {
     }
 
     impl MessageWindow {
-        fn start(id: &str, sender: tokio::sync::mpsc::UnboundedSender<()>) -> Result<Self, String> {
+        fn start(id: &str, sender: tokio::sync::mpsc::UnboundedSender<super::Activation>) -> Result<Self, String> {
             let class = wide(&format!("{id}-sic"));
             let title = wide(&format!("{id}-siw"));
             let (ready, initialized) = mpsc::sync_channel(1);
@@ -276,7 +295,7 @@ mod windows_impl {
                         .ok()
                         .and_then(|map| map.get(&(hwnd.0 as isize)).cloned())
                 }) {
-                    let _ = receiver.send(());
+                    let _ = receiver.send(super::activation_target(payload));
                 }
                 return LRESULT(1);
             }
@@ -350,6 +369,14 @@ mod portable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fusion_workspace_only_routes_explicit_activations() {
+        let expected = if cfg!(feature = "fusion") { Activation::Workspace } else { Activation::Clipboard };
+        assert_eq!(activation_target(b"cwd|app|--workspace\0"), expected);
+        assert_eq!(activation_target(b"cwd|app|--query|--workspace\0"), Activation::Clipboard);
+        assert_eq!(activation_target(b"cwd|app|--raishot-worker|--capture\0"), Activation::Clipboard);
+    }
 
     #[test]
     fn compatible_launch_payload_keeps_background_and_explicit_launch_separate() {

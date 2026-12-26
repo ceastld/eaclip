@@ -728,3 +728,64 @@ fn explorer_history_menu_uses_saved_limit_after_excluding_opened_folders() {
         assert_eq!(ctx.reopen_paths, records[1..3], "{action}: the display limit applies after excluding opened folders, including when recording is off");
     }
 }
+
+#[test]
+fn shortcut_editor_keeps_gestures_in_existing_config_files() {
+    crate::clipboard::force_headless(true);
+    let dir = tempfile::tempdir().unwrap();
+    let paths = AppPaths::from_data_root(dir.path().join("data"));
+    let host = HostState::open(paths.clone(), 28965).unwrap();
+    let result = host.settings_form_update(&json!({
+        "configId": "trigger",
+        "values": {
+            "MouseWheelTrigger": "x2", "HotkeyQuickPaste": "Alt+F7",
+            "TopEdgeDock": true, "TopEdgeDockDelay": 450,
+            "UsingNumberKeyToPaste": false,
+        }
+    })).unwrap();
+    assert!(result["messages"].as_array().unwrap().iter()
+        .any(|m| m["fieldKey"] == "HotkeyQuickPaste"));
+    drop(host);
+    let reopened = HostState::open(paths, 28965).unwrap();
+    for (page, key, expected) in [
+        ("quickPaste", "MouseWheelTrigger", json!("x2")),
+        ("quickPaste", "HotkeyQuickPaste", json!("Alt+F7")),
+        ("menu_global", "TopEdgeDock", json!(true)),
+        ("menu_global", "TopEdgeDockDelay", json!(450)),
+        ("clip", "UsingNumberKeyToPaste", json!(false)),
+    ] {
+        for name in [page, "trigger"] {
+            let form = reopened.settings_form_get(&json!({"configId":name})).unwrap();
+            let field = form["fields"].as_array().unwrap().iter()
+                .find(|field| field["key"] == key).unwrap();
+            assert_eq!(field["value"], expected, "{name} {key}");
+        }
+    }
+}
+
+#[cfg(feature = "fusion")]
+#[test]
+fn shortcut_capture_round_trip_preserves_clip_and_unknown_fields() {
+    crate::clipboard::force_headless(true);
+    for legacy in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_data_root(dir.path().join("data"));
+        fs::create_dir_all(&paths.configs).unwrap();
+        let name = if legacy { "GlobalConfig.json" } else { "GlobalHotkeys.json" };
+        fs::write(paths.configs.join(name), br#"{"Future":3,"HotkeyClipToggle":"Alt+F11"}"#).unwrap();
+        for (chord, expected) in [("Ctrl+1", "Ctrl+D1"), ("", "")] {
+            let host = HostState::open(paths.clone(), 28965).unwrap();
+            let response = host.settings_form_update(&json!({
+                "configId":"trigger", "values":{"HotkeyCapture":chord}
+            })).unwrap();
+            assert_eq!(response["messages"][0]["fieldKey"], "HotkeyCapture");
+            drop(host);
+            let host = HostState::open(paths.clone(), 28965).unwrap();
+            assert_eq!(host.shortcut_status("HotkeyCapture").unwrap().chord, expected);
+            assert_eq!(host.shortcut_status("HotkeyClipToggle").unwrap().chord, "Alt+F11");
+            let saved: Value = serde_json::from_slice(&fs::read(paths.configs.join(name)).unwrap()).unwrap();
+            assert_eq!(saved["Future"], 3);
+            assert_eq!(saved["CaptureShortcuts"]["HotkeyCapture"], expected);
+        }
+    }
+}

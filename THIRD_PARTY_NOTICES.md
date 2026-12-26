@@ -1,8 +1,10 @@
 # 第三方组件许可
 
-## 融合体积实验
+## EaClip 融合版
 
-实验构建使用 [RaiShot 1da9dab](https://github.com/ceastld/raishot/tree/1da9dab988baec71d8e2f4fdcf8e0a4c92b6b897) 的程序入口和图形库补丁。保留其 [MIT 许可](host/vendor/RaiShot-LICENSE.txt)、[第三方声明](https://github.com/ceastld/raishot/blob/1da9dab988baec71d8e2f4fdcf8e0a4c92b6b897/THIRD_PARTY_NOTICES.md) 和 GPUI 的 [Apache-2.0 许可](host/vendor/gpui/LICENSE-APACHE)。仅供本机测量，不作发行。
+[RaiShot](https://github.com/ceastld/raishot) 的入口与图形库补丁源自 [1da9dab](https://github.com/ceastld/raishot/tree/1da9dab988baec71d8e2f4fdcf8e0a4c92b6b897)，保留 [MIT 许可](host/vendor/RaiShot-LICENSE.txt) 和 GPUI 的 [Apache-2.0 许可](host/vendor/gpui/LICENSE-APACHE)。实际链接的 RaiShot 提交由 [Cargo.lock](host/Cargo.lock) 和发行包内的 `build-info.json` 固定。融合版随附该提交的 `LICENSE-RaiShot.txt`、`THIRD_PARTY_NOTICES-RaiShot.md`、`LICENSE-OmniTrigger.txt` 与 `LICENSE-GPUI-APACHE.txt`。
+
+Windows x64 融合版使用 Visual Studio 提供的 Microsoft Visual C++ 可再发行运行库。OCR 随附 [ONNX Runtime 1.24.4](https://github.com/microsoft/onnxruntime/tree/v1.24.4) 的 CPU 运行库、MIT 许可 `LICENSE-ONNXRuntime.txt` 和第三方声明 `THIRD-PARTY-ONNXRuntime.txt`。具体模型和字典按需获取，来源及许可见 RaiShot 第三方声明。
 
 ## 图标压缩
 

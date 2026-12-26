@@ -14,9 +14,15 @@
       { "title": ["窗口背景图", "Background image"], "hint": ["图片、混合比例、毛玻璃", "Image, blend, blur"], "keys": ["WindowBackgroundImagePath", "WindowBackgroundBlend", "WindowBackgroundFrostedGlass"] }
     ],
     "trigger": [
-      { "title": ["全局快捷键", "Global shortcuts"], "keys": ["HotkeyClipToggle", "UseWinVShortcut", "HotkeyFavorToggle", "HotkeySuperMenu"] },
-      { "title": ["打开剪贴板时", "When opening the clipboard"], "keys": ["ShowWindowLocation", "RememberClipboardTab"] },
-      { "title": ["文本指令", "Text triggers"], "hint": ["输入 vv+Tab 或 vvv 唤起剪贴板", "Type vv+Tab or vvv"], "keys": ["EnableVvTabTextInstruction"] }
+      { "title": ["全局快捷键", "Global shortcuts"], "anchor": "keyboard", "keys": ["HotkeyClipToggle", "HotkeyQuickPaste", "HotkeyFavorToggle", "HotkeySuperMenu"] },
+      { "title": ["系统快捷键", "Windows shortcut"], "anchor": "keyboard", "keys": ["UseWinVShortcut"] },
+      { "title": ["截图与录屏", "Capture & recording"], "anchor": "capture", "keys": ["HotkeyCapture", "HotkeyCaptureFullscreen", "HotkeyCaptureAllScreens", "HotkeyCaptureRecord", "HotkeyCaptureOcr"] },
+      { "title": ["贴图与历史", "Pins & history"], "anchor": "capture", "keys": ["HotkeyCapturePin", "HotkeyCapturePins", "HotkeyCaptureHistory"] },
+      { "title": ["便捷粘贴", "Quick paste"], "anchor": "gestures", "keys": ["MouseWheelTrigger"] },
+      { "title": ["超级菜单", "Super menu"], "anchor": "gestures", "keys": ["TopEdgeDock", "TopEdgeDockDelay"] },
+      { "title": ["文本指令", "Text triggers"], "anchor": "gestures", "keys": ["EnableVvTabTextInstruction"] },
+      { "title": ["打开剪贴板时", "When opening the clipboard"], "anchor": "window", "keys": ["ShowWindowLocation", "RememberClipboardTab"] },
+      { "title": ["列表操作", "List actions"], "anchor": "window", "keys": ["UsingNumberKeyToPaste"] }
     ],
     "clip": [
       { "title": ["常用设置", "Frequently used"], "keys": ["ClipListExecuteMode", "DismissBehavior", "MaxItemSize"] },
@@ -72,7 +78,16 @@
     "UiLanguage": {"aliases": "语言切换 中文 英文 language english"},
     "Files": {"aliases": "常用目录 添加文件夹 路径 favorites folders"},
     "dataFolder": {"aliases": "数据位置 存储位置 数据目录 数据路径 历史目录 storage location"},
-    "HotkeyClipToggle": {"aliases": "热键 快捷键 hotkey shortcut"},
+    "HotkeyClipToggle": {"aliases": "显示 隐藏 热键 快捷键 hotkey shortcut toggle"},
+    "HotkeyCapture": {"aliases": "截屏 快捷键 截图 热键 raishot capture screenshot hotkey shortcut"},
+    "HotkeyCaptureFullscreen": {"aliases": "全屏 截屏 快捷键 热键 raishot capture screenshot hotkey shortcut"},
+    "HotkeyCaptureAllScreens": {"aliases": "多屏 截屏 快捷键 热键 raishot capture screenshot hotkey shortcut"},
+    "HotkeyCaptureRecord": {"aliases": "录屏 视频 快捷键 热键 raishot record hotkey shortcut"},
+    "HotkeyCaptureOcr": {"aliases": "OCR 提取文字 识屏 快捷键 热键 raishot hotkey shortcut"},
+    "HotkeyCapturePin": {"aliases": "贴图 快捷键 热键 raishot pin hotkey shortcut"},
+    "HotkeyCapturePins": {"aliases": "贴图 工作区 快捷键 热键 raishot pins hotkey shortcut"},
+    "HotkeyCaptureHistory": {"aliases": "截图记录 快捷键 热键 raishot history hotkey shortcut"},
+    "MouseWheelTrigger": {"aliases": "手势 鼠标侧键 滚轮 便捷粘贴 gesture wheel quick paste"},
     "HotkeySuperMenu": {"aliases": "热键 快捷键 hotkey shortcut"},
     "HotkeyFavorToggle": {"aliases": "热键 快捷键 hotkey shortcut"},
     "DefaultPasteDelay": {"label": ["粘贴前延迟（毫秒）", "Paste delay (ms)"]},

@@ -498,6 +498,12 @@
     }
   },
   "icons": {
+    "capture": "capture.svg",
+    "record": "record.svg",
+    "history": "history.svg",
+    "ocr": "ocr.svg",
+    "multi-screen": "multi-screen.svg",
+    "pins": "pins.svg",
     "search": "search.svg",
     "filter": "filter.svg",
     "edit": "edit.svg",

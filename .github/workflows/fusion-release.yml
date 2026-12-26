@@ -1,0 +1,121 @@
+name: EaClip 融合版 Windows x64
+run-name: EaClip Fusion · ${{ github.ref_name }}
+on:
+  push:
+    branches: [codex/fusion-release]
+    tags: ['fusion-v*.*.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fusion-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  RUST_TARGET: x86_64-pc-windows-msvc
+  RUST_MIN_STACK: "33554432"
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CLIPHOST_TAURI_HEADLESS: "1"
+
+jobs:
+  test:
+    runs-on: windows-2022
+    timeout-minutes: 85
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-release-rust
+        with:
+          target: ${{ env.RUST_TARGET }}
+          profile: test
+      - name: 测试融合版触发逻辑与命令分派
+        working-directory: host
+        run: |
+          $fxc = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" -File |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw '缺少 Windows SDK 的 FXC。' }
+          $env:GPUI_FXC_PATH = $fxc.FullName
+          "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+          cargo test --locked --target $env:RUST_TARGET -p cliphost-core -p cliphost-gpui --features fusion --lib --jobs 3 -- --test-threads=1 shortcut fusion settings:: global_hotkey trigger native_raishot raishot_rows
+      - name: 验证独立版仍可构建
+        working-directory: host
+        run: cargo check --locked --target $env:RUST_TARGET -p cliphost-gpui --jobs 3
+
+  build:
+    if: github.ref_type == 'tag'
+    runs-on: windows-2022
+    timeout-minutes: 105
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-release-rust
+        with:
+          target: ${{ env.RUST_TARGET }}
+          profile: fusion
+      - name: 校验版本与发布标签
+        run: |
+          $cargo = Get-Content -Raw -LiteralPath host/Cargo.toml
+          if ($cargo -cnotmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"\s*$') { throw '缺少三段式版本。' }
+          $version = $Matches[1]
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "fusion-v$version") {
+            throw '发布标签与版本不符。'
+          }
+          "FUSION_VERSION=$version" >> $env:GITHUB_ENV
+          $fxc = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" -File |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw '缺少 Windows SDK 的 FXC。' }
+          "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+      - name: 构建单 EXE
+        working-directory: host
+        run: |
+          cargo build --locked --target $env:RUST_TARGET --profile fusion -p cliphost-gpui --features fusion --bin cliphost-gpui --jobs 3 --message-format=json-render-diagnostics > ../.tmp/ci/logs/fusion.jsonl
+      - name: 生成便携包与安装包
+        run: |
+          ./host/scripts/Package-Fusion.ps1 -BuildLog .tmp/ci/logs/fusion.jsonl -Version $env:FUSION_VERSION -Commit $env:GITHUB_SHA -OutputDirectory .tmp/ci/fusion
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eaclip-fusion-windows-x64
+          path: .tmp/ci/fusion/assets/*
+          include-hidden-files: true
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  verify:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: eaclip-fusion-windows-x64
+          path: .tmp/ci/assets
+      - name: 更新 Defender 病毒库
+        run: Update-MpSignature -ErrorAction Stop
+      - name: 复核摘要、扫描、解压并在临时环境中试装
+        env:
+          FUSION_RUNNER: ${{ runner.environment }}
+        run: ./host/scripts/Test-FusionRelease.ps1 -AssetDirectory .tmp/ci/assets -Commit $env:GITHUB_SHA
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eaclip-fusion-antivirus-${{ github.run_attempt }}
+          path: .tmp/ci/antivirus/*
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14

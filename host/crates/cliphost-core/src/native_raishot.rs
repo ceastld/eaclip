@@ -3,9 +3,55 @@ use super::{HostState, NativeClipboardActionRequest};
 use crate::i18n::tr;
 use serde_json::Value;
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "fusion")))]
 #[path = "raishot_install.rs"]
 mod install;
+
+// The embedded worker lives in this image. Never search the registry, PATH,
+// or a second product's installation for the fusion edition.
+#[cfg(all(windows, feature = "fusion"))]
+mod install {
+    use super::tr;
+    use crate::storage_core::resources::{hold_local_directory, open_local_read_only};
+    use std::{
+        fs::File,
+        path::{Path, PathBuf},
+    };
+
+    pub(super) struct Install {
+        image: PathBuf,
+        _guards: Vec<File>,
+    }
+
+    impl Install {
+        pub(super) fn cli(&self) -> &Path {
+            &self.image
+        }
+    }
+
+    pub(super) fn available() -> bool {
+        std::env::current_exe().is_ok_and(|path| path.is_absolute())
+    }
+
+    pub(super) fn is_current(exe: &Path) -> bool {
+        std::env::current_exe().is_ok_and(|current| current == exe && exe.is_absolute())
+    }
+
+    pub(super) fn acquire() -> Result<Install, String> {
+        let invalid = tr(
+            "无法访问融合版程序，请确认它位于本机目录。",
+            "Cannot access the Fusion executable. Check its local folder.",
+        );
+        let image = std::env::current_exe().map_err(|_| invalid)?;
+        let (_, mut guards) =
+            hold_local_directory(image.parent().ok_or(invalid)?).map_err(|_| invalid)?;
+        guards.push(open_local_read_only(&image).map_err(|_| invalid)?);
+        Ok(Install {
+            image,
+            _guards: guards,
+        })
+    }
+}
 
 #[cfg(windows)]
 #[path = "raishot_ocr.rs"]
@@ -89,7 +135,7 @@ impl HostState {
                 request,
                 &std::env::temp_dir(),
             )?;
-            // CLI 在整个工作进程生命周期保持运行。只将进程创建结果发回菜单，
+            // 在工作进程整个生命周期内保留只读副本。只将进程创建结果发回菜单，
             // 不在 UI 或 GPUI 的后台执行器中等待用户关闭贴图。
             native::start(self.clone(), request.clone(), transfer, program, install)
         }
@@ -411,6 +457,13 @@ mod native {
             exe: &Path,
         ) -> Result<(Command, Snapshot), String> {
             let mut cmd = Command::new(exe);
+            #[cfg(feature = "fusion")]
+            {
+                if !install::is_current(exe) {
+                    return Err(invalid());
+                }
+                cmd.arg(crate::fusion::WORKER_ARG);
+            }
             cmd.current_dir(exe.parent().ok_or_else(invalid)?)
                 .arg(self.mode.flag())
                 .arg(&self.image.snapshot.path)
@@ -430,13 +483,7 @@ mod native {
         exe: PathBuf,
         guard: impl Send + 'static,
     ) -> Result<Value, String> {
-        let failed = || {
-            tr(
-                "无法启动 RaiShot，请检查本机安装。",
-                "Could not launch RaiShot. Check the local installation.",
-            )
-            .to_owned()
-        };
+        let failed = || tr("无法打开图片工具。", "Could not open the image tool.").to_owned();
         let (sent, received) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("clip-raishot".into())
@@ -456,6 +503,13 @@ mod native {
                         let _ = sent.send(Err(error));
                     }
                     Ok((mut child, _snapshot)) => {
+                        #[cfg(feature = "fusion")]
+                        unsafe {
+                            let _ =
+                                windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                                    child.id(),
+                                );
+                        }
                         let _ = sent.send(Ok(json!({"ok":true,"state":"started"})));
                         let _ = child.wait();
                     }
@@ -472,10 +526,9 @@ mod native {
             model::{ClipRecord, FavorRecord},
             paths::AppPaths,
         };
-        use std::{
-            fs,
-            time::{Duration, Instant},
-        };
+        use std::fs;
+        #[cfg(not(feature = "fusion"))]
+        use std::time::{Duration, Instant};
 
         struct Fixture {
             host: HostState,
@@ -667,13 +720,21 @@ mod native {
                 assert_eq!(fs::read(&path).unwrap(), bytes);
                 assert!(OpenOptions::new().write(true).open(&path).is_err());
                 assert!(fs::rename(&path, f.root.path().join("replaced")).is_err());
+                #[cfg(not(feature = "fusion"))]
                 let exe = f.root.path().join("RaiShot 工具/raishot-cli.exe");
+                #[cfg(feature = "fusion")]
+                let exe = std::env::current_exe().unwrap();
                 let (cmd, copy) = transfer.checked_command(&f.host, &f.request, &exe).unwrap();
                 assert_eq!(cmd.get_program(), exe.as_os_str());
                 assert_eq!(cmd.get_current_dir(), exe.parent());
                 assert_eq!(
                     cmd.get_args().collect::<Vec<_>>(),
-                    [std::ffi::OsStr::new(mode.flag()), path.as_os_str()]
+                    [
+                        #[cfg(feature = "fusion")]
+                        std::ffi::OsStr::new(crate::fusion::WORKER_ARG),
+                        std::ffi::OsStr::new(mode.flag()),
+                        path.as_os_str(),
+                    ]
                 );
                 drop(copy);
                 assert!(!path.exists());
@@ -706,7 +767,10 @@ mod native {
         #[test]
         fn reject_retired_page_and_deleted_record_before_launch() {
             let f = fixture();
+            #[cfg(not(feature = "fusion"))]
             let exe = f.root.path().join("raishot-cli.exe");
+            #[cfg(feature = "fusion")]
+            let exe = std::env::current_exe().unwrap();
             let transfer = f.prepare(true, Mode::Pin).unwrap();
             let path = transfer.image.snapshot.path.clone();
             f.host.favor_delete(&json!({"id":f.favorite.id})).unwrap();
@@ -758,6 +822,20 @@ mod native {
             );
         }
 
+        #[cfg(feature = "fusion")]
+        #[test]
+        fn fusion_never_uses_a_neighboring_cli_for_clipboard_images() {
+            let f = fixture();
+            let image = install::acquire().unwrap();
+            assert_eq!(image.cli(), std::env::current_exe().unwrap());
+            let transfer = f.prepare(false, Mode::Pin).unwrap();
+            let copy = transfer.image.snapshot.path.clone();
+            let cli = image.cli().with_file_name("raishot-cli.exe");
+            assert!(transfer.checked_command(&f.host, &f.request, &cli).is_err());
+            assert!(!copy.exists());
+        }
+
+        #[cfg(not(feature = "fusion"))]
         fn wait_for(check: impl Fn() -> bool) {
             let until = Instant::now() + Duration::from_secs(8);
             while !check() {
@@ -766,6 +844,7 @@ mod native {
             }
         }
 
+        #[cfg(not(feature = "fusion"))]
         #[test]
         #[ignore = "requires a private test receiver, optionally a development console without its GUI"]
         fn raishot_receiver_reads_guarded_snapshot_until_exit() {

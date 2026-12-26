@@ -347,6 +347,7 @@ struct HostInner {
     qp: QuickPasteRuntime,
     qp_hook_enabled: bool,
     hotkey_statuses: Vec<crate::global_hotkey::BindingStatus>,
+    shortcut_recorder: std::sync::Weak<crate::global_hotkey::Recording>,
     toast: ToastRuntime,
     super_menu: SuperMenuRuntime,
     ceabox: native_ceabox::CeaBoxRuntime,
@@ -1579,6 +1580,7 @@ impl HostState {
                 },
                 qp_hook_enabled: !keyboard_qa,
                 hotkey_statuses: Vec::new(),
+                shortcut_recorder: Default::default(),
                 toast: ToastRuntime {
                     visible: false,
                     hovered: false,
@@ -1875,7 +1877,32 @@ impl HostState {
         }
     }
 
+    pub fn begin_shortcut_recording(&self, hwnd: isize) -> Arc<crate::global_hotkey::Recording> {
+        let recording = Arc::new(crate::global_hotkey::Recording::new(hwnd));
+        self.inner.lock().shortcut_recorder = Arc::downgrade(&recording);
+        recording
+    }
+
     fn on_registered_hotkey(&self, id: i32) {
+        let recorder = self.inner.lock().shortcut_recorder.upgrade();
+        if recorder.is_some_and(|r| r.redirect(crate::window_menu::foreground_hwnd(), id)) {
+            return;
+        }
+        #[cfg(feature = "fusion")]
+        if let Some(crate::global_hotkey::Command::Capture { action, .. }) =
+            crate::global_hotkey::command_for_id(id)
+        {
+            let host = self.clone();
+            if let Err(error) = std::thread::Builder::new().name("capture-hotkey".into()).spawn(move || {
+                if let Err(error) = host.launch_fusion(action) {
+                    tracing::warn!("Capture hotkey {action} failed: {error}");
+                }
+            }) {
+                tracing::warn!("Cannot dispatch capture hotkey: {error}");
+                self.popup_error(tr("无法启动截图任务。", "Could not start the capture task."));
+            }
+            return;
+        }
         if id == crate::global_hotkey::HOTKEY_ID_SUPER_MENU {
             if let Err(err) = self.request_super_menu() {
                 tracing::warn!("Super menu hotkey failed: {err}");
@@ -1900,19 +1927,13 @@ impl HostState {
             inner.config.use_win_v_shortcut = false;
             return;
         }
-        let (clip, favor, qp, super_menu, win_v) = {
+        let (hotkeys, win_v) = {
             let inner = self.inner.lock();
-            (
-                inner.hotkeys.hotkey_show_clipboard.clone(),
-                inner.hotkeys.hotkey_favor_toggle.clone(),
-                inner.hotkeys.hotkey_quick_paste.clone(),
-                inner.hotkeys.hotkey_super_menu.clone(),
-                inner.config.use_win_v_shortcut,
-            )
+            (inner.hotkeys.clone(), inner.config.use_win_v_shortcut)
         };
         let listener_ready = self.hotkey_listener.lock().is_some();
         let mut statuses =
-            crate::global_hotkey::plan_bindings(&clip, &favor, &qp, &super_menu, win_v, listener_ready);
+            crate::global_hotkey::plan_configured_bindings(&hotkeys, win_v, listener_ready);
         if listener_ready {
             let natives = crate::global_hotkey::natives_to_register(&statuses);
             let results = self
@@ -1924,7 +1945,7 @@ impl HostState {
             crate::global_hotkey::apply_win32_results(&mut statuses, &results);
         }
         let enabled = crate::global_hotkey::quick_paste_enabled(&statuses);
-        let machine = match crate::global_hotkey::try_to_native(&qp)
+        let machine = match crate::global_hotkey::try_to_native(&hotkeys.hotkey_quick_paste)
         {
             Some((mods, vk)) => {
                 QuickPasteMachine::with_required(vk, mods.ctrl, mods.alt, mods.shift, mods.win)
@@ -1949,6 +1970,10 @@ impl HostState {
         if mouse_changed && mouse_button.is_some() {
             crate::hooks::request_quick_paste_mouse_priority();
         }
+    }
+
+    pub fn shortcut_status(&self, key: &str) -> Option<crate::global_hotkey::BindingStatus> {
+        self.inner.lock().hotkey_statuses.iter().find(|s| s.config_key == key).cloned()
     }
 
     pub fn hotkey_binding_statuses(&self) -> Value {
@@ -3905,6 +3930,12 @@ impl HostState {
         self.window_state_dto()
     }
 
+    #[cfg(feature = "fusion")]
+    pub(crate) fn fusion_window_handles(&self) -> [isize; 3] {
+        let inner = self.inner.lock();
+        [inner.host_hwnd, inner.main_hwnd, inner.panel_hwnd]
+    }
+
     pub fn window_hide(&self) -> Value {
         // C# `HandleWindowHide` → `ClipWindowManager.HideWindow()` → `{ ok: true }`.
         {
@@ -5074,15 +5105,32 @@ impl HostState {
                 ];
                 if paths.configs.join("GlobalConfig.json").exists() {
                     // C# stores these in GlobalConfig, not the Rust-only sidecar.
-                    files.push((paths.configs.join("GlobalConfig.json"), json!({
-                        "HotkeyClipToggle": hotkeys.hotkey_show_clipboard,
-                        "HotkeyFavorToggle": hotkeys.hotkey_favor_toggle,
-                        "HotkeyQuickPaste": hotkeys.hotkey_quick_paste,
-                        "HotkeySuperMenu": hotkeys.hotkey_super_menu,
-                    })));
+                    let mut legacy = serde_json::to_value(&hotkeys).map_err(|e| e.to_string())?;
+                    if let Some(map) = legacy.as_object_mut() {
+                        if let Some(toggle) = map.remove("HotkeyShowClipboard") {
+                            map.insert("HotkeyClipToggle".into(), toggle);
+                        }
+                    }
+                    files.push((paths.configs.join("GlobalConfig.json"), legacy));
                 }
                 if id == "trigger" {
+                    // The editor groups triggers by task. Keep the menu as the
+                    // sole owner of top-edge settings, in the same staged save.
+                    let mut menu_update = None;
+                    if values.get("TopEdgeDock").is_some() || values.get("TopEdgeDockDelay").is_some() {
+                        let mut menu = self.inner.lock().extras.menu_global.clone();
+                        crate::extra_settings::apply_menu_global(&mut menu, &json!({
+                            "TopEdgeDock": values["TopEdgeDock"],
+                            "TopEdgeDockDelay": values["TopEdgeDockDelay"],
+                        }));
+                        files.push((paths.configs.join("GlobalMenuConfig.json"),
+                            serde_json::to_value(&menu).map_err(|e| e.to_string())?));
+                        menu_update = Some(menu);
+                    }
                     self.apply_clip_config_with_files(&values, ClipConfigApply::Settings, files)?;
+                    if let Some(menu) = menu_update {
+                        self.inner.lock().extras.menu_global = menu;
+                    }
                 } else {
                     crate::config_file::save_values(&files)?;
                 }
@@ -5098,18 +5146,8 @@ impl HostState {
                 self.inner.lock().hotkeys = hotkeys.clone();
                 self.refresh_global_hotkeys();
                 let next_win_v = self.inner.lock().config.use_win_v_shortcut;
-                hotkey_changed = crate::global_hotkey::changed_config_keys(
-                    &prev_hotkeys.hotkey_show_clipboard,
-                    &hotkeys.hotkey_show_clipboard,
-                    &prev_hotkeys.hotkey_favor_toggle,
-                    &hotkeys.hotkey_favor_toggle,
-                    &prev_hotkeys.hotkey_quick_paste,
-                    &hotkeys.hotkey_quick_paste,
-                    &prev_hotkeys.hotkey_super_menu,
-                    &hotkeys.hotkey_super_menu,
-                    prev_win_v,
-                    next_win_v,
-                    &id,
+                hotkey_changed = crate::global_hotkey::changes(
+                    &prev_hotkeys, &hotkeys, prev_win_v, next_win_v, &id,
                 );
             }
             "panel" => {

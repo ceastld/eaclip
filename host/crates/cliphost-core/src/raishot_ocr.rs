@@ -41,13 +41,14 @@ fn failed() -> String {
 }
 
 fn command(exe: &Path, image: &Path) -> Result<Command, String> {
-    if !exe.is_absolute()
-        || !image.is_absolute()
-        || !exe
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case("raishot-cli.exe"))
-    {
+    #[cfg(feature = "fusion")]
+    let trusted = super::install::is_current(exe);
+    #[cfg(not(feature = "fusion"))]
+    let trusted = exe
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("raishot-cli.exe"));
+    if !exe.is_absolute() || !image.is_absolute() || !trusted {
         return Err(invalid());
     }
     let mut cmd = Command::new(exe);
@@ -166,13 +167,9 @@ fn parse(success: bool, output: &[u8]) -> Result<String, String> {
 
 pub(super) fn recognize(exe: &Path, image: &Path) -> Result<String, String> {
     let end = Instant::now() + TIMEOUT;
-    let mut child = command(exe, image)?.spawn().map_err(|_| {
-        tr(
-            "无法启动 RaiShot，请检查本机安装。",
-            "Could not launch RaiShot. Check the local installation.",
-        )
-        .to_owned()
-    })?;
+    let mut child = command(exe, image)?
+        .spawn()
+        .map_err(|_| tr("无法启动文字识别。", "Could not start text recognition.").to_owned())?;
     let result = (|| {
         let bytes = read_output(child.stdout.take().ok_or_else(invalid)?, end, OUTPUT_LIMIT)?;
         let left = end.saturating_duration_since(Instant::now());
@@ -205,6 +202,11 @@ mod tests {
 
     #[test]
     fn only_windows_file_ocr_is_requested() {
+        #[cfg(feature = "fusion")]
+        let current = std::env::current_exe().unwrap();
+        #[cfg(feature = "fusion")]
+        let exe = current.as_path();
+        #[cfg(not(feature = "fusion"))]
         let exe = Path::new(r"C:\Program Files\RaiShot\raishot-cli.exe");
         let image = Path::new(r"C:\images\中文 & 1.png");
         let cmd = command(exe, image).unwrap();
@@ -221,6 +223,8 @@ mod tests {
         );
         assert!(command(exe, Path::new("--capture")).is_err());
         assert!(command(&exe.with_file_name("raishot-gpui.exe"), image).is_err());
+        #[cfg(feature = "fusion")]
+        assert!(command(&exe.with_file_name("raishot-cli.exe"), image).is_err());
     }
 
     #[test]

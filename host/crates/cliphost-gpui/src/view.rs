@@ -39,6 +39,10 @@ mod phrase_column;
 #[path = "image_ocr.rs"]
 mod image_ocr;
 
+#[cfg(feature = "fusion")]
+#[path = "fusion_toolbar.rs"]
+mod fusion_toolbar;
+
 #[path = "list_settings.rs"]
 mod list_settings;
 #[path = "filter_popover.rs"]
@@ -104,6 +108,22 @@ use crate::{
 };
 
 const CLIPBOARD_SEARCH_DELAY: Duration = Duration::from_millis(70);
+const SETTINGS_ROUTE: &str = if cfg!(feature = "fusion") {
+    "/main/home"
+} else {
+    "/main/settings"
+};
+
+pub(crate) fn settings_tip(default: &'static str) -> &'static str {
+    if cfg!(feature = "fusion") {
+        tr(
+            "主窗口与设置 · 右键打开快捷键与唤起",
+            "Home and settings · Right-click for shortcuts and triggers",
+        )
+    } else {
+        default
+    }
+}
 
 #[derive(Clone, Copy)]
 enum ClipboardColumn {
@@ -1110,7 +1130,7 @@ impl ClipboardPreview {
                 FavoritesEvent::AddTextInFolder(parent) => this.open_phrase_draft(parent.clone(), false, window, cx),
                 FavoritesEvent::RecognizeImage(id, request) => this.recognize_image(id.clone(), true, request.clone(), cx),
                 FavoritesEvent::Edit(id) => this.open_editor(id.clone(), true, cx),
-                FavoritesEvent::OpenSettings => this.open_settings_route("/main/settings", cx),
+                FavoritesEvent::OpenSettings => this.open_settings_route(SETTINGS_ROUTE, cx),
                 FavoritesEvent::SwitchPrimaryTab => this.set_clipboard_route(
                     crate::history_keyboard::primary_tab_route(true), window, cx,
                 ),
@@ -3388,6 +3408,11 @@ impl ClipboardPreview {
 
     fn run_menu_action(&mut self, key: &'static str, ids: Vec<String>, cx: &mut Context<Self>) {
         if self.exit_pending || (key == "raishot-ocr" && self.image_ocr_pending.is_some()) {
+            return;
+        }
+        #[cfg(feature = "fusion")]
+        if let Some(tool) = crate::fusion_tools::menu_tool(key) {
+            self.launch_capture_tool(tool, cx);
             return;
         }
         self.action_reply_sequence = self.action_reply_sequence.wrapping_add(1);
@@ -6468,6 +6493,10 @@ impl Render for ClipboardPreview {
             - l.icon_button_size
             - l.toolbar_gap
             - 4.0;
+        #[cfg(feature = "fusion")]
+        let capture = fusion_toolbar::ButtonLayout::new(self.history_width(window), l.icon_button_size);
+        #[cfg(feature = "fusion")]
+        let strip_available = (strip_available - capture.width() - 2.0 * l.toolbar_gap).max(0.);
         let strip_visible =
             visible_strip_entries(&strip_widths, &strip_required, strip_available, l.chip_gap);
         let tab_count = self.tabs.len();
@@ -6794,14 +6823,18 @@ impl Render for ClipboardPreview {
         let more_anchor = self.category_more_anchor.clone();
         let owner = cx.entity_id();
         let follow_anchor = self.more_menu || self.filter_popover_open();
+        #[cfg(feature = "fusion")]
+        let categories = categories.max_w(px(strip_available));
         let toolbar = rsx! {
             <div flex items_center gap={px(l.toolbar_gap)} h={px(l.toolbar_height)} px={px(2.0)}
                 flex_none>
                 {categories}
                 <div flex_1 />
-                {more_button}
             </div>
-        }.on_children_prepainted(move |children, _, cx| {
+        };
+        #[cfg(feature = "fusion")]
+        let toolbar = toolbar.child(self.capture_button(capture, t, cx));
+        let toolbar = toolbar.child(more_button).on_children_prepainted(move |children, _, cx| {
             if let Some(button) = children.last() {
                 let position = Some(gpui::point(button.right(), button.bottom()));
                 if more_anchor.replace(position) != position && follow_anchor {
@@ -6916,9 +6949,14 @@ impl Render for ClipboardPreview {
             )
             .child(
                 self.tool_button("settings", "gear", color(&t.text_muted), false, t)
-                    .tooltip(preference_tooltip(tr("设置", "Settings").into(), t.clone()))
+                    .tooltip(preference_tooltip(settings_tip(tr("设置", "Settings")).into(), t.clone()))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| this.open_settings_route("/main/settings", cx))),
+                    .when(cfg!(feature = "fusion"), |button| button
+                        .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_settings_route("/main/settings/trigger", cx);
+                        })))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_settings_route(SETTINGS_ROUTE, cx))),
             );
         if split || self.phrases.draft.is_some() || (self.list_settings.is_some() && self.phrase_enabled()) {
             self.sync_phrases(cx);

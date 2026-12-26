@@ -9,6 +9,8 @@ pub mod file_browser;
 pub mod file_line;
 mod super_menu_dock;
 mod file_line_trigger;
+#[cfg(feature = "fusion")]
+mod fusion_tools;
 pub mod custom_theme;
 pub mod editor;
 pub mod drag_drop;

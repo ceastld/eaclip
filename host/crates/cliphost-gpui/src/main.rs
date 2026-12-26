@@ -68,6 +68,7 @@ struct Options {
     core_copy_acceptance: bool,
     headless: bool,
     background: bool,
+    workspace: bool,
     language: Option<LanguageMode>,
     /// Fixture-only list appearance slot (standard / simple) for design captures.
     appearance: Option<String>,
@@ -106,6 +107,7 @@ impl Options {
             core_copy_acceptance: false,
             headless: false,
             background: false,
+            workspace: false,
             language: None,
             appearance: None,
         };
@@ -113,6 +115,8 @@ impl Options {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--help" | "-h" => {
+                    #[cfg(feature = "fusion")]
+                    println!("EaClip Fusion: --workspace (open clipboard and screen capture actions)");
                     println!("EaClip — native clipboard host\n\nDefault: real history/capture/paste, selected product data root, single instance.\n--background (start at sign-in without showing the clipboard)\n--fixture (isolated design preview, no host or capture)\n--theme dark|light --language system|zh-CN|en --appearance standard|simple (fixture only) --query TEXT --type all|text|image|file|top\n--width DIP --height DIP --no-focus\n--stress --snapshot --inspect (fixture only)\n--data-root PATH --api-port PORT\n--test-instance (requires explicit isolated data root, no shared RPC/LAN)\n--script-test-instance (Debug native explicit-root profile; private target-validated RPC only)\n--headless (isolated core testing only)\n--exit-after-ms N --report PATH (explicit QA diagnostics)");
                     return Ok(None);
                 }
@@ -174,6 +178,8 @@ impl Options {
                     }
                 }
                 "--stress" => options.stress = true,
+                #[cfg(feature = "fusion")]
+                "--workspace" => options.workspace = true,
                 "--fixture" => options.fixture = true,
                 "--data-root" => {
                     options.data_root =
@@ -233,6 +239,10 @@ impl Options {
         }
         if options.inspect || options.stress || options.snapshot {
             options.fixture = true;
+        }
+        if options.workspace && (options.background || options.fixture || options.script_test_instance
+            || options.core_copy_acceptance || options.qa_keyboard_input || options.qa_content_fixture.is_some()) {
+            return Err("--workspace requires a foreground Fusion instance.".into());
         }
         if options.no_focus && !options.fixture {
             return Err(
@@ -531,7 +541,7 @@ fn run() -> Result<(), String> {
                         view_options.dark
                     };
                     window.set_window_title(if matches!(model, UiModel::Live(_)) {
-                        "EaClip"
+                        if cfg!(feature = "fusion") { tr("EaClip 融合版", "EaClip Fusion") } else { "EaClip" }
                     } else {
                         tr("EaClip · 设计预览", "EaClip · Design preview")
                     });
@@ -590,7 +600,13 @@ fn run() -> Result<(), String> {
             #[cfg(not(windows))]
             let _ = card_tokens;
             if !options.background {
-                service.state().request_show();
+                if options.workspace {
+                    let host = service.state();
+                    host.window_hide();
+                    host.show_web_route("/main/home");
+                } else {
+                    service.state().request_show();
+                }
             }
             let state = service.state();
             let mut displayed_language = i18n::displayed_language();
@@ -657,35 +673,12 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(feature = "fusion-size")]
-mod fusion_cli;
-#[cfg(feature = "fusion-size")]
-mod fusion_gpui;
-#[cfg(feature = "fusion-size")]
-mod fusion_resident;
-
-// 同一文件映像按程序名选择角色，测试时用本机硬链接复用映像。
-#[cfg(feature = "fusion-size")]
-fn dispatch_role() -> Option<std::process::ExitCode> {
-    let exe = std::env::current_exe().ok()?;
-    let role = exe.file_name()?.to_str()?.to_ascii_lowercase();
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--fusion-role")) {
-        println!("{role}");
-        return Some(std::process::ExitCode::SUCCESS);
-    }
-    match role.as_str() {
-        "raishot.exe" => fusion_resident::run(),
-        "raishot-gpui.exe" => fusion_gpui::run(),
-        "raishot-cli.exe" => fusion_cli::run(),
-        "eaclip-cli.exe" => return Some(cliphost_cli::cli_main()),
-        _ => return None,
-    }
-    Some(std::process::ExitCode::SUCCESS)
-}
+#[cfg(feature = "fusion")]
+mod fusion_worker;
 
 fn main() -> std::process::ExitCode {
-    #[cfg(feature = "fusion-size")]
-    if let Some(result) = dispatch_role() {
+    #[cfg(feature = "fusion")]
+    if let Some(result) = fusion_worker::dispatch() {
         return result;
     }
     clip_main();
@@ -695,6 +688,7 @@ fn main() -> std::process::ExitCode {
 fn clip_main() {
     // The same verified package executable performs the staged replacement in
     // helper mode. Handle this before touching GPUI, product data or instances.
+    #[cfg(not(feature = "fusion"))]
     if let Some(result) = cliphost_updater::maybe_apply_update_from_args() {
         if let Err(error) = result { eprintln!("EaClip update: {error}"); std::process::exit(1); }
         return;

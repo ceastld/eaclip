@@ -45,6 +45,9 @@ pub(crate) mod settings_widgets;
 use settings_widgets as widgets;
 #[path = "settings_quick_paste.rs"]
 mod quick_paste_help;
+#[path = "settings_triggers.rs"]
+mod settings_triggers;
+use settings_triggers::{hotkey_chord, hotkey_display, TriggerTab};
 #[path = "settings_device_sync.rs"]
 mod device_sync;
 use device_sync::DeviceSyncSettingsPage;
@@ -183,7 +186,9 @@ fn main_page_search_schema(id: &str) -> Option<Value> {
         HOME_PAGE => (tr("首页", "Home"), json!([
             {"key":"alinko","label":tr("Alinko 账号", "Alinko account"),"description":"账号 登录 邮箱注册 登出 退出登录 身份 alinko account sign in sign out login register sign up"},
             {"key":"cloudFavorites","label":tr("云端收藏", "Cloud favorites"),"description":"云端收藏 云收藏 账号收藏 云存储 云端编辑器 浏览器编辑 容量 cloud favorites cloud storage cloud editor browser editor capacity"},
-            {"key":"quickOpen","label":tr("快捷打开", "Quick open"),"description":"剪贴板 超级面板 超级菜单 书签 文件 窗口 收藏 clipboard panel super menu bookmarks"},
+            {"key":"quickOpen","label":tr("快捷打开", "Quick open"),"description":if cfg!(feature = "fusion") {
+                "剪贴板 超级面板 超级菜单 书签 文件 窗口 收藏 截图 贴图 录屏 OCR 历史 截图设置 融合版更新 clipboard panel super menu bookmarks capture pin recording ocr history settings fusion updates"
+            } else { "剪贴板 超级面板 超级菜单 书签 文件 窗口 收藏 clipboard panel super menu bookmarks" }},
             {"key":"windowBehavior","label":tr("托盘与关闭", "Tray & close"),"description":"窗口行为 托盘图标 关闭主界面 后台运行 缩小到托盘 退出程序 tray icon close behavior background"},
             {"key":"onboarding","label":tr("首次使用引导", "Getting started"),"description":"首次使用引导 新手引导 初始设置 入门 getting started setup onboarding"},
             {"key":"runtime","label":tr("程序管理", "App"),"description":"本地命令接口 查看日志 复制日志 重启 退出 运行状态 local command interface CLI log restart exit status"}
@@ -312,7 +317,7 @@ fn segmented_settings_choice(config_id: &str, key: &str) -> bool {
         ("clip", "DismissBehavior" | "ClipListExecuteMode" | "ClipListLayoutDensity" | "CopyToastPlacement")
         | ("global", "UiLanguage")
         | ("menu_global", "CategoryBarMode")
-        | ("quickPaste", "MouseWheelTrigger"))
+        | ("trigger" | "quickPaste", "MouseWheelTrigger"))
 }
 
 fn settings_window_tokens(
@@ -586,56 +591,6 @@ fn same_value(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// Stored chords use WPF key names (`Ctrl+Oem3`), shared with C# and the web editor.
-fn wpf_key(key: &str) -> Option<String> {
-    let key = key.to_ascii_lowercase();
-    let named = match key.as_str() {
-        "`" => "Oem3",
-        "-" => "OemMinus",
-        "=" => "OemPlus",
-        "[" => "OemOpenBrackets",
-        "]" => "OemCloseBrackets",
-        "\\" => "OemPipe",
-        ";" => "OemSemicolon",
-        "'" => "OemQuotes",
-        "," => "OemComma",
-        "." => "OemPeriod",
-        "/" => "OemQuestion",
-        "space" => "Space",
-        "enter" => "Enter",
-        "tab" => "Tab",
-        "backspace" => "Back",
-        "delete" => "Delete",
-        "insert" => "Insert",
-        "home" => "Home",
-        "end" => "End",
-        "pageup" => "PageUp",
-        "pagedown" => "PageDown",
-        "up" => "Up",
-        "down" => "Down",
-        "left" => "Left",
-        "right" => "Right",
-        _ => "",
-    };
-    if !named.is_empty() {
-        return Some(named.into());
-    }
-    let bytes = key.as_bytes();
-    if bytes.len() == 1 && bytes[0].is_ascii_alphabetic() {
-        return Some(key.to_ascii_uppercase());
-    }
-    if bytes.len() == 1 && bytes[0].is_ascii_digit() {
-        return Some(format!("D{key}"));
-    }
-    if key.len() > 1
-        && key.starts_with('f')
-        && key[1..].parse::<u8>().is_ok_and(|n| (1..=24).contains(&n))
-    {
-        return Some(key.to_ascii_uppercase());
-    }
-    None
-}
-
 /// `Some(true)` for an unmodified PageDown, `Some(false)` for PageUp.
 fn settings_page_direction(event: &KeyDownEvent) -> Option<bool> {
     if event.keystroke.modifiers.modified() {
@@ -646,49 +601,6 @@ fn settings_page_direction(event: &KeyDownEvent) -> Option<bool> {
         "pageup" => Some(false),
         _ => None,
     }
-}
-
-fn hotkey_chord(key: &str, modifiers: &gpui::Modifiers) -> Option<String> {
-    let key = wpf_key(key)?;
-    let mut parts = Vec::new();
-    for (on, name) in [
-        (modifiers.control, "Ctrl"),
-        (modifiers.alt, "Alt"),
-        (modifiers.shift, "Shift"),
-        (modifiers.platform, "Win"),
-    ] {
-        if on {
-            parts.push(name.to_string());
-        }
-    }
-    parts.push(key);
-    Some(parts.join("+"))
-}
-
-fn hotkey_display(chord: &str) -> String {
-    chord
-        .split('+')
-        .map(|part| {
-            let part = part.trim();
-            match part {
-                "Oem3" => "`",
-                "OemMinus" => "-",
-                "OemPlus" => "=",
-                "OemOpenBrackets" => "[",
-                "OemCloseBrackets" => "]",
-                "OemPipe" => "\\",
-                "OemSemicolon" => ";",
-                "OemQuotes" => "'",
-                "OemComma" => ",",
-                "OemPeriod" => ".",
-                "OemQuestion" => "/",
-                _ if part.len() == 2 && part.starts_with('D') => &part[1..],
-                _ => part,
-            }
-            .to_string()
-        })
-        .collect::<Vec<_>>()
-        .join(" + ")
 }
 
 /// `/main/settings/clip` → `clip`; other main routes are not settings pages.
@@ -781,7 +693,10 @@ pub struct SettingsForm {
     line_actions_focus: FocusHandle,
     line_dragging: bool,
     line_drop_target: Option<(String, u64, bool)>,
-    capture: Option<String>,
+    capture: Option<settings_triggers::Capture>,
+    trigger_tab: TriggerTab,
+    trigger_tab_focus: FocusHandle,
+    trigger_issue: Option<(String, String)>,
     capture_focus: FocusHandle,
     tag_editor: Option<(Entity<FilterTabsEditor>, Subscription)>,
     text_actions: Option<Entity<TextActionsPage>>,
@@ -1098,7 +1013,10 @@ impl SettingsUndoBaseline {
 
 fn inline_settings_description(config_id: &str, key: &str, compact: bool) -> bool {
     // 普通说明统一收进帮助；此项按产品约定直接说明富文本输出的影响范围。
-    !compact && config_id == "clip" && key == "PlainTextPasteByDefault"
+    !compact && ((config_id == "clip" && key == "PlainTextPasteByDefault")
+        || (config_id == "trigger" && matches!(key,
+            "UseWinVShortcut" | "EnableVvTabTextInstruction" | "MouseWheelTrigger"
+            | "TopEdgeDock" | "UsingNumberKeyToPaste")))
 }
 
 fn schema_reply_current(reply: u64, current: u64, same_language: bool, closed: bool) -> bool {
@@ -1442,6 +1360,12 @@ impl SettingsForm {
             .lock()
             .unwrap()
             .push(saves.clone());
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() && this.capture.take().is_some() {
+                this.trigger_issue = None;
+                cx.notify();
+            }
+        });
         let blur = cx.on_blur(&capture_focus, window, |this, _, cx| {
             if this.capture.take().is_some() {
                 cx.notify();
@@ -1452,6 +1376,7 @@ impl SettingsForm {
             if this
                 .update_in(cx, |this, window, cx| {
                     this.refresh_language_schema(cx);
+                    this.poll_recording(window, cx);
                     this.settle_tag_undo(window, cx);
                     this.refresh_authoritative_values(window, cx);
                 })
@@ -1503,6 +1428,9 @@ impl SettingsForm {
             line_dragging: false,
             line_drop_target: None,
             capture: None,
+            trigger_tab: Default::default(),
+            trigger_tab_focus: cx.focus_handle().tab_stop(true),
+            trigger_issue: None,
             capture_focus,
             tag_editor: None,
             text_actions: None,
@@ -1513,7 +1441,7 @@ impl SettingsForm {
             language: displayed_language(),
             _language_watch: language_watch,
             input_subscriptions: Vec::new(),
-            _subscriptions: vec![blur],
+            _subscriptions: vec![blur, activation],
             leave_locked: false,
             leave_epoch: 0,
             pending_pickers: 0,
@@ -2492,6 +2420,9 @@ impl SettingsForm {
                         }
                         self.inputs.insert(key, input);
                     }
+                    Kind::Hotkey | Kind::Switch if self.config_id == "trigger" || kind(&field) == Kind::Hotkey => {
+                        self.choice_focus.insert(key, cx.focus_handle().tab_stop(true));
+                    }
                     Kind::Choice => {
                         self.choice_focus
                             .insert(key.clone(), cx.focus_handle().tab_stop(true));
@@ -2573,8 +2504,10 @@ impl SettingsForm {
                 }
             }
         }
-        if let Some(message) = schema_message(&form) {
-            self.message = Some(message);
+        if self.config_id != "trigger" {
+            if let Some(message) = schema_message(&form) {
+                self.message = Some(message);
+            }
         }
         if rebuild {
             self.undo_baseline.reset(&self.fields);
@@ -2692,6 +2625,9 @@ impl SettingsForm {
 
     fn tab_focus_handles(&self, cx: &App) -> Vec<FocusHandle> {
         let mut handles = Vec::new();
+        if self.show_trigger_tabs() {
+            handles.push(self.trigger_tab_focus.clone());
+        }
         for group in self.groups() {
             handles.extend(self.group_focus(&group));
             if !self.group_open(&group) { continue; }
@@ -3316,6 +3252,10 @@ impl SettingsForm {
         if self.leave_locked {
             return;
         }
+        if (self.config_id == "trigger" || self.config_id == "quickPaste")
+            && !self.validate_shortcut_edit(key, &value, cx) {
+            return;
+        }
         self.enqueue_save(key, value, window, cx);
     }
 
@@ -3762,40 +3702,6 @@ impl SettingsForm {
         .detach();
     }
 
-    fn capture_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.leave_locked {
-            return;
-        }
-        let Some(key) = self.capture.clone() else {
-            return;
-        };
-        cx.stop_propagation();
-        let keystroke = &event.keystroke;
-        let name = keystroke.key.as_str();
-        if matches!(
-            name,
-            "shift" | "control" | "alt" | "platform" | "function" | "capslock"
-        ) {
-            return;
-        }
-        let modifiers = &keystroke.modifiers;
-        let plain = !(modifiers.control || modifiers.alt || modifiers.shift || modifiers.platform);
-        if plain && name == "escape" {
-            self.capture = None;
-            cx.notify();
-            return;
-        }
-        if plain && matches!(name, "backspace" | "delete") {
-            self.capture = None;
-            self.save(&key, json!(""), window, cx);
-            return;
-        }
-        if let Some(chord) = hotkey_chord(name, modifiers) {
-            self.capture = None;
-            self.save(&key, json!(chord), window, cx);
-        }
-    }
-
     /// Drops every in-flight transition and hover record. Called wherever the
     /// controls are rebuilt, so no tween outlives its element.
     fn reset_motion(&mut self) {
@@ -4146,6 +4052,18 @@ impl SettingsForm {
                     .bg(mix_hsla(color(&t.tertiary), color(&t.accent), on_progress))
                     .cursor_pointer()
                     .on_hover(Self::hover_listener(id, cx))
+                    .when_some(self.choice_focus.get(&key), |el, focus| {
+                        let key = key.clone();
+                        el.track_focus(focus)
+                            .focus(move |s| s.border_color(palette.focus_border))
+                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                    this.save(&key, json!(!on), window, cx);
+                                }
+                            }))
+                    })
                     .child(
                         rsx! {
                             <div flex_none relative left={px(lerp(0.0, travel, thumb_progress))}
@@ -4582,67 +4500,7 @@ impl SettingsForm {
                 }
                 None => self.read_only(text_value(field), t),
             },
-            Kind::Hotkey => {
-                let capturing = self.capture.as_deref() == Some(key.as_str());
-                let value = text_value(field);
-                let label = if capturing {
-                    tr(
-                        "请按下快捷键（Esc 取消，Backspace 清除）",
-                        "Press a shortcut (Esc cancels, Backspace clears)",
-                    )
-                    .to_string()
-                } else if value.is_empty() {
-                    tr("未设置", "Not set").to_string()
-                } else {
-                    hotkey_display(&value)
-                };
-                let start_key = key.clone();
-                let hotkey_id = SharedString::from(format!("hotkey-{key}"));
-                let hover = self.hover_progress(&hotkey_id, motion::HOVER);
-                rsx! {
-                    <div id={hotkey_id.clone()} min_h={px(s.control_height)} w_full min_w_0
-                        px={px(10.0)} py={px(5.0)} flex items_center justify_center
-                        rounded={px(8.0)} border_1 />
-                }
-                    .border_color(mix_hsla(
-                        if capturing {
-                            color(&t.accent)
-                        } else {
-                            palette.control_border
-                        },
-                        if capturing {
-                            palette.focus_border
-                        } else {
-                            palette.control_hover_border
-                        },
-                        hover,
-                    ))
-                    .bg(mix_hsla(palette.control, palette.control_hover, hover))
-                    .text_size(px(12.0))
-                    .text_color(color(if capturing { &t.accent } else { &t.text }))
-                    .line_height(relative(1.4))
-                    .text_center()
-                    .on_hover(Self::hover_listener(hotkey_id, cx))
-                    .cursor_pointer()
-                    .when(capturing, |el| {
-                        el.track_focus(&self.capture_focus)
-                            .on_key_down(cx.listener(Self::capture_key))
-                    })
-                    .child(rsx! {
-                        <div flex_1 min_w_0>
-                            {label}
-                        </div>
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.leave_locked {
-                            return;
-                        }
-                        this.capture = Some(start_key.clone());
-                        window.focus(&this.capture_focus);
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            }
+            Kind::Hotkey => self.shortcut_control(field, t, cx),
             Kind::Lines => {
                 let rows = self.lines.get(&key).cloned().unwrap_or_default();
                 let pick_key = key.clone();
@@ -4823,6 +4681,9 @@ impl SettingsForm {
         if self.list_settings_popover {
             return self.list_settings_row(field, t, window, cx);
         }
+        if self.config_id == "trigger" && kind(field) == Kind::Hotkey {
+            return self.shortcut_row(field, t, window, cx);
+        }
         let s = &self.tokens.settings;
         let palette = self.palette(t);
         let description = field["description"]
@@ -4918,6 +4779,11 @@ impl SettingsForm {
                         ),
                 )
             });
+        let title = if field["key"] == "UseWinVShortcut" {
+            if let Some(error) = self.shortcut_issue(field) {
+                title.child(widgets::description(palette).text_color(color(&t.error)).child(error))
+            } else { title }
+        } else { title };
         let control = self.control(field, t, wide, window, cx);
         // Dedicated pages only; the compact popover has no row hover.
         let row_id = SharedString::from(format!(
@@ -5079,6 +4945,9 @@ impl Render for SettingsForm {
                     }),
             ).into_any_element();
         }
+        if self.show_trigger_tabs() {
+            root = root.gap(px(14.)).child(self.trigger_tabs(t, window, cx));
+        }
         // Consecutive disclosure rows share a compact card. Search renders each
         // matching group directly without changing the user's expansion state.
         let reveal = self.disclosures.reveal.take();
@@ -5141,6 +5010,9 @@ impl Render for SettingsForm {
         }
         if !details.is_empty() {
             root = root.child(widgets::card(details, s, palette));
+        }
+        if self.show_trigger_tabs() && self.trigger_tab == TriggerTab::Window {
+            root = root.child(self.local_shortcuts(t));
         }
         if self.motion.borrow().any_active(Instant::now()) {
             window.request_animation_frame();
@@ -5818,7 +5690,7 @@ impl SettingsWindow {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    window.set_window_title("EaClip");
+                    window.set_window_title(if cfg!(feature = "fusion") { tr("EaClip 融合版", "EaClip Fusion") } else { "EaClip" });
                     #[cfg(windows)]
                     if let Ok(hwnd) = crate::platform::hwnd(window) {
                         host.set_main_hwnd(hwnd.0 as isize);
@@ -5965,7 +5837,7 @@ impl SettingsWindow {
                 .update_in(cx, |this, window, cx| {
                     if language_changed {
                         this.pages = settings_pages(&this.host);
-                        window.set_window_title("EaClip");
+                        window.set_window_title(if cfg!(feature = "fusion") { tr("EaClip 融合版", "EaClip Fusion") } else { "EaClip" });
                         for form in this.forms.values() {
                             form.update(cx, |form, cx| form.refresh_language_schema(cx));
                         }
@@ -6780,6 +6652,13 @@ impl SettingsWindow {
             self.navigate("textAction", window, cx);
             return;
         }
+        let tab = TriggerTab::for_route(page);
+        let page = if tab.is_some() { "trigger" } else { page };
+        if let Some(tab) = tab {
+            self.ensure_form("trigger", window, cx).update(cx, |form, cx| {
+                form.select_trigger_tab(tab, cx);
+            });
+        }
         let system_requested = page == SYSTEM_PAGE || page == "system";
         let text_actions_manager = page == "textAction";
         let section = super_menu_route_section(page);
@@ -7253,7 +7132,7 @@ impl Render for SettingsWindow {
                             .path(tokens.icons.get("clipboard").cloned().unwrap_or_default())
                             .size(px(l.chrome_icon_size))
                             .text_color(color(&t.accent))}
-                        {"EaClip"}
+                        {if cfg!(feature = "fusion") { tr("EaClip 融合版", "EaClip Fusion") } else { "EaClip" }}
                     </div>
                 },
             )
@@ -7701,7 +7580,7 @@ impl Render for SettingsWindow {
             }
             flow = flow.child(self.form.clone());
             let related = match self.active.as_str() {
-                "trigger" => Some(("quickPaste", tr("便捷粘贴快捷键与鼠标侧键", "Quick paste shortcut & mouse buttons"))),
+                "quickPaste" => Some(("trigger", tr("修改便捷粘贴快捷键与鼠标手势", "Change the quick paste shortcut and mouse gesture"))),
                 "global" => Some((HOME_PAGE, tr("首页 · 托盘图标与关闭行为", "Home · Tray icon & closing behavior"))),
                 "panel" => Some(("trigger", tr("修改收藏面板快捷键", "Change the Favorites panel shortcut"))),
                 _ => None,

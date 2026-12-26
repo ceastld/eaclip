@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.32.28"
+version = "0.33.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.90"
@@ -145,7 +145,7 @@ lto = "thin"
 codegen-units = 1
 panic = "unwind"
 
-# Local link-size probe. Keep Clip panic recovery and RaiShot CPU-intensive codecs.
+# Windows x64 融合版保留宿主的异常恢复与截图编解码热点优化。
 [profile.fusion]
 inherits = "release"
 opt-level = "s"

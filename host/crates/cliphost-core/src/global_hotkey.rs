@@ -10,7 +10,12 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::clipboard::is_headless;
+use crate::{clipboard::is_headless, settings_form::GlobalHotkeys};
+
+#[path = "shortcut_catalog.rs"]
+mod catalog;
+pub use catalog::{shortcut, Command, Recording, Shortcut, SHORTCUTS};
+pub(crate) use catalog::{changes, command_for_id};
 
 pub const HOTKEY_ID_CLIP_TOGGLE: i32 = 1;
 pub const HOTKEY_ID_FAVOR_TOGGLE: i32 = 2;
@@ -224,6 +229,9 @@ fn display_key(canonical: &str) -> &str {
         "OemPeriod" => ".",
         "OemQuestion" => "/",
         "Space" => "Space",
+        "Return" => "Enter",
+        "Back" => "Backspace",
+        "PrintScreen" => "PrtSc",
         "D0" => "0",
         "D1" => "1",
         "D2" => "2",
@@ -262,18 +270,19 @@ fn parse_key_token(token: &str) -> Option<(&'static str, u32)> {
 fn alias_key(token: &str) -> Option<(&'static str, u32)> {
     match token.to_ascii_lowercase().as_str() {
         "`" | "backquote" | "oem_3" | "tilde" | "grave" => Some(("Oem3", 0xC0)),
-        "minus" => Some(("OemMinus", 0xBD)),
-        "equal" => Some(("OemPlus", 0xBB)),
-        "bracketleft" => Some(("OemOpenBrackets", 0xDB)),
-        "bracketright" => Some(("OemCloseBrackets", 0xDD)),
-        "backslash" => Some(("OemPipe", 0xDC)),
-        "semicolon" => Some(("OemSemicolon", 0xBA)),
-        "quote" => Some(("OemQuotes", 0xDE)),
-        "comma" => Some(("OemComma", 0xBC)),
-        "period" => Some(("OemPeriod", 0xBE)),
-        "slash" => Some(("OemQuestion", 0xBF)),
+        "-" | "minus" => Some(("OemMinus", 0xBD)),
+        "=" | "equal" => Some(("OemPlus", 0xBB)),
+        "[" | "bracketleft" => Some(("OemOpenBrackets", 0xDB)),
+        "]" | "bracketright" => Some(("OemCloseBrackets", 0xDD)),
+        "\\" | "backslash" => Some(("OemPipe", 0xDC)),
+        ";" | "semicolon" => Some(("OemSemicolon", 0xBA)),
+        "'" | "quote" => Some(("OemQuotes", 0xDE)),
+        "," | "comma" => Some(("OemComma", 0xBC)),
+        "." | "period" => Some(("OemPeriod", 0xBE)),
+        "/" | "slash" => Some(("OemQuestion", 0xBF)),
         "space" => Some(("Space", 0x20)),
         "enter" | "return" => Some(("Return", 0x0D)),
+        "printscreen" | "print_screen" | "prtsc" | "snapshot" => Some(("PrintScreen", 0x2C)),
         "escape" | "esc" => Some(("Escape", 0x1B)),
         "tab" => Some(("Tab", 0x09)),
         "backspace" => Some(("Back", 0x08)),
@@ -397,58 +406,33 @@ pub fn plan_bindings(
     use_win_v: bool,
     listener_ready: bool,
 ) -> Vec<BindingStatus> {
-    let mut seen = Vec::<String>::new();
-    let mut statuses = Vec::with_capacity(5);
-    statuses.push(plan_register_binding(
-        HOTKEY_ID_CLIP_TOGGLE,
-        "HotkeyClipToggle",
-        "显示/隐藏剪贴板窗口",
-        clip_toggle,
-        &mut seen,
-        listener_ready,
-    ));
-    statuses.push(plan_register_binding(
-        HOTKEY_ID_FAVOR_TOGGLE,
-        "HotkeyFavorToggle",
-        "收藏面板",
-        favor_toggle,
-        &mut seen,
-        listener_ready,
-    ));
-    statuses.push(plan_quick_paste_binding(quick_paste, &mut seen));
-    if use_win_v {
-        statuses.push(plan_register_binding(
-            HOTKEY_ID_WIN_V,
-            "UseWinVShortcut",
-            "Win+V 打开剪贴板",
-            WIN_V_CHORD,
-            &mut seen,
-            listener_ready,
-        ));
-    } else {
-        statuses.push(BindingStatus {
-            config_key: "UseWinVShortcut".into(),
-            label: "Win+V 打开剪贴板".into(),
-            chord: String::new(),
-            state: BindingState::Disabled,
-            message: "Win+V 打开剪贴板已关闭。".into(),
-        });
-    }
-    // Keep existing bindings first so adding Super Menu cannot disable an
-    // established clipboard, favorites, quick paste or Win+V binding.
-    statuses.push(plan_register_binding(
-        HOTKEY_ID_SUPER_MENU,
-        "HotkeySuperMenu",
-        "超级菜单",
-        super_menu,
-        &mut seen,
-        listener_ready,
-    ));
-    statuses
+    let config = GlobalHotkeys {
+        hotkey_show_clipboard: clip_toggle.into(),
+        hotkey_favor_toggle: favor_toggle.into(),
+        hotkey_quick_paste: quick_paste.into(),
+        hotkey_super_menu: super_menu.into(),
+        #[cfg(feature = "fusion")]
+        capture_shortcuts: Default::default(),
+    };
+    plan_configured_bindings(&config, use_win_v, listener_ready)
+}
+
+pub(crate) fn plan_configured_bindings(
+    config: &GlobalHotkeys,
+    use_win_v: bool,
+    listener_ready: bool,
+) -> Vec<BindingStatus> {
+    let mut seen = Vec::new();
+    SHORTCUTS.iter().map(|entry| {
+        let chord = entry.chord(config, use_win_v);
+        if entry.command == Command::QuickPaste {
+            return plan_quick_paste_binding(chord, &mut seen);
+        }
+        plan_register_binding(entry.key, entry.label.0, chord, &mut seen, listener_ready)
+    }).collect()
 }
 
 fn plan_register_binding(
-    _id: i32,
     config_key: &str,
     label: &str,
     chord: &str,
@@ -576,13 +560,7 @@ pub fn apply_win32_results(statuses: &mut [BindingStatus], results: &[(i32, i32)
 }
 
 fn native_id_for(config_key: &str) -> Option<i32> {
-    match config_key {
-        "HotkeyClipToggle" => Some(HOTKEY_ID_CLIP_TOGGLE),
-        "HotkeyFavorToggle" => Some(HOTKEY_ID_FAVOR_TOGGLE),
-        "UseWinVShortcut" => Some(HOTKEY_ID_WIN_V),
-        "HotkeySuperMenu" => Some(HOTKEY_ID_SUPER_MENU),
-        _ => None,
-    }
+    shortcut(config_key)?.native_id()
 }
 
 pub fn natives_to_register(statuses: &[BindingStatus]) -> Vec<(i32, u32, u32)> {
@@ -592,10 +570,9 @@ pub fn natives_to_register(statuses: &[BindingStatus]) -> Vec<(i32, u32, u32)> {
         .filter_map(|s| {
             let id = native_id_for(&s.config_key)?;
             let (mods, vk) = try_to_native(&s.chord)?;
-            // One key press opens one menu session, even when the key is held.
-            // Preserve the existing repeat behavior of every other binding.
-            let flags = mods.native_flags()
-                | if id == HOTKEY_ID_SUPER_MENU { MOD_NOREPEAT } else { 0 };
+            // Only the three legacy clipboard/favorites shortcuts repeat.
+            let repeat = matches!(id, HOTKEY_ID_CLIP_TOGGLE | HOTKEY_ID_FAVOR_TOGGLE | HOTKEY_ID_WIN_V);
+            let flags = mods.native_flags() | if repeat { 0 } else { MOD_NOREPEAT };
             Some((id, flags, vk))
         })
         .collect()
@@ -639,25 +616,19 @@ pub fn changed_config_keys(
     next_win_v: bool,
     form_id: &str,
 ) -> Vec<String> {
-    let mut keys = Vec::new();
-    if form_id == "quickPaste" && normalize(prev_qp) != normalize(next_qp) {
-        keys.push("HotkeyQuickPaste".into());
-    }
-    if form_id == "trigger" || form_id == "hotkeys" {
-        if normalize(prev_clip) != normalize(next_clip) {
-            keys.push("HotkeyClipToggle".into());
-        }
-        if normalize(prev_favor) != normalize(next_favor) {
-            keys.push("HotkeyFavorToggle".into());
-        }
-        if normalize(prev_super_menu) != normalize(next_super_menu) {
-            keys.push("HotkeySuperMenu".into());
-        }
-        if previous_win_v != next_win_v {
-            keys.push("UseWinVShortcut".into());
-        }
-    }
-    keys
+    let config = |clip: &str, favor: &str, qp: &str, menu: &str| GlobalHotkeys {
+        hotkey_show_clipboard: clip.into(),
+        hotkey_favor_toggle: favor.into(),
+        hotkey_quick_paste: qp.into(),
+        hotkey_super_menu: menu.into(),
+        #[cfg(feature = "fusion")]
+        capture_shortcuts: Default::default(),
+    };
+    changes(
+        &config(prev_clip, prev_favor, prev_qp, prev_super_menu),
+        &config(next_clip, next_favor, next_qp, next_super_menu),
+        previous_win_v, next_win_v, form_id,
+    )
 }
 
 pub fn quick_paste_enabled(statuses: &[BindingStatus]) -> bool {
@@ -667,10 +638,10 @@ pub fn quick_paste_enabled(statuses: &[BindingStatus]) -> bool {
 }
 
 pub fn verb_line_for_id(id: i32) -> Option<&'static str> {
-    match id {
-        HOTKEY_ID_CLIP_TOGGLE | HOTKEY_ID_WIN_V => Some("clip toggle"),
-        HOTKEY_ID_FAVOR_TOGGLE => Some("favor show_or_hide"),
-        HOTKEY_ID_SUPER_MENU => Some("menu super"),
+    match command_for_id(id)? {
+        Command::Clipboard | Command::WinV => Some("clip toggle"),
+        Command::Favorites => Some("favor show_or_hide"),
+        Command::SuperMenu => Some("menu super"),
         _ => None,
     }
 }

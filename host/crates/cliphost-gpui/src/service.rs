@@ -323,26 +323,28 @@ impl NativeHost {
             // producer runs before this task starts waiting.
             wakeup.notify_one();
             loop {
-                let mut show = false;
+                let mut show = None;
                 tokio::select! {
                     _ = wakeup.notified() => {}
                     activation = activations.recv(), if activations_open => {
-                        show = activation.is_some();
-                        activations_open = show;
+                        show = activation;
+                        activations_open = show.is_some();
                     }
                 }
                 // Coalesce repeated launches, keeping the async receive live
                 // if more arrive while the blocking flush owns the host lock.
                 for _ in 0..64 {
                     match activations.try_recv() {
-                        Ok(()) => show = true,
+                        Ok(target) => show = Some(target),
                         Err(_) => break,
                     }
                 }
                 let state = event_state.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    if show {
-                        state.host.request_show();
+                    match show {
+                        Some(crate::instance::Activation::Clipboard) => state.host.request_show(),
+                        Some(crate::instance::Activation::Workspace) => state.host.show_web_route("/main/home"),
+                        None => {}
                     }
                     flush_host_events(&state);
                 })

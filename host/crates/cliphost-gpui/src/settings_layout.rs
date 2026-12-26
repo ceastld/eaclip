@@ -47,8 +47,12 @@ impl Term {
 fn layout() -> &'static Layout {
     static LAYOUT: OnceLock<Layout> = OnceLock::new();
     LAYOUT.get_or_init(|| {
-        serde_json::from_str(include_str!("../../../../ui-design/settings-layout.json"))
-            .expect("valid built-in settings layout")
+        let mut layout: Layout = serde_json::from_str(include_str!("../../../../ui-design/settings-layout.json"))
+            .expect("valid built-in settings layout");
+        if let Some(sections) = layout.sections.get_mut("trigger") {
+            sections.retain(|section| section.anchor.as_deref() != Some("capture") || cfg!(feature = "fusion"));
+        }
+        layout
     })
 }
 
@@ -120,6 +124,7 @@ fn groups<'a>(
         .filter(|field| {
             let key = field["key"].as_str().unwrap_or_default();
             !(page == "menu_global" && key == "ShowSettingItem")
+                && !(standalone && super::settings_triggers::moved_to_trigger(page, key))
                 && search.is_none_or(|keys| keys.contains(key))
         })
         .collect();
@@ -171,12 +176,16 @@ fn groups<'a>(
 
 impl SettingsForm {
     pub(super) fn groups(&self) -> Vec<Group<'_>> {
-        groups(
+        let mut groups = groups(
             &self.config_id,
             &self.fields,
             self.standalone_window && !self.compact,
             self.search_keys.as_ref(),
-        )
+        );
+        if self.show_trigger_tabs() {
+            groups.retain(|group| self.trigger_tab.matches(group.anchor));
+        }
+        groups
     }
 
     pub(super) fn group_open(&self, group: &Group) -> bool {
@@ -436,6 +445,7 @@ mod tests {
             assert_eq!(
                 keys.len(),
                 fields.len() - usize::from(page == "menu_global")
+                    - if page == "quickPaste" { 2 } else { 0 }
             );
             assert!(!keys.contains(&"ShowSettingItem"));
             assert_eq!(keys.len(), keys.iter().collect::<HashSet<_>>().len());

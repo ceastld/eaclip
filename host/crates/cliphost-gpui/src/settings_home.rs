@@ -6,6 +6,10 @@ use super::*;
 use cliphost_core::alinko::{Account, AccountState, Error as AccountError};
 use gpui::{ClipboardItem, Div, EventEmitter};
 
+#[cfg(feature = "fusion")]
+#[path = "fusion_home.rs"]
+mod fusion_home;
+
 /// Asks SettingsWindow to open another page through its save/leave barrier.
 pub(super) enum HomeEvent {
     Open(&'static str),
@@ -34,6 +38,7 @@ pub(super) struct HomeSettingsPage {
     _watch: Task<()>,
 }
 
+#[cfg(not(feature = "fusion"))]
 const QUICK_OPEN: [(&str, &str, &str, &str); 8] = [
     ("clipboard", "剪贴板", "Clipboard", "clipboard"),
     ("panel", "超级面板", "Panel", "star"),
@@ -203,6 +208,17 @@ impl HomeSettingsPage {
 
     fn host_command(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.command(json!({"kind": "mainHostCommand", "command": command}), window, cx);
+    }
+
+    fn quick_open(&mut self, menu: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match menu {
+            "clipboard" => self.host_command("openClipboard", window, cx),
+            "panel" => self.host_command("openPanel", window, cx),
+            _ => {
+                let menu = if menu == "clipboardMenu" { "clipboard" } else { menu };
+                self.command(json!({"kind": "mainHostCommand", "command": "openMenu", "menu": menu}), window, cx);
+            }
+        }
     }
 
     fn copy_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -557,6 +573,10 @@ impl Render for HomeSettingsPage {
         let s = self.tokens.settings.clone();
         let palette = self.palette.unwrap_or_else(|| SettingsPalette::new(&t));
         let version = self.version();
+        #[cfg(feature = "fusion")]
+        let badge = tr("融合版", "Fusion");
+        #[cfg(not(feature = "fusion"))]
+        let badge = tr("剪贴板监听中", "Capturing");
         let header = rsx! {
             <div w_full flex_none flex flex_wrap items_center justify_between gap={px(8.0)}>
                 <div flex items_center flex_wrap gap={px(10.0)}>
@@ -566,12 +586,13 @@ impl Render for HomeSettingsPage {
                         bg={color(&t.accent).opacity(0.12)} text_size={px(11.0)}
                         text_color={color(&t.accent)}>
                         <div size={px(6.0)} rounded_full bg={color(&t.accent)} />
-                        {tr("剪贴板监听中", "Capturing")}
+                        {badge}
                     </div>
                 </div>
                 {self.account_actions(&t, palette, cx)}
             </div>
         };
+        #[cfg(not(feature = "fusion"))]
         let tiles = rsx! { <div w_full flex flex_wrap gap={px(8.0)} /> }
             .child(self.tile("clipboard", "clipboard", tr("剪贴板设置", "Clipboard settings"),
                 tr("调整粘贴方式、历史上限和列表显示", "Adjust pasting, history and list display"), &t, palette)
@@ -584,6 +605,7 @@ impl Render for HomeSettingsPage {
                 .on_click(cx.listener(|this, _, _, cx| if !this.leave_locked { cx.emit(HomeEvent::Open(UPDATE_PAGE)) })));
 
         // Wrap in groups of four so the last shortcut never occupies a row by itself.
+        #[cfg(not(feature = "fusion"))]
         let launch = rsx! { <div w_full flex flex_wrap gap={px(2.0)} p={px(4.0)} /> }
             .children(QUICK_OPEN.chunks(4).map(|group| {
                 let shortcuts = group.iter().map(|&(menu, zh, en, icon)| {
@@ -605,12 +627,7 @@ impl Render for HomeSettingsPage {
                         .hover(|style| style.bg(palette.control_hover))
                         .child(svg().path(self.icon(icon)).size(px(18.0)).text_color(color(&t.text_secondary)))
                         .child(tr(zh, en))
-                        .on_click(cx.listener(move |this, _, window, cx| match menu {
-                            "clipboard" => this.host_command("openClipboard", window, cx),
-                            "panel" => this.host_command("openPanel", window, cx),
-                            "clipboardMenu" => this.command(json!({"kind": "mainHostCommand", "command": "openMenu", "menu": "clipboard"}), window, cx),
-                            _ => this.command(json!({"kind": "mainHostCommand", "command": "openMenu", "menu": menu}), window, cx),
-                        }))
+                        .on_click(cx.listener(move |this, _, window, cx| this.quick_open(menu, window, cx)))
                 });
                 div().flex_1().min_w_0().flex_basis(px(300.)).flex().gap(px(2.)).children(shortcuts)
             }));
@@ -686,7 +703,7 @@ impl Render for HomeSettingsPage {
                 .child(self.button("home-copy-log", tr("复制日志", "Copy log"), false, &t, palette)
                     .on_click(cx.listener(|this, _, window, cx| this.copy_log(window, cx))))
                 .into_any_element()),
-            row(tr("重启或退出剪贴板", "Restart or quit EaClip"), rsx! { <div flex flex_wrap justify_end gap={px(6.0)} /> }
+            row(tr("重启或退出 EaClip", "Restart or quit EaClip"), rsx! { <div flex flex_wrap justify_end gap={px(6.0)} /> }
                 .child(self.button("home-restart", tr("重启", "Restart"), false, &t, palette)
                     .on_click(cx.listener(|this, _, window, cx| this.host_command("restart", window, cx))))
                 .child(self.button("home-exit", tr("退出", "Exit"), true, &t, palette)
@@ -694,16 +711,20 @@ impl Render for HomeSettingsPage {
                 .into_any_element()),
         ], &s, palette);
 
-        rsx! { <div w_full min_w_0 flex_none flex flex_col gap={px(20.0)} text_color={color(&t.text)} /> }
-            .child(div().w_full().min_w_0().flex_none().flex().flex_col().gap(px(12.))
-                .child(header)
-                .child(self.cloud_card(&t, palette, cx)))
+        let top = div().w_full().min_w_0().flex_none().flex().flex_col().gap(px(12.)).child(header);
+        #[cfg(feature = "fusion")]
+        let top = top.child(self.workspace(&t, palette, cx));
+        let page = rsx! { <div w_full min_w_0 flex_none flex flex_col gap={px(20.0)} text_color={color(&t.text)} /> }
+            .child(top.child(self.cloud_card(&t, palette, cx)))
             .children(self.message.as_ref().map(|(error, message)| {
                 widgets::note(message.clone(), palette).text_color(color(if *error { &t.error } else { &t.accent }))
-            }))
+            }));
+        #[cfg(not(feature = "fusion"))]
+        let page = page
             .child(tiles)
             .child(widgets::section(tr("快捷打开", "Quick open"), &s, &t)
-                .child(widgets::card([launch.into_any_element()], &s, palette)))
+                .child(widgets::card([launch.into_any_element()], &s, palette)));
+        page
             .child(widgets::section(tr("托盘与关闭", "Tray & close"), &s, &t).child(behavior))
             .child(widgets::section(tr("程序管理", "App"), &s, &t).child(runtime))
     }

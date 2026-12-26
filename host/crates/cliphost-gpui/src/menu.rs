@@ -36,9 +36,13 @@ pub struct MenuAction {
 
 impl MenuAction {
     pub(crate) fn raishot_rows() -> [MenuEntry; 3] {
+        #[cfg(feature = "fusion")]
+        let (pin, edit) = (tr("贴到屏幕", "Pin to screen"), tr("标注图片", "Annotate image"));
+        #[cfg(not(feature = "fusion"))]
+        let (pin, edit) = (tr("RaiShot 贴图", "Pin with RaiShot"), tr("用 RaiShot 编辑", "Edit with RaiShot"));
         [
-            Self::row("raishot-pin", tr("RaiShot 贴图", "Pin with RaiShot")),
-            Self::row("raishot-edit", tr("用 RaiShot 编辑", "Edit with RaiShot")),
+            Self::row("raishot-pin", pin),
+            Self::row("raishot-edit", edit),
             Self::row("raishot-ocr", tr("识别文字并收藏…", "Recognize and save text…")),
         ]
     }
@@ -80,6 +84,10 @@ impl MenuAction {
     }
 
     fn icon(&self) -> Option<&'static str> {
+        #[cfg(feature = "fusion")]
+        if let Some(tool) = crate::fusion_tools::menu_tool(self.key) {
+            return Some(tool.icon);
+        }
         if self.key == "pin-toggle" && self.is_unpin() {
             return Some("unpin-top");
         }
@@ -103,6 +111,7 @@ impl MenuAction {
             "scroll-top" => "level-up",
             // Favorites 「添加」 menu (DESIGN 2026-10-14) and panel add tiles.
             "add-clipboard" => "clipboard",
+            "raishot-ocr" if cfg!(feature = "fusion") => "ocr",
             "add-text" | "raishot-ocr" => "text",
             "add-batch-text" => "list",
             "add-files" => "file",
@@ -619,6 +628,13 @@ mod tests {
 
     #[test]
     fn raishot_rows_keep_distinct_labels_icons_and_commands() {
+        #[cfg(feature = "fusion")]
+        let expected = [
+            ("pin", "pin", tr("贴到屏幕", "Pin to screen")),
+            ("edit", "edit", tr("标注图片", "Annotate image")),
+            ("ocr", "ocr", tr("识别文字并收藏…", "Recognize and save text…")),
+        ];
+        #[cfg(not(feature = "fusion"))]
         let expected = [
             ("pin", "pin", tr("RaiShot 贴图", "Pin with RaiShot")),
             ("edit", "edit", tr("用 RaiShot 编辑", "Edit with RaiShot")),

@@ -50,6 +50,8 @@ pub mod favor_menu;
 pub mod fa_vector;
 pub mod fifo;
 pub mod global_hotkey;
+#[cfg(feature = "fusion")]
+pub mod fusion;
 pub mod file_dialog_locate;
 pub mod file_dialog_pick;
 mod color_dialog_pick;

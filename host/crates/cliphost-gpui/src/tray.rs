@@ -94,10 +94,18 @@ mod win {
     const HELP: usize = 7;
     const SUPER_MENU: usize = 8;
     const LAN_SHARE: usize = 9;
+    #[cfg(feature = "fusion")]
+    const TRIGGERS: usize = 10;
+    #[cfg(feature = "fusion")]
+    const FIRST_TOOL: usize = 20;
     const LANGUAGE_TIMER: usize = 1;
 
     fn tooltip() -> &'static str {
-        tr("EaClip · 剪贴板", "EaClip · Clipboard")
+        #[cfg(feature = "fusion")]
+        let text = tr("EaClip 融合版 · 剪贴板与截图", "EaClip Fusion · Clipboard & Capture");
+        #[cfg(not(feature = "fusion"))]
+        let text = tr("EaClip · 剪贴板", "EaClip · Clipboard");
+        text
     }
 
     struct TrayState {
@@ -264,6 +272,33 @@ mod win {
         DefWindowProcW(hwnd, message, wp, lp)
     }
 
+    #[cfg(feature = "fusion")]
+    unsafe fn append_capture_tools(menu: HMENU, host: &HostState) -> Result<(), String> {
+        let statuses = host.hotkey_binding_statuses();
+        let tools = crate::fusion_tools::TOOLS;
+        let label = |text: &str| text.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+        let capture = label(&tools[0].label(&statuses, "\t"));
+        AppendMenuW(menu, MF_STRING, FIRST_TOOL, PCWSTR(capture.as_ptr()))
+            .map_err(|error| error.to_string())?;
+        let more = label(tr("截图与录屏", "Capture tools"));
+        let submenu = CreatePopupMenu().map_err(|error| error.to_string())?;
+        // Attach first: DestroyMenu on the parent will also clean up this
+        // submenu if appending any of its children fails.
+        if let Err(error) = AppendMenuW(menu, MF_POPUP, submenu.0 as usize, PCWSTR(more.as_ptr())) {
+            let _ = DestroyMenu(submenu);
+            return Err(error.to_string());
+        }
+        for (index, tool) in tools.into_iter().enumerate().skip(1) {
+            if matches!(tool.action, "pin" | "settings") {
+                AppendMenuW(submenu, MF_SEPARATOR, 0, None).map_err(|error| error.to_string())?;
+            }
+            let item = label(&tool.label(&statuses, "\t"));
+            AppendMenuW(submenu, MF_STRING, FIRST_TOOL + index, PCWSTR(item.as_ptr()))
+                .map_err(|error| error.to_string())?;
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, None).map_err(|error| error.to_string())
+    }
+
     unsafe fn show_menu(hwnd: HWND, state: &TrayState) -> Result<(), String> {
         set_language(state.host.ui_language());
         // The native menu lives on this worker, outside GPUI's themed windows.
@@ -288,12 +323,18 @@ mod win {
                 (FAVORITES, "收藏", "Favorites"),
                 (SUPER_MENU, "超级菜单", "Super menu"),
                 (LAN_SHARE, "设备互传", "Device sharing"),
+                #[cfg(feature = "fusion")]
+                (TRIGGERS, "快捷键与唤起", "Shortcuts & triggers"),
                 (SETTINGS, "设置", "Settings"),
                 (HELP, "帮助", "Help"),
             ] {
                 let label: Vec<u16> = tr(zh, en).encode_utf16().chain(Some(0)).collect();
                 AppendMenuW(menu, MF_STRING, id, PCWSTR(label.as_ptr()))
                     .map_err(|error| error.to_string())?;
+                #[cfg(feature = "fusion")]
+                if id == SHOW {
+                    append_capture_tools(menu, &state.host)?;
+                }
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, None).map_err(|error| error.to_string())?;
             let exit: Vec<u16> = tr("退出", "Exit").encode_utf16().chain(Some(0)).collect();
@@ -315,6 +356,16 @@ mod win {
             )
             .0 as usize;
             let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            #[cfg(feature = "fusion")]
+            if let Some(tool) = action.checked_sub(FIRST_TOOL).and_then(|index| crate::fusion_tools::TOOLS.get(index).copied()) {
+                // A screenshot doesn't require a paste destination. An elevated
+                // foreground may refuse activation without blocking capture.
+                if IsWindow(Some(foreground)).as_bool() {
+                    let _ = SetForegroundWindow(foreground);
+                }
+                state.host.notify_accessibility_foreground();
+                return state.host.launch_fusion(tool.action);
+            }
             if action != EXIT {
                 if foreground.0 as isize == external {
                     if let Some(target) = target {
@@ -342,6 +393,8 @@ mod win {
                 MAIN => state.host.show_web_route("/main/home"),
                 SUPER_MENU => state.host.request_super_menu()?,
                 LAN_SHARE => state.host.show_web_route("/main/lan"),
+                #[cfg(feature = "fusion")]
+                TRIGGERS => state.host.show_web_route("/main/settings/trigger"),
                 SETTINGS => state.host.show_web_route("/main/settings"),
                 HELP => state.host.show_web_route("/main/docs"),
                 HIDE => {

@@ -4101,7 +4101,12 @@ impl NativeFavoritesView {
                     })),
             )
             .child(
-                button("favorite-settings", "gear", false, tr("设置（含帮助与关于）", "Settings (help and about)"))
+                button("favorite-settings", "gear", false, crate::view::settings_tip(tr("设置（含帮助与关于）", "Settings (help and about)")))
+                    .when(cfg!(feature = "fusion"), |button| button
+                        .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.host.show_web_route("/main/settings/trigger");
+                        })))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(FavoritesEvent::OpenSettings))),
             )
             .into_any_element()

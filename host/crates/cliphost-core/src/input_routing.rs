@@ -389,6 +389,15 @@ impl HostState {
             inner.vv_tab_pending = None;
             inner.vv_tab_generation = inner.vv_tab_generation.wrapping_add(1);
         }
+        // Pass the candidate through to the focused recorder instead of opening
+        // Quick paste or starting a vv prefix. Existing sessions still own release.
+        if inner.qp.machine.phase == QuickPastePhase::Idle
+            && !inner.qp.mouse.is_held()
+            && inner.shortcut_recorder.upgrade().is_some_and(|r| r.active(foreground))
+        {
+            self.input_cancel_text_instruction(inner);
+            return false;
+        }
         // Only keys passed to the foreground app may form its vv/vvv prefix.
         // In particular, letters used for no-focus search never reached it.
         let swallowed =
