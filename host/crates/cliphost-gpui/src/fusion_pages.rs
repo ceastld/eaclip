@@ -35,7 +35,7 @@ macro_rules! page {
 pub(super) const PAGES: &[Page] = &[
     page!("gallery","shot-gallery","image","图库","Library","截图历史 图片库 录屏 视频 查看器 多选 筛选 最近 截屏 媒体 相册 library history capture recording video image viewer"),
     page!("pins","shot-pins","pins","贴图管理","Pins","贴图 分组 穿透 恢复 锁定 重新打开 贴图工作区 显示器 pin groups workspace restore"),
-    page!("tools","shot-tools","grid","图片工具","Image tools","图片 对照 比较 拼图 拼接 转 PDF 批量导出 分割 取色 测量 识别条码 生成二维码 转 GIF 打开图片 视频 compare stitch split export merge barcode QR code measure"),
+    page!("tools","shot-gallery","grid","图片工具","Image tools","图片 对照 比较 拼图 拼接 转 PDF 批量导出 分割 取色 测量 识别条码 生成二维码 转 GIF 打开图片 视频 compare stitch split export merge barcode QR code measure"),
     page!("quick-actions","trigger","play","动作流程","Action flows","快捷动作 动作快捷键 快捷动作快捷键 快捷动作热键 动作绑定 按键 录入 组合键 quick action shortcuts hotkeys bindings 自定义 编辑动作 采集方式 输出步骤 截图配方 识别并复制 快速保存 运行 quick action workflow recipe editor"),
     page!("capture","shot-capture","capture","截图与标注","Capture","截图与标注 框选 放大镜 辅助线 自动吸附 完成动作 双击 编辑 capture selection magnifier annotation finish"),
     page!("pin","shot-capture","pin","贴图","Pinning","贴图设置 边框 阴影 贴图比例 缩放 启动恢复 pinning restore zoom border shadow"),

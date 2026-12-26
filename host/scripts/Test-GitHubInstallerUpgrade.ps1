@@ -41,6 +41,25 @@ $null = New-Item -ItemType Directory -Path $stage
 $currentDir = Join-Path $stage 'Custom EaClip'
 $formerDir = Join-Path $stage 'Older EaClip'
 $shell = New-Object -ComObject WScript.Shell
+$shellApp = New-Object -ComObject Shell.Application
+
+function Get-FormerShortcutTarget {
+    $item = $shellApp.NameSpace($menu).ParseName([IO.Path]::GetFileName($oldLink))
+    if (!$item -or !$item.IsLink) { throw 'The previous shortcut is missing or invalid.' }
+    $item.GetLink.Path
+}
+
+function Set-FormerShortcutFixture([string]$Target, [bool]$Overwrite) {
+    # WScript.Shell 在英文系统中会把中文名转换成问号。用 ASCII 临时名生成，
+    # 再由 Unicode 文件 API 写入测试目录中的旧名称，并从最终名称核对目标。
+    $source = Join-Path $stage 'shortcut-fixture.lnk'
+    $fixture = $shell.CreateShortcut($source)
+    $fixture.TargetPath = $Target
+    $fixture.Save()
+    [IO.File]::Copy($source, $oldLink, $Overwrite)
+    if ((Get-FormerShortcutTarget) -ine $Target) { throw 'Unexpected target in shortcut fixture.' }
+}
+
 $compiler = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
 if (!$compiler) { $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe' }
 
@@ -131,21 +150,20 @@ Install-PreviousVersion 'eaclip.Fusion' 'EaClip 融合版' $formerDir '--backgro
 if ((Get-TestStartup) -cne $oldCommand) { throw 'Original startup command fixture missing.' }
 $oldDigest = (Get-FileHash -LiteralPath $oldExe).Hash
 if (!(Test-Path -LiteralPath $oldLink)) { throw 'Previous shortcut fixture missing.' }
+if ((Get-FormerShortcutTarget) -ine $oldExe) { throw 'Previous shortcut fixture points to the wrong executable.' }
 Assert-Installation $official $currentDir
 if ((Get-TestStartup) -cne $newCommand) { throw 'Existing startup did not follow the upgraded installation.' }
-if ((Get-FileHash -LiteralPath $oldExe).Hash -cne $oldDigest -or (Test-Path -LiteralPath $oldLink) -or
-    (Get-ItemProperty -LiteralPath $former).DisplayVersion -cne '0.1.0') { throw 'Wrong upgrade target with both products installed.' }
+if ((Get-FileHash -LiteralPath $oldExe).Hash -cne $oldDigest) { throw 'The previous executable changed during the official upgrade.' }
+if ((Get-ItemProperty -LiteralPath $former).DisplayVersion -cne '0.1.0') { throw 'The previous installation registration changed.' }
+if (Test-Path -LiteralPath $oldLink) { throw "Stale shortcut after the official upgrade. Target $(Get-FormerShortcutTarget)" }
 Uninstall-TestCopy $currentDir $official
 
 # 同名链接指向其他文件时必须保留。再次升级时验证本软件自己的旧入口会被清理。
 $unrelated = Join-Path $stage 'marker.txt'
-$shortcut = $shell.CreateShortcut($oldLink)
-$shortcut.TargetPath = $unrelated
-$shortcut.Save()
+Set-FormerShortcutFixture $unrelated $false
 Assert-Installation $former $formerDir
-if ($shell.CreateShortcut($oldLink).TargetPath -ine $unrelated) { throw 'Unrelated shortcut changed.' }
-$shortcut.TargetPath = $oldExe
-$shortcut.Save()
+if ((Get-FormerShortcutTarget) -ine $unrelated) { throw 'Unrelated shortcut changed.' }
+Set-FormerShortcutFixture $oldExe $true
 Assert-Installation $former $formerDir
 if ((Test-Path -LiteralPath $oldLink) -or (Test-Path -LiteralPath $official) -or (Test-Path -LiteralPath (Join-Path $default 'cliphost-app.exe'))) {
     throw 'Upgrade created a duplicate installation or left a stale shortcut.'

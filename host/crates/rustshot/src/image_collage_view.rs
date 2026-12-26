@@ -41,7 +41,7 @@ enum Layout {
     Grid,
 }
 
-const MAX_SOURCES: usize = 128;
+pub(crate) const MAX_SOURCES: usize = 128;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActivityKind {

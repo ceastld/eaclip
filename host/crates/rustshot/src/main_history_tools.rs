@@ -3,7 +3,7 @@
 use super::{widgets, SettingsView};
 use crate::{
     library::{Item, PinState, Source},
-    tool_registry::{self, Availability, Selection, ToolId},
+    tool_registry::{self, Selection, ToolId},
     toolbar_icons::{self, Icon},
     tray_request::{self, Request},
 };
@@ -19,11 +19,11 @@ use std::{
     },
 };
 
-/// 同一份菜单可从工具栏、详情栏或底部操作条展开，各自锚在自己的按钮上。
+/// 顶部用于挑图，选中后的操作条与右键菜单共用相同的工具规则。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MenuOrigin {
     Toolbar,
-    Detail,
+    Context,
     Bar,
     /// 顶栏“新建 ▾”，不是工具菜单，但与它共用同一个展开状态，两者不会同时打开。
     New,
@@ -43,6 +43,7 @@ pub(super) struct Pick {
 pub(super) struct ToolState {
     pub(super) pick: Option<Pick>,
     pub(super) menu: Option<MenuOrigin>,
+    pub(super) context_position: gpui::Point<gpui::Pixels>,
     /// 单图工具打开前的后台解码；新的打开或关窗即取消。
     loading: Option<Arc<AtomicBool>>,
 }
@@ -292,9 +293,13 @@ impl SettingsView {
 
     pub(super) fn history_selection(&self) -> Selection {
         let chosen = self.history_chosen();
+        let images = chosen.iter().filter(|item| is_image(item)).count();
+        let recordings = chosen.iter().filter(|item| is_recording(item)).count();
+        let count = chosen.len().max(self.history.chosen.len());
         Selection {
-            images: chosen.iter().filter(|item| is_image(item)).count(),
-            recordings: chosen.iter().filter(|item| is_recording(item)).count(),
+            images,
+            recordings,
+            unavailable: count - images - recordings,
         }
     }
 
@@ -376,9 +381,14 @@ impl SettingsView {
             .map(|item| item.key.clone())
             .collect();
         if let Some(tool) = pick {
-            keys.truncate(tool.limit());
+            keys.truncate(self.history_pick_limit(tool));
             self.history.selected = keys.last().cloned();
-        } else if self.history.selected.is_none() {
+        } else if self
+            .history
+            .selected
+            .as_ref()
+            .is_none_or(|key| !keys.contains(key))
+        {
             self.history.selected = keys.first().cloned();
         }
         self.history.chosen = keys;
@@ -386,55 +396,43 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// 宿主的工具页和图库菜单复用同一份工具注册表与选区逻辑。
-    pub(super) fn history_tools_palette(
-        &self,
-        width: f32,
-        inset: f32,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let palette = crate::theme::palette(cx);
-        let surface = widgets::surface(cx);
-        let columns = if width < 520. { 2 } else { 4 };
-        let tools: Vec<_> = tool_registry::MENU.into_iter().flatten().collect();
-        let mut group = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .flex_shrink_0()
-            .px(px(inset))
-            .pb_3();
-        for row in tools.chunks(columns) {
-            let mut line = div().flex().gap_2();
-            for &tool in row {
-                let button = div()
-                    .id(SharedString::from(format!("gallery-tool-{}", tool.id())))
-                    .flex_1()
-                    .min_w(px(0.))
-                    .h(px(if columns == 2 { 32. } else { 40. }))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(surface.line))
-                    .bg(rgb(surface.raised))
-                    .text_color(rgb(palette.foreground))
-                    .text_size(px(13.))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(rgb(palette.hover)).border_color(rgb(palette.accent)))
-                    .child(toolbar_icons::action(tool.icon(), palette.accent).size(px(16.)))
-                    .child(div().min_w(px(0.)).text_ellipsis().child(tool.title()))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        window.focus(&view.history.focus);
-                        view.history_tool(tool, cx);
-                    }));
-                line = line.child(button);
-            }
-            group = group.child(line);
+    // The workbench tools shortcut opens the gallery's picker once. A selection
+    // keeps its own contextual actions instead of being silently replaced.
+    #[cfg(feature = "embedded-host")]
+    pub(crate) fn history_open_tools(&mut self) {
+        if self.history.tools.pick.is_none() && self.history_chosen().is_empty() {
+            self.history.tools.menu = Some(MenuOrigin::Toolbar);
         }
-        group
+    }
+
+    fn history_available_tools(&self) -> tool_registry::SelectionTools {
+        let mut tools = tool_registry::selection_tools(self.history_selection());
+        if self
+            .history_selected()
+            .is_some_and(|item| item.pin_state() == Some(PinState::Live))
+        {
+            tools.primary.retain(|tool| *tool != ToolId::Pin);
+        }
+        tools
+    }
+
+    fn history_apply_selection(&mut self, tool: ToolId, cx: &mut Context<Self>) {
+        self.history.tools.menu = None;
+        // The underlying items may change between opening a menu and clicking.
+        if self
+            .history_available_tools()
+            .all()
+            .any(|current| current == tool)
+        {
+            self.history_run_tool(tool, cx);
+        }
+        cx.notify();
+    }
+
+    fn history_clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.history.tools.menu = None;
+        self.history_set_single(None, cx);
+        cx.notify();
     }
 
     /// 选区够用就直接执行；不够就进入选择模式，保留已选中且被接受的项。
@@ -476,12 +474,22 @@ impl SettingsView {
         if !tool.takes(is_image(item), is_recording(item)) {
             return;
         }
+        let limit = self.history_pick_limit(tool);
         let chosen = &mut self.history.chosen;
         if let Some(index) = chosen.iter().position(|k| *k == key) {
             chosen.remove(index);
         } else {
-            if chosen.len() >= tool.limit() {
-                chosen.pop();
+            if chosen.len() >= limit {
+                if tool.limit() != 1 || limit == 0 {
+                    self.status = crate::tr!(
+                        "已达到工具上限，请先取消部分选择。",
+                        "Limit reached. Deselect an item first."
+                    )
+                    .into();
+                    cx.notify();
+                    return;
+                }
+                chosen.clear();
             }
             chosen.push(key);
         }
@@ -530,22 +538,63 @@ impl SettingsView {
         cx.notify();
     }
 
+    fn history_pick_limit(&self, tool: ToolId) -> usize {
+        let retained = self
+            .history
+            .tools
+            .pick
+            .as_ref()
+            .and_then(|p| p.returning.as_ref())
+            .map_or(0, Vec::len);
+        tool.limit().saturating_sub(retained)
+    }
+
+    fn history_pick_ready(&self, tool: ToolId) -> bool {
+        let mut selection = self.history_selection();
+        if let Some(external) = self
+            .history
+            .tools
+            .pick
+            .as_ref()
+            .and_then(|p| p.returning.as_ref())
+        {
+            selection.images = selection.images.saturating_add(external.len());
+        }
+        tool_registry::availability(tool, selection).ready()
+    }
+
     pub(super) fn history_pick_go(&mut self, cx: &mut Context<Self>) {
         let Some(tool) = self.history.tools.pick.as_ref().map(|pick| pick.tool) else {
             return;
         };
-        if !tool_registry::availability(tool, self.history_selection()).ready() {
+        if !self.history_pick_ready(tool) {
             return;
+        }
+        let mut paths = Vec::new();
+        if self
+            .history
+            .tools
+            .pick
+            .as_ref()
+            .is_some_and(|p| p.returning.is_some())
+        {
+            for item in self.history_chosen() {
+                let Some(path) = image_path(item) else {
+                    self.status = crate::tr!(
+                        "找不到所选图片，请重新选择。",
+                        "Selected image missing. Choose another."
+                    )
+                    .into();
+                    cx.notify();
+                    return;
+                };
+                paths.push(path);
+            }
         }
         let pick = self.history.tools.pick.take().expect("pick mode");
         if let Some(external) = pick.returning {
-            let mut paths: Vec<PathBuf> = self
-                .history_chosen()
-                .into_iter()
-                .filter_map(|item| image_path(item))
-                .collect();
             for path in external {
-                if paths.len() < tool.limit() && !paths.contains(&path) {
+                if !paths.contains(&path) {
                     paths.push(path);
                 }
             }
@@ -590,19 +639,14 @@ impl SettingsView {
         let result: Result<String, String> = match tool {
             ToolId::View | ToolId::Gif => match items.first() {
                 Some(item) if is_recording(item) => {
-                    let path = item.path().map(|path| path.to_path_buf());
-                    if let Some(path) = path {
-                        self.open_media_popup(path, true, cx);
+                    if let Some(path) = item.path() {
+                        if tool == ToolId::Gif {
+                            self.open_gif_popup(path.to_owned(), cx);
+                        } else {
+                            self.open_media_popup(path.to_owned(), true, cx);
+                        }
                     }
-                    Ok(if tool == ToolId::Gif {
-                        crate::tr!(
-                            "在播放器里选好片段，点 GIF 导出",
-                            "Pick a range in the player, then export GIF"
-                        )
-                        .into()
-                    } else {
-                        String::new()
-                    })
+                    Ok(String::new())
                 }
                 Some(item) => match image_path(item) {
                     Some(path) => {
@@ -772,9 +816,7 @@ impl SettingsView {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let label = if origin == MenuOrigin::Toolbar
-            || tool_registry::recommended(self.history_selection()).is_empty()
-        {
+        let label = if origin == MenuOrigin::Toolbar {
             crate::tr!("工具", "Tools")
         } else {
             crate::tr!("更多工具", "More tools")
@@ -794,7 +836,6 @@ impl SettingsView {
             },
             cx,
         )
-        .when(origin == MenuOrigin::Detail, |button| button.w_full())
         .on_click(cx.listener(move |view, _, _, cx| {
             view.history.tools.menu = if view.history.tools.menu == Some(origin) {
                 None
@@ -803,7 +844,10 @@ impl SettingsView {
             };
             cx.notify();
         }));
-        let menu = open.then(|| self.history_tools_menu(cx).into_any_element());
+        let menu = open.then(|| {
+            self.history_tools_menu(origin, compact, cx)
+                .into_any_element()
+        });
         self.history_menu_slot(origin, button, menu, cx)
     }
 
@@ -819,15 +863,12 @@ impl SettingsView {
             MenuOrigin::Toolbar | MenuOrigin::New | MenuOrigin::View => {
                 (Corner::TopRight, 4., div().absolute().right_0().bottom_0())
             }
-            MenuOrigin::Detail => (Corner::TopLeft, 4., div().absolute().left_0().bottom_0()),
+            MenuOrigin::Context => unreachable!("context menu uses the cursor position"),
             MenuOrigin::Bar => (Corner::BottomLeft, -4., div().absolute().left_0().top_0()),
         };
         div()
             .relative()
             .flex_shrink_0()
-            .when(origin == MenuOrigin::Detail, |slot| {
-                slot.w_full().flex().flex_col()
-            })
             .child(button)
             .when_some(menu, |slot, menu| {
                 slot.child(deferred(
@@ -861,55 +902,189 @@ impl SettingsView {
             })
     }
 
-    fn history_tools_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn history_tools_menu(
+        &self,
+        origin: MenuOrigin,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let palette = crate::theme::palette(cx);
         let surface = widgets::surface(cx);
-        let selection = self.history_selection();
-        let count = self.history_chosen().len();
-        let item =
-            |id: SharedString, icon: Icon, title: &'static str, hint: String, ready: bool| {
-                menu_item(id, icon, title, hint, ready, palette)
-            };
-        let separator = || menu_separator(surface);
-        let mut menu = menu_panel("history-tools-menu", cx).child(
-            div()
-                .px(px(10.))
-                .pt_1()
-                .pb_1()
-                .text_size(px(11.))
-                .text_color(rgb(palette.muted))
-                .child(if count > 0 {
-                    crate::trf!("对已选 {} 项", "For {} selected", count)
-                } else {
-                    crate::tr!("先选工具，再在图库里挑图", "Pick a tool, then pick items").into()
-                }),
-        );
-        for entry in tool_registry::MENU {
-            let Some(tool) = entry else {
-                menu = menu.child(separator());
-                continue;
-            };
-            let availability = tool_registry::availability(tool, selection);
-            let hint = match availability {
-                Availability::Ready { partial: true } => {
-                    crate::trf!("{} 张图片", "{} images", selection.images)
+        let mut menu = menu_panel("history-tools-menu", cx);
+        let chosen = self.history_chosen();
+        if chosen.is_empty() {
+            if origin != MenuOrigin::Toolbar {
+                return menu;
+            }
+            // Pick-first mode is for images. Video conversion belongs to a recording.
+            menu = menu.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_size(px(12.))
+                    .text_color(rgb(palette.muted))
+                    .child(crate::tr!(
+                        "先选工具，再挑选图片",
+                        "Choose a tool, then pick images"
+                    )),
+            );
+            let mut separator = false;
+            for item in tool_registry::MENU {
+                let Some(tool) = item else {
+                    separator = true;
+                    continue;
+                };
+                if !tool.takes(true, false) {
+                    continue;
                 }
-                Availability::Ready { partial: false } => String::new(),
-                need => tool_registry::need_text(need),
+                if separator {
+                    menu = menu.child(menu_separator(surface));
+                    separator = false;
+                }
+                menu = menu.child(
+                    menu_item(
+                        SharedString::from(format!("pick-{}", tool.id())),
+                        tool.icon(),
+                        tool.title(),
+                        tool_registry::need_text(tool_registry::availability(
+                            tool,
+                            Selection::default(),
+                        )),
+                        true,
+                        palette,
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| view.history_tool(tool, cx))),
+                );
+            }
+            return menu;
+        }
+        let tools = self.history_available_tools();
+        let skip = if origin == MenuOrigin::Bar {
+            tools.primary.len().min(if compact { 1 } else { 2 })
+        } else {
+            0
+        };
+        let video = matches!(chosen.as_slice(),[single] if is_recording(single));
+        for tool in tools.all().skip(skip) {
+            let title = if video && tool == ToolId::View {
+                crate::tr!("播放", "Play")
+            } else {
+                tool.title()
             };
             menu = menu.child(
-                item(
+                menu_item(
                     SharedString::from(format!("history-tool-{}", tool.id())),
                     tool.icon(),
-                    tool.title(),
-                    hint,
-                    availability.ready() || count == 0,
+                    title,
+                    String::new(),
+                    true,
+                    palette,
                 )
-                .on_click(cx.listener(move |view, _, _, cx| view.history_tool(tool, cx))),
+                .on_click(
+                    cx.listener(move |view, _, _, cx| view.history_apply_selection(tool, cx)),
+                ),
             );
         }
-        menu.child(separator())
-            .child(self.history_open_video_item(cx))
+        if origin != MenuOrigin::Context {
+            return menu;
+        }
+        if let [item] = chosen.as_slice() {
+            if matches!(item.source, Source::Pin { text: true, .. }) && item.can_delete() {
+                menu = menu.child(
+                    menu_item(
+                        "history-restore-pin".into(),
+                        Icon::Pin,
+                        crate::tr!("恢复贴图", "Restore pin"),
+                        "Enter".into(),
+                        true,
+                        palette,
+                    )
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.history.tools.menu = None;
+                        view.history_primary(cx)
+                    })),
+                );
+            }
+            if item.path().is_some() {
+                let copy = if is_recording(item) {
+                    crate::tr!("复制文件", "Copy file")
+                } else {
+                    crate::tr!("复制图片", "Copy image")
+                };
+                menu = menu
+                    .child(
+                        menu_item(
+                            "history-context-copy".into(),
+                            Icon::Copy,
+                            copy,
+                            "Ctrl+C".into(),
+                            true,
+                            palette,
+                        )
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.history.tools.menu = None;
+                            view.history_copy(window, cx)
+                        })),
+                    )
+                    .child(
+                        menu_item(
+                            "history-context-folder".into(),
+                            Icon::Folder,
+                            crate::tr!("在文件夹中显示", "Show in folder"),
+                            String::new(),
+                            true,
+                            palette,
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.history.tools.menu = None;
+                            view.history_reveal(cx)
+                        })),
+                    );
+            }
+        }
+        if tools.all().next().is_some() {
+            menu = menu.child(menu_separator(surface));
+        }
+        if chosen.iter().all(|item| item.can_delete()) {
+            let remove = if chosen
+                .iter()
+                .all(|item| matches!(item.source, Source::File(_)))
+            {
+                crate::tr!("从图库移除", "Remove from library")
+            } else {
+                crate::tr!("删除", "Delete")
+            };
+            menu = menu.child(
+                menu_item(
+                    "history-context-delete".into(),
+                    Icon::Trash,
+                    remove,
+                    "Del".into(),
+                    true,
+                    palette,
+                )
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.history.tools.menu = None;
+                    view.history_delete(cx)
+                })),
+            );
+        }
+        menu.child(
+            menu_item(
+                "history-context-clear".into(),
+                Icon::Close,
+                crate::tr!("取消选择", "Clear selection"),
+                String::new(),
+                true,
+                palette,
+            )
+            .on_click(cx.listener(|view, _, _, cx| view.history_clear_selection(cx))),
+        )
+    }
+
+    pub(super) fn history_context_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        self.history_tools_menu(MenuOrigin::Context, false, cx)
+            .into_any_element()
     }
 
     pub(super) fn history_open_video_item(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -939,11 +1114,12 @@ impl SettingsView {
         let palette = crate::theme::palette(cx);
         let surface = widgets::surface(cx);
         let count = self.history_chosen().len();
-        let ready = tool_registry::availability(tool, self.history_selection()).ready();
-        let counter = if tool.limit() == usize::MAX {
+        let ready = self.history_pick_ready(tool);
+        let limit = self.history_pick_limit(tool);
+        let counter = if limit == usize::MAX {
             crate::trf!("已选 {}", "{} picked", count)
         } else {
-            crate::trf!("已选 {}/{}", "{}/{} picked", count, tool.limit())
+            crate::trf!("已选 {}/{}", "{}/{} picked", count, limit)
         };
         Some(
             div()
@@ -1019,96 +1195,112 @@ impl SettingsView {
         )
     }
 
-    /// 多选时浮在列表底部：推荐动作、更多工具、删除与取消选择。
-    /// `detail` 为真时详情栏已列出“已选 N 项”和顺序，操作条只留动作，窄窗口也放得下。
+    /// 选中后才占用操作区。窄窗口只保留首选动作，其他动作放在菜单里。
     pub(super) fn history_action_bar(
         &self,
-        detail: bool,
+        width: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if self.history.tools.pick.is_some() || !self.history_multi() {
+        if self.history.tools.pick.is_some() {
+            return None;
+        }
+        let chosen = self.history_chosen();
+        let count = chosen.len();
+        if count == 0 {
             return None;
         }
         let palette = crate::theme::palette(cx);
         let surface = widgets::surface(cx);
         let selection = self.history_selection();
-        let count = self.history_chosen().len();
-        let summary = if selection.images > 0 && selection.recordings > 0 {
-            crate::trf!(
-                "{} 张图片 · {} 段录屏",
-                "{} images · {} recordings",
-                selection.images,
-                selection.recordings
-            )
-        } else {
-            crate::tr!("角标是选择顺序", "Badges show pick order").into()
-        };
+        let tools = self.history_available_tools();
+        let compact = width < 530.;
+        let primary = tools.primary.len().min(if compact { 1 } else { 2 });
         let mut bar = div()
             .flex()
-            .when(self.is_panel(), |row| row.flex_wrap())
             .items_center()
             .gap_2()
-            .pl(px(if detail { 8. } else { 16. }))
-            .pr_2()
+            .px_2()
             .py_2()
             .rounded_lg()
             .border_1()
             .border_color(rgb(surface.line))
             .bg(rgb(surface.raised))
             .shadow_lg()
-            // 窄窗口里说明先缩成省略号，按钮保持完整，整条不超出图库栏。
             .max_w_full()
-            .when(!detail, |bar| {
-                bar.child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .whitespace_nowrap()
-                        .child(crate::trf!("已选 {} 项", "{} selected", count)),
-                )
-                .child(
-                    div()
-                        .mr_2()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .text_size(px(12.))
-                        .text_color(rgb(palette.muted))
-                        .whitespace_nowrap()
-                        .child(summary),
-                )
-            });
-        for (index, &tool) in tool_registry::recommended(selection).iter().enumerate() {
+            .when(width < 360., |row| row.flex_wrap());
+        if count > 1 || primary == 0 {
+            bar = bar.child(
+                div()
+                    .pl_1()
+                    .flex_shrink_0()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .whitespace_nowrap()
+                    .child(crate::trf!("已选 {} 项", "{} selected", count)),
+            );
+        }
+        if !compact && count > 1 {
+            let summary = if selection.images == count {
+                crate::tr!("按选择顺序", "In selection order")
+            } else if selection.recordings == count {
+                crate::tr!("多段录屏", "Recordings")
+            } else {
+                crate::tr!("不同类型的素材", "Mixed items")
+            };
+            bar = bar.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(palette.muted))
+                    .whitespace_nowrap()
+                    .child(summary),
+            );
+        }
+        for (index, &tool) in tools.primary.iter().take(primary).enumerate() {
+            let label = if tool == ToolId::View && selection.recordings == 1 {
+                crate::tr!("播放", "Play")
+            } else {
+                tool.title()
+            };
             bar = bar.child(
                 action_button(
                     SharedString::from(format!("history-bar-{}", tool.id())),
                     Some(tool.icon()),
-                    tool.title(),
+                    label,
                     index == 0,
                     palette,
                     surface,
                 )
-                .on_click(cx.listener(move |view, _, _, cx| view.history_tool(tool, cx))),
+                .on_click(
+                    cx.listener(move |view, _, _, cx| view.history_apply_selection(tool, cx)),
+                ),
+            );
+        }
+        if tools.all().count() > primary {
+            bar = bar.child(self.history_tools_trigger(MenuOrigin::Bar, compact, cx));
+        }
+        bar = bar.child(div().w(px(1.)).h(px(20.)).bg(rgb(surface.line)));
+        if chosen.iter().all(|item| item.can_delete()) {
+            let hint = if chosen
+                .iter()
+                .all(|item| matches!(item.source, Source::File(_)))
+            {
+                crate::tr!("从图库移除，不删除文件", "Remove from library, keep files")
+            } else {
+                crate::tr!("删除", "Delete")
+            };
+            bar = bar.child(
+                widgets::icon_button("history-bar-delete", Icon::Trash, true, palette)
+                    .tooltip(widgets::hint(hint))
+                    .on_click(cx.listener(|view, _, _, cx| view.history_delete(cx))),
             );
         }
         Some(
-            bar.child(self.history_tools_trigger(MenuOrigin::Bar, false, cx))
-                .child(div().w(px(1.)).h(px(20.)).mx_1().bg(rgb(surface.line)))
-                .child(
-                    widgets::icon_button("history-bar-delete", Icon::Trash, true, palette)
-                        .on_click(cx.listener(|view, _, _, cx| view.history_delete(cx))),
-                )
-                .child(
-                    widgets::icon_button("history-bar-clear", Icon::Close, true, palette).on_click(
-                        cx.listener(|view, _, _, cx| {
-                            let current = view.history.selected.clone();
-                            view.history_set_single(current, cx);
-                            cx.notify();
-                        }),
-                    ),
-                )
-                .into_any_element(),
+            bar.child(
+                widgets::icon_button("history-bar-clear", Icon::Close, true, palette)
+                    .tooltip(widgets::hint(crate::tr!("取消选择", "Clear selection")))
+                    .on_click(cx.listener(|view, _, _, cx| view.history_clear_selection(cx))),
+            )
+            .into_any_element(),
         )
     }
 

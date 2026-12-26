@@ -362,6 +362,9 @@ impl SettingsView {
                     self.refresh_content(cx);
                 }
             }
+            if route.key == "tools" {
+                self.history_open_tools();
+            }
             // 挂载后才聚焦列表。在缩放、切换外观或异步重绘时保留输入框的焦点。
             cx.defer_in(window, move |view, window, _cx| {
                 if !view.panel_route(route.key) || !view.panel_active() {

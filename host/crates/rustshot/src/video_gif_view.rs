@@ -64,6 +64,15 @@ impl VideoView {
         self.gif_export.visible
     }
 
+    /// 仅显示导出设置。启动导出仍需用户明确点击另存按钮。
+    pub(crate) fn show_gif_options(&mut self) {
+        self.hide_recent();
+        self.hide_queue();
+        self.hide_audio();
+        self.show_details = false;
+        self.gif_export.visible = true;
+    }
+
     pub(super) fn gif_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         button(
             "video-gif-toggle",
@@ -75,12 +84,10 @@ impl VideoView {
             if view.prompt_pending {
                 return;
             }
-            view.gif_export.visible = !view.gif_export.visible;
-            if view.gif_export.visible {
-                view.hide_recent();
-                view.hide_queue();
-                view.hide_audio();
-                view.show_details = false;
+            if view.gif_visible() {
+                view.hide_gif();
+            } else {
+                view.show_gif_options();
             }
             cx.notify();
         }))

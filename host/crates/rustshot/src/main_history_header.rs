@@ -128,6 +128,10 @@ impl SettingsView {
                 widgets::segment(id, label, active, palette, surface)
             };
             filters = filters.child(button.on_click(cx.listener(move |view, _, _, cx| {
+                if view.history.filter != filter && view.history.tools.pick.is_none() {
+                    view.history_set_single(None, cx);
+                    view.history.tools.menu = None;
+                }
                 view.history.filter = filter;
                 view.history_preview_tick(true, cx);
                 cx.notify();
@@ -142,7 +146,7 @@ impl SettingsView {
             .child(filters);
         let search = div().child(self.history.search.clone());
         if embedded {
-            let show_tools = !self.panel_route("tools");
+            let show_tools = self.history.selected.is_none() && self.history.tools.pick.is_none();
             let gap = match layout {
                 Layout::Labels => 10.,
                 Layout::IconMenus => 6.,
@@ -268,9 +272,6 @@ impl SettingsView {
                             cx.notify();
                         })),
                     )
-                })
-                .when(self.panel_route("tools"), |menu| {
-                    menu.child(self.history_open_video_item(cx))
                 })
                 .into_any_element()
         });

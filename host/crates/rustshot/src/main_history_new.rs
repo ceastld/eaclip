@@ -172,6 +172,7 @@ impl SettingsView {
                     view.history_choose_files(cx);
                 })),
             )
+            .child(self.history_open_video_item(cx))
             .child(div().h(px(2.)))
             .child(
                 div()

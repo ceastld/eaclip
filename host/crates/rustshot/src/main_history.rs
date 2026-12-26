@@ -1,5 +1,7 @@
 //! 主界面图库页：截图、贴图与录屏的统一缩略图时间线。
 //! 模型与动作在 `library`；这里只管筛选、布局、选择、详情和可撤销删除，工具层在 `tools`。
+#[path = "main_history_context.rs"]
+mod context;
 #[path = "main_history_external.rs"]
 mod external;
 #[path = "main_history_header.rs"]
@@ -119,6 +121,23 @@ impl HistoryPage {
             window,
             |view: &mut SettingsView, _, event, _, cx| {
                 if matches!(event, TextFieldEvent::Changed) {
+                    if view.history.tools.pick.is_none() {
+                        view.history.tools.menu = None;
+                        let visible: HashSet<String> = view
+                            .history_visible(cx)
+                            .into_iter()
+                            .map(|i| view.history.items[i].key.clone())
+                            .collect();
+                        view.history.chosen.retain(|key| visible.contains(key));
+                        if view
+                            .history
+                            .selected
+                            .as_ref()
+                            .is_some_and(|key| !visible.contains(key))
+                        {
+                            view.history.selected = view.history.chosen.last().cloned();
+                        }
+                    }
                     view.history_preview_tick(true, cx);
                     cx.notify();
                 }
@@ -310,6 +329,11 @@ impl SettingsView {
     }
 
     pub(super) fn history_show_pins(&mut self) {
+        if self.history.filter != Filter::Pins && self.history.tools.pick.is_none() {
+            self.history.chosen.clear();
+            self.history.selected = None;
+            self.history.tools.menu = None;
+        }
         self.history.filter = Filter::Pins;
     }
 
@@ -421,7 +445,15 @@ impl SettingsView {
     }
 
     fn history_move(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let visible = self.history_visible(cx);
+        self.history.tools.menu = None;
+        let mut visible = self.history_visible(cx);
+        if let Some(pick) = &self.history.tools.pick {
+            visible.retain(|&index| {
+                let item = &self.history.items[index];
+                pick.tool
+                    .takes(tools::is_image(item), tools::is_recording(item))
+            });
+        }
         if visible.is_empty() {
             return;
         }
@@ -584,14 +616,10 @@ impl SettingsView {
 
     /// 先从列表隐藏并给出撤销；期满后在后台真正删除。
     fn history_delete(&mut self, cx: &mut Context<Self>) {
+        self.history.tools.menu = None;
         if self.history_multi() {
-            let items: Vec<Item> = self
-                .history_chosen()
-                .into_iter()
-                .filter(|item| item.can_delete())
-                .cloned()
-                .collect();
-            if items.is_empty() {
+            let items: Vec<Item> = self.history_chosen().into_iter().cloned().collect();
+            if items.is_empty() || items.iter().any(|item| !item.can_delete()) {
                 self.status = crate::tr!(
                     "所选贴图仍在屏幕上，请先关闭",
                     "The selected pins are still on screen; close them first"
@@ -955,7 +983,7 @@ impl SettingsView {
 
         let mut notices: Vec<AnyElement> = Vec::new();
         notices.extend(self.history_pick_banner(cx));
-        // 打开外部文件已并入“工具”菜单；这里只留实验期的未完成录制入口。
+        // 外部图片和视频都可从“新建”打开。
         if crate::file_launch_command::experimental_media_enabled() {
             notices.push(
                 notice(
@@ -1013,8 +1041,6 @@ impl SettingsView {
         }
 
         let grid = self.history_grid(&visible, grid_width, inset, cx);
-        let tools = (self.panel_route("tools") && self.history.tools.pick.is_none())
-            .then(|| self.history_tools_palette(full_width, inset, cx));
         let (wide_toolbar, local_toolbar) = if embedded {
             (Some(toolbar), None)
         } else {
@@ -1034,7 +1060,7 @@ impl SettingsView {
                     .map(|n| div().px(px(inset)).pb_3().child(n)),
             )
             .child(grid);
-        let action_bar = self.history_action_bar(detail, cx);
+        let action_bar = self.history_action_bar(grid_width, cx);
         if !self.history.pending.is_empty() || action_bar.is_some() {
             let count = self.history.pending.len();
             let removed_only = self
@@ -1108,7 +1134,7 @@ impl SettingsView {
             .map(|root| {
                 let detail = detail.then(|| self.history_detail(preview_selection.is_some(), cx));
                 if let Some(toolbar) = wide_toolbar {
-                    root.flex_col().child(toolbar).children(tools).child(
+                    root.flex_col().child(toolbar).child(
                         div()
                             .flex_1()
                             .min_h(px(0.))
@@ -1181,6 +1207,7 @@ impl SettingsView {
                         ),
                 )
             })
+            .children(self.history_context_layer(window, cx))
             .into_any_element()
     }
 
@@ -1207,7 +1234,17 @@ impl SettingsView {
             .overflow_y_scroll()
             .track_scroll(&self.history.scroll)
             .px(px(inset))
-            .pb_8()
+            .pb(px(
+                if self.history.tools.pick.is_none() && self.history.selected.is_some() {
+                    if width < 360. {
+                        132.
+                    } else {
+                        88.
+                    }
+                } else {
+                    32.
+                },
+            ))
             .flex()
             .flex_col()
             // 拖着外部文件经过时提示可以松手；落下由主窗口统一处理。
@@ -1483,6 +1520,15 @@ impl SettingsView {
             .child(body)
             .child(badges)
             .children(mark)
+            .when(pick.is_none(), |card| {
+                let key = key.clone();
+                card.on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener(move |view, event, window, cx| {
+                        view.history_card_context(&key, event, window, cx);
+                    }),
+                )
+            })
             .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
                 view.history_card_click(key.clone(), event, window, cx);
             }))
@@ -1519,8 +1565,8 @@ impl SettingsView {
                     "Select captures to use tools on them"
                 ))
                 .child(div().text_size(px(12.)).text_center().child(crate::tr!(
-                    "Ctrl／Shift 多选后可对照、拼接、转 PDF；也可以先点“工具”再挑图。双击或 Enter 贴出／打开 · Delete 删除",
-                    "Ctrl/Shift-click to compare, join or make a PDF, or pick a tool first. Double-click or Enter to pin/open · Delete"
+                    "单击后在底部选择操作，右键查看更多。Ctrl 或 Shift 多选，双击贴出或播放。",
+                    "Select items for actions below or right-click for more. Ctrl/Shift selects multiple items. Double-click to pin or play."
                 )))
                 .into_any_element();
         };
@@ -1750,10 +1796,6 @@ impl SettingsView {
                         .on_click(cx.listener(|view, _, _, cx| view.history_reveal(cx))),
                     );
             }
-        }
-        if tools::is_image(item) || tools::is_recording(item) {
-            actions =
-                actions.child(self.history_tools_trigger(tools::MenuOrigin::Detail, false, cx));
         }
         if item.can_delete() {
             let label = if matches!(item.source, Source::Recording(_)) {

@@ -70,22 +70,34 @@ begin
       Log('Could not update the existing EaClip startup path.');
 end;
 
+function ShortcutTarget(LinkFile: String): String;
+var
+  Shell, Folder, Item, Link: Variant;
+begin
+  { WScript.Shell 会把当前 ANSI 代码页之外的快捷方式名转成问号。
+    Shell.Application 以 Unicode 文件名读取实际的 .lnk，且无需保存或执行它。 }
+  Result := '';
+  Shell := CreateOleObject('Shell.Application');
+  Folder := Shell.NameSpace(ExtractFileDir(LinkFile));
+  Item := Folder.ParseName(ExtractFileName(LinkFile));
+  if not Item.IsLink then Exit;
+  Link := Item.GetLink;
+  Result := Link.Path;
+end;
+
 procedure RemoveFormerShortcut;
 var
   LinkFile, Target: String;
-  WshShell, Shortcut: Variant;
 begin
   LinkFile := ExpandConstant('{userprograms}\EaClip 融合版.lnk');
   if not FileExists(LinkFile) then Exit;
   { 只清理指向旧安装记录的同名快捷方式。保留其他目标和无法验证的快捷方式。 }
   try
-    WshShell := CreateOleObject('WScript.Shell');
-    Shortcut := WshShell.CreateShortcut(LinkFile);
-    Target := Shortcut.TargetPath;
+    Target := ShortcutTarget(LinkFile);
     if CompareText(Target, FormerExe) = 0 then
       if not DeleteFile(LinkFile) then Log('Could not remove the previous EaClip shortcut.');
   except
-    Log('Could not verify the previous EaClip shortcut.');
+    Log('Could not verify the previous EaClip shortcut. ' + GetExceptionMessage);
   end;
 end;
 

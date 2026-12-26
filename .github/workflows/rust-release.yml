@@ -213,7 +213,7 @@ jobs:
         if: matrix.arch == 'x64'
         working-directory: host
         run: |
-          cargo test --locked --target $env:RUST_TARGET -p rustshot --features embedded-host --lib -- --test-threads=1 action_rows_ extra_triggers_hide_only_operations_with_primary_bindings settings_quick_actions:: embedded_view::tests brand_titles_and_user_agent_use_display_name clipboard_placement
+          cargo test --locked --target $env:RUST_TARGET -p rustshot --features embedded-host --lib -- --test-threads=1 action_rows_ extra_triggers_hide_only_operations_with_primary_bindings settings_quick_actions:: embedded_view::tests tool_registry_ history_context_ gallery_gif_request_ brand_titles_and_user_agent_use_display_name clipboard_placement
           if ($LASTEXITCODE -ne 0) { throw '截图动作测试失败。' }
       - name: 在隔离的 Windows 桌面验证截图热键注册与事件分派
         if: matrix.arch == 'x64'

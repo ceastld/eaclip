@@ -12,9 +12,16 @@ enum Content {
     Video(Entity<VideoView>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenMode {
+    Image,
+    Video,
+    GifOptions,
+}
+
 #[derive(Default)]
 pub(super) struct MediaPopup {
-    pending: Option<(PathBuf, bool)>,
+    pending: Option<(PathBuf, OpenMode)>,
     content: Option<Content>,
     path: Option<PathBuf>,
     video: bool,
@@ -28,6 +35,13 @@ pub(super) struct MediaPopup {
 }
 
 impl MediaPopup {
+    fn request(&mut self, path: PathBuf, mode: OpenMode) {
+        // 选择器的迟到结果不能覆盖随后从图库发起的请求。打开方式只随这一条路径生效。
+        self.picker_serial += 1;
+        self.dismiss_requested = false;
+        self.pending = Some((path, mode));
+    }
+
     pub(super) fn is_open(&self) -> bool {
         self.pending.is_some() || self.path.is_some()
     }
@@ -76,8 +90,17 @@ impl SettingsView {
     }
 
     pub(super) fn open_media_popup(&mut self, path: PathBuf, video: bool, cx: &mut Context<Self>) {
-        self.media_popup.dismiss_requested = false;
-        self.media_popup.pending = Some((path, video));
+        let mode = if video {
+            OpenMode::Video
+        } else {
+            OpenMode::Image
+        };
+        self.media_popup.request(path, mode);
+        cx.notify();
+    }
+
+    pub(super) fn open_gif_popup(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.media_popup.request(path, OpenMode::GifOptions);
         cx.notify();
     }
 
@@ -112,7 +135,7 @@ impl SettingsView {
         if self.media_popup.dismiss_requested {
             self.close_media_popup(window, cx);
         }
-        let Some((path, video)) = self.media_popup.pending.take() else {
+        let Some((path, mode)) = self.media_popup.pending.take() else {
             return;
         };
         self.close_media_popup(window, cx);
@@ -127,9 +150,16 @@ impl SettingsView {
         window.focus(&focus);
         self.media_popup.focus = Some(focus);
         self.media_popup.path = Some(path.clone());
-        self.media_popup.video = video;
-        let result = if video {
+        self.media_popup.video = mode != OpenMode::Image;
+        let result = if self.media_popup.video {
             VideoView::popup(path, window, cx).map(|entity| {
+                if mode == OpenMode::GifOptions {
+                    // 播放器切换源时会重置导出状态，等新会话完成初次切换后再展开。
+                    entity.update(cx, |view, cx| {
+                        view.show_gif_options();
+                        cx.notify();
+                    });
+                }
                 let subscription = cx.subscribe_in(
                     &entity,
                     window,
@@ -285,5 +315,31 @@ impl SettingsView {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gallery_gif_request_belongs_to_the_selected_recording_only() {
+        let mut popup = MediaPopup::default();
+        let previous_picker = popup.picker_serial;
+        let path = PathBuf::from("recording.mp4");
+        popup.request(path.clone(), OpenMode::GifOptions);
+        assert_ne!(popup.picker_serial, previous_picker);
+        assert_eq!(popup.pending.take(), Some((path, OpenMode::GifOptions)));
+        assert!(popup.pending.is_none());
+    }
+
+    #[test]
+    fn gallery_gif_request_cannot_leak_into_a_later_preview() {
+        let mut popup = MediaPopup::default();
+        for mode in [OpenMode::Video, OpenMode::Image] {
+            popup.request("old.mp4".into(), OpenMode::GifOptions);
+            popup.request("new".into(), mode);
+            assert_eq!(popup.pending.take(), Some(("new".into(), mode)));
+        }
     }
 }

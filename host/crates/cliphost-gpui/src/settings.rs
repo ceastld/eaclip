@@ -163,7 +163,7 @@ fn settings_nav_group(id: &str) -> usize {
     match settings_navigation_id(id) {
         HOME_PAGE => 0,
         #[cfg(feature = "fusion")]
-        "shot-gallery" | "shot-pins" | "shot-tools" => 0,
+        "shot-gallery" | "shot-pins" => 0,
         #[cfg(feature = "fusion")]
         "shot-capture" => 1,
         "global" | "trigger" | "clip" => 1,
@@ -7528,6 +7528,11 @@ impl Render for SettingsWindow {
                 rows
             });
         let mut flow = widgets::page_column().pb(px(20.0))
+            // Keep text-heavy settings bounded, but align workspace cards to both gutters.
+            .when(!searching && self.active == HOME_PAGE, |flow| {
+                let available = (geometry.content_width - 2.0 * (padding - geometry.content_padding)).max(0.);
+                flow.w(px(available)).max_w(px(available))
+            })
             // Give the form Entity and its following guidance one definite
             // width. Percentage-only intrinsic sizing can measure the form
             // at min-content width and place the next card over its rows.

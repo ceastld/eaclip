@@ -113,7 +113,7 @@ mod fixture {
                             options.page.as_str(),
                             "global" | "trigger" | "trigger/gestures" | "trigger/window" | "trigger/keyboard" | "onboarding" | "quickPaste" | "clip" | "panel" | "user" | "menu_global" | "menu_file" | "textAction" | "deviceSync"
                                 | "home" | "devices" | "lan" | "textActions" | "dataLocation" | "help" | "about"
-                        ) && !(cfg!(feature = "fusion") && (options.page == "trigger/capture" ||
+                        ) && !(cfg!(feature = "fusion") && (matches!(options.page.as_str(),"trigger/capture" | "trigger/actions") ||
                             (options.page.starts_with("shot-") && cliphost_gpui::settings::settings_page_from_route(
                                 &format!("/main/settings/{}", options.page)).is_some()))) {
                             bail!("--page requires global, trigger, trigger/keyboard, trigger/capture (fusion), trigger/gestures, trigger/window, onboarding, quickPaste, clip, panel, user, menu_global, menu_file, textAction, deviceSync, home, devices, lan, textActions, dataLocation, help or about");
@@ -316,8 +316,15 @@ mod fixture {
     // All coordinates target the test window in DIP. No global pointer or key injection.
     const FUSION_STEPS: &[(&str, Option<(f32, f32)>)] = &[
         ("home", None), ("shot-gallery", Some((270., 336.))),
-        ("shot-pins", Some((68., 139.))), ("shot-tools", Some((68., 176.))),
-        ("trigger", Some((68., 280.))), ("shot-capture", Some((68., 352.))),
+        ("shot-gallery", Some((295., 188.))),
+        ("shot-gallery#extend", Some((565., 188.))),
+        ("shot-gallery#context", Some((295., 188.))),
+        ("shot-gallery", Some((488., 74.))),
+        ("shot-gallery#context", Some((895., 195.))),
+        ("shot-gallery", Some((488., 74.))),
+        ("shot-gallery", Some((255., 74.))), ("shot-gallery", Some((207., 74.))),
+        ("shot-pins", Some((68., 139.))), ("shot-tools", None), ("shot-tools", Some((477., 73.))),
+        ("trigger", Some((68., 244.))), ("shot-capture", Some((68., 316.))),
         ("shot-pin", Some((247., 69.))), ("shot-translation", None),
         ("shot-save", None), ("shot-toolbar", None), ("shot-general", None),
         ("shot-help", None), ("shot-capture", Some((235., 69.))), ("shot-hotkeys", None),
@@ -398,8 +405,16 @@ mod fixture {
         at: (f32, f32),
         cx: &mut impl AppContext,
     ) -> Result<()> {
+        dispatch_pointer(handle, at, MouseButton::Left, false, cx)
+    }
+
+    fn dispatch_pointer(
+        handle: WindowHandle<SettingsWindow>, at: (f32, f32), button: MouseButton,
+        control: bool, cx: &mut impl AppContext,
+    ) -> Result<()> {
         AnyWindowHandle::from(handle).update(cx, |_, window, cx| {
             let position = gpui::point(gpui::px(at.0), gpui::px(at.1));
+            let modifiers = gpui::Modifiers { control, ..Default::default() };
             window.dispatch_input(
                 PlatformInput::MouseMove(gpui::MouseMoveEvent {
                     position,
@@ -410,7 +425,7 @@ mod fixture {
             window.dispatch_input(
                 PlatformInput::MouseDown(gpui::MouseDownEvent {
                     position,
-                    button: MouseButton::Left,
+                    button, modifiers,
                     click_count: 1,
                     ..Default::default()
                 }),
@@ -419,7 +434,7 @@ mod fixture {
             window.dispatch_input(
                 PlatformInput::MouseUp(gpui::MouseUpEvent {
                     position,
-                    button: MouseButton::Left,
+                    button, modifiers,
                     click_count: 1,
                     ..Default::default()
                 }),
@@ -1155,6 +1170,7 @@ mod fixture {
                             && fusion_at.elapsed() >= Duration::from_millis(650)
                         {
                             let (expected, _) = FUSION_STEPS[fusion_step];
+                            let expected = expected.split('#').next().unwrap();
                             let mut step = || -> Result<()> {
                                 ensure!(value["settings"]["activeCategory"] == expected,
                                     "expected {expected}, got {}", value["settings"]["activeCategory"]);
@@ -1163,7 +1179,9 @@ mod fixture {
                                 ensure!(frame["nonuniform"] == true, "blank {expected} frame");
                                 if let Some(&(page, click)) = FUSION_STEPS.get(fusion_step+1) {
                                     if let Some(at) = click {
-                                        dispatch_click(handle, at, cx)?;
+                                        let modifier = page.split_once('#').map(|(_, mode)| mode);
+                                        let button = if modifier == Some("context") { MouseButton::Right } else { MouseButton::Left };
+                                        dispatch_pointer(handle, at, button, modifier == Some("extend"), cx)?;
                                     } else {
                                         handle.update(cx, |settings, window, cx| {
                                             settings.set_route(&format!("/main/settings/{page}"),window,cx);
