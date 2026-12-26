@@ -103,7 +103,7 @@ mod tests {
 
     #[test]
     fn history_context_keeps_order_for_members_and_replaces_for_unselected_cards() {
-        let chosen = vec!["third".into(), "first".into(), "second".into()];
+        let chosen: Vec<String> = vec!["third".into(), "first".into(), "second".into()];
         for key in &chosen {
             assert_eq!(
                 context_selection(key, &chosen, false),
@@ -126,7 +126,7 @@ mod tests {
 
     #[test]
     fn history_context_ignores_cards_while_picking_sources() {
-        let chosen = vec!["one".into(), "two".into()];
+        let chosen: Vec<String> = vec!["one".into(), "two".into()];
         for key in ["one", "other"] {
             assert_eq!(
                 context_selection(key, &chosen, true),
