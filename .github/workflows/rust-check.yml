@@ -104,6 +104,19 @@ jobs:
           cargo check --locked -p cliphost-gpui --all-targets
           if ($LASTEXITCODE -ne 0) { throw 'GPUI target checking failed.' }
 
+      - name: Test database recovery and clipboard image capture
+        working-directory: host
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          cargo test --locked -p cliphost-core --features fusion --lib -- data_bootstrap data_location clipboard:: --test-threads=2
+          if ($LASTEXITCODE -ne 0) { throw 'Database or clipboard tests failed.' }
+          # Run alone so switching the process window station cannot affect another test.
+          $env:CLIPHOST_RUN_PRIVATE_CLIPBOARD_TESTS = '1'
+          cargo test --locked -p cliphost-core --features fusion --lib -- --ignored --exact clipboard::native_read::tests::private_station_color_profile_capture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Private clipboard color profile capture failed.' }
+
       - name: Test release plans and update notifications
         run: |
           python -m unittest discover -s host/scripts -p 'test_*.py' -v
