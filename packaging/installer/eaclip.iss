@@ -9,6 +9,7 @@ AppPublisher=EaClip
 AppPublisherURL=https://github.com/ceastld/eaclip
 DefaultDirName={localappdata}\Programs\ClipHostRust
 UsePreviousAppDir=yes
+UsePreviousLanguage=no
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed={#TargetArchitecture}
