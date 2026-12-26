@@ -116,7 +116,18 @@ jobs:
           name: eaclip-fusion-windows-x64
           path: .tmp/ci/assets
       - name: 更新 Defender 病毒库
-        run: Update-MpSignature -ErrorAction Stop
+        run: |
+          # 更新平台时 Defender 服务可能重启，RPC 暂时不可用。最终仍要求成功更新并完成扫描。
+          foreach ($attempt in 1..3) {
+            try {
+              Update-MpSignature -ErrorAction Stop
+              break
+            } catch {
+              if ($attempt -eq 3) { throw }
+              Write-Warning "更新 Defender 病毒库失败，稍后重试。$($_.Exception.Message)"
+              Start-Sleep -Seconds (15 * $attempt)
+            }
+          }
       - name: 复核摘要、扫描、解压并在临时环境中试装
         env:
           FUSION_RUNNER: ${{ runner.environment }}
