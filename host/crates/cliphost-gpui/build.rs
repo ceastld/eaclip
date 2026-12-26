@@ -55,7 +55,12 @@ fn embed_build_info() {
     );
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
     let icon = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest directory"))
-        .join("../../resources/icon.ico");
+        .join("../../resources")
+        .join(if env::var_os("CARGO_FEATURE_FUSION").is_some() {
+            "fusion.ico"
+        } else {
+            "icon.ico"
+        });
     println!("cargo:rerun-if-changed={}", icon.display());
     let metadata = out.join("cliphost-build-info.txt");
     fs::write(&metadata, info).expect("write executable build metadata");
@@ -65,7 +70,7 @@ fn embed_build_info() {
     let resource = out.join("cliphost-build-info.rc");
     // GPUI's Windows backend loads icon group 1 for its window class. The same
     // resource supplies Explorer/shortcuts and the native tray, including all
-    // sizes already present in the established ClipHost product ICO.
+    // sizes in the selected edition's product ICO.
     let version_info = windows_version_resource();
     fs::write(&resource, format!("1 ICON \"{icon_path}\"\nCLIPHOST_BUILD_INFO RCDATA \"{resource_path}\"\n{version_info}"))
         .expect("write executable metadata resource");

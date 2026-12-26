@@ -160,6 +160,8 @@ if ($LASTEXITCODE -ne 0) { throw '续发未确认，请重新核对本次记录�
 
 更新工作区版本、锁文件、`release-notes/fusion-v<版本>.md` 及更新记录。将对应提交标记为 `fusion-v<版本>` 后，工作流从标签执行 Windows x64 的 `fusion` 配置构建、分发文件清点、许可收集、运行库摘要核对、Inno Setup 打包、Defender 扫描和临时试装。使用 `--fusion-check` 可在不打开剪贴板或截取桌面的情况下验证主程序与截图子进程。
 
+融合版的程序资源组 1 和安装器使用 [fusion.ico](../resources/fusion.ico)。工作台标题栏使用 [小尺寸 PNG](../resources/fusion-title.png)。更换图标时编辑 [标准矢量稿](../resources/fusion.svg) 和 [小尺寸矢量稿](../resources/fusion-small.svg)，然后在仓库根目录用带 RSVG 的 ImageMagick 7 运行 `pwsh ./host/scripts/Export-FusionIcon.ps1`。提交生成的 ICO 和 PNG，构建时无需额外软件。独立版继续使用 `icon.ico`。
+
 在 `host` 目录用 `cargo run --locked -p cliphost-gpui --features fusion --example settings_structure_visual -- --scenario fusion` 验收主窗口实际点击和切页。该调试用例使用隔离目录，可用 `EACLIP_PREVIEW_IMAGES` 传入以分号分隔的本地测试图片路径。程序仅捕获自身测试窗口。
 
 确认同一提交上的任务全部通过，下载 `eaclip-fusion-windows-x64`，核对 `build-info.json` 中的提交、版本及 SHA256SUMS。由该标签创建独立 GitHub Release，关闭 Latest，附上安装包、便携 ZIP、构建清单和校验文件。发布后下载复核。融合版不写入独立版更新清单。安装与切换说明见[融合版](../../docs/fusion.md)。

@@ -7178,6 +7178,24 @@ impl Render for SettingsWindow {
                         .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
                 )
             });
+        #[cfg(feature = "fusion")]
+        let product_icon = {
+            static ICON: std::sync::LazyLock<std::sync::Arc<gpui::Image>> =
+                std::sync::LazyLock::new(|| {
+                    std::sync::Arc::new(gpui::Image::from_bytes(
+                        gpui::ImageFormat::Png,
+                        include_bytes!("../../../resources/fusion-title.png").to_vec(),
+                    ))
+                });
+            gpui::img(gpui::ImageSource::Image(std::sync::Arc::clone(&ICON)))
+                .size(px(l.chrome_icon_size))
+                .flex_none()
+        };
+        #[cfg(not(feature = "fusion"))]
+        let product_icon = svg()
+            .path(tokens.icons.get("clipboard").cloned().unwrap_or_default())
+            .size(px(l.chrome_icon_size))
+            .text_color(color(&t.accent));
         let titlebar = rsx! {
             <div h={px(44.0)} flex_none flex items_center />
         }
@@ -7203,10 +7221,7 @@ impl Render for SettingsWindow {
                 rsx! {
                     <div flex flex_none w={px(sidebar_width)} h_full px={px(16.0)} items_center
                         gap={px(8.0)} text_size={px(13.0)} text_color={color(&t.text_secondary)}>
-                        {svg()
-                            .path(tokens.icons.get("clipboard").cloned().unwrap_or_default())
-                            .size(px(l.chrome_icon_size))
-                            .text_color(color(&t.accent))}
+                        {product_icon}
                         {if cfg!(feature = "fusion") { tr("EaClip 融合版", "EaClip Fusion") } else { "EaClip" }}
                     </div>
                 },

@@ -141,10 +141,39 @@ mod win {
                 windows::core::Error::from_win32()
             ));
         }
-        // Resource 1 is the same product icon GPUI loads for its window class.
-        // LoadIconW returns a shared resource handle; do not destroy it.
-        let icon = LoadIconW(Some(instance), PCWSTR(1 as _))
-            .map_err(|error| format!("Could not load the EaClip product icon: {error}"))?;
+        let resource = PCWSTR(1 as _);
+        // Select the small frame at the taskbar's DPI. A shared LoadImageW
+        // handle could reuse the larger icon already loaded by GPUI.
+        let small_icon = if cfg!(feature = "fusion") {
+            use windows::Win32::UI::HiDpi::{
+                GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi,
+            };
+            let dpi = FindWindowW(w!("Shell_TrayWnd"), None)
+                .ok()
+                .map(|tray| GetDpiForWindow(tray))
+                .filter(|dpi| *dpi > 0)
+                .unwrap_or_else(|| GetDpiForSystem());
+            let width = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+            let height = GetSystemMetricsForDpi(SM_CYSMICON, dpi);
+            LoadImageW(
+                Some(instance),
+                resource,
+                IMAGE_ICON,
+                width,
+                height,
+                LR_DEFAULTCOLOR,
+            )
+            .ok()
+            .map(|handle| windows::core::Owned::new(HICON(handle.0)))
+        } else {
+            None
+        };
+        // Keep the owned HICON until after NIM_DELETE. LoadIconW is shared.
+        let icon = match small_icon.as_deref() {
+            Some(&icon) => icon,
+            None => LoadIconW(Some(instance), resource)
+                .map_err(|error| format!("Could not load the EaClip product icon: {error}"))?,
+        };
         let mut state = Box::new(TrayState {
             host,
             icon,

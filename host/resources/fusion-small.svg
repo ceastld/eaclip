@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <title>EaClip Fusion – small sizes</title>
+  <defs>
+    <linearGradient id="tile" x1="1" y1="15" x2="15" y2="1" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#1034ea"/>
+      <stop offset=".38" stop-color="#0666ee"/>
+      <stop offset="1" stop-color="#00c4a7"/>
+    </linearGradient>
+  </defs>
+  <rect width="16" height="16" rx="3.25" fill="url(#tile)"/>
+  <path d="M4.25 4h-.75a1 1 0 0 0-1 1v1 M11.75 4h.75a1 1 0 0 1 1 1v1
+           M2.5 11v1a1 1 0 0 0 1 1H5 M13.5 11v1a1 1 0 0 1-1 1H11"
+        fill="none" stroke="#fff" stroke-width="1.35" stroke-linecap="round"/>
+  <g fill="#fff">
+    <path d="M7 3a1 1 0 0 1 2 0h.55a.875.875 0 0 1 0 1.75h-3.1a.875.875 0 0 1 0-1.75z"/>
+    <rect x="4" y="7" width="8" height="1.375" rx=".6875"/>
+    <rect x="4" y="9.25" width="5.75" height="1.375" rx=".6875"/>
+  </g>
+</svg>
