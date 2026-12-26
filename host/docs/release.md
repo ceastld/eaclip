@@ -156,7 +156,7 @@ if ($LASTEXITCODE -ne 0) { throw '续发未确认，请重新核对本次记录�
 
 ## Windows x64 融合版
 
-融合版的代码、版本和发布说明由 `codex/fusion-release` 分支维护。该分支推送后由 [融合版工作流](../../.github/workflows/fusion-release.yml) 运行触发、设置、图片交接和工作进程的定向测试，并检查不启用融合功能的构建。主程序以 `fusion` 特性启用固定提交的 RaiShot 库。常规使用仍只有一个托盘和一套全局快捷键，工作进程用同一份可执行文件的 `--raishot-worker` 模式运行。
+融合版的代码、版本和发布说明由 `codex/fusion-release` 分支维护。该分支推送后由 [融合版工作流](../../.github/workflows/fusion-release.yml) 运行触发、设置、图片交接和工作进程的定向测试，并在非输入桌面注册、替换和释放真实热键，然后检查不启用融合功能的构建。主程序以 `fusion` 特性启用固定提交的 RaiShot 库。常规使用仍只有一个托盘和一套全局快捷键，工作进程用同一份可执行文件的 `--raishot-worker` 模式运行。
 
 更新工作区版本、锁文件、`release-notes/fusion-v<版本>.md` 及更新记录。将对应提交标记为 `fusion-v<版本>` 后，工作流从标签执行 Windows x64 的 `fusion` 配置构建、分发文件清点、许可收集、运行库摘要核对、Inno Setup 打包、Defender 扫描和临时试装。使用 `--fusion-check` 可在不打开剪贴板或截取桌面的情况下验证主程序与截图子进程。
 
