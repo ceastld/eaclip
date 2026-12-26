@@ -55,6 +55,21 @@ fn global_hotkey_private_station_event_pump() {
     let hotkey_ms = started.elapsed().as_millis();
     assert!(received_hotkey.recv_timeout(Duration::from_millis(60)).is_err());
 
+    #[cfg(feature = "fusion")]
+    {
+        let id = shortcut("HotkeyCapture").unwrap().native_id().unwrap();
+        station.verify_current().unwrap();
+        assert_eq!(
+            listener.replace_bindings(vec![(id, MOD_NOREPEAT, 0x85)]),
+            vec![(id, 0)]
+        );
+        // F22 is reserved only on the private station. Exercise the same message queue as a capture.
+        unsafe { PostMessageW(hwnd, WM_HOTKEY, WPARAM(id as usize), LPARAM(0)).unwrap(); }
+        let received = received_hotkey.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(command_for_id(received), Some(Command::Capture { id, action: "capture" }));
+        assert!(listener.replace_bindings(vec![]).is_empty());
+    }
+
     let started = Instant::now();
     drop(listener);
     stopped.recv_timeout(Duration::from_secs(1)).expect("Idle hotkey listener did not stop");
