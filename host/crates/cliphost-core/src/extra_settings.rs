@@ -339,8 +339,8 @@ impl UserSettings {
 
 pub const MENU_CATEGORIES: [&str; 6] = ["window", "file", "favor", "bookmarks", "text", "clipboard"];
 
-fn all_menu_categories() -> String {
-    MENU_CATEGORIES.join(",")
+fn default_menu_categories() -> String {
+    menu_categories("").join(",")
 }
 
 /// Keep the visual order independent of the order in which boxes were checked.
@@ -348,7 +348,14 @@ fn all_menu_categories() -> String {
 pub fn menu_categories(values: &str) -> Vec<&'static str> {
     let selected: Vec<_> = MENU_CATEGORIES.into_iter()
         .filter(|id| values.split(',').any(|v| v.trim() == *id)).collect();
-    if selected.is_empty() { MENU_CATEGORIES.to_vec() } else { selected }
+    if !selected.is_empty() {
+        return selected;
+    }
+    // Fusion already has a dedicated clipboard panel. Keep an explicit opt-in
+    // (including a clipboard-only selection) and all standalone defaults intact.
+    MENU_CATEGORIES.into_iter()
+        .filter(|id| !cfg!(feature = "fusion") || *id != "clipboard")
+        .collect()
 }
 
 fn default_category_bar_mode() -> String {
@@ -358,7 +365,7 @@ fn default_category_bar_mode() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct MenuGlobalSettings {
-    #[serde(default = "all_menu_categories")]
+    #[serde(default = "default_menu_categories")]
     pub visible_categories: String,
     #[serde(default = "default_category_bar_mode")]
     pub category_bar_mode: String,
@@ -397,7 +404,7 @@ fn default_top_edge_dock_delay() -> i32 {
 impl Default for MenuGlobalSettings {
     fn default() -> Self {
         Self {
-            visible_categories: all_menu_categories(),
+            visible_categories: default_menu_categories(),
             category_bar_mode: default_category_bar_mode(),
             menu_font_size: 12.0,
             menu_max_width: 300.0,
@@ -777,8 +784,13 @@ pub fn menu_global_fields(cfg: &MenuGlobalSettings) -> Vec<Value> {
         {
             // Form values are scalars. Store stable action IDs independently of the UI language.
             let mut categories = f("VisibleCategories", tr("显示的分类", "Visible categories"),
-                tr("选择分类栏和贴顶菜单中的标签，至少保留一项。隐藏不影响单独打开窗口、文件、收藏、书签、文本或剪贴板。",
-                    "Choose tabs for the bar and top-edge dock. Keep at least one. Hidden menus can still be opened directly."),
+                if cfg!(feature = "fusion") {
+                    tr("至少保留一项。「剪贴板」也控制工作台的「剪贴板菜单」按钮，不影响剪贴板历史和贴图。",
+                        "Keep at least one category. Clipboard also controls the workspace’s Clip menu button. Clipboard history and pinning stay available.")
+                } else {
+                    tr("选择分类栏和贴顶菜单中的标签，至少保留一项。隐藏不影响单独打开窗口、文件、收藏、书签、文本或剪贴板。",
+                        "Choose tabs for the bar and top-edge dock. Keep at least one. Hidden menus can still be opened directly.")
+                },
                 "", "text", 0, json!(menu_categories(&cfg.visible_categories).join(",")));
             categories["stretchControl"] = json!(true);
             categories
@@ -1107,16 +1119,34 @@ mod tests {
     }
 
     #[test]
+    fn fusion_clipboard_category_uses_defaults_only_without_an_explicit_selection() {
+        let defaults = MenuGlobalSettings::default();
+        let expected = if cfg!(feature = "fusion") {
+            "window,file,favor,bookmarks,text"
+        } else {
+            "window,file,favor,bookmarks,text,clipboard"
+        };
+        assert_eq!(defaults.visible_categories, expected);
+        for explicit in ["window,file,favor", "clipboard", "window,file,favor,bookmarks,text,clipboard"] {
+            let mut cfg = defaults.clone();
+            apply_menu_global(&mut cfg, &json!({"VisibleCategories":explicit}));
+            let stored = serde_json::to_value(&cfg).unwrap();
+            let restored: MenuGlobalSettings = serde_json::from_value(stored).unwrap();
+            assert_eq!(restored.visible_categories, explicit);
+        }
+    }
+
+    #[test]
     fn super_menu_old_and_unrecognized_tabs_remain_reachable() {
         let mut old = serde_json::to_value(MenuGlobalSettings::default()).unwrap();
         old.as_object_mut().unwrap().remove("VisibleCategories");
         old.as_object_mut().unwrap().remove("CategoryBarMode");
         let mut cfg: MenuGlobalSettings = serde_json::from_value(old).unwrap();
-        assert_eq!(cfg.visible_categories, all_menu_categories());
+        assert_eq!(cfg.visible_categories, default_menu_categories());
         assert_eq!(cfg.category_bar_mode, "auto");
         for ids in ["", "bad,1"] {
             apply_menu_global(&mut cfg, &json!({"VisibleCategories":ids,"CategoryBarMode":"bad"}));
-            assert_eq!(cfg.visible_categories, all_menu_categories());
+            assert_eq!(cfg.visible_categories, default_menu_categories());
             assert_eq!(cfg.category_bar_mode, "auto");
         }
     }

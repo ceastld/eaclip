@@ -2,7 +2,7 @@
 
 EaClip 是 Windows 剪贴板管理器。这是 Rust / GPUI 版的主开发仓库，也是安装包、便携包和更新说明的发布仓库。
 
-[EaClip 融合版](docs/fusion.md) 在一个窗口里管理剪贴板、图库、贴图、图片工具和快捷动作，支持截图、标注、文字识别与录屏，提供[单独的 Windows x64 安装包和便携版](https://github.com/ceastld/eaclip/releases/tag/fusion-v0.34.1)。
+[EaClip 融合版](docs/fusion.md) 在一个窗口里管理剪贴板、图库、贴图、图片工具和快捷动作，支持截图、标注、文字识别与录屏，提供[单独的 Windows x64 安装包和便携版](https://github.com/ceastld/eaclip/releases/tag/fusion-v0.34.2)。
 
 ## 下载与版本记录
 

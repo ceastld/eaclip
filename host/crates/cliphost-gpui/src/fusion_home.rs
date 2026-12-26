@@ -28,6 +28,17 @@ const MENUS: [Command; 4] = [
     ("bookmarks", "link", "书签", "Bookmarks"),
 ];
 
+// Only the duplicate clipboard menu follows its category. Window, file and
+// bookmark shortcuts still launch their own menus even if their tabs are hidden.
+fn workspace_menus(style: &Value) -> &'static [Command] {
+    let selected = style["visibleCategories"].as_str().unwrap_or_default();
+    if cliphost_core::extra_settings::menu_categories(selected).contains(&"clipboard") {
+        &MENUS
+    } else {
+        &MENUS[1..]
+    }
+}
+
 impl HomeSettingsPage {
     fn invoke_workspace_action(
         &mut self,
@@ -345,14 +356,16 @@ impl HomeSettingsPage {
                 .child(div().mx(px(12.)).h(px(1.)).bg(p.row_border))
                 .child(lower)
         };
-        let group = |items: [Command; 4], large: bool| {
+        let group = |items: &[Command], large: bool| {
+            // Keep pairs together when four tiles wrap. Three links share one row.
+            let columns = if items.len() == 3 { 3 } else { 2 };
             div()
                 .w_full()
                 .flex_none()
                 .flex()
                 .flex_wrap()
                 .gap(px(9.))
-                .children(items.chunks(2).map(|row| {
+                .children(items.chunks(columns).map(|row| {
                     div()
                         .flex_1()
                         .min_w_0()
@@ -458,7 +471,40 @@ impl HomeSettingsPage {
                     .child(hero(true)),
             )
             .child(header)
-            .child(group(LINKS, true))
-            .child(group(MENUS, false))
+            .child(group(&LINKS, true))
+            .child(group(workspace_menus(&self.host.super_menu_style()), false))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn fusion_workspace_only_hides_the_duplicate_clipboard_menu() {
+        let ids = |style: Value| {
+            workspace_menus(&style)
+                .iter()
+                .map(|m| m.0)
+                .collect::<Vec<_>>()
+        };
+        for selection in ["", "unknown", "window,file,favor", "text"] {
+            assert_eq!(
+                ids(json!({"visibleCategories":selection})),
+                ["window", "file", "bookmarks"]
+            );
+        }
+        for selection in [
+            "clipboard",
+            "file,clipboard",
+            "window,file,favor,bookmarks,text,clipboard",
+        ] {
+            assert_eq!(
+                ids(json!({"visibleCategories":selection})),
+                ["clipboardMenu", "window", "file", "bookmarks"]
+            );
+        }
+        assert!(CAPTURES.iter().any(|item| item.0 == "pin"));
     }
 }

@@ -4,6 +4,12 @@
 
 0.31.18、0.31.19、0.31.20、0.31.22、0.31.25、0.31.27、0.32.9 和 0.32.26 是未公开发布的候选版本，其内容分别由 0.31.21、0.31.23、0.31.26、0.31.28、0.32.10 和 0.32.27 承接，因此不单独列出。
 
+## 0.34.2 融合版（2026-12-26）
+
+[版本说明](../release-notes/fusion-v0.34.2.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/fusion-v0.34.2) · Windows x64
+
+- 工作台的「剪贴板菜单」按钮跟随超级菜单的「剪贴板」分类显示或隐藏。首次使用默认隐藏，已保存的分类选择保持不变。
+
 ## 0.34.1 融合版（2026-12-26）
 
 [版本说明](../release-notes/fusion-v0.34.1.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/fusion-v0.34.1) · Windows x64

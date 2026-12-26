@@ -161,6 +161,27 @@ fn super_menu_trigger_reopens_the_last_left_category() {
     assert_eq!(host.super_menu_reopen_action(), "text");
 }
 
+#[cfg(feature = "fusion")]
+#[test]
+fn fusion_reopening_super_menu_skips_the_hidden_clipboard_category() {
+    let (dir, host) = super_menu_fixture();
+    let select = |visible: &str| {
+        host.settings_form_update(&json!({
+            "configId": "menu_global", "values": {"VisibleCategories": visible}
+        })).unwrap();
+        assert_eq!(host.super_menu_style()["visibleCategories"], visible);
+    };
+    select("clipboard");
+    assert_eq!(host.super_menu_reopen_action(), "clipboard");
+    host.inner.lock().super_menu.last_category = Some("clipboard");
+    select("window,file,favor");
+    assert_eq!(host.super_menu_reopen_action(), "super");
+    drop(host);
+    let reopened = HostState::open(AppPaths::from_data_root(dir.path().join("data")), 28965).unwrap();
+    assert_eq!(reopened.super_menu_style()["visibleCategories"], "window,file,favor");
+    assert_eq!(reopened.super_menu_reopen_action(), "super");
+}
+
 #[test]
 fn super_menu_custom_tabs_survive_restart_and_skip_hidden_categories() {
     let (dir, host) = super_menu_fixture();

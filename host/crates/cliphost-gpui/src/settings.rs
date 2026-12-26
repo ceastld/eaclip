@@ -5491,6 +5491,13 @@ impl SettingsWindow {
             page.update(cx, |page, cx| page.refresh(window, cx));
         }
         if let Some(page) = &self.reopen_page { page.update(cx, |page, cx| page.refresh_page(cx)); }
+        #[cfg(feature = "fusion")]
+        if self.active == HOME_PAGE {
+            // The super menu can edit its category selection while the workspace is open.
+            if let Some(page) = &self.home_page {
+                page.update(cx, |_, cx| cx.notify());
+            }
+        }
         // New categories must not initialize from a pre-event cached value.
         // Existing entities refresh separately without losing their drafts.
         self.schemas.clear();
