@@ -18,6 +18,7 @@ pub const ACTIONS: [&str; 9] = [
 
 pub struct Runtime {
     pub dispatch: fn(&str) -> Result<(), String>,
+    pub dispatch_from_workspace: fn(&str) -> Result<(), String>,
     pub register_pin: fn(u32),
 }
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
@@ -54,15 +55,26 @@ impl HostState {
         }
     }
 
-    pub fn prepare_fusion_capture(&self) -> Result<(), String> {
-        let handles = self.fusion_window_handles();
+    pub fn prepare_fusion_capture(&self, from_workspace: bool) -> Result<(), String> {
+        // 全局快捷键可以截取主窗口本身。只有主窗口里的按钮才需要先收起它。
+        let handles = self.fusion_window_handles(from_workspace);
         self.window_hide();
-        self.dismiss_native_window("main");
+        if from_workspace {
+            self.dismiss_native_window("main");
+        }
         self.dismiss_native_window("panel");
         wait_for_windows(&handles)
     }
 
     pub fn launch_fusion(&self, action: &str) -> Result<(), String> {
+        self.launch_fusion_action(action, false)
+    }
+
+    pub fn launch_fusion_from_workspace(&self, action: &str) -> Result<(), String> {
+        self.launch_fusion_action(action, true)
+    }
+
+    fn launch_fusion_action(&self, action: &str, from_workspace: bool) -> Result<(), String> {
         if destination(action).is_some() {
             self.open_capture_page(action);
             return Ok(());
@@ -77,7 +89,11 @@ impl HostState {
         let result = if action == "updates" {
             open::that_detached(RELEASES_URL).map_err(|err| err.to_string())
         } else if let Some(runtime) = RUNTIME.get() {
-            (runtime.dispatch)(action)
+            if from_workspace {
+                (runtime.dispatch_from_workspace)(action)
+            } else {
+                (runtime.dispatch)(action)
+            }
         } else {
             Err(tr(
                 "截图服务尚未就绪，请稍后重试。",
@@ -98,7 +114,7 @@ impl HostState {
     }
 }
 
-// Wait on the resident's background thread so the GPUI thread can retire both windows.
+// Wait on the resident thread for just the windows dismissed by this request.
 #[cfg(windows)]
 fn wait_for_windows(handles: &[isize]) -> Result<(), String> {
     use std::time::{Duration, Instant};

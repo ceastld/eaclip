@@ -6,6 +6,13 @@
 
 融合版 0.34.2 为未公开发布的候选版本，菜单调整已合入 0.34.3。
 
+## 0.34.5 融合版（2026-12-26）
+
+[版本说明](../release-notes/fusion-v0.34.5.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/fusion-v0.34.5) · Windows x64
+
+- 修复旧文字贴图和图片标注的撤销历史无法读取，导致新贴图报错的问题。复制贴图时保存的原位和倍率也可正确读取。
+- 使用全局快捷键或托盘截图时保留主窗口，只有从主窗口内点击截图才先收起它。
+
 ## 0.34.4 融合版（2026-12-26）
 
 [版本说明](../release-notes/fusion-v0.34.4.md) · [Release](https://github.com/ceastld/eaclip/releases/tag/fusion-v0.34.4) · Windows x64

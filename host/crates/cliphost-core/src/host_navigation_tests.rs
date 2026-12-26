@@ -31,6 +31,40 @@ fn native_close_clipboard_ends_fake_focus_and_allows_next_show() {
     }
 }
 
+#[cfg(feature = "fusion")]
+#[test]
+fn fusion_hotkey_keeps_workspace_and_only_waits_for_transient_windows() {
+    crate::clipboard::force_headless(true);
+    let dir = tempdir().unwrap();
+    let host = HostState::open(AppPaths::from_data_root(dir.path().join("data")), 28965).unwrap();
+    host.set_main_hwnd(42);
+    assert!(!host.fusion_window_handles(false).contains(&42));
+    assert!(host.fusion_window_handles(true).contains(&42));
+    host.set_main_hwnd(0);
+
+    for (visible, from_workspace) in [(true, false), (false, false), (true, true)] {
+        host.request_show();
+        host.inner.lock().ui.main_visible = visible;
+        host.inner.lock().ui.panel_visible = true;
+        while host.take_chrome_command().is_some() {}
+        host.prepare_fusion_capture(from_workspace).unwrap();
+
+        let commands = std::iter::from_fn(|| host.take_chrome_command()).collect::<Vec<_>>();
+        assert_eq!(
+            commands
+                .iter()
+                .any(|cmd| matches!(cmd, ChromeCommand::HideMain)),
+            from_workspace
+        );
+        assert_eq!(
+            host.inner.lock().ui.main_visible,
+            visible && !from_workspace
+        );
+        assert!(!host.inner.lock().ui.panel_visible);
+        assert!(!host.hide_snapshot().visible);
+    }
+}
+
 #[test]
 fn native_close_main_and_panel_hide_only_the_requested_host() {
     crate::clipboard::force_headless(true);

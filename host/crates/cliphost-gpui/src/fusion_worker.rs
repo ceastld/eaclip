@@ -73,11 +73,11 @@ pub(super) fn attach(
                 host.open_capture_page(name);
             }
         },
-        move || {
+        move |from_workspace| {
             capture
                 .upgrade()
                 .ok_or_else(|| "宿主已退出".to_string())?
-                .prepare_fusion_capture()
+                .prepare_fusion_capture(from_workspace)
         },
         move |message, failed| {
             if let Some(host) = feedback.upgrade() {
@@ -93,6 +93,7 @@ pub(super) fn attach(
     )?;
     fusion::install(fusion::Runtime {
         dispatch: resident::dispatch,
+        dispatch_from_workspace: resident::dispatch_from_workspace,
         register_pin: resident::register_pin,
     })?;
     Ok(guard)
@@ -111,6 +112,7 @@ fn fusion_resident_round_trip() {
     );
     let root = tempfile::tempdir().unwrap();
     let (tx, rx) = mpsc::channel();
+    let (capture_tx, capture_rx) = mpsc::channel();
     // 该用例使用 --exact 单独运行，在创建事件线程之前设置配置路径。
     unsafe {
         std::env::set_var("RUSTSHOT_DATA_DIR", root.path());
@@ -121,7 +123,11 @@ fn fusion_resident_round_trip() {
         move |page| {
             let _ = tx.send(page);
         },
-        || Err("Unexpected capture during navigation".into()),
+        move |from_workspace| {
+            let _ = capture_tx.send(from_workspace);
+            // 验证真实消息队列，但不要冻结测试机桌面或启动截图进程。
+            Err("Intercepted test capture".into())
+        },
         |_, _| {},
     )
     .unwrap();
@@ -137,6 +143,17 @@ fn fusion_resident_round_trip() {
         resident::dispatch(action).unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(4)).unwrap(), page);
         assert!(fusion::destination(page).is_some());
+    }
+    assert!(capture_rx.try_recv().is_err());
+    resident::dispatch("capture").unwrap();
+    resident::dispatch_from_workspace("capture").unwrap();
+    resident::dispatch("quick:ocr-copy").unwrap();
+    resident::dispatch_from_workspace("record").unwrap();
+    for expected in [false, true, false, true] {
+        assert_eq!(
+            capture_rx.recv_timeout(Duration::from_secs(4)).unwrap(),
+            expected
+        );
     }
     drop(guard);
     assert!(resident::dispatch("history").is_err());

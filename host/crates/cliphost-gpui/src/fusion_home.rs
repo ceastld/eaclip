@@ -60,7 +60,7 @@ impl HomeSettingsPage {
             let host = self.host.clone();
             cx.background_executor()
                 .spawn(async move {
-                    let _ = host.launch_fusion(id);
+                    let _ = host.launch_fusion_from_workspace(id);
                 })
                 .detach();
         } else {

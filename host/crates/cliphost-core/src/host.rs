@@ -3964,9 +3964,10 @@ impl HostState {
     }
 
     #[cfg(feature = "fusion")]
-    pub(crate) fn fusion_window_handles(&self) -> [isize; 3] {
+    pub(crate) fn fusion_window_handles(&self, from_workspace: bool) -> [isize; 3] {
         let inner = self.inner.lock();
-        [inner.host_hwnd, inner.main_hwnd, inner.panel_hwnd]
+        let main = if from_workspace { inner.main_hwnd } else { 0 };
+        [inner.host_hwnd, main, inner.panel_hwnd]
     }
 
     pub fn window_hide(&self) -> Value {
