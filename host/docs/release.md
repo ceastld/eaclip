@@ -57,6 +57,8 @@ gh workflow run rust-release.yml --ref rust-vX.Y.Z -f publish=true -f architectu
 
 ## 确认用户可更新
 
+Windows x64 便携 ZIP 同时用于旧版应用内更新。发布流程在原有的 ZIP 验收中检查旧更新器支持的文件名、目录结构和大小限制。校验失败会停止发布。许可证可写入包内 `README.txt`，额外运行库通过按需下载或独立附件分发。
+
 常规 x64 软件发布在 GitHub 附件复核通过后启动以下任务。
 
 - `notify-update-api` 通知 `app-updates` 并回读公开版本清单。ZIP 摘要、大小和下载地址匹配后即可确认客户端能检查到更新。清单中的 ZIP 和校验文件固定使用 GitHub Release 地址，保持旧客户端兼容。

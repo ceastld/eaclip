@@ -381,6 +381,7 @@ jobs:
         run: |
           ./host/scripts/Test-StandaloneRuntime.ps1 -AssetDirectory .tmp/assets `
             -ExpectedArchitecture $env:RELEASE_ARCH -ExpectedVersion $env:RELEASE_VERSION `
+            -RequireLegacyUpdateCompatibility:($env:RELEASE_ARCH -eq 'x64') `
             -OutputDirectory .tmp/ci/logs/runtime-smoke 2>&1 |
             Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE '.tmp/ci/logs/runtime-smoke.log')
 

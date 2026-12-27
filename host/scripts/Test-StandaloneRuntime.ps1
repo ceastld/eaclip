@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][ValidateSet('x64', 'arm64')][string]$ExpectedArchitecture,
     [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$ExpectedVersion,
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [ValidateRange(1024, 65535)][int]$ApiPort = 29065
+    [ValidateRange(1024, 65535)][int]$ApiPort = 29065,
+    [switch]$RequireLegacyUpdateCompatibility
 )
 
 # Reuses the 0.31.13 ARM64 frozen-artifact smoke: read the original ZIP as
@@ -66,20 +67,48 @@ if ($info.product -cne 'ClipHost Rust' -or $info.version -cne "$ExpectedVersion.
     $info.architecture -cne $ExpectedArchitecture -or $manifestTarget -cne $target -or
     $info.renderer -cne 'gpui' -or $info.profile -cne 'release' -or $info.embeddedFrontend -ne $false -or
     $info.executable -cne 'cliphost-app.exe') { throw 'Portable asset metadata does not match the expected GPUI Release.' }
+$metadataNames = @('build-info.json', 'SHA256SUMS.txt', 'README.txt')
 $allowed = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-foreach ($name in @('build-info.json', 'SHA256SUMS.txt', 'README.txt') + @($info.files.name)) {
+foreach ($name in $metadataNames + @($info.files.name)) {
     if (!$name -or $name -match '[\\/:]' -or $name -in @('.', '..') -or !$allowed.Add($name)) { throw 'Invalid package payload name.' }
 }
 $archive = [IO.Compression.ZipFile]::OpenRead($zip)
 try {
+    # The published x64 ZIP is also the update payload for 0.32.x clients.
+    # Their file allowlist and size limits are fixed in the installed updater.
+    if ($RequireLegacyUpdateCompatibility -and (
+        $ExpectedArchitecture -cne 'x64' -or (Get-Item -LiteralPath $zip).Length -gt 512MB -or
+        $archive.Entries.Count -gt 72 -or @($info.files).Count -gt 64 -or
+        ($info.ContainsKey('localDeployment') -and ($info.localDeployment -isnot [bool] -or $info.localDeployment)))) {
+        throw 'The ZIP or build-info exceeds the legacy x64 update format.'
+    }
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $rootSeen = $false
+    $expandedBytes = 0L
     foreach ($entry in $archive.Entries) {
         if ($entry.FullName.EndsWith('/')) {
-            if ($entry.FullName -cne 'ClipHost-Rust/') { throw "Unexpected portable ZIP directory: $($entry.FullName)" }
+            if ($entry.FullName -cne 'ClipHost-Rust/' -or $rootSeen) { throw "Unexpected portable ZIP directory: $($entry.FullName)" }
+            $rootSeen = $true
             continue
         }
         if ($entry.FullName -cnotmatch '^ClipHost-Rust/([^/\\]+)$' -or !$allowed.Contains($Matches[1]) -or !$seen.Add($Matches[1])) {
             throw "Unexpected portable ZIP entry: $($entry.FullName)"
+        }
+        if ($RequireLegacyUpdateCompatibility) {
+            $name = $Matches[1]
+            $expandedBytes += $entry.Length
+            $mode = ($entry.ExternalAttributes -shr 16) -band 0xf000
+            if ($name -cnotin $metadataNames -and (
+                $name -cnotin $info.files.name -or
+                $name -cnotmatch '\A(?:cliphost-app\.exe|Start-ClipHostDiagnostics\.(?:ps1|cmd)|(?:vcruntime140|msvcp140)[a-z0-9._-]*\.dll|(?:concrt140|vccorlib140)\.dll)\z' -or
+                $name.Length -gt 100)) {
+                throw "Legacy updaters cannot install this ZIP entry: $name"
+            }
+            if ($mode -notin @(0, 0x8000) -or $entry.Length -le 0 -or $entry.Length -gt 512MB -or
+                $entry.Length -gt 200 * [Math]::Max(1L, $entry.CompressedLength) -or
+                $expandedBytes -gt 1GB -or ($name -cin $metadataNames -and $entry.Length -gt 1MB)) {
+                throw "ZIP entry exceeds the legacy update format: $name"
+            }
         }
     }
     if ($seen.Count -ne $allowed.Count) { throw 'Incomplete portable ZIP payload.' }
