@@ -112,7 +112,7 @@ def api_request(token, url, *, method="GET", body=None, allow_missing=False):
         raise MirrorError(f"CNB API {method} could not be reached") from None
 
 
-def get_release(token, tag, latest, title):
+def get_release(token, tag, latest, title, body=None):
     lookup = f"{CNB_API}/tags/{tag}"
     mirror = api_request(token, lookup, allow_missing=True)
     if mirror is None:
@@ -120,7 +120,7 @@ def get_release(token, tag, latest, title):
             "tag_name": tag,
             "target_commitish": "main",
             "name": title,
-            "body": f"Windows ZIP mirror. [Official Release](https://github.com/ceastld/eaclip/releases/tag/{tag})",
+            "body": body if body is not None else f"Windows ZIP mirror. [Official Release](https://github.com/ceastld/eaclip/releases/tag/{tag})",
             "draft": False,
             "prerelease": False,
             "make_latest": "true" if tag == latest else "false",
@@ -180,8 +180,8 @@ def upload(token, release_id, expected):
     api_request(token, confirmation, method="POST")
 
 
-def mirror_assets(assets, token, tag, latest, title, verify_only):
-    release = None if verify_only else get_release(token, tag, latest, title)
+def mirror_assets(assets, token, tag, latest, title, verify_only, *, release_body=None):
+    release = None if verify_only else get_release(token, tag, latest, title, release_body)
     # A newly created release may report null until the first asset is registered.
     registered = release.get("assets") if release else None
     existing = {item["name"] for item in registered or []}

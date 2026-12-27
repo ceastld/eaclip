@@ -102,7 +102,7 @@ $hasCapture = $info.ContainsKey('ocrRuntime')
 if ($hasCapture) {
     . (Join-Path $PSScriptRoot 'StandaloneCapturePayload.ps1')
     Assert-ClipHostCapturePayload -Directory $package -Info $info
-    $nonBinary += @(Get-ClipHostCaptureNoticeNames)
+    if (!$info.ContainsKey('ocrRuntimeDistribution')) { $nonBinary += @(Get-ClipHostCaptureNoticeNames) }
 }
 $payloads = @(foreach ($file in $info.files) {
     $path = Join-Path $package $file.name

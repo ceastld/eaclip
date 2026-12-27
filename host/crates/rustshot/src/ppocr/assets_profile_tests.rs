@@ -184,12 +184,18 @@ fn profile_download_sources_keep_independent_mirrors_and_pinned_identities() {
     for profile in [&tiny, &small] {
         for asset in profile.models.recognition_assets() {
             let sources = independent_https_sources(asset);
+            assert!(sources[0].url.starts_with(
+                "https://cnb.cool/alinko-downloads/eaclip/-/releases/download/ocr-cpu-api24-v1/"
+            ));
             assert_eq!(sources[0].name, sources[1].name);
             assert_eq!(sources[0].bytes, sources[1].bytes);
             assert_eq!(sources[0].sha256, sources[1].sha256);
             assert_eq!(Some(sources[1].url), asset.upstream_url.as_deref());
         }
         let runtime = independent_https_sources(&profile.runtime.archive);
+        assert!(runtime[0].url.starts_with(
+            "https://cnb.cool/alinko-downloads/eaclip/-/releases/download/ocr-cpu-api24-v1/"
+        ));
         assert_eq!(runtime[0].name, "onnxruntime-win-x64-1.24.4-runtime.zip");
         assert_eq!(runtime[0].bytes, 5_294_996);
         assert_eq!(

@@ -117,6 +117,10 @@ jobs:
               output.write("architectures=" + " ".join(item["arch"] for item in matrix["include"]) + "\n")
           PY
 
+      - name: Verify the pinned public CNB OCR resources before publishing
+        if: github.event_name == 'workflow_dispatch' && inputs.publish && (inputs.architectures == 'x64' || inputs.architectures == 'all')
+        run: python3 host/scripts/mirror_ocr_cnb.py --verify-only
+
       # A formal dispatch usually follows the tag push by a few seconds.
       # It waits on the same ref lock. Yield before provisioning Windows VMs.
       - name: Check for a queued manual run of this exact tag

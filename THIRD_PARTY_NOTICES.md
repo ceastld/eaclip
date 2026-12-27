@@ -4,9 +4,9 @@
 
 [截图引擎](host/crates/rustshot) 源自 [RaiShot 989e4d7](https://github.com/ceastld/raishot/tree/989e4d785d51282481f8bf5699c5650780969c0a)，沿用 [MIT 许可](host/crates/rustshot/LICENSE) 和[第三方声明](host/crates/rustshot/THIRD_PARTY_NOTICES.md)。GPUI 的图形库补丁源自 [1da9dab](https://github.com/ceastld/raishot/tree/1da9dab988baec71d8e2f4fdcf8e0a4c92b6b897)，保留 [RaiShot 许可](host/vendor/RaiShot-LICENSE.txt) 和 [GPUI Apache-2.0 许可](host/vendor/gpui/LICENSE-APACHE)。输入触发组件保留 [OmniTrigger MIT 许可](host/crates/rustshot/vendor/omnitrigger/LICENSE)。
 
-EaClip 的 Windows x64 桌面版使用 Visual Studio 提供的 Microsoft Visual C++ 可再发行运行库，随附 [ONNX Runtime 1.24.4](https://github.com/microsoft/onnxruntime/tree/v1.24.4) CPU 运行库、MIT 许可和第三方声明。OCR 模型和字典按需获取，来源及许可见截图引擎的第三方声明。
+EaClip 的 Windows x64 桌面版使用 Visual Studio 提供的 Microsoft Visual C++ 可再发行运行库，[ONNX Runtime 1.24.4](https://github.com/microsoft/onnxruntime/tree/v1.24.4) CPU 运行库、MIT 许可和第三方声明与 OCR 模型及字典均在需要识别时按需获取并校验，来源及许可见截图引擎的第三方声明。
 
-便携包与安装包随附 `LICENSE-RaiShot.txt`、`THIRD_PARTY_NOTICES-RaiShot.md`、`LICENSE-OmniTrigger.txt`、`LICENSE-GPUI-APACHE.txt`、`LICENSE-ONNXRuntime.txt`、`THIRD-PARTY-ONNXRuntime.txt` 和本声明。Quicker 宿主依赖将这些文本保存在 `build-info.json` 的 `thirdPartyNotices` 字段内。
+便携包与安装包在 `README.txt` 和 `build-info.json` 的 `thirdPartyNotices` 字段内保留 `LICENSE-RaiShot.txt`、`THIRD_PARTY_NOTICES-RaiShot.md`、`LICENSE-OmniTrigger.txt`、`LICENSE-GPUI-APACHE.txt` 和本声明全文。Quicker 宿主依赖保留该清单字段。ONNX Runtime 的 `LICENSE-ONNXRuntime.txt`、`THIRD-PARTY-ONNXRuntime.txt` 与运行库一起进入按需下载的版本化缓存。
 
 ## 图标压缩
 

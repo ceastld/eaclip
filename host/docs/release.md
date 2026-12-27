@@ -82,6 +82,10 @@ CNB 仓库使用社区免费额度。将具有 `repo-release:rw` 权限的 CNB �
 
 需要补传或重新校验时，可在保留原始构建附件的 14 天内运行 **Mirror Windows ZIPs to CNB**，填入 GitHub Release 标签和原 **Rust Windows Release** 的 run ID。勾选 `verify_only` 时只验证公开下载，无需令牌。补传会复用已有附件，无需重建、重发 GitHub Release 或调整动作版本。
 
+### OCR 资源镜像
+
+Tiny / Small 的本地 OCR 运行库、模型、字典与许可共用独立 CNB 标签 [ocr-cpu-api24-v1](https://cnb.cool/alinko-downloads/eaclip/-/releases/tag/ocr-cpu-api24-v1)，不列为应用最新版本。执行 **Mirror OCR resources to CNB** 同步一次，逐个匿名回读并校验固定大小与 SHA-256；正式 x64 发布前还会只读复核。客户端优先 CNB、失败时回退清单固定官方来源，表格结构模型仍走 ModelScope，复用共用运行库与许可。镜像迁移脚本可读取旧的精确字节，但客户端不再访问 Bitiful。
+
 ## 更新 Quicker V2 动作
 
 需要固定证据时，执行 `pwsh ./release-cliphost-rust.ps1 plan -SourceRef rust-v<版本>`。默认计划只覆盖应用发布。`-Scope dependencies` 核对依赖，`-Scope actions` 从同级 Quicker 工作区读取唯一动作登记。计划与回执默认位于仓库的 `.tmp/`。
@@ -156,7 +160,7 @@ if ($LASTEXITCODE -ne 0) { throw '续发未确认，请重新核对本次记录�
 
 ## Windows x64 截图功能
 
-`cliphost-gpui` 默认启用同仓的 `rustshot` 库。使用同一个 `rust-v` 标签、更新清单和安装器。构建清单校验链接的本地模块，打包时纳入 OCR 运行库和许可。CI 除宿主回归测试外，还在隔离桌面验证热键及截图服务，在临时环境验证新装、升级与双版本共存。
+`cliphost-gpui` 默认启用同仓的 `rustshot` 库。使用同一个 `rust-v` 标签、更新清单和安装器。构建清单校验链接的本地模块，打包保留已有宿主文件布局，截图引擎许可全文写入 README 和清单，OCR 运行库、许可、模型和字典按需下载并校验。CI 除宿主回归测试外，还在隔离桌面验证热键及截图服务，在临时环境验证新装、升级与双版本共存。
 
 在 `host` 目录用 `cargo run --locked -p cliphost-gpui --example settings_structure_visual -- --scenario fusion --exit-after-ms 50000` 验收主窗口切页。此调试用例使用隔离目录，仅捕获自身测试窗口。可用 `EACLIP_PREVIEW_IMAGES` 传入以分号分隔的本地测试图片路径。
 

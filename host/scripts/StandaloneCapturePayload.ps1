@@ -17,6 +17,25 @@ function Get-ClipHostCaptureNoticeNames {
     'THIRD-PARTY-ONNXRuntime.txt'
 }
 
+# The standalone and Quicker distributions both retain complete license text
+# without introducing new root filenames that older updaters reject.
+function Get-ClipHostCaptureNotices {
+    $notices = [ordered]@{}
+    foreach ($notice in (Get-ClipHostCaptureNoticeSources).GetEnumerator()) {
+        $text = [IO.File]::ReadAllText($notice.Value, [Text.UTF8Encoding]::new($false, $true))
+        if ([string]::IsNullOrWhiteSpace($text)) { throw "Empty capture notice: $($notice.Key)" }
+        $notices.Add($notice.Key, $text)
+    }
+    return $notices
+}
+
+function Get-ClipHostCaptureNoticeText($Notices) {
+    $sections = foreach ($notice in $Notices.GetEnumerator()) {
+        "===== $($notice.Key) =====" + [Environment]::NewLine + $notice.Value
+    }
+    return ($sections -join ([Environment]::NewLine + [Environment]::NewLine))
+}
+
 function Assert-ClipHostCaptureArtifact([object[]]$Records) {
     $library = @($Records | Where-Object {
         $_.reason -ceq 'compiler-artifact' -and $_.target.name -ceq 'rustshot' -and $_.target.kind -ccontains 'lib'
@@ -66,31 +85,14 @@ function Add-ClipHostCapturePayload([string]$Directory) {
         }
     }
     $runtime = Get-ClipHostCaptureRuntime
-    $archive = $runtime.archive
-    $download = Join-Path $Directory ("onnxruntime-$([guid]::NewGuid().ToString('N')).zip")
-    try {
-        Invoke-WebRequest -Uri $archive.upstream_url -OutFile $download -TimeoutSec 180 -MaximumRetryCount 2
-        Assert-ClipHostCaptureFile $download $archive.upstream_bytes $archive.upstream_sha256
-        $zip = [IO.Compression.ZipFile]::OpenRead($download)
-        try {
-            foreach ($file in $runtime.files) {
-                $entry = $zip.GetEntry($file.member)
-                if (!$entry -or $entry.Length -ne $file.bytes) { throw "OCR 文件异常：$($file.member)" }
-                $destination = Join-Path $Directory $file.name
-                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destination, $false)
-                Assert-ClipHostCaptureFile $destination $file.bytes $file.sha256
-                if ($file.name -like '*.dll' -and (Read-ClipHostPortableExecutable -Path $destination).architecture -cne 'x64') {
-                    throw "OCR 运行库架构错误：$($file.name)"
-                }
-            }
-        } finally { $zip.Dispose() }
-    } finally {
-        if (Test-Path -LiteralPath $download) { Remove-Item -LiteralPath $download -Force }
+    # ONNX Runtime and models are obtained by the existing verified OCR cache
+    # when recognition first needs them. Keep only source identity and licenses
+    # for the statically linked capture components in the application package.
+    return [ordered]@{
+        sourceCommit=$commit; raiShotCommit=$commit
+        ocrRuntime=$runtime.directory; ocrRuntimeDistribution='on-demand'
+        thirdPartyNotices=(Get-ClipHostCaptureNotices)
     }
-    foreach ($notice in (Get-ClipHostCaptureNoticeSources).GetEnumerator()) {
-        Copy-Item -LiteralPath $notice.Value -Destination (Join-Path $Directory $notice.Key)
-    }
-    return [ordered]@{ sourceCommit=$commit; raiShotCommit=$commit; ocrRuntime=$runtime.directory }
 }
 
 function Assert-ClipHostCapturePayload([string]$Directory, $Info) {
@@ -99,6 +101,31 @@ function Assert-ClipHostCapturePayload([string]$Directory, $Info) {
         $Info.sourceCommit -cnotmatch '^[0-9a-f]{40}$' -or $Info.raiShotCommit -cne $Info.sourceCommit) {
         throw '截图引擎版本或 OCR 运行库不匹配。'
     }
+    if ($Info.ContainsKey('ocrRuntimeDistribution')) {
+        if ($Info.ocrRuntimeDistribution -cne 'on-demand') { throw 'Unknown OCR runtime distribution.' }
+        # Do not accidentally warm the runtime cache by putting these files
+        # beside the host; licenses for ONNX accompany its verified download.
+        foreach ($name in @('onnxruntime.dll', 'onnxruntime_providers_shared.dll') + @(Get-ClipHostCaptureNoticeNames)) {
+            if ($Info.files.name -icontains $name -or (Test-Path -LiteralPath (Join-Path $Directory $name))) {
+                throw "Unexpected bundled OCR runtime or separate notice: $name"
+            }
+        }
+        $expected = Get-ClipHostCaptureNotices
+        $actual = $Info.thirdPartyNotices
+        if (!$actual -or $actual.Count -ne $expected.Count) { throw 'Incomplete capture notices.' }
+        foreach ($notice in $expected.GetEnumerator()) {
+            if (!$actual.Contains($notice.Key) -or $actual[$notice.Key] -cne $notice.Value) {
+                throw "Capture notice differs from source: $($notice.Key)"
+            }
+        }
+        $readme = [IO.File]::ReadAllText((Join-Path $Directory 'README.txt'), [Text.UTF8Encoding]::new($false, $true))
+        if (!$readme.Contains((Get-ClipHostCaptureNoticeText $expected), [StringComparison]::Ordinal)) {
+            throw 'README must contain the complete capture notices.'
+        }
+        return
+    }
+
+    # Previously published bundled packages retain their original validation.
     foreach ($name in @('onnxruntime.dll', 'onnxruntime_providers_shared.dll') + @(Get-ClipHostCaptureNoticeNames)) {
         if ($Info.files.name -cnotcontains $name) { throw "缺少截图组件或许可：$name" }
     }

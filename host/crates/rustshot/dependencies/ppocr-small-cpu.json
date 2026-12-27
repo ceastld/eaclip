@@ -7,7 +7,7 @@
     "directory": "onnxruntime-cpu-1.24.4-win-x64",
     "archive": {
       "name": "onnxruntime-win-x64-1.24.4-runtime.zip",
-      "url": "https://s3.bitiful.net/quicker-pkgs/rustshot/dependencies/cpu-api24-tiny-1/runtime/v1.24.4/onnxruntime-win-x64-1.24.4-runtime.zip",
+      "url": "https://cnb.cool/alinko-downloads/eaclip/-/releases/download/ocr-cpu-api24-v1/onnxruntime-win-x64-1.24.4-runtime.zip",
       "bytes": 5294996,
       "sha256": "a8622a7ebf7f560cade2707070a8005f12aa2b27d0b8a6055a21feef158bd2e8",
       "upstream_url": "https://github.com/microsoft/onnxruntime/releases/download/v1.24.4/onnxruntime-win-x64-1.24.4.zip",
@@ -50,35 +50,35 @@
     ],
     "detection": {
       "name": "det.onnx",
-      "url": "https://s3.bitiful.net/quicker-pkgs/rustshot/dependencies/cpu-api24-small-1/models/ppocrv6-small-pinned-1/det.onnx",
+      "url": "https://cnb.cool/alinko-downloads/eaclip/-/releases/download/ocr-cpu-api24-v1/ppocrv6-small-det.onnx",
       "bytes": 9880512,
       "sha256": "d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e",
       "upstream_url": "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/28fe5895c24fd108c19eb3e8479f4ab385fbfc62/inference.onnx?download=true"
     },
     "classification": {
       "name": "cls.onnx",
-      "url": "https://s3.bitiful.net/quicker-pkgs/rustshot/dependencies/cpu-api24-tiny-1/models/ppocrv6-tiny-pinned-1/cls.onnx",
+      "url": "https://cnb.cool/alinko-downloads/eaclip/-/releases/download/ocr-cpu-api24-v1/cls.onnx",
       "bytes": 1019454,
       "sha256": "94a6a0a0425f2b5f08b5df72086f2d72abe40f1d22f6d12d2cd83674f11f2ff3",
       "upstream_url": "https://huggingface.co/PaddlePaddle/PP-LCNet_x0_25_textline_ori_onnx/resolve/aea1f18d97338aaf84b463f90192f2820524a00a/inference.onnx?download=true"
     },
     "recognition": {
       "name": "rec.onnx",
-      "url": "https://s3.bitiful.net/quicker-pkgs/rustshot/dependencies/cpu-api24-small-1/models/ppocrv6-small-pinned-1/rec.onnx",
+      "url": "https://cnb.cool/alinko-downloads/eaclip/-/releases/download/ocr-cpu-api24-v1/ppocrv6-small-rec.onnx",
       "bytes": 21159378,
       "sha256": "5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634",
       "upstream_url": "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/b8f84f0b80c529de40b4fbb3544b84fa7233a513/inference.onnx?download=true"
     },
     "dictionary": {
       "name": "ppocrv6_dict.txt",
-      "url": "https://s3.bitiful.net/quicker-pkgs/rustshot/dependencies/cpu-api24-small-1/models/ppocrv6-small-pinned-1/ppocrv6_dict.txt",
+      "url": "https://cnb.cool/alinko-downloads/eaclip/-/releases/download/ocr-cpu-api24-v1/ppocrv6_dict.txt",
       "bytes": 74947,
       "sha256": "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d",
       "upstream_url": "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/b03f46425e8ff4442b268ce449e3eef758146cd4/ppocr/utils/dict/ppocrv6_dict.txt"
     },
     "license": {
       "name": "LICENSE-PaddleOCR.txt",
-      "url": "https://s3.bitiful.net/quicker-pkgs/rustshot/dependencies/cpu-api24-tiny-1/models/ppocrv6-tiny-pinned-1/LICENSE-PaddleOCR.txt",
+      "url": "https://cnb.cool/alinko-downloads/eaclip/-/releases/download/ocr-cpu-api24-v1/LICENSE-PaddleOCR.txt",
       "bytes": 11376,
       "sha256": "3840c5c0c61c294264d2dd77b8777be6ddd90121ef4e0e64abcd22edea581d6e",
       "upstream_url": "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/b03f46425e8ff4442b268ce449e3eef758146cd4/LICENSE"

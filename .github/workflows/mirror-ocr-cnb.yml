@@ -1,0 +1,35 @@
+name: Mirror OCR resources to CNB
+
+on:
+  workflow_dispatch:
+    inputs:
+      verify_only:
+        description: Only verify existing public OCR assets
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: eaclip-ocr-cnb-cpu-api24-v1
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    if: github.repository == 'ceastld/eaclip'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and mirror pinned OCR resources
+        env:
+          CNB_RELEASE_TOKEN: ${{ !inputs.verify_only && secrets.CNB_RELEASE_TOKEN || '' }}
+          VERIFY_ONLY: ${{ inputs.verify_only }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "$VERIFY_ONLY" == true ]]; then args+=(--verify-only); fi
+          python3 host/scripts/mirror_ocr_cnb.py "${args[@]}"

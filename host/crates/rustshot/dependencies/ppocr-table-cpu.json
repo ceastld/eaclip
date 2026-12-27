@@ -17,7 +17,7 @@
     },
     "license": {
       "name": "LICENSE-PaddleOCR.txt",
-      "url": "https://s3.bitiful.net/quicker-pkgs/rustshot/dependencies/cpu-api24-tiny-1/models/ppocrv6-tiny-pinned-1/LICENSE-PaddleOCR.txt",
+      "url": "https://cnb.cool/alinko-downloads/eaclip/-/releases/download/ocr-cpu-api24-v1/LICENSE-PaddleOCR.txt",
       "bytes": 11376,
       "sha256": "3840c5c0c61c294264d2dd77b8777be6ddd90121ef4e0e64abcd22edea581d6e",
       "upstream_url": "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/b03f46425e8ff4442b268ce449e3eef758146cd4/LICENSE"
@@ -33,5 +33,5 @@
     "model": "Apache-2.0",
     "model_provenance": "PaddlePaddle SLANet_plus converted to ONNX by RapidAI/RapidTable v2.0.0; upstream model terms remain applicable."
   },
-  "policy": "Only invoked by an explicit table recognition task. ORT is shared with the fixed CPU OCR runtime; this manifest does not download text recognition models. No .NET, host application, Agent, external CLI, image upload, or screenshot initialization dependency. ModelScope is the verified public source until a byte-identical Bitiful mirror is published."
+  "policy": "Only invoked by an explicit table recognition task. ORT is shared with the fixed CPU OCR runtime; this manifest does not download text recognition models. No .NET, host application, Agent, external CLI, image upload, or screenshot initialization dependency. The table structure model remains on ModelScope; the shared OCR runtime and license use the verified CNB mirror."
 }

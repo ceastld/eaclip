@@ -124,7 +124,11 @@ function Prepare-RustDependency {
     if ($info.ContainsKey('ocrRuntime')) {
         . (Join-Path $PSScriptRoot 'StandaloneCapturePayload.ps1')
         Assert-ClipHostCapturePayload -Directory $sourceRoot -Info $info
-        $noticeNames = @(Get-ClipHostCaptureNoticeNames)
+        # New host packages already carry the same verified complete license
+        # text in their manifest. Frozen bundled packages use the legacy path.
+        if (!$info.ContainsKey('ocrRuntimeDistribution')) {
+            $noticeNames = @(Get-ClipHostCaptureNoticeNames)
+        }
     }
     $copied = @(foreach ($file in $info.files) {
         $name = [string]$file.name

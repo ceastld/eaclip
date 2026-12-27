@@ -198,9 +198,10 @@ $captureInstructions = if ($withCapture) {
 @'
 双击 cliphost-app.exe 启动，使用托盘的「工作台」或 --workspace 打开主窗口。
 在「动作与触发」设置截图、贴图、录屏及自定义动作。沿用原有图库与贴图偏好。
-请完整解压并保留随附的运行库和许可。OCR 模型会在首次使用时按需下载。
+请完整解压并保留随附的 VC 运行库。OCR 运行库、模型和字典在首次需要识别时按需下载并校验。
 '@
 } else { '' }
+$captureNoticesText = if ($withCapture) { Get-ClipHostCaptureNoticeText $captureInfo.thirdPartyNotices } else { '' }
 $migrationInstructions = if ($Renderer -eq 'Tauri') {
 @'
 Optional C# / upgraded WPF data import to a separate folder (no merge):
@@ -246,6 +247,7 @@ Clipboard contents, databases and account credentials are not collected or uploa
 An existing EaClip process is left running; diagnostics do not stop or restart it.
 
 $migrationInstructions
+$captureNoticesText
 "@ | Set-Content (Join-Path $OutputDirectory 'README.txt') -Encoding utf8NoBOM
 . (Join-Path $PSScriptRoot 'New-ZipArchive.ps1')
 New-ClipHostZipArchive -SourceDirectory $OutputDirectory -ArchivePath $zip -RootDirectory 'ClipHost-Rust'
