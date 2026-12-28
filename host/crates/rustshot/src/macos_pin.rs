@@ -31,9 +31,16 @@ impl fmt::Display for PinError {
 
 impl std::error::Error for PinError {}
 
+#[repr(C)]
+struct PinImage {
+    bytes: *const u8,
+    len: usize,
+}
+
 unsafe extern "C" {
     fn rustshot_macos_pin_png(bytes: *const u8, len: usize) -> i32;
     fn rustshot_macos_pin_image(bytes: *const u8, len: usize) -> i32;
+    fn rustshot_macos_pin_images(images: *const PinImage, count: usize) -> i32;
     fn rustshot_macos_pin_text(bytes: *const u8, len: usize) -> i32;
     fn rustshot_macos_pin_clipboard() -> i32;
     fn rustshot_macos_pin_command(command: i32) -> i32;
@@ -51,9 +58,13 @@ unsafe extern "C" {
     fn rustshot_macos_pin_test_tools() -> bool;
     #[cfg(test)]
     fn rustshot_macos_pin_test_text() -> bool;
+    #[cfg(test)]
+    fn rustshot_macos_pin_test_batch() -> bool;
+    #[cfg(test)]
+    fn rustshot_macos_pin_test_batch_layout() -> bool;
 }
 
-/// Main thread only. A pending text edit or file write must finish before quit.
+/// Main thread only. Pending edits, saves and image batches must finish before quit.
 pub fn is_busy() -> bool {
     unsafe { rustshot_macos_pin_busy() }
 }
@@ -87,6 +98,37 @@ pub fn pin_image(bytes: &[u8]) -> Result<(), PinError> {
         return Err(PinError::InvalidContent);
     }
     check(unsafe { rustshot_macos_pin_image(bytes.as_ptr(), bytes.len()) })
+}
+
+fn check_batch(lengths: impl ExactSizeIterator<Item = usize>) -> Result<(), PinError> {
+    match lengths.len() {
+        0 => return Err(PinError::InvalidContent),
+        1..=24 => {}
+        _ => return Err(PinError::LimitReached),
+    }
+    let mut remaining: usize = 64 * 1024 * 1024;
+    for len in lengths {
+        if len == 0 {
+            return Err(PinError::InvalidContent);
+        }
+        remaining = remaining.checked_sub(len).ok_or(PinError::TooLarge)?;
+    }
+    Ok(())
+}
+
+/// Queue one batch of still images. All must decode before any window is
+/// published. A late failure is shown in the pin manager.
+pub fn pin_images(images: &[Vec<u8>]) -> Result<(), PinError> {
+    check_batch(images.iter().map(Vec::len))?;
+    let parts: Vec<_> = images
+        .iter()
+        .map(|image| PinImage {
+            bytes: image.as_ptr(),
+            len: image.len(),
+        })
+        .collect();
+    // No pointers survive this call. The native queue owns a copy of each input.
+    check(unsafe { rustshot_macos_pin_images(parts.as_ptr(), parts.len()) })
 }
 
 /// Pin plain UTF-8 text. Copy always uses the entire original string.
@@ -142,6 +184,10 @@ pub enum ItemAction {
     Delete = 512,
     Favorite = 1024,
     Recognize = 2048,
+    FavoriteTo = 4096,
+    SplitLines = 8192,
+    SplitFiles = 16384,
+    PinImages = 32768,
 }
 
 /// The host retains the original list lease until a choice or cancellation.
@@ -199,5 +245,36 @@ mod tests {
     #[test]
     fn edited_text_is_limited_by_utf8_bytes_without_opening_a_window() {
         assert!(unsafe { rustshot_macos_pin_test_text() });
+    }
+
+    #[test]
+    fn batch_input_checks_count_bytes_and_empty_parts() {
+        const MAX: usize = 64 * 1024 * 1024;
+        assert_eq!(pin_images(&[]), Err(PinError::InvalidContent));
+        assert_eq!(
+            pin_images(&[vec![1], vec![]]),
+            Err(PinError::InvalidContent)
+        );
+        assert_eq!(check_batch([1; 24].into_iter()), Ok(()));
+        assert_eq!(
+            check_batch([1; 25].into_iter()),
+            Err(PinError::LimitReached)
+        );
+        assert_eq!(check_batch([1, MAX - 1].into_iter()), Ok(()));
+        assert_eq!(check_batch([MAX, 1].into_iter()), Err(PinError::TooLarge));
+        assert_eq!(
+            check_batch([1, usize::MAX].into_iter()),
+            Err(PinError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn batch_decodes_all_or_nothing_with_a_shared_memory_budget() {
+        assert!(unsafe { rustshot_macos_pin_test_batch() });
+    }
+
+    #[test]
+    fn batch_tiles_in_input_order_on_offset_displays() {
+        assert!(unsafe { rustshot_macos_pin_test_batch_layout() });
     }
 }

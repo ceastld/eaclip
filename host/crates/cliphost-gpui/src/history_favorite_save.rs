@@ -286,6 +286,10 @@ impl ClipboardPreview {
             self.save_favorite_to_root(ids, cx);
             return;
         }
+        // AppKit's destination sheet opens on explicit selection only.
+        if cfg!(target_os = "macos") {
+            return;
+        }
         if self.favorite_root_saving || self.favorite_trigger_id.as_ref() == Some(&id) {
             return;
         }
@@ -369,6 +373,9 @@ impl ClipboardPreview {
     }
 
     pub(super) fn open_favorite_save(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        self.open_macos_destination(ids, cx);
+        #[cfg(not(all(target_os = "macos", feature = "fusion")))]
         self.open_favorite_save_at(ids, None, None, cx);
     }
 

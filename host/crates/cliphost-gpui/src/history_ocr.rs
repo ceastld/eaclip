@@ -1,5 +1,6 @@
 //! One background consumer. Queue identifiers only, never decoded images.
 use super::{broadcast, Arc, Duration, HostEvent, HostState};
+#[cfg(windows)]
 use rustshot::embedded::HistoryOcr;
 use std::collections::VecDeque;
 use tokio::time::{sleep_until, Instant};
@@ -32,13 +33,49 @@ impl Pending {
     }
 }
 
-pub(super) async fn run(host: Arc<HostState>, mut events: broadcast::Receiver<HostEvent>) {
+#[cfg(windows)]
+pub(super) async fn run(host: Arc<HostState>, events: broadcast::Receiver<HostEvent>) {
     tokio::time::sleep(Duration::from_secs(2)).await;
     let Ok(Some(session)) = tokio::task::spawn_blocking(HistoryOcr::start).await else {
         tracing::info!("Clipboard image search indexing requires a Windows OCR language pack");
         return;
     };
-    let session = Arc::new(session);
+    consume(&host, events, Arc::new(session), std::future::pending()).await;
+}
+
+#[cfg(target_os = "macos")]
+pub(super) async fn run(host: Arc<HostState>, events: broadcast::Receiver<HostEvent>) {
+    let mut sessions = cliphost_core::clipboard::macos_history_ocr_sessions();
+    loop {
+        // While disabled, do not poll, read history or run Vision. Backfill
+        // from the current DB instead of replaying events from a prior grant.
+        let Some(epoch) = sessions
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|s| *s)
+        else {
+            return;
+        };
+        let paused = async {
+            let _ = sessions.changed().await;
+        };
+        if !consume(&host, events.resubscribe(), epoch, paused).await {
+            return;
+        }
+    }
+}
+
+// Return true only when the caller should wait for another recording
+// session. Finish awaiting a blocking job before starting a new one.
+async fn consume(
+    host: &Arc<HostState>,
+    mut events: broadcast::Receiver<HostEvent>,
+    #[cfg(windows)] session: Arc<HistoryOcr>,
+    #[cfg(target_os = "macos")] session: u64,
+    paused: impl std::future::Future<Output = ()>,
+) -> bool {
+    tokio::pin!(paused);
     let mut pending = Pending {
         reload: true,
         ..Default::default()
@@ -48,27 +85,37 @@ pub(super) async fn run(host: Arc<HostState>, mut events: broadcast::Receiver<Ho
     let mut changed = false;
     loop {
         tokio::select! {
+            _ = &mut paused => return true,
             event = events.recv() => {
                 match event {
                     Ok(event) => pending.observe(event),
                     Err(broadcast::error::RecvError::Lagged(_)) => pending.reload = true,
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    Err(broadcast::error::RecvError::Closed) => return false,
                 }
             }
             _ = sleep_until(next), if pending.reload || !pending.ids.is_empty() => {
                 let state = host.clone();
                 if pending.reload {
                     pending.reload = false;
-                    match tokio::task::spawn_blocking(move || state.pending_history_ocr_ids()).await {
+                    match tokio::task::spawn_blocking(move || {
+                        #[cfg(windows)]
+                        { state.pending_history_ocr_ids() }
+                        #[cfg(target_os = "macos")]
+                        { state.pending_macos_history_ocr_ids(session) }
+                    }).await {
                         Ok(Ok(ids)) => pending.ids = ids.into(),
                         _ => tracing::warn!("Could not load pending clipboard OCR jobs"),
                     }
                     continue;
                 }
                 let Some(id) = pending.ids.pop_front() else { continue };
+                #[cfg(windows)]
                 let ocr = session.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    state.index_history_image(&id, |bytes| ocr.recognize(bytes).ok())
+                    #[cfg(windows)]
+                    { state.index_history_image(&id, |bytes| ocr.recognize(bytes).ok()) }
+                    #[cfg(target_os = "macos")]
+                    { state.index_macos_history_image(session, &id, rustshot::macos_editor::recognize_for_index) }
                 }).await;
                 match result {
                     Ok(Ok(saved)) => changed |= saved,
@@ -91,6 +138,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg(windows)]
     #[test]
     fn history_ocr_can_probe_and_release_winrt_on_a_fresh_worker() {
         let Some(session) = std::thread::spawn(HistoryOcr::start).join().unwrap() else {
@@ -109,7 +157,7 @@ mod tests {
         .unwrap();
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(all(windows, debug_assertions))]
     #[test]
     fn history_ocr_reads_only_managed_verified_images_and_caches_results() {
         use cliphost_core::{

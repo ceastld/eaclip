@@ -31,7 +31,7 @@ use windows_compat as windows_api;
 #[cfg(windows)]
 #[path = "../../../shared/windows/src/clipboard_dispatch.rs"]
 mod clipboard_dispatch;
-#[cfg(all(windows, feature = "fusion"))]
+#[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
 #[path = "history_ocr.rs"]
 mod history_ocr;
 
@@ -425,7 +425,7 @@ impl NativeHost {
             && !cliphost_core::NATIVE_ACCEPTANCE_BUILD
             && std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() != Ok("1")
         {
-            #[cfg(all(windows, feature = "fusion"))]
+            #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
             tasks.push(runtime.spawn(history_ocr::run(host.clone(), events.subscribe())));
             if let Some(task) = host.start_alinko(runtime.handle()) {
                 tasks.push(task);
@@ -601,6 +601,11 @@ impl NativeHost {
     pub fn shutdown(&self) {
         if self.stopped.swap(true, Ordering::AcqRel) {
             return;
+        }
+        // Aborting an async task does not stop a running Vision request.
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if !self.isolated() {
+            cliphost_core::clipboard::set_macos_text_monitoring(false);
         }
         self.host.set_window_runtime_ready(false);
         #[cfg(windows)]

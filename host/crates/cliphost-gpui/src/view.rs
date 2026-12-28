@@ -1223,9 +1223,9 @@ impl ClipboardPreview {
             match event {
                 FavoritesEvent::AddTextInFolder(parent) => this.open_phrase_draft(parent.clone(), false, window, cx),
                 #[cfg(all(target_os = "macos", feature = "fusion"))]
-                FavoritesEvent::MacItemMenu(id) => {
+                FavoritesEvent::MacPinSelected(pin) => {
                     if this.favorites_active {
-                        this.open_macos_item_menu(id, cx);
+                        this.macos_edit_selected(*pin, cx);
                     }
                 }
                 FavoritesEvent::RecognizeImage(id, request) => this.recognize_image(id.clone(), true, request.clone(), cx),
@@ -3403,6 +3403,12 @@ impl ClipboardPreview {
     }
 
     fn open_history_commands(&mut self, cx: &mut Context<Self>) {
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        {
+            self.open_macos_history_commands(cx);
+            return;
+        }
+        #[cfg(not(all(target_os = "macos", feature = "fusion")))]
         self.open_menu(ClipboardMenu::Commands(vec![
             MenuAction::row("scroll-top", tr("回到开头", "Top")),
             MenuAction::row("add-text", tr("添加文本", "Add text")),

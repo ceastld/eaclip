@@ -142,6 +142,20 @@ pub fn edit_clipboard() -> Result<(), EditorError> {
 /// Local Vision OCR on a worker thread. The caller must check the original
 /// history or favorites ticket again before presenting the draft.
 pub fn recognize_text(bytes: &[u8]) -> Result<String, String> {
+    let text = read_text(bytes)?;
+    if text.is_empty() {
+        return Err("图片中没有识别到文字。".into());
+    }
+    Ok(text)
+}
+
+/// Only a successful Vision request may cache a negative result. Missing
+/// engines, corrupt images and interrupted requests must remain retryable.
+pub fn recognize_for_index(bytes: &[u8]) -> Option<String> {
+    read_text(bytes).ok()
+}
+
+fn read_text(bytes: &[u8]) -> Result<String, String> {
     let mut text = Vec::<u8>::new();
     // Both buffers live through the synchronous call. The native method
     // copies its input and calls the sink once before returning on success.
@@ -153,10 +167,14 @@ pub fn recognize_text(bytes: &[u8]) -> Result<String, String> {
             copy_bytes,
         )
     };
+    vision_result(code, text)
+}
+
+fn vision_result(code: i32, text: Vec<u8>) -> Result<String, String> {
     match code {
         0 if !text.is_empty() => String::from_utf8(text).map_err(|_| "无法读取识别结果。".into()),
         1 => Err(EditorError::InvalidImage.to_string()),
-        2 => Err("图片中没有识别到文字。".into()),
+        2 => Ok(String::new()),
         3 => Err("识别内容超过 102400 个字符，请裁剪后再试。".into()),
         _ => Err("无法识别这张图片，请裁剪或缩小后再试。".into()),
     }
@@ -235,5 +253,19 @@ mod tests {
     #[test]
     fn cropped_annotations_preserve_pixels_without_a_window() {
         assert!(unsafe { rustshot_macos_editor_test() });
+    }
+
+    #[test]
+    fn vision_index_distinguishes_blank_text_and_failed_requests() {
+        assert_eq!(
+            vision_result(0, "测试".as_bytes().to_vec()).unwrap(),
+            "测试"
+        );
+        assert_eq!(vision_result(2, Vec::new()).unwrap(), "");
+        for code in [0, 1, 3, 4] {
+            assert!(vision_result(code, Vec::new()).is_err());
+        }
+        assert!(vision_result(0, vec![0xff]).is_err());
+        assert!(recognize_for_index(b"corrupt").is_none());
     }
 }

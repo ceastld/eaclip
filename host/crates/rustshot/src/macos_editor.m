@@ -27,14 +27,17 @@ extern RSEFrame rustshot_editor_crop(double, double, double, double, uint32_t, u
 static NSRect rseRect(RSEFrame f) { return NSMakeRect(f.x, f.y, f.width, f.height); }
 static const NSUInteger rseLimit = 64 * 1024 * 1024;
 typedef NS_ENUM(NSInteger, RSETool) {
-    RSESelect, RSEPen, RSEHighlight, RSELine, RSEArrow, RSEBox, RSEOval, RSEText,
+    RSESelect, RSEEdit, RSEPen, RSEHighlight, RSELine, RSEArrow, RSEBox, RSEOval, RSEText,
     RSENumber, RSEMosaic, RSECover, RSEPicker, RSEColour, RSEWeight, RSEUndo, RSERedo,
     RSERecognize, RSECode, RSEScroll, RSEMovie, RSEPin, RSESave, RSECopy, RSECancel
 };
 
-@interface RSEMark : NSObject
+static const CGFloat rseWeights[] = {2, 4, 8, 14};
+enum { RSEWeightCount = sizeof(rseWeights)/sizeof(rseWeights[0]) };
+
+@interface RSEMark : NSObject <NSCopying>
 @property RSETool tool;
-@property CGPoint start, end;
+@property CGPoint start, end, offset;
 @property CGFloat weight;
 @property(strong) NSColor *colour;
 @property(strong) NSMutableArray<NSValue *> *path;
@@ -42,6 +45,29 @@ typedef NS_ENUM(NSInteger, RSETool) {
 @property(strong) id mosaic;
 @end
 @implementation RSEMark
+// Committed paths never change. A drag only translates the local geometry,
+// so history and a pending export can share even a long freehand stroke.
+- (id)copyWithZone:(NSZone *)zone {
+    RSEMark *m = [[RSEMark allocWithZone:zone] init];
+    m.tool = self.tool;
+    m.start = self.start;
+    m.end = self.end;
+    m.offset = self.offset;
+    m.weight = self.weight;
+    m.colour = self.colour;
+    m.path = self.path;
+    m.label = self.label;
+    m.mosaic = self.mosaic;
+    return m;
+}
+@end
+
+// A single insertion, replacement or deletion. Replaying it preserves z-order.
+@interface RSEChange : NSObject
+@property NSUInteger index;
+@property(strong) RSEMark *before, *after;
+@end
+@implementation RSEChange
 @end
 
 static CGContextRef rseBitmap(size_t width, size_t height) {
@@ -66,6 +92,128 @@ static CGRect rseBounds(RSEMark *mark) {
         mark.end.x - mark.start.x, mark.end.y - mark.start.y));
 }
 
+static BOOL rseProtected(RSEMark *mark) {
+    return mark.tool == RSECover || mark.tool == RSEMosaic;
+}
+
+static NSDictionary *rseLabelStyle(RSEMark *m) {
+    return @{NSFontAttributeName:[NSFont boldSystemFontOfSize:MAX(14, m.weight * 5)],
+             NSForegroundColorAttributeName:m.tool == RSENumber ? NSColor.whiteColor : m.colour};
+}
+
+static CGRect rseBadge(CGPoint center, NSSize size) {
+    CGFloat radius = MAX(size.width, size.height) * .66;
+    return CGRectMake(center.x-radius, center.y-radius, 2*radius, 2*radius);
+}
+
+static CGPathRef rseCreateHead(RSEMark *m) {
+    CGPoint a = m.start, b = m.end;
+    CGFloat angle = atan2(b.y - a.y, b.x - a.x);
+    CGFloat length = MIN(hypot(b.y - a.y, b.x - a.x), m.weight * 5);
+    CGMutablePathRef head = CGPathCreateMutable();
+    CGPathMoveToPoint(head, NULL, b.x, b.y);
+    CGPathAddLineToPoint(head, NULL, b.x - length*cos(angle+.48), b.y - length*sin(angle+.48));
+    CGPathAddLineToPoint(head, NULL, b.x - length*cos(angle-.48), b.y - length*sin(angle-.48));
+    CGPathCloseSubpath(head);
+    return head;
+}
+
+static CGFloat rseInkWidth(RSEMark *m) {
+    return m.tool == RSEHighlight ? 5*m.weight : m.weight;
+}
+
+static CGRect rseInkBounds(RSEMark *m) {
+    CGRect box = rseBounds(m);
+    if (m.tool == RSEText || m.tool == RSENumber) {
+        NSSize size = [m.label sizeWithAttributes:rseLabelStyle(m)];
+        box = m.tool == RSENumber ? rseBadge(m.start,size) : (CGRect){m.start,size};
+    } else {
+        for (NSValue *v in m.path) box = CGRectUnion(box,(CGRect){v.pointValue,CGSizeZero});
+        CGFloat pad = rseInkWidth(m)/2;
+        box = CGRectInset(box,-pad,-pad);
+        if (m.tool == RSEArrow) {
+            CGPathRef head = rseCreateHead(m);
+            box = CGRectUnion(box,CGPathGetBoundingBox(head));
+            CGPathRelease(head);
+        }
+    }
+    return CGRectOffset(box,m.offset.x,m.offset.y);
+}
+
+static BOOL rseNearSegment(CGPoint p, CGPoint a, CGPoint b, CGFloat radius) {
+    CGFloat x = b.x-a.x, y = b.y-a.y, length2 = x*x+y*y;
+    CGFloat t = length2 > 0 ? ((p.x-a.x)*x+(p.y-a.y)*y)/length2 : 0;
+    t = MIN(1,MAX(0,t));
+    return hypot(p.x-a.x-t*x,p.y-a.y-t*y) <= radius;
+}
+
+// Points are in image coordinates. The extra pick tolerance is in view points.
+static BOOL rseHit(RSEMark *m, CGPoint p, CGFloat tolerance) {
+    if (m.tool == RSENumber) {
+        CGRect badge = rseInkBounds(m);
+        return hypot(p.x-CGRectGetMidX(badge),p.y-CGRectGetMidY(badge)) <= badge.size.width/2+tolerance;
+    }
+    if (m.tool == RSEText)
+        return CGRectContainsPoint(CGRectInset(rseInkBounds(m),-tolerance,-tolerance),p);
+    p.x -= m.offset.x;
+    p.y -= m.offset.y;
+    CGFloat radius = rseInkWidth(m)/2 + tolerance;
+    CGRect box = rseBounds(m);
+    if (m.tool == RSEBox) {
+        return CGRectContainsPoint(CGRectInset(box,-radius,-radius),p) &&
+            (box.size.width <= 2*radius || box.size.height <= 2*radius ||
+             !CGRectContainsPoint(CGRectInset(box,radius,radius),p));
+    }
+    if (m.tool == RSEOval) {
+        CGPathRef ellipse = CGPathCreateWithEllipseInRect(box,NULL);
+        CGPathRef ring = CGPathCreateCopyByStrokingPath(ellipse,NULL,2*radius,kCGLineCapRound,kCGLineJoinRound,1);
+        BOOL hit = ring && CGPathContainsPoint(ring,NULL,p,false);
+        if (ring) CGPathRelease(ring);
+        CGPathRelease(ellipse);
+        return hit;
+    }
+    if (m.tool == RSEArrow) {
+        CGPathRef head = rseCreateHead(m);
+        BOOL hit = CGPathContainsPoint(head,NULL,p,false);
+        CGPathRelease(head);
+        if (hit) return YES;
+    }
+    CGPoint a = m.start;
+    for (NSValue *v in m.path) {
+        if (rseNearSegment(p,a,v.pointValue,radius)) return YES;
+        a = v.pointValue;
+    }
+    return rseNearSegment(p,a,m.end,radius);
+}
+
+// Cover is composited last. A mosaic blocks picking through its own layer.
+static RSEMark *rsePick(NSArray<RSEMark *> *marks, CGPoint point, CGFloat tolerance) {
+    for (RSEMark *m in marks)
+        if (m.tool == RSECover && CGRectContainsPoint(CGRectIntegral(rseBounds(m)),point)) return nil;
+    for (RSEMark *m in marks.reverseObjectEnumerator) {
+        if (m.tool == RSEMosaic && CGRectContainsPoint(CGRectIntegral(rseBounds(m)),point)) return nil;
+        if (!rseProtected(m) && rseHit(m,point,tolerance)) return m;
+    }
+    return nil;
+}
+
+// Do not snap a partially clipped mark when grabbing it. Oversized labels
+// can still slide between the two edges of the crop.
+static CGFloat rseShift(CGFloat delta, CGFloat start, CGFloat end, CGFloat low, CGFloat high) {
+    CGFloat a = low-start, b = high-end;
+    return MAX(MIN(0,MIN(a,b)),MIN(MAX(0,MAX(a,b)),delta));
+}
+
+static RSEMark *rseMoved(RSEMark *original, CGRect crop, CGFloat dx, CGFloat dy) {
+    CGRect box = rseInkBounds(original);
+    dx = rseShift(dx,NSMinX(box),NSMaxX(box),NSMinX(crop),NSMaxX(crop));
+    dy = rseShift(dy,NSMinY(box),NSMaxY(box),NSMinY(crop),NSMaxY(crop));
+    if (!dx && !dy) return nil;
+    RSEMark *m = [original copy];
+    m.offset = CGPointMake(original.offset.x+dx,original.offset.y+dy);
+    return m;
+}
+
 static id rsePixelate(CGImageRef source, CGRect rect, CGFloat block) {
     CGImageRef part = CGImageCreateWithImageInRect(source, rect);
     if (!part) return nil;
@@ -85,11 +233,12 @@ static id rsePixelate(CGImageRef source, CGRect rect, CGFloat block) {
 
 static void rseMark(CGContextRef c, RSEMark *m) {
     CGContextSaveGState(c);
+    CGContextTranslateCTM(c, m.offset.x, m.offset.y);
     CGContextSetStrokeColorWithColor(c, m.colour.CGColor);
     CGContextSetFillColorWithColor(c, m.colour.CGColor);
     CGContextSetLineCap(c, kCGLineCapRound);
     CGContextSetLineJoin(c, kCGLineJoinRound);
-    CGContextSetLineWidth(c, m.weight);
+    CGContextSetLineWidth(c, rseInkWidth(m));
     CGPoint a = m.start, b = m.end;
     CGRect box = rseBounds(m);
     switch (m.tool) {
@@ -109,10 +258,7 @@ static void rseMark(CGContextRef c, RSEMark *m) {
             break;
         case RSEPen:
         case RSEHighlight:
-            if (m.tool == RSEHighlight) {
-                CGContextSetAlpha(c, 0.35);
-                CGContextSetLineWidth(c, 5 * m.weight);
-            }
+            if (m.tool == RSEHighlight) CGContextSetAlpha(c, 0.35);
             CGContextMoveToPoint(c, a.x, a.y);
             for (NSValue *p in m.path) CGContextAddLineToPoint(c, p.pointValue.x, p.pointValue.y);
             CGContextAddLineToPoint(c, b.x, b.y);
@@ -124,27 +270,18 @@ static void rseMark(CGContextRef c, RSEMark *m) {
             CGContextAddLineToPoint(c, b.x, b.y);
             CGContextStrokePath(c);
             if (m.tool == RSEArrow) {
-                CGFloat angle = atan2(b.y - a.y, b.x - a.x);
-                CGFloat length = MIN(hypot(b.y - a.y, b.x - a.x), m.weight * 5);
-                CGContextMoveToPoint(c, b.x, b.y);
-                CGContextAddLineToPoint(c, b.x - length * cos(angle + .48), b.y - length * sin(angle + .48));
-                CGContextAddLineToPoint(c, b.x - length * cos(angle - .48), b.y - length * sin(angle - .48));
-                CGContextClosePath(c);
+                CGPathRef head = rseCreateHead(m);
+                CGContextAddPath(c, head);
+                CGPathRelease(head);
                 CGContextFillPath(c);
             }
             break;
         case RSENumber:
         case RSEText: {
-            BOOL numbered = m.tool == RSENumber;
-            CGFloat fontSize = MAX(14, m.weight * 5);
-            NSDictionary *attrs = @{
-                NSFontAttributeName: [NSFont boldSystemFontOfSize:fontSize],
-                NSForegroundColorAttributeName: numbered ? NSColor.whiteColor : m.colour
-            };
-            if (numbered) {
+            NSDictionary *attrs = rseLabelStyle(m);
+            if (m.tool == RSENumber) {
                 NSSize size = [m.label sizeWithAttributes:attrs];
-                CGFloat radius = MAX(size.width, size.height) * .66;
-                CGContextFillEllipseInRect(c, CGRectMake(a.x - radius, a.y - radius, 2*radius, 2*radius));
+                CGContextFillEllipseInRect(c, rseBadge(a,size));
                 a.x -= size.width / 2;
                 a.y -= size.height / 2;
             }
@@ -220,7 +357,10 @@ static id rseDecode(NSData *bytes) {
 @end
 @interface RSECanvas : NSView <NSWindowDelegate>
 @property(strong) id source;
-@property(strong) NSMutableArray<RSEMark *> *marks, *undone;
+@property(strong) NSMutableArray<RSEMark *> *marks;
+@property(strong) NSMutableArray<RSEChange *> *history, *undone;
+@property(strong) RSEMark *picked, *preview;
+@property BOOL editingDrag;
 @property(strong) RSEMark *draft;
 @property(strong) NSView *bar;
 @property(strong) NSTextField *hint;
@@ -314,7 +454,9 @@ static BOOL rseCopyString(NSString *text) {
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)windowShouldClose:(NSWindow *)sender { return !self.saving && !self.scrolling; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
-- (void)resetCursorRects { [self addCursorRect:self.bounds cursor:NSCursor.crosshairCursor]; }
+- (void)resetCursorRects {
+    [self addCursorRect:self.bounds cursor:self.tool == RSEEdit ? NSCursor.arrowCursor : NSCursor.crosshairCursor];
+}
 - (void)windowWillClose:(NSNotification *)note {
     if (note.object == rseWindow) rseWindow = nil;
 }
@@ -351,7 +493,7 @@ static BOOL rseCopyString(NSString *text) {
     return NSWidth(self.full) / (MAX(1,NSWidth(self.fittedFrame))*MAX(1,self.window.backingScaleFactor));
 }
 - (void)zoomTo:(CGFloat)zoom at:(NSPoint)point {
-    if (self.overlay || self.selecting || self.draft || self.working || !isfinite(zoom)) return;
+    if (self.overlay || self.selecting || self.editingDrag || self.draft || self.working || !isfinite(zoom)) return;
     NSRect from = self.frameForImage, v = self.viewport;
     if (NSIsEmptyRect(from) || NSIsEmptyRect(v)) return;
     CGFloat z = MAX(MIN(1,self.pixelZoom),MIN(MAX(8,self.pixelZoom*12),zoom));
@@ -369,7 +511,7 @@ static BOOL rseCopyString(NSString *text) {
     [self zoomTo:self.zoom*(1+event.magnification) at:[self convertPoint:event.locationInWindow fromView:nil]];
 }
 - (void)scrollWheel:(NSEvent *)event {
-    if (self.overlay || self.selecting || self.draft || self.working) return;
+    if (self.overlay || self.selecting || self.editingDrag || self.draft || self.working) return;
     CGFloat unit = event.hasPreciseScrollingDeltas ? 1 : 14;
     CGFloat dx = event.scrollingDeltaX*unit, dy = event.scrollingDeltaY*unit;
     if (event.modifierFlags & NSEventModifierFlagCommand) {
@@ -398,12 +540,13 @@ static BOOL rseCopyString(NSString *text) {
                        MAX(0, MIN(NSHeight(f), (p.y - NSMinY(b))/z)));
 }
 - (CGFloat)weight {
-    return ((CGFloat[]){2, 4, 8, 14})[self.weightIndex];
+    return rseWeights[self.weightIndex];
 }
 - (void)configure {
     self.zoom = 1;
     self.focusFraction = NSMakePoint(.5,.5);
     self.marks = [NSMutableArray array];
+    self.history = [NSMutableArray array];
     self.undone = [NSMutableArray array];
     self.palette = @[NSColor.systemRedColor, NSColor.systemOrangeColor, NSColor.systemYellowColor,
                      NSColor.systemGreenColor, NSColor.systemBlueColor, NSColor.systemPurpleColor,
@@ -419,6 +562,7 @@ static BOOL rseCopyString(NSString *text) {
     [self addSubview:self.bar];
     NSArray *actions = @[
         @[@"crop", @"选区", @"拖动选区或四角调整范围，右键重选，⌘A 全选"],
+        @[@"cursorarrow", @"编辑", @"编辑标注 V · 拖动或方向键移动，双击改文字，Delete 删除"],
         @[@"pencil", @"画笔", @"画笔"], @[@"highlighter", @"荧光", @"荧光笔"],
         @[@"line.diagonal", @"直线", @"直线"], @[@"arrow.up.right", @"箭头", @"箭头"],
         @[@"rectangle", @"方框", @"矩形"], @[@"circle", @"圆形", @"椭圆"],
@@ -426,8 +570,8 @@ static BOOL rseCopyString(NSString *text) {
         @[@"square.grid.3x3.fill", @"马赛克", @"马赛克（隐私内容请用实心遮盖）"],
         @[@"rectangle.fill", @"遮盖", @"实心遮盖"],
         @[@"eyedropper", @"取色", @"取原图像素，双击复制色值"],
-        @[@"circle.fill", @"颜色", @"切换颜色"],
-        @[@"", @"粗细", @"切换粗细"], @[@"arrow.uturn.backward", @"撤销", @"撤销 ⌘Z"],
+        @[@"circle.fill", @"颜色", @"切换颜色，选中时仅修改当前标注"],
+        @[@"", @"粗细", @"切换粗细或字号，选中时仅修改当前标注"], @[@"arrow.uturn.backward", @"撤销", @"撤销 ⌘Z"],
         @[@"arrow.uturn.forward", @"重做", @"重做 ⇧⌘Z"],
         @[@"text.viewfinder", @"识字", @"识别中英文"], @[@"qrcode.viewfinder", @"扫码", @"识别二维码和条形码"],
         @[@"rectangle.expand.vertical", @"长图", @"滚动截图（请先选择未标注的屏幕区域）"],
@@ -488,16 +632,21 @@ static BOOL rseCopyString(NSString *text) {
     for (NSButton *button in self.bar.subviews) {
         NSInteger i = button.tag;
         button.enabled = !self.working && (i == RSECancel || i == RSESelect || valid);
-        if (i == RSEUndo) button.enabled &= self.marks.count != 0;
+        if (i == RSEUndo) button.enabled &= self.history.count != 0;
         if (i == RSERedo) button.enabled &= self.undone.count != 0;
         if (i == RSEScroll || i == RSEMovie) button.enabled &= self.displayID && !self.marks.count;
-        button.contentTintColor = i == RSEColour ? (self.sample ?: self.palette[self.colourIndex]) :
+        button.contentTintColor = i == RSEColour ? (self.picked.colour ?: self.sample ?: self.palette[self.colourIndex]) :
             (i == self.tool || i == RSECopy ? NSColor.systemTealColor : NSColor.whiteColor);
-        if (i == RSEWeight) button.title = [NSString stringWithFormat:@"%.0f px", self.weight];
+        if (i == RSEWeight) button.title = [NSString stringWithFormat:@"%.0f px", self.picked ? self.picked.weight : self.weight];
     }
     self.hint.stringValue = valid ?
-        [NSString stringWithFormat:@"%.0f × %.0f px    ·    右键重选    ↩ 复制    Esc 取消",
+        [NSString stringWithFormat:@"%.0f × %.0f px    ·    V 编辑    右键重选    ↩ 复制    Esc 取消",
         NSWidth(self.selection), NSHeight(self.selection)] : @"拖动选择截图区域    ⌘A 全选    Esc 取消";
+    if (valid && self.tool == RSEEdit) {
+        self.hint.stringValue = self.picked ?
+            @"拖动或方向键微调    ⇧ 加速    颜色 / 粗细    双击改文字    Delete 删除    Esc 取消选择" :
+            @"点选标注，双击修改文字    ·    遮盖和马赛克已锁定，可用 ⌘Z 撤销";
+    }
     self.needsLayout = YES;
     self.needsDisplay = YES;
 }
@@ -512,7 +661,26 @@ static BOOL rseCopyString(NSString *text) {
     CGContextClipToRect(c, b);
     CGContextTranslateCTM(c, b.origin.x, b.origin.y);
     CGContextScaleCTM(c, self.scale, self.scale);
-    rseDraw(c, (__bridge CGImageRef)self.source, self.marks, self.draft);
+    NSArray *visible = self.marks;
+    if (self.preview) {
+        NSMutableArray *temporary = [self.marks mutableCopy];
+        NSUInteger index = [temporary indexOfObjectIdenticalTo:self.picked];
+        if (index != NSNotFound) temporary[index] = self.preview;
+        visible = temporary;
+    }
+    rseDraw(c, (__bridge CGImageRef)self.source, visible, self.draft);
+    // Selection chrome belongs only to the view. Exports render the marks directly.
+    if (self.picked) {
+        CGFloat unit = 1/self.scale;
+        CGRect box = CGRectInset(rseInkBounds(self.preview ?: self.picked),-3*unit,-3*unit);
+        CGContextSetLineWidth(c,unit);
+        CGContextSetStrokeColorWithColor(c,NSColor.whiteColor.CGColor);
+        CGContextStrokeRect(c,box);
+        CGFloat dash[] = {4*unit,3*unit};
+        CGContextSetLineDash(c,0,dash,2);
+        CGContextSetStrokeColorWithColor(c,NSColor.blackColor.CGColor);
+        CGContextStrokeRect(c,box);
+    }
     CGContextRestoreGState(c);
     NSRect s = self.screenSelection;
     NSBezierPath *outside = [NSBezierPath bezierPathWithRect:b];
@@ -531,17 +699,97 @@ static BOOL rseCopyString(NSString *text) {
     }
 }
 
-- (void)commit:(RSEMark *)mark {
-    [self.marks addObject:mark];
+- (void)applyChange:(RSEChange *)change forward:(BOOL)forward {
+    RSEMark *old = forward ? change.before : change.after;
+    RSEMark *next = forward ? change.after : change.before;
+    if (!old) [self.marks insertObject:next atIndex:change.index];
+    else if (!next) [self.marks removeObjectAtIndex:change.index];
+    else self.marks[change.index] = next;
+    self.picked = self.tool == RSEEdit && !rseProtected(next) ? next : nil;
+}
+- (void)change:(RSEMark *)old to:(RSEMark *)next {
+    if (old == next || rseProtected(old)) return;
+    NSUInteger index = old ? [self.marks indexOfObjectIdenticalTo:old] : self.marks.count;
+    if (index == NSNotFound) return;
+    RSEChange *change = [RSEChange new];
+    change.index = index;
+    change.before = old;
+    change.after = next;
+    [self applyChange:change forward:YES];
+    if (self.history.count == 256) [self.history removeObjectAtIndex:0];
+    [self.history addObject:change];
     [self.undone removeAllObjects];
-    self.draft = nil;
     [self refresh];
 }
+- (void)commit:(RSEMark *)mark {
+    self.draft = nil;
+    [self change:nil to:mark];
+}
+- (void)restyle:(RSETool)action {
+    RSEMark *mark = [self.picked copy];
+    if (action == RSEColour) {
+        NSUInteger current = [self.palette indexOfObject:mark.colour];
+        mark.colour = self.palette[current == NSNotFound ? 0 : (current+1)%self.palette.count];
+    } else {
+        NSUInteger i = 0;
+        while (i < RSEWeightCount && rseWeights[i] <= mark.weight) ++i;
+        mark.weight = rseWeights[i%RSEWeightCount];
+    }
+    [self change:self.picked to:mark];
+}
+- (void)setText:(NSString *)text onMark:(RSEMark *)mark replacing:(BOOL)editing {
+    if (!text.length || [text isEqual:mark.label]) return;
+    if (text.length > 2048) { self.hint.stringValue = @"单个标注最多 2048 个字符"; return; }
+    RSEMark *next = [mark copy];
+    next.label = text;
+    [self change:editing ? mark : nil to:next];
+}
+- (void)editText:(RSEMark *)mark replacing:(BOOL)editing {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = editing ? @"修改文字" : @"添加文字";
+    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0,0,340,26)];
+    field.stringValue = mark.label ?: @"";
+    alert.accessoryView = field;
+    [alert addButtonWithTitle:editing ? @"应用" : @"添加"];
+    [alert addButtonWithTitle:@"取消"];
+    alert.window.initialFirstResponder = field;
+    [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response) {
+        if (response == NSAlertFirstButtonReturn && self.window && (!editing || self.picked == mark))
+            [self setText:field.stringValue onMark:mark replacing:editing];
+    }];
+}
+- (void)pickAt:(NSPoint)p doubleClick:(BOOL)twice {
+    self.picked = NSPointInRect(p,self.selection) ? rsePick(self.marks,p,4/self.scale) : nil;
+    BOOL text = twice && self.picked.tool == RSEText;
+    self.anchor = p;
+    self.editingDrag = self.picked && !text;
+    [self refresh];
+    if (text) [self editText:self.picked replacing:YES];
+}
+- (void)dragPickTo:(NSPoint)p {
+    CGFloat dx = p.x-self.anchor.x, dy = p.y-self.anchor.y;
+    if (hypot(dx,dy)*self.scale < 2 && !self.preview) return;
+    self.preview = rseMoved(self.picked,self.selection,round(dx),round(dy));
+    self.needsDisplay = YES;
+}
+- (void)finishDrag:(BOOL)commit {
+    RSEMark *next = self.preview;
+    self.preview = nil;
+    self.editingDrag = NO;
+    if (commit && next) [self change:self.picked to:next];
+    else [self refresh];
+}
 - (void)mouseDown:(NSEvent *)event {
-    if (self.working || self.draft || self.selecting) return;
-    if (!NSPointInRect([self convertPoint:event.locationInWindow fromView:nil],self.viewport)) return;
+    if (self.working || self.draft || self.selecting || self.editingDrag || self.window.attachedSheet) return;
+    NSPoint viewPoint = [self convertPoint:event.locationInWindow fromView:nil];
+    if (!NSPointInRect(viewPoint,self.viewport)) return;
     NSPoint p = [self point:event];
     NSRect s = self.selection;
+    if (self.tool == RSEEdit) {
+        if (NSPointInRect(viewPoint,self.frameForImage)) [self pickAt:p doubleClick:event.clickCount == 2];
+        else { self.picked = nil; [self refresh]; }
+        return;
+    }
     if (self.tool == RSESelect || NSIsEmptyRect(s)) {
         self.anchor = p;
         self.previous = s;
@@ -593,23 +841,10 @@ static BOOL rseCopyString(NSString *text) {
     mark.colour = self.sample ?: self.palette[self.colourIndex];
     mark.start = mark.end = p;
     if (self.tool == RSEText) {
-        NSAlert *alert = [NSAlert new];
-        alert.messageText = @"添加文字";
-        NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0,0,340,26)];
-        alert.accessoryView = field;
-        [alert addButtonWithTitle:@"添加"];
-        [alert addButtonWithTitle:@"取消"];
-        alert.window.initialFirstResponder = field;
-        [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response) {
-            if (response == NSAlertFirstButtonReturn && field.stringValue.length) {
-                if (field.stringValue.length > 2048) { self.hint.stringValue = @"单个标注最多 2048 个字符"; return; }
-                mark.label = field.stringValue;
-                [self commit:mark];
-            }
-        }];
+        [self editText:mark replacing:NO];
     } else if (self.tool == RSENumber) {
         NSInteger n = 1;
-        for (RSEMark *m in self.marks) if (m.tool == RSENumber) n++;
+        for (RSEMark *m in self.marks) if (m.tool == RSENumber) n = MAX(n,m.label.integerValue+1);
         mark.label = @(n).stringValue;
         [self commit:mark];
     } else {
@@ -619,6 +854,7 @@ static BOOL rseCopyString(NSString *text) {
 }
 - (void)mouseDragged:(NSEvent *)event {
     NSPoint p = [self point:event];
+    if (self.editingDrag) { [self dragPickTo:p]; return; }
     NSRect f = self.full;
     if (self.selecting) {
         if (self.moving) {
@@ -640,6 +876,11 @@ static BOOL rseCopyString(NSString *text) {
     self.needsDisplay = YES;
 }
 - (void)mouseUp:(NSEvent *)event {
+    if (self.editingDrag) {
+        [self dragPickTo:[self point:event]];
+        [self finishDrag:YES];
+        return;
+    }
     if (!self.selecting && !self.draft) return;
     [self mouseDragged:event];
     if (self.selecting) {
@@ -658,8 +899,11 @@ static BOOL rseCopyString(NSString *text) {
     [self refresh];
 }
 - (void)rightMouseDown:(NSEvent *)event {
-    if (self.working || self.selecting || self.draft) return;
+    if (self.working || self.selecting || self.draft || self.window.attachedSheet) return;
+    if (self.editingDrag) { [self finishDrag:NO]; return; }
+    self.picked = nil;
     self.tool = RSESelect;
+    [self.window invalidateCursorRectsForView:self];
     self.selection = NSZeroRect;
     [self refresh];
 }
@@ -798,8 +1042,12 @@ static BOOL rseCopyString(NSString *text) {
 - (void)invoke:(RSETool)tool {
     if (self.window.attachedSheet || self.saving || self.scrolling) return;
     if (tool == RSECancel) { [self.window close]; return; }
-    if (self.working || self.selecting || self.draft || NSIsEmptyRect(self.selection)) return;
+    if (self.working || self.selecting || self.editingDrag || self.draft || NSIsEmptyRect(self.selection)) return;
     if ((tool == RSEScroll || tool == RSEMovie) && (!self.displayID || self.marks.count)) return;
+    if (self.picked && (tool == RSEColour || tool == RSEWeight)) {
+        [self restyle:tool];
+        return;
+    }
     switch (tool) {
         case RSEScroll:
             [self startScroll];
@@ -810,21 +1058,29 @@ static BOOL rseCopyString(NSString *text) {
             else [self.window close];
             return;
         }
-        case RSEUndo:
-            if (self.marks.count) { [self.undone addObject:self.marks.lastObject]; [self.marks removeLastObject]; }
+        case RSEUndo: case RSERedo: {
+            BOOL redo = tool == RSERedo;
+            NSMutableArray *from = redo ? self.undone : self.history;
+            NSMutableArray *to = redo ? self.history : self.undone;
+            if (!from.count) return;
+            [self applyChange:from.lastObject forward:redo];
+            [to addObject:from.lastObject];
+            [from removeLastObject];
             break;
-        case RSERedo:
-            if (self.undone.count) { [self.marks addObject:self.undone.lastObject]; [self.undone removeLastObject]; }
-            break;
+        }
         case RSEColour:
             self.sample = nil;
             self.colourIndex = (self.colourIndex + 1) % self.palette.count;
             break;
-        case RSEWeight: self.weightIndex = (self.weightIndex + 1) % 4; break;
+        case RSEWeight: self.weightIndex = (self.weightIndex + 1) % RSEWeightCount; break;
         case RSECopy: case RSESave: case RSEPin: case RSERecognize: case RSECode:
             [self exportTool:tool];
             return;
-        default: self.tool = tool; break;
+        default:
+            if (tool != RSEEdit) self.picked = nil;
+            self.tool = tool;
+            [self.window invalidateCursorRectsForView:self];
+            break;
     }
     [self refresh];
 }
@@ -841,7 +1097,10 @@ static BOOL rseCopyString(NSString *text) {
         return YES;
     }
     if ([k isEqualToString:@"a"]) {
-        if (!self.working && !self.draft && !self.selecting) { self.selection = self.full; [self refresh]; }
+        if (!self.working && !self.draft && !self.selecting && !self.editingDrag) {
+            self.selection = self.full;
+            [self refresh];
+        }
     } else if ([k isEqualToString:@"z"]) [self invoke:event.modifierFlags & NSEventModifierFlagShift ? RSERedo : RSEUndo];
     else if ([k isEqualToString:@"s"]) [self invoke:RSESave];
     else if ([k isEqualToString:@"p"]) [self invoke:RSEPin];
@@ -850,13 +1109,49 @@ static BOOL rseCopyString(NSString *text) {
     else return [super performKeyEquivalent:event];
     return YES;
 }
+- (BOOL)editKey:(unsigned short)key shift:(BOOL)shift {
+    if (self.tool != RSEEdit || self.working || self.window.attachedSheet) return NO;
+    if (self.editingDrag) {
+        if (key == 53) [self finishDrag:NO];
+        return YES;
+    }
+    CGFloat step = shift ? 10 : 1;
+    CGFloat dx = 0, dy = 0;
+    switch (key) {
+        case 53:
+            if (!self.picked) return NO;
+            self.picked = nil;
+            [self refresh];
+            return YES;
+        case 51: case 117:
+            if (self.picked) [self change:self.picked to:nil];
+            return YES;
+        case 123: dx = -step; break;
+        case 124: dx = step; break;
+        case 125: dy = step; break;
+        case 126: dy = -step; break;
+        default: return NO;
+    }
+    if (self.picked) {
+        RSEMark *m = rseMoved(self.picked,self.selection,dx,dy);
+        if (m) [self change:self.picked to:m];
+    }
+    return YES;
+}
 - (void)keyDown:(NSEvent *)event {
+    if (!(event.modifierFlags & (NSEventModifierFlagCommand|NSEventModifierFlagControl|NSEventModifierFlagOption))) {
+        if ([self editKey:event.keyCode shift:(event.modifierFlags & NSEventModifierFlagShift) != 0]) return;
+        if ([event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"v"]) {
+            [self invoke:RSEEdit];
+            return;
+        }
+    }
     switch (event.keyCode) {
         case 53: [self invoke:RSECancel]; break;
         case 36: case 76: [self invoke:RSECopy]; break;
-        case 51: [self invoke:RSEUndo]; break;
+        case 51: if (self.tool != RSEEdit) [self invoke:RSEUndo]; break;
         case 49:
-            if (!self.selecting && !self.draft) {
+            if (!self.selecting && !self.editingDrag && !self.draft) {
                 self.bar.hidden = !self.bar.hidden;
                 self.hint.hidden = self.bar.hidden;
             }
@@ -1108,6 +1403,97 @@ bool rustshot_ocr_fixture(void *context, RSEByteSink sink, bool list) {
 }
 // AppKit requires the real process main thread. Exercise the production canvas
 // offscreen without ordering a window, asking for permissions or touching a board.
+static int rseSmokeEditing(RSECanvas *canvas) {
+    RSEMark *line = [RSEMark new];
+    line.tool = RSELine;
+    line.start = NSMakePoint(50,60);
+    line.end = NSMakePoint(180,60);
+    line.weight = 4;
+    line.colour = [NSColor colorWithSRGBRed:0 green:0 blue:0 alpha:1];
+    [canvas commit:line];
+    RSEMark *text = [line copy];
+    text.start = text.end = NSMakePoint(220,100);
+    text.tool = RSEText;
+    text.label = @"OLD";
+    [canvas commit:text];
+    [canvas invoke:RSEEdit];
+    [canvas pickAt:NSMakePoint(100,60) doubleClick:NO];
+    if (canvas.picked != line || !canvas.editingDrag) return 16;
+    [canvas dragPickTo:NSMakePoint(130,90)];
+    [canvas editKey:53 shift:NO];
+    if (canvas.preview || canvas.editingDrag || canvas.history.count != 2 || canvas.marks[0] != line) return 17;
+    [canvas pickAt:NSMakePoint(100,60) doubleClick:NO];
+    [canvas dragPickTo:NSMakePoint(120,70)];
+    [canvas dragPickTo:NSMakePoint(110,90)];
+    [canvas finishDrag:YES];
+    if (canvas.history.count != 3 || canvas.marks[1] != text ||
+        !NSEqualPoints(canvas.picked.offset,NSMakePoint(10,30))) return 18;
+    [canvas editKey:124 shift:NO];
+    [canvas editKey:125 shift:YES];
+    RSEMark *moved = canvas.picked;
+    if (!NSEqualPoints(moved.offset,NSMakePoint(11,40)) ||
+        !NSEqualPoints(line.offset,NSZeroPoint)) return 19;
+
+    // With the line still selected, only the four ink rows may be dark.
+    id rendered = rseRender((__bridge CGImageRef)canvas.source,canvas.selection,canvas.marks);
+    if (!rendered) return 20;
+    CGImageRef image = (__bridge CGImageRef)rendered;
+    size_t stride = CGImageGetBytesPerRow(image);
+    NSData *pixels = CFBridgingRelease(CGDataProviderCopyData(CGImageGetDataProvider(image)));
+    if (stride < 4*190 || pixels.length < 111*stride) return 20;
+    for (size_t y=52; y<=110; ++y) {
+        const uint8_t *p = (const uint8_t *)pixels.bytes+y*stride+100*4;
+        if ((y>=98 && y<102) ? p[0]>5 : p[0]<250) return 20;
+    }
+    [canvas invoke:RSEColour];
+    [canvas invoke:RSEWeight];
+    if (canvas.picked.weight != 8 || [canvas.picked.colour isEqual:moved.colour] || moved.weight != 4)
+        return 21;
+    [canvas invoke:RSEUndo];
+    [canvas invoke:RSEUndo];
+    if (canvas.picked != moved || canvas.undone.count != 2) return 22;
+    [canvas editKey:51 shift:NO];
+    if (canvas.picked || canvas.marks.count != 1 || canvas.marks[0] != text || canvas.undone.count) return 23;
+    [canvas invoke:RSEUndo];
+    if (canvas.picked != moved || canvas.marks[0] != moved || canvas.marks[1] != text) return 24;
+    [canvas invoke:RSERedo];
+    [canvas pickAt:NSMakePoint(222,102) doubleClick:NO];
+    [canvas finishDrag:YES];
+    if (canvas.picked != text) return 25;
+    [canvas setText:@"NEW" onMark:text replacing:YES];
+    if (![canvas.picked.label isEqual:@"NEW"] || ![text.label isEqual:@"OLD"]) return 25;
+    [canvas invoke:RSEUndo];
+    if (canvas.picked != text) return 25;
+
+    RSEMark *shape = [line copy];
+    shape.tool = RSEArrow;
+    if (!rseHit(shape,NSMakePoint(164,66),1)) return 26;
+    shape.end = NSMakePoint(150,160);
+    CGPoint middle = NSMakePoint(100,110);
+    for (NSInteger tool=RSEBox; tool<=RSEOval; ++tool) {
+        shape.tool = tool;
+        if (!rseHit(shape,NSMakePoint(100,60),2) || rseHit(shape,middle,2)) return 26;
+    }
+    shape.tool = RSEPen;
+    shape.path = [NSMutableArray arrayWithObject:[NSValue valueWithPoint:NSMakePoint(50,160)]];
+    if (!rseHit(shape,NSMakePoint(50,150),2) || rseHit(shape,middle,2)) return 27;
+    RSEMark *edge = rseMoved(shape,canvas.full,-500,-500);
+    if (!edge || NSMinX(rseInkBounds(edge)) != 0 || NSMinY(rseInkBounds(edge)) != 0) return 27;
+    RSEMark *mask = [line copy];
+    mask.start = NSMakePoint(80,45);
+    mask.end = NSMakePoint(120,75);
+    for (NSInteger tool=RSEMosaic; tool<=RSECover; ++tool) {
+        mask.tool = tool;
+        if (rsePick(@[line,mask],NSMakePoint(100,60),1)) return 28;
+    }
+    [canvas commit:line];
+    [canvas commit:mask];
+    [canvas pickAt:NSMakePoint(100,60) doubleClick:NO];
+    [canvas editKey:51 shift:NO];
+    if (canvas.picked || canvas.marks.lastObject != mask) return 29;
+    return 0;
+}
+
 extern bool rustshot_multiscreen_check(void);
 int rustshot_macos_canvas_smoke(void) {
     if (!NSThread.isMainThread) return 1;
@@ -1156,7 +1542,7 @@ int rustshot_macos_canvas_smoke(void) {
             [canvas invoke:RSEUndo];
             if (canvas.undone.count != 1) return 6;
             [canvas invoke:RSERedo];
-            if (canvas.marks.count != RSECover || canvas.undone.count) return 7;
+            if (canvas.marks.count != RSECover-RSEPen+1 || canvas.undone.count) return 7;
             id pixels = rseRender((__bridge CGImageRef)source,canvas.selection,canvas.marks);
             id decoded = rseDecode(rseEncode(pixels));
             if (!decoded || CGImageGetWidth((__bridge CGImageRef)decoded) != 380 ||
@@ -1173,7 +1559,7 @@ int rustshot_macos_canvas_smoke(void) {
             for (NSButton *button in overlay.bar.subviews) {
                 if ((button.tag == RSEScroll || button.tag == RSEMovie) && !button.enabled) return 12;
             }
-            return 0;
+            return rseSmokeEditing(overlay);
         } @catch (NSException *error) {
             NSLog(@"Offscreen canvas failed: %@ %@", error.name, error.reason);
             return 9;

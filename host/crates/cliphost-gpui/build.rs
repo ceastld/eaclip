@@ -6,8 +6,12 @@ fn main() {
         && env::var_os("CARGO_FEATURE_FUSION").is_some()
     {
         println!("cargo:rerun-if-changed=src/macos_status.m");
+        println!("cargo:rerun-if-changed=src/macos_favorites.m");
+        println!("cargo:rerun-if-changed=src/macos_destination.m");
         cc::Build::new()
             .file("src/macos_status.m")
+            .file("src/macos_favorites.m")
+            .file("src/macos_destination.m")
             .flag("-fobjc-arc")
             .flag("-fblocks")
             .compile("eaclip_macos_status");

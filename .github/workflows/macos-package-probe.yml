@@ -14,6 +14,9 @@ on:
       - 'host/crates/cliphost-core/src/macos_clipboard.m'
       - 'host/crates/cliphost-core/build.rs'
       - 'host/crates/cliphost-gpui/build.rs'
+      - 'host/crates/cliphost-gpui/src/macos_*.m'
+      - 'host/crates/cliphost-gpui/src/macos_*.rs'
+      - 'host/crates/cliphost-gpui/src/history_ocr.rs'
       - 'host/crates/rustshot/build.rs'
       - 'host/crates/rustshot/src/macos_*.m'
   workflow_dispatch:

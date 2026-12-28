@@ -27,6 +27,9 @@ use crate::{
 
 #[path = "favorite_save_model.rs"]
 mod model;
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+#[path = "macos_destination.rs"]
+pub(crate) mod macos_destination;
 use model::{ChoiceMode, Choices, Folder, Layout, LeaveDeadline, Path};
 
 #[cfg(all(windows, debug_assertions))]

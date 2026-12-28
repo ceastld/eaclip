@@ -68,7 +68,7 @@ pub(crate) mod host_lock;
 mod script_invocation;
 #[path = "file_history_host.rs"]
 mod file_history_host;
-#[cfg(all(windows, feature = "fusion"))]
+#[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
 #[path = "history_ocr.rs"]
 mod history_ocr;
 #[path = "reopen_host.rs"]
@@ -3853,6 +3853,8 @@ impl HostState {
             inner
                 .monitor_on
                 .store(cfg.clip_monitor_on, Ordering::Relaxed);
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            crate::clipboard::update_macos_history_ocr(cfg.clip_monitor_on);
             *inner.text_process_expr.lock() = cfg.text_process_expression.clone();
             if inner.config.enable_vv_tab_text_instruction != cfg.enable_vv_tab_text_instruction {
                 inner.vv_tab.reset();
@@ -12193,6 +12195,8 @@ impl HostState {
                 let mut inner = self.inner.lock();
                 inner.config.clip_monitor_on = on;
                 inner.monitor_on.store(on, Ordering::Relaxed);
+                #[cfg(all(target_os = "macos", feature = "fusion"))]
+                crate::clipboard::update_macos_history_ocr(on);
                 push_chrome(&mut inner, ChromeCommand::PushWindowState);
             }
             "beginWindowMove" => {
@@ -13005,6 +13009,8 @@ impl HostState {
         let mut inner = self.inner.lock();
         inner.config.clip_monitor_on = on;
         inner.monitor_on.store(on, Ordering::Relaxed);
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        crate::clipboard::update_macos_history_ocr(on);
         push_chrome(&mut inner, ChromeCommand::PushWindowState);
     }
 

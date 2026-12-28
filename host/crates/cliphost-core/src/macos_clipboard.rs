@@ -54,6 +54,49 @@ pub(super) mod native {
     static STATE: LazyLock<Mutex<Monitor>> = LazyLock::new(Default::default);
     static BLACKLIST: Mutex<Weak<Mutex<String>>> = Mutex::new(Weak::new());
 
+    // Notify the single history worker only when both the live host switch
+    // and the user-granted pasteboard session are active. Re-enabling must
+    // never authorize results started before a pause, even a very short one.
+    #[cfg(feature = "fusion")]
+    static OCR: LazyLock<tokio::sync::watch::Sender<Option<u64>>> =
+        LazyLock::new(|| tokio::sync::watch::channel(None).0);
+
+    #[cfg(feature = "fusion")]
+    pub fn macos_history_ocr_sessions() -> tokio::sync::watch::Receiver<Option<u64>> {
+        OCR.subscribe()
+    }
+
+    #[cfg(feature = "fusion")]
+    pub(crate) fn update_macos_history_ocr(on: bool) {
+        let state = STATE.lock();
+        let active = on
+            && state.session().is_some()
+            && allowed()
+            && std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() != Ok("1");
+        publish_ocr_session(&OCR, active);
+    }
+
+    #[cfg(feature = "fusion")]
+    pub(super) fn publish_ocr_session(
+        sender: &tokio::sync::watch::Sender<Option<u64>>,
+        active: bool,
+    ) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        sender.send_if_modified(|current| {
+            if current.is_some() == active {
+                return false;
+            }
+            *current = active.then(|| NEXT.fetch_add(1, Ordering::Relaxed));
+            true
+        });
+    }
+
+    #[cfg(feature = "fusion")]
+    pub(crate) fn macos_history_ocr_current(epoch: u64) -> bool {
+        allowed() && *OCR.borrow() == Some(epoch)
+    }
+
     pub(super) type Sink = unsafe extern "C" fn(*mut c_void, u32, *const u8, usize) -> bool;
 
     // Synchronous only. The Objective-C frame keeps its NSData alive until
@@ -118,7 +161,10 @@ pub(super) mod native {
     /// Check macos_text_monitoring() afterwards: permission may still be pending.
     pub fn set_macos_text_monitoring(enabled: bool) {
         if !enabled || !allowed() {
-            STATE.lock().reset(None);
+            let mut state = STATE.lock();
+            #[cfg(feature = "fusion")]
+            publish_ocr_session(&OCR, false);
+            state.reset(None);
         } else if !macos_text_monitoring() && unsafe { eaclip_clipboard_is_main() } {
             let epoch = STATE.lock().epoch;
             let Some(list) = BLACKLIST.lock().upgrade() else {
@@ -532,6 +578,23 @@ mod tests {
         assert!(!native::macos_text_monitoring());
         assert_eq!(native::macos_clipboard_version(), None);
         assert!(native::read(Some(1)).is_err());
+    }
+
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    #[test]
+    fn macos_history_ocr_reissue_invalidates_the_previous_session() {
+        let (sender, mut worker) = tokio::sync::watch::channel(None);
+        native::publish_ocr_session(&sender, false);
+        assert!(!worker.has_changed().unwrap());
+        native::publish_ocr_session(&sender, true);
+        let first = worker.borrow_and_update().unwrap();
+        native::publish_ocr_session(&sender, true);
+        assert!(!worker.has_changed().unwrap());
+        native::publish_ocr_session(&sender, false);
+        assert!(sender.borrow().is_none());
+        // Pause and resume may coalesce into one notification.
+        native::publish_ocr_session(&sender, true);
+        assert_ne!(worker.borrow_and_update().unwrap(), first);
     }
 
     #[cfg(target_os = "macos")]

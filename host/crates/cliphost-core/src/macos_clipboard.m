@@ -2,6 +2,31 @@
 #import <dispatch/dispatch.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <fcntl.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+// Called only by the local OCR worker. Walk a component at a time, keeping
+// the parent descriptor pinned. Don't open a placeholder or follow links.
+int eaclip_ocr_open_child(int parent, const char *name, bool leaf) {
+    struct stat before, opened;
+    struct statfs volume;
+    int dir = parent < 0 ? AT_FDCWD : parent;
+    if (fstatat(dir, name, &before, AT_SYMLINK_NOFOLLOW) != 0 ||
+        (leaf ? !S_ISREG(before.st_mode) || before.st_nlink != 1 : !S_ISDIR(before.st_mode))) return -1;
+#ifdef SF_DATALESS
+    if (before.st_flags & SF_DATALESS) return -1;
+#endif
+    int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (leaf ? 0 : O_DIRECTORY));
+    if (fd < 0) return -1;
+    if (fstat(fd, &opened) != 0 || opened.st_dev != before.st_dev || opened.st_ino != before.st_ino ||
+        fstatfs(fd, &volume) != 0 || !(volume.f_flags & MNT_LOCAL)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
 
 bool eaclip_clipboard_is_main(void) {
     return [NSThread isMainThread];
