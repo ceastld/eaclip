@@ -30,6 +30,10 @@ mod macos_clipboard;
 pub(crate) mod macos_rich;
 #[cfg(target_os = "macos")]
 pub use macos_clipboard::native::{macos_text_monitoring, set_macos_text_monitoring};
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+pub use macos_clipboard::native::macos_history_ocr_sessions;
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+pub(crate) use macos_clipboard::native::{macos_history_ocr_current, update_macos_history_ocr};
 #[cfg(target_os = "macos")]
 pub(crate) use macos_clipboard::native::{macos_clipboard_version, mark_macos_self_write};
 

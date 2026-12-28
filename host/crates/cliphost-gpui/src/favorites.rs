@@ -27,6 +27,9 @@ use serde_json::{json, Value};
 
 #[path = "phrase_snapshot.rs"]
 pub(crate) mod phrase_snapshot;
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+#[path = "macos_favorites.rs"]
+pub(crate) mod macos_favorites;
 
 #[path = "favorites_ui.rs"]
 mod view_memory;
@@ -105,7 +108,7 @@ pub(crate) fn favorite_hover_plan(item: &FavorItemDto) -> crate::hover::RowHover
 pub enum FavoritesEvent {
     Edit(String),
     #[cfg(all(target_os = "macos", feature = "fusion"))]
-    MacItemMenu(String),
+    MacPinSelected(bool),
     RecognizeImage(String, cliphost_core::host::NativeClipboardActionRequest),
     /// Empty means the existing home panel; a folder id navigates that panel.
     OpenPanel(String),
@@ -2235,18 +2238,13 @@ impl NativeFavoritesView {
 
     #[cfg(all(target_os = "macos", feature = "fusion"))]
     pub(crate) fn macos_selected(&self, cx: &gpui::App) -> Option<(&FavorItemDto, u64)> {
-        if !self.active || self.busy || self.loading || self.dialog.is_some()
+        if !self.active || self.blocks_external_navigation() || self.loading
             || self.menu_lease.is_some() || self.display_panel || self.is_composing(cx)
         {
             return None;
         }
         let item = self.presented_item(&self.selected)?;
         (!item.is_folder).then_some((item, self.generation))
-    }
-
-    #[cfg(all(target_os = "macos", feature = "fusion"))]
-    pub(crate) fn macos_copy_selected(&mut self, cx: &mut Context<Self>) {
-        self.copy_item(self.selected.clone(), None, cx);
     }
 
     pub(crate) fn blocks_external_navigation(&self) -> bool {
@@ -2913,9 +2911,8 @@ impl NativeFavoritesView {
             self.selected = id.clone();
         }
         #[cfg(all(target_os = "macos", feature = "fusion"))]
-        if self.active && !is_folder {
-            cx.emit(FavoritesEvent::MacItemMenu(id));
-            cx.notify();
+        if self.actions_presented() {
+            self.open_macos_favorites_menu(id, cx);
             return;
         }
         let mut entries = Vec::new();
@@ -2961,6 +2958,11 @@ impl NativeFavoritesView {
     }
 
     fn add_menu(&mut self, cx: &mut Context<Self>) {
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if self.active {
+            self.open_macos_favorites_menu(String::new(), cx);
+            return;
+        }
         let mut entries =
             // Grouped by how often each is used; 添加动作 is rare and goes last.
             vec![

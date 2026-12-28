@@ -6,7 +6,7 @@
 
 typedef void (*EaClipAction)(uint32_t action);
 enum { ECShow = 1, ECRegion, ECPin, ECAnnotate, ECManage, ECRecord, ECStop, ECQuit,
-       ECMultiscreen, ECGallery };
+       ECMultiscreen, ECGallery, ECQuickSave };
 static EaClipAction ecSend;
 static const OSType ecSignature = 0x4541434C; // EACL
 static EventHotKeyRef ecKeys[3];
@@ -99,6 +99,12 @@ static BOOL ecEnable(void) {
         NSMenuItem *item = [menu addItemWithTitle:titles[tag-1] action:@selector(performItem:) keyEquivalent:@""];
         item.target = self;
         item.tag = tag;
+        if (tag == ECRegion) {
+            NSMenuItem *quick = [menu addItemWithTitle:self.chinese ? @"框选后直接保存" : @"Capture Region and Save"
+                action:@selector(performItem:) keyEquivalent:@""];
+            quick.target = self;
+            quick.tag = ECQuickSave;
+        }
         if (tag == ECRegion || tag == ECManage) {
             BOOL region = tag == ECRegion;
             NSString *name = region ? (self.chinese ? @"跨屏截图与标注" : @"Capture Across Displays")

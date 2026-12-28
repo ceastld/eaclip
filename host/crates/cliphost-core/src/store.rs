@@ -1083,15 +1083,25 @@ impl AppStore {
     }
 
     pub fn insert_favors_checked_at(&self, items: &[FavorRecord], index: i32) -> Result<(), StoreError> {
-        self.insert_favors_with_receipt(items, index, None)
+        self.insert_favors_with_receipt(items, index, None, || Ok(()))
+    }
+
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    pub(crate) fn insert_macos_favorite_paths(
+        &self, items: &[FavorRecord], verify: impl FnOnce() -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        self.insert_favors_with_receipt(items, -1, None, verify)
     }
 
     /// Keep the request fingerprint after deletion so a retry cannot restore a deleted favorite.
     pub(crate) fn insert_favorite_once(&self, item: &FavorRecord, key: &str, fingerprint: &str) -> Result<(), StoreError> {
-        self.insert_favors_with_receipt(std::slice::from_ref(item), -1, Some((key, fingerprint)))
+        self.insert_favors_with_receipt(std::slice::from_ref(item), -1, Some((key, fingerprint)), || Ok(()))
     }
 
-    fn insert_favors_with_receipt(&self, items: &[FavorRecord], mut index: i32, receipt: Option<(&str, &str)>) -> Result<(), StoreError> {
+    fn insert_favors_with_receipt(
+        &self, items: &[FavorRecord], mut index: i32, receipt: Option<(&str, &str)>,
+        verify: impl FnOnce() -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
         let transaction = self.conn.unchecked_transaction()?;
         if let Some((key, value)) = receipt {
             self.conn.execute("INSERT INTO kv(key,value) VALUES(?1,?2)", params![key, value])?;
@@ -1106,6 +1116,7 @@ impl AppStore {
             if index >= 0 { index = index.saturating_add(1); }
         }
         self.validate_favorite_graph()?;
+        verify()?;
         transaction.commit()?;
         Ok(())
     }

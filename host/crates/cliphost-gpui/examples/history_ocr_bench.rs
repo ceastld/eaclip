@@ -4,6 +4,20 @@ use std::io::{self, Read, Write};
 use std::time::Instant;
 
 fn main() -> io::Result<()> {
+    // Match the actual Vision consumer, which runs off the AppKit thread.
+    #[cfg(target_os = "macos")]
+    return std::thread::spawn(benchmark)
+        .join()
+        .map_err(|_| io::Error::other("OCR worker stopped"))?;
+    #[cfg(windows)]
+    return benchmark();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    Err(io::Error::other("No local OCR backend for this platform"))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn benchmark() -> io::Result<()> {
+    #[cfg(windows)]
     let session = rustshot::embedded::HistoryOcr::start()
         .ok_or_else(|| io::Error::other("Windows OCR is unavailable"))?;
     let mut input = io::stdin().lock();
@@ -21,7 +35,10 @@ fn main() -> io::Result<()> {
         let mut bytes = vec![0; len];
         input.read_exact(&mut bytes)?;
         let start = Instant::now();
+        #[cfg(windows)]
         let text = session.recognize(&bytes);
+        #[cfg(target_os = "macos")]
+        let text = rustshot::macos_editor::recognize_for_index(&bytes).ok_or(());
         let ms = start.elapsed().as_secs_f64() * 1000.;
         let ok = text.is_ok();
         let value = text.unwrap_or_default();

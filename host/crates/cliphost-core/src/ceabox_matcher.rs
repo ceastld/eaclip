@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use crate::model::{ClipKind, ClipRecord, FavorRecord};
+use crate::model::{image_file_name, ClipKind, ClipRecord, FavorRecord};
 
 use super::*;
 
@@ -682,14 +682,6 @@ impl PreparedFavor {
             body: fields.field(body),
         }
     }
-}
-
-fn image_file_name(path: &str) -> Option<&str> {
-    let trimmed = path.trim().trim_end_matches(['\\', '/']);
-    std::path::Path::new(trimmed)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
 }
 
 #[cfg(test)]

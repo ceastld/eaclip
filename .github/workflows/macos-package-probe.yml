@@ -10,12 +10,11 @@ on:
       - 'host/scripts/macos_release_bundle.py'
       - 'host/scripts/macos_audio.entitlements'
       - 'host/Cargo.toml'
-      - 'host/crates/cliphost-core/src/clipboard.rs'
-      - 'host/crates/cliphost-core/src/macos_clipboard.m'
-      - 'host/crates/cliphost-core/build.rs'
-      - 'host/crates/cliphost-gpui/build.rs'
-      - 'host/crates/rustshot/build.rs'
-      - 'host/crates/rustshot/src/macos_*.m'
+      - 'host/Cargo.lock'
+      - 'host/crates/cliphost-core/**'
+      - 'host/crates/cliphost-gpui/**'
+      - 'host/crates/rustshot/**'
+      - 'host/vendor/gpui/**'
   workflow_dispatch:
     inputs:
       runner:

@@ -62,10 +62,14 @@ fn menu_actions(rows: &[(&str, bool)], favorite: bool) -> Vec<ItemAction> {
         }
     }
     if !favorite {
+        if !single && rows.iter().all(|row| image_kind(row.0) == Some(true)) {
+            actions.push(PinImages);
+        }
         if single {
             actions.push(Edit);
         }
         actions.push(Favorite);
+        actions.push(FavoriteTo);
         actions.push(if rows.iter().all(|row| row.1) {
             Unpin
         } else if rows.iter().any(|row| row.1) {
@@ -78,8 +82,187 @@ fn menu_actions(rows: &[(&str, bool)], favorite: bool) -> Vec<ItemAction> {
     actions
 }
 
+fn split_action(kind: &str, summary: &str, display: &str, files: i32) -> Option<ItemAction> {
+    match kind {
+        "FileClipItem" | "File" if files > 1 => Some(ItemAction::SplitFiles),
+        "TextClipItem" | "HtmlClipItem" | "QQRichTextItem" | "Text" | "Html" | "QQRichText" => {
+            let text = if summary.is_empty() { display } else { summary };
+            text.contains(['\n', '\r'])
+                .then_some(ItemAction::SplitLines)
+        }
+        _ => None,
+    }
+}
+
 impl ClipboardPreview {
+    pub(super) fn open_macos_history_commands(&mut self, cx: &mut Context<Self>) {
+        if !matches!(&self.model, UiModel::Live(service) if !service.isolated())
+            || self.exit_pending
+            || self.favorites_active
+            || self.list_dialog_open()
+            || self.search.read(cx).is_composing()
+            || self.favorite_lease.is_some()
+            || self.menu_lease.is_some()
+            || cliphost_core::is_headless()
+            || cliphost_core::NATIVE_ACCEPTANCE_BUILD
+        {
+            return;
+        }
+        let Some(host) = self.model.host() else {
+            return;
+        };
+        let lease = crate::menu::next_lease();
+        if !host.acquire_native_context_menu(lease, "clipboard") {
+            return;
+        }
+        let Ok(ticket) = host.capture_native_clipboard_action(None) else {
+            host.release_native_context_menu(lease);
+            return;
+        };
+        self.cancel_native_hover();
+        let scope = (self.native_session, self.generation);
+        let entries = [
+            ("scroll-top", tr("回到开头", "Top")),
+            ("add-text", tr("添加文本…", "Add Text…")),
+            ("", ""),
+            ("distinct", tr("全部历史去重", "Deduplicate All History")),
+            ("clear-history", tr("清空…", "Clear History…")),
+        ];
+        let labels = entries
+            .iter()
+            .map(|(_, label)| label.to_string())
+            .collect::<Vec<_>>();
+        let choice = crate::favorites::macos_favorites::popup(&labels);
+        cx.spawn(async move |this, cx| {
+            let picked = choice.await;
+            if !host.release_native_context_menu(lease)
+                || !host.is_native_clipboard_action_current(&ticket)
+            {
+                return;
+            }
+            let Some(&(key, _)) = picked.and_then(|index| entries.get(index)) else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if !key.is_empty()
+                    && !this.exit_pending
+                    && !this.favorites_active
+                    && !this.list_dialog_open()
+                    && !this.search.read(cx).is_composing()
+                    && (this.native_session, this.generation) == scope
+                {
+                    this.run_menu_action(key, Vec::new(), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_macos_destination(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        use crate::favorite_save::macos_destination::Picker;
+        if self.favorite_root_saving {
+            return;
+        }
+        let Some(selection) = self
+            .macos_selection(cx)
+            .filter(|s| !s.favorite && s.ids == ids && s.actions.contains(&ItemAction::FavoriteTo))
+        else {
+            return;
+        };
+        let Some(host) = self.model.host() else {
+            return;
+        };
+        let lease = crate::menu::next_lease();
+        if !host.acquire_native_context_menu(lease, "clipboard") {
+            return;
+        }
+        let Ok(ticket) = host.capture_native_clipboard_action(None) else {
+            host.release_native_context_menu(lease);
+            return;
+        };
+        if let Err(error) = Picker::begin(lease) {
+            host.release_native_context_menu(lease);
+            self.show_notice(error, cx);
+            return;
+        }
+        self.cancel_favorite_hover();
+        self.cancel_native_hover();
+        self.favorite_lease = Some(lease);
+        self.action_reply_sequence = self.action_reply_sequence.wrapping_add(1);
+        let scope = self.action_reply_sequence;
+        let count = ids.len();
+        cx.spawn(async move |this, cx| {
+            let result: Result<Option<(String, Option<String>)>, String> = async {
+                let stale = || {
+                    tr(
+                        "列表已变化，请重新选择要收藏的记录。",
+                        "The list changed. Select the items again.",
+                    )
+                    .to_owned()
+                };
+                let worker = host.clone();
+                let picker = cx
+                    .background_executor()
+                    .spawn(async move { Picker::load(&worker) })
+                    .await?;
+                let valid = |view: &ClipboardPreview, app: &gpui::App| {
+                    view.action_reply_sequence == scope
+                        && !view.favorite_root_saving
+                        && view.macos_selection_for(app, Some(lease)).as_ref() == Some(&selection)
+                        && host.native_context_menu_is_current(lease)
+                        && host.is_native_clipboard_action_current(&ticket)
+                };
+                if !this.update(cx, |view, cx| valid(view, cx)).unwrap_or(false) {
+                    return Err(stale());
+                }
+                let Some(destination) = picker.choose(lease).await? else {
+                    return Ok(None);
+                };
+                if !this.update(cx, |view, cx| valid(view, cx)).unwrap_or(false) {
+                    return Err(stale());
+                }
+                let worker = host.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        if !worker.native_context_menu_is_current(lease)
+                            || !worker.is_native_clipboard_action_current(&ticket)
+                        {
+                            return Err(stale());
+                        }
+                        destination.save(&worker, ids).map(Some)
+                    })
+                    .await
+            }
+            .await;
+            Picker::close(lease);
+            host.release_native_context_menu(lease);
+            let _ = this.update(cx, |this, cx| {
+                if this.favorite_lease == Some(lease) {
+                    this.favorite_lease = None;
+                    cx.notify();
+                }
+                if this.exit_pending || this.action_reply_sequence != scope {
+                    return;
+                }
+                match result {
+                    Ok(Some((path, undo))) => {
+                        this.error = None;
+                        this.show_favorite_saved(count, path, undo, cx);
+                    }
+                    Ok(None) => {}
+                    Err(error) => this.show_notice(error, cx),
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn macos_selection(&self, cx: &gpui::App) -> Option<Selected> {
+        self.macos_selection_for(cx, None)
+    }
+
+    fn macos_selection_for(&self, cx: &gpui::App, lease: Option<u64>) -> Option<Selected> {
         if !matches!(&self.model, UiModel::Live(service) if !service.isolated())
             || cliphost_core::is_headless()
             || cliphost_core::NATIVE_ACCEPTANCE_BUILD
@@ -92,7 +275,7 @@ impl ClipboardPreview {
             || self.filter_panel.is_some()
             || self.fifo_panel.is_some()
             || self.menu_lease.is_some()
-            || self.favorite_lease.is_some()
+            || self.favorite_lease != lease
             || self.more_menu
         {
             return None;
@@ -134,10 +317,20 @@ impl ClipboardPreview {
             if rows.len() != ids.len() {
                 return None;
             }
+            let mut actions = menu_actions(&rows, false);
+            if ids.len() == 1 {
+                let row = &self.page.rows.iter().find(|r| r.item.id == ids[0])?.item;
+                actions.extend(split_action(
+                    &row.kind,
+                    &row.summary,
+                    &row.display_text,
+                    row.file_count,
+                ));
+            }
             (
                 &self.selected_id,
                 ids,
-                menu_actions(&rows, false),
+                actions,
                 self.generation,
                 String::new(),
             )
@@ -175,7 +368,7 @@ impl ClipboardPreview {
     pub(super) fn open_macos_item_menu(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
         let Some(item) = self
             .macos_selection(cx)
-            .filter(|item| item.ids.iter().any(|row| row == id))
+            .filter(|item| !item.favorite && item.ids.iter().any(|row| row == id))
         else {
             return false;
         };
@@ -191,11 +384,42 @@ impl ClipboardPreview {
             return false;
         };
         self.cancel_native_hover();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        macos_pin::item_menu(&item.actions, move |action| {
-            let _ = tx.send(action);
-        });
+        let truncated = item.ids.len() == 1
+            && !item.actions.contains(&ItemAction::SplitLines)
+            && self.page.rows.iter().any(|r| {
+                r.item.id == item.id
+                    && r.item.text_length.is_some()
+                    && r.item.summary.ends_with("...")
+            });
         cx.spawn(async move |this, cx| {
+            let mut actions = item.actions.clone();
+            if truncated {
+                let worker = host.clone();
+                let ticket = request.clone();
+                let id = item.id.clone();
+                if cx
+                    .background_executor()
+                    .spawn(async move { worker.macos_can_split_lines(&id, &ticket) })
+                    .await
+                {
+                    actions.push(ItemAction::SplitLines);
+                }
+            }
+            if !host.native_context_menu_is_current(lease)
+                || !host.is_native_clipboard_action_current(&request)
+                || !this
+                    .update(cx, |this, cx| {
+                        this.macos_selection(cx).as_ref() == Some(&item)
+                    })
+                    .unwrap_or(false)
+            {
+                host.release_native_context_menu(lease);
+                return;
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            macos_pin::item_menu(&actions, move |action| {
+                let _ = tx.send(action);
+            });
             let choice = rx.await.ok().flatten();
             if !host.release_native_context_menu(lease)
                 || !host.is_native_clipboard_action_current(&request)
@@ -210,11 +434,6 @@ impl ClipboardPreview {
                     return;
                 };
                 match action {
-                    ItemAction::Copy if item.favorite => {
-                        if let Some(view) = &this.favorites {
-                            view.update(cx, |view, cx| view.macos_copy_selected(cx));
-                        }
-                    }
                     ItemAction::Copy | ItemAction::CopyPlain | ItemAction::CopyReversed => {
                         let mut ids = item.ids;
                         if action == ItemAction::CopyReversed {
@@ -230,7 +449,7 @@ impl ClipboardPreview {
                             )
                         });
                     }
-                    ItemAction::Pin => this.macos_edit_selected(true, cx),
+                    ItemAction::Pin | ItemAction::PinImages => this.macos_edit_selected(true, cx),
                     ItemAction::Annotate => this.macos_edit_selected(false, cx),
                     ItemAction::Recognize => {
                         if this.image_ocr_pending.is_some() {
@@ -241,6 +460,9 @@ impl ClipboardPreview {
                     }
                     ItemAction::Edit => this.run_menu_action("edit", item.ids, cx),
                     ItemAction::Favorite => this.favorite_save_invoked(item.id, None, None, cx),
+                    ItemAction::FavoriteTo => this.open_favorite_save(item.ids, cx),
+                    ItemAction::SplitLines => this.run_menu_action("split-lines", item.ids, cx),
+                    ItemAction::SplitFiles => this.run_menu_action("split-files", item.ids, cx),
                     ItemAction::MoveToTop | ItemAction::Unpin | ItemAction::ToggleTop => {
                         this.run_menu_action("pin-toggle", item.ids, cx)
                     }
@@ -260,13 +482,15 @@ impl ClipboardPreview {
         } else {
             ItemAction::Annotate
         };
-        let Some(item) = self
-            .macos_selection(cx)
-            .filter(|item| item.actions.contains(&action))
-        else {
+        let Some(item) = self.macos_selection(cx).filter(|item| {
+            item.actions.contains(&action) || (pin && item.actions.contains(&ItemAction::PinImages))
+        }) else {
             self.show_notice(
                 if pin {
-                    tr("请先选择单条文字或图片。", "Select one text or image item.")
+                    tr(
+                        "请先选择一条文字或一组图片。",
+                        "Select a text item or one or more images.",
+                    )
                 } else {
                     tr("请先选择一张图片。", "Select one image.")
                 }
@@ -289,13 +513,31 @@ impl ClipboardPreview {
         let sequence = self.action_reply_sequence;
         let worker = host.clone();
         let ticket = request.clone();
-        let id = item.id.clone();
+        let ids = item.ids.clone();
         let favorite = item.favorite;
-        let image = item.actions.contains(&ItemAction::Annotate);
+        let batch = item.actions.contains(&ItemAction::PinImages);
+        let image = batch || item.actions.contains(&ItemAction::Annotate);
         cx.spawn(async move |this, cx| {
             let data = cx
                 .background_executor()
-                .spawn(async move { worker.macos_rustshot_item(&id, favorite, image, &ticket) })
+                .spawn(async move {
+                    if ids.is_empty() || ids.len() > 24 {
+                        return Err(
+                            tr("一次最多贴出 24 张图片。", "Select up to 24 images.").to_owned()
+                        );
+                    }
+                    let mut remaining = 64usize * 1024 * 1024;
+                    let mut parts = Vec::with_capacity(ids.len());
+                    for id in ids {
+                        let bytes = worker.macos_rustshot_item(&id, favorite, image, &ticket)?;
+                        remaining = remaining.checked_sub(bytes.len()).ok_or_else(|| {
+                            tr("贴图总大小不能超过 64 MiB。", "Pin inputs exceed 64 MiB.")
+                                .to_owned()
+                        })?;
+                        parts.push(bytes);
+                    }
+                    Ok(parts)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.action_reply_sequence != sequence
@@ -304,14 +546,17 @@ impl ClipboardPreview {
                 {
                     return;
                 }
-                let result = data.and_then(|bytes| {
+                let result = data.and_then(|parts| {
+                    if batch {
+                        return macos_pin::pin_images(&parts).map_err(|error| error.to_string());
+                    }
+                    let bytes = &parts[0];
                     if !pin {
-                        macos_editor::edit(&bytes, None).map_err(|error| error.to_string())
+                        macos_editor::edit(bytes, None).map_err(|error| error.to_string())
                     } else if image {
-                        macos_pin::pin_image(&bytes).map_err(|error| error.to_string())
+                        macos_pin::pin_image(bytes).map_err(|error| error.to_string())
                     } else {
-                        let text =
-                            std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
+                        let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
                         macos_pin::pin_text(text).map_err(|error| error.to_string())
                     }
                 });
@@ -336,24 +581,50 @@ mod tests {
         let files = ("FileClipItem", false);
         assert_eq!(
             menu_actions(&[text], false),
-            [Copy, CopyPlain, Pin, Edit, Favorite, MoveToTop, Delete]
+            [Copy, CopyPlain, Pin, Edit, Favorite, FavoriteTo, MoveToTop, Delete]
         );
         assert_eq!(
             menu_actions(&[image], false),
-            [Copy, Pin, Annotate, Recognize, Edit, Favorite, Unpin, Delete]
+            [Copy, Pin, Annotate, Recognize, Edit, Favorite, FavoriteTo, Unpin, Delete]
         );
         assert_eq!(
             menu_actions(&[text, ("TextClipItem", true)], false),
-            [Copy, CopyPlain, CopyReversed, Favorite, ToggleTop, Delete]
+            [
+                Copy,
+                CopyPlain,
+                CopyReversed,
+                Favorite,
+                FavoriteTo,
+                ToggleTop,
+                Delete
+            ]
         );
         assert_eq!(
             menu_actions(&[files, text, image], false),
-            [Copy, CopyReversed, Favorite, ToggleTop, Delete]
+            [Copy, CopyReversed, Favorite, FavoriteTo, ToggleTop, Delete]
         );
         assert!(!menu_actions(&[files], false).contains(&Pin));
         assert!(!menu_actions(&[image, image], false).contains(&Recognize));
+        assert!(menu_actions(&[image, image], false).contains(&PinImages));
+        assert!(!menu_actions(&[image, text], false).contains(&PinImages));
         assert!(!menu_actions(&[files], false).contains(&Recognize));
         assert!(menu_actions(&[], false).is_empty());
+    }
+
+    #[test]
+    fn splits_match_the_supported_text_and_file_kinds() {
+        use ItemAction::*;
+        assert_eq!(
+            split_action("TextClipItem", "一\r二", "", 0),
+            Some(SplitLines)
+        );
+        assert_eq!(
+            split_action("HtmlClipItem", "", "first\nsecond", 0),
+            Some(SplitLines)
+        );
+        assert_eq!(split_action("LinkClipItem", "一\n二", "", 0), None);
+        assert_eq!(split_action("FileClipItem", "a\nb", "", 1), None);
+        assert_eq!(split_action("FileClipItem", "", "", 3), Some(SplitFiles));
     }
 
     #[test]

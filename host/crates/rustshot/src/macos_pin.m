@@ -3,6 +3,7 @@
 #import <AppKit/AppKit.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import "macos_quick_save.h"
 #import <dispatch/dispatch.h>
 #include <math.h>
 #include <stdbool.h>
@@ -67,11 +68,29 @@ static NSArray<NSPasteboardType> *rasterTypes(void) {
              @"public.heif", @"org.webmproject.webp", @"com.compuserve.gif", @"com.microsoft.bmp"];
 }
 
+typedef struct {
+    const uint8_t *bytes;
+    size_t length;
+} RSPinImageInput;
+
+static int checkBatch(const RSPinImageInput *images, size_t count) {
+    if (!images || !count) return PinInvalid;
+    if (count > MaxPins) return PinLimit;
+    size_t remaining = MaxEncoded;
+    for (size_t i = 0; i < count; ++i) {
+        if (!images[i].bytes || !images[i].length) return PinInvalid;
+        if (images[i].length > remaining) return PinTooLarge;
+        remaining -= images[i].length;
+    }
+    return PinOK;
+}
+
 // Decode on a serial worker. Only single-frame raster images are accepted.
 // Keep the original PNG for Copy and Edit. No filesystem paths or lazy pasteboard
 // providers are retained by a pin.
-static CGImageRef decodeImage(NSData *data, BOOL allowOther, NSData **png) CF_RETURNS_RETAINED;
-static CGImageRef decodeImage(NSData *data, BOOL allowOther, NSData **png) {
+static CGImageRef decodeBounded(NSData *data, BOOL allowOther, NSData **png,
+                                 NSUInteger remaining) CF_RETURNS_RETAINED;
+static CGImageRef decodeBounded(NSData *data, BOOL allowOther, NSData **png, NSUInteger remaining) {
     if (!data.length || data.length > MaxEncoded) return NULL;
     CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
     if (!source) return NULL;
@@ -87,6 +106,9 @@ static CGImageRef decodeImage(NSData *data, BOOL allowOther, NSData **png) {
         NSUInteger height = [props[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedIntegerValue];
         if (!width || !height || width > 32768 || height > 32768 || width > MaxPixels / height)
             return NULL;
+        // Preflight a full RGBA raster before requesting pixels from ImageIO.
+        // Check the actual stride and converted PNG again after decode.
+        if (width * height * 4 + (isPNG ? data.length : 0) > remaining) return NULL;
         NSDictionary *options = @{
             (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
             (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
@@ -97,7 +119,10 @@ static CGImageRef decodeImage(NSData *data, BOOL allowOther, NSData **png) {
             source, 0, (__bridge CFDictionaryRef)options);
         if (!image) return NULL;
         *png = isPNG ? data : pngData(image);
-        if (!*png) {
+        size_t rows = CGImageGetHeight(image), stride = CGImageGetBytesPerRow(image);
+        if (!*png || !rows || !stride || (*png).length > remaining ||
+            stride > (remaining - (*png).length) / rows ||
+            CGImageSourceGetStatusAtIndex(source, 0) != kCGImageStatusComplete) {
             CGImageRelease(image);
             return NULL;
         }
@@ -105,6 +130,36 @@ static CGImageRef decodeImage(NSData *data, BOOL allowOther, NSData **png) {
     } @finally {
         CFRelease(source);
     }
+}
+
+static CGImageRef decodeImage(NSData *data, BOOL allowOther, NSData **png) CF_RETURNS_RETAINED;
+static CGImageRef decodeImage(NSData *data, BOOL allowOther, NSData **png) {
+    return decodeBounded(data, allowOther, png, MaxResident);
+}
+
+@interface RSPreparedPin : NSObject
+@property(nonatomic, strong) id pixels;
+@property(nonatomic, strong) NSData *png;
+@end
+@implementation RSPreparedPin
+@end
+
+static NSArray<RSPreparedPin *> *prepareBatch(NSArray<NSData *> *inputs, NSUInteger remaining) {
+    if (!inputs.count || inputs.count > MaxPins) return nil;
+    NSMutableArray<RSPreparedPin *> *ready = [NSMutableArray arrayWithCapacity:inputs.count];
+    for (NSData *data in inputs) {
+        @autoreleasepool {
+            NSData *png = nil;
+            CGImageRef image = decodeBounded(data, YES, &png, remaining);
+            if (!image) return nil;
+            remaining -= png.length + CGImageGetHeight(image) * CGImageGetBytesPerRow(image);
+            RSPreparedPin *pin = [RSPreparedPin new];
+            pin.pixels = CFBridgingRelease(image);
+            pin.png = png;
+            [ready addObject:pin];
+        }
+    }
+    return ready;
 }
 
 // Convert AppKit points (bottom left) to image pixels (top left), accounting
@@ -138,6 +193,14 @@ static NSRect tileFrame(NSRect work, NSUInteger index, NSUInteger count) {
     NSUInteger row = index / cols, items = MIN(cols, count - row * cols);
     return NSInsetRect(NSMakeRect(NSMidX(work) + (index % cols - items / 2.0) * w,
                                   NSMaxY(work) - (row + 1) * h, w, h), 6, 6);
+}
+
+static NSRect batchFrame(NSRect work, NSUInteger index, NSUInteger count, NSSize natural, CGFloat *zoom) {
+    NSRect cell = tileFrame(work, index, count);
+    if (NSWidth(cell) < 86 || NSHeight(cell) < 44 || natural.width <= 0 || natural.height <= 0)
+        return NSZeroRect;
+    *zoom = MIN(1, MIN(NSWidth(cell) / natural.width, NSHeight(cell) / natural.height));
+    return fittedFrame(natural, *zoom, NSMakePoint(NSMidX(cell), NSMidY(cell)), cell);
 }
 
 typedef NS_ENUM(NSInteger, RSPinOperation) {
@@ -213,12 +276,14 @@ static NSString *pinHex(CGImageRef image, size_t x, size_t y) {
 @property(nonatomic, strong) NSScrollView *list;
 @property(nonatomic, strong) NSTextField *message;
 @property(nonatomic) NSUInteger pending;
+@property(nonatomic) BOOL batchActive;
 @property(nonatomic) NSUInteger generation;
 @property(nonatomic) NSUInteger latestTicket;
 @property(nonatomic) NSUInteger hiddenThrough;
 @property(nonatomic) BOOL confirming;
 @property(nonatomic) BOOL refreshing;
 - (int)queueImage:(NSData *)data allowOther:(BOOL)allowOther;
+- (int)queueBatch:(const RSPinImageInput *)images count:(size_t)count;
 - (int)addText:(NSString *)text;
 - (void)showManager:(id)sender;
 - (void)hideAll:(id)sender;
@@ -563,6 +628,18 @@ static BOOL validPinText(NSString *text) {
     if (!self.png || rustshot_macos_edit_image(self.png.bytes, self.png.length))
         [shelf() report:label(@"未能打开标注窗口。", @"Could not open the annotation editor.")];
 }
+- (void)quickSave:(id)sender {
+    if (!self.png || self.working || shelf().confirming) return;
+    __weak RSPinPanel *owner = self;
+    self.working = YES;
+    pendingPinEdits++;
+    // self.png already includes committed crop, rotation and flip operations.
+    rsqSavePNG(self.png,rsqDirectory(),^(NSURL *url, NSString *error) {
+        owner.working = NO;
+        pendingPinEdits--;
+        if (!url) [shelf() report:error];
+    });
+}
 - (void)saveCopy:(id)sender {
     if (self.working || shelf().confirming) return;
     NSSavePanel *save = [NSSavePanel savePanel];
@@ -570,6 +647,7 @@ static BOOL validPinText(NSString *text) {
     save.nameFieldStringValue = self.png ? @"EaClip.png" : @"EaClip.txt";
     NSData *data = self.png ?: [self.text dataUsingEncoding:NSUTF8StringEncoding];
     BOOL imageCopy = self.png != nil;
+    NSButton *remember = imageCopy ? rsqRememberOption(save) : nil;
     __weak RSPinPanel *owner = self;
     [NSApp activateIgnoringOtherApps:YES];
     pendingPinEdits++;
@@ -588,7 +666,10 @@ static BOOL validPinText(NSString *text) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 owner.working = NO;
                 pendingPinEdits--;
-                if (saved && imageCopy) rustshot_gallery_saved(destination);
+                if (saved && imageCopy) {
+                    rsqRememberIfChecked(remember,destination);
+                    rustshot_gallery_saved(destination);
+                }
                 if (!saved) [shelf() report:error.localizedDescription ?:
                     label(@"未能保存副本。", @"Unable to save the copy.")];
             });
@@ -666,7 +747,7 @@ static BOOL validPinText(NSString *text) {
 }
 - (void)transform:(RSPinOperation)op crop:(CGRect)crop {
     if (self.working || shelf().confirming || !self.picture) return;
-    if (shelf().pending >= MaxPending) {
+    if (shelf().batchActive || shelf().pending >= MaxPending) {
         [shelf() report:label(@"图片处理中，请稍后重试。", @"Images are busy. Try again shortly.")];
         return;
     }
@@ -741,6 +822,8 @@ static BOOL validPinText(NSString *text) {
     menu.autoenablesItems = NO;
     menuAction(menu, label(@"复制", @"Copy"), self, @selector(copyContent:)).enabled = !self.working;
     menuAction(menu, label(@"保存副本…", @"Save a Copy…"), self, @selector(saveCopy:)).enabled = !self.working;
+    if (self.png)
+        menuAction(menu, label(@"快速保存 PNG", @"Quick Save PNG"), self, @selector(quickSave:)).enabled = !self.working;
     if (self.png) {
         menuAction(menu, label(@"标注图片…", @"Annotate Image…"), self, @selector(editImage:)).enabled = !self.working;
         NSMenuItem *crop = menuAction(menu, label(@"拖动裁剪…", @"Drag to Crop…"), self, @selector(operate:));
@@ -1006,9 +1089,8 @@ static void button(NSView *parent, NSRect frame, NSString *title, id target, SEL
     }];
 }
 
-- (int)presentText:(NSString *)text image:(CGImageRef)image png:(NSData *)png
-            ticket:(NSUInteger)ticket {
-    NSScreen *screen = pointerScreen();
+- (int)buildPanel:(RSPinPanel **)output text:(NSString *)text image:(CGImageRef)image
+              png:(NSData *)png screen:(NSScreen *)screen {
     if (!screen) return PinNoScreen;
     NSUInteger cost = text.length * 2 + png.length;
     if (image) cost += CGImageGetBytesPerRow(image) * CGImageGetHeight(image);
@@ -1040,6 +1122,15 @@ static void button(NSView *parent, NSRect frame, NSString *title, id target, SEL
     } else {
         [panel setPlainText:text];
     }
+    *output = panel;
+    return PinOK;
+}
+- (int)presentText:(NSString *)text image:(CGImageRef)image png:(NSData *)png
+            ticket:(NSUInteger)ticket {
+    NSScreen *screen = pointerScreen();
+    RSPinPanel *panel = nil;
+    int status = [self buildPanel:&panel text:text image:image png:png screen:screen];
+    if (status != PinOK) return status;
     NSRect work = screen.visibleFrame;
     CGFloat offset = ((NSInteger)(self.pins.count % 7) - 2) * 22;
     CGFloat zoom = MIN(1, MIN(.58 * work.size.width / panel.natural.width,
@@ -1051,16 +1142,113 @@ static void button(NSView *parent, NSRect frame, NSString *title, id target, SEL
     [self refresh];
     return PinOK;
 }
+- (int)publishBatch:(NSArray<RSPreparedPin *> *)ready display:(NSNumber *)display
+             ticket:(NSUInteger)ticket generation:(NSUInteger)generation {
+    if (!ready.count || ready.count > MaxPins - self.pins.count) return PinLimit;
+    NSScreen *screen = nil;
+    for (NSScreen *candidate in NSScreen.screens) {
+        if ([candidate.deviceDescription[@"NSScreenNumber"] isEqual:display]) {
+            screen = candidate;
+            break;
+        }
+    }
+    if (!screen) screen = pointerScreen();
+    if (!screen) return PinNoScreen;
+    NSMutableArray<RSPinPanel *> *staged = [NSMutableArray arrayWithCapacity:ready.count];
+    BOOL committed = NO;
+    @try {
+        NSUInteger total = 0;
+        for (RSPreparedPin *item in ready) {
+            RSPinPanel *panel = nil;
+            int status = [self buildPanel:&panel text:nil image:(__bridge CGImageRef)item.pixels
+                                    png:item.png screen:screen];
+            if (status != PinOK) return status;
+            [staged addObject:panel];
+            total += panel.cost;
+            CGFloat zoom = 0;
+            NSRect frame = batchFrame(screen.visibleFrame, staged.count - 1, ready.count,
+                                      panel.natural, &zoom);
+            if (NSIsEmptyRect(frame)) return PinNoScreen;
+            panel.zoom = zoom;
+            [panel setFrame:frame display:NO];
+        }
+        // No window is visible yet. An old text pin may have been edited
+        // while ImageIO ran. Recheck the complete batch against current cost.
+        if (generation != self.generation || ![self canReplace:nil cost:total]) return PinLimit;
+        [self.pins addObjectsFromArray:staged];
+        if (ticket > self.hiddenThrough) {
+            for (RSPinPanel *panel in staged) [panel orderFrontRegardless];
+        }
+        committed = YES;
+        return PinOK;
+    } @catch (NSException *error) {
+        return PinUnavailable;
+    } @finally {
+        if (!committed) {
+            [self.pins removeObjectsInArray:staged];
+            for (RSPinPanel *panel in staged) {
+                @try { [panel orderOut:nil]; [panel close]; } @catch (NSException *error) {}
+            }
+        }
+    }
+}
+- (int)queueBatch:(const RSPinImageInput *)images count:(size_t)count {
+    int status = checkBatch(images, count);
+    if (status != PinOK) return status;
+    // One batch exclusively owns the shared decoder budget until it either
+    // publishes or rolls back. Never let two decoded batches pile up on main.
+    if (self.pending || self.confirming || self.pins.count + count > MaxPins) return PinLimit;
+    NSScreen *screen = pointerScreen();
+    if (!screen) return PinNoScreen;
+    NSNumber *display = screen.deviceDescription[@"NSScreenNumber"];
+    NSUInteger remaining = MaxResident;
+    for (RSPinPanel *panel in self.pins) {
+        if (panel.cost >= remaining) return PinLimit;
+        remaining -= panel.cost;
+    }
+    NSMutableArray<NSData *> *inputs = [NSMutableArray arrayWithCapacity:count];
+    for (size_t i = 0; i < count; ++i)
+        [inputs addObject:[NSData dataWithBytes:images[i].bytes length:images[i].length]];
+    NSUInteger generation = self.generation, ticket = ++self.latestTicket;
+    self.batchActive = YES;
+    ++self.pending;
+    ++pendingPinEdits;
+    dispatch_async(pinDecoder(), ^{
+        @autoreleasepool {
+            NSArray<RSPreparedPin *> *ready = nil;
+            @try { ready = prepareBatch(inputs, remaining); } @catch (NSException *error) {}
+            dispatch_async(dispatch_get_main_queue(), ^{
+                @try {
+                    if (generation != self.generation) return;
+                    int result = ready.count == count
+                        ? [self publishBatch:ready display:display ticket:ticket generation:generation]
+                        : PinInvalid;
+                    if (result != PinOK) {
+                        [self report:label(@"整组贴图未添加。请检查静态图片格式、大小及可用空间。",
+                            @"No pins added. Check the image formats, sizes and available space.")];
+                    }
+                } @finally {
+                    --pendingPinEdits;
+                    --self.pending;
+                    self.batchActive = NO;
+                    [self refresh];
+                }
+            });
+        }
+    });
+    [self refresh];
+    return PinOK;
+}
 - (int)addText:(NSString *)text {
     if (text.length > MaxText) return PinTooLarge;
     if (!validPinText(text)) return PinInvalid;
-    if (self.confirming || self.pins.count + self.pending >= MaxPins) return PinLimit;
+    if (self.confirming || self.batchActive || self.pins.count + self.pending >= MaxPins) return PinLimit;
     return [self presentText:text image:NULL png:nil ticket:++self.latestTicket];
 }
 - (int)queueImage:(NSData *)data allowOther:(BOOL)allowOther {
     if (!data.length) return PinInvalid;
     if (data.length > MaxEncoded) return PinTooLarge;
-    if (self.confirming || self.pending >= MaxPending || self.pins.count + self.pending >= MaxPins)
+    if (self.confirming || self.batchActive || self.pending >= MaxPending || self.pins.count + self.pending >= MaxPins)
         return PinLimit;
     if (!pointerScreen()) return PinNoScreen;
     NSUInteger generation = self.generation;
@@ -1114,6 +1302,14 @@ int rustshot_macos_pin_image(const uint8_t *bytes, size_t length) {
         @try {
             return [shelf() queueImage:[NSData dataWithBytes:bytes length:length] allowOther:YES];
         } @catch (NSException *exception) { return PinUnavailable; }
+    }
+}
+
+int rustshot_macos_pin_images(const RSPinImageInput *images, size_t count) {
+    if (![NSThread isMainThread]) return PinMainThread;
+    @autoreleasepool {
+        @try { return [shelf() queueBatch:images count:count]; }
+        @catch (NSException *error) { return PinUnavailable; }
     }
 }
 
@@ -1230,11 +1426,15 @@ bool rustshot_macos_pin_menu(uint32_t actions, void *context, PinMenuReply reply
                 add(8, @"复制为纯文本", @"Copy as Plain Text");
                 add(16, @"按选择顺序倒序复制", @"Copy in Reverse Selection Order");
                 add(2, @"贴到屏幕", @"Pin to Screen");
+                add(32768, @"多图贴到屏幕", @"Pin Selected Images");
                 add(4, @"标注图片…", @"Annotate Image…");
                 add(2048, @"识别文字并收藏…", @"Recognize Text and Save to Favorites…");
                 if (menu.numberOfItems && (actions & 512)) [menu addItem:NSMenuItem.separatorItem];
                 add(32, @"编辑内容…", @"Edit Content…");
+                add(8192, @"按行拆分", @"Split by Line");
+                add(16384, @"按文件拆分", @"Split by File");
                 add(1024, @"收藏到总目录", @"Save to Favorites");
+                add(4096, @"选择收藏夹…", @"Save to Folder…");
                 add(64, @"置顶", @"Move to Top");
                 add(128, @"取消置顶", @"Unpin from Top");
                 add(256, @"切换置顶", @"Toggle Pin to Top");
@@ -1250,6 +1450,69 @@ bool rustshot_macos_pin_menu(uint32_t actions, void *context, PinMenuReply reply
 }
 
 // Pure geometry and synthetic pixels only. Safe to run without a WindowServer.
+static NSData *pinBatchFixture(CGFloat red, CGFloat blue) {
+    CGContextRef ctx = pinBitmap(4, 3, NULL);
+    if (!ctx) return nil;
+    CGContextSetRGBFillColor(ctx, red, 0, blue, 1);
+    CGContextFillRect(ctx, CGRectMake(0,0,4,3));
+    CGImageRef image = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (!image) return nil;
+    NSData *data = pngData(image);
+    CGImageRelease(image);
+    return data;
+}
+
+bool rustshot_macos_pin_test_batch(void) {
+    @autoreleasepool {
+        NSData *red = pinBatchFixture(1, 0), *blue = pinBatchFixture(0, 1);
+        if (!red || !blue) return false;
+        RSPinImageInput parts[] = {{red.bytes, red.length}, {blue.bytes, blue.length}};
+        if (checkBatch(parts, 2) != PinOK || checkBatch(parts, MaxPins + 1) != PinLimit ||
+            checkBatch(parts, 0) != PinInvalid || checkBatch(NULL, 1) != PinInvalid) return false;
+        // The length checker never dereferences the declared ranges.
+        parts[1].length = MaxEncoded - red.length;
+        if (checkBatch(parts, 2) != PinOK) return false;
+        parts[1].length = SIZE_MAX;
+        if (checkBatch(parts, 2) != PinTooLarge) return false;
+        parts[1].length = 0;
+        if (checkBatch(parts, 2) != PinInvalid) return false;
+        NSArray *inputs = @[red, blue];
+        NSArray<RSPreparedPin *> *ready = prepareBatch(inputs, MaxResident);
+        if (ready.count != 2 || ![ready[0].png isEqualToData:red] || ![ready[1].png isEqualToData:blue])
+            return false;
+        if (![pinHex((__bridge CGImageRef)ready[0].pixels, 0, 0) isEqual:@"#FF0000"] ||
+            ![pinHex((__bridge CGImageRef)ready[1].pixels, 0, 0) isEqual:@"#0000FF"]) return false;
+        NSUInteger total = 0;
+        for (RSPreparedPin *item in ready) {
+            CGImageRef image = (__bridge CGImageRef)item.pixels;
+            total += item.png.length + CGImageGetHeight(image) * CGImageGetBytesPerRow(image);
+        }
+        NSData *invalid = [@"invalid" dataUsingEncoding:NSUTF8StringEncoding];
+        return !prepareBatch(@[red, invalid, blue], MaxResident) &&
+               !prepareBatch(inputs, total - 1) && prepareBatch(inputs, total).count == 2;
+    }
+}
+
+bool rustshot_macos_pin_test_batch_layout(void) {
+    NSRect work = NSMakeRect(-1600, -320, 1600, 900);
+    NSRect frames[MaxPins];
+    for (NSUInteger count = 1; count <= MaxPins; ++count) {
+        for (NSUInteger i = 0; i < count; ++i) {
+            CGFloat zoom = 0;
+            NSSize natural = i % 2 ? NSMakeSize(18000, 320) : NSMakeSize(210, 4000);
+            frames[i] = batchFrame(work, i, count, natural, &zoom);
+            if (!NSContainsRect(work, frames[i]) || zoom <= 0 || zoom > 1) return false;
+            for (NSUInteger j = 0; j < i; ++j)
+                if (NSIntersectsRect(frames[i], frames[j])) return false;
+            if (!i) continue;
+            CGFloat drop = NSMidY(frames[i - 1]) - NSMidY(frames[i]);
+            if (drop < -1 || (drop <= 1 && NSMidX(frames[i]) <= NSMidX(frames[i - 1]))) return false;
+        }
+    }
+    return true;
+}
+
 bool rustshot_macos_pin_test_geometry(void) {
     NSRect left = NSMakeRect(-1680, -480, 1680, 1024);
     NSRect big = fittedFrame(NSMakeSize(4096, 2160), 3, NSMakePoint(1900, 1000), left);

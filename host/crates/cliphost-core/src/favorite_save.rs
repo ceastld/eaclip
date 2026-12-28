@@ -276,7 +276,8 @@ mod tests {
 
     fn fixture() -> (tempfile::TempDir, HostState) {
         crate::clipboard::force_headless(true);
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.tmp/favorite-save-tests");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors().nth(3).unwrap().join(".tmp/favorite-save-tests");
         std::fs::create_dir_all(&root).unwrap();
         let dir = tempfile::Builder::new()
             .prefix("save-")

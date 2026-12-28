@@ -2,6 +2,41 @@
 #import <dispatch/dispatch.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <fcntl.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static bool availableLocalEntry(const struct stat *entry, bool file) {
+    if (file ? !S_ISREG(entry->st_mode) || entry->st_nlink != 1 : !S_ISDIR(entry->st_mode)) return false;
+#ifdef SF_DATALESS
+    if (entry->st_flags & SF_DATALESS) return false;
+#endif
+#ifdef UF_OFFLINE
+    if (entry->st_flags & UF_OFFLINE) return false;
+#endif
+    return true;
+}
+
+// Walk a component at a time with the parent descriptor pinned. Explicitly
+// selected favorite paths need only metadata. OCR needs a readable file.
+int eaclip_open_local_child(int parent, const char *name, bool file, bool metadataOnly) {
+    struct stat before, opened;
+    struct statfs volume;
+    int dir = parent < 0 ? AT_FDCWD : parent;
+    if (fstatat(dir, name, &before, AT_SYMLINK_NOFOLLOW) != 0 ||
+        !availableLocalEntry(&before, file)) return -1;
+    int mode = metadataOnly ? O_EVTONLY : O_RDONLY;
+    int fd = openat(dir, name, mode | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (file ? 0 : O_DIRECTORY));
+    if (fd < 0) return -1;
+    if (fstat(fd, &opened) != 0 || !availableLocalEntry(&opened, file) ||
+        opened.st_dev != before.st_dev || opened.st_ino != before.st_ino ||
+        fstatfs(fd, &volume) != 0 || !(volume.f_flags & MNT_LOCAL)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
 
 bool eaclip_clipboard_is_main(void) {
     return [NSThread isMainThread];

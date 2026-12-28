@@ -68,9 +68,12 @@ pub(crate) mod host_lock;
 mod script_invocation;
 #[path = "file_history_host.rs"]
 mod file_history_host;
-#[cfg(all(windows, feature = "fusion"))]
+#[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
 #[path = "history_ocr.rs"]
 mod history_ocr;
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+#[path = "macos_local_paths.rs"]
+mod macos_local_paths;
 #[path = "reopen_host.rs"]
 mod reopen_host;
 #[cfg(feature = "fusion")]
@@ -3853,6 +3856,8 @@ impl HostState {
             inner
                 .monitor_on
                 .store(cfg.clip_monitor_on, Ordering::Relaxed);
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            crate::clipboard::update_macos_history_ocr(cfg.clip_monitor_on);
             *inner.text_process_expr.lock() = cfg.text_process_expression.clone();
             if inner.config.enable_vv_tab_text_instruction != cfg.enable_vv_tab_text_instruction {
                 inner.vv_tab.reset();
@@ -12193,6 +12198,8 @@ impl HostState {
                 let mut inner = self.inner.lock();
                 inner.config.clip_monitor_on = on;
                 inner.monitor_on.store(on, Ordering::Relaxed);
+                #[cfg(all(target_os = "macos", feature = "fusion"))]
+                crate::clipboard::update_macos_history_ocr(on);
                 push_chrome(&mut inner, ChromeCommand::PushWindowState);
             }
             "beginWindowMove" => {
@@ -13005,6 +13012,8 @@ impl HostState {
         let mut inner = self.inner.lock();
         inner.config.clip_monitor_on = on;
         inner.monitor_on.store(on, Ordering::Relaxed);
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        crate::clipboard::update_macos_history_ocr(on);
         push_chrome(&mut inner, ChromeCommand::PushWindowState);
     }
 
@@ -16093,7 +16102,7 @@ fn matches_query(item: &ClipRecord, query: &str) -> bool {
         if crate::clip_fuzzy::matches(&item.description, query) {
             return true;
         }
-        return image_file_name(item.image_path.as_deref().unwrap_or(""))
+        return crate::model::image_file_name(item.image_path.as_deref().unwrap_or(""))
             .is_some_and(|name| crate::clip_fuzzy::pinyin_search(query, &[name]));
     }
     if filter_by_query(item, query) {
@@ -16102,14 +16111,6 @@ fn matches_query(item: &ClipRecord, query: &str) -> bool {
     crate::clip_fuzzy::matches(&visual_title(item), query)
         || crate::clip_fuzzy::matches(&item.csharp_summary(), query)
         || crate::clip_fuzzy::matches(&item.description, query)
-}
-
-fn image_file_name(path: &str) -> Option<&str> {
-    let trimmed = path.trim().trim_end_matches(['\\', '/']);
-    std::path::Path::new(trimmed)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|name| !name.is_empty())
 }
 
 fn csharp_source_process_name(process_name: &str) -> String {
@@ -17259,6 +17260,10 @@ fn favor_clipboard_options_from(snap: &ClipboardSnapshot) -> Value {
 
 fn favor_from_path(path: &str, parent_id: Option<String>) -> FavorRecord {
     let exists = std::path::Path::new(path).exists();
+    favor_from_path_kind(path, parent_id, exists)
+}
+
+fn favor_from_path_kind(path: &str, parent_id: Option<String>, exists: bool) -> FavorRecord {
     if exists {
         FavorRecord {
             storage_revision: None,

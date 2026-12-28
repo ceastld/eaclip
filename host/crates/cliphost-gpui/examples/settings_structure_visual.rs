@@ -115,7 +115,7 @@ mod fixture {
                             options.page.as_str(),
                             "global" | "trigger" | "trigger/gestures" | "trigger/window" | "trigger/keyboard" | "onboarding" | "quickPaste" | "clip" | "clip/image-menu" | "panel" | "user" | "menu_global" | "menu_file" | "textAction" | "deviceSync"
                                 | "home" | "devices" | "lan" | "textActions" | "dataLocation" | "help" | "about"
-                        ) && !(cfg!(feature = "fusion") && (matches!(options.page.as_str(),"trigger/capture" | "trigger/actions") ||
+                        ) && !(cfg!(all(windows, feature = "fusion")) && (matches!(options.page.as_str(),"trigger/capture" | "trigger/actions") ||
                             (options.page.starts_with("shot-") && cliphost_gpui::settings::settings_page_from_route(
                                 &format!("/main/settings/{}", options.page)).is_some()))) {
                             bail!("--page requires global, trigger, trigger/keyboard, trigger/capture (fusion), trigger/gestures, trigger/window, onboarding, quickPaste, clip, panel, user, menu_global, menu_file, textAction, deviceSync, home, devices, lan, textActions, dataLocation, help or about");
@@ -125,7 +125,7 @@ mod fixture {
                         match args.next().as_deref() {
                             Some("super-menu") => options.super_menu_scenario = true,
                             Some("clipboard") => options.clipboard_scenario = true,
-                            Some("fusion") if cfg!(feature="fusion") => options.fusion_scenario = true,
+                            Some("fusion") if cfg!(all(windows, feature="fusion")) => options.fusion_scenario = true,
                             _ => bail!("--scenario requires super-menu, clipboard or fusion (fusion builds)"),
                         }
                     }
@@ -1092,7 +1092,7 @@ mod fixture {
             .canonicalize()?;
         let root = isolated_root(&repo)?;
         let report = report_path(&repo, &root, options.report.as_deref())?;
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         {
             // Never load the daily library or send requests to a running resident.
             std::env::set_var("RUSTSHOT_DATA_DIR", root.join("capture"));

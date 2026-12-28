@@ -1223,9 +1223,9 @@ impl ClipboardPreview {
             match event {
                 FavoritesEvent::AddTextInFolder(parent) => this.open_phrase_draft(parent.clone(), false, window, cx),
                 #[cfg(all(target_os = "macos", feature = "fusion"))]
-                FavoritesEvent::MacItemMenu(id) => {
+                FavoritesEvent::MacPinSelected(pin) => {
                     if this.favorites_active {
-                        this.open_macos_item_menu(id, cx);
+                        this.macos_edit_selected(*pin, cx);
                     }
                 }
                 FavoritesEvent::RecognizeImage(id, request) => this.recognize_image(id.clone(), true, request.clone(), cx),
@@ -3403,6 +3403,12 @@ impl ClipboardPreview {
     }
 
     fn open_history_commands(&mut self, cx: &mut Context<Self>) {
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        {
+            self.open_macos_history_commands(cx);
+            return;
+        }
+        #[cfg(not(all(target_os = "macos", feature = "fusion")))]
         self.open_menu(ClipboardMenu::Commands(vec![
             MenuAction::row("scroll-top", tr("回到开头", "Top")),
             MenuAction::row("add-text", tr("添加文本", "Add text")),
@@ -3521,6 +3527,8 @@ impl ClipboardPreview {
         self.cancel_favorite_hover();
         self.favorite_trigger_id = None;
         if let Some(lease) = self.favorite_lease.take() {
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            crate::favorite_save::macos_destination::Picker::close(lease);
             if let Some(host) = self.model.host() { host.release_native_context_menu(lease); }
         }
         if let Some(popup) = self.favorite_popup {
@@ -7111,7 +7119,9 @@ impl Render for ClipboardPreview {
             .child(
                 self.tool_button("pause", if paused { "play" } else { "pause" },
                     color(if paused { &t.warning } else { &t.text_muted }), false, t)
-                    .tooltip(preference_tooltip(if paused && cfg!(target_os = "macos") {
+                    .tooltip(preference_tooltip(if paused && cfg!(all(target_os = "macos", feature = "fusion")) {
+                        tr("本次记录剪贴板并在本机识别新旧历史图片。暂停后仍保留文字索引。", "Record this session and index text in new and existing history images locally. The index remains when paused.")
+                    } else if paused && cfg!(target_os = "macos") {
                         tr("本次运行期间记录新复制的文字、图片和文件", "Record new text, images and files for this session")
                     } else if paused { tr("继续记录", "Resume") } else { tr("暂停记录", "Pause") }.into(), t.clone()))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

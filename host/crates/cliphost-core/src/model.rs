@@ -5,6 +5,39 @@ fn utc_now() -> DateTime<Utc> {
     Utc::now()
 }
 
+/// Legacy records can carry Windows paths even in a Mac library. Extract
+/// only the name for display and indexing, without resolving the path.
+pub(crate) fn image_file_name(path: &str) -> Option<&str> {
+    let path = path.trim();
+    #[cfg(windows)]
+    let path = path.trim_end_matches(['\\', '/']);
+    #[cfg(not(windows))]
+    let path = if !path.starts_with('/') && path.contains('\\') {
+        path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next()?
+    } else {
+        path
+    };
+    std::path::Path::new(path)
+        .file_name()?
+        .to_str()
+        .filter(|name| !name.is_empty())
+}
+
+#[test]
+fn image_file_names_keep_both_platforms_directories_out_of_search() {
+    for path in [
+        r"C:\private-folder\shot.png\",
+        r"\\server\images\shot.png",
+        "/Users/test/images/shot.png",
+        "library/sub/shot.png",
+    ] {
+        assert_eq!(image_file_name(path), Some("shot.png"));
+    }
+    assert_eq!(image_file_name(""), None);
+    #[cfg(not(windows))]
+    assert_eq!(image_file_name(r"/Users/test/work\shot.png"), Some(r"work\shot.png"));
+}
+
 /// C# DTO `kind` is the concrete clip type name (`TextClipItem`, …).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ClipKind {

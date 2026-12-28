@@ -2,7 +2,7 @@
 #[cfg(target_os = "macos")]
 fn main() {
     assert_eq!(rustshot::macos_editor::check_offscreen_canvas(), 0);
-    println!("Offscreen RustShot canvas, toolbar, undo, redo and PNG export passed");
+    println!("Offscreen RustShot canvas, object editing, toolbar, undo, redo and PNG export passed");
     if let Some(file) = std::env::args_os().nth(1) {
         use std::io::Write;
         let list = rustshot::macos_editor::sample_text_png(true);
@@ -12,10 +12,15 @@ fn main() {
             .unwrap();
     }
     let sample = rustshot::macos_editor::sample_text_png(false);
-    let text = std::thread::spawn(move || rustshot::macos_editor::recognize_text(&sample))
-        .join()
-        .expect("OCR worker")
-        .expect("Vision should recognize the synthetic image");
+    let text = std::thread::spawn(move || {
+        let text = rustshot::macos_editor::recognize_text(&sample)?;
+        let indexed = rustshot::macos_editor::recognize_for_index(&sample);
+        assert_eq!(indexed.as_deref(), Some(text.as_str()));
+        Ok::<_, String>(text)
+    })
+    .join()
+    .expect("OCR worker")
+    .expect("Vision should recognize the synthetic image");
     assert!(
         text.contains("4286") && text.to_ascii_uppercase().contains("SAMPLE"),
         "{text}"

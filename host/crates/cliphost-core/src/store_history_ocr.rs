@@ -64,7 +64,7 @@ impl AppStore {
     }
 }
 
-#[cfg(any(test, all(windows, feature = "fusion")))]
+#[cfg(any(test, all(any(windows, target_os = "macos"), feature = "fusion")))]
 impl AppStore {
     /// Only queue identifiers. The worker re-reads each current record before
     /// opening a file, and never holds this connection during recognition.
@@ -109,10 +109,20 @@ impl AppStore {
         Ok(Some(item))
     }
 
+    #[cfg(any(test, windows))]
     pub(crate) fn save_history_ocr(
         &self,
         item: &ClipRecord,
         text: &str,
+    ) -> Result<bool, StoreError> {
+        self.save_history_ocr_if_current(item, text, || true)
+    }
+
+    pub(crate) fn save_history_ocr_if_current(
+        &self,
+        item: &ClipRecord,
+        text: &str,
+        allowed: impl Fn() -> bool,
     ) -> Result<bool, StoreError> {
         if self.is_core_store() || item.kind != ClipKind::ImageClipItem || text.len() > 64 * 1024 {
             return Ok(false);
@@ -129,10 +139,15 @@ impl AppStore {
         let Some(current) = self.history_ocr_candidate(&item.id)? else {
             return Ok(false);
         };
-        if !entry.belongs_to(&current) {
+        if !entry.belongs_to(&current) || !allowed() {
             return Ok(false);
         }
         self.kv_set(&key(&item.id), &serde_json::to_string(&entry)?)?;
+        // A slow SQLite write can outlive the user's recording session.
+        // Only check local state here. Never call AppKit with a DB lock.
+        if !allowed() {
+            return Ok(false);
+        }
         transaction.commit()?;
         Ok(true)
     }
@@ -167,6 +182,11 @@ mod tests {
             db.insert_clip(&item, true).unwrap();
             let id = &item.id;
             assert_eq!(db.pending_history_ocr().unwrap(), [id.as_str()]);
+            let first = std::cell::Cell::new(true);
+            assert!(!db
+                .save_history_ocr_if_current(&item, "cancelled", || first.replace(false))
+                .unwrap());
+            assert!(db.kv_get(&key(id)).unwrap().is_none());
             assert!(db.save_history_ocr(&item, "索引").unwrap());
             drop(db);
 

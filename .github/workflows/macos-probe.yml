@@ -55,7 +55,7 @@ jobs:
         run: |
           xcrun clang -fsyntax-only -fobjc-arc -fblocks -Werror=implicit-function-declaration \
             crates/cliphost-core/src/macos_clipboard*.m crates/rustshot/src/macos_*.m \
-            crates/cliphost-gpui/src/macos_status.m
+            crates/cliphost-gpui/src/macos_*.m
 
       - name: Require native fonts and the embedded capture engine in the default build
         id: features
@@ -75,6 +75,11 @@ jobs:
           cargo test --locked -p rustshot --lib --features embedded-host | tee "$RUNNER_TEMP/rustshot.txt"
           grep -F 'test macos_capture::tests::private_pasteboard_round_trips_synthetic_png_and_rejects_stale_writes ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'cropped_annotations_preserve_pixels_without_a_window ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'vision_index_distinguishes_blank_text_and_failed_requests ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'quick_save_keeps_existing_files_and_rejects_unsafe_destinations ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'batch_input_checks_count_bytes_and_empty_parts ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'batch_decodes_all_or_nothing_with_a_shared_memory_budget ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'batch_tiles_in_input_order_on_offset_displays ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'synthetic_png_decodes_without_reading_the_desktop_or_pasteboard ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'encoder_sizes_are_even_and_native_when_supported ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'synthetic_video_survives_exclusive_publication_without_overwrite ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -133,12 +138,30 @@ jobs:
       - name: Check the complete EaClip binary including RustShot
         id: full
         if: ${{ !cancelled() && steps.core.outcome == 'success' && steps.metal.outcome == 'success' }}
-        run: cargo check --locked -p cliphost-gpui --bin cliphost-gpui
+        run: cargo check --locked -p cliphost-gpui --all-targets
 
       - name: Link the complete native GPUI binary
         id: link
         if: ${{ !cancelled() && steps.full.outcome == 'success' }}
         run: cargo build --locked -p cliphost-gpui --bin cliphost-gpui --config 'profile.dev.package.gpui.opt-level=0'
+
+      - name: Exercise the Vision index worker on a synthetic PNG
+        if: ${{ !cancelled() && steps.link.outcome == 'success' }}
+        run: |
+          cargo build --locked -p cliphost-gpui --example history_ocr_bench --config 'profile.dev.package.gpui.opt-level=0'
+          python3 -B - <<'PY'
+          import json, os, pathlib, struct, subprocess
+          sample = pathlib.Path(os.environ["RUNNER_TEMP"], "synthetic-list.png").read_bytes()
+          def frame(data):
+              return struct.pack("<I", len(data)) + data
+          result = subprocess.run(["target/debug/examples/history_ocr_bench"],
+              input=frame(b"invalid") + frame(sample) + frame(b""),
+              capture_output=True, check=True, timeout=90)
+          invalid, valid = map(json.loads, result.stdout.splitlines())
+          if invalid["ok"] or not valid["ok"] or not valid["nonempty"] or valid["chars"] < 20:
+              raise SystemExit("Unexpected OCR benchmark results")
+          print("Vision indexed the synthetic list and rejected malformed input.")
+          PY
 
       - name: Build and verify the local development app
         id: bundle
@@ -174,7 +197,20 @@ jobs:
         if: ${{ !cancelled() && steps.core.outcome == 'success' }}
         run: |
           launch_test=quicker_action::tests::non_windows_quicker_launch_is_unavailable
-          cargo test --locked -p cliphost-core --lib -- clip_dedupe::tests:: active_window::tests:: macos_ clipboard_payload::macos::tests:: "$launch_test" | tee "$RUNNER_TEMP/core-tests.txt"
+          cargo test --locked -p cliphost-core --lib --features fusion -- \
+            clip_dedupe::tests:: active_window::tests:: macos_ clipboard_payload::macos::tests:: "$launch_test" \
+            favorite_save::tests:: split_lines_only_splits_text_and_honors_cr split_files_requires_multiple_paths history_ocr_ \
+            image_search_matches_filename_not_path_body_like_csharp image_file_names_keep_both_platforms_directories_out_of_search \
+            --test-threads=1 | tee "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_ocr_reads_only_managed_verified_images_and_caches_results ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_ocr_reissue_invalidates_the_previous_session ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'history_ocr_persists_empty_results_and_rejects_stale_writes ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'history_ocr_search_refreshes_both_cached_pages_without_exposing_recognized_text ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'image_search_matches_filename_not_path_body_like_csharp ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'image_file_names_keep_both_platforms_directories_out_of_search ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'favorite_save_rejects_invalid_destination_and_stale_tree_without_partial_save ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'split_files_requires_multiple_paths ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'split_lines_only_splits_text_and_honors_cr ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -E '^test clip_dedupe::tests::.* \.\.\. ok$' "$RUNNER_TEMP/core-tests.txt"
           grep -Fx "test $launch_test ... ok" "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_bootstrap_protects_the_entire_application_bundle ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -192,6 +228,10 @@ jobs:
           grep -F 'files_use_individual_urls_and_mixed_items_remain_available ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_menu_rechecks_plain_text_and_the_original_ticket ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_native_copy_rejects_missing_selection_without_menu_options ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_checks_line_breaks_beyond_the_preview ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_favorite_paths_preserve_case_and_picker_type ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_favorite_paths_roll_back_missing_or_replaced_entries ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_favorite_paths_skip_links_and_cloud_containers ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'private_text_preserves_unicode_and_refuses_cancelled_or_stale_writes ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'test active_window::tests::last_visible_foreground_skips_except_and_invisible ... ok' "$RUNNER_TEMP/core-tests.txt"
 
@@ -199,6 +239,12 @@ jobs:
         if: ${{ !cancelled() && steps.link.outcome == 'success' }}
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
-            -- macos_item::tests:: history_keyboard::tests:: | tee "$RUNNER_TEMP/mac-actions.txt"
+            -- macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: \
+            macos_destination::tests:: history_ocr::tests:: | tee "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_destinations_keep_shared_folder_paths_and_explicit_root ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_destination_filter_preserves_original_row_numbers ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_favorites_only_offer_supported_row_commands ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'splits_match_the_supported_text_and_file_kinds ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'history_ocr_prioritizes_new_images_and_ignores_usage_and_search_refreshes ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'history_menu_actions_follow_the_entire_selection ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'list_shortcuts_and_multi_selection_use_the_platform_modifier ... ok' "$RUNNER_TEMP/mac-actions.txt"

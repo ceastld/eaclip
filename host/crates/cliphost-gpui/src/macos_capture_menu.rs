@@ -17,6 +17,8 @@ actions!(
         ShowHistory,
         CopyMainDisplay,
         CaptureRegion,
+        QuickSaveRegion,
+        QuickSaveFolder,
         CaptureDesktop,
         ShowGallery,
         AnnotateClipboard,
@@ -52,15 +54,25 @@ fn show_error(handle: MainWindow, error: impl Display, cx: &mut App) {
     });
 }
 
-fn begin_capture(handle: MainWindow, busy: &Rc<Cell<bool>>, region: bool, cx: &mut App) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureMode {
+    CopyMain,
+    Annotate,
+    QuickSave,
+}
+
+fn begin_capture(handle: MainWindow, busy: &Rc<Cell<bool>>, mode: CaptureMode, cx: &mut App) {
     if busy.get() {
         return;
+    }
+    if mode != CaptureMode::CopyMain && editor::is_active() {
+        return show_error(handle, editor::EditorError::Busy, cx);
     }
     if !capture::has_permission() && !capture::request_permission() {
         show_error(handle, CaptureError::PermissionDenied, cx);
         return;
     }
-    let (display, version) = if region {
+    let (display, version) = if mode != CaptureMode::CopyMain {
         match editor::pointer_display() {
             Ok(display) => (display, None),
             Err(error) => return show_error(handle, error, cx),
@@ -88,8 +100,15 @@ fn begin_capture(handle: MainWindow, busy: &Rc<Cell<bool>>, region: bool, cx: &m
                 if let Err(error) = capture::copy_png_if_unchanged(&png, version) {
                     show_error(handle, error, cx);
                 }
-            } else if let Err(error) = editor::edit(&png, Some(display)) {
-                show_error(handle, error, cx);
+            } else {
+                let result = if mode == CaptureMode::QuickSave {
+                    editor::quick_region(&png, display)
+                } else {
+                    editor::edit(&png, Some(display))
+                };
+                if let Err(error) = result {
+                    show_error(handle, error, cx);
+                }
             }
         });
     })
@@ -152,7 +171,7 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
                             cx.activate(true);
                             return;
                         }
-                        2 => return begin_capture(handle, &busy, true, cx),
+                        2 => return begin_capture(handle, &busy, CaptureMode::Annotate, cx),
                         3 => pin::pin_clipboard().map_err(|e| e.to_string()),
                         4 => editor::edit_clipboard().map_err(|e| e.to_string()),
                         5 => pin::show_manager().map_err(|e| e.to_string()),
@@ -160,6 +179,7 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
                         7 => record::stop_interactive().map_err(|e| e.to_string()),
                         9 => return begin_multiscreen(handle, &busy, cx),
                         10 => gallery::show(),
+                        11 => return begin_capture(handle, &busy, CaptureMode::QuickSave, cx),
                         8 => {
                             host.chrome_web_action(
                                 &serde_json::json!({"kind":"mainHostCommand","command":"exit"}),
@@ -191,12 +211,23 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     if gallery::install(&host.data_root()).is_err() {
         log::warn!("Local media gallery unavailable. Files can still be saved.");
     }
+    if editor::install_quick_save(&host.data_root()).is_err() {
+        log::warn!("Quick Save is unavailable for this profile.");
+    }
     install_status(handle, host.clone(), busy.clone(), cx);
     let desktop = busy.clone();
     cx.on_action(move |_: &CaptureDesktop, cx| begin_multiscreen(handle, &desktop, cx));
     let selection = busy.clone();
-    cx.on_action(move |_: &CaptureRegion, cx| begin_capture(handle, &selection, true, cx));
-    cx.on_action(move |_: &CopyMainDisplay, cx| begin_capture(handle, &busy, false, cx));
+    cx.on_action(move |_: &CaptureRegion, cx| {
+        begin_capture(handle, &selection, CaptureMode::Annotate, cx)
+    });
+    let quick = busy.clone();
+    cx.on_action(move |_: &QuickSaveRegion, cx| {
+        begin_capture(handle, &quick, CaptureMode::QuickSave, cx)
+    });
+    cx.on_action(move |_: &CopyMainDisplay, cx| {
+        begin_capture(handle, &busy, CaptureMode::CopyMain, cx)
+    });
     macro_rules! bind {
         ($action:ty, $perform:path) => {
             cx.on_action(move |_: &$action, cx| {
@@ -216,6 +247,7 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     bind!(AnnotateFile, editor::open_file);
     bind!(ComposeImages, tools::open);
     bind!(ShowGallery, gallery::show);
+    bind!(QuickSaveFolder, editor::choose_quick_save_folder);
     bind!(PinClipboard, pin::pin_clipboard);
     bind!(ManagePins, pin::show_manager);
     bind!(HidePins, pin::hide_all);
@@ -260,6 +292,14 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
                 MenuItem::action(
                     tr("选区截图与标注", "Capture and Annotate Region"),
                     CaptureRegion,
+                ),
+                MenuItem::action(
+                    tr("框选后直接保存", "Capture Region and Save"),
+                    QuickSaveRegion,
+                ),
+                MenuItem::action(
+                    tr("设置快速保存目录…", "Choose Quick Save Folder…"),
+                    QuickSaveFolder,
                 ),
                 MenuItem::action(
                     tr("跨屏截图与标注", "Capture Across Displays"),
