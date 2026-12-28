@@ -7,6 +7,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_record_overlay.h");
         println!("cargo:rerun-if-changed=src/macos_local_file.h");
         println!("cargo:rerun-if-changed=src/macos_quick_save.h");
+        println!("cargo:rerun-if-changed=src/macos_selection.h");
         if std::env::var_os("CARGO_FEATURE_SMOKE_TESTS").is_some() {
             build.define("RUSTSHOT_SMOKE", None);
         }

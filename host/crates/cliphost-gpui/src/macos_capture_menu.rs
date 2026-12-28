@@ -1,9 +1,8 @@
 //! Install only for an interactive, non-isolated session. Nothing captures or
 //! reads the pasteboard until the user chooses a menu action.
 use cliphost_core::{i18n::tr, HostState};
-use cliphost_gpui::input;
 use cliphost_gpui::view::ClipboardPreview;
-use gpui::{actions, App, KeyBinding, Menu, MenuItem, OsAction, PromptLevel, WindowHandle};
+use gpui::{actions, App, KeyBinding, Menu, MenuItem, PromptLevel, WindowHandle};
 use rustshot::{
     macos_capture::{self as capture, CaptureError},
     macos_editor as editor, macos_gallery as gallery, macos_image_tools as tools, macos_pin as pin,
@@ -15,6 +14,7 @@ actions!(
     eaclip,
     [
         ShowHistory,
+        ShowFavorites,
         CopyMainDisplay,
         CaptureRegion,
         QuickSaveRegion,
@@ -26,6 +26,7 @@ actions!(
         PinSelected,
         AnnotateFile,
         ComposeImages,
+        ComposeSelection,
         PinClipboard,
         ManagePins,
         HidePins,
@@ -166,8 +167,12 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
             if cx
                 .update(|cx| {
                     let result = match command {
-                        1 => {
-                            host.request_show();
+                        1 | 12 => {
+                            host.show_web_route(if command == 1 {
+                                "/clipboard"
+                            } else {
+                                "/favorites"
+                            });
                             cx.activate(true);
                             return;
                         }
@@ -204,7 +209,12 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
 pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     let clipboard = host.clone();
     cx.on_action(move |_: &ShowHistory, cx| {
-        clipboard.request_show();
+        clipboard.show_web_route("/clipboard");
+        cx.activate(true);
+    });
+    let favorites = host.clone();
+    cx.on_action(move |_: &ShowFavorites, cx| {
+        favorites.show_web_route("/favorites");
         cx.activate(true);
     });
     let busy = Rc::new(Cell::new(false));
@@ -246,6 +256,9 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     });
     bind!(AnnotateFile, editor::open_file);
     bind!(ComposeImages, tools::open);
+    cx.on_action(move |_: &ComposeSelection, cx| {
+        let _ = handle.update(cx, |view, _, cx| view.macos_compose_selected(cx));
+    });
     bind!(ShowGallery, gallery::show);
     bind!(QuickSaveFolder, editor::choose_quick_save_folder);
     bind!(PinClipboard, pin::pin_clipboard);
@@ -264,28 +277,18 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
         KeyBinding::new("cmd-shift-s", CaptureRegion, None),
         KeyBinding::new("cmd-shift-p", PinClipboard, None),
     ]);
+    let edit_menu = cliphost_gpui::editor::macos_edit_menu(cx);
     cx.set_menus(vec![
         Menu {
             name: "EaClip".into(),
             items: vec![
                 MenuItem::action(tr("显示剪贴板历史", "Show Clipboard History"), ShowHistory),
+                MenuItem::action(tr("显示收藏", "Show Favorites"), ShowFavorites),
                 MenuItem::separator(),
                 MenuItem::action(tr("退出 EaClip", "Quit EaClip"), QuitEaClip),
             ],
         },
-        Menu {
-            name: tr("编辑", "Edit").into(),
-            items: vec![
-                MenuItem::os_action(tr("剪切", "Cut"), input::Cut, OsAction::Cut),
-                MenuItem::os_action(tr("复制", "Copy"), input::Copy, OsAction::Copy),
-                MenuItem::os_action(tr("粘贴", "Paste"), input::Paste, OsAction::Paste),
-                MenuItem::os_action(
-                    tr("全选", "Select All"),
-                    input::SelectAll,
-                    OsAction::SelectAll,
-                ),
-            ],
-        },
+        edit_menu,
         Menu {
             name: tr("截图", "Capture").into(),
             items: vec![
@@ -320,6 +323,13 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
                 ),
                 MenuItem::action(tr("打开图片标注…", "Open Image…"), AnnotateFile),
                 MenuItem::action(tr("本地图库", "Local Gallery"), ShowGallery),
+                MenuItem::action(
+                    tr(
+                        "用选中图片拼图或制作 GIF…",
+                        "Combine Selected Images or Create GIF…",
+                    ),
+                    ComposeSelection,
+                ),
                 MenuItem::action(
                     tr("拼图与 GIF…", "Combine Images or Create GIF…"),
                     ComposeImages,

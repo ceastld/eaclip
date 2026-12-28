@@ -6,7 +6,7 @@
 
 typedef void (*EaClipAction)(uint32_t action);
 enum { ECShow = 1, ECRegion, ECPin, ECAnnotate, ECManage, ECRecord, ECStop, ECQuit,
-       ECMultiscreen, ECGallery, ECQuickSave };
+       ECMultiscreen, ECGallery, ECQuickSave, ECFavorites };
 static EaClipAction ecSend;
 static const OSType ecSignature = 0x4541434C; // EACL
 static EventHotKeyRef ecKeys[3];
@@ -99,6 +99,12 @@ static BOOL ecEnable(void) {
         NSMenuItem *item = [menu addItemWithTitle:titles[tag-1] action:@selector(performItem:) keyEquivalent:@""];
         item.target = self;
         item.tag = tag;
+        if (tag == ECShow) {
+            NSMenuItem *favorites = [menu addItemWithTitle:self.chinese ? @"显示收藏" : @"Show Favorites"
+                action:@selector(performItem:) keyEquivalent:@""];
+            favorites.target = self;
+            favorites.tag = ECFavorites;
+        }
         if (tag == ECRegion) {
             NSMenuItem *quick = [menu addItemWithTitle:self.chinese ? @"框选后直接保存" : @"Capture Region and Save"
                 action:@selector(performItem:) keyEquivalent:@""];

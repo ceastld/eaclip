@@ -1,8 +1,11 @@
 //! 内部图片工具共用的预算、取消与创建新文件的保存合同。
-use crate::{capture::Image, save_options::SaveEncoding};
+use crate::capture::Image;
+#[cfg(windows)]
+use crate::save_options::SaveEncoding;
+#[cfg(windows)]
+use std::path::{Path, PathBuf};
 use std::{
     fmt,
-    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -126,6 +129,7 @@ pub(crate) fn allocate_pixels(bytes: usize) -> ToolResult<Vec<u8>> {
     Ok(pixels)
 }
 
+#[cfg(windows)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SavedImage {
     pub path: PathBuf,
@@ -134,11 +138,13 @@ pub(crate) struct SavedImage {
 }
 
 /// 预览与保存共用同一个处理产物。源或参数变化时调用者必须递增 request_id。
+#[cfg(windows)]
 pub(crate) struct ProcessedImage {
     image: Image,
     request_id: u64,
 }
 
+#[cfg(windows)]
 impl ProcessedImage {
     pub(crate) fn new(image: Image, request_id: u64) -> Self {
         Self { image, request_id }
@@ -187,6 +193,7 @@ impl ProcessedImage {
 }
 
 /// 在编码或复用既有编码产物前验证目的地，保护路径只读本地元数据。
+#[cfg(windows)]
 pub(crate) fn validate_save_destination(
     path: &Path,
     encoding: SaveEncoding,
@@ -253,7 +260,7 @@ pub(crate) fn require_request(actual: u64, expected: u64) -> ToolResult<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(windows, test))]
 mod tests {
     use super::*;
 

@@ -135,6 +135,84 @@ impl Rotation {
     }
 }
 
+// Physical, top-left coordinates shared by annotations and selection masks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Point {
+    pub x: f32,
+    pub y: f32,
+}
+impl Point {
+    pub fn from_tuple(p: (i32, i32)) -> Self {
+        Self {
+            x: p.0 as f32,
+            y: p.1 as f32,
+        }
+    }
+    pub fn rounded(self) -> (i32, i32) {
+        (self.x.round() as i32, self.y.round() as i32)
+    }
+    pub fn within(self, canvas: Rect) -> Self {
+        Self {
+            x: self
+                .x
+                .clamp(canvas.x as f32, (canvas.x + canvas.width) as f32),
+            y: self
+                .y
+                .clamp(canvas.y as f32, (canvas.y + canvas.height) as f32),
+        }
+    }
+    pub fn distance(self, other: Self) -> f32 {
+        (self.x - other.x).hypot(self.y - other.y)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bounds {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+impl Bounds {
+    pub fn contains(self, p: Point, margin: f32) -> bool {
+        p.x >= self.x - margin
+            && p.x <= self.x + self.width + margin
+            && p.y >= self.y - margin
+            && p.y <= self.y + self.height + margin
+    }
+    pub fn pixels(self, canvas: Rect) -> Option<Rect> {
+        let rect = Rect::drag(
+            (self.x.floor() as i32, self.y.floor() as i32),
+            (
+                (self.x + self.width).ceil() as i32,
+                (self.y + self.height).ceil() as i32,
+            ),
+            canvas.width,
+            canvas.height,
+        );
+        rect.intersection(canvas)
+    }
+    pub fn handles(self) -> [Point; 8] {
+        let (x, y, r, b) = (self.x, self.y, self.x + self.width, self.y + self.height);
+        [
+            Point { x, y },
+            Point { x: (x + r) / 2., y },
+            Point { x: r, y },
+            Point { x, y: (y + b) / 2. },
+            Point {
+                x: r,
+                y: (y + b) / 2.,
+            },
+            Point { x, y: b },
+            Point {
+                x: (x + r) / 2.,
+                y: b,
+            },
+            Point { x: r, y: b },
+        ]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

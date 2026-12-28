@@ -43,6 +43,45 @@ pub enum RichEditorKind {
     Im,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RichShortcut {
+    History(bool),
+    Format(HtmlMark),
+    Tab(bool),
+    AutoList,
+}
+
+fn rich_shortcut(
+    event: &KeyDownEvent,
+    kind: RichEditorKind,
+    composing: bool,
+) -> Option<RichShortcut> {
+    let m = &event.keystroke.modifiers;
+    if composing || event.is_held || m.alt {
+        return None;
+    }
+    let key = event.keystroke.key.as_str();
+    if super::editor_command(m) {
+        return match key {
+            "z" => Some(RichShortcut::History(m.shift)),
+            "y" if !m.shift => Some(RichShortcut::History(true)),
+            _ if m.shift || kind != RichEditorKind::Html => None,
+            "b" => Some(RichShortcut::Format(HtmlMark::Bold)),
+            "i" => Some(RichShortcut::Format(HtmlMark::Italic)),
+            "u" => Some(RichShortcut::Format(HtmlMark::Underline)),
+            _ => None,
+        };
+    }
+    if m.control || m.platform || kind != RichEditorKind::Html {
+        return None;
+    }
+    match key {
+        "tab" => Some(RichShortcut::Tab(m.shift)),
+        "space" if !m.shift => Some(RichShortcut::AutoList),
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 enum Document {
     Html(HtmlDocument),
@@ -1112,6 +1151,9 @@ fn metadata_field_sync(
 
 #[path = "editor_html_paste.rs"]
 mod clipboard_paste;
+#[cfg(any(target_os = "macos", test))]
+#[path = "editor_paste.rs"]
+mod macos_paste;
 use clipboard_paste::{HtmlClipboardLine, HtmlClipboardPlan, HtmlClipboardSpan};
 #[path = "editor_html_list_autofill.rs"]
 mod html_list_autofill;
@@ -1505,6 +1547,12 @@ impl RichEditor {
                     this.canvas_edited(range.clone(), text, window, cx)
                 }
                 NativeCanvasEvent::Paste => this.request_paste(window, cx),
+                #[cfg(target_os = "macos")]
+                NativeCanvasEvent::HistoryStep(redo) => {
+                    if this.canvas.read(cx).focus_handle().is_focused(window) {
+                        this.history_step(*redo, window, cx);
+                    }
+                }
                 NativeCanvasEvent::BoundaryKey { backspace } => {
                     this.canvas_boundary_key(*backspace, window, cx)
                 }
@@ -1664,15 +1712,22 @@ impl RichEditor {
             }
             _ => false,
         };
+        // The native Paste action owns the AppKit read. Keep parsing off the
+        // UI thread and validate the original selection before publishing it.
+        #[cfg(target_os = "macos")]
+        let Some(snapshot) = macos_paste::read(kind == RichEditorKind::Html && !recovering) else {
+            return;
+        };
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    // One coherent read only. No capture ordering, history insert,
-                    // image persistence, or clipboard SourceURL changes are involved.
+                    #[cfg(not(target_os = "macos"))]
                     let Some(snapshot) = cliphost_core::clipboard::peek_snapshot() else {
                         return Ok(None);
                     };
+                    #[cfg(target_os = "macos")]
+                    let snapshot = snapshot.project();
                     let fragment = snapshot.html.as_deref().and_then(|raw| {
                         if cliphost_core::cf_html::looks_like_complete_format(raw) {
                             cliphost_core::cf_html::try_extract_fragment_and_source_url(raw)
@@ -2499,63 +2554,33 @@ impl RichEditor {
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let modifiers = event.keystroke.modifiers;
-        if self.is_composing(cx)
-            || event.is_held
-            || modifiers.alt
-            || modifiers.platform
-            || self.value.read(cx).focus_handle().is_focused(window)
-        {
+        let Some(command) = rich_shortcut(event, self.kind, self.is_composing(cx)) else {
+            return;
+        };
+        if self.value.read(cx).focus_handle().is_focused(window) {
             return;
         }
-        if event.keystroke.key == "tab"
-            && !modifiers.control
-            && self.kind == RichEditorKind::Html
-            && self.canvas.read(cx).focus_handle().is_focused(window)
-        {
-            if self.canvas_tab(modifiers.shift, window, cx) {
-                cx.stop_propagation();
+        let handled = match command {
+            RichShortcut::History(redo) => {
+                self.history_step(redo, window, cx);
+                true
             }
-            return;
-        }
-        if event.keystroke.key == "space"
-            && !modifiers.control
-            && !modifiers.shift
-            && self.kind == RichEditorKind::Html
-            && self.canvas.read(cx).focus_handle().is_focused(window)
-        {
-            if self.canvas_list_autofill(cx) {
-                // On Windows a consumed keydown prevents WM_CHAR. A non-match
-                // keeps the normal native character/selection replacement path.
-                cx.stop_propagation();
+            RichShortcut::Format(mark) => {
+                self.mark(mark, window, cx);
+                true
             }
-            return;
-        }
-        if !modifiers.control {
-            return;
-        }
-        match event.keystroke.key.as_str() {
-            "z" => {
-                cx.stop_propagation();
-                self.history_step(modifiers.shift, window, cx);
+            RichShortcut::Tab(shift) => {
+                self.canvas.read(cx).focus_handle().is_focused(window)
+                    && self.canvas_tab(shift, window, cx)
             }
-            "y" if !modifiers.shift => {
-                cx.stop_propagation();
-                self.history_step(true, window, cx);
+            RichShortcut::AutoList => {
+                self.canvas.read(cx).focus_handle().is_focused(window)
+                    && self.canvas_list_autofill(cx)
             }
-            "b" | "i" | "u" if !modifiers.shift && self.kind == RichEditorKind::Html => {
-                cx.stop_propagation();
-                self.mark(
-                    match event.keystroke.key.as_str() {
-                        "b" => HtmlMark::Bold,
-                        "i" => HtmlMark::Italic,
-                        _ => HtmlMark::Underline,
-                    },
-                    window,
-                    cx,
-                );
-            }
-            _ => {}
+        };
+        // An unmatched space or tab must keep its normal input/focus behavior.
+        if handled {
+            cx.stop_propagation();
         }
     }
     fn canvas_list_autofill(&mut self, cx: &mut Context<Self>) -> bool {
@@ -3180,6 +3205,37 @@ mod canvas_native;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rich_shortcuts_respect_platform_ime_and_document_kind() {
+        use RichEditorKind::{Html, Im};
+        use RichShortcut::{AutoList, Format, History, Tab};
+        let event = |key: &str| KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+            is_held: false,
+        };
+        for (key, expected) in [
+            ("secondary-z", History(false)),
+            ("secondary-shift-z", History(true)),
+            ("secondary-b", Format(HtmlMark::Bold)),
+            ("secondary-i", Format(HtmlMark::Italic)),
+            ("secondary-u", Format(HtmlMark::Underline)),
+            ("shift-tab", Tab(true)),
+            ("space", AutoList),
+        ] {
+            let mut key = event(key);
+            assert_eq!(rich_shortcut(&key, Html, false), Some(expected));
+            assert_eq!(rich_shortcut(&key, Html, true), None);
+            key.is_held = true;
+            assert_eq!(rich_shortcut(&key, Html, false), None);
+        }
+        assert_eq!(rich_shortcut(&event("secondary-b"), Im, false), None);
+        assert_eq!(rich_shortcut(&event("secondary-z"), Im, false), Some(History(false)));
+        for key in ["alt-secondary-z", "cmd-ctrl-i", "secondary-space", "secondary-tab"] {
+            assert_eq!(rich_shortcut(&event(key), Html, false), None);
+        }
+    }
+
     #[test]
     fn ordinary_tab_isolated_history_undo_restores_each_complete_source() {
         let original = "<p vendor='keep'>&#00065;</p>";

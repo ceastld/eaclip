@@ -84,6 +84,11 @@ jobs:
           grep -F 'encoder_sizes_are_even_and_native_when_supported ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'synthetic_video_survives_exclusive_publication_without_overwrite ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'imageio_exports_pngs_and_animated_gif_from_synthetic_inputs ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'history_image_inputs_respect_encoded_and_item_limits ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'polygon_masks_premultiplied_colors_with_fractional_edges ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'packed_pixels_preserve_holes_offsets_and_row_order_through_the_ffi ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'invalid_and_empty_plans_do_not_commit_or_change_the_draft ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'hole_stays_transparent_and_later_additions_restore_only_selected_pixels ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'synthetic_pixels_keep_orientation_through_rotate_flip_crop_and_color_pick ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'region_is_display_local_and_audio_defaults_to_off ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'overlay_filters_only_our_canvas_and_draws_on_transparent_pixels ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -232,6 +237,11 @@ jobs:
           grep -F 'macos_favorite_paths_preserve_case_and_picker_type ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_favorite_paths_roll_back_missing_or_replaced_entries ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_favorite_paths_skip_links_and_cloud_containers ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_image_reads_respect_limits_and_refuse_cloud_paths_and_links ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_finder_routes_record_only_to_reveal_with_literal_paths ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_finder_rejects_retired_ticket_changed_row_or_replaced_file ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_finder_never_reveals_partial_or_nonlocal_records ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_finder_reveals_only_managed_image_files ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'private_text_preserves_unicode_and_refuses_cancelled_or_stale_writes ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'test active_window::tests::last_visible_foreground_skips_except_and_invisible ... ok' "$RUNNER_TEMP/core-tests.txt"
 
@@ -240,7 +250,18 @@ jobs:
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
             -- macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: \
-            macos_destination::tests:: history_ocr::tests:: | tee "$RUNNER_TEMP/mac-actions.txt"
+            macos_destination::tests:: history_ocr::tests:: macos_editor_paste_ macos_list_edit_menu_ \
+            editor_save_respects_platform_and_capture_shortcuts editor_image_zoom_uses_the_platform_command_key \
+            rich_shortcuts_respect_platform_ime_and_document_kind | tee "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_finder_only_reveals_file_and_image_rows ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_list_edit_menu_requires_one_focused_unblocked_list ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'compose_requires_images_and_finder_requires_a_single_record ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_editor_paste_uses_one_snapshot_for_html_and_plain_text ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_editor_paste_discards_invalid_or_replaced_data ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_editor_paste_projects_rtf_without_attachments_or_hidden_text ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'editor_save_respects_platform_and_capture_shortcuts ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'editor_image_zoom_uses_the_platform_command_key ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'rich_shortcuts_respect_platform_ime_and_document_kind ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_destinations_keep_shared_folder_paths_and_explicit_root ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_destination_filter_preserves_original_row_numbers ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_favorites_only_offer_supported_row_commands ... ok' "$RUNNER_TEMP/mac-actions.txt"

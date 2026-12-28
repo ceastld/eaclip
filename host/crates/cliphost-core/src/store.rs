@@ -1086,7 +1086,7 @@ impl AppStore {
         self.insert_favors_with_receipt(items, index, None, || Ok(()))
     }
 
-    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    #[cfg(target_os = "macos")]
     pub(crate) fn insert_macos_favorite_paths(
         &self, items: &[FavorRecord], verify: impl FnOnce() -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {

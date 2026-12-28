@@ -26,15 +26,16 @@ cc = "1"
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 png = "=0.18.1"
 
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+lyon_path = "=1.0.19"
+lyon_tessellation = "=1.0.22"
+
 # Keep the Windows engine's hooks, codecs and updater off the Mac build graph.
 [target.'cfg(windows)'.dependencies]
 alinko-updater = { git = "https://github.com/ceastld/alinko-updater", rev = "5f5789fd187f022975c0b80f42f665969b909da5", features = ["desktop"] }
 gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
 # 复用 GPUI 已包含的异步通道，贴图首帧唤醒不新增运行时。
 futures = "=0.3.34"
-# 复用 GPUI 已包含的 lyon 枚举，显式指定圆头/圆角，无新增图形运行时。
-lyon_path = "=1.0.19"
-lyon_tessellation = "=1.0.22"
 parking_lot = "=0.12.5"
 image = { version = "0.25", default-features = false }
 raw-window-handle = "0.6"

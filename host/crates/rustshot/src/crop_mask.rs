@@ -1,8 +1,7 @@
 //! 非零环绕套索：全屏物理坐标、不可变轮廓与共用抗锯齿覆盖率。
 use crate::{
-    annotation::{Bounds, Point},
     capture::Image,
-    geometry::Rect,
+    geometry::{Bounds, Point, Rect},
 };
 use std::sync::Arc;
 #[derive(Clone, Debug, PartialEq)]
@@ -164,6 +163,7 @@ impl Polygon {
         }
     }
     /// 在输出像素中重新计算面积覆盖率，仅保留一行临时数组。
+    #[cfg(windows)]
     pub(crate) fn apply_projected(
         &self,
         image: &mut Image,

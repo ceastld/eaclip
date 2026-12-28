@@ -1,13 +1,7 @@
 //! 普通桌面截图的选区草稿。只有闭合成功后才改 Editor，取消可回到原有矩形和标注。
 use super::{show_screenshot_toolbar, Action, CaptureView};
-use crate::{
-    annotation::Point,
-    crop_mask::Polygon,
-    geometry::Rect,
-    gpui_capture::hwnd,
-    region_stitch::{self, Plan},
-    Result,
-};
+pub(crate) use crate::shape_draft::{Draft, Mode};
+use crate::{annotation::Point, geometry::Rect, gpui_capture::hwnd, Result};
 use gpui::{Context, KeyDownEvent, MouseDownEvent, MouseUpEvent, Window};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, SetCapture};
 
@@ -19,115 +13,6 @@ mod paint;
 #[cfg(test)]
 #[path = "capture_shapes_tests.rs"]
 mod tests;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Mode {
-    Polygon,
-    Regions,
-}
-
-pub(crate) struct Draft {
-    mode: Mode,
-    vertices: Vec<Point>,
-    ops: Vec<(Rect, bool)>,
-    plan: Plan,
-    subtract: bool,
-    drag_add: bool,
-    bar_top: bool,
-}
-
-impl Draft {
-    fn new(mode: Mode, initial: Option<Rect>) -> Result<Self> {
-        let mut draft = Self {
-            mode,
-            vertices: Vec::new(),
-            ops: Vec::new(),
-            plan: Plan::default(),
-            subtract: false,
-            drag_add: true,
-            bar_top: false,
-        };
-        if mode == Mode::Regions {
-            if let Some(rect) = initial {
-                draft.region(rect, true)?;
-            }
-        }
-        Ok(draft)
-    }
-
-    // 双击的第一击已落点，第二击和吸附起点都不再增加顶点。
-    fn vertex(&mut self, point: Point, double: bool, scale: f32) -> bool {
-        if self.vertices.len() >= 3 && (double || self.vertices[0].distance(point) <= 6. * scale) {
-            return true;
-        }
-        if self
-            .vertices
-            .last()
-            .is_none_or(|p| p.distance(point) > 0.25)
-        {
-            self.vertices.push(point);
-        }
-        false
-    }
-
-    fn region(&mut self, rect: Rect, add: bool) -> Result<()> {
-        if rect.width == 0 || rect.height == 0 {
-            return Ok(());
-        }
-        if self.ops.len() >= region_stitch::MAX_REGIONS {
-            return Err(tr!(
-                "已达到选区操作上限，请撤销或完成拼接",
-                "Selection limit reached. Undo or finish stitching."
-            )
-            .into());
-        }
-        // 先试算。超预算、重复框选、在空白处减选都保留原草稿和撤销历史。
-        let mut ops = self.ops.clone();
-        ops.push((rect, add));
-        let plan = region_stitch::plan(&ops)?;
-        let area = |plan: &Plan| {
-            plan.selected()
-                .map(|r| u64::from(r.width) * u64::from(r.height))
-                .sum::<u64>()
-        };
-        if area(&self.plan) != area(&plan) {
-            self.ops = ops;
-            self.plan = plan;
-        }
-        Ok(())
-    }
-
-    fn undo(&mut self) {
-        match self.mode {
-            Mode::Polygon => {
-                self.vertices.pop();
-            }
-            Mode::Regions => {
-                self.ops.pop();
-                self.plan =
-                    region_stitch::plan(&self.ops).expect("only validated operations are recorded");
-            }
-        }
-    }
-
-    fn ready(&self) -> bool {
-        match self.mode {
-            Mode::Polygon => self.vertices.len() >= 3,
-            Mode::Regions => self.plan.width > 0,
-        }
-    }
-
-    fn polygon(&self, canvas: Rect) -> Result<(Rect, Polygon)> {
-        let mask = Polygon::new(&self.vertices).ok_or(tr!(
-            "请点出至少三个不共线的顶点，选区宽高至少 5 像素",
-            "Select at least three non-collinear points spanning 5 px in each direction"
-        ))?;
-        let crop = mask
-            .output_rect(canvas)
-            .ok_or(tr!("选区超出截图范围", "Selection outside the screen"))?;
-        Ok((crop, mask))
-    }
-}
 
 pub(super) fn switch_key(event: &KeyDownEvent) -> bool {
     let m = event.keystroke.modifiers;

@@ -99,7 +99,7 @@ impl HostState {
         #[cfg(windows)]
         drop(_guards);
         #[cfg(target_os = "macos")]
-        let Some(bytes) = read_local_image(&path) else {
+        let Some(bytes) = super::macos_local_paths::read_local_image(&path, MAX_FILE_BYTES) else {
             return Ok(false);
         };
         if !sha256_hex(&bytes).eq_ignore_ascii_case(&item.content_hash) || !authorized() {
@@ -121,19 +121,6 @@ impl HostState {
         let saved = store.lock().save_history_ocr(&item, &text)?;
         Ok(saved)
     }
-}
-
-#[cfg(target_os = "macos")]
-fn read_local_image(path: &std::path::Path) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let file = super::macos_local_paths::open_ocr_image(path)?;
-    let size = file.metadata().ok()?.len();
-    if size == 0 || size > MAX_FILE_BYTES {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(size as usize);
-    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 == size).then_some(bytes)
 }
 
 #[cfg(all(test, target_os = "macos"))]

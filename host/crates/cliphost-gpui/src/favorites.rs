@@ -2173,6 +2173,19 @@ impl NativeFavoritesView {
         });
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn macos_can_copy_list(&self, sidebar: Option<&str>, window: &Window, cx: &gpui::App) -> bool {
+        self.focus.is_focused(window) && self.active == sidebar.is_none()
+            && self.sidebar.is_some() == sidebar.is_some()
+            && !self.blocks_external_navigation() && !self.loading && !self.display_panel
+            && self.menu_lease.is_none() && !self.is_composing(cx) && !self.drag_ui.active()
+            && self.presented_item(sidebar.unwrap_or(&self.selected)).is_some_and(|item| !item.is_folder)
+    }
+
+    pub(crate) fn copy_selected(&mut self, cx: &mut Context<Self>) {
+        self.copy_item(self.selected.clone(), None, cx);
+    }
+
     fn copy_item(&mut self, id: String, task: Option<ChromeTask>, cx: &mut Context<Self>) {
         if self.busy || !self.actions_presented() || !self.presented_item(&id).is_some_and(|item| !item.is_folder)
         {
@@ -3137,6 +3150,7 @@ impl NativeFavoritesView {
                     result
                 });
             }
+            #[cfg(not(target_os = "macos"))]
             "reveal-file" | "reveal-folder" | "open-file" => {
                 let Some(path) = self
                     .action_tree()
@@ -3216,7 +3230,7 @@ impl NativeFavoritesView {
             return;
         }
         if shortcut && key == "c" {
-            self.copy_item(self.selected.clone(), None, cx);
+            self.copy_selected(cx);
             cx.stop_propagation();
             return;
         }

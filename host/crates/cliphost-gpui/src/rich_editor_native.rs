@@ -30,6 +30,11 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+// AppKit sends the same actions to the focused search field and editor.
+#[cfg(target_os = "macos")]
+use crate::input::{Copy, Cut, Paste, SelectAll};
+use crate::editor::{editor_command, save_shortcut};
+
 #[path = "rich_editor_image_layout.rs"]
 mod image_layout;
 use image_layout::{
@@ -59,6 +64,8 @@ pub(in crate::editor) struct CanvasParagraph {
 pub(in crate::editor) enum NativeCanvasEvent {
     Edited { range: Range<usize>, text: String },
     Paste,
+    #[cfg(target_os = "macos")]
+    HistoryStep(bool),
     BoundaryKey { backspace: bool },
     SelectionChanged,
     Save,
@@ -84,14 +91,12 @@ actions!(
         DocumentEnd,
         SelectDocumentHome,
         SelectDocumentEnd,
-        SelectAll,
         Backspace,
-        Delete,
-        Copy,
-        Cut,
-        Paste
+        Delete
     ]
 );
+#[cfg(not(target_os = "macos"))]
+actions!(clip_native_canvas, [SelectAll, Copy, Cut, Paste]);
 
 /// This tracks native replacement coordinates, never guesses an edit by diffing
 /// repeated characters. `original` belongs to the pre-composition projection;
@@ -443,12 +448,23 @@ impl NativeCanvas {
             KeyBinding::new("ctrl-end", DocumentEnd, context),
             KeyBinding::new("ctrl-shift-home", SelectDocumentHome, context),
             KeyBinding::new("ctrl-shift-end", SelectDocumentEnd, context),
-            KeyBinding::new("ctrl-a", SelectAll, context),
+            KeyBinding::new("secondary-a", SelectAll, context),
             KeyBinding::new("backspace", Backspace, context),
             KeyBinding::new("delete", Delete, context),
-            KeyBinding::new("ctrl-c", Copy, context),
-            KeyBinding::new("ctrl-x", Cut, context),
-            KeyBinding::new("ctrl-v", Paste, context),
+            KeyBinding::new("secondary-c", Copy, context),
+            KeyBinding::new("secondary-x", Cut, context),
+            KeyBinding::new("secondary-v", Paste, context),
+        ]);
+        #[cfg(target_os = "macos")]
+        cx.bind_keys([
+            KeyBinding::new("cmd-left", Home, context),
+            KeyBinding::new("cmd-right", End, context),
+            KeyBinding::new("cmd-shift-left", SelectHome, context),
+            KeyBinding::new("cmd-shift-right", SelectEnd, context),
+            KeyBinding::new("cmd-up", DocumentHome, context),
+            KeyBinding::new("cmd-down", DocumentEnd, context),
+            KeyBinding::new("cmd-shift-up", SelectDocumentHome, context),
+            KeyBinding::new("cmd-shift-down", SelectDocumentEnd, context),
         ]);
         let theme = tokens.theme(dark);
         let colors = InputColors {
@@ -1124,6 +1140,10 @@ impl NativeCanvas {
         }
     }
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if self.is_composing() || !super::macos_paste::interactive() {
+            return;
+        }
         let range = self.state.selection.clone();
         if range.is_empty() {
             return;
@@ -1143,6 +1163,10 @@ impl NativeCanvas {
         cx.write_to_clipboard(ClipboardItem::new_string(result));
     }
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if !super::macos_paste::interactive() {
+            return;
+        }
         if !self.is_composing() && !self.read_only && !self.state.selection.is_empty() {
             self.copy(&Copy, window, cx);
             self.replace_text_in_range(None, "", window, cx);
@@ -1156,10 +1180,25 @@ impl NativeCanvas {
                 cx.emit(NativeCanvasEvent::Paste);
                 return;
             }
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            #[cfg(target_os = "macos")]
+            let text = super::macos_paste::read(false).and_then(|item| item.project().text);
+            #[cfg(not(target_os = "macos"))]
+            let text = cx.read_from_clipboard().and_then(|item| item.text());
+            if let Some(text) = text {
                 self.next_field_edit = TextEditKind::Paste;
                 self.replace_text_in_range(None, &text, window, cx);
             }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    fn menu_history(&mut self, redo: bool, window: &Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window) || self.is_composing() || self.read_only {
+            return;
+        }
+        if self.field_history.is_some() {
+            self.field_history_step(redo, cx);
+        } else {
+            cx.emit(NativeCanvasEvent::HistoryStep(redo));
         }
     }
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1179,11 +1218,7 @@ impl NativeCanvas {
             }
             return;
         }
-        if self.field_history.is_some()
-            && modifiers.control
-            && !modifiers.alt
-            && !modifiers.platform
-        {
+        if self.field_history.is_some() && editor_command(&modifiers) {
             let redo = if key == "z" && !modifiers.shift {
                 Some(false)
             } else if key == "y" && !modifiers.shift {
@@ -1201,7 +1236,7 @@ impl NativeCanvas {
                 return;
             }
         }
-        if event.keystroke.modifiers.control && key == "s" {
+        if save_shortcut(&event.keystroke) {
             cx.stop_propagation();
             if !event.is_held && !self.is_composing() {
                 cx.emit(NativeCanvasEvent::Save);
@@ -2565,7 +2600,7 @@ impl Element for CanvasElement {
 }
 impl Render for NativeCanvas {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let input = div()
             .flex()
             .w_full()
             .min_w(px(0.))
@@ -2600,7 +2635,16 @@ impl Render for NativeCanvas {
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
-            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::paste));
+        #[cfg(target_os = "macos")]
+        let input = input
+            .on_action(cx.listener(|this, _: &crate::editor::Undo, window, cx| {
+                this.menu_history(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::editor::Redo, window, cx| {
+                this.menu_history(true, window, cx);
+            }));
+        input
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))

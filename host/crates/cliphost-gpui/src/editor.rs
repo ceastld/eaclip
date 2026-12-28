@@ -57,6 +57,47 @@ use rich_content::RichOrigin;
 use crate::smooth_wheel::SmoothWheelExt;
 use rich_editor::{EditorTextEvent, EditorTextInput, RichEditor, RichEditorEvent, RichEditorKind};
 
+#[cfg(target_os = "macos")]
+gpui::actions!(clip_editor, [Undo, Redo]);
+
+/// Install before AppKit builds its menu equivalents. Scope history commands
+/// to the editor so they cannot change a draft while the list has focus.
+#[cfg(target_os = "macos")]
+pub fn macos_edit_menu(cx: &mut App) -> gpui::Menu {
+    use crate::input;
+    use gpui::{KeyBinding, Menu, MenuItem, OsAction};
+    let context = Some("ClipNativeCanvas");
+    cx.bind_keys([
+        KeyBinding::new("cmd-z", Undo, context),
+        KeyBinding::new("cmd-shift-z", Redo, context),
+    ]);
+    Menu {
+        name: tr("编辑", "Edit").into(),
+        items: vec![
+            MenuItem::os_action(tr("撤销", "Undo"), Undo, OsAction::Undo),
+            MenuItem::os_action(tr("重做", "Redo"), Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action(tr("剪切", "Cut"), input::Cut, OsAction::Cut),
+            MenuItem::os_action(tr("复制", "Copy"), input::Copy, OsAction::Copy),
+            MenuItem::os_action(tr("粘贴", "Paste"), input::Paste, OsAction::Paste),
+            MenuItem::os_action(tr("全选", "Select All"), input::SelectAll, OsAction::SelectAll),
+        ],
+    }
+}
+
+fn editor_command(m: &gpui::Modifiers) -> bool {
+    crate::history_keyboard::shortcut_modifier(m) && !m.alt && !(m.control && m.platform)
+}
+
+fn save_shortcut(key: &gpui::Keystroke) -> bool {
+    key.key == "s" && if cfg!(target_os = "macos") {
+        // Command-Shift-S is the application's region capture shortcut.
+        editor_command(&key.modifiers) && !key.modifiers.shift
+    } else {
+        key.modifiers.control
+    }
+}
+
 pub(crate) fn minimum_width_dip() -> f32 {
     style::metric("minWidth", 320.)
 }
@@ -2300,7 +2341,7 @@ impl EditorWindow {
         if event.keystroke.key == "escape" && event.keystroke.modifiers.number_of_modifiers() == 0 {
             cx.stop_propagation();
             self.request_close(window, cx);
-        } else if event.keystroke.key == "s" && event.keystroke.modifiers.control {
+        } else if save_shortcut(&event.keystroke) {
             cx.stop_propagation();
             self.save(window, cx);
         }
@@ -2656,6 +2697,17 @@ impl Render for EditorWindow {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn editor_save_respects_platform_and_capture_shortcuts() {
+        let key = |text| gpui::Keystroke::parse(text).unwrap();
+        assert!(save_shortcut(&key("secondary-s")));
+        assert!(!save_shortcut(&key("s")));
+        assert!(!save_shortcut(&key("cmd-shift-s")));
+        assert_eq!(save_shortcut(&key("cmd-s")), cfg!(target_os = "macos"));
+        assert_eq!(save_shortcut(&key("ctrl-s")), !cfg!(target_os = "macos"));
+        assert!(!editor_command(&key("cmd-ctrl-z").modifiers));
+    }
 
     #[test]
     fn editor_protection_preserves_the_active_clipboard_tab() {

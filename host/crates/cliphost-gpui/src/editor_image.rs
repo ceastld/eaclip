@@ -141,7 +141,7 @@ impl ImageViewport {
 
     pub(super) fn shortcut(&mut self, event: &KeyDownEvent) -> bool {
         let m = event.keystroke.modifiers;
-        if !m.control || m.alt || m.platform {
+        if !editor_command(&m) {
             return false;
         }
         let action = match event.keystroke.key.as_str() {
@@ -515,6 +515,21 @@ mod smoke;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_image_zoom_uses_the_platform_command_key() {
+        let mut view = ImageViewport::default();
+        let mut press = |key| view.shortcut(&KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+            is_held: false,
+        });
+        for key in ["secondary-0", "secondary-1", "secondary-=", "secondary--"] {
+            assert!(press(key));
+        }
+        assert!(!press("alt-secondary-1"));
+        assert_eq!(press("cmd-0"), cfg!(target_os = "macos"));
+        assert_eq!(press("ctrl-0"), !cfg!(target_os = "macos"));
+    }
 
     fn area(width: f32, height: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(17.), px(142.)), size(px(width), px(height)))

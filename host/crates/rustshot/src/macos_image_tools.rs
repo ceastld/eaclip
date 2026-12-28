@@ -7,6 +7,7 @@ use std::fmt;
 pub enum ImageToolsError {
     MainThread,
     Busy,
+    Selection,
     Unavailable,
 }
 
@@ -15,6 +16,7 @@ impl fmt::Display for ImageToolsError {
         f.write_str(match self {
             Self::MainThread => "请在主线程打开图片工具。",
             Self::Busy => "图片工具正在运行。",
+            Self::Selection => "请选择至少两张静态图片，合计不超过 64 MiB。",
             Self::Unavailable => "无法打开图片工具。",
         })
     }
@@ -206,8 +208,20 @@ unsafe extern "C" fn layout(
     true
 }
 
+#[repr(C)]
+struct ImagePart {
+    bytes: *const u8,
+    len: usize,
+}
+
 unsafe extern "C" {
     fn rustshot_image_tools_open(planner: Planner, limits: Limits) -> i32;
+    fn rustshot_image_tools_history(
+        planner: Planner,
+        limits: Limits,
+        parts: *const ImagePart,
+        count: usize,
+    ) -> i32;
     fn rustshot_image_tools_busy() -> bool;
     #[cfg(all(test, target_os = "macos"))]
     fn rustshot_image_tools_fixture(planner: Planner, limits: Limits) -> i32;
@@ -215,12 +229,46 @@ unsafe extern "C" {
 
 /// Present the picker, order controls and export dialog from the main thread.
 pub fn open() -> Result<(), ImageToolsError> {
-    match unsafe { rustshot_image_tools_open(layout, LIMITS) } {
+    check(unsafe { rustshot_image_tools_open(layout, LIMITS) })
+}
+
+fn check(status: i32) -> Result<(), ImageToolsError> {
+    match status {
         0 => Ok(()),
         1 => Err(ImageToolsError::MainThread),
         2 => Err(ImageToolsError::Busy),
         _ => Err(ImageToolsError::Unavailable),
     }
+}
+
+fn history_size_ok(lengths: impl ExactSizeIterator<Item = usize>) -> bool {
+    if !(2..=LIMITS.items).contains(&lengths.len()) {
+        return false;
+    }
+    let mut remaining = 64usize * 1024 * 1024;
+    for size in lengths {
+        if size == 0 || size > remaining {
+            return false;
+        }
+        remaining -= size;
+    }
+    true
+}
+
+/// The caller holds a validated list ticket. AppKit copies each snapshot
+/// synchronously and decodes thumbnails on a worker before displaying a panel.
+pub fn open_images(images: &[Vec<u8>]) -> Result<(), ImageToolsError> {
+    if !history_size_ok(images.iter().map(Vec::len)) {
+        return Err(ImageToolsError::Selection);
+    }
+    let inputs = images
+        .iter()
+        .map(|data| ImagePart {
+            bytes: data.as_ptr(),
+            len: data.len(),
+        })
+        .collect::<Vec<_>>();
+    check(unsafe { rustshot_image_tools_history(layout, LIMITS, inputs.as_ptr(), inputs.len()) })
 }
 
 pub fn is_busy() -> bool {
@@ -230,6 +278,18 @@ pub fn is_busy() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_image_inputs_respect_encoded_and_item_limits() {
+        let max = 64usize * 1024 * 1024;
+        assert!(history_size_ok([1, max - 1].into_iter()));
+        assert!(!history_size_ok([1, max].into_iter()));
+        assert!(!history_size_ok([1, usize::MAX].into_iter()));
+        assert!(!history_size_ok([1, 0].into_iter()));
+        assert!(!history_size_ok([1].into_iter()));
+        assert!(history_size_ok(std::iter::repeat_n(1, LIMITS.items)));
+        assert!(!history_size_ok(std::iter::repeat_n(1, LIMITS.items + 1)));
+    }
 
     const fn size(width: u32, height: u32) -> Size {
         Size { width, height }

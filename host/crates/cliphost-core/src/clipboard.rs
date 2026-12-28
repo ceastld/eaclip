@@ -28,6 +28,16 @@ mod macos_clipboard;
 #[cfg(any(target_os = "macos", test))]
 #[path = "macos_clipboard_rich.rs"]
 pub(crate) mod macos_rich;
+/// Project RTF supplied by an editor paste to visible text and inert HTML.
+/// Reuse the monitor's bounded parser without consulting the pasteboard.
+#[cfg(target_os = "macos")]
+pub fn macos_editor_rtf(data: &[u8]) -> Option<(String, String)> {
+    macos_rich::from_rtf(data)
+}
+#[cfg(target_os = "macos")]
+pub fn macos_editor_html_text(data: &str) -> Option<String> {
+    macos_rich::html_text(data)
+}
 #[cfg(target_os = "macos")]
 pub use macos_clipboard::native::{macos_text_monitoring, set_macos_text_monitoring};
 #[cfg(all(target_os = "macos", feature = "fusion"))]
