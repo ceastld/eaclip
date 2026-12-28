@@ -80,7 +80,7 @@ impl HostState {
             return Ok(false);
         }
         #[cfg(target_os = "macos")]
-        if cloud_path(&library) {
+        if super::macos_local_paths::cloud_path(&library) {
             return Ok(false);
         }
         #[cfg(windows)]
@@ -124,49 +124,9 @@ impl HostState {
 }
 
 #[cfg(target_os = "macos")]
-fn cloud_path(path: &std::path::Path) -> bool {
-    path.components().any(|part| {
-        let name = part.as_os_str().to_string_lossy().to_ascii_lowercase();
-        matches!(name.as_str(), "cloudstorage" | "mobile documents")
-            || name.starts_with("dropbox")
-            || name.ends_with(".icloud")
-    })
-}
-
-#[cfg(target_os = "macos")]
 fn read_local_image(path: &std::path::Path) -> Option<Vec<u8>> {
-    use std::{
-        ffi::{c_char, CString},
-        fs::File,
-        io::Read,
-        os::fd::{AsRawFd, FromRawFd},
-        os::unix::ffi::OsStrExt,
-        path::Component,
-    };
-    unsafe extern "C" {
-        fn eaclip_ocr_open_child(parent: i32, name: *const c_char, leaf: bool) -> i32;
-    }
-    // ResourceResolver already checked the absolute Image root, traversal,
-    // and ordinary cloud names. Also exclude Apple File Provider containers.
-    if !path.is_absolute() || cloud_path(path) {
-        return None;
-    }
-    let mut parts = path.components().peekable();
-    let mut parent: Option<File> = None;
-    while let Some(part) = parts.next() {
-        if !matches!(part, Component::RootDir | Component::Normal(_)) {
-            return None;
-        }
-        let name = CString::new(part.as_os_str().as_bytes()).ok()?;
-        let dir = parent.as_ref().map_or(-1, AsRawFd::as_raw_fd);
-        let fd = unsafe { eaclip_ocr_open_child(dir, name.as_ptr(), parts.peek().is_none()) };
-        if fd < 0 {
-            return None;
-        }
-        // Each successful open transfers a fresh descriptor to Rust.
-        parent = Some(unsafe { File::from_raw_fd(fd) });
-    }
-    let file = parent?;
+    use std::io::Read;
+    let file = super::macos_local_paths::open_ocr_image(path)?;
     let size = file.metadata().ok()?.len();
     if size == 0 || size > MAX_FILE_BYTES {
         return None;

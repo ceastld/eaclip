@@ -5,6 +5,8 @@ fn main() {
         let mut build = cc::Build::new();
         println!("cargo:rerun-if-changed=src/macos_display_filter.h");
         println!("cargo:rerun-if-changed=src/macos_record_overlay.h");
+        println!("cargo:rerun-if-changed=src/macos_local_file.h");
+        println!("cargo:rerun-if-changed=src/macos_quick_save.h");
         if std::env::var_os("CARGO_FEATURE_SMOKE_TESTS").is_some() {
             build.define("RUSTSHOT_SMOKE", None);
         }
@@ -13,6 +15,7 @@ fn main() {
             "src/macos_editor.m",
             "src/macos_multiscreen.m",
             "src/macos_gallery.m",
+            "src/macos_quick_save.m",
             "src/macos_pin.m",
             "src/macos_record.m",
             "src/macos_record_overlay.m",

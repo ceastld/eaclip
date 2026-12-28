@@ -7,20 +7,30 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-// Called only by the local OCR worker. Walk a component at a time, keeping
-// the parent descriptor pinned. Don't open a placeholder or follow links.
-int eaclip_ocr_open_child(int parent, const char *name, bool leaf) {
+static bool availableLocalEntry(const struct stat *entry, bool file) {
+    if (file ? !S_ISREG(entry->st_mode) || entry->st_nlink != 1 : !S_ISDIR(entry->st_mode)) return false;
+#ifdef SF_DATALESS
+    if (entry->st_flags & SF_DATALESS) return false;
+#endif
+#ifdef UF_OFFLINE
+    if (entry->st_flags & UF_OFFLINE) return false;
+#endif
+    return true;
+}
+
+// Walk a component at a time with the parent descriptor pinned. Explicitly
+// selected favorite paths need only metadata. OCR needs a readable file.
+int eaclip_open_local_child(int parent, const char *name, bool file, bool metadataOnly) {
     struct stat before, opened;
     struct statfs volume;
     int dir = parent < 0 ? AT_FDCWD : parent;
     if (fstatat(dir, name, &before, AT_SYMLINK_NOFOLLOW) != 0 ||
-        (leaf ? !S_ISREG(before.st_mode) || before.st_nlink != 1 : !S_ISDIR(before.st_mode))) return -1;
-#ifdef SF_DATALESS
-    if (before.st_flags & SF_DATALESS) return -1;
-#endif
-    int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (leaf ? 0 : O_DIRECTORY));
+        !availableLocalEntry(&before, file)) return -1;
+    int mode = metadataOnly ? O_EVTONLY : O_RDONLY;
+    int fd = openat(dir, name, mode | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (file ? 0 : O_DIRECTORY));
     if (fd < 0) return -1;
-    if (fstat(fd, &opened) != 0 || opened.st_dev != before.st_dev || opened.st_ino != before.st_ino ||
+    if (fstat(fd, &opened) != 0 || !availableLocalEntry(&opened, file) ||
+        opened.st_dev != before.st_dev || opened.st_ino != before.st_ino ||
         fstatfs(fd, &volume) != 0 || !(volume.f_flags & MNT_LOCAL)) {
         close(fd);
         return -1;

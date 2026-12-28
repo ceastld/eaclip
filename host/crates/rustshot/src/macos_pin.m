@@ -3,6 +3,7 @@
 #import <AppKit/AppKit.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import "macos_quick_save.h"
 #import <dispatch/dispatch.h>
 #include <math.h>
 #include <stdbool.h>
@@ -627,6 +628,18 @@ static BOOL validPinText(NSString *text) {
     if (!self.png || rustshot_macos_edit_image(self.png.bytes, self.png.length))
         [shelf() report:label(@"未能打开标注窗口。", @"Could not open the annotation editor.")];
 }
+- (void)quickSave:(id)sender {
+    if (!self.png || self.working || shelf().confirming) return;
+    __weak RSPinPanel *owner = self;
+    self.working = YES;
+    pendingPinEdits++;
+    // self.png already includes committed crop, rotation and flip operations.
+    rsqSavePNG(self.png,rsqDirectory(),^(NSURL *url, NSString *error) {
+        owner.working = NO;
+        pendingPinEdits--;
+        if (!url) [shelf() report:error];
+    });
+}
 - (void)saveCopy:(id)sender {
     if (self.working || shelf().confirming) return;
     NSSavePanel *save = [NSSavePanel savePanel];
@@ -634,6 +647,7 @@ static BOOL validPinText(NSString *text) {
     save.nameFieldStringValue = self.png ? @"EaClip.png" : @"EaClip.txt";
     NSData *data = self.png ?: [self.text dataUsingEncoding:NSUTF8StringEncoding];
     BOOL imageCopy = self.png != nil;
+    NSButton *remember = imageCopy ? rsqRememberOption(save) : nil;
     __weak RSPinPanel *owner = self;
     [NSApp activateIgnoringOtherApps:YES];
     pendingPinEdits++;
@@ -652,7 +666,10 @@ static BOOL validPinText(NSString *text) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 owner.working = NO;
                 pendingPinEdits--;
-                if (saved && imageCopy) rustshot_gallery_saved(destination);
+                if (saved && imageCopy) {
+                    rsqRememberIfChecked(remember,destination);
+                    rustshot_gallery_saved(destination);
+                }
                 if (!saved) [shelf() report:error.localizedDescription ?:
                     label(@"未能保存副本。", @"Unable to save the copy.")];
             });
@@ -805,6 +822,8 @@ static BOOL validPinText(NSString *text) {
     menu.autoenablesItems = NO;
     menuAction(menu, label(@"复制", @"Copy"), self, @selector(copyContent:)).enabled = !self.working;
     menuAction(menu, label(@"保存副本…", @"Save a Copy…"), self, @selector(saveCopy:)).enabled = !self.working;
+    if (self.png)
+        menuAction(menu, label(@"快速保存 PNG", @"Quick Save PNG"), self, @selector(quickSave:)).enabled = !self.working;
     if (self.png) {
         menuAction(menu, label(@"标注图片…", @"Annotate Image…"), self, @selector(editImage:)).enabled = !self.working;
         NSMenuItem *crop = menuAction(menu, label(@"拖动裁剪…", @"Drag to Crop…"), self, @selector(operate:));

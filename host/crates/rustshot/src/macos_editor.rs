@@ -82,6 +82,9 @@ unsafe extern "C" {
     fn rustshot_macos_editor(bytes: *const u8, length: usize, display: u32) -> i32;
     fn rustshot_macos_editor_open(clipboard: bool) -> i32;
     fn rustshot_macos_multiscreen() -> i32;
+    fn rustshot_quick_save_install(root: *const u8, len: usize) -> i32;
+    fn rustshot_quick_save_choose() -> i32;
+    fn rustshot_macos_quick_region(bytes: *const u8, length: usize, display: u32) -> i32;
     fn rustshot_macos_editor_active() -> bool;
 }
 
@@ -135,6 +138,35 @@ pub fn capture_multiscreen() -> Result<(), EditorError> {
     check(unsafe { rustshot_macos_multiscreen() })
 }
 
+/// Bind the folder preference only in an interactive desktop session.
+pub fn install_quick_save(root: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = root.as_os_str().as_bytes();
+    if !root.is_absolute() || root.parent().is_none() || bytes.contains(&0) {
+        return Err("快速保存需要有效的本地数据目录。".into());
+    }
+    match unsafe { rustshot_quick_save_install(bytes.as_ptr(), bytes.len()) } {
+        0 => Ok(()),
+        3 => Err("快速保存已绑定其他数据目录。".into()),
+        _ => Err("当前数据目录无法启用快速保存。".into()),
+    }
+}
+
+pub fn choose_quick_save_folder() -> Result<(), String> {
+    match unsafe { rustshot_quick_save_choose() } {
+        0 => Ok(()),
+        3 => Err("请先完成当前的目录选择。".into()),
+        _ => Err("无法设置快速保存目录，请检查保存权限。".into()),
+    }
+}
+
+pub fn quick_region(bytes: &[u8], display: u32) -> Result<(), EditorError> {
+    if bytes.is_empty() || display == 0 {
+        return Err(EditorError::InvalidImage);
+    }
+    check(unsafe { rustshot_macos_quick_region(bytes.as_ptr(), bytes.len(), display) })
+}
+
 pub fn edit_clipboard() -> Result<(), EditorError> {
     check(unsafe { rustshot_macos_editor_open(true) })
 }
@@ -152,7 +184,19 @@ pub fn recognize_text(bytes: &[u8]) -> Result<String, String> {
 /// Only a successful Vision request may cache a negative result. Missing
 /// engines, corrupt images and interrupted requests must remain retryable.
 pub fn recognize_for_index(bytes: &[u8]) -> Option<String> {
-    read_text(bytes).ok()
+    read_text(bytes).ok().map(index_prefix)
+}
+
+fn index_prefix(mut text: String) -> String {
+    // Match the shared database ceiling without splitting a Unicode scalar.
+    let mut limit = 64 * 1024;
+    if text.len() > limit {
+        while !text.is_char_boundary(limit) {
+            limit -= 1;
+        }
+        text.truncate(limit);
+    }
+    text
 }
 
 fn read_text(bytes: &[u8]) -> Result<String, String> {
@@ -215,6 +259,13 @@ mod tests {
 
     unsafe extern "C" {
         fn rustshot_macos_editor_test() -> bool;
+        fn rustshot_quick_save_test() -> bool;
+    }
+
+    #[test]
+    fn quick_save_keeps_existing_files_and_rejects_unsafe_destinations() {
+        assert!(install_quick_save(std::path::Path::new("./relative")).is_err());
+        assert!(unsafe { rustshot_quick_save_test() });
     }
 
     #[test]
@@ -267,5 +318,7 @@ mod tests {
         }
         assert!(vision_result(0, vec![0xff]).is_err());
         assert!(recognize_for_index(b"corrupt").is_none());
+        let long = "文字".repeat(11000);
+        assert_eq!(index_prefix(long.clone()), &long[..65535]);
     }
 }

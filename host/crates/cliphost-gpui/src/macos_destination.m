@@ -4,6 +4,31 @@
 #include <stdbool.h>
 
 typedef void (*DestinationReply)(void *, int32_t);
+// Bind to the requesting host before reading the tree. Never attach a
+// delayed sheet to another window the user switched to in the meantime.
+static __weak NSWindow *destinationOwner;
+static __weak NSWindow *destinationSheet;
+static uint64_t destinationLease;
+
+bool eaclip_destination_begin(uint64_t lease) {
+    if (!NSThread.isMainThread || !lease || destinationLease) return false;
+    NSWindow *owner = NSApp.keyWindow;
+    if (!owner.visible || owner.attachedSheet) return false;
+    destinationOwner = owner;
+    destinationLease = lease;
+    return true;
+}
+
+void eaclip_destination_close(uint64_t lease) {
+    if (!NSThread.isMainThread || !lease || lease != destinationLease) return;
+    NSWindow *sheet = destinationSheet, *owner = destinationOwner;
+    destinationLease = 0;
+    destinationOwner = nil;
+    destinationSheet = nil;
+    if (owner && sheet) dispatch_async(dispatch_get_main_queue(), ^{
+        if (owner.attachedSheet == sheet) [owner endSheet:sheet returnCode:NSModalResponseCancel];
+    });
+}
 static NSArray<NSNumber *> *matchingRows(NSArray<NSString *> *labels, NSString *text) {
     NSString *query = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     NSMutableArray *rows = [NSMutableArray array];
@@ -126,19 +151,20 @@ static NSArray<NSNumber *> *matchingRows(NSArray<NSString *> *labels, NSString *
     sheet.accessoryView = body;
     sheet.window.initialFirstResponder = self.search;
     [self controlTextDidChange:nil];
+    destinationSheet = sheet.window;
     [sheet beginSheetModalForWindow:window completionHandler:^(NSModalResponse result) {
         [self finish:result == NSAlertFirstButtonReturn ? (int32_t)[self selected] : -1];
     }];
 }
 @end
 
-bool eaclip_pick_destination(const uint8_t *data, size_t length, bool chinese, bool limited,
+bool eaclip_pick_destination(uint64_t lease, const uint8_t *data, size_t length, bool chinese, bool limited,
                              void *context, DestinationReply reply) {
     if (!NSThread.isMainThread || !data || !length || length > 32*1024*1024 || !reply) return false;
     @autoreleasepool {
         @try {
-            NSWindow *owner = NSApp.keyWindow;
-            if (!owner || owner.attachedSheet) return false;
+            NSWindow *owner = destinationOwner;
+            if (!owner || owner != NSApp.keyWindow || owner.attachedSheet || destinationLease != lease) return false;
             NSArray *labels = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:data length:length]
                 options:0 error:NULL];
             if (![labels isKindOfClass:NSArray.class] || !labels.count || labels.count > 20001) return false;
@@ -149,6 +175,7 @@ bool eaclip_pick_destination(const uint8_t *data, size_t length, bool chinese, b
             picker.context = context;
             picker.reply = reply;
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (destinationLease != lease) { [picker finish:-1]; return; }
                 @try { [picker present:owner chinese:chinese limited:limited]; }
                 @catch (NSException *error) { [picker finish:-2]; }
             });

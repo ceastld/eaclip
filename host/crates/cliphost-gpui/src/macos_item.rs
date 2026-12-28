@@ -180,6 +180,11 @@ impl ClipboardPreview {
             host.release_native_context_menu(lease);
             return;
         };
+        if let Err(error) = Picker::begin(lease) {
+            host.release_native_context_menu(lease);
+            self.show_notice(error, cx);
+            return;
+        }
         self.cancel_favorite_hover();
         self.cancel_native_hover();
         self.favorite_lease = Some(lease);
@@ -188,6 +193,13 @@ impl ClipboardPreview {
         let count = ids.len();
         cx.spawn(async move |this, cx| {
             let result: Result<Option<(String, Option<String>)>, String> = async {
+                let stale = || {
+                    tr(
+                        "列表已变化，请重新选择要收藏的记录。",
+                        "The list changed. Select the items again.",
+                    )
+                    .to_owned()
+                };
                 let worker = host.clone();
                 let picker = cx
                     .background_executor()
@@ -201,13 +213,13 @@ impl ClipboardPreview {
                         && host.is_native_clipboard_action_current(&ticket)
                 };
                 if !this.update(cx, |view, cx| valid(view, cx)).unwrap_or(false) {
-                    return Ok(None);
+                    return Err(stale());
                 }
-                let Some(destination) = picker.choose().await? else {
+                let Some(destination) = picker.choose(lease).await? else {
                     return Ok(None);
                 };
                 if !this.update(cx, |view, cx| valid(view, cx)).unwrap_or(false) {
-                    return Ok(None);
+                    return Err(stale());
                 }
                 let worker = host.clone();
                 cx.background_executor()
@@ -215,13 +227,14 @@ impl ClipboardPreview {
                         if !worker.native_context_menu_is_current(lease)
                             || !worker.is_native_clipboard_action_current(&ticket)
                         {
-                            return Ok(None);
+                            return Err(stale());
                         }
                         destination.save(&worker, ids).map(Some)
                     })
                     .await
             }
             .await;
+            Picker::close(lease);
             host.release_native_context_menu(lease);
             let _ = this.update(cx, |this, cx| {
                 if this.favorite_lease == Some(lease) {
@@ -371,11 +384,42 @@ impl ClipboardPreview {
             return false;
         };
         self.cancel_native_hover();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        macos_pin::item_menu(&item.actions, move |action| {
-            let _ = tx.send(action);
-        });
+        let truncated = item.ids.len() == 1
+            && !item.actions.contains(&ItemAction::SplitLines)
+            && self.page.rows.iter().any(|r| {
+                r.item.id == item.id
+                    && r.item.text_length.is_some()
+                    && r.item.summary.ends_with("...")
+            });
         cx.spawn(async move |this, cx| {
+            let mut actions = item.actions.clone();
+            if truncated {
+                let worker = host.clone();
+                let ticket = request.clone();
+                let id = item.id.clone();
+                if cx
+                    .background_executor()
+                    .spawn(async move { worker.macos_can_split_lines(&id, &ticket) })
+                    .await
+                {
+                    actions.push(ItemAction::SplitLines);
+                }
+            }
+            if !host.native_context_menu_is_current(lease)
+                || !host.is_native_clipboard_action_current(&request)
+                || !this
+                    .update(cx, |this, cx| {
+                        this.macos_selection(cx).as_ref() == Some(&item)
+                    })
+                    .unwrap_or(false)
+            {
+                host.release_native_context_menu(lease);
+                return;
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            macos_pin::item_menu(&actions, move |action| {
+                let _ = tx.send(action);
+            });
             let choice = rx.await.ok().flatten();
             if !host.release_native_context_menu(lease)
                 || !host.is_native_clipboard_action_current(&request)

@@ -83,6 +83,20 @@ impl HostState {
         Arc::new(move || host.verify_native_clipboard_action(&request))
     }
 
+    /// A long one-line preview can hide later line breaks. Return only the
+    /// menu capability and keep the full history text off the UI thread.
+    #[cfg(target_os = "macos")]
+    pub fn macos_can_split_lines(&self, id: &str, ticket: &NativeClipboardActionRequest) -> bool {
+        if !self.is_native_clipboard_action_current(ticket) {
+            return false;
+        }
+        let item = self.store().lock().get_clip(id);
+        item.is_ok_and(|item| {
+            is_text_clip_item(item.kind)
+                && item.body_text.as_deref().unwrap_or("").trim().contains(['\r','\n'])
+        }) && self.is_native_clipboard_action_current(ticket)
+    }
+
     /// History Copy preserves the ordinary copy formats and needs no receiver.
     pub fn copy_items_native(
         &self,
@@ -629,6 +643,18 @@ mod tests {
             assert_history_untouched(&f, &[html, text, files]);
             assert!(f.host.inner.lock().window_visible);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_history_checks_line_breaks_beyond_the_preview() {
+        let f = fixture(0);
+        let text = ClipRecord::new_text(format!("{}\nsecond", "图".repeat(1100)), "native-test");
+        insert_history(&f, &text);
+        let request = f.host.capture_native_clipboard_action(None).unwrap();
+        assert!(f.host.macos_can_split_lines(&text.id, &request));
+        assert!(!f.host.macos_can_split_lines("missing", &request));
+        assert_eq!(f.writes.load(Ordering::SeqCst), 0);
     }
 
     #[cfg(target_os = "macos")]

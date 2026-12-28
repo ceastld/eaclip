@@ -71,6 +71,9 @@ mod file_history_host;
 #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
 #[path = "history_ocr.rs"]
 mod history_ocr;
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+#[path = "macos_local_paths.rs"]
+mod macos_local_paths;
 #[path = "reopen_host.rs"]
 mod reopen_host;
 #[cfg(feature = "fusion")]
@@ -17265,6 +17268,10 @@ fn favor_clipboard_options_from(snap: &ClipboardSnapshot) -> Value {
 
 fn favor_from_path(path: &str, parent_id: Option<String>) -> FavorRecord {
     let exists = std::path::Path::new(path).exists();
+    favor_from_path_kind(path, parent_id, exists)
+}
+
+fn favor_from_path_kind(path: &str, parent_id: Option<String>, exists: bool) -> FavorRecord {
     if exists {
         FavorRecord {
             storage_revision: None,

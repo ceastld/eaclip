@@ -4,7 +4,7 @@ use super::{tr, Context, FavoritesEvent, NativeFavoritesView};
 use crate::native_dialog::PathPicker;
 use cliphost_core::host::NativeClipboardActionRequest;
 use gpui::prelude::*;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::{ffi::c_void, future::Future};
 use tokio::sync::oneshot;
 
@@ -114,7 +114,7 @@ fn picked_paths(reply: Value, folder: bool) -> Result<Vec<String>, String> {
     } else {
         serde_json::from_value::<Vec<String>>(reply["paths"].clone()).map_err(|_| invalid())?
     };
-    // HostState::favor_add_paths accepts at most 50 entries. Never silently
+    // Native batches accept at most 50 entries. Never silently
     // drop a tail or send a relative or trimmed path to the wrong location.
     if paths.len() > 50 {
         return Err(tr(
@@ -272,7 +272,7 @@ impl NativeFavoritesView {
                     "ocr" => cx.emit(FavoritesEvent::RecognizeImage(id, ticket)),
                     "add-files" | "add-directories" => match picked {
                         Some(Ok(paths)) if !paths.is_empty() => {
-                            this.add_macos_paths(paths, scope, ticket, cx)
+                            this.add_macos_paths(paths, key == "add-directories", scope, ticket, cx)
                         }
                         Some(Err(error)) => this.error = Some(error),
                         _ => {}
@@ -287,22 +287,19 @@ impl NativeFavoritesView {
     fn add_macos_paths(
         &mut self,
         paths: Vec<String>,
+        directory: bool,
         scope: Scope,
         ticket: NativeClipboardActionRequest,
         cx: &mut Context<Self>,
     ) {
         self.run(true, cx, move |host| {
-            let tree = host.favor_tree()?;
-            if !host.is_native_clipboard_action_current(&ticket)
-                || tree["dragRevision"].as_str() != Some(scope.revision.as_str())
-            {
-                return Err(tr(
-                    "收藏列表已变化，请重新选择。",
-                    "Favorites changed. Select the files again.",
-                )
-                .into());
-            }
-            host.favor_add_paths(&json!({"parentId":scope.folder, "paths":paths}))
+            host.macos_favorite_add_paths(
+                &paths,
+                directory,
+                scope.folder.as_deref(),
+                &scope.revision,
+                &ticket,
+            )
         });
     }
 }
@@ -310,6 +307,7 @@ impl NativeFavoritesView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn keys(row: Option<(&str, bool)>, full_page: bool) -> Vec<&'static str> {
         choices(row, full_page, false)

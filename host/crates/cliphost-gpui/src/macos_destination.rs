@@ -10,7 +10,10 @@ use std::{collections::HashSet, ffi::c_void};
 use tokio::sync::oneshot;
 
 unsafe extern "C" {
+    fn eaclip_destination_begin(lease: u64) -> bool;
+    fn eaclip_destination_close(lease: u64);
     fn eaclip_pick_destination(
+        lease: u64,
         data: *const u8,
         length: usize,
         chinese: bool,
@@ -41,6 +44,18 @@ fn unavailable() -> String {
 }
 
 impl Picker {
+    pub(crate) fn begin(lease: u64) -> Result<(), String> {
+        if unsafe { eaclip_destination_begin(lease) } {
+            Ok(())
+        } else {
+            Err(unavailable())
+        }
+    }
+
+    pub(crate) fn close(lease: u64) {
+        unsafe { eaclip_destination_close(lease) }
+    }
+
     pub(crate) fn load(host: &HostState) -> Result<Self, String> {
         Choices::parse(&host.favorite_save_choices()?).map(Self::from_choices)
     }
@@ -98,7 +113,7 @@ impl Picker {
 
     /// Called on the AppKit thread only after the original selection and
     /// menu ticket are checked again. The sheet never receives item content.
-    pub(crate) async fn choose(self) -> Result<Option<Destination>, String> {
+    pub(crate) async fn choose(self, lease: u64) -> Result<Option<Destination>, String> {
         extern "C" fn complete(context: *mut c_void, index: i32) {
             // SAFETY: ownership transfers on successful enqueue. Otherwise
             // the caller completes exactly once below.
@@ -111,6 +126,7 @@ impl Picker {
         // AppKit parses the JSON synchronously, then holds only the reply.
         if !unsafe {
             eaclip_pick_destination(
+                lease,
                 data.as_ptr(),
                 data.len(),
                 !is_english(),
