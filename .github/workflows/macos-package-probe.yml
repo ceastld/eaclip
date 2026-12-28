@@ -8,6 +8,10 @@ on:
       - '.github/workflows/macos-package-probe.yml'
       - 'host/scripts/verify_macos_release.py'
       - 'host/scripts/macos_release_bundle.py'
+      - 'host/crates/cliphost-core/src/macos_clipboard.m'
+      - 'host/crates/cliphost-core/build.rs'
+      - 'host/crates/cliphost-gpui/build.rs'
+      - 'host/crates/rustshot/build.rs'
   workflow_dispatch:
 
 permissions:
@@ -47,5 +51,14 @@ jobs:
           fi
       - name: Test release safeguards without signing credentials
         run: python3 -B -m unittest discover -s scripts -p 'test_macos*py'
+      - name: Check optimized clipboard permission gate before the full link
+        run: |
+          xcrun clang -Os -fobjc-arc -fblocks -c crates/cliphost-core/src/macos_clipboard.m \
+            -o "$RUNNER_TEMP/macos_clipboard.o"
+          xcrun nm -u "$RUNNER_TEMP/macos_clipboard.o" > "$RUNNER_TEMP/undefined.txt"
+          if grep -F '__isPlatformVersionAtLeast' "$RUNNER_TEMP/undefined.txt"; then
+            echo 'Release clipboard code still depends on the unavailable Clang helper.' >&2
+            exit 1
+          fi
       - name: Build the optimized app with RustShot and verify the disposable DMG
         run: python3 -B scripts/verify_macos_release.py

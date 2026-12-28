@@ -68,28 +68,35 @@ static bool includeSources(NSArray<NSPasteboardItem *> *items, void *context, Ea
 }
 
 static bool allowed(NSPasteboard *board, void *request, EaSink emit) {
-    if (@available(macOS 15.4, *)) {
+    // The Rust Release linker does not supply Clang's availability-check
+    // runtime. Use Foundation and verify selector support before touching
+    // the 15.4 policy. On newer systems an old SDK must fail closed.
+    NSOperatingSystemVersion firstPolicyVersion = {15, 4, 0};
+    if (![NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:firstPolicyVersion]) return true;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150400
-        NSPasteboardAccessBehavior policy = board.accessBehavior;
-        if (policy == NSPasteboardAccessBehaviorAlwaysAllow) return true;
-        if (!request || (policy != NSPasteboardAccessBehaviorDefault &&
-                         policy != NSPasteboardAccessBehaviorAsk)) return false;
-        // Only a direct enable action may prompt. Discard this initial value;
-        // temporary permission is insufficient for unattended monitoring.
-        NSInteger version = board.changeCount;
-        NSArray<NSPasteboardItem *> *items = eligibleItems(board);
-        if (!includeSources(items, request, emit)) return false;
-        NSPasteboardItem *item = items.firstObject;
-        if ([item.types containsObject:NSPasteboardTypeString] &&
-            board.changeCount == version && board.accessBehavior == policy) {
-            (void)[item stringForType:NSPasteboardTypeString];
-        }
-        return board.accessBehavior == NSPasteboardAccessBehaviorAlwaysAllow;
-#else
-        return false;
-#endif
+    if (![board respondsToSelector:@selector(accessBehavior)]) return false;
+    // Clang does not infer availability from NSProcessInfo.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+    NSPasteboardAccessBehavior policy = board.accessBehavior;
+    if (policy == NSPasteboardAccessBehaviorAlwaysAllow) return true;
+    if (!request || (policy != NSPasteboardAccessBehaviorDefault &&
+                     policy != NSPasteboardAccessBehaviorAsk)) return false;
+    // Only a direct enable action may prompt. Discard this initial value;
+    // temporary permission is insufficient for unattended monitoring.
+    NSInteger version = board.changeCount;
+    NSArray<NSPasteboardItem *> *items = eligibleItems(board);
+    if (!includeSources(items, request, emit)) return false;
+    NSPasteboardItem *item = items.firstObject;
+    if ([item.types containsObject:NSPasteboardTypeString] &&
+        board.changeCount == version && board.accessBehavior == policy) {
+        (void)[item stringForType:NSPasteboardTypeString];
     }
-    return true;
+    return board.accessBehavior == NSPasteboardAccessBehaviorAlwaysAllow;
+#pragma clang diagnostic pop
+#else
+    return false;
+#endif
 }
 
 int64_t eaclip_clipboard_version(void *request, EaSink emit) {
