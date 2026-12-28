@@ -200,6 +200,14 @@ impl Payload {
                 Some((self.snapshot.text.take().unwrap_or(body), html))
             });
         if let Some((body, html)) = rich {
+            // AppKit can synthesize a string representation of a rich-only
+            // copy using U+2028 or U+2029. Normalize only its rich-text
+            // projection. Standalone plain text stays byte-for-byte intact.
+            let body = if body.contains(['\u{2028}', '\u{2029}']) {
+                body.replace(['\u{2028}', '\u{2029}'], "\n")
+            } else {
+                body
+            };
             // Keep rich text in the existing CF_HTML schema. The Windows IM
             // upgrade can follow local <img> paths and must not run on Mac.
             let mut item = ClipRecord::new_text(body, source);

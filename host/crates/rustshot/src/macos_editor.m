@@ -229,6 +229,8 @@ static id rseDecode(NSData *bytes) {
 @property NSPoint anchor;
 @property RSETool tool;
 @property uint32_t displayID;
+@property CGFloat zoom;
+@property NSPoint focusFraction;
 @property BOOL moving, selecting, working, overlay, saving, scrolling;
 @end
 
@@ -270,6 +272,29 @@ static NSString *rseRecognize(id pixels, BOOL codes) {
     return [lines componentsJoinedByString:@"\n"];
 }
 
+// The history worker passes a bounded, already authorized image. No paths,
+// network access, window creation, or pasteboard staging are needed.
+typedef void (*RSEByteSink)(void *, const uint8_t *, size_t);
+int rustshot_macos_recognize_text(const uint8_t *bytes, size_t length, void *context, RSEByteSink sink) {
+    if (NSThread.isMainThread || !sink || !context) return 4;
+    if (!bytes || !length || length > rseLimit) return 1;
+    @autoreleasepool {
+        @try {
+            id image = rseDecode([NSData dataWithBytes:bytes length:length]);
+            if (!image) return 1;
+            NSString *text = rseRecognize(image,NO);
+            if (!text) return 4;
+            if (![text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length)
+                return 2;
+            if (text.length > 100 * 1024) return 3;
+            NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding];
+            if (!data.length) return 4;
+            sink(context,data.bytes,data.length);
+            return 0;
+        } @catch (NSException *exception) { return 4; }
+    }
+}
+
 static BOOL rseCopyString(NSString *text) {
     @try {
         NSPasteboard *board = NSPasteboard.generalPasteboard;
@@ -296,15 +321,65 @@ static BOOL rseCopyString(NSString *text) {
     CGImageRef image = (__bridge CGImageRef)self.source;
     return NSMakeRect(0, 0, CGImageGetWidth(image), CGImageGetHeight(image));
 }
-- (NSRect)frameForImage {
+- (NSRect)viewport {
     NSRect b = self.bounds;
     if (!self.overlay) {
         b = NSInsetRect(b, 12, 12);
         b.size.height -= NSHeight(self.bar.frame) + 32;
     }
-    NSRect f = self.full;
+    return b;
+}
+- (NSRect)fittedFrame {
+    NSRect b = self.viewport, f = self.full;
     return rseRect(rustshot_editor_fit((RSEFrame){b.origin.x,b.origin.y,b.size.width,b.size.height},
                                        NSWidth(f), NSHeight(f)));
+}
+- (NSRect)frameForImage {
+    NSRect fit = self.fittedFrame, view = self.viewport;
+    if (self.overlay || self.zoom <= 0 || NSIsEmptyRect(fit)) return fit;
+    CGFloat w = NSWidth(fit)*self.zoom, h = NSHeight(fit)*self.zoom;
+    CGFloat x = NSMidX(view)-self.focusFraction.x*w;
+    CGFloat y = NSMidY(view)-self.focusFraction.y*h;
+    x = w <= NSWidth(view) ? NSMidX(view)-w/2 : MAX(NSMaxX(view)-w,MIN(NSMinX(view),x));
+    y = h <= NSHeight(view) ? NSMidY(view)-h/2 : MAX(NSMaxY(view)-h,MIN(NSMinY(view),y));
+    return NSMakeRect(x,y,w,h);
+}
+- (CGFloat)pixelZoom {
+    // One source pixel to one backing pixel, including Retina windows.
+    return NSWidth(self.full) / (MAX(1,NSWidth(self.fittedFrame))*MAX(1,self.window.backingScaleFactor));
+}
+- (void)zoomTo:(CGFloat)zoom at:(NSPoint)point {
+    if (self.overlay || self.selecting || self.draft || self.working || !isfinite(zoom)) return;
+    NSRect from = self.frameForImage, v = self.viewport;
+    if (NSIsEmptyRect(from) || NSIsEmptyRect(v)) return;
+    CGFloat z = MAX(MIN(1,self.pixelZoom),MIN(MAX(8,self.pixelZoom*12),zoom));
+    CGFloat width = NSWidth(self.fittedFrame)*z, height = NSHeight(self.fittedFrame)*z;
+    // Keep the pixel under the gesture stationary, unless an edge is clamped.
+    point.x = MAX(NSMinX(from),MIN(NSMaxX(from),point.x));
+    point.y = MAX(NSMinY(from),MIN(NSMaxY(from),point.y));
+    self.focusFraction = NSMakePoint((point.x-NSMinX(from))/NSWidth(from)+(NSMidX(v)-point.x)/width,
+                                     (point.y-NSMinY(from))/NSHeight(from)+(NSMidY(v)-point.y)/height);
+    self.zoom = z;
+    self.hint.stringValue = [NSString stringWithFormat:@"%.0f%%    滚动平移    ⌘0 适合窗口    ⌘1 原始像素",100*z/self.pixelZoom];
+    self.needsDisplay = YES;
+}
+- (void)magnifyWithEvent:(NSEvent *)event {
+    [self zoomTo:self.zoom*(1+event.magnification) at:[self convertPoint:event.locationInWindow fromView:nil]];
+}
+- (void)scrollWheel:(NSEvent *)event {
+    if (self.overlay || self.selecting || self.draft || self.working) return;
+    CGFloat unit = event.hasPreciseScrollingDeltas ? 1 : 14;
+    CGFloat dx = event.scrollingDeltaX*unit, dy = event.scrollingDeltaY*unit;
+    if (event.modifierFlags & NSEventModifierFlagCommand) {
+        [self zoomTo:self.zoom*exp(MAX(-1.,MIN(1.,dy/180.))) at:[self convertPoint:event.locationInWindow fromView:nil]];
+        return;
+    }
+    NSRect from = self.frameForImage, v = self.viewport;
+    if (NSIsEmptyRect(from)) return;
+    if (NSHeight(from) <= NSHeight(v) && NSWidth(from) > NSWidth(v) && !dx) dx = dy;
+    self.focusFraction = NSMakePoint((NSMidX(v)-NSMinX(from)-dx)/NSWidth(from),
+                                     (NSMidY(v)-NSMinY(from)-dy)/NSHeight(from));
+    self.needsDisplay = YES;
 }
 - (CGFloat)scale { return NSWidth(self.frameForImage) / NSWidth(self.full); }
 - (NSRect)screenSelection {
@@ -324,6 +399,8 @@ static BOOL rseCopyString(NSString *text) {
     return ((CGFloat[]){2, 4, 8, 14})[self.weightIndex];
 }
 - (void)configure {
+    self.zoom = 1;
+    self.focusFraction = NSMakePoint(.5,.5);
     self.marks = [NSMutableArray array];
     self.undone = [NSMutableArray array];
     self.palette = @[NSColor.systemRedColor, NSColor.systemOrangeColor, NSColor.systemYellowColor,
@@ -428,6 +505,7 @@ static BOOL rseCopyString(NSString *text) {
     NSRect b = self.frameForImage;
     if (NSIsEmptyRect(b)) return;
     CGContextRef c = NSGraphicsContext.currentContext.CGContext;
+    CGContextClipToRect(c,self.viewport);
     CGContextSaveGState(c);
     CGContextClipToRect(c, b);
     CGContextTranslateCTM(c, b.origin.x, b.origin.y);
@@ -459,6 +537,7 @@ static BOOL rseCopyString(NSString *text) {
 }
 - (void)mouseDown:(NSEvent *)event {
     if (self.working || self.draft || self.selecting) return;
+    if (!NSPointInRect([self convertPoint:event.locationInWindow fromView:nil],self.viewport)) return;
     NSPoint p = [self point:event];
     NSRect s = self.selection;
     if (self.tool == RSESelect || NSIsEmptyRect(s)) {
@@ -749,6 +828,13 @@ static BOOL rseCopyString(NSString *text) {
     if (self.window.attachedSheet || !(event.modifierFlags & NSEventModifierFlagCommand))
         return [super performKeyEquivalent:event];
     NSString *k = event.charactersIgnoringModifiers.lowercaseString;
+    if (!self.overlay && [@[@"0",@"1",@"=",@"+",@"-"] containsObject:k]) {
+        NSRect v = self.viewport;
+        CGFloat z = [k isEqualToString:@"0"] ? 1 : [k isEqualToString:@"1"] ? self.pixelZoom :
+            self.zoom * ([k isEqualToString:@"-"] ? .8 : 1.25);
+        [self zoomTo:z at:NSMakePoint(NSMidX(v),NSMidY(v))];
+        return YES;
+    }
     if ([k isEqualToString:@"a"]) {
         if (!self.working && !self.draft && !self.selecting) { self.selection = self.full; [self refresh]; }
     } else if ([k isEqualToString:@"z"]) [self invoke:event.modifierFlags & NSEventModifierFlagShift ? RSERedo : RSEUndo];
@@ -967,6 +1053,35 @@ bool rustshot_macos_editor_test(void) {
 
 #ifdef RUSTSHOT_SMOKE
 extern bool rustshot_scroll_check(void);
+bool rustshot_ocr_fixture(void *context, RSEByteSink sink, bool list) {
+    @autoreleasepool {
+        size_t w = list ? 592 : 900, h = list ? 2938 : 210;
+        CGContextRef ctx = rseBitmap(w,h);
+        if (!ctx) return false;
+        CGContextSetRGBFillColor(ctx,1,1,1,1);
+        CGContextFillRect(ctx,CGRectMake(0,0,w,h));
+        id source = CFBridgingRelease(CGBitmapContextCreateImage(ctx));
+        CGContextRelease(ctx);
+        if (!source) return false;
+        NSMutableArray *marks = [NSMutableArray array];
+        NSArray *labels = @[@"文字记录", @"图片标注", @"Clipboard", @"笔记", @"屏幕截图", @"Sample text"];
+        for (int i = 0; i < (list ? 67 : 1); i++) {
+            RSEMark *mark = [RSEMark new];
+            mark.tool = RSEText;
+            mark.start = list ? NSMakePoint(21+(i*43)%51,12+i*43+(i*13)%7) : NSMakePoint(45,55);
+            mark.colour = NSColor.blackColor;
+            mark.label = list ? [NSString stringWithFormat:@"%02d   %@    #%06d",i,
+                labels[i%labels.count],(i*73129)%1000000] : @"SAMPLE 4286";
+            mark.weight = list ? 4 : 16;
+            [marks addObject:mark];
+        }
+        id rendered = rseRender((__bridge CGImageRef)source,CGRectMake(0,0,w,h),marks);
+        NSData *png = rseEncode(rendered);
+        if (!png.length) return false;
+        sink(context,png.bytes,png.length);
+        return true;
+    }
+}
 // AppKit requires the real process main thread. Exercise the production canvas
 // offscreen without ordering a window, asking for permissions or touching a board.
 int rustshot_macos_canvas_smoke(void) {
@@ -986,6 +1101,15 @@ int rustshot_macos_canvas_smoke(void) {
             [canvas configure];
             [canvas layoutSubtreeIfNeeded];
             if (canvas.bar.subviews.count != RSECancel-1 || NSIsEmptyRect(canvas.frameForImage)) return 3;
+            NSRect fit = canvas.frameForImage;
+            NSPoint focus = NSMakePoint(NSMidX(fit),NSMidY(fit)-12);
+            [canvas zoomTo:3 at:focus];
+            NSRect magnified = canvas.frameForImage;
+            if (fabs(NSWidth(magnified)-3*NSWidth(fit)) > .01 ||
+                fabs((focus.y-NSMinY(magnified))/3 - (focus.y-NSMinY(fit))) > .01) return 13;
+            [canvas zoomTo:1 at:focus];
+            if (fabs(NSMidX(canvas.frameForImage)-NSMidX(fit)) > .01 ||
+                fabs(NSMidY(canvas.frameForImage)-NSMidY(fit)) > .01) return 14;
             for (NSButton *button in canvas.bar.subviews) {
                 if (!NSContainsRect(canvas.bar.bounds,button.frame)) return 4;
                 if (button.tag >= RSEColour) continue;

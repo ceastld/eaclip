@@ -37,6 +37,7 @@ unsafe extern "C" {
     fn rustshot_macos_pin_text(bytes: *const u8, len: usize) -> i32;
     fn rustshot_macos_pin_clipboard() -> i32;
     fn rustshot_macos_pin_command(command: i32) -> i32;
+    fn rustshot_macos_pin_busy() -> bool;
     fn rustshot_macos_pin_menu(
         actions: u32,
         context: *mut std::ffi::c_void,
@@ -50,6 +51,11 @@ unsafe extern "C" {
     fn rustshot_macos_pin_test_tools() -> bool;
     #[cfg(test)]
     fn rustshot_macos_pin_test_text() -> bool;
+}
+
+/// Main thread only. A pending text edit or file write must finish before quit.
+pub fn is_busy() -> bool {
+    unsafe { rustshot_macos_pin_busy() }
 }
 
 fn check(status: i32) -> Result<(), PinError> {
@@ -135,6 +141,7 @@ pub enum ItemAction {
     ToggleTop = 256,
     Delete = 512,
     Favorite = 1024,
+    Recognize = 2048,
 }
 
 /// The host retains the original list lease until a choice or cancellation.

@@ -186,6 +186,18 @@ unsafe extern "C" fn rustshot_scroll_push(
 }
 
 #[no_mangle]
+unsafe extern "C" fn rustshot_scroll_current(raw: *const Session, out: *mut Progress) -> bool {
+    let (Some(session), Some(out)) = (unsafe { raw.as_ref() }, unsafe { out.as_mut() }) else {
+        return false;
+    };
+    let Some(progress) = session.progress() else {
+        return false;
+    };
+    *out = progress;
+    true
+}
+
+#[no_mangle]
 unsafe extern "C" fn rustshot_scroll_undo(raw: *mut Session, out: *mut Progress) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
         let session = unsafe { raw.as_mut()? };
@@ -198,7 +210,16 @@ unsafe extern "C" fn rustshot_scroll_undo(raw: *mut Session, out: *mut Progress)
     .is_ok_and(|result| result.is_some())
 }
 
-type Sink = unsafe extern "C" fn(*mut c_void, *const u8, u32, u32);
+type Sink = unsafe extern "C" fn(*mut c_void, *const u8, u32, u32, *mut c_void);
+
+#[no_mangle]
+unsafe extern "C" fn rustshot_scroll_release_pixels(owner: *mut c_void) {
+    if !owner.is_null() {
+        // The CoreGraphics provider holds an independent image, never a
+        // reference into the session. Its release callback can run anywhere.
+        drop(unsafe { Box::from_raw(owner.cast::<Vec<u8>>()) });
+    }
+}
 
 #[no_mangle]
 unsafe extern "C" fn rustshot_scroll_render(
@@ -210,12 +231,15 @@ unsafe extern "C" fn rustshot_scroll_render(
     catch_unwind(AssertUnwindSafe(|| {
         let session = unsafe { raw.as_ref()? };
         let image = if full {
-            session.stitcher.as_ref()?.image()
+            session.stitcher.as_ref()?.try_image()?
         } else {
             session.thumbnail()?
         };
-        // The sink copies synchronously and cannot reenter the engine.
-        unsafe { sink(context, image.bgra.as_ptr(), image.width, image.height) };
+        // Transfer the Vec without a second allocation of up to 128 MB.
+        // All native failure paths release the owner exactly once too.
+        let pixels = image.bgra.as_ptr();
+        let owner = Box::into_raw(Box::new(image.bgra)).cast();
+        unsafe { sink(context, pixels, image.width, image.height, owner) };
         Some(())
     }))
     .is_ok_and(|result| result.is_some())
@@ -286,6 +310,9 @@ mod tests {
                 ),
                 (ow, oh, 150, 280, 1)
             );
+            let mut paused = Progress::default();
+            assert!(unsafe { rustshot_scroll_current(raw, &mut paused) });
+            assert_eq!(paused.offset, progress.offset);
             let image = unsafe { &*raw }.stitcher.as_ref().unwrap().image();
             assert_eq!(image.bgra, pixels(ow, oh, 0, horizontal, 0));
             let thumb = unsafe { &*raw }.thumbnail().unwrap();
@@ -301,6 +328,46 @@ mod tests {
             assert_eq!(progress.undo, 0);
             unsafe { rustshot_scroll_destroy(raw) };
         }
+    }
+
+    #[test]
+    fn rendered_pixels_outlive_the_stitcher_and_preserve_row_order() {
+        struct Export {
+            pixels: *const u8,
+            len: usize,
+            owner: *mut c_void,
+        }
+        unsafe extern "C" fn retain(
+            ctx: *mut c_void,
+            pixels: *const u8,
+            w: u32,
+            h: u32,
+            owner: *mut c_void,
+        ) {
+            unsafe {
+                ctx.cast::<Export>().write(Export {
+                    pixels,
+                    len: (w * h * 4) as usize,
+                    owner,
+                })
+            };
+        }
+        let raw = rustshot_scroll_create(65, 142, false, true);
+        let mut state = Progress::default();
+        let bytes = pixels(65, 142, 0, false, 8);
+        assert_eq!(
+            unsafe {
+                rustshot_scroll_push(raw, bytes.as_ptr(), bytes.len(), 268, 65, 142, &mut state)
+            },
+            0
+        );
+        let mut export = std::mem::MaybeUninit::<Export>::uninit();
+        assert!(unsafe { rustshot_scroll_render(raw, true, export.as_mut_ptr().cast(), retain) });
+        unsafe { rustshot_scroll_destroy(raw) };
+        let result = unsafe { export.assume_init() };
+        let output = unsafe { std::slice::from_raw_parts(result.pixels, result.len) };
+        assert_eq!(output, pixels(65, 142, 0, false, 0));
+        unsafe { rustshot_scroll_release_pixels(result.owner) };
     }
 
     #[test]

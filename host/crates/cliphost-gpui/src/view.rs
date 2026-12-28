@@ -1637,7 +1637,7 @@ impl ClipboardPreview {
     #[cfg(all(target_os = "macos", feature = "fusion"))]
     fn macos_tool_in_use() -> bool {
         rustshot::macos_record::is_busy() || rustshot::macos_image_tools::is_busy()
-            || rustshot::macos_editor::is_active()
+            || rustshot::macos_editor::is_active() || rustshot::macos_pin::is_busy()
     }
 
     fn request_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {

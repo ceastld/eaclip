@@ -13,6 +13,7 @@ on:
       - 'host/crates/cliphost-core/build.rs'
       - 'host/crates/cliphost-gpui/build.rs'
       - 'host/crates/rustshot/build.rs'
+      - 'host/crates/rustshot/src/macos_*.m'
   workflow_dispatch:
 
 permissions:

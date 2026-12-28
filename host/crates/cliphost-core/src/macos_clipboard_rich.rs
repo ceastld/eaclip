@@ -40,6 +40,13 @@ struct Runs {
 
 impl Runs {
     fn push(&mut self, style: Style, unit: u16) {
+        // NSAttributedString can represent a soft break with a Unicode line
+        // separator and a hard break with a paragraph separator. Match the
+        // searchable text produced by <br>, RTF line and RTF par.
+        let unit = match unit {
+            0x2028 | 0x2029 => 10,
+            value => value,
+        };
         if self.invalid || self.units.len() >= MAX_TEXT_UTF16 || unit == 0 {
             self.invalid = true;
             return;

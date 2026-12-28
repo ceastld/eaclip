@@ -21,6 +21,10 @@ fn macos_html_projects_visible_selection_without_loading_resources() {
 #[test]
 fn macos_rtf_handles_codepages_unicode_and_ignores_objects_and_hidden_data() {
     assert_eq!(
+        from_rtf(br"{\rtf1 a\u8232?b\u8233?c}").unwrap().0,
+        "a\nb\nc"
+    );
+    assert_eq!(
         from_rtf(br"{\rtf1\ansi\ansicpg936 \'d6\'d0\'ce\'c4}")
             .unwrap()
             .0,

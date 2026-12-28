@@ -12,6 +12,7 @@ struct Selected {
     id: String,
     ids: Vec<String>,
     favorite: bool,
+    folder: String,
     actions: Vec<ItemAction>,
     generation: u64,
     session: u64,
@@ -57,6 +58,7 @@ fn menu_actions(rows: &[(&str, bool)], favorite: bool) -> Vec<ItemAction> {
         actions.push(Pin);
         if visual == Some(true) {
             actions.push(Annotate);
+            actions.push(Recognize);
         }
     }
     if !favorite {
@@ -95,10 +97,16 @@ impl ClipboardPreview {
         {
             return None;
         }
-        let (id, ids, actions, generation) = if self.favorites_active {
+        let (id, ids, actions, generation, folder) = if self.favorites_active {
             let (item, generation) = self.favorites.as_ref()?.read(cx).macos_selected(cx)?;
             let actions = menu_actions(&[(&item.kind, false)], true);
-            (&item.id, vec![item.id.clone()], actions, generation)
+            (
+                &item.id,
+                vec![item.id.clone()],
+                actions,
+                generation,
+                item.parent_id.clone(),
+            )
         } else {
             if self.loading
                 || self.page_generation != self.generation
@@ -131,6 +139,7 @@ impl ClipboardPreview {
                 ids,
                 menu_actions(&rows, false),
                 self.generation,
+                String::new(),
             )
         };
         if id.is_empty() || actions.is_empty() {
@@ -140,10 +149,27 @@ impl ClipboardPreview {
             id: id.clone(),
             ids,
             favorite: self.favorites_active,
+            folder,
             actions,
             generation,
             session: self.native_session,
         })
+    }
+
+    pub(super) fn macos_ocr_selection(
+        &self,
+        id: &str,
+        favorite: bool,
+        cx: &gpui::App,
+    ) -> Option<(u64, String)> {
+        let item = self.macos_selection(cx)?;
+        if item.favorite != favorite
+            || item.id != id
+            || !item.actions.contains(&ItemAction::Recognize)
+        {
+            return None;
+        }
+        Some((item.generation, item.folder))
     }
 
     pub(super) fn open_macos_item_menu(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
@@ -206,6 +232,13 @@ impl ClipboardPreview {
                     }
                     ItemAction::Pin => this.macos_edit_selected(true, cx),
                     ItemAction::Annotate => this.macos_edit_selected(false, cx),
+                    ItemAction::Recognize => {
+                        if this.image_ocr_pending.is_some() {
+                            return;
+                        }
+                        this.action_reply_sequence = this.action_reply_sequence.wrapping_add(1);
+                        this.recognize_image(item.id, item.favorite, request, cx)
+                    }
                     ItemAction::Edit => this.run_menu_action("edit", item.ids, cx),
                     ItemAction::Favorite => this.favorite_save_invoked(item.id, None, None, cx),
                     ItemAction::MoveToTop | ItemAction::Unpin | ItemAction::ToggleTop => {
@@ -307,7 +340,7 @@ mod tests {
         );
         assert_eq!(
             menu_actions(&[image], false),
-            [Copy, Pin, Annotate, Edit, Favorite, Unpin, Delete]
+            [Copy, Pin, Annotate, Recognize, Edit, Favorite, Unpin, Delete]
         );
         assert_eq!(
             menu_actions(&[text, ("TextClipItem", true)], false),
@@ -318,16 +351,18 @@ mod tests {
             [Copy, CopyReversed, Favorite, ToggleTop, Delete]
         );
         assert!(!menu_actions(&[files], false).contains(&Pin));
+        assert!(!menu_actions(&[image, image], false).contains(&Recognize));
+        assert!(!menu_actions(&[files], false).contains(&Recognize));
         assert!(menu_actions(&[], false).is_empty());
     }
 
     #[test]
-    fn favorites_keep_only_the_existing_single_item_actions() {
+    fn favorites_offer_recognition_only_for_a_single_image() {
         use ItemAction::*;
         assert_eq!(menu_actions(&[("Text", false)], true), [Copy, Pin]);
         assert_eq!(
             menu_actions(&[("Image", false)], true),
-            [Copy, Pin, Annotate]
+            [Copy, Pin, Annotate, Recognize]
         );
         assert!(menu_actions(&[("File", false)], true).is_empty());
         assert!(menu_actions(&[("Text", false), ("Text", false)], true).is_empty());

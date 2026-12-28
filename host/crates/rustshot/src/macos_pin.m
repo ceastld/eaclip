@@ -230,6 +230,13 @@ static NSString *pinHex(CGImageRef image, size_t x, size_t y) {
 - (void)arrange:(NSMenuItem *)sender;
 @end
 
+// A save panel or text editor can own a pending change even if the original
+// pin is closed. Count operations on the AppKit thread through file completion.
+static NSUInteger pendingPinEdits;
+bool rustshot_macos_pin_busy(void) {
+    return NSThread.isMainThread && pendingPinEdits != 0;
+}
+
 static RSPinShelf *shelf(void) {
     // All entry points and AppKit callbacks are confined to the main thread.
     static RSPinShelf *instance;
@@ -563,17 +570,25 @@ static BOOL validPinText(NSString *text) {
     NSData *data = self.png ?: [self.text dataUsingEncoding:NSUTF8StringEncoding];
     __weak RSPinPanel *owner = self;
     [NSApp activateIgnoringOtherApps:YES];
+    pendingPinEdits++;
+    self.working = YES;
     [save beginWithCompletionHandler:^(NSModalResponse result) {
-        if (result != NSModalResponseOK || !owner || ![shelf().pins containsObject:owner]) return;
         NSURL *destination = save.URL;
-        if (!destination.isFileURL) return;
+        if (result != NSModalResponseOK || !owner || ![shelf().pins containsObject:owner] ||
+            !destination.isFileURL) {
+            owner.working = NO;
+            pendingPinEdits--;
+            return;
+        }
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSError *error = nil;
-            if (![data writeToURL:destination options:NSDataWritingAtomic error:&error]) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [shelf() report:error.localizedDescription ?: label(@"未能保存副本。", @"Unable to save the copy.")];
-                });
-            }
+            BOOL saved = [data writeToURL:destination options:NSDataWritingAtomic error:&error];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                owner.working = NO;
+                pendingPinEdits--;
+                if (!saved) [shelf() report:error.localizedDescription ?:
+                    label(@"未能保存副本。", @"Unable to save the copy.")];
+            });
         });
     }];
 }
@@ -636,7 +651,9 @@ static BOOL validPinText(NSString *text) {
     alert.window.initialFirstResponder = input;
     __weak RSPinPanel *owner = self;
     self.working = YES;
+    pendingPinEdits++;
     [alert beginSheetModalForWindow:shelf().manager completionHandler:^(NSModalResponse result) {
+        pendingPinEdits--;
         RSPinPanel *pin = owner;
         if (!pin || ![shelf().pins containsObject:pin]) return;
         pin.working = NO;
@@ -1211,6 +1228,7 @@ bool rustshot_macos_pin_menu(uint32_t actions, void *context, PinMenuReply reply
                 add(16, @"按选择顺序倒序复制", @"Copy in Reverse Selection Order");
                 add(2, @"贴到屏幕", @"Pin to Screen");
                 add(4, @"标注图片…", @"Annotate Image…");
+                add(2048, @"识别文字并收藏…", @"Recognize Text and Save to Favorites…");
                 if (menu.numberOfItems && (actions & 512)) [menu addItem:NSMenuItem.separatorItem];
                 add(32, @"编辑内容…", @"Edit Content…");
                 add(1024, @"收藏到总目录", @"Save to Favorites");

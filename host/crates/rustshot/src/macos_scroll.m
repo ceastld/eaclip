@@ -10,12 +10,14 @@
 #include <math.h>
 
 typedef struct { uint32_t width, height, offset, length, undo; } RSSProgress;
-typedef void (*RSSSink)(void *, const uint8_t *, uint32_t, uint32_t);
+typedef void (*RSSSink)(void *, const uint8_t *, uint32_t, uint32_t, void *);
 extern void *rustshot_scroll_create(uint32_t, uint32_t, bool, bool);
 extern int rustshot_scroll_push(void *, const uint8_t *, size_t, size_t, uint32_t, uint32_t, RSSProgress *);
 extern bool rustshot_scroll_render(void *, bool, void *, RSSSink);
 extern bool rustshot_scroll_undo(void *, RSSProgress *);
+extern bool rustshot_scroll_current(const void *, RSSProgress *);
 extern void rustshot_scroll_destroy(void *);
+extern void rustshot_scroll_release_pixels(void *);
 
 static int rssRead(void *engine, CVPixelBufferRef buffer, RSSProgress *progress) {
     if (!engine || !buffer || CVPixelBufferIsPlanar(buffer) ||
@@ -28,13 +30,18 @@ static int rssRead(void *engine, CVPixelBufferRef buffer, RSSProgress *progress)
     return result;
 }
 
-static void rssPixels(void *context, const uint8_t *bytes, uint32_t width, uint32_t height) {
-    if (!width || !height || (uint64_t)width*height > 32000000) return;
-    CFDataRef copy = CFDataCreate(NULL, bytes, (CFIndex)width*height*4);
-    if (!copy) return;
-    CGDataProviderRef provider = CGDataProviderCreateWithCFData(copy);
-    CFRelease(copy);
-    if (!provider) return;
+static void rssRelease(void *owner, const void *bytes, size_t length) {
+    (void)bytes;
+    (void)length;
+    rustshot_scroll_release_pixels(owner);
+}
+static void rssPixels(void *context, const uint8_t *bytes, uint32_t width, uint32_t height, void *owner) {
+    if (!width || !height || (uint64_t)width*height > 32000000) {
+        rustshot_scroll_release_pixels(owner);
+        return;
+    }
+    CGDataProviderRef provider = CGDataProviderCreateWithData(owner,bytes,(size_t)width*height*4,rssRelease);
+    if (!provider) { rustshot_scroll_release_pixels(owner); return; }
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGImageRef image = CGImageCreate(width,height,8,32,width*4,space,
         kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst,provider,NULL,false,
@@ -98,7 +105,7 @@ static NSRect rssGlobalRect(CGRect selection, CGSize pixels, NSRect screen) {
 
 typedef void (^RSSCompletion)(id, NSString *);
 @interface RSSSession : NSObject <SCStreamOutput, SCStreamDelegate>
-@property(nonatomic, strong) SCStream *stream;
+@property(atomic, strong) SCStream *stream;
 @property(nonatomic, strong) NSPanel *panel, *outline;
 @property(nonatomic, strong) RSSPreview *preview;
 @property(nonatomic, strong) NSTextField *status, *size;
@@ -109,7 +116,10 @@ typedef void (^RSSCompletion)(id, NSString *);
 @property(nonatomic) CGSize pixels;
 @property(nonatomic) uint32_t displayID;
 @property(atomic) BOOL paused, closing, stopped;
+@property(nonatomic) BOOL changing;
+@property(nonatomic) NSUInteger generation;
 @property(nonatomic) void *engine;
+- (void)requestStream;
 @end
 
 static RSSSession *rssActive;
@@ -180,7 +190,7 @@ static NSButton *rssButton(NSView *view, NSString *label, id target, SEL action,
     [self.panel orderFrontRegardless];
 }
 - (void)publish:(RSSProgress)p thumbnail:(id)image status:(int)status {
-    if (self.closing || self.stopped) return;
+    if (self.closing || self.stopped || self.changing) return;
     if (image) {
         self.preview.thumbnail = [[NSImage alloc] initWithCGImage:(__bridge CGImageRef)image size:NSZeroSize];
     }
@@ -201,7 +211,7 @@ static NSButton *rssButton(NSView *view, NSString *label, id target, SEL action,
 }
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type {
     @autoreleasepool {
-        if (self.closing || self.paused || self.stopped || type != SCStreamOutputTypeScreen ||
+        if (self.closing || self.paused || self.stopped || self.stream != stream || type != SCStreamOutputTypeScreen ||
             !CMSampleBufferIsValid(sample) || !CMSampleBufferDataIsReady(sample)) return;
         NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample,false);
         NSNumber *frameStatus = [attachments.firstObject objectForKey:SCStreamFrameInfoStatus];
@@ -210,15 +220,22 @@ static NSButton *rssButton(NSView *view, NSString *label, id target, SEL action,
         int result = rssRead(self.engine,CMSampleBufferGetImageBuffer(sample),&p);
         if (result == 1 || self.closing) return;
         if (result < 0) {
-            dispatch_async(dispatch_get_main_queue(), ^{ [self interrupt:@"选区尺寸已变化，无法继续采集。"]; });
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self.stream == stream) [self interrupt:@"选区尺寸已变化，无法继续采集。"];
+            });
             return;
         }
         id image = result == 0 || result == 3 ? rssRender(self.engine,false) : nil;
-        dispatch_async(dispatch_get_main_queue(), ^{ [self publish:p thumbnail:image status:result]; });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.stream != stream || self.paused) return;
+            self.changing = NO;
+            [self publish:p thumbnail:image status:result];
+        });
     }
 }
 
 - (void)detach {
+    self.generation++;
     SCStream *stream = self.stream;
     self.stream = nil;
     if (stream) {
@@ -252,39 +269,56 @@ static NSButton *rssButton(NSView *view, NSString *label, id target, SEL action,
 }
 - (void)interrupt:(NSString *)message {
     if (self.closing || self.stopped) return;
-    if (!self.done.enabled) { [self end:NO message:message]; return; }
+    if (!self.preview.progress.width) { [self end:NO message:message]; return; }
     self.stopped = YES;
     [self detach];
     self.status.stringValue = message;
+    self.done.enabled = YES;
     self.pause.enabled = self.undo.enabled = NO;
 }
 - (void)finish:(id)sender { [self end:YES message:nil]; }
 - (void)cancel:(id)sender { [self end:NO message:nil]; }
 - (void)displayChanged:(NSNotification *)note { [self interrupt:@"显示器已变更，可保存已拼接部分。"]; }
-- (void)togglePause:(id)sender {
-    if (self.closing || self.stopped) return;
-    self.paused = !self.paused;
-    self.pause.title = self.paused ? @"继续" : @"暂停";
-    self.status.stringValue = self.paused ? @"已暂停拼接。回到绿框对应位置后继续。" : @"请在选区内缓慢滚动。";
-}
-- (void)undoLast:(id)sender {
-    if (self.closing || self.stopped) return;
-    if (!self.paused) [self togglePause:nil];
-    self.undo.enabled = self.pause.enabled = NO;
+- (void)pauseAndUndo:(BOOL)undo {
+    if (self.closing || self.stopped || self.changing) return;
+    self.changing = self.paused = YES;
+    self.undo.enabled = self.pause.enabled = self.done.enabled = NO;
+    self.status.stringValue = undo ? @"正在撤销…" : @"正在暂停…";
+    // Invalidate old callbacks first. The queue barrier commits only work
+    // already in progress. Resuming always creates a fresh SCStream.
+    [self detach];
+    [self.outline orderFrontRegardless];
+    NSUInteger generation = self.generation;
     dispatch_async(self.queue, ^{
         RSSProgress p = {0};
         if (self.closing) return;
-        BOOL ok = rustshot_scroll_undo(self.engine,&p);
+        BOOL ok = (undo && rustshot_scroll_undo(self.engine,&p)) ||
+            rustshot_scroll_current(self.engine,&p);
         id image = ok ? rssRender(self.engine,false) : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (self.closing || self.stopped) return;
-            self.pause.enabled = YES;
-            if (ok) [self publish:p thumbnail:image status:0];
+            if (self.closing || self.stopped || self.generation != generation) return;
+            self.changing = NO;
+            self.pause.title = @"继续";
+            if (!ok) [self interrupt:@"无法恢复拼接状态。"];
+            else [self publish:p thumbnail:image status:0];
         });
     });
 }
+- (void)togglePause:(id)sender {
+    if (self.closing || self.stopped || self.changing) return;
+    if (!self.paused) { [self pauseAndUndo:NO]; return; }
+    self.changing = YES;
+    self.paused = NO;
+    self.undo.enabled = self.pause.enabled = NO;
+    self.pause.title = @"暂停";
+    self.status.stringValue = @"正在恢复长截图…";
+    [self requestStream];
+}
+- (void)undoLast:(id)sender { [self pauseAndUndo:YES]; }
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
-    dispatch_async(dispatch_get_main_queue(), ^{ [self interrupt:@"采集已中断，请检查屏幕录制权限。"]; });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.stream == stream) [self interrupt:@"采集已中断，请检查屏幕录制权限。"];
+    });
 }
 - (void)prepareStream:(SCShareableContent *)content {
     if (self.closing || self.stopped) return;
@@ -318,10 +352,13 @@ static NSButton *rssButton(NSView *view, NSString *label, id target, SEL action,
     self.stream = stream;
     [stream startCaptureWithCompletionHandler:^(NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (self.closing || self.stopped) {
+            if (self.closing || self.stopped || self.stream != stream) {
                 if (!error) [stream stopCaptureWithCompletionHandler:nil];
             } else if (error) {
                 [self interrupt:@"无法采集，请检查屏幕录制权限。"];
+            } else if (self.changing && self.preview.progress.width) {
+                self.changing = NO;
+                [self publish:self.preview.progress thumbnail:nil status:0];
             }
         });
     }];
@@ -329,9 +366,15 @@ static NSButton *rssButton(NSView *view, NSString *label, id target, SEL action,
 - (void)begin {
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(displayChanged:)
         name:NSApplicationDidChangeScreenParametersNotification object:nil];
+    [self requestStream];
+}
+- (void)requestStream {
+    self.generation++;
+    NSUInteger generation = self.generation;
     [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
         completionHandler:^(SCShareableContent *content, NSError *error) {
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (self.generation != generation || self.closing || self.paused || self.stopped) return;
                 @try {
                     if (error || !content) [self interrupt:@"无法访问屏幕，请检查屏幕录制权限。"];
                     else [self prepareStream:content];
@@ -341,7 +384,8 @@ static NSButton *rssButton(NSView *view, NSString *label, id target, SEL action,
     __weak RSSSession *weak = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,15*NSEC_PER_SEC),dispatch_get_main_queue(), ^{
         RSSSession *session = weak;
-        if (session && !session.done.enabled) [session interrupt:@"读取首帧超时，已返回原选区。"];
+        if (session && session.generation == generation && (session.changing || !session.preview.progress.width))
+            [session interrupt:@"读取屏幕超时，请检查权限。"];
     });
 }
 @end
@@ -399,6 +443,8 @@ bool rustshot_scroll_check(void) {
         if (rssRead(engine,buffer,&p) != 0 || p.width != 129 || p.height != 160 ||
             rssRead(engine,buffer,&p) != 1) return false;
         id result = rssRender(engine,true);
+        rustshot_scroll_destroy(engine);
+        engine = NULL;
         CGImageRef image = (__bridge CGImageRef)result;
         if (!image || CGImageGetWidth(image)!=129 || CGImageGetHeight(image)!=160) return false;
         CFDataRef bytes = CGDataProviderCopyData(CGImageGetDataProvider(image));

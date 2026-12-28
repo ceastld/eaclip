@@ -20,7 +20,7 @@ enum {
     MovieOK = 0, MovieUnsupported, MovieThread, MovieAccess, MovieDisplay,
     MoviePath, MovieExists, MovieCodec, MovieStart, MovieTimeout, MovieFailed,
     MovieInvalid, MoviePublish, MovieBusy, MovieIdle, MovieRegionInvalid,
-    MovieMicDenied, MovieMicUsage, MovieNoMic
+    MovieMicDenied, MovieMicUsage, MovieNoMic, MovieStartupCancelled
 };
 
 const char *rustshot_movie_message(int code) {
@@ -198,20 +198,53 @@ API_AVAILABLE(macos(15.0))
 - (int)begin:(uint32_t)displayID options:(MovieOptions)options;
 - (BOOL)running;
 - (int)finish:(BOOL)cancel;
+- (void)cancelStartup;
 - (void)abortStart;
 @end
 
 @implementation EaClipMovie {
     SCStream *_stream;
     SCRecordingOutput *_output;
-    dispatch_semaphore_t _changed;
+    dispatch_semaphore_t _changed, _contentReady;
     BOOL _started, _streamStarted, _interrupted, _finished, _stopping;
+    BOOL _startupCancelled, _submitted;
     int _failure;
 }
 
 - (instancetype)init {
-    if ((self = [super init])) _changed = dispatch_semaphore_create(0);
+    if ((self = [super init])) {
+        _changed = dispatch_semaphore_create(0);
+        _contentReady = dispatch_semaphore_create(0);
+    }
     return self;
+}
+
+- (void)cancelStartup {
+    @synchronized (self) { _startupCancelled = YES; }
+    // Either wait may be pending on the worker. No AppKit or SCStream calls
+    // under the state lock, and cancelling never waits on the main thread.
+    dispatch_semaphore_signal(_contentReady);
+    dispatch_semaphore_signal(_changed);
+}
+
+- (BOOL)startupCancelled {
+    @synchronized (self) { return _startupCancelled; }
+}
+
+- (int)waitForContent:(dispatch_time_t)deadline {
+    long timeout = dispatch_semaphore_wait(_contentReady, deadline);
+    // A cancellation signal doesn't publish the content query's result.
+    // Never inspect its captured variables on this path.
+    if ([self startupCancelled]) return MovieStartupCancelled;
+    return timeout ? MovieTimeout : MovieOK;
+}
+
+- (BOOL)claimStart {
+    @synchronized (self) {
+        if (_startupCancelled || _submitted) return NO;
+        _submitted = YES;
+        return YES;
+    }
 }
 
 - (void)recordingOutputDidStartRecording:(SCRecordingOutput *)output {
@@ -237,13 +270,15 @@ API_AVAILABLE(macos(15.0))
 
 - (BOOL)running {
     @synchronized (self) {
-        return _started && _streamStarted && !_failure && !_interrupted && !_finished && !_stopping;
+        return _started && _streamStarted && !_failure && !_interrupted && !_finished &&
+               !_stopping && !_startupCancelled;
     }
 }
 
 - (int)waitForStart:(BOOL)start deadline:(dispatch_time_t)deadline {
     for (;;) {
         @synchronized (self) {
+            if (start && _startupCancelled) return MovieStartupCancelled;
             if (_failure) return _failure;
             if (start && (_interrupted || _finished)) return MovieStart;
             if (start ? (_started && _streamStarted) : _finished) return MovieOK;
@@ -271,10 +306,11 @@ API_AVAILABLE(macos(15.0))
 }
 
 - (int)begin:(uint32_t)displayID options:(MovieOptions)options {
+    if ([self startupCancelled]) return MovieStartupCancelled;
     if (!CGPreflightScreenCaptureAccess()) return MovieAccess;
     if (!displayID) displayID = CGMainDisplayID();
     dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC);
-    dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+    dispatch_semaphore_t ready = _contentReady;
     __block SCContentFilter *filter = nil;
     __block int query = MovieDisplay;
     [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
@@ -288,7 +324,8 @@ API_AVAILABLE(macos(15.0))
             }
             dispatch_semaphore_signal(ready);
         }];
-    if (dispatch_semaphore_wait(ready, deadline)) return MovieTimeout;
+    int queryResult = [self waitForContent:deadline];
+    if (queryResult) return queryResult;
     if (!filter) return query;
     if (options.microphone) {
         if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized)
@@ -301,10 +338,12 @@ API_AVAILABLE(macos(15.0))
     SCRecordingOutputConfiguration *movie = [SCRecordingOutputConfiguration new];
     if (![movie.availableOutputFileTypes containsObject:AVFileTypeMPEG4] ||
         ![movie.availableVideoCodecTypes containsObject:AVVideoCodecTypeH264]) return MovieCodec;
+    if ([self startupCancelled]) return MovieStartupCancelled;
     NSURL *temporary;
     int result = stageMovie(self.target, &temporary);
     if (result) return result;
     self.temporary = temporary;
+    if ([self startupCancelled]) return MovieStartupCancelled;
     movie.outputURL = temporary;
     movie.outputFileType = AVFileTypeMPEG4;
     movie.videoCodecType = AVVideoCodecTypeH264;
@@ -312,6 +351,7 @@ API_AVAILABLE(macos(15.0))
     _output = [[SCRecordingOutput alloc] initWithConfiguration:movie delegate:self];
     if (!_output || ![_stream addRecordingOutput:_output error:NULL]) return MovieStart;
     SCStream *stream = _stream;
+    if (![self claimStart]) return MovieStartupCancelled;
     [stream startCaptureWithCompletionHandler:^(NSError *error) {
         BOOL late;
         @synchronized (self) {
@@ -345,6 +385,12 @@ API_AVAILABLE(macos(15.0))
 
 - (void)abortStart {
     [self stopStream];
+    // If submission won the race, stopStream and the late start callback
+    // jointly send one stop. Allow the writer to close before discarding it.
+    // Do not extend the normal programmatic startup timeout.
+    if (_submitted && [self startupCancelled]) {
+        [self waitForStart:NO deadline:dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)];
+    }
     _stream = nil;
     _output = nil;
     discardMovie(self.temporary);
@@ -422,6 +468,14 @@ API_AVAILABLE(macos(15.0))
 static EaClipRecordMenu *activeMenu API_AVAILABLE(macos(15.0));
 static atomic_bool interactiveBusy;
 
+// Only the same, still-pending menu can consume one permission response.
+// This state lives on the main queue, including the handoff from AVFoundation.
+static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
+    if (!current || cancelled || !*waiting) return NO;
+    *waiting = NO;
+    return YES;
+}
+
 @implementation EaClipRecordMenu {
     NSSavePanel *_panel;
     NSStatusItem *_indicator;
@@ -486,6 +540,7 @@ static atomic_bool interactiveBusy;
     _timer = nil;
     if (_starting) {
         _cancelled = YES;
+        [_movie cancelStartup];
         _indicator.button.title = @"正在取消录屏…";
         return;
     }
@@ -531,7 +586,7 @@ static atomic_bool interactiveBusy;
             dispatch_async(dispatch_get_main_queue(), ^{
                 self->_starting = NO;
                 if (result) {
-                    [self complete:result];
+                    [self complete:self->_cancelled ? MovieOK : result];
                 } else if (self->_cancelled) {
                     [self stop:nil];
                 } else {
@@ -565,8 +620,8 @@ static atomic_bool interactiveBusy;
         _waitingForMic = YES;
         [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (activeMenu != self || !self->_waitingForMic) return;
-                self->_waitingForMic = NO;
+                if (!claimMicrophoneReply(activeMenu == self, self->_cancelled, &self->_waitingForMic))
+                    return;
                 if (granted) [self launch:displayID url:target options:options];
                 else [self complete:MovieMicDenied];
             });
@@ -703,6 +758,47 @@ int rustshot_movie_interactive(bool start, uint32_t displayID) {
 
 int rustshot_movie_region(uint32_t displayID, CGRect selectionPixels, CGSize imagePixels) {
     return interactiveMovie(true, displayID, (MovieRegion){true, selectionPixels, imagePixels});
+}
+
+// Exercise both cancellation waits with no screen query, live stream,
+// authorization prompt, microphone or file. A wakeup must beat the deadline.
+int rustshot_movie_cancel_test(void) {
+    @autoreleasepool {
+        if (@available(macOS 15.0, *)) {
+            BOOL waiting = YES;
+            if (claimMicrophoneReply(NO, NO, &waiting) || claimMicrophoneReply(YES, YES, &waiting))
+                return 1;
+            if (!claimMicrophoneReply(YES, NO, &waiting) || claimMicrophoneReply(YES, NO, &waiting))
+                return 2;
+            for (int phase = 0; phase < 2; phase++) {
+                EaClipMovie *movie = [EaClipMovie new];
+                if (phase && ![movie claimStart]) return 3;
+                dispatch_semaphore_t entered = dispatch_semaphore_create(0);
+                dispatch_semaphore_t done = dispatch_semaphore_create(0);
+                __block int result = MovieOK;
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    @autoreleasepool {
+                        dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC);
+                        dispatch_semaphore_signal(entered);
+                        result = phase ? [movie waitForStart:YES deadline:deadline]
+                                       : [movie waitForContent:deadline];
+                        dispatch_semaphore_signal(done);
+                    }
+                });
+                if (dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC))) {
+                    [movie cancelStartup];
+                    return 4;
+                }
+                [movie cancelStartup];
+                if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)))
+                    return 5 + phase;
+                if (result != MovieStartupCancelled || [movie claimStart] || [movie running])
+                    return 7 + phase;
+            }
+            return 0;
+        }
+        return -1;
+    }
 }
 
 // Isolated tests construct only a configuration object. No SCStream, display

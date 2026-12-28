@@ -26,6 +26,8 @@ unsafe extern "C" {
     #[cfg(test)]
     fn rustshot_movie_config_test() -> i32;
     #[cfg(test)]
+    fn rustshot_movie_cancel_test() -> i32;
+    #[cfg(test)]
     fn rustshot_movie_size(width: f64, height: f64, scale: f64, w: *mut u32, h: *mut u32) -> bool;
 }
 
@@ -136,6 +138,11 @@ mod tests {
     #[test]
     fn region_is_display_local_and_audio_defaults_to_off() {
         assert_eq!(unsafe { rustshot_movie_config_test() }, 0);
+    }
+
+    #[test]
+    fn cancel_wakes_both_startup_waits_and_rejects_late_permission_replies() {
+        assert_eq!(unsafe { rustshot_movie_cancel_test() }, 0);
     }
 
     #[test]

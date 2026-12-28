@@ -1,7 +1,7 @@
 //! AppKit owns the frozen image and all edits. The view and the exported crop
 //! use the same top-left, half-open physical pixel coordinates as RustShot.
 use crate::{geometry::Rect, image_tool_geometry::ContentRect};
-use std::fmt;
+use std::{ffi::c_void, fmt};
 
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
@@ -62,7 +62,22 @@ extern "C" fn rustshot_editor_crop(
     }
 }
 
+type ByteSink = unsafe extern "C" fn(*mut c_void, *const u8, usize);
+
+unsafe extern "C" fn copy_bytes(ctx: *mut c_void, bytes: *const u8, len: usize) {
+    let result = unsafe { &mut *ctx.cast::<Vec<u8>>() };
+    if !bytes.is_null() && len <= 1024 * 1024 && result.try_reserve_exact(len).is_ok() {
+        result.extend_from_slice(unsafe { std::slice::from_raw_parts(bytes, len) });
+    }
+}
+
 unsafe extern "C" {
+    fn rustshot_macos_recognize_text(
+        bytes: *const u8,
+        length: usize,
+        ctx: *mut c_void,
+        sink: ByteSink,
+    ) -> i32;
     fn rustshot_macos_pointer_display() -> u32;
     fn rustshot_macos_editor(bytes: *const u8, length: usize, display: u32) -> i32;
     fn rustshot_macos_editor_open(clipboard: bool) -> i32;
@@ -116,6 +131,41 @@ pub fn edit(bytes: &[u8], display: Option<u32>) -> Result<(), EditorError> {
 
 pub fn edit_clipboard() -> Result<(), EditorError> {
     check(unsafe { rustshot_macos_editor_open(true) })
+}
+
+/// Local Vision OCR on a worker thread. The caller must check the original
+/// history or favorites ticket again before presenting the draft.
+pub fn recognize_text(bytes: &[u8]) -> Result<String, String> {
+    let mut text = Vec::<u8>::new();
+    // Both buffers live through the synchronous call. The native method
+    // copies its input and calls the sink once before returning on success.
+    let code = unsafe {
+        rustshot_macos_recognize_text(
+            bytes.as_ptr(),
+            bytes.len(),
+            std::ptr::from_mut(&mut text).cast(),
+            copy_bytes,
+        )
+    };
+    match code {
+        0 if !text.is_empty() => String::from_utf8(text).map_err(|_| "无法读取识别结果。".into()),
+        1 => Err(EditorError::InvalidImage.to_string()),
+        2 => Err("图片中没有识别到文字。".into()),
+        3 => Err("识别内容超过 102400 个字符，请裁剪后再试。".into()),
+        _ => Err("无法识别这张图片，请裁剪或缩小后再试。".into()),
+    }
+}
+
+#[cfg(feature = "smoke-tests")]
+pub fn sample_text_png(list: bool) -> Vec<u8> {
+    unsafe extern "C" {
+        fn rustshot_ocr_fixture(ctx: *mut c_void, sink: ByteSink, list: bool) -> bool;
+    }
+    let mut image = Vec::new();
+    assert!(unsafe {
+        rustshot_ocr_fixture(std::ptr::from_mut(&mut image).cast(), copy_bytes, list)
+    });
+    image
 }
 
 pub fn open_file() -> Result<(), EditorError> {

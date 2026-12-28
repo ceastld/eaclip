@@ -466,16 +466,23 @@ impl Stitcher {
         }
     }
     pub fn image(&self) -> Image {
+        self.try_image().expect("unable to allocate stitched image")
+    }
+    pub(crate) fn try_image(&self) -> Option<Image> {
+        let len = (self.width as usize).checked_mul(self.height as usize)?.checked_mul(4)?;
+        let mut bgra = Vec::new();
+        bgra.try_reserve_exact(len).ok()?;
+        bgra.resize(len, 0);
         let mut output = Image {
             width: self.width,
             height: self.height,
-            bgra: vec![0; self.width as usize * self.height as usize * 4],
+            bgra,
             readback_ms: 0.,
         };
         for segment in &self.state.segments {
             copy_into(&segment.image, segment.source, &mut output, segment.origin);
         }
-        output
+        Some(output)
     }
     #[cfg(test)]
     pub fn pixel_bytes(&self) -> usize {

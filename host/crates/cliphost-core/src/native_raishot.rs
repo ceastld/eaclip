@@ -115,6 +115,71 @@ impl HostState {
         self.verify_native_shell_request(request).is_ok()
     }
 
+    /// 由 GPUI 后台任务调用。只取受管图片的内存副本，识别结束后确认
+    /// 来源记录和原收藏夹未变化。正文留在草稿中，直到用户确认保存。
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    pub fn macos_recognize_image_native(
+        &self,
+        id: &str,
+        favorite: bool,
+        request: &NativeClipboardActionRequest,
+        recognize: impl FnOnce(&[u8]) -> Result<String, String>,
+    ) -> Result<(String, String), String> {
+        use crate::model::ClipKind;
+        let changed = || {
+            tr(
+                "原图或收藏夹已变化。",
+                "The source image or folder has changed.",
+            )
+        };
+        self.verify_native_shell_request(request)?;
+        let store = self.store();
+        let source = || -> Result<_, String> {
+            let db = store.lock();
+            if favorite {
+                let item = db.get_favor(id).map_err(|_| changed())?;
+                if item.is_folder || item.kind != ClipKind::ImageClipItem {
+                    return Err(changed().into());
+                }
+                Ok((
+                    item.parent_id.unwrap_or_default(),
+                    item.image_path,
+                    item.storage_revision,
+                    item.update_time,
+                    None,
+                ))
+            } else {
+                let item = db.get_clip(id).map_err(|_| changed())?;
+                if item.kind != ClipKind::ImageClipItem {
+                    return Err(changed().into());
+                }
+                Ok((
+                    String::new(),
+                    item.image_path,
+                    item.storage_revision,
+                    item.update_time,
+                    Some(item.content_hash),
+                ))
+            }
+        };
+        let original = source()?;
+        let bytes = self.macos_rustshot_item(id, favorite, true, request)?;
+        let verify = || -> Result<(), String> {
+            self.verify_native_shell_request(request)?;
+            if source()? != original {
+                return Err(changed().into());
+            }
+            Ok(())
+        };
+        verify()?;
+        let text = recognize(&bytes)?;
+        verify()?;
+        if text.trim().is_empty() {
+            return Err(tr("图片中没有可识别的文字。", "No text found in this image.").into());
+        }
+        Ok((original.0, text))
+    }
+
     /// 只返回候选收藏夹和可编辑的正文。直到用户确认才走原有文本收藏的保存流程。
     pub fn recognize_raishot_image_native(
         &self,

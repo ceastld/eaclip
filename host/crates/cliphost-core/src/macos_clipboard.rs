@@ -331,6 +331,11 @@ mod tests {
         assert_eq!(plain.kind, ClipKind::TextClipItem);
         assert_eq!(plain.body_text.as_deref(), Some("safe"));
         assert!(record(b"", b"", br"{\rtf1{\object private}}").is_none());
+        let native = "a\u{2028}b\u{2029}c";
+        let rich = record(native.as_bytes(), b"a<br>b<br>c", b"").unwrap();
+        assert_eq!(rich.body_text.as_deref(), Some("a\nb\nc"));
+        let plain = record(native.as_bytes(), b"", b"").unwrap();
+        assert_eq!(plain.body_text.as_deref(), Some(native));
     }
 
     #[test]
@@ -453,10 +458,20 @@ mod tests {
                 .into_record(dir.path(), false, false, "", &|_, _| None)
                 .unwrap();
             assert_eq!(record.kind, ClipKind::HtmlClipItem);
-            assert_eq!(record.body_text.as_deref(), Some("中文 🦀\nsecond line"));
+            assert_eq!(
+                record.body_text.as_deref(),
+                Some("中文 🦀\nsecond line"),
+                "format {mode}"
+            );
             let stored = record.html_data.unwrap();
-            assert!(stored.contains("<b>中文 🦀</b>"));
             assert_eq!(macos_rich::html_text(&stored), record.body_text);
+            // Compare the bold run, not AppKit's choice of HTML tag vs CSS.
+            let converted = macos_rich::to_rtf(&stored).unwrap();
+            let (_, styled) = macos_rich::from_rtf(&converted).unwrap();
+            assert!(
+                styled.contains("<b>中文 🦀</b>"),
+                "missing bold run for format {mode}: {styled}"
+            );
         }
     }
 

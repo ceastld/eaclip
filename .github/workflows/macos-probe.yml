@@ -82,11 +82,21 @@ jobs:
           grep -F 'synthetic_pixels_keep_orientation_through_rotate_flip_crop_and_color_pick ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'region_is_display_local_and_audio_defaults_to_off ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'scrolled_pixels_match_source_on_both_axes_and_undo_restores_viewport ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'rendered_pixels_outlive_the_stitcher_and_preserve_row_order ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'cancel_wakes_both_startup_waits_and_rejects_late_permission_replies ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'stitch_regression_aa_text_continues_multiple_frames_without_losing_stable_ink_or_blank_rows ... ok' "$RUNNER_TEMP/rustshot.txt"
 
       - name: Exercise the offscreen AppKit editor on the main thread
         if: ${{ !cancelled() && steps.features.outcome == 'success' }}
-        run: cargo run --locked -p rustshot --example macos_workspace --features embedded-host,smoke-tests
+        run: |
+          export RUSTSHOT_LONG_FIXTURE="$RUNNER_TEMP/synthetic-list.png"
+          cargo run --locked -p rustshot --example macos_workspace --features embedded-host,smoke-tests \
+            -- "$RUSTSHOT_LONG_FIXTURE"
+          test -s "$RUSTSHOT_LONG_FIXTURE"
+          cargo test --locked -p rustshot --lib --features embedded-host -- --ignored \
+            stitch_regression_user_report_png_square_viewports_keep_full_source_height_and_pixels \
+            | tee "$RUNNER_TEMP/scroll-roundtrip.txt"
+          grep -F 'stitch_regression_user_report_png_square_viewports_keep_full_source_height_and_pixels ... ok' "$RUNNER_TEMP/scroll-roundtrip.txt"
 
       - name: Check core without opening the clipboard
         id: core
