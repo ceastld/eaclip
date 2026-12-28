@@ -10,6 +10,7 @@ use crate::{
         single::{SingleImage, TOOLS as SINGLE_TOOLS},
     },
     tool_registry::ToolId,
+    tool_window_chrome as chrome,
 };
 use gpui::{
     div, prelude::*, px, rgb, rgba, AnyElement, AnyView, App, Context, Entity, FocusHandle,
@@ -316,7 +317,12 @@ impl SettingsView {
         self.open_single_tool_popup(tool, single.image, single.path, cx);
     }
 
-    fn tool_popup_title(&self, content: &Hosted, cx: &mut Context<Self>) -> AnyElement {
+    fn tool_popup_title(
+        &self,
+        content: &Hosted,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let switchable = self.tool_popup.single.is_some()
             && content
                 .tool
@@ -328,19 +334,23 @@ impl SettingsView {
                 .child(content.title.clone())
                 .into_any_element();
         }
-        let palette = crate::theme::palette(cx);
-        let surface = widgets::surface(cx);
-        let mut group = widgets::segmented(surface);
+        let c = chrome::chrome(cx);
+        let mut group = widgets::segmented(c.surface);
         for (index, tool) in SINGLE_TOOLS.into_iter().enumerate() {
-            let segment = widgets::segment(
+            let label = match tool {
+                ToolId::Measure if compact => crate::tr!("取色测量", "Measure"),
+                ToolId::Barcode if compact => crate::tr!("条码", "Codes"),
+                _ => tool.title(),
+            };
+            let segment = chrome::segment(
                 ("main-tool-popup-switch", index),
-                tool.title(),
+                label,
                 content.tool == Some(tool),
-                palette,
-                surface,
+                true,
+                c,
             );
-            group = group
-                .child(segment.on_click(
+            group =
+                group.child(segment.tooltip(widgets::hint(tool.title())).on_click(
                     cx.listener(move |view, _, _, cx| view.switch_single_tool(tool, cx)),
                 ));
         }
@@ -359,12 +369,31 @@ impl SettingsView {
         let surface = widgets::surface(cx);
         let palette = crate::theme::palette(cx);
         let viewport = window.viewport_size();
-        let inset = if f32::from(viewport.width) < 900. {
-            8.
+        let width = if self.is_panel() {
+            self.panel_width(window)
         } else {
-            16.
+            f32::from(viewport.width)
         };
-        let title = self.tool_popup_title(content, cx);
+        let inset = if width < 900. { 8. } else { 16. };
+        let compact = width - inset * 2. < 640.;
+        let title = self.tool_popup_title(content, compact, cx);
+        let close = if compact {
+            widgets::icon_button(
+                "main-tool-popup-close",
+                crate::toolbar_icons::Icon::Close,
+                true,
+                palette,
+            )
+            .tooltip(widgets::hint(crate::tr!("关闭 · Esc", "Close · Esc")))
+        } else {
+            widgets::button(
+                "main-tool-popup-close",
+                crate::tr!("关闭 · Esc", "Close · Esc"),
+                widgets::ButtonKind::Secondary,
+                palette,
+                surface,
+            )
+        };
         Some(
             div()
                 .id("main-tool-popup-backdrop")
@@ -416,27 +445,31 @@ impl SettingsView {
                                 .border_b_1()
                                 .border_color(rgb(surface.line))
                                 .bg(rgb(surface.card))
-                                .child(
-                                    widgets::icon_button(
-                                        "main-tool-popup-back",
-                                        crate::toolbar_icons::Icon::ChevronLeft,
-                                        true,
-                                        palette,
+                                .when(!compact, |bar| {
+                                    bar.child(
+                                        widgets::icon_button(
+                                            "main-tool-popup-back",
+                                            crate::toolbar_icons::Icon::ChevronLeft,
+                                            true,
+                                            palette,
+                                        )
+                                        .on_click(
+                                            cx.listener(|view, _, window, cx| {
+                                                view.close_tool_popup(window, cx)
+                                            }),
+                                        ),
                                     )
-                                    .on_click(cx.listener(
-                                        |view, _, window, cx| view.close_tool_popup(window, cx),
-                                    )),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .text_color(rgb(palette.muted))
-                                        .child(crate::tr!("图库", "Gallery")),
-                                )
-                                .child(div().text_color(rgb(palette.border)).child("/"))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .text_color(rgb(palette.muted))
+                                            .child(crate::tr!("图库", "Gallery")),
+                                    )
+                                    .child(div().text_color(rgb(palette.border)).child("/"))
+                                })
                                 .child(title)
-                                .child(div().flex_1())
-                                .when(self.tool_popup.closing, |bar| {
+                                .child(div().flex_1().min_w(px(0.)))
+                                .when(self.tool_popup.closing && !compact, |bar| {
                                     bar.child(
                                         div()
                                             .text_size(px(12.))
@@ -447,18 +480,9 @@ impl SettingsView {
                                             )),
                                     )
                                 })
-                                .child(
-                                    widgets::button(
-                                        "main-tool-popup-close",
-                                        crate::tr!("关闭 · Esc", "Close · Esc"),
-                                        widgets::ButtonKind::Secondary,
-                                        palette,
-                                        surface,
-                                    )
-                                    .on_click(cx.listener(
-                                        |view, _, window, cx| view.close_tool_popup(window, cx),
-                                    )),
-                                ),
+                                .child(close.on_click(cx.listener(|view, _, window, cx| {
+                                    view.close_tool_popup(window, cx)
+                                }))),
                         )
                         .child(
                             div()

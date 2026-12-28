@@ -200,18 +200,23 @@ impl VideoView {
             Some(AudioStreamSelection::Disabled)
         );
         let label = if disabled {
-            tr!("音轨关闭 (A)", "Audio off (A)")
+            tr!("音轨关", "Audio off")
         } else {
-            tr!("音轨 (A)", "Audio (A)")
+            tr!("音轨", "Audio")
         };
-        button("video-audio", label, self.show_audio, cx).on_click(cx.listener(|view, _, _, cx| {
-            cx.stop_propagation();
-            if view.prompt_pending {
-                return;
-            }
-            view.toggle_audio_menu();
-            cx.notify();
-        }))
+        button("video-audio", label, self.show_audio, cx)
+            .tooltip(crate::settings_widgets::hint(tr!(
+                "选择音轨 · A",
+                "Select audio track · A"
+            )))
+            .on_click(cx.listener(|view, _, _, cx| {
+                cx.stop_propagation();
+                if view.prompt_pending {
+                    return;
+                }
+                view.toggle_audio_menu();
+                cx.notify();
+            }))
     }
 
     pub(super) fn hide_audio(&mut self) {

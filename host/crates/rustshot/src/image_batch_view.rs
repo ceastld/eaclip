@@ -996,12 +996,16 @@ impl ImageBatchView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let unlocked = !self.locked();
-        let chip = widgets::chip(id, label, active, c.palette, c.surface);
+        let chip = widgets::chip(id, label, active, c.palette, c.surface)
+            .flex_grow()
+            .px_2()
+            .justify_center()
+            .whitespace_nowrap();
         if unlocked {
             chip.on_click(cx.listener(move |view, _, window, cx| view.control(control, window, cx)))
                 .into_any_element()
         } else {
-            chip.opacity(0.45).into_any_element()
+            chip.opacity(0.45).cursor_default().into_any_element()
         }
     }
 
@@ -1039,44 +1043,24 @@ impl ImageBatchView {
         cx: &mut Context<Self>,
     ) -> Div {
         let unlocked = !self.locked();
-        let mut row = chrome::option_row(label, c);
-        for (suffix, glyph, control) in [("down", "−", down), ("up", "+", up)] {
-            let enabled = unlocked && control.is_some();
-            let button =
-                div()
-                    .id(SharedString::from(format!("{id}-{suffix}")))
-                    .size(px(28.))
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .justify_center()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(c.surface.line))
-                    .bg(rgb(c.surface.raised))
-                    .text_size(px(14.))
-                    .when(!enabled, |button| button.opacity(0.4))
-                    .when_some(control.filter(|_| enabled), |button, control| {
-                        button
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(rgb(c.palette.hover)))
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.control(control, window, cx)
-                            }))
-                    })
-                    .child(glyph);
-            if suffix == "up" {
-                row = row.child(
-                    div()
-                        .w(px(40.))
-                        .text_center()
-                        .text_size(px(13.))
-                        .child(value.clone()),
-                );
-            }
-            row = row.child(button);
-        }
-        row
+        chrome::option_row(label, c).child(chrome::stepper(
+            id,
+            value,
+            unlocked && down.is_some(),
+            unlocked && up.is_some(),
+            c,
+            cx,
+            move |view, window, cx| {
+                if let Some(action) = down {
+                    view.control(action, window, cx);
+                }
+            },
+            move |view, window, cx| {
+                if let Some(action) = up {
+                    view.control(action, window, cx);
+                }
+            },
+        ))
     }
 
     fn strip_move(
@@ -1131,14 +1115,20 @@ impl ImageBatchView {
                 false,
             ),
         };
+        let detail = (!detail.is_empty()).then(|| SharedString::from(detail));
         let row = chrome::list_row_with(
             ("batch-source", index),
             index + 1,
             Some(strip::row_thumb(self.thumbs.get(&self.paths[index]), c)),
             name.clone(),
-            Some(detail.into()),
+            detail.clone(),
             c,
-        );
+        )
+        .when_some(detail, |row, text| row.tooltip(widgets::hint(text)))
+        .flex_shrink_0()
+        .min_h(px(48.))
+        .border_1()
+        .border_color(gpui::transparent_black());
         strip::draggable(
             row,
             index,
@@ -1152,6 +1142,15 @@ impl ImageBatchView {
             row.child(
                 div()
                     .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .rounded_md()
+                    .px_2()
+                    .py_1()
+                    .bg(rgb(if saved {
+                        c.palette.selected
+                    } else {
+                        c.surface.track
+                    }))
                     .text_size(px(12.))
                     .text_color(rgb(color))
                     .child(badge),
@@ -1234,7 +1233,7 @@ impl Render for ImageBatchView {
         let mut format = chrome::field(tr!("输出格式", "Format"), c).child(formats);
         match self.encoding.format {
             SaveFormat::Png => {
-                let mut compression = widgets::segmented(c.surface);
+                let mut compression = widgets::segmented(c.surface).flex_grow().max_w_full();
                 for (id, label, value) in [
                     ("batch-png-fast", tr!("快速", "Fast"), PngCompression::Fast),
                     (
@@ -1258,7 +1257,7 @@ impl Render for ImageBatchView {
                     ));
                 }
                 format =
-                    format.child(chrome::option_row(tr!("压缩", "Compress"), c).child(compression));
+                    format.child(chrome::option_row(tr!("压缩", "Level"), c).child(compression));
             }
             SaveFormat::Jpeg => {
                 let quality = self.encoding.jpeg_quality;
@@ -1273,7 +1272,7 @@ impl Render for ImageBatchView {
                 ));
             }
             SaveFormat::Webp => {
-                let mut mode = widgets::segmented(c.surface);
+                let mut mode = widgets::segmented(c.surface).flex_grow().max_w_full();
                 for (id, label, value) in [
                     (
                         "batch-webp-lossless",
@@ -1308,10 +1307,16 @@ impl Render for ImageBatchView {
             _ => {}
         }
         format = format.child(chrome::hint(
-            tr!(
-                "PNG 保留透明，JPEG、BMP 的透明处为白色；动图只处理首帧。",
-                "PNG keeps transparency; JPEG and BMP use white. Animated images use the first frame."
-            ),
+            match self.encoding.format {
+                SaveFormat::Jpeg | SaveFormat::Bmp => tr!(
+                    "透明区域填充白色。动图只取首帧。",
+                    "Transparent areas become white. Animated images use the first frame."
+                ),
+                _ => tr!(
+                    "保留透明区域。动图只取首帧。",
+                    "Transparency is preserved. Animated images use the first frame."
+                ),
+            },
             c,
         ));
 
@@ -1335,39 +1340,46 @@ impl Render for ImageBatchView {
                 cx,
             ));
         }
-        let custom = matches!(self.size, SizePreset::Custom(..));
-        let mut size = chrome::field(tr!("尺寸", "Size"), c).child(presets).child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(div().w(px(84.)).child(self.width.clone()))
-                .child(div().text_color(rgb(palette.muted)).child("×"))
-                .child(div().w(px(84.)).child(self.height.clone()))
-                .child(self.action(
-                    "batch-apply-size",
-                    if custom {
-                        tr!("已应用", "Applied")
-                    } else {
-                        tr!("应用", "Apply")
-                    },
-                    if custom {
-                        ButtonKind::Primary
-                    } else {
-                        ButtonKind::Secondary
-                    },
-                    unlocked,
-                    Control::ApplySize,
-                    c,
-                    cx,
-                )),
-        );
-        if self.size_dirty && custom {
+        let applied = matches!(self.size, SizePreset::Custom(..)) && !self.size_dirty;
+        let mut size = chrome::field(tr!("尺寸（宽 × 高，px）", "Size (width × height, px)"), c)
+            .child(presets)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w(px(0.)).child(self.width.clone()))
+                    .child(div().text_color(rgb(palette.muted)).child("×"))
+                    .child(div().flex_1().min_w(px(0.)).child(self.height.clone()))
+                    .child(self.action(
+                        "batch-apply-size",
+                        if applied {
+                            tr!("已应用", "Applied")
+                        } else {
+                            tr!("应用", "Apply")
+                        },
+                        ButtonKind::Secondary,
+                        unlocked,
+                        Control::ApplySize,
+                        c,
+                        cx,
+                    )),
+            );
+        if self.size_dirty {
             size = size.child(chrome::hint(
-                tr!(
-                    "改了宽高后按 Enter 或点“应用”才生效。",
-                    "Press Enter or Apply to use the new dimensions."
-                ),
+                match self.size.resize() {
+                    Some(current) => trf!(
+                        "当前为 {} × {} px，按 Enter 应用新尺寸。",
+                        "Using {} × {} px. Press Enter to apply changes.",
+                        current.width,
+                        current.height
+                    ),
+                    None => tr!(
+                        "保留原尺寸。按 Enter 或“应用”启用自定义尺寸。",
+                        "Original size. Press Enter or Apply to use custom dimensions."
+                    )
+                    .into(),
+                },
                 c,
             ));
         } else if self.size != SizePreset::Original {
@@ -1385,7 +1397,7 @@ impl Render for ImageBatchView {
             div()
                 .flex()
                 .flex_wrap()
-                .gap_2()
+                .gap_1()
                 .child(self.toggle(
                     "batch-rotate",
                     trf!(
@@ -1413,7 +1425,12 @@ impl Render for ImageBatchView {
                     Control::FlipY,
                     c,
                     cx,
-                ))
+                )),
+        );
+        let mut color = chrome::field(tr!("调色", "Color"), c).child(
+            div()
+                .flex()
+                .gap_1()
                 .child(self.toggle(
                     "batch-gray",
                     tr!("灰度", "Grayscale"),
@@ -1431,7 +1448,6 @@ impl Render for ImageBatchView {
                     cx,
                 )),
         );
-        let mut color = chrome::field(tr!("调色", "Color"), c);
         for (id, label, value, down, up) in [
             (
                 "batch-brightness",
@@ -1465,7 +1481,7 @@ impl Render for ImageBatchView {
                 cx,
             ));
         }
-        let mut sharpen = widgets::segmented(c.surface);
+        let mut sharpen = widgets::segmented(c.surface).flex_grow().max_w_full();
         for (id, amount) in [
             ("batch-sharpen-off", 0_u16),
             ("batch-sharpen-25", 25),
@@ -1513,9 +1529,14 @@ impl Render for ImageBatchView {
                         view.control(Control::ToggleWatermark, window, cx)
                     }))
             });
-        let mut watermark = div().flex().flex_col().gap_2().child(toggle_watermark);
+        let mut watermark = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_2()
+            .child(toggle_watermark);
         if self.watermark_enabled {
-            let mut sizes = widgets::segmented(c.surface);
+            let mut sizes = widgets::segmented(c.surface).flex_grow().max_w_full();
             for font_size in [16_u16, 28, 48] {
                 sizes = sizes.child(self.segment(
                     ("batch-watermark-size", usize::from(font_size)),
@@ -1526,7 +1547,7 @@ impl Render for ImageBatchView {
                     cx,
                 ));
             }
-            let mut opacities = widgets::segmented(c.surface);
+            let mut opacities = widgets::segmented(c.surface).flex_grow().max_w_full();
             for opacity in [15_u8, 30, 50] {
                 opacities = opacities.child(self.segment(
                     ("batch-watermark-opacity", usize::from(opacity)),
@@ -1537,7 +1558,7 @@ impl Render for ImageBatchView {
                     cx,
                 ));
             }
-            let mut colors = widgets::segmented(c.surface);
+            let mut colors = widgets::segmented(c.surface).flex_grow().max_w_full();
             for (index, (value, label)) in [
                 (0xffffff, tr!("白", "White")),
                 (0, tr!("黑", "Black")),
@@ -1570,7 +1591,7 @@ impl Render for ImageBatchView {
         }
 
         // —— 输出 ——
-        let mut naming = widgets::segmented(c.surface);
+        let mut naming = widgets::segmented(c.surface).flex_grow().max_w_full();
         for (id, label, mode) in [
             (
                 "batch-name-source",
@@ -1597,7 +1618,7 @@ impl Render for ImageBatchView {
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| tr!("尚未选择输出文件夹", "No output folder yet").into());
-        let mut output = chrome::field(tr!("输出", "Output"), c)
+        let mut output = chrome::field(tr!("保存位置与命名", "Folder and naming"), c)
             .child(
                 div()
                     .flex()
@@ -1605,6 +1626,10 @@ impl Render for ImageBatchView {
                     .gap_2()
                     .child(
                         div()
+                            .id("batch-directory-path")
+                            .when(self.directory.is_some(), |path| {
+                                path.tooltip(widgets::hint(directory.clone()))
+                            })
                             .flex_1()
                             .min_w(px(0.))
                             .truncate()
@@ -1635,7 +1660,7 @@ impl Render for ImageBatchView {
                 );
             }
             NamingMode::Template => {
-                let mut dates = widgets::segmented(c.surface);
+                let mut dates = widgets::segmented(c.surface).flex_grow().max_w_full();
                 for (index, format) in DATE_FORMATS.iter().take(2).enumerate() {
                     dates = dates.child(self.segment(
                         ("batch-date", index),
@@ -1660,38 +1685,39 @@ impl Render for ImageBatchView {
         }
         output = output.child(chrome::hint(
             tr!(
-                "按顺序追加编号（0001…），同名文件不会被覆盖。",
+                "按顺序编号（0001…），不覆盖同名文件。",
                 "Numbers (0001…) follow list order; existing files are never overwritten."
             ),
             c,
         ));
 
         let sidebar = chrome::sidebar("batch-sidebar", c)
-            .w(px(340.))
             .children(sources)
             .child(format)
+            .child(output)
             .child(size)
             .child(transform)
             .child(color)
-            .child(watermark)
-            .child(output);
+            .child(watermark);
 
         // —— 列表 ——
         let (saved, failed, cancelled) = result_counts(&self.rows);
         let completed = saved + failed + cancelled;
         let header = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_2()
             .flex_shrink_0()
             .child(
                 div()
-                    .flex_1()
+                    .flex_grow()
+                    .whitespace_nowrap()
                     .text_size(px(14.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(trf!(
-                        "图片 · {} / {max_items}",
-                        "Images · {} / {max_items}",
+                        "图片  {} / {max_items}",
+                        "Images  {} / {max_items}",
                         self.paths.len()
                     )),
             )
@@ -1731,8 +1757,8 @@ impl Render for ImageBatchView {
                         )
                     } else {
                         tr!(
-                            "从左侧选择截图，统一转换格式、尺寸或加水印",
-                            "Pick captures on the left to convert, resize or watermark them"
+                            "选择最近截图，或添加图片文件",
+                            "Pick recent captures or add image files"
                         )
                     },
                     c,
@@ -1777,14 +1803,18 @@ impl Render for ImageBatchView {
         let mut main = div()
             .flex_1()
             .min_w(px(0.))
+            .min_h(px(0.))
             .h_full()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_5()
+            .gap_2()
+            .p_3()
             .child(header)
+            .when(self.active.is_some(), |main| {
+                main.child(chrome::progress(completed, self.paths.len(), c))
+            })
             .child(list);
-        if self.frozen.is_some() {
+        if self.frozen.is_some() && self.active.is_none() && saved < self.paths.len() {
             main = main.child(chrome::hint(
                 tr!(
                     "重试只处理未成功的项，保留已保存的文件和编号；改动来源或参数会开始新一批。",
@@ -1946,14 +1976,7 @@ impl Render for ImageBatchView {
                     }
                 }
             }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .flex()
-                    .child(sidebar)
-                    .child(main),
-            )
+            .child(chrome::workspace(window, cx, sidebar, main))
             .child(chrome::footer(status, tone, actions, c))
             .into_any_element()
     }

@@ -430,6 +430,15 @@ impl ImageMeasureView {
         self.control(Control::Format(format), window, cx);
     }
 
+    // 为较长的带透明度色值预留第二行，移动探针时下方控件不跳动。
+    fn sample_height(&self) -> f32 {
+        if self.color_format == ColorFormat::Hex {
+            44.
+        } else {
+            60.
+        }
+    }
+
     /// 侧栏里的一行颜色：色块、所选格式的值、坐标说明，右侧放操作。
     fn color_row(
         &self,
@@ -442,12 +451,16 @@ impl ImageMeasureView {
             .id(id)
             .flex()
             .items_center()
-            .gap_2()
-            .min_h(px(40.))
-            .px_2()
+            .gap(px(6.))
+            .min_h(px(if detail.is_some() {
+                self.sample_height()
+            } else {
+                40.
+            }))
+            .px(px(6.))
             .rounded_md()
             .hover(move |style| style.bg(rgb(c.surface.nav_hover)))
-            .child(swatch(color, 24., c))
+            .child(swatch(color, 28., c))
             .child(
                 div()
                     .flex_1()
@@ -456,15 +469,17 @@ impl ImageMeasureView {
                     .flex_col()
                     .child(
                         div()
-                            .truncate()
-                            .text_size(px(13.))
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(color.formatted(self.color_format)),
                     )
                     .when_some(detail, |text, detail| {
                         text.child(
                             div()
                                 .truncate()
-                                .text_size(px(11.))
+                                .text_size(px(12.))
+                                .line_height(px(18.))
                                 .text_color(rgb(c.palette.muted))
                                 .child(detail),
                         )
@@ -608,8 +623,8 @@ impl Render for ImageMeasureView {
             .child(chrome::hint(
                 match self.mode {
                     PickMode::Color => tr!(
-                        "点击图像保留颜色，最多 8 个。",
-                        "Click the image to keep a color (up to 8)."
+                        "点击图像取色，按 Ctrl+C 复制当前色值。",
+                        "Click to sample · Ctrl+C copies the pixel."
                     ),
                     PickMode::First => tr!("点击起点 A。", "Click the start point A."),
                     PickMode::Second => tr!("点击终点 B。", "Click the end point B."),
@@ -623,7 +638,7 @@ impl Render for ImageMeasureView {
                 .color_row(
                     "measure-probe",
                     color_value(color),
-                    Some(pixel_detail(color)),
+                    Some(format!("({}, {})", color.point.x, color.point.y)),
                     c,
                 )
                 .child(chrome::row_icon(
@@ -645,11 +660,14 @@ impl Render for ImageMeasureView {
                 .into_any_element(),
             None => chrome::hint(
                 tr!(
-                    "把鼠标移到图像上查看像素。",
-                    "Hover the image to inspect a pixel."
+                    "在图像上移动鼠标查看色值",
+                    "Hover over the image to inspect its color"
                 ),
                 c,
             )
+            .min_h(px(self.sample_height()))
+            .flex()
+            .items_center()
             .into_any_element(),
         };
         let format = chrome::field(tr!("当前像素", "Pixel"), c)
@@ -669,9 +687,8 @@ impl Render for ImageMeasureView {
                 Self::set_format,
             ));
 
-        let mut sidebar = chrome::sidebar("measure-sidebar", c)
-            .child(mode)
-            .child(format);
+        let mut sidebar = chrome::sidebar("measure-sidebar", c).child(mode);
+        let mut measurement = None;
 
         // —— 测距结果 ——
         if measuring || self.first.is_some() {
@@ -681,7 +698,8 @@ impl Render for ImageMeasureView {
                     |p| format!("({}, {})", p.x, p.y),
                 )
             };
-            let mut distance = chrome::field(tr!("测距", "Distance"), c)
+            let mut distance = chrome::field(tr!("测量结果", "Measurement"), c)
+                .gap_1()
                 .child(value_row(
                     tr!("起点 A", "Start A"),
                     point_text(self.first),
@@ -716,7 +734,7 @@ impl Render for ImageMeasureView {
             let has_points = self.first.is_some() || self.second.is_some();
             let copy = chrome::action(
                 "measure-copy-distance",
-                tr!("复制", "Copy"),
+                tr!("复制测量结果", "Copy result"),
                 ButtonKind::Secondary,
                 ready && self.first.is_some() && self.second.is_some(),
                 c,
@@ -747,8 +765,12 @@ impl Render for ImageMeasureView {
                         clear
                     }),
             );
-            sidebar = sidebar.child(distance);
+            measurement = Some(distance);
         }
+        if measuring {
+            sidebar = sidebar.children(measurement.take());
+        }
+        sidebar = sidebar.child(format);
 
         // —— 采样色 ——
         let mut samples = chrome::field(
@@ -759,15 +781,7 @@ impl Render for ImageMeasureView {
             ),
             c,
         );
-        if self.samples.is_empty() {
-            samples = samples.child(chrome::hint(
-                tr!(
-                    "取色模式下点击图像添加。",
-                    "Click the image in color mode to add."
-                ),
-                c,
-            ));
-        } else {
+        if !self.samples.is_empty() {
             for (index, color) in self.samples.iter().enumerate().rev() {
                 samples = samples.child(
                     self.color_row(
@@ -827,8 +841,8 @@ impl Render for ImageMeasureView {
                         clear
                     }),
             );
+            sidebar = sidebar.child(samples);
         }
-        sidebar = sidebar.child(samples);
 
         // —— 颜色转换 ——
         let convert = chrome::action(
@@ -873,13 +887,13 @@ impl Render for ImageMeasureView {
                     )
                 } else {
                     tr!(
-                        "支持 HEX、rgb()、hsl()、hsv()，带透明度用 rgba/hsla/hsva。",
-                        "Accepts HEX, rgb(), hsl(), hsv(); use rgba/hsla/hsva for alpha."
+                        "支持 HEX、RGB、HSL、HSV。\n含透明度时用 RGBA、HSLA 或 HSVA。",
+                        "Accepts HEX, RGB, HSL and HSV. Use RGBA, HSLA or HSVA for alpha."
                     )
                 },
                 c,
             ));
-        sidebar = sidebar.child(converter);
+        sidebar = sidebar.child(converter).children(measurement);
 
         // —— 预览 ——
         let rulers = widgets::chip(
@@ -891,8 +905,8 @@ impl Render for ImageMeasureView {
         );
         let bar = chrome::stage_bar(c)
             .child(div().flex_1().min_w(px(0.)).truncate().child(trf!(
-                "{} × {} 像素 · 坐标从左上 (0, 0) 起",
-                "{} × {} px · origin at top-left (0, 0)",
+                "{} × {} px · 左上角为 (0, 0)",
+                "{} × {} px · top left (0, 0)",
                 image.width,
                 image.height
             )))
@@ -901,25 +915,14 @@ impl Render for ImageMeasureView {
                     cx.listener(|view, _, window, cx| view.control(Control::Rulers, window, cx)),
                 )
             } else {
-                rulers.opacity(0.45)
+                rulers.opacity(0.45).cursor_default()
             });
-        let main = div()
-            .flex_1()
-            .min_w(px(0.))
-            .h_full()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .px_5()
-            .pb_5()
-            .pt_2()
-            .child(bar)
-            .child(
-                chrome::stage(c)
-                    .flex_1()
-                    .min_h(px(0.))
-                    .child(self.preview_panel(cx)),
-            );
+        let main = super::preview_pane(bar).child(
+            chrome::stage(c)
+                .flex_1()
+                .min_h(px(0.))
+                .child(self.preview_panel(cx)),
+        );
 
         // —— 底栏 ——
         let (status, tone) = if self.failed {
@@ -991,14 +994,7 @@ impl Render for ImageMeasureView {
                     view.control(Control::CopyProbe, window, cx);
                 }
             }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .flex()
-                    .child(sidebar)
-                    .child(main),
-            )
+            .child(chrome::workspace(window, cx, sidebar, main))
             .child(chrome::footer(status, tone, actions, c))
             .into_any_element()
     }
@@ -1007,21 +1003,38 @@ impl Render for ImageMeasureView {
 fn swatch(color: ColorValue, side: f32, c: chrome::Chrome) -> gpui::Div {
     let value = (u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b);
     div()
+        .relative()
         .size(px(side))
         .flex_shrink_0()
+        .overflow_hidden()
         .rounded_md()
         .border_1()
         .border_color(rgb(c.surface.line))
-        .bg(rgb(value))
+        .bg(rgb(0xffffff))
+        .when(color.alpha != 255, |sample| {
+            // 同一半透明颜色在白底和深底上的实际效果。
+            sample.child(div().w(gpui::relative(0.5)).h_full().bg(rgb(0x202020)))
+        })
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .bg(gpui::rgba((value << 8) | u32::from(color.alpha))),
+        )
 }
 
 fn value_row(label: impl Into<gpui::SharedString>, value: String, c: chrome::Chrome) -> gpui::Div {
-    chrome::option_row(label, c).child(
-        div()
-            .text_size(px(13.))
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .child(value),
-    )
+    chrome::option_row(label, c)
+        .min_h(px(24.))
+        .justify_between()
+        .child(
+            div()
+                .text_size(px(13.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(value),
+        )
 }
 
 fn pixel_detail(color: PixelSample) -> String {

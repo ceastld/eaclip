@@ -8,6 +8,11 @@
 
 0.34.7 在安装升级验证中发现兼容性问题，未公开发布。
 
+## [EaClip 0.34.11](https://github.com/ceastld/eaclip/releases/tag/rust-v0.34.11)
+
+- 图片工具和视频转 GIF 根据窗口宽度调整布局。时间轴显示 GIF 选区，批量导出和转 PDF 时可查看进度。
+- 修复录屏标注松手后消失的问题。按一次 Esc 即可恢复鼠标操作，保留已完成的标注。详见[完整更新说明](../release-notes/rust-v0.34.11.md)。
+
 ## [EaClip 0.34.10](https://github.com/ceastld/eaclip/releases/tag/rust-v0.34.10)
 
 - 工作台直接显示「托盘与关闭」。在设置中搜索首次使用引导、本地命令接口或日志，可直接定位到对应功能。

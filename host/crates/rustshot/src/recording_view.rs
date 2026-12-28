@@ -2516,7 +2516,8 @@ impl RecordingView {
                     .is_some_and(KeyOwnerProbe::owns_keyboard),
             ime_composing: self.key_owner.as_ref().is_none_or(KeyOwnerProbe::composing),
             native_dialog: self.picking_save,
-            flyout_open: self.flyout.is_some(),
+            // 标注样式随绘图一起收起，Esc 一次即可恢复鼠标操作。
+            flyout_open: self.flyout.is_some() && !(drawing && self.flyout == Some(Flyout::Style)),
             drawing,
             output_ready: self.preview_output_ready(),
         };
@@ -3256,7 +3257,7 @@ impl RecordingView {
                 "rec-draw",
                 Icon::Markup,
                 if drawing {
-                    tr!("收起标注 · Esc", "Close markup · Esc")
+                    tr!("返回鼠标操作 · Esc", "Return to mouse control · Esc")
                 } else {
                     tr!("标注", "Markup")
                 },
@@ -3461,7 +3462,7 @@ impl RecordingView {
                 "ann-done",
                 Icon::Confirm,
                 p.foreground,
-                tr!("完成标注 · Esc", "Done · Esc"),
+                tr!("返回鼠标操作 · Esc", "Return to mouse control · Esc"),
                 true,
                 p,
             )

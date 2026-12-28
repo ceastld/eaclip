@@ -1,6 +1,11 @@
 //! 视频文件的独立 GIF 导出会话；参数与播放控制分离，隐藏面板不会中断导出。
-use super::{button, video_shortcuts, FrameCompletion, FrameWork, VideoView};
-use crate::gif_export::GifOptions as Options;
+use super::{button, command, video_shortcuts, FrameCompletion, FrameWork, VideoView};
+use crate::{
+    gif_export::GifOptions as Options,
+    settings_widgets::{self as widgets, ButtonKind},
+    tool_window_chrome::{self as chrome, Chrome},
+    toolbar_icons::Icon,
+};
 use gpui::{div, prelude::*, px, rgb, AnyElement, Context, Div, Stateful, Window};
 use std::{
     path::{Path, PathBuf},
@@ -74,9 +79,11 @@ impl VideoView {
     }
 
     pub(super) fn gif_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        button(
+        command(
             "video-gif-toggle",
-            tr!("转 GIF", "Export GIF"),
+            Icon::Video,
+            Some(tr!("转 GIF", "GIF")),
+            tr!("将视频片段导出为 GIF", "Export a video clip as GIF"),
             self.gif_export.visible,
             cx,
         )
@@ -411,175 +418,345 @@ impl VideoView {
         }
     }
 
-    fn gif_option_button(
-        &self,
-        id: &'static str,
-        label: impl Into<gpui::SharedString>,
-        selected: bool,
-        change: Change,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        button(id, label, selected, cx)
-            .opacity(if self.gif_options_locked() { 0.45 } else { 1. })
-            .on_click(cx.listener(move |view, _, _, cx| {
-                view.change_gif_options(change);
-                cx.notify();
-            }))
+    /// 片段标记与播放头使用同一个刻度，缩放窗口时随进度条一起变动。
+    pub(super) fn gif_selection(&self, duration: Duration, c: Chrome) -> Option<Div> {
+        let (start, end) = selection(self.gif_export.options, duration)?;
+        Some(
+            div()
+                .absolute()
+                .left(gpui::relative(start))
+                .w(gpui::relative(end - start))
+                .min_w(px(2.))
+                .bottom(px(2.))
+                .h(px(3.))
+                .rounded_full()
+                .bg(rgb(c.palette.accent)),
+        )
     }
 
-    pub(super) fn gif_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.gif_export.visible {
-            return None;
-        }
-        let p = crate::theme::palette(cx);
+    fn gif_setting(
+        &self,
+        label: &'static str,
+        docked: bool,
+        choices: &[(&'static str, &'static str, Change)],
+        c: Chrome,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let enabled = !self.gif_options_locked();
         let options = self.gif_export.options;
-        let end = options
-            .end
-            .map(format_pts)
-            .unwrap_or_else(|| tr!("片尾", "End").into());
-        let mut panel = div()
-            .id("video-gif-panel")
-            .w_full()
-            .min_h(px(0.))
-            .max_h(px(248.))
-            .overflow_y_scroll()
-            .flex_shrink()
-            .px(px(16.))
-            .py(px(8.))
-            .bg(rgb(p.background))
-            .border_b_1()
-            .border_color(rgb(p.border))
-            .child(
+        let mut group = widgets::segmented(c.surface).w_full();
+        for &(id, text, change) in choices {
+            let selected = match change {
+                Change::Fps(value) => value == options.fps,
+                Change::Side(value) => value == options.max_side,
+                Change::Colors(value) => value == options.colors,
+                _ => unreachable!(),
+            };
+            group = group.child(
+                chrome::segment(id, text, selected, enabled, c)
+                    .flex_1()
+                    .min_w(px(0.))
+                    .px(px(2.))
+                    .when(enabled, |item| {
+                        item.on_click(cx.listener(move |view, _, _, cx| {
+                            view.change_gif_options(change);
+                            cx.notify();
+                        }))
+                    }),
+            );
+        }
+        if docked {
+            chrome::field(label, c).gap(px(6.)).child(group)
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(chrome::hint(label, c).w(px(56.)).flex_shrink_0())
+                .child(group.flex_1().min_w(px(0.)).flex_nowrap())
+        }
+    }
+
+    fn gif_range(&self, duration: Duration, c: Chrome, cx: &mut Context<Self>) -> Div {
+        let options = self.gif_export.options;
+        let span = range_duration(options, duration);
+        let whole = options.start.is_zero() && options.end.is_none();
+        let enabled = !self.gif_options_locked();
+        let can_mark = enabled && self.submitted_frame.is_some();
+        let mut marks = div().flex().gap_2();
+        for (id, label, value, change) in [
+            (
+                "video-gif-start",
+                tr!("设为起点", "Mark start"),
+                format_pts(options.start),
+                Change::Start,
+            ),
+            (
+                "video-gif-end",
+                tr!("设为终点", "Mark end"),
+                options
+                    .end
+                    .map(format_pts)
+                    .unwrap_or_else(|| tr!("片尾", "End").into()),
+                Change::End,
+            ),
+        ] {
+            marks = marks.child(
                 div()
-                    .text_size(px(12.))
-                    .text_color(rgb(p.foreground))
-                    .child(trf!(
-                        "范围：{} → {end}（结束点不包含在内）",
-                        "Range: {} → {end} (end excluded)",
-                        format_pts(options.start)
-                    )),
-            )
-            .child(div().text_size(px(11.)).text_color(rgb(p.muted)).child(tr!(
-                "GIF时间按0.01秒取整；标记使用当前已提交画面的时间。",
-                "GIF time is rounded to 0.01s; marks use the submitted picture time."
-            )))
+                    .id(id)
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(c.surface.track))
+                    .border_1()
+                    .border_color(rgb(c.surface.line))
+                    .when(can_mark, |item| {
+                        item.cursor_pointer()
+                            .hover(move |style| {
+                                style
+                                    .border_color(rgb(c.palette.accent))
+                                    .bg(rgb(c.surface.nav_selected))
+                            })
+                            .active(|style| style.opacity(0.8))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.change_gif_options(change);
+                                cx.notify();
+                            }))
+                    })
+                    .when(!can_mark, |item| item.opacity(0.55))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(value),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(c.palette.muted))
+                            .child(label),
+                    ),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .gap(px(6.))
-                    .py(px(5.))
-                    .child(self.gif_option_button(
-                        "video-gif-start",
-                        tr!("画面设为起点", "Mark start"),
-                        false,
-                        Change::Start,
-                        cx,
+                    .items_center()
+                    .justify_between()
+                    .child(chrome::field_label(
+                        span.map_or_else(
+                            || tr!("截取范围", "Range").to_string(),
+                            |d| {
+                                let time = format_pts(d);
+                                trf!("时长  {time}", "Duration  {time}")
+                            },
+                        ),
+                        c,
                     ))
-                    .child(self.gif_option_button(
-                        "video-gif-end",
-                        tr!("画面设为终点", "Mark end"),
-                        false,
-                        Change::End,
-                        cx,
-                    ))
-                    .child(self.gif_option_button(
-                        "video-gif-whole",
-                        tr!("整段", "Whole video"),
-                        options.start.is_zero() && options.end.is_none(),
-                        Change::Whole,
-                        cx,
-                    )),
-            );
-        let mut fps = option_row(tr!("帧率", "Frame rate"), cx);
-        for (value, id) in [
-            (5, "video-gif-fps-5"),
-            (10, "video-gif-fps-10"),
-            (15, "video-gif-fps-15"),
-        ] {
-            fps = fps.child(self.gif_option_button(
-                id,
-                format!("{value} fps"),
-                options.fps == value,
-                Change::Fps(value),
-                cx,
-            ));
-        }
-        let mut size = option_row(tr!("最长边", "Max side"), cx);
-        for (value, id) in [
-            (320, "video-gif-side-320"),
-            (640, "video-gif-side-640"),
-            (960, "video-gif-side-960"),
-            (1280, "video-gif-side-1280"),
-        ] {
-            size = size.child(self.gif_option_button(
-                id,
-                format!("{value}px"),
-                options.max_side == value,
-                Change::Side(value),
-                cx,
-            ));
-        }
-        let mut colors = option_row(tr!("颜色上限", "Color limit"), cx);
-        for (value, id) in [
-            (64, "video-gif-colors-64"),
-            (128, "video-gif-colors-128"),
-            (256, "video-gif-colors-256"),
-        ] {
-            colors = colors.child(self.gif_option_button(
-                id,
-                value.to_string(),
-                options.colors == value,
-                Change::Colors(value),
-                cx,
-            ));
-        }
-        panel = panel.child(fps).child(size).child(colors);
+                    .child(
+                        button("video-gif-whole", tr!("整段", "Full video"), whole, cx)
+                            .h(px(26.))
+                            .when(enabled, |item| {
+                                item.on_click(cx.listener(|view, _, _, cx| {
+                                    view.change_gif_options(Change::Whole);
+                                    cx.notify();
+                                }))
+                            })
+                            .when(!enabled, |item| item.opacity(0.5).cursor_default()),
+                    ),
+            )
+            .child(marks)
+            .child(chrome::hint(
+                tr!(
+                    "用当前画面标记起点或终点。终点帧不计入，时间精度为 0.01 秒。",
+                    "Mark the current frame. The end frame is excluded. Timing uses 0.01s steps."
+                ),
+                c,
+            ))
+            .when(span.is_some_and(|d| d > Duration::from_secs(60)), |range| {
+                range.child(chrome::hint(
+                    tr!(
+                    "超过 60 秒的 GIF 可能较大，建议缩短片段或降低帧率。",
+                    "Clips over 60 seconds may be large. Try a shorter range or a lower frame rate."
+                ),
+                    c,
+                ))
+            })
+    }
+
+    pub(super) fn gif_panel(
+        &self,
+        docked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let c = chrome::chrome(cx);
         let duration = self
             .player
             .as_ref()
             .map_or(Duration::ZERO, |player| player.position().1);
-        if range_duration(options, duration).is_some_and(|span| span > Duration::from_secs(60)) {
-            panel = panel.child(
-                div()
-                    .py(px(4.))
-                    .text_size(px(12.))
-                    .text_color(rgb(p.muted))
-                    .child(tr!(
-                        "所选范围超过60秒，GIF可能较大；可缩短范围或降低帧率、尺寸。",
-                        "Over 60 seconds: the GIF may be large. Shorten the range or reduce frame rate and size."
-                    )),
-            );
+        let can_save =
+            !self.gif_options_locked() && self.path.is_some() && self.submitted_frame.is_some();
+        let save = chrome::action(
+            "video-gif-export",
+            tr!("另存 GIF…", "Save GIF…"),
+            ButtonKind::Primary,
+            can_save,
+            c,
+        )
+        .when(can_save, |item| {
+            item.on_click(cx.listener(|view, _, window, cx| {
+                view.start_gif_export(window, cx);
+            }))
+        });
+        let mut title = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .h(px(44.))
+            .child(chrome::field_label(tr!("导出 GIF", "Export GIF"), c))
+            .child(div().flex_1());
+        let mut footer = div().flex_shrink_0().px_4().pb_4();
+        if docked {
+            footer = footer.child(save.w_full().h(px(36.)));
+        } else {
+            title = title.child(save);
         }
-        panel = panel.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.))
-                .pt(px(5.))
-                .child(
-                    button("video-gif-export", tr!("另存 GIF…", "Save GIF…"), false, cx)
-                        .opacity(if self.gif_options_locked() { 0.45 } else { 1. })
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.start_gif_export(window, cx);
-                        })),
-                )
-                .child(
-                    button("video-gif-hide", tr!("收起", "Hide"), false, cx).on_click(cx.listener(
-                        |view, _, _, cx| {
-                            view.hide_gif();
-                            cx.notify();
-                        },
-                    )),
-                ),
+        title = title.child(
+            command(
+                "video-gif-hide",
+                if docked {
+                    Icon::ChevronRight
+                } else {
+                    Icon::Chevron
+                },
+                Some(tr!("收起", "Hide")),
+                tr!("收起设置", "Hide settings"),
+                false,
+                cx,
+            )
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.hide_gif();
+                cx.notify();
+            })),
         );
-        Some(panel.into_any_element())
+
+        let range = self.gif_range(duration, c, cx);
+        let settings = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .when(docked, |settings| settings.gap_3())
+            .child(self.gif_setting(
+                if docked {
+                    tr!("帧率 (fps)", "Frame rate (fps)")
+                } else {
+                    tr!("帧率", "FPS")
+                },
+                docked,
+                &[
+                    ("video-gif-fps-5", "5", Change::Fps(5)),
+                    ("video-gif-fps-10", "10", Change::Fps(10)),
+                    ("video-gif-fps-15", "15", Change::Fps(15)),
+                ],
+                c,
+                cx,
+            ))
+            .child(self.gif_setting(
+                if docked {
+                    tr!("最长边 (px)", "Max side (px)")
+                } else {
+                    tr!("最长边", "Max px")
+                },
+                docked,
+                &[
+                    ("video-gif-side-320", "320", Change::Side(320)),
+                    ("video-gif-side-640", "640", Change::Side(640)),
+                    ("video-gif-side-960", "960", Change::Side(960)),
+                    ("video-gif-side-1280", "1280", Change::Side(1280)),
+                ],
+                c,
+                cx,
+            ))
+            .child(self.gif_setting(
+                if docked {
+                    tr!("颜色上限", "Color limit")
+                } else {
+                    tr!("颜色上限", "Colors")
+                },
+                docked,
+                &[
+                    ("video-gif-colors-64", "64", Change::Colors(64)),
+                    ("video-gif-colors-128", "128", Change::Colors(128)),
+                    ("video-gif-colors-256", "256", Change::Colors(256)),
+                ],
+                c,
+                cx,
+            ));
+        let fields = div()
+            .flex()
+            .gap_4()
+            .when(docked, |fields| fields.flex_col())
+            .when(!docked, |fields| fields.flex_wrap())
+            .children([range, settings].map(|section| {
+                section
+                    .min_w(px(0.))
+                    .when(!docked, |section| section.flex_grow().flex_basis(px(210.)))
+            }));
+        div()
+            .id("video-gif-panel")
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .min_h(px(0.))
+            .border_color(rgb(c.surface.line))
+            .bg(rgb(c.surface.card))
+            .when(docked, |panel| {
+                panel.w(px(PANEL_WIDTH)).h_full().border_l_1()
+            })
+            .when(!docked, |panel| {
+                panel
+                    .w_full()
+                    .h(gpui::relative(0.46))
+                    .max_h(px(224.))
+                    .border_t_1()
+            })
+            .child(title)
+            .child(chrome::with_scrollbar(
+                "gif-options-scroll",
+                div()
+                    .id("video-gif-settings")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .px_4()
+                    .pb_4()
+                    .child(fields),
+                window,
+                cx,
+            ))
+            .child(self.gif_status(cx).px_4())
+            .when(docked, |panel| panel.child(footer))
+            .into_any_element()
     }
 
     pub(super) fn gif_status(&self, cx: &mut Context<Self>) -> Div {
         let p = crate::theme::palette(cx);
-        let mut status = div().flex().flex_col().gap(px(4.));
+        let mut status = div().flex().flex_col().flex_shrink_0().gap(px(4.));
+        if self.gif_export.job.is_some() || self.gif_export.feedback.is_some() {
+            status = status.py_2();
+        }
         if let Some(job) = &self.gif_export.job {
             let canceling = job.cancel.load(Ordering::Acquire);
             let text = if canceling {
@@ -587,7 +764,9 @@ impl VideoView {
             } else if matches!(job.phase, Phase::Choosing) {
                 tr!("请选择 GIF 保存位置", "Choose a GIF destination").to_string()
             } else {
-                let progress = job.progress.load(Ordering::Acquire).min(10_000) / 100;
+                let value = job.progress.load(Ordering::Acquire).min(10_000);
+                status = status.child(chrome::progress(value as usize, 10_000, chrome::chrome(cx)));
+                let progress = value / 100;
                 trf!("GIF 导出：{progress}%", "GIF export: {progress}%")
             };
             status = status.child(
@@ -620,6 +799,10 @@ impl VideoView {
         if let Some(feedback) = &self.gif_export.feedback {
             status = status.child(
                 div()
+                    .id("video-gif-feedback")
+                    .tooltip(widgets::hint(feedback.clone()))
+                    .line_clamp(2)
+                    .text_ellipsis()
                     .text_size(px(12.))
                     .text_color(rgb(p.muted))
                     .child(feedback.clone()),
@@ -682,23 +865,20 @@ impl VideoView {
     }
 }
 
-fn option_row(label: &'static str, cx: &Context<VideoView>) -> Div {
-    let p = crate::theme::palette(cx);
-    div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.))
-        .py(px(3.))
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(rgb(p.muted))
-                .child(label),
-        )
+pub(super) const PANEL_WIDTH: f32 = 284.;
+
+fn selection(options: Options, duration: Duration) -> Option<(f32, f32)> {
+    if duration.is_zero() || (options.start.is_zero() && options.end.is_none()) {
+        return None;
+    }
+    let start = options.start.as_secs_f64() / duration.as_secs_f64();
+    let end = options.end.unwrap_or(duration).as_secs_f64() / duration.as_secs_f64();
+    (start < end && end <= 1.).then_some((start as f32, end as f32))
 }
 
 fn format_pts(time: Duration) -> String {
+    // 显示精度为百分之一秒，避免把 0.599999 秒截断显示为 0.59。
+    let time = time.saturating_add(Duration::from_millis(5));
     format!(
         "{}.{:02}",
         video_shortcuts::format_time(time),
@@ -771,6 +951,28 @@ fn validate_range(options: Options, duration: Duration) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn displayed_marks_round_across_second_and_minute_boundaries() {
+        assert_eq!(format_pts(Duration::from_micros(599_999)), "0:00.60");
+        assert_eq!(format_pts(Duration::from_millis(59_994)), "0:59.99");
+        assert_eq!(format_pts(Duration::from_millis(59_995)), "1:00.00");
+    }
+
+    #[test]
+    fn timeline_matches_marks_and_omits_unknown_or_whole_ranges() {
+        let duration = Duration::from_secs(4);
+        let mut options = Options::default();
+        assert_eq!(selection(options, duration), None);
+        options.start = Duration::from_secs(1);
+        assert_eq!(selection(options, Duration::ZERO), None);
+        assert_eq!(selection(options, duration), Some((0.25, 1.)));
+        options.end = Some(Duration::from_secs(3));
+        assert_eq!(selection(options, duration), Some((0.25, 0.75)));
+        assert_eq!(selection(options, Duration::from_secs(2)), None);
+        options.end = Some(options.start);
+        assert_eq!(selection(options, duration), None);
+    }
 
     #[test]
     fn range_rejects_reversed_short_and_out_of_source_marks() {

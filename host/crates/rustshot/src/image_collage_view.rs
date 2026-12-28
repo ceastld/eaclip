@@ -672,9 +672,12 @@ impl ImageCollageView {
             Some(ActivityKind::Save) => {
                 tr!("正在保存，参数暂时锁定…", "Saving; options are locked…")
             }
+            None if self.paths.is_empty() && self.host == ToolHost::Popup => {
+                tr!("从图库添加要拼接的图片", "Add images from the gallery")
+            }
             None if self.paths.is_empty() => tr!(
-                "从左侧选择截图，或添加图片文件",
-                "Pick captures on the left or add image files"
+                "选择最近截图，或添加图片文件",
+                "Pick recent captures or add image files"
             ),
             None if self.result.is_some() => tr!("拼接结果已就绪", "Collage ready"),
             None => tr!("即将更新预览…", "Updating preview…"),
@@ -810,12 +813,18 @@ impl Render for ImageCollageView {
                 ),
             ));
         }
+        // 横排沿垂直方向对齐，竖排沿水平方向对齐，网格在单元格内同时沿两轴对齐。
+        let (start, end) = match layout {
+            Layout::Row => (tr!("顶部", "Top"), tr!("底部", "Bottom")),
+            Layout::Column => (tr!("左侧", "Left"), tr!("右侧", "Right")),
+            Layout::Grid => (tr!("左上", "Top left"), tr!("右下", "Bottom right")),
+        };
         let alignment = chrome::field(tr!("对齐", "Align"), c).child(chrome::choice(
             "collage-alignment",
             &[
-                (tr!("起点", "Start"), CollageAlignment::Start),
+                (start, CollageAlignment::Start),
                 (tr!("居中", "Center"), CollageAlignment::Center),
-                (tr!("终点", "End"), CollageAlignment::End),
+                (end, CollageAlignment::End),
             ],
             self.options.alignment,
             editable,
@@ -852,19 +861,25 @@ impl Render for ImageCollageView {
                 Self::set_format,
             ))
             .child(chrome::hint(
-                tr!(
-                    "PNG、WebP（无损）保留透明，JPEG、BMP 用白底；动图只取首帧。",
-                    "PNG and lossless WebP keep transparency; JPEG and BMP use white. Animated images use the first frame."
-                ),
+                match self.encoding.format {
+                    SaveFormat::Jpeg | SaveFormat::Bmp => tr!(
+                        "透明区域填充白色。动图只取首帧。",
+                        "Transparent areas become white. Animated images use the first frame."
+                    ),
+                    _ => tr!(
+                        "保留透明区域。动图只取首帧。",
+                        "Transparency is preserved. Animated images use the first frame."
+                    ),
+                },
                 c,
             ));
 
         let sidebar = chrome::sidebar("collage-sidebar", c)
             .children(sources)
             .child(arrange)
+            .child(alignment)
             .child(spacing)
             .child(sizing)
-            .child(alignment)
             .child(background)
             .child(format);
 
@@ -873,12 +888,15 @@ impl Render for ImageCollageView {
             .flex_1()
             .min_w(px(0.))
             .min_h(px(0.))
-            .p_4()
+            .p_2()
             .child(match &self.preview {
                 Some(image) => img(image.clone())
                     .size_full()
                     .object_fit(ObjectFit::Contain)
                     .into_any_element(),
+                None if !self.notice.is_empty() && !self.busy() => {
+                    chrome::empty_state(Icon::Collage, self.notice.clone(), c).into_any_element()
+                }
                 None => chrome::empty_state(Icon::Collage, self.status(), c).into_any_element(),
             });
         let paths = self.paths.clone();
@@ -894,34 +912,68 @@ impl Render for ImageCollageView {
         let main = div()
             .flex_1()
             .min_w(px(0.))
+            .min_h(px(0.))
             .h_full()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_5()
+            .gap_2()
+            .p_3()
+            .child(stage)
             .child(
                 div()
                     .flex()
+                    .flex_shrink_0()
                     .items_center()
+                    .justify_between()
                     .gap_2()
                     .child(chrome::field_label(
                         trf!(
-                            "按顺序拼接 · {} / {MAX_SOURCES}",
-                            "Joined in order · {} / {MAX_SOURCES}",
+                            "拼接顺序  {} / {MAX_SOURCES}",
+                            "Order  {} / {MAX_SOURCES}",
                             self.paths.len()
                         ),
                         c,
                     ))
-                    .child(chrome::hint(tr!("拖动调整顺序", "Drag to reorder"), c)),
+                    .when(editable && self.paths.len() > 1, |bar| {
+                        bar.child(
+                            chrome::hint(tr!("拖动排序", "Drag to reorder"), c)
+                                .min_w(px(0.))
+                                .truncate(),
+                        )
+                    })
+                    // 末尾添加格可能被卷出视野，弹层没有侧栏文件入口。
+                    .when(
+                        self.host == ToolHost::Popup && self.paths.len() < MAX_SOURCES,
+                        |bar| {
+                            let add = chrome::action(
+                                "collage-gallery-add",
+                                tr!("从图库添加", "Add from gallery"),
+                                ButtonKind::Secondary,
+                                editable,
+                                c,
+                            )
+                            .h(px(28.));
+                            bar.child(if editable {
+                                add.on_click(
+                                    cx.listener(|view, _, window, cx| view.strip_add(window, cx)),
+                                )
+                            } else {
+                                add
+                            })
+                        },
+                    ),
             )
             .child(
                 div()
                     .id("collage-strip")
                     .flex_shrink_0()
-                    .max_h(px(260.))
+                    // 来源换行时仅在条内滚动，预览大小不会随图片数量改变。
+                    .h(px(90.))
+                    .max_h(gpui::relative(0.42))
                     .overflow_y_scroll()
                     .child(strip::strip(
                         "collage-tile",
+                        (112., 52.),
                         tiles,
                         editable,
                         (self.paths.len() < MAX_SOURCES).then(|| {
@@ -938,8 +990,7 @@ impl Render for ImageCollageView {
                         Self::strip_remove,
                         Self::strip_add,
                     )),
-            )
-            .child(stage);
+            );
 
         let (status, tone): (String, Tone) = if !self.notice.is_empty() {
             (
@@ -1024,14 +1075,7 @@ impl Render for ImageCollageView {
                     cx.stop_propagation();
                 }
             }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .flex()
-                    .child(sidebar)
-                    .child(main),
-            )
+            .child(chrome::workspace(window, cx, sidebar, main))
             .child(chrome::footer(status, tone, actions, c))
             .into_any_element()
     }

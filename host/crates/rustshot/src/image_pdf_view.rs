@@ -671,27 +671,34 @@ impl Render for ImagePdfView {
         let sidebar = chrome::sidebar("pdf-sidebar", c)
             .children(sources)
             .child(paper)
-            .child(margins)
+            .child(margins.child(page_summary(self.options, c)))
             .child(chrome::hint(
                 tr!(
-                    "每张图片一页，等比居中不裁剪，透明处为白色；原尺寸按 96 dpi 排版。最多 128 页。",
-                    "One image per page, centered without cropping; transparency becomes white. Image size uses 96 dpi. Up to 128 pages."
+                    "每张图片单独成页，等比居中，不裁剪。透明区域填充白色。",
+                    "One image per page, centered without cropping. Transparent areas become white."
                 ),
                 c,
             ));
 
         // —— 页面列表 ——
-        let mut header = div().flex().items_center().gap_2().flex_shrink_0().child(
-            div()
-                .flex_1()
-                .text_size(px(14.))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(trf!(
-                    "页面 · {} / {max_pages}",
-                    "Pages · {} / {max_pages}",
-                    self.pages.len()
-                )),
-        );
+        let mut header = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .flex_grow()
+                    .whitespace_nowrap()
+                    .text_size(px(14.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(trf!(
+                        "页面  {} / {max_pages}",
+                        "Pages  {} / {max_pages}",
+                        self.pages.len()
+                    )),
+            );
         for (id, label, control, enabled) in [
             (
                 "pdf-sort",
@@ -745,13 +752,14 @@ impl Render for ImagePdfView {
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
-            .p_3()
+            .p_2()
             .rounded_lg()
             .border_1()
             .border_color(rgb(c.surface.line))
             .bg(rgb(c.surface.track))
             .child(strip::strip(
                 "pdf-tile",
+                (132., 84.),
                 tiles,
                 unlocked,
                 add_label,
@@ -760,25 +768,24 @@ impl Render for ImagePdfView {
                 Self::strip_move,
                 Self::strip_remove,
                 Self::strip_add,
-            ))
-            .when(self.pages.len() > 1, |list| {
-                list.child(div().pt_3().child(chrome::hint(
-                    tr!(
-                        "每格一页，拖动调整页序。",
-                        "One page per tile; drag to reorder."
-                    ),
-                    c,
-                )))
-            });
+            ));
         let main = div()
             .flex_1()
             .min_w(px(0.))
+            .min_h(px(0.))
             .h_full()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_5()
+            .gap_2()
+            .p_3()
             .child(header)
+            .when(self.active.is_some(), |main| {
+                main.child(chrome::progress(
+                    self.progress.min(self.pages.len()),
+                    self.pages.len(),
+                    c,
+                ))
+            })
             .child(list);
 
         // —— 操作栏 ——
@@ -811,16 +818,25 @@ impl Render for ImagePdfView {
             )
         } else if self.pages.is_empty() {
             (
-                tr!("选择截图或添加图片文件", "Pick captures or add image files").into(),
+                if self.host == ToolHost::Popup {
+                    tr!("从图库添加图片", "Add images from the gallery")
+                } else {
+                    tr!("选择截图或添加图片文件", "Pick captures or add image files")
+                }
+                .into(),
                 Tone::Idle,
             )
         } else {
             (
-                trf!(
-                    "共 {} 页，保存时才读取图片",
-                    "{} pages; images are read when saving",
-                    self.pages.len()
-                ),
+                if self.pages.len() > 1 {
+                    tr!("拖动缩略图调整页序", "Drag thumbnails to reorder pages")
+                } else {
+                    tr!(
+                        "已添加 1 页，可继续添加图片",
+                        "1 page ready. Add more images if needed."
+                    )
+                }
+                .into(),
                 Tone::Idle,
             )
         };
@@ -892,17 +908,75 @@ impl Render for ImagePdfView {
                     }
                 }
             }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .flex()
-                    .child(sidebar)
-                    .child(main),
-            )
+            .child(chrome::workspace(window, cx, sidebar, main))
             .child(chrome::footer(status, tone, actions, c))
             .into_any_element()
     }
+}
+
+/// 原尺寸随每页图片变化，只有 A4 有固定的纸张和可用区域。
+fn page_summary(options: PdfOptions, c: chrome::Chrome) -> gpui::Div {
+    let (width, height) = match options.page_size {
+        PdfPageSize::A4Portrait => (210, 297),
+        PdfPageSize::A4Landscape => (297, 210),
+        PdfPageSize::ImagePixels { dpi } => {
+            return chrome::hint(
+                trf!(
+                    "按 {dpi} dpi 保留图片尺寸，页边距加在图片外侧。",
+                    "Image size at {dpi} dpi, plus the margins on each side."
+                ),
+                c,
+            );
+        }
+    };
+    let margin = options.margin_mm.round() as i32;
+    let scale = 54. / 297.;
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .p_2()
+        .rounded_md()
+        .bg(rgb(c.surface.track))
+        .child(
+            div()
+                .w(px(54.))
+                .flex_shrink_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(width as f32 * scale))
+                        .h(px(height as f32 * scale))
+                        .border_1()
+                        .border_color(rgb(c.palette.border))
+                        .bg(rgb(c.surface.raised))
+                        .p(px(margin as f32 * scale))
+                        .child(
+                            div()
+                                .size_full()
+                                .border_1()
+                                .border_color(rgb(c.palette.accent))
+                                .bg(rgb(c.palette.selected)),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(chrome::field_label(format!("A4  {width} × {height} mm"), c))
+                .child(chrome::hint(
+                    trf!(
+                        "可用区域 {} × {} mm",
+                        "Usable area {} × {} mm",
+                        width - 2 * margin,
+                        height - 2 * margin,
+                    ),
+                    c,
+                )),
+        )
 }
 
 fn pdf_path(mut path: PathBuf) -> ToolResult<PathBuf> {

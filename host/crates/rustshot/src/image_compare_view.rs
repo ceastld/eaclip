@@ -937,11 +937,13 @@ impl ImageCompareView {
             .justify_center()
             .rounded_md()
             .text_size(px(12.))
+            .whitespace_nowrap()
             .text_color(rgb(c.palette.foreground))
             .when(!enabled, |tool| tool.opacity(0.4))
             .when(enabled, |tool| {
                 tool.cursor_pointer()
                     .hover(move |style| style.bg(rgb(c.palette.hover)))
+                    .active(|style| style.opacity(0.8))
                     .on_click(
                         cx.listener(move |view, _, window, cx| view.control(action, window, cx)),
                     )
@@ -953,6 +955,7 @@ impl ImageCompareView {
     fn panel(&self, side: Side, cx: &mut Context<Self>) -> AnyElement {
         let palette = crate::theme::palette(cx);
         let surface = crate::settings_widgets::surface(cx);
+        let selected = self.visible_active_side() == side;
         let index = side.index();
         let label = short_label(&self.labels[index]);
         let dimensions = if side == Side::Before {
@@ -991,7 +994,7 @@ impl ImageCompareView {
             .rounded_lg()
             .overflow_hidden()
             .border_1()
-            .border_color(rgb(if self.active_side == side {
+            .border_color(rgb(if selected {
                 palette.accent
             } else {
                 surface.line
@@ -1117,12 +1120,13 @@ impl ImageCompareView {
             .h_full()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_1()
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
+                    .h(px(28.))
                     .gap_2()
                     .text_size(px(13.))
                     .child(
@@ -1133,28 +1137,37 @@ impl ImageCompareView {
                             .items_center()
                             .justify_center()
                             .rounded_full()
-                            .bg(rgb(if self.active_side == side {
+                            .bg(rgb(if selected {
                                 palette.accent
                             } else {
                                 surface.raised
                             }))
                             .text_size(px(11.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(if self.active_side == side {
+                            .text_color(rgb(if selected {
                                 surface.on_accent
                             } else {
                                 palette.foreground
                             }))
                             .child(number),
                     )
-                    .child(div().min_w(px(0.)).truncate().child(label))
+                    .child(
+                        div()
+                            .id(("compare-name", index))
+                            .tooltip(widgets::hint(self.labels[index].clone()))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .child(label),
+                    )
                     .when(dimensions.0 > 0 && dimensions.1 > 0, |row| {
                         row.child(
                             div()
                                 .flex_shrink_0()
                                 .text_size(px(12.))
                                 .text_color(rgb(palette.muted))
-                                .child(format!("{} × {}", dimensions.0, dimensions.1)),
+                                .whitespace_nowrap()
+                                .child(format!("{}×{}", dimensions.0, dimensions.1)),
                         )
                     }),
             )
@@ -1180,7 +1193,7 @@ impl Render for ImageCompareView {
         let c = chrome::chrome(cx);
         let viewport_enabled =
             self.frames.is_some() && !self.closing && !self.loading && !self.prompt_pending;
-        let mut images = div().flex_1().min_h(px(0.)).flex().gap_4().px_5().pb_4();
+        let mut images = div().flex_1().min_h(px(0.)).flex().gap_3().p_3();
         images = match self.mode {
             CompareMode::Before => images.child(self.panel(Side::Before, cx)),
             CompareMode::After => images.child(self.panel(Side::After, cx)),
@@ -1197,13 +1210,12 @@ impl Render for ImageCompareView {
         };
         let files_enabled = !self.closing && !self.loading && !self.prompt_pending;
         let swap_enabled = self.mode == CompareMode::SideBySide && !self.closing;
-        let toolbar = div()
-            .flex_shrink_0()
+        // 窄窗下按功能组换行，缩放键与显示模式始终各自成组。
+        let modes = div()
             .flex()
             .items_center()
             .gap_2()
-            .px_5()
-            .py_3()
+            .flex_shrink_0()
             .child(chrome::choice(
                 "compare-mode",
                 &[
@@ -1219,13 +1231,17 @@ impl Render for ImageCompareView {
             ))
             .child(self.tool(
                 "compare-swap",
-                tr!("⇄ 交换", "⇄ Swap").into_any_element(),
+                tr!("交换左右", "Swap").into_any_element(),
                 swap_enabled,
                 Control::Swap,
                 c,
                 cx,
-            ))
-            .child(div().flex_1())
+            ));
+        let zoom_and_files = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .flex_shrink_0()
             .child(
                 widgets::segmented(c.surface)
                     .flex_nowrap()
@@ -1265,7 +1281,7 @@ impl Render for ImageCompareView {
             .child({
                 let files = chrome::action(
                     "compare-files",
-                    tr!("换图片…", "Change images…"),
+                    tr!("更换图片…", "Change images…"),
                     ButtonKind::Secondary,
                     files_enabled,
                     c,
@@ -1278,6 +1294,20 @@ impl Render for ImageCompareView {
                     files
                 }
             });
+        let toolbar = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .bg(rgb(c.surface.card))
+            .border_b_1()
+            .border_color(rgb(c.surface.line))
+            .child(modes)
+            .child(zoom_and_files);
         let (status, tone) = if let Some(error) = &self.error {
             (error.clone(), Tone::Failed)
         } else if self.loading {
@@ -1299,8 +1329,8 @@ impl Render for ImageCompareView {
         } else {
             (
                 tr!(
-                    "滚轮缩放、拖动平移，两侧同步 · F 适应 · 0 原始大小 · X 交换",
-                    "Wheel to zoom, drag to pan; both sides follow · F fit · 0 actual size · X swap"
+                    "滚轮缩放 · 拖动平移 · F 适应 · 0 原始大小 · X 交换",
+                    "Wheel to zoom · Drag to pan · F fit · 0 actual · X swap"
                 )
                 .to_owned(),
                 Tone::Idle,
@@ -1594,7 +1624,7 @@ fn paint_status(
     let len = text.len();
     let line = window.text_system().shape_line(
         text.into(),
-        px(11.),
+        px(12.),
         &[gpui::TextRun {
             len,
             font: window.text_style().font(),
@@ -1611,7 +1641,7 @@ fn paint_status(
         }),
         |window| {
             line.paint(
-                point(px((rect.x + 5.) as f32), px((rect.y + 2.) as f32)),
+                point(px((rect.x + 8.) as f32), px((rect.y + 2.) as f32)),
                 px(18.),
                 window,
                 cx,

@@ -17,8 +17,6 @@ use std::{
     },
 };
 
-const TILE_WIDTH: f32 = 132.;
-const THUMB_HEIGHT: f32 = 84.;
 const THUMB_MAX: (u32, u32) = (264, 168);
 
 /// 按路径缓存的缩略图；`None` 表示正在读取或读取失败，不重复排队。
@@ -224,6 +222,7 @@ pub(crate) fn drop_end<V: 'static>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn strip<V: 'static>(
     id: &'static str,
+    (tile_width, thumb_height): (f32, f32),
     tiles: Vec<Tile>,
     editable: bool,
     add: Option<SharedString>,
@@ -239,7 +238,7 @@ pub(crate) fn strip<V: 'static>(
         let group: SharedString = format!("{id}-{index}").into();
         let mut picture = div()
             .relative()
-            .h(px(THUMB_HEIGHT))
+            .h(px(thumb_height))
             .w_full()
             .flex()
             .items_center()
@@ -311,7 +310,7 @@ pub(crate) fn strip<V: 'static>(
         let cell = div()
             .id((id, index))
             .group(group)
-            .w(px(TILE_WIDTH))
+            .w(px(tile_width))
             .flex()
             .flex_col()
             .gap_1()
@@ -323,6 +322,8 @@ pub(crate) fn strip<V: 'static>(
             .child(picture)
             .child(
                 div()
+                    .id((id, 20_000 + index))
+                    .tooltip(crate::settings_widgets::hint(tile.title.clone()))
                     .px_1()
                     .truncate()
                     .text_size(px(12.))
@@ -342,8 +343,8 @@ pub(crate) fn strip<V: 'static>(
     if let Some(label) = add {
         let add = div()
             .id((id, usize::MAX))
-            .w(px(TILE_WIDTH))
-            .h(px(THUMB_HEIGHT + 34.))
+            .w(px(tile_width))
+            .h(px(thumb_height + 34.))
             .flex()
             .flex_col()
             .items_center()

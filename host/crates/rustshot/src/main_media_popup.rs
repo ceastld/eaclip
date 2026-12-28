@@ -202,13 +202,13 @@ impl SettingsView {
         } else {
             f32::from(window.viewport_size().width)
         };
-        let width = (available - 32.).clamp(1., 1240.);
+        let inset = if available < 900. { 8. } else { 16. };
+        let width = (available - 2. * inset).clamp(1., 1240.);
         let top = if self.is_panel() {
             0.
         } else {
             titlebar::HEIGHT
         };
-        let height = (f32::from(window.viewport_size().height) - top - 32.).clamp(1., 860.);
         let label = if self.media_popup.video {
             tr!("视频预览", "Video preview")
         } else {
@@ -235,6 +235,7 @@ impl SettingsView {
                 .bottom_0()
                 .left_0()
                 .right_0()
+                .py(px(inset))
                 .occlude()
                 .bg(rgba(0x00000099))
                 .flex()
@@ -254,8 +255,8 @@ impl SettingsView {
                             popup.track_focus(focus)
                         })
                         .w(px(width))
-                        .h(px(height))
-                        .max_h_full()
+                        .h_full()
+                        .max_h(px(860.))
                         .flex()
                         .flex_col()
                         .rounded_xl()
@@ -273,35 +274,43 @@ impl SettingsView {
                             }
                             cx.stop_propagation();
                         }))
-                        .child(
-                            div()
-                                .h(px(48.))
-                                .flex_shrink_0()
-                                .px_4()
-                                .flex()
-                                .items_center()
-                                .gap_3()
-                                .border_b_1()
-                                .border_color(rgb(surface.line))
-                                .child(
+                        // 播放器自己的工具栏已含文件名和关闭入口，加载失败仍保留宿主标题栏。
+                        .when(
+                            !matches!(self.media_popup.content, Some(Content::Video(_))),
+                            |popup| {
+                                popup.child(
                                     div()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(label),
+                                        .h(px(44.))
+                                        .flex_shrink_0()
+                                        .px_4()
+                                        .flex()
+                                        .items_center()
+                                        .gap_3()
+                                        .border_b_1()
+                                        .border_color(rgb(surface.line))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(label),
+                                        )
+                                        .child(div().flex_1().min_w(px(0.)).text_size(px(12.)))
+                                        .child(
+                                            widgets::button(
+                                                "main-media-popup-close",
+                                                tr!("关闭 · Esc", "Close · Esc"),
+                                                widgets::ButtonKind::Secondary,
+                                                palette,
+                                                surface,
+                                            )
+                                            .on_click(
+                                                cx.listener(|view, _, window, cx| {
+                                                    view.close_media_popup(window, cx)
+                                                }),
+                                            ),
+                                        ),
                                 )
-                                .child(div().flex_1().min_w(px(0.)).text_size(px(12.)))
-                                .child(
-                                    widgets::button(
-                                        "main-media-popup-close",
-                                        tr!("关闭 · Esc", "Close · Esc"),
-                                        widgets::ButtonKind::Secondary,
-                                        palette,
-                                        surface,
-                                    )
-                                    .on_click(cx.listener(
-                                        |view, _, window, cx| view.close_media_popup(window, cx),
-                                    )),
-                                ),
+                            },
                         )
                         .child(
                             div()

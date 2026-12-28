@@ -27,8 +27,8 @@ use std::{
 
 /// 输入停顿多久后自动生成；生成很快，停顿只为少做中间结果。
 const AUTO_GENERATE_DELAY: Duration = Duration::from_millis(250);
-/// 预览中二维码卡片的边长（逻辑像素）。
-const PREVIEW_CARD: f32 = 280.;
+/// 预览最长边。二维码本身带白底和四周静区，小窗等比缩小。
+const PREVIEW_SIDE: f32 = 512.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JobKind {
@@ -478,7 +478,7 @@ impl Render for ImageQrView {
         let length = self.text.read(cx).text().len();
         let too_long = length > core::MAX_TEXT_BYTES;
 
-        let mut sizes = crate::settings_widgets::segmented(c.surface);
+        let mut sizes = crate::settings_widgets::segmented(c.surface).flex_nowrap();
         for (id, scale, label) in scales() {
             let segment = chrome::segment(id, label, self.scale == scale, enabled, c);
             sizes = sizes.child(if enabled {
@@ -492,29 +492,27 @@ impl Render for ImageQrView {
 
         let stage = chrome::stage(c)
             .flex_1()
-            .min_h(px(200.))
+            .min_h(px(0.))
+            .p_3()
             .child(match &self.preview {
-                Some(image) => div()
-                    .size(px(PREVIEW_CARD))
-                    .p_3()
-                    .rounded_lg()
-                    .bg(rgb(0xffffff))
-                    .shadow_md()
-                    .child(
-                        img(image.clone())
-                            .size_full()
-                            .object_fit(ObjectFit::Contain),
-                    )
+                Some(image) => img(image.clone())
+                    .size_full()
+                    .max_w(px(PREVIEW_SIDE))
+                    .max_h(px(PREVIEW_SIDE))
+                    .object_fit(ObjectFit::Contain)
                     .into_any_element(),
                 None => chrome::empty_state(
                     Icon::Qr,
-                    if self.job.is_some() {
-                        self.status()
+                    if too_long {
+                        tr!("内容过长，请缩短后重试", "Shorten the content to continue")
+                    } else if self.job.is_some() || self.auto.is_some() {
+                        tr!("正在生成二维码…", "Generating QR code…")
+                    } else if self.failed {
+                        tr!("无法生成二维码", "Could not generate QR code")
+                    } else if length > 0 {
+                        tr!("按回车重新生成", "Press Enter to try again")
                     } else {
-                        tr!(
-                            "在上方输入文字或链接，二维码会自动生成",
-                            "Type text or a link above; the QR code appears here"
-                        )
+                        tr!("二维码预览", "QR code preview")
                     },
                     c,
                 )
@@ -598,35 +596,64 @@ impl Render for ImageQrView {
             );
         }
 
-        let body = div()
-            .flex_1()
-            .min_h(px(0.))
+        let (compact, probe) = chrome::compact_layout(window, cx);
+        let input = div()
+            .min_w(px(0.))
+            .when(compact, |input| input.w_full())
+            .when(!compact, |input| input.flex_1())
             .flex()
             .flex_col()
-            .gap_4()
-            .p_5()
+            .gap_2()
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap_2()
+                    .items_center()
+                    .justify_between()
                     .child(chrome::field_label(tr!("内容", "Content"), c))
-                    .child(self.text.clone())
                     .child(
                         div()
-                            .flex()
-                            .justify_end()
-                            .text_size(px(11.))
+                            .text_size(px(12.))
                             .text_color(rgb(if too_long {
                                 palette.danger
                             } else {
                                 palette.muted
                             }))
-                            .child(format!("{length} / {}", core::MAX_TEXT_BYTES)),
+                            .child(trf!(
+                                "{length} / {} 字节",
+                                "{length} / {} bytes",
+                                core::MAX_TEXT_BYTES
+                            )),
                     ),
             )
-            .child(stage)
-            .child(chrome::option_row(tr!("尺寸", "Size"), c).child(sizes));
+            .child(self.text.clone());
+        let size = if compact {
+            chrome::option_row(tr!("输出尺寸", "Output size"), c)
+                .justify_between()
+                .child(sizes)
+        } else {
+            chrome::field(tr!("输出尺寸", "Output size"), c)
+                .w(px(232.))
+                .child(sizes)
+        };
+        let body = div()
+            .relative()
+            .child(probe)
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .gap_4()
+                    .when(compact, |bar| bar.flex_col().gap_2())
+                    .child(input)
+                    .child(size),
+            )
+            .child(stage);
 
         chrome::shell(c)
             .track_focus(&self.focus)
@@ -654,9 +681,10 @@ impl Render for ImageQrView {
 }
 
 fn preview_image(image: &Image, cancel: &AtomicBool) -> ToolResult<Arc<RenderImage>> {
-    let scale = (512. / f64::from(image.width))
-        .min(512. / f64::from(image.height))
-        .min(1.);
+    // 小码先用最近邻整倍放大，再交给画布适配可用空间，避免直接拉伸小纹理。
+    // 复制和保存仍使用原始图像。
+    let scale = f64::from(PREVIEW_SIDE) / f64::from(image.width.max(image.height));
+    let scale = if scale >= 1. { scale.floor() } else { scale };
     let width = (f64::from(image.width) * scale).round().max(1.) as u32;
     let height = (f64::from(image.height) * scale).round().max(1.) as u32;
     let preview = resize(
@@ -678,6 +706,17 @@ fn preview_image(image: &Image, cancel: &AtomicBool) -> ToolResult<Arc<RenderIma
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_qr_preview_uses_whole_pixel_multiples() {
+        let cancel = AtomicBool::new(false);
+        let image = core::generate("EaClip", 4, ToolLimits::default(), &cancel).unwrap();
+        let preview = preview_image(&image, &cancel).unwrap();
+        let width = u32::from(preview.size(0).width);
+        assert!(width > image.width && width <= PREVIEW_SIDE as u32);
+        assert_eq!(width % image.width, 0);
+        assert_eq!(width, u32::from(preview.size(0).height));
+    }
 
     #[test]
     fn image_tool_qr_view_preview_is_bounded_and_keeps_generated_pixels_unmodified() {

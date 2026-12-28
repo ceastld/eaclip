@@ -36,7 +36,9 @@ mod video_view_visibility;
 use crate::{
     preview_audio::AudioStreamSelection,
     recording_preview::{Player, RATES},
-    video_controls::{button, ratio_at, slider, SliderBounds},
+    settings_widgets as widgets, tool_window_chrome as chrome,
+    toolbar_icons::Icon,
+    video_controls::{button, command, ratio_at, slider, SliderBounds},
     video_file_queue::VideoFileQueue,
     video_frame_export::FrameSnapshot,
     video_shortcuts::{self, VideoShortcut},
@@ -797,12 +799,7 @@ impl VideoView {
 
     fn subtitle_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
         let p = crate::theme::palette(cx);
-        let mut row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.))
-            .pt(px(5.));
+        let mut row = div().flex().flex_wrap().items_center().gap(px(4.));
         if let Some(job) = &self.subtitle_job {
             let canceled = job.0.load(Ordering::Acquire);
             return row
@@ -831,9 +828,11 @@ impl VideoView {
                 );
         }
         row = row.child(
-            button(
+            command(
                 "video-load-subtitles",
-                tr!("本地字幕", "Local subtitles"),
+                Icon::Text,
+                Some(tr!("字幕", "Subtitles")),
+                tr!("载入本地字幕 · L", "Load subtitles · L"),
                 self.subtitles.is_some(),
                 cx,
             )
@@ -1228,14 +1227,9 @@ impl VideoView {
         cx.notify();
     }
 
-    fn frame_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn frame_controls(&self, compact: bool, cx: &mut Context<Self>) -> gpui::Div {
         let p = crate::theme::palette(cx);
-        let mut row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.))
-            .pt(px(5.));
+        let mut row = div().flex().flex_wrap().items_center().gap(px(4.));
         if let Some(job) = &self.frame_job {
             let canceled = job.cancel.load(Ordering::Acquire);
             let label = if canceled {
@@ -1268,37 +1262,47 @@ impl VideoView {
                     ),
                 );
         } else if self.submitted_frame.is_some() && self.frame_draw_error.is_none() {
-            for (id, action, label) in [
+            for (id, action, icon, label, hint) in [
                 (
                     "video-copy-frame",
                     FrameAction::Copy,
-                    tr!("复制当前帧", "Copy frame"),
+                    Icon::Copy,
+                    tr!("复制", "Copy"),
+                    tr!("复制当前帧 · Ctrl+C", "Copy frame · Ctrl+C"),
                 ),
                 (
                     "video-save-frame",
                     FrameAction::Save,
+                    Icon::Save,
                     tr!("保存 PNG", "Save PNG"),
+                    tr!("保存当前帧 · Ctrl+S", "Save frame · Ctrl+S"),
                 ),
                 (
                     "video-edit-frame",
                     FrameAction::Edit,
-                    tr!("图片编辑", "Edit image"),
+                    Icon::Edit,
+                    tr!("编辑", "Edit"),
+                    tr!("编辑当前帧 · E", "Edit frame · E"),
                 ),
                 (
                     "video-pin-frame",
                     FrameAction::Pin,
-                    tr!("贴出当前帧", "Pin frame"),
+                    Icon::Pin,
+                    tr!("贴图", "Pin"),
+                    tr!("贴出当前帧 · P", "Pin frame · P"),
                 ),
             ] {
-                row = row.child(button(id, label, false, cx).on_click(cx.listener(
-                    move |view, _, window, cx| match action {
-                        FrameAction::Copy => view.copy_frame(window, cx),
-                        FrameAction::Save => view.save_frame(window, cx),
-                        FrameAction::Edit | FrameAction::Pin => {
-                            view.convert_frame(action, window, cx)
-                        }
-                    },
-                )));
+                row = row.child(
+                    command(id, icon, (!compact).then_some(label), hint, false, cx).on_click(
+                        cx.listener(move |view, _, window, cx| match action {
+                            FrameAction::Copy => view.copy_frame(window, cx),
+                            FrameAction::Save => view.save_frame(window, cx),
+                            FrameAction::Edit | FrameAction::Pin => {
+                                view.convert_frame(action, window, cx)
+                            }
+                        }),
+                    ),
+                );
             }
         }
         row
@@ -1459,13 +1463,22 @@ impl Render for VideoView {
             let _ = window.drop_image(image);
         }
         self.retired.append(&mut self.retiring);
-        let p = crate::theme::palette(cx);
-        let narrow = if self.presentation == Presentation::Popup {
+        let c = chrome::chrome(cx);
+        let p = c.palette;
+        // 弹层实际内容宽度可能小于宿主窗口（尤其是侧边面板）。
+        let width = if self.presentation == Presentation::Popup {
             self.popup_surface_size
-                .map_or(true, |size| f32::from(size.width) < 720.)
+                .map_or(0., |size| f32::from(size.width))
         } else {
-            f32::from(window.viewport_size().width) < 720.
+            f32::from(window.viewport_size().width)
         };
+        let docked = self.gif_visible() && width >= 760.;
+        let player_width = if docked {
+            width - video_gif_view::PANEL_WIDTH
+        } else {
+            width
+        };
+        let narrow = player_width < 620.;
         let (position, duration) = self
             .player
             .as_ref()
@@ -1658,13 +1671,16 @@ impl Render for VideoView {
         if self.presentation == Presentation::Embedded {
             return self.render_embedded(picture, seek, position, duration, playing, ended, cx);
         }
+        let seek = seek.when(self.gif_visible(), |track| {
+            track.children(self.gif_selection(duration, c))
+        });
         let volume = slider(
             "video-volume",
             if self.muted { 0. } else { self.volume },
             self.volume_bounds.clone(),
             cx,
         )
-        .w(px(if narrow { 64. } else { 100. }))
+        .w(px(if narrow { 56. } else { 88. }))
         .flex_shrink_0()
         .on_mouse_down(
             MouseButton::Left,
@@ -1674,67 +1690,81 @@ impl Render for VideoView {
                 cx.notify();
             }),
         );
-        let play_label = if playing {
-            tr!("暂停", "Pause")
+        let (play_icon, play_hint) = if playing {
+            (Icon::Pause, tr!("暂停 · 空格", "Pause · Space"))
         } else if ended {
-            tr!("重播", "Replay")
+            (Icon::Refresh, tr!("重播 · 空格", "Replay · Space"))
         } else {
-            tr!("播放", "Play")
+            (Icon::Play, tr!("播放 · 空格", "Play · Space"))
         };
-        let mut row = div()
+        let muted = self.muted || self.volume == 0.;
+        let rate = self.player.as_ref().map_or(1., |player| player.rate);
+        let row = div()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.))
+            .gap(px(3.))
             .w_full()
             .child(
-                button("video-play", play_label, false, cx).on_click(cx.listener(
-                    |view, _, _, cx| {
+                command("video-play", play_icon, None, play_hint, false, cx)
+                    .bg(rgb(c.surface.nav_selected))
+                    .on_click(cx.listener(|view, _, _, cx| {
                         view.toggle_playback();
                         cx.notify();
-                    },
-                )),
+                    })),
             )
             .child(
-                button(
+                command(
                     "video-step-forward",
-                    tr!("下一帧 (N)", "Next frame (N)"),
+                    Icon::Step,
+                    None,
+                    tr!("下一帧 · N", "Next frame · N"),
                     false,
                     cx,
                 )
-                .opacity(if self.image.is_some() { 1. } else { 0.45 })
-                .on_click(cx.listener(|view, _, _, cx| {
-                    view.step_frame();
-                    cx.notify();
-                })),
+                .when(self.image.is_none(), |item| {
+                    item.opacity(0.45).cursor_default()
+                })
+                .when(self.image.is_some(), |item| {
+                    item.on_click(cx.listener(|view, _, _, cx| {
+                        view.step_frame();
+                        cx.notify();
+                    }))
+                }),
             )
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .ml_1()
                     .text_size(px(12.))
                     .whitespace_nowrap()
                     .flex_shrink_0()
-                    .child(format!(
-                        "{} / {}",
-                        video_shortcuts::format_time(position),
-                        video_shortcuts::format_time(duration)
-                    )),
+                    .child(video_shortcuts::format_time(position))
+                    .child(
+                        div()
+                            .text_color(rgb(p.muted))
+                            .child(format!("/ {}", video_shortcuts::format_time(duration))),
+                    ),
             )
-            .when(seeking, |row| {
-                row.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgb(p.muted))
-                        .child(tr!("正在定位…", "Seeking…")),
-                )
+            .when(seeking && !narrow, |row| {
+                row.child(chrome::hint(tr!("正在定位…", "Seeking…"), c))
             })
             .child(div().flex_1())
             .child(
-                button(
+                command(
                     "video-mute",
-                    if self.muted || self.volume == 0. {
-                        tr!("静音", "Muted")
+                    if muted {
+                        Icon::VolumeMute
                     } else {
-                        tr!("音量", "Volume")
+                        Icon::Volume
+                    },
+                    None,
+                    if muted {
+                        tr!("取消静音 · M", "Unmute · M")
+                    } else {
+                        tr!("静音 · M", "Mute · M")
                     },
                     self.muted,
                     cx,
@@ -1744,22 +1774,21 @@ impl Render for VideoView {
                     cx.notify();
                 })),
             )
-            .child(volume)
-            .child(self.audio_button(cx));
-        if !narrow {
-            row = row.child(
-                div()
-                    .w(px(36.))
-                    .text_size(px(11.))
-                    .text_color(rgb(p.muted))
-                    .child(format!("{:.0}%", self.volume * 100.)),
-            );
-        }
-        let rate = self.player.as_ref().map_or(1., |player| player.rate);
-        row = row
+            .child(volume.mx(px(5.)))
+            .when(!narrow, |row| {
+                row.child(
+                    div()
+                        .w(px(36.))
+                        .text_size(px(12.))
+                        .text_color(rgb(p.muted))
+                        .child(format!("{:.0}%", self.volume * 100.)),
+                )
+            })
+            .child(self.audio_button(cx))
             .child(
-                button("video-rate", format!("{rate}×"), false, cx).on_click(cx.listener(
-                    |view, _, _, cx| {
+                button("video-rate", format!("{rate}×"), false, cx)
+                    .tooltip(widgets::hint(tr!("切换播放速度", "Change speed")))
+                    .on_click(cx.listener(|view, _, _, cx| {
                         if let Some(player) = &mut view.player {
                             let next = RATES
                                 .iter()
@@ -1768,8 +1797,7 @@ impl Render for VideoView {
                             player.set_rate(RATES[next]);
                         }
                         cx.notify();
-                    },
-                )),
+                    })),
             )
             .child(
                 button("video-repeat", tr!("循环", "Loop"), self.repeat, cx).on_click(cx.listener(
@@ -1782,38 +1810,54 @@ impl Render for VideoView {
             )
             .when(self.presentation == Presentation::Window, |row| {
                 row.child(
-                    button(
+                    command(
                         "video-fullscreen",
+                        Icon::Fullscreen,
+                        None,
                         if window.is_fullscreen() {
-                            tr!("退出全屏", "Exit full screen")
+                            tr!("退出全屏 · F", "Exit full screen · F")
                         } else {
-                            tr!("全屏", "Full screen")
+                            tr!("全屏 · F", "Full screen · F")
                         },
                         false,
                         cx,
                     )
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        if view.presentation == Presentation::Window {
-                            window.toggle_fullscreen();
-                        }
+                    .on_click(cx.listener(|_, _, window, cx| {
+                        window.toggle_fullscreen();
                         cx.notify();
                     })),
                 )
             });
+        let has_subtitles = self.subtitle_path.is_some()
+            || self.subtitle_job.is_some()
+            || self.subtitle_feedback.is_some();
+        let mut actions = self
+            .frame_controls(player_width < 460., cx)
+            .mt(px(6.))
+            .pt(px(6.))
+            .border_t_1()
+            .border_color(rgb(c.surface.line));
+        if !has_subtitles {
+            actions = actions
+                .child(div().flex_1())
+                .child(self.subtitle_controls(cx));
+        }
         let mut controls = div()
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .px(px(16.))
-            .pb(px(10.))
-            .border_t_1()
-            .border_color(rgb(p.border))
-            .bg(rgb(p.background))
+            .px(px(12.))
+            .pb(px(8.))
+            .bg(rgb(c.surface.card))
             .child(seek)
             .child(row)
-            .child(self.frame_controls(cx).child(self.gif_button(cx)))
-            .child(self.subtitle_controls(cx))
-            .child(self.gif_status(cx));
+            .child(actions)
+            .when(has_subtitles, |controls| {
+                controls.child(self.subtitle_controls(cx))
+            })
+            .when(!self.gif_visible(), |controls| {
+                controls.child(self.gif_status(cx))
+            });
         let warning = self
             .notice
             .clone()
@@ -1847,8 +1891,9 @@ impl Render for VideoView {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .bg(rgb(p.background))
+            .bg(rgb(c.surface.card))
             .text_color(rgb(p.foreground))
+            .font_family("Microsoft YaHei UI")
             .on_key_down(cx.listener(Self::shortcut))
             .on_drop(
                 cx.listener(|view, paths: &gpui::ExternalPaths, window, cx| {
@@ -1884,15 +1929,36 @@ impl Render for VideoView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.))
-                    .px(px(16.))
-                    .py(px(8.))
+                    .gap(px(4.))
+                    .px(px(12.))
+                    .h(px(46.))
                     .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(rgb(c.surface.line))
                     .child(
-                        button("video-open", tr!("打开视频", "Open video"), false, cx)
-                            .on_click(cx.listener(|view, _, _, cx| view.open_prompt(cx))),
+                        command(
+                            "video-open",
+                            Icon::Folder,
+                            (width >= 600.).then_some(tr!("打开", "Open")),
+                            tr!("打开视频 · Ctrl+O", "Open video · Ctrl+O"),
+                            false,
+                            cx,
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| view.open_prompt(cx))),
                     )
                     .child(self.recent_button(cx))
+                    .child(
+                        div()
+                            .id("video-filename")
+                            .flex_1()
+                            .min_w(px(0.))
+                            .mx_2()
+                            .truncate()
+                            .text_size(px(13.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .when_some(name.clone(), |item, name| item.tooltip(widgets::hint(name)))
+                            .child(name.unwrap_or_else(|| tr!("视频预览", "Video preview").into())),
+                    )
                     .child(
                         button(
                             "video-details-toggle",
@@ -1915,38 +1981,47 @@ impl Render for VideoView {
                         let (position, count) = self.queue.position().unwrap_or((0, 0));
                         header
                             .child(
-                                button("video-previous-file", "‹", false, cx)
-                                    .opacity(if position > 1 { 1. } else { 0.4 })
-                                    .on_click(
-                                        cx.listener(|view, _, _, cx| view.navigate_files(-1, cx)),
-                                    ),
+                                command(
+                                    "video-previous-file",
+                                    Icon::ChevronLeft,
+                                    None,
+                                    tr!("上一个 · PgUp", "Previous · PgUp"),
+                                    false,
+                                    cx,
+                                )
+                                .opacity(if position > 1 { 1. } else { 0.4 })
+                                .on_click(
+                                    cx.listener(|view, _, _, cx| view.navigate_files(-1, cx)),
+                                ),
                             )
                             .child(self.queue_button(cx))
                             .child(
-                                button("video-next-file", "›", false, cx)
-                                    .opacity(if position < count { 1. } else { 0.4 })
-                                    .on_click(
-                                        cx.listener(|view, _, _, cx| view.navigate_files(1, cx)),
-                                    ),
+                                command(
+                                    "video-next-file",
+                                    Icon::ChevronRight,
+                                    None,
+                                    tr!("下一个 · PgDn", "Next · PgDn"),
+                                    false,
+                                    cx,
+                                )
+                                .opacity(if position < count { 1. } else { 0.4 })
+                                .on_click(cx.listener(|view, _, _, cx| view.navigate_files(1, cx))),
                             )
                     })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px(12.))
-                            .text_color(rgb(p.muted))
-                            .child(name.unwrap_or_else(|| {
-                                tr!("只读查看", "Read-only viewer").to_string()
-                            })),
-                    )
-                    .when(!narrow, |header| {
-                        header.child(div().text_size(px(11.)).text_color(rgb(p.muted)).child(tr!(
-                            "拖入视频 · PgUp/PgDn 切换",
-                            "Drop videos · PgUp/PgDn browse"
-                        )))
+                    .child(self.gif_button(cx))
+                    .when(self.presentation == Presentation::Popup, |bar| {
+                        bar.child(
+                            command(
+                                "main-media-popup-close",
+                                Icon::Close,
+                                None,
+                                tr!("关闭 · Esc", "Close · Esc"),
+                                false,
+                                cx,
+                            )
+                            .ml_1()
+                            .on_click(cx.listener(|view, _, _, cx| view.request_popup_close(cx))),
+                        )
                     }),
             )
             .children(self.recent_menu(cx))
@@ -1958,10 +2033,28 @@ impl Render for VideoView {
                     cx,
                 ))
             })
-            .child(picture)
-            .children(self.audio_menu(cx))
-            .children(self.gif_panel(cx))
-            .child(controls)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .min_w(px(0.))
+                    .when(!docked, |body| body.flex_col())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .min_w(px(0.))
+                            .child(picture)
+                            .children(self.audio_menu(cx))
+                            .child(controls),
+                    )
+                    .when(self.gif_visible(), |body| {
+                        body.child(self.gif_panel(docked, window, cx))
+                    }),
+            )
             .into_any_element()
     }
 }

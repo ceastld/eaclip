@@ -24,6 +24,10 @@ use windows::Win32::{
     },
 };
 
+#[cfg(test)]
+#[path = "recording_annotation_tests.rs"]
+mod tests;
+
 pub(super) struct DrawingView {
     live: LiveEditor,
     recording: Arc<crate::recording::Recording>,
@@ -241,6 +245,9 @@ impl DrawingView {
             self.live.set_drawing(false);
         }
         self.native_input(on, w)?;
+        if on {
+            self.live.set_drawing(true);
+        }
         unsafe {
             if on {
                 let foreground = GetForegroundWindow();
@@ -253,7 +260,6 @@ impl DrawingView {
                 let _ = SetForegroundWindow(self.previous);
             }
         }
-        self.live.set_drawing(on);
         cx.notify();
         Ok(())
     }
@@ -365,26 +371,25 @@ impl DrawingView {
         }
     }
     fn up(&mut self, e: &MouseUpEvent, w: &mut Window, cx: &mut Context<Self>) {
-        if self.captured && unsafe { GetCapture() } != hwnd(w) {
-            self.captured = false;
+        if !self.captured {
+            return;
+        }
+        // GPUI Windows 先 ReleaseCapture 再派发 MouseUp。仅当前手势的松手
+        // 允许捕获为空，移动中丢失捕获或其他窗口接管时仍取消。
+        let owner = unsafe { GetCapture() };
+        let endpoint = if (owner.0.is_null() || owner == hwnd(w)) && self.input_ready() {
+            Self::global(e.position, w)
+        } else {
+            None
+        };
+        if let Some(p) = endpoint {
+            self.live.up(p);
+        } else {
             self.live.cancel();
-            cx.notify();
-            return;
-        }
-        if !self.input_ready() {
-            if self.captured || !self.accepting() {
-                self.release(w);
-                self.live.cancel();
-            }
-            return;
-        }
-        if let Some(p) = Self::global(e.position, w) {
-            if self.live.up(p) {
-                cx.stop_propagation();
-                cx.notify();
-            }
         }
         self.release(w);
+        cx.stop_propagation();
+        cx.notify();
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         if !self.input_ready()
@@ -396,15 +401,12 @@ impl DrawingView {
             return;
         }
         let m = e.keystroke.modifiers;
-        if e.keystroke.key == "escape" && !m.control && !m.alt && !m.platform {
-            self.release(w);
-            if !self.live.cancel() {
-                if let Err(error) = self.set_drawing(false, w, cx) {
-                    eprintln!("退出录制绘图失败：{error}");
-                }
+        if e.keystroke.key == "escape" && !m.modified() {
+            // 同一次 Esc 撤销未完成的手势并恢复鼠标穿透，保留已提交的标注。
+            if let Err(error) = self.set_drawing(false, w, cx) {
+                eprintln!("退出录制绘图失败：{error}");
             }
             cx.stop_propagation();
-            cx.notify();
         } else if !m.control && !m.alt && !m.platform && !m.shift && e.keystroke.key == "f9" {
             self.recording.request_stop();
             self.release(w);

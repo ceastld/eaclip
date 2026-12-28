@@ -14,7 +14,7 @@ use crate::{
         check_cancel, validate_input, ProcessedImage, ToolError, ToolLimits, ToolResult,
     },
     save_options::{SaveEncoding, SaveFormat},
-    settings_widgets::ButtonKind,
+    settings_widgets::{self as widgets, ButtonKind},
     text_field::{TextField, TextFieldEvent},
     tool_window_chrome::{self as chrome, Tone},
     toolbar_icons::Icon,
@@ -67,6 +67,17 @@ enum Measure {
     Ratio,
     CustomRatio,
 }
+
+impl Measure {
+    fn axis_limit(self, pixels: u32) -> u32 {
+        if self == Self::Parts {
+            pixels
+        } else {
+            65_535
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Control {
     Layout(Layout),
@@ -857,20 +868,12 @@ impl ImageSplitView {
                 self.selected = 0;
             }
             Control::Columns(delta) => {
-                let maximum = if self.measure == Measure::Parts {
-                    self.source.width
-                } else {
-                    65_535
-                };
+                let maximum = self.measure.axis_limit(self.source.width);
                 self.columns =
                     (i64::from(self.columns) + i64::from(delta)).clamp(1, i64::from(maximum)) as u32
             }
             Control::Rows(delta) => {
-                let maximum = if self.measure == Measure::Parts {
-                    self.source.height
-                } else {
-                    65_535
-                };
+                let maximum = self.measure.axis_limit(self.source.height);
                 self.rows =
                     (i64::from(self.rows) + i64::from(delta)).clamp(1, i64::from(maximum)) as u32
             }
@@ -998,7 +1001,7 @@ impl Render for ImageSplitView {
         let busy = self.job.is_some() || self.pending_preview;
 
         // —— 切法 ——
-        let direction = chrome::field(tr!("方向", "Direction"), c).child(chrome::choice(
+        let direction = chrome::field(tr!("分割方向", "Layout"), c).child(chrome::choice(
             "split-layout",
             &[
                 (tr!("横条", "Rows"), Layout::Rows),
@@ -1011,13 +1014,13 @@ impl Render for ImageSplitView {
             cx,
             Self::set_layout,
         ));
-        let mut method = chrome::field(tr!("切法", "Method"), c).child(chrome::choice(
+        let mut method = chrome::field(tr!("分割方式", "Split by"), c).child(chrome::choice(
             "split-measure",
             &[
                 (tr!("均分", "Equal"), Measure::Parts),
                 (tr!("按像素", "Pixels"), Measure::Pixels),
                 (tr!("比例", "Ratio"), Measure::Ratio),
-                (tr!("自定", "Custom"), Measure::CustomRatio),
+                (tr!("自定义", "Custom"), Measure::CustomRatio),
             ],
             self.measure,
             enabled,
@@ -1050,7 +1053,7 @@ impl Render for ImageSplitView {
                             "split-columns",
                             value(self.columns),
                             enabled && self.columns > 1,
-                            enabled,
+                            enabled && self.columns < self.measure.axis_limit(self.source.width),
                             c,
                             cx,
                             move |view, window, cx| {
@@ -1076,7 +1079,7 @@ impl Render for ImageSplitView {
                             "split-rows",
                             value(self.rows),
                             enabled && self.rows > 1,
-                            enabled,
+                            enabled && self.rows < self.measure.axis_limit(self.source.height),
                             c,
                             cx,
                             move |view, window, cx| view.control(Control::Rows(-step), window, cx),
@@ -1135,7 +1138,7 @@ impl Render for ImageSplitView {
                     c,
                 );
                 method = method
-                    .child(div().flex().child(if enabled {
+                    .child(div().flex().justify_end().child(if enabled {
                         apply.on_click(cx.listener(|view, _, window, cx| {
                             view.control(Control::ApplyRatios, window, cx)
                         }))
@@ -1145,13 +1148,13 @@ impl Render for ImageSplitView {
                     .child(chrome::hint(
                         if dirty {
                             tr!(
-                                "改动尚未应用，按回车或点“应用比例”更新。",
-                                "Not applied yet; press Enter or Apply ratios."
+                                "按回车或点“应用比例”更新预览。",
+                                "Press Enter or Apply ratios to update."
                             )
                         } else {
                             tr!(
-                                "用冒号分隔正整数，例如 1:2:1。",
-                                "Separate positive integers with colons, e.g. 1:2:1."
+                                "用冒号分隔正整数，如 1:2:1。",
+                                "Use positive integers, e.g. 1:2:1."
                             )
                         },
                         c,
@@ -1177,7 +1180,7 @@ impl Render for ImageSplitView {
             Err(error) => Some(error.to_string()),
             Ok(None) => None,
         };
-        let format = chrome::field(tr!("格式", "Format"), c).child(chrome::choice(
+        let format = chrome::field(tr!("保存格式", "Format"), c).child(chrome::choice(
             "split-format",
             &[
                 ("PNG", SaveFormat::Png),
@@ -1194,7 +1197,13 @@ impl Render for ImageSplitView {
         let name = chrome::field(tr!("文件名", "File name"), c)
             .child(self.name.clone())
             .when_some(example, |field, example| {
-                field.child(chrome::hint(example, c))
+                field.child(
+                    chrome::hint(example.clone(), c)
+                        .id("split-example-name")
+                        .tooltip(widgets::hint(example))
+                        .min_w(px(0.))
+                        .truncate(),
+                )
             });
         let change = chrome::action(
             "split-folder",
@@ -1207,6 +1216,10 @@ impl Render for ImageSplitView {
             enabled && !self.directory_prompt,
             c,
         );
+        let directory = self.directory.as_ref().map_or_else(
+            || tr!("保存时选择文件夹", "Choose when saving").to_owned(),
+            |path| path.to_string_lossy().into_owned(),
+        );
         let folder = chrome::field(tr!("保存到", "Save to"), c).child(
             div()
                 .flex()
@@ -1214,15 +1227,14 @@ impl Render for ImageSplitView {
                 .gap_2()
                 .child(
                     div()
+                        .id("split-folder-path")
+                        .tooltip(widgets::hint(directory.clone()))
                         .flex_1()
                         .min_w(px(0.))
                         .truncate()
                         .text_size(px(12.))
                         .text_color(rgb(c.palette.muted))
-                        .child(self.directory.as_ref().map_or_else(
-                            || tr!("保存时选择文件夹", "Choose when saving").to_owned(),
-                            |path| path.to_string_lossy().into_owned(),
-                        )),
+                        .child(directory),
                 )
                 .child(if enabled && !self.directory_prompt {
                     change.on_click(cx.listener(|view, _, window, cx| {
@@ -1301,6 +1313,14 @@ impl Render for ImageSplitView {
                             cx,
                             |view, window, cx| view.control(Control::ResultPage(-1), window, cx),
                         ))
+                        .child(chrome::hint(
+                            format!(
+                                "{} / {}",
+                                self.result_page + 1,
+                                problems.len().div_ceil(PAGE_SIZE)
+                            ),
+                            c,
+                        ))
                         .child(chrome::row_icon(
                             "split-results-next",
                             Icon::ChevronRight,
@@ -1334,8 +1354,8 @@ impl Render for ImageSplitView {
         let count = self.plan.as_ref().map_or(0, |plan| plan.len());
         let piece_text = self.piece.map(|piece| {
             trf!(
-                "第 {} / {count} 块 · {} × {}",
-                "Piece {} / {count} · {} × {}",
+                "第 {} / {count} 块 · {} × {} px",
+                "Piece {} / {count} · {} × {} px",
                 piece.index + 1,
                 piece.width,
                 piece.height
@@ -1344,8 +1364,8 @@ impl Render for ImageSplitView {
         let navigable = count > 1 && enabled;
         let bar = chrome::stage_bar(c)
             .child(div().flex_1().min_w(px(0.)).truncate().child(trf!(
-                "源图 {} × {} · 点选切片查看尺寸",
-                "Source {} × {} · click a piece to inspect it",
+                "原图 {} × {} px",
+                "Original {} × {} px",
                 self.source.width,
                 self.source.height
             )))
@@ -1360,6 +1380,10 @@ impl Render for ImageSplitView {
                 ))
                 .child(
                     div()
+                        .id("split-piece-details")
+                        .tooltip(widgets::hint(text.clone()))
+                        .min_w(px(0.))
+                        .truncate()
                         .text_color(rgb(c.palette.foreground))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .child(text),
@@ -1377,24 +1401,17 @@ impl Render for ImageSplitView {
             .id("split-stage")
             .flex_1()
             .min_h(px(0.))
-            .p_4()
+            .p_2()
+            .when(navigable, |stage| stage.cursor_pointer())
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|view, event: &MouseDownEvent, _, cx| view.pick_piece(event, cx)),
+                cx.listener(|view, event: &MouseDownEvent, window, cx| {
+                    window.focus(&view.focus);
+                    view.pick_piece(event, cx);
+                }),
             )
             .child(self.stage(c));
-        let main = div()
-            .flex_1()
-            .min_w(px(0.))
-            .h_full()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .px_5()
-            .pb_5()
-            .pt_2()
-            .child(bar)
-            .child(stage);
+        let main = super::preview_pane(bar).child(stage);
 
         // —— 底栏 ——
         let progress = self
@@ -1423,6 +1440,15 @@ impl Render for ImageSplitView {
             )
         } else if busy {
             (tr!("正在更新预览…", "Updating preview…").into(), Tone::Busy)
+        } else if self.ready() && self.ratios_dirty(cx) {
+            (
+                tr!(
+                    "新比例尚未应用，将按当前预览分割。",
+                    "Ratio changes pending. Splitting uses the current preview."
+                )
+                .into(),
+                Tone::Idle,
+            )
         } else if let Some(report) = &self.report {
             let saved = report
                 .items
@@ -1440,6 +1466,14 @@ impl Render for ImageSplitView {
                 } else {
                     Tone::Failed
                 },
+            )
+        } else if navigable {
+            (
+                trf!(
+                    "共 {count} 块 · 点击图片或用方向键切换",
+                    "{count} pieces · click a piece or use arrow keys"
+                ),
+                Tone::Idle,
             )
         } else {
             (trf!("将切成 {count} 块", "{count} pieces"), Tone::Idle)
@@ -1513,14 +1547,7 @@ impl Render for ImageSplitView {
                 }
                 cx.stop_propagation();
             }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .flex()
-                    .child(sidebar)
-                    .child(main),
-            )
+            .child(chrome::workspace(window, cx, sidebar, main))
             .child(chrome::footer(status, tone, actions, c))
             .into_any_element()
     }

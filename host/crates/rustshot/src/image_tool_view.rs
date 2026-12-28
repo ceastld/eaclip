@@ -983,10 +983,13 @@ impl ImageToolView {
         div()
             .id(id)
             .h(px(32.))
-            .px_3()
+            .px_2()
             .flex()
-            .flex_shrink_0()
+            .flex_1()
+            .flex_basis(px(0.))
             .items_center()
+            .justify_center()
+            .whitespace_nowrap()
             .gap_2()
             .rounded_md()
             .border_1()
@@ -1007,6 +1010,7 @@ impl ImageToolView {
                 button
                     .cursor_pointer()
                     .hover(move |style| style.bg(rgb(c.palette.hover)))
+                    .active(|style| style.opacity(0.8))
                     .on_click(
                         cx.listener(move |view, _, window, cx| view.control(action, window, cx)),
                     )
@@ -1031,7 +1035,7 @@ impl ImageToolView {
     ) -> gpui::Div {
         chrome::option_row(label, c).child(chrome::stepper(
             id,
-            format!("{value:+}"),
+            value.to_string(),
             enabled && value > -100,
             enabled && value < 100,
             c,
@@ -1064,6 +1068,22 @@ impl Drop for ImageToolView {
     }
 }
 
+/// 单图工具共用预览栏。标题可缩短，操作按钮和画布在预览刷新时保持原位。
+fn preview_pane(bar: gpui::Div) -> gpui::Div {
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .h_full()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .px_3()
+        .pb_3()
+        .pt_2()
+        .child(bar.flex_nowrap())
+}
+
 impl Render for ImageToolView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::theme::sync_window(window, cx);
@@ -1077,52 +1097,57 @@ impl Render for ImageToolView {
         let busy = self.gate.active.is_some() || self.gate.pending_preview;
 
         // —— 变换 ——
-        let transform = chrome::field(tr!("变换", "Transform"), c).child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .child(self.toggle(
-                    "tool-rotate-left",
-                    Some(Icon::RotateLeft),
-                    tr!("左转", "Left"),
-                    false,
-                    enabled,
-                    Control::Rotate(-1),
-                    c,
-                    cx,
-                ))
-                .child(self.toggle(
-                    "tool-rotate-right",
-                    Some(Icon::RotateRight),
-                    tr!("右转", "Right"),
-                    false,
-                    enabled,
-                    Control::Rotate(1),
-                    c,
-                    cx,
-                ))
-                .child(self.toggle(
-                    "tool-flip-x",
-                    None,
-                    tr!("水平翻转", "Flip H"),
-                    self.adjustments.flip_x,
-                    enabled,
-                    Control::FlipX,
-                    c,
-                    cx,
-                ))
-                .child(self.toggle(
-                    "tool-flip-y",
-                    None,
-                    tr!("垂直翻转", "Flip V"),
-                    self.adjustments.flip_y,
-                    enabled,
-                    Control::FlipY,
-                    c,
-                    cx,
-                )),
-        );
+        let transform = chrome::field(tr!("旋转与翻转", "Rotate & flip"), c)
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(self.toggle(
+                        "tool-rotate-left",
+                        Some(Icon::RotateLeft),
+                        tr!("左转 90°", "Left 90°"),
+                        false,
+                        enabled,
+                        Control::Rotate(-1),
+                        c,
+                        cx,
+                    ))
+                    .child(self.toggle(
+                        "tool-rotate-right",
+                        Some(Icon::RotateRight),
+                        tr!("右转 90°", "Right 90°"),
+                        false,
+                        enabled,
+                        Control::Rotate(1),
+                        c,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(self.toggle(
+                        "tool-flip-x",
+                        Some(Icon::AxisHorizontal),
+                        tr!("水平翻转", "Flip horiz."),
+                        self.adjustments.flip_x,
+                        enabled,
+                        Control::FlipX,
+                        c,
+                        cx,
+                    ))
+                    .child(self.toggle(
+                        "tool-flip-y",
+                        Some(Icon::AxisVertical),
+                        tr!("垂直翻转", "Flip vert."),
+                        self.adjustments.flip_y,
+                        enabled,
+                        Control::FlipY,
+                        c,
+                        cx,
+                    )),
+            );
 
         // —— 颜色 ——
         let colors = chrome::field(tr!("颜色", "Color"), c)
@@ -1201,7 +1226,16 @@ impl Render for ImageToolView {
         } else {
             Control::Scale(self.scale)
         };
-        let mut sizing = chrome::field(tr!("尺寸", "Size"), c).child(chrome::choice(
+        let mut sizing = chrome::field(
+            trf!(
+                "尺寸 · 原图 {} × {} px",
+                "Size · Original {} × {} px",
+                self.source.width,
+                self.source.height
+            ),
+            c,
+        )
+        .child(chrome::choice(
             "tool-scale",
             &[
                 ("50%", Control::Scale(50)),
@@ -1231,9 +1265,9 @@ impl Render for ImageToolView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().w(px(84.)).child(self.width.clone()))
+                    .child(div().flex_1().min_w(px(0.)).child(self.width.clone()))
                     .child(div().text_color(rgb(c.palette.muted)).child("×"))
-                    .child(div().w(px(84.)).child(self.height.clone()))
+                    .child(div().flex_1().min_w(px(0.)).child(self.height.clone()))
                     .child(if enabled {
                         apply.on_click(cx.listener(|view, _, window, cx| {
                             view.control(Control::ApplySize, window, cx)
@@ -1245,18 +1279,18 @@ impl Render for ImageToolView {
             .child(chrome::hint(
                 if self.size_dirty {
                     tr!(
-                        "按回车或点“应用”改用这个宽高。",
-                        "Press Enter or Apply to use these dimensions."
+                        "按回车或点“应用”更新尺寸。",
+                        "Press Enter or Apply to resize."
                     )
                 } else if self.custom_size.is_some() {
                     tr!(
-                        "使用指定宽高，可能改变比例。",
-                        "Using exact dimensions; the ratio may change."
+                        "指定宽高可能改变原图比例。",
+                        "Exact dimensions may change the ratio."
                     )
                 } else {
                     tr!(
-                        "百分比保持原比例；也可输入宽高。",
-                        "Percentages keep the ratio; or type exact dimensions."
+                        "按比例缩放，或输入宽度和高度。",
+                        "Scale or enter width and height."
                     )
                 },
                 c,
@@ -1279,7 +1313,7 @@ impl Render for ImageToolView {
         ));
         match self.encoding.format {
             SaveFormat::Png => {
-                format = format.child(chrome::option_row(tr!("压缩", "Compression"), c).child(
+                format = format.child(chrome::option_row(tr!("压缩", "Compress"), c).child(
                     chrome::choice(
                         "tool-png",
                         &[
@@ -1288,11 +1322,11 @@ impl Render for ImageToolView {
                                 Control::Compression(PngCompression::Fast),
                             ),
                             (
-                                tr!("均衡", "Balanced"),
+                                tr!("均衡", "Normal"),
                                 Control::Compression(PngCompression::Balanced),
                             ),
                             (
-                                tr!("最小", "Smallest"),
+                                tr!("最小", "Small"),
                                 Control::Compression(PngCompression::Small),
                             ),
                         ],
@@ -1417,12 +1451,7 @@ impl Render for ImageToolView {
         let ready = self.save_ready();
         let mut next = div().flex().flex_wrap().gap_2();
         for (id, label, action) in [
-            (
-                "tool-compare",
-                tr!("前后对比", "Before/after"),
-                Control::Compare,
-            ),
-            ("tool-split", tr!("分割", "Split"), Control::Split),
+            ("tool-split", tr!("分割图片", "Split image"), Control::Split),
             (
                 "tool-measure",
                 tr!("取色与测量", "Color & measure"),
@@ -1439,13 +1468,16 @@ impl Render for ImageToolView {
                 Control::PdfCurrent,
             ),
         ] {
-            let chip = widgets::chip(id, label, false, c.palette, c.surface);
+            let chip = widgets::chip(id, label, false, c.palette, c.surface)
+                .flex_basis(gpui::relative(0.46))
+                .flex_grow()
+                .justify_center();
             next = next.child(if ready {
                 chip.on_click(
                     cx.listener(move |view, _, window, cx| view.control(action, window, cx)),
                 )
             } else {
-                chip.opacity(0.45)
+                chip.opacity(0.45).cursor_default()
             });
         }
         let continue_with = chrome::field(tr!("用结果继续", "Continue with result"), c).child(next);
@@ -1455,7 +1487,10 @@ impl Render for ImageToolView {
             .child(colors)
             .child(sizing)
             .child(format)
-            .child(metadata)
+            .when(
+                keep_allowed || self.metadata_policy != MetadataPolicy::Strip,
+                |sidebar| sidebar.child(metadata),
+            )
             .child(continue_with);
 
         // —— 预览 ——
@@ -1464,9 +1499,9 @@ impl Render for ImageToolView {
                 .encoded
                 .as_ref()
                 .map_or(0, |encoded| encoded.byte_len());
-            trf!(
-                "结果 {} × {} · {}",
-                "Result {} × {} · {}",
+            format!(
+                "{} · {} × {} px · {}",
+                self.encoding.format.label(),
                 result.image().width,
                 result.image().height,
                 file_size(bytes as u64)
@@ -1474,30 +1509,37 @@ impl Render for ImageToolView {
         });
         let reset = chrome::action(
             "tool-reset",
-            tr!("全部还原", "Reset all"),
+            tr!("还原调整", "Reset edits"),
             ButtonKind::Secondary,
             enabled,
             c,
         );
+        let compare = chrome::action(
+            "tool-compare",
+            tr!("前后对比", "Compare"),
+            ButtonKind::Secondary,
+            ready,
+            c,
+        );
+        let result_text = result_text.unwrap_or_else(|| self.encoding.format.label().to_owned());
         let bar = chrome::stage_bar(c)
             .child(
                 div()
+                    .id("tool-preview-dimensions")
+                    .tooltip(widgets::hint(result_text.clone()))
                     .flex_1()
                     .min_w(px(0.))
-                    .flex()
-                    .gap_3()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(trf!(
-                        "源图 {} × {}",
-                        "Source {} × {}",
-                        self.source.width,
-                        self.source.height
-                    ))
-                    .when_some(result_text, |text, result| {
-                        text.child(div().text_color(rgb(c.palette.foreground)).child(result))
-                    }),
+                    .truncate()
+                    .text_color(rgb(c.palette.foreground))
+                    .child(result_text),
             )
+            .child(if ready {
+                compare.on_click(
+                    cx.listener(|view, _, window, cx| view.control(Control::Compare, window, cx)),
+                )
+            } else {
+                compare
+            })
             .child(if enabled {
                 reset.on_click(
                     cx.listener(|view, _, window, cx| view.control(Control::Reset, window, cx)),
@@ -1508,7 +1550,7 @@ impl Render for ImageToolView {
         let stage = chrome::stage(c)
             .flex_1()
             .min_h(px(0.))
-            .p_4()
+            .p_2()
             .child(match &self.preview {
                 Some(image) => img(image.clone())
                     .size_full()
@@ -1525,18 +1567,7 @@ impl Render for ImageToolView {
                         .child(widgets::badge(self.status(), c.palette, c.surface)),
                 )
             });
-        let main = div()
-            .flex_1()
-            .min_w(px(0.))
-            .h_full()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .px_5()
-            .pb_5()
-            .pt_2()
-            .child(bar)
-            .child(stage);
+        let main = preview_pane(bar).child(stage);
 
         // —— 底栏 ——
         let (status, tone) = if !self.notice.is_empty() {
@@ -1550,6 +1581,15 @@ impl Render for ImageToolView {
             )
         } else if busy || self.gate.saving() {
             (self.status().to_owned(), Tone::Busy)
+        } else if ready && self.size_dirty {
+            (
+                tr!(
+                    "新尺寸尚未应用，将保存当前预览。",
+                    "Size changes pending. Saving uses the current preview."
+                )
+                .to_owned(),
+                Tone::Idle,
+            )
         } else {
             (self.status().to_owned(), Tone::Idle)
         };
@@ -1609,14 +1649,7 @@ impl Render for ImageToolView {
                     cx.stop_propagation();
                 }
             }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .flex()
-                    .child(sidebar)
-                    .child(main),
-            )
+            .child(chrome::workspace(window, cx, sidebar, main))
             .child(chrome::footer(status, tone, actions, c))
             .into_any_element()
     }

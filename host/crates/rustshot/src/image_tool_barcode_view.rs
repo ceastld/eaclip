@@ -541,49 +541,77 @@ impl Render for ImageBarcodeView {
         let enabled = !self.busy();
 
         // —— 码制与选项 ——
-        let mut chips = div().flex().flex_wrap().gap_2();
+        let mut chips = div().flex().flex_wrap().gap(px(6.));
         for format in BarcodeFormat::ALL {
+            let active = self.options.formats[format.index()];
             let chip = widgets::chip(
                 ("barcode-format", format.index()),
                 format.label(),
-                self.options.formats[format.index()],
+                active,
                 c.palette,
                 c.surface,
-            );
+            )
+            .flex_basis(gpui::relative(0.46))
+            .flex_grow()
+            .justify_between()
+            .when(active, |chip| {
+                chip.child(
+                    crate::toolbar_icons::action(Icon::Check, c.palette.accent).size(px(14.)),
+                )
+            });
             chips = chips.child(if enabled {
                 chip.on_click(cx.listener(move |view, _, window, cx| {
                     view.control(Control::Format(format), window, cx)
                 }))
             } else {
-                chip.opacity(0.45)
+                chip.opacity(0.45).cursor_default()
             });
         }
-        let all = self.options.formats.iter().all(|enabled| *enabled);
+        let selected = self
+            .options
+            .formats
+            .iter()
+            .filter(|selected| **selected)
+            .count();
+        let all = selected == self.options.formats.len();
         let toggle_all = widgets::chip(
             "barcode-all",
             if all {
-                tr!("全不选", "None")
+                tr!("清空选择", "Clear all")
             } else {
-                tr!("全选", "All")
+                tr!("全选", "Select all")
             },
             false,
             c.palette,
             c.surface,
-        );
+        )
+        .flex_basis(gpui::relative(0.46))
+        .flex_grow()
+        .justify_center()
+        .text_color(rgb(c.palette.muted));
         chips = chips.child(if enabled {
             toggle_all
                 .on_click(cx.listener(|view, _, window, cx| view.control(Control::All, window, cx)))
         } else {
-            toggle_all.opacity(0.45)
+            toggle_all.opacity(0.45).cursor_default()
         });
-        let formats = chrome::field(tr!("码制", "Formats"), c).child(chips);
-        let inverted = chrome::field(tr!("选项", "Options"), c).child(
+        let formats = chrome::field(
+            trf!(
+                "识别码制 · {selected} / {}",
+                "Formats · {selected} / {}",
+                self.options.formats.len()
+            ),
+            c,
+        )
+        .child(chips)
+        .child(
             div()
                 .id("barcode-inverted")
                 .flex()
                 .items_center()
                 .gap_3()
                 .min_h(px(32.))
+                .when(!enabled, |row| row.opacity(0.45))
                 .when(enabled, |row| {
                     row.cursor_pointer()
                         .on_click(cx.listener(|view, _, window, cx| {
@@ -605,7 +633,7 @@ impl Render for ImageBarcodeView {
 
         // —— 结果 ——
         let count = self.hit_count();
-        let mut results = chrome::field(trf!("结果 · {count}", "Results · {count}"), c);
+        let mut results = chrome::field(trf!("识别结果 · {count}", "Results · {count}"), c);
         match &self.report {
             Some(report) if !report.hits.is_empty() => {
                 let mut list = div().flex().flex_col();
@@ -684,50 +712,87 @@ impl Render for ImageBarcodeView {
                 }
             }
             _ => {
-                results = results.child(chrome::hint(self.report_status(), c));
+                results = results.child(chrome::hint(
+                    if selected == 0 {
+                        tr!("请至少选择一种码制。", "Select at least one format.").to_owned()
+                    } else {
+                        self.report_status()
+                    },
+                    c,
+                ));
             }
         }
 
         let sidebar = chrome::sidebar("barcode-sidebar", c)
             .child(formats)
-            .child(inverted)
             .child(results);
 
         // —— 预览 ——
         let image = self.source.image();
-        let bar = chrome::stage_bar(c).child(div().flex_1().min_w(px(0.)).truncate().child(
-            if self.selected.is_some() {
-                trf!(
-                    "{} × {} 像素 · 线条标出所选条码的扫描位置",
-                    "{} × {} px · the line marks the selected barcode",
-                    image.width,
-                    image.height
-                )
-            } else {
-                trf!("{} × {} 像素", "{} × {} px", image.width, image.height)
-            },
-        ));
-        let main = div()
-            .flex_1()
-            .min_w(px(0.))
-            .h_full()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .px_5()
-            .pb_5()
-            .pt_2()
-            .child(bar)
+        let current = self
+            .selected
+            .and_then(|index| self.report.as_ref()?.hits.get(index));
+        let bar = chrome::stage_bar(c)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .child(format!("{} × {} px", image.width, image.height)),
+            )
+            .when(current.is_some(), |bar| {
+                bar.child(tr!("扫描线标出选中位置", "Line marks selection"))
+            });
+        let main = super::preview_pane(bar)
             .child(
                 chrome::stage(c)
                     .flex_1()
                     .min_h(px(0.))
-                    .p_4()
+                    .p_2()
                     .child(self.preview_panel(cx)),
-            );
+            )
+            .when_some(current, |main, hit| {
+                let summary = display_summary(&hit.text, SUMMARY_CHARS);
+                let copy = chrome::action(
+                    "barcode-copy-current",
+                    tr!("复制 · Ctrl+C", "Copy · Ctrl+C"),
+                    ButtonKind::Secondary,
+                    enabled,
+                    c,
+                );
+                main.child(
+                    chrome::stage_bar(c)
+                        .flex_nowrap()
+                        .child(hit.format.label())
+                        .child(
+                            div()
+                                .id("barcode-current-summary")
+                                .tooltip(widgets::hint(summary.clone()))
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(13.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(c.palette.foreground))
+                                .child(summary),
+                        )
+                        .child(if enabled {
+                            copy.on_click(cx.listener(|view, _, window, cx| {
+                                view.control(Control::CopyCurrent, window, cx)
+                            }))
+                        } else {
+                            copy
+                        }),
+                )
+            });
 
         // —— 底栏 ——
-        let (status, tone) = if !self.notice.is_empty() && self.active.is_none() {
+        let (status, tone) = if selected == 0 {
+            (
+                tr!("未选择码制", "No formats selected").to_owned(),
+                Tone::Idle,
+            )
+        } else if !self.notice.is_empty() && self.active.is_none() {
             (
                 self.notice.clone(),
                 if self.failed {
@@ -785,7 +850,7 @@ impl Render for ImageBarcodeView {
                 .into_any_element(),
             );
         }
-        let can_scan = enabled && self.options.formats.iter().any(|selected| *selected);
+        let can_scan = enabled && selected > 0;
         let scan = chrome::action(
             "barcode-scan",
             if self.report.is_some() {
@@ -829,14 +894,7 @@ impl Render for ImageBarcodeView {
                     view.control(Control::CopyCurrent, window, cx);
                 }
             }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .flex()
-                    .child(sidebar)
-                    .child(main),
-            )
+            .child(chrome::workspace(window, cx, sidebar, main))
             .child(chrome::footer(status, tone, actions, c))
             .into_any_element()
     }

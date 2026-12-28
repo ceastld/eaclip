@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.34.10"
+version = "0.34.11"
 edition = "2021"
 license = "MIT"
 rust-version = "1.90"
@@ -138,6 +138,10 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.blake3]
 opt-level = 3
+
+# 长截图每 16 ms 采集一帧。灰度转换、接缝匹配与增量预览都在截图引擎内执行。
+[profile.dev.package.rustshot]
+opt-level = 2
 
 # 单个桌面程序使用体积优化，截图与编解码保留热点优化。
 [profile.release]

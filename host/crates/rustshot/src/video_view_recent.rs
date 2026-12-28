@@ -252,9 +252,11 @@ impl VideoView {
     }
 
     pub(super) fn recent_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        button(
+        super::command(
             "video-recent",
-            tr!("最近", "Recent"),
+            crate::toolbar_icons::Icon::History,
+            None,
+            tr!("最近打开的视频", "Recent videos"),
             self.recent.visible,
             cx,
         )

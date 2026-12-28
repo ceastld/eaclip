@@ -693,22 +693,7 @@ impl Recording {
             request.validate(region, experimental)?;
         }
         requests.camera_request = camera_request;
-        let state = Arc::new(Self {
-            annotations: Arc::new(live_annotation::FrameState::default()),
-            stop: AtomicBool::new(false),
-            pause: AtomicBool::new(false),
-            controls: Mutex::new(ControlQueue::new()),
-            go: AtomicBool::new(go),
-            discard: stop::DiscardFlag::new(false),
-            frames: AtomicU64::new(0),
-            active_ms: AtomicU64::new(0),
-            progress: AtomicU32::new(0),
-            phase: AtomicU8::new(Phase::Starting as u8),
-            warnings: Mutex::new(Vec::new()),
-            encoding_report: Mutex::new(None),
-            camera_report: Mutex::new(None),
-            outcome: Mutex::new(None),
-        });
+        let state = Self::new_state(go);
         let shared = state.clone();
         std::thread::Builder::new()
             .name("rustshot-recording".into())
@@ -747,6 +732,30 @@ impl Recording {
                 *shared.outcome.lock().unwrap() = Some(result);
             })?;
         Ok(state)
+    }
+    fn new_state(go: bool) -> Arc<Self> {
+        Arc::new(Self {
+            annotations: Arc::new(live_annotation::FrameState::default()),
+            stop: AtomicBool::new(false),
+            pause: AtomicBool::new(false),
+            controls: Mutex::new(ControlQueue::new()),
+            go: AtomicBool::new(go),
+            discard: stop::DiscardFlag::new(false),
+            frames: AtomicU64::new(0),
+            active_ms: AtomicU64::new(0),
+            progress: AtomicU32::new(0),
+            phase: AtomicU8::new(Phase::Starting as u8),
+            warnings: Mutex::new(Vec::new()),
+            encoding_report: Mutex::new(None),
+            camera_report: Mutex::new(None),
+            outcome: Mutex::new(None),
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn for_annotation_test() -> Arc<Self> {
+        let state = Self::new_state(true);
+        state.set_phase(Phase::Recording);
+        state
     }
     /// 同一锁内取请求时刻并发布；队列错误锁存，由录制线程按真实失败收尾。
     fn request_control(&self, kind: impl FnOnce(bool) -> ControlKind) {
