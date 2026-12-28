@@ -12,6 +12,7 @@ use std::{
 pub(super) const UNSUPPORTED: &str = "macOS 暂不支持复制这种内容。";
 const TEXT: &CStr = c"public.utf8-plain-text";
 const HTML: &CStr = c"public.html";
+const RTF: &CStr = c"public.rtf";
 const FILE: &CStr = c"public.file-url";
 const PNG: &CStr = c"public.png";
 const GIF: &CStr = c"com.compuserve.gif";
@@ -232,7 +233,11 @@ fn text_item(parts: Vec<(String, Option<String>)>) -> Item {
             })
             .collect::<Vec<_>>()
             .join("<br>");
+        let rtf = clipboard::macos_rich::to_rtf(&html);
         item.push((HTML, html.into_bytes()));
+        if let Some(bytes) = rtf {
+            item.push((RTF, bytes));
+        }
     }
     let plain = parts
         .into_iter()
@@ -270,9 +275,21 @@ fn records(
             | ClipKind::LinkClipItem
             | ClipKind::HtmlClipItem
             | ClipKind::QQRichTextItem => {
-                let text = clipboard::set_to_data_object_unicode(record, new_line, standard)
-                    .filter(|value| !value.is_empty())
-                    .ok_or("没有可复制的文字。")?;
+                let text = if matches!(
+                    record.kind,
+                    ClipKind::HtmlClipItem | ClipKind::QQRichTextItem
+                ) && record.body_text.as_deref().is_none_or(str::is_empty)
+                {
+                    record
+                        .html_data
+                        .as_deref()
+                        .and_then(clipboard::macos_rich::html_text)
+                        .map(|value| crate::paste::transform_text(&value, new_line, standard))
+                } else {
+                    clipboard::set_to_data_object_unicode(record, new_line, standard)
+                }
+                .filter(|value| !value.is_empty())
+                .ok_or("没有可复制的文字。")?;
                 let html = if plain_only {
                     None
                 } else {
@@ -393,6 +410,7 @@ mod tests {
     fn html_is_a_fragment_and_plain_mode_removes_it() {
         let mut html = record(ClipKind::HtmlClipItem, "绿色");
         let fragment = "<b>绿色</b>";
+        let rtf = clipboard::macos_rich::to_rtf(fragment).unwrap();
         html.html_data = Some(cf_html::build_clipboard_html(
             fragment,
             Some("https://example.org/"),
@@ -402,6 +420,7 @@ mod tests {
                 isolated(records(std::slice::from_ref(&html), plain, false, false).unwrap());
             prepared.write(None, || Ok(())).unwrap();
             expect(&prepared, 0, TEXT, "绿色".as_bytes());
+            expect(&prepared, 0, RTF, if plain { &[] } else { rtf.as_slice() });
             expect(
                 &prepared,
                 0,
@@ -409,6 +428,32 @@ mod tests {
                 if plain { b"" } else { fragment.as_bytes() },
             );
         }
+    }
+
+    #[test]
+    fn macos_private_pasteboard_rtf_and_legacy_html_without_body() {
+        let source = br"{\rtf1\ansi{\b bold}\line \u20013?\u25991?{\*\hidden secret}}";
+        let (text, fragment) = clipboard::macos_rich::from_rtf(source).unwrap();
+        assert_eq!(text, "bold\n中文");
+        let mut item = record(ClipKind::HtmlClipItem, "");
+        item.html_data = Some(cf_html::build_clipboard_html(&fragment, None));
+        item.body_text = None;
+        let prepared = isolated(records(std::slice::from_ref(&item), false, false, false).unwrap());
+        prepared.write(None, || Ok(())).unwrap();
+        expect(&prepared, 0, TEXT, text.as_bytes());
+        expect(&prepared, 0, HTML, fragment.as_bytes());
+        let rtf = clipboard::macos_rich::to_rtf(&fragment).unwrap();
+        expect(&prepared, 0, RTF, &rtf);
+        assert_eq!(
+            clipboard::macos_rich::from_rtf(&rtf).unwrap(),
+            (text, fragment)
+        );
+
+        let plain = isolated(records(&[item], true, true, false).unwrap());
+        plain.write(None, || Ok(())).unwrap();
+        expect(&plain, 0, TEXT, "bold\n中文\r\n".as_bytes());
+        expect(&plain, 0, HTML, &[]);
+        expect(&plain, 0, RTF, &[]);
     }
 
     #[test]

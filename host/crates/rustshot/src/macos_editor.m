@@ -15,6 +15,10 @@
 extern int rustshot_macos_pin_png(const uint8_t *, size_t);
 extern int rustshot_macos_clipboard_version(int64_t *);
 extern int rustshot_macos_copy_png(const uint8_t *, size_t, int64_t);
+extern void rustshot_start_scroll(uint32_t, CGRect, CGSize, BOOL, BOOL, void (^)(id, NSString *));
+extern int rustshot_movie_region(uint32_t, CGRect, CGSize);
+extern const char *rustshot_movie_message(int);
+static int rsePresent(id source, uint32_t display);
 typedef struct { double x, y, width, height; } RSEFrame;
 extern RSEFrame rustshot_editor_fit(RSEFrame, uint32_t, uint32_t);
 extern RSEFrame rustshot_editor_crop(double, double, double, double, uint32_t, uint32_t);
@@ -23,7 +27,7 @@ static const NSUInteger rseLimit = 64 * 1024 * 1024;
 typedef NS_ENUM(NSInteger, RSETool) {
     RSESelect, RSEPen, RSEHighlight, RSELine, RSEArrow, RSEBox, RSEOval, RSEText,
     RSENumber, RSEMosaic, RSECover, RSEPicker, RSEColour, RSEWeight, RSEUndo, RSERedo,
-    RSERecognize, RSECode, RSEPin, RSESave, RSECopy, RSECancel
+    RSERecognize, RSECode, RSEScroll, RSEMovie, RSEPin, RSESave, RSECopy, RSECancel
 };
 
 @interface RSEMark : NSObject
@@ -224,7 +228,8 @@ static id rseDecode(NSData *bytes) {
 @property NSRect selection, previous;
 @property NSPoint anchor;
 @property RSETool tool;
-@property BOOL moving, selecting, working, overlay, saving;
+@property uint32_t displayID;
+@property BOOL moving, selecting, working, overlay, saving, scrolling;
 @end
 
 // Only one editor can be active, including during save sheets.
@@ -280,7 +285,7 @@ static BOOL rseCopyString(NSString *text) {
 @implementation RSECanvas
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
-- (BOOL)windowShouldClose:(NSWindow *)sender { return !self.saving; }
+- (BOOL)windowShouldClose:(NSWindow *)sender { return !self.saving && !self.scrolling; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (void)resetCursorRects { [self addCursorRect:self.bounds cursor:NSCursor.crosshairCursor]; }
 - (void)windowWillClose:(NSNotification *)note {
@@ -346,6 +351,8 @@ static BOOL rseCopyString(NSString *text) {
         @[@"", @"粗细", @"切换粗细"], @[@"arrow.uturn.backward", @"撤销", @"撤销 ⌘Z"],
         @[@"arrow.uturn.forward", @"重做", @"重做 ⇧⌘Z"],
         @[@"text.viewfinder", @"识字", @"识别中英文"], @[@"qrcode.viewfinder", @"扫码", @"识别二维码和条形码"],
+        @[@"rectangle.expand.vertical", @"长图", @"滚动截图（请先选择未标注的屏幕区域）"],
+        @[@"video", @"录屏", @"录制选区（请先选择未标注的屏幕区域）"],
         @[@"pin", @"贴图", @"贴到桌面 ⌘P"], @[@"square.and.arrow.down", @"保存", @"保存 PNG ⌘S"],
         @[@"doc.on.doc", @"复制", @"复制图片 ↩"], @[@"xmark", @"取消", @"取消 Esc"]
     ];
@@ -353,6 +360,7 @@ static BOOL rseCopyString(NSString *text) {
     for (NSArray *entry in actions) {
         NSButton *button = [NSButton buttonWithTitle:entry[1] target:self action:@selector(press:)];
         button.tag = i++;
+        if (!self.overlay && (button.tag == RSEScroll || button.tag == RSEMovie)) continue;
         button.bordered = NO;
         button.focusRingType = NSFocusRingTypeNone;
         button.refusesFirstResponder = YES;
@@ -389,8 +397,9 @@ static BOOL rseCopyString(NSString *text) {
     }
     CGFloat x = floor((NSWidth(self.bounds)-width)/2);
     [self.bar setFrameOrigin:NSMakePoint(x,y)];
+    NSInteger slot = 0;
     for (NSView *item in self.bar.subviews) {
-        NSInteger i = item.tag;
+        NSInteger i = slot++;
         item.frame = NSMakeRect(6+(i%columns)*36,5+(rows-1-i/columns)*34,36,34);
     }
     self.hint.frame = NSMakeRect(x, y >= 28 ? y-22 : y+height+2, width, 20);
@@ -402,6 +411,7 @@ static BOOL rseCopyString(NSString *text) {
         button.enabled = !self.working && (i == RSECancel || i == RSESelect || valid);
         if (i == RSEUndo) button.enabled &= self.marks.count != 0;
         if (i == RSERedo) button.enabled &= self.undone.count != 0;
+        if (i == RSEScroll || i == RSEMovie) button.enabled &= self.displayID && !self.marks.count;
         button.contentTintColor = i == RSEColour ? (self.sample ?: self.palette[self.colourIndex]) :
             (i == self.tool || i == RSECopy ? NSColor.systemTealColor : NSColor.whiteColor);
         if (i == RSEWeight) button.title = [NSString stringWithFormat:@"%.0f px", self.weight];
@@ -668,11 +678,54 @@ static BOOL rseCopyString(NSString *text) {
         }
     });
 }
+- (void)startScroll {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"滚动截图";
+    alert.informativeText = @"在原窗口缓慢滚动。绿色框标出当前视口，点击完成返回标注。";
+    NSButton *borders = [NSButton checkboxWithTitle:@"自动识别固定栏" target:nil action:nil];
+    borders.state = NSControlStateValueOn;
+    [borders sizeToFit];
+    alert.accessoryView = borders;
+    [alert addButtonWithTitle:@"纵向滚动"];
+    [alert addButtonWithTitle:@"横向滚动"];
+    [alert addButtonWithTitle:@"取消"];
+    [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse choice) {
+        if (choice != NSAlertFirstButtonReturn && choice != NSAlertSecondButtonReturn) return;
+        if (!rseWindow || self.window != rseWindow) return;
+        self.working = self.scrolling = YES;
+        [self.window orderOut:nil];
+        rustshot_start_scroll(self.displayID,self.selection,self.full.size,
+            choice == NSAlertSecondButtonReturn,borders.state == NSControlStateValueOn,
+            ^(id image, NSString *error) {
+                NSWindow *original = self.window;
+                self.working = self.scrolling = NO;
+                if (!original || original != rseWindow) return;
+                if (image && rsePresent(image,0) == 0) {
+                    [original close];
+                    return;
+                }
+                [self refresh];
+                if (error) self.hint.stringValue = error;
+                [NSApp activateIgnoringOtherApps:YES];
+                [original makeKeyAndOrderFront:nil];
+            });
+    }];
+}
 - (void)invoke:(RSETool)tool {
-    if (self.window.attachedSheet || self.saving) return;
+    if (self.window.attachedSheet || self.saving || self.scrolling) return;
     if (tool == RSECancel) { [self.window close]; return; }
     if (self.working || self.selecting || self.draft || NSIsEmptyRect(self.selection)) return;
+    if ((tool == RSEScroll || tool == RSEMovie) && (!self.displayID || self.marks.count)) return;
     switch (tool) {
+        case RSEScroll:
+            [self startScroll];
+            return;
+        case RSEMovie: {
+            int result = rustshot_movie_region(self.displayID,self.selection,self.full.size);
+            if (result) self.hint.stringValue = [NSString stringWithUTF8String:rustshot_movie_message(result)];
+            else [self.window close];
+            return;
+        }
         case RSEUndo:
             if (self.marks.count) { [self.undone addObject:self.marks.lastObject]; [self.marks removeLastObject]; }
             break;
@@ -765,6 +818,7 @@ static int rsePresent(id source, uint32_t display) {
     }
     RSECanvas *canvas = [[RSECanvas alloc] initWithFrame:window.contentView.bounds];
     canvas.overlay = display != 0;
+    canvas.displayID = display;
     canvas.source = source;
     canvas.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [canvas configure];
@@ -912,6 +966,7 @@ bool rustshot_macos_editor_test(void) {
 }
 
 #ifdef RUSTSHOT_SMOKE
+extern bool rustshot_scroll_check(void);
 // AppKit requires the real process main thread. Exercise the production canvas
 // offscreen without ordering a window, asking for permissions or touching a board.
 int rustshot_macos_canvas_smoke(void) {
@@ -919,6 +974,7 @@ int rustshot_macos_canvas_smoke(void) {
     @autoreleasepool {
         @try {
             [NSApplication sharedApplication];
+            if (!rustshot_scroll_check()) return 10;
             CGContextRef ctx = rseBitmap(640,480);
             if (!ctx) return 2;
             CGContextSetRGBFillColor(ctx,1,1,1,1);
@@ -929,7 +985,7 @@ int rustshot_macos_canvas_smoke(void) {
             canvas.source = source;
             [canvas configure];
             [canvas layoutSubtreeIfNeeded];
-            if (canvas.bar.subviews.count != RSECancel+1 || NSIsEmptyRect(canvas.frameForImage)) return 3;
+            if (canvas.bar.subviews.count != RSECancel-1 || NSIsEmptyRect(canvas.frameForImage)) return 3;
             for (NSButton *button in canvas.bar.subviews) {
                 if (!NSContainsRect(canvas.bar.bounds,button.frame)) return 4;
                 if (button.tag >= RSEColour) continue;
@@ -955,6 +1011,18 @@ int rustshot_macos_canvas_smoke(void) {
             id decoded = rseDecode(rseEncode(pixels));
             if (!decoded || CGImageGetWidth((__bridge CGImageRef)decoded) != 380 ||
                 CGImageGetHeight((__bridge CGImageRef)decoded) != 300) return 8;
+            RSECanvas *overlay = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,1024,700)];
+            overlay.overlay = YES;
+            overlay.source = source;
+            overlay.displayID = 1;
+            [overlay configure];
+            overlay.selection = overlay.full;
+            [overlay refresh];
+            [overlay layoutSubtreeIfNeeded];
+            if (overlay.bar.subviews.count != RSECancel+1) return 11;
+            for (NSButton *button in overlay.bar.subviews) {
+                if ((button.tag == RSEScroll || button.tag == RSEMovie) && !button.enabled) return 12;
+            }
             return 0;
         } @catch (NSException *error) {
             NSLog(@"Offscreen canvas failed: %@ %@", error.name, error.reason);

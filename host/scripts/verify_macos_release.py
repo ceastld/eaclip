@@ -17,7 +17,8 @@ def verify(stage, target, run):
     info["CFBundleDisplayName"] = "EaClip Release Check"
     app = release.assemble(stage, target, info, run)
     codesign = "/usr/bin/codesign"
-    run(codesign, "--force", "--sign", "-", "--options", "runtime", "--timestamp=none", app)
+    run(codesign, "--force", "--sign", "-", "--options", "runtime", "--timestamp=none",
+        "--entitlements", release.ENTITLEMENTS, app)
     run(codesign, "--verify", "--deep", "--strict", app)
     binary = app / "Contents/MacOS" / release.EXE
     report = json.loads(run(binary, "--fixture", "--inspect", "--language", "zh-CN",

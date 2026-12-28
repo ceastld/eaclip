@@ -24,6 +24,8 @@ unsafe extern "C" {
     #[cfg(test)]
     fn rustshot_movie_isolated_test() -> i32;
     #[cfg(test)]
+    fn rustshot_movie_config_test() -> i32;
+    #[cfg(test)]
     fn rustshot_movie_size(width: f64, height: f64, scale: f64, w: *mut u32, h: *mut u32) -> bool;
 }
 
@@ -48,8 +50,8 @@ fn check(code: i32) -> Result<(), RecordError> {
     }
 }
 
-/// Show a save panel. Zero means the main screen. The user can opt into
-/// system audio. Recording controls live in the macOS status bar.
+/// Show a save panel. Zero means the main screen. System audio and microphone
+/// are independent opt-ins. Recording controls live in the macOS status bar.
 pub fn start_interactive(display_id: u32) -> Result<(), RecordError> {
     check(unsafe { rustshot_movie_interactive(true, display_id) })
 }
@@ -130,6 +132,11 @@ impl Drop for Recording {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn region_is_display_local_and_audio_defaults_to_off() {
+        assert_eq!(unsafe { rustshot_movie_config_test() }, 0);
+    }
 
     #[test]
     fn synthetic_video_survives_exclusive_publication_without_overwrite() {

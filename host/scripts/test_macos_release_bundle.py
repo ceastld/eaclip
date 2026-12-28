@@ -53,6 +53,8 @@ class MacReleaseTests(unittest.TestCase):
                 self.assertEqual(info["CFBundleIdentifier"], "net.getquicker.cliphost.tauri")
                 self.assertNotEqual(info["CFBundleIdentifier"], "cc.alinko.eaclip.dev")
                 self.assertEqual(info["CFBundleVersion"], "12")
+                self.assertTrue(info["NSMicrophoneUsageDescription"])
+                self.assertTrue(info["NSAudioCaptureUsageDescription"])
                 self.assertIn("mac-v" + info["CFBundleShortVersionString"] + "-beta.3", report["candidate"])
                 self.assertEqual(report["notarizationPlanned"], "--notarize" in flags)
         self.assertFalse(self.commands)
@@ -113,6 +115,7 @@ class MacReleaseTests(unittest.TestCase):
         self.assertEqual(len(signs), 1)
         self.assertEqual(signs[0][signs[0].index("--sign") + 1], "-")
         self.assertIn("--timestamp=none", signs[0])
+        self.assertEqual(signs[0][-3:-1], ("--entitlements", release.ENTITLEMENTS))
         self.assertFalse(any("notarytool" in c or "stapler" in c for c in self.commands))
         self.assertEqual(self.commands[-1][:2], ("/usr/bin/hdiutil", "verify"))
 
@@ -140,6 +143,8 @@ class MacReleaseTests(unittest.TestCase):
         self.assertEqual([cmd[-1] for cmd in signatures], [app, archive])
         self.assertTrue(all("--timestamp" in cmd and IDENTITY in cmd for cmd in signatures))
         self.assertIn("runtime", signatures[0])
+        self.assertEqual(signatures[0][-3:-1], ("--entitlements", release.ENTITLEMENTS))
+        self.assertNotIn("--entitlements", signatures[1])
         self.assertIn("net.getquicker.cliphost.tauri.dmg", signatures[1])
         self.assertTrue(any("UDZO" in cmd for cmd in self.commands))
         submit, log, staple, validate = [cmd for cmd in self.commands if cmd[0] == "/usr/bin/xcrun"]

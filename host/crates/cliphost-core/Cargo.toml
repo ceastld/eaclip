@@ -53,6 +53,10 @@ ring = "0.17.14"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 tempfile = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+encoding_rs = "=0.8.42"
+html5ever = "=0.38.0"
+
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["Win32_UI_Controls_Dialogs"] }
 windows-core = { workspace = true }
@@ -66,4 +70,6 @@ serde_json = { workspace = true }
 cc = "1"
 
 [dev-dependencies]
+encoding_rs = "=0.8.42"
+html5ever = "=0.38.0"
 moxcms = "0.8.1"

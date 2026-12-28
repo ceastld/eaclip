@@ -1,7 +1,7 @@
 //! Own the bytes before returning from AppKit. Image decoding, CF_HTML and
 //! history file publication belong to the capture worker.
 use super::super::{
-    after_csharp_preprocess, item_from_snapshot_with_transform, process_is_blacklisted,
+    after_csharp_preprocess, item_from_snapshot_with_transform, macos_rich, process_is_blacklisted,
     ClipImageDirs, ClipboardSnapshot, MAX_TEXT_UTF16,
 };
 use crate::clipboard_sync::{MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS};
@@ -10,7 +10,6 @@ use image::{DynamicImage, ImageDecoder, ImageFormat};
 use std::io::Cursor;
 use std::path::Path;
 
-const MAX_HTML: usize = 4 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 1024 * 1024;
 // Uncompressed 5K screenshots exceed the encoded image limit.
 const MAX_TIFF: usize = MAX_IMAGE_PIXELS as usize * 4 + 1024 * 1024;
@@ -20,6 +19,7 @@ pub(in crate::clipboard) struct Payload {
     pub(super) apps: Vec<String>,
     pub(super) blacklist: String,
     snapshot: ClipboardSnapshot,
+    rtf: Option<Vec<u8>>,
     image: Option<(ImageFormat, Vec<u8>)>,
     path_bytes: usize,
 }
@@ -74,10 +74,14 @@ impl Payload {
             }
             4 => {
                 // Invalid/oversized markup may still accompany valid plain text.
-                self.snapshot.html = string(MAX_HTML)
+                self.snapshot.html = string(macos_rich::MAX_RICH_BYTES)
                     .map(|s| s.trim_end_matches('\0'))
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.is_empty() && !s.contains('\0'))
                     .map(str::to_owned);
+                self.snapshot.html.is_some()
+            }
+            10 if bytes.len() <= macos_rich::MAX_RICH_BYTES => {
+                self.rtf = Some(bytes.to_vec());
                 true
             }
             5 => {
@@ -179,8 +183,34 @@ impl Payload {
             }
             self.snapshot.has_image_format = true;
         }
-        if let Some(html) = self.snapshot.html.take() {
-            self.snapshot.html = Some(crate::cf_html::build_clipboard_html(&html, None));
+        let rich = self
+            .snapshot
+            .html
+            .take()
+            .and_then(|html| {
+                let body = self
+                    .snapshot
+                    .text
+                    .take()
+                    .or_else(|| macos_rich::html_text(&html))?;
+                Some((body, html))
+            })
+            .or_else(|| {
+                let (body, html) = macos_rich::from_rtf(self.rtf.as_deref()?)?;
+                Some((self.snapshot.text.take().unwrap_or(body), html))
+            });
+        if let Some((body, html)) = rich {
+            // Keep rich text in the existing CF_HTML schema. The Windows IM
+            // upgrade can follow local <img> paths and must not run on Mac.
+            let mut item = ClipRecord::new_text(body, source);
+            item.kind = ClipKind::HtmlClipItem;
+            item.html_source_url = crate::cf_html::try_parse_source_url(&html);
+            item.html_data = Some(if crate::cf_html::looks_like_complete_format(&html) {
+                html
+            } else {
+                crate::cf_html::build_clipboard_html(&html, item.html_source_url.as_deref())
+            });
+            return after_csharp_preprocess(item, expression, ignore_ws, transform);
         }
         let mut record = item_from_snapshot_with_transform(
             self.snapshot,

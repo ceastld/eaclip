@@ -25,6 +25,9 @@ mod native_read;
 #[cfg(any(target_os = "macos", test))]
 #[path = "macos_clipboard.rs"]
 mod macos_clipboard;
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos_clipboard_rich.rs"]
+pub(crate) mod macos_rich;
 #[cfg(target_os = "macos")]
 pub use macos_clipboard::native::{macos_text_monitoring, set_macos_text_monitoring};
 #[cfg(target_os = "macos")]

@@ -23,6 +23,9 @@ required-features = ["smoke-tests"]
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1"
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+png = "=0.18.1"
+
 # Keep the Windows engine's hooks, codecs and updater off the Mac build graph.
 [target.'cfg(windows)'.dependencies]
 alinko-updater = { git = "https://github.com/ceastld/alinko-updater", rev = "5f5789fd187f022975c0b80f42f665969b909da5", features = ["desktop"] }

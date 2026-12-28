@@ -8,6 +8,7 @@ on:
       - '.github/workflows/macos-package-probe.yml'
       - 'host/scripts/verify_macos_release.py'
       - 'host/scripts/macos_release_bundle.py'
+      - 'host/scripts/macos_audio.entitlements'
       - 'host/crates/cliphost-core/src/macos_clipboard.m'
       - 'host/crates/cliphost-core/build.rs'
       - 'host/crates/cliphost-gpui/build.rs'

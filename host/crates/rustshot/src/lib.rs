@@ -1,6 +1,6 @@
 //! RustShot shares pixel geometry and colour handling across capture backends.
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[macro_use]
 pub mod i18n;
 #[cfg(windows)]
@@ -10,12 +10,28 @@ pub mod brand;
 mod geometry;
 mod pin_color_display;
 
+#[cfg(any(windows, target_os = "macos"))]
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+#[cfg(any(windows, target_os = "macos"))]
+mod capture_image;
+#[cfg(target_os = "macos")]
+use capture_image as capture;
+#[cfg(any(windows, target_os = "macos"))]
+mod seam_alignment;
+#[cfg(any(windows, target_os = "macos"))]
+mod stitch;
+#[cfg(any(windows, target_os = "macos"))]
+mod stitch_content;
+
 // Windows modules refer to each other through crate:: paths.
 #[cfg(windows)]
 include!("windows_engine.rs");
 
 #[cfg(target_os = "macos")]
 pub mod macos_capture;
+
+#[cfg(target_os = "macos")]
+mod macos_scroll;
 
 #[cfg(target_os = "macos")]
 pub mod macos_editor;

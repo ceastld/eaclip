@@ -34,6 +34,8 @@ class DevBundleTests(unittest.TestCase):
         build(self.binary, self.app, "0.34.11", self.record_tool)
         contents = self.app / "Contents"
         plist = plistlib.loads((contents / "Info.plist").read_bytes())
+        self.assertTrue(plist["NSMicrophoneUsageDescription"])
+        self.assertTrue(plist["NSAudioCaptureUsageDescription"])
         self.assertEqual(plist["CFBundleName"], "EaClip Dev")
         self.assertEqual(plist["CFBundleIdentifier"], "cc.alinko.eaclip.dev")
         self.assertEqual(plist["CFBundlePackageType"], "APPL")

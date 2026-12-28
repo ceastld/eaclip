@@ -46,6 +46,10 @@ unsafe extern "C" {
     fn rustshot_macos_pin_test_geometry() -> bool;
     #[cfg(test)]
     fn rustshot_macos_pin_test_image() -> bool;
+    #[cfg(test)]
+    fn rustshot_macos_pin_test_tools() -> bool;
+    #[cfg(test)]
+    fn rustshot_macos_pin_test_text() -> bool;
 }
 
 fn check(status: i32) -> Result<(), PinError> {
@@ -178,5 +182,15 @@ mod tests {
     #[test]
     fn synthetic_png_decodes_without_reading_the_desktop_or_pasteboard() {
         assert!(unsafe { rustshot_macos_pin_test_image() });
+    }
+
+    #[test]
+    fn synthetic_pixels_keep_orientation_through_rotate_flip_crop_and_color_pick() {
+        assert!(unsafe { rustshot_macos_pin_test_tools() });
+    }
+
+    #[test]
+    fn edited_text_is_limited_by_utf8_bytes_without_opening_a_window() {
+        assert!(unsafe { rustshot_macos_pin_test_text() });
     }
 }

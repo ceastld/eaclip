@@ -19,7 +19,8 @@
 enum {
     MovieOK = 0, MovieUnsupported, MovieThread, MovieAccess, MovieDisplay,
     MoviePath, MovieExists, MovieCodec, MovieStart, MovieTimeout, MovieFailed,
-    MovieInvalid, MoviePublish, MovieBusy, MovieIdle
+    MovieInvalid, MoviePublish, MovieBusy, MovieIdle, MovieRegionInvalid,
+    MovieMicDenied, MovieMicUsage, MovieNoMic
 };
 
 const char *rustshot_movie_message(int code) {
@@ -38,20 +39,83 @@ const char *rustshot_movie_message(int code) {
         case MoviePublish: return "无法发布到目标位置，已保留录制文件。";
         case MovieBusy: return "正在录屏或保存文件，请先结束当前录屏。";
         case MovieIdle: return "当前没有正在进行的录屏。";
+        case MovieRegionInvalid: return "录屏选区无效或显示器尺寸已变化，请重新框选。";
+        case MovieMicDenied: return "未取得麦克风权限。请在系统设置的“隐私与安全性”中允许 EaClip 使用麦克风，或取消勾选麦克风。";
+        case MovieMicUsage: return "当前程序包缺少麦克风用途声明，无法启用麦克风。";
+        case MovieNoMic: return "没有可用的麦克风，请连接输入设备或取消勾选麦克风。";
         default: return "系统录屏服务出错。";
     }
 }
 
+typedef struct {
+    bool enabled;
+    CGRect selection;
+    CGSize imageSize;
+} MovieRegion;
+
+typedef struct {
+    MovieRegion region;
+    int fps, shortSide;
+    bool systemAudio, microphone, cursor;
+} MovieOptions;
+
+static MovieOptions movieDefaults(void) {
+    return (MovieOptions){ .fps = 30, .shortSide = 2160, .cursor = true };
+}
+
 // Keep H.264 dimensions even and fit both portrait and landscape screens.
-bool rustshot_movie_size(double width, double height, double scale,
-                         uint32_t *w, uint32_t *h) {
+static bool movieSize(double width, double height, double scale, int shortSide,
+                      uint32_t *w, uint32_t *h) {
     width *= scale;
     height *= scale;
     if (!isfinite(width) || !isfinite(height) || width < 2 || height < 2 || scale <= 0) return false;
-    double factor = fmin(1, fmin(3840 / fmax(width, height), 2160 / fmin(width, height)));
+    double longSide = shortSide * 16.0 / 9.0;
+    double factor = fmin(1, fmin(longSide / fmax(width, height), shortSide / fmin(width, height)));
     *w = 2 * (uint32_t)floor(width * factor / 2);
     *h = 2 * (uint32_t)floor(height * factor / 2);
     return *w && *h;
+}
+
+bool rustshot_movie_size(double width, double height, double scale,
+                         uint32_t *w, uint32_t *h) {
+    return movieSize(width, height, scale, movieDefaults().shortSide, w, h);
+}
+
+static bool validRegion(MovieRegion region) {
+    CGRect rect = region.selection;
+    CGSize size = region.imageSize;
+    return isfinite(size.width) && isfinite(size.height) &&
+           rect.origin.x >= 0 && rect.origin.y >= 0 &&
+           rect.size.width >= 2 && rect.size.height >= 2 &&
+           rect.origin.x + rect.size.width <= size.width &&
+           rect.origin.y + rect.size.height <= size.height;
+}
+
+static int configureStream(SCStreamConfiguration *config, MovieOptions options,
+                           CGSize displayPoints, double scale) API_AVAILABLE(macos(15.0)) {
+    CGSize pixels = CGSizeMake(round(displayPoints.width * scale), round(displayPoints.height * scale));
+    if (options.region.enabled) {
+        if (!validRegion(options.region) || !CGSizeEqualToSize(pixels, options.region.imageSize))
+            return MovieRegionInvalid;
+        // The editor reports top-left pixels on this specific display. SCK
+        // needs top-left display-local points, not AppKit global coordinates.
+        CGRect crop = options.region.selection;
+        double x = displayPoints.width / pixels.width, y = displayPoints.height / pixels.height;
+        config.sourceRect = CGRectMake(crop.origin.x * x, crop.origin.y * y,
+                                       crop.size.width * x, crop.size.height * y);
+        pixels = crop.size;
+    }
+    uint32_t width, height;
+    if (!movieSize(pixels.width, pixels.height, 1, options.shortSide, &width, &height))
+        return options.region.enabled ? MovieRegionInvalid : MovieDisplay;
+    config.width = width;
+    config.height = height;
+    config.minimumFrameInterval = CMTimeMake(1, options.fps);
+    config.showsCursor = options.cursor;
+    config.capturesAudio = options.systemAudio;
+    config.excludesCurrentProcessAudio = YES;
+    config.captureMicrophone = options.microphone;
+    return MovieOK;
 }
 
 // Never let a writer truncate the requested path. The private sibling folder
@@ -131,7 +195,7 @@ API_AVAILABLE(macos(15.0))
 @interface EaClipMovie : NSObject <SCRecordingOutputDelegate, SCStreamDelegate>
 @property(nonatomic, strong) NSURL *target;
 @property(nonatomic, strong) NSURL *temporary;
-- (int)begin:(uint32_t)displayID audio:(BOOL)audio;
+- (int)begin:(uint32_t)displayID options:(MovieOptions)options;
 - (BOOL)running;
 - (int)finish:(BOOL)cancel;
 - (void)abortStart;
@@ -206,7 +270,7 @@ API_AVAILABLE(macos(15.0))
     }];
 }
 
-- (int)begin:(uint32_t)displayID audio:(BOOL)audio {
+- (int)begin:(uint32_t)displayID options:(MovieOptions)options {
     if (!CGPreflightScreenCaptureAccess()) return MovieAccess;
     if (!displayID) displayID = CGMainDisplayID();
     dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC);
@@ -226,17 +290,14 @@ API_AVAILABLE(macos(15.0))
         }];
     if (dispatch_semaphore_wait(ready, deadline)) return MovieTimeout;
     if (!filter) return query;
-    uint32_t width, height;
-    if (!rustshot_movie_size(filter.contentRect.size.width, filter.contentRect.size.height,
-                            filter.pointPixelScale, &width, &height)) return MovieDisplay;
+    if (options.microphone) {
+        if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized)
+            return MovieMicDenied;
+        if (![AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio]) return MovieNoMic;
+    }
     SCStreamConfiguration *config = [SCStreamConfiguration new];
-    config.width = width;
-    config.height = height;
-    config.minimumFrameInterval = CMTimeMake(1, 30);
-    config.showsCursor = YES;
-    config.capturesAudio = audio;
-    config.excludesCurrentProcessAudio = YES;
-    config.captureMicrophone = NO;
+    int configured = configureStream(config, options, filter.contentRect.size, filter.pointPixelScale);
+    if (configured) return configured;
     SCRecordingOutputConfiguration *movie = [SCRecordingOutputConfiguration new];
     if (![movie.availableOutputFileTypes containsObject:AVFileTypeMPEG4] ||
         ![movie.availableVideoCodecTypes containsObject:AVVideoCodecTypeH264]) return MovieCodec;
@@ -290,10 +351,10 @@ API_AVAILABLE(macos(15.0))
 }
 @end
 
-static int startMovie(EaClipMovie *movie, uint32_t display, BOOL audio) API_AVAILABLE(macos(15.0)) {
+static int startMovie(EaClipMovie *movie, uint32_t display, MovieOptions options) API_AVAILABLE(macos(15.0)) {
     int status;
     @try {
-        status = [movie begin:display audio:audio];
+        status = [movie begin:display options:options];
     } @catch (NSException *exception) {
         status = MovieStart;
     }
@@ -317,7 +378,9 @@ int rustshot_movie_start(uint32_t display, const char *path, bool audio, void **
             if (!name.isAbsolutePath) return MoviePath;
             EaClipMovie *movie = [EaClipMovie new];
             movie.target = [NSURL fileURLWithPath:name isDirectory:NO];
-            int result = startMovie(movie, display, audio);
+            MovieOptions options = movieDefaults();
+            options.systemAudio = audio;
+            int result = startMovie(movie, display, options);
             if (!result) *out = (__bridge_retained void *)movie;
             return result;
         }
@@ -352,7 +415,7 @@ int rustshot_movie_finish(void *handle, bool cancel, bool detached) {
 // AppKit. The controller remains busy until the encoder and file are closed.
 API_AVAILABLE(macos(15.0))
 @interface EaClipRecordMenu : NSObject <NSOpenSavePanelDelegate>
-- (void)chooseOutput:(uint32_t)displayID;
+- (void)chooseOutput:(uint32_t)displayID region:(MovieRegion)region;
 - (void)stop:(id)sender;
 @end
 
@@ -367,7 +430,7 @@ static atomic_bool interactiveBusy;
     NSTimer *_timer;
     EaClipMovie *_movie;
     NSTimeInterval _startTime;
-    BOOL _starting, _stopping, _cancelled;
+    BOOL _starting, _stopping, _cancelled, _waitingForMic;
 }
 
 - (void)complete:(int)status {
@@ -405,6 +468,14 @@ static atomic_bool interactiveBusy;
 }
 
 - (void)stop:(id)sender {
+    if (_waitingForMic) {
+        // The system prompt cannot be dismissed by us. Retire its callback so
+        // a delayed grant cannot begin recording after cancellation or quit.
+        _cancelled = YES;
+        _waitingForMic = NO;
+        [self complete:MovieOK];
+        return;
+    }
     if (_panel) {
         [_panel cancel:nil];
         return;
@@ -439,10 +510,10 @@ static atomic_bool interactiveBusy;
     _indicator.button.title = [NSString stringWithFormat:@"● %02u:%02u", seconds / 60, seconds % 60];
 }
 
-- (void)launch:(uint32_t)displayID url:(NSURL *)target audio:(BOOL)audio {
+- (void)launch:(uint32_t)displayID url:(NSURL *)target options:(MovieOptions)options {
     _indicator = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     _indicator.button.title = @"正在准备录屏…";
-    _indicator.button.toolTip = @"EaClip 录屏";
+    _indicator.button.toolTip = options.microphone ? @"EaClip 录屏 · 麦克风已启用" : @"EaClip 录屏";
     NSMenu *menu = [NSMenu new];
     menu.autoenablesItems = NO;
     _save = [menu addItemWithTitle:@"停止并保存" action:@selector(stop:) keyEquivalent:@""];
@@ -456,7 +527,7 @@ static atomic_bool interactiveBusy;
     EaClipMovie *movie = _movie;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
-            int result = startMovie(movie, displayID, audio);
+            int result = startMovie(movie, displayID, options);
             dispatch_async(dispatch_get_main_queue(), ^{
                 self->_starting = NO;
                 if (result) {
@@ -475,6 +546,36 @@ static atomic_bool interactiveBusy;
     });
 }
 
+- (void)authorizeAndLaunch:(uint32_t)displayID url:(NSURL *)target options:(MovieOptions)options {
+    // A save-panel cancellation or the default unchecked box never queries or
+    // requests microphone access. Never start a silent capture after a denial.
+    if (!options.microphone) {
+        [self launch:displayID url:target options:options];
+        return;
+    }
+    id usage = [NSBundle.mainBundle objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"];
+    if (![usage isKindOfClass:NSString.class] || ![usage length]) {
+        [self complete:MovieMicUsage];
+        return;
+    }
+    AVAuthorizationStatus access = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+    if (access == AVAuthorizationStatusAuthorized) {
+        [self launch:displayID url:target options:options];
+    } else if (access == AVAuthorizationStatusNotDetermined) {
+        _waitingForMic = YES;
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (activeMenu != self || !self->_waitingForMic) return;
+                self->_waitingForMic = NO;
+                if (granted) [self launch:displayID url:target options:options];
+                else [self complete:MovieMicDenied];
+            });
+        }];
+    } else {
+        [self complete:MovieMicDenied];
+    }
+}
+
 - (BOOL)panel:(id)sender validateURL:(NSURL *)url error:(NSError **)error {
     struct stat info;
     if (lstat(url.fileSystemRepresentation, &info) && errno == ENOENT) return YES;
@@ -485,9 +586,9 @@ static atomic_bool interactiveBusy;
     return NO;
 }
 
-- (void)chooseOutput:(uint32_t)displayID {
+- (void)chooseOutput:(uint32_t)displayID region:(MovieRegion)region {
     _panel = [NSSavePanel savePanel];
-    _panel.title = @"录制屏幕";
+    _panel.title = region.enabled ? @"录制选区" : @"录制屏幕";
     _panel.prompt = @"开始录屏";
     _panel.allowedContentTypes = @[[UTType typeWithFilenameExtension:@"mp4"]];
     _panel.canCreateDirectories = YES;
@@ -497,12 +598,12 @@ static atomic_bool interactiveBusy;
     format.dateFormat = @"yyyyMMdd-HHmmss";
     _panel.nameFieldStringValue = [NSString stringWithFormat:@"EaClip-%@.mp4",
                                    [format stringFromDate:NSDate.date]];
-    NSView *options = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 360, 68)];
-    NSTextField *label = [NSTextField labelWithString:@"显示器"];
+    NSView *options = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 420, 106)];
+    NSTextField *label = [NSTextField labelWithString:region.enabled ? @"选区" : @"显示器"];
     [label sizeToFit];
-    [label setFrameOrigin:NSMakePoint(0, 40)];
+    [label setFrameOrigin:NSMakePoint(0, 78)];
     [options addSubview:label];
-    NSPopUpButton *screens = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(58, 34, 302, 28)
+    NSPopUpButton *screens = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(56, 72, 364, 28)
                                                          pullsDown:NO];
     if (!displayID) displayID = CGMainDisplayID();
     NSInteger selected = -1;
@@ -510,18 +611,43 @@ static atomic_bool interactiveBusy;
         NSNumber *number = screen.deviceDescription[@"NSScreenNumber"];
         if (!number.unsignedIntValue) continue;
         NSInteger index = screens.numberOfItems;
-        [screens addItemWithTitle:[NSString stringWithFormat:@"%ld · %@", (long)index + 1,
-                                   screen.localizedName]];
+        NSString *title = [NSString stringWithFormat:@"%ld · %@", (long)index + 1, screen.localizedName];
+        if (region.enabled && number.unsignedIntValue == displayID) {
+            title = [NSString stringWithFormat:@"%.0f × %.0f px · %@", region.selection.size.width,
+                     region.selection.size.height, screen.localizedName];
+        }
+        [screens addItemWithTitle:title];
         screens.lastItem.representedObject = number;
         if (number.unsignedIntValue == displayID) selected = index;
     }
     [screens selectItemAtIndex:selected];
+    screens.enabled = !region.enabled;
     [options addSubview:screens];
-    NSButton *audio = [NSButton checkboxWithTitle:@"录制系统音频（不录麦克风）" target:nil action:nil];
-    audio.state = NSControlStateValueOff;
-    [audio sizeToFit];
-    [audio setFrameOrigin:NSMakePoint(62, 6)];
-    [options addSubview:audio];
+    NSTextField *quality = [NSTextField labelWithString:@"上限"];
+    [quality sizeToFit];
+    [quality setFrameOrigin:NSMakePoint(0, 43)];
+    [options addSubview:quality];
+    NSPopUpButton *resolution = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(56, 37, 200, 28)
+                                                            pullsDown:NO];
+    [resolution addItemsWithTitles:@[@"720p", @"1080p", @"原始尺寸（最高 4K）"]];
+    [resolution selectItemAtIndex:2];
+    [options addSubview:resolution];
+    NSPopUpButton *rate = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(262, 37, 158, 28)
+                                                      pullsDown:NO];
+    [rate addItemsWithTitles:@[@"15 帧/秒", @"24 帧/秒", @"30 帧/秒", @"60 帧/秒"]];
+    [rate selectItemAtIndex:2];
+    [options addSubview:rate];
+    NSButton *audio = [NSButton checkboxWithTitle:@"系统音频" target:nil action:nil];
+    NSButton *mic = [NSButton checkboxWithTitle:@"麦克风" target:nil action:nil];
+    NSButton *cursor = [NSButton checkboxWithTitle:@"显示光标" target:nil action:nil];
+    audio.state = mic.state = NSControlStateValueOff;
+    cursor.state = NSControlStateValueOn;
+    NSArray<NSButton *> *checks = @[audio, mic, cursor];
+    for (NSUInteger i = 0; i < checks.count; i++) {
+        [checks[i] sizeToFit];
+        [checks[i] setFrameOrigin:NSMakePoint(60 + 122 * i, 8)];
+        [options addSubview:checks[i]];
+    }
     _panel.accessoryView = options;
     [_panel beginWithCompletionHandler:^(NSModalResponse result) {
         NSURL *target = self->_panel.URL;
@@ -530,10 +656,19 @@ static atomic_bool interactiveBusy;
         if (result != NSModalResponseOK || !target) {
             self->_cancelled = YES;
             [self complete:MovieOK];
-        } else if (!selectedDisplay.unsignedIntValue) {
+        } else if (!selectedDisplay.unsignedIntValue ||
+                   (region.enabled && selectedDisplay.unsignedIntValue != displayID)) {
             [self complete:MovieDisplay];
         } else {
-            [self launch:selectedDisplay.unsignedIntValue url:target audio:audio.state == NSControlStateValueOn];
+            MovieOptions settings = movieDefaults();
+            settings.region = region;
+            settings.fps = rate.titleOfSelectedItem.intValue;
+            settings.shortSide = resolution.indexOfSelectedItem == 0 ? 720 :
+                                 resolution.indexOfSelectedItem == 1 ? 1080 : 2160;
+            settings.systemAudio = audio.state == NSControlStateValueOn;
+            settings.microphone = mic.state == NSControlStateValueOn;
+            settings.cursor = cursor.state == NSControlStateValueOn;
+            [self authorizeAndLaunch:selectedDisplay.unsignedIntValue url:target options:settings];
         }
     }];
 }
@@ -541,7 +676,7 @@ static atomic_bool interactiveBusy;
 
 bool rustshot_movie_busy(void) { return atomic_load(&interactiveBusy); }
 
-int rustshot_movie_interactive(bool start, uint32_t displayID) {
+static int interactiveMovie(bool start, uint32_t displayID, MovieRegion region) {
     @autoreleasepool {
         if (@available(macOS 15.0, *)) {
             if (!NSThread.isMainThread) return MovieThread;
@@ -551,13 +686,60 @@ int rustshot_movie_interactive(bool start, uint32_t displayID) {
                 return MovieOK;
             }
             if (activeMenu) return MovieBusy;
+            if (region.enabled && (!displayID || !validRegion(region))) return MovieRegionInvalid;
             if (!CGPreflightScreenCaptureAccess() && !CGRequestScreenCaptureAccess()) return MovieAccess;
             activeMenu = [EaClipRecordMenu new];
             atomic_store(&interactiveBusy, true);
-            [activeMenu chooseOutput:displayID];
+            [activeMenu chooseOutput:displayID region:region];
             return MovieOK;
         }
         return MovieUnsupported;
+    }
+}
+
+int rustshot_movie_interactive(bool start, uint32_t displayID) {
+    return interactiveMovie(start, displayID, (MovieRegion){0});
+}
+
+int rustshot_movie_region(uint32_t displayID, CGRect selectionPixels, CGSize imagePixels) {
+    return interactiveMovie(true, displayID, (MovieRegion){true, selectionPixels, imagePixels});
+}
+
+// Isolated tests construct only a configuration object. No SCStream, display
+// enumeration, device lookup, TCC prompt or live input is involved.
+int rustshot_movie_config_test(void) {
+    @autoreleasepool {
+        if (@available(macOS 15.0, *)) {
+            SCStreamConfiguration *config = [SCStreamConfiguration new];
+            MovieOptions options = movieDefaults();
+            CGSize points = CGSizeMake(1440, 900);
+            if (configureStream(config, options, points, 2) || config.width != 2880 ||
+                config.height != 1800 || !config.showsCursor || config.captureMicrophone ||
+                config.capturesAudio || CMTimeCompare(config.minimumFrameInterval, CMTimeMake(1, 30)))
+                return 1;
+            options.fps = 60;
+            options.shortSide = 720;
+            options.systemAudio = true;
+            options.cursor = false;
+            options.region = (MovieRegion){true, CGRectMake(200, 80, 1920, 1080), CGSizeMake(2880, 1800)};
+            if (configureStream(config, options, points, 2) || config.width != 1280 ||
+                config.height != 720 || config.showsCursor || !config.capturesAudio ||
+                config.captureMicrophone || CMTimeCompare(config.minimumFrameInterval, CMTimeMake(1, 60)) ||
+                !CGRectEqualToRect(config.sourceRect, CGRectMake(100, 40, 960, 540))) return 2;
+            if (configureStream(config, options, points, 1) != MovieRegionInvalid) return 3;
+            options.region.selection = CGRectMake(2800, 0, 128, 96);
+            if (configureStream(config, options, points, 2) != MovieRegionInvalid) return 4;
+            options.region.selection = CGRectZero;
+            if (configureStream(config, options, points, 2) != MovieRegionInvalid) return 5;
+            options.region.selection = CGRectMake(NAN, 0, 200, 100);
+            if (configureStream(config, options, points, 2) != MovieRegionInvalid) return 6;
+            options.region.selection = CGRectMake(3, 5, 201, 101);
+            if (configureStream(config, options, points, 2) || config.width != 200 ||
+                config.height != 100 || !CGRectEqualToRect(config.sourceRect, CGRectMake(1.5, 2.5, 100.5, 50.5)))
+                return 7;
+            return 0;
+        }
+        return -1;
     }
 }
 

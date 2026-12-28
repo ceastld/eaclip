@@ -308,7 +308,6 @@ mod save_smoke;
 mod save_store;
 mod save_workflow;
 mod scene;
-mod seam_alignment;
 mod selection_action_layout;
 mod selection_assist;
 mod selection_chrome;
@@ -348,8 +347,6 @@ mod startup_surface;
 mod storage_db;
 mod startup_surface_input;
 mod startup_surface_smoke;
-mod stitch;
-mod stitch_content;
 mod text_contract;
 mod text_contract_smoke;
 #[cfg(test)]
@@ -413,8 +410,6 @@ mod trigger;
 mod trigger_listener;
 mod ui;
 mod update_check;
-
-pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub fn finish_launch_feedback() {
     launch_feedback::finish();

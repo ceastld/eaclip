@@ -12,6 +12,7 @@ fn main() {
             "src/macos_editor.m",
             "src/macos_pin.m",
             "src/macos_record.m",
+            "src/macos_scroll.m",
             "src/macos_image_tools.m",
         ] {
             println!("cargo:rerun-if-changed={source}");

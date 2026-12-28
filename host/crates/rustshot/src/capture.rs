@@ -46,12 +46,7 @@ pub struct Snapshot {
     adapter: IDXGIAdapter1,
 }
 
-pub struct Image {
-    pub width: u32,
-    pub height: u32,
-    pub bgra: Vec<u8>,
-    pub readback_ms: f64,
-}
+pub use crate::capture_image::Image;
 
 const MAX_CAPTURE_TEXTURE_SIDE: u32 = 16_384;
 const MAX_CROPPED_CAPTURE_PIXELS: u64 = 32_000_000;

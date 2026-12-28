@@ -300,6 +300,40 @@ mod tests {
     }
 
     #[test]
+    fn macos_payload_preserves_plain_fallback_and_never_imports_html_resources() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = |text: &[u8], html: &[u8], rtf: &[u8]| {
+            let mut data = Payload::default();
+            assert!(data.accept(1, b"WeChat"));
+            data.accept(3, text);
+            data.accept(4, html);
+            data.accept(10, rtf);
+            data.into_record(dir.path(), false, false, "", &|_, _| None)
+        };
+        let path = dir.path().join("private.png");
+        std::fs::write(&path, image_sample(image::ImageFormat::Png)).unwrap();
+        let html = format!(
+            "<b>title</b><img src='{}'>",
+            url::Url::from_file_path(path).unwrap()
+        );
+        let rich = record(b"", html.as_bytes(), b"").unwrap();
+        assert_eq!(rich.kind, ClipKind::HtmlClipItem);
+        assert_eq!(rich.body_text.as_deref(), Some("title"));
+        assert!(!dir.path().join("Image").exists());
+
+        let rtf = br"{\rtf1{\b styled}}";
+        let rich = record(b"explicit", b"", rtf).unwrap();
+        assert_eq!(rich.body_text.as_deref(), Some("explicit"));
+        assert!(rich.html_data.unwrap().contains("<b>styled</b>"));
+        let only_rtf = record(b"", b"<style>hidden</style>", rtf).unwrap();
+        assert_eq!(only_rtf.body_text.as_deref(), Some("styled"));
+        let plain = record(b"safe", b"\xff", b"invalid").unwrap();
+        assert_eq!(plain.kind, ClipKind::TextClipItem);
+        assert_eq!(plain.body_text.as_deref(), Some("safe"));
+        assert!(record(b"", b"", br"{\rtf1{\object private}}").is_none());
+    }
+
+    #[test]
     fn macos_monitor_skips_baseline_and_own_write_but_keeps_next_external_copy() {
         let mut monitor = Monitor::default();
         assert_eq!(monitor.session(), None);
@@ -382,6 +416,47 @@ mod tests {
         ] {
             assert_eq!(fixture(3, &[], Some(marker), false, "").0, 0, "{marker}");
             assert_eq!(fixture(5, &[], Some(marker), false, "").0, 0, "{marker}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_private_pasteboard_rich_only_formats_reach_searchable_history() {
+        use crate::clipboard::macos_rich;
+        let dir = tempfile::tempdir().unwrap();
+        let html = "<b>中文 🦀</b><br>second line";
+        let rtf = macos_rich::to_rtf(html).unwrap();
+        let utf16: Vec<u8> = format!("\u{feff}{html}")
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for (mode, bytes) in [
+            (12, html.as_bytes()),
+            (12, utf16.as_slice()),
+            (13, rtf.as_slice()),
+        ] {
+            assert_eq!(
+                fixture(
+                    mode,
+                    bytes,
+                    Some("org.nspasteboard.ConcealedType"),
+                    false,
+                    ""
+                )
+                .0,
+                0
+            );
+            assert_eq!(fixture(mode, bytes, None, true, "").0, -2);
+            let (status, payload) = fixture(mode, bytes, None, false, "");
+            assert_eq!(status, 1);
+            let record = payload
+                .into_record(dir.path(), false, false, "", &|_, _| None)
+                .unwrap();
+            assert_eq!(record.kind, ClipKind::HtmlClipItem);
+            assert_eq!(record.body_text.as_deref(), Some("中文 🦀\nsecond line"));
+            let stored = record.html_data.unwrap();
+            assert!(stored.contains("<b>中文 🦀</b>"));
+            assert_eq!(macos_rich::html_text(&stored), record.body_text);
         }
     }
 

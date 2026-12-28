@@ -13,7 +13,7 @@ void eaclip_clipboard_queue(void *context, dispatch_function_t task) {
 
 typedef bool (*EaSink)(void *, uint32_t, const uint8_t *, size_t);
 enum EaField {
-    EaApp = 1, EaSource, EaText, EaHTML, EaPath, EaPNG, EaTIFF, EaJPEG, EaGIF
+    EaApp = 1, EaSource, EaText, EaHTML, EaPath, EaPNG, EaTIFF, EaJPEG, EaGIF, EaRTF
 };
 
 static bool sendString(void *context, EaSink emit, uint32_t field, NSString *value) {
@@ -88,9 +88,10 @@ static bool allowed(NSPasteboard *board, void *request, EaSink emit) {
     NSArray<NSPasteboardItem *> *items = eligibleItems(board);
     if (!includeSources(items, request, emit)) return false;
     NSPasteboardItem *item = items.firstObject;
-    if ([item.types containsObject:NSPasteboardTypeString] &&
-        board.changeCount == version && board.accessBehavior == policy) {
-        (void)[item stringForType:NSPasteboardTypeString];
+    for (NSString *type in @[NSPasteboardTypeString, NSPasteboardTypeHTML, NSPasteboardTypeRTF]) {
+        if (![item.types containsObject:type]) continue;
+        if (board.changeCount == version && board.accessBehavior == policy) (void)[item dataForType:type];
+        break;
     }
     return board.accessBehavior == NSPasteboardAccessBehaviorAlwaysAllow;
 #pragma clang diagnostic pop
@@ -137,8 +138,10 @@ static int32_t readItems(NSPasteboard *board, int64_t expected, void *context, E
     NSPasteboardItem *item = items.firstObject;
     NSArray<NSPasteboardType> *types = item.types;
     BOOL text = [types containsObject:NSPasteboardTypeString];
-    BOOL html = text && [types containsObject:NSPasteboardTypeHTML];
-    if (!html) {
+    BOOL html = [types containsObject:NSPasteboardTypeHTML];
+    BOOL rtf = [types containsObject:NSPasteboardTypeRTF];
+    // A copied image can also advertise an HTML <img> with no text.
+    if (!text || (!html && !rtf)) {
         NSArray *formats = @[@"com.compuserve.gif", NSPasteboardTypePNG, NSPasteboardTypeTIFF, @"public.jpeg"];
         const uint32_t fields[] = { EaGIF, EaPNG, EaTIFF, EaJPEG };
         for (NSUInteger index = 0; index < formats.count; ++index) {
@@ -148,22 +151,33 @@ static int32_t readItems(NSPasteboard *board, int64_t expected, void *context, E
             return emit(context, fields[index], bytes.bytes, bytes.length) ? 1 : 0;
         }
     }
-    if (!text) return 0;
-    NSString *body = [item stringForType:NSPasteboardTypeString];
-    if (!body) return -1;
-    if (body.length > 100 * 1024 || !sendString(context, emit, EaText, body)) return 0;
+    bool receivedText = false, receivedHTML = false, receivedRTF = false;
+    if (text) {
+        NSString *body = [item stringForType:NSPasteboardTypeString];
+        if (!body && !html && !rtf) return -1;
+        if (body.length > 100 * 1024) return 0;
+        if (body.length) receivedText = sendString(context, emit, EaText, body);
+    }
+    // Copy bytes only. Never load HTML or instantiate attributed strings here.
+    if (board.changeCount != expected) return -2;
     if (html) {
         NSData *markup = [item dataForType:NSPasteboardTypeHTML];
         if (markup.length && markup.length <= 4 * 1024 * 1024) {
             const uint8_t *p = markup.bytes;
             BOOL utf16 = markup.length >= 2 && ((p[0] == 0xff && p[1] == 0xfe) ||
                                                (p[0] == 0xfe && p[1] == 0xff));
-            if (utf16) sendString(context, emit, EaHTML,
-                                  [[NSString alloc] initWithData:markup encoding:NSUTF16StringEncoding]);
-            else emit(context, EaHTML, markup.bytes, markup.length);
+            if (utf16) receivedHTML = sendString(context, emit, EaHTML,
+                                                 [[NSString alloc] initWithData:markup encoding:NSUTF16StringEncoding]);
+            else receivedHTML = emit(context, EaHTML, markup.bytes, markup.length);
         }
     }
-    return 1;
+    if (board.changeCount != expected) return -2;
+    if (rtf && (!receivedHTML || !receivedText)) {
+        NSData *data = [item dataForType:NSPasteboardTypeRTF];
+        if (data.length && data.length <= 4 * 1024 * 1024)
+            receivedRTF = emit(context, EaRTF, data.bytes, data.length);
+    }
+    return receivedText || receivedHTML || receivedRTF ? 1 : 0;
 }
 
 int32_t eaclip_clipboard_read(int64_t version, void *context, EaSink emit) {
@@ -196,6 +210,9 @@ int32_t eaclip_clipboard_fixture(const char *marker, bool stale, uint32_t mode,
                 NSString *url = mode == 10 ? @"file://remote/path" : @"file:///tmp/%E4%B8%AD%E6%96%87.txt";
                 if (![second setString:url forType:NSPasteboardTypeFileURL]) return -1;
                 [items addObject:second];
+            } else if (mode == 12 || mode == 13) {
+                NSPasteboardType type = mode == 12 ? NSPasteboardTypeHTML : NSPasteboardTypeRTF;
+                if (![item setData:[NSData dataWithBytes:bytes length:size] forType:type]) return -1;
             } else if (mode >= EaPNG && mode <= EaGIF) {
                 NSArray *types = @[NSPasteboardTypePNG, NSPasteboardTypeTIFF, @"public.jpeg", @"com.compuserve.gif"];
                 if (![item setData:[NSData dataWithBytes:bytes length:size] forType:types[mode - EaPNG]]) return -1;

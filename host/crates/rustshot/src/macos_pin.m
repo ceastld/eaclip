@@ -2,10 +2,12 @@
 // click-through panels. AppKit objects never cross the image decoding queue.
 #import <AppKit/AppKit.h>
 #import <ImageIO/ImageIO.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <dispatch/dispatch.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 extern int rustshot_macos_edit_image(const uint8_t *bytes, size_t length);
@@ -56,7 +58,7 @@ static NSData *pngData(CGImageRef image) {
     CGImageDestinationAddImage(dest, image, NULL);
     BOOL ok = CGImageDestinationFinalize(dest);
     CFRelease(dest);
-    return ok && result.length && result.length <= MaxEncoded ? result : nil;
+    return ok && result.length && result.length <= MaxEncoded ? [result copy] : nil;
 }
 
 static NSArray<NSPasteboardType> *rasterTypes(void) {
@@ -104,6 +106,105 @@ static CGImageRef decodeImage(NSData *data, BOOL allowOther, NSData **png) {
     }
 }
 
+// Convert AppKit points (bottom left) to image pixels (top left), accounting
+// for letterboxing, display scale and drags in either direction.
+static NSRect imageFrame(NSRect bounds, NSSize pixels) {
+    CGFloat k = MIN(NSWidth(bounds) / pixels.width, NSHeight(bounds) / pixels.height);
+    return NSMakeRect(NSMidX(bounds) - pixels.width * k / 2,
+                      NSMidY(bounds) - pixels.height * k / 2, pixels.width * k, pixels.height * k);
+}
+
+static NSRect dragRect(NSPoint a, NSPoint b) {
+    return NSMakeRect(MIN(a.x, b.x), MIN(a.y, b.y), fabs(a.x - b.x), fabs(a.y - b.y));
+}
+
+static CGRect pixelRect(NSRect frame, NSSize size, NSRect selection) {
+    NSRect r = NSIntersectionRect(frame, selection);
+    if (NSIsEmptyRect(r)) return CGRectZero;
+    CGFloat x = size.width / NSWidth(frame), y = size.height / NSHeight(frame);
+    CGFloat l = floor((NSMinX(r) - NSMinX(frame)) * x);
+    CGFloat t = floor((NSMaxY(frame) - NSMaxY(r)) * y);
+    CGFloat right = MIN(size.width, ceil((NSMaxX(r) - NSMinX(frame)) * x));
+    CGFloat bottom = MIN(size.height, ceil((NSMaxY(frame) - NSMinY(r)) * y));
+    return CGRectMake(l, t, right - l, bottom - t);
+}
+
+static NSRect tileFrame(NSRect work, NSUInteger index, NSUInteger count) {
+    if (!count || index >= count || NSIsEmptyRect(work)) return NSZeroRect;
+    NSUInteger cols = MIN(count, MAX(1, (NSUInteger)ceil(sqrt(count * NSWidth(work) / NSHeight(work)))));
+    NSUInteger rows = (count + cols - 1) / cols;
+    CGFloat w = NSWidth(work) / cols, h = NSHeight(work) / rows;
+    NSUInteger row = index / cols, items = MIN(cols, count - row * cols);
+    return NSInsetRect(NSMakeRect(NSMidX(work) + (index % cols - items / 2.0) * w,
+                                  NSMaxY(work) - (row + 1) * h, w, h), 6, 6);
+}
+
+typedef NS_ENUM(NSInteger, RSPinOperation) {
+    RSNone, RSCrop, RSPick, RSRight, RSLeft, RSMirrorX, RSMirrorY, RSUndo
+};
+
+static dispatch_queue_t pinDecoder(void) {
+    // Called on main only. New pins, transformations and undo share one budget.
+    static dispatch_queue_t decoder;
+    if (!decoder) decoder = dispatch_queue_create("cc.alinko.eaclip.pins", DISPATCH_QUEUE_SERIAL);
+    return decoder;
+}
+
+static CGContextRef pinBitmap(size_t w, size_t h, void *pixels) CF_RETURNS_RETAINED;
+static CGContextRef pinBitmap(size_t w, size_t h, void *pixels) {
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!space) return NULL;
+    CGContextRef ctx = CGBitmapContextCreate(pixels, w, h, 8, w * 4, space,
+        kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(space);
+    return ctx;
+}
+
+// Always create independent pixels. A sub-image retaining the source bitmap
+// would keep cropped material resident after the next undo slot is replaced.
+static CGImageRef transformPin(CGImageRef image, RSPinOperation op, CGRect crop) CF_RETURNS_RETAINED;
+static CGImageRef transformPin(CGImageRef image, RSPinOperation op, CGRect crop) {
+    if (!image) return NULL;
+    CGFloat w = CGImageGetWidth(image), h = CGImageGetHeight(image);
+    CGSize size = CGSizeMake(w, h);
+    CGAffineTransform matrix;
+    switch (op) {
+        case RSRight: size = CGSizeMake(h, w); matrix = CGAffineTransformMake(0,-1,1,0,0,w); break;
+        case RSLeft: size = CGSizeMake(h, w); matrix = CGAffineTransformMake(0,1,-1,0,h,0); break;
+        case RSMirrorX: matrix = CGAffineTransformMake(-1,0,0,1,w,0); break;
+        case RSMirrorY: matrix = CGAffineTransformMake(1,0,0,-1,0,h); break;
+        case RSCrop:
+            if (CGRectIsEmpty(crop) || !CGRectContainsRect(CGRectMake(0,0,w,h), crop)) return NULL;
+            size = crop.size;
+            matrix = CGAffineTransformMakeTranslation(-crop.origin.x, CGRectGetMaxY(crop) - h);
+            break;
+        default: return NULL;
+    }
+    if (!size.width || !size.height || size.width * size.height > MaxPixels) return NULL;
+    CGContextRef ctx = pinBitmap(size.width, size.height, NULL);
+    if (!ctx) return NULL;
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationNone);
+    CGContextConcatCTM(ctx, matrix);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), image);
+    CGImageRef result = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    return result;
+}
+
+static NSString *pinHex(CGImageRef image, size_t x, size_t y) {
+    if (!image || x >= CGImageGetWidth(image) || y >= CGImageGetHeight(image)) return nil;
+    uint8_t p[4] = {0};
+    CGContextRef ctx = pinBitmap(1, 1, p);
+    if (!ctx) return nil;
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationNone);
+    CGContextDrawImage(ctx, CGRectMake(-(CGFloat)x, (CGFloat)y + 1 - CGImageGetHeight(image),
+                                        CGImageGetWidth(image), CGImageGetHeight(image)), image);
+    CGContextRelease(ctx);
+    if (p[3]) for (int i = 0; i < 3; i++)
+        p[i] = MIN(255, (255 * p[i] + p[3] / 2) / p[3]);
+    return [NSString stringWithFormat:@"#%02X%02X%02X", p[0], p[1], p[2]];
+}
+
 @class RSPinPanel;
 @interface RSPinShelf : NSObject <NSWindowDelegate>
 @property(nonatomic, strong) NSMutableArray<RSPinPanel *> *pins;
@@ -125,6 +226,8 @@ static CGImageRef decodeImage(NSData *data, BOOL allowOther, NSData **png) {
 - (void)closeAll:(id)sender;
 - (void)refresh;
 - (void)report:(NSString *)message;
+- (BOOL)canReplace:(RSPinPanel *)pin cost:(NSUInteger)cost;
+- (void)arrange:(NSMenuItem *)sender;
 @end
 
 static RSPinShelf *shelf(void) {
@@ -143,6 +246,14 @@ static RSPinShelf *shelf(void) {
 @property(nonatomic) NSSize natural;
 @property(nonatomic) CGFloat zoom;
 @property(nonatomic) BOOL locked;
+@property(nonatomic) NSInteger pinGroup;
+@property(nonatomic) BOOL working;
+@property(nonatomic) BOOL redo;
+@property(nonatomic, copy) NSData *previousPNG;
+@property(nonatomic, copy) NSString *previousText;
+- (void)transform:(RSPinOperation)op crop:(CGRect)crop;
+- (void)setPlainText:(NSString *)text;
+- (void)copyHex:(NSString *)hex;
 - (void)placeAt:(NSPoint)center screen:(NSScreen *)screen zoom:(CGFloat)zoom;
 - (void)zoomBy:(CGFloat)ratio;
 - (void)recover:(id)sender;
@@ -155,6 +266,12 @@ static RSPinShelf *shelf(void) {
 @interface RSPinCanvas : NSView
 @property(nonatomic, strong) NSTrackingArea *tracking;
 @property(nonatomic) BOOL hovering;
+@property(nonatomic) RSPinOperation tool;
+@property(nonatomic) NSPoint anchor;
+@property(nonatomic) NSPoint pointer;
+@property(nonatomic) BOOL draggingCrop;
+@property(nonatomic, copy) NSString *sample;
+- (void)selectTool:(RSPinOperation)tool;
 @end
 
 static NSDictionary *textStyle(CGFloat size) {
@@ -166,11 +283,23 @@ static NSDictionary *textStyle(CGFloat size) {
 
 @implementation RSPinCanvas
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+- (void)selectTool:(RSPinOperation)tool {
+    self.tool = tool;
+    self.draggingCrop = NO;
+    self.sample = nil;
+    self.window.acceptsMouseMovedEvents = tool == RSPick;
+    [self.window invalidateCursorRectsForView:self];
+    self.needsDisplay = YES;
+}
+- (void)resetCursorRects {
+    [super resetCursorRects];
+    if (self.tool) [self addCursorRect:self.bounds cursor:NSCursor.crosshairCursor];
+}
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
     if (self.tracking) [self removeTrackingArea:self.tracking];
     self.tracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect
-        options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect
+        options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveAlways | NSTrackingInVisibleRect
         owner:self userInfo:nil];
     [self addTrackingArea:self.tracking];
 }
@@ -189,12 +318,7 @@ static NSDictionary *textStyle(CGFloat size) {
     [NSColor.textBackgroundColor setFill];
     [edge fill];
     if (pin.picture) {
-        NSSize size = pin.picture.size;
-        CGFloat factor = MIN(rect.size.width / size.width, rect.size.height / size.height);
-        NSRect dest = NSMakeRect((rect.size.width - size.width * factor) / 2,
-                                 (rect.size.height - size.height * factor) / 2,
-                                 size.width * factor, size.height * factor);
-        [pin.picture drawInRect:dest];
+        [pin.picture drawInRect:imageFrame(rect, pin.picture.size)];
     } else {
         CGFloat scale = MIN(rect.size.width / pin.natural.width, rect.size.height / pin.natural.height);
         [pin.preview drawWithRect:NSInsetRect(rect, 14 * scale, 12 * scale)
@@ -203,6 +327,36 @@ static NSDictionary *textStyle(CGFloat size) {
     }
     [NSColor.separatorColor setStroke];
     [edge stroke];
+    if (self.tool || pin.working) {
+        NSString *hint = label(@"处理中…", @"Working…");
+        if (self.tool == RSCrop) {
+            hint = label(@"拖动裁剪 · 右键取消", @"Drag to crop · Right-click cancels");
+            if (self.draggingCrop) {
+                NSRect frame = imageFrame(rect, pin.picture.size);
+                NSRect area = NSIntersectionRect(frame, dragRect(self.anchor, self.pointer));
+                NSBezierPath *mask = [NSBezierPath bezierPathWithRect:rect];
+                mask.windingRule = NSWindingRuleEvenOdd;
+                [mask appendBezierPathWithRect:area];
+                [[NSColor colorWithWhite:0 alpha:0.5] setFill];
+                [mask fill];
+                [NSColor.whiteColor setStroke];
+                [NSBezierPath strokeRect:area];
+                CGRect pixels = pixelRect(frame, pin.picture.size, area);
+                hint = [NSString stringWithFormat:@"%.0f × %.0f", pixels.size.width, pixels.size.height];
+            }
+        } else if (self.tool == RSPick) {
+            hint = self.sample ?: label(@"点击复制色值 · 右键取消", @"Click to copy HEX · Right-click cancels");
+        }
+        NSDictionary *style = @{NSForegroundColorAttributeName:NSColor.whiteColor,
+            NSFontAttributeName:[NSFont systemFontOfSize:12 weight:NSFontWeightMedium]};
+        CGFloat w = MIN(NSWidth(rect) - 6, ceil([hint sizeWithAttributes:style].width) + 12);
+        CGFloat y = self.pointer.y > NSMidY(rect) ? 3 : NSHeight(rect) - 25;
+        NSRect tag = NSMakeRect((NSWidth(rect) - w) / 2, y, w, 22);
+        [[NSColor colorWithWhite:0.08 alpha:0.9] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:tag xRadius:5 yRadius:5] fill];
+        [hint drawInRect:NSInsetRect(tag, 6, 3) withAttributes:style];
+        return;
+    }
     if (self.hovering && !pin.ignoresMouseEvents) {
         NSArray *icons = @[@"xmark", @"ellipsis", pin.locked ? @"lock.fill" : @"lock.open"];
         for (NSUInteger i = 0; i < icons.count; ++i) {
@@ -215,11 +369,56 @@ static NSDictionary *textStyle(CGFloat size) {
     }
 }
 - (NSMenu *)menuForEvent:(NSEvent *)event {
+    if (self.tool) { [self selectTool:RSNone]; return nil; }
     return [(RSPinPanel *)self.window pinMenu];
+}
+- (void)mouseMoved:(NSEvent *)event {
+    if (self.tool != RSPick) return;
+    NSImage *image = ((RSPinPanel *)self.window).picture;
+    NSRect frame = imageFrame(self.bounds, image.size);
+    self.pointer = [self convertPoint:event.locationInWindow fromView:nil];
+    NSString *hex = nil;
+    if (NSPointInRect(self.pointer, frame)) {
+        size_t x = (self.pointer.x - NSMinX(frame)) * image.size.width / NSWidth(frame);
+        size_t y = (NSMaxY(frame) - self.pointer.y) * image.size.height / NSHeight(frame);
+        hex = pinHex([image CGImageForProposedRect:NULL context:nil hints:nil],
+                     MIN(x, (size_t)image.size.width - 1), MIN(y, (size_t)image.size.height - 1));
+    }
+    self.sample = hex;
+    self.needsDisplay = YES;
+}
+- (void)mouseDragged:(NSEvent *)event {
+    if (!self.draggingCrop) return;
+    self.pointer = [self convertPoint:event.locationInWindow fromView:nil];
+    self.needsDisplay = YES;
+}
+- (void)mouseUp:(NSEvent *)event {
+    if (!self.draggingCrop) return;
+    RSPinPanel *pin = (RSPinPanel *)self.window;
+    NSRect frame = imageFrame(self.bounds, pin.picture.size);
+    NSRect selected = dragRect(self.anchor, [self convertPoint:event.locationInWindow fromView:nil]);
+    CGRect crop = pixelRect(frame, pin.picture.size, selected);
+    [self selectTool:RSNone];
+    if (NSWidth(selected) >= 2 && NSHeight(selected) >= 2 && !CGRectIsEmpty(crop) &&
+        !CGSizeEqualToSize(crop.size, pin.picture.size)) [pin transform:RSCrop crop:crop];
 }
 - (void)mouseDown:(NSEvent *)event {
     RSPinPanel *pin = (RSPinPanel *)self.window;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    if (self.tool) {
+        if (event.modifierFlags & NSEventModifierFlagControl) {
+            [self selectTool:RSNone];
+        } else if (self.tool == RSPick) {
+            [self mouseMoved:event];
+            if (self.sample) [pin copyHex:self.sample];
+            [self selectTool:RSNone];
+        } else if (NSPointInRect(p, imageFrame(self.bounds, pin.picture.size))) {
+            self.draggingCrop = YES;
+            self.anchor = p;
+            self.pointer = p;
+        }
+        return;
+    }
     if (self.hovering && NSPointInRect(p, [self controlAt:0])) {
         [pin closePin:self];
     } else if ((self.hovering && NSPointInRect(p, [self controlAt:1])) ||
@@ -235,10 +434,12 @@ static NSDictionary *textStyle(CGFloat size) {
     }
 }
 - (void)scrollWheel:(NSEvent *)event {
+    if (self.tool) return;
     CGFloat delta = event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? .006 : .10);
     [(RSPinPanel *)self.window zoomBy:exp(clampValue(delta, -.25, .25))];
 }
 - (void)magnifyWithEvent:(NSEvent *)event {
+    if (self.tool) return;
     [(RSPinPanel *)self.window zoomBy:1 + clampValue(event.magnification, -.5, .5)];
 }
 @end
@@ -249,9 +450,26 @@ static NSMenuItem *menuAction(NSMenu *menu, NSString *title, id target, SEL acti
     return item;
 }
 
+static NSString *groupTitle(NSInteger group) {
+    if (!group) return label(@"不分组", @"Ungrouped");
+    return [NSString stringWithFormat:label(@"第 %ld 组", @"Group %ld"), (long)group];
+}
+
+static BOOL validPinText(NSString *text) {
+    return text.length && text.length <= MaxText &&
+        [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding] <= MaxText &&
+        [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length;
+}
+
 @implementation RSPinPanel
 - (BOOL)canBecomeKeyWindow { return NO; }
 - (BOOL)canBecomeMainWindow { return NO; }
+- (void)orderOut:(id)sender {
+    if ([self.contentView isKindOfClass:RSPinCanvas.class]) {
+        [(RSPinCanvas *)self.contentView selectTool:RSNone];
+    }
+    [super orderOut:sender];
+}
 - (void)placeAt:(NSPoint)center screen:(NSScreen *)screen zoom:(CGFloat)zoom {
     if (!screen) return;
     NSRect work = screen.visibleFrame;
@@ -273,6 +491,7 @@ static NSMenuItem *menuAction(NSMenu *menu, NSString *title, id target, SEL acti
 - (void)zoomOut:(id)sender { [self zoomBy:1 / 1.2]; }
 - (void)resetZoom:(id)sender { [self zoomBy:1 / self.zoom]; }
 - (void)recover:(id)sender {
+    [(RSPinCanvas *)self.contentView selectTool:RSNone];
     self.locked = NO;
     self.ignoresMouseEvents = NO;
     self.alphaValue = 1;
@@ -315,10 +534,14 @@ static NSMenuItem *menuAction(NSMenu *menu, NSString *title, id target, SEL acti
     dispatch_async(dispatch_get_main_queue(), finish);
 }
 - (void)copyContent:(id)sender {
+    if (self.working) return;
+    [self copyHex:nil];
+}
+- (void)copyHex:(NSString *)hex {
     @try {
         NSPasteboardItem *item = [NSPasteboardItem new];
-        BOOL ready = self.png ? [item setData:self.png forType:NSPasteboardTypePNG]
-                              : [item setString:self.text forType:NSPasteboardTypeString];
+        BOOL ready = hex || self.text ? [item setString:hex ?: self.text forType:NSPasteboardTypeString]
+                                      : [item setData:self.png forType:NSPasteboardTypePNG];
         if (ready && [item setData:[NSData data] forType:@"org.nspasteboard.AutoGeneratedType"]) {
             NSPasteboard *board = NSPasteboard.generalPasteboard;
             NSInteger version = [board clearContents];
@@ -332,12 +555,197 @@ static NSMenuItem *menuAction(NSMenu *menu, NSString *title, id target, SEL acti
     if (!self.png || rustshot_macos_edit_image(self.png.bytes, self.png.length))
         [shelf() report:label(@"未能打开标注窗口。", @"Could not open the annotation editor.")];
 }
+- (void)saveCopy:(id)sender {
+    if (self.working || shelf().confirming) return;
+    NSSavePanel *save = [NSSavePanel savePanel];
+    save.allowedContentTypes = self.png ? @[UTTypePNG] : @[UTTypePlainText];
+    save.nameFieldStringValue = self.png ? @"EaClip.png" : @"EaClip.txt";
+    NSData *data = self.png ?: [self.text dataUsingEncoding:NSUTF8StringEncoding];
+    __weak RSPinPanel *owner = self;
+    [NSApp activateIgnoringOtherApps:YES];
+    [save beginWithCompletionHandler:^(NSModalResponse result) {
+        if (result != NSModalResponseOK || !owner || ![shelf().pins containsObject:owner]) return;
+        NSURL *destination = save.URL;
+        if (!destination.isFileURL) return;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *error = nil;
+            if (![data writeToURL:destination options:NSDataWritingAtomic error:&error]) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [shelf() report:error.localizedDescription ?: label(@"未能保存副本。", @"Unable to save the copy.")];
+                });
+            }
+        });
+    }];
+}
+- (void)setPlainText:(NSString *)text {
+    self.text = text;
+    // Bound each layout pass even if the clipboard contains a long document.
+    self.preview = text.length <= 2048 ? text :
+        [[text substringWithRange:[text rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, 2047)]]
+            stringByAppendingString:@"…"];
+    NSRect bounds = [self.preview boundingRectWithSize:NSMakeSize(395, 340)
+        options:NSStringDrawingUsesLineFragmentOrigin attributes:textStyle(16) context:nil];
+    self.natural = NSMakeSize(clampValue(ceil(bounds.size.width) + 32, 165, 430),
+                              clampValue(ceil(bounds.size.height) + 30, 60, 370));
+}
+- (void)refit {
+    NSRect frame = self.frame;
+    [self placeAt:NSMakePoint(NSMidX(frame), NSMidY(frame))
+           screen:self.screen ?: pointerScreen() zoom:self.zoom];
+    self.contentView.needsDisplay = YES;
+    [shelf() refresh];
+}
+- (void)replaceText:(NSString *)text undo:(BOOL)undo {
+    if ([text isEqualToString:self.text]) return;
+    NSUInteger cost = (text.length + self.text.length) * 2;
+    if (!validPinText(text) || ![shelf() canReplace:self cost:cost]) {
+        [shelf() report:label(@"文字为空或超过大小限制。", @"Text is empty or too large.")];
+        return;
+    }
+    self.cost = cost;
+    self.previousText = self.text;
+    self.redo = undo && !self.redo;
+    [self setPlainText:text];
+    [self refit];
+}
+- (void)editText:(id)sender {
+    if (!self.text || self.working || shelf().confirming) return;
+    [NSApp activateIgnoringOtherApps:YES];
+    [shelf() showManager:nil];
+    if (shelf().manager.attachedSheet) return;
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = label(@"编辑文字贴图", @"Edit Text Pin");
+    alert.informativeText = label(@"仅修改当前贴图，最多 1 MiB。", @"Only this pin changes. Maximum 1 MiB.");
+    [alert addButtonWithTitle:label(@"应用", @"Apply")];
+    [alert addButtonWithTitle:label(@"取消", @"Cancel")];
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,410,195)];
+    scroll.hasVerticalScroller = YES;
+    scroll.borderType = NSBezelBorder;
+    NSTextView *input = [[NSTextView alloc] initWithFrame:NSMakeRect(0,0,scroll.contentSize.width,195)];
+    input.richText = NO;
+    input.importsGraphics = NO;
+    input.allowsUndo = YES;
+    input.automaticTextReplacementEnabled = NO;
+    input.automaticSpellingCorrectionEnabled = NO;
+    input.continuousSpellCheckingEnabled = NO;
+    input.font = [NSFont systemFontOfSize:14];
+    input.textContainerInset = NSMakeSize(6,6);
+    input.string = self.text;
+    scroll.documentView = input;
+    alert.accessoryView = scroll;
+    alert.window.initialFirstResponder = input;
+    __weak RSPinPanel *owner = self;
+    self.working = YES;
+    [alert beginSheetModalForWindow:shelf().manager completionHandler:^(NSModalResponse result) {
+        RSPinPanel *pin = owner;
+        if (!pin || ![shelf().pins containsObject:pin]) return;
+        pin.working = NO;
+        pin.contentView.needsDisplay = YES;
+        if (result == NSAlertFirstButtonReturn) [pin replaceText:input.string undo:NO];
+    }];
+}
+- (void)transform:(RSPinOperation)op crop:(CGRect)crop {
+    if (self.working || shelf().confirming || !self.picture) return;
+    if (shelf().pending >= MaxPending) {
+        [shelf() report:label(@"图片处理中，请稍后重试。", @"Images are busy. Try again shortly.")];
+        return;
+    }
+    // Retain immutable pixels only. A closed window is never resurrected by
+    // the worker. The single compressed undo slot counts toward MaxResident.
+    CGImageRef source = [self.picture CGImageForProposedRect:NULL context:nil hints:nil];
+    if (!source) return;
+    id pixels = CFBridgingRelease(CGImageRetain(source));
+    NSData *undo = op == RSUndo ? self.previousPNG : nil;
+    __weak RSPinPanel *owner = self;
+    self.working = YES;
+    self.contentView.needsDisplay = YES;
+    shelf().pending += 1;
+    dispatch_async(pinDecoder(), ^{
+        @autoreleasepool {
+            NSData *png = nil;
+            id result = nil;
+            @try {
+                if (undo) result = CFBridgingRelease(decodeImage(undo, NO, &png));
+                else {
+                    result = CFBridgingRelease(transformPin((__bridge CGImageRef)pixels, op, crop));
+                    if (result) png = pngData((__bridge CGImageRef)result);
+                }
+            } @catch (NSException *exception) {}
+            dispatch_async(dispatch_get_main_queue(), ^{
+                shelf().pending -= 1;
+                [shelf() refresh];
+                RSPinPanel *pin = owner;
+                if (!pin || ![shelf().pins containsObject:pin]) return;
+                pin.working = NO;
+                pin.contentView.needsDisplay = YES;
+                CGImageRef image = (__bridge CGImageRef)result;
+                if (!image || !png) {
+                    [shelf() report:label(@"无法处理图片。", @"Could not process this image.")];
+                    return;
+                }
+                NSUInteger cost = CGImageGetBytesPerRow(image) * CGImageGetHeight(image) +
+                                  png.length + pin.png.length;
+                if (![shelf() canReplace:pin cost:cost]) {
+                    [shelf() report:label(@"图片太大，请先关闭其他贴图。", @"Image too large. Close other pins first.")];
+                    return;
+                }
+                NSSize size = NSMakeSize(CGImageGetWidth(image), CGImageGetHeight(image));
+                NSImage *picture = [[NSImage alloc] initWithCGImage:image size:size];
+                if (!picture) return;
+                CGFloat scale = pin.natural.width / pin.picture.size.width;
+                pin.previousPNG = pin.png;
+                pin.png = png;
+                pin.picture = picture;
+                pin.natural = NSMakeSize(size.width * scale, size.height * scale);
+                pin.cost = cost;
+                pin.redo = undo && !pin.redo;
+                [pin refit];
+            });
+        }
+    });
+}
+- (void)operate:(NSMenuItem *)item {
+    if (self.working) return;
+    if (item.tag == RSPick || item.tag == RSCrop)
+        [(RSPinCanvas *)self.contentView selectTool:item.tag];
+    else if (self.previousText && item.tag == RSUndo)
+        [self replaceText:self.previousText undo:YES];
+    else [self transform:item.tag crop:CGRectZero];
+}
+- (void)assignGroup:(NSMenuItem *)item {
+    self.pinGroup = item.tag;
+    [shelf() refresh];
+}
 - (NSMenu *)pinMenu {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
     menu.autoenablesItems = NO;
-    menuAction(menu, label(@"复制", @"Copy"), self, @selector(copyContent:));
-    if (self.png)
-        menuAction(menu, label(@"标注图片…", @"Annotate Image…"), self, @selector(editImage:));
+    menuAction(menu, label(@"复制", @"Copy"), self, @selector(copyContent:)).enabled = !self.working;
+    menuAction(menu, label(@"保存副本…", @"Save a Copy…"), self, @selector(saveCopy:)).enabled = !self.working;
+    if (self.png) {
+        menuAction(menu, label(@"标注图片…", @"Annotate Image…"), self, @selector(editImage:)).enabled = !self.working;
+        NSMenuItem *crop = menuAction(menu, label(@"拖动裁剪…", @"Drag to Crop…"), self, @selector(operate:));
+        crop.tag = RSCrop;
+        crop.enabled = !self.working && !self.locked;
+        NSMenuItem *pick = menuAction(menu, label(@"取色并复制 HEX…", @"Pick and Copy HEX…"), self, @selector(operate:));
+        pick.tag = RSPick;
+        pick.enabled = !self.working;
+        NSMenuItem *transform = menuAction(menu, label(@"旋转与翻转", @"Rotate and Flip"), nil, NULL);
+        NSMenu *tools = [[NSMenu alloc] initWithTitle:transform.title];
+        menuAction(tools, label(@"向右旋转 90°", @"Rotate Right 90°"), self, @selector(operate:)).tag = RSRight;
+        menuAction(tools, label(@"向左旋转 90°", @"Rotate Left 90°"), self, @selector(operate:)).tag = RSLeft;
+        menuAction(tools, label(@"水平翻转", @"Flip Horizontally"), self, @selector(operate:)).tag = RSMirrorX;
+        menuAction(tools, label(@"垂直翻转", @"Flip Vertically"), self, @selector(operate:)).tag = RSMirrorY;
+        transform.submenu = tools;
+        transform.enabled = !self.working && !self.locked;
+    } else {
+        menuAction(menu, label(@"编辑文字…", @"Edit Text…"), self, @selector(editText:)).enabled = !self.working && !self.locked;
+    }
+    if (self.previousPNG || self.previousText) {
+        NSString *title = self.redo ? label(@"重做修改", @"Redo Change") : label(@"撤销修改", @"Undo Change");
+        NSMenuItem *undo = menuAction(menu, title, self, @selector(operate:));
+        undo.tag = RSUndo;
+        undo.enabled = !self.working && !self.locked;
+    }
     [menu addItem:NSMenuItem.separatorItem];
     menuAction(menu, label(@"放大", @"Zoom In"), self, @selector(zoomIn:)).enabled = !self.locked;
     menuAction(menu, label(@"缩小", @"Zoom Out"), self, @selector(zoomOut:)).enabled = !self.locked;
@@ -356,6 +764,14 @@ static NSMenuItem *menuAction(NSMenu *menu, NSString *title, id target, SEL acti
     menuAction(menu, label(@"锁定位置和大小", @"Lock Position and Size"), self, @selector(toggleLock:))
         .state = self.locked ? NSControlStateValueOn : NSControlStateValueOff;
     menuAction(menu, label(@"鼠标穿透", @"Click Through"), self, @selector(togglePassThrough:));
+    NSMenuItem *group = menuAction(menu, label(@"分组", @"Group"), nil, NULL);
+    NSMenu *groups = [[NSMenu alloc] initWithTitle:group.title];
+    for (NSInteger i = 0; i <= 3; ++i) {
+        NSMenuItem *entry = menuAction(groups, groupTitle(i), self, @selector(assignGroup:));
+        entry.tag = i;
+        if (self.pinGroup == i) entry.state = NSControlStateValueOn;
+    }
+    group.submenu = groups;
     [menu addItem:NSMenuItem.separatorItem];
     menuAction(menu, label(@"贴图管理…", @"Manage Pins…"), shelf(), @selector(showManager:));
     menuAction(menu, label(@"隐藏", @"Hide"), self, @selector(toggleVisible:));
@@ -386,6 +802,30 @@ static void button(NSView *parent, NSRect frame, NSString *title, id target, SEL
 }
 
 @implementation RSPinShelf
+- (BOOL)canReplace:(RSPinPanel *)pin cost:(NSUInteger)cost {
+    for (RSPinPanel *other in self.pins) if (other != pin) cost += other.cost;
+    return cost <= MaxResident;
+}
+- (void)arrange:(NSMenuItem *)sender {
+    NSScreen *screen = pointerScreen();
+    if (!screen) return;
+    NSMutableArray<RSPinPanel *> *movable = [NSMutableArray array];
+    for (RSPinPanel *pin in self.pins) {
+        if (sender.tag && pin.pinGroup != labs(sender.tag)) continue;
+        if (sender.tag < 0) [pin orderOut:nil];
+        else {
+            if (sender.tag) [pin orderFrontRegardless];
+            if (pin.visible && !pin.locked && !pin.working) [movable addObject:pin];
+        }
+    }
+    NSUInteger index = 0;
+    for (RSPinPanel *pin in movable) {
+        NSRect cell = tileFrame(screen.visibleFrame, index++, movable.count);
+        CGFloat zoom = MIN(1, MIN(NSWidth(cell) / pin.natural.width, NSHeight(cell) / pin.natural.height));
+        [pin placeAt:NSMakePoint(NSMidX(cell), NSMidY(cell)) screen:screen zoom:zoom];
+    }
+    [self refresh];
+}
 - (instancetype)init {
     if ((self = [super init])) {
         _pins = [NSMutableArray array];
@@ -426,9 +866,20 @@ static void button(NSView *parent, NSRect frame, NSString *title, id target, SEL
     self.list.drawsBackground = NO;
     self.list.documentView = [[RSPinList alloc] initWithFrame:NSZeroRect];
     [root addSubview:self.list];
-    self.message = caption(root, NSMakeRect(17, 10, 546, 18),
-        label(@"拖动贴图移动，滚轮缩放，右键查看更多。恢复可解除穿透和锁定。",
-              @"Drag to move, scroll to zoom, right-click for more. Restore unlocks click-through pins."), 12);
+    NSPopUpButton *arrange = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(10, 4, 117, 30) pullsDown:YES];
+    [arrange addItemWithTitle:label(@"整理贴图", @"Arrange")];
+    menuAction(arrange.menu, label(@"平铺可见贴图", @"Tile Visible Pins"), self, @selector(arrange:)).tag = 0;
+    for (NSInteger i = 1; i <= 3; ++i) {
+        [arrange.menu addItem:NSMenuItem.separatorItem];
+        menuAction(arrange.menu, [label(@"显示并平铺 · ", @"Show and Tile · ") stringByAppendingString:groupTitle(i)],
+                   self, @selector(arrange:)).tag = i;
+        menuAction(arrange.menu, [label(@"隐藏 · ", @"Hide · ") stringByAppendingString:groupTitle(i)],
+                   self, @selector(arrange:)).tag = -i;
+    }
+    [root addSubview:arrange];
+    self.message = caption(root, NSMakeRect(136, 10, 434, 18),
+        label(@"右键贴图可编辑或分组。平铺保留已锁定贴图的位置。",
+              @"Right-click to edit or group. Tiling leaves locked pins in place."), 12);
     self.message.textColor = NSColor.secondaryLabelColor;
     [panel center];
 }
@@ -462,6 +913,8 @@ static void button(NSView *parent, NSRect frame, NSString *title, id target, SEL
             [pin.preview stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
         caption(doc, NSMakeRect(74, y + 12, 188, 19), title, 13);
         NSMutableArray<NSString *> *status = [NSMutableArray array];
+        if (pin.pinGroup) [status addObject:groupTitle(pin.pinGroup)];
+        if (pin.working) [status addObject:label(@"处理中", @"Working")];
         if (!pin.visible) [status addObject:label(@"已隐藏", @"Hidden")];
         if (pin.ignoresMouseEvents) [status addObject:label(@"穿透", @"Click-through")];
         if (pin.locked) [status addObject:label(@"已锁定", @"Locked")];
@@ -514,13 +967,13 @@ static void button(NSView *parent, NSRect frame, NSString *title, id target, SEL
     [self refresh];
 }
 - (void)closeAll:(id)sender {
-    if (self.confirming || (!self.pins.count && !self.pending)) return;
+    if (self.confirming || self.manager.attachedSheet || (!self.pins.count && !self.pending)) return;
     [self showManager:nil];
     self.confirming = YES;
     NSAlert *alert = [NSAlert new];
     alert.messageText = label(@"关闭全部贴图？", @"Close all pins?");
-    alert.informativeText = label(@"隐藏的贴图也会关闭。本次贴图未保存到磁盘。",
-                                  @"Hidden pins will close too. Pins are not saved to disk.");
+    alert.informativeText = label(@"隐藏的贴图也会关闭。未保存的修改将丢失。",
+                                  @"Hidden pins will close too. Unsaved changes will be lost.");
     [alert addButtonWithTitle:label(@"取消", @"Cancel")];
     [alert addButtonWithTitle:label(@"关闭全部", @"Close All")];
     [alert beginSheetModalForWindow:self.manager completionHandler:^(NSModalResponse result) {
@@ -539,9 +992,7 @@ static void button(NSView *parent, NSRect frame, NSString *title, id target, SEL
     if (!screen) return PinNoScreen;
     NSUInteger cost = text.length * 2 + png.length;
     if (image) cost += CGImageGetBytesPerRow(image) * CGImageGetHeight(image);
-    NSUInteger total = cost;
-    for (RSPinPanel *pin in self.pins) total += pin.cost;
-    if (total > MaxResident || self.pins.count >= MaxPins) return PinLimit;
+    if (![self canReplace:nil cost:cost] || self.pins.count >= MaxPins) return PinLimit;
     RSPinPanel *panel = [[RSPinPanel alloc] initWithContentRect:NSMakeRect(0, 0, 128, 64)
         styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
         backing:NSBackingStoreBuffered defer:NO];
@@ -567,15 +1018,7 @@ static void button(NSView *parent, NSRect frame, NSString *title, id target, SEL
         CGFloat scale = MAX(1, screen.backingScaleFactor);
         panel.natural = NSMakeSize(pixels.width / scale, pixels.height / scale);
     } else {
-        panel.text = text;
-        // Bound each layout pass even if the clipboard contains a long document.
-        panel.preview = text.length <= 2048 ? text :
-            [[text substringWithRange:[text rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, 2047)]]
-                stringByAppendingString:@"…"];
-        NSRect bounds = [panel.preview boundingRectWithSize:NSMakeSize(395, 340)
-            options:NSStringDrawingUsesLineFragmentOrigin attributes:textStyle(16) context:nil];
-        panel.natural = NSMakeSize(clampValue(ceil(bounds.size.width) + 32, 165, 430),
-                                   clampValue(ceil(bounds.size.height) + 30, 60, 370));
+        [panel setPlainText:text];
     }
     NSRect work = screen.visibleFrame;
     CGFloat offset = ((NSInteger)(self.pins.count % 7) - 2) * 22;
@@ -590,8 +1033,7 @@ static void button(NSView *parent, NSRect frame, NSString *title, id target, SEL
 }
 - (int)addText:(NSString *)text {
     if (text.length > MaxText) return PinTooLarge;
-    if (![text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length)
-        return PinInvalid;
+    if (!validPinText(text)) return PinInvalid;
     if (self.confirming || self.pins.count + self.pending >= MaxPins) return PinLimit;
     return [self presentText:text image:NULL png:nil ticket:++self.latestTicket];
 }
@@ -601,13 +1043,11 @@ static void button(NSView *parent, NSRect frame, NSString *title, id target, SEL
     if (self.confirming || self.pending >= MaxPending || self.pins.count + self.pending >= MaxPins)
         return PinLimit;
     if (!pointerScreen()) return PinNoScreen;
-    static dispatch_queue_t decoder;
-    if (!decoder) decoder = dispatch_queue_create("cc.alinko.eaclip.pins", DISPATCH_QUEUE_SERIAL);
     NSUInteger generation = self.generation;
     NSUInteger ticket = ++self.latestTicket;
     ++self.pending;
     [self refresh];
-    dispatch_async(decoder, ^{
+    dispatch_async(pinDecoder(), ^{
         @autoreleasepool {
             NSData *png = nil;
             CGImageRef image = NULL;
@@ -793,9 +1233,63 @@ bool rustshot_macos_pin_test_geometry(void) {
     NSRect left = NSMakeRect(-1680, -480, 1680, 1024);
     NSRect big = fittedFrame(NSMakeSize(4096, 2160), 3, NSMakePoint(1900, 1000), left);
     NSRect small = fittedFrame(NSMakeSize(1, 2), .1, NSMakePoint(-4000, -1200), left);
+    for (NSUInteger i = 0; i < MaxPins; i++) {
+        NSRect cell = tileFrame(left, i, MaxPins);
+        if (!NSContainsRect(left, cell)) return false;
+        for (NSUInteger j = 0; j < i; j++)
+            if (NSIntersectsRect(cell, tileFrame(left, j, MaxPins))) return false;
+    }
     return NSContainsRect(left, big) && NSContainsRect(left, small)
         && NSWidth(big) == 1680 && NSWidth(small) == 86 && NSHeight(small) == 44
         && NSMinX(small) == NSMinX(left) && NSMinY(small) == NSMinY(left);
+}
+
+bool rustshot_macos_pin_test_tools(void) {
+    @autoreleasepool {
+        NSRect frame = imageFrame(NSMakeRect(0, 0, 120, 120), NSMakeSize(3, 2));
+        CGRect crop = pixelRect(frame, NSMakeSize(3, 2),
+            dragRect(NSMakePoint(140, 100), NSMakePoint(40, 60)));
+        if (!CGRectEqualToRect(crop, CGRectMake(1, 0, 2, 1)) ||
+            !CGRectIsEmpty(pixelRect(frame, NSMakeSize(3, 2), NSMakeRect(0, 0, 40, 10)))) return false;
+        // Top row red, green, blue. Bottom row cyan, magenta, yellow.
+        uint8_t samples[] = {
+            255,0,0,255, 0,255,0,255, 0,0,255,255,
+            0,255,255,255, 255,0,255,255, 255,255,0,255
+        };
+        CGContextRef ctx = pinBitmap(3, 2, samples);
+        if (!ctx) return false;
+        CGImageRef original = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+        if (!original) return false;
+        CGImageRef right = transformPin(original, RSRight, CGRectZero);
+        CGImageRef back = transformPin(right, RSLeft, CGRectZero);
+        CGImageRef horizontal = transformPin(original, RSMirrorX, CGRectZero);
+        CGImageRef vertical = transformPin(original, RSMirrorY, CGRectZero);
+        CGImageRef clipped = transformPin(original, RSCrop, crop);
+        bool ok = right && back && horizontal && vertical && clipped &&
+            CGImageGetWidth(right) == 2 && CGImageGetHeight(right) == 3 &&
+            [pinHex(right,1,0) isEqualToString:@"#FF0000"] &&
+            [pinHex(back,2,1) isEqualToString:@"#FFFF00"] &&
+            [pinHex(horizontal,0,0) isEqualToString:@"#0000FF"] &&
+            [pinHex(vertical,0,0) isEqualToString:@"#00FFFF"] &&
+            [pinHex(clipped,0,0) isEqualToString:@"#00FF00"] &&
+            [pinHex(clipped,1,0) isEqualToString:@"#0000FF"] &&
+            !pinHex(clipped,0,1) && !pinHex(clipped,2,0);
+        if (right) CGImageRelease(right);
+        if (back) CGImageRelease(back);
+        if (horizontal) CGImageRelease(horizontal);
+        if (vertical) CGImageRelease(vertical);
+        if (clipped) CGImageRelease(clipped);
+        CGImageRelease(original);
+        return ok;
+    }
+}
+
+bool rustshot_macos_pin_test_text(void) {
+    @autoreleasepool {
+        NSString *large = [@"测" stringByPaddingToLength:MaxText / 3 + 1 withString:@"测" startingAtIndex:0];
+        return !validPinText(large) && !validPinText(@" \n") && validPinText(@"测试 🎨\nText");
+    }
 }
 
 bool rustshot_macos_pin_test_image(void) {

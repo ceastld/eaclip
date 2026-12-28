@@ -26,6 +26,12 @@ enum {
     RSClipboardMainThread
 };
 
+bool rustshot_macos_prefers_chinese(void) {
+    @autoreleasepool {
+        return [NSLocale.preferredLanguages.firstObject.lowercaseString hasPrefix:@"zh"];
+    }
+}
+
 bool rustshot_macos_permission(bool request) {
     if (@available(macOS 14.0, *)) {
         return request ? CGRequestScreenCaptureAccess() : CGPreflightScreenCaptureAccess();

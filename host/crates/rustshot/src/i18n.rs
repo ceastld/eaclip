@@ -61,10 +61,23 @@ fn override_mode() -> Option<LanguageMode> {
     }
 }
 
+#[cfg(windows)]
 fn system_language() -> Language {
     // LANG_CHINESE = 0x04；其它显示语言统一使用英文。
     let id = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
     if id & 0x3ff == 0x04 {
+        Language::Chinese
+    } else {
+        Language::English
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn system_language() -> Language {
+    unsafe extern "C" {
+        fn rustshot_macos_prefers_chinese() -> bool;
+    }
+    if unsafe { rustshot_macos_prefers_chinese() } {
         Language::Chinese
     } else {
         Language::English
@@ -86,7 +99,10 @@ pub fn apply(mode: LanguageMode) -> bool {
 pub fn current() -> Language {
     if CURRENT.load(Ordering::Relaxed) == UNSET {
         // 进程首次取文案时读取偏好；GPUI 进程随后由主题轮询保持同步。
+        #[cfg(windows)]
         apply(crate::preferences::Preferences::load().language);
+        #[cfg(target_os = "macos")]
+        apply(LanguageMode::System);
     }
     if CURRENT.load(Ordering::Relaxed) == ENGLISH {
         Language::English

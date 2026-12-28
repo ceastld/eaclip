@@ -32,9 +32,12 @@ HOST = Path(__file__).resolve().parents[1]
 TARGET = "aarch64-apple-darwin"
 MINIMUM = "15.0"
 EXE = "cliphost-gpui"
+ENTITLEMENTS = Path(__file__).with_name("macos_audio.entitlements").resolve()
 
 
 def product():
+    if plistlib.loads(ENTITLEMENTS.read_bytes()) != {"com.apple.security.device.audio-input": True}:
+        raise ValueError("Expected only the Hardened Runtime microphone entitlement")
     crate = HOST / "crates" / EXE
     manifest = tomllib.loads((crate / "Cargo.toml").read_text("utf-8"))
     features = manifest["features"]
@@ -115,6 +118,7 @@ def plan(args):
         "CFBundleVersion": str(number), "LSMinimumSystemVersion": MINIMUM,
         "NSHighResolutionCapable": True,
         "NSAudioCaptureUsageDescription": "开启录制系统声音后，EaClip 会将电脑播放的声音保存到录屏文件中。",
+        "NSMicrophoneUsageDescription": "仅在录屏时勾选麦克风后，EaClip 才将麦克风声音写入录制文件。",
     }
     return output, f"{stem}.{args.format}", tag, info
 
@@ -185,7 +189,7 @@ def disk_image(app, archive, run):
 def package(app, archive, args, info, run):
     sign = ["/usr/bin/codesign", "--force", "--sign", args.identity, "--timestamp"]
     verify = ["/usr/bin/codesign", "--verify", "--strict", "--verbose=2"]
-    run(*sign, "--options", "runtime", app)
+    run(*sign, "--options", "runtime", "--entitlements", ENTITLEMENTS, app)
     run(*verify, "--deep", app)
     if args.format == "dmg":
         disk_image(app, archive, run)
