@@ -15,17 +15,25 @@ on:
       - 'host/crates/rustshot/build.rs'
       - 'host/crates/rustshot/src/macos_*.m'
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Apple Silicon packaging runner
+        type: choice
+        options: [macos-15, macos-26]
+        default: macos-15
 
 permissions:
   contents: read
 
 concurrency:
-  group: macos-package-probe-${{ github.ref }}
+  group: macos-package-probe-${{ github.ref }}-${{ inputs.runner || 'push' }}
   cancel-in-progress: true
 
 jobs:
   package:
-    runs-on: macos-15
+    # The regular probe covers the deployment target. Also exercise a newer
+    # SDK on packaging changes. Retrying a push job uses the other image.
+    runs-on: ${{ inputs.runner || (github.run_attempt == '1' && 'macos-26' || 'macos-15') }}
     timeout-minutes: 75
     defaults:
       run:
