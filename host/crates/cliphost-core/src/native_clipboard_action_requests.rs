@@ -111,6 +111,25 @@ impl HostState {
         let items = get_items_by_ids(&store.lock(), &ids);
         after_read();
         self.verify_native_clipboard_action(request)?;
+        // Only the Mac history menu supplies this flag. Never partially copy a
+        // stale selection, or fall back to publishing an image/file as text.
+        #[cfg(target_os = "macos")]
+        let opts = if let Some(plain) = params.get("macosPlainText").and_then(Value::as_bool) {
+            if items.len() != ids.len() {
+                return Err("所选记录已变化，请重新选择。".into());
+            }
+            if plain && !items.iter().all(|item| matches!(item.kind,
+                ClipKind::TextClipItem | ClipKind::LinkClipItem |
+                ClipKind::HtmlClipItem | ClipKind::QQRichTextItem))
+            {
+                return Err("请选择文字内容。".into());
+            }
+            let mut options = opts;
+            options.plain_text |= plain;
+            options
+        } else {
+            opts
+        };
         let guard = self.native_clipboard_action_guard(request);
         let preparing = guard.clone();
         self.run_clipboard_write_then_guarded(
@@ -597,6 +616,31 @@ mod tests {
             assert_history_untouched(&f, &[html, text, files]);
             assert!(f.host.inner.lock().window_visible);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_history_menu_rechecks_plain_text_and_the_original_ticket() {
+        let f = fixture(0);
+        let text = ClipRecord::new_text("first", "native-test");
+        let mut html = ClipRecord::new_text("second", "native-test");
+        html.kind = ClipKind::HtmlClipItem;
+        html.html_data = Some("<b>second</b>".into());
+        let image = history_image(&f);
+        insert_history(&f, &text);
+        insert_history(&f, &html);
+        let request = f.host.capture_native_clipboard_action(None).unwrap();
+        let plain = json!({"ids":[html.id, text.id], "macosPlainText":true});
+        f.host.copy_items_native(&plain, &request).unwrap();
+        for invalid in [
+            json!({"ids":[text.id, image.id], "macosPlainText":true}),
+            json!({"ids":[text.id, "missing"], "macosPlainText":false}),
+        ] {
+            assert!(f.host.copy_items_native(&invalid, &request).is_err());
+        }
+        f.host.window_hide();
+        assert!(f.host.copy_items_native(&plain, &request).is_err());
+        assert_eq!(f.writes.load(Ordering::SeqCst), 1);
     }
 
     #[test]

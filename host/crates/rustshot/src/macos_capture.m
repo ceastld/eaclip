@@ -5,6 +5,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import "macos_display_filter.h"
 #import <dispatch/dispatch.h>
 #include <math.h>
 #include <stdbool.h>
@@ -64,22 +65,22 @@ static int readContent(uint32_t requested, void *output, DisplaySink list, Image
     if (!CGPreflightScreenCaptureAccess()) return RSPermissionDenied;
     dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC);
     dispatch_semaphore_t ready = dispatch_semaphore_create(0);
-    __block NSArray<SCDisplay *> *screens = nil;
+    __block SCShareableContent *available = nil;
     __block NSError *queryError = nil;
     [SCShareableContent getShareableContentExcludingDesktopWindows:YES
         onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *content, NSError *error) {
-            screens = content.displays;
+            available = content;
             queryError = error;
             dispatch_semaphore_signal(ready);
         }];
     if (dispatch_semaphore_wait(ready, deadline)) return RSTimeout;
     if (queryError) return failure(queryError);
-    if (!screens.count) return RSNoDisplays;
+    if (!available.displays.count) return RSNoDisplays;
 
     CGDirectDisplayID main = CGMainDisplayID();
-    for (SCDisplay *screen in screens) {
+    for (SCDisplay *screen in available.displays) {
         if (!list && screen.displayID != (requested ? requested : main)) continue;
-        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:screen excludingWindows:@[]];
+        SCContentFilter *filter = rustshotDisplayFilter(available,screen);
         CGSize size = filter.contentRect.size;
         double scale = filter.pointPixelScale;
         uint32_t width = rustshot_macos_pixels(size.width, scale);

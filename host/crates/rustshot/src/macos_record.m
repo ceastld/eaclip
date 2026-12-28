@@ -5,6 +5,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreVideo/CoreVideo.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import "macos_display_filter.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <math.h>
 #include <stdatomic.h>
@@ -210,19 +211,21 @@ API_AVAILABLE(macos(15.0))
     if (!displayID) displayID = CGMainDisplayID();
     dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC);
     dispatch_semaphore_t ready = dispatch_semaphore_create(0);
-    __block SCDisplay *screen = nil;
+    __block SCContentFilter *filter = nil;
     __block int query = MovieDisplay;
     [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
         completionHandler:^(SCShareableContent *content, NSError *error) {
             if (error) query = error.code == SCStreamErrorUserDeclined ? MovieAccess : MovieStart;
             for (SCDisplay *candidate in content.displays) {
-                if (candidate.displayID == displayID) { screen = candidate; break; }
+                if (candidate.displayID == displayID) {
+                    filter = rustshotDisplayFilter(content,candidate);
+                    break;
+                }
             }
             dispatch_semaphore_signal(ready);
         }];
     if (dispatch_semaphore_wait(ready, deadline)) return MovieTimeout;
-    if (!screen) return query;
-    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:screen excludingWindows:@[]];
+    if (!filter) return query;
     uint32_t width, height;
     if (!rustshot_movie_size(filter.contentRect.size.width, filter.contentRect.size.height,
                             filter.pointPixelScale, &width, &height)) return MovieDisplay;
@@ -464,7 +467,7 @@ static atomic_bool interactiveBusy;
                     self->_save.enabled = YES;
                     self->_startTime = NSProcessInfo.processInfo.systemUptime;
                     self->_timer = [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES
-                        block:^(NSTimer *timer) { [self refresh]; }];
+                        block:^(NSTimer *timer) { (void)timer; [self refresh]; }];
                     [self refresh];
                 }
             });

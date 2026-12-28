@@ -66,6 +66,7 @@ unsafe extern "C" {
     fn rustshot_macos_pointer_display() -> u32;
     fn rustshot_macos_editor(bytes: *const u8, length: usize, display: u32) -> i32;
     fn rustshot_macos_editor_open(clipboard: bool) -> i32;
+    fn rustshot_macos_editor_active() -> bool;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +120,11 @@ pub fn edit_clipboard() -> Result<(), EditorError> {
 
 pub fn open_file() -> Result<(), EditorError> {
     check(unsafe { rustshot_macos_editor_open(false) })
+}
+
+/// A document can own an unsaved selection or a pending write. Main thread only.
+pub fn is_active() -> bool {
+    unsafe { rustshot_macos_editor_active() }
 }
 
 #[cfg(feature = "smoke-tests")]

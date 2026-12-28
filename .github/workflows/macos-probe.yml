@@ -161,5 +161,14 @@ jobs:
           grep -F 'macos_private_pasteboard_filters_sensitive_stale_and_oversized_text ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_private_pasteboard_images_html_and_file_urls_reach_history ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'files_use_individual_urls_and_mixed_items_remain_available ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_menu_rechecks_plain_text_and_the_original_ticket ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'private_text_preserves_unicode_and_refuses_cancelled_or_stale_writes ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'test active_window::tests::last_visible_foreground_skips_except_and_invisible ... ok' "$RUNNER_TEMP/core-tests.txt"
+
+      - name: Test Mac history actions and Command shortcuts
+        if: ${{ !cancelled() && steps.link.outcome == 'success' }}
+        run: |
+          cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
+            -- macos_item::tests:: history_keyboard::tests:: | tee "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'history_menu_actions_follow_the_entire_selection ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'list_shortcuts_and_multi_selection_use_the_platform_modifier ... ok' "$RUNNER_TEMP/mac-actions.txt"

@@ -751,7 +751,7 @@ int rustshot_macos_pin_command(int command) {
 @end
 
 typedef void (*PinMenuReply)(void *, int);
-bool rustshot_macos_pin_menu(bool image, void *context, PinMenuReply reply) {
+bool rustshot_macos_pin_menu(uint32_t actions, void *context, PinMenuReply reply) {
     if (![NSThread isMainThread] || !reply) return false;
     @autoreleasepool {
         NSPoint point = NSEvent.mouseLocation;
@@ -760,10 +760,25 @@ bool rustshot_macos_pin_menu(bool image, void *context, PinMenuReply reply) {
             @try {
                 RSPinChoice *choice = [RSPinChoice new];
                 NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
-                menuAction(menu, label(@"复制", @"Copy"), choice, @selector(selectItem:)).tag = 1;
-                menuAction(menu, label(@"贴到屏幕", @"Pin to Screen"), choice, @selector(selectItem:)).tag = 2;
-                if (image)
-                    menuAction(menu, label(@"标注图片…", @"Annotate Image…"), choice, @selector(selectItem:)).tag = 3;
+                // Only the selected action flags cross the boundary. No row
+                // contents or file paths are exposed to AppKit for the menu.
+                void (^add)(uint32_t, NSString *, NSString *) = ^(uint32_t tag, NSString *zh, NSString *en) {
+                    if (actions & tag)
+                        menuAction(menu, label(zh, en), choice, @selector(selectItem:)).tag = tag;
+                };
+                add(1, @"复制", @"Copy");
+                add(8, @"复制为纯文本", @"Copy as Plain Text");
+                add(16, @"按选择顺序倒序复制", @"Copy in Reverse Selection Order");
+                add(2, @"贴到屏幕", @"Pin to Screen");
+                add(4, @"标注图片…", @"Annotate Image…");
+                if (menu.numberOfItems && (actions & 512)) [menu addItem:NSMenuItem.separatorItem];
+                add(32, @"编辑内容…", @"Edit Content…");
+                add(1024, @"收藏到总目录", @"Save to Favorites");
+                add(64, @"置顶", @"Move to Top");
+                add(128, @"取消置顶", @"Unpin from Top");
+                add(256, @"切换置顶", @"Toggle Pin to Top");
+                if (actions & 512) [menu addItem:NSMenuItem.separatorItem];
+                add(512, @"删除", @"Delete");
                 [menu popUpMenuPositioningItem:nil atLocation:point inView:nil];
                 selection = (int)choice.selected;
             } @catch (NSException *exception) {}

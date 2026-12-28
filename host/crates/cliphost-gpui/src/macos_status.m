@@ -12,6 +12,8 @@ static EventHotKeyRef ecKeys[3];
 static EventHandlerRef ecHandler;
 
 static OSStatus ecPressed(EventHandlerCallRef next, EventRef event, void *unused) {
+    (void)next;
+    (void)unused;
     EventHotKeyID key = {0};
     if (GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, NULL,
                           sizeof(key), NULL, &key) != noErr || key.signature != ecSignature ||

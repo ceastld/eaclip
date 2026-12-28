@@ -7,6 +7,10 @@
 #import <Vision/Vision.h>
 #include <stdbool.h>
 #include <math.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <unistd.h>
 
 extern int rustshot_macos_pin_png(const uint8_t *, size_t);
 extern int rustshot_macos_clipboard_version(int64_t *);
@@ -149,9 +153,13 @@ static void rseMark(CGContextRef c, RSEMark *m) {
     CGContextRestoreGState(c);
 }
 
-static void rseDraw(CGContextRef c, CGImageRef source, NSArray<RSEMark *> *marks) {
+static void rseDraw(CGContextRef c, CGImageRef source, NSArray<RSEMark *> *marks, RSEMark *draft) {
     rseImage(c, source, CGRectMake(0, 0, CGImageGetWidth(source), CGImageGetHeight(source)));
-    for (RSEMark *mark in marks) rseMark(c, mark);
+    for (RSEMark *mark in marks) if (mark.tool != RSECover) rseMark(c, mark);
+    if (draft) rseMark(c, draft);
+    // A mosaic is sampled from the immutable original. Never let that restore
+    // obscured pixels, even temporarily while previewing another mark.
+    for (RSEMark *mark in marks) if (mark.tool == RSECover) rseMark(c, mark);
 }
 
 static id rseRender(CGImageRef source, CGRect crop, NSArray<RSEMark *> *marks) {
@@ -161,7 +169,7 @@ static id rseRender(CGImageRef source, CGRect crop, NSArray<RSEMark *> *marks) {
     if (!ctx) return nil;
     CGContextTranslateCTM(ctx, -crop.origin.x, CGRectGetMaxY(crop));
     CGContextScaleCTM(ctx, 1, -1);
-    rseDraw(ctx, source, marks);
+    rseDraw(ctx, source, marks, nil);
     CGImageRef rendered = CGBitmapContextCreateImage(ctx);
     CGContextRelease(ctx);
     return CFBridgingRelease(rendered);
@@ -216,12 +224,17 @@ static id rseDecode(NSData *bytes) {
 @property NSRect selection, previous;
 @property NSPoint anchor;
 @property RSETool tool;
-@property BOOL moving, selecting, working, overlay;
+@property BOOL moving, selecting, working, overlay, saving;
 @end
 
 // Only one editor can be active, including during save sheets.
 static RSEWindow *rseWindow;
 static BOOL rseOpening;
+
+bool rustshot_macos_editor_active(void) {
+    if (!NSThread.isMainThread) return false;
+    return rseOpening || rseWindow != nil;
+}
 
 @implementation RSEWindow
 - (BOOL)canBecomeKeyWindow { return YES; }
@@ -267,6 +280,7 @@ static BOOL rseCopyString(NSString *text) {
 @implementation RSECanvas
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)windowShouldClose:(NSWindow *)sender { return !self.saving; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (void)resetCursorRects { [self addCursorRect:self.bounds cursor:NSCursor.crosshairCursor]; }
 - (void)windowWillClose:(NSNotification *)note {
@@ -408,8 +422,7 @@ static BOOL rseCopyString(NSString *text) {
     CGContextClipToRect(c, b);
     CGContextTranslateCTM(c, b.origin.x, b.origin.y);
     CGContextScaleCTM(c, self.scale, self.scale);
-    rseDraw(c, (__bridge CGImageRef)self.source, self.marks);
-    if (self.draft) rseMark(c, self.draft);
+    rseDraw(c, (__bridge CGImageRef)self.source, self.marks, self.draft);
     CGContextRestoreGState(c);
     NSRect s = self.screenSelection;
     NSBezierPath *outside = [NSBezierPath bezierPathWithRect:b];
@@ -593,6 +606,7 @@ static BOOL rseCopyString(NSString *text) {
     [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
         if (result != NSModalResponseOK) return;
         NSURL *destination = panel.URL;
+        self.saving = YES;
         self.working = YES;
         [self refresh];
         self.hint.stringValue = @"正在保存…";
@@ -600,6 +614,7 @@ static BOOL rseCopyString(NSString *text) {
             NSError *error = nil;
             BOOL ok = [png writeToURL:destination options:NSDataWritingAtomic error:&error];
             dispatch_async(dispatch_get_main_queue(), ^{
+                self.saving = NO;
                 self.working = NO;
                 [self refresh];
                 if (ok) [self.window close];
@@ -654,7 +669,7 @@ static BOOL rseCopyString(NSString *text) {
     });
 }
 - (void)invoke:(RSETool)tool {
-    if (self.window.attachedSheet) return;
+    if (self.window.attachedSheet || self.saving) return;
     if (tool == RSECancel) { [self.window close]; return; }
     if (self.working || self.selecting || self.draft || NSIsEmptyRect(self.selection)) return;
     switch (tool) {
@@ -762,14 +777,34 @@ static int rsePresent(id source, uint32_t display) {
     return 0;
 }
 
-static int rseOpen(NSData *bytes, uint32_t display) {
-    if (rseWindow || rseOpening) return 3;
-    if (!bytes.length || bytes.length > rseLimit) return 1;
-    rseOpening = YES;
+static NSData *rseReadFile(NSURL *url) {
+    if (!url.isFileURL || !url.fileSystemRepresentation) return nil;
+    int fd = open(url.fileSystemRepresentation, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return nil;
+    @try {
+        struct stat info;
+        if (fstat(fd,&info) || !S_ISREG(info.st_mode) || info.st_size <= 0 ||
+            (uint64_t)info.st_size > rseLimit) return nil;
+        NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)info.st_size];
+        size_t offset = 0;
+        while (offset < data.length) {
+            ssize_t count = read(fd,(uint8_t *)data.mutableBytes+offset,data.length-offset);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) return nil;
+            offset += (size_t)count;
+        }
+        uint8_t extra;
+        return read(fd,&extra,1) == 0 ? data : nil;
+    } @finally {
+        close(fd);
+    }
+}
+
+static void rseLoad(NSData *bytes, NSURL *url, uint32_t display) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         @autoreleasepool {
             id source = nil;
-            @try { source = rseDecode(bytes); } @catch (NSException *e) {}
+            @try { source = rseDecode(url ? rseReadFile(url) : bytes); } @catch (NSException *e) {}
             dispatch_async(dispatch_get_main_queue(), ^{
                 rseOpening = NO;
                 int status = 4;
@@ -777,12 +812,19 @@ static int rseOpen(NSData *bytes, uint32_t display) {
                 if (status) {
                     NSAlert *alert = [NSAlert new];
                     alert.messageText = status == 2 ? @"显示器已变更，请重新截图" :
-                        @"无法标注此图片，请选择不超过 4000 万像素的静态图片";
+                        @"无法读取图片，请选择不超过 64 MB、4000 万像素的本地静态图片";
                     [alert runModal];
                 }
             });
         }
     });
+}
+
+static int rseOpen(NSData *bytes, uint32_t display) {
+    if (rseWindow || rseOpening) return 3;
+    if (!bytes.length || bytes.length > rseLimit) return 1;
+    rseOpening = YES;
+    rseLoad(bytes,nil,display);
     return 0;
 }
 
@@ -815,13 +857,16 @@ int rustshot_macos_editor_open(bool clipboard) {
             panel.allowedContentTypes = @[UTTypeImage];
             panel.canChooseDirectories = NO;
             panel.allowsMultipleSelection = NO;
-            if ([panel runModal] != NSModalResponseOK) return 0;
-            NSURL *url = panel.URL;
-            NSNumber *size = nil;
-            if (![url getResourceValue:&size forKey:NSURLFileSizeKey error:nil] ||
-                !size || size.unsignedLongLongValue > rseLimit) return 1;
-            return rseOpen([NSData dataWithContentsOfURL:url],0);
-        } @catch (NSException *e) { return 4; }
+            rseOpening = YES;
+            [panel beginWithCompletionHandler:^(NSModalResponse response) {
+                if (response != NSModalResponseOK || !panel.URL) { rseOpening = NO; return; }
+                rseLoad(nil,panel.URL,0);
+            }];
+            return 0;
+        } @catch (NSException *e) {
+            if (!clipboard) rseOpening = NO;
+            return 4;
+        }
     }
 }
 
@@ -844,7 +889,14 @@ bool rustshot_macos_editor_test(void) {
         mark.start = CGPointMake(3,1);
         mark.end = CGPointMake(4,2);
         CGRect crop = CGRectMake(2,1,4,3);
-        id result = rseRender((__bridge CGImageRef)source,crop,@[mark]);
+        RSEMark *overlap = [RSEMark new];
+        overlap.tool = RSEMosaic;
+        overlap.start = mark.start;
+        overlap.end = mark.end;
+        overlap.colour = NSColor.blackColor;
+        overlap.mosaic = rsePixelate((__bridge CGImageRef)source, rseBounds(mark), 4);
+        if (!overlap.mosaic) return false;
+        id result = rseRender((__bridge CGImageRef)source,crop,@[mark,overlap]);
         if (!result || !rseDecode(rseEncode(result))) return false;
         CGImageRef image = (__bridge CGImageRef)result;
         if (CGImageGetWidth(image) != 4 || CGImageGetHeight(image) != 3) return false;

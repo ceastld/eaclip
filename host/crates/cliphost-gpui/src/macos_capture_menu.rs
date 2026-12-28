@@ -1,8 +1,9 @@
 //! Install only for an interactive, non-isolated session. Nothing captures or
 //! reads the pasteboard until the user chooses a menu action.
 use cliphost_core::{i18n::tr, HostState};
+use cliphost_gpui::input;
 use cliphost_gpui::view::ClipboardPreview;
-use gpui::{actions, App, KeyBinding, Menu, MenuItem, PromptLevel, WindowHandle};
+use gpui::{actions, App, KeyBinding, Menu, MenuItem, OsAction, PromptLevel, WindowHandle};
 use rustshot::{
     macos_capture::{self as capture, CaptureError},
     macos_editor as editor, macos_image_tools as tools, macos_pin as pin, macos_record as record,
@@ -35,7 +36,9 @@ actions!(
 type MainWindow = WindowHandle<ClipboardPreview>;
 
 fn show_error(handle: MainWindow, error: impl Display, cx: &mut App) {
+    cx.activate(true);
     let _ = handle.update(cx, |_, window, cx| {
+        window.activate_window();
         let _reply = window.prompt(
             PromptLevel::Warning,
             tr("操作未完成", "Action failed"),
@@ -149,7 +152,6 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
                         _ => return,
                     };
                     if let Err(error) = result {
-                        cx.activate(true);
                         show_error(handle, error, cx);
                     }
                 })
@@ -214,6 +216,19 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
                 MenuItem::action(tr("显示剪贴板历史", "Show Clipboard History"), ShowHistory),
                 MenuItem::separator(),
                 MenuItem::action(tr("退出 EaClip", "Quit EaClip"), QuitEaClip),
+            ],
+        },
+        Menu {
+            name: tr("编辑", "Edit").into(),
+            items: vec![
+                MenuItem::os_action(tr("剪切", "Cut"), input::Cut, OsAction::Cut),
+                MenuItem::os_action(tr("复制", "Copy"), input::Copy, OsAction::Copy),
+                MenuItem::os_action(tr("粘贴", "Paste"), input::Paste, OsAction::Paste),
+                MenuItem::os_action(
+                    tr("全选", "Select All"),
+                    input::SelectAll,
+                    OsAction::SelectAll,
+                ),
             ],
         },
         Menu {

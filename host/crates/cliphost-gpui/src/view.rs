@@ -1634,16 +1634,22 @@ impl ClipboardPreview {
         });
     }
 
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    fn macos_tool_in_use() -> bool {
+        rustshot::macos_record::is_busy() || rustshot::macos_image_tools::is_busy()
+            || rustshot::macos_editor::is_active()
+    }
+
     fn request_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.exit_pending || self.wait_for_phrase_save_on_exit() {
             return;
         }
         #[cfg(all(target_os = "macos", feature = "fusion"))]
-        if rustshot::macos_record::is_busy() || rustshot::macos_image_tools::is_busy() {
+        if Self::macos_tool_in_use() {
             if rustshot::macos_record::is_busy() {
                 let _ = rustshot::macos_record::stop_interactive();
             }
-            let message = tr("录屏或图片还在处理中，请在保存完成后退出。", "Wait for recording or image export to finish before quitting.");
+            let message = tr("请先完成标注、录屏或图片保存，再退出。", "Finish editing, recording or saving images before quitting.");
             crate::settings::update_exit_cancelled(message);
             self.error = Some(message.into());
             cx.notify();
@@ -1793,6 +1799,14 @@ impl ClipboardPreview {
                 }
                 let exit_result = this.update_in(cx, |this, _, cx| {
                     this.exit_pending = false;
+                    // A queued capture or a menu command may have presented an
+                    // editor while the shared stores were draining.
+                    #[cfg(all(target_os = "macos", feature = "fusion"))]
+                    if errors.is_empty() && Self::macos_tool_in_use() {
+                        let message = tr("请先完成标注、录屏或图片保存，再退出。", "Finish editing, recording or saving images before quitting.");
+                        crate::settings::update_exit_cancelled(message);
+                        errors.push(message.to_owned());
+                    }
                     if errors.is_empty() {
                         log::warn!(target: "cliphost_gpui::lifecycle", "Accepted writes drained; quitting GPUI");
                         cx.quit();
@@ -3902,8 +3916,8 @@ impl ClipboardPreview {
                 set_macos_text_monitoring(!value);
                 if !value && !macos_text_monitoring() {
                     self.error = Some(tr(
-                        "请在系统设置中允许 EaClip 访问剪贴板，复制文字、图片或文件后重试。",
-                        "Allow EaClip pasteboard access in System Settings, then copy text, an image or a file and try again.",
+                        "请先复制一段非敏感文字，在系统设置中始终允许 EaClip 访问剪贴板，再点一次开启。",
+                        "Copy some non-sensitive text, allow ongoing pasteboard access in System Settings, then enable recording again.",
                     ).into());
                     self.window_state = host.window_state_dto();
                     cx.notify();

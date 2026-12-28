@@ -38,7 +38,7 @@ unsafe extern "C" {
     fn rustshot_macos_pin_clipboard() -> i32;
     fn rustshot_macos_pin_command(command: i32) -> i32;
     fn rustshot_macos_pin_menu(
-        image: bool,
+        actions: u32,
         context: *mut std::ffi::c_void,
         reply: extern "C" fn(*mut std::ffi::c_void, i32),
     ) -> bool;
@@ -116,15 +116,25 @@ pub fn close_all() -> Result<(), PinError> {
     check(unsafe { rustshot_macos_pin_command(4) })
 }
 
+// Bit values are also the native menu tags in macos_pin.m.
+#[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ItemAction {
-    Copy,
-    Pin,
-    Annotate,
+    Copy = 1,
+    Pin = 2,
+    Annotate = 4,
+    CopyPlain = 8,
+    CopyReversed = 16,
+    Edit = 32,
+    MoveToTop = 64,
+    Unpin = 128,
+    ToggleTop = 256,
+    Delete = 512,
+    Favorite = 1024,
 }
 
 /// The host retains the original list lease until a choice or cancellation.
-pub fn item_menu<F>(image: bool, on_select: F)
+pub fn item_menu<F>(actions: &[ItemAction], on_select: F)
 where
     F: FnOnce(Option<ItemAction>) + Send + 'static,
 {
@@ -133,17 +143,15 @@ where
         tag: i32,
     ) {
         // AppKit returns the exact pointer once, including cancellation.
-        let callback = unsafe { Box::from_raw(context.cast::<F>()) };
-        let action = match tag {
-            1 => Some(ItemAction::Copy),
-            2 => Some(ItemAction::Pin),
-            3 => Some(ItemAction::Annotate),
-            _ => None,
-        };
+        let (choices, callback) = *unsafe { Box::from_raw(context.cast::<(Vec<ItemAction>, F)>()) };
+        let action = choices.into_iter().find(|choice| *choice as i32 == tag);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(action)));
     }
-    let context = Box::into_raw(Box::new(on_select)).cast();
-    if !unsafe { rustshot_macos_pin_menu(image, context, complete::<F>) } {
+    let mask = actions
+        .iter()
+        .fold(0u32, |mask, choice| mask | *choice as u32);
+    let context = Box::into_raw(Box::new((actions.to_vec(), on_select))).cast();
+    if !unsafe { rustshot_macos_pin_menu(mask, context, complete::<F>) } {
         // Nothing was queued, so ownership never passed to AppKit.
         complete::<F>(context, 0);
     }
