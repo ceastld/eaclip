@@ -1,0 +1,178 @@
+//! Single-display ScreenCaptureKit snapshots. Run blocking calls on a worker,
+//! with the main thread free to process the system's events.
+use std::{ffi::c_void, fmt};
+
+/// The origin is in desktop points. Width and height are output pixels.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Display {
+    pub id: u32,
+    pub is_main: bool,
+    pub x: f64,
+    pub y: f64,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CaptureError {
+    Unsupported,
+    MainThread,
+    PermissionDenied,
+    NoDisplays,
+    DisplayNotFound,
+    Timeout,
+    InvalidSize,
+    CaptureFailed,
+    EncodingFailed,
+    ClipboardChanged,
+    ClipboardUnavailable,
+    InvalidPng,
+    ClipboardWriteFailed,
+    ClipboardMainThread,
+}
+
+impl fmt::Display for CaptureError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Unsupported => "截图需要 macOS 14 或更高版本。",
+            Self::MainThread => "请从后台线程调用截图服务。",
+            Self::PermissionDenied => "请在系统设置的“隐私与安全性”中允许此应用录制屏幕。",
+            Self::NoDisplays => "没有可用的显示器。",
+            Self::DisplayNotFound => "所选显示器已断开，请重新选择。",
+            Self::Timeout => "等待屏幕截图超时，请重试。",
+            Self::InvalidSize => "无法确定显示器的像素尺寸。",
+            Self::CaptureFailed => "ScreenCaptureKit 无法读取屏幕内容。",
+            Self::EncodingFailed => "无法将屏幕截图编码为 PNG。",
+            Self::ClipboardChanged => "截图期间剪贴板已更新，已取消复制。",
+            Self::ClipboardUnavailable => "无法连接到 macOS 剪贴板服务。",
+            Self::InvalidPng => "截图的 PNG 数据无效。",
+            Self::ClipboardWriteFailed => "未能把截图写入剪贴板。",
+            Self::ClipboardMainThread => "请在主线程上访问系统剪贴板。",
+        })
+    }
+}
+
+impl std::error::Error for CaptureError {}
+
+fn check(status: i32) -> Result<(), CaptureError> {
+    Err(match status {
+        0 => return Ok(()),
+        1 => CaptureError::Unsupported,
+        2 => CaptureError::MainThread,
+        3 => CaptureError::PermissionDenied,
+        4 => CaptureError::NoDisplays,
+        5 => CaptureError::DisplayNotFound,
+        6 => CaptureError::Timeout,
+        7 => CaptureError::InvalidSize,
+        9 => CaptureError::EncodingFailed,
+        10 => CaptureError::ClipboardChanged,
+        11 => CaptureError::ClipboardUnavailable,
+        12 => CaptureError::InvalidPng,
+        13 => CaptureError::ClipboardWriteFailed,
+        14 => CaptureError::ClipboardMainThread,
+        _ => CaptureError::CaptureFailed,
+    })
+}
+
+unsafe extern "C" {
+    fn rustshot_macos_permission(request: bool) -> bool;
+    fn rustshot_macos_read(
+        requested: u32,
+        output: *mut c_void,
+        list: Option<unsafe extern "C" fn(*mut c_void, Display)>,
+        image: Option<unsafe extern "C" fn(*mut c_void, *const u8, usize)>,
+    ) -> i32;
+    fn rustshot_macos_clipboard_version(version: *mut i64) -> i32;
+    fn rustshot_macos_copy_png(bytes: *const u8, length: usize, expected: i64) -> i32;
+    #[cfg(test)]
+    fn rustshot_macos_pixels(points: f64, scale: f64) -> u32;
+    #[cfg(test)]
+    fn rustshot_macos_private_roundtrip() -> i32;
+}
+
+/// Checks the current grant without prompting.
+pub fn has_permission() -> bool {
+    unsafe { rustshot_macos_permission(false) }
+}
+
+/// Only call in direct response to the user's request to grant screen access.
+pub fn request_permission() -> bool {
+    unsafe { rustshot_macos_permission(true) }
+}
+
+/// Call on the main thread before dispatching the screenshot. Reads only the
+/// change count of the general pasteboard, without inspecting its contents.
+pub fn clipboard_version() -> Result<i64, CaptureError> {
+    let mut version = 0;
+    check(unsafe { rustshot_macos_clipboard_version(&mut version) })?;
+    Ok(version)
+}
+
+/// On the main thread, publish one public PNG if the pasteboard still has the
+/// expected version. AppKit's ownership check and clear are separate calls.
+pub fn copy_png_if_unchanged(png: &[u8], expected: i64) -> Result<(), CaptureError> {
+    // NSData copies the bytes synchronously. No borrowed buffer escapes.
+    check(unsafe { rustshot_macos_copy_png(png.as_ptr(), png.len(), expected) })
+}
+
+/// Enumerate the screens currently available for capture without taking a frame.
+pub fn displays() -> Result<Vec<Display>, CaptureError> {
+    unsafe extern "C" fn append(output: *mut c_void, display: Display) {
+        unsafe { (*output.cast::<Vec<Display>>()).push(display) };
+    }
+    let mut result = Vec::new();
+    // The native side calls append synchronously and never retains the pointer.
+    let output = std::ptr::from_mut(&mut result).cast();
+    check(unsafe { rustshot_macos_read(0, output, Some(append), None) })?;
+    Ok(result)
+}
+
+/// Capture one display without the cursor. ID zero selects the main display.
+/// A disconnected display is an error, never a fallback to another screen.
+pub fn capture_png(display_id: u32) -> Result<Vec<u8>, CaptureError> {
+    unsafe extern "C" fn copy(output: *mut c_void, bytes: *const u8, len: usize) {
+        // ImageIO's data remains live until this synchronous callback returns.
+        unsafe {
+            (*output.cast::<Vec<u8>>()).extend_from_slice(std::slice::from_raw_parts(bytes, len))
+        };
+    }
+    let mut result = Vec::new();
+    let output = std::ptr::from_mut(&mut result).cast();
+    check(unsafe { rustshot_macos_read(display_id, output, None, Some(copy)) })?;
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pixel_dimensions_follow_each_displays_scale() {
+        // Exercise the native size calculation without querying a real display.
+        let pixels = |points, scale| unsafe { rustshot_macos_pixels(points, scale) };
+        assert_eq!(pixels(1440., 1.), 1440);
+        assert_eq!(pixels(1440., 2.), 2880);
+        assert_eq!(pixels(801., 1.5), 1202);
+        assert_eq!(pixels(0., 2.), 0);
+        assert_eq!(pixels(900., f64::NAN), 0);
+        assert_eq!(pixels(u32::MAX as f64, 2.), 0);
+    }
+
+    #[test]
+    fn distinguishes_denial_missing_screens_and_timeouts() {
+        assert_eq!(check(0), Ok(()));
+        assert_eq!(check(1), Err(CaptureError::Unsupported));
+        assert_eq!(check(3), Err(CaptureError::PermissionDenied));
+        assert_eq!(check(4), Err(CaptureError::NoDisplays));
+        assert_eq!(check(5), Err(CaptureError::DisplayNotFound));
+        assert_eq!(check(6), Err(CaptureError::Timeout));
+    }
+
+    #[test]
+    fn private_pasteboard_round_trips_synthetic_png_and_rejects_stale_writes() {
+        check(unsafe { rustshot_macos_private_roundtrip() })
+            .expect("需要 macOS 剪贴板服务才能完成独立剪贴板往返测试");
+    }
+}
