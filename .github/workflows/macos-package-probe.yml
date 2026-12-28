@@ -1,0 +1,51 @@
+name: macOS Release packaging probe
+
+# Build and discard an ad hoc signed image. No credentials, uploads or tags.
+on:
+  push:
+    branches: [codex/macos-probe]
+    paths:
+      - '.github/workflows/macos-package-probe.yml'
+      - 'host/scripts/verify_macos_release.py'
+      - 'host/scripts/macos_release_bundle.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-package-probe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+        working-directory: host
+    env:
+      CARGO_BUILD_JOBS: "3"
+      CARGO_INCREMENTAL: "0"
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare the Apple Silicon toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          rustup toolchain install 1.91.0 --profile minimal --no-self-update
+          rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
+          if ! xcrun --sdk macosx metal --version; then
+            xcodebuild -downloadComponent metalToolchain
+          fi
+      - name: Test release safeguards without signing credentials
+        run: python3 -B -m unittest discover -s scripts -p 'test_macos*py'
+      - name: Build the optimized app with RustShot and verify the disposable DMG
+        run: python3 -B scripts/verify_macos_release.py

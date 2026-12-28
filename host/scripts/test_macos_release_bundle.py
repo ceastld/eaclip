@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 import macos_release_bundle as release
+import verify_macos_release
 from test_macos_dev_bundle import executable
 
 
@@ -89,6 +90,31 @@ class MacReleaseTests(unittest.TestCase):
         self.assertEqual(sum(cmd[0] == "/usr/bin/sips" for cmd in self.commands), 10)
         for flag in ("--locked", "--release", "--features", "fusion", release.TARGET):
             self.assertIn(flag, self.commands[0])
+
+    def test_disposable_release_check_has_no_distribution_identity_or_service(self):
+        target = self.root / "build"
+        binary = target / release.TARGET / "release" / release.EXE
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(executable())
+
+        def local(*args):
+            result = self.tool(*args)
+            if args[1:3] == ("--fixture", "--inspect"):
+                return json.dumps({"mode": "fixture", "productionHostStarted": False,
+                                   "page": {"rows": [{"item": {"id": "fixture-short"}}]}})
+            if args[0:2] == ("/usr/bin/hdiutil", "create"):
+                args[-1].write_bytes(b"synthetic")
+            return result
+
+        self.assertEqual(verify_macos_release.verify(self.root, target, local), 9)
+        info = plistlib.loads((self.root / "volume/EaClip.app/Contents/Info.plist").read_bytes())
+        self.assertEqual(info["CFBundleIdentifier"], "cc.alinko.eaclip.release-check")
+        signs = [cmd for cmd in self.commands if "--sign" in cmd]
+        self.assertEqual(len(signs), 1)
+        self.assertEqual(signs[0][signs[0].index("--sign") + 1], "-")
+        self.assertIn("--timestamp=none", signs[0])
+        self.assertFalse(any("notarytool" in c or "stapler" in c for c in self.commands))
+        self.assertEqual(self.commands[-1][:2], ("/usr/bin/hdiutil", "verify"))
 
     def package(self, kind, notarize=True):
         flags = self.flags + ["--format", kind, "--execute", "--identity", IDENTITY]

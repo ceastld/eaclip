@@ -176,15 +176,19 @@ def notarize(archive, target, profile, run):
     return report
 
 
+def disk_image(app, archive, run):
+    run("/bin/ln", "-s", "/Applications", app.parent / "Applications")
+    run("/usr/bin/hdiutil", "create", "-srcfolder", app.parent, "-volname", "EaClip",
+        "-format", "UDZO", "-o", archive)
+
+
 def package(app, archive, args, info, run):
     sign = ["/usr/bin/codesign", "--force", "--sign", args.identity, "--timestamp"]
     verify = ["/usr/bin/codesign", "--verify", "--strict", "--verbose=2"]
     run(*sign, "--options", "runtime", app)
     run(*verify, "--deep", app)
     if args.format == "dmg":
-        run("/bin/ln", "-s", "/Applications", app.parent / "Applications")
-        run("/usr/bin/hdiutil", "create", "-srcfolder", app.parent, "-volname", "EaClip",
-            "-format", "UDZO", "-o", archive)
+        disk_image(app, archive, run)
         run(*sign, "--identifier", info["CFBundleIdentifier"] + ".dmg", archive)
         run(*verify, archive)
         if args.notarize:

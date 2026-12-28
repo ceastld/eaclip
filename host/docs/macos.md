@@ -85,6 +85,8 @@ python -B -m unittest discover -s scripts -p 'test_macos*py'
 
 ### 发布候选包
 
+在 Apple Silicon Mac 上，先运行 `python3 -B scripts/verify_macos_release.py`，核验完整 Release 构建、图标转换、动态库、临时签名、中文样例和只读 DMG 校验和。[打包验证工作流](../../.github/workflows/macos-package-probe.yml)在独立分支的打包脚本变更时执行同样的检查。它使用独立标识，不需要开发者凭据，测试结束即清理应用和镜像，不测试 Gatekeeper 的首次下载行为。
+
 在 `host/` 下使用 Python 3.11 或更新版本。下面的预检只读取项目版本、特性、图标和标识，不提交公证，也不会创建安装包。
 
 ```bash
