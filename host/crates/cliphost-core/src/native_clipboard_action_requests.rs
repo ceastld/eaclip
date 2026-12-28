@@ -174,9 +174,45 @@ impl HostState {
         params: &Value,
         request: &NativeClipboardActionRequest,
     ) -> Result<Value, String> {
+        #[cfg(target_os = "macos")]
+        return self.copy_macos_gif_native(&req_id(params)?, false, request);
+        #[cfg(not(target_os = "macos"))]
         self.copy_gif_native_with_hooks(params, request, || {}, || {})
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn copy_macos_gif_native(
+        &self,
+        id: &str,
+        favorite: bool,
+        request: &NativeClipboardActionRequest,
+    ) -> Result<Value, String> {
+        self.verify_native_clipboard_action(request)?;
+        self.require_external_effects("copy image as GIF")?;
+        if crate::clipboard::is_headless() || crate::NATIVE_ACCEPTANCE_BUILD
+            || std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() == Ok("1")
+        {
+            return Err("隔离实例不能复制 GIF。".into());
+        }
+        let guard = self.native_clipboard_action_guard(request);
+        let preparing = guard.clone();
+        self.run_clipboard_write_then_guarded(
+            || {
+                preparing()?;
+                let result = crate::clipboard_payload::prepare_gif_snapshot(|| {
+                    self.macos_rustshot_item(id, favorite, true, request)
+                })?;
+                preparing()?;
+                Ok(result)
+            },
+            |_| Ok(()),
+            None,
+            guard,
+        )?;
+        Ok(json!({ "ok": true }))
+    }
+
+    #[cfg(any(not(target_os = "macos"), test))]
     fn copy_gif_native_with_hooks(
         &self,
         params: &Value,
@@ -841,6 +877,26 @@ mod tests {
         assert_history_untouched(&f, &[item]);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_native_gif_rejects_retired_or_isolated_requests_without_export() {
+        let f = fixture(0);
+        let item = history_image(&f);
+        let request = f.host.capture_native_clipboard_action(None).unwrap();
+        let export = f.host.inner.lock().paths.image_library.join("ClipboardExports");
+        assert!(!export.exists());
+        assert!(f.host.copy_macos_gif_native(&item.id, false, &request).is_err());
+        assert!(f.host.copy_macos_gif_native(&f.id, true, &request).is_err());
+        f.host.window_hide();
+        assert_eq!(
+            f.host.copy_gif_native(&json!({"id":item.id}), &request).unwrap_err(),
+            CLIPBOARD_ACTION_RETIRED
+        );
+        assert_eq!(f.writes.load(Ordering::SeqCst), 0);
+        assert!(!export.exists());
+    }
+
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn native_history_gif_reuses_the_web_export_and_preserves_input_bytes() {
         let f = fixture(0);

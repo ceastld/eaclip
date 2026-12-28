@@ -709,13 +709,10 @@ pub fn run_auxiliary(settings: bool, args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod vector_tests;
 
-pub mod local_fill;
 pub(crate) mod local_fill_scene;
 #[cfg(test)]
 mod local_fill_scene_tests;
 mod local_fill_smoke;
-#[cfg(test)]
-mod local_fill_tests;
 
 #[cfg(test)]
 mod highlighter_tests;

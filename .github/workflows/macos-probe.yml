@@ -94,6 +94,9 @@ jobs:
           grep -F 'selection_size_input_preserves_negative_physical_origin_and_exact_edges ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shift_snaps_pen_and_arrow_to_different_angle_steps ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shift_clips_diagonals_and_squares_as_a_unit_at_offset_crop_edges ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'local_fill_rect_samples_the_ring_and_preserves_bgra_channels ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'local_fill_rect_rejects_translucent_targets_and_samples_before_writing ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'local_fill_rect_budget_includes_padding_and_rejects_partial_results ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'synthetic_pixels_keep_orientation_through_rotate_flip_crop_and_color_pick ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'region_is_display_local_and_audio_defaults_to_off ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'overlay_filters_only_our_canvas_and_draws_on_transparent_pixels ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -247,6 +250,14 @@ jobs:
           grep -F 'macos_finder_rejects_retired_ticket_changed_row_or_replaced_file ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_finder_never_reveals_partial_or_nonlocal_records ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_finder_reveals_only_managed_image_files ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_gif_snapshot_keeps_transparency_and_refuses_incomplete_images ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_gif_snapshot_preserves_all_frames_and_rejects_a_truncated_tail ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_copy_as_gif_only_writes_a_complete_image_to_the_original_board ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_native_gif_rejects_retired_or_isolated_requests_without_export ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_finder_drop_history_preserves_order_and_only_stores_references ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_finder_drop_favorites_bind_parent_and_revision ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_finder_drop_rejects_incomplete_links_and_unrepresentable_names ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_finder_drop_rolls_back_replacements_and_retired_list_tickets ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'private_text_preserves_unicode_and_refuses_cancelled_or_stale_writes ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'test active_window::tests::last_visible_foreground_skips_except_and_invisible ... ok' "$RUNNER_TEMP/core-tests.txt"
 
@@ -255,12 +266,17 @@ jobs:
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
             -- macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: \
-            macos_destination::tests:: history_ocr::tests:: macos_editor_paste_ macos_list_edit_menu_ \
+            macos_destination::tests:: history_ocr::tests:: macos_editor_paste_ macos_list_edit_menu_ macos_hover_ \
             editor_save_respects_platform_and_capture_shortcuts editor_image_zoom_uses_the_platform_command_key \
             rich_shortcuts_respect_platform_ime_and_document_kind | tee "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_finder_only_reveals_file_and_image_rows ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_list_edit_menu_requires_one_focused_unblocked_list ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'compose_requires_images_and_finder_requires_a_single_record ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_copy_as_gif_requires_a_single_image ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_hover_only_projects_long_text_and_enabled_managed_images ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_hover_bounds_text_without_breaking_unicode ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_hover_bounds_rasters_and_preserves_bgra_alpha ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_hover_rotates_exif_and_refuses_animation ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_editor_paste_uses_one_snapshot_for_html_and_plain_text ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_editor_paste_discards_invalid_or_replaced_data ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_editor_paste_projects_rtf_without_attachments_or_hidden_text ... ok' "$RUNNER_TEMP/mac-actions.txt"

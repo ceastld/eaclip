@@ -7976,9 +7976,9 @@ impl HostState {
         Ok(json!({ "ok": true }))
     }
 
-    /// A desktop pin or editor can only consume the stamped list item. Never
+    /// A preview, desktop pin or editor can only consume the stamped list item. Never
     /// accept a file path from a menu, nor populate the pasteboard for handoff.
-    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    #[cfg(target_os = "macos")]
     pub fn macos_rustshot_item(
         &self,
         id: &str,

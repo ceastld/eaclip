@@ -62,6 +62,9 @@ fn choices(row: Option<(&str, bool)>, full_page: bool, undo: bool) -> Vec<Choice
         let image = kind == "Image";
         if !folder && (text || image || matches!(kind, "File" | "Directory")) {
             entries.push(("copy-only", tr("复制", "Copy")));
+            if image {
+                entries.push(("copy-as-gif", tr("复制为 GIF", "Copy as GIF")));
+            }
             if full_page && (image || text) {
                 entries.push(("pin", tr("贴到屏幕", "Pin to Screen")));
                 if image {
@@ -273,6 +276,9 @@ impl NativeFavoritesView {
                 match key {
                     "pin" | "annotate" => cx.emit(FavoritesEvent::MacPinSelected(key == "pin")),
                     "ocr" => cx.emit(FavoritesEvent::RecognizeImage(id, ticket)),
+                    "copy-as-gif" => this.run(false, cx, move |host| {
+                        host.copy_macos_gif_native(&id, true, &ticket)
+                    }),
                     "reveal-file" => match host.capture_macos_favorite_reveal(ticket) {
                         Ok(request) => this.run(false, cx, move |host| {
                             host.reveal_favorite_native(&id, &request)
@@ -360,10 +366,10 @@ mod tests {
         }
         let image = keys(Some(("Image", false)), true);
         assert_eq!(
-            &image[..5],
-            &["copy-only", "pin", "annotate", "ocr", "reveal-file"]
+            &image[..6],
+            &["copy-only", "copy-as-gif", "pin", "annotate", "ocr", "reveal-file"]
         );
-        assert_eq!(&image[5..], &management);
+        assert_eq!(&image[6..], &management);
         assert!(!keys(Some(("Image", false)), false).contains(&"ocr"));
     }
 

@@ -96,7 +96,13 @@ fn prepare(build: impl FnOnce() -> Result<Vec<Item>, String>) -> Result<Prepared
     if clipboard::is_headless() {
         return Ok(PreparedClipboard::default());
     }
-    let board = Board::new();
+    prepare_on_board(Board::new(), build)
+}
+
+fn prepare_on_board(
+    board: Board,
+    build: impl FnOnce() -> Result<Vec<Item>, String>,
+) -> Result<PreparedClipboard, String> {
     // Take the version before any file I/O or decoding.
     let version = board.version()?;
     let items = build()?;
@@ -204,6 +210,18 @@ fn image_item(path: &Path, gif_only: bool) -> Result<Item, String> {
 
 pub(crate) fn prepare_gif_file(path: &str) -> Result<PreparedClipboard, String> {
     prepare(|| Ok(vec![image_item(Path::new(path), true)?]))
+}
+
+pub(crate) fn prepare_gif_snapshot(
+    read: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<PreparedClipboard, String> {
+    // Record changeCount before opening the image or quantizing the palette.
+    prepare(|| gif_snapshot_items(read()?))
+}
+
+fn gif_snapshot_items(input: Vec<u8>) -> Result<Vec<Item>, String> {
+    let bytes = crate::image_gif::snapshot::encode(input)?;
+    Ok(vec![vec![(GIF, bytes)]])
 }
 
 fn fragment(raw: &str) -> Option<String> {
@@ -511,6 +529,42 @@ mod tests {
             let image = clipboard_sync::validate_image(png).unwrap();
             assert_eq!((image.width, image.height), (3, 2));
         }
+    }
+
+    #[test]
+    fn macos_copy_as_gif_only_writes_a_complete_image_to_the_original_board() {
+        let mut input = Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(3, 2, image::Rgba([30, 60, 90, 255]))
+            .write_to(&mut input, image::ImageFormat::Png)
+            .unwrap();
+        let input = input.into_inner();
+        let prepared = prepare_on_board(Board::new(), || gif_snapshot_items(input.clone()))
+            .unwrap()
+            .macos
+            .unwrap();
+        let gif = prepared.items[0][0].1.clone();
+        assert_eq!(image::guess_format(&gif).unwrap(), image::ImageFormat::Gif);
+        prepared.write(None, || Ok(())).unwrap();
+        expect(&prepared, 0, GIF, &gif);
+        expect(&prepared, 0, PNG, &[]);
+        expect(&prepared, 0, FILE, &[]);
+        assert!(prepared.write(None, || Ok(())).is_err());
+        expect(&prepared, 0, GIF, &gif);
+        let scope = prepared.board.0;
+        let current = prepared.board.version().unwrap();
+        let delayed = prepare_on_board(prepared.board, || {
+            // Simulate another copy while the image is loading.
+            let text = WritePart::new(0, TEXT, b"newer");
+            let batch = NativeBatch(unsafe { eaclip_write_build(&text, 1) });
+            assert!(!batch.0.is_null());
+            assert!(unsafe { eaclip_write_commit(scope, current, batch.0) } >= 0);
+            gif_snapshot_items(input)
+        })
+        .unwrap()
+        .macos
+        .unwrap();
+        assert!(delayed.write(None, || Ok(())).is_err());
+        expect(&delayed, 0, TEXT, b"newer");
     }
 
     #[test]

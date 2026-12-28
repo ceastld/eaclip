@@ -21,6 +21,10 @@ mod crop_mask;
 #[cfg(any(windows, target_os = "macos"))]
 mod image_tools;
 #[cfg(any(windows, target_os = "macos"))]
+pub mod local_fill;
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod local_fill_tests;
+#[cfg(any(windows, target_os = "macos"))]
 mod region_stitch;
 #[cfg(any(windows, target_os = "macos"))]
 mod seam_alignment;
@@ -47,6 +51,9 @@ mod macos_scroll;
 
 #[cfg(target_os = "macos")]
 pub mod macos_editor;
+
+#[cfg(any(target_os = "macos", all(windows, test)))]
+mod macos_local_fill;
 
 // The pixel bridge itself has no AppKit dependency. Exercise its ownership
 // and premultiplied-alpha tests on both desktop build hosts.

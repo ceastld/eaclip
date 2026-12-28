@@ -68,7 +68,6 @@ fn open_local(path: &Path, directory: bool, metadata_only: bool) -> Option<File>
     parent
 }
 
-#[cfg(feature = "fusion")]
 pub(super) fn read_local_image(path: &Path, limit: u64) -> Option<Vec<u8>> {
     use std::io::Read;
     let file = open_local(path, false, false)?;
@@ -109,38 +108,61 @@ fn unavailable() -> String {
     .to_owned()
 }
 
+pub(super) const MAX_PATHS: usize = 50;
+
+/// A picker fixes one type. Finder drops may mix real files and directories.
+pub(super) fn pin_paths(paths: &[String], directory: Option<bool>) -> Result<Vec<File>, String> {
+    if paths.is_empty() || paths.len() > MAX_PATHS {
+        return Err(unavailable());
+    }
+    let mut seen = HashSet::new();
+    let mut handles = Vec::with_capacity(paths.len());
+    for raw in paths {
+        // Preserve the exact spelling. A.txt and a.txt can be different files
+        // on APFS. Reject duplicate entries instead of dropping one.
+        if raw.trim() != raw || raw.contains('\0') || raw.starts_with("//") || !seen.insert(raw) {
+            return Err(unavailable());
+        }
+        let path = Path::new(raw);
+        let handle = match directory {
+            Some(directory) => open_local(path, directory, true),
+            None => open_for_reveal(path, false),
+        }
+        .ok_or_else(unavailable)?;
+        // Path::components strips a trailing slash, but "file/" must never
+        // be stored as an alias of a regular file.
+        if raw.ends_with('/') && !handle.metadata().is_ok_and(|m| m.is_dir()) {
+            return Err(unavailable());
+        }
+        handles.push(handle);
+    }
+    Ok(handles)
+}
+
+pub(super) fn verify_pin(path: &str, handle: &File) -> Result<(), StoreError> {
+    let a = handle.metadata()?;
+    let current = open_local(Path::new(path), a.is_dir(), true)
+        .ok_or_else(|| StoreError::Core(unavailable()))?;
+    let b = current.metadata()?;
+    if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+        return Err(StoreError::Core(unavailable()));
+    }
+    Ok(())
+}
+
 struct Selection {
     items: Vec<FavorRecord>,
     handles: Vec<File>,
-    directory: bool,
 }
 
 impl Selection {
     fn prepare(paths: &[String], directory: bool, parent: Option<String>) -> Result<Self, String> {
-        if paths.is_empty() || paths.len() > 50 {
-            return Err(unavailable());
-        }
-        let mut seen = HashSet::new();
-        let mut items = Vec::with_capacity(paths.len());
-        let mut handles = Vec::with_capacity(paths.len());
-        for path in paths {
-            // Preserve the exact spelling. A.txt and a.txt can be different
-            // files on APFS. Reject duplicate entries instead of dropping one.
-            if path.trim() != path
-                || path.contains('\0')
-                || path.starts_with("//")
-                || !seen.insert(path)
-            {
-                return Err(unavailable());
-            }
-            handles.push(open_local(Path::new(path), directory, true).ok_or_else(unavailable)?);
-            items.push(favor_from_path_kind(path, parent.clone(), true));
-        }
-        Ok(Self {
-            items,
-            handles,
-            directory,
-        })
+        let handles = pin_paths(paths, Some(directory))?;
+        let items = paths
+            .iter()
+            .map(|path| favor_from_path_kind(path, parent.clone(), true))
+            .collect();
+        Ok(Self { items, handles })
     }
 
     fn save(&self, db: &AppStore) -> Result<(), StoreError> {
@@ -148,14 +170,7 @@ impl Selection {
             // A rename, deletion or replacement while waiting for SQLite
             // should roll back the entire batch, including the parent links.
             for (item, handle) in self.items.iter().zip(&self.handles) {
-                let path = Path::new(&item.file_paths[0]);
-                let current = open_local(path, self.directory, true)
-                    .ok_or_else(|| StoreError::Core(unavailable()))?;
-                let a = handle.metadata()?;
-                let b = current.metadata()?;
-                if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
-                    return Err(StoreError::Core(unavailable()));
-                }
+                verify_pin(&item.file_paths[0], handle)?;
             }
             Ok(())
         })
@@ -222,7 +237,6 @@ mod tests {
         tempfile::tempdir_in(root).unwrap()
     }
 
-    #[cfg(feature = "fusion")]
     #[test]
     fn macos_image_reads_respect_limits_and_refuse_cloud_paths_and_links() {
         let root = scratch();

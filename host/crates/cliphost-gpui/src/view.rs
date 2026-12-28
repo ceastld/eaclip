@@ -43,6 +43,10 @@ mod image_ocr;
 #[path = "macos_item.rs"]
 mod macos_item;
 
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+#[path = "macos_finder_drop.rs"]
+pub(crate) mod macos_finder_drop;
+
 #[cfg(all(windows, feature = "fusion"))]
 #[path = "fusion_toolbar.rs"]
 mod fusion_toolbar;
@@ -54,6 +58,10 @@ mod filter_popover;
 
 #[path = "hover_binding.rs"]
 pub(crate) mod hover_binding;
+
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos_hover.rs"]
+pub(crate) mod macos_hover;
 
 #[path = "history_favorite_save.rs"]
 mod history_favorite_save;
@@ -340,6 +348,8 @@ pub struct ClipboardPreview {
     native_stamp: Option<(isize, u64, u64, bool)>,
     #[cfg(windows)]
     native_hover_tickets: hover_binding::HoverBindings,
+    #[cfg(target_os = "macos")]
+    macos_hover: macos_hover::Controller,
     native_drag_over: Option<u64>,
     native_dragging: bool,
     native_suppress_click: Option<Instant>,
@@ -665,6 +675,8 @@ impl ClipboardPreview {
             native_stamp: None,
             #[cfg(windows)]
             native_hover_tickets: hover_binding::HoverBindings::default(),
+            #[cfg(target_os = "macos")]
+            macos_hover: macos_hover::Controller::default(),
             native_drag_over: None,
             native_dragging: false,
             native_suppress_click: None,
@@ -826,6 +838,13 @@ impl ClipboardPreview {
             ._subscriptions
             .push(cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
+                    #[cfg(target_os = "macos")]
+                    {
+                        this.macos_hover.clear();
+                        if let Some(favorites) = &this.favorites {
+                            favorites.read(cx).clear_macos_hover();
+                        }
+                    }
                     this.close_fifo(cx);
                 }
                 // Restoring a minimized window from the Dock can bypass
@@ -852,6 +871,8 @@ impl ClipboardPreview {
     }
 
     fn cancel_native_hover(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.macos_hover.clear();
         #[cfg(windows)]
         {
             if let Some(native) = self.interactions.borrow().as_ref() {
@@ -1134,7 +1155,7 @@ impl ClipboardPreview {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn list_hover_blocked(&self, cx: &gpui::App) -> bool {
         self.exit_pending
             || self.list_overlay_open()
@@ -6408,7 +6429,17 @@ impl ClipboardPreview {
                 }),
             self.snapshot,
             self.window_background.snapshot().is_some(),
-        )
+        );
+        #[cfg(target_os = "macos")]
+        let element = element.when(!self.snapshot && !self.loading && !self.favorites_active
+            && generation == self.generation && !self.list_hover_blocked(cx)
+            && !self.search.read(cx).is_composing(), |element| {
+            element.children(self.model.host().and_then(|host| self.macos_hover.history(
+                host, &row.item, (index, generation, hover_session),
+                self.configuration["clipListImageHoverPreviewEnabled"].as_bool() != Some(false), t,
+            )))
+        });
+        let element = element
         .cursor_pointer()
         .when(self.model.host().is_some() && cfg!(windows), |row| {
             row.on_drag(drag, move |drag: &crate::favorite_drag::ContentDrag, _, window, cx| {
@@ -7583,9 +7614,14 @@ impl Render for ClipboardPreview {
                         </div>
                     }
                         .child(
-                            rsx! {
-                                <div flex_1 min_h_0 relative flex flex_col
-                                    bg={color(&t.background)} />
+                            {
+                                let region = rsx! {
+                                    <div flex_1 min_h_0 relative flex flex_col
+                                        bg={color(&t.background)} />
+                                };
+                                #[cfg(all(target_os = "macos", feature = "fusion"))]
+                                let region = self.finder_history_region(region, color(&t.accent), cx);
+                                region
                             }
                                 .when(self.native_drag_over.is_some(), |list| {
                                     list.border_2().border_color(color(&t.accent))

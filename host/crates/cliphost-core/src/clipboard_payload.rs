@@ -369,7 +369,7 @@ impl Drop for ClipboardMemory {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use macos::prepare_gif_file;
+pub(crate) use macos::{prepare_gif_file, prepare_gif_snapshot};
 
 /// GIF copy carries the original file and the existing QQ/WeChat image format.
 /// Do not include DIB/PNG: consumers might prefer those and flatten animation.

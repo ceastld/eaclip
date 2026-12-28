@@ -31,6 +31,10 @@ pub(crate) mod phrase_snapshot;
 #[path = "macos_favorites.rs"]
 pub(crate) mod macos_favorites;
 
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+#[path = "macos_favorite_drop.rs"]
+mod macos_favorite_drop;
+
 #[path = "favorites_ui.rs"]
 mod view_memory;
 #[path = "favorites_drag_ui.rs"]
@@ -698,6 +702,8 @@ pub struct NativeFavoritesView {
     native_stamp: Option<(isize, u64, u64, bool)>,
     #[cfg(windows)]
     native_hover_tickets: hover_binding::HoverBindings,
+    #[cfg(target_os = "macos")]
+    macos_hover: crate::view::macos_hover::Controller,
     native_dragging: bool,
     native_drag_over: Option<u64>,
     native_suppress_click: Option<Instant>,
@@ -806,7 +812,14 @@ impl NativeFavoritesView {
         self.interactions = Some(shared);
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn clear_macos_hover(&self) {
+        self.macos_hover.clear();
+    }
+
     fn cancel_native_hover(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.macos_hover.clear();
         #[cfg(windows)]
         {
             if let Some(shared) = &self.interactions {
@@ -1131,6 +1144,8 @@ impl NativeFavoritesView {
             native_stamp: None,
             #[cfg(windows)]
             native_hover_tickets: hover_binding::HoverBindings::default(),
+            #[cfg(target_os = "macos")]
+            macos_hover: crate::view::macos_hover::Controller::default(),
             native_dragging: false,
             native_drag_over: None,
             native_suppress_click: None,
@@ -3973,7 +3988,15 @@ impl NativeFavoritesView {
             index + 1 == self.visible.len(),
             false,
             self.window_background_enabled,
-        )
+        );
+        #[cfg(target_os = "macos")]
+        let row = row.when(self.active && !self.loading && !self.blocks_external_navigation()
+            && !self.display_panel && self.menu_lease.is_none() && !self.scrollbar_drag_active()
+            && !self.native_dragging && !self.is_composing(cx), |row| {
+            row.children(self.macos_hover.favorite(self.host.clone(), &item,
+                (index, generation, hover_session), !self.image_hover_disabled, theme))
+        });
+        let row = row
         .cursor_pointer()
         .text_size(px(settings.font_size_px as f32))
         .line_height(relative(metrics.text_line_height))
@@ -4901,8 +4924,13 @@ impl Render for NativeFavoritesView {
                 }
                     .when(self.memory.layout.has_sidebar(), |body| body.child(sidebar))
                     .child(
-                        rsx! {
-                            <div flex_1 min_w_0 min_h_0 flex flex_col />
+                        {
+                            let region = rsx! {
+                                <div flex_1 min_w_0 min_h_0 flex flex_col />
+                            };
+                            #[cfg(all(target_os = "macos", feature = "fusion"))]
+                            let region = self.finder_favorite_region(region, color(&t.accent), cx);
+                            region
                         }
                             .on_drag_move(cx.listener(|this, event: &gpui::DragMoveEvent<ContentDrag>, window, _cx| {
                                 if !event.bounds.contains(&event.event.position) { return; }
