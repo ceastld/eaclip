@@ -36,24 +36,25 @@ internal static class Packages
         try { types = host.GetTypes(); }
         catch (ReflectionTypeLoadException ex) { types = ex.Types.OfType<Type>().ToArray(); }
         var lookup = ResolveLookup(types);
-        return Task.Run(async () =>
+        // Start FindPackage off the dispatcher so the synchronous install entry
+        // can wait for it even when called from Quicker's UI thread.
+        var call = Task.Run(() => lookup.Invoke(null, new object[] { name, minimum }));
+        var task = (Task)call.GetAwaiter().GetResult()!;
+        task.GetAwaiter().GetResult();
+
+        static object? Get(object? obj, string key) => obj?.GetType().GetProperty(key)?.GetValue(obj);
+        var response = Get(task, "Result");
+        var data = Get(response, "Data");
+        if (Get(response, "IsSuccess") is not true || data == null
+            || Get(data, "RunAsAdmin") is true || !string.IsNullOrWhiteSpace(Get(data, "InstallCommand") as string))
+            throw new InvalidDataException("Quicker did not return a passive EaClip package.");
+        return new Offer
         {
-            var task = (Task)lookup.Invoke(null, new object[] { name, minimum })!;
-            await task.ConfigureAwait(false);
-            object? Get(object? obj, string key) => obj?.GetType().GetProperty(key)?.GetValue(obj);
-            var response = Get(task, "Result");
-            var data = Get(response, "Data");
-            if (Get(response, "IsSuccess") is not true || data == null
-                || Get(data, "RunAsAdmin") is true || !string.IsNullOrWhiteSpace(Get(data, "InstallCommand") as string))
-                throw new InvalidDataException("Quicker did not return a passive EaClip package.");
-            return new Offer
-            {
-                Name = Get(data, "Name") as string ?? "",
-                Version = Get(data, "Version") as string ?? "",
-                Size = Convert.ToInt64(Get(data, "FileSize")),
-                Links = (Get(data, "DownloadLinks") as IEnumerable<string>)?.ToArray() ?? Array.Empty<string>()
-            };
-        }).GetAwaiter().GetResult();
+            Name = Get(data, "Name") as string ?? "",
+            Version = Get(data, "Version") as string ?? "",
+            Size = Convert.ToInt64(Get(data, "FileSize")),
+            Links = (Get(data, "DownloadLinks") as IEnumerable<string>)?.ToArray() ?? Array.Empty<string>()
+        };
     }
 
     internal static MethodInfo ResolveLookup(IEnumerable<Type> types) =>

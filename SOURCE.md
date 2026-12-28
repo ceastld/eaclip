@@ -6,7 +6,7 @@
 
 需要 Rust 1.91.0、Visual Studio C++ Build Tools / Windows SDK 和 PowerShell 7。
 
-可选的 Windows 启动器在 [EaClip.Quicker](quicker/README.md) 中独立维护。运行 `pwsh ./quicker/build.ps1` 可编译 Quicker V1、V2 依赖并执行隔离测试。构建主程序无需安装 Quicker SDK。
+Quicker V1、V2 启动器的[构建和测试](quicker/README.md#构建和测试)在 `quicker/` 中独立维护。运行 `pwsh ./quicker/build.ps1 -Check` 查看 SDK 和两套宿主引用，运行 `pwsh ./quicker/build.ps1 -Package` 编译、测试并生成两个本地 ZIP。构建主程序无需安装 Quicker SDK。
 
 ```powershell
 pwsh ./dev-cliphost-gpui.ps1 check

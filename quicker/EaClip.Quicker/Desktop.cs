@@ -73,6 +73,12 @@ internal static class Desktop
         Same(image, development) && health["isDebugConfiguration"]?.Type == JTokenType.Boolean &&
         health.Value<bool>("isDebugConfiguration"));
 
+    private sealed class HostVerb(string line, LaunchContext? context)
+    {
+        [JsonProperty("line")] public readonly string Line = line;
+        [JsonProperty("context")] public readonly LaunchContext? Context = context;
+    }
+
     private static JObject Request(string path, object? body = null)
     {
         using var request = new HttpRequestMessage(body == null ? HttpMethod.Get : HttpMethod.Post, path);
@@ -202,7 +208,7 @@ internal static class Desktop
                     continue;
                 }
                 if (LaunchRequest.NeedsForeground(line)) HostProcess.AllowSetForegroundWindow(ready.Id);
-                Request("/api/host/verb", new { line, context = request.Context });
+                Request("/api/host/verb", new HostVerb(line, request.Context));
             }
         }
         catch { Forget(); throw; }
@@ -228,7 +234,7 @@ internal static class Desktop
                     using var process = Process.GetProcessById(ready.Id);
                     process.Kill();
                 }
-                else Request("/api/clip/chrome", new { kind = "mainHostCommand", command = "exit" });
+                else Request("/api/clip/chrome", new JObject { ["kind"] = "mainHostCommand", ["command"] = "exit" });
                 if (!ready.Exited(10000)) throw new TimeoutException("EaClip 尚未退出，已停止更新。");
                 if (update) EnsureNoInstalledProcess();
                 return true;
