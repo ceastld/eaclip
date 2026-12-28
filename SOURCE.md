@@ -30,6 +30,10 @@ cargo build --locked --release -p cliphost-gpui --bin cliphost-gpui --target x86
 
 [Host Bridge IDL](tools/host-bridge/README.md) 管理 Rust 与 WebView 预览共用的接口名。`frontend/` 提供 UI 设计预览和 Tauri 回退界面，`ui-design/` 提供共享外观和素材。
 
+## macOS 开发验证
+
+Apple Silicon 开发分支使用同一个 GPUI 入口和 RustShot 引擎。原生构建、开发包、权限测试及完整发布前的功能清单见 [macOS 适配](host/docs/macos.md)。目前还没有 Mac 正式安装包。
+
 ## 选图收藏的离线验证
 
 在仓库根运行 `node --test tests/omnitrigger-favorite.test.mjs tests/omnitrigger-setup.test.mjs`，检查动作、拒绝路径和离线生成的 ZIP。使用 Node.js 22.2 以上。

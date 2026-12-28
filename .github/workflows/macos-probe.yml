@@ -10,18 +10,18 @@ on:
         description: Apple Silicon runner
         type: choice
         options: [macos-15, macos-26]
-        default: macos-15
+        default: macos-26
 
 permissions:
   contents: read
 
 concurrency:
-  group: macos-probe-${{ github.ref }}
+  group: macos-probe-${{ github.ref }}-${{ inputs.runner || 'macos-26' }}
   cancel-in-progress: true
 
 jobs:
   probe:
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 60
     defaults:
       run:
@@ -139,6 +139,7 @@ jobs:
           cargo test --locked -p cliphost-core --lib -- clip_dedupe::tests:: active_window::tests:: macos_ clipboard_payload::macos::tests:: | tee "$RUNNER_TEMP/core-tests.txt"
           grep -F 'test clip_dedupe::tests::' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_bootstrap_protects_the_entire_application_bundle ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_library_claim_blocks_a_second_process_and_releases_on_exit ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_private_pasteboard_filters_sensitive_stale_and_oversized_text ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'private_text_preserves_unicode_and_refuses_cancelled_or_stale_writes ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'test active_window::tests::last_visible_foreground_skips_except_and_invisible ... ok' "$RUNNER_TEMP/core-tests.txt"
