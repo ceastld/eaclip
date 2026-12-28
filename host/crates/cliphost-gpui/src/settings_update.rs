@@ -11,6 +11,9 @@ use tokio::sync::watch;
 #[path = "update_schedule.rs"]
 mod schedule;
 
+// The current feed serves Windows x64 archives even for checks without installation.
+const IN_APP_UPDATES: bool = !cfg!(target_os = "macos");
+
 static UPDATE_RUNTIME: OnceLock<Arc<UpdateRuntime>> = OnceLock::new();
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +54,26 @@ impl TitlebarUpdate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn opening_about_on_macos_leaves_the_windows_update_service_stopped() {
+        let runtime = Arc::new(UpdateRuntime {
+            state: Mutex::new(UpdateRuntimeState {
+                service: None,
+                busy: false,
+                error: None,
+                prepared: None,
+                awaiting_exit: false,
+            }),
+            executable: PathBuf::new(),
+            data_root: PathBuf::new(),
+            api_port: 0,
+        });
+        runtime.start_initialization();
+        let state = runtime.state.lock().unwrap();
+        assert!(!state.busy && state.service.is_none() && state.error.is_none());
+    }
 
     #[test]
     fn titlebar_only_notifies_for_visible_changes_and_clears_stale_percentages() {
@@ -96,6 +119,9 @@ pub(crate) fn apply_titlebar_update(host: Arc<HostState>, version: &str) {
 
 /// Owned by NativeHost's runtime, independent of whether settings is open.
 pub(crate) async fn run_automatic_update_checks(host: Arc<HostState>) {
+    if !IN_APP_UPDATES {
+        return;
+    }
     let updater = OnceLock::<Arc<UpdateRuntime>>::new();
     schedule::run(
         || {
@@ -176,6 +202,9 @@ impl UpdateRuntime {
     }
 
     fn start_initialization(self: &Arc<Self>) {
+        if !IN_APP_UPDATES {
+            return;
+        }
         let mut state = self.state.lock().unwrap();
         if state.busy || state.service.is_some() {
             return;
@@ -190,7 +219,7 @@ impl UpdateRuntime {
                 executable: runtime.executable.clone(),
                 data_root: runtime.data_root.clone(),
                 api_port: runtime.api_port,
-                allow_install: !cfg!(debug_assertions)
+                allow_install: IN_APP_UPDATES && !cfg!(debug_assertions)
                     && !cliphost_core::NATIVE_ACCEPTANCE_BUILD
                     && !cliphost_core::is_headless()
                     && std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() != Ok("1"),
@@ -224,6 +253,9 @@ impl UpdateRuntime {
         automatic: bool,
         expected_version: Option<&str>,
     ) {
+        if !IN_APP_UPDATES {
+            return;
+        }
         let mut state = self.state.lock().unwrap();
         if state.busy || state.awaiting_exit || (automatic && state.prepared.is_some()) {
             return;
@@ -408,6 +440,9 @@ impl UpdateSettingsPage {
     ) -> Self {
         let runtime = UpdateRuntime::shared(&host);
         let watch = cx.spawn_in(window, async move |this, cx| {
+            if !IN_APP_UPDATES {
+                return;
+            }
             let mut previous = None;
             loop {
                 Timer::after(Duration::from_millis(200)).await;
@@ -471,8 +506,11 @@ impl UpdateSettingsPage {
     pub(super) fn focus_handles(&self) -> Vec<FocusHandle> {
         let snapshot = self.runtime.snapshot();
         let state = self.runtime.state.lock().unwrap();
-        let mut handles = vec![self.check_focus.clone()];
-        if state.installable_version().is_some() {
+        let mut handles = Vec::new();
+        if IN_APP_UPDATES {
+            handles.push(self.check_focus.clone());
+        }
+        if IN_APP_UPDATES && state.installable_version().is_some() {
             handles.push(self.action_focus.clone());
         }
         if !self.leave_locked {
@@ -631,7 +669,9 @@ impl Render for UpdateSettingsPage {
         drop(state);
         let install_allowed = snapshot.as_ref().is_some_and(|s| s.install_allowed);
         let phase = snapshot.as_ref().map_or(UpdatePhase::Idle, |s| s.phase);
-        let status = if awaiting_exit {
+        let status = if !IN_APP_UPDATES {
+            tr("macOS 版暂不支持应用内更新。", "In-app updates are not yet available on macOS.")
+        } else if awaiting_exit {
             tr("正在保存并重启更新…", "Saving and restarting to update…")
         } else if error.is_some() {
             tr(
@@ -677,7 +717,7 @@ impl Render for UpdateSettingsPage {
                 .child(div().h_full().w(relative(progress.unwrap_or(0.12))).bg(color(&t.accent)).rounded_full()))
                 .child(rsx! { <div text_size={px(12.0)} text_color={p.description}>{progress_text}</div> });
         }
-        let mut buttons = rsx! { <div flex flex_wrap items_center gap={px(8.0)} /> }.child(
+        let mut buttons = rsx! { <div flex flex_wrap items_center gap={px(8.0)} /> }.children(IN_APP_UPDATES.then(|| {
             self.button(
                 "settings-update-check",
                 if error.is_some() {
@@ -701,9 +741,9 @@ impl Render for UpdateSettingsPage {
                             this.action(UpdateAction::Check, cx);
                         }
                     }))
-            }),
-        );
-        if available {
+            })
+        }));
+        if IN_APP_UPDATES && available {
             let action = UpdateAction::Apply;
             buttons = buttons.child(
                 self.button(
@@ -821,11 +861,16 @@ impl Render for UpdateSettingsPage {
             s,
             p,
         );
+        let note = if IN_APP_UPDATES {
+            tr("更新替换程序文件，历史、收藏与设置保留在原数据位置。", "Updates replace application files. History, favorites and settings stay in the current data folder.")
+        } else {
+            tr("历史、收藏与设置保存在数据文件夹中。", "History, favorites and settings are stored in the data folder.")
+        };
         rsx! { <div w_full min_w_0 flex_none flex flex_col gap={px(20.0)} text_color={color(&t.text)}>
             {card}
             <div flex flex_col gap={px(8.0)}>
                 {paths}
-                {widgets::note(tr("更新替换程序文件，历史、收藏与设置保留在原数据位置。", "Updates replace application files. History, favorites and settings stay in the current data folder."),p)}
+                {widgets::note(note, p)}
             </div>
         </div> }
     }
