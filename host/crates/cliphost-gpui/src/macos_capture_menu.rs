@@ -5,7 +5,7 @@ use gpui::{actions, App, KeyBinding, Menu, MenuItem, PromptLevel, WindowHandle};
 use rustshot::macos_capture::{self as capture, CaptureError};
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
-actions!(eaclip, [CopyMainDisplay, QuitEaClip]);
+actions!(eaclip, [ShowHistory, CopyMainDisplay, QuitEaClip]);
 
 type MainWindow = WindowHandle<ClipboardPreview>;
 
@@ -22,6 +22,11 @@ fn show_error(handle: MainWindow, error: CaptureError, cx: &mut App) {
 }
 
 pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
+    let clipboard = host.clone();
+    cx.on_action(move |_: &ShowHistory, cx| {
+        clipboard.request_show();
+        cx.activate(true);
+    });
     let busy = Rc::new(Cell::new(false));
     cx.on_action(move |_: &CopyMainDisplay, cx| {
         if busy.replace(true) {
@@ -64,6 +69,7 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     cx.set_menus(vec![Menu {
         name: "EaClip".into(),
         items: vec![
+            MenuItem::action(tr("显示剪贴板历史", "Show Clipboard History"), ShowHistory),
             MenuItem::action(
                 tr("复制主屏幕截图", "Copy Main Display Screenshot"),
                 CopyMainDisplay,

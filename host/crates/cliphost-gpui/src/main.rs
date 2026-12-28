@@ -508,7 +508,16 @@ fn run() -> Result<(), String> {
         _ => None,
     };
     startup_diagnostics::phase("gpui.application.create");
-    Application::new().with_assets(DesignAssets).run(move |cx| {
+    let application = Application::new().with_assets(DesignAssets);
+    #[cfg(target_os = "macos")]
+    if let Some(service) = &running_service {
+        let host = service.state();
+        application.on_reopen(move |cx| {
+            host.request_show();
+            cx.activate(true);
+        });
+    }
+    application.run(move |cx| {
         startup_diagnostics::phase("gpui.root_window.create");
         let card_tokens = tokens.clone();
         let bounds = Bounds::centered(
@@ -613,7 +622,7 @@ fn run() -> Result<(), String> {
         startup_diagnostics::phase("gpui.root_window.ready");
         if let Some(service) = &running_service {
             #[cfg(all(target_os = "macos", feature = "fusion"))]
-            if !service.isolated() && !cliphost_core::is_headless() {
+            if !service.isolated() && !cliphost_core::is_headless() && !cliphost_core::NATIVE_ACCEPTANCE_BUILD {
                 macos_capture_menu::install(handle, service.state(), cx);
             }
             #[cfg(windows)]

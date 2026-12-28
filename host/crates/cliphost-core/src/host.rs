@@ -12149,11 +12149,14 @@ impl HostState {
 
     pub fn window_state_dto(&self) -> Value {
         let inner = self.inner.lock();
+        let paused = !inner.config.clip_monitor_on;
+        #[cfg(target_os = "macos")]
+        let paused = paused || !crate::clipboard::macos_text_monitoring();
         json!({
             "host": "clipboard",
             "isPinned": inner.window_pinned,
             "isCollapsed": inner.is_collapsed,
-            "isMonitorPaused": !inner.config.clip_monitor_on,
+            "isMonitorPaused": paused,
             "closeBehavior": inner.ui.close_behavior,
             "showTrayIcon": inner.ui.show_tray_icon,
             "isClipboardEditing": inner.ui.clipboard_editing,

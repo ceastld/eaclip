@@ -319,7 +319,7 @@ impl Default for ClipConfigDto {
             clip_list_custom_appearance: Some(ClipListCustomAppearanceDto::default()),
             enable_edge_hide: false,
             dismiss_behavior: DismissBehavior::default().as_str().into(),
-            enable_no_focus_mode: true,
+            enable_no_focus_mode: !cfg!(target_os = "macos"),
             run_as_administrator: false,
             run_as_administrator_effective: false,
             process_elevated: false,

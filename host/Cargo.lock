@@ -1112,6 +1112,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "blake3",
+ "cc",
  "chrono",
  "cliphost-webdav",
  "fancy-regex 0.19.2",

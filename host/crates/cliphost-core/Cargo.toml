@@ -62,5 +62,8 @@ omnitrigger-browser = { git = "https://github.com/ceastld/omnitrigger-browser", 
 miniz_oxide = "0.9.1"
 serde_json = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
+
 [dev-dependencies]
 moxcms = "0.8.1"

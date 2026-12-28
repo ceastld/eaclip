@@ -482,7 +482,7 @@ impl ClipboardPreview {
             input
         });
         cx.bind_keys([
-            KeyBinding::new("ctrl-f", FocusSearch, Some("ClipPreview")),
+            KeyBinding::new("secondary-f", FocusSearch, Some("ClipPreview")),
             KeyBinding::new("down", Next, Some("ClipPreview")),
             KeyBinding::new("up", Previous, Some("ClipPreview")),
             KeyBinding::new("home", First, Some("ClipPreview")),
@@ -491,7 +491,7 @@ impl ClipboardPreview {
             KeyBinding::new("shift-up", RangePrevious, Some("ClipPreview && !ClipSearchInput")),
             KeyBinding::new("shift-home", RangeFirst, Some("ClipPreview && !ClipSearchInput")),
             KeyBinding::new("shift-end", RangeLast, Some("ClipPreview && !ClipSearchInput")),
-            KeyBinding::new("ctrl-c", Copy, Some("ClipPreview && !ClipSearchInput")),
+            KeyBinding::new("secondary-c", Copy, Some("ClipPreview && !ClipSearchInput")),
             KeyBinding::new("delete", Delete, Some("ClipPreview && !ClipSearchInput")),
             KeyBinding::new("ctrl-p", Pin, Some("ClipPreview && !ClipSearchInput")),
         ]);
@@ -3095,6 +3095,9 @@ impl ClipboardPreview {
     }
 
     fn execute_selected(&mut self, operation: &'static str, cx: &mut Context<Self>) {
+        // On Mac the user pastes explicitly with Cmd+V in the destination app.
+        #[cfg(target_os = "macos")]
+        let operation = if operation == "paste" { "copy" } else { operation };
         self.execute_selected_for_task(operation, None, cx);
     }
 
@@ -3841,6 +3844,28 @@ impl ClipboardPreview {
                 .get(key)
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            // Only the interactive toolbar can opt into pasteboard reads. A
+            // restored preference or a remote host command cannot grant access.
+            #[cfg(target_os = "macos")]
+            if action == "setMonitorPaused" {
+                use cliphost_core::clipboard::{macos_text_monitoring, set_macos_text_monitoring};
+                if !matches!(&self.model, UiModel::Live(service) if !service.isolated())
+                    || cliphost_core::NATIVE_ACCEPTANCE_BUILD || cliphost_core::is_headless()
+                {
+                    return;
+                }
+                set_macos_text_monitoring(!value);
+                if !value && !macos_text_monitoring() {
+                    self.error = Some(tr(
+                        "请复制一段普通文本后重试，或在系统设置中允许 EaClip 访问剪贴板后再开启。",
+                        "Copy some plain text and try again, or allow EaClip pasteboard access in System Settings.",
+                    ).into());
+                    self.window_state = host.window_state_dto();
+                    cx.notify();
+                    return;
+                }
+                self.error = None;
+            }
             self.window_state = host.apply_window_action(action, value);
             cx.notify();
         }
@@ -6867,7 +6892,9 @@ impl Render for ClipboardPreview {
             .child(
                 self.tool_button("pause", if paused { "play" } else { "pause" },
                     color(if paused { &t.warning } else { &t.text_muted }), false, t)
-                    .tooltip(preference_tooltip(if paused { tr("继续记录", "Resume") } else { tr("暂停记录", "Pause") }.into(), t.clone()))
+                    .tooltip(preference_tooltip(if paused && cfg!(target_os = "macos") {
+                        tr("本次运行期间记录新复制的文本", "Record new text copies for this session")
+                    } else if paused { tr("继续记录", "Resume") } else { tr("暂停记录", "Pause") }.into(), t.clone()))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.window_action("setMonitorPaused", "isMonitorPaused", cx)
