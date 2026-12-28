@@ -9253,7 +9253,7 @@ impl HostState {
     }
 
     fn apply_clipboard_mouse_down(&self, x: i32, y: i32, dismiss_outside: bool) {
-        let pinned = {
+        let (pinned, hwnd) = {
             let inner = self.inner.lock();
             if !inner.window_visible
                 || (!inner.no_focus_session_active && !inner.clipboard_focus_refused)
@@ -9261,8 +9261,11 @@ impl HostState {
             {
                 return;
             }
-            inner.window_pinned
+            (inner.window_pinned, inner.host_hwnd)
         };
+        if crate::host_hit_test::native_hover_hit(hwnd, input_companion_cache::input_window_from_point(x, y)) {
+            return;
+        }
         let inside = self.outside_click_hits_host(x, y);
         {
             let mut inner = self.inner.lock();

@@ -982,7 +982,28 @@ impl NativeFavoritesView {
                 event.reject();
                 return;
             };
-            if let Err(error) = event.apply(owner, f64::from(window.scale_factor()), self.dark) {
+            let actions = (event.is_item_image() && raishot_image(&self.visible[index])).then(|| {
+                let view = cx.weak_entity();
+                let owner = Arc::downgrade(&owner);
+                let id = id.to_owned();
+                crate::hover::PreviewActions::new(
+                    self.raishot_available, self.raishot_available, cx,
+                    move |key, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if !owner.upgrade().is_some_and(|owner| owner.is_current())
+                                || !this.active || !this.native_owner_enabled || this.loading
+                                || this.generation != generation || this.native_session != session
+                                || this.native_stamp != Some(this.host.native_clipboard_presentation_stamp())
+                                || !this.visible.get(index).is_some_and(|item| item.id == id)
+                            {
+                                return;
+                            }
+                            this.run_image_preview_action(id, key, cx);
+                        });
+                    },
+                )
+            });
+            if let Err(error) = event.apply_list(owner, f64::from(window.scale_factor()), self.dark, None, actions) {
                 tracing::debug!(%error, "Hover preview request unavailable");
                 cx.notify();
             }
@@ -2185,6 +2206,23 @@ impl NativeFavoritesView {
             && self.presented_item(id).is_some_and(raishot_image)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn image_tools_available(&self) -> bool {
+        self.raishot_available
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn run_image_preview_action(&mut self, id: String, key: &'static str, cx: &mut Context<Self>) {
+        if !self.accepts_image_draft(&id, cx) || self.native_dragging
+            || self.scrollbar_drag_active() || cx.has_active_drag()
+        {
+            return;
+        }
+        if matches!(key, "copy-only" | "raishot-pin" | "raishot-edit") {
+            self.run_menu_action(id, key, cx);
+        }
+    }
+
     pub(crate) fn image_draft_error(&mut self, error: String, cx: &mut Context<Self>) {
         self.error = Some(error);
         cx.notify();
@@ -2896,6 +2934,10 @@ impl NativeFavoritesView {
         if !self.host.release_native_context_menu(lease) || !self.actions_presented() {
             return;
         }
+        self.run_menu_action(id, key, cx);
+    }
+
+    fn run_menu_action(&mut self, id: String, key: &'static str, cx: &mut Context<Self>) {
         if let Some(mode) = MenuAction::raishot_mode(key) {
             if self.busy || !self.raishot_available || !self.presented_item(&id).is_some_and(raishot_image) {
                 return;

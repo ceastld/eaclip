@@ -24,6 +24,46 @@ pub use content::{
 #[path = "../../../shared/windows/src/hover_popup.rs"]
 mod native_popup;
 
+#[cfg(windows)]
+pub(crate) use native_popup::ImageActions as PreviewActions;
+
+#[cfg(windows)]
+impl PreviewActions {
+    /// Reuse the menu artwork. The popup only needs a coverage mask, so
+    /// changing hover state or advancing a GIF never reparses an SVG.
+    fn icon(key: &str, size: u32) -> Option<Vec<u8>> {
+        use resvg::{tiny_skia, usvg};
+        let svg: &[u8] = match key {
+            "raishot-pin" => include_bytes!("../../../../ui-design/assets/pin.svg"),
+            "copy-only" => include_bytes!("../../../../ui-design/assets/copy.svg"),
+            "raishot-edit" => include_bytes!("../../../../ui-design/assets/edit.svg"),
+            _ => return None,
+        };
+        let tree = usvg::Tree::from_data(svg, &usvg::Options::default()).ok()?;
+        let mut pixmap = tiny_skia::Pixmap::new(size, size)?;
+        let scale = size as f32 / tree.size().width();
+        resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+        Some(pixmap.pixels().iter().map(|pixel| pixel.alpha()).collect())
+    }
+
+    /// The native popup lives on its own thread. Keep the original row's
+    /// callback on GPUI and drop it when the preview is replaced or dismissed.
+    pub(crate) fn new(
+        pin: bool,
+        edit: bool,
+        cx: &mut gpui::App,
+        handler: impl FnOnce(&'static str, &mut gpui::App) + 'static,
+    ) -> Self {
+        let (reply, mut receiver) = tokio::sync::mpsc::channel(1);
+        cx.spawn(async move |cx| {
+            if let Some(key) = receiver.recv().await {
+                let _ = cx.update(|cx| handler(key, cx));
+            }
+        }).detach();
+        Self { pin, edit, reply, icon: Self::icon }
+    }
+}
+
 use cliphost_core::HostState;
 use serde_json::{json, Value};
 use std::{
@@ -93,6 +133,8 @@ pub enum CardCommand {
         anchor: [i32; 4],
         /// Physical bounds to avoid for transparent owners such as menus.
         beside: Option<[i32; 4]>,
+        /// In a split list, prefer the outside edge of the source column.
+        preferred_right: Option<bool>,
         scale: f64,
         dark: bool,
         /// A warm switch replaces visible content in place.
@@ -119,6 +161,8 @@ struct ErrorEntry {
 struct State {
     ledger: Ledger,
     errors: VecDeque<ErrorEntry>,
+    #[cfg(windows)]
+    travel: hover_state::PointerTravel,
 }
 struct Inner {
     state: Mutex<State>,
@@ -273,6 +317,19 @@ impl HoverOwner {
         }
         #[cfg(windows)]
         {
+            self.schedule_list(request, beside, None, None)
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn schedule_list(
+        &self,
+        request: Request,
+        beside: Option<[f64; 4]>,
+        preferred_right: Option<bool>,
+        actions: Option<PreviewActions>,
+    ) -> Result<Option<Ticket>, String> {
+        {
             let anchor = capture_anchor(self.binding.owner.hwnd, &request)?;
             let beside = beside.map(|bounds| {
                 capture_anchor(self.binding.owner.hwnd, &Request {
@@ -292,9 +349,14 @@ impl HoverOwner {
                 if scheduled.is_some() {
                     state.errors.retain(|entry| entry.binding != self.binding);
                 }
-                scheduled.map(|(ticket, hide)| (ticket, hide, state.ledger.warm(self.binding, ticket)))
+                scheduled.map(|(ticket, hide)| {
+                    let warm = state.ledger.warm(self.binding, ticket);
+                    let crossing = warm && beside.is_none()
+                        && state.travel.crossing(self.binding.owner.hwnd, started);
+                    (ticket, hide, warm, crossing)
+                })
             };
-            let Some((ticket, hide, warm)) = scheduled else {
+            let Some((ticket, hide, warm, crossing)) = scheduled else {
                 return Ok(None);
             };
             if let Some(hide) = hide {
@@ -316,8 +378,11 @@ impl HoverOwner {
                 });
             }
             self.inner.runtime.spawn(async move {
-                if !warm {
-                    tokio::time::sleep_until(tokio::time::Instant::from_std(started + HOVER_DELAY))
+                // Do not submit a replacement (even a pending decode) while
+                // crossing another row on the way to the visible popup.
+                if !warm || crossing {
+                    let delay = if crossing { hover_state::CROSSING_DELAY } else { HOVER_DELAY };
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(started + delay))
                         .await;
                 }
                 if !inner
@@ -359,9 +424,12 @@ impl HoverOwner {
                             ticket: ticket.id(),
                             anchor,
                             beside,
+                            preferred_right,
                             scale: request.scale,
                             dark: request.dark,
-                            warm,
+                            // The crossing delay already covered the card's
+                            // aim hold. Do not start a second one after it.
+                            warm: warm && !crossing,
                             content,
                         });
                     }
@@ -397,13 +465,13 @@ impl HoverOwner {
                 };
                 let result = inner
                     .native
-                    .request_screen_beside(
+                    .request_with_options(
                         binding.owner.hwnd,
                         request.scale,
                         native,
                         inner.host.clone(),
-                        anchor,
-                        beside,
+                        Some(anchor),
+                        native_popup::ScreenOptions { beside, preferred_right, actions },
                     )
                     .await;
                 if let Err(message) = result {
@@ -754,6 +822,11 @@ unsafe extern "system" fn owner_proc(
     let weak = &*(data as *const Weak<Inner>);
     if let Some(inner) = weak.upgrade() {
         match message {
+            WM_MOUSEMOVE => {
+                let x = lp.0 as i16 as i32;
+                let y = (lp.0 >> 16) as i16 as i32;
+                inner.state.lock().unwrap().travel.record(hwnd.0 as isize, x, y, Instant::now());
+            }
             WM_NCDESTROY => inner.owner_event(hwnd.0 as isize, true),
             WM_SHOWWINDOW if wp.0 == 0 => inner.owner_event(hwnd.0 as isize, true),
             WM_MOVE | WM_SIZE | WM_DPICHANGED | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_KEYDOWN
@@ -772,6 +845,12 @@ unsafe extern "system" fn owner_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn native_image_actions_face_the_list_and_follow_the_displayed_image_across_leave() {
+        native_popup::check_image_actions(PreviewActions::icon);
+    }
+
     #[test]
     fn image_references_preserve_paths_and_ids_as_single_url_components() {
         assert_eq!(

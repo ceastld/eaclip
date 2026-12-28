@@ -270,21 +270,31 @@ unsafe extern "system" fn native_hover_owner_proc(
     DefSubclassProc(hwnd, message, wp, lp)
 }
 
-/// A visible preview includes its own 180ms cursor-leave grace. Only automatic
-/// polling uses this: it must not create fake focus or block explicit dismissal.
+/// A visible preview includes its own cursor-leave grace. During this gap
+/// only automatic dismissal is deferred, an outside click still dismisses.
 pub fn has_visible_native_hover_popup(host: isize) -> bool {
+    visible_native_hover_popup(host).is_some()
+}
+
+/// The hit HWND must match the registered, currently owned popup. Checking
+/// visibility alone would also suppress clicks on other windows or the gap.
+pub(crate) fn native_hover_hit(host: isize, hit: isize) -> bool {
+    hit != 0 && hit != host && visible_native_hover_popup(host) == Some(hit)
+}
+
+fn visible_native_hover_popup(host: isize) -> Option<isize> {
     #[cfg(windows)]
     unsafe {
         use windows::{core::w, Win32::{Foundation::HWND, UI::WindowsAndMessaging::{GetPropW, GetWindow, IsWindowVisible, GW_OWNER}}};
-        if host == 0 || window_pid(host) != std::process::id() { return false; }
+        if host == 0 || window_pid(host) != std::process::id() { return None; }
         let popup = GetPropW(HWND(host as *mut _), w!("ClipHost.NativeHoverPreview")).0 as isize;
-        if popup == 0 { return false; }
+        if popup == 0 { return None; }
         let owner = GetWindow(HWND(popup as *mut _), GW_OWNER).map(|h| h.0 as isize).unwrap_or(0);
         return owned_popup_hit(host, popup, owner, IsWindowVisible(HWND(popup as *mut _)).as_bool(),
-            window_pid(popup) == std::process::id());
+            window_pid(popup) == std::process::id()).then_some(popup);
     }
     #[cfg(not(windows))]
-    { let _ = host; false }
+    { let _ = host; None }
 }
 
 /// C# `HostHitTest.IsHostRelatedWindow(hostHwnd, otherHwnd)`.

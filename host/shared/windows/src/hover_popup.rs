@@ -46,6 +46,22 @@ mod video;
 mod video_player;
 #[cfg(windows)]
 pub use win::Service;
+#[cfg(windows)]
+#[path = "hover_actions.rs"]
+mod actions;
+#[cfg(windows)]
+pub(crate) use actions::ImageActions;
+#[cfg(all(windows, test))]
+pub(crate) use win::tests::check_image_actions;
+
+/// Trusted in-process presentation options, outside the WebView request.
+#[cfg(windows)]
+#[derive(Default)]
+pub(crate) struct ScreenOptions {
+    pub beside: Option<[i32; 4]>,
+    pub preferred_right: Option<bool>,
+    pub actions: Option<ImageActions>,
+}
 #[cfg(not(windows))]
 pub struct Service;
 #[cfg(not(windows))]
@@ -67,7 +83,7 @@ impl Service {
 
 #[cfg(windows)]
 mod win {
-    use super::{surface::Surface, Request};
+    use super::{actions::ActionStrip, surface::Surface, Request, ScreenOptions};
     use std::{
         collections::{HashMap, HashSet, VecDeque},
         future::Future,
@@ -158,6 +174,8 @@ mod win {
         anchor: RECT,
         /// Painted menu columns may occupy only part of a transparent owner.
         beside: Option<RECT>,
+        preferred_right: Option<bool>,
+        actions: Option<super::ImageActions>,
         scale: f64,
         generation: u64,
         glide: bool,
@@ -222,6 +240,7 @@ mod win {
         scrolled: Option<Instant>,
         pressed_link: Option<(u64, String)>,
         pressed_video: Option<u64>,
+        strip: Option<ActionStrip>,
         video_revision: u64,
         /// Warm switch: started, from and to window positions.
         glide: Option<(Instant, (i32, i32), (i32, i32))>,
@@ -236,6 +255,7 @@ mod win {
                 video.player.stop();
             }
             self.shown = None;
+            self.strip = None;
             self.pressed_link = None;
             self.pressed_video = None;
         }
@@ -315,7 +335,12 @@ mod win {
     fn shown_valid(shared: &Shared, generation: u64) -> bool {
         let state = shared.control.lock().unwrap();
         !state.closed
-            && (state.generation == generation || state.keep_floor.is_some_and(|floor| generation <= floor))
+            && (state.generation == generation
+                || state.keep_floor.is_some_and(|floor| generation <= floor)
+                // A timer/animation may paint after the owner posts Leave
+                // but before UPDATE retickets this same visible content.
+                || matches!(state.pending, Some(Pending::Leave { previous_generation, .. })
+                    if previous_generation == generation))
     }
     fn motion_enabled() -> bool {
         let mut enabled = windows::Win32::Foundation::BOOL(1);
@@ -704,7 +729,7 @@ mod win {
             request: Request,
             host: cliphost_core::HostState,
         ) -> Result<(), String> {
-            self.request_inner(owner, scale, request, host, None, None).await
+            self.request_with_options(owner, scale, request, host, None, ScreenOptions::default()).await
         }
 
         /// GPUI captures the client-to-screen anchor on the owning UI thread
@@ -717,7 +742,7 @@ mod win {
             host: cliphost_core::HostState,
             anchor: [i32; 4],
         ) -> Result<(), String> {
-            self.request_inner(owner, scale, request, host, Some(anchor), None).await
+            self.request_with_options(owner, scale, request, host, Some(anchor), ScreenOptions::default()).await
         }
 
         /// Keep the native owner for lifetime and input routing, while placing
@@ -731,7 +756,8 @@ mod win {
             anchor: [i32; 4],
             beside: Option<[i32; 4]>,
         ) -> Result<(), String> {
-            self.request_inner(owner, scale, request, host, Some(anchor), beside).await
+            self.request_with_options(owner, scale, request, host, Some(anchor),
+                ScreenOptions { beside, ..Default::default() }).await
         }
 
         /// Decode into the shared cache during the hover delay so the preview
@@ -757,16 +783,17 @@ mod win {
                 store_cache(&mut shared.cache.lock().unwrap(), key, &Arc::new(image));
             }).await;
         }
-        async fn request_inner(
+        pub(crate) async fn request_with_options(
             &self,
             owner: isize,
             scale: f64,
             request: Request,
             host: cliphost_core::HostState,
             captured_anchor: Option<[i32; 4]>,
-            captured_beside: Option<[i32; 4]>,
+            options: ScreenOptions,
         ) -> Result<(), String> {
-            let beside = captured_beside.map(|[left, top, right, bottom]| {
+            let ScreenOptions { beside, preferred_right, actions } = options;
+            let beside = beside.map(|[left, top, right, bottom]| {
                 if right <= left || bottom <= top {
                     return Err("Invalid captured hover menu bounds".to_owned());
                 }
@@ -862,6 +889,8 @@ mod win {
                     owner,
                     anchor,
                     beside,
+                    preferred_right,
+                    actions: None,
                     scale,
                     generation,
                     glide: request.keep, side_lock: request.side_lock,
@@ -915,6 +944,7 @@ mod win {
                 if state.generation != generation { return Ok(()); }
                 state.pending = Some(Pending::Show(Presentation {
                     content: Arc::new(content), owner, anchor, beside, scale, generation, glide: request.keep, side_lock: request.side_lock,
+                    preferred_right, actions: None,
                 }));
                 drop(state);
                 return self.wake();
@@ -992,6 +1022,8 @@ mod win {
                 owner,
                 anchor,
                 beside,
+                preferred_right,
+                actions,
                 scale,
                 generation,
                 glide: request.keep, side_lock: request.side_lock,
@@ -1140,6 +1172,12 @@ mod win {
     fn default_right(rooms: (i32, i32), scale: f64) -> bool {
         f64::from(rooms.0) >= COMFORT_DIP * scale || rooms.0 >= rooms.1
     }
+    /// History and favorites share a window. Prefer the near outer edge
+    /// even on a warm switch, unless it would leave too little usable room.
+    fn column_right(rooms: (i32, i32), scale: f64, prefer_right: bool) -> bool {
+        let (near, far) = if prefer_right { rooms } else { (rooms.1, rooms.0) };
+        if f64::from(near) < USABLE_DIP * scale && near < far { !prefer_right } else { prefer_right }
+    }
     fn side_at(owner: RECT, work: RECT, gap: i32, right: bool) -> Option<ImageSide> {
         let (edge, width) = if right {
             let edge = (owner.right + gap).max(work.left);
@@ -1273,6 +1311,7 @@ mod win {
                     render.leaving = Some(Instant::now());
                     render.pressed_link = None;
                     render.pressed_video = None;
+                    if let Some(strip) = &mut render.strip { strip.pressed = None; }
                     drop(render);
                     // The retained content now belongs to this leave ticket;
                     // refresh the paint/hit generation together.
@@ -1304,7 +1343,8 @@ mod win {
                 }
                 let work = info.rcWork;
                 let shadow = super::style::shadow_padding(show.scale);
-                let content_pad = (if show.content.media_dimensions().is_some() { 12.0 } else { 10.0 }
+                let content_pad = (if show.actions.is_some() { 3.0 }
+                    else if show.content.media_dimensions().is_some() { 12.0 } else { 10.0 }
                     * show.scale).round() as i32;
                 let pad = content_pad + shadow;
                 let px = (14.0 * show.scale).round() as i32;
@@ -1320,7 +1360,21 @@ mod win {
                     .flatten()
                     .filter(|(owner, _)| *owner == show.owner)
                     .map(|(_, right)| right);
-                let side = if let Some((image_width, image_height)) = show.content.media_dimensions() {
+                let mut avoid = show.beside;
+                let side = if let Some(prefer_right) = show.preferred_right {
+                    let Some(owner) = placement_owner(&show) else {
+                        clear_presentation(hwnd, ui);
+                        return;
+                    };
+                    avoid = Some(owner);
+                    let right = column_right(side_rooms(owner, work, gap), show.scale, prefer_right);
+                    let Some(side) = side_at(owner, work, gap, right).filter(|side| side.width > 2 * pad) else {
+                        clear_presentation(hwnd, ui);
+                        return;
+                    };
+                    max_w = max_w.min(side.width);
+                    Some(side)
+                } else if let Some((image_width, image_height)) = show.content.media_dimensions() {
                     let Some(owner) = placement_owner(&show) else {
                         clear_presentation(hwnd, ui);
                         return;
@@ -1359,7 +1413,12 @@ mod win {
                     max_w = max_w.min(side.width);
                     Some(side)
                 } else { None };
-                let (width, height, image_size, max_offset) =
+                let mut strip = show.actions.as_ref().and_then(|actions|
+                    ActionStrip::new(actions, show.scale, (max_w - 2 * pad, max_h - 2 * pad)));
+                let strip_w = strip.as_ref().map_or(0, |s| s.width);
+                let strip_h = strip.as_ref().map_or(0, |s| s.height);
+                max_w -= strip_w;
+                let (width, height, image_size, image_height, max_offset) =
                     if let Some((image_width, image_height)) = show.content.media_dimensions() {
                         let Some((caption_width, caption_height)) = measure_image_caption(&show.content,
                             (max_w - 2 * pad).max(1), px, &mut ui.surface.lock().unwrap()) else {
@@ -1378,7 +1437,8 @@ mod win {
                         let h = (image_height as f64 * ratio).round().max(1.0) as i32;
                         // Keep the measured caption width even for a small or
                         // height-limited image, so drawing cannot wrap it again.
-                        (w.max(caption_width) + 2 * pad, h + 2 * pad + meta, (w, h), 0)
+                        (w.max(caption_width) + 2 * pad + strip_w,
+                            (h + meta).max(strip_h) + 2 * pad, (w, h), h + meta, 0)
                     } else {
                         let max_width = max_w.min((520.0 * show.scale) as i32);
                         let (body_width, measured) =
@@ -1390,7 +1450,7 @@ mod win {
                             );
                         let width = body_width + 2 * pad;
                         let height = (measured + 2 * pad).min(max_h).max(2 * pad + px);
-                        (width, height, (0, 0), (measured - height + 2 * pad).max(0))
+                        (width, height, (0, 0), 0, (measured - height + 2 * pad).max(0))
                     };
                 // Tests pause after real layout and before native publication.
                 #[cfg(test)]
@@ -1451,10 +1511,21 @@ mod win {
                 };
                 let owner = show.owner;
                 let generation = show.generation;
+                if let Some(strip) = &mut strip {
+                    let mut cursor = POINT::default();
+                    let aim_y = if GetCursorPos(&mut cursor).is_ok() && contains(show.anchor, cursor) {
+                        cursor.y
+                    } else {
+                        show.anchor.top + (show.anchor.bottom - show.anchor.top) / 2
+                    };
+                    strip.position(side.as_ref().is_some_and(|side| side.right), RECT {
+                        left: pad, top: pad, right: width - pad, bottom: height - pad,
+                    }, image_height, aim_y - y);
+                }
                 let mut from = RECT::default();
                 let glide = (show.glide && IsWindowVisible(hwnd).as_bool() && motion_enabled()
                     && GetWindowRect(hwnd, &mut from).is_ok() && (from.left, from.top) != (x, y)
-                    && beside_glide_safe(show.beside, from, (x, y), width))
+                    && beside_glide_safe(avoid, from, (x, y), width))
                     .then(|| (Instant::now(), (from.left, from.top), (x, y)));
                 let fade = (show.glide && IsWindowVisible(hwnd).as_bool() && motion_enabled())
                     .then(Instant::now);
@@ -1472,6 +1543,7 @@ mod win {
                     scrolled: None,
                     pressed_link: None,
                     pressed_video: None,
+                    strip,
                     video_revision: 0,
                     glide,
                     fade,
@@ -1589,6 +1661,42 @@ mod win {
     fn mouse_point(lp: LPARAM) -> POINT {
         POINT { x: lp.0 as i16 as i32, y: (lp.0 >> 16) as i16 as i32 }
     }
+    unsafe fn image_action_at(hwnd: HWND, ui: &Ui, point: POINT) -> Option<&'static str> {
+        let render = ui.render.lock().unwrap();
+        let key = render.strip.as_ref()?.hit(point)?;
+        let show = render.shown.as_ref()?;
+        (current(&ui.shared, show.generation) && IsWindowVisible(hwnd).as_bool()
+            && IsWindowVisible(handle(show.owner)).as_bool()).then_some(key)
+    }
+
+    unsafe fn image_mouse(hwnd: HWND, ui: &Ui, message: u32, point: POINT) {
+        let hit = image_action_at(hwnd, ui, point);
+        let mut render = ui.render.lock().unwrap();
+        let Some(strip) = &mut render.strip else { return; };
+        let changed = !strip.expanded || strip.hot != hit;
+        strip.expanded = true;
+        strip.hot = hit;
+        let mut clicked = None;
+        match message {
+            WM_LBUTTONDOWN => strip.pressed = hit,
+            WM_LBUTTONUP => {
+                if strip.pressed.take() == hit { clicked = hit; }
+            }
+            WM_MOUSEMOVE if !changed => return,
+            _ => {}
+        }
+        if let (Some(key), Some(show)) = (clicked, &render.shown) {
+            // A leave retickets the displayed image. A replacement or a
+            // forced hide must invalidate a pending press before dispatch.
+            if let Some(actions) = &show.actions {
+                if current(&ui.shared, show.generation) {
+                    let _ = actions.reply.try_send(key);
+                }
+            }
+        }
+        drop(render);
+        draw(hwnd, ui, HDC::default());
+    }
     unsafe fn video_at(hwnd: HWND, ui: &Ui, point: POINT) -> Option<(u64, Arc<super::video_player::Player>)> {
         if !IsWindowVisible(hwnd).as_bool() { return None; }
         let render = ui.render.lock().unwrap();
@@ -1640,16 +1748,22 @@ mod win {
             let video_snapshot = show.content.video.as_ref().map(|video| video.player.snapshot());
             let mut surface = ui.surface.lock().unwrap();
             let px = (14.0 * show.scale).round() as i32;
+            let pad = render.pad;
+            let body = render.strip.as_ref().map_or(RECT {
+                left: pad, top: pad, right: bounds.right - pad, bottom: bounds.bottom - pad,
+            }, |strip| strip.image);
+            let image_frame = render.strip.as_ref().map(|_| [body.left, body.top, body.right, body.bottom]);
             let Ok(buffer) = surface.prepare_frame(bounds.right, bounds.bottom, px,
-                show.scale, show.content.dark) else {
+                show.scale, show.content.dark, image_frame) else {
+                // Never leave new hit targets over the previously published bitmap.
+                if dc.is_invalid() {
+                    drop(surface);
+                    drop(render);
+                    clear_presentation(hwnd, ui);
+                }
                 return;
             };
-            let pad = render.pad;
-            let content_bounds = RECT {
-                left: pad, top: pad, right: bounds.right - pad, bottom: bounds.bottom - pad,
-            };
-            let _ = IntersectClipRect(buffer, content_bounds.left, content_bounds.top,
-                content_bounds.right, content_bounds.bottom);
+            let _ = IntersectClipRect(buffer, body.left, body.top, body.right, body.bottom);
             SetBkMode(buffer, TRANSPARENT);
             SetTextColor(
                 buffer,
@@ -1680,7 +1794,7 @@ mod win {
                 let _ = SetBrushOrgEx(buffer, 0, 0, None);
                 StretchDIBits(
                     buffer,
-                    (bounds.right - render.image_size.0) / 2,
+                    (body.left + body.right - render.image_size.0) / 2,
                     pad,
                     render.image_size.0,
                     render.image_size.1,
@@ -1715,10 +1829,10 @@ mod win {
                 pad - render.offset
             };
             let mut rect = RECT {
-                left: pad,
+                left: body.left,
                 top,
-                right: bounds.right - pad,
-                bottom: bounds.bottom - pad + render.max_offset,
+                right: body.right,
+                bottom: body.bottom + render.max_offset,
             };
             // An image without metadata has no text box; don't pass its inverted
             // rectangle to DrawTextW (DT_WORDBREAK can hang on it).
@@ -1730,11 +1844,14 @@ mod win {
                     surface.draw_text(&text(line), &mut line_rect, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 }
             } else if !show.content.text.is_empty() && !surface.draw_links(&show.content.text,
-                bounds, rect, content_bounds, px, show.content.dark, show.generation, show.content.truncated) {
+                bounds, rect, body, px, show.content.dark, show.generation, show.content.truncated) {
                 surface.draw_text(&show.content.text, &mut rect, TEXT_FLAGS);
             }
 
-            surface.finish_content(content_bounds);
+            surface.finish_content(body);
+            if let Some(strip) = &render.strip {
+                surface.draw_actions(strip, show.content.dark);
+            }
             if show.content.image.is_none() && render.max_offset > 0 {
                 if let Some(scrolled) = render.scrolled {
                     let (shown, _) = super::style::scrollbar_visibility(
@@ -1851,19 +1968,24 @@ mod win {
                     let mut point = POINT::default();
                     if GetCursorPos(&mut point).is_ok() {
                         let _ = ScreenToClient(hwnd, &mut point);
-                        let cursor = if link_at(hwnd, ui, point).is_some() || video_at(hwnd, ui, point).is_some() { IDC_HAND } else { IDC_ARROW };
+                        let cursor = if image_action_at(hwnd, ui, point).is_some()
+                            || link_at(hwnd, ui, point).is_some() || video_at(hwnd, ui, point).is_some()
+                        { IDC_HAND } else { IDC_ARROW };
                         if let Ok(cursor) = LoadCursorW(None, cursor) {
                             SetCursor(cursor);
                             return LRESULT(1);
                         }
                     }
                 }
+                WM_MOUSEMOVE => image_mouse(hwnd, ui, message, mouse_point(lp)),
                 WM_LBUTTONDOWN => {
+                    image_mouse(hwnd, ui, message, mouse_point(lp));
                     press_video(hwnd, ui, mouse_point(lp));
                     press_link(hwnd, ui, mouse_point(lp));
                     return LRESULT(0);
                 }
                 WM_LBUTTONUP => {
+                    image_mouse(hwnd, ui, message, mouse_point(lp));
                     release_video(hwnd, ui, mouse_point(lp));
                     release_link(hwnd, ui, mouse_point(lp));
                     return LRESULT(0);
@@ -1872,6 +1994,11 @@ mod win {
                     let mut render = ui.render.lock().unwrap();
                     render.pressed_link = None;
                     render.pressed_video = None;
+                    if let Some(strip) = &mut render.strip {
+                        strip.pressed = None;
+                        drop(render);
+                        draw(hwnd, ui, HDC::default());
+                    }
                 }
                 WM_PAINT => {
                     paint(hwnd, ui);
@@ -1889,6 +2016,7 @@ mod win {
                         let mut render = ui.render.lock().unwrap();
                         render.pressed_link = None;
                         render.pressed_video = None;
+                        if let Some(strip) = &mut render.strip { strip.pressed = None; }
                         let changed = render.scroll(delta);
                         if changed {
                             // Keep a visible bar steady; restart fade-in only from hidden.
@@ -1939,10 +2067,16 @@ mod win {
                                 || IsChild(host, hit).as_bool()
                                 || GetAncestor(hit, GA_ROOT) == host);
                         let in_popup = contains(rect, point) && hit == hwnd;
+                        let in_gap = render.strip.as_ref().is_some_and(|strip| strip.in_gap(POINT {
+                            x: point.x - rect.left, y: point.y - rect.top,
+                        }));
+                        // Keep the owner alive until GPUI has captured the
+                        // command. A later preview owns a different channel.
                         if !IsWindowVisible(host).as_bool() || !shown_valid(&ui.shared, show.generation)
+                            || show.actions.as_ref().is_some_and(|a| a.reply.is_closed())
                         {
                             render.leaving = Some(Instant::now() - Duration::from_secs(1));
-                        } else if in_anchor || in_popup {
+                        } else if in_anchor || in_popup || in_gap {
                             render.leaving = None;
                         } else if render.leaving.is_none() {
                             render.leaving = Some(Instant::now());
@@ -1957,6 +2091,12 @@ mod win {
                             let _ = KillTimer(hwnd, 2);
                             let _ = KillTimer(hwnd, 3);
                             let _ = ShowWindow(hwnd, SW_HIDE);
+                        } else if !in_popup && render.strip.as_ref().is_some_and(|s| s.hot.is_some() || s.pressed.is_some()) {
+                            let strip = render.strip.as_mut().unwrap();
+                            strip.hot = None;
+                            strip.pressed = None;
+                            drop(render);
+                            draw(hwnd, ui, HDC::default());
                         }
                     }
                     return LRESULT(0);
@@ -1973,7 +2113,7 @@ mod win {
     }
 
     #[cfg(test)]
-    mod tests {
+    pub(crate) mod tests {
         use super::*;
         use std::io::Cursor;
         fn rect(hwnd: HWND) -> RECT {
@@ -2229,7 +2369,24 @@ mod win {
             second: Owner,
             _data: tempfile::TempDir,
         }
+        struct Dispatcher<'a> { fixture: &'a LeaveFixture, proc: isize, data: isize }
+        impl Drop for Dispatcher<'_> {
+            fn drop(&mut self) { unsafe {
+                let hwnd = self.fixture.popup.0;
+                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, self.proc);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, self.data);
+            } }
+        }
         impl LeaveFixture {
+            // Install the real dispatcher on this cloaked test window only.
+            unsafe fn dispatcher(&self) -> Dispatcher<'_> {
+                let hwnd = self.popup.0;
+                Dispatcher {
+                    fixture: self,
+                    data: SetWindowLongPtrW(hwnd, GWLP_USERDATA, &self.ui as *const Ui as isize),
+                    proc: SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wndproc as *const () as isize),
+                }
+            }
             fn new() -> Self {
                 std::env::set_var("CLIPHOST_TAURI_HEADLESS", "1");
                 let audit = std::env::var_os("CLIPHOST_HOVER_TEST_AUDIT_DIR")
@@ -2333,6 +2490,7 @@ mod win {
             let owner = fixture.first.0.0 as isize;
             fixture.leave(owner, 2, false);
             fixture.leave(owner, 3, false);
+            unsafe { draw(fixture.popup.0, &fixture.ui, HDC::default()); }
             unsafe { apply(fixture.popup.0, &fixture.ui); }
             {
                 let render = fixture.ui.render.lock().unwrap();
@@ -2548,6 +2706,132 @@ mod win {
             assert!(image_side(owner, work, 400, 8).unwrap().right);
             let owner = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
             assert!(image_side(owner, work, 400, 8).is_none());
+        }
+
+        #[test]
+        fn split_list_previews_prefer_the_source_column_even_when_the_other_side_is_larger() {
+            let work = RECT { left: -1920, top: -100, right: 0, bottom: 980 };
+            let centered = RECT { left: -1380, top: -50, right: -760, bottom: 930 };
+            let rooms = side_rooms(centered, work, 12);
+            assert!(!column_right(rooms, 1.5, false));
+            assert!(column_right(rooms, 1.5, true));
+            assert!(column_right((600, 320), 1.5, false));
+            assert!(!column_right((0, 600), 1.5, true));
+            assert!(!column_right((120, 170), 1.5, true));
+        }
+
+        pub(crate) fn check_image_actions(icon: super::super::actions::IconMask) {
+            let fixture = LeaveFixture::new();
+            let (hwnd, ui) = (fixture.popup.0, &fixture.ui);
+            let owner = fixture.first.0.0 as isize;
+            let file = fixture._data.path().join("action-preview.png");
+            image::RgbaImage::from_fn(320, 200, |x, y| {
+                image::Rgba([40 + (x / 2) as u8, 110 + (y / 2) as u8, 190, 255])
+            }).save(&file).unwrap();
+            fixture.svc.resolver.add_permits(1);
+            unsafe {
+                let _dispatcher = fixture.dispatcher();
+                let mouse = |message, point: POINT| {
+                    let packed = LPARAM(((point.y as u16 as u32) << 16 | point.x as u16 as u32) as isize);
+                    SendMessageW(hwnd, message, WPARAM(0), packed)
+                };
+                assert_eq!(mouse(WM_MOUSEACTIVATE, POINT::default()), LRESULT(MA_NOACTIVATE as isize));
+                let mut info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let monitor = MonitorFromWindow(fixture.first.0, MONITOR_DEFAULTTONEAREST);
+                assert!(GetMonitorInfoW(monitor, &mut info).as_bool());
+                let work = info.rcWork;
+                let mid = (work.left + work.right) / 2;
+                let top = work.top + 80;
+                SetWindowPos(fixture.first.0, None, mid - 80, top, 160, 180, SWP_NOACTIVATE | SWP_NOZORDER).unwrap();
+                for (ticket, right, scale) in [(2, false, 1.0), (4, true, 1.25)] {
+                    let mut next = lifecycle_image_request(&file, ticket);
+                    next.dark = right;
+                    next.side_lock = true;
+                    next.keep = ticket > 2; // Cold history, then a warm switch to favorites.
+                    let (reply, mut results) = tokio::sync::mpsc::channel(1);
+                    let options = ScreenOptions {
+                        beside: None, preferred_right: Some(right),
+                        actions: Some(super::super::ImageActions { pin: true, edit: true, reply, icon }),
+                    };
+                    let x = if right { mid } else { mid - 80 };
+                    test_runtime::block_on(fixture.svc.request_with_options(owner, scale, next,
+                        fixture.host.clone(), Some([x, top, x + 80, top + 80]), options)).unwrap();
+                    apply(hwnd, ui);
+                    let popup = rect(hwnd);
+                    assert!(if right { popup.left > mid + 80 } else { popup.right < mid - 80 });
+                    assert!(ui.render.lock().unwrap().glide.is_none(), "must not glide across the owner");
+                    let (width, height) = (popup.right - popup.left, popup.bottom - popup.top);
+                    let find = |key| {
+                        let render = ui.render.lock().unwrap();
+                        let strip = render.strip.as_ref().unwrap();
+                        let center = render.pad + (17. * scale).round() as i32;
+                        let x = if right { center } else { width - center };
+                        (0..height).filter(|y| strip.hit(POINT { x, y: *y }) == Some(key))
+                            .nth((15. * scale) as usize).map(|y| POINT { x, y })
+                    };
+                    let pin = find("raishot-pin").unwrap();
+                    assert!(find("copy-only").is_none() && find("raishot-edit").is_none());
+                    assert!(image_action_at(hwnd, ui, POINT { x: width / 2, y: height / 2 }).is_none());
+                    let save = |state: &str| {
+                        let Some(dir) = std::env::var_os("CLIPHOST_HOVER_TEST_AUDIT_DIR") else { return; };
+                        let surface = ui.surface.lock().unwrap();
+                        let sample = image::RgbaImage::from_fn(width as u32, height as u32, |x, y| {
+                            let [b, g, r, a] = surface.pixel(x as i32, y as i32);
+                            assert!(r <= a && g <= a && b <= a);
+                            let straight = |c: u8| if a == 0 { 0 } else {
+                                ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)) as u8
+                            };
+                            image::Rgba([straight(r), straight(g), straight(b), a])
+                        });
+                        sample.save(PathBuf::from(&dir).join(format!("image-{state}-{scale}.png"))).unwrap();
+                    };
+                    save("pin");
+                    let gap = {
+                        let render = ui.render.lock().unwrap();
+                        let strip = render.strip.as_ref().unwrap();
+                        let image = strip.image;
+                        let offset = (10. * scale).round() as i32;
+                        let gap = POINT { x: if right { image.left - offset } else { image.right + offset }, y: pin.y };
+                        assert!(strip.in_gap(gap) && strip.hit(gap).is_none());
+                        let surface = ui.surface.lock().unwrap();
+                        assert_eq!(surface.pixel(gap.x, gap.y), [0; 4]);
+                        assert_eq!(surface.pixel(pin.x, height / 2), [0; 4]);
+                        assert_eq!(surface.pixel(image.left - 1, height / 2)[3], 255);
+                        gap
+                    };
+                    if right {
+                        mouse(WM_MOUSEMOVE, POINT { x: width / 2, y: height / 2 });
+                        assert!(find("copy-only").is_some());
+                    }
+                    mouse(WM_MOUSEMOVE, pin);
+                    assert_eq!(ui.render.lock().unwrap().strip.as_ref().unwrap().hot, Some("raishot-pin"));
+                    assert_eq!(find("raishot-pin"), Some(pin));
+                    let (copy, edit) = (find("copy-only").unwrap(), find("raishot-edit").unwrap());
+                    assert!(pin.y < copy.y && copy.y < edit.y);
+                    assert_eq!(ui.surface.lock().unwrap().pixel(gap.x, gap.y), [0; 4]);
+                    save("actions");
+                    mouse(WM_LBUTTONDOWN, pin);
+                    fixture.leave(owner, ticket + 1, false);
+                    apply(hwnd, ui);
+                    mouse(WM_LBUTTONUP, pin);
+                    assert!(results.try_recv().is_err(), "old press survived reticketing");
+                    mouse(WM_LBUTTONDOWN, copy);
+                    mouse(WM_LBUTTONUP, edit);
+                    assert!(results.try_recv().is_err(), "drag between commands fired");
+                    mouse(WM_LBUTTONDOWN, pin);
+                    if right {
+                        fixture.leave(owner, ticket + 2, true);
+                        mouse(WM_LBUTTONUP, pin);
+                        assert!(results.try_recv().is_err(), "force hide must cancel the click");
+                    } else {
+                        mouse(WM_LBUTTONUP, pin);
+                        assert_eq!(results.try_recv().unwrap(), "raishot-pin");
+                    }
+                }
+            }
         }
 
         #[test]
@@ -3010,6 +3294,7 @@ mod win {
                             content: content.clone(), owner: fixture.first.0.0 as isize,
                             anchor: RECT { left: owner_left, top: work.top + 20, right: owner_left + 40, bottom: work.top + 60 },
                             beside: None,
+                            preferred_right: None, actions: None,
                             scale, generation, glide: false, side_lock: false,
                         }));
                         apply(fixture.popup.0, &fixture.ui);
@@ -3108,20 +3393,7 @@ mod win {
                 let previous_dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
                 let fixture = LeaveFixture::new();
                 let hwnd = fixture.popup.0;
-                // Install the real popup dispatcher only on this cloaked,
-                // test-owned window. No desktop mouse or browser is touched.
-                struct Dispatcher { hwnd: HWND, proc: isize, data: isize }
-                impl Drop for Dispatcher {
-                    fn drop(&mut self) { unsafe {
-                        SetWindowLongPtrW(self.hwnd, GWLP_WNDPROC, self.proc);
-                        SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, self.data);
-                    } }
-                }
-                let dispatcher = Dispatcher {
-                    hwnd,
-                    data: SetWindowLongPtrW(hwnd, GWLP_USERDATA, &fixture.ui as *const Ui as isize),
-                    proc: SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wndproc as *const () as isize),
-                };
+                let dispatcher = fixture.dispatcher();
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
                     GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | WS_EX_LAYERED.0 as isize);
                 let foreground = GetForegroundWindow();
@@ -3232,7 +3504,9 @@ mod win {
                         shown: Some(Presentation {
                             content: Arc::new(Content { image: None, video: None, text: text("第一行\n第二行\n第三行"), dark: true, opener: None, truncated: false }),
                             owner: hwnd.0 as isize, anchor: RECT::default(), beside: None, scale: 1.0, generation: 1, glide: false, side_lock: false,
+                            preferred_right: None, actions: None,
                         }),
+                        strip: None,
                         offset: 0, wheel_remainder: 0, max_offset: 60, pad: 18, image_size: (0, 0), leaving: None, frame: 0, animation_started: None, scrolled: None, pressed_link: None, pressed_video: None, video_revision: 0, glide: None, fade: None,
                     }),
                     side_lock: Mutex::new(None),

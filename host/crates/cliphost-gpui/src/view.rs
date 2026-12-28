@@ -131,6 +131,34 @@ enum ClipboardColumn {
     Phrases,
 }
 
+#[cfg(any(windows, test))]
+impl ClipboardColumn {
+    fn preferred_preview_right(self, split: bool) -> Option<bool> {
+        split.then_some(matches!(self, Self::Phrases))
+    }
+
+    fn allows_preview_action(self, key: &str, available: bool, config: &Value) -> bool {
+        match key {
+            "copy-only" => true,
+            "raishot-pin" | "raishot-edit" if available => {
+                // The customizable image menu applies to clipboard history only.
+                matches!(self, Self::Phrases) || !config["imageMenu"][key]
+                    .as_str().is_some_and(|placement| placement.eq_ignore_ascii_case("hidden"))
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct ListHoverTarget {
+    column: ClipboardColumn,
+    index: usize,
+    generation: u64,
+    session: u64,
+}
+
 /// Clip settings surfaced in the footer popover, in the web panel's order.
 const LIST_SETTINGS_KEYS: &[&str] = &[
     "ClipListFontSizePx",
@@ -1046,46 +1074,29 @@ impl ClipboardPreview {
         ))
     }
 
-    fn hover_history(
-        &mut self,
-        index: usize,
-        id: &str,
-        generation: u64,
-        session: u64,
-        event: hover_binding::HoverEvent,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        #[cfg(windows)]
-        {
-            if self.favorites_active
-                || self.loading
-                || generation != self.page_generation
-                || self.generation != generation
-                || session != self.native_session
-                || !self
-                    .page
-                    .rows
-                    .get(index)
-                    .is_some_and(|row| row.item.id == id)
-            {
-                event.reject();
-                return;
-            }
-            self.show_list_hover(event, window, cx);
+    #[cfg(windows)]
+    fn list_hover_current(&self, target: ListHoverTarget, id: &str) -> bool {
+        if self.favorites_active || self.native_session != target.session {
+            return false;
         }
-        #[cfg(not(windows))]
-        let _ = (index, id, generation, session, event, window, cx);
+        match target.column {
+            ClipboardColumn::History => {
+                !self.loading
+                    && target.generation == self.page_generation
+                    && target.generation == self.generation
+                    && self.page.rows.get(target.index).is_some_and(|row| row.item.id == id)
+            }
+            ClipboardColumn::Phrases => {
+                self.phrase_enabled()
+                    && target.generation == self.phrases.content_generation
+                    && self.phrases.rows.get(target.index).is_some_and(|row| row == id)
+            }
+        }
     }
 
     #[cfg(windows)]
-    fn show_list_hover(
-        &self,
-        event: hover_binding::HoverEvent,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.exit_pending
+    fn list_hover_blocked(&self, cx: &gpui::App) -> bool {
+        self.exit_pending
             || self.list_overlay_open()
             || self.menu_lease.is_some()
             || self.favorite_lease.is_some()
@@ -1093,7 +1104,32 @@ impl ClipboardPreview {
             || self.native_dragging
             || cx.has_active_drag()
             || self.scrollbar_drag_active(cx)
-        {
+    }
+
+    #[cfg(windows)]
+    fn preview_action_enabled(&self, column: ClipboardColumn, key: &str, cx: &gpui::App) -> bool {
+        let available = match column {
+            ClipboardColumn::History => self.raishot_available,
+            ClipboardColumn::Phrases => self.favorites.as_ref()
+                .is_some_and(|view| view.read(cx).image_tools_available()),
+        };
+        column.allows_preview_action(key, available, &self.configuration)
+    }
+
+    #[cfg(windows)]
+    fn show_list_hover(
+        &self,
+        target: ListHoverTarget,
+        id: &str,
+        event: hover_binding::HoverEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.list_hover_current(target, id) {
+            event.reject();
+            return;
+        }
+        if self.list_hover_blocked(cx) {
             // A temporary overlay blocks this event without invalidating the
             // controller that will be reused on the next paint.
             event.suppress();
@@ -1104,7 +1140,45 @@ impl ClipboardPreview {
             event.suppress();
             return;
         };
-        if let Err(error) = event.apply(owner, f64::from(window.scale_factor()), self.dark) {
+        let right = target.column.preferred_preview_right(self.phrase_enabled());
+        let actions = event.is_item_image().then(|| {
+            let view = cx.weak_entity();
+            let owner = Arc::downgrade(&owner);
+            let id = id.to_owned();
+            crate::hover::PreviewActions::new(
+                self.preview_action_enabled(target.column, "raishot-pin", cx),
+                self.preview_action_enabled(target.column, "raishot-edit", cx),
+                cx,
+                move |key, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        // A click belongs to the displayed record, even if the
+                        // keyboard selection moved while the pointer crossed over.
+                        if !owner.upgrade().is_some_and(|owner| owner.is_current())
+                            || !this.list_hover_current(target, &id)
+                            || this.list_hover_blocked(cx)
+                            || !this.model.host().is_some_and(|host|
+                                this.native_stamp == Some(host.native_clipboard_presentation_stamp()))
+                            || !this.preview_action_enabled(target.column, key, cx)
+                        {
+                            return;
+                        }
+                        match target.column {
+                            ClipboardColumn::History => {
+                                if this.page.rows[target.index].item.kind == "ImageClipItem" {
+                                    this.run_menu_action(key, vec![id], cx);
+                                }
+                            }
+                            ClipboardColumn::Phrases => {
+                                if let Some(view) = &this.favorites {
+                                    view.update(cx, |view, cx| view.run_image_preview_action(id, key, cx));
+                                }
+                            }
+                        }
+                    });
+                },
+            )
+        });
+        if let Err(error) = event.apply_list(owner, f64::from(window.scale_factor()), self.dark, right, actions) {
             tracing::debug!(%error, "Hover preview request unavailable");
             cx.notify();
         }
@@ -6248,15 +6322,16 @@ impl ClipboardPreview {
             hover_binding,
             Rc::new(move |event, window, cx| {
                 let _ = hover_owner.update(cx, |this, cx| {
-                    this.hover_history(
-                        index,
+                    #[cfg(windows)]
+                    this.show_list_hover(
+                        ListHoverTarget { column: ClipboardColumn::History, index, generation, session: hover_session },
                         &hover_id,
-                        generation,
-                        hover_session,
                         event,
                         window,
                         cx,
-                    )
+                    );
+                    #[cfg(not(windows))]
+                    let _ = (this, &hover_id, generation, hover_session, event, window, cx);
                 });
             }),
         );
@@ -7478,6 +7553,30 @@ fn click_selection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_hover_prefers_the_outside_edge_only_when_split() {
+        use ClipboardColumn::{History, Phrases};
+        assert_eq!(History.preferred_preview_right(false), None);
+        assert_eq!(History.preferred_preview_right(true), Some(false));
+        assert_eq!(Phrases.preferred_preview_right(true), Some(true));
+    }
+
+    #[test]
+    fn list_hover_uses_single_image_tools_and_keeps_copy_without_raishot() {
+        use ClipboardColumn::{History, Phrases};
+        let config = json!({"imageMenu": {"raishot-pin": "hidden", "raishot-edit": "secondary"}});
+        assert!(!History.allows_preview_action("raishot-pin", true, &config));
+        assert!(History.allows_preview_action("raishot-edit", true, &config));
+        assert!(Phrases.allows_preview_action("raishot-pin", true, &config));
+        for column in [History, Phrases] {
+            assert!(column.allows_preview_action("raishot-pin", true, &Value::Null));
+            assert!(column.allows_preview_action("copy-only", false, &config));
+            assert!(!column.allows_preview_action("raishot-edit", false, &config));
+            assert!(!column.allows_preview_action("pin-toggle", true, &config));
+            assert!(!column.allows_preview_action("delete", true, &config));
+        }
+    }
 
     #[test]
     fn image_resource_keys_ignore_theme_layout_and_row_presentation() {

@@ -1275,6 +1275,11 @@ impl HostState {
             inner.window_pinned
         };
         let hit = super::input_companion_cache::input_window_from_point(x, y);
+        // This no-activate popup owns the click. Reacquiring list keyboard
+        // input would retire its preview session between mouse down and up.
+        if crate::host_hit_test::native_hover_hit(inner.host_hwnd, hit) {
+            return;
+        }
         let Some(inside) = self.input_dismiss_relation(inner, inner.host_hwnd, hit) else {
             return;
         };

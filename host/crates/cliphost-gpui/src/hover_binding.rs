@@ -270,11 +270,31 @@ pub(crate) struct HoverEvent {
     selected: Option<Selection>,
 }
 impl HoverEvent {
+    #[cfg(windows)]
+    pub(crate) fn is_item_image(&self) -> bool {
+        use crate::hover::ImageSource::{Favorite, History};
+        matches!(self.selected.as_ref().map(|s| &s.content),
+            Some(Content::Image { source: History(_) | Favorite(_), .. }))
+    }
+
+    #[cfg(windows)]
     pub(crate) fn apply(
         self,
         owner: Arc<HoverOwner>,
         scale: f64,
         dark: bool,
+    ) -> Result<(), String> {
+        self.apply_list(owner, scale, dark, None, None)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn apply_list(
+        self,
+        owner: Arc<HoverOwner>,
+        scale: f64,
+        dark: bool,
+        preferred_right: Option<bool>,
+        actions: Option<crate::hover::PreviewActions>,
     ) -> Result<(), String> {
         let old = {
             let mut state = self.binding.0.borrow_mut();
@@ -290,7 +310,7 @@ impl HoverEvent {
             return Ok(());
         };
         let bounds = selected.bounds;
-        let ticket = owner.schedule(Request {
+        let request = Request {
             anchor: [
                 f64::from(f32::from(bounds.left())),
                 f64::from(f32::from(bounds.top())),
@@ -300,7 +320,8 @@ impl HoverEvent {
             scale,
             dark,
             content: selected.content.clone(),
-        })?;
+        };
+        let ticket = owner.schedule_list(request, None, preferred_right, actions)?;
         if let Some(ticket) = ticket {
             let lease = Lease { owner, ticket };
             let mut state = self.binding.0.borrow_mut();
@@ -605,6 +626,24 @@ mod tests {
             Target::Thumbnail(HoverThumbnailTarget::ImImage(1))
         );
     }
+    #[test]
+    #[cfg(windows)]
+    fn only_item_images_enable_preview_commands() {
+        let mut plan = plan();
+        plan.row_media = Some(Content::Image {
+            source: HoverImageSource::History("source".into()),
+            meta_line: String::new(),
+        });
+        let binding = HoverBinding::new(plan);
+        let epoch = painted(&binding);
+        let at = |x| Some(gpui::point(gpui::px(x), gpui::px(10.)));
+        assert!(binding.change(epoch, at(5.)).unwrap().is_item_image());
+        assert!(!binding.change(epoch, None).unwrap().is_item_image());
+        assert!(!binding.change(epoch, at(25.)).unwrap().is_item_image(), "local image");
+        binding.0.borrow_mut().images_enabled = false;
+        assert!(!binding.change(epoch, at(5.)).unwrap().is_item_image(), "text fallback");
+    }
+
     #[test]
     fn disabling_images_preserves_row_text_and_unpainted_plan_does_not_hit() {
         let binding = HoverBinding::new(plan());

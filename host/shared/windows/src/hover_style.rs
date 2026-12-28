@@ -17,6 +17,7 @@ pub(super) fn draw_frame(
     height: i32,
     scale: f64,
     dark: bool,
+    image: Option<[i32; 4]>,
     pixels: &mut [[u8; 4]],
 ) {
     pixels.fill([0; 4]);
@@ -27,20 +28,25 @@ pub(super) fn draw_frame(
     }
     let scale = valid_scale(scale);
     let padding = shadow_padding(scale) as f64;
-    let left = padding;
-    let top = padding;
-    let right = width as f64 - padding;
-    let bottom = height as f64 - padding;
+    // The image frame encloses only the bitmap and its optional caption.
+    // Keep the remainder of the layered window transparent for the icons.
+    let [left, top, right, bottom] = if let Some([l, t, r, b]) = image {
+        let inset = (3.0 * scale).round();
+        [l as f64 - inset, t as f64 - inset, r as f64 + inset, b as f64 + inset]
+    } else {
+        [padding, padding, width as f64 - padding, height as f64 - padding]
+    };
     if right <= left || bottom <= top {
         return;
     }
-    let radius = (RADIUS_DIP * scale).min((right - left) * 0.5).min((bottom - top) * 0.5);
+    let radius_dip = if image.is_some() { 5.0 } else { RADIUS_DIP };
+    let radius = (radius_dip * scale).min((right - left) * 0.5).min((bottom - top) * 0.5);
     let border = BORDER_DIP * scale;
     let body = if dark { [27, 27, 27, 255] } else { [250, 250, 250, 255] };
     let outline = if dark { [82.0, 75.0, 72.0] } else { [222.0, 216.0, 212.0] };
     let shadow_alpha = if dark { 28.0 / 255.0 } else { 22.0 / 255.0 };
     // Stop inside the margin so every outermost pixel stays fully transparent.
-    let shadow_span = (padding - 0.5).max(0.5);
+    let shadow_span = if image.is_some() { 5.0 * scale } else { (padding - 0.5).max(0.5) };
     let center_x = (left + right) * 0.5;
     let center_y = (top + bottom) * 0.5;
     let half_width = (right - left) * 0.5;
@@ -49,6 +55,7 @@ pub(super) fn draw_frame(
         let cy = y as f64 + 0.5;
         let row = &mut pixels[y * width as usize..(y + 1) * width as usize];
         let (start, end) = opaque_body_span(cy, left, top, right, bottom, radius, border);
+        let (start, end) = (start.min(row.len()), end.min(row.len()));
         row[start..end].fill(body);
         for x in (0..start).chain(end..width as usize) {
             let d = rounded_distance(x as f64 + 0.5, cy, center_x, center_y, half_width, half_height, radius);
@@ -205,7 +212,7 @@ mod tests {
                 let width = (180.0 * scale) as i32;
                 let height = (90.0 * scale) as i32;
                 let mut pixels = vec![[255; 4]; (width * height) as usize];
-                draw_frame(width, height, scale, dark, &mut pixels);
+                draw_frame(width, height, scale, dark, None, &mut pixels);
                 let at = |x: i32, y: i32| pixels[(y * width + x) as usize];
                 assert!(shadow_padding(scale) as f64 >= SHADOW_DIP * scale);
                 for x in 0..width {
@@ -231,7 +238,7 @@ mod tests {
                 let width = (140.0 * scale) as i32;
                 let height = (70.0 * scale) as i32;
                 let mut pixels = vec![[0; 4]; (width * height) as usize];
-                draw_frame(width, height, scale, dark, &mut pixels);
+                draw_frame(width, height, scale, dark, None, &mut pixels);
                 let at = |x: i32, y: i32| pixels[(y * width + x) as usize];
                 let body = if dark { [27, 27, 27, 255] } else { [250, 250, 250, 255] };
                 let border = if dark { [82, 75, 72, 255] } else { [222, 216, 212, 255] };
