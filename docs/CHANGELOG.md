@@ -8,6 +8,11 @@
 
 0.34.7 在安装升级验证中发现兼容性问题，未公开发布。
 
+## [EaClip 0.34.12](https://github.com/ceastld/eaclip/releases/tag/rust-v0.34.12)
+
+- 双栏悬停预览优先从各自的外侧展开。移到图片旁的图标上，可以直接贴图、复制或标注。
+- 区域截图支持多边形选区和多孔自动拼接。详见[完整更新说明](../release-notes/rust-v0.34.12.md)。
+
 ## [EaClip 0.34.11](https://github.com/ceastld/eaclip/releases/tag/rust-v0.34.11)
 
 - 图片工具和视频转 GIF 根据窗口宽度调整布局。时间轴显示 GIF 选区，批量导出和转 PDF 时可查看进度。
