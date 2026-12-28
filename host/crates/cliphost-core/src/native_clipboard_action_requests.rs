@@ -276,7 +276,13 @@ mod tests {
 
     fn fixture(target: isize) -> Fixture {
         crate::clipboard::force_headless(true);
-        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.tmp");
+        // Build the absolute repository scratch path directly. The Mac data
+        // root guard intentionally rejects parent components even in tests.
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .expect("host/crates/cliphost-core is under the repository")
+            .join(".tmp");
         std::fs::create_dir_all(&directory).unwrap();
         let root = tempfile::Builder::new()
             .prefix("native-clipboard-action-")
