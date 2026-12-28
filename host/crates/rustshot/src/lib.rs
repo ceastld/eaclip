@@ -25,6 +25,8 @@ mod region_stitch;
 #[cfg(any(windows, target_os = "macos"))]
 mod seam_alignment;
 #[cfg(any(windows, target_os = "macos"))]
+mod selection_size;
+#[cfg(any(windows, target_os = "macos"))]
 mod shape_draft;
 #[cfg(any(windows, target_os = "macos"))]
 mod stitch;

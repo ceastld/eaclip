@@ -213,6 +213,54 @@ impl Bounds {
     }
 }
 
+// Endpoint constraints are expressed in image pixels, independent of the
+// host's view scale or pointer events.
+pub(crate) fn pen_line_point(anchor: Point, p: Point) -> Point {
+    constrained_line_point(anchor, p, std::f32::consts::PI / 8.)
+}
+pub(crate) fn constrained_line_point(anchor: Point, p: Point, step: f32) -> Point {
+    let (dx, dy) = (p.x - anchor.x, p.y - anchor.y);
+    let angle = (dy.atan2(dx) / step).round() * step;
+    let length = dx.hypot(dy);
+    Point {
+        x: anchor.x + angle.cos() * length,
+        y: anchor.y + angle.sin() * length,
+    }
+}
+pub(crate) fn snap_angle(anchor: Point, p: Point) -> Point {
+    let (dx, dy) = (p.x - anchor.x, p.y - anchor.y);
+    let angle = (dy.atan2(dx) / std::f32::consts::FRAC_PI_4).round() * std::f32::consts::FRAC_PI_4;
+    let length = dx.hypot(dy);
+    Point {
+        x: anchor.x + length * angle.cos(),
+        y: anchor.y + length * angle.sin(),
+    }
+}
+pub(crate) fn aspect_point(anchor: Point, p: Point, ratio: f32, canvas: Option<Rect>) -> Point {
+    let (dx, dy) = (p.x - anchor.x, p.y - anchor.y);
+    let sx = if dx < 0. { -1. } else { 1. };
+    let sy = if dy < 0. { -1. } else { 1. };
+    let mut width = dx.abs().max(dy.abs() * ratio);
+    // 选区仍停在画布边上；标注传入 None，比例吸附可以伸出画布。
+    if let Some(canvas) = canvas {
+        let max_x = if sx < 0. {
+            anchor.x
+        } else {
+            canvas.width as f32 - anchor.x
+        };
+        let max_y = if sy < 0. {
+            anchor.y
+        } else {
+            canvas.height as f32 - anchor.y
+        };
+        width = width.min(max_x).min(max_y * ratio);
+    }
+    Point {
+        x: anchor.x + sx * width,
+        y: anchor.y + sy * width / ratio,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

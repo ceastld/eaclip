@@ -38,29 +38,64 @@ static bool sendFormat(NSPasteboardItem *item, uint8_t format, void *context, Ed
     return sink(context, format, data.bytes, data.length);
 }
 
+static bool readBoard(NSPasteboard *board, NSInteger version, bool html, void *context, EditorSink sink) {
+    if (!board || version < 0 || board.changeCount != version || privateTypes(board.types)) return false;
+    NSArray<NSPasteboardItem *> *items = board.pasteboardItems;
+    if (!items.count || items.count > 4096) return false;
+    for (NSPasteboardItem *item in items) {
+        if (privateTypes(item.types)) return false;
+    }
+    NSPasteboardItem *item = items.firstObject;
+    if (board.changeCount != version || !sendFormat(item, EditorPlain, context, sink) ||
+        board.changeCount != version) return false;
+    if (html || ![item.types containsObject:NSPasteboardTypeString]) {
+        uint8_t format = [item.types containsObject:NSPasteboardTypeHTML] ? EditorHTML : EditorRTF;
+        if (!sendFormat(item, format, context, sink)) return false;
+    }
+    return board.changeCount == version;
+}
+
 bool eaclip_editor_read_paste(bool html, void *context, EditorSink sink) {
     if (!NSThread.isMainThread || !context || !sink) return false;
     @autoreleasepool {
         @try {
             NSPasteboard *board = NSPasteboard.generalPasteboard;
-            if (!board) return false;
-            NSInteger version = board.changeCount;
-            if (version < 0 || privateTypes(board.types)) return false;
-            NSArray<NSPasteboardItem *> *items = board.pasteboardItems;
-            if (!items.count || items.count > 4096) return false;
-            for (NSPasteboardItem *item in items) {
-                if (privateTypes(item.types)) return false;
-            }
-            NSPasteboardItem *item = items.firstObject;
-            if (board.changeCount != version || !sendFormat(item, EditorPlain, context, sink) ||
-                board.changeCount != version) return false;
-            if (html || ![item.types containsObject:NSPasteboardTypeString]) {
-                uint8_t format = [item.types containsObject:NSPasteboardTypeHTML] ? EditorHTML : EditorRTF;
-                if (!sendFormat(item, format, context, sink)) return false;
-            }
-            return board.changeCount == version;
+            return readBoard(board, board.changeCount, html, context, sink);
         } @catch (NSException *exception) {
             return false;
+        }
+    }
+}
+
+// Only a unique private pasteboard, including on setup failure.
+bool eaclip_editor_paste_fixture(uint8_t mode, void *context, EditorSink sink) {
+    @autoreleasepool {
+        NSPasteboard *board = [NSPasteboard pasteboardWithUniqueName];
+        @try {
+            NSPasteboardItem *first = [NSPasteboardItem new];
+            if (mode == 1) {
+                if (![first setData:[@"{\\rtf1\\ansi{\\b bold}}" dataUsingEncoding:NSASCIIStringEncoding]
+                    forType:NSPasteboardTypeRTF]) return false;
+            } else {
+                if (![first setData:[@"原文" dataUsingEncoding:NSUTF16StringEncoding] forType:NSPasteboardTypeString] ||
+                    ![first setData:[@"<i>示例</i>" dataUsingEncoding:NSUTF8StringEncoding] forType:NSPasteboardTypeHTML])
+                    return false;
+            }
+            NSMutableArray *items = [NSMutableArray arrayWithObject:first];
+            if (mode == 2) {
+                NSPasteboardItem *hidden = [NSPasteboardItem new];
+                if (![hidden setData:[NSData data] forType:@"org.nspasteboard.ConcealedType"]) return false;
+                [items addObject:hidden];
+            }
+            [board clearContents];
+            if (![board writeObjects:items]) return false;
+            NSInteger version = board.changeCount;
+            if (mode == 3) [board clearContents];
+            return readBoard(board, version, mode != 4, context, sink);
+        } @catch (NSException *exception) {
+            return false;
+        } @finally {
+            [board releaseGlobally];
         }
     }
 }

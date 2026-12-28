@@ -1,6 +1,9 @@
 //! AppKit owns the frozen image and all edits. The view and the exported crop
 //! use the same top-left, half-open physical pixel coordinates as RustShot.
-use crate::{geometry::Rect, image_tool_geometry::ContentRect};
+use crate::{
+    geometry::{aspect_point, pen_line_point, snap_angle, Point, Rect},
+    image_tool_geometry::ContentRect,
+};
 use std::{ffi::c_void, fmt};
 
 #[repr(C)]
@@ -59,6 +62,73 @@ extern "C" fn rustshot_editor_crop(
         y: r.y.into(),
         width: r.width.into(),
         height: r.height.into(),
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct Endpoint {
+    x: f64,
+    y: f64,
+}
+
+// AppKit supplies original image pixels. Snap a vector relative to zero so
+// precision is independent of the crop origin. Clip the entire ray, not its
+// components, to retain the angle or aspect ratio at a selection boundary.
+#[no_mangle]
+extern "C" fn rustshot_editor_snap(
+    crop: Frame,
+    anchor: Endpoint,
+    pointer: Endpoint,
+    constraint: u32,
+) -> Endpoint {
+    let right = crop.x + crop.width;
+    let bottom = crop.y + crop.height;
+    if !anchor.x.is_finite() || !anchor.y.is_finite() {
+        return Endpoint::default();
+    }
+    if ![crop.x, crop.y, right, bottom, pointer.x, pointer.y]
+        .iter()
+        .all(|v| v.is_finite())
+        || crop.width <= 0.
+        || crop.height <= 0.
+        || crop.width.max(crop.height) > f64::from(u32::MAX)
+        || !(crop.x..=right).contains(&anchor.x)
+        || !(crop.y..=bottom).contains(&anchor.y)
+    {
+        return anchor;
+    }
+    let origin = Point { x: 0., y: 0. };
+    let offset = Point {
+        x: (pointer.x.clamp(crop.x, right) - anchor.x) as f32,
+        y: (pointer.y.clamp(crop.y, bottom) - anchor.y) as f32,
+    };
+    let target = match constraint {
+        1 => pen_line_point(origin, offset),
+        2 => snap_angle(origin, offset),
+        3 => aspect_point(origin, offset, 1., None),
+        _ => return anchor,
+    };
+    // sin(π) and cos(π/2) are not exactly zero in f32. A tiny outward
+    // component at the left or top edge would collapse a full stroke.
+    let epsilon = target.x.abs().max(target.y.abs()) * (4. * f32::EPSILON);
+    let clean = |v: f32| if v.abs() <= epsilon { 0. } else { f64::from(v) };
+    let (dx, dy) = (clean(target.x), clean(target.y));
+    let limit = |start: f64, step: f64, min: f64, max: f64| {
+        if step > 0. {
+            (max - start) / step
+        } else if step < 0. {
+            (min - start) / step
+        } else {
+            1.
+        }
+    };
+    let t = 1_f64
+        .min(limit(anchor.x, dx, crop.x, right))
+        .min(limit(anchor.y, dy, crop.y, bottom));
+    Endpoint {
+        x: (anchor.x + dx * t).clamp(crop.x, right),
+        y: (anchor.y + dy * t).clamp(crop.y, bottom),
     }
 }
 
@@ -266,6 +336,60 @@ mod tests {
     fn quick_save_keeps_existing_files_and_rejects_unsafe_destinations() {
         assert!(install_quick_save(std::path::Path::new("./relative")).is_err());
         assert!(unsafe { rustshot_quick_save_test() });
+    }
+
+    #[test]
+    fn shift_snaps_pen_and_arrow_to_different_angle_steps() {
+        let crop = Frame {
+            x: 100.,
+            y: 50.,
+            width: 80.,
+            height: 60.,
+        };
+        let start = Endpoint { x: 130., y: 70. };
+        let end = Endpoint { x: 150., y: 78. };
+        let pen = rustshot_editor_snap(crop, start, end, 1);
+        let angle = (pen.y - start.y).atan2(pen.x - start.x).to_degrees();
+        assert!((angle - 22.5).abs() < 0.0001);
+        let arrow = rustshot_editor_snap(crop, start, end, 2);
+        assert_eq!(arrow.y, start.y);
+        assert!((arrow.x - start.x - 20_f64.hypot(8.)).abs() < 0.0001);
+        for kind in 1..=3 {
+            assert_eq!(rustshot_editor_snap(crop, start, start, kind), start);
+            assert_eq!(
+                rustshot_editor_snap(crop, start, Endpoint { x: f64::NAN, y: 5. }, kind),
+                start
+            );
+        }
+    }
+
+    #[test]
+    fn shift_clips_diagonals_and_squares_as_a_unit_at_offset_crop_edges() {
+        let crop = Frame {
+            x: 100.,
+            y: 50.,
+            width: 80.,
+            height: 60.,
+        };
+        let start = Endpoint { x: 130., y: 70. };
+        let end = Endpoint { x: 100., y: 50. };
+        for kind in [2, 3] {
+            let p = rustshot_editor_snap(crop, start, end, kind);
+            assert!((p.x - 110.).abs() < 0.0001 && (p.y - 50.).abs() < 0.0001);
+        }
+        // Starting on an edge must not turn a cardinal direction into a dot.
+        assert_eq!(
+            rustshot_editor_snap(crop, end, Endpoint { x: 100., y: 110. }, 2),
+            Endpoint { x: 100., y: 110. }
+        );
+        assert_eq!(
+            rustshot_editor_snap(crop, Endpoint { x: 150., y: 50. }, end, 2),
+            end
+        );
+        assert_eq!(
+            rustshot_editor_snap(crop, start, Endpoint { x: 999., y: 72. }, 3),
+            Endpoint { x: 170., y: 110. }
+        );
     }
 
     #[test]

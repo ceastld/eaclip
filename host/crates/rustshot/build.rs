@@ -14,6 +14,7 @@ fn main() {
         for source in [
             "src/macos_capture.m",
             "src/macos_editor.m",
+            "src/macos_selection_size.m",
             "src/macos_multiscreen.m",
             "src/macos_gallery.m",
             "src/macos_quick_save.m",

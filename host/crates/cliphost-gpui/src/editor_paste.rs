@@ -73,12 +73,12 @@ pub(super) fn interactive() -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn read(html: bool) -> Option<Snapshot> {
-    use std::ffi::c_void;
-    type Sink = unsafe extern "C" fn(*mut c_void, u8, *const u8, usize) -> bool;
-    unsafe extern "C" {
-        fn eaclip_editor_read_paste(html: bool, context: *mut c_void, sink: Sink) -> bool;
-    }
+use std::ffi::c_void;
+#[cfg(target_os = "macos")]
+type Sink = unsafe extern "C" fn(*mut c_void, u8, *const u8, usize) -> bool;
+
+#[cfg(target_os = "macos")]
+fn snapshot_with(read: impl FnOnce(*mut c_void, Sink) -> bool) -> Option<Snapshot> {
     unsafe extern "C" fn receive(
         context: *mut c_void,
         format: u8,
@@ -92,13 +92,21 @@ pub(super) fn read(html: bool) -> Option<Snapshot> {
         let snapshot = unsafe { &mut *context.cast::<Snapshot>() };
         snapshot.receive(format, unsafe { std::slice::from_raw_parts(data, len) })
     }
+    let mut snapshot = Snapshot::default();
+    let context = std::ptr::from_mut(&mut snapshot).cast();
+    let current = read(context, receive);
+    snapshot.finish(current)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn read(html: bool) -> Option<Snapshot> {
+    unsafe extern "C" {
+        fn eaclip_editor_read_paste(html: bool, context: *mut c_void, sink: Sink) -> bool;
+    }
     if !interactive() {
         return None;
     }
-    let mut snapshot = Snapshot::default();
-    let context = std::ptr::from_mut(&mut snapshot).cast();
-    let current = unsafe { eaclip_editor_read_paste(html, context, receive) };
-    snapshot.finish(current)
+    snapshot_with(|context, sink| unsafe { eaclip_editor_read_paste(html, context, sink) })
 }
 
 #[cfg(test)]
@@ -145,6 +153,31 @@ mod tests {
         assert!(data.receive(RTF, b"first"));
         assert!(!data.receive(RTF, b"second"));
         assert!(data.finish(false).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_editor_paste_checks_ffi_formats_and_private_board_version() {
+        unsafe extern "C" {
+            fn eaclip_editor_paste_fixture(mode: u8, context: *mut c_void, sink: Sink) -> bool;
+        }
+        let fixture = |mode| {
+            snapshot_with(|context, sink| unsafe {
+                eaclip_editor_paste_fixture(mode, context, sink)
+            })
+            .map(Snapshot::project)
+        };
+        let html = fixture(0).unwrap();
+        assert_eq!(html.text.as_deref(), Some("原文"));
+        assert_eq!(html.html.as_deref(), Some("<i>示例</i>"));
+        let rtf = fixture(1).unwrap();
+        assert_eq!(rtf.text.as_deref(), Some("bold"));
+        assert!(rtf.html.unwrap().contains("<b>bold</b>"));
+        assert!(fixture(2).is_none());
+        assert!(fixture(3).is_none());
+        let plain = fixture(4).unwrap();
+        assert_eq!(plain.text.as_deref(), Some("原文"));
+        assert!(plain.html.is_none());
     }
 
     #[cfg(target_os = "macos")]
