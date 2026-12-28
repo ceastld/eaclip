@@ -16,7 +16,9 @@ smoke-tests = []
 # 由外层桌面应用管理托盘、热键、开机启动与版本更新。
 embedded-host = []
 
-[dependencies]
+# The current embedded engine in src/lib.rs is compiled only on Windows.
+# Keep its Win32 hooks, codecs and updater off the native Mac build graph.
+[target.'cfg(windows)'.dependencies]
 alinko-updater = { git = "https://github.com/ceastld/alinko-updater", rev = "5f5789fd187f022975c0b80f42f665969b909da5", features = ["desktop"] }
 gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
 # 复用 GPUI 已包含的异步通道，贴图首帧唤醒不新增运行时。

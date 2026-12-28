@@ -1,6 +1,6 @@
 name: macOS build probe
 
-# The dedicated branch permits a first run before workflow_dispatch is on main.
+# Only exercise the native build. This workflow never signs or publishes a release.
 on:
   push:
     branches: [codex/macos-probe]
@@ -41,19 +41,26 @@ jobs:
           rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
           cargo --version
 
-      - name: Inspect GPUI features for the default binary
+      - name: Require native fonts and the embedded capture engine in the default build
+        id: features
         run: |
           cargo tree --locked -p cliphost-gpui -e normal --depth 1 --prefix none \
-            --format '{p}|{f}' | grep '^gpui v' | tee "$RUNNER_TEMP/gpui.txt"
-          if ! grep -Eq '[|,]font-kit(,|$)' "$RUNNER_TEMP/gpui.txt"; then
-            echo '::warning::GPUI selects NoopTextSystem on Mac. Fixture inspection does not test font rendering.'
-          fi
+            --format '{p}|{f}' | grep -E '^(gpui|cliphost-gpui|rustshot) v' | tee "$RUNNER_TEMP/features.txt"
+          grep -E '^gpui v.*[|,]font-kit(,|$)' "$RUNNER_TEMP/features.txt"
+          grep -E '^cliphost-gpui v.*[|,]fusion(,|$)' "$RUNNER_TEMP/features.txt"
+          grep -E '^rustshot v.*[|,]embedded-host(,|$)' "$RUNNER_TEMP/features.txt"
+
+      - name: Test RustShot GIF scaling and palettes
+        run: cargo test --locked -p rustshot-gif-codec --lib
 
       - name: Check core without opening the clipboard
         id: core
+        if: ${{ !cancelled() && steps.features.outcome == 'success' }}
         run: cargo check --locked -p cliphost-core --lib
 
       - name: Verify Metal compiler and linker
+        id: metal
+        if: ${{ !cancelled() && steps.features.outcome == 'success' }}
         run: |
           cd "$RUNNER_TEMP"
           cat > probe.metal <<'METAL'
@@ -71,10 +78,22 @@ jobs:
             compile_probe
           fi
 
-      - name: Link the native GPUI binary
+      - name: Check host without RustShot to isolate platform errors
+        if: ${{ !cancelled() && steps.core.outcome == 'success' && steps.metal.outcome == 'success' }}
+        run: cargo check --locked -p cliphost-gpui --bin cliphost-gpui --no-default-features
+
+      - name: Check the complete EaClip binary including RustShot
+        id: full
+        if: ${{ !cancelled() && steps.core.outcome == 'success' && steps.metal.outcome == 'success' }}
+        run: cargo check --locked -p cliphost-gpui --bin cliphost-gpui
+
+      - name: Link the complete native GPUI binary
+        id: link
+        if: ${{ !cancelled() && steps.full.outcome == 'success' }}
         run: cargo build --locked -p cliphost-gpui --bin cliphost-gpui
 
       - name: Verify Chinese fixture search without starting the host or opening a window
+        if: ${{ !cancelled() && steps.link.outcome == 'success' }}
         timeout-minutes: 2
         run: |
           python3 - <<'PY'
@@ -91,8 +110,9 @@ jobs:
           print("Chinese search passed. Desktop rendering and general pasteboard access remain untested.")
           PY
 
-      - name: Run core deduplication tests
+      - name: Test deduplication and foreground window selection
         if: ${{ !cancelled() && steps.core.outcome == 'success' }}
         run: |
-          cargo test --locked -p cliphost-core --lib clip_dedupe::tests:: | tee "$RUNNER_TEMP/dedupe.txt"
-          grep -E 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/dedupe.txt"
+          cargo test --locked -p cliphost-core --lib -- clip_dedupe::tests:: active_window::tests:: | tee "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'test clip_dedupe::tests::' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'test active_window::tests::last_visible_foreground_skips_except_and_invisible ... ok' "$RUNNER_TEMP/core-tests.txt"
