@@ -1,5 +1,5 @@
 //! 外部文件查看、编辑与贴图入口，不依赖启动宿主或读取桌面。
-use crate::Result;
+use crate::{geometry::ScreenRect, Result};
 use std::{
     path::{Path, PathBuf},
     process::Command,
@@ -13,8 +13,11 @@ enum Launch {
     },
     PinFiles(Vec<PathBuf>),
     EditFile(PathBuf),
-    /// 贴出并直接展开工具栏（图库“编辑”）。
-    PinEditFile(PathBuf),
+    /// 图库从鼠标位置打开，悬停预览传入原位标注的物理像素矩形。
+    PinEditFile {
+        path: PathBuf,
+        preview: Option<ScreenRect>,
+    },
     ViewVideo(Vec<PathBuf>),
     ViewImage(Option<PathBuf>),
     AdjustImage(PathBuf),
@@ -28,6 +31,22 @@ enum Launch {
     },
 }
 
+fn preview_bounds(value: &str) -> Option<ScreenRect> {
+    let mut parts = value.split(',');
+    let bounds = ScreenRect {
+        left: parts.next()?.parse().ok()?,
+        top: parts.next()?.parse().ok()?,
+        width: parts.next()?.parse().ok()?,
+        height: parts.next()?.parse().ok()?,
+    };
+    let valid = |start: i32, extent: u32| {
+        (1..=crate::pin_model::MAX_PIN_WINDOW_SIDE).contains(&extent)
+            && start.checked_add(extent as i32).is_some()
+    };
+    (parts.next().is_none() && valid(bounds.left, bounds.width) && valid(bounds.top, bounds.height))
+        .then_some(bounds)
+}
+
 fn parse(args: &[String]) -> Result<Option<Launch>> {
     let modes = [
         "--pin-file",
@@ -39,10 +58,9 @@ fn parse(args: &[String]) -> Result<Option<Launch>> {
         "--view-image",
         "--open-tool",
     ];
-    if !args
-        .iter()
-        .any(|arg| modes.contains(&arg.as_str()) || arg == "--at")
-    {
+    if !args.iter().any(|arg| {
+        modes.contains(&arg.as_str()) || matches!(arg.as_str(), "--at" | "--preview-bounds")
+    }) {
         return Ok(None);
     }
     let mode = args.first().map(String::as_str).unwrap_or_default();
@@ -137,6 +155,23 @@ fn parse(args: &[String]) -> Result<Option<Launch>> {
             .ok_or(tr!("文件入口缺少有效路径", "A valid file path is required"))?;
         (Some(PathBuf::from(path)), 2)
     };
+    if mode == "--pin-edit-file" {
+        let invalid = tr!(
+            "预览位置应为 --preview-bounds x,y,宽,高，使用屏幕物理像素",
+            "Expected --preview-bounds x,y,width,height in physical screen pixels"
+        );
+        let preview = match &args[index..] {
+            [] => None,
+            [flag, value] if flag == "--preview-bounds" => {
+                Some(preview_bounds(value).ok_or(invalid)?)
+            }
+            _ => return Err(invalid.into()),
+        };
+        return Ok(Some(Launch::PinEditFile {
+            path: path.unwrap(),
+            preview,
+        }));
+    }
     let mut at = None;
     while index < args.len() {
         if args[index] != "--at"
@@ -158,7 +193,6 @@ fn parse(args: &[String]) -> Result<Option<Launch>> {
             at,
         },
         "--edit-file" => Launch::EditFile(path.unwrap()),
-        "--pin-edit-file" => Launch::PinEditFile(path.unwrap()),
         "--view-image" => Launch::ViewImage(path),
         _ => Launch::PinClipboard { at },
     }))
@@ -183,8 +217,14 @@ impl Launch {
                 command.arg("--edit-file").arg(path);
                 None
             }
-            Self::PinEditFile(path) => {
+            Self::PinEditFile { path, preview } => {
                 command.arg("--pin-edit-file").arg(path);
+                if let Some(bounds) = preview {
+                    command.arg("--preview-bounds").arg(format!(
+                        "{},{},{},{}",
+                        bounds.left, bounds.top, bounds.width, bounds.height
+                    ));
+                }
                 None
             }
             Self::ViewVideo(paths) => {
@@ -221,7 +261,7 @@ impl Launch {
         let path = match self {
             Self::PinFile { path, .. }
             | Self::EditFile(path)
-            | Self::PinEditFile(path)
+            | Self::PinEditFile { path, .. }
             | Self::AdjustImage(path)
             | Self::ViewImage(Some(path)) => path,
             Self::PinFiles(paths) | Self::OpenTool { paths, .. } => {
@@ -310,7 +350,7 @@ pub(crate) fn execute_worker(args: &[String]) -> Result<bool> {
         Launch::PinFile { path, at } => crate::pin_app::run_file(path, at)?,
         Launch::PinFiles(paths) => crate::pin_app::run_files(paths)?,
         Launch::EditFile(path) => crate::image_editor::run(Some(path), false)?,
-        Launch::PinEditFile(path) => crate::pin_app::run_edit_file(path)?,
+        Launch::PinEditFile { path, preview } => crate::pin_app::run_edit_file(path, preview)?,
         Launch::ViewVideo(paths) => crate::video_view::run_paths(paths)?,
         Launch::ViewImage(path) => crate::image_viewer::run(path)?,
         Launch::AdjustImage(path) => crate::image_tool_view::run_adjust(path)?,
@@ -353,7 +393,10 @@ mod tests {
         );
         assert_eq!(
             parse(&args(&["--pin-edit-file", path])).unwrap(),
-            Some(Launch::PinEditFile(path.into()))
+            Some(Launch::PinEditFile {
+                path: path.into(),
+                preview: None
+            })
         );
         assert_eq!(
             parse(&args(&["--pin-clipboard", "--at", "0,-1080"])).unwrap(),
@@ -364,6 +407,61 @@ mod tests {
         assert!(parse(&args(&["--ocr-file", "input.png"]))
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn history_image_tool_preview_bounds_are_physical_and_only_for_pin_edit() {
+        let path = r"C:\测试 图片\Image-001.jpg";
+        let flag = "--preview-bounds";
+        let input = args(&["--pin-edit-file", path, flag, "-1920,-55,961,1"]);
+        let launch = parse(&input).unwrap().unwrap();
+        assert_eq!(
+            launch,
+            Launch::PinEditFile {
+                path: path.into(),
+                preview: Some(ScreenRect {
+                    left: -1920,
+                    top: -55,
+                    width: 961,
+                    height: 1
+                }),
+            }
+        );
+        let command = launch.worker_command(crate::brand::GPUI_EXE.into());
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            input.iter().map(std::ffi::OsStr::new).collect::<Vec<_>>()
+        );
+        for value in [
+            "",
+            "0,0,1",
+            "0,0,1,1,",
+            "0,0,1,1,1",
+            "0,0,1,0",
+            "0,0,-1,1",
+            "0,0,1.2,2",
+            "0,0,16385,1",
+            "0,0,1,16385",
+            "2147483647,0,1,1",
+            "0,2147483646,1,2",
+            "-2147483649,0,1,1",
+        ] {
+            assert!(
+                parse(&args(&["--pin-edit-file", path, flag, value])).is_err(),
+                "{value:?}"
+            );
+        }
+        for values in [
+            vec![flag, "0,0,1,1"],
+            vec!["--pin-edit-file", path, flag],
+            vec!["--pin-edit-file", path, flag, "0,0,1,1", flag, "0,0,1,1"],
+            vec!["--pin-edit-file", path, "--at", "0,0"],
+            vec!["--pin-file", path, flag, "0,0,1,1"],
+            vec!["--edit-file", path, flag, "0,0,1,1"],
+            vec!["--pin-clipboard", flag, "0,0,1,1"],
+        ] {
+            assert!(parse(&args(&values)).is_err(), "{values:?}");
+        }
     }
 
     #[test]
@@ -433,6 +531,8 @@ mod tests {
         let a = r"C:\测试 图片\Image-001.jpg";
         let b = r"C:\测试 图片\Image-002.png";
         for task in [
+            vec!["--pin-edit-file", a],
+            vec!["--pin-edit-file", a, "--preview-bounds", "-1452,60,640,480"],
             vec!["--pin-files", a, b],
             vec!["--view-image", a],
             vec!["--open-tool", "adjust", a],

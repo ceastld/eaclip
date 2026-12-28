@@ -54,11 +54,6 @@ use settings_triggers::{hotkey_chord, hotkey_display, TriggerTab};
 #[path = "settings_device_sync.rs"]
 mod device_sync;
 use device_sync::DeviceSyncSettingsPage;
-#[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
-#[path = "settings_webdav.rs"]
-mod webdav;
-#[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
-use webdav::WebDavSettingsPage;
 #[path = "settings_home.rs"]
 mod home;
 use home::{HomeEvent, HomeSettingsPage};
@@ -225,8 +220,8 @@ fn main_page_search_schema(id: &str) -> Option<Value> {
             {"key":"advanced","label":tr("高级连接设置", "Connection settings"),"description":"监听端口 本机设备名称 本机名称 port device name"}
         ])),
         "user" => (tr("资源管理器", "Explorer"), json!([
-            {"key":"SaveReOpenHistory","label":tr("记录资源管理器历史", "Record folder history"),"description":"最近关闭的文件夹 重开历史 记录开关 explorer reopen folders history"},
-            {"key":"exclusions","label":tr("不再记录 · 排除目录", "Excluded folders"),"description":"排除规则 忽略文件夹 不再记录此目录 exclusions ignore folders"},
+            {"key":"SaveReOpenHistory","label":tr("最近关闭的文件夹 · 记录历史", "Recently closed folders · Record history"),"description":"记录资源管理器历史 历史记录 重开历史 记录开关 暂停记录 explorer reopen folders history"},
+            {"key":"exclusions","label":tr("排除列表 · 恢复记录", "Exclusions · Allow folders"),"description":"排除规则 排除目录 忽略文件夹 不再记录此目录 不再记录此文件夹 exclusions ignore folders"},
             {"key":"ReOpenHistoryLimit","label":tr("记录设置 · 历史上限", "History settings · History limit"),"description":"历史记录上限 保留条数 history limit"},
             {"key":"ReOpenMenuLimit","label":tr("记录设置 · 菜单显示数量", "History settings · Menu items"),"description":"重开菜单显示数量 reopen menu limit"},
             {"key":"ReOpenShowMenu","label":tr("记录设置 · 显示快捷重开窗", "History settings · Show quick window"),"description":"重开动作 直接重开最近目录 快捷窗 reopen quick window"}
@@ -5180,10 +5175,6 @@ pub struct SettingsWindow {
     lan_subscriptions: Vec<Subscription>,
     device_sync_page: Option<Entity<DeviceSyncSettingsPage>>,
     device_sync_observer: Option<Subscription>,
-    #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
-    webdav_page: Option<Entity<WebDavSettingsPage>>,
-    #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
-    webdav_observer: Option<Subscription>,
     update_page: Option<Entity<UpdateSettingsPage>>,
     update_observer: Option<Subscription>,
     #[cfg(all(windows, feature = "fusion"))]
@@ -5456,10 +5447,6 @@ impl SettingsWindow {
             if let Some(page) = &self.device_sync_page {
                 handles.extend(page.read(cx).focus_handles());
             }
-            #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
-            if let Some(page) = &self.webdav_page {
-                handles.extend(page.read(cx).focus_handles());
-            }
         }
         if (!self.search_query.is_active() && self.active == UPDATE_PAGE)
             || self.search_results.iter().any(|item| item.config_id == UPDATE_PAGE && settings_scope_includes(self.search_query.scope(), UPDATE_PAGE)) {
@@ -5636,10 +5623,6 @@ impl SettingsWindow {
         if let Some(page) = &self.device_sync_page {
             page.update(cx, |page, cx| page.refresh(window, cx));
         }
-        #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
-        if let Some(page) = &self.webdav_page {
-            page.update(cx, |page, cx| page.refresh(window, cx));
-        }
         if let Some(page) = &self.reopen_page { page.update(cx, |page, cx| page.refresh_page(cx)); }
         #[cfg(all(windows, feature = "fusion"))]
         if self.active == HOME_PAGE {
@@ -5679,11 +5662,6 @@ impl SettingsWindow {
             page.update(cx, |page, cx| page.set_design_tokens(self.tokens.clone(), dark, cx));
         }
         if let Some(page) = &self.device_sync_page {
-            page.update(cx, |page, cx| page.set_design_tokens(self.tokens.clone(), dark,
-                self.surface_palettes.map(|palettes| if dark { palettes.1 } else { palettes.0 }), cx));
-        }
-        #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
-        if let Some(page) = &self.webdav_page {
             page.update(cx, |page, cx| page.set_design_tokens(self.tokens.clone(), dark,
                 self.surface_palettes.map(|palettes| if dark { palettes.1 } else { palettes.0 }), cx));
         }
@@ -5801,11 +5779,6 @@ impl SettingsWindow {
             page.update(cx, |page, cx| page.set_design_tokens(self.tokens.clone(), self.dark, cx));
         }
         if let Some(page) = &self.device_sync_page {
-            page.update(cx, |page, cx| page.set_design_tokens(self.tokens.clone(), self.dark,
-                self.surface_palettes.map(|palettes| if self.dark { palettes.1 } else { palettes.0 }), cx));
-        }
-        #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
-        if let Some(page) = &self.webdav_page {
             page.update(cx, |page, cx| page.set_design_tokens(self.tokens.clone(), self.dark,
                 self.surface_palettes.map(|palettes| if self.dark { palettes.1 } else { palettes.0 }), cx));
         }
@@ -6073,10 +6046,6 @@ impl SettingsWindow {
                         if let Some(page) = &this.device_sync_page {
                             page.update(cx, |_, cx| cx.notify());
                         }
-                        #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
-                        if let Some(page) = &this.webdav_page {
-                            page.update(cx, |_, cx| cx.notify());
-                        }
                         if let Some(page) = &this.lan_page {
                             page.update(cx, |_, cx| cx.notify());
                         }
@@ -6123,10 +6092,6 @@ impl SettingsWindow {
             lan_page: None,
             lan_subscriptions: Vec::new(),
             device_sync_page: None,
-            #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
-            webdav_page: None,
-            #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
-            webdav_observer: None,
             #[cfg(all(windows, feature = "fusion"))]
             shot: None,
             #[cfg(all(windows, feature = "fusion"))]
@@ -6367,8 +6332,6 @@ impl SettingsWindow {
 
     fn ensure_devices_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_device_sync_page(window, cx);
-        #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
-        self.ensure_webdav_page(window, cx);
         if self.lan_page.is_none() {
             let (host, tokens, dark) = (self.host.clone(), self.tokens.clone(), self.dark);
             let active = self.active == DEVICES_PAGE && !self.search_query.is_active() && self.leave.is_none();
@@ -6400,12 +6363,6 @@ impl SettingsWindow {
                 && self.active == HOME_PAGE && !self.search_query.is_active();
             page.update(cx, |page, cx| page.set_active(active, cx));
         }
-        #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
-        if let Some(page) = &self.webdav_page {
-            let active = !self.closed && self.leave.is_none()
-                && self.active == DEVICES_PAGE && !self.search_query.is_active();
-            page.update(cx, |page, cx| page.set_active(active, window, cx));
-        }
         if let Some(page) = &self.reopen_page {
             let active = !self.closed && self.leave.is_none() && self.active == "user" && !self.search_query.is_active();
             page.update(cx, |page, cx| page.set_active(active, cx));
@@ -6431,23 +6388,6 @@ impl SettingsWindow {
         });
         self.device_sync_observer = Some(cx.observe_in(&page, window, |_, _, _, cx| cx.notify()));
         self.device_sync_page = Some(page);
-    }
-
-    #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
-    fn ensure_webdav_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(page) = &self.webdav_page {
-            page.update(cx, |page, cx| page.refresh(window, cx));
-            return;
-        }
-        let (host, tokens, dark) = (self.host.clone(), self.tokens.clone(), self.dark);
-        let palette = self.surface_palettes.map(|palettes| if dark { palettes.1 } else { palettes.0 });
-        let page = cx.new(|cx| {
-            let mut page = WebDavSettingsPage::new(host, tokens.clone(), dark, window, cx);
-            page.set_design_tokens(tokens, dark, palette, cx);
-            page
-        });
-        self.webdav_observer = Some(cx.observe_in(&page, window, |_, _, _, cx| cx.notify()));
-        self.webdav_page = Some(page);
     }
 
     pub(crate) fn handle_device_sync_event(&mut self, name: &str, data: &Value,
@@ -7920,10 +7860,6 @@ impl Render for SettingsWindow {
                 </div>
             });
             if let Some(page) = &self.lan_page {
-                flow = flow.child(page.clone());
-            }
-            #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
-            if let Some(page) = &self.webdav_page {
                 flow = flow.child(page.clone());
             }
         } else if self.active == DATA_PAGE {

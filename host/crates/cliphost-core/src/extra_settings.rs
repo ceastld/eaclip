@@ -310,7 +310,7 @@ pub struct UserSettings {
     pub re_open_legacy_preference_migrated: bool,
 }
 
-pub const DEFAULT_REOPEN_HISTORY_LIMIT: i32 = 200;
+pub const DEFAULT_REOPEN_HISTORY_LIMIT: i32 = 100;
 pub const MAX_REOPEN_HISTORY_LIMIT: i32 = 2000;
 pub const DEFAULT_REOPEN_MENU_LIMIT: i32 = 10;
 pub const MAX_REOPEN_MENU_LIMIT: i32 = 100;
@@ -1205,10 +1205,11 @@ mod tests {
     }
 
     #[test]
-    fn explorer_history_settings_keep_old_defaults_and_bound_both_limits() {
+    fn explorer_history_settings_default_to_100_and_bound_both_limits() {
+        assert_eq!(UserSettings::default().re_open_history_limit, 100);
         let mut cfg: UserSettings = serde_json::from_value(json!({"SaveReOpenHistory":false})).unwrap();
         assert!(!cfg.save_re_open_history);
-        assert_eq!(cfg.re_open_history_limit, 200);
+        assert_eq!(cfg.re_open_history_limit, 100);
         assert_eq!(cfg.re_open_menu_limit, 10);
         apply_user(&mut cfg, &json!({"ReOpenHistoryLimit":5,"ReOpenMenuLimit":90}));
         assert_eq!(cfg.re_open_history_limit, 5);

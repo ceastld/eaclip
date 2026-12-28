@@ -138,8 +138,11 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.blake3]
 opt-level = 3
+# 校验剪贴板原图时逐字节计算 SHA-256，避免调试版大图贴出前长时间等待。
+[profile.dev.package.sha2]
+opt-level = 3
 
-# 长截图每 16 ms 采集一帧。灰度转换、接缝匹配与增量预览都在截图引擎内执行。
+# 长截图每 16 ms 采集一帧。灰度转换、接缝匹配、增量预览和贴图首帧像素转换都在截图引擎内执行。
 [profile.dev.package.rustshot]
 opt-level = 2
 

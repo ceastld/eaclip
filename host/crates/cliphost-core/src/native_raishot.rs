@@ -314,6 +314,18 @@ impl HostState {
         }
     }
 
+    /// 仅供原生悬浮预览使用。沿用列表票据与单图只读副本，按屏幕物理像素定位贴图。
+    #[cfg(all(windows, feature = "fusion"))]
+    pub fn edit_hover_image_native(
+        &self,
+        id: &str,
+        favorite: bool,
+        bounds: [i32; 4],
+        request: &NativeClipboardActionRequest,
+    ) -> Result<Value, String> {
+        self.send_record_image(id, favorite, native::Mode::pin_edit(bounds)?, request.clone())
+    }
+
     /// 菜单和实际交接共用同一份工具与张数限制。非融合版本的外部 CLI 没有这一协议。
     pub fn history_image_tool_available(tool: &str, count: usize) -> bool {
         #[cfg(all(windows, feature = "fusion"))]
@@ -399,6 +411,8 @@ mod native {
         Pin,
         Edit,
         #[cfg(feature = "fusion")]
+        PinEdit([i32; 4]),
+        #[cfg(feature = "fusion")]
         PinSet,
         #[cfg(feature = "fusion")]
         View,
@@ -418,12 +432,33 @@ mod native {
                 Self::Pin => "--pin-file",
                 Self::Edit => "--edit-file",
                 #[cfg(feature = "fusion")]
+                Self::PinEdit(_) => "--pin-edit-file",
+                #[cfg(feature = "fusion")]
                 Self::PinSet => "--pin-files",
                 #[cfg(feature = "fusion")]
                 Self::View => "--view-image",
                 #[cfg(feature = "fusion")]
                 Self::Tool(_) => "--open-tool",
             }
+        }
+
+        #[cfg(feature = "fusion")]
+        pub(super) fn pin_edit(bounds: [i32; 4]) -> Result<Self, String> {
+            let [x, y, width, height] = bounds;
+            // Same physical side limit as RustShot's MAX_PIN_WINDOW_SIDE.
+            if !(1..=16_384).contains(&width)
+                || !(1..=16_384).contains(&height)
+                || x.checked_add(width).is_none()
+                || y.checked_add(height).is_none()
+            {
+                return Err(tr("图片预览位置无效。", "Invalid image preview bounds.").into());
+            }
+            Ok(Self::PinEdit(bounds))
+        }
+
+        #[cfg(feature = "fusion")]
+        fn is_pin(self) -> bool {
+            matches!(self, Self::Pin | Self::PinEdit(_) | Self::PinSet)
         }
 
         #[cfg(feature = "fusion")]
@@ -820,6 +855,11 @@ mod native {
             }
             cmd.args(self.images.iter().map(|image| &image.snapshot.path));
             #[cfg(feature = "fusion")]
+            if let Mode::PinEdit([x, y, width, height]) = self.mode {
+                cmd.arg("--preview-bounds")
+                    .arg(format!("{x},{y},{width},{height}"));
+            }
+            #[cfg(feature = "fusion")]
             if matches!(self.mode, Mode::Tool(_) | Mode::View | Mode::PinSet) {
                 use std::os::windows::ffi::OsStrExt;
                 // 原生路径不含双引号，参数均不以反斜线结尾。每项预留引号和分隔符，末尾含 NUL。
@@ -867,7 +907,7 @@ mod native {
             .spawn(move || {
                 let _program_guard = guard;
                 #[cfg(feature = "fusion")]
-                let pin = matches!(transfer.mode, Mode::Pin | Mode::PinSet);
+                let pin = transfer.mode.is_pin();
                 let launch = transfer.checked_command(&host, &request, &exe).and_then(
                     |(mut command, snapshot)| {
                         command
@@ -991,6 +1031,74 @@ mod native {
             fn history_tool(&self, tool: &str, ids: &[String]) -> Result<Transfer, String> {
                 Transfer::prepare_history(&self.host, ids, tool, &self.request, self.root.path())
             }
+        }
+
+        #[cfg(feature = "fusion")]
+        #[test]
+        fn hover_pin_edit_validates_physical_bounds_and_stays_out_of_menu_commands() {
+            assert!(Mode::pin_edit([-1920, -180, 1, 16_384]).unwrap().is_pin());
+            assert!(Mode::pin_edit([i32::MAX - 16_384, 0, 16_384, 1]).is_ok());
+            for bounds in [
+                [0, 0, 0, 1],
+                [0, 0, 1, -1],
+                [0, 0, 16_385, 1],
+                [0, 0, 1, 16_385],
+                [i32::MAX, 0, 1, 1],
+                [0, i32::MAX - 4, 1, 5],
+            ] {
+                assert!(Mode::pin_edit(bounds).is_err(), "{bounds:?}");
+            }
+            for key in ["pin-edit", "--pin-edit-file"] {
+                assert!(Mode::parse(key).is_err());
+                assert!(Mode::history_tool(key, 1).is_none());
+            }
+            assert!(!Mode::Edit.is_pin());
+            assert!(Mode::Pin.is_pin() && Mode::PinSet.is_pin());
+        }
+
+        #[cfg(feature = "fusion")]
+        #[test]
+        fn hover_pin_edit_uses_the_displayed_library_snapshot_and_original_ticket() {
+            use std::ffi::OsStr;
+            let f = fixture();
+            let exe = std::env::current_exe().unwrap();
+            let bounds = [-1720, -24, 640, 480];
+            let mode = Mode::pin_edit(bounds).unwrap();
+            for (favorite, original) in [
+                (false, &f.history.image_path),
+                (true, &f.favorite.image_path),
+            ] {
+                let transfer = f.prepare(favorite, mode).unwrap();
+                let path = transfer.images[0].snapshot.path.clone();
+                let (cmd, copy) = transfer.checked_command(&f.host, &f.request, &exe).unwrap();
+                assert_eq!(
+                    cmd.get_args().collect::<Vec<_>>(),
+                    [
+                        OsStr::new(crate::fusion::WORKER_ARG),
+                        OsStr::new("--pin-edit-file"),
+                        path.as_os_str(),
+                        OsStr::new("--preview-bounds"),
+                        OsStr::new("-1720,-24,640,480"),
+                    ]
+                );
+                assert_eq!(
+                    fs::read(&path).unwrap(),
+                    fs::read(original.as_ref().unwrap()).unwrap()
+                );
+                assert!(OpenOptions::new().write(true).open(&path).is_err());
+                drop(copy);
+                assert!(!path.exists());
+            }
+            // 隔离宿主不能启动工作进程，即使图片和票据有效。
+            assert!(f
+                .host
+                .edit_hover_image_native(&f.history.id, false, bounds, &f.request)
+                .is_err());
+            let transfer = f.prepare(true, mode).unwrap();
+            let path = transfer.images[0].snapshot.path.clone();
+            f.host.inner.lock().window_visible = false;
+            assert!(transfer.checked_command(&f.host, &f.request, &exe).is_err());
+            assert!(!path.exists());
         }
 
         #[cfg(feature = "fusion")]

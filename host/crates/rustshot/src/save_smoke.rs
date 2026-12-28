@@ -258,11 +258,21 @@ fn disk_snapshot(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             if entry.file_type()?.is_dir() {
+                // 贴图窗口持有工作区数据库和诊断日志。这里只核对保存配置、最近目录和截图历史。
+                if dir == root
+                    && matches!(
+                        entry.file_name().to_str(),
+                        Some("pin-workspace" | "diagnostics")
+                    )
+                {
+                    continue;
+                }
                 visit(root, &entry.path(), files)?;
             } else {
                 files.insert(
                     entry.path().strip_prefix(root)?.to_path_buf(),
-                    std::fs::read(entry.path())?,
+                    std::fs::read(entry.path())
+                        .map_err(|e| format!("读取保存验收快照 {}：{e}", entry.path().display()))?,
                 );
             }
         }
@@ -397,6 +407,14 @@ async fn open_panel(
     })
 }
 impl Panel {
+    async fn preview(&self, name: &str, cx: &mut AsyncApp) -> Result<()> {
+        if std::env::var_os("RUSTSHOT_LONG_WORKFLOW_REPORT").is_some() {
+            crate::long_workflow_smoke::save_window_frame(self.window.into(), name, None, cx)
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn button(&self, id: &str, cx: &mut AsyncApp) -> Result<()> {
         for _ in 0..24 {
             let (position, height, width, body_bottom) = self
@@ -445,7 +463,9 @@ impl Panel {
             } else {
                 self.input.wheel(
                     (width / 2., body_bottom / 2.),
-                    if matches!(id, "save-name" | "save-directory") {
+                    if matches!(id, "save-name" | "save-directory")
+                        || id.starts_with("save-format-")
+                    {
                         360
                     } else {
                         -360
@@ -482,7 +502,6 @@ impl Panel {
                     "save-name" => v.filename.read(cx).text(),
                     "save-directory" => v.directory.read(cx).text(),
                     "save-template" => v.template.read(cx).text(),
-                    "save-date-format" => v.date_format.read(cx).text(),
                     _ => "",
                 }
                 .to_string()
@@ -619,14 +638,15 @@ async fn owner_cases(image: Arc<Image>, qa: &mut Qa, cx: &mut AsyncApp) -> Resul
         "图片编辑另存未设置宿主 busy",
     )?;
     panel.button("save-cancel", cx).await?;
-    capture_key(editor, "2", cx).await?;
+    // 数字键随工具栏顺序变化，M 始终切到马赛克。
+    capture_key(editor, "m", cx).await?;
     editor
         .update(cx, |v, _, _| -> Result<()> {
             ensure(
                 !v.saving
                     && !v.processing
                     && v.image_canvas.is_some()
-                    && v.editor.tool == Tool::Rectangle,
+                    && v.editor.tool == Tool::Mosaic,
                 "图片编辑取消另存后不能继续编辑",
             )
         })
@@ -699,7 +719,7 @@ async fn owner_cases(image: Arc<Image>, qa: &mut Qa, cx: &mut AsyncApp) -> Resul
     })
     .map_err(|e| e.to_string())??;
     panel.button("save-cancel", cx).await?;
-    input.key(0x32);
+    input.key(usize::from(b'M'));
     step(cx).await;
     pin.update(cx, |v, _, cx| -> Result<()> {
         ensure(
@@ -708,7 +728,7 @@ async fn owner_cases(image: Arc<Image>, qa: &mut Qa, cx: &mut AsyncApp) -> Resul
                 && v.chrome
                 && v.canvas.as_ref().is_some_and(|canvas| {
                     let canvas = canvas.read(cx);
-                    !canvas.saving && canvas.editor.tool == Tool::Rectangle
+                    !canvas.saving && canvas.editor.tool == Tool::Mosaic
                 }),
             "贴图取消另存后宿主/标注画布仍 busy",
         )
@@ -803,6 +823,68 @@ async fn owner_cases(image: Arc<Image>, qa: &mut Qa, cx: &mut AsyncApp) -> Resul
 async fn verify(image: Arc<Image>, mut qa: Qa, cx: &mut AsyncApp) -> Result<()> {
     let before = disk_snapshot(&qa.data)?;
     let panel = open_panel(image.clone(), None, cx).await?;
+    panel.encoded(cx).await?;
+    panel
+        .window
+        .update(cx, |v, w, cx| -> Result<()> {
+            let positions = v.ui_positions.borrow();
+            ensure(
+                !positions.contains_key("save-template"),
+                "默认界面不应展开命名模板",
+            )?;
+            ensure(
+                v.filename.read(cx).focus_handle.is_focused(w),
+                "首次打开应聚焦文件名",
+            )?;
+            for id in [
+                "save-name",
+                "save-directory",
+                "save-format-png",
+                "save-options",
+                "save-submit",
+            ] {
+                let (x, y) = positions
+                    .get(id)
+                    .copied()
+                    .ok_or_else(|| format!("缺少控件：{id}"))?;
+                ensure(
+                    x > 0.
+                        && x < f32::from(w.viewport_size().width)
+                        && y > 0.
+                        && y < f32::from(w.viewport_size().height),
+                    id,
+                )?;
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())??;
+    panel.preview("save-panel.png", cx).await?;
+    let tab = Keystroke::parse("tab").map_err(|e| e.to_string())?;
+    cx.update_window(panel.window.into(), |_, w, cx| {
+        w.dispatch_keystroke(tab, cx);
+    })
+    .map_err(|e| e.to_string())?;
+    panel
+        .window
+        .update(cx, |v, w, cx| {
+            ensure(
+                v.directory.read(cx).focus_handle.is_focused(w),
+                "Tab 未从文件名切换到保存位置",
+            )
+        })
+        .map_err(|e| e.to_string())??;
+    panel.button("save-recent", cx).await?;
+    panel.button("save-folder-0", cx).await?;
+    panel.button("save-format-webp", cx).await?;
+    ensure(
+        panel.encoded(cx).await?.get(8..12) == Some(b"WEBP"),
+        "WebP 格式选择未生效",
+    )?;
+    panel.button("save-format-png", cx).await?;
+    panel.button("save-options", cx).await?;
+    panel.preview("save-options.png", cx).await?;
+    panel.button("save-date-1", cx).await?;
+    qa.pass("save_panel_compact_default_folder_and_options")?;
     panel
         .text("save-template", "template_{width}x{height}", cx)
         .await?;
@@ -848,7 +930,12 @@ async fn verify(image: Arc<Image>, mut qa: Qa, cx: &mut AsyncApp) -> Result<()> 
     )?;
     qa.pass("save_panel_template_manual_cancel_no_writes")?;
 
+    #[cfg(feature = "embedded-host")]
+    cx.update(|cx| crate::theme::apply_embedded(false, false, cx))
+        .map_err(|e| e.to_string())?;
     let panel = open_panel(image.clone(), None, cx).await?;
+    panel.preview("save-light.png", cx).await?;
+    panel.button("save-options", cx).await?;
     panel
         .text("save-template", "remember_{width}x{height}", cx)
         .await?;
@@ -866,7 +953,13 @@ async fn verify(image: Arc<Image>, mut qa: Qa, cx: &mut AsyncApp) -> Result<()> 
     if !remembered {
         panel.button("save-remember", cx).await?;
     }
-    panel.encoded(cx).await?;
+    // 模拟大图仍在编码时立即提交，第二次提交不得重复创建文件。
+    #[cfg(test)]
+    panel
+        .window
+        .update(cx, |v, w, cx| v.submit_during_encoding(w, cx))
+        .map_err(|e| e.to_string())?;
+    #[cfg(not(test))]
     panel.button("save-submit", cx).await?;
     let path = match panel.completed(cx).await? {
         SaveOutcome::Saved { path, .. } => path,
@@ -949,6 +1042,18 @@ async fn verify(image: Arc<Image>, mut qa: Qa, cx: &mut AsyncApp) -> Result<()> 
             )
         })
         .map_err(|e| e.to_string())??;
+    panel.button("save-recent", cx).await?;
+    panel.preview("save-folders.png", cx).await?;
+    panel.button("save-folder-0", cx).await?;
+    panel
+        .window
+        .update(cx, |v, _, _| {
+            ensure(
+                v.draft.directory == stored.config.directory,
+                "无法从最近位置切回默认文件夹",
+            )
+        })
+        .map_err(|e| e.to_string())??;
     panel.cancel(cx).await?;
     ensure(
         disk_snapshot(&qa.data)? == before,
@@ -1004,6 +1109,7 @@ async fn verify(image: Arc<Image>, mut qa: Qa, cx: &mut AsyncApp) -> Result<()> 
             && std::fs::read(&occupied)? == b"own existing file must survive",
         "同名提示前覆盖了原文件",
     )?;
+    panel.preview("save-duplicates.png", cx).await?;
     panel.button("save-overwrite-cancel", cx).await?;
     ensure(
         panel.outcome.borrow().is_none(),
@@ -1098,6 +1204,8 @@ pub(crate) fn run() -> Result<()> {
     let report = qa.root.join("ui.jsonl");
     let report_on_finish = report.clone();
     Application::new().with_assets(crate::toolbar_icons::IconAssets).run(move |cx: &mut App| {
+        #[cfg(feature = "embedded-host")]
+        crate::theme::apply_embedded(true, false, cx);
         let host = cx.open_window(WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(400.), px(110.)), cx))),
             titlebar: Some(TitlebarOptions { title: Some("RustShot 保存专项（合成图）".into()), ..Default::default() }),
@@ -1141,4 +1249,10 @@ fn close_owned_windows(cx: &mut App) {
         let _ = cx.update_window(window, |_, w, _| w.remove_window());
     }
     cx.quit();
+}
+
+#[test]
+#[ignore = "独立运行 GPUI 保存窗口验收，使用合成图片与隔离数据目录"]
+fn native_save_panel_roundtrip() {
+    run().expect("保存窗口原生验收失败");
 }

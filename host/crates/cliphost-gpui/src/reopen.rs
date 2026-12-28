@@ -4,14 +4,23 @@
 use std::{collections::HashSet, rc::Rc, sync::Arc};
 
 use chrono::{DateTime, Local};
-use cliphost_core::{host::HostState, i18n::tr};
+use cliphost_core::{
+    extra_settings::{
+        DEFAULT_REOPEN_HISTORY_LIMIT, DEFAULT_REOPEN_MENU_LIMIT,
+        MAX_REOPEN_HISTORY_LIMIT, MAX_REOPEN_MENU_LIMIT,
+    },
+    host::HostState,
+    i18n::tr,
+};
 use gpui::{
     div, list, prelude::*, px, size, AnyElement, App, Bounds, Context, Entity,
     FocusHandle, KeyDownEvent, ListAlignment, ListState, MouseButton, SharedString,
     Stateful, Subscription, Task, Window, WindowBounds, WindowHandle, WindowOptions,
 };
-use gpui_rsx::rsx;
 use serde_json::{json, Value};
+
+#[path = "reopen_view.rs"]
+mod view;
 
 use crate::{
     crisp_svg::svg,
@@ -24,6 +33,14 @@ use crate::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab { History, Exclusions }
+
+const CONTEXT_ACTIONS: [(&str, &str, (&str, &str)); 5] = [
+    ("reopen-context-open", "folder-open", ("打开文件夹", "Open folder")),
+    ("reopen-context-copy", "copy", ("复制路径", "Copy path")),
+    ("reopen-context-add", "plus", ("添加到文件菜单", "Add to File menu")),
+    ("reopen-context-exclude", "filter", ("不再记录此文件夹…", "Exclude this folder…")),
+    ("reopen-context-remove", "delete", ("从历史记录中移除", "Remove from history")),
+];
 
 #[derive(Clone)]
 enum Row {
@@ -64,9 +81,18 @@ fn title(value: &Value) -> String {
     path.rsplit(['\\', '/']).next().filter(|name| !name.is_empty()).unwrap_or(path).into()
 }
 
-fn matches_query(value: &Value, query: &str) -> bool {
-    let query = query.trim().to_lowercase();
-    query.is_empty() || path_of(value).to_lowercase().contains(&query) || title(value).to_lowercase().contains(&query)
+fn folder_filter(query: &str) -> impl Fn(&Value) -> bool {
+    let query = query.trim().to_lowercase().replace('/', "\\");
+    move |value| query.is_empty() || path_of(value).to_lowercase().replace('/', "\\").contains(&query)
+        || title(value).to_lowercase().contains(&query)
+}
+
+fn history_rows(entries: Vec<Value>, query: &str, oldest_first: bool) -> Vec<Row> {
+    // The core returns the newest entry first. Only change presentation order.
+    let mut rows = entries.into_iter().filter(folder_filter(query))
+        .map(Row::History).collect::<Vec<_>>();
+    if oldest_first { rows.reverse(); }
+    rows
 }
 
 fn entry_key(value: &Value) -> String {
@@ -108,7 +134,8 @@ pub struct ReopenWindow {
     list: ListState,
     scrollbar: ScrollbarState,
     settings_open: bool,
-    more: bool,
+    oldest_first: bool,
+    context_anchor: Option<gpui::Point<gpui::Pixels>>,
     context: Option<Value>,
     confirm: Option<Confirm>,
     dialog_selection: usize,
@@ -146,22 +173,22 @@ impl ReopenWindow {
             SearchEvent::Submit => this.open_cursor(window, cx),
             SearchEvent::Escape => this.escape(window, cx),
         })];
-        for (input, history) in [(&limit_input, true), (&menu_input, false)] {
-            subscriptions.push(cx.subscribe_in(input, window, move |this: &mut Self, _, event, window, cx| {
-                if matches!(event, SearchEvent::Submit) { this.commit_limit(history, window, cx); }
+        for input in [&limit_input, &menu_input] {
+            subscriptions.push(cx.subscribe_in(input, window, |this: &mut Self, _, event, window, cx| {
+                if matches!(event, SearchEvent::Submit) { this.commit_limit(window, cx); }
             }));
             let focus = input.read(cx).focus_handle();
-            subscriptions.push(cx.on_blur(&focus, window, move |this: &mut Self, window, cx| this.commit_limit(history, window, cx)));
+            subscriptions.push(cx.on_blur(&focus, window, |this: &mut Self, window, cx| this.commit_limit(window, cx)));
         }
         let mut this = Self {
             host, tokens, dark, quick, active: true, leave_locked: false,
             had_activation: false, initialized: false, display: 0, target_hwnd: 0,
             focus: cx.focus_handle(), search, limit_input, menu_input,
             _subscriptions: subscriptions, query: String::new(), tab: Tab::History,
-            snapshot: json!({"entries":[],"opened":[],"exclusions":[],"recording":true,"historyLimit":200,"menuLimit":10,"showMenu":false}),
+            snapshot: json!({"entries":[],"opened":[],"exclusions":[],"recording":true,"historyLimit":DEFAULT_REOPEN_HISTORY_LIMIT,"menuLimit":DEFAULT_REOPEN_MENU_LIMIT,"showMenu":false}),
             projection: Vec::new(), selected: HashSet::new(), cursor: None,
             list: ListState::new(0, ListAlignment::Top, px(100.0)), scrollbar: ScrollbarState::default(),
-            settings_open: false, more: false, context: None, confirm: None, dialog_selection: 0, context_selection: 0, undo: None,
+            settings_open: false, oldest_first: false, context_anchor: None, context: None, confirm: None, dialog_selection: 0, context_selection: 0, undo: None,
             feedback: None, error: None, failed_request: None,
             epoch: 0, loading: false, refresh_pending: false, busy: false, queued_settings: None, load: None, mutation: None, close_waiters: Vec::new(),
         };
@@ -263,8 +290,7 @@ impl ReopenWindow {
         }
         this.settings_open = settings_open && !quick;
         this.search.update(cx, |input, cx| input.set_text(query.to_string(), window, cx));
-        this.limit_input.update(cx, |input, cx| input.set_text("200".into(), window, cx));
-        this.menu_input.update(cx, |input, cx| input.set_text("10".into(), window, cx));
+        this.load_limit_fields(window, cx);
         this.query = query.into();
         this.reload(cx);
         this
@@ -301,15 +327,7 @@ impl ReopenWindow {
     pub fn prepare_leave(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
         if self.is_composing(cx) { return Err(tr("请先完成输入法组合", "Finish composing text first").into()); }
         if let Some(error) = self.persistence_error() { return Err(error); }
-        if self.settings_open {
-            let history = self.limit_input.read(cx).text().trim().parse::<u64>().map_err(|_| tr("请输入有效的历史上限", "Enter a valid history limit"))?.clamp(1, 2000);
-            let menu = self.menu_input.read(cx).text().trim().parse::<u64>().map_err(|_| tr("请输入有效的菜单数量", "Enter a valid menu count"))?.clamp(1, history.min(100));
-            if self.snapshot["historyLimit"].as_u64() != Some(history) || self.snapshot["menuLimit"].as_u64() != Some(menu) {
-                self.mutate(json!({"action":"settings","historyLimit":history,"menuLimit":menu}), cx);
-            }
-            self.limit_input.update(cx, |input, cx| input.set_text(history.to_string(), window, cx));
-            self.menu_input.update(cx, |input, cx| input.set_text(menu.to_string(), window, cx));
-        }
+        if self.settings_open { self.apply_limits(window, cx)?; }
         Ok(())
     }
 
@@ -340,7 +358,6 @@ impl ReopenWindow {
         self.loading = false;
         self.context = None;
         self.confirm = None;
-        self.more = false;
         self.selected.clear();
         if active && !self.busy { self.reload(cx); }
         cx.notify();
@@ -356,9 +373,11 @@ impl ReopenWindow {
     }
 
     pub fn focus_handles(&self, cx: &App) -> Vec<FocusHandle> {
-        let mut handles = vec![self.search.read(cx).focus_handle(), self.focus.clone()];
-        if self.settings_open { handles.extend([self.limit_input.read(cx).focus_handle(), self.menu_input.read(cx).focus_handle()]); }
-        handles
+        if self.settings_open {
+            vec![self.limit_input.read(cx).focus_handle(), self.menu_input.read(cx).focus_handle(), self.focus.clone()]
+        } else {
+            vec![self.search.read(cx).focus_handle(), self.focus.clone()]
+        }
     }
 
     pub fn set_design_tokens(&mut self, tokens: DesignTokens, dark: bool, cx: &mut Context<Self>) {
@@ -376,9 +395,9 @@ impl ReopenWindow {
             selection: color(&t.selected), caret: color(&t.accent),
         };
         for input in [&self.search, &self.limit_input, &self.menu_input] {
-            input.update(cx, |input, cx| { input.set_colors(colors, cx); input.set_metrics(30.0, 12.0, 0.0, cx); });
+            input.update(cx, |input, cx| { input.set_colors(colors, cx); input.set_metrics(30.0, 13.0, 0.0, cx); });
         }
-        self.search.update(cx, |input, cx| input.set_placeholder(tr("搜索目录名称或路径", "Search folders…"), cx));
+        self.search.update(cx, |input, cx| input.set_placeholder(tr("搜索文件夹名或路径", "Search name or path"), cx));
     }
 
     fn current(&self) -> bool {
@@ -429,26 +448,28 @@ impl ReopenWindow {
         let old = self.projection.iter().map(row_key).collect::<Vec<_>>();
         self.projection = if self.quick {
             let opened = self.snapshot["opened"].as_array().cloned().unwrap_or_default().into_iter()
-                .filter(|row| matches_query(row, &self.query)).collect::<Vec<_>>();
-            let recent = self.entries().into_iter().filter(|row| row["opened"].as_bool() != Some(true) && matches_query(row, &self.query))
-                .take(self.snapshot["menuLimit"].as_u64().unwrap_or(10).clamp(1, 100) as usize).collect::<Vec<_>>();
+                .filter(folder_filter(&self.query)).collect::<Vec<_>>();
+            let recent = self.entries().into_iter().filter(|row| row["opened"].as_bool() != Some(true)).filter(folder_filter(&self.query))
+                .take(self.snapshot["menuLimit"].as_u64().unwrap_or(DEFAULT_REOPEN_MENU_LIMIT as u64).clamp(1, MAX_REOPEN_MENU_LIMIT as u64) as usize).collect::<Vec<_>>();
             let mut projection = Vec::new();
             if !opened.is_empty() { projection.push(Row::Label(tr("当前已打开", "Open now"))); projection.extend(opened.into_iter().map(Row::Opened)); }
-            projection.push(Row::Label(tr("最近记录", "Recent")));
+            if !recent.is_empty() { projection.push(Row::Label(tr("最近关闭", "Recently closed"))); }
             projection.extend(recent.into_iter().map(Row::History));
             projection
         } else if self.tab == Tab::History {
-            self.entries().into_iter().filter(|row| matches_query(row, &self.query)).map(Row::History).collect()
+            history_rows(self.entries(), &self.query, self.oldest_first)
         } else {
             self.snapshot["exclusions"].as_array().cloned().unwrap_or_default().into_iter()
-                .filter(|row| matches_query(row, &self.query)).map(Row::Exclusion).collect()
+                .filter(folder_filter(&self.query)).map(Row::Exclusion).collect()
         };
         let keys = self.projection.iter().map(row_key).collect::<Vec<_>>();
         if preserve { crate::list_reconcile::reconcile(&self.list, &old, &keys); }
         else { self.list.reset(keys.len()); self.list.scroll_to(gpui::ListOffset { item_ix: 0, offset_in_item: px(0.0) }); }
         let current = keys.iter().cloned().collect::<HashSet<_>>();
         self.selected.retain(|key| current.contains(key));
-        self.cursor = self.cursor.filter(|index| *index < keys.len());
+        self.cursor = if preserve {
+            self.cursor.and_then(|index| old.get(index)).and_then(|key| keys.iter().position(|candidate| candidate == key))
+        } else { None };
         self.scrollbar.invalidate_measurements();
         cx.notify();
     }
@@ -515,7 +536,7 @@ impl ReopenWindow {
                         this.snapshot = reply["snapshot"].clone();
                         this.undo = reply.get("undo").filter(|undo| !undo.is_null()).cloned();
                         if !retain_failure {
-                            this.selected.clear(); this.context = None; this.confirm = None; this.more = false;
+                            this.selected.clear(); this.context = None; this.confirm = None;
                             this.failed_request = None;
                             this.error = None;
                         }
@@ -547,21 +568,63 @@ impl ReopenWindow {
         self.projection.iter().filter_map(|row| match row { Row::History(entry) if self.selected.contains(&entry_key(entry)) => Some(entry.clone()), _ => None }).collect()
     }
 
-    fn commit_limit(&mut self, _history: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |input, cx| input.set_text(String::new(), window, cx));
+        self.query.clear();
+        self.selected.clear();
+        self.search.read(cx).focus_handle().focus(window);
+        self.reproject(false, cx);
+    }
+
+    fn load_limit_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for (input, key, default) in [
+            (&self.limit_input, "historyLimit", DEFAULT_REOPEN_HISTORY_LIMIT),
+            (&self.menu_input, "menuLimit", DEFAULT_REOPEN_MENU_LIMIT),
+        ] {
+            let value = self.snapshot[key].as_i64().unwrap_or(i64::from(default)).to_string();
+            input.update(cx, |input, cx| input.set_text(value, window, cx));
+        }
+    }
+
+    fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_composing(cx) { return; }
+        if self.settings_open {
+            if let Err(error) = self.prepare_leave(window, cx) {
+                self.error = Some(error);
+                cx.notify();
+                return;
+            }
+        } else {
+            if self.loading || self.busy { return; }
+            self.load_limit_fields(window, cx);
+        }
+        self.settings_open = !self.settings_open;
+        self.focus.focus(window);
+        cx.notify();
+    }
+
+    fn commit_limit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.settings_open || self.limit_input.read(cx).is_composing() || self.menu_input.read(cx).is_composing() { return; }
-        let history = self.limit_input.read(cx).text().trim().parse::<u64>();
-        let menu = self.menu_input.read(cx).text().trim().parse::<u64>();
-        let (Ok(history), Ok(menu)) = (history, menu) else {
-            self.error = Some(tr("请输入有效的记录数量", "Enter a valid record count").into());
-            cx.notify(); return;
-        };
-        let history = history.clamp(1, 2000);
-        let menu = menu.clamp(1, history.min(100));
+        if let Err(error) = self.apply_limits(window, cx) {
+            self.error = Some(error);
+            cx.notify();
+        }
+    }
+
+    fn apply_limits(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let history = self.limit_input.read(cx).text().trim().parse::<u64>()
+            .map_err(|_| tr("请输入有效的历史上限", "Enter a valid history limit"))?
+            .clamp(1, MAX_REOPEN_HISTORY_LIMIT as u64);
+        let menu = self.menu_input.read(cx).text().trim().parse::<u64>()
+            .map_err(|_| tr("请输入有效的菜单数量", "Enter a valid menu count"))?
+            .clamp(1, history.min(MAX_REOPEN_MENU_LIMIT as u64));
+        if self.failed_request.is_none() && self.error.take().is_some() { cx.notify(); }
         if self.snapshot["historyLimit"].as_u64() != Some(history) || self.snapshot["menuLimit"].as_u64() != Some(menu) || self.queued_settings.is_some() {
             self.mutate(json!({"action":"settings","historyLimit":history,"menuLimit":menu}), cx);
         }
         self.limit_input.update(cx, |input, cx| input.set_text(history.to_string(), window, cx));
         self.menu_input.update(cx, |input, cx| input.set_text(menu.to_string(), window, cx));
+        Ok(())
     }
 
     fn open_entry(&mut self, row: Value, window: &mut Window, cx: &mut Context<Self>) {
@@ -625,15 +688,18 @@ impl ReopenWindow {
     }
 
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.confirm.take().is_some() || self.context.take().is_some() || std::mem::take(&mut self.more) { cx.notify(); return; }
+        if self.confirm.take().is_some() || self.context.take().is_some() { cx.notify(); return; }
+        if self.settings_open { self.toggle_settings(window, cx); return; }
         if !self.selected.is_empty() { self.selected.clear(); cx.notify(); return; }
         if self.quick { self.dismiss(window, cx); }
+        else if !self.query.is_empty() { self.clear_search(window, cx); }
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_composing(cx) { return; }
         let key = event.keystroke.key.as_str();
         if key == "escape" { self.escape(window, cx); window.prevent_default(); cx.stop_propagation(); return; }
+        if self.settings_open { return; }
         if let Some(confirm) = self.confirm.clone() {
             let controls = match &confirm { Confirm::Clear { .. } => 2, Confirm::Exclude { path, .. } if is_shell(path) => 3, _ => 4 };
             if key == "tab" {
@@ -649,19 +715,13 @@ impl ReopenWindow {
             }
             window.prevent_default(); cx.stop_propagation(); cx.notify(); return;
         }
-        if let Some(row) = self.context.clone() {
+        if self.context.is_some() {
             if matches!(key, "up" | "down" | "tab") {
                 let backwards = key == "up" || (key == "tab" && event.keystroke.modifiers.shift);
-                self.context_selection = (self.context_selection + if backwards { 4 } else { 1 }) % 5;
+                let count = CONTEXT_ACTIONS.len();
+                self.context_selection = (self.context_selection + if backwards { count - 1 } else { 1 }) % count;
             } else if matches!(key, "enter" | "space") {
-                let path = path_of(&row).to_string();
-                match self.context_selection {
-                    0 => self.open_entry(row, window, cx),
-                    1 => self.mutate(json!({"action":"remove","entries":[row]}), cx),
-                    2 => { self.context = None; self.dialog_selection = 0; self.confirm = Some(Confirm::Exclude { path, entries: self.entries(), children: false, remove: false }); },
-                    3 => self.perform_path(path, "copy", 0, window, cx),
-                    _ => self.perform_path(path, "add", 0, window, cx),
-                }
+                self.run_context_action(self.context_selection, window, cx);
             }
             window.prevent_default(); cx.stop_propagation(); cx.notify(); return;
         }
@@ -684,9 +744,28 @@ impl ReopenWindow {
             }
         } else if key == "f10" && event.keystroke.modifiers.shift {
             if let Some(Row::History(row)) = self.cursor.and_then(|index| self.projection.get(index)) {
+                self.context_anchor = None;
+                self.context_selection = 0;
                 self.context = Some(row.clone()); cx.notify(); cx.stop_propagation();
             }
         }
+    }
+
+    fn run_context_action(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.context.take() else { return; };
+        let path = path_of(&row).to_string();
+        match CONTEXT_ACTIONS[index].0 {
+            "reopen-context-open" => self.open_entry(row, window, cx),
+            "reopen-context-copy" => self.perform_path(path, "copy", 0, window, cx),
+            "reopen-context-add" => self.perform_path(path, "add", 0, window, cx),
+            "reopen-context-exclude" => {
+                self.dialog_selection = 0;
+                self.confirm = Some(Confirm::Exclude { path, entries: self.entries(), children: false, remove: false });
+            }
+            "reopen-context-remove" => self.mutate(json!({"action":"remove","entries":[row]}), cx),
+            _ => unreachable!(),
+        }
+        cx.notify();
     }
 
     pub fn has_overlay(&self) -> bool { self.confirm.is_some() || self.context.is_some() }
@@ -717,92 +796,12 @@ impl ReopenWindow {
     }
 
     fn checkbox(&self, checked: bool, t: &ThemeTokens) -> gpui::Div {
-        div().size(px(14.0)).flex_none().rounded(px(3.0)).border_1().border_color(color(&t.border))
+        div().size(px(15.0)).flex_none().rounded(px(4.0)).border_1().border_color(color(if checked { &t.accent } else { &t.border_secondary }))
             .bg(if checked { color(&t.accent) } else { gpui::transparent_black() })
             .flex().items_center().justify_center()
             .when(checked, |element| element.child(self.icon("check", 11.0).text_color(color(&t.background))))
     }
 
-    fn render_row(&mut self, index: usize, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(row) = self.projection.get(index).cloned() else { return div().into_any_element(); };
-        let t = self.tokens.theme(self.dark).clone();
-        if let Row::Label(label) = row {
-            return div().h(px(28.0)).px(px(12.0)).pt(px(8.0)).text_size(px(11.0)).text_color(color(&t.text_muted)).child(label).into_any_element();
-        }
-        let (value, opened, rule) = match row { Row::History(row) => (row, false, false), Row::Opened(row) => (row, true, false), Row::Exclusion(row) => (row, false, true), Row::Label(_) => unreachable!() };
-        let key = entry_key(&value);
-        let selected = self.selected.contains(&key);
-        let name = if rule { path_of(&value).to_string() } else { title(&value) };
-        let path = path_of(&value).to_string();
-        let mut element = rsx! { <div id={SharedString::from(format!("reopen-row-{index}"))} min_h={px(if rule { 66.0 } else { 58.0 })}
-            w_full px={px(10.0)} py={px(7.0)} flex items_center gap={px(10.0)} rounded={px(5.0)}
-            bg={if selected || self.cursor == Some(index) { color(&t.selected) } else { gpui::transparent_black() }} /> }
-            .hover(|style| style.bg(color(&t.hover)))
-            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| { this.cursor = Some(index); this.focus.focus(window); cx.notify(); }));
-        if !self.quick && !rule {
-            let entry_key = key.clone();
-            element = element.child(div().id(SharedString::from(format!("reopen-check-{index}"))).p(px(3.0)).cursor_pointer().child(self.checkbox(selected, &t))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.busy || this.leave_locked { return; }
-                    if !this.selected.remove(&entry_key) { this.selected.insert(entry_key.clone()); }
-                    cx.stop_propagation(); cx.notify();
-                })));
-        }
-        element = element.child(self.icon(if opened || value["opened"].as_bool() == Some(true) { "folder-open" } else { "folder-closed" }, 18.0).text_color(color(&t.text_muted)));
-        let open_value = value.clone();
-        let mut text = div().id(SharedString::from(format!("reopen-main-{index}"))).flex_1().min_w_0().flex().flex_col().gap(px(3.0)).cursor_pointer()
-            .child(div().w_full().min_w_0().h(px(18.0)).flex_none().flex().items_center().gap(px(7.0)).child(div().flex_1().min_w_0().line_clamp(1).text_size(px(12.0)).child(name))
-                .when(!rule && !opened && value["opened"].as_bool() == Some(true), |element| element.child(div().flex_none().text_size(px(10.0)).text_color(color(&t.text_muted)).child(tr("当前已打开", "Open now")))))
-            .child(div().w_full().min_w_0().h(px(16.0)).flex_none().line_clamp(1).text_size(px(11.0)).text_color(color(&t.text_muted)).child(if rule {
-                if value["includeChildren"].as_bool() == Some(true) { tr("此目录及其子目录", "Include subfolders").into() } else { tr("仅此目录", "This folder only").into() }
-            } else { path.clone() }));
-        text = text.tooltip(crate::settings::settings_help(path, t.clone())).on_click(cx.listener(move |this, _, window, cx| {
-            if !rule { this.open_entry(open_value.clone(), window, cx); }
-        }));
-        element = element.child(text);
-        if rule {
-            let rule = value.clone();
-            element = element.child(self.button(SharedString::from(format!("reopen-rule-remove-{index}")), tr("解除", "Remove"))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.mutate(json!({"action":"unexclude","path":rule["path"],"revision":rule["revision"]}), cx);
-                })));
-        } else if opened {
-            element = element.child(div().flex_none().text_size(px(11.0)).text_color(color(&t.text_muted)).child(tr("切换到", "Switch to")));
-        } else {
-            if !self.quick { element = element.child(div().flex_none().text_size(px(11.0)).text_color(color(&t.text_muted)).child(record_time(&value))); }
-            let context_value = value.clone();
-            let right_value = value.clone();
-            element = element.child(div().id(SharedString::from(format!("reopen-more-{index}"))).w(px(26.0)).h(px(28.0)).flex_none().flex().items_center().justify_center().cursor_pointer().child(self.icon("more", 15.0).text_color(color(&t.text_muted)))
-                .on_click(cx.listener(move |this, _, _, cx| { this.context = Some(context_value.clone()); this.context_selection = 0; cx.stop_propagation(); cx.notify(); })))
-                .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| { this.context = Some(right_value.clone()); this.context_selection = 0; cx.stop_propagation(); cx.notify(); }));
-        }
-        element.into_any_element()
-    }
-
-    fn render_context(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(row) = self.context.clone() else { return div().into_any_element(); };
-        let t = self.tokens.theme(self.dark).clone();
-        let path = path_of(&row).to_string();
-        let open_row = row.clone();
-        let remove_row = row.clone();
-        let exclude_row = row.clone();
-        let copy_path = path.clone();
-        let add_path = path;
-        let card = rsx! { <div absolute right={px(18.0)} top={px(118.0)} w={px(246.0)} max_w_full p={px(6.0)} flex flex_col gap={px(2.0)}
-            rounded={px(7.0)} border_1 border_color={color(&t.border)} bg={color(&t.surface)} shadow_lg /> }
-            .child(div().px(px(8.0)).py(px(5.0)).text_size(px(11.0)).truncate().text_color(color(&t.text_muted)).child(title(&row)))
-            .child(self.button("reopen-context-open", tr("打开", "Open")).on_click(cx.listener(move |this, _, window, cx| this.open_entry(open_row.clone(), window, cx))))
-            .child(self.button("reopen-context-remove", tr("从重开历史移除", "Remove from Reopen history")).on_click(cx.listener(move |this, _, _, cx| this.mutate(json!({"action":"remove","entries":[remove_row.clone()]}), cx))))
-            .child(self.button("reopen-context-exclude", tr("不再记录此目录…", "Stop recording this folder…")).on_click(cx.listener(move |this, _, _, cx| {
-                this.context = None;
-                this.dialog_selection = 0;
-                this.confirm = Some(Confirm::Exclude { path: path_of(&exclude_row).into(), entries: this.entries(), children: false, remove: false });
-                cx.notify();
-            })))
-            .child(self.button("reopen-context-copy", tr("复制路径", "Copy path")).on_click(cx.listener(move |this, _, window, cx| this.perform_path(copy_path.clone(), "copy", 0, window, cx))))
-            .child(self.button("reopen-context-add", tr("添加到文件菜单", "Add to File menu")).on_click(cx.listener(move |this, _, window, cx| this.perform_path(add_path.clone(), "add", 0, window, cx))));
-        div().absolute().inset_0().child(div().id("reopen-context-dismiss").absolute().inset_0().on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.context = None; cx.notify(); }))).child(card).into_any_element()
-    }
 
     fn render_confirm(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(confirm) = self.confirm.clone() else { return div().into_any_element(); };
@@ -810,13 +809,13 @@ impl ReopenWindow {
         let mut body = div().w_full().min_w_0().flex().flex_col().gap(px(12.0));
         match &confirm {
             Confirm::Clear { entries } => {
-                body = body.child(div().text_size(px(16.0)).child(tr("清空全部重开历史？", "Clear all Reopen history?")))
+                body = body.child(div().text_size(px(16.0)).child(tr("清空全部文件夹历史？", "Clear all folder history?")))
                     .child(div().text_size(px(12.0)).child(cliphost_core::trf!("将移除全部 {} 条历史，包括当前搜索结果之外的记录。", "Remove all {} records, including those outside the current search.", entries.len())))
                     .child(div().text_size(px(12.0)).text_color(color(&t.text_muted)).child(tr("不会删除实际文件夹，不影响排除规则，也不会暂停以后记录。", "Folders and exclusions are unchanged. Future recording is not paused.")));
             }
             Confirm::Exclude { path, entries, children, remove } => {
                 let count = if *remove { entries.iter().filter(|entry| matches_path(path_of(entry), path, *children)).count() } else { 0 };
-                body = body.child(div().text_size(px(16.0)).child(tr("不再记录此目录", "Stop recording this folder")))
+                body = body.child(div().text_size(px(16.0)).child(tr("不再记录此文件夹", "Stop recording this folder")))
                     .child(div().p(px(9.0)).rounded(px(5.0)).bg(color(&t.background)).text_size(px(12.0)).child(path.clone()));
                 if !is_shell(path) {
                     body = body.child(div().id("reopen-exclude-children").flex().items_center().gap(px(8.0)).cursor_pointer().child(self.checkbox(*children, &t)).child(tr("同时包含所有子目录", "Include subfolders"))
@@ -833,7 +832,7 @@ impl ReopenWindow {
                 .bg(color(&t.accent)).text_color(color(&t.background)).on_click(cx.listener(|this, _, _, cx| {
                     this.confirm_apply(cx);
                 }))));
-        div().absolute().inset_0().p(px(18.0)).flex().items_center().justify_center().bg(gpui::rgba(0x00000050))
+        div().absolute().inset_0().occlude().p(px(18.0)).flex().items_center().justify_center().bg(gpui::rgba(0x00000050))
             .child(div().id("reopen-confirm-scroll").w(px(410.0)).max_w_full().max_h_full().overflow_y_scroll().p(px(20.0)).rounded(px(9.0)).border_1().border_color(color(&t.border)).bg(color(&t.surface)).shadow_lg().child(body))
             .into_any_element()
     }
@@ -849,142 +848,26 @@ fn row_key(row: &Row) -> String {
     match row { Row::Label(label) => format!("label:{label}"), Row::History(row) => entry_key(row), Row::Opened(row) => format!("opened:{}:{}", path_of(row), row["hwnd"]), Row::Exclusion(row) => format!("excluded:{}:{}", path_of(row), row["revision"]) }
 }
 
-impl Render for ReopenWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.tokens.theme(self.dark).clone();
-        let recording = self.snapshot["recording"].as_bool().unwrap_or(true);
-        let count = self.snapshot["entries"].as_array().map_or(0, Vec::len);
-        let exclusions = self.snapshot["exclusions"].as_array().map_or(0, Vec::len);
-        let mut header = rsx! { <div flex_none px={px(18.0)} pt={px(15.0)} pb={px(10.0)} flex items_center gap={px(10.0)} /> }
-            .child(self.icon("folder-open", 17.0).text_color(color(&t.accent)))
-            .child(div().id("reopen-caption-drag").flex_1().min_w_0().flex().flex_col().gap(px(3.0)).child(div().text_size(px(if self.quick { 15.0 } else { 18.0 })).child(tr("重开", "Reopen")))
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                    if this.quick { let _ = platform::begin_owned_move_at_client(window, event.position); cx.stop_propagation(); }
-                }))
-                .when(!self.quick, |element| element.child(div().text_size(px(11.0)).text_color(color(&t.text_muted)).child(tr("整理最近使用的文件夹", "Organize recently used folders")))));
-        if self.quick {
-            header = header.child(self.button("reopen-close", "×").on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx))));
-        } else {
-            header = header.child(self.button("reopen-recording", if recording { tr("记录中", "Recording") } else { tr("已暂停记录", "Recording paused") })
-                .text_color(color(if recording { &t.accent } else { &t.text_muted }))
-                .on_click(cx.listener(move |this, _, _, cx| this.mutate(json!({"action":"settings","recording":!recording}), cx))))
-                .child(self.button("reopen-more", "⋯").on_click(cx.listener(|this, _, _, cx| { this.more = !this.more; this.context = None; cx.notify(); })));
-        }
-        let search = rsx! { <div flex_none mx={px(18.0)} mb={px(10.0)} px={px(9.0)} h={px(34.0)} flex items_center gap={px(8.0)} rounded={px(6.0)} border_1 border_color={color(&t.border)} bg={color(&t.search_background)} /> }
-            .child(self.icon("search", 15.0).text_color(color(&t.text_muted)))
-            .child(div().flex_1().min_w_0().child(self.search.clone()))
-            .when(!self.query.is_empty(), |element| element.child(self.button("reopen-clear-search", "×").border_0().bg(gpui::transparent_black()).on_click(cx.listener(|this, _, window, cx| {
-                this.search.update(cx, |input, cx| input.set_text(String::new(), window, cx));
-                this.query.clear(); this.selected.clear(); this.reproject(false, cx);
-            }))));
-        let mut body = div().relative().size_full().flex().flex_col().overflow_hidden().track_focus(&self.focus)
-            .font_family(self.tokens.typography.font_family.clone()).text_size(px(12.0)).text_color(color(&t.text)).bg(color(&t.background))
-            .capture_key_down(cx.listener(|this, event, window, cx| this.key_down(event, window, cx)))
-            .child(header).child(search);
-        if !self.quick {
-            let mut tabs = div().flex_none().h(px(36.0)).px(px(18.0)).flex().items_center().gap(px(14.0)).border_b_1().border_color(color(&t.border));
-            for (tab, label) in [(Tab::History, format!("{} {count}", tr("历史记录", "History"))), (Tab::Exclusions, format!("{} {exclusions}", tr("不再记录", "Excluded")))] {
-                tabs = tabs.child(self.button(if tab == Tab::History { "reopen-history-tab" } else { "reopen-exclusions-tab" }, label)
-                    .border_0().bg(gpui::transparent_black()).text_color(color(if self.tab == tab { &t.accent } else { &t.text_muted }))
-                    .on_click(cx.listener(move |this, _, _, cx| { this.tab = tab; this.selected.clear(); this.context = None; this.reproject(false, cx); })));
-            }
-            body = body.child(tabs);
-            if !recording { body = body.child(div().flex_none().px(px(18.0)).py(px(7.0)).text_size(px(11.0)).text_color(color(&t.text_muted)).child(tr("已暂停新增，已有记录仍可使用和管理", "New recording is paused. Existing history remains available."))); }
-            if self.tab == Tab::History {
-                let visible_count = self.projection.len();
-                let selected = self.selected.len();
-                let all = selected > 0 && selected == visible_count;
-                let mut selection = div().flex_none().h(px(36.0)).px(px(18.0)).flex().items_center().gap(px(9.0))
-                    .child(div().id("reopen-select-all").flex().items_center().gap(px(9.0)).cursor_pointer().child(self.checkbox(all, &t))
-                        .child(div().text_size(px(11.0)).text_color(color(&t.text_muted)).child(if selected == 0 { cliphost_core::trf!("当前结果 {} 条", "{} results", visible_count) } else { cliphost_core::trf!("已选 {} 条", "{} selected", selected) }))
-                        .on_click(cx.listener(move |this, _, _, cx| { if this.busy { return; } this.selected = if all { HashSet::new() } else { this.projection.iter().filter_map(|row| if let Row::History(row) = row { Some(entry_key(row)) } else { None }).collect() }; cx.notify(); })));
-                selection = selection.child(div().flex_1());
-                selection = if selected > 0 { selection.child(self.button("reopen-remove-selected", tr("移除记录", "Remove records")).on_click(cx.listener(|this, _, _, cx| this.mutate(json!({"action":"remove","entries":this.selected_entries()}), cx)))) }
-                    else { selection.child(div().text_size(px(11.0)).text_color(color(&t.text_muted)).child(tr("最近记录", "Last recorded"))) };
-                body = body.child(selection);
-            } else { body = body.child(div().flex_none().px(px(18.0)).py(px(9.0)).text_size(px(11.0)).text_color(color(&t.text_muted)).child(tr("解除后允许未来重新记录，不恢复已移除的历史", "Removing a rule allows future records; removed history is not restored."))); }
-        }
-        let weak = cx.weak_entity();
-        let virtual_list = list(self.list.clone(), move |index, window, cx| weak.update(cx, |this, cx| this.render_row(index, window, cx)).unwrap_or_else(|_| div().into_any_element())).w_full().flex_1().min_h_0();
-        let mut results = div().relative().flex_1().min_h_0().flex().flex_col().px(px(8.0)).pb(px(5.0));
-        let has_items = self.projection.iter().any(|row| !matches!(row, Row::Label(_)));
-        if has_items {
-            let weak = cx.weak_entity();
-            results = results.child(virtual_list).child(self.scrollbar.render("reopen-scrollbar", ScrollbarTarget::List(self.list.clone()), self.epoch,
-                ScrollbarStyle { ink: color(&t.text_muted), metrics: self.tokens.scrollbar, always_visible: false },
-                Rc::new(move |_, cx| { let _ = weak.update(cx, |_, cx| cx.notify()); })));
-        } else {
-            results = results.child(div().flex_1().min_h_0().px(px(18.0)).flex().flex_col().items_center().justify_center().gap(px(9.0)).text_color(color(&t.text_muted))
-                .child(self.icon(if self.query.is_empty() { "folder-open" } else { "search" }, 28.0))
-                .child(if self.loading { tr("正在读取…", "Loading…") } else if self.query.is_empty() { tr("暂无记录", "No records yet") } else { tr("没有匹配的记录", "No matching records") })
-                .child(div().text_size(px(11.0)).child(if recording { tr("使用过的目录会在这里记录", "Recently used folders appear here") } else { tr("记录已暂停，已有记录仍可管理", "Recording is paused; existing history can still be managed") })));
-        }
-        body = body.child(results);
-        if let Some(error) = self.error.clone() {
-            let retry = self.failed_request.clone();
-            let cancellable = self.failed_request.as_ref().is_some_and(|request| request["action"] != "settings");
-            body = body.child(div().flex_none().px(px(14.0)).py(px(7.0)).flex().items_center().gap(px(8.0)).bg(color(&t.surface))
-                .child(div().flex_1().min_w_0().text_size(px(11.0)).text_color(color(&t.error)).child(error))
-                .child(self.button("reopen-retry", tr("重试", "Retry")).on_click(cx.listener(move |this, _, _, cx| { if let Some(request) = retry.clone() { this.mutate(request, cx); } else { this.reload(cx); } })))
-                .when(cancellable, |row| row.child(self.button("reopen-cancel-failed", tr("取消本次操作", "Cancel this operation")).on_click(cx.listener(|this, _, _, cx| {
-                    this.failed_request = None; this.error = None; this.confirm = None; this.context = None; cx.notify();
-                })))));
-        }
-        if let Some(feedback) = self.feedback.clone() {
-            let mut feedback_row = div().flex_none().mx(px(12.0)).mb(px(6.0)).px(px(9.0)).py(px(5.0)).flex().items_center().gap(px(6.0)).rounded(px(5.0)).border_1().border_color(color(&t.border)).bg(color(&t.surface)).text_size(px(11.0))
-                .child(div().flex_1().min_w_0().child(feedback));
-            if let Some(undo) = self.undo.clone() { feedback_row = feedback_row.child(self.button("reopen-undo", tr("撤销", "Undo")).border_0().text_color(color(&t.accent)).on_click(cx.listener(move |this, _, _, cx| this.mutate(json!({"action":"restore","undo":undo.clone()}), cx)))); }
-            feedback_row = feedback_row.child(self.button("reopen-feedback-close", "×").border_0().on_click(cx.listener(|this, _, _, cx| { this.feedback = None; this.undo = None; cx.notify(); })));
-            body = body.child(feedback_row);
-        }
-        let footer = if self.quick {
-            div().flex_none().px(px(12.0)).py(px(7.0)).border_t_1().border_color(color(&t.border)).child(self.button("reopen-manage", tr("管理重开历史…", "Manage Reopen history…")).w_full().justify_start().border_0()
-                .on_click(cx.listener(|this, _, window, cx| { this.dismiss(window, cx); this.host.open_settings_page("explorer"); })))
-        } else {
-            div().flex_none().min_h(px(40.0)).px(px(12.0)).py(px(5.0)).border_t_1().border_color(color(&t.border)).flex().items_center().gap(px(5.0))
-                .child(self.button("reopen-settings", tr("记录设置", "History settings")).border_0().bg(gpui::transparent_black()).on_click(cx.listener(|this, _, window, cx| {
-                    if this.settings_open { this.commit_limit(true, window, cx); }
-                    else {
-                        this.limit_input.update(cx, |input, cx| input.set_text(this.snapshot["historyLimit"].as_u64().unwrap_or(200).to_string(), window, cx));
-                        this.menu_input.update(cx, |input, cx| input.set_text(this.snapshot["menuLimit"].as_u64().unwrap_or(10).to_string(), window, cx));
-                    }
-                    this.settings_open = !this.settings_open; cx.notify();
-                })))
-                .child(self.button("reopen-file-menu-settings", tr("文件菜单设置", "File menu settings")).border_0().bg(gpui::transparent_black()).on_click(cx.listener(|this, _, _, _| this.host.open_settings_page("menu_file"))))
-                .child(div().flex_1().min_w_0().text_size(px(10.0)).text_color(color(&t.text_muted)).child(tr("移除记录不会删除实际文件夹", "Removing records does not delete folders")))
-        };
-        body = body.child(footer);
-        if self.settings_open && !self.quick {
-            let show_menu = self.snapshot["showMenu"].as_bool().unwrap_or(false);
-            let controls = div().flex_none().px(px(18.0)).py(px(10.0)).flex().flex_col().gap(px(9.0)).border_t_1().border_color(color(&t.border)).bg(color(&t.surface))
-                .child(div().flex().flex_wrap().items_center().gap(px(10.0)).text_size(px(11.0))
-                    .child(tr("历史上限", "History limit"))
-                    .child(div().w(px(65.0)).h(px(30.0)).px(px(6.0)).rounded(px(4.0)).border_1().border_color(color(&t.border)).child(self.limit_input.clone()))
-                    .child(tr("菜单显示数量", "Menu items"))
-                    .child(div().w(px(65.0)).h(px(30.0)).px(px(6.0)).rounded(px(4.0)).border_1().border_color(color(&t.border)).child(self.menu_input.clone())))
-                .child(div().flex().flex_wrap().items_center().gap(px(6.0)).text_size(px(11.0)).child(tr("运行独立重开动作时", "When running Reopen"))
-                    .child(self.button("reopen-launch-direct", tr("直接重开最近目录", "Open latest")).text_color(color(if !show_menu { &t.accent } else { &t.text_muted })).on_click(cx.listener(|this, _, _, cx| this.mutate(json!({"action":"settings","showMenu":false}), cx))))
-                    .child(self.button("reopen-launch-window", tr("显示快捷重开窗", "Show quick window")).text_color(color(if show_menu { &t.accent } else { &t.text_muted })).on_click(cx.listener(|this, _, _, cx| this.mutate(json!({"action":"settings","showMenu":true}), cx)))))
-                .child(div().text_size(px(10.0)).text_color(color(&t.text_muted)).child(tr("按 Enter 或离开输入框保存；调小上限会在下次新增时整理。", "Press Enter or leave a field to save. Lower limits apply on the next record.")));
-            body = body.child(controls);
-        }
-        if self.more {
-            body = body.child(div().absolute().right(px(16.0)).top(px(52.0)).w(px(196.0)).p(px(6.0)).rounded(px(6.0)).border_1().border_color(color(&t.border)).bg(color(&t.surface)).shadow_lg()
-                .child(self.button("reopen-clear-all", tr("清空全部历史…", "Clear all history…")).w_full().border_0().on_click(cx.listener(|this, _, _, cx| {
-                    if !this.entries().is_empty() { this.confirm = Some(Confirm::Clear { entries: this.entries() }); this.dialog_selection = 0; }
-                    this.more = false; cx.notify();
-                }))));
-        }
-        if self.context.is_some() { body = body.child(self.render_context(cx)); }
-        if self.confirm.is_some() { body = body.child(self.render_confirm(cx)); }
-        body.when(self.busy || self.leave_locked, |body| body.child(div().absolute().inset_0().bg(gpui::rgba(0x00000010))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())))
-    }
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_search_keeps_revisions_and_sorts_only_matching_rows() {
+        let records = vec![
+            json!({"path":r"C:\Docs\Alpha","recordedAt":300}),
+            json!({"path":r"C:\Downloads","recordedAt":200}),
+            json!({"path":r"Z:\Docs\Beta","recordedAt":100}),
+        ];
+        let newest = history_rows(records.clone(), " docs/ ", false);
+        let oldest = history_rows(records.clone(), "DOCS", true);
+        assert_eq!(newest.len(), 2);
+        assert_eq!(row_key(&newest[0]), entry_key(&records[0]));
+        assert_eq!(row_key(&oldest[0]), entry_key(&records[2]));
+        assert!(folder_filter("主文件夹")(&json!({"path":"shell:home","title":"主文件夹"})));
+        assert!(history_rows(records, "not found", false).is_empty());
+    }
 
     #[test]
     fn folder_exclusion_preview_respects_boundaries_and_virtual_positions() {

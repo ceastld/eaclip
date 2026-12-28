@@ -1112,7 +1112,10 @@ impl CaptureView {
                 if self.image_canvas.is_some() {
                     tr!("另存为 · Ctrl+S", "Save as · Ctrl+S")
                 } else {
-                    tr!("保存 · Ctrl+S", "Save · Ctrl+S")
+                    tr!(
+                        "另存为 Ctrl+S · 快速保存 Ctrl+Shift+S",
+                        "Save as Ctrl+S · Quick save Ctrl+Shift+S"
+                    )
                 },
                 Action::Save,
                 true,

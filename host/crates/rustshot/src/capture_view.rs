@@ -5229,7 +5229,11 @@ impl CaptureView {
         let opened = crate::save_panel::SavePanel::open(
             image,
             protected,
-            tr!("保存图片", "Save image"),
+            if self.image_canvas.is_some() {
+                tr!("图片另存为", "Save image as")
+            } else {
+                tr!("保存截图", "Save screenshot")
+            },
             move |outcome, cx| {
                 use crate::save_panel::SaveOutcome;
                 match outcome {

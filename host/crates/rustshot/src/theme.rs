@@ -184,10 +184,16 @@ fn apply_mode(mode: ThemeMode, cx: &mut App) {
 
 /// 仅在按需 GPUI 应用启动后安装；托盘和待命工作进程不增加轮询或 GPU 初始化。
 pub(crate) fn install(cx: &mut App) {
+    if !cx.has_global::<ThemeState>() {
+        install_with_preferences(cx, &Preferences::load());
+    }
+}
+
+/// Pin workers already loaded the same settings for OCR warmup.
+pub(crate) fn install_with_preferences(cx: &mut App, preferences: &Preferences) {
     if cx.has_global::<ThemeState>() {
         return;
     }
-    let preferences = Preferences::load();
     crate::i18n::apply(preferences.language);
     set_mode(preferences.theme, cx);
     cx.spawn(async move |cx| loop {

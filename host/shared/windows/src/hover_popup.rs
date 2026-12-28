@@ -50,7 +50,7 @@ pub use win::Service;
 #[path = "hover_actions.rs"]
 mod actions;
 #[cfg(windows)]
-pub(crate) use actions::ImageActions;
+pub(crate) use actions::{ImageActions, ImageCommand};
 #[cfg(all(windows, test))]
 pub(crate) use win::tests::check_image_actions;
 
@@ -1354,7 +1354,8 @@ mod win {
                 let max_h = (work.bottom - work.top - 16)
                     .max(40)
                     .min((760.0 * show.scale) as i32);
-                let gap = (8.0 * show.scale).round() as i32;
+                // The image shadow already gives the list an 8 DIP margin.
+                let gap = if show.actions.is_some() { 0 } else { (8.0 * show.scale).round() as i32 };
                 let locked = (show.side_lock && show.glide)
                     .then(|| *ui.side_lock.lock().unwrap())
                     .flatten()
@@ -1413,12 +1414,8 @@ mod win {
                     max_w = max_w.min(side.width);
                     Some(side)
                 } else { None };
-                let mut strip = show.actions.as_ref().and_then(|actions|
-                    ActionStrip::new(actions, show.scale, (max_w - 2 * pad, max_h - 2 * pad)));
-                let strip_w = strip.as_ref().map_or(0, |s| s.width);
-                let strip_h = strip.as_ref().map_or(0, |s| s.height);
-                max_w -= strip_w;
-                let (width, height, image_size, image_height, max_offset) =
+                let mut strip = None;
+                let (width, height, image_size, body_width, max_offset) =
                     if let Some((image_width, image_height)) = show.content.media_dimensions() {
                         let Some((caption_width, caption_height)) = measure_image_caption(&show.content,
                             (max_w - 2 * pad).max(1), px, &mut ui.surface.lock().unwrap()) else {
@@ -1430,15 +1427,21 @@ mod win {
                             clear_presentation(hwnd, ui);
                             return;
                         }
-                        let ratio = ((max_w - 2 * pad).max(1) as f64 / image_width as f64)
-                            .min((max_h - 2 * pad - meta).max(1) as f64 / image_height as f64)
+                        let available = (max_w - 2 * pad, max_h - 2 * pad - meta);
+                        strip = show.actions.as_ref().and_then(|actions|
+                            ActionStrip::new(actions, show.scale, available));
+                        let strip_w = strip.as_ref().map_or(0, |s| s.width);
+                        let strip_h = strip.as_ref().map_or(0, |s| s.height);
+                        let ratio = (available.0.max(1) as f64 / image_width as f64)
+                            .min((available.1 - strip_h) as f64 / image_height as f64)
                             .min(1.0);
                         let w = (image_width as f64 * ratio).round().max(1.0) as i32;
                         let h = (image_height as f64 * ratio).round().max(1.0) as i32;
                         // Keep the measured caption width even for a small or
                         // height-limited image, so drawing cannot wrap it again.
-                        (w.max(caption_width) + 2 * pad + strip_w,
-                            (h + meta).max(strip_h) + 2 * pad, (w, h), h + meta, 0)
+                        let body_width = w.max(caption_width);
+                        (body_width.max(strip_w) + 2 * pad,
+                            h + meta + strip_h + 2 * pad, (w, h), body_width, 0)
                     } else {
                         let max_width = max_w.min((520.0 * show.scale) as i32);
                         let (body_width, measured) =
@@ -1484,7 +1487,19 @@ mod win {
                     if show.side_lock {
                         *ui.side_lock.lock().unwrap() = Some((show.owner, side.right));
                     }
-                    side.position(show.anchor, work, width, height)
+                    let (x, mut y) = side.position(show.anchor, work, width, height);
+                    if let Some(strip) = &mut strip {
+                        let mut pointer = POINT::default();
+                        let aim_y = if GetCursorPos(&mut pointer).is_ok() && contains(show.anchor, pointer) {
+                            pointer.y
+                        } else {
+                            show.anchor.top + (show.anchor.bottom - show.anchor.top) / 2
+                        };
+                        y = strip.position(side.right, RECT {
+                            left: pad, top: pad, right: width - pad, bottom: height - pad,
+                        }, body_width, aim_y, work);
+                    }
+                    (x, y)
                 } else if show.side_lock {
                     // Text follows the same session side beside the owner.
                     let mut owner = RECT::default();
@@ -1511,17 +1526,6 @@ mod win {
                 };
                 let owner = show.owner;
                 let generation = show.generation;
-                if let Some(strip) = &mut strip {
-                    let mut cursor = POINT::default();
-                    let aim_y = if GetCursorPos(&mut cursor).is_ok() && contains(show.anchor, cursor) {
-                        cursor.y
-                    } else {
-                        show.anchor.top + (show.anchor.bottom - show.anchor.top) / 2
-                    };
-                    strip.position(side.as_ref().is_some_and(|side| side.right), RECT {
-                        left: pad, top: pad, right: width - pad, bottom: height - pad,
-                    }, image_height, aim_y - y);
-                }
                 let mut from = RECT::default();
                 let glide = (show.glide && IsWindowVisible(hwnd).as_bool() && motion_enabled()
                     && GetWindowRect(hwnd, &mut from).is_ok() && (from.left, from.top) != (x, y)
@@ -1685,12 +1689,13 @@ mod win {
             WM_MOUSEMOVE if !changed => return,
             _ => {}
         }
-        if let (Some(key), Some(show)) = (clicked, &render.shown) {
+        if let (Some(key), Some(show), Some(strip)) = (clicked, &render.shown, &render.strip) {
             // A leave retickets the displayed image. A replacement or a
             // forced hide must invalidate a pending press before dispatch.
             if let Some(actions) = &show.actions {
-                if current(&ui.shared, show.generation) {
-                    let _ = actions.reply.try_send(key);
+                let mut popup = RECT::default();
+                if GetWindowRect(hwnd, &mut popup).is_ok() && current(&ui.shared, show.generation) {
+                    let _ = actions.reply.try_send(strip.command(key, popup, render.image_size));
                 }
             }
         }
@@ -1795,7 +1800,7 @@ mod win {
                 StretchDIBits(
                     buffer,
                     (body.left + body.right - render.image_size.0) / 2,
-                    pad,
+                    body.top,
                     render.image_size.0,
                     render.image_size.1,
                     0,
@@ -1824,7 +1829,7 @@ mod win {
                     SelectObject(buffer, pen);
                 }
 
-                pad + render.image_size.1 + pad - super::style::shadow_padding(show.scale)
+                body.top + render.image_size.1 + pad - super::style::shadow_padding(show.scale)
             } else {
                 pad - render.offset
             };
@@ -2746,7 +2751,13 @@ mod win {
                 let mid = (work.left + work.right) / 2;
                 let top = work.top + 80;
                 SetWindowPos(fixture.first.0, None, mid - 80, top, 160, 180, SWP_NOACTIVATE | SWP_NOZORDER).unwrap();
-                for (ticket, right, scale) in [(2, false, 1.0), (4, true, 1.25)] {
+                for (ticket, right, scale) in [(2, false, 1.0), (4, true, 1.25), (8, false, 1.5)] {
+                    let below = ticket == 8;
+                    let top = if below {
+                        SetWindowPos(fixture.first.0, None, mid - 80, work.bottom - 180,
+                            160, 180, SWP_NOACTIVATE | SWP_NOZORDER).unwrap();
+                        work.bottom - 80
+                    } else { top };
                     let mut next = lifecycle_image_request(&file, ticket);
                     next.dark = right;
                     next.side_lock = true;
@@ -2761,16 +2772,16 @@ mod win {
                         fixture.host.clone(), Some([x, top, x + 80, top + 80]), options)).unwrap();
                     apply(hwnd, ui);
                     let popup = rect(hwnd);
-                    assert!(if right { popup.left > mid + 80 } else { popup.right < mid - 80 });
+                    assert!(if right { popup.left >= mid + 80 } else { popup.right <= mid - 80 });
                     assert!(ui.render.lock().unwrap().glide.is_none(), "must not glide across the owner");
                     let (width, height) = (popup.right - popup.left, popup.bottom - popup.top);
                     let find = |key| {
                         let render = ui.render.lock().unwrap();
                         let strip = render.strip.as_ref().unwrap();
-                        let center = render.pad + (17. * scale).round() as i32;
-                        let x = if right { center } else { width - center };
-                        (0..height).filter(|y| strip.hit(POINT { x, y: *y }) == Some(key))
-                            .nth((15. * scale) as usize).map(|y| POINT { x, y })
+                        let center = render.pad + (14. * scale).round() as i32;
+                        let y = if below { height - center } else { center };
+                        let mut hits = (0..width).filter(|x| strip.hit(POINT { x: *x, y }) == Some(key));
+                        Some(POINT { x: (hits.next()? + hits.next_back()?) / 2, y })
                     };
                     let pin = find("raishot-pin").unwrap();
                     assert!(find("copy-only").is_none() && find("raishot-edit").is_none());
@@ -2793,27 +2804,44 @@ mod win {
                         let render = ui.render.lock().unwrap();
                         let strip = render.strip.as_ref().unwrap();
                         let image = strip.image;
-                        let offset = (10. * scale).round() as i32;
-                        let gap = POINT { x: if right { image.left - offset } else { image.right + offset }, y: pin.y };
+                        let distance = if right { popup.left + image.left - (mid + 80) }
+                            else { (mid - 80) - (popup.left + image.right) };
+                        assert_eq!(distance, render.pad, "commands must not add a side gutter");
+                        assert_eq!(image.top + render.image_size.1, image.bottom);
+                        assert!(if below { pin.y > image.bottom } else { pin.y < image.top });
+                        let offset = (8. * scale).round() as i32;
+                        let gap = POINT { x: pin.x, y: if below { image.bottom + offset } else { image.top - offset } };
                         assert!(strip.in_gap(gap) && strip.hit(gap).is_none());
                         let surface = ui.surface.lock().unwrap();
                         assert_eq!(surface.pixel(gap.x, gap.y), [0; 4]);
-                        assert_eq!(surface.pixel(pin.x, height / 2), [0; 4]);
+                        assert_eq!(surface.pixel(width / 2, pin.y), [0; 4]);
+                        assert!(surface.pixel(width / 2, image.bottom - 1)[1] > 180, "bottom of bitmap cropped");
                         assert_eq!(surface.pixel(image.left - 1, height / 2)[3], 255);
                         gap
                     };
                     if right {
                         mouse(WM_MOUSEMOVE, POINT { x: width / 2, y: height / 2 });
                         assert!(find("copy-only").is_some());
+                        save("toolbar");
                     }
                     mouse(WM_MOUSEMOVE, pin);
                     assert_eq!(ui.render.lock().unwrap().strip.as_ref().unwrap().hot, Some("raishot-pin"));
                     assert_eq!(find("raishot-pin"), Some(pin));
                     let (copy, edit) = (find("copy-only").unwrap(), find("raishot-edit").unwrap());
-                    assert!(pin.y < copy.y && copy.y < edit.y);
-                    assert_eq!(ui.surface.lock().unwrap().pixel(gap.x, gap.y), [0; 4]);
+                    assert_eq!((copy.y, edit.y), (pin.y, pin.y));
+                    assert!(if right { pin.x < copy.x && copy.x < edit.x }
+                        else { pin.x > copy.x && copy.x > edit.x });
+                    assert_eq!(rect(hwnd), popup, "expanding the row must not move the preview");
+                    let between = POINT { x: (pin.x + copy.x) / 2, y: pin.y };
+                    assert!(image_action_at(hwnd, ui, between).is_none());
+                    {
+                        let surface = ui.surface.lock().unwrap();
+                        assert_eq!(surface.pixel(between.x, between.y)[3], 255, "continuous toolbar surface");
+                        assert_eq!(surface.pixel(gap.x, gap.y), [0; 4]);
+                    }
                     save("actions");
                     mouse(WM_LBUTTONDOWN, pin);
+                    save("pressed");
                     fixture.leave(owner, ticket + 1, false);
                     apply(hwnd, ui);
                     mouse(WM_LBUTTONUP, pin);
@@ -2821,14 +2849,19 @@ mod win {
                     mouse(WM_LBUTTONDOWN, copy);
                     mouse(WM_LBUTTONUP, edit);
                     assert!(results.try_recv().is_err(), "drag between commands fired");
-                    mouse(WM_LBUTTONDOWN, pin);
+                    let target = if below { edit } else { pin };
+                    mouse(WM_LBUTTONDOWN, target);
                     if right {
                         fixture.leave(owner, ticket + 2, true);
                         mouse(WM_LBUTTONUP, pin);
                         assert!(results.try_recv().is_err(), "force hide must cancel the click");
                     } else {
-                        mouse(WM_LBUTTONUP, pin);
-                        assert_eq!(results.try_recv().unwrap(), "raishot-pin");
+                        mouse(WM_LBUTTONUP, target);
+                        let command = results.try_recv().unwrap();
+                        assert_eq!(command.key, if below { "raishot-edit" } else { "raishot-pin" });
+                        let frame = ui.render.lock().unwrap().strip.as_ref().unwrap().image;
+                        assert_eq!(command.bounds, [popup.left + frame.left, popup.top + frame.top,
+                            frame.right - frame.left, frame.bottom - frame.top]);
                     }
                 }
             }

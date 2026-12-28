@@ -1255,7 +1255,7 @@ impl SettingsView {
                 });
                 // 最常改的“完成动作”放最前；低频的远程桌面兼容放最后。
                 column
-                    .child(self.quick_finish_settings(cx))
+                    .child(self.quick_finish_settings(width, cx))
                     .child(
                         widgets::section(tr!("框选", "Selection"), palette)
                             .child(widgets::card(surface, selection)),

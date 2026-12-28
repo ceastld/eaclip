@@ -29,14 +29,14 @@ pub(crate) use native_popup::ImageActions as PreviewActions;
 
 #[cfg(windows)]
 impl PreviewActions {
-    /// Reuse the menu artwork. The popup only needs a coverage mask, so
+    /// Use heavier outlines for the floating controls. Cache a coverage mask so
     /// changing hover state or advancing a GIF never reparses an SVG.
     fn icon(key: &str, size: u32) -> Option<Vec<u8>> {
         use resvg::{tiny_skia, usvg};
         let svg: &[u8] = match key {
-            "raishot-pin" => include_bytes!("../../../../ui-design/assets/pin.svg"),
-            "copy-only" => include_bytes!("../../../../ui-design/assets/copy.svg"),
-            "raishot-edit" => include_bytes!("../../../../ui-design/assets/edit.svg"),
+            "raishot-pin" => include_bytes!("../../../../ui-design/assets/hover-pin.svg"),
+            "copy-only" => include_bytes!("../../../../ui-design/assets/hover-copy.svg"),
+            "raishot-edit" => include_bytes!("../../../../ui-design/assets/hover-edit.svg"),
             _ => return None,
         };
         let tree = usvg::Tree::from_data(svg, &usvg::Options::default()).ok()?;
@@ -52,12 +52,12 @@ impl PreviewActions {
         pin: bool,
         edit: bool,
         cx: &mut gpui::App,
-        handler: impl FnOnce(&'static str, &mut gpui::App) + 'static,
+        handler: impl FnOnce(&'static str, [i32; 4], &mut gpui::App) + 'static,
     ) -> Self {
-        let (reply, mut receiver) = tokio::sync::mpsc::channel(1);
+        let (reply, mut receiver) = tokio::sync::mpsc::channel::<native_popup::ImageCommand>(1);
         cx.spawn(async move |cx| {
-            if let Some(key) = receiver.recv().await {
-                let _ = cx.update(|cx| handler(key, cx));
+            if let Some(command) = receiver.recv().await {
+                let _ = cx.update(|cx| handler(command.key, command.bounds, cx));
             }
         }).detach();
         Self { pin, edit, reply, icon: Self::icon }

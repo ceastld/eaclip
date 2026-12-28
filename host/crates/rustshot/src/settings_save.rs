@@ -395,6 +395,7 @@ impl SaveSettings {
         for (id, value) in [
             ("settings-save-format-png", SaveFormat::Png),
             ("settings-save-format-jpeg", SaveFormat::Jpeg),
+            ("settings-save-format-webp", SaveFormat::Webp),
             ("settings-save-format-bmp", SaveFormat::Bmp),
         ] {
             formats = formats.child(self.bind(

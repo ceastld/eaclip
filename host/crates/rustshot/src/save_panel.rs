@@ -4,13 +4,16 @@ use crate::{
     export,
     save_options::{self, PngCompression, SaveConfig, SaveFormat, SaveMoment, DATE_FORMATS},
     save_store::SaveStore,
+    settings_widgets::{self as widgets, ButtonKind},
     text_field::{TextField, TextFieldEvent},
+    toolbar_icons::{self, Icon},
     Result,
 };
 use gpui::{
-    div, img, point, prelude::*, px, rgb, size, AnyElement, App, AppContext, Bounds, Context,
-    Entity, EventEmitter, FocusHandle, KeyDownEvent, MouseButton, ObjectFit, Render, RenderImage,
-    Subscription, Window, WindowBounds, WindowHandle, WindowOptions,
+    div, img, point, prelude::*, px, rgb, size, AnyElement, App, AppContext, Bounds, Context, Div,
+    Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, MouseButton, ObjectFit, Render,
+    RenderImage, ScrollHandle, Stateful, Subscription, Window, WindowBounds, WindowHandle,
+    WindowOptions,
 };
 use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc, sync::Arc};
 
@@ -29,6 +32,8 @@ enum Control {
     Quality(i16),
     Date(usize),
     Token(&'static str),
+    ToggleRecent,
+    ToggleOptions,
     Recent(PathBuf),
     Browse,
     Remember,
@@ -47,13 +52,17 @@ pub(crate) struct SavePanel {
     pub(crate) filename: Entity<TextField>,
     pub(crate) directory: Entity<TextField>,
     pub(crate) template: Entity<TextField>,
-    pub(crate) date_format: Entity<TextField>,
     pub(crate) quality: Entity<QualitySlider>,
+    default_directory: PathBuf,
     recent: Vec<PathBuf>,
+    show_recent: bool,
+    show_options: bool,
+    scroll: ScrollHandle,
     pub(crate) remember: bool,
     pub(crate) manual_filename: bool,
     pub(crate) status: String,
     pub(crate) encoding_pending: bool,
+    save_when_ready: bool,
     encoding_running: bool,
     encoding_generation: u64,
     pub(crate) encoded: Option<Arc<Vec<u8>>>,
@@ -85,17 +94,18 @@ impl SavePanel {
         let title = title.to_owned();
         let dimensions = cx
             .primary_display()
-            .map_or(size(px(680.), px(760.)), |display| {
+            .map_or(size(px(560.), px(410.)), |display| {
                 let bounds = display.bounds();
                 size(
-                    px(680_f32.min((f32::from(bounds.size.width) - 48.).max(240.))),
-                    px(760_f32.min((f32::from(bounds.size.height) - 72.).max(260.))),
+                    px(560_f32.min((f32::from(bounds.size.width) - 48.).max(320.))),
+                    px(410_f32.min((f32::from(bounds.size.height) - 72.).max(280.))),
                 )
             });
         let bounds = Bounds::centered(None, dimensions, cx);
         Ok(cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(320.), px(280.))),
                 ..Default::default()
             },
             move |window, cx| {
@@ -104,6 +114,7 @@ impl SavePanel {
                 let view = cx.new(|cx| {
                     let store = SaveStore::load();
                     let mut draft = store.config;
+                    let default_directory = draft.directory.clone();
                     if let Some(directory) = store.recent_directories.first() {
                         draft.directory = directory.clone();
                     }
@@ -127,25 +138,27 @@ impl SavePanel {
                             cx,
                         )
                     });
-                    let date_format =
-                        cx.new(|cx| TextField::new(draft.date_format.clone(), "yyyyMMdd", cx));
                     let quality = cx.new(|cx| QualitySlider::new(draft.encoding.jpeg_quality, cx));
-                    let group: Vec<_> = [&filename, &directory, &template, &date_format]
+                    let group: Vec<_> = [&filename, &directory, &template]
                         .iter()
                         .map(|field| field.downgrade())
                         .collect();
-                    for field in [&filename, &directory, &template, &date_format] {
-                        field.update(cx, |v, cx| v.configure_focus(group.clone(), window, cx));
+                    for field in [&filename, &directory, &template] {
+                        field.update(cx, |v, cx| {
+                            v.focus_handle = v.focus_handle.clone().tab_stop(true);
+                            v.configure_focus(group.clone(), window, cx);
+                        });
                     }
-                    quality.update(cx, |v, _| v.focus_group = group);
+                    quality.update(cx, |v, _| {
+                        v.focus = v.focus.clone().tab_stop(true);
+                        v.focus_group = group;
+                    });
                     let mut subscriptions = Vec::new();
                     for (kind, field) in [
-                        (&"filename", &filename),
-                        (&"directory", &directory),
-                        (&"template", &template),
-                        (&"date", &date_format),
+                        ("filename", &filename),
+                        ("directory", &directory),
+                        ("template", &template),
                     ] {
-                        let kind = *kind;
                         subscriptions.push(cx.subscribe_in(
                             field,
                             window,
@@ -156,9 +169,10 @@ impl SavePanel {
                                         v.manual_filename = true;
                                     }
                                     v.read_fields(cx);
+                                    v.show_recent = false;
                                     v.pending_path = None;
                                     v.status.clear();
-                                    if matches!(kind, "template" | "date") {
+                                    if kind == "template" {
                                         v.update_name(cx);
                                     }
                                     cx.notify();
@@ -170,7 +184,7 @@ impl SavePanel {
                         &quality,
                         window,
                         |v: &mut Self, _, event: &QualityEvent, window, cx| {
-                            if v.saving {
+                            if v.busy() {
                                 return;
                             }
                             v.draft.encoding.jpeg_quality = event.0;
@@ -191,13 +205,17 @@ impl SavePanel {
                         filename,
                         directory,
                         template,
-                        date_format,
                         quality,
+                        default_directory,
                         recent: store.recent_directories,
+                        show_recent: false,
+                        show_options: false,
+                        scroll: ScrollHandle::new(),
                         remember: true,
                         manual_filename: false,
                         status: String::new(),
                         encoding_pending: false,
+                        save_when_ready: false,
                         encoding_running: false,
                         encoding_generation: 0,
                         encoded: None,
@@ -231,7 +249,6 @@ impl SavePanel {
     fn read_fields(&mut self, cx: &App) {
         self.draft.directory = PathBuf::from(self.directory.read(cx).text());
         self.draft.filename_template = self.template.read(cx).text().to_owned();
-        self.draft.date_format = self.date_format.read(cx).text().to_owned();
     }
     fn prepare_preview(&self, window: &mut Window, cx: &mut Context<Self>) {
         let image = self.image.clone();
@@ -290,8 +307,17 @@ impl SavePanel {
                     return;
                 }
                 v.encoding_pending = false;
+                let submit = std::mem::take(&mut v.save_when_ready);
+                if submit {
+                    v.set_inputs_enabled(true, cx);
+                }
                 match result {
-                    Ok(bytes) => v.encoded = Some(bytes),
+                    Ok(bytes) => {
+                        v.encoded = Some(bytes);
+                        if submit && v.completion.is_some() {
+                            v.begin_save(window, cx);
+                        }
+                    }
                     Err(error) => v.status = trf!("编码失败：{error}", "Encoding failed: {error}"),
                 }
                 cx.notify();
@@ -300,14 +326,9 @@ impl SavePanel {
         .detach();
     }
     fn composing(&self, cx: &App) -> bool {
-        [
-            &self.filename,
-            &self.directory,
-            &self.template,
-            &self.date_format,
-        ]
-        .iter()
-        .any(|field| field.read(cx).is_composing())
+        [&self.filename, &self.directory, &self.template]
+            .iter()
+            .any(|field| field.read(cx).is_composing())
     }
     fn final_path(&mut self, cx: &App) -> Result<PathBuf> {
         self.read_fields(cx);
@@ -328,26 +349,38 @@ impl SavePanel {
         }
         Ok(path)
     }
+    fn busy(&self) -> bool {
+        self.saving || self.save_when_ready
+    }
+    #[cfg(test)]
+    pub(crate) fn submit_during_encoding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_encoding(window, cx);
+        self.begin_save(window, cx);
+        self.begin_save(window, cx);
+        assert!(self.save_when_ready && !self.saving);
+    }
     fn begin_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving || self.composing(cx) {
+        if self.busy() || self.pending_path.is_some() || self.composing(cx) {
             return;
         }
-        if self.encoding_pending || self.encoded.is_none() {
-            self.status = tr!(
-                "图片正在编码，请稍候再保存。",
-                "The image is still encoding; please wait before saving."
-            )
-            .into();
-            cx.notify();
-            return;
-        }
+        self.show_recent = false;
         match self.final_path(cx) {
-            Ok(path) if path.exists() => {
+            // 大图仍在预编码时只需确认一次。锁定当前输入，完成后重新走重名和原图检查。
+            Ok(_) if self.encoding_pending => {
+                self.save_when_ready = true;
+                self.status.clear();
+                self.set_inputs_enabled(false, cx);
+                window.focus(&self.focus);
+            }
+            Ok(_) if self.encoded.is_none() => {
                 self.status = tr!(
-                    "已有同名文件，请选择覆盖或保留两个文件。",
-                    "A file with this name exists; choose to replace it or keep both."
+                    "编码失败，请更换图片格式。",
+                    "Encoding failed. Choose another format."
                 )
                 .into();
+            }
+            Ok(path) if path.exists() => {
+                self.status.clear();
                 self.pending_path = Some(path);
             }
             Ok(path) => self.write(path, false, window, cx),
@@ -424,12 +457,7 @@ impl SavePanel {
         cx.notify();
     }
     fn set_inputs_enabled(&self, enabled: bool, cx: &mut Context<Self>) {
-        for field in [
-            &self.filename,
-            &self.directory,
-            &self.template,
-            &self.date_format,
-        ] {
+        for field in [&self.filename, &self.directory, &self.template] {
             field.update(cx, |v, cx| v.set_enabled(enabled, cx));
         }
         self.quality.update(cx, |v, cx| {
@@ -443,7 +471,7 @@ impl SavePanel {
         }
     }
     fn control(&mut self, action: Control, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving {
+        if self.saving || (self.save_when_ready && !matches!(action, Control::Cancel)) {
             return;
         }
         if self.composing(cx) && !matches!(action, Control::Cancel | Control::CancelOverwrite) {
@@ -477,16 +505,39 @@ impl SavePanel {
             Control::CancelOverwrite => {
                 self.pending_path = None;
                 self.status.clear();
+                window.focus(&self.filename.read(cx).focus_handle);
             }
             Control::Remember => self.remember = !self.remember,
-            Control::Browse => self.browse(window, cx),
+            Control::ToggleOptions => {
+                self.show_options = !self.show_options;
+                self.show_recent = false;
+                if self.show_options {
+                    self.scroll.scroll_to_bottom();
+                } else {
+                    window.focus(&self.filename.read(cx).focus_handle);
+                    self.scroll.set_offset(point(px(0.), px(0.)));
+                }
+            }
+            Control::ToggleRecent => {
+                self.show_recent = !self.show_recent;
+                if self.show_recent {
+                    self.scroll.scroll_to_top_of_item(2);
+                }
+            }
+            Control::Browse => {
+                self.show_recent = false;
+                self.browse(window, cx);
+            }
             Control::Recent(path) => {
+                self.show_recent = false;
                 self.draft.directory = path.clone();
                 self.directory.update(cx, |v, cx| {
                     v.set_text(path.to_string_lossy().into_owned(), cx)
                 });
                 self.pending_path = None;
                 self.status.clear();
+                window.focus(&self.filename.read(cx).focus_handle);
+                self.scroll.set_offset(point(px(0.), px(0.)));
             }
             Control::Format(format) => {
                 if self.draft.encoding.format != format {
@@ -506,8 +557,6 @@ impl SavePanel {
             }
             Control::Date(index) => {
                 self.draft.date_format = DATE_FORMATS[index].into();
-                self.date_format
-                    .update(cx, |v, cx| v.set_text(DATE_FORMATS[index].into(), cx));
                 self.pending_path = None;
                 self.status.clear();
                 self.update_name(cx);
@@ -548,152 +597,372 @@ impl SavePanel {
         })
         .detach();
     }
-    fn button(
-        &self,
-        id: &'static str,
-        label: String,
-        active: bool,
-        action: Control,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let palette = crate::theme::palette(cx);
-        div()
-            .id(id)
-            .relative()
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .when(!self.saving, |d| d.cursor_pointer())
-            .bg(rgb(if active {
-                palette.selected
-            } else {
-                palette.hover
-            }))
-            .text_color(rgb(palette.foreground))
-            .opacity(if self.saving { 0.45 } else { 1. })
-            .when(!self.saving, |d| d.hover(move |s| s.bg(rgb(palette.hover))))
-            .child(label)
-            .child(self.probe(id))
-            .on_click(cx.listener(move |v, _, w, cx| v.control(action.clone(), w, cx)))
-            .into_any_element()
-    }
     pub(crate) fn probe(&self, id: impl Into<String>) -> AnyElement {
         probe(self.ui_positions.clone(), id.into())
     }
-    fn fields(&self, cx: &mut Context<Self>) -> AnyElement {
-        let palette = crate::theme::palette(cx);
-        let mut section = div().flex().flex_col().gap_2();
-        section = section.child(form_row(
-            tr!("文件名", "File name"),
-            div()
-                .relative()
-                .child(self.filename.clone())
-                .child(self.probe("save-name"))
-                .into_any_element(),
-        ));
+
+    fn bind(
+        &self,
+        control: Stateful<Div>,
+        id: impl Into<String>,
+        action: Control,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let control = control.relative().child(self.probe(id));
+        if self.saving || (self.save_when_ready && !matches!(action, Control::Cancel)) {
+            return control.opacity(0.55).cursor_default().into_any_element();
+        }
+        let palette = widgets::palette(cx);
+        let key_action = action.clone();
+        control
+            .focusable()
+            .tab_index(0)
+            .focus(move |s| s.border_1().border_color(rgb(palette.accent_hover)))
+            .on_key_down(cx.listener(move |v, event: &KeyDownEvent, w, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                    && !event.keystroke.modifiers.modified()
+                {
+                    if !event.is_held {
+                        v.control(key_action.clone(), w, cx);
+                    }
+                    cx.stop_propagation();
+                }
+            }))
+            .on_click(cx.listener(move |v, _, w, cx| v.control(action.clone(), w, cx)))
+            .into_any_element()
+    }
+
+    fn button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        action: Control,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let primary = matches!(action, Control::Save | Control::KeepBoth);
+        let kind = if primary {
+            ButtonKind::Primary
+        } else {
+            ButtonKind::Secondary
+        };
+        let button = widgets::button(id, label, kind, widgets::palette(cx), widgets::surface(cx))
+            .h(px(34.))
+            .when(primary, |s| s.min_w(px(90.)));
+        self.bind(button, id, action, cx)
+    }
+
+    fn summary(&self, cx: &App) -> Div {
+        let p = widgets::palette(cx);
+        let surface = widgets::surface(cx);
+        let mut preview = div()
+            .w(px(86.))
+            .h(px(58.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgb(surface.line))
+            .bg(rgb(surface.track));
+        preview = match &self.preview {
+            Some(image) => preview.child(
+                img(image.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Contain),
+            ),
+            None => preview.child(toolbar_icons::action(Icon::Image, p.muted).size(px(22.))),
+        };
         let name =
             save_options::file_name(self.filename.read(cx).text(), self.draft.encoding.format)
-                .map_or_else(
-                    |e| e.to_string(),
-                    |name| trf!("最终文件名：{name}", "Final file name: {name}"),
-                );
-        section = section.child(
-            div()
-                .text_size(px(11.))
-                .text_color(rgb(palette.muted))
-                .child(name),
-        );
-        section = section.child(form_row(
-            tr!("保存目录", "Save folder"),
-            div()
-                .relative()
-                .child(self.directory.clone())
-                .child(self.probe("save-directory"))
-                .into_any_element(),
-        ));
-        let mut dirs = div().flex().flex_wrap().gap_2().child(self.button(
-            "save-browse",
-            tr!("浏览目录…", "Browse…").into(),
-            false,
-            Control::Browse,
-            cx,
-        ));
-        for (index, path) in self.recent.iter().take(12).enumerate() {
-            let path = path.clone();
-            let action = Control::Recent(path.clone());
-            dirs = dirs.child(
+                .unwrap_or_else(|_| tr!("请检查文件名", "Check the file name").into());
+        let bytes = match &self.encoded {
+            Some(bytes) => byte_label(bytes.len()),
+            None if self.encoding_pending => tr!("正在计算大小…", "Calculating size…").into(),
+            None => tr!("编码失败", "Encoding failed").into(),
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .flex_shrink_0()
+            .pb_4()
+            .border_b_1()
+            .border_color(rgb(surface.line))
+            .child(preview)
+            .child(
                 div()
-                    .id(("save-recent", index))
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .when(!self.saving, |d| d.cursor_pointer())
-                    .bg(rgb(palette.hover))
-                    .child(path.to_string_lossy().into_owned())
-                    .on_click(cx.listener(move |v, _, w, cx| v.control(action.clone(), w, cx))),
-            );
-        }
-        section.child(dirs).into_any_element()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("save-final-name")
+                            .truncate()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .tooltip(widgets::hint(name.clone()))
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(p.muted))
+                            .child(format!(
+                                "{} × {} px   ·   {bytes}",
+                                self.image.width, self.image.height
+                            )),
+                    ),
+            )
     }
-    fn encoding_controls(&self, cx: &mut Context<Self>) -> AnyElement {
-        let palette = crate::theme::palette(cx);
-        let mut formats = div().flex().flex_wrap().gap_2();
-        for (id, format) in [
-            ("save-format-png", SaveFormat::Png),
-            ("save-format-jpeg", SaveFormat::Jpeg),
-            ("save-format-bmp", SaveFormat::Bmp),
-        ] {
-            formats = formats.child(self.button(
-                id,
-                format.label().into(),
-                self.draft.encoding.format == format,
-                Control::Format(format),
-                cx,
-            ));
-        }
-        let mut section = div().flex().flex_col().gap_2().child(form_row(
-            tr!("图片格式", "Image format"),
-            formats.into_any_element(),
-        ));
-        if self.draft.encoding.format == SaveFormat::Jpeg {
-            section = section.child(div().child(trf!(
-                "JPEG 质量：{}（透明区域合成白底）",
-                "JPEG quality: {} (transparent areas become white)",
-                self.draft.encoding.jpeg_quality
-            )));
-            section = section.child(
-                div()
+
+    fn field(&self, id: &'static str, field: &Entity<TextField>) -> Div {
+        div()
+            .relative()
+            .min_w(px(0.))
+            .flex_1()
+            .child(field.clone())
+            .child(self.probe(id))
+    }
+
+    fn destination(&self, cx: &mut Context<Self>) -> Div {
+        let p = widgets::palette(cx);
+        let surface = widgets::surface(cx);
+        let history = widgets::icon_button(
+            "save-recent",
+            if self.show_recent {
+                Icon::ChevronUp
+            } else {
+                Icon::History
+            },
+            !self.busy(),
+            p,
+        )
+        .size(px(34.))
+        .border_1()
+        .border_color(rgb(surface.line))
+        .tooltip(widgets::hint(tr!(
+            "默认文件夹和最近保存位置",
+            "Default and recent folders"
+        )));
+        let mut folder = div().flex().flex_col().gap_2().child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    self.field("save-directory", &self.directory)
+                        .id("save-folder-path")
+                        .tooltip(widgets::hint(self.directory.read(cx).text().to_owned())),
+                )
+                .child(self.bind(history, "save-recent", Control::ToggleRecent, cx))
+                .child(self.button("save-browse", tr!("浏览…", "Browse…"), Control::Browse, cx)),
+        );
+        if self.show_recent {
+            let mut items = div()
+                .id("save-folders")
+                .max_h(px(162.))
+                .overflow_y_scroll()
+                .p_1()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(surface.line))
+                .bg(rgb(surface.card));
+            let folders = std::iter::once(&self.default_directory).chain(
+                self.recent
+                    .iter()
+                    .filter(|path| **path != self.default_directory),
+            );
+            for (index, path) in folders.enumerate() {
+                let text = path.to_string_lossy().into_owned();
+                let name = path
+                    .file_name()
+                    .map_or_else(|| text.clone(), |name| name.to_string_lossy().into_owned());
+                let selected = path == &self.draft.directory;
+                let item = div()
+                    .id(("save-folder", index))
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(self.button(
-                        "save-quality-minus",
-                        "−".into(),
-                        false,
-                        Control::Quality(-1),
-                        cx,
-                    ))
+                    .px_2()
+                    .h(px(30.))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .tooltip(widgets::hint(text))
+                    .when(selected, |s| s.bg(rgb(p.selected)))
+                    .hover(move |s| s.bg(rgb(p.hover)))
+                    .child(
+                        toolbar_icons::action(
+                            if index == 0 {
+                                Icon::Folder
+                            } else {
+                                Icon::History
+                            },
+                            p.muted,
+                        )
+                        .size(px(15.)),
+                    )
+                    .when(index == 0, |s| {
+                        s.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(rgb(p.accent))
+                                .child(tr!("默认", "Default")),
+                        )
+                    })
                     .child(
                         div()
-                            .relative()
-                            .flex_1()
-                            .child(self.quality.clone())
-                            .child(self.probe("save-quality-slider")),
+                            .min_w(px(0.))
+                            .max_w(gpui::relative(0.55))
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(name),
                     )
-                    .child(self.button(
-                        "save-quality-plus",
-                        "+".into(),
-                        false,
-                        Control::Quality(1),
-                        cx,
-                    )),
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .flex_1()
+                            .truncate()
+                            .text_color(rgb(p.muted))
+                            .child(
+                                path.parent()
+                                    .map(|parent| parent.to_string_lossy().into_owned())
+                                    .unwrap_or_default(),
+                            ),
+                    )
+                    .when(selected, |s| {
+                        s.child(toolbar_icons::action(Icon::Check, p.accent).size(px(15.)))
+                    });
+                items = items.child(self.bind(
+                    item,
+                    format!("save-folder-{index}"),
+                    Control::Recent(path.clone()),
+                    cx,
+                ));
+            }
+            folder = folder.child(items);
+        }
+        folder
+    }
+
+    fn formats(&self, cx: &mut Context<Self>) -> Div {
+        let p = widgets::palette(cx);
+        let surface = widgets::surface(cx);
+        let encoding = self.draft.encoding;
+        let mut formats = widgets::segmented(surface);
+        for (id, format) in [
+            ("save-format-png", SaveFormat::Png),
+            ("save-format-jpeg", SaveFormat::Jpeg),
+            ("save-format-webp", SaveFormat::Webp),
+            ("save-format-bmp", SaveFormat::Bmp),
+        ] {
+            let item = widgets::segment(id, format.label(), encoding.format == format, p, surface)
+                .px(px(10.))
+                .when(encoding.format == format, |s| s.text_color(rgb(p.accent)));
+            formats = formats.child(self.bind(item, id, Control::Format(format), cx));
+        }
+        let hint = match encoding.format {
+            SaveFormat::Png | SaveFormat::Webp => {
+                tr!("无损，保留透明背景", "Lossless with transparency").into()
+            }
+            SaveFormat::Jpeg => trf!(
+                "质量 {}%，透明区域变白",
+                "Quality {}%, white background",
+                encoding.jpeg_quality
+            ),
+            SaveFormat::Bmp => tr!("不压缩，透明区域变白", "Uncompressed, white background").into(),
+        };
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(formats)
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(p.muted))
+                    .child(hint),
+            )
+    }
+
+    fn options(&self, narrow: bool, cx: &mut Context<Self>) -> Div {
+        let p = widgets::palette(cx);
+        let surface = widgets::surface(cx);
+        let encoding = self.draft.encoding;
+        let title = match encoding.format {
+            SaveFormat::Png => tr!("PNG 压缩与自动命名", "PNG compression and naming"),
+            SaveFormat::Jpeg => tr!("JPEG 质量与自动命名", "JPEG quality and naming"),
+            _ => tr!("自动命名", "Automatic naming"),
+        };
+        let toggle = div()
+            .id("save-options")
+            .h(px(32.))
+            .rounded_md()
+            .flex()
+            .items_center()
+            .gap_2()
+            .cursor_pointer()
+            .text_size(px(13.))
+            .text_color(rgb(p.muted))
+            .hover(move |s| s.bg(rgb(p.hover)).text_color(rgb(p.foreground)))
+            .child(toolbar_icons::action(Icon::Sliders, p.muted).size(px(16.)))
+            .child(title)
+            .child(div().flex_1())
+            .child(
+                toolbar_icons::action(
+                    if self.show_options {
+                        Icon::ChevronUp
+                    } else {
+                        Icon::Chevron
+                    },
+                    p.muted,
+                )
+                .size(px(16.)),
             );
-        } else if self.draft.encoding.format == SaveFormat::Png {
-            let mut compression = div().flex().flex_wrap().gap_2();
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .flex_shrink_0()
+            .pt_2()
+            .border_t_1()
+            .border_color(rgb(surface.line))
+            .child(self.bind(toggle, "save-options", Control::ToggleOptions, cx));
+        if !self.show_options {
+            return section;
+        }
+        if encoding.format == SaveFormat::Jpeg {
+            let quality = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(self.button("save-quality-minus", "−", Control::Quality(-1), cx))
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .child(self.quality.clone())
+                        .child(self.probe("save-quality-slider")),
+                )
+                .child(self.button("save-quality-plus", "+", Control::Quality(1), cx))
+                .child(
+                    div()
+                        .w(px(40.))
+                        .text_right()
+                        .child(format!("{}%", encoding.jpeg_quality)),
+                );
+            section = section.child(form_row(tr!("图片质量", "Quality"), quality, narrow));
+        } else if encoding.format == SaveFormat::Png {
+            let mut levels = widgets::segmented(surface);
             for (id, label, value) in [
                 (
                     "save-compression-fast",
-                    tr!("快速", "Fast"),
+                    tr!("速度优先", "Fast"),
                     PngCompression::Fast,
                 ),
                 (
@@ -703,306 +972,266 @@ impl SavePanel {
                 ),
                 (
                     "save-compression-small",
-                    tr!("更小文件", "Smaller"),
+                    tr!("体积优先", "Smaller file"),
                     PngCompression::Small,
                 ),
             ] {
-                compression = compression.child(self.button(
-                    id,
-                    label.into(),
-                    self.draft.encoding.png_compression == value,
-                    Control::Compression(value),
-                    cx,
-                ));
+                let item =
+                    widgets::segment(id, label, encoding.png_compression == value, p, surface);
+                levels = levels.child(self.bind(item, id, Control::Compression(value), cx));
             }
-            section = section
-                .child(form_row(tr!("PNG 压缩", "PNG compression"), compression.into_any_element()))
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgb(palette.muted))
-                        .child(tr!("PNG 保留透明，压缩档位只影响速度与文件大小。", "PNG keeps transparency; the compression level only affects speed and file size.")),
-                );
-        } else if self.draft.encoding.format == SaveFormat::Webp {
-            section = section.child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(rgb(palette.muted))
-                    .child(tr!(
-                        "WebP 无损并保留透明，不使用 JPEG 质量设置。",
-                        "WebP is lossless and keeps transparency; JPEG quality does not apply."
-                    )),
-            );
-        } else {
-            section = section.child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(rgb(palette.muted))
-                    .child(tr!(
-                        "BMP 不压缩，透明区域合成白底。",
-                        "BMP is uncompressed; transparent areas become white."
-                    )),
-            );
+            section = section.child(form_row(
+                tr!("无损压缩", "Compression"),
+                div().flex().child(levels),
+                narrow,
+            ));
         }
-        section.into_any_element()
-    }
-    fn naming_controls(&self, cx: &mut Context<Self>) -> AnyElement {
-        let palette = crate::theme::palette(cx);
-        let mut tokens = div().flex().flex_wrap().gap_2();
-        for (id, token) in [
-            ("save-token-date", "{date}"),
-            ("save-token-time", "{time}"),
-            ("save-token-width", "{width}"),
-            ("save-token-height", "{height}"),
+        let mut tokens = div().flex().flex_wrap().items_center().gap_2().child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(p.muted))
+                .child(tr!("插入", "Insert")),
+        );
+        for (id, token, label) in [
+            ("save-token-date", "{date}", tr!("日期", "Date")),
+            ("save-token-time", "{time}", tr!("时间", "Time")),
+            ("save-token-width", "{width}", tr!("宽度", "Width")),
+            ("save-token-height", "{height}", tr!("高度", "Height")),
         ] {
-            tokens = tokens.child(self.button(id, token.into(), false, Control::Token(token), cx));
+            let chip = widgets::chip(id, label, false, p, surface).tooltip(widgets::hint(token));
+            tokens = tokens.child(self.bind(chip, id, Control::Token(token), cx));
         }
-        let mut dates = div().flex().flex_wrap().gap_2();
-        for (index, date) in DATE_FORMATS.iter().enumerate() {
-            dates = dates.child(
-                div()
-                    .id(("save-date", index))
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .when(!self.saving, |d| d.cursor_pointer())
-                    .bg(rgb(if self.draft.date_format == *date {
-                        palette.selected
-                    } else {
-                        palette.hover
-                    }))
-                    .child(*date)
-                    .on_click(
-                        cx.listener(move |v, _, w, cx| v.control(Control::Date(index), w, cx)),
-                    ),
-            );
-        }
-        div()
+        let naming = div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(form_row(
-                tr!("命名模板", "Name template"),
-                div()
-                    .relative()
-                    .child(self.template.clone())
-                    .child(self.probe("save-template"))
-                    .into_any_element(),
-            ))
+            .child(self.field("save-template", &self.template).flex_none())
             .child(tokens)
-            .child(form_row(
-                tr!("日期格式", "Date format"),
-                div()
-                    .relative()
-                    .child(self.date_format.clone())
-                    .child(self.probe("save-date-format"))
-                    .into_any_element(),
-            ))
-            .child(dates)
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(rgb(palette.muted))
-                    .child(tr!("插入占位符生成名称；手改文件名后，模板变化不会覆盖当前名称。", "Insert placeholders to build the name; once you edit the file name by hand, template changes won't overwrite it.")),
-            )
-            .into_any_element()
+            .when(self.manual_filename, |s| {
+                s.child(widgets::note(
+                    tr!(
+                        "本次保留手动输入的文件名。",
+                        "Your typed name is kept for this save."
+                    ),
+                    p,
+                ))
+            });
+        let mut dates = div().flex().flex_wrap().gap_2();
+        for (index, date) in DATE_FORMATS.iter().enumerate() {
+            let item = widgets::chip(
+                ("save-date", index),
+                *date,
+                self.draft.date_format == *date,
+                p,
+                surface,
+            );
+            dates = dates.child(self.bind(
+                item,
+                format!("save-date-{index}"),
+                Control::Date(index),
+                cx,
+            ));
+        }
+        section
+            .child(form_row(tr!("命名模板", "Template"), naming, narrow))
+            .child(form_row(tr!("日期格式", "Date format"), dates, narrow))
     }
-    fn footer(&self, cx: &mut Context<Self>) -> AnyElement {
-        let palette = crate::theme::palette(cx);
+    fn footer(&self, cx: &mut Context<Self>) -> Div {
+        let p = widgets::palette(cx);
+        let surface = widgets::surface(cx);
         let mut footer = div()
             .flex_shrink_0()
             .flex()
             .flex_col()
             .gap_2()
-            .p_4()
+            .px_4()
+            .py_3()
             .border_t_1()
-            .border_color(rgb(palette.border));
-        if self.pending_path.is_some() {
+            .border_color(rgb(surface.line))
+            .bg(rgb(surface.card));
+        if let Some(path) = &self.pending_path {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let actions = div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .justify_end()
+                .child(self.button(
+                    "save-overwrite-cancel",
+                    tr!("返回修改", "Go back"),
+                    Control::CancelOverwrite,
+                    cx,
+                ))
+                .child(self.button(
+                    "save-overwrite",
+                    tr!("覆盖原文件", "Replace"),
+                    Control::Overwrite,
+                    cx,
+                ))
+                .child(self.button(
+                    "save-keep-both",
+                    tr!("保留两份", "Keep both"),
+                    Control::KeepBoth,
+                    cx,
+                ));
+            return footer
+                .child(div().truncate().child(trf!(
+                    "已存在同名文件「{name}」",
+                    "A file named “{name}” already exists."
+                )))
+                .child(actions);
+        }
+        if !self.saving && !self.status.is_empty() {
             footer = footer.child(
                 div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(self.button(
-                        "save-overwrite",
-                        tr!("覆盖现有文件", "Replace existing file").into(),
-                        false,
-                        Control::Overwrite,
-                        cx,
-                    ))
-                    .child(self.button(
-                        "save-keep-both",
-                        tr!("保留两个文件", "Keep both files").into(),
-                        true,
-                        Control::KeepBoth,
-                        cx,
-                    ))
-                    .child(self.button(
-                        "save-overwrite-cancel",
-                        tr!("取消覆盖", "Don't replace").into(),
-                        false,
-                        Control::CancelOverwrite,
-                        cx,
-                    )),
+                    .id("save-message")
+                    .text_size(px(12.))
+                    .text_color(rgb(p.danger))
+                    .line_clamp(3)
+                    .tooltip(widgets::hint(self.status.clone()))
+                    .child(self.status.clone()),
             );
         }
-        footer
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(palette.accent))
-                    .child(self.status.clone()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .items_center()
-                    .child(self.button(
-                        "save-remember",
-                        trf!(
-                            "{} 记住本次设置",
-                            "{} Remember these settings",
-                            if self.remember { "☑" } else { "☐" }
-                        ),
-                        self.remember,
-                        Control::Remember,
-                        cx,
-                    ))
-                    .child(div().flex_1())
-                    .child(self.button(
-                        "save-cancel",
-                        tr!("取消", "Cancel").into(),
-                        false,
-                        Control::Cancel,
-                        cx,
-                    ))
-                    .child(
-                        self.button(
-                            "save-submit",
-                            if self.saving {
-                                tr!("正在保存…", "Saving…")
-                            } else if self.encoding_pending {
-                                tr!("正在编码…", "Encoding…")
-                            } else {
-                                tr!("保存", "Save")
-                            }
-                            .into(),
-                            true,
-                            Control::Save,
+        let remember = div().id("save-remember").h(px(32.)).flex().items_center().gap_2().cursor_pointer().rounded_md()
+            .text_size(px(13.)).hover(move |s| s.text_color(rgb(p.accent)))
+            .tooltip(widgets::hint(tr!("将文件夹、格式和命名规则用于以后的快速保存，手动输入的文件名仅用于本次。", "Use this folder, format and naming rule for future quick saves. A typed name applies only once.")))
+            .child(div().size(px(16.)).rounded(px(4.)).border_1()
+                .border_color(rgb(if self.remember { p.accent } else { p.muted }))
+                .when(self.remember, |s| s.bg(rgb(p.accent)).child(toolbar_icons::action(Icon::Check, p.on_accent).size(px(14.)))))
+            .child(tr!("设为快速保存默认值", "Use as quick save defaults"));
+        let save = if self.busy() {
+            tr!("正在保存…", "Saving…")
+        } else {
+            tr!("保存", "Save")
+        };
+        footer.child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .justify_between()
+                .gap_2()
+                .child(self.bind(remember, "save-remember", Control::Remember, cx))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .ml_auto()
+                        .child(self.button(
+                            "save-cancel",
+                            tr!("取消", "Cancel"),
+                            Control::Cancel,
                             cx,
-                        ),
-                    ),
-            )
-            .into_any_element()
+                        ))
+                        .child(self.button("save-submit", save, Control::Save, cx)),
+                ),
+        )
     }
 }
 impl Render for SavePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::theme::sync_window(window, cx);
-        let palette = crate::theme::palette(cx);
+        let palette = widgets::palette(cx);
+        let surface = widgets::surface(cx);
+        let narrow = window.viewport_size().width < px(448.);
         self.ui_positions.borrow_mut().clear();
-        let bytes = self.encoded.as_ref().map_or_else(
-            || {
-                if self.encoding_pending {
-                    tr!("正在估算文件大小…", "Estimating file size…").into()
-                } else {
-                    tr!("编码不可用", "Encoding unavailable").into()
-                }
-            },
-            |bytes| trf!("文件大小：{}", "File size: {}", byte_label(bytes.len())),
-        );
-        let mut preview = div()
-            .w_full()
-            .h(px(160.))
-            .flex_shrink_0()
-            .rounded_md()
-            .overflow_hidden()
-            .bg(rgb(0x273039));
-        preview = match &self.preview {
-            Some(image) => preview.child(
-                img(image.clone())
-                    .size_full()
-                    .object_fit(ObjectFit::Contain),
-            ),
-            None => preview.child(
-                div()
-                    .text_color(rgb(0xd9e2e9))
-                    .child(tr!("正在生成预览…", "Generating preview…")),
-            ),
-        };
         let body = div()
             .id("save-scroll")
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .p_4()
             .flex()
             .flex_col()
             .gap_4()
-            .child(
-                div()
-                    .text_size(px(21.))
-                    .child(tr!("保存图片", "Save image")),
-            )
-            .child(preview)
-            .child(div().text_color(rgb(palette.muted)).child(trf!(
-                "{} × {} 像素 · {bytes}",
-                "{} × {} pixels · {bytes}",
-                self.image.width,
-                self.image.height
-            )))
-            .child(self.fields(cx))
-            .child(self.encoding_controls(cx))
-            .child(self.naming_controls(cx));
+            .child(self.summary(cx))
+            .child(form_row(
+                tr!("文件名", "File name"),
+                self.field("save-name", &self.filename),
+                narrow,
+            ))
+            .child(form_row(
+                tr!("保存到", "Save to"),
+                self.destination(cx),
+                narrow,
+            ))
+            .child(form_row(
+                tr!("图片格式", "Format"),
+                self.formats(cx),
+                narrow,
+            ))
+            .child(self.options(narrow, cx));
         div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(palette.background))
+            .bg(rgb(surface.page))
             .text_color(rgb(palette.foreground))
             .font_family("Microsoft YaHei UI")
             .text_size(px(14.))
             .track_focus(&self.focus)
+            .tab_group()
             .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
                 if v.saving {
                     cx.stop_propagation();
                     return;
                 }
-                if e.keystroke.key == "escape"
-                    && !e.keystroke.modifiers.modified()
-                    && !v.composing(cx)
-                {
-                    // 长按只消费；覆盖确认打开时 Esc 只收起确认，不关闭保存窗口。
-                    if !e.is_held {
-                        let action = if v.pending_path.is_some() {
-                            Control::CancelOverwrite
-                        } else {
-                            Control::Cancel
-                        };
-                        v.control(action, w, cx);
+                if v.composing(cx) {
+                    return;
+                }
+                let m = e.keystroke.modifiers;
+                match e.keystroke.key.as_str() {
+                    "escape" if !m.modified() => {
+                        if !e.is_held {
+                            let action = if v.pending_path.is_some() {
+                                Control::CancelOverwrite
+                            } else if v.show_recent {
+                                Control::ToggleRecent
+                            } else {
+                                Control::Cancel
+                            };
+                            v.control(action, w, cx);
+                        }
                     }
-                    cx.stop_propagation();
+                    "tab" if !m.control && !m.alt && !m.platform && !v.busy() => {
+                        if m.shift {
+                            w.focus_prev();
+                        } else {
+                            w.focus_next();
+                        }
+                    }
+                    "s" if m.control && !m.alt && !m.shift && !m.platform => v.begin_save(w, cx),
+                    "enter" if !m.modified() && !e.is_held => v.begin_save(w, cx),
+                    _ => return,
                 }
-                if e.keystroke.key == "s" && e.keystroke.modifiers.control {
-                    v.begin_save(w, cx);
-                    cx.stop_propagation();
-                }
+                cx.stop_propagation();
             }))
             .child(body)
             .child(self.footer(cx))
             .into_any_element()
     }
 }
-pub(crate) fn form_row(label: &str, body: AnyElement) -> AnyElement {
+
+fn form_row(label: &'static str, body: Div, narrow: bool) -> Div {
     div()
         .flex()
-        .flex_col()
-        .gap_1()
-        .child(div().text_size(px(12.)).child(label.to_owned()))
-        .child(body)
-        .into_any_element()
+        .flex_shrink_0()
+        .when(narrow, |s| s.flex_col().gap_1())
+        .when(!narrow, |s| s.gap_2())
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(13.))
+                .child(label)
+                .when(!narrow, |s| s.w(px(86.)).pt(px(8.))),
+        )
+        .child(
+            body.min_w(px(0.))
+                .when(!narrow, |s| s.flex_1())
+                .when(narrow, |s| s.flex_none().w_full()),
+        )
 }
 pub(crate) fn probe(positions: Rc<RefCell<HashMap<String, (f32, f32)>>>, id: String) -> AnyElement {
     gpui::canvas(
@@ -1052,8 +1281,9 @@ fn unused_name(path: &std::path::Path) -> Result<PathBuf> {
     .into())
 }
 fn thumbnail(image: &Image) -> Arc<RenderImage> {
-    let scale = (960. / image.width as f64)
-        .min(600. / image.height as f64)
+    // 缩略图显示为 86 × 58 DIP，保留三倍分辨率供高 DPI 屏使用。
+    let scale = (258. / image.width as f64)
+        .min(174. / image.height as f64)
         .min(1.);
     let width = (image.width as f64 * scale).round().max(1.) as u32;
     let height = (image.height as f64 * scale).round().max(1.) as u32;

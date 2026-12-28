@@ -20,6 +20,7 @@ fn main() -> anyhow::Result<()> {
     let argument = |name: &str| args.windows(2).find(|pair| pair[0] == name).map(|pair| pair[1].clone());
     let quick = argument("--mode").as_deref() == Some("quick");
     let interactive = args.iter().any(|value| value == "--interactive");
+    let snapshot = args.iter().any(|value| value == "--snapshot");
     let settings_open = args.iter().any(|value| value == "--settings-open");
     let dark = argument("--theme").as_deref() != Some("light");
     let width = argument("--width").and_then(|value| value.parse::<f32>().ok()).unwrap_or(if quick { 420.0 } else { 900.0 }).clamp(320.0, 1200.0);
@@ -87,6 +88,28 @@ fn main() -> anyhow::Result<()> {
             if interactive { platform::show(window, true, false) } else { platform::show_no_activate(window) }
         }).expect("configure fixture").expect("show fixture");
         cx.on_window_closed(|cx| { if cx.windows().is_empty() { cx.quit(); } }).detach();
+        if snapshot {
+            cx.spawn(async move |cx| {
+                Timer::after(Duration::from_millis(800)).await;
+                let Ok((width, height)) = handle.update(cx, |_, window, _| {
+                    let viewport = window.viewport_size();
+                    let pixels = |length: gpui::Pixels| (f32::from(length) * window.scale_factor()).round() as u32;
+                    let (width, height) = (pixels(viewport.width), pixels(viewport.height));
+                    window.request_frame_capture([0, 0, width, height]).expect("capture isolated Reopen window");
+                    (width, height)
+                }) else { return };
+                for _ in 0..50 {
+                    Timer::after(Duration::from_millis(30)).await;
+                    if let Ok(Some(frame)) = handle.update(cx, |_, window, _| window.take_frame_capture()) {
+                        let mut rgba = frame.expect("read Reopen frame");
+                        for pixel in rgba.chunks_exact_mut(4) { pixel.swap(0, 2); }
+                        image::save_buffer(root.join("reopen.png"), &rgba, width, height, image::ColorType::Rgba8)
+                            .expect("write Reopen fixture PNG");
+                        return;
+                    }
+                }
+            }).detach();
+        }
         cx.spawn(async move |cx| loop {
             Timer::after(Duration::from_millis(120)).await;
             let done = began.elapsed() >= Duration::from_millis(duration);

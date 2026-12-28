@@ -197,6 +197,7 @@ mod tests {
         }
         let snapshot = host.reopen_history_snapshot().unwrap();
         assert_eq!(snapshot["entries"].as_array().unwrap().len(), 13);
+        assert_eq!(snapshot["historyLimit"], 100);
         assert_eq!(snapshot["menuLimit"], 10);
         let changed = host.reopen_history_apply(&json!({"action":"settings","recording":false,"historyLimit":5,"menuLimit":10,"showMenu":true})).unwrap();
         assert_eq!(changed["snapshot"]["entries"].as_array().unwrap().len(), 13);

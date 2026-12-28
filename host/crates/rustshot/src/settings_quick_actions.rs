@@ -811,7 +811,7 @@ impl SettingsView {
             });
         body.child(self.quick_action_editor(cx)).into_any_element()
     }
-    pub(crate) fn quick_finish_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn quick_finish_settings(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let palette = crate::theme::palette(cx);
         let surface = widgets::surface(cx);
         let capture = self
@@ -848,17 +848,69 @@ impl SettingsView {
                 })),
             );
         }
-        widgets::section(tr!("完成动作", "On finish"), palette)
-            .child(widgets::card(
-                surface,
-                [widgets::row(
-                    tr!("Enter／双击／✓", "Enter / double-click / ✓"),
-                    Some(tr!("Ctrl+C 始终复制图片。", "Ctrl+C always copies the image.").into()),
-                    palette,
+        let mut rows = vec![widgets::row(
+            tr!("Enter／双击／✓", "Enter / double-click / ✓"),
+            Some(
+                tr!(
+                    "Ctrl+C 复制，Ctrl+Shift+S 快速保存。",
+                    "Ctrl+C copies. Ctrl+Shift+S saves directly."
                 )
-                .child(choices)
-                .into_any_element()],
-            ))
+                .into(),
+            ),
+            palette,
+        )
+        .when(width < 580., |row| row.flex_col().items_start().gap_2())
+        .child(choices)
+        .into_any_element()];
+        // 与动作列表共用同一个全局键。预设已经被改作其它用途时，不把它当成快存入口。
+        if let Some(action) = self
+            .quick_actions
+            .store
+            .find("quick-save")
+            .filter(|action| {
+                let recipe = action.recipe;
+                recipe.source == Source::Region
+                    && !recipe.edit
+                    && recipe.steps == [Some(Step::QuickSave), None, None]
+            })
+        {
+            let description = if action.enabled {
+                tr!("按全局快捷键开始框选，松开鼠标后存入默认文件夹。", "Press the global shortcut to select an area. Release to save to the default folder.")
+            } else {
+                tr!(
+                    "此动作已停用。启用后可设置全局快捷键。",
+                    "Enable this action to set its global shortcut."
+                )
+            };
+            let row = widgets::general_row(
+                crate::toolbar_icons::Icon::Save,
+                action.label().to_owned(),
+                Some(description.into()),
+                palette,
+            )
+            .when(width < 440., |row| row.flex_col().items_start().gap_2());
+            let row = if action.enabled {
+                row.child(self.quick_key_control(action, 160., cx))
+            } else {
+                row.child(
+                    widgets::button(
+                        "enable-quick-save",
+                        tr!("启用", "Enable"),
+                        ButtonKind::Secondary,
+                        palette,
+                        surface,
+                    )
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.toggle_quick_action("quick-save", false, cx)
+                    })),
+                )
+            };
+            rows.push(row.into_any_element());
+        }
+        widgets::section(tr!("完成动作", "On finish"), palette)
+            .track_focus(&self.hotkey_focus)
+            .on_key_down(cx.listener(Self::record_hotkey))
+            .child(widgets::card(surface, rows))
             .into_any_element()
     }
 }
@@ -866,6 +918,29 @@ impl SettingsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_save_shortcut_round_trip_keeps_normal_capture_independent() {
+        let directory = crate::config_json::TestDir::new("select-and-save");
+        let path = directory.join("actions.json");
+        let mut store = QuickActionStore::default();
+        let capture = store.resolve("capture").unwrap();
+        let key = HotkeySpec::from_key_name("F8", crate::hotkey::CTRL).unwrap();
+        assert!(store.find("quick-save").unwrap().hotkey.is_none());
+        store.find_mut("quick-save").unwrap().hotkey = Some(key);
+        store.save_at(&path).unwrap();
+        let mut reopened = QuickActionStore::load_at(&path);
+        assert_eq!(reopened.find("quick-save").unwrap().hotkey, Some(key));
+        let recipe = reopened.resolve("quick-save").unwrap();
+        assert_eq!(recipe.source, Source::Region);
+        assert!(!recipe.edit);
+        assert_eq!(recipe.steps, [Some(Step::QuickSave), None, None]);
+        assert_eq!(reopened.resolve("capture").unwrap(), capture);
+        reopened.find_mut("quick-save").unwrap().hotkey = None;
+        reopened.save_at(&path).unwrap();
+        assert_eq!(QuickActionStore::load_at(path), QuickActionStore::default());
+    }
+
     #[test]
     fn command_hotkeys_conflict_with_quick_actions_and_name_both_operations() {
         let mut store = QuickActionStore::default();

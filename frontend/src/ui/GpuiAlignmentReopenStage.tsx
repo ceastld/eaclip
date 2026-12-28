@@ -42,7 +42,7 @@ export function GpuiAlignmentReopenStage({ language = "zh", initialMode = "manag
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [recording, setRecording] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [historyLimit, setHistoryLimit] = useState(200);
+  const [historyLimit, setHistoryLimit] = useState(100);
   const [menuLimit, setMenuLimit] = useState(10);
   const [launchMode, setLaunchMode] = useState<"direct" | "window">("direct");
   const [undo, setUndo] = useState<Undo | null>(null);

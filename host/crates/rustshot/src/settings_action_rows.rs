@@ -1,6 +1,10 @@
 //! 嵌入式动作列表。宿主提供内置分组，流程行直接复用录入、冲突检查和保存逻辑。
 use super::*;
-use crate::{settings_widgets::hint as tip, toolbar_icons::Icon};
+use crate::{
+    quick_action::QuickRecipe,
+    settings_widgets::hint as tip,
+    toolbar_icons::{self, Icon},
+};
 use gpui::{AnyView, Div, ScrollHandle, Stateful};
 
 #[derive(Default)]
@@ -44,6 +48,108 @@ impl ActionRows {
     }
 }
 
+// 按实际采集和输出步骤说明行为。预设改过步骤后不能继续按原 ID 显示说明。
+fn flow_caption(recipe: QuickRecipe) -> (Icon, SharedString) {
+    use Source::*;
+    use Step::*;
+    let (icon, description) = match (recipe.source, recipe.edit, recipe.steps) {
+        (Region, true, [Some(CopyImage), None, None]) => (
+            Icon::RegionRect,
+            tr!(
+                "框选后可标注，确认时复制图片",
+                "Select, annotate, then copy the image"
+            ),
+        ),
+        (Region, false, [Some(CopyImage), None, None]) => (
+            Icon::Copy,
+            tr!(
+                "将选区图片复制到剪贴板",
+                "Copy the selection to the clipboard"
+            ),
+        ),
+        (Region, false, [Some(Pin), None, None]) => (
+            Icon::Pin,
+            tr!("将选区图片置于其他窗口之上", "Pin the selection on top"),
+        ),
+        (Region, false, [Some(CopyImage), Some(Pin), None]) => (
+            Icon::Layers,
+            tr!(
+                "复制选区图片，并置顶显示",
+                "Copy the selection and pin it on top"
+            ),
+        ),
+        (Region, false, [Some(QuickSave), None, None]) => (
+            Icon::Save,
+            tr!(
+                "松开鼠标，直接存入默认文件夹",
+                "Release to save in the default folder"
+            ),
+        ),
+        (Region, true, [Some(QuickSave), None, None]) => (
+            Icon::Save,
+            tr!(
+                "框选后可标注，确认时存入默认文件夹",
+                "Annotate, then confirm to save in the default folder"
+            ),
+        ),
+        (Region, false, [Some(OcrCopy), None, None]) => (
+            Icon::Ocr,
+            tr!("提取并复制选区中的文字", "Copy text from the selection"),
+        ),
+        (Region, false, [Some(TableCopy), None, None]) => (
+            Icon::Table,
+            tr!(
+                "框选表格，按行列复制内容",
+                "Copy the selected table as rows and columns"
+            ),
+        ),
+        (Region, false, [Some(TranslatePin), None, None]) => (
+            Icon::Translate,
+            tr!(
+                "翻译选区文字并置顶显示译文",
+                "Translate the selection and pin the image"
+            ),
+        ),
+        (Region, false, [Some(QrCopy), None, None]) => (
+            Icon::Qr,
+            tr!(
+                "框选二维码，复制其中的内容",
+                "Copy the contents of a QR code"
+            ),
+        ),
+        (Region, false, [Some(QrOpen), None, None]) => (
+            Icon::Globe,
+            tr!(
+                "用浏览器打开二维码中的链接",
+                "Open the QR link in your browser"
+            ),
+        ),
+        (LastRegion, false, [Some(CopyImage), None, None]) => (
+            Icon::Reselect,
+            tr!(
+                "重新截取上次的区域并复制",
+                "Capture the last region again and copy it"
+            ),
+        ),
+        (CurrentScreen, false, [Some(QuickSave), None, None]) => (
+            Icon::Monitor,
+            tr!(
+                "将鼠标所在屏幕存入默认文件夹",
+                "Save the screen under the pointer to the default folder"
+            ),
+        ),
+        (ActiveWindow, false, [Some(QuickSave), None, None]) => (
+            Icon::BringFront,
+            tr!(
+                "将当前活动窗口存入默认文件夹",
+                "Save the active window to the default folder"
+            ),
+        ),
+        _ => return (Icon::Sparkle, recipe.summary().into()),
+    };
+    (icon, description.into())
+}
+
 // 组合键使用文本，长键位可悬停查看全名，右侧始终留出清除按钮。
 pub(super) fn shortcut_field(
     id: SharedString,
@@ -60,7 +166,7 @@ pub(super) fn shortcut_field(
     } else if recording {
         tr!("请按键…", "Press keys…").to_owned()
     } else {
-        tr!("点击设置", "Set shortcut").to_owned()
+        tr!("设置快捷键", "Set shortcut").to_owned()
     };
     div()
         .id(id)
@@ -97,9 +203,14 @@ pub(super) fn shortcut_field(
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .truncate()
-                .text_center()
-                .child(label),
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .when(!assigned && !recording, |field| {
+                    field.child(toolbar_icons::action(Icon::Keyboard, palette.muted).size(px(16.)))
+                })
+                .child(div().min_w(px(0.)).truncate().child(label)),
         )
 }
 
@@ -226,11 +337,14 @@ impl SettingsView {
                     surface,
                     shared.into_iter().map(|action| {
                         let id = action.id.clone();
-                        widgets::row(
+                        let (icon, description) = flow_caption(action.recipe);
+                        widgets::general_row(
+                            icon,
                             action.label().to_owned(),
-                            Some(action.recipe.summary().into()),
+                            Some(description),
                             palette,
                         )
+                        .when(compact, |row| row.flex_col().items_start().gap_2())
                         .child(
                             widgets::button(
                                 SharedString::from(format!("quick-edit-{id}")),
@@ -255,27 +369,61 @@ impl SettingsView {
         let palette = widgets::palette(cx);
         let surface = widgets::surface(cx);
         let compact = width < 520.;
-        let narrow = width < 358.;
+        // 快捷键、托盘和更多按钮占用固定宽度，文字不足一行时将整组移到下方。
+        let narrow = width < 468.;
         let gap = px(if compact { 6. } else { 10. });
         let id = action.id.clone();
         let expanded = self.quick_actions.rows.expanded.as_deref() == Some(&id);
         let tray_id = id.clone();
-        let enabled = action.enabled;
+        let (icon, description) = flow_caption(action.recipe);
         let title = div()
             .id(SharedString::from(format!("quick-label-{id}")))
-            .when(narrow, |s| s.w(px((width - 34.).max(120.))))
+            .when(narrow, |s| s.w_full())
             .when(!narrow, |s| s.flex_1())
             .min_w(px(0.))
-            .truncate()
-            .text_size(px(14.))
-            .when(!enabled, |s| s.text_color(rgb(palette.muted)))
-            .child(action.label().to_owned())
-            .tooltip(tip(format!(
-                "{} · {}",
-                action.label(),
-                action.recipe.summary()
-            )));
-        let key = self.quick_key_control(action, if compact { 120. } else { 160. }, cx);
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .tooltip(tip(format!("{} · {description}", action.label())))
+            .child(toolbar_icons::action(icon, palette.muted).size(px(18.)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(14.))
+                            .line_height(px(20.))
+                            .when(!action.enabled, |s| s.text_color(rgb(palette.muted)))
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .child(action.label().to_owned()),
+                            )
+                            .when(!action.enabled, |s| {
+                                s.child(widgets::badge(tr!("已停用", "Disabled"), palette, surface))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .line_clamp(2)
+                            .text_ellipsis()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(rgb(palette.muted))
+                            .child(description),
+                    ),
+            );
+        let key = self
+            .quick_key_control(action, if compact { 120. } else { 160. }, cx)
+            .when(narrow, |s| s.flex_1().min_w(px(0.)));
         let tray = widgets::chip(
             SharedString::from(format!("quick-tray-{tray_id}")),
             tr!("托盘", "Tray"),
@@ -330,12 +478,9 @@ impl SettingsView {
             .flex()
             .items_center()
             .gap(gap)
-            .when(narrow, |s| s.flex_col().items_start().py_2())
-            .when(!narrow, |s| s.h(px(49.)))
+            .py(px(9.))
+            .when(narrow, |s| s.flex_col().items_start())
             .child(title)
-            .when(!enabled, |s| {
-                s.child(widgets::note(tr!("已停用", "Disabled"), palette))
-            })
             .child(controls);
         div()
             .flex()
@@ -439,6 +584,36 @@ impl SettingsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flow_captions_describe_each_preset_and_its_save_destination() {
+        for preset in crate::quick_action::BUILTIN_PRESETS {
+            let (icon, description) = flow_caption(preset.recipe);
+            assert!(!matches!(icon, Icon::Sparkle), "{}", preset.id);
+            assert!(!description.is_empty());
+            assert_eq!(
+                description.contains(tr!("默认文件夹", "default folder")),
+                preset
+                    .recipe
+                    .steps_iter()
+                    .any(|step| step == Step::QuickSave),
+                "{}",
+                preset.id,
+            );
+        }
+    }
+
+    #[test]
+    fn flow_caption_follows_edits_to_the_save_preset() {
+        let mut recipe = builtin_action("quick-save").unwrap().recipe;
+        let (icon, direct) = flow_caption(recipe);
+        assert!(matches!(icon, Icon::Save));
+        recipe.edit = true;
+        assert_ne!(flow_caption(recipe).1, direct);
+        recipe.steps = [Some(Step::CopyImage), Some(Step::Pin), None];
+        assert_eq!(flow_caption(recipe).1, SharedString::from(recipe.summary()));
+    }
+
     #[test]
     fn action_rows_legacy_filter_clears_pending_confirmation() {
         let mut rows = ActionRows::default();

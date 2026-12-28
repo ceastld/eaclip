@@ -704,7 +704,8 @@ fn explorer_history_settings_apply_live_keep_records_and_survive_reopen() {
     fs::create_dir_all(&paths.configs).unwrap();
     fs::write(paths.configs.join("UserConfig.json"), br#"{"SaveReOpenHistory":true,"FutureUserSetting":42}"#).unwrap();
     let host = HostState::open(paths.clone(), 28965).unwrap();
-    assert_eq!(host.inner.lock().extras.user.re_open_history_limit, 200);
+    assert_eq!(host.inner.lock().extras.user.re_open_history_limit, 100);
+    assert_eq!(host.inner.lock().reopen_history_limit.load(Ordering::Relaxed), 100);
     assert_eq!(host.inner.lock().extras.user.re_open_menu_limit, 10);
     let store = host.inner.lock().store.clone();
     for index in 0..12 {
@@ -743,6 +744,10 @@ fn explorer_history_settings_apply_live_keep_records_and_survive_reopen() {
         assert_eq!(inner.extras.user.re_open_menu_limit, 2);
     }
     assert_eq!(store.lock().list_explorer_records().unwrap().len(), 12, "opening the host must not trim saved history");
+    drop(reopened);
+    fs::write(&config_path, br#"{"SaveReOpenHistory":true,"ReOpenHistoryLimit":200}"#).unwrap();
+    let reopened = HostState::open(paths.clone(), 28965).unwrap();
+    assert_eq!(reopened.inner.lock().reopen_history_limit.load(Ordering::Relaxed), 200, "an explicit old limit survives the new default");
     drop(reopened);
     fs::write(config_path, br#"{"SaveReOpenHistory":true,"ReOpenHistoryLimit":0,"ReOpenMenuLimit":900}"#).unwrap();
     let reopened = HostState::open(paths, 28965).unwrap();

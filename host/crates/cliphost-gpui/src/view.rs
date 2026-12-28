@@ -1169,7 +1169,7 @@ impl ClipboardPreview {
                 self.preview_action_enabled(target.column, "raishot-pin", cx),
                 self.preview_action_enabled(target.column, "raishot-edit", cx),
                 cx,
-                move |key, cx| {
+                move |key, bounds, cx| {
                     let _ = view.update(cx, |this, cx| {
                         // A click belongs to the displayed record, even if the
                         // keyboard selection moved while the pointer crossed over.
@@ -1185,12 +1185,12 @@ impl ClipboardPreview {
                         match target.column {
                             ClipboardColumn::History => {
                                 if this.page.rows[target.index].item.kind == "ImageClipItem" {
-                                    this.run_menu_action(key, vec![id], cx);
+                                    this.run_menu_action_at(key, vec![id], Some(bounds), cx);
                                 }
                             }
                             ClipboardColumn::Phrases => {
                                 if let Some(view) = &this.favorites {
-                                    view.update(cx, |view, cx| view.run_image_preview_action(id, key, cx));
+                                    view.update(cx, |view, cx| view.run_image_preview_action(id, key, bounds, cx));
                                 }
                             }
                         }
@@ -3572,6 +3572,11 @@ impl ClipboardPreview {
     }
 
     fn run_menu_action(&mut self, key: &'static str, ids: Vec<String>, cx: &mut Context<Self>) {
+        self.run_menu_action_at(key, ids, None, cx);
+    }
+
+    fn run_menu_action_at(&mut self, key: &'static str, ids: Vec<String>,
+                          preview: Option<[i32; 4]>, cx: &mut Context<Self>) {
         if self.exit_pending || (key == "raishot-ocr" && self.image_ocr_pending.is_some()) {
             return;
         }
@@ -3641,6 +3646,10 @@ impl ClipboardPreview {
                 return;
             }
             self.run_host(false, None, cx, move |host| {
+                #[cfg(all(windows, feature = "fusion"))]
+                if let ("edit", Some(bounds)) = (mode, preview) {
+                    return host.edit_hover_image_native(&first, false, bounds, &request);
+                }
                 host.send_image_to_raishot_native(&first, false, mode, &request)
             });
             return;

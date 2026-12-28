@@ -1016,7 +1016,7 @@ impl NativeFavoritesView {
                 let id = id.to_owned();
                 crate::hover::PreviewActions::new(
                     self.raishot_available, self.raishot_available, cx,
-                    move |key, cx| {
+                    move |key, bounds, cx| {
                         let _ = view.update(cx, |this, cx| {
                             if !owner.upgrade().is_some_and(|owner| owner.is_current())
                                 || !this.active || !this.native_owner_enabled || this.loading
@@ -1026,7 +1026,7 @@ impl NativeFavoritesView {
                             {
                                 return;
                             }
-                            this.run_image_preview_action(id, key, cx);
+                            this.run_image_preview_action(id, key, bounds, cx);
                         });
                     },
                 )
@@ -2266,14 +2266,15 @@ impl NativeFavoritesView {
     }
 
     #[cfg(windows)]
-    pub(crate) fn run_image_preview_action(&mut self, id: String, key: &'static str, cx: &mut Context<Self>) {
+    pub(crate) fn run_image_preview_action(&mut self, id: String, key: &'static str,
+                                          bounds: [i32; 4], cx: &mut Context<Self>) {
         if !self.accepts_image_draft(&id, cx) || self.native_dragging
             || self.scrollbar_drag_active() || cx.has_active_drag()
         {
             return;
         }
         if matches!(key, "copy-only" | "raishot-pin" | "raishot-edit") {
-            self.run_menu_action(id, key, cx);
+            self.run_menu_action_at(id, key, Some(bounds), cx);
         }
     }
 
@@ -3001,6 +3002,11 @@ impl NativeFavoritesView {
     }
 
     fn run_menu_action(&mut self, id: String, key: &'static str, cx: &mut Context<Self>) {
+        self.run_menu_action_at(id, key, None, cx);
+    }
+
+    fn run_menu_action_at(&mut self, id: String, key: &'static str,
+                          preview: Option<[i32; 4]>, cx: &mut Context<Self>) {
         if let Some(mode) = MenuAction::raishot_mode(key) {
             if self.busy || !self.raishot_available || !self.presented_item(&id).is_some_and(raishot_image) {
                 return;
@@ -3017,6 +3023,10 @@ impl NativeFavoritesView {
                 cx.emit(FavoritesEvent::RecognizeImage(id, request));
             } else {
                 self.run(false, cx, move |host| {
+                    #[cfg(all(windows, feature = "fusion"))]
+                    if let ("edit", Some(bounds)) = (mode, preview) {
+                        return host.edit_hover_image_native(&id, true, bounds, &request);
+                    }
                     host.send_image_to_raishot_native(&id, true, mode, &request)
                 });
             }

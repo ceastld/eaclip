@@ -80,7 +80,7 @@ fn coverage(distance: f64) -> f64 {
     (0.5 - distance).clamp(0.0, 1.0)
 }
 
-fn rounded_distance(x: f64, y: f64, cx: f64, cy: f64, hw: f64, hh: f64, radius: f64) -> f64 {
+pub(super) fn rounded_distance(x: f64, y: f64, cx: f64, cy: f64, hw: f64, hh: f64, radius: f64) -> f64 {
     let dx = (x - cx).abs() - (hw - radius);
     let dy = (y - cy).abs() - (hh - radius);
     dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius
@@ -169,13 +169,25 @@ pub(super) fn blend_capsule(
     rgb: [u8; 3],
     alpha: f64,
 ) {
+    blend_rounded_rect(pixels, stride, rows, rect, f64::INFINITY, rgb, alpha);
+}
+
+pub(super) fn blend_rounded_rect(
+    pixels: &mut [[u8; 4]],
+    stride: usize,
+    rows: usize,
+    rect: (f64, f64, f64, f64),
+    radius: f64,
+    rgb: [u8; 3],
+    alpha: f64,
+) {
     let (left, top, right, bottom) = rect;
     if alpha <= 0.0 || right <= left || bottom <= top || stride == 0 {
         return;
     }
     let (cx, cy) = ((left + right) * 0.5, (top + bottom) * 0.5);
     let (hw, hh) = ((right - left) * 0.5, (bottom - top) * 0.5);
-    let radius = hw.min(hh);
+    let radius = radius.clamp(0., hw.min(hh));
     let x0 = (left.floor().max(0.0) as usize).min(stride);
     let x1 = (right.ceil().max(0.0) as usize).min(stride);
     let y0 = (top.floor().max(0.0) as usize).min(rows);

@@ -52,7 +52,7 @@ const PAGES: Page[] = [
   { id: "user", label: ["资源管理器", "Explorer"], icon: "folder-open", group: ["历史记录", "History"], fields: [
     { id: "record", label: ["记录资源管理器历史", "Record folder history"], kind: "toggle", value: true,
       description: ["关闭文件夹窗口或标签页后记录该目录；修改立即生效。关闭后停止新增，已有记录仍可在「重开」菜单中使用。", "Record folders when their File Explorer window or tab closes. Changes apply immediately. Turning this off stops new records while keeping existing history available in Reopen."] },
-    { id: "limit", label: ["历史记录上限", "History limit"], kind: "number", value: 200,
+    { id: "limit", label: ["历史记录上限", "History limit"], kind: "number", value: 100,
       description: ["最多保存的目录数，重复目录更新到最近位置。调小后不会立即删除已有历史，下一次记录目录时清理超出部分。", "Maximum saved folders. Repeated folders move to the most recent position. Reducing the limit keeps existing history until the next folder is recorded."] },
     { id: "reopen", label: ["重开菜单显示数量", "Folders in Reopen"], kind: "number", value: 10,
       description: ["「重开」菜单最多显示的最近关闭目录数，不包含当前已打开的目录，且不超过历史记录上限。", "Maximum recently closed folders shown in Reopen, excluding folders that are currently open. Cannot exceed the history limit."] }

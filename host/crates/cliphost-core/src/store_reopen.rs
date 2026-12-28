@@ -493,7 +493,7 @@ mod tests {
         assert_eq!(
             entries.len(),
             208,
-            "import is complete before the first capture and never applies the default 200 cap"
+            "import is complete before the first capture and never applies the history limit"
         );
         for keep in [r"C:\Example\Keep", r"C:\Example\Unknown"] {
             assert_eq!(

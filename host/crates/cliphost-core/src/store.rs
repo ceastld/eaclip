@@ -1699,7 +1699,7 @@ mod tests {
     }
 
     #[test]
-    fn explorer_history_new_records_apply_configured_cap_and_preserve_default_200() {
+    fn explorer_history_new_records_apply_default_100_and_custom_limits() {
         let temporary_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.tmp");
         std::fs::create_dir_all(&temporary_root).unwrap();
         let dir = tempfile::Builder::new().prefix("explorer-history-store-").tempdir_in(temporary_root).unwrap();
@@ -1708,12 +1708,15 @@ mod tests {
             store.conn.execute("INSERT INTO explorer_record(path, update_time) VALUES(?1, ?2)",
                 params![format!("shell:::fixture-{index}"), index]).unwrap();
         }
+        store.upsert_explorer_record_with_limit("shell:::custom-larger", 200).unwrap();
+        assert_eq!(store.list_explorer_records().unwrap().len(), 200);
         store.upsert_explorer_record("shell:::default-new").unwrap();
         let records = store.list_explorer_records().unwrap();
-        assert_eq!(records.len(), 200);
+        assert_eq!(records.len(), 100);
         assert_eq!(records[0], "shell:::default-new");
+        assert_eq!(records[1], "shell:::custom-larger");
         store.upsert_explorer_record_with_limit("  ", 3).unwrap();
-        assert_eq!(store.list_explorer_records().unwrap().len(), 200, "no record means no cleanup");
+        assert_eq!(store.list_explorer_records().unwrap().len(), 100, "no record means no cleanup");
         store.upsert_explorer_record_with_limit("shell:::custom-new", 3).unwrap();
         let records = store.list_explorer_records().unwrap();
         assert_eq!(records.len(), 3);

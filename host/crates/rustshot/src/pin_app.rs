@@ -1,6 +1,7 @@
 //! 从托盘按需启动图片、剪贴板和关闭恢复，待机进程不加载 GPUI。
 use crate::{
     capture::Image,
+    geometry::ScreenRect,
     pin_view::{initial_pin_geometry, PinView},
     Result,
 };
@@ -221,8 +222,13 @@ pub fn run(mode: &str) -> Result<()> {
     run_with(mode, Vec::new(), None, None)
 }
 
+enum PinPosition {
+    At((i32, i32)),
+    Preview(ScreenRect),
+}
+
 pub(crate) fn run_file(path: PathBuf, origin: Option<(i32, i32)>) -> Result<()> {
-    run_with("--pin-file", vec![path], origin, None)
+    run_with("--pin-file", vec![path], origin.map(PinPosition::At), None)
 }
 
 pub(crate) const PIN_SET_SIZE: std::ops::RangeInclusive<usize> = 2..=8;
@@ -295,9 +301,66 @@ fn open_pin_set(images: Vec<Image>, anchor: (i32, i32), cx: &mut App) -> Result<
     Ok(())
 }
 
-/// 图库“编辑”：贴出图片并直接展开工具栏。
-pub(crate) fn run_edit_file(path: PathBuf) -> Result<()> {
-    run_with("--pin-edit-file", vec![path], None, None)
+/// 图库沿用鼠标位置，悬停预览沿用点击时的图片矩形。
+pub(crate) fn run_edit_file(path: PathBuf, preview: Option<ScreenRect>) -> Result<()> {
+    run_with(
+        "--pin-edit-file",
+        vec![path],
+        preview.map(PinPosition::Preview),
+        None,
+    )
+}
+
+fn preview_placement(
+    image: (u32, u32),
+    bounds: ScreenRect,
+    work: crate::pin_model::Placement,
+) -> ((i32, i32), crate::pin_model::PinState) {
+    // 两轴在预览时分别取整。优先用长边还原倍率，避免极长图因短边取整而骤缩。
+    let (w, h) = (image.0.max(1) as f32, image.1.max(1) as f32);
+    let sx = bounds.width as f32 / w;
+    let sy = bounds.height as f32 / h;
+    let scale = if w >= h && (h * sx).round() as u32 == bounds.height {
+        sx
+    } else if h > w && (w * sy).round() as u32 == bounds.width {
+        sy
+    } else {
+        sx.min(sy)
+    };
+    let (origin, zoom) = fitted_placement(image, scale, work, Some((bounds.left, bounds.top)));
+    let state = crate::pin_model::PinState {
+        zoom,
+        topmost: true,
+        ..Default::default()
+    };
+    (origin, state)
+}
+
+fn open_preview_editing(image: Image, bounds: ScreenRect, cx: &mut App) -> Result<()> {
+    let work = crate::pin_native::work_area((bounds.left, bounds.top));
+    let (origin, state) = preview_placement((image.width, image.height), bounds, work);
+    let window = PinView::open_state(image, origin, state, cx)?;
+    // 工具栏依赖实际窗口位置。首次呈现后立即展开，关闭或被工作区隐藏时不单独显示。
+    cx.spawn(async move |cx| loop {
+        let waiting = window.update(cx, |view, window, cx| {
+            let probe = crate::pin_native::first_show_probe(crate::gpui_capture::hwnd(window));
+            if probe.starting && !probe.aborted {
+                return true;
+            }
+            if probe.first_show_ready && probe.visible && !view.chrome {
+                view.perform(crate::pin_view::PinAction::Chrome, window, cx);
+            }
+            false
+        });
+        if !waiting.unwrap_or(false) {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(16))
+            .await;
+    })
+    .detach();
+    Ok(())
 }
 
 /// 编辑即贴出后展开工具栏，在贴图上原位标注；不另开编辑窗口。
@@ -333,7 +396,12 @@ pub(crate) fn open_editing_at_cursor(image: Image, cx: &mut App) -> Result<()> {
 }
 
 pub(crate) fn run_clipboard(origin: Option<(i32, i32)>) -> Result<()> {
-    run_with("--pin-clipboard", Vec::new(), origin, None)
+    run_with(
+        "--pin-clipboard",
+        Vec::new(),
+        origin.map(PinPosition::At),
+        None,
+    )
 }
 
 /// 按工作区记录恢复指定贴图（主界面历史页“恢复贴图”）。
@@ -344,12 +412,45 @@ pub(crate) fn run_record(id: String) -> Result<()> {
     run_with("--pin-record", Vec::new(), None, Some(id))
 }
 
+type DecodedPin = std::result::Result<Image, String>;
+
+fn decode_pin_file(path: &std::path::Path) -> DecodedPin {
+    crate::export::read_image(path).map_err(|e| e.to_string())
+}
+
+/// The clipboard worker already has a file when it starts. Decode it in
+/// parallel with GPUI initialization, without blocking the UI on a join.
+/// Keep the picker, live clipboard and multi-file budget on their own paths.
+fn start_pin_decode(
+    mode: &str,
+    paths: &[PathBuf],
+) -> Option<futures::channel::oneshot::Receiver<DecodedPin>> {
+    let [path] = paths else { return None };
+    if !matches!(mode, "--pin-file" | "--pin-edit-file") {
+        return None;
+    }
+    let path = path.clone();
+    let (sender, receiver) = futures::channel::oneshot::channel();
+    std::thread::Builder::new()
+        .name("pin-decode".into())
+        .spawn(move || {
+            let _ = sender.send(decode_pin_file(&path));
+        })
+        .ok()?;
+    Some(receiver)
+}
+
 fn run_with(
     mode: &str,
     initial_paths: Vec<PathBuf>,
-    requested_origin: Option<(i32, i32)>,
+    position: Option<PinPosition>,
     record: Option<String>,
 ) -> Result<()> {
+    let (requested_origin, preview) = match position {
+        Some(PinPosition::At(origin)) => (Some(origin), None),
+        Some(PinPosition::Preview(bounds)) => (None, Some(bounds)),
+        None => (None, None),
+    };
     if crate::smoke_tests::ENABLED && mode == "--pin-smoke" {
         if std::env::var("RUSTSHOT_PIN_SMOKE_CASE").as_deref() == Ok("menu") {
             std::env::set_var(
@@ -388,6 +489,7 @@ fn run_with(
             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         );
     }
+    let pending_image = start_pin_decode(mode, &initial_paths);
     // “始终”档位让贴图宿主也预热 OCR；Owner 活到本进程 GPUI 退出，先让出首显。
     let preferences = crate::preferences::Preferences::load();
     let _ocr_warmup = (mode != "--pin-smoke"
@@ -405,7 +507,7 @@ fn run_with(
     Application::new()
         .with_assets(crate::toolbar_icons::IconAssets)
         .run(move |cx: &mut App| {
-            crate::theme::install(cx);
+            crate::theme::install_with_preferences(cx, &preferences);
             let mut cursor = windows::Win32::Foundation::POINT::default();
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cursor);
@@ -529,14 +631,20 @@ fn run_with(
                                 .and_then(|p| p.into_iter().next())
                         };
                         if let Some(path) = chosen {
-                            let image = cx
-                                .background_executor()
-                                .spawn(async move {
-                                    crate::export::read_image(&path).map_err(|e| e.to_string())
-                                })
-                                .await?;
+                            let image = if let Some(pending) = pending_image {
+                                pending.await.map_err(|_| {
+                                    tr!("贴图解码已中断", "Pin image decoding was interrupted")
+                                })??
+                            } else {
+                                // File picker, or an OS thread could not be started.
+                                cx.background_executor()
+                                    .spawn(async move { decode_pin_file(&path) })
+                                    .await?
+                            };
                             cx.update(|cx| {
-                                if editing {
+                                if let Some(bounds) = preview {
+                                    open_preview_editing(image, bounds, cx)
+                                } else if editing {
                                     open_editing(image, anchor, cx)
                                 } else {
                                     let origin = place_new((image.width, image.height));
@@ -592,6 +700,68 @@ fn run_with(
     } else {
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn history_image_tool_pin_predecode_only_reads_an_explicit_single_file() {
+    let file =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/table/images/ruled-light.png");
+    let single = std::slice::from_ref(&file);
+    assert!(start_pin_decode("--pin-file", &[]).is_none());
+    assert!(start_pin_decode("--pin-files", single).is_none());
+    assert!(start_pin_decode("--pin-clipboard", single).is_none());
+    assert!(start_pin_decode("--pin-file", &[file.clone(), file.clone()]).is_none());
+    let expected = crate::export::read_image(&file).unwrap();
+    for mode in ["--pin-file", "--pin-edit-file"] {
+        let pending = start_pin_decode(mode, single).unwrap();
+        let image = futures::executor::block_on(pending).unwrap().unwrap();
+        assert_eq!(
+            (image.width, image.height),
+            (expected.width, expected.height)
+        );
+        assert_eq!(image.bgra, expected.bgra);
+    }
+    let missing = file.with_extension("missing");
+    let pending = start_pin_decode("--pin-file", &[missing]).unwrap();
+    assert!(futures::executor::block_on(pending).unwrap().is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn history_image_tool_preview_edit_reuses_physical_rect_and_opens_on_top() {
+    let work = crate::pin_model::Placement {
+        x: -1920,
+        y: -720,
+        width: 1920,
+        height: 1080,
+    };
+    for (image, (width, height)) in [
+        ((320, 200), (320, 200)),
+        ((1920, 1080), (800, 450)),
+        ((1000, 12000), (52, 629)),
+        ((12000, 1000), (629, 52)),
+    ] {
+        let bounds = ScreenRect {
+            left: -1432,
+            top: -412,
+            width,
+            height,
+        };
+        let (origin, state) = preview_placement(image, bounds, work);
+        assert_eq!(origin, (bounds.left, bounds.top));
+        assert!(state.topmost && !state.locked);
+        assert_eq!(crate::pin_model::size(image, state.zoom), (width, height));
+    }
+    let tiny = ScreenRect {
+        left: -1,
+        top: 350,
+        width: 3,
+        height: 4,
+    };
+    let (origin, state) = preview_placement((3, 4), tiny, work);
+    assert_eq!(origin, (-24, 336));
+    assert_eq!(state.zoom, 1.);
 }
 
 #[cfg(test)]
