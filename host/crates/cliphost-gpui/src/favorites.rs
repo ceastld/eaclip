@@ -104,6 +104,8 @@ pub(crate) fn favorite_hover_plan(item: &FavorItemDto) -> crate::hover::RowHover
 #[derive(Debug, Clone)]
 pub enum FavoritesEvent {
     Edit(String),
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    MacItemMenu(String),
     RecognizeImage(String, cliphost_core::host::NativeClipboardActionRequest),
     /// Empty means the existing home panel; a folder id navigates that panel.
     OpenPanel(String),
@@ -2179,6 +2181,22 @@ impl NativeFavoritesView {
         self.active || self.sidebar.is_some()
     }
 
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    pub(crate) fn macos_selected(&self, cx: &gpui::App) -> Option<(&FavorItemDto, u64)> {
+        if !self.active || self.busy || self.loading || self.dialog.is_some()
+            || self.menu_lease.is_some() || self.display_panel || self.is_composing(cx)
+        {
+            return None;
+        }
+        let item = self.presented_item(&self.selected)?;
+        (!item.is_folder).then_some((item, self.generation))
+    }
+
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    pub(crate) fn macos_copy_selected(&mut self, cx: &mut Context<Self>) {
+        self.copy_item(self.selected.clone(), None, cx);
+    }
+
     pub(crate) fn accepts_image_draft(&self, id: &str, cx: &gpui::App) -> bool {
         self.actions_presented() && !self.busy && self.dialog.is_none()
             && self.menu_lease.is_none() && !self.search.read(cx).is_composing()
@@ -2818,6 +2836,12 @@ impl NativeFavoritesView {
         if self.active {
             if self.selected_path.last() != Some(&id) { self.selected_path = self.canonical_path(&id); }
             self.selected = id.clone();
+        }
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if self.active && !is_folder {
+            cx.emit(FavoritesEvent::MacItemMenu(id));
+            cx.notify();
+            return;
         }
         let mut entries = Vec::new();
         if !is_folder {

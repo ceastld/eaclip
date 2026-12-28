@@ -368,8 +368,12 @@ impl Drop for ClipboardMemory {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) use macos::prepare_gif_file;
+
 /// GIF copy carries the original file and the existing QQ/WeChat image format.
 /// Do not include DIB/PNG: consumers might prefer those and flatten animation.
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn prepare_gif_file(path: &str) -> Result<PreparedClipboard, String> {
     if !Path::new(path).is_file() {
         return Err("GIF file not found.".into());
@@ -447,10 +451,7 @@ pub(crate) fn prepare_text_and_files(
     }
     #[cfg(target_os = "macos")]
     {
-        if !paths.is_empty() {
-            return Err(macos::UNSUPPORTED.into());
-        }
-        macos::prepare_text(text)
+        macos::prepare_text_and_files(text, paths)
     }
     #[cfg(not(target_os = "macos"))]
     text_and_files_payload(text, paths)?.prepare()
@@ -472,6 +473,11 @@ pub(crate) fn prepare_multi_paste(
         }
         return Ok(PreparedClipboard::default());
     }
+    #[cfg(target_os = "macos")]
+    {
+        macos::prepare_records(items, plain_only, false, false)
+    }
+    #[cfg(not(target_os = "macos"))]
     multi_paste_payload(items, plain_only, || clipboard::foreground_target().0)?.prepare()
 }
 
@@ -543,7 +549,7 @@ pub(crate) fn prepare_record_for_process(
     #[cfg(target_os = "macos")]
     {
         let _ = process;
-        macos::prepare_record(item, plain_only, new_line, standard)
+        macos::prepare_records(std::slice::from_ref(item), plain_only, new_line, standard)
     }
     #[cfg(not(target_os = "macos"))]
     record_payload(item, plain_only, new_line, standard, process)?.prepare()

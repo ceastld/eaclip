@@ -18,5 +18,14 @@ include!("windows_engine.rs");
 pub mod macos_capture;
 
 #[cfg(target_os = "macos")]
+pub mod macos_editor;
+
+#[cfg(target_os = "macos")]
+pub mod macos_pin;
+
+#[cfg(target_os = "macos")]
+pub mod macos_record;
+
+#[cfg(target_os = "macos")]
 #[path = "image_tool_geometry.rs"]
 mod image_tool_geometry;

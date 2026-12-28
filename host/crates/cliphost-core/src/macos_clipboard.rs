@@ -1,9 +1,14 @@
 //! Per-launch consent. A pause invalidates even queued main-thread reads.
+#[path = "macos_clipboard_payload.rs"]
+mod payload;
+
 #[derive(Default)]
 struct Monitor {
     epoch: u64,
     baseline: Option<i64>,
     own_write: Option<i64>,
+    #[cfg(target_os = "macos")]
+    observed: Option<(i64, Vec<String>)>,
 }
 
 impl Monitor {
@@ -11,6 +16,10 @@ impl Monitor {
         self.epoch = self.epoch.wrapping_add(1);
         self.baseline = baseline;
         self.own_write = None;
+        #[cfg(target_os = "macos")]
+        {
+            self.observed = None;
+        }
     }
 
     fn session(&self) -> Option<u64> {
@@ -26,22 +35,59 @@ impl Monitor {
 
 #[cfg(target_os = "macos")]
 pub(super) mod native {
-    use super::super::{
-        is_headless, ClipboardRead, ClipboardReadFailure, ClipboardSnapshot, MAX_TEXT_UTF16,
-    };
-    use super::Monitor;
+    use super::super::{is_headless, ClipboardReadFailure};
+    use super::{payload::Payload, Monitor};
     use parking_lot::Mutex;
     use std::ffi::c_void;
-    use std::sync::{mpsc, LazyLock};
+    use std::sync::{mpsc, Arc, LazyLock, Weak};
     use std::time::{Duration, Instant};
 
     static STATE: LazyLock<Mutex<Monitor>> = LazyLock::new(Default::default);
+    static BLACKLIST: Mutex<Weak<Mutex<String>>> = Mutex::new(Weak::new());
+
+    pub(super) type Sink = unsafe extern "C" fn(*mut c_void, u32, *const u8, usize) -> bool;
+
+    // Synchronous only. The Objective-C frame keeps its NSData alive until
+    // this function has copied the selected fields into Rust-owned memory.
+    pub(super) unsafe extern "C" fn receive(
+        context: *mut c_void,
+        field: u32,
+        ptr: *const u8,
+        len: usize,
+    ) -> bool {
+        if ptr.is_null() || len == 0 || len > isize::MAX as usize {
+            return false;
+        }
+        let payload = unsafe { &mut *context.cast::<Payload>() };
+        payload.accept(field, unsafe { std::slice::from_raw_parts(ptr, len) })
+    }
 
     unsafe extern "C" {
         fn eaclip_clipboard_is_main() -> bool;
         fn eaclip_clipboard_queue(context: *mut c_void, task: extern "C" fn(*mut c_void));
-        fn eaclip_clipboard_version(request_access: bool) -> i64;
-        fn eaclip_clipboard_text(version: i64, output: *mut u16, capacity: usize) -> i32;
+        fn eaclip_clipboard_version(request: *mut c_void, emit: Sink) -> i64;
+        fn eaclip_clipboard_frontmost(context: *mut c_void, emit: Sink);
+        fn eaclip_clipboard_read(version: i64, context: *mut c_void, emit: Sink) -> i32;
+    }
+
+    pub(in crate::clipboard) fn register_blacklist(list: &Arc<Mutex<String>>) {
+        *BLACKLIST.lock() = Arc::downgrade(list);
+    }
+
+    fn frontmost() -> Payload {
+        let mut source = Payload::default();
+        unsafe { eaclip_clipboard_frontmost(std::ptr::from_mut(&mut source).cast(), receive) };
+        source
+    }
+
+    pub(in crate::clipboard) fn observed_app() -> String {
+        STATE
+            .lock()
+            .observed
+            .as_ref()
+            .and_then(|(_, apps)| apps.first())
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn allowed() -> bool {
@@ -66,7 +112,17 @@ pub(super) mod native {
             STATE.lock().reset(None);
         } else if !macos_text_monitoring() && unsafe { eaclip_clipboard_is_main() } {
             let epoch = STATE.lock().epoch;
-            let version = unsafe { eaclip_clipboard_version(true) };
+            let Some(list) = BLACKLIST.lock().upgrade() else {
+                return;
+            };
+            let mut source = frontmost();
+            source.blacklist = list.lock().clone();
+            let request = if source.blocked() {
+                std::ptr::null_mut()
+            } else {
+                std::ptr::from_mut(&mut source).cast()
+            };
+            let version = unsafe { eaclip_clipboard_version(request, receive) };
             let mut state = STATE.lock();
             if state.epoch == epoch && version >= 0 && allowed() {
                 state.reset(Some(version));
@@ -103,10 +159,20 @@ pub(super) mod native {
     }
 
     fn version_on_main() -> Option<i64> {
-        let version = unsafe { eaclip_clipboard_version(false) };
+        let version = unsafe { eaclip_clipboard_version(std::ptr::null_mut(), receive) };
         if version < 0 {
             set_macos_text_monitoring(false);
             return None;
+        }
+        // Freeze the app at the first observation, before debounce or delayed rendering.
+        if !STATE
+            .lock()
+            .observed
+            .as_ref()
+            .is_some_and(|(seen, _)| *seen == version)
+        {
+            let source = frontmost();
+            STATE.lock().observed = Some((version, source.apps));
         }
         Some(version)
     }
@@ -115,25 +181,42 @@ pub(super) mod native {
         on_main(version_on_main).flatten()
     }
 
-    pub(in crate::clipboard) fn read(sequence: u32) -> Result<ClipboardRead, ClipboardReadFailure> {
+    pub(in crate::clipboard) fn read(
+        sequence: Option<u32>,
+    ) -> Result<(u32, Option<Payload>), ClipboardReadFailure> {
         let epoch = session().ok_or(ClipboardReadFailure::Unavailable)?;
+        let list = BLACKLIST
+            .lock()
+            .upgrade()
+            .ok_or(ClipboardReadFailure::Unavailable)?;
+        let blacklist = list.lock().clone();
         let data = on_main(move || {
             let version = version_on_main().ok_or(ClipboardReadFailure::Unavailable)?;
-            if version as u32 != sequence {
+            let current = version as u32;
+            if sequence.is_some_and(|expected| expected != current) {
                 return Err(ClipboardReadFailure::Changed);
             }
-            if !STATE.lock().eligible(epoch, version) {
-                return Ok(None);
-            }
-            let mut units = vec![0u16; MAX_TEXT_UTF16];
-            let count = unsafe { eaclip_clipboard_text(version, units.as_mut_ptr(), units.len()) };
-            match count {
-                -2 => Err(ClipboardReadFailure::Changed),
-                0 => Ok(None),
-                n if n > 0 && n as usize <= units.len() => {
-                    units.truncate(n as usize);
-                    Ok(Some(units))
+            let mut payload = Payload::default();
+            {
+                let state = STATE.lock();
+                if sequence.is_some() && !state.eligible(epoch, version) {
+                    return Ok((current, None));
                 }
+                if let Some((_, apps)) = &state.observed {
+                    payload.apps = apps.clone();
+                }
+            }
+            payload.blacklist = blacklist;
+            if payload.blocked() {
+                return Ok((current, None));
+            }
+            let status = unsafe {
+                eaclip_clipboard_read(version, std::ptr::from_mut(&mut payload).cast(), receive)
+            };
+            match status {
+                -2 => Err(ClipboardReadFailure::Changed),
+                0 => Ok((current, None)),
+                1 => Ok((current, Some(payload))),
                 _ => {
                     set_macos_text_monitoring(false);
                     Err(ClipboardReadFailure::Unavailable)
@@ -144,19 +227,77 @@ pub(super) mod native {
         if session() != Some(epoch) {
             return Err(ClipboardReadFailure::Changed);
         }
-        let snapshot = data
-            .and_then(|units| String::from_utf16(&units).ok())
-            .map(|text| ClipboardSnapshot {
-                text: Some(text),
-                ..Default::default()
-            });
-        Ok(ClipboardRead { sequence, snapshot })
+        Ok(data)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::payload::Payload;
     use super::*;
+    use crate::model::ClipKind;
+
+    #[test]
+    fn macos_payload_checks_aliases_and_text_limits_before_publication() {
+        let mut data = Payload::default();
+        assert!(data.accept(1, "文本编辑".as_bytes()));
+        assert!(data.accept(1, b"TextEdit"));
+        assert!(data.accept(1, b"com.apple.TextEdit"));
+        for name in ["TextEdit.app", "safari,COM.APPLE.TEXTEDIT", "文本编辑"] {
+            data.blacklist = name.into();
+            assert!(data.blocked());
+        }
+        data.blacklist = "other".into();
+        assert!(!data.blocked());
+        assert!(!data.accept(3, "🦀".repeat(51201).as_bytes()));
+        assert!(data.accept(3, "🦀".repeat(51200).as_bytes()));
+        assert!(!data.accept(5, b"relative/path"));
+        assert!(!data.accept(5, b"/path\0unsafe"));
+        let dir = tempfile::tempdir().unwrap();
+        let item = data
+            .into_record(dir.path(), false, false, "", &|_, _| None)
+            .unwrap();
+        assert_eq!(item.kind, ClipKind::TextClipItem);
+        assert_eq!(item.source_process_name, "文本编辑");
+    }
+
+    fn image_sample(format: image::ImageFormat) -> Vec<u8> {
+        let sample = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            3,
+            2,
+            image::Rgb([30, 90, 180]),
+        ));
+        let mut output = std::io::Cursor::new(Vec::new());
+        sample.write_to(&mut output, format).unwrap();
+        output.into_inner()
+    }
+
+    #[test]
+    fn macos_image_validation_keeps_original_png_and_gif_and_decodes_tiff_jpeg() {
+        use image::ImageFormat::*;
+        let dir = tempfile::tempdir().unwrap();
+        for (field, format) in [(6, Png), (7, Tiff), (8, Jpeg), (9, Gif)] {
+            let bytes = image_sample(format);
+            let mut data = Payload::default();
+            assert!(data.accept(field, &bytes));
+            let item = data
+                .into_record(dir.path(), false, false, "", &|_, _| None)
+                .unwrap();
+            assert_eq!(item.kind, ClipKind::ImageClipItem);
+            let saved = std::fs::read(item.image_path.unwrap()).unwrap();
+            if matches!(format, Png | Gif) {
+                assert_eq!(saved, bytes);
+            } else {
+                assert_eq!(image::guess_format(&saved).unwrap(), Png);
+            }
+            assert_eq!(image::load_from_memory(&saved).unwrap().width(), 3);
+        }
+        let mut malformed = Payload::default();
+        assert!(malformed.accept(7, b"broken TIFF"));
+        assert!(malformed
+            .into_record(dir.path(), false, false, "", &|_, _| None)
+            .is_none());
+    }
 
     #[test]
     fn macos_monitor_skips_baseline_and_own_write_but_keeps_next_external_copy() {
@@ -184,43 +325,53 @@ mod tests {
         native::set_macos_text_monitoring(true);
         assert!(!native::macos_text_monitoring());
         assert_eq!(native::macos_clipboard_version(), None);
-        assert!(native::read(1).is_err());
+        assert!(native::read(Some(1)).is_err());
     }
 
     #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_private_pasteboard_filters_sensitive_stale_and_oversized_text() {
+    fn fixture(
+        mode: u32,
+        bytes: &[u8],
+        marker: Option<&str>,
+        stale: bool,
+        blacklist: &str,
+    ) -> (i32, Payload) {
         use std::ffi::{c_char, CString};
         unsafe extern "C" {
             fn eaclip_clipboard_fixture(
                 marker: *const c_char,
                 stale: bool,
-                out: *mut u16,
-                capacity: usize,
+                mode: u32,
+                bytes: *const u8,
+                length: usize,
+                context: *mut std::ffi::c_void,
+                emit: native::Sink,
             ) -> i32;
         }
-        let read = |marker: Option<&str>, stale: bool, capacity: usize| {
-            let marker = marker.map(|name| CString::new(name).unwrap());
-            let mut out = vec![0u16; capacity];
-            let count = unsafe {
-                eaclip_clipboard_fixture(
-                    marker.as_ref().map_or(std::ptr::null(), |m| m.as_ptr()),
-                    stale,
-                    out.as_mut_ptr(),
-                    out.len(),
-                )
-            };
-            let text = String::from_utf16(&out[..count.max(0) as usize]).unwrap();
-            (count, text)
+        let marker = marker.map(|name| CString::new(name).unwrap());
+        let mut out = Payload::default();
+        out.blacklist = blacklist.to_owned();
+        let status = unsafe {
+            eaclip_clipboard_fixture(
+                marker.as_ref().map_or(std::ptr::null(), |m| m.as_ptr()),
+                stale,
+                mode,
+                bytes.as_ptr(),
+                bytes.len(),
+                std::ptr::from_mut(&mut out).cast(),
+                native::receive,
+            )
         };
-        let expected = "中文 🦀\nsecond line";
-        let length = expected.encode_utf16().count();
-        assert_eq!(
-            read(None, false, length),
-            (length as i32, expected.to_owned())
-        );
-        assert_eq!(read(None, false, length - 1).0, 0);
-        assert_eq!(read(None, true, length).0, -2);
+        (status, out)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_private_pasteboard_filters_sensitive_stale_and_oversized_text() {
+        assert_eq!(fixture(3, &[], None, true, "").0, -2);
+        assert_eq!(fixture(2, &[], None, false, "org.example.Editor").0, 0);
+        assert_eq!(fixture(10, &[], None, false, "").0, 0);
+        assert_eq!(fixture(11, &[], None, false, "").0, 0);
         for marker in [
             "cc.alinko.eaclip.internal",
             "org.nspasteboard.ConcealedType",
@@ -229,7 +380,36 @@ mod tests {
             "com.apple.is-remote-clipboard",
             "com.agilebits.onepassword",
         ] {
-            assert_eq!(read(Some(marker), false, length).0, 0, "{marker}");
+            assert_eq!(fixture(3, &[], Some(marker), false, "").0, 0, "{marker}");
+            assert_eq!(fixture(5, &[], Some(marker), false, "").0, 0, "{marker}");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_private_pasteboard_images_html_and_file_urls_reach_history() {
+        use image::ImageFormat::*;
+        let dir = tempfile::tempdir().unwrap();
+        let record = |mode, bytes: &[u8]| {
+            let (status, payload) = fixture(mode, bytes, None, false, "");
+            assert_eq!(status, 1, "fixture {mode}");
+            payload
+                .into_record(dir.path(), false, false, "", &|_, _| None)
+                .unwrap()
+        };
+        for (mode, format) in [(6, Png), (7, Tiff), (8, Jpeg), (9, Gif)] {
+            assert_eq!(
+                record(mode, &image_sample(format)).kind,
+                ClipKind::ImageClipItem
+            );
+        }
+        let html = record(4, &[]);
+        assert_eq!(html.kind, ClipKind::HtmlClipItem);
+        assert_eq!(html.body_text.as_deref(), Some("中文 🦀\nsecond line"));
+        assert!(html.html_data.unwrap().contains("<b>中文 🦀</b>"));
+        let files = record(5, &[]);
+        assert_eq!(files.kind, ClipKind::FileClipItem);
+        assert_eq!(files.file_paths, ["/tmp/first file.txt", "/tmp/中文.txt"]);
+        assert_eq!(record(2, &[]).source_process_name, "org.example.Editor");
     }
 }

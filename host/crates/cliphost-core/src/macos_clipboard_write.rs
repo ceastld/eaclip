@@ -1,19 +1,62 @@
-//! Snapshot ownership before potentially slow file I/O. Only owned Rust bytes
-//! and the change count travel from preparation to the host's commit thread.
+//! Prepare owned data on the caller. AppKit items live only on the commit
+//! thread, and no pasteboard contents are read to publish a copy.
 use super::{clipboard, require_output_projection, ClipKind, ClipRecord, PreparedClipboard};
-use crate::{clipboard_sync, storage_core::resources};
-use std::path::Path;
+use crate::{cf_html, clipboard_sync, storage_core::resources};
+use std::{
+    collections::HashSet,
+    ffi::{c_char, c_void, CStr},
+    io::Cursor,
+    path::Path,
+};
 
-pub(super) const UNSUPPORTED: &str = "macOS 目前只支持复制纯文本和静态 PNG 图片。";
+pub(super) const UNSUPPORTED: &str = "macOS 暂不支持复制这种内容。";
+const TEXT: &CStr = c"public.utf8-plain-text";
+const HTML: &CStr = c"public.html";
+const FILE: &CStr = c"public.file-url";
+const PNG: &CStr = c"public.png";
+const GIF: &CStr = c"com.compuserve.gif";
+
+// Alternatives on one item (HTML + text, JPEG + PNG) describe the same data.
+// Distinct files and images are separate pasteboard items.
+type Item = Vec<(&'static CStr, Vec<u8>)>;
+
+#[repr(C)]
+struct WritePart {
+    index: usize,
+    kind: *const c_char,
+    bytes: *const u8,
+    length: usize,
+}
+
+impl WritePart {
+    fn new(index: usize, kind: &CStr, bytes: &[u8]) -> Self {
+        Self {
+            index,
+            kind: kind.as_ptr(),
+            bytes: bytes.as_ptr(),
+            length: bytes.len(),
+        }
+    }
+}
 
 unsafe extern "C" {
     fn eaclip_write_version(scope: u64) -> i64;
-    fn eaclip_write_data(scope: u64, expected: i64, png: bool, bytes: *const u8, len: usize)
-        -> i64;
+    fn eaclip_write_build(parts: *const WritePart, count: usize) -> *mut c_void;
+    fn eaclip_write_free(handle: *mut c_void);
+    fn eaclip_write_commit(scope: u64, expected: i64, handle: *mut c_void) -> i64;
     #[cfg(test)]
-    fn eaclip_write_test_matches(scope: u64, png: bool, bytes: *const u8, len: usize) -> bool;
+    fn eaclip_write_test_matches(scope: u64, count: usize, part: *const WritePart) -> bool;
     #[cfg(test)]
     fn eaclip_write_test_release(scope: u64);
+}
+
+struct NativeBatch(*mut c_void);
+
+impl Drop for NativeBatch {
+    fn drop(&mut self) {
+        // Balances the retained array returned by eaclip_write_build.
+        unsafe { eaclip_write_free(self.0) };
+    }
 }
 
 // Zero is the general pasteboard. Unit tests always create a private name.
@@ -42,73 +85,221 @@ impl Drop for Board {
     }
 }
 
-enum Data {
-    Text(String),
-    Png(Vec<u8>),
-}
-
 pub(super) struct Prepared {
     board: Board,
     version: i64,
-    data: Data,
+    items: Vec<Item>,
 }
 
-fn prepare(build: impl FnOnce() -> Result<Data, String>) -> Result<PreparedClipboard, String> {
+fn prepare(build: impl FnOnce() -> Result<Vec<Item>, String>) -> Result<PreparedClipboard, String> {
     if clipboard::is_headless() {
         return Ok(PreparedClipboard::default());
     }
     let board = Board::new();
+    // Take the version before any file I/O or decoding.
     let version = board.version()?;
-    let data = build()?;
-    if matches!(&data, Data::Text(text) if text.is_empty()) {
-        return Err("没有可复制的文字。".into());
+    let items = build()?;
+    if items.is_empty() {
+        return Err("没有可复制的内容。".into());
     }
     Ok(PreparedClipboard {
         macos: Some(Prepared {
             board,
             version,
-            data,
+            items,
         }),
     })
 }
 
 pub(super) fn prepare_text(text: &str) -> Result<PreparedClipboard, String> {
-    prepare(|| Ok(Data::Text(text.to_owned())))
+    prepare_text_and_files(text, &[])
 }
 
-fn read_png(path: &Path) -> Result<Data, String> {
-    let bytes = resources::read_local_file_bounded(path, clipboard_sync::MAX_IMAGE_BYTES as u64)?;
-    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || !bytes.ends_with(b"\0\0\0\0IEND\xae\x42\x60\x82")
-    {
-        return Err(UNSUPPORTED.into());
+fn append_files(
+    items: &mut Vec<Item>,
+    paths: &[String],
+    seen: &mut HashSet<String>,
+) -> Result<(), String> {
+    // Match the existing missing-file policy. A file item is a URL only,
+    // including when the selected path happens to be an image.
+    let existing = clipboard::copy_files_existing(paths);
+    if existing.is_empty() {
+        return Err("找不到可复制的文件。".into());
     }
-    // Reject animated, truncated, oversized and undecodable PNGs before
-    // claiming the pasteboard. Preserve the original encoded image.
-    clipboard_sync::validate_image(&bytes)?;
-    Ok(Data::Png(bytes))
+    for path in existing {
+        let url = url::Url::from_file_path(&path).map_err(|_| "需要本地文件的绝对路径。")?;
+        if seen.insert(path) {
+            items.push(vec![(FILE, url.to_string().into_bytes())]);
+        }
+    }
+    Ok(())
 }
 
-pub(super) fn prepare_record(
-    item: &ClipRecord,
+pub(super) fn prepare_text_and_files(
+    text: &str,
+    paths: &[String],
+) -> Result<PreparedClipboard, String> {
+    prepare(|| {
+        let mut items = Vec::new();
+        if !text.is_empty() {
+            items.push(vec![(TEXT, text.as_bytes().to_vec())]);
+        }
+        if !paths.is_empty() {
+            append_files(&mut items, paths, &mut HashSet::new())?;
+        }
+        Ok(items)
+    })
+}
+
+fn image_item(path: &Path, gif_only: bool) -> Result<Item, String> {
+    use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
+    let bytes = resources::read_local_file_bounded(path, clipboard_sync::MAX_IMAGE_BYTES as u64)?;
+    let format = image::guess_format(&bytes).map_err(|_| UNSUPPORTED)?;
+    if gif_only && format != ImageFormat::Gif {
+        return Err("所选文件不是 GIF。".into());
+    }
+    if format == ImageFormat::Png {
+        if !bytes.ends_with(b"\0\0\0\0IEND\xae\x42\x60\x82") {
+            return Err("PNG 数据不完整。".into());
+        }
+        clipboard_sync::validate_image(&bytes)?;
+        return Ok(vec![(PNG, bytes)]);
+    }
+    let native = match format {
+        ImageFormat::Jpeg => c"public.jpeg",
+        ImageFormat::Bmp => c"com.microsoft.bmp",
+        ImageFormat::Tiff => c"public.tiff",
+        ImageFormat::WebP => c"org.webmproject.webp",
+        ImageFormat::Gif if bytes.last() == Some(&0x3b) => GIF,
+        _ => return Err(UNSUPPORTED.into()),
+    };
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(clipboard_sync::MAX_IMAGE_PIXELS * 8);
+    let mut reader = ImageReader::with_format(Cursor::new(bytes.as_slice()), format);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > clipboard_sync::MAX_IMAGE_PIXELS {
+        return Err("图片尺寸超出剪贴板限制。".into());
+    }
+    let orientation = decoder.orientation().map_err(|e| e.to_string())?;
+    let mut decoded = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    // Never offer a flattened first frame in preference to an animation.
+    if format == ImageFormat::Gif
+        || (format == ImageFormat::WebP
+            && image::codecs::webp::WebPDecoder::new(Cursor::new(&bytes))
+                .map_err(|e| e.to_string())?
+                .has_animation())
+    {
+        return Ok(vec![(native, bytes)]);
+    }
+    decoded.apply_orientation(orientation);
+    let mut png = Cursor::new(Vec::new());
+    decoded
+        .write_to(&mut png, ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(vec![(native, bytes), (PNG, png.into_inner())])
+}
+
+pub(crate) fn prepare_gif_file(path: &str) -> Result<PreparedClipboard, String> {
+    prepare(|| Ok(vec![image_item(Path::new(path), true)?]))
+}
+
+fn fragment(raw: &str) -> Option<String> {
+    let raw = raw.trim_end_matches('\0');
+    if cf_html::looks_like_complete_format(raw) {
+        // Do not copy the CF_HTML header, SourceURL or unselected surroundings.
+        cf_html::try_extract_fragment_and_source_url(raw).map(|(html, _)| html)
+    } else {
+        Some(raw.to_owned())
+    }
+    .filter(|html| !html.is_empty())
+}
+
+fn text_item(parts: Vec<(String, Option<String>)>) -> Item {
+    let mut item = Vec::new();
+    if parts.iter().any(|(_, html)| html.is_some()) {
+        let html = parts
+            .iter()
+            .map(|(text, html)| {
+                html.clone().unwrap_or_else(|| {
+                    let escaped = text
+                        .replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;");
+                    format!("<span style=\"white-space:pre-wrap\">{escaped}</span>")
+                })
+            })
+            .collect::<Vec<_>>()
+            .join("<br>");
+        item.push((HTML, html.into_bytes()));
+    }
+    let plain = parts
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    item.push((TEXT, plain.into_bytes()));
+    item
+}
+
+fn records(
+    records: &[ClipRecord],
+    plain_only: bool,
+    new_line: bool,
+    standard: bool,
+) -> Result<Vec<Item>, String> {
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    let mut texts = Vec::new();
+    let mut text_index = None;
+    let mut image_bytes = 0u64;
+    for record in records {
+        match record.kind {
+            ClipKind::ImageClipItem => {
+                let path = record.image_path.as_deref().ok_or("找不到图片。")?;
+                let item = image_item(Path::new(path), false)?;
+                image_bytes += item.iter().map(|(_, data)| data.len() as u64).sum::<u64>();
+                if image_bytes > clipboard_sync::MAX_IMAGE_PIXELS * 4 {
+                    return Err("所选图片过大，请分批复制。".into());
+                }
+                items.push(item);
+            }
+            ClipKind::FileClipItem => append_files(&mut items, &record.file_paths, &mut seen)?,
+            ClipKind::TextClipItem
+            | ClipKind::LinkClipItem
+            | ClipKind::HtmlClipItem
+            | ClipKind::QQRichTextItem => {
+                let text = clipboard::set_to_data_object_unicode(record, new_line, standard)
+                    .filter(|value| !value.is_empty())
+                    .ok_or("没有可复制的文字。")?;
+                let html = if plain_only {
+                    None
+                } else {
+                    record.html_data.as_deref().and_then(fragment)
+                };
+                text_index.get_or_insert(items.len());
+                texts.push((text, html));
+            }
+            _ => return Err(UNSUPPORTED.into()),
+        }
+    }
+    if let Some(index) = text_index {
+        items.insert(index, text_item(texts));
+    }
+    Ok(items)
+}
+
+pub(super) fn prepare_records(
+    items: &[ClipRecord],
     plain_only: bool,
     new_line: bool,
     standard: bool,
 ) -> Result<PreparedClipboard, String> {
-    require_output_projection(item)?;
-    let text = || {
-        clipboard::set_to_data_object_unicode(item, new_line, standard)
-            .map(Data::Text)
-            .ok_or_else(|| UNSUPPORTED.into())
-    };
-    match item.kind {
-        ClipKind::ImageClipItem => {
-            let path = item.image_path.as_deref().ok_or("找不到图片。")?;
-            prepare(|| read_png(Path::new(path)))
-        }
-        ClipKind::TextClipItem | ClipKind::LinkClipItem => prepare(text),
-        ClipKind::HtmlClipItem | ClipKind::QQRichTextItem if plain_only => prepare(text),
-        _ => Err(UNSUPPORTED.into()),
+    for item in items {
+        require_output_projection(item)?;
     }
+    prepare(|| records(items, plain_only, new_line, standard))
 }
 
 impl Prepared {
@@ -120,19 +311,26 @@ impl Prepared {
         if expected_sequence.is_some_and(|value| value == 0 || value != self.version as u32) {
             return Err("选区复制后剪贴板已变化，已取消本次文本回贴。".into());
         }
-        let (png, bytes) = match &self.data {
-            Data::Text(text) => (false, text.as_bytes()),
-            Data::Png(bytes) => (true, bytes.as_slice()),
-        };
+        let parts: Vec<_> = self
+            .items
+            .iter()
+            .enumerate()
+            .flat_map(|(index, item)| {
+                item.iter()
+                    .map(move |(kind, bytes)| WritePart::new(index, kind, bytes))
+            })
+            .collect();
+        // The native array takes copies; its lifetime is restricted to this
+        // thread. The guard runs after even a large image has been transferred.
+        let batch = NativeBatch(unsafe { eaclip_write_build(parts.as_ptr(), parts.len()) });
+        if batch.0.is_null() {
+            return Err("无法准备 macOS 剪贴板数据。".into());
+        }
         verify()?;
         if self.board.0 == 0 && clipboard::is_headless() {
             return Err("无界面模式不写入系统剪贴板。".into());
         }
-        // The native call copies the bytes and compares the full 64-bit
-        // version immediately before taking ownership. Never retry on change.
-        let version = unsafe {
-            eaclip_write_data(self.board.0, self.version, png, bytes.as_ptr(), bytes.len())
-        };
+        let version = unsafe { eaclip_write_commit(self.board.0, self.version, batch.0) };
         match version {
             -2 => Err("剪贴板已更新，已取消复制。".into()),
             ..=-1 => Err("无法写入 macOS 剪贴板。".into()),
@@ -149,7 +347,7 @@ impl Prepared {
 mod tests {
     use super::*;
 
-    fn isolated(data: Data) -> Prepared {
+    fn isolated(items: Vec<Item>) -> Prepared {
         let board = Board::new();
         let version = board
             .version()
@@ -157,42 +355,159 @@ mod tests {
         Prepared {
             board,
             version,
-            data,
+            items,
         }
+    }
+
+    fn expect(prepared: &Prepared, index: usize, kind: &CStr, bytes: &[u8]) {
+        let part = WritePart::new(index, kind, bytes);
+        assert!(
+            unsafe { eaclip_write_test_matches(prepared.board.0, prepared.items.len(), &part) },
+            "item {index}, type {kind:?}"
+        );
+    }
+
+    fn record(kind: ClipKind, text: &str) -> ClipRecord {
+        let mut record = ClipRecord::new_text(text, "fixture");
+        record.kind = kind;
+        record
     }
 
     #[test]
     fn private_text_preserves_unicode_and_refuses_cancelled_or_stale_writes() {
         let text = "  测试 🦀\r\n";
-        let mut prepared = isolated(Data::Text(text.into()));
+        let mut prepared = isolated(vec![vec![(TEXT, text.as_bytes().to_vec())]]);
         assert!(prepared.write(None, || Err("cancelled".into())).is_err());
         assert!(prepared.write(Some(0), || Ok(())).is_err());
         assert_eq!(prepared.board.version().unwrap(), prepared.version);
         prepared.write(None, || Ok(())).unwrap();
         let written = prepared.board.version().unwrap();
-        prepared.data = Data::Text("stale".into());
+        prepared.items[0][0].1 = b"stale".to_vec();
         assert!(prepared.write(None, || Ok(())).is_err());
         assert_eq!(prepared.board.version().unwrap(), written);
-        assert!(unsafe {
-            eaclip_write_test_matches(prepared.board.0, false, text.as_ptr(), text.len())
-        });
+        expect(&prepared, 0, TEXT, text.as_bytes());
+        expect(&prepared, 0, c"cc.alinko.eaclip.internal", b"1");
     }
 
     #[test]
-    fn private_png_is_byte_exact_and_invalid_records_are_refused() {
+    fn html_is_a_fragment_and_plain_mode_removes_it() {
+        let mut html = record(ClipKind::HtmlClipItem, "绿色");
+        let fragment = "<b>绿色</b>";
+        html.html_data = Some(cf_html::build_clipboard_html(
+            fragment,
+            Some("https://example.org/"),
+        ));
+        for plain in [false, true] {
+            let prepared =
+                isolated(records(std::slice::from_ref(&html), plain, false, false).unwrap());
+            prepared.write(None, || Ok(())).unwrap();
+            expect(&prepared, 0, TEXT, "绿色".as_bytes());
+            expect(
+                &prepared,
+                0,
+                HTML,
+                if plain { b"" } else { fragment.as_bytes() },
+            );
+        }
+    }
+
+    #[test]
+    fn files_use_individual_urls_and_mixed_items_remain_available() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().canonicalize().unwrap().join("image.png");
-        std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
-        assert!(read_png(&path).is_err());
-        image::RgbaImage::new(1, 1).save(&path).unwrap();
-        let prepared = isolated(read_png(&path).unwrap());
-        let png = std::fs::read(&path).unwrap();
+        let folder = root.path().canonicalize().unwrap();
+        let file = folder.join("附件 #1%.txt");
+        let image = folder.join("test.png");
+        std::fs::write(&file, b"local").unwrap();
+        image::RgbaImage::new(1, 1).save(&image).unwrap();
+        let mut files = record(ClipKind::FileClipItem, "");
+        files.file_paths = vec![
+            file.display().to_string(),
+            folder.display().to_string(),
+            file.display().to_string(),
+        ];
+        let mut picture = record(ClipKind::ImageClipItem, "");
+        picture.image_path = Some(image.display().to_string());
+        let mut html = record(ClipKind::QQRichTextItem, "rich");
+        html.html_data = Some("<b>rich</b>".into());
+        let items = [
+            files,
+            record(ClipKind::TextClipItem, "a < b"),
+            picture,
+            html,
+        ];
+        let prepared = isolated(records(&items, false, false, false).unwrap());
         prepared.write(None, || Ok(())).unwrap();
-        assert!(unsafe {
-            eaclip_write_test_matches(prepared.board.0, true, png.as_ptr(), png.len())
-        });
-        let mut file = ClipRecord::new_text("unused", "fixture");
-        file.kind = ClipKind::FileClipItem;
-        assert!(prepare_record(&file, true, false, false).is_err());
+        expect(&prepared, 0, FILE, file.to_str().unwrap().as_bytes());
+        expect(&prepared, 1, FILE, folder.to_str().unwrap().as_bytes());
+        expect(&prepared, 2, TEXT, b"a < b\r\nrich");
+        expect(
+            &prepared,
+            2,
+            HTML,
+            b"<span style=\"white-space:pre-wrap\">a &lt; b</span><br><b>rich</b>",
+        );
+        expect(&prepared, 3, PNG, &std::fs::read(image).unwrap());
+    }
+
+    #[test]
+    fn jpeg_and_bmp_keep_original_bytes_and_offer_png() {
+        let root = tempfile::tempdir().unwrap();
+        for (name, kind) in [
+            ("test.jpg", c"public.jpeg"),
+            ("test.bmp", c"com.microsoft.bmp"),
+        ] {
+            let path = root.path().canonicalize().unwrap().join(name);
+            image::RgbImage::new(3, 2).save(&path).unwrap();
+            let prepared = isolated(vec![image_item(&path, false).unwrap()]);
+            prepared.write(None, || Ok(())).unwrap();
+            expect(&prepared, 0, kind, &std::fs::read(&path).unwrap());
+            let png = &prepared.items[0][1].1;
+            expect(&prepared, 0, PNG, png);
+            let image = clipboard_sync::validate_image(png).unwrap();
+            assert_eq!((image.width, image.height), (3, 2));
+        }
+    }
+
+    #[test]
+    fn gif_keeps_all_frames_without_a_flattened_alternative() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap().join("animation.gif");
+        let mut bytes = Vec::new();
+        {
+            let mut gif = image::codecs::gif::GifEncoder::new(&mut bytes);
+            for red in [0, 255] {
+                let frame = image::RgbaImage::from_pixel(2, 2, image::Rgba([red, 0, 0, 255]));
+                gif.encode_frame(image::Frame::new(frame)).unwrap();
+            }
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let prepared = isolated(vec![image_item(&path, true).unwrap()]);
+        prepared.write(None, || Ok(())).unwrap();
+        expect(&prepared, 0, GIF, &bytes);
+        expect(&prepared, 0, PNG, &[]);
+    }
+
+    #[test]
+    fn malformed_missing_or_unsupported_items_cannot_replace_prior_data() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap().join("bad.png");
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+        assert!(image_item(&path, false).is_err());
+        assert!(records(&[record(ClipKind::FileClipItem, "")], true, false, false).is_err());
+        assert!(records(
+            &[record(ClipKind::StepClipItem, "private")],
+            false,
+            false,
+            false
+        )
+        .is_err());
+        let mut prepared = isolated(vec![vec![(TEXT, b"kept".to_vec())]]);
+        prepared.write(None, || Ok(())).unwrap();
+        prepared.version = prepared.board.version().unwrap();
+        prepared.items.push(vec![(PNG, Vec::new())]);
+        assert!(prepared.write(None, || Ok(())).is_err());
+        assert_eq!(prepared.board.version().unwrap(), prepared.version);
+        prepared.items.pop();
+        expect(&prepared, 0, TEXT, b"kept");
     }
 }

@@ -21,24 +21,56 @@ int64_t eaclip_write_version(uint64_t scope) {
     }
 }
 
-int64_t eaclip_write_data(uint64_t scope, int64_t expected, bool png,
-                          const uint8_t *bytes, size_t length) {
+// Each item may advertise multiple representations. All buffers are copied
+// before returning to Rust to verify the source and destination one last time.
+typedef struct {
+    size_t index;
+    const char *type;
+    const uint8_t *bytes;
+    size_t length;
+} WritePart;
+
+void *eaclip_write_build(const WritePart *parts, size_t count) {
     @autoreleasepool {
-        if (!bytes || !length || expected < 0) return -1;
         @try {
+            NSMutableArray<NSPasteboardItem *> *items = [NSMutableArray array];
+            for (size_t i = 0; i < count; i++) {
+                WritePart part = parts[i];
+                if (part.index > items.count || !part.length) return NULL;
+                if (part.index == items.count) [items addObject:[NSPasteboardItem new]];
+                NSString *type = [NSString stringWithUTF8String:part.type];
+                NSData *data = [NSData dataWithBytes:part.bytes length:part.length];
+                if (![items[part.index] setData:data forType:type]) return NULL;
+            }
+            // The monitor ignores this entire batch even if it polls before
+            // Rust has recorded the final change count.
+            if (![items.firstObject setString:@"1" forType:@"cc.alinko.eaclip.internal"]) return NULL;
+            return (__bridge_retained void *)items;
+        } @catch (NSException *exception) {
+            return NULL;
+        }
+    }
+}
+
+void eaclip_write_free(void *handle) {
+    @autoreleasepool {
+        (void)CFBridgingRelease(handle);
+    }
+}
+
+int64_t eaclip_write_commit(uint64_t scope, int64_t expected, void *handle) {
+    @autoreleasepool {
+        @try {
+            NSArray *items = (__bridge NSArray *)handle;
             NSPasteboard *board = writeBoard(scope);
-            if (!board) return -1;
-            NSPasteboardType type = png ? NSPasteboardTypePNG : NSPasteboardTypeString;
-            NSData *data = [NSData dataWithBytes:bytes length:length];
-            if (!data) return -1;
-            NSArray *types = @[type];
-            // declareTypes creates one item and returns its ownership count.
-            // setData fails if another app took ownership in the meantime.
+            if (!board || !items.count || expected < 0) return -1;
+            // There is no compare-and-replace API. Never retry if a new copy
+            // wins, and never clear until every representation is ready.
             if (board.changeCount != expected) return -2;
-            NSInteger owner = [board declareTypes:types owner:nil];
+            NSInteger owner = [board clearContents];
             if (owner < 0 || owner == expected) return -1;
             if (board.changeCount != owner) return -2;
-            if (![board setData:data forType:type]) return -2;
+            if (![board writeObjects:items]) return -1;
             return board.changeCount == owner ? owner : -2;
         } @catch (NSException *exception) {
             return -1;
@@ -46,18 +78,27 @@ int64_t eaclip_write_data(uint64_t scope, int64_t expected, bool png,
     }
 }
 
-// Test-only readers never accept the general pasteboard, even by mistake.
-bool eaclip_write_test_matches(uint64_t scope, bool png, const uint8_t *bytes, size_t length) {
+// Test-only readers cannot address the general pasteboard.
+bool eaclip_write_test_matches(uint64_t scope, size_t expectedCount, const WritePart *part) {
     if (!scope) return false;
     @autoreleasepool {
         @try {
             NSArray<NSPasteboardItem *> *items = writeBoard(scope).pasteboardItems;
-            if (items.count != 1) return false;
-            NSPasteboardItem *item = items.firstObject;
-            NSData *data = [NSData dataWithBytes:bytes length:length];
-            if (png) return [[item dataForType:NSPasteboardTypePNG] isEqualToData:data];
-            NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-            return [[item stringForType:NSPasteboardTypeString] isEqualToString:text];
+            if (items.count != expectedCount || part->index >= items.count) return false;
+            NSPasteboardItem *item = items[part->index];
+            NSString *type = [NSString stringWithUTF8String:part->type];
+            if (!part->length) return ![item.types containsObject:type];
+            NSData *data = [NSData dataWithBytes:part->bytes length:part->length];
+            if ([type isEqualToString:NSPasteboardTypeFileURL]) {
+                NSURL *url = [NSURL URLWithString:[item stringForType:type]];
+                NSString *path = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+                return url.isFileURL && [url.path isEqualToString:path];
+            }
+            if ([type isEqualToString:NSPasteboardTypeString]) {
+                NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+                return [[item stringForType:type] isEqualToString:text];
+            }
+            return [[item dataForType:type] isEqualToData:data];
         } @catch (NSException *exception) {
             return false;
         }

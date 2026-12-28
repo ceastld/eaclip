@@ -1,0 +1,171 @@
+//! Desktop pins are session-only. AppKit owns all windows and copies input
+//! before returning. Image decoding runs on a bounded serial background queue.
+//! Invoke these functions from the main thread in response to a user action.
+
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PinError {
+    MainThread,
+    InvalidContent,
+    TooLarge,
+    LimitReached,
+    ClipboardUnavailable,
+    NoDisplay,
+    Unavailable,
+}
+
+impl fmt::Display for PinError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::MainThread => "请在主线程上操作贴图。",
+            Self::InvalidContent => "请选择一张静态图片或一段普通文本。",
+            Self::TooLarge => "内容太大，请先缩小图片或缩短文本。",
+            Self::LimitReached => "贴图过多或正在处理中，请关闭部分贴图或稍后重试。",
+            Self::ClipboardUnavailable => "无法访问剪贴板，请确认访问权限后重试。",
+            Self::NoDisplay => "无法找到可用的显示器。",
+            Self::Unavailable => "暂时无法操作贴图。",
+        })
+    }
+}
+
+impl std::error::Error for PinError {}
+
+unsafe extern "C" {
+    fn rustshot_macos_pin_png(bytes: *const u8, len: usize) -> i32;
+    fn rustshot_macos_pin_image(bytes: *const u8, len: usize) -> i32;
+    fn rustshot_macos_pin_text(bytes: *const u8, len: usize) -> i32;
+    fn rustshot_macos_pin_clipboard() -> i32;
+    fn rustshot_macos_pin_command(command: i32) -> i32;
+    fn rustshot_macos_pin_menu(
+        image: bool,
+        context: *mut std::ffi::c_void,
+        reply: extern "C" fn(*mut std::ffi::c_void, i32),
+    ) -> bool;
+    #[cfg(test)]
+    fn rustshot_macos_pin_test_geometry() -> bool;
+    #[cfg(test)]
+    fn rustshot_macos_pin_test_image() -> bool;
+}
+
+fn check(status: i32) -> Result<(), PinError> {
+    Err(match status {
+        0 => return Ok(()),
+        1 => PinError::MainThread,
+        2 => PinError::InvalidContent,
+        3 => PinError::TooLarge,
+        4 => PinError::LimitReached,
+        5 => PinError::ClipboardUnavailable,
+        6 => PinError::NoDisplay,
+        _ => PinError::Unavailable,
+    })
+}
+
+/// Queue a static PNG. Late decode failures are reported in the pin manager.
+pub fn pin_png(png: &[u8]) -> Result<(), PinError> {
+    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err(PinError::InvalidContent);
+    }
+    // The native side copies exactly len bytes into an owning NSData.
+    check(unsafe { rustshot_macos_pin_png(png.as_ptr(), png.len()) })
+}
+
+/// Decode one managed still image. Other raster formats are converted to PNG
+/// before offering Copy or Annotate.
+pub fn pin_image(bytes: &[u8]) -> Result<(), PinError> {
+    if bytes.is_empty() {
+        return Err(PinError::InvalidContent);
+    }
+    check(unsafe { rustshot_macos_pin_image(bytes.as_ptr(), bytes.len()) })
+}
+
+/// Pin plain UTF-8 text. Copy always uses the entire original string.
+pub fn pin_text(text: &str) -> Result<(), PinError> {
+    if text.trim().is_empty() {
+        return Err(PinError::InvalidContent);
+    }
+    // The native side constructs its own NSString before returning.
+    check(unsafe { rustshot_macos_pin_text(text.as_ptr(), text.len()) })
+}
+
+/// Only use for an explicit paste action. AppKit may ask for pasteboard access.
+pub fn pin_clipboard() -> Result<(), PinError> {
+    check(unsafe { rustshot_macos_pin_clipboard() })
+}
+
+pub fn show_manager() -> Result<(), PinError> {
+    check(unsafe { rustshot_macos_pin_command(0) })
+}
+
+pub fn hide_all() -> Result<(), PinError> {
+    check(unsafe { rustshot_macos_pin_command(1) })
+}
+
+pub fn show_all() -> Result<(), PinError> {
+    check(unsafe { rustshot_macos_pin_command(2) })
+}
+
+/// Reveal hidden and off-screen pins, reset zoom and opacity, and remove
+/// movement locks and click-through so every pin can be operated again.
+pub fn restore_all() -> Result<(), PinError> {
+    check(unsafe { rustshot_macos_pin_command(3) })
+}
+
+/// Ask for confirmation before closing all pins, including hidden ones.
+pub fn close_all() -> Result<(), PinError> {
+    check(unsafe { rustshot_macos_pin_command(4) })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemAction {
+    Copy,
+    Pin,
+    Annotate,
+}
+
+/// The host retains the original list lease until a choice or cancellation.
+pub fn item_menu<F>(image: bool, on_select: F)
+where
+    F: FnOnce(Option<ItemAction>) + Send + 'static,
+{
+    extern "C" fn complete<F: FnOnce(Option<ItemAction>)>(context: *mut std::ffi::c_void, tag: i32) {
+        // AppKit returns the exact pointer once, including cancellation.
+        let callback = unsafe { Box::from_raw(context.cast::<F>()) };
+        let action = match tag {
+            1 => Some(ItemAction::Copy),
+            2 => Some(ItemAction::Pin),
+            3 => Some(ItemAction::Annotate),
+            _ => None,
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(action)));
+    }
+    let context = Box::into_raw(Box::new(on_select)).cast();
+    if !unsafe { rustshot_macos_pin_menu(image, context, complete::<F>) } {
+        // Nothing was queued, so ownership never passed to AppKit.
+        complete::<F>(context, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_input_does_not_create_a_window() {
+        assert_eq!(pin_png(b"not a png"), Err(PinError::InvalidContent));
+        assert_eq!(pin_text("  \n"), Err(PinError::InvalidContent));
+        assert_eq!(check(4), Err(PinError::LimitReached));
+        assert_eq!(check(999), Err(PinError::Unavailable));
+    }
+
+    #[test]
+    fn offscreen_pins_fit_visible_bounds_including_negative_origins() {
+        // Pure AppKit geometry math, no NSScreen or application instance.
+        assert!(unsafe { rustshot_macos_pin_test_geometry() });
+    }
+
+    #[test]
+    fn synthetic_png_decodes_without_reading_the_desktop_or_pasteboard() {
+        assert!(unsafe { rustshot_macos_pin_test_image() });
+    }
+}

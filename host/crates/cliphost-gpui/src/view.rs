@@ -39,6 +39,10 @@ mod phrase_column;
 #[path = "image_ocr.rs"]
 mod image_ocr;
 
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+#[path = "macos_item.rs"]
+mod macos_item;
+
 #[cfg(all(windows, feature = "fusion"))]
 #[path = "fusion_toolbar.rs"]
 mod fusion_toolbar;
@@ -1136,6 +1140,12 @@ impl ClipboardPreview {
         let subscription = cx.subscribe_in(&entity, window, |this, _, event, window, cx| {
             match event {
                 FavoritesEvent::AddTextInFolder(parent) => this.open_phrase_draft(parent.clone(), false, window, cx),
+                #[cfg(all(target_os = "macos", feature = "fusion"))]
+                FavoritesEvent::MacItemMenu(id) => {
+                    if this.favorites_active {
+                        this.open_macos_item_menu(id, cx);
+                    }
+                }
                 FavoritesEvent::RecognizeImage(id, request) => this.recognize_image(id.clone(), true, request.clone(), cx),
                 FavoritesEvent::Edit(id) => this.open_editor(id.clone(), true, cx),
                 FavoritesEvent::OpenSettings => this.open_settings_route(SETTINGS_ROUTE, cx),
@@ -3276,6 +3286,11 @@ impl ClipboardPreview {
         if !self.selected_ids.contains(&id) {
             self.select_single(index);
         }
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if self.open_macos_item_menu(&id, cx) {
+            cx.notify();
+            return;
+        }
         let ids = self.selection();
         let entries = self.selection_entries(&ids);
         cx.notify();
@@ -3865,8 +3880,8 @@ impl ClipboardPreview {
                 set_macos_text_monitoring(!value);
                 if !value && !macos_text_monitoring() {
                     self.error = Some(tr(
-                        "请复制一段普通文本后重试，或在系统设置中允许 EaClip 访问剪贴板后再开启。",
-                        "Copy some plain text and try again, or allow EaClip pasteboard access in System Settings.",
+                        "请在系统设置中允许 EaClip 访问剪贴板，复制文字、图片或文件后重试。",
+                        "Allow EaClip pasteboard access in System Settings, then copy text, an image or a file and try again.",
                     ).into());
                     self.window_state = host.window_state_dto();
                     cx.notify();
@@ -6901,7 +6916,7 @@ impl Render for ClipboardPreview {
                 self.tool_button("pause", if paused { "play" } else { "pause" },
                     color(if paused { &t.warning } else { &t.text_muted }), false, t)
                     .tooltip(preference_tooltip(if paused && cfg!(target_os = "macos") {
-                        tr("本次运行期间记录新复制的文本", "Record new text copies for this session")
+                        tr("本次运行期间记录新复制的文字、图片和文件", "Record new text, images and files for this session")
                     } else if paused { tr("继续记录", "Resume") } else { tr("暂停记录", "Pause") }.into(), t.clone()))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {

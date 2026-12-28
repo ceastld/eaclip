@@ -311,6 +311,8 @@ impl ClipboardMonitor {
         text_process_expr: Arc<parking_lot::Mutex<String>>,
         transform: Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>,
     ) -> Self {
+        #[cfg(target_os = "macos")]
+        macos_clipboard::native::register_blacklist(&blacklist);
         let stop = Arc::new(monitor_wait::StopSignal::new());
         let stop_flag = stop.clone();
         thread::Builder::new()
@@ -529,6 +531,17 @@ fn capture_with_raw_observer(
     transform: &dyn Fn(&str, &str) -> Option<String>, monitored_copy: Option<&PendingMonitoredCopy>,
     observer: Option<&CaptureHub>, collect_history: bool,
 ) -> Result<(u32, Option<ClipRecord>), ClipboardReadFailure> {
+    #[cfg(target_os = "macos")]
+    if !cfg!(test) {
+        // Both monitored and explicit collection require an active session.
+        // Generic peek/selection APIs must never start a pasteboard read.
+        if !collect_history { return Ok((0, None)); }
+        let (sequence, payload) = macos_clipboard::native::read(monitored_copy.map(|c| c.sequence))?;
+        let item = payload.and_then(|data| data.into_record(
+            blobs, ignore_white_space, collect_quicker, text_process_expr, transform,
+        ));
+        return Ok((sequence, item));
+    }
     // Manual collection freezes its foreground before potentially delayed reads too.
     let source_process = monitored_copy.map(|copy| copy.source_process.clone())
         .unwrap_or_else(|| crate::file_icon::normalize_exe_key(&foreground_process()));
@@ -730,7 +743,9 @@ pub fn foreground_process_name_for_list_filter() -> String {
         let hwnd = resolve_foreground_root_window(hint);
         crate::file_icon::normalize_exe_key(&process_name_and_class(hwnd).0)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    { macos_clipboard::native::observed_app() }
+    #[cfg(not(any(windows, target_os = "macos")))]
     String::new()
 }
 
@@ -1527,17 +1542,7 @@ fn try_read_snapshot_for_capture(
     unsafe { read_snapshot_win(monitor_only, expected_sequence) }
 }
 
-#[cfg(target_os = "macos")]
-fn try_read_snapshot_for_capture(
-    monitor_only: bool, expected_sequence: Option<u32>,
-) -> Result<ClipboardRead, ClipboardReadFailure> {
-    match (monitor_only, expected_sequence) {
-        (true, Some(sequence)) => macos_clipboard::native::read(sequence),
-        _ => Ok(ClipboardRead { snapshot: None, sequence: 0 }),
-    }
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(windows))]
 fn try_read_snapshot_for_capture(
     _monitor_only: bool, _expected_sequence: Option<u32>,
 ) -> Result<ClipboardRead, ClipboardReadFailure> {
@@ -2231,7 +2236,12 @@ fn foreground_process() -> String {
     foreground_target().0
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn foreground_process() -> String {
+    macos_clipboard::native::observed_app()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn foreground_process() -> String {
     String::new()
 }
