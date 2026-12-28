@@ -169,6 +169,21 @@ impl AppPaths {
         Ok(())
     }
 
+    /// Hold the file for the lifetime of the Mac host. A stale file after a
+    /// crash is harmless. Removing it would let a second process lock a new inode.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn claim_macos_library(&self) -> Result<fs::File, fs::TryLockError> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.data_root.join(".eaclip.lock"))
+            .map_err(fs::TryLockError::Error)?;
+        file.try_lock()?;
+        Ok(file)
+    }
+
     pub fn is_isolated_from_csharp(&self) -> bool {
         // Kept for existing callers: C#/WPF data is now reused in place.
         // GPUI remains a separate product with an incompatible data format.
@@ -329,6 +344,27 @@ fn read_data_root_sidecar(default_root: &std::path::Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn macos_library_claim_blocks_a_second_process_and_releases_on_exit() {
+        const CHILD_ROOT: &str = "EACLIP_TEST_LIBRARY_CLAIM";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let paths = AppPaths::from_data_root(root.into());
+            assert!(matches!(paths.claim_macos_library(), Err(fs::TryLockError::WouldBlock)));
+            return;
+        }
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::from_data_root(dir.path().to_owned());
+        let first = paths.claim_macos_library().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "paths::tests::macos_library_claim_blocks_a_second_process_and_releases_on_exit"])
+            .env(CHILD_ROOT, dir.path())
+            .output().unwrap();
+        assert!(child.status.success(), "{child:?}");
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+        drop(first);
+        let _reopened = paths.claim_macos_library().unwrap();
+    }
 
     #[test]
     fn macos_data_roots_require_an_absolute_home_and_separate_debug_data() {

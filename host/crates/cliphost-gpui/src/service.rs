@@ -90,6 +90,8 @@ pub struct NativeHost {
     hover: Mutex<Option<Arc<crate::hover::HoverService>>>,
     // Retain the same-product claim until this NativeHost is actually dropped.
     _instance: InstanceGuard,
+    #[cfg(target_os = "macos")]
+    _library_claim: std::fs::File,
 }
 
 impl NativeHost {
@@ -213,6 +215,16 @@ impl NativeHost {
             cliphost_core::force_headless(true);
         }
         paths.ensure().map_err(|error| error.to_string())?;
+        // Finder routes launches to on_reopen. Direct launches of the binary
+        // must also stop before a second SQLite connection and monitor start.
+        #[cfg(target_os = "macos")]
+        let library_claim = paths.claim_macos_library().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => format!(
+                "{} EaClip is already using this library",
+                crate::instance::EXISTING_INSTANCE_PREFIX
+            ),
+            std::fs::TryLockError::Error(error) => format!("Cannot lock EaClip data folder: {error}"),
+        })?;
         init_tracing(&paths.logs);
         // Opening the core creates the database even for a sign-in launch.
         if !options.isolated && !options.headless {
@@ -441,6 +453,8 @@ impl NativeHost {
             #[cfg(windows)]
             clipboard,
             _instance: instance,
+            #[cfg(target_os = "macos")]
+            _library_claim: library_claim,
         }))
     }
 
