@@ -5,7 +5,8 @@
 #include <stdbool.h>
 
 typedef void (*EaClipAction)(uint32_t action);
-enum { ECShow = 1, ECRegion, ECPin, ECAnnotate, ECManage, ECRecord, ECStop, ECQuit };
+enum { ECShow = 1, ECRegion, ECPin, ECAnnotate, ECManage, ECRecord, ECStop, ECQuit,
+       ECMultiscreen, ECGallery };
 static EaClipAction ecSend;
 static const OSType ecSignature = 0x4541434C; // EACL
 static EventHotKeyRef ecKeys[3];
@@ -98,6 +99,14 @@ static BOOL ecEnable(void) {
         NSMenuItem *item = [menu addItemWithTitle:titles[tag-1] action:@selector(performItem:) keyEquivalent:@""];
         item.target = self;
         item.tag = tag;
+        if (tag == ECRegion || tag == ECManage) {
+            BOOL region = tag == ECRegion;
+            NSString *name = region ? (self.chinese ? @"跨屏截图与标注" : @"Capture Across Displays")
+                                    : (self.chinese ? @"本地图库" : @"Local Gallery");
+            NSMenuItem *extra = [menu addItemWithTitle:name action:@selector(performItem:) keyEquivalent:@""];
+            extra.target = self;
+            extra.tag = region ? ECMultiscreen : ECGallery;
+        }
     }
     self.item.menu = menu;
 }

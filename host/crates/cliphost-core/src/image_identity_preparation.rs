@@ -45,6 +45,37 @@ pub(crate) fn prepare(
     Ok(prepared)
 }
 
+/// Prepare the complete batch and one shared candidate snapshot under a
+/// single decode budget. Cache writes wait for the history transaction.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn prepare_batch(
+    store: &Mutex<AppStore>,
+    incoming: &[ClipRecord],
+) -> Result<PreparedImageIdentities, StoreError> {
+    let candidates = store.lock().list_recent_by_create_time()?;
+    let mut prepared = PreparedImageIdentities::default();
+    let mut bytes = MAX_PREPARATION_BYTES;
+    let mut pixels = MAX_PREPARATION_PIXELS;
+    for item in incoming.iter().chain(&candidates) {
+        if item.kind != ClipKind::ImageClipItem {
+            continue;
+        }
+        prepared.checked(item);
+        if prepared.pending.contains_key(&item.content_hash)
+            || store
+                .lock()
+                .cached_image_identity(&item.content_hash)?
+                .is_some()
+        {
+            continue;
+        }
+        if let Some(key) = verified_identity(item, &mut bytes, &mut pixels) {
+            prepared.pending.insert(item.content_hash.clone(), key);
+        }
+    }
+    Ok(prepared)
+}
+
 fn verified_identity(
     item: &ClipRecord,
     bytes_left: &mut u64,

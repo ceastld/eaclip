@@ -1,18 +1,14 @@
 //! Own the bytes before returning from AppKit. Image decoding, CF_HTML and
 //! history file publication belong to the capture worker.
 use super::super::{
-    after_csharp_preprocess, item_from_snapshot_with_transform, macos_rich, process_is_blacklisted,
-    ClipImageDirs, ClipboardSnapshot, MAX_TEXT_UTF16,
+    after_csharp_preprocess, file_drop_record, item_from_snapshot_with_transform, macos_rich,
+    ClipboardSnapshot, MAX_TEXT_UTF16,
 };
-use crate::clipboard_sync::{MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS};
+use super::images::{ImageBatch, Images};
 use crate::model::{ClipKind, ClipRecord};
-use image::{DynamicImage, ImageDecoder, ImageFormat};
-use std::io::Cursor;
 use std::path::Path;
 
 const MAX_PATH_BYTES: usize = 1024 * 1024;
-// Uncompressed 5K screenshots exceed the encoded image limit.
-const MAX_TIFF: usize = MAX_IMAGE_PIXELS as usize * 4 + 1024 * 1024;
 
 #[derive(Default)]
 pub(in crate::clipboard) struct Payload {
@@ -20,20 +16,20 @@ pub(in crate::clipboard) struct Payload {
     pub(super) blacklist: String,
     snapshot: ClipboardSnapshot,
     rtf: Option<Vec<u8>>,
-    image: Option<(ImageFormat, Vec<u8>)>,
+    images: Images,
     path_bytes: usize,
 }
 
 impl Payload {
     pub(super) fn blocked(&self) -> bool {
-        self.apps.iter().any(|name| {
-            process_is_blacklisted(name, &self.blacklist)
-                || process_is_blacklisted(&format!("{name}.app"), &self.blacklist)
-        })
+        super::blocked(&self.apps, &self.blacklist)
     }
 
     // Tags match EaField in macos_clipboard.m. Validate before copying.
     pub(super) fn accept(&mut self, field: u32, bytes: &[u8]) -> bool {
+        if (6..=9).contains(&field) {
+            return self.images.push(field, bytes);
+        }
         if bytes.is_empty() {
             return false;
         }
@@ -89,6 +85,7 @@ impl Payload {
                     return false;
                 };
                 if !path.starts_with('/')
+                    || path.starts_with("//")
                     || path.contains('\0')
                     || self.snapshot.files.len() >= 4096
                     || self.path_bytes + path.len() > MAX_PATH_BYTES
@@ -99,26 +96,19 @@ impl Payload {
                 self.snapshot.files.push(path.to_owned());
                 true
             }
-            6..=9 => {
-                let format = match field {
-                    6 => ImageFormat::Png,
-                    7 => ImageFormat::Tiff,
-                    8 => ImageFormat::Jpeg,
-                    _ => ImageFormat::Gif,
-                };
-                let limit = if format == ImageFormat::Tiff {
-                    MAX_TIFF
-                } else {
-                    MAX_IMAGE_BYTES
-                };
-                if bytes.len() > limit || self.image.is_some() {
-                    return false;
-                }
-                self.image = Some((format, bytes.to_vec()));
-                true
-            }
             _ => false,
         }
+    }
+
+    pub(in crate::clipboard) fn has_images(&self) -> bool {
+        !self.images.is_empty()
+    }
+
+    pub(in crate::clipboard) fn image_batch(self, root: &Path) -> Option<ImageBatch> {
+        if self.blocked() || !self.snapshot.files.is_empty() {
+            return None;
+        }
+        self.images.stage(root, self.apps)
     }
 
     pub(in crate::clipboard) fn into_record(
@@ -132,56 +122,18 @@ impl Payload {
         if self.blocked() {
             return None;
         }
-        let source = self.apps.into_iter().next().unwrap_or_default();
-        if let Some((format, bytes)) = self.image {
-            if image::guess_format(&bytes).ok()? != format {
+        if self.has_images() {
+            // Manual capture returns one record. Never publish a truncated batch.
+            if !self.snapshot.files.is_empty() {
                 return None;
             }
-            if format == ImageFormat::Png {
-                if !bytes.ends_with(b"\0\0\0\0IEND\xae\x42\x60\x82") {
-                    return None;
-                }
-                crate::clipboard_sync::validate_image(&bytes).ok()?;
-                self.snapshot.png = Some(bytes);
-            } else {
-                let mut limits = image::Limits::default();
-                limits.max_alloc = Some(MAX_IMAGE_PIXELS * 8);
-                let mut reader = image::ImageReader::with_format(Cursor::new(&bytes), format);
-                reader.limits(limits);
-                let mut decoder = reader.into_decoder().ok()?;
-                let (w, h) = decoder.dimensions();
-                if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
-                    return None;
-                }
-                let orientation = decoder.orientation().ok()?;
-                let mut decoded = DynamicImage::from_decoder(decoder).ok()?;
-                if format == ImageFormat::Gif {
-                    if bytes.last() != Some(&0x3b) {
-                        return None;
-                    }
-                    // Preserve original frames and timing, never publish a flattened GIF as PNG.
-                    let name = format!("clipboard-{}.gif", uuid::Uuid::new_v4().simple());
-                    let path = crate::storage_core::resources::publish_bytes_compatible(
-                        &ClipImageDirs::under(root).temp,
-                        &name,
-                        &bytes,
-                    )
-                    .ok()?;
-                    let mut item = ClipRecord::new_text("", source);
-                    item.kind = ClipKind::ImageClipItem;
-                    item.image_path = Some(path.to_string_lossy().into_owned());
-                    item.content_hash = crate::model::sha256_hex(&bytes);
-                    return after_csharp_preprocess(item, expression, ignore_ws, transform);
-                }
-                decoded.apply_orientation(orientation);
-                let mut png = Cursor::new(Vec::new());
-                decoded.write_to(&mut png, ImageFormat::Png).ok()?;
-                if png.get_ref().len() > MAX_IMAGE_BYTES {
-                    return None;
-                }
-                self.snapshot.png = Some(png.into_inner());
-            }
-            self.snapshot.has_image_format = true;
+            return self.images.single(root, self.apps);
+        }
+        let source = self.apps.into_iter().next().unwrap_or_default();
+        if !self.snapshot.files.is_empty() {
+            // Finder file URLs are references only, even for temporary images.
+            // Do not run Windows' volatile image importer on these paths.
+            return Some(file_drop_record(&self.snapshot.files, &source));
         }
         let rich = self
             .snapshot

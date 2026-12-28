@@ -81,6 +81,7 @@ unsafe extern "C" {
     fn rustshot_macos_pointer_display() -> u32;
     fn rustshot_macos_editor(bytes: *const u8, length: usize, display: u32) -> i32;
     fn rustshot_macos_editor_open(clipboard: bool) -> i32;
+    fn rustshot_macos_multiscreen() -> i32;
     fn rustshot_macos_editor_active() -> bool;
 }
 
@@ -127,6 +128,11 @@ pub fn edit(bytes: &[u8], display: Option<u32>) -> Result<(), EditorError> {
     }
     // AppKit copies the buffer before returning and never retains the pointer.
     check(unsafe { rustshot_macos_editor(bytes.as_ptr(), bytes.len(), display.unwrap_or(0)) })
+}
+
+/// Start only after the user has explicitly requested all displays.
+pub fn capture_multiscreen() -> Result<(), EditorError> {
+    check(unsafe { rustshot_macos_multiscreen() })
 }
 
 pub fn edit_clipboard() -> Result<(), EditorError> {

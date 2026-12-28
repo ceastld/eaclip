@@ -16,6 +16,9 @@ const PIXEL_PREFIX: &str = "image-pixels-v1:";
 #[derive(Debug, Default, Clone)]
 pub(crate) struct PreparedImageIdentities {
     checked: HashSet<String>,
+    // Batch preparation must leave no cache rows behind on cancellation.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) pending: std::collections::HashMap<String, String>,
 }
 
 impl PreparedImageIdentities {
@@ -49,6 +52,66 @@ fn pixel_key(value: &str) -> Option<String> {
 }
 
 impl AppStore {
+    /// One copy is a single transaction, including any warmed identities.
+    /// The consent callback may check local state only, never call AppKit.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn persist_image_batch(
+        &self,
+        incoming: &[ClipRecord],
+        prepared: Option<&PreparedImageIdentities>,
+        hidden: &HashSet<String>,
+        allowed: impl Fn() -> bool,
+    ) -> Result<Option<Vec<ClipRecord>>, StoreError> {
+        if !allowed() || incoming.is_empty() {
+            return Ok(None);
+        }
+        let transaction = self.conn.unchecked_transaction()?;
+        let mut saved: Vec<ClipRecord> = Vec::with_capacity(incoming.len());
+        let recent = if let Some(prepared) = prepared {
+            for (hash, identity) in &prepared.pending {
+                self.cache_image_identity(hash, identity)?;
+            }
+            self.list_recent_by_create_time()?
+        } else {
+            Vec::new()
+        };
+        'next: for item in incoming {
+            let mut target = None;
+            if let Some(prepared) = prepared {
+                self.guard_prepared_image_candidates(item, &recent, prepared, &|id| {
+                    hidden.contains(id)
+                })?;
+                for other in &saved {
+                    if self.images_equal_exact(other, item)? {
+                        continue 'next;
+                    }
+                }
+                for other in recent.iter().filter(|c| !hidden.contains(&c.id)) {
+                    if self.images_equal_exact(other, item)? {
+                        target = Some(self.get_clip(&other.id)?);
+                        break;
+                    }
+                }
+            }
+            let merging = target.is_some();
+            let mut result = target.unwrap_or_else(|| item.clone());
+            result.create_time = item.create_time;
+            result.update_time = item.update_time;
+            result.sub_index = saved.len() as i32;
+            if merging {
+                self.save_clip(&result)?;
+            } else {
+                self.insert_clip(&result, true)?;
+            }
+            saved.push(self.get_clip(&result.id)?);
+        }
+        if !allowed() {
+            return Ok(None); // dropping the transaction rolls back every row
+        }
+        transaction.commit()?;
+        Ok(Some(saved))
+    }
+
     pub(crate) fn cached_image_identity(
         &self,
         file_sha: &str,

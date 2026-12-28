@@ -4,14 +4,18 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         let mut build = cc::Build::new();
         println!("cargo:rerun-if-changed=src/macos_display_filter.h");
+        println!("cargo:rerun-if-changed=src/macos_record_overlay.h");
         if std::env::var_os("CARGO_FEATURE_SMOKE_TESTS").is_some() {
             build.define("RUSTSHOT_SMOKE", None);
         }
         for source in [
             "src/macos_capture.m",
             "src/macos_editor.m",
+            "src/macos_multiscreen.m",
+            "src/macos_gallery.m",
             "src/macos_pin.m",
             "src/macos_record.m",
+            "src/macos_record_overlay.m",
             "src/macos_scroll.m",
             "src/macos_image_tools.m",
         ] {

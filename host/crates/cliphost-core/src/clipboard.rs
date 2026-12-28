@@ -1366,7 +1366,30 @@ fn run_monitor(
         let expr = text_process_expr.lock().clone();
         // The macOS opt-in is limited to local history. Do not send a raw
         // snapshot to device sync, even with an imported sync preference.
-        let observer = (!cfg!(target_os = "macos")).then_some(&hub);
+        #[cfg(target_os = "macos")]
+        let capture = match macos_clipboard::native::read(Some(seq)) {
+            Ok((sequence, Some(data))) if data.has_images() => {
+                last_seq = sequence;
+                let notification = pending_copy.take().and_then(|copy| copy.notification);
+                let allowed = |apps: &[String]| {
+                    !stop.is_stopped() && monitor_on.load(Ordering::Relaxed)
+                        && macos_clipboard::native::session() == Some(session)
+                        && blacklist.try_lock().is_some_and(|list| !macos_clipboard::blocked(apps, &list))
+                };
+                if let Some(images) = data.image_batch(&data_root) {
+                    let hidden = deferred_hidden.lock().clone();
+                    images.publish(&store, &hub, allow_dup.load(Ordering::Relaxed), &hidden, notification,
+                        || macos_clipboard_version().is_some_and(|v| v as u32 == sequence), allowed);
+                }
+                continue;
+            }
+            Ok((sequence, payload)) => Ok((sequence, payload.and_then(|data| data.into_record(
+                &data_root, ignore_ws.load(Ordering::Relaxed), collect_quicker.load(Ordering::Relaxed),
+                &expr, transform.as_ref(),
+            )))),
+            Err(error) => Err(error),
+        };
+        #[cfg(not(target_os = "macos"))]
         let capture = capture_with_raw_observer(
             &data_root,
             ignore_ws.load(Ordering::Relaxed),
@@ -1374,7 +1397,7 @@ fn run_monitor(
             &expr,
             transform.as_ref(),
             pending_copy.as_ref(),
-            observer,
+            Some(&hub),
             monitor_on.load(Ordering::Relaxed),
         );
         if let Err(error) = &capture {

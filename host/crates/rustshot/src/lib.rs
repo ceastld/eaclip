@@ -37,6 +37,12 @@ mod macos_scroll;
 pub mod macos_editor;
 
 #[cfg(target_os = "macos")]
+mod macos_multiscreen;
+
+#[cfg(target_os = "macos")]
+pub mod macos_gallery;
+
+#[cfg(target_os = "macos")]
 pub mod macos_pin;
 
 #[cfg(target_os = "macos")]

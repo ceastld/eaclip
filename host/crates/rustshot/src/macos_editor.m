@@ -13,6 +13,8 @@
 #include <unistd.h>
 
 extern int rustshot_macos_pin_png(const uint8_t *, size_t);
+extern void rustshot_start_multiscreen(void (^)(id, NSString *));
+extern void rustshot_gallery_saved(NSURL *);
 extern int rustshot_macos_clipboard_version(int64_t *);
 extern int rustshot_macos_copy_png(const uint8_t *, size_t, int64_t);
 extern void rustshot_start_scroll(uint32_t, CGRect, CGSize, BOOL, BOOL, void (^)(id, NSString *));
@@ -706,7 +708,10 @@ static BOOL rseCopyString(NSString *text) {
                 self.saving = NO;
                 self.working = NO;
                 [self refresh];
-                if (ok) [self.window close];
+                if (ok) {
+                    rustshot_gallery_saved(destination);
+                    [self.window close];
+                }
                 else self.hint.stringValue = error.localizedDescription ?: @"未能保存图片";
             });
         });
@@ -960,6 +965,25 @@ static void rseLoad(NSData *bytes, NSURL *url, uint32_t display) {
     });
 }
 
+int rustshot_macos_multiscreen(void) {
+    if (!NSThread.isMainThread) return 4;
+    if (rseWindow || rseOpening) return 3;
+    rseOpening = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        rustshot_start_multiscreen(^(id image, NSString *error) {
+            rseOpening = NO;
+            if (!image && !error) return;
+            if (image) {
+                @try { if (rsePresent(image,0) == 0) return; } @catch (NSException *e) {}
+            }
+            NSAlert *alert = [NSAlert new];
+            alert.messageText = error ?: @"无法打开跨屏标注窗口。";
+            [alert runModal];
+        });
+    });
+    return 0;
+}
+
 static int rseOpen(NSData *bytes, uint32_t display) {
     if (rseWindow || rseOpening) return 3;
     if (!bytes.length || bytes.length > rseLimit) return 1;
@@ -1084,12 +1108,14 @@ bool rustshot_ocr_fixture(void *context, RSEByteSink sink, bool list) {
 }
 // AppKit requires the real process main thread. Exercise the production canvas
 // offscreen without ordering a window, asking for permissions or touching a board.
+extern bool rustshot_multiscreen_check(void);
 int rustshot_macos_canvas_smoke(void) {
     if (!NSThread.isMainThread) return 1;
     @autoreleasepool {
         @try {
             [NSApplication sharedApplication];
             if (!rustshot_scroll_check()) return 10;
+            if (!rustshot_multiscreen_check()) return 15;
             CGContextRef ctx = rseBitmap(640,480);
             if (!ctx) return 2;
             CGContextSetRGBFillColor(ctx,1,1,1,1);

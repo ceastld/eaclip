@@ -11,6 +11,7 @@
 #include <string.h>
 
 extern int rustshot_macos_edit_image(const uint8_t *bytes, size_t length);
+extern void rustshot_gallery_saved(NSURL *);
 
 // Keep in sync with PinError and check() in macos_pin.rs.
 enum {
@@ -568,6 +569,7 @@ static BOOL validPinText(NSString *text) {
     save.allowedContentTypes = self.png ? @[UTTypePNG] : @[UTTypePlainText];
     save.nameFieldStringValue = self.png ? @"EaClip.png" : @"EaClip.txt";
     NSData *data = self.png ?: [self.text dataUsingEncoding:NSUTF8StringEncoding];
+    BOOL imageCopy = self.png != nil;
     __weak RSPinPanel *owner = self;
     [NSApp activateIgnoringOtherApps:YES];
     pendingPinEdits++;
@@ -586,6 +588,7 @@ static BOOL validPinText(NSString *text) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 owner.working = NO;
                 pendingPinEdits--;
+                if (saved && imageCopy) rustshot_gallery_saved(destination);
                 if (!saved) [shelf() report:error.localizedDescription ?:
                     label(@"未能保存副本。", @"Unable to save the copy.")];
             });

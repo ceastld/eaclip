@@ -112,20 +112,37 @@ int64_t eaclip_clipboard_version(void *request, EaSink emit) {
     }
 }
 
+static NSString *imageType(NSPasteboardItem *item, uint32_t *field) {
+    // Pick just one representation per item. GIF must not be flattened.
+    NSArray *types = item.types;
+    NSArray *formats = @[@"com.compuserve.gif", NSPasteboardTypePNG, NSPasteboardTypeTIFF, @"public.jpeg"];
+    const uint32_t fields[] = { EaGIF, EaPNG, EaTIFF, EaJPEG };
+    for (NSUInteger i = 0; i < formats.count; ++i) {
+        if ([types containsObject:formats[i]]) {
+            *field = fields[i];
+            return formats[i];
+        }
+    }
+    return nil;
+}
+
 // 1 = complete, 0 = skip the whole copy, -1 = pause, -2 = retry newer version.
 static int32_t readItems(NSPasteboard *board, int64_t expected, void *context, EaSink emit) {
     if (board.changeCount != expected) return -2;
     NSArray<NSPasteboardItem *> *items = eligibleItems(board);
     if (board.changeCount != expected) return -2;
     if (!items.count || !includeSources(items, context, emit)) return 0;
-    bool files = false;
+    NSUInteger files = 0;
     for (NSPasteboardItem *item in items) {
-        files |= [item.types containsObject:NSPasteboardTypeFileURL];
+        if ([item.types containsObject:NSPasteboardTypeFileURL]) ++files;
     }
     if (board.changeCount != expected) return -2;
     if (files) {
+        // Finder offers image previews alongside URLs. Never fetch previews
+        // or silently drop independent non-file items from a mixed batch.
+        if (files != items.count) return 0;
         for (NSPasteboardItem *item in items) {
-            if (![item.types containsObject:NSPasteboardTypeFileURL]) continue;
+            if (board.changeCount != expected) return -2;
             NSString *raw = [item stringForType:NSPasteboardTypeFileURL];
             if (!raw.length || raw.length > 32768) return 0;
             NSURL *url = [NSURL URLWithString:raw];
@@ -141,15 +158,21 @@ static int32_t readItems(NSPasteboard *board, int64_t expected, void *context, E
     BOOL html = [types containsObject:NSPasteboardTypeHTML];
     BOOL rtf = [types containsObject:NSPasteboardTypeRTF];
     // A copied image can also advertise an HTML <img> with no text.
-    if (!text || (!html && !rtf)) {
-        NSArray *formats = @[@"com.compuserve.gif", NSPasteboardTypePNG, NSPasteboardTypeTIFF, @"public.jpeg"];
-        const uint32_t fields[] = { EaGIF, EaPNG, EaTIFF, EaJPEG };
-        for (NSUInteger index = 0; index < formats.count; ++index) {
-            if (![types containsObject:formats[index]]) continue;
-            NSData *bytes = [item dataForType:formats[index]];
-            if (!bytes.length) continue;
-            return emit(context, fields[index], bytes.bytes, bytes.length) ? 1 : 0;
+    uint32_t field = 0;
+    if (items.count > 1 || ((!text || (!html && !rtf)) && imageType(item, &field))) {
+        if (items.count > 20) return 0;
+        for (NSPasteboardItem *image in items) {
+            if (!imageType(image, &field)) return 0;
         }
+        for (NSPasteboardItem *image in items) {
+            @autoreleasepool {
+                if (board.changeCount != expected) return -2;
+                NSString *type = imageType(image, &field);
+                NSData *bytes = type ? [image dataForType:type] : nil;
+                if (!bytes.length || !emit(context, field, bytes.bytes, bytes.length)) return 0;
+            }
+        }
+        return 1;
     }
     bool receivedText = false, receivedHTML = false, receivedRTF = false;
     if (text) {
@@ -197,7 +220,8 @@ int32_t eaclip_clipboard_read(int64_t version, void *context, EaSink emit) {
 
 // Test a private, short-lived pasteboard. No general-pasteboard fallback.
 int32_t eaclip_clipboard_fixture(const char *marker, bool stale, uint32_t mode,
-                                 const uint8_t *bytes, size_t size, void *context, EaSink emit) {
+                                 const uint8_t *bytes, size_t size, const uint8_t *secondBytes, size_t secondSize,
+                                 void *context, EaSink emit) {
     @autoreleasepool {
         NSPasteboard *board = [NSPasteboard pasteboardWithUniqueName];
         @try {
@@ -213,6 +237,14 @@ int32_t eaclip_clipboard_fixture(const char *marker, bool stale, uint32_t mode,
             } else if (mode == 12 || mode == 13) {
                 NSPasteboardType type = mode == 12 ? NSPasteboardTypeHTML : NSPasteboardTypeRTF;
                 if (![item setData:[NSData dataWithBytes:bytes length:size] forType:type]) return -1;
+            } else if (mode >= 14 && mode <= 16) {
+                NSPasteboardItem *second = [NSPasteboardItem new];
+                if (![item setData:[NSData dataWithBytes:bytes length:size] forType:NSPasteboardTypePNG] ||
+                    ![second setData:[NSData dataWithBytes:secondBytes length:secondSize] forType:@"com.compuserve.gif"] ||
+                    ![second setData:[NSData dataWithBytes:bytes length:size] forType:NSPasteboardTypePNG]) return -1;
+                if (mode >= 15 && ![item setString:@"file:///tmp/a.png" forType:NSPasteboardTypeFileURL]) return -1;
+                if (mode == 15 && ![second setString:@"file:///tmp/b.gif" forType:NSPasteboardTypeFileURL]) return -1;
+                [items addObject:second];
             } else if (mode >= EaPNG && mode <= EaGIF) {
                 NSArray *types = @[NSPasteboardTypePNG, NSPasteboardTypeTIFF, @"public.jpeg", @"com.compuserve.gif"];
                 if (![item setData:[NSData dataWithBytes:bytes length:size] forType:types[mode - EaPNG]]) return -1;

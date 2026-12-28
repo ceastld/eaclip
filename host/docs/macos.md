@@ -7,10 +7,11 @@
 | 范围 | 当前分支的实现 | 完整发布前还需验证或实现 |
 | --- | --- | --- |
 | [宿主](../crates/cliphost-gpui/src/main.rs)与窗口 | GPUI 启用 Mac 字体后端，支持 Dock、菜单栏、会话快捷键、同一数据目录的进程锁和原生文件选择 | 在有 Metal 设备的桌面实测中文输入法、Retina、焦点、快捷键冲突与多桌面。补齐命令行二次唤起和开机启动 |
-| [历史采集](../crates/cliphost-core/src/macos_clipboard.rs)与[写回](../crates/cliphost-core/src/macos_clipboard_write.rs) | 每次启动默认暂停。开启后采集新复制的文字、HTML、RTF、图片及文件 URL，按来源应用排除。复用 SQLite、去重和搜索，支持多选复制 | Finder、浏览器、办公软件的往返与授权变更。多项纯图片目前只记录首张。自动回贴需单独授权并复核目标 |
-| [截图](../crates/rustshot/src/macos_capture.rs)与[标注](../crates/rustshot/src/macos_editor.m) | 主屏复制、指针所在屏选区、横向与纵向滚动截图、图形、文字、序号、取色、遮盖、撤销重做、保存、复制和本机中英文 OCR 与扫码 | 跨屏拖动、图库、实机授权、混合缩放、连续滚动及识别质量 |
+| [历史采集](../crates/cliphost-core/src/macos_clipboard.rs)与[写回](../crates/cliphost-core/src/macos_clipboard_write.rs) | 每次启动默认暂停。开启后采集新复制的文字、HTML、RTF、单张或多张图片及文件 URL，按来源应用排除。复用 SQLite、去重和搜索，支持多选复制 | Finder、浏览器、办公软件的往返与授权变更。自动回贴需单独授权并复核目标 |
+| [截图](../crates/rustshot/src/macos_capture.rs)与[标注](../crates/rustshot/src/macos_editor.m) | 主屏复制、单屏和跨屏选区、横向与纵向滚动截图、图形、文字、序号、取色、遮盖、撤销重做、保存、复制和本机中英文 OCR 与扫码 | 实机授权、混合缩放下的跨屏拖动、连续滚动及识别质量 |
+| [本地图库](../crates/rustshot/src/macos_gallery.m) | 已保存或手动添加的本地媒体、缩略图、搜索、分类、星标、定位、播放、静态图标注与贴图 | 实测外接盘断开、文件被移动、权限变更与批量导入 |
 | [贴图](../crates/rustshot/src/macos_pin.m)与[图片工具](../crates/rustshot/src/macos_image_tools.m) | 文字和静态图贴到桌面、裁剪、旋转、镜像、取色、编辑文字、分组、平铺和另存。多图拼接和 GIF 导出 | 贴图当前只在本次运行保留。实测全屏应用、不同色彩空间及大批量导出 |
-| [录屏](../crates/rustshot/src/macos_record.m) | 整屏或选区，帧率、尺寸、鼠标、系统音频与麦克风独立设置，H.264 MP4，菜单栏停止或取消 | 实录音画同步、麦克风拒权、断屏、磁盘不足和退出恢复。尚不支持录制中标注 |
+| [录屏](../crates/rustshot/src/macos_record.m) | 整屏或选区，帧率、尺寸、鼠标、系统音频、麦克风与实时标注独立设置，H.264 MP4，菜单栏停止或取消 | 实录音画同步、标注图层与窗口过滤、麦克风拒权、断屏、磁盘不足和退出恢复 |
 | [账号](../crates/cliphost-core/src/alinko/vault.rs)和同步 | 保留现有数据模型与协议。Mac 文本采集不向设备同步交付原始快照 | 用 [Keychain](https://developer.apple.com/documentation/security/adding-a-password-to-the-keychain) 保存凭据，补齐授权回调、注销、离线恢复、设备互传、历史导入与备份还原 |
 | [构建检查](../../.github/workflows/macos-probe.yml)和[打包](../scripts/macos_release_bundle.py) | 检查默认的 `fusion`、`rustshot/embedded-host` 和 `gpui/font-kit`，测试独立粘贴板，链接后组装及临时签名开发包。正式脚本默认仅离线预检 | 确认正式标识、Developer ID 签名、公证、干净系统首次安装与升级回退 |
 
@@ -55,6 +56,11 @@ python3 scripts/macos_dev_bundle.py --binary target/debug/cliphost-gpui --output
 - **贴图**　从历史或收藏右键贴出一条文字或库中图片。检查滚轮缩放、锁定、透明度、鼠标穿透、再次标注和复制。右键可裁剪、旋转、翻转、取色、编辑文字、撤销或重做一步，并另存 PNG 或 TXT。管理器可以按组隐藏和显示，平铺时保留锁定贴图的位置。穿透后通过“贴图”菜单恢复位置并解锁。
 - **拼图与 GIF**　从“截图”菜单选择本地静态图，调整顺序、间距和列数，分别导出横拼、竖拼、网格、等宽长图与多帧 GIF。长图按最窄的原图等比拼接，重叠区域需事先裁剪。
 - **录屏**　选择显示器，或在尚未添加标注的屏幕选区使用“录屏”。选择新的 MP4 文件名，设置帧率、分辨率上限和是否显示光标。系统音频与麦克风默认关闭，勾选麦克风并确认保存后才请求访问。分别验证静音、仅系统音频、仅麦克风和两路混合。检查拒绝后不继续录制、状态栏停止或取消、同名文件保护和异常恢复。正式与临时 Release 签名都仅加入[音频输入权限](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.device.audio-input)。
+
+- **多图采集**　用多张 PNG、GIF、JPEG 或 TIFF 检查顺序和去重。每批上限 20 张、8000 万像素、规范化后 64 MiB。损坏、超限、剪贴板版本失效和取消都应回滚并清理缓存。文件 URL 优先于同一项的缩略图。混合独立文件与图片时整批跳过。
+- **跨屏截图**　显式选择“跨屏截图与标注”，逐屏取帧，最多 16 块、合计 8000 万像素。拖选或 ⌘A 后回车，按选区涉及的最高像素密度合成，输出上限 4000 万像素，单边最多 32768 像素。检查负坐标、上下排列、透明间隙、接缝和捕获途中断屏。长图和录屏仍从单屏选区进入。
+- **本地图库**　验证明确保存后才登记。取消、失败、单纯复制、文字贴图和录制临时文件不得入库。数据根下的 `RustShotGallery/index.json` 保存本地文件路径及元数据。验证清空索引后原件仍能打开，移动或移除原件不导致崩溃。
+- **录屏实时标注**　默认关闭。分别测试整屏和区域录制。仅以当前进程的画布窗口作为过滤例外。检查笔迹、箭头和矩形进入成片，工具栏、历史和贴图保持隐藏。右键穿透后继续操作原窗口，测试显示器断开时停止和善后。
 
 ## RustShot 的发布要求
 

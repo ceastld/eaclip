@@ -1,6 +1,15 @@
 //! Per-launch consent. A pause invalidates even queued main-thread reads.
+#[path = "macos_clipboard_images.rs"]
+mod images;
 #[path = "macos_clipboard_payload.rs"]
 mod payload;
+
+pub(super) fn blocked(apps: &[String], blacklist: &str) -> bool {
+    apps.iter().any(|name| {
+        super::process_is_blacklisted(name, blacklist)
+            || super::process_is_blacklisted(&format!("{name}.app"), blacklist)
+    })
+}
 
 #[derive(Default)]
 struct Monitor {
@@ -300,6 +309,145 @@ mod tests {
     }
 
     #[test]
+    fn macos_image_batch_preserves_order_reuses_ids_and_reclaims_duplicates() {
+        use crate::{
+            clipboard::{CaptureHub, ClipImageDirs},
+            store::AppStore,
+        };
+        use parking_lot::Mutex;
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(
+            AppStore::open(&dir.path().join("userdata.db")).unwrap(),
+        ));
+        let hub = CaptureHub::default();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let callback_store = store.clone();
+        let callback_events = events.clone();
+        hub.set_on_captured(move |item| {
+            assert!(callback_store
+                .try_lock()
+                .unwrap()
+                .get_clip(&item.id)
+                .is_ok());
+            callback_events.lock().push(item.id);
+        });
+        let png = image_sample(image::ImageFormat::Png);
+        let gif = image_sample(image::ImageFormat::Gif);
+        let submit = |order: &[u32], allow| {
+            let mut data = Payload::default();
+            assert!(data.accept(1, b"Photos"));
+            for &field in order {
+                assert!(data.accept(field, if field == 6 { &png } else { &gif }));
+            }
+            data.image_batch(dir.path()).unwrap().publish(
+                &store,
+                &hub,
+                allow,
+                &Default::default(),
+                None,
+                || true,
+                |_| true,
+            );
+            assert_eq!(hub.drain().len(), 1);
+            let result = store.lock().list_clips().unwrap();
+            assert_eq!(
+                std::fs::read_dir(ClipImageDirs::under(dir.path()).temp)
+                    .unwrap()
+                    .count(),
+                result.len()
+            );
+            result
+        };
+        let first = submit(&[6, 9, 6], false);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].source_process_name, "Photos");
+        assert_eq!(first[0].create_time, first[1].create_time);
+        assert_eq!((first[0].sub_index, first[1].sub_index), (0, 1));
+        assert_eq!(
+            std::fs::read(first[0].image_path.as_ref().unwrap()).unwrap(),
+            png
+        );
+        assert_eq!(
+            std::fs::read(first[1].image_path.as_ref().unwrap()).unwrap(),
+            gif
+        );
+        assert_eq!(
+            events.lock().as_slice(),
+            [first[0].id.clone(), first[1].id.clone()]
+        );
+        let reversed = submit(&[9, 6], false);
+        assert_eq!(reversed.len(), 2);
+        assert_eq!(reversed[0].id, first[1].id);
+        assert_eq!(reversed[1].id, first[0].id);
+        assert_eq!(submit(&[6, 6], true).len(), 4);
+    }
+
+    #[test]
+    fn macos_bad_stale_or_cancelled_image_batch_leaves_no_rows_or_files() {
+        use crate::{
+            clipboard::{CaptureHub, ClipImageDirs},
+            store::AppStore,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let store = parking_lot::Mutex::new(AppStore::open(&dir.join("userdata.db")).unwrap());
+        let hub = CaptureHub::default();
+        let png = image_sample(image::ImageFormat::Png);
+        let pair = |second: &[u8]| {
+            let mut data = Payload::default();
+            assert!(data.accept(6, &png));
+            data.accept(6, second);
+            data
+        };
+        assert!(pair(b"invalid").image_batch(dir).is_none());
+        assert!(pair(&[]).image_batch(dir).is_none());
+        let mut over = pair(&png);
+        for _ in 2..20 {
+            assert!(over.accept(6, &png));
+        }
+        assert!(!over.accept(6, &png));
+        assert!(over.image_batch(dir).is_none());
+        let mut blocked = pair(&png);
+        blocked.blacklist = "Photos.app".into();
+        assert!(!blocked.accept(1, b"Photos"));
+        assert!(blocked.image_batch(dir).is_none());
+        assert!(!ClipImageDirs::under(dir).temp.exists());
+        assert!(pair(&png)
+            .into_record(dir, false, false, "", &|_, _| None)
+            .is_none());
+        for current in [false, true] {
+            let checks = std::cell::Cell::new(0);
+            pair(&png).image_batch(dir).unwrap().publish(
+                &store,
+                &hub,
+                false,
+                &Default::default(),
+                None,
+                || current,
+                |_| {
+                    checks.set(checks.get() + 1);
+                    checks.get() < 3 // consent revoked immediately before commit
+                },
+            );
+            assert_eq!(checks.get(), if current { 3 } else { 1 });
+            assert!(store.lock().list_clips().unwrap().is_empty());
+            assert!(store
+                .lock()
+                .cached_image_identity(&crate::model::sha256_hex(&png))
+                .unwrap()
+                .is_none());
+            assert!(hub.drain().is_empty());
+            assert_eq!(
+                std::fs::read_dir(ClipImageDirs::under(dir).temp)
+                    .unwrap()
+                    .count(),
+                0
+            );
+        }
+    }
+
+    #[test]
     fn macos_payload_preserves_plain_fallback_and_never_imports_html_resources() {
         let dir = tempfile::tempdir().unwrap();
         let record = |text: &[u8], html: &[u8], rtf: &[u8]| {
@@ -375,6 +523,18 @@ mod tests {
         stale: bool,
         blacklist: &str,
     ) -> (i32, Payload) {
+        fixture_pair(mode, bytes, &[], marker, stale, blacklist)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn fixture_pair(
+        mode: u32,
+        bytes: &[u8],
+        second: &[u8],
+        marker: Option<&str>,
+        stale: bool,
+        blacklist: &str,
+    ) -> (i32, Payload) {
         use std::ffi::{c_char, CString};
         unsafe extern "C" {
             fn eaclip_clipboard_fixture(
@@ -383,6 +543,8 @@ mod tests {
                 mode: u32,
                 bytes: *const u8,
                 length: usize,
+                second: *const u8,
+                second_length: usize,
                 context: *mut std::ffi::c_void,
                 emit: native::Sink,
             ) -> i32;
@@ -397,6 +559,8 @@ mod tests {
                 mode,
                 bytes.as_ptr(),
                 bytes.len(),
+                second.as_ptr(),
+                second.len(),
                 std::ptr::from_mut(&mut out).cast(),
                 native::receive,
             )
@@ -422,6 +586,60 @@ mod tests {
             assert_eq!(fixture(3, &[], Some(marker), false, "").0, 0, "{marker}");
             assert_eq!(fixture(5, &[], Some(marker), false, "").0, 0, "{marker}");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_private_pasteboard_image_items_are_independent_and_files_win_over_previews() {
+        use crate::{clipboard::CaptureHub, store::AppStore};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let png = image_sample(image::ImageFormat::Png);
+        let gif = image_sample(image::ImageFormat::Gif);
+        let read = |mode, marker, stale| fixture_pair(mode, &png, &gif, marker, stale, "");
+        for marker in [
+            "org.nspasteboard.ConcealedType",
+            "cc.alinko.eaclip.internal",
+            "com.apple.is-remote-clipboard",
+        ] {
+            let (status, data) = read(14, Some(marker), false);
+            assert_eq!(status, 0);
+            assert!(!data.has_images());
+        }
+        assert_eq!(read(14, None, true).0, -2);
+        let (status, files) = read(15, None, false);
+        assert_eq!(status, 1);
+        assert!(!files.has_images());
+        let item = files
+            .into_record(dir, false, false, "", &|_, _| None)
+            .unwrap();
+        assert_eq!(item.kind, ClipKind::FileClipItem);
+        assert_eq!(item.file_paths, ["/tmp/a.png", "/tmp/b.gif"]);
+        assert_eq!(read(16, None, false).0, 0);
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+
+        let (status, data) = read(14, None, false);
+        assert_eq!(status, 1);
+        let store = parking_lot::Mutex::new(AppStore::open(&dir.join("userdata.db")).unwrap());
+        data.image_batch(dir).unwrap().publish(
+            &store,
+            &CaptureHub::default(),
+            false,
+            &Default::default(),
+            None,
+            || true,
+            |_| true,
+        );
+        let items = store.lock().list_clips().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            std::fs::read(items[0].image_path.as_ref().unwrap()).unwrap(),
+            png
+        );
+        assert_eq!(
+            std::fs::read(items[1].image_path.as_ref().unwrap()).unwrap(),
+            gif
+        );
     }
 
     #[cfg(target_os = "macos")]

@@ -6,7 +6,8 @@ use cliphost_gpui::view::ClipboardPreview;
 use gpui::{actions, App, KeyBinding, Menu, MenuItem, OsAction, PromptLevel, WindowHandle};
 use rustshot::{
     macos_capture::{self as capture, CaptureError},
-    macos_editor as editor, macos_image_tools as tools, macos_pin as pin, macos_record as record,
+    macos_editor as editor, macos_gallery as gallery, macos_image_tools as tools, macos_pin as pin,
+    macos_record as record,
 };
 use std::{cell::Cell, fmt::Display, rc::Rc, sync::Arc};
 
@@ -16,6 +17,8 @@ actions!(
         ShowHistory,
         CopyMainDisplay,
         CaptureRegion,
+        CaptureDesktop,
+        ShowGallery,
         AnnotateClipboard,
         AnnotateSelected,
         PinSelected,
@@ -93,6 +96,18 @@ fn begin_capture(handle: MainWindow, busy: &Rc<Cell<bool>>, region: bool, cx: &m
     .detach();
 }
 
+fn begin_multiscreen(handle: MainWindow, busy: &Rc<Cell<bool>>, cx: &mut App) {
+    if busy.get() || editor::is_active() {
+        return show_error(handle, editor::EditorError::Busy, cx);
+    }
+    if !capture::has_permission() && !capture::request_permission() {
+        return show_error(handle, CaptureError::PermissionDenied, cx);
+    }
+    if let Err(error) = editor::capture_multiscreen() {
+        show_error(handle, error, cx);
+    }
+}
+
 fn start_recording(handle: MainWindow, cx: &mut App) {
     let display = match editor::pointer_display() {
         Ok(display) => display,
@@ -143,6 +158,8 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
                         5 => pin::show_manager().map_err(|e| e.to_string()),
                         6 => return start_recording(handle, cx),
                         7 => record::stop_interactive().map_err(|e| e.to_string()),
+                        9 => return begin_multiscreen(handle, &busy, cx),
+                        10 => gallery::show(),
                         8 => {
                             host.chrome_web_action(
                                 &serde_json::json!({"kind":"mainHostCommand","command":"exit"}),
@@ -171,7 +188,12 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
         cx.activate(true);
     });
     let busy = Rc::new(Cell::new(false));
+    if gallery::install(&host.data_root()).is_err() {
+        log::warn!("Local media gallery unavailable. Files can still be saved.");
+    }
     install_status(handle, host.clone(), busy.clone(), cx);
+    let desktop = busy.clone();
+    cx.on_action(move |_: &CaptureDesktop, cx| begin_multiscreen(handle, &desktop, cx));
     let selection = busy.clone();
     cx.on_action(move |_: &CaptureRegion, cx| begin_capture(handle, &selection, true, cx));
     cx.on_action(move |_: &CopyMainDisplay, cx| begin_capture(handle, &busy, false, cx));
@@ -193,6 +215,7 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     });
     bind!(AnnotateFile, editor::open_file);
     bind!(ComposeImages, tools::open);
+    bind!(ShowGallery, gallery::show);
     bind!(PinClipboard, pin::pin_clipboard);
     bind!(ManagePins, pin::show_manager);
     bind!(HidePins, pin::hide_all);
@@ -239,6 +262,10 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
                     CaptureRegion,
                 ),
                 MenuItem::action(
+                    tr("跨屏截图与标注", "Capture Across Displays"),
+                    CaptureDesktop,
+                ),
+                MenuItem::action(
                     tr("复制主屏幕截图", "Copy Main Display Screenshot"),
                     CopyMainDisplay,
                 ),
@@ -252,6 +279,7 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
                     AnnotateSelected,
                 ),
                 MenuItem::action(tr("打开图片标注…", "Open Image…"), AnnotateFile),
+                MenuItem::action(tr("本地图库", "Local Gallery"), ShowGallery),
                 MenuItem::action(
                     tr("拼图与 GIF…", "Combine Images or Create GIF…"),
                     ComposeImages,

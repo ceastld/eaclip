@@ -10,6 +10,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+extern void rustshot_gallery_saved(NSURL *);
+
 typedef struct { size_t items; uint64_t pixels; uint32_t side; } ToolLimits;
 typedef struct { uint32_t width, height; } ToolSize;
 typedef struct { uint32_t x, y, width, height; } ToolPlacement;
@@ -279,6 +281,7 @@ bool rustshot_image_tools_busy(void) { return atomic_load(&toolsBusy); }
     if (_progress) [NSStatusBar.systemStatusBar removeStatusItem:_progress];
     _progress = nil;
     if (status == ToolOK) {
+        rustshot_gallery_saved(target);
         [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[target]];
     } else if (status != ToolCancel) {
         NSAlert *alert = [NSAlert new];

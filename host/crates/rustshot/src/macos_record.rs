@@ -28,6 +28,8 @@ unsafe extern "C" {
     #[cfg(test)]
     fn rustshot_movie_cancel_test() -> i32;
     #[cfg(test)]
+    fn rustshot_movie_overlay_test() -> i32;
+    #[cfg(test)]
     fn rustshot_movie_size(width: f64, height: f64, scale: f64, w: *mut u32, h: *mut u32) -> bool;
 }
 
@@ -52,8 +54,9 @@ fn check(code: i32) -> Result<(), RecordError> {
     }
 }
 
-/// Show a save panel. Zero means the main screen. System audio and microphone
-/// are independent opt-ins. Recording controls live in the macOS status bar.
+/// Show a save panel. Zero means the main screen. System audio, microphone
+/// and real-time annotations are independent opt-ins. Recording controls live
+/// in the macOS status bar.
 pub fn start_interactive(display_id: u32) -> Result<(), RecordError> {
     check(unsafe { rustshot_movie_interactive(true, display_id) })
 }
@@ -143,6 +146,11 @@ mod tests {
     #[test]
     fn cancel_wakes_both_startup_waits_and_rejects_late_permission_replies() {
         assert_eq!(unsafe { rustshot_movie_cancel_test() }, 0);
+    }
+
+    #[test]
+    fn overlay_filters_only_our_canvas_and_draws_on_transparent_pixels() {
+        assert_eq!(unsafe { rustshot_movie_overlay_test() }, 0);
     }
 
     #[test]

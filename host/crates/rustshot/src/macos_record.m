@@ -6,6 +6,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import "macos_display_filter.h"
+#import "macos_record_overlay.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <math.h>
 #include <stdatomic.h>
@@ -16,11 +17,13 @@
 #include <unistd.h>
 #include <sys/stat.h>
 
+extern void rustshot_gallery_saved(NSURL *url);
+
 enum {
     MovieOK = 0, MovieUnsupported, MovieThread, MovieAccess, MovieDisplay,
     MoviePath, MovieExists, MovieCodec, MovieStart, MovieTimeout, MovieFailed,
     MovieInvalid, MoviePublish, MovieBusy, MovieIdle, MovieRegionInvalid,
-    MovieMicDenied, MovieMicUsage, MovieNoMic, MovieStartupCancelled
+    MovieMicDenied, MovieMicUsage, MovieNoMic, MovieStartupCancelled, MovieOverlayUnavailable
 };
 
 const char *rustshot_movie_message(int code) {
@@ -43,6 +46,7 @@ const char *rustshot_movie_message(int code) {
         case MovieMicDenied: return "未取得麦克风权限。请在系统设置的“隐私与安全性”中允许 EaClip 使用麦克风，或取消勾选麦克风。";
         case MovieMicUsage: return "当前程序包缺少麦克风用途声明，无法启用麦克风。";
         case MovieNoMic: return "没有可用的麦克风，请连接输入设备或取消勾选麦克风。";
+        case MovieOverlayUnavailable: return "无法单独录制标注画布。请重试，或取消勾选实时标注。";
         default: return "系统录屏服务出错。";
     }
 }
@@ -56,7 +60,8 @@ typedef struct {
 typedef struct {
     MovieRegion region;
     int fps, shortSide;
-    bool systemAudio, microphone, cursor;
+    bool systemAudio, microphone, cursor, annotate;
+    CGWindowID inkWindow;
 } MovieOptions;
 
 static MovieOptions movieDefaults(void) {
@@ -310,23 +315,42 @@ API_AVAILABLE(macos(15.0))
     if (!CGPreflightScreenCaptureAccess()) return MovieAccess;
     if (!displayID) displayID = CGMainDisplayID();
     dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC);
-    dispatch_semaphore_t ready = _contentReady;
     __block SCContentFilter *filter = nil;
-    __block int query = MovieDisplay;
-    [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
-        completionHandler:^(SCShareableContent *content, NSError *error) {
-            if (error) query = error.code == SCStreamErrorUserDeclined ? MovieAccess : MovieStart;
-            for (SCDisplay *candidate in content.displays) {
-                if (candidate.displayID == displayID) {
-                    filter = rustshotDisplayFilter(content,candidate);
-                    break;
+    // A newly ordered panel may not yet be in the WindowServer snapshot.
+    // Retry only that case. Never substitute a less restrictive filter.
+    for (int attempt = 0; attempt < 3 && !filter; ++attempt) {
+        if (attempt) usleep(50000);
+        if ([self startupCancelled]) return MovieStartupCancelled;
+        dispatch_semaphore_t ready = _contentReady;
+        __block int query = MovieDisplay;
+        [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
+            completionHandler:^(SCShareableContent *content, NSError *error) {
+                @try {
+                    if (error) {
+                        query = error.code == SCStreamErrorUserDeclined ? MovieAccess : MovieStart;
+                        return;
+                    }
+                    for (SCDisplay *candidate in content.displays) {
+                        if (candidate.displayID != displayID) continue;
+                        if (options.annotate) {
+                            query = MovieOverlayUnavailable;
+                            filter = rustshotMovieOverlayFilter(content, candidate, options.inkWindow);
+                        } else {
+                            filter = rustshotDisplayFilter(content, candidate);
+                        }
+                        break;
+                    }
+                } @catch (NSException *exception) {
+                    query = MovieStart;
+                } @finally {
+                    dispatch_semaphore_signal(ready);
                 }
-            }
-            dispatch_semaphore_signal(ready);
-        }];
-    int queryResult = [self waitForContent:deadline];
-    if (queryResult) return queryResult;
-    if (!filter) return query;
+            }];
+        int queryResult = [self waitForContent:deadline];
+        if (queryResult) return queryResult;
+        if (!filter && query != MovieOverlayUnavailable) return query;
+    }
+    if (!filter) return MovieOverlayUnavailable;
     if (options.microphone) {
         if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized)
             return MovieMicDenied;
@@ -375,7 +399,12 @@ API_AVAILABLE(macos(15.0))
         return status;
     }
     if (!status && !hasVideo(self.temporary)) status = MovieInvalid;
-    if (!status) return publishMovie(self.temporary, self.target);
+    if (!status) {
+        NSURL *target = self.target;
+        status = publishMovie(self.temporary, target);
+        if (!status) dispatch_async(dispatch_get_main_queue(), ^{ rustshot_gallery_saved(target); });
+        return status;
+    }
     // Keep nonempty data on disk for manual recovery after disk/encoder errors.
     struct stat info;
     if (lstat(self.temporary.fileSystemRepresentation, &info) || !info.st_size)
@@ -481,6 +510,8 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     NSStatusItem *_indicator;
     NSMenuItem *_save;
     NSMenuItem *_cancel;
+    NSMenuItem *_showTools, *_hideTools;
+    EaClipRecordOverlay *_overlay;
     NSTimer *_timer;
     EaClipMovie *_movie;
     NSTimeInterval _startTime;
@@ -488,6 +519,9 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
 }
 
 - (void)complete:(int)status {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    [_overlay close];
+    _overlay = nil;
     [_timer invalidate];
     _timer = nil;
     if (_indicator) [NSStatusBar.systemStatusBar removeStatusItem:_indicator];
@@ -521,6 +555,18 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     [self stop:sender];
 }
 
+- (void)displayChanged:(NSNotification *)notification {
+    if (_overlay && ![_overlay matchesDisplay]) [self stop:nil];
+}
+
+- (void)showTools:(id)sender {
+    if (!_starting && !_stopping) [_overlay showControls];
+}
+
+- (void)hideTools:(id)sender {
+    [_overlay deactivate];
+}
+
 - (void)stop:(id)sender {
     if (_waitingForMic) {
         // The system prompt cannot be dismissed by us. Retire its callback so
@@ -536,6 +582,8 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     }
     if (_stopping || !_movie) return;
     _cancel.enabled = _save.enabled = NO;
+    _showTools.enabled = _hideTools.enabled = NO;
+    [_overlay deactivate];
     [_timer invalidate];
     _timer = nil;
     if (_starting) {
@@ -566,6 +614,22 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
 }
 
 - (void)launch:(uint32_t)displayID url:(NSURL *)target options:(MovieOptions)options {
+    if (options.annotate) {
+        _overlay = [EaClipRecordOverlay new];
+        @try {
+            if (![_overlay prepareOnDisplay:displayID pixels:options.region.selection
+                                   imageSize:options.region.imageSize]) {
+                [self complete:MovieOverlayUnavailable];
+                return;
+            }
+            options.inkWindow = _overlay.windowID;
+            [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(displayChanged:)
+                name:NSApplicationDidChangeScreenParametersNotification object:nil];
+        } @catch (NSException *exception) {
+            [self complete:MovieOverlayUnavailable];
+            return;
+        }
+    }
     _indicator = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     _indicator.button.title = @"正在准备录屏…";
     _indicator.button.toolTip = options.microphone ? @"EaClip 录屏 · 麦克风已启用" : @"EaClip 录屏";
@@ -575,6 +639,13 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     _cancel = [menu addItemWithTitle:@"取消并丢弃录屏" action:@selector(cancel:) keyEquivalent:@""];
     _cancel.target = _save.target = self;
     _save.enabled = NO;
+    if (_overlay) {
+        [menu addItem:NSMenuItem.separatorItem];
+        _showTools = [menu addItemWithTitle:@"显示标注工具" action:@selector(showTools:) keyEquivalent:@""];
+        _hideTools = [menu addItemWithTitle:@"隐藏工具并穿透" action:@selector(hideTools:) keyEquivalent:@""];
+        _showTools.target = _hideTools.target = self;
+        _showTools.enabled = _hideTools.enabled = NO;
+    }
     _indicator.menu = menu;
     _starting = YES;
     _movie = [EaClipMovie new];
@@ -591,6 +662,8 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
                     [self stop:nil];
                 } else {
                     self->_save.enabled = YES;
+                    self->_showTools.enabled = self->_hideTools.enabled = YES;
+                    [self->_overlay showControls];
                     self->_startTime = NSProcessInfo.processInfo.systemUptime;
                     self->_timer = [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES
                         block:^(NSTimer *timer) { (void)timer; [self refresh]; }];
@@ -695,12 +768,15 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     NSButton *audio = [NSButton checkboxWithTitle:@"系统音频" target:nil action:nil];
     NSButton *mic = [NSButton checkboxWithTitle:@"麦克风" target:nil action:nil];
     NSButton *cursor = [NSButton checkboxWithTitle:@"显示光标" target:nil action:nil];
+    NSButton *annotate = [NSButton checkboxWithTitle:@"实时标注" target:nil action:nil];
+    annotate.toolTip = @"录制画笔、箭头和矩形，不录制标注工具栏。右键可恢复鼠标穿透。";
     audio.state = mic.state = NSControlStateValueOff;
+    annotate.state = NSControlStateValueOff;
     cursor.state = NSControlStateValueOn;
-    NSArray<NSButton *> *checks = @[audio, mic, cursor];
+    NSArray<NSButton *> *checks = @[audio, mic, cursor, annotate];
     for (NSUInteger i = 0; i < checks.count; i++) {
         [checks[i] sizeToFit];
-        [checks[i] setFrameOrigin:NSMakePoint(60 + 122 * i, 8)];
+        [checks[i] setFrameOrigin:NSMakePoint(8 + 103 * i, 8)];
         [options addSubview:checks[i]];
     }
     _panel.accessoryView = options;
@@ -723,6 +799,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
             settings.systemAudio = audio.state == NSControlStateValueOn;
             settings.microphone = mic.state == NSControlStateValueOn;
             settings.cursor = cursor.state == NSControlStateValueOn;
+            settings.annotate = annotate.state == NSControlStateValueOn;
             [self authorizeAndLaunch:selectedDisplay.unsignedIntValue url:target options:settings];
         }
     }];
