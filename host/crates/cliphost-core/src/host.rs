@@ -16102,7 +16102,7 @@ fn matches_query(item: &ClipRecord, query: &str) -> bool {
         if crate::clip_fuzzy::matches(&item.description, query) {
             return true;
         }
-        return image_file_name(item.image_path.as_deref().unwrap_or(""))
+        return crate::model::image_file_name(item.image_path.as_deref().unwrap_or(""))
             .is_some_and(|name| crate::clip_fuzzy::pinyin_search(query, &[name]));
     }
     if filter_by_query(item, query) {
@@ -16111,14 +16111,6 @@ fn matches_query(item: &ClipRecord, query: &str) -> bool {
     crate::clip_fuzzy::matches(&visual_title(item), query)
         || crate::clip_fuzzy::matches(&item.csharp_summary(), query)
         || crate::clip_fuzzy::matches(&item.description, query)
-}
-
-fn image_file_name(path: &str) -> Option<&str> {
-    let trimmed = path.trim().trim_end_matches(['\\', '/']);
-    std::path::Path::new(trimmed)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|name| !name.is_empty())
 }
 
 fn csharp_source_process_name(process_name: &str) -> String {

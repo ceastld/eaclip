@@ -200,10 +200,14 @@ jobs:
           cargo test --locked -p cliphost-core --lib --features fusion -- \
             clip_dedupe::tests:: active_window::tests:: macos_ clipboard_payload::macos::tests:: "$launch_test" \
             favorite_save::tests:: split_lines_only_splits_text_and_honors_cr split_files_requires_multiple_paths history_ocr_ \
+            image_search_matches_filename_not_path_body_like_csharp image_file_names_keep_both_platforms_directories_out_of_search \
             --test-threads=1 | tee "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_ocr_reads_only_managed_verified_images_and_caches_results ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_ocr_reissue_invalidates_the_previous_session ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'history_ocr_persists_empty_results_and_rejects_stale_writes ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'history_ocr_search_refreshes_both_cached_pages_without_exposing_recognized_text ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'image_search_matches_filename_not_path_body_like_csharp ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'image_file_names_keep_both_platforms_directories_out_of_search ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'favorite_save_rejects_invalid_destination_and_stale_tree_without_partial_save ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'split_files_requires_multiple_paths ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'split_lines_only_splits_text_and_honors_cr ... ok' "$RUNNER_TEMP/core-tests.txt"

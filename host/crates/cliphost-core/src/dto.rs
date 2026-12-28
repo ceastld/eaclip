@@ -784,12 +784,7 @@ fn list_summary_source(item: &ClipRecord) -> String {
 
 /// C# `Path.GetFileName(fp.TrimEnd(DirectorySeparatorChar, AltDirectorySeparatorChar))`.
 fn image_list_file_name(path: &str) -> String {
-    let trimmed = path.trim().trim_end_matches(['\\', '/']);
-    std::path::Path::new(trimmed)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_string()
+    crate::model::image_file_name(path).unwrap_or("").to_owned()
 }
 
 fn resolve_display_text(title: &str, summary: &str) -> String {
