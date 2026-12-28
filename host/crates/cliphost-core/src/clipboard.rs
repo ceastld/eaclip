@@ -1375,7 +1375,7 @@ fn run_monitor(
             }
             Ok((sequence, payload)) => Ok((sequence, payload.and_then(|data| data.into_record(
                 &data_root, ignore_ws.load(Ordering::Relaxed), collect_quicker.load(Ordering::Relaxed),
-                &expr, transform.as_ref(),
+                &expr, &crate::text_actions::try_transform_clipboard_text,
             )))),
             Err(error) => Err(error),
         };
