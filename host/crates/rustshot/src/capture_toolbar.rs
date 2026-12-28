@@ -1786,13 +1786,19 @@ impl CaptureView {
             } else if self.toolbar_panel == ToolbarPanel::Help {
                 layer = layer.child(self.help_popup(layout.popup(520., 520., anchor, false), cx));
             } else if self.toolbar_panel == ToolbarPanel::SelectionSize {
-                let rect = selection_actions.map_or_else(
-                    || layout.popup(312., 252., anchor, false),
-                    |actions| actions.popup(312., 252.),
+                use crate::capture_size_input::{PADDING, POPUP_HEIGHT, POPUP_WIDTH};
+                let rect = selection.as_ref().map_or_else(
+                    || layout.popup(POPUP_WIDTH, POPUP_HEIGHT, anchor, false),
+                    |(bar, avoid)| {
+                        let button = self.selection_size_button(selected, bar.panel, window);
+                        let trigger = self.selection_size_input.as_ref().map(|input| input.read(cx).trigger);
+                        bar.size_popup(button, trigger.or(anchor), avoid)
+                    },
                 );
                 layer = layer.child(
                     self.panel("selection-size-popup", rect)
-                        .p_2()
+                        .p(px(PADDING))
+                        .child(self.probe("selection-size-popup"))
                         .child(self.render_selection_size_popup()),
                 );
             } else if self.toolbar_panel.more() {

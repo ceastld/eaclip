@@ -11,6 +11,13 @@ use gpui::{
     div, prelude::*, px, rgb, Context, Entity, KeyDownEvent, Subscription, WeakEntity, Window,
 };
 
+pub(crate) const POPUP_WIDTH: f32 = 236.;
+pub(crate) const PADDING: f32 = 8.;
+const GAP: f32 = 6.;
+const FOOTER: f32 = 26.;
+// 外框与内边距、两行紧凑输入、两处行间距及操作行。
+pub(crate) const POPUP_HEIGHT: f32 = 2. * (1. + PADDING + 24. + GAP) + FOOTER;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SelectionSizeDraft {
     pub x: String,
@@ -31,21 +38,9 @@ impl SizeInputError {
     fn message(self) -> String {
         match self {
             Self::Integer(field) => trf!("{field} 必须是整数", "{field} must be an integer"),
-            Self::PositiveSize => tr!(
-                "宽和高必须大于 0",
-                "Width and height must be greater than 0"
-            )
-            .into(),
-            Self::OutsideDesktop => tr!(
-                "选区超出桌面范围，请调整坐标或尺寸",
-                "Selection exceeds desktop bounds; adjust X/Y/W/H"
-            )
-            .into(),
-            Self::InvalidDesktop => tr!(
-                "桌面范围已失效，请重新截图",
-                "Desktop bounds changed; capture again"
-            )
-            .into(),
+            Self::PositiveSize => tr!("宽高必须大于 0", "W and H must be positive").into(),
+            Self::OutsideDesktop => tr!("选区超出桌面范围", "Outside desktop bounds").into(),
+            Self::InvalidDesktop => tr!("桌面已变，请重新截图", "Capture again").into(),
         }
     }
 }
@@ -96,6 +91,8 @@ impl SelectionSizeDraft {
 }
 
 pub(crate) struct SelectionSizeInput {
+    /// 只在打开时记录窗口逻辑坐标。编辑和移动鼠标时不重新取点。
+    pub(crate) trigger: (f32, f32),
     owner: WeakEntity<CaptureView>,
     desktop: ScreenRect,
     source: SourceIdentity,
@@ -122,7 +119,7 @@ impl SelectionSizeInput {
             (draft.width, Text("W", "W")),
             (draft.height, Text("H", "H")),
         ]
-        .map(|(text, label)| cx.new(|cx| TextField::new_settings(text, label, cx)));
+        .map(|(text, label)| cx.new(|cx| TextField::new_settings(text, label, cx).compact()));
         let group: Vec<_> = fields.iter().map(Entity::downgrade).collect();
         let mut subscriptions = Vec::with_capacity(fields.len());
         for field in &fields {
@@ -137,7 +134,9 @@ impl SelectionSizeInput {
                 }),
             );
         }
+        let pointer = window.mouse_position();
         Self {
+            trigger: (pointer.x.into(), pointer.y.into()),
             owner,
             desktop,
             source,
@@ -169,11 +168,7 @@ impl SelectionSizeInput {
             return;
         }
         if self.composing(cx) {
-            self.error = tr!(
-                "请先完成输入法候选，再应用尺寸",
-                "Confirm the IME candidate before applying"
-            )
-            .into();
+            self.error = tr!("请先完成输入", "Finish typing first").into();
             cx.notify();
             return;
         }
@@ -198,12 +193,11 @@ impl SelectionSizeInput {
                 || view.toolbar_drag.is_some()
                 || !window.is_window_active()
             {
-                return Err(tr!(
-                    "截图状态已改变，请重新打开尺寸输入",
-                    "Capture changed; reopen the size input"
-                ));
+                return Err(tr!("请重新打开尺寸输入", "Reopen size input"));
             }
-            view.editor.apply_precise_crop(baseline, requested)?;
+            view.editor
+                .apply_precise_crop(baseline, requested)
+                .map_err(|_| tr!("请重新打开尺寸输入", "Reopen size input"))?;
             view.clear_pointer_tracking();
             view.perform(Action::Panel(ToolbarPanel::None), window, cx);
             window.focus(&view.focus);
@@ -256,32 +250,29 @@ impl Render for SelectionSizeInput {
                 .flex_1()
                 .min_w_0()
                 .flex()
-                .flex_col()
-                .gap(px(3.))
+                .items_center()
+                .gap(px(4.))
                 .child(
                     div()
-                        .text_size(px(11.))
-                        .line_height(px(14.))
+                        .w(px(14.))
+                        .flex_shrink_0()
+                        .text_center()
                         .text_color(rgb(palette.muted))
                         .child(label),
                 )
-                .child(input)
+                .child(div().flex_1().min_w_0().child(input))
         };
+        let valid = self.error.is_empty();
         div()
             .id("selection-size-input")
+            .w_full()
             .flex()
             .flex_col()
-            .gap(px(8.))
+            .gap(px(GAP))
             .text_size(px(12.))
             .line_height(px(16.))
             .capture_key_down(cx.listener(Self::capture_key))
             .on_key_down(cx.listener(|_, _: &KeyDownEvent, _, cx| cx.stop_propagation()))
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .line_height(px(16.))
-                    .child(tr!("选区位置和尺寸", "Selection position and size")),
-            )
             .child(
                 div()
                     .flex()
@@ -293,41 +284,38 @@ impl Render for SelectionSizeInput {
                 div()
                     .flex()
                     .gap(px(8.))
-                    .child(field("W", self.fields[2].clone()))
-                    .child(field("H", self.fields[3].clone())),
+                    .child(field(tr!("宽", "W"), self.fields[2].clone()))
+                    .child(field(tr!("高", "H"), self.fields[3].clone())),
             )
             .child(
                 div()
-                    .text_size(px(10.))
-                    .line_height(px(12.))
-                    .text_color(rgb(palette.muted))
-                    .child(tr!(
-                        "全局物理像素 · Enter 应用 · Esc 取消",
-                        "Physical screen pixels · Enter Apply · Esc Cancel"
-                    )),
-            )
-            .child(
-                div()
-                    .h(px(26.))
-                    .text_size(px(11.))
-                    .line_height(px(12.))
-                    .text_color(rgb(palette.danger))
-                    .child(self.error.clone()),
-            )
-            .child(
-                div()
+                    .h(px(FOOTER))
                     .flex()
-                    .justify_end()
-                    .gap(px(8.))
+                    .items_center()
+                    .gap(px(GAP))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.))
+                            .line_height(px(13.))
+                            .text_color(rgb(if valid { palette.muted } else { palette.danger }))
+                            .child(if valid {
+                                tr!("全局物理像素", "Screen pixels").to_owned()
+                            } else {
+                                self.error.clone()
+                            }),
+                    )
                     .child(
                         div()
                             .id("selection-size-cancel")
-                            .px_3()
-                            .py_1()
+                            .flex_shrink_0()
+                            .px(px(8.))
+                            .py(px(4.))
                             .rounded_md()
                             .cursor_pointer()
                             .bg(rgb(palette.hover))
-                            .child(tr!("取消", "Cancel"))
+                            .child(tr!("取消  Esc", "Cancel  Esc"))
                             .on_click(cx.listener(|v, _, w, cx| {
                                 v.cancel(w, cx);
                                 cx.stop_propagation();
@@ -336,13 +324,14 @@ impl Render for SelectionSizeInput {
                     .child(
                         div()
                             .id("selection-size-apply")
-                            .px_3()
-                            .py_1()
+                            .flex_shrink_0()
+                            .px(px(8.))
+                            .py(px(4.))
                             .rounded_md()
                             .cursor_pointer()
                             .bg(rgb(palette.accent))
                             .text_color(rgb(palette.on_accent))
-                            .child(tr!("应用", "Apply"))
+                            .child(tr!("应用  ↵", "Apply  ↵"))
                             .on_click(cx.listener(|v, _, w, cx| {
                                 v.submit(w, cx);
                                 cx.stop_propagation();

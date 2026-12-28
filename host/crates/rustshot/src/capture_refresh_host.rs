@@ -13,8 +13,14 @@ use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
 
 impl CaptureView {
     pub(crate) fn can_refresh_capture(&self) -> bool {
+        self.frozen_capture_idle()
+    }
+
+    /// 切换截图方式与刷新共用此检查，不能丢失输入草稿、套索或在途任务。
+    pub(super) fn frozen_capture_idle(&self) -> bool {
         !self.pin_mode
             && self.image_canvas.is_none()
+            && self.shapes.is_none()
             && self.capture_lock.is_some()
             && self.control_selection_ready
             && self.refresh_request.is_none()

@@ -38,6 +38,8 @@ mod formula_host;
 mod quick_action_host;
 #[path = "capture_refresh_host.rs"]
 mod refresh_host;
+#[path = "capture_shapes.rs"]
+pub(crate) mod shapes;
 #[path = "toolbar_drag_host.rs"]
 mod toolbar_drag_host;
 pub(crate) use guide_toggle::GuideToggleGesture;
@@ -840,6 +842,7 @@ mod manual_preview_cursor_readback_tests {
 }
 
 pub struct CaptureView {
+    pub(crate) shapes: Option<shapes::Draft>,
     pub(crate) quick_action: crate::quick_action_flow::QuickActionFlow,
     quick_action_epoch: u64,
     quick_translation_ready: bool,
@@ -2105,6 +2108,7 @@ impl CaptureView {
             )]))
         });
         let view = Self {
+            shapes: None,
             quick_action: Default::default(),
             quick_action_epoch: 0,
             quick_translation_ready: false,
@@ -2353,6 +2357,9 @@ impl CaptureView {
         }
     }
     fn capture_color_available(&self, window: &Window, require_preview: bool) -> bool {
+        if self.shapes.is_some() {
+            return false;
+        }
         crate::capture_color_pick::eligible(
             &self.editor,
             crate::capture_color_pick::Availability {
@@ -2943,6 +2950,10 @@ impl CaptureView {
         Ok((anchor, if press.dragged { hit(point) } else { anchor }))
     }
     pub fn down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shapes.is_some() {
+            self.shape_down(e, window, cx);
+            return;
+        }
         if self.editor.tool == Tool::Text && crate::text_input::start_typing_probe().is_some() {
             eprintln!("PROBE mouse_down");
         }
@@ -3447,6 +3458,11 @@ impl CaptureView {
         cx.notify();
     }
     pub fn moved(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shapes.is_some() {
+            self.shape_pointer(e.position, window);
+            cx.notify();
+            return;
+        }
         // GPUI 在窗口过程内同步派发，此处仍能读到本条输入的来源。
         crate::remote_display::observe_input_source();
         if self.long_clip_moved(e, window, cx) {
@@ -3667,6 +3683,10 @@ impl CaptureView {
         }
     }
     pub fn up(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shapes.is_some() {
+            self.shape_up(e, window, cx);
+            return;
+        }
         if self.long_clip_up(e, window, cx) {
             return;
         }
@@ -5180,6 +5200,10 @@ impl CaptureView {
                 return;
             }
         };
+        self.save_image(image, window, cx);
+    }
+
+    fn save_image(&mut self, image: Arc<Image>, window: &mut Window, cx: &mut Context<Self>) {
         self.saving = true;
         self.clear_idle_preview_cursor();
         self.status = tr!(
@@ -6700,6 +6724,10 @@ impl CaptureView {
         cx.notify();
     }
     pub fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shapes.is_some() {
+            self.shape_key(event, window, cx);
+            return;
+        }
         if self.formula_key(event, window, cx) {
             return;
         }
@@ -6871,6 +6899,14 @@ impl CaptureView {
             return;
         }
         if self.retry_auto_copy_key(event, window, cx) {
+            return;
+        }
+        if shapes::switch_key(event) && self.can_start_shapes() {
+            if !event.is_held {
+                let mode = if m.shift { shapes::Mode::Regions } else { shapes::Mode::Polygon };
+                self.start_shapes(mode, window, cx);
+            }
+            cx.stop_propagation();
             return;
         }
         // F1 显隐左下提示卡（没有提示卡的场景仍开帮助），Shift+F1 打开完整帮助。

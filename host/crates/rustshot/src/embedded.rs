@@ -5,6 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub const WORKER_ARG: &str = "--raishot-worker";
 static RECORD_AFTER_SELECTION: AtomicBool = AtomicBool::new(false);
 
+pub(crate) fn record_intent_pending() -> bool {
+    RECORD_AFTER_SELECTION.load(Ordering::Acquire)
+}
+
 pub(crate) fn take_record_intent() -> bool {
     RECORD_AFTER_SELECTION.swap(false, Ordering::AcqRel)
 }

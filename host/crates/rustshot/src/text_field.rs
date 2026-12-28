@@ -207,6 +207,7 @@ pub(crate) struct TextField {
     focus_group: Vec<WeakEntity<TextField>>,
     watermark: Option<WatermarkInputState>,
     settings: Option<SettingsComposition>,
+    compact: bool,
     /// 无框紧凑样式：外框由宿主绘制（如长图剪辑的四边数值格）。
     bare: bool,
     /// 密钥字段只绘制掩码，系统取词与复制也不能读出明文。
@@ -245,6 +246,7 @@ impl TextField {
             focus_group: Vec::new(),
             watermark: None,
             settings: None,
+            compact: false,
             bare: false,
             secret: false,
             multiline: None,
@@ -264,6 +266,11 @@ impl TextField {
     }
     pub(crate) fn bare(mut self) -> Self {
         self.bare = true;
+        self
+    }
+    /// 复用水印栏的紧凑布局，焦点、组合输入和提交仍由原字段类型处理。
+    pub(crate) fn compact(mut self) -> Self {
+        self.compact = true;
         self
     }
     /// 36px 设置字段仍用 TextFieldEvent 和 Enter Submit；仅组合取消与 Tab 为 opt-in。
@@ -1017,7 +1024,7 @@ impl Focusable for TextField {
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = crate::theme::palette(cx);
-        let compact = self.watermark.is_some();
+        let compact = self.compact || self.watermark.is_some();
         self.sync_caret_blink(window, cx);
         let focused = self.enabled && self.focus_handle.is_focused(window);
         // 纵向 flex：正文层按交叉轴拉伸取得外框的最终宽度，不依赖百分比解析。

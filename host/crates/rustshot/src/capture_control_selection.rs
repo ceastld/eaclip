@@ -834,6 +834,7 @@ impl CaptureView {
 
     fn can_probe_controls(&self) -> bool {
         self.control_selection_ready
+            && self.shapes.is_none()
             && self.image_canvas.is_none()
             && !self.pin_mode
             && self.recognition_result.is_none()
