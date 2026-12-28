@@ -4001,9 +4001,21 @@ impl PinView {
         cx.notify();
         true
     }
+    fn text_selection_active(&self) -> bool {
+        self.text_mode || self.text_anchor.is_some()
+    }
     fn finish_text_selection_drag(&mut self) {
         self.text_anchor = None;
         if let Some(handle) = self.text_capture.take() {
+            // 自动识别后的单击只聚焦贴图。拖选、双击选词等真正选中后才打开选字工具。
+            if !self.text_mode {
+                if matches!(&self.selected, Some(range) if !range.is_empty()) {
+                    self.text_mode = true;
+                } else {
+                    self.selected = None;
+                    self.text_keyboard_selection = None;
+                }
+            }
             unsafe {
                 if GetCapture() == handle {
                     let _ = ReleaseCapture();
@@ -4249,7 +4261,7 @@ impl PinView {
         if key == "space" && e.is_held {
             return;
         }
-        if key == "escape" && (self.color_pick || self.text_mode) {
+        if key == "escape" && (self.color_pick || self.text_selection_active()) {
             self.end_color_pick(cx);
             self.text_mode = false;
             self.clear_text_selection();
@@ -4875,11 +4887,10 @@ impl PinView {
         cx: &App,
     ) -> CornerOverlayVisibility {
         let interacting = self.chrome
-            || self.text_mode
+            || self.text_selection_active()
             || self.color_pick
             || self.saving
             || self.gesture.is_some()
-            || self.text_anchor.is_some()
             || self.drag_request.is_some()
             || self
                 .canvas
@@ -5114,7 +5125,7 @@ impl Render for PinView {
             .relative()
             .overflow_hidden()
             .track_focus(&self.focus)
-            .cursor(if self.text_mode {
+            .cursor(if self.text_selection_active() {
                 let cursor = crate::pin_interaction::ocr_cursor(
                     self.gesture.as_ref(),
                     w.modifiers(),
@@ -5387,7 +5398,6 @@ impl Render for PinView {
                         return;
                     }
                     if v.text_mode || v.auto_text_hit(e.position, e.modifiers, w, cx) {
-                        v.text_mode = true;
                         v.clear_find_preview();
                         v.finish_text_selection_drag();
                         v.text_tools_ready = false;
@@ -5405,15 +5415,15 @@ impl Render for PinView {
                             text.begin(v.text_point(e.position, w), e.click_count)
                         });
                         if let Some((anchor, range)) = selection {
-                            v.text_keyboard_selection = v
-                                .text_selection
-                                .as_ref()
-                                .and_then(|text| text.keyboard_selection_from_range(range.clone()));
-                            v.selected = Some(range);
                             unsafe {
                                 let _ = SetCapture(hwnd(w));
                             }
                             if unsafe { GetCapture() == hwnd(w) } {
+                                v.text_keyboard_selection =
+                                    v.text_selection.as_ref().and_then(|text| {
+                                        text.keyboard_selection_from_range(range.clone())
+                                    });
+                                v.selected = Some(range);
                                 v.text_capture = Some(hwnd(w));
                                 v.text_anchor = Some(anchor);
                             }
@@ -5549,7 +5559,7 @@ impl Render for PinView {
                     cx.notify();
                 }
             }));
-        if self.text_mode && self.text_show_selection {
+        if self.text_selection_active() && self.text_show_selection {
             if let (Some(text), Some(range)) = (&self.text_selection, &self.selected) {
                 let viewport = self.content_viewport(w);
                 let dpi = w.scale_factor();

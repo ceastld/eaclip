@@ -97,6 +97,25 @@ fn version_info() -> String {
 }
 
 impl ManagementPage {
+    pub(crate) fn show_help_result(
+        &mut self,
+        commands: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if commands {
+            self.activate_help(Show(Commands), window, cx);
+        } else {
+            // Reveal the guide tile without starting onboarding on a search click.
+            self.message = None;
+            self.help.panel = Main;
+            if let Some(index) = Main.actions().iter().position(|action| *action == Guide) {
+                self.help.focus[index].focus(window);
+            }
+            cx.notify();
+        }
+    }
+
     pub(crate) fn help_focus_handles(&self, cx: &App) -> Vec<FocusHandle> {
         let mut handles = self.help.focus[..self.help.panel.actions().len()].to_vec();
         if self.help.panel == Commands {

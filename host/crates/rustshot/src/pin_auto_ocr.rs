@@ -1,4 +1,4 @@
-//! 图片贴图首次显示后静默识别。只有指针命中文字才进入选字模式。
+//! 图片贴图首次显示后静默识别。直接拖选产生非空选区后才进入选字模式。
 use super::{ocr_task, PinView, TextSelectionStamp};
 use crate::{
     geometry::Rect,
@@ -183,6 +183,19 @@ impl PinView {
                 .text_selection
                 .as_ref()
                 .is_some_and(|text| text.has_text_at(self.text_point(pos, w)))
+    }
+
+    /// 原生贴图验收使用固定字框，不依赖本机 OCR 引擎或模型下载。
+    pub(crate) fn install_auto_ocr_for_smoke(&mut self, text: RecognizedText, cx: &App) {
+        let (text, selection) = selectable_text(text).expect("贴图验收文字应可选");
+        self.auto_ocr = State::Ready;
+        self.install_ocr_selection(
+            &text,
+            selection,
+            self.text_selection_source(cx),
+            self.content_rect(),
+            cx,
+        );
     }
 }
 

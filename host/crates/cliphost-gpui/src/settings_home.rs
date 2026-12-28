@@ -4,7 +4,7 @@
 
 use super::*;
 use cliphost_core::alinko::{Account, AccountState, Error as AccountError};
-use gpui::{ClipboardItem, Div, EventEmitter};
+use gpui::{Div, EventEmitter};
 
 #[cfg(feature = "fusion")]
 #[path = "fusion_home.rs"]
@@ -30,8 +30,6 @@ pub(super) struct HomeSettingsPage {
     account: Option<Account>,
     account_state: AccountState,
     active: bool,
-    #[cfg(feature = "fusion")]
-    management_expanded: bool,
     cloud_status: Value,
     cloud_confirming: bool,
     cloud_saving: bool,
@@ -107,8 +105,6 @@ impl HomeSettingsPage {
             account,
             account_state,
             active: true,
-            #[cfg(feature = "fusion")]
-            management_expanded: false,
             cloud_status: Value::Null,
             cloud_confirming: false,
             cloud_saving: false,
@@ -192,7 +188,7 @@ impl HomeSettingsPage {
     }
 
     fn command(&mut self, body: Value, window: &mut Window, cx: &mut Context<Self>) {
-        if self.leave_locked {
+        if !self.active || self.leave_locked {
             return;
         }
         let host = self.host.clone();
@@ -225,27 +221,6 @@ impl HomeSettingsPage {
         }
     }
 
-    fn copy_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.leave_locked {
-            return;
-        }
-        let host = self.host.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { host.latest_log() }).await;
-            let _ = this.update_in(cx, |this, _, cx| {
-                this.message = Some(match result {
-                    Ok(log) => {
-                        cx.write_to_clipboard(ClipboardItem::new_string(string(&log, "text")));
-                        (false, tr("已复制最新日志到剪贴板", "Latest log copied to the clipboard.").into())
-                    }
-                    Err(error) => (true, error),
-                });
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     fn version(&self) -> String {
         let host = &self.info["clipHost"];
         let version = if host["fileVersion"].is_null() { &host["assemblyVersion"] } else { &host["fileVersion"] };
@@ -260,7 +235,6 @@ impl HomeSettingsPage {
         &self,
         id: impl Into<SharedString>,
         label: impl Into<SharedString>,
-        danger: bool,
         t: &ThemeTokens,
         palette: SettingsPalette,
     ) -> gpui::Stateful<Div> {
@@ -277,7 +251,7 @@ impl HomeSettingsPage {
             .border_color(palette.control_border)
             .bg(palette.control)
             .text_size(px(12.0))
-            .text_color(color(if danger { &t.error } else { &t.text_secondary }))
+            .text_color(color(&t.text_secondary))
             .when(!self.leave_locked, |button| {
                 button.cursor_pointer().hover(|style| style.bg(palette.control_hover))
             })
@@ -317,6 +291,97 @@ impl HomeSettingsPage {
             .tooltip(settings_help(detail.into(), t.clone()))
     }
 
+    fn window_behavior(&self, width: f32, t: &ThemeTokens, palette: SettingsPalette, cx: &Context<Self>) -> Div {
+        let s = &self.tokens.settings;
+        let show_tray = self.status["showTrayIcon"] != false;
+        let background = self.status["closeBehavior"] != "ExitApplication";
+        let enabled = self.active && !self.leave_locked;
+        let side_by_side = width >= 560.;
+        let knob = (s.switch_height - 6.0).max(1.0);
+        let travel = (s.switch_width - 6.0 - knob).max(0.0);
+        let switch = div()
+            .flex_none()
+            .w(px(s.switch_width))
+            .h(px(s.switch_height))
+            .rounded_full()
+            .border_1()
+            .border_color(if show_tray { color(&t.accent) } else { palette.control_border })
+            .p(px(2.0))
+            .flex()
+            .bg(color(if show_tray { &t.accent } else { &t.tertiary }))
+            .child(div().relative().left(px(if show_tray { travel } else { 0.0 })).flex_none().size(px(knob))
+                .rounded_full().bg(if show_tray { gpui::white() } else { color(&t.text_muted) }));
+        let tray = widgets::row(false, false, s)
+            .id("home-tray-switch")
+            .child(widgets::label_column(false).child(widgets::label(false, t)
+                .when(side_by_side, |label| label.gap(px(10.))
+                    .child(svg().path(self.icon("desktop")).size(px(20.)).flex_none().text_color(color(&t.accent))))
+                .child(tr("显示托盘图标", "Show tray icon"))))
+            .child(switch)
+            .when(enabled, |row| row.cursor_pointer().hover(|style| style.bg(palette.row_hover))
+                .on_click(cx.listener(move |this, _, window, cx| this.command(
+                    json!({"kind": "mainHostCommand", "command": "setShowTrayIcon", "show": !show_tray}), window, cx))));
+
+        let choice = widgets::segmented(palette).flex_none().children([
+            ("minimizeToTray", if show_tray { tr("缩小到托盘", "Minimize to tray") } else { tr("在后台运行", "Keep running") }),
+            ("exitApplication", tr("退出程序", "Quit")),
+        ].into_iter().map(|(behavior, label)| {
+            let active = background == (behavior == "minimizeToTray");
+            div()
+                .id(SharedString::from(format!("home-close-{behavior}")))
+                .min_h(px(s.chip_height))
+                .px(px(s.chip_padding_x))
+                .py(px(3.0))
+                .flex()
+                .items_center()
+                .rounded(px(5.0))
+                .text_size(px(13.0))
+                .text_color(color(if active { &t.text } else { &t.text_secondary }))
+                .when(active, |chip| chip.bg(palette.selected).font_weight(FontWeight::SEMIBOLD))
+                .when(!active && enabled, |chip| chip.cursor_pointer().hover(|style| style.bg(palette.control_hover))
+                    .on_click(cx.listener(move |this, _, window, cx| this.command(
+                        json!({"kind": "mainHostCommand", "command": "setCloseBehavior", "behavior": behavior}), window, cx))))
+                .child(label)
+        }));
+        let close = widgets::row(false, false, s).flex_wrap().gap_y(px(6.))
+            .child(widgets::label_column(false).flex_basis(px(72.))
+                .child(widgets::label(false, t).child(tr("关闭主界面时", "On close"))))
+            .child(choice);
+
+        // Keep each label with its control when the workspace narrows.
+        let card = if side_by_side {
+            let row = div().w_full().flex().items_center().gap(px(8.))
+                .child(tray.flex_1().flex_basis(px(200.)))
+                .child(div().flex_none().w(px(1.)).h(px(28.)).bg(palette.row_border))
+                .child(close.flex_1().flex_basis(px(332.)));
+            widgets::card([row.into_any_element()], s, palette)
+        } else {
+            widgets::card([tray.into_any_element(), close.into_any_element()], s, palette)
+        };
+        widgets::section(tr("托盘与关闭", "Tray & close"), s, t)
+            .child(card.when(!enabled, |card| card.opacity(0.5)))
+    }
+
+    fn app_actions(&self, t: &ThemeTokens, palette: SettingsPalette, cx: &Context<Self>) -> Div {
+        let action = |command: &'static str, icon: &str, label: &'static str| {
+            let hover = color(if command == "exit" { &t.error } else { &t.text });
+            div()
+                .id(SharedString::from(format!("home-{command}")))
+                .flex_none().h(px(self.tokens.settings.control_height)).px(px(9.))
+                .flex().items_center().gap(px(6.)).rounded(px(6.))
+                .text_size(px(12.)).text_color(color(&t.text_secondary))
+                .child(svg().path(self.icon(icon)).size(px(14.)).flex_none().text_color(color(&t.text_secondary)))
+                .child(label)
+                .when(self.active && !self.leave_locked, |button| button.cursor_pointer()
+                    .hover(move |style| style.bg(palette.control_hover).text_color(hover))
+                    .on_click(cx.listener(move |this, _, window, cx| this.host_command(command, window, cx))))
+        };
+        div().w_full().flex().flex_wrap().justify_end().gap(px(8.))
+            .when(!self.active || self.leave_locked, |row| row.opacity(0.5))
+            .child(action("restart", "refresh", tr("重启 EaClip", "Restart EaClip")))
+            .child(action("exit", "close", tr("退出 EaClip", "Quit EaClip")))
+    }
+
     fn account_actions(&self, t: &ThemeTokens, palette: SettingsPalette, cx: &Context<Self>) -> Div {
         let enabled = self.account.is_some() && !self.leave_locked;
         let accent = color(&t.accent);
@@ -325,7 +390,7 @@ impl HomeSettingsPage {
             if matches!(self.account_state, AccountState::SignedOut(_)) {
                 controls.control_hover = accent.opacity(0.9);
             }
-            self.button(id, label, false, t, controls)
+            self.button(id, label, t, controls)
                 .when(!enabled, |button| button.cursor_default())
                 .when(enabled, |button| button.on_click(cx.listener(move |this, _, _, _| {
                     if !this.leave_locked {
@@ -389,7 +454,7 @@ impl HomeSettingsPage {
         };
         let editor = self.button("cloud-favorites-editor",
             tr("打开云端编辑器", "Open cloud editor"),
-            false, t, controls).tooltip(settings_help(hint.into(), t.clone()));
+            t, controls).tooltip(settings_help(hint.into(), t.clone()));
         if available {
             editor.when(!self.cloud_confirming, |button| button.bg(accent).border_color(accent).text_color(gpui::white()))
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -482,7 +547,7 @@ impl HomeSettingsPage {
             if command == "enable" {
                 controls.control_hover = color(&t.accent).opacity(0.9);
             }
-            self.button(format!("cloud-favorites-{command}"), label, false, t, controls)
+            self.button(format!("cloud-favorites-{command}"), label, t, controls)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.leave_locked || !this.active || this.cloud_saving
                         || !matches!(&this.account_state, AccountState::SignedIn(id) if id.subject == subject)
@@ -573,14 +638,14 @@ fn account_message(error: AccountError) -> &'static str {
 }
 
 impl Render for HomeSettingsPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.tokens.theme(self.dark).clone();
         let s = self.tokens.settings.clone();
         let palette = self.palette.unwrap_or_else(|| SettingsPalette::new(&t));
         let version = self.version();
         let title = rsx! {
             <div flex items_center flex_wrap gap={px(10.0)}>
-                <div text_size={px(18.0)} font_weight={FontWeight::SEMIBOLD}>{if cfg!(feature = "fusion") {tr("工作台", "Workspace")}else{"EaClip"}}</div>
+                <div text_size={px(18.0)} font_weight={FontWeight::SEMIBOLD}>{if cfg!(feature = "fusion") {home_page_label()}else{"EaClip"}}</div>
                 {widgets::description(palette).child(version)}
             </div>
         };
@@ -639,85 +704,6 @@ impl Render for HomeSettingsPage {
                 div().flex_1().min_w_0().flex_basis(px(300.)).flex().gap(px(2.)).children(shortcuts)
             }));
 
-        let show_tray = self.status["showTrayIcon"] != false;
-        let background = self.status["closeBehavior"] != "ExitApplication";
-        let knob = (s.switch_height - 6.0).max(1.0);
-        let travel = (s.switch_width - 6.0 - knob).max(0.0);
-        let tray_switch = div()
-            .id("home-tray-switch")
-            .flex_none()
-            .w(px(s.switch_width))
-            .h(px(s.switch_height))
-            .rounded_full()
-            .border_1()
-            .border_color(if show_tray { color(&t.accent) } else { palette.control_border })
-            .p(px(2.0))
-            .flex()
-            .bg(color(if show_tray { &t.accent } else { &t.tertiary }))
-            .child(div().relative().left(px(if show_tray { travel } else { 0.0 })).flex_none().size(px(knob))
-                .rounded_full().bg(if show_tray { gpui::white() } else { color(&t.text_muted) }))
-            .when(!self.leave_locked, |switch| switch.cursor_pointer())
-            .on_click(cx.listener(move |this, _, window, cx| this.command(
-                json!({"kind": "mainHostCommand", "command": "setShowTrayIcon", "show": !show_tray}), window, cx)));
-        let close_choice = widgets::segmented(palette).flex_none().children([
-            ("minimizeToTray", if show_tray { tr("缩小到托盘", "Minimize to tray") } else { tr("在后台运行", "Keep running") }),
-            ("exitApplication", tr("退出程序", "Quit")),
-        ].into_iter().map(|(behavior, label)| {
-            let active = background == (behavior == "minimizeToTray");
-            div()
-                .id(SharedString::from(format!("home-close-{behavior}")))
-                .min_h(px(s.chip_height))
-                .px(px(s.chip_padding_x))
-                .py(px(3.0))
-                .flex()
-                .items_center()
-                .rounded(px(5.0))
-                .text_size(px(13.0))
-                .text_color(color(if active { &t.text } else { &t.text_secondary }))
-                .when(active, |chip| chip.bg(palette.control_hover).font_weight(FontWeight::SEMIBOLD))
-                .when(!active && !self.leave_locked, |chip| chip.cursor_pointer().hover(|style| style.bg(palette.control_hover)))
-                .child(label)
-                .on_click(cx.listener(move |this, _, window, cx| this.command(
-                    json!({"kind": "mainHostCommand", "command": "setCloseBehavior", "behavior": behavior}), window, cx)))
-        }));
-        let row = |label: &'static str, control: AnyElement| {
-            widgets::row(false, false, &s)
-                .child(widgets::label_column(false).child(widgets::label(false, &t).child(label)))
-                .child(control)
-                .into_any_element()
-        };
-        let behavior = widgets::card([
-            row(tr("显示托盘图标", "Tray icon"), tray_switch.into_any_element()),
-            row(tr("关闭主界面时", "On close"), close_choice.into_any_element()),
-        ], &s, palette);
-
-        let runtime = widgets::card([
-            row(tr("首次使用引导", "Getting started"),
-                self.button("home-onboarding", tr("打开引导", "Open setup"), false, &t, palette)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if !this.leave_locked {
-                            if let Err(error) = onboarding::open(this.host.clone(), false, cx) {
-                                this.message = Some((true, error));
-                                cx.notify();
-                            }
-                        }
-                    })).into_any_element()),
-            row(tr("本地命令接口", "Local command interface"),
-                widgets::description(palette).child(crate::management::local_command_status(&self.status)).into_any_element()),
-            row(tr("遇到问题时查看日志", "View logs to investigate a problem"), rsx! { <div flex flex_wrap justify_end gap={px(6.0)} /> }
-                .child(self.button("home-log", tr("查看日志", "View log"), false, &t, palette)
-                    .on_click(cx.listener(|this, _, window, cx| this.host_command("openLog", window, cx))))
-                .child(self.button("home-copy-log", tr("复制日志", "Copy log"), false, &t, palette)
-                    .on_click(cx.listener(|this, _, window, cx| this.copy_log(window, cx))))
-                .into_any_element()),
-            row(tr("重启或退出 EaClip", "Restart or quit EaClip"), rsx! { <div flex flex_wrap justify_end gap={px(6.0)} /> }
-                .child(self.button("home-restart", tr("重启", "Restart"), false, &t, palette)
-                    .on_click(cx.listener(|this, _, window, cx| this.host_command("restart", window, cx))))
-                .child(self.button("home-exit", tr("退出", "Exit"), true, &t, palette)
-                    .on_click(cx.listener(|this, _, window, cx| this.host_command("exit", window, cx))))
-                .into_any_element()),
-        ], &s, palette);
-
         let top = div().w_full().min_w_0().flex_none().flex().flex_col().gap(px(12.)).child(header);
         #[cfg(feature = "fusion")]
         let top = top.child(self.workspace(&t, palette, cx));
@@ -731,13 +717,9 @@ impl Render for HomeSettingsPage {
             .child(tiles)
             .child(widgets::section(tr("快捷打开", "Quick open"), &s, &t)
                 .child(widgets::card([launch.into_any_element()], &s, palette)));
-        #[cfg(feature = "fusion")]
-        let (page, expanded) = (page.child(self.workspace_footer(&t, palette, cx)), self.management_expanded);
-        #[cfg(not(feature = "fusion"))]
-        let expanded = true;
-        page.when(expanded,|page|page
-            .child(widgets::section(tr("托盘与关闭", "Tray & close"), &s, &t).child(behavior))
-            .child(widgets::section(tr("程序管理", "App"), &s, &t).child(runtime)))
+        let width = SettingsGeometry::new(f32::from(window.viewport_size().width), &s).row_inner_width;
+        page.child(self.window_behavior(width, &t, palette, cx)
+            .child(self.app_actions(&t, palette, cx)))
     }
 }
 

@@ -196,20 +196,23 @@ fn settings_nav_order(id: &str) -> (usize, usize) {
     (settings_nav_group(id), order)
 }
 
+fn home_page_label() -> &'static str {
+    if cfg!(feature = "fusion") { tr("工作台", "Workspace") } else { tr("首页", "Home") }
+}
+
 /// Search metadata for main window pages, so one search finds tools and settings.
 fn main_page_search_schema(id: &str) -> Option<Value> {
     #[cfg(feature = "fusion")]
     if let Some(schema) = fusion_pages::schema(id) { return Some(schema); }
     let (label, fields) = match id {
-        HOME_PAGE => (tr("首页", "Home"), json!([
+        HOME_PAGE => (home_page_label(), json!([
             {"key":"alinko","label":tr("Alinko 账号", "Alinko account"),"description":"账号 登录 邮箱注册 登出 退出登录 身份 alinko account sign in sign out login register sign up"},
             {"key":"cloudFavorites","label":tr("云端收藏", "Cloud favorites"),"description":"云端收藏 云收藏 账号收藏 云存储 云端编辑器 浏览器编辑 容量 cloud favorites cloud storage cloud editor browser editor capacity"},
             {"key":"quickOpen","label":tr("快捷打开", "Quick open"),"description":if cfg!(feature = "fusion") {
-                "剪贴板 超级面板 超级菜单 书签 文件 窗口 收藏 截图 贴图 录屏 OCR 历史 截图设置 更新 clipboard panel super menu bookmarks capture pin recording ocr history settings updates"
+                "剪贴板 超级面板 超级菜单 书签 文件 窗口 收藏 截图 贴图 录屏 OCR 历史 截图设置 clipboard panel super menu bookmarks capture pin recording ocr history settings"
             } else { "剪贴板 超级面板 超级菜单 书签 文件 窗口 收藏 clipboard panel super menu bookmarks" }},
-            {"key":"windowBehavior","label":tr("托盘与关闭", "Tray & close"),"description":"窗口行为 托盘图标 关闭主界面 后台运行 缩小到托盘 退出程序 tray icon close behavior background"},
-            {"key":"onboarding","label":tr("首次使用引导", "Getting started"),"description":"首次使用引导 新手引导 初始设置 入门 getting started setup onboarding"},
-            {"key":"runtime","label":tr("程序管理", "App"),"description":"本地命令接口 查看日志 复制日志 重启 退出 运行状态 local command interface CLI log restart exit status"}
+            {"key":"windowBehavior","label":tr("托盘与关闭", "Tray & close"),"description":"窗口行为 显示托盘图标 关闭主界面时 关闭行为 在后台运行 缩小到托盘 退出程序 show tray icon on close close behavior minimize to tray keep running background"},
+            {"key":"runtime","label":tr("重启或退出 EaClip", "Restart or quit EaClip"),"description":"程序管理 重启程序 退出程序 重启 EaClip 退出 EaClip restart EaClip quit EaClip exit"}
         ])),
         DEVICES_PAGE => (tr("跨设备", "Devices"), json!([
             {"key":"pairing","label":tr("设备发现与互传", "Device discovery and sharing"),"description":"局域网互传 设备互传 配对码 连接 附近设备 同账号设备 跨网发现 直连 手机 Alinko LAN VPN transfer pair devices connections"},
@@ -228,11 +231,24 @@ fn main_page_search_schema(id: &str) -> Option<Value> {
             {"key":"rules","label":tr("管理文本操作", "Edit text actions"),"description":"文本操作 规则 正则 替换 清理 格式 模板 text actions rules regex replace"}
         ])),
         HELP_PAGE => (tr("帮助", "Help"), json!([
-            {"key":"docs","label":tr("软件核心与使用帮助", "Project & help"),"description":"帮助 官网 文档 说明 命令 快捷键 关于 赞赏 开源 项目源码 更新记录 使用引导 常见问题 问题反馈 作者 help docs usage commands shortcuts source github feedback faq changelog"}
+            {"key":"docs","label":tr("软件核心与使用帮助", "Project & help"),"description":"帮助 官网 文档 说明 快捷键 关于 赞赏 开源 项目源码 更新记录 常见问题 问题反馈 作者 help docs usage shortcuts source github feedback faq changelog"},
+            {"key":"onboarding","label":tr("首次使用引导", "Getting started"),"description":"首次使用引导 新手引导 打开引导 初始设置 入门 getting started setup onboarding"},
+            {"key":"commands","label":tr("命令速查 · 本地命令接口", "Commands · Local command interface"),"description":"命令速查 本地命令接口 运行状态 commands local command interface CLI status"}
         ])),
         _ => return None,
     };
     Some(json!({"configLabel":label,"fields":fields}))
+}
+
+fn data_page_search_fields() -> [Value; 3] {
+    [
+        json!({"key":"maintenance", "label":tr("维护", "Maintenance"),
+            "description":tr("运行日志、查看最新日志、复制日志、重启程序", "Logs, view latest, copy logs, restart")}),
+        json!({"key":"configuration", "label":tr("数据位置", "Data location"),
+            "description":tr("打开配置文件目录", "Open configuration folder")}),
+        json!({"key":"clearHistory", "label":tr("清空历史", "Clear history"),
+            "description":tr("清空剪贴板历史、清空非置顶、清空全部记录", "Clear clipboard history, clear unpinned, clear all")}),
+    ]
 }
 
 fn super_menu_route_section(config_id: &str) -> Option<&'static str> {
@@ -476,16 +492,11 @@ fn settings_pages(host: &HostState) -> Vec<(String, String)> {
     pages.push((HELP_PAGE.into(), tr("帮助", "Help").into()));
     pages.push((UPDATE_PAGE.into(), tr("关于与更新", "Updates").into()));
     pages.splice(0..0, [
-        (HOME_PAGE.into(), tr("首页", "Home").into()),
+        (HOME_PAGE.into(), home_page_label().into()),
         (TEXT_ACTIONS_PAGE.into(), tr("文本操作", "Text actions").into()),
     ]);
     #[cfg(feature = "fusion")]
-    {
-        if let Some((_, label)) = pages.iter_mut().find(|(id,_)| id == HOME_PAGE) {
-            *label = tr("工作台", "Workspace").into();
-        }
-        pages.extend(fusion_pages::PAGES.iter().map(|p| (p.id.into(), p.title().into())));
-    }
+    pages.extend(fusion_pages::PAGES.iter().map(|p| (p.id.into(), p.title().into())));
     // Stable sort keeps linked forms beside their visible page.
     pages.sort_by_key(|(id, _)| settings_nav_order(id));
     pages
@@ -5173,6 +5184,7 @@ pub struct SettingsWindow {
     close_waiters: Vec<tokio::sync::oneshot::Sender<Result<(), String>>>,
     pending_route: Option<String>,
     pending_system_anchor: bool,
+    pending_maintenance_anchor: bool,
     super_menu_sections: SuperMenuSections,
     super_menu_actions_expanded: bool,
     text_actions_manager: bool,
@@ -5182,9 +5194,31 @@ pub struct SettingsWindow {
     hovered: HashSet<SharedString>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SettingsSection {
+    SuperMenu(&'static str),
+    WindowBehavior,
+    Maintenance,
+    GettingStarted,
+    Commands,
+}
+
+// A page-wide match should still open at the top.
+fn search_result_section(item: &SettingsSearchMatch) -> Option<SettingsSection> {
+    let keys = &item.field_keys;
+    match item.config_id.as_str() {
+        HOME_PAGE if !keys.is_empty() && keys.iter().all(|key| matches!(key.as_str(), "windowBehavior" | "runtime")) =>
+            Some(SettingsSection::WindowBehavior),
+        DATA_PAGE if keys.len() == 1 && keys.contains("maintenance") => Some(SettingsSection::Maintenance),
+        HELP_PAGE if keys.len() == 1 && keys.contains("onboarding") => Some(SettingsSection::GettingStarted),
+        HELP_PAGE if keys.len() == 1 && keys.contains("commands") => Some(SettingsSection::Commands),
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 enum SettingsLeave {
-    Select { page: String, section: Option<&'static str> },
+    Select { page: String, section: Option<SettingsSection> },
     Close { dismiss: bool },
 }
 
@@ -5445,7 +5479,7 @@ impl SettingsWindow {
             if self.page_keys_blocked(window, cx) {
                 return;
             }
-            self.cancel_super_menu_section_jump(cx);
+            self.cancel_section_jump(cx);
             let viewport = f32::from(self.scroll.bounds().size.height);
             let step = smooth_wheel::page_step(viewport);
             let delta = if down { step } else { -step };
@@ -6080,6 +6114,7 @@ impl SettingsWindow {
             close_waiters: Vec::new(),
             pending_route: None,
             pending_system_anchor,
+            pending_maintenance_anchor: false,
             super_menu_sections: SuperMenuSections::default(),
             super_menu_actions_expanded: false,
             text_actions_manager: requested_super_section == Some("text-actions"),
@@ -6419,6 +6454,11 @@ impl SettingsWindow {
         }
     }
 
+    fn cancel_section_jump(&mut self, cx: &mut Context<Self>) {
+        self.pending_maintenance_anchor = false;
+        self.cancel_super_menu_section_jump(cx);
+    }
+
     fn retire_system_request(&mut self) {
         self.pending_system_anchor = false;
         retire_system_route(&mut self.pending_route);
@@ -6535,14 +6575,7 @@ impl SettingsWindow {
                                 // Only metadata is used for the dedicated data page.
                                 if id == DATA_PAGE {
                                     if let Some(fields) = schema["fields"].as_array_mut() {
-                                        fields.extend([
-                                            json!({"key":"maintenance", "label":tr("维护", "Maintenance"),
-                                                "description":tr("运行日志、查看最新日志、复制日志、重启程序", "Logs, view latest, copy logs, restart")}),
-                                            json!({"key":"configuration", "label":tr("数据位置", "Data location"),
-                                                "description":tr("打开配置文件目录", "Open configuration folder")}),
-                                            json!({"key":"clearHistory", "label":tr("清空历史", "Clear history"),
-                                                "description":tr("清空剪贴板历史、清空非置顶、清空全部记录", "Clear clipboard history, clear unpinned, clear all")}),
-                                        ]);
+                                        fields.extend(data_page_search_fields());
                                     }
                                 }
                                 schema
@@ -6662,7 +6695,7 @@ impl SettingsWindow {
         }
         if self.search_query.set_query(query) {
             self.window_message = None;
-            self.cancel_super_menu_section_jump(cx);
+            self.cancel_section_jump(cx);
             self.scroll.set_offset(point(px(0.0), px(0.0)));
             if self.search_query.is_active() && !self.schema_complete && !self.schema_loading {
                 self.start_schema_load(window, cx);
@@ -6691,7 +6724,7 @@ impl SettingsWindow {
         }
         self.deferred_search.take_when_ready(true);
         self.search_query.clear();
-        self.cancel_super_menu_section_jump(cx);
+        self.cancel_section_jump(cx);
         self.search_input
             .update(cx, |input, cx| input.set_text(String::new(), window, cx));
         self.window_message = None;
@@ -6801,7 +6834,7 @@ impl SettingsWindow {
             if self.leave.is_none() && self.projection_allowed(cx) {
                 self.retire_system_request();
                 self.search_query.set_scope(Some(page.into()));
-                self.cancel_super_menu_section_jump(cx);
+                self.cancel_section_jump(cx);
                 self.scroll.set_offset(point(px(0.0), px(0.0)));
                 self.refresh_projection(window, cx);
             }
@@ -6811,6 +6844,10 @@ impl SettingsWindow {
     }
 
     fn navigate(&mut self, page: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate_to(page, None, window, cx);
+    }
+
+    fn navigate_to(&mut self, page: &str, section: Option<SettingsSection>, window: &mut Window, cx: &mut Context<Self>) {
         if self.closed {
             return;
         }
@@ -6833,7 +6870,7 @@ impl SettingsWindow {
         }
         let system_requested = page == SYSTEM_PAGE || page == "system";
         let text_actions_manager = page == "textAction";
-        let section = super_menu_route_section(page);
+        let section = section.or_else(|| super_menu_route_section(page).map(SettingsSection::SuperMenu));
         let page = settings_page_id(page);
         if !self.pages.iter().any(|(id, _)| id == page) {
             return;
@@ -6843,7 +6880,7 @@ impl SettingsWindow {
         }
         self.pending_system_anchor = system_requested;
         if self.active == page && self.leave.is_none() && !self.search_query.is_active() {
-            if let Some(section) = section {
+            if let Some(SettingsSection::SuperMenu(section)) = section {
                 if !self.request_super_menu_section(section, cx) {
                     return;
                 }
@@ -7084,7 +7121,7 @@ impl SettingsWindow {
         }
         match leave {
             SettingsLeave::Select { page, section } => {
-                self.text_actions_manager = section == Some("text-actions");
+                self.text_actions_manager = section == Some(SettingsSection::SuperMenu("text-actions"));
                 let category_changed = self.active != page;
                 self.reset_motion();
                 self.hydrate_cached_forms(window, cx);
@@ -7110,16 +7147,26 @@ impl SettingsWindow {
                 }
                 self.refresh_projection(window, cx);
                 self.scroll.set_offset(point(px(0.0), px(0.0)));
-                self.cancel_super_menu_section_jump(cx);
-                if let Some(section) = section {
-                    self.request_super_menu_section(section, cx);
-                    if section == "text-actions" {
-                        self.super_menu_actions_expanded = true;
+                self.cancel_section_jump(cx);
+                match section {
+                    Some(SettingsSection::SuperMenu(section)) => {
+                        self.request_super_menu_section(section, cx);
+                        if section == "text-actions" {
+                            self.super_menu_actions_expanded = true;
+                        }
                     }
+                    Some(SettingsSection::WindowBehavior) => self.scroll.scroll_to_bottom(),
+                    Some(SettingsSection::Maintenance) => self.pending_maintenance_anchor = true,
+                    Some(SettingsSection::GettingStarted | SettingsSection::Commands) => {
+                        if let Some(help) = &self.data_page {
+                            help.update(cx, |help, cx| help.show_help_result(section == Some(SettingsSection::Commands), window, cx));
+                        }
+                    }
+                    None => {}
                 }
                 self.apply_pending_route(window, cx);
                 self.maybe_scroll_to_system(cx);
-                if page == DATA_PAGE {
+                if page == DATA_PAGE && section != Some(SettingsSection::Maintenance) {
                     if let Some(focus) = self.data_page.as_ref().and_then(|page| page.read(cx).data_focus_handle(cx)) {
                         focus.focus(window);
                     }
@@ -7624,6 +7671,7 @@ impl Render for SettingsWindow {
                 );
             }
             for item in visible {
+                let section = search_result_section(item);
                 if let Some(metadata) = main_page_search_schema(&item.config_id) {
                     let target = item.config_id.clone();
                     let open_id = SharedString::from(format!("settings-open-result-{target}"));
@@ -7660,7 +7708,7 @@ impl Render for SettingsWindow {
                             }
                                 .on_hover(Self::hover_listener(open_id, cx))
                                 .child(tr("打开", "Open"))
-                                .on_click(cx.listener(move |this, _, window, cx| this.navigate(&target, window, cx)))),
+                                .on_click(cx.listener(move |this, _, window, cx| this.navigate_to(&target, section, window, cx)))),
                     );
                     continue;
                 }
@@ -7716,7 +7764,7 @@ impl Render for SettingsWindow {
                                     cursor_pointer />
                             }.on_hover(Self::hover_listener(open_data_id, cx))
                                 .child(tr("打开数据管理", "Open data settings"))
-                                .on_click(cx.listener(|this, _, window, cx| this.navigate(DATA_PAGE, window, cx)))),
+                                .on_click(cx.listener(move |this, _, window, cx| this.navigate_to(DATA_PAGE, section, window, cx)))),
                     );
                     continue;
                 }
@@ -7766,6 +7814,14 @@ impl Render for SettingsWindow {
             }
         } else if self.active == DATA_PAGE {
             if let Some(page) = &self.data_page {
+                // Storage rows appear above Maintenance after the first usage scan.
+                if self.pending_maintenance_anchor {
+                    self.scroll.scroll_to_bottom();
+                    #[cfg(feature = "fusion")]
+                    { self.pending_maintenance_anchor = page.read(cx).pending_storage_rows(); }
+                    #[cfg(not(feature = "fusion"))]
+                    { self.pending_maintenance_anchor = false; }
+                }
                 flow = flow.child(page.clone());
             }
         } else {
@@ -7783,7 +7839,9 @@ impl Render for SettingsWindow {
             flow = flow.child(self.form.clone());
             let related = match self.active.as_str() {
                 "quickPaste" => Some(("trigger", tr("修改便捷粘贴快捷键与鼠标手势", "Change the quick paste shortcut and mouse gesture"))),
-                "global" => Some((HOME_PAGE, tr("首页 · 托盘图标与关闭行为", "Home · Tray icon & closing behavior"))),
+                "global" => Some((HOME_PAGE, if cfg!(feature = "fusion") {
+                    tr("工作台 · 托盘与关闭", "Workspace · Tray & close")
+                } else { tr("首页 · 托盘与关闭", "Home · Tray & close") })),
                 "panel" => Some(("trigger", tr("修改收藏面板快捷键", "Change the Favorites panel shortcut"))),
                 _ => None,
             };
@@ -7793,7 +7851,10 @@ impl Render for SettingsWindow {
                         .text_size(px(13.)).text_color(color(&t.accent))
                         .child(label)
                         .child(svg().path(tokens.icons.get("chevron-right").cloned().unwrap_or_default()).size(px(12.)))
-                        .on_click(cx.listener(move |this, _, window, cx| this.navigate(target, window, cx)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let section = (target == HOME_PAGE).then_some(SettingsSection::WindowBehavior);
+                            this.navigate_to(target, section, window, cx);
+                        }))
                 ));
             }
             if self.active == "menu_global" {
@@ -7944,7 +8005,7 @@ impl Render for SettingsWindow {
                 always_visible: false,
             },
             std::rc::Rc::new(move |_, cx| {
-                let _ = scrollbar_owner.update(cx, |this, cx| this.cancel_super_menu_section_jump(cx));
+                let _ = scrollbar_owner.update(cx, |this, cx| this.cancel_section_jump(cx));
             }),
         );
         let full_bleed_body = full_bleed.then(|| if self.text_actions_manager {
@@ -7992,8 +8053,8 @@ impl Render for SettingsWindow {
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)
                             .smooth_wheel("settings-content", &self.scroll, cx)
-                            .on_scroll_wheel(cx.listener(|this, _, _, cx| this.cancel_super_menu_section_jump(cx)))
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.cancel_super_menu_section_jump(cx)))
+                            .on_scroll_wheel(cx.listener(|this, _, _, cx| this.cancel_section_jump(cx)))
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.cancel_section_jump(cx)))
                             .px(px(padding))
                             .pt(px(20.0))
                             .pb(px(s.content_padding_y))
@@ -8067,17 +8128,38 @@ mod tests {
             ("登录", HOME_PAGE), ("注册", HOME_PAGE), ("register", HOME_PAGE), ("Alinko", HOME_PAGE), ("sign out", HOME_PAGE),
             ("云端收藏", HOME_PAGE), ("cloud favorites", HOME_PAGE),
             ("云端编辑器", HOME_PAGE), ("cloud editor", HOME_PAGE),
-            ("本地命令接口", HOME_PAGE), ("local command interface", HOME_PAGE),
-            ("新手引导", HOME_PAGE), ("getting started", HOME_PAGE),
             ("托盘", HOME_PAGE), ("重启", HOME_PAGE), ("正则", TEXT_ACTIONS_PAGE)] {
             assert_eq!(index.matches(query, &order).first().map(|item| item.config_id.as_str()), Some(page), "{query}");
         }
         for query in ["软件核心", "项目源码", "更新记录", "常见问题", "问题反馈", "github"] {
             assert!(index.matches(query, &order).iter().any(|item| item.config_id == HELP_PAGE), "{query}");
         }
-        let commands = index.matches("命令", &order);
-        assert!(commands.iter().any(|item| item.config_id == HOME_PAGE));
-        assert!(commands.iter().any(|item| item.config_id == HELP_PAGE));
+    }
+
+    #[test]
+    fn workspace_search_routes_controls_help_and_logs_to_their_visible_sections() {
+        let mut index = SettingsSearchIndex::default();
+        let order = [HOME_PAGE, DATA_PAGE, HELP_PAGE].map(String::from);
+        for id in [HOME_PAGE, HELP_PAGE] {
+            index.upsert(id, id, &main_page_search_schema(id).unwrap());
+        }
+        index.upsert(DATA_PAGE, "Data", &json!({"fields":data_page_search_fields()}));
+        for (page, section, terms) in [
+            (HOME_PAGE, SettingsSection::WindowBehavior, ["显示托盘图标", "关闭行为", "在后台运行", "minimize to tray"]),
+            (HOME_PAGE, SettingsSection::WindowBehavior, ["重启 EaClip", "退出 EaClip", "restart EaClip", "quit EaClip"]),
+            (HELP_PAGE, SettingsSection::GettingStarted, ["新手引导", "打开引导", "首次使用引导", "getting started"]),
+            (HELP_PAGE, SettingsSection::Commands, ["命令速查", "本地命令接口", "运行状态", "local command interface"]),
+            (DATA_PAGE, SettingsSection::Maintenance, ["查看日志", "复制日志", "view log", "copy log"]),
+        ] {
+            for query in terms {
+                let hits = index.matches(query, &order);
+                assert_eq!(hits.len(), 1, "{query}");
+                assert_eq!(hits[0].config_id, page, "{query}");
+                assert_eq!(search_result_section(&hits[0]), Some(section), "{query}");
+            }
+        }
+        assert_eq!(index.matches("托盘", &order)[0].label, home_page_label());
+        assert_eq!(search_result_section(&index.matches(home_page_label(), &order)[0]), None);
     }
 
     #[test]

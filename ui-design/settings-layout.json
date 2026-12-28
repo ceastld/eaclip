@@ -57,6 +57,7 @@
     ]
   },
   "terms": {
+    "maintenance": {"aliases": "运行日志 查看日志 查看最新日志 复制日志 logs view log view latest log copy log"},
     "MaxItemSize": {"label": ["历史记录上限", "History limit"], "aliases": "历史记录上限 最多保存 历史条数 保存条数 保留条数 历史数量 条数限制 容量 history size retention"},
     "BlackList": {"label": ["忽略这些应用（黑名单）", "Ignore copies from these apps"], "aliases": "排除应用 忽略程序 不记录 排除进程 不收集 blacklist exclude apps"},
     "MaskSensitiveText": {"label": ["遮挡收藏中的疑似密码和密钥", "Mask passwords and keys in favorites"], "aliases": "隐私 保护密码 隐藏密码 收藏遮挡 模糊 打码 password blur"},

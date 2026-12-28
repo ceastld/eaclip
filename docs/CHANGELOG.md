@@ -8,6 +8,11 @@
 
 0.34.7 在安装升级验证中发现兼容性问题，未公开发布。
 
+## [EaClip 0.34.10](https://github.com/ceastld/eaclip/releases/tag/rust-v0.34.10)
+
+- 工作台直接显示「托盘与关闭」。在设置中搜索首次使用引导、本地命令接口或日志，可直接定位到对应功能。
+- 单击贴图中自动识别出的文字后，不再出现常驻的「敏感文字」按钮，按一次 Esc 即可关闭贴图。
+
 ## [EaClip 0.34.9](https://github.com/ceastld/eaclip/releases/tag/rust-v0.34.9)
 
 - OCR 运行库、模型和字典按需下载并校验，优先 CNB，精简安装包和便携包。

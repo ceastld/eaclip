@@ -67,6 +67,11 @@ fn snapshot(root: String) -> StorageState {
 }
 
 impl ManagementPage {
+    pub(crate) fn pending_storage_rows(&self) -> bool {
+        self.loading || self.storage.loading
+            || self.paths["dataRoot"].as_str().unwrap_or_default() != self.storage.root
+    }
+
     pub(super) fn load_usage(&mut self, force: bool, cx: &mut Context<Self>) {
         let root = string(&self.paths, "dataRoot");
         if self.loading

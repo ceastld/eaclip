@@ -218,6 +218,84 @@ async fn fresh_with_fixture(
     pause(cx).await;
     Ok((pin, input))
 }
+async fn auto_ocr_click_regression(
+    pin: WindowHandle<PinView>,
+    input: Input,
+    cx: &mut AsyncApp,
+) -> Result<()> {
+    use crate::recognition::{RecognizedLine, RecognizedText};
+    let body = "abcd";
+    let point = pin
+        .update(cx, |v, w, cx| {
+            v.install_auto_ocr_for_smoke(
+                RecognizedText {
+                    text: body.into(),
+                    regions: vec![],
+                    words: vec![],
+                    lines: vec![RecognizedLine {
+                        text: body.into(),
+                        rect: Some(crate::geometry::Rect {
+                            x: 100,
+                            y: 100,
+                            width: 200,
+                            height: 40,
+                        }),
+                        horizontal_direction: Default::default(),
+                        geometry: None,
+                        graphemes: None,
+                    }],
+                },
+                cx,
+            );
+            cx.notify();
+            let viewport = v.content_viewport(w);
+            move |x| {
+                let p = viewport.window_point(crate::annotation::Point { x, y: 120. });
+                (p.x.round() as u32, p.y.round() as u32)
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    pause(cx).await;
+    input.drag(point(105.), point(295.));
+    pause(cx).await;
+    if !pin
+        .update(cx, |v, _, _| v.selected_text().as_deref() == Some(body))
+        .map_err(|e| e.to_string())?
+    {
+        return Err("自动识别后无法直接拖选文字".into());
+    }
+    input.key(0x1b);
+    pause(cx).await;
+    let text_mode = |cx: &mut AsyncApp| {
+        pin.update(cx, |v, _, _| v.text_mode)
+            .map_err(|e| e.to_string())
+    };
+    if text_mode(cx)? {
+        return Err("拖选后 Esc 未退出选字".into());
+    }
+    input.key(0x45); // E
+    pause(cx).await;
+    if !text_mode(cx)? {
+        return Err("E 未能主动进入选字模式".into());
+    }
+    input.key(0x1b);
+    pause(cx).await;
+    input.drag(point(210.), point(210.));
+    pause(cx).await;
+    if text_mode(cx)? {
+        return Err("单击自动识别的文字误入选字模式".into());
+    }
+    // 交给下方已有的单次 Esc 关闭和 HWND 回收检查。
+    Ok(())
+}
+#[test]
+#[cfg(any(debug_assertions, feature = "smoke-tests"))]
+#[ignore = "单独运行隔离的原生贴图窗口，向自有 HWND 投递鼠标和 Esc"]
+fn native_pin_escape_after_auto_ocr_click() {
+    std::env::set_var("RUSTSHOT_PIN_SMOKE_CASE", "details");
+    std::env::set_var("RUSTSHOT_PIN_DETAILS_ONLY_ESCAPE", "1");
+    crate::run_pin("--pin-smoke").unwrap();
+}
 async fn escape_regression(cx: &mut AsyncApp) -> Result<()> {
     for (expanded, toolbar_focus, label) in [
         (true, false, "expanded_pin"),
@@ -234,6 +312,7 @@ async fn escape_regression(cx: &mut AsyncApp) -> Result<()> {
             {
                 return Err("Esc 验收未收起工具栏".into());
             }
+            auto_ocr_click_regression(pin, input, cx).await?;
         } else if !toolbar_focus {
             bar.key(0x31);
             pause(cx).await;
