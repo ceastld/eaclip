@@ -9,6 +9,8 @@
 
 本地补丁：
 
+- `gpui/src/platform/mac/{events,window,platform}.rs` 适配本仓扩展的修饰键事件和光标类型。macOS 继续按修饰键与大写锁定状态去重，不填 Windows 物理键码。移动使用张开的手形，Windows 自定义光标句柄回退到系统箭头。
+
 - `gpui/src/elements/text.rs` 配合 `gpui/src/text_system/line_wrapper.rs`，对同时指定折行、行数上限和省略号的文本，按实际换行位置和字形宽度裁切末行。原始逻辑行仍用于隐私遮挡。
 
 - `gpui/src/text_system/line.rs` 和 `gpui/src/elements/text.rs` 提供可选的文字绘制遮挡。`TextStyle::mask_sensitive_text` 默认关闭，应用在剪贴板与收藏内容区域通过同名 `Styled` 方法显式启用。应用按原始逻辑行给出 UTF-8 字节范围，绘制时将同一可见行内连续的敏感字形合并为柔和模糊带，使用既有阴影模糊绘制。敏感原字形跳过绘制，截断显示使用原行识别，测量、选区、字节偏移和输入内容沿用原布局。可编辑控件通过 `ShapedLine::paint_with_text_mask` 跳过遮挡。

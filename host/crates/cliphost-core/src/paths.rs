@@ -8,6 +8,11 @@ use thiserror::Error;
 pub(crate) mod data_bootstrap;
 
 pub const DATA_ROOT_ENV: &str = "BETTERCLIP_TAURI_DATA_ROOT";
+pub(crate) const DEFAULT_ROOT_ERROR: &str = if cfg!(target_os = "macos") {
+    "无法确定有效的 macOS 用户主目录。"
+} else {
+    "LOCALAPPDATA is not set"
+};
 pub const API_PORT_ENV: &str = "INTELLITOOLS_CLIPHOST_TAURI_PORT";
 pub const HEALTH_SERVICE_ID: &str = "intellitools-cliphost-tauri";
 pub const DEFAULT_API_PORT: u16 = 28965;
@@ -49,7 +54,7 @@ pub fn resolve_legacy_dev_rpc_port(api_listen_port: u16) -> u16 {
 
 #[derive(Debug, Error)]
 pub enum PathsError {
-    #[error("LOCALAPPDATA is not set")]
+    #[error("{}", DEFAULT_ROOT_ERROR)]
     NoLocalAppData,
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
@@ -77,6 +82,14 @@ pub struct AppPaths {
     pub image_thumbnails: PathBuf,
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn macos_data_root(home: &Path, debug: bool) -> Option<PathBuf> {
+    home.is_absolute().then(|| {
+        home.join("Library/Application Support")
+            .join(if debug { "EaClip Dev" } else { "EaClip" })
+    })
+}
+
 impl AppPaths {
     pub fn is_data_fallback(&self) -> bool {
         self.fallback_from.is_some()
@@ -89,7 +102,14 @@ impl AppPaths {
     }
 
     pub fn default_sidecar_dir() -> Option<PathBuf> {
-        std::env::var_os("LOCALAPPDATA").map(|local| PathBuf::from(local).join(PRODUCT_FOLDER))
+        #[cfg(target_os = "macos")]
+        {
+            macos_data_root(&std::env::home_dir()?, cfg!(debug_assertions))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            std::env::var_os("LOCALAPPDATA").map(|local| PathBuf::from(local).join(PRODUCT_FOLDER))
+        }
     }
 
     pub fn sidecar_file_path() -> Option<PathBuf> {
@@ -125,6 +145,17 @@ impl AppPaths {
     }
 
     pub fn ensure(&self) -> Result<(), PathsError> {
+        // Explicit --data-root paths can bypass normal startup discovery.
+        #[cfg(target_os = "macos")]
+        {
+            let checked = crate::data_location::DataLocation::from_environment()
+                .normalize_root(&self.data_root)
+                .map_err(PathsError::InvalidRoot)?;
+            // A symlink followed by ".." may lead elsewhere on disk.
+            if checked != self.data_root {
+                return Err(PathsError::InvalidRoot("请使用不含 .. 的绝对数据路径。".into()));
+            }
+        }
         fs::create_dir_all(&self.data_root)?;
         fs::create_dir_all(&self.blobs)?;
         fs::create_dir_all(&self.image_library)?;
@@ -298,6 +329,18 @@ fn read_data_root_sidecar(default_root: &std::path::Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn macos_data_roots_require_an_absolute_home_and_separate_debug_data() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("用户");
+        let support = home.join("Library/Application Support");
+        assert_eq!(macos_data_root(&home, false), Some(support.join("EaClip")));
+        assert_eq!(macos_data_root(&home, true), Some(support.join("EaClip Dev")));
+        assert_eq!(macos_data_root(Path::new("relative"), false), None);
+        assert_eq!(macos_data_root(Path::new(""), true), None);
+        assert!(!home.exists());
+    }
 
     #[test]
     fn isolated_root_is_not_csharp_userdata() {

@@ -32,6 +32,58 @@ fn pointer(path: &Path, value: serde_json::Value) {
     fs::write(path, value.to_string()).unwrap();
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_bootstrap_keeps_windows_libraries_out_of_startup_and_settings() {
+    let (dir, mut location, sources) = fixture();
+    location.legacy_sources = None;
+    let default = dir.path().join("LocalAppData/EaClip Dev");
+    location.default_root = Some(default.clone());
+    database(sources.csharp_default.as_ref().unwrap(), b"legacy");
+    pointer(
+        sources.csharp_sidecar.as_ref().unwrap(),
+        json!({"invalid":true}),
+    );
+    assert_eq!(location.resolve().unwrap(), default);
+    assert_eq!(location.legacy_data_root(None).unwrap(), None);
+
+    location.default_root = None;
+    assert!(location.resolve().unwrap_err().contains("主目录"));
+    let isolated = dir.path().join("isolated");
+    location.environment_override = Some(isolated.to_string_lossy().into_owned());
+    assert_eq!(location.resolve().unwrap(), isolated);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_bootstrap_protects_the_entire_application_bundle() {
+    let (dir, mut location, _) = fixture();
+    let bundle = dir.path().join("EaClip.app");
+    let resources = bundle.join("Contents/Resources");
+    fs::create_dir_all(&resources).unwrap();
+    location.program_directory = Some(bundle.join("Contents/MacOS"));
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&resources, &alias).unwrap();
+    for root in [bundle, resources.join("data"), alias.join("data")] {
+        assert!(location
+            .normalize_root(&root)
+            .unwrap_err()
+            .contains("应用包"));
+        assert!(crate::paths::AppPaths::from_data_root(root)
+            .ensure()
+            .is_err());
+    }
+    assert!(
+        crate::paths::AppPaths::from_data_root(alias.join("../data"))
+            .ensure()
+            .is_err()
+    );
+    assert!(!resources.join("data").exists());
+    assert!(location
+        .normalize_root(&dir.path().join("EaClip.app-data"))
+        .is_ok());
+}
+
 #[test]
 fn bootstrap_prefers_release_custom_root_over_other_legacy_roots() {
     let (dir, location, sources) = fixture();

@@ -15,6 +15,11 @@ pub(crate) struct LegacyDataSources {
 
 impl LegacyDataSources {
     pub fn from_default_root(default_root: &Path) -> Result<Self, String> {
+        // macOS has no C#/WPF predecessor. Never probe a neighboring BetterClip
+        // folder or adopt a Windows BETTERCLIP_DATA_ROOT on first launch.
+        if cfg!(target_os = "macos") {
+            return Ok(Self::default());
+        }
         let local_app = default_root.parent().ok_or("数据位置配置目录无父目录。")?;
         Ok(Self {
             environment_override: std::env::var("BETTERCLIP_DATA_ROOT")

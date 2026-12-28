@@ -121,6 +121,7 @@ impl PlatformInput {
                 NSEventType::NSFlagsChanged => {
                     Some(Self::ModifiersChanged(ModifiersChangedEvent {
                         modifiers: read_modifiers(native_event),
+                        physical_key: None,
                         capslock: Capslock {
                             on: native_event
                                 .modifierFlags()
