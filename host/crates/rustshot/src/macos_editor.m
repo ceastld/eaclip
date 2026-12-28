@@ -18,7 +18,7 @@ static NSRect rseRect(RSEFrame f) { return NSMakeRect(f.x, f.y, f.width, f.heigh
 static const NSUInteger rseLimit = 64 * 1024 * 1024;
 typedef NS_ENUM(NSInteger, RSETool) {
     RSESelect, RSEPen, RSEHighlight, RSELine, RSEArrow, RSEBox, RSEOval, RSEText,
-    RSENumber, RSEMosaic, RSECover, RSEColour, RSEWeight, RSEUndo, RSERedo,
+    RSENumber, RSEMosaic, RSECover, RSEPicker, RSEColour, RSEWeight, RSEUndo, RSERedo,
     RSERecognize, RSECode, RSEPin, RSESave, RSECopy, RSECancel
 };
 
@@ -211,6 +211,7 @@ static id rseDecode(NSData *bytes) {
 @property(strong) NSView *bar;
 @property(strong) NSTextField *hint;
 @property(strong) NSArray<NSColor *> *palette;
+@property(strong) NSColor *sample;
 @property NSUInteger colourIndex, weightIndex;
 @property NSRect selection, previous;
 @property NSPoint anchor;
@@ -325,7 +326,9 @@ static BOOL rseCopyString(NSString *text) {
         @[@"rectangle", @"方框", @"矩形"], @[@"circle", @"圆形", @"椭圆"],
         @[@"textformat", @"文字", @"添加文字"], @[@"1.circle", @"序号", @"连续编号"],
         @[@"square.grid.3x3.fill", @"马赛克", @"马赛克（隐私内容请用实心遮盖）"],
-        @[@"rectangle.fill", @"遮盖", @"实心遮盖"], @[@"circle.fill", @"颜色", @"切换颜色"],
+        @[@"rectangle.fill", @"遮盖", @"实心遮盖"],
+        @[@"eyedropper", @"取色", @"取原图像素，双击复制色值"],
+        @[@"circle.fill", @"颜色", @"切换颜色"],
         @[@"", @"粗细", @"切换粗细"], @[@"arrow.uturn.backward", @"撤销", @"撤销 ⌘Z"],
         @[@"arrow.uturn.forward", @"重做", @"重做 ⇧⌘Z"],
         @[@"text.viewfinder", @"识字", @"识别中英文"], @[@"qrcode.viewfinder", @"扫码", @"识别二维码和条形码"],
@@ -385,7 +388,7 @@ static BOOL rseCopyString(NSString *text) {
         button.enabled = !self.working && (i == RSECancel || i == RSESelect || valid);
         if (i == RSEUndo) button.enabled &= self.marks.count != 0;
         if (i == RSERedo) button.enabled &= self.undone.count != 0;
-        button.contentTintColor = i == RSEColour ? self.palette[self.colourIndex] :
+        button.contentTintColor = i == RSEColour ? (self.sample ?: self.palette[self.colourIndex]) :
             (i == self.tool || i == RSECopy ? NSColor.systemTealColor : NSColor.whiteColor);
         if (i == RSEWeight) button.title = [NSString stringWithFormat:@"%.0f px", self.weight];
     }
@@ -410,7 +413,7 @@ static BOOL rseCopyString(NSString *text) {
     CGContextRestoreGState(c);
     NSRect s = self.screenSelection;
     NSBezierPath *outside = [NSBezierPath bezierPathWithRect:b];
-    outside.windingRule = NSEvenOddWindingRule;
+    outside.windingRule = NSWindingRuleEvenOdd;
     if (!NSIsEmptyRect(s)) [outside appendBezierPathWithRect:s];
     [[NSColor colorWithWhite:0 alpha:.42] setFill];
     [outside fill];
@@ -455,11 +458,35 @@ static BOOL rseCopyString(NSString *text) {
         return;
     }
     if (!NSPointInRect(p,s)) return;
+    if (self.tool == RSEPicker) {
+        CGPoint origin = CGPointMake(floor(p.x),floor(p.y));
+        CGImageRef pixel = CGImageCreateWithImageInRect((__bridge CGImageRef)self.source,
+                                                       (CGRect){origin, {1,1}});
+        if (!pixel) return;
+        CGContextRef one = rseBitmap(1,1);
+        if (one) {
+            CGContextDrawImage(one,CGRectMake(0,0,1,1),pixel);
+            const uint8_t *rgba = CGBitmapContextGetData(one);
+            int a = MAX(1,rgba[3]);
+            int r = MIN(255,(rgba[0]*255 + a/2)/a);
+            int g = MIN(255,(rgba[1]*255 + a/2)/a);
+            int b = MIN(255,(rgba[2]*255 + a/2)/a);
+            self.sample = [NSColor colorWithSRGBRed:r/255.0 green:g/255.0 blue:b/255.0 alpha:1];
+            [self refresh];
+            NSString *hex = [NSString stringWithFormat:@"#%02X%02X%02X",r,g,b];
+            BOOL copied = event.clickCount == 2 && rseCopyString(hex);
+            self.hint.stringValue = [NSString stringWithFormat:@"%.0f, %.0f    %@    RGB (%d, %d, %d)    %@",
+                origin.x,origin.y,hex,r,g,b,copied ? @"已复制" : @"双击复制色值"];
+            CGContextRelease(one);
+        }
+        CGImageRelease(pixel);
+        return;
+    }
     if (self.marks.count >= 256) { self.hint.stringValue = @"标注已达上限，请先保存。"; return; }
     RSEMark *mark = [RSEMark new];
     mark.tool = self.tool;
     mark.weight = self.weight;
-    mark.colour = self.palette[self.colourIndex];
+    mark.colour = self.sample ?: self.palette[self.colourIndex];
     mark.start = mark.end = p;
     if (self.tool == RSEText) {
         NSAlert *alert = [NSAlert new];
@@ -637,7 +664,10 @@ static BOOL rseCopyString(NSString *text) {
         case RSERedo:
             if (self.undone.count) { [self.marks addObject:self.undone.lastObject]; [self.undone removeLastObject]; }
             break;
-        case RSEColour: self.colourIndex = (self.colourIndex + 1) % self.palette.count; break;
+        case RSEColour:
+            self.sample = nil;
+            self.colourIndex = (self.colourIndex + 1) % self.palette.count;
+            break;
         case RSEWeight: self.weightIndex = (self.weightIndex + 1) % 4; break;
         case RSECopy: case RSESave: case RSEPin: case RSERecognize: case RSECode:
             [self exportTool:tool];
@@ -666,6 +696,12 @@ static BOOL rseCopyString(NSString *text) {
         case 53: [self invoke:RSECancel]; break;
         case 36: case 76: [self invoke:RSECopy]; break;
         case 51: [self invoke:RSEUndo]; break;
+        case 49:
+            if (!self.selecting && !self.draft) {
+                self.bar.hidden = !self.bar.hidden;
+                self.hint.hidden = self.bar.hidden;
+            }
+            break;
         default: [super keyDown:event];
     }
 }
@@ -822,3 +858,56 @@ bool rustshot_macos_editor_test(void) {
                   && !rseDecode([@"invalid" dataUsingEncoding:NSUTF8StringEncoding]);
     }
 }
+
+#ifdef RUSTSHOT_SMOKE
+// AppKit requires the real process main thread. Exercise the production canvas
+// offscreen without ordering a window, asking for permissions or touching a board.
+int rustshot_macos_canvas_smoke(void) {
+    if (!NSThread.isMainThread) return 1;
+    @autoreleasepool {
+        @try {
+            [NSApplication sharedApplication];
+            CGContextRef ctx = rseBitmap(640,480);
+            if (!ctx) return 2;
+            CGContextSetRGBFillColor(ctx,1,1,1,1);
+            CGContextFillRect(ctx,CGRectMake(0,0,640,480));
+            id source = CFBridgingRelease(CGBitmapContextCreateImage(ctx));
+            CGContextRelease(ctx);
+            RSECanvas *canvas = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,880,600)];
+            canvas.source = source;
+            [canvas configure];
+            [canvas layoutSubtreeIfNeeded];
+            if (canvas.bar.subviews.count != RSECancel+1 || NSIsEmptyRect(canvas.frameForImage)) return 3;
+            for (NSButton *button in canvas.bar.subviews) {
+                if (!NSContainsRect(canvas.bar.bounds,button.frame)) return 4;
+                if (button.tag >= RSEColour) continue;
+                [canvas press:button];
+                if (canvas.tool != button.tag) return 5;
+            }
+            canvas.selection = NSMakeRect(10,20,380,300);
+            for (NSInteger tool = RSEPen; tool <= RSECover; tool++) {
+                RSEMark *m = [RSEMark new];
+                m.tool = tool;
+                m.start = NSMakePoint(20+tool*10,40+tool*6);
+                m.end = NSMakePoint(240,200);
+                m.weight = 4;
+                m.label = tool == RSENumber ? @"1" : @"测试 EaClip";
+                m.colour = NSColor.systemRedColor;
+                [canvas commit:m];
+            }
+            [canvas invoke:RSEUndo];
+            if (canvas.undone.count != 1) return 6;
+            [canvas invoke:RSERedo];
+            if (canvas.marks.count != RSECover || canvas.undone.count) return 7;
+            id pixels = rseRender((__bridge CGImageRef)source,canvas.selection,canvas.marks);
+            id decoded = rseDecode(rseEncode(pixels));
+            if (!decoded || CGImageGetWidth((__bridge CGImageRef)decoded) != 380 ||
+                CGImageGetHeight((__bridge CGImageRef)decoded) != 300) return 8;
+            return 0;
+        } @catch (NSException *error) {
+            NSLog(@"Offscreen canvas failed: %@ %@", error.name, error.reason);
+            return 9;
+        }
+    }
+}
+#endif

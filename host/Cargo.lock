@@ -1159,6 +1159,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "blake3",
+ "cc",
  "chrono",
  "cliphost-core",
  "cliphost-http",

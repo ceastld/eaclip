@@ -72,6 +72,7 @@ def build(binary, output, version, run=subprocess.run):
             "CFBundlePackageType": "APPL", "CFBundleExecutable": exe.name,
             "CFBundleShortVersionString": version, "CFBundleVersion": "1",
             "LSMinimumSystemVersion": "15.0", "NSHighResolutionCapable": True,
+            "NSAudioCaptureUsageDescription": "仅在录屏时勾选系统音频后，EaClip 才将系统声音写入录制文件。",
         }))
         run(["/usr/bin/plutil", "-lint", plist], check=True)
         run(["/usr/bin/lipo", exe, "-verify_arch", "arm64"], check=True)

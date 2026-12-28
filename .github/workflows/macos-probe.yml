@@ -37,6 +37,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Check native Apple Silicon toolchain
         run: |
           sw_vers
@@ -50,7 +54,8 @@ jobs:
       - name: Compile AppKit integrations against the runner SDK
         run: |
           xcrun clang -fsyntax-only -fobjc-arc -fblocks -Werror=implicit-function-declaration \
-            crates/cliphost-core/src/macos_clipboard*.m crates/rustshot/src/macos_*.m
+            crates/cliphost-core/src/macos_clipboard*.m crates/rustshot/src/macos_*.m \
+            crates/cliphost-gpui/src/macos_status.m
 
       - name: Require native fonts and the embedded capture engine in the default build
         id: features
@@ -73,15 +78,18 @@ jobs:
           grep -F 'synthetic_png_decodes_without_reading_the_desktop_or_pasteboard ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'encoder_sizes_are_even_and_native_when_supported ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'synthetic_video_survives_exclusive_publication_without_overwrite ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'imageio_exports_pngs_and_animated_gif_from_synthetic_inputs ... ok' "$RUNNER_TEMP/rustshot.txt"
+
+      - name: Exercise the offscreen AppKit editor on the main thread
+        if: ${{ !cancelled() && steps.features.outcome == 'success' }}
+        run: cargo run --locked -p rustshot --example macos_workspace --features embedded-host,smoke-tests
 
       - name: Check core without opening the clipboard
         id: core
-        if: ${{ !cancelled() && steps.features.outcome == 'success' }}
         run: cargo check --locked -p cliphost-core --lib
 
       - name: Verify Metal compiler and linker
         id: metal
-        if: ${{ !cancelled() && steps.features.outcome == 'success' }}
         run: |
           cd "$RUNNER_TEMP"
           cat > probe.metal <<'METAL'
@@ -117,7 +125,8 @@ jobs:
         id: bundle
         if: ${{ !cancelled() && steps.link.outcome == 'success' }}
         run: |
-          python3 -B -m unittest discover -s scripts -p test_macos_dev_bundle.py
+          python3 -B -m unittest discover -s scripts -p 'test_macos*py'
+          python3 -B scripts/macos_release_bundle.py --dry-run --build-number 1 --format dmg --notarize
           version=$(cargo metadata --no-deps --locked --format-version 1 | python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "cliphost-gpui"))')
           python3 scripts/macos_dev_bundle.py --binary target/debug/cliphost-gpui \
             --version "$version" --output "$RUNNER_TEMP/EaClip Dev.app"

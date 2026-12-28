@@ -2,6 +2,14 @@
 //! window navigation. The view retains focus, IME, popup and session guards.
 //! Apply each returned state before processing the next queued key.
 
+pub(crate) fn shortcut_modifier(modifiers: &gpui::Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        modifiers.platform
+    } else {
+        modifiers.control
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     Left,

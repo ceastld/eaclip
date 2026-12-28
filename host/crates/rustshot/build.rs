@@ -3,11 +3,15 @@ fn main() {
     #[cfg(target_os = "macos")]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         let mut build = cc::Build::new();
+        if std::env::var_os("CARGO_FEATURE_SMOKE_TESTS").is_some() {
+            build.define("RUSTSHOT_SMOKE", None);
+        }
         for source in [
             "src/macos_capture.m",
             "src/macos_editor.m",
             "src/macos_pin.m",
             "src/macos_record.m",
+            "src/macos_image_tools.m",
         ] {
             println!("cargo:rerun-if-changed={source}");
             build.file(source);

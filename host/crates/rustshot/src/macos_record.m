@@ -91,22 +91,35 @@ static bool hasVideo(NSURL *url) {
     [asset loadTracksWithMediaType:AVMediaTypeVideo
         completionHandler:^(NSArray<AVAssetTrack *> *tracks, NSError *error) {
             if (!error && tracks.count) {
-                AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:NULL];
+                NSError *readError = nil;
+                AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&readError];
+                NSDictionary *decoded = @{
+                    (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)
+                };
                 AVAssetReaderTrackOutput *output =
                     [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:tracks.firstObject
-                                                               outputSettings:nil];
+                                                               outputSettings:decoded];
+                output.alwaysCopiesSampleData = NO;
                 if ([reader canAddOutput:output]) {
                     [reader addOutput:output];
                     if ([reader startReading]) {
-                        CMSampleBufferRef sample = [output copyNextSampleBuffer];
-                        if (sample) {
-                            valid = CMSampleBufferGetNumSamples(sample) > 0 &&
-                                    CMSampleBufferGetTotalSampleSize(sample) > 0;
+                        // Track edits may precede the first visible frame. Verify
+                        // decoded pixels instead of assuming the first packet
+                        // has a nonempty compressed sample-size table.
+                        for (int i = 0; i < 32 && !valid; i++) {
+                            CMSampleBufferRef sample = [output copyNextSampleBuffer];
+                            if (!sample) break;
+                            CVPixelBufferRef frame = CMSampleBufferGetImageBuffer(sample);
+                            valid = frame && CVPixelBufferGetWidth(frame) && CVPixelBufferGetHeight(frame);
                             CFRelease(sample);
                         }
-                        [reader cancelReading];
+                        if (reader.status == AVAssetReaderStatusReading) [reader cancelReading];
                     }
                 }
+                if (!valid) NSLog(@"EaClip movie validation failed (reader %ld, code %ld)",
+                    (long)reader.status, (long)(reader.error ?: readError).code);
+            } else {
+                NSLog(@"EaClip movie has no video track (code %ld)", (long)error.code);
             }
             dispatch_semaphore_signal(done);
         }];
@@ -335,7 +348,7 @@ int rustshot_movie_finish(void *handle, bool cancel, bool detached) {
 // User-initiated UI. Only the system save panel and the status menu touch
 // AppKit. The controller remains busy until the encoder and file are closed.
 API_AVAILABLE(macos(15.0))
-@interface EaClipRecordMenu : NSObject
+@interface EaClipRecordMenu : NSObject <NSOpenSavePanelDelegate>
 - (void)chooseOutput:(uint32_t)displayID;
 - (void)stop:(id)sender;
 @end
@@ -459,29 +472,65 @@ static atomic_bool interactiveBusy;
     });
 }
 
+- (BOOL)panel:(id)sender validateURL:(NSURL *)url error:(NSError **)error {
+    struct stat info;
+    if (lstat(url.fileSystemRepresentation, &info) && errno == ENOENT) return YES;
+    if (error) {
+        *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteFileExistsError
+            userInfo:@{NSLocalizedDescriptionKey: @"请选择尚未使用的文件名，录屏不会替换已有文件。"}];
+    }
+    return NO;
+}
+
 - (void)chooseOutput:(uint32_t)displayID {
     _panel = [NSSavePanel savePanel];
     _panel.title = @"录制屏幕";
     _panel.prompt = @"开始录屏";
     _panel.allowedContentTypes = @[[UTType typeWithFilenameExtension:@"mp4"]];
     _panel.canCreateDirectories = YES;
+    _panel.delegate = self;
     NSDateFormatter *format = [NSDateFormatter new];
     format.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
     format.dateFormat = @"yyyyMMdd-HHmmss";
     _panel.nameFieldStringValue = [NSString stringWithFormat:@"EaClip-%@.mp4",
                                    [format stringFromDate:NSDate.date]];
+    NSView *options = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 360, 68)];
+    NSTextField *label = [NSTextField labelWithString:@"显示器"];
+    [label sizeToFit];
+    [label setFrameOrigin:NSMakePoint(0, 40)];
+    [options addSubview:label];
+    NSPopUpButton *screens = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(58, 34, 302, 28)
+                                                         pullsDown:NO];
+    if (!displayID) displayID = CGMainDisplayID();
+    NSInteger selected = -1;
+    for (NSScreen *screen in NSScreen.screens) {
+        NSNumber *number = screen.deviceDescription[@"NSScreenNumber"];
+        if (!number.unsignedIntValue) continue;
+        NSInteger index = screens.numberOfItems;
+        [screens addItemWithTitle:[NSString stringWithFormat:@"%ld · %@", (long)index + 1,
+                                   screen.localizedName]];
+        screens.lastItem.representedObject = number;
+        if (number.unsignedIntValue == displayID) selected = index;
+    }
+    [screens selectItemAtIndex:selected];
+    [options addSubview:screens];
     NSButton *audio = [NSButton checkboxWithTitle:@"录制系统音频（不录麦克风）" target:nil action:nil];
     audio.state = NSControlStateValueOff;
     [audio sizeToFit];
-    _panel.accessoryView = audio;
+    [audio setFrameOrigin:NSMakePoint(62, 6)];
+    [options addSubview:audio];
+    _panel.accessoryView = options;
     [_panel beginWithCompletionHandler:^(NSModalResponse result) {
         NSURL *target = self->_panel.URL;
+        NSNumber *selectedDisplay = screens.selectedItem.representedObject;
         self->_panel = nil;
         if (result != NSModalResponseOK || !target) {
             self->_cancelled = YES;
             [self complete:MovieOK];
+        } else if (!selectedDisplay.unsignedIntValue) {
+            [self complete:MovieDisplay];
         } else {
-            [self launch:displayID url:target audio:audio.state == NSControlStateValueOn];
+            [self launch:selectedDisplay.unsignedIntValue url:target audio:audio.state == NSControlStateValueOn];
         }
     }];
 }
@@ -509,13 +558,14 @@ int rustshot_movie_interactive(bool start, uint32_t displayID) {
     }
 }
 
-// Isolated integration fixture: encode two generated frames with AVFoundation.
+// A full second of generated frames exercises delayed H.264 encoders too.
 // No display, microphone, screen permission or user's files are involved.
 static int writeSyntheticMovie(NSURL *url) {
     AVAssetWriter *writer = [[AVAssetWriter alloc] initWithURL:url
                                                      fileType:AVFileTypeMPEG4 error:NULL];
     NSDictionary *settings = @{ AVVideoCodecKey: AVVideoCodecTypeH264,
-                                AVVideoWidthKey: @64, AVVideoHeightKey: @64 };
+                                AVVideoWidthKey: @320, AVVideoHeightKey: @180,
+                                AVVideoCompressionPropertiesKey: @{AVVideoAllowFrameReorderingKey: @NO} };
     AVAssetWriterInput *input = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
                                                                   outputSettings:settings];
     AVAssetWriterInputPixelBufferAdaptor *adaptor =
@@ -525,9 +575,9 @@ static int writeSyntheticMovie(NSURL *url) {
     [writer addInput:input];
     if (![writer startWriting]) return MovieCodec;
     [writer startSessionAtSourceTime:kCMTimeZero];
-    for (int frame = 0; frame < 2; ++frame) {
+    for (int frame = 0; frame < 30; ++frame) {
         CVPixelBufferRef pixels = NULL;
-        if (CVPixelBufferCreate(NULL, 64, 64, kCVPixelFormatType_32BGRA, NULL, &pixels) != kCVReturnSuccess) {
+        if (CVPixelBufferCreate(NULL, 320, 180, kCVPixelFormatType_32BGRA, NULL, &pixels) != kCVReturnSuccess) {
             [writer cancelWriting];
             return MovieFailed;
         }
@@ -536,7 +586,7 @@ static int writeSyntheticMovie(NSURL *url) {
             [writer cancelWriting];
             return MovieFailed;
         }
-        memset(CVPixelBufferGetBaseAddress(pixels), frame ? 255 : 0, CVPixelBufferGetDataSize(pixels));
+        memset(CVPixelBufferGetBaseAddress(pixels), 8*frame, CVPixelBufferGetDataSize(pixels));
         CVPixelBufferUnlockBaseAddress(pixels, 0);
         for (int i = 0; i < 200 && !input.readyForMoreMediaData; ++i) usleep(10000);
         BOOL ok = input.readyForMoreMediaData &&
@@ -547,7 +597,7 @@ static int writeSyntheticMovie(NSURL *url) {
             return MovieFailed;
         }
     }
-    [writer endSessionAtSourceTime:CMTimeMake(2, 30)];
+    [writer endSessionAtSourceTime:CMTimeMake(30, 30)];
     [input markAsFinished];
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     [writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];

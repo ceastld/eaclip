@@ -27,5 +27,8 @@ pub mod macos_pin;
 pub mod macos_record;
 
 #[cfg(target_os = "macos")]
+pub mod macos_image_tools;
+
+#[cfg(target_os = "macos")]
 #[path = "image_tool_geometry.rs"]
 mod image_tool_geometry;

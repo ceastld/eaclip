@@ -121,6 +121,14 @@ pub fn open_file() -> Result<(), EditorError> {
     check(unsafe { rustshot_macos_editor_open(false) })
 }
 
+#[cfg(feature = "smoke-tests")]
+pub fn check_offscreen_canvas() -> i32 {
+    unsafe extern "C" {
+        fn rustshot_macos_canvas_smoke() -> i32;
+    }
+    unsafe { rustshot_macos_canvas_smoke() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

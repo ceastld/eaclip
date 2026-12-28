@@ -128,7 +128,10 @@ pub fn item_menu<F>(image: bool, on_select: F)
 where
     F: FnOnce(Option<ItemAction>) + Send + 'static,
 {
-    extern "C" fn complete<F: FnOnce(Option<ItemAction>)>(context: *mut std::ffi::c_void, tag: i32) {
+    extern "C" fn complete<F: FnOnce(Option<ItemAction>)>(
+        context: *mut std::ffi::c_void,
+        tag: i32,
+    ) {
         // AppKit returns the exact pointer once, including cancellation.
         let callback = unsafe { Box::from_raw(context.cast::<F>()) };
         let action = match tag {

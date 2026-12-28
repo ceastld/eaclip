@@ -2105,6 +2105,10 @@ impl NativeFavoritesView {
             cx.emit(FavoritesEvent::OpenPanel(item.id));
             return;
         }
+        if cfg!(target_os = "macos") {
+            self.copy_item(id, task, cx);
+            return;
+        }
         let request = match self.host.capture_native_paste(task) {
             Ok(request) => request,
             Err(error) => {
@@ -3107,7 +3111,8 @@ impl NativeFavoritesView {
         if search_focused {
             return;
         }
-        if event.keystroke.modifiers.control && key == "z" && self.has_drag_undo() {
+        let shortcut = crate::history_keyboard::shortcut_modifier(&modifiers);
+        if shortcut && key == "z" && self.has_drag_undo() {
             self.undo_content_drag(cx);
             cx.stop_propagation();
             return;
@@ -3115,12 +3120,12 @@ impl NativeFavoritesView {
         if event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "delete") {
             return;
         }
-        if event.keystroke.modifiers.control && key == "f" {
+        if shortcut && key == "f" {
             self.focus_search(window, cx);
             cx.stop_propagation();
             return;
         }
-        if event.keystroke.modifiers.control && key == "c" {
+        if shortcut && key == "c" {
             self.copy_item(self.selected.clone(), None, cx);
             cx.stop_propagation();
             return;
@@ -3273,7 +3278,12 @@ impl NativeFavoritesView {
                     )
                 }))
         };
-        let primary_icon = if matches!(self.execute_mode, 2 | 3) { "paste" } else { "copy" };
+        let primary_icon = if !cfg!(target_os = "macos") && matches!(self.execute_mode, 2 | 3) { "paste" } else { "copy" };
+        let primary_label = if cfg!(target_os = "macos") {
+            tr("复制到剪贴板", "Copy to clipboard")
+        } else {
+            tr("复制/粘贴", "Copy/paste")
+        };
         let card = rsx! {
             <div id={"favorite-display-panel"} absolute right={px(l.content_padding_x + 2.0)}
                 bottom={px(l.footer_height + 2.0)} w={px(220.0)} px={px(10.0)} pt={px(2.0)}
@@ -3310,7 +3320,7 @@ impl NativeFavoritesView {
             .child(
                 rsx! {
                     <div flex gap={px(6.0)}>
-                        {hover_key(HoverAction::Primary, primary_icon, tr("复制/粘贴", "Copy/paste"))}
+                        {hover_key(HoverAction::Primary, primary_icon, primary_label)}
                         {hover_key(HoverAction::Edit, "edit", tr("编辑", "Edit"))}
                         {hover_key(HoverAction::Delete, "delete", tr("删除", "Delete"))}
                     </div>
@@ -4078,7 +4088,10 @@ impl NativeFavoritesView {
                         {cliphost_core::trf!("{} 项", "{} items", count)}
                     </div>
                 }
-                    .when(self.loading && !self.background_refresh, |e| e.child(tr(" · 更新中…", " · Updating…"))),
+                    .when(self.loading && !self.background_refresh, |e| e.child(tr(" · 更新中…", " · Updating…")))
+                    .when(cfg!(target_os = "macos") && !self.loading && count > 0, |e| {
+                        e.child(tr(" · 回车复制，⌘V 粘贴", " · Return to copy, ⌘V to paste"))
+                    }),
             )
             .child(
                 button("favorite-add", "plus", false, tr("添加", "Add"))

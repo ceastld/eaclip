@@ -6,11 +6,13 @@
 
 | 范围 | 当前分支的实现 | 完整发布前还需验证或实现 |
 | --- | --- | --- |
-| [宿主](../crates/cliphost-gpui/src/main.rs)与窗口 | GPUI 启用 Mac 字体后端，前台显示主窗，支持 Dock 再次唤起、同一数据目录的进程锁和原生文件选择 | 有 Metal 设备的桌面实测中文输入法、Retina、焦点与多桌面。补齐命令行二次启动时唤起已有窗口、菜单栏常驻、开机启动和全局快捷键 |
-| [历史采集](../crates/cliphost-core/src/macos_clipboard.rs)与[写回](../crates/cliphost-core/src/macos_clipboard_write.rs) | 每次启动默认暂停。主动开启后采集新复制的单项文本，复用 SQLite、去重和搜索。支持复制历史文本及静态 PNG | 图片和文件采集、富文本、来源应用识别与排除、收藏与批量操作。自动回贴需单独授权并复核目标 |
-| [RustShot](../crates/rustshot/src/macos_capture.rs) | ScreenCaptureKit 提供屏幕枚举、指定显示器截图和内存 PNG。应用菜单接入复制主屏截图 | 选区、标注、长截图、贴图、图片工具和图库、录屏与音频、OCR、触发设置均须在 Mac 实现并验收 |
+| [宿主](../crates/cliphost-gpui/src/main.rs)与窗口 | GPUI 启用 Mac 字体后端，支持 Dock、菜单栏、会话快捷键、同一数据目录的进程锁和原生文件选择 | 在有 Metal 设备的桌面实测中文输入法、Retina、焦点、快捷键冲突与多桌面。补齐命令行二次唤起和开机启动 |
+| [历史采集](../crates/cliphost-core/src/macos_clipboard.rs)与[写回](../crates/cliphost-core/src/macos_clipboard_write.rs) | 每次启动默认暂停。开启后采集新复制的文字、带纯文本的 HTML、图片及文件 URL，按来源应用排除。复用 SQLite、去重和搜索，支持多选复制 | Finder、浏览器、办公软件的往返与授权变更。多项纯图片目前只记录首张。自动回贴需单独授权并复核目标 |
+| [截图](../crates/rustshot/src/macos_capture.rs)与[标注](../crates/rustshot/src/macos_editor.m) | 主屏复制、指针所在屏选区、图形、文字、序号、取色、遮盖、撤销重做、保存、复制和本机中英文 OCR 与扫码 | 跨屏拖动、滚动捕捉、图库、实机授权、混合缩放和识别质量 |
+| [贴图](../crates/rustshot/src/macos_pin.m)与[图片工具](../crates/rustshot/src/macos_image_tools.m) | 剪贴板、选中历史和收藏的单条文字或静态图贴到桌面。多图拼接和 GIF 导出 | 贴图当前只在本次运行保留。实测全屏应用、不同色彩空间及大批量导出 |
+| [录屏](../crates/rustshot/src/macos_record.m) | 可选显示器和系统音频，H.264 MP4，菜单栏停止或取消 | 实录音画同步、断屏、磁盘不足和退出恢复。暂不录麦克风、不支持录制中标注 |
 | [账号](../crates/cliphost-core/src/alinko/vault.rs)和同步 | 保留现有数据模型与协议。Mac 文本采集不向设备同步交付原始快照 | 用 [Keychain](https://developer.apple.com/documentation/security/adding-a-password-to-the-keychain) 保存凭据，补齐授权回调、注销、离线恢复、设备互传、历史导入与备份还原 |
-| [构建检查](../../.github/workflows/macos-probe.yml)和[开发包](../scripts/macos_dev_bundle.py) | 检查默认的 `fusion`、`rustshot/embedded-host` 和 `gpui/font-kit`，测试独立粘贴板，链接后组装及临时签名开发包。Mac 禁用 Windows 内置更新 | 正式标识、图标、资源和版本，Developer ID 签名、公证、干净系统首次安装与升级回退 |
+| [构建检查](../../.github/workflows/macos-probe.yml)和[打包](../scripts/macos_release_bundle.py) | 检查默认的 `fusion`、`rustshot/embedded-host` 和 `gpui/font-kit`，测试独立粘贴板，链接后组装及临时签名开发包。正式脚本默认仅离线预检 | 确认正式标识、Developer ID 签名、公证、干净系统首次安装与升级回退 |
 
 `--no-default-features` 只用于区分宿主与引擎错误。完整检查始终编译带 RustShot 的主程序。Windows 的工作进程、钩子、触发器与工作台页面保留在 Windows 后端。Mac 缺少的页面不能用空实现通过功能验收。
 
@@ -22,6 +24,7 @@
 export MACOSX_DEPLOYMENT_TARGET=15.0
 cargo test --locked -p rustshot-gif-codec --lib
 cargo test --locked -p rustshot --lib --features embedded-host
+cargo run --locked -p rustshot --example macos_workspace --features embedded-host,smoke-tests
 cargo test --locked -p cliphost-core --lib -- macos_ clipboard_payload::macos::tests:: clip_dedupe::tests:: active_window::tests::
 cargo build --locked -p cliphost-gpui --bin cliphost-gpui
 version=$(cargo metadata --no-deps --locked --format-version 1 | python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "cliphost-gpui"))')
@@ -32,11 +35,21 @@ python3 scripts/macos_dev_bundle.py --binary target/debug/cliphost-gpui --output
 
 `--fixture --inspect` 在创建窗口和启动真实宿主之前返回，只检查随包样例。可先用 `"$app/Contents/MacOS/cliphost-gpui" --fixture --language zh-CN --exit-after-ms 30000` 观察字体和缩放。完整桌面试用执行 `open "$app"`。临时签名不能替代真实分发签名，权限复测应使用稳定安装路径和签名身份。
 
-1. **启动与记录**。新账户首次启动应直接进入历史窗口。焦点在列表时，即使鼠标移出，主窗也应保持可见。从窗口左下角开启本次文本记录。系统询问时按 [AppKit 的访问策略](https://developer.apple.com/documentation/appkit/nspasteboard/accessbehavior-swift.enum) 处理。macOS 15.4 及以上只有持续允许才开始后台记录。拒绝、撤销或取消时应保持暂停，不能反复弹窗。开启前已有的内容不入库。
+1. **启动与记录**。新账户首次启动应直接进入历史窗口。焦点在列表时，即使鼠标移出，主窗也应保持可见。从窗口左下角开启本次剪贴板记录。系统询问时按 [AppKit 的访问策略](https://developer.apple.com/documentation/appkit/nspasteboard/accessbehavior-swift.enum) 处理。macOS 15.4 及以上只有持续允许才开始后台记录。拒绝、撤销或取消时应保持暂停，不能反复弹窗。开启前已有的内容不入库。
 2. **搜索与复制**。在两个应用中先后复制中文、多行和 emoji。用 ⌘F 搜索第一条，选中后按 ⌘C，回到其他应用按 ⌘V。确认自身写回不重复入库，随后一次外部复制仍可记录。暂停、退出重启后复查历史和当前开关。现有 180 毫秒去抖会合并部分连续复制，应记录漏记情况。
-3. **隐私**。用合成内容测试跳过 [Concealed、Transient 等标记](https://nspasteboard.org/)、远程剪贴板和多项内容。来源应用可能不加标记，不能保证过滤所有敏感内容。开发测试不要使用真实密码或把正文写入日志。
-4. **截图**。从 EaClip 应用菜单点“复制主屏幕截图”。测试拒绝录屏权限、授权后重试、显示器切换和复制后在预览中从剪贴板新建。检查 PNG 尺寸、色彩、指针和 Retina 比例。截图期间外部复制导致版本变化时应取消写回。AppKit 的版本检查与取得写入权分开执行，仍需实测并发。截图写入系统剪贴板，尚未接入图片历史。
+3. **格式与隐私**。在 Finder 多选文件和目录，在浏览器复制带格式文字，在预览中复制图片。分别检验列表、搜索、收藏和写回。用合成内容测试跳过 [Concealed、Transient 等标记](https://nspasteboard.org/)、远程剪贴板、来源排除项和过期写入。来源应用可能不加标记，不能保证过滤所有敏感内容。开发测试不要使用真实密码或把正文写入日志。
+4. **截图**。从“截图”菜单点“复制主屏幕截图”。测试拒绝录屏权限、授权后重试、显示器切换和复制后在预览中从剪贴板新建。检查 PNG 尺寸、色彩、指针和 Retina 比例。截图期间外部复制导致版本变化时应取消写回。AppKit 的版本检查与取得写入权分开执行，仍需实测并发。分别在记录打开和暂停时检查图片历史。
 5. **数据与实例**。Debug 默认使用 `~/Library/Application Support/EaClip Dev`，Release 预留 `~/Library/Application Support/EaClip`。检查重启、目录丢失和只读目录。显式隔离根仍优先，禁止写入应用包。用同一数据目录直接启动两个进程，确认只有一个进程能打开数据库，进程退出后可以重启。`--test-instance` 不覆盖正常菜单、系统弹窗与 Dock 点击。
+
+## 桌面操作与验收
+
+正常启动后从菜单栏剪贴板图标打开历史、选区截图、贴图或录屏。选中“本次启用全局快捷键”后，⌥⌘V 打开历史，⌥⌘S 选区截图，⌥⌘P 贴出剪贴板。三项中有冲突时整组保持关闭。未开启全局快捷键时，EaClip 前台仍可用 ⇧⌘S 截图和 ⇧⌘P 贴图。隔离实例和样例模式不安装这些入口。
+
+- **选区与标注**　从指针所在屏拖选，拖动选框或四角调整范围，右键重选，⌘A 全选，空格隐藏或显示工具栏。颜色和粗细按钮循环切换。取色工具单击使用原图颜色，双击复制十六进制值。隐私内容应使用实心遮盖。⌘Z 撤销，⇧⌘Z 重做，回车或 ⌘C 复制，⌘S 保存 PNG，⌘P 贴图，Esc 取消。
+- **图片与识别**　“截图”菜单可标注剪贴板、所选记录或本地静态图片。OCR 与扫码只分析当前选区，结果可编辑并手动复制，扫码结果不会自动打开。检查中文、英文和网址。用无文字样例、损坏图片和多帧 GIF 检查失败提示。
+- **贴图**　从历史或收藏右键贴出一条文字或库中图片。检查滚轮缩放、锁定、透明度、鼠标穿透、再次标注和复制。穿透后可通过“贴图”菜单恢复位置并解锁。验证关闭全部操作可以取消。
+- **拼图与 GIF**　从“截图”菜单选择本地静态图，调整顺序、间距和列数，分别导出横拼、竖拼、网格、等宽长图与多帧 GIF。长图按最窄的原图等比拼接，重叠区域需事先裁剪。
+- **录屏**　选择显示器和新的 MP4 文件名，按需开启系统音频。从状态栏停止或取消。检查播放、同名文件保护、录制期间请求退出和保存失败后的恢复。
 
 ## RustShot 的发布要求
 
@@ -52,10 +65,10 @@ Set-Location host
 rustup run 1.91.0 cargo check --locked --target-dir target/macos-probe-win-191 -p cliphost-gpui --bin cliphost-gpui
 rustup run 1.91.0 cargo test --locked --target-dir target/macos-probe-win-191 -p cliphost-core --lib -- macos_ active_window::tests:: clip_dedupe::tests::
 rustup run 1.91.0 cargo tree --locked -p cliphost-gpui --target aarch64-apple-darwin -e normal --depth 1 --format '{p} {f}'
-python -B -m unittest discover -s scripts -p test_macos_dev_bundle.py
+python -B -m unittest discover -s scripts -p 'test_macos*py'
 ```
 
-依赖树只验证特性解析。[GPUI 构建脚本](../vendor/gpui/build.rs) 与两个原生桥接库需要在 Mac 上执行。专用分支 `codex/macos-probe` 推送会启动 [GitHub 托管的 Apple Silicon 检查](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)。也可手动选择 macOS 15 或 26。工作流不上传应用，不触发 Windows 发布。核对日志时区分各阶段与最终任务结果。
+依赖树只验证特性解析。[GPUI 构建脚本](../vendor/gpui/build.rs) 与原生桥接库需要在 Mac 上执行。专用分支 `codex/macos-probe` 推送会启动 [GitHub 托管的 Apple Silicon 检查](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)。默认 macOS 15，也可手动选择 26。工作流不上传应用，不触发 Windows 发布。核对日志时区分各阶段与最终任务结果。
 
 ## 如何发布
 
@@ -69,6 +82,21 @@ python -B -m unittest discover -s scripts -p test_macos_dev_bundle.py
 个人开发和在自己的设备上测试可先不加入付费计划。准备向其他人发包时，再落实 [Apple Developer Program](https://developer.apple.com/help/account/membership/programs-overview/)、团队归属和正式 Bundle ID。普通会员[年费为 99 美元或当地价格](https://developer.apple.com/help/account/membership/program-enrollment/)。首版建议站外分发，便于单独验证快捷键和跨应用回贴。若以后上 Mac App Store，需要另验 [App Sandbox](https://developer.apple.com/macos/distribution/) 下的功能。
 
 ### 发布候选包
+
+在 `host/` 下使用 Python 3.11 或更新版本。下面的预检只读取项目版本、特性、图标和标识，不提交公证，也不会创建安装包。
+
+```bash
+python3 -B scripts/macos_release_bundle.py --dry-run --build-number 1 --format dmg --notarize
+```
+
+脚本沿用宿主的 `net.getquicker.cliphost.tauri`，签名前须在开发者账号确认归属和可用性。构建图标来自现有 Fusion ICO，建议在正式发行前核对高分辨率显示效果。在已配置签名身份和钥匙串公证档案的 Apple Silicon 发布机，确认提交、构建号和目标目录后执行下面的命令。可将 `dmg` 换成 `zip`，预览另传 `--beta N`。
+
+```bash
+python3 -B scripts/macos_release_bundle.py --execute --build-number "$BUILD_NUMBER" \
+  --format dmg --identity "$DEVELOPER_ID" --notarize --keychain-profile "$NOTARY_PROFILE"
+```
+
+签名和公证路径会使用 Apple 服务。输出位于 `target/macos-dist/` 下的新目录，包含审计记录和校验和。只有签名、尚未公证的包会标记为 `unnotarized`。脚本不会安装应用、创建 Git 标签或发布 Release。
 
 1. 另建受保护的 Mac 发布任务，只处理核对过的提交和版本。预览建议用 `mac-vX.Y.Z-beta.N`，GitHub 标记为预发布且不设 Latest。记录 Cargo 版本、预览序号与 SHA。沿用已有 Cargo 版本，避免为 Mac 试包触发 Windows 版本递增流程。保留 [Windows 工作流](../../.github/workflows/rust-release.yml)、[更新通知](../../.github/workflows/notify-update-api.yml) 和 Quicker 分发的现有约定。
 2. 在原生 Mac 上用锁文件构建 Release。把主程序放进 `eaclip.app/Contents/MacOS/`，资源放在 `Contents/Resources/`。核对 `Info.plist` 的可执行文件名、稳定的 Bundle ID、三段版本、递增构建号和最低系统，检查 Mach-O 架构及动态库路径。开发版与发行版分开标识。权限回归用与发行一致的签名身份和安装位置。

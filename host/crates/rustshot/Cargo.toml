@@ -3,7 +3,7 @@ name = "rustshot"
 version = "0.4.23"
 edition = "2021"
 rust-version = "1.90"
-description = "Embedded Windows capture, annotation, pin, OCR and recording engine for EaClip"
+description = "Embedded capture, annotation, pin, OCR and recording engine for EaClip on Windows and macOS"
 license = "MIT"
 repository = "https://github.com/ceastld/eaclip"
 readme = "README.md"
@@ -15,6 +15,10 @@ autobins = false
 smoke-tests = []
 # 由外层桌面应用管理托盘、热键、开机启动与版本更新。
 embedded-host = []
+
+[[example]]
+name = "macos_workspace"
+required-features = ["smoke-tests"]
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1"

@@ -223,11 +223,13 @@ struct RenderStats {
 
 enum ActionNotice {
     LanQueue(usize),
+    MacCopy,
 }
 
 impl ActionNotice {
     fn text(self) -> String {
         match self {
+            Self::MacCopy => tr("已复制，请在目标应用按 ⌘V", "Copied. Press ⌘V in the destination app.").into(),
             Self::LanQueue(1) => tr("已加入局域网发送队列", "Added to LAN send queue").into(),
             Self::LanQueue(count) => cliphost_core::trf!(
                 "已将 {count} 项加入局域网发送队列",
@@ -1634,6 +1636,17 @@ impl ClipboardPreview {
 
     fn request_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.exit_pending || self.wait_for_phrase_save_on_exit() {
+            return;
+        }
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if rustshot::macos_record::is_busy() || rustshot::macos_image_tools::is_busy() {
+            if rustshot::macos_record::is_busy() {
+                let _ = rustshot::macos_record::stop_interactive();
+            }
+            let message = tr("录屏或图片还在处理中，请在保存完成后退出。", "Wait for recording or image export to finish before quitting.");
+            crate::settings::update_exit_cancelled(message);
+            self.error = Some(message.into());
+            cx.notify();
             return;
         }
         if let Some((editor, _)) = &self.tag_editor {
@@ -3113,9 +3126,6 @@ impl ClipboardPreview {
     }
 
     fn execute_selected(&mut self, operation: &'static str, cx: &mut Context<Self>) {
-        // On Mac the user pastes explicitly with Cmd+V in the destination app.
-        #[cfg(target_os = "macos")]
-        let operation = if operation == "paste" { "copy" } else { operation };
         self.execute_selected_for_task(operation, None, cx);
     }
 
@@ -3125,6 +3135,10 @@ impl ClipboardPreview {
         task: Option<ChromeTask>,
         cx: &mut Context<Self>,
     ) {
+        // Both local input and queued chrome tasks use the user-driven Mac
+        // paste flow. No window activation or input injection is needed.
+        #[cfg(target_os = "macos")]
+        let operation = if operation == "paste" { "copy" } else { operation };
         if self.favorites_active
             || self.fifo_panel.is_some()
             || self.list_dialog_open()
@@ -3230,6 +3244,8 @@ impl ClipboardPreview {
                         this.error = None;
                         if operation == "pin" {
                             this.refresh(cx);
+                        } else if cfg!(target_os = "macos") && operation == "copy" {
+                            this.show_notice(ActionNotice::MacCopy.text(), cx);
                         }
                     }
                     Err(error) => this.error = Some(error),
@@ -3436,6 +3452,12 @@ impl ClipboardPreview {
         if self.exit_pending || (key == "raishot-ocr" && self.image_ocr_pending.is_some()) {
             return;
         }
+        #[cfg(target_os = "macos")]
+        let (key, ids) = match key {
+            "reverse-paste" => ("copy-only", ids.into_iter().rev().collect()),
+            "paste" => ("copy-only", ids),
+            _ => (key, ids),
+        };
         #[cfg(all(windows, feature = "fusion"))]
         if let Some(tool) = crate::fusion_tools::menu_tool(key) {
             self.launch_capture_tool(tool, cx);
@@ -3507,7 +3529,7 @@ impl ClipboardPreview {
                     host.paste_native_items(&json!({ "ids": ids, "mode": mode }), &request, plain)
                 });
             }
-            "copy-only" => self.run_host(false, None, cx, move |host| {
+            "copy-only" => self.run_host(false, cfg!(target_os = "macos").then_some(ActionNotice::MacCopy), cx, move |host| {
                 host.copy_items_native(
                     &json!({ "ids": ids }),
                     &clipboard_request.expect("captured clipboard request"),
@@ -4940,7 +4962,7 @@ impl ClipboardPreview {
             self.favorite_save_invoked(id, invocation.anchor, invocation.hovered, cx);
             return;
         }
-        match invocation.command {
+        match invocation.command.for_platform() {
             HoverCommand::Edit => self.open_editor(id, false, cx),
             HoverCommand::Paste => match host.capture_native_paste(None) {
                 Ok(request) => self.run_host(false, None, cx, move |host| {
@@ -4952,7 +4974,7 @@ impl ClipboardPreview {
                 }
             },
             HoverCommand::Copy => match host.capture_native_clipboard_action(None) {
-                Ok(request) => self.run_host(false, None, cx, move |host| {
+                Ok(request) => self.run_host(false, cfg!(target_os = "macos").then_some(ActionNotice::MacCopy), cx, move |host| {
                     host.copy_items_native(&json!({"ids":[id]}), &request)
                 }),
                 Err(error) => {
@@ -6217,7 +6239,8 @@ impl ClipboardPreview {
                     return;
                 }
                 let modifiers = event.modifiers();
-                this.click_select(index, modifiers.control, modifiers.shift);
+                let multi_select = crate::history_keyboard::shortcut_modifier(&modifiers);
+                this.click_select(index, multi_select, modifiers.shift);
                 this.focus.focus(window);
                 if this.editor_followed_selection.is_some() && this.editor_is_open(cx) {
                     this.sync_editor_selection(cx);
@@ -6269,7 +6292,7 @@ impl ClipboardPreview {
                 let mode = this.configuration["clipListExecuteMode"]
                     .as_i64()
                     .unwrap_or(1);
-                if modifiers.control || modifiers.shift {
+                if multi_select || modifiers.shift {
                     cx.notify();
                     return;
                 }
@@ -7179,7 +7202,7 @@ impl Render for ClipboardPreview {
                     let modifiers = event.keystroke.modifiers;
                     let key = event.keystroke.key.as_str();
                     let command = match (key, modifiers.number_of_modifiers()) {
-                        ("c", 1) if modifiers.control => Some("Copy"),
+                        ("c", 1) if crate::history_keyboard::shortcut_modifier(&modifiers) => Some("Copy"),
                         ("up", 0) => Some("Up"), ("down", 0) => Some("Down"),
                         ("home", 0) => Some("Home"), ("end", 0) => Some("End"),
                         ("enter", 0) => Some("Enter"), ("delete", 0) => Some("Delete"),
@@ -7201,7 +7224,8 @@ impl Render for ClipboardPreview {
                 }
                 let modifiers = &event.keystroke.modifiers;
                 if this.focus.is_focused(window)
-                    && modifiers.control && modifiers.number_of_modifiers() == 1
+                    && crate::history_keyboard::shortcut_modifier(modifiers)
+                    && modifiers.number_of_modifiers() == 1
                     && event.keystroke.key == "a"
                     && !this.search.read(cx).is_composing()
                 {

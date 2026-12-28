@@ -59,6 +59,11 @@ static NSData *pngData(CGImageRef image) {
     return ok && result.length && result.length <= MaxEncoded ? result : nil;
 }
 
+static NSArray<NSPasteboardType> *rasterTypes(void) {
+    return @[NSPasteboardTypePNG, NSPasteboardTypeTIFF, @"public.jpeg", @"public.heic",
+             @"public.heif", @"org.webmproject.webp", @"com.compuserve.gif", @"com.microsoft.bmp"];
+}
+
 // Decode on a serial worker. Only single-frame raster images are accepted.
 // Keep the original PNG for Copy and Edit. No filesystem paths or lazy pasteboard
 // providers are retained by a pin.
@@ -72,9 +77,7 @@ static CGImageRef decodeImage(NSData *data, BOOL allowOther, NSData **png) {
         if (!type || CGImageSourceGetCount(source) != 1 ||
             CGImageSourceGetStatus(source) != kCGImageStatusComplete) return NULL;
         BOOL isPNG = CFEqual(type, CFSTR("public.png"));
-        if (!isPNG && (!allowOther || ![@[@"public.jpeg", @"public.tiff", @"public.heic",
-                                        @"public.heif", @"org.webmproject.webp", @"com.compuserve.gif",
-                                        @"com.microsoft.bmp"] containsObject:(__bridge NSString *)type]))
+        if (!isPNG && (!allowOther || ![rasterTypes() containsObject:(__bridge NSString *)type]))
             return NULL;
         NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
         NSUInteger width = [props[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedIntegerValue];
@@ -666,7 +669,7 @@ int rustshot_macos_pin_text(const uint8_t *bytes, size_t length) {
     }
 }
 
-static int pinClipboardItem(NSPasteboard *board, NSInteger version) {
+static int pinClipboardItem(NSPasteboard *board, NSInteger version, NSUInteger generation) {
     if (!board || board.changeCount != version) return PinNoClipboard;
     NSArray<NSPasteboardType> *types = board.types;
     if ([types containsObject:@"org.nspasteboard.ConcealedType"] ||
@@ -677,15 +680,18 @@ static int pinClipboardItem(NSPasteboard *board, NSInteger version) {
     if (board.changeCount != version || !items.count) return PinNoClipboard;
     if (items.count != 1) return PinInvalid;
     NSPasteboardItem *item = items.firstObject;
-    BOOL png = [item.types containsObject:NSPasteboardTypePNG];
-    if (png || [item.types containsObject:NSPasteboardTypeTIFF]) {
-        NSData *data = [item dataForType:png ? NSPasteboardTypePNG : NSPasteboardTypeTIFF];
+    NSPasteboardType type = [item availableTypeFromArray:rasterTypes()];
+    if (type) {
+        NSData *data = [item dataForType:type];
         if (!data || board.changeCount != version) return PinNoClipboard;
-        return [shelf() queueImage:[data copy] allowOther:!png];
+        if (shelf().generation != generation) return PinOK;
+        if (data.length > MaxEncoded) return PinTooLarge;
+        return [shelf() queueImage:[data copy] allowOther:![type isEqualToString:NSPasteboardTypePNG]];
     }
     if (![item.types containsObject:NSPasteboardTypeString]) return PinInvalid;
     NSString *text = [item stringForType:NSPasteboardTypeString];
     if (!text || board.changeCount != version) return PinNoClipboard;
+    if (shelf().generation != generation) return PinOK;
     return [shelf() addText:text];
 }
 
@@ -703,8 +709,9 @@ int rustshot_macos_pin_clipboard(void) {
                 if (shelf().generation != generation) return;
                 int status = PinNoClipboard;
                 @try {
-                    status = pinClipboardItem(board, version);
+                    status = pinClipboardItem(board, version, generation);
                 } @catch (NSException *exception) {}
+                if (shelf().generation != generation) return;
                 if (status == PinNoClipboard)
                     [shelf() report:label(@"剪贴板已变化或无法读取。请确认访问权限，再重新复制。",
                         @"Clipboard changed or unavailable. Check pasteboard access and copy again.")];

@@ -1,0 +1,269 @@
+//! Geometry is calculated once in physical pixels. ImageIO handles the
+//! orientation-aware decode and the PNG/GIF encoders on a background queue.
+use crate::{geometry::Rect, image_tool_geometry::ContentRect};
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageToolsError {
+    MainThread,
+    Busy,
+    Unavailable,
+}
+
+impl fmt::Display for ImageToolsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::MainThread => "请在主线程打开图片工具。",
+            Self::Busy => "图片工具正在运行。",
+            Self::Unavailable => "无法打开图片工具。",
+        })
+    }
+}
+impl std::error::Error for ImageToolsError {}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Limits {
+    items: usize,
+    pixels: u64,
+    side: u32,
+}
+
+// Match image_tools::ToolLimits. Its Windows image/save types are not needed
+// for the Mac layout or for ImageIO's preflight.
+const LIMITS: Limits = Limits {
+    items: 4096,
+    pixels: 32_000_000,
+    side: 65_535,
+};
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Size {
+    width: u32,
+    height: u32,
+}
+
+impl Size {
+    fn pixels(self) -> Option<u64> {
+        let pixels = u64::from(self.width) * u64::from(self.height);
+        (pixels > 0 && pixels <= LIMITS.pixels && self.width.max(self.height) <= LIMITS.side)
+            .then_some(pixels)
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+struct Placement {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+const VERTICAL: u32 = 0;
+const HORIZONTAL: u32 = 1;
+const GRID: u32 = 2;
+const LONG: u32 = 3;
+const GIF: u32 = 4;
+
+fn origins(lengths: &mut [u32], gap: u32) -> Option<u32> {
+    let mut total = 0u32;
+    for (index, size) in lengths.iter_mut().enumerate() {
+        if index > 0 {
+            total = total.checked_add(gap)?;
+        }
+        let length = std::mem::replace(size, total);
+        total = total.checked_add(length)?;
+    }
+    Some(total)
+}
+
+fn plan(
+    input: &[Size],
+    mode: u32,
+    columns: usize,
+    gap: u32,
+    output: &mut [Placement],
+) -> Option<Size> {
+    if input.len() < 2 || input.len() > LIMITS.items || output.len() != input.len() {
+        return None;
+    }
+    let mut pixels = 0;
+    let mut widest = 0;
+    let mut tallest = 0;
+    let mut narrowest = u32::MAX;
+    for &size in input {
+        pixels += size.pixels()?;
+        if pixels > LIMITS.pixels {
+            return None;
+        }
+        widest = widest.max(size.width);
+        tallest = tallest.max(size.height);
+        narrowest = narrowest.min(size.width);
+    }
+
+    if mode == GIF {
+        let canvas = Size {
+            width: widest,
+            height: tallest,
+        };
+        if canvas.pixels()?.checked_mul(input.len() as u64)? > LIMITS.pixels {
+            return None;
+        }
+        let frame = ContentRect {
+            x: 0.,
+            y: 0.,
+            width: widest.into(),
+            height: tallest.into(),
+        };
+        for (size, dst) in input.iter().zip(output.iter_mut()) {
+            let fit = frame.contain(size.width, size.height)?;
+            let width = (fit.width.round() as u32).clamp(1, widest);
+            let height = (fit.height.round() as u32).clamp(1, tallest);
+            *dst = Placement {
+                x: (widest - width) / 2,
+                y: (tallest - height) / 2,
+                width,
+                height,
+            };
+        }
+        return Some(canvas);
+    }
+
+    // Linear layouts use a single row or column. Long-image mode scales
+    // down to the narrowest source, preserving aspect ratio without upscaling.
+    let columns = match mode {
+        VERTICAL | LONG => 1,
+        HORIZONTAL => input.len(),
+        GRID if columns > 0 => columns.min(input.len()),
+        _ => return None,
+    };
+    let rows = input.len().div_ceil(columns);
+    let mut widths = vec![0; columns];
+    let mut heights = vec![0; rows];
+    for (index, (&size, dst)) in input.iter().zip(output.iter_mut()).enumerate() {
+        let (mut width, mut height) = (size.width, size.height);
+        if mode == LONG {
+            let scaled = u64::from(height) * u64::from(narrowest) + u64::from(width / 2);
+            height = (scaled / u64::from(width)).max(1) as u32;
+            width = narrowest;
+        }
+        dst.width = width;
+        dst.height = height;
+        widths[index % columns] = widths[index % columns].max(width);
+        heights[index / columns] = heights[index / columns].max(height);
+    }
+    for (i, dst) in output.iter_mut().enumerate() {
+        dst.x = (widths[i % columns] - dst.width) / 2;
+        dst.y = (heights[i / columns] - dst.height) / 2;
+    }
+    let canvas = Size {
+        width: origins(&mut widths, gap)?,
+        height: origins(&mut heights, gap)?,
+    };
+    canvas.pixels()?;
+    for (i, dst) in output.iter_mut().enumerate() {
+        dst.x += widths[i % columns];
+        dst.y += heights[i / columns];
+        let rect = Rect {
+            x: dst.x,
+            y: dst.y,
+            width: dst.width,
+            height: dst.height,
+        };
+        if !rect.valid(canvas.width, canvas.height) {
+            return None;
+        }
+    }
+    Some(canvas)
+}
+
+type Planner =
+    unsafe extern "C" fn(*const Size, usize, u32, u32, u32, *mut Placement, *mut Size) -> bool;
+
+unsafe extern "C" fn layout(
+    input: *const Size,
+    count: usize,
+    mode: u32,
+    columns: u32,
+    gap: u32,
+    output: *mut Placement,
+    canvas: *mut Size,
+) -> bool {
+    if count < 2 || count > LIMITS.items || input.is_null() || output.is_null() || canvas.is_null()
+    {
+        return false;
+    }
+    // Native code supplies separate, initialized arrays with exactly count
+    // entries. They are borrowed only during this synchronous callback.
+    let input = unsafe { std::slice::from_raw_parts(input, count) };
+    let output = unsafe { std::slice::from_raw_parts_mut(output, count) };
+    let Some(size) = plan(input, mode, columns as usize, gap, output) else {
+        return false;
+    };
+    unsafe { canvas.write(size) };
+    true
+}
+
+unsafe extern "C" {
+    fn rustshot_image_tools_open(planner: Planner, limits: Limits) -> i32;
+    fn rustshot_image_tools_busy() -> bool;
+    #[cfg(all(test, target_os = "macos"))]
+    fn rustshot_image_tools_fixture(planner: Planner, limits: Limits) -> i32;
+}
+
+/// Present the picker, order controls and export dialog from the main thread.
+pub fn open() -> Result<(), ImageToolsError> {
+    match unsafe { rustshot_image_tools_open(layout, LIMITS) } {
+        0 => Ok(()),
+        1 => Err(ImageToolsError::MainThread),
+        2 => Err(ImageToolsError::Busy),
+        _ => Err(ImageToolsError::Unavailable),
+    }
+}
+
+pub fn is_busy() -> bool {
+    unsafe { rustshot_image_tools_busy() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn size(width: u32, height: u32) -> Size {
+        Size { width, height }
+    }
+
+    #[test]
+    fn preserves_order_and_centers_nonuniform_cells() {
+        let sizes = [size(3, 1), size(2, 5), size(1, 3)];
+        let mut cells = [Placement::default(); 3];
+        assert_eq!(plan(&sizes, GRID, 2, 1, &mut cells), Some(size(6, 9)));
+        assert_eq!(cells.map(|p| (p.x, p.y)), [(0, 2), (4, 0), (1, 6)]);
+        assert_eq!(plan(&sizes, HORIZONTAL, 2, 0, &mut cells), Some(size(6, 5)));
+        assert_eq!(plan(&sizes, VERTICAL, 2, 0, &mut cells), Some(size(3, 9)));
+        assert_eq!(plan(&sizes, LONG, 2, 0, &mut cells), Some(size(1, 7)));
+        assert_eq!(plan(&sizes, GIF, 2, 0, &mut cells), Some(size(3, 5)));
+        assert_eq!(cells[0].y, 2);
+    }
+
+    #[test]
+    fn rejects_oversized_sources_canvas_and_animation_before_rendering() {
+        let mut cells = [Placement::default(); 2];
+        let tiny = [size(1, 1); 2];
+        assert!(plan(&tiny, GRID, 0, 0, &mut cells).is_none());
+        assert!(plan(&tiny, VERTICAL, 1, u32::MAX, &mut cells).is_none());
+        assert!(plan(&[size(4000, 4001); 2], LONG, 0, 0, &mut cells).is_none());
+        assert!(plan(&[size(1, 40_000); 2], VERTICAL, 0, 0, &mut cells).is_none());
+        let wide_tall = [size(5000, 1), size(1, 5000)];
+        assert!(plan(&wide_tall, GIF, 1, 0, &mut cells).is_none());
+        assert!(plan(&wide_tall, HORIZONTAL, 1, 0, &mut cells).is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn imageio_exports_pngs_and_animated_gif_from_synthetic_inputs() {
+        assert_eq!(unsafe { rustshot_image_tools_fixture(layout, LIMITS) }, 0);
+    }
+}

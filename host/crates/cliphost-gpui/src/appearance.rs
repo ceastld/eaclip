@@ -434,6 +434,16 @@ pub mod model {
         Delete,
     }
 
+    impl HoverCommand {
+        pub(crate) fn for_platform(self) -> Self {
+            if cfg!(target_os = "macos") && self == Self::Paste {
+                Self::Copy
+            } else {
+                self
+            }
+        }
+    }
+
     pub fn hover_command(action: HoverAction, execute_mode: i32) -> HoverCommand {
         match action {
             HoverAction::Primary if !matches!(execute_mode, 2 | 3) => HoverCommand::Copy,
@@ -1537,6 +1547,10 @@ fn action_label(command: HoverCommand, pinned: bool) -> &'static str {
 
 fn action_title(command: HoverCommand, pinned: bool, execute_mode: i32) -> &'static str {
     match command {
+        HoverCommand::Copy | HoverCommand::Paste if cfg!(target_os = "macos") => tr(
+            "复制到剪贴板，在目标应用按 ⌘V 粘贴",
+            "Copy to the clipboard, then press ⌘V in the destination app",
+        ),
         HoverCommand::Favorite => tr(
             "单击收藏到总目录，悬停选择文件夹",
             "Click to save to Root; hover to choose a folder",
@@ -1616,7 +1630,7 @@ pub fn render_hover_actions(
         .when(suppressed, |strip| strip.invisible())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
     for action in actions.iter().copied() {
-        let command = hover_command(action, execute_mode);
+        let command = hover_command(action, execute_mode).for_platform();
         let icon = match command {
             HoverCommand::Copy => "copy",
             HoverCommand::Paste => "paste",

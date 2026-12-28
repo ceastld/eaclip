@@ -5,7 +5,7 @@ use cliphost_gpui::view::ClipboardPreview;
 use gpui::{actions, App, KeyBinding, Menu, MenuItem, PromptLevel, WindowHandle};
 use rustshot::{
     macos_capture::{self as capture, CaptureError},
-    macos_editor as editor, macos_pin as pin, macos_record as record,
+    macos_editor as editor, macos_image_tools as tools, macos_pin as pin, macos_record as record,
 };
 use std::{cell::Cell, fmt::Display, rc::Rc, sync::Arc};
 
@@ -19,6 +19,7 @@ actions!(
         AnnotateSelected,
         PinSelected,
         AnnotateFile,
+        ComposeImages,
         PinClipboard,
         ManagePins,
         HidePins,
@@ -89,6 +90,78 @@ fn begin_capture(handle: MainWindow, busy: &Rc<Cell<bool>>, region: bool, cx: &m
     .detach();
 }
 
+fn start_recording(handle: MainWindow, cx: &mut App) {
+    let display = match editor::pointer_display() {
+        Ok(display) => display,
+        Err(error) => return show_error(handle, error, cx),
+    };
+    if let Err(error) = record::start_interactive(display) {
+        show_error(handle, error, cx);
+    }
+}
+
+// AppKit callbacks may arrive inside an existing App borrow. Queue just the
+// command number and return before invoking GPUI or presenting another panel.
+unsafe extern "C" {
+    fn eaclip_macos_status_install(send: extern "C" fn(u32), chinese: bool) -> bool;
+}
+
+static STATUS: std::sync::OnceLock<tokio::sync::mpsc::Sender<u32>> = std::sync::OnceLock::new();
+
+extern "C" fn status_command(command: u32) {
+    if let Some(tx) = STATUS.get() {
+        let _ = tx.try_send(command);
+    }
+}
+
+fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>, cx: &mut App) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    if STATUS.set(tx).is_err() {
+        return;
+    }
+    let chinese = !cliphost_core::i18n::is_english();
+    if !unsafe { eaclip_macos_status_install(status_command, chinese) } {
+        log::warn!("Menu bar unavailable. Application menus remain enabled.");
+        return;
+    }
+    cx.spawn(async move |cx| {
+        while let Some(command) = rx.recv().await {
+            if cx
+                .update(|cx| {
+                    let result = match command {
+                        1 => {
+                            host.request_show();
+                            cx.activate(true);
+                            return;
+                        }
+                        2 => return begin_capture(handle, &busy, true, cx),
+                        3 => pin::pin_clipboard().map_err(|e| e.to_string()),
+                        4 => editor::edit_clipboard().map_err(|e| e.to_string()),
+                        5 => pin::show_manager().map_err(|e| e.to_string()),
+                        6 => return start_recording(handle, cx),
+                        7 => record::stop_interactive().map_err(|e| e.to_string()),
+                        8 => {
+                            host.chrome_web_action(
+                                &serde_json::json!({"kind":"mainHostCommand","command":"exit"}),
+                            );
+                            return;
+                        }
+                        _ => return,
+                    };
+                    if let Err(error) = result {
+                        cx.activate(true);
+                        show_error(handle, error, cx);
+                    }
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
 pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     let clipboard = host.clone();
     cx.on_action(move |_: &ShowHistory, cx| {
@@ -96,6 +169,7 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
         cx.activate(true);
     });
     let busy = Rc::new(Cell::new(false));
+    install_status(handle, host.clone(), busy.clone(), cx);
     let selection = busy.clone();
     cx.on_action(move |_: &CaptureRegion, cx| begin_capture(handle, &selection, true, cx));
     cx.on_action(move |_: &CopyMainDisplay, cx| begin_capture(handle, &busy, false, cx));
@@ -116,6 +190,7 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
         let _ = handle.update(cx, |view, _, cx| view.macos_edit_selected(true, cx));
     });
     bind!(AnnotateFile, editor::open_file);
+    bind!(ComposeImages, tools::open);
     bind!(PinClipboard, pin::pin_clipboard);
     bind!(ManagePins, pin::show_manager);
     bind!(HidePins, pin::hide_all);
@@ -123,28 +198,8 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     bind!(RestorePins, pin::restore_all);
     bind!(ClosePins, pin::close_all);
     bind!(StopRecording, record::stop_interactive);
-    cx.on_action(move |_: &StartRecording, cx| {
-        let display = match editor::pointer_display() {
-            Ok(display) => display,
-            Err(error) => return show_error(handle, error, cx),
-        };
-        if let Err(error) = record::start_interactive(display) {
-            show_error(handle, error, cx);
-        }
-    });
-    cx.on_action(move |_: &QuitEaClip, cx| {
-        if record::is_busy() {
-            let _ = record::stop_interactive();
-            show_error(
-                handle,
-                tr(
-                    "正在结束录屏，请在保存完成后退出。",
-                    "Finishing the recording. Quit again after saving.",
-                ),
-                cx,
-            );
-            return;
-        }
+    cx.on_action(move |_: &StartRecording, cx| start_recording(handle, cx));
+    cx.on_action(move |_: &QuitEaClip, _| {
         host.chrome_web_action(&serde_json::json!({"kind":"mainHostCommand","command":"exit"}));
     });
     cx.bind_keys([
@@ -182,6 +237,10 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
                     AnnotateSelected,
                 ),
                 MenuItem::action(tr("打开图片标注…", "Open Image…"), AnnotateFile),
+                MenuItem::action(
+                    tr("拼图与 GIF…", "Combine Images or Create GIF…"),
+                    ComposeImages,
+                ),
                 MenuItem::separator(),
                 MenuItem::action(
                     tr("录制当前屏幕…", "Record Current Display…"),
