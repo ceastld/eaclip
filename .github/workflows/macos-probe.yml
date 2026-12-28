@@ -1,6 +1,6 @@
 name: macOS build probe
 
-# Only exercise the native build. This workflow never signs or publishes a release.
+# Local ad hoc signing only. No distribution credentials or publishing steps.
 on:
   push:
     branches: [codex/macos-probe]
@@ -53,6 +53,12 @@ jobs:
       - name: Test RustShot GIF scaling and palettes
         run: cargo test --locked -p rustshot-gif-codec --lib
 
+      - name: Link ScreenCaptureKit and test isolated PNG pasteboard writes
+        if: ${{ !cancelled() && steps.features.outcome == 'success' }}
+        run: |
+          cargo test --locked -p rustshot --lib --features embedded-host | tee "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'test macos_capture::tests::private_pasteboard_round_trips_synthetic_png_and_rejects_stale_writes ... ok' "$RUNNER_TEMP/rustshot.txt"
+
       - name: Check core without opening the clipboard
         id: core
         if: ${{ !cancelled() && steps.features.outcome == 'success' }}
@@ -90,17 +96,28 @@ jobs:
       - name: Link the complete native GPUI binary
         id: link
         if: ${{ !cancelled() && steps.full.outcome == 'success' }}
-        run: cargo build --locked -p cliphost-gpui --bin cliphost-gpui
+        run: cargo build --locked -p cliphost-gpui --bin cliphost-gpui --config 'profile.dev.package.gpui.opt-level=0'
+
+      - name: Build and verify the local development app
+        id: bundle
+        if: ${{ !cancelled() && steps.link.outcome == 'success' }}
+        run: |
+          python3 -B -m unittest discover -s scripts -p test_macos_dev_bundle.py
+          version=$(cargo metadata --no-deps --locked --format-version 1 | python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "cliphost-gpui"))')
+          python3 scripts/macos_dev_bundle.py --binary target/debug/cliphost-gpui \
+            --version "$version" --output "$RUNNER_TEMP/EaClip Dev.app"
 
       - name: Verify Chinese fixture search without starting the host or opening a window
-        if: ${{ !cancelled() && steps.link.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         timeout-minutes: 2
         run: |
           python3 - <<'PY'
           import json
+          import os
           import subprocess
 
-          command = ["target/debug/cliphost-gpui", "--fixture", "--inspect",
+          binary = os.path.join(os.environ["RUNNER_TEMP"], "EaClip Dev.app/Contents/MacOS/cliphost-gpui")
+          command = [binary, "--fixture", "--inspect",
                      "--language", "zh-CN", "--type", "text", "--query", "快速复制"]
           report = json.loads(subprocess.check_output(command, timeout=30))
           if report["mode"] != "fixture" or report["productionHostStarted"] is not False:
@@ -110,9 +127,10 @@ jobs:
           print("Chinese search passed. Desktop rendering and general pasteboard access remain untested.")
           PY
 
-      - name: Test deduplication and foreground window selection
+      - name: Test deduplication, data roots and foreground window selection
         if: ${{ !cancelled() && steps.core.outcome == 'success' }}
         run: |
-          cargo test --locked -p cliphost-core --lib -- clip_dedupe::tests:: active_window::tests:: | tee "$RUNNER_TEMP/core-tests.txt"
+          cargo test --locked -p cliphost-core --lib -- clip_dedupe::tests:: active_window::tests:: macos_bootstrap_ macos_data_roots_ | tee "$RUNNER_TEMP/core-tests.txt"
           grep -F 'test clip_dedupe::tests::' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_bootstrap_protects_the_entire_application_bundle ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'test active_window::tests::last_visible_foreground_skips_except_and_invisible ... ok' "$RUNNER_TEMP/core-tests.txt"
