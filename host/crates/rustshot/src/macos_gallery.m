@@ -189,7 +189,7 @@ static BOOL gStore(int dir, NSArray<GalleryEntry> *rows) {
     BOOL ok = written == data.length && fsync(fd) == 0;
     if (close(fd)) ok = NO;
     if (ok && !renameat(dir, temporary, dir, IndexName)) return YES;
-    unlinkat(dir, temporary);
+    unlinkat(dir, temporary, 0);
     return NO;
 }
 
