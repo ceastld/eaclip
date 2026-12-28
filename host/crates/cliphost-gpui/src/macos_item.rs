@@ -55,6 +55,9 @@ fn menu_actions(rows: &[(&str, bool)], favorite: bool) -> Vec<ItemAction> {
         }
     }
     if single && visual.is_some() {
+        if visual == Some(true) {
+            actions.push(CopyGif);
+        }
         actions.push(Pin);
         if visual == Some(true) {
             actions.push(Annotate);
@@ -453,6 +456,11 @@ impl ClipboardPreview {
                             )
                         });
                     }
+                    ItemAction::CopyGif => {
+                        this.run_host(false, Some(ActionNotice::MacCopy), cx, move |host| {
+                            host.copy_macos_gif_native(&item.id, item.favorite, &request)
+                        });
+                    }
                     ItemAction::Pin | ItemAction::PinImages => this.macos_edit_selected(true, cx),
                     ItemAction::Annotate => this.macos_edit_selected(false, cx),
                     ItemAction::Recognize => {
@@ -622,7 +630,7 @@ mod tests {
         );
         assert_eq!(
             menu_actions(&[image], false),
-            [Copy, Pin, Annotate, Recognize, Reveal, Edit, Favorite, FavoriteTo, Unpin, Delete]
+            [Copy, CopyGif, Pin, Annotate, Recognize, Reveal, Edit, Favorite, FavoriteTo, Unpin, Delete]
         );
         assert_eq!(
             menu_actions(&[text, ("TextClipItem", true)], false),
@@ -646,6 +654,16 @@ mod tests {
         assert!(!menu_actions(&[image, text], false).contains(&PinImages));
         assert!(!menu_actions(&[files], false).contains(&Recognize));
         assert!(menu_actions(&[], false).is_empty());
+    }
+
+    #[test]
+    fn macos_copy_as_gif_requires_a_single_image() {
+        use ItemAction::CopyGif;
+        let image = ("ImageClipItem", false);
+        assert!(menu_actions(&[image], false).contains(&CopyGif));
+        assert!(!menu_actions(&[image, image], false).contains(&CopyGif));
+        assert!(!menu_actions(&[("FileClipItem", false)], false).contains(&CopyGif));
+        assert!(!menu_actions(&[("Text", false)], true).contains(&CopyGif));
     }
 
     #[test]
@@ -692,7 +710,7 @@ mod tests {
         assert_eq!(menu_actions(&[("Text", false)], true), [Copy, Pin]);
         assert_eq!(
             menu_actions(&[("Image", false)], true),
-            [Copy, Pin, Annotate, Recognize]
+            [Copy, CopyGif, Pin, Annotate, Recognize]
         );
         assert!(menu_actions(&[("File", false)], true).is_empty());
         assert!(menu_actions(&[("Text", false), ("Text", false)], true).is_empty());

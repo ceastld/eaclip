@@ -15,6 +15,10 @@
 
 use super::*;
 
+#[cfg(target_os = "macos")]
+#[path = "macos_finder_drop.rs"]
+mod finder;
+
 const MAX_DROP_FORMAT_BYTES: usize = 32 * 1024 * 1024;
 const DROP_RETIRED: &str = "Drag request belongs to a retired window or page.";
 

@@ -1,4 +1,7 @@
-//! Prepare a complete GIF file before touching the Windows clipboard.
+//! Prepare a complete GIF before publishing a file drop or pasteboard item.
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos_gif_snapshot.rs"]
+pub(crate) mod snapshot;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 

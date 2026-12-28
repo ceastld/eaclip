@@ -1025,7 +1025,7 @@ fn is_browser_process(stem: &str) -> bool {
     )
 }
 
-fn file_drop_record(files: &[String], source: &str) -> ClipRecord {
+pub(crate) fn file_drop_record(files: &[String], source: &str) -> ClipRecord {
     let mut item = ClipRecord::new_text(files.join("\n"), source);
     item.kind = ClipKind::FileClipItem;
     item.file_paths = files.to_vec();

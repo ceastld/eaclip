@@ -1423,6 +1423,7 @@ bool rustshot_macos_pin_menu(uint32_t actions, void *context, PinMenuReply reply
                         menuAction(menu, label(zh, en), choice, @selector(selectItem:)).tag = tag;
                 };
                 add(1, @"复制", @"Copy");
+                add(262144, @"复制为 GIF", @"Copy as GIF");
                 add(8, @"复制为纯文本", @"Copy as Plain Text");
                 add(16, @"按选择顺序倒序复制", @"Copy in Reverse Selection Order");
                 add(2, @"贴到屏幕", @"Pin to Screen");

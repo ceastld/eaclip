@@ -190,6 +190,7 @@ pub enum ItemAction {
     PinImages = 32768,
     Compose = 65536,
     Reveal = 131072,
+    CopyGif = 262144,
 }
 
 /// The host retains the original list lease until a choice or cancellation.

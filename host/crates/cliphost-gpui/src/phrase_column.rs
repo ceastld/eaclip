@@ -679,7 +679,16 @@ impl ClipboardPreview {
         let row = appearance::row_chrome_with_wallpaper(
             SharedString::from(format!("phrase-row-{id}")), group, &settings, &tokens,
             self.dark, selected, false, false, last, self.snapshot, self.window_background.snapshot().is_some(),
-        )
+        );
+        #[cfg(target_os = "macos")]
+        let row = row.when(!self.snapshot && !self.list_hover_blocked(cx)
+            && !self.phrases.loading && !self.search.read(cx).is_composing(), |row| {
+            row.children(self.model.host().and_then(|host| self.macos_hover.favorite(
+                host, &item, (index, generation, session),
+                self.configuration["clipListImageHoverPreviewEnabled"].as_bool() != Some(false), t,
+            )))
+        });
+        let row = row
         .cursor_pointer()
         .text_size(px(settings.font_size_px as f32))
         .line_height(relative(metrics.text_line_height))
