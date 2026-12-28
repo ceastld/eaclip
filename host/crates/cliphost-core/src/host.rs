@@ -1141,6 +1141,14 @@ impl HostState {
         Ok(())
     }
 
+    /// GPUI owns the system panel on non-Windows platforms. Apply the same
+    /// isolation and dialog policy before it can present that panel.
+    #[cfg(not(windows))]
+    pub fn native_path_dialogs_enabled(&self) -> bool {
+        crate::clipboard::native_dialogs_enabled()
+            && self.require_external_effects("browse external paths").is_ok()
+    }
+
     fn project_output_clip(&self, item: &ClipRecord) -> Result<ClipRecord, String> {
         self.store().lock().core_io_clip(item).map_err(|e| e.to_string())
     }
@@ -3106,8 +3114,15 @@ impl HostState {
         if items.len() == 1 {
             crate::paste::prepare_copy_record(&items[0], opts)
         } else {
-            let (text, files) = crate::ole_drag::multi_items_text_and_files(items);
-            crate::clipboard_payload::prepare_text_and_files(&text, &files)
+            #[cfg(target_os = "macos")]
+            {
+                crate::clipboard_payload::prepare_multi_paste(items, opts.plain_text)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let (text, files) = crate::ole_drag::multi_items_text_and_files(items);
+                crate::clipboard_payload::prepare_text_and_files(&text, &files)
+            }
         }
     }
 
@@ -7956,6 +7971,68 @@ impl HostState {
         Ok(json!({ "ok": true }))
     }
 
+    /// A desktop pin or editor can only consume the stamped list item. Never
+    /// accept a file path from a menu, nor populate the pasteboard for handoff.
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    pub fn macos_rustshot_item(
+        &self,
+        id: &str,
+        favorite: bool,
+        image: bool,
+        request: &NativeClipboardActionRequest,
+    ) -> Result<Vec<u8>, String> {
+        use crate::storage_core::resources::read_pinned_local_file_bounded;
+        self.require_external_effects("open desktop pin or image editor")?;
+        if crate::clipboard::is_headless() || crate::NATIVE_ACCEPTANCE_BUILD
+            || std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() == Ok("1")
+        {
+            return Err("Isolated instances cannot open desktop pins.".into());
+        }
+        let verify = || self.verify_native_clipboard_action_locked(&self.inner.lock(), request);
+        verify()?;
+        let (store, paths) = {
+            let inner = self.inner.lock();
+            (inner.store.clone(), inner.paths.clone())
+        };
+        let lookup = || -> Result<_, String> {
+            let db = store.lock();
+            if favorite {
+                let item = db.get_favor(id).map_err(favorite_not_found)?;
+                if item.is_folder { return Err("请选择一条收藏内容。".into()); }
+                Ok((item.kind, item.update_time, item.image_path, item.body_text, None))
+            } else {
+                let item = db.get_clip(id).map_err(item_not_found)?;
+                Ok((item.kind, item.update_time, item.image_path, item.body_text, Some(item.content_hash)))
+            }
+        };
+        let source = lookup()?;
+        verify()?;
+        if !image {
+            if !matches!(source.0, ClipKind::TextClipItem | ClipKind::LinkClipItem
+                | ClipKind::HtmlClipItem | ClipKind::QQRichTextItem)
+            {
+                return Err("请选择一段文字。".into());
+            }
+            return source.3.filter(|s| !s.trim().is_empty() && s.len() <= 1024 * 1024)
+                .map(String::into_bytes).ok_or_else(|| "文字为空或超过 1 MiB。".into());
+        }
+        let path = source.2.as_deref().map(Path::new).ok_or("找不到图片。")?;
+        if source.0 != ClipKind::ImageClipItem || !path.starts_with(&paths.image_library)
+            || !paths.is_allowed_image_content_file(path)
+        {
+            return Err("请选择图片库中的静态图片。".into());
+        }
+        let (_original, bytes) = read_pinned_local_file_bounded(path, 64 * 1024 * 1024)
+            .map_err(|_| "图片不可访问或超过 64 MiB。")?;
+        if source.4.as_ref().is_some_and(|hash| {
+            hash.len() == 64 && !hash.eq_ignore_ascii_case(&crate::model::sha256_hex(&bytes))
+        }) || source != lookup()? {
+            return Err("原图已更改，请重新选择。".into());
+        }
+        verify()?;
+        Ok(bytes)
+    }
+
     pub fn image_bytes(&self, id: &str) -> Result<(Vec<u8>, String), String> {
         let (store, paths) = {
             let inner = self.inner.lock();
@@ -12217,11 +12294,14 @@ impl HostState {
 
     pub fn window_state_dto(&self) -> Value {
         let inner = self.inner.lock();
+        let paused = !inner.config.clip_monitor_on;
+        #[cfg(target_os = "macos")]
+        let paused = paused || !crate::clipboard::macos_text_monitoring();
         json!({
             "host": "clipboard",
             "isPinned": inner.window_pinned,
             "isCollapsed": inner.is_collapsed,
-            "isMonitorPaused": !inner.config.clip_monitor_on,
+            "isMonitorPaused": paused,
             "closeBehavior": inner.ui.close_behavior,
             "showTrayIcon": inner.ui.show_tray_icon,
             "isClipboardEditing": inner.ui.clipboard_editing,

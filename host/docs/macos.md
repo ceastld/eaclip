@@ -1,21 +1,118 @@
-# eaclip 的 macOS 首版方案
+# EaClip 与 RustShot 的 macOS 适配
 
-这是一份可行性方案。首轮建议沿用 Rust + GPUI，先做 Apple Silicon 版。先用 GitHub Actions 拿到原生编译结果，再借用或短租一台能操作桌面、有 Metal 图形设备的 Mac 验收。暂定以 macOS 15.0 为部署目标，最低支持版本要等对应系统验证后再公布。
+目标是从同一套 Rust 工作区发布包含 RustShot 的 EaClip。首个构建目标为 Apple Silicon，部署目标暂定 macOS 15.0。当前是开发分支，尚未发布。Windows 的默认构建、版本标签和更新源保持独立。
 
-首个可试用版本应能完成一件事。用户在「文本编辑」复制一段中文，在另一应用复制第二段，打开历史搜索第一段，选中后按 ⌘V 能贴回原文。退出重开后两条记录都在。自动回贴可以单独关闭。
+## 如何判断进度
+
+| 范围 | 当前分支的实现 | 完整发布前还需验证或实现 |
+| --- | --- | --- |
+| [宿主](../crates/cliphost-gpui/src/main.rs)与窗口 | GPUI 启用 Mac 字体后端，支持 Dock、菜单栏、会话快捷键、同一数据目录的进程锁和原生文件选择 | 在有 Metal 设备的桌面实测中文输入法、Retina、焦点、快捷键冲突与多桌面。补齐命令行二次唤起和开机启动 |
+| [历史采集](../crates/cliphost-core/src/macos_clipboard.rs)与[写回](../crates/cliphost-core/src/macos_clipboard_write.rs) | 每次启动默认暂停。开启后采集新复制的文字、HTML、RTF、单张或多张图片及文件 URL，按来源应用排除。复用 SQLite、去重和搜索，支持多选复制 | Finder、浏览器、办公软件的往返与授权变更。自动回贴需单独授权并复核目标 |
+| [截图](../crates/rustshot/src/macos_capture.rs)与[标注](../crates/rustshot/src/macos_editor.m) | 主屏复制、单屏和跨屏选区、横向与纵向滚动截图、图形、文字、序号、取色、遮盖、撤销重做、保存、复制和本机中英文 OCR 与扫码 | 实机授权、混合缩放下的跨屏拖动、连续滚动及识别质量 |
+| [本地图库](../crates/rustshot/src/macos_gallery.m) | 已保存或手动添加的本地媒体、缩略图、搜索、分类、星标、定位、播放、静态图标注与贴图 | 实测外接盘断开、文件被移动、权限变更与批量导入 |
+| [贴图](../crates/rustshot/src/macos_pin.m)与[图片工具](../crates/rustshot/src/macos_image_tools.m) | 文字和静态图贴到桌面、裁剪、旋转、镜像、取色、编辑文字、分组、平铺和另存。多图拼接和 GIF 导出 | 贴图当前只在本次运行保留。实测全屏应用、不同色彩空间及大批量导出 |
+| [录屏](../crates/rustshot/src/macos_record.m) | 整屏或选区，帧率、尺寸、鼠标、系统音频、麦克风与实时标注独立设置，H.264 MP4，菜单栏停止或取消 | 实录音画同步、标注图层与窗口过滤、麦克风拒权、断屏、磁盘不足和退出恢复 |
+| [账号](../crates/cliphost-core/src/alinko/vault.rs)和同步 | 保留现有数据模型与协议。Mac 文本采集不向设备同步交付原始快照 | 用 [Keychain](https://developer.apple.com/documentation/security/adding-a-password-to-the-keychain) 保存凭据，补齐授权回调、注销、离线恢复、设备互传、历史导入与备份还原 |
+| [构建检查](../../.github/workflows/macos-probe.yml)和[打包](../scripts/macos_release_bundle.py) | 检查默认的 `fusion`、`rustshot/embedded-host` 和 `gpui/font-kit`，测试独立粘贴板，链接后组装及临时签名开发包。正式脚本默认仅离线预检 | 确认正式标识、Developer ID 签名、公证、干净系统首次安装与升级回退 |
+
+`--no-default-features` 只用于区分宿主与引擎错误。完整检查始终编译带 RustShot 的主程序。Windows 的工作进程、钩子、触发器与工作台页面保留在 Windows 后端。Mac 缺少的页面不能用空实现通过功能验收。
+
+## 在 Mac 上验证
+
+在 `host/` 下使用仓库固定的 Rust 工具链、Xcode 和 Metal 编译工具。先用专用测试账户，关闭远程桌面的剪贴板同步。以下步骤使用 Debug 数据目录和临时生成的应用包。脚本拒绝覆盖已有包，也不会安装或发布。
+
+```bash
+export MACOSX_DEPLOYMENT_TARGET=15.0
+cargo test --locked -p rustshot-gif-codec --lib
+cargo test --locked -p rustshot --lib --features embedded-host
+cargo run --locked -p rustshot --example macos_workspace --features embedded-host,smoke-tests
+cargo test --locked -p cliphost-core --lib -- macos_ clipboard_payload::macos::tests:: clip_dedupe::tests:: active_window::tests::
+cargo build --locked -p cliphost-gpui --bin cliphost-gpui
+version=$(cargo metadata --no-deps --locked --format-version 1 | python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "cliphost-gpui"))')
+app="$(mktemp -d)/EaClip Dev.app"
+python3 scripts/macos_dev_bundle.py --binary target/debug/cliphost-gpui --output "$app" --version "$version"
+"$app/Contents/MacOS/cliphost-gpui" --fixture --inspect --language zh-CN --type text --query 快速复制
+```
+
+`--fixture --inspect` 在创建窗口和启动真实宿主之前返回，只检查随包样例。可先用 `"$app/Contents/MacOS/cliphost-gpui" --fixture --language zh-CN --exit-after-ms 30000` 观察字体和缩放。完整桌面试用执行 `open "$app"`。临时签名不能替代真实分发签名，权限复测应使用稳定安装路径和签名身份。
+
+1. **启动与记录**。新账户首次启动应直接进入历史窗口。焦点在列表时，即使鼠标移出，主窗也应保持可见。从窗口左下角开启本次剪贴板记录。系统询问时按 [AppKit 的访问策略](https://developer.apple.com/documentation/appkit/nspasteboard/accessbehavior-swift.enum) 处理。macOS 15.4 及以上只有持续允许才开始后台记录。拒绝、撤销或取消时应保持暂停，不能反复弹窗。开启前已有的内容不入库。
+2. **搜索与复制**。在两个应用中先后复制中文、多行和 emoji。用 ⌘F 搜索第一条，选中后按 ⌘C，回到其他应用按 ⌘V。确认自身写回不重复入库，随后一次外部复制仍可记录。暂停、退出重启后复查历史和当前开关。现有 180 毫秒去抖会合并部分连续复制，应记录漏记情况。
+3. **格式与隐私**。在 Finder 多选文件和目录，在浏览器复制带格式文字，在预览中复制图片。分别检验列表、搜索、收藏和写回。用合成内容测试跳过 [Concealed、Transient 等标记](https://nspasteboard.org/)、远程剪贴板、来源排除项和过期写入。来源应用可能不加标记，不能保证过滤所有敏感内容。开发测试不要使用真实密码或把正文写入日志。
+4. **截图**。从“截图”菜单点“复制主屏幕截图”。测试拒绝录屏权限、授权后重试、显示器切换和复制后在预览中从剪贴板新建。检查 PNG 尺寸、色彩、指针和 Retina 比例。截图期间外部复制导致版本变化时应取消写回。AppKit 的版本检查与取得写入权分开执行，仍需实测并发。分别在记录打开和暂停时检查图片历史。
+5. **数据与实例**。Debug 默认使用 `~/Library/Application Support/EaClip Dev`，Release 预留 `~/Library/Application Support/EaClip`。检查重启、目录丢失和只读目录。显式隔离根仍优先，禁止写入应用包。用同一数据目录直接启动两个进程，确认只有一个进程能打开数据库，进程退出后可以重启。`--test-instance` 不覆盖正常菜单、系统弹窗与 Dock 点击。
+
+## 桌面操作与验收
+
+正常启动后从菜单栏剪贴板图标打开历史、选区截图、贴图或录屏。选中“本次启用全局快捷键”后，⌥⌘V 打开历史，⌥⌘S 选区截图，⌥⌘P 贴出剪贴板。三项中有冲突时整组保持关闭。未开启全局快捷键时，EaClip 前台仍可用 ⇧⌘S 截图和 ⇧⌘P 贴图。隔离实例和样例模式不安装这些入口。截图和录屏使用 ScreenCaptureKit 排除当前 EaClip 进程的窗口，验收时要检查历史、贴图、标注窗口与录制过程中新开的窗口。
+
+- **历史操作**　首次授权时可先复制一段非敏感文字，允许持续访问后再开启记录。用 ⌘ 点选多条，Shift 连选，列表聚焦时 ⌘A 全选。历史右键支持按选择顺序复制、倒序复制、收藏、置顶和删除。全部选中项为文字时可“复制为纯文本”。回车、点击和悬浮按钮使用复制，在目标应用按 ⌘V 完成粘贴。
+
+- **选区与标注**　从指针所在屏拖选，拖动选框或四角调整范围，右键重选，⌘A 全选，空格隐藏或显示工具栏。颜色和粗细按钮循环切换。取色工具单击使用原图颜色，双击复制十六进制值。隐私内容应使用实心遮盖。⌘Z 撤销，⇧⌘Z 重做，回车或 ⌘C 复制，⌘S 保存 PNG，⌘P 贴图，Esc 取消。
+- **图片与识别**　“截图”菜单可标注剪贴板、所选记录或本地静态图片。OCR 与扫码只分析当前选区，结果可编辑并手动复制，扫码结果不会自动打开。历史或收藏中右键单张图片可识别文字并打开收藏草稿，用户确认才保存。识别期间切换选区或移动原图时应丢弃过期结果。检查中文、英文和网址。用无文字样例、损坏图片和多帧 GIF 检查失败提示。
+- **富文本**　HTML 或 RTF 没有纯文本副本时，按可见文字生成可搜索内容。测试中文、表情、换行、加粗、斜体、删除线和颜色，再用纯文本复制确认不残留格式。RTF 转换为文字和 HTML 存储，写回时按基础样式重新生成，附件、字段和复杂排版不保留。
+- **滚动截图**　在未添加标注的屏幕选区点“长图”，先选纵向或横向，再在原窗口慢慢滚动，保持相邻画面有重叠。可以启用固定栏识别。看预览的绿色框确认位置，若提示重叠不足，回滚至上一次成功位置。暂停和撤销会停止当前采集流，点“继续”重新取帧。完成后返回标注，取消回到原截图。测试反向滚动、快速连续滚动、尺寸变化和断屏。单帧上限 1600 万像素，合成长图上限 3200 万像素，单边最多 65535 像素。
+- **查看长图**　在长图或本地图片的标注窗口捏合，或按住 ⌘ 滚动缩放。滚动平移，⌘0 适合窗口，⌘1 按原始像素显示。核对放大后标注的位置、裁剪边缘、导出尺寸和颜色。
+- **贴图**　从历史或收藏右键贴出一条文字或库中图片。检查滚轮缩放、锁定、透明度、鼠标穿透、再次标注和复制。右键可裁剪、旋转、翻转、取色、编辑文字、撤销或重做一步，并另存 PNG 或 TXT。管理器可以按组隐藏和显示，平铺时保留锁定贴图的位置。穿透后通过“贴图”菜单恢复位置并解锁。
+- **拼图与 GIF**　从“截图”菜单选择本地静态图，调整顺序、间距和列数，分别导出横拼、竖拼、网格、等宽长图与多帧 GIF。长图按最窄的原图等比拼接，重叠区域需事先裁剪。
+- **录屏**　选择显示器，或在尚未添加标注的屏幕选区使用“录屏”。选择新的 MP4 文件名，设置帧率、分辨率上限和是否显示光标。系统音频与麦克风默认关闭，勾选麦克风并确认保存后才请求访问。分别验证静音、仅系统音频、仅麦克风和两路混合。检查拒绝后不继续录制、状态栏停止或取消、同名文件保护和异常恢复。正式与临时 Release 签名都仅加入[音频输入权限](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.device.audio-input)。
+
+- **多图采集**　用多张 PNG、GIF、JPEG 或 TIFF 检查顺序和去重。每批上限 20 张、8000 万像素、规范化后 64 MiB。损坏、超限、剪贴板版本失效和取消都应回滚并清理缓存。文件 URL 优先于同一项的缩略图。混合独立文件与图片时整批跳过。
+- **跨屏截图**　显式选择“跨屏截图与标注”，逐屏取帧，最多 16 块、合计 8000 万像素。拖选或 ⌘A 后回车，按选区涉及的最高像素密度合成，输出上限 4000 万像素，单边最多 32768 像素。检查负坐标、上下排列、透明间隙、接缝和捕获途中断屏。长图和录屏仍从单屏选区进入。
+- **本地图库**　验证明确保存后才登记。取消、失败、单纯复制、文字贴图和录制临时文件不得入库。数据根下的 `RustShotGallery/index.json` 保存本地文件路径及元数据。验证清空索引后原件仍能打开，移动或移除原件不导致崩溃。
+- **录屏实时标注**　默认关闭。分别测试整屏和区域录制。仅以当前进程的画布窗口作为过滤例外。检查笔迹、箭头和矩形进入成片，工具栏、历史和贴图保持隐藏。右键穿透后继续操作原窗口，测试显示器断开时停止和善后。
+- **退出与保存**　从 Dock 退出时也要等待本地写入完成。检查录屏、标注和图库保存期间的保护提示。应用先取消系统终止请求，再按普通退出流程处理，因此系统注销或重新启动可能需要再次发起。强制退出无法保证保存。
+
+## RustShot 的发布要求
+
+- **抓屏与标注**。按显示器处理逻辑点、物理像素、负坐标和不同缩放，测试拖选、取消、多屏、旋转、长截图和休眠恢复。共享选区几何、图像变换和标注文档。覆盖撤销重做、复制、保存到图库及错误恢复。
+- **贴图和图片工具**。用 AppKit 窗口承载置顶、穿透、缩放和分组，验证全屏应用与桌面切换。覆盖取色、裁剪、GIF、拼图和批量导出。几何、像素和调色板测试只能证明对应计算正确。
+- **录屏与 OCR**。用 [ScreenCaptureKit](https://developer.apple.com/documentation/screencapturekit/capturing-screen-content-in-macos) 采集画面和音频，独立处理麦克风授权，验证录制标注、音画同步、断开设备、磁盘不足、取消和成片可播放。对 [Vision](https://developer.apple.com/documentation/vision/recognizetextrequest) 实测中英文、离线识别、文字位置与耗时，按结果再决定是否需要额外的本地模型。
+- **平台集成**。对 Quicker、资源管理器、Win+V 等入口逐项选择 Mac 等价交互或明确标记 Windows 专属。跨应用回贴需要检查[事件发送权限](https://developer.apple.com/documentation/coregraphics/cgpreflightposteventaccess())。权限不足、目标窗口变化或剪贴板版本不符时停止发送按键。
+
+## 在 Windows 上推进
+
+```powershell
+Set-Location host
+rustup run 1.91.0 cargo check --locked --target-dir target/macos-probe-win-191 -p cliphost-gpui --bin cliphost-gpui
+rustup run 1.91.0 cargo test --locked --target-dir target/macos-probe-win-191 -p cliphost-core --lib -- macos_ active_window::tests:: clip_dedupe::tests::
+rustup run 1.91.0 cargo tree --locked -p cliphost-gpui --target aarch64-apple-darwin -e normal --depth 1 --format '{p} {f}'
+python -B -m unittest discover -s scripts -p 'test_macos*py'
+```
+
+依赖树只验证特性解析。[GPUI 构建脚本](../vendor/gpui/build.rs) 与原生桥接库需要在 Mac 上执行。专用分支 `codex/macos-probe` 推送会启动 [GitHub 托管的 Apple Silicon 检查](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)。默认 macOS 15，也可手动选择 26。工作流不上传应用，不触发 Windows 发布。核对日志时区分各阶段与最终任务结果。
+
+运行 Quicker 动作仅支持 Windows。macOS 保留已有收藏的动作 ID 和参数，不连接 Quicker 插件，也不调用 `quicker:` 协议。工作流会核对 [`quicker_action::tests::non_windows_quicker_launch_is_unavailable`](../crates/cliphost-core/src/quicker_action.rs) 已实际运行并通过。
 
 ## 如何发布
 
 | 阶段 | 产物与用途 | 进入下一阶段的条件 |
 | --- | --- | --- |
 | 构建验证 | 原生 Debug 可执行文件，仅在测试环境运行。无需发布证书 | 核心检查、链接和样例搜索通过。单独确认 GPUI 文字能显示 |
-| 开发试用 | 本机生成的 `eaclip.app`，用独立开发标识和测试数据 | 完成文本流程、权限拒绝与恢复、退出重启和重复启动测试 |
+| 开发试用 | 本机生成的 `EaClip Dev.app`，用独立开发标识和测试数据 | 完成剪贴板、RustShot、账号、权限与多实例桌面验收 |
 | 公开预览 | Developer ID 签名、公证过的只读 DMG，放到 GitHub Pre-release | 在干净环境用浏览器下载同一份 DMG，实测安装、首次启动和升级 |
 | 稳定版 | 沿用通过验证的分发方式，独立的 Mac 下载入口 | 每个宣称支持的架构和最低系统有实测记录，能撤回有问题的版本 |
 
-个人开发和在自己的设备上测试可先不加入付费计划。准备向其他人发包时，再落实 [Apple Developer Program](https://developer.apple.com/help/account/membership/programs-overview/)、团队归属和正式 Bundle ID。普通会员[年费为 99 美元或当地价格](https://developer.apple.com/help/account/membership/program-enrollment/)。首版选站外分发，便于单独验证快捷键和跨应用回贴。若以后上 Mac App Store，需要另验 [App Sandbox](https://developer.apple.com/macos/distribution/) 下的功能。
+个人开发和在自己的设备上测试可先不加入付费计划。准备向其他人发包时，再落实 [Apple Developer Program](https://developer.apple.com/help/account/membership/programs-overview/)、团队归属和正式 Bundle ID。普通会员[年费为 99 美元或当地价格](https://developer.apple.com/help/account/membership/program-enrollment/)。首版建议站外分发，便于单独验证快捷键和跨应用回贴。若以后上 Mac App Store，需要另验 [App Sandbox](https://developer.apple.com/macos/distribution/) 下的功能。
 
 ### 发布候选包
+
+在 Apple Silicon Mac 上，先运行 `python3 -B scripts/verify_macos_release.py`，核验完整 Release 构建、图标转换、动态库、临时签名、中文样例和只读 DMG 校验和。[打包验证工作流](../../.github/workflows/macos-package-probe.yml)在独立分支的打包脚本变更时执行同样的检查。它使用独立标识，不需要开发者凭据，测试结束即清理应用和镜像，不测试 Gatekeeper 的首次下载行为。
+
+在 `host/` 下使用 Python 3.11 或更新版本。下面的预检只读取项目版本、特性、图标和标识，不提交公证，也不会创建安装包。
+
+```bash
+python3 -B scripts/macos_release_bundle.py --dry-run --build-number 1 --format dmg --notarize
+```
+
+脚本沿用宿主的 `net.getquicker.cliphost.tauri`，签名前须在开发者账号确认归属和可用性。构建图标来自现有 Fusion ICO，建议在正式发行前核对高分辨率显示效果。在已配置签名身份和钥匙串公证档案的 Apple Silicon 发布机，确认提交、构建号和目标目录后执行下面的命令。可将 `dmg` 换成 `zip`，预览另传 `--beta N`。
+
+```bash
+python3 -B scripts/macos_release_bundle.py --execute --build-number "$BUILD_NUMBER" \
+  --format dmg --identity "$DEVELOPER_ID" --notarize --keychain-profile "$NOTARY_PROFILE"
+```
+
+签名和公证路径会使用 Apple 服务。输出位于 `target/macos-dist/` 下的新目录，包含审计记录和校验和。只有签名、尚未公证的包会标记为 `unnotarized`。脚本不会安装应用、创建 Git 标签或发布 Release。
 
 1. 另建受保护的 Mac 发布任务，只处理核对过的提交和版本。预览建议用 `mac-vX.Y.Z-beta.N`，GitHub 标记为预发布且不设 Latest。记录 Cargo 版本、预览序号与 SHA。沿用已有 Cargo 版本，避免为 Mac 试包触发 Windows 版本递增流程。保留 [Windows 工作流](../../.github/workflows/rust-release.yml)、[更新通知](../../.github/workflows/notify-update-api.yml) 和 Quicker 分发的现有约定。
 2. 在原生 Mac 上用锁文件构建 Release。把主程序放进 `eaclip.app/Contents/MacOS/`，资源放在 `Contents/Resources/`。核对 `Info.plist` 的可执行文件名、稳定的 Bundle ID、三段版本、递增构建号和最低系统，检查 Mach-O 架构及动态库路径。开发版与发行版分开标识。权限回归用与发行一致的签名身份和安装位置。
@@ -33,64 +130,3 @@ shasum -a 256 "$DMG"
 ```
 
 首版由用户退出应用后替换整个 `.app`。禁用 [Windows 更新器](../crates/cliphost-updater/src/lib.rs) 的检查和安装入口。回退演练要验证旧版能否读取新版数据，必要时先恢复升级前备份。等升级与回退跑通，再评估独立签名更新源、Homebrew 和 Intel 支持。
-
-## 如何在 Windows 上推进
-
-[xtool 2.0 beta](https://github.com/xtool-org/xtool/pull/449) 可以交叉构建 macOS 应用，[beta.2](https://github.com/xtool-org/xtool/releases/tag/2.0.0-beta.2) 还加入了 [Linux 上经 Wine 使用 Metal 编译器](https://github.com/xtool-org/xtool/pull/471) 的支持。可用它做独立 Swift 试验。eaclip 的入口是 Cargo。[本仓 GPUI 构建脚本](../vendor/gpui/build.rs) 用构建主机的 `cfg(target_os = "macos")` 启用绑定和着色器生成。单加 Darwin target 会跳过这段。即使交叉链接成功，剪贴板权限、前台焦点和 Gatekeeper 仍需在 macOS 上验证。
-
-**本地每天做的检查**包括共享逻辑测试、Windows 回归和 Mac 依赖树检查。下列命令在仓库根运行。最后一条只解析依赖，不编译 Mac 程序。
-
-```powershell
-Set-Location host
-rustup run 1.91.0 cargo test --locked --target-dir target/macos-probe-win-191 -p cliphost-core --lib clip_dedupe::tests::
-rustup run 1.91.0 cargo tree --locked -p cliphost-gpui --target aarch64-apple-darwin -e normal --depth 1 --format '{p} {f}'
-```
-
-**云端编译**用独立的 [macOS build probe](../../.github/workflows/macos-probe.yml)。将工作流随专用分支 `codex/macos-probe` 推送即可首次试跑，进入默认分支后也能[手动运行](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)。使用 [GitHub 托管的 macos-26 ARM64 环境](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)。公开仓库使用这种标准运行器免费。任务只读检出，没有发布步骤。首次运行先收集编译错误，暂不设为 Windows 合并条件。
-
-检查顺序为工具链、GPUI 特性、核心库、[Metal 工具链](https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components)、主程序链接、中文样例搜索、去重测试和 Quicker 动作的平台限制测试。按首个失败阶段修复并保留同一提交的日志。`--fixture --inspect` 在 [main.rs](../crates/cliphost-gpui/src/main.rs) 创建窗口前返回，只能证明二进制能运行并查到样例。`--headless` 会抑制系统交互，但主程序仍可能创建 GPUI 窗口。
-
-运行 Quicker 动作仅支持 Windows。macOS 保留已有收藏的动作 ID 和参数，不连接 Quicker 插件，也不调用 `quicker:` 协议。工作流会核对 [`quicker_action::tests::non_windows_quicker_launch_is_unavailable`](../crates/cliphost-core/src/quicker_action.rs) 已实际运行并通过。
-
-## 开发顺序与验收
-
-### 1. 让主窗口真正可用
-
-- [GPUI 依赖](../crates/cliphost-gpui/Cargo.toml) 关闭了默认特性，当前 Mac 依赖树只给 GPUI 启用 `windows-manifest`。[Mac 后端](../vendor/gpui/src/platform/mac/platform.rs) 缺少 `font-kit` 时使用 `NoopTextSystem`。先为 macOS 单独启用 `font-kit`，保留 Windows 配置，审查锁文件变化。用真实窗口确认中英文、emoji、中文输入法候选和 Retina 缩放。
-- [渲染器](../vendor/gpui/src/platform/mac/metal_renderer.rs) 找不到 Metal 设备会退出。租用远程 Mac 前确认能登录图形桌面并使用 Metal。SSH 用于编译，屏幕共享用于窗口、键盘和系统弹窗。远程工具的剪贴板同步会产生额外写入，测试时关闭该同步。
-- 先在 Mac 的 `host/` 运行下列命令。第一条不打开窗口，第二条显示样例窗口。两条都不采集系统剪贴板。
-
-```bash
-cargo run --locked -p cliphost-gpui --bin cliphost-gpui -- --fixture --inspect --type text --query 快速复制
-cargo run --locked -p cliphost-gpui --bin cliphost-gpui -- --fixture --language zh-CN --exit-after-ms 30000
-```
-
-### 2. 打通本地文本历史
-
-保留现有 `ClipboardSnapshot → ClipRecord → AppStore` 与搜索、去重、收藏逻辑。用平台模块隔离 AppKit 与 Win32，共享层只收发 Rust 数据。GPUI 主线程负责 AppKit 对象和窗口，后台处理数据转换和 SQLite。以下各项按顺序实现，并在 Windows 保持原有测试。
-
-| 现有入口 | macOS 首版工作 |
-| --- | --- |
-| [数据路径](../crates/cliphost-core/src/paths.rs)、[位置解析](../crates/cliphost-core/src/data_location.rs) | 从用户 Application Support 目录定位 eaclip，保留数据库布局和显式测试根。避免依赖 `LOCALAPPDATA`、写入应用包或扫描 Windows 旧目录 |
-| [实例管理](../crates/cliphost-gpui/src/instance.rs)、[服务](../crates/cliphost-gpui/src/service.rs) | 非 Windows 分支只有进程内集合。增加按用户与数据根区分的进程锁和唤起通道，第二次启动激活已有窗口。暂不启动 Windows 管道、登录和同步 |
-| [采集](../crates/cliphost-core/src/clipboard.rs)、[等待](../crates/cliphost-core/src/clipboard_monitor_wait.rs) | 当前非 Windows 序号为 0，读取为空。用户明确开启记录后，以 [NSPasteboard.changeCount](https://developer.apple.com/documentation/appkit/nspasteboard/changecount) 建基线，只在变化时读文本。复用现有去抖和去重，读前后复核版本。连续变化时丢弃失效快照，测量短间隔复制的合并情况 |
-| [写入](../crates/cliphost-core/src/clipboard_payload.rs) | 在生成 Win32 格式之前分派到 Mac 文本写入。用自身写入后的版本抑制重复采集，避免固定时长屏蔽下一次外部复制。失败时显示错误 |
-| [菜单栏](../crates/cliphost-gpui/src/tray.rs)、[快捷键](../crates/cliphost-core/src/global_hotkey.rs)、[窗口](../crates/cliphost-gpui/src/platform.rs) | 从菜单栏先实现打开、暂停、恢复和退出。再加可配置全局快捷键，冲突时保留菜单入口。按 ⌘ 习惯调整界面提示和文本编辑键位 |
-| [跨应用粘贴](../crates/cliphost-core/src/paste.rs) | 默认选中即复制。自动回贴单独启用，预先记录原目标，隐藏窗口后复核焦点、剪贴板版本与[事件发送权限](https://developer.apple.com/documentation/coregraphics/cgpreflightposteventaccess())。目标变化、无法确认或权限不足时停止发键，明确提示手动粘贴 |
-
-权限要分开说明。后台读取遵循当前系统的 [NSPasteboard.accessBehavior](https://developer.apple.com/documentation/appkit/nspasteboard/accessbehavior-swift.enum/default)，按 API 可用性处理。在需要询问时从用户操作发起，拒绝后暂停并提供恢复入口，避免定时器反复触发提示。拒绝自动回贴不影响已获准的采集。对 [Concealed、Transient 等标志](https://nspasteboard.org/) 默认跳过整项。标志依赖来源应用，不能保证识别所有敏感文本。提供暂停和清除入口，不把剪贴板正文写入日志或测试附件。
-
-### 3. 分层验收
-
-| 环境 | 操作 | 通过标准 |
-| --- | --- | --- |
-| Windows 与 Mac 单元测试 | 用模拟读写端覆盖版本改变、自写后外部立即复制、暂停恢复、重复文本、敏感标记 | 失效与敏感内容零入库，自写不循环，用户下一次复制仍被采集 |
-| macOS 集成测试 | 用 [独立命名的粘贴板](https://developer.apple.com/documentation/appkit/nspasteboard/init%28name%3A%29) 和临时数据库测试中文、多行、emoji、空内容及读写失败 | 校验往返文本与数据库条数，全程不改通用剪贴板。此项不能覆盖系统隐私弹窗 |
-| 有图形桌面的 Mac | 专用测试用户中用「文本编辑」、Safari 和 VS Code 轮流复制。测试拒绝、撤销、重新允许、快捷键冲突、切换桌面、休眠唤醒和目标关闭 | 重启后能搜到原文。拒绝后无循环弹窗，失焦不误贴，重复启动只有一个采集进程。记录空闲 CPU、唤起延迟、复制间隔与漏记情况 |
-| 发行候选包 | 最低目标系统和当前系统分别测试。全新账户或干净快照用 Safari 下载 DMG，断网后拖入 Applications 并首次启动，再做旧版覆盖升级 | Gatekeeper 正常放行，无需手工清除隔离属性。权限状态可解释、历史与收藏保留、无重复实例。记录系统、架构、版本及下载摘要 |
-
-[隔离宿主](../crates/cliphost-gpui/src/service.rs) 可在仓库根已存在的 `.tmp/` 下使用独立子目录，配合 `--test-instance --data-root <绝对路径> --api-port 0`。该模式跳过正式托盘与部分启动逻辑，也不隔离系统剪贴板。菜单栏、真实权限和单实例必须用专用测试账户中的完整应用再验一次。
-
-### 4. 扩大范围
-
-文本流程稳定后依次做图片、文件 URL、富文本和收藏同步。同步启用前需接入 Keychain 并验证注销和凭据丢失。Quicker 动作、资源管理器、Win+V、RaiShot 等 Windows 入口按平台隐藏，保留共享协议兼容性。首轮不承诺 Intel、商店上架或自动更新。

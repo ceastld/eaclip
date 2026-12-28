@@ -9,9 +9,9 @@ pub mod file_browser;
 pub mod file_line;
 mod super_menu_dock;
 mod file_line_trigger;
-#[cfg(feature = "fusion")]
+#[cfg(all(windows, feature = "fusion"))]
 mod fusion_tools;
-#[cfg(feature = "fusion")]
+#[cfg(all(windows, feature = "fusion"))]
 pub mod host_fusion_triggers;
 pub mod custom_theme;
 pub mod editor;

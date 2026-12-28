@@ -16,9 +16,9 @@ impl AssetSource for DesignAssets {
         if let Some(bytes) = embedded_asset(path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         return rustshot::embedded_view::IconAssets.load(path);
-        #[cfg(not(feature = "fusion"))]
+        #[cfg(not(all(windows, feature = "fusion")))]
         Ok(None)
     }
 
@@ -28,7 +28,7 @@ impl AssetSource for DesignAssets {
             .filter(|name| name.starts_with(path))
             .map(|name| SharedString::from(*name))
             .collect::<Vec<_>>();
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         let names = {
             let mut merged = names;
             if "fusion.svg".starts_with(path) {

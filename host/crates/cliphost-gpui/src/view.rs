@@ -39,7 +39,11 @@ mod phrase_column;
 #[path = "image_ocr.rs"]
 mod image_ocr;
 
-#[cfg(feature = "fusion")]
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+#[path = "macos_item.rs"]
+mod macos_item;
+
+#[cfg(all(windows, feature = "fusion"))]
 #[path = "fusion_toolbar.rs"]
 mod fusion_toolbar;
 
@@ -109,14 +113,14 @@ use crate::{
 };
 
 const CLIPBOARD_SEARCH_DELAY: Duration = Duration::from_millis(70);
-const SETTINGS_ROUTE: &str = if cfg!(feature = "fusion") {
+const SETTINGS_ROUTE: &str = if cfg!(all(windows, feature = "fusion")) {
     "/main/home"
 } else {
     "/main/settings"
 };
 
 pub(crate) fn settings_tip(default: &'static str) -> &'static str {
-    if cfg!(feature = "fusion") {
+    if cfg!(all(windows, feature = "fusion")) {
         tr(
             "主窗口与设置 · 右键打开动作与触发",
             "Home and settings · Right-click for shortcuts and triggers",
@@ -253,11 +257,13 @@ struct RenderStats {
 
 enum ActionNotice {
     LanQueue(usize),
+    MacCopy,
 }
 
 impl ActionNotice {
     fn text(self) -> String {
         match self {
+            Self::MacCopy => tr("已复制，请在目标应用按 ⌘V", "Copied. Press ⌘V in the destination app.").into(),
             Self::LanQueue(1) => tr("已加入局域网发送队列", "Added to LAN send queue").into(),
             Self::LanQueue(count) => cliphost_core::trf!(
                 "已将 {count} 项加入局域网发送队列",
@@ -516,7 +522,7 @@ impl ClipboardPreview {
             input
         });
         cx.bind_keys([
-            KeyBinding::new("ctrl-f", FocusSearch, Some("ClipPreview")),
+            KeyBinding::new("secondary-f", FocusSearch, Some("ClipPreview")),
             KeyBinding::new("down", Next, Some("ClipPreview")),
             KeyBinding::new("up", Previous, Some("ClipPreview")),
             KeyBinding::new("home", First, Some("ClipPreview")),
@@ -525,7 +531,7 @@ impl ClipboardPreview {
             KeyBinding::new("shift-up", RangePrevious, Some("ClipPreview && !ClipSearchInput")),
             KeyBinding::new("shift-home", RangeFirst, Some("ClipPreview && !ClipSearchInput")),
             KeyBinding::new("shift-end", RangeLast, Some("ClipPreview && !ClipSearchInput")),
-            KeyBinding::new("ctrl-c", Copy, Some("ClipPreview && !ClipSearchInput")),
+            KeyBinding::new("secondary-c", Copy, Some("ClipPreview && !ClipSearchInput")),
             KeyBinding::new("delete", Delete, Some("ClipPreview && !ClipSearchInput")),
             KeyBinding::new("ctrl-p", Pin, Some("ClipPreview && !ClipSearchInput")),
         ]);
@@ -801,6 +807,14 @@ impl ClipboardPreview {
             .push(cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
                     this.close_fifo(cx);
+                }
+                // Restoring a minimized window from the Dock can bypass
+                // Application::on_reopen. Renew the list session in that case.
+                #[cfg(target_os = "macos")]
+                if window.is_window_active() && !this.exit_pending {
+                    if let Some(host) = this.model.host().filter(|h| !h.hide_snapshot().visible) {
+                        host.request_show();
+                    }
                 }
             }));
         result
@@ -1208,6 +1222,12 @@ impl ClipboardPreview {
         let subscription = cx.subscribe_in(&entity, window, |this, _, event, window, cx| {
             match event {
                 FavoritesEvent::AddTextInFolder(parent) => this.open_phrase_draft(parent.clone(), false, window, cx),
+                #[cfg(all(target_os = "macos", feature = "fusion"))]
+                FavoritesEvent::MacItemMenu(id) => {
+                    if this.favorites_active {
+                        this.open_macos_item_menu(id, cx);
+                    }
+                }
                 FavoritesEvent::RecognizeImage(id, request) => this.recognize_image(id.clone(), true, request.clone(), cx),
                 FavoritesEvent::Edit(id) => this.open_editor(id.clone(), true, cx),
                 FavoritesEvent::OpenSettings => this.open_settings_route(SETTINGS_ROUTE, cx),
@@ -1694,8 +1714,26 @@ impl ClipboardPreview {
         });
     }
 
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    fn macos_tool_in_use() -> bool {
+        rustshot::macos_record::is_busy() || rustshot::macos_image_tools::is_busy()
+            || rustshot::macos_gallery::is_busy()
+            || rustshot::macos_editor::is_active() || rustshot::macos_pin::is_busy()
+    }
+
     fn request_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.exit_pending || self.wait_for_phrase_save_on_exit() {
+            return;
+        }
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if Self::macos_tool_in_use() {
+            if rustshot::macos_record::is_busy() {
+                let _ = rustshot::macos_record::stop_interactive();
+            }
+            let message = tr("请先完成标注、录屏或图片保存，再退出。", "Finish editing, recording or saving images before quitting.");
+            crate::settings::update_exit_cancelled(message);
+            self.error = Some(message.into());
+            cx.notify();
             return;
         }
         if let Some((editor, _)) = &self.tag_editor {
@@ -1842,6 +1880,14 @@ impl ClipboardPreview {
                 }
                 let exit_result = this.update_in(cx, |this, _, cx| {
                     this.exit_pending = false;
+                    // A queued capture or a menu command may have presented an
+                    // editor while the shared stores were draining.
+                    #[cfg(all(target_os = "macos", feature = "fusion"))]
+                    if errors.is_empty() && Self::macos_tool_in_use() {
+                        let message = tr("请先完成标注、录屏或图片保存，再退出。", "Finish editing, recording or saving images before quitting.");
+                        crate::settings::update_exit_cancelled(message);
+                        errors.push(message.to_owned());
+                    }
                     if errors.is_empty() {
                         log::warn!(target: "cliphost_gpui::lifecycle", "Accepted writes drained; quitting GPUI");
                         cx.quit();
@@ -3203,6 +3249,10 @@ impl ClipboardPreview {
         task: Option<ChromeTask>,
         cx: &mut Context<Self>,
     ) {
+        // Both local input and queued chrome tasks use the user-driven Mac
+        // paste flow. No window activation or input injection is needed.
+        #[cfg(target_os = "macos")]
+        let operation = if operation == "paste" { "copy" } else { operation };
         if self.favorites_active
             || self.fifo_panel.is_some()
             || self.list_dialog_open()
@@ -3308,6 +3358,8 @@ impl ClipboardPreview {
                         this.error = None;
                         if operation == "pin" {
                             this.refresh(cx);
+                        } else if cfg!(target_os = "macos") && operation == "copy" {
+                            this.show_notice(ActionNotice::MacCopy.text(), cx);
                         }
                     }
                     Err(error) => this.error = Some(error),
@@ -3366,6 +3418,11 @@ impl ClipboardPreview {
         };
         if !self.selected_ids.contains(&id) {
             self.select_single(index);
+        }
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if self.open_macos_item_menu(&id, cx) {
+            cx.notify();
+            return;
         }
         cx.notify();
         self.open_menu(ClipboardMenu::Selection(self.selection()), cx);
@@ -3518,7 +3575,13 @@ impl ClipboardPreview {
         if self.exit_pending || (key == "raishot-ocr" && self.image_ocr_pending.is_some()) {
             return;
         }
-        #[cfg(feature = "fusion")]
+        #[cfg(target_os = "macos")]
+        let (key, ids) = match key {
+            "reverse-paste" => ("copy-only", ids.into_iter().rev().collect()),
+            "paste" => ("copy-only", ids),
+            _ => (key, ids),
+        };
+        #[cfg(all(windows, feature = "fusion"))]
         if let Some(tool) = crate::fusion_tools::menu_tool(key) {
             self.launch_capture_tool(tool, cx);
             return;
@@ -3610,7 +3673,7 @@ impl ClipboardPreview {
                     host.paste_native_items(&json!({ "ids": ids, "mode": mode }), &request, plain)
                 });
             }
-            "copy-only" => self.run_host(false, None, cx, move |host| {
+            "copy-only" => self.run_host(false, cfg!(target_os = "macos").then_some(ActionNotice::MacCopy), cx, move |host| {
                 host.copy_items_native(
                     &json!({ "ids": ids }),
                     &clipboard_request.expect("captured clipboard request"),
@@ -3970,6 +4033,28 @@ impl ClipboardPreview {
                 .get(key)
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            // Only the interactive toolbar can opt into pasteboard reads. A
+            // restored preference or a remote host command cannot grant access.
+            #[cfg(target_os = "macos")]
+            if action == "setMonitorPaused" {
+                use cliphost_core::clipboard::{macos_text_monitoring, set_macos_text_monitoring};
+                if !matches!(&self.model, UiModel::Live(service) if !service.isolated())
+                    || cliphost_core::NATIVE_ACCEPTANCE_BUILD || cliphost_core::is_headless()
+                {
+                    return;
+                }
+                set_macos_text_monitoring(!value);
+                if !value && !macos_text_monitoring() {
+                    self.error = Some(tr(
+                        "请先复制一段非敏感文字，在系统设置中始终允许 EaClip 访问剪贴板，再点一次开启。",
+                        "Copy some non-sensitive text, allow ongoing pasteboard access in System Settings, then enable recording again.",
+                    ).into());
+                    self.window_state = host.window_state_dto();
+                    cx.notify();
+                    return;
+                }
+                self.error = None;
+            }
             self.window_state = host.apply_window_action(action, value);
             cx.notify();
         }
@@ -5031,7 +5116,7 @@ impl ClipboardPreview {
             self.favorite_save_invoked(id, invocation.anchor, invocation.hovered, cx);
             return;
         }
-        match invocation.command {
+        match invocation.command.for_platform() {
             HoverCommand::Edit => self.open_editor(id, false, cx),
             HoverCommand::Paste => match host.capture_native_paste(None) {
                 Ok(request) => self.run_host(false, None, cx, move |host| {
@@ -5043,7 +5128,7 @@ impl ClipboardPreview {
                 }
             },
             HoverCommand::Copy => match host.capture_native_clipboard_action(None) {
-                Ok(request) => self.run_host(false, None, cx, move |host| {
+                Ok(request) => self.run_host(false, cfg!(target_os = "macos").then_some(ActionNotice::MacCopy), cx, move |host| {
                     host.copy_items_native(&json!({"ids":[id]}), &request)
                 }),
                 Err(error) => {
@@ -6313,7 +6398,8 @@ impl ClipboardPreview {
                     return;
                 }
                 let modifiers = event.modifiers();
-                this.click_select(index, modifiers.control, modifiers.shift);
+                let multi_select = crate::history_keyboard::shortcut_modifier(&modifiers);
+                this.click_select(index, multi_select, modifiers.shift);
                 this.focus.focus(window);
                 if this.editor_followed_selection.is_some() && this.editor_is_open(cx) {
                     this.sync_editor_selection(cx);
@@ -6365,7 +6451,7 @@ impl ClipboardPreview {
                 let mode = this.configuration["clipListExecuteMode"]
                     .as_i64()
                     .unwrap_or(1);
-                if modifiers.control || modifiers.shift {
+                if multi_select || modifiers.shift {
                     cx.notify();
                     return;
                 }
@@ -6640,9 +6726,9 @@ impl Render for ClipboardPreview {
             - l.icon_button_size
             - l.toolbar_gap
             - 4.0;
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         let capture = fusion_toolbar::ButtonLayout::new(self.history_width(window), l.icon_button_size);
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         let strip_available = (strip_available - capture.width() - 2.0 * l.toolbar_gap).max(0.);
         let strip_visible =
             visible_strip_entries(&strip_widths, &strip_required, strip_available, l.chip_gap);
@@ -6972,7 +7058,7 @@ impl Render for ClipboardPreview {
         let more_anchor = self.category_more_anchor.clone();
         let owner = cx.entity_id();
         let follow_anchor = self.more_menu || self.filter_popover_open();
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         let categories = categories.max_w(px(strip_available));
         let toolbar = rsx! {
             <div flex items_center gap={px(l.toolbar_gap)} h={px(l.toolbar_height)} px={px(2.0)}
@@ -6981,7 +7067,7 @@ impl Render for ClipboardPreview {
                 <div flex_1 />
             </div>
         };
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         let toolbar = toolbar.child(self.capture_button(capture, t, cx));
         let toolbar = toolbar.child(more_button).on_children_prepainted(move |children, _, cx| {
             if let Some(button) = children.last() {
@@ -7016,7 +7102,9 @@ impl Render for ClipboardPreview {
             .child(
                 self.tool_button("pause", if paused { "play" } else { "pause" },
                     color(if paused { &t.warning } else { &t.text_muted }), false, t)
-                    .tooltip(preference_tooltip(if paused { tr("继续记录", "Resume") } else { tr("暂停记录", "Pause") }.into(), t.clone()))
+                    .tooltip(preference_tooltip(if paused && cfg!(target_os = "macos") {
+                        tr("本次运行期间记录新复制的文字、图片和文件", "Record new text, images and files for this session")
+                    } else if paused { tr("继续记录", "Resume") } else { tr("暂停记录", "Pause") }.into(), t.clone()))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.window_action("setMonitorPaused", "isMonitorPaused", cx)
@@ -7103,7 +7191,7 @@ impl Render for ClipboardPreview {
                 self.tool_button("settings", "gear", color(&t.text_muted), false, t)
                     .tooltip(preference_tooltip(settings_tip(tr("设置", "Settings")).into(), t.clone()))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .when(cfg!(feature = "fusion"), |button| button
+                    .when(cfg!(all(windows, feature = "fusion")), |button| button
                         .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
                             this.open_settings_route("/main/settings/trigger", cx);
@@ -7281,7 +7369,7 @@ impl Render for ClipboardPreview {
                     let modifiers = event.keystroke.modifiers;
                     let key = event.keystroke.key.as_str();
                     let command = match (key, modifiers.number_of_modifiers()) {
-                        ("c", 1) if modifiers.control => Some("Copy"),
+                        ("c", 1) if crate::history_keyboard::shortcut_modifier(&modifiers) => Some("Copy"),
                         ("up", 0) => Some("Up"), ("down", 0) => Some("Down"),
                         ("home", 0) => Some("Home"), ("end", 0) => Some("End"),
                         ("enter", 0) => Some("Enter"), ("delete", 0) => Some("Delete"),
@@ -7303,7 +7391,8 @@ impl Render for ClipboardPreview {
                 }
                 let modifiers = &event.keystroke.modifiers;
                 if this.focus.is_focused(window)
-                    && modifiers.control && modifiers.number_of_modifiers() == 1
+                    && crate::history_keyboard::shortcut_modifier(modifiers)
+                    && modifiers.number_of_modifiers() == 1
                     && event.keystroke.key == "a"
                     && !this.search.read(cx).is_composing()
                 {

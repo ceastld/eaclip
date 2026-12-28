@@ -4,6 +4,20 @@ use std::{env, fmt::Write, fs, path::PathBuf};
 mod fa_vector_data;
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=src/macos_clipboard.m");
+        println!("cargo:rerun-if-changed=src/macos_clipboard_write.m");
+        cc::Build::new()
+            .files(["src/macos_clipboard.m", "src/macos_clipboard_write.m"])
+            .flag("-fobjc-arc")
+            .flag("-fblocks")
+            .compile("eaclip_macos_clipboard");
+        for framework in ["AppKit", "Foundation", "ImageIO", "CoreGraphics"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+        println!("cargo:rustc-link-lib=objc");
+    }
     println!("cargo:rerun-if-changed=src/fa_vector_data.rs");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let mut icons = fa_vector_data::ICONS.iter().collect::<Vec<_>>();

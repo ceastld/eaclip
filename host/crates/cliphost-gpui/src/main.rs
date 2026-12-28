@@ -20,6 +20,8 @@ mod crash_dialog;
 mod core_copy_report;
 mod native_crash;
 mod startup_diagnostics;
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+mod macos_capture_menu;
 
 struct PreviewLogger;
 impl log::Log for PreviewLogger {
@@ -403,7 +405,7 @@ fn run() -> Result<(), String> {
             headless: options.headless,
             background: options.background,
             isolated: options.test_instance || options.script_test_instance,
-            verb_rpc: !options.test_instance && !options.script_test_instance && !options.headless,
+            verb_rpc: cfg!(windows) && !options.test_instance && !options.script_test_instance && !options.headless,
             core_copy_acceptance: options.core_copy_acceptance,
         };
         let opened = if options.script_test_instance {
@@ -495,7 +497,7 @@ fn run() -> Result<(), String> {
     let running_service = service.clone();
     // Retain the tray worker even when its icon starts hidden: the worker
     // applies later visibility preferences without restarting the host.
-    #[cfg(feature = "fusion")]
+    #[cfg(all(windows, feature = "fusion"))]
     let capture_service = match &service {
         Some(service) if !service.isolated() => Some(fusion_worker::attach(service.state())?),
         _ => None,
@@ -506,7 +508,16 @@ fn run() -> Result<(), String> {
         _ => None,
     };
     startup_diagnostics::phase("gpui.application.create");
-    Application::new().with_assets(DesignAssets).run(move |cx| {
+    let application = Application::new().with_assets(DesignAssets);
+    #[cfg(target_os = "macos")]
+    if let Some(service) = &running_service {
+        let host = service.state();
+        application.on_reopen(move |cx| {
+            host.request_show();
+            cx.activate(true);
+        });
+    }
+    application.run(move |cx| {
         startup_diagnostics::phase("gpui.root_window.create");
         let card_tokens = tokens.clone();
         let bounds = Bounds::centered(
@@ -519,13 +530,16 @@ fn run() -> Result<(), String> {
                 .as_ref()
                 .is_some_and(|host| !host.state().should_activate_on_show());
         let view_options = options.clone();
+        // Only Windows has the deferred native Show message pump.
+        let mac_foreground = cfg!(target_os = "macos") && running_service.is_some()
+            && !options.background && !options.headless;
         let handle = cx
             .open_window(
                 WindowOptions {
                     titlebar: None,
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    focus: running_service.is_none() && !no_focus,
-                    show: running_service.is_none(),
+                    focus: mac_foreground || (running_service.is_none() && !no_focus),
+                    show: mac_foreground || running_service.is_none(),
                     window_min_size: Some(size(px(300.0), px(250.0))),
                     ..Default::default()
                 },
@@ -607,6 +621,15 @@ fn run() -> Result<(), String> {
             .expect("configure GPUI root HWND");
         startup_diagnostics::phase("gpui.root_window.ready");
         if let Some(service) = &running_service {
+            #[cfg(target_os = "macos")]
+            if !service.isolated() && !cliphost_core::is_headless() && !cliphost_core::NATIVE_ACCEPTANCE_BUILD {
+                let host = service.state();
+                cx.on_system_quit_requested(move || {
+                    host.chrome_web_action(&json!({"kind":"mainHostCommand", "command":"exit"}));
+                });
+                #[cfg(feature = "fusion")]
+                macos_capture_menu::install(handle, service.state(), cx);
+            }
             #[cfg(windows)]
             cliphost_gpui::hover_card::install(service, card_tokens, cx);
             #[cfg(not(windows))]
@@ -678,7 +701,7 @@ fn run() -> Result<(), String> {
             .detach();
         }
     });
-    #[cfg(feature = "fusion")]
+    #[cfg(all(windows, feature = "fusion"))]
     drop(capture_service);
     startup_diagnostics::phase("native_host.shutdown");
     if let Some(service) = service {
@@ -687,7 +710,7 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(feature = "fusion")]
+#[cfg(all(windows, feature = "fusion"))]
 mod fusion_worker;
 
 fn main() -> std::process::ExitCode {
@@ -700,7 +723,7 @@ fn main() -> std::process::ExitCode {
         }
         return std::process::ExitCode::SUCCESS;
     }
-    #[cfg(feature = "fusion")]
+    #[cfg(all(windows, feature = "fusion"))]
     if let Some(result) = fusion_worker::dispatch() {
         return result;
     }

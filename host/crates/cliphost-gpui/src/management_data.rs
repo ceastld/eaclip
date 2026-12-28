@@ -4,10 +4,10 @@ use crate::settings::{settings_help, settings_widgets as widgets};
 use gpui::{Div, KeyDownEvent, Stateful};
 use unicode_segmentation::UnicodeSegmentation;
 
-#[cfg(feature = "fusion")]
+#[cfg(all(windows, feature = "fusion"))]
 #[path = "management_storage.rs"]
 mod storage;
-#[cfg(feature = "fusion")]
+#[cfg(all(windows, feature = "fusion"))]
 pub(super) use storage::StorageState;
 
 // Preserve both ends, even for an unusually long final directory name.
@@ -99,7 +99,7 @@ impl ManagementPage {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         self.load_usage(false, cx);
         let view = DataView {
             page: self,
@@ -113,7 +113,7 @@ impl ManagementPage {
         if self.editing_folder && !self.folder_overridden() {
             locations.push(view.editor());
         }
-        #[cfg(not(feature = "fusion"))]
+        #[cfg(not(all(windows, feature = "fusion")))]
         if let Some(legacy) = view.legacy_folder() {
             locations.push(legacy);
         }
@@ -122,9 +122,9 @@ impl ManagementPage {
             tr("配置文件", "Configuration"),
             actions().child(view.open_folder("sidecarDirectory")),
         );
-        #[cfg(not(feature = "fusion"))]
+        #[cfg(not(all(windows, feature = "fusion")))]
         locations.push(config);
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         view.append_media(&mut locations);
         let logs = view.row(
             "file",
@@ -157,13 +157,13 @@ impl ManagementPage {
             )),
         );
         let s = &self.tokens.settings;
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         let (folders, maintenance, history) = (
             widgets::section("", s, theme).child(view.storage_heading()),
             view.legacy_folder().into_iter().chain([config, logs, restart]).collect::<Vec<_>>(),
             vec![view.history(), view.scope_row()],
         );
-        #[cfg(not(feature = "fusion"))]
+        #[cfg(not(all(windows, feature = "fusion")))]
         let (folders, maintenance, history) = (
             widgets::section(tr("数据位置", "Data location"), s, theme),
             vec![logs, restart],
@@ -182,7 +182,7 @@ impl ManagementPage {
             .gap(px(20.))
             .child(folders.child(widgets::card(locations, s, view.palette)))
             .map(|sections| {
-                if cfg!(feature = "fusion") {
+                if cfg!(all(windows, feature = "fusion")) {
                     sections.child(history).child(maintenance)
                 } else {
                     sections.child(maintenance).child(history)
@@ -332,9 +332,9 @@ impl DataView<'_, '_> {
             + self.page.tokens.settings.row_gap;
         let width = (self.width - controls).max(FOLDER_BASIS).min(self.width);
         let available = width - 26. - measure(prefix) - 2.;
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         let display = path.strip_prefix(r"\\?\").filter(|s| s.as_bytes().get(1) == Some(&b':')).unwrap_or(&path);
-        #[cfg(not(feature = "fusion"))]
+        #[cfg(not(all(windows, feature = "fusion")))]
         let display = path.as_str();
         let label = folder_label(display, |s| measure(s) <= available);
         widgets::description(self.palette)
@@ -370,7 +370,7 @@ impl DataView<'_, '_> {
             .text_color(color(&t.accent))
             .bg(color(&t.accent).opacity(0.10))
             .child(status);
-        let heading = if cfg!(feature = "fusion") {
+        let heading = if cfg!(all(windows, feature = "fusion")) {
             self.heading("folder-open", tr("剪贴板数据", "Clipboard data"))
                 .id("clipboard-data-scope")
                 .whitespace_nowrap()
@@ -391,7 +391,7 @@ impl DataView<'_, '_> {
             .into_any_element()
         };
         let title = actions().child(heading).child(badge);
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         let title = title.children(self.clipboard_size());
         let can_change = !locked && !page.editing_folder;
         let change = tr("更改…", "Change…");

@@ -2,6 +2,15 @@
 //! sequential Space selection and base-filter category navigation.
 use super::*;
 
+#[test]
+fn list_shortcuts_and_multi_selection_use_the_platform_modifier() {
+    let command = gpui::Modifiers { platform: true, ..Default::default() };
+    let control = gpui::Modifiers { control: true, ..Default::default() };
+    assert_eq!(shortcut_modifier(&command), cfg!(target_os = "macos"));
+    assert_eq!(shortcut_modifier(&control), !cfg!(target_os = "macos"));
+    assert!(!shortcut_modifier(&gpui::Modifiers::default()));
+}
+
 fn state(active: Option<usize>, ids: &[&str], anchor: Option<usize>) -> SelectionState {
     SelectionState {
         active,

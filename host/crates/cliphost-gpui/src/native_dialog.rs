@@ -1,6 +1,53 @@
-//! Shell pickers need an STA. GPUI's Windows background executor uses the
+//! Windows shell pickers need an STA. GPUI's Windows background executor uses the
 //! WinRT MTA thread pool, so each modal operation gets a fresh native thread.
 //! Core owns COM initialization and releases its dialog before that STA ends.
+//! Other platforms open the system panel through GPUI on the foreground thread.
+
+#[cfg(not(windows))]
+pub(crate) enum PathPicker {
+    Files,
+    Folder,
+}
+
+#[cfg(not(windows))]
+impl PathPicker {
+    /// Match the core picker replies so both platforms share the same checks
+    /// before applying a selection to an editor or a settings draft.
+    pub(crate) fn prompt(
+        self,
+        host: &cliphost_core::HostState,
+        cx: &gpui::App,
+    ) -> impl std::future::Future<Output = Result<serde_json::Value, String>> + 'static {
+        let files = matches!(self, Self::Files);
+        let selection = host.native_path_dialogs_enabled().then(|| {
+            cx.prompt_for_paths(gpui::PathPromptOptions {
+                files,
+                directories: !files,
+                multiple: files,
+                prompt: None,
+            })
+        });
+        async move {
+            let paths = match selection {
+                Some(reply) => reply
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .map_err(|error| error.to_string())?
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            // A lossy conversion could send the editor to another file.
+            let cancelled = paths.is_empty();
+            Ok(if files {
+                let paths = serde_json::to_value(paths).map_err(|error| error.to_string())?;
+                serde_json::json!({"cancelled": cancelled, "paths": paths})
+            } else {
+                let path = serde_json::to_value(paths.first()).map_err(|error| error.to_string())?;
+                serde_json::json!({"cancelled": cancelled, "path": path})
+            })
+        }
+    }
+}
 
 const WORKER_STOPPED: &str = "The native dialog worker stopped before returning a result.";
 

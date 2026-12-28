@@ -289,10 +289,10 @@ impl SearchInput {
             KeyBinding::new("end", End, context),
             KeyBinding::new("shift-home", SelectHome, context),
             KeyBinding::new("shift-end", SelectEnd, context),
-            KeyBinding::new("ctrl-a", SelectAll, context),
-            KeyBinding::new("ctrl-c", Copy, context),
-            KeyBinding::new("ctrl-x", Cut, context),
-            KeyBinding::new("ctrl-v", Paste, context),
+            KeyBinding::new("secondary-a", SelectAll, context),
+            KeyBinding::new("secondary-c", Copy, context),
+            KeyBinding::new("secondary-x", Cut, context),
+            KeyBinding::new("secondary-v", Paste, context),
         ]);
         Self {
             state: TextState::default(),

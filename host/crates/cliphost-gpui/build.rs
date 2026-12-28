@@ -1,6 +1,19 @@
 use std::{env, fs, path::PathBuf};
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
+        && env::var_os("CARGO_FEATURE_FUSION").is_some()
+    {
+        println!("cargo:rerun-if-changed=src/macos_status.m");
+        cc::Build::new()
+            .file("src/macos_status.m")
+            .flag("-fobjc-arc")
+            .flag("-fblocks")
+            .compile("eaclip_macos_status");
+        println!("cargo:rustc-link-lib=framework=Carbon");
+        println!("cargo:rustc-link-lib=framework=AppKit");
+    }
     embed_build_info();
     let assets =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../../ui-design/assets");

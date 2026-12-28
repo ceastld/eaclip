@@ -16,6 +16,10 @@ impl ClipboardPreview {
         let Some(host) = self.model.host() else {
             return;
         };
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let Some(selection) = self.macos_ocr_selection(&id, favorite, cx) else {
+            return;
+        };
         let session = self.native_session;
         let reply = self.action_reply_sequence;
         let active = self.favorites_active;
@@ -27,6 +31,14 @@ impl ClipboardPreview {
             let (host, id, request, result) = cx
                 .background_executor()
                 .spawn(async move {
+                    #[cfg(all(target_os = "macos", feature = "fusion"))]
+                    let result = host.macos_recognize_image_native(
+                        &id,
+                        favorite,
+                        &request,
+                        rustshot::macos_editor::recognize_text,
+                    );
+                    #[cfg(not(all(target_os = "macos", feature = "fusion")))]
                     let result = host.recognize_raishot_image_native(&id, favorite, &request);
                     (host, id, request, result)
                 })
@@ -45,6 +57,14 @@ impl ClipboardPreview {
                         || this.favorite_lease.is_some()
                         || this.search.read(cx).is_composing()
                         || !host.is_native_clipboard_action_current(&request)
+                    {
+                        return;
+                    }
+                    #[cfg(all(target_os = "macos", feature = "fusion"))]
+                    if this.macos_ocr_selection(&id, favorite, cx).as_ref() != Some(&selection)
+                        || result
+                            .as_ref()
+                            .is_ok_and(|(folder, _)| folder != &selection.1)
                     {
                         return;
                     }

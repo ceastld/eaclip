@@ -124,14 +124,9 @@ pub fn last_visible_foreground_except_with(
     0
 }
 
-#[cfg(windows)]
 pub fn last_visible_foreground_except(except: isize) -> isize {
-    last_visible_foreground_except_with(except, |hwnd| unsafe {
-        windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(
-            windows::Win32::Foundation::HWND(hwnd as *mut _),
-        )
-        .as_bool()
-            && !crate::input_target::belongs_to_host(hwnd)
+    last_visible_foreground_except_with(except, |hwnd| {
+        crate::window_menu::is_window_visible(hwnd) && !crate::input_target::belongs_to_host(hwnd)
     })
 }
 
@@ -375,6 +370,9 @@ mod tests {
             1
         );
         assert_eq!(last_visible_foreground_except_with(0, |_| true), 3);
+        // History alone cannot establish a paste target without native visibility.
+        #[cfg(not(windows))]
+        assert_eq!(last_visible_foreground_except(0), 0);
     }
 
     #[test]

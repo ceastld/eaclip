@@ -16,7 +16,6 @@ test-support = ["cliphost-core/test-support", "gpui/image-cache-diagnostics"]
 
 [dependencies]
 rustshot = { path = "../rustshot", optional = true }
-gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
 gpui-rsx = "=0.5.1"
 cliphost-core = { workspace = true }
 cliphost-http = { workspace = true }
@@ -40,6 +39,13 @@ blake3 = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Without font-kit GPUI selects NoopTextSystem even when the binary links.
+gpui = { version = "=0.2.2", default-features = false, features = ["font-kit"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_DataExchange", "Win32_Security"] }
 # The shared clipboard dispatcher keeps the core/Tauri Win32 API version.
@@ -55,6 +61,9 @@ base64 = { workspace = true }
 
 [build-dependencies]
 embed-resource = "=3.0.11"
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
 
 [[example]]
 name = "android_sync_fixture"

@@ -95,6 +95,10 @@ unsafe fn build_classes() {
                 should_handle_reopen as extern "C" fn(&mut Object, Sel, id, bool),
             );
             decl.add_method(
+                sel!(applicationShouldTerminate:),
+                should_terminate as extern "C" fn(&mut Object, Sel, id) -> NSUInteger,
+            );
+            decl.add_method(
                 sel!(applicationWillTerminate:),
                 will_terminate as extern "C" fn(&mut Object, Sel, id),
             );
@@ -166,6 +170,8 @@ pub(crate) struct MacPlatformState {
     text_hash_pasteboard_type: id,
     metadata_pasteboard_type: id,
     reopen: Option<Box<dyn FnMut()>>,
+    system_quit_requested: Option<Rc<dyn Fn()>>,
+    accept_next_quit: bool,
     on_keyboard_layout_change: Option<Box<dyn FnMut()>>,
     quit: Option<Box<dyn FnMut()>>,
     menu_command: Option<Box<dyn FnMut(&dyn Action)>>,
@@ -208,6 +214,8 @@ impl MacPlatform {
             text_hash_pasteboard_type: unsafe { ns_string("zed-text-hash") },
             metadata_pasteboard_type: unsafe { ns_string("zed-metadata") },
             reopen: None,
+            system_quit_requested: None,
+            accept_next_quit: false,
             quit: None,
             menu_command: None,
             validate_menu_command: None,
@@ -510,6 +518,9 @@ impl Platform for MacPlatform {
 
         use super::dispatcher::{dispatch_get_main_queue, dispatch_sys::dispatch_async_f};
 
+        // App::quit has already been approved by the application. Allow its
+        // terminate: through the delegate exactly once, without re-entering it.
+        self.0.lock().accept_next_quit = true;
         unsafe {
             dispatch_async_f(dispatch_get_main_queue(), ptr::null_mut(), Some(quit));
         }
@@ -875,6 +886,10 @@ impl Platform for MacPlatform {
         self.0.lock().quit = Some(callback);
     }
 
+    fn on_system_quit_requested(&self, callback: Rc<dyn Fn()>) {
+        self.0.lock().system_quit_requested = Some(callback);
+    }
+
     fn on_reopen(&self, callback: Box<dyn FnMut()>) {
         self.0.lock().reopen = Some(callback);
     }
@@ -971,11 +986,11 @@ impl Platform for MacPlatform {
             }
 
             let new_cursor: id = match style {
-                CursorStyle::Arrow => msg_send![class!(NSCursor), arrowCursor],
+                CursorStyle::Arrow | CursorStyle::Native(_) => msg_send![class!(NSCursor), arrowCursor],
                 CursorStyle::IBeam => msg_send![class!(NSCursor), IBeamCursor],
                 CursorStyle::Crosshair => msg_send![class!(NSCursor), crosshairCursor],
                 CursorStyle::ClosedHand => msg_send![class!(NSCursor), closedHandCursor],
-                CursorStyle::OpenHand => msg_send![class!(NSCursor), openHandCursor],
+                CursorStyle::OpenHand | CursorStyle::ResizeAll => msg_send![class!(NSCursor), openHandCursor],
                 CursorStyle::PointingHand => msg_send![class!(NSCursor), pointingHandCursor],
                 CursorStyle::ResizeLeftRight => msg_send![class!(NSCursor), resizeLeftRightCursor],
                 CursorStyle::ResizeUpDown => msg_send![class!(NSCursor), resizeUpDownCursor],
@@ -1095,6 +1110,7 @@ impl Platform for MacPlatform {
                 state
                     .pasteboard
                     .setString_forType(plain_text, NSPasteboardTypeString);
+                state.pasteboard.setString_forType(ns_string("1"), ns_string("cc.alinko.eaclip.internal"));
             }
         }
     }
@@ -1284,6 +1300,9 @@ impl MacPlatform {
             state
                 .pasteboard
                 .setData_forType(text_bytes, NSPasteboardTypeString);
+            // Search fields, the editor and copy-log actions bypass the host
+            // writer. Keep their contents out of local clipboard history too.
+            state.pasteboard.setString_forType(ns_string("1"), ns_string("cc.alinko.eaclip.internal"));
 
             if let Some(metadata) = string.metadata.as_ref() {
                 let hash_bytes = ClipboardString::text_hash(&string.text).to_be_bytes();
@@ -1416,6 +1435,30 @@ extern "C" fn should_handle_reopen(this: &mut Object, _: Sel, _: id, has_open_wi
             platform.0.lock().reopen.get_or_insert(callback);
         }
     }
+}
+
+extern "C" fn should_terminate(this: &mut Object, _: Sel, _: id) -> NSUInteger {
+    const NS_TERMINATE_CANCEL: NSUInteger = 0;
+    const NS_TERMINATE_NOW: NSUInteger = 1;
+
+    let platform = unsafe { get_mac_platform(this) };
+    let callback = {
+        let mut state = platform.0.lock();
+        if std::mem::take(&mut state.accept_next_quit) {
+            return NS_TERMINATE_NOW;
+        }
+        state.system_quit_requested.clone()
+    };
+    let Some(callback) = callback else {
+        return NS_TERMINATE_NOW;
+    };
+    // Release the delegate frame before the host starts asynchronous saves.
+    // A busy host can show a sheet or wait for user input in the normal run loop.
+    platform
+        .foreground_executor()
+        .spawn(async move { callback() })
+        .detach();
+    NS_TERMINATE_CANCEL
 }
 
 extern "C" fn will_terminate(this: &mut Object, _: Sel, _: id) {

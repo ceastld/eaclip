@@ -336,6 +336,49 @@ fn prepared_receipt_failure_rolls_back_history_and_receipt_together() {
 }
 
 #[test]
+fn macos_image_batch_rechecks_new_candidates_and_rolls_back_late_failures() {
+    for documents in [false, true] {
+        let (_directory, store) = fixture(documents);
+        let mut prepared = PreparedImageIdentities::default();
+        let incoming = [image("one", 'a'), image("two", 'b')];
+        prepared.pending.insert(file_sha('a'), key('c'));
+        prepared.pending.insert(file_sha('b'), key('d'));
+        let concurrent = image("external", 'e');
+        store.insert_clip(&concurrent, true).unwrap();
+        assert!(matches!(
+            store.persist_image_batch(&incoming, Some(&prepared), &HashSet::new(), || true),
+            Err(StoreError::ImageIdentityPreparationNeeded)
+        ));
+        assert!(store
+            .cached_image_identity(&file_sha('a'))
+            .unwrap()
+            .is_none());
+        let existing = store.get_clip("external").unwrap();
+        prepared.checked(&existing);
+        let mut conflict = incoming.clone();
+        conflict[1].id = existing.id.clone();
+        assert!(store
+            .persist_image_batch(&conflict, Some(&prepared), &HashSet::new(), || true)
+            .is_err());
+        assert_eq!(store.list_clips().unwrap().len(), 1);
+        assert!(store
+            .cached_image_identity(&file_sha('a'))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store.get_clip("external").unwrap().content_hash,
+            existing.content_hash
+        );
+        let result = store
+            .persist_image_batch(&incoming, Some(&prepared), &HashSet::new(), || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(store.list_clips().unwrap().len(), 3);
+    }
+}
+
+#[test]
 fn failed_capture_commit_keeps_incoming_artifact_available_for_retry() {
     let (directory, store) = fixture(false);
     let kept_path = directory.path().join("kept.png");

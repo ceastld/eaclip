@@ -1,21 +1,27 @@
 name: macOS build probe
 
-# The dedicated branch permits a first run before workflow_dispatch is on main.
+# Local ad hoc signing only. No distribution credentials or publishing steps.
 on:
   push:
     branches: [codex/macos-probe]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Apple Silicon runner
+        type: choice
+        options: [macos-15, macos-26]
+        default: macos-15
 
 permissions:
   contents: read
 
 concurrency:
-  group: macos-probe-${{ github.ref }}
+  group: macos-probe-${{ github.ref }}-${{ inputs.runner || 'macos-15' }}
   cancel-in-progress: true
 
 jobs:
   probe:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 60
     defaults:
       run:
@@ -31,6 +37,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Check native Apple Silicon toolchain
         run: |
           sw_vers
@@ -41,19 +51,64 @@ jobs:
           rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
           cargo --version
 
-      - name: Inspect GPUI features for the default binary
+      - name: Compile AppKit integrations against the runner SDK
+        run: |
+          xcrun clang -fsyntax-only -fobjc-arc -fblocks -Werror=implicit-function-declaration \
+            crates/cliphost-core/src/macos_clipboard*.m crates/rustshot/src/macos_*.m \
+            crates/cliphost-gpui/src/macos_status.m
+
+      - name: Require native fonts and the embedded capture engine in the default build
+        id: features
         run: |
           cargo tree --locked -p cliphost-gpui -e normal --depth 1 --prefix none \
-            --format '{p}|{f}' | grep '^gpui v' | tee "$RUNNER_TEMP/gpui.txt"
-          if ! grep -Eq '[|,]font-kit(,|$)' "$RUNNER_TEMP/gpui.txt"; then
-            echo '::warning::GPUI selects NoopTextSystem on Mac. Fixture inspection does not test font rendering.'
-          fi
+            --format '{p}|{f}' | grep -E '^(gpui|cliphost-gpui|rustshot) v' | tee "$RUNNER_TEMP/features.txt"
+          grep -E '^gpui v.*[|,]font-kit(,|$)' "$RUNNER_TEMP/features.txt"
+          grep -E '^cliphost-gpui v.*[|,]fusion(,|$)' "$RUNNER_TEMP/features.txt"
+          grep -E '^rustshot v.*[|,]embedded-host(,|$)' "$RUNNER_TEMP/features.txt"
+
+      - name: Test RustShot GIF scaling and palettes
+        run: cargo test --locked -p rustshot-gif-codec --lib
+
+      - name: Link RustShot and exercise isolated capture, annotation, pins and recording
+        if: ${{ !cancelled() && steps.features.outcome == 'success' }}
+        run: |
+          cargo test --locked -p rustshot --lib --features embedded-host | tee "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'test macos_capture::tests::private_pasteboard_round_trips_synthetic_png_and_rejects_stale_writes ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'cropped_annotations_preserve_pixels_without_a_window ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'synthetic_png_decodes_without_reading_the_desktop_or_pasteboard ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'encoder_sizes_are_even_and_native_when_supported ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'synthetic_video_survives_exclusive_publication_without_overwrite ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'imageio_exports_pngs_and_animated_gif_from_synthetic_inputs ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'synthetic_pixels_keep_orientation_through_rotate_flip_crop_and_color_pick ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'region_is_display_local_and_audio_defaults_to_off ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'overlay_filters_only_our_canvas_and_draws_on_transparent_pixels ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'mixed_density_selection_maps_negative_desktop_and_preserves_retina_edges ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'gallery_catalog_roundtrips_and_never_follows_links_or_deletes_media ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'gallery_previews_synthetic_pixels_and_filters_synthetic_metadata ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'gallery_copy_preserves_newer_text_on_a_private_pasteboard ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'scrolled_pixels_match_source_on_both_axes_and_undo_restores_viewport ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'rendered_pixels_outlive_the_stitcher_and_preserve_row_order ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'cancel_wakes_both_startup_waits_and_rejects_late_permission_replies ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'stitch_regression_aa_text_continues_multiple_frames_without_losing_stable_ink_or_blank_rows ... ok' "$RUNNER_TEMP/rustshot.txt"
+
+      - name: Exercise the offscreen AppKit editor on the main thread
+        if: ${{ !cancelled() && steps.features.outcome == 'success' }}
+        run: |
+          export RUSTSHOT_LONG_FIXTURE="$RUNNER_TEMP/synthetic-list.png"
+          cargo run --locked -p rustshot --example macos_workspace --features embedded-host,smoke-tests \
+            -- "$RUSTSHOT_LONG_FIXTURE"
+          test -s "$RUSTSHOT_LONG_FIXTURE"
+          cargo test --locked -p rustshot --lib --features embedded-host -- --ignored \
+            stitch_regression_user_report_png_square_viewports_keep_full_source_height_and_pixels \
+            | tee "$RUNNER_TEMP/scroll-roundtrip.txt"
+          grep -F 'stitch_regression_user_report_png_square_viewports_keep_full_source_height_and_pixels ... ok' "$RUNNER_TEMP/scroll-roundtrip.txt"
 
       - name: Check core without opening the clipboard
         id: core
         run: cargo check --locked -p cliphost-core --lib
 
       - name: Verify Metal compiler and linker
+        id: metal
         run: |
           cd "$RUNNER_TEMP"
           cat > probe.metal <<'METAL'
@@ -71,17 +126,41 @@ jobs:
             compile_probe
           fi
 
-      - name: Link the native GPUI binary
-        run: cargo build --locked -p cliphost-gpui --bin cliphost-gpui
+      - name: Check host without RustShot to isolate platform errors
+        if: ${{ !cancelled() && steps.core.outcome == 'success' && steps.metal.outcome == 'success' }}
+        run: cargo check --locked -p cliphost-gpui --bin cliphost-gpui --no-default-features
+
+      - name: Check the complete EaClip binary including RustShot
+        id: full
+        if: ${{ !cancelled() && steps.core.outcome == 'success' && steps.metal.outcome == 'success' }}
+        run: cargo check --locked -p cliphost-gpui --bin cliphost-gpui
+
+      - name: Link the complete native GPUI binary
+        id: link
+        if: ${{ !cancelled() && steps.full.outcome == 'success' }}
+        run: cargo build --locked -p cliphost-gpui --bin cliphost-gpui --config 'profile.dev.package.gpui.opt-level=0'
+
+      - name: Build and verify the local development app
+        id: bundle
+        if: ${{ !cancelled() && steps.link.outcome == 'success' }}
+        run: |
+          python3 -B -m unittest discover -s scripts -p 'test_macos*py'
+          python3 -B scripts/macos_release_bundle.py --dry-run --build-number 1 --format dmg --notarize
+          version=$(cargo metadata --no-deps --locked --format-version 1 | python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "cliphost-gpui"))')
+          python3 scripts/macos_dev_bundle.py --binary target/debug/cliphost-gpui \
+            --version "$version" --output "$RUNNER_TEMP/EaClip Dev.app"
 
       - name: Verify Chinese fixture search without starting the host or opening a window
+        if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         timeout-minutes: 2
         run: |
           python3 - <<'PY'
           import json
+          import os
           import subprocess
 
-          command = ["target/debug/cliphost-gpui", "--fixture", "--inspect",
+          binary = os.path.join(os.environ["RUNNER_TEMP"], "EaClip Dev.app/Contents/MacOS/cliphost-gpui")
+          command = [binary, "--fixture", "--inspect",
                      "--language", "zh-CN", "--type", "text", "--query", "快速复制"]
           report = json.loads(subprocess.check_output(command, timeout=30))
           if report["mode"] != "fixture" or report["productionHostStarted"] is not False:
@@ -91,10 +170,35 @@ jobs:
           print("Chinese search passed. Desktop rendering and general pasteboard access remain untested.")
           PY
 
-      - name: Check deduplication and the Windows-only Quicker launch restriction
+      - name: Test deduplication, Mac clipboard, data roots and Windows-only Quicker launch restriction
         if: ${{ !cancelled() && steps.core.outcome == 'success' }}
         run: |
           launch_test=quicker_action::tests::non_windows_quicker_launch_is_unavailable
-          cargo test --locked -p cliphost-core --lib -- clip_dedupe::tests:: "$launch_test" | tee "$RUNNER_TEMP/core-tests.txt"
+          cargo test --locked -p cliphost-core --lib -- clip_dedupe::tests:: active_window::tests:: macos_ clipboard_payload::macos::tests:: "$launch_test" | tee "$RUNNER_TEMP/core-tests.txt"
           grep -E '^test clip_dedupe::tests::.* \.\.\. ok$' "$RUNNER_TEMP/core-tests.txt"
           grep -Fx "test $launch_test ... ok" "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_bootstrap_protects_the_entire_application_bundle ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_library_claim_blocks_a_second_process_and_releases_on_exit ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_private_pasteboard_filters_sensitive_stale_and_oversized_text ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_private_pasteboard_images_html_and_file_urls_reach_history ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_private_pasteboard_image_items_are_independent_and_files_win_over_previews ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_image_batch_preserves_order_reuses_ids_and_reclaims_duplicates ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_image_batch_rechecks_new_candidates_and_rolls_back_late_failures ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_bad_stale_or_cancelled_image_batch_leaves_no_rows_or_files ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_rtf_handles_codepages_unicode_and_ignores_objects_and_hidden_data ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_html_projects_visible_selection_without_loading_resources ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_private_pasteboard_rich_only_formats_reach_searchable_history ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_private_pasteboard_rtf_and_legacy_html_without_body ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'files_use_individual_urls_and_mixed_items_remain_available ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_menu_rechecks_plain_text_and_the_original_ticket ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_native_copy_rejects_missing_selection_without_menu_options ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'private_text_preserves_unicode_and_refuses_cancelled_or_stale_writes ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'test active_window::tests::last_visible_foreground_skips_except_and_invisible ... ok' "$RUNNER_TEMP/core-tests.txt"
+
+      - name: Test Mac history actions and Command shortcuts
+        if: ${{ !cancelled() && steps.link.outcome == 'success' }}
+        run: |
+          cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
+            -- macos_item::tests:: history_keyboard::tests:: | tee "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'history_menu_actions_follow_the_entire_selection ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'list_shortcuts_and_multi_selection_use_the_platform_modifier ... ok' "$RUNNER_TEMP/mac-actions.txt"

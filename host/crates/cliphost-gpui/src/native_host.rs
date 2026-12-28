@@ -42,7 +42,11 @@ impl NativeWindow {
     pub fn attach(window: &mut gpui::Window, host: &HostState) -> Result<Self, String> {
         #[cfg(windows)]
         let hwnd = platform::hwnd(window)?.0 as isize;
-        #[cfg(not(windows))]
+        // A GPUI window ID includes its generation. Use it as an opaque list
+        // owner, never as an OS window address or an external paste target.
+        #[cfg(target_os = "macos")]
+        let hwnd = window.window_handle().window_id().as_u64() as isize;
+        #[cfg(not(any(windows, target_os = "macos")))]
         let hwnd = 0;
         cliphost_core::window_chrome::install_html_titlebar_passthrough(hwnd);
         let drag_host = host.clone();
@@ -115,6 +119,12 @@ impl NativeWindow {
             )
             .into());
         }
+        #[cfg(target_os = "macos")]
+        if window.window_handle().window_id().as_u64() as isize != self.hwnd
+            || host.host_hwnd() != self.hwnd
+        {
+            return Err(tr("主窗口已更换。", "The main window has been replaced.").into());
+        }
         let error_stamp = host.native_clipboard_activation_stamp();
         if let Some(error) = platform::take_error(window)? {
             // A failed Show/focus cannot leave invisible list input engaged.
@@ -136,6 +146,14 @@ impl NativeWindow {
             self.foreground = foreground;
             host.notify_accessibility_foreground();
         }
+        #[cfg(target_os = "macos")]
+        let active = {
+            // GPUI uses key-window ownership for hover on macOS. There is no
+            // Win32 cursor poll to keep an active list open after show grace.
+            host.set_pointer_in_host(window.is_window_hovered());
+            Some(window.is_window_active())
+        };
+        #[cfg(not(target_os = "macos"))]
         let active = cliphost_core::window_chrome::is_active(self.hwnd);
         let stamp = host.native_clipboard_activation_stamp();
         if let Some(active) = self.activation.observe(stamp, active) {
@@ -188,6 +206,9 @@ impl NativeWindow {
             match command {
                 ChromeCommand::Hide => {
                     self.motion = None;
+                    #[cfg(target_os = "macos")]
+                    window.minimize_window();
+                    #[cfg(not(target_os = "macos"))]
                     platform::hide(window)?;
                 }
                 ChromeCommand::Show => {

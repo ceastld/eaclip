@@ -9,6 +9,10 @@ use std::path::Path;
 #[path = "clipboard_payload_native_fixture.rs"]
 mod native_fixture;
 
+#[cfg(target_os = "macos")]
+#[path = "macos_clipboard_write.rs"]
+mod macos;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Format {
     Standard(u32),
@@ -103,7 +107,11 @@ impl Payload {
             }
             Ok(PreparedClipboard { formats })
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            Err(macos::UNSUPPORTED.into())
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         Err("clipboard write is Windows-only".into())
     }
 }
@@ -156,6 +164,8 @@ fn utf16(text: &str) -> Vec<u8> {
 pub(crate) struct PreparedClipboard {
     #[cfg(windows)]
     formats: Vec<(u32, ClipboardMemory)>,
+    #[cfg(target_os = "macos")]
+    macos: Option<macos::Prepared>,
 }
 
 impl PreparedClipboard {
@@ -209,7 +219,13 @@ impl PreparedClipboard {
             }
             publish_formats(formats, |format, memory| memory.publish(format))
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            self.macos
+                .ok_or("No clipboard data to copy.")?
+                .write(expected_sequence, verify)
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         Err("clipboard write is Windows-only".into())
     }
 }
@@ -352,8 +368,12 @@ impl Drop for ClipboardMemory {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) use macos::prepare_gif_file;
+
 /// GIF copy carries the original file and the existing QQ/WeChat image format.
 /// Do not include DIB/PNG: consumers might prefer those and flatten animation.
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn prepare_gif_file(path: &str) -> Result<PreparedClipboard, String> {
     if !Path::new(path).is_file() {
         return Err("GIF file not found.".into());
@@ -368,9 +388,16 @@ pub(crate) fn prepare_text(text: &str) -> Result<PreparedClipboard, String> {
     if clipboard::is_headless() {
         return Ok(PreparedClipboard::default());
     }
-    let mut payload = Payload::default();
-    payload.unicode(text);
-    payload.prepare()
+    #[cfg(target_os = "macos")]
+    {
+        macos::prepare_text(text)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut payload = Payload::default();
+        payload.unicode(text);
+        payload.prepare()
+    }
 }
 
 pub(crate) fn prepare_sync_text(text: &str, origin: &str) -> Result<PreparedClipboard, String> {
@@ -422,6 +449,11 @@ pub(crate) fn prepare_text_and_files(
     if clipboard::is_headless() {
         return Ok(PreparedClipboard::default());
     }
+    #[cfg(target_os = "macos")]
+    {
+        macos::prepare_text_and_files(text, paths)
+    }
+    #[cfg(not(target_os = "macos"))]
     text_and_files_payload(text, paths)?.prepare()
 }
 
@@ -441,6 +473,11 @@ pub(crate) fn prepare_multi_paste(
         }
         return Ok(PreparedClipboard::default());
     }
+    #[cfg(target_os = "macos")]
+    {
+        macos::prepare_records(items, plain_only, false, false)
+    }
+    #[cfg(not(target_os = "macos"))]
     multi_paste_payload(items, plain_only, || clipboard::foreground_target().0)?.prepare()
 }
 
@@ -509,6 +546,12 @@ pub(crate) fn prepare_record_for_process(
     standard: bool,
     process: &str,
 ) -> Result<PreparedClipboard, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = process;
+        macos::prepare_records(std::slice::from_ref(item), plain_only, new_line, standard)
+    }
+    #[cfg(not(target_os = "macos"))]
     record_payload(item, plain_only, new_line, standard, process)?.prepare()
 }
 

@@ -133,13 +133,13 @@ const DEVICES_PAGE: &str = "devices";
 const UPDATE_PAGE: &str = "about";
 /// Unified main window pages hosted beside the settings categories.
 const HOME_PAGE: &str = "home";
-#[cfg(feature = "fusion")]
+#[cfg(all(windows, feature = "fusion"))]
 #[path = "fusion_pages.rs"]
 mod fusion_pages;
 fn capture_page(id: &str) -> bool {
-    #[cfg(feature = "fusion")]
+    #[cfg(all(windows, feature = "fusion"))]
     return fusion_pages::find(id).is_some();
-    #[cfg(not(feature = "fusion"))]
+    #[cfg(not(all(windows, feature = "fusion")))]
     { let _ = id; false }
 }
 const LAN_PAGE: &str = "lan";
@@ -165,9 +165,9 @@ fn full_bleed_settings_page(id: &str) -> bool {
 fn settings_nav_group(id: &str) -> usize {
     match settings_navigation_id(id) {
         HOME_PAGE => 0,
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         "shot-gallery" | "shot-pins" => 0,
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         "shot-capture" => 1,
         "global" | "trigger" | "clip" => 1,
         DATA_PAGE | HELP_PAGE | UPDATE_PAGE => 3,
@@ -201,18 +201,18 @@ fn settings_nav_order(id: &str) -> (usize, usize) {
 }
 
 fn home_page_label() -> &'static str {
-    if cfg!(feature = "fusion") { tr("工作台", "Workspace") } else { tr("首页", "Home") }
+    if cfg!(all(windows, feature = "fusion")) { tr("工作台", "Workspace") } else { tr("首页", "Home") }
 }
 
 /// Search metadata for main window pages, so one search finds tools and settings.
 fn main_page_search_schema(id: &str) -> Option<Value> {
-    #[cfg(feature = "fusion")]
+    #[cfg(all(windows, feature = "fusion"))]
     if let Some(schema) = fusion_pages::schema(id) { return Some(schema); }
     let (label, fields) = match id {
         HOME_PAGE => (home_page_label(), json!([
             {"key":"alinko","label":tr("Alinko 账号", "Alinko account"),"description":"账号 登录 邮箱注册 登出 退出登录 身份 alinko account sign in sign out login register sign up"},
             {"key":"cloudFavorites","label":tr("云端收藏", "Cloud favorites"),"description":"云端收藏 云收藏 账号收藏 云存储 云端编辑器 浏览器编辑 容量 cloud favorites cloud storage cloud editor browser editor capacity"},
-            {"key":"quickOpen","label":tr("快捷打开", "Quick open"),"description":if cfg!(feature = "fusion") {
+            {"key":"quickOpen","label":tr("快捷打开", "Quick open"),"description":if cfg!(all(windows, feature = "fusion")) {
                 "剪贴板 超级面板 超级菜单 书签 文件 窗口 收藏 截图 贴图 录屏 OCR 历史 截图设置 clipboard panel super menu bookmarks capture pin recording ocr history settings"
             } else { "剪贴板 超级面板 超级菜单 书签 文件 窗口 收藏 clipboard panel super menu bookmarks" }},
             {"key":"windowBehavior","label":tr("托盘与关闭", "Tray & close"),"description":"窗口行为 显示托盘图标 关闭主界面时 关闭行为 在后台运行 缩小到托盘 退出程序 show tray icon on close close behavior minimize to tray keep running background"},
@@ -281,7 +281,7 @@ fn settings_page_id(config_id: &str) -> &str {
 }
 
 fn settings_navigation_id(config_id: &str) -> &str {
-    #[cfg(feature = "fusion")]
+    #[cfg(all(windows, feature = "fusion"))]
     if let Some(page) = fusion_pages::find(config_id) { return page.parent; }
     match settings_page_id(config_id) {
         "user" => "menu_global",
@@ -339,13 +339,13 @@ fn settings_navigation_match_count<'a>(
         .sum()
 }
 
-#[cfg(not(feature = "fusion"))]
+#[cfg(not(all(windows, feature = "fusion")))]
 fn settings_default_size(height: f32, min_width: f32, min_height: f32) -> (f32, f32) {
     (900.0_f32.max(min_width), height.max(640.0).max(min_height))
 }
 
 /// Reserve 900 logical pixels for the gallery and tools regardless of language.
-#[cfg(feature = "fusion")]
+#[cfg(all(windows, feature = "fusion"))]
 fn fusion_default_bounds(
     sidebar_width: f32,
     height: f32,
@@ -361,7 +361,7 @@ fn fusion_default_bounds(
         .unwrap_or_else(|| Bounds::centered(None, preferred, cx))
 }
 
-#[cfg(feature = "fusion")]
+#[cfg(all(windows, feature = "fusion"))]
 fn fit_workspace(
     preferred: gpui::Size<Pixels>,
     min: gpui::Size<Pixels>,
@@ -412,7 +412,7 @@ fn settings_window_tokens(
 }
 
 fn settings_nav_icon(id: &str) -> &'static str {
-    #[cfg(feature = "fusion")]
+    #[cfg(all(windows, feature = "fusion"))]
     if let Some(page) = fusion_pages::find(id) { return page.icon; }
     match id {
         "trigger" => "keyboard",
@@ -500,7 +500,7 @@ fn settings_pages(host: &HostState) -> Vec<(String, String)> {
         (HOME_PAGE.into(), home_page_label().into()),
         (TEXT_ACTIONS_PAGE.into(), tr("文本操作", "Text actions").into()),
     ]);
-    #[cfg(feature = "fusion")]
+    #[cfg(all(windows, feature = "fusion"))]
     pages.extend(fusion_pages::PAGES.iter().map(|p| (p.id.into(), p.title().into())));
     // Stable sort keeps linked forms beside their visible page.
     pages.sort_by_key(|(id, _)| settings_nav_order(id));
@@ -706,7 +706,7 @@ pub fn settings_page_from_route(route: &str) -> Option<String> {
         .strip_prefix("/main/settings")
         .or_else(|| path.strip_prefix("/settings"))?;
     let page = rest.trim_start_matches('/');
-    #[cfg(feature = "fusion")]
+    #[cfg(all(windows, feature = "fusion"))]
     if page == "shot-action-keys" { return Some("shot-quick-actions".to_owned()); }
     if capture_page(page) { return Some(page.to_string()); }
     if page.is_empty() {
@@ -793,7 +793,7 @@ pub struct SettingsForm {
     trigger_tab: TriggerTab,
     clipboard_page: ClipboardPage,
     trigger_tab_focus: FocusHandle,
-    #[cfg(feature = "fusion")]
+    #[cfg(all(windows, feature = "fusion"))]
     action_rows: settings_triggers::ActionRows,
     trigger_issue: Option<(String, String)>,
     capture_focus: FocusHandle,
@@ -1532,7 +1532,7 @@ impl SettingsForm {
             trigger_tab: Default::default(),
             clipboard_page: Default::default(),
             trigger_tab_focus: cx.focus_handle().tab_stop(true),
-            #[cfg(feature = "fusion")]
+            #[cfg(all(windows, feature = "fusion"))]
             action_rows: Default::default(),
             trigger_issue: None,
             capture_focus,
@@ -1675,7 +1675,7 @@ impl SettingsForm {
             })
             .collect::<Result<_, String>>()?;
         order_undo_values(&self.config_id, &mut plan, &self.undo_baseline);
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         self.check_embedded_undo(&plan)?;
         Ok(plan)
     }
@@ -2732,7 +2732,7 @@ impl SettingsForm {
 
     fn tab_focus_handles(&self, cx: &App) -> Vec<FocusHandle> {
         let mut handles = Vec::new();
-        if !cfg!(feature = "fusion") && self.show_trigger_tabs() {
+        if !cfg!(all(windows, feature = "fusion")) && self.show_trigger_tabs() {
             handles.push(self.trigger_tab_focus.clone());
         }
         for group in self.groups() {
@@ -5186,11 +5186,11 @@ pub struct SettingsWindow {
     webdav_observer: Option<Subscription>,
     update_page: Option<Entity<UpdateSettingsPage>>,
     update_observer: Option<Subscription>,
-    #[cfg(feature = "fusion")]
+    #[cfg(all(windows, feature = "fusion"))]
     shot: Option<rustshot::embedded_view::Workspace>,
-    #[cfg(feature = "fusion")]
+    #[cfg(all(windows, feature = "fusion"))]
     action_filter: Option<bool>,
-    #[cfg(feature = "fusion")]
+    #[cfg(all(windows, feature = "fusion"))]
     trigger_strip_focus: FocusHandle,
     home_page: Option<Entity<HomeSettingsPage>>,
     home_subscriptions: Vec<Subscription>,
@@ -5425,7 +5425,7 @@ impl SettingsWindow {
         if !self.search_query.is_active() && self.active == "clip" {
             handles.push(self.clip_nav_focus.clone());
         }
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         if !self.search_query.is_active() && settings_navigation_id(&self.active) == "trigger" {
             handles.push(self.trigger_strip_focus.clone());
         }
@@ -5486,13 +5486,13 @@ impl SettingsWindow {
         {
             return;
         }
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         if self.active == "trigger" && !self.search_query.is_active()
             && self.shot.as_ref().is_some_and(|s| s.is_editing_input(cx) || s.is_overlay_open(cx)) {
             return;
         }
         if capture_page(&self.active) && !self.search_query.is_active() {
-            #[cfg(feature = "fusion")]
+            #[cfg(all(windows, feature = "fusion"))]
             if settings_navigation_id(&self.active) == "trigger"
                 && !self.shot.as_ref().is_some_and(|s| s.is_editing_input(cx) || s.is_overlay_open(cx))
             {
@@ -5641,7 +5641,7 @@ impl SettingsWindow {
             page.update(cx, |page, cx| page.refresh(window, cx));
         }
         if let Some(page) = &self.reopen_page { page.update(cx, |page, cx| page.refresh_page(cx)); }
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         if self.active == HOME_PAGE {
             // The super menu can edit its category selection while the workspace is open.
             if let Some(page) = &self.home_page {
@@ -5878,7 +5878,7 @@ impl SettingsWindow {
         }
         let s = &tokens.settings;
         let min = size(px(s.min_width), px(s.min_height));
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         let bounds = fusion_default_bounds(
             SettingsGeometry::sidebar_width(s),
             s.height,
@@ -5886,7 +5886,7 @@ impl SettingsWindow {
             cliphost_core::window_place::overlay_work_area_from_point(0, 0),
             cx,
         );
-        #[cfg(not(feature = "fusion"))]
+        #[cfg(not(all(windows, feature = "fusion")))]
         let bounds = {
             let (width, height) = settings_default_size(s.height, s.min_width, s.min_height);
             Bounds::centered(None, size(px(width), px(height)), cx)
@@ -5933,7 +5933,7 @@ impl SettingsWindow {
                     let result = crate::platform::register_probe_window(window)
                         .and_then(|_| crate::platform::set_no_activate(window, true));
                     // Hidden QA windows skip GPUI's initial SetWindowPlacement.
-                    #[cfg(feature = "fusion")]
+                    #[cfg(all(windows, feature = "fusion"))]
                     let result = result.and_then(|_| {
                         crate::platform::set_geometry(
                             window,
@@ -6009,7 +6009,7 @@ impl SettingsWindow {
             .as_deref()
             .is_some_and(|page| settings_navigation_id(page) == "global" && page != "global");
         let requested_super_section = page.as_deref().and_then(super_menu_route_section);
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         let requested_flows = page.as_deref().and_then(TriggerTab::flow_filter);
         let requested_trigger_tab = page.as_deref().and_then(TriggerTab::for_route);
         let active = page
@@ -6127,11 +6127,11 @@ impl SettingsWindow {
             webdav_page: None,
             #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
             webdav_observer: None,
-            #[cfg(feature = "fusion")]
+            #[cfg(all(windows, feature = "fusion"))]
             shot: None,
-            #[cfg(feature = "fusion")]
+            #[cfg(all(windows, feature = "fusion"))]
             action_filter: requested_flows,
-            #[cfg(feature = "fusion")]
+            #[cfg(all(windows, feature = "fusion"))]
             trigger_strip_focus: cx.focus_handle().tab_stop(true),
             home_page: None,
             home_subscriptions: Vec::new(),
@@ -6305,7 +6305,7 @@ impl SettingsWindow {
     /// Creates or refreshes the dedicated native view while retaining its drafts.
     /// Pairing uses a settings-only entity; conversations stay beside history.
     fn ensure_native_page(&mut self, page: &str, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         if capture_page(page) { self.ensure_workspace(window,cx); return; }
         match page {
             "user" => self.ensure_reopen_page(window, cx),
@@ -6733,7 +6733,7 @@ impl SettingsWindow {
             return;
         }
         self.deferred_search.take_when_ready(true);
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         if (capture_page(&self.active) || self.active == "trigger") && !query.trim().is_empty() && !self.search_query.is_active() {
             if !self.check_workspace_leave(window,cx) {
                 self.search_input.update(cx, |input,cx| input.set_text(String::new(), window,cx));
@@ -6903,7 +6903,7 @@ impl SettingsWindow {
             self.navigate("textAction", window, cx);
             return;
         }
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         if TriggerTab::for_route(page).is_some() {
             if !self.check_workspace_leave(window, cx) { return; }
             if self.active == "trigger" && TriggerTab::flow_filter(page).is_none() {
@@ -7025,7 +7025,7 @@ impl SettingsWindow {
     }
 
     fn request_leave(&mut self, leave: SettingsLeave, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         if !self.closed && !self.check_workspace_leave(window,cx) { return; }
         if matches!(leave, SettingsLeave::Close { .. }) {
             self.retire_system_request();
@@ -7176,7 +7176,7 @@ impl SettingsWindow {
         self.search_input
             .update(cx, |input, cx| input.set_read_only(false, cx));
         self.window_message = None;
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         if capture_page(&self.active) || self.active == "trigger" {
             if let Some(shot) = &mut self.shot { shot.suspend(window,cx); }
         }
@@ -7395,7 +7395,7 @@ impl Render for SettingsWindow {
                         .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
                 )
             });
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         let product_icon = {
             static ICON: std::sync::LazyLock<std::sync::Arc<gpui::Image>> =
                 std::sync::LazyLock::new(|| {
@@ -7408,7 +7408,7 @@ impl Render for SettingsWindow {
                 .size(px(l.chrome_icon_size))
                 .flex_none()
         };
-        #[cfg(not(feature = "fusion"))]
+        #[cfg(not(all(windows, feature = "fusion")))]
         let product_icon = svg()
             .path(tokens.icons.get("clipboard").cloned().unwrap_or_default())
             .size(px(l.chrome_icon_size))
@@ -7572,7 +7572,7 @@ impl Render for SettingsWindow {
                             .min_h(px(30.)).h(px(30.)).line_height(px(20.)).py(px(4.))
                             .id(nav_id.clone())
                             .when(active, |item| {
-                                item.bg(if cfg!(feature = "fusion") {palette.selected} else {palette.control_hover}).text_color(color(&t.text))
+                                item.bg(if cfg!(all(windows, feature = "fusion")) {palette.selected} else {palette.control_hover}).text_color(color(&t.text))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(widgets::navigation_marker(t))
                             })
@@ -7931,9 +7931,9 @@ impl Render for SettingsWindow {
                 // Storage rows appear above Maintenance after the first usage scan.
                 if self.pending_maintenance_anchor {
                     self.scroll.scroll_to_bottom();
-                    #[cfg(feature = "fusion")]
+                    #[cfg(all(windows, feature = "fusion"))]
                     { self.pending_maintenance_anchor = page.read(cx).pending_storage_rows(); }
-                    #[cfg(not(feature = "fusion"))]
+                    #[cfg(not(all(windows, feature = "fusion")))]
                     { self.pending_maintenance_anchor = false; }
                 }
                 flow = flow.child(page.clone());
@@ -7953,7 +7953,7 @@ impl Render for SettingsWindow {
             flow = flow.child(self.form.clone());
             let related = match self.active.as_str() {
                 "quickPaste" => Some(("trigger", tr("修改便捷粘贴快捷键与鼠标手势", "Change the quick paste shortcut and mouse gesture"))),
-                "global" => Some((HOME_PAGE, if cfg!(feature = "fusion") {
+                "global" => Some((HOME_PAGE, if cfg!(all(windows, feature = "fusion")) {
                     tr("工作台 · 托盘与关闭", "Workspace · Tray & close")
                 } else { tr("首页 · 托盘与关闭", "Home · Tray & close") })),
                 "panel" => Some(("trigger", tr("修改收藏面板快捷键", "Change the Favorites panel shortcut"))),
@@ -8131,17 +8131,17 @@ impl Render for SettingsWindow {
         } else {
             self.data_page.clone().map_or_else(|| div().into_any_element(), |page| page.into_any_element())
         });
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         let full_bleed_body = if action_list {
             let width = (f32::from(window.viewport_size().width) - sidebar_width).max(1.);
             Some(self.action_body(width, window, cx))
         } else if let Some(page) = fusion_pages::find(&self.active).filter(|_| !searching) {
             Some(self.shot_body(page, (f32::from(window.viewport_size().width)-sidebar_width).max(1.), window, cx))
         } else { full_bleed_body };
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         let trigger_strip =
             self.trigger_navigation(f32::from(window.viewport_size().width) - sidebar_width, cx);
-        #[cfg(not(feature = "fusion"))]
+        #[cfg(not(all(windows, feature = "fusion")))]
         let trigger_strip: Option<AnyElement> = None;
         let content = if let Some(body) = full_bleed_body {
             rsx! { <div flex_1 min_w_0 h_full flex flex_col overflow_hidden /> }
@@ -8564,7 +8564,7 @@ mod tests {
         assert!(action.is_some());
     }
 
-    #[cfg(feature = "fusion")]
+    #[cfg(all(windows, feature = "fusion"))]
     #[test]
     fn fusion_main_window_fits_scaled_work_area_without_raising_minimum() {
         use cliphost_core::{edge_hide::Rect, window_place::OverlayWorkArea};
@@ -8591,7 +8591,7 @@ mod tests {
         assert!(fit(1920., 1080., 0., 1060.).is_none());
     }
 
-    #[cfg(not(feature = "fusion"))]
+    #[cfg(not(all(windows, feature = "fusion")))]
     #[test]
     fn main_window_default_preserves_minimum_and_explicit_larger_height() {
         assert_eq!(settings_default_size(580.0, 560.0, 420.0), (900.0, 640.0));
@@ -9365,9 +9365,9 @@ mod tests {
             ("/main/settings/hotkeys/gestures?from=tray", "trigger/gestures", TriggerTab::Gestures),
             ("/settings/TRIGGER/WINDOW#lists", "trigger/window", TriggerTab::Window),
             ("/main/settings/trigger/unknown", "trigger", TriggerTab::Keyboard),
-            #[cfg(feature = "fusion")]
+            #[cfg(all(windows, feature = "fusion"))]
             ("/main/settings/trigger/capture", "trigger/capture", TriggerTab::Capture),
-            #[cfg(not(feature = "fusion"))]
+            #[cfg(not(all(windows, feature = "fusion")))]
             ("/main/settings/trigger/capture", "trigger", TriggerTab::Keyboard),
         ] {
             let parsed = settings_page_from_route(path).unwrap();

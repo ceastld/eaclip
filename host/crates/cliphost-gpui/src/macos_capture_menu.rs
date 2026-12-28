@@ -1,0 +1,309 @@
+//! Install only for an interactive, non-isolated session. Nothing captures or
+//! reads the pasteboard until the user chooses a menu action.
+use cliphost_core::{i18n::tr, HostState};
+use cliphost_gpui::input;
+use cliphost_gpui::view::ClipboardPreview;
+use gpui::{actions, App, KeyBinding, Menu, MenuItem, OsAction, PromptLevel, WindowHandle};
+use rustshot::{
+    macos_capture::{self as capture, CaptureError},
+    macos_editor as editor, macos_gallery as gallery, macos_image_tools as tools, macos_pin as pin,
+    macos_record as record,
+};
+use std::{cell::Cell, fmt::Display, rc::Rc, sync::Arc};
+
+actions!(
+    eaclip,
+    [
+        ShowHistory,
+        CopyMainDisplay,
+        CaptureRegion,
+        CaptureDesktop,
+        ShowGallery,
+        AnnotateClipboard,
+        AnnotateSelected,
+        PinSelected,
+        AnnotateFile,
+        ComposeImages,
+        PinClipboard,
+        ManagePins,
+        HidePins,
+        ShowPins,
+        RestorePins,
+        ClosePins,
+        StartRecording,
+        StopRecording,
+        QuitEaClip
+    ]
+);
+
+type MainWindow = WindowHandle<ClipboardPreview>;
+
+fn show_error(handle: MainWindow, error: impl Display, cx: &mut App) {
+    cx.activate(true);
+    let _ = handle.update(cx, |_, window, cx| {
+        window.activate_window();
+        let _reply = window.prompt(
+            PromptLevel::Warning,
+            tr("操作未完成", "Action failed"),
+            Some(&error.to_string()),
+            &[tr("好", "OK")],
+            cx,
+        );
+    });
+}
+
+fn begin_capture(handle: MainWindow, busy: &Rc<Cell<bool>>, region: bool, cx: &mut App) {
+    if busy.get() {
+        return;
+    }
+    if !capture::has_permission() && !capture::request_permission() {
+        show_error(handle, CaptureError::PermissionDenied, cx);
+        return;
+    }
+    let (display, version) = if region {
+        match editor::pointer_display() {
+            Ok(display) => (display, None),
+            Err(error) => return show_error(handle, error, cx),
+        }
+    } else {
+        match capture::clipboard_version() {
+            Ok(version) => (0, Some(version)),
+            Err(error) => return show_error(handle, error, cx),
+        }
+    };
+    busy.set(true);
+    let busy = busy.clone();
+    cx.spawn(async move |cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move { capture::capture_png(display) })
+            .await;
+        let _ = cx.update(|cx| {
+            busy.set(false);
+            let png = match result {
+                Ok(png) => png,
+                Err(error) => return show_error(handle, error, cx),
+            };
+            if let Some(version) = version {
+                if let Err(error) = capture::copy_png_if_unchanged(&png, version) {
+                    show_error(handle, error, cx);
+                }
+            } else if let Err(error) = editor::edit(&png, Some(display)) {
+                show_error(handle, error, cx);
+            }
+        });
+    })
+    .detach();
+}
+
+fn begin_multiscreen(handle: MainWindow, busy: &Rc<Cell<bool>>, cx: &mut App) {
+    if busy.get() || editor::is_active() {
+        return show_error(handle, editor::EditorError::Busy, cx);
+    }
+    if !capture::has_permission() && !capture::request_permission() {
+        return show_error(handle, CaptureError::PermissionDenied, cx);
+    }
+    if let Err(error) = editor::capture_multiscreen() {
+        show_error(handle, error, cx);
+    }
+}
+
+fn start_recording(handle: MainWindow, cx: &mut App) {
+    let display = match editor::pointer_display() {
+        Ok(display) => display,
+        Err(error) => return show_error(handle, error, cx),
+    };
+    if let Err(error) = record::start_interactive(display) {
+        show_error(handle, error, cx);
+    }
+}
+
+// AppKit callbacks may arrive inside an existing App borrow. Queue just the
+// command number and return before invoking GPUI or presenting another panel.
+unsafe extern "C" {
+    fn eaclip_macos_status_install(send: extern "C" fn(u32), chinese: bool) -> bool;
+}
+
+static STATUS: std::sync::OnceLock<tokio::sync::mpsc::Sender<u32>> = std::sync::OnceLock::new();
+
+extern "C" fn status_command(command: u32) {
+    if let Some(tx) = STATUS.get() {
+        let _ = tx.try_send(command);
+    }
+}
+
+fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>, cx: &mut App) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    if STATUS.set(tx).is_err() {
+        return;
+    }
+    let chinese = !cliphost_core::i18n::is_english();
+    if !unsafe { eaclip_macos_status_install(status_command, chinese) } {
+        log::warn!("Menu bar unavailable. Application menus remain enabled.");
+        return;
+    }
+    cx.spawn(async move |cx| {
+        while let Some(command) = rx.recv().await {
+            if cx
+                .update(|cx| {
+                    let result = match command {
+                        1 => {
+                            host.request_show();
+                            cx.activate(true);
+                            return;
+                        }
+                        2 => return begin_capture(handle, &busy, true, cx),
+                        3 => pin::pin_clipboard().map_err(|e| e.to_string()),
+                        4 => editor::edit_clipboard().map_err(|e| e.to_string()),
+                        5 => pin::show_manager().map_err(|e| e.to_string()),
+                        6 => return start_recording(handle, cx),
+                        7 => record::stop_interactive().map_err(|e| e.to_string()),
+                        9 => return begin_multiscreen(handle, &busy, cx),
+                        10 => gallery::show(),
+                        8 => {
+                            host.chrome_web_action(
+                                &serde_json::json!({"kind":"mainHostCommand","command":"exit"}),
+                            );
+                            return;
+                        }
+                        _ => return,
+                    };
+                    if let Err(error) = result {
+                        show_error(handle, error, cx);
+                    }
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
+    let clipboard = host.clone();
+    cx.on_action(move |_: &ShowHistory, cx| {
+        clipboard.request_show();
+        cx.activate(true);
+    });
+    let busy = Rc::new(Cell::new(false));
+    if gallery::install(&host.data_root()).is_err() {
+        log::warn!("Local media gallery unavailable. Files can still be saved.");
+    }
+    install_status(handle, host.clone(), busy.clone(), cx);
+    let desktop = busy.clone();
+    cx.on_action(move |_: &CaptureDesktop, cx| begin_multiscreen(handle, &desktop, cx));
+    let selection = busy.clone();
+    cx.on_action(move |_: &CaptureRegion, cx| begin_capture(handle, &selection, true, cx));
+    cx.on_action(move |_: &CopyMainDisplay, cx| begin_capture(handle, &busy, false, cx));
+    macro_rules! bind {
+        ($action:ty, $perform:path) => {
+            cx.on_action(move |_: &$action, cx| {
+                if let Err(error) = $perform() {
+                    show_error(handle, error, cx);
+                }
+            });
+        };
+    }
+    bind!(AnnotateClipboard, editor::edit_clipboard);
+    cx.on_action(move |_: &AnnotateSelected, cx| {
+        let _ = handle.update(cx, |view, _, cx| view.macos_edit_selected(false, cx));
+    });
+    cx.on_action(move |_: &PinSelected, cx| {
+        let _ = handle.update(cx, |view, _, cx| view.macos_edit_selected(true, cx));
+    });
+    bind!(AnnotateFile, editor::open_file);
+    bind!(ComposeImages, tools::open);
+    bind!(ShowGallery, gallery::show);
+    bind!(PinClipboard, pin::pin_clipboard);
+    bind!(ManagePins, pin::show_manager);
+    bind!(HidePins, pin::hide_all);
+    bind!(ShowPins, pin::show_all);
+    bind!(RestorePins, pin::restore_all);
+    bind!(ClosePins, pin::close_all);
+    bind!(StopRecording, record::stop_interactive);
+    cx.on_action(move |_: &StartRecording, cx| start_recording(handle, cx));
+    cx.on_action(move |_: &QuitEaClip, _| {
+        host.chrome_web_action(&serde_json::json!({"kind":"mainHostCommand","command":"exit"}));
+    });
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", QuitEaClip, None),
+        KeyBinding::new("cmd-shift-s", CaptureRegion, None),
+        KeyBinding::new("cmd-shift-p", PinClipboard, None),
+    ]);
+    cx.set_menus(vec![
+        Menu {
+            name: "EaClip".into(),
+            items: vec![
+                MenuItem::action(tr("显示剪贴板历史", "Show Clipboard History"), ShowHistory),
+                MenuItem::separator(),
+                MenuItem::action(tr("退出 EaClip", "Quit EaClip"), QuitEaClip),
+            ],
+        },
+        Menu {
+            name: tr("编辑", "Edit").into(),
+            items: vec![
+                MenuItem::os_action(tr("剪切", "Cut"), input::Cut, OsAction::Cut),
+                MenuItem::os_action(tr("复制", "Copy"), input::Copy, OsAction::Copy),
+                MenuItem::os_action(tr("粘贴", "Paste"), input::Paste, OsAction::Paste),
+                MenuItem::os_action(
+                    tr("全选", "Select All"),
+                    input::SelectAll,
+                    OsAction::SelectAll,
+                ),
+            ],
+        },
+        Menu {
+            name: tr("截图", "Capture").into(),
+            items: vec![
+                MenuItem::action(
+                    tr("选区截图与标注", "Capture and Annotate Region"),
+                    CaptureRegion,
+                ),
+                MenuItem::action(
+                    tr("跨屏截图与标注", "Capture Across Displays"),
+                    CaptureDesktop,
+                ),
+                MenuItem::action(
+                    tr("复制主屏幕截图", "Copy Main Display Screenshot"),
+                    CopyMainDisplay,
+                ),
+                MenuItem::separator(),
+                MenuItem::action(
+                    tr("标注剪贴板图片", "Annotate Clipboard Image"),
+                    AnnotateClipboard,
+                ),
+                MenuItem::action(
+                    tr("标注选中图片", "Annotate Selected Image"),
+                    AnnotateSelected,
+                ),
+                MenuItem::action(tr("打开图片标注…", "Open Image…"), AnnotateFile),
+                MenuItem::action(tr("本地图库", "Local Gallery"), ShowGallery),
+                MenuItem::action(
+                    tr("拼图与 GIF…", "Combine Images or Create GIF…"),
+                    ComposeImages,
+                ),
+                MenuItem::separator(),
+                MenuItem::action(
+                    tr("录制当前屏幕…", "Record Current Display…"),
+                    StartRecording,
+                ),
+                MenuItem::action(tr("停止录屏", "Stop Recording"), StopRecording),
+            ],
+        },
+        Menu {
+            name: tr("贴图", "Pins").into(),
+            items: vec![
+                MenuItem::action(tr("贴出剪贴板内容", "Pin Clipboard"), PinClipboard),
+                MenuItem::action(tr("贴出选中内容", "Pin Selected Item"), PinSelected),
+                MenuItem::action(tr("管理贴图", "Manage Pins"), ManagePins),
+                MenuItem::separator(),
+                MenuItem::action(tr("隐藏所有贴图", "Hide All Pins"), HidePins),
+                MenuItem::action(tr("显示所有贴图", "Show All Pins"), ShowPins),
+                MenuItem::action(tr("恢复位置并解锁", "Restore and Unlock Pins"), RestorePins),
+                MenuItem::action(tr("关闭所有贴图…", "Close All Pins…"), ClosePins),
+            ],
+        },
+    ]);
+}

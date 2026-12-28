@@ -1824,7 +1824,7 @@ pub fn show_clipboard(window: &mut gpui::Window, host: &HostState, explicit: boo
     #[cfg(not(windows))]
     {
         let _ = host;
-        show(window, explicit, activate)
+        show(window, explicit, activate || (cfg!(target_os = "macos") && explicit))
     }
 }
 

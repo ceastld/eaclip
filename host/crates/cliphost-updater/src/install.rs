@@ -325,6 +325,9 @@ pub fn maybe_apply_update_from_args() -> Option<Result<()>> {
     if !args.iter().any(|a| a == "--apply-update") {
         return None;
     }
+    if cfg!(target_os = "macos") {
+        return Some(Err(invalid("macOS 不支持安装 Windows 更新包。")));
+    }
     Some((|| {
         if args.len() != 6
             || args[0] != "--apply-update"

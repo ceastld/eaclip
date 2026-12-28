@@ -22,6 +22,17 @@ pub(crate) mod image_identity_preparation;
 #[path = "clipboard_native_read.rs"]
 mod native_read;
 
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos_clipboard.rs"]
+mod macos_clipboard;
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos_clipboard_rich.rs"]
+pub(crate) mod macos_rich;
+#[cfg(target_os = "macos")]
+pub use macos_clipboard::native::{macos_text_monitoring, set_macos_text_monitoring};
+#[cfg(target_os = "macos")]
+pub(crate) use macos_clipboard::native::{macos_clipboard_version, mark_macos_self_write};
+
 #[path = "clipboard_monitor_wait.rs"]
 mod monitor_wait;
 
@@ -302,6 +313,8 @@ impl ClipboardMonitor {
         deferred_hidden: Arc<Mutex<HashSet<String>>>,
         text_process_expr: Arc<parking_lot::Mutex<String>>,
     ) -> Self {
+        #[cfg(target_os = "macos")]
+        macos_clipboard::native::register_blacklist(&blacklist);
         let stop = Arc::new(monitor_wait::StopSignal::new());
         let stop_flag = stop.clone();
         thread::Builder::new()
@@ -512,6 +525,17 @@ fn capture_with_raw_observer(
     transform: &dyn Fn(&str, &str) -> Option<String>, monitored_copy: Option<&PendingMonitoredCopy>,
     observer: Option<&CaptureHub>, collect_history: bool,
 ) -> Result<(u32, Option<ClipRecord>), ClipboardReadFailure> {
+    #[cfg(target_os = "macos")]
+    if !cfg!(test) {
+        // Both monitored and explicit collection require an active session.
+        // Generic peek/selection APIs must never start a pasteboard read.
+        if !collect_history { return Ok((0, None)); }
+        let (sequence, payload) = macos_clipboard::native::read(monitored_copy.map(|c| c.sequence))?;
+        let item = payload.and_then(|data| data.into_record(
+            blobs, ignore_white_space, collect_quicker, text_process_expr, transform,
+        ));
+        return Ok((sequence, item));
+    }
     // Manual collection freezes its foreground before potentially delayed reads too.
     let source_process = monitored_copy.map(|copy| copy.source_process.clone())
         .unwrap_or_else(|| crate::file_icon::normalize_exe_key(&foreground_process()));
@@ -713,7 +737,9 @@ pub fn foreground_process_name_for_list_filter() -> String {
         let hwnd = resolve_foreground_root_window(hint);
         crate::file_icon::normalize_exe_key(&process_name_and_class(hwnd).0)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    { macos_clipboard::native::observed_app() }
+    #[cfg(not(any(windows, target_os = "macos")))]
     String::new()
 }
 
@@ -1268,7 +1294,15 @@ fn run_monitor(
         first_check = false;
         retry_pending = false;
         if stop.is_stopped() { break; }
-        if hub.is_suppressed() || is_globally_suppressed() {
+        #[cfg(target_os = "macos")]
+        let Some(session) = macos_clipboard::native::session() else {
+            pending_copy = None;
+            last_seq = 0;
+            continue;
+        };
+        // macOS suppresses only the exact version published by our writer.
+        let suppressed = || !cfg!(target_os = "macos") && (hub.is_suppressed() || is_globally_suppressed());
+        if suppressed() {
             last_seq = clipboard_sequence();
             pending_copy = None;
             continue;
@@ -1277,7 +1311,8 @@ fn run_monitor(
         if seq == 0 || seq == last_seq {
             continue;
         }
-        if !monitor_on.load(Ordering::Relaxed) && !hub.raw_enabled.load(Ordering::Relaxed) {
+        if !monitor_on.load(Ordering::Relaxed)
+            && (cfg!(target_os = "macos") || !hub.raw_enabled.load(Ordering::Relaxed)) {
             last_seq = seq;
             pending_copy = None;
             continue;
@@ -1287,7 +1322,7 @@ fn run_monitor(
         let Some(seq) = wait_until_clipboard_quiet(
             seq,
             CLIPBOARD_CHANGE_DEBOUNCE,
-            || stop.is_stopped() || hub.is_suppressed() || is_globally_suppressed()
+            || stop.is_stopped() || suppressed()
                 || (!monitor_on.load(Ordering::Relaxed) && !hub.raw_enabled.load(Ordering::Relaxed)),
             || {
                 let current = clipboard_sequence();
@@ -1301,6 +1336,11 @@ fn run_monitor(
             pending_copy = None;
             continue;
         };
+        #[cfg(target_os = "macos")]
+        if macos_clipboard::native::session() != Some(session) || !monitor_on.load(Ordering::Relaxed) {
+            pending_copy = None;
+            continue;
+        }
         // Match C# preparation: excluded sources must not read/save images or
         // invoke text preprocessing. Consume only this observed quiet copy.
         if pending_copy.as_ref().is_some_and(|copy|
@@ -1314,6 +1354,32 @@ fn run_monitor(
             continue;
         }
         let expr = text_process_expr.lock().clone();
+        // The macOS opt-in is limited to local history. Do not send a raw
+        // snapshot to device sync, even with an imported sync preference.
+        #[cfg(target_os = "macos")]
+        let capture = match macos_clipboard::native::read(Some(seq)) {
+            Ok((sequence, Some(data))) if data.has_images() => {
+                last_seq = sequence;
+                let notification = pending_copy.take().and_then(|copy| copy.notification);
+                let allowed = |apps: &[String]| {
+                    !stop.is_stopped() && monitor_on.load(Ordering::Relaxed)
+                        && macos_clipboard::native::session() == Some(session)
+                        && blacklist.try_lock().is_some_and(|list| !macos_clipboard::blocked(apps, &list))
+                };
+                if let Some(images) = data.image_batch(&data_root) {
+                    let hidden = deferred_hidden.lock().clone();
+                    images.publish(&store, &hub, allow_dup.load(Ordering::Relaxed), &hidden, notification,
+                        || macos_clipboard_version().is_some_and(|v| v as u32 == sequence), allowed);
+                }
+                continue;
+            }
+            Ok((sequence, payload)) => Ok((sequence, payload.and_then(|data| data.into_record(
+                &data_root, ignore_ws.load(Ordering::Relaxed), collect_quicker.load(Ordering::Relaxed),
+                &expr, &crate::text_actions::try_transform_clipboard_text,
+            )))),
+            Err(error) => Err(error),
+        };
+        #[cfg(not(target_os = "macos"))]
         let capture = capture_with_raw_observer(
             &data_root,
             ignore_ws.load(Ordering::Relaxed),
@@ -1339,6 +1405,11 @@ fn run_monitor(
             }
             continue;
         };
+        #[cfg(target_os = "macos")]
+        if macos_clipboard::native::session() != Some(session) || !monitor_on.load(Ordering::Relaxed) {
+            pending_copy = None;
+            continue;
+        }
         let notification = pending_copy.take().and_then(|copy| copy.notification);
         if process_is_blacklisted(&item.source_process_name, &blacklist.lock()) {
             continue;
@@ -1461,7 +1532,12 @@ fn clipboard_sequence() -> u32 {
     unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn clipboard_sequence() -> u32 {
+    macos_clipboard_version().unwrap_or(0) as u32
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn clipboard_sequence() -> u32 {
     0
 }
@@ -2175,7 +2251,12 @@ fn foreground_process() -> String {
     foreground_target().0
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn foreground_process() -> String {
+    macos_clipboard::native::observed_app()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn foreground_process() -> String {
     String::new()
 }

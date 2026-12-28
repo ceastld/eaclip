@@ -51,7 +51,7 @@ fn layout() -> &'static Layout {
         let mut layout: Layout = serde_json::from_str(include_str!("../../../../ui-design/settings-layout.json"))
             .expect("valid built-in settings layout");
         if let Some(sections) = layout.sections.get_mut("trigger") {
-            sections.retain(|section| section.anchor.as_deref() != Some("capture") || cfg!(feature = "fusion"));
+            sections.retain(|section| section.anchor.as_deref() != Some("capture") || cfg!(all(windows, feature = "fusion")));
         }
         #[cfg(not(feature = "fusion"))]
         if let Some(sections) = layout.sections.get_mut("clip") {
@@ -83,7 +83,7 @@ pub(super) fn section(page: &str, key: &str) -> Option<&'static Section> {
 }
 
 pub(super) fn page_label(id: &str) -> Option<&'static str> {
-    #[cfg(feature = "fusion")]
+    #[cfg(all(windows, feature = "fusion"))]
     if id == "trigger" { return Some(tr("动作与触发", "Actions & triggers")); }
     let labels = layout()
         .pages
@@ -197,7 +197,7 @@ impl SettingsForm {
         }
         if self.show_trigger_tabs() {
             groups.retain(|group| self.trigger_tab.includes(group.anchor));
-            #[cfg(feature = "fusion")]
+            #[cfg(all(windows, feature = "fusion"))]
             if self.trigger_tab.actions() {
                 groups.sort_by_key(|group| group.anchor != Some("capture"));
             }

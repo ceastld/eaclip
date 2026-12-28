@@ -3,7 +3,7 @@ use crate::paths::data_bootstrap::{
     data_root_value, has_database, readable_database, require_existing_database, strip_utf8_bom,
     LegacyDataSources,
 };
-use crate::paths::{AppPaths, DATA_ROOT_ENV, DATA_ROOT_SIDECAR_FILE};
+use crate::paths::{AppPaths, DATA_ROOT_ENV, DATA_ROOT_SIDECAR_FILE, DEFAULT_ROOT_ERROR};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -56,7 +56,7 @@ impl DataLocation {
         self.default_root
             .as_ref()
             .map(|p| p.join(DATA_ROOT_SIDECAR_FILE))
-            .ok_or_else(|| "LOCALAPPDATA is not set".into())
+            .ok_or_else(|| DEFAULT_ROOT_ERROR.into())
     }
 
     pub fn override_path(&self) -> Result<Option<PathBuf>, String> {
@@ -133,6 +133,12 @@ impl DataLocation {
         let root = normalize_absolute(root)?;
         // Resolve existing ancestors so junctions cannot redirect into GPUI or program files.
         let physical = resolve_physical_path(&root, expect_database)?;
+        // The executable lives in Contents/MacOS. Protect the entire signed
+        // bundle, including Resources and paths reached through symlinks.
+        #[cfg(target_os = "macos")]
+        if inside_app_bundle(&root) || inside_app_bundle(&physical) {
+            return Err("数据文件夹不能位于 macOS 应用包内。".into());
+        }
         if !AppPaths::from_data_root(root.clone()).is_isolated_from_csharp()
             || !AppPaths::from_data_root(physical.clone()).is_isolated_from_csharp()
         {
@@ -154,10 +160,7 @@ impl DataLocation {
 
     fn startup_paths(&self, root: &Path, expect_database: bool) -> Result<AppPaths, String> {
         if expect_database && !readable_database(root)? {
-            let default = self
-                .default_root
-                .as_deref()
-                .ok_or("LOCALAPPDATA is not set")?;
+            let default = self.default_root.as_deref().ok_or(DEFAULT_ROOT_ERROR)?;
             let default = self.normalize_root(default)?;
             // An alias of the original folder is not a safe fallback: opening
             // a new database there would also mask a temporarily missing file.
@@ -204,10 +207,7 @@ impl DataLocation {
                 })?;
             return self.startup_paths(&root, choice.expect_database);
         }
-        let default = self
-            .default_root
-            .as_ref()
-            .ok_or("LOCALAPPDATA is not set")?;
+        let default = self.default_root.as_ref().ok_or(DEFAULT_ROOT_ERROR)?;
         // Early Rust releases could use the built-in database without writing a sidecar.
         let root = if has_database(default)? {
             Some(default.clone())
@@ -242,9 +242,7 @@ impl DataLocation {
         let sources = match &self.legacy_sources {
             Some(sources) => sources.clone(),
             None => LegacyDataSources::from_default_root(
-                self.default_root
-                    .as_ref()
-                    .ok_or("LOCALAPPDATA is not set")?,
+                self.default_root.as_ref().ok_or(DEFAULT_ROOT_ERROR)?,
             )?,
         };
         sources
@@ -283,11 +281,8 @@ impl DataLocation {
                 &json!({"dataRoot":root,"expectDatabase":expect_database}),
             )
         } else {
-            let root = self.normalize_root(
-                self.default_root
-                    .as_ref()
-                    .ok_or("LOCALAPPDATA is not set")?,
-            )?;
+            let root =
+                self.normalize_root(self.default_root.as_ref().ok_or(DEFAULT_ROOT_ERROR)?)?;
             let expect_database = has_database(&root)?;
             crate::config_file::save(
                 &path,
@@ -371,6 +366,15 @@ impl DataLocation {
         })?;
         Ok(ApplyResult::Saved { restart_requested })
     }
+}
+
+#[cfg(target_os = "macos")]
+fn inside_app_bundle(path: &Path) -> bool {
+    path.ancestors().any(|part| {
+        part.extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+    })
 }
 
 fn normalize_absolute(path: &Path) -> Result<PathBuf, String> {

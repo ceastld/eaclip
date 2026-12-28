@@ -51,16 +51,25 @@ uuid = { workspace = true }
 getrandom = "0.2"
 ring = "0.17.14"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
-windows = { workspace = true, features = ["Win32_UI_Controls_Dialogs"] }
-windows-core = { workspace = true }
 tempfile = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+encoding_rs = "=0.8.42"
+html5ever = "=0.38.0"
+
 [target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_UI_Controls_Dialogs"] }
+windows-core = { workspace = true }
 omnitrigger-browser = { git = "https://github.com/ceastld/omnitrigger-browser", rev = "a5adc50022120cc4e6b0596bb56e14ed0ec2d02e" }
 
 [build-dependencies]
 miniz_oxide = "0.9.1"
 serde_json = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
+
 [dev-dependencies]
+encoding_rs = "=0.8.42"
+html5ever = "=0.38.0"
 moxcms = "0.8.1"

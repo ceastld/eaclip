@@ -14,6 +14,9 @@ use tokio::sync::watch;
 #[path = "update_schedule.rs"]
 mod schedule;
 
+// The current feed serves Windows x64 archives even for checks without installation.
+const IN_APP_UPDATES: bool = !cfg!(target_os = "macos");
+
 static UPDATE_RUNTIME: OnceLock<Arc<UpdateRuntime>> = OnceLock::new();
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,6 +57,26 @@ impl TitlebarUpdate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn opening_about_on_macos_leaves_the_windows_update_service_stopped() {
+        let runtime = Arc::new(UpdateRuntime {
+            state: Mutex::new(UpdateRuntimeState {
+                service: None,
+                busy: false,
+                error: None,
+                prepared: None,
+                awaiting_exit: false,
+            }),
+            executable: PathBuf::new(),
+            data_root: PathBuf::new(),
+            api_port: 0,
+        });
+        runtime.start_initialization();
+        let state = runtime.state.lock().unwrap();
+        assert!(!state.busy && state.service.is_none() && state.error.is_none());
+    }
 
     #[test]
     fn release_notes_only_auto_expand_for_a_new_offer() {
@@ -172,6 +195,9 @@ pub(crate) fn apply_titlebar_update(host: Arc<HostState>, version: &str) {
 
 /// Owned by NativeHost's runtime, independent of whether settings is open.
 pub(crate) async fn run_automatic_update_checks(host: Arc<HostState>) {
+    if !IN_APP_UPDATES {
+        return;
+    }
     let updater = OnceLock::<Arc<UpdateRuntime>>::new();
     schedule::run(
         || {
@@ -252,6 +278,9 @@ impl UpdateRuntime {
     }
 
     fn start_initialization(self: &Arc<Self>) {
+        if !IN_APP_UPDATES {
+            return;
+        }
         let mut state = self.state.lock().unwrap();
         if state.busy || state.service.is_some() {
             return;
@@ -266,7 +295,7 @@ impl UpdateRuntime {
                 executable: runtime.executable.clone(),
                 data_root: runtime.data_root.clone(),
                 api_port: runtime.api_port,
-                allow_install: !cfg!(debug_assertions)
+                allow_install: IN_APP_UPDATES && !cfg!(debug_assertions)
                     && !cliphost_core::NATIVE_ACCEPTANCE_BUILD
                     && !cliphost_core::is_headless()
                     && std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() != Ok("1"),
@@ -300,6 +329,9 @@ impl UpdateRuntime {
         automatic: bool,
         expected_version: Option<&str>,
     ) {
+        if !IN_APP_UPDATES {
+            return;
+        }
         let mut state = self.state.lock().unwrap();
         if state.busy || state.awaiting_exit || (automatic && state.prepared.is_some()) {
             return;
@@ -490,6 +522,9 @@ impl UpdateSettingsPage {
     ) -> Self {
         let runtime = UpdateRuntime::shared(&host);
         let watch = cx.spawn_in(window, async move |this, cx| {
+            if !IN_APP_UPDATES {
+                return;
+            }
             let mut previous = None;
             loop {
                 Timer::after(Duration::from_millis(200)).await;
@@ -1070,6 +1105,21 @@ impl AboutView<'_, '_> {
     ) -> AnyElement {
         let p = self.p;
         let t = self.t;
+        if !IN_APP_UPDATES {
+            // Only rendered controls register a tab stop. Keep the changelog
+            // accessible without exposing a Windows check or install action.
+            let history = self.link("settings-update-history", tr("更新记录", "Update history"), CHANGELOG_URL);
+            return self.row(
+                "cloud-download",
+                tr("软件更新", "Software updates"),
+                widgets::description(p).child(tr(
+                    "macOS 版暂不支持应用内更新。",
+                    "In-app updates are not yet available on macOS.",
+                )),
+                history,
+                self.inner_width < 390.,
+            ).into_any_element();
+        }
         let phase = snapshot.map_or(UpdatePhase::Idle, |s| s.phase);
         let failed = error.is_some() || phase == UpdatePhase::Error;
         let status = update_status(snapshot, failed, awaiting_exit);
@@ -1221,6 +1271,14 @@ impl Render for UpdateSettingsPage {
         let product = view.product();
         let updates = view.updates(snapshot.as_ref(), installable, awaiting_exit, error, window);
         let support = widgets::card([updates, view.guide(), view.feedback()], s, p);
+        let note = if IN_APP_UPDATES {
+            tr(
+                "更新不会更改历史、收藏和设置的存放位置。",
+                "Your history, favorites and settings stay in the same folder after updates.",
+            )
+        } else {
+            tr("历史、收藏与设置保存在数据文件夹中。", "History, favorites and settings are stored in the data folder.")
+        };
         let paths = widgets::card(
             [
                 view.path_row(
@@ -1248,10 +1306,7 @@ impl Render for UpdateSettingsPage {
                 {support}
                 {widgets::section(tr("文件位置", "File locations"), s, t)
                     .child(paths)
-                    .child(widgets::note(tr(
-                        "更新不会更改历史、收藏和设置的存放位置。",
-                        "Your history, favorites and settings stay in the same folder after updates.",
-                    ), p).w_full())}
+                    .child(widgets::note(note, p).w_full())}
             </div>
         }
     }
