@@ -768,6 +768,14 @@ impl ClipboardPreview {
                 if !window.is_window_active() {
                     this.close_fifo(cx);
                 }
+                // Restoring a minimized window from the Dock can bypass
+                // Application::on_reopen. Renew the list session in that case.
+                #[cfg(target_os = "macos")]
+                if window.is_window_active() && !this.exit_pending {
+                    if let Some(host) = this.model.host().filter(|h| !h.hide_snapshot().visible) {
+                        host.request_show();
+                    }
+                }
             }));
         result
     }

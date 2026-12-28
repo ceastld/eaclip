@@ -1095,6 +1095,7 @@ impl Platform for MacPlatform {
                 state
                     .pasteboard
                     .setString_forType(plain_text, NSPasteboardTypeString);
+                state.pasteboard.setString_forType(ns_string("1"), ns_string("cc.alinko.eaclip.internal"));
             }
         }
     }
@@ -1284,6 +1285,9 @@ impl MacPlatform {
             state
                 .pasteboard
                 .setData_forType(text_bytes, NSPasteboardTypeString);
+            // Search fields, the editor and copy-log actions bypass the host
+            // writer. Keep their contents out of local clipboard history too.
+            state.pasteboard.setString_forType(ns_string("1"), ns_string("cc.alinko.eaclip.internal"));
 
             if let Some(metadata) = string.metadata.as_ref() {
                 let hash_bytes = ClipboardString::text_hash(&string.text).to_be_bytes();

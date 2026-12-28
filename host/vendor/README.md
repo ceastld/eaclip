@@ -9,6 +9,8 @@
 
 本地补丁：
 
+- `gpui/src/platform/mac/platform.rs` 写入文本时附加 `cc.alinko.eaclip.internal` 标记，避免搜索框、编辑器和日志复制绕过宿主的自写排除。
+
 - `gpui/src/platform/mac/{events,window,platform}.rs` 适配本仓扩展的修饰键事件和光标类型。macOS 继续按修饰键与大写锁定状态去重，不填 Windows 物理键码。移动使用张开的手形，Windows 自定义光标句柄回退到系统箭头。
 
 - `gpui/src/elements/text.rs` 配合 `gpui/src/text_system/line_wrapper.rs`，对同时指定折行、行数上限和省略号的文本，按实际换行位置和字形宽度裁切末行。原始逻辑行仍用于隐私遮挡。

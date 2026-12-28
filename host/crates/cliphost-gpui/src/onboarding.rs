@@ -24,6 +24,10 @@ const PENDING: &str = "first-run.pending";
 const TOGGLE: &str = "HotkeyClipToggle";
 
 pub(crate) fn prepare(paths: &AppPaths) -> io::Result<()> {
+    // This wizard requires Windows global shortcuts and sign-in startup.
+    if cfg!(target_os = "macos") {
+        return Ok(());
+    }
     // Also leave config-only profiles alone, even when their database was removed.
     if !paths.is_data_fallback() && !paths.db.try_exists()? && fs::read_dir(&paths.configs)?.next().is_none() {
         fs::File::create_new(paths.configs.join(PENDING))?;
@@ -32,7 +36,9 @@ pub(crate) fn prepare(paths: &AppPaths) -> io::Result<()> {
 }
 
 pub(crate) fn pending(host: &HostState) -> bool {
-    !host.is_data_fallback() && host.data_root().join("Configs").join(PENDING).is_file()
+    !cfg!(target_os = "macos")
+        && !host.is_data_fallback()
+        && host.data_root().join("Configs").join(PENDING).is_file()
 }
 
 fn complete(configs: &Path) -> io::Result<()> {

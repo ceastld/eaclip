@@ -32,7 +32,7 @@ python3 scripts/macos_dev_bundle.py --binary target/debug/cliphost-gpui --output
 
 `--fixture --inspect` 在创建窗口和启动真实宿主之前返回，只检查随包样例。可先用 `"$app/Contents/MacOS/cliphost-gpui" --fixture --language zh-CN --exit-after-ms 30000` 观察字体和缩放。完整桌面试用执行 `open "$app"`。临时签名不能替代真实分发签名，权限复测应使用稳定安装路径和签名身份。
 
-1. **文本历史**。从窗口左下角开启本次文本记录。系统询问时按 [AppKit 的访问策略](https://developer.apple.com/documentation/appkit/nspasteboard/accessbehavior-swift.enum) 处理。macOS 15.4 及以上只有持续允许才开始后台记录。拒绝、撤销或取消时应保持暂停，不能反复弹窗。开启前已有的内容不入库。
+1. **启动与记录**。新账户首次启动应直接进入历史窗口。焦点在列表时，即使鼠标移出，主窗也应保持可见。从窗口左下角开启本次文本记录。系统询问时按 [AppKit 的访问策略](https://developer.apple.com/documentation/appkit/nspasteboard/accessbehavior-swift.enum) 处理。macOS 15.4 及以上只有持续允许才开始后台记录。拒绝、撤销或取消时应保持暂停，不能反复弹窗。开启前已有的内容不入库。
 2. **搜索与复制**。在两个应用中先后复制中文、多行和 emoji。用 ⌘F 搜索第一条，选中后按 ⌘C，回到其他应用按 ⌘V。确认自身写回不重复入库，随后一次外部复制仍可记录。暂停、退出重启后复查历史和当前开关。现有 180 毫秒去抖会合并部分连续复制，应记录漏记情况。
 3. **隐私**。用合成内容测试跳过 [Concealed、Transient 等标记](https://nspasteboard.org/)、远程剪贴板和多项内容。来源应用可能不加标记，不能保证过滤所有敏感内容。开发测试不要使用真实密码或把正文写入日志。
 4. **截图**。从 EaClip 应用菜单点“复制主屏幕截图”。测试拒绝录屏权限、授权后重试、显示器切换和复制后在预览中从剪贴板新建。检查 PNG 尺寸、色彩、指针和 Retina 比例。截图期间外部复制导致版本变化时应取消写回。AppKit 的版本检查与取得写入权分开执行，仍需实测并发。截图写入系统剪贴板，尚未接入图片历史。

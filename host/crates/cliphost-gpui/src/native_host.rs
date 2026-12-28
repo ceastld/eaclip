@@ -147,7 +147,12 @@ impl NativeWindow {
             host.notify_accessibility_foreground();
         }
         #[cfg(target_os = "macos")]
-        let active = Some(window.is_window_active());
+        let active = {
+            // GPUI uses key-window ownership for hover on macOS. There is no
+            // Win32 cursor poll to keep an active list open after show grace.
+            host.set_pointer_in_host(window.is_window_hovered());
+            Some(window.is_window_active())
+        };
         #[cfg(not(target_os = "macos"))]
         let active = cliphost_core::window_chrome::is_active(self.hwnd);
         let stamp = host.native_clipboard_activation_stamp();
