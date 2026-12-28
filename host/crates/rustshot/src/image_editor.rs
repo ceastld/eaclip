@@ -10,11 +10,14 @@ use crate::{
     Result,
 };
 use gpui::{
-    div, point, prelude::*, px, rgb, size, App, AppContext, Application, AsyncApp, Bounds, Context,
+    point, prelude::*, px, size, App, AppContext, Application, AsyncApp, Bounds, Context,
     MouseButton, MouseDownEvent, MouseUpEvent, PathPromptOptions, TitlebarOptions, Window,
     WindowBounds, WindowHandle, WindowOptions,
 };
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
+
+#[path = "image_chrome.rs"]
+mod chrome;
 
 pub struct ImageCanvas {
     pub path: Option<PathBuf>,
@@ -325,9 +328,15 @@ impl CaptureView {
                 Rect::full(width, height)
             },
         );
-        let area = self
-            .long_clip_fit_area(host, dpi)
-            .unwrap_or_else(|| fit_area(host, dpi));
+        if self
+            .image_canvas
+            .as_ref()
+            .is_none_or(|s| !self.pin_mode && s.host == host)
+        {
+            return;
+        }
+        let area = self.image_fit_area(host, dpi);
+        let standalone = self.standalone_image();
         let Some(state) = &mut self.image_canvas else {
             return;
         };
@@ -346,6 +355,8 @@ impl CaptureView {
             state.host = host;
             if state.auto_fit {
                 state.viewport.fit(fit_image, area);
+            } else if standalone {
+                keep_visible(&mut state.viewport, fit_image, area, dpi);
             }
         }
     }
@@ -364,18 +375,30 @@ impl CaptureView {
             .as_ref()
             .map_or((1, 1), |state| state.host);
         let dpi = window.scale_factor();
-        let area = self
-            .long_clip_fit_area(host, dpi)
-            .unwrap_or_else(|| fit_area(host, dpi));
+        let area = self.image_fit_area(host, dpi);
         if let Some(state) = &mut self.image_canvas {
             state.auto_fit = true;
             state.viewport.fit(image, area);
         }
     }
-    pub(crate) fn zoom_image(&mut self, zoom: f32, anchor: Point, cx: &mut Context<Self>) {
+    pub(crate) fn zoom_image(
+        &mut self,
+        zoom: f32,
+        anchor: Point,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         self.invalidate_inline_ocr_projection();
+        let dpi = window.scale_factor();
+        let limit = self.standalone_fit_area(dpi);
         if let Some(state) = &mut self.image_canvas {
             state.viewport.set_zoom(zoom, anchor);
+            if let Some(area) = limit {
+                keep_visible(&mut state.viewport, self.source.full(), area, dpi);
+                if let Some((_, offset)) = &mut state.pan {
+                    *offset = state.viewport.offset;
+                }
+            }
             state.auto_fit = false;
             cx.notify();
         }
@@ -383,9 +406,7 @@ impl CaptureView {
     pub(crate) fn zoom_center(&self, window: &Window) -> Point {
         let dpi = window.scale_factor();
         let host = self.image_canvas.as_ref().map_or((1, 1), |s| s.host);
-        let area = self
-            .long_clip_fit_area(host, dpi)
-            .unwrap_or_else(|| fit_area(host, dpi));
+        let area = self.image_fit_area(host, dpi);
         Point {
             x: area.x as f32 + area.width as f32 / 2.,
             y: area.y as f32 + area.height as f32 / 2.,
@@ -532,43 +553,40 @@ impl CaptureView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self
-            .image_canvas
-            .as_ref()
-            .is_some_and(|state| state.pan.is_some())
-            && (event.pressed_button != Some(MouseButton::Middle)
-                || !window.is_window_active()
-                || !self.focus.is_focused(window)
-                || self.saving
-                || self.processing
-                || self.pin_handoff_pending
-                || self.input.marked.is_some()
-                || self.text_composing()
-                || self.toolbar_panel != crate::toolbar_layout::ToolbarPanel::None
-                || unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() }
-                    != hwnd(window))
+        let Some((start, offset)) = self.image_canvas.as_ref().and_then(|state| state.pan) else {
+            return false;
+        };
+        if event.pressed_button != Some(MouseButton::Middle)
+            || !window.is_window_active()
+            || !self.focus.is_focused(window)
+            || self.saving
+            || self.processing
+            || self.pin_handoff_pending
+            || self.input.marked.is_some()
+            || self.text_composing()
+            || self.toolbar_panel != crate::toolbar_layout::ToolbarPanel::None
+            || unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() } != hwnd(window)
         {
             self.cancel_image_pan(window);
             cx.notify();
             return true;
         }
         let p = client_point(event.position, window);
-        if self
-            .image_canvas
-            .as_ref()
-            .is_some_and(|state| state.pan.is_some())
-        {
-            self.invalidate_inline_ocr_projection();
-        }
+        self.invalidate_inline_ocr_projection();
+        let dpi = window.scale_factor();
+        let limit = self.standalone_fit_area(dpi);
         if let Some(state) = &mut self.image_canvas {
-            if let Some((start, offset)) = state.pan {
-                state.viewport.offset = Point {
-                    x: offset.x + p.x - start.x,
-                    y: offset.y + p.y - start.y,
-                };
-                cx.notify();
-                return true;
+            state.viewport.offset = Point {
+                x: offset.x + (p.x - start.x),
+                y: offset.y + (p.y - start.y),
+            };
+            if let Some(area) = limit {
+                keep_visible(&mut state.viewport, self.source.full(), area, dpi);
+                // Reverse motion should move the image immediately after hitting the edge.
+                state.pan = Some((p, state.viewport.offset));
             }
+            cx.notify();
+            return true;
         }
         false
     }
@@ -601,8 +619,8 @@ impl CaptureView {
         }
         self.image_discard_armed = Some(current);
         self.status = tr!(
-            "有未保存的修改：再按一次 Esc 或再次关闭即放弃；Ctrl+C 复制，Ctrl+S 保存。",
-            "Unsaved changes: press Esc or close again to discard; Ctrl+C copies, Ctrl+S saves."
+            "修改尚未保存。再按 Esc 或再次关闭会放弃修改。按 Ctrl+S 保存。",
+            "Unsaved changes. Press Esc or close again to discard. Ctrl+S to save."
         )
         .into();
         false
@@ -654,67 +672,53 @@ impl CaptureView {
         })
         .detach();
     }
-    pub(crate) fn image_controls(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let state = self.image_canvas.as_ref().expect("image controls");
-        let palette = crate::capture_toolbar::Palette::new(self.light_theme);
-        let name = state
-            .path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map_or(tr!("图片", "Image").into(), |n| {
-                n.to_string_lossy().into_owned()
-            });
-        let mut bar = div()
-            .absolute()
-            .top(px(8.))
-            .left(px(12.))
-            .right(px(12.))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .p_2()
-            .rounded_lg()
-            .bg(rgb(palette.background))
-            .text_color(rgb(palette.foreground))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .child(div().flex_1().overflow_hidden().child(format!(
-                "{name} · {} × {}",
-                self.source.bounds.width, self.source.bounds.height
-            )));
-        for (id, label, action) in [
-            (
-                "image-open",
-                tr!("打开图片", "Open image"),
-                Action::OpenImage,
-            ),
-            ("image-fit", tr!("适应窗口", "Fit window"), Action::FitImage),
-            ("image-actual", "100%", Action::ActualImage),
-            ("image-zoom-out", "−", Action::ZoomImage(1. / 1.1)),
-            ("image-zoom-in", "+", Action::ZoomImage(1.1)),
-            ("image-full", tr!("完整图片", "Whole image"), Action::All),
-        ] {
-            bar = bar.child(
-                div()
-                    .id(id)
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(|d| d.bg(rgb(palette.hover)))
-                    .child(label)
-                    .child(self.probe(id))
-                    .on_click(cx.listener(move |v, _, w, cx| v.perform(action, w, cx))),
-            );
+    pub(crate) fn standalone_image(&self) -> bool {
+        self.image_canvas.is_some() && !self.pin_mode && self.editor.long_clip().is_none()
+    }
+
+    fn standalone_fit_area(&self, dpi: f32) -> Option<Rect> {
+        let host = self.image_canvas.as_ref()?.host;
+        self.standalone_image()
+            .then(|| self.image_fit_area(host, dpi))
+    }
+
+    pub(crate) fn image_strip(&self, width: f32) -> crate::toolbar_layout::ImageStrip {
+        crate::toolbar_layout::ImageStrip::new(
+            width,
+            self.toolbar_config.slots().len(),
+            crate::i18n::is_english(),
+        )
+    }
+
+    fn image_fit_area(&self, host: (u32, u32), dpi: f32) -> Rect {
+        if let Some(area) = self.long_clip_fit_area(host, dpi) {
+            return area;
         }
-        bar.child(div().text_color(rgb(palette.muted)).child(trf!(
-            "{:.0}% · 中键拖动 · Alt+滚轮缩放",
-            "{:.0}% · middle-drag pans · Alt+wheel zooms",
-            state.viewport.zoom * 100.
-        )))
-        .into_any_element()
+        if !self.standalone_image() {
+            return Rect::full(host.0, host.1);
+        }
+        fit_area(host, dpi, self.image_strip(host.0 as f32 / dpi))
+    }
+
+    pub(crate) fn actual_image(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let center = self.zoom_center(window);
+        if !self.standalone_image() {
+            self.zoom_image(1., center, window, cx);
+            return;
+        }
+        self.invalidate_inline_ocr_projection();
+        let image = self.source.full();
+        if let Some(state) = &mut self.image_canvas {
+            state.auto_fit = false;
+            state.viewport = Viewport {
+                zoom: 1.,
+                offset: Point {
+                    x: (center.x - image.width as f32 / 2.).round(),
+                    y: (center.y - image.height as f32 / 2.).round(),
+                },
+            };
+            cx.notify();
+        }
     }
 }
 
@@ -741,21 +745,172 @@ pub(crate) fn client_point(p: gpui::Point<gpui::Pixels>, window: &Window) -> Poi
         y: f32::from(p.y) * window.scale_factor(),
     }
 }
-fn fit_area(host: (u32, u32), dpi: f32) -> Rect {
-    let margin = (24. * dpi).round() as u32;
-    let top = (92. * dpi).round() as u32;
-    let bottom = (if host.0 as f32 / dpi < 760. {
-        260.
+fn fit_area(host: (u32, u32), dpi: f32, strip: crate::toolbar_layout::ImageStrip) -> Rect {
+    let margin = ((18. * dpi).round() as u32).min(host.0 / 4);
+    let top = (((crate::toolbar_layout::IMAGE_HEADER + 16.) * dpi).round() as u32).min(host.1 / 3);
+    // 窄窗里文字和选中对象属性需要两行。预留固定空间，切换工具不移动图片。
+    let properties = if host.0 as f32 / dpi < 860. {
+        crate::property_items::bar_height(2)
     } else {
-        196.
-    } * dpi)
-        .round() as u32;
+        48.
+    };
+    let bottom = (((strip.bottom_inset() + properties + 16.) * dpi).round() as u32)
+        .min(host.1.saturating_sub(top + (host.1 / 6).max(1)));
     Rect {
-        x: margin.min(host.0 / 4),
-        y: top.min(host.1 / 3),
+        x: margin,
+        y: top,
         width: host.0.saturating_sub(margin * 2).max(1),
         height: host.1.saturating_sub(top + bottom).max(1),
     }
+}
+
+fn keep_visible(view: &mut Viewport, image: Rect, area: Rect, dpi: f32) {
+    let axis = |origin: f32, start: u32, extent: u32, length: f32| {
+        // Reserve a 48-DIP grip, keeping smaller images entirely inside the canvas.
+        let visible = length.min(extent as f32).min(48. * dpi);
+        origin.clamp(
+            start as f32 - (length - visible),
+            start as f32 + (extent as f32 - visible),
+        )
+    };
+    view.offset = Point {
+        x: axis(
+            view.offset.x,
+            area.x,
+            area.width,
+            image.width as f32 * view.zoom,
+        ),
+        y: axis(
+            view.offset.y,
+            area.y,
+            area.height,
+            image.height as f32 * view.zoom,
+        ),
+    };
+}
+
+#[cfg(test)]
+mod standalone_viewport_tests {
+    use super::*;
+    use crate::toolbar_layout::ImageStrip;
+
+    const DPI: f32 = 1.25;
+
+    #[test]
+    fn clipboard_transfer_name_stays_out_of_the_title() {
+        let temp = std::path::Path::new("eaclip-c0ffee0123456789abcdef0123456789.png");
+        assert_eq!(image_title(Some(temp)), image_title(None));
+        let file = std::path::Path::new("eaclip-sketch.png");
+        assert!(image_title(Some(file)).starts_with("eaclip-sketch.png"));
+    }
+
+    #[test]
+    fn small_window_fits_above_wrapped_properties_and_keeps_the_menu_off_the_strip() {
+        use crate::toolbar_layout::ToolbarLayout;
+        let host = (650, 500);
+        let strip = ImageStrip::new(520., 6, false);
+        let layout = ToolbarLayout::image_editor(host, DPI, None, Tool::Rectangle, 1, strip);
+        let area = fit_area(host, DPI, strip);
+        assert!((area.y + area.height) as f32 / DPI < layout.properties.y);
+        let menu = layout.popup(360., layout.image_menu_height(540.), None, true);
+        assert!(menu.bottom() < layout.primary.y);
+    }
+
+    fn canvas(host: (u32, u32)) -> Rect {
+        fit_area(host, DPI, ImageStrip::new(host.0 as f32 / DPI, 12, false))
+    }
+
+    #[test]
+    fn pan_limits_leave_a_physical_grip_at_fractional_dpi() {
+        let area = canvas((1250, 900));
+        let image = Rect::full(2000, 1600);
+        let mut view = Viewport {
+            zoom: 0.75,
+            offset: Point { x: -1e5, y: 1e5 },
+        };
+        keep_visible(&mut view, image, area, DPI);
+        assert_eq!(view.offset.x + 1500., area.x as f32 + 60.);
+        assert_eq!(view.offset.y, (area.y + area.height) as f32 - 60.);
+        view.offset = Point { x: 1e5, y: -1e5 };
+        keep_visible(&mut view, image, area, DPI);
+        assert_eq!(view.offset.x, (area.x + area.width) as f32 - 60.);
+        assert_eq!(view.offset.y + 1200., area.y as f32 + 60.);
+    }
+
+    #[test]
+    fn zoom_preserves_an_interior_anchor_and_recovers_from_blank_space() {
+        let area = canvas((1250, 900));
+        let image = Rect::full(120, 80);
+        let mut view = Viewport::default();
+        view.fit(image, area);
+        let pixel = Point { x: 30., y: 25. };
+        let anchor = view.window_point(pixel);
+        view.set_zoom(2., anchor);
+        keep_visible(&mut view, image, area, DPI);
+        assert_eq!(view.image_point(anchor), pixel);
+
+        view.set_zoom(8., Point { x: 0., y: 0. });
+        assert!(view.offset.x > (area.x + area.width) as f32);
+        keep_visible(&mut view, image, area, DPI);
+        assert_eq!(view.offset.x, (area.x + area.width) as f32 - 60.);
+        assert_eq!(view.offset.y, (area.y + area.height) as f32 - 60.);
+    }
+
+    #[test]
+    fn tiny_images_stay_inside_even_when_the_window_shrinks() {
+        let image = Rect::full(2, 1);
+        let mut view = Viewport::default();
+        view.fit(image, canvas((1250, 900)));
+        assert_eq!(view.zoom, 1.);
+        for host in [(24, 17), (2, 1), (1, 1)] {
+            let area = canvas(host);
+            assert!(area.valid(host.0, host.1));
+            view.offset = Point { x: 500., y: -500. };
+            keep_visible(&mut view, image, area, DPI);
+            assert_eq!(
+                view.offset.x,
+                (area.x + area.width.saturating_sub(2)) as f32
+            );
+            assert_eq!(view.offset.y, area.y as f32);
+        }
+    }
+
+    #[test]
+    fn long_image_fits_below_one_percent_and_retains_its_subpixel_width() {
+        let area = canvas((1000, 750));
+        let image = Rect::full(64, 65535);
+        let mut view = Viewport::default();
+        view.fit(image, area);
+        assert!(view.zoom < 0.01);
+        assert!((65535. * view.zoom - area.height as f32).abs() < 0.001);
+        let fitted = view;
+        keep_visible(&mut view, image, area, DPI);
+        assert_eq!(view, fitted);
+        view.offset.x = 1e5;
+        keep_visible(&mut view, image, area, DPI);
+        let right = view.offset.x + 64. * view.zoom;
+        assert!((right - (area.x + area.width) as f32).abs() < 0.001);
+    }
+}
+
+fn image_title(path: Option<&std::path::Path>) -> String {
+    let title = brand_title!("图片标注", "Annotate image");
+    let Some(path) = path else {
+        return title.to_string();
+    };
+    // The clipboard passes an ephemeral, randomly named read-only copy.
+    let transfer = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix("eaclip-"))
+        .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    if transfer {
+        return title.to_string();
+    }
+    path.file_name().map_or_else(
+        || title.to_string(),
+        |name| format!("{} — {title}", name.to_string_lossy()),
+    )
 }
 fn path_options() -> PathPromptOptions {
     PathPromptOptions {
@@ -867,8 +1022,8 @@ fn initial_bounds(width: u32, height: u32, cx: &App) -> Bounds<gpui::Pixels> {
         .unwrap_or((1440., 900.));
     let fit = |value: f32, low: f32, high: f32| value.min(high).max(low.min(high));
     let window = size(
-        px(fit(width as f32 / scale + 160., 860., display_w * 0.86)),
-        px(fit(height as f32 / scale + 220., 600., display_h * 0.86)),
+        px(fit(width as f32 / scale + 120., 860., display_w * 0.86)),
+        px(fit(height as f32 / scale + 272., 600., display_h * 0.86)),
     );
     Bounds::centered(None, window, cx)
 }
@@ -884,19 +1039,13 @@ fn open_with_document(
     cx: &mut App,
 ) -> Result<WindowHandle<CaptureView>> {
     let bounds = bounds.unwrap_or_else(|| initial_bounds(image.width, image.height, cx));
-    let title = match path.as_deref().and_then(|p| p.file_name()) {
-        Some(name) => format!(
-            "{} - {}",
-            name.to_string_lossy(),
-            brand_title!("图片编辑", "Image editor")
-        ),
-        None => brand_title!("图片编辑", "Image editor").to_string(),
-    };
+    let title = image_title(path.as_deref());
     let (source, previews) = crate::canvas_source::CanvasSource::editor_image(image)?;
     let full = source.full();
     let handle = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: (tool == Tool::Edit).then(|| size(px(520.), px(400.))),
             titlebar: Some(TitlebarOptions {
                 appears_transparent: false,
                 ..Default::default()
@@ -1054,6 +1203,7 @@ pub fn run(path: Option<PathBuf>, smoke: bool) -> Result<()> {
     Application::new()
         .with_assets(crate::toolbar_icons::IconAssets)
         .run(move |cx: &mut App| {
+            crate::theme::install(cx);
             cx.on_window_closed(|cx| {
                 if cx.windows().is_empty()
                     && !crate::pin_workspace_runtime::is_restoring(cx)

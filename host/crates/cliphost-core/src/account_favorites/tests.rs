@@ -132,6 +132,23 @@ async fn service() -> (Server, Client) {
 
 #[tokio::test]
 #[ignore = "requires Node.js 22 and ALINKO_FAVORITES_DIR"]
+async fn eaclip_login_device_uses_only_the_access_token_without_enabling_favorites() {
+    let (_server, port, token) = service_fixture();
+    let local = tempfile::tempdir().unwrap();
+    for _ in 0..2 {
+        crate::alinko::login_device::loopback(
+            port,
+            token.clone(),
+            local.path(),
+            &identity("fixture"),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Node.js 22 and ALINKO_FAVORITES_DIR"]
 async fn account_favorites_node_stream_wakes_after_commit() {
     let (_server, port, token) = service_fixture();
     let mut client = Client::loopback(port, token.clone()).await.unwrap();

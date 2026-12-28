@@ -657,6 +657,7 @@ export function ClipboardPage(): JSX.Element {
   });
   const {
     separatePinnedUi,
+    clipListTabMode,
     clipListImageHoverPreviewEnabled,
     clipListImagePreviewMaxHeightPx,
     clipListLayoutDensity,
@@ -1151,6 +1152,7 @@ export function ClipboardPage(): JSX.Element {
 
   const { categoryTabsRef, isCategoryTabIconOnly } = useCategoryTabsOverflowCompact(
     baseFilters,
+    clipListTabMode,
     customProcessFilterPresets.length,
     activeCustomProcessFilterId
   );
@@ -4181,11 +4183,13 @@ export function ClipboardPage(): JSX.Element {
                 key={getFilterKey(filter)}
                 role="tab"
                 aria-selected={category === getFilterKey(filter)}
+                aria-label={getClipFilterTabDisplayName(filter)}
                 title={getClipFilterTabDisplayName(filter)}
                 className={[
                   category === getFilterKey(filter) ? "is-active" : "",
-                  // The pinned-only tab is a bare pin icon; its label lives in the tooltip.
-                  isPinnedOnlyTabFilter(filter) || isCategoryTabIconOnly(index, categoryTabCount)
+                  clipListTabMode === "icons" ||
+                  (clipListTabMode === "default" && isPinnedOnlyTabFilter(filter)) ||
+                  isCategoryTabIconOnly(index, categoryTabCount)
                     ? "category-tab--icon-only"
                     : ""
                 ]

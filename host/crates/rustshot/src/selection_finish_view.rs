@@ -473,7 +473,14 @@ impl CaptureView {
             .flex_shrink_0()
             .gap_1()
             .items_center()
-            .child(tr!("选区", "Selection"));
+            .justify_center()
+            .child(
+                self.chip("image-reselect", tr!("重新框选", "Reselect"), false)
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.perform(Action::Reselect, window, cx)
+                    })),
+            )
+            .child(self.separator());
         for (id, label, active, change, field) in [
             (
                 "finish-corner-toggle",
@@ -514,9 +521,9 @@ impl CaptureView {
             self.chip(
                 "finish-menu",
                 if above {
-                    tr!("外观参数 ▴", "Style options ▴")
+                    tr!("外观参数 ▴", "Style ▴")
                 } else {
-                    tr!("外观参数 ▾", "Style options ▾")
+                    tr!("外观参数 ▾", "Style ▾")
                 },
                 self.toolbar_panel == ToolbarPanel::Finish,
             )

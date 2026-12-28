@@ -718,9 +718,9 @@ impl Render for CaptureView {
         let text_previews = self.text_previews.clone();
         let retained_annotations = self.retained_annotations.clone();
         let toolbar_visible = self.screenshot_toolbar_visible();
-        let selected = self.selected().ok();
+        let selected = self.selected().ok().filter(|_| self.shapes.is_none());
         // 自动吸附只是展示范围，不提交 crop；遮罩、边框和提示共用同次有效目标。
-        let hover = if selected.is_none() && !self.editor.is_dragging() {
+        let hover = if selected.is_none() && self.shapes.is_none() && !self.editor.is_dragging() {
             self.display_control_selection(window, cx).filter(|target| {
                 target
                     .rect
@@ -730,6 +730,7 @@ impl Render for CaptureView {
             None
         };
         let clipped = self.editor.long_clip().is_some();
+        let image_editor = self.standalone_image();
         if let Some(rect) = selected.filter(|_| !self.pin_mode && !clipped) {
             if let Err(error) = self.prepare_finish_preview(rect) {
                 self.finish_preview = None;
@@ -745,8 +746,12 @@ impl Render for CaptureView {
             .when(!self.pin_mode, |outer| {
                 outer.bg(rgb(if clipped {
                     crate::long_clip_chrome::ClipTheme::new(self.light_theme).canvas
-                } else if self.image_canvas.is_some() {
-                    0x30343a
+                } else if image_editor {
+                    if self.light_theme {
+                        0xe9edf2
+                    } else {
+                        0x15191f
+                    }
                 } else {
                     0x000000
                 }))
@@ -755,7 +760,11 @@ impl Render for CaptureView {
             .text_color(rgb(palette.foreground))
             .text_size(px(12.))
             .when(!self.pin_mode || self.pin_editing, |canvas| {
-                canvas.cursor(self.canvas_cursor(scale, window.scale_factor(), window.modifiers()))
+                canvas.cursor(if self.shapes.is_some() {
+                    gpui::CursorStyle::Crosshair
+                } else {
+                    self.canvas_cursor(scale, window.scale_factor(), window.modifiers())
+                })
             })
             .track_focus(&self.focus)
             .children(capture_events)
@@ -774,9 +783,17 @@ impl Render for CaptureView {
                 },
             ))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::down))
-            .on_mouse_down(MouseButton::Middle, cx.listener(Self::middle_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(|v, e, w, cx| {
+                if v.shapes.is_none() {
+                    v.middle_down(e, w, cx);
+                }
+            }))
             .on_mouse_move(cx.listener(Self::moved))
-            .on_scroll_wheel(cx.listener(Self::wheel))
+            .on_scroll_wheel(cx.listener(|v, e, w, cx| {
+                if v.shapes.is_none() {
+                    v.wheel(e, w, cx);
+                }
+            }))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::middle_up))
             .capture_key_down(cx.listener(|v, e, _, _| {
@@ -809,6 +826,10 @@ impl Render for CaptureView {
                 MouseButton::Right,
                 cx.listener(|v, e: &gpui::MouseDownEvent, w, cx| {
                     v.invalidate_click_sequence();
+                    if v.shapes.is_some() {
+                        v.shape_right(w, cx);
+                        return;
+                    }
                     if v.pin_mode {
                         return;
                     }
@@ -945,7 +966,8 @@ impl Render for CaptureView {
             .left(canvas_offset.x)
             .top(canvas_offset.y)
             .w(px(w))
-            .h(px(h));
+            .h(px(h))
+            .when(image_editor, |canvas| canvas.shadow_md());
         if let Some([b, g, r, _]) = self.source.solid_fill() {
             // 矢量纯色底直接绘制，不上传整幅底图纹理。
             root = root.child(
@@ -1465,6 +1487,10 @@ impl Render for CaptureView {
                     .size_full(),
                 ),
         );
+        // 多边形和多孔仅替换选区层。保留冻结底图、指针和原有标注，隐藏矩形工具栏。
+        if let Some(shapes) = &self.shapes {
+            return outer.child(root.child(self.shape_overlay(shapes, scale, cx)));
+        }
         let shade = |x: f32, y: f32, width: f32, height: f32| {
             div()
                 .absolute()
@@ -1497,7 +1523,8 @@ impl Render for CaptureView {
                 r,
                 window.scale_factor(),
                 self.canvas_viewport(window),
-                !self.finish_has_visible_border(),
+                !self.finish_has_visible_border()
+                    && (!image_editor || self.editor.tool == Tool::Crop || r != self.source.full()),
                 // 拖动圆角时暂隐 8 个缩放点，保留圆角柄和数值。
                 self.editor.tool == Tool::Crop && self.finish_radius_drag.is_none(),
                 self.finish_frame_radius(r),
@@ -1505,69 +1532,6 @@ impl Render for CaptureView {
                 self.finish_radius_drag.is_some(),
             ));
             root = root.child(self.finish_radius_knobs(r, window, cx));
-            if self.image_canvas.is_some() {
-                let output_size = self.shown_finish_style().layout(r.width, r.height).ok();
-                let extra = output_size
-                    .filter(|layout| {
-                        layout.output_width != r.width || layout.output_height != r.height
-                    })
-                    .map_or_else(String::new, |layout| {
-                        trf!(
-                            " · 输出 {} × {}",
-                            " · Output {} × {}",
-                            layout.output_width,
-                            layout.output_height
-                        )
-                    });
-                let ui_scale = window.scale_factor();
-                let viewport = self.canvas_viewport(window);
-                let projected = crate::selection_chrome::SelectionChrome::projected(
-                    r,
-                    f64::from(viewport.zoom),
-                    (f64::from(viewport.offset.x), f64::from(viewport.offset.y)),
-                )
-                .0;
-                let host = window.viewport_size();
-                let label_height = 24.;
-                // 固定高度并给外置控制点留下 8px：不能靠字体自然高度或 top=0 把标签压进选区。
-                let above = projected.top as f32 / ui_scale - label_height - 8. / ui_scale;
-                let below = projected.bottom as f32 / ui_scale + 8. / ui_scale;
-                let label_y = if above >= 0. {
-                    Some(above)
-                } else if below + label_height <= f32::from(host.height) {
-                    Some(below)
-                } else {
-                    None
-                };
-                let label_width = f32::from(host.width).min(300.);
-                let label_x = (projected.left as f32 / ui_scale)
-                    .clamp(0., (f32::from(host.width) - label_width).max(0.));
-                if let Some(label_y) = label_y {
-                    root = root.child(
-                        div()
-                            .absolute()
-                            .left(px(label_x - f32::from(canvas_offset.x)))
-                            .top(px(label_y - f32::from(canvas_offset.y)))
-                            .max_w(px(label_width))
-                            .h(px(label_height))
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .rounded_md()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .bg(rgb(palette.background))
-                            .child(format!(
-                                "{} × {} · ({}, {}){}",
-                                r.width,
-                                r.height,
-                                self.source.bounds.left + r.x as i32,
-                                self.source.bounds.top + r.y as i32,
-                                extra,
-                            )),
-                    );
-                }
-            }
         }
         if let Some(chrome) = self.lasso_chrome(scale) {
             root = root.child(chrome);
@@ -2085,6 +2049,9 @@ impl Render for CaptureView {
         };
         }
         let mut root = outer;
+        if image_editor {
+            root = root.child(self.image_controls(window, cx));
+        }
         self.sync_markdown_translation(window, cx);
         if let Some(panel) = self.render_formula_panel(window, cx) {
             root = root.child(panel);
@@ -2961,6 +2928,7 @@ impl Render for CaptureView {
                 (&["F5"], tr!("刷新底图", "Refresh desktop"), false),
                 (&["Esc"], tr!("取消截图", "Cancel capture"), false),
             ];
+            let shapes = self.shape_host();
             let recipe = self
                 .quick_action
                 .recipe
@@ -2968,7 +2936,7 @@ impl Render for CaptureView {
                 .map(|recipe| recipe.summary());
             let (w, margin) = (288., 20.);
             // 行高 22、行距 4、上下内边距 8＋分隔线；仅用于避让判断。
-            let h = 26. * (rows.len() + 2) as f32 + 18. + if recipe.is_some() { 22. } else { 0. };
+            let h = 26. * (rows.len() + 2 + usize::from(shapes)) as f32 + 18. + if recipe.is_some() { 22. } else { 0. };
             let at = |bottom: bool| crate::geometry::Rect {
                 x: current.x + (margin * scale) as u32,
                 y: if bottom {
@@ -3044,6 +3012,11 @@ impl Render for CaptureView {
                         .flex()
                         .flex_col()
                         .gap_1()
+                        .when(shapes, |card| card.child(row(
+                            &["Ctrl+Tab"],
+                            tr!("矩形 / 多边形 / 多孔", "Rect / Polygon / Multi"),
+                            false,
+                        )))
                         .children(
                             rows.iter()
                                 .map(|(keys, label, mouse)| row(keys, label, *mouse)),
@@ -3080,6 +3053,7 @@ impl Render for CaptureView {
         }
         // 长图剪辑的状态写在底部状态栏。
         if !clipped
+            && (!image_editor || self.auto_copy_recovery_is_current())
             && ((selected.is_none() && !idle_hint)
                 || !(self.status.is_empty()
                     || selection_ocr_busy && self.ocr_progress_replaces_status())
@@ -3149,9 +3123,6 @@ impl Render for CaptureView {
                     }))
                     .child(notice)
             });
-        }
-        if self.image_canvas.is_some() && !self.pin_mode && !clipped {
-            root = root.child(self.image_controls(cx));
         }
         if !self.pin_mode && self.image_canvas.is_none() {
             // 同一 render 的遮罩孔、框和此 receipt 共用 hover；paint 后仍需 successful Present。

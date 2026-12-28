@@ -11,7 +11,7 @@ const ROOT_SEPARATORS: usize = 3;
 
 const ROOT_HEIGHT: f32 =
     ROOT_ROWS as f32 * ROW_HEIGHT + PANEL_PADDING * 2. + ROOT_SEPARATORS as f32 * SEPARATOR_HEIGHT;
-// 最长的“显示”子菜单：18 行、3 条分组线。
+// “显示”和“识别”子菜单各有 18 行、3 条分组线。
 const MAX_SUBMENU_HEIGHT: f32 = ROW_HEIGHT * 18. + SEPARATOR_HEIGHT * 3. + PANEL_PADDING * 2.;
 
 #[derive(Clone, Copy, Debug, PartialEq)]

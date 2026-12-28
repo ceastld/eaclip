@@ -659,6 +659,31 @@ enum Dialog {
     },
 }
 
+/// A collect or rename request owns the dialog while its data is loading.
+/// Suspension and local dismissal already invalidate the dialog generation.
+#[derive(Default)]
+struct DialogLoad(Option<u64>);
+
+impl DialogLoad {
+    fn begin(&mut self, generation: &mut u64) -> u64 {
+        *generation += 1;
+        self.0 = Some(*generation);
+        *generation
+    }
+
+    fn finish(&mut self, request: u64, generation: u64) -> bool {
+        if self.0 != Some(request) {
+            return false;
+        }
+        self.0 = None;
+        request == generation
+    }
+
+    fn blocks_navigation(&self, generation: u64, dialog: Option<&Dialog>, busy: bool) -> bool {
+        busy || dialog.is_some() || self.0 == Some(generation)
+    }
+}
+
 pub struct NativeFavoritesView {
     window: AnyWindowHandle,
     #[cfg(windows)]
@@ -748,6 +773,7 @@ pub struct NativeFavoritesView {
     display_panel: bool,
     generation: u64,
     dialog_generation: u64,
+    dialog_load: DialogLoad,
     pending: Option<Task<()>>,
     more: Option<Task<()>>,
     menu: Option<WindowHandle<ContextMenuPopup>>,
@@ -984,7 +1010,28 @@ impl NativeFavoritesView {
                 event.reject();
                 return;
             };
-            if let Err(error) = event.apply(owner, f64::from(window.scale_factor()), self.dark) {
+            let actions = (event.is_item_image() && raishot_image(&self.visible[index])).then(|| {
+                let view = cx.weak_entity();
+                let owner = Arc::downgrade(&owner);
+                let id = id.to_owned();
+                crate::hover::PreviewActions::new(
+                    self.raishot_available, self.raishot_available, cx,
+                    move |key, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if !owner.upgrade().is_some_and(|owner| owner.is_current())
+                                || !this.active || !this.native_owner_enabled || this.loading
+                                || this.generation != generation || this.native_session != session
+                                || this.native_stamp != Some(this.host.native_clipboard_presentation_stamp())
+                                || !this.visible.get(index).is_some_and(|item| item.id == id)
+                            {
+                                return;
+                            }
+                            this.run_image_preview_action(id, key, cx);
+                        });
+                    },
+                )
+            });
+            if let Err(error) = event.apply_list(owner, f64::from(window.scale_factor()), self.dark, None, actions) {
                 tracing::debug!(%error, "Hover preview request unavailable");
                 cx.notify();
             }
@@ -1151,6 +1198,7 @@ impl NativeFavoritesView {
             display_panel: false,
             generation: 0,
             dialog_generation: 0,
+            dialog_load: DialogLoad::default(),
             pending: None,
             more: None,
             menu: None,
@@ -2201,10 +2249,32 @@ impl NativeFavoritesView {
         self.copy_item(self.selected.clone(), None, cx);
     }
 
+    pub(crate) fn blocks_external_navigation(&self) -> bool {
+        self.dialog_load
+            .blocks_navigation(self.dialog_generation, self.dialog.as_ref(), self.busy)
+    }
+
     pub(crate) fn accepts_image_draft(&self, id: &str, cx: &gpui::App) -> bool {
         self.actions_presented() && !self.busy && self.dialog.is_none()
             && self.menu_lease.is_none() && !self.search.read(cx).is_composing()
             && self.presented_item(id).is_some_and(raishot_image)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn image_tools_available(&self) -> bool {
+        self.raishot_available
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn run_image_preview_action(&mut self, id: String, key: &'static str, cx: &mut Context<Self>) {
+        if !self.accepts_image_draft(&id, cx) || self.native_dragging
+            || self.scrollbar_drag_active() || cx.has_active_drag()
+        {
+            return;
+        }
+        if matches!(key, "copy-only" | "raishot-pin" | "raishot-edit") {
+            self.run_menu_action(id, key, cx);
+        }
     }
 
     pub(crate) fn image_draft_error(&mut self, error: String, cx: &mut Context<Self>) {
@@ -2491,15 +2561,16 @@ impl NativeFavoritesView {
 
     fn rename(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let host = self.host.clone();
-        self.dialog_generation += 1;
-        let generation = self.dialog_generation;
+        let generation = self.dialog_load.begin(&mut self.dialog_generation);
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { host.favor_get(&json!({"id":id})) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if !this.actions_presented() || this.dialog_generation != generation {
+                if !this.dialog_load.finish(generation, this.dialog_generation)
+                    || !this.actions_presented()
+                {
                     return;
                 }
                 match result {
@@ -2520,8 +2591,7 @@ impl NativeFavoritesView {
     }
 
     fn open_collect(&mut self, draft_id: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.dialog_generation += 1;
-        let generation = self.dialog_generation;
+        let generation = self.dialog_load.begin(&mut self.dialog_generation);
         let host = self.host.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
@@ -2532,7 +2602,7 @@ impl NativeFavoritesView {
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if !this.active || this.dialog_generation != generation {
+                if !this.dialog_load.finish(generation, this.dialog_generation) || !this.active {
                     return;
                 }
                 match result {
@@ -2905,9 +2975,12 @@ impl NativeFavoritesView {
                 ),
                 MenuEntry::Separator,
                 MenuAction::row("new-folder", tr("新建收藏夹", "New folder")),
-                MenuEntry::Separator,
-                MenuAction::row("add-action", tr("添加动作", "Add action")),
             ];
+        #[cfg(windows)]
+        entries.extend([
+            MenuEntry::Separator,
+            MenuAction::row("add-action", tr("添加动作", "Add action")),
+        ]);
         if self.has_drag_undo() {
             entries.extend([MenuEntry::Separator, MenuAction::row("undo-drag", tr("撤销拖拽", "Undo drag"))]);
         }
@@ -2924,6 +2997,10 @@ impl NativeFavoritesView {
         if !self.host.release_native_context_menu(lease) || !self.actions_presented() {
             return;
         }
+        self.run_menu_action(id, key, cx);
+    }
+
+    fn run_menu_action(&mut self, id: String, key: &'static str, cx: &mut Context<Self>) {
         if let Some(mode) = MenuAction::raishot_mode(key) {
             if self.busy || !self.raishot_available || !self.presented_item(&id).is_some_and(raishot_image) {
                 return;
@@ -2957,6 +3034,7 @@ impl NativeFavoritesView {
             "copy-only" => self.copy_item(id, None, cx),
             "edit" => cx.emit(FavoritesEvent::Edit(id)),
             "open-panel" => cx.emit(FavoritesEvent::OpenPanel(id)),
+            #[cfg(windows)]
             "add-action" => {
                 self.error = Some(
                     tr(
@@ -4882,6 +4960,46 @@ impl Render for NativeFavoritesView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_navigation_waits_for_collect_loading_editing_and_confirmation() {
+        let mut load = DialogLoad::default();
+        let mut generation = 0;
+        assert!(!load.blocks_navigation(generation, None, false));
+        let request = load.begin(&mut generation);
+        assert!(load.blocks_navigation(generation, None, false));
+        assert!(load.finish(request, generation));
+        generation += 1;
+        let collect = Dialog::Collect {
+            draft_id: "first".into(),
+            parent_id: String::new(),
+            folders: Vec::new(),
+        };
+        for busy in [false, true, false] {
+            // A failed submission leaves the same inputs editable.
+            assert!(load.blocks_navigation(generation, Some(&collect), busy));
+        }
+        assert!(load.blocks_navigation(generation, Some(&Dialog::CreateFolder), false));
+        assert!(load.blocks_navigation(generation, None, true));
+        generation += 1;
+        assert!(!load.blocks_navigation(generation, None, false));
+    }
+
+    #[test]
+    fn external_navigation_ignores_retired_loads_and_recovers_after_errors() {
+        let mut load = DialogLoad::default();
+        let mut generation = 0;
+        let retired = load.begin(&mut generation);
+        generation += 1;
+        assert!(!load.blocks_navigation(generation, None, false));
+        let current = load.begin(&mut generation);
+        assert!(!load.finish(retired, generation));
+        assert!(load.blocks_navigation(generation, None, false));
+        assert!(load.finish(current, generation));
+        // A read failure does not open a dialog or reserve the next request.
+        assert!(!load.blocks_navigation(generation, None, false));
+    }
+
     fn item(id: &str, parent: &str, folder: bool) -> FavorItemDto {
         serde_json::from_value(json!({"id":id,"parentId":parent,"title":id,"summary":"", "kind":if folder{"Favorite"}else{"Text"},
             "isFolder":folder,"childrenCount":0,"createTime":"2026-10-12T00:00:00Z","updateTime":"2026-10-12T00:00:00Z",

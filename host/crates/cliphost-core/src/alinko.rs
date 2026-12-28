@@ -2,6 +2,7 @@
 //! One worker owns the rotating session. Signing in never starts data sync.
 mod browser;
 pub(crate) mod devices;
+pub(crate) mod login_device;
 mod oauth;
 mod vault;
 
@@ -47,6 +48,10 @@ pub struct Identity {
 }
 
 impl Identity {
+    fn usable(&self, time: u64) -> bool {
+        self.expires_at > time.saturating_add(60)
+    }
+
     /// For per-account local metadata. Identity is (issuer, sub), never display name.
     pub fn storage_key(&self) -> String {
         blake3::hash(format!("{ISSUER}\0{}", self.subject).as_bytes())
@@ -91,7 +96,7 @@ fn now() -> u64 {
 
 impl Session {
     fn usable(&self, time: u64) -> bool {
-        self.identity.expires_at > time.saturating_add(60)
+        self.identity.usable(time)
     }
 
     fn authorization(&self, expected: &str) -> Result<HeaderValue> {

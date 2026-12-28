@@ -108,6 +108,7 @@ const FIELDS: Field[] = [
   number("clip", "ClipListImagePreviewMaxHeightPx", ["列表图片预览最大高度", "Max image height"], 160, 40, 640),
   toggle("clip", "ClipListSeparatePinnedUi", ["单独分栏显示置顶项", "Pinned tab"]),
   toggle("clip", "ClearFilterWhileHide", ["隐藏窗口后清空筛选", "Clear filters on hide"]),
+  choice("clip", "ClipListTabMode", ["分类栏显示", "Tab style"], [["默认", "Default"], ["图标和文字", "Icon and text"], ["仅图标", "Icons only"]]),
   textField("clip", "FilterItems", ["分类标签", "Tabs"], "文本 · 图片 · 文件"),
   toggle("clip", "EnableNoFocusMode", ["无焦点模式", "Keep app focus"], true),
   toggle("clip", "AutoScrollToTop", ["自动回到顶部", "Auto-return to top"], true),

@@ -224,6 +224,7 @@ pub(crate) enum PinAction {
     Redo,
     Text,
     Ocr,
+    ReviewSensitiveText,
     Qr,
     CopyText,
     CopySelectedText,
@@ -3508,6 +3509,7 @@ impl PinView {
                     native::opacity(hwnd(w), self.state.opacity)?;
                 }
                 PinAction::Ocr => self.recognize(false, false, w, cx),
+                PinAction::ReviewSensitiveText => self.review_pin_sensitive(w, cx),
                 PinAction::Qr => self.recognize(true, false, w, cx),
                 PinAction::MarkText(mark) => self.mark_selected_text(mark, w, cx)?,
                 PinAction::TextMarkColor(color) => {

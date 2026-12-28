@@ -1,0 +1,10 @@
+<Project>
+  <!-- The packaged SDK resolves MSBuild. Use the maintained Host adapter sources
+       when available (including V2's non-throwing dispatch error handling). -->
+  <PropertyGroup Condition="'$(QuickerSdkViaSdkAttribute)' == 'true'">
+    <Workspace>$(MSBuildThisFileDirectory)..\..\quicker-workspace\</Workspace>
+    <QuickerSdkRoot Condition="'$(QuickerSdkRoot)' == '' and '$(QUICKER_SDK_ROOT)' != ''">$([MSBuild]::EnsureTrailingSlash('$(QUICKER_SDK_ROOT)'))</QuickerSdkRoot>
+    <QuickerSdkRoot Condition="'$(QuickerSdkRoot)' == '' and Exists('$(Workspace)sdk\Quicker.Sdk\build\Quicker.Sdk.props')">$(Workspace)sdk\Quicker.Sdk\</QuickerSdkRoot>
+    <QuickerHostRoot Condition="'$(QuickerHostRoot)' == '' and '$(QUICKER_HOST_ROOT)' == '' and Exists('$(Workspace)tools\quicker-host')">$(Workspace)tools\quicker-host\</QuickerHostRoot>
+  </PropertyGroup>
+</Project>

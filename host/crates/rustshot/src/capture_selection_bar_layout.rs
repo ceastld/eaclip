@@ -263,6 +263,69 @@ impl SelectionBarLayout {
         SelectionActionLayout::anchored(self.panel, self.monitor)
     }
 
+    /// 尺寸按钮在选区条最左边。让第一列输入靠近落点，避开工具条和识别面板；
+    /// 选区外侧放不下时宁可短暂覆盖选区，也不绕到很远的另一端。
+    pub(crate) fn size_popup(
+        self,
+        button: PanelRect,
+        trigger: Option<(f32, f32)>,
+        avoid: &[PanelRect],
+    ) -> PanelRect {
+        use crate::capture_size_input::{POPUP_HEIGHT, POPUP_WIDTH};
+
+        let (x, y) = trigger
+            .filter(|&(x, y)| {
+                x >= button.x && x <= button.right() && y >= button.y && y <= button.bottom()
+            })
+            .unwrap_or((button.x + button.width / 2., button.y + button.height / 2.));
+        let bar = self.panel;
+        let monitor = self.monitor;
+        let width = POPUP_WIDTH.min(monitor.width);
+        let height = POPUP_HEIGHT.min(monitor.height);
+        let start = x - width / 4.;
+        let above = bar.y - AVOID_GAP - height;
+        let below = bar.bottom() + AVOID_GAP;
+        let mut best = None;
+        let mut consider = |left: f32, top: f32| {
+            let rect = PanelRect {
+                x: left.clamp(monitor.x, (monitor.right() - width).max(monitor.x)),
+                y: top.clamp(monitor.y, (monitor.bottom() - height).max(monitor.y)),
+                width,
+                height,
+            };
+            // 必须保留尺寸按钮和选区条。其它面板按遮挡比例避让，代价封顶，
+            // 防止小选区夹在屏幕边缘和主工具栏之间时把弹窗推到主栏另一端。
+            let area = (width * height).max(1.);
+            let covered = (overlap(rect, avoid) / area).min(1.);
+            let selection = overlap(rect, &[self.selection]) / area;
+            let travel = distance(rect, x, y)
+                + (rect.x - start).abs() * 0.1
+                + 12. * selection
+                + if covered > 0. {
+                    10. + 48. * covered
+                } else {
+                    0.
+                };
+            let rank = (intersects(rect, button), intersects(rect, bar), travel);
+            if best.as_ref().is_none_or(|(score, _)| rank < *score) {
+                best = Some((rank, rect));
+            }
+        };
+        consider(start, below);
+        consider(start, above);
+        for r in avoid.iter().copied().filter(|r| valid(*r)) {
+            for left in [r.x - width - AVOID_GAP, r.right() + AVOID_GAP] {
+                consider(left, below);
+                consider(left, above);
+            }
+            consider(start, r.y - height - AVOID_GAP);
+            consider(start, r.bottom() + AVOID_GAP);
+        }
+        consider(bar.x - width - AVOID_GAP, y - height / 2.);
+        consider(bar.right() + AVOID_GAP, y - height / 2.);
+        best.unwrap().1
+    }
+
     /// 气泡贴着尺寸条，优先朝选区外展开。主栏拖到别的显示器时仍跟随尺寸条。
     pub(crate) fn style_flyout(
         self,
@@ -375,6 +438,96 @@ mod tests {
         assert!(bar.panel.y >= monitor.y as f32 / scale - 0.01);
         assert!(bar.panel.right() <= (monitor.x as f32 + monitor.width as f32) / scale + 0.01);
         assert!(bar.panel.bottom() <= (monitor.y as f32 + monitor.height as f32) / scale + 0.01);
+    }
+
+    fn size_button(bar: SelectionBarLayout) -> PanelRect {
+        PanelRect {
+            x: bar.panel.x + 4.,
+            y: bar.panel.y + 3.,
+            width: 90.,
+            height: 28.,
+        }
+    }
+
+    #[test]
+    fn size_popup_follows_click_on_first_button_not_far_end_of_bar() {
+        let bar = layout(Rect::full(1800, 1000), crop(650, 400, 800, 380), 1., &[]);
+        let button = size_button(bar);
+        let y = button.y + 14.;
+        for x in [button.x + 8., button.right() - 8.] {
+            let popup = bar.size_popup(button, Some((x, y)), &[]);
+            assert_eq!(popup.bottom(), bar.panel.y - AVOID_GAP);
+            assert_eq!(popup.x + popup.width / 4., x);
+            assert_eq!(distance(popup, x, y), 21.);
+            assert!(!intersects(popup, bar.panel));
+            assert!(!intersects(popup, bar.selection));
+        }
+        let center = bar.size_popup(button, None, &[]);
+        for point in [(f32::NAN, y), (bar.panel.right(), y), (0., 0.)] {
+            assert_eq!(bar.size_popup(button, Some(point), &[]), center);
+        }
+    }
+
+    #[test]
+    fn size_popup_flips_at_edges_and_slides_around_other_panels() {
+        let mut bar = layout(Rect::full(1100, 660), crop(200, 350, 600, 200), 1., &[]);
+        bar.panel = PanelRect {
+            x: 0.,
+            y: 0.,
+            width: 430.,
+            height: HEIGHT,
+        };
+        let below = bar.size_popup(size_button(bar), None, &[]);
+        assert_eq!(below.x, 0.);
+        assert_eq!(below.y, bar.panel.bottom() + AVOID_GAP);
+        bar.panel.y = bar.monitor.height - HEIGHT;
+        let above = bar.size_popup(size_button(bar), None, &[]);
+        assert_eq!(above.bottom(), bar.panel.y - AVOID_GAP);
+
+        bar.panel.y = 150.;
+        bar.monitor.height = 330.;
+        let usual = bar.size_popup(size_button(bar), None, &[]);
+        let other = bar.size_popup(size_button(bar), None, &[usual]);
+        assert_eq!(overlap(other, &[usual, bar.panel]), 0.);
+        assert_eq!(other.x, usual.x);
+        let narrow = [usual, other].map(|r| PanelRect { width: 38., ..r });
+        let side = bar.size_popup(size_button(bar), None, &narrow);
+        assert_eq!(overlap(side, &narrow), 0.);
+        assert_eq!(side.x, narrow[0].right() + AVOID_GAP);
+    }
+
+    #[test]
+    fn size_popup_near_top_left_does_not_jump_past_wide_primary_toolbar() {
+        let primary = PanelRect {
+            x: 12.,
+            y: 110.,
+            width: 720.,
+            height: 48.,
+        };
+        let bar = layout(Rect::full(1024, 768), crop(20, 20, 80, 80), 1., &[primary]);
+        let button = size_button(bar);
+        let popup = bar.size_popup(button, None, &[primary]);
+        assert!(distance(popup, button.x + 45., button.y + 14.) <= 22.);
+        assert!(!intersects(popup, bar.panel));
+    }
+
+    #[test]
+    fn size_popup_stays_on_bar_monitor_at_fractional_dpi_even_when_space_is_tight() {
+        for (width, height) in [(1280, 900), (440, 270), (180, 90)] {
+            let monitor = crop(1920, 240, width, height);
+            for scale in [1., 1.25, 1.5, 2.] {
+                let bar = layout(monitor, monitor, scale, &[]);
+                let button = size_button(bar);
+                let popup = bar.size_popup(button, None, &[]);
+                assert!(contains(bar.monitor, popup), "{scale}x {popup:?}");
+                assert_eq!(popup.width, (width as f32 / scale).min(236.));
+                assert_eq!(popup.height, (height as f32 / scale).min(104.));
+                if bar.monitor.height >= HEIGHT + 2. * (popup.height + AVOID_GAP) {
+                    assert!(!intersects(popup, button));
+                    assert!(distance(popup, button.x + 45., button.y + 14.) < 24.);
+                }
+            }
+        }
     }
 
     #[test]

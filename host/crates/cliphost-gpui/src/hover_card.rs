@@ -83,10 +83,17 @@ pub(crate) struct CardLayout {
     pub scale: f32,
 }
 
+impl CardLayout {
+    fn can_glide_to(&self, next: &Self) -> bool {
+        // glide_to resizes at the old origin before moving. Growing a left
+        // card there would briefly put its right edge over the source list.
+        self.right == next.right && (self.right || next.window.2 <= self.window.2)
+    }
+}
+
 /// Beside the owner, never over it; the cascade preview sits on the outer
-/// side. A new session takes the right side when it is comfortable or not the
-/// smaller one; `locked` keeps a warm session's side unless the card cannot
-/// fit there at all. `None` when not even the card fits.
+/// side. The source column or a warm session can request a side, with a
+/// fallback to the opposite side if only that side fits the card.
 pub(crate) fn place(
     owner: (i32, i32, i32, i32),
     anchor_top: i32,
@@ -94,7 +101,7 @@ pub(crate) fn place(
     scale: f64,
     card_width: f32,
     preview_width: f32,
-    locked: Option<bool>,
+    preferred_right: Option<bool>,
 ) -> Option<CardLayout> {
     let s = scale as f32;
     let (owner_left, _, owner_right, _) = owner;
@@ -106,7 +113,7 @@ pub(crate) fn place(
     let need = |preview: f32| {
         card_width + MARGIN + if preview > 0.0 { CASCADE_GAP + preview } else { 0.0 }
     };
-    let mut right = locked.unwrap_or(right_room >= COMFORT || right_room >= left_room);
+    let mut right = preferred_right.unwrap_or(right_room >= COMFORT || right_room >= left_room);
     let fits = |room: f32| room >= need(0.0);
     if !fits(if right { right_room } else { left_room }) && fits(if right { left_room } else { right_room }) {
         right = !right;
@@ -177,6 +184,7 @@ pub struct HoverCard {
     epoch: u64,
     content: Option<Content>,
     layout: Option<CardLayout>,
+    preferred_right: Option<bool>,
     visible: bool,
     pointer: Pointer,
     pending: Option<PendingShow>,
@@ -295,6 +303,7 @@ impl HoverCard {
             epoch: 0,
             content: None,
             layout: None,
+            preferred_right: None,
             visible: false,
             pointer: Pointer::Anchored,
             pending: None,
@@ -357,7 +366,9 @@ impl HoverCard {
     }
 
     fn show(&mut self, command: CardCommand, window: &mut Window, cx: &mut Context<Self>) {
-        let CardCommand::Show { owner, ticket, anchor, beside, scale, dark, warm, content } = command else {
+        let CardCommand::Show {
+            owner, ticket, anchor, beside, preferred_right, scale, dark, warm, content,
+        } = command else {
             return;
         };
         // Also runs when an interactive card's AIM_HOLD completes. The worker
@@ -368,7 +379,9 @@ impl HoverCard {
         self.ticket = ticket;
         self.pending = None;
         self.pointer = Pointer::Anchored;
-        if beside.is_none() && self.visible && owner == self.owner && self.same_item(&content) {
+        if beside.is_none() && self.visible && owner == self.owner
+            && self.preferred_right == preferred_right && self.same_item(&content)
+        {
             if let Content::Files(card) = &content {
                 if card.focus.is_some() {
                     self.set_focus(card.focus, Duration::ZERO, cx);
@@ -405,24 +418,26 @@ impl HoverCard {
             ),
             _ => return,
         };
-        if beside.is_some() {
+        if beside.is_some() || preferred_right.is_some() {
             let room = ((work.2 - owner_rect.2).max(owner_rect.0 - work.0) as f32
                 / area.dpi_scale_y as f32 - GAP - MARGIN).max(240.0);
             card_width = card_width.min(room);
         }
         let _ = scale;
         let locked = self.layout.filter(|_| warm && owner == self.owner).map(|layout| layout.right);
-        let Some(layout) = place(owner_rect, anchor[1], work, area.dpi_scale_y, card_width, preview_width, locked) else {
+        let Some(layout) = place(
+            owner_rect, anchor[1], work, area.dpi_scale_y, card_width, preview_width, preferred_right.or(locked),
+        ) else {
             self.hide(window, cx);
             return;
         };
         let previous = self.layout.filter(|old| self.visible && warm && owner == self.owner
-            && (beside.is_none() || (old.right == layout.right
-                && (old.right || layout.window.2 <= old.window.2))));
+            && ((beside.is_none() && preferred_right.is_none()) || old.can_glide_to(&layout)));
         self.owner = owner;
         self.dark = dark;
         self.epoch += 1;
         self.layout = Some(layout);
+        self.preferred_right = preferred_right;
         self.focus = None;
         self.focus_task = None;
         self.rich_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
@@ -1303,6 +1318,28 @@ mod tests {
         // ...and only moves when the card cannot fit on it at all.
         let owner = (560, 40, 900, 600);
         assert!(!place(owner, 100, work, 1.0, FILES_WIDTH, 0.0, Some(true)).unwrap().right);
+    }
+
+    #[test]
+    fn split_cards_face_outward_and_never_glide_across_the_lists() {
+        let work = (-3360, -120, 0, 1980);
+        let owner = (-2200, 100, -1160, 1200);
+        let files = |owner, right| {
+            place(owner, 300, work, 1.5, FILES_WIDTH, PREVIEW_WIDTH, Some(right)).unwrap()
+        };
+        let history = files(owner, false);
+        let favorites = files(owner, true);
+        assert!(history.preview_x < history.card_x);
+        assert!(favorites.preview_x > favorites.card_x);
+        assert_eq!(history.window.0 as f32 + (history.card_x + history.card_width) * 1.5, (owner.0 - 12) as f32);
+        assert_eq!(favorites.window.0 as f32 + favorites.card_x * 1.5, (owner.2 + 12) as f32);
+        assert!(!history.can_glide_to(&favorites));
+        assert!(!favorites.can_glide_to(&history));
+        let rich = place(owner, 500, work, 1.5, RICH_WIDTH, 0.0, Some(false)).unwrap();
+        assert!(!rich.can_glide_to(&history));
+        assert!(history.can_glide_to(&rich));
+        assert!(files((-3170, 100, -1800, 1200), false).right);
+        assert!(!files((-1560, 100, -190, 1200), true).right);
     }
 
     #[test]

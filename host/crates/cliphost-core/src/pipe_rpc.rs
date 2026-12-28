@@ -12,6 +12,9 @@ use serde_json::{json, Value};
 use crate::paths::{CSHARP_VERB_RPC_PIPE_V1, CSHARP_VERB_RPC_PIPE_V2};
 use crate::HostState;
 
+#[cfg(windows)]
+mod quicker_peer;
+
 pub const PROTOCOL_VERSION: i32 = 1;
 pub const MAX_FRAME_LENGTH: usize = 64 * 1024 * 1024;
 pub const METHOD_DEBUG: &str = "cliphost.getIsDebugConfiguration";
@@ -383,7 +386,11 @@ async fn listen_loop(
                 let (callback_host, name, stop) = (host.clone(), pipe_name.clone(), stop.clone());
                 let explicit_script = name.starts_with(crate::invocation::TEST_PIPE_PREFIX);
                 sessions.spawn(async move {
-                    crate::quicker_rpc::serve_inbound(connected, registry, &name, stop,
+                    // Never probe CLI, test or arbitrary verb clients. The launcher already
+                    // exports invokeAction on the V1/V2 connection it opens from Quicker.
+                    let manual_actions = crate::paths::VERB_RPC_PIPES.contains(&name.as_str())
+                        && quicker_peer::is_quicker_client(&connected);
+                    crate::quicker_rpc::serve_inbound(connected, registry, &name, manual_actions, stop,
                         Arc::new(move |request| if explicit_script { handle_script_inbound(&callback_host, request) } else { handle_inbound(&callback_host, request) })).await
                 });
             }

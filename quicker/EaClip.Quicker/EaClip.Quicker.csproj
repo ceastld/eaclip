@@ -1,0 +1,15 @@
+<Project Sdk="Quicker.Sdk/1.0.0">
+  <PropertyGroup>
+    <LauncherIdentity>IntelliTools</LauncherIdentity>
+    <QkPluginSdk>Host</QkPluginSdk>
+  </PropertyGroup>
+  <Import Project="..\Launcher.props" />
+  <ItemGroup Condition="'$(TargetFramework)' == 'net472'">
+    <Reference Include="System.Net.Http" />
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\EaClip.Quicker.Adapter\EaClip.Quicker.Adapter.csproj" />
+  </ItemGroup>
+</Project>

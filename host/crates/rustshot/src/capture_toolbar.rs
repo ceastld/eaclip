@@ -17,6 +17,8 @@ use gpui::{
     Window,
 };
 
+#[path = "image_tool_strip.rs"]
+mod image_tool_strip;
 #[path = "tool_shortcut_hints.rs"]
 pub(crate) mod shortcut_hints;
 #[path = "ui_kit.rs"]
@@ -937,8 +939,66 @@ impl CaptureView {
             )
             .child(flyout_tip(tip_x, tip_y, above, p))
     }
-    fn primary_toolbar(&self, layout: ToolbarLayout, cx: &mut Context<Self>) -> impl IntoElement {
+    fn toolbar_grip(&self, origin: PanelRect, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::new(self.light_theme);
+        div()
+            .id("toolbar-grip")
+            .group("toolbar-grip")
+            .w(px(GRIP_WIDTH))
+            .h(px(32.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .cursor(gpui::CursorStyle::ResizeAll)
+            .hover(move |s| s.bg(rgb(p.hover)))
+            .tooltip(|_, cx| {
+                cx.new(|_| {
+                    Hint(
+                        tr!(
+                            "拖动调整工具栏位置 · 双击恢复默认",
+                            "Drag to move the toolbar · double-click to reset"
+                        )
+                        .into(),
+                    )
+                })
+                .into()
+            })
+            .child(
+                toolbar_icons::action(Icon::Grip, p.muted)
+                    .w(px(10.))
+                    .h(px(20.))
+                    .group_hover("toolbar-grip", move |s| s.text_color(rgb(p.foreground))),
+            )
+            .child(self.probe("toolbar-grip"))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, e: &gpui::MouseDownEvent, w, cx| {
+                    cx.stop_propagation();
+                    if v.refresh_request.is_some() {
+                        return;
+                    }
+                    v.invalidate_click_sequence();
+                    v.toolbar_panel = ToolbarPanel::None;
+                    v.flyout.close();
+                    if e.click_count == 2 {
+                        // 双击把手恢复默认位置（跟随选区）。
+                        v.follow_toolbar();
+                        cx.notify();
+                        return;
+                    }
+                    v.begin_toolbar_drag(e.position, (origin.x, origin.y), w);
+                    unsafe {
+                        windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(
+                            crate::gpui_capture::hwnd(w),
+                        );
+                    }
+                    cx.notify();
+                }),
+            )
+    }
+
+    fn primary_toolbar(&self, layout: ToolbarLayout, cx: &mut Context<Self>) -> impl IntoElement {
         let origin = layout.primary;
         let mut bar = self
             .panel("primary-toolbar", origin)
@@ -947,64 +1007,8 @@ impl CaptureView {
             .flex()
             .flex_wrap()
             .gap(px(2.))
-            .items_center();
-        bar = bar.child(
-            div()
-                .id("toolbar-grip")
-                .group("toolbar-grip")
-                .w(px(GRIP_WIDTH))
-                .h(px(32.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_md()
-                .cursor(gpui::CursorStyle::ResizeAll)
-                .hover(move |s| s.bg(rgb(p.hover)))
-                .tooltip(|_, cx| {
-                    cx.new(|_| {
-                        Hint(
-                            tr!(
-                                "拖动调整工具栏位置 · 双击恢复默认",
-                                "Drag to move the toolbar · double-click to reset"
-                            )
-                            .into(),
-                        )
-                    })
-                    .into()
-                })
-                .child(
-                    toolbar_icons::action(Icon::Grip, p.muted)
-                        .w(px(10.))
-                        .h(px(20.))
-                        .group_hover("toolbar-grip", move |s| s.text_color(rgb(p.foreground))),
-                )
-                .child(self.probe("toolbar-grip"))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |v, e: &gpui::MouseDownEvent, w, cx| {
-                        cx.stop_propagation();
-                        if v.refresh_request.is_some() {
-                            return;
-                        }
-                        v.invalidate_click_sequence();
-                        v.toolbar_panel = ToolbarPanel::None;
-                        v.flyout.close();
-                        if e.click_count == 2 {
-                            // 双击把手恢复默认位置（跟随选区）。
-                            v.follow_toolbar();
-                            cx.notify();
-                            return;
-                        }
-                        v.begin_toolbar_drag(e.position, (origin.x, origin.y), w);
-                        unsafe {
-                            windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(
-                                crate::gpui_capture::hwnd(w),
-                            );
-                        }
-                        cx.notify();
-                    }),
-                ),
-        );
+            .items_center()
+            .child(self.toolbar_grip(origin, cx));
         for tool in [Tool::Crop, Tool::Edit]
             .into_iter()
             .filter(|tool| *tool != Tool::Crop || self.image_canvas.is_some() || self.pin_mode)
@@ -1648,12 +1652,18 @@ impl CaptureView {
                     let (id, hint) = tool_description(tool);
                     let active = self.editor.tool == tool;
                     let icon = toolbar_icons::icon(tool, if active { p.accent } else { p.muted });
+                    let label =
+                        if self.standalone_image() && matches!(tool, Tool::Crop | Tool::Edit) {
+                            image_tool_strip::caption(tool)
+                        } else {
+                            tool.label()
+                        };
                     cells.push(
                         ui_kit::menu_row(
                             p,
                             id,
                             Some(icon),
-                            tool.label(),
+                            label,
                             shortcut_hints::letter(tool, context)
                                 .map(|key| ui_kit::trailing_text(p, key)),
                             active,
@@ -1714,14 +1724,19 @@ impl CaptureView {
         let selection = self.selection_bar_placement(selected, window, layout, tool);
         let selection_bar = selection.as_ref().map(|(bar, _)| *bar);
         let selection_actions = selection_bar.map(|bar| bar.actions());
-        let mut layer = div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .when(docked.is_none(), |layer| {
-                layer.child(self.primary_toolbar(layout, cx))
-            });
+        let mut layer =
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .when(docked.is_none(), |layer| {
+                    if self.standalone_image() {
+                        layer.child(self.image_tool_strip(layout, window, cx))
+                    } else {
+                        layer.child(self.primary_toolbar(layout, cx))
+                    }
+                });
         if let Some(preview) = self.toolbar_snap_preview {
             layer = layer.child(
                 div()
@@ -1786,17 +1801,26 @@ impl CaptureView {
             } else if self.toolbar_panel == ToolbarPanel::Help {
                 layer = layer.child(self.help_popup(layout.popup(520., 520., anchor, false), cx));
             } else if self.toolbar_panel == ToolbarPanel::SelectionSize {
-                let rect = selection_actions.map_or_else(
-                    || layout.popup(312., 252., anchor, false),
-                    |actions| actions.popup(312., 252.),
+                use crate::capture_size_input::{PADDING, POPUP_HEIGHT, POPUP_WIDTH};
+                let rect = selection.as_ref().map_or_else(
+                    || layout.popup(POPUP_WIDTH, POPUP_HEIGHT, anchor, false),
+                    |(bar, avoid)| {
+                        let button = self.selection_size_button(selected, bar.panel, window);
+                        let trigger = self.selection_size_input.as_ref().map(|input| input.read(cx).trigger);
+                        bar.size_popup(button, trigger.or(anchor), avoid)
+                    },
                 );
                 layer = layer.child(
                     self.panel("selection-size-popup", rect)
-                        .p_2()
+                        .p(px(PADDING))
+                        .child(self.probe("selection-size-popup"))
                         .child(self.render_selection_size_popup()),
                 );
             } else if self.toolbar_panel.more() {
-                let (width, height) = self.more_popup_size();
+                let (width, mut height) = self.more_popup_size();
+                if self.standalone_image() {
+                    height = layout.image_menu_height(height);
+                }
                 let rect = selection_bar.map_or_else(
                     || layout.popup(width, height, anchor, has_properties),
                     |bar| bar.style_popup(width, height, bar.panel.right() - width),

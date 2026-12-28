@@ -1088,7 +1088,9 @@ impl TextActionsPage {
                         .flex()
                         .flex_wrap()
                         .gap(px(5.))
-                        .children(self.types.iter().map(|option| {
+                        .children(self.types.iter().filter(|option| {
+                            cfg!(windows) || option["id"] != "QuickerAction"
+                        }).map(|option| {
                             let id = text(option, "id");
                             self.button(
                                 format!("text-action-kind:{id}"),

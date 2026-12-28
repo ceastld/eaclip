@@ -129,6 +129,32 @@ fn native_hover_gap_rejects_missing_hidden_other_owner_and_destroyed_popups() {
     assert_eq!(host.poll_hide().window_action, crate::hide_policy::HostDismissAction::Hide);
 }
 #[test]
+fn native_hover_click_keeps_a_pinned_no_focus_preview_session_until_mouse_up() {
+    let (_root, host, owner, popup) = fixture("Hide");
+    {
+        let mut inner = host.inner.lock();
+        inner.window_pinned = true;
+        inner.clipboard_keyboard_mode = ClipboardKeyboardMode::DigitsOnly;
+    }
+    let stamp = host.native_clipboard_presentation_stamp();
+    let hit = input_companion_cache::input_window_identity(popup.0.0 as isize).unwrap();
+    input_companion_cache::with_test_window(hit, || {
+        assert!(!host.try_dispatch_input_mouse(WM_LBUTTONDOWN, 440, 140, 0));
+        assert!(!host.try_dispatch_input_mouse(WM_LBUTTONUP, 440, 140, 0));
+        host.notify_outside_click_at(440, 140);
+    });
+    assert_eq!(host.native_clipboard_presentation_stamp(), stamp);
+    assert_eq!(host.inner.lock().clipboard_keyboard_mode, ClipboardKeyboardMode::DigitsOnly);
+
+    let hit = input_companion_cache::input_window_identity(owner.0.0 as isize).unwrap();
+    input_companion_cache::with_test_window(hit, || {
+        assert!(!host.try_dispatch_input_mouse(WM_LBUTTONDOWN, 220, 140, 0));
+    });
+    assert_eq!(host.inner.lock().clipboard_keyboard_mode, ClipboardKeyboardMode::Full);
+    assert_ne!(host.native_clipboard_presentation_stamp(), stamp);
+}
+
+#[test]
 fn native_hover_gap_does_not_swallow_keys_or_block_outside_click_and_user_hide() {
     let (_root, host, _owner, _popup) = fixture("Hide");
     assert_eq!(host.poll_hide().window_action, crate::hide_policy::HostDismissAction::None);

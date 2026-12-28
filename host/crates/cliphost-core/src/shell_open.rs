@@ -11,6 +11,11 @@ fn prepare_target(raw: &str) -> Result<String, String> {
     // Keep registered protocols (including browser and Quicker links), while
     // treating drive letters and file: links as filesystem paths.
     if url::Url::parse(target).is_ok_and(|uri| uri.scheme().len() > 1 && uri.scheme() != "file") {
+        // Imported links can bypass the typed action launcher.
+        #[cfg(not(windows))]
+        if target.split_once(':').is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("quicker")) {
+            crate::quicker_action::require_windows()?;
+        }
         return Ok(target.to_string());
     }
     let full = crate::shell_path::normalize_local_shell_path(target)?;

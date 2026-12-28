@@ -1,0 +1,17 @@
+<Project>
+  <PropertyGroup>
+    <TargetFrameworks>net472;net10.0-windows10.0.19041.0</TargetFrameworks>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <QkKind>library</QkKind>
+    <QkPolySharp>false</QkPolySharp>
+    <OutputType>Library</OutputType>
+    <Version Condition="'$(Version)' == ''">0.34.11.0</Version>
+    <AssemblyVersion>$(Version)</AssemblyVersion>
+    <FileVersion>$(Version)</FileVersion>
+    <!-- Existing actions check both versioned assembly names before loading either one. -->
+    <AssemblyName>$(LauncherIdentity).$(Version)</AssemblyName>
+  </PropertyGroup>
+</Project>

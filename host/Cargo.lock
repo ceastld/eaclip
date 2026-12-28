@@ -1060,7 +1060,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-app"
-version = "0.34.11"
+version = "0.34.13"
 dependencies = [
  "cliphost-core",
  "cliphost-http",
@@ -1083,7 +1083,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-bridge"
-version = "0.34.11"
+version = "0.34.13"
 dependencies = [
  "cliphost-core",
  "serde",
@@ -1094,7 +1094,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-cli"
-version = "0.34.11"
+version = "0.34.13"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -1107,7 +1107,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-core"
-version = "0.34.11"
+version = "0.34.13"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1155,7 +1155,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-gpui"
-version = "0.34.11"
+version = "0.34.13"
 dependencies = [
  "anyhow",
  "axum",
@@ -1194,7 +1194,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-http"
-version = "0.34.11"
+version = "0.34.13"
 dependencies = [
  "axum",
  "chrono",
@@ -1212,13 +1212,14 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
+ "tracing-subscriber",
  "url",
  "webpki-roots 1.0.10",
 ]
 
 [[package]]
 name = "cliphost-updater"
-version = "0.34.11"
+version = "0.34.13"
 dependencies = [
  "alinko-updater 0.1.0 (git+https://github.com/ceastld/alinko-updater?rev=ca9e9685867b3ca47701b09e572bac0fcd90ef4a)",
  "reqwest",
@@ -1236,7 +1237,7 @@ dependencies = [
 
 [[package]]
 name = "cliphost-webdav"
-version = "0.34.11"
+version = "0.34.13"
 dependencies = [
  "quick-xml 0.41.0",
  "reqwest",

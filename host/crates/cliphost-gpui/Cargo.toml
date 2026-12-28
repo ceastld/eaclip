@@ -68,3 +68,7 @@ cc = "1"
 [[example]]
 name = "android_sync_fixture"
 required-features = ["private-sync"]
+
+[[example]]
+name = "history_ocr_bench"
+required-features = ["fusion"]

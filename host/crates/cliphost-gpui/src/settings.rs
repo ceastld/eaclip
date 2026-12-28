@@ -31,6 +31,9 @@ use serde_json::{json, Map, Value};
 
 #[path = "settings_layout.rs"]
 mod settings_layout;
+#[path = "settings_clipboard.rs"]
+mod settings_clipboard;
+use settings_clipboard::ClipboardPage;
 #[path = "settings_search.rs"]
 mod settings_search;
 use settings_search::{
@@ -174,6 +177,7 @@ fn settings_nav_group(id: &str) -> usize {
 
 fn settings_nav_group_label(group: usize) -> Option<&'static str> {
     match group {
+        4 => Some(tr("剪贴板", "Clipboard")),
         1 => Some(tr("基本设置", "Basics")),
         2 => Some(tr("功能与工具", "Features")),
         3 => Some(tr("数据与支持", "Data & help")),
@@ -297,6 +301,7 @@ fn settings_scope_includes(scope: Option<&str>, config_id: &str) -> bool {
 /// the main window's setting. Results name the page: 便捷粘贴：选择记忆.
 fn settings_search_group_title(page: Option<&str>, group: &str) -> String {
     match page.map(str::trim).filter(|page| !page.is_empty()) {
+        Some(page) if group.starts_with(page) => group.to_string(),
         Some(page) if !group.is_empty() && group != page => format!("{page}{}{group}", tr("：", ": ")),
         Some(page) => page.to_string(),
         None => group.to_string(),
@@ -387,8 +392,8 @@ fn ordinary_settings_choice(config_id: &str, key: &str) -> bool {
 }
 
 fn segmented_settings_choice(config_id: &str, key: &str) -> bool {
-    matches!((config_id, key),
-        ("clip", "DismissBehavior" | "ClipListExecuteMode" | "ClipListLayoutDensity" | "CopyToastPlacement")
+    (config_id == "clip" && key.starts_with("ImageMenu")) || matches!((config_id, key),
+        ("clip", "DismissBehavior" | "ClipListExecuteMode" | "ClipListLayoutDensity" | "ClipListTabMode" | "CopyToastPlacement")
         | ("global", "UiLanguage")
         | ("menu_global", "CategoryBarMode")
         | ("trigger" | "quickPaste", "MouseWheelTrigger"))
@@ -419,7 +424,7 @@ fn settings_nav_icon(id: &str) -> &'static str {
         "menu_file" => "file",
         DATA_PAGE => "folder-open",
         DEVICES_PAGE => "laptop",
-        UPDATE_PAGE => "refresh",
+        UPDATE_PAGE => "info",
         HOME_PAGE => "layout-sidebar",
         TEXT_ACTIONS_PAGE => "text",
         HELP_PAGE => "file",
@@ -490,7 +495,7 @@ fn settings_pages(host: &HostState) -> Vec<(String, String)> {
     let after_clip = pages.iter().position(|(id, _)| id == "clip").map_or(pages.len(), |i| i + 1);
     pages.insert(after_clip, (DEVICES_PAGE.into(), tr("跨设备", "Devices").into()));
     pages.push((HELP_PAGE.into(), tr("帮助", "Help").into()));
-    pages.push((UPDATE_PAGE.into(), tr("关于与更新", "Updates").into()));
+    pages.push((UPDATE_PAGE.into(), updates::page_label().into()));
     pages.splice(0..0, [
         (HOME_PAGE.into(), home_page_label().into()),
         (TEXT_ACTIONS_PAGE.into(), tr("文本操作", "Text actions").into()),
@@ -681,6 +686,8 @@ fn settings_page_direction(event: &KeyDownEvent) -> Option<bool> {
     }
 }
 
+pub(crate) const IMAGE_MENU_ROUTE: &str = "/main/settings/clip/image-menu";
+
 /// `/main/settings/clip` → `clip`; other main routes are not settings pages.
 pub fn settings_page_from_route(route: &str) -> Option<String> {
     let path = route
@@ -784,6 +791,7 @@ pub struct SettingsForm {
     line_drop_target: Option<(String, u64, bool)>,
     capture: Option<settings_triggers::Capture>,
     trigger_tab: TriggerTab,
+    clipboard_page: ClipboardPage,
     trigger_tab_focus: FocusHandle,
     #[cfg(all(windows, feature = "fusion"))]
     action_rows: settings_triggers::ActionRows,
@@ -1103,8 +1111,9 @@ impl SettingsUndoBaseline {
 }
 
 fn inline_settings_description(config_id: &str, key: &str, compact: bool) -> bool {
-    // Keep trigger side effects and rich text output scope visible before enabling them.
-    !compact && ((config_id == "clip" && key == "PlainTextPasteByDefault")
+    !compact && ((config_id == "clip" && matches!(key,
+        "PlainTextPasteByDefault" | "MaskSensitiveText" | "BlackList" | "DefaultPasteDelay"
+        | "EnableNoFocusMode" | "ClipListSeparatePinnedUi" | "UseShiftInsertToPasteProc"))
         || (config_id == "trigger" && matches!(key,
             "UseWinVShortcut" | "EnableVvTabTextInstruction" | "MouseWheelTrigger"
             | "TopEdgeDock" | "UsingNumberKeyToPaste")))
@@ -1521,6 +1530,7 @@ impl SettingsForm {
             line_drop_target: None,
             capture: None,
             trigger_tab: Default::default(),
+            clipboard_page: Default::default(),
             trigger_tab_focus: cx.focus_handle().tab_stop(true),
             #[cfg(all(windows, feature = "fusion"))]
             action_rows: Default::default(),
@@ -2471,8 +2481,7 @@ impl SettingsForm {
                                 &slider, window, move |this, slider, event, window, cx| {
                                     let current = this.sliders.get(&event_key)
                                         .is_some_and(|current| current.entity_id() == slider.entity_id());
-                                    let visible = this.search_keys.as_ref()
-                                        .is_none_or(|keys| keys.contains(&event_key));
+                                    let visible = this.field_visible(&event_key);
                                     let valid = current && visible && !this.leave_locked
                                         && this.generation == generation && this.config_id == config_id
                                         && !this.slider_composition_active(window, cx)
@@ -2527,8 +2536,10 @@ impl SettingsForm {
                     Kind::Tags if !self.compact => {
                         let (host, tokens, dark) =
                             (self.host.clone(), self.tokens.clone(), self.dark);
-                        let editor =
-                            cx.new(|cx| FilterTabsEditor::new(host, tokens, dark, window, cx));
+                        let width = widgets::row_width(f32::from(window.viewport_size().width), &tokens.settings);
+                        let editor = cx.new(|cx| {
+                            FilterTabsEditor::new(host, tokens, dark, window, cx).in_settings(width)
+                        });
                         let subscription =
                             cx.subscribe_in(&editor, window, |this, editor, event, window, cx| {
                                 match event {
@@ -4349,6 +4360,7 @@ impl SettingsForm {
                             cx,
                         )
                         .justify_center()
+                        .when(key == "ClipListTabMode", |chip| chip.px(px(4.)))
                         .when(!description.is_empty(), |chip| chip.tooltip(settings_help(description, t.clone())))
                         .when(disabled, |chip| chip.opacity(0.55).cursor_default())
                         .on_click(cx.listener(
@@ -4722,12 +4734,17 @@ impl SettingsForm {
                     .into_any_element()
             }
             Kind::Tags => match &self.tag_editor {
-                Some((editor, _)) => rsx! {
-                    <div w_full min_w_0 flex_none>
-                        {editor.clone()}
-                    </div>
+                Some((editor, _)) => {
+                    // Preview the form value immediately, including undo and external refreshes.
+                    // A style change must not recreate the editor or reload its unsaved tabs.
+                    let mode = self.fields.iter()
+                        .find(|f| f["key"] == "ClipListTabMode")
+                        .and_then(|f| f["value"].as_str())
+                        .map(cliphost_core::dto::ClipListTabMode::parse)
+                        .unwrap_or_default();
+                    editor.update(cx, |editor, cx| editor.set_tab_mode(mode, cx));
+                    div().w_full().min_w_0().flex_none().child(editor.clone()).into_any_element()
                 }
-                    .into_any_element(),
                 None => self.read_only(
                     tr(
                         "在分类栏「自定义」中编辑",
@@ -4780,6 +4797,12 @@ impl SettingsForm {
         if self.config_id == "trigger" && kind(field) == Kind::Hotkey {
             return self.shortcut_row(field, t, window, cx);
         }
+        // The group already names the editor, including in search results.
+        if kind(field) == Kind::Tags && self.tag_editor.is_some() {
+            return widgets::row(true, false, &self.tokens.settings)
+                .id("settings-row-clip-FilterItems")
+                .child(self.control(field, t, true, window, cx));
+        }
         let s = &self.tokens.settings;
         let palette = self.palette(t);
         let description = field["description"]
@@ -4801,9 +4824,12 @@ impl SettingsForm {
             )
             || (geometry.stack_controls && matches!(kind(field), Kind::Choice | Kind::Hotkey | Kind::Number))
             || (self.standalone_window && self.config_id == "clip" && geometry.inline_control_width < 230.
-                && matches!(field["key"].as_str(), Some("ClipListExecuteMode" | "DismissBehavior" | "MaxItemSize")))
+                && field["key"].as_str().is_some_and(|key| key.starts_with("ImageMenu")
+                    || matches!(key, "ClipListExecuteMode" | "DismissBehavior" | "MaxItemSize")))
             || (kind(field) == Kind::Color && geometry.row_inner_width < 320.0)
             || (self.config_id == "menu_global" && field["key"] == "CategoryBarMode" && geometry.inline_control_width < 250.0)
+            || (self.config_id == "clip" && field["key"] == "ClipListTabMode"
+                && geometry.inline_control_width < if displayed_language() == LanguageMode::English { 286. } else { 242. })
             || (kind(field) == Kind::Choice
                 && full_width_settings_choice(
                     &self.config_id,
@@ -4811,11 +4837,11 @@ impl SettingsForm {
                 ))
             || (kind(field) == Kind::Choice && displayed_language() == LanguageMode::English
                 && !segmented_settings_choice(&self.config_id, field["key"].as_str().unwrap_or_default()));
-        let inline_description = inline_settings_description(
-            &self.config_id,
-            field["key"].as_str().unwrap_or_default(),
-            self.compact,
-        );
+        let key = field["key"].as_str().unwrap_or_default();
+        let clipboard = self.standalone_window && !self.compact && self.config_id == "clip";
+        let caption = clipboard.then(|| settings_clipboard::caption(key)).flatten();
+        let field_icon = clipboard.then(|| settings_clipboard::field_icon(key)).flatten();
+        let inline_description = inline_settings_description(&self.config_id, key, self.compact);
         let field_label = field["key"].as_str()
             .filter(|_| self.standalone_window && !self.compact)
             .and_then(settings_layout::term)
@@ -4831,6 +4857,10 @@ impl SettingsForm {
         let title = widgets::label_column(wide)
             .child(
                 widgets::label(self.compact, t)
+                    .when_some(field_icon, |label, icon| label.child(
+                        svg().path(self.tokens.icons.get(icon).cloned().unwrap_or_default())
+                            .flex_none().size(px(16.)).text_color(palette.description)
+                    ))
                     .child(
                         div()
                             .id(SharedString::from(format!(
@@ -4842,11 +4872,11 @@ impl SettingsForm {
                             .min_w_0()
                             .when(!self.compact, |label| label.max_w(px(label_width)))
                             .child(field_label)
-                            .when(self.compact && !description.is_empty(), |label| {
+                            .when((self.compact || caption.is_some()) && !description.is_empty(), |label| {
                                 label.tooltip(settings_help(description.clone(), t.clone()))
                             }),
                     )
-                    .when(!self.compact && !description.is_empty() && !inline_description, |title| {
+                    .when(!self.compact && !description.is_empty() && !inline_description && caption.is_none(), |title| {
                         title.child(
                             rsx! {
                                 <div id={SharedString::from(format!(
@@ -4865,11 +4895,12 @@ impl SettingsForm {
                         )
                     }),
             )
-            .when(!description.is_empty() && inline_description, |col| {
+            .when(caption.is_some() || (!description.is_empty() && inline_description), |col| {
                 col.child(
                     widgets::description(palette)
+                        .when(field_icon.is_some(), |text| text.pl(px(22.)))
                         .children(
-                            description
+                            caption.unwrap_or(&description)
                                 .lines()
                                 .map(|line| div().flex_none().child(line.to_string())),
                         ),
@@ -5176,6 +5207,8 @@ pub struct SettingsWindow {
     schema_complete: bool,
     schema_errors: HashMap<String, String>,
     window_message: Option<String>,
+    last_nav_item: Option<(usize, Pixels)>,
+    clip_nav_focus: FocusHandle,
     scroll: ScrollHandle,
     scrollbar: ScrollbarState,
     _language_watch: Task<()>,
@@ -5196,6 +5229,7 @@ pub struct SettingsWindow {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SettingsSection {
+    Clipboard(ClipboardPage),
     SuperMenu(&'static str),
     WindowBehavior,
     Maintenance,
@@ -5237,6 +5271,7 @@ impl SettingsWindow {
             .collect();
         json!({
             "activeCategory":self.active,
+            "clipboardPage":self.forms.get("clip").map(|form| form.read(cx).clipboard_page.id),
             "scrollOffsetY":f32::from(self.scroll.offset().y),
             "visibleClipKeys":self.forms.get("clip").map(|form| {
                 let form = form.read(cx);
@@ -5283,6 +5318,13 @@ impl SettingsWindow {
         assert!(scroll_y.is_finite() && scroll_y >= 0.0);
         self.scroll.set_offset(point(px(0.0), px(-scroll_y)));
         cx.notify();
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn tabs_visual_diagnostics(&self, cx: &App) -> Option<Value> {
+        let form = self.forms.get("clip")?.read(cx);
+        let (editor, _) = form.tag_editor.as_ref()?;
+        form.field_visible("FilterItems").then(|| editor.read(cx).diagnostics(cx))
     }
 
     #[cfg(debug_assertions)]
@@ -5380,6 +5422,9 @@ impl SettingsWindow {
             return;
         }
         let mut handles = vec![self.search_input.read(cx).focus_handle()];
+        if !self.search_query.is_active() && self.active == "clip" {
+            handles.push(self.clip_nav_focus.clone());
+        }
         #[cfg(all(windows, feature = "fusion"))]
         if !self.search_query.is_active() && settings_navigation_id(&self.active) == "trigger" {
             handles.push(self.trigger_strip_focus.clone());
@@ -5419,7 +5464,7 @@ impl SettingsWindow {
         if (!self.search_query.is_active() && self.active == UPDATE_PAGE)
             || self.search_results.iter().any(|item| item.config_id == UPDATE_PAGE && settings_scope_includes(self.search_query.scope(), UPDATE_PAGE)) {
             if let Some(page) = &self.update_page {
-                handles.extend(page.read(cx).focus_handles());
+                handles.extend_from_slice(page.read(cx).focus_handles());
             }
         }
         let current = handles.iter().position(|handle| handle.is_focused(window));
@@ -6106,6 +6151,8 @@ impl SettingsWindow {
             schema_complete: false,
             schema_errors: HashMap::new(),
             window_message: None,
+            last_nav_item: None,
+            clip_nav_focus: cx.focus_handle().tab_stop(true),
             scroll: ScrollHandle::new(),
             scrollbar: ScrollbarState::default(),
             _language_watch: language_watch,
@@ -6182,7 +6229,8 @@ impl SettingsWindow {
             );
             if this.leave.is_none() {
                 this.refresh_projection(window, cx);
-                if observed_id == "textAction" {
+                if observed_id == "textAction" || (observed_id == "clip"
+                    && this.pending_route.as_deref() == Some(IMAGE_MENU_ROUTE)) {
                     this.apply_pending_route(window, cx);
                 }
             }
@@ -6900,6 +6948,11 @@ impl SettingsWindow {
     }
 
     fn apply_pending_route(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_route.as_deref() == Some(IMAGE_MENU_ROUTE) && self.active == "clip"
+            && !self.form.read(cx).schema_initialized
+        {
+            return;
+        }
         if self.pending_route.as_deref().and_then(settings_page_from_route).as_deref() == Some("textAction")
             && self.forms.get("textAction").is_none_or(|form| form.read(cx).text_actions.is_none())
         {
@@ -6925,7 +6978,15 @@ impl SettingsWindow {
                 }
             }
             let routed_form = self.forms.get(&page).cloned().unwrap_or_else(|| self.form.clone());
+            if page == "clip" {
+                smooth_wheel::cancel_glide("settings-content", cx);
+                self.scroll.set_offset(point(px(0.), px(0.)));
+            }
             routed_form.update(cx, |form, cx| {
+                if page == "clip" {
+                    let path = route.split(['?', '#']).next().unwrap_or_default().trim_end_matches('/');
+                    form.select_clipboard_page(ClipboardPage::from_anchor(path.rsplit('/').next()), cx);
+                }
                 if let Some(actions) = &form.text_actions {
                     actions.update(cx, |actions, cx| actions.set_route(&route, window, cx));
                 }
@@ -7149,6 +7210,10 @@ impl SettingsWindow {
                 self.scroll.set_offset(point(px(0.0), px(0.0)));
                 self.cancel_section_jump(cx);
                 match section {
+                    Some(SettingsSection::Clipboard(destination)) => {
+                        self.form.update(cx, |form, cx| form.select_clipboard_page(destination, cx));
+                        self.clip_nav_focus.focus(window);
+                    }
                     Some(SettingsSection::SuperMenu(section)) => {
                         self.request_super_menu_section(section, cx);
                         if section == "text-actions" {
@@ -7403,16 +7468,19 @@ impl Render for SettingsWindow {
                             .text_color(color(&t.text_secondary)),
                     ),
             );
+        let mut active_row = None;
+        let clip_page = self.form.read(cx).clipboard_page;
+        let row_count;
         let sidebar = rsx! {
             <div id={"settings-pages"} w={px(sidebar_width)} flex_none h_full />
         }
             .overflow_y_scroll()
             .smooth_scroll("settings-pages", cx)
             .px(px(s.sidebar_padding))
-            .py(px(8.0))
+            .py(px(6.0))
             .flex()
             .flex_col()
-            .gap(px(2.0))
+            .gap(px(1.0))
             .bg(if self.background_snapshot.is_some() { palette.sidebar } else { palette.page })
             .border_r_1()
             .border_color(palette.sidebar_border)
@@ -7443,15 +7511,20 @@ impl Render for SettingsWindow {
             .children({
                 let mut previous_group = None;
                 let mut rows = Vec::new();
-                for (id, label) in self.pages.iter().filter(|(id, _)| {
+                for (id, label, destination) in self.pages.iter().filter(|(id, _)| {
                         sidebar_settings_page(id)
                             && (!searching
                                 || matches.iter().any(|item| {
                                     settings_navigation_id(&item.config_id) == id.as_str()
                                 }))
+                    }).flat_map(|(id, label)| {
+                        // Search keeps one Clipboard scope with a combined hit count.
+                        let parts = (!searching && id == "clip").then_some(ClipboardPage::ALL.as_slice());
+                        (0..parts.map_or(1, |p| p.len())).map(move |i| (id, label, parts.map(|p| p[i])))
                     }) {
-                    let group = settings_nav_group(id);
-                    let label = settings_layout::page_label(id).unwrap_or(label).to_string();
+                    let group = if destination.is_some() { 4 } else { settings_nav_group(id) };
+                    let label = destination.map(ClipboardPage::label)
+                        .or_else(|| settings_layout::page_label(id)).unwrap_or(label).to_string();
                     if !searching && previous_group != Some(group) {
                         if let Some(heading) = settings_nav_group_label(group) {
                             rows.push(rsx! {
@@ -7460,18 +7533,22 @@ impl Render for SettingsWindow {
                                     {heading}
                                 </div>
                             }
-                                .when(previous_group.is_some(), |heading| heading.mt(px(4.0)).pt(px(4.0))
+                                .when(previous_group.is_some(), |heading| heading.mt(px(3.0)).pt(px(3.0))
                                     .border_t_1().border_color(palette.row_border))
                                 .into_any_element());
                         }
                     }
                     previous_group = Some(group);
+                    let selected = *id == nav_active && destination.is_none_or(|p| p == clip_page);
+                    if !searching && selected {
+                        active_row = Some((rows.len(), window.viewport_size().height));
+                    }
                     rows.push({
                         let active = if searching {
                             self.search_query.scope().map(settings_navigation_id)
                                 == Some(id.as_str())
                         } else {
-                            *id == nav_active
+                            selected
                         };
                         let count = searching.then(|| {
                             settings_navigation_match_count(
@@ -7482,16 +7559,17 @@ impl Render for SettingsWindow {
                             )
                         });
                         let page = id.clone();
-                        let nav_id = SharedString::from(format!("page-{id}"));
+                        let nav_id = SharedString::from(match destination {
+                            Some(part) => format!("page-clip-{}", part.id),
+                            None => format!("page-{id}"),
+                        });
                         let nav_hover = if active {
                             0.0
                         } else {
                             self.hover_progress(&nav_id)
                         };
                         widgets::navigation_row(s)
-                            // Reserve space for both child rows without moving the parent on click.
-                            .when(cfg!(feature="fusion") || f32::from(window.viewport_size().height) < 672.,
-                                |row| row.min_h(px(34.)).py(px(5.)))
+                            .min_h(px(30.)).h(px(30.)).line_height(px(20.)).py(px(4.))
                             .id(nav_id.clone())
                             .when(active, |item| {
                                 item.bg(if cfg!(all(windows, feature = "fusion")) {palette.selected} else {palette.control_hover}).text_color(color(&t.text))
@@ -7512,7 +7590,7 @@ impl Render for SettingsWindow {
                                     .path(
                                         tokens
                                             .icons
-                                            .get(settings_nav_icon(id))
+                                            .get(destination.map_or_else(|| settings_nav_icon(id), |part| part.icon))
                                             .cloned()
                                             .unwrap_or_default(),
                                     )
@@ -7541,8 +7619,24 @@ impl Render for SettingsWindow {
                                     },
                                 )
                             })
+                            .when_some(destination.filter(|_| active), |row, part| {
+                                row.track_focus(&self.clip_nav_focus)
+                                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                                        if !event.keystroke.modifiers.modified() {
+                                            if let Some(next) = part.adjacent(&event.keystroke.key) {
+                                                window.prevent_default();
+                                                cx.stop_propagation();
+                                                this.open_clipboard_page(next, window, cx);
+                                            }
+                                        }
+                                    }))
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select(&page, window, cx)
+                                if let Some(part) = destination {
+                                    this.open_clipboard_page(part, window, cx);
+                                } else {
+                                    this.select(&page, window, cx);
+                                }
                             }))
                             .when(id != "menu_global", |row| row.tooltip(settings_help(label, t.clone())))
                             .into_any_element()
@@ -7553,6 +7647,9 @@ impl Render for SettingsWindow {
                             (TEXT_ACTIONS_PAGE, "page-text-actions-child", tr("文本操作", "Text actions")),
                         ] {
                             let active = nav_active == page;
+                            if active {
+                                active_row = Some((rows.len(), window.viewport_size().height));
+                            }
                             rows.push(
                                 widgets::navigation_row(s)
                                     .id(row_id)
@@ -7572,18 +7669,35 @@ impl Render for SettingsWindow {
                         }
                     }
                 }
+                row_count = rows.len();
                 rows
             });
+        // Wait for GPUI to record the new viewport before revealing a deep
+        // link. Ordinary scrolling must not pull the selection back into view.
+        if active_row != self.last_nav_item {
+            self.last_nav_item = active_row;
+            if let Some((index, _)) = active_row {
+                let nav_scroll = smooth_wheel::scroll_handle("settings-pages", cx);
+                window.on_next_frame(move |window, _| {
+                    if index + 1 == row_count {
+                        nav_scroll.scroll_to_bottom();
+                    } else {
+                        nav_scroll.scroll_to_item(index);
+                    }
+                    window.refresh();
+                });
+            }
+        }
         let mut flow = widgets::page_column().pb(px(20.0))
-            // Keep text-heavy settings bounded, but align workspace cards to both gutters.
-            .when(!searching && self.active == HOME_PAGE, |flow| {
+            // Workspace and About cards align to both gutters. Search stays bounded.
+            .when(!searching && matches!(self.active.as_str(), HOME_PAGE | UPDATE_PAGE), |flow| {
                 let available = (geometry.content_width - 2.0 * (padding - geometry.content_padding)).max(0.);
                 flow.w(px(available)).max_w(px(available))
             })
-            // Give the form Entity and its following guidance one definite
-            // width. Percentage-only intrinsic sizing can measure the form
-            // at min-content width and place the next card over its rows.
-            .when(!searching && matches!(self.active.as_str(), "user" | "menu_global" | DEVICES_PAGE | DATA_PAGE), |flow| {
+            // Measure forms and search results at the same definite width.
+            // Intrinsic sizing can otherwise wrap labels at min-content width
+            // and place the next card over the wrapped rows.
+            .when(searching || matches!(self.active.as_str(), "clip" | "user" | "menu_global" | DEVICES_PAGE | DATA_PAGE), |flow| {
                 flow.w(px((geometry.content_width - 2.0 * (padding - geometry.content_padding)).max(0.0).min(760.0)))
             });
         if !searching && self.active == "menu_global" {
@@ -7679,7 +7793,8 @@ impl Render for SettingsWindow {
                     let fields = metadata["fields"].as_array()
                         .into_iter().flatten()
                         .filter(|field| field["key"].as_str().is_some_and(|key| item.field_keys.contains(key)))
-                        .filter_map(|field| field["label"].as_str().map(str::to_string))
+                        .filter_map(|field| field["label"].as_str())
+                        .filter(|label| *label != item.label)
                         .collect::<Vec<_>>();
                     flow = flow.child(
                         rsx! {
@@ -7694,11 +7809,10 @@ impl Render for SettingsWindow {
                                 <div flex_1 min_w_0 flex flex_col gap={px(2.0)}>
                                     <div text_size={px(14.0)} font_weight={FontWeight::MEDIUM}
                                         text_color={color(&t.text)}>{item.label.clone()}</div>
-                                    <div text_size={px(12.0)} text_color={palette.description}>
-                                        {fields.join(" · ")}
-                                    </div>
                                 </div>
-                            })
+                            }.when(!fields.is_empty(), |labels| {
+                                labels.child(widgets::description(palette).child(fields.join(" · ")))
+                            }))
                             .child(rsx! {
                                 <div id={open_id.clone()} h={px(s.control_height)} px={px(10.0)} flex_none
                                     flex items_center rounded={px(8.0)} border_1
@@ -7775,7 +7889,7 @@ impl Render for SettingsWindow {
                                 "settings-result-{}",
                                 item.config_id
                             ))}
-                                w_full min_w_0 flex flex_col gap={px(10.0)} />
+                                w_full min_w_0 flex_none flex flex_col gap={px(10.0)} />
                         }
                             // Group titles carry the page name, see settings_search_group_title.
                             .child(form.clone()),
@@ -7940,9 +8054,9 @@ impl Render for SettingsWindow {
         } else if !searching && self.active == "menu_global" && self.super_menu_actions_expanded {
             tr("选项自动保存；文本操作需点击保存", "Options save automatically; save text actions explicitly").into()
         } else if pending_tabs {
-            tr("分类标签尚未保存，请在「分类与置顶」中保存", "Unsaved tabs. Save in Tabs & pins.").into()
+            tr("分类尚未保存，请回到「历史与分类」保存", "Save your changes in History & tabs.").into()
         } else if categories_visible {
-            tr("分类标签需点击保存", "Save category tabs explicitly").into()
+            tr("分类编辑需点「保存」，其他选项自动保存", "Click Save after editing tabs. Other settings save automatically.").into()
         } else {
             tr("修改后自动保存", "Auto-saved").into()
         };
@@ -8063,7 +8177,9 @@ impl Render for SettingsWindow {
                     )
                     .child(content_scrollbar),
             )
-            .when(searching || !matches!(self.active.as_str(), HOME_PAGE | DEVICES_PAGE | "user"), |content| content.child(footer)) };
+            .when(searching || (!matches!(self.active.as_str(), HOME_PAGE | DEVICES_PAGE | "user")
+                && (self.active != UPDATE_PAGE || status_error.is_some() || self.pending_writes(cx) || self.leave.is_some())),
+                |content| content.child(footer)) };
         if self.motion.borrow().any_active(Instant::now()) {
             window.request_animation_frame();
         }
@@ -8171,7 +8287,8 @@ mod tests {
         let mut index = SettingsSearchIndex::default();
         index.upsert(UPDATE_PAGE, "About", &schema);
         let order = vec![UPDATE_PAGE.to_string()];
-        for query in ["更新", "update", "安装", "数据", "release notes", "Program Files"] {
+        for query in ["更新", "update", "安装", "数据", "release notes", "Program Files",
+            "项目源码", "复制版本", "使用引导", "问题反馈", "feedback"] {
             let matches = index.matches(query, &order);
             assert_eq!(matches.len(), 1, "{query}");
             assert_eq!(matches[0].config_id, UPDATE_PAGE);
@@ -8345,7 +8462,10 @@ mod tests {
     fn ordinary_enums_leave_dedicated_theme_and_panel_style_controls_intact() {
         assert!(!ordinary_settings_choice("global", "UiLanguage"));
         assert!(segmented_settings_choice("clip", "DismissBehavior"));
+        assert!(segmented_settings_choice("clip", "ImageMenuPin"));
+        assert_eq!(settings_page_from_route(IMAGE_MENU_ROUTE).as_deref(), Some("clip"));
         assert!(segmented_settings_choice("clip", "ClipListExecuteMode"));
+        assert!(segmented_settings_choice("clip", "ClipListTabMode"));
         assert!(ordinary_settings_choice("trigger", "ShowWindowLocation"));
         assert!(!ordinary_settings_choice("global", "UiThemeMode"));
         assert!(!ordinary_settings_choice("panel", "PanelStyle"));
@@ -8752,6 +8872,7 @@ mod tests {
 
     #[test]
     fn search_group_titles_name_their_page() {
+        assert_eq!(settings_search_group_title(Some("剪贴板"), "剪贴板分类"), "剪贴板分类");
         let separator = tr("：", ": ");
         assert_eq!(
             settings_search_group_title(Some("便捷粘贴"), "选择记忆"),
@@ -8875,7 +8996,7 @@ mod tests {
     }
 
     #[test]
-    fn setting_description_defaults_to_help_except_rich_text_output_scope() {
+    fn clipboard_side_effects_have_inline_explanations() {
         assert!(!inline_settings_description("global", "UiThemeMode", false));
         assert!(!inline_settings_description(
             "global", "BackgroundColor", false,

@@ -15,7 +15,7 @@ mod drop_zone;
 pub(super) struct PhraseState {
     pub(super) tree: Arc<PhraseSnapshot>,
     content_cache: ContentResourceCache,
-    content_generation: u64,
+    pub(super) content_generation: u64,
     pub(super) hover_tickets: hover_binding::HoverBindings,
     image_height: u32,
     appearance: Option<AppearanceSettings>,
@@ -716,15 +716,14 @@ impl ClipboardPreview {
             Rc::new(move |event, window, cx| {
                 let _ = owner.update(cx, |this, cx| {
                     #[cfg(windows)]
-                    if !this.favorites_active
-                        && this.phrase_enabled()
-                        && this.native_session == session
-                        && this.phrases.content_generation == generation
-                        && this.phrases.rows.get(index) == Some(&hover_id)
-                    {
-                        this.show_list_hover(event, window, cx);
-                        return;
-                    }
+                    this.show_list_hover(
+                        ListHoverTarget { column: ClipboardColumn::Phrases, index, generation, session },
+                        &hover_id,
+                        event,
+                        window,
+                        cx,
+                    );
+                    #[cfg(not(windows))]
                     event.reject();
                 });
             }),

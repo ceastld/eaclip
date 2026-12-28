@@ -110,6 +110,7 @@ pub(crate) fn help_sections(capture: &str, pin: &str) -> Vec<HelpSection> {
                             tr!("采用自动识别的窗口或控件", "Take the detected window or control"),
                         ),
                         row(&[drag], tr!("自定范围", "Select your own area")),
+                        row(&["Ctrl+Tab"], tr!("切换矩形、多边形和多孔截图", "Cycle rectangle, polygon and multi-region capture")),
                         row(&["Alt+A"], tr!("当前屏幕", "Current screen")),
                         row(&["Ctrl+Shift+A"], tr!("全部屏幕", "All screens")),
                         row(&["R"], tr!("识别悬停处文字", "Read hovered text")),

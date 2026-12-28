@@ -237,7 +237,7 @@ impl CaptureView {
     }
 
     pub(crate) fn remember_last_region(&self) {
-        if self.pin_mode || self.image_canvas.is_some() {
+        if self.pin_mode || self.image_canvas.is_some() || self.shapes.is_some() {
             return;
         }
         if let Some(rect) = self.editor.crop {

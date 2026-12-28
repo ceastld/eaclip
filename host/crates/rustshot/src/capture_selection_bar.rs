@@ -8,13 +8,13 @@ pub(crate) use layout::{SelectionBarDisplay, SelectionBarLayout, SelectionBarWid
 
 use crate::{
     capture_toolbar::Palette,
-    capture_view::{Action, CaptureView},
+    capture_view::{shapes::Mode, Action, CaptureView},
     geometry::Rect,
     selection_finish::FinishPreset,
     selection_finish_view::FinishSection,
     toolbar_groups::Flyout,
     toolbar_icons::{self, Icon},
-    toolbar_layout::ToolbarPanel,
+    toolbar_layout::{PanelRect, ToolbarPanel},
 };
 use gpui::{div, prelude::*, px, rgb, Context, SharedString, Window};
 
@@ -103,7 +103,12 @@ impl CaptureView {
         } else {
             0.
         };
-        let fixed = frame + size + 2. * SEPARATOR + 2. * BUTTON + 5. * GAP + refresh;
+        let shapes = if self.shape_host() {
+            2. * (BUTTON + GAP)
+        } else {
+            0.
+        };
+        let fixed = frame + size + 2. * SEPARATOR + 2. * BUTTON + 5. * GAP + refresh + shapes;
         // 按最长的样式名取宽，切换时按钮和右侧入口都不移动。
         let name = FinishPreset::ALL
             .into_iter()
@@ -120,6 +125,21 @@ impl CaptureView {
 
     fn selection_size_chip_width(&self, labels: &Labels, window: &Window) -> f32 {
         text_width(window, &labels.dimensions) + 14. + SMALL_ICON + 4.
+    }
+
+    pub(crate) fn selection_size_button(
+        &self,
+        selected: Rect,
+        bar: PanelRect,
+        window: &Window,
+    ) -> PanelRect {
+        // 1px 边框 + 3px 内边距。按钮与弹窗都使用窗口 DIP。
+        PanelRect {
+            x: bar.x + 4.,
+            y: bar.y + (bar.height - BUTTON) / 2.,
+            width: self.selection_size_chip_width(&self.selection_bar_labels(selected), window),
+            height: BUTTON,
+        }
     }
 
     /// 样式组相对条左缘的 x；外观面板左缘对齐这里。
@@ -262,6 +282,35 @@ impl CaptureView {
             .child(separator(p))
             .child(style)
             .child(separator(p))
+            .when(self.shape_host(), |row| {
+                let enabled = self.can_start_shapes();
+                row.child(
+                    self.chip_enabled("selection-polygon", "", false, enabled)
+                        .w(px(BUTTON))
+                        .child(toolbar_icons::action(Icon::Polyline, p.foreground).size(px(ICON)))
+                        .tooltip(hint(
+                            tr!("多边形截图 · Ctrl+Tab", "Polygon capture · Ctrl+Tab").into(),
+                        ))
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.start_shapes(Mode::Polygon, window, cx)
+                        })),
+                )
+                .child(
+                    self.chip_enabled("selection-add-region", "＋", false, enabled)
+                        .w(px(BUTTON))
+                        .text_size(px(18.))
+                        .tooltip(hint(
+                            tr!(
+                                "多孔截图 · 继续框选并自动拼接",
+                                "Multi-region capture · add areas and stitch"
+                            )
+                            .into(),
+                        ))
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.start_shapes(Mode::Regions, window, cx)
+                        })),
+                )
+            })
             .when(self.selection_bar_refresh(), |row| {
                 let enabled = self.can_refresh_capture();
                 row.child(

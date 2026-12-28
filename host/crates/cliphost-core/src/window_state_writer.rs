@@ -1,5 +1,6 @@
 //! Coalesce window events without performing file I/O on the window thread.
 use crate::window_state::SavedWindowState;
+use crate::retry_log::RetryLog;
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
@@ -13,7 +14,8 @@ const SAVE_DELAY: Duration = Duration::from_secs(1);
 #[derive(Default)]
 pub(crate) struct WindowStateWriter {
     pending: Mutex<Pending>,
-    writing: Mutex<()>,
+    // Serialize disk writes and track failures per window across retries.
+    writing: Mutex<HashMap<String, RetryLog>>,
     wakeup: Arc<tokio::sync::Notify>,
 }
 
@@ -108,7 +110,7 @@ impl WindowStateWriter {
         force: bool,
         mut save: impl FnMut(&SavedWindowState) -> Result<(), String>,
     ) -> Result<(), String> {
-        let _writing = self.writing.lock();
+        let mut failures = self.writing.lock();
         let entries: Vec<_> = self
             .pending
             .lock()
@@ -133,8 +135,18 @@ impl WindowStateWriter {
                     current.due = now + SAVE_DELAY;
                 }
             }
+            drop(pending);
+            let name = &entry.state.name;
             if let Err(error) = saved {
+                // Shutdown reports all remaining errors at the call site.
+                if !force {
+                    if let Some(attempts) = failures.entry(name.clone()).or_default().failure(&error) {
+                        tracing::warn!(%name, %error, attempts, "Window state save failed; latest state remains queued");
+                    }
+                }
                 errors.push(error);
+            } else if let Some(failures) = failures.remove(name).and_then(|mut log| log.recovered()) {
+                tracing::info!(%name, failures, "Window state save recovered");
             }
         }
         if errors.is_empty() {
@@ -164,9 +176,13 @@ mod tests {
         assert_eq!(writer.next_delay(now), Some(SAVE_DELAY));
         let due = now + SAVE_DELAY;
         assert!(writer.flush_with(due, false, |_| Err("fixture failure".into())).is_err());
+        assert!(writer.writing.lock().contains_key("fixture"));
         assert_eq!(writer.next_delay(due), Some(SAVE_DELAY));
-        writer.flush_with(due + SAVE_DELAY, false, |_| Ok(())).unwrap();
-        assert_eq!(writer.next_delay(due + SAVE_DELAY), None);
+        assert!(writer.flush_with(due + SAVE_DELAY, false, |_| Err("fixture failure".into())).is_err());
+        assert_eq!(writer.writing.lock()["fixture"].clone().recovered(), Some(2));
+        writer.flush_with(due + SAVE_DELAY * 2, false, |_| Ok(())).unwrap();
+        assert!(writer.writing.lock().is_empty());
+        assert_eq!(writer.next_delay(due + SAVE_DELAY * 2), None);
         writer.remember_property("fixture", "IsPinned", "true".into(), now);
         assert_eq!(writer.next_delay(now), Some(SAVE_DELAY));
     }

@@ -223,25 +223,41 @@ async fn auto_ocr_click_regression(
     input: Input,
     cx: &mut AsyncApp,
 ) -> Result<()> {
-    use crate::recognition::{RecognizedLine, RecognizedText};
-    let body = "abcd";
+    use crate::annotation::Point;
+    use crate::recognition::{RecognizedLine, RecognizedText, RecognizedWord, TextGeometry};
+    let body = "a@example.org";
+    let rect = crate::geometry::Rect {
+        x: 100,
+        y: 100,
+        width: 200,
+        height: 40,
+    };
+    let geometry = Some(TextGeometry {
+        quad: [
+            Point { x: 100., y: 100. },
+            Point { x: 300., y: 100. },
+            Point { x: 300., y: 140. },
+            Point { x: 100., y: 140. },
+        ],
+    });
     let point = pin
         .update(cx, |v, w, cx| {
             v.install_auto_ocr_for_smoke(
                 RecognizedText {
                     text: body.into(),
                     regions: vec![],
-                    words: vec![],
+                    words: vec![RecognizedWord {
+                        text: body.into(),
+                        rect,
+                        line: 0,
+                        horizontal_direction: Default::default(),
+                        geometry,
+                    }],
                     lines: vec![RecognizedLine {
                         text: body.into(),
-                        rect: Some(crate::geometry::Rect {
-                            x: 100,
-                            y: 100,
-                            width: 200,
-                            height: 40,
-                        }),
+                        rect: Some(rect),
                         horizontal_direction: Default::default(),
-                        geometry: None,
+                        geometry,
                         graphemes: None,
                     }],
                 },
@@ -250,7 +266,7 @@ async fn auto_ocr_click_regression(
             cx.notify();
             let viewport = v.content_viewport(w);
             move |x| {
-                let p = viewport.window_point(crate::annotation::Point { x, y: 120. });
+                let p = viewport.window_point(Point { x, y: 120. });
                 (p.x.round() as u32, p.y.round() as u32)
             }
         })
@@ -264,6 +280,16 @@ async fn auto_ocr_click_regression(
     {
         return Err("自动识别后无法直接拖选文字".into());
     }
+    let check_no_overlay = |cx: &mut AsyncApp| -> Result<()> {
+        if pin
+            .update(cx, |v, w, cx| v.render_pin_sensitive(w, cx).is_some())
+            .map_err(|e| e.to_string())?
+        {
+            return Err("未主动打码时贴图上仍有隐私信息控件".into());
+        }
+        Ok(())
+    };
+    check_no_overlay(cx)?;
     input.key(0x1b);
     pause(cx).await;
     let text_mode = |cx: &mut AsyncApp| {
@@ -278,6 +304,42 @@ async fn auto_ocr_click_regression(
     if !text_mode(cx)? {
         return Err("E 未能主动进入选字模式".into());
     }
+    check_no_overlay(cx)?;
+    let menu = pin
+        .update(cx, |v, w, cx| -> Result<_> {
+            v.open_context_menu(w, cx)?;
+            v.context_menu.ok_or_else(|| "贴图菜单未打开".into())
+        })
+        .map_err(|e| e.to_string())??;
+    let menu_input = menu
+        .update(cx, |_, w, _| Input {
+            handle: hwnd(w).0 as usize,
+            scale: w.scale_factor(),
+        })
+        .map_err(|e| e.to_string())?;
+    gpui_smoke::isolate_input(HWND(menu_input.handle as *mut _))?;
+    pause(cx).await;
+    for id in ["tab-3", "pin-menu-redact"] {
+        let p = menu
+            .update(cx, |v, _, _| v.positions.borrow().get(id).copied())
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("贴图菜单未绘制 {id}"))?;
+        menu_input.click(p);
+        pause(cx).await;
+    }
+    if !pin
+        .update(cx, |v, _, _| v.pin_sensitive_preview_open())
+        .map_err(|e| e.to_string())?
+    {
+        return Err("识别菜单未打开隐私信息打码预览".into());
+    }
+    input.key(0x1b);
+    pause(cx).await;
+    check_no_overlay(cx)?;
+    if !text_mode(cx)? || inspect(pin, cx, |v| !v.editor.document.items().is_empty())? {
+        return Err("取消打码后选字状态或图片内容改变".into());
+    }
+    println!("{{\"test\":\"native_pin_redaction_only_from_menu\",\"ok\":true}}");
     input.key(0x1b);
     pause(cx).await;
     input.drag(point(210.), point(210.));

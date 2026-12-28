@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -10,6 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, on, post, MethodFilter};
 use axum::{Json, Router};
 use cliphost_bridge::{handle_request, HostPushEnvelope};
+use cliphost_core::retry_log::RetryLog;
 use cliphost_core::HostState;
 use serde::Deserialize;
 use serde_json::Value;
@@ -1633,7 +1634,6 @@ async fn serve_lan_at(state: HttpState, address: std::net::Ipv4Addr) -> std::io:
         tokio::select! {
             result = session => {
                 if let Err(err) = result {
-                    tracing::warn!("ClipLink LAN listener failed: {err}");
                     let message = format!("局域网监听失败（端口 {port}）：{err}");
                     lan_host_work(state.host.clone(), move |host| {
                         host.lan_set_running(false);
@@ -1647,15 +1647,15 @@ async fn serve_lan_at(state: HttpState, address: std::net::Ipv4Addr) -> std::io:
     }
 }
 
-const LAN_MULTICAST: std::net::Ipv4Addr = std::net::Ipv4Addr::new(239, 255, 77, 77);
+const LAN_MULTICAST: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 77);
 
 #[derive(Default)]
 struct LanUdpDiscoveryPlan {
-    interfaces: Vec<std::net::Ipv4Addr>,
-    targets: Vec<std::net::Ipv4Addr>,
+    interfaces: Vec<Ipv4Addr>,
+    targets: Vec<Ipv4Addr>,
 }
 
-fn lan_udp_discovery_plan(address: std::net::Ipv4Addr, interfaces: &[cliphost_core::lan::LanDiscoveryInterface]) -> LanUdpDiscoveryPlan {
+fn lan_udp_discovery_plan(address: Ipv4Addr, interfaces: &[cliphost_core::lan::LanDiscoveryInterface]) -> LanUdpDiscoveryPlan {
     // Isolated listeners cannot gain broadcast targets even from real adapters.
     if address.is_loopback() { return LanUdpDiscoveryPlan::default(); }
     let mut plan = LanUdpDiscoveryPlan::default();
@@ -1667,39 +1667,154 @@ fn lan_udp_discovery_plan(address: std::net::Ipv4Addr, interfaces: &[cliphost_co
             if !plan.targets.contains(&broadcast) { plan.targets.push(broadcast); }
         }
     }
-    for target in [LAN_MULTICAST, std::net::Ipv4Addr::BROADCAST] {
+    // Enumeration order can change without any change to the network.
+    plan.interfaces.sort_unstable();
+    plan.targets.sort_unstable();
+    for target in [LAN_MULTICAST, Ipv4Addr::BROADCAST] {
         if !plan.targets.contains(&target) { plan.targets.push(target); }
     }
     plan
 }
 
-async fn refresh_lan_udp_discovery(
-    socket: &tokio::net::UdpSocket, address: std::net::Ipv4Addr,
-    joined: &mut Vec<std::net::Ipv4Addr>, plan: &mut LanUdpDiscoveryPlan,
-) {
-    if address.is_loopback() { return; }
-    let interfaces = match tokio::task::spawn_blocking(cliphost_core::lan::local_discovery_interfaces).await {
-        Ok(Ok(interfaces)) => interfaces,
-        result => { tracing::warn!(?result, "LAN discovery adapter refresh failed"); return; }
-    };
-    let next = lan_udp_discovery_plan(address, &interfaces);
-    reconcile_lan_multicast(joined, &next.interfaces,
-        |ip| socket.join_multicast_v4(LAN_MULTICAST, ip).map_err(|error| {
-            tracing::warn!(%ip, %error, "LAN discovery multicast join failed"); error
-        }),
-        |ip| socket.leave_multicast_v4(LAN_MULTICAST, ip).map_err(|error| {
-            tracing::debug!(%ip, %error, "LAN discovery multicast leave failed"); error
-        }));
-    if plan.interfaces != next.interfaces || plan.targets != next.targets {
-        tracing::info!(interfaces = ?next.interfaces, targets = ?next.targets, "LAN discovery interfaces refreshed");
+// Only local adapters and locally computed destinations belong in these maps.
+// Never allocate per-source log state for incoming UDP packets.
+#[derive(Default)]
+struct DiscoveryFailures(std::collections::HashMap<Ipv4Addr, RetryLog>);
+
+impl DiscoveryFailures {
+    fn failure(&mut self, ip: Ipv4Addr, error: &std::io::Error) -> Option<u64> {
+        self.0.entry(ip).or_default().failure(&error.to_string())
     }
-    *plan = next;
+
+    fn recovered(&mut self, ip: Ipv4Addr) -> Option<u64> {
+        self.0.remove(&ip)?.recovered()
+    }
+
+    fn retain(&mut self, active: &[Ipv4Addr]) {
+        self.0.retain(|ip, _| active.contains(ip));
+    }
+}
+
+#[derive(Default)]
+struct LanUdpDiscovery {
+    plan: LanUdpDiscoveryPlan,
+    joined: Vec<Ipv4Addr>,
+    refresh_errors: RetryLog,
+    join_errors: DiscoveryFailures,
+    leave_errors: DiscoveryFailures,
+    send_errors: DiscoveryFailures,
+    // One error stream for replies. A different peer's successful reply
+    // must not re-enable warnings for the last reported failing peer.
+    reply_errors: Option<(std::net::IpAddr, RetryLog)>,
+}
+
+impl LanUdpDiscovery {
+    async fn refresh(&mut self, socket: &tokio::net::UdpSocket, address: Ipv4Addr) {
+        if address.is_loopback() { return; }
+        let result = tokio::task::spawn_blocking(cliphost_core::lan::local_discovery_interfaces)
+            .await.unwrap_or_else(|error| Err(error.to_string()));
+        let interfaces = match result {
+            Ok(interfaces) => interfaces,
+            Err(error) => {
+                if let Some(attempts) = self.refresh_errors.failure(&error) {
+                    tracing::warn!(%error, attempts, "LAN discovery adapter refresh failed");
+                }
+                return;
+            }
+        };
+        if let Some(failures) = self.refresh_errors.recovered() {
+            tracing::info!(failures, "LAN discovery adapter refresh recovered");
+        }
+        self.update_plan(
+            lan_udp_discovery_plan(address, &interfaces),
+            |ip| socket.join_multicast_v4(LAN_MULTICAST, ip),
+            |ip| socket.leave_multicast_v4(LAN_MULTICAST, ip),
+        );
+    }
+
+    fn update_plan(
+        &mut self, next: LanUdpDiscoveryPlan,
+        mut join: impl FnMut(Ipv4Addr) -> std::io::Result<()>,
+        mut leave: impl FnMut(Ipv4Addr) -> std::io::Result<()>,
+    ) {
+        self.join_errors.retain(&next.interfaces);
+        self.send_errors.retain(&next.targets);
+        self.leave_errors.0.retain(|ip, _| !next.interfaces.contains(ip));
+        reconcile_lan_multicast(&mut self.joined, &next.interfaces, |ip| {
+            let result = join(ip);
+            if let Err(error) = &result {
+                if let Some(attempts) = self.join_errors.failure(ip, error) {
+                    tracing::warn!(%ip, %error, attempts, "LAN discovery multicast join failed");
+                }
+            } else if let Some(failures) = self.join_errors.recovered(ip) {
+                tracing::info!(%ip, failures, "LAN discovery multicast join recovered");
+            }
+            result
+        }, |ip| {
+            let result = leave(ip);
+            if let Err(error) = &result {
+                if let Some(attempts) = self.leave_errors.failure(ip, error) {
+                    tracing::debug!(%ip, %error, attempts, "LAN discovery multicast leave failed");
+                }
+            } else {
+                self.leave_errors.recovered(ip);
+            }
+            result
+        });
+        if self.plan.interfaces != next.interfaces || self.plan.targets != next.targets {
+            tracing::info!(interfaces = next.interfaces.len(), joined = self.joined.len(),
+                targets = next.targets.len(), "LAN discovery interfaces refreshed");
+            tracing::debug!(interfaces = ?next.interfaces, targets = ?next.targets, "LAN discovery addresses");
+        }
+        self.plan = next;
+    }
+
+    async fn send(&mut self, socket: &tokio::net::UdpSocket, bytes: &[u8], port: u16) -> usize {
+        let mut sent = 0;
+        for &target in &self.plan.targets {
+            match socket.send_to(bytes, (target, port)).await {
+                Ok(_) => {
+                    sent += 1;
+                    if let Some(failures) = self.send_errors.recovered(target) {
+                        tracing::info!(%target, port, failures, "LAN discovery send recovered");
+                    }
+                }
+                Err(error) => {
+                    if let Some(attempts) = self.send_errors.failure(target, &error) {
+                        tracing::warn!(%target, port, %error, attempts, "LAN discovery send failed");
+                    }
+                }
+            }
+        }
+        sent
+    }
+
+    async fn reply(&mut self, socket: &tokio::net::UdpSocket, bytes: &[u8], from: SocketAddr) {
+        self.record_reply(from, socket.send_to(bytes, from).await);
+    }
+
+    fn record_reply(&mut self, from: SocketAddr, result: std::io::Result<usize>) {
+        match result {
+            Ok(_) if self.reply_errors.as_ref().is_some_and(|(ip, _)| *ip == from.ip()) => {
+                self.reply_errors = None;
+                tracing::debug!(%from, "LAN discovery replies resumed");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                let (ip, errors) = self.reply_errors.get_or_insert_with(|| (from.ip(), RetryLog::default()));
+                if let Some(attempts) = errors.failure(&error.to_string()) {
+                    *ip = from.ip();
+                    tracing::warn!(%from, %error, attempts, "LAN discovery reply failed");
+                }
+            }
+        }
+    }
 }
 
 fn reconcile_lan_multicast(
-    joined: &mut Vec<std::net::Ipv4Addr>, desired: &[std::net::Ipv4Addr],
-    mut join: impl FnMut(std::net::Ipv4Addr) -> std::io::Result<()>,
-    mut leave: impl FnMut(std::net::Ipv4Addr) -> std::io::Result<()>,
+    joined: &mut Vec<Ipv4Addr>, desired: &[Ipv4Addr],
+    mut join: impl FnMut(Ipv4Addr) -> std::io::Result<()>,
+    mut leave: impl FnMut(Ipv4Addr) -> std::io::Result<()>,
 ) {
     // A failed leave is still a live membership. Retry it on the next refresh
     // instead of forgetting it and repeatedly attempting a duplicate join.
@@ -1707,17 +1822,6 @@ fn reconcile_lan_multicast(
     for ip in desired {
         if !joined.contains(ip) && join(*ip).is_ok() { joined.push(*ip); }
     }
-}
-
-async fn send_lan_discovery(socket: &tokio::net::UdpSocket, bytes: &[u8], port: u16, plan: &LanUdpDiscoveryPlan) -> usize {
-    let mut sent = 0;
-    for target in &plan.targets {
-        match socket.send_to(bytes, (*target, port)).await {
-            Ok(_) => sent += 1,
-            Err(error) => tracing::warn!(%target, port, %error, "LAN discovery send failed"),
-        }
-    }
-    sent
 }
 
 #[cfg(feature = "private-sync")]
@@ -1768,12 +1872,15 @@ async fn run_lan_udp(state: HttpState, address: std::net::Ipv4Addr, port: u16) -
     if !address.is_loopback() {
         socket.set_broadcast(true)?;
     }
-    let mut joined = Vec::new();
-    let mut plan = lan_udp_discovery_plan(address, &[]);
+    let mut discovery = LanUdpDiscovery {
+        plan: lan_udp_discovery_plan(address, &[]),
+        ..Default::default()
+    };
     #[cfg(feature = "private-sync")]
     let mut client_queries = LanClientQueryLimit::default();
     let mut buf = vec![0u8; 4096];
     let mut tick = interval(Duration::from_secs(10));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pending_tick = interval(Duration::from_millis(50));
     pending_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -1781,9 +1888,9 @@ async fn run_lan_udp(state: HttpState, address: std::net::Ipv4Addr, port: u16) -
             _ = pending_tick.tick() => {
                 if let Some(bytes) = lan_host_work(state.host.clone(), |host| host.lan_take_pending_outbound())
                     .await?.filter(|_| !address.is_loopback()) {
-                    refresh_lan_udp_discovery(&socket, address, &mut joined, &mut plan).await;
-                    let sent = send_lan_discovery(&socket, &bytes, port, &plan).await;
-                    tracing::info!(port, sent, targets = plan.targets.len(), "LAN pending discovery send completed");
+                    discovery.refresh(&socket, address).await;
+                    let sent = discovery.send(&socket, &bytes, port).await;
+                    tracing::debug!(port, sent, targets = discovery.plan.targets.len(), "LAN pending discovery send completed");
                 }
             }
             result = socket.recv_from(&mut buf) => {
@@ -1796,9 +1903,7 @@ async fn run_lan_udp(state: HttpState, address: std::net::Ipv4Addr, port: u16) -
                             (host.lan_listener_port() == Some(port)).then(|| host.lan_announce_bytes("announce"))
                         }).await?;
                         if let Some(bytes) = reply {
-                            if let Err(error) = socket.send_to(&bytes, from).await {
-                                tracing::warn!(%from, %error, "LAN client discovery reply failed");
-                            }
+                            discovery.reply(&socket, &bytes, from).await;
                         }
                     }
                     continue;
@@ -1811,24 +1916,22 @@ async fn run_lan_udp(state: HttpState, address: std::net::Ipv4Addr, port: u16) -
                 }).await?;
                 if changed {
                     if let Some(bytes) = reply {
-                        if let Err(error) = socket.send_to(&bytes, from).await {
-                            tracing::warn!(%from, %error, "LAN discovery reply failed");
-                        }
+                        discovery.reply(&socket, &bytes, from).await;
                     }
                     flush_host_events(&state);
                 }
             }
             _ = tick.tick() => {
-                refresh_lan_udp_discovery(&socket, address, &mut joined, &mut plan).await;
+                discovery.refresh(&socket, address).await;
                 let host = state.host.clone();
                 tokio::task::spawn_blocking(move || {
                     host.lan_on_discovery_tick();
                 });
                 if let Some((bytes, burst)) = lan_host_work(state.host.clone(), |host| host.lan_take_outbound())
                     .await?.filter(|_| !address.is_loopback()) {
-                    let sent = send_lan_discovery(&socket, &bytes, port, &plan).await;
+                    let sent = discovery.send(&socket, &bytes, port).await;
                     if burst {
-                        tracing::info!(port, sent, targets = plan.targets.len(), "LAN discovery query send completed");
+                        tracing::debug!(port, sent, targets = discovery.plan.targets.len(), "LAN discovery query send completed");
                     }
                 }
             }
@@ -1957,8 +2060,8 @@ mod tests {
         ]);
         interfaces.reverse();
         let reversed = lan_udp_discovery_plan(Ipv4Addr::UNSPECIFIED, &interfaces);
-        assert!(plan.targets.iter().all(|target| reversed.targets.contains(target)));
-        assert_eq!(plan.targets.len(), reversed.targets.len());
+        assert_eq!(plan.interfaces, reversed.interfaces);
+        assert_eq!(plan.targets, reversed.targets);
     }
 
     #[test]
@@ -1979,6 +2082,74 @@ mod tests {
         let plan = lan_udp_discovery_plan(lan_listen_address(), &adapters);
         assert!(plan.interfaces.is_empty());
         assert!(plan.targets.is_empty());
+    }
+
+    #[test]
+    fn lan_discovery_retries_every_tick_but_only_logs_changes() {
+        let logs = tempdir().unwrap();
+        let file = cliphost_core::log_file::open_rolling_log(logs.path()).unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file))
+            .finish();
+        let vpn = Ipv4Addr::new(100, 121, 100, 55);
+        let wifi = Ipv4Addr::new(192, 168, 31, 100);
+        let plan = || LanUdpDiscoveryPlan { interfaces: vec![vpn, wifi], targets: vec![] };
+        let mut discovery = LanUdpDiscovery::default();
+        let mut retries = 0;
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..16 {
+                discovery.update_plan(plan(), |ip| {
+                    if ip == wifi { return Ok(()); }
+                    retries += 1;
+                    Err(std::io::Error::from_raw_os_error(10022))
+                }, |_| panic!("unexpected leave"));
+                assert_eq!(discovery.joined, [wifi]);
+            }
+            discovery.update_plan(plan(), |ip| { assert_eq!(ip, vpn); Ok(()) }, |_| unreachable!());
+            discovery.update_plan(plan(), |_| panic!("duplicate join"), |_| unreachable!());
+            assert!(discovery.join_errors.0.is_empty());
+        });
+        assert_eq!(retries, 16);
+        let (text, _, _) = cliphost_core::log_file::try_read_latest_log_text(logs.path()).unwrap();
+        assert_eq!(text.matches("LAN discovery multicast join failed").count(), 1, "{text}");
+        assert!(text.contains("10022") && text.contains("ip=100.121.100.55"), "{text}");
+        assert_eq!(text.matches("LAN discovery multicast join recovered").count(), 1, "{text}");
+        assert!(text.contains("failures=16"), "{text}");
+        assert!(!text.contains("192.168.31.100"), "healthy adapter addresses are debug-only");
+    }
+
+    #[test]
+    fn lan_discovery_failures_are_independent_and_expire_with_the_adapter() {
+        let mut discovery = LanUdpDiscovery::default();
+        let first = Ipv4Addr::new(10, 0, 0, 1);
+        let other = Ipv4Addr::new(10, 0, 1, 1);
+        let error = std::io::Error::from_raw_os_error(10022);
+        assert_eq!(discovery.join_errors.failure(first, &error), Some(1));
+        assert_eq!(discovery.join_errors.failure(first, &error), None);
+        assert_eq!(discovery.join_errors.failure(other, &error), Some(1));
+        assert_eq!(discovery.send_errors.failure(first, &error), Some(1));
+        assert_eq!(discovery.join_errors.failure(first, &std::io::Error::other("changed")), Some(1));
+        discovery.update_plan(LanUdpDiscoveryPlan::default(), |_| unreachable!(), |_| unreachable!());
+        assert!(discovery.join_errors.0.is_empty());
+        assert!(discovery.send_errors.0.is_empty());
+        assert_eq!(discovery.join_errors.failure(other, &error), Some(1));
+    }
+
+    #[test]
+    fn lan_discovery_unrelated_replies_do_not_reset_the_failure_count() {
+        let mut discovery = LanUdpDiscovery::default();
+        let failed = SocketAddr::from(([10, 0, 0, 1], 29766));
+        let other = SocketAddr::from(([10, 0, 0, 2], 29766));
+        for _ in 0..3 {
+            discovery.record_reply(failed, Err(std::io::Error::other("unreachable")));
+            discovery.record_reply(other, Ok(1));
+        }
+        let (_, mut errors) = discovery.reply_errors.clone().unwrap();
+        assert_eq!(errors.recovered(), Some(3));
+        discovery.record_reply(failed, Ok(1));
+        assert!(discovery.reply_errors.is_none());
     }
 
     #[test]
@@ -2645,6 +2816,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn quicker_action_launch_errors_reach_panel_rpc_and_menu_without_consuming_usage() {
         cliphost_core::force_headless(true);

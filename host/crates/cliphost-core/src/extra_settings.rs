@@ -690,7 +690,7 @@ pub fn panel_fields(cfg: &PanelSettings) -> Vec<Value> {
         enum_f(
             "ShowWindowLocation1",
             tr("打开超级面板时的位置", "Panel position"),
-            tr("通过 Quicker 动作、快捷键等方式打开时，窗口出现的位置；鼠标与键盘触发共用此项。", "Window position when opened by Quicker actions or shortcuts. Shared by mouse and keyboard triggers."),
+            tr("用快捷键或外部命令打开时，窗口会显示在这里。鼠标和键盘触发共用此设置。", "Choose where the window opens from a shortcut or external command. Mouse and keyboard triggers share this setting."),
             tr("触发", "Triggers"),
             1,
             &cfg.show_window_location1,

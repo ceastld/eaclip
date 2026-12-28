@@ -344,6 +344,14 @@ impl HostState {
     }
 
     pub async fn run_account_devices(self, account: Account) {
+        // Login registration must also work with discovery and sync turned off.
+        tokio::join!(
+            crate::alinko::login_device::run(&account),
+            self.run_discovery(&account)
+        );
+    }
+
+    async fn run_discovery(&self, account: &Account) {
         let mut state = account.subscribe();
         let wake = self.lan.lock().links.wake.clone();
         let mut delay = 5;
@@ -388,7 +396,7 @@ impl HostState {
                 },
                 _ = wake.notified() => { delay = 5; },
                 _ = self.probe_members() => {},
-                _ = self.discover_members(&account, &identity) => {
+                _ = self.discover_members(account, &identity) => {
                     if self.lan.lock().links.status == "online" { delay = 5; }
                     self.reset_links(Some(scope), "offline");
                     tokio::select! {

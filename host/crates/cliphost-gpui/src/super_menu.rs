@@ -856,11 +856,26 @@ fn load_menu_column(
     parent: &str,
     collection: &str,
     cursor: Option<&str>,
+    whole_column: bool,
 ) -> Result<Value, String> {
-    if !key.is_current(host) {
-        return Err("Session not found".into());
+    let load = |cursor: Option<&str>| {
+        if !key.is_current(host) {
+            return Err("Session not found".into());
+        }
+        host.menu_nodes_ex(&key.id, parent, collection, cursor)
+    };
+    let mut page = load(cursor)?;
+    // Keep the full set of window commands or opacity presets together,
+    // including when the user's page size is only five entries.
+    if whole_column && page["hasMore"] == true {
+        let mut items = array(&page, "items");
+        while let Some(next) = page["nextCursor"].as_str() {
+            page = load(Some(next))?;
+            items.extend(array(&page, "items"));
+        }
+        page["items"] = Value::Array(items);
     }
-    host.menu_nodes_ex(&key.id, parent, collection, cursor)
+    Ok(page)
 }
 
 pub(crate) fn primary_invokes(node: &Value) -> bool {
@@ -953,6 +968,44 @@ fn window_visual(node: &Value) -> Option<&Value> {
     node["visual"]["window"].as_object().map(|_| &node["visual"]["window"])
 }
 
+// Bind by role, never position. Explorer omits mouse penetration, and a
+// different window must not shift the shortcuts for Close or End process.
+fn window_action_digit(node: &Value) -> Option<u8> {
+    if !enabled(node) || !matches!(node["kind"].as_str(), Some("Command" | "Check")) {
+        return None;
+    }
+    Some(match node["role"].as_str()? {
+        "window-topmost" => 1,
+        "window-penetrate" => 2,
+        "window-min" => 3,
+        "window-max" => 4,
+        "window-center" => 5,
+        "window-close" => 6,
+        "window-kill" => 7,
+        _ => return None,
+    })
+}
+
+fn column_parent(columns: &[Column], index: usize) -> Option<&Value> {
+    let column = columns.get(index)?;
+    columns.get(index.checked_sub(1)?)?.items.iter().find(|node| node["id"] == column.parent)
+}
+
+fn window_action_column(columns: &[Column]) -> Option<&Column> {
+    let column = columns.last()?;
+    if column.collection != "children" || column.loading || column.status != "Ready" {
+        return None;
+    }
+    window_visual(column_parent(columns, columns.len() - 1)?)?;
+    Some(column)
+}
+
+fn window_action_scope(column: &Column) -> Option<NativeSuperMenuKeyScope> {
+    let digits = column.items.iter().filter_map(window_action_digit)
+        .fold(0u16, |mask, digit| mask | (1 << digit));
+    (digits != 0).then_some(NativeSuperMenuKeyScope::WindowActions { entry: column.entry, digits })
+}
+
 /// Window flag rows keep their icon and draw the check state on the right.
 fn window_check(node: &Value) -> bool {
     node["kind"].as_str() == Some("Check")
@@ -966,6 +1019,27 @@ fn window_thumbnails_enabled(style: &Value) -> bool {
 
 fn window_handle(node: &Value) -> i64 {
     node["payload"]["windowHandle"].as_i64().unwrap_or(0)
+}
+
+// An action and its window row have different node IDs. A group can carry
+// the same handle as its focused child, but it has no individual window state.
+fn sync_window_rows(columns: &mut [Column], action: &Value) {
+    let hwnd = window_handle(action);
+    if hwnd == 0 {
+        return;
+    }
+    let (field, value) = match action["role"].as_str() {
+        Some("window-topmost") if action["check"]["isChecked"].is_boolean() =>
+            ("topmost", &action["check"]["isChecked"]),
+        Some("window-opacity-preset") if action["payload"]["opacityPercent"].is_number() =>
+            ("opacity", &action["payload"]["opacityPercent"]),
+        _ => return,
+    };
+    for item in columns.iter_mut().flat_map(|column| &mut column.items) {
+        if window_visual(item).is_some() && window_handle(item) == hwnd {
+            item["visual"]["window"][field] = value.clone();
+        }
+    }
 }
 
 /// Destructive window commands: drawn in the error color and confirmed first.
@@ -1674,6 +1748,7 @@ pub struct SuperMenuWindow {
     value_presentation: u64,
     active_value: Option<String>,
     keyboard_request: Option<NativeSuperMenuPasteRequest>,
+    window_keys_bound: bool,
     native_key_request: Option<NativeSuperMenuPasteRequest>,
     value_commit_requests: HashMap<String, NativeSuperMenuPasteRequest>,
     value_keys_down: HashMap<String, String>,
@@ -1795,6 +1870,7 @@ impl SuperMenuWindow {
             value_presentation: 0,
             active_value: None,
             keyboard_request: None,
+            window_keys_bound: false,
             native_key_request: None,
             value_commit_requests: HashMap::new(),
             value_keys_down: HashMap::new(),
@@ -2029,6 +2105,15 @@ impl SuperMenuWindow {
         });
     }
 
+    fn active_window_actions(&self) -> Option<&Column> {
+        if !matches!(self.category, Category::Window | Category::Favor)
+            || self.settings_open || self.kill_confirm.is_some() || self.dock_waiting()
+        {
+            return None;
+        }
+        window_action_column(&self.columns)
+    }
+
     fn native_key_scope(&self) -> NativeSuperMenuKeyScope {
         if let Some(id) = self
             .active_value
@@ -2037,20 +2122,22 @@ impl SuperMenuWindow {
         {
             return NativeSuperMenuKeyScope::Value(id.to_string());
         }
-        default_native_key_scope(self.category, !self.clips.is_empty())
+        self.active_window_actions().and_then(window_action_scope)
+            .unwrap_or_else(|| default_native_key_scope(self.category, !self.clips.is_empty()))
     }
 
-    fn bind_native_keyboard(&self) {
+    fn bind_native_keyboard(&mut self) {
         // Cards that only appeared under a resting pointer leave typing alone.
         if self.dock_waiting() { return; }
         if let Some(request) = &self.keyboard_request {
+            self.window_keys_bound = false;
             if self.category == Category::Text || (self.category == Category::File && self.browsing()) || self.text_had_focus {
                 let _ = self.host.use_focused_native_super_menu_input(request);
                 return;
             }
-            let _ = self
-                .host
-                .bind_native_super_menu_keyboard(request, self.native_key_scope());
+            let scope = self.native_key_scope();
+            let actions = matches!(scope, NativeSuperMenuKeyScope::WindowActions { .. });
+            self.window_keys_bound = self.host.bind_native_super_menu_keyboard(request, scope).is_ok() && actions;
         }
     }
 
@@ -2117,6 +2204,7 @@ impl SuperMenuWindow {
         self.value_tasks.clear();
         self.active_value = None;
         self.keyboard_request = None;
+        self.window_keys_bound = false;
         self.native_key_request = None;
         self.value_commit_requests.clear();
         self.value_keys_down.clear();
@@ -2534,6 +2622,8 @@ impl SuperMenuWindow {
         };
         let parent = column.parent.clone();
         let collection = column.collection;
+        let whole_column = collection == "children" && column_parent(&self.columns, index)
+            .is_some_and(|parent| window_visual(parent).is_some() || parent["role"] == "window-opacity-menu");
         let cursor = if append { column.cursor.clone() } else { None };
         let presentation = self.value_presentation;
         let host = self.host.clone();
@@ -2544,7 +2634,7 @@ impl SuperMenuWindow {
                 .background_executor()
                 .spawn(async move {
                     load_menu_column(&host, &load_key, &load_parent,
-                        collection, cursor.as_deref())
+                        collection, cursor.as_deref(), whole_column)
                 })
                 .await;
             let _ = this.update(cx, |menu, cx| {
@@ -2870,6 +2960,16 @@ impl SuperMenuWindow {
         if !down {
             return false;
         }
+        if let [digit @ b'1'..=b'7'] = key.as_bytes() {
+            if !self.window_keys_bound { return false; }
+            let Some(node) = self.active_window_actions().and_then(|column| {
+                column.items.iter().find(|node| window_action_digit(node) == Some(*digit - b'0'))
+            }) else { return false };
+            if !repeat && !self.busy {
+                self.invoke_or_confirm(self.columns.len() - 1, node.clone(), false, cx);
+            }
+            return true;
+        }
         match key {
             "escape" | "Escape" if self.kill_confirm.is_some() => {
                 self.kill_confirm = None;
@@ -2905,6 +3005,15 @@ impl SuperMenuWindow {
         true
     }
 
+    fn invoke_or_confirm(&mut self, index: usize, node: Value, keep_open: bool, cx: &mut Context<Self>) {
+        if window_kill_role(&node) {
+            self.kill_confirm = Some(kill_confirm_for(&node, column_parent(&self.columns, index)));
+            cx.notify();
+        } else {
+            self.invoke(node, None, keep_open, cx);
+        }
+    }
+
     fn invoke(&mut self, node: Value, value: Option<f64>, keep_open: bool, cx: &mut Context<Self>) {
         self.cancel_file_preview();
         if let Some(value) = value {
@@ -2935,6 +3044,7 @@ impl SuperMenuWindow {
         self.busy = true;
         let host = self.host.clone();
         let id = text(&node, "id");
+        let shortcut = self.native_key_request.is_some() && window_action_digit(&node).is_some();
         self.action_task = Some(cx.spawn(async move |this, cx| {
             let load_key = key.clone();
             // Core menu commands may open native pickers indirectly. Keep the
@@ -2969,6 +3079,26 @@ impl SuperMenuWindow {
                     .host
                     .native_super_menu_request_is_current(&reply_request)
                 {
+                    // The pointer may have moved to a different row after a
+                    // successful pin. Reflect it without replaying the old key.
+                    if let Ok(reply) = &result {
+                        if node["role"] == "window-topmost"
+                            && menu.host.native_super_menu_close_reply_is_current(&reply_request)
+                        {
+                            sync_window_rows(&mut menu.columns, &reply["patchedItem"]);
+                        }
+                    }
+                    // Minimizing or restoring can change the foreground and
+                    // retire the binding. Close only the original action menu.
+                    if shortcut && result.is_ok()
+                        && menu.active_window_actions().is_some_and(|column| {
+                            column.items.iter().any(|item| item["id"] == node["id"])
+                        })
+                        && menu.host.native_super_menu_close_reply_is_current(&reply_request)
+                    {
+                        menu.dismiss(cx);
+                        return;
+                    }
                     cx.notify();
                     return;
                 }
@@ -3036,10 +3166,21 @@ impl SuperMenuWindow {
         if let Some(draft) = self.value_drafts.get_mut(&text(patched, "id")) {
             draft.sync_node(patched);
         }
+        sync_window_rows(&mut self.columns, patched);
+        let opacity = (patched["role"] == "window-opacity-preset")
+            .then(|| &patched["payload"]["opacityPercent"]);
         for col in &mut self.columns {
             for item in &mut col.items {
                 if item["id"] == patched["id"] {
                     *item = patched.clone();
+                } else if let Some(percent) = opacity {
+                    if item["id"] == patched["payload"]["opacityMenu"] {
+                        item["payload"]["opacityPercent"] = percent.clone();
+                    } else if item["role"] == "window-opacity-preset"
+                        && item["payload"]["opacityMenu"] == patched["payload"]["opacityMenu"]
+                    {
+                        item["check"]["isChecked"] = Value::Bool(false);
+                    }
                 }
             }
         }
@@ -3844,18 +3985,8 @@ impl SuperMenuWindow {
                         return;
                     }
                 }
-                if window_kill_role(&invoke_node) {
-                    let parent = index
-                        .checked_sub(1)
-                        .and_then(|parent| menu.columns.get(parent))
-                        .zip(menu.columns.get(index))
-                        .and_then(|(parent, column)| {
-                            parent.items.iter().find(|node| text(node, "id") == column.parent)
-                        });
-                    menu.kill_confirm = Some(kill_confirm_for(&invoke_node, parent));
-                    cx.notify();
-                } else if primary_invokes(&invoke_node) {
-                    menu.invoke(invoke_node.clone(), None, event.modifiers().control, cx);
+                if primary_invokes(&invoke_node) {
+                    menu.invoke_or_confirm(index, invoke_node.clone(), event.modifiers().control, cx);
                 } else if expandable(&invoke_node) {
                     let y = menu.row_anchor(index, row, y);
                     menu.open_column(index, invoke_node.clone(), false, y, cx);
@@ -3863,6 +3994,9 @@ impl SuperMenuWindow {
             }));
         let window = window_visual(&node).cloned();
         let minimized = window.as_ref().is_some_and(|v| v["minimized"].as_bool() == Some(true));
+        if node["role"] == "window-opacity-preset" && node["check"]["isChecked"] == true {
+            item = item.bg(color(&t.selected)).text_color(color(&t.accent));
+        }
         if window_check(&node) {
             item = item.children(self.node_icon(&node, icon_size.min(16.0)));
         } else if minimized {
@@ -3880,10 +4014,10 @@ impl SuperMenuWindow {
         }
         let group = node["visual"]["windowGroup"].as_object().map(|_| node["visual"]["windowGroup"].clone());
         let field = node["visual"]["field"].as_object().map(|_| node["visual"]["field"].clone());
+        // Hover opens the window or group submenu. Keep the list clear of duplicate tooltips.
         if let Some(window) = &window {
-            let title = text(window, "title");
             let mut label = rsx! {
-                <div flex_1 min_w_0 overflow_hidden whitespace_nowrap text_ellipsis>{title.clone()}</div>
+                <div flex_1 min_w_0 overflow_hidden whitespace_nowrap text_ellipsis>{text(window, "title")}</div>
             };
             if minimized {
                 label = label.text_color(color(&t.text_secondary));
@@ -3892,10 +4026,6 @@ impl SuperMenuWindow {
             if window["topmost"].as_bool() == Some(true) {
                 item = item.children(self.tinted_icon("pin", 12.0, color(&t.pin)));
             }
-            item = item.tooltip(crate::settings::settings_help(
-                format!("{title}\n{} · {}", text(window, "app"), text(window, "exe")),
-                t.clone(),
-            ));
         } else if let Some(group) = &group {
             item = item
                 .child(rsx! {
@@ -3912,8 +4042,7 @@ impl SuperMenuWindow {
                 .when(group["foreground"].as_bool() == Some(true), |item| {
                     item.child(self.chip(tr("前台", "Active").to_string(), true))
                 })
-                .child(self.count_pill(group["count"].as_u64().unwrap_or(0)))
-                .tooltip(crate::settings::settings_help(text(&node, "description"), t.clone()));
+                .child(self.count_pill(group["count"].as_u64().unwrap_or(0)));
         } else if let Some(field) = &field {
             // Information is the reason to open this menu: show complete values
             // rather than truncating them like ordinary command labels.
@@ -3939,8 +4068,10 @@ impl SuperMenuWindow {
                     {node_label(&node)}
                 </div>
             });
-            if !self.file_preview_enabled || self.file_preview_owner.is_none()
-                || file_preview::content_for_node(&node).is_none() {
+            let window_action = window_action_digit(&node).is_some()
+                || matches!(node["role"].as_str(), Some("window-opacity-menu" | "window-opacity-preset"));
+            if !window_action && (!self.file_preview_enabled || self.file_preview_owner.is_none()
+                || file_preview::content_for_node(&node).is_none()) {
                 item = item.tooltip(crate::settings::settings_help({
                     let label = node_label(&node);
                     let description = text(&node, "description");
@@ -4003,6 +4134,11 @@ impl SuperMenuWindow {
         if window_kill_role(&node) {
             item = item.text_color(color(&t.error));
         }
+        if node["role"] == "window-opacity-menu" {
+            if let Some(percent) = node["payload"]["opacityPercent"].as_u64() {
+                item = item.child(self.chip(format!("{percent}%"), false));
+            }
+        }
         if matches!(node["role"].as_str(), Some("window-kill" | "window-center")) {
             let hint = text(&node, "description");
             if !hint.is_empty() {
@@ -4024,6 +4160,17 @@ impl SuperMenuWindow {
                 boxed.border_color(color(&t.border))
             };
             item = item.child(boxed);
+        }
+        if let Some(digit) = window_action_digit(&node).filter(|_| {
+            self.window_keys_bound && self.active_window_actions().is_some_and(|column| column.entry == row_entry)
+        }) {
+            item = item.child(rsx! {
+                <div flex flex_none items_center justify_center w={px(20.0)} h={px(17.0)}
+                    rounded={px(4.0)} border_1 border_color={color(&t.border)}
+                    text_size={px(11.0)} line_height={px(14.0)} text_color={color(&t.text_secondary)}>
+                    {digit.to_string()}
+                </div>
+            });
         }
         if node["kind"].as_str() == Some("Value") {
             let current = self
@@ -4178,9 +4325,14 @@ impl SuperMenuWindow {
             let column_key = self.session.clone();
             let column_presentation = self.value_presentation;
             let column_entry = col.entry;
+            let width = if column_parent(&self.columns, index).is_some_and(|p| p["role"] == "window-opacity-menu") {
+                (font * 4.0 + 54.0).min(width)
+            } else {
+                width
+            };
             // Window submenus name their target window; the root lists the mouse mapping.
-            let window_parent = (self.category == Category::Window && index > 0)
-                .then(|| self.columns[index - 1].items.iter().find(|node| text(node, "id") == col.parent))
+            let window_parent = (self.category == Category::Window)
+                .then(|| column_parent(&self.columns, index))
                 .flatten()
                 .filter(|node| window_visual(node).is_some());
             let thumbnail = window_parent.is_some()
@@ -4190,6 +4342,8 @@ impl SuperMenuWindow {
                 None
             } else if index == 0 {
                 Some(tr("单击切换 · 悬停操作 · 右键信息", "Click to switch · Hover for actions · Right-click for info"))
+            } else if self.window_keys_bound && self.active_window_actions().is_some_and(|column| column.entry == col.entry) {
+                Some(tr("按数字键执行 · 右键窗口查看信息", "Press a number · Right-click a window for info"))
             } else if window_parent.is_some() && col.collection == "children" {
                 Some(tr("右键窗口查看信息", "Right-click a window for info"))
             } else {
@@ -6878,6 +7032,80 @@ mod tests {
         assert_eq!(default_native_key_scope(Category::Window, true), NativeSuperMenuKeyScope::Dismiss);
         assert_eq!(default_native_key_scope(Category::Clipboard, true), NativeSuperMenuKeyScope::ClipboardHub);
         assert_eq!(default_native_key_scope(Category::Clipboard, false), NativeSuperMenuKeyScope::Dismiss);
+    }
+
+    #[test]
+    fn window_pin_updates_only_the_target_row_without_reopening_the_list() {
+        let root = Column::from_page("".into(), "children", 0., &json!({"items":[
+            {"id":"group","payload":{"windowHandle":42},"visual":{"windowGroup":{"count":2}}},
+            {"id":"other","payload":{"windowHandle":43},"visual":{"window":{"pid":100,"topmost":false}}}
+        ]}));
+        let windows = Column::from_page("group".into(), "children", 0., &json!({"items":[
+            {"id":"target","payload":{"windowHandle":42},"visual":{"window":{"pid":100,"topmost":false}}},
+            {"id":"sibling","payload":{"windowHandle":44},"visual":{"window":{"pid":100,"topmost":true}}}
+        ]}));
+        let entry = windows.entry;
+        let mut columns = [root, windows];
+        for on in [true, false] {
+            sync_window_rows(&mut columns, &json!({
+                "id":"pin","role":"window-topmost","payload":{"windowHandle":42},"check":{"isChecked":on}
+            }));
+            assert_eq!(columns[1].entry, entry);
+            assert_eq!(columns[1].items[0]["visual"]["window"]["topmost"], on);
+            assert_eq!(columns[1].items[1]["visual"]["window"]["topmost"], true);
+            assert_eq!(columns[0].items[1]["visual"]["window"]["topmost"], false);
+            assert!(window_visual(&columns[0].items[0]).is_none());
+        }
+    }
+
+    #[test]
+    fn window_shortcuts_keep_their_numbers_when_actions_are_hidden_or_disabled() {
+        let mut actions = Column::from_page("win".into(), "children", 0., &json!({"items":[
+            {"kind":"Check","role":"window-topmost"},
+            {"kind":"Check","role":"window-penetrate"},
+            {"kind":"Separator"},
+            {"kind":"Check","role":"window-min"},
+            {"kind":"Check","role":"window-max"},
+            {"kind":"Command","role":"window-center"},
+            {"kind":"Command","role":"window-close"},
+            {"kind":"Command","role":"window-kill"},
+            {"kind":"Folder","role":"window-opacity-menu"},
+            {"kind":"Command","role":"window-kill-all"}
+        ]}));
+        let digits = |col: &Column| col.items.iter().filter_map(window_action_digit).collect::<Vec<_>>();
+        assert_eq!(digits(&actions), [1, 2, 3, 4, 5, 6, 7]);
+        actions.items[4]["isEnabled"] = json!(false);
+        actions.items.remove(1);
+        assert_eq!(digits(&actions), [1, 3, 5, 6, 7]);
+        assert_eq!(window_action_scope(&actions), Some(NativeSuperMenuKeyScope::WindowActions {
+            entry: actions.entry, digits: (1 << 1) | (1 << 3) | (1 << 5) | (1 << 6) | (1 << 7),
+        }));
+    }
+
+    #[test]
+    fn only_the_last_open_window_operations_column_accepts_numbers() {
+        let group = Column::from_page("".into(), "children", 0., &json!({"items":[
+            {"id":"group", "visual":{"windowGroup":{}}}
+        ]}));
+        let windows = Column::from_page("group".into(), "children", 0., &json!({"items":[
+            {"id":"win", "visual":{"window":{}}}
+        ]}));
+        let actions = Column::from_page("win".into(), "children", 0., &json!({"items":[
+            {"id":"close","kind":"Command","role":"window-close"},
+            {"id":"opacity","kind":"Folder","role":"window-opacity-menu"}
+        ]}));
+        let mut columns = vec![group, windows, actions];
+        assert!(window_action_column(&columns[..1]).is_none());
+        assert!(window_action_column(&columns[..2]).is_none());
+        assert_eq!(window_action_column(&columns).unwrap().entry, columns[2].entry);
+        columns[2].collection = "context-menu";
+        assert!(window_action_column(&columns).is_none());
+        columns[2].collection = "children";
+        columns[2].loading = true;
+        assert!(window_action_column(&columns).is_none());
+        columns[2].loading = false;
+        columns.push(Column::from_page("opacity".into(), "children", 0., &Value::Null));
+        assert!(window_action_column(&columns).is_none());
     }
 
     #[test]

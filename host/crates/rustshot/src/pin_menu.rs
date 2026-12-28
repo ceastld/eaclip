@@ -50,6 +50,7 @@ struct Availability {
     selection: bool,
     paragraph: bool,
     table: bool,
+    sensitive: bool,
 }
 
 /// 子菜单中每组首项的下标；组之间画分隔线。
@@ -59,8 +60,8 @@ fn group_starts(tab: u8) -> &'static [usize] {
         1 => &[4, 8],
         // 窗口状态 | 尺寸缩放 | 滚轮中心 | 不透明度
         2 => &[4, 11, 14],
-        // 文字选择 | 复制与识别 | 文字标记 | 标记颜色
-        _ => &[2, 7, 12],
+        // 文字选择与打码 | 复制与识别 | 文字标记 | 标记颜色
+        _ => &[3, 8, 13],
     }
 }
 
@@ -304,6 +305,7 @@ impl PinMenu {
                 PinAction::ClearTextSelection => self.availability.selection,
                 PinAction::CopyParagraphText => self.availability.paragraph,
                 PinAction::CopyTableText => self.availability.table,
+                PinAction::ReviewSensitiveText => self.availability.sensitive,
                 _ => true,
             },
         }
@@ -757,6 +759,12 @@ impl PinMenu {
                         tr!("重新识别文字（本机）", "Recognize text again"),
                         "O",
                         Ocr,
+                        false,
+                    ),
+                    (
+                        tr!("隐私信息打码…", "Redact personal info…"),
+                        "",
+                        ReviewSensitiveText,
                         false,
                     ),
                     (
@@ -1267,23 +1275,17 @@ impl PinMenu {
                     v.set_tab(0, w, cx);
                 }
             }));
-        let (can_mark, has_selection, can_copy_paragraph, can_copy_table) = self
+        self.availability = self
             .owner
             .read(cx)
-            .map_or((false, false, false, false), |owner| {
-                (
-                    owner.can_mark_selected_text(cx),
-                    owner.has_selected_text(),
-                    owner.can_copy_paragraph_text(cx),
-                    owner.can_copy_table_text(cx),
-                )
-            });
-        self.availability = Availability {
-            mark: can_mark,
-            selection: has_selection,
-            paragraph: can_copy_paragraph,
-            table: can_copy_table,
-        };
+            .map(|owner| Availability {
+                mark: owner.can_mark_selected_text(cx),
+                selection: owner.has_selected_text(),
+                paragraph: owner.can_copy_paragraph_text(cx),
+                table: owner.can_copy_table_text(cx),
+                sensitive: owner.can_review_pin_sensitive(cx),
+            })
+            .unwrap_or_default();
         // 与宿主优先路由一致：展开且未锁定时 E/H 先走绘制工具，不能提示为宿主动作。
         let host_keys = self
             .owner
@@ -1377,13 +1379,7 @@ impl PinMenu {
             } else {
                 key
             };
-            let enabled = match action {
-                PinAction::MarkText(_) => can_mark,
-                PinAction::ClearTextSelection => has_selection,
-                PinAction::CopyParagraphText => can_copy_paragraph,
-                PinAction::CopyTableText => can_copy_table,
-                _ => true,
-            };
+            let enabled = self.enabled(entry);
             let label = if matches!(action, PinAction::CopyTableText) && !enabled {
                 tr!("复制表格（不可用）", "Copy table unavailable")
             } else {
@@ -1409,6 +1405,7 @@ impl PinMenu {
                 PinAction::ClearTextSelection => "pin-menu-clear-text-selection".into(),
                 PinAction::CopyParagraphText => "pin-menu-copy-paragraph-text".into(),
                 PinAction::CopyTableText => "pin-menu-copy-table-text".into(),
+                PinAction::ReviewSensitiveText => "pin-menu-redact".into(),
                 PinAction::TextMarkColor(color) => format!("pin-menu-mark-color-{color:06x}"),
                 _ => format!("item-{i}"),
             };
@@ -1439,6 +1436,16 @@ impl PinMenu {
                                 (PinAction::Text, _) => tr!("文字选择 · 收起绘制栏后按 E", "Text selection · close drawing bar for E"),
                                 (_, Some(true)) => tr!("标注预览显隐 · H", "Show/hide annotations · H"),
                                 _ => tr!("标注预览显隐 · 收起绘制栏后按 H", "Show/hide annotations · close drawing bar for H"),
+                            };
+                            cx.new(move |_| crate::pin_view::TextToolHint(hint)).into()
+                        })
+                    })
+                    .when(matches!(action, PinAction::ReviewSensitiveText), |item| {
+                        item.tooltip(move |_, cx| {
+                            let hint = if enabled {
+                                tr!("查找整张图中的电话、邮箱和身份证号，勾选后打码", "Find phone numbers, emails and ID numbers in the image, then choose which to redact")
+                            } else {
+                                tr!("请先在未锁定的图片上开启文字选择，等待识别完成", "Enable text selection on an unlocked image and wait for recognition")
                             };
                             cx.new(move |_| crate::pin_view::TextToolHint(hint)).into()
                         })

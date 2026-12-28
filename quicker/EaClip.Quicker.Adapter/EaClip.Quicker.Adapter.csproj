@@ -1,0 +1,6 @@
+<Project Sdk="Quicker.Sdk/1.0.0">
+  <PropertyGroup>
+    <LauncherIdentity>IntelliTools.Quicker</LauncherIdentity>
+  </PropertyGroup>
+  <Import Project="..\Launcher.props" />
+</Project>

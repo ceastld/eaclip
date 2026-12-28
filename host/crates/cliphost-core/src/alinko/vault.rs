@@ -14,12 +14,16 @@ pub(super) struct Vault {
 }
 
 impl Vault {
-    pub fn local(root: &Path) -> Result<Self> {
-        let local = std::env::var_os("LOCALAPPDATA")
+    pub(super) fn local_directory() -> Result<PathBuf> {
+        std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
-            .ok_or(Error::Storage)?;
-        Ok(Self::under(&local.join("Alinko/BetterClip"), root))
+            .map(|p| p.join("Alinko/BetterClip"))
+            .ok_or(Error::Storage)
+    }
+
+    pub fn local(root: &Path) -> Result<Self> {
+        Ok(Self::under(&Self::local_directory()?, root))
     }
 
     #[cfg(all(test, windows))]

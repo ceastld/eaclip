@@ -313,15 +313,7 @@ impl ImagePdfView {
         if self.locked() || self.pages.is_empty() {
             return;
         }
-        let directory = self
-            .pages
-            .first()
-            .and_then(PdfInput::path_hint)
-            .and_then(|path| path.parent())
-            .filter(|path| !path.as_os_str().is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("."));
+        let directory = super::save_directory(self.pages.first().and_then(PdfInput::path_hint));
         let stem = self
             .pages
             .first()

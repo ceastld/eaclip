@@ -52,13 +52,15 @@ struct NativeSuperMenuKeyIdentity {
 /// opacity slider. Its optional target must not become a receiver requirement.
 pub type NativeSuperMenuRequest = NativeSuperMenuPasteRequest;
 
-/// Only key behaviors present in the WebView product are claimed. A Value
-/// scope names its row so switching sliders cannot commit another row's keyup.
+/// Each scope claims only the keys handled by the active menu or slider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeSuperMenuKeyScope {
     Dismiss,
     WindowHub,
     ClipboardHub,
+    /// The column entry ties queued shortcuts to one window. Bit N enables digit N.
+    WindowActions { entry: u64, digits: u16 },
+    /// The row ID prevents a release from committing a different slider.
     Value(String),
 }
 
@@ -71,6 +73,11 @@ impl NativeSuperMenuKeyScope {
             (Self::ClipboardHub, 0x26) => Some("ArrowUp"),
             (Self::ClipboardHub, 0x28) => Some("ArrowDown"),
             (Self::WindowHub | Self::ClipboardHub, 0x0D) => Some("Enter"),
+            (Self::WindowActions { digits, .. }, _) => {
+                let digit = csharp_digit_key_value(vk).filter(|n| (1..=7).contains(n))?;
+                (*digits & (1 << digit) != 0)
+                    .then_some(["1", "2", "3", "4", "5", "6", "7"][usize::from(digit - 1)])
+            }
             (Self::Value(_), 0x24) => Some("Home"),
             (Self::Value(_), 0x23) => Some("End"),
             _ => None,
@@ -269,7 +276,9 @@ impl NativeSuperMenuKeyboard {
             key.repeat = ev.down;
             // Execution/cancel is once per physical press. Navigation and
             // slider repeats remain local UI work; only keyup commits a value.
-            if !ev.down || !matches!(key.key, "Enter" | "Escape") {
+            if !ev.down
+                || matches!(key.key, "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "Home" | "End")
+            {
                 self.enqueue(key);
             }
         }
@@ -1752,11 +1761,10 @@ impl HostState {
         request: &NativeSuperMenuPasteRequest,
     ) -> Result<Value, String> {
         let needs_input = crate::text_actions::needs_input(&action);
-        let action_type = action.get("Type").or_else(|| action.get("type"));
-        let launch_only = action_type.is_some_and(|kind| {
-            kind.as_str().is_some_and(|kind| kind.eq_ignore_ascii_case("QuickerAction"))
-                || kind.as_i64() == Some(5)
-        });
+        let launch_only = crate::text_actions::is_quicker_action(&action);
+        if launch_only {
+            crate::quicker_action::require_windows()?;
+        }
         let target = if needs_input {
             self.activate_native_menu_target(request)?
         } else {
@@ -1912,17 +1920,9 @@ impl HostState {
                 self.open_shell_target(item.body_text.as_deref().unwrap_or("").trim())?
             }
             ClipKind::ActionClipItem => {
-                let action_id = crate::quicker_action::action_id_from_payload(
-                    item.body_text.as_deref().unwrap_or(""),
-                )?;
-                // Launching an action doesn't read the original window's selection
-                // or send it input. Guard the menu through RPC/URI dispatch without
-                // requiring or reactivating the old foreground window.
-                self.run_quicker_action_guarded(
-                    &action_id,
-                    &item.execute_param,
-                    self.super_menu_action_guard(request),
-                )?;
+                // No selection capture, focus restoration or input simulation.
+                self.run_native_quicker_favorite(&item, self.super_menu_action_guard(request))?;
+                return Ok(invoke_ok(true, "None", Value::Null));
             }
             _ => {
                 self.verify_super_menu_request(request, native_paste_foreground())?;
@@ -2633,6 +2633,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn native_super_menu_text_quicker_launch_has_no_output_or_post_launch_clipboard_check() {
         for kind in [json!("QuickerAction"), json!(5)] {
@@ -2868,6 +2869,72 @@ mod tests {
             assert_eq!(f.writes.load(Ordering::SeqCst), 0);
             assert_eq!(f.inputs.load(Ordering::SeqCst), 0);
         }
+    }
+
+    #[test]
+    fn native_super_menu_keyboard_window_actions_claim_only_bound_digits_once() {
+        let scope = NativeSuperMenuKeyScope::WindowActions { entry: 10, digits: u16::MAX };
+        for vk in 0..=255 {
+            let expected = match vk {
+                0x1B => Some("Escape".to_string()),
+                0x31..=0x37 => Some((vk - 0x30).to_string()),
+                0x61..=0x67 => Some((vk - 0x60).to_string()),
+                _ => None,
+            };
+            assert_eq!(scope.key(vk), expected.as_deref(), "vk = {vk:#x}");
+        }
+
+        let (f, _) = keyboard_fixture(NativeSuperMenuKeyScope::WindowActions {
+            entry: 10,
+            digits: (1 << 1) | (1 << 7),
+        });
+        let dispatch = |event| f.host.dispatch_low_level_key_for_foreground(event, 42);
+        for vk in [0x32, 0x62] {
+            assert!(!dispatch(menu_key(vk, true)));
+            assert!(!dispatch(menu_key(vk, false)));
+        }
+        for event in [
+            KeyEvent { ctrl: true, ..menu_key(0x31, true) },
+            KeyEvent { alt: true, ..menu_key(0x31, true) },
+            KeyEvent { shift: true, ..menu_key(0x31, true) },
+            KeyEvent { win: true, ..menu_key(0x31, true) },
+        ] {
+            assert!(!dispatch(event));
+            assert!(!dispatch(menu_key(0x31, false)));
+        }
+        assert!(f.host.take_native_super_menu_key().is_none());
+        for (vk, digit) in [(0x31, "1"), (0x67, "7")] {
+            for down in [true, true, true, false] {
+                assert!(dispatch(menu_key(vk, down)));
+            }
+            let first = f.host.take_native_super_menu_key().unwrap();
+            assert_eq!(first.key(), digit);
+            assert!(first.down() && !first.repeat());
+            assert!(!f.host.take_native_super_menu_key().unwrap().down());
+            assert!(f.host.take_native_super_menu_key().is_none());
+        }
+    }
+
+    #[test]
+    fn native_super_menu_keyboard_window_actions_retire_when_the_column_changes() {
+        let scope = |entry| NativeSuperMenuKeyScope::WindowActions { entry, digits: 1 << 6 };
+        let (f, request) = keyboard_fixture(scope(10));
+        let press = |down| f.host.dispatch_low_level_key_for_foreground(menu_key(0x36, down), 42);
+        assert!(press(true));
+        let old = f.host.take_native_super_menu_key().unwrap();
+        f.host.bind_native_super_menu_keyboard(&request, scope(11)).unwrap();
+        assert!(!f.host.native_super_menu_key_is_current(&old));
+        assert!(!f.host.native_super_menu_request_is_current(old.request()));
+        assert!(press(true)); // Drain the old repeat and release without invoking on the new window.
+        assert!(press(false));
+        assert!(f.host.take_native_super_menu_key().is_none());
+        assert!(press(true));
+        assert_eq!(f.host.take_native_super_menu_key().unwrap().scope(), &scope(11));
+        assert!(press(false));
+        f.host.bind_native_super_menu_keyboard(&request, NativeSuperMenuKeyScope::Dismiss).unwrap();
+        assert!(f.host.take_native_super_menu_key().is_none());
+        assert!(!press(true));
+        assert!(!press(false));
     }
 
     #[test]
@@ -3283,7 +3350,9 @@ mod tests {
             .to_string()
     }
 
-    fn value_menu_fixture(host: &HostState, target: i64) -> (NativeSuperMenuRequest, String) {
+    fn single_menu_node_fixture(
+        host: &HostState, target: i64, node: crate::menu_api::MenuItemNode,
+    ) -> (NativeSuperMenuRequest, String) {
         // The production registry/outer session are used, with a synthetic HWND
         // under headless. Building a real window root would enumerate desktop
         // windows, which this isolated regression deliberately never does.
@@ -3292,11 +3361,6 @@ mod tests {
             target_window_handle: target,
             ..Default::default()
         };
-        let mut node =
-            crate::menu_api::command("不透明度", "window-opacity", json!({"windowHandle":42}));
-        node.kind = "Value".into();
-        node.value = Some((26.0, 255.0, 1.0, 255.0));
-        node.keep_open_on_invoke = true;
         let node_id = node.id.clone();
         let created = host.menus.create_fixture_session(&context, vec![node]);
         let session = created["sessionId"].as_str().unwrap();
@@ -3313,6 +3377,42 @@ mod tests {
                 .unwrap(),
             node_id,
         )
+    }
+
+    fn value_menu_fixture(host: &HostState, target: i64) -> (NativeSuperMenuRequest, String) {
+        let mut node =
+            crate::menu_api::command("不透明度", "window-opacity", json!({"windowHandle":42}));
+        node.kind = "Value".into();
+        node.value = Some((26.0, 255.0, 1.0, 255.0));
+        node.keep_open_on_invoke = true;
+        single_menu_node_fixture(host, target, node)
+    }
+
+    #[test]
+    fn native_menu_opacity_click_applies_one_preset_and_keeps_the_menu_open() {
+        let f = fixture();
+        let mut window = crate::menu_api::command("test", "window", json!({"windowHandle":0}));
+        window.lazy = Some(crate::menu_api::LazyKind::WindowOps { hwnd: 0 });
+        let (request, window_id) = single_menu_node_fixture(&f.host, 0, window);
+        let children = |id: &str| f.host.menu_nodes_ex(&request.session_id, id, "children", None).unwrap();
+        let ops = children(&window_id);
+        let folder = ops["items"].as_array().unwrap().last().unwrap()["id"].as_str().unwrap();
+        for percent in [50, 10, 100] {
+            let page = children(folder);
+            let selected = page["items"].as_array().unwrap().iter()
+                .find(|item| item["payload"]["opacityPercent"] == percent).unwrap();
+            let result = f.host.menu_invoke_native(selected["id"].as_str().unwrap(), &json!({}), &request).unwrap();
+            assert_eq!(result["closeMenu"], false);
+            assert_eq!(result["refresh"], "ParentChildren");
+            assert_eq!(result["patchedItem"]["check"]["isChecked"], true);
+            let updated = children(folder);
+            let checked: Vec<_> = updated["items"].as_array().unwrap().iter()
+                .filter(|item| item["check"]["isChecked"] == true).collect();
+            assert_eq!(checked.len(), 1);
+            assert_eq!(checked[0]["payload"]["opacityPercent"], percent);
+        }
+        assert_eq!(f.inputs.load(Ordering::SeqCst), 3);
+        assert!(f.host.native_super_menu_request_is_current(&request));
     }
 
     #[test]
@@ -4076,16 +4176,20 @@ mod tests {
                 Ok(())
             });
             f.host.inner.lock().last_non_host_fg = 43;
-            let result = f.host.menu_invoke_native(&node, &json!({}), &request).unwrap();
-            assert_eq!(result["closeMenu"], true);
-            assert_eq!(launches.try_recv().unwrap(), "quicker:runaction:test-action?保留 参数");
+            let result = f.host.menu_invoke_native(&node, &json!({}), &request);
+            if cfg!(windows) {
+                assert_eq!(result.unwrap()["closeMenu"], true);
+                assert_eq!(launches.try_recv().unwrap(), "quicker:runaction:test-action?保留 参数");
+            } else {
+                assert!(result.unwrap_err().contains("Windows"));
+            }
             assert_eq!(f.inputs.load(Ordering::SeqCst), 0);
             assert_eq!(f.writes.load(Ordering::SeqCst), 0);
             assert!(f.host.menu_invoke_native_after_node(&node, &request, || {
                 f.host.super_menu_hide_session();
             }).is_err());
             assert!(launches.try_recv().is_err());
-            assert_eq!(store.lock().get_usage(&crate::store::favor_usage_key(&f.favor)).unwrap().usage_count, 1);
+            assert_eq!(store.lock().get_usage(&crate::store::favor_usage_key(&f.favor)).unwrap().usage_count, i32::from(cfg!(windows)));
         }
     }
 

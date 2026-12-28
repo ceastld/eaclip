@@ -38,18 +38,16 @@ pub(crate) fn text_result(value: Value) -> Result<String, String> {
     }
 }
 
-pub(crate) fn transform_capture(registry: &Registry, text: &str, expression: &str) -> Option<String> {
-    if expression.trim().is_empty() { return None; }
-    // Automatic preprocessing preserves the original for errors, empty and non-string results.
-    evaluate(registry, expression, &json!({"text":text})).ok()?
-        .as_str().filter(|text| !text.is_empty()).map(str::to_string)
-}
-
 pub(crate) fn local(expression: &str, params: &Value) -> Option<Value> {
     if let Some(body) = expression.strip_prefix("$=") {
         let body = body.trim();
         if let Some(key) = body.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
             return variable(key, params);
+        }
+        // 复制路径时常用的首尾双引号清理。只识别单个字符的固定写法，
+        // 不执行代码或额外方法，空结果沿用原有的剪贴板保留策略。
+        if body.starts_with("{text}") && trims_double_quotes(body) {
+            return Some(Value::String(params.get("text")?.as_str()?.trim_matches('"').into()));
         }
         // Constants have identical meaning in C# and keep simple conditions usable offline.
         return serde_json::from_str::<Value>(body).ok()
@@ -64,6 +62,13 @@ pub(crate) fn local(expression: &str, params: &Value) -> Option<Value> {
             value => text_result(value).unwrap_or_default(),
         }).unwrap_or_else(|| caps[0].into())
     }).into_owned()))
+}
+
+fn trims_double_quotes(body: &str) -> bool {
+    static RULE: OnceLock<Regex> = OnceLock::new();
+    RULE.get_or_init(|| Regex::new(
+        r#"\A\{text\}\s*\.\s*Trim\s*\(\s*(?:'\\?"'|new(?:\s+char)?\s*\[\s*\]\s*\{\s*'\\?"'\s*,?\s*\})\s*\)\s*;?\z"#
+    ).unwrap()).is_match(body)
 }
 
 fn variable(key: &str, params: &Value) -> Option<Value> {

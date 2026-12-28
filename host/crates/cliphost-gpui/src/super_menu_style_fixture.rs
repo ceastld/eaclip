@@ -83,7 +83,7 @@ fn sample() -> Value {
 
 /// Same node shape as `menu_api::window_node` / `window_ops` / `window_context_from_info`.
 fn window_samples() -> (Value, Value, Value) {
-    let window = |id: &str, title: &str, app: &str, exe: &str, icon: &str, state: Value| {
+    let window = |hwnd: i64, id: &str, title: &str, app: &str, exe: &str, icon: &str, state: Value| {
         let mut visual = json!({"title":title, "app":app, "exe":exe, "pid":4208, "foreground":false,
             "topmost":false, "minimized":false, "maximized":false, "opacity":100, "penetrate":false});
         for (key, value) in state.as_object().into_iter().flatten() {
@@ -91,23 +91,23 @@ fn window_samples() -> (Value, Value, Value) {
         }
         json!({"id":id, "kind":"Folder", "role":"window", "title":title, "description":title, "icon":icon,
             "isEnabled":true, "hasChildren":true, "hasContextMenu":true, "invokeMode":"InvokeAndExpand",
-            "payload":{"windowHandle":4208}, "visual":{"window":visual}})
+            "payload":{"windowHandle":hwnd}, "visual":{"window":visual}})
     };
     let root = json!({"status":"Ready", "items":[
-        window("fixture-window-code", "super_menu.rs — clip — Visual Studio Code", "Visual Studio Code", "Code.exe",
-            "fa:Light_Code", json!({"foreground":true})),
-        window("fixture-window-browser", "GPUI 文档 · Window - Microsoft Edge", "Microsoft Edge", "msedge.exe",
+        window(4208, "fixture-window-code", "super_menu.rs — clip — Visual Studio Code", "Visual Studio Code", "Code.exe",
+            "fa:Light_Code", json!({"foreground":true, "opacity":80})),
+        window(4209, "fixture-window-browser", "GPUI 文档 · Window - Microsoft Edge", "Microsoft Edge", "msedge.exe",
             "fa:Light_Globe", json!({"maximized":true})),
-        window("fixture-window-notes", "DESIGN.md — clip — Visual Studio Code", "Visual Studio Code", "Code.exe",
+        window(4210, "fixture-window-notes", "DESIGN.md — clip — Visual Studio Code", "Visual Studio Code", "Code.exe",
             "fa:Light_Code", json!({"topmost":true, "opacity":85})),
         {"id":"fixture-window-group", "kind":"Folder", "role":"window-group", "title":"【前台】explorer clip",
             "description":"C:\\example\\project\\clip", "icon":"icon:C:\\Windows\\explorer.exe",
             "isEnabled":true, "hasChildren":true, "hasContextMenu":true, "invokeMode":"InvokeAndExpand",
             "payload":{"windowHandle":5680},
             "visual":{"windowGroup":{"app":"Windows 资源管理器", "count":3, "recent":"clip", "foreground":false}}},
-        window("fixture-window-photos", "界面草图.png - 照片", "Microsoft Photos", "Photos.exe",
+        window(4211, "fixture-window-photos", "界面草图.png - 照片", "Microsoft Photos", "Photos.exe",
             "fa:Light_Image", json!({"opacity":75, "penetrate":true})),
-        window("fixture-window-notepad", "待办事项.txt - 记事本", "Notepad", "Notepad.exe",
+        window(4212, "fixture-window-notepad", "待办事项.txt - 记事本", "Notepad", "Notepad.exe",
             "icon:C:\\Windows\\System32\\notepad.exe", json!({"minimized":true})),
         {"id":"fixture-separator", "kind":"Separator"},
         {"id":"fixture-setting", "kind":"Command", "role":"setting", "title":"设置", "icon":"fa:Light_Cog", "isEnabled":true}
@@ -136,16 +136,18 @@ fn window_samples() -> (Value, Value, Value) {
     ]);
     let context = json!({"status":"Ready", "items":info});
     let operations = json!({"status":"Ready", "items":[
-        {"id":"fixture-pin", "kind":"Check", "role":"window-topmost", "title":"置顶", "icon":"fa:Light_Thumbtack", "isEnabled":true, "check":{"isChecked":true}},
+        {"id":"fixture-pin", "kind":"Check", "role":"window-topmost", "title":"置顶", "icon":"fa:Light_Thumbtack", "isEnabled":true, "check":{"isChecked":false}, "payload":{"windowHandle":4208}},
         {"id":"fixture-penetrate", "kind":"Check", "role":"window-penetrate", "title":"鼠标穿透", "icon":"fa:Light_MousePointer", "isEnabled":true, "check":{"isChecked":false}},
         {"id":"fixture-ops-separator", "kind":"Separator"},
         {"id":"fixture-min", "kind":"Check", "role":"window-min", "title":"最小化", "icon":"fa:Light_WindowMinimize", "isEnabled":true, "check":{"isChecked":false}},
         {"id":"fixture-max", "kind":"Check", "role":"window-max", "title":"最大化", "icon":"fa:Light_WindowMaximize", "isEnabled":true, "check":{"isChecked":false}},
         {"id":"fixture-center", "kind":"Command", "role":"window-center", "title":"居中", "icon":"fa:Regular_SquareFull", "description":"移动到当前窗口中心", "isEnabled":true},
-        {"id":"fixture-opacity", "kind":"Value", "role":"window-opacity", "title":"不透明度", "icon":"fa:Light_Adjust", "isEnabled":true, "value":{"min":26,"max":255,"step":1,"current":217}},
         {"id":"fixture-ops-separator-2", "kind":"Separator"},
         {"id":"fixture-close", "kind":"Command", "role":"window-close", "title":"关闭窗口", "icon":"fa:Light_Times", "isEnabled":true},
-        {"id":"fixture-kill", "kind":"Command", "role":"window-kill", "title":"结束进程", "icon":"fa:Light_TimesCircle:red", "description":"PID 4208", "isEnabled":true}
+        {"id":"fixture-kill", "kind":"Command", "role":"window-kill", "title":"结束进程", "icon":"fa:Light_TimesCircle:red", "description":"PID 4208", "isEnabled":true},
+        {"id":"fixture-ops-separator-3", "kind":"Separator"},
+        {"id":"fixture-opacity-menu", "kind":"Folder", "role":"window-opacity-menu", "title":"不透明度", "icon":"fa:Light_Adjust", "isEnabled":true, "hasChildren":true, "invokeMode":"None",
+            "payload":{"windowHandle":4208,"opacityPercent":80}}
     ]});
     (root, context, operations)
 }
@@ -250,7 +252,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
     let mut args = arguments.into_iter();
     while let Some(key) = args.next() {
         if matches!(key.as_str(), "--help" | "-h") {
-            println!("super_menu_style --output FRESH_ABSOLUTE_REPO_TMP_DIRECTORY [--theme dark|light] [--categories window,file,text] [--scenario file|favor|bookmarks|text|clipboard|window-root|window-info|window-management|window-general-settings]\nFixed rows; own-HWND PNG; no input or native services.");
+            println!("super_menu_style --output FRESH_ABSOLUTE_REPO_TMP_DIRECTORY [--theme dark|light] [--categories window,file,text] [--scenario file|favor|bookmarks|text|clipboard|window-root|window-info|window-management|window-opacity|window-kill-confirm|window-general-settings]\nFixed rows; own-HWND PNG; no input or native services.");
             return Ok(());
         }
         let value = args
@@ -266,7 +268,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
             "--scenario" => {
                 ensure!([
                     "file", "favor", "bookmarks", "text", "clipboard",
-                    "window-root", "window-info", "window-management", "window-kill-confirm",
+                    "window-root", "window-info", "window-management", "window-opacity", "window-kill-confirm",
                     "window-settings", "file-settings", "window-general-settings",
                 ].contains(&value.as_str()), "Invalid scenario");
                 scenario = value;
@@ -303,7 +305,11 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
     // Window rows carry real app and command icons (2026-10-23 design).
     let window_icons = scenario.starts_with("window-");
     Application::new().with_assets(DesignAssets).run(move |cx| {
-        let viewport = if scenario == "window-general-settings" { (900., 680.) } else { (680., 540.) };
+        let viewport = match scenario.as_str() {
+            "window-general-settings" => (900., 680.),
+            "window-opacity" => (780., 540.),
+            _ => (680., 540.),
+        };
         let bounds = Bounds::centered(None, size(px(viewport.0), px(viewport.1)), cx);
         let view_host = host.clone();
         let handle = cx.open_window(WindowOptions { titlebar:None, focus:false, show:false,
@@ -360,16 +366,44 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
                         ("children", management)
                     };
                     menu.columns.push(Column::from_page("fixture-window-code".into(), collection, 126., &page));
+                    // Simulate the binding for this isolated view without a system hook.
+                    menu.window_keys_bound = menu.active_window_actions().is_some();
+                    if scenario == "window-management" {
+                        let mut pin = menu.columns[1].items[0].clone();
+                        let root = menu.columns[0].entry;
+                        for on in [true, false, true] {
+                            pin["check"]["isChecked"] = json!(on);
+                            menu.patch_node(&pin);
+                            ensure!(menu.columns[0].entry == root
+                                && menu.columns[0].items[0]["visual"]["window"]["topmost"] == on
+                                && menu.columns[1].items[0]["check"]["isChecked"] == on,
+                                "Pin and checkbox did not update together");
+                        }
+                    }
                 }
                 if scenario == "window-settings" || scenario == "window-general-settings" {
                     menu.columns.truncate(1);
                     menu.open_settings();
                     menu.settings_general = scenario == "window-general-settings";
                 }
+                if scenario == "window-opacity" {
+                    let choices: Vec<_> = (1..=10).rev().map(|n| {
+                        let percent = n * 10;
+                        json!({
+                            "id":format!("fixture-opacity-{percent}"), "kind":"Check", "role":"window-opacity-preset",
+                            "title":format!("{percent}%"), "isEnabled":true, "invokeMode":"Invoke",
+                            "check":{"isChecked":percent == 80},
+                            "payload":{"windowHandle":4208, "opacityPercent":percent, "opacityMenu":"fixture-opacity-menu"}
+                        })
+                    }).collect();
+                    let opacity = json!({"items":choices});
+                    menu.columns.push(Column::from_page("fixture-opacity-menu".into(), "children", 406., &opacity));
+                    ensure!(menu.active_window_actions().is_none(), "Opacity submenu still claims numbers");
+                }
                 if scenario == "window-kill-confirm" {
-                    let kill = menu.columns[1].items.last().cloned().expect("kill row");
-                    let parent = menu.columns[0].items.first().cloned();
-                    menu.kill_confirm = Some(super::kill_confirm_for(&kill, parent.as_ref()));
+                    ensure!(menu.handle_key("7", true, true, cx) && menu.kill_confirm.is_none(), "Repeated key triggered action");
+                    ensure!(menu.handle_key("7", true, false, cx) && menu.kill_confirm.is_some(), "Missing confirmation");
+                    ensure!(menu.active_window_actions().is_none(), "Actions still enabled behind confirmation");
                 }
             }
             ensure!(menu.render_current(&menu.session, menu.value_presentation), "Fixture session invalid");

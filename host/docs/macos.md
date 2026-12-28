@@ -81,6 +81,8 @@ python -B -m unittest discover -s scripts -p 'test_macos*py'
 
 依赖树只验证特性解析。[GPUI 构建脚本](../vendor/gpui/build.rs) 与原生桥接库需要在 Mac 上执行。专用分支 `codex/macos-probe` 推送会启动 [GitHub 托管的 Apple Silicon 检查](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)。默认 macOS 15，也可手动选择 26。工作流不上传应用，不触发 Windows 发布。核对日志时区分各阶段与最终任务结果。
 
+运行 Quicker 动作仅支持 Windows。macOS 保留已有收藏的动作 ID 和参数，不连接 Quicker 插件，也不调用 `quicker:` 协议。工作流会核对 [`quicker_action::tests::non_windows_quicker_launch_is_unavailable`](../crates/cliphost-core/src/quicker_action.rs) 已实际运行并通过。
+
 ## 如何发布
 
 | 阶段 | 产物与用途 | 进入下一阶段的条件 |

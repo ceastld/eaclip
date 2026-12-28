@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use crate::i18n::{tr, Text};
 
-use crate::dto::ClipConfigDto;
+use crate::dto::{ClipConfigDto, ClipListTabMode};
 use crate::fifo::{
     DEFAULT_BURST_GAP_SECONDS, DEFAULT_MAX_QUEUE_LENGTH, DEFAULT_SESSION_IDLE_SECONDS,
 };
@@ -148,11 +148,6 @@ fn number_field(
     f
 }
 
-/// C# `SettingsFormFacade.SerializeValue` for enums: `ToString().ToLowerInvariant()`.
-fn enum_form_value(raw: &str) -> String {
-    raw.to_lowercase()
-}
-
 fn enum_field(
     key: &str,
     label: &str,
@@ -162,15 +157,14 @@ fn enum_field(
     value: &str,
     items: &[(&str, Text, Text)],
 ) -> Value {
-    let mut f = field(
-        key,
-        label,
-        description,
-        group,
-        "enum",
-        order,
-        json!(enum_form_value(value)),
-    );
+    // Preserve the declared option spelling (e.g. iconText). Legacy C# enums
+    // use lowercase keys even when their configuration value is PascalCase.
+    let selected = items
+        .iter()
+        .find(|(key, _, _)| key.eq_ignore_ascii_case(value))
+        .map(|(key, _, _)| json!(key))
+        .unwrap_or_else(|| json!(value.to_lowercase()));
+    let mut f = field(key, label, description, group, "enum", order, selected);
     f["options"] = json!(items.iter().map(|(k, _, _)| *k).collect::<Vec<_>>());
     f["selectionItems"] = json!(items
         .iter()
@@ -317,9 +311,10 @@ pub fn build_form(
 }
 
 fn clip_fields(cfg: &ClipConfigDto, filters: &[crate::dto::ClipFilterItemDto]) -> Vec<Value> {
+    use crate::image_menu::{Placement, TOOLS};
     // C# `SettingsFormFacade.BuildFields(ClipConfig)` declaration order, then
     // `ExcludeFieldGroups(Const_Trigger)` + `InsertClipFilterItemsField` (Order 0 prepend).
-    let fields = vec![
+    let mut fields = vec![
         {
             let mut filter = field(
                 "FilterItems",
@@ -457,8 +452,8 @@ fn clip_fields(cfg: &ClipConfigDto, filters: &[crate::dto::ClipFilterItemDto]) -
             "TextProcessExpresstion",
             tr("预处理表达式", "Preprocess"),
             tr(
-                "保存前在本机处理文本。用 $${text}! 给原文加叹号，$={text} 表示原文。直接填写固定文字会替换原文。留空、处理失败或结果为空时保留原文。",
-                "Process text locally before saving. $${text}! adds an exclamation mark and $={text} keeps the original. Plain text replaces the original. A blank setting, failure or empty result keeps the original.",
+                r#"保存前在本机处理文本。用 $={text}.Trim('"') 去掉首尾英文双引号，$${text}! 加叹号，$={text} 保留原文。固定文字会替换原文。留空、处理失败或结果为空时保留原文。"#,
+                r#"Process text locally before saving. $={text}.Trim('"') strips double quotes from both ends, $${text}! adds an exclamation mark and $={text} keeps the original. Plain text replaces the original. Blank settings, failures and empty results keep the original."#,
             ),
             tr("复制", "Copy"),
             "text",
@@ -599,7 +594,36 @@ fn clip_fields(cfg: &ClipConfigDto, filters: &[crate::dto::ClipFilterItemDto]) -
             28,
             json!(cfg.mask_sensitive_text),
         ),
+        enum_field(
+            "ClipListTabMode",
+            tr("分类栏显示", "Tab style"),
+            tr("仅显示图标时，悬停可查看分类名称。", "In icons-only mode, hover over a tab to see its name."),
+            tr("列表筛选", "List filters"),
+            29,
+            cfg.clip_list_tab_mode.as_str(),
+            &[
+                (ClipListTabMode::Default.as_str(), Text("默认", "Default"), Text("", "")),
+                (ClipListTabMode::IconText.as_str(), Text("图标和文字", "Icon and text"), Text("", "")),
+                (ClipListTabMode::Icons.as_str(), Text("仅图标", "Icons only"), Text("", "")),
+            ],
+        ),
     ];
+    let choices = [
+        (Placement::Primary.token(), Text("一级菜单", "Main menu"), Text("", "")),
+        (Placement::Secondary.token(), Text("图片工具", "Image tools"), Text("", "")),
+        (Placement::Hidden.token(), Text("隐藏", "Hide"), Text("", "")),
+    ];
+    for tool in TOOLS {
+        fields.push(enum_field(
+            tool.field,
+            tool.label.get(),
+            "",
+            tr("图片右键菜单", "Image context menu"),
+            fields.len() as i32 + 1,
+            tool.resolve(cfg.image_menu.get(tool.key)).token(),
+            &choices,
+        ));
+    }
     // C# never puts ClipMonitorOn / EnableEdgeHide / UiThemeMode / FontFamilyString on this form.
     debug_assert!(!fields.iter().any(|f| {
         matches!(
@@ -738,7 +762,7 @@ fn trigger_fields(
         enum_field(
             "ShowWindowLocation",
             tr("打开剪贴板窗口时的位置", "Window position"),
-            tr("通过 Quicker 动作、快捷键等方式打开时，窗口出现的位置；鼠标与键盘触发共用此项。", "Window position when opened by Quicker actions or shortcuts. Shared by mouse and keyboard triggers."),
+            tr("用快捷键或外部命令打开时，窗口会显示在这里。鼠标和键盘触发共用此设置。", "Choose where the window opens from a shortcut or external command. Mouse and keyboard triggers share this setting."),
             tr("触发", "Triggers"),
             4,
             &clip.show_window_location,
@@ -927,7 +951,7 @@ mod tests {
             .collect();
         assert_eq!(
             keys,
-            vec![
+            [
                 "FilterItems",
                 "BlackList",
                 "MaxItemSize",
@@ -957,7 +981,8 @@ mod tests {
                 "DoNotRemindOnClear",
                 "SplitLinesMaxCount",
                 "MaskSensitiveText",
-            ]
+                "ClipListTabMode",
+            ].into_iter().chain(crate::image_menu::TOOLS.iter().map(|tool| tool.field)).collect::<Vec<_>>()
         );
         assert!(!keys.iter().any(|k| {
             matches!(
@@ -1021,6 +1046,7 @@ mod tests {
         assert_eq!(preprocess["value"], "$${text}!");
         let description = preprocess["description"].as_str().unwrap();
         assert!(description.contains("$${text}!"));
+        assert!(description.contains(r#"$={text}.Trim('"')"#));
         assert!(!description.contains("Quicker"));
         assert!(fields.iter().any(|field| field["key"] == "ShowCopyMessage"));
     }

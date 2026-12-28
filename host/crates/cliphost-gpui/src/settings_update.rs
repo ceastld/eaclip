@@ -2,8 +2,11 @@
 //! Network, package verification and helper startup never run in a GPUI render.
 
 use super::*;
+use crate::management::{version_info, CHANGELOG_URL, FEEDBACK_URL, PROJECT_URL, SITE_URL};
 use crate::markdown::{https_link, MarkdownPalette, MarkdownView};
+use crate::panel::css_mix;
 use cliphost_updater::{PreparedUpdate, UpdateConfig, UpdatePhase, UpdateService, UpdateSnapshot};
+use gpui::{Div, Stateful};
 use std::path::PathBuf;
 use std::sync::LazyLock;
 use tokio::sync::watch;
@@ -73,6 +76,79 @@ mod tests {
         runtime.start_initialization();
         let state = runtime.state.lock().unwrap();
         assert!(!state.busy && state.service.is_none() && state.error.is_none());
+    }
+
+    #[test]
+    fn release_notes_only_auto_expand_for_a_new_offer() {
+        use UpdatePhase::*;
+        let mut notes = NotesDisclosure::default();
+        notes.sync(Some("1.2.3"), UpToDate);
+        assert!(!notes.expanded);
+        notes.sync(Some("1.2.4"), Available);
+        assert!(notes.expanded);
+        notes.expanded = false;
+        for phase in [Checking, Available, Downloading, Verifying, Error] {
+            notes.sync(Some("1.2.4"), phase);
+            assert!(!notes.expanded);
+        }
+        notes.sync(Some("1.2.5"), Available);
+        assert!(notes.expanded);
+    }
+
+    #[test]
+    fn update_summary_prioritizes_restart_and_errors_over_an_offer() {
+        let mut snapshot = UpdateSnapshot {
+            phase: UpdatePhase::Available,
+            current_version: "1.0.0".into(),
+            latest_version: Some("2.0.0".into()),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            message: String::new(),
+            install_allowed: false,
+            install_path: PathBuf::new(),
+            data_root: PathBuf::new(),
+            release_url: None,
+            release_notes: None,
+        };
+        assert!(update_status(Some(&snapshot), false, false).contains("2.0.0"));
+        assert_eq!(update_status(Some(&snapshot), false, true), phase_label(UpdatePhase::Installing));
+        let failed = update_status(Some(&snapshot), true, false);
+        assert!(failed.contains(phase_label(UpdatePhase::Error)));
+        assert!(failed.contains("2.0.0"));
+        snapshot.phase = UpdatePhase::Idle;
+        snapshot.message = "previous installation result".into();
+        assert_eq!(update_status(Some(&snapshot), false, false), snapshot.message);
+    }
+
+    #[test]
+    fn checking_and_unmeasured_downloads_do_not_show_a_fixed_percentage() {
+        use UpdatePhase::*;
+        for (phase, done, total) in [
+            (Checking, 42, Some(100)),
+            (Downloading, 0, Some(100)),
+            (Downloading, 42, None),
+            (Downloading, 42, Some(0)),
+        ] {
+            let progress = UpdateProgress::new(phase, done, total).unwrap();
+            assert_eq!(progress.fraction, None);
+            assert!(!progress.label.unwrap_or_default().contains('%'));
+        }
+        assert!(UpdateProgress::new(Available, 0, Some(100)).is_none());
+        assert!(UpdateProgress::new(Error, 42, Some(100)).is_none());
+    }
+
+    #[test]
+    fn download_progress_uses_bytes_and_completes_at_verification() {
+        use UpdatePhase::*;
+        let download = UpdateProgress::new(Downloading, 21 << 20, Some(50 << 20)).unwrap();
+        assert_eq!(download.fraction, Some(0.42));
+        assert_eq!(download.label.as_deref(), Some("42% · 21.0 / 50.0 MB"));
+        let almost = UpdateProgress::new(Downloading, 999, Some(1000)).unwrap();
+        assert!(almost.label.unwrap().starts_with("99%"));
+        assert_eq!(
+            UpdateProgress::new(Verifying, 42, None).unwrap().fraction,
+            Some(1.0)
+        );
     }
 
     #[test]
@@ -287,7 +363,7 @@ impl UpdateRuntime {
         });
         drop(state);
         if automatic {
-            tracing::info!(target: "cliphost_gpui::updates", "Starting automatic update check");
+            tracing::debug!(target: "cliphost_gpui::updates", "Starting automatic update check");
         }
         let runtime = self.clone();
         std::thread::spawn(move || {
@@ -313,7 +389,7 @@ impl UpdateRuntime {
             };
             if automatic {
                 match &result {
-                    Ok(_) => tracing::info!(target: "cliphost_gpui::updates", "Automatic update check completed"),
+                    Ok(_) => tracing::debug!(target: "cliphost_gpui::updates", "Automatic update check completed"),
                     Err(error) => tracing::warn!(target: "cliphost_gpui::updates", %error, "Automatic update check failed"),
                 }
             }
@@ -405,9 +481,16 @@ pub(crate) fn update_exit_cancelled(error: &str) {
     }
 }
 
+pub(super) fn page_label() -> &'static str {
+    tr("关于与更新", "About & updates")
+}
+
 pub(super) fn search_schema() -> Value {
-    json!({"configLabel":tr("关于与更新", "Updates"),"fields":[
+    json!({"configLabel":page_label(),"fields":[
+        {"key":"product","label":tr("关于 EaClip", "About EaClip"),"description":"官网 官方网站 项目源码 开源 复制版本信息 website source code github copy version info"},
         {"key":"version","label":tr("版本与检查更新", "Version & updates"),"description":"EaClip update 更新 升级 新版本 发行说明 更新记录 更新历史 changelog release notes download 下载 重启 restart"},
+        {"key":"guide","label":tr("使用引导", "Getting started"),"description":"首次使用引导 欢迎页 onboarding welcome"},
+        {"key":"feedback","label":tr("反馈问题与建议", "Feedback"),"description":"问题反馈 建议 issues report bug"},
         {"key":"installPath","label":tr("程序安装位置", "App folder"),"description":"安装目录 路径 exe installation path Program Files"},
         {"key":"dataRoot","label":tr("数据位置", "Data folder"),"description":"历史 收藏 数据目录 data directory history favorites"}
     ]})
@@ -421,12 +504,11 @@ pub(super) struct UpdateSettingsPage {
     palette: Option<SettingsPalette>,
     leave_locked: bool,
     release_notes: MarkdownView,
-    check_focus: FocusHandle,
-    action_focus: FocusHandle,
-    history_focus: FocusHandle,
-    release_focus: FocusHandle,
-    install_focus: FocusHandle,
-    data_focus: FocusHandle,
+    notes: NotesDisclosure,
+    focus: HashMap<&'static str, FocusHandle>,
+    tab_order: Vec<FocusHandle>,
+    copied: Option<Task<()>>,
+    guide_error: Option<String>,
     _watch: Task<()>,
 }
 
@@ -452,7 +534,7 @@ impl UpdateSettingsPage {
                         let state = this.runtime.state.lock().unwrap();
                         let current = (
                             snapshot.as_ref().map(|s| s.phase),
-                            snapshot.as_ref().map_or(0, |s| s.downloaded_bytes),
+                            snapshot.as_ref().map(|s| (s.downloaded_bytes, s.total_bytes)),
                             snapshot.map(|s| (s.latest_version, s.release_url, s.release_notes)),
                             state.error.clone(),
                             state.busy,
@@ -477,12 +559,11 @@ impl UpdateSettingsPage {
             palette: None,
             leave_locked: false,
             release_notes: MarkdownView::default(),
-            check_focus: cx.focus_handle(),
-            action_focus: cx.focus_handle(),
-            history_focus: cx.focus_handle(),
-            release_focus: cx.focus_handle(),
-            install_focus: cx.focus_handle(),
-            data_focus: cx.focus_handle(),
+            notes: NotesDisclosure::default(),
+            focus: HashMap::new(),
+            tab_order: Vec::new(),
+            copied: None,
+            guide_error: None,
             _watch: watch,
         }
     }
@@ -503,25 +584,8 @@ impl UpdateSettingsPage {
         self.leave_locked = locked;
         cx.notify();
     }
-    pub(super) fn focus_handles(&self) -> Vec<FocusHandle> {
-        let snapshot = self.runtime.snapshot();
-        let state = self.runtime.state.lock().unwrap();
-        let mut handles = Vec::new();
-        if IN_APP_UPDATES {
-            handles.push(self.check_focus.clone());
-        }
-        if IN_APP_UPDATES && state.installable_version().is_some() {
-            handles.push(self.action_focus.clone());
-        }
-        if !self.leave_locked {
-            handles.push(self.history_focus.clone());
-            handles.extend_from_slice(self.release_notes.focus_handles());
-        }
-        if snapshot.as_ref().is_some_and(|s| s.release_url.is_some()) {
-            handles.push(self.release_focus.clone());
-        }
-        handles.extend([self.install_focus.clone(), self.data_focus.clone()]);
-        handles
+    pub(super) fn focus_handles(&self) -> &[FocusHandle] {
+        &self.tab_order
     }
     pub(super) fn diagnostics(&self) -> Value {
         let snapshot = self.runtime.snapshot();
@@ -530,23 +594,36 @@ impl UpdateSettingsPage {
             "awaitingExit":state.awaiting_exit,"error":state.error,"installAllowed":snapshot.as_ref().is_some_and(|s| s.install_allowed),
             "installPath":self.runtime.executable.parent(),"dataRoot":self.runtime.data_root})
     }
-    fn action(&mut self, action: UpdateAction, cx: &mut Context<Self>) {
+    fn activate(&mut self, action: &PageAction, cx: &mut Context<Self>) {
         if self.leave_locked {
             return;
         }
-        self.runtime.start(action, self.host.clone());
+        match action {
+            PageAction::Update(action) => self.runtime.start(*action, self.host.clone()),
+            PageAction::Link(url) => self.open_link(url),
+            PageAction::Folder(path) => {
+                let host = self.host.clone();
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let _ = host.shell_open_path(&json!({"path":path}));
+                });
+            }
+            PageAction::Notes => self.notes.expanded = !self.notes.expanded,
+            PageAction::Guide => self.guide_error = onboarding::open(self.host.clone(), false, cx).err(),
+            PageAction::CopyVersion => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(version_info()));
+                self.copied = Some(cx.spawn(async move |this, cx| {
+                    Timer::after(Duration::from_secs(2)).await;
+                    let _ = this.update(cx, |page, cx| {
+                        page.copied = None;
+                        cx.notify();
+                    });
+                }));
+            }
+        }
         cx.notify();
     }
-    fn open_path(&self, path: PathBuf) {
-        if self.leave_locked {
-            return;
-        }
-        let host = self.host.clone();
-        std::thread::spawn(move || {
-            let _ = host.shell_open_path(&json!({"path":path}));
-        });
-    }
-    fn open_release(&self, uri: &str) {
+    fn open_link(&self, uri: &str) {
         if self.leave_locked {
             return;
         }
@@ -558,63 +635,392 @@ impl UpdateSettingsPage {
             let _ = host.shell_open_uri(&json!({"uri":uri}));
         });
     }
-    fn button(
-        &self,
+
+    fn icon(&self, key: &str, size: f32, tint: gpui::Hsla) -> AnyElement {
+        svg()
+            .path(self.tokens.icons.get(key).cloned().unwrap_or_default())
+            .size(px(size))
+            .flex_none()
+            .text_color(tint)
+            .into_any_element()
+    }
+}
+
+#[derive(Default)]
+struct NotesDisclosure {
+    version: Option<String>,
+    expanded: bool,
+}
+
+impl NotesDisclosure {
+    fn sync(&mut self, version: Option<&str>, phase: UpdatePhase) {
+        // A recheck or progress tick must not override a user's choice.
+        if self.version.as_deref() != version {
+            self.version = version.map(str::to_owned);
+            self.expanded = matches!(phase, UpdatePhase::Available);
+        }
+    }
+}
+
+#[derive(Clone)]
+enum PageAction {
+    Update(UpdateAction),
+    Link(String),
+    Folder(PathBuf),
+    Notes,
+    Guide,
+    CopyVersion,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Style {
+    Primary,
+    Outline,
+    Link,
+}
+
+struct AboutView<'a, 'b> {
+    page: &'a mut UpdateSettingsPage,
+    t: &'a ThemeTokens,
+    p: SettingsPalette,
+    inner_width: f32,
+    busy: bool,
+    cx: &'a Context<'b, UpdateSettingsPage>,
+}
+
+impl AboutView<'_, '_> {
+    fn accent(&self) -> gpui::Hsla {
+        let accent = color(&self.t.accent);
+        if self.page.dark {
+            accent
+        } else {
+            css_mix(accent, gpui::black(), 0.18)
+        }
+    }
+
+    fn control(
+        &mut self,
         id: &'static str,
         label: &'static str,
-        focus: &FocusHandle,
-        enabled: bool,
-        primary: bool,
-        t: &ThemeTokens,
-        p: SettingsPalette,
-    ) -> gpui::Stateful<gpui::Div> {
-        rsx! { <div id={id} min_h={px(self.tokens.settings.control_height)} px={px(12.0)} flex_none flex items_center justify_center
-            rounded={px(7.0)} border_1 border_color={if primary { color(&t.accent) } else { p.control_border }}
-            bg={if primary { color(&t.accent) } else { p.control }} text_color={if primary {gpui::white()} else {color(&t.text)}}
-            text_size={px(12.0)} whitespace_nowrap>{label}</div> }
-            .track_focus(focus).focus(|style| style.border_color(p.focus_border))
-            .when(!enabled, |button| button.opacity(0.5))
-            .when(enabled, |button| button.cursor_pointer().hover(|style| style.bg(if primary {color(&t.accent)} else {p.control_hover})))
-    }
-    fn release_link(
-        &self, id: &'static str, label: &'static str, focus: &FocusHandle, uri: String,
-        t: &ThemeTokens, p: SettingsPalette, cx: &Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let keyboard_uri = uri.clone();
-        self.button(id, label, focus, !self.leave_locked, false, t, p)
-            .on_click(cx.listener(move |this, _, _, _| this.open_release(&uri)))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+        icon: Option<&str>,
+        style: Style,
+        action: PageAction,
+    ) -> Stateful<Div> {
+        let p = self.p;
+        let accent = self.accent();
+        let ink = match style {
+            Style::Link => accent,
+            Style::Outline => color(&self.t.text_secondary),
+            Style::Primary if self.page.dark => gpui::black(),
+            Style::Primary => gpui::white(),
+        };
+        let (bg, border, hover, pressed) = match style {
+            Style::Primary => (accent, accent, css_mix(accent, ink, 0.08), css_mix(accent, ink, 0.16)),
+            Style::Outline => (p.control, p.control_border, p.control_hover, p.selected),
+            Style::Link => {
+                (gpui::transparent_black(), gpui::transparent_black(), p.control_hover, p.selected)
+            }
+        };
+        let primary = style == Style::Primary;
+        let link = style == Style::Link;
+        let height = if link { 26.0 } else { self.page.tokens.settings.control_height };
+        let button = rsx! {
+            <div id={id} h={px(height)} flex_none flex items_center justify_center gap={px(6.0)}
+                border_1 border_color={border} bg={bg} text_color={ink} text_size={px(12.5)}
+                font_weight={FontWeight::MEDIUM} whitespace_nowrap />
+        }
+        .px(px(if link { 4.0 } else { 12.0 }))
+        .rounded(px(if link { 5.0 } else { 8.0 }))
+        .when_some(icon, |button, key| button.child(self.page.icon(key, 16.0, ink)))
+        .child(label);
+        if self.page.leave_locked || (self.busy && matches!(action, PageAction::Update(_))) {
+            return button.opacity(0.5);
+        }
+
+        // Collect only visible, enabled controls in reading order. Keep their
+        // identities stable as the updater adds and removes actions.
+        let cx = self.cx;
+        let focus = self.page.focus.entry(id).or_insert_with(|| cx.focus_handle());
+        self.page.tab_order.push(focus.clone());
+        let keyboard = action.clone();
+        let focus_border = if primary { color(&self.t.text) } else { p.focus_border };
+        button
+            .track_focus(focus)
+            .cursor_pointer()
+            .hover(move |s| {
+                let s = s.bg(hover);
+                if style == Style::Outline {
+                    s.border_color(p.control_hover_border)
+                } else {
+                    s
+                }
+            })
+            .active(move |s| s.bg(pressed))
+            .focus(move |s| s.border_color(focus_border))
+            .on_click(cx.listener(move |page, _, _, cx| page.activate(&action, cx)))
+            .on_key_down(cx.listener(move |page, event: &KeyDownEvent, window, cx| {
                 if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                     window.prevent_default();
                     cx.stop_propagation();
-                    this.open_release(&keyboard_uri);
+                    page.activate(&keyboard, cx);
                 }
             }))
     }
-    fn path_row(
+
+    fn link(&mut self, id: &'static str, label: &'static str, url: &str) -> Stateful<Div> {
+        self.control(id, label, None, Style::Link, PageAction::Link(url.into()))
+    }
+
+    fn product(&mut self) -> Div {
+        let t = self.t;
+        let p = self.p;
+        let compact = self.inner_width <= 380.0;
+        let logo_size = if compact { 50.0 } else { 64.0 };
+        let gap = if compact { 14.0 } else { 20.0 };
+        // Load the bundled color SVG at full resolution, outside the 56px icon cache.
+        #[cfg(feature = "fusion")]
+        let logo = gpui::img(gpui::ImageSource::Resource(gpui::Resource::Embedded("fusion.svg".into())))
+            .size(px(logo_size))
+            .flex_none();
+        #[cfg(not(feature = "fusion"))]
+        let logo = self.page.icon("clipboard", logo_size, self.accent());
+        let description = if cfg!(feature = "fusion") {
+            tr("剪贴板管理、截图与录屏工具", "Clipboard, screenshots & recording")
+        } else {
+            tr("剪贴板管理与跨设备互传工具", "Clipboard manager and device sharing")
+        };
+        let build = if cfg!(debug_assertions) {
+            tr("开发版", "Debug")
+        } else if !env!("CARGO_PKG_VERSION_PRE").is_empty() {
+            tr("预览版", "Preview")
+        } else {
+            tr("正式版", "Release")
+        };
+        let arch = match std::env::consts::ARCH {
+            "x86_64" => "x64",
+            "aarch64" => "ARM64",
+            arch => arch,
+        };
+        let version = format!("{} {} · {build} · {arch}", tr("版本", "Version"), env!("CARGO_PKG_VERSION"));
+        let copied = self.page.copied.is_some();
+        let copy = self
+            .control(
+                "settings-about-copy-version",
+                if copied {
+                    tr("已复制", "Copied")
+                } else if compact {
+                    tr("复制版本信息", "Copy version")
+                } else {
+                    tr("复制版本信息", "Copy version info")
+                },
+                Some(if copied { "check" } else { "copy" }),
+                Style::Outline,
+                PageAction::CopyVersion,
+            )
+            .min_w(px(if compact {
+                128.
+            } else if displayed_language() == LanguageMode::English {
+                154.
+            } else {
+                125.
+            }));
+        let actions = div()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(if compact { 6. } else { 10. }))
+            .child(copy)
+            .child(self.link("settings-about-site", tr("官方网站", "Website"), SITE_URL))
+            .child(self.link("settings-about-source", tr("项目源码", "Source code"), PROJECT_URL));
+        let info = rsx! {
+            <div min_w_0 flex flex_col gap={px(4.)}>
+                <div text_size={px(20.)} line_height={px(28.)} font_weight={FontWeight::SEMIBOLD}>{"EaClip"}</div>
+                <div text_size={px(13.)} line_height={px(20.)} text_color={color(&t.text_secondary)}>{description}</div>
+                {widgets::description(p).text_size(px(13.)).child(version)}
+            </div>
+        };
+        let header = div().w_full().min_w_0().flex().items_center().gap(px(gap)).child(logo);
+        if compact {
+            let width = self.inner_width + 2.0 * (self.page.tokens.settings.row_padding_x + 1.0);
+            // All three lines fit at the minimum window width. A definite height
+            // avoids measuring the English text at min-content width in a scroll view.
+            let info = info.flex_none().w(px(width - logo_size - gap)).whitespace_nowrap();
+            let header = header.flex_none().h(px(28. + 20. + 18. + 2. * 4.));
+            div()
+                .w(px(width))
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(header.child(info))
+                .child(actions)
+        } else {
+            header.child(info.flex_1().child(actions.mt(px(6.))))
+        }
+    }
+
+    fn row(
         &self,
-        label: &'static str,
-        path: PathBuf,
-        focus: &FocusHandle,
-        id: &'static str,
-        t: &ThemeTokens,
-        p: SettingsPalette,
-        cx: &Context<Self>,
-    ) -> AnyElement {
+        icon: &str,
+        title: &'static str,
+        detail: impl IntoElement,
+        actions: impl IntoElement,
+        stacked: bool,
+    ) -> Div {
+        let label = widgets::label_column(stacked)
+            .gap(px(3.))
+            .child(widgets::label(false, self.t).font_weight(FontWeight::MEDIUM).child(title))
+            .child(detail);
+        let content = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .when(stacked, |row| row.flex_col().items_start().gap(px(8.)))
+            .when(!stacked, |row| row.items_center().gap(px(12.)))
+            .child(label)
+            .child(actions);
+        widgets::row(false, false, &self.page.tokens.settings)
+            .py(px(12.))
+            .gap(px(12.))
+            .when(stacked, |row| row.items_start())
+            .child(self.page.icon(icon, 18., self.p.description))
+            .child(content)
+    }
+
+    fn path_row(&mut self, id: &'static str, icon: &str, label: &'static str, path: PathBuf) -> AnyElement {
         let value = display_path(&path);
-        let keyboard_path = path.clone();
-        let enabled = !self.leave_locked;
-        widgets::row(true, false, &self.tokens.settings)
-            .child(rsx! { <div text_size={px(12.0)} text_color={p.description}>{label}</div> })
-            .child(rsx! { <div min_w_0 w_full text_size={px(12.0)} line_height={relative(1.4)} text_color={color(&t.text)}>{value}</div> })
-            .child(self.button(id, tr("打开文件夹", "Open folder"), focus, enabled, false, t, p)
-                .on_click(cx.listener(move |this, _, _, _| this.open_path(path.clone())))
-                .on_key_down(cx.listener(move |this,event: &KeyDownEvent,window,cx| {
-                    if matches!(event.keystroke.key.as_str(),"enter"|"space") {
-                        window.prevent_default();cx.stop_propagation();this.open_path(keyboard_path.clone());
-                    }
-                })))
+        let button =
+            self.control(id, tr("打开文件夹", "Open folder"), None, Style::Outline, PageAction::Folder(path));
+        self.row(
+            icon,
+            label,
+            widgets::description(self.p).w_full().child(value),
+            button,
+            self.inner_width < 360.,
+        )
+        .into_any_element()
+    }
+
+    fn guide(&mut self) -> AnyElement {
+        let button = self.control(
+            "settings-about-guide",
+            tr("重新打开", "Reopen"),
+            None,
+            Style::Outline,
+            PageAction::Guide,
+        );
+        let detail = div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .child(
+                widgets::description(self.p)
+                    .child(tr("设置快捷键、隐藏和粘贴方式", "Set shortcuts, hiding and paste behavior")),
+            )
+            .children(self.page.guide_error.as_ref().map(|error| {
+                widgets::description(self.p).text_color(color(&self.t.error)).child(error.clone())
+            }));
+        self.row("layout-sidebar", tr("使用引导", "Getting started"), detail, button, self.inner_width < 320.)
             .into_any_element()
+    }
+
+    fn feedback(&mut self) -> AnyElement {
+        let button = self.control(
+            "settings-about-feedback",
+            tr("前往反馈", "Give feedback"),
+            Some("open-panel"),
+            Style::Outline,
+            PageAction::Link(FEEDBACK_URL.into()),
+        );
+        self.row(
+            "feedback",
+            tr("反馈问题与建议", "Feedback"),
+            widgets::description(self.p)
+                .child(tr("在 GitHub 上报告问题或提出建议", "Report a bug or request a feature on GitHub")),
+            button,
+            self.inner_width < 320.,
+        )
+        .into_any_element()
+    }
+}
+
+struct UpdateProgress {
+    fraction: Option<f32>,
+    label: Option<String>,
+}
+
+impl UpdateProgress {
+    fn new(phase: UpdatePhase, downloaded: u64, total: Option<u64>) -> Option<Self> {
+        let mb = downloaded as f64 / 1_048_576.0;
+        let (fraction, label) = match phase {
+            UpdatePhase::Checking => (None, None),
+            UpdatePhase::Downloading if downloaded == 0 => (
+                None,
+                Some(tr("正在连接下载源…", "Connecting to the download server…").to_string()),
+            ),
+            UpdatePhase::Downloading => match total.filter(|&size| size > 0) {
+                Some(size) => {
+                    let fraction = downloaded.min(size) as f32 / size as f32;
+                    let percent = u128::from(downloaded.min(size)) * 100 / u128::from(size);
+                    let total_mb = size as f64 / 1_048_576.0;
+                    (
+                        Some(fraction),
+                        Some(format!("{percent}% · {mb:.1} / {total_mb:.1} MB")),
+                    )
+                }
+                None => (
+                    None,
+                    Some(format!("{} {mb:.1} MB", tr("已下载", "Downloaded"))),
+                ),
+            },
+            UpdatePhase::Verifying => (
+                Some(1.0),
+                Some(format!(
+                    "{} · {mb:.1} MB",
+                    tr("下载完成", "Download complete")
+                )),
+            ),
+            _ => return None,
+        };
+        Some(Self { fraction, label })
+    }
+
+    fn render(self, width: f32, t: &ThemeTokens, p: SettingsPalette) -> gpui::Div {
+        use gpui::{Animation, AnimationExt};
+
+        let height = 6.0;
+        let track = rsx! {
+            <div relative flex_none w={px(width)} h={px(height)} rounded_full bg={p.control_border} />
+        };
+        let fill = rsx! {
+            <div absolute left={px(0.0)} top={px(0.0)} h={px(height)} rounded_full bg={color(&t.accent)} />
+        };
+        let track = if let Some(fraction) = self.fraction {
+            // Even the first small chunk should paint a visible dot.
+            let filled = (width * fraction).max(height).min(width);
+            track.child(fill.w(px(filled)))
+        } else {
+            let segment = width * 0.25;
+            let travel = width - segment;
+            let fill = fill.w(px(segment));
+            if motion::reduced_motion() {
+                track.child(fill.left(px(travel / 2.0)))
+            } else {
+                track.child(fill.with_animation(
+                    "settings-update-pending",
+                    Animation::new(Duration::from_millis(1800))
+                        .repeat()
+                        .with_easing(gpui::bounce(gpui::ease_in_out)),
+                    move |fill, delta| fill.left(px(travel * delta)),
+                ))
+            }
+        };
+        rsx! {
+            <div flex flex_col flex_none gap={px(6.0)} text_size={px(12.0)} text_color={p.description}>
+                {track}
+            </div>
+        }.children(self.label)
     }
 }
 
@@ -623,7 +1029,7 @@ fn phase_label(phase: UpdatePhase) -> &'static str {
         UpdatePhase::Idle => tr("手动检查可用的新版本。", "Check for a new version."),
         UpdatePhase::Checking => tr("正在检查更新…", "Checking…"),
         UpdatePhase::Available => tr("发现新版本", "Update available"),
-        UpdatePhase::UpToDate => tr("当前已是最新版本", "You're up to date"),
+        UpdatePhase::UpToDate => tr("已是最新版本", "You're up to date"),
         UpdatePhase::Downloading => tr("正在下载更新…", "Downloading…"),
         UpdatePhase::Verifying => tr("正在校验更新包…", "Verifying…"),
         UpdatePhase::Ready => tr("更新已就绪", "Update ready"),
@@ -647,10 +1053,188 @@ fn display_path(path: &std::path::Path) -> String {
 fn service_message(message: &str) -> String {
     match message {
         "当前为开发或隔离实例，可检查版本；请在正式安装版中更新。" => tr(
-            "当前为开发或隔离实例，可检查版本；请在正式安装版中更新。",
-            "This is a development or isolated build. You can check for updates; use the installed release to update.",
+            "当前实例只能检查版本，请在正式安装版中更新。",
+            "This build can check for updates. Use the installed release to update.",
         ).to_string(),
         _ => message.to_string(),
+    }
+}
+
+fn update_status(snapshot: Option<&UpdateSnapshot>, error: bool, awaiting_exit: bool) -> String {
+    if awaiting_exit {
+        return phase_label(UpdatePhase::Installing).into();
+    }
+    if error {
+        let status = phase_label(UpdatePhase::Error);
+        return match snapshot.and_then(|s| s.latest_version.as_deref().filter(|v| *v != s.current_version)) {
+            Some(version) => format!("{status} · {} {version}", tr("目标版本", "Target version")),
+            None => status.to_owned(),
+        };
+    }
+    let Some(snapshot) = snapshot else {
+        return tr("正在准备更新服务…", "Preparing update service…").into();
+    };
+    if snapshot.phase == UpdatePhase::Idle {
+        if !snapshot.message.is_empty() && snapshot.message != "点击检查更新。" {
+            return service_message(&snapshot.message);
+        }
+        let hours = schedule::CHECK_INTERVAL.as_secs() / 3600;
+        return match displayed_language() {
+            LanguageMode::English => format!("Checks at startup and every {hours} hours."),
+            _ => format!("启动时自动检查更新，之后每 {hours} 小时检查一次。"),
+        };
+    }
+    let status = phase_label(snapshot.phase);
+    match (&snapshot.latest_version, snapshot.phase) {
+        (Some(version), UpdatePhase::Available) => format!("{status} {version}"),
+        (Some(version), UpdatePhase::Downloading | UpdatePhase::Verifying | UpdatePhase::Ready) => {
+            format!("{status} · {version}")
+        }
+        _ => status.to_owned(),
+    }
+}
+
+impl AboutView<'_, '_> {
+    fn updates(
+        &mut self,
+        snapshot: Option<&UpdateSnapshot>,
+        installable: bool,
+        awaiting_exit: bool,
+        error: Option<String>,
+        window: &Window,
+    ) -> AnyElement {
+        let p = self.p;
+        let t = self.t;
+        if !IN_APP_UPDATES {
+            // Only rendered controls register a tab stop. Keep the changelog
+            // accessible without exposing a Windows check or install action.
+            let history = self.link("settings-update-history", tr("更新记录", "Update history"), CHANGELOG_URL);
+            return self.row(
+                "cloud-download",
+                tr("软件更新", "Software updates"),
+                widgets::description(p).child(tr(
+                    "macOS 版暂不支持应用内更新。",
+                    "In-app updates are not yet available on macOS.",
+                )),
+                history,
+                self.inner_width < 390.,
+            ).into_any_element();
+        }
+        let phase = snapshot.map_or(UpdatePhase::Idle, |s| s.phase);
+        let failed = error.is_some() || phase == UpdatePhase::Error;
+        let status = update_status(snapshot, failed, awaiting_exit);
+        let status_color = if failed { color(&t.error) } else { p.description };
+        let detail = widgets::description(p)
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .text_color(status_color)
+            .when(!failed && !awaiting_exit && phase == UpdatePhase::UpToDate, |row| {
+                row.child(self.page.icon("check", 16., self.accent()))
+            })
+            .child(div().flex_1().min_w_0().child(status));
+        let check = self.control(
+            "settings-update-check",
+            if failed { tr("重试检查", "Retry check") } else { tr("检查更新", "Check for updates") },
+            Some("refresh"),
+            if installable { Style::Outline } else { Style::Primary },
+            PageAction::Update(UpdateAction::Check),
+        );
+        let mut actions = div().min_w_0().flex().flex_wrap().items_center().gap(px(8.)).child(check);
+        if installable {
+            actions = actions.child(self.control(
+                "settings-update-apply",
+                tr("更新并重启", "Update & restart"),
+                Some("cloud-download"),
+                Style::Primary,
+                PageAction::Update(UpdateAction::Apply),
+            ));
+        }
+        let stacked = self.inner_width < if installable { 570. } else { 390. };
+        let summary =
+            self.row("cloud-download", tr("软件更新", "Software updates"), detail, actions, stacked);
+        let mut extra = div().w_full().min_w_0().flex().flex_col().gap(px(8.));
+        if let Some(progress) =
+            snapshot.and_then(|s| UpdateProgress::new(s.phase, s.downloaded_bytes, s.total_bytes))
+        {
+            extra = extra.child(progress.render(self.inner_width, t, p));
+        }
+        if let Some(error) = error {
+            extra = extra.child(widgets::description(p).w_full().text_color(color(&t.error)).child(error));
+        }
+        if snapshot.is_some_and(|s| !s.install_allowed && s.phase != UpdatePhase::Idle) {
+            extra = extra.child(widgets::description(p).child(tr(
+                "当前实例只能检查版本，请在正式安装版中更新。",
+                "This instance can only check for updates. Use the installed release to update.",
+            )));
+        }
+
+        let mut links = div().min_w_0().flex().flex_wrap().items_center().gap(px(8.)).child(self.link(
+            "settings-update-history",
+            tr("更新记录", "Update history"),
+            CHANGELOG_URL,
+        ));
+        if let Some(url) = snapshot.and_then(|s| s.release_url.as_deref()).and_then(https_link) {
+            links =
+                links.child(self.link("settings-update-release-notes", tr("查看原文", "View release"), &url));
+        }
+        if !self.page.release_notes.is_empty() {
+            let expanded = self.page.notes.expanded;
+            let toggle = self.control(
+                "settings-update-toggle-notes",
+                if expanded {
+                    tr("收起更新说明", "Hide release notes")
+                } else {
+                    tr("展开更新说明", "Show release notes")
+                },
+                Some(if expanded { "chevron-down" } else { "chevron-right" }),
+                Style::Link,
+                PageAction::Notes,
+            );
+            links = links.child(toggle);
+        }
+        // Align links with the labels, while giving long notes the full card width.
+        extra = extra.child(links.ml(px(25.)));
+        if !self.page.release_notes.is_empty() && self.page.notes.expanded {
+            if !self.page.leave_locked {
+                self.page.tab_order.extend_from_slice(self.page.release_notes.focus_handles());
+            }
+            let page = self.cx.weak_entity();
+            let notes = self.page.release_notes.render(
+                "settings-update-markdown",
+                MarkdownPalette {
+                    text: color(&t.text_secondary),
+                    heading: color(&t.text),
+                    link: self.accent(),
+                    border: p.row_border,
+                    code_background: p.control,
+                    focus_background: p.control_hover,
+                },
+                window,
+                (!self.page.leave_locked).then_some(move |url: &str, cx: &mut App| {
+                    let _ = page.update(cx, |this, _| this.open_link(url));
+                }),
+            );
+            // A definite width keeps Markdown wrapping stable during intrinsic layout.
+            extra = extra.child(
+                div()
+                    .w(px(self.inner_width))
+                    .min_w_0()
+                    .border_t_1()
+                    .border_color(p.row_border)
+                    .py(px(10.))
+                    .child(notes),
+            );
+        }
+        let rows = div().w_full().min_w_0().flex().flex_col().child(summary.pb(px(4.))).child(
+            widgets::row(true, false, &self.page.tokens.settings)
+                .min_h(px(0.))
+                .pt(px(0.))
+                .pb(px(10.))
+                .child(extra),
+        );
+        rows.into_any_element()
     }
 }
 
@@ -662,216 +1246,68 @@ impl Render for UpdateSettingsPage {
         let p = self.palette.unwrap_or_else(|| SettingsPalette::new(t));
         let snapshot = self.runtime.snapshot();
         let state = self.runtime.state.lock().unwrap();
-        let busy = state.busy || state.awaiting_exit || self.leave_locked;
+        let busy = state.busy || state.awaiting_exit;
         let error = state.error.clone();
-        let available = state.installable_version().is_some();
+        let installable =
+            state.installable_version().is_some() && snapshot.as_ref().is_some_and(|s| s.install_allowed);
         let awaiting_exit = state.awaiting_exit;
         drop(state);
-        let install_allowed = snapshot.as_ref().is_some_and(|s| s.install_allowed);
-        let phase = snapshot.as_ref().map_or(UpdatePhase::Idle, |s| s.phase);
-        let status = if !IN_APP_UPDATES {
-            tr("macOS 版暂不支持应用内更新。", "In-app updates are not yet available on macOS.")
-        } else if awaiting_exit {
-            tr("正在保存并重启更新…", "Saving and restarting to update…")
-        } else if error.is_some() {
+
+        self.release_notes
+            .set_source(snapshot.as_ref().and_then(|s| s.release_notes.as_deref()).unwrap_or_default(), cx);
+        if let Some(snapshot) = &snapshot {
+            self.notes.sync(snapshot.latest_version.as_deref(), snapshot.phase);
+        }
+        let install_path = snapshot.as_ref().map(|s| s.install_path.clone()).unwrap_or_else(|| {
+            self.runtime.executable.parent().unwrap_or(&self.runtime.executable).to_path_buf()
+        });
+        let data_root = self.runtime.data_root.clone();
+        let viewport = f32::from(window.viewport_size().width);
+        // Text and progress stay bounded even on a wide workspace. The containing
+        // column is also used in search, where results are limited to this width.
+        let inner_width = widgets::row_width(viewport, s);
+        self.tab_order.clear();
+        let mut view = AboutView { page: self, t, p, inner_width, busy, cx };
+        let product = view.product();
+        let updates = view.updates(snapshot.as_ref(), installable, awaiting_exit, error, window);
+        let support = widgets::card([updates, view.guide(), view.feedback()], s, p);
+        let note = if IN_APP_UPDATES {
             tr(
-                "更新未完成，可以重试。",
-                "The update did not finish. You can retry.",
+                "更新不会更改历史、收藏和设置的存放位置。",
+                "Your history, favorites and settings stay in the same folder after updates.",
             )
-        } else if snapshot.is_none() {
-            tr("正在准备更新服务…", "Preparing update service…")
         } else {
-            phase_label(phase)
+            tr("历史、收藏与设置保存在数据文件夹中。", "History, favorites and settings are stored in the data folder.")
         };
-        let mut card = rsx! { <div w_full min_w_0 flex_none flex flex_col gap={px(12.0)} p={px(s.row_padding_x)}
-            rounded={px(s.card_radius)} border_1 border_color={p.card_border} bg={p.card}>
-            <div flex flex_wrap items_center gap={px(8.0)}>
-                <div text_size={px(16.0)} font_weight={FontWeight::SEMIBOLD}>{"EaClip"}</div>
-                <div text_size={px(12.0)} text_color={p.description}>{format!("{} {}{}", tr("当前版本", "Version"), env!("CARGO_PKG_VERSION"), if cfg!(debug_assertions) { " · Debug" } else { "" })}</div>
-            </div>
-            <div text_size={px(13.0)} line_height={relative(1.45)} text_color={color(&t.text)}>{status}</div>
-        </div> };
-        if let Some(latest) = snapshot.as_ref().and_then(|s| s.latest_version.as_ref()) {
-            if !matches!(phase, UpdatePhase::UpToDate) {
-                card = card.child(rsx! { <div text_size={px(12.0)} text_color={p.description}>{format!("{} {latest}",tr("新版本", "New version"))}</div> });
-            }
-        }
-        if matches!(phase, UpdatePhase::Downloading | UpdatePhase::Verifying) {
-            let downloaded = snapshot.as_ref().map_or(0, |s| s.downloaded_bytes);
-            let total = snapshot.as_ref().and_then(|s| s.total_bytes);
-            let progress = total
-                .filter(|total| *total > 0)
-                .map(|total| (downloaded as f32 / total as f32).clamp(0.0, 1.0));
-            let progress_text = total.filter(|total| *total > 0).map_or_else(
-                || format!("{:.1} MB", downloaded as f64 / 1_048_576.0),
-                |total| {
-                    format!(
-                        "{:.0}% · {:.1} / {:.1} MB",
-                        progress.unwrap_or(0.0) * 100.0,
-                        downloaded as f64 / 1_048_576.0,
-                        total as f64 / 1_048_576.0
-                    )
-                },
-            );
-            card = card.child(rsx! { <div h={px(4.0)} w_full rounded_full overflow_hidden bg={p.control} /> }
-                .child(div().h_full().w(relative(progress.unwrap_or(0.12))).bg(color(&t.accent)).rounded_full()))
-                .child(rsx! { <div text_size={px(12.0)} text_color={p.description}>{progress_text}</div> });
-        }
-        let mut buttons = rsx! { <div flex flex_wrap items_center gap={px(8.0)} /> }.children(IN_APP_UPDATES.then(|| {
-            self.button(
-                "settings-update-check",
-                if error.is_some() {
-                    tr("重试检查", "Retry check")
-                } else {
-                    tr("检查更新", "Check updates")
-                },
-                &self.check_focus,
-                !busy,
-                false,
-                t,
-                p,
-            )
-            .when(!busy, |button| {
-                button
-                    .on_click(cx.listener(|this, _, _, cx| this.action(UpdateAction::Check, cx)))
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                            this.action(UpdateAction::Check, cx);
-                        }
-                    }))
-            })
-        }));
-        if IN_APP_UPDATES && available {
-            let action = UpdateAction::Apply;
-            buttons = buttons.child(
-                self.button(
-                    "settings-update-apply",
-                    tr("更新并重启", "Update & restart"),
-                    &self.action_focus,
-                    !busy && install_allowed,
-                    true,
-                    t,
-                    p,
-                )
-                .when(!busy && install_allowed, |button| {
-                    button
-                        .on_click(cx.listener(move |this, _, _, cx| this.action(action, cx)))
-                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                window.prevent_default();
-                                cx.stop_propagation();
-                                this.action(action, cx);
-                            }
-                        }))
-                }),
-            );
-        }
-        buttons = buttons.child(self.release_link(
-            "settings-update-history", tr("更新记录 ↗", "Update history ↗"),
-            &self.history_focus, crate::management::CHANGELOG_URL.to_string(), t, p, cx,
-        ));
-        card = card.child(buttons);
-        if let Some(error) = error {
-            card = card.child(rsx! { <div min_w_0 text_size={px(12.0)} line_height={relative(1.45)} text_color={color(&t.error)}>{error}</div> });
-        }
-        if let Some(message) = snapshot
-            .as_ref()
-            .filter(|snapshot| snapshot.phase == UpdatePhase::Idle)
-            .map(|snapshot| snapshot.message.as_str())
-            .filter(|message| {
-                !message.is_empty() && *message != "点击检查更新。" && *message != status
-            })
-        {
-            card = card.child(widgets::note(service_message(message), p));
-        }
-        if snapshot.is_some() && !install_allowed && phase != UpdatePhase::Idle {
-            card = card.child(widgets::note(tr("当前为开发或非标准安装位置，可以检查更新；请从正式安装版完成软件更新。", "This is a development build or a nonstandard location. You can check for updates; install updates from the installed release."),p));
-        }
-        self.release_notes.set_source(
-            snapshot
-                .as_ref()
-                .and_then(|s| s.release_notes.as_deref())
-                .unwrap_or_default(),
-            cx,
-        );
-        if !self.release_notes.is_empty() {
-            let page = cx.weak_entity();
-            let notes = self.release_notes.render(
-                "settings-update-markdown",
-                MarkdownPalette {
-                    text: p.description,
-                    heading: color(&t.text),
-                    link: color(&t.accent),
-                    border: p.row_border,
-                    code_background: p.control,
-                    focus_background: p.control_hover,
-                },
-                window,
-                (!self.leave_locked).then_some(move |url: &str, cx: &mut App| {
-                    let _ = page.update(cx, |this, _| this.open_release(url));
-                }),
-            );
-            // Measure Markdown against the card interior even while the parent
-            // column is resolving its percentage width and maximum width.
-            let notes_width = widgets::row_width(f32::from(window.viewport_size().width), s);
-            card = card.child(rsx! { <div w={px(notes_width)} min_w_0 flex flex_col gap={px(6.0)} border_t_1 border_color={p.row_border} pt={px(12.0)}>
-                <div text_size={px(12.0)} font_weight={FontWeight::MEDIUM}>{tr("更新说明", "Release notes")}</div>
-                {notes}
-            </div> });
-        }
-        if let Some(uri) = snapshot.as_ref().and_then(|s| s.release_url.clone()) {
-            card = card.child(self.release_link(
-                "settings-update-release-notes", tr("原始发布说明 ↗", "Original release notes ↗"),
-                &self.release_focus, uri, t, p, cx,
-            ));
-        }
-        let install_path = snapshot
-            .as_ref()
-            .map(|s| s.install_path.clone())
-            .unwrap_or_else(|| {
-                self.runtime
-                    .executable
-                    .parent()
-                    .unwrap_or(&self.runtime.executable)
-                    .to_path_buf()
-            });
         let paths = widgets::card(
             [
-                self.path_row(
+                view.path_row(
+                    "settings-update-install-folder",
+                    "desktop",
                     tr("程序安装位置", "App folder"),
                     install_path,
-                    &self.install_focus,
-                    "settings-update-install-folder",
-                    t,
-                    p,
-                    cx,
                 ),
-                self.path_row(
-                    tr("数据位置", "Data folder"),
-                    self.runtime.data_root.clone(),
-                    &self.data_focus,
+                view.path_row(
                     "settings-update-data-folder",
-                    t,
-                    p,
-                    cx,
+                    "folder-open",
+                    tr("数据位置", "Data folder"),
+                    data_root,
                 ),
             ],
             s,
             p,
         );
-        let note = if IN_APP_UPDATES {
-            tr("更新替换程序文件，历史、收藏与设置保留在原数据位置。", "Updates replace application files. History, favorites and settings stay in the current data folder.")
-        } else {
-            tr("历史、收藏与设置保存在数据文件夹中。", "History, favorites and settings are stored in the data folder.")
-        };
-        rsx! { <div w_full min_w_0 flex_none flex flex_col gap={px(20.0)} text_color={color(&t.text)}>
-            {card}
-            <div flex flex_col gap={px(8.0)}>
-                {paths}
-                {widgets::note(note, p)}
+        rsx! {
+            <div w_full min_w_0 flex_none flex flex_col gap={px(20.)} text_color={color(&t.text)}>
+                <div text_size={px(s.page_title_font_size)} line_height={px(32.)} font_weight={FontWeight::SEMIBOLD}>
+                    {page_label()}
+                </div>
+                {product}
+                {support}
+                {widgets::section(tr("文件位置", "File locations"), s, t)
+                    .child(paths)
+                    .child(widgets::note(note, p).w_full())}
             </div>
-        </div> }
+        }
     }
 }

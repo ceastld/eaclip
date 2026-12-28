@@ -45,6 +45,7 @@ mod fixture {
         behavior: bool,
         english: bool,
         choice: Option<String>,
+        tab_style: Option<String>,
         custom: bool,
         context_menu_layout: bool,
         return_top: bool,
@@ -67,6 +68,7 @@ mod fixture {
                 behavior: false,
                 english: false,
                 choice: None,
+                tab_style: None,
                 custom: false,
                 context_menu_layout: false,
                 return_top: false,
@@ -108,6 +110,13 @@ mod fixture {
                             Some("en") => true,
                             _ => bail!("--lang requires zh or en"),
                         };
+                    }
+                    "--tab-style" => {
+                        let style = args.next().context("--tab-style requires default, iconText or icons")?;
+                        if !matches!(style.as_str(), "default" | "iconText" | "icons") {
+                            bail!("--tab-style requires default, iconText or icons");
+                        }
+                        options.tab_style = Some(style);
                     }
                     "--choice" => {
                         options.choice = Some(match args.next().as_deref() {
@@ -162,6 +171,7 @@ mod fixture {
                     }
                     "--help" | "-h" => {
                         println!("list_settings_visual --theme dark|light --width 420 --height 560 [--behavior] [--custom] [--favorite-feedback root|nested|undone [--hold-favorite-feedback]] [--context-menu-layout --appearance standard|simple|custom-all|custom-empty] [--report <repository .tmp/report.json>] [--exit-after-ms 10000]");
+                        println!("--tab-style default|iconText|icons selects the clipboard tab layout for --context-menu-layout.");
                         println!("--font-size PX sets the list font through the disposable clipboard settings form.");
                         println!("--favorite-feedback seeds the production feedback bubble over fixed rows instead of opening list settings.");
                         println!("--hold-favorite-feedback explicitly freezes that fixture bubble for static capture; without it production expiry remains active.");
@@ -177,6 +187,9 @@ mod fixture {
             }
             if options.hold_favorite_feedback && options.favorite_feedback.is_none() {
                 bail!("--hold-favorite-feedback requires --favorite-feedback");
+            }
+            if options.tab_style.is_some() && (!options.context_menu_layout || options.phrase_view.is_some()) {
+                bail!("--tab-style requires --context-menu-layout without a favorites view");
             }
             if options.appearance.is_some() && !options.context_menu_layout {
                 bail!("--appearance requires --context-menu-layout");
@@ -438,6 +451,13 @@ mod fixture {
         cliphost_core::force_headless(true);
         set_language(if options.english { LanguageMode::English } else { LanguageMode::Chinese });
         let host = Arc::new(HostState::open(paths.clone(), 29065).map_err(|error| anyhow!(error))?);
+        if let Some(style) = options.tab_style.as_deref() {
+            host.settings_form_update(&json!({"configId":"clip","values":{"ClipListTabMode":style}}))
+                .map_err(anyhow::Error::msg)?;
+            if host.config_get()["clipListTabMode"].as_str() != Some(style) {
+                bail!("ClipListTabMode did not round-trip through the disposable settings form");
+            }
+        }
         if let Some(size) = options.font_size {
             host.settings_form_update(&json!({"configId":"clip","values":{"ClipListFontSizePx":size}}))
                 .map_err(anyhow::Error::msg)?;
@@ -506,7 +526,9 @@ mod fixture {
             let feedback_for_view = options.favorite_feedback.clone();
             let appearance = options.appearance.clone().unwrap_or_else(|| "standard".into());
             let mut layout_configuration = menu_layout_configuration(&appearance);
-            layout_configuration["clipListFontSizePx"] = host.config_get()["clipListFontSizePx"].clone();
+            let config = host.config_get();
+            layout_configuration["clipListFontSizePx"] = config["clipListFontSizePx"].clone();
+            layout_configuration["clipListTabMode"] = config["clipListTabMode"].clone();
             let handle = cx.open_window(WindowOptions { titlebar: None,
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(60.0),px(80.0)),size(px(options.width),px(options.height))))),
                 focus:false,show:false,window_min_size:Some(size(px(300.0),px(250.0))),..Default::default()
@@ -621,6 +643,7 @@ mod fixture {
                             "dataRoot":paths.data_root,"output":root,"report":report,"theme":if options.dark{"dark"}else{"light"},
                             "width":options.width,"height":options.height,"behavior":options.behavior,"custom":options.custom,
                             "language":if options.english {"en"} else {"zh"},"choice":options.choice,"choiceOpened":choice_opened_at.is_some(),
+                            "clipListTabMode":config["clipListTabMode"],
                             "phraseView":options.phrase_view, "favoriteFeedbackScenario":options.favorite_feedback,
                             "favoriteFeedbackHeld":options.hold_favorite_feedback,
                             "contextMenuLayout":if options.context_menu_layout { layout_probe.report(&appearance) } else { Value::Null },

@@ -10,6 +10,18 @@ Windows GPUI 主界面的首页提供登录和退出。登录后可发现同账�
 - [本机保存](../crates/cliphost-core/src/alinko/vault.rs) 使用 Windows 当前用户 DPAPI，将会话原子写入 `%LOCALAPPDATA%\Alinko\BetterClip\<数据目录摘要>.session`。不同数据目录使用独立的文件和保护上下文。不要把这些文件纳入数据迁移、备份或跨设备同步。
 - 有效会话在启动时直接恢复。临近过期的会话在恢复或请求授权时续期。没有常驻的账号轮询。网络不可用时保留加密会话，失效或身份不一致时停止使用。退出先清除本机凭据，再尝试撤销此应用的授权。
 
+## 授权登录明细
+
+Alinko 主站在向 EaClip 返回授权码时登记本次登录。账号中心和管理员的单个账号详情显示最近 50 次授权的浏览器和系统、IP、北京时间及登录方式。同一设备重复授权会产生多条明细。主站只看到授权过程，无法据此判断桌面端是否收到回调或仍然在线。会话恢复、令牌续期和下方的设备登记均不追加明细。
+
+## 登录设备统计
+
+[登记任务](../crates/cliphost-core/src/alinko/login_device.rs)在登录成功或启动时恢复有效会话后执行。它独立于设备发现、剪贴板同步和收藏同步开关。退出或换号会取消待发送的请求和重试。网络错误、限流和服务暂不可用时退避重试，最长间隔 15 分钟。登记成功后不再轮询，令牌续期也不会重复登记。登记失败不阻塞登录。
+
+首次使用时，在 `%LOCALAPPDATA%\Alinko\BetterClip\login-device.v1` 原子创建 32 字节随机值，退出时保留。不同数据目录共用这个文件，勿随数据迁移或同步。客户端用该随机值和账号的 `Identity::storage_key()` 生成仅用于 EaClip 登录登记的 BLAKE3 摘要。切换 Windows 用户或清除该文件会产生新的设备记录。
+
+桌面端携带 EaClip 访问令牌向 `https://account.alinko.cc/betterclip/v1/favorites/device-login` POST 仅含 `deviceId` 的 JSON 对象，值为 64 位小写十六进制摘要。无需申请收藏授权。Alinko 服务从令牌确定账号，按账号和设备摘要去重，记录服务器首次、最近登记时间。管理员在账号管理页查看累计设备数。离线或退出不扣减，旧版客户端升级并恢复登录后才会登记。
+
 ## 同账号设备发现
 
 - [目录客户端](../crates/cliphost-core/src/alinko/devices.rs)只访问固定地址 `https://account.alinko.cc/betterclip/v1/devices`。每个在线实例使用独立的临时 X25519 密钥和会话标识。目录服务从有效的 EaClip 访问令牌确定账号，按账号隔离在线公钥和每个收件人的加密连接资料。单次长轮询最多 90 秒，成员变化立即返回，失败后退避重连。服务端只保留内存状态。
@@ -39,7 +51,7 @@ Windows GPUI 主界面的首页提供登录和退出。登录后可发现同账�
 
 编辑器和收藏服务随 Alinko 主站发布。登录、注册使用主站账号中心。令牌签发、校验、撤销和桌面同步接口继续使用账号服务域名。
 
-在 `host/` 运行以下命令验证本地合并和真实 HTTP 回环。回环测试需要将 `ALINKO_FAVORITES_DIR` 设置为 Alinko 主站检出目录下 `services/favorites` 的绝对路径，使用 Node.js 22 和临时签名、内存数据库。只测试本机逻辑时可省略 `--include-ignored`。
+在 `host/` 运行以下命令验证本地合并、设备登记及收藏同步的 HTTP 回环。回环测试需要将 `ALINKO_FAVORITES_DIR` 设置为 Alinko 主站检出目录下 `services/favorites` 的绝对路径，使用 Node.js 22 和临时签名、内存数据库。只测试本机逻辑时可省略 `--include-ignored`。
 
 ```powershell
 rustup run 1.91.0 cargo test --locked -p cliphost-core --lib -- account_favorites webdav_favorites:: --include-ignored --test-threads=1

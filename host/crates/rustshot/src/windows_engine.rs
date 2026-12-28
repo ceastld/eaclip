@@ -127,6 +127,7 @@ mod image_webp_encode;
 mod input_overlay;
 mod interaction;
 mod last_region;
+mod region_stitch;
 mod launch_feedback;
 mod library;
 mod live_capture;

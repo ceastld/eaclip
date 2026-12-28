@@ -10,7 +10,7 @@ pub(super) struct Surface {
     size: (i32, i32),
     pixels: usize,
     frame: Vec<[u8; 4]>,
-    frame_style: Option<(i32, i32, u64, bool)>,
+    frame_style: Option<(i32, i32, u64, bool, Option<[i32; 4]>)>,
     font: HFONT,
     original_font: HGDIOBJ,
     font_px: i32,
@@ -136,12 +136,13 @@ impl Surface {
         px: i32,
         scale: f64,
         dark: bool,
+        image: Option<[i32; 4]>,
     ) -> Result<HDC, &'static str> {
         let dc = self.prepare(width, height, px)?;
-        let style = (width, height, scale.to_bits(), dark);
+        let style = (width, height, scale.to_bits(), dark, image);
         if self.frame_style != Some(style) {
             self.frame.resize(width as usize * height as usize, [0; 4]);
-            super::style::draw_frame(width, height, scale, dark, &mut self.frame);
+            super::style::draw_frame(width, height, scale, dark, image, &mut self.frame);
             self.frame_style = Some(style);
         }
         // The allocated DIB may be larger than the current tooltip. Its row
@@ -173,6 +174,15 @@ impl Surface {
             let row = &mut pixels[y as usize * self.size.0 as usize..][..self.size.0 as usize];
             for pixel in &mut row[left..right] { pixel[3] = 255; }
         }
+    }
+
+    /// Called only after finish_content has flushed pending GDI operations.
+    pub unsafe fn draw_actions(&mut self, strip: &super::actions::ActionStrip, dark: bool) {
+        let stride = self.size.0 as usize;
+        let pixels = std::slice::from_raw_parts_mut(
+            self.pixels as *mut [u8; 4], stride * self.size.1 as usize,
+        );
+        strip.draw(pixels, stride, dark);
     }
 
     /// Overlay an antialiased capsule after `finish_content` (GDI flushed).

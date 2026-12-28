@@ -169,11 +169,13 @@ jobs:
           print("Chinese search passed. Desktop rendering and general pasteboard access remain untested.")
           PY
 
-      - name: Test deduplication, data roots and foreground window selection
+      - name: Test deduplication, Mac clipboard, data roots and Windows-only Quicker launch restriction
         if: ${{ !cancelled() && steps.core.outcome == 'success' }}
         run: |
-          cargo test --locked -p cliphost-core --lib -- clip_dedupe::tests:: active_window::tests:: macos_ clipboard_payload::macos::tests:: | tee "$RUNNER_TEMP/core-tests.txt"
-          grep -F 'test clip_dedupe::tests::' "$RUNNER_TEMP/core-tests.txt"
+          launch_test=quicker_action::tests::non_windows_quicker_launch_is_unavailable
+          cargo test --locked -p cliphost-core --lib -- clip_dedupe::tests:: active_window::tests:: macos_ clipboard_payload::macos::tests:: "$launch_test" | tee "$RUNNER_TEMP/core-tests.txt"
+          grep -E '^test clip_dedupe::tests::.* \.\.\. ok$' "$RUNNER_TEMP/core-tests.txt"
+          grep -Fx "test $launch_test ... ok" "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_bootstrap_protects_the_entire_application_bundle ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_library_claim_blocks_a_second_process_and_releases_on_exit ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_private_pasteboard_filters_sensitive_stale_and_oversized_text ... ok' "$RUNNER_TEMP/core-tests.txt"

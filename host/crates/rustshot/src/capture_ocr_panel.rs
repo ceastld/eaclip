@@ -778,7 +778,7 @@ impl CaptureView {
         }
         let projection = self.ocr_projection(window)?;
         if self.image_canvas.is_some() {
-            return Some(projection.client_work(92., 8.));
+            return Some(projection.client_work(crate::toolbar_layout::IMAGE_HEADER + 8., crate::toolbar_layout::IMAGE_FOOTER + 8.));
         }
         let scale = window.scale_factor();
         let monitor = self.ui_monitor(self.toolbar_monitor);

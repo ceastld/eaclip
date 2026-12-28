@@ -44,7 +44,14 @@ fn selected_action<'a>(actions: &'a [Value], selected: Option<&str>) -> Option<&
         .or_else(|| actions.first())
 }
 
+fn windows_only(action: &Value) -> bool {
+    !cfg!(windows) && action["type"] == "QuickerAction"
+}
+
 fn execute_event(action: &Value) -> Option<TextActionLauncherEvent> {
+    if windows_only(action) {
+        return None;
+    }
     let id = action["id"].as_str()?.to_string();
     let rule_token = action["ruleToken"].as_str()?.to_string();
     (!id.is_empty() && !rule_token.is_empty())
@@ -795,6 +802,7 @@ impl Render for TextActionLauncher {
             flex items_center gap={px(8.0)} border_t_1 border_color={color(&theme.border)} bg={color(&theme.surface)}>
             {manage}<div flex_1 min_w_0 />
         </div> };
+        let unsupported = selected.as_ref().is_some_and(windows_only);
         if let Some(action) = selected {
             if !self.preview_open {
                 footer = footer.child(
@@ -806,12 +814,17 @@ impl Render for TextActionLauncher {
                     .on_click(cx.listener(|this, _, window, cx| this.open_preview(window, cx))),
                 );
             }
-            footer = footer.child(
-                self.button("text-launcher-apply", apply_label(&action), true)
-                    .on_click(cx.listener(|this, _, _, cx| this.execute(cx))),
-            );
+            if !unsupported {
+                footer = footer.child(
+                    self.button("text-launcher-apply", apply_label(&action), true)
+                        .on_click(cx.listener(|this, _, _, cx| this.execute(cx))),
+                );
+            }
         }
         let message = self.message.clone().unwrap_or_else(|| {
+            if unsupported {
+                return tr("仅 Windows 支持运行 Quicker 动作。", "Quicker actions run on Windows only.").into();
+            }
             tr(
                 "↑↓ 选择 · Enter 使用 · Esc 关闭",
                 "↑↓ Select · Enter Use · Esc Close",
@@ -857,5 +870,7 @@ mod tests {
         );
         assert!(execute_event(&json!({"id":"3"})).is_none());
         assert!(execute_event(&json!({"id":"3","ruleToken":""})).is_none());
+        let quicker = json!({"id":"3","ruleToken":"current","type":"QuickerAction"});
+        assert_eq!(execute_event(&quicker).is_some(), cfg!(windows));
     }
 }

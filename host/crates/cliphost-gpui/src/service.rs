@@ -31,6 +31,9 @@ use windows_compat as windows_api;
 #[cfg(windows)]
 #[path = "../../../shared/windows/src/clipboard_dispatch.rs"]
 mod clipboard_dispatch;
+#[cfg(all(windows, feature = "fusion"))]
+#[path = "history_ocr.rs"]
+mod history_ocr;
 
 #[derive(Debug, Clone)]
 pub struct NativeHostOptions {
@@ -422,6 +425,8 @@ impl NativeHost {
             && !cliphost_core::NATIVE_ACCEPTANCE_BUILD
             && std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() != Ok("1")
         {
+            #[cfg(all(windows, feature = "fusion"))]
+            tasks.push(runtime.spawn(history_ocr::run(host.clone(), events.subscribe())));
             if let Some(task) = host.start_alinko(runtime.handle()) {
                 tasks.push(task);
                 if let Some(account) = host.alinko() {
@@ -634,11 +639,7 @@ fn init_tracing(logs: &Path) {
     use tracing_subscriber::{EnvFilter, fmt, prelude::*};
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let path = cliphost_core::log_file::current_log_file_path(logs);
-    match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
+    match cliphost_core::log_file::open_rolling_log(logs) {
         Ok(file) => {
             let subscriber = tracing_subscriber::registry()
                 .with(filter)

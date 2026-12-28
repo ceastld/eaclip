@@ -59,6 +59,7 @@ export function useClipListSettings(options: UseClipListSettingsOptions = {}) {
   const configPushRevisionRef = useRef(0);
   const [dismissBehavior, setDismissBehavior] = useState<ClipHostDismissBehavior>("hide");
   const [separatePinnedUi, setSeparatePinnedUi] = useState(false);
+  const [clipListTabMode, setClipListTabMode] = useState<NonNullable<ClipConfigDto["clipListTabMode"]>>("default");
   const [clipListImageHoverPreviewEnabled, setClipListImageHoverPreviewEnabled] = useState(false);
   const [bottomToolbarSettingsOpen, setBottomToolbarSettingsOpen] = useState(false);
 
@@ -74,6 +75,8 @@ export function useClipListSettings(options: UseClipListSettingsOptions = {}) {
   const applyFromConfig = useCallback((config: ClipConfigDto): void => {
     setClipListExecuteMode(normalizeClipListExecuteMode(config.clipListExecuteMode));
     setSeparatePinnedUi(config.clipListSeparatePinnedUi === true);
+    const mode = config.clipListTabMode;
+    setClipListTabMode(mode === "icons" || mode === "iconText" ? mode : "default");
     setClipListImageHoverPreviewEnabled(config.clipListImageHoverPreviewEnabled === true);
     setClipListImagePreviewMaxHeightPx(
       normalizeClipListImagePreviewMaxHeightPx(config.clipListImagePreviewMaxHeightPx)
@@ -430,6 +433,7 @@ export function useClipListSettings(options: UseClipListSettingsOptions = {}) {
     usingNumberKeyToPaste,
     dismissBehavior,
     separatePinnedUi,
+    clipListTabMode,
     clipListImageHoverPreviewEnabled,
     bottomToolbarSettingsOpen,
     setBottomToolbarSettingsOpen,

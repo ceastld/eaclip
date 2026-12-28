@@ -26,6 +26,8 @@ gh workflow run rust-release.yml --ref rust-vX.Y.Z -f publish=true -f architectu
 
 ## Quicker 安装入口
 
+仅更新 Windows 启动器时，从仓库根目录运行 `pwsh ./quicker/build.ps1 -Package`。脚本检查两个版本的动作入口，生成独立的启动器依赖包和本地回执。构建要求和版本约定见 [EaClip.Quicker](../../quicker/README.md)。
+
 主入口是 [剪贴板](https://getquicker.net/Sharedaction?code=9ec53d43-5539-4571-6886-08d8c752bfcb)，登记为 `eaclip/clipboard`。它负责首次安装和唤起，右键可打开超级菜单。原「超级菜单」及配套的分类、搜索和操作动作沿用各自的分享链接，作为共用 eaclip 的快捷方式。剪贴板老版本、剪贴板 n10 和超级菜单 n10 的页面保留迁移入口。
 
 - **更新应用**走常规流程。GitHub Release 的说明也是应用内的更新说明。

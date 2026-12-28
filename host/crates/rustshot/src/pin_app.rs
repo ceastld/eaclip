@@ -5,7 +5,7 @@ use crate::{
     Result,
 };
 use gpui::{App, Application};
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, path::PathBuf, rc::Rc};
 #[cfg(test)]
 #[path = "pin_initial_position_tests.rs"]
 mod initial_position_tests;
@@ -218,16 +218,86 @@ fn clipboard(cx: &mut App) -> Result<ClipboardPin> {
     crate::pin_text_source::prepare(text).map(ClipboardPin::Text)
 }
 pub fn run(mode: &str) -> Result<()> {
-    run_with(mode, None, None, None)
+    run_with(mode, Vec::new(), None, None)
 }
 
-pub(crate) fn run_file(path: std::path::PathBuf, origin: Option<(i32, i32)>) -> Result<()> {
-    run_with("--pin-file", Some(path), origin, None)
+pub(crate) fn run_file(path: PathBuf, origin: Option<(i32, i32)>) -> Result<()> {
+    run_with("--pin-file", vec![path], origin, None)
+}
+
+pub(crate) const PIN_SET_SIZE: std::ops::RangeInclusive<usize> = 2..=8;
+
+pub(crate) fn run_files(paths: Vec<PathBuf>) -> Result<()> {
+    run_with("--pin-files", paths, None, None)
+}
+
+/// 先整组读取，任何来源损坏或超出总预算都不打开部分贴图。
+fn read_pin_set(paths: &[PathBuf], mut remaining: u64) -> Result<Vec<Image>> {
+    use crate::image_decode::decode_path_with_foreground_budget_cancellable;
+    if !PIN_SET_SIZE.contains(&paths.len()) {
+        return Err(tr!("请选择 2 至 8 张图片", "Select 2 to 8 images").into());
+    }
+    let mut images = Vec::with_capacity(paths.len());
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut resident = 0;
+    for path in paths {
+        if remaining == 0 {
+            return Err(tr!("贴图总像素超出限制", "Too many pixels for these pins").into());
+        }
+        crate::image_collection::ensure_local_file(path)?;
+        let image =
+            decode_path_with_foreground_budget_cancellable(path, remaining * 4, resident, &cancel)?
+                .image;
+        remaining = remaining
+            .checked_sub(u64::from(image.width) * u64::from(image.height))
+            .ok_or(tr!("贴图总像素超出限制", "Too many pixels for these pins"))?;
+        resident += image.bgra.capacity() as u64;
+        images.push(image);
+    }
+    Ok(images)
+}
+
+/// 横屏按行从左到右，竖屏优先向下展开。工作区和首帧坐标均为物理像素。
+fn pin_cell(
+    work: crate::pin_model::Placement,
+    count: usize,
+    index: usize,
+) -> crate::pin_model::Placement {
+    let wide = (count as f32).sqrt().ceil() as usize;
+    let cols = if work.width >= work.height {
+        wide
+    } else {
+        count.div_ceil(wide)
+    };
+    let rows = count.div_ceil(cols);
+    let width = work.width / cols as u32;
+    let height = work.height / rows as u32;
+    crate::pin_model::Placement {
+        x: work.x + (index % cols) as i32 * width as i32,
+        y: work.y + (index / cols) as i32 * height as i32,
+        width,
+        height,
+    }
+}
+
+fn open_pin_set(images: Vec<Image>, anchor: (i32, i32), cx: &mut App) -> Result<()> {
+    let work = crate::pin_native::work_area(anchor);
+    let count = images.len();
+    for (index, image) in images.into_iter().enumerate() {
+        let cell = pin_cell(work, count, index);
+        let (origin, zoom) = fitted_placement((image.width, image.height), 1., cell, None);
+        let state = crate::pin_model::PinState {
+            zoom,
+            ..Default::default()
+        };
+        PinView::open_state(image, origin, state, cx)?;
+    }
+    Ok(())
 }
 
 /// 图库“编辑”：贴出图片并直接展开工具栏。
-pub(crate) fn run_edit_file(path: std::path::PathBuf) -> Result<()> {
-    run_with("--pin-edit-file", Some(path), None, None)
+pub(crate) fn run_edit_file(path: PathBuf) -> Result<()> {
+    run_with("--pin-edit-file", vec![path], None, None)
 }
 
 /// 编辑即贴出后展开工具栏，在贴图上原位标注；不另开编辑窗口。
@@ -263,7 +333,7 @@ pub(crate) fn open_editing_at_cursor(image: Image, cx: &mut App) -> Result<()> {
 }
 
 pub(crate) fn run_clipboard(origin: Option<(i32, i32)>) -> Result<()> {
-    run_with("--pin-clipboard", None, origin, None)
+    run_with("--pin-clipboard", Vec::new(), origin, None)
 }
 
 /// 按工作区记录恢复指定贴图（主界面历史页“恢复贴图”）。
@@ -271,12 +341,12 @@ pub(crate) fn run_record(id: String) -> Result<()> {
     if !crate::pin_workspace::valid_pin_id(&id) {
         return Err("贴图记录标识无效".into());
     }
-    run_with("--pin-record", None, None, Some(id))
+    run_with("--pin-record", Vec::new(), None, Some(id))
 }
 
 fn run_with(
     mode: &str,
-    initial_path: Option<std::path::PathBuf>,
+    initial_paths: Vec<PathBuf>,
     requested_origin: Option<(i32, i32)>,
     record: Option<String>,
 ) -> Result<()> {
@@ -416,9 +486,13 @@ fn run_with(
                 crate::pin_workspace_runtime::spawn_restore_active(cx);
                 return;
             }
-            if mode == "--pin-file" || mode == "--pin-edit-file" {
+            if matches!(
+                mode.as_str(),
+                "--pin-file" | "--pin-edit-file" | "--pin-files"
+            ) {
                 let editing = mode == "--pin-edit-file";
-                let receiver = initial_path.is_none().then(|| {
+                let multiple = mode == "--pin-files";
+                let receiver = (initial_paths.is_empty() && !multiple).then(|| {
                     cx.prompt_for_paths(gpui::PathPromptOptions {
                         files: true,
                         directories: false,
@@ -428,7 +502,23 @@ fn run_with(
                 });
                 cx.spawn(async move |cx| {
                     let result: std::result::Result<(), String> = async {
-                        let chosen = if let Some(path) = initial_path {
+                        if multiple {
+                            let images = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    read_pin_set(
+                                        &initial_paths,
+                                        crate::image_decode::MAX_DECODE_PIXELS,
+                                    )
+                                    .map_err(|e| e.to_string())
+                                })
+                                .await?;
+                            return cx
+                                .update(|cx| open_pin_set(images, anchor, cx))
+                                .map_err(|e| e.to_string())?
+                                .map_err(|e| e.to_string());
+                        }
+                        let chosen = if let Some(path) = initial_paths.into_iter().next() {
                             Some(path)
                         } else {
                             receiver
@@ -502,4 +592,57 @@ fn run_with(
     } else {
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn history_image_tool_pin_grid_fits_ordered_windows_on_both_orientations() {
+    for (width, height) in [(1920, 1031), (1080, 1871)] {
+        let work = crate::pin_model::Placement {
+            x: -1920,
+            y: -900,
+            width,
+            height,
+        };
+        for count in PIN_SET_SIZE {
+            let cells: Vec<_> = (0..count).map(|i| pin_cell(work, count, i)).collect();
+            assert_eq!((cells[0].x, cells[0].y), (work.x, work.y));
+            if count == 2 {
+                assert_eq!(cells[1].x > cells[0].x, width > height);
+                assert_eq!(cells[1].y > cells[0].y, width < height);
+            }
+            for (index, &cell) in cells.iter().enumerate() {
+                let size = (4096, 2048);
+                let ((x, y), zoom) = fitted_placement(size, 1., cell, None);
+                let (w, h) = crate::pin_model::size(size, zoom);
+                assert!(x >= cell.x && y >= cell.y);
+                assert!(x + w as i32 <= cell.x + cell.width as i32);
+                assert!(y + h as i32 <= cell.y + cell.height as i32);
+                for prior in &cells[..index] {
+                    assert!(
+                        prior.x + prior.width as i32 <= cell.x
+                            || prior.y + prior.height as i32 <= cell.y
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn history_image_tool_pin_set_checks_whole_pixel_budget_before_display() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("eaclip-pin-set-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let paths = [root.join("first.png"), root.join("second.png")];
+    crate::export::save_png_pixels(2, 1, &[255; 8], &paths[0]).unwrap();
+    crate::export::save_png_pixels(1, 1, &[255; 4], &paths[1]).unwrap();
+    let images = read_pin_set(&paths, 3).unwrap();
+    assert_eq!([images[0].width, images[1].width], [2, 1]);
+    assert!(read_pin_set(&paths, 2).is_err());
+    fs::remove_file(&paths[1]).unwrap();
+    assert!(read_pin_set(&paths, 3).is_err());
+    fs::remove_file(&paths[0]).unwrap();
+    fs::remove_dir(root).unwrap();
 }

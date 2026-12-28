@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::ceabox::CeaBoxSearchUpdate;
-use crate::clip_fuzzy::ceabox_matcher::{PreparedClip, PreparedFavor, PreparedQuery};
+use crate::clip_fuzzy::ceabox_matcher::{ImageOcrText, PreparedClip, PreparedFavor, PreparedQuery};
 use crate::store::{ClipListKey, StoreError};
 
 const INDEX_DOCUMENT_LIMIT: usize = 10_000;
@@ -395,9 +395,16 @@ impl HostState {
                                 (documents, missing)
                             };
                             if !missing.is_empty() {
-                                let Some(records) = read_store(&store, &is_cancelled, |store| {
-                                    store.list_clips_by_ids(&missing)
-                                })?
+                                let Some((records, ocr)) =
+                                    read_store(&store, &is_cancelled, |store| {
+                                        let records = store.list_clips_by_ids(&missing)?;
+                                        let ocr = if query.is_empty() {
+                                            HashMap::new()
+                                        } else {
+                                            store.history_ocr_texts(records.values())?
+                                        };
+                                        Ok((records, ocr))
+                                    })?
                                 else {
                                     return Ok(false);
                                 };
@@ -408,21 +415,31 @@ impl HostState {
                                     let Some(item) = records.get(&key.id) else {
                                         continue;
                                     };
+                                    let image_ocr =
+                                        ocr.get(&key.id).map(|text| ImageOcrText::new(text));
                                     let source_bytes = item
                                         .body_text
                                         .as_ref()
                                         .map_or(0, String::len)
+                                        .saturating_add(
+                                            image_ocr.as_ref().map_or(0, ImageOcrText::len),
+                                        )
                                         .saturating_add(item.title.as_ref().map_or(0, String::len))
                                         .saturating_add(item.description.len())
                                         .saturating_add(
                                             item.file_paths.iter().map(String::len).sum::<usize>(),
                                         );
                                     let document = Arc::new(ClipDocument {
-                                        search: PreparedClip::new(item),
+                                        search: PreparedClip::new(item, image_ocr),
                                         item: ceabox::clip_item(item),
                                         time: item.create_time.timestamp_millis(),
                                     });
                                     documents.insert(key.id.as_str(), document.clone());
+                                    // An overview deliberately skipped OCR. Leave these images
+                                    // out of the document cache until the first typed query.
+                                    if query.is_empty() && item.kind == ClipKind::ImageClipItem {
+                                        continue;
+                                    }
                                     let mut cache = cache.lock();
                                     if cache.stamp == Some(stamp)
                                         && cache.clips.len() < INDEX_DOCUMENT_LIMIT
@@ -511,8 +528,7 @@ mod cache_version_tests {
     use super::*;
     use std::{sync::mpsc, thread};
 
-    #[test]
-    fn all_streams_favorites_then_history_and_reuses_the_local_page() {
+    fn isolated_host() -> (tempfile::TempDir, HostState) {
         crate::clipboard::force_headless(true);
         let parent = Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
@@ -529,6 +545,62 @@ mod cache_version_tests {
             29065,
         )
         .unwrap();
+        (root, host)
+    }
+
+    #[test]
+    fn history_ocr_search_refreshes_both_cached_pages_without_exposing_recognized_text() {
+        let (_root, host) = isolated_host();
+        let mut image = ClipRecord::new_text("hidden-image-body", "sample.exe");
+        image.kind = ClipKind::ImageClipItem;
+        image.image_path = Some(r"C:\private-folder\sample.png".into());
+        image.content_hash = crate::model::sha256_hex(b"image");
+        host.store().lock().insert_clip(&image, true).unwrap();
+
+        let search = |query: &str, kind: &str, days: i32| {
+            host.search_items(&json!({
+                "webSessionId": "ocr-search", "query": query,
+                "type": kind, "createTimeFilter": days,
+            }))
+            .unwrap()
+        };
+        let aggregate = |query: &str| {
+            host.ceabox_search(query, CeaBoxSource::Clipboard, 0, 20)
+                .unwrap()
+        };
+        let query = "Demo42 账单";
+        let before = search("", "image", 0);
+        assert_eq!(search(query, "all", 0)["total"], 0);
+        assert_eq!(aggregate(query).total, 0);
+
+        let text = "账 单\n汇 总：Ｄ e M Ｏ 42\nocr-only-marker";
+        assert!(host.store().lock().save_history_ocr(&image, text).unwrap());
+        assert_eq!(search("", "image", 0), before);
+        assert_eq!(aggregate("").total, 1);
+        for term in [query, "账单汇总", "ＤＥＭＯ42"] {
+            let page = search(term, "all", 0);
+            assert_eq!(page["items"][0]["id"], image.id);
+            assert!(!page.to_string().contains("ocr-only-marker"));
+            let result = aggregate(term);
+            assert_eq!(result.items[0].id, image.id);
+            assert!(!serde_json::to_string(&result.items)
+                .unwrap()
+                .contains("ocr-only-marker"));
+        }
+        assert_eq!(search(query, "image", 1)["total"], 1);
+        assert_eq!(search(query, "text", 0)["total"], 0);
+        for term in ["账单 absent", "private-folder", "hidden-image-body"] {
+            assert_eq!(search(term, "all", 0)["total"], 0);
+            assert_eq!(aggregate(term).total, 0);
+        }
+        host.store().lock().delete_clip(&image.id).unwrap();
+        assert_eq!(search(query, "all", 0)["total"], 0);
+        assert_eq!(aggregate(query).total, 0);
+    }
+
+    #[test]
+    fn all_streams_favorites_then_history_and_reuses_the_local_page() {
+        let (_root, host) = isolated_host();
         let clip = ClipRecord::new_text("本地检索样本", "sample.exe");
         let favorite = FavorRecord::from_clip(&clip, None);
         host.store().lock().insert_clips(&[clip]).unwrap();
@@ -583,7 +655,7 @@ mod cache_version_tests {
         cache.clips.insert(
             item.id.clone(),
             Arc::new(ClipDocument {
-                search: PreparedClip::new(&item),
+                search: PreparedClip::new(&item, None),
                 item: ceabox::clip_item(&item),
                 time: 0,
             }),

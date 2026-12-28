@@ -1,10 +1,12 @@
 //! Pure layout for the history-only menu. All coordinates are client DIPs.
 use super::super::{MenuAction, MenuEntry};
+use std::collections::BTreeMap;
 
 pub(super) type Rect = (f32, f32, f32, f32);
 pub(super) const SHADOW: f32 = 8.0;
 pub(super) const ROOT_WIDTH: f32 = 280.0;
-pub(super) const DEVICE_WIDTH: f32 = 224.0;
+pub(super) const PRIMARY_HEIGHT: f32 = 32.0;
+const CHILD_WIDTH: f32 = 224.0;
 
 #[derive(Clone, Default, Debug)]
 pub(super) struct Groups {
@@ -13,14 +15,20 @@ pub(super) struct Groups {
     pub location: Vec<MenuAction>,
     pub rows: Vec<MenuAction>,
     pub global: Vec<MenuAction>,
+    pub submenus: BTreeMap<&'static str, Vec<MenuAction>>,
 }
 
 impl Groups {
     pub fn new(entries: Vec<MenuEntry>) -> Self {
+        let mut submenus = BTreeMap::new();
         let mut actions: Vec<_> = entries
             .into_iter()
             .filter_map(|entry| match entry {
                 MenuEntry::Action(action) => Some(action),
+                MenuEntry::Submenu(trigger, children) if !children.is_empty() => {
+                    submenus.insert(trigger.key, children);
+                    Some(trigger)
+                }
                 _ => None,
             })
             .collect();
@@ -43,7 +51,14 @@ impl Groups {
         };
         let primary = take(
             &mut actions,
-            &["paste", "copy-only", "favorite", "pin-toggle", "delete"],
+            &[
+                "paste",
+                "copy-only",
+                "raishot-pin",
+                "favorite",
+                "pin-toggle",
+                "delete",
+            ],
         );
         let paste = take(
             &mut actions,
@@ -62,7 +77,25 @@ impl Groups {
             location,
             rows: actions,
             global,
+            submenus,
         }
+    }
+
+    pub fn child_height(&self, key: &str, peer_count: usize) -> f32 {
+        if key == "lan-share" {
+            10.0 + 23.0 + 30.0 + 7.0 + peer_count.max(1) as f32 * 30.0
+        } else {
+            self.submenus
+                .get(key)
+                .map_or(0.0, |items| 10.0 + 30.0 * items.len() as f32)
+        }
+    }
+
+    pub fn max_child_height(&self, peer_count: usize) -> f32 {
+        self.rows
+            .iter()
+            .map(|row| self.child_height(row.key, peer_count))
+            .fold(0.0, f32::max)
     }
 
     pub fn actions(&self) -> impl Iterator<Item = &MenuAction> {
@@ -74,10 +107,16 @@ impl Groups {
             .chain(&self.global)
     }
 
+    pub fn fits_count(&self, width: f32) -> bool {
+        // Card insets, up to four digits with the type icon, then one gap
+        // and at least a square hit area per primary action.
+        width >= 10.0 + 64.0 + self.primary.len() as f32 * (PRIMARY_HEIGHT + 2.0)
+    }
+
     pub fn height(&self, width: f32, multiple: bool) -> f32 {
-        let mut height = 10.0 + 30.0;
+        let mut height = 10.0;
         if !self.primary.is_empty() {
-            height += 38.0;
+            height += PRIMARY_HEIGHT;
         }
         for (index, items) in [&self.paste, &self.location].into_iter().enumerate() {
             if items.is_empty() {
@@ -126,9 +165,9 @@ pub(super) struct Layout {
     pub window: (i32, i32, i32, i32),
     pub scale: f64,
     pub root: Rect,
-    pub device_x: f32,
-    pub device_width: f32,
-    pub device_height: f32,
+    child_x: f32,
+    child_width: f32,
+    max_child_height: f32,
     pub work_top: f32,
     pub work_bottom: f32,
     pub opens_left: bool,
@@ -140,7 +179,7 @@ impl Layout {
         work: (i32, i32, i32, i32),
         scale: f64,
         root_height: f32,
-        peer_count: usize,
+        max_child_height: f32,
     ) -> Self {
         let scale = if scale.is_finite() && scale > 0.0 {
             scale
@@ -154,29 +193,30 @@ impl Layout {
         let margin = SHADOW.min(ww * 0.25).min(wh * 0.25);
         let width = ROOT_WIDTH.min((ww - margin * 2.0).max(1.0));
         let height = root_height.min((wh - margin * 2.0).max(1.0));
-        let device_width = DEVICE_WIDTH.min((ww - margin * 2.0).max(1.0));
-        let device_height = (10.0 + 23.0 + 30.0 + 7.0 + peer_count.max(1) as f32 * 30.0)
-            .min((wh - margin * 2.0).max(1.0));
+        let child_width = CHILD_WIDTH.min((ww - margin * 2.0).max(1.0));
+        let max_child_height = max_child_height.min((wh - margin * 2.0).max(1.0));
         let x = ((f64::from(point.0 - work.0) / scale) as f32)
             .clamp(margin, (ww - width - margin).max(margin));
         let y = ((f64::from(point.1 - work.1) / scale) as f32)
             .clamp(margin, (wh - height - margin).max(margin));
         let (right, left) = (ww - x - width - margin, x - margin);
-        let opens_left = right < device_width + 4.0 && left > right;
-        let child_x = if opens_left {
-            x - device_width - 4.0
+        let opens_left = right < child_width + 4.0 && left > right;
+        let child_x = if max_child_height == 0.0 {
+            x
+        } else if opens_left {
+            x - child_width - 4.0
         } else {
             x + width + 4.0
         }
-        .clamp(margin, (ww - device_width - margin).max(margin));
+        .clamp(margin, (ww - child_width - margin).max(margin));
         // Reserve the possible union up front, so showing a child never moves
         // the root or changes its monitor. Hidden reserved pixels are shaped out.
-        let child_top = y.min((wh - device_height - margin).max(margin));
+        let child_top = y.min((wh - max_child_height - margin).max(margin));
         let child_bottom =
-            (y + height).min((wh - device_height - margin).max(margin)) + device_height;
+            (y + height).min((wh - max_child_height - margin).max(margin)) + max_child_height;
         let ox = (x.min(child_x) - margin).max(0.0);
         let oy = (y.min(child_top) - margin).max(0.0);
-        let right = (x + width).max(child_x + device_width) + margin;
+        let right = (x + width).max(child_x + child_width) + margin;
         let bottom = (y + height).max(child_bottom) + margin;
         let physical = |v: f32| (f64::from(v) * scale).floor() as i32;
         let px = work.0 + physical(ox);
@@ -189,24 +229,25 @@ impl Layout {
             window: (px, py, end_x - px, end_y - py),
             scale,
             root: (x - actual_ox, y - actual_oy, width, height),
-            device_x: child_x - actual_ox,
-            device_width,
-            device_height,
+            child_x: child_x - actual_ox,
+            child_width,
+            max_child_height,
             work_top: margin - actual_oy,
             work_bottom: wh - margin - actual_oy,
             opens_left,
         }
     }
 
-    pub fn devices(&self, row_top: f32) -> Rect {
+    pub fn child(&self, row_top: f32, height: f32) -> Rect {
+        let height = height.min(self.max_child_height);
         (
-            self.device_x,
+            self.child_x,
             row_top.clamp(
                 self.work_top,
-                (self.work_bottom - self.device_height).max(self.work_top),
+                (self.work_bottom - height).max(self.work_top),
             ),
-            self.device_width,
-            self.device_height,
+            self.child_width,
+            height,
         )
     }
 }
@@ -249,15 +290,137 @@ mod tests {
         assert_eq!(groups.global[0].key, "distinct");
     }
     #[test]
+    fn history_menu_selection_summary_shares_the_primary_row() {
+        let groups = Groups::new(vec![
+            MenuAction::tile("paste", "粘贴"),
+            MenuAction::tile("copy-only", "复制"),
+            MenuAction::tile("favorite", "收藏"),
+            MenuAction::tile("pin-toggle", "置顶"),
+            MenuAction::danger_tile("delete", "删除"),
+            MenuAction::row("image-tools", "图片工具"),
+        ]);
+        for multiple in [false, true] {
+            // Card insets + one toolbar + the divider and one action row.
+            assert_eq!(
+                groups.height(ROOT_WIDTH, multiple),
+                10.0 + 32.0 + 7.0 + 30.0
+            );
+        }
+    }
+
+    #[test]
+    fn history_menu_screen_pin_uses_the_toolbar_only_when_promoted() {
+        let mut entries = vec![
+            MenuAction::tile("paste", "粘贴"),
+            MenuAction::tile("copy-only", "复制"),
+            MenuAction::tile("favorite", "收藏"),
+            MenuAction::tile("pin-toggle", "置顶"),
+            MenuAction::danger_tile("delete", "删除"),
+        ];
+        let before = Groups::new(entries.clone()).height(ROOT_WIDTH, true);
+        entries.push(MenuAction::row("raishot-pin", "贴到屏幕"));
+        let promoted = Groups::new(entries.clone());
+        assert_eq!(
+            promoted
+                .primary
+                .iter()
+                .map(|action| action.key)
+                .collect::<Vec<_>>(),
+            [
+                "paste",
+                "copy-only",
+                "raishot-pin",
+                "favorite",
+                "pin-toggle",
+                "delete"
+            ]
+        );
+        assert!(promoted.fits_count(ROOT_WIDTH));
+        assert!(!promoted.fits_count(240.0));
+        assert!(promoted.rows.is_empty());
+        assert_eq!(promoted.height(ROOT_WIDTH, true), before);
+        entries.pop();
+        entries.push(MenuAction::submenu(
+            "image-tools",
+            "图片工具",
+            vec![MenuAction::new("raishot-pin", "贴到屏幕")],
+        ));
+        let folded = Groups::new(entries);
+        assert!(folded
+            .primary
+            .iter()
+            .all(|action| action.key != "raishot-pin"));
+        assert_eq!(folded.submenus["image-tools"][0].key, "raishot-pin");
+    }
+
+    #[test]
+    fn history_menu_only_promotes_nonempty_submenu_triggers() {
+        let groups = Groups::new(vec![
+            MenuAction::row("image-collage", "拼接图片"),
+            MenuAction::submenu(
+                "image-tools",
+                "图片工具",
+                vec![
+                    MenuAction::new("image-pdf", "转为 PDF"),
+                    MenuAction::new("image-batch", "批量导出"),
+                ],
+            ),
+            MenuAction::submenu("empty", "空", Vec::new()),
+            MenuAction::row("lan-share", "局域网"),
+            MenuAction::submenu(
+                "more-actions",
+                "更多操作",
+                vec![
+                    MenuAction::new("reveal-file", "定位文件"),
+                    MenuAction::new("distinct", "去除重复"),
+                ],
+            ),
+        ]);
+        assert_eq!(
+            groups.actions().map(|a| a.key).collect::<Vec<_>>(),
+            ["image-collage", "image-tools", "lan-share", "more-actions"]
+        );
+        assert_eq!(groups.submenus.len(), 2);
+        assert_eq!(groups.submenus["more-actions"][1].key, "distinct");
+        assert!(groups.global.is_empty() && groups.location.is_empty());
+        assert_eq!(groups.height(ROOT_WIDTH, true), 10.0 + 7.0 + 4.0 * 30.0);
+        assert_eq!(groups.child_height("image-tools", 4), 70.0);
+        assert_eq!(groups.max_child_height(4), 190.0);
+    }
+
+    #[test]
+    fn history_menu_child_size_tracks_its_contents_in_a_shared_window() {
+        let groups = Groups::new(vec![
+            MenuAction::submenu("long", "多项", vec![MenuAction::new("item", "选项"); 20]),
+            MenuAction::submenu("short", "单项", vec![MenuAction::new("item", "选项")]),
+        ]);
+        assert_eq!(groups.max_child_height(99), 610.0);
+        let layout = Layout::place(
+            (500, 235),
+            (0, 0, 800, 240),
+            1.0,
+            groups.height(ROOT_WIDTH, false),
+            groups.max_child_height(0),
+        );
+        let long = layout.child(layout.root.1, groups.child_height("long", 0));
+        let short = layout.child(layout.root.1, groups.child_height("short", 0));
+        assert_eq!(long.3, 240.0 - SHADOW * 2.0);
+        assert_eq!(short.3, 40.0);
+        assert_eq!(short.1, layout.root.1);
+        assert_eq!(long.0, short.0);
+    }
+
+    #[test]
     fn history_menu_geometry_flips_and_keeps_the_root_stable_inside_work_area() {
         for scale in [1.0, 1.25, 1.5, 2.0] {
             let work = (-1600, 0, 1600, 900);
-            let layout = Layout::place((-20, 780), work, scale, 300.0, 3);
+            let layout = Layout::place((-20, 780), work, scale, 300.0, 640.0);
             assert!(layout.opens_left);
             for rect in [
                 layout.root,
-                layout.devices(layout.root.1),
-                layout.devices(layout.root.1 + layout.root.3),
+                layout.child(layout.root.1, 640.0),
+                layout.child(layout.root.1 + layout.root.3, 640.0),
+                layout.child(layout.root.1 + layout.root.3, 70.0),
             ] {
                 let outer = shadow(rect);
                 assert!(outer.0 >= -0.1 && outer.1 >= -0.1);
@@ -268,9 +431,12 @@ mod tests {
     }
     #[test]
     fn history_menu_narrow_overlap_respects_work_area_and_distinct_card_hits() {
-        let layout = Layout::place((300, 260), (0, 0, 320, 400), 1.0, 290.0, 2);
-        let child = layout.devices(layout.root.1 + 190.0);
-        let overlap = (layout.root.0.max(child.0) + 10.0, layout.root.1.max(child.1) + 10.0);
+        let layout = Layout::place((300, 260), (0, 0, 320, 400), 1.0, 290.0, 130.0);
+        let child = layout.child(layout.root.1 + 190.0, 130.0);
+        let overlap = (
+            layout.root.0.max(child.0) + 10.0,
+            layout.root.1.max(child.1) + 10.0,
+        );
         assert!(contains(layout.root, overlap.0, overlap.1));
         assert!(contains(child, overlap.0, overlap.1));
         assert!(child.0 >= 0.0 && child.0 + child.2 <= 320.0);

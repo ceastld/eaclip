@@ -60,13 +60,21 @@ impl MenuAction {
         }
     }
 
-    pub fn row(key: &'static str, label: impl Into<String>) -> MenuEntry {
-        MenuEntry::Action(Self {
+    pub(crate) fn new(key: &'static str, label: impl Into<String>) -> Self {
+        Self {
             key,
             label: label.into(),
             danger: false,
             tile: false,
-        })
+        }
+    }
+
+    pub fn row(key: &'static str, label: impl Into<String>) -> MenuEntry {
+        MenuEntry::Action(Self::new(key, label))
+    }
+
+    pub(crate) fn submenu(key: &'static str, label: impl Into<String>, children: Vec<Self>) -> MenuEntry {
+        MenuEntry::Submenu(Self::new(key, label), children)
     }
 
     pub fn tile(key: &'static str, label: impl Into<String>) -> MenuEntry {
@@ -102,6 +110,18 @@ impl MenuAction {
             "reverse-paste" => "sort",
             "copy-only" => "copy",
             "copy-as-gif" => "image",
+            "image-view" => "icons/eye.svg",
+            "image-adjust" => "sliders",
+            "image-collage" => "icons/collage.svg",
+            "image-compare" => "icons/compare.svg",
+            "image-pdf" => "file",
+            "image-batch" => "icons/images.svg",
+            "image-split" => "icons/grid.svg",
+            "image-measure" => "icons/eyedropper.svg",
+            "image-barcode" => "icons/qr.svg",
+            "image-tools" => "image",
+            "image-menu-settings" => "gear",
+            "more-actions" => "more",
             "favorite" => "star",
             // Item 置顶 matches the hover action; 贴图 keeps the pushpin.
             "pin-toggle" => "pin-top",
@@ -152,6 +172,7 @@ impl MenuAction {
 #[derive(Debug, Clone, PartialEq)]
 pub enum MenuEntry {
     Action(MenuAction),
+    Submenu(MenuAction, Vec<MenuAction>),
     Separator,
     Label(String),
 }
@@ -195,6 +216,12 @@ fn layout(entries: Vec<MenuEntry>) -> Vec<Block> {
                 named = true;
             }
             MenuEntry::Action(action) if action.tile => tiles.push(action),
+            // Only history has a flyout renderer. Keep the commands accessible
+            // as individual rows if these entries reach another popup.
+            MenuEntry::Submenu(_, children) => {
+                flush(&mut tiles, &mut blocks, named);
+                blocks.extend(children.into_iter().map(Block::Row));
+            }
             MenuEntry::Action(action) => {
                 flush(&mut tiles, &mut blocks, named);
                 blocks.push(Block::Row(action));
@@ -302,6 +329,15 @@ pub struct ContextMenuPopup {
 
 fn color(hex: &str) -> Hsla {
     crate::view::color(hex)
+}
+
+// The fused build exposes RustShot's original icons in DesignAssets too.
+fn menu_icon_path<'a>(tokens: &'a DesignTokens, key: &'a str) -> Option<&'a str> {
+    #[cfg(feature = "fusion")]
+    if key.starts_with("icons/") {
+        return Some(key);
+    }
+    tokens.icons.get(key).map(String::as_str)
 }
 
 impl ContextMenuPopup {
@@ -427,9 +463,9 @@ impl ContextMenuPopup {
     }
 
     fn icon(&self, key: &str, size: f32, tint: Hsla) -> Option<crate::crisp_svg::CrispSvg> {
-        self.tokens.icons.get(key).map(|path| {
+        menu_icon_path(&self.tokens, key).map(|path| {
             svg()
-                .path(path.clone())
+                .path(path.to_owned())
                 .size(px(size))
                 .flex_none()
                 .text_color(tint)
@@ -629,6 +665,19 @@ impl Render for ContextMenuPopup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_menu_icons_are_embedded() {
+        use gpui::AssetSource;
+        let tokens = DesignTokens::from_json(crate::preview::TOKENS_JSON).unwrap();
+        for key in cliphost_core::image_menu::TOOLS.iter().map(|tool| tool.key)
+            .chain(["image-tools", "image-menu-settings", "more-actions"])
+        {
+            let icon = MenuAction::new(key, "").icon().unwrap();
+            let path = menu_icon_path(&tokens, icon).unwrap();
+            assert!(crate::DesignAssets.load(path).unwrap().is_some(), "{key}");
+        }
+    }
 
     #[test]
     fn raishot_rows_keep_distinct_labels_icons_and_commands() {

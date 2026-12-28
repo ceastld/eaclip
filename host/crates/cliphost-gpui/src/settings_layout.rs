@@ -6,6 +6,7 @@ pub(super) struct Section {
     title: [String; 2],
     hint: Option<[String; 2]>,
     pub(super) anchor: Option<String>,
+    pub(super) aliases: Option<String>,
     keys: Vec<String>,
 }
 
@@ -51,6 +52,13 @@ fn layout() -> &'static Layout {
             .expect("valid built-in settings layout");
         if let Some(sections) = layout.sections.get_mut("trigger") {
             sections.retain(|section| section.anchor.as_deref() != Some("capture") || cfg!(all(windows, feature = "fusion")));
+        }
+        #[cfg(not(feature = "fusion"))]
+        if let Some(sections) = layout.sections.get_mut("clip") {
+            for section in sections {
+                section.keys.retain(|key| !key.starts_with("ImageMenu")
+                    || cliphost_core::image_menu::TOOLS.iter().any(|tool| tool.field == key));
+            }
         }
         layout
     })
@@ -184,6 +192,9 @@ impl SettingsForm {
             self.standalone_window && !self.compact,
             self.search_keys.as_ref(),
         );
+        if self.show_clipboard_page() {
+            groups.retain(|group| ClipboardPage::from_anchor(group.anchor) == self.clipboard_page);
+        }
         if self.show_trigger_tabs() {
             groups.retain(|group| self.trigger_tab.includes(group.anchor));
             #[cfg(all(windows, feature = "fusion"))]
@@ -208,6 +219,9 @@ impl SettingsForm {
         if let Some(keys) = &self.search_keys {
             return keys.contains(key);
         }
+        if self.show_clipboard_page() {
+            return self.clipboard_page == ClipboardPage::for_key(key);
+        }
         if self.show_trigger_tabs() && !self.trigger_tab.includes(
             section("trigger", key).and_then(|g| g.anchor.as_deref())
         ) {
@@ -221,6 +235,10 @@ impl SettingsForm {
     }
 
     pub(super) fn expand_field(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.show_clipboard_page() {
+            self.select_clipboard_page(ClipboardPage::for_key(key), cx);
+            return;
+        }
         if let Some(d) = section(&self.config_id, key).and_then(Section::disclosure) {
             if self.disclosures.open.insert(d.id) {
                 self.disclosures.reveal = Some(d.id);
@@ -252,7 +270,7 @@ impl SettingsForm {
     }
 
     // Use actual laid-out rows so a group opened at the bottom reveals its
-    // controls, keeping the heading in view even for a tall category editor.
+    // controls, keeping the heading in view for tall sections.
     pub(super) fn reveal_rows(&self, rows: gpui::Div, cx: &Context<Self>) -> gpui::Div {
         let Some(scroll) = self.content_scroll.clone() else {
             return rows;
@@ -464,27 +482,49 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_fields_are_searchable_without_changing_the_embedded_list() {
+    fn clipboard_pages_are_flat_and_every_field_has_one_destination() {
         let data = schema("clip");
         let fields = data["fields"].as_array().unwrap();
         let normal = groups("clip", fields, true, None);
-        let common: Vec<_> = normal
-            .iter()
-            .filter(|g| g.disclosure.is_none())
-            .flat_map(|g| g.fields.iter().map(|f| f["key"].as_str().unwrap()))
-            .collect();
-        assert_eq!(
-            common,
-            ["ClipListExecuteMode", "DismissBehavior", "MaxItemSize"]
-        );
+        assert!(normal.iter().all(|group| group.disclosure.is_none()));
+        let mut covered = HashSet::new();
+        for page in ClipboardPage::ALL {
+            let before = covered.len();
+            for group in normal.iter().filter(|g| g.anchor == Some(page.id)) {
+                for field in &group.fields {
+                    let key = field["key"].as_str().unwrap();
+                    assert_eq!(ClipboardPage::for_key(key), page);
+                    assert!(covered.insert(key));
+                }
+            }
+            assert!(covered.len() > before, "{}", page.id);
+        }
+        assert_eq!(covered.len(), fields.len());
+        assert_eq!(normal[0].fields[0]["key"], "ClipListTabMode");
+        assert_eq!(normal[0].fields[1]["key"], "FilterItems");
+        assert_eq!(ClipboardPage::for_key("Future"), ClipboardPage::default());
+        assert_eq!(ClipboardPage::for_key("ImageMenuPin").id, "image-menu");
+    }
+
+    #[test]
+    fn clipboard_search_spans_pages_without_changing_the_embedded_list() {
+        let data = schema("clip");
+        let fields = data["fields"].as_array().unwrap();
         let mut index = SettingsSearchIndex::default();
         index_settings_schema(&mut index, "clip", "", &data);
         for (query, key) in [
+            ("常用设置", "ClipListExecuteMode"),
+            ("复制与通知", "ShowCopyMessage"),
+            ("列表与预览", "ClipListLayoutDensity"),
+            ("内容处理", "SplitLinesMaxCount"),
+            ("历史与分类", "FilterItems"),
             ("纯文本", "PlainTextPasteByDefault"),
             ("排除应用", "BlackList"),
             ("字号", "ClipListFontSizePx"),
             ("去重", "AllowDuplicateCopy"),
             ("分类管理", "FilterItems"),
+            ("仅图标", "ClipListTabMode"),
+            ("图片右键菜单", "ImageMenuPin"),
             ("auto hide", "DismissBehavior"),
             (
                 section("clip", "ClipListLayoutDensity").unwrap().title(),

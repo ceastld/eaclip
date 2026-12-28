@@ -10,6 +10,39 @@ pub const HOVER_DELAY: Duration = Duration::from_millis(500);
 /// full delay. Scroll, menus and forced hides end the warm state immediately.
 pub const WARM_GRACE: Duration = Duration::from_millis(400);
 
+/// Sample the owner's client coordinates across rows and columns. Retain
+/// horizontal intent through the last few small steps onto a row boundary.
+#[derive(Default)]
+pub(super) struct PointerTravel {
+    sample: Option<(isize, i32, i32)>,
+    across: Option<Instant>,
+}
+
+impl PointerTravel {
+    pub fn record(&mut self, owner: isize, x: i32, y: i32, now: Instant) {
+        if let Some((_, prev_x, prev_y)) = self.sample.filter(|s| s.0 == owner) {
+            let dx = (x - prev_x).abs();
+            let dy = (y - prev_y).abs();
+            if dx.max(dy) < 4 {
+                return;
+            }
+            self.across = (dx >= dy).then_some(now);
+        } else {
+            self.across = None;
+        }
+        self.sample = Some((owner, x, y));
+    }
+
+    pub fn crossing(&self, owner: isize, now: Instant) -> bool {
+        self.sample.is_some_and(|s| s.0 == owner)
+            && self.across.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(60))
+    }
+}
+
+/// Shorter than the popup's leave grace, so a deliberate stop replaces
+/// the preview without first making it disappear.
+pub(super) const CROSSING_DELAY: Duration = Duration::from_millis(150);
+
 /// The UI must assign a new session when an owner is hidden/reopened or rebuilt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Owner {
@@ -254,6 +287,32 @@ mod tests {
     use super::*;
     fn owner(hwnd: isize, session: u64) -> Owner {
         Owner { hwnd, session }
+    }
+    #[test]
+    fn crossing_a_list_keeps_the_previous_preview_until_the_pointer_settles() {
+        let mut travel = PointerTravel::default();
+        let now = Instant::now();
+        travel.record(1, 160, 35, now);
+        travel.record(1, 95, 53, now);
+        travel.record(1, 94, 55, now);
+        assert!(travel.crossing(1, now));
+        assert!(!travel.crossing(2, now));
+        assert!(!travel.crossing(1, now + CROSSING_DELAY));
+        travel.record(1, 92, 71, now);
+        assert!(!travel.crossing(1, now), "vertical browsing should switch immediately");
+        travel.record(1, 405, 75, now);
+        assert!(travel.crossing(1, now));
+
+        let mut ledger = Ledger::default();
+        let (binding, _) = ledger.bind(owner(1, 1)).unwrap();
+        let (image, _) = ledger.begin(binding, true, now).unwrap().unwrap();
+        let crossing = now + HOVER_DELAY;
+        let (other, hide) = ledger.begin(binding, false, crossing).unwrap().unwrap();
+        assert!(hide.is_none() && ledger.warm(binding, other));
+        assert!(ledger.leave_at(binding, image, crossing).is_none());
+        let leave = ledger.leave_at(binding, other, crossing + Duration::from_millis(80)).unwrap();
+        assert!(!leave.force);
+        assert!(!ledger.due(binding, other, crossing + CROSSING_DELAY));
     }
     #[test]
     fn delay_does_not_allow_lookup_before_500ms() {
