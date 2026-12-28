@@ -1,5 +1,4 @@
-//! Query and field preparation local to CeaBox. The existing matchers retain
-//! their public behavior; this child module reuses their matching primitives.
+//! Query and field preparation for CeaBox and clipboard image search.
 
 use std::{
     collections::HashMap,
@@ -9,6 +8,33 @@ use std::{
 use crate::model::{ClipKind, ClipRecord, FavorRecord};
 
 use super::*;
+
+/// Windows OCR often inserts spaces between individual glyphs. Keep a compact
+/// search-only copy and do literal term checks instead of tokenizing potentially
+/// long screenshots for pinyin. Both search surfaces normalize the query first.
+pub(crate) struct ImageOcrText(Box<str>);
+
+impl ImageOcrText {
+    pub(crate) fn new(text: &str) -> Self {
+        let compact: String = text
+            .nfkc()
+            .filter(|ch| !ch.is_whitespace())
+            .flat_map(char::to_lowercase)
+            .collect();
+        Self(compact.into_boxed_str())
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn matches(&self, lower_query: &str) -> bool {
+        !lower_query.trim().is_empty()
+            && lower_query
+                .split_whitespace()
+                .all(|term| self.0.contains(term))
+    }
+}
 
 /// One immutable string can serve several record fields without retaining rich
 /// payloads. Expensive forms are populated only after a literal match misses.
@@ -460,7 +486,11 @@ impl PreparedQuery {
                 || record
                     .image_name
                     .as_ref()
-                    .is_some_and(|name| self.pinyin(name));
+                    .is_some_and(|name| self.pinyin(name))
+                || record
+                    .image_ocr
+                    .as_ref()
+                    .is_some_and(|text| text.matches(&self.lower));
         }
         let primary = match &record.filter {
             Filter::Pinyin(fields) => fields.iter().any(|field| self.pinyin(field)),
@@ -568,10 +598,11 @@ pub(crate) struct PreparedClip {
     image: bool,
     image_title: Option<PreparedField>,
     image_name: Option<PreparedField>,
+    image_ocr: Option<ImageOcrText>,
 }
 
 impl PreparedClip {
-    pub(crate) fn new(item: &ClipRecord) -> Self {
+    pub(crate) fn new(item: &ClipRecord, image_ocr: Option<ImageOcrText>) -> Self {
         let mut fields = Fields::default();
         let summary = item.csharp_summary();
         let body = item.body_text.as_deref().unwrap_or("");
@@ -612,6 +643,7 @@ impl PreparedClip {
             image: item.kind == ClipKind::ImageClipItem,
             image_title,
             image_name,
+            image_ocr,
         }
     }
 }
@@ -837,9 +869,21 @@ mod tests {
     }
 
     #[test]
+    fn history_ocr_search_finds_literal_terms_near_the_end_of_a_long_image() {
+        let text = ImageOcrText::new(&format!(
+            "{}发 票\n号 码：Ａ B-１２３４",
+            "前言".repeat(4096)
+        ));
+        assert!(text.matches("ab-1234 发票号码"));
+        assert!(!text.matches("发票号码 ab-1235"));
+        assert!(!text.matches("fphm"));
+        assert!(!text.matches("   "));
+    }
+
+    #[test]
     fn field_preparation_is_lazy_and_reuses_equal_record_strings() {
         let record = ClipRecord::new_text("项目计划", "fixture");
-        let prepared = PreparedClip::new(&record);
+        let prepared = PreparedClip::new(&record, None);
         assert!(Arc::ptr_eq(&prepared.title.text, &prepared.summary.text));
         assert!(prepared.title.text.encoded.get().is_none());
         assert!(prepared.title.text.tokens.get().is_none());
@@ -990,7 +1034,7 @@ mod tests {
                 ];
                 clip.image_path = Some("C:\\folder-only\\截图.png".into());
                 let favor = FavorRecord::from_clip(&clip, None);
-                let prepared_clip = PreparedClip::new(&clip);
+                let prepared_clip = PreparedClip::new(&clip, None);
                 let prepared_favor = PreparedFavor::new(&favor);
                 for query in &queries {
                     let compiled = PreparedQuery::new(query);

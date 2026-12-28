@@ -8,6 +8,11 @@
 
 0.34.7 在安装升级验证中发现兼容性问题，未公开发布。
 
+## [EaClip 0.34.13](https://github.com/ceastld/eaclip/releases/tag/rust-v0.34.13)
+
+- 在历史记录中输入截图里的文字即可找到并粘贴原图。右键多张图片可分别贴到屏幕、拼接、转为 PDF 或批量导出。
+- 改进图片查看和标注，分类栏可切换为仅图标，修复更新进度条空白和设置搜索结果重叠。详见[完整更新说明](../release-notes/rust-v0.34.13.md)。
+
 ## [EaClip 0.34.12](https://github.com/ceastld/eaclip/releases/tag/rust-v0.34.12)
 
 - 双栏悬停预览优先从各自的外侧展开。移到图片旁的图标上，可以直接贴图、复制或标注。

@@ -11,7 +11,6 @@ use gpui::{
     KeyDownEvent, MouseButton, ScrollHandle, SharedString, Task, Timer, Window, WindowHandle,
     WindowOptions,
 };
-use gpui_rsx::rsx;
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -86,9 +85,52 @@ fn history_tooltip(
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Target {
     Action(&'static str),
+    Child(&'static str),
     LanArrow,
     AllDevices,
     Peer(String),
+}
+
+impl Target {
+    fn is_child(&self) -> bool {
+        matches!(self, Self::Child(_) | Self::AllDevices | Self::Peer(_))
+    }
+
+    fn trigger(key: &'static str) -> Self {
+        if key == "lan-share" {
+            Self::LanArrow
+        } else {
+            Self::Action(key)
+        }
+    }
+
+    fn opens(&self, groups: &Groups) -> Option<&'static str> {
+        match self {
+            Self::LanArrow => Some("lan-share"),
+            Self::Action(key) if groups.submenus.contains_key(key) => Some(key),
+            _ => None,
+        }
+    }
+}
+
+fn child_targets(key: &str, groups: &Groups, peers: &[HistoryMenuPeer]) -> Vec<Target> {
+    if key == "lan-share" {
+        std::iter::once(Target::AllDevices)
+            .chain(peers.iter().map(|peer| Target::Peer(peer.id.clone())))
+            .collect()
+    } else {
+        groups.submenus[key]
+            .iter()
+            .map(|action| Target::Child(action.key))
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActionStyle {
+    Primary,
+    Row,
+    Child,
 }
 
 pub(super) struct HistoryMenu {
@@ -101,9 +143,9 @@ pub(super) struct HistoryMenu {
     focus_epoch: u64,
     active: Option<Target>,
     hovered: Option<Target>,
-    devices: bool,
-    device_generation: u64,
-    open_task: Option<Task<()>>,
+    submenu: Option<&'static str>,
+    child_generation: u64,
+    open_task: Option<(&'static str, Task<()>)>,
     outside_since: Option<Instant>,
     keyboard_pointer: Option<(i32, i32)>,
     finished: bool,
@@ -113,9 +155,32 @@ pub(super) struct HistoryMenu {
     previous_regions: Rc<RefCell<Vec<Rect>>>,
     root_scroll: ScrollHandle,
     root_scroll_y: f32,
-    device_scroll: ScrollHandle,
+    child_scroll: ScrollHandle,
     tweens: motion::Tweens<Target>,
     on_select: HistorySelectHandler,
+}
+
+impl HistoryMenu {
+    fn trigger_rect(&self, key: &'static str) -> Option<Rect> {
+        let id = if key == "lan-share" {
+            "lan-row".to_owned()
+        } else {
+            format!("{:?}", Target::Action(key))
+        };
+        self.row_bounds.borrow().get(&id).copied()
+    }
+
+    fn child_rect(&self, key: &'static str) -> Rect {
+        self.layout.child(
+            self.trigger_rect(key)
+                .map_or(self.layout.root.1, |row| row.1),
+            self.groups.child_height(key, self.peers.len()),
+        )
+    }
+
+    fn accepts_child(&self, generation: u64) -> bool {
+        self.submenu.is_some() && self.child_generation == generation
+    }
 }
 
 impl ContextMenuPopup {
@@ -157,7 +222,7 @@ impl ContextMenuPopup {
             work,
             area.dpi_scale_y,
             groups.height(model::ROOT_WIDTH, context.count > 1),
-            peers.len(),
+            groups.max_child_height(peers.len()),
         );
         Self::show_history_layout(
             existing, host, owner_hwnd, lease, groups, context, peers, layout, tokens, dark,
@@ -239,8 +304,8 @@ impl ContextMenuPopup {
                     focus_epoch: 0,
                     active,
                     hovered: None,
-                    devices: false,
-                    device_generation: 0,
+                    submenu: None,
+                    child_generation: 0,
                     open_task: None,
                     outside_since: None,
                     keyboard_pointer: None,
@@ -251,7 +316,7 @@ impl ContextMenuPopup {
                     previous_regions: Rc::new(RefCell::new(Vec::new())),
                     root_scroll: ScrollHandle::new(),
                     root_scroll_y: 0.0,
-                    device_scroll: ScrollHandle::new(),
+                    child_scroll: ScrollHandle::new(),
                     tweens: motion::Tweens::default(),
                     on_select,
                 });
@@ -366,9 +431,9 @@ impl ContextMenuPopup {
         }
     }
 
-    fn history_devices(
+    fn history_submenu(
         &mut self,
-        open: bool,
+        submenu: Option<&'static str>,
         keyboard: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -378,38 +443,48 @@ impl ContextMenuPopup {
         };
         history.open_task = None;
         history.outside_since = None;
-        let changed = history.devices != open;
+        let previous = history.submenu;
+        let changed = previous != submenu;
         if changed {
-            history.device_generation = history.device_generation.wrapping_add(1);
+            history.child_generation = history.child_generation.wrapping_add(1);
+            history.child_scroll = ScrollHandle::new();
         }
-        history.devices = open;
-        if open {
+        history.submenu = submenu;
+        if submenu.is_some() {
             history.root_scroll_y = f32::from(history.root_scroll.offset().y);
         }
-        history.keyboard_pointer = if keyboard && open {
+        history.keyboard_pointer = if keyboard && submenu.is_some() {
             platform::cursor_position()
         } else {
             None
         };
-        if keyboard && open {
-            history.active = Some(Target::AllDevices);
-        }
-        if !open && matches!(history.active, Some(Target::AllDevices | Target::Peer(_))) {
-            history.active = Some(Target::LanArrow);
+        if let Some(key) = submenu {
+            if keyboard {
+                history.active = child_targets(key, &history.groups, &history.peers)
+                    .into_iter()
+                    .next();
+            } else if history.active.as_ref().is_some_and(Target::is_child) {
+                history.active = Some(Target::trigger(key));
+            }
+        } else if history.active.as_ref().is_some_and(Target::is_child) {
+            history.active = previous.map(Target::trigger);
         }
         history.hovered = None;
-        history
-            .device_scroll
-            .set_offset(gpui::point(px(0.0), px(0.0)));
+        if !changed && keyboard {
+            history
+                .child_scroll
+                .set_offset(gpui::point(px(0.0), px(0.0)));
+        }
         if changed && !keyboard {
             self.history_advance_scope(window);
         }
         cx.notify();
     }
 
-    fn history_lan_hover(
+    fn history_submenu_hover(
         &mut self,
         lease: u64,
+        key: &'static str,
         entered: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -418,22 +493,32 @@ impl ContextMenuPopup {
             return;
         }
         let history = self.history.as_mut().unwrap();
-        history.open_task = None;
         if !entered {
+            if history
+                .open_task
+                .as_ref()
+                .is_some_and(|(pending, _)| *pending == key)
+            {
+                history.open_task = None;
+            }
             return;
         }
+        history.open_task = None;
         history.outside_since = None;
-        if history.devices {
+        if history.submenu == Some(key) {
             return;
         }
-        history.open_task = Some(cx.spawn_in(window, async move |this, cx| {
-            Timer::after(motion::HISTORY_MENU_DEVICE_OPEN).await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.lease == lease && this.history_current() {
-                    this.history_devices(true, false, window, cx);
-                }
-            });
-        }));
+        history.open_task = Some((
+            key,
+            cx.spawn_in(window, async move |this, cx| {
+                Timer::after(motion::HISTORY_MENU_DEVICE_OPEN).await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if this.lease == lease && this.history_current() {
+                        this.history_submenu(Some(key), false, window, cx);
+                    }
+                });
+            }),
+        ));
     }
 
     fn watch_history(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -473,11 +558,11 @@ impl ContextMenuPopup {
                     let scroll_y = f32::from(history.root_scroll.offset().y);
                     let root_scrolled = (scroll_y - history.root_scroll_y).abs() > 0.1;
                     history.root_scroll_y = scroll_y;
-                    if !history.devices {
+                    let Some(key) = history.submenu else {
                         return true;
-                    }
+                    };
                     if root_scrolled {
-                        this.history_devices(false, false, window, cx);
+                        this.history_submenu(None, false, window, cx);
                         return true;
                     }
                     let cursor = platform::cursor_position();
@@ -518,15 +603,10 @@ impl ContextMenuPopup {
                             (f64::from(x - left) / scale) as f32,
                             (f64::from(y - top) / scale) as f32,
                         );
-                        let row = history.row_bounds.borrow().get("lan-row").copied();
-                        row.is_some_and(|rect| contains(rect, x, y))
-                            || contains(
-                                history
-                                    .layout
-                                    .devices(row.map_or(history.layout.root.1, |rect| rect.1)),
-                                x,
-                                y,
-                            )
+                        history
+                            .trigger_rect(key)
+                            .is_some_and(|rect| contains(rect, x, y))
+                            || contains(history.child_rect(key), x, y)
                     });
                     if inside {
                         history.outside_since = None;
@@ -536,7 +616,7 @@ impl ContextMenuPopup {
                         .elapsed()
                         >= motion::HISTORY_MENU_DEVICE_LEAVE
                     {
-                        this.history_devices(false, false, window, cx);
+                        this.history_submenu(None, false, window, cx);
                     }
                     true
                 })
@@ -548,15 +628,39 @@ impl ContextMenuPopup {
         .detach();
     }
 
+    fn activate_history_target(
+        &mut self,
+        target: Target,
+        pointer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(key) = target.opens(&self.history.as_ref().unwrap().groups) {
+            self.history_submenu(Some(key), true, window, cx);
+            if pointer {
+                self.history_advance_scope(window);
+            }
+            return;
+        }
+        let selection = match target {
+            Target::Action(key) | Target::Child(key) => MenuSelection::Action(key),
+            Target::AllDevices => MenuSelection::Action("lan-share"),
+            Target::Peer(id) => MenuSelection::LanDevice(id),
+            Target::LanArrow => return,
+        };
+        self.select_history(self.lease, selection, cx);
+    }
+
     fn history_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let lease = self.lease;
+        self.history.as_mut().unwrap().open_task = None;
         if key == "tab" {
             self.select_history(lease, MenuSelection::Dismiss, cx);
             return true;
         }
         if key == "escape" {
-            if self.history.as_ref().unwrap().devices {
-                self.history_devices(false, true, window, cx);
+            if self.history.as_ref().unwrap().submenu.is_some() {
+                self.history_submenu(None, true, window, cx);
             } else {
                 self.select_history(lease, MenuSelection::Dismiss, cx);
             }
@@ -582,49 +686,34 @@ impl ContextMenuPopup {
             return true;
         }
         let history = self.history.as_ref().unwrap();
-        if key == "left" && history.devices {
-            self.history_devices(false, true, window, cx);
+        if key == "left" && history.submenu.is_some() {
+            self.history_submenu(None, true, window, cx);
             return true;
         }
-        if key == "right"
-            && matches!(
-                history.active,
-                Some(Target::Action("lan-share") | Target::LanArrow)
-            )
-        {
-            self.history_devices(true, true, window, cx);
-            return true;
+        if key == "right" {
+            let key = match history.active.as_ref() {
+                Some(Target::Action("lan-share")) => Some("lan-share"),
+                target => target.and_then(|t| t.opens(&history.groups)),
+            };
+            if key.is_some() {
+                self.history_submenu(key, true, window, cx);
+                return true;
+            }
         }
         if matches!(key, "enter" | "space") {
-            match history.active.clone() {
-                Some(Target::LanArrow) => self.history_devices(true, true, window, cx),
-                Some(Target::Action(key)) => {
-                    self.select_history(lease, MenuSelection::Action(key), cx)
-                }
-                Some(Target::AllDevices) => {
-                    self.select_history(lease, MenuSelection::Action("lan-share"), cx)
-                }
-                Some(Target::Peer(id)) => {
-                    self.select_history(lease, MenuSelection::LanDevice(id), cx)
-                }
-                None => {}
+            if let Some(target) = history.active.clone() {
+                self.activate_history_target(target, false, window, cx);
             }
             return true;
         }
         if !matches!(key, "up" | "down" | "left" | "right" | "home" | "end") {
             return false;
         }
-        let in_devices =
-            history.devices && matches!(history.active, Some(Target::AllDevices | Target::Peer(_)));
-        let targets: Vec<_> = if in_devices {
-            std::iter::once(Target::AllDevices)
-                .chain(
-                    history
-                        .peers
-                        .iter()
-                        .map(|peer| Target::Peer(peer.id.clone())),
-                )
-                .collect()
+        let active_child = history
+            .submenu
+            .filter(|_| history.active.as_ref().is_some_and(Target::is_child));
+        let targets: Vec<_> = if let Some(key) = active_child {
+            child_targets(key, &history.groups, &history.peers)
         } else {
             history
                 .groups
@@ -652,13 +741,17 @@ impl ContextMenuPopup {
             "up" | "left" => (position + targets.len() - 1) % targets.len(),
             _ => (position + 1) % targets.len(),
         };
-        self.history.as_mut().unwrap().active = Some(targets[next].clone());
-        if in_devices {
-            let history = self.history.as_mut().unwrap();
+        if active_child.is_none() && history.submenu.is_some() {
+            self.history_submenu(None, true, window, cx);
+        }
+        let history = self.history.as_mut().unwrap();
+        history.active = Some(targets[next].clone());
+        history.hovered = None;
+        if active_child.is_some() {
             history.keyboard_pointer = platform::cursor_position();
             history.outside_since = None;
         }
-        self.history.as_ref().unwrap().focus.focus(window);
+        history.focus.focus(window);
         self.history_reveal_active();
         cx.notify();
         true
@@ -679,13 +772,8 @@ impl ContextMenuPopup {
         else {
             return;
         };
-        let (viewport, scroll) = if matches!(target, Target::AllDevices | Target::Peer(_)) {
-            let top = history
-                .row_bounds
-                .borrow()
-                .get("lan-row")
-                .map_or(history.layout.root.1, |row| row.1);
-            (history.layout.devices(top), &history.device_scroll)
+        let (viewport, scroll) = if let Some(key) = history.submenu.filter(|_| target.is_child()) {
+            (history.child_rect(key), &history.child_scroll)
         } else {
             (history.layout.root, &history.root_scroll)
         };
@@ -728,8 +816,7 @@ impl ContextMenuPopup {
         let hover_target = target.clone();
         let move_target = target.clone();
         let click_target = target.clone();
-        let child_generation = matches!(target, Target::AllDevices | Target::Peer(_))
-            .then_some(history.device_generation);
+        let child_generation = target.is_child().then_some(history.child_generation);
         let probe = history.row_bounds.clone();
         let probe_id = format!("{target:?}");
         let hover = if matches!(&target, Target::Action("delete")) {
@@ -760,9 +847,9 @@ impl ContextMenuPopup {
                     return;
                 }
                 if child_generation.is_some_and(|generation| {
-                    this.history.as_ref().is_none_or(|history| {
-                        !history.devices || history.device_generation != generation
-                    })
+                    this.history
+                        .as_ref()
+                        .is_none_or(|history| !history.accepts_child(generation))
                 }) {
                     return;
                 }
@@ -778,9 +865,9 @@ impl ContextMenuPopup {
             .on_mouse_move(cx.listener(move |this, _, window, cx| {
                 if this.lease != lease
                     || child_generation.is_some_and(|generation| {
-                        this.history.as_ref().is_none_or(|history| {
-                            !history.devices || history.device_generation != generation
-                        })
+                        this.history
+                            .as_ref()
+                            .is_none_or(|history| !history.accepts_child(generation))
                     })
                 {
                     return;
@@ -793,27 +880,13 @@ impl ContextMenuPopup {
                     return;
                 }
                 if child_generation.is_some_and(|generation| {
-                    this.history.as_ref().is_none_or(|history| {
-                        !history.devices || history.device_generation != generation
-                    })
+                    this.history
+                        .as_ref()
+                        .is_none_or(|history| !history.accepts_child(generation))
                 }) {
                     return;
                 }
-                match &click_target {
-                    Target::LanArrow => {
-                        this.history_devices(true, true, window, cx);
-                        this.history_advance_scope(window);
-                    }
-                    Target::Action(key) => {
-                        this.select_history(lease, MenuSelection::Action(key), cx)
-                    }
-                    Target::AllDevices => {
-                        this.select_history(lease, MenuSelection::Action("lan-share"), cx)
-                    }
-                    Target::Peer(id) => {
-                        this.select_history(lease, MenuSelection::LanDevice(id.clone()), cx)
-                    }
-                }
+                this.activate_history_target(click_target.clone(), true, window, cx);
             }))
             .child(
                 canvas(
@@ -840,13 +913,21 @@ impl ContextMenuPopup {
     fn history_action(
         &mut self,
         action: &MenuAction,
-        primary: bool,
+        style: ActionStyle,
         scope: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.tokens.theme(self.dark).clone();
-        let count = self.history.as_ref().unwrap().context.count;
+        let history = self.history.as_ref().unwrap();
+        let count = history.context.count;
+        let primary = style == ActionStyle::Primary;
+        let target = if style == ActionStyle::Child {
+            Target::Child(action.key)
+        } else {
+            Target::Action(action.key)
+        };
+        let trigger = target.opens(&history.groups).is_some();
         let label = if action.key == "lan-share" {
             tr("发送到局域网", "Send to device").to_owned()
         } else {
@@ -854,8 +935,8 @@ impl ContextMenuPopup {
         };
         let tip = if action.key == "lan-share" {
             tr("单击发送到所有已配对设备", "Send to all paired devices").to_owned()
-        } else if primary {
-            format!("{} · {} {}", label, count, tr("项", "items"))
+        } else if primary && count > 1 {
+            format!("{label} · {}", history.context.kind_label)
         } else if let Some(scope) = scope {
             format!("{label} · {scope}")
         } else {
@@ -880,20 +961,28 @@ impl ContextMenuPopup {
             _ => action.icon(),
         };
         let mut button = self
-            .history_button(Target::Action(action.key), tip, window, cx)
+            .history_button(target, tip, window, cx)
             .text_color(tint)
             .line_height(px(18.0))
             .text_size(px(12.0))
             .children(icon.and_then(|key| self.icon(key, 16.0, icon_tint)));
         if primary {
-            button = button.h(px(32.0)).flex_1().justify_center().px(px(6.0));
-        } else {
             button = button
-                .w_full()
-                .h_full()
-                .px(px(7.0))
-                .py(px(5.0))
-                .child(div().flex_1().min_w_0().child(label));
+                .h(px(model::PRIMARY_HEIGHT))
+                .flex_1()
+                .justify_center()
+                .px(px(6.0));
+        } else {
+            button = button.w_full().h_full().px(px(7.0)).py(px(5.0)).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .when(style == ActionStyle::Child, |label| label.truncate())
+                    .child(label),
+            );
+        }
+        if trigger {
+            button = button.children(self.icon("chevron-right", 14.0, color(&theme.text_muted)));
         }
         if action.key == "lan-share" && self.history.as_ref().unwrap().peers.is_empty() {
             button = button.opacity(0.4).cursor_default();
@@ -946,11 +1035,11 @@ impl ContextMenuPopup {
             .flex()
             .flex_col()
             .flex_none()
-            .py(px(3.0))
+            .pt(px(if location { 3.0 } else { 2.0 }))
+            .pb(px(3.0))
             .gap(px(2.0))
-            .when(location, |section| {
-                section.border_t_1().border_color(color(&theme.border))
-            });
+            .border_t_1()
+            .border_color(color(&theme.border));
         for pair in actions.chunks(2) {
             let mut row = div()
                 .flex()
@@ -964,7 +1053,7 @@ impl ContextMenuPopup {
             for action in pair {
                 let button = self.history_action(
                     action,
-                    false,
+                    ActionStyle::Row,
                     if location && multiple {
                         Some(tr("首项", "First"))
                     } else {
@@ -980,17 +1069,42 @@ impl ContextMenuPopup {
         section.into_any_element()
     }
 
-    fn history_lan_row(
+    fn history_trigger_row(
         &mut self,
         action: &MenuAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let lease = self.lease;
-        let probe = self.history.as_ref().unwrap().row_bounds.clone();
+        let key = action.key;
         let theme = self.tokens.theme(self.dark).clone();
-        let expanded = self.history.as_ref().unwrap().devices;
-        let row = self.history_action(action, false, Some(tr("全部", "All")), window, cx);
+        let expanded = self.history.as_ref().unwrap().submenu == Some(key);
+        let wrapper = div()
+            .id(SharedString::from(format!(
+                "history-menu-{key}-row-{lease}"
+            )))
+            .relative()
+            .flex()
+            .h(px(30.0))
+            .flex_none()
+            .when(expanded, |row| row.bg(color(&theme.hover)).rounded(px(5.0)))
+            .on_hover(cx.listener(move |this, entered: &bool, window, cx| {
+                this.history_submenu_hover(lease, key, *entered, window, cx)
+            }));
+        if key != "lan-share" {
+            return wrapper
+                .child(self.history_action(action, ActionStyle::Row, None, window, cx))
+                .into_any_element();
+        }
+        // LAN keeps its split action: the label sends to all paired devices.
+        let probe = self.history.as_ref().unwrap().row_bounds.clone();
+        let row = self.history_action(
+            action,
+            ActionStyle::Row,
+            Some(tr("全部", "All")),
+            window,
+            cx,
+        );
         let arrow = self
             .history_button(
                 Target::LanArrow,
@@ -1013,16 +1127,7 @@ impl ContextMenuPopup {
                     .bg(color(&theme.border)),
             )
             .children(self.icon("chevron-right", 14.0, color(&theme.text_muted)));
-        div()
-            .id(SharedString::from(format!("history-menu-lan-row-{lease}")))
-            .relative()
-            .flex()
-            .h(px(30.0))
-            .flex_none()
-            .when(expanded, |row| row.bg(color(&theme.hover)).rounded(px(5.0)))
-            .on_hover(cx.listener(move |this, entered: &bool, window, cx| {
-                this.history_lan_hover(lease, *entered, window, cx)
-            }))
+        wrapper
             .child(div().flex_1().min_w_0().h_full().child(row))
             .child(arrow)
             .child(
@@ -1080,45 +1185,51 @@ impl ContextMenuPopup {
         let theme = self.tokens.theme(self.dark).clone();
         let history = self.history.as_ref().unwrap();
         let layout = history.layout;
-        let context = history.context.clone();
+        let context = &history.context;
         let groups = history.groups.clone();
         let focus = history.focus.clone();
         let root_scroll = history.root_scroll.clone();
         history.card_regions.borrow_mut().clear();
-        let root_tip = context.title.clone();
-        let context_icon = div().size(px(16.0)).flex_none().children(self.icon(
-            &context.icon,
-            16.0,
-            color(&theme.text_secondary),
-        ));
-        let context_row = rsx! {
-            <div id={"history-menu-context"} h={px(30.0)} flex_none flex items_center gap={px(7.0)} px={px(5.0)} pb={px(6.0)}>
-                {context_icon}
-                <div flex_1 min_w_0 flex items_center gap={px(6.0)}>
-                    <div flex_none text_size={px(11.0)}>{context.kind_label}</div>
-                    <div flex_1 min_w_0 truncate text_size={px(10.0)} text_color={color(&theme.text_muted)}>
-                        {context.title}
-                    </div>
-                </div>
-                <div flex_none text_size={px(10.0)} text_color={color(&theme.text_muted)}>
-                    {format!("{} {}", context.count, tr("项", "items"))}
-                </div>
-            </div>
-        }.tooltip(history_tooltip(root_tip, theme.clone()));
-        let mut contents = div().flex().flex_col().min_h_0().child(context_row);
+        let mut contents = div().flex().flex_col().min_h_0();
         if !groups.primary.is_empty() {
             let mut strip = div()
-                .h(px(38.0))
+                .h(px(model::PRIMARY_HEIGHT))
                 .flex_none()
                 .flex()
-                .p(px(2.0))
-                .gap(px(2.0))
-                .border_1()
-                .border_color(color(&theme.border))
-                .rounded(px(6.0))
-                .bg(color(&theme.secondary));
+                .items_center()
+                .gap(px(2.0));
+            // The count is a label, not an extra keyboard target. On very
+            // narrow screens preserve the buttons and their tooltips.
+            if context.count > 1 && groups.fits_count(layout.root.2) {
+                let muted = color(&theme.text_muted);
+                let tip = format!("{} · {}", context.kind_label, context.title);
+                strip = strip.child(
+                    div()
+                        .id("history-menu-context")
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .h(px(18.0))
+                        .pl(px(6.0))
+                        .pr(px(9.0))
+                        .gap(px(4.0))
+                        .border_r_1()
+                        .border_color(color(&theme.border))
+                        .text_color(muted)
+                        .text_size(px(12.0))
+                        .children(self.icon(&context.icon, 14.0, muted))
+                        .child(context.count.to_string())
+                        .tooltip(history_tooltip(tip, theme.clone())),
+                );
+            }
             for action in &groups.primary {
-                strip = strip.child(self.history_action(action, true, None, window, cx));
+                strip = strip.child(self.history_action(
+                    action,
+                    ActionStyle::Primary,
+                    None,
+                    window,
+                    cx,
+                ));
             }
             contents = contents.child(strip);
         }
@@ -1137,15 +1248,17 @@ impl ContextMenuPopup {
                 .border_t_1()
                 .border_color(color(&theme.border));
             for action in &groups.rows {
-                rows = rows.child(if action.key == "lan-share" {
-                    self.history_lan_row(action, window, cx)
-                } else {
-                    div()
-                        .h(px(30.0))
-                        .flex_none()
-                        .child(self.history_action(action, false, None, window, cx))
-                        .into_any_element()
-                });
+                rows = rows.child(
+                    if action.key == "lan-share" || groups.submenus.contains_key(action.key) {
+                        self.history_trigger_row(action, window, cx)
+                    } else {
+                        div()
+                            .h(px(30.0))
+                            .flex_none()
+                            .child(self.history_action(action, ActionStyle::Row, None, window, cx))
+                            .into_any_element()
+                    },
+                );
             }
             contents = contents.child(rows);
         }
@@ -1160,7 +1273,7 @@ impl ContextMenuPopup {
             for action in &groups.global {
                 rows = rows.child(div().h(px(30.0)).flex_none().child(self.history_action(
                     action,
-                    false,
+                    ActionStyle::Row,
                     Some(tr("全部历史", "All history")),
                     window,
                     cx,
@@ -1250,8 +1363,8 @@ impl ContextMenuPopup {
                 }
             }))
             .child(root_card);
-        if self.history.as_ref().unwrap().devices {
-            root = root.child(self.render_history_devices(window, cx));
+        if let Some(key) = self.history.as_ref().unwrap().submenu {
+            root = root.child(self.render_history_submenu(key, &groups, window, cx));
         }
         let history = self.history.as_ref().unwrap();
         let (regions, previous) = (
@@ -1293,21 +1406,9 @@ impl ContextMenuPopup {
         .into_any_element()
     }
 
-    fn render_history_devices(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn history_device_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let theme = self.tokens.theme(self.dark).clone();
-        let history = self.history.as_ref().unwrap();
-        let row = history.row_bounds.borrow().get("lan-row").copied();
-        let rect = history
-            .layout
-            .devices(row.map_or(history.layout.root.1, |row| row.1));
-        let peers = history.peers.clone();
-        let scroll = history.device_scroll.clone();
-        let generation = history.device_generation;
-        let lease = self.lease;
+        let peers = self.history.as_ref().unwrap().peers.clone();
         let mut contents = div().flex().flex_col().min_h_0().child(
             div()
                 .h(px(23.0))
@@ -1396,9 +1497,50 @@ impl ContextMenuPopup {
                 );
             contents = contents.child(button);
         }
+        contents
+    }
+
+    fn render_history_submenu(
+        &mut self,
+        key: &'static str,
+        groups: &Groups,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.tokens.theme(self.dark).clone();
+        let history = self.history.as_ref().unwrap();
+        let rect = history.child_rect(key);
+        let scroll = history.child_scroll.clone();
+        let generation = history.child_generation;
+        let multiple = history.context.count > 1;
+        let lease = self.lease;
+        let contents = if key == "lan-share" {
+            self.history_device_rows(window, cx)
+        } else {
+            let mut rows = div().flex().flex_col().min_h_0();
+            for (index, action) in groups.submenus[key].iter().enumerate() {
+                let scope = match action.key {
+                    "distinct" => Some(tr("全部历史", "All history")),
+                    "reveal-file" | "reveal-folder" if multiple => Some(tr("首项", "First")),
+                    _ => None,
+                };
+                let separate =
+                    index > 0 && matches!(action.key, "distinct" | "image-menu-settings");
+                rows = rows.child(
+                    div()
+                        .h(px(30.0))
+                        .flex_none()
+                        .when(separate, |row| {
+                            row.border_t_1().border_color(color(&theme.border))
+                        })
+                        .child(self.history_action(action, ActionStyle::Child, scope, window, cx)),
+                );
+            }
+            rows
+        };
         div()
             .id(SharedString::from(format!(
-                "history-device-menu-{lease}-{generation}"
+                "history-submenu-{lease}-{generation}"
             )))
             .absolute()
             .left(px(rect.0))
@@ -1420,20 +1562,68 @@ impl ContextMenuPopup {
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .id("history-menu-device-scroll")
+                    .id("history-submenu-scroll")
                     .w_full()
                     .h_full()
                     .overflow_y_scroll()
                     .track_scroll(&scroll)
-                    .smooth_wheel("history-menu-device-scroll", &scroll, cx)
+                    .smooth_wheel(
+                        SharedString::from(format!("history-submenu-scroll-{lease}-{generation}")),
+                        &scroll,
+                        cx,
+                    )
                     .child(contents),
             )
             .child(self.history_card_probe(1))
             .with_animation(
-                SharedString::from(format!("history-device-enter-{lease}-{generation}")),
+                SharedString::from(format!("history-submenu-enter-{lease}-{generation}")),
                 motion::enter(motion::POPUP_ENTER, motion::EASE_OUT),
                 |card, value| card.opacity(value),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_menu_submenu_navigation_is_scoped_and_lan_retains_split_action() {
+        let groups = Groups::new(vec![
+            MenuAction::submenu(
+                "image-tools",
+                "图片工具",
+                vec![
+                    MenuAction::new("image-pdf", "转为 PDF"),
+                    MenuAction::new("image-batch", "批量导出"),
+                ],
+            ),
+            MenuAction::row("lan-share", "发送到局域网"),
+            MenuAction::submenu(
+                "more-actions",
+                "更多操作",
+                vec![MenuAction::new("distinct", "去除重复")],
+            ),
+        ]);
+        assert_eq!(Target::Action("lan-share").opens(&groups), None);
+        assert_eq!(Target::trigger("lan-share"), Target::LanArrow);
+        for (key, expected) in [
+            (
+                "image-tools",
+                vec![Target::Child("image-pdf"), Target::Child("image-batch")],
+            ),
+            ("lan-share", vec![Target::AllDevices]),
+            ("more-actions", vec![Target::Child("distinct")]),
+        ] {
+            let parent = Target::trigger(key);
+            assert_eq!(parent.opens(&groups), Some(key));
+            assert!(!parent.is_child());
+            let children = child_targets(key, &groups, &[]);
+            assert_eq!(children, expected);
+            assert!(children
+                .iter()
+                .all(|target| target.is_child() && target.opens(&groups).is_none()));
+        }
     }
 }

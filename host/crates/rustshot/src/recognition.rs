@@ -178,6 +178,19 @@ impl Drop for Apartment {
         }
     }
 }
+
+#[cfg(feature = "embedded-host")]
+pub(crate) fn windows_ocr_available() -> bool {
+    if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
+        return false;
+    }
+    let _apartment = Apartment;
+    // Release the engine before RoUninitialize. In Rust 2021 a temporary in
+    // the tail expression can outlive the apartment guard.
+    let engine = OcrEngine::TryCreateFromUserProfileLanguages();
+    engine.is_ok()
+}
+
 pub fn recognize_windows(mut image: Image) -> Result<RecognizedText> {
     crate::export::flatten_on_white(&mut image.bgra);
     unsafe {

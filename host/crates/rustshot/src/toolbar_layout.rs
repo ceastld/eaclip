@@ -10,6 +10,56 @@ pub(crate) const FLYOUT_GAP: f32 = 3.;
 pub(crate) const FLYOUT_TIP_WIDTH: f32 = 14.;
 pub(crate) const FLYOUT_TIP_HEIGHT: f32 = 8.;
 
+// The standalone editor has its own command bar and a movable drawing strip.
+// Keep the same measurements for viewport fitting, hit tests, drag and paint.
+pub(crate) const IMAGE_HEADER: f32 = 52.;
+pub(crate) const IMAGE_FOOTER: f32 = 32.;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ImageStrip {
+    pub button: f32,
+    pub row: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl ImageStrip {
+    pub fn new(width: f32, slot_count: usize, english: bool) -> Self {
+        // Pointer, crop, configured slots, OCR and More. The separators frame
+        // the drawing slots, and the first item is a drag handle.
+        let buttons = slot_count + 4;
+        let available = (width - 24.).max(64.);
+        let label_width = if english { 68. } else { 56. };
+        let mut items = vec![label_width; buttons];
+        items.insert(0, crate::toolbar_groups::GRIP_WIDTH);
+        items.insert(3, 9.);
+        items.insert(items.len() - 2, 9.);
+        let labelled = primary_width(&items) <= available;
+        let (button, row) = if labelled {
+            (label_width, 50.)
+        } else {
+            (36., 36.)
+        };
+        for item in &mut items {
+            if *item == label_width {
+                *item = button;
+            }
+        }
+        let width = primary_width(&items).min(available);
+        let rows = primary_rows(&items, width);
+        Self {
+            button,
+            row,
+            width,
+            height: rows * row + (rows - 1.) * 2. + 14.,
+        }
+    }
+
+    pub fn bottom_inset(self) -> f32 {
+        IMAGE_FOOTER + 12. + self.height
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ToolbarPanel {
     #[default]
@@ -185,6 +235,64 @@ pub struct ToolbarLayout {
     property_budget: f32,
 }
 impl ToolbarLayout {
+    /// 工具菜单正文可滚动，优先留出主栏供用户关闭或切换工具。
+    pub(crate) fn image_menu_height(&self, requested: f32) -> f32 {
+        let above = self.primary.y - self.monitor.y;
+        let below = self.monitor.bottom() - self.primary.bottom();
+        requested.min((above.max(below) - 20.).max(144.))
+    }
+
+    pub(crate) fn image_editor(
+        host: (u32, u32),
+        dpi: f32,
+        position: Option<(f32, f32)>,
+        tool: Tool,
+        count: usize,
+        strip: ImageStrip,
+    ) -> Self {
+        let width = host.0 as f32 / dpi;
+        let height = host.1 as f32 / dpi;
+        let monitor = PanelRect {
+            x: 0.,
+            y: IMAGE_HEADER,
+            width,
+            height: (height - IMAGE_HEADER - IMAGE_FOOTER).max(1.),
+        };
+        let budget = (width - 24.).max(64.);
+        let (pw, ph, property_level) = property_size(tool, count, budget);
+        let (x, y) =
+            position.unwrap_or(((width - strip.width) / 2., height - strip.bottom_inset()));
+        let top = monitor.y + 10.;
+        let bottom = monitor.bottom() - 10.;
+        let primary = PanelRect {
+            x: x.clamp(12., (width - strip.width - 12.).max(12.)),
+            y: y.clamp(top, (bottom - strip.height).max(top)),
+            width: strip.width,
+            height: strip.height,
+        };
+        let properties_above =
+            primary.y - top >= ph + 8. || primary.y - top >= bottom - primary.bottom();
+        let pw = pw.min(budget);
+        let properties = PanelRect {
+            x: (primary.x + (strip.width - pw) / 2.).clamp(12., (width - pw - 12.).max(12.)),
+            y: if properties_above {
+                primary.y - 8. - ph
+            } else {
+                primary.bottom() + 8.
+            },
+            width: pw,
+            height: ph,
+        };
+        Self {
+            primary,
+            properties,
+            properties_above,
+            monitor,
+            tool,
+            property_level,
+            property_budget: budget,
+        }
+    }
     pub fn new(
         monitor: Rect,
         selected: Rect,
@@ -295,18 +403,7 @@ impl ToolbarLayout {
     ) -> Self {
         let available = (monitor.width - 24.).max(64.);
         let width = target_width.min(available);
-        let mut rows = 1_f32;
-        let mut used = 0_f32;
-        // 按实际项逐个换行，不能只用总宽度相除；窄屏会留下不足一个按钮的空隙。
-        for &item in items {
-            let next = if used == 0. { item } else { used + 2. + item };
-            if next > width - 18. && used > 0. {
-                rows += 1.;
-                used = item;
-            } else {
-                used = next;
-            }
-        }
+        let rows = primary_rows(items, width);
         let main_height = rows * 32. + (rows - 1.) * 2. + 16.;
         let budget = part.width.max(width).min(available);
         // 始终为最高的属性栏（含对象段）保留空间；选工具、悬停、打开面板不会挪动主栏。
@@ -625,6 +722,22 @@ pub fn anchor_monitor(crop: Rect, end: usize, screens: &[Rect]) -> usize {
         .map_or(end, |(_, index)| index)
 }
 
+fn primary_rows(items: &[f32], width: f32) -> f32 {
+    let mut rows = 1_f32;
+    let mut used = 0_f32;
+    // Count actual wrapped items, including the gap and the handle.
+    for &item in items {
+        let next = if used == 0. { item } else { used + 2. + item };
+        if next > width - 18. && used > 0. {
+            rows += 1.;
+            used = item;
+        } else {
+            used = next;
+        }
+    }
+    rows
+}
+
 fn primary_width(items: &[f32]) -> f32 {
     // 与 primary-toolbar 的 border + px_2 + gap(2) 一致。
     items.iter().sum::<f32>() + items.len().saturating_sub(1) as f32 * 2. + 18.
@@ -648,6 +761,73 @@ mod tests {
             assert!((layout.properties.bottom() + 8. - layout.primary.y).abs() < 0.01);
         } else {
             assert!((layout.properties.y - layout.primary.bottom() - 8.).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn image_editor_strip_uses_localized_labels_only_when_the_whole_row_fits() {
+        // Six grouped drawing slots, four commands, a grip and two separators.
+        for (english, button, width) in [(false, 56., 634.), (true, 68., 754.)] {
+            let labelled = ImageStrip::new(width + 24., 6, english);
+            assert_eq!((labelled.button, labelled.row), (button, 50.));
+            assert_eq!((labelled.width, labelled.height), (width, 64.));
+            let compact = ImageStrip::new(width + 23., 6, english);
+            assert_eq!((compact.button, compact.row), (36., 36.));
+            assert_eq!((compact.width, compact.height), (434., 50.));
+        }
+    }
+
+    #[test]
+    fn image_editor_default_strip_stays_centered_across_dpi_tools_and_selections() {
+        let slots = crate::toolbar_config::ToolbarConfig::default().slots();
+        for english in [false, true] {
+            let strip = ImageStrip::new(860., slots.len(), english);
+            for dpi in [1., 1.25, 1.5, 2.] {
+                let host = ((860. * dpi) as u32, (600. * dpi) as u32);
+                for (tool, count) in [
+                    (Tool::Edit, 0),
+                    (Tool::Crop, 0),
+                    (Tool::Text, 1),
+                    (Tool::Rectangle, 3),
+                ] {
+                    let layout = ToolbarLayout::image_editor(host, dpi, None, tool, count, strip);
+                    let bar = layout.primary;
+                    assert_eq!(bar.x + bar.width / 2., 430.);
+                    assert_eq!(bar.y, 600. - strip.bottom_inset());
+                    assert_eq!(bar.bottom(), 600. - IMAGE_FOOTER - 12.);
+                    assert!(layout.properties_above);
+                    assert_stacked(layout);
+                    assert!(layout.properties.y >= IMAGE_HEADER);
+                    let popup = layout.popup(300., 232., None, true);
+                    assert!(popup.y >= IMAGE_HEADER && popup.bottom() < layout.properties.y);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn image_editor_wrapped_strip_and_properties_follow_drag_inside_small_window() {
+        let slots = separate(&crate::toolbar_config::AVAILABLE_TOOLS);
+        let strip = ImageStrip::new(520., slots.len(), true);
+        assert_eq!((strip.width, strip.height), (496., 126.));
+        for (position, above) in [
+            (None, true),
+            (Some((-400., -400.)), false),
+            (Some((900., 900.)), true),
+        ] {
+            for (tool, count) in [(Tool::Text, 1), (Tool::Watermark, 0), (Tool::Rectangle, 2)] {
+                let layout =
+                    ToolbarLayout::image_editor((650, 500), 1.25, position, tool, count, strip);
+                assert_eq!(layout.properties_above, above);
+                assert_stacked(layout);
+                for rect in [layout.primary, layout.properties] {
+                    assert!(rect.x >= 12. && rect.right() <= 520. - 12., "{rect:?}");
+                    assert!(
+                        rect.y >= IMAGE_HEADER && rect.bottom() <= 400. - IMAGE_FOOTER,
+                        "{rect:?}"
+                    );
+                }
+            }
         }
     }
 

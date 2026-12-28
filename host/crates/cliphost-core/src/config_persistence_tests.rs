@@ -14,6 +14,53 @@ fn fixture() -> (tempfile::TempDir, HostState) {
 }
 
 #[test]
+fn image_menu_form_saves_individual_choices_and_updates_the_live_menu() {
+    use crate::image_menu::{Placement, TOOLS};
+    let (_dir, host) = fixture();
+    let menu = |key: &str| TOOLS.iter().find(|tool| tool.key == key).unwrap();
+    let values = |form: &Value| {
+        form["fields"].as_array().unwrap().iter()
+            .filter(|field| field["group"] == "图片右键菜单")
+            .map(|field| {
+                assert_eq!(field["inputType"], "enum");
+                assert_eq!(field["options"], json!(["primary", "secondary", "hidden"]));
+                (field["key"].as_str().unwrap().to_owned(), field["value"].clone())
+            })
+            .collect::<serde_json::Map<_, _>>()
+    };
+    let form = host.settings_form_get(&json!({"configId":"clip"})).unwrap();
+    let defaults = values(&form);
+    assert_eq!(defaults.len(), TOOLS.len());
+    assert_eq!(defaults["ImageMenuPin"], "primary");
+    assert_eq!(defaults["ImageMenuCopyGif"], "secondary");
+
+    let form = host.settings_form_update(&json!({"configId":"clip","values":{
+        "ImageMenuPin":"secondary", "ImageMenuEdit":"hidden", "ImageMenuCopyGif":"primary"
+    }})).unwrap();
+    let saved = values(&form);
+    assert_eq!(saved["ImageMenuPin"], "secondary");
+    assert_eq!(saved["ImageMenuEdit"], "hidden");
+    assert_eq!(saved["ImageMenuCopyGif"], "primary");
+    assert!(host.drain_push_events().iter().any(|(name, config)|
+        name == "clipConfigChanged" && menu("raishot-edit").placement(config) == Placement::Hidden));
+
+    let form = host.settings_form_update(&json!({"configId":"clip","values":{
+        "ImageMenuPin":"primary", "ImageMenuEdit":"invalid", "ImageMenuUnknown":"primary"
+    }})).unwrap();
+    let revised = values(&form);
+    assert_eq!(revised["ImageMenuPin"], "primary");
+    assert_eq!(revised["ImageMenuEdit"], "hidden");
+    assert_eq!(revised["ImageMenuCopyGif"], "primary");
+    let paths = host.inner.lock().paths.clone();
+    drop(host);
+    let host = HostState::open(paths, 28965).unwrap();
+    assert_eq!(values(&host.settings_form_get(&json!({"configId":"clip"})).unwrap()), revised);
+    assert_eq!(host.config_get()["imageMenu"], json!({
+        "raishot-pin":"primary", "raishot-edit":"hidden", "copy-as-gif":"primary"
+    }));
+}
+
+#[test]
 fn sensitive_text_setting_survives_reopen_and_preserves_history_text() {
     let (_dir, host) = fixture();
     let text = "fixture Q9vL2kX7aB3m";

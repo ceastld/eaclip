@@ -18,7 +18,7 @@ use crate::clipboard::{
 use crate::dto::{
     clip_changed_delta, clip_to_detail, clip_to_dto, favor_to_detail, favor_to_dto, favor_to_list_dto,
     favorites_changed_delta, ClipConfigDto, ClipFilterItemDto, ClipListCustomAppearanceDto,
-    ClipListRequest, PagedClipItemsResponse,
+    ClipListRequest, ClipListTabMode, PagedClipItemsResponse,
 };
 use crate::fifo::{infer_from_endpoint, order_selected_ascending, FifoCandidate};
 use crate::hide_policy::{evaluate, HostFakeFocusAction, HostHideSnapshot, HostHideTrigger};
@@ -68,6 +68,9 @@ pub(crate) mod host_lock;
 mod script_invocation;
 #[path = "file_history_host.rs"]
 mod file_history_host;
+#[cfg(all(windows, feature = "fusion"))]
+#[path = "history_ocr.rs"]
+mod history_ocr;
 #[path = "reopen_host.rs"]
 mod reopen_host;
 #[cfg(feature = "fusion")]
@@ -1371,7 +1374,6 @@ impl HostState {
         let ignore_ws = Arc::new(AtomicBool::new(config.ignore_white_space));
         let text_process_expr = Arc::new(parking_lot::Mutex::new(config.text_process_expression.clone()));
         let quicker_rpc = Arc::new(crate::quicker_rpc::Registry::default());
-        let capture_rpc = quicker_rpc.clone();
         let (file_settings, file_menu) = crate::file_menu::load_config(
             &paths.configs.join("FileMenuConfig.json"), &paths.configs.join("FileMenuCustomPaths.json"),
         )?;
@@ -1391,7 +1393,6 @@ impl HostState {
                 monitor_on.clone(),
                 deferred_hidden.clone(),
                 text_process_expr.clone(),
-                Arc::new(move |text, expression| crate::quicker_expression::transform_capture(&capture_rpc, text, expression)),
             ))
         } else {
             None
@@ -1415,6 +1416,7 @@ impl HostState {
         tracing::info!(elapsed_ms = identity_started.elapsed().as_millis(), "LAN identity initialized");
         let mut lan = LanRuntime {
             links: Default::default(),
+            presence_errors: Default::default(),
             identity,
             enabled: false,
             alias: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "EaClip".into()),
@@ -1925,7 +1927,7 @@ impl HostState {
             return;
         };
         if let Err(err) = self.execute_verb(line) {
-            tracing::warn!("Global hotkey {id} failed for line {line}: {err}");
+            tracing::warn!(id, %err, "Global hotkey failed");
         }
     }
 
@@ -2715,7 +2717,7 @@ impl HostState {
         })
     }
 
-    // 旧客户端读取的兼容字段。桌面命令管道只接收入站命令。
+    // 旧客户端读取的通用回调状态。仅能手动运行动作的启动插件不提供通用回调。
     pub fn quicker_status(&self) -> Value {
         json!({ "connected": false, "pipes": VERB_RPC_PIPES, "pipe": VERB_RPC_PIPE_V1, "hint": "" })
     }
@@ -2890,18 +2892,18 @@ impl HostState {
                 let mut decoded = db.list_clips_by_ids(&refs).map_err(|e| e.to_string())?;
                 (ids.iter().filter_map(|id| decoded.remove(id)).collect(), total as i32)
             } else {
-                let items = db.list_clips().map_err(|e| e.to_string())?;
+                let (items, ocr) = search_candidates(&db, &query, &filter_type)?;
                 // Reading may refresh an externally changed projection; stamp after it.
                 let stamp = db.change_stamp().map_err(|e| e.to_string())?;
                 drop(db);
-                let sorted = self.filter_sort(items, &request, &query, &filter_type, &hidden, star_type, now, &foreground);
+                let sorted = self.filter_sort(items, &ocr, &request, &query, &filter_type, &hidden, star_type, now, &foreground);
                 *self.search_pages.lock() = Some(SearchPages { key, stamp, ids: sorted.iter().map(|item| item.id.clone()).collect() });
                 let total = sorted.len() as i32;
                 (sorted.into_iter().skip(skip as usize).take(take as usize).collect(), total)
             }
         } else {
-            let items = store.lock().list_clips().map_err(|e| e.to_string())?;
-            let sorted = self.filter_sort(items, &request, &query, &filter_type, &hidden, star_type, now, &foreground);
+            let (items, ocr) = search_candidates(&store.lock(), &query, &filter_type)?;
+            let sorted = self.filter_sort(items, &ocr, &request, &query, &filter_type, &hidden, star_type, now, &foreground);
             let total = sorted.len() as i32;
             (sorted.into_iter().skip(skip as usize).take(take as usize).collect(), total)
         };
@@ -2910,16 +2912,20 @@ impl HostState {
 
     #[allow(clippy::too_many_arguments)]
     fn filter_sort(
-        &self, items: Vec<ClipRecord>, request: &ClipListRequest, query: &str, filter_type: &str,
+        &self, items: Vec<ClipRecord>, ocr: &HashMap<String, String>, request: &ClipListRequest, query: &str, filter_type: &str,
         hidden: &HashSet<String>, star_type: i32, now: chrono::DateTime<Utc>, foreground: &str,
     ) -> Vec<ClipRecord> {
+        use crate::clip_fuzzy::ceabox_matcher::ImageOcrText;
+        let lower_query = query.to_lowercase();
         // Fuzzy text matching dominates and is pure per item: run the same
         // predicate chain on all cores and keep the original order.
         let keep = parallel_map(&items, |item| {
             !hidden.contains(&item.id)
                 && matches_type(item, filter_type)
                 && matches_star(item, star_type)
-                && matches_query(item, query)
+                && (matches_query(item, query)
+                    || (item.kind == ClipKind::ImageClipItem && ocr.get(&item.id)
+                        .is_some_and(|text| ImageOcrText::new(text).matches(&lower_query))))
                 && matches_process(item, request.process_filter.as_ref(), foreground)
                 && matches_usage(item, request.usage_filter.unwrap_or(0))
                 && matches_create_time(
@@ -3768,6 +3774,9 @@ impl HostState {
                 merge_config(&mut cfg, params);
                 cfg.max_item_size = cfg.max_item_size.max(1);
             }
+        }
+        if let Some(mode) = take_str(params, "clipListTabMode", "ClipListTabMode") {
+            cfg.clip_list_tab_mode = ClipListTabMode::parse(&mode);
         }
         if let Some(size) = params.get("clipListFontSizePx")
             .or_else(|| params.get("ClipListFontSizePx"))
@@ -4979,14 +4988,13 @@ impl HostState {
                     inner.config.text_process_expression.clone(),
                 )
             };
-            if let Some(clip) = crate::clipboard::item_from_snapshot_with_transform(
+            if let Some(clip) = crate::clipboard::item_from_snapshot_ordered(
                 snap,
                 &data_root,
                 "",
                 ignore_ws,
                 collect_quicker,
                 &expression,
-                &|text, expression| crate::quicker_expression::transform_capture(&self.quicker_rpc, text, expression),
             ) {
                 let favor = FavorRecord::from_clip(&clip, parent_id);
                 self.insert_favor_indexed(&favor, &mut insert_index)?;
@@ -6262,6 +6270,9 @@ impl HostState {
                 .cloned()
                 .ok_or_else(|| "Text action not found.".to_string())?
         };
+        if crate::text_actions::is_quicker_action(&action) {
+            crate::quicker_action::require_windows()?;
+        }
         let target = self.prepare_selection_target(source_handle)?;
         let selection = if crate::text_actions::needs_input(&action) {
             match self.capture_selection_versioned(target, crate::clipboard::read_selection_text)
@@ -6550,6 +6561,13 @@ impl HostState {
             if *current == next { false } else { *current = next; true }
         };
         if changed {
+            // Use the same state transition for logs and UI events. A busy
+            // port is retried every two seconds until the listener starts.
+            if error.is_empty() {
+                tracing::info!(port, "ClipLink LAN listener recovered");
+            } else {
+                tracing::warn!(port, %error, "ClipLink LAN listener failed");
+            }
             self.push_event(crate::lan::PEERS_CHANGED_EVENT, json!({"reason": "listener", "port": port, "error": error}));
         }
     }
@@ -6913,20 +6931,29 @@ impl HostState {
         let probes = paired.into_iter().filter_map(|peer| {
             crate::lan::probe_paired_peer(&peer).map(|live| (peer, live))
         }).collect();
-        let updated = self.lan.lock().refresh_presence(probes);
-        let changed = match updated {
-            Ok(changed) => changed,
-            Err(error) => {
-                tracing::warn!(%error, "LAN peer presence could not be saved");
-                false
+        let mut lan = self.lan.lock();
+        match lan.refresh_presence(probes) {
+            Ok(false) => return, // No peers to persist, not a successful retry.
+            Ok(true) => {
+                let recovered = lan.presence_errors.recovered();
+                drop(lan);
+                if let Some(failures) = recovered {
+                    tracing::info!(failures, "LAN peer presence save recovered");
+                }
             }
-        };
-        if changed {
-            self.inner.lock().capture.push(
-                crate::lan::PEERS_CHANGED_EVENT,
-                json!({ "presence": true }),
-            );
+            Err(error) => {
+                let report = lan.presence_errors.failure(&error);
+                drop(lan);
+                if let Some(attempts) = report {
+                    tracing::warn!(%error, attempts, "LAN peer presence could not be saved");
+                }
+                return;
+            }
         }
+        self.inner.lock().capture.push(
+            crate::lan::PEERS_CHANGED_EVENT,
+            json!({ "presence": true }),
+        );
     }
 
     pub fn lan_take_outbound(&self) -> Option<(Vec<u8>, bool)> {
@@ -8071,9 +8098,8 @@ impl HostState {
     pub fn poll_window_state_persistence(&self) {
         if !self.window_states.has_due(Instant::now()) { return; }
         let root = self.inner.lock().paths.data_root.clone();
-        if let Err(error) = self.window_states.flush(&root, false) {
-            tracing::warn!(%error, "Window state save failed; latest state remains queued");
-        }
+        // The writer reports individual failures and requeues them for retry.
+        let _ = self.window_states.flush(&root, false);
     }
 
     fn clean_up_data(&self, is_exit_flush: bool) {
@@ -10663,7 +10689,7 @@ impl HostState {
         }
         // C# `FavorItem.Execute(owner)`: GetLastForegroundWindow(owner) then SetAsForeground
         // only when FG == owner; then Item.Execute + UpdateUsageInfo.
-        if self.require_external_effects("focus an external menu window").is_ok() {
+        if item.kind != ClipKind::ActionClipItem && self.require_external_effects("focus an external menu window").is_ok() {
             self.ensure_last_window_focus(source_hwnd);
         }
         let result = match item.kind {
@@ -10689,7 +10715,7 @@ impl HostState {
                 Ok(invoke_ok(true, "None", Value::Null))
             }
             ClipKind::ActionClipItem => {
-                // C# ClipItemHost.RunQuickerAction → plugin RPC, else quicker:runaction URI.
+                // API callers have no native user gesture. Keep the legacy URI path.
                 let action_id = crate::quicker_action::action_id_from_payload(item.body_text.as_deref().unwrap_or(""))?;
                 self.run_quicker_action(&action_id, &item.execute_param)?;
                 Ok(invoke_ok(true, "None", Value::Null))
@@ -10793,6 +10819,14 @@ impl HostState {
             Some("window-center") => {
                 crate::window_menu::move_to_center(hwnd)?;
                 Ok(invoke_ok(false, "None", Value::Null))
+            }
+            Some("window-opacity-preset") => {
+                let percent = node.payload["opacityPercent"].as_u64()
+                    .filter(|p| (10..=100).contains(p) && p % 10 == 0)
+                    .ok_or("Invalid window opacity")?;
+                let current = f64::from(crate::menu_api::opacity_alpha(percent as u8));
+                let patched = self.set_menu_opacity(session_id, node_id, hwnd, current, native)?;
+                Ok(invoke_ok(false, "ParentChildren", patched))
             }
             Some("window-close") => {
                 crate::window_menu::close(hwnd)?;
@@ -11371,24 +11405,56 @@ impl HostState {
         Ok(())
     }
 
-    fn run_quicker_action(&self, action_id: &str, quicker_in_params: &str) -> Result<(), String> {
-        self.run_quicker_action_guarded(action_id, quicker_in_params, Arc::new(|| Ok(())))
+    /// Windows only. Called only from a claimed native menu or search result.
+    /// An asynchronous acknowledgement may record usage or show a warning,
+    /// but cannot close a later menu or send anything to the foreground app.
+    fn run_native_quicker_favorite(&self, item: &FavorRecord,
+        verify: Arc<dyn Fn() -> Result<(), String> + Send + Sync>) -> Result<(), String> {
+        crate::quicker_action::require_windows()?;
+        self.require_external_effects("run an external Quicker action")?;
+        let action_id = crate::quicker_action::action_id_from_payload(
+            item.body_text.as_deref().unwrap_or(""),
+        )?;
+        #[cfg(windows)]
+        {
+            use crate::quicker_rpc::DispatchResult;
+            let host = self.clone();
+            let id = item.id.clone();
+            let finish = move |result| match result {
+                DispatchResult::Accepted => host.touch_favor_usage(&id),
+                DispatchResult::RemoteError => host.popup_warning(tr(
+                    "Quicker 返回错误，请先确认动作是否已运行再重试。",
+                    "Quicker returned an error. Check whether the action ran before retrying.",
+                )),
+                DispatchResult::Unknown => host.popup_warning(tr(
+                    "未收到 Quicker 的确认。动作可能已运行，请先核实再重试。",
+                    "No confirmation from Quicker. Check whether the action ran before retrying.",
+                )),
+            };
+            if self.quicker_rpc.post_favorite(&action_id, &item.execute_param, verify.as_ref(), finish)? {
+                return Ok(());
+            }
+        }
+        if item.execute_param.len() > crate::quicker_action::MAX_URI_PARAM_LENGTH {
+            return Err(tr(
+                "动作参数过长，请先从 Quicker 打开 EaClip 以连接启动插件。",
+                "The action parameters are too long. Open EaClip from Quicker to connect its launcher.",
+            ).into());
+        }
+        self.launch_quicker_uri(&action_id, &item.execute_param, verify.as_ref())?;
+        self.touch_favor_usage(&item.id);
+        Ok(())
     }
 
-    fn run_quicker_action_guarded(&self, action_id: &str, quicker_in_params: &str,
-        verify: Arc<dyn Fn() -> Result<(), String> + Send + Sync>) -> Result<(), String> {
+    fn run_quicker_action(&self, action_id: &str, quicker_in_params: &str) -> Result<(), String> {
         self.require_external_effects("run an external Quicker action")?;
-        let action_id = action_id.trim();
-        if action_id.is_empty() { return Err("未设置 Quicker 动作 ID。".into()); }
-        if let Some(session) = self.quicker_rpc.select() {
-            session.call_guarded("quicker.invokeAction", json!({"ActionId": action_id, "QuickerInParams": quicker_in_params}),
-                crate::quicker_rpc::ACTION_TIMEOUT, verify)?;
-            // RPC parameters are not subject to the shell URI's length limit.
-            // Never retry through ShellExecute when the plugin fails or times out.
-            return Ok(());
-        }
+        self.launch_quicker_uri(action_id, quicker_in_params, &|| Ok(()))
+    }
+
+    fn launch_quicker_uri(&self, action_id: &str, quicker_in_params: &str,
+        verify: &dyn Fn() -> Result<(), String>) -> Result<(), String> {
         let uri = crate::quicker_action::run_with_launcher(action_id, quicker_in_params, |uri| {
-            self.open_shell_target_guarded(uri, verify.as_ref())
+            self.open_shell_target_guarded(uri, verify)
         })?;
         self.inner.lock().last_quicker_action_uri = Some(uri);
         Ok(())
@@ -11650,17 +11716,24 @@ impl HostState {
         if node.role.as_deref() == Some("window-opacity") {
             let current = value.unwrap_or(node.value.map(|v| v.3).unwrap_or(255.0));
             let hwnd = node.payload.get("windowHandle").and_then(|v| v.as_i64()).unwrap_or(0);
-            let alpha = current.clamp(26.0, 255.0) as u8;
-            let patched = if let Some(request) = native {
-                self.set_native_menu_opacity(hwnd, alpha, request)?;
-                self.patch_native_menu_value(node_id, current, request)?
-            } else {
-                crate::window_menu::set_opacity(hwnd, alpha)?;
-                self.menus.patch_value(session_id, node_id, current)?
-            };
+            let patched = self.set_menu_opacity(session_id, node_id, hwnd, current, native)?;
             return Ok(invoke_ok(false, "Node", patched));
         }
         Ok(invoke_ok(false, "None", Value::Null))
+    }
+
+    fn set_menu_opacity(
+        &self, session_id: &str, node_id: &str, hwnd: i64, current: f64,
+        native: Option<&NativeSuperMenuPasteRequest>,
+    ) -> Result<Value, String> {
+        let alpha = current.clamp(26.0, 255.0) as u8;
+        if let Some(request) = native {
+            self.set_native_menu_opacity(hwnd, alpha, request)?;
+            self.patch_native_menu_value(node_id, current, request)
+        } else {
+            crate::window_menu::set_opacity(hwnd, alpha)?;
+            self.menus.patch_value(session_id, node_id, current)
+        }
     }
 
     pub fn menu_sessions(&self) -> Value {
@@ -11885,7 +11958,7 @@ impl HostState {
         match decision.window_action {
             crate::hide_policy::HostDismissAction::Hide => {
                 if inner.window_visible {
-                    tracing::info!(target: "cliphost_core::window_lifecycle", ?trigger,
+                    tracing::debug!(target: "cliphost_core::window_lifecycle", ?trigger,
                         reason = %decision.reason, generation = inner.clipboard_activation_generation,
                         "Clipboard dismissed by policy");
                     drop_queued_window_input(inner, "clipboard");
@@ -12833,17 +12906,14 @@ impl HostState {
                     "autorun": args.autorun,
                 })))
             }
-            HostVerb::Unknown { verb, line } => {
+            HostVerb::Unknown { verb, line: _line } => {
                 #[cfg(feature = "private-sync")]
-                if verb == "relay-sync" { return self.relay_verb(&line); }
+                if verb == "relay-sync" { return self.relay_verb(&_line); }
+                // Unrecognized input can include user text or credentials.
                 if verb == "setting" {
-                    tracing::warn!(
-                        "EaClip setting verb: unsupported page (line: {line})."
-                    );
+                    tracing::warn!("EaClip setting verb: unsupported page");
                 } else {
-                    tracing::info!(
-                        "EaClip verb stub: no handler for verb {verb} (line: {line}). Placeholder until routed in EaClip."
-                    );
+                    tracing::debug!("EaClip received an unsupported verb");
                 }
                 Ok(verb_ok(json!({})))
             }
@@ -13061,8 +13131,7 @@ impl HostState {
                 inner.config.text_process_expression.clone(),
             )
         };
-        let Some(clip) = crate::clipboard::capture_once_with_transform(&data_root, ignore_ws, collect, &expr,
-            &|text, expression| crate::quicker_expression::transform_capture(&self.quicker_rpc, text, expression)) else {
+        let Some(clip) = crate::clipboard::capture_once_with(&data_root, ignore_ws, collect, &expr) else {
             return Ok(json!({ "ok": true, "captured": false }));
         };
         let store = self.store();
@@ -13212,14 +13281,13 @@ impl HostState {
                         inner.config.text_process_expression.clone(),
                     )
                 };
-                let Some(clip) = crate::clipboard::item_from_snapshot_with_transform(
+                let Some(clip) = crate::clipboard::item_from_snapshot_ordered(
                     snap,
                     &data_root,
                     "",
                     ignore_ws,
                     collect_quicker,
                     &expr,
-                    &|text, expression| crate::quicker_expression::transform_capture(&self.quicker_rpc, text, expression),
                 ) else {
                     // C# MessageBox then return; ExecuteLine does not throw.
                     self.show_host_toast(
@@ -14677,7 +14745,7 @@ fn cancel_clipboard_escape_for_new_layer(inner: &mut HostInner) {
 
 fn hide_clipboard_window_locked(inner: &mut HostInner) {
     if inner.window_visible {
-        tracing::info!(target: "cliphost_core::window_lifecycle",
+        tracing::debug!(target: "cliphost_core::window_lifecycle",
             generation = inner.clipboard_activation_generation, "Clipboard Hide requested");
     }
     inner.clipboard_focus_refused = false;
@@ -15599,6 +15667,19 @@ fn parse_optional_bool(args: &[String], index: &mut usize) -> bool {
 
 fn normalize_query(query: &str) -> String {
     crate::clip_fuzzy::normalize_for_search(query)
+}
+
+// Keep derived OCR separate from the records that feed display, copying and edits.
+fn search_candidates(
+    db: &AppStore, query: &str, filter_type: &str,
+) -> Result<(Vec<ClipRecord>, HashMap<String, String>), String> {
+    let items = db.list_clips().map_err(|e| e.to_string())?;
+    let ocr = if query.is_empty() || !crate::clip_filter::matches(ClipKind::ImageClipItem, true, filter_type) {
+        HashMap::new()
+    } else {
+        db.history_ocr_texts(&items).map_err(|e| e.to_string())?
+    };
+    Ok((items, ocr))
 }
 
 fn visual_title(item: &ClipRecord) -> String {
@@ -16783,6 +16864,7 @@ fn parse_ui_theme_api_key(mode: &str) -> String {
 }
 
 fn merge_config(cfg: &mut ClipConfigDto, params: &Value) {
+    crate::image_menu::apply_settings(cfg, params);
     if let Some(v) = params
         .get("clipMonitorOn")
         .or_else(|| params.get("ClipMonitorOn"))
@@ -23978,6 +24060,7 @@ mod tests {
         assert_eq!(pasted["closeMenu"], true);
     }
 
+    #[cfg(windows)]
     #[test]
     fn favor_action_item_invoke_records_runaction_uri() {
         crate::clipboard::force_headless(true);
@@ -24027,8 +24110,10 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn quicker_rpc_action_preserves_parameters_and_never_retries_failed_dispatch() {
+        use crate::{pipe_rpc::{encode_frame, PipeRpcMessage, StopSignal}, quicker_rpc};
         use tokio::io::AsyncWriteExt;
         crate::clipboard::force_headless(true);
         let dir = tempdir().unwrap();
@@ -24037,50 +24122,78 @@ mod tests {
         let calls = shell_calls.clone();
         host.set_shell_open_runner(move |_| { calls.fetch_add(1, Ordering::SeqCst); Ok(()) });
         let (server, mut peer) = tokio::io::duplex(65536);
-        let serving = tokio::spawn(crate::quicker_rpc::serve(server, host.quicker_rpc(), "fixture", Arc::new(crate::pipe_rpc::StopSignal::default()), Arc::new(|_| None)));
-        let ping = crate::quicker_rpc::read_message(&mut peer).await.unwrap().unwrap();
-        let mut response = ping.clone();
-        response.type_name = "response".into();
-        response.method = None;
-        response.payload = Some(json!("pong"));
-        peer.write_all(&crate::pipe_rpc::encode_frame(&response).unwrap()).await.unwrap();
+        let serving = tokio::spawn(quicker_rpc::serve_inbound(
+            server, host.quicker_rpc(), VERB_RPC_PIPE_V1, true, Arc::new(StopSignal::default()), Arc::new(|message| {
+                let mut reply = message.clone();
+                reply.type_name = "response".into();
+                Some(reply)
+            }),
+        ));
         tokio::time::timeout(Duration::from_secs(2), async {
-            while host.quicker_rpc.select().is_none() { tokio::time::sleep(Duration::from_millis(5)).await; }
+            while !host.quicker_rpc.connection_state().client_connected { tokio::task::yield_now().await; }
         }).await.unwrap();
-        let long_params = "参数😀".repeat(2000);
-        for fail in [false, true] {
-            let (caller, params) = (host.clone(), long_params.clone());
-            let call = tokio::task::spawn_blocking(move || caller.run_quicker_action(" fixture-action ", &params));
-            let request = crate::quicker_rpc::read_message(&mut peer).await.unwrap().unwrap();
-            assert_eq!(request.method.as_deref(), Some("quicker.invokeAction"));
-            assert_eq!(request.payload.as_ref().unwrap()["ActionId"], "fixture-action");
-            assert_eq!(request.payload.as_ref().unwrap()["QuickerInParams"], long_params);
-            let reply = if fail { crate::pipe_rpc::PipeRpcMessage::error(request.id, "remote_error", "action failed after dispatch") }
-                else { let mut reply = response.clone(); reply.id = request.id; reply.payload = None; reply };
-            peer.write_all(&crate::pipe_rpc::encode_frame(&reply).unwrap()).await.unwrap();
-            assert_eq!(call.await.unwrap().is_err(), fail);
-            assert_eq!(shell_calls.load(Ordering::SeqCst), 0);
+        assert!(host.quicker_rpc.select().is_none(), "no general callback provider");
+        assert_eq!(host.main_host_state_dto()["quickerRpcConnected"], false);
+        let clip = ClipRecord {
+            kind: ClipKind::ActionClipItem,
+            execute_param: "参数😀\n".repeat(2000),
+            ..ClipRecord::new_text(r#"{"Id":"fixture-action"}"#, "")
+        };
+        let mut item = FavorRecord::from_clip(&clip, None);
+        host.store().lock().insert_favor(&item).unwrap();
+        let count = || host.store().lock().get_usage(&crate::store::favor_usage_key(&item.id)).unwrap().usage_count;
+        let launch = |item: &FavorRecord| host.run_native_quicker_favorite(item, Arc::new(|| Ok(())));
+        // The same single-thread runtime must be able to read a request AFTER
+        // the click returns. A synchronous wait for the peer would deadlock.
+        assert!(host.run_native_quicker_favorite(&item, Arc::new(|| Err("retired".into()))).is_err());
+        launch(&item).unwrap();
+        assert!(launch(&item).is_err(), "busy plugin must not reroute to URI");
+        async fn read(peer: &mut tokio::io::DuplexStream) -> PipeRpcMessage {
+            tokio::time::timeout(Duration::from_secs(4), quicker_rpc::read_message(peer)).await.unwrap().unwrap().unwrap()
         }
-        // A connected but unresponsive plugin might already have executed the action.
-        let caller = host.clone();
-        let call = tokio::task::spawn_blocking(move || caller.run_quicker_action("fixture-action", "timeout"));
-        let request = crate::quicker_rpc::read_message(&mut peer).await.unwrap().unwrap();
-        assert!(call.await.unwrap().unwrap_err().contains("超时"));
-        let cancel = crate::quicker_rpc::read_message(&mut peer).await.unwrap().unwrap();
+        let request = read(&mut peer).await;
+        assert_eq!(request.method.as_deref(), Some("quicker.invokeAction"));
+        assert_eq!(request.payload.as_ref().unwrap()["ActionId"], "fixture-action");
+        assert_eq!(request.payload.as_ref().unwrap()["QuickerInParams"], item.execute_param);
+        assert_eq!(count(), 0);
+        let mut reply = request;
+        reply.type_name = "response".into();
+        reply.method = None;
+        reply.payload = None;
+        peer.write_all(&encode_frame(&reply).unwrap()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while count() == 0 { tokio::time::sleep(Duration::from_millis(5)).await; }
+        }).await.unwrap();
+        item.execute_param = "reject".into();
+        launch(&item).unwrap();
+        let request = read(&mut peer).await;
+        let failure = PipeRpcMessage::error(request.id, "remote_error", "action failed after dispatch");
+        peer.write_all(&encode_frame(&failure).unwrap()).await.unwrap();
+        // Synchronize with the read loop by waiting for its next inbound response.
+        let version = PipeRpcMessage::request(44, "cliphost.getFileVersion", Value::Null);
+        peer.write_all(&encode_frame(&version).unwrap()).await.unwrap();
+        assert_eq!(read(&mut peer).await.id, 44);
+        launch(&item).unwrap();
+        let request = read(&mut peer).await;
+        let cancel = read(&mut peer).await;
         assert_eq!((cancel.type_name.as_str(), cancel.id), ("cancel", request.id));
-        assert_eq!(shell_calls.load(Ordering::SeqCst), 0);
-        let caller = host.clone();
-        let call = tokio::task::spawn_blocking(move || caller.run_quicker_action("fixture-action", "disconnect"));
-        crate::quicker_rpc::read_message(&mut peer).await.unwrap().unwrap();
+        reply.id = request.id;
+        peer.write_all(&encode_frame(&reply).unwrap()).await.unwrap();
+        launch(&item).unwrap();
+        assert_eq!(read(&mut peer).await.method.as_deref(), Some("quicker.invokeAction"));
         drop(peer);
-        assert!(call.await.unwrap().unwrap_err().contains("断开"));
         serving.await.unwrap().unwrap();
+        assert_eq!(count(), 1);
         assert_eq!(shell_calls.load(Ordering::SeqCst), 0);
-        // A fresh call made while offline may still use the existing URI fallback.
-        host.run_quicker_action("fixture-action", "offline").unwrap();
+        item.execute_param = "长参数".repeat(1000);
+        assert!(launch(&item).is_err(), "never launch a truncated action");
+        assert_eq!(shell_calls.load(Ordering::SeqCst), 0);
+        item.execute_param = "offline".into();
+        launch(&item).unwrap();
         assert_eq!(shell_calls.load(Ordering::SeqCst), 1);
     }
 
+    #[cfg(windows)]
     #[test]
     fn quicker_launch_failure_preserves_menu_and_panel_usage_until_retry() {
         crate::clipboard::force_headless(true);
@@ -24151,15 +24264,21 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let seen = calls.clone();
         host.set_shell_open_runner(move |uri| { seen.lock().push(uri.to_string()); Ok(()) });
-        host.panel_invoke(&json!({"favorId":folder["id"], "itemId":id})).unwrap();
-        assert_eq!(*calls.lock(), ["quicker:runaction:fixture-action-id?中文\n第二行"]);
+        let launched = host.panel_invoke(&json!({"favorId":folder["id"], "itemId":id}));
+        if cfg!(windows) {
+            launched.unwrap();
+            assert_eq!(*calls.lock(), ["quicker:runaction:fixture-action-id?中文\n第二行"]);
+        } else {
+            assert!(launched.unwrap_err().contains("Windows"));
+            assert!(calls.lock().is_empty());
+        }
         let mut broken = item.clone();
         for raw in [r#"{"Title":"missing ID"}"#, r#"{"Id":""}"#, "{broken JSON"] {
             broken.body_text = Some(raw.into());
             store.lock().save_favor(&broken).unwrap();
             assert!(host.panel_invoke(&json!({"favorId":folder["id"], "itemId":id})).is_err());
         }
-        assert_eq!(calls.lock().len(), 1, "malformed metadata must never reach the protocol handler");
+        assert_eq!(calls.lock().len(), usize::from(cfg!(windows)), "malformed metadata must never reach the protocol handler");
         assert_eq!(store.lock().get_usage(&crate::store::favor_usage_key(id)).unwrap().usage_count, 1);
     }
 
@@ -24202,6 +24321,7 @@ mod tests {
         assert!(!invalid.looks_equal(&other_invalid), "missing identifiers must not merge unrelated actions");
     }
 
+    #[cfg(windows)]
     #[test]
     fn quicker_launch_failure_stops_text_action_before_any_output() {
         use std::sync::atomic::AtomicUsize;
@@ -25305,6 +25425,41 @@ mod tests {
         assert_eq!(reopened.ui_language(), crate::i18n::LanguageMode::English);
         reopened.config_update(&json!({ "UiLanguage": "fr" })).unwrap();
         assert_eq!(reopened.config_get()["uiLanguage"], "system");
+    }
+
+    #[test]
+    fn clip_list_tab_mode_round_trips_without_changing_filters() {
+        crate::clipboard::force_headless(true);
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::from_data_root(dir.path().join("BetterClipTauri"));
+        paths.ensure().unwrap();
+        let file = paths.configs.join("ClipConfig.json");
+        std::fs::write(&file, r#"{"ClipListSeparatePinnedUi":true}"#).unwrap();
+        let host = HostState::open(paths.clone(), 28965).unwrap();
+        assert_eq!(host.config_get()["clipListTabMode"], "default");
+        let filters = host.filters_get();
+        host.config_update(&json!({"clipListTabMode":"icons"})).unwrap();
+        assert_eq!(host.config_get()["clipListTabMode"], "icons");
+        host.drain_push_events();
+        let form = host.settings_form_update(&json!({
+            "configId": "clip", "values": {"ClipListTabMode":"iconText"}
+        })).unwrap();
+        let field = form["fields"].as_array().unwrap().iter()
+            .find(|field| field["key"] == "ClipListTabMode").unwrap();
+        assert_eq!(field["value"], "iconText");
+        assert_eq!(field["options"], json!(["default", "iconText", "icons"]));
+        assert_eq!(field["selectionItems"][1]["key"], field["value"]);
+        assert!(host.drain_push_events().iter().any(|(name, value)| {
+            name == "clipConfigChanged" && value["clipListTabMode"] == "iconText"
+        }));
+        assert_eq!(host.filters_get(), filters);
+        drop(host);
+        let reopened = HostState::open(paths.clone(), 28965).unwrap();
+        assert_eq!(reopened.config_get()["clipListTabMode"], "iconText");
+        assert_eq!(reopened.config_get()["clipListSeparatePinnedUi"], true);
+        drop(reopened);
+        std::fs::write(&file, r#"{"ClipListTabMode":"unknown"}"#).unwrap();
+        assert_eq!(load_config(&paths).unwrap().clip_list_tab_mode, ClipListTabMode::Default);
     }
 
     #[test]

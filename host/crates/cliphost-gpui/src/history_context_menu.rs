@@ -1,26 +1,96 @@
 //! History-specific action availability and immutable menu-source projection.
 use super::*;
 use crate::menu::{HistoryMenuContext, HistoryMenuPeer};
-use cliphost_core::dto::ClipboardItemDto;
+use cliphost_core::{
+    dto::ClipboardItemDto,
+    image_menu::{Placement, TOOLS},
+};
 
 fn text_like(kind: &str) -> bool {
     matches!(kind, "TextClipItem" | "HtmlClipItem" | "QQRichTextItem")
 }
 
-pub(super) fn entries(
+fn images_only(items: &[&ClipboardItemDto], count: usize) -> bool {
+    count > 0
+        && items.len() == count
+        && items
+            .iter()
+            .all(|item| item.kind == "ImageClipItem" && !item.id.is_empty())
+}
+
+fn image_actions(
+    count: usize,
+    available: bool,
+    config: &Value,
+    entries: &mut Vec<MenuEntry>,
+    more: &mut Vec<MenuAction>,
+) {
+    let mut tools = Vec::new();
+    for tool in TOOLS {
+        let usable = match tool.key {
+            "copy-as-gif" => count == 1,
+            "image-batch" if count < 2 => false,
+            "raishot-pin" if count > 1 => {
+                available && HostState::history_image_tool_available("pin", count)
+            }
+            key if MenuAction::raishot_mode(key).is_some() => count == 1 && available,
+            key => {
+                available
+                    && key
+                        .strip_prefix("image-")
+                        .is_some_and(|id| HostState::history_image_tool_available(id, count))
+            }
+        };
+        if !usable {
+            continue;
+        }
+        let label = if tool.key == "raishot-pin" && count > 1 {
+            tr("分别贴到屏幕", "Pin images to screen")
+        } else {
+            tool.label.get()
+        };
+        let action = MenuAction::new(tool.key, label);
+        match tool.placement(config) {
+            Placement::Primary => entries.push(MenuEntry::Action(action)),
+            Placement::Secondary => tools.push(action),
+            Placement::Hidden => {}
+        }
+    }
+    let settings = MenuAction::new(
+        "image-menu-settings",
+        tr("自定义图片菜单…", "Customize image menu…"),
+    );
+    if tools.is_empty() {
+        // Keep a way back to settings without an otherwise empty flyout.
+        more.push(settings);
+    } else {
+        tools.push(settings);
+        entries.push(MenuAction::submenu(
+            "image-tools",
+            tr("图片工具", "Image tools"),
+            tools,
+        ));
+    }
+}
+
+pub(crate) fn entries(
     items: &[&ClipboardItemDto],
     count: usize,
     providers: (bool, bool),
     raishot_available: bool,
+    config: &Value,
+    has_peers: bool,
 ) -> Vec<MenuEntry> {
+    let images = images_only(items, count);
     let single = count == 1;
     let multi = count > 1;
-    let first = items.first().copied();
+    let first = items.first().copied().filter(|_| items.len() == count);
     let has_text = items.iter().any(|item| text_like(&item.kind));
     let locate =
         first.is_some_and(|item| matches!(item.kind.as_str(), "FileClipItem" | "ImageClipItem"));
     let all_pinned = !items.is_empty() && items.iter().all(|item| item.is_top);
     let any_pinned = items.iter().any(|item| item.is_top);
+    let mut more = Vec::new();
     let mut entries = vec![
         MenuAction::tile(
             "paste",
@@ -43,7 +113,6 @@ pub(super) fn entries(
             },
         ),
         MenuAction::danger_tile("delete", tr("删除", "Delete")),
-        MenuEntry::Separator,
     ];
     // The native normalized action aliases plain text; expose that capability once.
     if has_text {
@@ -58,39 +127,33 @@ pub(super) fn entries(
             tr("逆序粘贴", "Paste reversed"),
         ));
     }
-    entries.push(MenuAction::tile(
-        "fifo-paste",
-        tr("连续粘贴…", "Paste queue…"),
-    ));
-    if locate {
-        entries.push(MenuEntry::Separator);
-        entries.push(MenuAction::tile(
-            "reveal-file",
-            tr("定位文件", "Reveal file"),
+    let queue = MenuAction::new("fifo-paste", tr("连续粘贴…", "Paste queue…"));
+    if images && single {
+        more.push(MenuAction::new(
+            "edit",
+            tr("标题与属性…", "Title & properties…"),
         ));
-        entries.push(MenuAction::tile(
-            "reveal-folder",
-            tr("定位文件夹", "Reveal folder"),
-        ));
+        more.push(queue);
+    } else {
+        entries.push(MenuEntry::Action(queue));
     }
-    entries.push(MenuEntry::Separator);
-    if single {
+    if locate {
+        let reveal = [
+            MenuAction::new("reveal-file", tr("定位文件", "Reveal file")),
+            MenuAction::new("reveal-folder", tr("定位文件夹", "Reveal folder")),
+        ];
+        if images || multi {
+            more.extend(reveal);
+        } else {
+            entries.extend(reveal.map(MenuEntry::Action));
+        }
+    }
+    if images {
+        image_actions(count, raishot_available, config, &mut entries, &mut more);
+    } else if single {
         entries.push(MenuAction::row("edit", tr("编辑内容", "Edit")));
     }
-    entries.push(MenuAction::row(
-        "lan-share",
-        tr("发送到局域网", "Send to device"),
-    ));
     if let Some(item) = first.filter(|_| single) {
-        if item.kind == "ImageClipItem" {
-            entries.push(MenuAction::row(
-                "copy-as-gif",
-                tr("复制为 GIF", "Copy as GIF"),
-            ));
-            if raishot_available && items.len() == 1 && !item.id.is_empty() {
-                entries.extend(MenuAction::raishot_rows());
-            }
-        }
         let text = if item.summary.is_empty() {
             &item.display_text
         } else {
@@ -113,31 +176,46 @@ pub(super) fn entries(
         text_like(&item.kind) || matches!(item.kind.as_str(), "ImageClipItem" | "FileClipItem")
     });
     if can_pin_overlay && providers.0 {
-        entries.push(MenuAction::row(
+        more.push(MenuAction::new(
             "pin-snipaste",
             tr("Snipaste贴图", "Pin with Snipaste"),
         ));
     }
     if can_pin_overlay && providers.1 {
-        entries.push(MenuAction::row(
+        more.push(MenuAction::new(
             "pin-pixpin",
             tr("PixPin贴图", "Pin with PixPin"),
         ));
     }
-    entries.push(MenuEntry::Separator);
-    entries.push(MenuAction::row(
-        "distinct",
-        tr("去除重复", "Deduplicate"),
-    ));
+    if has_peers && count <= 100 {
+        entries.push(MenuAction::row(
+            "lan-share",
+            tr("发送到局域网", "Send to device"),
+        ));
+    }
+    if more.len() == 1 && !images {
+        entries.extend(more.into_iter().map(MenuEntry::Action));
+    } else if !more.is_empty() {
+        entries.push(MenuAction::submenu(
+            "more-actions",
+            tr("更多操作", "More actions"),
+            more,
+        ));
+    }
     entries
 }
 
-pub(super) fn context(items: &[&ClipboardItemDto], count: usize) -> HistoryMenuContext {
+pub(crate) fn context(items: &[&ClipboardItemDto], count: usize) -> HistoryMenuContext {
     if count != 1 {
+        let images = images_only(items, count);
         return HistoryMenuContext {
-            title: tr("选择顺序", "Selection order").into(),
-            kind_label: cliphost_core::trf!("已选 {} 项", "{} selected", count),
-            icon: "list".into(),
+            title: tr("按选择顺序", "In selection order").into(),
+            kind_label: if images {
+                cliphost_core::trf!("已选 {} 张图片", "{} images", count)
+            } else {
+                cliphost_core::trf!("已选 {} 项", "{} selected", count)
+            },
+            icon: if images { "image" } else { "list" }.into(),
             count,
         };
     }
@@ -171,7 +249,10 @@ pub(super) fn peers(value: &Value) -> Vec<HistoryMenuPeer> {
         .flatten()
         .filter_map(|peer| {
             let id = peer["deviceId"].as_str()?;
-            if id.trim().is_empty() || peer["paired"] != true || peer["supportsManualTransfer"] == false {
+            if id.trim().is_empty()
+                || peer["paired"] != true
+                || peer["supportsManualTransfer"] == false
+            {
                 return None;
             }
             Some(HistoryMenuPeer {
@@ -205,15 +286,32 @@ mod tests {
         dto.is_top = pinned;
         dto
     }
+    fn entries(
+        items: &[&ClipboardItemDto],
+        count: usize,
+        providers: (bool, bool),
+        available: bool,
+    ) -> Vec<MenuEntry> {
+        super::entries(items, count, providers, available, &Value::Null, false)
+    }
     fn keys(entries: &[MenuEntry]) -> Vec<&'static str> {
+        let mut keys = Vec::new();
+        for entry in entries {
+            match entry {
+                MenuEntry::Action(action) => keys.push(action.key),
+                MenuEntry::Submenu(_, children) => keys.extend(children.iter().map(|a| a.key)),
+                _ => {}
+            }
+        }
+        keys
+    }
+
+    fn root(entries: &[MenuEntry]) -> Vec<&'static str> {
         entries
             .iter()
-            .filter_map(|entry| {
-                if let MenuEntry::Action(action) = entry {
-                    Some(action.key)
-                } else {
-                    None
-                }
+            .filter_map(|entry| match entry {
+                MenuEntry::Action(a) | MenuEntry::Submenu(a, _) => Some(a.key),
+                _ => None,
             })
             .collect()
     }
@@ -259,7 +357,7 @@ mod tests {
     }
 
     #[test]
-    fn raishot_history_requires_one_resolved_image_and_available_tool() {
+    fn raishot_history_requires_a_resolved_image_selection_and_available_tool() {
         let image = item("ImageClipItem", false);
         let mut file = item("FileClipItem", false);
         file.file_paths = vec!["image.png".into()];
@@ -281,6 +379,182 @@ mod tests {
             assert_eq!(actions.contains(&"raishot-edit"), shown);
             assert_eq!(actions.contains(&"raishot-ocr"), shown);
         }
+    }
+
+    #[test]
+    fn history_menu_moves_rare_actions_and_hides_unavailable_devices() {
+        let image = item("ImageClipItem", false);
+        let result = entries(&[&image], 1, (true, true), true);
+        let mut expected = vec![
+            "paste",
+            "copy-only",
+            "favorite",
+            "pin-toggle",
+            "delete",
+            "raishot-pin",
+            "raishot-edit",
+        ];
+        if cfg!(all(windows, feature = "fusion")) {
+            expected.push("image-adjust");
+        }
+        expected.extend(["image-tools", "more-actions"]);
+        assert_eq!(root(&result), expected);
+        for key in [
+            "edit",
+            "fifo-paste",
+            "raishot-ocr",
+            "reveal-file",
+            "reveal-folder",
+            "copy-as-gif",
+            "pin-snipaste",
+            "pin-pixpin",
+            "image-menu-settings",
+        ] {
+            assert!(keys(&result).contains(&key));
+        }
+        assert!(!keys(&result).contains(&"distinct"));
+        let mut text = item("TextClipItem", false);
+        text.summary = "one\ntwo".into();
+        let result = super::entries(&[&text], 1, (false, false), true, &Value::Null, true);
+        assert_eq!(
+            root(&result),
+            [
+                "paste",
+                "copy-only",
+                "favorite",
+                "pin-toggle",
+                "delete",
+                "paste-plain-text",
+                "fifo-paste",
+                "edit",
+                "split-lines",
+                "lan-share"
+            ]
+        );
+    }
+
+    #[cfg(all(windows, feature = "fusion"))]
+    #[test]
+    fn image_menu_follows_the_entire_selection_and_tool_limits() {
+        let a = item("ImageClipItem", false);
+        let b = item("ImageClipItem", false);
+        let c = item("ImageClipItem", false);
+        let text = item("TextClipItem", false);
+        let one = keys(&entries(&[&a], 1, (false, false), true));
+        for key in [
+            "image-view",
+            "image-pdf",
+            "image-split",
+            "image-measure",
+            "image-barcode",
+        ] {
+            assert!(one.contains(&key));
+        }
+        assert!(!one.contains(&"image-batch"));
+        let two = entries(&[&b, &a], 2, (false, false), true);
+        assert_eq!(
+            root(&two),
+            [
+                "paste",
+                "copy-only",
+                "favorite",
+                "pin-toggle",
+                "delete",
+                "reverse-paste",
+                "fifo-paste",
+                "raishot-pin",
+                "image-compare",
+                "image-collage",
+                "image-tools",
+                "more-actions"
+            ]
+        );
+        let three = keys(&entries(&[&a, &b, &c], 3, (false, false), true));
+        assert!(!three.contains(&"image-compare"));
+        for selected in [keys(&two), three] {
+            for key in ["raishot-pin", "image-collage", "image-pdf", "image-batch"] {
+                assert!(selected.contains(&key));
+            }
+            for key in [
+                "edit",
+                "raishot-edit",
+                "image-split",
+                "copy-as-gif",
+                "image-view",
+                "raishot-ocr",
+            ] {
+                assert!(!selected.contains(&key));
+            }
+        }
+        for (items, count, available) in [
+            (vec![&a, &text], 2, true),
+            (vec![&a, &b], 3, true),
+            (vec![&a, &b], 2, false),
+            (vec![&a; 129], 129, true),
+        ] {
+            let result = entries(&items, count, (false, false), available);
+            assert!(!root(&result).contains(&"image-tools"));
+            assert!(!keys(&result)
+                .iter()
+                .any(|k| TOOLS.iter().any(|t| t.key == *k)));
+        }
+    }
+
+    #[test]
+    #[cfg(all(windows, feature = "fusion"))]
+    fn screen_pin_follows_the_same_placement_for_one_and_many_images() {
+        let images = (0..9)
+            .map(|_| item("ImageClipItem", false))
+            .collect::<Vec<_>>();
+        let menu = |count, placement| {
+            let selected = images.iter().take(count).collect::<Vec<_>>();
+            super::entries(
+                &selected,
+                count,
+                (false, false),
+                true,
+                &json!({"imageMenu":{"raishot-pin":placement}}),
+                false,
+            )
+        };
+        for count in [1, 2, 8] {
+            assert!(root(&menu(count, "primary")).contains(&"raishot-pin"));
+            let folded = menu(count, "secondary");
+            assert!(!root(&folded).contains(&"raishot-pin"));
+            assert_eq!(
+                keys(&folded)
+                    .iter()
+                    .filter(|&&key| key == "raishot-pin")
+                    .count(),
+                1
+            );
+            assert!(!keys(&menu(count, "hidden")).contains(&"raishot-pin"));
+        }
+        assert!(!keys(&menu(9, "primary")).contains(&"raishot-pin"));
+    }
+
+    #[test]
+    fn image_menu_preferences_move_without_duplicates_and_keep_settings_reachable() {
+        let image = item("ImageClipItem", false);
+        let menu = |cfg: &Value| super::entries(&[&image], 1, (false, false), true, cfg, false);
+        let result = menu(&json!({"imageMenu": {
+            "raishot-edit":"hidden", "raishot-pin":"secondary", "copy-as-gif":"primary"
+        }}));
+        let all = keys(&result);
+        assert!(!all.contains(&"raishot-edit"));
+        assert!(!root(&result).contains(&"raishot-pin") && all.contains(&"raishot-pin"));
+        assert!(root(&result).contains(&"copy-as-gif"));
+        assert_eq!(
+            all.iter().collect::<std::collections::HashSet<_>>().len(),
+            all.len()
+        );
+        let mut config = json!({"imageMenu": {}});
+        for tool in TOOLS {
+            config["imageMenu"][tool.key] = json!("hidden");
+        }
+        let result = menu(&config);
+        assert!(!root(&result).contains(&"image-tools"));
+        assert!(keys(&result).contains(&"image-menu-settings"));
     }
 
     #[test]

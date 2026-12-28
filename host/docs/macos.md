@@ -48,7 +48,9 @@ rustup run 1.91.0 cargo tree --locked -p cliphost-gpui --target aarch64-apple-da
 
 **云端编译**用独立的 [macOS build probe](../../.github/workflows/macos-probe.yml)。将工作流随专用分支 `codex/macos-probe` 推送即可首次试跑，进入默认分支后也能[手动运行](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)。使用 [GitHub 托管的 macos-26 ARM64 环境](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)。公开仓库使用这种标准运行器免费。任务只读检出，没有发布步骤。首次运行先收集编译错误，暂不设为 Windows 合并条件。
 
-检查顺序为工具链、GPUI 特性、核心库、[Metal 工具链](https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components)、主程序链接、中文样例搜索和去重测试。按首个失败阶段修复并保留同一提交的日志。`--fixture --inspect` 在 [main.rs](../crates/cliphost-gpui/src/main.rs) 创建窗口前返回，只能证明二进制能运行并查到样例。`--headless` 会抑制系统交互，但主程序仍可能创建 GPUI 窗口。
+检查顺序为工具链、GPUI 特性、核心库、[Metal 工具链](https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components)、主程序链接、中文样例搜索、去重测试和 Quicker 动作的平台限制测试。按首个失败阶段修复并保留同一提交的日志。`--fixture --inspect` 在 [main.rs](../crates/cliphost-gpui/src/main.rs) 创建窗口前返回，只能证明二进制能运行并查到样例。`--headless` 会抑制系统交互，但主程序仍可能创建 GPUI 窗口。
+
+运行 Quicker 动作仅支持 Windows。macOS 保留已有收藏的动作 ID 和参数，不连接 Quicker 插件，也不调用 `quicker:` 协议。工作流会核对 [`quicker_action::tests::non_windows_quicker_launch_is_unavailable`](../crates/cliphost-core/src/quicker_action.rs) 已实际运行并通过。
 
 ## 开发顺序与验收
 

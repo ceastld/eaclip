@@ -575,11 +575,7 @@ fn init_tracing(logs_dir: &std::path::Path) {
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let log_path = cliphost_core::log_file::current_log_file_path(logs_dir);
-    match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-    {
+    match cliphost_core::log_file::open_rolling_log(logs_dir) {
         Ok(file) => {
             tracing_subscriber::registry()
                 .with(filter)

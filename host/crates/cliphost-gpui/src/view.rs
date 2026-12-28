@@ -55,7 +55,7 @@ pub(crate) mod hover_binding;
 mod history_favorite_save;
 
 #[path = "history_context_menu.rs"]
-mod history_context_menu;
+pub(crate) mod history_context_menu;
 
 #[path = "native_maintenance.rs"]
 mod native_maintenance;
@@ -78,6 +78,7 @@ use crate::{
     fifo_panel::{FifoPanel, FifoPanelEvent},
     filters::{
         build_tabs, AdvancedFilter, CategoryTab, FilterTabsEditor, FilterTabsEvent, ListRequest,
+        TabContent,
     },
     history_actions::{ClearScope, HistoryActions, HistoryActionsEvent},
     input::{InputColors, SearchEvent, SearchInput},
@@ -176,6 +177,11 @@ const LIST_SETTINGS_KEYS: &[&str] = &[
 enum HistoryDialog {
     AddText,
     Clear(Option<ClearScope>),
+}
+
+enum ClipboardMenu {
+    Selection(Vec<String>),
+    Commands(Vec<MenuEntry>),
 }
 
 fn normalize_main_settings_route(route: String) -> String {
@@ -2535,7 +2541,26 @@ impl ClipboardPreview {
                             }
                         }
                         if let Some(route) = host.take_pending_nav("clipboard") {
-                            this.set_clipboard_route(&route, window, cx);
+                            // Decide before a route can close a phrase draft, detach the
+                            // favorites sidebar or replace a dialog's input controls.
+                            if this.phrases.draft.is_some()
+                                || this.favorites.as_ref().is_some_and(|favorites| {
+                                    favorites.read(cx).blocks_external_navigation()
+                                })
+                            {
+                                host.show_host_toast(
+                                    tr(
+                                        "收藏操作尚未完成。已保留当前内容，请处理后重试。",
+                                        "Your current favorite was kept. Finish or cancel it, then try again.",
+                                    ),
+                                    "warning",
+                                    None,
+                                    Some(4200),
+                                    None,
+                                );
+                            } else {
+                                this.set_clipboard_route(&route, window, cx);
+                            }
                         }
                         let snapshot = host.hide_snapshot();
                         let presentation = host.native_clipboard_presentation_stamp();
@@ -3325,11 +3350,14 @@ impl ClipboardPreview {
         }
     }
 
-    fn selection_entries(&self, ids: &[String]) -> Vec<MenuEntry> {
-        let items: Vec<_> = ids.iter()
-            .filter_map(|id| self.page.rows.iter().find(|row| row.item.id == *id))
-            .map(|row| &row.item).collect();
-        history_context_menu::entries(&items, ids.len(), self.pin_overlay, self.raishot_available)
+    fn open_history_commands(&mut self, cx: &mut Context<Self>) {
+        self.open_menu(ClipboardMenu::Commands(vec![
+            MenuAction::row("scroll-top", tr("回到开头", "Top")),
+            MenuAction::row("add-text", tr("添加文本", "Add text")),
+            MenuEntry::Separator,
+            MenuAction::row("distinct", tr("全部历史去重", "Deduplicate all history")),
+            MenuAction::row("clear-history", tr("清空", "Clear history")),
+        ]), cx);
     }
 
     fn open_row_menu(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -3339,15 +3367,13 @@ impl ClipboardPreview {
         if !self.selected_ids.contains(&id) {
             self.select_single(index);
         }
-        let ids = self.selection();
-        let entries = self.selection_entries(&ids);
         cx.notify();
-        self.open_menu(ids, entries, cx);
+        self.open_menu(ClipboardMenu::Selection(self.selection()), cx);
     }
 
     /// Acquire the core menu lease first: it retires queued list input and
     /// lets the low-level hook close the popup on an outside click or Escape.
-    fn open_menu(&mut self, ids: Vec<String>, entries: Vec<MenuEntry>, cx: &mut Context<Self>) {
+    fn open_menu(&mut self, source: ClipboardMenu, cx: &mut Context<Self>) {
         let Some(host) = self.model.host() else {
             return;
         };
@@ -3368,15 +3394,23 @@ impl ClipboardPreview {
             let _ = native.set_menu_open(true);
         }
         self.menu_anchor = Some(point);
-        let history_context = (!ids.is_empty()).then(|| {
-            let items: Vec<_> = ids.iter()
-                .filter_map(|id| self.page.rows.iter().find(|row| row.item.id == *id))
-                .map(|row| &row.item).collect();
-            history_context_menu::context(&items, ids.len())
-        });
-        // This is a local in-memory discovery snapshot; opening the menu does
-        // not trigger discovery, pairing, filesystem reads or network work.
-        let peers = history_context.as_ref().map(|_| history_context_menu::peers(&host.lan_peers())).unwrap_or_default();
+        let (ids, entries, history_context, peers) = match source {
+            ClipboardMenu::Commands(entries) => (vec![], entries, None, vec![]),
+            ClipboardMenu::Selection(ids) => {
+                // Project both the header and actions from the same in-memory
+                // selection. Never probe the filesystem or discover peers here.
+                let items: Vec<_> = ids.iter()
+                    .filter_map(|id| self.page.rows.iter().find(|row| row.item.id == *id))
+                    .map(|row| &row.item).collect();
+                let peers = history_context_menu::peers(&host.lan_peers());
+                let context = history_context_menu::context(&items, ids.len());
+                let entries = history_context_menu::entries(
+                    &items, ids.len(), self.pin_overlay, self.raishot_available,
+                    &self.configuration, !peers.is_empty(),
+                );
+                (ids, entries, Some(context), peers)
+            }
+        };
         self.menu_lease = Some((lease, ids));
         self.refresh_pin_overlay(cx);
         let view = cx.weak_entity();
@@ -3495,13 +3529,27 @@ impl ClipboardPreview {
         };
         let first = ids.first().cloned().unwrap_or_default();
         let count = ids.len();
-        let raishot = MenuAction::raishot_mode(key);
-        if raishot.is_some() && (count != 1 || !self.raishot_available || first.is_empty()
-            || !self.page.rows.iter().any(|row| row.item.id == first && row.item.kind == "ImageClipItem"))
-        {
+        if key == "image-menu-settings" {
+            self.open_settings_route(crate::settings::IMAGE_MENU_ROUTE, cx);
             return;
         }
-        let clipboard_request = if raishot.is_some() || matches!(
+        // A set of pins belongs to one worker. Single-image pins keep their
+        // existing handoff, including compatibility with standalone RaiShot.
+        let (image_tool, raishot) = match key {
+            "raishot-pin" if count > 1 => (Some("pin"), None),
+            _ => (key.strip_prefix("image-"), MenuAction::raishot_mode(key)),
+        };
+        if raishot.is_some() || image_tool.is_some() {
+            if !self.raishot_available
+                || raishot.is_some() && count != 1
+                || image_tool.is_some_and(|tool| !HostState::history_image_tool_available(tool, count))
+                || !ids.iter().all(|id| !id.is_empty() && self.page.rows.iter()
+                    .any(|row| row.item.id == *id && row.item.kind == "ImageClipItem"))
+            {
+                return;
+            }
+        }
+        let clipboard_request = if raishot.is_some() || image_tool.is_some() || matches!(
             key,
             "copy-only" | "copy-as-gif" | "pin-snipaste" | "pin-pixpin"
         ) {
@@ -3516,6 +3564,13 @@ impl ClipboardPreview {
         } else {
             None
         };
+        if let Some(tool) = image_tool {
+            let request = clipboard_request.expect("captured image selection");
+            self.run_host(false, None, cx, move |host| {
+                host.open_history_image_tool_native(&ids, tool, &request)
+            });
+            return;
+        }
         if let Some(mode) = raishot {
             let request = clipboard_request.expect("captured image source");
             if mode == "ocr" {
@@ -3614,7 +3669,7 @@ impl ClipboardPreview {
                     )
                 });
             }
-            "distinct" => self.run_host(true, None, cx, move |host| {
+            "distinct" if ids.is_empty() => self.run_host(true, None, cx, move |host| {
                 host.distinct(&json!({ "scope": "all" }))
             }),
             _ => {}
@@ -4171,6 +4226,12 @@ impl ClipboardPreview {
         });
     }
 
+    fn tab_mode(&self) -> cliphost_core::dto::ClipListTabMode {
+        cliphost_core::dto::ClipListTabMode::parse(
+            self.configuration["clipListTabMode"].as_str().unwrap_or_default(),
+        )
+    }
+
     fn merge_authoritative_config(&mut self, value: &Value, cx: &mut Context<Self>) {
         let configuration = self.appearance_writes.lock().unwrap().merge(value);
         if self.configuration["clipListImageHoverPreviewEnabled"]
@@ -4179,6 +4240,10 @@ impl ClipboardPreview {
             self.cancel_native_hover();
         }
         self.configuration = configuration;
+        if let Some((editor, _)) = &self.tag_editor {
+            let mode = self.tab_mode();
+            editor.update(cx, |editor, cx| editor.set_tab_mode(mode, cx));
+        }
         crate::sensitive_text::configure(&self.configuration, cx);
         self.sync_window_background(cx);
         if let Some((controls, _)) = &self.appearance_controls {
@@ -5202,7 +5267,12 @@ impl ClipboardPreview {
             .into_iter()
             .filter(|failure| failure.data_root == host.data_root().to_string_lossy())
             .max_by_key(|failure| failure.id);
-        let editor = cx.new(|cx| FilterTabsEditor::new(host, tokens, dark, window, cx));
+        let mode = self.tab_mode();
+        let editor = cx.new(|cx| {
+            let mut editor = FilterTabsEditor::new(host, tokens, dark, window, cx);
+            editor.set_tab_mode(mode, cx);
+            editor
+        });
         if let Some(failure) = failed {
             if let Err(error) = editor.update(cx, |editor, cx| {
                 editor.restore_failed_write(failure.id, window, cx)
@@ -6537,10 +6607,11 @@ impl Render for ClipboardPreview {
         // reflow the row (user feedback: morphing chips on focus felt odd).
         let search_focused = self.search.read(cx).focus_handle().is_focused(window);
         let process_tabs = preset_tabs(&self.process_presets, &self.process_selection);
-        // 默认 (the plain "all" tab) and 置顶 stay icon-only; their names are tooltips.
+        let mode = self.tab_mode();
         let default_tab = self.tabs.iter().position(|tab| tab.request_type == "all");
-        let icon_only_tab =
-            |index: usize| Some(index) == default_tab || self.tabs[index].is_pinned();
+        let tab_content = |index: usize| {
+            TabContent::resolve(mode, Some(index) == default_tab || self.tabs[index].is_pinned())
+        };
         let chip_width = |label: &str| {
             label_width(
                 label,
@@ -6551,11 +6622,12 @@ impl Render for ClipboardPreview {
         };
         let mut strip_widths: Vec<f32> = (0..self.tabs.len())
             .map(|index| {
-                if icon_only_tab(index) {
-                    l.icon_button_size
-                } else {
-                    chip_width(&self.tabs[index].label)
-                }
+                tab_content(index).width(
+                    l.icon_button_size,
+                    l.icon_size,
+                    l.category_icon_gap,
+                    || chip_width(&self.tabs[index].label),
+                )
             })
             .collect();
         // Process presets keep their text and a one-pixel outline.
@@ -6834,20 +6906,22 @@ impl Render for ClipboardPreview {
                 let tab = &self.tabs[index];
                 let key = tab.key.clone();
                 let active = self.category == tab.key;
-                let icon_only = icon_only_tab(index);
+                let content = tab_content(index);
                 let hover = color(&t.hover);
                 let tint = color(if active { &t.text } else { &t.text_secondary });
                 rsx! {
                     <div id={("category", index)} h={px(l.chip_height)}
                         rounded={px(l.chip_radius)} flex items_center justify_center flex_none />
                 }
-                    .when(icon_only, |element| {
-                        element
-                            .w(px(l.icon_button_size))
-                            .child(self.icon(tab.icon, l.icon_size, tint))
+                    .when(content == TabContent::Icon, |chip| chip.w(px(l.icon_button_size)))
+                    .when(content == TabContent::IconText, |chip| chip.gap(px(l.category_icon_gap)))
+                    .when(content != TabContent::Text, |chip| {
+                        chip.child(self.icon(tab.icon, l.icon_size, tint))
                     })
-                    .when(!icon_only, |element| {
-                        element.px(px(l.chip_padding_x)).child(tab.label.clone())
+                    .when(content != TabContent::Icon, |chip| {
+                        chip.max_w(px(strip_available.max(l.icon_button_size)))
+                            .px(px(l.chip_padding_x))
+                            .child(div().min_w_0().whitespace_nowrap().text_ellipsis().child(tab.label.clone()))
                     })
                     .text_size(px(tokens.typography.category_font_size))
                     .text_color(tint)
@@ -6953,6 +7027,9 @@ impl Render for ClipboardPreview {
                     <div flex_1 min_w_0 flex items_center gap={px(l.chrome_button_gap)}
                         overflow_hidden whitespace_nowrap />
                 }
+                    .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+                        this.open_history_commands(cx);
+                    }))
                     .when(paused, |element| element.child(
                         rsx! {
                             <div font_weight={FontWeight::MEDIUM} text_color={color(&t.warning)}
@@ -7350,26 +7427,7 @@ impl Render for ClipboardPreview {
                                 .pb(px(l.list_padding_bottom))
                                 .on_mouse_down(
                                     MouseButton::Right,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.open_menu(
-                                            vec![],
-                                            vec![
-                                                MenuAction::row(
-                                                    "scroll-top",
-                                                    tr("回到开头", "Top"),
-                                                ),
-                                                MenuAction::row(
-                                                    "add-text",
-                                                    tr("添加文本", "Add text"),
-                                                ),
-                                                MenuAction::row(
-                                                    "clear-history",
-                                                    tr("清空", "Clear history"),
-                                                ),
-                                            ],
-                                            cx,
-                                        )
-                                    }),
+                                    cx.listener(|this, _, _, cx| this.open_history_commands(cx)),
                                 )
                                 .when(self.page.rows.is_empty(), |element| {
                                     element.child(

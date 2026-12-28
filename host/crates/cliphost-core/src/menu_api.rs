@@ -647,6 +647,19 @@ impl MenuRegistry {
     pub fn patch_value(&mut self, session_id: &str, node_id: &str, current: f64) -> Result<Value, String> {
         let session = self.sessions.get_mut(session_id).ok_or_else(|| "Session not found".to_string())?;
         let node = session.nodes.get_mut(node_id).ok_or_else(|| "Node not found".to_string())?;
+        if node.role.as_deref() == Some("window-opacity-preset") {
+            let parent = node.payload["opacityMenu"].as_str().ok_or("Missing opacity menu")?.to_owned();
+            let folder = session.nodes.get_mut(&parent).ok_or("Opacity menu not found")?;
+            let percent = opacity_percent(current as u8);
+            folder.payload["opacityPercent"] = json!(percent);
+            // Update only this menu's choices, under the same session guard as the write.
+            for id in folder.child_ids.clone() {
+                if let Some(choice) = session.nodes.get_mut(&id) {
+                    choice.check = Some(choice.payload["opacityPercent"] == percent);
+                }
+            }
+            return Ok(node_to_dto(&session.nodes[node_id]));
+        }
         if let Some((min, max, step, _)) = node.value {
             node.value = Some((min, max, step, current));
         }
@@ -1029,7 +1042,7 @@ fn window_visual(info: &WindowInfo) -> Value {
         "topmost": info.topmost,
         "minimized": info.minimized,
         "maximized": info.maximized,
-        "opacity": (f64::from(info.opacity) * 100.0 / 255.0).round() as i64,
+        "opacity": opacity_percent(info.opacity),
         "penetrate": info.mouse_penetration,
     })
 }
@@ -1239,7 +1252,7 @@ fn recent_files_root_node() -> MenuItemNode {
         "最近使用的文件",
         "recent-files",
         json!({ "path": file_menu_extract::recent_folder().to_string_lossy() }),
-        "https://files.getquicker.net/_icons/10C23A09F0F68CFFD19515E9177AEE476940C0CB.svg",
+        "fa:Light_History",
         LazyKind::RecentFiles,
     );
     node.description = "最近使用的文件或者文件夹".into();
@@ -1738,7 +1751,7 @@ fn file_menu_root_folder_node(item: &FavorRecord) -> MenuItemNode {
         },
         "file",
         json!({ "root": true }),
-        "https://files.getquicker.net/_icons/011D8B5F6BB051200D70A0CEBC95304483C6AADD.svg",
+        "fa:Light_FolderOpen",
         LazyKind::FileMenuRoot,
     );
     node.has_context_menu = true;
@@ -1902,7 +1915,7 @@ fn materialize_lazy(lazy: &LazyKind, bits: &LazySessionBits) -> (Vec<MenuItemNod
         }
         LazyKind::ReopenFolders => (reopen_menu_items(reopen_paths, &bits.reopen_recorded_at, bits.reopen_undo.as_ref()), HashMap::new()),
         LazyKind::AddOpenedFolders => (add_opened_folder_nodes(opened, custom_paths), HashMap::new()),
-        LazyKind::WindowOps { hwnd } => (window_ops(*hwnd), HashMap::new()),
+        LazyKind::WindowOps { hwnd } => window_ops(*hwnd, window_menu::inspect(*hwnd)),
         LazyKind::WindowGroup { hwnds } => {
             if hwnds.is_empty() {
                 let listed = window_menu::list_windows(bits.skip_hwnd, bits.menu_cfg.grouping);
@@ -1996,15 +2009,21 @@ fn materialize_lazy(lazy: &LazyKind, bits: &LazySessionBits) -> (Vec<MenuItemNod
     }
 }
 
-fn window_ops(hwnd: i64) -> Vec<MenuItemNode> {
-    let info = window_menu::inspect(hwnd);
+fn opacity_percent(alpha: u8) -> u8 {
+    ((u16::from(alpha) * 100 + 127) / 255) as u8
+}
+
+pub(crate) fn opacity_alpha(percent: u8) -> u8 {
+    ((u16::from(percent) * 255 + 50) / 100) as u8
+}
+
+fn window_ops(hwnd: i64, info: Option<WindowInfo>) -> (Vec<MenuItemNode>, HashMap<String, MenuItemNode>) {
     let topmost = info.as_ref().is_some_and(|i| i.topmost);
     let minimized = info.as_ref().is_some_and(|i| i.minimized);
     let maximized = info.as_ref().is_some_and(|i| i.maximized);
     let opacity = info.as_ref().map(|i| i.opacity).unwrap_or(255);
     let explorer = info.as_ref().is_some_and(|i| i.is_explorer_process());
     let penetrate = info.as_ref().is_some_and(|i| i.mouse_penetration);
-    // 2026-10-23 order: window flags, then size/position, then destructive commands.
     let mut items = vec![with_icon(check_item("置顶", "window-topmost", hwnd, topmost), "fa:Light_Thumbtack")];
     if !explorer {
         items.push(with_icon(check_item("鼠标穿透", "window-penetrate", hwnd, penetrate), "fa:Light_MousePointer"));
@@ -2023,10 +2042,6 @@ fn window_ops(hwnd: i64) -> Vec<MenuItemNode> {
     );
     center.description = "移动到当前窗口中心".into();
     items.push(center);
-    items.push(with_icon(
-        value_item("不透明度", "window-opacity", hwnd, 26.0, 255.0, 1.0, opacity as f64),
-        "fa:Light_Adjust",
-    ));
     items.push(separator());
     items.push(command_icon(
         "关闭窗口",
@@ -2044,7 +2059,29 @@ fn window_ops(hwnd: i64) -> Vec<MenuItemNode> {
         kill.description = format!("PID {}", info.pid);
     }
     items.push(kill);
-    items
+
+    let current = opacity_percent(opacity);
+    let mut folder = command_icon(
+        "不透明度", "window-opacity-menu",
+        json!({ "windowHandle": hwnd, "opacityPercent": current }), "fa:Light_Adjust",
+    );
+    folder.kind = "Folder".into();
+    folder.invoke_mode = "None".into();
+    folder.keep_open_on_invoke = true;
+    folder.has_children = true;
+    let mut choices = HashMap::new();
+    for percent in (1..=10).rev().map(|n| n * 10) {
+        let mut choice = check_item(
+            &format!("{percent}%"), "window-opacity-preset", hwnd, current == percent,
+        );
+        choice.payload["opacityMenu"] = json!(folder.id);
+        choice.payload["opacityPercent"] = json!(percent);
+        folder.child_ids.push(choice.id.clone());
+        choices.insert(choice.id.clone(), choice);
+    }
+    items.push(separator());
+    items.push(folder);
+    (items, choices)
 }
 
 fn with_icon(mut node: MenuItemNode, icon: &str) -> MenuItemNode {
@@ -2056,14 +2093,6 @@ fn check_item(title: &str, role: &str, hwnd: i64, checked: bool) -> MenuItemNode
     let mut node = command(title, role, json!({ "windowHandle": hwnd }));
     node.kind = "Check".into();
     node.check = Some(checked);
-    node.keep_open_on_invoke = true;
-    node
-}
-
-fn value_item(title: &str, role: &str, hwnd: i64, min: f64, max: f64, step: f64, current: f64) -> MenuItemNode {
-    let mut node = command(title, role, json!({ "windowHandle": hwnd }));
-    node.kind = "Value".into();
-    node.value = Some((min, max, step, current));
     node.keep_open_on_invoke = true;
     node
 }
@@ -3788,6 +3817,64 @@ mod tests {
     }
 
     #[test]
+    fn window_ops_end_with_clickable_opacity_presets_across_pages() {
+        let mut ctx = MenuBuildContext::default();
+        ctx.menu_cfg.quick_load_submenu = false;
+        ctx.menu_cfg.max_single_load_count = 5;
+        let info = WindowInfo { hwnd: 42, opacity: 217, ..WindowInfo::default() };
+        let mut registry = MenuRegistry::default();
+        let created = registry.create_fixture_session(&ctx, vec![window_node(&info)]);
+        let session = created["sessionId"].as_str().unwrap();
+        let parent = created["root"]["items"][0]["id"].as_str().unwrap();
+        let load = registry.prepare_nodes(session, parent, CollectionKind::Children, None).unwrap().unwrap();
+        let (built, extra) = window_ops(info.hwnd, Some(info));
+        let mut page = registry.commit_nodes(MenuNodesResult { load, built, extra }).unwrap();
+        let mut items = page["items"].as_array().unwrap().clone();
+        assert_eq!(items.len(), 5);
+        while let Some(cursor) = page["nextCursor"].as_str() {
+            page = registry.get_nodes(session, parent, CollectionKind::Children, Some(cursor)).unwrap();
+            items.extend_from_slice(page["items"].as_array().unwrap());
+        }
+        assert!(items.iter().all(|item| item["kind"] != "Value"));
+        let folder = items.last().unwrap();
+        assert_eq!(folder["role"], "window-opacity-menu");
+        assert_eq!(folder["kind"], "Folder");
+        assert_eq!(folder["invokeMode"], "None");
+        assert_eq!(folder["hasChildren"], true);
+        assert_eq!(folder["payload"]["opacityPercent"], 85);
+        let id = folder["id"].as_str().unwrap();
+        let presets = |registry: &mut MenuRegistry| {
+            let first = registry.get_nodes(session, id, CollectionKind::Children, None).unwrap();
+            let last = registry.get_nodes(session, id, CollectionKind::Children, first["nextCursor"].as_str()).unwrap();
+            assert_eq!(last["hasMore"], false);
+            [first, last].into_iter().flat_map(|p| p["items"].as_array().unwrap().clone()).collect::<Vec<_>>()
+        };
+        let choices = presets(&mut registry);
+        assert_eq!(choices.len(), 10);
+        for (i, choice) in choices.iter().enumerate() {
+            let percent = 100 - i as u8 * 10;
+            assert_eq!(choice["title"], format!("{percent}%"));
+            assert_eq!(choice["role"], "window-opacity-preset");
+            assert_eq!(choice["kind"], "Check");
+            assert_eq!(choice["invokeMode"], "Invoke");
+            assert_eq!(choice["payload"]["windowHandle"], 42);
+            assert_eq!(choice["payload"]["opacityPercent"], percent);
+            assert_eq!(choice["check"]["isChecked"], false, "85% is between presets");
+            assert_eq!(opacity_percent(opacity_alpha(percent)), percent);
+        }
+        for (index, alpha) in [(5, 128), (9, 26), (0, 255)] {
+            let selected = &choices[index];
+            assert_eq!(opacity_alpha(selected["payload"]["opacityPercent"].as_u64().unwrap() as u8), alpha);
+            registry.patch_value(session, selected["id"].as_str().unwrap(), f64::from(alpha)).unwrap();
+            let reopened = presets(&mut registry);
+            let checked: Vec<_> = reopened.iter().filter(|item| item["check"]["isChecked"] == true).collect();
+            assert_eq!(checked.len(), 1);
+            assert_eq!(checked[0]["id"], selected["id"]);
+            assert_eq!(registry.node(session, id).unwrap().payload["opacityPercent"], selected["payload"]["opacityPercent"]);
+        }
+    }
+
+    #[test]
     fn window_root_context_prepends_global_setting_like_csharp() {
         let (root, _) = context_for(Some("window"), &json!({ "root": true }), &[], 0, None);
         assert_eq!(root[0].role.as_deref(), Some("setting"));
@@ -3842,6 +3929,22 @@ mod tests {
         );
         assert_eq!(with_clip[2].title, "粘贴路径添加");
         assert_eq!(with_clip[2].payload["path"], r"C:\Windows");
+    }
+
+    #[test]
+    fn file_menu_shortcuts_use_local_icons_and_keep_lazy_navigation() {
+        let recent = recent_files_root_node();
+        assert_eq!(recent.icon, "fa:Light_History");
+        assert_eq!(recent.role.as_deref(), Some("recent-files"));
+        assert_eq!(recent.invoke_mode, "None");
+        assert!(recent.has_children);
+        let file = file_menu_root_folder_node(&rec("files", None, true, "我的文件", &[]));
+        assert_eq!(file.icon, "fa:Light_FolderOpen");
+        assert_eq!(file.title, "我的文件");
+        assert_eq!(file.role.as_deref(), Some("file"));
+        assert_eq!(file.payload["root"], true);
+        assert_eq!(file.invoke_mode, "None");
+        assert!(file.has_context_menu && file.has_children);
     }
 
     #[test]

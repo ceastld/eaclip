@@ -3420,8 +3420,10 @@ impl CaptureView {
         {
             let p = self.drawing_down_pointer(e.modifiers.shift);
             if self.image_canvas.is_some() {
-                self.editor
-                    .pointer_down_at(p, 6. * self.canvas_scale(window), e.modifiers.shift);
+                let tolerance = 6. * self.canvas_scale(window);
+                if !self.standalone_image() || !self.editor.begin_full_image_crop(p, tolerance) {
+                    self.editor.pointer_down_at(p, tolerance, e.modifiers.shift);
+                }
             } else if e.modifiers.shift {
                 self.editor.pointer_down_with_shift(
                     p.rounded(),
@@ -4312,10 +4314,15 @@ impl CaptureView {
             }
             Action::Help => unreachable!("help dispatched without editor mutations"),
             Action::FitImage => self.fit_image(window),
-            Action::ActualImage => self.zoom_image(1., self.zoom_center(window), cx),
+            Action::ActualImage => self.actual_image(window, cx),
             Action::ZoomImage(ratio) => {
                 if let Some(state) = &self.image_canvas {
-                    self.zoom_image(state.viewport.zoom * ratio, self.zoom_center(window), cx);
+                    self.zoom_image(
+                        state.viewport.zoom * ratio,
+                        self.zoom_center(window),
+                        window,
+                        cx,
+                    );
                 }
             }
             Action::PickColor => {
@@ -4422,6 +4429,7 @@ impl CaptureView {
             Action::Save => self.save(window, cx),
             Action::Cancel => {
                 if !self.confirm_image_discard() {
+                    cx.notify();
                     return;
                 }
                 self.long_clip_complete_session(cx);
@@ -7470,6 +7478,20 @@ impl CaptureView {
             .map_or(self.editor.tool, |a| a.tool);
         let count = self.editor.selected_ids().len();
         let monitor = self.ui_monitor(monitor_index);
+        if self.standalone_image() {
+            return ToolbarLayout::image_editor(
+                (monitor.width, monitor.height),
+                scale,
+                position,
+                if count > 1 { Tool::Rectangle } else { tool },
+                if self.editor.text_draft.is_none() {
+                    count
+                } else {
+                    0
+                },
+                self.image_strip(monitor.width as f32 / scale),
+            );
+        }
         let (selected, position) = if self.image_canvas.is_some() {
             (
                 monitor,

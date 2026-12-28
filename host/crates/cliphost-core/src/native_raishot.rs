@@ -1,4 +1,4 @@
-//! GPUI 单图交接。入口只接受页面上的记录标识，不接受外部提供的文件路径或命令行。
+//! GPUI 图片交接。入口只接受页面上的记录标识，不接受外部提供的文件路径或命令行。
 use super::{HostState, NativeClipboardActionRequest};
 use crate::i18n::tr;
 use serde_json::Value;
@@ -57,8 +57,8 @@ mod install {
 #[path = "raishot_ocr.rs"]
 mod ocr;
 
-// 历史与收藏受剪贴板窗口的输入票据保护。浮窗持有各自的生命周期，
-// 不能借用（或重新打开）剪贴板窗口来通过检查。
+// 历史与收藏菜单受剪贴板列表的输入票据保护。编辑器和浮窗用自己的会话，
+// 不能临时解除输入保护或重新打开剪贴板来通过检查。
 #[cfg(windows)]
 trait ImageTicket: Send {
     fn verify(&self, host: &HostState) -> Result<(), String>;
@@ -71,11 +71,11 @@ impl ImageTicket for NativeClipboardActionRequest {
     }
 }
 
-#[cfg(feature = "fusion")]
-type OverlayGuard = std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+#[cfg(any(windows, feature = "fusion"))]
+type ImageGuard = std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
-#[cfg(all(windows, feature = "fusion"))]
-impl ImageTicket for OverlayGuard {
+#[cfg(windows)]
+impl ImageTicket for ImageGuard {
     fn verify(&self, _: &HostState) -> Result<(), String> {
         self()
     }
@@ -141,7 +141,7 @@ impl HostState {
     pub(in crate::host) fn pin_history_image_guarded(
         &self,
         item: &crate::model::ClipRecord,
-        guard: OverlayGuard,
+        guard: ImageGuard,
     ) -> Result<Value, String> {
         #[cfg(windows)]
         {
@@ -158,6 +158,79 @@ impl HostState {
         }
     }
 
+    #[cfg(windows)]
+    fn editor_image_guard(
+        &self,
+        session: &str,
+        is_active: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> ImageGuard {
+        let host = self.clone();
+        let session = session.to_owned();
+        let (hwnd, presentation, window, _) = self.native_clipboard_presentation_stamp();
+        std::sync::Arc::new(move || {
+            // 列表恢复浏览焦点时会重置共享的编辑标志。编辑器按本条记录的
+            // 独立会话和一次性请求核验，换项、关闭或宿主重新呈现后均失效。
+            let active = is_active();
+            let inner = host.inner.lock();
+            if !active
+                || !inner.sessions.contains(&session)
+                || hwnd == 0
+                || inner.host_hwnd != hwnd
+                || inner.chrome_presentation_epochs[0] != presentation
+                || inner.chrome_input_epochs[0].window != window
+                || !inner.window_runtime_ready
+                || !inner.clipboard_web_view_ready
+                || !inner.window_visible
+                || inner.is_collapsed
+                || inner.edge_tucked
+            {
+                return Err(tr(
+                    "图片编辑会话已失效。",
+                    "The image editing session has ended.",
+                )
+                .into());
+            }
+            Ok(())
+        })
+    }
+
+    /// 右侧编辑器只可标注当前记录的只读副本。调用方在切换记录或关闭时撤销本次请求。
+    pub fn edit_image_from_editor_guarded(
+        &self,
+        id: &str,
+        favorite: bool,
+        session: &str,
+        is_active: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            let guard = self.editor_image_guard(session, is_active);
+            self.send_record_image(id, favorite, native::Mode::Edit, guard)
+                .map(|_| ())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (id, favorite, session, is_active);
+            Err(tr("仅支持 Windows。", "Windows only.").into())
+        }
+    }
+
+    #[cfg(windows)]
+    fn send_record_image(
+        &self,
+        id: &str,
+        favorite: bool,
+        mode: native::Mode,
+        request: impl ImageTicket + 'static,
+    ) -> Result<Value, String> {
+        let install = self.checked_raishot(&request)?;
+        let program = install.cli().to_owned();
+        let transfer =
+            native::Transfer::prepare(self, id, favorite, mode, &request, &std::env::temp_dir())?;
+        // 工作进程结束前保留只读副本，UI 和 GPUI 后台执行器只等进程创建。
+        native::start(self.clone(), request, transfer, program, install)
+    }
+
     pub fn send_image_to_raishot_native(
         &self,
         id: &str,
@@ -167,25 +240,47 @@ impl HostState {
     ) -> Result<Value, String> {
         #[cfg(windows)]
         {
-            let mode = native::Mode::parse(mode)?;
-            let install = self.checked_raishot(request)?;
-            let program = install.cli().to_owned();
-            let transfer = native::Transfer::prepare(
-                self,
-                id,
-                favorite,
-                mode,
-                request,
-                &std::env::temp_dir(),
-            )?;
-            // 在工作进程整个生命周期内保留只读副本。只将进程创建结果发回菜单，
-            // 不在 UI 或 GPUI 的后台执行器中等待用户关闭贴图。
-            native::start(self.clone(), request.clone(), transfer, program, install)
+            self.send_record_image(id, favorite, native::Mode::parse(mode)?, request.clone())
         }
         #[cfg(not(windows))]
         {
             let _ = (id, favorite, mode, request);
             Err(tr("仅支持 Windows。", "Windows only.").into())
+        }
+    }
+
+    /// 菜单和实际交接共用同一份工具与张数限制。非融合版本的外部 CLI 没有这一协议。
+    pub fn history_image_tool_available(tool: &str, count: usize) -> bool {
+        #[cfg(all(windows, feature = "fusion"))]
+        {
+            native::Mode::history_tool(tool, count).is_some()
+        }
+        #[cfg(not(all(windows, feature = "fusion")))]
+        {
+            let _ = (tool, count);
+            false
+        }
+    }
+
+    /// 保留选择顺序，任一图片不可用时整组拒绝，不能静默丢图或退回桌面采集。
+    pub fn open_history_image_tool_native(
+        &self,
+        ids: &[String],
+        tool: &str,
+        request: &NativeClipboardActionRequest,
+    ) -> Result<Value, String> {
+        #[cfg(all(windows, feature = "fusion"))]
+        {
+            let install = self.checked_raishot(request)?;
+            let program = install.cli().to_owned();
+            let transfer =
+                native::Transfer::prepare_history(self, ids, tool, request, &std::env::temp_dir())?;
+            native::start(self.clone(), request.clone(), transfer, program, install)
+        }
+        #[cfg(not(all(windows, feature = "fusion")))]
+        {
+            let _ = (ids, tool, request);
+            Err(tr("不支持的图片操作。", "Unsupported image operation.").into())
         }
     }
 }
@@ -204,6 +299,7 @@ mod native {
         os::windows::{fs::OpenOptionsExt, process::CommandExt},
         path::{Path, PathBuf},
         process::{Command, Stdio},
+        sync::Arc,
     };
 
     const MAX_BYTES: u64 = 32 * 1024 * 1024;
@@ -237,6 +333,12 @@ mod native {
     pub(super) enum Mode {
         Pin,
         Edit,
+        #[cfg(feature = "fusion")]
+        PinSet,
+        #[cfg(feature = "fusion")]
+        View,
+        #[cfg(feature = "fusion")]
+        Tool(&'static str),
     }
     impl Mode {
         pub(super) fn parse(value: &str) -> Result<Self, String> {
@@ -250,6 +352,30 @@ mod native {
             match self {
                 Self::Pin => "--pin-file",
                 Self::Edit => "--edit-file",
+                #[cfg(feature = "fusion")]
+                Self::PinSet => "--pin-files",
+                #[cfg(feature = "fusion")]
+                Self::View => "--view-image",
+                #[cfg(feature = "fusion")]
+                Self::Tool(_) => "--open-tool",
+            }
+        }
+
+        #[cfg(feature = "fusion")]
+        pub(super) fn history_tool(tool: &str, count: usize) -> Option<Self> {
+            // 对应 RustShot tool_registry。批量导出也限制在一次 128 张，控制临时文件和命令长度。
+            match (tool, count) {
+                ("pin", 2..=8) => Some(Self::PinSet),
+                ("view", 1) => Some(Self::View),
+                ("adjust", 1) => Some(Self::Tool("adjust")),
+                ("measure", 1) => Some(Self::Tool("measure")),
+                ("barcode", 1) => Some(Self::Tool("barcode")),
+                ("split", 1) => Some(Self::Tool("split")),
+                ("compare", 2) => Some(Self::Tool("compare")),
+                ("collage", 2..=128) => Some(Self::Tool("collage")),
+                ("pdf", 1..=128) => Some(Self::Tool("pdf")),
+                ("batch", 1..=128) => Some(Self::Tool("batch")),
+                _ => None,
             }
         }
     }
@@ -341,22 +467,62 @@ mod native {
         Ok(suffix)
     }
 
-    // 只给独占的新文件设置 DELETE_ON_CLOSE，绝不按路径清理或递归删目录。
+    struct SnapshotDirectory {
+        path: PathBuf,
+        guards: Vec<File>,
+        private: bool,
+    }
+    impl SnapshotDirectory {
+        fn open(dir: &Path) -> Result<Self, String> {
+            let (path, guards) =
+                resources::hold_local_directory(dir).map_err(|_| temporary_error())?;
+            Ok(Self {
+                path,
+                guards,
+                private: false,
+            })
+        }
+
+        // 查看器会枚举同目录图片，因此不能把整个系统临时目录作为图片来源。
+        #[cfg(feature = "fusion")]
+        fn private(dir: &Path) -> Result<Self, String> {
+            let parent = Self::open(dir)?;
+            let path = parent
+                .path
+                .join(format!("eaclip-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir(&path).map_err(|_| temporary_error())?;
+            let mut folder = Self::open(&path).inspect_err(|_| {
+                let _ = std::fs::remove_dir(&path);
+            })?;
+            folder.private = true;
+            Ok(folder)
+        }
+    }
+    impl Drop for SnapshotDirectory {
+        fn drop(&mut self) {
+            if self.private {
+                // 仅移除空目录。用户若主动在这里另存文件，绝不能跟随清理。
+                drop(self.guards.pop());
+                let _ = std::fs::remove_dir(&self.path);
+            }
+        }
+    }
+
+    // 只给独占的新文件设置 DELETE_ON_CLOSE，绝不按路径清理图片或递归删目录。
     // RaiShot 的 File::open 共享读、写和删除，能读这份禁止他人写入、替换的副本。
     struct Snapshot {
         path: PathBuf,
         _file: File,
-        _ancestors: Vec<File>,
+        _directory: Arc<SnapshotDirectory>,
     }
     impl Snapshot {
-        fn create(dir: &Path, bytes: &[u8], suffix: &str) -> Result<Self, String> {
-            let (directory, guards) =
-                resources::hold_local_directory(dir).map_err(|_| temporary_error())?;
-            let path = directory.join(format!(
-                "eaclip-{}.{}",
-                uuid::Uuid::new_v4().simple(),
-                suffix
-            ));
+        fn create(
+            directory: Arc<SnapshotDirectory>,
+            stem: &str,
+            bytes: &[u8],
+            suffix: &str,
+        ) -> Result<Self, String> {
+            let path = directory.path.join(format!("{stem}.{suffix}"));
             if path.to_str().is_none() {
                 return Err(temporary_error());
             }
@@ -388,7 +554,7 @@ mod native {
             Ok(Self {
                 path,
                 _file: file,
-                _ancestors: guards,
+                _directory: directory,
             })
         }
     }
@@ -407,6 +573,20 @@ mod native {
             favorite: bool,
             request: &impl ImageTicket,
             dir: &Path,
+        ) -> Result<Self, String> {
+            Self::prepare_with(host, id, favorite, request, |bytes, suffix| {
+                let directory = Arc::new(SnapshotDirectory::open(dir)?);
+                let stem = format!("eaclip-{}", uuid::Uuid::new_v4().simple());
+                Snapshot::create(directory, &stem, bytes, suffix)
+            })
+        }
+
+        fn prepare_with(
+            host: &HostState,
+            id: &str,
+            favorite: bool,
+            request: &impl ImageTicket,
+            copy: impl FnOnce(&[u8], &str) -> Result<Snapshot, String>,
         ) -> Result<Self, String> {
             request.verify(host)?;
             let source = Source::lookup(host, id, favorite)?;
@@ -440,7 +620,7 @@ mod native {
             }
             let suffix = extension(&bytes)?;
             request.verify(host)?;
-            let snapshot = Snapshot::create(dir, &bytes, suffix)?;
+            let snapshot = copy(&bytes, suffix)?;
             Ok(Self {
                 id: id.into(),
                 favorite,
@@ -472,7 +652,7 @@ mod native {
 
     pub(super) struct Transfer {
         mode: Mode,
-        image: ImageInput,
+        images: Vec<ImageInput>,
     }
 
     impl Transfer {
@@ -486,15 +666,51 @@ mod native {
         ) -> Result<Self, String> {
             Ok(Self {
                 mode,
-                image: ImageInput::prepare(host, id, favorite, request, dir)?,
+                images: vec![ImageInput::prepare(host, id, favorite, request, dir)?],
             })
+        }
+
+        #[cfg(feature = "fusion")]
+        pub(super) fn prepare_history(
+            host: &HostState,
+            ids: &[String],
+            tool: &str,
+            request: &NativeClipboardActionRequest,
+            dir: &Path,
+        ) -> Result<Self, String> {
+            let mode = Mode::history_tool(tool, ids.len()).ok_or_else(|| {
+                tr(
+                    "所选图片数量不适用于此工具。",
+                    "Invalid image selection for this tool.",
+                )
+                .to_owned()
+            })?;
+            request.verify(host)?;
+            let folder = Arc::new(SnapshotDirectory::private(dir)?);
+            let mut remaining = 256 * 1024 * 1024usize;
+            let mut images = Vec::with_capacity(ids.len());
+            for (index, id) in ids.iter().enumerate() {
+                let image = ImageInput::prepare_with(host, id, false, request, |bytes, suffix| {
+                    remaining = remaining.checked_sub(bytes.len()).ok_or_else(|| {
+                        tr(
+                            "所选图片合计超过 256 MiB。",
+                            "Selected images exceed 256 MiB in total.",
+                        )
+                        .to_owned()
+                    })?;
+                    let stem = format!("Image-{:03}", index + 1);
+                    Snapshot::create(folder.clone(), &stem, bytes, suffix)
+                })?;
+                images.push(image);
+            }
+            Ok(Self { mode, images })
         }
 
         #[cfg(feature = "fusion")]
         pub(super) fn prepare_overlay(
             host: &HostState,
             item: &crate::model::ClipRecord,
-            guard: &OverlayGuard,
+            guard: &ImageGuard,
             dir: &Path,
         ) -> Result<Self, String> {
             if item.kind != ClipKind::ImageClipItem || item.id.is_empty() {
@@ -502,7 +718,7 @@ mod native {
             }
             let transfer = Self::prepare(host, &item.id, false, Mode::Pin, guard, dir)?;
             // 便捷粘贴在按下时选择，松开时才执行。期间同 ID 的替换也须拒绝。
-            let source = &transfer.image.source;
+            let source = &transfer.images[0].source;
             if source.revision != item.storage_revision
                 || source.content_hash.as_deref() != Some(item.content_hash.as_str())
                 || (source.revision.is_none()
@@ -518,7 +734,7 @@ mod native {
             host: &HostState,
             request: &impl ImageTicket,
             exe: &Path,
-        ) -> Result<(Command, Snapshot), String> {
+        ) -> Result<(Command, Vec<Snapshot>), String> {
             let mut cmd = Command::new(exe);
             #[cfg(feature = "fusion")]
             {
@@ -529,13 +745,46 @@ mod native {
             }
             cmd.current_dir(exe.parent().ok_or_else(invalid)?)
                 .arg(self.mode.flag())
-                .arg(&self.image.snapshot.path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .creation_flags(0x0800_0000); // CREATE_NO_WINDOW：只隐藏控制台。
-            self.image.verify(host, request)?;
-            Ok((cmd, self.image.snapshot))
+            #[cfg(feature = "fusion")]
+            if let Mode::Tool(tool) = self.mode {
+                cmd.arg(tool);
+            }
+            cmd.args(self.images.iter().map(|image| &image.snapshot.path));
+            #[cfg(feature = "fusion")]
+            if matches!(self.mode, Mode::Tool(_) | Mode::View | Mode::PinSet) {
+                use std::os::windows::ffi::OsStrExt;
+                // 原生路径不含双引号，参数均不以反斜线结尾。每项预留引号和分隔符，末尾含 NUL。
+                let units: usize = std::iter::once(cmd.get_program())
+                    .chain(cmd.get_args())
+                    .map(|arg| arg.encode_wide().count() + 3)
+                    .sum();
+                if units > 32_767 {
+                    return Err(tr(
+                        "图片路径总长度超出限制，请减少所选图片。",
+                        "Image paths are too long. Select fewer images.",
+                    )
+                    .into());
+                }
+                // 工作进程另存结果时不应默认落在这组临时副本旁。
+                cmd.env(
+                    "EACLIP_HISTORY_IMAGE_DIR",
+                    &self.images[0].snapshot._directory.path,
+                );
+            }
+            for image in &self.images {
+                image.verify(host, request)?;
+            }
+            Ok((
+                cmd,
+                self.images
+                    .into_iter()
+                    .map(|image| image.snapshot)
+                    .collect(),
+            ))
         }
     }
 
@@ -553,7 +802,7 @@ mod native {
             .spawn(move || {
                 let _program_guard = guard;
                 #[cfg(feature = "fusion")]
-                let pin = transfer.mode == Mode::Pin;
+                let pin = matches!(transfer.mode, Mode::Pin | Mode::PinSet);
                 let launch = transfer.checked_command(&host, &request, &exe).and_then(
                     |(mut command, snapshot)| {
                         command
@@ -672,7 +921,229 @@ mod native {
                     self.root.path(),
                 )
             }
+
+            #[cfg(feature = "fusion")]
+            fn history_tool(&self, tool: &str, ids: &[String]) -> Result<Transfer, String> {
+                Transfer::prepare_history(&self.host, ids, tool, &self.request, self.root.path())
+            }
         }
+
+        #[cfg(feature = "fusion")]
+        #[test]
+        fn history_image_tool_limits_match_the_worker_and_reject_other_commands() {
+            for (tool, min, max) in [
+                ("pin", 2, 8),
+                ("view", 1, 1),
+                ("adjust", 1, 1),
+                ("split", 1, 1),
+                ("measure", 1, 1),
+                ("barcode", 1, 1),
+                ("compare", 2, 2),
+                ("collage", 2, 128),
+                ("pdf", 1, 128),
+                ("batch", 1, 128),
+            ] {
+                for count in [0, 1, 2, 3, 8, 9, 128, 129, usize::MAX] {
+                    assert_eq!(
+                        HostState::history_image_tool_available(tool, count),
+                        (min..=max).contains(&count),
+                        "{tool} {count}"
+                    );
+                }
+            }
+            for tool in ["--capture", "pin", "edit", "gif", "pdf --at", ""] {
+                assert!(!HostState::history_image_tool_available(tool, 1));
+            }
+        }
+
+        #[cfg(feature = "fusion")]
+        #[test]
+        fn history_image_tool_preserves_order_encoding_and_only_cleans_its_own_copies() {
+            use std::ffi::OsStr;
+            let f = fixture();
+            let mut second = ClipRecord::new_text("", "image-tool");
+            second.kind = ClipKind::ImageClipItem;
+            let png = picture(image::ImageFormat::Png, 41);
+            let original = f.root.path().join("data/Image/Temp/第二张.png");
+            fs::write(&original, &png).unwrap();
+            second.image_path = Some(original.to_str().unwrap().to_string());
+            second.content_hash = sha256_hex(&png);
+            f.host.store().lock().insert_clip(&second, true).unwrap();
+            let ids = [second.id, f.history.id.clone()];
+            let transfer = f.history_tool("compare", &ids).unwrap();
+            let exe = std::env::current_exe().unwrap();
+            let (cmd, snapshots) = transfer.checked_command(&f.host, &f.request, &exe).unwrap();
+            let a = &snapshots[0].path;
+            let b = &snapshots[1].path;
+            let folder = a.parent().unwrap().to_owned();
+            assert_ne!(folder, f.root.path());
+            assert_eq!(b.parent(), Some(folder.as_path()));
+            assert_eq!(a.file_name().unwrap(), "Image-001.png");
+            assert_eq!(b.file_name().unwrap(), "Image-002.jpg");
+            assert_eq!(fs::read(a).unwrap(), png);
+            assert_eq!(
+                fs::read(b).unwrap(),
+                fs::read(f.history.image_path.as_ref().unwrap()).unwrap()
+            );
+            assert_eq!(
+                cmd.get_args().collect::<Vec<_>>(),
+                [
+                    OsStr::new(crate::fusion::WORKER_ARG),
+                    OsStr::new("--open-tool"),
+                    OsStr::new("compare"),
+                    a.as_os_str(),
+                    b.as_os_str(),
+                ]
+            );
+            assert!(cmd.get_envs().any(|(name, value)| {
+                name == "EACLIP_HISTORY_IMAGE_DIR" && value == Some(folder.as_os_str())
+            }));
+            drop(snapshots);
+            assert!(!folder.exists());
+            let pins = f.history_tool("pin", &ids).unwrap();
+            let (cmd, snapshots) = pins.checked_command(&f.host, &f.request, &exe).unwrap();
+            assert_eq!(
+                cmd.get_args().collect::<Vec<_>>(),
+                [
+                    OsStr::new(crate::fusion::WORKER_ARG),
+                    OsStr::new("--pin-files"),
+                    snapshots[0].path.as_os_str(),
+                    snapshots[1].path.as_os_str(),
+                ]
+            );
+            drop(snapshots);
+            assert_eq!(fs::read(original).unwrap(), png);
+            let view = f.history_tool("view", &ids[..1]).unwrap();
+            let (cmd, snapshots) = view.checked_command(&f.host, &f.request, &exe).unwrap();
+            let image = snapshots[0].path.clone();
+            assert_eq!(
+                cmd.get_args().collect::<Vec<_>>(),
+                [
+                    OsStr::new(crate::fusion::WORKER_ARG),
+                    OsStr::new("--view-image"),
+                    image.as_os_str(),
+                ]
+            );
+            let output = image.with_file_name("output.png");
+            fs::write(&output, &png).unwrap();
+            drop(snapshots);
+            assert!(!image.exists());
+            assert_eq!(fs::read(output).unwrap(), png);
+            assert!(f
+                .host
+                .open_history_image_tool_native(&ids, "collage", &f.request)
+                .is_err());
+        }
+
+        #[cfg(feature = "fusion")]
+        #[test]
+        fn history_image_tool_aborts_whole_selection_on_partial_failure_or_retirement() {
+            let f = fixture();
+            let text = ClipRecord::new_text("text", "image-tool");
+            f.host.store().lock().insert_clip(&text, true).unwrap();
+            let entries = || fs::read_dir(f.root.path()).unwrap().count();
+            let before = entries();
+            for other in [text.id, "missing".into(), String::new()] {
+                assert!(f
+                    .history_tool("collage", &[f.history.id.clone(), other])
+                    .is_err());
+                assert_eq!(entries(), before);
+            }
+            let exe = std::env::current_exe().unwrap();
+            let prepare = || {
+                f.history_tool("pdf", std::slice::from_ref(&f.history.id))
+                    .unwrap()
+            };
+            let mut too_long = prepare();
+            too_long.images[0].snapshot.path = PathBuf::from("文".repeat(32_768));
+            assert!(too_long.checked_command(&f.host, &f.request, &exe).is_err());
+            assert_eq!(entries(), before);
+            let stale = prepare();
+            let deleted = prepare();
+            f.host.inner.lock().window_visible = false;
+            assert!(stale.checked_command(&f.host, &f.request, &exe).is_err());
+            f.host.inner.lock().window_visible = true;
+            f.host.store().lock().delete_clip(&f.history.id).unwrap();
+            assert!(deleted.checked_command(&f.host, &f.request, &exe).is_err());
+            assert_eq!(entries(), before);
+        }
+
+        #[test]
+        fn editor_image_guard_keeps_list_protection_and_selects_the_requested_library() {
+            let f = fixture();
+            let session = f.host.create_session();
+            let id = session["sessionId"].as_str().unwrap();
+            {
+                let mut inner = f.host.inner.lock();
+                inner.ui.clipboard_editing = true;
+                inner.spa_modal_open = true;
+            }
+            assert!(f.host.capture_native_clipboard_action(None).is_err());
+            let guard = f.host.editor_image_guard(id, || true);
+            for favorite in [false, true] {
+                let transfer = Transfer::prepare(
+                    &f.host,
+                    &f.history.id,
+                    favorite,
+                    Mode::Edit,
+                    &guard,
+                    f.root.path(),
+                )
+                .unwrap();
+                let path = transfer.images[0].snapshot.path.clone();
+                let exe = std::env::current_exe().unwrap();
+                let (cmd, snapshot) = transfer.checked_command(&f.host, &guard, &exe).unwrap();
+                assert!(cmd.get_args().any(|arg| arg == "--edit-file"));
+                assert_eq!(path.extension().unwrap(), if favorite { "png" } else { "jpg" });
+                drop(snapshot);
+                assert!(!path.exists());
+            }
+            assert!(f.host.capture_native_clipboard_action(None).is_err());
+            // 隔离实例即使持有有效会话也不得实际启动图片工具。
+            assert!(f
+                .host
+                .edit_image_from_editor_guarded(&f.history.id, false, id, || true)
+                .is_err());
+        }
+
+        #[test]
+        fn editor_image_guard_rejects_retirement_before_launch_and_releases_snapshot() {
+            use std::sync::{
+                atomic::{AtomicBool, Ordering},
+                Arc,
+            };
+
+            let f = fixture();
+            let session = f.host.create_session();
+            let id = session["sessionId"].as_str().unwrap();
+            let active = Arc::new(AtomicBool::new(true));
+            let check = active.clone();
+            let guard = f.host.editor_image_guard(id, move || check.load(Ordering::Acquire));
+            let transfer = Transfer::prepare(
+                &f.host,
+                &f.history.id,
+                false,
+                Mode::Edit,
+                &guard,
+                f.root.path(),
+            )
+            .unwrap();
+            let path = transfer.images[0].snapshot.path.clone();
+            active.store(false, Ordering::Release);
+            assert!(transfer
+                .checked_command(&f.host, &guard, &std::env::current_exe().unwrap())
+                .is_err());
+            assert!(!path.exists());
+
+            let guard = f.host.editor_image_guard(id, || true);
+            f.host.inner.lock().chrome_presentation_epochs[0] += 1;
+            assert!(guard().is_err());
+            let guard = f.host.editor_image_guard(id, || true);
+            assert!(guard().is_ok());
+            f.host.delete_session(&session).unwrap();
+            assert!(guard().is_err());
+        }
+
         #[test]
         fn ocr_draft_is_editable_without_writing_history_or_favorites() {
             let f = fixture();
@@ -782,7 +1253,7 @@ mod native {
                 (true, Mode::Edit, "png", &f.favorite.image_path),
             ] {
                 let transfer = f.prepare(favorite, mode).unwrap();
-                let path = transfer.image.snapshot.path.clone();
+                let path = transfer.images[0].snapshot.path.clone();
                 assert_eq!(path.extension().unwrap(), expected);
                 let bytes = fs::read(original.as_ref().unwrap()).unwrap();
                 assert_eq!(fs::read(&path).unwrap(), bytes);
@@ -840,12 +1311,12 @@ mod native {
             #[cfg(feature = "fusion")]
             let exe = std::env::current_exe().unwrap();
             let transfer = f.prepare(true, Mode::Pin).unwrap();
-            let path = transfer.image.snapshot.path.clone();
+            let path = transfer.images[0].snapshot.path.clone();
             f.host.favor_delete(&json!({"id":f.favorite.id})).unwrap();
             assert!(transfer.checked_command(&f.host, &f.request, &exe).is_err());
             assert!(!path.exists());
             let transfer = f.prepare(false, Mode::Edit).unwrap();
-            let path = transfer.image.snapshot.path.clone();
+            let path = transfer.images[0].snapshot.path.clone();
             f.host.inner.lock().window_visible = false;
             assert!(transfer.checked_command(&f.host, &f.request, &exe).is_err());
             assert!(!path.exists());
@@ -873,7 +1344,7 @@ mod native {
         fn launch_failure_releases_only_the_temporary_copy() {
             let f = fixture();
             let transfer = f.prepare(true, Mode::Pin).unwrap();
-            let path = transfer.image.snapshot.path.clone();
+            let path = transfer.images[0].snapshot.path.clone();
             let original = fs::read(f.favorite.image_path.as_ref().unwrap()).unwrap();
             assert!(start(
                 f.host.clone(),
@@ -906,7 +1377,7 @@ mod native {
                 .set_input_runner(|_| panic!("snapshot must not inject input"));
             let live = Arc::new(AtomicBool::new(true));
             let check = live.clone();
-            let guard: OverlayGuard = Arc::new(move || {
+            let guard: ImageGuard = Arc::new(move || {
                 check
                     .load(Ordering::Acquire)
                     .then_some(())
@@ -917,7 +1388,7 @@ mod native {
             };
             let exe = std::env::current_exe().unwrap();
             let transfer = prepare(&item).unwrap();
-            let path = transfer.image.snapshot.path.clone();
+            let path = transfer.images[0].snapshot.path.clone();
             let (command, snapshot) = transfer.checked_command(&f.host, &guard, &exe).unwrap();
             assert_eq!(
                 command.get_args().collect::<Vec<_>>(),
@@ -945,7 +1416,7 @@ mod native {
             assert!(prepare(&renamed).is_err());
 
             let transfer = prepare(&item).unwrap();
-            let path = transfer.image.snapshot.path.clone();
+            let path = transfer.images[0].snapshot.path.clone();
             live.store(false, Ordering::Release);
             assert!(transfer.checked_command(&f.host, &guard, &exe).is_err());
             assert!(!path.exists());
@@ -959,7 +1430,7 @@ mod native {
             let image = install::acquire().unwrap();
             assert_eq!(image.cli(), std::env::current_exe().unwrap());
             let transfer = f.prepare(false, Mode::Pin).unwrap();
-            let copy = transfer.image.snapshot.path.clone();
+            let copy = transfer.images[0].snapshot.path.clone();
             let cli = image.cli().with_file_name("raishot-cli.exe");
             assert!(transfer.checked_command(&f.host, &f.request, &cli).is_err());
             assert!(!copy.exists());
@@ -1014,7 +1485,7 @@ mod native {
                 };
                 let bytes = fs::read(source.as_ref().unwrap()).unwrap();
                 let transfer = f.prepare(favorite, mode).unwrap();
-                let path = transfer.image.snapshot.path.clone();
+                let path = transfer.images[0].snapshot.path.clone();
                 let dir = f.root.path();
                 let outcome = start(
                     f.host.clone(),

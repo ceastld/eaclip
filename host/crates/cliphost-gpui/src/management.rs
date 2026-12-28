@@ -34,7 +34,7 @@ pub use lan::{HistorySendFailure, SharedHistorySend};
 pub(crate) use lan::{LanManagementEvent, LanManagementPage};
 #[path = "management_help.rs"]
 mod help;
-pub(crate) use help::CHANGELOG_URL;
+pub(crate) use help::{version_info, CHANGELOG_URL, FEEDBACK_URL, PROJECT_URL, SITE_URL};
 #[path = "management_data.rs"]
 mod data;
 

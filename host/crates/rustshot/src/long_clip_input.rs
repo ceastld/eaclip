@@ -716,7 +716,7 @@ impl CaptureView {
                     self.wheel_settings,
                 ));
             let anchor = crate::image_editor::client_point(event.position, window);
-            self.zoom_image(zoom, anchor, cx);
+            self.zoom_image(zoom, anchor, window, cx);
             return true;
         }
         let Some(projection) = self.long_clip_projection() else {

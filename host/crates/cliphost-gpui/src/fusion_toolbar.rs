@@ -31,8 +31,7 @@ impl ClipboardPreview {
         if let Some(host) = self.model.host() {
             self.close_more_menu(cx);
             self.open_menu(
-                Vec::new(),
-                menu_entries(&host.hotkey_binding_statuses()),
+                ClipboardMenu::Commands(menu_entries(&host.hotkey_binding_statuses())),
                 cx,
             );
         }

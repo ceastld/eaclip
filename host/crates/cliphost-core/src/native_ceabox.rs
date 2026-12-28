@@ -307,12 +307,8 @@ impl HostState {
                     return Ok(json!({"ok": true}));
                 }
                 ClipKind::ActionClipItem => {
-                    let action_id = crate::quicker_action::action_id_from_payload(
-                        item.body_text.as_deref().unwrap_or(""),
-                    )?;
                     self.begin_ceabox_effect(request)?;
-                    self.run_quicker_action_guarded(&action_id, &item.execute_param, guard)?;
-                    self.touch_favor_usage(&item.id);
+                    self.run_native_quicker_favorite(item, guard)?;
                     return Ok(json!({"ok": true}));
                 }
                 _ => {}
@@ -978,9 +974,13 @@ mod tests {
         f.host
             .set_input_runner(|_| panic!("favorite action must not paste"));
         let request = f.host.capture_native_ceabox_execute().unwrap();
-        f.host
-            .execute_native_ceabox(&request, &target(CeaBoxSource::Favorite, "favorite-action"))
-            .unwrap();
+        let result = f.host.execute_native_ceabox(&request, &target(CeaBoxSource::Favorite, "favorite-action"));
+        if !cfg!(windows) {
+            assert!(result.unwrap_err().contains("Windows"));
+            assert!(opened.lock().is_empty());
+            return;
+        }
+        result.unwrap();
         assert_eq!(
             *opened.lock(),
             ["quicker:runaction:stored-action-id?first\nsecond"]

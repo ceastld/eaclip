@@ -2508,6 +2508,7 @@ impl PanelWindow {
                 let mut entries = Vec::new();
                 for option in options["options"].as_array().into_iter().flatten() {
                     let key = match option["key"].as_str() {
+                        #[cfg(windows)]
                         Some("action") => "clipboard-action",
                         Some("files") => "clipboard-files",
                         Some("text") => "clipboard-text",
@@ -2522,6 +2523,7 @@ impl PanelWindow {
                     MenuEntry::Label(tr("添加", "Add").into()),
                     MenuAction::tile("add-text", tr("文本", "Text")),
                     MenuAction::tile("new-folder", tr("收藏夹", "Folder")),
+                    #[cfg(windows)]
                     MenuAction::tile("add-action-hint", tr("动作", "Action")),
                     MenuAction::tile(
                         "add-link",
@@ -2573,6 +2575,7 @@ impl PanelWindow {
                     host.favor_from_clipboard(&json!({"parentId":parent,"optionKey":option}))
                 });
             }
+            #[cfg(windows)]
             "add-action-hint" => {
                 self.error = Some(
                     tr(

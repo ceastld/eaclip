@@ -40,7 +40,6 @@ struct Installation {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
-    Open,
     Toggle(usize),
     Apply(Tool),
     Close,
@@ -208,21 +207,32 @@ impl PinView {
         self.pin_sensitive_interaction_idle(w, cx, down) && (down || self.pin_find_idle(cx))
     }
 
-    fn pin_sensitive_interaction_idle(&self, w: &Window, cx: &App, down: bool) -> bool {
-        let pointer = if down {
-            (unsafe { GetCapture() == hwnd(w) }) && find_ui::primary_button_down()
-        } else {
-            unsafe { GetCapture() }.0.is_null() && !find_ui::primary_button_down()
-        };
+    fn pin_sensitive_context_ready(&self, cx: &App) -> bool {
         self.text_mode
             && self.require_ocr_copy_idle(cx).is_ok()
             && !self.presentation_geometry_adjusting
             && self.pending_placement.is_none()
             && self.text_capture.is_none()
             && !self.context_menu_press
-            && !self.color_context_menu_open(cx)
             && self.annotation_preview.visible()
             && self.ocr_find.as_ref().is_none_or(|ui| !ui.composing(cx))
+    }
+
+    // 菜单绘制时只检查当前贴图，不回读正在渲染的菜单，也不扫描正文。
+    pub(crate) fn can_review_pin_sensitive(&self, cx: &App) -> bool {
+        !self.state.locked
+            && self.pin_sensitive_context_ready(cx)
+            && self.pin_sensitive_source(cx).is_some()
+    }
+
+    fn pin_sensitive_interaction_idle(&self, w: &Window, cx: &App, down: bool) -> bool {
+        let pointer = if down {
+            (unsafe { GetCapture() == hwnd(w) }) && find_ui::primary_button_down()
+        } else {
+            unsafe { GetCapture() }.0.is_null() && !find_ui::primary_button_down()
+        };
+        self.pin_sensitive_context_ready(cx)
+            && !self.color_context_menu_open(cx)
             && w.is_window_active()
             && (self.focus.is_focused(w)
                 || self.ocr_find_input_focused(w, cx)
@@ -290,25 +300,58 @@ impl PinView {
         self.ocr_sensitive.preview_source = None;
     }
 
-    pub(super) fn pin_sensitive_preview_open(&self) -> bool {
+    pub(crate) fn pin_sensitive_preview_open(&self) -> bool {
         self.ocr_sensitive.preview.is_some()
     }
 
-    pub(super) fn validate_pin_sensitive(&mut self, w: &Window, cx: &App) {
-        // 查找持有实际输入焦点时，关闭同位置的候选面板；安装保留供再次打开。
-        if self.ocr_find.is_some() {
-            self.close_pin_sensitive();
+    pub(super) fn review_pin_sensitive(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        // 菜单关闭后重新核验来源、焦点与鼠标捕获。这里只预览，仍须逐项勾选和确认。
+        if self.state.locked || !self.pin_sensitive_input_idle(w, cx, false) {
+            return;
         }
-        let current = self.pin_sensitive_source(cx);
-        let valid = !self.processing
+        let Some(stamp) = self.pin_sensitive_stamp(w, cx) else {
+            return;
+        };
+        if !self.pin_sensitive_body_current(&stamp.source) {
+            return;
+        }
+        let Some(installation) = &self.ocr_sensitive.installation else {
+            return;
+        };
+        let preview = Preview::new(stamp.source.clone(), &installation.snapshot);
+        if preview.candidates().is_empty() {
+            self.flash_operation_hint(
+                tr!(
+                    "未找到可打码的电话、邮箱或身份证号",
+                    "No phone numbers, emails or ID numbers could be located"
+                )
+                .into(),
+                cx,
+            );
+            return;
+        }
+        self.ocr_find = None;
+        self.cancel_pin_local_intent("打开隐私信息打码");
+        self.ocr_sensitive.preview = Some(preview);
+        self.ocr_sensitive.preview_source = Some(stamp.source);
+        w.focus(&self.focus);
+    }
+
+    pub(super) fn validate_pin_sensitive(&mut self, w: &Window, cx: &App) {
+        if !self.pin_sensitive_preview_open() {
+            return;
+        }
+        let valid = self.ocr_find.is_none()
+            && !self.processing
             && !self.processing_image_unavailable
             && self.text_mode
-            && current.as_ref().is_some_and(|source| {
-                self.ocr_sensitive.preview.is_none()
-                    || self.ocr_sensitive.preview_source.as_ref() == Some(source)
-            });
+            && self
+                .pin_sensitive_source(cx)
+                .as_ref()
+                .is_some_and(|source| self.ocr_sensitive.preview_source.as_ref() == Some(source));
         if !valid {
             self.close_pin_sensitive();
+            return;
         }
         let state = self.ocr_sensitive.click.borrow();
         let click_current = state.intent.payload().is_none_or(|click| {
@@ -326,10 +369,7 @@ impl PinView {
             && self
                 .pin_sensitive_stamp(w, cx)
                 .is_some_and(|current| click.stamp.matches(&current))
-            && (matches!(
-                click.action,
-                Action::Open | Action::Close | Action::Toggle(_)
-            ) || !self.state.locked)
+            && (!matches!(click.action, Action::Apply(_)) || !self.state.locked)
     }
 
     fn pin_sensitive_mouse(
@@ -481,22 +521,6 @@ impl PinView {
             return;
         }
         match click.action {
-            Action::Open => {
-                let installation = self
-                    .ocr_sensitive
-                    .installation
-                    .as_ref()
-                    .expect("敏感候选安装已核验");
-                let preview_source = click.stamp.source;
-                let preview = Preview::new(preview_source.clone(), &installation.snapshot);
-                self.close_pin_sensitive();
-                self.cancel_pin_find_click();
-                self.ocr_find = None;
-                self.cancel_pin_local_intent("打开敏感文字候选");
-                self.ocr_sensitive.preview = Some(preview);
-                self.ocr_sensitive.preview_source = Some(preview_source);
-                w.focus(&self.focus);
-            }
             Action::Close => self.close_pin_sensitive(),
             Action::Toggle(id) => {
                 if let Some(preview) = &mut self.ocr_sensitive.preview {
@@ -735,11 +759,12 @@ impl PinView {
             .on_click(|_, _, cx| cx.stop_propagation())
     }
 
-    pub(super) fn render_pin_sensitive(
+    pub(crate) fn render_pin_sensitive(
         &self,
         w: &Window,
         cx: &Context<Self>,
     ) -> Option<gpui::AnyElement> {
+        let preview = self.ocr_sensitive.preview.as_ref()?;
         let stamp = self.pin_sensitive_stamp(w, cx)?;
         if !self.text_mode || self.processing || self.processing_image_unavailable {
             return None;
@@ -755,28 +780,22 @@ impl PinView {
         let owner = cx.entity().downgrade();
         let painted_stamp = stamp.clone();
         let palette = crate::theme::palette(cx);
-        let quads: Vec<_> = self
-            .ocr_sensitive
-            .preview
-            .as_ref()
-            .map_or_else(Vec::new, |preview| {
-                preview
-                    .candidates()
-                    .iter()
-                    .flat_map(|candidate| {
-                        candidate.quads.iter().map(|quad| {
-                            (
-                                quad.map(|p| Point {
-                                    x: p.x + stamp.source.roi.x as f32,
-                                    y: p.y + stamp.source.roi.y as f32,
-                                }),
-                                preview.selected(candidate.id),
-                            )
-                        })
-                    })
-                    .collect()
-            });
-        let mut root = div().absolute().top_0().left_0().size_full().child(
+        let quads: Vec<_> = preview
+            .candidates()
+            .iter()
+            .flat_map(|candidate| {
+                candidate.quads.iter().map(|quad| {
+                    (
+                        quad.map(|p| Point {
+                            x: p.x + stamp.source.roi.x as f32,
+                            y: p.y + stamp.source.roi.y as f32,
+                        }),
+                        preview.selected(candidate.id),
+                    )
+                })
+            })
+            .collect();
+        let root = div().absolute().top_0().left_0().size_full().child(
             canvas(
                 |_, _, _| (),
                 move |_, _, w, cx| {
@@ -890,151 +909,107 @@ impl PinView {
         );
         let width = (stamp.host.0 - 16.).clamp(1., 360.);
         let height = (stamp.host.1 - 16.).clamp(1., 280.);
-        if let Some(preview) = &self.ocr_sensitive.preview {
-            let mut panel = div()
-                .id("pin-sensitive-panel")
-                .absolute()
-                .top(px(8.))
-                .left(px(8.))
-                .w(px(width))
-                .max_h(px(height))
-                .p_2()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .rounded_md()
-                .shadow_md()
+        let mut panel = div()
+            .id("pin-sensitive-panel")
+            .absolute()
+            .top(px(8.))
+            .left(px(8.))
+            .w(px(width))
+            .max_h(px(height))
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .rounded_md()
+            .shadow_md()
+            .border_1()
+            .border_color(rgb(palette.border))
+            .bg(rgb(palette.background))
+            .text_color(rgb(palette.foreground))
+            .text_size(px(12.))
+            .overflow_y_scroll()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .child(div().flex_shrink_0().child(tr!(
+                "勾选要打码的隐私信息",
+                "Select personal info to redact"
+            )));
+        let mut list = div()
+            .id("pin-sensitive-items")
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(4.));
+        for candidate in preview.candidates() {
+            let button = div()
+                .id(("pin-sensitive-item", candidate.id))
+                .w_full()
+                .flex_shrink_0()
+                .p_1()
                 .border_1()
                 .border_color(rgb(palette.border))
-                .bg(rgb(palette.background))
-                .text_color(rgb(palette.foreground))
-                .text_size(px(12.))
-                .overflow_y_scroll()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                .child(div().flex_shrink_0().child(tr!(
-                    "敏感文字候选 · 逐项勾选",
-                    "Sensitive candidates · select items"
-                )));
-            let mut list = div()
-                .id("pin-sensitive-items")
+                .rounded_sm()
+                .overflow_hidden()
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(palette.hover)))
+                .child(preview.item_label(candidate));
+            list =
+                list.child(self.sensitive_button(button, &stamp, Action::Toggle(candidate.id), cx));
+        }
+        let selected = preview.selected_count();
+        panel = panel.child(list).child(
+            div()
                 .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .gap(px(4.));
-            if preview.candidates().is_empty() {
-                list = list.child(tr!(
-                    "没有能在图上定位的敏感文字",
-                    "No sensitive text could be located in the image"
-                ));
-            }
-            for candidate in preview.candidates() {
-                let button = div()
-                    .id(("pin-sensitive-item", candidate.id))
-                    .w_full()
-                    .flex_shrink_0()
-                    .p_1()
-                    .border_1()
-                    .border_color(rgb(palette.border))
-                    .rounded_sm()
-                    .overflow_hidden()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(rgb(palette.hover)))
-                    .child(preview.item_label(candidate));
-                list = list.child(self.sensitive_button(
-                    button,
-                    &stamp,
-                    Action::Toggle(candidate.id),
-                    cx,
-                ));
-            }
-            let selected = preview.selected_count();
-            panel = panel.child(list).child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(11.))
-                    .text_color(rgb(palette.muted))
-                    .child(trf!(
-                        "已选 {selected} 项；取消不会改图",
-                        "{selected} selected; cancel keeps image"
-                    )),
-            );
-            let mut controls = div().flex().flex_shrink_0().flex_wrap().gap(px(4.));
-            for (id, label, action, enabled) in [
-                (
-                    "pin-sensitive-mosaic",
-                    tr!("确认马赛克", "Apply mosaic"),
-                    Action::Apply(Tool::Mosaic),
-                    selected > 0 && !self.state.locked,
-                ),
-                (
-                    "pin-sensitive-blur",
-                    tr!("确认模糊", "Apply blur"),
-                    Action::Apply(Tool::Blur),
-                    selected > 0 && !self.state.locked,
-                ),
-                (
-                    "pin-sensitive-close",
-                    tr!("取消", "Cancel"),
-                    Action::Close,
-                    true,
-                ),
-            ] {
-                let button = div()
-                    .id(id)
-                    .w(px(98_f32.min((width - 16.).max(1.))))
-                    .h(px(28.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .bg(rgb(palette.hover))
-                    .opacity(if enabled { 1. } else { 0.45 })
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .tooltip(move |_, cx| cx.new(move |_| TextToolHint(label)).into())
-                    .child(div().min_w(px(0.)).truncate().child(label));
-                controls = controls.child(if enabled {
-                    self.sensitive_button(button.cursor_pointer(), &stamp, action, cx)
-                } else {
-                    button
-                });
-            }
-            root = root.child(panel.child(controls));
-        } else {
+                .text_size(px(11.))
+                .text_color(rgb(palette.muted))
+                .child(trf!(
+                    "已选 {selected} 项，确认后才会改图",
+                    "{selected} selected. Confirm to edit the image."
+                )),
+        );
+        let mut controls = div().flex().flex_shrink_0().flex_wrap().gap(px(4.));
+        for (id, label, action, enabled) in [
+            (
+                "pin-sensitive-mosaic",
+                tr!("确认马赛克", "Apply mosaic"),
+                Action::Apply(Tool::Mosaic),
+                selected > 0 && !self.state.locked,
+            ),
+            (
+                "pin-sensitive-blur",
+                tr!("确认模糊", "Apply blur"),
+                Action::Apply(Tool::Blur),
+                selected > 0 && !self.state.locked,
+            ),
+            (
+                "pin-sensitive-close",
+                tr!("取消", "Cancel"),
+                Action::Close,
+                true,
+            ),
+        ] {
             let button = div()
-                .id("pin-sensitive-open")
-                .absolute()
-                // 有选字时给最底行的“重识别此行”留出独立位置。
-                .bottom(px(if self.has_selected_text() { 44. } else { 8. }))
-                .right(px(8.))
-                .w(px(110_f32.min((stamp.host.0 - 16.).max(1.))))
+                .id(id)
+                .w(px(98_f32.min((width - 16.).max(1.))))
                 .h(px(28.))
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded_md()
-                .bg(rgb(palette.background))
-                .border_1()
-                .border_color(rgb(palette.border))
-                .text_size(px(12.))
-                .text_color(rgb(palette.foreground))
+                .rounded_sm()
+                .bg(rgb(palette.hover))
+                .opacity(if enabled { 1. } else { 0.45 })
                 .overflow_hidden()
-                .cursor_pointer()
-                .tooltip(move |_, cx| {
-                    cx.new(move |_| TextToolHint(tr!("敏感文字", "Sensitive text")))
-                        .into()
-                })
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .truncate()
-                        .child(tr!("敏感文字", "Sensitive text")),
-                );
-            root = root.child(self.sensitive_button(button, &stamp, Action::Open, cx));
+                .whitespace_nowrap()
+                .tooltip(move |_, cx| cx.new(move |_| TextToolHint(label)).into())
+                .child(div().min_w(px(0.)).truncate().child(label));
+            controls = controls.child(if enabled {
+                self.sensitive_button(button.cursor_pointer(), &stamp, action, cx)
+            } else {
+                button
+            });
         }
-        Some(root.into_any_element())
+        Some(root.child(panel.child(controls)).into_any_element())
     }
 }
 

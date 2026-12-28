@@ -730,6 +730,7 @@ impl Render for CaptureView {
             None
         };
         let clipped = self.editor.long_clip().is_some();
+        let image_editor = self.standalone_image();
         if let Some(rect) = selected.filter(|_| !self.pin_mode && !clipped) {
             if let Err(error) = self.prepare_finish_preview(rect) {
                 self.finish_preview = None;
@@ -745,8 +746,12 @@ impl Render for CaptureView {
             .when(!self.pin_mode, |outer| {
                 outer.bg(rgb(if clipped {
                     crate::long_clip_chrome::ClipTheme::new(self.light_theme).canvas
-                } else if self.image_canvas.is_some() {
-                    0x30343a
+                } else if image_editor {
+                    if self.light_theme {
+                        0xe9edf2
+                    } else {
+                        0x15191f
+                    }
                 } else {
                     0x000000
                 }))
@@ -961,7 +966,8 @@ impl Render for CaptureView {
             .left(canvas_offset.x)
             .top(canvas_offset.y)
             .w(px(w))
-            .h(px(h));
+            .h(px(h))
+            .when(image_editor, |canvas| canvas.shadow_md());
         if let Some([b, g, r, _]) = self.source.solid_fill() {
             // 矢量纯色底直接绘制，不上传整幅底图纹理。
             root = root.child(
@@ -1517,7 +1523,8 @@ impl Render for CaptureView {
                 r,
                 window.scale_factor(),
                 self.canvas_viewport(window),
-                !self.finish_has_visible_border(),
+                !self.finish_has_visible_border()
+                    && (!image_editor || self.editor.tool == Tool::Crop || r != self.source.full()),
                 // 拖动圆角时暂隐 8 个缩放点，保留圆角柄和数值。
                 self.editor.tool == Tool::Crop && self.finish_radius_drag.is_none(),
                 self.finish_frame_radius(r),
@@ -1525,69 +1532,6 @@ impl Render for CaptureView {
                 self.finish_radius_drag.is_some(),
             ));
             root = root.child(self.finish_radius_knobs(r, window, cx));
-            if self.image_canvas.is_some() {
-                let output_size = self.shown_finish_style().layout(r.width, r.height).ok();
-                let extra = output_size
-                    .filter(|layout| {
-                        layout.output_width != r.width || layout.output_height != r.height
-                    })
-                    .map_or_else(String::new, |layout| {
-                        trf!(
-                            " · 输出 {} × {}",
-                            " · Output {} × {}",
-                            layout.output_width,
-                            layout.output_height
-                        )
-                    });
-                let ui_scale = window.scale_factor();
-                let viewport = self.canvas_viewport(window);
-                let projected = crate::selection_chrome::SelectionChrome::projected(
-                    r,
-                    f64::from(viewport.zoom),
-                    (f64::from(viewport.offset.x), f64::from(viewport.offset.y)),
-                )
-                .0;
-                let host = window.viewport_size();
-                let label_height = 24.;
-                // 固定高度并给外置控制点留下 8px：不能靠字体自然高度或 top=0 把标签压进选区。
-                let above = projected.top as f32 / ui_scale - label_height - 8. / ui_scale;
-                let below = projected.bottom as f32 / ui_scale + 8. / ui_scale;
-                let label_y = if above >= 0. {
-                    Some(above)
-                } else if below + label_height <= f32::from(host.height) {
-                    Some(below)
-                } else {
-                    None
-                };
-                let label_width = f32::from(host.width).min(300.);
-                let label_x = (projected.left as f32 / ui_scale)
-                    .clamp(0., (f32::from(host.width) - label_width).max(0.));
-                if let Some(label_y) = label_y {
-                    root = root.child(
-                        div()
-                            .absolute()
-                            .left(px(label_x - f32::from(canvas_offset.x)))
-                            .top(px(label_y - f32::from(canvas_offset.y)))
-                            .max_w(px(label_width))
-                            .h(px(label_height))
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .rounded_md()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .bg(rgb(palette.background))
-                            .child(format!(
-                                "{} × {} · ({}, {}){}",
-                                r.width,
-                                r.height,
-                                self.source.bounds.left + r.x as i32,
-                                self.source.bounds.top + r.y as i32,
-                                extra,
-                            )),
-                    );
-                }
-            }
         }
         if let Some(chrome) = self.lasso_chrome(scale) {
             root = root.child(chrome);
@@ -2105,6 +2049,9 @@ impl Render for CaptureView {
         };
         }
         let mut root = outer;
+        if image_editor {
+            root = root.child(self.image_controls(window, cx));
+        }
         self.sync_markdown_translation(window, cx);
         if let Some(panel) = self.render_formula_panel(window, cx) {
             root = root.child(panel);
@@ -3106,6 +3053,7 @@ impl Render for CaptureView {
         }
         // 长图剪辑的状态写在底部状态栏。
         if !clipped
+            && (!image_editor || self.auto_copy_recovery_is_current())
             && ((selected.is_none() && !idle_hint)
                 || !(self.status.is_empty()
                     || selection_ocr_busy && self.ocr_progress_replaces_status())
@@ -3175,9 +3123,6 @@ impl Render for CaptureView {
                     }))
                     .child(notice)
             });
-        }
-        if self.image_canvas.is_some() && !self.pin_mode && !clipped {
-            root = root.child(self.image_controls(cx));
         }
         if !self.pin_mode && self.image_canvas.is_none() {
             // 同一 render 的遮罩孔、框和此 receipt 共用 hover；paint 后仍需 successful Present。

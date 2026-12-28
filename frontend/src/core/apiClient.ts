@@ -311,6 +311,7 @@ export interface ClipConfigDto {
   clipListExecuteMode?: number;
   /** Web clipboard: separate pinned (置顶) tab / column mode */
   clipListSeparatePinnedUi?: boolean;
+  clipListTabMode?: "default" | "iconText" | "icons";
   /** Web clipboard filter overlay: sort by max(create time, last paste/access time). */
   autoSortAfterPaste?: boolean;
   /** Web clipboard list: show image hover preview when mouse is over a thumbnail (default off). */

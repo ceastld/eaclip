@@ -6,6 +6,13 @@ use crate::motion;
 use gpui::{anchored, deferred, point, Corner, KeyDownEvent, MouseButton};
 use std::{collections::BTreeSet, time::Instant};
 
+// Keyboard navigation and the popup must expose the same advanced choices.
+const ADVANCED_KINDS: &[&str] = &[
+    "ZExpression",
+    #[cfg(windows)]
+    "QuickerAction",
+];
+
 pub(super) fn initialize(
     page: &mut TextActionsPage,
     window: &mut Window,
@@ -121,7 +128,8 @@ pub(super) fn kind_label(kind: &str) -> &'static str {
         "Pair" => tr("添加前后缀", "Prefix / suffix"),
         "Send" => tr("插入文本", "Insert text"),
         "ZExpression" => tr("表达式", "Expression"),
-        "QuickerAction" => tr("启动 Quicker 动作", "Run Quicker action"),
+        "QuickerAction" if cfg!(windows) => tr("启动 Quicker 动作", "Run Quicker action"),
+        "QuickerAction" => tr("Quicker 动作（仅 Windows）", "Quicker action (Windows only)"),
         _ => tr("文本操作", "Text action"),
     }
 }
@@ -332,7 +340,7 @@ impl TextActionsPage {
                 "up" | "down" | "home" | "end" | "enter" | "space"
             )
         {
-            let count = if self.create_advanced { 7 } else { 5 };
+            let count = if self.create_advanced { 5 + ADVANCED_KINDS.len() } else { 5 };
             match key.as_str() {
                 "up" => self.create_selected = (self.create_selected + count - 1) % count,
                 "down" => self.create_selected = (self.create_selected + 1) % count,
@@ -340,15 +348,10 @@ impl TextActionsPage {
                 "end" => self.create_selected = count - 1,
                 _ if self.create_selected == 4 => self.create_advanced = !self.create_advanced,
                 _ => {
-                    let kind = [
-                        "Internal",
-                        "SingleReplace",
-                        "Pair",
-                        "Send",
-                        "",
-                        "ZExpression",
-                        "QuickerAction",
-                    ][self.create_selected];
+                    let kind = match self.create_selected {
+                        index @ 0..=3 => ["Internal", "SingleReplace", "Pair", "Send"][index],
+                        index => ADVANCED_KINDS[index - 5],
+                    };
                     self.manager_create(kind, window, cx);
                 }
             }
@@ -819,7 +822,7 @@ impl TextActionsPage {
             })),
         );
         if self.create_advanced {
-            for (index, kind) in ["ZExpression", "QuickerAction"].into_iter().enumerate() {
+            for (index, &kind) in ADVANCED_KINDS.iter().enumerate() {
                 card =
                     card.child(
                         self.manager_button(

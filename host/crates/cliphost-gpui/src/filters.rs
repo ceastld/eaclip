@@ -15,6 +15,7 @@ use std::{
 
 use cliphost_core::{
     clip_filter,
+    dto::ClipListTabMode,
     host::HostState,
     i18n::{displayed_language, tr, tr_for, LanguageMode},
 };
@@ -46,8 +47,81 @@ pub const TYPE_OPTIONS: &[(&str, i32, &str, &str)] = &[
 
 pub const PINNED_TAB_KEY: &str = "top";
 
-/// Card width not available to preview chips: header padding plus strip padding.
-const PREVIEW_INSET: f32 = 34.0;
+const ADD_TAB_WIDTH: f32 = 96.0;
+const TAB_TOOLBAR_GAP: f32 = 8.0;
+const PREVIEW_ICON: f32 = 16.;
+const PREVIEW_BUTTON: f32 = 30.;
+
+/// Use the same display rules for the live bar and both category editors.
+/// In the original layout only the first All tab and the pinned tab use icons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TabContent {
+    Icon,
+    Text,
+    IconText,
+}
+
+impl TabContent {
+    pub(crate) fn resolve(mode: ClipListTabMode, special: bool) -> Self {
+        match mode {
+            ClipListTabMode::Default if special => Self::Icon,
+            ClipListTabMode::Default => Self::Text,
+            ClipListTabMode::Icons => Self::Icon,
+            ClipListTabMode::IconText => Self::IconText,
+        }
+    }
+
+    pub(crate) fn width(
+        self,
+        button: f32,
+        icon: f32,
+        gap: f32,
+        padded_label: impl FnOnce() -> f32,
+    ) -> f32 {
+        match self {
+            Self::Icon => button,
+            Self::Text => padded_label(),
+            Self::IconText => icon + gap + padded_label(),
+        }
+    }
+}
+
+/// Measure the editor itself: the settings sidebar and a search projection can
+/// leave different amounts of space at the same window size.
+#[derive(Clone, Copy)]
+struct TabLayout {
+    type_width: f32,
+    compact: bool,
+    row_height: f32,
+    preview_width: f32,
+}
+
+impl TabLayout {
+    fn new(width: f32, embedded: bool) -> Self {
+        let compact = width < 430.;
+        let inset = if embedded {
+            ADD_TAB_WIDTH + TAB_TOOLBAR_GAP + 10.0
+        } else {
+            34.0
+        };
+        Self {
+            type_width: if embedded {
+                (width * 0.29).clamp(106., 180.)
+            } else if compact {
+                104.
+            } else {
+                136.
+            },
+            compact,
+            row_height: match (embedded, compact) {
+                (true, true) => 66., // Field captions sit above the controls.
+                (true, false) => 54.,
+                (false, _) => 42.,
+            },
+            preview_width: (width - inset).max(48.),
+        }
+    }
+}
 
 fn type_option(type_key: &str, item_type: i32) -> (&'static str, i32, &'static str, &'static str) {
     let key = type_key.trim().to_ascii_lowercase();
@@ -253,14 +327,18 @@ impl CategoryTab {
 
 fn tab_icon(type_key: &str, item_type: i32) -> &'static str {
     match type_key {
-        "plaintext" => return "text",
+        "text" => return "text",
+        "plaintext" => return "plain-text",
         "richtext" => return "code",
+        "image" => return "image",
+        "file" => return "file",
         "other" => return "list",
         "url" => return "link",
         _ => {}
     }
     match item_type {
-        clip_filter::PLAIN_TEXT | clip_filter::TEXT => "text",
+        clip_filter::PLAIN_TEXT => "plain-text",
+        clip_filter::TEXT => "text",
         clip_filter::RICH_TEXT => "code",
         clip_filter::STEP => "list",
         clip_filter::IMAGE => "image",
@@ -940,6 +1018,13 @@ enum EditorUndo {
     },
 }
 
+/// A drop indicates an insertion gap in the original order. Removing
+/// the source shifts every later gap one position to the left.
+fn drop_index(from: usize, to: usize, before: bool) -> usize {
+    let gap = to + usize::from(!before);
+    gap - usize::from(from < gap)
+}
+
 #[derive(Clone)]
 struct CategoryRowDrag {
     owner: u64,
@@ -974,10 +1059,12 @@ pub struct FilterTabsEditor {
     undo: Option<EditorUndo>,
     drop_target: Option<(u64, bool)>,
     preview_selected: Option<u64>,
+    tab_mode: ClipListTabMode,
     preview_anchor: EditorAnchor,
     preview_focus: gpui::FocusHandle,
     body_scroll: gpui::ScrollHandle,
     width: f32,
+    embedded: bool,
     baseline: String,
     error: Option<String>,
     save_failed: Option<String>,
@@ -1009,10 +1096,12 @@ impl FilterTabsEditor {
             undo: None,
             drop_target: None,
             preview_selected: None,
+            tab_mode: ClipListTabMode::default(),
             preview_anchor: Arc::new(Mutex::new(None)),
             preview_focus: cx.focus_handle().tab_stop(true),
             body_scroll: gpui::ScrollHandle::new(),
             width: 352.0,
+            embedded: false,
             baseline: String::new(),
             error: None,
             save_failed: None,
@@ -1026,6 +1115,27 @@ impl FilterTabsEditor {
         };
         editor.reload(window, cx);
         editor
+    }
+
+    pub(crate) fn in_settings(mut self, initial_width: f32) -> Self {
+        self.embedded = true;
+        self.width = initial_width;
+        self
+    }
+
+    pub(crate) fn set_tab_mode(&mut self, mode: ClipListTabMode, cx: &mut Context<Self>) {
+        if self.tab_mode != mode {
+            self.tab_mode = mode;
+            // Overflow choices depend on the new chip widths. Retain the editable draft.
+            if self.popup.as_ref().is_some_and(|p| p.kind == EditorPopupKind::Preview) {
+                self.popup = None;
+            }
+            cx.notify();
+        }
+    }
+
+    fn layout(&self) -> TabLayout {
+        TabLayout::new(self.width, self.embedded)
     }
 
     pub fn set_theme(&mut self, dark: bool, cx: &mut Context<Self>) {
@@ -1158,10 +1268,18 @@ impl FilterTabsEditor {
         input
     }
 
-    pub fn input_focus_handles(&self, cx: &gpui::App) -> Vec<gpui::FocusHandle> {
+    // Keep every input alive for draft preservation, but only mount and
+    // traverse the selected tab's controls in the settings window.
+    fn visible_rows(&self) -> impl Iterator<Item = (usize, &EditorRow)> {
         self.rows
             .iter()
-            .flat_map(|row| {
+            .enumerate()
+            .filter(|(_, row)| !self.embedded || self.preview_selected == Some(row.key()))
+    }
+
+    pub fn input_focus_handles(&self, cx: &gpui::App) -> Vec<gpui::FocusHandle> {
+        self.visible_rows()
+            .flat_map(|(_, row)| {
                 [
                     row.drag_focus.clone(),
                     row.name.read(cx).focus_handle(),
@@ -1395,7 +1513,7 @@ impl FilterTabsEditor {
     /// Content height of the popover card: header, rows, add row, notice and footer.
     pub fn preferred_height(&self) -> f32 {
         let header = 88.0;
-        let body = 26.0 + self.rows.len() as f32 * 42.0 + 38.0 + 8.0;
+        let body = 26.0 + self.rows.len() as f32 * self.layout().row_height + 38.0 + 8.0;
         let notice = if self.undo.is_some() { 33.0 } else { 0.0 };
         let error = if self.error.is_some() { 30.0 } else { 0.0 };
         let footer = 47.0;
@@ -1412,7 +1530,13 @@ impl FilterTabsEditor {
 
     #[cfg(debug_assertions)]
     pub fn diagnostics(&self, cx: &gpui::App) -> Value {
+        let bounds = self.body_scroll.bounds();
         json!({"rows":self.rows.len(),"dirty":self.has_unsaved_tabs(cx),
+            "visibleEditors":self.visible_rows().count(),"width":self.width,"tabMode":self.tab_mode.as_str(),
+            "body":{"x":f32::from(bounds.origin.x),"y":f32::from(bounds.origin.y),
+                "width":f32::from(bounds.size.width),"height":f32::from(bounds.size.height)},
+            "selected":self.rows.iter().position(|row| Some(row.key()) == self.preview_selected),
+            "popup":self.popup.is_some(),
             "undo":self.undo.as_ref().map(|undo| match undo {
                 EditorUndo::Removed { .. } => "removed",
                 EditorUndo::Defaults { .. } => "defaults",
@@ -1445,9 +1569,13 @@ impl FilterTabsEditor {
             drag_focus: cx.focus_handle().tab_stop(true),
         };
         window.focus(&row.type_focus);
+        if self.embedded {
+            self.preview_selected = Some(row.key());
+        }
         self.rows.push(row);
-        // Reveal the new row once laid out; the footer no longer scrolls.
-        self.body_scroll.scroll_to_bottom();
+        if !self.embedded {
+            self.body_scroll.scroll_to_bottom();
+        }
         cx.notify();
     }
 
@@ -1460,6 +1588,9 @@ impl FilterTabsEditor {
         };
         match undo {
             EditorUndo::Removed { index, row } => {
+                if self.embedded {
+                    self.preview_selected = Some(row.key());
+                }
                 window.focus(&row.more_focus);
                 self.rows.insert(index.min(self.rows.len()), row);
             }
@@ -1529,6 +1660,9 @@ impl FilterTabsEditor {
         if index != destination {
             let row = self.rows.remove(index);
             self.rows.insert(destination, row);
+            if self.embedded {
+                self.preview_selected = Some(key);
+            }
             self.undo = None;
         }
         self.popup = None;
@@ -1551,40 +1685,107 @@ impl FilterTabsEditor {
         if self.preview_selected == Some(key) {
             self.preview_selected = Some(next.key());
         }
-        window.focus(&next.more_focus);
+        window.focus(if self.embedded {
+            &next.drag_focus
+        } else {
+            &next.more_focus
+        });
         cx.notify();
     }
 
-    fn preview_visibility(&self, window: &Window, cx: &gpui::App) -> Vec<bool> {
+    fn select_preview(&mut self, key: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_edit(cx) {
+            return;
+        }
+        let Some(row) = self.rows.iter().find(|row| row.key() == key) else {
+            return;
+        };
+        self.preview_selected = Some(key);
+        self.popup = None;
+        if self.embedded {
+            window.focus(&row.drag_focus);
+        }
+        cx.notify();
+    }
+
+    fn tab_key(
+        &mut self,
+        key: u64,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = event.keystroke.modifiers;
+        if self.popup.is_some()
+            || !self.can_edit(cx)
+            || modifiers.control
+            || modifiers.shift
+            || modifiers.platform
+        {
+            return;
+        }
+        let Some(index) = self.rows.iter().position(|row| row.key() == key) else {
+            return;
+        };
+        let on_tab = self.embedded && self.rows[index].drag_focus.is_focused(window);
+        if !modifiers.alt && !on_tab {
+            return;
+        }
+        let next = match event.keystroke.key.as_str() {
+            "left" if self.embedded => index.checked_sub(1),
+            "right" if self.embedded => Some(index + 1),
+            "up" if modifiers.alt => index.checked_sub(1),
+            "down" if modifiers.alt => Some(index + 1),
+            _ => return,
+        };
+        window.prevent_default();
+        cx.stop_propagation();
+        if let Some(next) = next.filter(|&next| next < self.rows.len()) {
+            if modifiers.alt {
+                self.move_row(key, next, cx);
+            } else {
+                self.select_preview(self.rows[next].key(), window, cx);
+            }
+        }
+    }
+
+    fn preview_visibility(&self, window: &Window, cx: &gpui::App) -> (Vec<bool>, bool) {
         let first_all = self.rows.iter().position(|row| row.type_key == "all");
         let widths = self
             .rows
             .iter()
             .enumerate()
             .map(|(index, row)| {
-                if Some(index) == first_all {
-                    30.0
-                } else {
-                    crate::view::label_width(
-                        &self.row_label(row, cx),
-                        12.0,
-                        &self.tokens.typography.font_family,
-                        window,
-                    ) + 20.0
-                }
+                TabContent::resolve(self.tab_mode, Some(index) == first_all).width(
+                    PREVIEW_BUTTON,
+                    PREVIEW_ICON,
+                    self.tokens.layout.category_icon_gap,
+                    || {
+                        crate::view::label_width(
+                            &self.row_label(row, cx),
+                            12.0,
+                            &self.tokens.typography.font_family,
+                            window,
+                        ) + 20.0
+                    },
+                )
             })
             .collect::<Vec<_>>();
-        let available = (self.width - PREVIEW_INSET).max(48.0);
-        if widths.iter().sum::<f32>() + self.rows.len().saturating_sub(1) as f32 * 3.0 <= available
-        {
-            return vec![true; self.rows.len()];
+        let available = self.layout().preview_width;
+        let used = widths.iter().sum::<f32>() + self.rows.len().saturating_sub(1) as f32 * 3.;
+        if used <= available {
+            let show_hint = self.embedded && self.rows.len() > 1 && available - used >= 120.;
+            return (vec![true; self.rows.len()], show_hint);
         }
         let required = self
             .rows
             .iter()
             .map(|row| Some(row.key()) == self.preview_selected)
             .collect::<Vec<_>>();
-        crate::view::visible_strip_entries(&widths, &required, available - 33.0, 3.0)
+        (
+            crate::view::visible_strip_entries(&widths, &required, available - 33., 3.),
+            false,
+        )
     }
 
     fn toggle_popup(
@@ -1608,7 +1809,7 @@ impl FilterTabsEditor {
         }
         let row_index = self.rows.iter().position(|row| row.key() == key);
         let (anchor, focus, selected, options) = if kind == EditorPopupKind::Preview {
-            let visible = self.preview_visibility(window, cx);
+            let (visible, _) = self.preview_visibility(window, cx);
             let options = self
                 .rows
                 .iter()
@@ -1662,14 +1863,24 @@ impl FilterTabsEditor {
                 if index > 0 {
                     options.push(SettingsChoiceOption {
                         key: "up".into(),
-                        name: tr("上移", "Move up").into(),
+                        name: if self.embedded {
+                            tr("左移", "Move left")
+                        } else {
+                            tr("上移", "Move up")
+                        }
+                        .into(),
                         des: String::new(),
                     });
                 }
                 if index + 1 < self.rows.len() {
                     options.push(SettingsChoiceOption {
                         key: "down".into(),
-                        name: tr("下移", "Move down").into(),
+                        name: if self.embedded {
+                            tr("右移", "Move right")
+                        } else {
+                            tr("下移", "Move down")
+                        }
+                        .into(),
                         des: String::new(),
                     });
                 }
@@ -1728,9 +1939,7 @@ impl FilterTabsEditor {
                     SettingsChoiceEvent::Chosen { value, .. } => {
                         if kind == EditorPopupKind::Preview {
                             if let Ok(row) = value.parse::<u64>() {
-                                if this.rows.iter().any(|item| item.key() == row) {
-                                    this.preview_selected = Some(row);
-                                }
+                                this.select_preview(row, window, cx);
                             }
                         } else if let Some(index) =
                             this.rows.iter().position(|row| row.key() == key)
@@ -1837,6 +2046,108 @@ impl FilterTabsEditor {
             .child(label)
     }
 
+    fn draggable(
+        &self,
+        handle: gpui::Stateful<gpui::Div>,
+        row: &EditorRow,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let t = self.tokens.theme(self.dark);
+        let row_drag = CategoryRowDrag {
+            owner: cx.entity_id().as_u64(),
+            row: row.key(),
+            label: self.row_label(row, cx),
+            position: gpui::point(px(0.0), px(0.0)),
+            background: SettingsPalette::new(t).card,
+            foreground: color(&t.text),
+        };
+        handle.on_drag(row_drag, |drag, position, _, cx| {
+            let mut preview = drag.clone();
+            preview.position = position;
+            cx.new(|_| preview)
+        })
+    }
+
+    fn reorder_target(
+        &self,
+        target: gpui::Stateful<gpui::Div>,
+        key: u64,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let accent = color(&self.tokens.theme(self.dark).accent);
+        target
+            .when_some(
+                self.drop_target.filter(|&(target, _)| target == key),
+                |target, (_, before)| {
+                    if self.embedded {
+                        // Paint inside the tab without shifting adjacent drop targets.
+                        target.relative().child(
+                            div()
+                                .absolute()
+                                .top(px(4.))
+                                .bottom(px(4.))
+                                .w(px(2.))
+                                .bg(accent)
+                                .when(before, |line| line.left(px(0.)))
+                                .when(!before, |line| line.right(px(0.))),
+                        )
+                    } else if before {
+                        target.border_t_2().border_color(accent)
+                    } else {
+                        target.border_b_2().border_color(accent)
+                    }
+                },
+            )
+            .on_drag_move(cx.listener(
+                move |this, event: &gpui::DragMoveEvent<CategoryRowDrag>, _, cx| {
+                    if !event.bounds.contains(&event.event.position) {
+                        if this.drop_target.is_some_and(|(target, _)| target == key) {
+                            this.drop_target = None;
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    if !this.can_edit(cx) {
+                        return;
+                    }
+                    let before = if this.embedded {
+                        event.event.position.x
+                            < event.bounds.origin.x + event.bounds.size.width / 2.0
+                    } else {
+                        event.event.position.y
+                            < event.bounds.origin.y + event.bounds.size.height / 2.0
+                    };
+                    if this.drop_target != Some((key, before)) {
+                        this.drop_target = Some((key, before));
+                        cx.notify();
+                    }
+                },
+            ))
+            .on_drop(
+                cx.listener(move |this, drag: &CategoryRowDrag, window, cx| {
+                    if drag.owner != cx.entity_id().as_u64() || !this.can_edit(cx) {
+                        return;
+                    }
+                    let Some(from) = this.rows.iter().position(|row| row.key() == drag.row) else {
+                        return;
+                    };
+                    let Some(to) = this.rows.iter().position(|row| row.key() == key) else {
+                        return;
+                    };
+                    let before = this
+                        .drop_target
+                        .take()
+                        .filter(|(target, _)| *target == key)
+                        .map_or(true, |(_, before)| before);
+                    let destination = drop_index(from, to, before);
+                    this.move_row(drag.row, destination, cx);
+                    if this.embedded {
+                        this.select_preview(drag.row, window, cx);
+                    }
+                }),
+            )
+    }
+
     fn row(
         &self,
         index: usize,
@@ -1849,46 +2160,8 @@ impl FilterTabsEditor {
         let key = row.key();
         let editable = self.can_edit(cx);
         let focused = row.name.read(cx).focus_handle().is_focused(window);
-        let type_width = if self.width < 430.0 { 104.0 } else { 136.0 };
+        let layout = self.layout();
         let transparent = gpui::transparent_black();
-        let row_drag = CategoryRowDrag {
-            owner: cx.entity_id().as_u64(),
-            row: key,
-            label: self.row_label(row, cx),
-            position: gpui::point(px(0.0), px(0.0)),
-            background: palette.card,
-            foreground: color(&t.text),
-        };
-        let grip = self
-            .button(
-                SharedString::from(format!("tab-drag-{key}")),
-                "⠿",
-                editable,
-                t,
-            )
-            .w(px(26.0))
-            .px(px(0.0))
-            .justify_center()
-            .track_focus(&row.drag_focus)
-            .focus(move |style| style.bg(palette.control_hover))
-            .tooltip(crate::settings::settings_help(
-                tr(
-                    "拖动排序，或按 Alt + ↑ / ↓",
-                    "Drag to reorder, or press Alt + Up / Down",
-                )
-                .into(),
-                t.clone(),
-            ))
-            .when(editable, |grip| {
-                grip.cursor(gpui::CursorStyle::OpenHand).on_drag(
-                    row_drag,
-                    |drag, position, _, cx| {
-                        let mut preview = drag.clone();
-                        preview.position = position;
-                        cx.new(|_| preview)
-                    },
-                )
-            });
         let type_button = self
             .button(
                 SharedString::from(format!("tab-type-{key}")),
@@ -1897,19 +2170,33 @@ impl FilterTabsEditor {
                 t,
             )
             .relative()
-            .w(px(type_width))
+            .w(px(layout.type_width))
+            .when(self.embedded, |button| {
+                button
+                    .h(px(32.))
+                    .border_1()
+                    .border_color(palette.control_border)
+                    .bg(palette.page)
+                    .text_color(color(&t.text))
+                    .focus(move |style| style.border_color(palette.focus_border))
+            })
             .min_w_0()
             .justify_between()
             .gap(px(4.0))
             .track_focus(&row.type_focus)
             .focus(move |style| style.bg(palette.control_hover))
-            .child(
-                rsx! {
-                    <div min_w_0 flex_1 whitespace_nowrap text_ellipsis>
-                        {type_label(row.type_key, row.item_type)}
-                    </div>
-                },
-            )
+            .when(self.embedded && !layout.compact, |button| {
+                button.child(self.icon(
+                    tab_icon(row.type_key, row.item_type),
+                    14.,
+                    color(&t.accent),
+                ))
+            })
+            .child(rsx! {
+                <div min_w_0 flex_1 whitespace_nowrap text_ellipsis>
+                    {type_label(row.type_key, row.item_type)}
+                </div>
+            })
             .child(self.icon("collapse", 10.0, color(&t.text_muted)))
             .child(self.anchor_element(row.type_anchor.clone(), key, EditorPopupKind::Type))
             .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
@@ -1975,103 +2262,110 @@ impl FilterTabsEditor {
                         },
                     ))
             });
-        rsx! {
-            <div id={SharedString::from(format!("tab-row-{key}"))} w_full min_w_0 h={px(42.0)}
-                flex_none flex items_center gap={px(3.0)} rounded={px(6.0)} border_b_1 />
+        let container = div()
+            .id(SharedString::from(format!("tab-row-{key}")))
+            .w_full()
+            .min_w_0()
+            .h(px(layout.row_height))
+            .flex_none()
+            .flex()
+            .items_center()
+            .capture_key_down(cx.listener(move |this, event, window, cx| {
+                this.tab_key(key, event, window, cx);
+            }));
+        let name = div()
+            .flex()
+            .items_center()
+            .flex_1()
+            .min_w_0()
+            .rounded(px(5.))
+            .border_1()
+            .border_color(if focused {
+                color(&t.accent)
+            } else if self.embedded {
+                palette.control_border
+            } else {
+                transparent
+            })
+            .when(self.embedded, |field| field.bg(palette.page).px(px(4.)))
+            .child(div().flex_1().min_w_0().child(row.name.clone()));
+
+        if self.embedded {
+            let compact = layout.compact;
+            let field = |label: &'static str| {
+                div()
+                    .min_w_0()
+                    .flex()
+                    .text_size(px(12.))
+                    .text_color(color(&t.text_secondary))
+                    .when(compact, |f| f.flex_col().gap(px(2.)).text_size(px(11.)))
+                    .when(!compact, |f| f.items_center().gap(px(8.)))
+                    .child(div().flex_none().whitespace_nowrap().child(label))
+            };
+            let label = if self.width >= 540. || compact {
+                tr("名称（留空自动）", "Name (auto if blank)")
+            } else {
+                tr("名称", "Name")
+            };
+            return container
+                .gap(px(8.))
+                .child(field(label).flex_1().child(name))
+                .child(field(tr("内容类型", "Type")).flex_none().child(type_button))
+                .child(more.when(compact, |button| button.mt(px(16.))))
+                .into_any_element();
         }
+
+        let grip = self
+            .button(
+                SharedString::from(format!("tab-drag-{key}")),
+                "⠿",
+                editable,
+                t,
+            )
+            .w(px(26.))
+            .px(px(0.))
+            .justify_center()
+            .track_focus(&row.drag_focus)
+            .focus(move |style| style.bg(palette.control_hover))
+            .tooltip(crate::settings::settings_help(
+                tr(
+                    "拖动排序，或按 Alt + ↑ / ↓",
+                    "Drag to reorder, or press Alt + Up / Down",
+                )
+                .into(),
+                t.clone(),
+            ))
+            .when(editable, |grip| {
+                self.draggable(grip.cursor(gpui::CursorStyle::OpenHand), row, cx)
+            });
+        let container = container
+            .gap(px(3.))
+            .rounded(px(6.))
+            .border_b_1()
             .border_color(if index + 1 < self.rows.len() {
                 palette.row_border
             } else {
                 transparent
             })
             .when(focused, |row| row.bg(palette.control_hover))
-            .hover(move |style| style.bg(palette.control_hover))
-            .when(self.drop_target == Some((key, true)), |row| {
-                row.border_t_2().border_color(color(&t.accent))
-            })
-            .when(self.drop_target == Some((key, false)), |row| {
-                row.border_b_2().border_color(color(&t.accent))
-            })
-            .on_key_down(
-                cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
-                    if !event.keystroke.modifiers.alt || !this.can_edit(cx) {
-                        return;
-                    }
-                    let Some(index) = this.rows.iter().position(|row| row.key() == key) else {
-                        return;
-                    };
-                    let next = match event.keystroke.key.as_str() {
-                        "up" if index > 0 => index - 1,
-                        "down" if index + 1 < this.rows.len() => index + 1,
-                        _ => return,
-                    };
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    this.move_row(key, next, cx);
-                }),
-            )
-            .on_drag_move(cx.listener(
-                move |this, event: &gpui::DragMoveEvent<CategoryRowDrag>, _, cx| {
-                    if !event.bounds.contains(&event.event.position) || !this.can_edit(cx) {
-                        return;
-                    }
-                    let before = event.event.position.y
-                        < event.bounds.origin.y + event.bounds.size.height / 2.0;
-                    if this.drop_target != Some((key, before)) {
-                        this.drop_target = Some((key, before));
-                        cx.notify();
-                    }
-                },
-            ))
-            .on_drop(cx.listener(move |this, drag: &CategoryRowDrag, _, cx| {
-                if drag.owner != cx.entity_id().as_u64() || !this.can_edit(cx) {
-                    return;
-                }
-                let Some(from) = this.rows.iter().position(|row| row.key() == drag.row) else {
-                    return;
-                };
-                let Some(to) = this.rows.iter().position(|row| row.key() == key) else {
-                    return;
-                };
-                let before = this
-                    .drop_target
-                    .take()
-                    .filter(|(target, _)| *target == key)
-                    .map_or(true, |(_, before)| before);
-                let mut destination = to + usize::from(!before);
-                if from < destination {
-                    destination -= 1;
-                }
-                this.move_row(drag.row, destination, cx);
-            }))
+            .hover(move |style| style.bg(palette.control_hover));
+        self.reorder_target(container, key, cx)
             .child(grip)
             .child(
-                rsx! {
-                    <div flex items_center flex_1 min_w_0 gap={px(4.0)} />
-                }
-                    .when(self.width >= 430.0, |name| {
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(4.))
+                    .when(!layout.compact, |name| {
                         name.child(self.icon(
                             tab_icon(row.type_key, row.item_type),
-                            14.0,
+                            14.,
                             color(&t.text_muted),
                         ))
                     })
-                    .child(
-                        rsx! {
-                            <div flex items_center flex_1 min_w_0 rounded={px(5.0)} border_1 />
-                        }
-                            .border_color(if focused {
-                                color(&t.accent)
-                            } else {
-                                transparent
-                            })
-                            .child(rsx! {
-                                <div flex_1 min_w_0>
-                                    {row.name.clone()}
-                                </div>
-                            })
-                            ,
-                    ),
+                    .child(name),
             )
             .child(type_button)
             .child(more)
@@ -2081,10 +2375,12 @@ impl FilterTabsEditor {
     fn preview(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.tokens.theme(self.dark);
         let palette = SettingsPalette::new(t);
-        let visible = self.preview_visibility(window, cx);
+        let (visible, show_hint) = self.preview_visibility(window, cx);
+        let sortable = self.embedded && self.can_edit(cx);
         let first_all = self.rows.iter().position(|row| row.type_key == "all");
         let overflow = visible.iter().any(|visible| !visible);
-        let max_chip_width = (self.width - PREVIEW_INSET - if overflow { 33.0 } else { 0.0 }).max(32.0);
+        let max_chip_width =
+            (self.layout().preview_width - if overflow { 33.0 } else { 0.0 }).max(32.0);
         let chips = self
             .rows
             .iter()
@@ -2094,119 +2390,141 @@ impl FilterTabsEditor {
                 let key = row.key();
                 let label = self.row_label(row, cx);
                 let active = self.preview_selected == Some(key);
-                let icon_only = Some(index) == first_all;
+                let content = TabContent::resolve(self.tab_mode, Some(index) == first_all);
+                let tooltip = if self.embedded {
+                    format!(
+                        "{} · {}",
+                        label,
+                        tr(
+                            "拖动排序，或按 Alt + ← / →",
+                            "Drag to reorder, or press Alt + Left / Right"
+                        )
+                    )
+                } else {
+                    label.clone()
+                };
                 rsx! {
                     <div id={SharedString::from(format!("tab-preview-{key}"))} h={px(30.0)}
                         flex_none max_w={px(max_chip_width)} flex items_center justify_center
                         rounded={px(6.0)} text_size={px(12.0)} text_color={color(&t.text)}
                         cursor_pointer />
                 }
-                    .when(active, |chip| chip.bg(palette.selected))
-                    .when(!active, |chip| {
-                        chip.hover(move |style| style.bg(palette.control_hover))
-                    })
-                    .when(icon_only, |chip| {
-                        chip.w(px(30.0))
-                            .child(self.icon("all", 15.0, color(&t.text_secondary)))
-                    })
-                    .when(!icon_only, |chip| {
-                        chip.px(px(10.0)).child(
-                            rsx! {
-                                <div min_w_0 whitespace_nowrap text_ellipsis>
-                                    {label.clone()}
-                                </div>
-                            },
-                        )
-                    })
-                    .tooltip(crate::settings::settings_help(label, t.clone()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.preview_selected = Some(key);
-                        this.popup = None;
-                        cx.notify();
-                    }))
-                    .into_any_element()
+                .when(self.embedded, |chip| {
+                    chip.border_1().border_color(gpui::transparent_black())
+                })
+                .when(active, |chip| chip.bg(palette.selected))
+                .when(active && self.embedded, |chip| {
+                    chip.text_color(color(&t.accent))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .track_focus(&row.drag_focus)
+                        .focus(move |s| s.border_color(palette.focus_border))
+                        .on_key_down(cx.listener(move |this, event, window, cx| {
+                            this.tab_key(key, event, window, cx);
+                        }))
+                })
+                .when(!active, |chip| {
+                    chip.hover(move |style| style.bg(palette.control_hover))
+                })
+                .when(content == TabContent::Icon, |chip| chip.w(px(PREVIEW_BUTTON)))
+                .when(content == TabContent::IconText, |chip| {
+                    chip.gap(px(self.tokens.layout.category_icon_gap))
+                })
+                .when(content != TabContent::Text, |chip| {
+                    chip.child(self.icon(
+                        tab_icon(row.type_key, row.item_type),
+                        PREVIEW_ICON,
+                        if active && self.embedded {
+                            color(&t.accent)
+                        } else {
+                            color(&t.text_secondary)
+                        },
+                    ))
+                })
+                .when(content != TabContent::Icon, |chip| {
+                    chip.px(px(if self.embedded { 9. } else { 10. }))
+                        .child(rsx! {
+                            <div min_w_0 whitespace_nowrap text_ellipsis>
+                                {label.clone()}
+                            </div>
+                        })
+                })
+                .tooltip(crate::settings::settings_help(tooltip, t.clone()))
+                .when(sortable, |chip| {
+                    self.reorder_target(self.draggable(chip, row, cx), key, cx)
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_preview(key, window, cx);
+                }))
+                .into_any_element()
             })
             .collect::<Vec<_>>();
         rsx! {
             <div w_full min_w_0 h={px(38.0)} flex items_center px={px(5.0)} rounded={px(7.0)}
-                bg={palette.control} />
+                bg={if self.embedded { palette.page } else { palette.control }} />
         }
-            .child(
-                rsx! {
-                    <div w_full min_w_0 flex items_center gap={px(3.0)} overflow_hidden />
-                }
-                    .children(chips)
-                    .when(overflow, |strip| {
-                        strip.child(
-                            self.button(
-                                "tab-preview-more".into(),
-                                "",
-                                !self.saving && !self.leave_locked,
-                                t,
-                            )
-                            .relative()
-                            .w(px(30.0))
-                            .px(px(0.0))
-                            .justify_center()
-                            .track_focus(&self.preview_focus)
-                            .child(self.icon("more", 15.0, color(&t.text_secondary)))
-                            .tooltip(crate::settings::settings_help(
-                                tr("更多分类", "More tabs").into(),
-                                t.clone(),
-                            ))
-                            .child(self.anchor_element(
-                                self.preview_anchor.clone(),
-                                0,
-                                EditorPopupKind::Preview,
-                            ))
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.toggle_popup(0, EditorPopupKind::Preview, window, cx)
-                                },
-                            )),
-                        )
-                    }),
-            )
-            .into_any_element()
-    }
-}
-
-impl Render for FilterTabsEditor {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let current_language = displayed_language();
-        if current_language != self.language {
-            self.language = current_language;
-            self.popup = None;
-            for row in &self.rows {
-                let placeholder = automatic_tab_name(row.type_key, row.item_type, current_language);
-                row.name
-                    .update(cx, |input, cx| input.set_placeholder(placeholder, cx));
+        .child(
+            rsx! {
+                <div w_full min_w_0 flex items_center gap={px(3.0)} overflow_hidden />
             }
-        }
-        if !cx.has_active_drag() {
-            self.drop_target = None;
-        }
-        let tokens = self.tokens.clone();
-        let t = tokens.theme(self.dark);
+            .children(chips)
+            .when(show_hint, |strip| {
+                strip.child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .justify_end()
+                        .pr(px(6.))
+                        .text_size(px(11.))
+                        .text_color(color(&t.text_muted))
+                        .child(tr("拖动标签排序", "Drag to reorder")),
+                )
+            })
+            .when(overflow, |strip| {
+                strip.child(
+                    self.button(
+                        "tab-preview-more".into(),
+                        "",
+                        !self.saving && !self.leave_locked,
+                        t,
+                    )
+                    .relative()
+                    .w(px(30.0))
+                    .px(px(0.0))
+                    .justify_center()
+                    .track_focus(&self.preview_focus)
+                    .child(self.icon("more", 15.0, color(&t.text_secondary)))
+                    .tooltip(crate::settings::settings_help(
+                        tr("更多分类", "More tabs").into(),
+                        t.clone(),
+                    ))
+                    .child(self.anchor_element(
+                        self.preview_anchor.clone(),
+                        0,
+                        EditorPopupKind::Preview,
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_popup(0, EditorPopupKind::Preview, window, cx)
+                    })),
+                )
+            }),
+        )
+        .into_any_element()
+    }
+
+    fn popover_header(
+        &self,
+        preview: AnyElement,
+        editable: bool,
+        t: &ThemeTokens,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let palette = SettingsPalette::new(t);
-        let editable = self.can_edit(cx);
-        let dirty = self.has_unsaved_tabs(cx);
-        let type_width = if self.width < 430.0 { 104.0 } else { 136.0 };
-        let rows = self
-            .rows
-            .clone()
-            .iter()
-            .enumerate()
-            .map(|(index, row)| self.row(index, row, window, cx))
-            .collect::<Vec<_>>();
-        let owner = cx.entity().downgrade();
-        let preview = self.preview(window, cx);
         // Header and footer stay put; only the rows scroll (2026-10-24: Save
         // used to scroll away, so Restore defaults showed no way to save).
         let scrolled = f32::from(self.body_scroll.offset().y) < -0.5
             && f32::from(self.body_scroll.max_offset().height) > 0.5;
         let hover = palette.control_hover;
-        let header = rsx! {
+        rsx! {
             <div flex_none flex flex_col gap={px(8.0)} pl={px(14.0)} pr={px(10.0)} pt={px(10.0)}
                 pb={px(8.0)} border_b_1 />
         }
@@ -2255,49 +2573,130 @@ impl Render for FilterTabsEditor {
                             .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                     ),
             )
-            .child(preview);
+            .child(preview)
+            .into_any_element()
+    }
+
+    fn column_labels(&self, layout: TabLayout, t: &ThemeTokens) -> gpui::Div {
+        rsx! {
+            <div flex_1 min_w_0 h={px(26.)} flex items_center gap={px(3.)} text_size={px(11.)}
+                text_color={color(&t.text_muted)}>
+                <div w={px(26.)} flex_none />
+                <div flex_1 min_w_0 pl={px(6.)} whitespace_nowrap text_ellipsis>
+                    {tr("名称（留空自动）", "Name (auto if blank)")}
+                </div>
+                <div w={px(layout.type_width)} flex_none px={px(8.)}>
+                    {tr("内容类型", "Type")}
+                </div>
+                <div w={px(28.)} flex_none />
+            </div>
+        }
+    }
+
+    fn add_button(&self, editable: bool, t: &ThemeTokens, cx: &Context<Self>) -> AnyElement {
+        let palette = SettingsPalette::new(t);
+        let fg = if self.embedded {
+            color(&t.accent)
+        } else {
+            color(&t.text_secondary)
+        };
+        div()
+            .id("tab-add")
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(32.))
+            .gap(px(6.))
+            .rounded(px(6.))
+            .border_1()
+            .text_size(px(12.))
+            .text_color(fg)
+            .when(self.embedded, |button| {
+                button
+                    .w(px(ADD_TAB_WIDTH))
+                    .bg(palette.selected)
+                    .border_color(palette.selected_border)
+                    .font_weight(FontWeight::MEDIUM)
+            })
+            .when(!self.embedded, |button| {
+                button
+                    .mt(px(6.))
+                    .border_dashed()
+                    .border_color(color(&t.border_secondary))
+            })
+            .when(editable, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(palette.control_hover))
+            })
+            .when(!editable, |button| button.opacity(0.4))
+            .child(self.icon("plus", 13., fg))
+            .child(tr("添加分类", "Add tab"))
+            .on_click(cx.listener(|this, _, window, cx| this.add_row(window, cx)))
+            .into_any_element()
+    }
+}
+
+impl Render for FilterTabsEditor {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let current_language = displayed_language();
+        if current_language != self.language {
+            self.language = current_language;
+            self.popup = None;
+            for row in &self.rows {
+                let placeholder = automatic_tab_name(row.type_key, row.item_type, current_language);
+                row.name
+                    .update(cx, |input, cx| input.set_placeholder(placeholder, cx));
+            }
+        }
+        if !cx.has_active_drag() {
+            self.drop_target = None;
+        }
+        let tokens = self.tokens.clone();
+        let t = tokens.theme(self.dark);
+        let editable = self.can_edit(cx);
+        let dirty = self.has_unsaved_tabs(cx);
+        let owner = cx.entity().downgrade();
+        let layout_width = self.width;
+        let layout = self.layout();
+        let preview = self.preview(window, cx);
+        let header = if self.embedded {
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(TAB_TOOLBAR_GAP))
+                .child(div().flex_1().min_w_0().child(preview))
+                .child(self.add_button(editable, t, cx))
+                .into_any_element()
+        } else {
+            self.popover_header(preview, editable, t, cx)
+        };
+        let rows = self
+            .visible_rows()
+            .map(|(index, row)| self.row(index, row, window, cx))
+            .collect::<Vec<_>>();
         let body = div()
             .id("tag-editor-body")
-            .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.body_scroll)
-            .smooth_wheel("tag-editor-body", &self.body_scroll, cx)
-            .px(px(8.0))
-            .pb(px(8.0))
-            .child(
-                rsx! {
-                    <div h={px(26.0)} flex items_center gap={px(3.0)} text_size={px(11.0)}
-                        text_color={color(&t.text_muted)}>
-                        <div w={px(26.0)} flex_none />
-                        <div flex_1 min_w_0 pl={px(6.0)}>
-                            {tr("名称（留空自动）", "Name (auto if blank)")}
-                        </div>
-                        <div w={px(type_width)} flex_none px={px(8.0)}>
-                            {tr("内容类型", "Type")}
-                        </div>
-                        <div w={px(28.0)} flex_none />
-                    </div>
-                },
-            )
-            .child(rsx! {
-                <div w_full min_w_0 flex flex_col />
-            }.children(rows))
-            .child(
-                rsx! {
-                    <div id={"tab-add"} h={px(32.0)} mt={px(6.0)} flex items_center justify_center
-                        gap={px(6.0)} rounded={px(6.0)} border_1 border_dashed
-                        border_color={color(&t.border_secondary)} text_size={px(12.0)}
-                        text_color={color(&t.text_secondary)} />
-                }
-                    .when(editable, |add| {
-                        add.cursor_pointer().hover(move |s| s.bg(hover))
-                    })
-                    .when(!editable, |add| add.opacity(0.4))
-                    .child(self.icon("plus", 13.0, color(&t.text_secondary)))
-                    .child(tr("添加分类", "Add tab"))
-                    .on_click(cx.listener(|this, _, window, cx| this.add_row(window, cx))),
-            );
+            .track_scroll(&self.body_scroll);
+        let body = if self.embedded {
+            body.flex_none()
+                .h(px(layout.row_height))
+                .children(rows)
+                .into_any_element()
+        } else {
+            body.flex_1()
+                .overflow_y_scroll()
+                .smooth_wheel("tag-editor-body", &self.body_scroll, cx)
+                .px(px(8.))
+                .pb(px(8.))
+                .child(div().flex().child(self.column_labels(layout, t)))
+                .child(div().w_full().min_w_0().flex().flex_col().children(rows))
+                .child(self.add_button(editable, t, cx))
+                .into_any_element()
+        };
         let notice = self.undo.as_ref().map(|undo| match undo {
             EditorUndo::Removed { row, .. } => format!(
                 "{}{}",
@@ -2315,8 +2714,10 @@ impl Render for FilterTabsEditor {
             ""
         };
         rsx! {
-            <div relative size_full min_h_0 flex flex_col />
+            <div relative w_full min_h_0 flex flex_col />
         }
+            .when(self.embedded, |root| root.flex_none())
+            .when(!self.embedded, |root| root.h_full())
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && cx.has_active_drag() {
                     this.drop_target = None;
@@ -2327,14 +2728,18 @@ impl Render for FilterTabsEditor {
             }))
             .child(
                 gpui::canvas(
-                    move |bounds, _, cx| {
+                    move |bounds, window, _| {
                         let width = f32::from(bounds.size.width);
-                        let _ = owner.update(cx, |this, cx| {
-                            if (this.width - width).abs() > 0.5 {
-                                this.width = width;
-                                cx.notify();
-                            }
-                        });
+                        if width > 0. && (width - layout_width).abs() > 0.5 {
+                            // A notification during prepaint can be consumed by
+                            // this frame, leaving the strip at its previous width.
+                            window.on_next_frame(move |_, cx| {
+                                let _ = owner.update(cx, |this, cx| {
+                                    this.width = width;
+                                    cx.notify();
+                                });
+                            });
+                        }
                     },
                     |_, _, _, _| {},
                 )
@@ -2444,6 +2849,32 @@ impl Render for FilterTabsEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_tabs_keep_one_detail_row_and_reserve_the_add_button() {
+        let popup = TabLayout::new(352., false);
+        assert_eq!((popup.row_height, popup.preview_width), (42., 318.));
+        for width in [290., 352., 430., 615., 616., 720., 900.] {
+            let layout = TabLayout::new(width, true);
+            assert_eq!(layout.row_height, if width < 430. { 66. } else { 54. });
+            assert_eq!(
+                layout.preview_width,
+                width - ADD_TAB_WIDTH - TAB_TOOLBAR_GAP - 10.
+            );
+            assert!(width - layout.type_width >= 180.);
+        }
+    }
+
+    #[test]
+    fn drag_inserts_on_the_indicated_side_after_removing_the_source() {
+        assert_eq!(drop_index(2, 0, true), 0);
+        assert_eq!(drop_index(2, 0, false), 1);
+        assert_eq!(drop_index(0, 2, true), 1);
+        assert_eq!(drop_index(0, 2, false), 2);
+        for before in [true, false] {
+            assert_eq!(drop_index(1, 1, before), 1);
+        }
+    }
 
     fn accepted_draft(name: &str) -> FilterTabDraft {
         FilterTabDraft {
@@ -2891,6 +3322,46 @@ mod tests {
         // Separated pinned rows are excluded from ordinary tabs (web starType 2).
         assert_eq!(tabs[0].filter_item.as_ref().unwrap()["starType"], 2);
         assert_eq!(tabs[1].request_type, "star");
+    }
+
+    #[test]
+    fn optional_tab_styles_use_identical_rules_for_preview_and_history() {
+        use ClipListTabMode::*;
+        assert_eq!(TabContent::resolve(Default, true), TabContent::Icon);
+        assert_eq!(TabContent::resolve(Default, false), TabContent::Text);
+        for special in [true, false] {
+            assert_eq!(TabContent::resolve(IconText, special), TabContent::IconText);
+            assert_eq!(TabContent::resolve(Icons, special), TabContent::Icon);
+        }
+        let widths = |mode| {
+            build_tabs(&Value::Null, true)
+                .iter()
+                .map(|tab| {
+                    TabContent::resolve(mode, tab.request_type == "all" || tab.is_pinned())
+                        .width(28., 16., 5., || 42.)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(widths(Default), [28., 28., 42., 42., 42., 42., 42.]);
+        assert_eq!(widths(IconText), [63.; 7]);
+        assert_eq!(widths(Icons), [28.; 7]);
+        let mut required = [false; 7];
+        required[6] = true;
+        let visible = |mode| crate::view::visible_strip_entries(&widths(mode), &required, 208., 2.);
+        assert_eq!(visible(Icons), [true; 7]);
+        assert!(visible(IconText)[6] && visible(Default)[6]);
+        assert!(visible(Default).contains(&false));
+    }
+
+    #[test]
+    fn built_in_filter_kinds_have_distinct_embedded_icons() {
+        let tokens: DesignTokens = serde_json::from_str(crate::preview::TOKENS_JSON).unwrap();
+        let mut icons = HashSet::new();
+        for &(key, kind, _, _) in TYPE_OPTIONS {
+            let icon = tab_icon(key, kind);
+            assert!(icons.insert(icon), "duplicate icon for {key}");
+            assert!(tokens.icons.contains_key(icon), "missing icon for {key}");
+        }
     }
 
     #[test]

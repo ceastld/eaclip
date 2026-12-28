@@ -9,6 +9,10 @@ pub struct DesignAssets;
 
 impl AssetSource for DesignAssets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        #[cfg(feature = "fusion")]
+        if path == "fusion.svg" {
+            return Ok(Some(Cow::Borrowed(include_bytes!("../../../resources/fusion.svg"))));
+        }
         if let Some(bytes) = embedded_asset(path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
@@ -27,6 +31,9 @@ impl AssetSource for DesignAssets {
         #[cfg(feature = "fusion")]
         let names = {
             let mut merged = names;
+            if "fusion.svg".starts_with(path) {
+                merged.push("fusion.svg".into());
+            }
             merged.extend(rustshot::embedded_view::IconAssets.list(path)?);
             merged.sort_unstable();
             merged.dedup();

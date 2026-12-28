@@ -48,6 +48,7 @@ mod fixture {
         default_size: bool,
         page: String,
         choice: Option<String>,
+        tab_style: Option<String>,
         expand: Option<String>,
         query: Option<String>,
         scroll_y: f32,
@@ -71,6 +72,7 @@ mod fixture {
                 height: 600.0,
                 page: "global".into(),
                 choice: None,
+                tab_style: None,
                 expand: None,
                 query: None,
                 scroll_y: 0.0,
@@ -111,7 +113,7 @@ mod fixture {
                             args.next().context("--page requires a settings category")?;
                         if !matches!(
                             options.page.as_str(),
-                            "global" | "trigger" | "trigger/gestures" | "trigger/window" | "trigger/keyboard" | "onboarding" | "quickPaste" | "clip" | "panel" | "user" | "menu_global" | "menu_file" | "textAction" | "deviceSync"
+                            "global" | "trigger" | "trigger/gestures" | "trigger/window" | "trigger/keyboard" | "onboarding" | "quickPaste" | "clip" | "clip/image-menu" | "panel" | "user" | "menu_global" | "menu_file" | "textAction" | "deviceSync"
                                 | "home" | "devices" | "lan" | "textActions" | "dataLocation" | "help" | "about"
                         ) && !(cfg!(feature = "fusion") && (matches!(options.page.as_str(),"trigger/capture" | "trigger/actions") ||
                             (options.page.starts_with("shot-") && cliphost_gpui::settings::settings_page_from_route(
@@ -148,6 +150,13 @@ mod fixture {
                     }
                     "--expand" => options.expand = Some(args.next().context("--expand requires a field key")?),
                     "--query" => options.query = Some(args.next().context("--query requires a search term")?),
+                    "--tab-style" => {
+                        let style = args.next().context("--tab-style requires default, iconText or icons")?;
+                        if !matches!(style.as_str(), "default" | "iconText" | "icons") {
+                            bail!("--tab-style requires default, iconText or icons");
+                        }
+                        options.tab_style = Some(style);
+                    }
                     "--choice" => {
                         options.choice =
                             Some(args.next().context("--choice requires a field key")?);
@@ -182,7 +191,9 @@ mod fixture {
                     "--help" | "-h" => {
                         println!("settings_structure_visual --theme light|dark --language zh-CN|en --page home|shot-gallery|shot-tools|shot-pins|shot-capture|shot-quick-actions|shot-hotkeys|global|trigger|trigger/actions|trigger/keyboard|trigger/capture|trigger/gestures|trigger/window|onboarding|quickPaste|clip|panel|user|menu_global|menu_file|textAction|deviceSync|home|devices|lan|textActions|dataLocation|help|about [--default-size | --width 640 --height 600] --expand ClipListLayoutDensity --query font --choice ShowWindowLocation --scroll-y 300 --scroll-after-open 350 --exit-after-ms 10000 --report .tmp/report.json");
                         println!("--scenario fusion checks real workbench clicks and capture settings routes in one 1000x730 window.");
+                        println!("--tab-style default|iconText|icons seeds the disposable --page clip category editor.");
                         println!("--scenario clipboard probes the 900x640 Chinese clipboard settings with in-window clicks, keys and search.");
+                        println!("--page clip/image-menu checks the shortcut to the clipboard image menu settings.");
                         println!("--scenario super-menu --page menu_global --exit-after-ms 20000 verifies real tab clicks, rapid navigation, a pixel wheel and retained forms across old menu routes.");
                         println!("--lan-enabled enables only this fresh disposable host's LAN configuration for pairing-code rendering; no network host or discovery service is started (Windows only).");
                         println!("--lan-running-fixture requires --lan-enabled and simulates only the running status flag, without a listener, to verify automatic pairing-code renewal.");
@@ -209,6 +220,8 @@ mod fixture {
                 options.exit_after_ms = options.exit_after_ms.max(30_000);
             }
             if options.clipboard_scenario {
+                ensure!(matches!(options.tab_style.as_deref(), None | Some("default")),
+                    "The clipboard interaction scenario requires the default category layout");
                 ensure!(!options.super_menu_scenario && options.choice.is_none() && options.query.is_none()
                     && options.expand.is_none() && options.scroll_y == 0.,
                     "Run the clipboard scenario on its own");
@@ -233,6 +246,9 @@ mod fixture {
                 if options.exit_after_ms < 20_000 {
                     bail!("super-menu scenario requires --exit-after-ms >= 20000");
                 }
+            }
+            if options.tab_style.is_some() && options.page != "clip" {
+                bail!("--tab-style requires --page clip");
             }
             Ok(Some(options))
         }
@@ -303,6 +319,7 @@ mod fixture {
             "lanConfigEnabled":options.lan_enabled,
             "lanRunningSimulated":options.lan_running_fixture,
             "settings":settings.diagnostics(cx),
+            "tabs":settings.tabs_visual_diagnostics(cx),
             "choiceKey":options.choice,
             "scenario":if options.super_menu_scenario { "super-menu" } else if options.clipboard_scenario { "clipboard" } else if options.fusion_scenario { "fusion" } else { "static" },
             "requestedScrollY":options.scroll_y,
@@ -444,6 +461,8 @@ mod fixture {
         Ok(())
     }
 
+    const CLIPBOARD_STEPS: usize = 27;
+
     // Only dispatch to this non-activating fixture. No global input or clipboard is involved.
     fn clipboard_step(
         step: usize, handle: WindowHandle<SettingsWindow>, value: &Value, cx: &mut impl AppContext,
@@ -451,39 +470,177 @@ mod fixture {
         #[cfg(windows)]
         ensure!(value["native"]["noActivate"] == true && value["native"]["isForeground"] == false);
         let settings = &value["settings"];
+        let tabs = &value["tabs"];
         let fields = settings["visibleClipKeys"].as_array().context("Missing clipboard projection")?;
         let has = |key: &str| fields.iter().any(|field| field == key);
         let key = |name: &str, cx: &mut _| AnyWindowHandle::from(handle).update(cx, |_, window, cx| {
+            let (alt, key) = name.strip_prefix("alt-").map_or((false, name), |key| (true, key));
+            let keystroke = gpui::Keystroke {
+                key: key.into(),
+                modifiers: gpui::Modifiers { alt, ..Default::default() },
+                ..Default::default()
+            };
             window.dispatch_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
-                keystroke: gpui::Keystroke { key: name.into(), ..Default::default() },
-                is_held: false,
+                keystroke: keystroke.clone(), is_held: false,
             }), cx);
+            window.dispatch_input(PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }), cx);
         });
+        let page = &settings["clipboardPage"];
+        let editor = || -> Result<_> {
+            let bounds = finite_bounds(&tabs["body"])?;
+            ensure!(tabs["visibleEditors"] == 1 && (bounds.3 - 54.).abs() <= 1.,
+                "Expected a single editor under the category strip: {tabs}");
+            Ok(bounds)
+        };
         match step {
             0 => {
-                ensure!(fields.len() == 3 && has("MaxItemSize"));
-                dispatch_click(handle, (250., 345.), cx)?;
+                ensure!(page == "history" && has("FilterItems") && has("MaxItemSize")
+                    && has("ClipListTabMode") && tabs["tabMode"] == "default");
+                ensure!(!has("ClipListExecuteMode") && !has("ShowCopyMessage"));
+                ensure!(tabs["rows"] == 6 && tabs["selected"] == 0 && tabs["dirty"] == false,
+                    "Expected six categories with the first selected: {tabs}");
+                let (x, y, _, _) = editor()?;
+                dispatch_click(handle, (x + 55., y - 19.), cx)?; // Text
             }
             1 => {
-                ensure!(has("PlainTextPasteByDefault") && !has("FilterItems"));
-                ensure!(settings["scrollOffsetY"].as_f64().is_some_and(|y| y < -1.),
-                    "Expanded controls should be scrolled into view");
-                key("enter", cx)?;
+                ensure!(tabs["selected"] == 1 && tabs["dirty"] == false, "Select Text: {tabs}");
+                key("right", cx)?;
             }
             2 => {
-                ensure!(fields.len() == 3);
-                key("tab", cx)?;
+                ensure!(tabs["selected"] == 2 && tabs["dirty"] == false, "Select Rich Text: {tabs}");
+                key("left", cx)?;
             }
-            3 => key("space", cx)?,
+            3 => {
+                ensure!(tabs["selected"] == 1 && tabs["dirty"] == false, "Return to Text: {tabs}");
+                let (x, y, _, _) = editor()?;
+                // Start dragging the unselected Rich Text chip. Let GPUI paint the drag
+                // before moving over the drop target in the next frame.
+                AnyWindowHandle::from(handle).update(cx, |_, window, cx| {
+                    let position = gpui::point(gpui::px(x + 110.), gpui::px(y - 19.));
+                    window.dispatch_input(PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                        position, ..Default::default()
+                    }), cx);
+                    window.dispatch_input(PlatformInput::MouseDown(gpui::MouseDownEvent {
+                        position, button: MouseButton::Left, click_count: 1, ..Default::default()
+                    }), cx);
+                    window.dispatch_input(PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                        position: gpui::point(gpui::px(x + 98.), position.y),
+                        pressed_button: Some(MouseButton::Left), ..Default::default()
+                    }), cx);
+                })?;
+            }
             4 => {
-                ensure!(has("ShowCopyMessage") && !has("PlainTextPasteByDefault"));
-                handle.update(cx, |view, window, cx| view.reveal_settings_visual(None, Some("纯文本"), window, cx))?;
+                let (x, y, _, _) = editor()?;
+                // Drop before the first icon, on its left half.
+                AnyWindowHandle::from(handle).update(cx, |_, window, cx| {
+                    let position = gpui::point(gpui::px(x + 12.), gpui::px(y - 19.));
+                    window.dispatch_input(PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                        position, pressed_button: Some(MouseButton::Left), ..Default::default()
+                    }), cx);
+                    window.dispatch_input(PlatformInput::MouseUp(gpui::MouseUpEvent {
+                        position, button: MouseButton::Left, click_count: 1, ..Default::default()
+                    }), cx);
+                })?;
             }
             5 => {
+                ensure!(tabs["rows"] == 6 && tabs["selected"] == 0 && tabs["dirty"] == true,
+                    "Drag must select the moved category at the front: {tabs}");
+                let (x, y, w, _) = editor()?;
+                dispatch_click(handle, (x + w - 45., y - 19.), cx)?; // Add tab
+            }
+            6 => {
+                ensure!(tabs["dirty"] == true && tabs["rows"] == 7 && tabs["selected"] == 6,
+                    "New tab must be selected: {tabs}");
+                key("alt-left", cx)?;
+            }
+            7 => {
+                ensure!(tabs["selected"] == 5, "Move the new tab left: {tabs}");
+                key("alt-right", cx)?;
+            }
+            8 => {
+                ensure!(tabs["selected"] == 6, "Move the new tab right: {tabs}");
+                let (x, y, w, _) = editor()?;
+                dispatch_click(handle, (x + w - 80., y + 27.), cx)?; // Selected tab type
+            }
+            9 => {
+                ensure!(tabs["popup"] == true && tabs["selected"] == 6, "Type menu: {tabs}");
+                key("escape", cx)?;
+            }
+            10 => {
+                ensure!(tabs["popup"] == false);
+                let (x, y, w, _) = editor()?;
+                dispatch_click(handle, (x + w - 14., y + 27.), cx)?; // More
+            }
+            11 => {
+                ensure!(tabs["popup"] == true, "Missing tab menu: {tabs}");
+                key("end", cx)?;
+            }
+            12 => key("enter", cx)?, // Remove the new tab
+            13 => {
+                ensure!(tabs["rows"] == 6 && tabs["selected"] == 5 && tabs["undo"] == "removed",
+                    "The previous tab should be visible after removal: {tabs}");
+                let (x, y, w, h) = editor()?;
+                dispatch_click(handle, (x + w - 26., y + h + 16.), cx)?; // Undo
+            }
+            14 => {
+                ensure!(tabs["rows"] == 7 && tabs["selected"] == 6 && tabs["undo"].is_null(),
+                    "Undo should show the restored tab: {tabs}");
+                let (x, y, w, _) = editor()?;
+                dispatch_click(handle, (x + w - 40., y - 74.), cx)?; // Icons only
+            }
+            15 => {
+                ensure!(tabs["tabMode"] == "icons" && tabs["dirty"] == true
+                    && tabs["rows"] == 7 && tabs["selected"] == 6, "Style lost a draft: {tabs}");
+                let (x, y, w, _) = editor()?;
+                dispatch_click(handle, (x + w - 130., y - 74.), cx)?; // Icon and text
+            }
+            16 => {
+                ensure!(tabs["tabMode"] == "iconText" && tabs["dirty"] == true
+                    && tabs["rows"] == 7 && tabs["selected"] == 6, "Style lost a draft: {tabs}");
+                dispatch_click(handle, (72., 213.), cx)?; // Copy & process in the sidebar
+            }
+            17 => {
+                ensure!(page == "copy" && has("ShowCopyMessage") && has("TextProcessExpresstion")
+                    && !has("FilterItems"), "Expected copy page, got {page}");
+                key("down", cx)?;
+            }
+            18 => {
+                ensure!(page == "paste" && has("PlainTextPasteByDefault") && has("ClipListExecuteMode"));
+                key("down", cx)?;
+            }
+            19 => {
+                ensure!(page == "display" && has("DismissBehavior") && has("ClipListLayoutDensity"));
+                key("down", cx)?;
+            }
+            20 => {
+                ensure!(page == "image-menu" && has("ImageMenuPin") && has("ImageMenuCopyGif"));
+                dispatch_wheel(handle, (490., 350.), (0., -180.), cx)?;
+            }
+            21 => {
+                ensure!(settings["scrollOffsetY"].as_f64().is_some_and(|y| y < -1.));
+                key("end", cx)?;
+            }
+            22 => {
+                ensure!(page == "privacy" && has("BlackList") && !has("ImageMenuPin"));
+                ensure!(settings["scrollOffsetY"].as_f64().is_some_and(|y| y.abs() < 1.));
+                handle.update(cx, |view, window, cx| view.reveal_settings_visual(None, Some("纯文本"), window, cx))?;
+            }
+            23 => {
                 ensure!(fields.len() == 1 && has("PlainTextPasteByDefault"));
                 handle.update(cx, |view, window, cx| view.reveal_settings_visual(None, Some(""), window, cx))?;
             }
-            6 => ensure!(has("ShowCopyMessage") && has("MaxItemSize") && !has("PlainTextPasteByDefault")),
+            24 => {
+                ensure!(page == "privacy" && has("MaskSensitiveText") && !has("PlainTextPasteByDefault"));
+                dispatch_click(handle, (72., 182.), cx)?; // History & tabs
+            }
+            25 => {
+                ensure!(page == "history" && tabs["rows"] == 7 && tabs["selected"] == 6 && tabs["dirty"] == true,
+                    "Switching destinations must retain the draft: {tabs}");
+                let (x, y, w, h) = editor()?;
+                dispatch_click(handle, (x + w - 90., y + h + 24.), cx)?; // Cancel draft
+            }
+            26 => ensure!(tabs["rows"] == 6 && tabs["dirty"] == false && tabs["tabMode"] == "iconText",
+                "Cancelling the category draft must keep the saved style: {tabs}"),
             _ => unreachable!(),
         }
         Ok(())
@@ -975,6 +1132,13 @@ mod fixture {
             HostState::open(paths, 29065)
         };
         let host = Arc::new(host.map_err(|error| anyhow!(error))?);
+        if let Some(style) = options.tab_style.as_deref() {
+            host.settings_form_update(&json!({"configId":"clip","values":{"ClipListTabMode":style}}))
+                .map_err(anyhow::Error::msg)?;
+            if host.config_get()["clipListTabMode"].as_str() != Some(style) {
+                bail!("ClipListTabMode did not round-trip through the disposable settings form");
+            }
+        }
         if options.lan_enabled {
             // This fresh root has no peers or queued messages. Changing its
             // configuration never starts NativeHost or HTTP/UDP discovery;
@@ -1048,6 +1212,7 @@ mod fixture {
         let expect_super_menu_scenario = options.super_menu_scenario;
         let expect_fusion_scenario = options.fusion_scenario;
         let expect_clipboard_scenario = options.clipboard_scenario;
+        let image_menu_route = options.page == "clip/image-menu";
         let screenshot = report.with_extension("png");
         let scrolled_screenshot = report.with_extension("scrolled.png");
         Application::new().with_assets(DesignAssets).run(move |cx| {
@@ -1057,11 +1222,16 @@ mod fixture {
                 host,
                 tokens,
                 options.dark,
-                Some(options.page.clone()),
+                Some(if image_menu_route { "clip".into() } else { options.page.clone() }),
                 cx,
             )
             .expect("create non-activating isolated SettingsWindow");
             let handle = handle.expect("settings window handle");
+            if image_menu_route {
+                handle.update(cx, |settings, window, cx| {
+                    settings.set_route("/main/settings/clip/image-menu", window, cx)
+                }).expect("route from the clipboard image menu");
+            }
             if !options.default_size {
                 // Hidden startup can inherit a work-area-sized client. Establish
                 // the requested capture geometry through the own-HWND dispatcher.
@@ -1201,13 +1371,13 @@ mod fixture {
                     }
                     if options.clipboard_scenario && started.elapsed() >= Duration::from_secs(1)
                         && value["settings"]["schemaLoading"] == false {
-                        if clip_step < 7 && clip_error.is_none() {
+                        if clip_step < CLIPBOARD_STEPS && clip_error.is_none() {
                             match clipboard_step(clip_step, handle, &value, cx) {
                                 Ok(()) => clip_step += 1,
                                 Err(error) => clip_error = Some(error.to_string()),
                             }
                         }
-                        value["clipboardScenario"] = json!({"completedSteps":clip_step, "error":clip_error, "passed":clip_step == 7});
+                        value["clipboardScenario"] = json!({"completedSteps":clip_step, "error":clip_error, "passed":clip_step == CLIPBOARD_STEPS});
                     }
                     if options.super_menu_scenario {
                         if let Err(error) = menu_scenario.tick(handle, &value, &report, cx) {
@@ -1239,6 +1409,9 @@ mod fixture {
                     value["scrollAfterOpenApplied"] = json!(scroll_after_at.is_some());
                     value["choiceGeometryBeforeScroll"] = json!(geometry_before_scroll);
                     value["choiceGeometryAfterScroll"] = json!(geometry_after_scroll);
+                    if let Some(style) = options.tab_style.as_deref() {
+                        value["clipListTabMode"] = json!(style);
+                    }
                     value["screenshot"] = json!(screenshot_result);
                     value["scrolledScreenshot"] = json!(scrolled_screenshot_result);
                     if let Err(error) = serde_json::to_vec_pretty(&value)
@@ -1260,6 +1433,13 @@ mod fixture {
             .detach();
         });
         let final_value: Value = serde_json::from_slice(&fs::read(&final_report)?)?;
+        if image_menu_route {
+            let settings = &final_value["settings"];
+            let fields = settings["visibleClipKeys"].as_array().context("Missing clipboard fields")?;
+            ensure!(settings["activeCategory"] == "clip" &&
+                cliphost_core::image_menu::TOOLS.iter().all(|tool| fields.iter().any(|key| key == tool.field)),
+                "Image menu route did not reveal all placement controls");
+        }
         if expect_fusion_scenario {
             ensure!(final_value["fusionScenario"]["passed"] == true,
                 "Fusion scenario failed: {}",final_value["fusionScenario"]);

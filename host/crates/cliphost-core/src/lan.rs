@@ -774,6 +774,7 @@ impl PairingCode {
 #[derive(Debug, Clone)]
 pub struct LanRuntime {
     pub(crate) links: crate::host::account_devices::Links,
+    pub(crate) presence_errors: crate::retry_log::RetryLog,
     pub identity: LanIdentity,
     pub enabled: bool,
     pub alias: String,
@@ -2189,6 +2190,7 @@ mod tests {
         let _ = std::fs::create_dir_all(dir.join("Temp"));
         LanRuntime {
             links: Default::default(),
+            presence_errors: Default::default(),
             identity: LanIdentity::generate(),
             enabled: true,
             alias: "local".into(),

@@ -12,9 +12,12 @@ use crate::{
 const CARD_INSET: f32 = 4.0;
 const COLUMN_WIDTH: f32 = 760.0;
 
+pub(super) fn column_width(viewport: f32, tokens: &SettingsTokens) -> f32 {
+    super::SettingsGeometry::new(viewport, tokens).content_width.min(COLUMN_WIDTH)
+}
+
 pub(crate) fn row_width(viewport: f32, tokens: &SettingsTokens) -> f32 {
-    let width = super::SettingsGeometry::new(viewport, tokens).content_width;
-    (width.min(COLUMN_WIDTH) - 2.0 * (tokens.row_padding_x + 1.0)).max(0.0)
+    (column_width(viewport, tokens) - 2.0 * (tokens.row_padding_x + 1.0)).max(0.0)
 }
 
 /// SettingsThemeModePicker.tsx, with the compact SettingsControls.css metrics.

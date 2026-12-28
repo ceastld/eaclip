@@ -61,6 +61,13 @@ impl SettingsSearchIndex {
                 }
                 if let Some(section) = super::settings_layout::section(config_id, &key) {
                     haystacks.push(section.title().to_lowercase());
+                    if let Some(aliases) = &section.aliases {
+                        haystacks.push(aliases.to_lowercase());
+                    }
+                    if config_id == "clip" {
+                        let page = super::ClipboardPage::from_anchor(section.anchor.as_deref());
+                        haystacks.push(page.label().to_lowercase());
+                    }
                     if let Some(page) = super::settings_layout::page_label(config_id) {
                         haystacks.push(page.to_lowercase());
                     }

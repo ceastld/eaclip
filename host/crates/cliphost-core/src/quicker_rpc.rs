@@ -1,5 +1,5 @@
-//! The desktop command pipe accepts Clip requests only. An inbound client does
-//! not become a provider of actions, expressions or other Quicker callbacks.
+//! Ordinary desktop clients are inbound only. A verified Windows launcher
+//! can receive explicit favorite launches, never general Quicker callbacks.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -13,12 +13,32 @@ use tokio::sync::{mpsc as async_mpsc, Semaphore};
 
 use crate::pipe_rpc::{decode_frame, encode_frame, PipeRpcMessage, StopSignal, MAX_FRAME_LENGTH};
 
+#[cfg(windows)]
+mod manual;
+#[cfg(windows)]
+pub(crate) use manual::DispatchResult;
+
 pub(crate) const INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const BROWSER_TIMEOUT: Duration = Duration::from_secs(4);
 pub(crate) const ACTION_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_PENDING: usize = 64;
 const MAX_INBOUND: usize = 16;
 type Reply = Result<Value, String>;
+enum Pending {
+    Call(mpsc::SyncSender<Reply>),
+    #[cfg(windows)]
+    Manual(tokio::sync::oneshot::Sender<bool>),
+}
+
+impl Pending {
+    fn resolve(self, reply: Reply) {
+        match self {
+            Self::Call(sender) => { let _ = sender.try_send(reply); }
+            #[cfg(windows)]
+            Self::Manual(sender) => { let _ = sender.send(reply.is_ok()); }
+        }
+    }
+}
 type Dispatch = Arc<dyn Fn(&PipeRpcMessage) -> Option<PipeRpcMessage> + Send + Sync>;
 
 pub(crate) struct Outbound {
@@ -31,6 +51,8 @@ pub(crate) struct Session {
     pipe: String,
     next_id: AtomicI64,
     ready: AtomicBool,
+    #[cfg(windows)]
+    manual_runtime: Option<tokio::runtime::Handle>,
     outbound: async_mpsc::Sender<Outbound>,
     state: Mutex<SessionState>,
     disconnected: StopSignal,
@@ -38,17 +60,19 @@ pub(crate) struct Session {
 
 struct SessionState {
     alive: bool,
-    pending: HashMap<i64, mpsc::SyncSender<Reply>>,
+    pending: HashMap<i64, Pending>,
 }
 
 impl Session {
-    fn new(pipe: &str) -> (Arc<Self>, async_mpsc::Receiver<Outbound>) {
+    fn new(pipe: &str, _manual_actions: bool) -> (Arc<Self>, async_mpsc::Receiver<Outbound>) {
         let (outbound, receiver) = async_mpsc::channel(MAX_PENDING);
         (
             Arc::new(Self {
                 pipe: pipe.into(),
                 next_id: AtomicI64::new(0),
                 ready: AtomicBool::new(false),
+                #[cfg(windows)]
+                manual_runtime: _manual_actions.then(tokio::runtime::Handle::current),
                 outbound,
                 state: Mutex::new(SessionState {
                     alive: true,
@@ -66,6 +90,7 @@ impl Session {
 
     /// Accepted native actions can retire while waiting for this queue or for
     /// the pipe writer. Ordinary callbacks retain their existing call behavior.
+    #[cfg(test)]
     pub(crate) fn call_guarded(
         &self, method: &str, payload: Value, timeout: Duration,
         verify: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
@@ -80,6 +105,7 @@ impl Session {
         let deadline = Instant::now() + timeout;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (sender, receiver) = mpsc::sync_channel(1);
+        if let Some(verify) = &verify { verify()?; }
         {
             let mut state = self.state.lock();
             if !state.alive {
@@ -88,8 +114,7 @@ impl Session {
             if state.pending.len() >= MAX_PENDING {
                 return Err("Quicker RPC 请求队列已满。".into());
             }
-            if let Some(verify) = &verify { verify()?; }
-            state.pending.insert(id, sender);
+            state.pending.insert(id, Pending::Call(sender));
             if self
                 .outbound
                 .try_send(Outbound {
@@ -143,7 +168,7 @@ impl Session {
             } else {
                 Ok(message.payload.unwrap_or(Value::Null))
             };
-            let _ = sender.try_send(reply);
+            sender.resolve(reply);
         }
     }
 
@@ -152,7 +177,14 @@ impl Session {
         state.alive = false;
         self.ready.store(false, Ordering::Release);
         for (_, sender) in state.pending.drain() {
-            let _ = sender.try_send(Err("Quicker RPC 连接已断开；请求未重试。".into()));
+            match sender {
+                Pending::Call(sender) => {
+                    let _ = sender.try_send(Err("Quicker RPC 连接已断开；请求未重试。".into()));
+                }
+                // Losing a reply is not a rejection: Quicker may have run the action.
+                #[cfg(windows)]
+                Pending::Manual(_) => {}
+            }
         }
         drop(state);
         self.disconnected.request();
@@ -276,7 +308,7 @@ async fn write_loop(
         if let Some(verify) = outbound.verify {
             if let Err(error) = verify() {
                 if let Some(reply) = session.state.lock().pending.remove(&outbound.message.id) {
-                    let _ = reply.try_send(Err(error));
+                    reply.resolve(Err(error));
                 }
                 continue;
             }
@@ -364,10 +396,11 @@ pub(crate) async fn serve_inbound(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     registry: Arc<Registry>,
     pipe: &str,
+    manual_actions: bool,
     stop: Arc<StopSignal>,
     dispatch: Dispatch,
 ) -> Result<(), String> {
-    let (session, receiver) = Session::new(pipe);
+    let (session, receiver) = Session::new(pipe, manual_actions);
     serve_session(stream, registry, session, receiver, stop, dispatch).await
 }
 
@@ -400,7 +433,7 @@ pub(crate) async fn serve(
     stop: Arc<StopSignal>,
     dispatch: Dispatch,
 ) -> Result<(), String> {
-    let (session, receiver) = Session::new(pipe);
+    let (session, receiver) = Session::new(pipe, false);
     let bind_session = session.clone();
     let bind = async move {
         for _ in 0..40 {
@@ -456,7 +489,7 @@ mod tests {
 
     #[tokio::test]
     async fn ceabox_retired_rpc_queue_never_writes_an_action_frame() {
-        let (session, receiver) = Session::new("ceabox-memory-only");
+        let (session, receiver) = Session::new("ceabox-memory-only", false);
         let valid = Arc::new(AtomicBool::new(true));
         let accepted = valid.clone();
         let caller = session.clone();
@@ -521,9 +554,9 @@ mod tests {
     #[test]
     fn registry_prefers_v1_and_old_disconnect_cannot_clear_new_session() {
         let registry = Arc::new(Registry::default());
-        let (v2, _r2) = Session::new(VERB_RPC_PIPE_V2);
-        let (old, _r1) = Session::new(VERB_RPC_PIPE_V1);
-        let (new, _r3) = Session::new(VERB_RPC_PIPE_V1);
+        let (v2, _r2) = Session::new(VERB_RPC_PIPE_V2, false);
+        let (old, _r1) = Session::new(VERB_RPC_PIPE_V1, false);
+        let (new, _r3) = Session::new(VERB_RPC_PIPE_V1, false);
         registry
             .sessions
             .lock()
@@ -557,7 +590,7 @@ mod tests {
 
     #[tokio::test]
     async fn replies_can_arrive_out_of_order_and_unknown_ids_are_ignored() {
-        let (session, mut outbound) = Session::new("test");
+        let (session, mut outbound) = Session::new("test", false);
         let one = session.clone();
         let first =
             tokio::task::spawn_blocking(move || one.call("one", Value::Null, INTERACTIVE_TIMEOUT));
@@ -576,7 +609,7 @@ mod tests {
 
     #[tokio::test]
     async fn timeout_sends_cancel_and_disconnect_fails_pending_calls_without_retry() {
-        let (session, mut outbound) = Session::new("test");
+        let (session, mut outbound) = Session::new("test", false);
         let client = session.clone();
         let call = tokio::task::spawn_blocking(move || {
             client.call("action", Value::Null, Duration::from_millis(40))

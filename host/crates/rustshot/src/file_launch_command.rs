@@ -11,11 +11,13 @@ enum Launch {
         path: PathBuf,
         at: Option<(i32, i32)>,
     },
+    PinFiles(Vec<PathBuf>),
     EditFile(PathBuf),
     /// 贴出并直接展开工具栏（图库“编辑”）。
     PinEditFile(PathBuf),
     ViewVideo(Vec<PathBuf>),
     ViewImage(Option<PathBuf>),
+    AdjustImage(PathBuf),
     PinClipboard {
         at: Option<(i32, i32)>,
     },
@@ -29,6 +31,7 @@ enum Launch {
 fn parse(args: &[String]) -> Result<Option<Launch>> {
     let modes = [
         "--pin-file",
+        "--pin-files",
         "--edit-file",
         "--pin-edit-file",
         "--pin-clipboard",
@@ -49,6 +52,23 @@ fn parse(args: &[String]) -> Result<Option<Launch>> {
             "File viewing, editing or pinning must be the first argument and can't be combined"
         )
         .into());
+    }
+    if mode == "--pin-files" {
+        let paths = &args[1..];
+        if !crate::pin_app::PIN_SET_SIZE.contains(&paths.len())
+            || paths
+                .iter()
+                .any(|path| path.is_empty() || path.starts_with("--") || path.contains('\0'))
+        {
+            return Err(tr!(
+                "多图贴图需要 2 至 8 张本地图片，不能与其它参数混用",
+                "Pin 2 to 8 local images without other options"
+            )
+            .into());
+        }
+        return Ok(Some(Launch::PinFiles(
+            paths.iter().map(PathBuf::from).collect(),
+        )));
     }
     if mode == "--view-video" {
         let paths = &args[1..];
@@ -74,15 +94,13 @@ fn parse(args: &[String]) -> Result<Option<Launch>> {
         )));
     }
     if mode == "--open-tool" {
-        let tool = args
-            .get(1)
-            .and_then(|id| crate::tool_registry::ToolId::from_id(id))
-            .filter(|tool| tool.opens_files())
-            .ok_or(tr!(
-                "--open-tool 需要工具名：compare、collage、pdf、batch、split、measure 或 barcode",
-                "--open-tool needs a tool: compare, collage, pdf, batch, split, measure or barcode"
-            ))?;
-        let paths = &args[2..];
+        let invalid_tool = tr!(
+            "--open-tool 需要工具名：adjust、compare、collage、pdf、batch、split、measure 或 barcode",
+            "--open-tool needs a tool: adjust, compare, collage, pdf, batch, split, measure or barcode"
+        );
+        let [_, id, paths @ ..] = args else {
+            return Err(invalid_tool.into());
+        };
         if paths.is_empty()
             || paths
                 .iter()
@@ -94,6 +112,16 @@ fn parse(args: &[String]) -> Result<Option<Launch>> {
             )
             .into());
         }
+        // 图片调整原本从查看器打开，与图库工具共用独立窗口协议。
+        if id == "adjust" {
+            let [path] = paths else {
+                return Err(tr!("图片调整只接受 1 张图片", "Adjust takes exactly 1 image").into());
+            };
+            return Ok(Some(Launch::AdjustImage(path.into())));
+        }
+        let tool = crate::tool_registry::ToolId::from_id(id)
+            .filter(|tool| tool.opens_files())
+            .ok_or(invalid_tool)?;
         return Ok(Some(Launch::OpenTool {
             tool,
             paths: paths.iter().map(PathBuf::from).collect(),
@@ -147,6 +175,10 @@ impl Launch {
                 command.arg("--pin-file").arg(path);
                 *at
             }
+            Self::PinFiles(paths) => {
+                command.arg("--pin-files").args(paths);
+                None
+            }
             Self::EditFile(path) => {
                 command.arg("--edit-file").arg(path);
                 None
@@ -164,6 +196,10 @@ impl Launch {
                 if let Some(path) = path {
                     command.arg(path);
                 }
+                None
+            }
+            Self::AdjustImage(path) => {
+                command.args(["--open-tool", "adjust"]).arg(path);
                 None
             }
             Self::PinClipboard { at } => {
@@ -186,8 +222,9 @@ impl Launch {
             Self::PinFile { path, .. }
             | Self::EditFile(path)
             | Self::PinEditFile(path)
+            | Self::AdjustImage(path)
             | Self::ViewImage(Some(path)) => path,
-            Self::OpenTool { paths, .. } => {
+            Self::PinFiles(paths) | Self::OpenTool { paths, .. } => {
                 return paths.iter().try_for_each(|path| validate_file_path(path))
             }
             // 视频队列由窗口后台逐项预检，坏项不能阻止其它明确输入打开。
@@ -271,10 +308,12 @@ pub(crate) fn execute_worker(args: &[String]) -> Result<bool> {
     launch.validate_file()?;
     match launch {
         Launch::PinFile { path, at } => crate::pin_app::run_file(path, at)?,
+        Launch::PinFiles(paths) => crate::pin_app::run_files(paths)?,
         Launch::EditFile(path) => crate::image_editor::run(Some(path), false)?,
         Launch::PinEditFile(path) => crate::pin_app::run_edit_file(path)?,
         Launch::ViewVideo(paths) => crate::video_view::run_paths(paths)?,
         Launch::ViewImage(path) => crate::image_viewer::run(path)?,
+        Launch::AdjustImage(path) => crate::image_tool_view::run_adjust(path)?,
         Launch::PinClipboard { at } => crate::pin_app::run_clipboard(at)?,
         Launch::OpenTool { tool, paths } => crate::image_tool_view::run_files(tool, paths)?,
     }
@@ -335,6 +374,10 @@ mod tests {
             vec!["--edit-file"],
             vec!["--pin-file", ""],
             vec!["--pin-file", "--capture"],
+            vec!["--pin-files"],
+            vec!["--pin-files", "one.png"],
+            vec!["--pin-files", "one.png", "--capture"],
+            vec!["--pin-files", "one.png", "two.png", "--at", "0,0"],
             vec!["--capture", "--pin-file", "image.png"],
             vec!["--pin-file", "image.png", "--pin-clipboard"],
             vec!["--pin-clipboard", "--output", "x.png"],
@@ -371,6 +414,9 @@ mod tests {
         );
         for values in [
             vec!["--open-tool"],
+            vec!["--open-tool", "adjust"],
+            vec!["--open-tool", "adjust", "--capture"],
+            vec!["--open-tool", "adjust", "a.png", "b.png"],
             vec!["--open-tool", "collage"],
             vec!["--open-tool", "gif", "a.mp4"],
             vec!["--open-tool", "view", "a.png"],
@@ -378,6 +424,36 @@ mod tests {
             vec!["--capture", "--open-tool", "split", "a.png"],
         ] {
             assert!(parse(&args(&values)).is_err(), "{values:?}");
+        }
+    }
+
+    #[cfg(feature = "embedded-host")]
+    #[test]
+    fn history_image_tool_worker_round_trips_viewer_and_every_file_tool() {
+        let a = r"C:\测试 图片\Image-001.jpg";
+        let b = r"C:\测试 图片\Image-002.png";
+        for task in [
+            vec!["--pin-files", a, b],
+            vec!["--view-image", a],
+            vec!["--open-tool", "adjust", a],
+            vec!["--open-tool", "measure", a],
+            vec!["--open-tool", "split", a],
+            vec!["--open-tool", "barcode", a],
+            vec!["--open-tool", "compare", a, b],
+            vec!["--open-tool", "collage", a, b],
+            vec!["--open-tool", "pdf", a, b],
+            vec!["--open-tool", "batch", a, b],
+        ] {
+            let launch = parse(&args(&task)).unwrap().unwrap();
+            let command = launch.configure_worker(crate::brand::worker_command().unwrap());
+            let worker: Vec<_> = command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect();
+            assert_eq!(worker[0], "--raishot-worker");
+            assert_eq!(&worker[1..], task.as_slice());
+            // 外层宿主在单实例检查前消费第一个参数，文件解析器只接收余下参数。
+            assert_eq!(parse(&args(&worker[1..])).unwrap(), Some(launch));
         }
     }
 

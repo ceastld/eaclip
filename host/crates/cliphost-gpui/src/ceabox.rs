@@ -155,14 +155,17 @@ fn icon_name(item: &CeaBoxItem) -> &'static str {
     }
 }
 
+fn is_quicker_action(item: &CeaBoxItem) -> bool {
+    !item.is_folder
+        && item.source == CeaBoxSource::Favorite
+        && item.kind.eq_ignore_ascii_case("ActionClipItem")
+}
+
 fn action_label(item: Option<&CeaBoxItem>) -> Text {
     match item {
         Some(item) if item.is_folder => Text("打开", "Open"),
-        Some(item)
-            if item.source == CeaBoxSource::Favorite
-                && item.kind.eq_ignore_ascii_case("ActionClipItem") =>
-        {
-            Text("运行", "Run")
+        Some(item) if is_quicker_action(item) => {
+            if cfg!(windows) { Text("运行", "Run") } else { Text("仅支持 Windows", "Windows only") }
         }
         Some(item)
             if item.source == CeaBoxSource::Favorite
@@ -1035,6 +1038,9 @@ impl CeaBoxWindow {
         let Some(item) = self.selected_item().cloned() else {
             return;
         };
+        if !cfg!(windows) && is_quicker_action(&item) {
+            return;
+        }
         let Some(host) = self.host.clone() else {
             self.feedback = Some((
                 format!("{}: {} “{}”", tr("预览", "Preview"), action_name(Some(&item)), item.title),
@@ -1515,10 +1521,13 @@ impl Render for CeaBoxWindow {
             }
         };
         let execute_label = action_name(self.selected_item());
-        let can_execute = self.selected_item().is_some() && !self.busy;
+        let windows_only = !cfg!(windows) && self.selected_item().is_some_and(is_quicker_action);
+        let can_execute = self.selected_item().is_some() && !self.busy && !windows_only;
+        let hint = if windows_only { execute_label.to_string() } else { format!("{execute_label}  ↵") };
         let execute_button = rsx! { <div id={"ceabox-execute"} flex_none px={px(5.0)} py={px(4.0)} rounded={px(4.0)}
-            text_color={color(if can_execute { &t.text_secondary } else { &t.text_muted })} cursor_pointer>{format!("{execute_label}  ↵")}</div> }
-            .on_click(cx.listener(|this, _, window, cx| this.execute(window, cx)));
+            text_color={color(if can_execute { &t.text_secondary } else { &t.text_muted })}>{hint}</div> }
+            .when(!windows_only, |button| button.cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| this.execute(window, cx))));
         let footer = rsx! { <div h={px(p.footer_height)} flex_none flex items_center gap={px(8.0)} pl={px(19.0)} pr={px(13.0)} border_t_1 border_color={color(&t.border).opacity(0.65)} text_size={px(11.0)} text_color={color(&t.text_muted)}>
             <div flex_1 min_w_0 truncate>{footer_label}</div>
             <div flex_none>{tr("↑ ↓ 选择", "↑ ↓ Select")}</div>
@@ -1582,7 +1591,11 @@ mod localization_tests {
     fn ceabox_action_labels_translate_without_changing_targets_or_selection_keys() {
         for (source, kind, is_folder, chinese, english) in [
             (CeaBoxSource::Favorite, "FolderClipItem", true, "打开", "Open"),
+            #[cfg(windows)]
             (CeaBoxSource::Favorite, "ActionClipItem", false, "运行", "Run"),
+            #[cfg(not(windows))]
+            (CeaBoxSource::Favorite, "ActionClipItem", false, "仅支持 Windows", "Windows only"),
+            (CeaBoxSource::Clipboard, "ActionClipItem", false, "粘贴", "Paste"),
             (CeaBoxSource::Favorite, "LinkClipItem", false, "打开", "Open"),
             (CeaBoxSource::Favorite, "FileClipItem", false, "打开", "Open"),
             (CeaBoxSource::Clipboard, "FileClipItem", false, "粘贴", "Paste"),

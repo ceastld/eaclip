@@ -10,6 +10,8 @@ use crate::model::{hash_files, ClipKind, ClipRecord, FavorRecord};
 
 #[path = "store_image_identity.rs"]
 mod image_identity_cache;
+#[path = "store_history_ocr.rs"]
+mod history_ocr;
 pub(crate) use image_identity_cache::PreparedImageIdentities;
 #[path = "store_reopen.rs"]
 mod reopen_storage;
@@ -951,6 +953,7 @@ impl AppStore {
         let removed = self.conn.execute("DELETE FROM clip_item WHERE id = ?1", [id])?;
         if removed != 0 {
             self.kv_delete(&format!("file-history-missing-v1:{id}"))?;
+            self.kv_delete(&history_ocr::key(id))?;
         }
         Ok(removed)
     }

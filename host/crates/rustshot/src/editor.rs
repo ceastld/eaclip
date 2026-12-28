@@ -63,9 +63,11 @@ enum Gesture {
 }
 enum CropGesture {
     New,
+    // 独立图片整图内重新框选，忽略按下后的小幅抖动。
+    ImageNew { min_drag: f32 },
     Move(Rect),
     Resize(Rect, u8),
-    // 仅截图空文档 Edit 的内侧命中带；保留按下点到真实边界的距离。
+    // 保留命中带内按下点到真实边界的距离，单击不会移动边界。
     ResizeFromInside(Rect, u8),
 }
 
@@ -556,7 +558,7 @@ impl Editor {
         match &self.gesture {
             Some(Gesture::Crop {
                 before,
-                mode: CropGesture::New,
+                mode: CropGesture::New | CropGesture::ImageNew { .. },
                 ..
             }) => Some(*before),
             _ => None,
@@ -1276,6 +1278,41 @@ impl Editor {
         });
         true
     }
+    /// 独立图片的整图裁剪。0 表示内区重新框选，其余位对应原有边角。
+    pub(crate) fn full_image_crop_edges(&self, sample: Point, tolerance: f32) -> Option<u8> {
+        if self.tool != Tool::Crop
+            || self.crop != Some(self.canvas)
+            || self.gesture.is_some()
+            || self.text_draft.is_some()
+            || self.lasso_draft.is_some()
+            || self.document.crop_mask.is_some()
+            || self.watermark.has_preview()
+        {
+            return None;
+        }
+        let p = sample.rounded();
+        let edges = crop_edges(self.canvas, p, tolerance);
+        (edges != 0 || self.canvas.contains(p)).then_some(edges)
+    }
+
+    pub(crate) fn begin_full_image_crop(&mut self, sample: Point, tolerance: f32) -> bool {
+        let Some(edges) = self.full_image_crop_edges(sample, tolerance) else {
+            return false;
+        };
+        self.gesture = Some(Gesture::Crop {
+            before: self.crop,
+            start: sample.rounded(),
+            mode: if edges == 0 {
+                CropGesture::ImageNew {
+                    min_drag: tolerance / 2.,
+                }
+            } else {
+                CropGesture::ResizeFromInside(self.canvas, edges)
+            },
+        });
+        true
+    }
+
     pub fn pointer_down_at(&mut self, sample: Point, tolerance: f32, shift: bool) {
         self.repair_group_scope();
         if self.tool == Tool::Watermark {
@@ -1687,7 +1724,7 @@ impl Editor {
             }
             Some(Gesture::Crop {
                 start,
-                mode: CropGesture::New,
+                mode: CropGesture::New | CropGesture::ImageNew { .. },
                 ..
             }) => aspect_point(
                 Point {
@@ -2066,6 +2103,17 @@ impl Editor {
                 self.crop = Some(match mode {
                     CropGesture::New => {
                         Rect::drag(*start, p, self.canvas.width, self.canvas.height)
+                    }
+                    CropGesture::ImageNew { min_drag } => {
+                        let rect = Rect::drag(*start, p, self.canvas.width, self.canvas.height);
+                        if rect.width == 0
+                            || rect.height == 0
+                            || (rect.width.max(rect.height) as f32) < *min_drag
+                        {
+                            self.canvas
+                        } else {
+                            rect
+                        }
                     }
                     CropGesture::Move(r) => Rect {
                         x: (r.x as i32 + p.0 - start.0)
@@ -3656,6 +3704,108 @@ fn crop_outside_edges(r: Rect, p: (i32, i32)) -> u8 {
         0
     };
     horizontal | vertical
+}
+
+#[cfg(test)]
+mod full_image_crop_tests {
+    use super::*;
+
+    fn full_image() -> Editor {
+        let full = Rect::full(400, 300);
+        Editor::new(full, Some(full))
+    }
+
+    #[test]
+    fn interior_drag_creates_a_crop_then_the_existing_crop_moves() {
+        let mut editor = full_image();
+        let start = Point::from_tuple((250, 190));
+        assert_eq!(editor.full_image_crop_edges(start, 6.), Some(0));
+        assert!(editor.begin_full_image_crop(start, 6.));
+        assert_eq!(editor.crop_creation_before(), Some(Some(editor.canvas)));
+        editor.pointer_up((50, 40));
+        assert_eq!(
+            editor.crop,
+            Some(Rect::drag((50, 40), (250, 190), 400, 300))
+        );
+
+        let inside = Point::from_tuple((130, 80));
+        assert!(!editor.begin_full_image_crop(inside, 6.));
+        editor.pointer_down_at(inside, 6., false);
+        editor.pointer_up((150, 90));
+        assert_eq!(
+            editor.crop,
+            Some(Rect::drag((70, 50), (270, 200), 400, 300))
+        );
+    }
+
+    #[test]
+    fn click_jitter_and_cancel_keep_the_original_image_and_annotations() {
+        let mut editor = full_image();
+        let start = Point::from_tuple((100, 100));
+        let mut mark = Annotation::new(Tool::Rectangle, start, Style::default());
+        mark.update(Point::from_tuple((160, 130)));
+        editor.document.insert(mark);
+        let revision = editor.document.revision();
+        for end in [(100, 100), (103, 102), (100, 160)] {
+            assert!(editor.begin_full_image_crop(start, 7.5));
+            editor.pointer_up(end);
+            assert_eq!(editor.crop, Some(editor.canvas));
+        }
+        assert!(editor.begin_full_image_crop(start, 7.5));
+        let constrained = editor.constrained_point(Point::from_tuple((170, 110)), true);
+        editor.pointer_move_at(constrained);
+        assert_eq!(
+            editor.crop,
+            Some(Rect::drag((100, 100), (170, 170), 400, 300))
+        );
+        assert!(editor.cancel_gesture());
+        assert_eq!(editor.crop, Some(editor.canvas));
+        assert_eq!(editor.document.revision(), revision);
+        assert_eq!(editor.tool, Tool::Crop);
+    }
+
+    #[test]
+    fn edge_and_corner_drags_keep_the_grab_offset_and_click_does_not_trim() {
+        for (start, end, expected) in [((3, 100), (33, 120), (30, 0)), ((3, 4), (33, 24), (30, 20))]
+        {
+            let mut editor = full_image();
+            let p = Point::from_tuple(start);
+            assert!(editor.begin_full_image_crop(p, 6.));
+            assert_eq!(editor.crop_creation_before(), None);
+            editor.pointer_up(start);
+            assert_eq!(editor.crop, Some(editor.canvas));
+            assert!(editor.begin_full_image_crop(p, 6.));
+            editor.pointer_up(end);
+            assert_eq!(
+                editor.crop,
+                Some(Rect::drag(expected, (400, 300), 400, 300))
+            );
+        }
+    }
+
+    #[test]
+    fn lasso_and_other_tools_are_excluded_and_shared_pointer_down_still_moves() {
+        let mut editor = full_image();
+        let p = Point::from_tuple((100, 100));
+        editor.pointer_down_at(p, 6., false);
+        editor.pointer_up((180, 160));
+        assert_eq!(editor.crop, Some(editor.canvas));
+        editor.select_tool(Tool::Edit);
+        assert!(!editor.begin_full_image_crop(p, 6.));
+        editor.select_tool(Tool::Crop);
+        let mask = crate::crop_mask::Polygon::new(&[
+            p,
+            Point::from_tuple((200, 100)),
+            Point::from_tuple((150, 175)),
+        ])
+        .unwrap();
+        editor.lasso_draft = Some(mask.clone());
+        assert!(!editor.begin_full_image_crop(p, 6.));
+        editor.lasso_draft = None;
+        editor.document.set_crop_mask(Some(mask.clone()));
+        assert!(!editor.begin_full_image_crop(p, 6.));
+        assert_eq!(editor.document.crop_mask, Some(mask));
+    }
 }
 
 #[cfg(test)]

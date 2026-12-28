@@ -301,7 +301,6 @@ impl ClipboardMonitor {
         monitor_on: Arc<AtomicBool>,
         deferred_hidden: Arc<Mutex<HashSet<String>>>,
         text_process_expr: Arc<parking_lot::Mutex<String>>,
-        transform: Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>,
     ) -> Self {
         let stop = Arc::new(monitor_wait::StopSignal::new());
         let stop_flag = stop.clone();
@@ -320,7 +319,6 @@ impl ClipboardMonitor {
                     monitor_on,
                     deferred_hidden,
                     text_process_expr,
-                    transform,
                 )
             })
             .ok();
@@ -496,15 +494,8 @@ pub fn capture_once_with(
     collect_quicker: bool,
     text_process_expr: &str,
 ) -> Option<ClipRecord> {
-    capture_once_with_transform(blobs, ignore_white_space, collect_quicker, text_process_expr,
-        &crate::text_actions::try_transform_clipboard_text)
-}
-
-pub(crate) fn capture_once_with_transform(
-    blobs: &Path, ignore_white_space: bool, collect_quicker: bool, text_process_expr: &str,
-    transform: &dyn Fn(&str, &str) -> Option<String>,
-) -> Option<ClipRecord> {
-    capture_with_transform(blobs, ignore_white_space, collect_quicker, text_process_expr, transform, None)
+    capture_with_transform(blobs, ignore_white_space, collect_quicker, text_process_expr,
+        &crate::text_actions::try_transform_clipboard_text, None)
         .ok().and_then(|(_, item)| item)
 }
 
@@ -1260,7 +1251,6 @@ fn run_monitor(
     monitor_on: Arc<AtomicBool>,
     deferred_hidden: Arc<Mutex<HashSet<String>>>,
     text_process_expr: Arc<parking_lot::Mutex<String>>,
-    transform: Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>,
 ) {
     if is_headless() {
         return;
@@ -1329,7 +1319,7 @@ fn run_monitor(
             ignore_ws.load(Ordering::Relaxed),
             collect_quicker.load(Ordering::Relaxed),
             &expr,
-            transform.as_ref(),
+            &crate::text_actions::try_transform_clipboard_text,
             pending_copy.as_ref(),
             Some(&hub),
             monitor_on.load(Ordering::Relaxed),
@@ -1434,12 +1424,11 @@ fn persist_monitored_capture_with_retry<E: std::fmt::Display>(
                 hub.notify_captured(saved);
                 return;
             }
-            Err(error) => {
-                tracing::warn!(%error, attempt = attempt + 1, "Failed to persist clipboard capture");
-                if attempt + 1 < MONITORED_CAPTURE_SAVE_ATTEMPTS {
-                    sleep(MONITORED_CAPTURE_SAVE_RETRY_DELAY);
-                }
+            Err(error) if attempt + 1 < MONITORED_CAPTURE_SAVE_ATTEMPTS => {
+                tracing::debug!(%error, attempt = attempt + 1, "Retrying clipboard capture save");
+                sleep(MONITORED_CAPTURE_SAVE_RETRY_DELAY);
             }
+            Err(error) => tracing::warn!(%error, attempts = attempt + 1, "Failed to persist clipboard capture"),
         }
     }
     hub.notify_error();

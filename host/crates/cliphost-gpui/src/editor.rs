@@ -43,6 +43,10 @@ mod style;
 mod properties;
 #[path = "editor_content.rs"]
 mod content;
+#[path = "editor_image.rs"]
+mod image_view;
+#[path = "editor_image_preview.rs"]
+mod image_preview;
 
 #[path = "rich_content.rs"]
 pub mod rich_content;
@@ -555,7 +559,8 @@ struct Loaded {
     detail: Value,
     lease: Arc<EditLease>,
     image: Option<PathBuf>,
-    image_size: Option<(u32, u32)>,
+    raster: Option<Arc<image_preview::Preview>>,
+    can_annotate: bool,
     folder_children: Vec<Value>,
 }
 
@@ -806,17 +811,17 @@ pub struct EditorWindow {
     path_subscriptions: Vec<Subscription>,
     file_bulk: String,
     file_bulk_open: bool,
-    path_picker: picker_lease::EditorPickerState,
+    // The file picker and the image handoff share the editor's retirement points.
+    pending_tool: picker_lease::EditorPickerState,
     path_drop: Option<(usize, bool)>,
     path_rebuild_pending: bool,
     scroll: ScrollHandle,
     path_scroll: ScrollHandle,
     image: Option<PathBuf>,
-    image_size: Option<(u32, u32)>,
-    image_scale: Option<f32>,
-    image_pan: (f32, f32),
-    image_drag: Option<Point<Pixels>>,
-    image_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    raster: Option<Arc<image_preview::Preview>>,
+    image_view: image_view::ImageViewport,
+    can_annotate: bool,
+    annotation_error: Option<String>,
     released: bool,
     protection: Option<EditorProtection>,
     exit_waiters: Vec<tokio::sync::oneshot::Sender<Result<(), String>>>,
@@ -1082,7 +1087,7 @@ impl EditorWindow {
                     .requested
                     .as_ref()
                     .is_some_and(|target| target != &self.target),
-            picking: self.path_picker.is_pending(),
+            picking: self.pending_tool.is_pending(),
             composing: self.composing(cx),
             unapplied: self.rich_input.read(cx).unapplied_error().is_some()
                 || unapplied_bulk_paths(self.kind(), &self.file_bulk, &self.draft.file_paths),
@@ -1317,6 +1322,11 @@ impl EditorWindow {
             input.set_paint_clock(paint_metadata.clock.clone(), cx)
         });
         let input_subscriptions = vec![
+            cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() && this.image_view.end_drag() {
+                    cx.notify();
+                }
+            }),
             cx.subscribe_in(
                 &title_input,
                 window,
@@ -1448,17 +1458,16 @@ impl EditorWindow {
             path_subscriptions: Vec::new(),
             file_bulk: String::new(),
             file_bulk_open: false,
-            path_picker: picker_lease::EditorPickerState::default(),
+            pending_tool: picker_lease::EditorPickerState::default(),
             path_drop: None,
             path_rebuild_pending: false,
             scroll: ScrollHandle::new(),
             path_scroll: ScrollHandle::new(),
             image: None,
-            image_size: None,
-            image_scale: None,
-            image_pan: (0., 0.),
-            image_drag: None,
-            image_bounds: Arc::new(Mutex::new(None)),
+            raster: None,
+            image_view: image_view::ImageViewport::default(),
+            can_annotate: false,
+            annotation_error: None,
             released: false,
             protection,
             exit_waiters: Vec::new(),
@@ -1681,7 +1690,7 @@ impl EditorWindow {
         self.selection_follower.loaded(&target);
         // A retired modal still owns the pending slot until its actual reply.
         // Loading another item must not allow a second picker to overlap it.
-        self.path_picker.retire();
+        self.pending_tool.retire();
         // A switch that reaches load has already saved or explicitly discarded
         // the previous draft. Clear that lifecycle even if the new load fails.
         self.rich_input
@@ -1697,10 +1706,12 @@ impl EditorWindow {
         self.folder_children.clear();
         self.draft = DraftSnapshot::default();
         self.image = None;
-        self.image_size = None;
-        self.image_scale = None;
-        self.image_pan = (0., 0.);
-        self.image_drag = None;
+        if let Some(previous) = self.raster.take() {
+            previous.release(window);
+        }
+        self.image_view = image_view::ImageViewport::default();
+        self.can_annotate = false;
+        self.annotation_error = None;
         self.loading = true;
         self.leave = None;
         self.error = None;
@@ -1737,9 +1748,8 @@ impl EditorWindow {
                     } else {
                         None
                     };
-                    let image_size = image
-                        .as_ref()
-                        .and_then(|path| image::image_dimensions(path).ok());
+                    let raster = image.as_deref().and_then(image_preview::Preview::load).map(Arc::new);
+                    let can_annotate = image.is_some() && host.raishot_available();
                     let folder_children = if requested.is_favorite() && detail["isFolder"] == true {
                         host.favor_get_by_ids(&json!({"ids": detail["children"]}))
                             .ok().and_then(|value| value.as_array().cloned()).unwrap_or_default()
@@ -1748,7 +1758,8 @@ impl EditorWindow {
                         detail,
                         lease,
                         image,
-                        image_size,
+                        raster,
+                        can_annotate,
                         folder_children,
                     })
                 })
@@ -1770,7 +1781,8 @@ impl EditorWindow {
                         this.folder_children = loaded.folder_children;
                         this.lease = Some(loaded.lease);
                         this.image = loaded.image;
-                        this.image_size = loaded.image_size;
+                        this.raster = loaded.raster;
+                        this.can_annotate = loaded.can_annotate;
                         this.tab = match this.kind() {
                             "HtmlClipItem" | "QQRichTextItem" => ContentTab::Rich,
                             _ => ContentTab::Body,
@@ -1868,7 +1880,7 @@ impl EditorWindow {
         if !self.target.is_favorite() && self.guard_unapplied(cx) {
             return;
         }
-        self.path_picker.retire();
+        self.pending_tool.retire();
         self.resolve_exit(Err(tr(
             "退出已取消：编辑条目已切换。",
             "Exit cancelled: the edited item changed.",
@@ -1897,7 +1909,7 @@ impl EditorWindow {
             return;
         }
         self.selection_follower.clear();
-        self.path_picker.retire();
+        self.pending_tool.retire();
         self.leave = Some(LeaveRequest::Close(self.edit_version));
         if !self.saving {
             self.save(window, cx);
@@ -1913,7 +1925,7 @@ impl EditorWindow {
             return;
         }
         self.selection_follower.clear();
-        self.path_picker.retire();
+        self.pending_tool.retire();
         self.released = true;
         self.writes.discard(&self.target);
         if let Some(lease) = self.lease.take() {
@@ -1945,7 +1957,7 @@ impl EditorWindow {
                 if (self.edit_version == submitted_version && version == submitted_version)
                     || !self.exit_waiters.is_empty() =>
             {
-                self.path_picker.retire();
+                self.pending_tool.retire();
                 self.released = true;
                 if let Some(lease) = self.lease.take() {
                     lease.release();
@@ -1993,7 +2005,7 @@ impl EditorWindow {
             match self.leave.take() {
                 Some(LeaveRequest::Switch(target)) => self.load(target, window, cx),
                 Some(LeaveRequest::Close(_)) => {
-                    self.path_picker.retire();
+                    self.pending_tool.retire();
                     self.released = true;
                     self.protection = None;
                     self.resolve_exit(Ok(()));
@@ -2177,7 +2189,7 @@ impl EditorWindow {
     }
 
     fn pick_paths(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.path_picker.is_pending()
+        if self.pending_tool.is_pending()
             || self.composing(cx)
             || self.released
             || self.loading
@@ -2198,7 +2210,7 @@ impl EditorWindow {
                 return;
             }
         };
-        let Some(lease) = self.path_picker.begin() else {
+        let Some(lease) = self.pending_tool.begin() else {
             return;
         };
         let generation = self.generation;
@@ -2217,7 +2229,7 @@ impl EditorWindow {
             let _ = this.update_in(cx, |this, window, cx| {
                 // Even a retired reply releases its own pending slot first.
                 // An old or duplicate reply cannot release a newer request.
-                let Some(was_active) = this.path_picker.complete(&lease) else {
+                let Some(was_active) = this.pending_tool.complete(&lease) else {
                     return;
                 };
                 cx.notify();
@@ -2264,6 +2276,11 @@ impl EditorWindow {
             return;
         }
         if self.composing(cx) || event.is_held {
+            return;
+        }
+        if !self.props_open && self.raster.is_some() && self.image_view.shortcut(event) {
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
         if event.keystroke.key == "escape" && event.keystroke.modifiers.number_of_modifiers() == 0 {
@@ -2340,6 +2357,7 @@ impl EditorWindow {
         if properties == self.props_open || self.detail.is_none() || self.loading || self.released
             || self.composing(cx) || self.guard_unapplied(cx) { return; }
         self.props_open = properties;
+        self.image_view.end_drag();
         if !properties {
             if self.tab == ContentTab::Rich {
                 self.rich_input.update(cx, |input, cx| input.focus_first(window, cx));
@@ -2366,16 +2384,9 @@ impl EditorWindow {
 
 }
 
-fn zoom_image_pan(pan: (f32, f32), anchor: (f32, f32), ratio: f32) -> (f32, f32) {
-    (
-        anchor.0 - (anchor.0 - pan.0) * ratio,
-        anchor.1 - (anchor.1 - pan.1) * ratio,
-    )
-}
-
 impl Drop for EditorWindow {
     fn drop(&mut self) {
-        self.path_picker.retire();
+        self.pending_tool.retire();
         self.resolve_exit(Err(
             "Editor was destroyed before save/close completed.".into()
         ));
@@ -2439,7 +2450,7 @@ impl Render for EditorWindow {
 
         let page = if self.props_open {
             self.properties_view.update(cx, |view, cx| {
-                view.sync(self.detail.as_ref(), favorite, &self.draft, self.image_size,
+                view.sync(self.detail.as_ref(), favorite, &self.draft, self.raster.as_ref().map(|image| image.dimensions),
                     &tokens, self.dark, window, cx);
             });
             rsx! {
@@ -2918,15 +2929,6 @@ mod tests {
         assert_eq!(reorder_file_path(&mut paths, 9, 0, true), None);
     }
 
-    #[test]
-    fn image_zoom_keeps_the_pointer_on_the_same_pixel() {
-        let pan = (20., -10.);
-        let anchor = (80., 30.);
-        let adjusted = zoom_image_pan(pan, anchor, 2.);
-        assert_eq!(adjusted, (-40., -50.));
-        assert_eq!((anchor.0 - adjusted.0) / 2., anchor.0 - pan.0);
-        assert_eq!((anchor.1 - adjusted.1) / 2., anchor.1 - pan.1);
-    }
     #[test]
     fn exit_barrier_waits_for_final_write_and_reports_failures() {
         let original = json!({"id":"a", "kind":"TextClipItem", "bodyText":"old", "revision":"r1"});

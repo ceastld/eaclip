@@ -37,6 +37,43 @@ impl Render for Owner {
 }
 
 fn sample(scenario: &str) -> (Vec<MenuEntry>, HistoryMenuContext, Vec<HistoryMenuPeer>) {
+    let peers = [
+        ("fixture-desktop", "办公室电脑", "desktop", true),
+        ("fixture-laptop", "我的笔记本", "laptop", true),
+        ("fixture-phone", "手机", "phone", false),
+    ]
+    .into_iter()
+    .map(|(id, name, icon, online)| HistoryMenuPeer {
+        id: id.into(),
+        name: name.into(),
+        icon: icon.into(),
+        online,
+        paired: true,
+    })
+    .collect();
+    if matches!(scenario, "image" | "images") {
+        use crate::view::history_context_menu;
+        use cliphost_core::{dto::clip_to_dto, model::ClipRecord};
+        let [first, second] = ["A", "B"].map(|name| {
+            let mut image = clip_to_dto(&ClipRecord::new_text(name, "fixture"), None);
+            image.kind = "ImageClipItem".into();
+            image
+        });
+        let both = [&first, &second];
+        let items = &both[..if scenario == "image" { 1 } else { 2 }];
+        return (
+            history_context_menu::entries(
+                items,
+                items.len(),
+                (false, false),
+                true,
+                &Value::Null,
+                true,
+            ),
+            history_context_menu::context(items, items.len()),
+            peers,
+        );
+    }
     let batch = matches!(scenario, "batch" | "devices");
     let files = scenario == "files";
     let mut entries = vec![
@@ -101,20 +138,6 @@ fn sample(scenario: &str) -> (Vec<MenuEntry>, HistoryMenuContext, Vec<HistoryMen
         .into(),
         count: if batch { 3 } else { 1 },
     };
-    let peers = [
-        ("fixture-desktop", "办公室电脑", "desktop", true),
-        ("fixture-laptop", "我的笔记本", "laptop", true),
-        ("fixture-phone", "手机", "phone", false),
-    ]
-    .into_iter()
-    .map(|(id, name, icon, online)| HistoryMenuPeer {
-        id: id.into(),
-        name: name.into(),
-        icon: icon.into(),
-        online,
-        paired: true,
-    })
-    .collect();
     (entries, context, peers)
 }
 
@@ -130,13 +153,47 @@ fn write_report(path: &Path, report: &Value) -> anyhow::Result<()> {
     Ok(())
 }
 
+// Exercise the popup's own key handler without injecting system input or
+// selecting a command. Leave the first image tool active for the capture.
+fn open_image_tools(
+    view: &mut ContextMenuPopup,
+    window: &mut Window,
+    cx: &mut Context<ContextMenuPopup>,
+) -> anyhow::Result<()> {
+    use super::Target::{Action, Child, LanArrow};
+    for (key, expected) in [
+        ("end", Action("more-actions")),
+        ("enter", Child("reveal-file")),
+        ("end", Child("reveal-folder")),
+        ("escape", Action("more-actions")),
+        ("up", LanArrow),
+        ("up", Action("lan-share")),
+        ("up", Action("image-tools")),
+        ("space", Child("image-pdf")),
+        ("down", Child("image-batch")),
+        ("left", Action("image-tools")),
+        ("right", Child("image-pdf")),
+    ] {
+        ensure!(view.history_key(key, window, cx), "Unhandled key {key}");
+        let history = view.history.as_ref().context("Popup disappeared")?;
+        ensure!(
+            history.active.as_ref() == Some(&expected)
+                && history.submenu.is_some() == expected.is_child(),
+            "{key} expected {expected:?}, got {:?} in {:?}",
+            history.active,
+            history.submenu
+        );
+    }
+    Ok(())
+}
+
 pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
     let (mut output, mut theme, mut scenario, mut exit_after) =
         (None, String::from("dark"), String::from("text"), 5_000u64);
     let mut args = arguments.into_iter();
     while let Some(key) = args.next() {
         if matches!(key.as_str(), "-h" | "--help") {
-            println!("history_context_menu_visual --output FRESH_ABSOLUTE_REPO_TMP_DIRECTORY [--theme dark|light] [--scenario text|files|batch|devices|left|narrow] [--exit-after-ms 1000..60000]");
+            println!("history_context_menu_visual --output FRESH_ABSOLUTE_REPO_TMP_DIRECTORY [--theme dark|light] [--scenario text|files|batch|image|images|devices|left|narrow] [--exit-after-ms 1000..60000]");
             return Ok(());
         }
         let value = args
@@ -150,7 +207,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
             }
             "--scenario" => {
                 ensure!(
-                    ["text", "files", "batch", "devices", "left", "narrow"]
+                    ["text", "files", "batch", "image", "images", "devices", "left", "narrow"]
                         .contains(&value.as_str()),
                     "Invalid scenario"
                 );
@@ -251,7 +308,10 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
             };
             let (entries, context, peers) = sample(&scenario);
             let groups = Groups::new(entries);
-            let layout = Layout::place(anchor, work, scale, groups.height(super::model::ROOT_WIDTH, context.count > 1), peers.len());
+            if scenario == "images" && cfg!(feature = "fusion") {
+                ensure!(groups.submenus.contains_key("image-tools"), "Image tools submenu missing");
+            }
+            let layout = Layout::place(anchor, work, scale, groups.height(super::model::ROOT_WIDTH, context.count > 1), groups.max_child_height(peers.len()));
             let finish_host = host.clone(); let finish_report = report_path.clone();
             let finish: HistorySelectHandler = Rc::new(move |lease, selection, cx| {
                 finish_host.release_native_context_menu(lease);
@@ -278,7 +338,14 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
         }};
         cx.spawn(async move |cx| {
             let started = Instant::now(); let mut ever_foreground = false; let mut foreground_changed = false; let mut capture = None;
-            let hold_child = matches!(scenario.as_str(), "devices" | "left" | "narrow");
+            let held = match scenario.as_str() {
+                "image" => Some("image-tools"),
+                "images" if cfg!(feature = "fusion") => Some("image-tools"),
+                "devices" | "left" | "narrow" => Some("lan-share"),
+                _ => None,
+            };
+            let hold_child = held.is_some();
+            let mut verified_navigation = false;
             loop {
                 Timer::after(Duration::from_millis(80)).await;
                 let elapsed = started.elapsed();
@@ -287,32 +354,44 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
                     let after = unsafe { GetForegroundWindow().0 as usize };
                     ever_foreground |= after == hwnd.0 as usize;
                     foreground_changed |= after != before;
-                    // Wait for the real LAN row canvas before placing the child.
+                    // Wait for the real trigger row canvas before placing the child.
                     // This avoids capturing a top-aligned provisional child while
                     // the report already reflects its later measured row position.
-                    let open_child = hold_child && view.history.as_ref().is_some_and(|history| {
-                        !history.devices && history.row_bounds.borrow().contains_key("lan-row")
-                    });
-                    if open_child { view.history_devices(true, false, window, cx); }
+                    if let Some(key) = held {
+                        if view.history.as_ref().is_some_and(|history| {
+                            (history.submenu != Some(key) || (scenario == "images" && !verified_navigation))
+                                && history.trigger_rect(key).is_some()
+                        }) {
+                            if scenario == "images" {
+                                if view.history.as_ref().is_some_and(|history| history.submenu.is_some()) {
+                                    view.history_submenu(None, true, window, cx);
+                                }
+                                open_image_tools(view, window, cx)?;
+                                verified_navigation = true;
+                            } else {
+                                view.history_submenu(Some(key), false, window, cx);
+                            }
+                        }
+                    }
                     let history = view.history.as_mut().context("Fixture history state disappeared")?;
                     // Static child scenes deliberately freeze the production leave timer,
                     // rather than moving the user's pointer into the menu.
                     if hold_child { history.outside_since = None; }
                     let child_painted = !hold_child || history.card_regions.borrow().contains_key(&1);
+                    if held == Some("image-tools") && elapsed >= Duration::from_millis(exit_after) {
+                        ensure!((scenario == "image" || verified_navigation) && child_painted, "Image submenu did not finish opening");
+                    }
                     if capture.is_none() && child_painted && elapsed >= Duration::from_millis(640) {
                         capture = Some(capture_window(hwnd, &capture_path).unwrap_or_else(|error| json!({"method":"PrintWindow","success":false,"error":format!("{error:#}")})));
                     }
                     let cards: Vec<_> = history.card_regions.borrow().iter().map(|(index, rect)| json!({"index":index,"rectDip":rect})).collect();
                     let rows: Vec<_> = history.row_bounds.borrow().iter().map(|(key, rect)| json!({"key":key,"rectDip":rect})).collect();
-                    let child = history.devices.then(|| {
-                        let row_top = history.row_bounds.borrow().get("lan-row").map(|rect| rect.1).unwrap_or(history.layout.root.1);
-                        history.layout.devices(row_top)
-                    });
-                    Ok(json!({"pid":std::process::id(),"title":"ClipHost · history context menu isolated fixture",
+                    let child = history.submenu.map(|key| history.child_rect(key));
+                    let mut report = json!({"pid":std::process::id(),"title":"ClipHost · history context menu isolated fixture",
                         "popupHwnd":hwnd.0 as usize,"ownerHwnd":history.host.host_hwnd(),"lease":lease,
                         "theme":if view.dark {"dark"} else {"light"},"scenario":scenario,"rectPx":history.layout.window,
                         "workAreaPx":work,"scale":history.layout.scale,"rootRectDip":history.layout.root,
-                        "childRectDip":child,"childOpen":history.devices,"childHold":hold_child,"opensLeft":history.layout.opens_left,
+                        "childRectDip":child,"childOpen":child.is_some(),"childHold":hold_child,"opensLeft":history.layout.opens_left,
                         "cards":cards,"rowBounds":rows,"region":window_region(hwnd,history.layout.window),
                         "sourceCount":history.context.count,"peerCount":history.peers.len(),
                         "peers":history.peers.iter().map(|peer|json!({"id":peer.id,"name":peer.name,"online":peer.online,"paired":peer.paired})).collect::<Vec<_>>(),
@@ -320,7 +399,10 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
                         "foregroundBefore":before,"foregroundAfter":after,"foregroundUnchanged":!foreground_changed,"foregroundPollMs":80,
                         "everForeground":ever_foreground,"aborted":ever_foreground,"complete":elapsed>=Duration::from_millis(exit_after)||ever_foreground,"elapsedMs":elapsed.as_millis(),
                         "capture":capture,"headless":false,"coreOpenedHeadless":true,"nativeHostStarted":false,
-                        "globalInputInjected":false,"hooksStarted":false,"clipboardCaptureStarted":false,"networkListenerStarted":false,"actionsExecuted":0}))
+                        "globalInputInjected":false,"hooksStarted":false,"clipboardCaptureStarted":false,"networkListenerStarted":false,"actionsExecuted":0});
+                    report["childKey"] = json!(history.submenu);
+                    report["keyboardRoundTrip"] = json!(verified_navigation);
+                    Ok(report)
                 });
                 match report {
                     Ok(Ok(report)) => {

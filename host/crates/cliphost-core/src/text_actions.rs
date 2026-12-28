@@ -311,6 +311,11 @@ fn summary(data: &Value, type_name: &str, type_label: &str) -> String {
     }
 }
 
+pub(crate) fn is_quicker_action(action: &Value) -> bool {
+    normalize_type(action.get("Type").or_else(|| action.get("type")).unwrap_or(&Value::Null))
+        == "QuickerAction"
+}
+
 pub fn needs_input(action: &Value) -> bool {
     let type_name = normalize_type(
         action
@@ -383,8 +388,8 @@ pub(crate) fn apply_with_runners(
     }
 }
 
-/// C# `ClipHostQuickerZExpressionService.TryTransformText` + `TextClipItem.PreProcess`.
-/// Local-only fallback. Failed/empty/non-string results preserve the original text.
+/// Clipboard capture always evaluates locally, even with a connected action plugin.
+/// Unsupported rules and empty or non-string results leave the original text intact.
 pub fn try_transform_clipboard_text(text: &str, expression: &str) -> Option<String> {
     if expression.trim().is_empty() {
         return None;
@@ -612,9 +617,12 @@ mod tests {
         let quicker = apply(
             &json!({ "Type": "QuickerAction", "Data": { "Id": "act-1" } }),
             "keep-me",
-        )
-        .unwrap();
-        assert_eq!(quicker, "keep-me");
+        );
+        if cfg!(windows) {
+            assert_eq!(quicker.unwrap(), "keep-me");
+        } else {
+            assert!(quicker.unwrap_err().contains("Windows"));
+        }
         let empty_id = apply(
             &json!({ "Type": "QuickerAction", "Data": { "Id": "" } }),
             "keep-me",

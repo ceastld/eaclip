@@ -1,5 +1,16 @@
-//! C# `QuickerActionRpcForwarder` URI fallback (`quicker:runaction:{id}?{params}`).
-//! ClipHost starts without Quicker; ShellExecute of the protocol handler is optional, same as C#.
+//! Quicker favorite records and local menu templates are portable.
+//! Running an external action (including the URI fallback) is Windows only.
+
+pub(crate) fn require_windows() -> Result<(), String> {
+    if cfg!(windows) {
+        Ok(())
+    } else {
+        Err(crate::i18n::tr(
+            "仅 Windows 支持运行 Quicker 动作。",
+            "Running Quicker actions is supported on Windows only.",
+        ).into())
+    }
+}
 
 /// Practical ShellExecute URI size; keep action id intact and trim oversized clipboard summaries.
 pub const MAX_URI_PARAM_LENGTH: usize = 1800;
@@ -154,7 +165,8 @@ pub fn menu_action_template(action_id: &str, execute_param: &str) -> Option<Menu
     }
 }
 
-/// Success means Windows accepted the protocol launch; the URI handler cannot report action completion.
+/// Windows only. Success means Windows accepted the protocol launch, not that
+/// the action completed. Other platforms return an error without opening a URI.
 pub fn try_run_quicker_action(action_id: &str, quicker_in_params: &str) -> Result<String, String> {
     run_with_launcher(action_id, quicker_in_params, crate::shell_open::open)
 }
@@ -166,6 +178,7 @@ pub(crate) fn run_with_launcher(
 ) -> Result<String, String> {
     let uri = build_run_action_uri(action_id, quicker_in_params)
         .ok_or_else(|| "未设置 Quicker 动作 ID。".to_string())?;
+    require_windows()?;
     launch(&uri)?;
     Ok(uri)
 }
@@ -173,6 +186,18 @@ pub(crate) fn run_with_launcher(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_quicker_launch_is_unavailable() {
+        let id = action_id_from_payload(r#"{"Id":"local-id","Title":"示例"}"#).unwrap();
+        assert_eq!(id, "local-id");
+        assert_eq!(payload_menu_action_template(MENU_TEXT, ""), Some(MenuActionTemplate::Text));
+        let error = run_with_launcher(&id, "参数", |_| panic!("unexpected URI launch")).unwrap_err();
+        assert!(error.contains("Windows"));
+        assert_eq!(try_run_quicker_action(&id, "").unwrap_err(), error);
+        assert_eq!(crate::shell_open::open("QuIcKeR:runaction:local-id").unwrap_err(), error);
+    }
 
     #[test]
     fn quicker_wire_v2_presentation_and_source_metadata_match_actionitem2() {

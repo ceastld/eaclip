@@ -126,6 +126,40 @@ fn default_all() -> String {
     "all".into()
 }
 
+/// Presentation only. The saved category names, order and filters stay intact.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "String")]
+pub enum ClipListTabMode {
+    #[default]
+    Default,
+    IconText,
+    Icons,
+}
+
+impl ClipListTabMode {
+    pub fn parse(value: &str) -> Self {
+        let value = value.trim();
+        [Self::IconText, Self::Icons]
+            .into_iter()
+            .find(|mode| mode.as_str().eq_ignore_ascii_case(value))
+            .unwrap_or_default()
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::IconText => "iconText",
+            Self::Icons => "icons",
+        }
+    }
+}
+
+impl From<String> for ClipListTabMode {
+    fn from(value: String) -> Self {
+        Self::parse(&value)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ClipConfigDto {
@@ -143,11 +177,15 @@ pub struct ClipConfigDto {
     pub ui_language: String,
     pub clip_list_execute_mode: i32,
     pub clip_list_separate_pinned_ui: bool,
+    pub clip_list_tab_mode: ClipListTabMode,
     pub clip_list_phrase_column: bool,
     pub clip_list_phrase_folder_id: Option<String>,
     pub auto_sort_after_paste: Option<bool>,
     pub clip_list_image_hover_preview_enabled: bool,
     pub clip_list_image_preview_max_height_px: i32,
+    /// Overrides keyed by history action ID. Missing tools use their built-in placement.
+    #[serde(default, alias = "ImageMenu")]
+    pub image_menu: serde_json::Map<String, Value>,
     pub clip_list_font_size_px: i32,
     pub clip_list_layout_density: String,
     pub clip_list_display_mode: String,
@@ -306,11 +344,13 @@ impl Default for ClipConfigDto {
             ui_language: "system".into(),
             clip_list_execute_mode: 1,
             clip_list_separate_pinned_ui: false,
+            clip_list_tab_mode: ClipListTabMode::default(),
             clip_list_phrase_column: false,
             clip_list_phrase_folder_id: None,
             auto_sort_after_paste: Some(false),
             clip_list_image_hover_preview_enabled: false,
             clip_list_image_preview_max_height_px: 160,
+            image_menu: Default::default(),
             clip_list_font_size_px: Self::DEFAULT_LIST_FONT_SIZE_PX,
             clip_list_layout_density: "compact".into(),
             clip_list_display_mode: "standard".into(),

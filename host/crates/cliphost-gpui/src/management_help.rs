@@ -5,6 +5,9 @@ use crate::settings::{onboarding, settings_widgets as widgets};
 use gpui::{img, Div, FocusHandle, KeyDownEvent, Stateful};
 
 pub(crate) const CHANGELOG_URL: &str = "https://clip.alinko.cc/docs/changelog/";
+pub(crate) const PROJECT_URL: &str = "https://github.com/ceastld/eaclip";
+pub(crate) const FEEDBACK_URL: &str = "https://github.com/ceastld/eaclip/issues";
+pub(crate) const SITE_URL: &str = "https://clip.alinko.cc/";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,13 +28,13 @@ enum Action {
 use Action::*;
 use Panel::*;
 
-const PROJECT: Action = Link("https://github.com/ceastld/eaclip");
+const PROJECT: Action = Link(PROJECT_URL);
 const HISTORY: Action = Link(CHANGELOG_URL);
 const DOCS: Action = Link("https://clip.alinko.cc/docs/");
 const KEYS: Action = Link("https://clip.alinko.cc/docs/hotkeys/");
 const FAQ: Action = Link("https://clip.alinko.cc/docs/faq/");
-const FEEDBACK: Action = Link("https://github.com/ceastld/eaclip/issues");
-const SITE: Action = Link("https://clip.alinko.cc/");
+const FEEDBACK: Action = Link(FEEDBACK_URL);
+const SITE: Action = Link(SITE_URL);
 const COMMANDS_DOC: Action = Link("https://www.wolai.com/rU43LqAXtZ8xDBNHxtKGni");
 const AUTHOR: Action = Link("https://getquicker.net/User/Actions/113342-Cea");
 const EMAIL: Action = Link("mailto:1950946176@qq.com");
@@ -83,7 +86,7 @@ impl HelpState {
     }
 }
 
-fn version_info() -> String {
+pub(crate) fn version_info() -> String {
     let build = if cfg!(debug_assertions) {
         "Debug"
     } else {

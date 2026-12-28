@@ -59,6 +59,42 @@ async fn close(responding: tokio::task::JoinHandle<()>, serving: tokio::task::Jo
 }
 
 #[test]
+fn capture_trims_only_ascii_quotes_locally_without_a_callback() {
+    for rule in [
+        r#"$={text}.Trim(new []{'"'}); "#,
+        r#"$={text}.Trim('"')"#,
+        r#"$= {text}.Trim( '\"' );"#,
+        r#"$={text}.Trim(new char[] { '\"' })"#,
+    ] {
+        for (input, expected) in [
+            ("\"\"C:\\测试 目录\\a.txt\"\"", "C:\\测试 目录\\a.txt"),
+            ("\"a\"b\r\nc\"😀\"", "a\"b\r\nc\"😀"),
+            (" \"a\" ", " \"a\" "),
+            ("\" a \"", " a "),
+            ("“正文”", "“正文”"),
+            ("\"单边", "单边"),
+        ] {
+            assert_eq!(expression::local(rule, &json!({"text":input})), Some(json!(expected)));
+            assert_eq!(crate::text_actions::try_transform_clipboard_text(input, rule).as_deref(), Some(expected));
+        }
+        // 空结果仍按剪贴板原约定保留输入。
+        assert_eq!(crate::text_actions::try_transform_clipboard_text("\"\"", rule), None);
+        assert!(expression::local(rule, &json!({"text":false})).is_none());
+        assert!(expression::local(rule, &json!({})).is_none());
+    }
+    for other in [
+        r#"$={text}.Trim()"#,
+        r#"$={text}.Trim(new []{'"', ' '})"#,
+        r#"$={text}.Trim(' ')"#,
+        r#"$={text}.Trim('"').ToLower()"#,
+        r#"$={text}.Trim('"'); Other()"#,
+        r#"$={other}.Trim('"')"#,
+    ] {
+        assert!(expression::local(other, &json!({"text":"\"A\""})).is_none());
+    }
+}
+
+#[test]
 fn expression_local_values_keep_offline_text_actions_usable() {
     let registry = crate::quicker_rpc::Registry::default();
     let params = expression::text_params("甲\r\n\n beta \r尾");
@@ -134,27 +170,32 @@ async fn expression_failures_stop_text_action_before_output() {
 }
 
 #[tokio::test]
-async fn expression_capture_preprocess_preserves_original_on_unusable_results() {
+async fn expression_capture_preprocess_stays_local_with_connected_peer() {
     let (_dir, host, peer, responding, serving) = fixture().await;
     let testing = host.clone();
     tokio::task::spawn_blocking(move || {
-        testing.inner.lock().config.text_process_expression = "$={text}.ToUpper()".into();
         testing.config_update(&json!({"showCopyMessage":false})).unwrap();
         let _snapshot = crate::clipboard::install_test_snapshot(ClipboardSnapshot {
             text: Some("original".into()), ..ClipboardSnapshot::default()
         });
-        for (result, expected) in [(Ok(json!("\"PROCESSED\"")), "PROCESSED"),
-            (Ok(json!("\"\"")), "original"), (Ok(json!("42")), "original"),
-            (Ok(Value::Null), "original"), (Err("failed".into()), "original")] {
-            *peer.result.lock() = result;
+        assert!(testing.quicker_rpc.select().is_some());
+        for (rule, expected) in [
+            ("$={text}.ToUpper()", "original"),
+            ("$=\"\"", "original"),
+            ("$=42", "original"),
+            ("$${text}!", "original!"),
+        ] {
+            testing.inner.lock().config.text_process_expression = rule.into();
             let captured = testing.handle_clipboard().unwrap();
             let item = testing.inner.lock().store.lock().get_clip(captured["id"].as_str().unwrap()).unwrap();
             assert_eq!(item.body_text.as_deref(), Some(expected));
             assert_eq!(item.content_hash, crate::model::hash_text(expected));
-            let calls = peer.calls.lock();
-            let params: Value = serde_json::from_str(calls.last().unwrap()["ParametersJson"].as_str().unwrap()).unwrap();
-            assert_eq!(params, json!({"text":"original"}));
         }
+        // Long text takes the generic clipboard-to-favorite conversion path.
+        testing.inner.lock().config.text_process_expression = "$={text}.ToUpper()".into();
+        let snapshot = ClipboardSnapshot { text: Some("x".repeat(10 * 1024)), ..Default::default() };
+        assert_eq!(testing.favor_from_snapshot(&json!({}), snapshot).unwrap()["count"], 1);
+        assert!(peer.calls.lock().is_empty(), "clipboard content must never go to the plugin");
     }).await.unwrap();
     close(responding, serving).await;
 }

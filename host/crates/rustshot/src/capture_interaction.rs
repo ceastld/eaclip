@@ -301,6 +301,27 @@ fn control_preview_wheel_notches(
     (!has_crop).then(|| notches(event, settings))
 }
 
+// 图片画布和其上的只读识别结果使用同一套缩放手势。Shift 组合仍留给工具参数。
+fn image_zoom_requested(editor: &Editor, modifiers: gpui::Modifiers) -> bool {
+    modifiers.alt
+        || (crate::host_shortcuts::control(modifiers) && !modifiers.shift)
+        || (editor.tool == Tool::Edit
+            && editor.selected_ids().is_empty()
+            && editor.text_draft.is_none())
+}
+
+fn image_zoom_factor(editor: &Editor, steps: f32) -> Option<f32> {
+    if editor.is_dragging()
+        || editor.has_pending_drawing()
+        || editor.text_draft.is_some()
+        || !steps.is_finite()
+        || steps == 0.
+    {
+        return None;
+    }
+    Some(1.1_f32.powf(steps))
+}
+
 impl CaptureView {
     pub(crate) fn screenshot_toolbar_menu_overlay(
         &self,
@@ -399,52 +420,56 @@ impl CaptureView {
             cx.stop_propagation();
         }
 
-        // 结果层保留时图片仍可缩放；此专用门不放开底层参数滚轮。
+        // 已认领的缩放不能穿透到画笔、选中对象或裁剪参数。长截图和贴图各自处理。
         if !self.pin_mode
             && self.image_canvas.is_some()
-            && self.recognition_result.is_some()
-            && (e.modifiers.alt
-                || (self.editor.tool == Tool::Edit
-                    && self.editor.selected_ids().is_empty()
-                    && self.editor.text_draft.is_none()))
+            && self.editor.long_clip().is_none()
+            && image_zoom_requested(&self.editor, e.modifiers)
         {
             cx.stop_propagation();
             self.wheel_input.reset();
-            if !self.saving
-                && !self.processing
-                && !self.pin_handoff_pending
-                && self.toolbar_panel == ToolbarPanel::None
-                && self.toolbar_drag.is_none()
-                && self.flyout.open().is_none()
-                && self.result_editor.is_none()
-                && self.input.marked.is_none()
-                && !self.text_composing()
-                && !self.watermark_input_focused
-                && self.inline_ocr_interaction_idle()
-                && !self.editor.is_dragging()
-                && !self.editor.has_pending_drawing()
-                && self.editor.text_draft.is_none()
-                && !self.ocr_overlay_dragging()
-                && self.pointer_down_start.is_none()
-                && self.input.drag_anchor.is_none()
-                && window.is_window_active()
-                && self.focus.is_focused(window)
-                && unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() }
-                    .0
-                    .is_null()
+            let steps = notches(e, self.wheel_settings);
+            let Some(factor) = image_zoom_factor(&self.editor, steps) else {
+                return;
+            };
+            if self.saving
+                || self.processing
+                || self.pin_handoff_pending
+                || self.toolbar_panel != ToolbarPanel::None
+                || self.toolbar_drag.is_some()
+                || self.flyout.open().is_some()
+                || self.result_editor.is_some()
+                || self.input.marked.is_some()
+                || self.watermark_input_focused
+                || !self.inline_ocr_interaction_idle()
+                || self.ocr_overlay_dragging()
+                || self.result_selection_dragging(self.result_selection_generation())
+                || self.pointer_down_start.is_some()
+                || self.input.drag_anchor.is_some()
             {
-                let zoom = self
-                    .image_canvas
-                    .as_ref()
-                    .expect("图片宿主已核验")
-                    .viewport
-                    .zoom
-                    * 1.1_f32.powf(notches(e, self.wheel_settings));
-                self.zoom_image(
-                    zoom,
-                    crate::image_editor::client_point(e.position, window),
-                    cx,
-                );
+                return;
+            }
+            // 结果层只允许当前焦点窗口在没有原生捕获时改变投影，不转移选字归属。
+            if self.recognition_result.is_some()
+                && (!window.is_window_active()
+                    || !self.focus.is_focused(window)
+                    || !unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() }
+                        .0
+                        .is_null())
+            {
+                return;
+            }
+            let zoom = self.canvas_viewport(window).zoom * factor;
+            self.zoom_image(
+                zoom,
+                crate::image_editor::client_point(e.position, window),
+                window,
+                cx,
+            );
+            if self.recognition_result.is_none() {
+                self.pointer_sample = self.world_point(e.position, window);
+                self.pointer = self.physical(e.position, window);
+                self.invalidate_control_hover();
             }
             return;
         }
@@ -471,28 +496,6 @@ impl CaptureView {
         }
         if control_notches.is_some_and(|notches| self.navigate_control_selection(notches, cx)) {
             self.wheel_input.reset();
-            cx.stop_propagation();
-            return;
-        }
-        if !self.pin_mode
-            && self.image_canvas.is_some()
-            && (e.modifiers.alt
-                || (self.editor.tool == crate::annotation::Tool::Edit
-                    && self.editor.selected_ids().is_empty()
-                    && self.editor.text_draft.is_none()))
-        {
-            if !self.editor.is_dragging()
-                && !self.editor.has_pending_drawing()
-                && self.image_canvas.as_ref().is_none_or(|s| s.pan.is_none())
-            {
-                let zoom = self.image_canvas.as_ref().unwrap().viewport.zoom
-                    * 1.1_f32.powf(notches(e, self.wheel_settings));
-                self.zoom_image(
-                    zoom,
-                    crate::image_editor::client_point(e.position, window),
-                    cx,
-                );
-            }
             cx.stop_propagation();
             return;
         }
@@ -646,6 +649,14 @@ impl CaptureView {
         if self.smart_mode() && !self.editor.is_changing_crop() {
             return Hover::Crosshair;
         }
+        if self.standalone_image() {
+            if let Some(edges) = self
+                .editor
+                .full_image_crop_edges(self.pointer_sample, tolerance)
+            {
+                return Hover::edges(edges);
+            }
+        }
         if self.image_canvas.is_some() {
             self.editor.hover_at(self.pointer_sample, tolerance)
         } else {
@@ -658,6 +669,13 @@ impl CaptureView {
         ui_scale: f32,
         modifiers: gpui::Modifiers,
     ) -> CursorStyle {
+        if self
+            .image_canvas
+            .as_ref()
+            .is_some_and(|state| state.pan.is_some())
+        {
+            return CursorStyle::ClosedHand;
+        }
         if self.screenshot_toolbar_menu.presentation().is_some() {
             return CursorStyle::Arrow;
         }
@@ -698,7 +716,77 @@ impl CaptureView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{point, px};
+    use crate::{annotation::Point, geometry::Rect};
+    use gpui::{point, px, Modifiers};
+
+    #[test]
+    fn image_wheel_zooms_in_edit_mode_and_keeps_tool_parameters_without_a_modifier() {
+        let full = Rect::full(400, 300);
+        let mut editor = Editor::new(full, Some(full));
+        let plain = Modifiers::default();
+        let ctrl = Modifiers {
+            control: true,
+            ..plain
+        };
+        let alt = Modifiers { alt: true, ..plain };
+        editor.select_tool(Tool::Edit);
+        assert!(image_zoom_requested(&editor, plain));
+        for tool in [Tool::Crop, Tool::Pen, Tool::MosaicBrush, Tool::Rectangle] {
+            editor.select_tool(tool);
+            assert!(!image_zoom_requested(&editor, plain));
+            assert!(editor.wheel_parameter(false, false).is_some());
+            assert!(image_zoom_requested(&editor, ctrl));
+            assert!(image_zoom_requested(&editor, alt));
+            assert!(!image_zoom_requested(
+                &editor,
+                Modifiers {
+                    shift: true,
+                    ..ctrl
+                }
+            ));
+        }
+        editor.pointer_down((30, 40), 4.);
+        editor.pointer_up((100, 110));
+        editor.select_tool(Tool::Edit);
+        editor.select_all_objects();
+        assert_eq!(editor.selected_ids().len(), 1);
+        assert!(!image_zoom_requested(&editor, plain));
+        assert!(image_zoom_requested(&editor, ctrl));
+        assert!(image_zoom_requested(&editor, alt));
+    }
+
+    #[test]
+    fn image_wheel_preserves_direction_and_never_commits_a_draft() {
+        let full = Rect::full(400, 300);
+        let mut editor = Editor::new(full, Some(full));
+        let up = ScrollWheelEvent {
+            delta: ScrollDelta::Lines(point(0., 3.)),
+            ..Default::default()
+        };
+        let down = ScrollWheelEvent {
+            delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
+            ..Default::default()
+        };
+        let factor = |event| image_zoom_factor(&editor, notches(event, (3., 3.))).unwrap();
+        assert!(factor(&up) > 1. && factor(&down) < 1.);
+        assert!((factor(&up) * factor(&down) - 1.).abs() < 1e-6);
+        assert!(image_zoom_factor(&editor, 0.).is_none());
+        assert!(image_zoom_factor(&editor, f32::NAN).is_none());
+        editor.select_tool(Tool::Rectangle);
+        editor.pointer_down((30, 40), 4.);
+        assert!(image_zoom_factor(&editor, 1.).is_none());
+        assert!(editor.cancel_gesture());
+        editor.select_tool(Tool::Polyline);
+        editor.pointer_down((30, 40), 4.);
+        editor.pointer_up((30, 40));
+        assert!(image_zoom_factor(&editor, 1.).is_none());
+        assert!(editor.cancel_gesture());
+        editor.select_tool(Tool::Text);
+        editor.begin_text(None, Point { x: 30., y: 40. });
+        assert!(image_zoom_factor(&editor, 1.).is_none());
+        assert!(editor.text_draft.is_some() && !editor.document.can_undo());
+    }
+
     #[test]
     fn windows_scroll_settings_and_shift_axis_preserve_notches() {
         let mut event = ScrollWheelEvent {

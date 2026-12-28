@@ -526,13 +526,7 @@ impl ImageCollageView {
         let Some(activity) = self.begin(ActivityKind::PickSave) else {
             return;
         };
-        let directory = self
-            .paths
-            .first()
-            .and_then(|path| path.parent())
-            .map(PathBuf::from)
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("."));
+        let directory = super::save_directory(self.paths.first().map(PathBuf::as_path));
         let name = format!(
             "{}.{}",
             tr!("拼接结果", "Collage"),

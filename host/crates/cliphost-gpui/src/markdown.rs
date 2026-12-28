@@ -64,8 +64,8 @@ impl MarkdownView {
             render
                 .blocks(&self.document.blocks)
                 .id(("markdown-content", self.revision))
-                .text_size(px(12.0))
-                .line_height(relative(1.5))
+                .text_size(px(12.5))
+                .line_height(relative(1.6))
                 .text_color(render.palette.text),
         )
     }
@@ -88,7 +88,14 @@ impl MarkdownRender<'_> {
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .children(blocks.iter().map(|block| self.block(block)))
+            .children(blocks.iter().enumerate().map(|(index, block)| {
+                let content = self.block(block);
+                if index > 0 && matches!(block, Block::Heading(..)) {
+                    div().pt(px(8.0)).child(content).into_any_element()
+                } else {
+                    content
+                }
+            }))
     }
 
     fn block(&self, block: &Block) -> AnyElement {
@@ -99,8 +106,7 @@ impl MarkdownRender<'_> {
                 .text_size(px(match level {
                     HeadingLevel::H1 => 16.0,
                     HeadingLevel::H2 => 14.0,
-                    HeadingLevel::H3 => 13.0,
-                    _ => 12.0,
+                    _ => 13.0,
                 }))
                 .line_height(relative(1.35))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -117,7 +123,7 @@ impl MarkdownRender<'_> {
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(px(5.0))
                 .children(items.iter().enumerate().map(|(index, item)| {
                     let marker = start.map_or_else(
                         || "•".to_owned(),
@@ -128,7 +134,7 @@ impl MarkdownRender<'_> {
                         .flex()
                         .items_start()
                         .gap(px(6.0))
-                        .child(div().flex_none().min_w(px(10.0)).child(marker))
+                        .child(div().flex_none().min_w(px(10.0)).text_color(self.palette.link).child(marker))
                         // A zero flex basis can wrap the item at zero width during
                         // intrinsic layout, before the settings column has a width.
                         .child(div().flex_auto().min_w_0().child(self.block(item)))

@@ -52,12 +52,38 @@ use gpui::{
     FocusHandle, KeyDownEvent, ObjectFit, Render, RenderImage, Subscription, Window, WindowHandle,
 };
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
 };
+
+/// 文件工具通常在原图旁另存。剪贴板工作进程收到的是短期副本，不能把输出引向临时目录。
+fn save_directory(first: Option<&Path>) -> PathBuf {
+    let source = first
+        .and_then(Path::parent)
+        .filter(|dir| !dir.as_os_str().is_empty());
+    #[cfg(feature = "embedded-host")]
+    let source = match (source, std::env::var_os("EACLIP_HISTORY_IMAGE_DIR")) {
+        (Some(dir), Some(staging)) if dir == Path::new(&staging) => {
+            let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+            if let Some(home) = profile.filter(|path| path.is_absolute()) {
+                for path in [home.join("Pictures"), home] {
+                    if crate::image_collection::ensure_local_directory(&path).is_ok() {
+                        return path;
+                    }
+                }
+            }
+            None
+        }
+        _ => source,
+    };
+    source
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum JobKind {
@@ -689,13 +715,7 @@ impl ImageToolView {
         }
         let request_id = self.gate.request_id;
         let encoding = self.encoding;
-        let directory = self
-            .protected_paths
-            .first()
-            .and_then(|path| path.parent())
-            .map(PathBuf::from)
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("."));
+        let directory = save_directory(self.protected_paths.first().map(PathBuf::as_path));
         let stem = self
             .protected_paths
             .first()
@@ -1702,6 +1722,33 @@ pub(crate) fn open_single(
 /// 外部文件入口：不经主界面直接打开工具，最后一个窗口关闭即退出。
 pub(crate) fn run_files(tool: crate::tool_registry::ToolId, paths: Vec<PathBuf>) -> Result<()> {
     use crate::tool_registry::ToolId;
+    run_file_tool(move |cx| match tool {
+        ToolId::Compare => compare_view::open_files(paths, cx).map(|_| ()),
+        ToolId::Collage => collage_view::open(paths, cx).map(|_| ()),
+        ToolId::Pdf => pdf_view::open(paths, cx).map(|_| ()),
+        ToolId::Batch => batch_view::open(paths, cx).map(|_| ()),
+        _ => match paths.as_slice() {
+            [path] => decode_tool_source(path, &AtomicBool::new(false))
+                .map_err(Into::into)
+                .and_then(|decoded| open_single(tool, decoded.image, path.clone(), cx)),
+            _ => Err(trf!(
+                "“{}”只接受 1 张图片",
+                "{} takes exactly 1 image",
+                tool.title()
+            )
+            .into()),
+        },
+    })
+}
+
+pub(crate) fn run_adjust(path: PathBuf) -> Result<()> {
+    run_file_tool(move |cx| {
+        let decoded = decode_tool_source(&path, &AtomicBool::new(false))?;
+        open_with_metadata(decoded.image, vec![path], decoded.metadata_source, cx).map(|_| ())
+    })
+}
+
+fn run_file_tool(open: impl FnOnce(&mut App) -> Result<()> + 'static) -> Result<()> {
     unsafe {
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -1719,24 +1766,7 @@ pub(crate) fn run_files(tool: crate::tool_registry::ToolId, paths: Vec<PathBuf>)
                 }
             })
             .detach();
-            let result = match tool {
-                ToolId::Compare => compare_view::open_files(paths, cx).map(|_| ()),
-                ToolId::Collage => collage_view::open(paths, cx).map(|_| ()),
-                ToolId::Pdf => pdf_view::open(paths, cx).map(|_| ()),
-                ToolId::Batch => batch_view::open(paths, cx).map(|_| ()),
-                _ => match paths.as_slice() {
-                    [path] => decode_tool_source(path, &AtomicBool::new(false))
-                        .map_err(Into::into)
-                        .and_then(|decoded| open_single(tool, decoded.image, path.clone(), cx)),
-                    _ => Err(trf!(
-                        "“{}”只接受 1 张图片",
-                        "{} takes exactly 1 image",
-                        tool.title()
-                    )
-                    .into()),
-                },
-            };
-            if let Err(error) = result {
+            if let Err(error) = open(cx) {
                 *errors.borrow_mut() = Some(error.to_string());
                 cx.quit();
             }

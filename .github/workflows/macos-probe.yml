@@ -91,8 +91,10 @@ jobs:
           print("Chinese search passed. Desktop rendering and general pasteboard access remain untested.")
           PY
 
-      - name: Run core deduplication tests
+      - name: Check deduplication and the Windows-only Quicker launch restriction
         if: ${{ !cancelled() && steps.core.outcome == 'success' }}
         run: |
-          cargo test --locked -p cliphost-core --lib clip_dedupe::tests:: | tee "$RUNNER_TEMP/dedupe.txt"
-          grep -E 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/dedupe.txt"
+          launch_test=quicker_action::tests::non_windows_quicker_launch_is_unavailable
+          cargo test --locked -p cliphost-core --lib -- clip_dedupe::tests:: "$launch_test" | tee "$RUNNER_TEMP/core-tests.txt"
+          grep -E '^test clip_dedupe::tests::.* \.\.\. ok$' "$RUNNER_TEMP/core-tests.txt"
+          grep -Fx "test $launch_test ... ok" "$RUNNER_TEMP/core-tests.txt"

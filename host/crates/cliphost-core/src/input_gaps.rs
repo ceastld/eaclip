@@ -15,6 +15,7 @@ type Site = &'static Location<'static>;
 
 /// The first gap is logged at once; later ones are summarized at this interval.
 const REPORT_INTERVAL: Duration = Duration::from_secs(10);
+const WARN_GAPS_PER_REPORT: u64 = 10;
 #[cfg(debug_assertions)]
 const RECENT_KEYS: usize = 8;
 
@@ -45,6 +46,11 @@ impl Totals {
     fn gaps(&self) -> u64 {
         self.host_keys + self.host_mouse + self.host_foreground + self.host_list_check
             + self.chrome_keys + self.chrome_mouse + self.registry
+    }
+
+    fn warrants_warning(&self) -> bool {
+        self.host_list_check != 0 || self.qp_canceled != 0 || self.qp_commands_dropped != 0
+            || self.gaps() >= WARN_GAPS_PER_REPORT
     }
 
     fn since(&self, earlier: &Self) -> Self {
@@ -203,16 +209,21 @@ impl InputGapStats {
         let totals = self.totals();
         if totals == report.reported { return; }
         let delta = totals.since(&report.reported);
+        let holder_us = self.holder_held_us.swap(0, Ordering::Relaxed);
+        // Consume the sample even when DEBUG is disabled. Otherwise routine
+        // gaps keep the worker awake and leak into later warning totals.
+        report.last = Some(Instant::now());
+        report.reported = totals;
         #[cfg(debug_assertions)]
-        let (next, missed_keys) = {
+        let key_range = {
             let next = self.recent_next.load(Ordering::Relaxed);
             let missed = next - report.reported_keys;
-            let keys: Vec<String> = (next - missed.min(RECENT_KEYS)..next)
-                .map(|index| format_key(self.recent_keys[index % RECENT_KEYS].load(Ordering::Relaxed)))
-                .collect();
-            (next, keys.join(" "))
+            report.reported_keys = next;
+            next - missed.min(RECENT_KEYS)..next
         };
-        let holder_us = self.holder_held_us.swap(0, Ordering::Relaxed);
+        drop(report);
+        let warn = delta.warrants_warning();
+        if !warn && !tracing::enabled!(tracing::Level::DEBUG) { return; }
         // Only `Location::caller()` statics are ever stored.
         let holder = unsafe { self.holder_site.load(Ordering::Acquire).as_ref() }
             .filter(|_| holder_us != 0)
@@ -224,8 +235,9 @@ impl InputGapStats {
                 slow.slowest.as_secs_f64() * 1000.0, slow.slowest_age.as_secs_f64())
         }).unwrap_or_default();
         macro_rules! report_gaps {
-            ($($debug_fields:tt)*) => {
-                tracing::warn!(
+            ($level:ident, $($debug_fields:tt)*) => {
+                tracing::event!(
+                    tracing::Level::$level,
                     gaps = delta.gaps(),
                     host_keys = delta.host_keys,
                     host_mouse = delta.host_mouse,
@@ -244,14 +256,19 @@ impl InputGapStats {
                 );
             };
         }
-        #[cfg(debug_assertions)]
-        report_gaps!(%missed_keys,);
-        #[cfg(not(debug_assertions))]
-        report_gaps!();
-        report.last = Some(Instant::now());
-        report.reported = totals;
-        #[cfg(debug_assertions)]
-        { report.reported_keys = next; }
+        if warn {
+            report_gaps!(WARN,);
+        } else {
+            #[cfg(debug_assertions)]
+            {
+                let missed_keys = key_range
+                    .map(|index| format_key(self.recent_keys[index % RECENT_KEYS].load(Ordering::Relaxed)))
+                    .collect::<Vec<_>>().join(" ");
+                report_gaps!(DEBUG, %missed_keys,);
+            }
+            #[cfg(not(debug_assertions))]
+            report_gaps!(DEBUG,);
+        }
     }
 
     /// Cumulative counters for the debug quick paste status.
@@ -276,6 +293,8 @@ impl InputGapStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+    use tracing::Level;
 
     #[test]
     fn counts_each_gate_and_reports_only_changes() {
@@ -327,33 +346,50 @@ mod tests {
         assert!(format_site(Location::caller()).starts_with("input_gaps.rs:"));
     }
 
-    #[test]
-    fn report_includes_key_sequence_only_in_debug_builds() {
-        use std::collections::BTreeMap;
-        use std::sync::{Arc, Mutex};
+    type CapturedEvent = (Level, BTreeMap<String, String>);
+
+    fn capture(max_level: Level, emit: impl FnOnce()) -> Vec<CapturedEvent> {
+        use parking_lot::Mutex;
+        use std::sync::Arc;
         use tracing::field::{Field, Visit};
         use tracing::span::{Attributes, Id, Record};
         use tracing::{Event, Metadata, Subscriber};
 
-        #[derive(Clone, Default)]
-        struct Capture(Arc<Mutex<BTreeMap<String, String>>>);
-        impl Visit for Capture {
+        #[derive(Default)]
+        struct Fields(BTreeMap<String, String>);
+        impl Visit for Fields {
             fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-                self.0.lock().unwrap().insert(field.name().into(), format!("{value:?}"));
+                self.0.insert(field.name().into(), format!("{value:?}"));
             }
         }
+        struct Capture {
+            max_level: Level,
+            events: Arc<Mutex<Vec<CapturedEvent>>>,
+        }
         impl Subscriber for Capture {
-            fn enabled(&self, _: &Metadata<'_>) -> bool { true }
+            fn enabled(&self, meta: &Metadata<'_>) -> bool { *meta.level() <= self.max_level }
             fn new_span(&self, _: &Attributes<'_>) -> Id { Id::from_u64(1) }
             fn record(&self, _: &Id, _: &Record<'_>) {}
             fn record_follows_from(&self, _: &Id, _: &Id) {}
-            fn event(&self, event: &Event<'_>) { event.record(&mut self.clone()); }
+            fn event(&self, event: &Event<'_>) {
+                let mut fields = Fields::default();
+                event.record(&mut fields);
+                self.events.lock().push((*event.metadata().level(), fields.0));
+            }
             fn enter(&self, _: &Id) {}
             fn exit(&self, _: &Id) {}
         }
 
-        let capture = Capture::default();
-        tracing::subscriber::with_default(capture.clone(), || {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Capture { max_level, events: events.clone() }, emit);
+        let captured = std::mem::take(&mut *events.lock());
+        captured
+    }
+
+    #[test]
+    fn report_includes_key_sequence_only_in_debug_builds() {
+        let _input = crate::hooks::input_globals_test::exclusive();
+        let events = capture(Level::DEBUG, || {
             let stats = InputGapStats::new();
             stats.record_host_busy(
                 GapInput::Key { vk: 0xC0, down: true },
@@ -362,7 +398,9 @@ mod tests {
             stats.record_chrome_busy(GapInput::Key { vk: 0x12, down: false });
             stats.report(None);
         });
-        let fields = capture.0.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        let (level, fields) = &events[0];
+        assert_eq!(*level, Level::DEBUG);
         assert_eq!(fields.get("host_keys").map(String::as_str), Some("1"));
         assert_eq!(fields.get("chrome_keys").map(String::as_str), Some("1"));
         assert!(fields.get("holder").unwrap().contains("input_gaps.rs:"));
@@ -370,5 +408,56 @@ mod tests {
         assert_eq!(fields.get("missed_keys").map(String::as_str), Some("C0↓ 12↑"));
         #[cfg(not(debug_assertions))]
         assert!(!fields.contains_key("missed_keys"), "Release events must not contain key sequences");
+    }
+
+    #[test]
+    fn filtered_samples_do_not_carry_over_into_the_next_report() {
+        let _input = crate::hooks::input_globals_test::exclusive();
+        let stats = InputGapStats::new();
+        let events = capture(Level::INFO, || {
+            for _ in 1..WARN_GAPS_PER_REPORT {
+                stats.record_host_busy(GapInput::Key { vk: 0x41, down: true }, None);
+            }
+            stats.record_quick_paste(true, 0);
+            stats.report(None);
+        });
+        assert!(events.is_empty());
+        assert_eq!(stats.report_delay(), None);
+        stats.report.lock().last = Some(Instant::now() - REPORT_INTERVAL);
+        let events = capture(Level::DEBUG, || {
+            stats.record_chrome_busy(GapInput::Key { vk: 0x42, down: false });
+            stats.report(None);
+        });
+        assert_eq!(events.len(), 1);
+        let (level, fields) = &events[0];
+        assert_eq!(*level, Level::DEBUG);
+        assert_eq!(fields["gaps"], "1");
+        #[cfg(debug_assertions)]
+        assert_eq!(fields["missed_keys"], "42↑");
+    }
+
+    #[test]
+    fn interrupted_delivery_and_bursts_warn_once_without_keys_even_with_debug_enabled() {
+        let _input = crate::hooks::input_globals_test::exclusive();
+        let warning = |record: fn(&InputGapStats)| {
+            let mut events = capture(Level::DEBUG, || {
+                let stats = InputGapStats::new();
+                stats.record_host_busy(GapInput::Key { vk: 0x41, down: true }, None);
+                record(&stats);
+                stats.report(None);
+            });
+            assert_eq!(events.len(), 1);
+            let (level, fields) = events.pop().unwrap();
+            assert_eq!(level, Level::WARN);
+            assert!(!fields.contains_key("missed_keys"));
+            fields
+        };
+        assert_eq!(warning(|s| s.record_quick_paste(false, 0))["qp_canceled"], "1");
+        assert_eq!(warning(|s| s.record_quick_paste(true, 2))["qp_commands_dropped"], "2");
+        assert_eq!(warning(|s| s.record_host_busy(GapInput::ListInputCheck, None))["host_list_check"], "1");
+        let burst = warning(|s| {
+            for _ in 1..WARN_GAPS_PER_REPORT { s.record_chrome_busy(GapInput::Mouse); }
+        });
+        assert_eq!(burst["gaps"], WARN_GAPS_PER_REPORT.to_string());
     }
 }
