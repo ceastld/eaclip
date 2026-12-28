@@ -64,6 +64,10 @@ fn menu_actions(rows: &[(&str, bool)], favorite: bool) -> Vec<ItemAction> {
     if !favorite {
         if !single && rows.iter().all(|row| image_kind(row.0) == Some(true)) {
             actions.push(PinImages);
+            actions.push(Compose);
+        }
+        if single && matches!(kind, "ImageClipItem" | "Image" | "FileClipItem" | "File") {
+            actions.push(Reveal);
         }
         if single {
             actions.push(Edit);
@@ -463,6 +467,8 @@ impl ClipboardPreview {
                     ItemAction::FavoriteTo => this.open_favorite_save(item.ids, cx),
                     ItemAction::SplitLines => this.run_menu_action("split-lines", item.ids, cx),
                     ItemAction::SplitFiles => this.run_menu_action("split-files", item.ids, cx),
+                    ItemAction::Reveal => this.run_menu_action("reveal-file", item.ids, cx),
+                    ItemAction::Compose => this.macos_compose_selected(cx),
                     ItemAction::MoveToTop | ItemAction::Unpin | ItemAction::ToggleTop => {
                         this.run_menu_action("pin-toggle", item.ids, cx)
                     }
@@ -477,16 +483,33 @@ impl ClipboardPreview {
     /// The native app menu and row menus share this entry point. Only an
     /// explicit Copy action may publish a result to the system pasteboard.
     pub fn macos_edit_selected(&mut self, pin: bool, cx: &mut Context<Self>) {
-        let action = if pin {
-            ItemAction::Pin
-        } else {
-            ItemAction::Annotate
-        };
+        self.macos_open_selected(
+            if pin {
+                ItemAction::Pin
+            } else {
+                ItemAction::Annotate
+            },
+            cx,
+        );
+    }
+
+    pub fn macos_compose_selected(&mut self, cx: &mut Context<Self>) {
+        self.macos_open_selected(ItemAction::Compose, cx);
+    }
+
+    fn macos_open_selected(&mut self, action: ItemAction, cx: &mut Context<Self>) {
+        let pin = action == ItemAction::Pin;
+        let compose = action == ItemAction::Compose;
         let Some(item) = self.macos_selection(cx).filter(|item| {
             item.actions.contains(&action) || (pin && item.actions.contains(&ItemAction::PinImages))
         }) else {
             self.show_notice(
-                if pin {
+                if compose {
+                    tr(
+                        "请在历史中选中至少两张静态图片。",
+                        "Select at least two still images in history.",
+                    )
+                } else if pin {
                     tr(
                         "请先选择一条文字或一组图片。",
                         "Select a text item or one or more images.",
@@ -521,7 +544,14 @@ impl ClipboardPreview {
             let data = cx
                 .background_executor()
                 .spawn(async move {
-                    if ids.is_empty() || ids.len() > 24 {
+                    if compose && !(2..=4096).contains(&ids.len()) {
+                        return Err(tr(
+                            "请选择 2 至 4096 张静态图片。",
+                            "Select 2 to 4096 still images.",
+                        )
+                        .to_owned());
+                    }
+                    if !compose && (ids.is_empty() || ids.len() > 24) {
                         return Err(
                             tr("一次最多贴出 24 张图片。", "Select up to 24 images.").to_owned()
                         );
@@ -531,8 +561,11 @@ impl ClipboardPreview {
                     for id in ids {
                         let bytes = worker.macos_rustshot_item(&id, favorite, image, &ticket)?;
                         remaining = remaining.checked_sub(bytes.len()).ok_or_else(|| {
-                            tr("贴图总大小不能超过 64 MiB。", "Pin inputs exceed 64 MiB.")
-                                .to_owned()
+                            tr(
+                                "所选图片总大小不能超过 64 MiB。",
+                                "Selected images exceed 64 MiB.",
+                            )
+                            .to_owned()
                         })?;
                         parts.push(bytes);
                     }
@@ -547,6 +580,10 @@ impl ClipboardPreview {
                     return;
                 }
                 let result = data.and_then(|parts| {
+                    if compose {
+                        return rustshot::macos_image_tools::open_images(&parts)
+                            .map_err(|error| error.to_string());
+                    }
                     if batch {
                         return macos_pin::pin_images(&parts).map_err(|error| error.to_string());
                     }
@@ -585,7 +622,7 @@ mod tests {
         );
         assert_eq!(
             menu_actions(&[image], false),
-            [Copy, Pin, Annotate, Recognize, Edit, Favorite, FavoriteTo, Unpin, Delete]
+            [Copy, Pin, Annotate, Recognize, Reveal, Edit, Favorite, FavoriteTo, Unpin, Delete]
         );
         assert_eq!(
             menu_actions(&[text, ("TextClipItem", true)], false),
@@ -609,6 +646,28 @@ mod tests {
         assert!(!menu_actions(&[image, text], false).contains(&PinImages));
         assert!(!menu_actions(&[files], false).contains(&Recognize));
         assert!(menu_actions(&[], false).is_empty());
+    }
+
+    #[test]
+    fn compose_requires_images_and_finder_requires_a_single_record() {
+        use ItemAction::*;
+        let image = ("ImageClipItem", false);
+        let files = ("FileClipItem", false);
+        let text = ("TextClipItem", true);
+        assert!(menu_actions(&[image, image], false).contains(&Compose));
+        for rows in [
+            vec![image],
+            vec![image, files],
+            vec![files, files],
+            vec![image, text],
+        ] {
+            assert!(!menu_actions(&rows, false).contains(&Compose));
+        }
+        for row in [image, files] {
+            assert!(menu_actions(&[row], false).contains(&Reveal));
+        }
+        assert!(!menu_actions(&[files, image], false).contains(&Reveal));
+        assert!(!menu_actions(&[text], false).contains(&Reveal));
     }
 
     #[test]

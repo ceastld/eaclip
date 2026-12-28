@@ -3,6 +3,10 @@
 
 use super::*;
 
+#[cfg(target_os = "macos")]
+#[path = "macos_reveal.rs"]
+mod finder;
+
 #[derive(Clone)]
 pub struct NativeRevealRequest {
     page: NativeClipboardActionRequest,
@@ -29,14 +33,26 @@ impl HostState {
     /// reveal also works without a receiver, unlike a clipboard paste.
     pub fn capture_native_reveal(&self) -> Result<NativeRevealRequest, String> {
         let page = self.capture_native_clipboard_action(None)?;
+        #[cfg(not(target_os = "macos"))]
         let hwnd = if crate::clipboard::is_headless() {
             self.inner.lock().last_non_host_fg
         } else {
             self.last_window_except(self.host_hwnd())
         };
+        #[cfg(not(target_os = "macos"))]
         let target = (hwnd != 0)
             .then(|| InputTarget::capture(hwnd))
             .transpose()?;
+        #[cfg(target_os = "macos")]
+        let target = None;
+        self.hold_native_reveal(page, target)
+    }
+
+    fn hold_native_reveal(
+        &self,
+        page: NativeClipboardActionRequest,
+        target: Option<InputTarget>,
+    ) -> Result<NativeRevealRequest, String> {
         let hold = {
             let mut inner = self.inner.lock();
             self.verify_native_clipboard_action_locked(&inner, &page)?;
@@ -62,6 +78,7 @@ impl HostState {
         Ok(())
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn reveal_item_native(
         &self,
         params: &Value,
@@ -70,6 +87,7 @@ impl HostState {
         self.reveal_item_native_after_read(params, request, || {})
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn reveal_item_native_after_read(
         &self,
         params: &Value,
@@ -114,7 +132,7 @@ impl HostState {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))]
 mod tests {
     use super::*;
 

@@ -31,8 +31,65 @@ static NSString *toolError(int status) {
     }
 }
 
-static int readStaticImage(NSURL *url, ToolLimits limits, uint64_t *remaining,
+// Managed history inputs are already checked snapshots. Never re-open their
+// original paths, materialize temporary input files or stage a pasteboard.
+typedef struct { const uint8_t *bytes; size_t len; } RSHistoryBytes;
+@interface RSHistoryImage : NSObject
+@property(nonatomic,strong) NSData *data;
+@property(nonatomic,strong) id preview;
+@property(nonatomic) NSUInteger index;
+@property(nonatomic,copy) NSString *title;
+@end
+@implementation RSHistoryImage
+@end
+
+static int decodeStaticImage(CGImageSourceRef source, ToolLimits limits, uint64_t *remaining,
+                             NSMutableArray *images, ToolSize *size, RSHistoryImage *preview) {
+    if (!source) return ToolInput;
+    if (CGImageSourceGetCount(source) != 1) return ToolInput;
+    NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
+    uint64_t w = [props[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedLongLongValue];
+    uint64_t h = [props[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedLongLongValue];
+    if (!w || !h || w > limits.side || h > limits.side || w * h > *remaining) return ToolSizeError;
+    NSDictionary *options = @{
+        (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+        (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(preview ? MIN(64,MAX(w,h)) : MAX(w,h)),
+        (__bridge NSString *)kCGImageSourceShouldCacheImmediately: @YES
+    };
+    CGImageRef image = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)options);
+    if (!image) return ToolInput;
+    id pixels = CFBridgingRelease(image);
+    size_t width = CGImageGetWidth((__bridge CGImageRef)pixels), height = CGImageGetHeight((__bridge CGImageRef)pixels);
+    if (!width || !height || CGImageSourceGetStatus(source) != kCGImageStatusComplete) return ToolInput;
+    if (preview) {
+        if (width > 64 || height > 64) return ToolSizeError;
+        preview.preview = pixels;
+        NSInteger orientation = [props[(__bridge NSString *)kCGImagePropertyOrientation] integerValue];
+        BOOL rotated = orientation >= 5 && orientation <= 8;
+        preview.title = [NSString stringWithFormat:@"历史图片 %lu    %llu × %llu px",
+            (unsigned long)preview.index + 1, (unsigned long long)(rotated ? h : w),
+            (unsigned long long)(rotated ? w : h)];
+    } else {
+        if (width * height != w * h) return ToolInput;
+        *size = (ToolSize){(uint32_t)width, (uint32_t)height};
+        [images addObject:pixels];
+    }
+    *remaining -= w * h;
+    return ToolOK;
+}
+
+static int readStaticImage(id input, ToolLimits limits, uint64_t *remaining,
                            NSMutableArray *images, ToolSize *size) {
+    if ([input isKindOfClass:RSHistoryImage.class]) {
+        RSHistoryImage *item = input;
+        CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)item.data,NULL);
+        if (!source) return ToolInput;
+        @try {
+            return decodeStaticImage(source,limits,remaining,images,size,images ? nil : item);
+        } @finally { CFRelease(source); }
+    }
+    NSURL *url = input;
     struct stat st;
     NSNumber *local = nil;
     if (!url.isFileURL || ![url getResourceValue:&local forKey:NSURLVolumeIsLocalKey error:NULL] ||
@@ -44,29 +101,7 @@ static int readStaticImage(NSURL *url, ToolLimits limits, uint64_t *remaining,
     CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
     if (!source) return ToolInput;
     @try {
-        if (CGImageSourceGetCount(source) != 1) return ToolInput;
-        NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
-        uint64_t w = [props[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedLongLongValue];
-        uint64_t h = [props[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedLongLongValue];
-        if (!w || !h || w > limits.side || h > limits.side || w * h > *remaining) return ToolSizeError;
-        NSDictionary *options = @{
-            (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
-            (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
-            (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(MAX(w, h)),
-            (__bridge NSString *)kCGImageSourceShouldCacheImmediately: @YES
-        };
-        CGImageRef image = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)options);
-        if (!image) return ToolInput;
-        size_t width = CGImageGetWidth(image), height = CGImageGetHeight(image);
-        if (width * height != w * h || CGImageSourceGetStatus(source) != kCGImageStatusComplete) {
-            CGImageRelease(image);
-            return ToolInput;
-        }
-        *size = (ToolSize){(uint32_t)width, (uint32_t)height};
-        *remaining -= width * height;
-        [images addObject:(__bridge id)image];
-        CGImageRelease(image);
-        return ToolOK;
+        return decodeStaticImage(source,limits,remaining,images,size,nil);
     } @finally {
         CFRelease(source);
     }
@@ -128,7 +163,7 @@ static int encodeImages(NSArray *images, ToolOptions options, ToolSize canvas,
     }
 }
 
-static int exportImages(NSArray<NSURL *> *urls, NSURL *target, ToolOptions options,
+static int exportImages(NSArray *urls, NSURL *target, ToolOptions options,
                         Planner planner, ToolLimits limits, atomic_bool *cancel) {
     if (urls.count < 2 || urls.count > limits.items) return ToolCount;
     struct stat st;
@@ -173,14 +208,45 @@ static int exportImages(NSArray<NSURL *> *urls, NSURL *target, ToolOptions optio
 static atomic_bool toolsBusy;
 bool rustshot_image_tools_busy(void) { return atomic_load(&toolsBusy); }
 
+static NSMutableArray<RSHistoryImage *> *copyHistory(const RSHistoryBytes *parts, size_t count, ToolLimits limits) {
+    if (!parts || count<2 || count>limits.items) return nil;
+    NSUInteger remaining = 64*1024*1024;
+    NSMutableArray *items = [NSMutableArray arrayWithCapacity:count];
+    for (size_t i=0; i<count; i++) {
+        if (!parts[i].bytes || !parts[i].len || parts[i].len>remaining) return nil;
+        remaining -= parts[i].len;
+        RSHistoryImage *item = [RSHistoryImage new];
+        item.index = i;
+        item.data = [NSData dataWithBytes:parts[i].bytes length:parts[i].len];
+        [items addObject:item];
+    }
+    return items;
+}
+
+static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, atomic_bool *cancel) {
+    if (items.count<2 || items.count>limits.items) return ToolCount;
+    uint64_t remaining = limits.pixels;
+    for (RSHistoryImage *item in items) {
+        @autoreleasepool {
+            if (atomic_load(cancel)) return ToolCancel;
+            int status = readStaticImage(item,limits,&remaining,nil,NULL);
+            if (status) return status;
+        }
+    }
+    return ToolOK;
+}
+
 @interface EaClipImageTools : NSObject <NSTableViewDataSource, NSTableViewDelegate, NSOpenSavePanelDelegate>
 - (void)choose:(Planner)planner limits:(ToolLimits)limits;
+- (void)chooseHistory:(NSMutableArray<RSHistoryImage *> *)items planner:(Planner)planner limits:(ToolLimits)limits;
+- (void)chooseOutput;
 @end
 
 @implementation EaClipImageTools {
     Planner _planner;
     ToolLimits _limits;
-    NSMutableArray<NSURL *> *_urls;
+    NSMutableArray *_sources;
+    BOOL _history;
     NSSavePanel *_save;
     NSTableView *_table;
     NSPopUpButton *_mode, *_columns, *_gap, *_speed;
@@ -188,13 +254,29 @@ bool rustshot_image_tools_busy(void) { return atomic_load(&toolsBusy); }
     atomic_bool _cancel;
 }
 
-- (NSInteger)numberOfRowsInTableView:(NSTableView *)table { return _urls.count; }
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)table { return _sources.count; }
 
 - (NSView *)tableView:(NSTableView *)table viewForTableColumn:(NSTableColumn *)column
                   row:(NSInteger)row {
-    NSString *name = [NSString stringWithFormat:@"%ld.  %@", (long)row + 1, _urls[row].lastPathComponent];
+    if (row < 0 || row >= (NSInteger)_sources.count) return nil;
+    if (_history) {
+        RSHistoryImage *item = _sources[row];
+        NSView *line = [[NSView alloc] initWithFrame:NSMakeRect(0,0,column.width,34)];
+        NSImageView *thumb = [[NSImageView alloc] initWithFrame:NSMakeRect(3,1,42,32)];
+        thumb.imageScaling = NSImageScaleProportionallyUpOrDown;
+        CGImageRef image = (__bridge CGImageRef)item.preview;
+        thumb.image = [[NSImage alloc] initWithCGImage:image size:NSMakeSize(CGImageGetWidth(image),CGImageGetHeight(image))];
+        [line addSubview:thumb];
+        NSTextField *title = [NSTextField labelWithString:
+            [NSString stringWithFormat:@"%ld.  %@", (long)row+1,item.title]];
+        title.frame = NSMakeRect(54,7,column.width-60,20);
+        [line addSubview:title];
+        return line;
+    }
+    NSURL *url = _sources[row];
+    NSString *name = [NSString stringWithFormat:@"%ld.  %@", (long)row + 1, url.lastPathComponent];
     NSTextField *label = [NSTextField labelWithString:name];
-    label.toolTip = _urls[row].path;
+    label.toolTip = url.path;
     label.lineBreakMode = NSLineBreakByTruncatingMiddle;
     return label;
 }
@@ -202,14 +284,15 @@ bool rustshot_image_tools_busy(void) { return atomic_load(&toolsBusy); }
 - (void)order:(NSButton *)sender {
     NSInteger row = _table.selectedRow;
     if (sender.tag == 0) {
-        [_urls sortUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
-            return [a.lastPathComponent localizedStandardCompare:b.lastPathComponent];
+        [_sources sortUsingComparator:^NSComparisonResult(id a, id b) {
+            if (self->_history) return [@([(RSHistoryImage *)a index]) compare:@([(RSHistoryImage *)b index])];
+            return [[a lastPathComponent] localizedStandardCompare:[b lastPathComponent]];
         }];
         row = 0;
     } else {
         NSInteger next = row + sender.tag;
-        if (row < 0 || next < 0 || next >= (NSInteger)_urls.count) return;
-        [_urls exchangeObjectAtIndex:row withObjectAtIndex:next];
+        if (row < 0 || next < 0 || next >= (NSInteger)_sources.count) return;
+        [_sources exchangeObjectAtIndex:row withObjectAtIndex:next];
         row = next;
     }
     [_table reloadData];
@@ -249,14 +332,14 @@ bool rustshot_image_tools_busy(void) { return atomic_load(&toolsBusy); }
     column.width = 410;
     [_table addTableColumn:column];
     _table.headerView = nil;
-    _table.rowHeight = 22;
+    _table.rowHeight = _history ? 34 : 22;
     _table.dataSource = self;
     _table.delegate = self;
     scroll.documentView = _table;
     [box addSubview:scroll];
     [_table reloadData];
     [_table selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
-    NSArray *labels = @[@"上移", @"按文件名排序", @"下移"];
+    NSArray *labels = @[@"上移", _history ? @"恢复选择顺序" : @"按文件名排序", @"下移"];
     for (NSInteger i = 0; i < 3; ++i) {
         NSButton *button = [NSButton buttonWithTitle:labels[i] target:self action:@selector(order:)];
         button.tag = i - 1;
@@ -297,17 +380,21 @@ bool rustshot_image_tools_busy(void) { return atomic_load(&toolsBusy); }
     _progress.button.title = @"正在取消…";
 }
 
+- (void)progress:(NSString *)title {
+    _progress = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+    _progress.button.title = title;
+    NSMenu *menu = [NSMenu new];
+    [menu addItemWithTitle:@"取消" action:@selector(cancel:) keyEquivalent:@""].target = self;
+    _progress.menu = menu;
+}
+
 - (void)exportTo:(NSURL *)target {
     ToolOptions options = {(uint32_t)_mode.indexOfSelectedItem,
                            (uint32_t)_columns.titleOfSelectedItem.intValue,
                            (uint32_t)_gap.titleOfSelectedItem.intValue,
                            _speed.titleOfSelectedItem.doubleValue};
-    NSArray *ordered = [_urls copy];
-    _progress = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
-    _progress.button.title = @"正在合成图片…";
-    NSMenu *menu = [NSMenu new];
-    [menu addItemWithTitle:@"取消导出" action:@selector(cancel:) keyEquivalent:@""].target = self;
-    _progress.menu = menu;
+    NSArray *ordered = [_sources copy];
+    [self progress:@"正在合成图片…"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             int status;
@@ -349,6 +436,31 @@ bool rustshot_image_tools_busy(void) { return atomic_load(&toolsBusy); }
     }];
 }
 
+- (void)chooseHistory:(NSMutableArray<RSHistoryImage *> *)items planner:(Planner)planner limits:(ToolLimits)limits {
+    _planner = planner;
+    _limits = limits;
+    _history = YES;
+    atomic_init(&_cancel,false);
+    [self progress:@"正在准备选中的图片…"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        @autoreleasepool {
+            int status = ToolInput;
+            @try { status = prepareHistory(items,limits,&self->_cancel); }
+            @catch (NSException *error) {}
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (atomic_load(&self->_cancel)) { [self complete:ToolCancel target:nil]; return; }
+                if (status) { [self complete:status target:nil]; return; }
+                @try {
+                    if (self->_progress) [NSStatusBar.systemStatusBar removeStatusItem:self->_progress];
+                    self->_progress = nil;
+                    self->_sources = items;
+                    [self chooseOutput];
+                } @catch (NSException *error) { [self complete:ToolInput target:nil]; }
+            });
+        }
+    });
+}
+
 - (void)choose:(Planner)planner limits:(ToolLimits)limits {
     _planner = planner;
     _limits = limits;
@@ -366,12 +478,28 @@ bool rustshot_image_tools_busy(void) { return atomic_load(&toolsBusy); }
         } else if (panel.URLs.count < 2 || panel.URLs.count > limits.items) {
             [self complete:ToolCount target:nil];
         } else {
-            self->_urls = [panel.URLs mutableCopy];
+            self->_sources = [panel.URLs mutableCopy];
             dispatch_async(dispatch_get_main_queue(), ^{ [self chooseOutput]; });
         }
     }];
 }
 @end
+
+int rustshot_image_tools_history(Planner planner, ToolLimits limits, const RSHistoryBytes *parts, size_t count) {
+    @autoreleasepool {
+        if (!NSThread.isMainThread) return 1;
+        if (atomic_exchange(&toolsBusy,true)) return 2;
+        @try {
+            NSMutableArray *items = copyHistory(parts,count,limits);
+            if (!items) { atomic_store(&toolsBusy,false); return 3; }
+            [[EaClipImageTools new] chooseHistory:items planner:planner limits:limits];
+            return 0;
+        } @catch (NSException *error) {
+            atomic_store(&toolsBusy,false);
+            return 3;
+        }
+    }
+}
 
 int rustshot_image_tools_open(Planner planner, ToolLimits limits) {
     @autoreleasepool {
@@ -457,7 +585,29 @@ int rustshot_image_tools_fixture(Planner planner, ToolLimits limits) {
                 if (!ok) return 70 + mode;
                 unlink(target.fileSystemRepresentation);
             }
+            // Repeat with in-memory history, after removing both input paths.
+            // Exchange order before export. No pasteboard or window is used.
+            NSData *red = [NSData dataWithContentsOfURL:first], *blue = [NSData dataWithContentsOfURL:second];
+            RSHistoryBytes parts[] = {{red.bytes,red.length},{blue.bytes,blue.length}};
+            NSMutableArray<RSHistoryImage *> *history = copyHistory(parts,2,limits);
+            if (!history || unlink(first.fileSystemRepresentation) || unlink(second.fileSystemRepresentation)) return 81;
+            if (prepareHistory(history,limits,&cancel) || !history[0].preview || !history[1].preview) return 82;
+            [history exchangeObjectAtIndex:0 withObjectAtIndex:1];
+            if (history[0].index != 1 || history[1].index != 0) return 83;
+            for (int n=0; n<2; ++n) {
+                NSURL *target = n ? gif : png;
+                ToolOptions layout = {n ? RSAnimation : RSHorizontal,2,0,.25};
+                if (exportImages(history,target,layout,planner,limits,&cancel)) return 84;
+                CGImageSourceRef out = CGImageSourceCreateWithURL((__bridge CFURLRef)target,NULL);
+                if (!out) return 85;
+                bool match = expectedPixel(out,0,1,1,false) && expectedPixel(out,n,n ? 1 : 9,1,true);
+                CFRelease(out);
+                if (!match || unlink(target.fileSystemRepresentation)) return 86;
+            }
+            history[1].data = [@"invalid" dataUsingEncoding:NSUTF8StringEncoding];
+            if (prepareHistory(history,limits,&cancel) != ToolInput) return 87;
             atomic_store(&cancel, true);
+            if (prepareHistory(history,limits,&cancel) != ToolCancel) return 88;
             ToolOptions options = {RSVertical, 1, 0, .25};
             if (exportImages(sources, png, options, planner, limits, &cancel) != ToolCancel ||
                 [NSFileManager.defaultManager fileExistsAtPath:png.path]) return 80;

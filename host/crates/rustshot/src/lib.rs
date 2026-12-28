@@ -17,11 +17,23 @@ mod capture_image;
 #[cfg(target_os = "macos")]
 use capture_image as capture;
 #[cfg(any(windows, target_os = "macos"))]
+mod crop_mask;
+#[cfg(any(windows, target_os = "macos"))]
+mod image_tools;
+#[cfg(any(windows, target_os = "macos"))]
+mod region_stitch;
+#[cfg(any(windows, target_os = "macos"))]
 mod seam_alignment;
+#[cfg(any(windows, target_os = "macos"))]
+mod selection_size;
+#[cfg(any(windows, target_os = "macos"))]
+mod shape_draft;
 #[cfg(any(windows, target_os = "macos"))]
 mod stitch;
 #[cfg(any(windows, target_os = "macos"))]
 mod stitch_content;
+#[cfg(any(windows, target_os = "macos"))]
+mod transform;
 
 // Windows modules refer to each other through crate:: paths.
 #[cfg(windows)]
@@ -35,6 +47,11 @@ mod macos_scroll;
 
 #[cfg(target_os = "macos")]
 pub mod macos_editor;
+
+// The pixel bridge itself has no AppKit dependency. Exercise its ownership
+// and premultiplied-alpha tests on both desktop build hosts.
+#[cfg(any(target_os = "macos", all(windows, test)))]
+mod macos_selection;
 
 #[cfg(target_os = "macos")]
 mod macos_multiscreen;

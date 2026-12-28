@@ -72,6 +72,9 @@ fn choices(row: Option<(&str, bool)>, full_page: bool, undo: bool) -> Vec<Choice
                     ));
                 }
             }
+            if image || matches!(kind, "File" | "Directory") {
+                entries.push(("reveal-file", tr("在 Finder 中显示", "Show in Finder")));
+            }
             entries.push(SEPARATOR);
         }
         entries.extend([
@@ -270,6 +273,12 @@ impl NativeFavoritesView {
                 match key {
                     "pin" | "annotate" => cx.emit(FavoritesEvent::MacPinSelected(key == "pin")),
                     "ocr" => cx.emit(FavoritesEvent::RecognizeImage(id, ticket)),
+                    "reveal-file" => match host.capture_macos_favorite_reveal(ticket) {
+                        Ok(request) => this.run(false, cx, move |host| {
+                            host.reveal_favorite_native(&id, &request)
+                        }),
+                        Err(error) => this.error = Some(error),
+                    },
                     "add-files" | "add-directories" => match picked {
                         Some(Ok(paths)) if !paths.is_empty() => {
                             this.add_macos_paths(paths, key == "add-directories", scope, ticket, cx)
@@ -346,13 +355,38 @@ mod tests {
         }
         for kind in ["File", "Directory"] {
             let actions = keys(Some((kind, false)), true);
-            assert_eq!(actions[0], "copy-only");
-            assert_eq!(&actions[1..], &management);
+            assert_eq!(&actions[..2], &["copy-only", "reveal-file"]);
+            assert_eq!(&actions[2..], &management);
         }
         let image = keys(Some(("Image", false)), true);
-        assert_eq!(&image[..4], &["copy-only", "pin", "annotate", "ocr"]);
-        assert_eq!(&image[4..], &management);
+        assert_eq!(
+            &image[..5],
+            &["copy-only", "pin", "annotate", "ocr", "reveal-file"]
+        );
+        assert_eq!(&image[5..], &management);
         assert!(!keys(Some(("Image", false)), false).contains(&"ocr"));
+    }
+
+    #[test]
+    fn macos_finder_only_reveals_file_and_image_rows() {
+        for full_page in [false, true] {
+            for kind in [
+                "File",
+                "Directory",
+                "Image",
+                "Link",
+                "Text",
+                "QuickerAction",
+            ] {
+                let actions = keys(Some((kind, false)), full_page);
+                assert_eq!(
+                    actions.contains(&"reveal-file"),
+                    matches!(kind, "File" | "Directory" | "Image")
+                );
+                assert!(!actions.contains(&"open-file"));
+                assert!(!keys(Some((kind, true)), full_page).contains(&"reveal-file"));
+            }
+        }
     }
 
     #[test]

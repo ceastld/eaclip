@@ -2,20 +2,25 @@ use std::{env, fs, path::PathBuf};
 
 fn main() {
     #[cfg(target_os = "macos")]
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
-        && env::var_os("CARGO_FEATURE_FUSION").is_some()
-    {
-        println!("cargo:rerun-if-changed=src/macos_status.m");
-        println!("cargo:rerun-if-changed=src/macos_favorites.m");
-        println!("cargo:rerun-if-changed=src/macos_destination.m");
-        cc::Build::new()
-            .file("src/macos_status.m")
-            .file("src/macos_favorites.m")
-            .file("src/macos_destination.m")
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        let mut sources = vec!["src/macos_editor_paste.m"];
+        if env::var_os("CARGO_FEATURE_FUSION").is_some() {
+            sources.extend([
+                "src/macos_status.m",
+                "src/macos_favorites.m",
+                "src/macos_destination.m",
+            ]);
+            println!("cargo:rustc-link-lib=framework=Carbon");
+        }
+        let mut build = cc::Build::new();
+        for source in sources {
+            println!("cargo:rerun-if-changed={source}");
+            build.file(source);
+        }
+        build
             .flag("-fobjc-arc")
             .flag("-fblocks")
             .compile("eaclip_macos_status");
-        println!("cargo:rustc-link-lib=framework=Carbon");
         println!("cargo:rustc-link-lib=framework=AppKit");
     }
     embed_build_info();

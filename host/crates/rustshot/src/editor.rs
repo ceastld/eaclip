@@ -2,7 +2,7 @@
 use crate::{
     annotation::{Annotation, Bounds, HighlighterShape, Point, Style, Tool},
     document::{Document, ObjectId},
-    geometry::Rect,
+    geometry::{aspect_point, constrained_line_point, pen_line_point, snap_angle, Rect},
     interaction::{Hover, Parameter},
 };
 #[cfg(test)]
@@ -3565,51 +3565,6 @@ fn nearest_handle(a: &Annotation, p: Point, tolerance: f32) -> Option<usize> {
         .filter(|(_, d)| *d <= tolerance)
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(i, _)| i)
-}
-fn pen_line_point(anchor: Point, p: Point) -> Point {
-    constrained_line_point(anchor, p, std::f32::consts::PI / 8.)
-}
-fn constrained_line_point(anchor: Point, p: Point, step: f32) -> Point {
-    let (dx, dy) = (p.x - anchor.x, p.y - anchor.y);
-    let angle = (dy.atan2(dx) / step).round() * step;
-    let length = dx.hypot(dy);
-    Point {
-        x: anchor.x + angle.cos() * length,
-        y: anchor.y + angle.sin() * length,
-    }
-}
-fn snap_angle(anchor: Point, p: Point) -> Point {
-    let (dx, dy) = (p.x - anchor.x, p.y - anchor.y);
-    let angle = (dy.atan2(dx) / std::f32::consts::FRAC_PI_4).round() * std::f32::consts::FRAC_PI_4;
-    let length = dx.hypot(dy);
-    Point {
-        x: anchor.x + length * angle.cos(),
-        y: anchor.y + length * angle.sin(),
-    }
-}
-fn aspect_point(anchor: Point, p: Point, ratio: f32, canvas: Option<Rect>) -> Point {
-    let (dx, dy) = (p.x - anchor.x, p.y - anchor.y);
-    let sx = if dx < 0. { -1. } else { 1. };
-    let sy = if dy < 0. { -1. } else { 1. };
-    let mut width = dx.abs().max(dy.abs() * ratio);
-    // 选区仍停在画布边上；标注传入 None，比例吸附可以伸出画布。
-    if let Some(canvas) = canvas {
-        let max_x = if sx < 0. {
-            anchor.x
-        } else {
-            canvas.width as f32 - anchor.x
-        };
-        let max_y = if sy < 0. {
-            anchor.y
-        } else {
-            canvas.height as f32 - anchor.y
-        };
-        width = width.min(max_x).min(max_y * ratio);
-    }
-    Point {
-        x: anchor.x + sx * width,
-        y: anchor.y + sy * width / ratio,
-    }
 }
 fn crop_resize(r: Rect, edges: u8, p: (i32, i32), canvas: Rect) -> Rect {
     // 与原 Resize 分支相同；内部偏移与既有绝对点路线共用规范化和画布夹紧。

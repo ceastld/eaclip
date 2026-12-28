@@ -1,5 +1,6 @@
 use super::*;
 use crate::capture::Image;
+use crate::region_stitch;
 
 #[test]
 fn polygon_closes_without_an_extra_vertex_and_preserves_transparency() {
@@ -63,6 +64,7 @@ fn drag_can_reach_operation_limit_then_undo() {
 }
 
 /// 显式运行。只向隐藏测试窗口投递 GPUI 事件，不读取桌面、不操作系统剪贴板。
+#[cfg(windows)]
 #[test]
 #[ignore = "requires an isolated Windows GPUI process and RUSTSHOT_DATA_DIR"]
 fn shape_capture_window_roundtrip() {
@@ -147,6 +149,7 @@ fn shape_capture_window_roundtrip() {
     assert!(passed.get());
 }
 
+#[cfg(windows)]
 fn exercise_window(root: gpui::AnyView, window: &mut Window, cx: &mut gpui::App) {
     use gpui::{point, px, Keystroke, Modifiers, MouseButton, PlatformInput};
     let view = root.downcast::<CaptureView>().ok().unwrap();

@@ -188,6 +188,26 @@ enum ClipboardMenu {
     Commands(Vec<MenuEntry>),
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListEditTarget {
+    History,
+    Favorites,
+    Sidebar,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl ListEditTarget {
+    fn focused(blocked: bool, history: bool, favorites: bool, sidebar: bool) -> Option<Self> {
+        match (blocked, history, favorites, sidebar) {
+            (false, true, false, false) => Some(Self::History),
+            (false, false, true, false) => Some(Self::Favorites),
+            (false, false, false, true) => Some(Self::Sidebar),
+            _ => None,
+        }
+    }
+}
+
 fn normalize_main_settings_route(route: String) -> String {
     if let Some(route) = data_settings_route(&route) { return route.into(); }
     match route.split(['?', '#']).next().unwrap_or(&route).trim_end_matches('/') {
@@ -3237,6 +3257,21 @@ impl ClipboardPreview {
             }
             _ => {}
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_list_edit_target(&self, window: &Window, cx: &gpui::App) -> Option<ListEditTarget> {
+        let blocked = !window.is_window_active() || self.exit_pending || self.list_overlay_open()
+            || self.menu_lease.is_some() || self.favorite_lease.is_some() || self.native_dragging
+            || self.search.read(cx).is_composing();
+        let history = !self.favorites_active && self.focus.is_focused(window)
+            && self.page_generation == self.generation && !self.page.rows.is_empty();
+        let favorite = self.favorites.as_ref().is_some_and(|view| {
+            let sidebar = (!self.favorites_active).then_some(self.phrases.selected.as_str());
+            view.read(cx).macos_can_copy_list(sidebar, window, cx)
+        });
+        ListEditTarget::focused(blocked, history, favorite && self.favorites_active,
+            favorite && self.sidebar_has_focus(window, cx))
     }
 
     fn execute_selected(&mut self, operation: &'static str, cx: &mut Context<Self>) {
@@ -7497,7 +7532,31 @@ impl Render for ClipboardPreview {
             .on_action(cx.listener(|this, _: &Paste, _, cx| this.execute_selected("paste", cx)))
             .on_action(cx.listener(|this, _: &Copy, _, cx| this.execute_selected("copy", cx)))
             .on_action(cx.listener(|this, _: &Delete, _, cx| this.execute_selected("delete", cx)))
-            .on_action(cx.listener(|this, _: &Pin, _, cx| this.execute_selected("pin", cx)))
+            .on_action(cx.listener(|this, _: &Pin, _, cx| this.execute_selected("pin", cx)));
+        // AppKit validates menu items against the focused action tree. Do not
+        // register list actions over text fields. Recheck focus at dispatch.
+        #[cfg(target_os = "macos")]
+        let element = element.when_some(self.macos_list_edit_target(window, cx), |root, target| {
+            root.on_action(cx.listener(move |this, _: &crate::input::Copy, window, cx| {
+                if this.macos_list_edit_target(window, cx) != Some(target) { return; }
+                match target {
+                    ListEditTarget::History => this.execute_selected("copy", cx),
+                    ListEditTarget::Sidebar => this.sidebar_list_key("Copy", None, window, cx),
+                    ListEditTarget::Favorites => {
+                        if let Some(view) = &this.favorites {
+                            view.update(cx, |view, cx| view.copy_selected(cx));
+                        }
+                    }
+                }
+            })).when(target == ListEditTarget::History, |root| {
+                root.on_action(cx.listener(|this, _: &crate::input::SelectAll, window, cx| {
+                    if this.macos_list_edit_target(window, cx) == Some(ListEditTarget::History) {
+                        this.navigate_key(crate::history_keyboard::Key::SelectAll, false, window, cx);
+                    }
+                }))
+            })
+        });
+        let element = element
             .size_full()
             .flex()
             .flex_col()
@@ -7719,6 +7778,22 @@ fn click_selection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_list_edit_menu_requires_one_focused_unblocked_list() {
+        use ListEditTarget::*;
+        for (history, favorites, sidebar, expected) in [
+            (true, false, false, Some(History)),
+            (false, true, false, Some(Favorites)),
+            (false, false, true, Some(Sidebar)),
+            (false, false, false, None), // Search, editor, or unrelated focus.
+            (true, false, true, None),
+            (false, true, true, None),
+        ] {
+            assert_eq!(ListEditTarget::focused(false, history, favorites, sidebar), expected);
+            assert_eq!(ListEditTarget::focused(true, history, favorites, sidebar), None);
+        }
+    }
 
     #[test]
     fn list_hover_prefers_the_outside_edge_only_when_split() {

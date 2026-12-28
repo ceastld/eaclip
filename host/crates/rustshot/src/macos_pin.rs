@@ -188,6 +188,8 @@ pub enum ItemAction {
     SplitLines = 8192,
     SplitFiles = 16384,
     PinImages = 32768,
+    Compose = 65536,
+    Reveal = 131072,
 }
 
 /// The host retains the original list lease until a choice or cancellation.

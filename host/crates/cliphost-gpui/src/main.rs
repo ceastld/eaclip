@@ -23,6 +23,9 @@ mod startup_diagnostics;
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 mod macos_capture_menu;
 
+#[cfg(all(target_os = "macos", not(feature = "fusion")))]
+gpui::actions!(eaclip, [QuitClipboard]);
+
 struct PreviewLogger;
 impl log::Log for PreviewLogger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
@@ -629,6 +632,21 @@ fn run() -> Result<(), String> {
                 });
                 #[cfg(feature = "fusion")]
                 macos_capture_menu::install(handle, service.state(), cx);
+                #[cfg(not(feature = "fusion"))]
+                {
+                    let host = service.state();
+                    cx.on_action(move |_: &QuitClipboard, _| {
+                        host.chrome_web_action(&json!({"kind":"mainHostCommand", "command":"exit"}));
+                    });
+                    cx.bind_keys([gpui::KeyBinding::new("cmd-q", QuitClipboard, None)]);
+                    let edit = cliphost_gpui::editor::macos_edit_menu(cx);
+                    cx.set_menus(vec![gpui::Menu {
+                        name: "EaClip".into(),
+                        items: vec![gpui::MenuItem::action(
+                            cliphost_core::i18n::tr("退出 EaClip", "Quit EaClip"), QuitClipboard,
+                        )],
+                    }, edit]);
+                }
             }
             #[cfg(windows)]
             cliphost_gpui::hover_card::install(service, card_tokens, cx);

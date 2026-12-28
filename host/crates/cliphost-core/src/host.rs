@@ -71,7 +71,7 @@ mod file_history_host;
 #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
 #[path = "history_ocr.rs"]
 mod history_ocr;
-#[cfg(all(target_os = "macos", feature = "fusion"))]
+#[cfg(target_os = "macos")]
 #[path = "macos_local_paths.rs"]
 mod macos_local_paths;
 #[path = "reopen_host.rs"]
@@ -7986,7 +7986,6 @@ impl HostState {
         image: bool,
         request: &NativeClipboardActionRequest,
     ) -> Result<Vec<u8>, String> {
-        use crate::storage_core::resources::read_pinned_local_file_bounded;
         self.require_external_effects("open desktop pin or image editor")?;
         if crate::clipboard::is_headless() || crate::NATIVE_ACCEPTANCE_BUILD
             || std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() == Ok("1")
@@ -8027,8 +8026,8 @@ impl HostState {
         {
             return Err("请选择图片库中的静态图片。".into());
         }
-        let (_original, bytes) = read_pinned_local_file_bounded(path, 64 * 1024 * 1024)
-            .map_err(|_| "图片不可访问或超过 64 MiB。")?;
+        let bytes = macos_local_paths::read_local_image(path, 64 * 1024 * 1024)
+            .ok_or("图片不可访问或超过 64 MiB。")?;
         if source.4.as_ref().is_some_and(|hash| {
             hash.len() == 64 && !hash.eq_ignore_ascii_case(&crate::model::sha256_hex(&bytes))
         }) || source != lookup()? {

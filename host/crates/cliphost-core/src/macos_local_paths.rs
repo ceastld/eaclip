@@ -1,4 +1,4 @@
-//! Local file access for Mac history OCR and explicit Finder selections.
+//! Local file access for Mac history OCR, RustShot and explicit Finder selections.
 //! A selected path is a reference. Never read its contents or convert a
 //! missing file into a text favorite.
 use super::{favor_from_path_kind, tr, HostState, NativeClipboardActionRequest};
@@ -68,8 +68,37 @@ fn open_local(path: &Path, directory: bool, metadata_only: bool) -> Option<File>
     parent
 }
 
-pub(super) fn open_ocr_image(path: &Path) -> Option<File> {
-    open_local(path, false, false)
+#[cfg(feature = "fusion")]
+pub(super) fn read_local_image(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = open_local(path, false, false)?;
+    let before = file.metadata().ok()?;
+    let size = before.len();
+    if size == 0 || size > limit {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(size).ok()?);
+    (&file).take(size).read_to_end(&mut bytes).ok()?;
+    let after = open_local(path, false, true)?.metadata().ok()?;
+    (bytes.len() as u64 == size
+        && after.len() == size
+        && before.dev() == after.dev()
+        && before.ino() == after.ino()
+        && before.mtime() == after.mtime()
+        && before.mtime_nsec() == after.mtime_nsec())
+    .then_some(bytes)
+}
+
+/// Finder accepts real directories and regular files. Managed image records
+/// must refer to files. Neither case requires access to the file contents.
+pub(super) fn open_for_reveal(path: &Path, image: bool) -> Option<File> {
+    open_local(path, false, true).or_else(|| {
+        if image {
+            None
+        } else {
+            open_local(path, true, true)
+        }
+    })
 }
 
 fn unavailable() -> String {
@@ -191,6 +220,27 @@ mod tests {
             .join(".tmp");
         fs::create_dir_all(&root).unwrap();
         tempfile::tempdir_in(root).unwrap()
+    }
+
+    #[cfg(feature = "fusion")]
+    #[test]
+    fn macos_image_reads_respect_limits_and_refuse_cloud_paths_and_links() {
+        let root = scratch();
+        let path = root.path().join("image.png");
+        fs::write(&path, []).unwrap();
+        assert!(read_local_image(&path, 3).is_none());
+        fs::write(&path, b"abc").unwrap();
+        assert!(read_local_image(&path, 2).is_none());
+        assert_eq!(read_local_image(&path, 3).unwrap(), b"abc");
+        let link = root.path().join("link.png");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(read_local_image(&link, 3).is_none());
+        fs::hard_link(&path, root.path().join("alias.png")).unwrap();
+        assert!(read_local_image(&path, 3).is_none());
+        let cloud = root.path().join("CloudStorage");
+        fs::create_dir(&cloud).unwrap();
+        fs::write(cloud.join("image.png"), b"abc").unwrap();
+        assert!(read_local_image(&cloud.join("image.png"), 3).is_none());
     }
 
     #[test]

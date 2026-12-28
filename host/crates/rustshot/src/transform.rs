@@ -1,5 +1,5 @@
 //! 物理坐标的刚体旋转与共享边界，模型、命中和像素遮罩使用同一变换。
-use crate::annotation::{Bounds, Point};
+use crate::geometry::{Bounds, Point};
 #[derive(Clone, Copy)]
 pub struct Rotation {
     pub center: Point,

@@ -1427,6 +1427,8 @@ bool rustshot_macos_pin_menu(uint32_t actions, void *context, PinMenuReply reply
                 add(16, @"按选择顺序倒序复制", @"Copy in Reverse Selection Order");
                 add(2, @"贴到屏幕", @"Pin to Screen");
                 add(32768, @"多图贴到屏幕", @"Pin Selected Images");
+                add(65536, @"拼图与 GIF…", @"Combine Images or Create GIF…");
+                add(131072, @"在 Finder 中显示", @"Show in Finder");
                 add(4, @"标注图片…", @"Annotate Image…");
                 add(2048, @"识别文字并收藏…", @"Recognize Text and Save to Favorites…");
                 if (menu.numberOfItems && (actions & 512)) [menu addItem:NSMenuItem.separatorItem];

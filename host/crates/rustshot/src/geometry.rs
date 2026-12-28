@@ -135,6 +135,132 @@ impl Rotation {
     }
 }
 
+// Physical, top-left coordinates shared by annotations and selection masks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Point {
+    pub x: f32,
+    pub y: f32,
+}
+impl Point {
+    pub fn from_tuple(p: (i32, i32)) -> Self {
+        Self {
+            x: p.0 as f32,
+            y: p.1 as f32,
+        }
+    }
+    pub fn rounded(self) -> (i32, i32) {
+        (self.x.round() as i32, self.y.round() as i32)
+    }
+    pub fn within(self, canvas: Rect) -> Self {
+        Self {
+            x: self
+                .x
+                .clamp(canvas.x as f32, (canvas.x + canvas.width) as f32),
+            y: self
+                .y
+                .clamp(canvas.y as f32, (canvas.y + canvas.height) as f32),
+        }
+    }
+    pub fn distance(self, other: Self) -> f32 {
+        (self.x - other.x).hypot(self.y - other.y)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bounds {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+impl Bounds {
+    pub fn contains(self, p: Point, margin: f32) -> bool {
+        p.x >= self.x - margin
+            && p.x <= self.x + self.width + margin
+            && p.y >= self.y - margin
+            && p.y <= self.y + self.height + margin
+    }
+    pub fn pixels(self, canvas: Rect) -> Option<Rect> {
+        let rect = Rect::drag(
+            (self.x.floor() as i32, self.y.floor() as i32),
+            (
+                (self.x + self.width).ceil() as i32,
+                (self.y + self.height).ceil() as i32,
+            ),
+            canvas.width,
+            canvas.height,
+        );
+        rect.intersection(canvas)
+    }
+    pub fn handles(self) -> [Point; 8] {
+        let (x, y, r, b) = (self.x, self.y, self.x + self.width, self.y + self.height);
+        [
+            Point { x, y },
+            Point { x: (x + r) / 2., y },
+            Point { x: r, y },
+            Point { x, y: (y + b) / 2. },
+            Point {
+                x: r,
+                y: (y + b) / 2.,
+            },
+            Point { x, y: b },
+            Point {
+                x: (x + r) / 2.,
+                y: b,
+            },
+            Point { x: r, y: b },
+        ]
+    }
+}
+
+// Endpoint constraints are expressed in image pixels, independent of the
+// host's view scale or pointer events.
+pub(crate) fn pen_line_point(anchor: Point, p: Point) -> Point {
+    constrained_line_point(anchor, p, std::f32::consts::PI / 8.)
+}
+pub(crate) fn constrained_line_point(anchor: Point, p: Point, step: f32) -> Point {
+    let (dx, dy) = (p.x - anchor.x, p.y - anchor.y);
+    let angle = (dy.atan2(dx) / step).round() * step;
+    let length = dx.hypot(dy);
+    Point {
+        x: anchor.x + angle.cos() * length,
+        y: anchor.y + angle.sin() * length,
+    }
+}
+pub(crate) fn snap_angle(anchor: Point, p: Point) -> Point {
+    let (dx, dy) = (p.x - anchor.x, p.y - anchor.y);
+    let angle = (dy.atan2(dx) / std::f32::consts::FRAC_PI_4).round() * std::f32::consts::FRAC_PI_4;
+    let length = dx.hypot(dy);
+    Point {
+        x: anchor.x + length * angle.cos(),
+        y: anchor.y + length * angle.sin(),
+    }
+}
+pub(crate) fn aspect_point(anchor: Point, p: Point, ratio: f32, canvas: Option<Rect>) -> Point {
+    let (dx, dy) = (p.x - anchor.x, p.y - anchor.y);
+    let sx = if dx < 0. { -1. } else { 1. };
+    let sy = if dy < 0. { -1. } else { 1. };
+    let mut width = dx.abs().max(dy.abs() * ratio);
+    // 选区仍停在画布边上；标注传入 None，比例吸附可以伸出画布。
+    if let Some(canvas) = canvas {
+        let max_x = if sx < 0. {
+            anchor.x
+        } else {
+            canvas.width as f32 - anchor.x
+        };
+        let max_y = if sy < 0. {
+            anchor.y
+        } else {
+            canvas.height as f32 - anchor.y
+        };
+        width = width.min(max_x).min(max_y * ratio);
+    }
+    Point {
+        x: anchor.x + sx * width,
+        y: anchor.y + sy * width / ratio,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
