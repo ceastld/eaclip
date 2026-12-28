@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="EaClip.Quicker/EaClip.Quicker.csproj" />
+  <Project Path="EaClip.Quicker.Adapter/EaClip.Quicker.Adapter.csproj" />
+  <Project Path="tests/EaClip.Quicker.Tests.csproj" />
+</Solution>

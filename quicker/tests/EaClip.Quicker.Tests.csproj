@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <!-- The linked Bootstrap loads the matching test double, never a production launcher. -->
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- No Quicker references or real desktop session required. -->
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+    <Compile Include="../EaClip.Quicker.Adapter/Bootstrap.cs" />
+    <Compile Remove="BootstrapStub/**/*.cs" />
+    <ProjectReference Include="BootstrapStub/BootstrapStub.csproj" />
+    <Compile Include="../EaClip.Quicker/*.cs" Exclude="../EaClip.Quicker/Launcher.cs;../EaClip.Quicker/ActionRuntime.cs;../EaClip.Quicker/FrameworkCompatibility.cs" />
+    <Compile Include="../EaClip.Quicker/Installation/*.cs;../EaClip.Quicker/Rpc/*.cs" />
+  </ItemGroup>
+</Project>
