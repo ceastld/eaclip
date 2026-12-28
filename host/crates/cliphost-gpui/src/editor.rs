@@ -2190,6 +2190,7 @@ impl EditorWindow {
         // Capture this editor's actual native owner on its UI thread. The Core
         // guard verifies this HWND and this one-way request lease throughout
         // prepare/Show/result; it does not borrow the main-window picker epoch.
+        #[cfg(windows)]
         let owner = match crate::platform::hwnd(window) {
             Ok(hwnd) => hwnd.0 as isize,
             Err(error) => {
@@ -2198,22 +2199,31 @@ impl EditorWindow {
                 return;
             }
         };
+        #[cfg(not(windows))]
+        let owner = window.window_handle();
         let Some(lease) = self.path_picker.begin() else {
             return;
         };
         let generation = self.generation;
         let target = self.target.clone();
+        #[cfg(windows)]
         let host = self.host.clone();
+        #[cfg(not(windows))]
+        let selection = crate::native_dialog::PathPicker::Files.prompt(&self.host, cx);
         self.error = None;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
+            #[cfg(windows)]
             let worker_lease = lease.clone();
+            #[cfg(windows)]
             let result = crate::native_dialog::run(move || {
                 host.pick_files_native_owner_guarded(&json!({}), owner, move || {
                     worker_lease.is_active()
                 })
             })
             .await;
+            #[cfg(not(windows))]
+            let result = selection.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 // Even a retired reply releases its own pending slot first.
                 // An old or duplicate reply cannot release a newer request.
@@ -2221,6 +2231,11 @@ impl EditorWindow {
                     return;
                 };
                 cx.notify();
+                #[cfg(windows)]
+                let same_owner = crate::platform::hwnd(window)
+                    .is_ok_and(|current| current.0 as isize == owner);
+                #[cfg(not(windows))]
+                let same_owner = window.window_handle() == owner;
                 if !was_active
                     || this.released
                     || this.loading
@@ -2228,8 +2243,7 @@ impl EditorWindow {
                     || this.generation != generation
                     || this.target != target
                     || this.kind() != "FileClipItem"
-                    || crate::platform::hwnd(window)
-                        .map_or(true, |current| current.0 as isize != owner)
+                    || !same_owner
                 {
                     return;
                 }

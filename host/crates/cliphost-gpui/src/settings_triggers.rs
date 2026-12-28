@@ -11,23 +11,23 @@ pub(super) fn moved_to_trigger(page: &str, key: &str) -> bool {
 pub(super) enum TriggerTab {
     #[default]
     Keyboard,
-    #[cfg(feature = "fusion")]
+    #[cfg(all(windows, feature = "fusion"))]
     Capture,
     Gestures,
     Window,
 }
 
-#[cfg(feature = "fusion")]
+#[cfg(all(windows, feature = "fusion"))]
 #[path = "settings_action_rows.rs"]
 mod action_rows;
-#[cfg(feature = "fusion")]
+#[cfg(all(windows, feature = "fusion"))]
 pub(super) use action_rows::ActionRows;
 
 impl TriggerTab {
     pub(super) fn actions(self) -> bool {
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         return matches!(self, Self::Capture | Self::Keyboard);
-        #[cfg(not(feature = "fusion"))]
+        #[cfg(not(all(windows, feature = "fusion")))]
         false
     }
 
@@ -35,7 +35,7 @@ impl TriggerTab {
         self.matches(anchor) || (self.actions() && matches!(anchor, Some("keyboard" | "capture")))
     }
 
-    #[cfg(feature = "fusion")]
+    #[cfg(all(windows, feature = "fusion"))]
     pub(super) fn flow_filter(route: &str) -> Option<bool> {
         Self::for_route(route)
             .filter(|t| t.actions())
@@ -44,7 +44,7 @@ impl TriggerTab {
 
     const ALL: &'static [Self] = &[
         Self::Keyboard,
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         Self::Capture,
         Self::Gestures,
         Self::Window,
@@ -53,7 +53,7 @@ impl TriggerTab {
     fn id(self) -> &'static str {
         match self {
             Self::Keyboard => "keyboard",
-            #[cfg(feature = "fusion")]
+            #[cfg(all(windows, feature = "fusion"))]
             Self::Capture => "capture",
             Self::Gestures => "gestures",
             Self::Window => "window",
@@ -65,7 +65,7 @@ impl TriggerTab {
     }
 
     pub(super) fn for_route(page: &str) -> Option<Self> {
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         if matches!(
             page,
             "shot-quick-actions" | "shot-action-keys" | "trigger/actions"
@@ -83,7 +83,7 @@ impl TriggerTab {
         if narrow {
             return match self {
                 Self::Keyboard => tr("剪贴板", "Clips"),
-                #[cfg(feature = "fusion")]
+                #[cfg(all(windows, feature = "fusion"))]
                 Self::Capture => tr("截图", "Capture"),
                 Self::Gestures => tr("鼠标与输入", "Input"),
                 Self::Window => tr("窗口内", "Window"),
@@ -91,7 +91,7 @@ impl TriggerTab {
         }
         match self {
             Self::Keyboard => tr("剪贴板与菜单", "Clipboard"),
-            #[cfg(feature = "fusion")]
+            #[cfg(all(windows, feature = "fusion"))]
             Self::Capture => tr("截图与录屏", "Capture"),
             Self::Gestures => tr("鼠标与输入", "Gestures"),
             Self::Window => tr("窗口内", "In window"),
@@ -102,7 +102,7 @@ impl TriggerTab {
 pub(super) struct Capture {
     key: String,
     receipt: Arc<Recording>,
-    #[cfg(feature = "fusion")]
+    #[cfg(all(windows, feature = "fusion"))]
     _embedded: Option<rustshot::embedded_triggers::Recording>,
 }
 
@@ -212,7 +212,7 @@ fn icon_for(key: &str) -> &'static str {
 
 /// Keep the same tab strip mounted while switching between the settings form
 /// and the embedded recorders. The first tab hosts the shared action list.
-#[cfg(feature = "fusion")]
+#[cfg(all(windows, feature = "fusion"))]
 mod navigation {
     use super::*;
 
@@ -403,7 +403,7 @@ impl SettingsForm {
         self.capture = None;
         self.trigger_issue = None;
         self.choice_popup = None;
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         self.action_rows.close();
         self.trigger_tab = tab;
         self.sync_slider_visibility(cx);
@@ -419,12 +419,12 @@ impl SettingsForm {
         let palette = self.palette(t);
         let help = match self.trigger_tab {
             TriggerTab::Keyboard => tr("点按组合键即可修改。Esc 取消，Backspace 清除。", "Select a shortcut to change it. Esc cancels, Backspace clears."),
-            #[cfg(feature = "fusion")]
+            #[cfg(all(windows, feature = "fusion"))]
             TriggerTab::Capture => tr("点按录入，Backspace 清除。前缀键和鼠标组合可在「更多组合」中设置。", "Select to record, Backspace to clear. Use Extra bindings for prefix keys and mouse combinations."),
             TriggerTab::Gestures => tr("选择如何用鼠标或输入文字唤起工具。", "Choose how mouse gestures and typed text open tools."),
             TriggerTab::Window => tr("这些设置只影响剪贴板窗口。", "These options apply to the clipboard window."),
         };
-        if cfg!(feature = "fusion") {
+        if cfg!(all(windows, feature = "fusion")) {
             return widgets::description(palette).child(help);
         }
         let narrow = widgets::row_width(
@@ -534,7 +534,7 @@ impl SettingsForm {
         self.capture = Some(Capture {
             key: key.to_owned(),
             receipt: self.host.begin_shortcut_recording(hwnd),
-            #[cfg(feature = "fusion")]
+            #[cfg(all(windows, feature = "fusion"))]
             _embedded: rustshot::embedded_triggers::Recording::begin(hwnd),
         });
         window.focus(&self.capture_focus);
@@ -571,7 +571,7 @@ impl SettingsForm {
 
     // Undo bypasses the editor. Re-check the whole plan before enqueuing
     // any changes, including a key reassigned on the advanced page.
-    #[cfg(feature = "fusion")]
+    #[cfg(all(windows, feature = "fusion"))]
     pub(super) fn check_embedded_undo(&self, plan: &[(String, Value, bool)]) -> Result<(), String> {
         if matches!(
             self.config_id.as_str(),
@@ -592,7 +592,7 @@ impl SettingsForm {
         value: &Value,
         cx: &mut Context<Self>,
     ) -> bool {
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         if let Err(message) = crate::host_fusion_triggers::validate(key, value) {
             if key == "MouseWheelTrigger" {
                 self.host
@@ -703,7 +703,7 @@ impl SettingsForm {
         window: &Window,
         cx: &Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         if self.config_id == "trigger" {
             return self.unified_action_row(field, t, window, cx);
         }
@@ -883,7 +883,7 @@ impl SettingsForm {
                     this.start_recording(&click, window, cx);
                 }
             }));
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         if self.config_id == "trigger" {
             let recorder = recorder.when(capturing, |d| {
                 d.on_mouse_down_out(cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
@@ -1015,7 +1015,7 @@ mod tests {
         assert_eq!(matches[0].config_id, "trigger");
         assert_eq!(
             !index.matches("HotkeyCaptureOcr", &ids).is_empty(),
-            cfg!(feature = "fusion")
+            cfg!(all(windows, feature = "fusion"))
         );
     }
 }

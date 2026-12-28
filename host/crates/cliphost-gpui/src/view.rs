@@ -39,7 +39,7 @@ mod phrase_column;
 #[path = "image_ocr.rs"]
 mod image_ocr;
 
-#[cfg(feature = "fusion")]
+#[cfg(all(windows, feature = "fusion"))]
 #[path = "fusion_toolbar.rs"]
 mod fusion_toolbar;
 
@@ -108,14 +108,14 @@ use crate::{
 };
 
 const CLIPBOARD_SEARCH_DELAY: Duration = Duration::from_millis(70);
-const SETTINGS_ROUTE: &str = if cfg!(feature = "fusion") {
+const SETTINGS_ROUTE: &str = if cfg!(all(windows, feature = "fusion")) {
     "/main/home"
 } else {
     "/main/settings"
 };
 
 pub(crate) fn settings_tip(default: &'static str) -> &'static str {
-    if cfg!(feature = "fusion") {
+    if cfg!(all(windows, feature = "fusion")) {
         tr(
             "主窗口与设置 · 右键打开动作与触发",
             "Home and settings · Right-click for shortcuts and triggers",
@@ -3410,7 +3410,7 @@ impl ClipboardPreview {
         if self.exit_pending || (key == "raishot-ocr" && self.image_ocr_pending.is_some()) {
             return;
         }
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         if let Some(tool) = crate::fusion_tools::menu_tool(key) {
             self.launch_capture_tool(tool, cx);
             return;
@@ -6493,9 +6493,9 @@ impl Render for ClipboardPreview {
             - l.icon_button_size
             - l.toolbar_gap
             - 4.0;
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         let capture = fusion_toolbar::ButtonLayout::new(self.history_width(window), l.icon_button_size);
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         let strip_available = (strip_available - capture.width() - 2.0 * l.toolbar_gap).max(0.);
         let strip_visible =
             visible_strip_entries(&strip_widths, &strip_required, strip_available, l.chip_gap);
@@ -6823,7 +6823,7 @@ impl Render for ClipboardPreview {
         let more_anchor = self.category_more_anchor.clone();
         let owner = cx.entity_id();
         let follow_anchor = self.more_menu || self.filter_popover_open();
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         let categories = categories.max_w(px(strip_available));
         let toolbar = rsx! {
             <div flex items_center gap={px(l.toolbar_gap)} h={px(l.toolbar_height)} px={px(2.0)}
@@ -6832,7 +6832,7 @@ impl Render for ClipboardPreview {
                 <div flex_1 />
             </div>
         };
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         let toolbar = toolbar.child(self.capture_button(capture, t, cx));
         let toolbar = toolbar.child(more_button).on_children_prepainted(move |children, _, cx| {
             if let Some(button) = children.last() {
@@ -6951,7 +6951,7 @@ impl Render for ClipboardPreview {
                 self.tool_button("settings", "gear", color(&t.text_muted), false, t)
                     .tooltip(preference_tooltip(settings_tip(tr("设置", "Settings")).into(), t.clone()))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .when(cfg!(feature = "fusion"), |button| button
+                    .when(cfg!(all(windows, feature = "fusion")), |button| button
                         .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
                             this.open_settings_route("/main/settings/trigger", cx);

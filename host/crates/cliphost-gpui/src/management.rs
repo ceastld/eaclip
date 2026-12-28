@@ -153,7 +153,7 @@ pub struct ManagementPage {
     page: String,
     embedded_data: bool,
     data_palette: Option<SettingsPalette>,
-    #[cfg(feature = "fusion")]
+    #[cfg(all(windows, feature = "fusion"))]
     storage: data::StorageState,
     editing_folder: bool,
     change_folder_focus: gpui::FocusHandle,
@@ -294,7 +294,7 @@ impl ManagementPage {
             page: page_from_route(route).into(),
             embedded_data: false,
             data_palette: None,
-            #[cfg(feature = "fusion")]
+            #[cfg(all(windows, feature = "fusion"))]
             storage: data::StorageState::default(),
             editing_folder: false,
             change_folder_focus: cx.focus_handle(),
@@ -488,6 +488,7 @@ impl ManagementPage {
         if !self.can_edit_folder() || self.is_composing(cx) {
             return;
         }
+        #[cfg(windows)]
         let owner = match crate::platform::hwnd(window) {
             Ok(hwnd) => hwnd.0 as isize,
             Err(error) => {
@@ -496,6 +497,7 @@ impl ManagementPage {
                 return;
             }
         };
+        #[cfg(windows)]
         let request = match self.host.capture_native_picker_window(owner) {
             Ok(request) => request,
             Err(error) => {
@@ -504,30 +506,44 @@ impl ManagementPage {
                 return;
             }
         };
+        #[cfg(not(windows))]
+        let owner = window.window_handle();
         self.picking = true;
         self.message = None;
         let generation = self.generation;
         let revision = self.draft_revision;
-        let typed = self.folder.read(cx).text().trim().to_string();
-        let initial = if typed.is_empty() {
-            string(&self.paths, "dataRoot")
-        } else {
-            typed
+        #[cfg(windows)]
+        let initial = {
+            let typed = self.folder.read(cx).text().trim().to_string();
+            if typed.is_empty() {
+                string(&self.paths, "dataRoot")
+            } else {
+                typed
+            }
         };
+        #[cfg(windows)]
         let host = self.host.clone();
+        #[cfg(not(windows))]
+        let selection = crate::native_dialog::PathPicker::Folder.prompt(&self.host, cx);
         cx.spawn_in(window, async move |this, cx| {
+            #[cfg(windows)]
             let worker_request = request.clone();
+            #[cfg(windows)]
             let result = crate::native_dialog::run(move || {
                 host.pick_folder_native_window_guarded(
                     &json!({"initialPath": initial}), &worker_request, || true,
                 )
             })
             .await;
+            #[cfg(not(windows))]
+            let result = selection.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.picking = false;
-                if this.generation != generation
-                    || !this.host.native_picker_window_is_current(&request)
-                {
+                #[cfg(windows)]
+                let current = this.host.native_picker_window_is_current(&request);
+                #[cfg(not(windows))]
+                let current = window.window_handle() == owner && this.can_edit_folder();
+                if this.generation != generation || !current {
                     cx.notify();
                     return;
                 }

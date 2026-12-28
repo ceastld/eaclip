@@ -55,7 +55,7 @@ impl SettingsSearchIndex {
                     return None;
                 }
                 let mut haystacks = vec![label.to_lowercase()];
-                #[cfg(feature = "fusion")]
+                #[cfg(all(windows, feature = "fusion"))]
                 if config_id == "trigger" {
                     haystacks.push("快捷键与唤起 快捷键 托盘 shortcuts".into());
                 }

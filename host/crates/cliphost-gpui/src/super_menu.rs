@@ -3324,7 +3324,7 @@ impl SuperMenuWindow {
                         "copy" => host.copy_items(&json!({ "ids": [id] })),
                         "delete" => host.delete_item(&json!({ "id": id })),
                         "pin" => match pin_provider {
-                            #[cfg(feature = "fusion")]
+                            #[cfg(all(windows, feature = "fusion"))]
                             Some(crate::overlay::actions::FUSION_PIN) => {
                                 host.pin_super_menu_image(&id, &action_request)
                             }
@@ -7083,7 +7083,7 @@ mod tests {
         assert!(hub_thumbnail(b"not an image".to_vec()).is_none());
     }
 
-    #[cfg(feature = "fusion")]
+    #[cfg(all(windows, feature = "fusion"))]
     #[test]
     fn fusion_super_menu_pins_selected_image_without_a_running_provider() {
         let image = json!({"kind":"ImageClipItem", "id":"selected"});

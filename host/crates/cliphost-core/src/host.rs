@@ -1138,6 +1138,14 @@ impl HostState {
         Ok(())
     }
 
+    /// GPUI owns the system panel on non-Windows platforms. Apply the same
+    /// isolation and dialog policy before it can present that panel.
+    #[cfg(not(windows))]
+    pub fn native_path_dialogs_enabled(&self) -> bool {
+        crate::clipboard::native_dialogs_enabled()
+            && self.require_external_effects("browse external paths").is_ok()
+    }
+
     fn project_output_clip(&self, item: &ClipRecord) -> Result<ClipRecord, String> {
         self.store().lock().core_io_clip(item).map_err(|e| e.to_string())
     }

@@ -6,7 +6,7 @@ use super::*;
 use cliphost_core::alinko::{Account, AccountState, Error as AccountError};
 use gpui::{Div, EventEmitter};
 
-#[cfg(feature = "fusion")]
+#[cfg(all(windows, feature = "fusion"))]
 #[path = "fusion_home.rs"]
 mod fusion_home;
 
@@ -38,7 +38,7 @@ pub(super) struct HomeSettingsPage {
     _watch: Task<()>,
 }
 
-#[cfg(not(feature = "fusion"))]
+#[cfg(not(all(windows, feature = "fusion")))]
 const QUICK_OPEN: [(&str, &str, &str, &str); 8] = [
     ("clipboard", "剪贴板", "Clipboard", "clipboard"),
     ("panel", "超级面板", "Panel", "star"),
@@ -259,7 +259,7 @@ impl HomeSettingsPage {
             .child(label.into())
     }
 
-    #[cfg(not(feature = "fusion"))]
+    #[cfg(not(all(windows, feature = "fusion")))]
     fn tile(
         &self,
         id: &'static str,
@@ -645,11 +645,11 @@ impl Render for HomeSettingsPage {
         let version = self.version();
         let title = rsx! {
             <div flex items_center flex_wrap gap={px(10.0)}>
-                <div text_size={px(18.0)} font_weight={FontWeight::SEMIBOLD}>{if cfg!(feature = "fusion") {home_page_label()}else{"EaClip"}}</div>
+                <div text_size={px(18.0)} font_weight={FontWeight::SEMIBOLD}>{if cfg!(all(windows, feature = "fusion")) {home_page_label()}else{"EaClip"}}</div>
                 {widgets::description(palette).child(version)}
             </div>
         };
-        #[cfg(not(feature = "fusion"))]
+        #[cfg(not(all(windows, feature = "fusion")))]
         let title = title.child(rsx! {
             <div h={px(20.0)} px={px(8.0)} flex items_center gap={px(5.0)} rounded_full
                 bg={color(&t.accent).opacity(0.12)} text_size={px(11.0)}
@@ -664,7 +664,7 @@ impl Render for HomeSettingsPage {
                 {self.account_actions(&t, palette, cx)}
             </div>
         };
-        #[cfg(not(feature = "fusion"))]
+        #[cfg(not(all(windows, feature = "fusion")))]
         let tiles = rsx! { <div w_full flex flex_wrap gap={px(8.0)} /> }
             .child(self.tile("clipboard", "clipboard", tr("剪贴板设置", "Clipboard settings"),
                 tr("调整粘贴方式、历史上限和列表显示", "Adjust pasting, history and list display"), &t, palette)
@@ -677,7 +677,7 @@ impl Render for HomeSettingsPage {
                 .on_click(cx.listener(|this, _, _, cx| if !this.leave_locked { cx.emit(HomeEvent::Open(UPDATE_PAGE)) })));
 
         // Wrap in groups of four so the last shortcut never occupies a row by itself.
-        #[cfg(not(feature = "fusion"))]
+        #[cfg(not(all(windows, feature = "fusion")))]
         let launch = rsx! { <div w_full flex flex_wrap gap={px(2.0)} p={px(4.0)} /> }
             .children(QUICK_OPEN.chunks(4).map(|group| {
                 let shortcuts = group.iter().map(|&(menu, zh, en, icon)| {
@@ -705,14 +705,14 @@ impl Render for HomeSettingsPage {
             }));
 
         let top = div().w_full().min_w_0().flex_none().flex().flex_col().gap(px(12.)).child(header);
-        #[cfg(feature = "fusion")]
+        #[cfg(all(windows, feature = "fusion"))]
         let top = top.child(self.workspace(&t, palette, cx));
         let page = rsx! { <div w_full min_w_0 flex_none flex flex_col gap={px(20.0)} text_color={color(&t.text)} /> }
             .child(top.child(self.cloud_card(&t, palette, cx)))
             .children(self.message.as_ref().map(|(error, message)| {
                 widgets::note(message.clone(), palette).text_color(color(if *error { &t.error } else { &t.accent }))
             }));
-        #[cfg(not(feature = "fusion"))]
+        #[cfg(not(all(windows, feature = "fusion")))]
         let page = page
             .child(tiles)
             .child(widgets::section(tr("快捷打开", "Quick open"), &s, &t)
