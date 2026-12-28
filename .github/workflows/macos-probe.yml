@@ -85,6 +85,7 @@ jobs:
           grep -F 'mixed_density_selection_maps_negative_desktop_and_preserves_retina_edges ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'gallery_catalog_roundtrips_and_never_follows_links_or_deletes_media ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'gallery_previews_synthetic_pixels_and_filters_synthetic_metadata ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'gallery_copy_preserves_newer_text_on_a_private_pasteboard ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'scrolled_pixels_match_source_on_both_axes_and_undo_restores_viewport ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'rendered_pixels_outlive_the_stitcher_and_preserve_row_order ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'cancel_wakes_both_startup_waits_and_rejects_late_permission_replies ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -190,6 +191,7 @@ jobs:
           grep -F 'macos_private_pasteboard_rtf_and_legacy_html_without_body ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'files_use_individual_urls_and_mixed_items_remain_available ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_menu_rechecks_plain_text_and_the_original_ticket ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_native_copy_rejects_missing_selection_without_menu_options ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'private_text_preserves_unicode_and_refuses_cancelled_or_stale_writes ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'test active_window::tests::last_visible_foreground_skips_except_and_invisible ... ok' "$RUNNER_TEMP/core-tests.txt"
 

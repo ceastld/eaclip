@@ -12,6 +12,8 @@ unsafe extern "C" {
     fn rustshot_gallery_test_catalog() -> bool;
     #[cfg(test)]
     fn rustshot_gallery_test_media() -> bool;
+    #[cfg(test)]
+    fn rustshot_gallery_test_copy() -> bool;
 }
 
 fn checked(code: i32) -> Result<(), String> {
@@ -64,5 +66,13 @@ mod tests {
     #[test]
     fn gallery_previews_synthetic_pixels_and_filters_synthetic_metadata() {
         assert!(unsafe { rustshot_gallery_test_media() });
+    }
+
+    #[test]
+    fn gallery_copy_preserves_newer_text_on_a_private_pasteboard() {
+        assert!(
+            unsafe { rustshot_gallery_test_copy() },
+            "需要 macOS 剪贴板服务才能验证图库延迟复制"
+        );
     }
 }

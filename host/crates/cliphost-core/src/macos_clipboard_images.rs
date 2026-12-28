@@ -172,16 +172,19 @@ impl ImageBatch {
                 &self.items,
             )?)
         };
-        // Recheck the board after slow decoding, without holding the DB lock.
-        if !current() {
-            return Ok(None);
-        }
-        let result =
-            store
-                .lock()
-                .persist_image_batch(&self.items, prepared.as_ref(), hidden, || {
+        // AppKit may synchronously call back into the host. Never query it
+        // with SQLite locked, or reuse a version checked before a lock wait.
+        let result = loop {
+            if !current() || !allowed(&self.apps) {
+                return Ok(None);
+            }
+            if let Some(db) = store.try_lock() {
+                break db.persist_image_batch(&self.items, prepared.as_ref(), hidden, || {
                     allowed(&self.apps)
                 })?;
+            }
+            drop(store.try_lock_for(MONITORED_CAPTURE_SAVE_RETRY_DELAY));
+        };
         if let Some(saved) = &result {
             self.items.retain(|i| {
                 !saved

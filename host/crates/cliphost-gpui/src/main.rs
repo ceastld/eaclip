@@ -621,8 +621,13 @@ fn run() -> Result<(), String> {
             .expect("configure GPUI root HWND");
         startup_diagnostics::phase("gpui.root_window.ready");
         if let Some(service) = &running_service {
-            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            #[cfg(target_os = "macos")]
             if !service.isolated() && !cliphost_core::is_headless() && !cliphost_core::NATIVE_ACCEPTANCE_BUILD {
+                let host = service.state();
+                cx.on_system_quit_requested(move || {
+                    host.chrome_web_action(&json!({"kind":"mainHostCommand", "command":"exit"}));
+                });
+                #[cfg(feature = "fusion")]
                 macos_capture_menu::install(handle, service.state(), cx);
             }
             #[cfg(windows)]

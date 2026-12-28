@@ -111,13 +111,14 @@ impl HostState {
         let items = get_items_by_ids(&store.lock(), &ids);
         after_read();
         self.verify_native_clipboard_action(request)?;
-        // Only the Mac history menu supplies this flag. Never partially copy a
-        // stale selection, or fall back to publishing an image/file as text.
+        // Keyboard and preview actions omit the menu's plain-text flag.
+        // A missing row must abort every Mac copy before preparing a write.
+        #[cfg(target_os = "macos")]
+        if items.len() != ids.len() {
+            return Err("所选记录已变化，请重新选择。".into());
+        }
         #[cfg(target_os = "macos")]
         let opts = if let Some(plain) = params.get("macosPlainText").and_then(Value::as_bool) {
-            if items.len() != ids.len() {
-                return Err("所选记录已变化，请重新选择。".into());
-            }
             if plain && !items.iter().all(|item| matches!(item.kind,
                 ClipKind::TextClipItem | ClipKind::LinkClipItem |
                 ClipKind::HtmlClipItem | ClipKind::QQRichTextItem))
@@ -603,6 +604,7 @@ mod tests {
                     text.id.as_str(),
                     text.id.as_str(),
                     html.id.as_str(),
+                    #[cfg(not(target_os = "macos"))]
                     "missing",
                 ],
             ] {
@@ -613,7 +615,12 @@ mod tests {
                 );
             }
             assert_eq!(f.writes.load(Ordering::SeqCst), 10);
-            for params in [Value::Null, json!({"ids":[]}), json!({"ids":["missing"]})] {
+            for params in [
+                Value::Null,
+                json!({"ids":[]}),
+                #[cfg(not(target_os = "macos"))]
+                json!({"ids":["missing"]}),
+            ] {
                 assert_eq!(
                     f.host.copy_items(&params).unwrap_err(),
                     f.host.copy_items_native(&params, &request).unwrap_err()
@@ -622,6 +629,25 @@ mod tests {
             assert_history_untouched(&f, &[html, text, files]);
             assert!(f.host.inner.lock().window_visible);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_native_copy_rejects_missing_selection_without_menu_options() {
+        let f = fixture(0);
+        let text = ClipRecord::new_text("first", "native-test");
+        insert_history(&f, &text);
+        let request = f.host.capture_native_clipboard_action(None).unwrap();
+        for params in [
+            json!({"id":text.id, "ids":[text.id, "missing"], "sourceHandle":42}),
+            json!({"ids":["missing", text.id]}),
+            json!({"ids":["missing"]}),
+        ] {
+            let error = f.host.copy_items_native(&params, &request).unwrap_err();
+            assert_eq!(error, "所选记录已变化，请重新选择。");
+        }
+        assert_eq!(f.writes.load(Ordering::SeqCst), 0);
+        assert_history_untouched(&f, &[text]);
     }
 
     #[cfg(target_os = "macos")]

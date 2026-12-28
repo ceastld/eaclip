@@ -416,6 +416,25 @@ mod tests {
         assert!(pair(&png)
             .into_record(dir, false, false, "", &|_, _| None)
             .is_none());
+        // A long-running database operation intervenes after validation.
+        // Do not commit the first check's version once the board has changed.
+        let checks = std::cell::Cell::new(0);
+        let busy = store.lock();
+        pair(&png).image_batch(dir).unwrap().publish(
+            &store,
+            &hub,
+            true,
+            &Default::default(),
+            None,
+            || {
+                checks.set(checks.get() + 1);
+                checks.get() == 1
+            },
+            |_| true,
+        );
+        assert_eq!(checks.get(), 2);
+        assert!(busy.list_clips().unwrap().is_empty());
+        drop(busy);
         for current in [false, true] {
             let checks = std::cell::Cell::new(0);
             pair(&png).image_batch(dir).unwrap().publish(
@@ -427,10 +446,10 @@ mod tests {
                 || current,
                 |_| {
                     checks.set(checks.get() + 1);
-                    checks.get() < 3 // consent revoked immediately before commit
+                    checks.get() < 4 // consent revoked immediately before commit
                 },
             );
-            assert_eq!(checks.get(), if current { 3 } else { 1 });
+            assert_eq!(checks.get(), if current { 4 } else { 1 });
             assert!(store.lock().list_clips().unwrap().is_empty());
             assert!(store
                 .lock()

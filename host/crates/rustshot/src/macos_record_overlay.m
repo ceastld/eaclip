@@ -1,6 +1,7 @@
 // A recording canvas contains only transparent pixels and these vector marks.
 // It never takes a screen snapshot or installs a global input monitor.
 #import "macos_record_overlay.h"
+#import "macos_display_filter.h"
 #import <QuartzCore/QuartzCore.h>
 #include <math.h>
 #include <unistd.h>
@@ -340,12 +341,30 @@ static NSPanel *moviePanel(NSRect frame, NSInteger level) {
 }
 @end
 
+// Minimal stand-ins for ScreenCaptureKit objects, which have no public init.
+@interface RSOwnerFixture : NSObject
+@property(nonatomic) pid_t processID;
+@property(nonatomic,strong) id owningApplication;
+@end
+@implementation RSOwnerFixture
+@end
+
 // Offscreen fixture only. It never creates a window, queries the available
 // displays or accesses the screen, pasteboard, microphone or file system.
 int rustshot_movie_overlay_test(void) {
     @autoreleasepool {
         if (!matchingWindow(51, 51, getpid()) || matchingWindow(51, 50, getpid()) ||
             matchingWindow(51, 51, -1) || matchingWindow(0, 0, getpid())) return 1;
+        RSOwnerFixture *mine = [RSOwnerFixture new], *other = [RSOwnerFixture new];
+        RSOwnerFixture *window = [RSOwnerFixture new];
+        mine.processID = getpid();
+        other.processID = -1;
+        window.owningApplication = other;
+        if (rustshotCaptureOwner(@[],@[]) ||
+            rustshotCaptureOwner(@[(id)other],@[(id)window]) ||
+            rustshotCaptureOwner(@[(id)other,(id)mine],@[]) != (id)mine) return 20;
+        window.owningApplication = mine;
+        if (rustshotCaptureOwner(@[(id)other],@[(id)window]) != (id)mine) return 21;
         CGRect screen = CGRectMake(-1440, -200, 1440, 900);
         if (!CGRectEqualToRect(overlayFrame(screen, CGRectZero, CGSizeZero), screen)) return 2;
         CGRect crop = overlayFrame(screen, CGRectMake(20, 40, 640, 240), CGSizeMake(2880, 1800));

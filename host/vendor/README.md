@@ -10,6 +10,7 @@
 本地补丁：
 
 - `gpui/src/platform/mac/platform.rs` 写入文本时附加 `cc.alinko.eaclip.internal` 标记，避免搜索框、编辑器和日志复制绕过宿主的自写排除。
+- `gpui/src/app.rs`、`gpui/src/platform.rs` 和 `gpui/src/platform/mac/platform.rs` 增加仅在 macOS 可用的 `App::on_system_quit_requested`。交互宿主注册后，应用委托取消系统发起的普通退出，在下一轮主队列执行与菜单退出相同的保存检查。检查通过后，`App::quit` 的异步退出放行一次。未注册的实例维持默认行为。强制退出不经过此检查，系统注销若被取消需重新发起。
 
 - `gpui/src/platform/mac/{events,window,platform}.rs` 适配本仓扩展的修饰键事件和光标类型。macOS 继续按修饰键与大写锁定状态去重，不填 Windows 物理键码。移动使用张开的手形，Windows 自定义光标句柄回退到系统箭头。
 

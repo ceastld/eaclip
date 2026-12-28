@@ -748,6 +748,15 @@ impl App {
         subscription
     }
 
+    /// Intercept an ordinary macOS termination request, such as Quit in the Dock.
+    /// AppKit cancels that request and schedules the handler on the main queue.
+    /// Call [App::quit] after saving or leave the app running to decline.
+    /// Without a handler, system termination proceeds normally.
+    #[cfg(target_os = "macos")]
+    pub fn on_system_quit_requested(&self, callback: impl Fn() + 'static) {
+        self.platform.on_system_quit_requested(Rc::new(callback));
+    }
+
     /// Gracefully quit the application via the platform's standard routine.
     pub fn quit(&self) {
         self.platform.quit();

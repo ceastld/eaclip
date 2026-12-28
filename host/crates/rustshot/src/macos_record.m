@@ -23,7 +23,8 @@ enum {
     MovieOK = 0, MovieUnsupported, MovieThread, MovieAccess, MovieDisplay,
     MoviePath, MovieExists, MovieCodec, MovieStart, MovieTimeout, MovieFailed,
     MovieInvalid, MoviePublish, MovieBusy, MovieIdle, MovieRegionInvalid,
-    MovieMicDenied, MovieMicUsage, MovieNoMic, MovieStartupCancelled, MovieOverlayUnavailable
+    MovieMicDenied, MovieMicUsage, MovieNoMic, MovieStartupCancelled, MovieOverlayUnavailable,
+    MovieExclusionUnavailable
 };
 
 const char *rustshot_movie_message(int code) {
@@ -47,6 +48,7 @@ const char *rustshot_movie_message(int code) {
         case MovieMicUsage: return "当前程序包缺少麦克风用途声明，无法启用麦克风。";
         case MovieNoMic: return "没有可用的麦克风，请连接输入设备或取消勾选麦克风。";
         case MovieOverlayUnavailable: return "无法单独录制标注画布。请重试，或取消勾选实时标注。";
+        case MovieExclusionUnavailable: return "无法排除 EaClip 窗口，已停止录屏。请打开主窗口后重试。";
         default: return "系统录屏服务出错。";
     }
 }
@@ -316,14 +318,14 @@ API_AVAILABLE(macos(15.0))
     if (!displayID) displayID = CGMainDisplayID();
     dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC);
     __block SCContentFilter *filter = nil;
-    // A newly ordered panel may not yet be in the WindowServer snapshot.
-    // Retry only that case. Never substitute a less restrictive filter.
+    // The application or a newly ordered panel can be missing from the
+    // WindowServer snapshot. Never substitute a less restrictive filter.
     for (int attempt = 0; attempt < 3 && !filter; ++attempt) {
         if (attempt) usleep(50000);
         if ([self startupCancelled]) return MovieStartupCancelled;
         dispatch_semaphore_t ready = _contentReady;
         __block int query = MovieDisplay;
-        [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
+        [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:NO
             completionHandler:^(SCShareableContent *content, NSError *error) {
                 @try {
                     if (error) {
@@ -336,6 +338,7 @@ API_AVAILABLE(macos(15.0))
                             query = MovieOverlayUnavailable;
                             filter = rustshotMovieOverlayFilter(content, candidate, options.inkWindow);
                         } else {
+                            query = MovieExclusionUnavailable;
                             filter = rustshotDisplayFilter(content, candidate);
                         }
                         break;
@@ -348,9 +351,9 @@ API_AVAILABLE(macos(15.0))
             }];
         int queryResult = [self waitForContent:deadline];
         if (queryResult) return queryResult;
-        if (!filter && query != MovieOverlayUnavailable) return query;
+        if (!filter && query != MovieOverlayUnavailable && query != MovieExclusionUnavailable) return query;
     }
-    if (!filter) return MovieOverlayUnavailable;
+    if (!filter) return options.annotate ? MovieOverlayUnavailable : MovieExclusionUnavailable;
     if (options.microphone) {
         if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized)
             return MovieMicDenied;

@@ -328,6 +328,7 @@ static NSButton *rssButton(NSView *view, NSString *label, id target, SEL action,
     }
     if (!screen) { [self interrupt:@"未找到原显示器，请重新选择。"]; return; }
     SCContentFilter *filter = rustshotDisplayFilter(content,screen);
+    if (!filter) { [self interrupt:@"无法排除 EaClip 窗口，请重新截图。"]; return; }
     CGSize points = filter.contentRect.size;
     if (round(points.width*filter.pointPixelScale) != self.pixels.width ||
         round(points.height*filter.pointPixelScale) != self.pixels.height) {
@@ -371,7 +372,7 @@ static NSButton *rssButton(NSView *view, NSString *label, id target, SEL action,
 - (void)requestStream {
     self.generation++;
     NSUInteger generation = self.generation;
-    [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
+    [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:NO
         completionHandler:^(SCShareableContent *content, NSError *error) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (self.generation != generation || self.closing || self.paused || self.stopped) return;

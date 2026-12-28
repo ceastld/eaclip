@@ -74,7 +74,7 @@ static int readContent(uint32_t requested, void *output, DisplaySink list, Image
     __block SCShareableContent *available = nil;
     __block NSError *queryError = nil;
     [SCShareableContent getShareableContentExcludingDesktopWindows:YES
-        onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *content, NSError *error) {
+        onScreenWindowsOnly:NO completionHandler:^(SCShareableContent *content, NSError *error) {
             available = content;
             queryError = error;
             dispatch_semaphore_signal(ready);
@@ -87,6 +87,7 @@ static int readContent(uint32_t requested, void *output, DisplaySink list, Image
     for (SCDisplay *screen in available.displays) {
         if (!list && screen.displayID != (requested ? requested : main)) continue;
         SCContentFilter *filter = rustshotDisplayFilter(available,screen);
+        if (!filter) return RSCaptureFailed;
         CGSize size = filter.contentRect.size;
         double scale = filter.pointPixelScale;
         uint32_t width = rustshot_macos_pixels(size.width, scale);

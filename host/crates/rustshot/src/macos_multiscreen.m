@@ -354,7 +354,7 @@ void rustshot_start_multiscreen(RSMReply reply) {
             if (active && active == rsmCurrent && !active.ready)
                 [active closeWithImage:nil error:@"跨屏截图超时，请重试。"];
         });
-        [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
+        [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:NO
             completionHandler:^(SCShareableContent *content,NSError *error) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (session != rsmCurrent) return;
