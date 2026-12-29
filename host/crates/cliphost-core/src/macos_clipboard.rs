@@ -11,9 +11,25 @@ pub(crate) enum FavoriteMedia {
 }
 
 pub(super) fn blocked(apps: &[String], blacklist: &str) -> bool {
-    apps.iter().any(|name| {
-        super::process_is_blacklisted(name, blacklist)
-            || super::process_is_blacklisted(&format!("{name}.app"), blacklist)
+    if apps.is_empty() || blacklist.trim().is_empty() {
+        return false;
+    }
+    super::split_process_names(blacklist).iter().any(|rule| {
+        let rule = rule.trim();
+        // Previously the process picker could save a Windows-style .exe
+        // suffix. Accept those rules without truncating a real bundle ID.
+        let legacy = super::strip_exe(rule);
+        apps.iter().any(|value| {
+            let name = value.trim();
+            !name.is_empty()
+                && [rule, &legacy].iter().any(|candidate| {
+                    candidate.eq_ignore_ascii_case(name)
+                        || (candidate.len() == name.len() + 4
+                            && candidate.as_bytes()[..name.len()]
+                                .eq_ignore_ascii_case(name.as_bytes())
+                            && candidate.as_bytes()[name.len()..].eq_ignore_ascii_case(b".app"))
+                })
+        })
     })
 }
 
@@ -356,6 +372,34 @@ mod tests {
     use super::payload::Payload;
     use super::*;
     use crate::model::ClipKind;
+
+    #[test]
+    fn macos_source_exclusion_keeps_bundle_ids_spaces_and_legacy_rules() {
+        let names = [
+            "星光 阅读".into(),
+            "Reader Pro".into(),
+            "com.example.Reader.exe".into(),
+        ];
+        for rule in [
+            "星光 阅读",
+            " reader pro.APP ",
+            "a，b； READER PRO.exe",
+            "com.example.reader.EXE",
+        ] {
+            assert!(blocked(&names, rule), "{rule}");
+        }
+        for rule in [
+            "",
+            "Reader",
+            "com.example.Reader",
+            "星光",
+            "com.example",
+            "Reader Pro.app2",
+        ] {
+            assert!(!blocked(&names, rule), "{rule}");
+        }
+        assert!(!blocked(&["".into(), " ".into()], ".app"));
+    }
 
     #[test]
     fn macos_payload_checks_aliases_and_text_limits_before_publication() {

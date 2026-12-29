@@ -2,6 +2,27 @@
 //! returning to the original app. It never resolves a new receiver or retries.
 use super::*;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MacHistoryOrder {
+    OldestFirst,
+    NewestFirst,
+}
+
+impl MacHistoryOrder {
+    pub(crate) fn arrange(self, rows: Vec<ClipRecord>) -> Result<Vec<ClipRecord>, String> {
+        if !(2..=50).contains(&rows.len()) {
+            return Err(retired());
+        }
+        let mode = match self {
+            Self::OldestFirst => "ascending",
+            Self::NewestFirst => "descending",
+        };
+        // Use the same full timestamps and batch subindices as Windows.
+        // Selection::read keeps the caller's order for the revision check.
+        Ok(order_clips_for_paste(rows, &[], mode))
+    }
+}
+
 fn retired() -> String {
     tr(
         "所选内容、窗口或剪贴板已变化，已取消粘贴。",
@@ -64,6 +85,22 @@ fn validate_item(item: &ClipRecord, plain: bool) -> Result<(), String> {
         Ok(())
     } else {
         Err(unsupported())
+    }
+}
+
+fn output_idle(inner: &HostInner) -> bool {
+    #[cfg(target_os = "macos")]
+    if inner.macos_fifo.armed() || inner.macos_quick.strong_count() != 0 {
+        return false;
+    }
+    inner.fifo.as_ref().is_none_or(Vec::is_empty)
+        && !inner.qp.overlay_visible
+        && !inner.qp.commit_in_flight
+}
+
+impl HostState {
+    pub fn macos_history_output_idle(&self) -> bool {
+        output_idle(&self.inner.lock())
     }
 }
 
@@ -135,9 +172,7 @@ impl Selection {
             || inner.macos_list_generation != self.generation
             || inner.fifo_generation != self.fifo_generation
             || inner.qp.cancel_generation != self.cancel_generation
-            || inner.fifo.as_ref().is_some_and(|queue| !queue.is_empty())
-            || inner.qp.overlay_visible
-            || inner.qp.commit_in_flight
+            || !output_idle(inner)
             || host
                 .verify_native_clipboard_action_locked(inner, &self.ticket)
                 .is_err()
@@ -145,10 +180,7 @@ impl Selection {
             return false;
         }
         #[cfg(target_os = "macos")]
-        if inner.macos_fifo.armed()
-            || !inner.macos_quick.ptr_eq(&self.quick)
-            || self.quick.strong_count() != 0
-        {
+        if !inner.macos_quick.ptr_eq(&self.quick) {
             return false;
         }
         let cfg = &inner.config;
@@ -331,6 +363,32 @@ mod native {
     }
 
     impl MacListPaste {
+        pub fn matches_history(&self, ids: &[String], version: i64) -> bool {
+            !self.selection.favorite
+                && !self.selection.plain
+                && ids.len() >= 2
+                && ids == self.selection.ids
+                && version == self.version
+        }
+
+        // Copy-only has no destination, simulated keystroke or usage update.
+        // Perform the same final guards even when history capture is paused.
+        pub(super) fn copy_history(self, host: &HostState) -> Result<(), String> {
+            if !self.matches_history(&self.selection.ids, self.version) {
+                return Err(retired());
+            }
+            let Self {
+                selection,
+                pins,
+                payload,
+                version,
+            } = self;
+            let _operation = host.clipboard_operation.try_lock().ok_or_else(retired)?;
+            verify(&selection, &pins, host)?;
+            payload.write_macos_if_unchanged(version, || verify(&selection, &pins, host))?;
+            Ok(())
+        }
+
         pub(super) fn prepare(
             host: &HostState,
             selection: Selection,
@@ -433,11 +491,64 @@ mod native {
     }
 
     impl HostState {
+        /// A prepared batch owns one reveal hold, which keeps the clipboard
+        /// window visible. The normal hide snapshot reports that hold as a
+        /// modal. Permit only the caller's hold, never a competing operation.
+        pub fn macos_list_action_ready(&self, batch: Option<&MacListPaste>) -> bool {
+            let inner = self.inner.lock();
+            inner.window_visible
+                && !inner.is_collapsed
+                && !inner.edge_tucked
+                && !inner.spa_modal_open
+                && !inner.spa_overlay_open
+                && !inner.has_open_host_overlay
+                && !inner.is_layout_busy
+                && !inner.move_interaction_active
+                && !inner.ole_drag_active
+                && !native_incoming_drag_for(&inner, "clipboard")
+                && !native_context_menu_for(&inner, "clipboard")
+                && !crate::window_chrome::is_in_move_size(inner.host_hwnd)
+                && inner.native_reveal_in_flight == usize::from(batch.is_some())
+                && batch.is_none_or(|plan| plan.selection.valid(self, &inner))
+        }
+
         pub fn macos_prepare_list_paste(
             &self,
             ids: &[String],
             favorite: bool,
             plain: bool,
+            version: i64,
+            ticket: &NativeClipboardActionRequest,
+        ) -> Result<MacListPaste, String> {
+            self.prepare_macos_list_output(ids, favorite, plain, None, version, ticket)
+        }
+
+        pub fn macos_prepare_history_batch(
+            &self,
+            ids: &[String],
+            order: MacHistoryOrder,
+            version: i64,
+            ticket: &NativeClipboardActionRequest,
+        ) -> Result<MacListPaste, String> {
+            self.prepare_macos_list_output(ids, false, false, Some(order), version, ticket)
+        }
+
+        pub fn macos_commit_history_copy(&self, prepared: MacListPaste) -> Result<(), String> {
+            self.require_external_effects("copy selected history")?;
+            if !self.macos_list_action_ready(Some(&prepared))
+                || pasteboard_version() != Some(prepared.version)
+            {
+                return Err(retired());
+            }
+            prepared.copy_history(self)
+        }
+
+        fn prepare_macos_list_output(
+            &self,
+            ids: &[String],
+            favorite: bool,
+            plain: bool,
+            order: Option<MacHistoryOrder>,
             version: i64,
             ticket: &NativeClipboardActionRequest,
         ) -> Result<MacListPaste, String> {
@@ -448,6 +559,10 @@ mod native {
             }
             let (selection, rows) =
                 Selection::capture(self, ids, favorite, plain, ticket, deadline)?;
+            let rows = match order {
+                Some(order) => order.arrange(rows)?,
+                None => rows,
+            };
             let prepared = MacListPaste::prepare(self, selection, &rows)?;
             if prepared.version != version || pasteboard_version() != Some(version) {
                 return Err(retired());

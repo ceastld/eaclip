@@ -22,7 +22,7 @@ typedef NSDictionary<NSString *, id> *GalleryEntry;
 typedef struct { uint64_t device, inode; } RSGFileID;
 typedef NS_ENUM(NSInteger, GalleryChange) { GReload, GImport, GStar, GRemove, GClear };
 typedef NS_ENUM(NSInteger, GalleryAction) {
-    GOpen, GReveal, GCopy, GEdit, GPin = 4, GConvert,
+    GOpen, GReveal, GCopy, GEdit, GPin = 4, GConvert, GSaveMovie,
     GStitch = 10, GPdf, GExport, GInspect, GAdjust
 };
 enum { MaxEntries = 2000, MaxIndex = 8 * 1024 * 1024, MaxImage = 64 * 1024 * 1024,
@@ -178,6 +178,7 @@ static BOOL gMatches(GalleryEntry row, NSInteger filter, NSString *query) {
 @property(nonatomic) off_t size;
 @property(nonatomic) NSUInteger remaining;
 @property(nonatomic, copy) NSString *type;
+@property(nonatomic, copy) NSString *identity;
 @property(nonatomic, strong) NSURL *url;
 @end
 
@@ -185,7 +186,7 @@ static BOOL gMatches(GalleryEntry row, NSInteger filter, NSString *query) {
 - (void)dealloc { if (_handle >= 0) close(_handle); }
 - (BOOL)resourceLoader:(AVAssetResourceLoader *)loader
     shouldWaitForLoadingOfRequestedResource:(AVAssetResourceLoadingRequest *)request {
-    if (![request.request.URL isEqual:self.url]) return NO;
+    if (![request.request.URL isEqual:self.url] || ![gIdentity(self.handle) isEqual:self.identity]) return NO;
     AVAssetResourceLoadingContentInformationRequest *info = request.contentInformationRequest;
     info.contentType = self.type;
     info.contentLength = self.size;
@@ -197,13 +198,13 @@ static BOOL gMatches(GalleryEntry row, NSInteger filter, NSString *query) {
         if (start < 0 || start > self.size || pos < start || data.requestedLength < 0) return NO;
         off_t end = data.requestsAllDataToEndOfResource ? self.size :
             start + MIN(self.size - start, (off_t)data.requestedLength);
-        if (pos > end || end - pos > (off_t)self.remaining) return NO;
+        if (pos > end || (uint64_t)(end - pos) > self.remaining) return NO;
         while (pos < end && ![request isCancelled]) @autoreleasepool {
             NSUInteger wanted = (NSUInteger)MIN(end - pos, 128 * 1024);
             NSMutableData *part = [NSMutableData dataWithLength:wanted];
             ssize_t n = pread(self.handle, part.mutableBytes, wanted, pos);
             if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) {
+            if (n <= 0 || ![gIdentity(self.handle) isEqual:self.identity]) {
                 [request finishLoadingWithError:[NSError errorWithDomain:NSPOSIXErrorDomain code:EIO userInfo:nil]];
                 return YES;
             }
@@ -228,9 +229,10 @@ static BOOL gMovieHeader(int fd) {
 static AVURLAsset *gMovieAsset(int fd, GalleryEntry row, NSUInteger budget, id *lease) {
     if (!gMovieHeader(fd)) return nil;
     RSGFilmSource *source = [RSGFilmSource new];
-    source.handle = dup(fd);
+    source.handle = fcntl(fd,F_DUPFD_CLOEXEC,0);
     if (source.handle < 0) return nil;
     source.size = [row[@"size"] longLongValue];
+    source.identity = row[@"identity"];
     source.remaining = budget;
     BOOL mov = [[row[@"path"] pathExtension].lowercaseString isEqual:@"mov"];
     source.type = mov ? UTTypeQuickTimeMovie.identifier : UTTypeMPEG4Movie.identifier;
@@ -283,6 +285,31 @@ BOOL rsgVideoCurrent(NSDictionary *entry) {
     if (fd < 0) return NO;
     close(fd);
     return YES;
+}
+
+NSFileHandle *rsgHoldMovie(NSDictionary *entry) {
+    if (!gVideo(entry)) return nil;
+    int fd = gCurrent(entry);
+    if (fd < 0) return nil;
+    struct stat s;
+    if (fstat(fd,&s) || s.st_size != [entry[@"size"] longLongValue] || !gMovieHeader(fd) ||
+        ![gIdentity(fd) isEqual:entry[@"identity"]]) {
+        close(fd);
+        return nil;
+    }
+    return [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
+}
+
+BOOL rsgHeldMovieCurrent(NSDictionary *entry, NSFileHandle *file) {
+    return file && [gIdentity(file.fileDescriptor) isEqual:entry[@"identity"]] && rsgVideoCurrent(entry);
+}
+
+// Playback and GIF decoding have separate delegates and read budgets. A long
+// recording can be played or copied even when it exceeds the GIF tool limit.
+AVURLAsset *rsgPlaybackAsset(NSDictionary *entry, NSFileHandle *file, id *lease) {
+    if (!rsgHeldMovieCurrent(entry,file)) return nil;
+    uint64_t bytes = [entry[@"size"] unsignedLongLongValue];
+    return gMovieAsset(file.fileDescriptor,entry,MAX(4ULL*1024*1024*1024,bytes*2),lease);
 }
 
 AVURLAsset *rsgVideoAsset(NSDictionary *entry, id *lease) {
@@ -371,7 +398,15 @@ GalleryCopyResult rsgCopyData(NSPasteboard *board, NSData *bytes, NSString *type
     NSInteger owner = [board clearContents];
     if (owner < 0 || owner == expected) return GCopyFailed;
     if (board.changeCount != owner) return GCopyChanged;
-    return [board writeObjects:items] ? GCopyDone : GCopyFailed;
+    if (![board writeObjects:items]) return GCopyFailed;
+    return board.changeCount == owner ? GCopyDone : GCopyChanged;
+}
+
+GalleryCopyResult rsgCopyMovie(NSPasteboard *board, NSDictionary *entry, NSFileHandle *file, int64_t expected) {
+    if (!rsgHeldMovieCurrent(entry,file)) return GCopyFailed;
+    NSURL *url = [NSURL fileURLWithPath:entry[@"path"] isDirectory:NO];
+    NSData *reference = [url.absoluteString dataUsingEncoding:NSUTF8StringEncoding];
+    return rsgCopyData(board,reference,NSPasteboardTypeFileURL,expected);
 }
 
 static NSUInteger gFind(NSArray<GalleryEntry> *rows, NSString *path) {
@@ -681,7 +716,8 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
         [self button:gText(@"复制图片", @"Copy Image") x:255 y:9 width:115 action:@selector(media:)],
         [self button:gText(@"标注…", @"Annotate…") x:374 y:9 width:104 action:@selector(media:)],
         [self button:gText(@"贴到屏幕", @"Pin to Screen") x:482 y:9 width:119 action:@selector(media:)],
-        [self button:gText(@"截帧 / GIF…", @"Frame / GIF…") x:255 y:9 width:115 action:@selector(media:)]
+        [self button:gText(@"截帧 / GIF…", @"Frame / GIF…") x:374 y:9 width:104 action:@selector(media:)],
+        [self button:gText(@"另存副本…", @"Save Copy…") x:482 y:9 width:119 action:@selector(media:)]
     ];
     for (NSUInteger i = 0; i < self.actions.count; i++) self.actions[i].tag = i;
     self.star = [self button:gText(@"加星", @"Star") x:606 y:9 width:97 action:@selector(starItem:)];
@@ -696,12 +732,15 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
     BOOL ready = entry && available;
     BOOL image = [entry[@"kind"] isEqual:@"Image"];
     BOOL movie = [entry[@"kind"] isEqual:@"Movie"];
-    self.actions[GOpen].title = movie ? gText(@"播放", @"Play") : gText(@"打开", @"Open");
+    self.actions[GOpen].title = movie ? gText(@"预览", @"Preview") : gText(@"打开", @"Open");
     self.actions[GOpen].enabled = ready;
     self.actions[GReveal].enabled = available && chosen.count <= MaxGroup;
     self.actions[GReveal].toolTip = gText(@"一次最多显示 128 项。",@"Reveal up to 128 files at once.");
-    self.actions[GCopy].enabled = ready && !movie;
-    self.actions[GCopy].hidden = gVideo(entry);
+    self.actions[GCopy].title = movie ? gText(@"复制文件",@"Copy File") : gText(@"复制图片",@"Copy Image");
+    self.actions[GCopy].enabled = ready;
+    self.actions[GEdit].hidden = self.actions[GPin].hidden = movie;
+    self.actions[GSaveMovie].hidden = !movie;
+    self.actions[GSaveMovie].enabled = ready && movie;
     self.actions[GConvert].hidden = !gVideo(entry);
     self.actions[GConvert].enabled = ready && gVideo(entry);
     self.actions[GConvert].toolTip = gText(@"从本机 MP4、MOV 或 M4V 截取原尺寸画面或制作无声 GIF。",
@@ -1012,9 +1051,9 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
     if (!entry || self.acting) return;
     BOOL movie = [entry[@"kind"] isEqual:@"Movie"];
     BOOL gif = [entry[@"kind"] isEqual:@"GIF"];
-    if (action == GConvert) {
+    if (action == GConvert || action == GSaveMovie) {
         if (!gVideo(entry)) return;
-    } else if ((movie && action >= GCopy) || (gif && action >= GEdit)) return;
+    } else if ((movie && action > GCopy) || (gif && action >= GEdit)) return;
     int64_t version = -1;
     if (action == GCopy && rustshot_macos_clipboard_version(&version) != 0) {
         self.status.stringValue = gText(@"剪贴板不可用。", @"Clipboard unavailable.");
@@ -1059,7 +1098,7 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
                 BOOL ok = NO;
                 @try {
                     NSURL *url = [NSURL fileURLWithPath:entry[@"path"] isDirectory:NO];
-                    if (action == GOpen || action == GReveal) {
+                    if (action == GOpen || action == GReveal || movie) {
                         int current = gCurrent(entry);
                         if (current < 0) {
                             self.status.stringValue = gText(@"文件已变化，请重新添加。", @"File changed. Add it again.");
@@ -1068,10 +1107,13 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
                         close(current);
                     }
                     switch (action) {
-                        case GOpen: ok = [NSWorkspace.sharedWorkspace openURL:url]; break;
+                        case GOpen: ok = movie ? rsgOpenMovie(entry,NO) : [NSWorkspace.sharedWorkspace openURL:url]; break;
+                        case GSaveMovie: ok = rsgOpenMovie(entry,YES); break;
                         case GReveal: [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[url]]; ok = YES; break;
                         case GCopy: {
-                            GalleryCopyResult result = rsgCopyData(NSPasteboard.generalPasteboard, bytes, type, version);
+                            GalleryCopyResult result = movie ?
+                                rsgCopyMovie(NSPasteboard.generalPasteboard,entry,rsgHoldMovie(entry),version) :
+                                rsgCopyData(NSPasteboard.generalPasteboard,bytes,type,version);
                             if (result == GCopyChanged) {
                                 self.status.stringValue = gText(@"剪贴板已变化，已取消复制。",
                                     @"Clipboard changed. Copy cancelled.");
@@ -1086,8 +1128,13 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
                         default: break;
                     }
                 } @catch (NSException *error) {}
-                self.status.stringValue = ok ? (action == GCopy ? gText(@"已复制图片", @"Image copied") :
-                    [entry[@"path"] lastPathComponent]) : gText(@"操作失败，请重试。", @"Could not complete the action.");
+                if (ok) self.status.stringValue = action == GCopy ?
+                    (movie ? gText(@"已复制视频文件",@"Video file copied") : gText(@"已复制图片", @"Image copied")) :
+                    [entry[@"path"] lastPathComponent];
+                else self.status.stringValue = movie ?
+                    gText(@"视频不可用或正在处理另一段视频。请完成当前操作后重试。",
+                          @"Video unavailable or another video is in use. Finish that operation and retry.") :
+                    gText(@"操作失败，请重试。", @"Could not complete the action.");
             });
         }
     });
@@ -1141,7 +1188,7 @@ int rustshot_gallery_show(void) {
 }
 
 bool rustshot_gallery_busy(void) {
-    return NSThread.isMainThread && (gallery.pending != 0 || gallery.acting || rsgGIFBusy());
+    return NSThread.isMainThread && (gallery.pending != 0 || gallery.acting || rsgGIFBusy() || rsgMovieBusy());
 }
 
 // Called exclusively after a successful user-initiated save, on AppKit's queue.

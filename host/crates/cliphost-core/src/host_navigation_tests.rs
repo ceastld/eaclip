@@ -245,6 +245,25 @@ fn native_navigation_restores_hidden_or_folded_clipboard_without_stealing_focus(
 }
 
 #[test]
+fn macos_source_app_names_follow_copy_time_and_omit_hidden_and_unsafe_entries() {
+    crate::clipboard::force_headless(true);
+    let dir = tempdir().unwrap();
+    let host = HostState::open(AppPaths::from_data_root(dir.path().join("data")), 28965).unwrap();
+    let at = Utc::now();
+    let names = ["Editor Pro", "com.example.Sample.exe", " редактор Mac ", "EDITOR PRO",
+        "Recently Cleared", "/some/binary", "two;entries", "invalid\nlabel", ""];
+    let rows: Vec<_> = names.into_iter().enumerate().map(|(index, name)| {
+        let mut row = ClipRecord::new_text(&index.to_string(), name);
+        row.create_time = at + chrono::Duration::seconds(index as i64);
+        row.is_top = index == 0;
+        row
+    }).collect();
+    host.store().lock().insert_clips(&rows).unwrap();
+    host.inner.lock().deferred_hidden.lock().insert(rows[4].id.clone());
+    assert_eq!(host.macos_source_app_names(), ["EDITOR PRO", "редактор Mac", "com.example.Sample.exe"]);
+}
+
+#[test]
 fn macos_reopen_resolves_only_the_primary_tab_for_this_session() {
     crate::clipboard::force_headless(true);
     let dir = tempdir().unwrap();

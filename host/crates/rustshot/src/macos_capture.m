@@ -147,7 +147,7 @@ int rustshot_macos_clipboard_version(int64_t *version) {
     }
 }
 
-static int publishPNG(NSPasteboard *board, NSData *png, NSInteger expected) {
+static int publishPNG(NSPasteboard *board, NSData *png, NSInteger expected, BOOL internal) {
     if (!board) return RSClipboardUnavailable;
     if (!png.length) return RSInvalidPNG;
     CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)png, NULL);
@@ -161,6 +161,8 @@ static int publishPNG(NSPasteboard *board, NSData *png, NSInteger expected) {
 
     NSPasteboardItem *item = [NSPasteboardItem new];
     if (![item setData:png forType:NSPasteboardTypePNG]) return RSClipboardWriteFailed;
+    if (internal && ![item setString:@"1" forType:@"cc.alinko.eaclip.internal"])
+        return RSClipboardWriteFailed;
     NSArray *items = @[item];
     // AppKit has no atomic compare-and-replace. Finish preparation before the
     // last check, check ownership again after clearing and never retry a write.
@@ -171,13 +173,19 @@ static int publishPNG(NSPasteboard *board, NSData *png, NSInteger expected) {
     return [board writeObjects:items] ? RSSuccess : RSClipboardWriteFailed;
 }
 
+// A pin is already local. Permit explicit user actions without feeding
+// the rendered text image back into automatic clipboard history.
+int rustshot_publish_pin_png(NSPasteboard *board, NSData *png, NSInteger expected) {
+    return publishPNG(board,png,expected,YES);
+}
+
 int rustshot_macos_copy_png(const uint8_t *bytes, size_t length, int64_t expected) {
     @autoreleasepool {
         if (![NSThread isMainThread]) return RSClipboardMainThread;
         if (!length) return RSInvalidPNG;
         @try {
             NSData *png = [NSData dataWithBytes:bytes length:length];
-            return publishPNG([NSPasteboard generalPasteboard], png, expected);
+            return publishPNG([NSPasteboard generalPasteboard], png, expected, NO);
         } @catch (NSException *exception) {
             return RSClipboardWriteFailed;
         }
@@ -205,11 +213,11 @@ int rustshot_macos_private_roundtrip(void) {
             CGImageRelease(image);
             if (!png) return RSEncodingFailed;
             NSInteger before = board.changeCount;
-            int status = publishPNG(board, png, before);
+            int status = publishPNG(board, png, before, NO);
             if (status != RSSuccess) return status;
             NSInteger after = board.changeCount;
-            if (publishPNG(board, png, before) != RSClipboardChanged ||
-                publishPNG(board, [NSData data], after) != RSInvalidPNG ||
+            if (publishPNG(board, png, before, NO) != RSClipboardChanged ||
+                publishPNG(board, [NSData data], after, NO) != RSInvalidPNG ||
                 board.changeCount != after) return RSClipboardWriteFailed;
             NSArray<NSPasteboardItem *> *items = board.pasteboardItems;
             if (items.count != 1 || items.firstObject.types.count != 1 ||

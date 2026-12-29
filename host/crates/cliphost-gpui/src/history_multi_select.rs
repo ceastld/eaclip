@@ -1,6 +1,32 @@
 //! History actions shared by the floating toolbar and list-only shortcuts.
 use super::*;
 
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+#[path = "macos_multi_select.rs"]
+mod macos;
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct MultiSelection {
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    binding: Rc<macos::Binding>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Output {
+    Copy,
+    Paste,
+    ClearOnly,
+}
+
+impl MultiSelection {
+    fn output(&self) -> Output {
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        return self.binding.output();
+        #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+        Output::Paste
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MultiAction {
     OldestFirst,
@@ -9,6 +35,10 @@ enum MultiAction {
 }
 
 impl MultiAction {
+    fn offered(self, output: Output) -> bool {
+        output != Output::ClearOnly || self == Self::Clear
+    }
+
     fn shortcut(ch: char) -> Option<Self> {
         match ch {
             'a' => Some(Self::OldestFirst),
@@ -20,6 +50,7 @@ impl MultiAction {
 
     // Enter keeps selection order. These two actions follow copy time, even
     // when the user selected non-adjacent rows or the list contains pins.
+    #[cfg(any(test, not(all(target_os = "macos", feature = "fusion"))))]
     fn paste_order(self) -> Option<&'static str> {
         match self {
             Self::OldestFirst => Some("ascending"),
@@ -34,16 +65,17 @@ fn shortcuts_enabled(list_focused: bool, query: &str, composing: bool) -> bool {
 }
 
 impl ClipboardPreview {
-    fn multi_select_available(&self, cx: &gpui::App) -> bool {
-        // The Mac host currently offers copy only, without ordered batch paste.
-        #[cfg(windows)]
-        {
-            self.selected_ids.len() > 1 && !self.favorites_active && !self.list_hover_blocked(cx)
+    pub(super) fn multi_select_snapshot(&self, window: &Window, cx: &gpui::App) -> Option<MultiSelection> {
+        #[cfg(any(windows, all(target_os = "macos", feature = "fusion")))]
+        if self.selected_ids.len() < 2 || self.favorites_active || self.list_hover_blocked(cx) {
+            return None;
         }
-        #[cfg(not(windows))]
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        return self.mac_multi_binding(None, window, cx).map(|binding| MultiSelection { binding: Rc::new(binding) });
+        #[cfg(not(all(target_os = "macos", feature = "fusion")))]
         {
-            let _ = cx;
-            false
+            let _ = (window, cx);
+            cfg!(windows).then_some(MultiSelection {})
         }
     }
 
@@ -60,43 +92,66 @@ impl ClipboardPreview {
         ch: char,
         repeat: bool,
         task: Option<ChromeTask>,
-        window: &Window,
+        shown: Option<&MultiSelection>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(action) = MultiAction::shortcut(ch) else { return false };
-        if !self.multi_select_available(cx) || !self.multi_select_keys_active(window, cx) {
+        // Only a real, unmodified Mac list key may use a displayed destination.
+        if cfg!(target_os = "macos") && task.is_some() {
+            return false;
+        }
+        let Some(shown) = shown else { return false };
+        if !action.offered(shown.output()) || !self.multi_select_keys_active(window, cx) {
             return false;
         }
         if !repeat {
-            self.apply_multi_action(action, task, cx);
+            self.apply_multi_action(action, task, shown, window, cx);
         }
         true
     }
 
-    fn apply_multi_action(&mut self, action: MultiAction, task: Option<ChromeTask>, cx: &mut Context<Self>) {
-        if !self.multi_select_available(cx) {
+    fn apply_multi_action(
+        &mut self,
+        action: MultiAction,
+        task: Option<ChromeTask>,
+        shown: &MultiSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !action.offered(shown.output()) || self.multi_select_snapshot(window, cx).as_ref() != Some(shown) {
             return;
         }
         self.cancel_native_hover();
         self.history_idle.activity(Instant::now());
-        if let Some(order) = action.paste_order() {
-            self.execute_selection("paste", order, task, cx);
-        } else {
+        if action == MultiAction::Clear {
             self.selected_id.clear();
             self.selected_ids.clear();
             self.anchor = None;
             cx.notify();
+            return;
+        }
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        {
+            if task.is_none() {
+                self.mac_multi_output(action, shown.binding.clone(), window, cx);
+            }
+        }
+        #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+        if let Some(order) = action.paste_order() {
+            self.execute_selection("paste", order, task, cx);
         }
     }
 
     pub(super) fn multi_select_toolbar(
         &self,
+        shown: Option<MultiSelection>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        if !self.multi_select_available(cx) {
-            return None;
-        }
+        let shown = shown?;
+        let output = shown.output();
+        let copy = output == Output::Copy;
         let t = self.tokens.theme(self.dark);
         let shortcuts = self.multi_select_keys_active(window, cx);
         let mut bar = div()
@@ -126,15 +181,21 @@ impl ClipboardPreview {
                 MultiAction::OldestFirst,
                 "A",
                 "arrow-down",
-                tr("顺序粘贴", "Oldest first"),
-                tr("按复制时间从旧到新粘贴", "Paste from oldest to newest"),
+                if copy { tr("从旧到新复制", "Copy oldest first") }
+                else if cfg!(target_os = "macos") { tr("从旧到新粘贴", "Paste oldest first") }
+                else { tr("顺序粘贴", "Oldest first") },
+                if copy { tr("按复制时间从旧到新复制", "Copy from oldest to newest") }
+                else { tr("按复制时间从旧到新粘贴", "Paste from oldest to newest") },
             ),
             (
                 MultiAction::NewestFirst,
                 "B",
                 "arrow-up",
-                tr("逆序粘贴", "Newest first"),
-                tr("按复制时间从新到旧粘贴", "Paste from newest to oldest"),
+                if copy { tr("从新到旧复制", "Copy newest first") }
+                else if cfg!(target_os = "macos") { tr("从新到旧粘贴", "Paste newest first") }
+                else { tr("逆序粘贴", "Newest first") },
+                if copy { tr("按复制时间从新到旧复制", "Copy from newest to oldest") }
+                else { tr("按复制时间从新到旧粘贴", "Paste from newest to oldest") },
             ),
             (
                 MultiAction::Clear,
@@ -144,6 +205,10 @@ impl ClipboardPreview {
                 tr("取消选择，保留所有记录", "Deselect without removing the items"),
             ),
         ] {
+            if !action.offered(output) {
+                continue;
+            }
+            let shown = shown.clone();
             let ink = color(if action == MultiAction::Clear { &t.text_muted } else { &t.text });
             let hover = color(&t.hover);
             let pressed = color(&t.neutral_active);
@@ -179,9 +244,9 @@ impl ClipboardPreview {
                         )
                     })
                     .tooltip(preference_tooltip(hint.into(), t.clone()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.apply_multi_action(action, None, cx);
+                        this.apply_multi_action(action, None, &shown, window, cx);
                     })),
             );
         }
@@ -201,6 +266,15 @@ mod tests {
         assert_eq!(MultiAction::Clear.paste_order(), None);
         for ch in ['A', 'B', 'C', 'd', '中'] {
             assert_eq!(MultiAction::shortcut(ch), None);
+        }
+    }
+
+    #[test]
+    fn multi_select_chronological_actions_require_a_complete_batch() {
+        for output in [Output::Copy, Output::Paste, Output::ClearOnly] {
+            assert!(MultiAction::Clear.offered(output));
+            assert_eq!(MultiAction::OldestFirst.offered(output), output != Output::ClearOnly);
+            assert_eq!(MultiAction::NewestFirst.offered(output), output != Output::ClearOnly);
         }
     }
 

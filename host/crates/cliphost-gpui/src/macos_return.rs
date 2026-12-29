@@ -8,6 +8,16 @@ pub(crate) struct Destination {
     pub(crate) name: String,
 }
 
+#[cfg(all(test, target_os = "macos", feature = "fusion"))]
+impl Destination {
+    pub(crate) fn test_destination(token: u64) -> Self {
+        Self {
+            token,
+            name: "Notes".into(),
+        }
+    }
+}
+
 fn destination_name(bytes: &[u8]) -> Option<String> {
     let raw = std::str::from_utf8(bytes).ok()?;
     let name: String = raw
@@ -60,7 +70,7 @@ impl Offer {
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 pub use native::show;
 #[cfg(all(target_os = "macos", feature = "fusion"))]
-pub(crate) use native::{destination, paste, route_changed};
+pub(crate) use native::{destination, paste, returning, route_changed};
 
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 mod native {
@@ -319,12 +329,17 @@ mod native {
             .then(|| s.offer.destination.clone())
     }
 
+    pub(crate) fn returning(host: &Arc<HostState>) -> bool {
+        active().is_some_and(|s| Arc::ptr_eq(host, &s.host) && s.offer.claimed.get())
+    }
+
     pub(crate) fn paste(
         host: Arc<HostState>,
         target: Destination,
         ids: Vec<String>,
         favorite: bool,
         plain: bool,
+        prepared: Option<MacListPaste>,
         cx: &mut App,
     ) -> Result<(), String> {
         let s = active().ok_or_else(stale)?;
@@ -332,20 +347,31 @@ mod native {
         if !Arc::ptr_eq(&host, &s.host)
             || !s.current()
             || s.stage() != CHOOSING
+            || prepared.as_ref().is_some_and(|batch| {
+                favorite
+                    || plain
+                    || !batch.matches_history(&ids, s.version)
+                    || !host.macos_list_paste_current(batch)
+            })
             || !s.offer.claim(&target, ids.len(), favorite)
         {
             return Err(stale());
         }
         cx.refresh_windows();
         cx.spawn(async move |cx| {
-            let worker = host.clone();
-            let version = s.version;
-            let prepared = cx
-                .background_executor()
-                .spawn(async move {
-                    worker.macos_prepare_list_paste(&ids, favorite, plain, version, &request)
-                })
-                .await;
+            let prepared = if let Some(batch) = prepared {
+                // The chronological toolbar prepared these exact records
+                // before its final check of the visible selection.
+                Ok(batch)
+            } else {
+                let worker = host.clone();
+                let version = s.version;
+                cx.background_executor()
+                    .spawn(async move {
+                        worker.macos_prepare_list_paste(&ids, favorite, plain, version, &request)
+                    })
+                    .await
+            };
             let result = match prepared {
                 Ok(data) => s.deliver(data, cx).await,
                 Err(error) => Err(error),

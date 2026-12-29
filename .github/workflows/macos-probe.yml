@@ -125,6 +125,9 @@ jobs:
           grep -F 'cropped_annotations_preserve_pixels_without_a_window ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'vision_index_distinguishes_blank_text_and_failed_requests ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'quick_save_keeps_existing_files_and_rejects_unsafe_destinations ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_pin_text_image_renders_full_multiline_both_themes_and_rejects_overflow ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_pin_text_image_private_pasteboard_rejects_stale_copy_and_tags_png ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'gallery_video_file_actions_preserve_original_and_reject_stale_files_and_boards ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_menu_requires_a_single_allowed_tag_including_reverse_paste ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'save_as_preserves_alpha_and_checks_format_collision_folder_and_defaults ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'save_settings_round_trip_templates_legacy_jpeg_and_transparent_png ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -302,6 +305,12 @@ jobs:
           grep -F 'macos_history_ocr_reads_only_managed_verified_images_and_caches_results ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_text_action_builtin_catalog_is_local_and_read_only ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_list_paste_admits_only_complete_copyable_batches ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_source_exclusion_keeps_bundle_ids_spaces_and_legacy_rules ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_source_app_names_follow_copy_time_and_omit_hidden_and_unsafe_entries ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_order_uses_copy_time_and_subindex_without_changing_selection ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_order_private_copy_checks_board_and_records_without_paste_usage ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_order_private_board_publishes_the_chosen_chronology ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_order_rechecks_its_own_hold_but_rejects_competing_ui ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_favorite_clipboard_private_images_preserve_order_without_monitoring ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_favorite_clipboard_private_markers_blacklist_and_partial_batches_fail_closed ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_favorite_clipboard_rechecks_version_folder_and_page_before_commit ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -433,6 +442,7 @@ jobs:
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
             -- macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: \
+            history_multi_select:: process::model::tests:: \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_pages_are_flat_and_every_field_has_one_destination \
             macos_destination::tests:: history_ocr::tests:: macos_editor_paste_ macos_list_edit_menu_ macos_hover_ \
             macos_option_drag_ macos_history_drop_ macos_favorite_rasters_ \
@@ -444,6 +454,13 @@ jobs:
             rich_shortcuts_respect_platform_ime_and_document_kind | tee "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_finder_only_reveals_file_and_image_rows ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_return_binds_the_original_application_and_presentation_once ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'multi_select_chronological_actions_require_a_complete_batch ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'multi_select_keys_use_copy_time_and_leave_other_input_alone ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'multi_select_keys_preserve_search_and_composition ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_multi_select_commands_preserve_selection_and_destination ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_settings_excluded_apps_use_the_privacy_picker ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_settings_excluded_apps_merge_ids_and_recent_sources ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_settings_excluded_apps_select_ids_and_keep_manual_names ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'layout_covers_live_schemas_once_and_keeps_future_fields_reachable ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'clipboard_pages_are_flat_and_every_field_has_one_destination ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_favorites_clipboard_choice_binds_only_explicit_add_commands ... ok' "$RUNNER_TEMP/mac-actions.txt"

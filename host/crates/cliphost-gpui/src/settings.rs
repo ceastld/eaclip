@@ -568,6 +568,8 @@ fn kind(field: &Value) -> Kind {
         ("text", _) if field["key"] == "VisibleCategories" => Kind::MenuCategories,
         #[cfg(windows)]
         ("text", "processnames") => Kind::Processes,
+        #[cfg(target_os = "macos")]
+        ("text", "processnames") if field["key"] == "BlackList" => Kind::Processes,
         (_, "hotkey") => Kind::Hotkey,
         (_, "fileMenuPaths") => Kind::Lines,
         (_, "filterItems") => Kind::Tags,

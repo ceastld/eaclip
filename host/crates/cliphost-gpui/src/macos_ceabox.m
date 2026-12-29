@@ -45,6 +45,30 @@ bool eaclip_ceabox_window(void *rawView, uint32_t operation) {
     }
 }
 
+// The settings picker only needs a snapshot when the user opens it. No
+// window enumeration, Accessibility, paths or app icons. The sink copies
+// both strings synchronously before this autorelease pool drains.
+void eaclip_settings_running_apps(void *context,
+    void (*emit)(void *, const uint8_t *, size_t, const uint8_t *, size_t)) {
+    if (!NSThread.isMainThread || !context || !emit) return;
+    @autoreleasepool {
+        @try {
+            for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
+                if (app.terminated || app.activationPolicy != NSApplicationActivationPolicyRegular)
+                    continue;
+                NSString *name = app.localizedName;
+                NSString *identifier = app.bundleIdentifier;
+                NSData *label = name.length <= 1024 ? [name dataUsingEncoding:NSUTF8StringEncoding] : nil;
+                NSData *bundle = identifier.length <= 1024 ? [identifier dataUsingEncoding:NSUTF8StringEncoding] : nil;
+                if (label.length || bundle.length)
+                    emit(context, label.bytes, label.length, bundle.bytes, bundle.length);
+            }
+        } @catch (NSException *exception) {
+            // A partial list still leaves history and manual input available.
+        }
+    }
+}
+
 #ifdef EACLIP_CEABOX_SMOKE
 // Standalone CI fixture. No desktop capture, clipboard operation or host.
 int main(void) {

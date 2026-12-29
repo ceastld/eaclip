@@ -13,6 +13,8 @@
 #include <string.h>
 
 extern int rustshot_macos_edit_pin(CGImageRef pixels, NSString *(^apply)(CGImageRef, NSData *));
+extern int rustshot_macos_clipboard_version(int64_t *);
+extern int rustshot_publish_pin_png(NSPasteboard *, NSData *, NSInteger);
 
 // Keep in sync with PinError and check() in macos_pin.rs.
 enum {
@@ -222,6 +224,8 @@ typedef NS_ENUM(NSInteger, RSPinOperation) {
     RSNone, RSCrop, RSPick, RSRight, RSLeft, RSMirrorX, RSMirrorY, RSUndo, RSReadText, RSRedact
 };
 
+typedef NS_ENUM(NSInteger, RSTextOutput) { RSTextCopyImage, RSTextSaveImage, RSTextQuickImage };
+
 static dispatch_queue_t pinDecoder(void) {
     // Called on main only. New pins, transformations and undo share one budget.
     static dispatch_queue_t decoder;
@@ -304,6 +308,7 @@ static NSString *pinHex(CGImageRef image, size_t x, size_t y) {
 @property(nonatomic, strong) NSScrollView *list;
 @property(nonatomic, strong) NSTextField *message;
 @property(nonatomic) NSUInteger pending;
+@property(nonatomic) NSUInteger textImageBudget;
 @property(nonatomic) BOOL batchActive;
 @property(nonatomic) NSUInteger generation;
 @property(nonatomic) NSUInteger latestTicket;
@@ -366,6 +371,7 @@ static RSPinPrivacy pinPrivacyAfter(RSPinPrivacy before, BOOL undo, BOOL redacte
 @property(nonatomic) BOOL redacting;
 @property(nonatomic) RSPinPrivacy privacy;
 @property(nonatomic) BOOL finishingPin;
+@property(nonatomic) NSUInteger textOutputEpoch;
 @property(nonatomic) BOOL redo;
 @property(nonatomic, copy) NSData *previousPNG;
 @property(nonatomic, copy) NSString *previousText;
@@ -380,6 +386,9 @@ static RSPinPrivacy pinPrivacyAfter(RSPinPrivacy before, BOOL undo, BOOL redacte
 - (void)resetZoom:(id)sender;
 - (void)saveCopy:(id)sender;
 - (void)quickSave:(id)sender;
+- (void)copyTextImage:(id)sender;
+- (void)saveTextImage:(id)sender;
+- (void)quickTextImage:(id)sender;
 - (void)editImage:(id)sender;
 - (void)editText:(id)sender;
 - (void)replaceText:(NSString *)text undo:(BOOL)undo;
@@ -583,9 +592,17 @@ static NSDictionary *textStyle(CGFloat size) {
         if (plain && self.tool == RSReadText && [key isEqual:@"a"]) { [self selectReading:self]; return YES; }
         if (plain && [key isEqual:@"c"]) { if (!event.isARepeat) [pin copyContent:self]; return YES; }
         if (self.tool || pin.working || shelf().confirming) return [super performKeyEquivalent:event];
+        if (pin.text && !pin.picture && flags == (NSEventModifierFlagCommand|NSEventModifierFlagShift) &&
+            [key isEqual:@"c"]) {
+            if (!event.isARepeat) [pin copyTextImage:self];
+            return YES;
+        }
         if (plain && [key isEqual:@"s"]) { if (!event.isARepeat) [pin saveCopy:self]; return YES; }
-        if (pin.picture && flags == (NSEventModifierFlagCommand|NSEventModifierFlagControl) && [key isEqual:@"s"]) {
-            if (!event.isARepeat) [pin quickSave:self];
+        if ((pin.picture || pin.text) && flags == (NSEventModifierFlagCommand|NSEventModifierFlagControl) && [key isEqual:@"s"]) {
+            if (!event.isARepeat) {
+                if (pin.picture) [pin quickSave:self];
+                else [pin quickTextImage:self];
+            }
             return YES;
         }
         BOOL shifted = flags == (NSEventModifierFlagCommand|NSEventModifierFlagShift);
@@ -858,6 +875,105 @@ static BOOL validPinText(NSString *text) {
         [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length;
 }
 
+// The on-screen card deliberately truncates previews. Layout for exporting
+// starts from the original string, independent of window bounds and zoom.
+enum {
+    TextImageUnits = 16384, TextImageHeight = 16384, TextImagePixels = 12000000,
+    TextImageOverhead = 4 * 1024 * 1024,
+    TextImageBudget = TextImagePixels * 12 + TextImageOverhead
+};
+
+static BOOL pinTextCanRender(NSString *text) {
+    return text.length <= TextImageUnits && validPinText(text) &&
+        [text canBeConvertedToEncoding:NSUTF8StringEncoding] &&
+        [text rangeOfCharacterFromSet:[NSCharacterSet characterSetWithRange:NSMakeRange(0,1)]].location == NSNotFound;
+}
+
+// A private TextKit stack with no text view or shared layout runs on the
+// serial pin worker. Geometry is in points, output is an opaque 2x bitmap.
+static NSData *pinTextPNG(NSString *text, NSColor *ink, NSColor *paper, NSUInteger budget,
+                          NSUInteger *reserved) {
+    if (!pinTextCanRender(text) || !ink || !paper || budget <= TextImageOverhead) return nil;
+    NSMutableDictionary *style = [textStyle(16) mutableCopy];
+    style[NSForegroundColorAttributeName] = ink;
+    __attribute__((objc_precise_lifetime)) NSTextStorage *storage =
+        [[NSTextStorage alloc] initWithString:text attributes:style];
+    NSLayoutManager *layout = [NSLayoutManager new];
+    layout.backgroundLayoutEnabled = NO;
+    // Lay out past the output limit so a trailing blank line cannot vanish
+    // simply because its extra line fragment no longer fit the container.
+    NSTextContainer *box = [[NSTextContainer alloc] initWithContainerSize:NSMakeSize(395,TextImageHeight)];
+    box.lineFragmentPadding = 0;
+    box.lineBreakMode = NSLineBreakByWordWrapping;
+    [layout addTextContainer:box];
+    [storage addLayoutManager:layout];
+    [layout ensureLayoutForTextContainer:box];
+    NSRange glyphs = [layout glyphRangeForTextContainer:box];
+    if (!glyphs.length || glyphs.location || glyphs.length != layout.numberOfGlyphs ||
+        !NSEqualRanges([layout characterRangeForGlyphRange:glyphs actualGlyphRange:NULL],
+                       NSMakeRange(0,text.length))) return nil;
+    NSRect bounds = NSUnionRect([layout usedRectForTextContainer:box],
+        [layout boundingRectForGlyphRange:glyphs inTextContainer:box]);
+    CGFloat left = MIN(0,floor(NSMinX(bounds))), top = MIN(0,floor(NSMinY(bounds)));
+    CGFloat bottom = NSMaxY(bounds);
+    if (layout.extraLineFragmentTextContainer == box)
+        bottom = MAX(bottom,NSMaxY(layout.extraLineFragmentRect));
+    CGFloat width = 2 * MAX(165,ceil(NSMaxX(bounds)-left) + 32);
+    CGFloat height = 2 * MAX(60,ceil(bottom-top) + 30);
+    if (!isfinite(width) || !isfinite(height) || width < 1 || height < 1 ||
+        width > 2048 || height > TextImageHeight || width * height > TextImagePixels) return nil;
+    // Allow room for the independent raster, encoding and output buffer.
+    NSUInteger pixels = (NSUInteger)width * (NSUInteger)height;
+    if (pixels > (budget - TextImageOverhead) / 12) return nil;
+    CGContextRef ctx = pinBitmap((size_t)width,(size_t)height,NULL);
+    if (!ctx) return nil;
+    CGImageRef image = NULL;
+    @try {
+        CGContextSetFillColorWithColor(ctx,[paper colorWithAlphaComponent:1].CGColor);
+        CGContextFillRect(ctx,CGRectMake(0,0,width,height));
+        CGContextTranslateCTM(ctx,0,height);
+        CGContextScaleCTM(ctx,2,-2);
+        [NSGraphicsContext saveGraphicsState];
+        @try {
+            NSGraphicsContext *graphics = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:YES];
+            if (!graphics) return nil;
+            NSGraphicsContext.currentContext = graphics;
+            [layout drawGlyphsForGlyphRange:glyphs atPoint:NSMakePoint(16-left,15-top)];
+        } @finally { [NSGraphicsContext restoreGraphicsState]; }
+        image = CGBitmapContextCreateImage(ctx);
+    } @finally { CGContextRelease(ctx); }
+    if (!image) return nil;
+    @try {
+        NSData *png = pngData(image);
+        if (!png.length || png.length > (budget - pixels * 4) / 2) return nil;
+        if (reserved) *reserved = MAX(pixels * 8 + png.length, pixels * 4 + png.length * 2);
+        return png;
+    } @finally { CGImageRelease(image); }
+}
+
+static NSString *pinTextImageError(void) {
+    return label(@"无法将全文生成图片。请缩短文字、减少行数或关闭其他贴图。也可以直接保存 TXT。",
+                 @"Could not render the full text. Shorten it, use fewer lines, close other pins or save as TXT.");
+}
+
+static NSUInteger pinTextImageBudget(RSPinShelf *owner) {
+    if (owner.textImageBudget || owner.pending || owner.batchActive) return 0;
+    NSUInteger available = MaxResident - owner.recent.cost;
+    for (RSPinPanel *pin in owner.pins) {
+        if (pin.cost >= available) return 0;
+        available -= pin.cost;
+    }
+    return MIN(available,(NSUInteger)TextImageBudget);
+}
+
+static BOOL pinTextOutputCurrent(RSPinShelf *owner, RSPinPanel *pin, NSString *text,
+                                 NSUInteger generation, NSUInteger epoch) {
+    return pin && pin.working && !pin.finishingPin && !owner.confirming && pin.visible &&
+        owner.generation == generation && !pin.ignoresMouseEvents && pin.textOutputEpoch == epoch &&
+        pin.text == text && !pin.picture && !pin.png && ((RSPinCanvas *)pin.contentView).tool == RSNone &&
+        [owner.pins containsObject:pin];
+}
+
 // Each committed transform installs a fresh NSImage, including Undo/Redo.
 // An editor launch holds weak identities only, so closing a pin retires its
 // destination and a later content change cannot be overwritten by the editor.
@@ -928,6 +1044,7 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
     self.managerTitle.stringValue = @"•••";
 }
 - (void)orderOut:(id)sender {
+    ++self.textOutputEpoch;
     [self concealManagerPreview];
     if ([self.contentView isKindOfClass:RSPinCanvas.class]) {
         [(RSPinCanvas *)self.contentView selectTool:RSNone];
@@ -979,6 +1096,7 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
     [shelf() refresh];
 }
 - (void)togglePassThrough:(id)sender {
+    ++self.textOutputEpoch;
     [(RSPinCanvas *)self.contentView selectTool:RSNone];
     self.ignoresMouseEvents = !self.ignoresMouseEvents;
     ((RSPinCanvas *)self.contentView).hovering = NO;
@@ -1082,6 +1200,87 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
     }))
         [shelf() report:label(@"未能打开标注窗口。", @"Could not open the annotation editor.")];
 }
+- (void)outputTextImage:(RSTextOutput)action {
+    RSPinShelf *owner = shelf();
+    RSPinCanvas *canvas = (RSPinCanvas *)self.contentView;
+    if (!self.text || self.picture || self.png || self.working || self.finishingPin ||
+        !self.visible || self.ignoresMouseEvents || canvas.tool != RSNone ||
+        owner.confirming || ![owner.pins containsObject:self]) return;
+    NSString *text = self.text;
+    if (!pinTextCanRender(text)) {
+        [owner report:label(@"文字过长或无法完整绘制。请缩短到 16384 个 UTF-16 单元以内，或保存 TXT。",
+                            @"Text is too long or cannot be drawn in full. Use up to 16,384 UTF-16 units or save as TXT.")];
+        return;
+    }
+    NSUInteger budget = pinTextImageBudget(owner);
+    if (budget <= TextImageOverhead || (action == RSTextSaveImage && rsqBusy())) {
+        [owner report:label(@"贴图或保存操作繁忙，请稍后重试或关闭其他贴图。",
+                            @"Pins or saves are busy. Try again later or close other pins.")];
+        return;
+    }
+    int64_t version = -1;
+    if (action == RSTextCopyImage && rustshot_macos_clipboard_version(&version) != 0) {
+        [owner report:label(@"无法访问剪贴板。",@"Clipboard unavailable.")];
+        return;
+    }
+    // Resolve dynamic colors in the pin's actual appearance before dispatch.
+    __block NSColor *ink, *paper;
+    [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+        ink = [NSColor colorWithCGColor:NSColor.labelColor.CGColor];
+        paper = [NSColor colorWithCGColor:NSColor.textBackgroundColor.CGColor];
+    }];
+    RSQOptions *options = action == RSTextQuickImage ? rsqCurrent() : nil;
+    __weak RSPinPanel *weak = self;
+    NSUInteger epoch = ++self.textOutputEpoch, generation = owner.generation;
+    BOOL (^current)(void) = ^BOOL {
+        return pinTextOutputCurrent(owner,weak,text,generation,epoch);
+    };
+    __block BOOL ended = NO;
+    void (^done)(NSURL *, NSString *) = ^(NSURL *url, NSString *failure) {
+        if (ended) return;
+        ended = YES;
+        RSPinPanel *pin = weak;
+        owner.textImageBudget = 0;
+        --pendingPinEdits;
+        pin.working = NO;
+        pin.contentView.needsDisplay = YES;
+        [owner refresh];
+        if (failure && pin.visible && !pin.finishingPin) [owner report:failure];
+    };
+    self.working = YES;
+    self.contentView.needsDisplay = YES;
+    owner.textImageBudget = budget;
+    ++owner.pending;
+    ++pendingPinEdits;
+    dispatch_async(pinDecoder(), ^{
+        @autoreleasepool {
+            NSData *png = nil;
+            NSUInteger reserved = 0;
+            @try { png = pinTextPNG(text,ink,paper,budget,&reserved); } @catch (NSException *e) {}
+            dispatch_async(dispatch_get_main_queue(), ^{
+                --owner.pending;
+                @try {
+                    if (!current()) { done(nil,nil); return; }
+                    if (!png) { done(nil,pinTextImageError()); return; }
+                    owner.textImageBudget = reserved;
+                    if (action == RSTextQuickImage) {
+                        rsqSavePNG(png,options,done);
+                    } else if (action == RSTextSaveImage) {
+                        [NSApp activateIgnoringOtherApps:YES];
+                        rsqSaveImageAs(png,nil,current,done);
+                    } else {
+                        BOOL copied = rustshot_publish_pin_png(NSPasteboard.generalPasteboard,png,version) == 0;
+                        done(nil,copied ? nil : label(@"剪贴板已变化或不可用，请重新复制。",
+                            @"The clipboard changed or is unavailable. Copy again."));
+                    }
+                } @catch (NSException *e) { done(nil,pinTextImageError()); }
+            });
+        }
+    });
+}
+- (void)copyTextImage:(id)sender { [self outputTextImage:RSTextCopyImage]; }
+- (void)saveTextImage:(id)sender { [self outputTextImage:RSTextSaveImage]; }
+- (void)quickTextImage:(id)sender { [self outputTextImage:RSTextQuickImage]; }
 - (void)quickSave:(id)sender {
     if (!self.png || self.working || shelf().confirming) return;
     __weak RSPinPanel *owner = self;
@@ -1138,6 +1337,7 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
     }];
 }
 - (void)setPlainText:(NSString *)text {
+    ++self.textOutputEpoch;
     self.text = text;
     // Bound each layout pass even if the clipboard contains a long document.
     self.preview = text.length <= 2048 ? text :
@@ -1286,6 +1486,16 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
     menuAction(menu, label(@"保存副本…  ⌘S", @"Save a Copy…  ⌘S"), self, @selector(saveCopy:)).enabled = !self.working;
     if (self.png)
         menuAction(menu, rsqQuickTitle(rsqCurrent(),NO), self, @selector(quickSave:)).enabled = !self.working;
+    if (self.text && !self.picture && !self.png) {
+        [menu addItem:NSMenuItem.separatorItem];
+        menuAction(menu, label(@"复制为图片  ⇧⌘C",@"Copy as Image  ⇧⌘C"), self,
+                   @selector(copyTextImage:)).enabled = !self.working;
+        menuAction(menu, label(@"另存为图片…",@"Save as Image…"), self,
+                   @selector(saveTextImage:)).enabled = !self.working;
+        menuAction(menu, [NSString stringWithFormat:@"%@ · %@",label(@"图片",@"Image"),rsqQuickTitle(rsqCurrent(),NO)],
+                   self, @selector(quickTextImage:)).enabled = !self.working;
+        [menu addItem:NSMenuItem.separatorItem];
+    }
     if (self.png) {
         menuAction(menu, label(@"识别并选取文字…  E", @"Select Text in Image…  E"), canvas,
                    @selector(readText:)).enabled = !self.working;
@@ -1388,7 +1598,7 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
 @implementation RSPinShelf
 - (BOOL)canReplace:(RSPinPanel *)pin cost:(NSUInteger)cost {
     for (RSPinPanel *other in self.pins) if (other != pin) cost += other.cost;
-    return cost <= MaxResident - self.recent.cost;
+    return cost + self.textImageBudget <= MaxResident - self.recent.cost;
 }
 - (void)arrange:(NSMenuItem *)sender {
     NSScreen *screen = pointerScreen();
@@ -1717,7 +1927,8 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     NSScreen *screen = pointerScreen();
     if (!screen) return PinNoScreen;
     NSNumber *display = screen.deviceDescription[@"NSScreenNumber"];
-    NSUInteger remaining = MaxResident - self.recent.cost;
+    if (self.textImageBudget >= MaxResident - self.recent.cost) return PinLimit;
+    NSUInteger remaining = MaxResident - self.recent.cost - self.textImageBudget;
     for (RSPinPanel *panel in self.pins) {
         if (panel.cost >= remaining) return PinLimit;
         remaining -= panel.cost;
@@ -2095,9 +2306,11 @@ bool rustshot_macos_pin_test_compact(void) {
 // Exercise real responders without activating a panel or changing the desktop.
 @interface RSPinKeyFixture : RSPinPanel
 @property NSInteger result;
+@property BOOL simulatedVisible;
 @end
 @implementation RSPinKeyFixture
 - (BOOL)isKeyWindow { return YES; }
+- (BOOL)isVisible { return self.simulatedVisible || [super isVisible]; }
 - (void)refit {
     [self setFrame:pinFrame(self.natural,self.zoom,NSMakePoint(500,350),
         NSMakeRect(0,0,1000,700),self.compact) display:NO];
@@ -2108,6 +2321,8 @@ bool rustshot_macos_pin_test_compact(void) {
 - (void)saveCopy:(id)sender { self.result = 4; }
 - (void)quickSave:(id)sender { self.result = 5; }
 - (void)closePin:(id)sender { self.result = 6; }
+- (void)copyTextImage:(id)sender { self.result = 7; }
+- (void)quickTextImage:(id)sender { self.result = 8; }
 @end
 
 int rustshot_pin_shortcuts_smoke(void) {
@@ -2145,8 +2360,30 @@ int rustshot_pin_shortcuts_smoke(void) {
             if (pin.result != 1) return 6;
             key(49,@" ",0);
             if (pin.result != 2) return 7;
+            key(1,@"s",NSEventModifierFlagCommand);
+            if (pin.result != 4) return 15;
+            key(8,@"c",NSEventModifierFlagCommand|NSEventModifierFlagShift);
+            if (pin.result != 7) return 16;
+            key(1,@"s",NSEventModifierFlagCommand|NSEventModifierFlagControl);
+            if (pin.result != 8) return 17;
+            NSMenu *textMenu = pin.pinMenu;
+            if ([textMenu indexOfItemWithTarget:pin andAction:@selector(saveTextImage:)] < 0 ||
+                [textMenu indexOfItemWithTarget:pin andAction:@selector(saveCopy:)] < 0) return 18;
+            RSPinShelf *testShelf = [RSPinShelf new];
+            [testShelf.pins addObject:pin];
+            NSUInteger epoch = pin.textOutputEpoch;
+            pin.working = pin.locked = pin.compact = YES;
+            if (pinTextOutputCurrent(testShelf,pin,pin.text,0,epoch)) return 20;
+            pin.simulatedVisible = YES;
+            if (!pinTextOutputCurrent(testShelf,pin,pin.text,0,epoch) ||
+                pinTextOutputCurrent(testShelf,pin,@"different",0,epoch)) return 21;
+            ++pin.textOutputEpoch;
+            if (pinTextOutputCurrent(testShelf,pin,pin.text,0,epoch)) return 22;
+            pin.simulatedVisible = pin.working = pin.locked = pin.compact = NO;
+            [testShelf.pins removeAllObjects];
             pin.picture = [[NSImage alloc] initWithSize:NSMakeSize(20,20)];
             pin.text = nil;
+            if ([pin.pinMenu indexOfItemWithTarget:pin andAction:@selector(copyTextImage:)] >= 0) return 19;
             key(49,@" ",0);
             if (pin.result != 3) return 8;
             key(1,@"s",NSEventModifierFlagCommand);
@@ -2324,6 +2561,109 @@ bool rustshot_macos_pin_test_text(void) {
     @autoreleasepool {
         NSString *large = [@"测" stringByPaddingToLength:MaxText / 3 + 1 withString:@"测" startingAtIndex:0];
         return !validPinText(large) && !validPinText(@" \n") && validPinText(@"测试 🎨\nText");
+    }
+}
+
+static BOOL textImagePixels(NSData *png, BOOL dark, BOOL wideFirstLine, NSUInteger *height) {
+    NSData *bytes = nil;
+    CGImageRef image = decodeImage(png,NO,&bytes);
+    if (!image) return NO;
+    size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
+    CGContextRef ctx = pinBitmap(w,h,NULL);
+    @try {
+        if (!ctx || w < 330 || h < 120 || h > TextImageHeight || w*h > TextImagePixels) return NO;
+        CGContextDrawImage(ctx,CGRectMake(0,0,w,h),image);
+        const uint8_t *data = CGBitmapContextGetData(ctx);
+        if (!data || (dark ? data[0] > 12 : data[0] < 243)) return NO;
+        // A full, untransformed DrawImage preserves the bitmap's top-to-bottom
+        // row order (see the red/cyan fixture in rustshot_macos_pin_test_tools).
+        // Measure the ink spans, independent of precise font metrics or inset.
+        size_t firstLeft = w, firstRight = 0, lastLeft = w, lastRight = 0;
+        for (size_t y=0; y<h; ++y) {
+            const uint8_t *row = data + y*CGBitmapContextGetBytesPerRow(ctx);
+            for (size_t x=0; x<w; ++x) {
+                if (row[4*x+3] != 255) return NO;
+                if (dark ? row[4*x] > 128 : row[4*x] < 128) {
+                    if (y < 76) {
+                        firstLeft = MIN(firstLeft,x);
+                        firstRight = MAX(firstRight,x);
+                    }
+                    if (y + 76 >= h) {
+                        lastLeft = MIN(lastLeft,x);
+                        lastRight = MAX(lastRight,x);
+                    }
+                }
+            }
+        }
+        *height = h;
+        if (firstLeft == w || lastLeft == w) return NO;
+        return !wideFirstLine || firstRight-firstLeft > lastRight-lastLeft + 128;
+    } @finally {
+        if (ctx) CGContextRelease(ctx);
+        CGImageRelease(image);
+    }
+}
+
+// No views, displays, production shelf or preferences are opened by these
+// fixtures. The second test supplies its own board to the real PNG publisher.
+int rustshot_macos_pin_test_text_image(bool clipboard) {
+    @autoreleasepool {
+        NSPasteboard *board = nil;
+        @try {
+            NSString *sample = @"首行 First 🌿 WWWWWWWW\r\n\r\n末行";
+            NSUInteger cost = 0;
+            NSData *png = pinTextPNG(sample,NSColor.blackColor,NSColor.whiteColor,TextImageBudget,&cost);
+            if (!png.length || !cost || cost > TextImageBudget) return 1;
+            if (clipboard) {
+                board = [NSPasteboard pasteboardWithUniqueName];
+                if (!board) return 2;
+                NSInteger stale = [board clearContents];
+                [board clearContents];
+                if (![board setString:@"newer" forType:NSPasteboardTypeString]) return 3;
+                NSInteger current = board.changeCount;
+                if (rustshot_publish_pin_png(board,png,stale) == 0 ||
+                    board.changeCount != current || ![[board stringForType:NSPasteboardTypeString] isEqual:@"newer"])
+                    return 4;
+                if (rustshot_publish_pin_png(board,png,current) != 0) return 5;
+                NSPasteboardItem *item = board.pasteboardItems.firstObject;
+                if (board.pasteboardItems.count != 1 ||
+                    ![[item dataForType:NSPasteboardTypePNG] isEqualToData:png] ||
+                    ![item.types containsObject:@"cc.alinko.eaclip.internal"] ||
+                    [item.types containsObject:NSPasteboardTypeString]) return 6;
+                return 0;
+            }
+            NSUInteger light = 0, dark = 0;
+            NSData *inverse = pinTextPNG(sample,NSColor.whiteColor,NSColor.blackColor,TextImageBudget,NULL);
+            if (!textImagePixels(png,NO,YES,&light) || !textImagePixels(inverse,YES,YES,&dark) ||
+                light != dark) return 7;
+            // The same PNG flipped vertically still has ink at both ends.
+            // Only the asymmetric fixture should reject that orientation.
+            NSData *bytes = nil;
+            CGImageRef upright = decodeImage(png,NO,&bytes);
+            CGImageRef flipped = transformPin(upright,RSMirrorY,CGRectZero);
+            if (upright) CGImageRelease(upright);
+            if (!flipped) return 12;
+            NSData *reversed = pngData(flipped);
+            CGImageRelease(flipped);
+            if (!textImagePixels(reversed,NO,NO,&light) || textImagePixels(reversed,NO,YES,&light))
+                return 13;
+            NSMutableString *full = [NSMutableString string];
+            while (full.length <= 2100) [full appendString:@"01234567890123456789\n"];
+            [full appendString:@"\n\n\n完整末行 Full ending"];
+            NSString *shortened = [full substringToIndex:2048];
+            NSData *preview = pinTextPNG(shortened,NSColor.blackColor,NSColor.whiteColor,TextImageBudget,NULL);
+            NSData *complete = pinTextPNG(full,NSColor.blackColor,NSColor.whiteColor,TextImageBudget,NULL);
+            if (!textImagePixels(preview,NO,NO,&light) || !textImagePixels(complete,NO,NO,&dark) ||
+                dark <= light + 80) return 8;
+            NSString *longText = [@"a" stringByPaddingToLength:TextImageUnits+1 withString:@"a" startingAtIndex:0];
+            NSString *manyLines = [@"a" stringByPaddingToLength:2000 withString:@"\na" startingAtIndex:0];
+            for (NSString *bad in @[@"", @" \n", longText, manyLines]) {
+                if (pinTextPNG(bad,NSColor.blackColor,NSColor.whiteColor,TextImageBudget,NULL)) return 9;
+            }
+            if (pinTextPNG(sample,NSColor.blackColor,NSColor.whiteColor,TextImageOverhead+1,NULL)) return 10;
+            return 0;
+        } @catch (NSException *e) { return 11; }
+        @finally { [board releaseGlobally]; }
     }
 }
 

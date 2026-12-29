@@ -1,9 +1,15 @@
 //! Process candidates for the clipboard settings. Only names go into the config.
-use std::collections::{BTreeMap, HashSet};
+#[cfg(any(not(target_os = "macos"), test))]
+use std::collections::BTreeMap;
+use std::collections::HashSet;
 
-use cliphost_core::{clipboard::split_process_names, window_menu, HostState};
+use cliphost_core::clipboard::split_process_names;
+#[cfg(not(target_os = "macos"))]
+use cliphost_core::{window_menu, HostState};
 
-use crate::process_filters::{strip_exe_suffix, SourceProcess};
+use crate::process_filters::strip_exe_suffix;
+#[cfg(not(target_os = "macos"))]
+use crate::process_filters::SourceProcess;
 
 #[derive(Clone, Debug)]
 pub(super) struct ProcessOption {
@@ -12,19 +18,103 @@ pub(super) struct ProcessOption {
     pub running: bool,
 }
 
+fn entry(raw: &str) -> &str {
+    if cfg!(target_os = "macos") { raw.trim() } else { strip_exe_suffix(raw) }
+}
+
 pub(super) fn names(raw: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     split_process_names(raw)
         .into_iter()
         .filter_map(|raw| {
-            let name = strip_exe_suffix(&raw).trim();
+            let name = entry(&raw).trim();
             (!name.is_empty() && seen.insert(name.to_ascii_lowercase())).then(|| name.to_owned())
         })
         .collect()
 }
 
+/// Snapshot AppKit metadata on the main thread, only on an explicit open.
+#[cfg(target_os = "macos")]
+pub(super) fn running_apps() -> Vec<(String, String)> {
+    use std::ffi::c_void;
+    unsafe extern "C" {
+        fn eaclip_settings_running_apps(
+            context: *mut c_void,
+            emit: unsafe extern "C" fn(*mut c_void, *const u8, usize, *const u8, usize),
+        );
+    }
+    unsafe extern "C" fn receive(
+        context: *mut c_void,
+        label: *const u8,
+        label_len: usize,
+        bundle: *const u8,
+        bundle_len: usize,
+    ) {
+        let read = |bytes: *const u8, len: usize| {
+            if bytes.is_null() || len == 0 || len > 4096 {
+                return String::new();
+            }
+            // NSData remains alive until this synchronous callback returns.
+            let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
+            std::str::from_utf8(bytes).unwrap_or_default().to_owned()
+        };
+        let apps = unsafe { &mut *context.cast::<Vec<(String, String)>>() };
+        apps.push((read(label, label_len), read(bundle, bundle_len)));
+    }
+    let mut apps = Vec::new();
+    if !cfg!(test)
+        && !cliphost_core::NATIVE_ACCEPTANCE_BUILD
+        && !cliphost_core::is_headless()
+        && std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() != Ok("1")
+    {
+        // The bridge never retains the callback or its context.
+        unsafe { eaclip_settings_running_apps(std::ptr::from_mut(&mut apps).cast(), receive) };
+    }
+    apps
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn app_options(
+    mut running: Vec<(String, String)>,
+    history: Vec<String>,
+) -> Vec<ProcessOption> {
+    // An app label may be localized, shared with another app or contain a
+    // list separator. Prefer the stable ID for the saved value when possible.
+    fn valid(value: &str) -> bool {
+        !value.is_empty() && !value.contains([',', '，', ';', '；']) && !value.contains(char::is_control)
+    }
+    running.sort_by_cached_key(|(label, id)| (label.to_lowercase(), id.to_ascii_lowercase()));
+    let mut seen = HashSet::new();
+    let mut options = Vec::new();
+    for (label, id) in running {
+        let label = label.trim();
+        let name = if valid(id.trim()) { id.trim() } else { label };
+        if !valid(name) || !seen.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+        let title = if label.eq_ignore_ascii_case(name) || label.contains(char::is_control) {
+            String::new()
+        } else {
+            label.to_owned()
+        };
+        options.push(ProcessOption { name: name.to_owned(), title, running: true });
+    }
+    // History stores raw names. Keep them independently selectable, including
+    // when a running app also offers a narrower bundle-ID exclusion.
+    for source in history {
+        let name = source.trim();
+        if valid(name) && crate::history_sync_source::icon_name(name).is_none()
+            && seen.insert(name.to_ascii_lowercase())
+        {
+            options.push(ProcessOption { name: name.to_owned(), title: String::new(), running: false });
+        }
+    }
+    options
+}
+
 /// Run on a worker. Each source is optional so a snapshot failure still leaves
 /// clipboard history and visible windows available for selection.
+#[cfg(not(target_os = "macos"))]
 pub(super) fn load_options(host: &HostState) -> Vec<ProcessOption> {
     let (windows, processes) = if cliphost_core::is_headless() {
         (Vec::new(), Vec::new())
@@ -46,6 +136,7 @@ pub(super) fn load_options(host: &HostState) -> Vec<ProcessOption> {
     )
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn merge_options(
     windows: impl IntoIterator<Item = (String, String)>,
     history: impl IntoIterator<Item = String>,
@@ -88,20 +179,22 @@ fn merge_options(
 }
 
 fn matches(options: &[ProcessOption], query: &str) -> Vec<usize> {
-    let query = strip_exe_suffix(query).to_lowercase();
+    let query = entry(query).to_lowercase();
     if query.is_empty() {
         return (0..options.len()).collect();
     }
     let mut buckets = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for (index, option) in options.iter().enumerate() {
         let name = option.name.to_lowercase();
-        let rank = if name == query {
+        // A localized app label has the same priority as its bundle ID.
+        let label = cfg!(target_os = "macos").then(|| option.title.to_lowercase());
+        let rank = if name == query || label.as_ref() == Some(&query) {
             0
-        } else if name.starts_with(&query) {
+        } else if name.starts_with(&query) || label.as_ref().is_some_and(|s| s.starts_with(&query)) {
             1
-        } else if name.contains(&query) {
+        } else if name.contains(&query) || label.as_ref().is_some_and(|s| s.contains(&query)) {
             2
-        } else if option.title.to_lowercase().contains(&query) {
+        } else if label.is_none() && option.title.to_lowercase().contains(&query) {
             3
         } else {
             continue;
@@ -186,12 +279,76 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_keep_first_spelling_and_accept_the_existing_separators() {
-        assert_eq!(
-            names(" Cursor.EXE，cursor; My App.exe； ,Foo.Bar.eXe,foo.bar;"),
-            ["Cursor", "My App", "Foo.Bar"]
+    fn macos_settings_excluded_apps_merge_ids_and_recent_sources() {
+        let apps = app_options(
+            [
+                ("Work App", "org.example.two"),
+                ("Work App", "org.example.one"),
+                ("Work App", "org.example.ONE"),
+                ("No ID", ""),
+                ("Bad; Label", "org.example.valid"),
+                ("Too,Many", ""),
+                ("", "org.example.exe"),
+                ("", ""),
+            ].map(|(name, id)| (name.into(), id.into())).into(),
+            ["Recent App", "NO ID", "Work App", "Older", "older", "ClipHost Sync",
+             "ClipHost Device Sync", "x，y", "Split\nName", "org.EXAMPLE.valid"]
+                .map(String::from).into(),
         );
-        assert!(names(" ; .exe ， ").is_empty());
+        assert_eq!(
+            apps.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+            ["org.example.exe", "org.example.valid", "No ID", "org.example.one",
+             "org.example.two", "Recent App", "Work App", "Older"]
+        );
+        assert!(apps[..5].iter().all(|a| a.running));
+        assert!(!apps[5..].iter().any(|a| a.running));
+        assert_eq!(apps[3].title, "Work App");
+        assert_eq!(apps[4].title, "Work App");
+        assert_eq!(matches(&apps, "org.EXAMPLE.two"), [4]);
+        #[cfg(target_os = "macos")]
+        assert_eq!(matches(&apps, "work APP"), [3, 4, 6]);
+    }
+
+    #[test]
+    fn macos_settings_excluded_apps_select_ids_and_keep_manual_names() {
+        let options = app_options(
+            vec![("示例 App".into(), "org.sample.Writer".into())],
+            vec!["历史来源".into()],
+        );
+        let mut picker = Choices { selected: names("Offline App"), ..Default::default() };
+        picker.load(options, "示例");
+        assert_eq!(picker.selected, ["Offline App"]);
+        assert!(picker.toggle(0));
+        assert_eq!(picker.selected, ["Offline App", "org.sample.Writer"]);
+        picker.filter("Org.Sample.WRITER，My Other App；org.example.Beta;my other APP");
+        assert_eq!(picker.custom, ["My Other App", "org.example.Beta"]);
+        assert!(picker.toggle(0));
+        picker.filter("历史");
+        assert!(picker.toggle(0));
+        picker.filter("org.sample.Writer");
+        assert!(picker.toggle(0));
+        assert_eq!(picker.selected.join(";"), "Offline App;My Other App;org.example.Beta;历史来源");
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                names(" Test.exe，test; My App.app；org.example.exe,ORG.EXAMPLE.EXE;"),
+                ["Test.exe", "test", "My App.app", "org.example.exe"]
+            );
+            picker.filter("My Other App.exe");
+            assert!(picker.visible.is_empty());
+            assert_eq!(picker.custom, ["My Other App.exe"]);
+        }
+    }
+
+    #[test]
+    fn names_keep_first_spelling_and_accept_the_existing_separators() {
+        let selected = names(" Cursor.EXE，cursor; My App.exe； ,Foo.Bar.eXe,foo.bar;");
+        if cfg!(target_os = "macos") {
+            assert_eq!(selected, ["Cursor.EXE", "cursor", "My App.exe", "Foo.Bar.eXe", "foo.bar"]);
+        } else {
+            assert_eq!(selected, ["Cursor", "My App", "Foo.Bar"]);
+            assert!(names(" ; .exe ， ").is_empty());
+        }
     }
 
     #[test]
@@ -216,13 +373,19 @@ mod tests {
             [],
         );
         assert_eq!(matches(&options, " "), [0, 1, 2, 3, 4]);
-        assert_eq!(matches(&options, " cOdE.ExE "), [3, 2, 4, 1, 0]);
+        if cfg!(target_os = "macos") {
+            assert_eq!(matches(&options, " cOdE "), [3, 0, 2, 4, 1]);
+            assert!(matches(&options, " cOdE.ExE ").is_empty());
+        } else {
+            assert_eq!(matches(&options, " cOdE.ExE "), [3, 2, 4, 1, 0]);
+        }
         assert_eq!(matches(&options, "测试"), [0]);
         assert!(matches(&options, "missing").is_empty());
     }
 
     fn picker() -> Choices {
-        let mut picker = Choices { selected: names("cursor.exe；Offline;Cursor"), ..Default::default() };
+        let initial = if cfg!(target_os = "macos") { "cursor；Offline;Cursor" } else { "cursor.exe；Offline;Cursor" };
+        let mut picker = Choices { selected: names(initial), ..Default::default() };
         picker.load(
             ["Editor", "Cursor", "Code"]
                 .map(|name| ProcessOption { name: name.into(), title: String::new(), running: true })
@@ -253,7 +416,7 @@ mod tests {
         assert_eq!(picker.len(), 2);
         assert!(picker.toggle(0));
         assert_eq!(picker.selected.join(";"), "cursor;Offline;Code");
-        picker.filter("CODE.EXE");
+        picker.filter(if cfg!(target_os = "macos") { "CODE" } else { "CODE.EXE" });
         assert_eq!(picker.len(), 1);
         assert!(picker.toggle(0));
         assert_eq!(picker.selected, ["cursor", "Offline"]);
@@ -262,7 +425,11 @@ mod tests {
     #[test]
     fn manual_bulk_entry_preserves_existing_names_and_is_removable() {
         let mut picker = picker();
-        picker.filter("Cursor.EXE, My App.exe；my app;Other");
+        picker.filter(if cfg!(target_os = "macos") {
+            "Cursor, My App；my app;Other"
+        } else {
+            "Cursor.EXE, My App.exe；my app;Other"
+        });
         assert_eq!(picker.custom, ["My App", "Other"]);
         assert!(picker.toggle(0));
         assert_eq!(picker.selected.join(";"), "cursor;Offline;My App;Other");

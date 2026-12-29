@@ -18,7 +18,7 @@ typedef struct { int64_t start, end; uint32_t fps, side; } RSGifRange;
 typedef void (^RSGifProgress)(uint32_t, uint32_t);
 typedef NS_ENUM(int, RSGifCode) {
     GifOK, GifSource, GifLimit, GifDecode, GifWrite, GifExists, GifCancel, GifChanged, GifTimeout,
-    GifDestinationChanged, GifFrameSize, GifFrameChanged, GifClipboardChanged, GifActionFailed
+    GifDestinationChanged, GifFrameSize, GifFrameChanged, GifClipboardChanged, GifActionFailed, MovieCopyFailed
 };
 typedef NS_ENUM(NSInteger, RSGFrameAction) { RSGSavePNG, RSGCopyPNG, RSGPinPNG, RSGEditPNG };
 
@@ -35,6 +35,8 @@ static NSString *gifMessage(RSGifCode code) {
         case GifDecode: return gifText(@"无法解码所选画面。请尝试其他时间或文件。", @"Could not decode the selected frame. Try a different time or file.");
         case GifWrite: return gifText(@"无法导出。请检查本地文件夹权限，输出最大 64 MiB。",
             @"Could not export. Check folder permissions and the 64 MiB output limit.");
+        case MovieCopyFailed: return gifText(@"无法保存视频副本，请检查本地目录权限和可用空间。",
+            @"Could not save the video copy. Check local folder permissions and free space.");
         case GifExists: return gifText(@"文件已存在，请换一个文件名。", @"File exists. Choose another name.");
         case GifCancel: return gifText(@"已取消，未写入目标文件。", @"Cancelled. No destination file was written.");
         case GifChanged: return gifText(@"源文件已变化，请重新添加到图库。", @"Source changed. Add it to the gallery again.");
@@ -78,6 +80,7 @@ static BOOL gifIncludes(RSGifRange range, int64_t shown) {
 @property(atomic) BOOL cancelled;
 @property(nonatomic) BOOL published;
 @property(nonatomic) struct stat outputIdentity;
+@property(nonatomic) struct stat destinationFolder;
 @property(nonatomic) BOOL committing;
 @property(nonatomic) BOOL diagnostic;
 @property(nonatomic) NSTimeInterval deadline;
@@ -436,7 +439,7 @@ static BOOL gifPublishedCurrent(RSGifJob *job, NSURL *target) {
     return job.published && gifSamePath(target.path,job.outputIdentity);
 }
 
-static RSGifCode gifPublish(RSGifMovie *movie, NSURL *url, RSGifJob *job, NSString *extension,
+static RSGifCode gifPublish(NSDictionary *entry, NSURL *url, RSGifJob *job, NSString *extension,
                             RSGifCode (^encode)(int)) {
     if (!url.isFileURL || (url.host.length && ![url.host.lowercaseString isEqual:@"localhost"]) ||
         url.user || url.password || url.port || url.query || url.fragment ||
@@ -444,7 +447,7 @@ static RSGifCode gifPublish(RSGifMovie *movie, NSURL *url, RSGifJob *job, NSStri
         return GifWrite;
     RSGifCode pending = gifProceed(job);
     if (pending) return pending;
-    if (!rsgVideoCurrent(movie.entry)) return GifChanged;
+    if (!rsgVideoCurrent(entry)) return GifChanged;
     NSString *parent = url.URLByDeletingLastPathComponent.path;
     int dir = gLocal(parent,YES);
     if (dir < 0) return GifWrite;
@@ -455,6 +458,9 @@ static RSGifCode gifPublish(RSGifMovie *movie, NSURL *url, RSGifJob *job, NSStri
     struct stat original, s;
     @try {
         if (fstat(dir,&original)) return GifWrite;
+        struct stat expected = job.destinationFolder;
+        if (expected.st_ino && (expected.st_dev != original.st_dev || expected.st_ino != original.st_ino))
+            return GifDestinationChanged;
         if (!fstatat(dir,name.fileSystemRepresentation,&s,AT_SYMLINK_NOFOLLOW)) return GifExists;
         if (errno != ENOENT) return GifWrite;
         fd = openat(dir,temp.fileSystemRepresentation,O_RDWR|O_NOFOLLOW|O_CLOEXEC|O_CREAT|O_EXCL,0600);
@@ -463,7 +469,7 @@ static RSGifCode gifPublish(RSGifMovie *movie, NSURL *url, RSGifJob *job, NSStri
         RSGifCode code = encode(fd);
         if (code) return code;
         if (fsync(fd)) return GifWrite;
-        if (!rsgVideoCurrent(movie.entry)) return GifChanged;
+        if (!rsgVideoCurrent(entry)) return GifChanged;
         // The directory descriptor is still valid if the folder was moved.
         // Refuse to publish there once the requested pathname has changed.
         if (!gifSamePath(parent,original)) return GifDestinationChanged;
@@ -502,7 +508,7 @@ static RSGifCode gifExport(RSGifMovie *movie, RSGifRange range, NSURL *url, RSGi
                            RSGifProgress progress) {
     RSGifPlan plan = gifPlan(movie,range);
     if (!plan.frames) return GifLimit;
-    return gifPublish(movie,url,job,@"gif",^RSGifCode(int fd) {
+    return gifPublish(movie.entry,url,job,@"gif",^RSGifCode(int fd) {
         RSGifCode code = gifEncode(movie,range,plan,fd,job,progress);
         if (code) return code;
         return gifVerified(fd,plan.frames,nil) ? GifOK : GifWrite;
@@ -562,7 +568,7 @@ static RSGifCode frameEncode(RSGifMovie *movie, int64_t stamp, RSGifJob *job,
 }
 
 static RSGifCode frameSave(RSGifMovie *movie, int64_t stamp, NSURL *url, RSGifJob *job) {
-    return gifPublish(movie,url,job,@"png",^RSGifCode(int fd) {
+    return gifPublish(movie.entry,url,job,@"png",^RSGifCode(int fd) {
         return frameEncode(movie,stamp,job,fd,nil);
     });
 }
@@ -593,6 +599,8 @@ static RSGifCode frameDeliver(RSGifMovie *movie, int64_t stamp, int64_t shown, R
 // the pending time, never the timestamp of the frame currently on screen.
 @interface RSGifSession : NSObject <NSWindowDelegate, NSOpenSavePanelDelegate>
 @property(nonatomic,strong) NSWindow *window;
+@property(nonatomic,copy) NSDictionary *sourceEntry;
+@property(nonatomic) int64_t initialTick;
 @property(nonatomic,strong) RSGifMovie *movie;
 @property(nonatomic,strong) RSGifJob *loading, *reading, *writing;
 @property(nonatomic,strong) RSGifFrames *preview;
@@ -919,6 +927,7 @@ static NSString *gifTime(int64_t tick) {
     if (gifSession == self) gifSession = nil;
 }
 - (void)open:(NSDictionary *)entry {
+    _sourceEntry = [entry copy];
     _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,720,624)
         styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable
         backing:NSBackingStoreBuffered defer:NO];
@@ -999,30 +1008,525 @@ static NSString *gifTime(int64_t tick) {
                 self.timeline.maxValue = (double)movie.duration/GIFClock;
                 self.preview = gifGenerator(movie,680);
                 [self settings:nil];
-                [self seek:movie.first];
+                [self seek:MAX(movie.first,self.initialTick)];
             });
         }
     });
 }
 @end
 
-BOOL rsgOpenGIF(NSDictionary *entry) {
-    if (!NSThread.isMainThread || !entry) return NO;
+static BOOL sameMovie(NSDictionary *a, NSDictionary *b) {
+    return [a[@"path"] isEqual:b[@"path"]] && [a[@"identity"] isEqual:b[@"identity"]];
+}
+
+static BOOL openFramesAt(NSDictionary *entry, int64_t tick) {
+    if (!NSThread.isMainThread || !entry || rsgMovieBusy()) return NO;
     if (gifSession) {
-        [gifSession.window makeKeyAndOrderFront:nil];
         // Gallery entries include catalog fields (e.g. star and import date)
         // which a transient clipboard preview deliberately does not retain.
-        NSDictionary *shown = gifSession.movie.entry;
-        return [shown[@"path"] isEqual:entry[@"path"]] && [shown[@"identity"] isEqual:entry[@"identity"]];
+        if (!sameMovie(gifSession.sourceEntry,entry)) return NO;
+        if (tick >= 0 && !rsgGIFBusy()) {
+            [gifSession pause];
+            gifSession.initialTick = tick;
+            [gifSession seek:tick];
+        }
+        if (gifSession.window.miniaturized) [gifSession.window deminiaturize:nil];
+        [gifSession.window makeKeyAndOrderFront:nil];
+        return YES;
     }
     @try {
         gifSession = [RSGifSession new];
+        gifSession.initialTick = MAX(0,tick);
         [gifSession open:entry];
         return YES;
     } @catch (NSException *error) { gifSession = nil; return NO; }
 }
 
+BOOL rsgOpenGIF(NSDictionary *entry) { return openFramesAt(entry,-1); }
+
 BOOL rsgGIFBusy(void) { return gifSession.panel != nil || gifSession.writing != nil; }
+
+// Playback is separate from frame extraction. Keep the original file open
+// through every operation, including the sheet and the final publication.
+// A copy preserves every track and the container, without a second encode.
+extern bool rustshot_movie_busy(void);
+
+static RSGifCode copyMovieFile(NSDictionary *entry, NSFileHandle *source, NSURL *target,
+                               RSGifJob *job, RSGifProgress progress) {
+    // File copies have no decode deadline or GIF size cap. Large recordings
+    // on a slower local disk must remain cancellable through the final fsync.
+    job.deadline = INFINITY;
+    if (!rsgHeldMovieCurrent(entry,source)) return GifChanged;
+    NSString *extension = [entry[@"path"] pathExtension].lowercaseString;
+    RSGifCode result = gifPublish(entry,target,job,extension,^RSGifCode(int destination) {
+        off_t size = [entry[@"size"] longLongValue], offset = 0;
+        const NSUInteger chunk = 1024 * 1024;
+        NSMutableData *buffer = [NSMutableData dataWithLength:chunk];
+        int fd = source.fileDescriptor;
+        uint32_t reported = 0;
+        while (offset < size) {
+            RSGifCode pending = gifProceed(job);
+            if (pending) return pending;
+            ssize_t count = pread(fd,buffer.mutableBytes,(size_t)MIN(size-offset,(off_t)chunk),offset);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) return GifChanged;
+            for (size_t written = 0; written < (size_t)count;) {
+                if (job.cancelled) return GifCancel;
+                ssize_t n = write(destination,(const uint8_t *)buffer.bytes+written,(size_t)count-written);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) return MovieCopyFailed;
+                written += n;
+            }
+            offset += count;
+            uint32_t percent = (uint32_t)(100.0 * offset / size);
+            if (progress && percent > reported) {
+                reported = percent;
+                progress(percent,100);
+            }
+        }
+        if (!rsgHeldMovieCurrent(entry,source)) return GifChanged;
+        struct stat saved;
+        return !fstat(destination,&saved) && saved.st_size == size ? GifOK : MovieCopyFailed;
+    });
+    return result == GifWrite ? MovieCopyFailed : result;
+}
+
+static BOOL newMovieTarget(NSURL *target, NSDictionary *entry, struct stat *folder) {
+    if (!target.isFileURL || target.host.length || !gPathOK(target.path) ||
+        ![target.pathExtension.lowercaseString isEqual:[entry[@"path"] pathExtension].lowercaseString]) return NO;
+    int fd = gLocal(target.URLByDeletingLastPathComponent.path,YES);
+    if (fd < 0) return NO;
+    struct stat found;
+    BOOL free = !fstat(fd,folder) && fstatat(fd,target.lastPathComponent.fileSystemRepresentation,
+                                           &found,AT_SYMLINK_NOFOLLOW) && errno == ENOENT;
+    close(fd);
+    return free;
+}
+
+@interface RSGMovieSession : NSObject <NSWindowDelegate, NSOpenSavePanelDelegate> {
+    struct stat _folder;
+}
+@property(nonatomic,copy) NSDictionary *entry;
+@property(nonatomic,strong) NSFileHandle *file;
+@property(nonatomic,strong) NSWindow *window;
+@property(nonatomic,strong) NSButton *play, *mute, *finish;
+@property(nonatomic,strong) NSTextField *timeLabel, *status;
+@property(nonatomic,strong) NSSlider *timeline;
+@property(nonatomic,strong) NSProgressIndicator *progress;
+@property(nonatomic,strong) AVPlayerLayer *layer;
+@property(nonatomic,strong) AVPlayer *player;
+@property(nonatomic,strong) id lease;
+@property(nonatomic,strong) id playbackFailure;
+@property(nonatomic,strong) NSSavePanel *panel;
+@property(nonatomic,strong) NSURL *checkedTarget;
+@property(nonatomic,strong) RSGifJob *writing;
+@property(nonatomic,strong) NSTimer *clock;
+@property(nonatomic) BOOL stale, closeAfter, checking, ready, failed, seeking;
+@property(nonatomic) NSTimeInterval lastCheck, began;
+- (void)open;
+- (BOOL)canReuse:(NSDictionary *)candidate;
+- (void)saveCopy:(id)sender;
+- (void)controls;
+- (void)dispose;
+@end
+static RSGMovieSession *movieSession;
+
+BOOL rsgMovieBusy(void) { return movieSession.panel != nil || movieSession.writing != nil; }
+void rsgPauseMovie(void) {
+    [movieSession.player pause];
+    [gifSession pause];
+}
+
+@implementation RSGMovieSession
+- (BOOL)canReuse:(NSDictionary *)candidate {
+    return !_failed && !_stale && sameMovie(_entry,candidate);
+}
+- (void)message:(NSString *)text {
+    _status.stringValue = text;
+    _status.toolTip = text;
+}
+- (NSButton *)button:(NSString *)title x:(CGFloat)x y:(CGFloat)y width:(CGFloat)w action:(SEL)action {
+    NSButton *button = [NSButton buttonWithTitle:title target:self action:action];
+    button.frame = NSMakeRect(x,y,w,32);
+    [_window.contentView addSubview:button];
+    return button;
+}
+- (void)controls {
+    BOOL enabled = !_stale && !_writing && !_panel;
+    for (NSView *item in _window.contentView.subviews)
+        if ([item isKindOfClass:NSButton.class]) ((NSButton *)item).enabled = enabled;
+    _play.enabled = _timeline.enabled = _mute.enabled = enabled && _ready && !_seeking && !rustshot_movie_busy();
+    _play.title = _player.timeControlStatus == AVPlayerTimeControlStatusPaused ?
+        gifText(@"播放",@"Play") : gifText(@"暂停",@"Pause");
+    _mute.title = _player.muted ? gifText(@"取消静音",@"Unmute") : gifText(@"静音",@"Mute");
+    _finish.title = _writing ? gifText(@"取消另存",@"Cancel Copy") : gifText(@"关闭",@"Close");
+    _finish.enabled = !_panel && !_writing.cancelled;
+    _finish.keyEquivalent = _writing ? @"" : @"\r";
+}
+- (void)dispose {
+    [_clock invalidate];
+    _clock = nil;
+    if (_playbackFailure) [NSNotificationCenter.defaultCenter removeObserver:_playbackFailure];
+    _playbackFailure = nil;
+    [_player pause];
+    AVAsset *asset = _player.currentItem.asset;
+    _layer.player = nil;
+    [_player replaceCurrentItemWithPlayerItem:nil];
+    if ([asset isKindOfClass:AVURLAsset.class])
+        [((AVURLAsset *)asset).resourceLoader setDelegate:nil queue:NULL];
+    _player = nil;
+    _lease = nil;
+}
+- (void)changed {
+    if (_stale) return;
+    _stale = YES;
+    [self dispose];
+    [_writing cancel];
+    if (_panel) [_panel cancel:nil];
+    [self message:gifMessage(GifChanged)];
+    [self controls];
+}
+- (BOOL)available {
+    if (movieSession != self || _writing || _panel || _stale) return NO;
+    if (rsgHeldMovieCurrent(_entry,_file)) return YES;
+    [self changed];
+    return NO;
+}
+- (void)playbackFailed {
+    if (_failed || _stale) return;
+    _failed = YES;
+    _ready = NO;
+    [_player pause];
+    if (!_writing) [self message:gifText(@"播放失败，可从图库重新打开或尝试系统播放器。仍可复制文件和另存副本。",
+        @"Playback failed. Reopen from the gallery or try the system player. File actions are still available.")];
+    [self controls];
+}
+- (void)pulse {
+    if (movieSession != self || _stale) return;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (!_checking && now-_lastCheck >= 1) {
+        _checking = YES;
+        _lastCheck = now;
+        NSDictionary *entry = _entry;
+        NSFileHandle *file = _file;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+            @autoreleasepool {
+                BOOL ok = rsgHeldMovieCurrent(entry,file);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    self.checking = NO;
+                    if (movieSession == self && !ok) [self changed];
+                });
+            }
+        });
+    }
+    AVPlayerItem *item = _player.currentItem;
+    int64_t end = item ? gifTicks(item.duration) : -1;
+    if (!_failed && (!item || item.status == AVPlayerItemStatusFailed ||
+        _player.status == AVPlayerStatusFailed || (!_ready && now-_began > 15))) {
+        [self playbackFailed];
+    }
+    if (!_failed && item.status == AVPlayerItemStatusReadyToPlay && end > 0) {
+        if (!_ready && !_writing)
+            [self message:gifText(@"空格播放或暂停 · ⌘C 复制视频文件 · ⌘S 另存副本",
+                                  @"Space to play or pause · ⌘C copy video file · ⌘S save a copy")];
+        _ready = YES;
+        int64_t time = MAX(0,MIN(end,gifTicks(item.currentTime)));
+        if (!_seeking && ![_timeline.cell isHighlighted]) _timeline.doubleValue = (double)time/end;
+        _timeLabel.stringValue = [NSString stringWithFormat:@"%@ / %@",gifTime(time),gifTime(end)];
+    }
+    [self controls];
+}
+- (void)togglePlay:(id)sender {
+    if (!_ready || _seeking || rustshot_movie_busy() || ![self available]) return;
+    if (_player.timeControlStatus != AVPlayerTimeControlStatusPaused) [_player pause];
+    else {
+        AVPlayerItem *item = _player.currentItem;
+        if (gifTicks(item.currentTime) >= gifTicks(item.duration)-1) [_player seekToTime:kCMTimeZero];
+        [_player play];
+    }
+    [self controls];
+}
+- (void)toggleMute:(id)sender {
+    _player.muted = !_player.muted;
+    [self controls];
+}
+- (void)scrub:(NSSlider *)sender {
+    if (!_ready || _seeking || ![self available]) return;
+    [_player pause];
+    int64_t duration = gifTicks(_player.currentItem.duration);
+    if (duration <= 0) return;
+    int64_t desired = MIN(duration-1,llround(sender.doubleValue*duration));
+    _seeking = YES;
+    [self controls];
+    __weak RSGMovieSession *weak = self;
+    [_player seekToTime:CMTimeMake(desired,GIFClock) toleranceBefore:kCMTimeZero
+        toleranceAfter:kCMTimeZero completionHandler:^(BOOL finished) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                RSGMovieSession *selfRef = weak;
+                if (!selfRef || movieSession != selfRef || selfRef.stale) return;
+                selfRef.seeking = NO;
+                if (!finished) [selfRef message:gifMessage(GifDecode)];
+                [selfRef pulse];
+            });
+        }];
+}
+- (void)showFrames:(id)sender {
+    if (![self available]) return;
+    if (_seeking || rsgGIFBusy()) {
+        [self message:gifText(@"请先等待定位或上一次导出完成。",@"Wait for the seek or export to finish.")];
+        return;
+    }
+    if ([_entry[@"size"] unsignedLongLongValue] > 512ULL*1024*1024) {
+        [self message:gifMessage(GifSource)];
+        return;
+    }
+    [_player pause];
+    if (!openFramesAt(_entry,_ready ? MAX(0,gifTicks(_player.currentTime)) : 0))
+        [self message:gifText(@"请先关闭另一段视频的截帧窗口。",@"Close the other Frame / GIF window first.")];
+}
+- (void)copyFile:(id)sender {
+    int64_t version = -1;
+    if (rustshot_macos_clipboard_version(&version)) {
+        [self message:gifText(@"剪贴板不可用。",@"Clipboard unavailable.")];
+        return;
+    }
+    if (![self available]) return;
+    @try {
+        GalleryCopyResult status = rsgCopyMovie(NSPasteboard.generalPasteboard,_entry,_file,version);
+        [self message:status == GCopyDone ? gifText(@"已复制视频文件。",@"Video file copied.") :
+            gifMessage(status == GCopyChanged ? GifClipboardChanged : GifActionFailed)];
+    } @catch (NSException *error) { [self message:gifMessage(GifActionFailed)]; }
+}
+- (void)external:(NSButton *)sender {
+    if (![self available]) return;
+    [_player pause];
+    NSURL *url = [NSURL fileURLWithPath:_entry[@"path"] isDirectory:NO];
+    if (sender.tag == 1) [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[url]];
+    else if (![NSWorkspace.sharedWorkspace openURL:url]) [self message:gifMessage(GifActionFailed)];
+}
+- (BOOL)panel:(id)sender validateURL:(NSURL *)url error:(NSError **)error {
+    _checkedTarget = nil;
+    if (sender == _panel && newMovieTarget(url,_entry,&_folder)) {
+        _checkedTarget = url;
+        return YES;
+    }
+    if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteFileExistsError
+        userInfo:@{NSLocalizedDescriptionKey:gifText(@"请使用原扩展名，并选择本机文件夹中的新文件名。",
+            @"Keep the original extension and choose a new file name in a local folder.")}];
+    return NO;
+}
+- (void)startCopy:(NSURL *)url {
+    if (![self available]) return;
+    RSGifJob *job = [RSGifJob new];
+    job.destinationFolder = _folder;
+    _writing = job;
+    _progress.doubleValue = 0;
+    [self message:gifText(@"正在保存原始视频副本…",@"Saving original video copy…")];
+    [self controls];
+    NSDictionary *entry = _entry;
+    NSFileHandle *file = _file;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        @autoreleasepool {
+            RSGifCode result = MovieCopyFailed;
+            @try {
+                result = copyMovieFile(entry,file,url,job,^(uint32_t done, uint32_t total) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (self.writing == job && !job.cancelled)
+                            self.progress.doubleValue = .95*done/total;
+                    });
+                });
+            } @catch (NSException *error) {}
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (movieSession != self || self.writing != job) return;
+                RSGifCode code = result;
+                if (!code && !gifPublishedCurrent(job,url)) code = GifDestinationChanged;
+                if (!code) {
+                    struct stat s = job.outputIdentity;
+                    rustshot_gallery_saved_if_current(url,s.st_dev,s.st_ino);
+                }
+                self.writing = nil;
+                self.progress.doubleValue = code ? 0 : 1;
+                [self controls];
+                if (self.closeAfter && (!code || code == GifCancel)) { [self.window close]; return; }
+                self.closeAfter = NO;
+                [self message:code ? gifMessage(code) :
+                    [NSString stringWithFormat:gifText(@"副本已保存到 %@",@"Copy saved to %@"),url.path]];
+            });
+        }
+    });
+}
+- (void)saveCopy:(id)sender {
+    if (![self available]) return;
+    if (rsgGIFBusy()) {
+        [self message:gifText(@"请先完成截帧或 GIF 导出。",@"Finish the frame or GIF export first.")];
+        return;
+    }
+    [_player pause];
+    NSString *name = [_entry[@"path"] lastPathComponent];
+    UTType *type = [UTType typeWithFilenameExtension:name.pathExtension.lowercaseString];
+    if (!type) { [self message:gifMessage(MovieCopyFailed)]; return; }
+    NSSavePanel *panel = [NSSavePanel savePanel];
+    if (!panel) { [self message:gifMessage(MovieCopyFailed)]; return; }
+    panel.title = gifText(@"另存视频副本",@"Save Video Copy");
+    panel.allowedContentTypes = @[type];
+    panel.canCreateDirectories = YES;
+    panel.extensionHidden = NO;
+    panel.nameFieldStringValue = [[name.stringByDeletingPathExtension stringByAppendingString:
+        gifText(@"-副本",@"-copy")] stringByAppendingPathExtension:name.pathExtension];
+    _panel = panel;
+    _checkedTarget = nil;
+    panel.delegate = self;
+    [self controls];
+    [panel beginSheetModalForWindow:_window completionHandler:^(NSModalResponse response) {
+        if (movieSession != self || self.panel != panel) return;
+        NSURL *target = panel.URL;
+        panel.delegate = nil;
+        self.panel = nil;
+        [self controls];
+        if (response != NSModalResponseOK || self.stale) return;
+        if (![self.checkedTarget.path isEqual:target.path]) { [self message:gifMessage(GifDestinationChanged)]; return; }
+        [self startCopy:target];
+    }];
+}
+- (void)finish:(id)sender {
+    if (_panel) return;
+    if (!_writing) { [_window performClose:nil]; return; }
+    [_writing cancel];
+    if (_writing.cancelled) [self message:gifText(@"正在取消…",@"Cancelling…")];
+    [self controls];
+}
+- (BOOL)windowShouldClose:(NSWindow *)window {
+    if (_panel) return NO;
+    if (!_writing) return YES;
+    _closeAfter = YES;
+    [self finish:nil];
+    return NO;
+}
+- (void)windowDidResignKey:(NSNotification *)note { [_player pause]; }
+- (void)windowWillClose:(NSNotification *)note {
+    [self dispose];
+    [_writing cancel];
+    _file = nil;
+    if (movieSession == self) movieSession = nil;
+}
+- (void)open {
+    _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,740,532)
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
+        backing:NSBackingStoreBuffered defer:NO];
+    _window.releasedWhenClosed = NO;
+    _window.restorable = NO;
+    _window.delegate = self;
+    _window.title = [NSString stringWithFormat:@"%@ · %@",gifText(@"视频预览",@"Video Preview"),
+        [_entry[@"path"] lastPathComponent]];
+    NSView *canvas = [[NSView alloc] initWithFrame:NSMakeRect(16,160,708,356)];
+    id lease = nil;
+    AVURLAsset *asset = rsgPlaybackAsset(_entry,_file,&lease);
+    _lease = lease;
+    if (asset) {
+        AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:asset];
+        _player = [AVPlayer playerWithPlayerItem:item];
+        _player.allowsExternalPlayback = NO;
+        __weak RSGMovieSession *owner = self;
+        _playbackFailure = [NSNotificationCenter.defaultCenter
+            addObserverForName:AVPlayerItemFailedToPlayToEndTimeNotification object:item
+            queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+                if (movieSession == owner) [owner playbackFailed];
+            }];
+    }
+    _layer = [AVPlayerLayer playerLayerWithPlayer:_player];
+    _layer.videoGravity = AVLayerVideoGravityResizeAspect;
+    _layer.backgroundColor = NSColor.blackColor.CGColor;
+    canvas.layer = _layer;
+    canvas.wantsLayer = YES;
+    [_window.contentView addSubview:canvas];
+    _play = [self button:@"" x:10 y:118 width:86 action:@selector(togglePlay:)];
+    _play.keyEquivalent = @" ";
+    _play.keyEquivalentModifierMask = 0;
+    _mute = [self button:@"" x:96 y:118 width:84 action:@selector(toggleMute:)];
+    _timeline = [NSSlider sliderWithValue:0 minValue:0 maxValue:1 target:self action:@selector(scrub:)];
+    _timeline.frame = NSMakeRect(188,123,302,23);
+    _timeline.continuous = NO;
+    [_window.contentView addSubview:_timeline];
+    _timeLabel = [NSTextField labelWithString:@""];
+    _timeLabel.frame = NSMakeRect(493,122,229,22);
+    _timeLabel.alignment = NSTextAlignmentRight;
+    [_window.contentView addSubview:_timeLabel];
+    _progress = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(18,96,704,11)];
+    _progress.indeterminate = NO;
+    _progress.maxValue = 1;
+    [_window.contentView addSubview:_progress];
+    _status = [NSTextField labelWithString:gifText(@"正在加载视频…",@"Loading video…")];
+    _status.frame = NSMakeRect(18,62,704,23);
+    _status.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    [_window.contentView addSubview:_status];
+    NSButton *copy = [self button:gifText(@"复制文件",@"Copy File") x:10 y:15 width:104 action:@selector(copyFile:)];
+    copy.keyEquivalent = @"c";
+    copy.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+    NSButton *save = [self button:gifText(@"另存副本…",@"Save Copy…") x:114 y:15 width:116 action:@selector(saveCopy:)];
+    save.keyEquivalent = @"s";
+    save.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+    [self button:gifText(@"在访达中显示",@"Show in Finder") x:230 y:15 width:133 action:@selector(external:)].tag = 1;
+    [self button:gifText(@"截帧 / GIF…",@"Frame / GIF…") x:363 y:15 width:126 action:@selector(showFrames:)];
+    [self button:gifText(@"系统播放器",@"Open Externally") x:489 y:15 width:132 action:@selector(external:)];
+    _finish = [self button:@"" x:621 y:15 width:111 action:@selector(finish:)];
+    _began = _lastCheck = NSProcessInfo.processInfo.systemUptime;
+    [self controls];
+    [_window center];
+    __weak RSGMovieSession *weak = self;
+    _clock = [NSTimer scheduledTimerWithTimeInterval:.2 repeats:YES block:^(NSTimer *timer) { [weak pulse]; }];
+}
+@end
+
+BOOL rsgOpenMovie(NSDictionary *entry, BOOL saveCopy) {
+    if (!NSThread.isMainThread || !entry || rustshot_movie_busy() || rsgGIFBusy()) return NO;
+    @try {
+        if (![movieSession canReuse:entry]) {
+            if (rsgMovieBusy()) return NO;
+            NSFileHandle *file = rsgHoldMovie(entry);
+            if (!file) return NO;
+            RSGMovieSession *session = [RSGMovieSession new];
+            session.entry = entry;
+            session.file = file;
+            @try {
+                [session open];
+                if (!session.window || !rsgHeldMovieCurrent(entry,file)) { [session dispose]; return NO; }
+            } @catch (NSException *error) { [session dispose]; return NO; }
+            [movieSession.window close];
+            movieSession = session;
+        }
+        if (movieSession.stale || !rsgHeldMovieCurrent(entry,movieSession.file)) return NO;
+        [gifSession pause];
+        [NSApp activateIgnoringOtherApps:YES];
+        if (movieSession.window.miniaturized) [movieSession.window deminiaturize:nil];
+        [movieSession.window makeKeyAndOrderFront:nil];
+        if (saveCopy) {
+            if (rsgMovieBusy()) return NO;
+            [movieSession saveCopy:nil];
+        }
+        return YES;
+    } @catch (NSException *error) { return NO; }
+}
+
+void rsgPreviewRecording(NSURL *url, struct stat published) {
+    if (!NSThread.isMainThread) return;
+    @try {
+        NSDictionary *entry = rsgVideoEntry(url);
+        if (entry && gifSamePath(url.path,published)) {
+            if (rsgOpenMovie(entry,NO)) return;
+            // Never displace an existing export sheet. Reveal only the exact
+            // recording we published and only if that identity is still live.
+            if (rsgVideoCurrent(entry) && gifSamePath(url.path,published)) {
+                [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[url]];
+                return;
+            }
+        }
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = gifText(@"无法确认刚保存的录屏文件",@"Could not verify the saved recording");
+        alert.informativeText = gifText(@"文件已移动或发生变化。请检查保存目录。",
+            @"The file moved or changed. Check the destination folder.");
+        [alert runModal];
+    } @catch (NSException *error) {}
+}
 
 // With a 90 kHz source, the first green frame begins at 12001 + 1/3 GIF
 // ticks. Rounding it down re-selects red. All later frames are 200 ms apart.
@@ -1080,6 +1584,125 @@ static BOOL gifFixture(NSURL *url, BOOL portrait) {
         return NO;
     }
     return writer.status == AVAssetWriterStatusCompleted;
+}
+
+// Use the same descriptor-backed AVURLAsset as the player, but never start
+// playback, create a window or consult the user's pasteboard or catalog.
+int rustshot_gallery_test_video_file_actions(void) {
+    @autoreleasepool {
+        char path[] = "/private/tmp/eaclip-video-actions-XXXXXX";
+        if (!mkdtemp(path)) return 1;
+        NSURL *base = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path] isDirectory:YES];
+        NSURL *input = [base URLByAppendingPathComponent:@"Video #1.mp4"];
+        NSURL *target = [base URLByAppendingPathComponent:@"copy.mp4"];
+        NSURL *other = [base URLByAppendingPathComponent:@"other.mp4"];
+        NSPasteboard *board = nil;
+        int dir = gLocal(base.path,YES);
+        @try {
+            if (dir < 0 || !gifFixture(input,NO)) return 2;
+            NSDictionary *entry = rsgVideoEntry(input);
+            NSFileHandle *file = rsgHoldMovie(entry);
+            if (!file || !rsgHeldMovieCurrent(entry,file) || !sameMovie(entry,rsgVideoEntry(input))) return 3;
+            RSGMovieSession *session = [RSGMovieSession new];
+            session.entry = entry;
+            if (![session canReuse:entry]) return 25;
+            session.failed = YES;
+            if ([session canReuse:entry]) return 26;
+            session.failed = NO;
+            session.stale = YES;
+            if ([session canReuse:entry]) return 27;
+            NSData *original = [NSData dataWithContentsOfURL:input];
+            if (!original.length) return 4;
+            __attribute__((objc_precise_lifetime)) id lease = nil;
+            AVURLAsset *asset = rsgPlaybackAsset(entry,file,&lease);
+            if (!asset || !lease || asset.URL.isFileURL) return 5;
+            dispatch_semaphore_t loaded = dispatch_semaphore_create(0);
+            [asset loadValuesAsynchronouslyForKeys:@[@"tracks",@"duration"]
+                completionHandler:^{ dispatch_semaphore_signal(loaded); }];
+            if (gifWait(loaded,[RSGifJob new]) ||
+                [asset statusOfValueForKey:@"tracks" error:NULL] != AVKeyValueStatusLoaded ||
+                [asset statusOfValueForKey:@"duration" error:NULL] != AVKeyValueStatusLoaded ||
+                [asset tracksWithMediaType:AVMediaTypeVideo].count != 1 || gifTicks(asset.duration) <= 0) return 6;
+            [asset.resourceLoader setDelegate:nil queue:NULL];
+            board = [NSPasteboard pasteboardWithUniqueName];
+            [board clearContents];
+            if (!board || ![board setString:@"prior" forType:NSPasteboardTypeString]) return 7;
+            NSInteger stale = board.changeCount;
+            [board clearContents];
+            if (![board setString:@"newer" forType:NSPasteboardTypeString]) return 8;
+            NSInteger version = board.changeCount;
+            if (rsgCopyMovie(board,entry,file,stale) != GCopyChanged || board.changeCount != version ||
+                ![[board stringForType:NSPasteboardTypeString] isEqual:@"newer"]) return 9;
+            if (rsgCopyMovie(board,entry,file,version) != GCopyDone || board.pasteboardItems.count != 1) return 10;
+            NSPasteboardItem *item = board.pasteboardItems.firstObject;
+            if (![[item stringForType:NSPasteboardTypeFileURL] isEqual:input.absoluteString] ||
+                ![[item stringForType:@"cc.alinko.eaclip.internal"] isEqual:@"1"] ||
+                [item.types containsObject:NSPasteboardTypePNG]) return 11;
+            struct stat parent;
+            if (!newMovieTarget(target,entry,&parent) || newMovieTarget(input,entry,&parent) ||
+                newMovieTarget([base URLByAppendingPathComponent:@"wrong.mov"],entry,&parent)) return 12;
+            RSGifJob *copy = [RSGifJob new];
+            copy.deadline = 0;
+            if (gifProceed(copy) != GifTimeout) return 24;
+            copy.destinationFolder = parent;
+            __block uint32_t done = 0;
+            if (copyMovieFile(entry,file,target,copy,^(uint32_t progress,uint32_t total) {
+                done = progress;
+            }) || done != 100 || gifProceed(copy) != GifOK || !gifPublishedCurrent(copy,target) ||
+                ![[NSData dataWithContentsOfURL:target] isEqualToData:original] ||
+                ![[NSData dataWithContentsOfURL:input] isEqualToData:original]) return 13;
+            if (copyMovieFile(entry,file,input,[RSGifJob new],nil) != GifExists ||
+                copyMovieFile(entry,file,target,[RSGifJob new],nil) != GifExists ||
+                ![[NSData dataWithContentsOfURL:input] isEqualToData:original]) return 14;
+            RSGifMovie *saved = [RSGifMovie new];
+            if (gifLoad(saved,rsgVideoEntry(target),[RSGifJob new]) || saved.width != 160 ||
+                saved.height != 96 || sameMovie(saved.entry,entry)) return 15;
+            RSGifJob *stop = [RSGifJob new];
+            if (copyMovieFile(entry,file,other,stop,^(uint32_t progress,uint32_t total) {
+                [stop cancel];
+            }) != GifCancel || stop.published || !newMovieTarget(other,entry,&parent)) return 16;
+            if (symlinkat("copy.mp4",dir,"other.mp4") ||
+                copyMovieFile(entry,file,other,[RSGifJob new],nil) != GifExists ||
+                unlinkat(dir,"other.mp4",0)) return 17;
+            NSURL *nested = [base URLByAppendingPathComponent:@"out/another.mp4"];
+            if (mkdirat(dir,"out",0700) || !newMovieTarget(nested,entry,&parent)) return 18;
+            RSGifJob *swapped = [RSGifJob new];
+            swapped.destinationFolder = parent;
+            if (renameat(dir,"out",dir,"moved") || mkdirat(dir,"out",0700) ||
+                copyMovieFile(entry,file,nested,swapped,nil) != GifDestinationChanged ||
+                swapped.published || !newMovieTarget(nested,entry,&parent)) return 19;
+            __block BOOL replaced = NO;
+            RSGifJob *job = [RSGifJob new];
+            RSGifCode code = copyMovieFile(entry,file,other,job,^(uint32_t progress,uint32_t total) {
+                if (!replaced) replaced = !renameat(dir,"Video #1.mp4",dir,"old.mp4") &&
+                    [original writeToURL:input options:NSDataWritingWithoutOverwriting error:NULL];
+            });
+            if (!replaced || code != GifChanged || job.published || !newMovieTarget(other,entry,&parent) ||
+                rsgHeldMovieCurrent(entry,file) || rsgHoldMovie(entry) || sameMovie(entry,rsgVideoEntry(input)))
+                return 20;
+            version = board.changeCount;
+            if (rsgCopyMovie(board,entry,file,version) != GCopyFailed || board.changeCount != version ||
+                ![[NSData dataWithContentsOfURL:target] isEqualToData:original]) return 21;
+            if ([NSFileManager.defaultManager contentsOfDirectoryAtPath:base.path error:NULL].count != 5)
+                return 22;
+            return 0;
+        } @catch (NSException *error) { return 23; }
+        @finally {
+            [board releaseGlobally];
+            if (dir >= 0) {
+                unlinkat(dir,"Video #1.mp4",0);
+                unlinkat(dir,"old.mp4",0);
+                unlinkat(dir,"copy.mp4",0);
+                unlinkat(dir,"other.mp4",0);
+                unlinkat(dir,"out/another.mp4",0);
+                unlinkat(dir,"moved/another.mp4",0);
+                unlinkat(dir,"out",AT_REMOVEDIR);
+                unlinkat(dir,"moved",AT_REMOVEDIR);
+                close(dir);
+            }
+            rmdir(path);
+        }
+    }
 }
 
 // Inspect a source pixel without minifying an indexed GIF into a single

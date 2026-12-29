@@ -8,6 +8,7 @@
 #import "macos_display_filter.h"
 #import "macos_local_file.h"
 #import "macos_record_overlay.h"
+#import "macos_gallery_gif.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <math.h>
 #include <stdatomic.h>
@@ -19,8 +20,6 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
-
-extern void rustshot_gallery_saved_if_current(NSURL *, uint64_t, uint64_t);
 
 enum {
     MovieOK = 0, MovieUnsupported, MovieThread, MovieAccess, MovieDisplay,
@@ -833,11 +832,11 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
                 if (!status && unconfirmed) status = MovieSavedCleanup;
             }
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (!cancel && (!status || status == MovieSavedCleanup)) {
+                BOOL saved = !cancel && (!status || status == MovieSavedCleanup);
+                if (saved)
                     rustshot_gallery_saved_if_current(target,output.st_dev,output.st_ino);
-                    [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[target]];
-                }
                 [self complete:status];
+                if (saved) rsgPreviewRecording(target,output);
             });
         }
     });
@@ -1186,6 +1185,7 @@ static int interactiveMovie(bool start, uint32_t displayID, MovieRegion region) 
             if (!CGPreflightScreenCaptureAccess() && !CGRequestScreenCaptureAccess()) return MovieAccess;
             activeMenu = [EaClipRecordMenu new];
             atomic_store(&interactiveBusy, true);
+            rsgPauseMovie();
             [activeMenu chooseOutput:displayID region:region];
             return MovieOK;
         }
