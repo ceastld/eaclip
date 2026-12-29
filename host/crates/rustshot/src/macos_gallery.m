@@ -20,11 +20,17 @@ extern int rustshot_macos_pin_image(const uint8_t *, size_t);
 extern int rustshot_macos_edit_image(const uint8_t *, size_t);
 extern int rustshot_macos_clipboard_version(int64_t *);
 
+typedef struct { const uint8_t *bytes; size_t len; } RSGImage;
+extern int rustshot_gallery_image_action(uint32_t action, const RSGImage *parts, size_t count);
 typedef NSDictionary<NSString *, id> *GalleryEntry;
 typedef struct { uint64_t device, inode; } RSGFileID;
 typedef NS_ENUM(NSInteger, GalleryChange) { GReload, GImport, GStar, GRemove, GClear };
-typedef NS_ENUM(NSInteger, GalleryAction) { GOpen, GReveal, GCopy, GEdit, GPin, GConvert };
-enum { MaxEntries = 2000, MaxIndex = 8 * 1024 * 1024, MaxImage = 64 * 1024 * 1024 };
+typedef NS_ENUM(NSInteger, GalleryAction) {
+    GOpen, GReveal, GCopy, GEdit, GPin = 4, GConvert,
+    GStitch = 10, GPdf, GExport, GInspect, GAdjust
+};
+enum { MaxEntries = 2000, MaxIndex = 8 * 1024 * 1024, MaxImage = 64 * 1024 * 1024,
+       MaxGroup = 128, MaxPins = 24 };
 static const char *IndexName = "index.json";
 
 static NSString *gText(NSString *zh, NSString *en) {
@@ -355,10 +361,48 @@ static NSUInteger gFind(NSArray<GalleryEntry> *rows, NSString *path) {
     }];
 }
 
+// Project the old selection onto the new rows. Neither row offsets nor a
+// reused pathname are sufficient: a replacement must be selected explicitly.
+static NSArray<GalleryEntry> *gRestore(NSArray<GalleryEntry> *rows, NSArray<GalleryEntry> *chosen,
+                                       NSMutableIndexSet *indexes) {
+    NSMutableDictionary<NSString *,NSNumber *> *positions = [NSMutableDictionary dictionary];
+    for (NSUInteger i=0; i<rows.count; ++i) positions[rows[i][@"path"]] = @(i);
+    NSMutableArray<GalleryEntry> *restored = [NSMutableArray array];
+    for (GalleryEntry entry in chosen) {
+        NSNumber *index = positions[entry[@"path"]];
+        if (!index) continue;
+        GalleryEntry current = rows[index.unsignedIntegerValue];
+        if (![current[@"identity"] isEqual:entry[@"identity"]]) continue;
+        [indexes addIndex:index.unsignedIntegerValue];
+        [restored addObject:current];
+    }
+    return [restored copy];
+}
+
+// Command-click appends new items in click order. Shift and Select All
+// start a fresh sequence in visible table order, matching the Windows tools.
+static NSArray<GalleryEntry> *gSelection(NSArray<GalleryEntry> *rows, NSIndexSet *indexes,
+                                         NSArray<GalleryEntry> *previous) {
+    if (!indexes.count || indexes.lastIndex >= rows.count) return @[];
+    NSArray<GalleryEntry> *selected = [rows objectsAtIndexes:indexes];
+    if (!previous.count || selected.count < 2) return selected;
+    NSMutableIndexSet *kept = [NSMutableIndexSet indexSet];
+    NSArray<GalleryEntry> *ordered = gRestore(selected,previous,kept);
+    NSMutableArray *added = [selected mutableCopy];
+    [added removeObjectsAtIndexes:kept];
+    return [ordered arrayByAddingObjectsFromArray:added];
+}
+
+static BOOL gStarred(NSArray<GalleryEntry> *chosen) {
+    if (!chosen.count) return NO;
+    for (GalleryEntry row in chosen) if (![row[@"star"] boolValue]) return NO;
+    return YES;
+}
+
 // Serial read/modify/replace. A stale star/remove/clear never applies to newly
 // imported objects. None of these operations unlinks or rewrites the media.
 static NSArray<GalleryEntry> *gUpdateChecked(int dir, GalleryChange change, NSArray<NSURL *> *urls,
-    GalleryEntry selected, NSArray *shown, NSUInteger *skipped, RSGFileID expected) {
+    NSArray<GalleryEntry> *chosen, NSArray *shown, NSUInteger *skipped, RSGFileID expected) {
     NSArray *before = gLoad(dir);
     if (!before || change == GReload) return before;
     NSMutableArray<GalleryEntry> *rows = [before mutableCopy];
@@ -382,18 +426,90 @@ static NSArray<GalleryEntry> *gUpdateChecked(int dir, GalleryChange change, NSAr
         if (![before isEqualToArray:shown]) return nil;
         [rows removeAllObjects];
     } else {
-        NSUInteger index = gFind(rows, selected[@"path"]);
-        if (index == NSNotFound || ![rows[index] isEqual:selected]) return nil;
-        if (change == GRemove) [rows removeObjectAtIndex:index];
+        if (!chosen.count || chosen.count > rows.count) return nil;
+        NSMutableIndexSet *indexes = [NSMutableIndexSet indexSet];
+        NSArray *current = gRestore(rows,chosen,indexes);
+        if (indexes.count != chosen.count || ![current isEqualToArray:chosen]) return nil;
+        if (change == GRemove) [rows removeObjectsAtIndexes:indexes];
         else if (change == GStar) {
-            NSMutableDictionary *starred = [selected mutableCopy];
-            starred[@"star"] = @(![selected[@"star"] boolValue]);
-            rows[index] = starred;
-        }
+            BOOL star = !gStarred(chosen);
+            [indexes enumerateIndexesUsingBlock:^(NSUInteger index, BOOL *stop) {
+                NSMutableDictionary *updated = [rows[index] mutableCopy];
+                updated[@"star"] = @(star);
+                rows[index] = updated;
+            }];
+        } else return nil;
     }
     if (![rows isEqualToArray:before] && !gStore(dir, rows)) return nil;
     return [rows copy];
 }
+
+static BOOL gAllowsImages(NSArray<GalleryEntry> *chosen, GalleryAction action) {
+    NSUInteger n = chosen.count;
+    if (!n || n > MaxGroup) return NO;
+    switch (action) {
+        case GPin: if (n > MaxPins) return NO; break;
+        case GStitch: if (n < 2) return NO; break;
+        case GAdjust: if (n != 1) return NO; break;
+        case GInspect: if (n > 2) return NO; break;
+        case GPdf: case GExport: break;
+        default: return NO;
+    }
+    NSUInteger remaining = MaxImage;
+    for (GalleryEntry row in chosen) {
+        unsigned long long size = [row[@"size"] unsignedLongLongValue];
+        if (![row[@"kind"] isEqual:@"Image"] || !size || size > remaining ||
+            (action == GExport && size > 32*1024*1024)) return NO;
+        remaining -= (NSUInteger)size;
+    }
+    return YES;
+}
+
+// Worker only. Reject the entire selection if one item is stale, unavailable,
+// animated, too large or mislabelled. Tools receive only owned byte snapshots.
+static NSArray<NSData *> *gSnapshots(NSArray<GalleryEntry> *chosen, GalleryAction action) {
+    if (!gAllowsImages(chosen,action)) return nil;
+    NSMutableArray<NSData *> *images = [NSMutableArray arrayWithCapacity:chosen.count];
+    NSUInteger remaining = MaxImage;
+    for (GalleryEntry entry in chosen) @autoreleasepool {
+        int fd = gCurrent(entry);
+        if (fd < 0) return nil;
+        @try {
+            NSData *bytes = gRead(fd,MIN(remaining,[entry[@"size"] unsignedIntegerValue]));
+            if (bytes.length != [entry[@"size"] unsignedIntegerValue] || !gRaster(bytes,NO,NO) ||
+                ![gIdentity(fd) isEqual:entry[@"identity"]]) return nil;
+            remaining -= bytes.length;
+            [images addObject:bytes];
+        } @finally { close(fd); }
+    }
+    return [images copy];
+}
+
+static BOOL gAllCurrent(NSArray<GalleryEntry> *chosen) {
+    if (!chosen.count || chosen.count > MaxGroup) return NO;
+    for (GalleryEntry entry in chosen) @autoreleasepool {
+        int fd = gCurrent(entry);
+        if (fd < 0) return NO;
+        close(fd);
+    }
+    return YES;
+}
+
+@interface RSGWindow : NSWindow
+@property(nonatomic,weak) NSButton *selectVisible;
+@end
+@implementation RSGWindow
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    NSEventModifierFlags modifiers = event.modifierFlags &
+        (NSEventModifierFlagCommand|NSEventModifierFlagShift|NSEventModifierFlagControl|NSEventModifierFlagOption);
+    if (!self.attachedSheet && ![self.firstResponder isKindOfClass:NSTextView.class] &&
+        modifiers == NSEventModifierFlagCommand && [event.charactersIgnoringModifiers.lowercaseString isEqual:@"a"]) {
+        [self.selectVisible performClick:nil];
+        return YES;
+    }
+    return [super performKeyEquivalent:event];
+}
+@end
 
 @interface RSGCell : NSTableCellView
 @property(nonatomic, strong) NSTextField *detail;
@@ -413,9 +529,13 @@ static NSArray<GalleryEntry> *gUpdateChecked(int dir, GalleryChange change, NSAr
 @property(nonatomic, strong) NSButton *star;
 @property(nonatomic, strong) NSButton *remove;
 @property(nonatomic, strong) NSButton *clear;
+@property(nonatomic, strong) NSButton *selectVisible;
+@property(nonatomic, strong) NSPopUpButton *tools;
 @property(nonatomic, strong) NSArray<NSButton *> *actions;
 @property(nonatomic, copy) NSArray<GalleryEntry> *all;
 @property(nonatomic, copy) NSArray<GalleryEntry> *rows;
+@property(nonatomic, copy) NSArray<GalleryEntry> *chosen;
+@property(nonatomic) BOOL restoring;
 @property(nonatomic, strong) NSCache<NSString *, id> *cache;
 @property(nonatomic, strong) NSMutableSet<NSString *> *loading;
 @property(nonatomic, strong) NSOperationQueue *previews;
@@ -449,13 +569,12 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
         _cache = [NSCache new];
         _cache.countLimit = 150;
         _loading = [NSMutableSet set];
-        _all = _rows = @[];
+        _all = _rows = _chosen = @[];
     }
     return self;
 }
 - (GalleryEntry)selected {
-    NSInteger index = self.table.selectedRow;
-    return index >= 0 && index < (NSInteger)self.rows.count ? self.rows[index] : nil;
+    return self.chosen.count == 1 ? self.chosen.firstObject : nil;
 }
 - (NSButton *)button:(NSString *)title x:(CGFloat)x y:(CGFloat)y width:(CGFloat)width action:(SEL)action {
     NSButton *button = [NSButton buttonWithTitle:title target:self action:action];
@@ -465,7 +584,7 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
     return button;
 }
 - (void)makeWindow {
-    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,850,555)
+    RSGWindow *window = [[RSGWindow alloc] initWithContentRect:NSMakeRect(0,0,850,555)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                   NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable
         backing:NSBackingStoreBuffered defer:NO];
@@ -499,7 +618,8 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
     NSTableView *table = [[NSTableView alloc] initWithFrame:scroll.contentView.bounds];
     self.table = table;
     table.headerView = nil;
-    table.allowsMultipleSelection = NO;
+    table.allowsMultipleSelection = YES;
+    table.allowsEmptySelection = YES;
     table.rowHeight = 84;
     table.intercellSpacing = NSMakeSize(0, 2);
     table.usesAlternatingRowBackgroundColors = YES;
@@ -518,7 +638,24 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
     self.empty = gLabel(root, NSMakeRect(18,278,814,28), 14, NO);
     self.empty.alignment = NSTextAlignmentCenter;
     self.empty.autoresizingMask = NSViewWidthSizable | NSViewMaxYMargin | NSViewMinYMargin;
-    self.status = gLabel(root, NSMakeRect(20,47,810,21), 12, NO);
+    self.status = gLabel(root, NSMakeRect(20,47,535,21), 12, NO);
+    self.status.autoresizingMask = NSViewWidthSizable | NSViewMaxYMargin;
+    self.selectVisible = [self button:gText(@"全选 ⌘A",@"Select All ⌘A") x:558 y:43 width:119
+                               action:@selector(selectVisibleItems:)];
+    window.selectVisible = self.selectVisible;
+    self.tools = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(681,43,155,30) pullsDown:YES];
+    self.tools.autoresizingMask = self.selectVisible.autoresizingMask = NSViewMinXMargin | NSViewMaxYMargin;
+    [self.tools addItemWithTitle:gText(@"图片工具…",@"Image Tools…")];
+    self.tools.menu.autoenablesItems = NO;
+    NSArray *titles = @[gText(@"拼接或制作 GIF…",@"Combine or Make GIF…"),
+        gText(@"转为 PDF…",@"Create PDF…"), gText(@"批量导出…",@"Batch Export…"),
+        gText(@"对比两张图片…",@"Compare Two Images…"), gText(@"调整大小与格式…",@"Resize and Format…")];
+    for (NSUInteger i=0; i<titles.count; ++i) {
+        NSMenuItem *item = [self.tools.menu addItemWithTitle:titles[i] action:@selector(media:) keyEquivalent:@""];
+        item.target = self;
+        item.tag = GStitch+i;
+    }
+    [root addSubview:self.tools];
     self.actions = @[
         [self button:gText(@"打开", @"Open") x:12 y:9 width:90 action:@selector(media:)],
         [self button:gText(@"在 Finder 中显示", @"Show in Finder") x:106 y:9 width:145 action:@selector(media:)],
@@ -529,30 +666,77 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
     ];
     for (NSUInteger i = 0; i < self.actions.count; i++) self.actions[i].tag = i;
     self.star = [self button:gText(@"加星", @"Star") x:606 y:9 width:97 action:@selector(starItem:)];
-    self.remove = [self button:gText(@"移出图库", @"Remove") x:711 y:9 width:125 action:@selector(removeItem:)];
+    self.remove = [self button:gText(@"移出图库…", @"Remove…") x:711 y:9 width:125 action:@selector(removeItem:)];
     self.remove.toolTip = gText(@"仅移除索引，保留原文件", @"Remove from the index and keep the original file");
     [window center];
 }
 - (void)buttons {
     GalleryEntry entry = self.selected;
-    BOOL ready = entry && !self.acting;
+    NSArray<GalleryEntry> *chosen = self.chosen;
+    BOOL available = chosen.count && !self.acting;
+    BOOL ready = entry && available;
     BOOL image = [entry[@"kind"] isEqual:@"Image"];
     BOOL movie = [entry[@"kind"] isEqual:@"Movie"];
     self.actions[GOpen].title = movie ? gText(@"播放", @"Play") : gText(@"打开", @"Open");
-    self.actions[GOpen].enabled = self.actions[GReveal].enabled = ready;
+    self.actions[GOpen].enabled = ready;
+    self.actions[GReveal].enabled = available && chosen.count <= MaxGroup;
+    self.actions[GReveal].toolTip = gText(@"一次最多显示 128 项。",@"Reveal up to 128 files at once.");
     self.actions[GCopy].enabled = ready && !movie;
     self.actions[GCopy].hidden = gMP4(entry);
     self.actions[GConvert].hidden = !gMP4(entry);
     self.actions[GConvert].enabled = ready && gMP4(entry);
     self.actions[GConvert].toolTip = gText(@"选择一段本机 MP4 转为无声 GIF（源文件最多 512 MB）。",
         @"Convert a local MP4 up to 512 MB to a silent GIF clip.");
-    self.actions[GEdit].enabled = self.actions[GPin].enabled = ready && image;
-    self.star.title = [entry[@"star"] boolValue] ? gText(@"取消星标", @"Unstar") : gText(@"加星", @"Star");
-    self.star.enabled = self.remove.enabled = ready && !self.pending;
+    self.actions[GEdit].enabled = ready && image;
+    self.actions[GPin].enabled = available && gAllowsImages(chosen,GPin);
+    self.actions[GPin].toolTip = gText(@"最多 24 张静态图片，合计 64 MiB。",@"Up to 24 still images, 64 MiB total.");
+    self.selectVisible.enabled = self.rows.count > 0;
+    self.tools.enabled = NO;
+    self.tools.toolTip = gText(@"按选择顺序处理静态图片，最多 128 张，合计 64 MiB。",
+        @"Up to 128 still images in selection order, 64 MiB total.");
+    for (NSMenuItem *item in self.tools.menu.itemArray) {
+        if (item.tag < GStitch) continue;
+        if (item.tag == GInspect) item.title = entry ? gText(@"查看与测量…",@"Inspect and Measure…") :
+            gText(@"对比两张图片…",@"Compare Two Images…");
+        if (item.tag == GExport) item.title = entry ? gText(@"分割图片…",@"Split Image…") :
+            gText(@"批量导出…",@"Batch Export…");
+        item.enabled = available && gAllowsImages(chosen,item.tag);
+        if (item.enabled) self.tools.enabled = YES;
+    }
+    self.star.title = gStarred(chosen) ? gText(@"取消星标", @"Unstar") : gText(@"加星", @"Star");
+    self.star.enabled = self.remove.enabled = available && !self.pending;
     self.clear.enabled = self.all.count && !self.pending && !self.acting;
 }
+- (NSString *)titleFor:(GalleryEntry)row {
+    NSUInteger order = self.chosen.count > 1 ? [self.chosen indexOfObjectIdenticalTo:row] : NSNotFound;
+    NSString *prefix = order == NSNotFound ? @"" : [NSString stringWithFormat:@"%lu.  ",(unsigned long)order+1];
+    return [NSString stringWithFormat:@"%@%@%@",prefix,[row[@"star"] boolValue] ? @"★  " : @"",
+        [row[@"path"] lastPathComponent]];
+}
+- (void)showSelection {
+    NSRange visible = [self.table rowsInRect:self.table.visibleRect];
+    for (NSUInteger i=visible.location; i<NSMaxRange(visible) && i<self.rows.count; ++i) {
+        RSGCell *cell = (RSGCell *)[self.table viewAtColumn:0 row:(NSInteger)i makeIfNecessary:NO];
+        cell.textField.stringValue = [self titleFor:self.rows[i]];
+    }
+    self.status.stringValue = [NSString stringWithFormat:
+        gText(@"已选 %lu 项 · 显示 %lu/%lu · ⌘ 增减选择，Shift 连选",
+              @"%lu selected · Showing %lu of %lu · ⌘ toggles, Shift selects a range"),
+        (unsigned long)self.chosen.count,(unsigned long)self.rows.count,(unsigned long)self.all.count];
+    [self buttons];
+}
+- (void)selectVisibleItems:(id)sender {
+    if (!self.rows.count || self.window.attachedSheet) return;
+    [self.window makeFirstResponder:self.table];
+    self.restoring = YES;
+    [self.table selectRowIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0,self.rows.count)]
+           byExtendingSelection:NO];
+    self.restoring = NO;
+    self.chosen = gSelection(self.rows,self.table.selectedRowIndexes,nil);
+    [self showSelection];
+}
 - (void)filterRows:(id)sender {
-    NSString *selected = self.selected[@"path"];
+    BOOL initial = !self.rows.count && !self.chosen.count;
     ++self.generation;
     [self.previews cancelAllOperations];
     [self.loading removeAllObjects];
@@ -560,24 +744,31 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
     for (GalleryEntry row in self.all) {
         if (gMatches(row, self.filter.indexOfSelectedItem, self.search.stringValue)) [filtered addObject:row];
     }
+    self.restoring = YES;
     self.rows = filtered;
-    [self.table reloadData];
-    NSUInteger index = selected ? gFind(self.rows, selected) : NSNotFound;
-    if (self.rows.count) {
-        if (index == NSNotFound) index = 0;
-        [self.table selectRowIndexes:[NSIndexSet indexSetWithIndex:index] byExtendingSelection:NO];
-        [self.table scrollRowToVisible:index];
+    NSMutableIndexSet *indexes = [NSMutableIndexSet indexSet];
+    self.chosen = gRestore(self.rows,self.chosen,indexes);
+    if (initial && self.rows.count) {
+        [indexes addIndex:0];
+        self.chosen = @[self.rows.firstObject];
     }
+    [self.table reloadData];
+    [self.table selectRowIndexes:indexes byExtendingSelection:NO];
+    if (indexes.count) [self.table scrollRowToVisible:indexes.firstIndex];
+    self.restoring = NO;
     self.empty.hidden = self.rows.count > 0;
     self.empty.stringValue = self.all.count ? gText(@"没有匹配的项目", @"No matches") :
         gText(@"添加图片或录屏，或在 EaClip 中保存文件后回到这里。", @"Add images or recordings, or save a file in EaClip.");
-    self.status.stringValue = [NSString stringWithFormat:
-        gText(@"%lu / %lu 项 · 双击打开 · 移除和清空只影响索引", @"%lu of %lu items · Double-click to open · Removing entries keeps the files"),
-        (unsigned long)self.rows.count, (unsigned long)self.all.count];
-    [self buttons];
+    [self showSelection];
 }
 - (void)controlTextDidChange:(NSNotification *)notification { [self filterRows:nil]; }
-- (void)tableViewSelectionDidChange:(NSNotification *)notification { [self buttons]; }
+- (void)tableViewSelectionDidChange:(NSNotification *)notification {
+    if (self.restoring) return;
+    NSEventModifierFlags flags = NSApp.currentEvent.modifierFlags;
+    BOOL append = (flags & NSEventModifierFlagCommand) && !(flags & NSEventModifierFlagShift);
+    self.chosen = gSelection(self.rows,self.table.selectedRowIndexes,append ? self.chosen : nil);
+    [self showSelection];
+}
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)table { return self.rows.count; }
 - (void)preview:(GalleryEntry)entry index:(NSInteger)index {
     NSString *key = entry[@"identity"];
@@ -622,8 +813,7 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
     NSString *symbol = [entry[@"kind"] isEqual:@"Movie"] ? @"play.rectangle" : @"photo";
     cell.imageView.image = image && image != NSNull.null ? image :
         [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil];
-    cell.textField.stringValue = [NSString stringWithFormat:@"%@%@", [entry[@"star"] boolValue] ? @"★  " : @"",
-                                  path.lastPathComponent];
+    cell.textField.stringValue = [self titleFor:entry];
     NSString *added = [NSDateFormatter localizedStringFromDate:
         [NSDate dateWithTimeIntervalSince1970:[entry[@"added"] doubleValue]]
         dateStyle:NSDateFormatterMediumStyle timeStyle:NSDateFormatterShortStyle];
@@ -640,7 +830,7 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
     [self update:change urls:urls expected:(RSGFileID){0}];
 }
 - (void)update:(GalleryChange)change urls:(NSArray<NSURL *> *)urls expected:(RSGFileID)expected {
-    GalleryEntry selected = self.selected;
+    NSArray<GalleryEntry> *chosen = self.chosen;
     NSArray *shown = self.all;
     NSString *root = self.root;
     if (change != GReload) ++self.pending;
@@ -651,7 +841,7 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
             NSUInteger skipped = 0;
             NSArray *rows = nil;
             if (dir >= 0) {
-                @try { rows = gUpdateChecked(dir, change, urls, selected, shown, &skipped, expected); }
+                @try { rows = gUpdateChecked(dir, change, urls, chosen, shown, &skipped, expected); }
                 @catch (NSException *error) {}
                 @finally { close(dir); }
             }
@@ -659,8 +849,8 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
                 if (change != GReload) --self.pending;
                 if (!self.window.visible) return;
                 if (!rows) {
-                    self.status.stringValue = gText(@"图库未更新。请检查本地目录权限并刷新，原件未修改。",
-                        @"Gallery unchanged. Check local permissions and refresh. Originals were not modified.");
+                    self.status.stringValue = gText(@"记录已变化或图库不可写，请刷新。未修改原文件。",
+                        @"Entries changed or the gallery is read-only. Refresh and try again. Originals kept.");
                     [self buttons];
                     return;
                 }
@@ -676,8 +866,28 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
     });
 }
 - (void)reload:(id)sender { [self update:GReload urls:nil]; }
-- (void)starItem:(id)sender { if (self.selected) [self update:GStar urls:nil]; }
-- (void)removeItem:(id)sender { if (self.selected) [self update:GRemove urls:nil]; }
+- (void)starItem:(id)sender {
+    if (self.chosen.count && !self.pending && !self.acting) [self update:GStar urls:nil];
+}
+- (void)removeItem:(id)sender {
+    if (self.window.attachedSheet || self.pending || self.acting || !self.chosen.count) return;
+    NSArray *snapshot = self.chosen;
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = [NSString stringWithFormat:gText(@"从图库移出所选 %lu 项？",
+        @"Remove %lu selected item(s) from the gallery?"),(unsigned long)snapshot.count];
+    alert.informativeText = gText(@"只会移出这些图库记录及其星标。保留所有原文件。",
+        @"Only these entries and their stars will be removed. All original files will be kept.");
+    [alert addButtonWithTitle:gText(@"取消",@"Cancel")];
+    [alert addButtonWithTitle:gText(@"移出图库",@"Remove")];
+    [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
+        if (result != NSAlertSecondButtonReturn) return;
+        if (self.pending || self.acting || ![snapshot isEqualToArray:self.chosen]) {
+            self.status.stringValue = gText(@"所选项目已变化，请重新确认。",@"Selection changed. Please confirm again.");
+            return;
+        }
+        [self update:GRemove urls:nil];
+    }];
+}
 - (void)addFiles:(id)sender {
     if (self.window.attachedSheet) return;
     NSOpenPanel *panel = [NSOpenPanel openPanel];
@@ -718,10 +928,69 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
 - (void)openDoubleClick:(NSTableView *)table {
     if (table.clickedRow >= 0 && table.clickedRow == table.selectedRow) [self media:self.actions[GOpen]];
 }
-- (void)media:(NSButton *)sender {
+- (void)selectionAction:(GalleryAction)action {
+    NSArray<GalleryEntry> *chosen = self.chosen;
+    BOOL reveal = action == GReveal;
+    if (self.acting || !chosen.count || chosen.count > MaxGroup ||
+        (!reveal && !gAllowsImages(chosen,action))) return;
+    NSUInteger generation = self.generation;
+    self.acting = YES;
+    self.status.stringValue = gText(@"正在核对所选文件…",@"Checking selected files…");
+    [self buttons];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        @autoreleasepool {
+            NSArray<NSData *> *images = nil;
+            BOOL valid = NO;
+            @try {
+                if (!reveal) images = gSnapshots(chosen,action);
+                valid = reveal ? gAllCurrent(chosen) : images.count == chosen.count;
+            } @catch (NSException *error) {}
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.acting = NO;
+                [self buttons];
+                if (!self.window.visible || generation != self.generation) return;
+                if (![self.chosen isEqualToArray:chosen]) {
+                    self.status.stringValue = gText(@"选择已变化，操作已取消。",@"Selection changed. Action cancelled.");
+                    return;
+                }
+                if (!valid || !gAllCurrent(chosen)) {
+                    self.status.stringValue = gText(@"所选文件已变化、不可用或不支持。操作已取消，请重新添加。",
+                        @"A file changed or is unsupported. Nothing was opened. Add the local files again.");
+                    return;
+                }
+                @try {
+                    if (reveal) {
+                        NSMutableArray<NSURL *> *urls = [NSMutableArray arrayWithCapacity:chosen.count];
+                        for (GalleryEntry row in chosen)
+                            [urls addObject:[NSURL fileURLWithPath:row[@"path"] isDirectory:NO]];
+                        [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:urls];
+                    } else {
+                        RSGImage parts[MaxGroup];
+                        for (NSUInteger i=0; i<images.count; ++i)
+                            parts[i] = (RSGImage){images[i].bytes,images[i].length};
+                        int status = rustshot_gallery_image_action((uint32_t)action,parts,images.count);
+                        if (status) {
+                            self.status.stringValue = gText(@"无法打开工具，请检查图片数量、大小或稍后重试。",
+                                @"Tool unavailable. Check the image count and size or try again later.");
+                            return;
+                        }
+                    }
+                    [self showSelection];
+                } @catch (NSException *error) {
+                    self.status.stringValue = gText(@"操作失败，请重试。",@"Could not complete the action.");
+                }
+            });
+        }
+    });
+}
+- (void)media:(id)sender {
+    GalleryAction action = [sender tag];
+    if (action >= GStitch || (self.chosen.count > 1 && (action == GPin || action == GReveal))) {
+        [self selectionAction:action];
+        return;
+    }
     GalleryEntry entry = self.selected;
     if (!entry || self.acting) return;
-    GalleryAction action = sender.tag;
     BOOL movie = [entry[@"kind"] isEqual:@"Movie"];
     BOOL gif = [entry[@"kind"] isEqual:@"GIF"];
     if (action == GConvert) {
@@ -795,6 +1064,7 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
                         case GEdit: ok = !rustshot_macos_edit_image(bytes.bytes, bytes.length); break;
                         case GPin: ok = !rustshot_macos_pin_image(bytes.bytes, bytes.length); break;
                         case GConvert: ok = rsgOpenGIF(entry); break;
+                        default: break;
                     }
                 } @catch (NSException *error) {}
                 self.status.stringValue = ok ? (action == GCopy ? gText(@"已复制图片", @"Image copied") :
@@ -815,7 +1085,7 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
     [self.previews cancelAllOperations];
     [self.loading removeAllObjects];
     [self.cache removeAllObjects];
-    self.all = self.rows = @[];
+    self.all = self.rows = self.chosen = @[];
     self.search.stringValue = @"";
     [self.filter selectItemAtIndex:0];
     [self.table reloadData];
@@ -852,7 +1122,7 @@ int rustshot_gallery_show(void) {
 }
 
 bool rustshot_gallery_busy(void) {
-    return NSThread.isMainThread && (gallery.pending != 0 || rsgGIFBusy());
+    return NSThread.isMainThread && (gallery.pending != 0 || gallery.acting || rsgGIFBusy());
 }
 
 // Called exclusively after a successful user-initiated save, on AppKit's queue.
@@ -872,12 +1142,12 @@ void rustshot_gallery_saved_if_current(NSURL *url, uint64_t device, uint64_t ino
 
 // Synthetic off-screen tests. No entry point touches the live catalog,
 // creates a window, accesses the general pasteboard or launches another app.
-static NSData *gFixturePNG(void) {
+static NSData *gFixtureColor(CGFloat red) {
     CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
     CGContextRef canvas = CGBitmapContextCreate(NULL, 8, 4, 8, 32, rgb, kCGImageAlphaPremultipliedLast);
     CGColorSpaceRelease(rgb);
     if (!canvas) return nil;
-    CGContextSetRGBFillColor(canvas, .1,.3,.6,1);
+    CGContextSetRGBFillColor(canvas, red,.3,.6,1);
     CGContextFillRect(canvas, CGRectMake(0,0,8,4));
     CGImageRef image = CGBitmapContextCreateImage(canvas);
     CGContextRelease(canvas);
@@ -891,6 +1161,8 @@ static NSData *gFixturePNG(void) {
     CGImageRelease(image);
     return valid ? bytes : nil;
 }
+
+static NSData *gFixturePNG(void) { return gFixtureColor(.1); }
 
 bool rustshot_gallery_test_copy(void) {
     @autoreleasepool {
@@ -945,7 +1217,87 @@ bool rustshot_gallery_test_media(void) {
 
 static NSArray<GalleryEntry> *gUpdate(int dir, GalleryChange change, NSArray<NSURL *> *urls,
                                       GalleryEntry selected, NSArray *shown, NSUInteger *skipped) {
-    return gUpdateChecked(dir, change, urls, selected, shown, skipped, (RSGFileID){0});
+    return gUpdateChecked(dir, change, urls, selected ? @[selected] : nil, shown, skipped, (RSGFileID){0});
+}
+
+// No live catalog, windows, pasteboard, Finder or pin manager. Exercise
+// selection and the actual transaction and file readers on a private index.
+int rustshot_gallery_test_selection(void) {
+    @autoreleasepool {
+        char root[] = "/private/tmp/eaclip-selection-XXXXXX";
+        if (!mkdtemp(root)) return 1;
+        NSString *base = [NSString stringWithUTF8String:root];
+        int dir = gCatalog(base), parent = gLocal(base,YES);
+        @try {
+            if (dir < 0 || parent < 0) return 2;
+            NSURL *folder = [NSURL fileURLWithPath:base isDirectory:YES];
+            NSURL *a = [folder URLByAppendingPathComponent:@"a.png"];
+            NSURL *b = [folder URLByAppendingPathComponent:@"b.png"];
+            NSURL *c = [folder URLByAppendingPathComponent:@"c.png"];
+            NSData *first = gFixtureColor(0), *last = gFixtureColor(1);
+            if ([first isEqual:last] || ![first writeToURL:a options:NSDataWritingWithoutOverwriting error:NULL] ||
+                ![first writeToURL:b options:NSDataWritingWithoutOverwriting error:NULL] ||
+                ![last writeToURL:c options:NSDataWritingWithoutOverwriting error:NULL]) return 3;
+            NSUInteger skipped = 0;
+            NSArray<GalleryEntry> *rows = gUpdate(dir,GImport,@[a,b,c],nil,nil,&skipped);
+            if (skipped || rows.count != 3) return 4;
+            NSMutableIndexSet *indexes = [NSMutableIndexSet indexSetWithIndex:2];
+            NSArray *chosen = gSelection(rows,indexes,nil);
+            [indexes addIndex:0];
+            chosen = gSelection(rows,indexes,chosen);
+            if (![chosen isEqualToArray:@[rows[2],rows[0]]] ||
+                ![gSelection(rows,indexes,nil) isEqualToArray:@[rows[0],rows[2]]]) return 5;
+            if (![gSelection(rows,[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0,3)],nil) isEqual:rows] ||
+                gSelection(rows,[NSIndexSet indexSetWithIndex:3],nil).count) return 6;
+            if (![gSnapshots(chosen,GPin) isEqualToArray:@[last,first]] || !gAllCurrent(chosen)) return 7;
+            if (gAllowsImages(rows,GInspect) || gAllowsImages(chosen,GAdjust) ||
+                !gAllowsImages(chosen,GInspect) || !gAllowsImages(rows,GStitch)) return 8;
+            NSMutableDictionary *movie = [rows[0] mutableCopy];
+            movie[@"kind"] = @"Movie";
+            if (gSnapshots(@[rows[2],movie],GPdf)) return 9;
+            [indexes removeAllIndexes];
+            NSArray *filtered = gRestore(@[rows[1],rows[2]],chosen,indexes);
+            if (![filtered isEqualToArray:@[rows[2]]] || indexes.count != 1 || indexes.firstIndex != 1) return 10;
+            // One changed row invalidates the whole old selection. A mixed
+            // selection is first starred uniformly and can then be unstarred.
+            NSArray *mixed = gUpdate(dir,GStar,nil,rows[0],nil,&skipped);
+            RSGFileID anyFile = {0};
+            if (!mixed || gUpdateChecked(dir,GRemove,nil,chosen,nil,&skipped,anyFile) ||
+                gUpdateChecked(dir,GStar,nil,chosen,nil,&skipped,anyFile) ||
+                ![gLoad(dir) isEqualToArray:mixed]) return 11;
+            NSArray *updated = gRestore(mixed,chosen,nil);
+            NSArray *starred = gUpdateChecked(dir,GStar,nil,updated,nil,&skipped,anyFile);
+            updated = gRestore(starred,chosen,nil);
+            if (updated.count != 2 || !gStarred(updated) || [starred[1][@"star"] boolValue] ||
+                ![gSnapshots(updated,GInspect) isEqualToArray:@[last,first]]) return 12;
+            NSArray *unstarred = gUpdateChecked(dir,GStar,nil,updated,nil,&skipped,anyFile);
+            if (![unstarred isEqualToArray:rows]) return 13;
+            if (renameat(parent,"c.png",parent,"old.png") ||
+                ![last writeToURL:c options:NSDataWritingWithoutOverwriting error:NULL]) return 14;
+            if (gSnapshots(chosen,GPin) || gAllCurrent(chosen)) return 15;
+            NSArray *replaced = gUpdate(dir,GImport,@[c],nil,nil,&skipped);
+            if (replaced.count != 3 || ![gRestore(replaced,chosen,nil) isEqualToArray:@[rows[0]]] ||
+                gUpdateChecked(dir,GRemove,nil,chosen,nil,&skipped,anyFile)) return 16;
+            NSArray *remove = @[rows[0],rows[1]];
+            NSArray *left = gUpdateChecked(dir,GRemove,nil,remove,nil,&skipped,anyFile);
+            if (![left isEqualToArray:@[replaced[0]]] || ![gLoad(dir) isEqualToArray:left] ||
+                ![gSnapshots(remove,GPdf) isEqualToArray:@[first,first]] ||
+                ![[NSData dataWithContentsOfURL:c] isEqualToData:last]) return 17;
+            return 0;
+        } @catch (NSException *error) { return 18; }
+        @finally {
+            if (dir >= 0) { unlinkat(dir,IndexName,0); close(dir); }
+            if (parent >= 0) {
+                unlinkat(parent,"a.png",0);
+                unlinkat(parent,"b.png",0);
+                unlinkat(parent,"c.png",0);
+                unlinkat(parent,"old.png",0);
+                unlinkat(parent,"RustShotGallery",AT_REMOVEDIR);
+                close(parent);
+            }
+            rmdir(root);
+        }
+    }
 }
 
 bool rustshot_gallery_test_catalog(void) {

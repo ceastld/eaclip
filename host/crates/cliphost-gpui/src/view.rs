@@ -123,6 +123,8 @@ use crate::{
 const CLIPBOARD_SEARCH_DELAY: Duration = Duration::from_millis(70);
 const SETTINGS_ROUTE: &str = if cfg!(all(windows, feature = "fusion")) {
     "/main/home"
+} else if cfg!(target_os = "macos") {
+    "/main/settings/clip"
 } else {
     "/main/settings"
 };
@@ -5511,7 +5513,7 @@ impl ClipboardPreview {
         cx.notify();
     }
 
-    fn open_settings_route(&mut self, route: &str, cx: &mut Context<Self>) {
+    pub fn open_settings_route(&mut self, route: &str, cx: &mut Context<Self>) {
         if route.split(['?', '#']).next() == Some("/main/lan") {
             self.open_lan_companion(true, None, cx);
             return;

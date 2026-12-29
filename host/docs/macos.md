@@ -9,8 +9,9 @@
 | [宿主](../crates/cliphost-gpui/src/main.rs)与窗口 | GPUI 启用 Mac 字体后端，支持 Dock、菜单栏、会话快捷键、同一数据目录的进程锁和原生文件选择 | 在有 Metal 设备的桌面实测中文输入法、Retina、焦点、快捷键冲突与多桌面。补齐命令行二次唤起和开机启动 |
 | [历史采集](../crates/cliphost-core/src/macos_clipboard.rs)与[写回](../crates/cliphost-core/src/macos_clipboard_write.rs) | 每次启动默认暂停。开启后采集新复制的文字、HTML、RTF、单张或多张图片及文件 URL，按来源应用排除。复用 SQLite、去重和搜索，支持多选复制 | Finder、浏览器、办公软件的往返与授权变更。自动回贴需单独授权并复核目标 |
 | [截图](../crates/rustshot/src/macos_capture.rs)与[标注](../crates/rustshot/src/macos_editor.m) | 主屏复制、单屏和跨屏选区、横向与纵向滚动截图、图形、文字、序号、取色、遮盖、撤销重做、保存、复制和本机中英文 OCR 与扫码 | 实机授权、混合缩放下的跨屏拖动、连续滚动及识别质量 |
-| [本地图库](../crates/rustshot/src/macos_gallery.m) | 已保存或手动添加的本地媒体、缩略图、搜索、分类、星标、定位、播放、静态图标注与贴图 | 实测外接盘断开、文件被移动、权限变更与批量导入 |
-| [贴图](../crates/rustshot/src/macos_pin.m)与[图片工具](../crates/rustshot/src/macos_image_tools.m) | 文字和静态图贴到桌面、裁剪、旋转、镜像、取色、编辑文字、分组、平铺和另存。多图拼接和 GIF 导出 | 贴图当前只在本次运行保留。实测全屏应用、不同色彩空间及大批量导出 |
+| [连续粘贴](../crates/cliphost-core/src/macos_fifo.rs)和[设置](../crates/cliphost-gpui/src/settings_macos.rs) | 队列预览、裁剪、逐项复制或由前台应用执行粘贴，剪贴板和队列设置 | 实测系统授权、焦点切换、不同应用的菜单语义与重启后的偏好 |
+| [本地图库](../crates/rustshot/src/macos_gallery.m) | 已保存或手动添加的本地媒体、缩略图、搜索、分类、星标、定位、播放、多选管理和图片工具 | 实测外接盘断开、文件被移动、权限变更与批量导入 |
+| [贴图](../crates/rustshot/src/macos_pin.m)与[图片工具](../crates/rustshot/src/macos_image_tools.m) | 图文贴图、识字打码、分组、平铺、手动保存和恢复快照。图片调整、对比、拼接、分割、PDF、GIF 和批量导出 | 实测全屏应用、不同色彩空间和多屏重排后的快照恢复 |
 | [录屏](../crates/rustshot/src/macos_record.m) | 整屏或选区，帧率、尺寸、鼠标、系统音频、麦克风与实时标注独立设置，分段暂停、继续和保存 H.264 MP4，从图库截取 GIF | 实录音画同步、暂停边界、标注图层与窗口过滤、麦克风拒权、断屏、磁盘不足和退出恢复 |
 | [账号](../crates/cliphost-core/src/alinko/vault.rs)和同步 | 保留现有数据模型与协议。Mac 文本采集不向设备同步交付原始快照 | 用 [Keychain](https://developer.apple.com/documentation/security/adding-a-password-to-the-keychain) 保存凭据，补齐授权回调、注销、离线恢复、设备互传、历史导入与备份还原 |
 | [构建检查](../../.github/workflows/macos-probe.yml)和[打包](../scripts/macos_release_bundle.py) | 检查默认的 `fusion`、`rustshot/embedded-host` 和 `gpui/font-kit`，测试独立粘贴板，链接后组装及临时签名开发包。正式脚本默认仅离线预检 | 确认正式标识、Developer ID 签名、公证、干净系统首次安装与升级回退 |
@@ -81,6 +82,12 @@ python3 scripts/macos_dev_bundle.py --binary target/debug/cliphost-gpui --output
 - **快速保存**　单独测试框选后直接保存、编辑器 ⌥⌘S、贴图右键与普通另存为。首次保存默认使用系统“图片”目录下的 `RaiShot`，仅在明确选择时更新默认目录。核对同名递增、同目录并发保存、不可写或已移动的目录、普通截图取消不落盘和图库登记。
 
 ### 多选、贴图和录屏验收
+
+- **连续粘贴**　单条从终点推算，多选按时间升序。预览中裁掉前缀，在两个输入框间逐项复制或粘贴。启用本次全局快捷键后仅在队列有效时注册 ⌥⌘N，确认长按不重复、冲突不影响前三项、取消和超时后释放。暂停采集时也要检测剪贴板版本变化。删除队首、编辑富文本、切换窗口或撤销授权后不得误发下一项。
+- **目标应用**　只有主动点“粘贴下一项”或按队列快捷键才可触发[辅助功能授权](https://developer.apple.com/documentation/applicationservices/1459186-axisprocesstrustedwithoptions)。确认目标的 PID、焦点窗口、焦点控件、菜单名称及 ⌘V，执行应用自己的粘贴命令。用合成内容检查安全文本框、禁用菜单、延迟响应和未授权路径。未确认时不自动重试。“复制下一项”不使用辅助功能。
+- **设置**　检查 ⌘,、菜单栏和齿轮打开剪贴板页。修改主题、排除应用、纯文本模式、列表外观和队列三项参数，重启复核。调低历史上限只用隔离数据根，检查取消、失焦、跳转页面和确认后实际保留条数。
+- **图库多选**　检查 ⌘ 点击、Shift 范围、⌘A、筛选刷新、顺序编号、批量加星及移出。混入已替换的文件后整批拒绝。移出索引前确认，原文件不变。核对单图、双图和多图菜单与选择顺序。
+- **贴图快照**　默认不保存，不自动恢复。确认保存后检查数据根的 `PinSession/Current.eapins`。目录和文件权限分别为 0700 和 0600，快照未加密，最大 256 MiB。检查隐藏项、穿透、分组、锁定、缩放和拔屏纠偏。恢复应整批追加。测试损坏文件、链接替换、清除确认、隐藏缩略图和打码后的像素，不保存识别缓存或历史撤销内容。
 
 - **历史与收藏**　打开侧栏，分别拖入多选历史及跨标签页保存。检查 ⌘ 选择、⌥ 复制、目标目录、撤销、换页时过期操作和拖动中不调整行高。冷启动进入收藏，检查受管图片缩略图和悬停预览的 EXIF 方向。拖动文件引用时不得扫描原文件内容。
 - **图片转 PDF**　历史和本地文件各测单张、多张与混合方向，收藏页测单条。核对原图尺寸、A4、Letter、边距、页序、同名保护、不完整输入、取消及无残留输出。最多 128 页，每页 3200 万像素，合计 2.56 亿像素。PDF 不写入媒体图库。

@@ -379,10 +379,14 @@ impl Render for DeviceSyncSettingsPage {
                         palette,
                     ))
                     .child(widgets::note(
-                        tr(
-                            "手动配对后自动同步。同账号设备需登录后另行开启。",
-                            "Manual pairs sync automatically. Sign in to enable account sync.",
-                        ),
+                        if cfg!(target_os = "macos") {
+                            tr("开启同步后，与手动配对的设备自动同步。", "When enabled, sync automatically with manually paired devices.")
+                        } else {
+                            tr(
+                                "手动配对后自动同步。同账号设备需登录后另行开启。",
+                                "Manual pairs sync automatically. Sign in to enable account sync.",
+                            )
+                        },
                         palette,
                     )),
             );

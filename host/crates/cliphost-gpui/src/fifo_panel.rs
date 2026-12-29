@@ -1361,6 +1361,12 @@ impl Render for FifoPanel {
             self.params["x"].as_f64().unwrap_or(8.0) as f32,
             self.params["y"].as_f64().unwrap_or(40.0) as f32,
         );
+        #[cfg(target_os = "macos")]
+        let hint = tr(
+            "点选起始项。开始后在菜单栏复制下一项，或粘贴到前台应用（需辅助功能权限）。启用全局快捷键后可用 ⌥⌘N。",
+            "Select the first item. Use the menu bar to copy or paste (requires Accessibility). Enable global shortcuts for ⌥⌘N.",
+        );
+        #[cfg(not(target_os = "macos"))]
         let hint = tr(
             "最早在上，点一行可裁掉更早的条目",
             "Oldest first; select a row to skip earlier items",

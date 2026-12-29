@@ -34,6 +34,9 @@ mod settings_layout;
 #[path = "settings_clipboard.rs"]
 mod settings_clipboard;
 use settings_clipboard::ClipboardPage;
+#[cfg(any(target_os = "macos", test))]
+#[path = "settings_macos.rs"]
+mod macos;
 #[path = "settings_search.rs"]
 mod settings_search;
 use settings_search::{
@@ -499,6 +502,8 @@ fn settings_pages(host: &HostState) -> Vec<(String, String)> {
     pages.extend(fusion_pages::PAGES.iter().map(|p| (p.id.into(), p.title().into())));
     // Stable sort keeps linked forms beside their visible page.
     pages.sort_by_key(|(id, _)| settings_nav_order(id));
+    #[cfg(target_os = "macos")]
+    pages.retain(|(id, _)| macos::available_page(id));
     pages
 }
 
@@ -805,6 +810,8 @@ pub struct SettingsForm {
     leave_locked: bool,
     leave_epoch: u64,
     pending_pickers: usize,
+    #[cfg(target_os = "macos")]
+    confirming_limit: bool,
     folder_pickers: FolderPickerRequests,
     /// Display-only state transitions (hover/focus/selection/switch).
     /// Interior mutability: controls are built from `&self` render helpers.
@@ -1544,6 +1551,8 @@ impl SettingsForm {
             leave_locked: false,
             leave_epoch: 0,
             pending_pickers: 0,
+            #[cfg(target_os = "macos")]
+            confirming_limit: false,
             folder_pickers: FolderPickerRequests::default(),
             motion: RefCell::new(Tweens::default()),
             hovered: HashSet::new(),
@@ -1752,7 +1761,10 @@ impl SettingsForm {
             if let Some(slider) = self.sliders.get(&key) {
                 slider.update(cx, |slider, cx| slider.retire(cx));
             }
-            if let Some(field) = self.fields.iter_mut().find(|field| field["key"] == key) {
+            // Keep the previous accepted limit until any cleanup is confirmed.
+            if let Some(field) = self.fields.iter_mut().find(|field| field["key"] == key)
+                .filter(|_| !(cfg!(target_os = "macos") && write && key == "MaxItemSize"))
+            {
                 field["value"] = value.clone();
             }
             let text = text_value(&json!({"value":value}));
@@ -2053,6 +2065,8 @@ impl SettingsForm {
     }
 
     fn projection_busy(&self, cx: &App) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.confirming_limit { return true; }
         self.line_dragging || self.choice_popup.is_some()
             || self.color_popup.is_some()
             || self.composing(cx)
@@ -2157,6 +2171,10 @@ impl SettingsForm {
     }
 
     fn preflight_inputs(&self, cx: &App) -> Result<Vec<(String, Value, Value)>, String> {
+        #[cfg(target_os = "macos")]
+        if self.confirming_limit {
+            return Err(tr("请先确认或取消历史记录上限更改。", "Confirm or cancel the history limit change first.").into());
+        }
         if self.choice_popup.is_some() {
             return Err(tr(
                 "请先选择选项或关闭下拉列表，再离开设置。",
@@ -2205,6 +2223,12 @@ impl SettingsForm {
         let mut values = Vec::new();
         for field in &self.fields {
             match self.input_value(field, cx) {
+                #[cfg(target_os = "macos")]
+                Ok(Some(value)) if macos::reduces_history_limit(field, &value) => {
+                    // A leave barrier must never accept a destructive draft on blur.
+                    return Err(tr("请在历史记录上限输入框中按回车确认调低上限，或按 Esc 取消。",
+                        "Press Return in the history limit field to confirm a lower limit, or Esc to cancel.").into());
+                }
                 Ok(Some(value)) => values.push((
                     field["key"].as_str().unwrap_or_default().to_string(),
                     value,
@@ -2304,6 +2328,8 @@ impl SettingsForm {
     }
 
     fn pending_writes(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.confirming_limit { return true; }
         let queue = self.saves.lock().unwrap();
         self.pending_pickers > 0
             || self.tag_undo_running
@@ -2396,6 +2422,8 @@ impl SettingsForm {
             .host
             .settings_form_get(&json!({ "configId": self.config_id }))
         {
+            #[cfg(target_os = "macos")]
+            let form = macos::project_schema(&self.config_id, form);
             if let Some(fields) = form["fields"].as_array() {
                 merge_localized_metadata(&mut self.fields, fields);
             }
@@ -2434,6 +2462,8 @@ impl SettingsForm {
         cx: &mut Context<Self>,
     ) {
         let mut fields = form["fields"].as_array().cloned().unwrap_or_default();
+        #[cfg(target_os = "macos")]
+        macos::project_fields(&self.config_id, &mut fields);
         if let Some(only) = &self.only {
             fields.retain(|field| only.iter().any(|key| field["key"] == *key));
             fields.sort_by_key(|field| only.iter().position(|key| field["key"] == *key));
@@ -3362,6 +3392,26 @@ impl SettingsForm {
     }
 
     fn enqueue_save(
+        &mut self,
+        key: &str,
+        value: Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(target_os = "macos")]
+        if key == "MaxItemSize" {
+            if self.confirming_limit {
+                return;
+            }
+            if self.field(key).is_some_and(|field| macos::reduces_history_limit(field, &value)) {
+                self.confirm_history_limit(value, window, cx);
+                return;
+            }
+        }
+        self.enqueue_accepted_save(key, value, window, cx);
+    }
+
+    fn enqueue_accepted_save(
         &mut self,
         key: &str,
         value: Value,
@@ -5813,6 +5863,13 @@ impl SettingsWindow {
     }
     pub fn set_route(&mut self, route: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(page) = settings_page_from_route(route) {
+            #[cfg(target_os = "macos")]
+            let (page, route) = if macos::available_page(&page) {
+                (page, route.to_owned())
+            } else {
+                let target = macos::route_target(&page);
+                (target.to_owned(), format!("/main/settings/{target}"))
+            };
             self.retire_system_request();
             self.pending_route = Some(route.to_string());
             self.navigate(&page, window, cx);
@@ -5831,6 +5888,8 @@ impl SettingsWindow {
         cx: &mut App,
     ) -> Result<(), String> {
         let background_qa = cfg!(debug_assertions) && cliphost_core::is_headless();
+        #[cfg(target_os = "macos")]
+        let page = page.as_deref().map(macos::route_target).map(str::to_owned);
         if let Some(handle) = existing {
             let raised = handle.update(cx, |this, window, cx| {
                 this.set_design_tokens(tokens.clone(), dark, cx);
@@ -5882,6 +5941,8 @@ impl SettingsWindow {
                     if let Ok(hwnd) = crate::platform::hwnd(window) {
                         host.set_main_hwnd(hwnd.0 as isize);
                     }
+                    #[cfg(target_os = "macos")]
+                    host.set_main_hwnd(window.window_handle().window_id().as_u64() as isize);
                     if let Err(error) = crate::platform::register_probe_window(window) {
                         log::warn!("settings window probe registration failed: {error}");
                     }
@@ -6219,7 +6280,9 @@ impl SettingsWindow {
     }
 
     fn ensure_global_system_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active != "global" || self.forms.contains_key(SYSTEM_PAGE) {
+        if self.active != "global" || self.forms.contains_key(SYSTEM_PAGE)
+            || !self.pages.iter().any(|(id, _)| id == SYSTEM_PAGE)
+        {
             return;
         }
         let (host, tokens, dark) = (self.host.clone(), self.tokens.clone(), self.dark);
@@ -6566,6 +6629,8 @@ impl SettingsWindow {
                                         fields.extend(data_page_search_fields());
                                     }
                                 }
+                                #[cfg(target_os = "macos")]
+                                let schema = macos::project_schema(&id, schema);
                                 schema
                             });
                             (id, label, result)
@@ -6839,6 +6904,10 @@ impl SettingsWindow {
         if self.closed {
             return;
         }
+        #[cfg(target_os = "macos")]
+        if !macos::available_page(settings_page_id(page)) {
+            return;
+        }
         if page == TEXT_ACTIONS_PAGE {
             self.navigate("textAction", window, cx);
             return;
@@ -6945,7 +7014,9 @@ impl SettingsWindow {
         if let Ok(hwnd) = crate::platform::hwnd(window) {
             self.host.retain_native_main_for_save_error(hwnd.0 as isize);
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        self.host.retain_native_main_for_save_error(window.window_handle().window_id().as_u64() as isize);
+        #[cfg(not(any(windows, target_os = "macos")))]
         let _ = window;
     }
 
@@ -6953,7 +7024,7 @@ impl SettingsWindow {
         if self.closed {
             return;
         }
-        if self.host.close_behavior() == "ExitApplication" {
+        if !cfg!(target_os = "macos") && self.host.close_behavior() == "ExitApplication" {
             // Keep this window and its live drafts mounted. The root's Exit
             // handler calls save_and_close through the existing global barrier;
             // internal close/replacement must never enqueue another Exit.
@@ -7459,7 +7530,7 @@ impl Render for SettingsWindow {
                                 }))
                     }).flat_map(|(id, label)| {
                         // Search keeps one Clipboard scope with a combined hit count.
-                        let parts = (!searching && id == "clip").then_some(ClipboardPage::ALL.as_slice());
+                        let parts = (!searching && id == "clip").then_some(ClipboardPage::visible_pages());
                         (0..parts.map_or(1, |p| p.len())).map(move |i| (id, label, parts.map(|p| p[i])))
                     }) {
                     let group = if destination.is_some() { 4 } else { settings_nav_group(id) };
@@ -7854,8 +7925,13 @@ impl Render for SettingsWindow {
                     </div>
                     <div text_size={px(s.description_font_size)} line_height={relative(1.6)}
                         text_color={color(&t.text_muted)}>
-                        {tr("登录同一 Alinko 账号可跨网发现设备。互传和同步需要直连。",
-                            "Sign in to the same Alinko account to find devices across networks. Sharing and sync require a direct connection.")}
+                        {if cfg!(target_os = "macos") {
+                            tr("请仅与信任的设备配对。启用同步后，已配对的设备将自动同步剪贴板。",
+                                "Pair only trusted devices. Paired devices share clipboard content automatically when sync is on.")
+                        } else {
+                            tr("登录同一 Alinko 账号可跨网发现设备。互传和同步需要直连。",
+                                "Sign in to the same Alinko account to find devices across networks. Sharing and sync require a direct connection.")
+                        }}
                     </div>
                 </div>
             });
@@ -7895,7 +7971,7 @@ impl Render for SettingsWindow {
                 "panel" => Some(("trigger", tr("修改收藏面板快捷键", "Change the Favorites panel shortcut"))),
                 _ => None,
             };
-            if let Some((target, label)) = related {
+            if let Some((target, label)) = related.filter(|(id, _)| self.pages.iter().any(|(page, _)| page == *id)) {
                 flow = flow.child(div().flex().child(
                     div().id("settings-related").flex().items_center().gap(px(6.)).cursor_pointer()
                         .text_size(px(13.)).text_color(color(&t.accent))

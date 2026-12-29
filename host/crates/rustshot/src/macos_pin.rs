@@ -1,8 +1,8 @@
-//! Desktop pins are session-only. AppKit owns all windows and copies input
-//! before returning. Image decoding runs on a bounded serial background queue.
+//! Desktop pins stay in memory unless the user explicitly saves a snapshot.
+//! AppKit owns all windows. A serial queue handles image decoding and snapshot I/O.
 //! Invoke these functions from the main thread in response to a user action.
 
-use std::fmt;
+use std::{fmt, path::Path};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PinError {
@@ -44,6 +44,7 @@ unsafe extern "C" {
     fn rustshot_macos_pin_text(bytes: *const u8, len: usize) -> i32;
     fn rustshot_macos_pin_clipboard() -> i32;
     fn rustshot_macos_pin_command(command: i32) -> i32;
+    fn rustshot_macos_pin_session(command: i32, root: *const u8, len: usize) -> i32;
     fn rustshot_macos_pin_busy() -> bool;
     fn rustshot_macos_pin_menu(
         actions: u32,
@@ -63,9 +64,13 @@ unsafe extern "C" {
     #[cfg(test)]
     fn rustshot_macos_pin_test_redacted_png() -> bool;
     #[cfg(test)]
+    fn rustshot_macos_pin_test_manager_preview() -> bool;
+    #[cfg(test)]
     fn rustshot_macos_pin_test_batch() -> bool;
     #[cfg(test)]
     fn rustshot_macos_pin_test_batch_layout() -> bool;
+    #[cfg(test)]
+    fn rustshot_macos_pin_test_session(guardrails: bool) -> i32;
 }
 
 /// Main thread only. Pending edits, saves and image batches must finish before quit.
@@ -172,6 +177,30 @@ pub fn close_all() -> Result<(), PinError> {
     check(unsafe { rustshot_macos_pin_command(4) })
 }
 
+fn session(command: i32, root: &Path) -> Result<(), PinError> {
+    let path = root.to_str().ok_or(PinError::Unavailable)?;
+    if !root.is_absolute() || path.len() > 4096 || path.as_bytes().contains(&0) {
+        return Err(PinError::Unavailable);
+    }
+    // The native side owns a copy before presenting any confirmation sheet.
+    check(unsafe { rustshot_macos_pin_session(command, path.as_ptr(), path.len()) })
+}
+
+/// Ask before replacing the local snapshot, including hidden pins.
+pub fn save_session(root: &Path) -> Result<(), PinError> {
+    session(0, root)
+}
+
+/// Append the saved pins as a single batch. No current pins are closed.
+pub fn restore_session(root: &Path) -> Result<(), PinError> {
+    session(1, root)
+}
+
+/// Ask before deleting only the saved snapshot. Open windows are untouched.
+pub fn clear_session(root: &Path) -> Result<(), PinError> {
+    session(2, root)
+}
+
 // Bit values are also the native menu tags in macos_pin.m.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,6 +230,7 @@ pub enum ItemAction {
     Compare = 4194304,
     SplitImage = 8388608,
     ExportBatch = 16777216,
+    PasteQueue = 33554432,
 }
 
 /// The host retains the original list lease until a choice or cancellation.
@@ -232,6 +262,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn macos_pin_session_roundtrips_text_redacted_pixels_and_layout() {
+        assert_eq!(unsafe { rustshot_macos_pin_test_session(false) }, 0);
+    }
+
+    #[test]
+    fn macos_pin_session_rejects_unsafe_paths_corruption_and_over_budget_batches() {
+        assert_eq!(save_session(Path::new("relative")), Err(PinError::Unavailable));
+        assert_eq!(restore_session(Path::new("/tmp/\0bad")), Err(PinError::Unavailable));
+        assert_eq!(unsafe { rustshot_macos_pin_test_session(true) }, 0);
+    }
+
+    #[test]
     fn macos_pin_reading_tracks_unicode_reverse_selection_and_preview_cancellation() {
         assert!(unsafe { rustshot_macos_pin_test_reading() });
     }
@@ -239,6 +281,11 @@ mod tests {
     #[test]
     fn macos_pin_redacted_png_is_opaque_through_export_and_undo() {
         assert!(unsafe { rustshot_macos_pin_test_redacted_png() });
+    }
+
+    #[test]
+    fn macos_pin_manager_hides_private_previews() {
+        assert!(unsafe { rustshot_macos_pin_test_manager_preview() });
     }
 
     #[test]

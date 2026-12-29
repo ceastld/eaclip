@@ -96,6 +96,11 @@ jobs:
           grep -F 'gallery_synthetic_mp4_exports_multiple_gif_frames_without_screen_or_ui ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_reading_tracks_unicode_reverse_selection_and_preview_cancellation ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_redacted_png_is_opaque_through_export_and_undo ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'gallery_selection_preserves_order_and_rejects_stale_groups_atomically ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'gallery_image_actions_enforce_tool_and_encoded_size_limits ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_pin_manager_hides_private_previews ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_pin_session_roundtrips_text_redacted_pixels_and_layout ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_pin_session_rejects_unsafe_paths_corruption_and_over_budget_batches ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_formats_return_utf16_ranges_and_verified_ids ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_matches_refuse_partial_output_and_bad_input ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'history_image_inputs_respect_encoded_and_item_limits ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -233,6 +238,7 @@ jobs:
             favorite_drag_copy_isolated_subgraph_retains_internal_sharing_and_assets \
             favorite_drag_missing_image_rejects_entire_copy_and_removes_prepared_assets \
             favorite_drag_batch_order_revision_idempotency_and_undo \
+            fifo::tests:: native_fifo_preview_requests::tests:: \
             image_search_matches_filename_not_path_body_like_csharp image_file_names_keep_both_platforms_directories_out_of_search \
             --test-threads=1 | tee "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_ocr_reads_only_managed_verified_images_and_caches_results ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -274,6 +280,14 @@ jobs:
           grep -F 'macos_gif_snapshot_preserves_all_frames_and_rejects_a_truncated_tail ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_copy_as_gif_only_writes_a_complete_image_to_the_original_board ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_hover_copy_uses_only_verified_original_bytes_and_refuses_board_changes ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_fifo_arm_binds_the_exact_suffix_and_rich_content ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_fifo_one_gesture_one_item_rejects_replay_missing_rows_and_external_copy ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_fifo_private_board_follows_own_write_but_never_overwrites_a_new_copy ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_fifo_target_accepts_only_standard_paste_and_refuses_secure_fields ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_fifo_requires_a_live_preview_and_never_skips_deleted_heads ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'native_fifo_arm_uses_exact_ids_and_hides_its_own_source_atomically ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'native_fifo_new_copy_after_read_does_not_replace_its_new_queue ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'infer_returns_oldest_first_through_endpoint ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_native_gif_rejects_retired_or_isolated_requests_without_export ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_finder_drop_history_preserves_order_and_only_stores_references ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'internal_clipboard_drag_allows_tab_change_but_rejects_retired_windows_and_leases ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -296,6 +310,7 @@ jobs:
             -- macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: \
             macos_destination::tests:: history_ocr::tests:: macos_editor_paste_ macos_list_edit_menu_ macos_hover_ \
             macos_option_drag_ macos_history_drop_ macos_favorite_rasters_ \
+            fifo_panel::tests:: macos_settings_ \
             editor_save_respects_platform_and_capture_shortcuts editor_image_zoom_uses_the_platform_command_key \
             rich_shortcuts_respect_platform_ime_and_document_kind | tee "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_finder_only_reveals_file_and_image_rows ... ok' "$RUNNER_TEMP/mac-actions.txt"
@@ -304,6 +319,14 @@ jobs:
           grep -F 'macos_copy_as_gif_requires_a_single_image ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'pdf_requires_one_to_128_managed_images ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_image_tools_route_exact_counts_and_reject_mixed_records ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_queue_menu_supports_history_only_and_caps_explicit_selections ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_settings_search_only_indexes_visible_controls ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_settings_keep_original_values_and_copy_mode_wire_keys ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_settings_reopen_preserves_history_text_and_list_preferences ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_settings_limit_guards_preset_and_typed_reductions_without_i32_wrap ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_settings_sequential_paste_round_trip_preserves_other_preferences ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'keyboard_buttons_activate_the_focused_control_without_arming_a_row ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'loading_empty_and_invalid_items_cannot_arm_a_partial_queue ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_hover_tools_use_the_original_id_and_respect_image_and_build_settings ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_hover_retired_ticket_or_recycled_row_rejects_toolbar_actions ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_hover_preview_bridges_the_gap_above_or_below_the_pointer ... ok' "$RUNNER_TEMP/mac-actions.txt"

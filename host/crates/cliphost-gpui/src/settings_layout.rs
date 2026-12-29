@@ -12,6 +12,13 @@ pub(super) struct Section {
 
 impl Section {
     pub(super) fn title(&self) -> &str {
+        #[cfg(target_os = "macos")]
+        match self.keys.first().map(String::as_str) {
+            Some("ClipListExecuteMode") => return tr("复制操作", "Copy actions"),
+            Some("ClipListImageHoverPreviewEnabled") => return tr("图片预览", "Image previews"),
+            Some("DismissBehavior") => return tr("列表滚动", "Scrolling"),
+            _ => {}
+        }
         tr(&self.title[0], &self.title[1])
     }
 
@@ -53,6 +60,11 @@ fn layout() -> &'static Layout {
         if let Some(sections) = layout.sections.get_mut("trigger") {
             sections.retain(|section| section.anchor.as_deref() != Some("capture") || cfg!(all(windows, feature = "fusion")));
         }
+        #[cfg(target_os = "macos")]
+        if let Some(term) = layout.terms.get_mut("ClipListExecuteMode") {
+            term.label = None;
+            term.aliases = Some("常用设置 Frequently used 点击操作 单击复制 双击复制 鼠标 click double click".into());
+        }
         #[cfg(not(feature = "fusion"))]
         if let Some(sections) = layout.sections.get_mut("clip") {
             for section in sections {
@@ -83,6 +95,8 @@ pub(super) fn section(page: &str, key: &str) -> Option<&'static Section> {
 }
 
 pub(super) fn page_label(id: &str) -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    if id == "quickPaste" { return Some(tr("连续粘贴", "Sequential paste")); }
     #[cfg(all(windows, feature = "fusion"))]
     if id == "trigger" { return Some(tr("动作与触发", "Actions & triggers")); }
     let labels = layout()
@@ -195,6 +209,14 @@ impl SettingsForm {
         if self.show_clipboard_page() {
             groups.retain(|group| ClipboardPage::from_anchor(group.anchor) == self.clipboard_page);
         }
+        #[cfg(target_os = "macos")]
+        if self.config_id == "quickPaste" {
+            // The empty disclosure is the Windows keyboard and mouse guide.
+            groups.retain(|group| !group.fields.is_empty());
+            for group in &mut groups {
+                group.disclosure = None;
+            }
+        }
         if self.show_trigger_tabs() {
             groups.retain(|group| self.trigger_tab.includes(group.anchor));
             #[cfg(all(windows, feature = "fusion"))]
@@ -227,7 +249,8 @@ impl SettingsForm {
         ) {
             return false;
         }
-        !self.standalone_window
+        (cfg!(target_os = "macos") && self.config_id == "quickPaste")
+            || !self.standalone_window
             || self.compact
             || section(&self.config_id, key)
                 .and_then(Section::disclosure)

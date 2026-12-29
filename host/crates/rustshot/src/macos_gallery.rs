@@ -68,12 +68,88 @@ extern "C" fn rustshot_gallery_gif_plan(
     }
 }
 
+#[repr(C)]
+struct GalleryImage {
+    bytes: *const u8,
+    len: usize,
+}
+
+// The same action numbers are used by GalleryAction in macos_gallery.m.
+const PIN: u32 = 4;
+const STITCH: u32 = 10;
+const PDF: u32 = 11;
+const EXPORT: u32 = 12;
+const INSPECT: u32 = 13;
+const ADJUST: u32 = 14;
+
+fn accepts_images(action: u32, lengths: impl ExactSizeIterator<Item = usize>) -> bool {
+    let count = lengths.len();
+    let allowed = match action {
+        PIN => 1..=24,
+        STITCH => 2..=128,
+        PDF | EXPORT => 1..=128,
+        INSPECT => 1..=2,
+        ADJUST => 1..=1,
+        _ => return false,
+    };
+    if !allowed.contains(&count) {
+        return false;
+    }
+    let mut remaining = 64 * 1024 * 1024;
+    for len in lengths {
+        if len == 0 || len > remaining || (action == EXPORT && len > 32 * 1024 * 1024) {
+            return false;
+        }
+        remaining -= len;
+    }
+    true
+}
+
+// Called on AppKit's main thread only after the worker has verified the whole
+// selection. No tool receives paths, a partially loaded batch or the pasteboard.
+#[no_mangle]
+unsafe extern "C" fn rustshot_gallery_image_action(
+    action: u32,
+    parts: *const GalleryImage,
+    count: usize,
+) -> i32 {
+    if parts.is_null() || !(1..=128).contains(&count) {
+        return 1;
+    }
+    // The native block retains every NSData and the contiguous C array until return.
+    let parts = unsafe { std::slice::from_raw_parts(parts, count) };
+    if !accepts_images(action, parts.iter().map(|part| part.len))
+        || parts.iter().any(|part| part.bytes.is_null())
+    {
+        return 1;
+    }
+    let mut images = Vec::with_capacity(count);
+    for part in parts {
+        let bytes = unsafe { std::slice::from_raw_parts(part.bytes, part.len) };
+        if action == ADJUST {
+            return crate::macos_image_tools::adjust_image(bytes).is_err() as i32;
+        }
+        images.push(bytes.to_vec());
+    }
+    let failed = match action {
+        PIN => crate::macos_pin::pin_images(&images).is_err(),
+        STITCH => crate::macos_image_tools::open_images(&images).is_err(),
+        PDF => crate::macos_image_tools::images_to_pdf(&images).is_err(),
+        EXPORT => crate::macos_image_batch::open(&images).is_err(),
+        INSPECT => crate::macos_image_inspect::open(&images).is_err(),
+        _ => true,
+    };
+    failed as i32
+}
+
 unsafe extern "C" {
     fn rustshot_gallery_install(root: *const u8, len: usize) -> i32;
     fn rustshot_gallery_show() -> i32;
     fn rustshot_gallery_busy() -> bool;
     #[cfg(test)]
     fn rustshot_gallery_test_catalog() -> bool;
+    #[cfg(test)]
+    fn rustshot_gallery_test_selection() -> i32;
     #[cfg(test)]
     fn rustshot_gallery_test_media() -> bool;
     #[cfg(test)]
@@ -107,7 +183,7 @@ pub fn show() -> Result<(), String> {
     checked(unsafe { rustshot_gallery_show() })
 }
 
-/// Includes the GIF save panel, an export and pending catalog writes.
+/// Includes pending media reads, the GIF save panel, an export and catalog writes.
 pub fn is_busy() -> bool {
     unsafe { rustshot_gallery_busy() }
 }
@@ -176,6 +252,27 @@ mod tests {
     fn gallery_catalog_roundtrips_and_never_follows_links_or_deletes_media() {
         // Creates only a unique, synthetic scratch folder. No live installation.
         assert!(unsafe { rustshot_gallery_test_catalog() });
+    }
+
+    #[test]
+    fn gallery_selection_preserves_order_and_rejects_stale_groups_atomically() {
+        assert_eq!(unsafe { rustshot_gallery_test_selection() }, 0);
+    }
+
+    #[test]
+    fn gallery_image_actions_enforce_tool_and_encoded_size_limits() {
+        const MIB: usize = 1024 * 1024;
+        let valid = |action, count| accepts_images(action, std::iter::repeat_n(1, count));
+        assert!(valid(PIN, 24) && !valid(PIN, 25));
+        assert!(valid(STITCH, 2) && !valid(STITCH, 1));
+        assert!(valid(PDF, 128) && !valid(PDF, 129));
+        assert!(valid(INSPECT, 2) && !valid(INSPECT, 3));
+        assert!(valid(ADJUST, 1) && !valid(ADJUST, 2));
+        assert!(accepts_images(EXPORT, [32 * MIB, 32 * MIB].into_iter()));
+        assert!(!accepts_images(EXPORT, [32 * MIB + 1].into_iter()));
+        assert!(!accepts_images(PIN, [64 * MIB, 1].into_iter()));
+        assert!(!accepts_images(PDF, [usize::MAX].into_iter()));
+        assert!(!valid(0, 1));
     }
 
     #[test]

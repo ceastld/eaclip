@@ -1,4 +1,4 @@
-// Session-only pins. The manager owns every panel, including hidden and
+// Pins live in memory by default. The manager owns every panel, including hidden and
 // click-through panels. AppKit objects never cross the image decoding queue.
 #import <AppKit/AppKit.h>
 #import <ImageIO/ImageIO.h>
@@ -316,6 +316,8 @@ static RSPinShelf *shelf(void) {
 @property(nonatomic, copy) NSData *png;
 @property(nonatomic, copy) NSString *text;
 @property(nonatomic, copy) NSString *preview;
+@property(nonatomic, weak) NSImageView *managerImage;
+@property(nonatomic, weak) NSTextField *managerTitle;
 @property(nonatomic) NSUInteger cost;
 @property(nonatomic) NSSize natural;
 @property(nonatomic) CGFloat zoom;
@@ -334,6 +336,7 @@ static RSPinShelf *shelf(void) {
 - (void)recover:(id)sender;
 - (void)copyContent:(id)sender;
 - (void)toggleVisible:(id)sender;
+- (void)concealManagerPreview;
 - (void)closePin:(id)sender;
 - (NSMenu *)pinMenu;
 @end
@@ -367,6 +370,7 @@ static NSDictionary *textStyle(CGFloat size) {
 - (BOOL)acceptsFirstResponder { return ((RSPinPanel *)self.window).picture != nil; }
 - (BOOL)needsPanelToBecomeKey { return self.acceptsFirstResponder; }
 - (void)selectTool:(RSPinOperation)tool {
+    BOOL leavingReview = self.reading.reviewing;
     [self.readingRequest cancel];
     self.readingRequest = nil;
     self.reading = nil;
@@ -374,6 +378,7 @@ static NSDictionary *textStyle(CGFloat size) {
     self.draggingCrop = NO;
     self.sample = nil;
     self.window.acceptsMouseMovedEvents = tool == RSPick || tool == RSReadText;
+    if (leavingReview) [shelf() refresh];
     [self.window invalidateCursorRectsForView:self];
     self.needsDisplay = YES;
 }
@@ -437,6 +442,10 @@ static NSDictionary *textStyle(CGFloat size) {
 - (void)reviewPrivate:(id)sender {
     if (((RSPinPanel *)self.window).locked) return;
     [self.reading beginReview];
+    if (self.reading.reviewing) {
+        [(RSPinPanel *)self.window concealManagerPreview];
+        [shelf() refresh];
+    }
     [self.window invalidateCursorRectsForView:self];
     self.needsDisplay = YES;
 }
@@ -452,6 +461,7 @@ static NSDictionary *textStyle(CGFloat size) {
 - (void)exitReading:(id)sender {
     if (self.reading.reviewing) {
         [self.reading endReview];
+        [shelf() refresh];
         [self.window invalidateCursorRectsForView:self];
         self.needsDisplay = YES;
     } else [self selectTool:RSNone];
@@ -745,7 +755,14 @@ static BOOL validPinText(NSString *text) {
 @implementation RSPinPanel
 - (BOOL)canBecomeKeyWindow { return self.picture != nil && !self.ignoresMouseEvents; }
 - (BOOL)canBecomeMainWindow { return NO; }
+- (void)concealManagerPreview {
+    // Clear the live controls immediately. The next renderList is coalesced
+    // on the main queue and may run after a snapshot dialog opens.
+    self.managerImage.image = nil;
+    self.managerTitle.stringValue = @"•••";
+}
 - (void)orderOut:(id)sender {
+    [self concealManagerPreview];
     if ([self.contentView isKindOfClass:RSPinCanvas.class]) {
         [(RSPinCanvas *)self.contentView selectTool:RSNone];
     }
@@ -1138,6 +1155,18 @@ static void button(NSView *parent, NSRect frame, NSString *title, id target, SEL
     [parent addSubview:button];
 }
 
+// Opening the manager (including a snapshot notice) must not reveal content
+// hidden by the user or a pre-redaction thumbnail during privacy review.
+static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, NSSize size,
+                                NSString *preview, BOOL *showImage) {
+    *showImage = visible && !privateReview && picture;
+    if (!visible || privateReview)
+        return picture ? label(@"图片贴图",@"Image pin") : label(@"文字贴图",@"Text pin");
+    if (picture) return [NSString stringWithFormat:@"%@  %.0f × %.0f",
+        label(@"图片",@"Image"),size.width,size.height];
+    return [preview stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+}
+
 @implementation RSPinShelf
 - (BOOL)canReplace:(RSPinPanel *)pin cost:(NSUInteger)cost {
     for (RSPinPanel *other in self.pins) if (other != pin) cost += other.cost;
@@ -1237,20 +1266,22 @@ static void button(NSView *parent, NSRect frame, NSString *title, id target, SEL
     }
     CGFloat y = 0;
     for (RSPinPanel *pin in self.pins.reverseObjectEnumerator) {
-        if (pin.redacting) {
+        BOOL privateReview = pin.redacting || ((RSPinCanvas *)pin.contentView).reading.reviewing;
+        BOOL showImage = NO;
+        NSString *title = managerPreview(pin.visible,privateReview,pin.picture != nil,
+                                         pin.picture.size,pin.preview,&showImage);
+        if (!pin.visible || privateReview) {
             caption(doc, NSMakeRect(22, y + 14, 38, 32), @"•••", 16);
-        } else if (pin.picture) {
+        } else if (showImage) {
             NSImageView *thumb = [NSImageView imageViewWithImage:pin.picture];
+            pin.managerImage = thumb;
             thumb.frame = NSMakeRect(16, y + 8, 46, 46);
             thumb.imageScaling = NSImageScaleProportionallyUpOrDown;
             [doc addSubview:thumb];
         } else {
             caption(doc, NSMakeRect(22, y + 14, 38, 32), @"Aa", 21).textColor = NSColor.secondaryLabelColor;
         }
-        NSString *title = pin.picture ? [NSString stringWithFormat:@"%@  %.0f × %.0f",
-            label(@"图片", @"Image"), pin.picture.size.width, pin.picture.size.height] :
-            [pin.preview stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
-        caption(doc, NSMakeRect(74, y + 12, 188, 19), title, 13);
+        pin.managerTitle = caption(doc, NSMakeRect(74, y + 12, 188, 19), title, 13);
         NSMutableArray<NSString *> *status = [NSMutableArray array];
         if (pin.pinGroup) [status addObject:groupTitle(pin.pinGroup)];
         if (pin.working) [status addObject:label(@"处理中", @"Working")];
@@ -1519,6 +1550,8 @@ static void button(NSView *parent, NSRect frame, NSString *title, id target, SEL
 }
 @end
 
+#import "macos_pin_session.h"
+
 int rustshot_macos_pin_png(const uint8_t *bytes, size_t length) {
     if (![NSThread isMainThread]) return PinMainThread;
     if (!bytes || length < 8 || memcmp(bytes, "\x89PNG\r\n\x1a\n", 8)) return PinInvalid;
@@ -1661,6 +1694,7 @@ bool rustshot_macos_pin_menu(uint32_t actions, void *context, PinMenuReply reply
                 add(1, @"复制", @"Copy");
                 add(8, @"复制为纯文本", @"Copy as Plain Text");
                 add(16, @"按选择顺序倒序复制", @"Copy in Reverse Selection Order");
+                add(33554432, @"连续粘贴…", @"Paste Queue…");
                 add(2, @"贴到屏幕", @"Pin to Screen");
                 add(32768, @"多图贴到屏幕", @"Pin Selected Images");
                 add(4, @"标注图片…", @"Annotate Image…");
@@ -1858,6 +1892,25 @@ bool rustshot_macos_pin_test_redacted_png(void) {
                 const uint8_t black[4] = {0,0,0,255};
                 if (memcmp(out+4*i,covered ? black : pixels+4*i,4)) return false;
             }
+        }
+        return true;
+    }
+}
+
+bool rustshot_macos_pin_test_manager_preview(void) {
+    @autoreleasepool {
+        NSString *privateText = @"sample-private\nsecond-line";
+        NSSize size = NSMakeSize(1234,567);
+        BOOL image = YES;
+        for (int flags=0; flags<4; ++flags) {
+            BOOL visible = (flags & 1) != 0, review = (flags & 2) != 0;
+            BOOL allowed = visible && !review;
+            NSString *title = managerPreview(visible,review,YES,size,privateText,&image);
+            if (image != allowed || [title containsString:@"1234"] != allowed ||
+                [title containsString:@"sample-private"]) return false;
+            title = managerPreview(visible,review,NO,NSZeroSize,privateText,&image);
+            if (image || !title.length || [title containsString:@"sample-private"] != allowed ||
+                [title containsString:@"second-line"] != allowed || [title containsString:@"\n"]) return false;
         }
         return true;
     }

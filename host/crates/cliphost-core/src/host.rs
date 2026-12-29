@@ -74,6 +74,9 @@ mod history_ocr;
 #[cfg(target_os = "macos")]
 #[path = "macos_local_paths.rs"]
 mod macos_local_paths;
+#[cfg(any(target_os = "macos", all(windows, test)))]
+#[path = "macos_fifo.rs"]
+mod macos_fifo;
 #[path = "reopen_host.rs"]
 mod reopen_host;
 #[cfg(feature = "fusion")]
@@ -345,6 +348,8 @@ struct HostInner {
     fifo_last_activity: Option<Instant>,
     fifo_suppress: i32,
     fifo_generation: u64,
+    #[cfg(target_os = "macos")]
+    macos_fifo: macos_fifo::Session,
     window_visible: bool,
     text_actions: Vec<Value>,
     panel_layout: Value,
@@ -1542,6 +1547,8 @@ impl HostState {
                 fifo_last_activity: None,
                 fifo_suppress: 0,
                 fifo_generation: 0,
+                #[cfg(target_os = "macos")]
+                macos_fifo: macos_fifo::Session::default(),
                 window_visible: !background,
                 text_actions,
                 panel_layout: json!({ "pages": [] }),
@@ -4067,6 +4074,8 @@ impl HostState {
     }
 
     fn qp_retire_fifo_session_locked(inner: &mut HostInner) {
+        #[cfg(target_os = "macos")]
+        inner.macos_fifo.retire();
         if inner.qp.fifo_generation == Some(inner.fifo_generation) {
             Self::qp_end_session_locked(inner, true, None);
         }
@@ -4230,6 +4239,17 @@ impl HostState {
             // A cancel/rearm changes the generation; a paste changes the head.
             // Neither may be overwritten by an older database snapshot.
             if inner.fifo_generation != generation || inner.fifo.as_ref() != Some(&ids) {
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            if kept.len() != ids.len() && inner.macos_fifo.armed() {
+                // A removed row is not an acknowledgement of a successful
+                // paste. Do not silently shift later values one field over.
+                Self::qp_retire_fifo_session_locked(&mut inner);
+                inner.fifo_generation = inner.fifo_generation.wrapping_add(1);
+                inner.fifo = None;
+                inner.fifo_total = 0;
+                inner.fifo_last_activity = None;
                 return;
             }
             if kept.is_empty() {
@@ -11699,6 +11719,12 @@ impl HostState {
     }
 
     fn fifo_show_armed_hud(&self) {
+        // The Mac menu bar displays progress without exposing queue contents
+        // or showing the Windows quick-paste chord on the user's desktop.
+        #[cfg(target_os = "macos")]
+        if self.inner.lock().macos_fifo.armed() {
+            return;
+        }
         let (store, ids, generation, index, total, chord, duration) = {
             let inner = self.inner.lock();
             let Some(ids) = inner.fifo.as_ref() else {

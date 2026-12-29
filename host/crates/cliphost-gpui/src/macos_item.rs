@@ -7,6 +7,10 @@ use rustshot::{
     macos_pin::{self, ItemAction},
 };
 
+unsafe extern "C" {
+    fn eaclip_macos_queue_available() -> bool;
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Selected {
     id: String,
@@ -52,6 +56,9 @@ fn menu_actions(rows: &[(&str, bool)], favorite: bool) -> Vec<ItemAction> {
         }
         if !single {
             actions.push(CopyReversed);
+        }
+        if !favorite && rows.len() <= 50 {
+            actions.push(PasteQueue);
         }
     }
     if single && visual.is_some() {
@@ -466,6 +473,13 @@ impl ClipboardPreview {
                             )
                         });
                     }
+                    ItemAction::PasteQueue => {
+                        if unsafe { eaclip_macos_queue_available() } {
+                            this.open_fifo(item.ids, cx);
+                        } else {
+                            this.show_notice(tr("连续粘贴需要菜单栏图标。","The menu bar item is required for the paste queue.").into(),cx);
+                        }
+                    }
                     ItemAction::CopyGif => {
                         this.run_host(false, Some(ActionNotice::MacCopy), cx, move |host| {
                             host.copy_macos_gif_native(&item.id, item.favorite, &request)
@@ -656,11 +670,11 @@ mod tests {
         let files = ("FileClipItem", false);
         assert_eq!(
             menu_actions(&[text], false),
-            [Copy, CopyPlain, Pin, Edit, Favorite, FavoriteTo, MoveToTop, Delete]
+            [Copy, CopyPlain, PasteQueue, Pin, Edit, Favorite, FavoriteTo, MoveToTop, Delete]
         );
         assert_eq!(
             menu_actions(&[image], false),
-            [Copy, CopyGif, Pin, Annotate, Recognize, Adjust, Inspect, SplitImage, ExportPdf,
+            [Copy, PasteQueue, CopyGif, Pin, Annotate, Recognize, Adjust, Inspect, SplitImage, ExportPdf,
              Reveal, Edit, Favorite, FavoriteTo, Unpin, Delete]
         );
         assert_eq!(
@@ -669,6 +683,7 @@ mod tests {
                 Copy,
                 CopyPlain,
                 CopyReversed,
+                PasteQueue,
                 Favorite,
                 FavoriteTo,
                 ToggleTop,
@@ -677,7 +692,7 @@ mod tests {
         );
         assert_eq!(
             menu_actions(&[files, text, image], false),
-            [Copy, CopyReversed, Favorite, FavoriteTo, ToggleTop, Delete]
+            [Copy, CopyReversed, PasteQueue, Favorite, FavoriteTo, ToggleTop, Delete]
         );
         assert!(!menu_actions(&[files], false).contains(&Pin));
         assert!(!menu_actions(&[image, image], false).contains(&Recognize));
@@ -685,6 +700,17 @@ mod tests {
         assert!(!menu_actions(&[image, text], false).contains(&PinImages));
         assert!(!menu_actions(&[files], false).contains(&Recognize));
         assert!(menu_actions(&[], false).is_empty());
+    }
+
+    #[test]
+    fn macos_queue_menu_supports_history_only_and_caps_explicit_selections() {
+        use ItemAction::PasteQueue;
+        let text=("TextClipItem",false);
+        assert!(menu_actions(&[text],false).contains(&PasteQueue));
+        assert!(menu_actions(&[text;50],false).contains(&PasteQueue));
+        assert!(!menu_actions(&[text;51],false).contains(&PasteQueue));
+        assert!(!menu_actions(&[text],true).contains(&PasteQueue));
+        assert!(!menu_actions(&[text,("QuickerAction",false)],false).contains(&PasteQueue));
     }
 
     #[test]

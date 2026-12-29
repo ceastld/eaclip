@@ -19,13 +19,15 @@ struct FifoPreviewIdentity {
     lease_owner: Option<&'static str>,
     popup_hwnd: isize,
     fifo_generation: u64,
-    clipboard_sequence: Option<u32>,
+    clipboard_sequence: Option<i64>,
 }
 
 #[derive(Clone, Debug)]
 pub struct NativeFifoPreviewRequest {
     identity: FifoPreviewIdentity,
     arm_receipt: Arc<Mutex<Option<FifoArmReceipt>>>,
+    #[cfg(target_os = "macos")]
+    preview: Arc<Mutex<Vec<macos_fifo::Entry>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -57,7 +59,7 @@ fn fifo_preview_request_matches(
 fn fifo_preview_snapshot(
     inner: &HostInner,
     owner: usize,
-    clipboard_sequence: Option<u32>,
+    clipboard_sequence: Option<i64>,
 ) -> FifoPreviewSnapshot {
     let menu = inner.native_context_menu;
     FifoPreviewSnapshot {
@@ -81,10 +83,13 @@ fn fifo_preview_snapshot(
     }
 }
 
-fn fifo_preview_clipboard_sequence() -> Option<u32> {
+fn fifo_preview_clipboard_sequence() -> Option<i64> {
     // Headless fixtures must never probe the user's clipboard. Pure guard
     // tests inject sequences to cover copies before capture is committed.
-    (!crate::clipboard::is_headless()).then(crate::clipboard::sequence_number)
+    #[cfg(target_os = "macos")]
+    { crate::clipboard_payload::fifo_version() }
+    #[cfg(not(target_os = "macos"))]
+    { (!crate::clipboard::is_headless()).then(crate::clipboard::sequence_number).map(i64::from) }
 }
 
 #[derive(Clone, Copy)]
@@ -115,6 +120,8 @@ impl HostState {
                 ..snapshot.identity.clone()
             },
             arm_receipt: Arc::new(Mutex::new(None)),
+            #[cfg(target_os = "macos")]
+            preview: Default::default(),
         };
         if !fifo_preview_request_matches(&request, &snapshot) {
             return Err(NATIVE_FIFO_PREVIEW_RETIRED.into());
@@ -180,7 +187,14 @@ impl HostState {
         request: &NativeFifoPreviewRequest,
     ) -> Result<Value, String> {
         self.verify_native_fifo_preview(request)?;
+        #[cfg(not(target_os = "macos"))]
         let preview = self.fifo_preview(params)?;
+        #[cfg(target_os = "macos")]
+        let preview = {
+            let (entries, value) = self.macos_queue_preview(params)?;
+            *request.preview.lock() = entries;
+            value
+        };
         self.verify_native_fifo_preview(request)?;
         Ok(preview)
     }
@@ -233,6 +247,10 @@ impl HostState {
         // Do not turn a stale history result into a prepared queue. No locks
         // over history I/O are retained when checking the presentation.
         self.verify_native_fifo_preview(request)?;
+        #[cfg(target_os = "macos")]
+        let mac_queue = macos_fifo::Queue::from_preview(
+            &request.preview.lock(), &items, request.identity.clipboard_sequence,
+        )?;
         let next_summary = items.first().and_then(|item| {
             let dto = clip_to_dto(item, None);
             crate::fifo::hud_preview_text(&dto.summary, &dto.display_text, &dto.title)
@@ -250,6 +268,8 @@ impl HostState {
             inner.fifo_total = queue.len() as i32;
             inner.fifo = Some(queue);
             inner.fifo_last_activity = Some(Instant::now());
+            #[cfg(target_os = "macos")]
+            inner.macos_fifo.arm(mac_queue);
             hide_clipboard_window_locked(&mut inner);
             *request.arm_receipt.lock() = Some(FifoArmReceipt {
                 window_epoch: inner.chrome_input_epochs[0].window,
@@ -293,6 +313,8 @@ mod tests {
             NativeFifoPreviewRequest {
                 identity: identity.clone(),
                 arm_receipt: Arc::new(Mutex::new(None)),
+                #[cfg(target_os = "macos")]
+                preview: Default::default(),
             },
             FifoPreviewSnapshot {
                 identity,
@@ -351,7 +373,7 @@ mod tests {
 
     fn fixture() -> (tempfile::TempDir, HostState, String) {
         crate::clipboard::force_headless(true);
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.tmp");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap().join(".tmp");
         std::fs::create_dir_all(&root).unwrap();
         let temp = tempfile::Builder::new()
             .prefix("native-fifo-preview-")
@@ -402,12 +424,43 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_fifo_requires_a_live_preview_and_never_skips_deleted_heads() {
+        let (_temp, host, first) = fixture();
+        let mut later = ClipRecord::new_text("next field", "fixture");
+        later.create_time = Utc::now() + chrono::Duration::seconds(10);
+        let second = later.id.clone();
+        host.store().lock().insert_clip(&later, true).unwrap();
+        let request = host.capture_native_fifo_preview(7,100).unwrap();
+        let selected = json!({"ids":[second,first]});
+        assert!(host.fifo_arm_native_preview(&selected, &request).is_err());
+        let preview = host.fifo_preview_native(&selected,&request).unwrap();
+        assert_eq!(preview[0]["id"],first);
+        assert_eq!(preview[1]["id"],second);
+        assert!(host.fifo_arm_native_preview(&selected, &request).is_err());
+        later.body_text = Some("edited".into());
+        host.store().lock().save_clip(&later).unwrap();
+        let ordered = json!({"ids":[first,second]});
+        assert!(host.fifo_arm_native_preview(&ordered,&request).is_err());
+        assert!(host.inner.lock().window_visible);
+        host.fifo_preview_native(&selected,&request).unwrap();
+        let status = host.fifo_arm_native_preview(&ordered,&request).unwrap();
+        assert_eq!(status["remainingIds"],ordered["ids"]);
+        assert!(host.inner.lock().macos_fifo.armed());
+        host.delete_item(&json!({"id":first})).unwrap();
+        assert_eq!(host.fifo_status()["armed"],false);
+        assert!(!host.inner.lock().macos_fifo.armed());
+        assert_eq!(host.store().lock().get_clip(&second).unwrap().body_text.as_deref(),Some("edited"));
+    }
+
     #[test]
     fn native_fifo_close_after_read_and_before_commit_preserves_existing_queue() {
         for stage in [ArmCheckpoint::AfterRead, ArmCheckpoint::BeforeCommit] {
             let (_temp, host, id) = fixture();
             host.arm_fifo_queue(vec![id.clone()]);
             let request = host.capture_native_fifo_preview(7, 100).unwrap();
+            host.fifo_preview_native(&json!({"ids":[id]}), &request).unwrap();
             let generation = host.inner.lock().fifo_generation;
             let result = host.fifo_arm_native_preview_at_checkpoints(
                 &json!({"ids":[id]}),
@@ -468,6 +521,7 @@ mod tests {
             .to_string();
         host.arm_fifo_queue(vec![id.clone()]);
         let request = host.capture_native_fifo_preview(7, 100).unwrap();
+        host.fifo_preview_native(&json!({"ids":[id]}), &request).unwrap();
         let result = host.fifo_arm_native_preview_at_checkpoints(
             &json!({"ids":[id]}),
             &request,

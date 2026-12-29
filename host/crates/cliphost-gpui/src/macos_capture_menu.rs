@@ -8,13 +8,20 @@ use rustshot::{
     macos_editor as editor, macos_gallery as gallery, macos_image_tools as tools, macos_pin as pin,
     macos_record as record,
 };
-use std::{cell::Cell, fmt::Display, rc::Rc, sync::Arc};
+use std::{
+    cell::Cell,
+    fmt::Display,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 actions!(
     eaclip,
     [
         ShowHistory,
         ShowFavorites,
+        OpenPreferences,
         CopyMainDisplay,
         CaptureRegion,
         QuickSaveRegion,
@@ -34,6 +41,9 @@ actions!(
         HidePins,
         ShowPins,
         RestorePins,
+        SavePinSession,
+        RestorePinSession,
+        ClearPinSession,
         ClosePins,
         StartRecording,
         ToggleRecordingPause,
@@ -141,18 +151,68 @@ fn start_recording(handle: MainWindow, cx: &mut App) {
     }
 }
 
-// AppKit callbacks may arrive inside an existing App borrow. Queue just the
-// command number and return before invoking GPUI or presenting another panel.
+// AppKit callbacks may arrive inside an existing App borrow. Queue
+// the command and its source before invoking GPUI or presenting a panel.
 unsafe extern "C" {
-    fn eaclip_macos_status_install(send: extern "C" fn(u32), chinese: bool) -> bool;
+    fn eaclip_macos_status_install(send: extern "C" fn(u32, u64, i32), chinese: bool) -> bool;
+    fn eaclip_macos_queue_sync(token: u64, next: u32, total: u32, busy: bool);
+    fn eaclip_macos_queue_error(text: *const u8, len: usize);
 }
 
-static STATUS: std::sync::OnceLock<tokio::sync::mpsc::Sender<u32>> = std::sync::OnceLock::new();
+struct StatusCommand {
+    command: u32,
+    token: u64,
+    pid: i32,
+    received: Instant,
+}
 
-extern "C" fn status_command(command: u32) {
+static STATUS: std::sync::OnceLock<tokio::sync::mpsc::Sender<StatusCommand>> =
+    std::sync::OnceLock::new();
+
+extern "C" fn status_command(command: u32, token: u64, pid: i32) {
     if let Some(tx) = STATUS.get() {
-        let _ = tx.try_send(command);
+        let _ = tx.try_send(StatusCommand {
+            command,
+            token,
+            pid,
+            received: Instant::now(),
+        });
     }
+}
+
+fn follow_queue(host: Arc<HostState>, cx: &mut App) {
+    let changed = host.macos_fifo_notifier();
+    cx.spawn(async move |cx| {
+        let mut last = None;
+        loop {
+            let worker = host.clone();
+            let state = cx
+                .background_executor()
+                .spawn(async move { worker.macos_fifo_indicator() })
+                .await;
+            if state != last {
+                let (token, next, total, busy) = state.unwrap_or_default();
+                if cx
+                    .update(|_| unsafe { eaclip_macos_queue_sync(token, next, total, busy) })
+                    .is_err()
+                {
+                    break;
+                }
+                last = state;
+            }
+            // No polling when disarmed. Even with history capture disabled a
+            // new clipboard version must retire the current queue.
+            if state.is_some() {
+                tokio::select! {
+                    _ = changed.notified() => {},
+                    _ = gpui::Timer::after(Duration::from_millis(450)) => {},
+                }
+            } else {
+                changed.notified().await;
+            }
+        }
+    })
+    .detach();
 }
 
 fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>, cx: &mut App) {
@@ -165,8 +225,37 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
         log::warn!("Menu bar unavailable. Application menus remain enabled.");
         return;
     }
+    follow_queue(host.clone(), cx);
     cx.spawn(async move |cx| {
-        while let Some(command) = rx.recv().await {
+        while let Some(StatusCommand {
+            command,
+            token,
+            pid,
+            received,
+        }) = rx.recv().await
+        {
+            if command == 15 {
+                host.macos_fifo_cancel(token);
+                continue;
+            }
+            if matches!(command, 13 | 14) {
+                let worker = host.clone();
+                // Keep Cancel available while the target application responds.
+                cx.background_executor()
+                    .spawn(async move {
+                        if received.elapsed() > Duration::from_secs(2) {
+                            return;
+                        }
+                        if let Err(message) =
+                            worker.macos_fifo_next(token, (command == 14).then_some(pid), received)
+                        {
+                            // AppKit copies the message and presents it on the main queue.
+                            unsafe { eaclip_macos_queue_error(message.as_ptr(), message.len()) };
+                        }
+                    })
+                    .detach();
+                continue;
+            }
             if cx
                 .update(|cx| {
                     let result = match command {
@@ -188,6 +277,11 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
                         9 => return begin_multiscreen(handle, &busy, cx),
                         10 => gallery::show(),
                         11 => return begin_capture(handle, &busy, CaptureMode::QuickSave, cx),
+                        16 => {
+                            host.show_web_route("/main/settings/clip");
+                            cx.activate(true);
+                            return;
+                        }
                         8 => {
                             host.chrome_web_action(
                                 &serde_json::json!({"kind":"mainHostCommand","command":"exit"}),
@@ -216,6 +310,11 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
         cx.activate(true);
     });
     let favorites = host.clone();
+    let settings = host.clone();
+    cx.on_action(move |_: &OpenPreferences, cx| {
+        settings.show_web_route("/main/settings/clip");
+        cx.activate(true);
+    });
     cx.on_action(move |_: &ShowFavorites, cx| {
         favorites.show_web_route("/favorites");
         cx.activate(true);
@@ -271,6 +370,19 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     bind!(HidePins, pin::hide_all);
     bind!(ShowPins, pin::show_all);
     bind!(RestorePins, pin::restore_all);
+    macro_rules! session {
+        ($action:ty, $perform:path) => {{
+            let owner = host.clone();
+            cx.on_action(move |_: &$action, cx| {
+                if let Err(error) = $perform(&owner.data_root()) {
+                    show_error(handle, error, cx);
+                }
+            });
+        }};
+    }
+    session!(SavePinSession, pin::save_session);
+    session!(RestorePinSession, pin::restore_session);
+    session!(ClearPinSession, pin::clear_session);
     bind!(ClosePins, pin::close_all);
     bind!(StopRecording, record::stop_interactive);
     bind!(ToggleRecordingPause, record::toggle_pause_interactive);
@@ -280,6 +392,7 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     });
     cx.bind_keys([
         KeyBinding::new("cmd-q", QuitEaClip, None),
+        KeyBinding::new("cmd-,", OpenPreferences, None),
         KeyBinding::new("cmd-shift-s", CaptureRegion, None),
         KeyBinding::new("cmd-shift-p", PinClipboard, None),
     ]);
@@ -290,6 +403,7 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
             items: vec![
                 MenuItem::action(tr("显示剪贴板历史", "Show Clipboard History"), ShowHistory),
                 MenuItem::action(tr("显示收藏", "Show Favorites"), ShowFavorites),
+                MenuItem::action(tr("设置…", "Settings…"), OpenPreferences),
                 MenuItem::separator(),
                 MenuItem::action(tr("退出 EaClip", "Quit EaClip"), QuitEaClip),
             ],
@@ -341,7 +455,10 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
                     ComposeImages,
                 ),
                 MenuItem::action(tr("本地图片转 PDF…", "Local Images to PDF…"), ImagesToPdf),
-                MenuItem::action(tr("调整本地图片大小与格式…", "Resize and Convert Local Image…"), AdjustImage),
+                MenuItem::action(
+                    tr("调整本地图片大小与格式…", "Resize and Convert Local Image…"),
+                    AdjustImage,
+                ),
                 MenuItem::separator(),
                 MenuItem::action(
                     tr("录制当前屏幕…", "Record Current Display…"),
@@ -364,6 +481,17 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
                 MenuItem::action(tr("隐藏所有贴图", "Hide All Pins"), HidePins),
                 MenuItem::action(tr("显示所有贴图", "Show All Pins"), ShowPins),
                 MenuItem::action(tr("恢复位置并解锁", "Restore and Unlock Pins"), RestorePins),
+                MenuItem::separator(),
+                MenuItem::action(tr("保存当前贴图…", "Save Current Pins…"), SavePinSession),
+                MenuItem::action(
+                    tr("恢复已保存的贴图", "Restore Saved Pins"),
+                    RestorePinSession,
+                ),
+                MenuItem::action(
+                    tr("清除已保存的贴图…", "Clear Saved Pins…"),
+                    ClearPinSession,
+                ),
+                MenuItem::separator(),
                 MenuItem::action(tr("关闭所有贴图…", "Close All Pins…"), ClosePins),
             ],
         },
