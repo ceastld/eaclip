@@ -109,7 +109,7 @@ fn menu_actions(rows: &[(&str, bool)], favorite: bool) -> Vec<ItemAction> {
         if visual == Some(true) {
             actions.push(Annotate);
             actions.push(Recognize);
-            actions.extend([Adjust, Inspect, SplitImage]);
+            actions.extend([Adjust, Inspect, Measure, Barcode, SplitImage]);
         }
     }
     if rows.len() <= 128 && rows.iter().all(|row| image_kind(row.0) == Some(true)) {
@@ -168,6 +168,8 @@ fn image_menu_layout(actions: &mut Vec<ItemAction>, config: &serde_json::Value) 
             Compose => "image-collage",
             Recognize => "raishot-ocr",
             Inspect => "image-view",
+            Measure => "image-measure",
+            Barcode => "image-barcode",
             SplitImage => "image-split",
             CopyGif => "copy-as-gif",
             ExportPdf => "image-pdf",
@@ -187,7 +189,47 @@ fn image_menu_layout(actions: &mut Vec<ItemAction>, config: &serde_json::Value) 
             _ => false,
         }
     });
+    // Keep a path back to settings even when the last secondary tool is
+    // promoted or all tools are hidden. This is a menu command, not a tool.
+    if !actions.contains(&ImageMenuSettings) {
+        actions.push(ImageMenuSettings);
+    }
+    if !submenu.is_empty() {
+        submenu.push(ImageMenuSettings);
+    }
     submenu
+}
+
+enum ImageReply {
+    Content(Vec<Vec<u8>>),
+    Barcodes(String),
+}
+
+fn barcode_error(error: rustshot::macos_image_inspect::BarcodeError) -> String {
+    use rustshot::macos_image_inspect::BarcodeError::*;
+    match error {
+        Busy => tr(
+            "正在识别其他图片，请稍后重试。",
+            "Reading another image. Try again shortly.",
+        ),
+        Image => tr(
+            "请选择不超过 32 MiB、3200 万像素的静态图片。",
+            "Choose a still image up to 32 MiB and 32 megapixels.",
+        ),
+        NoText => tr(
+            "未找到带文字的条码或二维码。",
+            "No barcodes or QR codes with text were found.",
+        ),
+        InvalidText => tr(
+            "条码文字过多或包含无法安全显示的字符。",
+            "The barcode results are too large or contain unsupported characters.",
+        ),
+        Unavailable => tr(
+            "无法在本机识别条码。",
+            "Could not read barcodes on this Mac.",
+        ),
+    }
+    .to_owned()
 }
 
 fn split_action(kind: &str, summary: &str, display: &str, files: i32) -> Option<ItemAction> {
@@ -638,12 +680,21 @@ impl ClipboardPreview {
             };
             let tools = if choice == Some(ItemAction::TextTools) {
                 Some(
-                    Owner::run(tools_owner, &host, &item.ids, false, &request, cx, |cx| {
-                        this.update(cx, |view, cx| {
-                            view.macos_selection(cx).as_ref() == Some(&item)
-                        })
-                        .unwrap_or(false)
-                    })
+                    Owner::run(
+                        tools_owner,
+                        &host,
+                        &item.ids,
+                        false,
+                        target.as_ref(),
+                        &request,
+                        cx,
+                        |cx| {
+                            this.update(cx, |view, cx| {
+                                view.macos_selection(cx).as_ref() == Some(&item)
+                            })
+                            .unwrap_or(false)
+                        },
+                    )
                     .await,
                 )
             } else {
@@ -700,6 +751,19 @@ impl ClipboardPreview {
                         }
                         Some(Ok(Outcome::Copied)) => {
                             this.show_notice(ActionNotice::MacCopy.text(), cx)
+                        }
+                        Some(Ok(Outcome::Paste(plan))) => {
+                            let (Some(target), Some(mode)) = (target, item.return_mode) else {
+                                return;
+                            };
+                            let selection = Selection {
+                                ids: item.ids,
+                                favorite: false,
+                                mode,
+                            };
+                            if let Err(error) = selection.paste_result(host, target, plan, cx) {
+                                this.show_notice(error, cx);
+                            }
                         }
                         Some(Err(error)) => this.show_notice(error, cx),
                         _ => {}
@@ -783,7 +847,12 @@ impl ClipboardPreview {
                             Err(error) => this.show_notice(error, cx),
                         }
                     }
+                    ItemAction::ImageMenuSettings => {
+                        this.open_settings_route(crate::settings::IMAGE_MENU_ROUTE, cx)
+                    }
                     ItemAction::Compose
+                    | ItemAction::Measure
+                    | ItemAction::Barcode
                     | ItemAction::ExportPdf
                     | ItemAction::ExportBatch
                     | ItemAction::SplitImage
@@ -883,6 +952,24 @@ impl ClipboardPreview {
                             tr("一次最多贴出 24 张图片。", "Select up to 24 images.").to_owned()
                         );
                     }
+                    if action == ItemAction::Barcode {
+                        let [id] = ids.as_slice() else {
+                            return Err(tr("请先选择一张图片。", "Select one image.").to_owned());
+                        };
+                        let original = worker.macos_rustshot_item(id, favorite, true, &ticket)?;
+                        let text = rustshot::macos_image_inspect::read_barcodes(&original)
+                            .map_err(barcode_error)?;
+                        // Vision can take longer than a list revision. Verify both
+                        // the original bytes and the owner before showing results.
+                        if worker.macos_rustshot_item(id, favorite, true, &ticket)? != original {
+                            return Err(tr(
+                                "原图已更改，请重新选择。",
+                                "The image changed. Select it again.",
+                            )
+                            .to_owned());
+                        }
+                        return Ok(ImageReply::Barcodes(text));
+                    }
                     let mut remaining = 64usize * 1024 * 1024;
                     let mut parts = Vec::with_capacity(ids.len());
                     for id in ids {
@@ -896,7 +983,7 @@ impl ClipboardPreview {
                         })?;
                         parts.push(bytes);
                     }
-                    Ok(parts)
+                    Ok(ImageReply::Content(parts))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -906,7 +993,20 @@ impl ClipboardPreview {
                 {
                     return;
                 }
-                let result = data.and_then(|parts| {
+                let result = data.and_then(|reply| {
+                    let parts = match reply {
+                        ImageReply::Barcodes(text) => {
+                            return crate::macos_file_preview::show_read_only_text(
+                                tr("条码识别结果", "Barcode Results"),
+                                text,
+                            );
+                        }
+                        ImageReply::Content(parts) => parts,
+                    };
+                    if action == ItemAction::Measure {
+                        return rustshot::macos_image_inspect::pick_color(&parts[0])
+                            .map_err(|error| error.to_string());
+                    }
                     if matches!(action, ItemAction::ExportBatch | ItemAction::SplitImage) {
                         return rustshot::macos_image_batch::open(&parts);
                     }
@@ -1002,6 +1102,8 @@ mod tests {
                 Recognize,
                 Adjust,
                 Inspect,
+                Measure,
+                Barcode,
                 SplitImage,
                 ExportPdf,
                 Reveal,
@@ -1151,7 +1253,7 @@ mod tests {
         let image = ("ImageClipItem", false);
         for n in [1, 2, 3, 24, 25, 128, 129] {
             let actions = menu_actions(&vec![image; n], false);
-            for tool in [Inspect, Adjust, SplitImage] {
+            for tool in [Inspect, Measure, Barcode, Adjust, SplitImage] {
                 assert_eq!(actions.contains(&tool), n == 1);
             }
             assert_eq!(actions.contains(&Compare), n == 2);
@@ -1159,7 +1261,15 @@ mod tests {
         }
         for other in ["Text", "FileClipItem", "HtmlClipItem"] {
             let actions = menu_actions(&[image, (other, false)], false);
-            for tool in [Inspect, Adjust, SplitImage, Compare, ExportBatch] {
+            for tool in [
+                Inspect,
+                Measure,
+                Barcode,
+                Adjust,
+                SplitImage,
+                Compare,
+                ExportBatch,
+            ] {
                 assert!(!actions.contains(&tool));
             }
         }
@@ -1183,6 +1293,35 @@ mod tests {
         assert!(!menu_actions(&[image, image], false).contains(&CopyGif));
         assert!(!menu_actions(&[("FileClipItem", false)], false).contains(&CopyGif));
         assert!(!menu_actions(&[("Text", false)], true).contains(&CopyGif));
+    }
+
+    #[test]
+    fn macos_image_menu_has_independent_barcode_measure_and_settings_routes() {
+        use ItemAction::*;
+        let image = ("ImageClipItem", false);
+        let mut actions = menu_actions(&[image], false);
+        let secondary = image_menu_layout(
+            &mut actions,
+            &json!({"imageMenu": {
+                "image-view":"hidden","image-measure":"secondary","image-barcode":"primary"
+            }}),
+        );
+        assert!(!actions.contains(&Inspect));
+        assert!(secondary.contains(&Measure) && !secondary.contains(&Barcode));
+        assert!(actions.contains(&Barcode) && actions.contains(&Measure));
+        assert_eq!(secondary.last(), Some(&ImageMenuSettings));
+        let mut config = json!({"imageMenu": {}});
+        for tool in cliphost_core::image_menu::TOOLS {
+            config["imageMenu"][tool.key] = json!("hidden");
+        }
+        let mut actions = menu_actions(&[image], false);
+        assert!(image_menu_layout(&mut actions, &config).is_empty());
+        assert_eq!(
+            actions.iter().filter(|a| **a == ImageMenuSettings).count(),
+            1
+        );
+        assert!(!actions.contains(&Measure) && !actions.contains(&Barcode));
+        assert!(actions.contains(&Copy) && actions.contains(&Edit));
     }
 
     #[test]
@@ -1259,7 +1398,10 @@ mod tests {
         assert_eq!(menu_actions(&[("Text", false)], true), [Copy, Pin]);
         assert_eq!(
             menu_actions(&[("Image", false)], true),
-            [Copy, CopyGif, Pin, Annotate, Recognize, Adjust, Inspect, SplitImage, ExportPdf]
+            [
+                Copy, CopyGif, Pin, Annotate, Recognize, Adjust, Inspect, Measure, Barcode,
+                SplitImage, ExportPdf
+            ]
         );
         assert!(menu_actions(&[("File", false)], true).is_empty());
         assert!(menu_actions(&[("Text", false), ("Text", false)], true).is_empty());

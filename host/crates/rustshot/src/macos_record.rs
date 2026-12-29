@@ -27,6 +27,8 @@ unsafe extern "C" {
     #[cfg(test)]
     fn rustshot_movie_pause_test() -> i32;
     #[cfg(test)]
+    fn rustshot_movie_gif_test() -> i32;
+    #[cfg(test)]
     fn rustshot_movie_config_test() -> i32;
     #[cfg(test)]
     fn rustshot_movie_cancel_test() -> i32;
@@ -57,9 +59,9 @@ fn check(code: i32) -> Result<(), RecordError> {
     }
 }
 
-/// Show a save panel. Zero means the main screen. System audio, microphone
-/// and real-time annotations are independent opt-ins. Recording controls live
-/// in the macOS status bar.
+/// Show the MP4 or silent GIF save panel. Zero means the main screen. MP4
+/// audio inputs and real-time annotations are opt-ins. Recording controls
+/// live in the macOS status bar.
 pub fn start_interactive(display_id: u32) -> Result<(), RecordError> {
     check(unsafe { rustshot_movie_interactive(true, display_id) })
 }
@@ -171,6 +173,11 @@ mod tests {
     #[test]
     fn paused_segments_join_without_a_gap_and_keep_the_audio_track() {
         assert_eq!(unsafe { rustshot_movie_pause_test() }, 0);
+    }
+
+    #[test]
+    fn direct_gif_export_checks_frames_cancellation_collisions_and_private_cleanup() {
+        assert_eq!(unsafe { rustshot_movie_gif_test() }, 0);
     }
 
     #[test]

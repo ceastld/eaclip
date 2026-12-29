@@ -71,20 +71,20 @@ static BOOL gifIncludes(RSGifRange range, int64_t shown) {
 @property(nonatomic,strong) AVAssetTrack *video;
 @property(nonatomic) int64_t first, duration;
 @property(nonatomic) uint32_t width, height;
+@property(nonatomic) BOOL recording;
 @end
 @implementation RSGifMovie
 - (void)dealloc { [_asset.resourceLoader setDelegate:nil queue:NULL]; }
 @end
 
-@interface RSGifJob : NSObject
-@property(atomic) BOOL cancelled;
+@interface RSGifJob ()
+@property(atomic, readwrite) BOOL cancelled;
 @property(nonatomic) BOOL published;
 @property(nonatomic) struct stat outputIdentity;
 @property(nonatomic) struct stat destinationFolder;
 @property(nonatomic) BOOL committing;
 @property(nonatomic) BOOL diagnostic;
 @property(nonatomic) NSTimeInterval deadline;
-- (void)cancel;
 @end
 @implementation RSGifJob
 - (instancetype)init {
@@ -181,7 +181,10 @@ static RSGifCode gifReadTimes(RSGifFrames *frames, int64_t tick, RSGifJob *job) 
     RSGifMovie *movie = frames.movie;
     NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 10;
     if (tick < movie.first || tick >= movie.duration) return GifDecode;
-    int64_t from = MAX(0,tick-GIFClock), until = MIN(movie.duration,tick+5*GIFClock);
+    // A static desktop may have no new samples for many seconds. Keep the
+    // full bounded capture interval so a later seek can reuse its last frame.
+    int64_t window = movie.recording ? RSGRecordSeconds : 5;
+    int64_t from = MAX(0,tick-GIFClock), until = MIN(movie.duration,tick+window*GIFClock);
     int64_t through = MIN(movie.duration,until+GIFClock);
     AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:movie.asset error:NULL];
     AVAssetReaderTrackOutput *track = [AVAssetReaderTrackOutput
@@ -513,6 +516,57 @@ static RSGifCode gifExport(RSGifMovie *movie, RSGifRange range, NSURL *url, RSGi
         if (code) return code;
         return gifVerified(fd,plan.frames,nil) ? GifOK : GifWrite;
     });
+}
+
+// Scale long recordings to fit the existing per-frame and aggregate limits.
+// Also leave room for the worst-case 12-bit GIF codes and block headers.
+static RSGifRange recordingRange(RSGifMovie *movie, int64_t first) {
+    RSGifRange range = {first, MIN(movie.duration, first + (int64_t)RSGRecordSeconds * GIFClock),
+                       RSGRecordFPS, RSGRecordSide};
+    for (; range.side >= 128; range.side -= 32) {
+        RSGifPlan plan = gifPlan(movie, range);
+        if (!plan.frames) continue;
+        uint64_t longest = MAX(movie.width,movie.height);
+        uint64_t shortest = MIN(movie.width,movie.height);
+        uint64_t other = (shortest * plan.side + longest - 1) / longest;
+        if (other * plan.side * plan.frames <= 40000000) return range;
+    }
+    return (RSGifRange){0};
+}
+
+// Worker only. Reuse the descriptor-backed movie reader and the gallery's
+// cancellable 0600 writer, verification and exclusive same-directory rename.
+NSString *rsgExportRecordingGIF(RSGifJob *job, NSURL *source, struct stat expected,
+                                NSURL *target, struct stat folder, struct stat *published,
+                                RSGifProgress progress) {
+    if (!job || !published || NSThread.isMainThread || !S_ISDIR(folder.st_mode) || !folder.st_ino)
+        return gifMessage(GifWrite);
+    RSGifCode code = gifProceed(job);
+    if (code) return gifMessage(code);
+    NSDictionary *entry = rsgVideoEntry(source);
+    if (!entry || !gifSamePath(source.path,expected)) return gifMessage(GifChanged);
+    job.destinationFolder = folder;
+    RSGifMovie *movie = [RSGifMovie new];
+    movie.recording = YES;
+    code = gifLoad(movie,entry,job);
+    if (code) return gifMessage(code);
+    // A track edit can put its first presentation timestamp after time zero.
+    RSGifFrames *frames = gifGenerator(movie,0);
+    code = gifReadTimes(frames,movie.first,job);
+    if (code) return gifMessage(code);
+    int64_t first = -1;
+    for (NSValue *value in frames.times) {
+        int64_t tick = gifTicks(value.CMTimeValue);
+        if (tick >= movie.first) { first = tick; break; }
+    }
+    if (first < 0) return gifMessage(GifDecode);
+    RSGifRange range = recordingRange(movie,first);
+    if (!range.side) return gifMessage(GifLimit);
+    code = gifExport(movie,range,target,job,progress);
+    if (code) return gifMessage(code);
+    if (!gifPublishedCurrent(job,target)) return gifMessage(GifDestinationChanged);
+    *published = job.outputIdentity;
+    return nil;
 }
 
 // Only a settled preview PTS is eligible. A slider position between two
@@ -1882,6 +1936,15 @@ int rustshot_gallery_test_video_frame(void) {
 
 int rustshot_gallery_test_movie_gif(void) {
     @autoreleasepool {
+        RSGifMovie *longCapture = [RSGifMovie new];
+        longCapture.duration = 31 * GIFClock;
+        longCapture.width = longCapture.height = 1280;
+        RSGifRange direct = recordingRange(longCapture,0);
+        RSGifPlan budget = gifPlan(longCapture,direct);
+        if (direct.end != 30 * GIFClock || budget.frames != 300 ||
+            !budget.side || (uint64_t)budget.side*budget.side*budget.frames > 40000000) return 160;
+        longCapture.duration = GIFClock;
+        if (recordingRange(longCapture,0).side != RSGRecordSide) return 161;
         char directory[] = "/private/tmp/eaclip-clip-XXXXXX";
         if (!mkdtemp(directory)) return 1;
         NSString *root = [NSString stringWithUTF8String:directory];

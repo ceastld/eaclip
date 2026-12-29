@@ -5,13 +5,31 @@
 #include <stdint.h>
 
 typedef void (*ECToolSend)(uint64_t, uint32_t, int32_t, uint64_t);
-enum { ECCancel, ECPreview, ECCopyResult, ECManage };
+enum { ECCancel, ECPreview, ECCopyResult, ECManage, ECPasteResult };
 typedef NSDictionary<NSString *, id> *ECRuleLabel;
+
+#ifdef EACLIP_RULES_SMOKE
+// The return workflow has its own offscreen state-machine smoke. This
+// fixture never captures a target, polls AX, or touches a pasteboard.
+static uint64_t simulated;
+static bool ec_return_rules_attach(uint64_t token, NSWindow *parent, NSWindow *sheet) { return false; }
+static bool ec_return_rules_front(uint64_t token, NSWindow *sheet) { return token && token == simulated; }
+static bool ec_return_rules_leave(uint64_t token, NSWindow *sheet) { return ec_return_rules_front(token, sheet); }
+static void ec_return_end(uint64_t token) {}
+#else
+extern bool ec_return_rules_attach(uint64_t, NSWindow *, NSWindow *);
+extern bool ec_return_rules_front(uint64_t, NSWindow *);
+extern bool ec_return_rules_leave(uint64_t, NSWindow *);
+extern void ec_return_end(uint64_t);
+#endif
 
 @interface ECTextTools : NSPanel <NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate>
 @property(nonatomic) ECToolSend send;
 @property(nonatomic) uint64_t lease, serial;
 @property(nonatomic) BOOL english, refreshing, ready, finished, committing;
+@property(nonatomic) BOOL pasting, handoff;
+@property(nonatomic) uint64_t returnToken;
+@property(nonatomic,copy) NSString *destination;
 @property(nonatomic,strong) NSArray<ECRuleLabel> *rules;
 @property(nonatomic,strong) NSArray<NSNumber *> *rows;
 @property(nonatomic,strong) NSTableView *table;
@@ -19,7 +37,7 @@ typedef NSDictionary<NSString *, id> *ECRuleLabel;
 @property(nonatomic,strong) NSPopUpButton *filter;
 @property(nonatomic,strong) NSTextField *status, *empty;
 @property(nonatomic,strong) NSTextView *input, *output;
-@property(nonatomic,strong) NSButton *applyButton, *cancelButton, *manageButton;
+@property(nonatomic,strong) NSButton *applyButton, *cancelButton, *manageButton, *pasteButton;
 - (void)build:(NSUInteger)count;
 - (void)stop:(uint32_t)command;
 - (NSInteger)selected;
@@ -101,6 +119,9 @@ static NSTextField *label(NSView *container, NSString *title, NSRect frame, BOOL
     if (self.refreshing || self.finished || self.committing) return;
     self.ready = NO;
     self.applyButton.enabled = NO;
+    self.pasteButton.enabled = NO;
+    self.pasteButton.hidden = YES;
+    self.status.hidden = NO;
     self.input.string = @"";
     self.output.string = @"";
     NSInteger selected = [self selected];
@@ -180,15 +201,32 @@ static NSTextField *label(NSView *container, NSString *title, NSRect frame, BOOL
 }
 - (void)cancelOperation:(id)sender { [self stop:ECCancel]; }
 - (void)manage:(id)sender { [self stop:ECManage]; }
-- (void)confirm:(id)sender {
+- (void)submit:(BOOL)paste {
     NSInteger row = [self selected];
     if (self.finished || self.committing || !self.ready || row < 0 || !self.applyButton.enabled ||
         ([self.firstResponder isKindOfClass:NSTextView.class] && [(NSTextView *)self.firstResponder hasMarkedText])) return;
+    if (paste && (!self.pasteButton.enabled || self.pasteButton.hidden)) return;
+    if (paste && !ec_return_rules_front(self.returnToken,self)) {
+        self.pasteButton.hidden = YES;
+        self.pasteButton.enabled = NO;
+        self.status.hidden = NO;
+        self.status.stringValue = self.english ? @"Destination unavailable" : @"粘贴目标已失效";
+        return;
+    }
+    self.pasting = paste;
     self.committing = YES;
+    self.pasteButton.hidden = YES;
+    self.pasteButton.enabled = NO;
+    self.status.hidden = NO;
     self.manageButton.enabled = self.applyButton.enabled = self.cancelButton.enabled = NO;
     self.search.enabled = self.filter.enabled = self.table.enabled = NO;
-    self.status.stringValue = self.english ? @"Copying…" : @"正在复制…";
-    self.send(self.lease,ECCopyResult,(int32_t)row,self.serial);
+    self.status.stringValue = paste ? (self.english ? @"Checking destination…" : @"正在检查粘贴目标…")
+                                   : (self.english ? @"Copying…" : @"正在复制…");
+    self.send(self.lease,paste ? ECPasteResult : ECCopyResult,(int32_t)row,self.serial);
+}
+- (void)confirm:(id)sender { [self submit:NO]; }
+- (void)pasteResult:(id)sender {
+    if (sender && sender == self.pasteButton) [self submit:YES];
 }
 - (NSButton *)button:(NSString *)title action:(SEL)action frame:(NSRect)frame {
     NSButton *button = [NSButton buttonWithTitle:title target:self action:action];
@@ -259,6 +297,19 @@ static NSTextField *label(NSView *container, NSString *title, NSRect frame, BOOL
     self.manageButton = [self button:en ? @"Manage rules…" : @"管理规则…"
         action:@selector(manage:) frame:NSMakeRect(10,12,148,32)];
     self.status = label(view,@"",NSMakeRect(164,17,320,21),NO);
+    if (self.destination.length && self.returnToken) {
+        NSString *title = [NSString stringWithFormat:en ? @"Paste Result to %@" : @"粘贴结果到 %@", self.destination];
+        NSButton *paste = [self button:title action:@selector(pasteResult:) frame:NSMakeRect(160,12,324,32)];
+        // Never let a clipped app name identify the destination.
+        NSFont *font = paste.font ?: [NSFont systemFontOfSize:13];
+        if ([title sizeWithAttributes:@{NSFontAttributeName:font}].width + 48 <= NSWidth(paste.frame)) {
+            self.pasteButton = paste;
+            paste.hidden = YES;
+            paste.enabled = NO;
+        } else {
+            [paste removeFromSuperview];
+        }
+    }
     self.cancelButton = [self button:en ? @"Cancel" : @"取消"
         action:@selector(cancelOperation:) frame:NSMakeRect(486,12,88,32)];
     self.cancelButton.keyEquivalent = @"\e";
@@ -307,6 +358,7 @@ void ec_rules_close(uint64_t lease) {
     keyAtArm = nil;
     currentLease = 0;
     if (!sheet) return;
+    if (sheet.returnToken && !sheet.handoff) ec_return_end(sheet.returnToken);
     sheet.finished = YES;
     sheet.input.string = sheet.output.string = sheet.search.stringValue = @"";
     if (parent && parent.attachedSheet == sheet) {
@@ -316,7 +368,8 @@ void ec_rules_close(uint64_t lease) {
     }
 }
 
-bool ec_rules_open(uint64_t lease, const uint8_t *json, size_t len, size_t count, bool english, ECToolSend send) {
+bool ec_rules_open(uint64_t lease, const uint8_t *json, size_t len, size_t count, bool english,
+                   uint64_t token, const uint8_t *appName, size_t nameLength, ECToolSend send) {
     if (!NSThread.isMainThread || !send || !lease || currentLease != lease || active ||
         !json || !len || len > 8*1024*1024 || !count || count > 50) return false;
     @autoreleasepool {
@@ -342,6 +395,10 @@ bool ec_rules_open(uint64_t lease, const uint8_t *json, size_t len, size_t count
             panel.lease = lease;
             panel.send = send;
             panel.english = english;
+            if (token && appName && nameLength && nameLength <= 512) {
+                panel.destination = [[NSString alloc] initWithBytes:appName length:nameLength encoding:NSUTF8StringEncoding];
+                if (panel.destination.length) panel.returnToken = token;
+            }
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (active != panel || currentLease != lease) return;
                 @try {
@@ -357,6 +414,8 @@ bool ec_rules_open(uint64_t lease, const uint8_t *json, size_t len, size_t count
                         return;
                     }
                     [panel build:count];
+                    if (!panel.pasteButton || !ec_return_rules_attach(panel.returnToken,parent,panel))
+                        panel.returnToken = 0;
                     [parent beginSheet:panel completionHandler:^(NSModalResponse result) {
                         [panel stop:ECCancel];
                     }];
@@ -393,6 +452,10 @@ bool ec_rules_result(uint64_t lease, size_t row, uint64_t serial,
             [active.output scrollRangeToVisible:NSMakeRange(0,0)];
             active.ready = ok && result.length;
             active.applyButton.enabled = active.ready;
+            BOOL paste = active.ready && active.returnToken && active.pasteButton;
+            active.pasteButton.hidden = !paste;
+            active.pasteButton.enabled = paste;
+            active.status.hidden = paste;
             NSString *status = active.ready ? (active.english ? @"Copy as plain text with ⌘↩" : @"按 ⌘↩ 复制纯文本结果") :
                 (active.english ? @"No result to copy" : @"没有可复制的结果");
             active.status.stringValue = status;
@@ -402,7 +465,24 @@ bool ec_rules_result(uint64_t lease, size_t row, uint64_t serial,
 }
 
 bool ec_rules_confirmed(uint64_t lease, size_t row, uint64_t serial) {
-    return matches(lease,row,serial) && active.ready && active.committing;
+    return matches(lease,row,serial) && active.ready && active.committing && !active.pasting;
+}
+
+void ec_rules_disable_paste(uint64_t lease) {
+    if (!NSThread.isMainThread || !lease || lease != currentLease || !active || active.committing) return;
+    active.returnToken = 0;
+    active.pasteButton.enabled = NO;
+    active.pasteButton.hidden = YES;
+    active.status.hidden = NO;
+}
+
+bool ec_rules_paste_confirmed(uint64_t lease, size_t row, uint64_t serial, uint64_t token, bool leave) {
+    if (!matches(lease,row,serial) || !active.ready || !active.committing ||
+        !active.pasting || active.handoff || !token || token != active.returnToken) return false;
+    if (!leave) return ec_return_rules_front(token,active);
+    if (!ec_return_rules_leave(token,active)) return false;
+    active.handoff = YES;
+    return true;
 }
 
 void ec_rules_copied(uint64_t lease) {
@@ -415,11 +495,12 @@ void ec_rules_copied(uint64_t lease) {
 // or pasteboard. Results are deliberately delivered out of order.
 #define REQUIRE(predicate) do { if (!(predicate)) { fprintf(stderr,"Text action panel check failed at %d\n", __LINE__); return 1; } } while (0)
 static uint64_t sentLease, sentSerial;
-static uint32_t sent, copies;
+static uint32_t sent, copies, pastes;
 static int32_t sentRow;
 static void receive(uint64_t lease, uint32_t code, int32_t index, uint64_t serial) {
     sentLease = lease; sent = code; sentRow = index; sentSerial = serial;
     if (code == ECCopyResult) copies++;
+    if (code == ECPasteResult) pastes++;
 }
 static ECTextTools *fixture(uint64_t lease, BOOL english) {
     ECTextTools *panel = [[ECTextTools alloc] initWithContentRect:NSMakeRect(0,0,734,466)
@@ -429,6 +510,10 @@ static ECTextTools *fixture(uint64_t lease, BOOL english) {
     panel.lease = lease;
     panel.english = english;
     panel.send = receive;
+    if (simulated) {
+        panel.returnToken = simulated;
+        panel.destination = @"Notes";
+    }
     panel.rules = @[
         @{@"title":@"Prefix",@"kind":@"Wrap",@"group":@"Work",@"common":@YES,@"builtin":@NO},
         @{@"title":@"前后缀",@"kind":@"Wrap",@"group":@"编辑",@"common":@NO,@"builtin":@NO},
@@ -473,6 +558,9 @@ int main(void) {
         REQUIRE(!ec_rules_result(77,0,sentSerial,text.bytes,text.length,text.bytes,256*1024+1,true));
         REQUIRE(ec_rules_result(77,0,sentSerial,text.bytes,text.length,text.bytes,text.length,true));
         REQUIRE(panel.applyButton.enabled && [panel.output.string isEqual:@"中文🧭\n<em>plain</em>"]);
+        REQUIRE(!panel.pasteButton);
+        [panel pasteResult:nil];
+        REQUIRE(!pastes && !panel.committing);
         REQUIRE(!ec_rules_confirmed(77,0,sentSerial));
         [panel confirm:nil];
         [panel confirm:nil];
@@ -494,6 +582,30 @@ int main(void) {
         REQUIRE(!ec_rules_result(79,0,pending,text.bytes,text.length,text.bytes,text.length,true));
         REQUIRE(!panel.applyButton.enabled && !panel.input.string.length);
         ec_rules_close(79);
+        simulated = 100;
+        panel = fixture(80,YES);
+        REQUIRE(!panel.pasteButton.enabled && [panel.pasteButton.title isEqual:@"Paste Result to Notes"]);
+        REQUIRE(ec_rules_result(80,0,sentSerial,text.bytes,text.length,text.bytes,text.length,true));
+        REQUIRE(panel.pasteButton.enabled && !panel.pasteButton.hidden && !panel.pasteButton.keyEquivalent.length);
+        simulated = 101;
+        [panel pasteResult:panel.pasteButton];
+        REQUIRE(!panel.committing && !pastes && copies == 1);
+        ec_rules_disable_paste(80);
+        REQUIRE(panel.pasteButton.hidden && !panel.pasteButton.enabled && panel.applyButton.enabled);
+        ec_rules_close(80);
+        panel = fixture(81,NO);
+        REQUIRE(ec_rules_result(81,0,sentSerial,text.bytes,text.length,text.bytes,text.length,true));
+        [panel pasteResult:panel.pasteButton];
+        [panel confirm:nil];
+        [panel pasteResult:panel.pasteButton];
+        REQUIRE(sent == ECPasteResult && pastes == 1 && copies == 1 && sentLease == 81);
+        REQUIRE(!ec_rules_confirmed(81,0,sentSerial));
+        REQUIRE(!ec_rules_paste_confirmed(81,0,sentSerial,100,false));
+        REQUIRE(!ec_rules_paste_confirmed(81,0,sentSerial+1,101,false));
+        REQUIRE(ec_rules_paste_confirmed(81,0,sentSerial,101,false));
+        REQUIRE(ec_rules_paste_confirmed(81,0,sentSerial,101,true));
+        REQUIRE(!ec_rules_paste_confirmed(81,0,sentSerial,101,true));
+        ec_rules_close(81);
         return 0;
     }
 }

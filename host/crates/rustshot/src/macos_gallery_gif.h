@@ -19,6 +19,16 @@ void rsgPauseMovie(void);
 BOOL rsgMovieBusy(void);
 BOOL rsgOpenGIF(NSDictionary *entry);
 BOOL rsgGIFBusy(void);
+// The recorder owns a separate, cancellable export. No gallery browser,
+// playback window or catalog entry is needed for its private input.
+enum { RSGRecordSeconds = 30, RSGRecordFPS = 10, RSGRecordSide = 960 };
+@interface RSGifJob : NSObject
+@property(atomic, readonly) BOOL cancelled;
+- (void)cancel;
+@end
+NSString *rsgExportRecordingGIF(RSGifJob *job, NSURL *source, struct stat expected,
+                                NSURL *target, struct stat folder, struct stat *published,
+                                void (^progress)(uint32_t, uint32_t));
 typedef NS_ENUM(NSInteger, GalleryCopyResult) { GCopyDone, GCopyChanged, GCopyFailed };
 GalleryCopyResult rsgCopyData(NSPasteboard *board, NSData *bytes, NSString *type, int64_t expected);
 GalleryCopyResult rsgCopyMovie(NSPasteboard *board, NSDictionary *entry, NSFileHandle *file, int64_t expected);

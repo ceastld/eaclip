@@ -267,6 +267,191 @@ fn macos_list_paste_rechecks_window_settings_hidden_rows_queue_and_deadline() {
 }
 
 #[test]
+fn macos_text_action_paste_history_binds_order_hidden_rows_and_full_revision() {
+    let (_root, host) = fixture();
+    let first = ClipRecord::new_text("one\n\nend", "fixture");
+    let mut second = ClipRecord::new_text("two", "fixture");
+    second.kind = ClipKind::HtmlClipItem;
+    second.html_data = Some("<b>two</b>".into());
+    let ids = [second.id.clone(), first.id.clone()];
+    host.store().lock().insert_clips(&[first, second]).unwrap();
+    let rule = "builtin:RemoveEmptyLine";
+    let token =
+        crate::text_actions_ui::rule_token(&crate::text_actions::macos::builtin(rule).unwrap());
+    let preview = |ids: &[String]| {
+        host.prepare_macos_text_action(
+            ids,
+            false,
+            rule,
+            &token,
+            25,
+            &host.capture_native_clipboard_action(None).unwrap(),
+        )
+        .unwrap()
+    };
+    let claim =
+        |plan| Selection::text_result(&host, plan, Instant::now() + Duration::from_secs(10));
+    let reviewed = preview(&ids);
+    assert_eq!(reviewed.input(), "two\none\n\nend");
+    assert_eq!(reviewed.output(), "two\none\nend");
+    let (selected, version) = claim(reviewed).unwrap();
+    assert_eq!(version, 25);
+    assert_eq!(selected.ids, ids);
+    assert_eq!(selected.revision, selected.read().unwrap().1);
+    selected.verify(&host).unwrap();
+    let (reversed, _) = claim(preview(&[ids[1].clone(), ids[0].clone()])).unwrap();
+    assert_ne!(reversed.revision, selected.revision);
+    assert!(!selected.current(&host));
+    drop(selected);
+    let pending = preview(&ids);
+    host.inner
+        .lock()
+        .deferred_hidden
+        .lock()
+        .insert(ids[1].clone());
+    assert!(!reversed.current(&host));
+    assert!(claim(pending).is_err());
+    host.inner.lock().deferred_hidden.lock().remove(&ids[1]);
+    drop(reversed);
+    let pending = preview(&ids);
+    let mut row = host.store().lock().get_clip(&ids[0]).unwrap();
+    row.html_data = Some("<i>two</i>".into());
+    host.store().lock().save_clip(&row).unwrap();
+    assert!(claim(pending).is_err());
+    let pending = preview(&ids);
+    host.retire_native_clipboard_list_input();
+    assert!(claim(pending).is_err());
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+}
+
+#[test]
+fn macos_text_action_paste_binds_one_hold_to_sidebar_page_and_rule() {
+    let (_root, host) = fixture();
+    let item = FavorRecord::from_clip(&ClipRecord::new_text("target", "fixture"), None);
+    let ids = [item.id.clone()];
+    host.store().lock().insert_favor(&item).unwrap();
+    let rule = host
+        .macos_text_action_upsert(&json!({
+            "type":"Pair", "data":{"Prefix":"[", "Suffix":"]"}
+        }))
+        .unwrap();
+    let capture_result = || {
+        let preview = host
+            .prepare_macos_text_action(
+                &ids,
+                true,
+                "0",
+                rule["ruleToken"].as_str().unwrap(),
+                77,
+                &host.capture_native_clipboard_action(None).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(preview.output(), "[target]");
+        Selection::text_result(&host, preview, Instant::now() + Duration::from_secs(10)).unwrap()
+    };
+    let (sidebar, version) = capture_result();
+    assert_eq!(version, 77);
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 1);
+    sidebar.verify(&host).unwrap();
+    host.inner.lock().ui.clipboard_route = "/favorites?parentId=root".into();
+    assert!(!sidebar.current(&host));
+    drop(sidebar);
+    let (page, _) = capture_result();
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 1);
+    page.verify(&host).unwrap();
+    host.macos_text_action_delete(&json!({
+        "id":"0", "expectedRuleToken":rule["ruleToken"],
+    }))
+    .unwrap();
+    assert!(!page.current(&host));
+    drop(page);
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_text_action_paste_private_board_checks_order_target_cancel_and_final_gate() {
+    use std::cell::Cell;
+    let (_root, host) = fixture();
+    let first = ClipRecord::new_text("  a\n\nb", "fixture");
+    let mut second = ClipRecord::new_text("second", "fixture");
+    second.kind = ClipKind::HtmlClipItem;
+    second.html_data = Some("<b>second</b>".into());
+    let ids = [second.id.clone(), first.id.clone()];
+    host.store().lock().insert_clips(&[first, second]).unwrap();
+    host.inner.lock().config.paste_with_new_line = true;
+    host.inner.lock().config.standard_paste = true;
+    let rule = host
+        .macos_text_action_upsert(&json!({
+            "type":"Pair", "data":{"Prefix":"(", "Suffix":")"}
+        }))
+        .unwrap();
+    let preview = || {
+        host.prepare_macos_text_action(
+            &ids,
+            false,
+            "0",
+            rule["ruleToken"].as_str().unwrap(),
+            42,
+            &host.capture_native_clipboard_action(None).unwrap(),
+        )
+        .unwrap()
+    };
+    // The public path must never use an isolated host's system pasteboard.
+    assert!(host.macos_prepare_text_paste(preview()).is_err());
+    for mode in 0..7 {
+        let reviewed = preview();
+        assert_eq!(reviewed.output(), "(second\n  a\n\nb)");
+        let (selection, _) =
+            Selection::text_result(&host, reviewed, Instant::now() + Duration::from_secs(10))
+                .unwrap();
+        let mut plan = MacListPaste::prepare_text_result(&host, selection).unwrap();
+        let version = plan.version;
+        assert!(host.macos_list_action_ready(Some(&plan)));
+        assert!(plan.matches_text_result(&ids, false, version));
+        assert!(!plan.matches_history(&ids, version));
+        assert!(!plan.matches_text_result(&ids, true, version));
+        assert!(!plan.matches_text_result(&ids, false, version + (1_i64 << 32)));
+        assert!(!plan.matches_text_result(&[ids[1].clone(), ids[0].clone()], false, version));
+        if mode == 1 {
+            plan.version += 1_i64 << 32;
+        }
+        let cancelled = AtomicBool::new(mode == 2);
+        let presses = Cell::new(0);
+        let result = plan.deliver(
+            &host,
+            &cancelled,
+            || if mode == 3 { Err(retired()) } else { Ok(()) },
+            |observed, press, gate| {
+                if !press {
+                    assert_eq!(observed, version);
+                    if mode == 4 {
+                        return Err(retired());
+                    }
+                } else {
+                    assert_ne!(observed, version);
+                    if mode == 5 {
+                        cancelled.store(true, Ordering::Release);
+                    }
+                    if mode == 6 {
+                        // The final AX response races a change to the actual rule.
+                        host.inner.lock().text_actions.clear();
+                    }
+                    if !gate() {
+                        return Err(retired());
+                    }
+                    presses.set(presses.get() + 1);
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(result.is_ok(), mode == 0);
+        assert_eq!(presses.get(), usize::from(mode == 0));
+        assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+    }
+}
+
+#[test]
 fn macos_list_paste_favorites_bind_sidebar_or_page_and_never_execute() {
     let (_root, host) = fixture();
     let mut favorite = FavorRecord::from_clip(&ClipRecord::new_text("text", "fixture"), None);

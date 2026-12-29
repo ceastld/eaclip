@@ -8,6 +8,13 @@ pub(crate) struct Destination {
     pub(crate) name: String,
 }
 
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+impl Destination {
+    pub(crate) fn token(&self) -> u64 {
+        self.token
+    }
+}
+
 #[cfg(all(test, target_os = "macos", feature = "fusion"))]
 impl Destination {
     pub(crate) fn test_destination(token: u64) -> Self {
@@ -481,10 +488,12 @@ mod native {
             || !s.current()
             || s.stage() != CHOOSING
             || prepared.as_ref().is_some_and(|batch| {
-                favorite
-                    || plain
-                    || !batch.matches_history(&ids, s.version)
-                    || !host.macos_list_paste_current(batch)
+                let matches = if plain {
+                    batch.matches_text_result(&ids, favorite, s.version)
+                } else {
+                    !favorite && batch.matches_history(&ids, s.version)
+                };
+                !matches || !host.macos_list_paste_current(batch)
             })
             || !s.offer.claim(&target, ids.len(), favorite)
         {
@@ -493,8 +502,7 @@ mod native {
         cx.refresh_windows();
         cx.spawn(async move |cx| {
             let prepared = if let Some(batch) = prepared {
-                // The chronological toolbar prepared these exact records
-                // before its final check of the visible selection.
+                // Use the exact batch or text result already confirmed.
                 Ok(batch)
             } else {
                 let worker = host.clone();

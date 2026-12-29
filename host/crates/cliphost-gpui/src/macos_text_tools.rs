@@ -105,14 +105,21 @@ fn consume<T>(slot: &mut Option<(Pick, T)>, requested: Pick) -> Option<T> {
     (shown == requested && requested.serial != 0).then_some(value)
 }
 
+// A menu can lose its original offer; never replace it with a later offer
+// even when both applications have the same display name.
+fn same_return<T: Eq>(shown: Option<&T>, current: Option<&T>, idle: bool) -> bool {
+    idle && shown.is_some() && shown == current
+}
+
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 pub(crate) use native::{Outcome, Owner};
 
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 mod native {
     use super::*;
+    use crate::macos_return::{self, Destination};
     use cliphost_core::{
-        host::{MacTextPreview, NativeClipboardActionRequest},
+        host::{MacListPaste, MacTextPreview, NativeClipboardActionRequest},
         i18n::is_english,
         HostState,
     };
@@ -128,6 +135,9 @@ mod native {
             len: usize,
             count: usize,
             english: bool,
+            token: u64,
+            app: *const u8,
+            name_len: usize,
             send: extern "C" fn(u64, u32, i32, u64),
         ) -> bool;
         fn ec_rules_result(
@@ -141,6 +151,15 @@ mod native {
             ok: bool,
         ) -> bool;
         fn ec_rules_confirmed(lease: u64, row: usize, serial: u64) -> bool;
+        fn ec_rules_disable_paste(lease: u64);
+        fn ec_rules_paste_confirmed(
+            lease: u64,
+            row: usize,
+            serial: u64,
+            token: u64,
+            leave: bool,
+        ) -> bool;
+        fn ec_return_rules_restored(token: u64) -> bool;
         fn ec_rules_copied(lease: u64);
         fn ec_rules_close(lease: u64);
     }
@@ -148,6 +167,7 @@ mod native {
     pub(crate) enum Outcome {
         Cancelled,
         Copied,
+        Paste(MacListPaste),
         Manage,
     }
 
@@ -158,6 +178,7 @@ mod native {
         Manage,
         Preview(Pick),
         Copy(Pick),
+        Paste(Pick),
     }
 
     thread_local! {
@@ -184,6 +205,7 @@ mod native {
                 1 if serial != 0 => Event::Preview(pick),
                 2 if index >= 0 && serial != 0 => Event::Copy(pick),
                 3 => Event::Manage,
+                4 if index >= 0 && serial != 0 => Event::Paste(pick),
                 _ => Event::Cancel,
             };
             let _ = tx.send(event);
@@ -194,6 +216,14 @@ mod native {
         tr(
             "窗口或记录已变化，请重新选择文本操作。",
             "The window or selection changed. Choose Text Actions again.",
+        )
+        .into()
+    }
+
+    fn paste_expired() -> String {
+        tr(
+            "目标、权限或剪贴板已变化，已取消粘贴。请从目标应用重新唤出列表。",
+            "Destination, permission or clipboard changed. Reopen the list from the target app.",
         )
         .into()
     }
@@ -230,6 +260,7 @@ mod native {
             host: &Arc<HostState>,
             ids: &[String],
             favorite: bool,
+            shown: Option<&Destination>,
             ticket: &NativeClipboardActionRequest,
             cx: &mut AsyncApp,
             current: impl Fn(&mut AsyncApp) -> bool,
@@ -252,6 +283,16 @@ mod native {
                 .spawn(async move { rules(&worker.macos_text_action_list()) })
                 .await?;
             let payload = labels(&options).ok_or_else(unavailable)?;
+            let return_current = || {
+                shown.is_some()
+                    && same_return(
+                        shown,
+                        macos_return::destination(host).as_ref(),
+                        host.macos_history_output_idle(),
+                    )
+            };
+            let mut target = shown.filter(|_| return_current());
+            let name = target.map_or("", |app| app.name.as_str());
             let (tx, mut rx) = watch::channel(Event::NoSelection);
             CHANNEL.with(|cell| cell.replace(Some((lease, tx))));
             if !valid(cx)
@@ -262,6 +303,9 @@ mod native {
                         payload.len(),
                         ids.len(),
                         is_english(),
+                        target.map_or(0, Destination::token),
+                        name.as_ptr(),
+                        name.len(),
                         send,
                     )
                 }
@@ -274,6 +318,10 @@ mod native {
                     changed = rx.changed() => if changed.is_err() { return Ok(Outcome::Cancelled) },
                     _ = cx.background_executor().timer(Duration::from_millis(300)) => {
                         if !valid(cx) { return Ok(Outcome::Cancelled); }
+                        if target.is_some() && !return_current() {
+                            target = None;
+                            unsafe { ec_rules_disable_paste(lease) };
+                        }
                         continue;
                     }
                 }
@@ -344,6 +392,37 @@ mod native {
                             ready = result.ok().map(|data| (pick, data));
                         }
                     }
+                    Event::Paste(pick) => {
+                        let preview = consume(&mut ready, pick).ok_or_else(unavailable)?;
+                        let token = target.ok_or_else(paste_expired)?.token();
+                        let confirmed = |leave| unsafe {
+                            ec_rules_paste_confirmed(lease, pick.row, pick.serial, token, leave)
+                        };
+                        if !return_current() || !confirmed(false) {
+                            return Err(paste_expired());
+                        }
+                        let worker = host.clone();
+                        let plan = cx
+                            .background_executor()
+                            .spawn(async move { worker.macos_prepare_text_paste(preview) })
+                            .await?;
+                        if !valid(cx) || !return_current() || !confirmed(true) {
+                            return Err(paste_expired());
+                        }
+                        // Closing a sheet restores the parent's key status asynchronously.
+                        // Do not activate another app during this transition.
+                        drop(owner);
+                        for _ in 0..75 {
+                            gpui::Timer::after(Duration::from_millis(20)).await;
+                            if !valid(cx) || !return_current() {
+                                return Err(paste_expired());
+                            }
+                            if unsafe { ec_return_rules_restored(token) } {
+                                return Ok(Outcome::Paste(plan));
+                            }
+                        }
+                        return Err(paste_expired());
+                    }
                     Event::Copy(pick) => {
                         let preview = consume(&mut ready, pick).ok_or_else(unavailable)?;
                         if !unsafe { ec_rules_confirmed(lease, pick.row, pick.serial) } {
@@ -400,6 +479,17 @@ mod tests {
         }
         assert!(rules(&json!({"actions":[]})).is_err());
         assert!(labels(&[]).is_none());
+    }
+
+    #[test]
+    fn macos_text_tools_return_requires_the_same_live_target_and_idle_output() {
+        let target = (54, "Notes");
+        assert!(same_return(Some(&target), Some(&target), true));
+        assert!(!same_return(Some(&target), Some(&(55, "Notes")), true));
+        assert!(!same_return(Some(&target), Some(&target), false));
+        assert!(!same_return(Some(&target), None, true));
+        assert!(!same_return(None, Some(&target), true));
+        assert!(!same_return::<u64>(None, None, true));
     }
 
     #[test]

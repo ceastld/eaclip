@@ -43,7 +43,8 @@ static RSPinSpan *span(NSRange range, CGRect box) {
 @property(nonatomic,strong) NSMutableIndexSet *checked;
 @property(nonatomic) NSUInteger anchor;
 @property(nonatomic) NSRange selected;
-@property(nonatomic) BOOL reviewing, incomplete;
+@property(nonatomic) BOOL reviewing;
+@property(nonatomic,readwrite) BOOL incomplete;
 @end
 
 @implementation RSPinReading
@@ -74,6 +75,7 @@ static RSPinSpan *span(NSRange range, CGRect box) {
     [self.checked removeAllIndexes];
 }
 - (NSUInteger)kindAt:(NSUInteger)i { return i < self.matches.count ? self.matches[i].kind : 0; }
+- (CGRect)boxAt:(NSUInteger)i { return i < self.matches.count ? self.matches[i].box : CGRectZero; }
 - (BOOL)isChecked:(NSUInteger)i { return [self.checked containsIndex:i]; }
 - (void)toggleAt:(NSUInteger)i {
     if (!self.reviewing || i >= self.matches.count) return;
@@ -149,7 +151,7 @@ static RSPinSpan *span(NSRange range, CGRect box) {
 // Accurate Vision commonly returns the same box for each character of a
 // word. Coalesce those boxes. A missing glyph box falls back to the line for
 // selection only; a privacy match always needs its own measured range.
-static void addLine(RSPinReading *out, VNRecognizedText *line, CGRect bounds, NSUInteger base, CGSize size) {
+static void addLine(RSPinReading *out, VNRecognizedText *line, CGRect bounds, NSUInteger base) {
     NSString *text = line.string;
     NSUInteger start = out.words.count;
     NSCharacterSet *space = NSCharacterSet.whitespaceAndNewlineCharacterSet;
@@ -169,6 +171,10 @@ static void addLine(RSPinReading *out, VNRecognizedText *line, CGRect bounds, NS
             out.words.lastObject.range = NSUnionRange(out.words.lastObject.range,range);
         else [out.words addObject:span(range,box)];
     }
+}
+
+static void addMatches(RSPinReading *out, NSString *text, NSUInteger base, CGSize size,
+                       CGRect (^measure)(NSRange)) {
     if (out.incomplete) return;
     NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
     RSPinMatch found[RSMaxPinMatches];
@@ -177,8 +183,7 @@ static void addLine(RSPinReading *out, VNRecognizedText *line, CGRect bounds, NS
     for (int i=0; i<count; ++i) {
         NSRange range = NSMakeRange(found[i].start,found[i].length);
         if (!range.length || NSMaxRange(range)>text.length) { out.incomplete = YES; return; }
-        VNRectangleObservation *candidate = [line boundingBoxForRange:range error:NULL];
-        CGRect box = candidate ? validBox(candidate.boundingBox) : CGRectZero;
+        CGRect box = validBox(measure(range));
         if (CGRectIsEmpty(box)) { out.incomplete = YES; return; }
         range.location += base;
         CGFloat pad = MAX(2,box.size.height*size.height*.12);
@@ -188,12 +193,13 @@ static void addLine(RSPinReading *out, VNRecognizedText *line, CGRect bounds, NS
     }
 }
 
-RSPinReading *rsPinRead(CGImageRef image, VNRecognizeTextRequest *request) {
+static RSPinReading *readImage(CGImageRef image, VNRecognizeTextRequest *request, BOOL sensitiveOnly) {
     if (!image || !request || NSThread.isMainThread) return nil;
     VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
     if (![handler performRequests:@[request] error:NULL] || request.results.count > 4096) return nil;
     RSPinReading *out = [RSPinReading new];
-    NSMutableString *body = [NSMutableString string];
+    NSMutableString *body = sensitiveOnly ? nil : [NSMutableString string];
+    NSUInteger length = 0;
     CGSize size = CGSizeMake(CGImageGetWidth(image),CGImageGetHeight(image));
     for (VNRecognizedTextObservation *observation in request.results) {
         @autoreleasepool {
@@ -201,15 +207,42 @@ RSPinReading *rsPinRead(CGImageRef image, VNRecognizeTextRequest *request) {
             if (!line.string.length) continue;
             CGRect box = validBox(observation.boundingBox);
             if (CGRectIsEmpty(box)) return nil;
-            if (body.length) [body appendString:@"\n"];
-            if (body.length + line.string.length > RSMaxPinCharacters) return nil;
-            addLine(out,line,box,body.length,size);
+            if (length) { ++length; [body appendString:@"\n"]; }
+            if (length + line.string.length > RSMaxPinCharacters) return nil;
+            if (!sensitiveOnly) addLine(out,line,box,length);
+            addMatches(out,line.string,length,size,^CGRect(NSRange range) {
+                VNRectangleObservation *candidate = [line boundingBoxForRange:range error:NULL];
+                return candidate ? candidate.boundingBox : CGRectZero;
+            });
+            if (sensitiveOnly && out.incomplete) return out;
+            length += line.string.length;
             [body appendString:line.string];
         }
     }
     out.text = body;
-    return out.words.count ? out : nil;
+    return sensitiveOnly || out.words.count ? out : nil;
 }
+
+RSPinReading *rsPinRead(CGImageRef image, VNRecognizeTextRequest *request) {
+    return readImage(image,request,NO);
+}
+
+RSPinReading *rsReadSensitive(CGImageRef image, VNRecognizeTextRequest *request) {
+    return readImage(image,request,YES);
+}
+
+#ifdef RUSTSHOT_SMOKE
+// Only Vision's observations are synthetic. Exercise the real Rust matcher,
+// UTF-16 ranges, outward padding and review state without any model or text file.
+RSPinReading *rsSensitiveFixture(NSString *text, CGSize size, NSDictionary<NSValue *, NSValue *> *boxes) {
+    RSPinReading *out = [RSPinReading new];
+    addMatches(out,text,0,size,^CGRect(NSRange range) {
+        NSValue *value = boxes[[NSValue valueWithRange:range]];
+        return value ? value.rectValue : CGRectZero;
+    });
+    return out;
+}
+#endif
 
 // Composite into a new independent sRGB bitmap. Outward rounding and copy
 // blending overwrite every covered pixel, including formerly transparent ones.

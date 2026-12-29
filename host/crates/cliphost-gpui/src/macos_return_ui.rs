@@ -85,6 +85,16 @@ mod native {
     }
 
     impl Selection {
+        pub(crate) fn paste_result(
+            self,
+            host: Arc<HostState>,
+            target: Destination,
+            result: cliphost_core::host::MacListPaste,
+            cx: &mut App,
+        ) -> Result<(), String> {
+            self.paste_with_batch(host, target, true, Some(result), cx)
+        }
+
         pub(crate) fn paste(
             self,
             host: Arc<HostState>,

@@ -11,6 +11,7 @@ extern void *eaclip_list_snapshot(int32_t pid);
 extern void eaclip_queue_release(void *snapshot);
 
 enum { ECExpired, ECOpening, ECChoosing, ECReturning, ECArrived, ECSent };
+enum { RulesOff, RulesOpening, RulesShown, RulesClosing, RulesInvalid };
 typedef void (*ECInvalidate)(uint64_t);
 
 @interface ECListReturn : NSObject
@@ -19,6 +20,9 @@ typedef void (*ECInvalidate)(uint64_t);
 @property(nonatomic) NSTimeInterval deadline;
 @property(nonatomic,strong) NSRunningApplication *app;
 @property(nonatomic,weak) NSWindow *window;
+@property(nonatomic,strong) NSWindow *rules;
+@property(nonatomic) int rulesPhase;
+@property(nonatomic) NSTimeInterval rulesDeadline;
 @property(nonatomic) ECInvalidate invalidate;
 @property(nonatomic) void *receiver;
 @property(nonatomic) int stage;
@@ -58,6 +62,30 @@ static BOOL accepts(ECListReturn *s, NSRunningApplication *app) {
                    [app isEqual:s.app]);
 }
 
+// Permit exactly the sheet registered before beginSheet: and the short
+// transitions between that sheet and its original parent. A different
+// window, nested sheet or unrelated loss of focus retires the receiver.
+static int rulesStep(int phase, BOOL timely, BOOL parentKey, BOOL sheetKey, BOOL attached, BOOL other) {
+    if (other) return RulesInvalid;
+    if (phase == RulesShown) return sheetKey && attached ? RulesShown : RulesInvalid;
+    if (!timely) return RulesInvalid;
+    if (phase == RulesOpening) return sheetKey && attached ? RulesShown : RulesOpening;
+    if (phase == RulesClosing) return parentKey && !attached ? RulesOff : RulesClosing;
+    return RulesInvalid;
+}
+
+static BOOL listKey(ECListReturn *s, NSWindow *window) {
+    if (!window.visible || window.miniaturized || !NSApp.isActive) return NO;
+    NSWindow *key = NSApp.keyWindow, *attached = window.attachedSheet;
+    if (!s.rules) return key == window && !attached;
+    BOOL other = (key && key != window && key != s.rules) ||
+                 (attached && attached != s.rules) || s.rules.attachedSheet != nil;
+    s.rulesPhase = rulesStep(s.rulesPhase, now() < s.rulesDeadline, key == window,
+                             key == s.rules, attached == s.rules, other);
+    if (s.rulesPhase == RulesOff) s.rules = nil;
+    return s.rulesPhase != RulesInvalid;
+}
+
 static void observe(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -74,7 +102,14 @@ static void observe(void) {
         NSNotificationCenter *local = NSNotificationCenter.defaultCenter;
         [local addObserverForName:NSWindowDidResignKeyNotification object:nil
             queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
-                if (current.stage == ECChoosing && current.window == note.object) ec_return_clear();
+                if (current.stage != ECChoosing) return;
+                if ((current.window == note.object && current.rulesPhase != RulesOpening) ||
+                    (current.rules == note.object && current.rulesPhase != RulesClosing)) ec_return_clear();
+            }];
+        [local addObserverForName:NSWindowDidBecomeKeyNotification object:nil
+            queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+                if (current.stage == ECChoosing && current.rules &&
+                    note.object != current.window && note.object != current.rules) ec_return_clear();
             }];
         [local addObserverForName:NSApplicationWillTerminateNotification object:nil
             queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) { ec_return_clear(); }];
@@ -153,8 +188,7 @@ int ec_return_stage(uint64_t token) {
             ECListReturn *s = current;
             NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
             NSWindow *window = s.window;
-            BOOL key = window.visible && !window.miniaturized && NSApp.keyWindow == window &&
-                !window.attachedSheet && NSApp.isActive;
+            BOOL key = listKey(s, window);
             // A foreground transition can briefly have no active application.
             // Only wait through that gap before a handoff, within the deadline.
             BOOL pending = (s.stage == ECOpening || s.stage == ECReturning) &&
@@ -162,6 +196,7 @@ int ec_return_stage(uint64_t token) {
             int next = pending ? s.stage : advance(s.stage,[front isEqual:NSRunningApplication.currentApplication],
                                                     [front isEqual:s.app] && s.app.active,key);
             if (!window || s.app.terminated || !next || now() >= s.deadline || current != s ||
+                (s.rules && !AXIsProcessTrusted()) ||
                 (s.stage < ECSent && NSPasteboard.generalPasteboard.changeCount != s.version)) {
                 ec_return_end(token);
                 return ECExpired;
@@ -173,10 +208,37 @@ int ec_return_stage(uint64_t token) {
     }
 }
 
+// No new AX snapshot or extension of the original 90 second offer.
+bool ec_return_rules_attach(uint64_t token, NSWindow *parent, NSWindow *sheet) {
+    if (!token || !sheet || sheet == parent || ec_return_stage(token) != ECChoosing ||
+        current.window != parent || current.rules || current.rulesDeadline > 0 || !AXIsProcessTrusted()) return false;
+    current.rules = sheet;
+    current.rulesPhase = RulesOpening;
+    current.rulesDeadline = now() + 1.5;
+    return true;
+}
+
+bool ec_return_rules_front(uint64_t token, NSWindow *sheet) {
+    return token && ec_return_stage(token) == ECChoosing && current.rules == sheet &&
+        current.rulesPhase == RulesShown && AXIsProcessTrusted();
+}
+
+bool ec_return_rules_leave(uint64_t token, NSWindow *sheet) {
+    if (!ec_return_rules_front(token, sheet)) return false;
+    current.rulesPhase = RulesClosing;
+    current.rulesDeadline = now() + 1.5;
+    return true;
+}
+
+bool ec_return_rules_restored(uint64_t token) {
+    return token && ec_return_stage(token) == ECChoosing && !current.rules &&
+        current.rulesDeadline > 0 && AXIsProcessTrusted();
+}
+
 // Run after preparation and only on an explicit user choice. Do not force
 // activation, reopen documents or attempt to move the receiver's focus.
 bool ec_return_activate(uint64_t token) {
-    if (ec_return_stage(token) != ECChoosing) return false;
+    if (ec_return_stage(token) != ECChoosing || current.rules || !AXIsProcessTrusted()) return false;
     @try {
         ECListReturn *s = current;
         s.stage = ECReturning;
@@ -222,6 +284,15 @@ static void fixture(uint64_t token) {
 int main(void) {
     @autoreleasepool {
         REQUIRE(ec_return_capture() == 0);
+        REQUIRE(rulesStep(RulesOpening,YES,NO,NO,YES,NO) == RulesOpening);
+        REQUIRE(rulesStep(RulesOpening,YES,NO,YES,YES,NO) == RulesShown);
+        REQUIRE(rulesStep(RulesShown,NO,NO,YES,YES,NO) == RulesShown);
+        REQUIRE(rulesStep(RulesShown,YES,YES,NO,NO,NO) == RulesInvalid);
+        REQUIRE(rulesStep(RulesClosing,YES,NO,YES,NO,NO) == RulesClosing);
+        REQUIRE(rulesStep(RulesClosing,YES,YES,NO,NO,NO) == RulesOff);
+        REQUIRE(rulesStep(RulesClosing,NO,YES,NO,NO,NO) == RulesInvalid);
+        for (int phase=RulesOpening; phase<=RulesClosing; ++phase)
+            REQUIRE(rulesStep(phase,YES,NO,YES,YES,YES) == RulesInvalid);
         fixture(11);
         REQUIRE(!handoff(11));
         REQUIRE(advance(ECOpening,NO,YES,NO) == ECOpening);

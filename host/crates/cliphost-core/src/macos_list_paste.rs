@@ -1,5 +1,6 @@
 //! A list paste belongs to the page and ordered selection accepted before
 //! returning to the original app. It never resolves a new receiver or retries.
+use super::macos_text_actions::MacTextPreview;
 use super::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -105,6 +106,7 @@ impl HostState {
 }
 
 enum Origin {
+    TextResult(Box<MacTextPreview>),
     List {
         _presentation: NativeRevealRequest,
         ticket: NativeClipboardActionRequest,
@@ -119,6 +121,7 @@ enum Origin {
 impl Origin {
     fn current(&self, host: &HostState, inner: &HostInner) -> bool {
         match self {
+            Self::TextResult(preview) => preview.paste_current(host, inner),
             Self::List { ticket, .. } => host
                 .verify_native_clipboard_action_locked(inner, ticket)
                 .is_ok(),
@@ -146,6 +149,29 @@ struct Selection {
 }
 
 impl Selection {
+    fn text_result(
+        host: &HostState,
+        preview: MacTextPreview,
+        deadline: Instant,
+    ) -> Result<(Self, i64), String> {
+        let (ids, favorite, revision, version) = preview.paste_source(host)?;
+        validate_batch(&ids, favorite)?;
+        let (selection, _) = Self::capture_origin(
+            host,
+            &ids,
+            favorite,
+            true,
+            Origin::TextResult(Box::new(preview)),
+            deadline,
+        )?;
+        // Both paths hash the full records, in order, with storage revisions.
+        // Do not promote a row edit that raced the initial preview check.
+        if selection.revision != revision {
+            return Err(retired());
+        }
+        Ok((selection, version))
+    }
+
     fn capture(
         host: &HostState,
         ids: &[String],
@@ -430,6 +456,33 @@ mod native {
     }
 
     impl MacListPaste {
+        pub fn matches_text_result(&self, ids: &[String], favorite: bool, version: i64) -> bool {
+            matches!(self.selection.origin, Origin::TextResult(_))
+                && self.selection.favorite == favorite
+                && self.selection.ids == ids
+                && self.version == version
+        }
+
+        pub(super) fn prepare_text_result(
+            host: &HostState,
+            selection: Selection,
+        ) -> Result<Self, String> {
+            let Origin::TextResult(preview) = &selection.origin else {
+                return Err(retired());
+            };
+            // Never apply automatic standardization, newlines or rich text
+            // to a result the user has already reviewed as plain text.
+            let (payload, version) =
+                crate::clipboard_payload::prepare_reviewed_text(preview.output())?;
+            selection.verify(host)?;
+            Ok(Self {
+                selection,
+                pins: Vec::new(),
+                payload,
+                version,
+            })
+        }
+
         pub fn matches_history(&self, ids: &[String], version: i64) -> bool {
             !self.selection.favorite
                 && !self.selection.plain
@@ -519,6 +572,11 @@ mod native {
             }
             begin()?;
             let operation = host.clipboard_operation.try_lock().ok_or_else(retired)?;
+            let settings = if matches!(selection.origin, Origin::TextResult(_)) {
+                Some(host.settings_operation.try_lock().ok_or_else(retired)?)
+            } else {
+                None
+            };
             let published = payload.write_macos_if_unchanged(version, || {
                 if !gate() {
                     return Err(retired());
@@ -535,6 +593,7 @@ mod native {
                 return Err(retired());
             }
             target(published, true, &gate)?;
+            drop(settings);
             drop(operation);
             for id in &selection.ids {
                 if selection.favorite {
@@ -558,6 +617,24 @@ mod native {
     }
 
     impl HostState {
+        pub fn macos_prepare_text_paste(
+            &self,
+            preview: MacTextPreview,
+        ) -> Result<MacListPaste, String> {
+            self.require_external_effects("paste text action result")?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let before = pasteboard_version().ok_or_else(retired)?;
+            let (selection, version) = Selection::text_result(self, preview, deadline)?;
+            if before != version {
+                return Err(retired());
+            }
+            let plan = MacListPaste::prepare_text_result(self, selection)?;
+            if plan.version != version || pasteboard_version() != Some(version) {
+                return Err(retired());
+            }
+            Ok(plan)
+        }
+
         /// A prepared batch owns one reveal hold, which keeps the clipboard
         /// window visible. The normal hide snapshot reports that hold as a
         /// modal. Permit only the caller's hold, never a competing operation.

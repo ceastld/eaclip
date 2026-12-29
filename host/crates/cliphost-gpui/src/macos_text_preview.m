@@ -107,7 +107,7 @@ static NSRange ecFind(NSString *text, NSString *query, NSRange selection, BOOL p
     self.body = text;
     NSSearchField *query = [[NSSearchField alloc] initWithFrame:NSMakeRect(14,462,398,26)];
     query.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
-    query.placeholderString = english ? @"Find in file  ⌘F" : @"在文件中查找  ⌘F";
+    query.placeholderString = english ? @"Find  ⌘F" : @"查找  ⌘F";
     query.sendsWholeSearchString = YES;
     query.maximumRecents = 0;
     query.target = self;

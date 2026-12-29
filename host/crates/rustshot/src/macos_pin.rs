@@ -279,6 +279,9 @@ pub enum ItemAction {
     RevealFolder = 1 << 33,
     ExportFavorites = 1 << 34,
     PreviewFiles = 1 << 35,
+    Measure = 1 << 36,
+    Barcode = 1 << 37,
+    ImageMenuSettings = 1 << 38,
 }
 
 fn menu_mask(actions: &[ItemAction]) -> u64 {
@@ -299,6 +302,8 @@ where
         actions,
         &[
             Inspect,
+            Measure,
+            Barcode,
             SplitImage,
             Recognize,
             CopyGif,
@@ -373,6 +378,13 @@ mod tests {
         let export = 1u64 << 34;
         assert_eq!(menu_choice(&choices, export), None);
         assert_eq!(menu_mask(&[ExportFavorites]), export);
+        let tools = [Measure, Barcode, ImageMenuSettings];
+        for (index, choice) in tools.into_iter().enumerate() {
+            let tag = 1u64 << (36 + index);
+            assert_eq!(menu_choice(&tools, tag), Some(choice));
+            assert_eq!(menu_choice(&choices, tag), None);
+            assert_eq!(menu_choice(&tools, tag | 1), None);
+        }
         assert_eq!(
             menu_choice(&[ExportFavorites], export),
             Some(ExportFavorites)

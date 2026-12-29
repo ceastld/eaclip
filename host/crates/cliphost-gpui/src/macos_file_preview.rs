@@ -320,6 +320,11 @@ mod ui {
     }
 }
 
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+pub(crate) fn show_read_only_text(title: &str, text: String) -> Result<(), String> {
+    ui::Loaded::Text(title.to_owned(), text).open()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

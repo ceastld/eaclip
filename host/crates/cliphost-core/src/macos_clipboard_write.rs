@@ -136,6 +136,21 @@ pub(super) fn prepare_text(text: &str) -> Result<PreparedClipboard, String> {
     prepare_text_and_files(text, &[])
 }
 
+/// A reviewed result is already final, including spacing and line endings.
+/// Only this one plain representation belongs on the board.
+pub(crate) fn prepare_reviewed_text(text: &str) -> Result<(PreparedClipboard, i64), String> {
+    if text.is_empty() || text.contains('\0') || text.len() > crate::text_actions::macos::LIMIT {
+        return Err(UNSUPPORTED.into());
+    }
+    #[cfg(not(test))]
+    if pasteboard_version().is_none() {
+        return Err(UNSUPPORTED.into());
+    }
+    let payload = prepare_on_board(Board::new(), || Ok(vec![vec![(TEXT, text.as_bytes().to_vec())]]))?;
+    let version = payload.macos.as_ref().ok_or(UNSUPPORTED)?.version;
+    Ok((payload, version))
+}
+
 fn append_files(
     items: &mut Vec<Item>,
     paths: &[String],
@@ -529,6 +544,22 @@ mod tests {
         let mut record = ClipRecord::new_text(text, "fixture");
         record.kind = kind;
         record
+    }
+
+    #[test]
+    fn macos_text_action_paste_private_board_keeps_exact_plain_result() {
+        let result = "  <b>原文</b>\n🧭\r\n end  ";
+        let (payload, version) = prepare_reviewed_text(result).unwrap();
+        let prepared = payload.macos.unwrap();
+        assert_eq!(prepared.items.len(), 1);
+        assert_eq!(prepared.items[0].len(), 1);
+        assert!(prepared.write_queue(version + (1_i64 << 32), || panic!()).is_err());
+        prepared.write_queue(version, || Ok(())).unwrap();
+        expect(&prepared, 0, TEXT, result.as_bytes());
+        expect(&prepared, 0, HTML, b"");
+        expect(&prepared, 0, RTF, b"");
+        assert!(prepare_reviewed_text("").is_err());
+        assert!(prepare_reviewed_text("x\0y").is_err());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Mac text actions are pure until the user explicitly copies the preview.
+//! Mac text actions are pure until an explicit copy or paste of the preview.
 //! The manager uses the existing positional IDs and token-checked writes.
 use super::*;
 use crate::{text_actions as actions, text_actions::macos as local, text_actions_ui as ui};
@@ -126,11 +126,44 @@ pub struct MacTextPreview {
     rule_id: String,
     rule_token: String,
     version: i64,
+    paste_settings: (bool, bool, bool, u64, u64),
     input: String,
     output: String,
 }
 
 impl MacTextPreview {
+    fn paste_settings(inner: &HostInner) -> (bool, bool, bool, u64, u64) {
+        (
+            inner.config.standard_paste,
+            inner.config.paste_with_new_line,
+            inner.config.plain_text_paste_by_default,
+            inner.fifo_generation,
+            inner.qp.cancel_generation,
+        )
+    }
+
+    pub(super) fn paste_current(&self, host: &HostState, inner: &HostInner) -> bool {
+        self.paste_settings == Self::paste_settings(inner) && self.check(host, inner).is_ok()
+    }
+
+    /// The panel never supplies a result, rule, version or replacement IDs.
+    /// Re-evaluate the checked rule off the UI thread before handing the
+    /// original reveal hold to the one-shot list delivery.
+    pub(super) fn paste_source(
+        &self,
+        host: &HostState,
+    ) -> Result<(Vec<String>, bool, blake3::Hash, i64), String> {
+        if self.output.is_empty() || self.output.contains('\0') || self.version < 0 {
+            return Err(stale());
+        }
+        self.verify(host)?;
+        let action = self.check(host, &host.inner.lock())?.into_owned();
+        if Rule::parse(&action)?.apply(&self.input)? != self.output {
+            return Err(stale());
+        }
+        Ok((self.ids.clone(), self.favorite, self.revision, self.version))
+    }
+
     pub fn input(&self) -> &str {
         &self.input
     }
@@ -234,8 +267,8 @@ impl MacTextPreview {
     fn verify(&self, host: &HostState) -> Result<(), String> {
         let store = host.inner.try_lock().ok_or_else(stale)?.store.clone();
         let db = store.try_lock().ok_or_else(stale)?;
-        let (_, revision) = self.read(&db)?;
-        if revision != self.revision {
+        let (input, revision) = self.read(&db)?;
+        if revision != self.revision || input != self.input {
             return Err(stale());
         }
         // Never wait for the UI lock while holding the store.
@@ -284,7 +317,7 @@ impl HostState {
         Ok(preview)
     }
 
-    fn prepare_macos_text_action(
+    pub(super) fn prepare_macos_text_action(
         &self,
         ids: &[String],
         favorite: bool,
@@ -314,6 +347,7 @@ impl HostState {
             rule_id: rule_id.into(),
             rule_token: rule_token.into(),
             version,
+            paste_settings: MacTextPreview::paste_settings(&self.inner.lock()),
             input: String::new(),
             output: String::new(),
         };
