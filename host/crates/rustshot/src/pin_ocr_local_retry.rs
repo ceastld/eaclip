@@ -328,7 +328,7 @@ impl PinView {
         cx: &Context<Self>,
     ) {
         let Some(fixed) = fixed else { return };
-        if !self.text_mode
+        if !self.text_mode()
             || self.text_source != ocr_clipboard::TextSource::Ocr
             || self.text_selection_source(cx) != fixed.source
             || self.copy_layout_generation == u64::MAX
@@ -373,7 +373,7 @@ impl PinView {
     }
 
     fn pin_local_input_current(&self, cx: &App) -> bool {
-        self.text_mode
+        self.text_mode()
             && self.text_source == ocr_clipboard::TextSource::Ocr
             && self.text_selection_stamp == Some(self.text_selection_source(cx))
             && self.pin_local_ocr.as_ref().is_some_and(|state| {
@@ -468,7 +468,7 @@ impl PinView {
                 })
         });
         let candidate_idle = candidate_capture
-            && self.text_mode
+            && self.text_mode()
             && self.text_source == ocr_clipboard::TextSource::Ocr
             && !self.saving
             && !self.processing
@@ -1787,7 +1787,7 @@ impl PinView {
         w: &Window,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        if !self.text_mode || self.text_source != ocr_clipboard::TextSource::Ocr {
+        if !self.text_mode() || self.text_source != ocr_clipboard::TextSource::Ocr {
             return None;
         }
         if let Some(candidate) = self.render_pin_local_candidate(w, cx) {

@@ -101,8 +101,7 @@ impl PinView {
                 return Ok(());
             }
             self.cancel_drag(w);
-            self.clear_text_selection();
-            self.text_mode = false;
+            self.exit_text_mode();
             self.end_color_pick(cx);
             self.status.clear();
             self.ensure_canvas(w, cx)?;

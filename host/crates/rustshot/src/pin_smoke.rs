@@ -128,7 +128,7 @@ pub fn schedule(cx: &mut App, errors: Rc<RefCell<Option<String>>>) {
    println!("{{\"test\":\"native_pin_duplicate_shared_pixels_hide_show_clickthrough_recover\",\"ok\":true}}");
    action!(PinAction::Ocr);idle(pin,cx).await?;wait!();
    // 字符级拖选从首词左端到末词右端；中心到中心只代表部分文字。
-   let selection=pin.update(cx,|v,_,_|->Result<_>{let text=v.text.as_ref().ok_or("OCR 未返回文字")?;if !text.text.contains("2026")||text.words.len()<2||!v.text_mode{return Err("贴图本机 OCR 未识别合成文字".into());}let a=text.words.first().unwrap().rect;let b=text.words.last().unwrap().rect;Ok(((a.x+1,a.y+a.height/2),(b.x+b.width.saturating_sub(1),b.y+b.height/2)))}).map_err(|e|e.to_string())??;
+   let selection=pin.update(cx,|v,_,_|->Result<_>{let text=v.text.as_ref().ok_or("OCR 未返回文字")?;if !text.text.contains("2026")||text.words.len()<2||!v.text_mode(){return Err("贴图本机 OCR 未识别合成文字".into());}let a=text.words.first().unwrap().rect;let b=text.words.last().unwrap().rect;Ok(((a.x+1,a.y+a.height/2),(b.x+b.width.saturating_sub(1),b.y+b.height/2)))}).map_err(|e|e.to_string())??;
    input.stroke(&[selection.0,selection.1])?;wait!();if !pin.update(cx,|v,_,_|v.selected_text().is_some_and(|s|s.contains("2026"))).map_err(|e|e.to_string())?{return Err("贴图文字拖选失败".into());}
    action!(PinAction::Text);action!(PinAction::Edit);wait!();
    let editors=cx.update(|cx|cx.windows().into_iter().filter_map(|h|h.downcast::<crate::capture_view::CaptureView>()).collect::<Vec<_>>()).map_err(|e|e.to_string())?;
@@ -144,9 +144,9 @@ pub fn schedule(cx: &mut App, errors: Rc<RefCell<Option<String>>>) {
    input.stroke(&[selection.0,selection.1])?;wait!();
    if !pin.update(cx,|v,_,_|v.selected_text().is_some()).map_err(|e|e.to_string())?{return Err("模式切换验证未建立文字选择".into());}
    action!(PinAction::Color);
-   if !pin.update(cx,|v,_,_|v.color_pick&&!v.text_mode&&v.selected_text().is_none()).map_err(|e|e.to_string())?{return Err("取色模式保留了文字选择".into());}
+   if !pin.update(cx,|v,_,_|v.color_pick&&!v.text_mode()&&v.selected_text().is_none()).map_err(|e|e.to_string())?{return Err("取色模式保留了文字选择".into());}
    action!(PinAction::Ocr);idle(pin,cx).await?;
-   if !pin.update(cx,|v,_,_|v.text_mode&&!v.color_pick).map_err(|e|e.to_string())?{return Err("选字和取色模式同时激活".into());}
+   if !pin.update(cx,|v,_,_|v.text_mode()&&!v.color_pick).map_err(|e|e.to_string())?{return Err("选字和取色模式同时激活".into());}
    println!("{{\"test\":\"native_pin_reset_reuses_source_and_exclusive_selection_modes\",\"ok\":true}}");
    action!(PinAction::Gray);idle(pin,cx).await?;action!(PinAction::Zoom(1.5));wait!();
    let expected=pin.update(cx,|v,w,_|->Result<_>{Ok((v.pixels(),v.state.clone(),native::rect(hwnd(w))?))}).map_err(|e|e.to_string())??;

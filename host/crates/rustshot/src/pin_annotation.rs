@@ -727,9 +727,8 @@ impl PinView {
             return;
         }
         if matches!(a, Action::Tool(_)) {
-            self.text_mode = false;
+            self.exit_text_mode();
             self.end_color_pick(cx);
-            self.clear_text_selection();
         }
         if let Some(c) = &self.canvas {
             let changed = c.update(cx, |v, cx| {
