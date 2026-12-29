@@ -372,11 +372,68 @@ fn macos_finder_routes_record_only_to_reveal_with_literal_paths() {
     for malformed in [
         json!({"path":file,"target":"file"}),
         json!({"id":row.id,"path":file,"target":"file"}),
-        json!({"id":row.id,"target":"folder"}),
+        json!({"id":row.id,"path":file,"target":"folder"}),
+        json!({"id":row.id,"target":"open"}),
         json!({"ids":[row.id],"target":"file"}),
     ] {
         assert!(Source::history(&malformed).is_err());
     }
+}
+
+#[test]
+fn macos_finder_opens_only_the_first_checked_parent_and_rejects_replacements() {
+    let (root, host) = fixture();
+    let folder = root.path().join("资料 # $x");
+    fs::create_dir(&folder).unwrap();
+    let file = folder.join("-a.command");
+    fs::write(&file, b"original").unwrap();
+    let other = root.path().join("second");
+    fs::write(&other, b"item").unwrap();
+    let row = files(&host, vec![path_str(&file), path_str(&other)]);
+    let params = json!({"id":row.id,"target":"folder"});
+    let page = host.capture_native_clipboard_action(None).unwrap();
+    let ticket = host.capture_macos_menu_reveal(page).unwrap();
+    assert!(host.reveal_item_native(&params, &ticket).is_err());
+    host.reveal_with_finder(
+        Source::history(&params).unwrap(),
+        &ticket,
+        || {},
+        |command| {
+            assert_eq!(command.get_program(), OsStr::new("/usr/bin/open"));
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                [
+                    OsStr::new("-b"),
+                    OsStr::new("com.apple.finder"),
+                    folder.as_os_str()
+                ]
+            );
+            Ok(())
+        },
+    )
+    .unwrap();
+    // Preserve the same file identity across a parent replacement.
+    let moved = root.path().join("before");
+    assert!(host
+        .reveal_with_finder(
+            Source::history(&params).unwrap(),
+            &ticket,
+            || {
+                fs::rename(&folder, &moved).unwrap();
+                fs::create_dir(&folder).unwrap();
+                fs::hard_link(moved.join("-a.command"), &file).unwrap();
+            },
+            reject,
+        )
+        .is_err());
+    let package = root.path().join("Example.App");
+    fs::create_dir(&package).unwrap();
+    let child = package.join("Contents");
+    fs::create_dir(&child).unwrap();
+    let nested = files(&host, vec![path_str(&child)]);
+    assert!(host
+        .reveal_with_finder(Source::ContainingFolder(&nested.id), &ticket, || {}, reject)
+        .is_err());
 }
 
 #[test]
@@ -447,6 +504,9 @@ fn macos_finder_never_reveals_partial_or_nonlocal_records() {
         "-a".into(),
     ] {
         let row = files(&host, vec![path_str(&good), invalid]);
+        assert!(host
+            .reveal_with_finder(Source::ContainingFolder(&row.id), &request, || {}, reject)
+            .is_err());
         assert!(host
             .reveal_with_finder(Source::History(&row.id), &request, || {}, reject)
             .is_err());

@@ -69,6 +69,45 @@ void eaclip_settings_running_apps(void *context,
     }
 }
 
+// The list filter follows the last external app, even when clipboard capture
+// is paused. No window titles, pasteboard, Accessibility or executable paths.
+typedef void (*EaForegroundCallback)(uint32_t, const uint8_t *, size_t, const uint8_t *, size_t);
+static id activationObserver;
+static EaForegroundCallback foregroundCallback;
+
+static void notifyExternalApp(NSRunningApplication *app) {
+    @try {
+        if (!foregroundCallback || !app || app.terminated || app.processIdentifier <= 0 ||
+            app.processIdentifier == NSProcessInfo.processInfo.processIdentifier ||
+            app.activationPolicy == NSApplicationActivationPolicyProhibited) return;
+        NSString *name = app.localizedName;
+        NSString *identifier = app.bundleIdentifier;
+        NSData *label = name.length <= 1024 ? [name dataUsingEncoding:NSUTF8StringEncoding] : nil;
+        NSData *bundle = identifier.length <= 1024 ? [identifier dataUsingEncoding:NSUTF8StringEncoding] : nil;
+        foregroundCallback((uint32_t)app.processIdentifier, label.bytes, label.length, bundle.bytes, bundle.length);
+    } @catch (NSException *exception) {}
+}
+
+void eaclip_observe_foreground(EaForegroundCallback callback) {
+    if (!NSThread.isMainThread) return;
+    @autoreleasepool {
+        foregroundCallback = NULL;
+        @try {
+            NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
+            NSNotificationCenter *center = workspace.notificationCenter;
+            if (activationObserver) [center removeObserver:activationObserver];
+            activationObserver = nil;
+            if (!callback) return;
+            foregroundCallback = callback;
+            activationObserver = [center addObserverForName:NSWorkspaceDidActivateApplicationNotification
+                object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+                    notifyExternalApp(note.userInfo[NSWorkspaceApplicationKey]);
+                }];
+            notifyExternalApp(workspace.frontmostApplication);
+        } @catch (NSException *exception) { foregroundCallback = NULL; }
+    }
+}
+
 #ifdef EACLIP_CEABOX_SMOKE
 // Standalone CI fixture. No desktop capture, clipboard operation or host.
 int main(void) {

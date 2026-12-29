@@ -20,7 +20,7 @@ static const NSInteger closeHit = -2, noHit = -1;
 @property(nonatomic) uint64_t session;
 @property(nonatomic) ECQuickPanelEvent callback;
 @property(nonatomic, copy) NSArray<NSDictionary *> *items;
-@property(nonatomic) BOOL english, paste, canArm, closeHovered;
+@property(nonatomic) BOOL english, paste, canArm, canDelete, closeHovered;
 @property(nonatomic) NSInteger selected, first, visibleRows, pressed;
 @property(nonatomic) NSPoint hoverAnchor;
 @property(nonatomic) CGFloat scrollRemainder;
@@ -66,7 +66,8 @@ static NSDictionary *readModel(const uint8_t *json, size_t len) {
         ![selected isKindOfClass:NSNumber.class] || isFlag(selected) ||
         !isfinite(selected.doubleValue) || selected.doubleValue < 0 ||
         selected.doubleValue >= items.count || floor(selected.doubleValue) != selected.doubleValue ||
-        (model[@"canArm"] && !isFlag(model[@"canArm"]))) return nil;
+        (model[@"canArm"] && !isFlag(model[@"canArm"])) ||
+        (model[@"canDelete"] && !isFlag(model[@"canDelete"]))) return nil;
     NSArray *types = @[@"text", @"html", @"image", @"link", @"file"];
     for (NSDictionary *item in items) {
         if (![item isKindOfClass:NSDictionary.class] || !isFlag(item[@"pinned"]) ||
@@ -381,8 +382,9 @@ static NSString *kindSymbol(NSString *type) {
         keys = _paste ? (_english ? @"Esc Cancel" : @"Esc 取消") :
                         (_english ? @"Right-click to cancel" : @"右键取消");
     }
-    if (_paste && _canArm) {
-        keys = [keys stringByAppendingString:_english ? @"     F Start paste queue" : @"     按 F 开始连续粘贴"];
+    if (_paste) {
+        if (_canArm) keys = [keys stringByAppendingString:_english ? @"   F Queue" : @"   F 连续粘贴"];
+        if (_canDelete) keys = [keys stringByAppendingString:_english ? @"   D Delete" : @"   D 删除"];
     }
     NSRect leading = NSMakeRect(16, NSMinY(area), narrow ? area.size.width - 32 : 168, narrow ? 30 : 42);
     NSRect trailing = NSMakeRect(narrow ? 16 : 186, NSMinY(area) + (narrow ? 27 : 0),
@@ -579,6 +581,7 @@ bool ec_quick_panel_show(uint64_t session, const uint8_t *json, size_t len,
         view.english = english;
         view.paste = paste;
         view.canArm = paste && [model[@"canArm"] boolValue];
+        view.canDelete = paste && [model[@"canDelete"] boolValue];
         view.visibleRows = rows;
         view.first = first;
         view.selected = selected;
@@ -679,7 +682,7 @@ int main(void) {
             [items addObject:@{@"kind":i == 1 ? @"image" : @"text",
                 @"title":@"示例 🖊", @"pinned":i == 2 ? @YES : @NO, @"preview":@"Hello\n第二行"}];
         }
-        NSDictionary *model = @{@"selected":@2, @"items":items, @"canArm":@YES};
+        NSDictionary *model = @{@"selected":@2, @"items":items, @"canArm":@YES, @"canDelete":@YES};
         testModel = [NSJSONSerialization dataWithJSONObject:model options:0 error:NULL];
         NSData *invalid = [NSJSONSerialization dataWithJSONObject:@{@"selected":@15, @"items":items}
                                                           options:0 error:NULL];
@@ -690,7 +693,7 @@ int main(void) {
         CHECK(view && !activePanel.canBecomeKeyWindow && !activePanel.canBecomeMainWindow);
         CHECK((activePanel.styleMask & NSWindowStyleMaskNonactivatingPanel) && !activePanel.visible);
         CHECK(!ec_quick_panel_contains_pointer(51) && NSApp.keyWindow == key);
-        CHECK(testCount == 0 && view.canArm && view.selected == 2);
+        CHECK(testCount == 0 && view.canArm && view.canDelete && view.selected == 2);
         CHECK(paintFixture(view, NSAppearanceNameAqua));
         CHECK(!ec_quick_panel_select(50, 1) && !ec_quick_panel_select(51, 15));
         CHECK(ec_quick_panel_select(51, 14) && view.first + view.visibleRows == 15);
@@ -737,7 +740,7 @@ int main(void) {
         view.pressed = 2;
         [view releaseAt:fixturePoint([view rowRect:2])];
         CHECK(testCount == 5 && testSession == 51 && testAction == ECQuickPanelConfirm && testIndex == 2);
-        CHECK(surface() && surface() != view && !surface().canArm && !surface().paste);
+        CHECK(surface() && surface() != view && !surface().canArm && !surface().canDelete && !surface().paste);
         ec_quick_panel_close(51);
         CHECK(surface().session == 52 && !ec_quick_panel_select(51, 5));
         [view pointerMoved:fixturePoint([view rowRect:0])];

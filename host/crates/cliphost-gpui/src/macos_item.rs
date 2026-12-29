@@ -130,8 +130,8 @@ fn menu_actions(rows: &[(&str, bool)], favorite: bool) -> Vec<ItemAction> {
             }
             actions.push(Compose);
         }
-        if single && matches!(kind, "ImageClipItem" | "Image" | "FileClipItem" | "File") {
-            actions.push(Reveal);
+        if matches!(kind, "ImageClipItem" | "Image" | "FileClipItem" | "File") {
+            actions.extend([Reveal, RevealFolder]);
         }
         if single {
             actions.push(Edit);
@@ -423,7 +423,11 @@ impl ClipboardPreview {
                 .filter(|row| selected.contains(&row.item.id))
                 .map(|row| &row.item);
             let mut return_rows = Vec::with_capacity(ids.len().min(50));
+            let mut first = None;
             for row in items {
+                if ids.first() == Some(&row.id) {
+                    first = Some(rows.len());
+                }
                 rows.push((row.kind.as_str(), row.is_top));
                 if ids.len() <= 50 {
                     return_rows.push((
@@ -437,6 +441,9 @@ impl ClipboardPreview {
             if rows.len() != ids.len() {
                 return None;
             }
+            // Finder acts on the first selected ID, not necessarily the first
+            // visible row or the row that was right-clicked.
+            rows.swap(0, first?);
             return_mode = Mode::for_items(false, return_rows);
             let mut actions = menu_actions(&rows, false);
             if ids.len() == 1 {
@@ -727,7 +734,22 @@ impl ClipboardPreview {
                     ItemAction::FavoriteTo => this.open_favorite_save(item.ids, cx),
                     ItemAction::SplitLines => this.macos_split_lines(item.id, request, cx),
                     ItemAction::SplitFiles => this.run_menu_action("split-files", item.ids, cx),
-                    ItemAction::Reveal => this.run_menu_action("reveal-file", item.ids, cx),
+                    ItemAction::Reveal | ItemAction::RevealFolder => {
+                        let Some(id) = item.ids.into_iter().next() else {
+                            return;
+                        };
+                        let target = if action == ItemAction::Reveal {
+                            "file"
+                        } else {
+                            "folder"
+                        };
+                        match host.capture_macos_menu_reveal(request) {
+                            Ok(ticket) => this.run_host(false, None, cx, move |host| {
+                                host.reveal_item_native(&json!({"id":id,"target":target}), &ticket)
+                            }),
+                            Err(error) => this.show_notice(error, cx),
+                        }
+                    }
                     ItemAction::Compose
                     | ItemAction::ExportPdf
                     | ItemAction::ExportBatch
@@ -927,8 +949,23 @@ mod tests {
         assert_eq!(
             menu_actions(&[image], false),
             [
-                Copy, PasteQueue, CopyGif, Pin, Annotate, Recognize, Adjust, Inspect, SplitImage,
-                ExportPdf, Reveal, Edit, Favorite, FavoriteTo, Unpin, Delete
+                Copy,
+                PasteQueue,
+                CopyGif,
+                Pin,
+                Annotate,
+                Recognize,
+                Adjust,
+                Inspect,
+                SplitImage,
+                ExportPdf,
+                Reveal,
+                RevealFolder,
+                Edit,
+                Favorite,
+                FavoriteTo,
+                Unpin,
+                Delete
             ]
         );
         assert_eq!(
@@ -951,6 +988,8 @@ mod tests {
                 Copy,
                 CopyReversed,
                 PasteQueue,
+                Reveal,
+                RevealFolder,
                 Favorite,
                 FavoriteTo,
                 ToggleTop,
@@ -1105,7 +1144,7 @@ mod tests {
     }
 
     #[test]
-    fn compose_requires_images_and_finder_requires_a_single_record() {
+    fn macos_finder_uses_the_first_selected_record_even_for_mixed_batches() {
         use ItemAction::*;
         let image = ("ImageClipItem", false);
         let files = ("FileClipItem", false);
@@ -1119,11 +1158,15 @@ mod tests {
         ] {
             assert!(!menu_actions(&rows, false).contains(&Compose));
         }
-        for row in [image, files] {
-            assert!(menu_actions(&[row], false).contains(&Reveal));
+        for action in [Reveal, RevealFolder] {
+            for row in [image, files] {
+                assert!(menu_actions(&[row], false).contains(&action));
+                assert!(menu_actions(&[row, text], false).contains(&action));
+                assert!(!menu_actions(&[text, row], false).contains(&action));
+                assert!(!menu_actions(&[row], true).contains(&action));
+            }
+            assert!(!menu_actions(&[text], false).contains(&action));
         }
-        assert!(!menu_actions(&[files, image], false).contains(&Reveal));
-        assert!(!menu_actions(&[text], false).contains(&Reveal));
     }
 
     #[test]

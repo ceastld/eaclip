@@ -193,6 +193,7 @@ mod native {
         pub deadline: Instant,
         pub mask_sensitive: bool,
         pub can_arm: bool,
+        pub can_delete: bool,
         ticket: Arc<Ticket>,
         order: Vec<FifoCandidate>,
         entries: Vec<macos_fifo::Entry>,
@@ -331,6 +332,7 @@ mod native {
                 deadline,
                 mask_sensitive: ticket.mask_sensitive,
                 can_arm: ticket.config.enable_fifo_shortcut,
+                can_delete: ticket.config.enable_delete_shortcut,
                 ticket,
                 order: Vec::with_capacity(list.len()),
                 entries: Vec::with_capacity(list.len()),
@@ -396,6 +398,16 @@ mod native {
             session.claim(self, index, false)?;
             self.require_external_effects("arm Mac quick paste")?;
             session.arm(self, index, pasteboard_version)
+        }
+
+        pub fn macos_quick_delete(
+            &self,
+            session: &MacQuickSession,
+            index: usize,
+            received: Instant,
+        ) -> Result<(), String> {
+            self.require_external_effects("delete from Mac quick paste")?;
+            session.delete(self, index, received, pasteboard_version)
         }
     }
 
@@ -521,6 +533,53 @@ mod native {
             Ok(())
         }
 
+        // D consumes this chooser just like a copy or paste. Never delete by
+        // the position of a row in a freshly loaded list.
+        fn delete(
+            &self,
+            host: &HostState,
+            index: usize,
+            received: Instant,
+            board: impl Fn() -> Option<i64>,
+        ) -> Result<(), String> {
+            self.claim(host, index, false)?;
+            if !self.ticket.config.enable_delete_shortcut || board() != Some(self.ticket.version) {
+                return Err(RETIRED.into());
+            }
+            let id = &self.order[index].id;
+            let store = host.store();
+            // Never hold the host lock while waiting for a writer. The final
+            // gate can still roll back a stale or cancelled gesture.
+            let current = || {
+                board() == Some(self.ticket.version)
+                    && received.elapsed() <= Duration::from_millis(500)
+                    && host.inner.try_lock().is_some_and(|inner| {
+                        Arc::ptr_eq(&store, &inner.store)
+                            && inner.qp_config.enable_delete_shortcut
+                            && self.valid(&inner, index)
+                    })
+            };
+            let deleted = store
+                .try_lock()
+                .ok_or(BUSY)?
+                .delete_clip_if_current(
+                    id,
+                    |item| self.entries[index].check(item).is_ok(),
+                    current,
+                )
+                .map_err(|_| CHANGED)?;
+            if !deleted {
+                return Err(RETIRED.into());
+            }
+            let mut inner = host.inner.lock();
+            if std::ptr::eq(inner.macos_quick.as_ptr(), self.ticket.as_ref()) {
+                inner.qp.remembered = None;
+            }
+            drop(inner);
+            host.emit_clip_changed(&[], std::slice::from_ref(id));
+            Ok(())
+        }
+
         fn arm(&self, host: &HostState, index: usize, board: impl Fn() -> Option<i64>) -> Result<(), String> {
             let cfg = &self.ticket.config;
             self.check(host, index)?;
@@ -637,6 +696,50 @@ mod native {
             assert_eq!(fourth.rows.len(), 2);
             assert!(host.macos_quick_commit(&fourth, 0, None, Instant::now()).is_err());
             assert!(fourth.claim(&host, 0, false).is_err());
+        }
+
+        #[test]
+        fn macos_quick_delete_consumes_only_the_visible_original_revision() {
+            let (_root, host) = fixture();
+            let items = samples(2);
+            for item in &items {
+                host.store().lock().insert_clip(item, true).unwrap();
+            }
+            for case in 0..9 {
+                host.inner.lock().qp_config.enable_delete_shortcut = case != 0;
+                let session = open(&host, VERSION);
+                assert_eq!(session.can_delete, case != 0);
+                let id = &session.order[1].id;
+                let mut board = VERSION;
+                let mut received = Instant::now();
+                match case {
+                    0 => host.inner.lock().qp_config.enable_delete_shortcut = true,
+                    1 => host.inner.lock().qp_config.enable_delete_shortcut = false,
+                    2 => board += 1,
+                    3 => received -= Duration::from_secs(1),
+                    4 => session.ticket.cancelled.store(true, Ordering::Release),
+                    5 => {
+                        host.inner.lock().deferred_hidden.lock().insert(id.clone());
+                    }
+                    6 => {
+                        let mut item = host.store().lock().get_clip(id).unwrap();
+                        item.is_top = !item.is_top;
+                        host.store().lock().save_clip(&item).unwrap();
+                    }
+                    _ => {}
+                }
+                let reads = std::cell::Cell::new(0);
+                let result = session.delete(&host, 1, received, || {
+                    reads.set(reads.get() + 1);
+                    Some(if case == 7 && reads.get() > 1 { board + 1 } else { board })
+                });
+                assert_eq!(result.is_ok(), case == 8, "case {case}");
+                assert!(session.claim(&host, 1, true).is_err());
+                assert!(host.store().lock().get_clip(&session.order[0].id).is_ok());
+                assert_eq!(host.store().lock().get_clip(id).is_ok(), case != 8);
+                host.inner.lock().deferred_hidden.lock().remove(id);
+            }
+            assert_eq!(open(&host, VERSION).rows.len(), 1);
         }
 
         #[test]

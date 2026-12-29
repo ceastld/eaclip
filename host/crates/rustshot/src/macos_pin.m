@@ -47,7 +47,7 @@ static NSRect fittedFrame(NSSize natural, CGFloat zoom, NSPoint center, NSRect w
 }
 
 // Compact mode only changes display geometry. Copies, saves, the session
-// snapshot and the undo slot keep the original pixels and expanded scale.
+// snapshot and the edit history keep the original pixels and expanded scale.
 static NSRect pinFrame(NSSize natural, CGFloat zoom, NSPoint center, NSRect work, BOOL compact) {
     if (compact) zoom = MIN(zoom * .6, MIN(158 / natural.width, 110 / natural.height));
     return fittedFrame(natural,zoom,center,work);
@@ -221,7 +221,7 @@ static NSRect batchFrame(NSRect work, NSUInteger index, NSUInteger count, NSSize
 }
 
 typedef NS_ENUM(NSInteger, RSPinOperation) {
-    RSNone, RSCrop, RSPick, RSRight, RSLeft, RSMirrorX, RSMirrorY, RSUndo, RSReadText, RSRedact
+    RSNone, RSCrop, RSPick, RSRight, RSLeft, RSMirrorX, RSMirrorY, RSUndo, RSReadText, RSRedact, RSRedo
 };
 
 typedef NS_ENUM(NSInteger, RSTextOutput) { RSTextCopyImage, RSTextSaveImage, RSTextQuickImage };
@@ -244,7 +244,7 @@ static CGContextRef pinBitmap(size_t w, size_t h, void *pixels) {
 }
 
 // Always create independent pixels. A sub-image retaining the source bitmap
-// would keep cropped material resident after the next undo slot is replaced.
+// would keep cropped material resident even after its history entry expires.
 static CGImageRef transformPin(CGImageRef image, RSPinOperation op, CGRect crop) CF_RETURNS_RETAINED;
 static CGImageRef transformPin(CGImageRef image, RSPinOperation op, CGRect crop) {
     if (!image) return NULL;
@@ -289,7 +289,7 @@ static NSString *pinHex(CGImageRef image, size_t x, size_t y) {
 }
 
 @class RSPinPanel, RSSessionPin;
-// One immutable content snapshot. Never retain a window, its undo slot or OCR.
+// One immutable content snapshot. Never retain a window, its history or OCR.
 @interface RSClosedSlot : NSObject
 @property(nonatomic,strong) RSSessionPin *pin;
 @property(nonatomic) BOOL restoring, terminating;
@@ -347,11 +347,47 @@ static RSPinShelf *shelf(void) {
     return instance;
 }
 
-// Privacy follows the one-level image history. Undoing a redaction makes
-// the original ineligible again, including after the review UI has closed.
+// The closed-pin and session serializers may inspect only current privacy.
+// Moving through history restores the destination's own protection flag.
 typedef struct { BOOL current, undo; } RSPinPrivacy;
 static RSPinPrivacy pinPrivacyAfter(RSPinPrivacy before, BOOL undo, BOOL redacted) {
     return (RSPinPrivacy){redacted ? NO : (undo ? before.undo : before.current), before.current};
+}
+
+enum { MaxPinSteps = 64, MaxPinHistoryBytes = 64 * 1024 * 1024 };
+
+@interface RSPinStep : NSObject
+@property(nonatomic,copy) NSData *png;
+@property(nonatomic,copy) NSString *text;
+@property(nonatomic) BOOL privatePixels;
+@property(nonatomic,readonly) NSUInteger bytes;
+@end
+@implementation RSPinStep
+- (NSUInteger)bytes { return _png.length + _text.length * 2; }
+@end
+
+// Nearest step last on each stack. Only compressed PNG or complete text is
+// retained. No NSImage, OCR objects, views, paths or window layout.
+@interface RSPinHistory : NSObject
+@property(nonatomic,copy) NSArray<RSPinStep *> *past, *future;
+@property(nonatomic) RSPinPrivacy privacy;
+@property(nonatomic) NSUInteger cost;
+@end
+@implementation RSPinHistory
+@end
+
+static RSPinStep *pinHistoryTarget(RSPinHistory *history, RSPinOperation op) {
+    return op == RSUndo ? history.past.lastObject : op == RSRedo ? history.future.lastObject : nil;
+}
+
+static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
+    if (!history) history = [RSPinHistory new];
+    history.privacy = (RSPinPrivacy){YES,YES};
+    // A previously safe crop, or an old redo branch, can contain the same
+    // text the user just marked private. Cancelling review cannot clear it.
+    for (RSPinStep *step in history.past) step.privatePixels = YES;
+    for (RSPinStep *step in history.future) step.privatePixels = YES;
+    return history;
 }
 
 @interface RSPinPanel : NSPanel
@@ -369,12 +405,11 @@ static RSPinPrivacy pinPrivacyAfter(RSPinPrivacy before, BOOL undo, BOOL redacte
 @property(nonatomic) NSInteger pinGroup;
 @property(nonatomic) BOOL working;
 @property(nonatomic) BOOL redacting;
-@property(nonatomic) RSPinPrivacy privacy;
+@property(nonatomic,strong) RSPinHistory *history;
+@property(nonatomic,readonly) RSPinPrivacy privacy;
 @property(nonatomic) BOOL finishingPin;
-@property(nonatomic) NSUInteger textOutputEpoch;
-@property(nonatomic) BOOL redo;
-@property(nonatomic, copy) NSData *previousPNG;
-@property(nonatomic, copy) NSString *previousText;
+@property(nonatomic) NSUInteger contentEpoch;
+- (void)moveHistory:(RSPinOperation)op;
 - (void)transform:(RSPinOperation)op crop:(CGRect)crop;
 - (void)setPlainText:(NSString *)text;
 - (void)refit;
@@ -391,7 +426,7 @@ static RSPinPrivacy pinPrivacyAfter(RSPinPrivacy before, BOOL undo, BOOL redacte
 - (void)quickTextImage:(id)sender;
 - (void)editImage:(id)sender;
 - (void)editText:(id)sender;
-- (void)replaceText:(NSString *)text undo:(BOOL)undo;
+- (void)replaceText:(NSString *)text operation:(RSPinOperation)op;
 - (void)recover:(id)sender;
 - (void)copyContent:(id)sender;
 - (void)toggleVisible:(id)sender;
@@ -506,7 +541,8 @@ static NSDictionary *textStyle(CGFloat size) {
         // Hiding or dismissing the tool can clear its preview without applying
         // masks. Keep those pixels out of recovery even after such a dismissal.
         RSPinPanel *pin = (RSPinPanel *)self.window;
-        pin.privacy = (RSPinPrivacy){YES, YES};
+        ++pin.contentEpoch;
+        pin.history = pinProtectHistory(pin.history);
         [pin concealManagerPreview];
         [shelf() refresh];
     }
@@ -607,10 +643,7 @@ static NSDictionary *textStyle(CGFloat size) {
         }
         BOOL shifted = flags == (NSEventModifierFlagCommand|NSEventModifierFlagShift);
         if ((plain || shifted) && [key isEqual:@"z"]) {
-            if (!event.isARepeat && !pin.locked && shifted == pin.redo) {
-                if (pin.previousPNG) [pin transform:RSUndo crop:CGRectZero];
-                else if (pin.previousText) [pin replaceText:pin.previousText undo:YES];
-            }
+            if (!event.isARepeat && !pin.locked) [pin moveHistory:shifted ? RSRedo : RSUndo];
             return YES;
         }
         if (plain && [key isEqual:@"0"]) { [pin resetZoom:self]; return YES; }
@@ -956,20 +989,27 @@ static NSString *pinTextImageError(void) {
                  @"Could not render the full text. Shorten it, use fewer lines, close other pins or save as TXT.");
 }
 
-static NSUInteger pinTextImageBudget(RSPinShelf *owner) {
-    if (owner.textImageBudget || owner.pending || owner.batchActive) return 0;
-    NSUInteger available = MaxResident - owner.recent.cost;
+static NSUInteger pinAvailable(RSPinShelf *owner, RSPinPanel *replacing) {
+    NSUInteger reserved = owner.recent.cost + owner.textImageBudget;
+    if (reserved >= MaxResident) return 0;
+    NSUInteger available = MaxResident - reserved;
     for (RSPinPanel *pin in owner.pins) {
+        if (pin == replacing) continue;
         if (pin.cost >= available) return 0;
         available -= pin.cost;
     }
-    return MIN(available,(NSUInteger)TextImageBudget);
+    return available;
+}
+
+static NSUInteger pinTextImageBudget(RSPinShelf *owner) {
+    if (owner.textImageBudget || owner.pending || owner.batchActive) return 0;
+    return MIN(pinAvailable(owner,nil),(NSUInteger)TextImageBudget);
 }
 
 static BOOL pinTextOutputCurrent(RSPinShelf *owner, RSPinPanel *pin, NSString *text,
                                  NSUInteger generation, NSUInteger epoch) {
     return pin && pin.working && !pin.finishingPin && !owner.confirming && pin.visible &&
-        owner.generation == generation && !pin.ignoresMouseEvents && pin.textOutputEpoch == epoch &&
+        owner.generation == generation && !pin.ignoresMouseEvents && pin.contentEpoch == epoch &&
         pin.text == text && !pin.picture && !pin.png && ((RSPinCanvas *)pin.contentView).tool == RSNone &&
         [owner.pins containsObject:pin];
 }
@@ -1002,37 +1042,77 @@ static NSString *pinCheckTarget(RSPinPanel *pin, NSImage *expected) {
         canvas.tool != RSNone || canvas.readingRequest != nil || canvas.reading != nil);
 }
 
-// Charge the replacement and exactly one compressed undo slot. The same
-// bounds as decodeBounded keep the new pixels eligible for a later Redo.
-static NSUInteger pinReplacementCost(CGImageRef image, NSUInteger encoded, NSUInteger previous) {
-    if (!image || !encoded || encoded > MaxEncoded || !previous || previous > MaxEncoded) return 0;
-    size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image), stride = CGImageGetBytesPerRow(image);
-    if (!w || !h || w > 32768 || h > 32768 || w > MaxPixels/h ||
-        !stride || stride > (MaxResident-encoded-previous)/h) return 0;
-    return h*stride + encoded + previous;
+// Plan an edit on detached stacks. A failed decode, stale target or budget
+// rejection must not consume an undo step or discard the existing redo branch.
+static RSPinHistory *pinHistoryChange(RSPinHistory *history, RSPinOperation op, RSPinStep *prior,
+                                     NSUInteger live, NSUInteger budget) {
+    if (!live || live >= budget || budget > MaxResident) return nil;
+    NSUInteger limit = MIN(budget-live,(NSUInteger)MaxPinHistoryBytes);
+    if (!prior.bytes || prior.bytes > limit) return nil;
+    RSPinStep *target = pinHistoryTarget(history,op);
+    BOOL moving = op == RSUndo || op == RSRedo;
+    if (moving && !target) return nil;
+    NSMutableArray<RSPinStep *> *past = [history.past mutableCopy] ?: [NSMutableArray array];
+    NSMutableArray<RSPinStep *> *future = moving ? [history.future mutableCopy] : nil;
+    if (!future) future = [NSMutableArray array];
+    if (op == RSUndo) [past removeLastObject];
+    if (op == RSRedo) [future removeLastObject];
+    NSUInteger bytes = prior.bytes;
+    for (RSPinStep *step in past) bytes += step.bytes;
+    for (RSPinStep *step in future) bytes += step.bytes;
+    // Evict from the far ends only. Always retain the immediate inverse
+    // of this change, including when undoing into a much larger raster.
+    while (past.count + future.count >= MaxPinSteps || bytes > limit) {
+        NSMutableArray<RSPinStep *> *trim = past.count >= future.count ? past : future;
+        if (!trim.count) return nil;
+        bytes -= trim.firstObject.bytes;
+        [trim removeObjectAtIndex:0];
+    }
+    RSPinPrivacy privacy = history ? history.privacy : (RSPinPrivacy){NO,NO};
+    prior.privatePixels = privacy.current || op == RSRedact;
+    if (op == RSUndo) [future addObject:prior];
+    else [past addObject:prior];
+    RSPinHistory *next = [RSPinHistory new];
+    next.past = past;
+    next.future = future;
+    next.cost = live + bytes;
+    next.privacy = pinPrivacyAfter((RSPinPrivacy){prior.privatePixels,target.privatePixels},moving,op == RSRedact);
+    return next;
 }
 
-@interface RSPinRasterChange : NSObject
-@property(nonatomic,copy) NSData *png, *previousPNG;
-@property(nonatomic) NSUInteger cost;
-@property(nonatomic) BOOL redo;
-@end
-@implementation RSPinRasterChange
-@end
+static RSPinHistory *pinTextChange(RSPinHistory *history, RSPinOperation op,
+                                  NSString *current, NSString *text, NSUInteger budget) {
+    if (!validPinText(current) || !validPinText(text)) return nil;
+    if (op == RSUndo || op == RSRedo) {
+        if (pinHistoryTarget(history,op).text != text) return nil;
+    } else if ([text isEqualToString:current]) return history;
+    RSPinStep *prior = [RSPinStep new];
+    prior.text = current;
+    return pinHistoryChange(history,op,prior,text.length * 2,budget);
+}
 
-static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData *original,
-                                         BOOL undo, BOOL wasRedo, NSUInteger budget) {
-    NSUInteger cost = pinReplacementCost(image,png.length,original.length);
-    if (!cost || cost > budget) return nil;
-    RSPinRasterChange *change = [RSPinRasterChange new];
-    change.cost = cost;
-    change.png = png;
-    change.previousPNG = original;
-    change.redo = undo && !wasRedo;
-    return change;
+// The current raster is charged separately from the encoded history.
+static NSUInteger pinReplacementCost(CGImageRef image, NSUInteger encoded) {
+    if (!image || !encoded || encoded > MaxEncoded) return 0;
+    size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image), stride = CGImageGetBytesPerRow(image);
+    if (!w || !h || w > 32768 || h > 32768 || w > MaxPixels/h ||
+        !stride || stride > (MaxResident-encoded)/h) return 0;
+    return h*stride + encoded;
+}
+
+static RSPinHistory *pinRasterChange(RSPinHistory *history, RSPinOperation op, CGImageRef image,
+                                    NSData *current, NSData *png, NSUInteger budget) {
+    if (!current.length || current.length > MaxEncoded) return nil;
+    if ((op == RSUndo || op == RSRedo) && pinHistoryTarget(history,op).png != png) return nil;
+    RSPinStep *prior = [RSPinStep new];
+    prior.png = current;
+    return pinHistoryChange(history,op,prior,pinReplacementCost(image,png.length),budget);
 }
 
 @implementation RSPinPanel
+- (RSPinPrivacy)privacy {
+    return self.history ? self.history.privacy : (RSPinPrivacy){NO,NO};
+}
 - (BOOL)canBecomeKeyWindow {
     return (self.picture || self.text) && !self.ignoresMouseEvents && !self.finishingPin;
 }
@@ -1044,7 +1124,7 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
     self.managerTitle.stringValue = @"•••";
 }
 - (void)orderOut:(id)sender {
-    ++self.textOutputEpoch;
+    ++self.contentEpoch;
     [self concealManagerPreview];
     if ([self.contentView isKindOfClass:RSPinCanvas.class]) {
         [(RSPinCanvas *)self.contentView selectTool:RSNone];
@@ -1091,12 +1171,13 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
     [shelf() refresh];
 }
 - (void)toggleLock:(id)sender {
+    if (self.picture) ++self.contentEpoch;
     self.locked = !self.locked;
     self.contentView.needsDisplay = YES;
     [shelf() refresh];
 }
 - (void)togglePassThrough:(id)sender {
-    ++self.textOutputEpoch;
+    ++self.contentEpoch;
     [(RSPinCanvas *)self.contentView selectTool:RSNone];
     self.ignoresMouseEvents = !self.ignoresMouseEvents;
     ((RSPinCanvas *)self.contentView).hovering = NO;
@@ -1127,8 +1208,7 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
     dispatch_block_t finish = ^{ [self close]; };
     [self orderOut:nil];
     [shelf().pins removeObjectIdenticalTo:self];
-    self.previousPNG = nil;
-    self.previousText = nil;
+    self.history = nil;
     // Retain the window through AppKit's current menu or mouse dispatch.
     [shelf() refresh];
     dispatch_async(dispatch_get_main_queue(), finish);
@@ -1161,21 +1241,22 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
     } @catch (NSException *exception) {}
     [shelf() report:label(@"未能复制贴图。", @"Could not copy this pin.")];
 }
-- (NSString *)replaceRaster:(CGImageRef)image png:(NSData *)png undo:(BOOL)undo redacted:(BOOL)redacted {
-    RSPinRasterChange *change = pinRasterChange(image,png,self.png,undo,self.redo,MaxResident);
+- (NSString *)replaceRaster:(CGImageRef)image png:(NSData *)png operation:(RSPinOperation)op {
+    if (op != RSUndo && op != RSRedo && op != RSRedact && [png isEqualToData:self.png]) return nil;
+    RSPinHistory *change = pinRasterChange(self.history,op,image,self.png,png,pinAvailable(shelf(),self));
     if (!change || ![shelf() canReplace:self cost:change.cost])
         return label(@"图片太大，请缩小选区或关闭其他贴图。",@"Reduce the selection or close other pins.");
     NSSize size = NSMakeSize(CGImageGetWidth(image),CGImageGetHeight(image));
     NSImage *picture = [[NSImage alloc] initWithCGImage:image size:size];
     if (!picture) return label(@"无法处理图片。",@"Could not process this image.");
     CGFloat scale = self.natural.width/self.picture.size.width;
-    self.privacy = pinPrivacyAfter(self.privacy, undo, redacted);
-    self.previousPNG = change.previousPNG;
-    self.png = change.png;
+    if (change.privacy.current) [self concealManagerPreview];
+    ++self.contentEpoch;
+    self.history = change;
+    self.png = png;
     self.picture = picture;
     self.natural = NSMakeSize(size.width*scale,size.height*scale);
     self.cost = change.cost;
-    self.redo = change.redo;
     [self refit];
     return nil;
 }
@@ -1192,7 +1273,7 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
         pin.working = YES;
         @try {
             [(RSPinCanvas *)pin.contentView selectTool:RSNone];
-            return [pin replaceRaster:image png:png undo:NO redacted:NO];
+            return [pin replaceRaster:image png:png operation:RSNone];
         } @finally {
             pin.working = NO;
             [shelf() refresh];
@@ -1231,7 +1312,7 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
     }];
     RSQOptions *options = action == RSTextQuickImage ? rsqCurrent() : nil;
     __weak RSPinPanel *weak = self;
-    NSUInteger epoch = ++self.textOutputEpoch, generation = owner.generation;
+    NSUInteger epoch = ++self.contentEpoch, generation = owner.generation;
     BOOL (^current)(void) = ^BOOL {
         return pinTextOutputCurrent(owner,weak,text,generation,epoch);
     };
@@ -1337,7 +1418,7 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
     }];
 }
 - (void)setPlainText:(NSString *)text {
-    ++self.textOutputEpoch;
+    ++self.contentEpoch;
     self.text = text;
     // Bound each layout pass even if the clipboard contains a long document.
     self.preview = text.length <= 2048 ? text :
@@ -1355,16 +1436,15 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
     self.contentView.needsDisplay = YES;
     [shelf() refresh];
 }
-- (void)replaceText:(NSString *)text undo:(BOOL)undo {
+- (void)replaceText:(NSString *)text operation:(RSPinOperation)op {
     if ([text isEqualToString:self.text]) return;
-    NSUInteger cost = (text.length + self.text.length) * 2;
-    if (!validPinText(text) || ![shelf() canReplace:self cost:cost]) {
+    RSPinHistory *change = pinTextChange(self.history,op,self.text,text,pinAvailable(shelf(),self));
+    if (!change || ![shelf() canReplace:self cost:change.cost]) {
         [shelf() report:label(@"文字为空或超过大小限制。", @"Text is empty or too large.")];
         return;
     }
-    self.cost = cost;
-    self.previousText = self.text;
-    self.redo = undo && !self.redo;
+    self.cost = change.cost;
+    self.history = change;
     [self setPlainText:text];
     [self refit];
 }
@@ -1403,8 +1483,16 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
         if (!pin || ![shelf().pins containsObject:pin]) return;
         pin.working = NO;
         pin.contentView.needsDisplay = YES;
-        if (result == NSAlertFirstButtonReturn) [pin replaceText:input.string undo:NO];
+        if (result == NSAlertFirstButtonReturn) [pin replaceText:input.string operation:RSNone];
     }];
+}
+- (void)moveHistory:(RSPinOperation)op {
+    if (self.locked || self.working || self.finishingPin || !self.visible || self.ignoresMouseEvents ||
+        shelf().confirming || ![shelf().pins containsObject:self] ||
+        ((RSPinCanvas *)self.contentView).tool != RSNone) return;
+    RSPinStep *step = pinHistoryTarget(self.history,op);
+    if (self.text && step.text) [self replaceText:step.text operation:op];
+    else if (self.picture && step.png) [self transform:op crop:CGRectZero];
 }
 - (void)transform:(RSPinOperation)op crop:(CGRect)crop {
     if (self.working || shelf().confirming || !self.picture) return;
@@ -1415,16 +1503,25 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
         [shelf() report:label(@"图片处理中，请稍后重试。", @"Images are busy. Try again shortly.")];
         return;
     }
-    // Retain immutable pixels only. A closed window is never resurrected by
-    // the worker. The single compressed undo slot counts toward MaxResident.
-    CGImageRef source = [self.picture CGImageForProposedRect:NULL context:nil hints:nil];
-    if (!source) return;
-    id pixels = CFBridgingRelease(CGImageRetain(source));
-    NSData *undo = op == RSUndo ? self.previousPNG : nil;
+    // A worker gets one immutable input. Leave both history stacks intact
+    // until the complete replacement is decoded and still fits this shelf.
+    BOOL moving = op == RSUndo || op == RSRedo;
+    NSData *restore = pinHistoryTarget(self.history,op).png;
+    NSUInteger epoch = self.contentEpoch, generation = shelf().generation;
+    NSUInteger allowance = pinAvailable(shelf(),self);
+    id pixels = nil;
+    if (moving) {
+        if (!restore || self.locked) return;
+        allowance -= MIN(allowance,self.png.length);
+    } else {
+        CGImageRef source = [self.picture CGImageForProposedRect:NULL context:nil hints:nil];
+        if (!source) return;
+        pixels = CFBridgingRelease(CGImageRetain(source));
+    }
     __weak RSPinPanel *owner = self;
     [canvas selectTool:RSNone];
+    if (moving || op == RSRedact) ++pendingPinEdits;
     if (op == RSRedact) {
-        ++pendingPinEdits;
         self.redacting = YES;
         [shelf() refresh];
     }
@@ -1436,7 +1533,7 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
             NSData *png = nil;
             id result = nil;
             @try {
-                if (undo) result = CFBridgingRelease(decodeImage(undo, NO, &png));
+                if (moving) result = CFBridgingRelease(decodeBounded(restore, NO, &png, allowance));
                 else {
                     CGImageRef processed = op == RSRedact
                         ? rsPinRedact((__bridge CGImageRef)pixels,boxes)
@@ -1446,7 +1543,7 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
                 }
             } @catch (NSException *exception) {}
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (op == RSRedact) --pendingPinEdits;
+                if (moving || op == RSRedact) --pendingPinEdits;
                 shelf().pending -= 1;
                 [shelf() refresh];
                 RSPinPanel *pin = owner;
@@ -1454,12 +1551,15 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
                 pin.working = NO;
                 pin.redacting = NO;
                 pin.contentView.needsDisplay = YES;
+                if (moving && (pin.contentEpoch != epoch || shelf().generation != generation ||
+                    pin.locked || pin.finishingPin || !pin.visible || pin.ignoresMouseEvents ||
+                    shelf().confirming || pinHistoryTarget(pin.history,op).png != restore)) return;
                 CGImageRef image = (__bridge CGImageRef)result;
                 if (!image || !png) {
                     [shelf() report:label(@"无法处理图片。", @"Could not process this image.")];
                     return;
                 }
-                NSString *failure = [pin replaceRaster:image png:png undo:(undo != nil) redacted:(op == RSRedact)];
+                NSString *failure = [pin replaceRaster:image png:png operation:op];
                 if (failure) [shelf() report:failure];
             });
         }
@@ -1469,8 +1569,9 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
     if (self.working) return;
     if (item.tag == RSPick || item.tag == RSCrop)
         [(RSPinCanvas *)self.contentView selectTool:item.tag];
-    else if (self.previousText && item.tag == RSUndo)
-        [self replaceText:self.previousText undo:YES];
+    else if (item.tag == RSUndo || item.tag == RSRedo) {
+        if ([item.representedObject isEqual:@(self.contentEpoch)]) [self moveHistory:item.tag];
+    }
     else [self transform:item.tag crop:CGRectZero];
 }
 - (void)assignGroup:(NSMenuItem *)item {
@@ -1518,11 +1619,17 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
     } else {
         menuAction(menu, label(@"编辑文字…  空格", @"Edit Text…  Space"), self, @selector(editText:)).enabled = !self.working && !self.locked;
     }
-    if (self.previousPNG || self.previousText) {
-        NSString *title = self.redo ? label(@"重做修改", @"Redo Change") : label(@"撤销修改", @"Undo Change");
-        NSMenuItem *undo = menuAction(menu, title, self, @selector(operate:));
-        undo.tag = RSUndo;
-        undo.enabled = !self.working && !self.locked;
+    if (self.history.past.count || self.history.future.count) {
+        for (NSNumber *operation in @[@(RSUndo),@(RSRedo)]) {
+            RSPinOperation op = operation.integerValue;
+            NSString *title = op == RSUndo ? label(@"撤销修改  ⌘Z",@"Undo Change  ⌘Z") :
+                label(@"重做修改  ⇧⌘Z",@"Redo Change  ⇧⌘Z");
+            NSMenuItem *item = menuAction(menu,title,self,@selector(operate:));
+            item.tag = op;
+            item.representedObject = @(self.contentEpoch);
+            item.enabled = !self.working && !self.locked && canvas.tool == RSNone &&
+                pinHistoryTarget(self.history,op) != nil;
+        }
     }
     [menu addItem:NSMenuItem.separatorItem];
     menuAction(menu, self.compact ? label(@"展开  Tab", @"Expand  Tab") : label(@"缩略  Tab", @"Compact  Tab"),
@@ -1597,8 +1704,7 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
 
 @implementation RSPinShelf
 - (BOOL)canReplace:(RSPinPanel *)pin cost:(NSUInteger)cost {
-    for (RSPinPanel *other in self.pins) if (other != pin) cost += other.cost;
-    return cost + self.textImageBudget <= MaxResident - self.recent.cost;
+    return cost <= pinAvailable(self,pin);
 }
 - (void)arrange:(NSMenuItem *)sender {
     NSScreen *screen = pointerScreen();
@@ -1707,7 +1813,8 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     }
     CGFloat y = 0;
     for (RSPinPanel *pin in self.pins.reverseObjectEnumerator) {
-        BOOL privateReview = pin.redacting || ((RSPinCanvas *)pin.contentView).reading.reviewing;
+        BOOL privateReview = pin.privacy.current || pin.redacting ||
+            ((RSPinCanvas *)pin.contentView).reading.reviewing;
         BOOL showImage = NO;
         NSString *title = managerPreview(pin.visible,privateReview,pin.picture != nil,
                                          pin.picture.size,pin.preview,&showImage);
@@ -2187,6 +2294,7 @@ bool rustshot_macos_pin_menu(uint64_t actions, uint64_t submenu, const uint8_t *
                 if (tools.numberOfItems)
                     [menu addItemWithTitle:tools.title action:NULL keyEquivalent:@""].submenu = tools;
                 add(131072, @"在 Finder 中显示", @"Show in Finder");
+                add(1ull << 33, @"打开所在文件夹", @"Open Containing Folder");
                 if (menu.numberOfItems && (actions & 512)) [menu addItem:NSMenuItem.separatorItem];
                 add(32, @"编辑内容…", @"Edit Content…");
                 add(8192, @"按行拆分", @"Split by Line");
@@ -2219,6 +2327,146 @@ static NSData *pinBatchFixture(CGFloat red, CGFloat blue) {
     NSData *data = pngData(image);
     CGImageRelease(image);
     return data;
+}
+
+// Exercise the same detached history plans as the live panels without
+// creating a window, accessing user data, or consulting the live shelf.
+static int pinTextHistoryTest(void) {
+    RSPinHistory *history = nil;
+    NSString *text = @"original";
+    for (NSUInteger i=1; i<=MaxPinSteps+2; ++i) {
+        NSString *next = [NSString stringWithFormat:@"第 %lu 步\nSecond line 🗂️",(unsigned long)i];
+        history = pinTextChange(history,RSNone,text,next,MaxResident);
+        if (!history || history.future.count || history.past.count > MaxPinSteps) return 1;
+        text = next;
+    }
+    if (history.past.count != MaxPinSteps) return 2;
+    for (NSUInteger i=0; i<MaxPinSteps; ++i) {
+        NSString *next = pinHistoryTarget(history,RSUndo).text;
+        history = pinTextChange(history,RSUndo,text,next,MaxResident);
+        if (!history || history.future.count != i+1 ||
+            ![pinHistoryTarget(history,RSRedo).text isEqual:text]) return 3;
+        text = next;
+    }
+    if (history.past.count || ![text isEqual:@"第 2 步\nSecond line 🗂️"] ||
+        pinTextChange(history,RSNone,text,text,MaxResident) != history ||
+        pinTextChange(history,RSRedo,text,@"wrong step",MaxResident)) return 4;
+    for (NSUInteger i=0; i<3; ++i) {
+        NSString *next = pinHistoryTarget(history,RSRedo).text;
+        history = pinTextChange(history,RSRedo,text,next,MaxResident);
+        if (!history || history.past.count != i+1) return 5;
+        text = next;
+    }
+    if (![text isEqual:@"第 5 步\nSecond line 🗂️"] ||
+        pinTextChange(history,RSNone,text,@" ",MaxResident) || history.future.count != MaxPinSteps-3) return 6;
+    history = pinTextChange(history,RSNone,text,@"branch",MaxResident);
+    if (!history || history.future.count || history.past.count != 4 ||
+        ![pinHistoryTarget(history,RSUndo).text isEqual:text]) return 7;
+    return 0;
+}
+
+static int pinHistoryBudgetTest(void) {
+    // Reuse the same immutable strings to exercise the full logical byte
+    // limit without allocating a separate megabyte per test step.
+    NSString *a = [@"a" stringByPaddingToLength:MaxText withString:@"a" startingAtIndex:0];
+    NSString *b = [@"b" stringByPaddingToLength:MaxText withString:@"b" startingAtIndex:0];
+    RSPinHistory *history = nil;
+    for (NSUInteger i=0; i<36; ++i) {
+        history = pinTextChange(history,RSNone,i%2 ? a : b,i%2 ? b : a,MaxResident);
+        if (!history || history.cost > MaxPinHistoryBytes + MaxText*2) return 1;
+    }
+    if (history.past.count != 32 || history.cost != MaxPinHistoryBytes + MaxText*2) return 2;
+    NSString *target = pinHistoryTarget(history,RSUndo).text;
+    if (pinTextChange(history,RSUndo,b,target,MaxText*4-1) || history.past.count != 32) return 3;
+    history = pinTextChange(history,RSUndo,b,target,MaxText*4);
+    if (!history || history.cost != MaxText*4 || history.past.count || history.future.count != 1) return 4;
+    history = pinTextChange(history,RSRedo,target,pinHistoryTarget(history,RSRedo).text,MaxResident);
+    return history.past.count == 1 && !history.future.count ? 0 : 5;
+}
+
+static RSPinHistory *pinHistoryDecode(RSPinHistory *history, RSPinOperation op,
+                                     NSData *current, NSData *next, NSUInteger budget) {
+    NSData *png = nil;
+    CGImageRef image = decodeBounded(next,NO,&png,budget);
+    if (!image) return nil;
+    @try { return pinRasterChange(history,op,image,current,png,budget); }
+    @finally { CGImageRelease(image); }
+}
+
+static int pinImageHistoryTest(BOOL privacy) {
+    NSData *red = pinBatchFixture(1,0), *blue = pinBatchFixture(0,1), *purple = pinBatchFixture(1,1);
+    if (!red || !blue || !purple) return 1;
+    RSPinHistory *history = pinHistoryDecode(nil,RSNone,red,blue,MaxResident);
+    history = pinHistoryDecode(history,RSNone,blue,purple,MaxResident);
+    history = pinHistoryDecode(history,RSUndo,purple,history.past.lastObject.png,MaxResident);
+    if (!history || history.past.count != 1 || history.future.count != 1 ||
+        ![history.past.lastObject.png isEqual:red] || ![history.future.lastObject.png isEqual:purple]) return 2;
+    if (privacy) {
+        history = pinProtectHistory(history);
+        if (!history.privacy.current || !history.past.lastObject.privatePixels ||
+            !history.future.lastObject.privatePixels) return 3;
+    }
+    if (pinHistoryDecode(history,RSUndo,blue,purple,MaxResident) ||
+        pinHistoryDecode(history,RSUndo,blue,history.past.lastObject.png,1) ||
+        pinHistoryDecode(history,RSNone,blue,NSData.data,MaxResident)) return 4;
+    history = pinHistoryDecode(history,RSUndo,blue,history.past.lastObject.png,MaxResident);
+    if (!history || history.past.count || history.future.count != 2 ||
+        history.privacy.current != privacy || ![history.future.lastObject.png isEqual:blue]) return 5;
+    history = pinHistoryDecode(history,RSRedo,red,history.future.lastObject.png,MaxResident);
+    if (!history || history.privacy.current != privacy || ![history.future.lastObject.png isEqual:purple]) return 6;
+    if (!privacy) {
+        history = pinHistoryDecode(history,RSMirrorX,blue,red,MaxResident);
+        return history.past.count == 2 && !history.future.count &&
+            [history.past.lastObject.png isEqual:blue] ? 0 : 7;
+    }
+
+    // Apply a real opaque mask. Crossing this boundary in either direction
+    // must restore the original recovery policy, even after further edits.
+    NSData *decoded = nil;
+    CGImageRef source = decodeImage(blue,NO,&decoded);
+    if (!source) return 8;
+    RSSessionPin *record = [RSSessionPin new];
+    record.pixels = CFBridgingRelease(rsPinRedact(source,@[[NSValue valueWithRect:NSMakeRect(0,0,1,1)]]));
+    CGImageRelease(source);
+    CGImageRef masked = (__bridge CGImageRef)record.pixels;
+    if (!masked || ![pinHex(masked,1,1) isEqual:@"#000000"]) return 9;
+    NSData *safe = pngData(masked);
+    history = pinHistoryDecode(history,RSRedact,blue,safe,MaxResident);
+    if (!history || history.future.count || history.privacy.current || history.past.count != 2) return 10;
+    history = pinHistoryDecode(history,RSNone,safe,purple,MaxResident);
+    history = pinHistoryDecode(history,RSUndo,purple,history.past.lastObject.png,MaxResident);
+    if (!history || history.privacy.current || !history.past.lastObject.privatePixels) return 11;
+    history = pinHistoryDecode(history,RSUndo,safe,history.past.lastObject.png,MaxResident);
+    record.layout = (RSSessionLayout){0,0,1,0,50,100,1,1,1};
+    if (!history.privacy.current || closedRecord(record,blue,history.privacy.current,MaxResident)) return 12;
+    RSPinHistory *branch = pinHistoryDecode(history,RSRight,blue,purple,MaxResident);
+    if (!branch.privacy.current || branch.future.count) return 13;
+    history = pinHistoryDecode(history,RSUndo,blue,history.past.lastObject.png,MaxResident);
+    if (!history.privacy.current) return 14;
+    history = pinHistoryDecode(history,RSRedo,red,history.future.lastObject.png,MaxResident);
+    if (!history.privacy.current || ![history.future.lastObject.png isEqual:safe]) return 15;
+    history = pinHistoryDecode(history,RSRedo,blue,history.future.lastObject.png,MaxResident);
+    RSSessionPin *closed = closedRecord(record,safe,history.privacy.current,MaxResident);
+    if (!history || history.privacy.current || !closed || ![closed.png isEqual:safe] ||
+        closed.residentCost != pinReplacementCost(masked,safe.length)) return 16;
+    // A new review protects both existing branches, even if dismissed.
+    pinProtectHistory(history);
+    return history.privacy.current && history.past.lastObject.privatePixels &&
+        history.future.lastObject.privatePixels ? 0 : 17;
+}
+
+int rustshot_macos_pin_test_history(uint32_t scenario) {
+    @autoreleasepool {
+        @try {
+            switch (scenario) {
+                case 0: return pinTextHistoryTest();
+                case 1: return pinHistoryBudgetTest();
+                case 2: return pinImageHistoryTest(NO);
+                case 3: return pinImageHistoryTest(YES);
+                default: return -1;
+            }
+        } @catch (NSException *e) { return -2; }
+    }
 }
 
 bool rustshot_macos_pin_test_batch(void) {
@@ -2323,6 +2571,7 @@ bool rustshot_macos_pin_test_compact(void) {
 - (void)closePin:(id)sender { self.result = 6; }
 - (void)copyTextImage:(id)sender { self.result = 7; }
 - (void)quickTextImage:(id)sender { self.result = 8; }
+- (void)moveHistory:(RSPinOperation)op { self.result = op == RSUndo ? 9 : op == RSRedo ? 10 : -1; }
 @end
 
 int rustshot_pin_shortcuts_smoke(void) {
@@ -2366,20 +2615,38 @@ int rustshot_pin_shortcuts_smoke(void) {
             if (pin.result != 7) return 16;
             key(1,@"s",NSEventModifierFlagCommand|NSEventModifierFlagControl);
             if (pin.result != 8) return 17;
+            pin.history = pinTextChange(nil,RSNone,@"earlier",pin.text,MaxResident);
+            pin.history = pinTextChange(pin.history,RSNone,pin.text,@"later",MaxResident);
+            pin.history = pinTextChange(pin.history,RSUndo,@"later",pin.history.past.lastObject.text,MaxResident);
+            pin.cost = pin.history.cost;
             NSMenu *textMenu = pin.pinMenu;
             if ([textMenu indexOfItemWithTarget:pin andAction:@selector(saveTextImage:)] < 0 ||
                 [textMenu indexOfItemWithTarget:pin andAction:@selector(saveCopy:)] < 0) return 18;
+            NSMenuItem *undoItem = [textMenu itemWithTag:RSUndo], *redoItem = [textMenu itemWithTag:RSRedo];
+            if (!undoItem.enabled || !redoItem.enabled) return 23;
+            key(6,@"z",NSEventModifierFlagCommand);
+            if (pin.result != 9) return 24;
+            key(6,@"z",NSEventModifierFlagCommand|NSEventModifierFlagShift);
+            if (pin.result != 10) return 25;
+            [pin operate:undoItem];
+            if (pin.result != 9) return 26;
             RSPinShelf *testShelf = [RSPinShelf new];
             [testShelf.pins addObject:pin];
-            NSUInteger epoch = pin.textOutputEpoch;
+            testShelf.textImageBudget = MaxResident - pin.cost;
+            if (![testShelf canReplace:pin cost:pin.cost] ||
+                [testShelf canReplace:pin cost:pin.cost+1] || [testShelf canReplace:nil cost:1]) return 27;
+            NSUInteger epoch = pin.contentEpoch;
             pin.working = pin.locked = pin.compact = YES;
             if (pinTextOutputCurrent(testShelf,pin,pin.text,0,epoch)) return 20;
             pin.simulatedVisible = YES;
             if (!pinTextOutputCurrent(testShelf,pin,pin.text,0,epoch) ||
                 pinTextOutputCurrent(testShelf,pin,@"different",0,epoch)) return 21;
-            ++pin.textOutputEpoch;
+            ++pin.contentEpoch;
             if (pinTextOutputCurrent(testShelf,pin,pin.text,0,epoch)) return 22;
             pin.simulatedVisible = pin.working = pin.locked = pin.compact = NO;
+            [pin operate:redoItem]; // The old menu lost its epoch.
+            if (pin.result != 9) return 28;
+            pin.history = nil;
             [testShelf.pins removeAllObjects];
             pin.picture = [[NSImage alloc] initWithSize:NSMakeSize(20,20)];
             pin.text = nil;
@@ -2512,10 +2779,11 @@ int rustshot_macos_pin_test_apply(void) {
             NSData *old = pngData(source);
             NSData *annotated = rustshot_macos_editor_pin_fixture(source);
             if (!old || !annotated || [old isEqualToData:annotated]) return 6;
-            RSPinRasterChange *state = nil;
+            RSPinHistory *state = nil;
+            NSData *prior = old;
             for (int i=0; i<3; ++i) {
-                NSData *next = i ? state.previousPNG : annotated;
-                NSData *prior = i ? state.png : old;
+                RSPinOperation op = i == 0 ? RSNone : i == 1 ? RSUndo : RSRedo;
+                NSData *next = i ? pinHistoryTarget(state,op).png : annotated;
                 NSData *png = nil;
                 CGImageRef frame = decodeBounded(next,NO,&png,MaxResident);
                 if (!frame) return 7;
@@ -2525,11 +2793,13 @@ int rustshot_macos_pin_test_apply(void) {
                         ![pinHex(frame,1,1) isEqual:(i == 1 ? @"#FF0000" : @"#000000")] ||
                         ![pinHex(frame,5,5) isEqual:@"#FF0000"]) return 8+i;
                     NSUInteger cost = CGImageGetBytesPerRow(frame)*side + next.length + prior.length;
-                    if (pinRasterChange(frame,png,prior,NO,NO,cost-1) ||
-                        pinReplacementCost(frame,MaxEncoded+1,prior.length)) return 11;
-                    state = pinRasterChange(frame,png,prior,i != 0,i == 0 || state.redo,cost);
-                    if (!state || state.cost != cost || state.redo != (i == 1) ||
-                        ![state.previousPNG isEqualToData:prior] || ![state.png isEqualToData:next]) return 12+i;
+                    if (pinRasterChange(state,op,frame,prior,png,cost-1) ||
+                        pinReplacementCost(frame,MaxEncoded+1)) return 11;
+                    state = pinRasterChange(state,op,frame,prior,png,cost);
+                    RSPinStep *inverse = pinHistoryTarget(state,op == RSUndo ? RSRedo : RSUndo);
+                    if (!state || state.cost != cost || state.future.count != (i == 1) ||
+                        ![inverse.png isEqualToData:prior] || ![png isEqualToData:next]) return 12+i;
+                    prior = png;
                 } @finally { CGImageRelease(frame); }
             }
             return 0;

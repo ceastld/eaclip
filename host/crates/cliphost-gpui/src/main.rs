@@ -22,6 +22,8 @@ mod native_crash;
 mod startup_diagnostics;
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 mod macos_capture_menu;
+#[cfg(target_os = "macos")]
+mod macos_foreground;
 
 #[cfg(all(target_os = "macos", not(feature = "fusion")))]
 gpui::actions!(eaclip, [QuitClipboard]);
@@ -520,6 +522,11 @@ fn run() -> Result<(), String> {
             cx.activate(true);
         });
     }
+    // Take the first app snapshot before opening a window can activate us.
+    #[cfg(target_os = "macos")]
+    let active_app = running_service.as_ref()
+        .filter(|service| !service.isolated() && !options.headless)
+        .and_then(|service| macos_foreground::observe(service.state()));
     application.run(move |cx| {
         startup_diagnostics::phase("gpui.root_window.create");
         let card_tokens = tokens.clone();
@@ -722,6 +729,8 @@ fn run() -> Result<(), String> {
     });
     #[cfg(all(windows, feature = "fusion"))]
     drop(capture_service);
+    #[cfg(target_os = "macos")]
+    drop(active_app);
     startup_diagnostics::phase("native_host.shutdown");
     if let Some(service) = service {
         service.shutdown();

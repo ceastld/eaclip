@@ -62,13 +62,19 @@ fn display_row<'a>(
     })
 }
 
-fn encode(rows: &[DisplayRow<'_>], selected: usize, can_arm: bool) -> Option<Vec<u8>> {
+fn encode(
+    rows: &[DisplayRow<'_>],
+    selected: usize,
+    can_arm: bool,
+    can_delete: bool,
+) -> Option<Vec<u8>> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Display<'a> {
         items: &'a [DisplayRow<'a>],
         selected: usize,
         can_arm: bool,
+        can_delete: bool,
     }
     if selected >= rows.len() || rows.len() > MAX_ROWS {
         return None;
@@ -77,6 +83,7 @@ fn encode(rows: &[DisplayRow<'_>], selected: usize, can_arm: bool) -> Option<Vec
         items: rows,
         selected,
         can_arm,
+        can_delete,
     })
     .ok()?;
     (bytes.len() <= MAX_JSON).then_some(bytes)
@@ -110,6 +117,7 @@ mod native {
     const COPY: u32 = 5;
     const PASTE: u32 = 6;
     const ARM: u32 = 7;
+    const DELETE: u32 = 8;
 
     unsafe extern "C" {
         fn ec_quick_install(
@@ -123,6 +131,7 @@ mod native {
             count: u32,
             selected: u32,
             can_arm: bool,
+            can_delete: bool,
         );
         fn ec_quick_finish(session: u64, error: *const u8, len: usize);
         fn ec_quick_panel_image(session: u64, index: u32, bytes: *const u8, len: usize);
@@ -154,6 +163,7 @@ mod native {
         Copy,
         Paste(MacPasteTarget),
         Arm,
+        Delete,
     }
     struct Work {
         gesture: Arc<Gesture>,
@@ -232,6 +242,9 @@ mod native {
                 (COPY, None) => Action::Copy,
                 (PASTE, Some(receiver)) => Action::Paste(receiver),
                 (ARM, None) => Action::Arm,
+                (DELETE, None) if gesture.data.get().is_some_and(|s| s.can_delete) => {
+                    Action::Delete
+                }
                 _ => return false,
             };
             if action != START {
@@ -288,7 +301,8 @@ mod native {
             })
             .collect::<Option<Vec<_>>>()
             .ok_or("无法预览这组记录。")?;
-        let json = encode(&rows, data.selected, data.can_arm).ok_or("便捷粘贴列表过大或为空。")?;
+        let json = encode(&rows, data.selected, data.can_arm, data.can_delete)
+            .ok_or("便捷粘贴列表过大或为空。")?;
         g.data.set(data).map_err(|_| "便捷粘贴已过期。")?;
         Ok(json)
     }
@@ -308,6 +322,7 @@ mod native {
                 host.macos_quick_commit(data, work.index, Some(target), work.received)?
             }
             Action::Arm => host.macos_quick_arm(data, work.index)?,
+            Action::Delete => host.macos_quick_delete(data, work.index, work.received)?,
             Action::Start => unreachable!(),
         }
         Ok(None)
@@ -328,6 +343,7 @@ mod native {
                     data.rows.len() as u32,
                     data.selected as u32,
                     data.can_arm,
+                    data.can_delete,
                 )
             };
             return;
@@ -431,7 +447,7 @@ mod tests {
         ] {
             let row =
                 display_row(title, summary, source, "TextClipItem", false, clipped, true).unwrap();
-            let json = String::from_utf8(encode(&[row], 0, false).unwrap()).unwrap();
+            let json = String::from_utf8(encode(&[row], 0, false, false).unwrap()).unwrap();
             for value in ["private", "abc123", "Notes", "source", "recordId"] {
                 assert!(!json.contains(value));
             }
@@ -446,15 +462,16 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(encode(&[row], 1, false).is_none());
+        assert!(encode(&[row], 1, false, false).is_none());
         assert!(display_row("", "", "", "ActionClipItem", false, false, false).is_none());
         let rows = (0..=MAX_ROWS)
             .map(|_| display_row("t", "v", "", "TextClipItem", false, false, false).unwrap())
             .collect::<Vec<_>>();
-        assert!(encode(&rows, 0, false).is_none());
+        assert!(encode(&rows, 0, false, false).is_none());
         let val: serde_json::Value =
-            serde_json::from_slice(&encode(&rows[..1], 0, true).unwrap()).unwrap();
+            serde_json::from_slice(&encode(&rows[..1], 0, true, true).unwrap()).unwrap();
         assert_eq!(val["canArm"], true);
+        assert_eq!(val["canDelete"], true);
         assert_eq!(val["selected"], 0);
     }
 

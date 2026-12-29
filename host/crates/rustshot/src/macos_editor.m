@@ -109,6 +109,10 @@ static void rseOutline(void *context, double x, double y, double w, double h) {
 @property(strong) NSColor *colour;
 @property(strong) NSMutableArray<NSValue *> *path;
 @property(copy) NSString *label;
+// Zero-initialized text keeps the original bold, left-aligned, weight-based style.
+@property CGFloat fontSize;
+@property BOOL regular, italic;
+@property NSTextAlignment alignment;
 @property(strong) id mosaic;
 @end
 @implementation RSEMark
@@ -125,6 +129,10 @@ static void rseOutline(void *context, double x, double y, double w, double h) {
     m.colour = self.colour;
     m.path = self.path;
     m.label = self.label;
+    m.fontSize = self.fontSize;
+    m.regular = self.regular;
+    m.italic = self.italic;
+    m.alignment = self.alignment;
     m.mosaic = self.mosaic;
     return m;
 }
@@ -231,9 +239,65 @@ static NSUInteger rseLayer(RSEMark *m) {
     return m.tool == RSELens ? 0 : m.tool == RSESpotlight ? 1 : 2;
 }
 
+enum { RSETextLimit = 2048, RSEFontMin = 8, RSEFontMax = 144 };
+
+static CGFloat rseFontSize(RSEMark *m) {
+    return m.tool == RSEText && m.fontSize ? m.fontSize : MAX(14, m.weight * 5);
+}
+
 static NSDictionary *rseLabelStyle(RSEMark *m) {
-    return @{NSFontAttributeName:[NSFont boldSystemFontOfSize:MAX(14, m.weight * 5)],
-             NSForegroundColorAttributeName:m.tool == RSENumber ? NSColor.whiteColor : m.colour};
+    CGFloat size = rseFontSize(m);
+    if (m.tool == RSENumber)
+        return @{NSFontAttributeName:[NSFont boldSystemFontOfSize:size],
+                 NSForegroundColorAttributeName:NSColor.whiteColor};
+    NSFont *font = m.regular ? [NSFont systemFontOfSize:size] : [NSFont boldSystemFontOfSize:size];
+    // Slant fallback glyphs too, including fonts without an italic face.
+    return @{NSFontAttributeName:font, NSForegroundColorAttributeName:m.colour,
+             NSObliquenessAttributeName:@(m.italic ? .2 : 0)};
+}
+
+static NSString *rseTextLines(NSString *text) {
+    NSString *s = [text stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
+    return [[s componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]
+            componentsJoinedByString:@"\n"];
+}
+
+// Layout is in source pixels. Only explicit line breaks survive the sheet.
+// Each draw (including background export) owns its own immutable font/style.
+typedef void (^RSETextLine)(NSString *line, NSDictionary *style, CGRect local);
+static CGSize rseTextLayout(RSEMark *m, RSETextLine visit) {
+    NSDictionary *style = rseLabelStyle(m);
+    NSFont *font = style[NSFontAttributeName];
+    CGFloat overhang = m.italic ? ceil(font.pointSize*.2) : 0;
+    if (![m.label containsString:@"\n"]) {
+        NSSize size = [m.label sizeWithAttributes:style];
+        size.width += overhang;
+        if (visit) visit(m.label,style,(CGRect){CGPointZero,size});
+        return size;
+    }
+    NSArray<NSString *> *lines = [m.label componentsSeparatedByString:@"\n"];
+    NSMutableArray<NSNumber *> *widths = visit ? [NSMutableArray arrayWithCapacity:lines.count] : nil;
+    CGFloat width = 0, height = ceil(font.ascender-font.descender+font.leading);
+    for (NSString *line in lines) {
+        NSSize size = line.length ? [line sizeWithAttributes:style] : NSZeroSize;
+        width = MAX(width,size.width);
+        height = MAX(height,ceil(size.height));
+        if (visit) [widths addObject:@(size.width)];
+    }
+    if (visit) {
+        CGFloat align = m.alignment == NSTextAlignmentRight ? 1 : (m.alignment == NSTextAlignmentCenter ? .5 : 0);
+        for (NSUInteger i=0; i<lines.count; i++) {
+            CGFloat w = widths[i].doubleValue;
+            if (w > 0) visit(lines[i],style,CGRectMake((width-w)*align,i*height,w+overhang,height));
+        }
+    }
+    return CGSizeMake(width+overhang,height*lines.count);
+}
+
+static void rseDrawText(RSEMark *m, CGPoint origin) {
+    rseTextLayout(m,^(NSString *line, NSDictionary *style, CGRect rect) {
+        [line drawAtPoint:NSMakePoint(origin.x+rect.origin.x,origin.y+rect.origin.y) withAttributes:style];
+    });
 }
 
 static CGRect rseBadge(CGPoint center, NSSize size) {
@@ -259,9 +323,10 @@ static CGFloat rseInkWidth(RSEMark *m) {
 
 static CGRect rseInkBounds(RSEMark *m) {
     CGRect box = rseBounds(m);
-    if (m.tool == RSEText || m.tool == RSENumber) {
-        NSSize size = [m.label sizeWithAttributes:rseLabelStyle(m)];
-        box = m.tool == RSENumber ? rseBadge(m.start,size) : (CGRect){m.start,size};
+    if (m.tool == RSEText) {
+        box = (CGRect){m.start,rseTextLayout(m,nil)};
+    } else if (m.tool == RSENumber) {
+        box = rseBadge(m.start,[m.label sizeWithAttributes:rseLabelStyle(m)]);
     } else {
         for (NSValue *v in m.path) box = CGRectUnion(box,(CGRect){v.pointValue,CGSizeZero});
         CGFloat pad = rseInkWidth(m)/2;
@@ -288,10 +353,16 @@ static BOOL rseHit(RSEMark *m, CGPoint p, CGFloat tolerance) {
         CGRect badge = rseInkBounds(m);
         return hypot(p.x-CGRectGetMidX(badge),p.y-CGRectGetMidY(badge)) <= badge.size.width/2+tolerance;
     }
-    if (m.tool == RSEText)
-        return CGRectContainsPoint(CGRectInset(rseInkBounds(m),-tolerance,-tolerance),p);
     p.x -= m.offset.x;
     p.y -= m.offset.y;
+    if (m.tool == RSEText) {
+        CGPoint local = CGPointMake(p.x-m.start.x,p.y-m.start.y);
+        __block BOOL hit = NO;
+        rseTextLayout(m,^(NSString *line, NSDictionary *style, CGRect rect) {
+            if (CGRectContainsPoint(CGRectInset(rect,-tolerance,-tolerance),local)) hit = YES;
+        });
+        return hit;
+    }
     CGFloat radius = rseInkWidth(m)/2 + tolerance;
     CGRect box = rseBounds(m);
     if (m.tool == RSESpotlight || m.tool == RSELens)
@@ -489,8 +560,9 @@ static void rseMark(CGContextRef c, RSEMark *m) {
             break;
         case RSENumber:
         case RSEText: {
-            NSDictionary *attrs = rseLabelStyle(m);
+            NSDictionary *attrs = nil;
             if (m.tool == RSENumber) {
+                attrs = rseLabelStyle(m);
                 NSSize size = [m.label sizeWithAttributes:attrs];
                 CGContextFillEllipseInRect(c, rseBadge(a,size));
                 a.x -= size.width / 2;
@@ -498,7 +570,8 @@ static void rseMark(CGContextRef c, RSEMark *m) {
             }
             [NSGraphicsContext saveGraphicsState];
             NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:c flipped:YES];
-            [m.label drawAtPoint:a withAttributes:attrs];
+            if (m.tool == RSEText) rseDrawText(m,a);
+            else [m.label drawAtPoint:a withAttributes:attrs];
             [NSGraphicsContext restoreGraphicsState];
             break;
         }
@@ -837,6 +910,227 @@ static int rseFillColor(RSEFillJob *job, uint32_t *rgb) {
 @implementation RSEStitchBase
 @end
 
+// Keep Return and Escape out of the sheet's default-button handling so marked
+// text gets the original event. A candidate confirmation must never apply a mark.
+typedef NS_ENUM(NSInteger, RSETextKey) {
+    RSETextSystemKey, RSETextNewline, RSETextApply, RSETextCancel
+};
+static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BOOL marked) {
+    if (marked || (flags & (NSEventModifierFlagCommand|NSEventModifierFlagControl|NSEventModifierFlagOption)))
+        return RSETextSystemKey;
+    BOOL shift = (flags & NSEventModifierFlagShift) != 0;
+    if (code == 36 || code == 76) return shift ? RSETextNewline : RSETextApply;
+    return code == 53 && !shift ? RSETextCancel : RSETextSystemKey;
+}
+
+@interface RSETextInput : NSTextView
+@property(weak) NSButton *applyButton, *cancelButton;
+@end
+@implementation RSETextInput
+- (void)keyDown:(NSEvent *)event {
+    RSETextKey key = rseTextKey(event.keyCode,event.modifierFlags,self.hasMarkedText);
+    switch (key) {
+        case RSETextNewline:
+            [self insertText:@"\n" replacementRange:self.selectedRange];
+            return;
+        case RSETextApply: case RSETextCancel:
+            if (!event.isARepeat) [(key == RSETextCancel ? self.cancelButton : self.applyButton) performClick:self];
+            return;
+        case RSETextSystemKey:
+            [super keyDown:event];
+            return;
+    }
+}
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    NSEventModifierFlags flags = event.modifierFlags & (NSEventModifierFlagCommand |
+        NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
+    if (self.window.firstResponder == self && !self.hasMarkedText &&
+        (flags & ~NSEventModifierFlagShift) == NSEventModifierFlagCommand) {
+        NSString *key = event.charactersIgnoringModifiers.lowercaseString;
+        if ([key isEqual:@"z"]) {
+            if (flags & NSEventModifierFlagShift) [self.undoManager redo];
+            else [self.undoManager undo];
+            return YES;
+        }
+        if (flags == NSEventModifierFlagCommand) {
+            if ([key isEqual:@"a"]) { [self selectAll:self]; return YES; }
+            if ([key isEqual:@"c"]) { [self copy:self]; return YES; }
+            if ([key isEqual:@"x"]) { [self cut:self]; return YES; }
+            if ([key isEqual:@"v"]) { [self pasteAsPlainText:self]; return YES; }
+        }
+    }
+    return [super performKeyEquivalent:event];
+}
+@end
+
+// A private draft, edited as plain text. The separate preview uses the same
+// image-space renderer as the canvas, without restyling the IME's text storage.
+@interface RSETextForm : NSView <NSTextViewDelegate>
+@property(strong) RSETextInput *input;
+@property(strong) RSEMark *draft;
+@property(strong) NSSlider *sizeSlider;
+@property(strong) NSStepper *stepper;
+@property(strong) NSButton *bold, *italic, *applyButton, *cancelButton;
+@property(strong) NSSegmentedControl *alignment;
+@property(strong) NSTextField *sizeLabel, *info;
+@property CGSize extent;
+- (instancetype)initWithMark:(RSEMark *)mark;
+- (void)refreshDraft:(id)sender;
+- (RSEMark *)result:(NSModalResponse)response;
+@end
+@implementation RSETextForm
+- (BOOL)isFlipped { return YES; }
+- (instancetype)initWithMark:(RSEMark *)mark {
+    self = [super initWithFrame:NSMakeRect(0,0,480,352)];
+    if (!self) return nil;
+    _draft = [mark copy];
+
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(16,14,448,104)];
+    scroll.borderType = NSBezelBorder;
+    scroll.hasVerticalScroller = YES;
+    NSSize area = scroll.contentSize;
+    _input = [[RSETextInput alloc] initWithFrame:(NSRect){NSZeroPoint,area}];
+    _input.minSize = NSMakeSize(0,area.height);
+    _input.maxSize = NSMakeSize(CGFLOAT_MAX,CGFLOAT_MAX);
+    _input.verticallyResizable = YES;
+    _input.horizontallyResizable = NO;
+    _input.autoresizingMask = NSViewWidthSizable;
+    _input.textContainer.containerSize = NSMakeSize(area.width,CGFLOAT_MAX);
+    _input.textContainer.widthTracksTextView = YES;
+    _input.textContainerInset = NSMakeSize(4,6);
+    _input.richText = NO;
+    _input.importsGraphics = NO;
+    _input.usesFontPanel = NO;
+    _input.automaticQuoteSubstitutionEnabled = NO;
+    _input.automaticDashSubstitutionEnabled = NO;
+    _input.automaticTextReplacementEnabled = NO;
+    _input.automaticSpellingCorrectionEnabled = NO;
+    _input.font = [NSFont systemFontOfSize:15];
+    _input.string = mark.label ?: @"";
+    _input.allowsUndo = YES;
+    _input.delegate = self;
+    _input.accessibilityLabel = @"标注文字";
+    scroll.documentView = _input;
+    [self addSubview:scroll];
+
+    NSTextField *help = [NSTextField labelWithString:@"⇧↩ 插入换行    ↩ 确认    Esc 取消    ·    输入框自动折行不计入成图"];
+    help.font = [NSFont systemFontOfSize:12];
+    help.textColor = NSColor.secondaryLabelColor;
+    help.frame = NSMakeRect(16,125,448,18);
+    [self addSubview:help];
+
+    _sizeLabel = [NSTextField labelWithString:@""];
+    _sizeLabel.frame = NSMakeRect(16,156,55,20);
+    [self addSubview:_sizeLabel];
+    SEL update = @selector(refreshDraft:);
+    _sizeSlider = [NSSlider sliderWithValue:rseFontSize(mark) minValue:RSEFontMin maxValue:RSEFontMax
+                                   target:self action:update];
+    _sizeSlider.frame = NSMakeRect(68,152,106,24);
+    _sizeSlider.continuous = YES;
+    _sizeSlider.accessibilityLabel = @"字号（原图像素）";
+    [self addSubview:_sizeSlider];
+    _stepper = [[NSStepper alloc] initWithFrame:NSMakeRect(177,149,19,28)];
+    _stepper.minValue = RSEFontMin;
+    _stepper.maxValue = RSEFontMax;
+    _stepper.valueWraps = NO;
+    _stepper.target = self;
+    _stepper.action = update;
+    _stepper.accessibilityLabel = @"微调字号";
+    [self addSubview:_stepper];
+
+    _bold = [NSButton checkboxWithTitle:@"粗体" target:self action:update];
+    _bold.frame = NSMakeRect(205,152,56,24);
+    _bold.state = mark.regular ? NSControlStateValueOff : NSControlStateValueOn;
+    [self addSubview:_bold];
+    _italic = [NSButton checkboxWithTitle:@"斜体" target:self action:update];
+    _italic.frame = NSMakeRect(264,152,56,24);
+    _italic.state = mark.italic ? NSControlStateValueOn : NSControlStateValueOff;
+    [self addSubview:_italic];
+    _alignment = [NSSegmentedControl segmentedControlWithLabels:@[@"左",@"居中",@"右"]
+        trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:update];
+    _alignment.frame = NSMakeRect(321,150,145,28);
+    _alignment.selectedSegment = mark.alignment == NSTextAlignmentRight ? 2 :
+        (mark.alignment == NSTextAlignmentCenter ? 1 : 0);
+    _alignment.toolTip = @"按最长一行对齐";
+    [self addSubview:_alignment];
+
+    _info = [NSTextField labelWithString:@""];
+    _info.font = [NSFont systemFontOfSize:12];
+    _info.frame = NSMakeRect(16,290,448,18);
+    [self addSubview:_info];
+    _cancelButton = [NSButton buttonWithTitle:@"取消" target:self action:@selector(finish:)];
+    _cancelButton.frame = NSMakeRect(289,310,86,32);
+    [self addSubview:_cancelButton];
+    _applyButton = [NSButton buttonWithTitle:mark.label ? @"应用" : @"添加" target:self action:@selector(finish:)];
+    _applyButton.frame = NSMakeRect(380,310,90,32);
+    [self addSubview:_applyButton];
+    _input.applyButton = _applyButton;
+    _input.cancelButton = _cancelButton;
+    [self refreshDraft:nil];
+    return self;
+}
+- (void)textDidChange:(NSNotification *)note {
+    [self refreshDraft:nil];
+}
+- (BOOL)textView:(NSTextView *)view shouldChangeTextInRange:(NSRange)range replacementString:(NSString *)replacement {
+    // Bound a large paste before TextKit lays it out. Short over-limit drafts
+    // remain editable and cannot be committed. Do not trim IME candidates.
+    if (replacement.length <= 2*RSETextLimit || view.hasMarkedText) return YES;
+    self.info.stringValue = @"粘贴的文字过长，单个标注最多 2048 个字符";
+    return NO;
+}
+- (void)refreshDraft:(id)sender {
+    if (sender == self.stepper) self.sizeSlider.doubleValue = self.stepper.doubleValue;
+    self.draft.fontSize = round(self.sizeSlider.doubleValue);
+    self.stepper.doubleValue = self.draft.fontSize;
+    self.draft.regular = self.bold.state != NSControlStateValueOn;
+    self.draft.italic = self.italic.state == NSControlStateValueOn;
+    self.draft.alignment = self.alignment.selectedSegment == 2 ? NSTextAlignmentRight :
+        (self.alignment.selectedSegment == 1 ? NSTextAlignmentCenter : NSTextAlignmentLeft);
+    self.sizeLabel.stringValue = [NSString stringWithFormat:@"%.0f px",self.draft.fontSize];
+    NSString *text = self.input.string;
+    // A CRLF pair consumes two code units before normalization.
+    text = text.length > RSETextLimit*2 ? nil : rseTextLines(text);
+    BOOL tooLong = !text || text.length > RSETextLimit;
+    self.draft.label = tooLong ? nil : text;
+    self.applyButton.enabled = [self.draft.label stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet].length > 0;
+    self.extent = self.applyButton.enabled ? rseTextLayout(self.draft,nil) : CGSizeZero;
+    self.info.stringValue = tooLong ? @"单个标注最多 2048 个字符，请缩短后再确认" :
+        !self.applyButton.enabled ? @"输入文字后可在此预览" :
+        [NSString stringWithFormat:@"原图文字区域 %.0f × %.0f px    ·    超出选区的部分会裁掉",
+            ceil(self.extent.width),ceil(self.extent.height)];
+    self.needsDisplay = YES;
+    if (sender && !self.input.hasMarkedText) [self.window makeFirstResponder:self.input];
+}
+- (void)drawRect:(NSRect)dirty {
+    NSRect box = NSMakeRect(16,186,448,98);
+    [[NSColor colorWithWhite:.5 alpha:1] setFill];
+    NSRectFill(box);
+    if (self.extent.width <= 0 || self.extent.height <= 0) return;
+    CGFloat scale = MIN(1,MIN((box.size.width-12)/self.extent.width,(box.size.height-10)/self.extent.height));
+    [NSGraphicsContext saveGraphicsState];
+    CGContextRef ctx = NSGraphicsContext.currentContext.CGContext;
+    CGContextClipToRect(ctx,box);
+    CGContextTranslateCTM(ctx,NSMidX(box)-self.extent.width*scale/2,NSMidY(box)-self.extent.height*scale/2);
+    CGContextScaleCTM(ctx,scale,scale);
+    rseDrawText(self.draft,NSZeroPoint);
+    [NSGraphicsContext restoreGraphicsState];
+}
+- (void)finish:(NSButton *)sender {
+    BOOL apply = sender == self.applyButton;
+    if (apply) {
+        if (self.input.hasMarkedText) { [self.window makeFirstResponder:self.input]; return; }
+        [self refreshDraft:nil];
+        if (!self.applyButton.enabled) return;
+    }
+    [self.window.sheetParent endSheet:self.window returnCode:apply ? NSModalResponseOK : NSModalResponseCancel];
+}
+- (RSEMark *)result:(NSModalResponse)response {
+    return response == NSModalResponseOK && self.applyButton.enabled ? self.draft : nil;
+}
+@end
+
 @interface RSEWindow : NSPanel
 @property(strong) RSECanvas *parked;
 @end
@@ -1112,7 +1406,7 @@ static BOOL rseCopyString(NSString *text) {
         @[@"line.diagonal", @"直线", @"直线 · ⇧ 吸附到 45° 的倍数"],
         @[@"arrow.up.right", @"箭头", @"箭头 · ⇧ 吸附到 45° 的倍数"],
         @[@"rectangle", @"方框", @"矩形 · ⇧ 画正方形"], @[@"circle", @"圆形", @"椭圆 · ⇧ 画正圆"],
-        @[@"textformat", @"文字", @"添加文字 X"], @[@"1.circle", @"序号", @"连续编号 N"],
+        @[@"textformat", @"文字", @"文字 X · ⇧↩ 换行，V 双击修改文字、字号和样式"], @[@"1.circle", @"序号", @"连续编号 N"],
         @[@"square.grid.3x3.fill", @"马赛克", @"马赛克 M · ⇧ 画正方形（隐私内容请用实心遮盖）"],
         @[@"rectangle.fill", @"遮盖", @"实心遮盖"],
         @[@"paintbrush.fill", @"填充", @"局部颜色填充 · 从四周取背景主色。敏感内容请用实心遮盖"],
@@ -1251,7 +1545,14 @@ static BOOL rseCopyString(NSString *text) {
         button.contentTintColor = i == RSEColour ? (self.picked.colour ?: self.sample ?: self.palette[self.colourIndex]) :
             (i == active || i == RSECopy || i == RSEApplyPin || (i == RSEWatermark && self.watermark)
                 ? NSColor.systemTealColor : NSColor.whiteColor);
-        if (i == RSEWeight) button.title = [NSString stringWithFormat:@"%.0f px", self.picked ? self.picked.weight : self.weight];
+        if (i == RSEWeight) {
+            BOOL text = (self.picked ? self.picked.tool : self.tool) == RSEText;
+            CGFloat size = self.picked ? rseFontSize(self.picked) : MAX(14,self.weight*5);
+            button.title = text ? [NSString stringWithFormat:@"%.0f",size] :
+                [NSString stringWithFormat:@"%.0f px",self.picked ? self.picked.weight : self.weight];
+            button.toolTip = text ? @"切换预设字号（像素），在编辑模式下双击文字可自定义字号" :
+                @"切换粗细或字号，选中时修改所选标注";
+        }
     }
     self.hint.stringValue = valid ?
         [NSString stringWithFormat:@"%.0f × %.0f px    ⌘K 精确选区    V 编辑    右键重选    ↩ 复制    Esc 取消",
@@ -1284,6 +1585,8 @@ static BOOL rseCopyString(NSString *text) {
         self.hint.stringValue = [NSString stringWithFormat:@"%.0f × %.0f px    ⌘↩ 应用到原贴图    ⌘P 新贴图    ↩ 复制    Esc 取消",
             self.shape ? (double)self.shape.info.outputWidth : NSWidth(self.selection),
             self.shape ? (double)self.shape.info.outputHeight : NSHeight(self.selection)];
+    if (valid && !draft && self.tool == RSEText)
+        self.hint.stringValue = @"点击放置文字    ⇧↩ 换行    ↩ 确认    V 双击修改文字和样式";
     if (valid && !draft && self.effectTool == RSESpotlight)
         self.hint.stringValue = @"聚光灯 S    可连续框选    点击百分比调暗度    V 移动或删除    ⇧ 画正方形";
     if (valid && !draft && self.effectTool == RSELens)
@@ -1878,38 +2181,57 @@ static BOOL rseCopyString(NSString *text) {
         colour = self.palette[current == NSNotFound ? 0 : (current+1)%self.palette.count];
     } else {
         NSUInteger i = 0;
-        while (i < RSEWeightCount && rseWeights[i] <= mark.weight) ++i;
+        if (mark.tool == RSEText) {
+            while (i < RSEWeightCount && MAX(14,rseWeights[i]*5) <= rseFontSize(mark)) ++i;
+        } else {
+            while (i < RSEWeightCount && rseWeights[i] <= mark.weight) ++i;
+        }
         weight = rseWeights[i%RSEWeightCount];
     }
     NSMutableArray *next = [NSMutableArray arrayWithCapacity:self.picks.count];
     for (RSEMark *m in self.picks) {
         RSEMark *copy = [m copy];
         if (colour) copy.colour = colour;
-        else copy.weight = weight;
+        else {
+            copy.weight = weight;
+            if (m.tool == RSEText) copy.fontSize = 0;
+        }
         [next addObject:copy];
     }
     [self replacePicks:next];
 }
-- (void)setText:(NSString *)text onMark:(RSEMark *)mark replacing:(BOOL)editing {
-    if (!text.length || [text isEqual:mark.label]) return;
-    if (text.length > 2048) { self.hint.stringValue = @"单个标注最多 2048 个字符"; return; }
-    RSEMark *next = [mark copy];
-    next.label = text;
-    [self change:editing ? mark : nil to:next];
+- (void)applyText:(RSEMark *)draft replacing:(RSEMark *)old {
+    if (draft.tool != RSEText || draft.label.length > RSETextLimit ||
+        ![draft.label stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length ||
+        !(rseFontSize(draft) >= RSEFontMin && rseFontSize(draft) <= RSEFontMax)) return;
+    if (old && (self.picked != old || self.picks.count != 1 ||
+        ([old.label isEqual:draft.label] && rseFontSize(old) == rseFontSize(draft) &&
+         old.regular == draft.regular && old.italic == draft.italic && old.alignment == draft.alignment))) return;
+    [self change:old to:[draft copy]];
 }
 - (void)editText:(RSEMark *)mark replacing:(BOOL)editing {
-    NSAlert *alert = [NSAlert new];
-    alert.messageText = editing ? @"修改文字" : @"添加文字";
-    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0,0,340,26)];
-    field.stringValue = mark.label ?: @"";
-    alert.accessoryView = field;
-    [alert addButtonWithTitle:editing ? @"应用" : @"添加"];
-    [alert addButtonWithTitle:@"取消"];
-    alert.window.initialFirstResponder = field;
-    [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response) {
-        if (response == NSAlertFirstButtonReturn && self.window && (!editing || self.picked == mark))
-            [self setText:field.stringValue onMark:mark replacing:editing];
+    NSWindow *owner = self.window;
+    if (!owner || owner.contentView != self || owner.attachedSheet || self.working) return;
+    NSArray *marks = self.marks;
+    NSRect crop = self.selection;
+    RSShape *shape = self.shape;
+    RSETextForm *form = [[RSETextForm alloc] initWithMark:mark];
+    NSPanel *sheet = [[NSPanel alloc] initWithContentRect:form.frame styleMask:NSWindowStyleMaskTitled
+        backing:NSBackingStoreBuffered defer:NO];
+    sheet.releasedWhenClosed = NO;
+    sheet.hidesOnDeactivate = NO;
+    sheet.title = editing ? @"修改文字" : @"添加文字";
+    sheet.contentView = form;
+    sheet.initialFirstResponder = form.input;
+    [owner beginSheet:sheet completionHandler:^(NSModalResponse response) {
+        if (self.window != owner || owner.contentView != self) return;
+        [owner makeFirstResponder:self];
+        RSEMark *result = [form result:response];
+        if (result && self.marks == marks && self.shape == shape && NSEqualRects(self.selection,crop) && !self.working)
+            [self applyText:result replacing:editing ? mark : nil];
     }];
+    [sheet makeFirstResponder:form.input];
+    if (editing) [form.input selectAll:nil];
 }
 - (void)pickAt:(NSPoint)p doubleClick:(BOOL)twice toggle:(BOOL)toggle {
     RSEMark *hit = [self containsSelectedPoint:p] ? rsePick(self.marks,p,4/self.scale) : nil;
@@ -3341,7 +3663,9 @@ static int rseSmokeEditing(RSECanvas *canvas) {
     [canvas pickAt:NSMakePoint(222,102) doubleClick:NO];
     [canvas finishDrag:YES];
     if (canvas.picked != text) return 25;
-    [canvas setText:@"NEW" onMark:text replacing:YES];
+    RSEMark *replacement = [text copy];
+    replacement.label = @"NEW";
+    [canvas applyText:replacement replacing:text];
     if (![canvas.picked.label isEqual:@"NEW"] || ![text.label isEqual:@"OLD"]) return 25;
     [canvas invoke:RSEUndo];
     if (canvas.picked != text) return 25;
@@ -3534,6 +3858,116 @@ static NSData *rseWatermarkPixels(id source, CGRect crop, NSArray *marks, RSWate
         CGImageGetBytesPerRow(image) != crop.size.width*4) return nil;
     NSData *data = CFBridgingRelease(CGDataProviderCopyData(CGImageGetDataProvider(image)));
     return data.length == crop.size.width*crop.size.height*4 ? data : nil;
+}
+
+// Exercise double-click routing without presenting a sheet.
+@interface RSETextProbe : RSECanvas
+@property(strong) RSEMark *requested;
+@end
+@implementation RSETextProbe
+- (void)editText:(RSEMark *)mark replacing:(BOOL)editing {
+    self.requested = editing ? mark : nil;
+}
+@end
+
+static int rseSmokeMultiline(id source) {
+    if (rseTextKey(36,0,YES) != RSETextSystemKey || rseTextKey(53,0,YES) != RSETextSystemKey ||
+        rseTextKey(36,NSEventModifierFlagShift,YES) != RSETextSystemKey ||
+        rseTextKey(36,0,NO) != RSETextApply || rseTextKey(76,0,NO) != RSETextApply ||
+        rseTextKey(53,0,NO) != RSETextCancel ||
+        ![rseTextLines(@"一\r\n二\r三\u2028四\u2029五") isEqual:@"一\n二\n三\n四\n五"]) return 170;
+    RSETextProbe *v = [[RSETextProbe alloc] initWithFrame:NSMakeRect(0,0,840,620)];
+    v.source = source;
+    [v configure];
+    RSEMark *seed = [RSEMark new];
+    seed.tool = RSEText;
+    seed.colour = NSColor.blackColor;
+    seed.weight = 4;
+    seed.start = seed.end = NSMakePoint(58,38);
+    RSETextForm *form = [[RSETextForm alloc] initWithMark:seed];
+    if (form.applyButton.enabled || form.draft.fontSize != 20 || form.draft.regular ||
+        form.draft.italic || form.draft.alignment != NSTextAlignmentLeft) return 171;
+    form.input.string = [@"A" stringByPaddingToLength:RSETextLimit+1 withString:@"B" startingAtIndex:0];
+    [form refreshDraft:nil];
+    if ([form result:NSModalResponseOK]) return 172;
+
+    form.input.string = @"WWWWWWWW";
+    form.input.selectedRange = NSMakeRange(form.input.string.length,0);
+    NSEvent *shiftReturn = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagShift timestamp:0 windowNumber:0 context:nil
+        characters:@"\r" charactersIgnoringModifiers:@"\r" isARepeat:NO keyCode:36];
+    [form.input keyDown:shiftReturn];
+    [form.input insertText:@"\nXX" replacementRange:form.input.selectedRange];
+    [form refreshDraft:nil];
+    if (![form.draft.label isEqual:@"WWWWWWWW\n\nXX"] || [form result:NSModalResponseCancel] ||
+        seed.label || v.history.count) return 173;
+    [v applyText:[form result:NSModalResponseOK] replacing:nil];
+    RSEMark *original = v.marks.firstObject;
+    if (!original || original == form.draft || v.history.count != 1) return 174;
+    [v invoke:RSEEdit];
+    [v pickAt:NSMakePoint(63,44) doubleClick:YES];
+    if (v.requested != original || v.picked != original || v.editingDrag) return 175;
+    form = [[RSETextForm alloc] initWithMark:original];
+    [v applyText:[form result:NSModalResponseOK] replacing:original];
+    if (v.history.count != 1) return 176;
+    form.sizeSlider.doubleValue = 32;
+    form.italic.state = NSControlStateValueOn;
+    form.bold.state = NSControlStateValueOff;
+    form.alignment.selectedSegment = 2;
+    [form refreshDraft:nil];
+    [v applyText:[form result:NSModalResponseOK] replacing:original];
+    RSEMark *styled = v.picked;
+    if (v.history.count != 2 || !styled.regular || !styled.italic || styled.fontSize != 32 ||
+        styled.alignment != NSTextAlignmentRight || ![styled.label isEqual:original.label]) return 177;
+    [v invoke:RSEUndo];
+    if (v.picked != original || original.italic || original.regular || rseFontSize(original) != 20) return 178;
+    [v invoke:RSERedo];
+    if (v.picked != styled) return 179;
+    [v invoke:RSEWeight];
+    if (rseFontSize(v.picked) != 40 || !v.picked.italic || !v.picked.regular) return 180;
+    [v invoke:RSEUndo];
+
+    // A long first line, a blank line, then two letters. Check actual source
+    // pixels, including nonzero crop origin and a moved mark, at all alignments.
+    CGRect crop = CGRectMake(32,18,432,202);
+    RSEMark *moved = rseMoved(@[v.picked],crop,14,5).firstObject;
+    if (!moved || moved.alignment != NSTextAlignmentRight || moved.fontSize != 32) return 181;
+    NSTextAlignment alignments[] = {NSTextAlignmentLeft,NSTextAlignmentCenter,NSTextAlignmentRight};
+    for (int i=0; i<3; ++i) {
+        RSEMark *m = [moved copy];
+        m.alignment = alignments[i];
+        CGRect box = rseInkBounds(m);
+        if (box.origin.x != 72 || box.origin.y != 43 || box.size.width < 160 ||
+            !CGRectContainsRect(crop,box)) return 182;
+        CGFloat h = box.size.height/3;
+        CGPoint blank = CGPointMake(CGRectGetMidX(box),CGRectGetMidY(box));
+        CGPoint last = CGPointMake(box.origin.x+box.size.width*(.09+.41*i),box.origin.y+2.5*h);
+        CGPoint miss = CGPointMake(i ? box.origin.x+3 : CGRectGetMaxX(box)-3,last.y);
+        if (rseHit(m,blank,0) || !rseHit(m,last,0) || rseHit(m,miss,0)) return 183;
+        NSData *data = rseWatermarkPixels(source,crop,@[m],nil);
+        if (!data) return 184;
+        NSUInteger first = 0, bottom = 0;
+        CGFloat xSum = 0;
+        for (NSUInteger y=0; y<202; ++y) for (NSUInteger x=0; x<432; ++x) {
+            const uint8_t *p = (const uint8_t *)data.bytes+4*(y*432+x);
+            if (p[0] > 100) continue;
+            CGFloat row = (y+crop.origin.y-box.origin.y)/h;
+            if (row >= 0 && row < 1) first++;
+            else if (row >= 2 && row < 3) { bottom++; xSum += x+crop.origin.x; }
+            else return 185;
+        }
+        if (!bottom || first < 2*bottom || fabs(xSum/bottom-last.x) > box.size.width*.08) return 186;
+        RSEMark *mask = [RSEMark new];
+        mask.tool = RSECover;
+        mask.weight = 4;
+        mask.colour = NSColor.whiteColor;
+        mask.start = crop.origin;
+        mask.end = CGPointMake(CGRectGetMaxX(crop),CGRectGetMaxY(crop));
+        if (rsePick(@[mask,m],last,0) ||
+            ![rseWatermarkPixels(source,crop,@[mask,m],nil) isEqual:rseWatermarkPixels(source,crop,@[mask],nil)])
+            return 187;
+    }
+    return 0;
 }
 
 static int rseSmokeWatermark(id source) {
@@ -3935,6 +4369,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (stitched) return stitched;
             int watermark = rseSmokeWatermark(source);
             if (watermark) return watermark;
+            int multiline = rseSmokeMultiline(source);
+            if (multiline) return multiline;
             int objects = rseSmokeObjects(source);
             if (objects) return objects;
             RSECanvas *canvas = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,880,600)];

@@ -958,6 +958,32 @@ impl AppStore {
         Ok(removed)
     }
 
+    /// Check the displayed revision in the same snapshot as the deletion.
+    /// Recheck the gesture after SQLite has acquired its write lock. Dropping
+    /// the transaction also rolls back the removal of auxiliary history data.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn delete_clip_if_current(
+        &self,
+        id: &str,
+        matches: impl FnOnce(&ClipRecord) -> bool,
+        before_commit: impl FnOnce() -> bool,
+    ) -> Result<bool, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        if !matches(&self.get_clip(id)?) {
+            return Ok(false);
+        }
+        let removed = if let Some((connection, core)) = self.conn.core() {
+            core.delete_exact(connection, "history", &[id.to_owned()]).map_err(core_error)?
+        } else {
+            self.delete_clip_with_missing_status(id)?
+        };
+        if removed != 1 || !before_commit() {
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub fn delete_clips(&self, ids: &[String]) -> Result<usize, StoreError> {
         if let Some((c,core))=self.conn.core(){return core.delete_exact(c,"history",ids).map_err(core_error);}
         let transaction = self.conn.unchecked_transaction()?;
@@ -1692,6 +1718,23 @@ mod tests {
     use super::*;
     use crate::model::ClipRecord;
     use tempfile::tempdir;
+
+    #[test]
+    fn macos_quick_delete_transaction_rolls_back_after_a_late_cancel() {
+        let dir = tempdir().unwrap();
+        let db = AppStore::open(&dir.path().join("userdata.db")).unwrap();
+        let original = ClipRecord::new_text("selected", "fixture");
+        db.insert_clip(&original, true).unwrap();
+        let id = &original.id;
+        assert!(!db.delete_clip_if_current(id, |_| false, || panic!("stale row")).unwrap());
+        assert!(!db.delete_clip_if_current(id, |_| true, || {
+            assert!(matches!(db.get_clip(id), Err(StoreError::NotFound(_))));
+            false
+        }).unwrap());
+        assert_eq!(db.get_clip(id).unwrap().content_hash, original.content_hash);
+        assert!(db.delete_clip_if_current(id, |row| row.id == *id, || true).unwrap());
+        assert!(matches!(db.get_clip(id), Err(StoreError::NotFound(_))));
+    }
 
     fn lan_performance_store() -> (tempfile::TempDir, AppStore) {
         let temporary_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.tmp/lan-perf-20261018");

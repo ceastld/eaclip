@@ -755,6 +755,16 @@ fn quick_paste_fields(cfg: &QuickPasteConfig, hotkeys: &GlobalHotkeys) -> Vec<Va
             600,
             1,
         ),
+        #[cfg(target_os = "macos")]
+        field(
+            "EnableDeleteShortcut",
+            tr("按 D 删除当前记录", "Press D to delete the selected item"),
+            tr("在便捷粘贴预览中按住 ⌥ 再按 D，会立即删除选中记录并关闭预览。松开 ⌥ 不会粘贴。", "While the preview is open, hold ⌥ and press D to immediately delete the selected item and close the preview without pasting."),
+            tr("常规", "General"),
+            "checkbox",
+            9,
+            json!(cfg.enable_delete_shortcut),
+        ),
     ]
 }
 
@@ -1132,6 +1142,8 @@ mod tests {
                 "BurstGapSeconds",
                 "MaxQueueLength",
                 "SessionIdleSeconds",
+                #[cfg(target_os = "macos")]
+                "EnableDeleteShortcut",
             ]
         );
         assert_eq!(form["fields"][0]["formEditor"], "hotkey");
@@ -1139,8 +1151,7 @@ mod tests {
         assert!(!keys.iter().any(|k| {
             matches!(
                 k.as_str(),
-                "EnableDeleteShortcut"
-                    | "EnablePasteEnterShortcut"
+                "EnablePasteEnterShortcut"
                     | "EnableFifoShortcut"
                     | "Shortcut1Action"
                     | "Shortcut2Action"

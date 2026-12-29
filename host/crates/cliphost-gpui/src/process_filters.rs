@@ -2335,7 +2335,11 @@ impl Render for ProcessFilterEditor {
                         )
                         .child(text_block(
                             tr("当前前台软件", "Active app").into(),
-                            tr("切到哪个软件，就只看它复制的内容", "Follows whichever app is in front").into(),
+                            if cfg!(target_os = "macos") {
+                                tr("只看最近切换到的其他应用复制的内容", "Follows the most recently active app outside EaClip")
+                            } else {
+                                tr("切到哪个软件，就只看它复制的内容", "Follows whichever app is in front")
+                            }.into(),
                         ))
                         .child(check(on))
                         .on_click(cx.listener(|this, _, _, cx| {

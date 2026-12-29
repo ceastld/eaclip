@@ -67,6 +67,12 @@ fn layout() -> &'static Layout {
             term.label = None;
             term.aliases = Some("常用设置 Frequently used 点击操作 单击复制 双击复制 鼠标 click double click".into());
         }
+        #[cfg(target_os = "macos")]
+        if let Some(list) = layout.sections.get_mut("quickPaste").and_then(|sections| {
+            sections.iter_mut().find(|s| s.keys.iter().any(|key| key == "ListLimit"))
+        }) {
+            list.keys.push("EnableDeleteShortcut".into());
+        }
         #[cfg(all(target_os = "macos", feature = "fusion"))]
         if let Some(tabs) = layout.sections.get_mut("clip").and_then(|sections| {
             sections.iter_mut().find(|s| s.keys.iter().any(|key| key == "ClipListTabMode"))
