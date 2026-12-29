@@ -196,6 +196,11 @@ pub enum ItemAction {
     Reveal = 131072,
     CopyGif = 262144,
     ExportPdf = 524288,
+    Adjust = 1048576,
+    Inspect = 2097152,
+    Compare = 4194304,
+    SplitImage = 8388608,
+    ExportBatch = 16777216,
 }
 
 /// The host retains the original list lease until a choice or cancellation.

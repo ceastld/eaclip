@@ -3,7 +3,7 @@
 #import <AppKit/AppKit.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
-#import "macos_local_file.h"
+#import "macos_image_adjust.h"
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
@@ -16,17 +16,13 @@
 
 extern void rustshot_gallery_saved_if_current(NSURL *, uint64_t, uint64_t);
 
-typedef struct { size_t items; uint64_t pixels; uint32_t side; } ToolLimits;
-typedef struct { uint32_t width, height; } ToolSize;
 typedef struct { uint32_t x, y, width, height; } ToolPlacement;
 typedef bool (*Planner)(const ToolSize *, size_t, uint32_t, uint32_t, uint32_t,
                         ToolPlacement *, ToolSize *);
 typedef struct { uint32_t mode, columns, gap; double seconds; } ToolOptions;
 enum { RSVertical, RSHorizontal, RSGrid, RSLongImage, RSAnimation, RSPdf };
-enum { ToolOK, ToolCount, ToolInput, ToolSizeError, ToolExists, ToolSave, ToolCancel,
-       ToolPdfCount, ToolPdfSize };
 
-static NSString *toolError(int status) {
+NSString *rsImageToolError(int status) {
     switch (status) {
         case ToolCount: return @"请选择 2 至 4096 张本地静态图片。";
         case ToolPdfCount: return @"请选择 1 至 128 张本地静态图片。";
@@ -34,6 +30,7 @@ static NSString *toolError(int status) {
         case ToolInput: return @"无法打开图片，请检查文件是否已下载到本地、格式是否受支持，且不是动图或多页文件。";
         case ToolSizeError: return @"图片过大。输入和输出各限 3200 万像素，单边最多 65535 像素。GIF 按全部帧合计。";
         case ToolExists: return @"文件已存在，请选择其他文件名。";
+        case ToolOutputLimit: return @"文件超过 64 MiB，请减小尺寸或改用 JPEG。";
         default: return @"图片导出失败，请检查可用空间和文件夹的写入权限。";
     }
 }
@@ -118,13 +115,33 @@ static int readStaticImage(id input, ToolLimits limits, uint64_t *remaining,
     }
 }
 
-static CGContextRef newBitmap(ToolSize size) {
-    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    if (!space) return NULL;
-    CGContextRef context = CGBitmapContextCreate(NULL, size.width, size.height, 8, size.width * 4,
-        space, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-    CGColorSpaceRelease(space);
-    return context;
+int rsToolLoadStill(id input, ToolLimits limits, uint64_t *remaining, CGImageRef *out) {
+    if (!out) return ToolInput;
+    *out = NULL;
+    if (!input || !remaining) return ToolInput;
+    @autoreleasepool {
+        @try {
+            NSMutableArray *images = [NSMutableArray arrayWithCapacity:1];
+            uint64_t budget = MIN(*remaining,limits.pixels);
+            uint64_t available = budget;
+            ToolSize size;
+            int status = readStaticImage(input,limits,&available,images,&size);
+            if (status) return status;
+            if (images.count != 1 || available >= budget) return ToolInput;
+            *out = CGImageRetain((__bridge CGImageRef)images.firstObject);
+            *remaining -= budget - available;
+            return ToolOK;
+        } @catch (NSException *error) { return ToolInput; }
+    }
+}
+
+int rustshot_decode_still(NSData *data, uint64_t *remaining, CGImageRef *out) {
+    if (!out) return ToolInput;
+    *out = NULL;
+    if (!data.length || data.length > 128000000 + 1024*1024) return ToolInput;
+    RSHistoryImage *source = [RSHistoryImage new];
+    source.data = data;
+    return rsToolLoadStill(source,(ToolLimits){1,32000000,65535},remaining,out);
 }
 
 static int encodeImages(NSArray *images, ToolOptions options, ToolSize canvas,
@@ -227,15 +244,6 @@ static int encodePdf(NSArray *sources, NSURL *file, ToolLimits limits,
     }
     CGPDFDocumentRelease(doc);
     return complete ? ToolOK : ToolSave;
-}
-
-static BOOL currentToolPath(NSURL *url, BOOL directory, const struct stat *expected) {
-    int fd = gLocal(url.path,directory);
-    if (fd < 0) return NO;
-    struct stat actual;
-    BOOL match = !fstat(fd,&actual) && expected->st_dev == actual.st_dev && expected->st_ino == actual.st_ino;
-    close(fd);
-    return match;
 }
 
 static int exportImagesTo(NSArray *urls, NSURL *target, ToolOptions options,
@@ -486,7 +494,7 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
     } else if (status != ToolCancel) {
         NSAlert *alert = [NSAlert new];
         alert.messageText = @"EaClip 图片工具";
-        alert.informativeText = toolError(status);
+        alert.informativeText = rsImageToolError(status);
         [alert runModal];
     }
     atomic_store(&toolsBusy, false);
@@ -539,7 +547,7 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
     struct stat info;
     if (lstat(url.fileSystemRepresentation, &info) && errno == ENOENT) return YES;
     if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteFileExistsError
-        userInfo:@{NSLocalizedDescriptionKey:toolError(ToolExists)}];
+        userInfo:@{NSLocalizedDescriptionKey:rsImageToolError(ToolExists)}];
     return NO;
 }
 
@@ -614,6 +622,26 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
     }];
 }
 @end
+
+int rustshot_image_tools_adjust(ToolLimits limits, const uint8_t *bytes, size_t len) {
+    @autoreleasepool {
+        if (!NSThread.isMainThread) return 1;
+        if (atomic_exchange(&toolsBusy,true)) return 2;
+        @try {
+            RSHistoryImage *source = nil;
+            if (bytes || len) {
+                RSHistoryBytes part = {bytes,len};
+                source = copyHistory(&part,1,limits).firstObject;
+                if (!source) { atomic_store(&toolsBusy,false); return 3; }
+            }
+            rsOpenAdjustment(source,limits,^{ atomic_store(&toolsBusy,false); });
+            return 0;
+        } @catch (NSException *error) {
+            atomic_store(&toolsBusy,false);
+            return 3;
+        }
+    }
+}
 
 int rustshot_image_tools_history(Planner planner, ToolLimits limits, const RSHistoryBytes *parts, size_t count, bool pdf) {
     @autoreleasepool {

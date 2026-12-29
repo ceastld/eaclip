@@ -9,6 +9,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_gallery_gif.h");
         println!("cargo:rerun-if-changed=src/macos_quick_save.h");
         println!("cargo:rerun-if-changed=src/macos_pin_ocr.h");
+        println!("cargo:rerun-if-changed=src/macos_image_adjust.h");
         println!("cargo:rerun-if-changed=src/macos_selection.h");
         if std::env::var_os("CARGO_FEATURE_SMOKE_TESTS").is_some() {
             build.define("RUSTSHOT_SMOKE", None);
@@ -27,6 +28,9 @@ fn main() {
             "src/macos_record_overlay.m",
             "src/macos_scroll.m",
             "src/macos_image_tools.m",
+            "src/macos_image_adjust.m",
+            "src/macos_image_inspect.m",
+            "src/macos_image_batch.m",
         ] {
             println!("cargo:rerun-if-changed={source}");
             build.file(source);

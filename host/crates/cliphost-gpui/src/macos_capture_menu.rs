@@ -28,6 +28,7 @@ actions!(
         ComposeImages,
         ComposeSelection,
         ImagesToPdf,
+        AdjustImage,
         PinClipboard,
         ManagePins,
         HidePins,
@@ -259,6 +260,7 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     bind!(AnnotateFile, editor::open_file);
     bind!(ComposeImages, tools::open);
     bind!(ImagesToPdf, tools::open_pdf);
+    bind!(AdjustImage, tools::open_adjust);
     cx.on_action(move |_: &ComposeSelection, cx| {
         let _ = handle.update(cx, |view, _, cx| view.macos_compose_selected(cx));
     });
@@ -339,6 +341,7 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
                     ComposeImages,
                 ),
                 MenuItem::action(tr("本地图片转 PDF…", "Local Images to PDF…"), ImagesToPdf),
+                MenuItem::action(tr("调整本地图片大小与格式…", "Resize and Convert Local Image…"), AdjustImage),
                 MenuItem::separator(),
                 MenuItem::action(
                     tr("录制当前屏幕…", "Record Current Display…"),

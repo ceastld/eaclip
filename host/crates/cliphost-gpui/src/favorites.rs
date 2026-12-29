@@ -112,9 +112,7 @@ pub(crate) fn favorite_hover_plan(item: &FavorItemDto) -> crate::hover::RowHover
 pub enum FavoritesEvent {
     Edit(String),
     #[cfg(all(target_os = "macos", feature = "fusion"))]
-    MacPinSelected(bool),
-    #[cfg(all(target_os = "macos", feature = "fusion"))]
-    MacExportPdf,
+    MacImageOrPin(rustshot::macos_pin::ItemAction),
     RecognizeImage(String, cliphost_core::host::NativeClipboardActionRequest),
     /// Empty means the existing home panel; a folder id navigates that panel.
     OpenPanel(String),
@@ -843,6 +841,19 @@ impl NativeFavoritesView {
     #[cfg(target_os = "macos")]
     pub(crate) fn clear_macos_hover(&self) {
         self.macos_hover.clear();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn macos_hover_current(
+        &self, id: &str, index: usize, generation: u64, session: u64, image: bool, cx: &gpui::App,
+    ) -> bool {
+        self.active && self.native_owner_enabled && !self.loading && !self.blocks_external_navigation()
+            && !self.display_panel && self.menu_lease.is_none() && !self.scrollbar_drag_active()
+            && !self.native_dragging && !self.is_composing(cx)
+            && self.generation == generation && self.native_session == session
+            && (!image || !self.image_hover_disabled)
+            && self.visible.get(index).is_some_and(|item| item.id == id && !item.is_folder
+                && (category(item) == Category::Image) == image)
     }
 
     fn cancel_native_hover(&mut self) {
@@ -1976,6 +1987,10 @@ impl NativeFavoritesView {
     }
 
     fn blur_search_from_pointer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if self.macos_hover.over_preview(window) {
+            return;
+        }
         if self.dialog.is_some()
             || !self.search.read(cx).focus_handle().is_focused(window)
             || self.search.read(cx).is_composing()
@@ -4046,7 +4061,8 @@ impl NativeFavoritesView {
         let row = row.when(self.active && !self.loading && !self.blocks_external_navigation()
             && !self.display_panel && self.menu_lease.is_none() && !self.scrollbar_drag_active()
             && !self.native_dragging && !self.is_composing(cx), |row| {
-            row.children(self.macos_hover.favorite(self.host.clone(), &item,
+            row.children(self.macos_hover.favorite(self.host.clone(),
+                crate::view::macos_hover::Page::Favorites(hover_owner.clone()), &item,
                 (index, generation, hover_session), !self.image_hover_disabled, theme))
         });
         let row = row

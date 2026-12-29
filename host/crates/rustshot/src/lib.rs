@@ -81,5 +81,14 @@ pub mod macos_record;
 pub mod macos_image_tools;
 
 #[cfg(target_os = "macos")]
+mod image_split;
+
+#[cfg(any(target_os = "macos", all(windows, test)))]
+pub mod macos_image_batch;
+
+#[cfg(target_os = "macos")]
+pub mod macos_image_inspect;
+
+#[cfg(target_os = "macos")]
 #[path = "image_tool_geometry.rs"]
 mod image_tool_geometry;

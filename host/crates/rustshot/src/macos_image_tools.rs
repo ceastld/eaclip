@@ -1,5 +1,5 @@
 //! Geometry is calculated once in physical pixels. ImageIO handles the
-//! orientation-aware decode and the PNG/GIF encoders on a background queue.
+//! orientation-aware decode and the PNG/JPEG/GIF encoders on a background queue.
 use crate::{geometry::Rect, image_tool_geometry::ContentRect};
 use std::fmt;
 
@@ -224,6 +224,7 @@ struct ImagePart {
 
 unsafe extern "C" {
     fn rustshot_image_tools_open(planner: Planner, limits: Limits, pdf: bool) -> i32;
+    fn rustshot_image_tools_adjust(limits: Limits, bytes: *const u8, len: usize) -> i32;
     fn rustshot_image_tools_history(
         planner: Planner,
         limits: Limits,
@@ -234,6 +235,8 @@ unsafe extern "C" {
     fn rustshot_image_tools_busy() -> bool;
     #[cfg(all(test, target_os = "macos"))]
     fn rustshot_image_tools_fixture(planner: Planner, limits: Limits) -> i32;
+    #[cfg(all(test, target_os = "macos"))]
+    fn rustshot_image_adjust_fixture(limits: Limits) -> i32;
 }
 
 /// Present the picker, order controls and export dialog from the main thread.
@@ -243,6 +246,20 @@ pub fn open() -> Result<(), ImageToolsError> {
 
 pub fn open_pdf() -> Result<(), ImageToolsError> {
     check(unsafe { rustshot_image_tools_open(layout, PDF_LIMITS, true) })
+}
+
+/// Pick one local still image and adjust a new copy on the application main thread.
+pub fn open_adjust() -> Result<(), ImageToolsError> {
+    check(unsafe { rustshot_image_tools_adjust(LIMITS, std::ptr::null(), 0) })
+}
+
+/// Adjust a managed history or favorite snapshot, without opening its original
+/// path. The native side copies the encoded bytes before returning.
+pub fn adjust_image(bytes: &[u8]) -> Result<(), ImageToolsError> {
+    if !(1..=64 * 1024 * 1024).contains(&bytes.len()) {
+        return Err(ImageToolsError::Selection);
+    }
+    check(unsafe { rustshot_image_tools_adjust(LIMITS, bytes.as_ptr(), bytes.len()) })
 }
 
 fn check(status: i32) -> Result<(), ImageToolsError> {
@@ -367,5 +384,12 @@ mod tests {
     #[test]
     fn synthetic_images_export_ordered_pdf_pages_png_and_animated_gif() {
         assert_eq!(unsafe { rustshot_image_tools_fixture(layout, LIMITS) }, 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn adjustment_renders_and_saves_verified_copies_without_ui() {
+        assert_eq!(adjust_image(&[]), Err(ImageToolsError::Selection));
+        assert_eq!(unsafe { rustshot_image_adjust_fixture(LIMITS) }, 0);
     }
 }

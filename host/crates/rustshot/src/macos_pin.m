@@ -1659,16 +1659,28 @@ bool rustshot_macos_pin_menu(uint32_t actions, void *context, PinMenuReply reply
                         menuAction(menu, label(zh, en), choice, @selector(selectItem:)).tag = tag;
                 };
                 add(1, @"复制", @"Copy");
-                add(262144, @"复制为 GIF", @"Copy as GIF");
                 add(8, @"复制为纯文本", @"Copy as Plain Text");
                 add(16, @"按选择顺序倒序复制", @"Copy in Reverse Selection Order");
                 add(2, @"贴到屏幕", @"Pin to Screen");
                 add(32768, @"多图贴到屏幕", @"Pin Selected Images");
-                add(65536, @"拼图与 GIF…", @"Combine Images or Create GIF…");
-                add(524288, @"转为 PDF…", @"Export as PDF…");
-                add(131072, @"在 Finder 中显示", @"Show in Finder");
                 add(4, @"标注图片…", @"Annotate Image…");
-                add(2048, @"识别文字并收藏…", @"Recognize Text and Save to Favorites…");
+                add(1048576, @"调整大小与格式…", @"Resize and Convert…");
+                add(4194304, @"对比图片…", @"Compare Images…");
+                add(65536, @"拼图与 GIF…", @"Combine Images or Create GIF…");
+                NSMenu *tools = [[NSMenu alloc] initWithTitle:label(@"图片工具", @"Image Tools")];
+                void (^tool)(uint32_t, NSString *, NSString *) = ^(uint32_t tag, NSString *zh, NSString *en) {
+                    if (actions & tag)
+                        menuAction(tools, label(zh, en), choice, @selector(selectItem:)).tag = tag;
+                };
+                tool(2097152, @"查看大图、取色与测量…", @"Inspect, Pick Color and Measure…");
+                tool(8388608, @"分割图片…", @"Split Image…");
+                tool(2048, @"识别文字并收藏…", @"Recognize Text and Save to Favorites…");
+                tool(262144, @"复制为 GIF", @"Copy as GIF");
+                tool(524288, @"转为 PDF…", @"Export as PDF…");
+                tool(16777216, @"批量导出…", @"Batch Export…");
+                if (tools.numberOfItems)
+                    [menu addItemWithTitle:tools.title action:NULL keyEquivalent:@""].submenu = tools;
+                add(131072, @"在 Finder 中显示", @"Show in Finder");
                 if (menu.numberOfItems && (actions & 512)) [menu addItem:NSMenuItem.separatorItem];
                 add(32, @"编辑内容…", @"Edit Content…");
                 add(8192, @"按行拆分", @"Split by Line");

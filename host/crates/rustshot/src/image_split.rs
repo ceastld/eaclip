@@ -1,12 +1,14 @@
 //! 内部分割工具：先建立有限计划，预览和逐项保存使用同一行优先编号。
+use crate::image_tools::{validate_output, ToolError, ToolLimits, ToolResult};
+#[cfg(windows)]
 use crate::{
     capture::Image,
     image_tools::{
-        allocate_pixels, check_cancel, require_request, validate_input, validate_output,
-        ProcessedImage, SavedImage, ToolError, ToolLimits, ToolResult,
+        allocate_pixels, check_cancel, require_request, validate_input, ProcessedImage, SavedImage,
     },
     save_options::SaveEncoding,
 };
+#[cfg(windows)]
 use std::{path::PathBuf, sync::atomic::AtomicBool};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,6 +113,7 @@ pub(crate) struct SplitPlan {
 
 impl SplitPlan {
     /// 调用者在源或参数变化时递增 request_id；旧计划不能用于新请求的保存。
+    #[cfg(windows)]
     pub(crate) fn new(
         source: &Image,
         options: &SplitOptions,
@@ -118,10 +121,21 @@ impl SplitPlan {
         request_id: u64,
     ) -> ToolResult<Self> {
         validate_input(source, limits)?;
+        Self::from_size(source.width, source.height, options, limits, request_id)
+    }
+
+    /// 只使用已解码的像素尺寸，原图可以由平台的图像解码器持有。
+    pub(crate) fn from_size(
+        width: u32,
+        height: u32,
+        options: &SplitOptions,
+        limits: ToolLimits,
+        request_id: u64,
+    ) -> ToolResult<Self> {
         // 切片没有重叠，所有成品的总像素数等于原图，不逐片绕过总预算。
-        validate_output(source.width, source.height, limits)?;
-        let column_count = axis_count(source.width, &options.columns, limits.max_items)?;
-        let row_count = axis_count(source.height, &options.rows, limits.max_items)?;
+        validate_output(width, height, limits)?;
+        let column_count = axis_count(width, &options.columns, limits.max_items)?;
+        let row_count = axis_count(height, &options.rows, limits.max_items)?;
         if column_count
             .checked_mul(row_count)
             .is_none_or(|count| count > limits.max_items)
@@ -129,10 +143,10 @@ impl SplitPlan {
             return Err(too_many_pieces());
         }
         Ok(Self {
-            source_width: source.width,
-            source_height: source.height,
-            columns: axis_spans(source.width, &options.columns, column_count)?,
-            rows: axis_spans(source.height, &options.rows, row_count)?,
+            source_width: width,
+            source_height: height,
+            columns: axis_spans(width, &options.columns, column_count)?,
+            rows: axis_spans(height, &options.rows, row_count)?,
             limits,
             request_id,
         })
@@ -165,7 +179,10 @@ impl SplitPlan {
             height: y.length,
         })
     }
+}
 
+#[cfg(windows)]
+impl SplitPlan {
     fn validate_source(&self, source: &Image) -> ToolResult<()> {
         validate_input(source, self.limits)?;
         if (source.width, source.height) != (self.source_width, self.source_height) {
@@ -375,12 +392,14 @@ fn axis_spans(length: u32, split: &AxisSplit, count: usize) -> ToolResult<Vec<Sp
     Ok(spans)
 }
 
+#[cfg(windows)]
 pub(crate) struct SplitOutput {
     directory: PathBuf,
     stem: String,
     encoding: SaveEncoding,
 }
 
+#[cfg(windows)]
 impl SplitOutput {
     /// 只规划命名；目录必须由调用者明确选择且已存在。
     pub(crate) fn new(directory: PathBuf, stem: &str, encoding: SaveEncoding) -> ToolResult<Self> {
@@ -414,6 +433,7 @@ impl SplitOutput {
     }
 }
 
+#[cfg(windows)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SplitOutcome {
     Saved(SavedImage),
@@ -421,6 +441,7 @@ pub(crate) enum SplitOutcome {
     Cancelled,
 }
 
+#[cfg(windows)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SplitItemResult {
     pub piece: SplitPiece,
@@ -428,13 +449,14 @@ pub(crate) struct SplitItemResult {
     pub outcome: SplitOutcome,
 }
 
+#[cfg(windows)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SplitReport {
     pub request_id: u64,
     pub items: Vec<SplitItemResult>,
 }
 
-#[cfg(test)]
+#[cfg(all(windows, test))]
 mod tests {
     use super::*;
 

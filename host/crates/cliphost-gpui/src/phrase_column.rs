@@ -699,7 +699,7 @@ impl ClipboardPreview {
         let row = row.when(!self.snapshot && !self.list_hover_blocked(cx)
             && !self.phrases.loading && !self.search.read(cx).is_composing(), |row| {
             row.children(self.model.host().and_then(|host| self.macos_hover.favorite(
-                host, &item, (index, generation, session),
+                host, crate::view::macos_hover::Page::Clipboard(owner.clone()), &item, (index, generation, session),
                 self.configuration["clipListImageHoverPreviewEnabled"].as_bool() != Some(false), t,
             )))
         });

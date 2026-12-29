@@ -144,7 +144,7 @@ enum ClipboardColumn {
     Phrases,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl ClipboardColumn {
     fn preferred_preview_right(self, split: bool) -> Option<bool> {
         split.then_some(matches!(self, Self::Phrases))
@@ -163,7 +163,7 @@ impl ClipboardColumn {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone, Copy)]
 struct ListHoverTarget {
     column: ClipboardColumn,
@@ -1174,7 +1174,7 @@ impl ClipboardPreview {
         ))
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn list_hover_current(&self, target: ListHoverTarget, id: &str) -> bool {
         if self.favorites_active || self.native_session != target.session {
             return false;
@@ -1303,15 +1303,9 @@ impl ClipboardPreview {
             match event {
                 FavoritesEvent::AddTextInFolder(parent) => this.open_phrase_draft(parent.clone(), false, window, cx),
                 #[cfg(all(target_os = "macos", feature = "fusion"))]
-                FavoritesEvent::MacPinSelected(pin) => {
+                FavoritesEvent::MacImageOrPin(action) => {
                     if this.favorites_active {
-                        this.macos_edit_selected(*pin, cx);
-                    }
-                }
-                #[cfg(all(target_os = "macos", feature = "fusion"))]
-                FavoritesEvent::MacExportPdf => {
-                    if this.favorites_active {
-                        this.macos_pdf_selected(cx);
+                        this.macos_open_selected(*action, cx);
                     }
                 }
                 FavoritesEvent::RecognizeImage(id, request) => this.recognize_image(id.clone(), true, request.clone(), cx),
@@ -1803,6 +1797,7 @@ impl ClipboardPreview {
     #[cfg(all(target_os = "macos", feature = "fusion"))]
     fn macos_tool_in_use() -> bool {
         rustshot::macos_record::is_busy() || rustshot::macos_image_tools::is_busy()
+            || rustshot::macos_image_batch::is_busy() || rustshot::macos_image_inspect::is_busy()
             || rustshot::macos_gallery::is_busy()
             || rustshot::macos_editor::is_active() || rustshot::macos_pin::is_busy()
     }
@@ -2101,6 +2096,10 @@ impl ClipboardPreview {
     }
 
     fn blur_search_from_pointer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if self.macos_hover.over_preview(window) {
+            return;
+        }
         if !self.search.read(cx).focus_handle().is_focused(window)
             || self.search.read(cx).is_composing()
             || self.process_editor.is_some()
@@ -6493,7 +6492,7 @@ impl ClipboardPreview {
             && generation == self.generation && !self.list_hover_blocked(cx)
             && !self.search.read(cx).is_composing(), |element| {
             element.children(self.model.host().and_then(|host| self.macos_hover.history(
-                host, &row.item, (index, generation, hover_session),
+                host, macos_hover::Page::Clipboard(hover_owner.clone()), &row.item, (index, generation, hover_session),
                 self.configuration["clipListImageHoverPreviewEnabled"].as_bool() != Some(false), t,
             )))
         });

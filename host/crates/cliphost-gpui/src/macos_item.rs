@@ -62,10 +62,17 @@ fn menu_actions(rows: &[(&str, bool)], favorite: bool) -> Vec<ItemAction> {
         if visual == Some(true) {
             actions.push(Annotate);
             actions.push(Recognize);
+            actions.extend([Adjust, Inspect, SplitImage]);
         }
     }
     if rows.len() <= 128 && rows.iter().all(|row| image_kind(row.0) == Some(true)) {
         actions.push(ExportPdf);
+        if !single {
+            actions.push(ExportBatch);
+        }
+        if rows.len() == 2 {
+            actions.push(Compare);
+        }
     }
     if !favorite {
         if !single && rows.iter().all(|row| image_kind(row.0) == Some(true)) {
@@ -479,8 +486,9 @@ impl ClipboardPreview {
                     ItemAction::SplitLines => this.run_menu_action("split-lines", item.ids, cx),
                     ItemAction::SplitFiles => this.run_menu_action("split-files", item.ids, cx),
                     ItemAction::Reveal => this.run_menu_action("reveal-file", item.ids, cx),
-                    ItemAction::Compose => this.macos_compose_selected(cx),
-                    ItemAction::ExportPdf => this.macos_pdf_selected(cx),
+                    ItemAction::Compose | ItemAction::ExportPdf | ItemAction::ExportBatch
+                    | ItemAction::SplitImage | ItemAction::Adjust | ItemAction::Inspect
+                    | ItemAction::Compare => this.macos_open_selected(action, cx),
                     ItemAction::MoveToTop | ItemAction::Unpin | ItemAction::ToggleTop => {
                         this.run_menu_action("pin-toggle", item.ids, cx)
                     }
@@ -509,11 +517,7 @@ impl ClipboardPreview {
         self.macos_open_selected(ItemAction::Compose, cx);
     }
 
-    pub fn macos_pdf_selected(&mut self, cx: &mut Context<Self>) {
-        self.macos_open_selected(ItemAction::ExportPdf, cx);
-    }
-
-    fn macos_open_selected(&mut self, action: ItemAction, cx: &mut Context<Self>) {
+    pub fn macos_open_selected(&mut self, action: ItemAction, cx: &mut Context<Self>) {
         let pin = action == ItemAction::Pin;
         let compose = action == ItemAction::Compose;
         let pdf = action == ItemAction::ExportPdf;
@@ -570,7 +574,7 @@ impl ClipboardPreview {
                         )
                         .to_owned());
                     }
-                    if !compose && !pdf && (ids.is_empty() || ids.len() > 24) {
+                    if pin && (ids.is_empty() || ids.len() > 24) {
                         return Err(
                             tr("一次最多贴出 24 张图片。", "Select up to 24 images.").to_owned()
                         );
@@ -599,6 +603,17 @@ impl ClipboardPreview {
                     return;
                 }
                 let result = data.and_then(|parts| {
+                    if matches!(action, ItemAction::ExportBatch | ItemAction::SplitImage) {
+                        return rustshot::macos_image_batch::open(&parts);
+                    }
+                    if matches!(action, ItemAction::Inspect | ItemAction::Compare) {
+                        return rustshot::macos_image_inspect::open(&parts)
+                            .map_err(|error| error.to_string());
+                    }
+                    if action == ItemAction::Adjust {
+                        return rustshot::macos_image_tools::adjust_image(&parts[0])
+                            .map_err(|error| error.to_string());
+                    }
                     if pdf {
                         return rustshot::macos_image_tools::images_to_pdf(&parts)
                             .map_err(|error| error.to_string());
@@ -645,7 +660,8 @@ mod tests {
         );
         assert_eq!(
             menu_actions(&[image], false),
-            [Copy, CopyGif, Pin, Annotate, Recognize, ExportPdf, Reveal, Edit, Favorite, FavoriteTo, Unpin, Delete]
+            [Copy, CopyGif, Pin, Annotate, Recognize, Adjust, Inspect, SplitImage, ExportPdf,
+             Reveal, Edit, Favorite, FavoriteTo, Unpin, Delete]
         );
         assert_eq!(
             menu_actions(&[text, ("TextClipItem", true)], false),
@@ -669,6 +685,26 @@ mod tests {
         assert!(!menu_actions(&[image, text], false).contains(&PinImages));
         assert!(!menu_actions(&[files], false).contains(&Recognize));
         assert!(menu_actions(&[], false).is_empty());
+    }
+
+    #[test]
+    fn macos_image_tools_route_exact_counts_and_reject_mixed_records() {
+        use ItemAction::*;
+        let image = ("ImageClipItem", false);
+        for n in [1,2,3,24,25,128,129] {
+            let actions = menu_actions(&vec![image;n], false);
+            for tool in [Inspect, Adjust, SplitImage] {
+                assert_eq!(actions.contains(&tool), n == 1);
+            }
+            assert_eq!(actions.contains(&Compare), n == 2);
+            assert_eq!(actions.contains(&ExportBatch), (2..=128).contains(&n));
+        }
+        for other in ["Text", "FileClipItem", "HtmlClipItem"] {
+            let actions = menu_actions(&[image, (other, false)], false);
+            for tool in [Inspect, Adjust, SplitImage, Compare, ExportBatch] {
+                assert!(!actions.contains(&tool));
+            }
+        }
     }
 
     #[test]
@@ -735,7 +771,7 @@ mod tests {
         assert_eq!(menu_actions(&[("Text", false)], true), [Copy, Pin]);
         assert_eq!(
             menu_actions(&[("Image", false)], true),
-            [Copy, CopyGif, Pin, Annotate, Recognize, ExportPdf]
+            [Copy, CopyGif, Pin, Annotate, Recognize, Adjust, Inspect, SplitImage, ExportPdf]
         );
         assert!(menu_actions(&[("File", false)], true).is_empty());
         assert!(menu_actions(&[("Text", false), ("Text", false)], true).is_empty());

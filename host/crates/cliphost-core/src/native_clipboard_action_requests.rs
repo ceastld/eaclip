@@ -181,6 +181,29 @@ impl HostState {
     }
 
     #[cfg(target_os = "macos")]
+    pub fn prepare_macos_hover_copy(
+        self: &Arc<Self>,
+        id: &str,
+        favorite: bool,
+        image: bool,
+        digest: blake3::Hash,
+        request: &NativeClipboardActionRequest,
+    ) -> Result<impl FnOnce() -> Result<(), String> + Send + 'static + use<>, String> {
+        self.verify_native_clipboard_action(request)?;
+        let payload = crate::clipboard_payload::prepare_hover_snapshot(
+            || self.macos_rustshot_item(id, favorite, image, request), image, digest,
+        )?;
+        self.verify_native_clipboard_action(request)?;
+        let host = self.clone();
+        let guard = self.native_clipboard_action_guard(request);
+        // The view rechecks ownership on the UI thread before running this
+        // one-shot commit. No ID lookup or file read follows that check.
+        Ok(move || host.run_clipboard_write_then_guarded(
+            || Ok(payload), |_| Ok(()), None, guard,
+        ))
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn copy_macos_gif_native(
         &self,
         id: &str,
