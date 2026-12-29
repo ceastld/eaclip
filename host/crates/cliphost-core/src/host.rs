@@ -79,14 +79,16 @@ mod macos_local_paths;
 mod macos_favorite_clipboard;
 #[cfg(target_os = "macos")]
 pub use macos_favorite_clipboard::MacClipboardFavorite;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[path = "favorite_transfer.rs"]
 mod favorite_transfer;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 #[path = "macos_favorite_transfer.rs"]
-mod macos_favorite_transfer;
+mod local_favorite_transfer;
+#[cfg(any(windows, target_os = "macos"))]
+pub use local_favorite_transfer::LocalFavoriteTransfer;
 #[cfg(target_os = "macos")]
-pub use macos_favorite_transfer::{MacFavoriteTransfer, MacSelectionExport};
+pub use local_favorite_transfer::{MacFavoriteTransfer, MacSelectionExport};
 #[cfg(any(target_os = "macos", all(windows, test)))]
 #[path = "macos_fifo.rs"]
 mod macos_fifo;
@@ -1206,9 +1208,7 @@ impl HostState {
         Ok(())
     }
 
-    /// GPUI owns the system panel on non-Windows platforms. Apply the same
-    /// isolation and dialog policy before it can present that panel.
-    #[cfg(not(windows))]
+    /// Check isolation and dialog policy before presenting a system picker.
     pub fn native_path_dialogs_enabled(&self) -> bool {
         crate::clipboard::native_dialogs_enabled()
             && self.require_external_effects("browse external paths").is_ok()

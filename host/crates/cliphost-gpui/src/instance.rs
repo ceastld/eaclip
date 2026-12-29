@@ -3,6 +3,10 @@
 
 use std::path::Path;
 
+#[cfg(target_os = "macos")]
+#[path = "macos_instance.rs"]
+pub(crate) mod macos;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Activation {
     Clipboard,

@@ -15,6 +15,14 @@ pub(crate) mod macos_favorite_export;
 
 type Ticket = Arc<AtomicBool>;
 
+#[cfg(any(windows, target_os = "macos"))]
+pub(in crate::management) struct ReviewedPlan {
+    plan: cliphost_core::host::LocalFavoriteTransfer,
+    // Reject an old preview even if a hidden settings window reused its HWND.
+    #[cfg(windows)]
+    picker: cliphost_core::host::NativePickerWindowRequest,
+}
+
 enum Phase<P> {
     Idle,
     Picking,
@@ -163,11 +171,52 @@ fn export_warning() -> &'static str {
     )
 }
 
-#[cfg(target_os = "macos")]
+fn pick_failed() -> String {
+    tr(
+        "无法完成选择，请重试。",
+        "Could not complete the selection. Try again.",
+    )
+    .to_owned()
+}
+
+// The Windows file picker supports multiple selection for other commands.
+// Never infer which package to import from its first result.
+#[cfg(any(windows, test))]
+fn windows_choice(
+    reply: serde_json::Value,
+    import: bool,
+) -> Result<Option<Vec<std::path::PathBuf>>, String> {
+    match reply["cancelled"].as_bool() {
+        Some(true) => return Ok(None),
+        Some(false) => {}
+        None => return Err(pick_failed()),
+    }
+    let path = if import && reply.get("path").is_none() {
+        let paths = reply["paths"].as_array().ok_or_else(pick_failed)?;
+        let [file] = paths.as_slice() else {
+            return Err(tr(
+                "请只选择一个 .eaclip-favorites 文件。",
+                "Select only one .eaclip-favorites file.",
+            )
+            .into());
+        };
+        file.as_str()
+    } else if !import && reply.get("paths").is_none() {
+        reply["path"].as_str()
+    } else {
+        None
+    };
+    let path = path
+        .filter(|s| !s.is_empty() && s.trim() == *s)
+        .ok_or_else(pick_failed)?;
+    Ok(Some(vec![path.into()]))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 mod native {
     use super::super::*;
-    use super::{archive, display_path, size_label, Phase, Ticket};
-    use cliphost_core::host::MacFavoriteTransfer;
+    use super::{archive, display_path, pick_failed, size_label, Phase, ReviewedPlan, Ticket};
+    use cliphost_core::host::LocalFavoriteTransfer;
 
     fn unavailable() -> String {
         tr(
@@ -177,7 +226,7 @@ mod native {
         .to_owned()
     }
 
-    fn portable(plan: &MacFavoriteTransfer) -> bool {
+    fn portable(plan: &LocalFavoriteTransfer) -> bool {
         plan.folders != 0 || plan.texts != 0 || plan.images != 0
     }
 
@@ -222,6 +271,20 @@ mod native {
             };
             let owner = window.window_handle();
             let generation = self.generation;
+            #[cfg(windows)]
+            let request = match crate::platform::hwnd(window)
+                .and_then(|hwnd| self.host.capture_native_picker_window(hwnd.0 as isize))
+            {
+                Ok(request) => request,
+                Err(_) => {
+                    self.transfer.finish(&ticket, Some(Err(pick_failed())));
+                    cx.notify();
+                    return;
+                }
+            };
+            #[cfg(windows)]
+            let picker_host = self.host.clone();
+            #[cfg(target_os = "macos")]
             let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
                 files: import,
                 directories: !import,
@@ -237,9 +300,34 @@ mod native {
             });
             cx.notify();
             cx.spawn_in(window, async move |this, cx| {
-                let selection = picker.await;
+                #[cfg(target_os = "macos")]
+                let selection = picker
+                    .await
+                    .map_err(|_| pick_failed())
+                    .and_then(|reply| reply.map_err(|_| pick_failed()));
+                #[cfg(windows)]
+                let selection = {
+                    let picker = request.clone();
+                    let cancelled = ticket.clone();
+                    crate::native_dialog::run(move || {
+                        let live = || !cancelled.load(std::sync::atomic::Ordering::Acquire);
+                        if import {
+                            picker_host.pick_files_native_window_guarded(&json!({}), &picker, live)
+                        } else {
+                            picker_host.pick_folder_native_window_guarded(&json!({}), &picker, live)
+                        }
+                    })
+                    .await
+                    .map_err(|_| pick_failed())
+                    .and_then(|reply| super::windows_choice(reply, import))
+                };
                 let picked = this.update_in(cx, |page, window, cx| {
                     cx.notify();
+                    #[cfg(windows)]
+                    if !page.host.native_picker_window_is_current(&request) {
+                        page.transfer.finish(&ticket, None);
+                        return None;
+                    }
                     if page.generation != generation
                         || owner != window.window_handle()
                         || !page.transfer_allowed(cx)
@@ -249,17 +337,13 @@ mod native {
                         return None;
                     }
                     let paths = match selection {
-                        Ok(Ok(Some(paths))) if !paths.is_empty() => paths,
-                        Ok(Ok(_)) => {
+                        Ok(Some(paths)) if !paths.is_empty() => paths,
+                        Ok(_) => {
                             page.transfer.finish(&ticket, None);
                             return None;
                         }
-                        _ => {
-                            let error = tr(
-                                "无法完成选择，请重试。",
-                                "Could not complete the selection. Try again.",
-                            );
-                            page.transfer.finish(&ticket, Some(Err(error.to_owned())));
+                        Err(error) => {
+                            page.transfer.finish(&ticket, Some(Err(error)));
                             return None;
                         }
                     };
@@ -287,13 +371,19 @@ mod native {
                     .background_executor()
                     .spawn(async move {
                         if import {
-                            host.macos_plan_favorites_import(&paths[0])
+                            host.plan_favorites_import(&paths[0])
                         } else {
-                            host.macos_plan_favorites_export(&paths[0])
+                            host.plan_favorites_export(&paths[0])
                         }
                     })
                     .await;
                 let _ = this.update_in(cx, |page, window, cx| {
+                    #[cfg(windows)]
+                    if !page.host.native_picker_window_is_current(&request) {
+                        page.transfer.finish(&ticket, None);
+                        cx.notify();
+                        return;
+                    }
                     if owner != window.window_handle()
                         || generation != page.generation
                         || !page.transfer_allowed(cx)
@@ -303,7 +393,14 @@ mod native {
                     } else {
                         match result {
                             Ok(plan) if plan.is_import() == import && archive(plan.path()) => {
-                                page.transfer.preview(&ticket, plan)
+                                page.transfer.preview(
+                                    &ticket,
+                                    ReviewedPlan {
+                                        plan,
+                                        #[cfg(windows)]
+                                        picker: request,
+                                    },
+                                )
                             }
                             Ok(_) => page.transfer.finish(&ticket, Some(Err(unavailable()))),
                             Err(error) => page.transfer.finish(&ticket, Some(Err(error))),
@@ -323,13 +420,24 @@ mod native {
         ) {
             if !window.is_window_active()
                 || !self.transfer_allowed(cx)
-                || !matches!(&self.transfer.phase, Phase::Preview(plan) if portable(plan))
+                || !matches!(&self.transfer.phase, Phase::Preview(review) if portable(&review.plan))
             {
                 return;
             }
-            let Some(plan) = self.transfer.confirm(ticket) else {
+            let Some(review) = self.transfer.confirm(ticket) else {
                 return;
             };
+            #[cfg(windows)]
+            if !self.host.native_picker_window_is_current(&review.picker) {
+                self.transfer.finish(ticket, Some(Err(pick_failed())));
+                cx.notify();
+                return;
+            }
+            let ReviewedPlan {
+                plan,
+                #[cfg(windows)]
+                picker,
+            } = review;
             let import = plan.is_import();
             let name = plan
                 .path()
@@ -345,7 +453,11 @@ mod native {
             cx.notify();
             cx.spawn_in(window, async move |this, cx| {
                 let result = cx.background_executor().spawn(async move {
-                    host.macos_commit_favorites_transfer(plan, &cancelled)
+                    #[cfg(windows)]
+                    if !host.native_picker_window_is_current(&picker) {
+                        return Err(pick_failed());
+                    }
+                    host.commit_favorites_transfer(plan, &cancelled)
                 }).await;
                 let _ = this.update_in(cx, |page, window, cx| {
                     let visible = page.generation == generation && owner == window.window_handle()
@@ -420,7 +532,8 @@ mod native {
                         },
                     )));
                 }
-                Phase::Preview(plan) => {
+                Phase::Preview(review) => {
+                    let plan = &review.plan;
                     let import = plan.is_import();
                     let (head, confirm) = if import {
                         (
@@ -532,6 +645,36 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn favorite_transfer_windows_picker_accepts_one_path_or_cancel_only() {
+        use serde_json::json;
+        use std::path::PathBuf;
+
+        let folder = r"C:\Local Export\收藏";
+        let file = r"C:\Local Export\收藏\示例.eaclip-favorites";
+        for (import, reply, expected) in [
+            (true, json!({"cancelled":false, "paths":[file]}), file),
+            (false, json!({"cancelled":false, "path":folder}), folder),
+        ] {
+            let picked = windows_choice(reply.clone(), import).unwrap().unwrap();
+            assert_eq!(picked, [PathBuf::from(expected)]);
+            assert!(windows_choice(reply, !import).is_err());
+            let cancel = json!({"cancelled":true, "path":folder, "paths":[file]});
+            assert_eq!(windows_choice(cancel, import).unwrap(), None);
+        }
+        for reply in [
+            json!({"cancelled":false, "paths":[file, file]}),
+            json!({"cancelled":false, "path":folder, "paths":[file]}),
+            json!({"cancelled":false, "paths":[]}),
+            json!({"cancelled":false, "paths":[null]}),
+            json!({"cancelled":false, "paths":[""]}),
+            json!({"cancelled":false, "paths":[format!("{file} ")]}),
+            json!({"paths":[file]}),
+        ] {
+            assert!(windows_choice(reply, true).is_err());
+        }
+    }
 
     #[test]
     fn macos_favorite_transfer_only_confirms_the_reviewed_plan_once() {

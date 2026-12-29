@@ -1,13 +1,29 @@
 //! Explicit local favorites transfers. Planning does not create files, and
 //! committing consumes the plan. Neither direction uses a sync apply path.
 use super::favorite_transfer::{failed, insert_tree, Package, MAX_PACKAGE};
+#[cfg(target_os = "macos")]
+use super::favorites_drag::macos_drag_asset_path as asset_path;
+#[cfg(target_os = "macos")]
 use super::macos_favorite_clipboard::{root_order, Asset};
-use super::macos_local_paths::Stamp;
+#[cfg(target_os = "macos")]
+use super::macos_local_paths::{self as files, verify_pin as verify_directory, Stamp};
 use super::*;
 use std::fs::File;
 
+#[cfg(windows)]
+#[path = "windows_favorite_transfer.rs"]
+mod files;
+#[cfg(windows)]
+use files::{asset_path, root_order, verify_directory, Asset, Directory, Stamp};
+
+#[cfg(target_os = "macos")]
+type Directory = File;
+#[cfg(target_os = "macos")]
+pub type MacFavoriteTransfer = LocalFavoriteTransfer;
+#[cfg(target_os = "macos")]
 #[path = "macos_selection_export.rs"]
 mod selection;
+#[cfg(target_os = "macos")]
 pub use selection::MacSelectionExport;
 
 #[cfg(test)]
@@ -47,7 +63,7 @@ fn snapshot(
 enum Direction {
     Export {
         bytes: Vec<u8>,
-        directory: Option<Arc<File>>,
+        directory: Option<Arc<Directory>>,
         sources: Vec<(PathBuf, Stamp)>,
     },
     Import {
@@ -59,7 +75,7 @@ enum Direction {
 
 /// Display counts are independent of file paths and refer only to the
 /// contents. The synthetic enclosing folder is not counted as an input.
-pub struct MacFavoriteTransfer {
+pub struct LocalFavoriteTransfer {
     pub folders: usize,
     pub texts: usize,
     pub images: usize,
@@ -69,11 +85,12 @@ pub struct MacFavoriteTransfer {
     store: Arc<Mutex<AppStore>>,
     paths: AppPaths,
     revision: String,
+    #[cfg(target_os = "macos")]
     selection: Option<selection::Scope>,
     direction: Direction,
 }
 
-impl MacFavoriteTransfer {
+impl LocalFavoriteTransfer {
     pub fn is_import(&self) -> bool {
         matches!(self.direction, Direction::Import { .. })
     }
@@ -88,28 +105,33 @@ impl MacFavoriteTransfer {
         inner: &HostInner,
         cancelled: &AtomicBool,
     ) -> Result<(), String> {
-        if cancelled.load(Ordering::Acquire) {
+        if host.keyboard_input_qa || cancelled.load(Ordering::Acquire) {
             return Err(changed());
         }
-        if inner.macos_isolated_core
-            || !Arc::ptr_eq(&self.store, &inner.store)
+        #[cfg(target_os = "macos")]
+        if inner.macos_isolated_core {
+            return Err(changed());
+        }
+        if !Arc::ptr_eq(&self.store, &inner.store)
             || inner.paths.data_root != self.paths.data_root
             || inner.paths.image_library != self.paths.image_library
         {
             return Err(changed());
         }
+        #[cfg(target_os = "macos")]
         if let Some(scope) = &self.selection {
             scope.verify(host, inner)?;
         }
         Ok(())
     }
 
-    fn check_source(&self) -> Result<(), String> {
+    fn check_source(&self) -> Result<Vec<File>, String> {
         match &self.direction {
             Direction::Import { source, stamp, .. } => {
-                macos_local_paths::verify_pin(self.path.to_str().ok_or_else(local)?, source)
+                files::verify_pin(self.path.to_str().ok_or_else(local)?, source)
                     .map_err(|_| changed())?;
-                stamp.verify(&self.path)
+                stamp.verify(&self.path)?;
+                Ok(Vec::new())
             }
             Direction::Export {
                 directory, sources, ..
@@ -120,16 +142,29 @@ impl MacFavoriteTransfer {
                     .and_then(Path::to_str)
                     .ok_or_else(local)?;
                 let directory = directory.as_ref().ok_or_else(local)?;
-                macos_local_paths::verify_pin(parent, directory).map_err(|_| changed())?;
-                for (path, stamp) in sources {
-                    stamp.verify(path)?;
+                verify_directory(parent, directory).map_err(|_| changed())?;
+                #[cfg(windows)]
+                {
+                    // Keep earlier images read-only while checking the rest
+                    // and atomically publishing the completed package.
+                    sources
+                        .iter()
+                        .map(|(path, stamp)| stamp.hold_verified(path))
+                        .collect()
                 }
-                Ok(())
+                #[cfg(target_os = "macos")]
+                {
+                    for (path, stamp) in sources {
+                        stamp.verify(path)?;
+                    }
+                    Ok(Vec::new())
+                }
             }
         }
     }
 
     fn check_favorites(&self, db: &AppStore) -> Result<Vec<String>, String> {
+        #[cfg(target_os = "macos")]
         if let Some(scope) = &self.selection {
             if let Some(revision) = scope.history_revision(db)? {
                 if revision != self.revision {
@@ -151,9 +186,6 @@ impl MacFavoriteTransfer {
         cancelled: &AtomicBool,
         before_commit: impl FnOnce(),
     ) -> Result<(), String> {
-        if host.keyboard_input_qa {
-            return Err(changed());
-        }
         self.current(host, &host.inner.lock(), cancelled)?;
         // The final gate runs under a database lock, so only that check
         // must avoid waiting for the host. Ordinary reads can run during I/O.
@@ -179,7 +211,7 @@ impl MacFavoriteTransfer {
                 let _operation = host.settings_operation.lock();
                 let db = self.store.lock();
                 self.check_favorites(&db)?;
-                self.check_source()?;
+                let _images = self.check_source()?;
                 gate()?;
                 file.finish_as(leaf)
             }
@@ -188,7 +220,7 @@ impl MacFavoriteTransfer {
                 let library = &self.paths.image_library;
                 let directory = if package.counts().2 > 0 {
                     Some(Arc::new(
-                        macos_local_paths::open_image_library(library).ok_or_else(failed)?,
+                        files::open_image_library(library).ok_or_else(failed)?,
                     ))
                 } else {
                     None
@@ -196,13 +228,18 @@ impl MacFavoriteTransfer {
                 let rows = package.materialize(|image| {
                     self.current(host, &host.inner.lock(), cancelled)?;
                     let leaf = format!("favorite-{}.{}", Uuid::new_v4().simple(), image.extension);
-                    let mut asset = Asset::write_new(
+                    let asset = Asset::write_new(
                         directory.clone().ok_or_else(failed)?,
                         library,
                         &leaf,
                         &image.bytes,
                     )?;
-                    asset.release_handle();
+                    #[cfg(target_os = "macos")]
+                    let asset = {
+                        let mut asset = asset;
+                        asset.release_handle();
+                        asset
+                    };
                     let path = asset.path().to_owned();
                     assets.push(asset);
                     Ok(path)
@@ -230,6 +267,9 @@ impl MacFavoriteTransfer {
                     for file in &mut assets {
                         file.retain();
                     }
+                    // Release exclusive Windows handles before another reader
+                    // can see the new rows or receive a favoritesChanged event.
+                    drop(assets);
                 }
                 host.emit_favorites_changed(&ids, &[]);
                 Ok(())
@@ -246,12 +286,9 @@ impl HostState {
         Ok((inner.store.clone(), inner.paths.clone()))
     }
 
-    pub fn macos_plan_favorites_export(
-        &self,
-        directory: &Path,
-    ) -> Result<MacFavoriteTransfer, String> {
+    pub fn plan_favorites_export(&self, directory: &Path) -> Result<LocalFavoriteTransfer, String> {
         let (store, paths) = self.favorite_transfer_target()?;
-        let handle = macos_local_paths::open_image_library(directory).ok_or_else(local)?;
+        let handle = files::open_image_library(directory).ok_or_else(local)?;
         let (items, roots, revision) = {
             let _operation = self.settings_operation.lock();
             let db = store.lock();
@@ -263,6 +300,7 @@ impl HostState {
             &items,
             &roots,
             revision,
+            #[cfg(target_os = "macos")]
             None,
             Some((directory, handle)),
         )
@@ -274,9 +312,9 @@ impl HostState {
         items: &[FavorRecord],
         roots: &[String],
         revision: String,
-        selection: Option<selection::Scope>,
-        directory: Option<(&Path, File)>,
-    ) -> Result<MacFavoriteTransfer, String> {
+        #[cfg(target_os = "macos")] selection: Option<selection::Scope>,
+        directory: Option<(&Path, Directory)>,
+    ) -> Result<LocalFavoriteTransfer, String> {
         let name = format!(
             "EaClip-{}-{}.eaclip-favorites",
             Local::now().format("%Y%m%d-%H%M%S"),
@@ -289,22 +327,20 @@ impl HostState {
         path.to_str().ok_or_else(local)?;
         let mut sources = Vec::new();
         let (package, skipped) = Package::collect(items, roots, |locator| {
-            let Ok(path) = favorites_drag::macos_drag_asset_path(locator, &paths.image_library)
-            else {
+            let Ok(path) = asset_path(locator, &paths.image_library) else {
                 return Ok(None);
             };
-            let Some(file) = macos_local_paths::open_for_reveal(&path, true) else {
+            let Some(file) = files::open_for_reveal(&path, true) else {
                 return Ok(None);
             };
             let stamp = Stamp::read(&file)?;
-            let Some(bytes) = macos_local_paths::read_pinned_preview(
-                &path,
-                &file,
-                crate::clipboard_sync::MAX_IMAGE_BYTES,
-            ) else {
+            let Some(bytes) =
+                files::read_pinned_preview(&path, &file, crate::clipboard_sync::MAX_IMAGE_BYTES)
+            else {
                 return Ok(None);
             };
             stamp.verify(&path)?;
+            #[cfg(target_os = "macos")]
             if let Some(scope) = &selection {
                 scope.verify_image(locator, &bytes)?;
             }
@@ -317,12 +353,13 @@ impl HostState {
             sources.push((path, stamp));
             Ok(Some(bytes))
         })?;
+        #[cfg(target_os = "macos")]
         if skipped != 0 && selection.as_ref().is_some_and(|scope| !scope.folder) {
             return Err(selection::unsupported());
         }
         let (folders, texts, images) = package.counts();
         let bytes = package.encode()?;
-        Ok(MacFavoriteTransfer {
+        Ok(LocalFavoriteTransfer {
             folders,
             texts,
             images,
@@ -332,6 +369,7 @@ impl HostState {
             store,
             paths,
             revision,
+            #[cfg(target_os = "macos")]
             selection,
             direction: Direction::Export {
                 bytes,
@@ -341,7 +379,7 @@ impl HostState {
         })
     }
 
-    pub fn macos_plan_favorites_import(&self, file: &Path) -> Result<MacFavoriteTransfer, String> {
+    pub fn plan_favorites_import(&self, file: &Path) -> Result<LocalFavoriteTransfer, String> {
         let (store, paths) = self.favorite_transfer_target()?;
         if !file
             .extension()
@@ -350,10 +388,9 @@ impl HostState {
         {
             return Err(local());
         }
-        let source = macos_local_paths::open_for_reveal(file, true).ok_or_else(local)?;
+        let source = files::open_for_reveal(file, true).ok_or_else(local)?;
         let stamp = Stamp::read(&source)?;
-        let bytes =
-            macos_local_paths::read_pinned_preview(file, &source, MAX_PACKAGE).ok_or_else(local)?;
+        let bytes = files::read_pinned_preview(file, &source, MAX_PACKAGE).ok_or_else(local)?;
         stamp.verify(file)?;
         let package = Package::decode(&bytes)?;
         let (folders, texts, images) = package.counts();
@@ -361,7 +398,7 @@ impl HostState {
             let _operation = self.settings_operation.lock();
             snapshot(&store.lock(), &paths)?.2
         };
-        Ok(MacFavoriteTransfer {
+        Ok(LocalFavoriteTransfer {
             folders,
             texts,
             images,
@@ -371,6 +408,7 @@ impl HostState {
             store,
             paths,
             revision,
+            #[cfg(target_os = "macos")]
             selection: None,
             direction: Direction::Import {
                 package,
@@ -380,13 +418,35 @@ impl HostState {
         })
     }
 
-    pub fn macos_commit_favorites_transfer(
+    pub fn commit_favorites_transfer(
         &self,
-        plan: MacFavoriteTransfer,
+        plan: LocalFavoriteTransfer,
         cancelled: &AtomicBool,
     ) -> Result<(), String> {
         self.require_external_effects("transfer local favorites")
             .map_err(|_| failed())?;
         plan.commit(self, cancelled, || {})
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl HostState {
+    pub fn macos_plan_favorites_export(
+        &self,
+        directory: &Path,
+    ) -> Result<MacFavoriteTransfer, String> {
+        self.plan_favorites_export(directory)
+    }
+
+    pub fn macos_plan_favorites_import(&self, file: &Path) -> Result<MacFavoriteTransfer, String> {
+        self.plan_favorites_import(file)
+    }
+
+    pub fn macos_commit_favorites_transfer(
+        &self,
+        plan: MacFavoriteTransfer,
+        cancelled: &AtomicBool,
+    ) -> Result<(), String> {
+        self.commit_favorites_transfer(plan, cancelled)
     }
 }
