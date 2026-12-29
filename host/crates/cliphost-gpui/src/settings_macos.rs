@@ -16,11 +16,14 @@ pub(super) const CLIPBOARD_PAGES: [ClipboardPage; 5] = [
 pub(super) fn available_page(id: &str) -> bool {
     matches!(
         id,
-        "clip" | "global" | "quickPaste" | DEVICES_PAGE | DATA_PAGE | HELP_PAGE
+        "clip" | "global" | "quickPaste" | TEXT_ACTIONS_PAGE | DEVICES_PAGE | DATA_PAGE | HELP_PAGE
     )
 }
 
 pub(super) fn route_target(id: &str) -> &str {
+    if matches!(id, "textAction" | TEXT_ACTIONS_PAGE) {
+        return TEXT_ACTIONS_PAGE;
+    }
     let page = settings_page_id(id);
     if available_page(page) {
         page
@@ -339,6 +342,35 @@ mod tests {
     }
 
     #[test]
+    fn macos_settings_text_actions_use_one_search_result_and_keep_editor_routes() {
+        assert!(available_page(TEXT_ACTIONS_PAGE));
+        assert!(!available_page("menu_global"));
+        for path in [
+            "/main/settings/textActions",
+            "/main/settings/textAction?actionId=7",
+            "/main/settings/textActions?create=1",
+        ] {
+            let parsed = settings_page_from_route(path).unwrap();
+            assert_eq!(parsed, "textAction");
+            assert_eq!(route_target(&parsed), TEXT_ACTIONS_PAGE);
+        }
+        let mut index = SettingsSearchIndex::default();
+        let schema = main_page_search_schema(TEXT_ACTIONS_PAGE).unwrap();
+        index_settings_schema(&mut index, TEXT_ACTIONS_PAGE, "", &schema);
+        for query in ["正则", "前后缀", "replace", "JSON"] {
+            let hits = index.matches(query, &[TEXT_ACTIONS_PAGE.to_owned()]);
+            assert_eq!(hits.len(), 1, "{query}");
+            assert_eq!(hits[0].config_id, TEXT_ACTIONS_PAGE);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(sidebar_settings_page(TEXT_ACTIONS_PAGE));
+            assert_eq!(settings_page_id("textAction"), TEXT_ACTIONS_PAGE);
+            assert!(settings_scope_includes(Some(TEXT_ACTIONS_PAGE), "textAction"));
+        }
+    }
+
+    #[test]
     fn macos_settings_search_only_indexes_visible_controls() {
         for id in [
             "clip",
@@ -362,7 +394,7 @@ mod tests {
         }
         assert_eq!(route_target(SYSTEM_PAGE), "global");
         assert_eq!(route_target("trigger"), "clip");
-        assert_eq!(route_target("textAction"), "clip");
+        assert_eq!(route_target("textAction"), TEXT_ACTIONS_PAGE);
         assert_eq!(route_target("deviceSync"), DEVICES_PAGE);
         let mut index = SettingsSearchIndex::default();
         let order = ["clip", "global", "quickPaste"].map(str::to_owned);

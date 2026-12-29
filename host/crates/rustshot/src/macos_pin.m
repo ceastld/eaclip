@@ -45,6 +45,19 @@ static NSRect fittedFrame(NSSize natural, CGFloat zoom, NSPoint center, NSRect w
                       clampValue(round(center.y - h / 2), NSMinY(work), NSMaxY(work) - h), w, h);
 }
 
+// Compact mode only changes display geometry. Copies, saves, the session
+// snapshot and the undo slot keep the original pixels and expanded scale.
+static NSRect pinFrame(NSSize natural, CGFloat zoom, NSPoint center, NSRect work, BOOL compact) {
+    if (compact) zoom = MIN(zoom * .6, MIN(158 / natural.width, 110 / natural.height));
+    return fittedFrame(natural,zoom,center,work);
+}
+
+static CGFloat pinWheelDelta(CGFloat units, BOOL precise, BOOL fine) {
+    if (!isfinite(units)) return 0;
+    CGFloat step = clampValue(units * (precise ? .006 : .10), -.25, .25);
+    return fine ? step / 4 : step;
+}
+
 static NSScreen *pointerScreen(void) {
     NSPoint point = NSEvent.mouseLocation;
     for (NSScreen *screen in NSScreen.screens) {
@@ -345,6 +358,7 @@ static RSPinPrivacy pinPrivacyAfter(RSPinPrivacy before, BOOL undo, BOOL redacte
 @property(nonatomic) NSUInteger cost;
 @property(nonatomic) NSSize natural;
 @property(nonatomic) CGFloat zoom;
+@property(nonatomic) BOOL compact;
 @property(nonatomic) BOOL locked;
 @property(nonatomic) NSInteger pinGroup;
 @property(nonatomic) BOOL working;
@@ -360,6 +374,14 @@ static RSPinPrivacy pinPrivacyAfter(RSPinPrivacy before, BOOL undo, BOOL redacte
 - (void)copyHex:(NSString *)hex;
 - (void)placeAt:(NSPoint)center screen:(NSScreen *)screen zoom:(CGFloat)zoom;
 - (void)zoomBy:(CGFloat)ratio;
+- (void)toggleCompact:(id)sender;
+- (void)toggleLock:(id)sender;
+- (void)resetZoom:(id)sender;
+- (void)saveCopy:(id)sender;
+- (void)quickSave:(id)sender;
+- (void)editImage:(id)sender;
+- (void)editText:(id)sender;
+- (void)replaceText:(NSString *)text undo:(BOOL)undo;
 - (void)recover:(id)sender;
 - (void)copyContent:(id)sender;
 - (void)toggleVisible:(id)sender;
@@ -395,7 +417,7 @@ static NSDictionary *textStyle(CGFloat size) {
 
 @implementation RSPinCanvas
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
-- (BOOL)acceptsFirstResponder { return ((RSPinPanel *)self.window).picture != nil; }
+- (BOOL)acceptsFirstResponder { return self.window.canBecomeKeyWindow; }
 - (BOOL)needsPanelToBecomeKey { return self.acceptsFirstResponder; }
 - (void)selectTool:(RSPinOperation)tool {
     BOOL leavingReview = self.reading.reviewing;
@@ -501,7 +523,10 @@ static NSDictionary *textStyle(CGFloat size) {
 - (void)cancelOperation:(id)sender {
     if (self.tool == RSReadText) [self exitReading:sender];
     else if (self.tool) [self selectTool:RSNone];
-    else [super cancelOperation:sender];
+    else {
+        RSPinPanel *pin = (RSPinPanel *)self.window;
+        if (pin.keyWindow && !pin.working && !pin.locked && !shelf().confirming) [pin closePin:sender];
+    }
 }
 - (NSMenu *)readingMenu {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
@@ -551,18 +576,54 @@ static NSDictionary *textStyle(CGFloat size) {
     RSPinPanel *pin = (RSPinPanel *)self.window;
     NSEventModifierFlags flags = event.modifierFlags & (NSEventModifierFlagCommand |
         NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
-    if ([pin isKeyWindow] && pin.picture && flags == NSEventModifierFlagCommand) {
+    if ([pin isKeyWindow] && (flags & NSEventModifierFlagCommand) && !pin.finishingPin) {
         NSString *key = event.charactersIgnoringModifiers.lowercaseString;
-        if (self.tool == RSReadText && [key isEqualToString:@"a"]) { [self selectReading:self]; return YES; }
-        if ([key isEqualToString:@"c"]) { [pin copyContent:self]; return YES; }
-        if (!self.tool && [key isEqualToString:@"z"] && pin.previousPNG && !pin.redo && !pin.locked) {
-            [pin transform:RSUndo crop:CGRectZero];
+        BOOL plain = flags == NSEventModifierFlagCommand;
+        if (plain && self.tool == RSReadText && [key isEqual:@"a"]) { [self selectReading:self]; return YES; }
+        if (plain && [key isEqual:@"c"]) { if (!event.isARepeat) [pin copyContent:self]; return YES; }
+        if (self.tool || pin.working || shelf().confirming) return [super performKeyEquivalent:event];
+        if (plain && [key isEqual:@"s"]) { if (!event.isARepeat) [pin saveCopy:self]; return YES; }
+        if (pin.picture && flags == (NSEventModifierFlagCommand|NSEventModifierFlagOption) && [key isEqual:@"s"]) {
+            if (!event.isARepeat) [pin quickSave:self];
             return YES;
+        }
+        BOOL shifted = flags == (NSEventModifierFlagCommand|NSEventModifierFlagShift);
+        if ((plain || shifted) && [key isEqual:@"z"]) {
+            if (!event.isARepeat && !pin.locked && shifted == pin.redo) {
+                if (pin.previousPNG) [pin transform:RSUndo crop:CGRectZero];
+                else if (pin.previousText) [pin replaceText:pin.previousText undo:YES];
+            }
+            return YES;
+        }
+        if (plain && [key isEqual:@"0"]) { [pin resetZoom:self]; return YES; }
+        if (plain && [key isEqual:@"-"]) { [pin zoomBy:1/1.2]; return YES; }
+        if ((plain && [key isEqual:@"="]) || ((plain || shifted) && [key isEqual:@"+"])) {
+            [pin zoomBy:1.2]; return YES;
         }
     }
     return [super performKeyEquivalent:event];
 }
 - (void)keyDown:(NSEvent *)event {
+    RSPinPanel *pin = (RSPinPanel *)self.window;
+    NSEventModifierFlags keys = event.modifierFlags & (NSEventModifierFlagCommand |
+        NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
+    if (pin.keyWindow && !keys && !pin.finishingPin) {
+        if (event.keyCode == 53) { if (!event.isARepeat) [self cancelOperation:self]; return; }
+        if (!self.tool && !pin.working && !shelf().confirming) {
+            if (event.keyCode == 48) { if (!event.isARepeat) [pin toggleCompact:self]; return; }
+            if ([event.charactersIgnoringModifiers.lowercaseString isEqual:@"l"]) {
+                if (!event.isARepeat) [pin toggleLock:self];
+                return;
+            }
+            if (event.keyCode == 49) {
+                if (!event.isARepeat && !pin.locked) {
+                    if (pin.picture) [pin editImage:self];
+                    else [pin editText:self];
+                }
+                return;
+            }
+        }
+    }
     if (self.tool == RSReadText) {
         if (event.keyCode == 53) { [self exitReading:self]; return; }
         if (event.keyCode == 36 || event.keyCode == 76) { [self applyPrivate:self]; return; }
@@ -717,7 +778,8 @@ static NSDictionary *textStyle(CGFloat size) {
 - (void)mouseDown:(NSEvent *)event {
     RSPinPanel *pin = (RSPinPanel *)self.window;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    if (pin.picture) { [pin makeKeyWindow]; [pin makeFirstResponder:self]; }
+    [pin makeKeyWindow];
+    [pin makeFirstResponder:self];
     if (self.tool == RSReadText) {
         if (event.modifierFlags & NSEventModifierFlagControl)
             [NSMenu popUpContextMenu:self.readingMenu withEvent:event forView:self];
@@ -757,9 +819,20 @@ static NSDictionary *textStyle(CGFloat size) {
     }
 }
 - (void)scrollWheel:(NSEvent *)event {
-    if (self.tool) return;
-    CGFloat delta = event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? .006 : .10);
-    [(RSPinPanel *)self.window zoomBy:exp(clampValue(delta, -.25, .25))];
+    RSPinPanel *pin = (RSPinPanel *)self.window;
+    if (self.tool || pin.working || pin.finishingPin) return;
+    CGFloat delta = pinWheelDelta(event.scrollingDeltaY,event.hasPreciseScrollingDeltas,
+                                  !!(event.modifierFlags & NSEventModifierFlagShift));
+    if (!delta) return;
+    if (event.modifierFlags & NSEventModifierFlagCommand) {
+        pin.alphaValue = clampValue(pin.alphaValue + delta,.20,1);
+        [shelf() refresh];
+    } else [pin zoomBy:exp(delta)];
+}
+- (void)otherMouseDown:(NSEvent *)event {
+    if (event.buttonNumber != 2) { [super otherMouseDown:event]; return; }
+    RSPinPanel *pin = (RSPinPanel *)self.window;
+    if (!self.tool && !pin.working && !pin.finishingPin) [pin resetZoom:self];
 }
 - (void)magnifyWithEvent:(NSEvent *)event {
     if (self.tool) return;
@@ -843,7 +916,9 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
 }
 
 @implementation RSPinPanel
-- (BOOL)canBecomeKeyWindow { return self.picture != nil && !self.ignoresMouseEvents; }
+- (BOOL)canBecomeKeyWindow {
+    return (self.picture || self.text) && !self.ignoresMouseEvents && !self.finishingPin;
+}
 - (BOOL)canBecomeMainWindow { return NO; }
 - (void)concealManagerPreview {
     // Clear the live controls immediately. The next renderList is coalesced
@@ -864,13 +939,14 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
     CGFloat maxScale = MIN(5, MIN(work.size.width / self.natural.width,
                                   work.size.height / self.natural.height));
     self.zoom = MIN(maxScale, MAX(0.05, zoom));
-    NSRect frame = fittedFrame(self.natural, self.zoom, center, work);
+    NSRect frame = pinFrame(self.natural, self.zoom, center, work, self.compact);
     [self setFrame:frame display:YES];
     [self invalidateShadow];
     [shelf() refresh];
 }
 - (void)zoomBy:(CGFloat)ratio {
-    if (self.locked || !isfinite(ratio)) return;
+    if (self.locked || self.working || !isfinite(ratio) || ratio <= 0) return;
+    self.compact = NO;
     NSRect frame = self.frame;
     [self placeAt:NSMakePoint(NSMidX(frame), NSMidY(frame))
            screen:self.screen ?: pointerScreen() zoom:self.zoom * ratio];
@@ -878,8 +954,14 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
 - (void)zoomIn:(id)sender { [self zoomBy:1.2]; }
 - (void)zoomOut:(id)sender { [self zoomBy:1 / 1.2]; }
 - (void)resetZoom:(id)sender { [self zoomBy:1 / self.zoom]; }
+- (void)toggleCompact:(id)sender {
+    if (self.locked || self.working || self.finishingPin || ((RSPinCanvas *)self.contentView).tool) return;
+    self.compact = !self.compact;
+    [self refit];
+}
 - (void)recover:(id)sender {
     [(RSPinCanvas *)self.contentView selectTool:RSNone];
+    self.compact = NO;
     self.locked = NO;
     self.ignoresMouseEvents = NO;
     self.alphaValue = 1;
@@ -1190,13 +1272,13 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
     menu.autoenablesItems = NO;
     menuAction(menu, label(@"复制", @"Copy"), self, @selector(copyContent:)).enabled = !self.working;
-    menuAction(menu, label(@"保存副本…", @"Save a Copy…"), self, @selector(saveCopy:)).enabled = !self.working;
+    menuAction(menu, label(@"保存副本…  ⌘S", @"Save a Copy…  ⌘S"), self, @selector(saveCopy:)).enabled = !self.working;
     if (self.png)
         menuAction(menu, label(@"快速保存 PNG", @"Quick Save PNG"), self, @selector(quickSave:)).enabled = !self.working;
     if (self.png) {
         menuAction(menu, label(@"识别并选取文字…  E", @"Select Text in Image…  E"), canvas,
                    @selector(readText:)).enabled = !self.working;
-        menuAction(menu, label(@"标注图片…", @"Annotate Image…"), self, @selector(editImage:)).enabled =
+        menuAction(menu, label(@"标注图片…  空格", @"Annotate Image…  Space"), self, @selector(editImage:)).enabled =
             !self.locked && !self.working && !self.redacting && canvas.tool == RSNone;
         NSMenuItem *crop = menuAction(menu, label(@"拖动裁剪…", @"Drag to Crop…"), self, @selector(operate:));
         crop.tag = RSCrop;
@@ -1213,7 +1295,7 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
         transform.submenu = tools;
         transform.enabled = !self.working && !self.locked;
     } else {
-        menuAction(menu, label(@"编辑文字…", @"Edit Text…"), self, @selector(editText:)).enabled = !self.working && !self.locked;
+        menuAction(menu, label(@"编辑文字…  空格", @"Edit Text…  Space"), self, @selector(editText:)).enabled = !self.working && !self.locked;
     }
     if (self.previousPNG || self.previousText) {
         NSString *title = self.redo ? label(@"重做修改", @"Redo Change") : label(@"撤销修改", @"Undo Change");
@@ -1222,12 +1304,16 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
         undo.enabled = !self.working && !self.locked;
     }
     [menu addItem:NSMenuItem.separatorItem];
+    menuAction(menu, self.compact ? label(@"展开  Tab", @"Expand  Tab") : label(@"缩略  Tab", @"Compact  Tab"),
+               self, @selector(toggleCompact:)).enabled = !self.locked && !self.working;
     menuAction(menu, label(@"放大", @"Zoom In"), self, @selector(zoomIn:)).enabled = !self.locked;
     menuAction(menu, label(@"缩小", @"Zoom Out"), self, @selector(zoomOut:)).enabled = !self.locked;
-    NSString *scale = [NSString stringWithFormat:label(@"原始大小（当前 %.0f%%）", @"Actual Size (now %.0f%%)"),
+    NSString *scale = [NSString stringWithFormat:self.compact ?
+        label(@"原始大小（展开 %.0f%%）", @"Actual Size (expanded %.0f%%)") :
+        label(@"原始大小（当前 %.0f%%）", @"Actual Size (now %.0f%%)"),
                                                 self.zoom * 100];
     menuAction(menu, scale, self, @selector(resetZoom:)).enabled = !self.locked;
-    NSMenuItem *opacity = menuAction(menu, label(@"不透明度", @"Opacity"), nil, NULL);
+    NSMenuItem *opacity = menuAction(menu, label(@"不透明度  ⌘滚轮", @"Opacity  ⌘Scroll"), nil, NULL);
     NSMenu *levels = [[NSMenu alloc] initWithTitle:opacity.title];
     for (NSInteger i = 100; i >= 20; i -= 20) {
         NSMenuItem *item = menuAction(levels, [NSString stringWithFormat:@"%ld%%", (long)i],
@@ -1236,7 +1322,7 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
         if (lround(self.alphaValue * 100) == i) item.state = NSControlStateValueOn;
     }
     opacity.submenu = levels;
-    menuAction(menu, label(@"锁定位置和大小", @"Lock Position and Size"), self, @selector(toggleLock:))
+    menuAction(menu, label(@"锁定位置和大小  L", @"Lock Position and Size  L"), self, @selector(toggleLock:))
         .state = self.locked ? NSControlStateValueOn : NSControlStateValueOff;
     menuAction(menu, label(@"鼠标穿透", @"Click Through"), self, @selector(togglePassThrough:));
     NSMenuItem *group = menuAction(menu, label(@"分组", @"Group"), nil, NULL);
@@ -1307,6 +1393,7 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     }
     NSUInteger index = 0;
     for (RSPinPanel *pin in movable) {
+        pin.compact = NO;
         NSRect cell = tileFrame(screen.visibleFrame, index++, movable.count);
         CGFloat zoom = MIN(1, MIN(NSWidth(cell) / pin.natural.width, NSHeight(cell) / pin.natural.height));
         [pin placeAt:NSMakePoint(NSMidX(cell), NSMidY(cell)) screen:screen zoom:zoom];
@@ -1847,6 +1934,7 @@ bool rustshot_macos_pin_menu(uint32_t actions, uint32_t submenu, void *context, 
                 };
                 add(1, @"复制", @"Copy");
                 add(8, @"复制为纯文本", @"Copy as Plain Text");
+                add(536870912, @"文本操作…", @"Text Actions…");
                 add(16, @"按选择顺序倒序复制", @"Copy in Reverse Selection Order");
                 add(33554432, @"连续粘贴…", @"Paste Queue…");
                 add(67108864, @"预览视频、截帧与 GIF…", @"Preview Video, Extract Frame or GIF…");
@@ -1965,6 +2053,94 @@ bool rustshot_macos_pin_test_geometry(void) {
         && NSWidth(big) == 1680 && NSWidth(small) == 86 && NSHeight(small) == 44
         && NSMinX(small) == NSMinX(left) && NSMinY(small) == NSMinY(left);
 }
+
+bool rustshot_macos_pin_test_compact(void) {
+    NSSize size = NSMakeSize(1600,900);
+    NSRect work = NSMakeRect(-1900,-200,1680,960);
+    NSPoint center = NSMakePoint(-1000,200);
+    NSRect full = pinFrame(size,.5,center,work,NO);
+    NSRect small = pinFrame(size,.5,center,work,YES);
+    NSRect moved = pinFrame(size,.5,NSMakePoint(-222,740),work,YES);
+    NSRect restored = pinFrame(size,.5,NSMakePoint(NSMidX(moved),NSMidY(moved)),work,NO);
+    return NSEqualRects(full,fittedFrame(size,.5,center,work)) && NSContainsRect(full,small) &&
+        NSWidth(small) == 158 && NSHeight(small) <= 110 && NSContainsRect(work,moved) &&
+        NSContainsRect(work,restored) && NSEqualSizes(full.size,restored.size) &&
+        pinWheelDelta(300,YES,NO) == .25 && pinWheelDelta(-300,NO,YES) == -.0625 &&
+        pinWheelDelta(NAN,YES,NO) == 0 && pinWheelDelta(1,NO,YES) == .025;
+}
+
+#ifdef RUSTSHOT_SMOKE
+// Exercise real responders without activating a panel or changing the desktop.
+@interface RSPinKeyFixture : RSPinPanel
+@property NSInteger result;
+@end
+@implementation RSPinKeyFixture
+- (BOOL)isKeyWindow { return YES; }
+- (void)refit {
+    [self setFrame:pinFrame(self.natural,self.zoom,NSMakePoint(500,350),
+        NSMakeRect(0,0,1000,700),self.compact) display:NO];
+}
+- (void)copyContent:(id)sender { self.result = 1; }
+- (void)editText:(id)sender { self.result = 2; }
+- (void)editImage:(id)sender { self.result = 3; }
+- (void)saveCopy:(id)sender { self.result = 4; }
+- (void)quickSave:(id)sender { self.result = 5; }
+- (void)closePin:(id)sender { self.result = 6; }
+@end
+
+int rustshot_pin_shortcuts_smoke(void) {
+    if (!NSThread.isMainThread) return 1;
+    @autoreleasepool {
+        @try {
+            RSPinKeyFixture *pin = [[RSPinKeyFixture alloc] initWithContentRect:NSMakeRect(0,0,400,200)
+                styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
+                backing:NSBackingStoreBuffered defer:NO];
+            pin.releasedWhenClosed = NO;
+            RSPinCanvas *view = [[RSPinCanvas alloc] initWithFrame:pin.contentView.bounds];
+            pin.contentView = view;
+            pin.text = @"Fixture";
+            pin.natural = NSMakeSize(800,400);
+            pin.zoom = .5;
+            if (pin.visible || !pin.canBecomeKeyWindow || !view.acceptsFirstResponder) return 2;
+            void (^key)(unsigned short,NSString *,NSEventModifierFlags) =
+                ^(unsigned short code, NSString *s, NSEventModifierFlags modifiers) {
+                    NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                        modifierFlags:modifiers timestamp:0 windowNumber:0 context:nil
+                        characters:s charactersIgnoringModifiers:s isARepeat:NO keyCode:code];
+                    if (modifiers) [view performKeyEquivalent:event];
+                    else [view keyDown:event];
+                };
+            key(48,@"\t",0);
+            if (!pin.compact || NSWidth(pin.frame) > 158 || pin.zoom != .5) return 3;
+            key(37,@"l",0);
+            key(48,@"\t",0);
+            key(53,@"\e",0);
+            if (!pin.locked || !pin.compact || pin.result) return 4;
+            key(37,@"l",0);
+            key(48,@"\t",0);
+            if (pin.compact || NSWidth(pin.frame) != 400 || pin.zoom != .5) return 5;
+            key(8,@"c",NSEventModifierFlagCommand);
+            if (pin.result != 1) return 6;
+            key(49,@" ",0);
+            if (pin.result != 2) return 7;
+            pin.picture = [[NSImage alloc] initWithSize:NSMakeSize(20,20)];
+            pin.text = nil;
+            key(49,@" ",0);
+            if (pin.result != 3) return 8;
+            key(1,@"s",NSEventModifierFlagCommand);
+            if (pin.result != 4) return 9;
+            key(1,@"s",NSEventModifierFlagCommand|NSEventModifierFlagOption);
+            if (pin.result != 5) return 10;
+            [view selectTool:RSCrop];
+            key(53,@"\e",0);
+            if (view.tool || pin.result != 5) return 11;
+            key(53,@"\e",0);
+            if (pin.result != 6 || pin.visible) return 12;
+            return 0;
+        } @catch (NSException *error) { return 13; }
+    }
+}
+#endif
 
 bool rustshot_macos_pin_test_tools(void) {
     @autoreleasepool {

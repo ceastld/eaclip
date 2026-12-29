@@ -41,7 +41,7 @@ typedef NS_ENUM(NSInteger, RSETool) {
     RSESelect, RSEPolygon, RSERegions, RSEEdit, RSEPen, RSEHighlight, RSELine, RSEArrow, RSEBox, RSEOval, RSEText,
     RSENumber, RSEMosaic, RSECover, RSELocalFill, RSEPicker, RSEColour, RSEWeight, RSEUndo, RSERedo,
     RSERecognize, RSECode, RSEScroll, RSEMovie, RSEPin, RSESave, RSEQuickSave, RSECopy, RSECancel,
-    RSEApplyPin, RSEObjects, RSEWatermark
+    RSEApplyPin, RSEObjects, RSEWatermark, RSESpotlight, RSELens, RSEEffect
 };
 typedef NS_ENUM(NSInteger, RSEObjectAction) {
     RSEObjectCopy, RSEObjectPaste, RSEObjectDuplicate, RSEObjectRaise, RSEObjectLower,
@@ -66,6 +66,7 @@ enum { RSESnapPen = 1, RSESnapDirection, RSESnapSquare };
 static uint32_t rseShiftConstraint(RSETool tool) {
     switch (tool) {
         case RSELine: case RSEArrow: return RSESnapDirection;
+        case RSESpotlight: case RSELens:
         case RSEBox: case RSEOval: case RSEMosaic: return RSESnapSquare;
         default: return 0;
     }
@@ -104,6 +105,7 @@ static void rseOutline(void *context, double x, double y, double w, double h) {
 @property RSETool tool;
 @property CGPoint start, end, offset;
 @property CGFloat weight;
+@property NSUInteger level; // lens magnification or shared spotlight dimming percent
 @property(strong) NSColor *colour;
 @property(strong) NSMutableArray<NSValue *> *path;
 @property(copy) NSString *label;
@@ -119,6 +121,7 @@ static void rseOutline(void *context, double x, double y, double w, double h) {
     m.end = self.end;
     m.offset = self.offset;
     m.weight = self.weight;
+    m.level = self.level;
     m.colour = self.colour;
     m.path = self.path;
     m.label = self.label;
@@ -163,6 +166,69 @@ static CGRect rseBounds(RSEMark *mark) {
 
 static BOOL rseProtected(RSEMark *mark) {
     return mark.tool == RSECover || mark.tool == RSEMosaic || mark.tool == RSELocalFill;
+}
+
+// A lens samples only its own current frame. Nothing copied into a history
+// entry or the internal object clipboard can contain a magnified raster.
+static CGRect rseFrame(RSEMark *mark) {
+    return CGRectIntegral(CGRectOffset(rseBounds(mark),mark.offset.x,mark.offset.y));
+}
+
+static BOOL rseTouchesMask(CGRect box, NSArray<RSEMark *> *marks, RSEMark *draft) {
+    if (rseProtected(draft) && CGRectIntersectsRect(box,rseFrame(draft))) return YES;
+    for (RSEMark *m in marks)
+        if (rseProtected(m) && CGRectIntersectsRect(box,rseFrame(m))) return YES;
+    return NO;
+}
+
+// Shape paths contain only line segments. Checking just the four corners
+// would miss an internal hole or indentation. Reject any boundary crossing,
+// including an entire contour contained inside the frame.
+typedef struct { CGRect box; CGPoint first, last; BOOL blocked; } RSELensCheck;
+static void rseCheckBoundary(void *context, const CGPathElement *item) {
+    RSELensCheck *s = context;
+    if (s->blocked) return;
+    CGPoint end;
+    switch (item->type) {
+        case kCGPathElementMoveToPoint: s->last = s->first = item->points[0]; return;
+        case kCGPathElementAddLineToPoint: end = item->points[0]; break;
+        case kCGPathElementCloseSubpath: end = s->first; break;
+        default: s->blocked = YES; return;
+    }
+    CGPoint start = s->last;
+    s->last = end;
+    CGFloat lo = 0, hi = 1;
+    for (int axis=0; axis<2; ++axis) {
+        CGFloat a = axis ? start.y : start.x, delta = (axis ? end.y : end.x)-a;
+        CGFloat min = axis ? CGRectGetMinY(s->box) : CGRectGetMinX(s->box);
+        CGFloat max = axis ? CGRectGetMaxY(s->box) : CGRectGetMaxX(s->box);
+        if (delta == 0) {
+            if (a < min || a > max) return;
+        } else {
+            CGFloat t0 = (min-a)/delta, t1 = (max-a)/delta;
+            lo = MAX(lo,MIN(t0,t1));
+            hi = MIN(hi,MAX(t0,t1));
+            if (lo > hi) return;
+        }
+    }
+    s->blocked = YES;
+}
+
+static BOOL rseLensSafe(RSEMark *lens, CGRect crop, RSShape *shape, NSArray<RSEMark *> *marks,
+                        RSEMark *draft) {
+    CGRect box = rseFrame(lens);
+    if (box.size.width < 8 || box.size.height < 8 || box.size.width*box.size.height > 40000000 ||
+        !CGRectContainsRect(crop,box) || rseTouchesMask(box,marks,draft)) return NO;
+    if (!shape) return YES;
+    CGPoint center = CGPointMake(CGRectGetMidX(box),CGRectGetMidY(box));
+    if (!shape.path || !CGPathContainsPoint(shape.path,NULL,center,false)) return NO;
+    RSELensCheck check = {.box = CGRectInset(box,-1,-1)};
+    CGPathApply(shape.path,&check,rseCheckBoundary);
+    return !check.blocked;
+}
+
+static NSUInteger rseLayer(RSEMark *m) {
+    return m.tool == RSELens ? 0 : m.tool == RSESpotlight ? 1 : 2;
 }
 
 static NSDictionary *rseLabelStyle(RSEMark *m) {
@@ -228,6 +294,8 @@ static BOOL rseHit(RSEMark *m, CGPoint p, CGFloat tolerance) {
     p.y -= m.offset.y;
     CGFloat radius = rseInkWidth(m)/2 + tolerance;
     CGRect box = rseBounds(m);
+    if (m.tool == RSESpotlight || m.tool == RSELens)
+        return CGRectContainsPoint(CGRectInset(box,-radius,-radius),p);
     if (m.tool == RSEBox) {
         return CGRectContainsPoint(CGRectInset(box,-radius,-radius),p) &&
             (box.size.width <= 2*radius || box.size.height <= 2*radius ||
@@ -261,9 +329,21 @@ static RSEMark *rsePick(NSArray<RSEMark *> *marks, CGPoint point, CGFloat tolera
         if (m.tool == RSECover && CGRectContainsPoint(CGRectIntegral(rseBounds(m)),point)) return nil;
     for (RSEMark *m in marks.reverseObjectEnumerator) {
         if (rseProtected(m) && CGRectContainsPoint(CGRectIntegral(rseBounds(m)),point)) return nil;
-        if (!rseProtected(m) && rseHit(m,point,tolerance)) return m;
+        if (!rseProtected(m) && rseLayer(m) == 2 && rseHit(m,point,tolerance)) return m;
     }
-    return nil;
+    // A lens wholly inside a spotlight should remain selectable. Prefer a
+    // touched outline, then the smaller of two nested effect regions.
+    RSEMark *best = nil;
+    CGFloat area = CGFLOAT_MAX;
+    for (RSEMark *m in marks.reverseObjectEnumerator) {
+        if (rseLayer(m) == 2 || !rseHit(m,point,tolerance)) continue;
+        CGRect box = rseFrame(m);
+        CGFloat radius = tolerance + m.weight/2;
+        if (!CGRectContainsPoint(CGRectInset(box,radius,radius),point)) return m;
+        CGFloat size = box.size.width*box.size.height;
+        if (size < area) { area = size; best = m; }
+    }
+    return best;
 }
 
 // Do not snap a partially clipped mark when grabbing it. Oversized labels
@@ -319,7 +399,8 @@ static NSArray<RSEMark *> *rseOrdered(NSArray<RSEMark *> *marks, NSArray<RSEMark
             NSUInteger i = up ? result.count-step-1 : step;
             NSUInteger j = up ? i+1 : i-1;
             if (![selected containsObject:result[i]] || [selected containsObject:result[j]] ||
-                rseProtected(result[i]) || rseProtected(result[j])) continue;
+                rseProtected(result[i]) || rseProtected(result[j]) ||
+                rseLayer(result[i]) != rseLayer(result[j])) continue;
             [result exchangeObjectAtIndex:i withObjectAtIndex:j];
             changed = YES;
         }
@@ -426,28 +507,133 @@ static void rseMark(CGContextRef c, RSEMark *m) {
     CGContextRestoreGState(c);
 }
 
+enum { RSELightLimit = 64, RSELensLimit = 16 };
+
+static int rseCompareEdge(const void *a, const void *b) {
+    CGFloat x = *(const CGFloat *)a, y = *(const CGFloat *)b;
+    return (x > y) - (x < y);
+}
+
+static int rseCompareTop(const void *a, const void *b) {
+    CGFloat x = CGRectGetMinY(*(const CGRect *)a), y = CGRectGetMinY(*(const CGRect *)b);
+    return (x > y) - (x < y);
+}
+
+// Form the complement of the union one vertical strip at a time. There
+// is only one dim layer, including where highlights overlap. Clip strokes
+// to the same complement so no interior seams or full-frame masks are needed.
+static void rseLights(CGContextRef ctx, CGRect crop, NSArray<RSEMark *> *layers) {
+    CGRect holes[RSELightLimit+1];
+    CGFloat edges[2*(RSELightLimit+1)+2] = {CGRectGetMinX(crop),CGRectGetMaxX(crop)};
+    NSUInteger count = 0, level = 50;
+    for (RSEMark *light in layers) {
+        if (light.tool != RSESpotlight || count == RSELightLimit+1) continue;
+        CGRect hole = CGRectIntersection(crop,rseFrame(light));
+        if (CGRectIsEmpty(hole)) continue;
+        if (light.level) level = light.level;
+        edges[2+2*count] = CGRectGetMinX(hole);
+        edges[3+2*count] = CGRectGetMaxX(hole);
+        holes[count++] = hole;
+    }
+    if (!count) return;
+    qsort(edges,2*count+2,sizeof(*edges),rseCompareEdge);
+    qsort(holes,count,sizeof(*holes),rseCompareTop);
+    CGContextSaveGState(ctx);
+    CGContextBeginPath(ctx);
+    for (NSUInteger i=1; i<2*count+2; ++i) {
+        CGFloat x = edges[i-1], right = edges[i], y = CGRectGetMinY(crop);
+        if (right <= x) continue;
+        for (NSUInteger j=0; j<count; ++j) {
+            CGRect h = holes[j];
+            if (CGRectGetMaxX(h) <= x || CGRectGetMinX(h) >= right) continue;
+            if (CGRectGetMinY(h) > y)
+                CGContextAddRect(ctx,CGRectMake(x,y,right-x,CGRectGetMinY(h)-y));
+            y = MAX(y,CGRectGetMaxY(h));
+        }
+        if (y < CGRectGetMaxY(crop))
+            CGContextAddRect(ctx,CGRectMake(x,y,right-x,CGRectGetMaxY(crop)-y));
+    }
+    if (CGContextIsPathEmpty(ctx)) { CGContextRestoreGState(ctx); return; }
+    CGContextClip(ctx);
+    CGContextSetBlendMode(ctx,kCGBlendModeSourceAtop);
+    CGContextSetRGBFillColor(ctx,0,0,0,MIN(90,level)/100.);
+    CGContextFillRect(ctx,crop);
+    for (RSEMark *light in layers) if (light.tool == RSESpotlight) {
+        CGContextSetStrokeColorWithColor(ctx,light.colour.CGColor);
+        CGContextSetLineWidth(ctx,light.weight);
+        CGContextStrokeRect(ctx,rseFrame(light));
+    }
+    CGContextRestoreGState(ctx);
+}
+
+static void rseDrawLens(CGContextRef ctx, CGImageRef source, RSEMark *m, CGRect crop,
+                        RSShape *shape, NSArray<RSEMark *> *marks, RSEMark *draft) {
+    CGRect frame = rseFrame(m);
+    if (CGRectIsEmpty(frame) || !CGRectIntersectsRect(crop,frame)) return;
+    BOOL safe = rseLensSafe(m,crop,shape,marks,draft);
+    CGContextSaveGState(ctx);
+    CGContextClipToRect(ctx,crop);
+    if (safe) {
+        CGFloat power = MAX(2,MIN(6,m.level));
+        CGRect sample = CGRectInset(frame,frame.size.width*(1-1/power)/2,frame.size.height*(1-1/power)/2);
+        CGRect bounds = CGRectIntegral(sample);
+        // Only borrow the source subimage while painting. A moved, duplicated
+        // or restored lens must re-check all masks, even those added later.
+        CGImageRef part = CGImageCreateWithImageInRect(source,bounds);
+        if (part) {
+            CGContextSaveGState(ctx);
+            CGContextClipToRect(ctx,frame);
+            CGContextSetBlendMode(ctx,kCGBlendModeSourceAtop);
+            CGContextSetInterpolationQuality(ctx,kCGInterpolationNone);
+            rseImage(ctx,part,CGRectMake(frame.origin.x+(bounds.origin.x-sample.origin.x)*power,
+                                         frame.origin.y+(bounds.origin.y-sample.origin.y)*power,
+                                         bounds.size.width*power,bounds.size.height*power));
+            CGContextRestoreGState(ctx);
+            CGImageRelease(part);
+        } else safe = NO;
+    }
+    if (!safe) {
+        CGFloat dash[] = {5,4};
+        CGContextSetLineDash(ctx,0,dash,2);
+    }
+    CGContextSetLineWidth(ctx,m.weight);
+    CGContextSetStrokeColorWithColor(ctx,m.colour.CGColor);
+    CGContextStrokeRect(ctx,frame);
+    CGContextRestoreGState(ctx);
+}
+
 static void rseDraw(CGContextRef c, CGImageRef source, NSArray<RSEMark *> *marks, RSEMark *draft,
-                    CGRect crop, RSWatermark *watermark, RSShape *previewMask) {
+                    CGRect crop, RSWatermark *watermark, RSShape *shape, BOOL preview) {
+    NSArray *layers = draft && rseLayer(draft) < 2 ? [marks arrayByAddingObject:draft] : marks;
+    BOOL lights = NO, lenses = NO;
+    for (RSEMark *m in layers) {
+        if (m.tool == RSESpotlight) lights = YES;
+        if (m.tool == RSELens) lenses = YES;
+    }
+    BOOL isolate = preview && (lights || lenses || watermark);
+    if (isolate) CGContextBeginTransparencyLayer(c,NULL);
     rseImage(c, source, CGRectMake(0, 0, CGImageGetWidth(source), CGImageGetHeight(source)));
+    if (isolate && shape) {
+        CGContextSaveGState(c);
+        CGContextAddPath(c,shape.path);
+        CGContextClip(c);
+    }
+    if (lenses) for (RSEMark *m in layers) if (m.tool == RSELens)
+        rseDrawLens(c,source,m,crop,shape,marks,draft);
+    if (lights) rseLights(c,crop,layers);
     // As in the Windows editor, the watermark is below all user ink. It is
     // clipped to the same selection during preview and masked once on export.
-    if (watermark) {
-        CGContextSaveGState(c);
-        if (previewMask) {
-            CGContextAddPath(c,previewMask.path);
-            CGContextClip(c);
-        }
-        rswDraw(c,crop,watermark);
-        CGContextRestoreGState(c);
-    }
-    for (RSEMark *mark in marks) if (mark.tool != RSECover) rseMark(c, mark);
+    if (watermark) rswDraw(c,crop,watermark);
+    if (isolate && shape) CGContextRestoreGState(c);
+    if (isolate) CGContextEndTransparencyLayer(c);
+    for (RSEMark *mark in marks) if (mark.tool != RSECover && rseLayer(mark) == 2) rseMark(c, mark);
     if (draft.tool == RSELocalFill) {
         CGContextSaveGState(c);
         CGContextSetRGBStrokeColor(c,.05,.88,.86,1);
         CGContextSetLineWidth(c,2);
         CGContextStrokeRect(c,rseBounds(draft));
         CGContextRestoreGState(c);
-    } else if (draft) rseMark(c, draft);
+    } else if (draft && rseLayer(draft) == 2) rseMark(c, draft);
     // A mosaic is sampled from the immutable original. Never let that restore
     // obscured pixels, even temporarily while previewing another mark.
     for (RSEMark *mark in marks) if (mark.tool == RSECover) rseMark(c, mark);
@@ -460,7 +646,7 @@ static id rseComposite(CGImageRef source, CGRect crop, NSArray<RSEMark *> *marks
     CGContextClearRect(ctx,(CGRect){CGPointZero,crop.size});
     CGContextTranslateCTM(ctx, -crop.origin.x, CGRectGetMaxY(crop));
     CGContextScaleCTM(ctx, 1, -1);
-    rseDraw(ctx,source,marks,nil,crop,watermark,nil);
+    rseDraw(ctx,source,marks,nil,crop,watermark,nil,NO);
     CGImageRef rendered = CGBitmapContextCreateImage(ctx);
     CGContextRelease(ctx);
     return CFBridgingRelease(rendered);
@@ -487,7 +673,7 @@ static id rseRenderSelection(CGImageRef source, CGRect crop, NSArray<RSEMark *> 
         CGContextClearRect(ctx,CGRectMake(0,0,s.width,s.height));
         CGContextTranslateCTM(ctx,-crop.origin.x,CGRectGetMaxY(crop));
         CGContextScaleCTM(ctx,1,-1);
-        rseDraw(ctx,source,marks,nil,crop,watermark,nil);
+        rseDraw(ctx,source,marks,nil,crop,watermark,shape,NO);
         CGContextFlush(ctx);
         uint8_t *bytes = NULL;
         size_t length = 0;
@@ -651,7 +837,7 @@ static int rseFillColor(RSEFillJob *job, uint32_t *rgb) {
 @property(strong) NSTextField *hint;
 @property(strong) NSArray<NSColor *> *palette;
 @property(strong) NSColor *sample;
-@property NSUInteger colourIndex, weightIndex;
+@property NSUInteger colourIndex, weightIndex, lensFactor, dimPercent;
 @property NSRect selection, rectanglePreview;
 @property(strong) RSShape *shape, *shapeDraft;
 @property(strong) NSMutableArray<RSShape *> *shapeRedo;
@@ -842,6 +1028,18 @@ static BOOL rseCopyString(NSString *text) {
 - (CGFloat)weight {
     return rseWeights[self.weightIndex];
 }
+- (RSETool)effectTool {
+    RSETool tool = self.picked ? self.picked.tool : self.tool;
+    return tool == RSESpotlight || tool == RSELens ? tool : RSESelect;
+}
+- (NSUInteger)levelFor:(RSETool)tool {
+    if (tool == RSESpotlight) {
+        for (RSEMark *m in self.marks) if (m.tool == RSESpotlight && m.level) return m.level;
+        return self.dimPercent ?: 50;
+    }
+    if (self.picked.tool == RSELens && self.picked.level) return self.picked.level;
+    return self.lensFactor ?: 2;
+}
 - (void)configure {
     self.zoom = 1;
     self.focusFraction = NSMakePoint(.5,.5);
@@ -866,27 +1064,30 @@ static BOOL rseCopyString(NSString *text) {
         @[@"rectangle.on.rectangle", @"多孔", @"多孔选区 · 连续拖选，按住 ⌥ 扣除，回车自动拼接"],
         @[@"cursorarrow", @"编辑", @"编辑标注 V · ⇧ 点选多个，拖动或方向键移动，双击改文字，Delete 删除"],
         @[@"pencil", @"画笔", @"画笔 · 按住 ⇧ 起笔画直线（22.5° 吸附）"],
-        @[@"highlighter", @"荧光", @"荧光笔 · 按住 ⇧ 起笔画直线（45° 吸附）"],
+        @[@"highlighter", @"荧光", @"荧光笔 H · 按住 ⇧ 起笔画直线（45° 吸附）"],
         @[@"line.diagonal", @"直线", @"直线 · ⇧ 吸附到 45° 的倍数"],
         @[@"arrow.up.right", @"箭头", @"箭头 · ⇧ 吸附到 45° 的倍数"],
         @[@"rectangle", @"方框", @"矩形 · ⇧ 画正方形"], @[@"circle", @"圆形", @"椭圆 · ⇧ 画正圆"],
-        @[@"textformat", @"文字", @"添加文字"], @[@"1.circle", @"序号", @"连续编号"],
-        @[@"square.grid.3x3.fill", @"马赛克", @"马赛克 · ⇧ 画正方形（隐私内容请用实心遮盖）"],
+        @[@"textformat", @"文字", @"添加文字 X"], @[@"1.circle", @"序号", @"连续编号 N"],
+        @[@"square.grid.3x3.fill", @"马赛克", @"马赛克 M · ⇧ 画正方形（隐私内容请用实心遮盖）"],
         @[@"rectangle.fill", @"遮盖", @"实心遮盖"],
         @[@"paintbrush.fill", @"填充", @"局部颜色填充 · 从四周取背景主色。敏感内容请用实心遮盖"],
         @[@"eyedropper", @"取色", @"取原图像素，双击复制色值"],
         @[@"circle.fill", @"颜色", @"切换颜色，选中时修改所选标注"],
         @[@"", @"粗细", @"切换粗细或字号，选中时修改所选标注"], @[@"arrow.uturn.backward", @"撤销", @"撤销 ⌘Z"],
         @[@"arrow.uturn.forward", @"重做", @"重做 ⇧⌘Z"],
-        @[@"text.viewfinder", @"识字", @"识别中英文"], @[@"qrcode.viewfinder", @"扫码", @"识别二维码和条形码"],
-        @[@"rectangle.expand.vertical", @"长图", @"滚动截图（请先选择未标注的屏幕区域）"],
-        @[@"video", @"录屏", @"录制选区（请先选择未标注的屏幕区域）"],
+        @[@"text.viewfinder", @"识字", @"识别中英文 R"], @[@"qrcode.viewfinder", @"扫码", @"识别二维码和条形码"],
+        @[@"rectangle.expand.vertical", @"长图", @"滚动截图 L（请先选择未标注的屏幕区域）"],
+        @[@"video", @"录屏", @"录制选区 G（请先选择未标注的屏幕区域）"],
         @[@"pin", @"贴图", @"贴到桌面 ⌘P"], @[@"square.and.arrow.down", @"另存", @"另存为 PNG ⌘S"],
         @[@"bolt.fill", @"快存", @"快速保存 PNG 到默认目录 ⌥⌘S"],
         @[@"doc.on.doc", @"复制", @"复制图片 ↩"], @[@"xmark", @"取消", @"取消 Esc"],
         @[@"", @"应用", @"应用选区和标注到原贴图 ⌘↩"],
         @[@"square.3.layers.3d", @"对象", @"标注对象 · 复制一份 ⌘D，画布内复制 / 粘贴 ⇧⌘C / ⇧⌘V，调整图层顺序"],
-        @[@"", @"水印", @"添加、编辑或移除选区内的文字和图片水印"]
+        @[@"", @"水印", @"添加、编辑或移除选区内的文字和图片水印"],
+        @[@"scope", @"聚光", @"聚光灯 S · 框选要突出的区域，可连续添加。⇧ 画正方形"],
+        @[@"plus.magnifyingglass", @"放大", @"局部放大 Z · 拖出放大框，⇧ 画正方形，移动后放大新位置"],
+        @[@"", @"强度", @"调整聚光灯暗度或局部放大倍数"]
     ];
     NSInteger i = 0;
     for (NSArray *entry in actions) {
@@ -903,7 +1104,10 @@ static BOOL rseCopyString(NSString *text) {
             NSImage *icon = [NSImage imageWithSystemSymbolName:entry[0] accessibilityDescription:entry[1]];
             if (icon) { button.image = icon; button.imagePosition = NSImageOnly; }
         }
-        if (button.tag == RSEWatermark)
+        if (button.tag == RSESpotlight || button.tag == RSELens || button.tag == RSEEffect) {
+            NSInteger tag = button.tag == RSESpotlight ? RSEOval : button.tag == RSELens ? RSESpotlight : RSELens;
+            [self.bar addSubview:button positioned:NSWindowAbove relativeTo:[self.bar viewWithTag:tag]];
+        } else if (button.tag == RSEWatermark)
             [self.bar addSubview:button positioned:NSWindowAbove relativeTo:[self.bar viewWithTag:RSEText]];
         else if (button.tag == RSEObjects)
             [self.bar addSubview:button positioned:NSWindowAbove relativeTo:self.bar.subviews[RSEEdit]];
@@ -956,6 +1160,12 @@ static BOOL rseCopyString(NSString *text) {
         button.enabled = !self.working && (i == RSECancel || i == RSESelect || valid || i == RSEUndo || i == RSERedo);
         if (i == RSEPolygon || i == RSERegions) button.enabled = !self.working && !self.quickFolder;
         if (i == RSELocalFill) button.enabled &= !self.shape;
+        if (i == RSEEffect) {
+            RSETool effect = self.effectTool;
+            button.enabled &= effect != RSESelect && !self.editingDrag && !self.selecting && !self.draft;
+            button.title = effect == RSESelect ? @"强度" : [NSString stringWithFormat:
+                effect == RSELens ? @"%lu×" : @"%lu%%",(unsigned long)[self levelFor:effect]];
+        }
         if (i == RSEObjects) button.enabled &= self.tool == RSEEdit && !self.editingDrag &&
             !self.draft && !self.selecting && (self.picks.count || self.copiedMarks.count);
         if (i == RSECancel && self.fillJob) button.enabled = !self.fillJob.cancelled;
@@ -1006,6 +1216,16 @@ static BOOL rseCopyString(NSString *text) {
         self.hint.stringValue = [NSString stringWithFormat:@"%.0f × %.0f px    ⌘↩ 应用到原贴图    ⌘P 新贴图    ↩ 复制    Esc 取消",
             self.shape ? (double)self.shape.info.outputWidth : NSWidth(self.selection),
             self.shape ? (double)self.shape.info.outputHeight : NSHeight(self.selection)];
+    if (valid && !draft && self.effectTool == RSESpotlight)
+        self.hint.stringValue = @"聚光灯 S    可连续框选    点击百分比调暗度    V 移动或删除    ⇧ 画正方形";
+    if (valid && !draft && self.effectTool == RSELens)
+        self.hint.stringValue = @"局部放大 Z    点击倍率调整    V 移动后放大新位置    避开遮盖和选区边界";
+    if (valid && !draft) for (RSEMark *m in self.marks) {
+        if (m.tool == RSELens && !rseLensSafe(m,self.selection,self.shape,self.marks,nil)) {
+            self.hint.stringValue = @"虚线框已暂停放大，避开遮盖和选区边界后可恢复    V 移动或删除";
+            break;
+        }
+    }
     self.needsLayout = YES;
     self.needsDisplay = YES;
 }
@@ -1022,10 +1242,8 @@ static BOOL rseCopyString(NSString *text) {
     CGContextScaleCTM(c, self.scale, self.scale);
     NSArray *visible = self.preview ? rseReplacing(self.marks,self.picks,self.preview) : self.marks;
     if (!visible) visible = self.marks;
-    if (self.watermark) CGContextBeginTransparencyLayer(c,NULL);
     rseDraw(c,(__bridge CGImageRef)self.source,visible,self.draft,
-            self.selecting ? self.rectanglePreview : self.selection,self.watermark,self.selecting ? nil : self.shape);
-    if (self.watermark) CGContextEndTransparencyLayer(c);
+            self.selecting || self.shapeDraft ? CGRectZero : self.selection,self.watermark,self.shape,YES);
     RSShape *shape = self.selecting ? nil : (self.shapeDraft ?: self.shape);
     if (shape) {
         // Nonzero winding matches Rust's polygon coverage. Clear the selected
@@ -1143,7 +1361,7 @@ static BOOL rseCopyString(NSString *text) {
             CGContextAddPath(ctx,shape.path);
             CGContextClip(ctx);
         }
-        rseDraw(ctx,(__bridge CGImageRef)source,marks,nil,crop,draft,nil);
+        rseDraw(ctx,(__bridge CGImageRef)source,marks,nil,crop,draft,shape,NO);
     }, ^(BOOL applied, RSWatermark *result) {
         if (!applied || self.window != parent || self.source != source || self.watermark != initial ||
             self.marks != marks || self.shape != shape || !CGRectEqualToRect(self.selection,crop)) return;
@@ -1151,9 +1369,32 @@ static BOOL rseCopyString(NSString *text) {
     });
     if (!opened) self.hint.stringValue = @"请先完成另一项水印操作";
 }
+- (NSString *)checkEffects:(NSArray<RSEMark *> *)marks {
+    NSUInteger lights = 0, lenses = 0;
+    CGFloat pixels = 0;
+    for (RSEMark *m in marks) {
+        if (m.tool != RSESpotlight && m.tool != RSELens) continue;
+        CGRect box = rseFrame(m);
+        if (box.size.width < 8 || box.size.height < 8) return @"请框选至少 8 × 8 像素的区域";
+        if (m.tool == RSESpotlight) {
+            if (++lights > RSELightLimit) return @"最多添加 64 处聚光灯";
+            continue;
+        }
+        pixels += box.size.width*box.size.height;
+        if (++lenses > RSELensLimit || pixels > 40000000)
+            return @"最多 16 个放大框，总计不超过 4000 万像素";
+        // A new mask is always allowed to suppress a pre-existing lens.
+        // Refuse a new or moved lens that would already be suppressed.
+        if (![self.marks containsObject:m] && !rseLensSafe(m,self.selection,self.shape,marks,nil))
+            return @"请把放大框完整放在选区内，并避开遮盖、马赛克、局部填充和孔洞";
+    }
+    return nil;
+}
 - (void)updateMarks:(NSArray<RSEMark *> *)marks picks:(NSArray<RSEMark *> *)picks {
     if (!marks || [marks isEqualToArray:self.marks]) return;
     if (marks.count > 256) { self.hint.stringValue = @"标注最多 256 项，请减少复制数量"; return; }
+    NSString *error = [self checkEffects:marks];
+    if (error) { [self refresh]; self.hint.stringValue = error; return; }
     RSEChange *change = [RSEChange new];
     change.before = self.marks;
     change.after = marks;
@@ -1163,6 +1404,48 @@ static BOOL rseCopyString(NSString *text) {
 }
 - (void)replacePicks:(NSArray<RSEMark *> *)next {
     [self updateMarks:rseReplacing(self.marks,self.picks,next) picks:next];
+}
+- (void)chooseLevel:(NSMenuItem *)sender {
+    RSETool tool = self.effectTool;
+    if (tool == RSESelect || tool != [sender.representedObject integerValue] || self.draft || self.working ||
+        self.editingDrag || self.selecting || self.shapeDraft || self.window.attachedSheet) return;
+    NSUInteger level = sender.tag;
+    if (tool == RSELens) self.lensFactor = level;
+    else self.dimPercent = level;
+    // Dimming is one shared layer. Lens zoom is per object; without a
+    // selection the value applies only to subsequently drawn lenses.
+    NSMutableArray *next = [self.marks mutableCopy];
+    NSMutableArray *picks = [self.picks mutableCopy];
+    BOOL changed = NO;
+    for (NSUInteger i=0; i<next.count; ++i) {
+        RSEMark *m = next[i];
+        if (m.tool != tool || m.level == level) continue;
+        NSUInteger at = picks ? [picks indexOfObjectIdenticalTo:m] : NSNotFound;
+        if (tool == RSELens && at == NSNotFound) continue;
+        RSEMark *updated = [m copy];
+        updated.level = level;
+        next[i] = updated;
+        if (at != NSNotFound) picks[at] = updated;
+        changed = YES;
+    }
+    if (changed) [self updateMarks:next picks:picks];
+    else [self refresh];
+}
+- (NSMenu *)effectMenu {
+    RSETool tool = self.effectTool;
+    if (tool == RSESelect) return nil;
+    NSMenu *menu = [NSMenu new];
+    NSArray *levels = tool == RSELens ? @[@2,@3,@4,@6] : @[@30,@50,@70,@85];
+    NSUInteger active = [self levelFor:tool];
+    for (NSNumber *number in levels) {
+        NSString *title = [NSString stringWithFormat:tool == RSELens ? @"放大 %@ 倍" : @"背景暗度 %@%%",number];
+        NSMenuItem *item = [menu addItemWithTitle:title action:@selector(chooseLevel:) keyEquivalent:@""];
+        item.target = self;
+        item.tag = number.integerValue;
+        item.representedObject = @(tool);
+        item.state = active == number.unsignedIntegerValue ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    return menu;
 }
 - (void)change:(RSEMark *)old to:(RSEMark *)next {
     if (old == next || rseProtected(old)) return;
@@ -1456,6 +1739,8 @@ static BOOL rseCopyString(NSString *text) {
     self.moving = NSPointInRect(p,s) && !NSEqualRects(s,self.full);
 }
 - (void)beginMark:(RSEMark *)mark shift:(BOOL)shift {
+    if (mark.tool == RSESpotlight || mark.tool == RSELens)
+        mark.level = [self levelFor:mark.tool];
     // Freehand and straight strokes are different gestures. Choose once on
     // mouse down; pressing or releasing Shift later cannot discard samples.
     if (!shift && (mark.tool == RSEPen || mark.tool == RSEHighlight))
@@ -1517,6 +1802,10 @@ static BOOL rseCopyString(NSString *text) {
     if (![self containsSelectedPoint:p]) return;
     if (self.tool == RSEPicker) {
         CGPoint origin = CGPointMake(floor(p.x),floor(p.y));
+        if (rseTouchesMask((CGRect){origin,{1,1}},self.marks,nil)) {
+            self.hint.stringValue = @"遮盖、马赛克和局部填充区域不读取底图颜色";
+            return;
+        }
         CGImageRef pixel = CGImageCreateWithImageInRect((__bridge CGImageRef)self.source,
                                                        (CGRect){origin, {1,1}});
         if (!pixel) return;
@@ -1624,6 +1913,7 @@ static BOOL rseCopyString(NSString *text) {
                 self.draft.mosaic = rsePixelate((__bridge CGImageRef)self.source, rect, MAX(8, self.weight*4));
         }
         [self commit:self.draft];
+        return;
     }
     [self refresh];
 }
@@ -1916,7 +2206,7 @@ static BOOL rseCopyString(NSString *text) {
     if (action >= RSEObjectRaise && action <= RSEObjectBack) {
         NSArray *ordered = rseOrdered(self.marks,self.picks,action);
         if (ordered) [self updateMarks:ordered picks:self.picks];
-        else self.hint.stringValue = @"已达当前图层边界，不能跨过遮盖、马赛克或局部填充";
+        else self.hint.stringValue = @"已达当前图层边界，不能跨过隐私遮挡或底层效果";
         return;
     }
     // Selection can be made in any order. Copies always retain the original
@@ -1954,8 +2244,9 @@ static BOOL rseCopyString(NSString *text) {
         self.hint.stringValue = @"选区内没有足够的安全空间放置副本";
         return;
     }
+    for (RSEMark *m in copies) if (m.tool == RSESpotlight) m.level = [self levelFor:RSESpotlight];
     [self updateMarks:[self.marks arrayByAddingObjectsFromArray:copies] picks:copies];
-    if (action == RSEObjectPaste) self.copiedMarks = copies;
+    if (action == RSEObjectPaste && self.picked == copies.lastObject) self.copiedMarks = copies;
 }
 - (void)chooseObjectAction:(NSMenuItem *)item {
     [self editObjects:(RSEObjectAction)item.tag];
@@ -1978,6 +2269,10 @@ static BOOL rseCopyString(NSString *text) {
     return menu;
 }
 - (void)press:(NSButton *)sender {
+    if (sender.tag == RSEEffect) {
+        if (sender.enabled) [self.effectMenu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
+        return;
+    }
     if (sender.tag != RSEObjects) { [self invoke:sender.tag]; return; }
     if ([self canEditObjects]) [self.objectMenu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
 }
@@ -2059,6 +2354,38 @@ static BOOL rseCopyString(NSString *text) {
     }
     return YES;
 }
+- (BOOL)toolShortcut:(NSEvent *)event {
+    if (event.modifierFlags & (NSEventModifierFlagCommand|NSEventModifierFlagControl|NSEventModifierFlagOption))
+        return NO;
+    NSString *key = event.charactersIgnoringModifiers.lowercaseString;
+    RSETool tool;
+    if ([key isEqual:@"v"]) tool = RSEEdit;
+    else if (event.modifierFlags & NSEventModifierFlagShift) return NO;
+    else if ([key isEqual:@"0"]) tool = self.tool == RSEEdit ? RSESelect : RSEEdit;
+    else if ([key isEqual:@"x"]) tool = RSEText;
+    else if ([key isEqual:@"n"]) tool = RSENumber;
+    else if ([key isEqual:@"m"]) tool = RSEMosaic;
+    else if ([key isEqual:@"h"]) tool = RSEHighlight;
+    else if ([key isEqual:@"s"]) tool = RSESpotlight;
+    else if ([key isEqual:@"z"]) tool = RSELens;
+    else if ([key isEqual:@"r"]) tool = RSERecognize;
+    else if ([key isEqual:@"l"]) tool = RSEScroll;
+    else if ([key isEqual:@"g"]) tool = RSEMovie;
+    else return NO;
+    if (event.isARepeat || self.working || self.draft || self.editingDrag || self.selecting ||
+        self.shapeDraft || self.saving || self.scrolling || self.window.attachedSheet) return YES;
+    if (NSIsEmptyRect(self.selection)) {
+        self.hint.stringValue = @"请先拖动选择截图区域";
+        return YES;
+    }
+    if ((tool == RSEMovie || tool == RSEScroll) &&
+        (!self.overlay || !self.displayID || self.marks.count || self.watermark || self.shape)) {
+        self.hint.stringValue = @"录屏和滚动截图需要未标注的矩形屏幕选区";
+        return YES;
+    }
+    [self invoke:tool];
+    return YES;
+}
 - (void)keyDown:(NSEvent *)event {
     if (self.window.attachedSheet || (self.window && self.window.firstResponder != self)) {
         [super keyDown:event];
@@ -2081,10 +2408,7 @@ static BOOL rseCopyString(NSString *text) {
     }
     if (!(event.modifierFlags & (NSEventModifierFlagCommand|NSEventModifierFlagControl|NSEventModifierFlagOption))) {
         if ([self editKey:event.keyCode shift:(event.modifierFlags & NSEventModifierFlagShift) != 0]) return;
-        if ([event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"v"]) {
-            [self invoke:RSEEdit];
-            return;
-        }
+        if ([self toolShortcut:event]) return;
     }
     switch (event.keyCode) {
         case 53: [self invoke:RSECancel]; break;
@@ -2457,6 +2781,15 @@ static int rseSmokeShapes(id source) {
     if (canvas.shapeDraft || !canvas.shape || !NSEqualRects(canvas.selection,NSMakeRect(10,20,40,40)) ||
         ![canvas containsSelectedPoint:NSMakePoint(12,22)] || [canvas containsSelectedPoint:NSMakePoint(48,58)])
         return 32;
+    RSEMark *testLens = [RSEMark new];
+    testLens.tool = RSELens;
+    testLens.start = NSMakePoint(13,23);
+    testLens.end = NSMakePoint(25,35);
+    if (!rseLensSafe(testLens,canvas.selection,canvas.shape,@[],nil)) return 136;
+    testLens.start = NSMakePoint(22,27);
+    testLens.end = NSMakePoint(35,42);
+    // The center is still inside, but the far corner crosses the diagonal.
+    if (rseLensSafe(testLens,canvas.selection,canvas.shape,@[],nil)) return 137;
     int reselect = rseSmokeRectangleChange(source,canvas.shape,NO);
     if (!reselect) reselect = rseSmokeRectangleChange(source,canvas.shape,YES);
     if (reselect) return reselect;
@@ -2987,6 +3320,161 @@ static int rseSmokeWatermark(id source) {
     return view.undone.count || view.watermark != rotated ? 112 : 0;
 }
 
+// Capture only the shortcut dispatch. In particular, this cannot enter the
+// system OCR, recording or scrolling paths on a headless smoke host.
+@interface RSEShortcutProbe : RSESaveProbe
+@end
+@implementation RSEShortcutProbe
+- (void)invoke:(RSETool)tool { self.command = tool; }
+@end
+
+static BOOL rseSmokeShortcuts(void) {
+    RSEShortcutProbe *view = [[RSEShortcutProbe alloc] initWithFrame:NSMakeRect(0,0,640,480)];
+    view.selection = NSMakeRect(0,0,160,120);
+    view.overlay = YES;
+    view.displayID = 1;
+    NSArray *keys = @[@"x",@"n",@"m",@"h",@"s",@"z",@"r",@"l",@"g",@"v",@"0"];
+    RSETool tools[] = {RSEText,RSENumber,RSEMosaic,RSEHighlight,RSESpotlight,RSELens,
+                       RSERecognize,RSEScroll,RSEMovie,RSEEdit,RSEEdit};
+    for (NSUInteger i=0; i<keys.count; ++i) {
+        NSString *k = keys[i];
+        NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0
+            timestamp:0 windowNumber:0 context:nil characters:k charactersIgnoringModifiers:k isARepeat:NO keyCode:0];
+        view.command = RSECancel;
+        [view keyDown:event];
+        if (view.command != tools[i]) return NO;
+        if (tools[i] == RSEScroll || tools[i] == RSEMovie) {
+            view.marks = @[[RSEMark new]];
+            view.command = RSECancel;
+            [view keyDown:event];
+            view.marks = @[];
+            if (view.command != RSECancel) return NO;
+        }
+    }
+    view.tool = RSEEdit;
+    return rseSmokeObjectKey(view,@"z",6,NO) && view.command == RSEUndo &&
+        rseSmokeObjectKey(view,@"s",1,NO) && view.command == RSESave;
+}
+
+static RSEMark *rseEffectFixture(RSETool tool, NSPoint a, NSPoint b) {
+    RSEMark *m = [RSEMark new];
+    m.start = a;
+    m.end = b;
+    m.tool = tool;
+    m.colour = NSColor.blackColor;
+    m.weight = 2;
+    return m;
+}
+
+static BOOL rseEffectPixel(NSData *data, size_t x, size_t y, int r, int g, int b) {
+    if (data.length != 128*96*4 || x >= 128 || y >= 96) return NO;
+    const uint8_t *p = (const uint8_t *)data.bytes + (128*y+x)*4;
+    return abs(p[0]-r)<=3 && abs(p[1]-g)<=3 && abs(p[2]-b)<=3 && p[3]==255;
+}
+
+static BOOL rseHasRedOutsideMask(NSData *data) {
+    if (data.length != 128*96*4) return YES;
+    for (size_t y=0; y<96; ++y) for (size_t x=0; x<128; ++x) {
+        if (x>=42 && x<46 && y>=46 && y<50) continue;
+        const uint8_t *p = (const uint8_t *)data.bytes+(128*y+x)*4;
+        if (p[0]>p[1]+10) return YES;
+    }
+    return NO;
+}
+
+static int rseSmokeEffects(void) {
+    if (!rseSmokeShortcuts()) return 116;
+    CGContextRef ctx = rseBitmap(128,96);
+    if (!ctx) return 117;
+    CGContextSetRGBFillColor(ctx,1,1,1,1);
+    CGContextFillRect(ctx,CGRectMake(0,0,128,96));
+    CGContextSetRGBFillColor(ctx,1,0,0,1);
+    CGContextFillRect(ctx,CGRectMake(42,46,4,4));
+    id source = CFBridgingRelease(CGBitmapContextCreateImage(ctx));
+    CGContextRelease(ctx);
+    if (!source) return 117;
+    RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,640,480)];
+    v.source = source;
+    [v configure];
+    [v invoke:RSESpotlight];
+    [v commit:rseEffectFixture(RSESpotlight,NSMakePoint(16,16),NSMakePoint(64,76))];
+    [v commit:rseEffectFixture(RSESpotlight,NSMakePoint(42,22),NSMakePoint(100,82))];
+    NSData *output = rseWatermarkPixels(source,v.full,v.marks,nil);
+    // Black at 50% only once outside. Neither an overlap nor a shared edge
+    // may show an internal dark border.
+    if (!rseEffectPixel(output,3,4,128,128,128) || !rseEffectPixel(output,25,25,255,255,255) ||
+        !rseEffectPixel(output,55,31,255,255,255) || !rseEffectPixel(output,64,30,255,255,255)) return 118;
+    [v chooseLevel:[v.effectMenu itemWithTag:70]];
+    if (v.history.count != 3 || v.marks[0].level != 70 || v.marks[1].level != 70 ||
+        !rseEffectPixel(rseWatermarkPixels(source,v.full,v.marks,nil),3,4,77,77,77)) return 119;
+    [v invoke:RSEUndo];
+    [v invoke:RSEUndo];
+    [v invoke:RSEUndo];
+    if (v.marks.count) return 120;
+    [v invoke:RSELens];
+    RSEMark *lens = rseEffectFixture(RSELens,NSMakePoint(20,24),NSZeroPoint);
+    [v beginMark:lens shift:YES];
+    [v dragMarkTo:NSMakePoint(68,72) shift:YES];
+    [v commit:lens];
+    output = rseWatermarkPixels(source,v.full,v.marks,nil);
+    if (lens.level != 2 || v.marks.count != 1 || !rseEffectPixel(output,40,48,255,0,0) ||
+        !rseEffectPixel(output,37,48,255,255,255)) return 121;
+    [v invoke:RSEEdit];
+    [v pickAt:NSMakePoint(30,30) doubleClick:NO];
+    [v finishDrag:YES];
+    [v chooseLevel:[v.effectMenu itemWithTag:4]];
+    lens = v.picked;
+    if (lens.level != 4 || !rseEffectPixel(rseWatermarkPixels(source,v.full,v.marks,nil),37,48,255,0,0))
+        return 122;
+    [v editKey:124 shift:YES];
+    if (v.picked.offset.x != 10 || rseHasRedOutsideMask(rseWatermarkPixels(source,v.full,v.marks,nil)))
+        return 123;
+    [v invoke:RSEUndo];
+    [v editObjects:RSEObjectDuplicate];
+    if (v.marks.count != 2 || v.picked == lens ||
+        !rseEffectPixel(rseWatermarkPixels(source,v.full,v.marks,nil),37,48,255,255,255)) return 124;
+    [v invoke:RSEUndo];
+    for (NSInteger tool=RSEMosaic; tool<=RSELocalFill; ++tool) {
+        [v editObjects:RSEObjectCopy];
+        if (v.copiedMarks.count != 1) return 125;
+        RSEMark *mask = rseEffectFixture(tool,NSMakePoint(42,46),NSMakePoint(46,50));
+        if (tool == RSEMosaic) mask.mosaic = rsePixelate((__bridge CGImageRef)source,rseFrame(mask),8);
+        if (rseLensSafe(lens,v.full,nil,v.marks,mask)) return 126;
+        [v commit:mask];
+        if (v.copiedMarks || rseHasRedOutsideMask(rseWatermarkPixels(source,v.full,v.marks,nil))) return 127;
+        [v pickAt:NSMakePoint(30,30) doubleClick:NO];
+        [v finishDrag:YES];
+        [v editObjects:RSEObjectDuplicate];
+        [v editKey:124 shift:NO];
+        if (v.marks.count != 2 || v.picked != lens) return 128;
+        [v pickAt:NSMakePoint(30,30) doubleClick:NO];
+        [v dragPickTo:NSMakePoint(82,30)];
+        [v finishDrag:YES];
+        if (v.picked.offset.x != 52 || rseHasRedOutsideMask(rseWatermarkPixels(source,v.full,v.marks,nil)))
+            return 129;
+        [v invoke:RSEUndo]; // the original lens returns, the mask remains
+        if (v.picked != lens || rseHasRedOutsideMask(rseWatermarkPixels(source,v.full,v.marks,nil))) return 130;
+        [v invoke:RSEUndo]; // explicitly remove the mask
+        if (!rseEffectPixel(rseWatermarkPixels(source,v.full,v.marks,nil),37,48,255,0,0)) return 131;
+        [v invoke:RSERedo];
+        if (rseHasRedOutsideMask(rseWatermarkPixels(source,v.full,v.marks,nil))) return 132;
+        [v invoke:RSEUndo];
+    }
+    [v invoke:RSERegions];
+    [v stepShape:RSAddArea value:v.full];
+    [v stepShape:RSRemoveArea value:NSMakeRect(42,46,4,4)];
+    if (![v finishShape] || rseLensSafe(lens,v.selection,v.shape,v.marks,nil)) return 133;
+    id packed = rseRenderSelection((__bridge CGImageRef)source,v.selection,v.marks,v.shape,nil);
+    if (!packed) return 134;
+    CGImageRef image = (__bridge CGImageRef)packed;
+    size_t stride = CGImageGetBytesPerRow(image);
+    output = CFBridgingRelease(CGDataProviderCopyData(CGImageGetDataProvider(image)));
+    if (stride < 128*4 || output.length < stride*96 ||
+        ((const uint8_t *)output.bytes)[stride*48+37*4+1] < 250 ||
+        ((const uint8_t *)output.bytes)[stride*48+44*4+3] != 0) return 135;
+    return 0;
+}
+
 static BOOL rseSmokeApplyPin(id source) {
     RSESaveProbe *canvas = [[RSESaveProbe alloc] initWithFrame:NSMakeRect(0,0,880,600)];
     canvas.source = source;
@@ -3022,6 +3510,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (!rustshot_scroll_check()) return 10;
             if (!rustshot_multiscreen_check()) return 15;
             if (!rseSmokeQuickSave()) return 30;
+            int effects = rseSmokeEffects();
+            if (effects) return effects;
             int fill = rseSmokeLocalFill();
             if (fill) return fill;
             CGContextRef ctx = rseBitmap(640,480);
@@ -3039,7 +3529,7 @@ int rustshot_macos_canvas_smoke(void) {
             canvas.source = source;
             [canvas configure];
             [canvas layoutSubtreeIfNeeded];
-            if (canvas.bar.subviews.count != RSECancel+1 || NSIsEmptyRect(canvas.frameForImage)) return 3;
+            if (canvas.bar.subviews.count != RSECancel+4 || NSIsEmptyRect(canvas.frameForImage)) return 3;
             NSRect fit = canvas.frameForImage;
             NSPoint focus = NSMakePoint(NSMidX(fit),NSMidY(fit)-12);
             [canvas zoomTo:3 at:focus];
@@ -3082,7 +3572,7 @@ int rustshot_macos_canvas_smoke(void) {
             overlay.selection = overlay.full;
             [overlay refresh];
             [overlay layoutSubtreeIfNeeded];
-            if (overlay.bar.subviews.count != RSECancel+3) return 11;
+            if (overlay.bar.subviews.count != RSECancel+6) return 11;
             for (NSButton *button in overlay.bar.subviews) {
                 if ((button.tag == RSEScroll || button.tag == RSEMovie) && !button.enabled) return 12;
             }

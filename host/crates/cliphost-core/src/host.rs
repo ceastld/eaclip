@@ -609,6 +609,12 @@ mod macos_history_actions;
 #[cfg(any(target_os = "macos", test))]
 pub use macos_history_actions::{MacHistoryClear, MacHistorySplit};
 
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos_text_actions.rs"]
+mod macos_text_actions;
+#[cfg(target_os = "macos")]
+pub use macos_text_actions::MacTextPreview;
+
 #[path = "native_shell_requests.rs"]
 mod native_shell_requests;
 

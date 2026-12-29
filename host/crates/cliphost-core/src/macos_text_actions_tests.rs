@@ -1,0 +1,282 @@
+use super::*;
+
+fn fixture() -> (tempfile::TempDir, HostState) {
+    crate::clipboard::force_headless(true);
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap()
+        .join(".tmp");
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("macos-text-actions-")
+        .tempdir_in(base)
+        .unwrap();
+    let host =
+        HostState::open_isolated_visual(AppPaths::from_data_root(dir.path().to_owned()), 29065)
+            .unwrap();
+    host.set_window_runtime_ready(true);
+    host.set_clipboard_web_view_ready(true);
+    {
+        let mut inner = host.inner.lock();
+        inner.host_hwnd = 100;
+        inner.window_visible = true;
+        inner.ui.clipboard_route = "/clipboard".into();
+    }
+    (dir, host)
+}
+
+fn run(action: &Value, input: &str) -> Result<String, String> {
+    Rule::parse(action)?.apply(input)
+}
+
+#[test]
+fn macos_text_action_builtin_catalog_is_local_and_read_only() {
+    let (_dir, host) = fixture();
+    let list = host.macos_text_action_list();
+    assert_eq!(list["types"].as_array().unwrap().len(), 4);
+    assert_eq!(list["regexOptions"].as_array().unwrap().len(), 3);
+    for (idx, (input, expected)) in [
+        ("a\n\n \nb", "a\n \nb"),
+        ("a\n\n \nb", "a\nb"),
+        ("  hello  ", "hello"),
+        (r#"{"a":1}"#, "{\n  \"a\": 1\n}"),
+        ("{ \"a\" : 1 }", r#"{"a":1}"#),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let row = &list["actions"][idx];
+        assert_eq!(row["builtin"], true);
+        assert_eq!(row["supported"], true);
+        assert_eq!(row["data"]["Type"], list["internalTypes"][idx]["id"]);
+        assert_eq!(row["group"], "内置");
+        let sample = host
+            .macos_text_action_sample(&json!({"action":row,"input":input}))
+            .unwrap();
+        assert_eq!(sample["output"], expected);
+        assert!(host
+            .macos_text_action_delete(&json!({"id":row["id"],"expectedRuleToken":row["ruleToken"]}))
+            .is_err());
+    }
+    assert!(host.inner.lock().text_actions.is_empty());
+    assert!(!host
+        .inner
+        .lock()
+        .paths
+        .configs
+        .join("TextActionData.json")
+        .exists());
+}
+
+#[test]
+fn macos_text_action_manager_checks_tokens_and_preserves_unsupported_rules() {
+    let (_dir, host) = fixture();
+    let external = json!({"Type":"QuickerAction","Data":{"Id":"external"}});
+    host.inner.lock().text_actions.push(external.clone());
+    let list = host.macos_text_action_list();
+    let row = &list["actions"][0];
+    assert_eq!(row["supported"], false);
+    assert!(host
+        .macos_text_action_delete(&json!({"id":row["id"],"expectedRuleToken":row["ruleToken"]}))
+        .is_err());
+    let saved = host
+        .macos_text_action_upsert(&json!({"id":null,"type":"Pair",
+        "group":"sample","simulate":false,"data":{"Prefix":"<","Suffix":">"}}))
+        .unwrap();
+    let star = json!({"id":saved["id"],"expectedRuleToken":saved["ruleToken"],"common":true});
+    assert_eq!(
+        host.macos_text_action_set_common(&star).unwrap()["common"],
+        true
+    );
+    let list = host.macos_text_action_list();
+    assert_eq!(list["actions"][0]["id"], saved["id"]);
+    assert_eq!(list["actions"][0]["group"], "sample");
+    assert_eq!(list["actions"][0]["ruleToken"], saved["ruleToken"]);
+    let mut edit = json!({"id":saved["id"],"type":"Send","data":{"Text":"new"}});
+    assert!(host.macos_text_action_upsert(&edit).is_err());
+    edit["expectedRuleToken"] = saved["ruleToken"].clone();
+    let changed = host.macos_text_action_upsert(&edit).unwrap();
+    assert_eq!(changed["id"], saved["id"]);
+    assert_eq!(changed["data"]["Text"], "new");
+    assert_eq!(changed["common"], true);
+    assert!(host.macos_text_action_set_common(&star).is_err());
+    assert!(host.macos_text_action_delete(&star).is_err());
+    assert!(host.macos_text_action_upsert(&edit).is_err());
+    host.macos_text_action_delete(
+        &json!({"id":changed["id"],"expectedRuleToken":changed["ruleToken"]}),
+    )
+    .unwrap();
+    assert_eq!(host.inner.lock().text_actions, vec![external]);
+}
+
+#[test]
+fn macos_text_action_bounded_replacements_preserve_legacy_syntax() {
+    let literal =
+        json!({"Type":2,"Data":{"Pattern":"\\t","EscapePattern":true,"ReplaceMent":"\\n"}});
+    assert_eq!(run(&literal, "a\tb").unwrap(), "a\nb");
+    let regex = json!({"type":"SingleReplace","data":{"UseRegex":true,"Pattern":r"^(?<word>abc)([0-9]+)",
+        "Options":3,"ReplaceMent": "$1:${word}:$&:$$"}});
+    let text = "ABC123\nabc2";
+    assert_eq!(run(&regex, text).unwrap(), "123:ABC:ABC123:$\n2:abc:abc2:$");
+    let pair = json!({"Type":6,"Data":{"Trim":true,"MultiLines":true,"Prefix":"[","Suffix":"]"}});
+    assert_eq!(run(&pair, " a\r\n\nb ").unwrap(), "[a]\r\n[b]");
+    let fixed = json!({"Type":7,"Data":{"Text":"$={text}"}});
+    assert_eq!(run(&fixed, "sensitive").unwrap(), "$={text}");
+}
+
+#[test]
+fn macos_text_action_rejects_dynamic_actions_oversized_results_and_parser_leaks() {
+    for raw in [
+        json!({"type":"ZExpression","data":{"Expresstion":"private"}}),
+        json!({"Type":5,"Data":{"Id":"private"}}),
+        json!({"Type":"script","Data":{"Pattern":"private"}}),
+        json!({"type":"Send","simulate":true,"data":{"Text":"private"}}),
+        json!({"type":"Send","data":{"ObjType":4,"Text":"private"}}),
+        json!({"type":"Internal","data":{"Type":"private"}}),
+        json!({"type":"Internal","data":{"Type":"FormatJson"}}),
+    ] {
+        let err = run(&raw, "private").unwrap_err();
+        assert!(!err.contains("private"));
+    }
+    for pattern in [
+        r"(?=private)",
+        r"(private)\1",
+        r"(private",
+        r"a{50000000}",
+        r"(x{200}){200}",
+    ] {
+        let re = json!({"type":"SingleReplace","data":{"UseRegex":true,"Pattern":pattern}});
+        assert!(!run(&re, "private").unwrap_err().contains("private"));
+    }
+    let re =
+        json!({"type":"SingleReplace","data":{"UseRegex":true,"Pattern":"a","ReplaceMent":"$_"}});
+    assert!(run(&re, &"a".repeat(600)).is_err());
+    assert!(run(&re, &"b".repeat(32769)).is_err());
+    let literal =
+        json!({"type":"SingleReplace","data":{"Pattern":"a","ReplaceMent":"a".repeat(4096)}});
+    assert!(run(&literal, &"a".repeat(65)).is_err());
+    let pair = json!({"Type":"Pair","Data":{"Prefix":"x".repeat(4096),"MultiLines":true}});
+    assert!(run(&pair, &"y\n".repeat(65)).is_err());
+    assert!(run(&pair, &"y".repeat(local::LIMIT + 1)).is_err());
+    let pretty = json!({"type":"Internal","data":{"Type":"FormatJson"}});
+    let deep = format!("{}0{}{}", "[".repeat(40), ",0".repeat(3500), "]".repeat(40));
+    assert!(run(&pretty, &deep).is_err());
+}
+
+fn preview(
+    host: &HostState,
+    ids: &[String],
+    favorite: bool,
+    version: i64,
+) -> Result<MacTextPreview, String> {
+    let id = "builtin:RemoveEmptyLine";
+    let token = ui::rule_token(&local::builtin(id).unwrap());
+    let request = host.capture_native_clipboard_action(None)?;
+    host.prepare_macos_text_action(ids, favorite, id, &token, version, &request)
+}
+
+#[test]
+fn macos_text_action_history_keeps_order_and_rechecks_full_source() {
+    fn shareable<T: Send + Sync>() {}
+    shareable::<MacTextPreview>();
+    let (_dir, host) = fixture();
+    let first = ClipRecord::new_text("first", "fixture");
+    let mut second = ClipRecord::new_text("second", "fixture");
+    second.kind = ClipKind::HtmlClipItem;
+    second.html_data = Some("<b>second</b>".into());
+    let ids = [second.id.clone(), first.id.clone()];
+    host.store().lock().insert_clips(&[first, second]).unwrap();
+    let plan = preview(&host, &ids, false, 9).unwrap();
+    assert_eq!(plan.input(), "second\nfirst");
+    assert_eq!(plan.output(), plan.input());
+    assert_eq!(plan.version, 9);
+    plan.verify(&host).unwrap();
+    {
+        let store = host.store();
+        let _busy = store.lock();
+        assert!(plan.verify(&host).is_err());
+    }
+    assert!(preview(&host, &[ids[0].clone(), ids[0].clone()], false, 9).is_err());
+    assert!(preview(&host, &[ids[0].clone(), "missing".into()], false, 9).is_err());
+    host.inner
+        .lock()
+        .deferred_hidden
+        .lock()
+        .insert(ids[1].clone());
+    assert!(plan.verify(&host).is_err());
+    host.inner.lock().deferred_hidden.lock().remove(&ids[1]);
+    let mut edited = host.store().lock().get_clip(&ids[0]).unwrap();
+    edited.html_data = Some("<i>second</i>".into());
+    host.store().lock().save_clip(&edited).unwrap();
+    assert!(plan.verify(&host).is_err());
+    let mut command = ClipRecord::new_text("body", "fixture");
+    command.kind = ClipKind::CmdClipItem;
+    host.store().lock().insert_clip(&command, true).unwrap();
+    assert!(preview(&host, &[command.id], false, 9).is_err());
+}
+
+#[test]
+fn macos_text_action_favorite_sidebar_and_page_recheck_rule_ticket_and_row() {
+    let (_dir, host) = fixture();
+    let added = host
+        .favor_add_text_items(&json!({"text":"selected"}))
+        .unwrap();
+    let ids = [added["createdIds"][0].as_str().unwrap().to_owned()];
+    let sidebar = preview(&host, &ids, true, 1).unwrap();
+    assert_eq!(sidebar.output(), "selected");
+    assert!(preview(&host, &[ids[0].clone(), "other".into()], true, 1).is_err());
+    host.inner.lock().ui.clipboard_route = "/favorites?parentId=root".into();
+    assert!(sidebar.verify(&host).is_err());
+    let page = preview(&host, &ids, true, 1).unwrap();
+    let rule = host
+        .macos_text_action_upsert(&json!({"type":"Pair","data":{"Prefix":"["}}))
+        .unwrap();
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    let custom = host
+        .prepare_macos_text_action(
+            &ids,
+            true,
+            "0",
+            rule["ruleToken"].as_str().unwrap(),
+            1,
+            &ticket,
+        )
+        .unwrap();
+    assert_eq!(custom.output(), "[selected");
+    host.macos_text_action_delete(&json!({"id":"0","expectedRuleToken":rule["ruleToken"]}))
+        .unwrap();
+    assert!(custom.verify(&host).is_err());
+    page.verify(&host).unwrap();
+    let mut row = host.store().lock().get_favor(&ids[0]).unwrap();
+    row.body_text = Some("changed".into());
+    host.store().lock().save_favor(&row).unwrap();
+    assert!(page.verify(&host).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_text_action_private_board_requires_full_version_and_live_ticket() {
+    let (_dir, host) = fixture();
+    let clip = ClipRecord::new_text("a\n\nb", "fixture");
+    host.store().lock().insert_clip(&clip, true).unwrap();
+    let ids = [clip.id];
+    assert!(host
+        .macos_text_action_copy(preview(&host, &ids, false, 1).unwrap())
+        .is_err());
+    for step in 0..3 {
+        let output = ClipRecord::new_text("a\nb", "fixture");
+        let (payload, version) = crate::clipboard_payload::private_search_record(&output).unwrap();
+        let expected = if step == 1 {
+            version + (1_i64 << 32)
+        } else {
+            version
+        };
+        let accepted = preview(&host, &ids, false, expected).unwrap();
+        assert_eq!(accepted.output(), "a\nb");
+        if step == 2 {
+            host.inner.lock().window_visible = false;
+        }
+        assert_eq!(accepted.publish(&host, payload).is_ok(), step == 0);
+    }
+}

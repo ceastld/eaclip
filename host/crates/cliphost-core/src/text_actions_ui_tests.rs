@@ -117,7 +117,8 @@ fn text_actions_ui_filter_combines_purpose_literal_group_common_and_words() {
 
 fn host_fixture() -> (tempfile::TempDir, crate::HostState, crate::AppPaths) {
     crate::clipboard::force_headless(true);
-    let test_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.tmp");
+    let test_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors().nth(3).unwrap().join(".tmp");
     std::fs::create_dir_all(&test_root).unwrap();
     let dir = tempfile::Builder::new().prefix("text-actions-ui-").tempdir_in(test_root).unwrap();
     let paths = crate::AppPaths::from_data_root(dir.path().join("text-actions-ui"));

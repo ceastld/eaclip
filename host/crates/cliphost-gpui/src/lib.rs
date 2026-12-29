@@ -59,6 +59,8 @@ mod sensitive_text;
 pub mod macos_quick;
 #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
 mod macos_file_preview;
+#[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+mod macos_text_tools;
 pub mod process_filters;
 pub mod raster_layout;
 pub mod service;

@@ -20,6 +20,25 @@ pub(super) fn replace(
     reverse: bool,
     ecmascript: bool,
 ) -> Result<String, String> {
+    replace_impl::<0>(compiled, input, replacement, reverse, ecmascript)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn replace_bounded<const LIMIT: usize>(
+    compiled: &Compiled,
+    input: &str,
+    replacement: &str,
+) -> Result<String, String> {
+    replace_impl::<LIMIT>(compiled, input, replacement, false, false)
+}
+
+fn replace_impl<const LIMIT: usize>(
+    compiled: &Compiled,
+    input: &str,
+    replacement: &str,
+    reverse: bool,
+    ecmascript: bool,
+) -> Result<String, String> {
     // Use the same sparse .NET numbering as pattern references and conditions.
     let names: Vec<_> = compiled.names.iter().map(|name| name.as_deref()).collect();
     let numbered = &compiled.numbers;
@@ -105,15 +124,28 @@ pub(super) fn replace(
     let mut copied = if reverse { input.len() } else { 0 };
     // Build a single output buffer; a zero-width match at every character must
     // not allocate a separate String per match. Reverse the buffer once for RTL.
-    let append = |output: &mut String, value: &str| {
+    let append = |output: &mut String, value: &str| -> Result<(), String> {
+        if LIMIT != 0 && value.len() > LIMIT.saturating_sub(output.len()) {
+            return Err("Replacement is too large.".into());
+        }
         if reverse {
             output.extend(value.chars().rev());
         } else {
             output.push_str(value);
         }
+        Ok(())
     };
     let mut output = String::with_capacity(input.len());
+    // A sequence of linear searches can rescan a long suffix many times.
+    let mut budget = 64 * 1024 * 1024usize;
+    let started = (LIMIT != 0).then(std::time::Instant::now);
     loop {
+        if let Some(started) = started {
+            budget = budget.saturating_sub(haystack.len() - search_start + parts.len());
+            if budget == 0 || started.elapsed().as_millis() > 250 {
+                return Err("Replacement work limit reached.".into());
+            }
+        }
         captures.search(haystack, search_start)?;
         let Some(found) = captures.group(0) else {
             break;
@@ -126,7 +158,7 @@ pub(super) fn replace(
             } else {
                 &input[copied..whole.start]
             },
-        );
+        )?;
         for offset in 0..parts.len() {
             let part = &parts[if reverse {
                 parts.len() - 1 - offset
@@ -144,7 +176,7 @@ pub(super) fn replace(
                     Part::After => &input[whole.end..],
                     Part::Input => input,
                 },
-            );
+            )?;
         }
         copied = if reverse { whole.start } else { whole.end };
         search_start = found.end;
@@ -164,7 +196,7 @@ pub(super) fn replace(
         } else {
             &input[copied..]
         },
-    );
+    )?;
     if reverse {
         Ok(output.chars().rev().collect())
     } else {
