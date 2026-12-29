@@ -329,7 +329,7 @@ pub struct PinView {
     pin_local_ocr: Option<local_retry_host::LocalOcrState>,
     pending_pin_local_input: Option<local_retry_host::FixedInput>,
     text_source: ocr_clipboard::TextSource,
-    pub(crate) text_mode: bool,
+    explicit_text_mode: bool,
     text_selection: Option<crate::pin_text_selection::SelectionText>,
     text_selection_stamp: Option<TextSelectionStamp>,
     copy_layout: Option<ocr_copy::ParagraphCopy<TextSelectionStamp>>,
@@ -1152,7 +1152,7 @@ impl PinView {
                     pin_local_ocr: None,
                     pending_pin_local_input: None,
                     text_source: ocr_clipboard::TextSource::None,
-                    text_mode: false,
+                    explicit_text_mode: false,
                     text_selection: None,
                     text_selection_stamp: None,
                     copy_layout: None,
@@ -2580,7 +2580,7 @@ impl PinView {
                                     region,
                                 )
                             });
-                        v.text_mode = !qr;
+                        v.explicit_text_mode = !qr;
                         v.status = if text.text.is_empty() {
                             tr!("未识别到文字", "No text recognized").into()
                         } else if qr {
@@ -2627,7 +2627,7 @@ impl PinView {
                         }
                     }
                     ocr_task::Outcome::Cancelled => {
-                        v.text_mode = false;
+                        v.explicit_text_mode = false;
                         v.status = if qr {
                             tr!("二维码识别已取消", "QR scanning cancelled")
                         } else if table {
@@ -2638,7 +2638,7 @@ impl PinView {
                         .into();
                     }
                     ocr_task::Outcome::Failed(e) => {
-                        v.text_mode = false;
+                        v.explicit_text_mode = false;
                         v.status = e;
                     }
                 }
@@ -2666,7 +2666,7 @@ impl PinView {
         self.install_pin_sensitive(text, roi, cx);
     }
     pub(crate) fn selected_text(&self) -> Option<String> {
-        if !self.text_mode {
+        if !self.text_mode() {
             return None;
         }
         self.text_selection
@@ -2678,7 +2678,7 @@ impl PinView {
     }
     pub(crate) fn can_copy_paragraph_text(&self, cx: &App) -> bool {
         if self.text_source != ocr_clipboard::TextSource::Ocr
-            || !self.text_mode
+            || !self.text_mode()
             || self.saving
             || self.processing
             || self.processing_image_unavailable
@@ -2922,7 +2922,7 @@ impl PinView {
         })
     }
     fn text_mark_context_ready(&self, cx: &App) -> bool {
-        self.text_mode
+        self.text_mode()
             && !self.state.locked
             && !self.saving
             && !self.processing
@@ -3127,8 +3127,7 @@ impl PinView {
         self.text_source = ocr_clipboard::TextSource::None;
         self.text_selection = None;
         self.text_selection_stamp = None;
-        self.text_mode = false;
-        self.clear_text_selection();
+        self.exit_text_mode();
     }
     fn validate_text_overlay(&mut self, cx: &App) {
         let current = self.text_selection_source(cx);
@@ -3196,7 +3195,7 @@ impl PinView {
         self.text_selection = Some(selection);
         self.text_selection_stamp = Some(self.text_selection_source(cx));
         self.text_source = ocr_clipboard::TextSource::Native;
-        self.text_mode = true;
+        self.explicit_text_mode = true;
         Ok(true)
     }
     pub(crate) fn perform(&mut self, action: PinAction, w: &mut Window, cx: &mut Context<Self>) {
@@ -3524,12 +3523,12 @@ impl PinView {
                 PinAction::Text => {
                     self.set_canvas_active(false, w, cx)?;
                     self.end_color_pick(cx);
-                    let was_text_mode = self.text_mode;
+                    let was_text_mode = self.text_mode();
                     if !was_text_mode
                         && self.text_selection.is_some()
                         && self.text_selection_stamp == Some(self.text_selection_source(cx))
                     {
-                        self.text_mode = true;
+                        self.explicit_text_mode = true;
                         self.clear_text_selection();
                         self.status.clear();
                     } else if !was_text_mode && self.refresh_native_text_selection(cx)? {
@@ -3537,7 +3536,7 @@ impl PinView {
                     } else if self.text.is_none() && self.text_selection.is_none() {
                         self.recognize(false, false, w, cx);
                     } else {
-                        self.text_mode = !was_text_mode;
+                        self.explicit_text_mode = !was_text_mode;
                         self.clear_text_selection();
                         self.status.clear();
                     }
@@ -3547,8 +3546,7 @@ impl PinView {
                     if self.processing {
                         return Ok(());
                     }
-                    self.text_mode = false;
-                    self.clear_text_selection();
+                    self.exit_text_mode();
                     if self.color_pick {
                         self.end_color_pick(cx);
                     } else {
@@ -3754,7 +3752,7 @@ impl PinView {
             && self.color_mode_safe(cx)
             && !self.color_context_menu_open(cx)
             && !self.context_menu_press
-            && !self.text_mode
+            && !self.text_mode()
             && self
                 .canvas
                 .as_ref()
@@ -4003,20 +4001,20 @@ impl PinView {
         cx.notify();
         true
     }
+    /// E 或手动识别会持续选字。直接选字只在松开鼠标后有选区或键盘光标时保持。
+    pub(crate) fn text_mode(&self) -> bool {
+        self.explicit_text_mode || (self.text_anchor.is_none() && self.selected.is_some())
+    }
     fn text_selection_active(&self) -> bool {
-        self.text_mode || self.text_anchor.is_some()
+        self.text_mode() || self.text_anchor.is_some()
     }
     fn finish_text_selection_drag(&mut self) {
         self.text_anchor = None;
         if let Some(handle) = self.text_capture.take() {
-            // 自动识别后的单击只聚焦贴图。拖选、双击选词等真正选中后才打开选字工具。
-            if !self.text_mode {
-                if matches!(&self.selected, Some(range) if !range.is_empty()) {
-                    self.text_mode = true;
-                } else {
-                    self.selected = None;
-                    self.text_keyboard_selection = None;
-                }
+            // 单击文字也可以取消上一次直接选字。手动模式仍保留插入点供键盘继续选字。
+            if !self.explicit_text_mode && self.selected.as_ref().is_some_and(|r| r.is_empty()) {
+                self.selected = None;
+                self.text_keyboard_selection = None;
             }
             unsafe {
                 if GetCapture() == handle {
@@ -4109,7 +4107,7 @@ impl PinView {
         cx: &App,
     ) -> Option<[crate::annotation::Point; 2]> {
         if self.text_source != ocr_clipboard::TextSource::Ocr
-            || !self.text_mode
+            || !self.text_mode()
             || !self.text_show_selection
             || !window.is_window_active()
             || self.text_selection_stamp != Some(self.text_selection_source(cx))
@@ -4141,7 +4139,7 @@ impl PinView {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.text_source != ocr_clipboard::TextSource::Ocr
-            || !self.text_mode
+            || !self.text_mode()
             || !window.is_window_active()
             || self.text_selection_stamp != Some(self.text_selection_source(cx))
             || self.saving
@@ -4208,7 +4206,7 @@ impl PinView {
             key,
             m,
             self.text_source,
-            self.text_mode,
+            self.text_mode(),
             native_input_owns,
         );
         self.validate_text_overlay(cx);
@@ -4265,8 +4263,7 @@ impl PinView {
         }
         if key == "escape" && (self.color_pick || self.text_selection_active()) {
             self.end_color_pick(cx);
-            self.text_mode = false;
-            self.clear_text_selection();
+            self.exit_text_mode();
             self.status.clear();
             cx.notify();
             return;
@@ -4277,7 +4274,7 @@ impl PinView {
             cx.stop_propagation();
             return;
         }
-        if self.text_mode && m.control && !m.alt && !m.platform && !m.function {
+        if self.text_mode() && m.control && !m.alt && !m.platform && !m.function {
             if key == "a" {
                 self.clear_find_preview();
                 self.finish_text_selection_drag();
@@ -4345,8 +4342,7 @@ impl PinView {
                 if handled {
                     if canvas.read(cx).pin_editing {
                         self.end_color_pick(cx);
-                        self.text_mode = false;
-                        self.clear_text_selection();
+                        self.exit_text_mode();
                     }
                     cx.stop_propagation();
                     cx.notify();
@@ -4407,7 +4403,11 @@ impl PinView {
             }
         }
     }
-    pub(crate) fn clear_text_selection(&mut self) {
+    pub(crate) fn exit_text_mode(&mut self) {
+        self.explicit_text_mode = false;
+        self.clear_text_selection();
+    }
+    fn clear_text_selection(&mut self) {
         self.clear_find_preview();
         self.selected = None;
         self.text_keyboard_selection = None;
@@ -5016,7 +5016,7 @@ impl Render for PinView {
                         if v.color_pick {
                             v.observe_color_keys(window, cx);
                         }
-                        if v.text_mode || v.auto_ocr.ready() {
+                        if v.text_mode() || v.auto_ocr.ready() {
                             cx.notify();
                         }
                     });
@@ -5120,7 +5120,7 @@ impl Render for PinView {
             }
         }
         let auto_text_hovered =
-            !self.text_mode && self.auto_text_hit(w.mouse_position(), w.modifiers(), w, cx);
+            !self.text_mode() && self.auto_text_hit(w.mouse_position(), w.modifiers(), w, cx);
         let mut root = div()
             .id("pin-image-root")
             .size_full()
@@ -5399,7 +5399,7 @@ impl Render for PinView {
                         cx.notify();
                         return;
                     }
-                    if v.text_mode || v.auto_text_hit(e.position, e.modifiers, w, cx) {
+                    if v.text_mode() || v.auto_text_hit(e.position, e.modifiers, w, cx) {
                         v.clear_find_preview();
                         v.finish_text_selection_drag();
                         v.text_tools_ready = false;
@@ -5429,8 +5429,10 @@ impl Render for PinView {
                                 v.text_capture = Some(hwnd(w));
                                 v.text_anchor = Some(anchor);
                             }
-                        } else if v.begin_drag(e, w, crate::pin_interaction::Kind::Move) {
+                        } else {
+                            // 即使贴图锁定、不允许移动，点空白仍应取消选区。
                             v.clear_text_selection();
+                            v.begin_drag(e, w, crate::pin_interaction::Kind::Move);
                         }
                         cx.notify();
                         return;
@@ -5456,7 +5458,7 @@ impl Render for PinView {
                     return;
                 }
                 // 自动识别待选时只在文字命中变化时刷新光标，避免随鼠标移动反复重绘。
-                if v.text_mode
+                if v.text_mode()
                     || auto_text_hovered != v.auto_text_hit(e.position, e.modifiers, w, cx)
                 {
                     cx.notify();

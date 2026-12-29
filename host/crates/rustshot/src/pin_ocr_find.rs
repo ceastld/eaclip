@@ -285,7 +285,7 @@ impl PinView {
     }
     // 登记按下仅接 GPUI 在该次 Down 前取得的本窗口捕获；执行仍用 pin_find_idle。
     fn pin_find_input_idle(&self, cx: &App) -> bool {
-        self.text_mode
+        self.text_mode()
             && self.text_source == ocr_clipboard::TextSource::Ocr
             && !self.saving
             && !self.processing
@@ -341,7 +341,7 @@ impl PinView {
         }
     }
     pub(super) fn validate_ocr_find(&mut self, cx: &App) {
-        if !self.text_mode || !self.pin_find_source_current(cx) {
+        if !self.text_mode() || !self.pin_find_source_current(cx) {
             self.cancel_pin_find_click();
             self.ocr_find = None;
         }
@@ -403,14 +403,14 @@ impl PinView {
         // 菜单／其它输入先拥有自己的键；查找不关闭这些界面再穿透。
         if self.context_menu_press || self.color_context_menu_open(cx) {
             // Esc 沿原菜单关闭路线；下一次 Esc 才由查询栏处理。
-            return self.text_mode && action != FindAction::Close;
+            return self.text_mode() && action != FindAction::Close;
         }
         if !self.text_mark_canvas_idle(cx)
             || self.ocr_find.as_ref().is_some_and(|ui| ui.composing(cx))
         {
             return false;
         }
-        if action == FindAction::Open && !self.text_mode {
+        if action == FindAction::Open && !self.text_mode() {
             return false;
         }
         if action != FindAction::Open && self.ocr_find.is_none() {
@@ -460,6 +460,8 @@ impl PinView {
                     return;
                 };
                 let field = ui.field.clone();
+                // 查找框是主动打开的，重新拖选或清空选区时仍保留查询。
+                self.explicit_text_mode = true;
                 self.ocr_find = Some(ui);
                 let changed = cx.observe_in(&field, w, |v: &mut Self, _, w, cx| {
                     // 忙碌／捕获／IME 时 refresh 可拒绝；取消不能等待 refresh 成功。
@@ -607,7 +609,7 @@ impl PinView {
         w: &Window,
         cx: &Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        if !self.text_mode || self.text_source != ocr_clipboard::TextSource::Ocr {
+        if !self.text_mode() || self.text_source != ocr_clipboard::TextSource::Ocr {
             self.ocr_find_click.borrow_mut().intent.cancel();
             return None;
         }

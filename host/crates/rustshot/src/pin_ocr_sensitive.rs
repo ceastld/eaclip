@@ -208,7 +208,7 @@ impl PinView {
     }
 
     fn pin_sensitive_context_ready(&self, cx: &App) -> bool {
-        self.text_mode
+        self.text_mode()
             && self.require_ocr_copy_idle(cx).is_ok()
             && !self.presentation_geometry_adjusting
             && self.pending_placement.is_none()
@@ -332,6 +332,8 @@ impl PinView {
         }
         self.ocr_find = None;
         self.cancel_pin_local_intent("打开隐私信息打码");
+        // 打码预览与当前选区独立，重新拖选时不能丢失已勾选的内容。
+        self.explicit_text_mode = true;
         self.ocr_sensitive.preview = Some(preview);
         self.ocr_sensitive.preview_source = Some(stamp.source);
         w.focus(&self.focus);
@@ -344,7 +346,7 @@ impl PinView {
         let valid = self.ocr_find.is_none()
             && !self.processing
             && !self.processing_image_unavailable
-            && self.text_mode
+            && self.text_mode()
             && self
                 .pin_sensitive_source(cx)
                 .as_ref()
@@ -766,7 +768,7 @@ impl PinView {
     ) -> Option<gpui::AnyElement> {
         let preview = self.ocr_sensitive.preview.as_ref()?;
         let stamp = self.pin_sensitive_stamp(w, cx)?;
-        if !self.text_mode || self.processing || self.processing_image_unavailable {
+        if !self.text_mode() || self.processing || self.processing_image_unavailable {
             return None;
         }
         let state = self.ocr_sensitive.click.clone();

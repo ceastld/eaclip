@@ -293,7 +293,7 @@ async fn auto_ocr_click_regression(
     input.key(0x1b);
     pause(cx).await;
     let text_mode = |cx: &mut AsyncApp| {
-        pin.update(cx, |v, _, _| v.text_mode)
+        pin.update(cx, |v, _, _| v.text_mode())
             .map_err(|e| e.to_string())
     };
     if text_mode(cx)? {
@@ -303,6 +303,12 @@ async fn auto_ocr_click_regression(
     pause(cx).await;
     if !text_mode(cx)? {
         return Err("E 未能主动进入选字模式".into());
+    }
+    input.drag(point(105.), point(295.));
+    input.drag(point(400.), point(400.));
+    pause(cx).await;
+    if !text_mode(cx)? {
+        return Err("主动按 E 选字时，清空选区不应退出选字模式".into());
     }
     check_no_overlay(cx)?;
     let menu = pin
@@ -347,7 +353,109 @@ async fn auto_ocr_click_regression(
     if text_mode(cx)? {
         return Err("单击自动识别的文字误入选字模式".into());
     }
+    for locked in [true, false] {
+        action(pin, PinAction::Lock, cx)?;
+        input.drag(point(105.), point(295.));
+        pause(cx).await;
+        if !pin
+            .update(cx, |v, _, _| v.state.locked == locked && v.has_selected_text())
+            .map_err(|e| e.to_string())?
+        {
+            return Err(format!("未能再次拖选文字，锁定={locked}").into());
+        }
+        input.drag(point(400.), point(400.));
+        pause(cx).await;
+        if text_mode(cx)? {
+            return Err(format!("直接拖选后点击空白仍占用贴图交互，锁定={locked}").into());
+        }
+    }
     // 交给下方已有的单次 Esc 关闭和 HWND 回收检查。
+    Ok(())
+}
+
+async fn auto_ocr_multi_click_regression(cx: &mut AsyncApp) -> Result<()> {
+    use crate::annotation::Point;
+    use crate::recognition::{RecognizedLine, RecognizedText};
+    let body = "alpha beta";
+    for (count, expect) in [(2, "alpha"), (3, body)] {
+        let (pin, input) = fresh_with_fixture(cx, true).await?;
+        input.key(0x20);
+        pause(cx).await;
+        let (point, close) = pin
+            .update(cx, |v, w, cx| {
+                v.install_auto_ocr_for_smoke(
+                    RecognizedText {
+                        text: body.into(),
+                        regions: vec![],
+                        words: vec![],
+                        lines: vec![RecognizedLine {
+                            text: body.into(),
+                            rect: Some(crate::geometry::Rect {
+                                x: 100,
+                                y: 100,
+                                width: 200,
+                                height: 40,
+                            }),
+                            horizontal_direction: Default::default(),
+                            geometry: None,
+                            graphemes: None,
+                        }],
+                    },
+                    cx,
+                );
+                cx.notify();
+                let viewport = v.content_viewport(w);
+                let point = move |x| {
+                    let p = viewport.window_point(Point { x, y: 120. });
+                    (p.x.round() as u32, p.y.round() as u32)
+                };
+                let close = (f32::from(w.viewport_size().width) - 51., 21.);
+                (point, close)
+            })
+            .map_err(|e| e.to_string())?;
+        pause(cx).await;
+        let click = |x| input.drag(point(x), point(x));
+        for _ in 0..count {
+            click(145.);
+        }
+        pause(cx).await;
+        if !pin
+            .update(cx, |v, _, _| v.selected_text().as_deref() == Some(expect))
+            .map_err(|e| e.to_string())?
+        {
+            return Err(format!("文字上连击 {count} 次未选中 {expect}").into());
+        }
+        if count == 2 {
+            action(pin, PinAction::ClearTextSelection, cx)?;
+        } else {
+            click(265.);
+        }
+        pause(cx).await;
+        if pin
+            .update(cx, |v, _, _| v.text_mode())
+            .map_err(|e| e.to_string())?
+        {
+            return Err(format!("连击 {count} 次后清空选区仍占用贴图交互").into());
+        }
+        if count == 3 {
+            input.hover((
+                (close.0 * input.scale).round() as u32,
+                (close.1 * input.scale).round() as u32,
+            ))?;
+            pause(cx).await;
+            input.click(close);
+        } else {
+            click(400.);
+            click(400.);
+        }
+        pause(cx).await;
+        if pin.update(cx, |_, _, _| ()).is_ok()
+            || unsafe { IsWindow(Some(HWND(input.handle as *mut _))).as_bool() }
+        {
+            return Err(format!("连击 {count} 次后清除选区，未能关闭贴图").into());
+        }
+    }
+    println!("{{\"test\":\"native_pin_text_multi_click_and_close_after_deselect\",\"ok\":true}}");
     Ok(())
 }
 #[test]
@@ -414,7 +522,7 @@ async fn escape_regression(cx: &mut AsyncApp) -> Result<()> {
         }
         println!("{{\"test\":\"native_pin_single_escape_closes_{label}\",\"ok\":true}}");
     }
-    Ok(())
+    auto_ocr_multi_click_regression(cx).await
 }
 fn held_mouse(input: Input, p: (u32, u32), down: bool) -> Result<()> {
     unsafe {
