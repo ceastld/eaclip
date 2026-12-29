@@ -10,8 +10,9 @@
 | [历史采集](../crates/cliphost-core/src/macos_clipboard.rs)与[写回](../crates/cliphost-core/src/macos_clipboard_write.rs) | 每次启动默认暂停。开启后采集新复制的文字、HTML、RTF、单张或多张图片及文件 URL，按来源应用排除。复用 SQLite、去重和搜索，支持多选复制 | Finder、浏览器、办公软件的往返与授权变更。自动回贴需单独授权并复核目标 |
 | [截图](../crates/rustshot/src/macos_capture.rs)与[标注](../crates/rustshot/src/macos_editor.m) | 主屏复制、单屏和跨屏选区、横向与纵向滚动截图、图形、文字、序号、取色、遮盖、撤销重做、保存、复制和本机中英文 OCR 与扫码 | 实机授权、混合缩放下的跨屏拖动、连续滚动及识别质量 |
 | [连续粘贴](../crates/cliphost-core/src/macos_fifo.rs)和[设置](../crates/cliphost-gpui/src/settings_macos.rs) | 队列预览、裁剪、逐项复制或由前台应用执行粘贴，剪贴板和队列设置 | 实测系统授权、焦点切换、不同应用的菜单语义与重启后的偏好 |
-| [本地图库](../crates/rustshot/src/macos_gallery.m) | 已保存或手动添加的本地媒体、缩略图、搜索、分类、星标、定位、播放、多选管理和图片工具 | 实测外接盘断开、文件被移动、权限变更与批量导入 |
-| [贴图](../crates/rustshot/src/macos_pin.m)与[图片工具](../crates/rustshot/src/macos_image_tools.m) | 图文贴图、识字打码、分组、平铺、手动保存和恢复快照。图片调整、对比、拼接、分割、PDF、GIF 和批量导出 | 实测全屏应用、不同色彩空间和多屏重排后的快照恢复 |
+| [聚合搜索](../crates/cliphost-gpui/src/ceabox.rs)和[结果处理](../crates/cliphost-core/src/macos_ceabox.rs) | 同时搜索本地历史和收藏，按来源筛选，复制选中记录或进入收藏夹 | 在桌面实测中文组合输入、焦点切换、长列表翻页、拖动和重复唤起 |
+| [本地图库](../crates/rustshot/src/macos_gallery.m) | 已保存或手动添加的本地媒体、缩略图、搜索、分类、星标、定位、播放、视频截帧、多选管理和图片工具 | 实测外接盘断开、文件被移动、权限变更与批量导入 |
+| [贴图](../crates/rustshot/src/macos_pin.m)与[图片工具](../crates/rustshot/src/macos_image_tools.m) | 图文贴图、识字打码、分组、平铺、恢复最近关闭的贴图、手动保存和恢复快照。图片调整、对比、拼接、分割、PDF、GIF 和批量导出 | 实测全屏应用、不同色彩空间和多屏重排后的快照恢复 |
 | [录屏](../crates/rustshot/src/macos_record.m) | 整屏或选区，帧率、尺寸、鼠标、系统音频、麦克风与实时标注独立设置，分段暂停、继续和保存 H.264 MP4，从图库截取 GIF | 实录音画同步、暂停边界、标注图层与窗口过滤、麦克风拒权、断屏、磁盘不足和退出恢复 |
 | [账号](../crates/cliphost-core/src/alinko/vault.rs)和同步 | 保留现有数据模型与协议。Mac 文本采集不向设备同步交付原始快照 | 用 [Keychain](https://developer.apple.com/documentation/security/adding-a-password-to-the-keychain) 保存凭据，补齐授权回调、注销、离线恢复、设备互传、历史导入与备份还原 |
 | [构建检查](../../.github/workflows/macos-probe.yml)和[打包](../scripts/macos_release_bundle.py) | 检查默认的 `fusion`、`rustshot/embedded-host` 和 `gpui/font-kit`，测试独立粘贴板，链接后组装及临时签名开发包。正式脚本默认仅离线预检 | 确认正式标识、Developer ID 签名、公证、干净系统首次安装与升级回退 |
@@ -83,6 +84,9 @@ python3 scripts/macos_dev_bundle.py --binary target/debug/cliphost-gpui --output
 
 ### 多选、贴图和录屏验收
 
+- **聚合搜索**　在主程序按 ⇧⌘F 或启用本次全局快捷键后按 ⌥⌘B。模拟快捷键冲突，确认历史、截图和贴图快捷键仍可用。按 ⌘1/2/3 和 Tab 切换来源，检查中文拼音搜索、组合输入、敏感文字、选中查询文本后的 ⌘C 以及固定窗口。验证[按下鼠标拖动标题栏](https://developer.apple.com/documentation/appkit/nswindow/performdrag%28with%3A%29)时不覆盖输入框选区。替换相同摘要的富文本、更换文件、重新复制或隐藏窗口后旧请求不得写入。收藏夹打开收藏页，文件和链接只复制。
+- **恢复一张贴图**　分别单独关闭图片和文字，检查分组、隐藏和穿透。只恢复最近关闭的一张，重复恢复、显式清除、关闭全部、退出、取消或撤销打码后均不能取回旧图。检查容量不足和恢复失败时不丢失桌面。清除最近关闭记录不删除已保存的快照。
+
 - **连续粘贴**　单条从终点推算，多选按时间升序。预览中裁掉前缀，在两个输入框间逐项复制或粘贴。启用本次全局快捷键后仅在队列有效时注册 ⌥⌘N，确认长按不重复、冲突不影响前三项、取消和超时后释放。暂停采集时也要检测剪贴板版本变化。删除队首、编辑富文本、切换窗口或撤销授权后不得误发下一项。
 - **切换焦点和取消**　按下 ⌥⌘N 时[同时获取焦点窗口和控件](https://developer.apple.com/documentation/applicationservices/1462051-axuielementcopymultipleattribute)。在同一窗口换框后再松开快捷键，确认不会向新框粘贴。处理期间点取消，即使操作恰好结束也要取消余下的队列。已交给目标程序的操作无法撤回。
 - **目标应用**　只有主动点“粘贴下一项”或按队列快捷键才可触发[辅助功能授权](https://developer.apple.com/documentation/applicationservices/1459186-axisprocesstrustedwithoptions)。确认目标的 PID、焦点窗口、焦点控件、菜单名称及 ⌘V，执行应用自己的粘贴命令。用合成内容检查安全文本框、禁用菜单、延迟响应和未授权路径。未确认时不自动重试。“复制下一项”不使用辅助功能。
@@ -99,7 +103,8 @@ python3 scripts/macos_dev_bundle.py --binary target/debug/cliphost-gpui --output
 - **分割与批量导出**　对照 Windows 分割计划核验等分、像素余数、比例和编号。检查 PNG 透明、JPEG 白底、尺寸限制、取消、同名、路径替换和末项损坏。输入每张最多 32 MiB、合计 64 MiB，单张 3200 万像素、合计 2.56 亿像素，输出最多 128 项、合计 512 MiB。仅在整批完成后发布子目录，不自动导入图库。
 - **贴图选字**　E 开启本地识别，测试反向拖选、中英文、换行、表情、⌘A、⌘C 和取消。识别上限 16384 个 UTF-16 单元和 128 处隐私候选。检查复选预览与实心遮挡像素、导出后透明通道、单级撤销及取消后的过期回调。使用合成内容，不拿真实隐私数据做样例。
 - **暂停与恢复**　检查暂停时系统屏幕与麦克风采集停止，暂停后直接保存、连续暂停、切换显示器、拒绝麦克风和启动期间退出。合并沿用各段媒体时长，验证成片视频及音轨。已存在的目标不能覆盖。验证磁盘满、文件替换、清理失败和手动恢复。
-- **MP4 转 GIF**　图库只接受本地单个 MP4，最大 512 MiB、6 小时。预览静音。选段包含起点，不含终点。5、10 或 15 帧每秒，最长边可选 320、640、960、1280 像素。最多 30 秒、300 帧、累计 6400 万像素，输出最多 64 MiB。验证旋转、变帧率、非整数时基、导出取消、目录改名与图库登记。
+- **视频截帧**　选中一个无保护、系统可解码的本地 MP4、MOV 或 M4V，单视频轨，最大 512 MiB、6 小时。以实际帧时间核对旋转与变帧率视频，确认另存 PNG、复制、贴图和标注使用原尺寸。测试重名、替换源文件、撤销和剪贴板变化。
+- **视频转 GIF**　预览静音。选段包含起点，不含终点。5、10 或 15 帧每秒，最长边可选 320、640、960、1280 像素。最多 30 秒、300 帧、累计 6400 万像素，输出最多 64 MiB。验证旋转、变帧率、非整数时基、导出取消、目录改名与图库登记。
 
 ## RustShot 的发布要求
 

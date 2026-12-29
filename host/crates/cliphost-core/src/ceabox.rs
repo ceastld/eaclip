@@ -60,6 +60,10 @@ pub struct CeaBoxItem {
     pub time: String,
     pub is_folder: bool,
     pub target: CeaBoxExecutionTarget,
+    /// Bound only to native search results. It never travels over the bridge.
+    #[cfg(target_os = "macos")]
+    #[serde(skip)]
+    pub macos_revision: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -293,6 +297,36 @@ impl Collector {
     }
 }
 
+// Match the payload even when the visible prefix is unchanged. A usage-count
+// update after a copy must not invalidate an otherwise unchanged pinned result.
+#[cfg(target_os = "macos")]
+pub(crate) fn clip_revision(item: &ClipRecord) -> Option<[u8; 32]> {
+    revision(&(
+        &item.id,
+        item.kind,
+        &item.title,
+        &item.body_text,
+        &item.html_data,
+        &item.html_source_url,
+        &item.qq_rich_text,
+        &item.file_paths,
+        &item.image_path,
+        &item.create_time,
+        &item.update_time,
+        &item.source_process_name,
+        &item.content_hash,
+        &item.execute_param,
+        &item.description,
+    ))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn revision(item: &impl Serialize) -> Option<[u8; 32]> {
+    let mut hash = blake3::Hasher::new();
+    serde_json::to_writer(&mut hash, item).ok()?;
+    Some(*hash.finalize().as_bytes())
+}
+
 pub(crate) fn clip_item(item: &ClipRecord) -> CeaBoxItem {
     let source = CeaBoxSource::Clipboard;
     CeaBoxItem {
@@ -301,6 +335,8 @@ pub(crate) fn clip_item(item: &ClipRecord) -> CeaBoxItem {
         kind: item.kind.as_str().into(),
         title: item.preview(160),
         context: item.source_process_name.clone(),
+        #[cfg(target_os = "macos")]
+        macos_revision: clip_revision(item),
         time: item.create_time.to_rfc3339(),
         is_folder: false,
         target: CeaBoxExecutionTarget {
@@ -317,6 +353,8 @@ pub(crate) fn favor_item(item: &FavorRecord, context: String) -> CeaBoxItem {
         source,
         kind: item.kind.as_str().into(),
         title: item.name.clone(),
+        #[cfg(target_os = "macos")]
+        macos_revision: revision(item),
         context,
         time: item.update_time.to_rfc3339(),
         is_folder: item.is_folder,
@@ -411,6 +449,8 @@ mod tests {
             title: title.into(),
             context: String::new(),
             time: String::new(),
+            #[cfg(target_os = "macos")]
+            macos_revision: None,
             is_folder: false,
             target: CeaBoxExecutionTarget {
                 source,
@@ -427,7 +467,11 @@ mod tests {
             ("favor-prefix", CeaBoxSource::Favorite, "项目材料", 1),
             ("favor-exact", CeaBoxSource::Favorite, "项目", 0),
         ] {
-            c.add_with_score(row(id, source, title), field_score(title, "项目", true), time);
+            c.add_with_score(
+                row(id, source, title),
+                field_score(title, "项目", true),
+                time,
+            );
         }
         let page = c.finish(vec![]);
         assert_eq!(
@@ -525,17 +569,25 @@ mod tests {
         assert_eq!(Collector::new(0, usize::MAX).unwrap().take, MAX_PAGE_SIZE);
         assert_eq!(CeaBoxSource::parse("favor"), CeaBoxSource::Favorite);
         assert_eq!(CeaBoxSource::parse("clip"), CeaBoxSource::Clipboard);
-        assert!(
-            serde_json::from_str::<CeaBoxExecutionTarget>(r#"{"source":"action","id":"obsolete"}"#)
-                .is_err()
-        );
+        assert!(serde_json::from_str::<CeaBoxExecutionTarget>(
+            r#"{"source":"action","id":"obsolete"}"#
+        )
+        .is_err());
     }
 
     #[test]
     fn local_sources_share_one_ranking_and_keep_their_real_execution_ids() {
         let mut collector = Collector::new(0, 3).unwrap();
-        collector.add_with_score(row("history-real-id", CeaBoxSource::Clipboard, "项目"), 1000, 3);
-        collector.add_with_score(row("favorite-real-id", CeaBoxSource::Favorite, "项目"), 1000, 1);
+        collector.add_with_score(
+            row("history-real-id", CeaBoxSource::Clipboard, "项目"),
+            1000,
+            3,
+        );
+        collector.add_with_score(
+            row("favorite-real-id", CeaBoxSource::Favorite, "项目"),
+            1000,
+            1,
+        );
         let page = collector.finish(vec![]);
         assert_eq!(page.total, 2);
         assert_eq!(page.items[0].target.source, CeaBoxSource::Favorite);

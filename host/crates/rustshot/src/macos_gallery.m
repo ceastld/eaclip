@@ -16,10 +16,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-extern int rustshot_macos_pin_image(const uint8_t *, size_t);
-extern int rustshot_macos_edit_image(const uint8_t *, size_t);
-extern int rustshot_macos_clipboard_version(int64_t *);
-
 typedef struct { const uint8_t *bytes; size_t len; } RSGImage;
 extern int rustshot_gallery_image_action(uint32_t action, const RSGImage *parts, size_t count);
 typedef NSDictionary<NSString *, id> *GalleryEntry;
@@ -250,24 +246,25 @@ static AVURLAsset *gMovieAsset(int fd, GalleryEntry row, NSUInteger budget, id *
     return asset;
 }
 
-static BOOL gMP4(GalleryEntry row) {
-    return [row[@"kind"] isEqual:@"Movie"] && [[row[@"path"] pathExtension].lowercaseString isEqual:@"mp4"];
+static BOOL gVideo(GalleryEntry row) {
+    return [row[@"kind"] isEqual:@"Movie"] && [gKind(row[@"path"]) isEqual:@"Movie"];
 }
 
-NSDictionary *rsgMP4Entry(NSURL *url) {
+NSDictionary *rsgVideoEntry(NSURL *url) {
     GalleryEntry row = gEntry(url);
-    return gMP4(row) ? row : nil;
+    return gVideo(row) ? row : nil;
 }
 
-BOOL rsgMP4Current(NSDictionary *entry) {
+BOOL rsgVideoCurrent(NSDictionary *entry) {
+    if (!gVideo(entry)) return NO;
     int fd = gCurrent(entry);
     if (fd < 0) return NO;
     close(fd);
     return YES;
 }
 
-AVURLAsset *rsgMP4Asset(NSDictionary *entry, id *lease) {
-    if (!gMP4(entry) || [entry[@"size"] unsignedLongLongValue] > 512ULL*1024*1024) return nil;
+AVURLAsset *rsgVideoAsset(NSDictionary *entry, id *lease) {
+    if (!gVideo(entry) || [entry[@"size"] unsignedLongLongValue] > 512ULL*1024*1024) return nil;
     int fd = gCurrent(entry);
     if (fd < 0) return nil;
     @try { return gMovieAsset(fd,entry,4ULL*1024*1024*1024,lease); }
@@ -338,9 +335,7 @@ static id gThumbnail(GalleryEntry entry) {
     }
 }
 
-typedef NS_ENUM(NSInteger, GalleryCopyResult) { GCopyDone, GCopyChanged, GCopyFailed };
-
-static GalleryCopyResult gCopyData(NSPasteboard *board, NSData *bytes, NSString *type, int64_t expected) {
+GalleryCopyResult rsgCopyData(NSPasteboard *board, NSData *bytes, NSString *type, int64_t expected) {
     if (!board || expected < 0 || !bytes.length || !type.length) return GCopyFailed;
     NSPasteboardItem *item = [NSPasteboardItem new];
     if (![item setData:bytes forType:type] ||
@@ -662,7 +657,7 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
         [self button:gText(@"复制图片", @"Copy Image") x:255 y:9 width:115 action:@selector(media:)],
         [self button:gText(@"标注…", @"Annotate…") x:374 y:9 width:104 action:@selector(media:)],
         [self button:gText(@"贴到屏幕", @"Pin to Screen") x:482 y:9 width:119 action:@selector(media:)],
-        [self button:gText(@"转 GIF…", @"To GIF…") x:255 y:9 width:115 action:@selector(media:)]
+        [self button:gText(@"截帧 / GIF…", @"Frame / GIF…") x:255 y:9 width:115 action:@selector(media:)]
     ];
     for (NSUInteger i = 0; i < self.actions.count; i++) self.actions[i].tag = i;
     self.star = [self button:gText(@"加星", @"Star") x:606 y:9 width:97 action:@selector(starItem:)];
@@ -682,11 +677,11 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
     self.actions[GReveal].enabled = available && chosen.count <= MaxGroup;
     self.actions[GReveal].toolTip = gText(@"一次最多显示 128 项。",@"Reveal up to 128 files at once.");
     self.actions[GCopy].enabled = ready && !movie;
-    self.actions[GCopy].hidden = gMP4(entry);
-    self.actions[GConvert].hidden = !gMP4(entry);
-    self.actions[GConvert].enabled = ready && gMP4(entry);
-    self.actions[GConvert].toolTip = gText(@"选择一段本机 MP4 转为无声 GIF（源文件最多 512 MB）。",
-        @"Convert a local MP4 up to 512 MB to a silent GIF clip.");
+    self.actions[GCopy].hidden = gVideo(entry);
+    self.actions[GConvert].hidden = !gVideo(entry);
+    self.actions[GConvert].enabled = ready && gVideo(entry);
+    self.actions[GConvert].toolTip = gText(@"从本机 MP4、MOV 或 M4V 截取原尺寸画面或制作无声 GIF。",
+        @"Take a full-size frame or create a silent GIF from a local MP4, MOV or M4V.");
     self.actions[GEdit].enabled = ready && image;
     self.actions[GPin].enabled = available && gAllowsImages(chosen,GPin);
     self.actions[GPin].toolTip = gText(@"最多 24 张静态图片，合计 64 MiB。",@"Up to 24 still images, 64 MiB total.");
@@ -994,7 +989,7 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
     BOOL movie = [entry[@"kind"] isEqual:@"Movie"];
     BOOL gif = [entry[@"kind"] isEqual:@"GIF"];
     if (action == GConvert) {
-        if (!gMP4(entry)) return;
+        if (!gVideo(entry)) return;
     } else if ((movie && action >= GCopy) || (gif && action >= GEdit)) return;
     int64_t version = -1;
     if (action == GCopy && rustshot_macos_clipboard_version(&version) != 0) {
@@ -1052,7 +1047,7 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
                         case GOpen: ok = [NSWorkspace.sharedWorkspace openURL:url]; break;
                         case GReveal: [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[url]]; ok = YES; break;
                         case GCopy: {
-                            GalleryCopyResult result = gCopyData(NSPasteboard.generalPasteboard, bytes, type, version);
+                            GalleryCopyResult result = rsgCopyData(NSPasteboard.generalPasteboard, bytes, type, version);
                             if (result == GCopyChanged) {
                                 self.status.stringValue = gText(@"剪贴板已变化，已取消复制。",
                                     @"Clipboard changed. Copy cancelled.");
@@ -1176,11 +1171,11 @@ bool rustshot_gallery_test_copy(void) {
             [board clearContents];
             if (![board setString:@"newer text" forType:NSPasteboardTypeString]) return false;
             NSInteger current = board.changeCount;
-            if (current == initial || gCopyData(board, png, NSPasteboardTypePNG, initial) != GCopyChanged ||
-                gCopyData(board, nil, NSPasteboardTypePNG, current) != GCopyFailed ||
+            if (current == initial || rsgCopyData(board, png, NSPasteboardTypePNG, initial) != GCopyChanged ||
+                rsgCopyData(board, nil, NSPasteboardTypePNG, current) != GCopyFailed ||
                 board.changeCount != current || ![[board stringForType:NSPasteboardTypeString] isEqual:@"newer text"])
                 return false;
-            if (gCopyData(board, png, NSPasteboardTypePNG, current) != GCopyDone) return false;
+            if (rsgCopyData(board, png, NSPasteboardTypePNG, current) != GCopyDone) return false;
             NSArray<NSPasteboardItem *> *items = board.pasteboardItems;
             return items.count == 1 && [[items.firstObject dataForType:NSPasteboardTypePNG] isEqualToData:png] &&
                 [[items.firstObject stringForType:@"org.nspasteboard.AutoGeneratedType"] isEqual:@"1"];

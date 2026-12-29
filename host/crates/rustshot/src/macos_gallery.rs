@@ -156,6 +156,8 @@ unsafe extern "C" {
     fn rustshot_gallery_test_copy() -> bool;
     #[cfg(test)]
     fn rustshot_gallery_test_movie_gif() -> i32;
+    #[cfg(test)]
+    fn rustshot_gallery_test_video_frame() -> i32;
 }
 
 fn checked(code: i32) -> Result<(), String> {
@@ -183,7 +185,7 @@ pub fn show() -> Result<(), String> {
     checked(unsafe { rustshot_gallery_show() })
 }
 
-/// Includes pending media reads, the GIF save panel, an export and catalog writes.
+/// Includes media reads, save panels, GIF and still-frame exports, and catalog writes.
 pub fn is_busy() -> bool {
     unsafe { rustshot_gallery_busy() }
 }
@@ -239,6 +241,12 @@ mod tests {
     #[test]
     fn gallery_synthetic_mp4_exports_multiple_gif_frames_without_screen_or_ui() {
         assert_eq!(unsafe { rustshot_gallery_test_movie_gif() }, 0);
+    }
+
+    #[test]
+    fn gallery_video_frame_keeps_native_pixels_timestamp_and_file_identity() {
+        // A synthetic rotated MP4 and a private pasteboard. No UI or live catalog.
+        assert_eq!(unsafe { rustshot_gallery_test_video_frame() }, 0);
     }
 
     #[test]

@@ -99,9 +99,9 @@ fn prepare(build: impl FnOnce() -> Result<Vec<Item>, String>) -> Result<Prepared
     prepare_on_board(Board::new(), build)
 }
 
-/// Queue cancellation watches only changeCount, even when history capture
+/// Search and queue actions check only changeCount, even when history capture
 /// is paused. No pasteboard items are read and no monitor session is started.
-pub(crate) fn fifo_version() -> Option<i64> {
+pub(crate) fn pasteboard_version() -> Option<i64> {
     if cfg!(test) || clipboard::is_headless() || crate::NATIVE_ACCEPTANCE_BUILD ||
         std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() == Ok("1") {
         return None;
@@ -109,7 +109,7 @@ pub(crate) fn fifo_version() -> Option<i64> {
     Board::new().version().ok()
 }
 
-pub(crate) fn prepare_fifo_image(bytes: Vec<u8>) -> Result<PreparedClipboard,String> {
+pub(crate) fn prepare_managed_image(bytes: Vec<u8>) -> Result<PreparedClipboard,String> {
     prepare(|| Ok(vec![image_bytes_item(bytes,false)?]))
 }
 
@@ -384,7 +384,7 @@ pub(super) fn prepare_records(
 impl Prepared {
     pub(super) fn write_queue(&self, expected: i64, verify: impl Fn() -> Result<(),String>) -> Result<i64,String> {
         if self.version != expected {
-            return Err("剪贴板已更新，连续粘贴已取消。".into());
+            return Err("剪贴板已更新，本次操作已取消。".into());
         }
         self.publish(verify)
     }
@@ -431,6 +431,17 @@ impl Prepared {
             }
         }
     }
+}
+
+/// Test the search commit guard without enabling the general pasteboard.
+#[cfg(test)]
+pub(crate) fn private_search_record(item: &ClipRecord) -> Result<(PreparedClipboard, i64), String> {
+    require_output_projection(item)?;
+    let board = Board::new();
+    assert_ne!(board.0, 0);
+    let version = board.version()?;
+    let prepared = prepare_on_board(board, || records(std::slice::from_ref(item), false, false, false))?;
+    Ok((prepared, version))
 }
 
 #[cfg(test)]

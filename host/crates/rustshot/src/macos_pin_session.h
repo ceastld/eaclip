@@ -25,6 +25,7 @@ _Static_assert(sizeof(RSSessionLayout) == 56, "Unexpected pin layout");
 @interface RSSessionPin : RSPreparedPin
 @property(nonatomic, copy) NSString *text;
 @property(nonatomic) RSSessionLayout layout;
+@property(nonatomic) NSUInteger residentCost;
 @end
 @implementation RSSessionPin
 @end
@@ -38,39 +39,109 @@ static BOOL sessionLayoutOK(RSSessionLayout m) {
         isfinite(m.backing) && m.backing >= 1 && m.backing <= 8;
 }
 
-// Capture the pixels after confirmation, never the preview painted on a
-// window. Refuse a pending crop or privacy review rather than save underneath.
+// Read the committed pixels and placement, never the preview painted over
+// them. Window objects and undo history stay outside the snapshot.
+static RSSessionPin *sessionCaptureOne(RSPinPanel *panel) {
+    // Cancelled or undone privacy masks must not leak into either kind of
+    // recovery. A disk round-trip would otherwise discard the privacy flag.
+    if (!panel || panel.privacy.current) return nil;
+    RSPinCanvas *canvas = (RSPinCanvas *)panel.contentView;
+    if (panel.working || panel.redacting || canvas.tool != RSNone ||
+        canvas.reading.reviewing || canvas.readingRequest) return nil;
+    RSSessionPin *pin = [RSSessionPin new];
+    RSSessionLayout layout = {
+        .group = (uint32_t)panel.pinGroup,
+        .display = [panel.screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue],
+        .x = NSMidX(panel.frame), .y = NSMidY(panel.frame), .zoom = panel.zoom,
+        .opacity = panel.alphaValue, .backing = 1
+    };
+    if (!panel.visible) layout.flags |= SessionHidden;
+    if (panel.locked) layout.flags |= SessionLocked;
+    if (panel.ignoresMouseEvents) layout.flags |= SessionThrough;
+    if (panel.picture) {
+        CGImageRef current = [panel.picture CGImageForProposedRect:NULL context:nil hints:nil];
+        if (!current || panel.natural.width <= 0) return nil;
+        pin.pixels = CFBridgingRelease(CGImageRetain(current));
+        layout.backing = CGImageGetWidth(current) / panel.natural.width;
+    } else {
+        if (!validPinText(panel.text)) return nil;
+        pin.text = panel.text;
+        layout.flags |= SessionText;
+    }
+    pin.layout = layout;
+    return pin;
+}
+
 static NSArray<RSSessionPin *> *sessionCapture(RSPinShelf *owner) {
     NSMutableArray *pins = [NSMutableArray array];
     for (RSPinPanel *panel in owner.pins) {
-        RSPinCanvas *canvas = (RSPinCanvas *)panel.contentView;
-        if (panel.working || panel.redacting || canvas.tool != RSNone ||
-            canvas.reading.reviewing || canvas.readingRequest) return nil;
-        RSSessionPin *pin = [RSSessionPin new];
-        RSSessionLayout layout = {
-            .group = (uint32_t)panel.pinGroup,
-            .display = [panel.screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue],
-            .x = NSMidX(panel.frame), .y = NSMidY(panel.frame), .zoom = panel.zoom,
-            .opacity = panel.alphaValue, .backing = 1
-        };
-        if (!panel.visible) layout.flags |= SessionHidden;
-        if (panel.locked) layout.flags |= SessionLocked;
-        if (panel.ignoresMouseEvents) layout.flags |= SessionThrough;
-        if (panel.picture) {
-            CGImageRef current = [panel.picture CGImageForProposedRect:NULL context:nil hints:nil];
-            if (!current || panel.natural.width <= 0) return nil;
-            pin.pixels = CFBridgingRelease(CGImageRetain(current));
-            layout.backing = CGImageGetWidth(current) / panel.natural.width;
-        } else {
-            if (!validPinText(panel.text)) return nil;
-            pin.text = panel.text;
-            layout.flags |= SessionText;
-        }
-        pin.layout = layout;
+        RSSessionPin *pin = sessionCaptureOne(panel);
+        if (!pin) return nil;
         [pins addObject:pin];
     }
     return pins.copy;
 }
+
+// Reopening transfers the existing immutable raster and current Copy bytes
+// to a fresh panel. No decoding, disk access or extra bitmap allocation.
+static RSSessionPin *closedRecord(RSSessionPin *pin, NSData *currentPNG,
+                                  BOOL privatePixels, NSUInteger budget) {
+    if (!pin || privatePixels || budget > MaxResident) return nil;
+    RSSessionLayout m = pin.layout;
+    if (m.flags & SessionText) {
+        if (pin.pixels || currentPNG || !validPinText(pin.text)) return nil;
+        m.length = (uint32_t)[pin.text lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+        pin.residentCost = pin.text.length * 2;
+    } else {
+        CGImageRef image = (__bridge CGImageRef)pin.pixels;
+        if (!image || !currentPNG.length || currentPNG.length > MaxEncoded ||
+            currentPNG.length > budget) return nil;
+        size_t rows = CGImageGetHeight(image), stride = CGImageGetBytesPerRow(image);
+        if (!rows || !stride || stride > (budget - currentPNG.length) / rows) return nil;
+        pin.png = currentPNG;
+        pin.residentCost = currentPNG.length + rows * stride;
+        m.length = (uint32_t)currentPNG.length;
+    }
+    pin.layout = m;
+    return pin.residentCost <= budget && sessionLayoutOK(m) ? pin : nil;
+}
+
+@implementation RSClosedSlot
+- (NSUInteger)cost {
+    // During a synchronous restore, buildPanel already charges this object.
+    return self.restoring ? 0 : self.pin.residentCost;
+}
+- (void)forget {
+    ++self.revision;
+    self.pin = nil;
+}
+- (void)remember:(RSPinPanel *)panel {
+    [self forget]; // Even an ineligible close retires the preceding entry.
+    if (self.terminating || self.restoring) return;
+    // A nested clear or another close during AppKit access takes precedence.
+    NSUInteger revision = self.revision;
+    @try {
+        RSSessionPin *pin = sessionCaptureOne(panel);
+        if (!pin) return;
+        pin = closedRecord(pin, panel.png, panel.privacy.current, panel.cost);
+        if (self.revision == revision) self.pin = pin;
+    } @catch (NSException *e) {}
+}
+- (BOOL)consume:(BOOL (^)(RSSessionPin *))publish {
+    RSSessionPin *pin = self.pin;
+    if (!pin || self.restoring || self.terminating) return NO;
+    self.restoring = YES;
+    @try {
+        if (!publish(pin) || self.pin != pin) return NO;
+        [self forget];
+        return YES;
+    } @finally { self.restoring = NO; }
+}
+- (void)terminate {
+    self.terminating = YES;
+    [self forget];
+}
+@end
 
 static int sessionDirectory(NSString *root, BOOL create) {
     for (NSString *part in root.pathComponents) {
@@ -305,9 +376,15 @@ static NSScreen *sessionScreen(RSSessionLayout m) {
     return containing ?: pointerScreen();
 }
 
+static BOOL sessionStillCurrent(RSPinShelf *owner, NSArray *pins, NSUInteger generation) {
+    return owner.generation == generation && !owner.recent.terminating &&
+        (!owner.recent.restoring || owner.recent.pin == pins.firstObject);
+}
+
 static BOOL sessionPublish(RSPinShelf *owner, NSArray<RSSessionPin *> *pins,
                            NSUInteger ticket, NSUInteger generation) {
-    if (!pins.count || owner.pins.count + pins.count > MaxPins || owner.generation != generation) return NO;
+    if (!pins.count || owner.pins.count + pins.count > MaxPins ||
+        !sessionStillCurrent(owner, pins, generation)) return NO;
     NSMutableArray<RSPinPanel *> *staged = [NSMutableArray arrayWithCapacity:pins.count];
     BOOL committed = NO;
     @try {
@@ -331,13 +408,14 @@ static BOOL sessionPublish(RSPinShelf *owner, NSArray<RSSessionPin *> *pins,
             panel.locked = (m.flags & SessionLocked) != 0;
             panel.ignoresMouseEvents = (m.flags & SessionThrough) != 0;
         }
-        if (generation != owner.generation || owner.pins.count + staged.count > MaxPins ||
+        if (!sessionStillCurrent(owner, pins, generation) || owner.pins.count + staged.count > MaxPins ||
             ![owner canReplace:nil cost:total]) return NO;
         [owner.pins addObjectsFromArray:staged];
         for (NSUInteger i = 0; i < staged.count; i++) {
             if (ticket > owner.hiddenThrough && !(pins[i].layout.flags & SessionHidden))
                 [staged[i] orderFrontRegardless];
         }
+        if (!sessionStillCurrent(owner, pins, generation)) return NO;
         committed = YES;
         return YES;
     } @finally {
@@ -347,6 +425,36 @@ static BOOL sessionPublish(RSPinShelf *owner, NSArray<RSSessionPin *> *pins,
                 @try { [panel orderOut:nil]; [panel close]; } @catch (NSException *e) {}
             }
         }
+    }
+}
+
+static int reopenClosedPin(RSPinShelf *owner) {
+    RSClosedSlot *recent = owner.recent;
+    if (!recent.pin || recent.terminating) return PinNoClosedPin;
+    if (recent.restoring || owner.confirming || owner.pending || owner.batchActive ||
+        pendingPinEdits || owner.manager.attachedSheet || owner.pins.count >= MaxPins) return PinLimit;
+    if (!NSScreen.screens.count) return PinNoScreen;
+    BOOL needsManager = (recent.pin.layout.flags & (SessionHidden | SessionThrough)) != 0;
+    NSUInteger ticket = ++owner.latestTicket, generation = owner.generation;
+    owner.batchActive = YES;
+    ++owner.pending;
+    ++pendingPinEdits;
+    @try {
+        BOOL ok = [recent consume:^BOOL(RSSessionPin *pin) {
+            return sessionPublish(owner, @[pin], ticket, generation);
+        }];
+        if (!ok) return PinUnavailable;
+        // Keep hidden pins hidden. The manager offers a reachable Show or
+        // Restore control even when the reopened panel ignores all clicks.
+        if (needsManager) [owner showManager:nil];
+        return PinOK;
+    } @catch (NSException *e) {
+        return PinUnavailable;
+    } @finally {
+        --pendingPinEdits;
+        --owner.pending;
+        owner.batchActive = NO;
+        [owner refresh];
     }
 }
 
@@ -362,12 +470,12 @@ static void sessionQueue(RSPinShelf *owner, NSString *root, int command) {
     if (command == SessionSave) {
         snapshot = sessionCapture(owner);
         if (!snapshot.count) {
-            sessionNotice(owner, label(@"没有可保存的贴图。请先完成打码并退出工具。",
-                @"No pins saved. Finish redaction and exit pin tools first."), NO);
+            sessionNotice(owner, label(@"没有保存贴图。请确认所有贴图都已退出工具，取消或撤销打码的贴图需重新打码或关闭。",
+                @"No pins saved. Exit all pin tools. Finish or redo cancelled or undone redactions, or close those pins."), NO);
             return;
         }
     }
-    NSUInteger slots = MaxPins - owner.pins.count, remaining = MaxResident;
+    NSUInteger slots = MaxPins - owner.pins.count, remaining = MaxResident - owner.recent.cost;
     for (RSPinPanel *panel in owner.pins) remaining -= MIN(remaining, panel.cost);
     NSUInteger generation = owner.generation, ticket = ++owner.latestTicket;
     owner.batchActive = YES;
@@ -448,7 +556,8 @@ int rustshot_macos_pin_session(int command, const uint8_t *bytes, size_t length)
             alert.informativeText = save
                 ? label(@"所有贴图（包括隐藏贴图）的当前内容与布局将保存到本机，覆盖旧快照。文件未加密。请先确认隐私打码已应用。",
                         @"Save all pins, including hidden pins, and their layout on this Mac. This replaces the previous snapshot. The file is not encrypted. Apply any redactions first.")
-                : label(@"仅删除已保存的快照，当前贴图不变。", @"Delete the saved snapshot only. Open pins will not change.");
+                : label(@"删除已保存的快照并清除最近关闭记录，当前贴图不变。",
+                        @"Delete the saved snapshot and forget the last closed pin. Open pins will not change.");
             [alert addButtonWithTitle:label(@"取消", @"Cancel")];
             [alert addButtonWithTitle:save ? label(@"保存", @"Save") : label(@"清除", @"Clear")];
             owner.confirming = YES;
@@ -457,6 +566,7 @@ int rustshot_macos_pin_session(int command, const uint8_t *bytes, size_t length)
                 owner.confirming = NO;
                 --pendingPinEdits;
                 if (result != NSAlertSecondButtonReturn) return;
+                if (!save) [owner forgetClosed:nil];
                 @try { sessionQueue(owner, root, command); }
                 @catch (NSException *e) {
                     [owner report:label(@"无法完成快照操作。", @"Could not complete the snapshot operation.")];
@@ -467,6 +577,75 @@ int rustshot_macos_pin_session(int command, const uint8_t *bytes, size_t length)
             if (owner.confirming) { owner.confirming = NO; --pendingPinEdits; }
             return PinUnavailable;
         }
+    }
+}
+
+// Exercise transfer, failed publication and privacy with no panels or storage.
+int rustshot_macos_pin_test_reopen(bool privacy) {
+    @autoreleasepool {
+        RSClosedSlot *slot = [RSClosedSlot new];
+        RSSessionPin *text = [RSSessionPin new];
+        text.text = @"多行文字 🎨\nSecond line";
+        uint32_t flags = SessionText | SessionHidden | SessionThrough | SessionLocked;
+        text.layout = (RSSessionLayout){flags, 2, 7, 0, -322.5, 520, 1.25, .6, 1};
+        NSUInteger cost = text.text.length * 2;
+        if (closedRecord(text, nil, NO, cost-1) || closedRecord(text, nil, YES, cost)) return 1;
+        slot.pin = closedRecord(text, nil, NO, cost);
+        if (!slot.pin || slot.cost != cost) return 2;
+        if (!privacy) {
+            __block BOOL verified = NO;
+            BOOL consumed = [slot consume:^BOOL(RSSessionPin *p) {
+                RSSessionLayout m = p.layout;
+                verified = p == text && m.flags == flags && m.group == 2 && m.display == 7 &&
+                    m.x == -322.5 && m.y == 520 && m.zoom == 1.25 && m.opacity == .6 &&
+                    !slot.cost && ![slot consume:^BOOL(RSSessionPin *nested) { return YES; }];
+                return NO;
+            }];
+            if (consumed || !verified || slot.restoring || slot.pin != text || slot.cost != cost) return 3;
+            if (![slot consume:^BOOL(RSSessionPin *p) { return p == text; }] ||
+                slot.pin || slot.cost || [slot consume:^BOOL(RSSessionPin *p) { return YES; }]) return 4;
+            slot.pin = text;
+            if ([slot consume:^BOOL(RSSessionPin *p) { [slot forget]; return YES; }] || slot.pin) return 5;
+            slot.pin = text;
+            [slot terminate];
+            return slot.pin || slot.cost || !slot.terminating ? 6 : 0;
+        }
+
+        [slot remember:nil]; // An ineligible close cannot resurrect an earlier pin.
+        if (slot.pin || slot.cost) return 16;
+        RSPinPrivacy review = {YES, YES};
+        RSPinPrivacy applied = pinPrivacyAfter(review, NO, YES);
+        RSPinPrivacy undone = pinPrivacyAfter(applied, YES, NO);
+        RSPinPrivacy redone = pinPrivacyAfter(undone, YES, NO);
+        if (applied.current || !applied.undo || !undone.current || redone.current ||
+            !pinPrivacyAfter(undone, NO, NO).current) return 7;
+        CGContextRef ctx = pinBitmap(8, 8, NULL);
+        if (!ctx) return 8;
+        CGContextSetRGBFillColor(ctx, 1, 0, 0, 1);
+        CGContextFillRect(ctx, CGRectMake(0, 0, 8, 8));
+        CGImageRef input = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+        if (!input) return 9;
+        NSData *previous = pngData(input);
+        RSSessionPin *image = [RSSessionPin new];
+        image.pixels = CFBridgingRelease(rsPinRedact(input,
+            @[[NSValue valueWithRect:NSMakeRect(.25, .25, .5, .5)]]));
+        CGImageRelease(input);
+        CGImageRef masked = (__bridge CGImageRef)image.pixels;
+        if (!masked || !previous) return 10;
+        NSData *png = pngData(masked);
+        image.layout = (RSSessionLayout){SessionLocked, 3, 7, 0, 50, -7.5, .5, .8, 2};
+        cost = png.length + CGImageGetBytesPerRow(masked) * CGImageGetHeight(masked);
+        if (!png || [png isEqual:previous] || closedRecord(image, png, NO, cost-1) ||
+            closedRecord(image, previous, undone.current, MaxResident)) return 11;
+        slot.pin = closedRecord(image, png, applied.current, cost + previous.length);
+        if (slot.pin != image || slot.cost != cost || slot.pin.text || ![slot.pin.png isEqual:png]) return 12;
+        NSData *encoded = nil;
+        CGImageRef copy = decodeImage(slot.pin.png, NO, &encoded);
+        if (!copy) return 13;
+        BOOL ok = [pinHex(copy, 4, 4) isEqual:@"#000000"] && [pinHex(copy, 0, 0) isEqual:@"#FF0000"];
+        CGImageRelease(copy);
+        return ok ? 0 : 14;
     }
 }
 

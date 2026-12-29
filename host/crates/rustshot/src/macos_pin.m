@@ -18,7 +18,7 @@ extern void rustshot_gallery_saved(NSURL *);
 // Keep in sync with PinError and check() in macos_pin.rs.
 enum {
     PinOK, PinMainThread, PinInvalid, PinTooLarge, PinLimit,
-    PinNoClipboard, PinNoScreen, PinUnavailable
+    PinNoClipboard, PinNoScreen, PinUnavailable, PinNoClosedPin
 };
 enum {
     MaxPins = 24, MaxPending = 2, MaxEncoded = 64 * 1024 * 1024,
@@ -270,9 +270,22 @@ static NSString *pinHex(CGImageRef image, size_t x, size_t y) {
     return [NSString stringWithFormat:@"#%02X%02X%02X", p[0], p[1], p[2]];
 }
 
-@class RSPinPanel;
+@class RSPinPanel, RSSessionPin;
+// One immutable content snapshot. Never retain a window, its undo slot or OCR.
+@interface RSClosedSlot : NSObject
+@property(nonatomic,strong) RSSessionPin *pin;
+@property(nonatomic) BOOL restoring, terminating;
+@property(nonatomic) NSUInteger revision;
+@property(nonatomic,readonly) NSUInteger cost;
+- (void)remember:(RSPinPanel *)panel;
+- (BOOL)consume:(BOOL (^)(RSSessionPin *))publish;
+- (void)forget;
+- (void)terminate;
+@end
+
 @interface RSPinShelf : NSObject <NSWindowDelegate>
 @property(nonatomic, strong) NSMutableArray<RSPinPanel *> *pins;
+@property(nonatomic, strong) RSClosedSlot *recent;
 @property(nonatomic, strong) NSPanel *manager;
 @property(nonatomic, strong) NSScrollView *list;
 @property(nonatomic, strong) NSTextField *message;
@@ -291,11 +304,15 @@ static NSString *pinHex(CGImageRef image, size_t x, size_t y) {
 - (void)showAll:(id)sender;
 - (void)restoreAll:(id)sender;
 - (void)closeAll:(id)sender;
+- (void)forgetClosed:(id)sender;
+- (void)reopenClosed:(id)sender;
 - (void)refresh;
 - (void)report:(NSString *)message;
 - (BOOL)canReplace:(RSPinPanel *)pin cost:(NSUInteger)cost;
 - (void)arrange:(NSMenuItem *)sender;
 @end
+
+static int reopenClosedPin(RSPinShelf *owner);
 
 // A save panel or text editor can own a pending change even if the original
 // pin is closed. Count operations on the AppKit thread through file completion.
@@ -309,6 +326,13 @@ static RSPinShelf *shelf(void) {
     static RSPinShelf *instance;
     if (!instance) instance = [RSPinShelf new];
     return instance;
+}
+
+// Privacy follows the one-level image history. Undoing a redaction makes
+// the original ineligible again, including after the review UI has closed.
+typedef struct { BOOL current, undo; } RSPinPrivacy;
+static RSPinPrivacy pinPrivacyAfter(RSPinPrivacy before, BOOL undo, BOOL redacted) {
+    return (RSPinPrivacy){redacted ? NO : (undo ? before.undo : before.current), before.current};
 }
 
 @interface RSPinPanel : NSPanel
@@ -325,6 +349,8 @@ static RSPinShelf *shelf(void) {
 @property(nonatomic) NSInteger pinGroup;
 @property(nonatomic) BOOL working;
 @property(nonatomic) BOOL redacting;
+@property(nonatomic) RSPinPrivacy privacy;
+@property(nonatomic) BOOL finishingPin;
 @property(nonatomic) BOOL redo;
 @property(nonatomic, copy) NSData *previousPNG;
 @property(nonatomic, copy) NSString *previousText;
@@ -339,6 +365,7 @@ static RSPinShelf *shelf(void) {
 - (void)toggleVisible:(id)sender;
 - (void)concealManagerPreview;
 - (void)closePin:(id)sender;
+- (void)finishCloseRemembering:(BOOL)remember;
 - (NSMenu *)pinMenu;
 @end
 
@@ -444,7 +471,11 @@ static NSDictionary *textStyle(CGFloat size) {
     if (((RSPinPanel *)self.window).locked) return;
     [self.reading beginReview];
     if (self.reading.reviewing) {
-        [(RSPinPanel *)self.window concealManagerPreview];
+        // Hiding or dismissing the tool can clear its preview without applying
+        // masks. Keep those pixels out of recovery even after such a dismissal.
+        RSPinPanel *pin = (RSPinPanel *)self.window;
+        pin.privacy = (RSPinPrivacy){YES, YES};
+        [pin concealManagerPreview];
         [shelf() refresh];
     }
     [self.window invalidateCursorRectsForView:self];
@@ -884,9 +915,19 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
     [shelf() refresh];
 }
 - (void)closePin:(id)sender {
+    [self finishCloseRemembering:YES];
+}
+- (void)finishCloseRemembering:(BOOL)remember {
+    RSPinShelf *owner = shelf();
+    if (self.finishingPin || ![owner.pins containsObject:self]) return;
+    self.finishingPin = YES;
+    // Snapshot visibility and the privacy state before orderOut exits tools.
+    if (remember) [owner.recent remember:self];
     dispatch_block_t finish = ^{ [self close]; };
     [self orderOut:nil];
     [shelf().pins removeObjectIdenticalTo:self];
+    self.previousPNG = nil;
+    self.previousText = nil;
     // Retain the window through AppKit's current menu or mouse dispatch.
     [shelf() refresh];
     dispatch_async(dispatch_get_main_queue(), finish);
@@ -916,7 +957,7 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
     } @catch (NSException *exception) {}
     [shelf() report:label(@"未能复制贴图。", @"Could not copy this pin.")];
 }
-- (NSString *)replaceRaster:(CGImageRef)image png:(NSData *)png undo:(BOOL)undo {
+- (NSString *)replaceRaster:(CGImageRef)image png:(NSData *)png undo:(BOOL)undo redacted:(BOOL)redacted {
     RSPinRasterChange *change = pinRasterChange(image,png,self.png,undo,self.redo,MaxResident);
     if (!change || ![shelf() canReplace:self cost:change.cost])
         return label(@"图片太大，请缩小选区或关闭其他贴图。",@"Reduce the selection or close other pins.");
@@ -924,6 +965,7 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
     NSImage *picture = [[NSImage alloc] initWithCGImage:image size:size];
     if (!picture) return label(@"无法处理图片。",@"Could not process this image.");
     CGFloat scale = self.natural.width/self.picture.size.width;
+    self.privacy = pinPrivacyAfter(self.privacy, undo, redacted);
     self.previousPNG = change.previousPNG;
     self.png = change.png;
     self.picture = picture;
@@ -946,7 +988,7 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
         pin.working = YES;
         @try {
             [(RSPinCanvas *)pin.contentView selectTool:RSNone];
-            return [pin replaceRaster:image png:png undo:NO];
+            return [pin replaceRaster:image png:png undo:NO redacted:NO];
         } @finally {
             pin.working = NO;
             [shelf() refresh];
@@ -1124,7 +1166,7 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
                     [shelf() report:label(@"无法处理图片。", @"Could not process this image.")];
                     return;
                 }
-                NSString *failure = [pin replaceRaster:image png:png undo:(undo != nil)];
+                NSString *failure = [pin replaceRaster:image png:png undo:(undo != nil) redacted:(op == RSRedact)];
                 if (failure) [shelf() report:failure];
             });
         }
@@ -1249,7 +1291,7 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
 @implementation RSPinShelf
 - (BOOL)canReplace:(RSPinPanel *)pin cost:(NSUInteger)cost {
     for (RSPinPanel *other in self.pins) if (other != pin) cost += other.cost;
-    return cost <= MaxResident;
+    return cost <= MaxResident - self.recent.cost;
 }
 - (void)arrange:(NSMenuItem *)sender {
     NSScreen *screen = pointerScreen();
@@ -1274,10 +1316,17 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
 - (instancetype)init {
     if ((self = [super init])) {
         _pins = [NSMutableArray array];
+        _recent = [RSClosedSlot new];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(terminating:)
+            name:NSApplicationWillTerminateNotification object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(screensChanged:)
             name:NSApplicationDidChangeScreenParametersNotification object:nil];
     }
     return self;
+}
+- (void)terminating:(NSNotification *)event {
+    ++self.generation;
+    [self.recent terminate];
 }
 - (void)screensChanged:(NSNotification *)event {
     for (RSPinPanel *pin in self.pins.copy) {
@@ -1321,6 +1370,11 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
         menuAction(arrange.menu, [label(@"隐藏 · ", @"Hide · ") stringByAppendingString:groupTitle(i)],
                    self, @selector(arrange:)).tag = -i;
     }
+    [arrange.menu addItem:NSMenuItem.separatorItem];
+    menuAction(arrange.menu, label(@"恢复最近关闭的贴图", @"Reopen Last Closed Pin"),
+               self, @selector(reopenClosed:));
+    menuAction(arrange.menu, label(@"清除最近关闭记录", @"Forget Last Closed Pin"),
+               self, @selector(forgetClosed:));
     [root addSubview:arrange];
     self.message = caption(root, NSMakeRect(136, 10, 434, 18),
         label(@"右键贴图可编辑或分组。平铺保留已锁定贴图的位置。",
@@ -1415,14 +1469,31 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     for (RSPinPanel *pin in self.pins) [pin recover:nil];
     [self refresh];
 }
+- (void)forgetClosed:(id)sender {
+    [self.recent forget];
+    if (sender) {
+        self.message.textColor = NSColor.secondaryLabelColor;
+        self.message.stringValue = label(@"已清除最近关闭记录。", @"Last closed pin forgotten.");
+        self.message.toolTip = nil;
+    }
+}
+- (void)reopenClosed:(id)sender {
+    int status = reopenClosedPin(self);
+    if (status == PinNoClosedPin)
+        [self report:label(@"没有可恢复的贴图。", @"No recently closed pin to reopen.")];
+    else if (status != PinOK)
+        [self report:label(@"暂时无法恢复，请检查贴图数量或稍后重试。",
+                           @"Could not reopen. Check the pin count or try again later.")];
+}
 - (void)closeAll:(id)sender {
-    if (self.confirming || self.manager.attachedSheet || (!self.pins.count && !self.pending)) return;
+    if (self.confirming || self.manager.attachedSheet || self.recent.restoring ||
+        (!self.pins.count && !self.pending && !self.recent.pin)) return;
     [self showManager:nil];
     self.confirming = YES;
     NSAlert *alert = [NSAlert new];
     alert.messageText = label(@"关闭全部贴图？", @"Close all pins?");
-    alert.informativeText = label(@"隐藏的贴图也会关闭。未保存的修改将丢失。",
-                                  @"Hidden pins will close too. Unsaved changes will be lost.");
+    alert.informativeText = label(@"隐藏贴图也会关闭，最近关闭记录会清除。未保存的修改将丢失。",
+                                  @"Hidden pins will close too. The last closed pin and unsaved changes will be lost.");
     [alert addButtonWithTitle:label(@"取消", @"Cancel")];
     [alert addButtonWithTitle:label(@"关闭全部", @"Close All")];
     [alert beginSheetModalForWindow:self.manager completionHandler:^(NSModalResponse result) {
@@ -1430,7 +1501,8 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
         if (result != NSAlertSecondButtonReturn) return;
         // A delayed decode may still complete. Never recreate a closed pin.
         ++self.generation;
-        for (RSPinPanel *pin in self.pins.copy) [pin closePin:nil];
+        [self forgetClosed:nil];
+        for (RSPinPanel *pin in self.pins.copy) [pin finishCloseRemembering:NO];
         [self refresh];
     }];
 }
@@ -1547,7 +1619,7 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     NSScreen *screen = pointerScreen();
     if (!screen) return PinNoScreen;
     NSNumber *display = screen.deviceDescription[@"NSScreenNumber"];
-    NSUInteger remaining = MaxResident;
+    NSUInteger remaining = MaxResident - self.recent.cost;
     for (RSPinPanel *panel in self.pins) {
         if (panel.cost >= remaining) return PinLimit;
         remaining -= panel.cost;
@@ -1738,6 +1810,8 @@ int rustshot_macos_pin_command(int command) {
                 case 2: [shelf() showAll:nil]; break;
                 case 3: [shelf() restoreAll:nil]; break;
                 case 4: [shelf() closeAll:nil]; break;
+                case 5: return reopenClosedPin(shelf());
+                case 6: [shelf() forgetClosed:nil]; break;
                 default: return PinInvalid;
             }
             return PinOK;

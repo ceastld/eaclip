@@ -170,7 +170,7 @@ pub(crate) struct PreparedClipboard {
 
 impl PreparedClipboard {
     #[cfg(target_os = "macos")]
-    pub(crate) fn write_macos_fifo(
+    pub(crate) fn write_macos_if_unchanged(
         self, expected: i64, verify: impl Fn() -> Result<(), String>,
     ) -> Result<i64, String> {
         let prepared = self.macos.ok_or("没有可复制的内容。")?;
@@ -379,7 +379,9 @@ impl Drop for ClipboardMemory {
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{prepare_gif_file, prepare_gif_snapshot, prepare_hover_snapshot};
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{fifo_version, prepare_fifo_image};
+pub(crate) use macos::{pasteboard_version, prepare_managed_image};
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use macos::private_search_record;
 
 /// GIF copy carries the original file and the existing QQ/WeChat image format.
 /// Do not include DIB/PNG: consumers might prefer those and flatten animation.

@@ -25,6 +25,7 @@ actions!(
     [
         ShowHistory,
         ShowFavorites,
+        SearchHistoryAndFavorites,
         OpenPreferences,
         CopyMainDisplay,
         CaptureRegion,
@@ -42,6 +43,8 @@ actions!(
         AdjustImage,
         PinClipboard,
         ManagePins,
+        ReopenLastPin,
+        ClearLastPin,
         HidePins,
         ShowPins,
         RestorePins,
@@ -315,6 +318,10 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
                         9 => return begin_multiscreen(handle, &busy, cx),
                         10 => gallery::show(),
                         11 => return begin_capture(handle, &busy, CaptureMode::QuickSave, cx),
+                        17 => {
+                            show_search(&host, cx);
+                            return;
+                        }
                         16 => {
                             host.show_web_route("/main/settings/clip");
                             cx.activate(true);
@@ -341,7 +348,14 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
     .detach();
 }
 
+fn show_search(host: &HostState, cx: &mut App) {
+    host.ceabox_show(cliphost_core::ceabox::CeaBoxSource::All, None);
+    cx.activate(true);
+}
+
 pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
+    let search = host.clone();
+    cx.on_action(move |_: &SearchHistoryAndFavorites, cx| show_search(&search, cx));
     let clipboard = host.clone();
     cx.on_action(move |_: &ShowHistory, cx| {
         clipboard.show_web_route("/clipboard");
@@ -405,6 +419,8 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     bind!(QuickSaveFolder, editor::choose_quick_save_folder);
     bind!(PinClipboard, pin::pin_clipboard);
     bind!(ManagePins, pin::show_manager);
+    bind!(ReopenLastPin, pin::reopen_last);
+    bind!(ClearLastPin, pin::clear_last_closed);
     bind!(HidePins, pin::hide_all);
     bind!(ShowPins, pin::show_all);
     bind!(RestorePins, pin::restore_all);
@@ -431,6 +447,7 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", QuitEaClip, None),
         KeyBinding::new("cmd-,", OpenPreferences, None),
+        KeyBinding::new("cmd-shift-f", SearchHistoryAndFavorites, None),
         KeyBinding::new("cmd-shift-s", CaptureRegion, None),
         KeyBinding::new("cmd-shift-p", PinClipboard, None),
     ]);
@@ -441,6 +458,10 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
             items: vec![
                 MenuItem::action(tr("显示剪贴板历史", "Show Clipboard History"), ShowHistory),
                 MenuItem::action(tr("显示收藏", "Show Favorites"), ShowFavorites),
+                MenuItem::action(
+                    tr("搜索历史与收藏…", "Search History and Favorites…"),
+                    SearchHistoryAndFavorites,
+                ),
                 MenuItem::action(tr("设置…", "Settings…"), OpenPreferences),
                 MenuItem::separator(),
                 MenuItem::action(tr("退出 EaClip", "Quit EaClip"), QuitEaClip),
@@ -515,6 +536,14 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
                 MenuItem::action(tr("贴出剪贴板内容", "Pin Clipboard"), PinClipboard),
                 MenuItem::action(tr("贴出选中内容", "Pin Selected Item"), PinSelected),
                 MenuItem::action(tr("管理贴图", "Manage Pins"), ManagePins),
+                MenuItem::action(
+                    tr("恢复最近关闭的贴图", "Reopen Last Closed Pin"),
+                    ReopenLastPin,
+                ),
+                MenuItem::action(
+                    tr("清除最近关闭记录", "Forget Last Closed Pin"),
+                    ClearLastPin,
+                ),
                 MenuItem::separator(),
                 MenuItem::action(tr("隐藏所有贴图", "Hide All Pins"), HidePins),
                 MenuItem::action(tr("显示所有贴图", "Show All Pins"), ShowPins),

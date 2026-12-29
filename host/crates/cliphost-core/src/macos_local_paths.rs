@@ -88,6 +88,34 @@ pub(super) fn read_local_image(path: &Path, limit: u64) -> Option<Vec<u8>> {
     .then_some(bytes)
 }
 
+impl HostState {
+    /// Queue and aggregate search use the same local image and copy policies.
+    /// Only history has a stored digest of the encoded image.
+    pub(super) fn prepare_macos_record(
+        &self,
+        item: &crate::model::ClipRecord,
+        history_digest: Option<&str>,
+    ) -> Result<crate::clipboard_payload::PreparedClipboard, String> {
+        crate::clipboard_payload::require_output_projection(item)?;
+        if item.kind != crate::model::ClipKind::ImageClipItem {
+            return crate::paste::prepare_copy_record(item, &self.paste_options());
+        }
+        let paths = self.inner.lock().paths.clone();
+        let path = Path::new(item.image_path.as_deref().ok_or("找不到原图。")?);
+        if !path.starts_with(&paths.image_library) || !paths.is_allowed_image_content_file(path) {
+            return Err("请使用图片库里的图片。".into());
+        }
+        let bytes = read_local_image(path, crate::clipboard_sync::MAX_IMAGE_BYTES as u64)
+            .ok_or("请确认受管图片仍可访问且未超过 32 MiB。")?;
+        if history_digest.is_some_and(|digest| {
+            !crate::model::sha256_hex(&bytes).eq_ignore_ascii_case(digest)
+        }) {
+            return Err("原图已更改，请重新选择。".into());
+        }
+        crate::clipboard_payload::prepare_managed_image(bytes)
+    }
+}
+
 /// Finder accepts real directories and regular files. Managed image records
 /// must refer to files. Neither case requires access to the file contents.
 pub(super) fn open_for_reveal(path: &Path, image: bool) -> Option<File> {
