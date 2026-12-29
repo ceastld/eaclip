@@ -619,7 +619,7 @@ impl SettingsView {
         }
     }
     fn save_ocr_warmup(&mut self, mode: crate::ppocr::WarmupMode) -> bool {
-        // 只改预热一项；下一次截图待命／贴图宿主启动时生效。
+        // 只改预热一项；截图时读取最新设置，已经加载的模型随所在进程退出释放。
         let latest = Preferences::load();
         self.preferences = latest.clone();
         self.preferences.ocr_warmup = mode;
@@ -922,8 +922,8 @@ impl SettingsView {
             tr!("预热", "Preload"),
             Some(
                 tr!(
-                    "截图时：待命时提前加载模型；始终：贴图窗口也提前加载，多占内存；关闭：首次识别时再加载，稍慢一些。",
-                    "Capture: load the model while waiting to capture. Always: pins load it too, using more memory. Off: load on first use, slightly slower."
+                    "选“截图时”会在截图界面就绪后加载模型。选“始终”会在截图待命和贴图时提前加载，占用更多内存。选“关闭”会在首次识别时加载，稍慢一些。",
+                    "Capture loads the model when the capture window is ready. Always preloads it in standby and for pins, using more memory. Off loads it on first use, which may take longer."
                 )
                 .into(),
             ),

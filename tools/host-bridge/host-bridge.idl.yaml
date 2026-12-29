@@ -560,6 +560,12 @@ methods:
     description: 读取局域网会话消息
     httpMirror: null
 
+  - id: LanMessagesDelete
+    backends: [tauri]
+    name: lan.messages.delete
+    description: 按 conversationId 和 messageIds 删除本机会话中的互传记录，保留文件和剪贴板历史
+    httpMirror: null
+
   - id: LanMessageSend
     name: lan.message.send
     description: 发送文本和文件消息

@@ -112,6 +112,7 @@ export const HostBridgeMethods = {
   LanPeerForget: "lan.peer.forget",
   LanConversationsList: "lan.conversations.list",
   LanMessagesList: "lan.messages.list",
+  LanMessagesDelete: "lan.messages.delete",
   LanMessageSend: "lan.message.send",
   LanClipItemsSend: "lan.clipItems.send",
   LanMessageRetry: "lan.message.retry",

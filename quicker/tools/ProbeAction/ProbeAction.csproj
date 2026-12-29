@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The probe stands in for the launcher in its OWN output directory. No
+       dependency on the application or its installed copy. -->
+  <PropertyGroup>
+    <LauncherIdentity>IntelliTools</LauncherIdentity>
+  </PropertyGroup>
+  <Import Project="../../Launcher.props" />
+  <PropertyGroup>
+    <TargetFrameworks></TargetFrameworks>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ProbeHost>$(QUICKER_HOST_ROOT)</ProbeHost>
+    <ProbeHost Condition="'$(ProbeHost)' == ''">$(MSBuildThisFileDirectory)..\..\..\..\quicker-workspace\tools\quicker-host</ProbeHost>
+    <FindDependenciesOfExternallyResolvedReferences>false</FindDependenciesOfExternallyResolvedReferences>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../EaClip.Quicker.Adapter/EaClip.Quicker.Adapter.csproj" />
+    <Reference Include="Quicker.Public;Quicker.Public.Abstractions;Quicker.ExpressionEngine;Microsoft.CodeAnalysis;Microsoft.CodeAnalysis.CSharp">
+      <HintPath>$(ProbeHost)\net10\%(Identity).dll</HintPath>
+      <ExternallyResolved>true</ExternallyResolved>
+    </Reference>
+  </ItemGroup>
+</Project>

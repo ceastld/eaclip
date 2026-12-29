@@ -867,6 +867,7 @@ pub struct CaptureView {
     pub(crate) pin_render_placement: Option<crate::pin_model::Placement>,
     pub(crate) pin_annotation_preview: Option<crate::pin_annotation::AnnotationPreviewVisibility>,
     pub capture_lock: Option<crate::gpui_capture::CaptureLock>,
+    pub(crate) pending_ocr_warmup: Option<crate::ppocr::OcrProfile>,
     pub include_cursor: bool,
     pub cursor: Option<crate::cursor::CapturedCursor>,
     pub cursor_preview: Option<Arc<RenderImage>>,
@@ -1077,6 +1078,19 @@ pub struct CaptureView {
     pub(crate) scene_stamp: Option<(u64, u64)>,
 }
 impl CaptureView {
+    /// 原生首屏交接或 GPUI 回退窗口激活成功后才预热，提前取消不会启动模型加载。
+    pub(crate) fn capture_window_ready(&mut self, cx: &mut Context<Self>) {
+        self.control_selection_ready = true;
+        self.request_control_probe(cx);
+        if let Some(owner) = self.pending_ocr_warmup.take().and_then(|profile| {
+            crate::ppocr::start_cached_profile_warmup(profile, std::time::Duration::ZERO)
+        }) {
+            // 截图结束时取消自己的后台任务，即使贴图窗口仍让进程存活。
+            cx.on_release(move |_, _| drop(owner)).detach();
+        }
+        cx.notify();
+    }
+
     /// 图片的“当前范围”始终是原图，显示 ROI 不能成为截图选区。
     pub(crate) fn current_capture_rect(&self) -> Rect {
         if self.image_canvas.is_some() {
@@ -2186,6 +2200,7 @@ impl CaptureView {
             pointer_down_start: None,
             pencil_samples: Default::default(),
             capture_lock,
+            pending_ocr_warmup: None,
             processing: false,
             smart_candidates: Default::default(),
             pin_handoff_pending: false,

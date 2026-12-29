@@ -32,7 +32,9 @@ use unicode_segmentation::UnicodeSegmentation;
 
 // AppKit sends the same actions to the focused search field and editor.
 #[cfg(target_os = "macos")]
-use crate::input::{Copy, Cut, Paste, SelectAll};
+pub(in crate::editor) use crate::input::Copy;
+#[cfg(target_os = "macos")]
+use crate::input::{Cut, Paste, SelectAll};
 use crate::editor::{editor_command, save_shortcut};
 
 #[path = "rich_editor_image_layout.rs"]
@@ -424,12 +426,12 @@ pub(in crate::editor) struct NativeCanvas {
 }
 impl EventEmitter<NativeCanvasEvent> for NativeCanvas {}
 impl NativeCanvas {
-    pub(in crate::editor) fn new(
-        tokens: DesignTokens,
-        dark: bool,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    fn bind_keys_once(cx: &mut App) {
+        // GPUI appends to the app-wide keymap. Opening and closing text pins
+        // must not accumulate another copy of the editor bindings each time.
+        if cx.key_bindings().borrow().bindings_for_action(&Left).next().is_some() {
+            return;
+        }
         let context = Some("ClipNativeCanvas");
         cx.bind_keys([
             KeyBinding::new("left", Left, context),
@@ -466,6 +468,15 @@ impl NativeCanvas {
             KeyBinding::new("cmd-shift-up", SelectDocumentHome, context),
             KeyBinding::new("cmd-shift-down", SelectDocumentEnd, context),
         ]);
+    }
+
+    pub(in crate::editor) fn new(
+        tokens: DesignTokens,
+        dark: bool,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::bind_keys_once(cx);
         let theme = tokens.theme(dark);
         let colors = InputColors {
             background: color(&theme.search_background),

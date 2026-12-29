@@ -1065,7 +1065,11 @@ fn run_mode_quick(full_screen: bool, all_screens: bool, smoke: Smoke, quick: u32
             cx.quit();
             return;
         }
-        crate::theme::install(cx);
+        let preferences = crate::preferences::Preferences::load();
+        crate::theme::install_with_preferences(cx, &preferences);
+        let pending_ocr_warmup = preferences
+            .ocr_warmup
+            .capture_profile(prelude.notify_via_controller, preferences.ocr_profile);
         let activate_immediately = surface.is_none();
         let errors_in_view = errors.clone();
         let window_started = Instant::now();
@@ -1154,6 +1158,7 @@ fn run_mode_quick(full_screen: bool, all_screens: bool, smoke: Smoke, quick: u32
                         cursor,
                         window_targets,
                     );
+                    view.pending_ocr_warmup = pending_ocr_warmup;
                     if let Some(recipe) = session_recipe {
                         view.install_quick_action(recipe);
                         if crop.is_none() {
@@ -1268,11 +1273,7 @@ fn run_mode_quick(full_screen: bool, all_screens: bool, smoke: Smoke, quick: u32
                                 window.remove_window();
                                 return;
                             }
-                            let _ = activation_view.update(cx, |view, cx| {
-                                view.control_selection_ready = true;
-                                view.request_control_probe(cx);
-                                cx.notify();
-                            });
+                            let _ = activation_view.update(cx, CaptureView::capture_window_ready);
                         });
                     } else {
                         view.update(cx, |view, _| view.control_selection_ready = true);

@@ -68,6 +68,26 @@ fn native_history_shortcuts_own_one_command_and_the_complete_main_key_press() {
 }
 
 #[test]
+fn no_focus_search_preserves_each_letter_and_its_physical_repeat_state() {
+    let (_directory, host) = fixture();
+    for (vk, ch) in [(0x41, 'a'), (0x42, 'b'), (0x43, 'c'), (0x58, 'x')] {
+        // Drain only after release and a fresh press. The current key state
+        // must not change the repeat flag on earlier queued characters.
+        assert!(dispatch(&host, vk, true, 0));
+        assert!(dispatch(&host, vk, true, 0));
+        assert!(!dispatch(&host, vk, false, 0));
+        assert!(dispatch(&host, vk, true, 8));
+        assert!(!dispatch(&host, vk, false, 8));
+        for (letter, repeat) in [(ch, false), (ch, true), (ch.to_ascii_uppercase(), false)] {
+            let task = host.take_chrome_task().expect("forwarded search character");
+            assert_eq!(task.command(), ChromeCommand::ClipboardAppendSearch(letter));
+            assert_eq!(task.is_key_repeat(), repeat);
+        }
+        assert!(host.take_chrome_task().is_none());
+    }
+}
+
+#[test]
 fn native_history_shortcuts_preserve_other_modifiers_and_external_digits_only_scope() {
     let (_directory, host) = fixture();
     for (vk, _) in SHORTCUTS {

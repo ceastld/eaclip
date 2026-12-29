@@ -18,6 +18,7 @@ import {
   type LanShareStatus
 } from "../core/lanShareApi";
 import { isLocalImageFilePath } from "../core/localImagePath";
+import { DesignIcon } from "./DesignIcon";
 import { useToast } from "./ToastHost";
 
 const STATUS_LABELS: Record<string, string> = {
@@ -156,6 +157,7 @@ export function LanSharePage(): JSX.Element {
   const [conversations, setConversations] = useState<LanConversation[]>([]);
   const [selectedId, setSelectedId] = useState("all");
   const [messages, setMessages] = useState<LanMessage[]>([]);
+  const [selection, setSelection] = useState<Set<string> | null>(null);
   const [text, setText] = useState("");
   const [files, setFiles] = useState<string[]>([]);
   const [pairCodes, setPairCodes] = useState<Record<string, string>>({});
@@ -175,14 +177,18 @@ export function LanSharePage(): JSX.Element {
   const scrollAfterConversationLoadRef = useRef(true);
   const attachMenuRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    selectedIdRef.current = selectedId;
+  const selectConversation = (id: string): void => {
+    if (selectedIdRef.current === id) return;
+    selectedIdRef.current = id;
+    setSelectedId(id);
+    setMessages([]);
+    setSelection(null);
     followLatestMessageRef.current = true;
     scrollAfterConversationLoadRef.current = true;
-  }, [selectedId]);
+  };
 
   const selectedConversation = useMemo(
-    () => conversations.find((item) => item.id === selectedId) ?? conversations[0],
+    () => conversations.find((item) => item.id === selectedId),
     [conversations, selectedId]
   );
 
@@ -205,6 +211,11 @@ export function LanSharePage(): JSX.Element {
     if (requestId !== messagesRequestRef.current || selectedIdRef.current !== conversationId) return;
 
     setMessages(next);
+    setSelection((current) => {
+      if (!current || !next.length) return null;
+      const kept = next.filter((message) => current.has(message.id));
+      return kept.length === current.size ? current : new Set(kept.map((message) => message.id));
+    });
     if (next.some((message) => message.direction === "incoming" && !message.isRead)) {
       await lanShareApi.markRead(conversationId);
       if (selectedIdRef.current === conversationId) {
@@ -316,21 +327,6 @@ export function LanSharePage(): JSX.Element {
   }, []);
 
   useEffect(() => {
-    if (!showDevices && !showAttachMenu && !imagePreview) return;
-    const closeOnEscape = (event: globalThis.KeyboardEvent): void => {
-      if (event.key !== "Escape") return;
-      if (imagePreview) {
-        setImagePreview(null);
-        return;
-      }
-      setShowDevices(false);
-      setShowAttachMenu(false);
-    };
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [imagePreview, showAttachMenu, showDevices]);
-
-  useEffect(() => {
     if (!showAttachMenu) return;
     const closeOnOutsidePointer = (event: PointerEvent): void => {
       if (!attachMenuRef.current?.contains(event.target as Node)) {
@@ -384,7 +380,7 @@ export function LanSharePage(): JSX.Element {
   }, []);
 
   const send = useCallback(async () => {
-    if (!text.trim() && files.length === 0) return;
+    if (selection || busy || (!text.trim() && files.length === 0)) return;
     await run("send", async () => {
       const sent = await lanShareApi.send({ conversationId: selectedId, text, filePaths: files });
       if (selectedIdRef.current === sent.conversationId) {
@@ -399,7 +395,7 @@ export function LanSharePage(): JSX.Element {
       setFiles([]);
       void refreshChat().catch(() => undefined);
     });
-  }, [files, refreshChat, run, selectedId, text]);
+  }, [busy, files, refreshChat, run, selectedId, selection, text]);
 
   const handleComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
     if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
@@ -407,6 +403,65 @@ export function LanSharePage(): JSX.Element {
       void send();
     }
   };
+
+  const toggleMessage = (id: string): void => {
+    setSelection((current) => {
+      if (!current) return null;
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const selectAll = useCallback(() => {
+    setSelection(new Set(messages.map((item) => item.id)));
+  }, [messages]);
+
+  const deleteMessages = useCallback((items: LanMessage[]): void => {
+    if (busy || !items.length || items.some((item) => item.conversationId !== selectedId)) return;
+    const pending = items.some((item) =>
+      item.direction === "outgoing" && !["delivered", "canceled"].includes(item.status)
+    );
+    const prompt = `删除本机的 ${items.length} 条互传记录？\n文件、剪贴板历史和对方的记录会保留。删除后无法恢复。`
+      + (pending ? "\n将停止排队和重试，并尝试取消正在进行的发送。已送达的内容无法撤回。" : "");
+    if (!window.confirm(prompt)) return;
+    const ids = items.map((item) => item.id);
+    void run("delete", async () => {
+      await lanShareApi.deleteMessages(selectedId, ids);
+      if (selectedIdRef.current === selectedId) {
+        setSelection(null);
+        setMessages((current) => current.filter((item) => !ids.includes(item.id)));
+      }
+      void refreshChat().catch(() => undefined);
+    });
+  }, [busy, refreshChat, run, selectedId]);
+
+  useEffect(() => {
+    if (!showDevices && !showAttachMenu && !imagePreview && !selection) return;
+    const handleKey = (event: globalThis.KeyboardEvent): void => {
+      if (event.isComposing || event.repeat || event.defaultPrevented) return;
+      if (event.key === "Escape") {
+        if (imagePreview) setImagePreview(null);
+        else if (showDevices || showAttachMenu) {
+          setShowDevices(false);
+          setShowAttachMenu(false);
+        } else if (!busy) setSelection(null);
+        return;
+      }
+      if (!selection || busy || showDevices || showAttachMenu || imagePreview || event.altKey || event.shiftKey) return;
+      if (event.target instanceof HTMLElement && event.target !== document.body && !event.target.closest(".lan-share-thread")) return;
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
+        event.preventDefault();
+        selectAll();
+      } else if (!event.ctrlKey && !event.metaKey && event.key === "Delete") {
+        event.preventDefault();
+        deleteMessages(messages.filter((item) => selection.has(item.id)));
+      }
+    };
+    window.addEventListener("keydown", handleKey);
+    return () => window.removeEventListener("keydown", handleKey);
+  }, [busy, deleteMessages, imagePreview, messages, selectAll, selection, showAttachMenu, showDevices]);
 
   if (!status) {
     return <div className="lan-share-loading">正在读取局域网互传状态…</div>;
@@ -552,7 +607,7 @@ export function LanSharePage(): JSX.Element {
               type="button"
               key={conversation.id}
               className={conversation.id === selectedId ? "is-active" : ""}
-              onClick={() => setSelectedId(conversation.id)}
+              onClick={() => selectConversation(conversation.id)}
             >
               <span className={`lan-share-online-dot${conversation.online ? " is-online" : ""}`} />
               <span className="lan-share-conversation-text">
@@ -567,14 +622,27 @@ export function LanSharePage(): JSX.Element {
         <main className="lan-share-thread">
           <div className="lan-share-thread-title">
             <div>
-              <strong>{selectedConversation?.title ?? "所有设备"}</strong>
+              <strong>{selectedConversation?.title ?? (selectedId === "all" ? "所有设备" : "已解除配对的设备")}</strong>
               <span className={selectedConversation?.online ? "is-online" : ""}>
                 <i />
-                {selectedConversation?.kind === "group"
+                {selectedId === "all"
                   ? pairedCount > 0 ? `向 ${pairedCount} 台设备发送` : "暂无可用设备"
-                  : selectedConversation?.online ? "在线" : "离线 · 上线后自动发送"}
+                  : !selectedConversation ? "请选择其他设备" : selectedConversation.online ? "在线" : "离线 · 上线后自动发送"}
               </span>
             </div>
+            {selection ? (
+              <button
+                type="button"
+                disabled={!!busy}
+                title="全选当前列表 (Ctrl+A)"
+                onClick={() => selection.size === messages.length ? setSelection(new Set()) : selectAll()}
+              >{selection.size === messages.length ? "取消全选" : "全选"}</button>
+            ) : messages.length > 0 ? (
+              <button type="button" disabled={!!busy} onClick={() => {
+                setShowAttachMenu(false);
+                setSelection(new Set());
+              }}>多选</button>
+            ) : null}
           </div>
           <div ref={messagesScrollRef} className="lan-share-messages" onScroll={trackMessageScroll}>
             {messages.length === 0 ? (
@@ -587,8 +655,35 @@ export function LanSharePage(): JSX.Element {
               const progress = messageProgress(message);
               const canRetry = message.direction === "outgoing" && ["failed", "partial", "canceled"].includes(message.status);
               const canCancel = message.direction === "outgoing" && ["queued", "sending"].includes(message.status);
+              const checked = selection?.has(message.id) ?? false;
               return (
-                <article key={message.id} className={`lan-share-message is-${message.direction}`} title={formatTime(message.createdAtUtc)}>
+                <article
+                  key={message.id}
+                  className={`lan-share-message is-${message.direction}${selection ? " is-selecting" : ""}${checked ? " is-selected" : ""}`}
+                  title={formatTime(message.createdAtUtc)}
+                >
+                  {selection ? (
+                    <label className="lan-share-message-toggle">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={!!busy}
+                        aria-label={`选择记录 ${messagePreview(message).slice(0, 60)}`}
+                        onChange={() => toggleMessage(message.id)}
+                      />
+                    </label>
+                  ) : (
+                    <button
+                      type="button"
+                      className="lan-share-delete-one"
+                      disabled={!!busy}
+                      title="删除这条记录"
+                      aria-label="删除这条记录"
+                      onClick={() => deleteMessages([message])}
+                    >
+                      <DesignIcon name="delete" />
+                    </button>
+                  )}
                   {message.direction === "incoming" && selectedConversation?.kind === "group" ? (
                     <div className="lan-share-message-meta">
                       <span>{message.senderAlias}</span>
@@ -601,7 +696,7 @@ export function LanSharePage(): JSX.Element {
                       <LanAttachmentView
                         key={attachment.id}
                         attachment={attachment}
-                        disabled={busy !== ""}
+                        disabled={!!selection || !!busy}
                         onPreview={isImageAttachment(attachment)
                           ? () => setImagePreview(attachment)
                           : undefined}
@@ -623,11 +718,11 @@ export function LanSharePage(): JSX.Element {
                       {message.deliveries.some((item) => item.lastError) ? (
                         <span className="lan-share-delivery-error" title={message.deliveries.map((item) => `${item.targetAlias}: ${item.lastError}`).join("\n")}>查看原因</span>
                       ) : null}
-                      {canRetry ? <button type="button" onClick={() => void run(`retry-${message.id}`, async () => {
+                      {canRetry && !selection ? <button type="button" disabled={!!busy} onClick={() => void run(`retry-${message.id}`, async () => {
                         await lanShareApi.retry(message.id);
                         await loadMessages(selectedId);
                       })}>重试</button> : null}
-                      {canCancel ? <button type="button" onClick={() => void run(`cancel-${message.id}`, async () => {
+                      {canCancel && !selection ? <button type="button" disabled={!!busy} onClick={() => void run(`cancel-${message.id}`, async () => {
                         await lanShareApi.cancel(message.id);
                         await loadMessages(selectedId);
                       })}>取消</button> : null}
@@ -638,7 +733,20 @@ export function LanSharePage(): JSX.Element {
             })}
           </div>
 
-          <div className="lan-share-composer">
+          {selection ? (
+            <div className="lan-share-composer lan-share-selection">
+              <span aria-live="polite">已选 {selection.size} 条</span>
+              <button type="button" disabled={!!busy} onClick={() => setSelection(null)}>取消</button>
+              <button
+                type="button"
+                className="danger"
+                title="删除已选记录 (Delete)"
+                disabled={!!busy || selection.size === 0}
+                onClick={() => deleteMessages(messages.filter((item) => selection.has(item.id)))}
+              >{busy === "delete" ? "删除中…" : "删除"}</button>
+            </div>
+          ) : null}
+          <div className="lan-share-composer" hidden={!!selection}>
             {files.length > 0 ? (
               <div className="lan-share-file-chips">
                 {files.map((path) => (

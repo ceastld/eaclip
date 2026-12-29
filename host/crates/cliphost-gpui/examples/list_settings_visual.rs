@@ -144,8 +144,10 @@ mod fixture {
                         options.appearance = Some(appearance);
                     }
                     "--phrase-view" => {
-                        let mode = args.next().context("--phrase-view requires column, scroll, all or editor")?;
-                        if !matches!(mode.as_str(), "column" | "scroll" | "editor" | "all") { bail!("expected column, scroll, all or editor"); }
+                        let mode = args.next().context("--phrase-view requires a mode")?;
+                        if !matches!(mode.as_str(), "column" | "scroll" | "editor" | "all" | "settings" | "filter") {
+                            bail!("expected column, scroll, all, editor, settings or filter");
+                        }
                         options.phrase_view = Some(mode);
                     }
                     "--favorite-feedback" => {
@@ -176,6 +178,7 @@ mod fixture {
                         println!("--favorite-feedback seeds the production feedback bubble over fixed rows instead of opening list settings.");
                         println!("--hold-favorite-feedback explicitly freezes that fixture bubble for static capture; without it production expiry remains active.");
                         println!("--phrase-view column|scroll|all|editor renders the favorites column, two overflowing lists, or the add dialog over disposable favorites.");
+                        println!("--phrase-view settings|filter opens list settings or the search filter with the favorites column visible.");
                         println!("--context-menu-layout checks real row bounds across closed/open/closed menu visibility states, with at least two rendered frames per state and fresh row builds after each toggle; no native context menu is opened.");
                         println!("--return-top seeds the production back-to-top button over fixed rows. --return-top-reset also calls the production reset after 1500 ms and records before/after state and screenshots.");
                         println!("Fixed clipboard rows and disposable headless settings only. Own-HWND PrintWindow screenshot is written beside the report. No API, NativeHost, capture, hooks, RPC, OLE or input injection.");
@@ -187,6 +190,9 @@ mod fixture {
             }
             if options.hold_favorite_feedback && options.favorite_feedback.is_none() {
                 bail!("--hold-favorite-feedback requires --favorite-feedback");
+            }
+            if options.choice.is_some() && matches!(options.phrase_view.as_deref(), Some("settings" | "filter")) {
+                bail!("The split-view fixtures use the current segmented controls and have no choice dropdown.");
             }
             if options.tab_style.is_some() && (!options.context_menu_layout || options.phrase_view.is_some()) {
                 bail!("--tab-style requires --context-menu-layout without a favorites view");
@@ -513,6 +519,8 @@ mod fixture {
             report.file_stem().unwrap_or_default().to_string_lossy()
         ));
         let context_menu_layout = options.context_menu_layout;
+        let split_settings = options.phrase_view.as_deref() == Some("settings");
+        let split_filter = options.phrase_view.as_deref() == Some("filter");
         let layout_passed = Arc::new(AtomicBool::new(false));
         let layout_result = layout_passed.clone();
         println!(
@@ -544,7 +552,13 @@ mod fixture {
                     "all".into(),String::new(),true,false,started,window,cx);
                 view.enable_diagnostics();
                 if let Some((fixture_host, folder, editor)) = phrase_fixture {
+                    if split_settings {
+                        view.open_list_settings_visual(host, options.behavior, options.custom, window, cx);
+                    }
                     view.seed_phrase_visual(fixture_host, folder, editor, window, cx);
+                    if split_filter {
+                        view.open_search_filter_visual(window, cx);
+                    }
                 } else if options.context_menu_layout {
                     assert!(view.seed_context_menu_layout_visual(layout_configuration,cx), "isolated menu-layout fixture seed refused");
                 } else if let Some(scenario) = feedback_for_view.as_deref() {

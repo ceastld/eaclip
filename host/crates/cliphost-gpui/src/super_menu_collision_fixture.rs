@@ -740,6 +740,10 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
             HostState::open(AppPaths::from_data_root(locations.data), 29065)
                 .map_err(|error| anyhow!(error))?,
         );
+        // The category check hides four tabs. Fusion hides Clipboard by default.
+        host.settings_form_update(&json!({"configId":"menu_global","values":{
+            "VisibleCategories":cliphost_core::extra_settings::MENU_CATEGORIES.join(",")
+        }})).map_err(|error| anyhow!(error))?;
         let tokens = DesignTokens::from_json(TOKENS_JSON).map_err(|error| anyhow!(error))?;
         Ok((host, tokens))
     })();

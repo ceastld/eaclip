@@ -125,7 +125,7 @@ impl MenuAction {
             "favorite" => "star",
             // Item 置顶 matches the hover action; 贴图 keeps the pushpin.
             "pin-toggle" => "pin-top",
-            "pin-snipaste" | "pin-pixpin" | "raishot-pin" => "pin",
+            "pin-snipaste" | "pin-pixpin" | "raishot-pin" | "text-pin" => "pin",
             "delete" => "delete",
             "edit" | "raishot-edit" => "edit",
             "reveal-file" => "file",
@@ -289,11 +289,30 @@ fn card_size(blocks: &[Block]) -> (f32, f32) {
     (width, height.max(72.0))
 }
 
-/// Physical window bounds: the card's top-left starts at the pointer and the
-/// whole popup shifts into the pointer monitor's work area; only a menu
-/// taller than the work area is capped (and then scrolls).
+/// Physical screen coordinates. Button menus can extend beyond their owner.
+#[derive(Clone, Copy)]
+pub enum MenuAnchor {
+    Pointer((i32, i32)),
+    Button((i32, i32, i32, i32)),
+}
+
+impl From<(i32, i32)> for MenuAnchor {
+    fn from(point: (i32, i32)) -> Self {
+        Self::Pointer(point)
+    }
+}
+
+impl MenuAnchor {
+    pub(crate) fn monitor_point(self) -> (i32, i32) {
+        match self {
+            Self::Pointer(point) => point,
+            Self::Button((x, y, w, h)) => (x + w / 2, y + h / 2),
+        }
+    }
+}
+
 fn popup_bounds(
-    point: (i32, i32),
+    anchor: impl Into<MenuAnchor>,
     work: (i32, i32, i32, i32),
     scale: f64,
     card: (f32, f32),
@@ -301,10 +320,22 @@ fn popup_bounds(
     let margin = (f64::from(SHADOW_MARGIN) * scale).round() as i32;
     let width = ((f64::from(card.0 + 2.0 * SHADOW_MARGIN) * scale).ceil() as i32).min(work.2);
     let natural = (f64::from(card.1 + 2.0 * SHADOW_MARGIN) * scale).ceil() as i32;
-    let height = natural.min(work.3);
-    let x = (point.0 - margin).clamp(work.0, work.0 + work.2 - width);
-    let y = (point.1 - margin).clamp(work.1, work.1 + work.3 - height);
-    ((x, y, width, height), natural > work.3)
+    let (x, y, height) = match anchor.into() {
+        MenuAnchor::Pointer((x, y)) => (x - margin, y - margin, natural.min(work.3)),
+        MenuAnchor::Button((x, y, w, h)) => {
+            // The transparent shadow supplies the gap. Keep the visible card's
+            // right edge on the button and scroll on the larger side if needed.
+            let below = (work.1 + work.3 - (y + h)).max(0);
+            let above = (y - work.1).max(0);
+            let up = below < natural && above > below;
+            let available = if up { above } else { below };
+            let height = natural.min(available.clamp(1, work.3));
+            (x + w + margin - width, if up { y - height } else { y + h }, height)
+        }
+    };
+    let x = x.clamp(work.0, work.0 + work.2 - width);
+    let y = y.clamp(work.1, work.1 + work.3 - height);
+    ((x, y, width, height), natural > height)
 }
 
 /// Lease ids are shared by every native menu owner (list, copy toast).
@@ -341,14 +372,14 @@ fn menu_icon_path<'a>(tokens: &'a DesignTokens, key: &'a str) -> Option<&'a str>
 }
 
 impl ContextMenuPopup {
-    /// Open (or reuse) the popup at a physical screen point for an acquired lease.
+    /// Open (or reuse) the popup at a screen point or button for an acquired lease.
     #[allow(clippy::too_many_arguments)]
     pub fn show(
         existing: &mut Option<WindowHandle<Self>>,
         host: &HostState,
         owner_hwnd: isize,
         lease: u64,
-        point: (i32, i32),
+        anchor: impl Into<MenuAnchor>,
         entries: Vec<MenuEntry>,
         tokens: DesignTokens,
         dark: bool,
@@ -364,6 +395,8 @@ impl ContextMenuPopup {
         });
         let blocks = layout(entries);
         let card = card_size(&blocks);
+        let anchor = anchor.into();
+        let point = anchor.monitor_point();
         let area = overlay_work_area_from_point(point.0, point.1).ok_or_else(|| {
             tr(
                 "无法确定菜单所在屏幕。",
@@ -376,7 +409,7 @@ impl ContextMenuPopup {
             area.work.width.round() as i32,
             area.work.height.round() as i32,
         );
-        let (rect, capped) = popup_bounds(point, work, area.dpi_scale_y, card);
+        let (rect, capped) = popup_bounds(anchor, work, area.dpi_scale_y, card);
         let handle = match existing {
             Some(handle) => *handle,
             None => {
@@ -516,7 +549,7 @@ impl Render for ContextMenuPopup {
                 text_color={text} />
         }
             .when(self.capped, |card| {
-                card.overflow_y_scroll().smooth_scroll("context-menu-card", cx)
+                card.overflow_y_scroll().smooth_scroll(("context-menu-card", self.lease), cx)
             });
         for block in &blocks {
             card = card.child(match block {
@@ -780,6 +813,30 @@ mod tests {
         let (width, height) = card_size(&blocks);
         assert_eq!(width, MIN_WIDTH);
         assert_eq!(height, 90.0, "English labels use two full-height chip rows");
+    }
+
+    #[test]
+    fn button_menu_aligns_the_card_and_flips_on_a_scaled_secondary_monitor() {
+        let work = (-1920, -120, 1920, 1040);
+        let anchor = MenuAnchor::Button((-1450, 100, 30, 30));
+        assert_eq!(anchor.monitor_point(), (-1435, 115));
+        let ((x, y, w, h), capped) = popup_bounds(anchor, work, 1.25, (312., 200.));
+        assert_eq!((x + w - 10, y, h), (-1420, 130, 270));
+        assert!(!capped);
+
+        let anchor = MenuAnchor::Button((-1450, 800, 30, 30));
+        let ((x, y, w, h), capped) = popup_bounds(anchor, work, 1.25, (312., 200.));
+        assert_eq!((x + w - 10, y + h), (-1420, 800));
+        assert!(!capped);
+    }
+
+    #[test]
+    fn button_menu_only_shifts_at_screen_edges_and_scrolls_without_covering_the_trigger() {
+        let work = (0, 0, 800, 400);
+        let anchor = MenuAnchor::Button((40, 220, 22, 24));
+        let ((x, y, _, h), capped) = popup_bounds(anchor, work, 1., (312., 300.));
+        assert_eq!((x, y, h), (0, 0, 220));
+        assert!(capped);
     }
 
     #[test]

@@ -21,7 +21,7 @@ fn button_kind(id: &str) -> ButtonKind {
     if id == "lan-send" { ButtonKind::Send }
     else if matches!(id, "lan-sharing-switch" | "overlay:sharing-switch") || id.starts_with("overlay:sync:") { ButtonKind::Switch }
     else if id.starts_with("lan-image:") { ButtonKind::Image }
-    else if id.starts_with("overlay:forget-confirm:") { ButtonKind::Danger }
+    else if id.starts_with("overlay:forget-confirm:") || matches!(id, "lan-delete-selected" | "overlay:delete-confirm") { ButtonKind::Danger }
     else if id == "overlay:enable-sharing" || id.starts_with("overlay:confirm-pair:") { ButtonKind::Primary }
     else if id.starts_with("overlay:forget:") { ButtonKind::Unpair }
     else if id.starts_with("overlay:kind:") { ButtonKind::Segment }
@@ -32,9 +32,16 @@ fn button_kind(id: &str) -> ButtonKind {
     else if id.starts_with("lan-open:") || id.starts_with("lan-reveal:") { ButtonKind::FileAction }
     else if id.starts_with("lan-cancel:") || id.starts_with("lan-retry:") || id.starts_with("lan-history-retry:") || id.starts_with("lan-cancel-queued:") || id.starts_with("lan-deliveries:") { ButtonKind::Compact }
     else if id == "lan-latest" { ButtonKind::Latest }
-    else if matches!(id, "lan-connections" | "lan-session-switch" | "add-device" | "overlay:add-device" | "overlay:scan" | "overlay:advanced" | "overlay:cancel-pair")
+    else if matches!(id, "lan-multi" | "overlay:message-multi" | "overlay:message-delete"
+        | "lan-connections" | "lan-session-switch" | "add-device" | "overlay:add-device" | "overlay:scan" | "overlay:advanced" | "overlay:cancel-pair")
         || id.starts_with("overlay:forget-cancel:") || id.starts_with("overlay:sync-content:") { ButtonKind::Flat }
     else { ButtonKind::Secondary }
+}
+
+fn message_control(id: &str) -> bool {
+    ["lan-open:", "lan-reveal:", "lan-copy:", "lan-retry:", "lan-history-retry:",
+        "lan-cancel:", "lan-cancel-queued:", "lan-deliveries:", "lan-image:"]
+        .iter().any(|prefix| id.starts_with(prefix))
 }
 
 #[cfg(debug_assertions)]
@@ -464,7 +471,10 @@ impl LanManagementPage {
             return;
         }
         let modal = self.devices || self.sessions || self.preview.is_some();
-        if event.keystroke.key == "escape" && modal {
+        if !modal && self.selection_key(event, window, cx) {
+            window.prevent_default();
+            cx.stop_propagation();
+        } else if event.keystroke.key == "escape" && modal {
             if self.preview.take().is_none() {
                 self.dismiss_devices(window, cx);
             } else if let Some(focus) = self.previous_focus.take() {
@@ -478,7 +488,7 @@ impl LanManagementPage {
             cx.emit(LanManagementEvent::CloseRequested);
             window.prevent_default();
             cx.stop_propagation();
-        } else if modal && event.keystroke.key == "tab" {
+        } else if (modal || self.selection.has_popup()) && event.keystroke.key == "tab" {
             let order = &self.overlay_tab_order;
             if !order.is_empty() {
                 let current = order.iter().position(|focus| focus.is_focused(window));
@@ -668,7 +678,9 @@ impl Render for LanManagementPage {
         let title = if self.selected == "all" {
             tr("所有设备", "All devices").into()
         } else {
-            text(&selected, "title")
+            // Deleting the last message also removes a forgotten peer from the sidebar.
+            // Keep this draft addressed to that peer until the user switches conversations.
+            selected["title"].as_str().unwrap_or(tr("已解除配对的设备", "Unpaired device")).to_owned()
         };
         let detail = if self.selected == "all" {
             if paired > 0 {
@@ -752,7 +764,7 @@ impl Render for LanManagementPage {
             rsx! {
                 <div flex_1 min_w_0>
                     <div text_size={px(13.)} font_weight={FontWeight::SEMIBOLD} text_ellipsis>
-                        {title}
+                        {title.clone()}
                     </div>
                     <div mt={px(2.)} text_size={px(11.)} text_color={color(&t.text_muted)}>
                         {detail.clone()}
@@ -785,13 +797,13 @@ impl Render for LanManagementPage {
                 "lan-session-switch", "", true, &t, window, cx,
                 |this, window, cx| this.open_devices(true, window, cx),
             )
-                .w_full().min_w_0().min_h(px(42.)).px(px(8.)).py(px(2.))
+                .flex_1().min_w_0().min_h(px(42.)).px(px(8.)).py(px(2.))
                 .rounded(px(7.)).flex().items_center().gap(px(8.))
                 .child(icon)
                 .child(rsx! {
                     <div flex_1 min_w_0>
                         <div text_size={px(13.)} font_weight={FontWeight::SEMIBOLD} text_ellipsis>
-                            {if self.selected == "all" { tr("所有设备", "All devices").to_string() } else { text(&selected, "title") }}
+                            {title}
                         </div>
                         <div mt={px(2.)} text_size={px(11.)} text_color={color(&t.text_muted)} text_ellipsis>
                             {detail}
@@ -805,6 +817,9 @@ impl Render for LanManagementPage {
                     {picker}
                 </div>
             };
+        }
+        if !self.messages.is_empty() {
+            target = target.child(self.multi_select_button(&t, window, cx));
         }
         let mut conversation = rsx! {
             <div id={"lan-conversation"} relative flex_1 min_w_0 min_h_0 flex flex_col>
@@ -971,9 +986,7 @@ impl Render for LanManagementPage {
             let weak = cx.weak_entity();
             let focused = self.message_inputs.values().any(|input| input.read(cx).focus_handle().is_focused(window))
                 || self.focus_handles.iter().any(|(id, focus)|
-                    (id == "lan-latest" || ["lan-open:", "lan-reveal:", "lan-copy:",
-                        "lan-retry:", "lan-history-retry:", "lan-cancel:", "lan-cancel-queued:", "lan-deliveries:", "lan-image:"]
-                        .iter().any(|prefix| id.starts_with(prefix)))
+                    (id == "lan-latest" || id.starts_with("lan-select:") || message_control(id))
                         && focus.is_focused(window));
             let scrollbar = self.message_scrollbar.render(
                 "lan-message-scrollbar", ScrollbarTarget::List(self.list.clone()), self.lifetime,
@@ -1008,7 +1021,11 @@ impl Render for LanManagementPage {
                 );
             }
         }
-        let composer = self.composer_view(&t, narrow, window, cx);
+        let composer = if self.selection.multiple {
+            self.selection_bar(&t, window, cx)
+        } else {
+            self.composer_view(&t, narrow, window, cx)
+        };
         conversation = conversation.child(message_area).child(composer);
         if self.can_receive_history() {
             let target = self.selected.clone();
@@ -1071,6 +1088,9 @@ impl Render for LanManagementPage {
         }
         if let Some(attachment) = self.preview.clone() {
             root = root.child(self.preview_view(attachment, &t, window, cx));
+        }
+        if self.selection.has_popup() {
+            root = root.child(self.selection_popup(&t, window, cx));
         }
         root.into_any_element()
     }
@@ -1685,17 +1705,26 @@ impl LanManagementPage {
                 }
             });
         }
-        div()
+        let row = div()
             .id(SharedString::from(format!("lan-message:{id}")))
+            .relative()
             .w_full()
             .flex()
             .when(outgoing, |v| v.justify_end())
+            .child(card);
+        if self.selection.multiple {
+            return row.pl(px(28.)).child(self.selection_hitbox(id, t, window, cx)).into_any_element();
+        }
+        row.when(self.selection.contains(&id), |row| row.rounded(px(7.)).bg(color(&t.selected)))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                this.open_message_menu(&id, event.position, window, cx);
+                cx.stop_propagation();
+            }))
             .tooltip(tooltip(
                 format!("{author} · {time}"),
                 self.tokens.clone(),
                 self.dark,
             ))
-            .child(card)
             .into_any_element()
     }
 }
@@ -1922,7 +1951,7 @@ impl LanManagementPage {
         }
         .into_any_element()
     }
-    fn icon_with_color(&self, name: &str, size: f32, foreground: gpui::Hsla) -> AnyElement {
+    pub(super) fn icon_with_color(&self, name: &str, size: f32, foreground: gpui::Hsla) -> AnyElement {
         let Some(path) = self
             .tokens
             .icons
@@ -2047,8 +2076,9 @@ impl LanManagementPage {
     ) -> gpui::Stateful<gpui::Div> {
         let id = id.into();
         let kind = button_kind(&id);
-        let modal = self.devices || self.sessions || self.preview.is_some();
+        let modal = self.devices || self.sessions || self.preview.is_some() || self.selection.has_popup();
         let interactive = enabled && !self.exit_pending && !self.settings_leave_locked
+            && !(self.selection.multiple && message_control(&id))
             && (!modal || id.starts_with("overlay:"));
         let focus = self
             .focus_handles
@@ -2199,7 +2229,7 @@ impl LanManagementPage {
                 }
             })
             .on_click(cx.listener(move |this, event, window, cx| {
-                let modal = this.devices || this.sessions || this.preview.is_some();
+                let modal = this.devices || this.sessions || this.preview.is_some() || this.selection.has_popup();
                 if interactive && !this.exit_pending && !this.settings_leave_locked && (!modal || click_id.starts_with("overlay:"))
                     && !(matches!(event, gpui::ClickEvent::Keyboard(_)) && this.composing(cx)) {
                     cx.stop_propagation();

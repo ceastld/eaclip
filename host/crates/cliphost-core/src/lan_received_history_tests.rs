@@ -14,19 +14,16 @@ fn fixture() -> (tempfile::TempDir, HostState) {
     (directory, host)
 }
 
-fn prepare(host: &HostState, id: &str, files: &[(&str, &[u8])]) {
+fn prepare(host: &HostState, id: &str, files: &[(&str, &[u8])]) -> Value {
     let attachments: Vec<_> = files.iter().enumerate().map(|(index, (name, bytes))| json!({
         "id":format!("attachment{index}"), "name":name, "mimeType":"application/octet-stream",
         "sizeBytes":bytes.len(), "sha256":crate::lan::sha256_hex(bytes),
     })).collect();
-    host.lan_prepare_inbound(
-        "peer",
-        &json!({
-            "id":id, "senderDeviceId":"peer", "senderAlias":"Laptop", "targetKind":"direct",
-            "text":"", "createdAtUtc":Utc::now(), "attachments":attachments,
-        }),
-    )
-    .unwrap();
+    let request = json!({
+        "id":id, "senderDeviceId":"peer", "senderAlias":"Laptop", "targetKind":"direct",
+        "text":"", "createdAtUtc":Utc::now(), "attachments":attachments,
+    });
+    host.lan_prepare_inbound("peer", &request).unwrap();
     for (index, (_, bytes)) in files.iter().enumerate() {
         host.lan_upload_inbound(
             "peer",
@@ -37,6 +34,93 @@ fn prepare(host: &HostState, id: &str, files: &[(&str, &[u8])]) {
         )
         .unwrap();
     }
+    request
+}
+
+#[test]
+fn lan_delete_messages_keeps_files_and_clip_history_and_acknowledges_retries_after_restart() {
+    let (directory, host) = fixture();
+    host.lan_config_update(&json!({"receivedFilesToHistory":true})).unwrap();
+    let request = prepare(&host, "attached", &[("one.txt", b"hello")]);
+    let receipt = host.lan_commit_inbound("peer", "attached").unwrap();
+    let clip_id = receipt["historyItemId"].as_str().unwrap();
+    let selection = json!({"conversationId":"dm:peer", "messageIds":["attached"]});
+    assert_eq!(host.lan_delete_messages(&selection).unwrap()["deleted"], 1);
+    drop(host);
+
+    let reopened = HostState::open(
+        AppPaths::from_data_root(directory.path().join("host")),
+        28965,
+    ).unwrap();
+    assert_eq!(reopened.lan_prepare_inbound("peer", &request).unwrap()["alreadyCommitted"], true);
+    assert_eq!(reopened.lan_commit_inbound("peer", "attached").unwrap()["delivered"], true);
+    assert!(reopened.lan_commit_inbound("other", "attached").is_err());
+    assert_eq!(reopened.lan_messages(&selection).unwrap(), json!([]));
+    let clips = reopened.store().lock().list_clips().unwrap();
+    assert_eq!(clips.len(), 1);
+    assert_eq!(clips[0].id, clip_id);
+    assert_eq!(std::fs::read(&clips[0].file_paths[0]).unwrap(), b"hello");
+}
+
+#[test]
+fn lan_delete_messages_scopes_selection_and_stops_pending_deliveries() {
+    let (_directory, host) = fixture();
+    host.lan.lock().enabled = false;
+    let store = host.store();
+    for (id, conversation) in [("keep", "dm:peer"), ("remove", "dm:peer"), ("other", "dm:other")] {
+        let payload = json!({
+            "id":id, "conversationId":conversation, "direction":"incoming",
+            "senderDeviceId":"peer", "text":id, "isRead":false,
+        });
+        store.lock().insert_lan_message(id, conversation, &payload.to_string()).unwrap();
+    }
+    let outgoing = json!({
+        "id":"pending", "conversationId":"dm:peer", "direction":"outgoing",
+        "deliveries":[{"id":"pending:peer", "status":"failed"}],
+    });
+    store.lock().insert_lan_message("pending", "dm:peer", &outgoing.to_string()).unwrap();
+    let pending = Arc::new(AtomicBool::new(false));
+    host.lan_cancels.lock().insert("pending".into(), pending.clone());
+    assert_eq!(host.list_due_lan_delivery_ids(), ["pending:peer"]);
+    host.drain_push_events();
+    let selection = json!({
+        "conversationId":"dm:peer", "messageIds":["remove","pending","remove","other","missing"],
+    });
+    assert_eq!(host.lan_delete_messages(&selection).unwrap(), json!({"ok":true, "deleted":2}));
+    assert_eq!(host.lan_delete_messages(&selection).unwrap()["deleted"], 0);
+    assert_eq!(host.lan_conversation_summary("dm:peer"), ("keep".to_owned(), 1, None));
+    assert!(store.lock().has_lan_message("other").unwrap());
+    assert!(pending.load(Ordering::Relaxed));
+    assert!(host.list_due_lan_delivery_ids().is_empty());
+    host.lan_outbox_deliver_delivery("pending:peer");
+    assert!(host.lan_retry(&json!({"messageId":"pending"})).is_err());
+    assert!(!store.lock().has_lan_message("pending").unwrap());
+    let changes: Vec<_> = host.drain_push_events().into_iter()
+        .filter(|(event, _)| event == crate::lan::SHARE_CHANGED_EVENT)
+        .map(|(_, data)| data).collect();
+    assert_eq!(changes, [json!({"conversationId":"dm:peer","deletedMessageIds":["remove","pending"]})]);
+}
+
+#[test]
+fn lan_delete_messages_rejects_invalid_ids_and_rolls_back_the_entire_selection() {
+    let (_directory, host) = fixture();
+    let store = host.store();
+    for id in ["first", "second"] {
+        let payload = json!({"id":id, "direction":"incoming", "senderDeviceId":"peer"});
+        store.lock().insert_lan_message(id, "dm:peer", &payload.to_string()).unwrap();
+    }
+    for ids in [json!([]), json!(["first", " "]), json!(["first", 2]), json!(vec!["first"; 501])] {
+        assert!(host.lan_delete_messages(&json!({"conversationId":"dm:peer", "messageIds":ids})).is_err());
+    }
+    let db = rusqlite::Connection::open(host.inner.lock().paths.db.clone()).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_lan_delete BEFORE DELETE ON lan_message
+        WHEN OLD.id='second' BEGIN SELECT RAISE(ABORT,'delete fixture failure'); END;").unwrap();
+    host.drain_push_events();
+    let selection = json!({"conversationId":"dm:peer", "messageIds":["first", "second"]});
+    assert!(host.lan_delete_messages(&selection).unwrap_err().contains("delete fixture failure"));
+    assert_eq!(host.lan_messages(&selection).unwrap().as_array().unwrap().len(), 2);
+    assert!(!store.lock().has_deleted_lan_receipt("peer", "first").unwrap());
+    assert!(!host.drain_push_events().iter().any(|(event, _)| event == crate::lan::SHARE_CHANGED_EVENT));
 }
 
 #[test]

@@ -33,6 +33,8 @@ use crate::{
 mod aligned;
 #[path = "management_lan_drop.rs"]
 mod incoming;
+#[path = "management_lan_selection.rs"]
+mod selection;
 
 #[derive(Clone, Default)]
 struct ConversationDraft {
@@ -414,6 +416,7 @@ enum Action {
     Retry(String),
     RetryHistory { sender: String, message: String },
     Cancel(String),
+    DeleteMessages { conversation: String, ids: BTreeSet<String> },
     Open(String),
     Reveal(String),
     Pick(bool),
@@ -453,6 +456,9 @@ impl Action {
             Self::Retry(id) => host.lan_retry(&json!({"messageId":id})),
             Self::RetryHistory { sender, message } => host.lan_commit_inbound(sender, message),
             Self::Cancel(id) => host.lan_cancel(&json!({"messageId":id})),
+            Self::DeleteMessages { conversation, ids } => host.lan_delete_messages(
+                &json!({"conversationId": conversation, "messageIds": ids}),
+            ),
             Self::Open(id) => host.lan_attachment_open(&json!({"attachmentId":id})),
             Self::Reveal(id) => host.lan_attachment_reveal(&json!({"attachmentId":id})),
             Self::Pick(_) => Err("File picker requires its original window lease.".into()),
@@ -1118,6 +1124,7 @@ pub struct LanManagementPage {
     peers: Vec<Value>,
     conversations: Vec<Value>,
     messages: Vec<Value>,
+    selection: selection::MessageSelection,
     selected: String,
     alias: Entity<SearchInput>,
     port: Entity<SearchInput>,
@@ -1598,6 +1605,7 @@ impl LanManagementPage {
             peers: Vec::new(),
             conversations: Vec::new(),
             messages: Vec::new(),
+            selection: Default::default(),
             selected: "all".into(),
             alias,
             port,
@@ -1884,6 +1892,9 @@ impl LanManagementPage {
                 ..
             } = failure.action
             {
+                if self.selected != conversation {
+                    self.selection = Default::default();
+                }
                 self.selected = conversation;
                 self.files = files;
                 self.recent_items.clear();
@@ -1984,6 +1995,7 @@ impl LanManagementPage {
         self.event_scheduled = false;
         self.devices = false;
         self.sessions = false;
+        self.selection = Default::default();
         self.attach_menu = false;
         self.preview = None;
         self.image_loading.clear();
@@ -2024,6 +2036,12 @@ impl LanManagementPage {
         let mut changed = false;
         if name == "lan.share.changed" {
             self.messages_again = true;
+            if data["conversationId"] == self.selected {
+                if let Some(deleted) = data["deletedMessageIds"].as_array() {
+                    let ids = deleted.iter().filter_map(Value::as_str).collect();
+                    changed = self.remove_messages(&ids);
+                }
+            }
             if let Some(message) = data.get("message").filter(|message| {
                 message["id"].is_string()
                     && message["attachments"].is_array()
@@ -2286,6 +2304,7 @@ impl LanManagementPage {
                 failed_send: self.failed_send,
             },
         );
+        self.selection = Default::default();
         self.selected = id;
         self.sync_history_drop();
         let draft = self.drafts.remove(&self.selected).unwrap_or_default();
@@ -2323,37 +2342,24 @@ impl LanManagementPage {
                 })
     }
 
+    fn remove_messages(&mut self, ids: &BTreeSet<&str>) -> bool {
+        // Invalidate even an initial read whose rows have not reached the list yet.
+        self.chat_revision = self.chat_revision.wrapping_add(1);
+        let deleted = |m: &Value| m["id"].as_str().is_some_and(|id| ids.contains(id));
+        if !self.messages.iter().any(deleted) {
+            return false;
+        }
+        self.edit_message_list(|messages| messages.retain(|m| !deleted(m)));
+        true
+    }
+
     fn replace_messages(&mut self, messages: Vec<Value>) -> bool {
         if messages == self.messages {
             return false;
         }
-        let follow = self.scroll_after_load || self.near_bottom();
-        let offset = self.list.logical_scroll_top();
-        let anchor = self
-            .messages
-            .get(offset.item_ix)
-            .map(|message| text(message, "id"));
         // Layout dimensions depend on body/font/width, not delivery progress.
-        // Keep cached text and input entities bounded to the current window.
         retain_message_layouts(&mut self.message_layouts, &self.messages, &messages);
-        let visible_ids = messages.iter().filter_map(|message| message["id"].as_str()).collect::<BTreeSet<_>>();
-        self.message_inputs.retain(|id, _| visible_ids.contains(id.as_str()));
-        self.messages = messages;
-        self.list.reset(self.messages.len());
-        if !follow {
-            let item_ix = anchor
-                .and_then(|anchor| {
-                    self.messages
-                        .iter()
-                        .position(|message| message["id"] == anchor)
-                })
-                .unwrap_or(offset.item_ix.min(self.messages.len().saturating_sub(1)));
-            self.list.scroll_to(ListOffset {
-                item_ix,
-                offset_in_item: offset.offset_in_item,
-            });
-        }
-        self.scroll_after_load = false;
+        self.edit_message_list(|current| *current = messages);
         true
     }
 
@@ -2363,24 +2369,30 @@ impl LanManagementPage {
         if index.is_some_and(|index| self.messages[index] == message) {
             return false;
         }
-        let follow = self.scroll_after_load || self.near_bottom();
-        let offset = self.list.logical_scroll_top();
-        let anchor = self.messages.get(offset.item_ix).map(|message| text(message, "id"));
         if index.is_some_and(|index| self.messages[index]["text"] != message["text"]) {
             self.message_layouts.remove(&id);
         }
-        upsert(&mut self.messages, message);
+        self.edit_message_list(|messages| upsert(messages, message));
+        true
+    }
+
+    fn edit_message_list(&mut self, edit: impl FnOnce(&mut Vec<Value>)) {
+        let follow = self.scroll_after_load || self.near_bottom();
+        let offset = self.list.logical_scroll_top();
+        let anchor = self.messages.get(offset.item_ix).map(|message| text(message, "id"));
+        edit(&mut self.messages);
         let visible_ids = self.messages.iter().filter_map(|message| message["id"].as_str()).collect::<BTreeSet<_>>();
+        self.selection.retain(&visible_ids);
+        self.expanded_deliveries.retain(|id| visible_ids.contains(id.as_str()));
         self.message_inputs.retain(|id, _| visible_ids.contains(id.as_str()));
         self.message_layouts.retain(|id, _| visible_ids.contains(id.as_str()));
         self.list.reset(self.messages.len());
-        if !follow {
+        if !follow && !self.messages.is_empty() {
             let item_ix = anchor.and_then(|anchor| self.messages.iter().position(|message| message["id"] == anchor))
                 .unwrap_or(offset.item_ix.min(self.messages.len().saturating_sub(1)));
             self.list.scroll_to(ListOffset { item_ix, offset_in_item: offset.offset_in_item });
         }
         self.scroll_after_load = false;
-        true
     }
 
     fn ensure_codes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2538,6 +2550,9 @@ impl LanManagementPage {
                 }
                 match result {
                     Err(error) => {
+                        if matches!(action, Action::DeleteMessages { .. }) && this.selection.has_popup() {
+                            this.dismiss_selection(window, cx);
+                        }
                         if presentation_current || !matches!(action, Action::Code) {
                             this.report_error(error, cx);
                         }
@@ -2675,6 +2690,15 @@ impl LanManagementPage {
                             }
                             this.discard_compose_files(released);
                             this.refresh_chat(window, cx, false);
+                        }
+                        Action::DeleteMessages { conversation, ids } => {
+                            this.retire_chat_read();
+                            if presentation_current && this.selected == conversation {
+                                this.selection = Default::default();
+                                this.remove_messages(&ids.iter().map(String::as_str).collect());
+                                this.focus_composer(window, cx);
+                            }
+                            this.refresh_chat(window, cx, true);
                         }
                         Action::HistorySend { .. } | Action::Retry(_) | Action::RetryHistory { .. } | Action::Cancel(_) => {
                             this.retire_chat_read();
@@ -2816,6 +2840,7 @@ impl LanManagementPage {
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.status["enabled"] != true
             || self.status["running"] != true
+            || self.selection.active()
             || self.busy
             || self.exit_pending
             || self.composer.read(cx).is_composing()
@@ -3985,6 +4010,12 @@ mod integration_tests {
                 .len(),
             2
         );
+        let deleted = Action::DeleteMessages {
+            conversation: "all".into(),
+            ids: BTreeSet::from(["incoming".into(), "outgoing".into()]),
+        }.execute(&host).unwrap();
+        assert_eq!(deleted["deleted"], 2);
+        assert_eq!(host.lan_messages(&json!({"conversationId":"all"})).unwrap(), json!([]));
         assert!(host.lan_listener_port().is_none());
     }
 

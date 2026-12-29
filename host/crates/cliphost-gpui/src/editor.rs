@@ -47,6 +47,9 @@ mod content;
 mod image_view;
 #[path = "editor_image_preview.rs"]
 mod image_preview;
+#[path = "text_pin.rs"]
+mod text_pin;
+pub(crate) use text_pin::TextPin;
 
 #[path = "rich_content.rs"]
 pub mod rich_content;

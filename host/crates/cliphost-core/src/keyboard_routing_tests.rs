@@ -318,6 +318,60 @@ fn clipboard_modal_keeps_keyboard_input_and_navigation_resumes_after_close() {
     assert!(matches!(host.take_chrome_command(), Some(ChromeCommand::ClipboardNavKey { key: "ArrowDown", shift: false })));
 }
 
+#[test]
+fn text_pin_windows_keep_typing_local_only_while_registered_and_foreground() {
+    let (_root, host) = fixture();
+    host.set_native_history_shortcuts_enabled(true);
+    {
+        let mut inner = host.inner.lock();
+        inner.config.using_number_key_to_paste = true;
+        inner.config.enable_vv_tab_text_instruction = true;
+        inner.ui.clipboard_route = "/clipboard".into();
+    }
+    host.register_text_pin_window(0);
+    host.register_text_pin_window(71);
+    host.register_text_pin_window(72);
+    for foreground in [71, 72] {
+        assert!(foreground_is_own_window(&host.inner.lock(), foreground));
+        for (vk, modifiers) in [
+            (0x31, 0), (0x61, 0), (0x41, 0), (0x0D, 0), (0x08, 0), (0x28, 0), (0x1B, 0),
+            (0x41, 1), (0x43, 1), (0x50, 1), (0x46, 1), (0x53, 1),
+            (0x56, 0), (0x56, 0), (0x09, 0), (0x56, 0), (0x56, 0), (0x56, 0),
+        ] {
+            for down in [true, false] {
+                assert!(!host.dispatch_low_level_key_for_foreground(key(vk, down, modifiers), foreground),
+                    "text pin {foreground} lost vk={vk:x}, down={down}");
+            }
+        }
+        let inner = host.inner.lock();
+        assert!(inner.vv_tab_pending.is_none() && inner.vv_tab_foreground.is_none());
+        assert!(inner.chrome.is_empty() && inner.no_focus_session_active);
+    }
+    host.unregister_text_pin_window(71);
+    for foreground in [0, 71] {
+        assert!(host.dispatch_low_level_key_for_foreground(key(0x31, true, 0), foreground));
+        assert_eq!(host.take_chrome_command(), Some(ChromeCommand::RouteDigit { digit: 1, repeat: false }));
+        assert!(!host.dispatch_low_level_key_for_foreground(key(0x31, false, 0), foreground));
+    }
+    assert!(!host.dispatch_low_level_key_for_foreground(key(0x31, true, 0), 72));
+    assert!(!host.dispatch_low_level_key_for_foreground(key(0x31, false, 0), 72));
+    host.unregister_text_pin_window(72);
+    assert!(host.dispatch_low_level_key_for_foreground(key(0x43, true, 1), 72));
+    assert_eq!(host.take_chrome_command(), Some(ChromeCommand::ClipboardNavKey { key: "Copy", shift: false }));
+}
+
+#[test]
+fn text_pin_keeps_global_quick_paste_and_its_escape_release() {
+    let (_root, host) = fixture();
+    host.register_text_pin_window(71);
+    assert!(host.dispatch_low_level_key_for_foreground(key(0xC0, true, 2), 71));
+    assert_eq!(host.inner.lock().qp.machine.phase, QuickPastePhase::SessionStarting);
+    assert!(host.dispatch_low_level_key_for_foreground(key(0x1B, true, 0), 71));
+    assert_eq!(host.inner.lock().qp.machine.phase, QuickPastePhase::Idle);
+    assert!(host.dispatch_low_level_key_for_foreground(key(0x1B, false, 0), 71));
+    assert!(!host.dispatch_low_level_key_for_foreground(key(0x1B, true, 0), 71));
+}
+
 #[cfg(windows)]
 struct NativeWindows(Vec<windows::Win32::Foundation::HWND>);
 

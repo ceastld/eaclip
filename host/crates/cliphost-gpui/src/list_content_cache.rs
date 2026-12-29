@@ -23,7 +23,7 @@ use std::{
 use gpui::{App, Image};
 
 use super::{
-    budget::{self, ContentBudget, ContentBudgetLease},
+    budget::{self, ContentBudget, ContentBudgetLease, RasterCharge},
     ContentResources,
     image_holders::{self, ImageHolderLease},
     links::OpenTarget,
@@ -41,10 +41,9 @@ const RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(1),
     Duration::from_secs(3),
 ];
-// Hidden/inactive owners keep their last viewport warm for a quick reopen or
-// tab switch, then return the remainder, and finally everything.
+// Keep the last viewport and its bounded prefetch across hides. Only rows
+// left behind by scrolling need an idle deadline.
 const IDLE_TRIM_AFTER: Duration = Duration::from_secs(30);
-const IDLE_RELEASE_AFTER: Duration = Duration::from_secs(180);
 
 /// Display state only. Scheduling and retry deadlines stay inside the cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +120,7 @@ struct Entry {
     key: ContentResourceKey,
     resources: ContentResources,
     bytes: usize,
+    raster: Option<RasterCharge>,
     _image_holder: ImageHolderLease,
     budget: ContentBudgetLease,
     retry: Option<RetryState>,
@@ -133,6 +133,7 @@ pub struct ListContentCache {
     next_token: u64,
     pending: HashMap<u64, PendingLoad>,
     entries: VecDeque<Entry>,
+    raster_holders: HashMap<gpui::ImageId, usize>,
     retained_bytes: usize,
     evicted: HashMap<u64, Arc<Image>>,
     evicted_bytes: usize,
@@ -144,10 +145,8 @@ pub struct ListContentCache {
     // previous API for non-visual fixtures; real owners publish their viewport.
     visible_items: Option<HashSet<[u8; 32]>>,
     suppressed: HashMap<[u8; 32], SuppressedResource>,
-    // Last non-empty viewport, kept through the first idle reclamation stage.
     last_visible: HashSet<[u8; 32]>,
-    idle_since: Option<Instant>,
-    idle_stage: u8,
+    idle_deadline: Option<Instant>,
 }
 
 pub type ContentResourceCache = ListContentCache;
@@ -175,8 +174,7 @@ impl ListContentCache {
     ) {
         let visible: HashSet<_> = items.into_iter().take(MAX_ENTRIES).map(item_digest).collect();
         if !visible.is_empty() {
-            self.idle_since = None;
-            self.idle_stage = 0;
+            self.idle_deadline = None;
             if self.last_visible != visible {
                 self.last_visible = visible.clone();
             }
@@ -290,48 +288,32 @@ impl ListContentCache {
         self.advance_retaining(generation, keep);
     }
 
-    /// Owner tick while hidden or inactive, after publishing an empty viewport.
-    /// After a short grace only the last viewport stays warm; after a longer
-    /// absence every entry (and its decoded/atlas memory) is released. Returns
-    /// true when entries were removed; call `release_evicted` afterwards.
+    /// Hidden owners keep the same item keys they will request on reopen.
+    /// The normal entry and byte limits still apply, including shared pressure.
     pub fn reclaim_idle(&mut self) -> bool {
         self.reclaim_idle_at(Instant::now())
     }
 
-    /// The owner's next one-shot reclamation. Empty/active caches never keep
-    /// the UI pump alive, and the second stage is measured from the same hide.
     pub fn next_idle_deadline(&self) -> Option<Instant> {
-        if self.entries.is_empty() || self.visible_items.as_ref().is_none_or(|items| !items.is_empty()) {
-            return None;
-        }
-        let after = match self.idle_stage {
-            0 => IDLE_TRIM_AFTER,
-            1 => IDLE_RELEASE_AFTER,
-            _ => return None,
-        };
-        self.idle_since.map(|since| since + after)
+        self.idle_deadline
     }
 
     fn reclaim_idle_at(&mut self, now: Instant) -> bool {
-        let idle = now.saturating_duration_since(*self.idle_since.get_or_insert(now));
-        let stage = if idle >= IDLE_RELEASE_AFTER {
-            2
-        } else if idle >= IDLE_TRIM_AFTER {
-            1
-        } else {
-            0
-        };
-        if stage <= self.idle_stage {
+        if self.visible_items.as_ref().is_none_or(|items| !items.is_empty()) {
             return false;
         }
-        self.idle_stage = stage;
-        let before = self.entries.len();
-        let keep = if stage == 1 { std::mem::take(&mut self.last_visible) } else { HashSet::new() };
-        self.retain(|key| keep.contains(&item_digest(&key.item_id)));
-        if stage == 1 {
-            self.last_visible = keep;
+        if !self.entries.iter().any(|entry| !self.last_visible.contains(&item_digest(&entry.key.item_id))) {
+            self.idle_deadline = None;
+            return false;
         }
-        self.entries.len() != before
+        if now < *self.idle_deadline.get_or_insert(now + IDLE_TRIM_AFTER) {
+            return false;
+        }
+        self.idle_deadline = None;
+        let keep = std::mem::take(&mut self.last_visible);
+        self.retain(|key| keep.contains(&item_digest(&key.item_id)));
+        self.last_visible = keep;
+        true
     }
 
     pub fn get(
@@ -579,26 +561,38 @@ impl ListContentCache {
             return false;
         }
 
-        while self.entries.len() >= MAX_ENTRIES
-            || self.retained_bytes.saturating_add(bytes) > MAX_RETAINED_BYTES
-        {
+        // Primary history/favorite images have one prepared raster. Several
+        // item IDs may share it, while each keeps its own metadata and lease.
+        let raster = resources.single_raster_charge();
+        let additional = loop {
+            let shared = raster.filter(|r| self.raster_holders.contains_key(&r.id));
+            let additional = bytes - shared.map_or(0, |r| r.bytes);
+            if self.entries.len() < MAX_ENTRIES
+                && self.retained_bytes.saturating_add(additional) <= MAX_RETAINED_BYTES
+            {
+                break additional;
+            }
             let Some(entry) = self.entries.pop_front() else {
-                break;
+                return false;
             };
             self.evict_visible_entry(entry);
-        }
-        let Some(budget) = self.budget.try_acquire(bytes) else {
+        };
+        let Some(budget) = self.budget.try_acquire_entry(bytes, raster) else {
             // Do not decode the same rejected image on every maintenance
             // pass. Its known cost can be retried after real space returns.
             self.suppress_key(&load.key, bytes);
             self.apply_budget_pressure();
             return false;
         };
-        self.retained_bytes = self.retained_bytes.saturating_add(bytes);
+        if let Some(raster) = raster {
+            *self.raster_holders.entry(raster.id).or_default() += 1;
+        }
+        self.retained_bytes += additional;
         self.entries.push_back(Entry {
             key: load.key,
             resources,
             bytes,
+            raster,
             _image_holder: image_holder,
             budget,
             retry: retryable.then(|| RetryState {
@@ -694,8 +688,18 @@ impl ListContentCache {
     }
 
     fn remove_entry(&mut self, entry: Entry) {
-        self.retained_bytes = self.retained_bytes.saturating_sub(entry.bytes);
-        let resource_bytes = entry.bytes.saturating_sub(entry.key.retained_bytes());
+        let mut released = entry.bytes;
+        if let Some(raster) = entry.raster {
+            let holders = self.raster_holders.get_mut(&raster.id).unwrap();
+            *holders -= 1;
+            if *holders == 0 {
+                self.raster_holders.remove(&raster.id);
+            } else {
+                released -= raster.bytes;
+            }
+        }
+        self.retained_bytes -= released;
+        let resource_bytes = released.saturating_sub(entry.key.retained_bytes());
         let mut queued = false;
         for image in entry.resources.images_for_release() {
             let id = image.id();
@@ -1259,32 +1263,34 @@ mod tests {
     }
 
     #[test]
-    fn idle_owner_keeps_last_viewport_then_releases_everything() {
+    fn hiding_only_retires_items_outside_the_last_working_set() {
         let mut cache = isolated_cache();
         cache.advance(1);
-        insert(&mut cache, "a", ContentResources::default());
-        insert(&mut cache, "b", ContentResources::default());
-        cache.set_visible_items(["a"]);
-        cache.set_visible_items(std::iter::empty::<&str>());
+        insert(&mut cache, "old", ContentResources::default());
+        cache.set_visible_items(["visible", "near"]);
+        insert(&mut cache, "visible", resource(1, 128, 1024, 640));
+        insert(&mut cache, "near", resource(2, 128, 640, 480));
+        let warm_bytes = cache.entries.iter().skip(1).map(|entry| entry.bytes).sum::<usize>();
+        cache.set_visible_items([]);
         let start = Instant::now();
-        let has = |cache: &ListContentCache, id: &str| {
-            cache.get(1, id, &text(id), ContentMode::Standard, "#222222").is_some()
-        };
-
         assert!(!cache.reclaim_idle_at(start));
         assert_eq!(cache.next_idle_deadline(), Some(start + IDLE_TRIM_AFTER));
         assert!(!cache.reclaim_idle_at(start + IDLE_TRIM_AFTER - Duration::from_millis(1)));
-        assert!(has(&cache, "a") && has(&cache, "b"));
-
         assert!(cache.reclaim_idle_at(start + IDLE_TRIM_AFTER));
-        assert_eq!(cache.next_idle_deadline(), Some(start + IDLE_RELEASE_AFTER));
-        assert!(has(&cache, "a") && !has(&cache, "b"));
-        assert!(!cache.reclaim_idle_at(start + IDLE_TRIM_AFTER + Duration::from_secs(1)));
-
-        assert!(cache.reclaim_idle_at(start + IDLE_RELEASE_AFTER));
-        assert_eq!(cache.len(), 0);
-        assert_eq!(cache.retained_bytes(), 0);
         assert_eq!(cache.next_idle_deadline(), None);
+        assert!(!cache.reclaim_idle_at(start + Duration::from_secs(3600)));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.retained_bytes(), warm_bytes);
+        for _ in 0..2 {
+            cache.set_visible_items(["visible", "near"]);
+            for id in ["visible", "near"] {
+                assert!(cache.get(1, id, &text(id), ContentMode::Standard, "#222222").is_some());
+                assert!(cache.reserve(1, id, &text(id), ContentMode::Standard, "#222222").is_none());
+            }
+            cache.set_visible_items([]);
+            assert!(!cache.reclaim_idle_at(start + Duration::from_secs(7200)));
+            assert_eq!(cache.next_idle_deadline(), None);
+        }
     }
 
     #[test]
@@ -1295,7 +1301,7 @@ mod tests {
         cache.set_visible_items(std::iter::empty::<&str>());
         let start = Instant::now();
         assert!(!cache.reclaim_idle_at(start));
-        cache.set_visible_items(["a"]);
+        cache.set_visible_items(["b"]);
         assert_eq!(cache.next_idle_deadline(), None);
         cache.set_visible_items(std::iter::empty::<&str>());
         assert!(!cache.reclaim_idle_at(start + IDLE_TRIM_AFTER));
@@ -1313,7 +1319,7 @@ mod tests {
         let start = Instant::now();
         assert!(!cache.reclaim_idle_at(start));
         assert_eq!(cache.next_idle_deadline(), None);
-        assert!(!cache.finish_at(ticket, ContentResources::default(), true, false, start + IDLE_RELEASE_AFTER));
+        assert!(!cache.finish_at(ticket, ContentResources::default(), true, false, start + IDLE_TRIM_AFTER));
         assert_eq!(cache.next_idle_deadline(), None);
     }
 

@@ -20,22 +20,24 @@ enum Destination {
 }
 
 impl Geometry {
-    fn new(width: f32, height: f32, tokens: &DesignTokens) -> Self {
+    fn new(
+        width: f32,
+        height: f32,
+        button: gpui::Bounds<gpui::Pixels>,
+        tokens: &DesignTokens,
+    ) -> Self {
         let p = tokens.list_settings_popover;
-        let l = &tokens.layout;
-        // The trigger is immediately before the last (settings) footer button.
-        // Its center therefore remains stable when other footer actions change.
-        let anchor_x = width - l.content_padding_x - l.icon_button_size * 1.5 - l.chrome_button_gap;
-        let bottom =
-            l.content_padding_y + (l.footer_height + l.icon_button_size) / 2.0 + p.anchor_gap;
-        let panel_width = p.width.min((width - p.inset * 2.0).max(0.0));
-        let left = width - p.inset - panel_width;
+        let (left, panel_width) = popover_horizontal(width, button.right().into(), p.width, p.inset);
+        let bottom = height - f32::from(button.top()) + p.anchor_gap;
+        // Keep the tip on the button even when the card shifts at the left edge.
+        let center = f32::from(button.center().x) - left;
+        let clearance = p.radius + 4.0;
         Self {
             left,
             bottom,
             width: panel_width,
             height: p.height.min((height - bottom - p.inset).max(0.0)),
-            arrow_left: (anchor_x - left - 5.0).clamp(12.0, (panel_width - 22.0).max(12.0)),
+            arrow_left: center.clamp(clearance, (panel_width - clearance).max(clearance)) - 5.0,
         }
     }
 }
@@ -143,6 +145,7 @@ impl ClipboardPreview {
     pub(super) fn list_settings_panel(
         &self,
         form: Entity<SettingsForm>,
+        button: gpui::Bounds<gpui::Pixels>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -150,7 +153,7 @@ impl ClipboardPreview {
         let t = tokens.theme(self.dark);
         let p = tokens.list_settings_popover;
         let size = window.viewport_size();
-        let geometry = Geometry::new(size.width.into(), size.height.into(), &tokens);
+        let geometry = Geometry::new(size.width.into(), size.height.into(), button, &tokens);
         let hover = color(&t.neutral_active);
         let mut tabs = rsx! {
             <div h={px(p.tab_height - 1.0)} flex_1 min_w_0 flex items_center gap={px(20.0)} />
@@ -376,12 +379,17 @@ impl ClipboardPreview {
     #[cfg(debug_assertions)]
     pub(super) fn list_settings_diagnostics(&self, window: &Window, cx: &gpui::App) -> Value {
         let size = window.viewport_size();
+        let Some(button) = self.list_settings_anchor.bounds() else {
+            return json!({"open":false});
+        };
         let geometry = Geometry::new(
             size.width.into(),
             size.height.into(),
+            button,
             &self.clipboard_tokens(),
         );
         json!({"open":self.list_settings.is_some(), "page":if self.list_settings_appearance {"appearance"} else {"behavior"},
+            "button":{"right":f32::from(button.right()),"top":f32::from(button.top()),"centerX":f32::from(button.center().x)},
             "titleVisible":false,"left":geometry.left,"bottom":geometry.bottom,"width":geometry.width,"height":geometry.height,"arrowLeft":geometry.arrow_left,
             "form":self.list_settings.as_ref().map(|form| form.read(cx).list_settings_diagnostics(cx))})
     }
@@ -392,17 +400,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn popup_preserves_footer_gap_and_stays_inside_small_windows() {
+    fn popup_tracks_column_and_shared_footers_and_keeps_its_arrow_on_the_button() {
         let tokens = DesignTokens::from_json(crate::preview::TOKENS_JSON).unwrap();
-        for (width, height) in [
-            (420.0, 640.0),
-            (320.0, 420.0),
-            (300.0, 250.0),
-            (560.0, 720.0),
+        for (width, height, right, top, expected_left) in [
+            (900., 620., 417., 588., 81.), // split, footer in the left column
+            (560., 620., 247., 588., 12.), // card extends into the other column
+            (559., 620., 529., 591., 193.), // shared footer without column padding
+            (420., 640., 387., 608., 51.),
+            (300., 250., 267., 218., 12.),
         ] {
-            let geometry = Geometry::new(width, height, &tokens);
+            let button = gpui::Bounds::new(
+                point(px(right - 28.), px(top)),
+                gpui::size(px(28.), px(28.)),
+            );
+            let geometry = Geometry::new(width, height, button, &tokens);
             let p = tokens.list_settings_popover;
-            assert!((width - geometry.left - geometry.width - p.inset).abs() < 0.01);
+            assert_eq!(geometry.left, expected_left);
+            assert_eq!(geometry.left + geometry.arrow_left + 5., right - 14.);
+            assert!(geometry.left + geometry.width <= width - p.inset);
             assert!(
                 geometry.left >= p.inset && height - geometry.bottom - geometry.height >= p.inset
             );
@@ -411,12 +426,7 @@ mod tests {
                 geometry.height,
                 p.height.min(height - geometry.bottom - p.inset)
             );
-            assert_eq!(
-                geometry.bottom,
-                tokens.layout.content_padding_y
-                    + (tokens.layout.footer_height + tokens.layout.icon_button_size) / 2.0
-                    + p.anchor_gap
-            );
+            assert_eq!(height - geometry.bottom, top - p.anchor_gap);
         }
     }
 }

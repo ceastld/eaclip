@@ -2664,7 +2664,10 @@ mod tests {
             "children": [{
                 "id": "bar",
                 "title": "书签栏",
-                "children": [{ "id": "1", "title": "Quicker", "url": "https://getquicker.net" }]
+                "children": [{
+                    "id": "4", "title": "工作",
+                    "children": [{ "id": "5", "title": "Quicker", "url": "https://getquicker.net" }]
+                }]
             }]
         }]), None).unwrap();
         let ctx = MenuBuildContext {
@@ -2674,7 +2677,7 @@ mod tests {
         let mut registry = MenuRegistry::default();
         let session = registry.create_from_context("bookmarks", json!({}), &ctx);
         assert_eq!(session["root"]["status"], "Ready");
-        assert_eq!(session["root"]["items"][0]["title"], "书签栏");
+        assert_eq!(session["root"]["items"][0]["title"], "工作");
         assert_eq!(session["root"]["items"][0]["hasChildren"], true);
         assert_eq!(session["root"]["items"][0]["isEnabled"], true);
 

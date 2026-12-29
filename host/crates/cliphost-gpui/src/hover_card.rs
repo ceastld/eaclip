@@ -23,7 +23,7 @@ use crate::{
     crisp_svg::svg,
     hover::{CardAdmission, CardCommand, Content, FileCard, RichCard, RichPart},
     motion,
-    native_content::ContentImage,
+    native_content::{self, ContentImage, ContentImageHolderLease},
     platform,
     preview::DesignTokens,
     text_preview::{self, TextPreview, Token},
@@ -62,6 +62,45 @@ enum Slot<T> {
     Loading,
     Ready(T),
     Failed(String),
+}
+
+struct CardImage {
+    bitmap: ContentImage,
+    _lease: ContentImageHolderLease,
+}
+
+impl From<ContentImage> for CardImage {
+    fn from(bitmap: ContentImage) -> Self {
+        let lease = ContentImageHolderLease::new(vec![bitmap.image.clone()]);
+        Self { bitmap, _lease: lease }
+    }
+}
+
+impl CardImage {
+    fn render(&self, style: impl FnOnce(gpui::Img) -> gpui::Img) -> AnyElement {
+        let child = style(img(self.bitmap.source())).into_any_element();
+        native_content::render_content_image(&self.bitmap, child)
+    }
+}
+
+#[derive(Default)]
+struct CardCache {
+    // Warm switches can share in-flight loads. Only a real hide ends the
+    // cache lifetime, independently of the per-card animation epoch.
+    generation: u64,
+    images: HashMap<String, Slot<CardImage>>,
+    texts: HashMap<String, Slot<TextPreview>>,
+    sizes: HashMap<String, Option<u64>>,
+}
+
+impl CardCache {
+    fn retire(&mut self) {
+        *self = Self { generation: self.generation.wrapping_add(1), ..Self::default() };
+    }
+
+    fn for_load(&mut self, generation: u64) -> Option<&mut Self> {
+        (self.generation == generation).then_some(self)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -190,9 +229,7 @@ pub struct HoverCard {
     pending: Option<PendingShow>,
     focus: Option<usize>,
     focus_task: Option<Task<()>>,
-    images: HashMap<String, Slot<ContentImage>>,
-    texts: HashMap<String, Slot<TextPreview>>,
-    sizes: HashMap<String, Option<u64>>,
+    cache: CardCache,
     rich_scroll: ScrollHandle,
     list_scroll: ScrollHandle,
     text_scroll: ScrollHandle,
@@ -257,6 +294,7 @@ impl HoverCard {
             if matches!(command, CardCommand::Hide { .. }) {
                 return;
             }
+            native_content::ensure_image_retirement_scheduler(cx);
             let (host, tokens) = (host.clone(), tokens.clone());
             match cx.open_window(
                 WindowOptions {
@@ -309,9 +347,7 @@ impl HoverCard {
             pending: None,
             focus: None,
             focus_task: None,
-            images: HashMap::new(),
-            texts: HashMap::new(),
-            sizes: HashMap::new(),
+            cache: CardCache::default(),
             rich_scroll: ScrollHandle::new(),
             list_scroll: ScrollHandle::new(),
             text_scroll: ScrollHandle::new(),
@@ -450,8 +486,8 @@ impl HoverCard {
             self.focus = card.focus;
             if beside.is_some() {
                 for (_, path) in card.entries() {
-                    self.texts.remove(path);
-                    self.sizes.remove(path);
+                    self.cache.texts.remove(path);
+                    self.cache.sizes.remove(path);
                 }
             }
         }
@@ -506,6 +542,7 @@ impl HoverCard {
         self.visible = false;
         self.pending = None;
         self.content = None;
+        self.cache.retire();
         self.focus = None;
         self.focus_task = None;
         self.watch = None;
@@ -592,17 +629,18 @@ impl HoverCard {
             }
             _ => {}
         }
-        if self.images.len() > CACHE_LIMIT {
-            self.images.retain(|_, slot| matches!(slot, Slot::Loading));
+        if self.cache.images.len() > CACHE_LIMIT {
+            self.cache.images.retain(|_, slot| matches!(slot, Slot::Loading));
         }
-        if self.texts.len() > CACHE_LIMIT {
-            self.texts.clear();
+        if self.cache.texts.len() > CACHE_LIMIT {
+            self.cache.texts.clear();
         }
         for path in images {
             self.load_image(path, cx);
         }
-        let missing: Vec<_> = sizes.into_iter().filter(|path| !self.sizes.contains_key(path)).collect();
+        let missing: Vec<_> = sizes.into_iter().filter(|path| !self.cache.sizes.contains_key(path)).collect();
         if !missing.is_empty() {
+            let generation = self.cache.generation;
             cx.spawn(async move |this, cx| {
                 let measured = cx
                     .background_executor()
@@ -617,7 +655,8 @@ impl HoverCard {
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
-                    this.sizes.extend(measured);
+                    let Some(cache) = this.cache.for_load(generation) else { return };
+                    cache.sizes.extend(measured);
                     cx.notify();
                 });
             })
@@ -629,10 +668,11 @@ impl HoverCard {
     }
 
     fn load_image(&mut self, path: String, cx: &mut Context<Self>) {
-        if self.images.contains_key(&path) {
+        if self.cache.images.contains_key(&path) {
             return;
         }
-        self.images.insert(path.clone(), Slot::Loading);
+        let generation = self.cache.generation;
+        self.cache.images.insert(path.clone(), Slot::Loading);
         cx.spawn(async move |this, cx| {
             let source = path.clone();
             let loaded = cx
@@ -643,12 +683,13 @@ impl HoverCard {
                         return Err("Image too large".to_owned());
                     }
                     let bytes = std::fs::read(&source).map_err(|error| error.to_string())?;
-                    crate::native_content::list_image(bytes).ok_or_else(|| "Unsupported image".to_owned())
+                    native_content::list_image(bytes).ok_or_else(|| "Unsupported image".to_owned())
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.images.insert(path, match loaded {
-                    Ok(image) => Slot::Ready(image),
+                let Some(cache) = this.cache.for_load(generation) else { return };
+                cache.images.insert(path, match loaded {
+                    Ok(image) => Slot::Ready(image.into()),
                     Err(error) => Slot::Failed(error),
                 });
                 cx.notify();
@@ -662,10 +703,11 @@ impl HoverCard {
             self.load_image(path, cx);
             return;
         }
-        if !crate::hover::content::local_text_path(&path) || self.texts.contains_key(&path) {
+        if !crate::hover::content::local_text_path(&path) || self.cache.texts.contains_key(&path) {
             return;
         }
-        self.texts.insert(path.clone(), Slot::Loading);
+        let generation = self.cache.generation;
+        self.cache.texts.insert(path.clone(), Slot::Loading);
         cx.spawn(async move |this, cx| {
             let source = PathBuf::from(&path);
             let preview = cx
@@ -673,7 +715,8 @@ impl HoverCard {
                 .spawn(async move { text_preview::read_preview(&source) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.texts.insert(path, match preview {
+                let Some(cache) = this.cache.for_load(generation) else { return };
+                cache.texts.insert(path, match preview {
                     Ok(preview) => Slot::Ready(preview),
                     Err(error) => Slot::Failed(error),
                 });
@@ -837,17 +880,17 @@ impl HoverCard {
 
     fn image_block(&self, path: &str, max_width: f32, max_height: f32) -> AnyElement {
         let t = self.tokens.theme(self.dark);
-        match self.images.get(path) {
+        match self.cache.images.get(path) {
             Some(Slot::Ready(image)) => {
-                let ratio = (max_width / image.width.max(1.0)).min(max_height / image.height.max(1.0)).min(1.0);
+                let bitmap = &image.bitmap;
+                let ratio = (max_width / bitmap.width.max(1.0)).min(max_height / bitmap.height.max(1.0)).min(1.0);
                 // Scroll bodies would otherwise shrink the box and letterbox it.
-                img(gpui::ImageSource::Image(image.image.clone()))
+                image.render(|img| img
                     .flex_none()
-                    .w(px((image.width * ratio).max(1.0)))
-                    .h(px((image.height * ratio).max(1.0)))
+                    .w(px((bitmap.width * ratio).max(1.0)))
+                    .h(px((bitmap.height * ratio).max(1.0)))
                     .object_fit(gpui::ObjectFit::Contain)
-                    .rounded(px(4.0))
-                    .into_any_element()
+                    .rounded(px(4.0)))
             }
             Some(Slot::Failed(_)) => div()
                 .text_color(color(&t.text_muted))
@@ -880,19 +923,18 @@ impl HoverCard {
             let (index, path) = (*index, path.clone());
             let name = file_name(&path);
             let active = self.focus == Some(index);
-            let mut meta = self.sizes.get(&path).copied().flatten().map(format_size).unwrap_or_default();
+            let mut meta = self.cache.sizes.get(&path).copied().flatten().map(format_size).unwrap_or_default();
             if entries.len() == 1 {
                 // A single file row also shows where it lives.
                 let folder = folder_of(&path);
                 meta = if meta.is_empty() { folder } else { format!("{meta} · {folder}") };
             }
-            let thumb: AnyElement = match self.images.get(&path) {
-                Some(Slot::Ready(image)) => img(gpui::ImageSource::Image(image.image.clone()))
+            let thumb: AnyElement = match self.cache.images.get(&path) {
+                Some(Slot::Ready(image)) => image.render(|img| img
                     .w(px(36.0))
                     .h(px(26.0))
                     .object_fit(gpui::ObjectFit::Cover)
-                    .rounded(px(3.0))
-                    .into_any_element(),
+                    .rounded(px(3.0))),
                 _ => div()
                     .w(px(36.0))
                     .flex()
@@ -989,11 +1031,11 @@ impl HoverCard {
     fn file_preview(&self, path: &str, width: f32) -> gpui::Div {
         let t = self.tokens.theme(self.dark).clone();
         let name = file_name(path);
-        let size = self.sizes.get(path).copied().flatten().map(format_size);
+        let size = self.cache.sizes.get(path).copied().flatten().map(format_size);
         let mut panel = self.surface(width);
         if crate::hover::content::local_raster_path(path) {
-            let caption = match self.images.get(path) {
-                Some(Slot::Ready(image)) => format!("{} × {}{}", image.width as u32, image.height as u32,
+            let caption = match self.cache.images.get(path) {
+                Some(Slot::Ready(image)) => format!("{} × {}{}", image.bitmap.width as u32, image.bitmap.height as u32,
                     size.map(|size| format!(" · {size}")).unwrap_or_default()),
                 _ => size.unwrap_or_default(),
             };
@@ -1041,7 +1083,7 @@ impl HoverCard {
                 .child(div().flex_1().min_w_0().truncate().font_weight(gpui::FontWeight::MEDIUM).child(name.clone()))
                 .child(div().flex_none().text_size(px(10.5)).text_color(color(&t.text_muted)).child(label))
         };
-        match self.texts.get(path) {
+        match self.cache.texts.get(path) {
             Some(Slot::Ready(preview)) => {
                 let palette = syntax_palette(self.dark);
                 let highlights = text_preview::highlight(preview.language, &preview.lines);
@@ -1279,6 +1321,31 @@ fn window_visible(_: isize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hiding_card_releases_cached_images_and_rejects_late_loads_after_reopen() {
+        use crate::native_content::image_holders::image_has_holders;
+        let mut cache = CardCache::default();
+        let generation = cache.generation;
+        let path = "shared.png".to_string();
+        let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            11, 7, image::Rgba([103, 198, 77, 255]),
+        ));
+        let bitmap = native_content::display_image(&image, 11.0, 7.0, 7).unwrap();
+        let id = bitmap.image.id();
+        cache.images.insert(path.clone(), Slot::Loading);
+        cache.texts.insert("note.txt".into(), Slot::Loading);
+        cache.sizes.insert(path.clone(), Some(42));
+        // A row change while visible can reuse the load already in progress.
+        cache.for_load(generation).unwrap().images.insert(path.clone(), Slot::Ready(bitmap.into()));
+        assert!(image_has_holders(id));
+        cache.retire();
+        assert!(cache.images.is_empty() && cache.texts.is_empty() && cache.sizes.is_empty());
+        assert!(!image_has_holders(id));
+        cache.images.insert(path, Slot::Loading);
+        assert!(cache.for_load(generation).is_none(), "same path, different opening");
+        assert!(cache.for_load(cache.generation).is_some());
+    }
 
     #[test]
     fn card_prefers_the_right_side_and_puts_the_preview_outside() {

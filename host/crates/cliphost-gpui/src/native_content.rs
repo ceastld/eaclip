@@ -230,6 +230,19 @@ pub fn retain_content_images(resources: &ContentResources) -> ContentImageHolder
 }
 
 impl ContentResources {
+    // Match retained_bytes: the prepared BGRA frames and their atlas copy
+    // are shared. Keep distinct per-row keys, tokens and holder overhead.
+    fn single_raster_charge(&self) -> Option<budget::RasterCharge> {
+        if self.images.len() != 1 {
+            return None;
+        }
+        let render = self.images.values().next()?.as_ref()?.render.as_ref()?;
+        Some(budget::RasterCharge {
+            id: render.id,
+            bytes: render_image_bytes(render).saturating_mul(2),
+        })
+    }
+
     fn metadata_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             .saturating_add(
@@ -336,7 +349,7 @@ fn image_retained_bytes(image: &Image) -> usize {
 }
 
 /// A prepared raster is charged for its CPU frames plus one atlas copy.
-fn content_image_retained_bytes(image: &ContentImage) -> usize {
+pub(super) fn content_image_retained_bytes(image: &ContentImage) -> usize {
     match &image.render {
         Some(render) => image.image.bytes.capacity().saturating_add(64)
             .saturating_add(render_image_bytes(render).saturating_mul(2)),

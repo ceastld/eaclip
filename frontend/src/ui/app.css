@@ -16350,17 +16350,27 @@ html.has-window-background-image .lan-share-chat {
 }
 
 .lan-share-thread-title {
+  justify-content: space-between;
+  gap: 8px;
   min-height: 54px;
   padding: 7px 16px;
 }
 
 .lan-share-thread-title > div {
+  min-width: 0;
   gap: 4px;
 }
 
 .lan-share-thread-title strong {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   font-size: 13px;
   font-weight: 650;
+}
+
+.lan-share-thread-title > button {
+  flex: none;
 }
 
 .lan-share-thread-title span {
@@ -16392,9 +16402,103 @@ html.has-window-background-image .lan-share-chat {
 }
 
 .lan-share-message {
+  position: relative;
   width: fit-content;
   max-width: min(70%, 620px);
   margin-bottom: 12px;
+}
+
+.lan-share-message .lan-share-delete-one {
+  position: absolute;
+  top: 0;
+  left: 100%;
+  width: 30px;
+  height: 30px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  padding: 7px;
+}
+
+.lan-share-message.is-outgoing .lan-share-delete-one {
+  left: auto;
+  right: 100%;
+}
+
+.lan-share-message .lan-share-delete-one svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+
+@media (hover: hover) {
+  .lan-share-message:not(:hover, :focus-within) .lan-share-delete-one {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+.lan-share-message .lan-share-delete-one:hover:not(:disabled),
+.lan-share-selection button.danger {
+  color: var(--error-color);
+  border-color: color-mix(in srgb, var(--error-color) 30%, var(--border-primary));
+  background: color-mix(in srgb, var(--error-color) 7%, var(--surface-primary));
+}
+
+.lan-share-message.is-selecting {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  width: 100%;
+  max-width: none;
+  padding-left: 28px;
+  border-radius: 8px;
+}
+
+.lan-share-message.is-selecting.is-outgoing {
+  align-items: flex-end;
+}
+
+.lan-share-message.is-selecting .lan-share-bubble {
+  max-width: min(100%, 620px);
+}
+
+.lan-share-message.is-selected,
+.lan-share-message.is-selecting:hover {
+  background: color-mix(in srgb, var(--border-accent) 8%, transparent);
+}
+
+.lan-share-message-toggle {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+}
+
+.lan-share-message-toggle input {
+  width: 16px;
+  height: 16px;
+  margin-left: 5px;
+  accent-color: var(--border-accent);
+  cursor: pointer;
+}
+
+.lan-share-message-toggle input:focus-visible {
+  outline: 2px solid var(--border-accent);
+  outline-offset: 2px;
+}
+
+.lan-share-selection {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.lan-share-selection > span {
+  margin-right: auto;
 }
 
 .lan-share-message-meta {
