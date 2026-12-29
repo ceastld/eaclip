@@ -97,7 +97,8 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
                 ) || (cfg!(feature = "fusion")
                     && matches!(
                         key,
-                        "SplitLinesMaxCount"
+                        "RememberClipboardTab"
+                            | "SplitLinesMaxCount"
                             | "ImageMenuPin"
                             | "ImageMenuEdit"
                             | "ImageMenuAdjust"
@@ -432,6 +433,8 @@ mod tests {
         for key in [
             "FilterItems",
             "UsingNumberKeyToPaste",
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            "RememberClipboardTab",
             "ClearFilterWhileHide",
             "ClipListTabMode",
             "ClipListLayoutDensity",
@@ -523,6 +526,7 @@ mod tests {
             show_copy_message: true,
             copy_toast_placement: "topright".into(),
             using_number_key_to_paste: false,
+            remember_clipboard_tab: true,
             clear_filter_while_hide: true,
             split_lines_max_count: 30,
             do_not_remind_on_clear: true,
@@ -557,6 +561,8 @@ mod tests {
             ("ShowCopyMessage", json!(true)),
             ("CopyToastPlacement", json!("topright")),
             ("UsingNumberKeyToPaste", json!(false)),
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            ("RememberClipboardTab", json!(true)),
             ("ClearFilterWhileHide", json!(true)),
             #[cfg(feature = "fusion")]
             ("SplitLinesMaxCount", json!(30)),

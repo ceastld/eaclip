@@ -14,13 +14,26 @@ extern uint64_t ec_return_capture(void);
 extern void ec_return_clear(void);
 enum { ECShow = 1, ECRegion, ECPin, ECAnnotate, ECManage, ECRecord, ECStop, ECQuit,
        ECMultiscreen, ECGallery, ECQuickSave, ECFavorites,
-       ECQueueCopy, ECQueuePaste, ECQueueCancel, ECSettings, ECSearch, ECSavePreferences };
+       ECQueueCopy, ECQueuePaste, ECQueueCancel, ECSettings, ECSearch, ECSavePreferences, ECResume };
 static EaClipAction ecSend;
 static const OSType ecSignature = 0x4541434C; // EACL
-static EventHotKeyRef ecKeys[3];
+// Unlike an explicit menu command, the ordinary shortcut can reopen the
+// last tab. Leave the standard Paste and Match Style combination untouched.
+typedef struct {
+    UInt32 action, key, modifiers;
+    __unsafe_unretained NSString *chord;
+    EventHotKeyRef registration;
+} ECShortcut;
+static ECShortcut ecKeys[] = {
+    {ECResume,    kVK_ANSI_V, cmdKey | optionKey,              @"⌥⌘V"},
+    {ECFavorites, kVK_ANSI_V, cmdKey | optionKey | controlKey, @"⌃⌥⌘V"},
+    {ECRegion,    kVK_ANSI_S, cmdKey | optionKey,              @"⌥⌘S"},
+    {ECPin,       kVK_ANSI_P, cmdKey | optionKey,              @"⌥⌘P"},
+    {ECSearch,    kVK_ANSI_B, cmdKey | optionKey,              @"⌥⌘B"},
+};
+enum { ECKeyCount = sizeof(ecKeys) / sizeof(ecKeys[0]) };
 static EventHandlerRef ecHandler;
 static EventHotKeyRef ecNext;
-static EventHotKeyRef ecSearch;
 static uint64_t ecToken, ecDown;
 static int32_t ecReceiver;
 static void *ecHeldTarget;
@@ -28,7 +41,7 @@ static BOOL ecWorking;
 
 static void ecOpen(uint32_t action) {
     uint64_t token = 0;
-    if (action == ECShow || action == ECFavorites) token = ec_return_capture();
+    if (action == ECShow || action == ECFavorites || action == ECResume) token = ec_return_capture();
     else ec_return_clear();
     ecSend(action, token, NULL);
 }
@@ -68,6 +81,15 @@ static void ecQueueShortcut(void) {
     }
 }
 
+static OSStatus ecShortcutEvent(UInt32 action, BOOL pressed) {
+    for (int i = 0; i < ECKeyCount; ++i) {
+        if (ecKeys[i].action != action || !ecKeys[i].registration) continue;
+        if (pressed) ecOpen(action);
+        return noErr;
+    }
+    return eventNotHandledErr;
+}
+
 static OSStatus ecPressed(EventHandlerCallRef next, EventRef event, void *unused) {
     (void)next;
     (void)unused;
@@ -97,43 +119,43 @@ static OSStatus ecPressed(EventHandlerCallRef next, EventRef event, void *unused
         }
         return noErr;
     }
-    if (key.id == ECSearch && ecSearch) {
-        if (GetEventKind(event) == kEventHotKeyPressed) ecOpen(ECSearch);
-        return noErr;
-    }
-    if (key.id < ECShow || key.id > ECPin || !ecKeys[key.id-1]) return eventNotHandledErr;
-    if (GetEventKind(event) == kEventHotKeyPressed) ecOpen(key.id);
-    return noErr;
+    return ecShortcutEvent(key.id, GetEventKind(event) == kEventHotKeyPressed);
 }
 
 static void ecDisable(void) {
-    if (ecSearch) UnregisterEventHotKey(ecSearch);
-    ecSearch = NULL;
-    for (int i = 0; i < 3; i++) {
-        if (ecKeys[i]) UnregisterEventHotKey(ecKeys[i]);
-        ecKeys[i] = NULL;
+    for (int i = 0; i < ECKeyCount; i++) {
+        if (ecKeys[i].registration) UnregisterEventHotKey(ecKeys[i].registration);
+        ecKeys[i].registration = NULL;
     }
     if (ecHandler) RemoveEventHandler(ecHandler);
     ecHandler = NULL;
     ecQueueShortcut();
 }
 
+// Registration is independent so one busy chord cannot disable the others.
+static BOOL ecRegisterKeys(EventHotKeyRef (^registerKey)(ECShortcut)) {
+    BOOL any = NO;
+    for (int i = 0; i < ECKeyCount; i++) {
+        ecKeys[i].registration = registerKey(ecKeys[i]);
+        if (ecKeys[i].registration) any = YES;
+    }
+    return any;
+}
+
 static BOOL ecEnable(void) {
     EventTypeSpec types[] = {{kEventClassKeyboard,kEventHotKeyPressed},{kEventClassKeyboard,kEventHotKeyReleased}};
     if (InstallApplicationEventHandler(ecPressed, 2, types, NULL, &ecHandler) != noErr) return NO;
-    UInt32 codes[] = {kVK_ANSI_V, kVK_ANSI_S, kVK_ANSI_P};
-    for (int i = 0; i < 3; i++) {
-        EventHotKeyID hotkey = {ecSignature, (UInt32)i+1};
-        if (RegisterEventHotKey(codes[i], cmdKey | optionKey, hotkey,
-                                GetApplicationEventTarget(), 0, &ecKeys[i]) != noErr) {
-            ecDisable();
-            return NO;
-        }
+    BOOL any = ecRegisterKeys(^EventHotKeyRef(ECShortcut key) {
+        EventHotKeyID hotkey = {ecSignature, key.action};
+        EventHotKeyRef ref = NULL;
+        if (RegisterEventHotKey(key.key, key.modifiers, hotkey,
+                                GetApplicationEventTarget(), 0, &ref) != noErr) return NULL;
+        return ref;
+    });
+    if (!any) {
+        ecDisable();
+        return NO;
     }
-    // A busy search shortcut must not take the other three shortcuts away.
-    EventHotKeyID search = {ecSignature, ECSearch};
-    if (RegisterEventHotKey(kVK_ANSI_B, cmdKey | optionKey, search,
-                            GetApplicationEventTarget(), 0, &ecSearch) != noErr) ecSearch = NULL;
     ecQueueShortcut();
     return YES;
 }
@@ -142,7 +164,7 @@ static BOOL ecEnable(void) {
 @property(strong) NSStatusItem *item;
 @property BOOL chinese;
 @property(strong) NSMenuItem *queueCopy, *queuePaste, *queueCancel, *queueSeparator;
-@property(strong) NSMenuItem *search;
+@property(strong) NSArray<NSMenuItem *> *shortcutHints;
 @property NSUInteger next, total;
 @end
 
@@ -157,9 +179,21 @@ static BOOL ecEnable(void) {
         ecSend((uint32_t)sender.tag,token,target);
     } else ecOpen((uint32_t)sender.tag);
 }
+- (void)renderShortcuts {
+    for (int i = 0; i < ECKeyCount; ++i) {
+        ECShortcut key = ecKeys[i];
+        NSMenuItem *hint = self.shortcutHints[i];
+        NSString *suffix = ecHandler && !key.registration ?
+            (self.chinese ? @"（不可用）" : @" (unavailable)") : @"";
+        hint.title = [NSString stringWithFormat:@"%@    %@%@", key.chord, hint.representedObject, suffix];
+        if (key.action == ECSearch || key.action == ECFavorites) {
+            NSMenuItem *item = [self.item.menu itemWithTag:key.action];
+            item.title = key.registration ?
+                [NSString stringWithFormat:@"%@    %@", hint.representedObject, key.chord] : hint.representedObject;
+        }
+    }
+}
 - (void)renderQueue {
-    NSString *search = self.chinese ? @"搜索历史与收藏…" : @"Search History and Favorites…";
-    self.search.title = ecSearch ? [search stringByAppendingString:@"    ⌥⌘B"] : search;
     for (NSMenuItem *item in @[_queueCopy,_queuePaste,_queueCancel,_queueSeparator])
         item.hidden = !ecToken;
     _queueCopy.enabled = _queuePaste.enabled = !ecWorking;
@@ -183,6 +217,7 @@ static BOOL ecEnable(void) {
         [alert runModal];
     }
     sender.state = ecHandler ? NSControlStateValueOn : NSControlStateValueOff;
+    [self renderShortcuts];
     [self renderQueue];
 }
 - (void)quickCopy:(NSMenuItem *)sender {
@@ -244,12 +279,18 @@ static BOOL ecEnable(void) {
                 @"本次启用全局快捷键" : @"Enable Global Shortcuts for This Session"
                 action:@selector(toggleKeys:) keyEquivalent:@""];
             toggle.target = self;
-            for (NSUInteger i = 0; i < 3; i++) {
-                NSString *label = [NSString stringWithFormat:@"⌥⌘%@    %@", (@[@"V",@"S",@"P"])[i], titles[i]];
-                NSMenuItem *hint = [menu addItemWithTitle:label action:NULL keyEquivalent:@""];
+            NSMutableArray *hints = [NSMutableArray array];
+            for (int i = 0; i < ECKeyCount; i++) {
+                UInt32 action = ecKeys[i].action;
+                NSString *title = action == ECResume ? (self.chinese ? @"打开剪贴板" : @"Open Clipboard")
+                                                      : [menu itemWithTag:action].title;
+                NSMenuItem *hint = [menu addItemWithTitle:@"" action:NULL keyEquivalent:@""];
+                hint.representedObject = title;
                 hint.indentationLevel = 1;
                 hint.enabled = NO;
+                [hints addObject:hint];
             }
+            self.shortcutHints = hints;
             [menu addItem:NSMenuItem.separatorItem];
         }
         NSMenuItem *item = [menu addItemWithTitle:titles[tag-1] action:@selector(performItem:) keyEquivalent:@""];
@@ -260,9 +301,10 @@ static BOOL ecEnable(void) {
                 action:@selector(performItem:) keyEquivalent:@""];
             favorites.target = self;
             favorites.tag = ECFavorites;
-            _search = [menu addItemWithTitle:@"" action:@selector(performItem:) keyEquivalent:@""];
-            _search.target = self;
-            _search.tag = ECSearch;
+            NSMenuItem *search = [menu addItemWithTitle:self.chinese ? @"搜索历史与收藏…" : @"Search History and Favorites…"
+                action:@selector(performItem:) keyEquivalent:@""];
+            search.target = self;
+            search.tag = ECSearch;
             NSMenuItem *quickCopy = [menu addItemWithTitle:self.chinese ? @"便捷复制…" : @"Quick Copy…"
                 action:@selector(quickCopy:) keyEquivalent:@""];
             quickCopy.target = self;
@@ -298,6 +340,7 @@ static BOOL ecEnable(void) {
         }
     }
     self.item.menu = menu;
+    [self renderShortcuts];
     [self renderQueue];
 }
 @end
@@ -347,3 +390,56 @@ bool eaclip_macos_status_install(EaClipAction send, bool chinese) {
         return false;
     }
 }
+
+#ifdef EACLIP_STATUS_SMOKE
+#include <stdio.h>
+// No system hotkeys, live clipboard, windows or Accessibility objects.
+static UInt32 sent, sends, captures, clears;
+static uint64_t lastToken;
+static void receive(UInt32 action, uint64_t token, void *unused) {
+    sent = action;
+    lastToken = token;
+    sends++;
+}
+uint64_t ec_return_capture(void) { return ++captures; }
+void ec_return_clear(void) { clears++; }
+bool ec_return_enable(bool enabled) { return false; }
+void *eaclip_queue_snapshot(int32_t pid) { return NULL; }
+void eaclip_queue_release(void *snapshot) {}
+void ec_quick_interrupt(void) {}
+void ec_quick_copy(void) {}
+bool ec_quick_enable(bool enabled) { return false; }
+void ec_quick_queue_sync(uint64_t token, uint32_t next, uint32_t total, bool busy) {}
+
+int main(void) {
+    @autoreleasepool {
+        ecSend = receive;
+        if (ECResume != 19 || ECFavorites != 12 || ECShow != 1) return 1;
+        if (ecRegisterKeys(^EventHotKeyRef(ECShortcut key) { return NULL; })) return 2;
+        if (ecShortcutEvent(ECResume, YES) != eventNotHandledErr || sends || captures) return 3;
+        if (!ecRegisterKeys(^EventHotKeyRef(ECShortcut key) {
+            if (key.action != ECFavorites || key.key != kVK_ANSI_V ||
+                key.modifiers != (cmdKey | optionKey | controlKey)) return NULL;
+            return (EventHotKeyRef)&sent;
+        })) return 4;
+        if (ecShortcutEvent(ECResume, YES) != eventNotHandledErr || sends || captures) return 5;
+        if (ecShortcutEvent(ECFavorites, YES) != noErr || sent != ECFavorites || lastToken != 1) return 6;
+        if (ecShortcutEvent(ECFavorites, NO) != noErr || sends != 1 || captures != 1) return 7;
+        if (!ecRegisterKeys(^EventHotKeyRef(ECShortcut key) {
+            if (key.action == ECFavorites || key.modifiers != (cmdKey | optionKey)) return NULL;
+            return (EventHotKeyRef)&sent;
+        })) return 8;
+        if (ecShortcutEvent(ECFavorites, YES) != eventNotHandledErr || captures != 1) return 9;
+        if (ecShortcutEvent(ECResume, YES) != noErr || sent != ECResume || lastToken != 2) return 10;
+        ecOpen(ECShow);
+        if (sent != ECShow || lastToken != 3 || sends != 3 || clears) return 11;
+        for (NSNumber *tag in @[@(ECSearch), @(ECRegion), @(ECPin)]) {
+            if (ecShortcutEvent(tag.unsignedIntValue, YES) != noErr || lastToken != 0) return 12;
+        }
+        if (sends != 6 || clears != 3 || captures != 3) return 13;
+        if (ecShortcutEvent(ECQuit, YES) != eventNotHandledErr || sends != 6) return 14;
+        puts("History and Favorites passed independent shortcut and target checks.");
+    }
+    return 0;
+}
+#endif

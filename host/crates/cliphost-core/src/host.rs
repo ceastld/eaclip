@@ -74,6 +74,11 @@ mod history_ocr;
 #[cfg(target_os = "macos")]
 #[path = "macos_local_paths.rs"]
 mod macos_local_paths;
+#[cfg(target_os = "macos")]
+#[path = "macos_favorite_clipboard.rs"]
+mod macos_favorite_clipboard;
+#[cfg(target_os = "macos")]
+pub use macos_favorite_clipboard::MacClipboardFavorite;
 #[cfg(any(target_os = "macos", all(windows, test)))]
 #[path = "macos_fifo.rs"]
 mod macos_fifo;
@@ -342,6 +347,8 @@ type FusionShortcutValidator = fn(&str, &Value) -> Result<(), String>;
 
 struct HostInner {
     alinko: Option<crate::alinko::Account>,
+    #[cfg(target_os = "macos")]
+    macos_isolated_core: bool,
     file_history: Arc<Mutex<crate::file_history::VisibleFileHistory>>,
     input_companions: input_companion_cache::InputCompanionCache,
     input_can_tuck: bool,
@@ -1562,6 +1569,8 @@ impl HostState {
             search_pages: Arc::new(Mutex::new(None)),
             inner: Arc::new(host_lock::HostLock::new(HostInner {
                 alinko: None,
+                #[cfg(target_os = "macos")]
+                macos_isolated_core: isolated_core,
                 input_companions: input_companion_cache::InputCompanionCache::default(),
                 input_can_tuck: false,
                 input_menu_cleanup: Vec::new(),
@@ -13159,16 +13168,25 @@ impl HostState {
         push_chrome(&mut inner, ChromeCommand::PushWindowState);
     }
 
+    // Remember only the primary tab. Replaying a full route could reopen a
+    // collection draft, select an old item or steal focus from the paste target.
+    fn reopen_favorites(enabled: bool, route: &str) -> bool {
+        enabled && route.strip_prefix("/favorites")
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(['/', '?', '#']))
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub fn native_clipboard_reopens_favorites(&self) -> bool {
+        let inner = self.inner.lock();
+        Self::reopen_favorites(inner.config.remember_clipboard_tab, &inner.ui.clipboard_route)
+    }
+
     /// C# `ClipWindowManager.ResolveWebRouteForTabType` + `AppendToolbarFocusQuery`.
     /// `focusSearch` is on when the verb asked for it, or when no-focus mode is off.
     fn queue_clip_window_nav(&self, tab: &str, focus_search: bool) {
         let mut inner = self.inner.lock();
-        // Remember only the primary tab. Replaying a full route could reopen a
-        // collection draft, select an old item or steal focus from the paste target.
-        let tab = if inner.config.remember_clipboard_tab
-            && (tab.is_empty() || tab.eq_ignore_ascii_case("none"))
-            && inner.ui.clipboard_route.strip_prefix("/favorites")
-                .is_some_and(|tail| tail.is_empty() || tail.starts_with(['/', '?', '#']))
+        let tab = if (tab.is_empty() || tab.eq_ignore_ascii_case("none"))
+            && Self::reopen_favorites(inner.config.remember_clipboard_tab, &inner.ui.clipboard_route)
         {
             "favor"
         } else {

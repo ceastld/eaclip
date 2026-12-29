@@ -43,7 +43,29 @@ fn add_return_actions(actions: &mut Vec<ItemAction>, mode: Option<Mode>) {
         if mode == Mode::WithPlainText {
             actions.push(ItemAction::PastePlainTo);
         }
+        if actions.contains(&ItemAction::CopyReversed) {
+            actions.push(ItemAction::PasteReversedTo);
+        }
     }
+}
+
+// Keep the original order for the menu's selection and generation checks.
+// Only transform the records passed to the one-shot paste request.
+fn paste_selection(mut ids: Vec<String>, mode: Mode, action: ItemAction) -> Option<Selection> {
+    if !(1..=50).contains(&ids.len()) {
+        return None;
+    }
+    match action {
+        ItemAction::PasteReversedTo if ids.len() > 1 => ids.reverse(),
+        ItemAction::PastePlainTo if mode == Mode::WithPlainText => {}
+        ItemAction::PasteTo => {}
+        _ => return None,
+    }
+    Some(Selection {
+        ids,
+        favorite: false,
+        mode,
+    })
 }
 
 fn menu_actions(rows: &[(&str, bool)], favorite: bool) -> Vec<ItemAction> {
@@ -622,14 +644,14 @@ impl ClipboardPreview {
                     return;
                 };
                 match action {
-                    ItemAction::PasteTo | ItemAction::PastePlainTo => {
+                    ItemAction::PasteTo
+                    | ItemAction::PastePlainTo
+                    | ItemAction::PasteReversedTo => {
                         let (Some(target), Some(mode)) = (target, item.return_mode) else {
                             return;
                         };
-                        let selection = Selection {
-                            ids: item.ids,
-                            favorite: false,
-                            mode,
+                        let Some(selection) = paste_selection(item.ids, mode, action) else {
+                            return;
                         };
                         if let Err(error) =
                             selection.paste(host, target, action == ItemAction::PastePlainTo, cx)
@@ -954,6 +976,35 @@ mod tests {
             let mut actions = vec![Copy];
             add_return_actions(&mut actions, mode);
             assert_eq!(actions, expected);
+        }
+    }
+
+    #[test]
+    fn macos_return_reverse_requires_multiple_rows_and_a_live_target() {
+        use ItemAction::*;
+        let text = ("TextClipItem", false);
+        let image = ("ImageClipItem", false);
+        for (rows, mode, allowed) in [
+            (vec![text], Some(Mode::WithPlainText), false),
+            (vec![text, image], None, false),
+            (vec![text, image], Some(Mode::Original), true),
+            (vec![text; 50], Some(Mode::WithPlainText), true),
+        ] {
+            let mut actions = menu_actions(&rows, false);
+            add_return_actions(&mut actions, mode);
+            assert_eq!(actions.contains(&PasteReversedTo), allowed);
+        }
+        let original = vec!["b".into(), "c".into(), "a".into()];
+        let paste = |action| paste_selection(original.clone(), Mode::Original, action);
+        let reversed = paste(PasteReversedTo).unwrap();
+        assert_eq!(reversed.ids, ["a", "c", "b"]);
+        assert!(!reversed.favorite);
+        assert_eq!(paste(PasteTo).unwrap().ids, original);
+        assert!(paste(PastePlainTo).is_none());
+        assert!(paste(CopyReversed).is_none());
+        for count in [0, 1, 51] {
+            let ids = (0..count).map(|i| i.to_string()).collect();
+            assert!(paste_selection(ids, Mode::WithPlainText, PasteReversedTo).is_none());
         }
     }
 

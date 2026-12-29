@@ -49,12 +49,12 @@ unsafe extern "C" {
     fn rustshot_macos_pin_session(command: i32, root: *const u8, len: usize) -> i32;
     fn rustshot_macos_pin_busy() -> bool;
     fn rustshot_macos_pin_menu(
-        actions: u32,
-        submenu: u32,
+        actions: u64,
+        submenu: u64,
         target: *const u8,
         target_len: usize,
         context: *mut std::ffi::c_void,
-        reply: extern "C" fn(*mut std::ffi::c_void, u32),
+        reply: extern "C" fn(*mut std::ffi::c_void, u64),
     ) -> bool;
     #[cfg(test)]
     fn rustshot_macos_pin_test_geometry() -> bool;
@@ -233,7 +233,7 @@ pub fn clear_session(root: &Path) -> Result<(), PinError> {
 }
 
 // Bit values are also the native menu tags in macos_pin.m.
-#[repr(u32)]
+#[repr(u64)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ItemAction {
     Copy = 1,
@@ -268,6 +268,15 @@ pub enum ItemAction {
     TextTools = 536870912,
     PasteTo = 1 << 30,
     PastePlainTo = 1 << 31,
+    PasteReversedTo = 1 << 32,
+}
+
+fn menu_mask(actions: &[ItemAction]) -> u64 {
+    actions.iter().fold(0, |mask, &choice| mask | choice as u64)
+}
+
+fn menu_choice(actions: &[ItemAction], tag: u64) -> Option<ItemAction> {
+    actions.iter().copied().find(|&choice| choice as u64 == tag)
 }
 
 /// The host retains the original list lease until a choice or cancellation.
@@ -310,18 +319,16 @@ pub fn item_menu_with_target<F>(
 {
     extern "C" fn complete<F: FnOnce(Option<ItemAction>)>(
         context: *mut std::ffi::c_void,
-        tag: u32,
+        tag: u64,
     ) {
         // AppKit returns the exact pointer once, including cancellation.
         let (choices, callback) = *unsafe { Box::from_raw(context.cast::<(Vec<ItemAction>, F)>()) };
-        let action = choices.into_iter().find(|choice| *choice as u32 == tag);
+        let action = menu_choice(&choices, tag);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(action)));
     }
-    let mask = actions
-        .iter()
-        .fold(0u32, |mask, choice| mask | *choice as u32);
+    let mask = menu_mask(actions);
     let context = Box::into_raw(Box::new((actions.to_vec(), on_select))).cast();
-    let tools = submenu.iter().fold(0u32, |m, choice| m | *choice as u32);
+    let tools = menu_mask(submenu);
     let target = target.unwrap_or_default();
     if !unsafe {
         rustshot_macos_pin_menu(
@@ -341,6 +348,19 @@ pub fn item_menu_with_target<F>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_pin_menu_requires_a_single_allowed_tag_including_reverse_paste() {
+        use ItemAction::*;
+        let choices = [Copy, PasteTo, PastePlainTo, PasteReversedTo];
+        let reverse = 1u64 << 32;
+        assert_eq!(menu_mask(&choices), 0x1_c000_0001);
+        assert_eq!(menu_choice(&choices, reverse), Some(PasteReversedTo));
+        assert_eq!(menu_choice(&choices[..3], reverse), None);
+        assert_eq!(menu_choice(&choices, reverse | 1), None);
+        assert_eq!(menu_choice(&choices, 0), None);
+        assert_eq!(menu_choice(&choices, 1 << 31), Some(PastePlainTo));
+    }
 
     #[test]
     fn macos_pin_reopen_is_single_use_and_keeps_layout_on_failed_restore() {

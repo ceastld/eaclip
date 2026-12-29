@@ -245,10 +245,44 @@ fn native_navigation_restores_hidden_or_folded_clipboard_without_stealing_focus(
 }
 
 #[test]
+fn macos_reopen_resolves_only_the_primary_tab_for_this_session() {
+    crate::clipboard::force_headless(true);
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_data_root(dir.path().join("data"));
+    let host = HostState::open(paths.clone(), 28965).unwrap();
+    let report = |route: &str| {
+        host.chrome_web_action(&json!({
+            "kind": "clipboardHostChrome", "sourceHostWindow": "clipboard", "route": route
+        }));
+    };
+    report("/favorites");
+    assert!(!host.native_clipboard_reopens_favorites());
+    host.settings_form_update(&json!({
+        "configId": "clip", "values": { "RememberClipboardTab": true }
+    })).unwrap();
+    for route in ["/clipboard", "/favorites-other", "/quick-edit?from=/favorites"] {
+        report(route);
+        assert!(!host.native_clipboard_reopens_favorites(), "{route}");
+    }
+    for route in ["/favorites/new?draftId=old", "/favorites#folder", "/favorites?itemId=a"] {
+        report(route);
+        assert!(host.native_clipboard_reopens_favorites(), "{route}");
+    }
+    drop(host);
+    let host = HostState::open(paths, 28965).unwrap();
+    assert!(!host.native_clipboard_reopens_favorites());
+    host.chrome_web_action(&json!({"kind":"clipboardHostChrome", "route":"/favorites"}));
+    assert!(host.native_clipboard_reopens_favorites());
+}
+
+#[test]
 fn remember_clipboard_tab_applies_to_show_and_toggle_without_replaying_navigation() {
     crate::clipboard::force_headless(true);
     let dir = tempdir().unwrap();
     let host = HostState::open(AppPaths::from_data_root(dir.path().join("data")), 28965).unwrap();
+    // The first cases exercise no-focus mode. macOS starts in focus mode.
+    // Both modes are tested explicitly below regardless of the OS default.
+    host.inner.lock().config.enable_no_focus_mode = true;
     let report_route = |route: &str| {
         host.chrome_web_action(&json!({
             "kind": "clipboardHostChrome", "sourceHostWindow": "clipboard", "route": route
@@ -306,7 +340,8 @@ fn remember_clipboard_tab_persists_the_preference_but_starts_on_history() {
         .find(|field| field["key"] == "RememberClipboardTab").unwrap();
     assert_eq!(field["value"], true);
     host.execute_verb("clip show").unwrap();
-    assert_eq!(host.take_pending_nav("clipboard").as_deref(), Some("/clipboard"));
+    let initial = if cfg!(target_os = "macos") { "/clipboard?focusSearch=1" } else { "/clipboard" };
+    assert_eq!(host.take_pending_nav("clipboard").as_deref(), Some(initial));
 }
 
 #[test]

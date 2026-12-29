@@ -3,9 +3,11 @@
 #import "macos_quick_save.h"
 #import "macos_local_file.h"
 #import <ImageIO/ImageIO.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 extern void rustshot_gallery_saved_if_current(NSURL *, uint64_t, uint64_t);
 
@@ -26,11 +28,12 @@ extern bool rustshot_quick_save_name(const uint8_t *, size_t, uint32_t, uint32_t
 @implementation RSQOptions
 @end
 
-@class RSQPanel;
+@class RSQPanel, RSQSaveAs;
 static NSString *const rsqConfig = @"RustShotQuickSave.json";
 static NSString *rsqRoot, *rsqDefault;
 static RSQOptions *rsqSettings;
 static RSQPanel *rsqPanel;
+static RSQSaveAs *rsqActiveSave;
 static BOOL rsqChoosing, rsqUpdating;
 static NSInteger rsqRevision;
 
@@ -198,6 +201,7 @@ static BOOL rsqOpaque(CGImageRef image) {
     CGContextRef mask = CGBitmapContextCreate(NULL,w,h,8,0,NULL,kCGImageAlphaOnly);
     if (!mask) return NO;
     @try {
+        CGContextClearRect(mask,CGRectMake(0,0,w,h));
         CGContextSetBlendMode(mask,kCGBlendModeCopy);
         CGContextSetInterpolationQuality(mask,kCGInterpolationNone);
         CGContextDrawImage(mask,CGRectMake(0,0,w,h),image);
@@ -211,8 +215,77 @@ static BOOL rsqOpaque(CGImageRef image) {
     } @finally { CGContextRelease(mask); }
 }
 
-static NSData *rsqEncode(NSData *png, RSQOptions *o, RSQMoment moment, NSString **name) {
-    if (!png.length || !o.directory) return nil;
+// A save panel keeps at most one verified source and one output. PNG uses
+// its original bytes. Only a proven opaque 8-bit raster can be re-encoded.
+@interface RSQSource : NSObject
+@property(strong) NSData *png;
+@property(strong) id opaqueImage;
+@property NSUInteger width, height;
+@end
+@implementation RSQSource
+@end
+
+static uint32_t rsqExifNumber(const uint8_t *bytes, size_t count, BOOL little) {
+    uint32_t result = 0;
+    for (size_t i = 0; i < count; ++i)
+        result = (result << 8) | bytes[little ? count - 1 - i : i];
+    return result;
+}
+
+// A PNG eXIf chunk can contain only resolution or color metadata. When
+// ImageIO reports no orientation, check just the primary TIFF directory.
+// Do not follow offsets to other images or guess a missing transform.
+static BOOL rsqExifIsUpright(const uint8_t *data, size_t length) {
+    if (length >= 6 && !memcmp(data,"Exif\0\0",6)) { data += 6; length -= 6; }
+    if (length < 8) return NO;
+    BOOL little = !memcmp(data,"II",2);
+    if ((!little && memcmp(data,"MM",2)) || rsqExifNumber(data+2,2,little) != 42) return NO;
+    size_t start = rsqExifNumber(data+4,4,little);
+    if (start < 8 || start > length - 2) return NO;
+    size_t count = rsqExifNumber(data+start,2,little);
+    if (count > (length - start - 2) / 12) return NO;
+    for (size_t i = 0; i < count; ++i) {
+        const uint8_t *entry = data + start + 2 + i * 12;
+        if (rsqExifNumber(entry,2,little) != 0x0112) continue;
+        if (rsqExifNumber(entry+2,2,little) != 3 || rsqExifNumber(entry+4,4,little) != 1 ||
+            rsqExifNumber(entry+8,2,little) != 1) return NO;
+    }
+    return YES;
+}
+
+static NSUInteger rsqPNGOrientation(NSData *png, NSDictionary *props) {
+    NSNumber *tag = props[(__bridge NSString *)kCGImagePropertyOrientation];
+    if (tag) {
+        if (![tag isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)tag) == CFBooleanGetTypeID() ||
+            tag.integerValue < 1 || tag.integerValue > 8 || tag.doubleValue != tag.integerValue) return 0;
+        return tag.unsignedIntegerValue;
+    }
+    const uint8_t *bytes = png.bytes;
+    for (NSUInteger offset = 8; offset + 12 <= png.length;) {
+        const uint8_t *chunk = bytes + offset;
+        NSUInteger length = rsqExifNumber(chunk,4,NO);
+        if (length > png.length - offset - 12) return 0;
+        if (!memcmp(chunk + 4,"eXIf",4) && !rsqExifIsUpright(chunk+8,length)) return 0;
+        if (!memcmp(chunk + 4,"IEND",4)) return 1;
+        offset += length + 12;
+    }
+    return 0;
+}
+
+// ImageIO's metadata dictionary need not report a depth for a PNG. The
+// mandatory IHDR has the original bit depth even for a downsampled decode.
+static BOOL rsqSupportedDepth(NSData *png) {
+    if (png.length < 33) return NO;
+    const uint8_t *header = png.bytes;
+    if (memcmp(header,"\x89PNG\r\n\x1a\n",8) || memcmp(header+12,"IHDR",4)) return NO;
+    switch (header[24]) {
+        case 1: case 2: case 4: case 8: return YES;
+        default: return NO;
+    }
+}
+
+static RSQSource *rsqSource(NSData *png, BOOL checkOpacity) {
+    if (!png.length) return nil;
     CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)png,NULL);
     if (!src) return nil;
     @try {
@@ -223,29 +296,63 @@ static NSData *rsqEncode(NSData *png, RSQOptions *o, RSQMoment moment, NSString 
         NSUInteger w = [props[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedIntegerValue];
         NSUInteger h = [props[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedIntegerValue];
         if (!w || !h || w > 32768 || h > 32768 || w > 40000000 / h) return nil;
-        if (o.jpeg && [props[(__bridge NSString *)kCGImagePropertyDepth] unsignedIntegerValue] <= 8) {
-            __attribute__((objc_precise_lifetime)) id pixels = CFBridgingRelease(CGImageSourceCreateImageAtIndex(src,0,NULL));
-            CGImageRef image = (__bridge CGImageRef)pixels;
-            if (!image || CGImageGetWidth(image) != w || CGImageGetHeight(image) != h) return nil;
-            if (rsqOpaque(image)) {
-                *name = rsqName(o.pattern,w,h,moment,YES,NULL);
-                if (!*name) return nil;
-                NSMutableData *jpeg = [NSMutableData data];
-                CGImageDestinationRef dest = CGImageDestinationCreateWithData(
-                    (__bridge CFMutableDataRef)jpeg,CFSTR("public.jpeg"),1,NULL);
-                if (!dest) return nil;
+        RSQSource *source = [RSQSource new];
+        source.png = png;
+        NSUInteger orientation = rsqPNGOrientation(png,props);
+        source.width = orientation >= 5 ? h : w;
+        source.height = orientation >= 5 ? w : h;
+        if (checkOpacity && orientation && rsqSupportedDepth(png)) {
+            // Match the pin's full-size display transform, including mirrors.
+            // JPEG gets already-oriented pixels and no orientation metadata.
+            NSDictionary *options = @{
+                (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways:@YES,
+                (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform:@YES,
+                (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize:@(MAX(w,h)),
+                (__bridge NSString *)kCGImageSourceShouldCacheImmediately:@YES
+            };
+            CGImageRef image = orientation == 1 ? CGImageSourceCreateImageAtIndex(src,0,(__bridge CFDictionaryRef)options) :
+                CGImageSourceCreateThumbnailAtIndex(src,0,(__bridge CFDictionaryRef)options);
+            if (image) {
                 @try {
-                    NSDictionary *options = @{
-                        (__bridge NSString *)kCGImageDestinationLossyCompressionQuality:@(o.quality/100.0)
-                    };
-                    CGImageDestinationAddImage(dest,image,(__bridge CFDictionaryRef)options);
-                    return CGImageDestinationFinalize(dest) && jpeg.length ? jpeg : nil;
-                } @finally { CFRelease(dest); }
+                    CGImageAlphaInfo alpha = CGImageGetAlphaInfo(image);
+                    BOOL missingAlpha = [props[(__bridge NSString *)kCGImagePropertyHasAlpha] boolValue] &&
+                        (alpha == kCGImageAlphaNone || alpha == kCGImageAlphaNoneSkipFirst ||
+                         alpha == kCGImageAlphaNoneSkipLast);
+                    if (!missingAlpha && CGImageGetWidth(image) == source.width &&
+                        CGImageGetHeight(image) == source.height &&
+                        CGImageGetBitsPerComponent(image) <= 8 && rsqOpaque(image) &&
+                        CGImageSourceGetStatus(src) == kCGImageStatusComplete)
+                        source.opaqueImage = (__bridge id)image;
+                } @finally { CGImageRelease(image); }
             }
         }
-        *name = rsqName(o.pattern,w,h,moment,NO,NULL);
-        return *name ? png : nil;
+        return source;
     } @finally { CFRelease(src); }
+}
+
+static NSData *rsqJPEG(RSQSource *source, NSInteger quality) {
+    if (!source.opaqueImage || quality < 1 || quality > 100) return nil;
+    NSMutableData *jpeg = [NSMutableData data];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData(
+        (__bridge CFMutableDataRef)jpeg,CFSTR("public.jpeg"),1,NULL);
+    if (!dest) return nil;
+    @try {
+        NSDictionary *options = @{
+            (__bridge NSString *)kCGImageDestinationLossyCompressionQuality:@(quality/100.0)
+        };
+        CGImageDestinationAddImage(dest,(__bridge CGImageRef)source.opaqueImage,(__bridge CFDictionaryRef)options);
+        return CGImageDestinationFinalize(dest) && jpeg.length ? jpeg : nil;
+    } @finally { CFRelease(dest); }
+}
+
+static NSData *rsqEncode(NSData *png, RSQOptions *o, RSQMoment moment, NSString **name) {
+    if (!o.directory) return nil;
+    RSQSource *source = rsqSource(png,o.jpeg);
+    if (!source) return nil;
+    BOOL jpeg = o.jpeg && source.opaqueImage;
+    *name = rsqName(o.pattern,source.width,source.height,moment,jpeg,NULL);
+    if (!*name) return nil;
+    return jpeg ? rsqJPEG(source,o.quality) : png;
 }
 
 static BOOL rsqSame(int fd, struct stat expected) {
@@ -256,9 +363,8 @@ static BOOL rsqSame(int fd, struct stat expected) {
     return ok;
 }
 
-// NSData's atomic Save As does not expose its temporary file descriptor.
-// Verify the bytes once off the main thread, then let the gallery validate
-// the device and inode again when its catalog queue reaches this file.
+// Verify the bytes off the main thread. The gallery checks device and inode
+// again when its catalog queue reaches this file.
 static BOOL rsqMatchSaved(NSURL *url, NSData *data, struct stat *output) {
     if (!url.isFileURL || !data.length) return NO;
     int fd = gLocal(url.path,NO);
@@ -280,14 +386,6 @@ static BOOL rsqMatchSaved(NSURL *url, NSData *data, struct stat *output) {
         *output = info;
         return YES;
     } @finally { close(fd); }
-}
-
-void rsqIndexSaved(NSURL *url, NSData *expected) {
-    struct stat info;
-    if (!rsqMatchSaved(url,expected,&info)) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (rsqKeepHistory()) rustshot_gallery_saved_if_current(url,info.st_dev,info.st_ino);
-    });
 }
 
 static NSURL *rsqWrite(NSData *png, RSQOptions *o, BOOL createDefault, RSQMoment moment, struct stat *output) {
@@ -327,11 +425,12 @@ static NSURL *rsqWrite(NSData *png, RSQOptions *o, BOOL createDefault, RSQMoment
     }
 }
 
-BOOL rsqBusy(void) { return rsqChoosing || rsqUpdating || rsqPanel != nil; }
+static BOOL rsqPreferencesBusy(void) { return rsqChoosing || rsqUpdating || rsqPanel != nil; }
+BOOL rsqBusy(void) { return rsqPreferencesBusy() || rsqActiveSave != nil; }
 // A non-nil sentinel keeps the drag-to-save interaction recoverable even with
 // broken preferences. rsqEncode won't write until the user repairs the folder.
 RSQOptions *rsqCurrent(void) { return rsqSettings ?: [RSQOptions new]; }
-BOOL rsqKeepHistory(void) { return !rsqRoot || rsqSettings.history; }
+static BOOL rsqKeepHistory(void) { return !rsqRoot || rsqSettings.history; }
 
 NSString *rsqQuickTitle(RSQOptions *o, BOOL showPath) {
     NSString *format = o.jpeg ? rsqText(@"JPEG（透明图用 PNG）",@"JPEG (PNG for transparency)") : @"PNG";
@@ -339,14 +438,18 @@ NSString *rsqQuickTitle(RSQOptions *o, BOOL showPath) {
     return showPath && o.directory ? [title stringByAppendingFormat:@"\n%@",o.directory] : title;
 }
 
-void rsqSavePNG(NSData *png, RSQOptions *options, void (^completion)(NSURL *, NSString *)) {
-    BOOL create = [options.directory isEqual:rsqDefault];
-    RSQMoment now = rsqMoment(NSDate.date);
-    // Bound simultaneous JPEG decodes across independent pins and the editor.
+// Bound simultaneous decodes and JPEG encodes across pins and the editor.
+static dispatch_queue_t rsqOutputQueue(void) {
     static dispatch_queue_t queue;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ queue = dispatch_queue_create("cc.alinko.rustshot.quick-save",DISPATCH_QUEUE_SERIAL); });
-    dispatch_async(queue, ^{
+    return queue;
+}
+
+void rsqSavePNG(NSData *png, RSQOptions *options, void (^completion)(NSURL *, NSString *)) {
+    BOOL create = [options.directory isEqual:rsqDefault];
+    RSQMoment now = rsqMoment(NSDate.date);
+    dispatch_async(rsqOutputQueue(), ^{
         @autoreleasepool {
             NSURL *url = nil;
             struct stat output = {0};
@@ -447,21 +550,366 @@ int rustshot_quick_save_choose(void) {
     }
 }
 
-NSButton *rsqRememberOption(NSSavePanel *panel) {
-    if (!rsqSettings || rsqBusy()) return nil;
-    NSButton *box = [NSButton checkboxWithTitle:rsqText(@"设为快速保存目录", @"Use as quick save folder")
-                                        target:nil action:nil];
-    box.state = NSControlStateValueOn;
-    box.tag = rsqRevision;
-    [box sizeToFit];
-    panel.accessoryView = box;
-    return box;
+// One-off saves use the selected leaf verbatim. Never silently overwrite an
+// existing entry, even if Finder or another save races the confirmation.
+static BOOL rsqImageExtension(NSString *extension, BOOL jpeg) {
+    NSString *ext = extension.lowercaseString;
+    return jpeg ? [ext isEqual:@"jpg"] || [ext isEqual:@"jpeg"] : [ext isEqual:@"png"];
 }
 
-void rsqRememberIfChecked(NSButton *option, NSURL *saved) {
-    // An older panel must not override a newer explicit folder choice.
-    if (option.state == NSControlStateValueOn && option.tag == rsqRevision && saved.isFileURL)
-        rsqRemember(saved.URLByDeletingLastPathComponent.path);
+static NSString *rsqChangeExtension(NSString *name, BOOL jpeg) {
+    NSString *stem = name;
+    while (rsqImageExtension(stem.pathExtension,YES) || rsqImageExtension(stem.pathExtension,NO))
+        stem = stem.stringByDeletingPathExtension;
+    if (!stem.length) return @"";
+    return [stem stringByAppendingPathExtension:jpeg ? @"jpg" : @"png"];
+}
+
+static NSString *rsqAsError(void) {
+    return rsqText(@"无法保存，请选择可写的本地文件夹和新文件名。",
+                   @"Choose a writable local folder and a new file name.");
+}
+
+static NSString *rsqExists(void) {
+    return rsqText(@"文件已存在，请改用新文件名。",@"The file already exists. Choose a new name.");
+}
+
+static NSString *rsqTarget(NSURL *url, BOOL jpeg, struct stat *parent) {
+    if (!url.isFileURL || url.host.length || !gPathOK(url.path)) return rsqAsError();
+    NSString *name = url.lastPathComponent;
+    NSString *prior = name.stringByDeletingPathExtension.pathExtension;
+    if (!rsqImageExtension(name.pathExtension,jpeg) || rsqImageExtension(prior,!jpeg))
+        return jpeg ? rsqText(@"请使用 .jpg 或 .jpeg 扩展名。",@"Use a .jpg or .jpeg extension.") :
+                      rsqText(@"请使用 .png 扩展名。",@"Use a .png extension.");
+    int dir = gLocal(url.URLByDeletingLastPathComponent.path,YES);
+    if (dir < 0) return rsqAsError();
+    @try {
+        struct stat found;
+        if (fstat(dir,parent)) return rsqAsError();
+        if (!fstatat(dir,name.fileSystemRepresentation,&found,AT_SYMLINK_NOFOLLOW)) return rsqExists();
+        return errno == ENOENT ? nil : rsqAsError();
+    } @finally { close(dir); }
+}
+
+static NSString *rsqWriteAs(NSData *data, NSURL *url, BOOL jpeg, struct stat expected, struct stat *output) {
+    if (!data.length) return rsqAsError();
+    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data,NULL);
+    if (!src) return rsqAsError();
+    CFStringRef type = CGImageSourceGetType(src);
+    BOOL matches = type && CFEqual(type,jpeg ? CFSTR("public.jpeg") : CFSTR("public.png")) &&
+        CGImageSourceGetCount(src) == 1 && CGImageSourceGetStatus(src) == kCGImageStatusComplete;
+    CFRelease(src);
+    if (!matches) return rsqAsError();
+    struct stat checked;
+    NSString *error = rsqTarget(url,jpeg,&checked);
+    if (error) return error;
+    if (checked.st_dev != expected.st_dev || checked.st_ino != expected.st_ino) return rsqAsError();
+    NSString *folder = url.URLByDeletingLastPathComponent.path;
+    int dir = gLocal(folder,YES);
+    if (dir < 0) return rsqAsError();
+    NSString *temp = nil;
+    struct stat staged = {0};
+    @try {
+        struct stat parent, actual;
+        if (fstat(dir,&parent) || parent.st_dev != expected.st_dev || parent.st_ino != expected.st_ino)
+            return rsqAsError();
+        temp = rsqStage(dir,data,&staged);
+        if (!temp || !rsqSame(gLocal(folder,YES),expected) ||
+            fstatat(dir,temp.fileSystemRepresentation,&actual,AT_SYMLINK_NOFOLLOW) ||
+            actual.st_dev != staged.st_dev || actual.st_ino != staged.st_ino) return rsqAsError();
+        if (renameatx_np(dir,temp.fileSystemRepresentation,dir,url.lastPathComponent.fileSystemRepresentation,
+                         RENAME_EXCL)) return errno == EEXIST ? rsqExists() : rsqAsError();
+        temp = nil;
+        if (!rsqMatchSaved(url,data,&actual) || actual.st_dev != staged.st_dev || actual.st_ino != staged.st_ino)
+            return rsqText(@"图片已写入，但文件已变化。请检查目标位置，未更新图库或偏好。",
+                           @"Image written, but the file changed. Check the destination. Gallery and settings unchanged.");
+        *output = actual;
+        return nil;
+    } @finally {
+        struct stat remaining;
+        if (temp && !fstatat(dir,temp.fileSystemRepresentation,&remaining,AT_SYMLINK_NOFOLLOW) &&
+            remaining.st_dev == staged.st_dev && remaining.st_ino == staged.st_ino)
+            unlinkat(dir,temp.fileSystemRepresentation,0);
+        close(dir);
+    }
+}
+
+static RSQOptions *rsqChosenDefaults(RSQOptions *previous, NSString *folder, BOOL useFolder,
+                                     BOOL useFormat, BOOL jpeg, NSInteger quality) {
+    if (!previous || (!useFolder && !useFormat)) return nil;
+    return rsqMake(useFolder ? folder : previous.directory,previous.pattern,
+        useFormat ? jpeg : previous.jpeg,useFormat && jpeg ? quality : previous.quality,previous.history);
+}
+
+@interface RSQSaveAs : NSObject <NSOpenSavePanelDelegate> {
+    struct stat _parent;
+}
+@property(strong) NSSavePanel *panel;
+@property(strong) RSQSource *source;
+@property(strong) RSQOptions *profile;
+@property(strong) NSData *ready;
+@property(strong) NSPopUpButton *format;
+@property(strong) NSSlider *quality;
+@property(strong) NSTextField *percent, *summary;
+@property(strong) NSButton *folderOption, *formatOption;
+@property(copy) BOOL (^current)(void);
+@property(copy) void (^completion)(NSURL *, NSString *);
+@property(strong) NSURL *validated;
+@property NSInteger revision, generation, encodedQuality;
+@property BOOL history, encoding, accepted, closed;
+- (BOOL)jpeg;
+- (BOOL)prepared;
+- (NSView *)accessory;
+- (void)update:(id)sender;
+- (BOOL)acceptPreview:(NSData *)bytes quality:(NSInteger)quality ticket:(NSInteger)ticket;
+- (void)respond:(NSModalResponse)response;
+- (void)present:(NSWindow *)window;
+- (void)finish:(NSURL *)url error:(NSString *)failure;
+@end
+
+@implementation RSQSaveAs
+- (BOOL)jpeg { return _format.indexOfSelectedItem == 1; }
+- (NSView *)accessory {
+    NSView *view = [[NSView alloc] initWithFrame:NSMakeRect(0,0,455,125)];
+    _format = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0,92,104,28) pullsDown:NO];
+    [_format addItemWithTitle:@"PNG"];
+    if (_source.opaqueImage) [_format addItemWithTitle:@"JPEG"];
+    [_format selectItemAtIndex:0];
+    _format.enabled = _source.opaqueImage != nil;
+    _format.target = self;
+    _format.action = @selector(update:);
+    [view addSubview:_format];
+    NSTextField *label = [NSTextField labelWithString:rsqText(@"JPEG 质量",@"JPEG quality")];
+    label.frame = NSMakeRect(115,94,99,21);
+    [view addSubview:label];
+    _quality = [NSSlider sliderWithValue:_profile ? _profile.quality : 90
+        minValue:1 maxValue:100 target:self action:@selector(update:)];
+    _quality.frame = NSMakeRect(214,94,170,22);
+    _quality.continuous = YES;
+    [view addSubview:_quality];
+    _percent = [NSTextField labelWithString:@""];
+    _percent.frame = NSMakeRect(397,94,58,21);
+    [view addSubview:_percent];
+    _summary = [NSTextField labelWithString:@""];
+    _summary.frame = NSMakeRect(4,69,446,20);
+    [view addSubview:_summary];
+    NSTextField *note = [NSTextField labelWithString:_source.opaqueImage ?
+        rsqText(@"JPEG 为有损压缩。请使用新文件名，不会覆盖同名文件。",
+                @"JPEG uses lossy compression. Choose a new file name.") :
+        rsqText(@"图片透明或无法确认完全不透明，仅提供无损 PNG。",
+                @"Transparency is present or uncertain. Only lossless PNG is available.")];
+    note.frame = NSMakeRect(4,47,449,20);
+    note.font = [NSFont systemFontOfSize:12];
+    note.textColor = NSColor.secondaryLabelColor;
+    [view addSubview:note];
+    _folderOption = [NSButton checkboxWithTitle:rsqText(@"设为快速保存目录",@"Use as Quick Save folder")
+        target:nil action:nil];
+    _formatOption = [NSButton checkboxWithTitle:rsqText(@"将格式和质量用于快速保存",
+        @"Use format and quality for Quick Save") target:nil action:nil];
+    _folderOption.frame = NSMakeRect(2,25,450,20);
+    _formatOption.frame = NSMakeRect(2,2,450,20);
+    // Preserve the old folder checkbox. A one-off PNG never resets a user's
+    // JPEG preference unless they explicitly opt in to changing the format.
+    BOOL preferences = _profile && _revision == rsqRevision && !rsqPreferencesBusy();
+    _folderOption.enabled = _formatOption.enabled = preferences;
+    _folderOption.state = preferences ? NSControlStateValueOn : NSControlStateValueOff;
+    _formatOption.state = NSControlStateValueOff;
+    [view addSubview:_folderOption];
+    [view addSubview:_formatOption];
+    [self update:nil];
+    return view;
+}
+- (void)sizeLabel:(NSString *)size {
+    _summary.stringValue = [NSString stringWithFormat:@"%lu × %lu px    ·    %@    ·    %@",
+        (unsigned long)_source.width,(unsigned long)_source.height,self.jpeg ? @"JPEG" : @"PNG",size];
+}
+- (void)readyData:(NSData *)bytes quality:(NSInteger)q {
+    _ready = bytes;
+    _encodedQuality = q;
+    if (!bytes.length) {
+        [self sizeLabel:rsqText(@"编码失败，请切换到 PNG。",@"Encoding failed. Choose PNG.")];
+        return;
+    }
+    [self sizeLabel:[NSByteCountFormatter stringFromByteCount:(int64_t)bytes.length
+                                                  countStyle:NSByteCountFormatterCountStyleFile]];
+    _summary.toolTip = [NSString stringWithFormat:@"%lu B",(unsigned long)bytes.length];
+}
+- (BOOL)acceptPreview:(NSData *)bytes quality:(NSInteger)quality ticket:(NSInteger)ticket {
+    if (_closed || _accepted || ticket != _generation || !self.jpeg || quality != _quality.integerValue)
+        return NO;
+    [self readyData:bytes quality:quality];
+    return YES;
+}
+- (void)preview:(NSInteger)ticket {
+    if (_closed || _accepted || _encoding || ticket != _generation || !self.jpeg || self.prepared) return;
+    _encoding = YES;
+    NSInteger quality = _quality.integerValue;
+    RSQSource *source = _source;
+    __weak RSQSaveAs *weak = self;
+    dispatch_async(rsqOutputQueue(), ^{
+        @autoreleasepool {
+            NSData *bytes = nil;
+            @try { bytes = rsqJPEG(source,quality); } @catch (NSException *e) {}
+            dispatch_async(dispatch_get_main_queue(), ^{
+                RSQSaveAs *owner = weak;
+                if (!owner || owner.closed || owner.accepted) return;
+                owner.encoding = NO;
+                if (![owner acceptPreview:bytes quality:quality ticket:ticket])
+                    [owner preview:owner.generation];
+            });
+        }
+    });
+}
+- (void)update:(id)sender {
+    if (_closed || _accepted) return;
+    NSInteger ticket = ++_generation;
+    _validated = nil;
+    _quality.enabled = self.jpeg;
+    _percent.textColor = self.jpeg ? NSColor.labelColor : NSColor.disabledControlTextColor;
+    _percent.stringValue = [NSString stringWithFormat:@"%ld%%",(long)_quality.integerValue];
+    if (sender == _format && _panel) {
+        NSString *next = rsqChangeExtension(_panel.nameFieldStringValue,self.jpeg);
+        _panel.allowedContentTypes = @[self.jpeg ? UTTypeJPEG : UTTypePNG];
+        _panel.nameFieldStringValue = next;
+    }
+    if (!self.jpeg) { [self readyData:_source.png quality:0]; return; }
+    _ready = nil;
+    _summary.toolTip = nil;
+    [self sizeLabel:rsqText(@"正在计算文件大小…",@"Calculating size…")];
+    __weak RSQSaveAs *weak = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,150*NSEC_PER_MSEC),dispatch_get_main_queue(), ^{
+        [weak preview:ticket];
+    });
+}
+- (BOOL)prepared {
+    return _ready.length && (self.jpeg ? _source.opaqueImage && _encodedQuality == _quality.integerValue :
+        !_encodedQuality && _ready == _source.png);
+}
+- (BOOL)panel:(id)sender validateURL:(NSURL *)url error:(NSError **)error {
+    _validated = nil;
+    NSString *problem = self.prepared ? rsqTarget(url,self.jpeg,&_parent) :
+        rsqText(@"请等待文件大小显示后再保存，或切换到 PNG。",
+                @"Wait for the file size to appear or switch to PNG.");
+    if (!problem) { _validated = url; return YES; }
+    if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError
+        userInfo:@{NSLocalizedDescriptionKey:problem}];
+    return NO;
+}
+- (void)finish:(NSURL *)url error:(NSString *)failure {
+    if (_closed) return;
+    _closed = YES;
+    _panel.delegate = nil;
+    _panel = nil;
+    _source = nil;
+    _ready = nil;
+    _current = nil;
+    void (^completion)(NSURL *, NSString *) = _completion;
+    _completion = nil;
+    if (rsqActiveSave == self) rsqActiveSave = nil;
+    if (completion) completion(url,failure);
+}
+- (void)published:(NSURL *)url identity:(struct stat)info defaults:(RSQOptions *)draft {
+    if (!rsqSame(gLocal(url.path,NO),info)) {
+        [self finish:nil error:rsqText(@"文件位置已变化，未更新图库和偏好，请检查保存目录。",
+            @"The saved file moved. Check the folder. Gallery and settings unchanged.")];
+        return;
+    }
+    if (_history && rsqKeepHistory()) rustshot_gallery_saved_if_current(url,info.st_dev,info.st_ino);
+    if (draft && _profile == rsqSettings && _revision == rsqRevision && !rsqPreferencesBusy()) {
+        rsqCommit(draft,^(BOOL ok) {
+            if (ok) return;
+            NSAlert *alert = [NSAlert new];
+            alert.messageText = rsqText(@"已保存图片，未能更新快速保存设置",
+                @"Image saved. Quick Save settings could not be updated.");
+            [alert runModal];
+        });
+    }
+    [self finish:url error:nil];
+}
+- (void)respond:(NSModalResponse)response {
+    if (_closed || _accepted) return;
+    if (response != NSModalResponseOK || !_current || !_current()) { [self finish:nil error:nil]; return; }
+    NSURL *target = _panel.URL;
+    BOOL jpeg = self.jpeg;
+    if (!self.prepared || !_validated || ![_validated.path isEqual:target.path]) {
+        [self finish:nil error:rsqAsError()];
+        return;
+    }
+    _accepted = YES;
+    RSQOptions *draft = rsqChosenDefaults(_profile,target.URLByDeletingLastPathComponent.path,
+        _folderOption.state == NSControlStateValueOn,_formatOption.state == NSControlStateValueOn,
+        jpeg,_encodedQuality);
+    NSData *data = _ready;
+    struct stat parent = _parent;
+    _source = nil;
+    _panel.delegate = nil;
+    _panel = nil;
+    dispatch_async(rsqOutputQueue(), ^{
+        @autoreleasepool {
+            struct stat output = {0};
+            NSString *problem = nil;
+            @try { problem = rsqWriteAs(data,target,jpeg,parent,&output); }
+            @catch (NSException *error) { problem = rsqAsError(); }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (problem) [self finish:nil error:problem];
+                else [self published:target identity:output defaults:draft];
+            });
+        }
+    });
+}
+- (void)present:(NSWindow *)window {
+    if (!_current() || window.attachedSheet) { [self finish:nil error:nil]; return; }
+    _panel = [NSSavePanel savePanel];
+    if (!_panel) { [self finish:nil error:rsqAsError()]; return; }
+    _panel.allowedContentTypes = @[UTTypePNG];
+    _panel.allowsOtherFileTypes = NO;
+    _panel.extensionHidden = NO;
+    _panel.canSelectHiddenExtension = NO;
+    _panel.canCreateDirectories = YES;
+    _panel.nameFieldStringValue = @"EaClip.png";
+    _panel.accessoryView = [self accessory];
+    _panel.delegate = self;
+    __weak RSQSaveAs *weak = self;
+    void (^done)(NSModalResponse) = ^(NSModalResponse result) {
+        RSQSaveAs *owner = weak;
+        @try { [owner respond:result]; }
+        @catch (NSException *error) { [owner finish:nil error:rsqAsError()]; }
+    };
+    if (window) [_panel beginSheetModalForWindow:window completionHandler:done];
+    else [_panel beginWithCompletionHandler:done];
+}
+@end
+
+void rsqSaveImageAs(NSData *png, NSWindow *parent, BOOL (^current)(void),
+                    void (^completion)(NSURL *, NSString *)) {
+    if (rsqActiveSave || rsqChoosing) {
+        completion(nil,rsqText(@"请先完成当前的图片另存操作。",@"Finish the current Save As first."));
+        return;
+    }
+    RSQSaveAs *session = [RSQSaveAs new];
+    rsqActiveSave = session;
+    session.current = current;
+    session.completion = completion;
+    session.profile = rsqSettings;
+    session.revision = rsqRevision;
+    session.history = rsqKeepHistory();
+    dispatch_async(rsqOutputQueue(), ^{
+        @autoreleasepool {
+            RSQSource *source = nil;
+            @try { source = rsqSource(png,YES); } @catch (NSException *error) {}
+            dispatch_async(dispatch_get_main_queue(), ^{
+                @try {
+                    if (!source) {
+                        [session finish:nil error:rsqText(@"无法准备图片，请检查尺寸或缩小选区。",
+                            @"Could not prepare the image. Check its dimensions or reduce the selection.")];
+                        return;
+                    }
+                    session.source = source;
+                    [session present:parent];
+                } @catch (NSException *error) { [session finish:nil error:rsqAsError()]; }
+            });
+        }
+    });
 }
 
 // Draft controls stay local until Save succeeds. A failed write leaves the
@@ -632,7 +1080,7 @@ void rsqRememberIfChecked(NSButton *option, NSURL *saved) {
 int rustshot_save_settings(void) {
     if (!NSThread.isMainThread) return 1;
     if (!rsqRoot || !NSApp) return 2;
-    if (rsqChoosing || rsqUpdating) return 3;
+    if (rsqChoosing || rsqUpdating || rsqActiveSave) return 3;
     @autoreleasepool {
         @try {
             if (!rsqPanel) {
@@ -707,6 +1155,76 @@ static NSData *rsqFixture(BOOL transparent) {
     return ok ? png : nil;
 }
 
+// Insert a real PNG eXIf chunk after IHDR, without relying on whether the
+// platform's PNG encoder writes EXIF. The little-endian TIFF contains only
+// tag 0x0112. The two CRCs include the chunk type and the 26-byte payload.
+static NSData *rsqTaggedFixture(BOOL transparent, BOOL mirror) {
+    NSData *original = rsqFixture(transparent);
+    if (original.length < 33) return nil;
+    const uint8_t header[] = {
+        0,0,0,26,'e','X','I','f','I','I',42,0,8,0,0,0,1,0,0x12,1,3,0,1,0,0,0,
+        (uint8_t)(mirror ? 2 : 6),0,0,0,0,0,0,0
+    };
+    uint32_t crc = CFSwapInt32HostToBig(mirror ? 0x33021fd3u : 0xb7481129u);
+    NSMutableData *chunk = [NSMutableData dataWithBytes:header length:sizeof header];
+    [chunk appendBytes:&crc length:sizeof crc];
+    NSMutableData *png = [original mutableCopy];
+    [png replaceBytesInRange:NSMakeRange(33,0) withBytes:chunk.bytes length:chunk.length];
+    return png;
+}
+
+static BOOL rsqOrientationSmoke(void) {
+    // An eXIf block without an orientation is not evidence of rotation.
+    const uint8_t units[] = { 'I','I',42,0,8,0,0,0,1,0,0x28,1,3,0,1,0,0,0,2,0,0,0,0,0,0,0 };
+    const uint8_t rotated[] = { 'M','M',0,42,0,0,0,8,0,1,1,0x12,0,3,0,0,0,1,0,6,0,0,0,0,0,0 };
+    if (!rsqExifIsUpright(units,sizeof units) || rsqExifIsUpright(units,15) ||
+        rsqExifIsUpright(rotated,sizeof rotated)) return NO;
+    for (NSUInteger i = 0; i < 2; ++i) {
+        BOOL mirror = i == 1;
+        NSData *png = rsqTaggedFixture(NO,mirror);
+        RSQSource *source = rsqSource(png,YES);
+        NSData *alpha = rsqTaggedFixture(YES,mirror);
+        RSQSource *transparent = rsqSource(alpha,YES);
+        if (!source || source.png != png || !transparent || transparent.png != alpha ||
+            transparent.opaqueImage || rsqJPEG(transparent,90)) return NO;
+        CGImageSourceRef input = CGImageSourceCreateWithData((__bridge CFDataRef)png,NULL);
+        if (!input) return NO;
+        NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(input,0,NULL));
+        CFRelease(input);
+        NSNumber *tag = props[(__bridge NSString *)kCGImagePropertyOrientation];
+        if (!tag) {
+            // A decoder without PNG EXIF support must never flatten this PNG.
+            if (source.opaqueImage || rsqJPEG(source,90)) return NO;
+            continue;
+        }
+        if (tag.integerValue != (mirror ? 2 : 6) || !source.opaqueImage ||
+            source.width != (mirror ? 3 : 2) || source.height != (mirror ? 2 : 3)) return NO;
+        if (mirror) {
+            // The original has a red pixel on the left. Mirroring must move
+            // that pixel to the right even though the dimensions stay equal.
+            uint8_t pixels[24] = {0};
+            CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+            CGContextRef ctx = CGBitmapContextCreate(pixels,3,2,8,12,rgb,
+                kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+            CGColorSpaceRelease(rgb);
+            if (!ctx) return NO;
+            CGContextDrawImage(ctx,CGRectMake(0,0,3,2),(__bridge CGImageRef)source.opaqueImage);
+            CGContextRelease(ctx);
+            if (MAX(pixels[8],pixels[20]) < 180 || MAX(pixels[0],pixels[12]) >= 180) return NO;
+        }
+        NSData *jpeg = rsqJPEG(source,90);
+        if (!jpeg.length) return NO;
+        CGImageSourceRef output = CGImageSourceCreateWithData((__bridge CFDataRef)jpeg,NULL);
+        if (!output) return NO;
+        NSDictionary *info = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(output,0,NULL));
+        CFRelease(output);
+        if ([info[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedIntegerValue] != source.width ||
+            [info[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedIntegerValue] != source.height ||
+            [info[(__bridge NSString *)kCGImagePropertyOrientation] integerValue] > 1) return NO;
+    }
+    return YES;
+}
+
 // No installation, home directory, window, live gallery, screen or clipboard.
 bool rustshot_quick_save_test(void) {
     @autoreleasepool {
@@ -778,6 +1296,149 @@ static BOOL rsqCheckFile(NSURL *url, CFStringRef type, BOOL opaque) {
         CGImageRelease(image);
         return ok;
     } @finally { CFRelease(src); }
+}
+
+#ifdef RUSTSHOT_SMOKE
+// Drive the actual accessory without creating an NSSavePanel, consulting
+// Finder, opening a window or writing a real user's settings.
+BOOL rsqSaveAsSmoke(void) {
+    if (!rsqOrientationSmoke()) return NO;
+    NSInteger revision = rsqRevision;
+    RSQOptions *profile = rsqMake(@"/synthetic",@"Test_{width}",YES,78,NO);
+    RSQSaveAs *form = [RSQSaveAs new];
+    form.profile = profile;
+    form.revision = revision;
+    form.source = rsqSource(rsqFixture(NO),YES);
+    __block NSInteger cancelled = 0;
+    form.completion = ^(NSURL *url, NSString *error) { cancelled += !url && !error ? 1 : 10; };
+    if (![form accessory] || !form.prepared || form.jpeg || form.quality.enabled ||
+        form.quality.integerValue != 78 || form.folderOption.state != NSControlStateValueOn ||
+        form.formatOption.state != NSControlStateValueOff || form.format.numberOfItems != 2 ||
+        ![form.summary.stringValue containsString:@"3 × 2 px"] ||
+        ![form.summary.stringValue containsString:@"PNG"]) return NO;
+    [form.format selectItemAtIndex:1];
+    [form update:form.format];
+    NSInteger old = form.generation;
+    NSError *pending = nil;
+    if (!form.jpeg || !form.quality.enabled || form.prepared || form.ready ||
+        [form panel:form validateURL:[NSURL fileURLWithPath:@"/synthetic/unused.jpg" isDirectory:NO]
+              error:&pending] || !pending) return NO;
+    form.quality.integerValue = 57;
+    [form update:form.quality];
+    NSData *jpg = rsqJPEG(form.source,57);
+    if (!jpg.length || [form acceptPreview:jpg quality:78 ticket:old] || form.prepared ||
+        ![form acceptPreview:jpg quality:57 ticket:form.generation] || !form.prepared ||
+        form.ready != jpg || ![form.percent.stringValue isEqual:@"57%"] ||
+        ![form.summary.stringValue containsString:@"JPEG"] ||
+        ![form.summary.toolTip isEqual:[NSString stringWithFormat:@"%lu B",(unsigned long)jpg.length]])
+        return NO;
+    NSInteger late = form.generation;
+    [form.format selectItemAtIndex:0];
+    [form update:form.format];
+    if ([form acceptPreview:jpg quality:57 ticket:late] || !form.prepared || form.ready != form.source.png)
+        return NO;
+    form.formatOption.state = NSControlStateValueOn;
+    [form respond:NSModalResponseCancel];
+    [form respond:NSModalResponseCancel];
+    if (cancelled != 1 || !form.closed || form.ready || form.source || rsqRevision != revision ||
+        !profile.jpeg || profile.quality != 78 || [form acceptPreview:jpg quality:57 ticket:late]) return NO;
+    RSQSaveAs *alpha = [RSQSaveAs new];
+    alpha.source = rsqSource(rsqFixture(YES),YES);
+    if (![alpha accessory] || !alpha.prepared || alpha.format.numberOfItems != 1 ||
+        alpha.format.enabled || alpha.quality.enabled || alpha.folderOption.enabled) return NO;
+    alpha.current = ^BOOL { return NO; };
+    [alpha respond:NSModalResponseOK];
+    return alpha.closed && !alpha.accepted && rsqRevision == revision;
+}
+#endif
+
+int rustshot_save_as_test(void) {
+    @autoreleasepool {
+        if (!rsqOrientationSmoke()) return 14;
+        char path[] = "/private/tmp/eaclip-save-as-XXXXXX";
+        if (!mkdtemp(path)) return 1;
+        NSString *root = [NSString stringWithUTF8String:path];
+        NSURL *folder = [NSURL fileURLWithPath:root isDirectory:YES];
+        int dir = gLocal(root,YES);
+        @try {
+            if (dir < 0) return 2;
+            if (![rsqChangeExtension(@"Edited.Page.PNG",YES) isEqual:@"Edited.Page.jpg"] ||
+                ![rsqChangeExtension(@"报告.jpeg",NO) isEqual:@"报告.png"] ||
+                ![rsqChangeExtension(@"Test.jpg.png",YES) isEqual:@"Test.jpg"] ||
+                ![rsqChangeExtension(@"New",NO) isEqual:@"New.png"]) return 3;
+            RSQSource *opaque = rsqSource(rsqFixture(NO),YES), *alpha = rsqSource(rsqFixture(YES),YES);
+            if (!opaque.png || !alpha.png) return 40;
+            if (!rsqSupportedDepth(opaque.png)) return 41;
+            if (!opaque.opaqueImage) {
+                CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)opaque.png,NULL);
+                if (!src) return 42;
+                NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src,0,NULL));
+                CGImageRef image = CGImageSourceCreateImageAtIndex(src,0,NULL);
+                NSLog(@"Synthetic PNG orientation=%lu tag=%@ depth=%@ alpha=%@ status=%d decoded=%d opaque=%d",
+                    (unsigned long)rsqPNGOrientation(opaque.png,props),props[(__bridge NSString *)kCGImagePropertyOrientation],
+                    props[(__bridge NSString *)kCGImagePropertyDepth],
+                    props[(__bridge NSString *)kCGImagePropertyHasAlpha],(int)CGImageSourceGetStatus(src),
+                    image != NULL,image && rsqOpaque(image));
+                NSLog(@"Synthetic PNG headers: %@", [opaque.png subdataWithRange:NSMakeRange(0,MIN(opaque.png.length,256))]);
+                if (image) CGImageRelease(image);
+                CFRelease(src);
+                return 43;
+            }
+            if (alpha.opaqueImage || rsqJPEG(alpha,90) ||
+                rsqJPEG(opaque,0) || rsqJPEG(opaque,101) || rsqSource(NSData.data,YES)) return 4;
+            NSURL *photo = [folder URLByAppendingPathComponent:@"Edited.JPG"];
+            NSURL *graphic = [folder URLByAppendingPathComponent:@"Edited.png"];
+            struct stat parent, actual;
+            if (!rsqTarget(photo,NO,&parent) || !rsqTarget(graphic,YES,&parent) ||
+                !rsqTarget([folder URLByAppendingPathComponent:@"Edited.jpg.png"],NO,&parent) ||
+                rsqTarget(photo,YES,&parent)) return 5;
+            NSData *jpeg = rsqJPEG(opaque,83);
+            if (!jpeg.length || !rsqWriteAs(alpha.png,photo,YES,parent,&actual) ||
+                rsqWriteAs(jpeg,photo,YES,parent,&actual) || !rsqSame(gLocal(photo.path,NO),actual) ||
+                !rsqCheckFile(photo,CFSTR("public.jpeg"),YES) ||
+                ![[NSData dataWithContentsOfURL:photo] isEqualToData:jpeg]) return 6;
+            if (!rsqWriteAs(rsqJPEG(opaque,5),photo,YES,parent,&actual) ||
+                ![[NSData dataWithContentsOfURL:photo] isEqualToData:jpeg]) return 7;
+            if (rsqTarget(graphic,NO,&parent) || rsqWriteAs(alpha.png,graphic,NO,parent,&actual) ||
+                !rsqCheckFile(graphic,CFSTR("public.png"),NO) ||
+                ![[NSData dataWithContentsOfURL:graphic] isEqualToData:alpha.png]) return 8;
+            NSURL *link = [folder URLByAppendingPathComponent:@"link.png"];
+            if (symlinkat("Edited.png",dir,"link.png") || !rsqWriteAs(opaque.png,link,NO,parent,&actual) ||
+                ![[NSData dataWithContentsOfURL:graphic] isEqualToData:alpha.png]) return 9;
+            NSURL *sub = [folder URLByAppendingPathComponent:@"out" isDirectory:YES];
+            NSURL *other = [sub URLByAppendingPathComponent:@"Test.png"];
+            if (mkdirat(dir,"out",0700) || rsqTarget(other,NO,&parent) || renameat(dir,"out",dir,"old") ||
+                mkdirat(dir,"out",0700) || !rsqWriteAs(opaque.png,other,NO,parent,&actual) ||
+                rsqTarget(other,NO,&parent)) return 10;
+            RSQOptions *previous = rsqMake(root,@"Original_{date}",YES,74,NO);
+            RSQOptions *folderOnly = rsqChosenDefaults(previous,sub.path,YES,NO,NO,0);
+            RSQOptions *formatOnly = rsqChosenDefaults(previous,sub.path,NO,YES,NO,0);
+            RSQOptions *both = rsqChosenDefaults(previous,sub.path,YES,YES,YES,61);
+            if (rsqChosenDefaults(previous,sub.path,NO,NO,YES,95) || !folderOnly.jpeg ||
+                ![folderOnly.directory isEqual:sub.path] || folderOnly.quality != 74 ||
+                formatOnly.jpeg || formatOnly.quality != 74 || ![formatOnly.directory isEqual:root] ||
+                !rsqStore(root,both,NO)) return 11;
+            RSQOptions *loaded = rsqRead(dir,nil);
+            if (![loaded.directory isEqual:sub.path] || !loaded.jpeg || loaded.quality != 61 ||
+                loaded.history || ![loaded.pattern isEqual:previous.pattern] ||
+                ![previous.directory isEqual:root] || previous.quality != 74) return 12;
+            return 0;
+        } @catch (NSException *error) { return 13; }
+        @finally {
+            if (dir >= 0) {
+                unlinkat(dir,"Edited.JPG",0);
+                unlinkat(dir,"Edited.png",0);
+                unlinkat(dir,"link.png",0);
+                unlinkat(dir,"out/Test.png",0);
+                unlinkat(dir,"old/Test.png",0);
+                unlinkat(dir,"out",AT_REMOVEDIR);
+                unlinkat(dir,"old",AT_REMOVEDIR);
+                unlinkat(dir,rsqConfig.fileSystemRepresentation,0);
+                close(dir);
+            }
+            rmdir(path);
+        }
+    }
 }
 
 int rustshot_save_settings_test(void) {

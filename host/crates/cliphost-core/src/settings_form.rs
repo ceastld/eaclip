@@ -607,6 +607,18 @@ fn clip_fields(cfg: &ClipConfigDto, filters: &[crate::dto::ClipFilterItemDto]) -
                 (ClipListTabMode::Icons.as_str(), Text("仅图标", "Icons only"), Text("", "")),
             ],
         ),
+        // macOS has no Windows trigger page. Use the same persisted preference
+        // in History & Tabs for the native status item's general shortcut.
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        field(
+            "RememberClipboardTab",
+            tr("重新打开时保留上次页签", "Keep the last tab when reopening"),
+            tr("按 ⌥⌘V 时回到上次使用的历史或收藏页。菜单中指定的页签不受影响。", "Use ⌥⌘V to return to the last History or Favorites tab. Explicit menu commands still open the named tab."),
+            tr("列表筛选", "List filters"),
+            "boolean",
+            30,
+            json!(cfg.remember_clipboard_tab),
+        ),
     ];
     let choices = [
         (Placement::Primary.token(), Text("一级菜单", "Main menu"), Text("", "")),
@@ -982,6 +994,8 @@ mod tests {
                 "SplitLinesMaxCount",
                 "MaskSensitiveText",
                 "ClipListTabMode",
+                #[cfg(all(target_os = "macos", feature = "fusion"))]
+                "RememberClipboardTab",
             ].into_iter().chain(crate::image_menu::TOOLS.iter().map(|tool| tool.field)).collect::<Vec<_>>()
         );
         assert!(!keys.iter().any(|k| {

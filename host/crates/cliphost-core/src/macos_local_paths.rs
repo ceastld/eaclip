@@ -67,6 +67,10 @@ fn open_local(path: &Path, directory: bool, metadata_only: bool) -> Option<File>
     parent
 }
 
+pub(super) fn open_image_library(path: &Path) -> Option<File> {
+    open_local(path, true, false)
+}
+
 pub(super) fn read_local_image(path: &Path, limit: u64) -> Option<Vec<u8>> {
     read_snapshot(path, limit, None)
 }

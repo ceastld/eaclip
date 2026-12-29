@@ -1,0 +1,407 @@
+//! An explicit, one-shot media import. Only the first phase reads AppKit
+//! contents; checking and committing are workers and never start a monitor.
+use super::*;
+use crate::clipboard::{FavoriteBoard, FavoriteMedia};
+use std::{
+    ffi::{c_char, CString},
+    fs::File,
+    io::Write,
+    os::fd::{AsRawFd, FromRawFd},
+};
+
+#[cfg(test)]
+#[path = "macos_favorite_clipboard_tests.rs"]
+mod tests;
+
+fn changed() -> String {
+    tr(
+        "剪贴板或收藏夹已变化，请重新选择。",
+        "The clipboard or favorites changed. Select again.",
+    )
+    .into()
+}
+
+fn unsupported() -> String {
+    tr(
+        "请复制 1 到 20 张图片或 1 到 50 个本机文件或文件夹。受保护的内容无法收藏。",
+        "Copy 1–20 images or 1–50 local files or folders. Protected content cannot be saved.",
+    )
+    .into()
+}
+
+fn failed() -> String {
+    tr(
+        "未能完整保存收藏，请检查数据目录和可用空间。",
+        "Could not save all favorites. Check the data folder and available space.",
+    )
+    .into()
+}
+
+struct Selection {
+    board: FavoriteBoard,
+    version: i64,
+    page: NativeClipboardActionRequest,
+    _hold: NativeRevealRequest,
+    expires: Instant,
+    blacklist: String,
+    parent: Option<String>,
+    revision: String,
+}
+
+enum Media {
+    Raw(FavoriteMedia),
+    Images(Vec<(bool, Vec<u8>)>),
+    Files(Vec<String>, Vec<File>),
+}
+
+/// Intentionally not cloneable. Dropping a confirmation releases the page
+/// hold, pasteboard snapshot and file descriptors without writing anything.
+pub struct MacClipboardFavorite {
+    selection: Selection,
+    media: Media,
+}
+
+impl MacClipboardFavorite {
+    pub fn kind(&self) -> &'static str {
+        match &self.media {
+            Media::Raw(FavoriteMedia::Files(_)) | Media::Files(..) => "file",
+            _ => "image",
+        }
+    }
+
+    /// Only checked media is ready to present for confirmation.
+    pub fn count(&self) -> usize {
+        match &self.media {
+            Media::Raw(_) => 0,
+            Media::Images(items) => items.len(),
+            Media::Files(paths, _) => paths.len(),
+        }
+    }
+}
+
+impl HostState {
+    /// Call on the foreground thread with the menu event's changeCount.
+    pub fn macos_prepare_clipboard_favorite(
+        &self,
+        parent: Option<&str>,
+        revision: &str,
+        expected: i64,
+        ticket: &NativeClipboardActionRequest,
+    ) -> Result<MacClipboardFavorite, String> {
+        let board = FavoriteBoard::general().ok_or_else(changed)?;
+        self.capture_favorite_media(board, parent, revision, expected, ticket)
+    }
+
+    fn capture_favorite_media(
+        &self,
+        board: FavoriteBoard,
+        parent: Option<&str>,
+        revision: &str,
+        expected: i64,
+        ticket: &NativeClipboardActionRequest,
+    ) -> Result<MacClipboardFavorite, String> {
+        if self.keyboard_input_qa
+            || expected < 0
+            || revision.is_empty()
+            || parent.is_some_and(|id| {
+                id.trim().is_empty()
+                    || crate::panel::is_root_folder_id(id)
+                    || crate::panel::is_orphans_folder_id(id)
+            })
+        {
+            return Err(changed());
+        }
+        let selection = Selection {
+            board,
+            version: expected,
+            page: ticket.clone(),
+            _hold: self
+                .hold_native_reveal(ticket.clone(), None)
+                .map_err(|_| changed())?,
+            expires: Instant::now() + Duration::from_secs(120),
+            blacklist: self.inner.lock().config.black_list.clone(),
+            parent: parent.map(str::to_owned),
+            revision: revision.to_owned(),
+        };
+        selection.verify_page(self, &self.inner.lock())?;
+        let data = selection
+            .board
+            .read(expected, &selection.blacklist)
+            .map_err(|status| match status {
+                -2 => changed(),
+                -1 => tr(
+                    "无法读取剪贴板，请检查 macOS 粘贴权限。",
+                    "Could not read the clipboard. Check macOS paste permissions.",
+                )
+                .to_owned(),
+                _ => unsupported(),
+            })?;
+        selection.verify(self)?;
+        Ok(MacClipboardFavorite {
+            selection,
+            media: Media::Raw(data),
+        })
+    }
+
+    /// On a worker, validate all images in memory or pin only the metadata
+    /// of Finder references. No new image, folder or database row yet.
+    pub fn macos_check_clipboard_favorite(
+        &self,
+        prepared: MacClipboardFavorite,
+    ) -> Result<MacClipboardFavorite, String> {
+        let MacClipboardFavorite { selection, media } = prepared;
+        selection.verify(self)?;
+        let media = match media {
+            Media::Raw(FavoriteMedia::Files(paths)) => {
+                if paths.iter().any(|path| {
+                    path.len() > 4096
+                        || path.contains("//")
+                        || path.split('/').any(|part| matches!(part, "." | ".."))
+                }) {
+                    return Err(unsupported());
+                }
+                let pins = macos_local_paths::pin_paths(&paths, None).map_err(|_| unsupported())?;
+                Media::Files(paths, pins)
+            }
+            Media::Raw(FavoriteMedia::Images(images)) => {
+                let images = images.normalized().ok_or_else(unsupported)?;
+                let mut budget = crate::image_gif::snapshot::GIF_PIXEL_BUDGET;
+                for (gif, bytes) in &images {
+                    if *gif {
+                        crate::image_gif::snapshot::validate_animation(bytes, &mut budget)
+                            .map_err(|_| unsupported())?;
+                    }
+                }
+                Media::Images(images)
+            }
+            _ => return Err(changed()),
+        };
+        {
+            let _operation = self.settings_operation.lock();
+            let paths = self.inner.lock().paths.clone();
+            selection.destination(&self.store().lock(), &paths)?;
+        }
+        selection.verify(self)?;
+        Ok(MacClipboardFavorite { selection, media })
+    }
+
+    /// Consume the confirmation exactly once. No history capture, clipboard
+    /// write, simulated input or program launch is part of this operation.
+    pub fn macos_commit_clipboard_favorite(
+        &self,
+        prepared: MacClipboardFavorite,
+    ) -> Result<Value, String> {
+        prepared.save(self, || {})
+    }
+}
+
+impl Selection {
+    fn verify_page(&self, host: &HostState, inner: &HostInner) -> Result<(), String> {
+        if Instant::now() >= self.expires
+            || inner.macos_isolated_core
+            || inner.ui.clipboard_route.split(['?', '#']).next() != Some("/favorites")
+            || inner.config.black_list != self.blacklist
+        {
+            return Err(changed());
+        }
+        host.verify_native_clipboard_action_locked(inner, &self.page)
+            .map_err(|_| changed())
+    }
+
+    fn verify(&self, host: &HostState) -> Result<(), String> {
+        if !self.board.current(self.version) {
+            return Err(changed());
+        }
+        self.verify_page(host, &host.inner.lock())
+    }
+
+    fn destination(&self, db: &AppStore, paths: &AppPaths) -> Result<Vec<String>, String> {
+        if db.is_core_store()
+            || favorites_drag::has_pending_recovery(paths)
+            || db.document_recovery_status().map_err(|_| failed())?["readOnly"] == true
+        {
+            return Err(failed());
+        }
+        let roots = root_order(paths)?;
+        let rows = db.list_favors().map_err(|_| failed())?;
+        if favorites_drag::snapshot_revision(&rows, &roots).map_err(|_| failed())? != self.revision
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|id| !rows.iter().any(|row| row.id == *id && row.is_folder))
+        {
+            return Err(changed());
+        }
+        Ok(roots)
+    }
+}
+
+fn root_order(paths: &AppPaths) -> Result<Vec<String>, String> {
+    let config: crate::extra_settings::FavorSettings =
+        crate::config_compat::load(&paths.configs.join("FavorConfig.json"))
+            .map_err(|_| failed())?;
+    Ok(config.root_children)
+}
+
+impl MacClipboardFavorite {
+    fn save(self, host: &HostState, before_commit: impl FnOnce()) -> Result<Value, String> {
+        let selection = &self.selection;
+        selection.verify(host)?;
+        let paths = host.inner.lock().paths.clone();
+        let mut images = Vec::new();
+        let mut rows = Vec::with_capacity(self.count());
+        match &self.media {
+            Media::Raw(_) => return Err(changed()),
+            Media::Files(names, _) => {
+                for name in names {
+                    rows.push(favor_from_path_kind(name, selection.parent.clone(), true));
+                }
+            }
+            Media::Images(items) => {
+                let directory = Arc::new(
+                    macos_local_paths::open_image_library(&paths.image_library)
+                        .ok_or_else(failed)?,
+                );
+                for (gif, bytes) in items {
+                    selection.verify(host)?;
+                    let asset =
+                        Asset::publish(directory.clone(), &paths.image_library, *gif, bytes)?;
+                    let mut clip = ClipRecord::new_text("", "");
+                    clip.kind = ClipKind::ImageClipItem;
+                    clip.body_text = None;
+                    clip.image_path = Some(asset.path.clone());
+                    clip.title = Some(format!(
+                        "{} {}",
+                        tr("剪贴板图片", "Clipboard image"),
+                        rows.len() + 1
+                    ));
+                    let mut row = FavorRecord::from_clip(&clip, selection.parent.clone());
+                    row.source_clip_id = None;
+                    rows.push(row);
+                    images.push(asset);
+                }
+            }
+        }
+        let ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
+        {
+            let _operation = host.settings_operation.lock();
+            selection.verify(host)?;
+            let store = host.store();
+            let db = store.lock();
+            let tx = db
+                .connection()
+                .unchecked_transaction()
+                .map_err(|_| failed())?;
+            let roots = selection.destination(&db, &paths)?;
+            for (index, row) in rows.iter_mut().enumerate() {
+                row.sub_index = index as i32;
+                db.insert_favor_at(row, -1).map_err(|_| failed())?;
+            }
+            db.validate_favorite_graph().map_err(|_| failed())?;
+            before_commit();
+            if let Media::Files(names, pins) = &self.media {
+                for (name, pin) in names.iter().zip(pins) {
+                    macos_local_paths::verify_pin(name, pin).map_err(|_| changed())?;
+                }
+            }
+            for image in &images {
+                image.verify()?;
+            }
+            if root_order(&paths)? != roots || !selection.board.current(selection.version) {
+                return Err(changed());
+            }
+            // Do not wait for a window lock while holding SQLite.
+            let inner = host.inner.try_lock().ok_or_else(changed)?;
+            selection.verify_page(host, &inner)?;
+            tx.commit().map_err(|_| failed())?;
+            for image in &mut images {
+                image.committed = true;
+            }
+        }
+        host.emit_favorites_changed(&ids, &[]);
+        Ok(json!({"ok":true,"count":ids.len(),"createdIds":ids}))
+    }
+}
+
+unsafe extern "C" {
+    fn eaclip_favorite_image_create(directory: i32, name: *const c_char) -> i32;
+    fn eaclip_favorite_image_discard(directory: i32, name: *const c_char, file: i32);
+}
+
+struct Asset {
+    directory: Arc<File>,
+    name: CString,
+    file: File,
+    path: String,
+    committed: bool,
+    stamp: Option<(u64, std::time::SystemTime)>,
+}
+
+impl Asset {
+    fn publish(
+        directory: Arc<File>,
+        library: &Path,
+        gif: bool,
+        bytes: &[u8],
+    ) -> Result<Self, String> {
+        let extension = if gif { "gif" } else { "png" };
+        let leaf = format!("favorite-{}.{extension}", Uuid::new_v4().simple());
+        let path = library
+            .join(&leaf)
+            .into_os_string()
+            .into_string()
+            .map_err(|_| failed())?;
+        let name = CString::new(leaf).map_err(|_| failed())?;
+        let fd = unsafe { eaclip_favorite_image_create(directory.as_raw_fd(), name.as_ptr()) };
+        if fd < 0 {
+            return Err(failed());
+        }
+        let mut asset = Self {
+            directory,
+            name,
+            file: unsafe { File::from_raw_fd(fd) },
+            path,
+            committed: false,
+            stamp: None,
+        };
+        asset.file.write_all(bytes).map_err(|_| failed())?;
+        asset.file.sync_all().map_err(|_| failed())?;
+        asset.stamp = Some(asset.stamp()?);
+        let actual = macos_local_paths::read_pinned_preview(
+            Path::new(&asset.path),
+            &asset.file,
+            bytes.len(),
+        );
+        if actual.as_deref() != Some(bytes) {
+            return Err(failed());
+        }
+        Ok(asset)
+    }
+
+    fn stamp(&self) -> Result<(u64, std::time::SystemTime), String> {
+        let meta = self.file.metadata().map_err(|_| failed())?;
+        Ok((meta.len(), meta.modified().map_err(|_| failed())?))
+    }
+
+    fn verify(&self) -> Result<(), String> {
+        macos_local_paths::verify_pin(&self.path, &self.file).map_err(|_| changed())?;
+        if self.stamp != Some(self.stamp()?) {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Asset {
+    fn drop(&mut self) {
+        if !self.committed {
+            unsafe {
+                eaclip_favorite_image_discard(
+                    self.directory.as_raw_fd(),
+                    self.name.as_ptr(),
+                    self.file.as_raw_fd(),
+                );
+            }
+        }
+    }
+}
