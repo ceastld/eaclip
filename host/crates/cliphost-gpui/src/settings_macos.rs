@@ -2,6 +2,9 @@
 //! controls backed by the Mac host, including in search and language refreshes.
 use super::*;
 
+#[cfg(feature = "fusion")]
+pub(super) const CLIPBOARD_PAGES: [ClipboardPage; 6] = ClipboardPage::ALL;
+#[cfg(not(feature = "fusion"))]
 pub(super) const CLIPBOARD_PAGES: [ClipboardPage; 5] = [
     ClipboardPage::ALL[0],
     ClipboardPage::ALL[1],
@@ -47,29 +50,46 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
     fields.retain(|field| {
         let key = field["key"].as_str().unwrap_or_default();
         match id {
-            "clip" => matches!(
-                key,
-                "ClipListTabMode"
-                    | "FilterItems"
-                    | "MaxItemSize"
-                    | "ClipListSeparatePinnedUi"
-                    | "ClearFilterWhileHide"
-                    | "AllowDuplicateCopy"
-                    | "IgnoreWhiteSpace"
-                    | "TextProcessExpresstion"
-                    | "ClipListExecuteMode"
-                    | "PlainTextPasteByDefault"
-                    | "StandardPaste"
-                    | "PasteWithNewLine"
-                    | "ClipListFontSizePx"
-                    | "ClipListLayoutDensity"
-                    | "ClipListImageHoverPreviewEnabled"
-                    | "ClipListImagePreviewMaxHeightPx"
-                    | "AutoScrollToTop"
-                    | "AutoScrollToTopIdleSeconds"
-                    | "BlackList"
-                    | "MaskSensitiveText"
-            ),
+            "clip" => {
+                matches!(
+                    key,
+                    "ClipListTabMode"
+                        | "FilterItems"
+                        | "MaxItemSize"
+                        | "ClipListSeparatePinnedUi"
+                        | "ClearFilterWhileHide"
+                        | "AllowDuplicateCopy"
+                        | "IgnoreWhiteSpace"
+                        | "TextProcessExpresstion"
+                        | "ClipListExecuteMode"
+                        | "UsingNumberKeyToPaste"
+                        | "PlainTextPasteByDefault"
+                        | "StandardPaste"
+                        | "PasteWithNewLine"
+                        | "ClipListFontSizePx"
+                        | "ClipListLayoutDensity"
+                        | "ClipListImageHoverPreviewEnabled"
+                        | "ClipListImagePreviewMaxHeightPx"
+                        | "AutoScrollToTop"
+                        | "AutoScrollToTopIdleSeconds"
+                        | "BlackList"
+                        | "MaskSensitiveText"
+                ) || (cfg!(feature = "fusion")
+                    && matches!(
+                        key,
+                        "ImageMenuPin"
+                            | "ImageMenuEdit"
+                            | "ImageMenuAdjust"
+                            | "ImageMenuCompare"
+                            | "ImageMenuCollage"
+                            | "ImageMenuOcr"
+                            | "ImageMenuView"
+                            | "ImageMenuSplit"
+                            | "ImageMenuPdf"
+                            | "ImageMenuBatch"
+                            | "ImageMenuCopyGif"
+                    ))
+            }
             "quickPaste" => matches!(
                 key,
                 "BurstGapSeconds" | "MaxQueueLength" | "SessionIdleSeconds"
@@ -86,6 +106,15 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
             // The legacy DTO uses i32. A larger i64 would wrap on save, even
             // turning a request for unlimited retention into a limit of one.
             "MaxItemSize" => field["max"] = json!(i32::MAX),
+            "ImageMenuView" => {
+                field["label"] = json!(tr(
+                    "查看大图、取色与测量",
+                    "Inspect, pick color and measure"
+                ));
+            }
+            "ImageMenuCollage" => {
+                field["label"] = json!(tr("拼图与 GIF", "Combine images or create GIF"));
+            }
             "BlackList" => field["description"] = json!(excluded_apps_hint()),
             "ClearFilterWhileHide" => {
                 field["label"] = json!(tr(
@@ -103,6 +132,13 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
                 field["description"] = json!(tr(
                     "切到收藏或列表闲置时等待的秒数。隐藏后重新打开不受此限制。",
                     "Wait this long when the history list is idle or favorites are visible. Reopening after hiding is immediate.",
+                ));
+            }
+            "UsingNumberKeyToPaste" => {
+                field["label"] = json!(tr("使用数字键复制", "Number-key copy"));
+                field["description"] = json!(tr(
+                    "历史列表获得焦点且搜索为空时，按 1–9 或 0 复制前十条中对应的一条。到目标应用按 ⌘V 粘贴。",
+                    "With history focused and search empty, press 1–9 or 0 to copy one of the first ten items. Press ⌘V in the destination app.",
                 ));
             }
             "ClipListExecuteMode" => {
@@ -309,6 +345,7 @@ mod tests {
         }
         for key in [
             "FilterItems",
+            "UsingNumberKeyToPaste",
             "ClearFilterWhileHide",
             "ClipListTabMode",
             "ClipListLayoutDensity",
@@ -335,7 +372,19 @@ mod tests {
         }
         let clip = project_schema("clip", schema("clip", &Default::default()));
         let pages = &CLIPBOARD_PAGES;
-        assert!(pages.iter().all(|page| page.id != "image-menu"));
+        assert_eq!(
+            pages.iter().any(|page| page.id == "image-menu"),
+            cfg!(feature = "fusion")
+        );
+        let menu = clip["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|field| field["key"].as_str())
+            .filter(|key| key.starts_with("ImageMenu"))
+            .collect::<Vec<_>>();
+        assert_eq!(menu.len(), if cfg!(feature = "fusion") { 11 } else { 0 });
+        assert!(!menu.contains(&"ImageMenuMeasure") && !menu.contains(&"ImageMenuBarcode"));
         for field in clip["fields"].as_array().unwrap() {
             assert!(pages.contains(&ClipboardPage::for_key(field["key"].as_str().unwrap())));
         }
@@ -377,6 +426,7 @@ mod tests {
         use cliphost_core::dto::ClipConfigDto;
         let prefs = ClipConfigDto {
             max_item_size: 314,
+            using_number_key_to_paste: false,
             clear_filter_while_hide: true,
             auto_scroll_to_top: true,
             auto_scroll_to_top_idle_seconds: 197,
@@ -406,6 +456,7 @@ mod tests {
         );
         for (key, expected) in [
             ("MaxItemSize", json!(314)),
+            ("UsingNumberKeyToPaste", json!(false)),
             ("ClearFilterWhileHide", json!(true)),
             ("AutoScrollToTop", json!(true)),
             ("AutoScrollToTopIdleSeconds", json!(197)),

@@ -10,6 +10,7 @@ enum { ECReady, ECTrust, ECNoTarget, ECChanged, ECUnavailable, ECBoardChanged, E
 @interface ECQueueReceiver : NSObject
 @property(nonatomic) pid_t pid;
 @property(nonatomic,strong) id application, window, field, paste;
+@property(nonatomic) int status;
 @end
 @implementation ECQueueReceiver
 @end
@@ -90,48 +91,88 @@ static BOOL ecSafeRole(id role, id subrole) {
         ![subrole isEqual:(__bridge NSString *)kAXSecureTextFieldSubrole];
 }
 
+// Take the window and focused control from the same AX request, both at
+// key-down and immediately before the worker hands off to Paste.
+static NSArray *ecFocusPair(ECQueueReceiver *r) {
+    AXUIElementRef app = ecElement(r.application);
+    if (!app) return nil;
+    NSArray *keys = @[(__bridge NSString *)kAXFocusedWindowAttribute,
+                      (__bridge NSString *)kAXFocusedUIElementAttribute];
+    CFArrayRef result = NULL;
+    AXError status = AXUIElementCopyMultipleAttributeValues(app, (__bridge CFArrayRef)keys,
+        kAXCopyMultipleAttributeOptionStopOnError, &result);
+    NSArray *values = CFBridgingRelease(result);
+    if (status != kAXErrorSuccess || values.count != 2 ||
+        !ecHasPid(values[0],r.pid) || !ecHasPid(values[1],r.pid)) return nil;
+    return values;
+}
+
+static BOOL ecMatchesFocus(id window, id field, NSArray *pair) {
+    return pair.count == 2 && ecMatches(window,pair[0]) && ecMatches(field,pair[1]);
+}
+
 static BOOL ecSameFocus(ECQueueReceiver *r) {
     if (!AXIsProcessTrusted() || !ecHasPid(r.application,r.pid)) return NO;
-    id system = CFBridgingRelease(AXUIElementCreateSystemWide());
-    if (!ecHasPid(ecRead(system,kAXFocusedApplicationAttribute),r.pid)) return NO;
-    id field = ecRead(r.application,kAXFocusedUIElementAttribute);
-    if (!ecHasPid(field,r.pid) || !ecMatches(field,r.field)) return NO;
+    // Inspect the captured field first. A Tab during these potentially slow
+    // role queries must invalidate the final pair, even in the same window.
+    id field = r.field;
+    if (!ecHasPid(field,r.pid)) return NO;
     CFTypeRef subrole = NULL;
     AXError status = AXUIElementCopyAttributeValue(ecElement(field),kAXSubroleAttribute,&subrole);
     id detail = CFBridgingRelease(subrole);
     if (status != kAXErrorSuccess && status != kAXErrorAttributeUnsupported && status != kAXErrorNoValue)
         return NO;
     if (!ecSafeRole(ecRead(field,kAXRoleAttribute),detail)) return NO;
-    return ecMatches(ecRead(r.application,kAXFocusedWindowAttribute),r.window) &&
+    id system = CFBridgingRelease(AXUIElementCreateSystemWide());
+    if (!ecHasPid(ecRead(system,kAXFocusedApplicationAttribute),r.pid)) return NO;
+    return ecMatchesFocus(r.window,r.field,ecFocusPair(r)) &&
         NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == r.pid;
 }
 
-// Worker only. pid is captured in the menu/hotkey callback, before any
-// asynchronous hop. Only this user-selected direct paste may request trust.
-int eaclip_queue_begin(int32_t pid,void **output) {
-    if (!output || NSThread.isMainThread || pid <= 0 || pid == getpid()) return ECNoTarget;
-    *output = NULL;
+// The event handler takes a short, read-only snapshot before dispatch. Never
+// substitute whatever happens to be focused when the worker eventually runs.
+static int ecSnapshotFocus(ECQueueReceiver *r) {
+    if (!AXIsProcessTrusted()) return ECTrust;
+    r.application = CFBridgingRelease(AXUIElementCreateApplication(r.pid));
+    AXUIElementRef app = ecElement(r.application);
+    if (!app || AXUIElementSetMessagingTimeout(app, .060f) != kAXErrorSuccess) return ECUnavailable;
+    NSArray *values = ecFocusPair(r);
+    if (!values) return ECNoTarget;
+    r.window = values[0];
+    r.field = values[1];
+    return ECReady;
+}
+
+void *eaclip_queue_snapshot(int32_t pid) {
+    if (!NSThread.isMainThread || pid <= 0 || pid == getpid()) return NULL;
     @autoreleasepool {
         @try {
-            if (!AXIsProcessTrusted()) {
+            ECQueueReceiver *r = [ECQueueReceiver new];
+            r.pid = pid;
+            r.status = ecSnapshotFocus(r);
+            return (__bridge_retained void *)r;
+        } @catch (NSException *e) { return NULL; }
+    }
+}
+
+// Worker only. Only an explicit paste (after key-up) can request permission.
+int eaclip_queue_begin(void *handle) {
+    if (!handle || NSThread.isMainThread) return ECNoTarget;
+    @autoreleasepool {
+        @try {
+            ECQueueReceiver *r = (__bridge ECQueueReceiver *)handle;
+            if (r.status == ECTrust && !AXIsProcessTrusted()) {
                 NSDictionary *ask = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt:@YES};
                 AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)ask);
                 return ECTrust;
             }
-            ECQueueReceiver *r = [ECQueueReceiver new];
-            NSTimeInterval began = NSProcessInfo.processInfo.systemUptime;
-            r.pid = pid;
-            r.application = CFBridgingRelease(AXUIElementCreateApplication(pid));
-            if (!ecElement(r.application)) return ECNoTarget;
-            AXUIElementSetMessagingTimeout(ecElement(r.application),.40f);
-            r.window = ecRead(r.application,kAXFocusedWindowAttribute);
-            r.field = ecRead(r.application,kAXFocusedUIElementAttribute);
-            if (NSProcessInfo.processInfo.systemUptime - began > .35) return ECChanged;
-            if (!ecHasPid(r.window,pid) || !ecSameFocus(r)) return ECNoTarget;
-            r.paste = ecFindPaste(r.application);
-            if (!ecHasPid(r.paste,pid)) return ECUnavailable;
+            if (r.status != ECReady) return r.status;
+            if (AXUIElementSetMessagingTimeout(ecElement(r.application),.40f) != kAXErrorSuccess)
+                return ECUnavailable;
             if (!ecSameFocus(r)) return ECChanged;
-            *output = (__bridge_retained void *)r;
+            r.paste = ecFindPaste(r.application);
+            if (!ecHasPid(r.paste,r.pid)) return ECUnavailable;
+            if (!ecSameFocus(r)) return ECChanged;
             return ECReady;
         } @catch (NSException *e) { return ECUnavailable; }
     }
@@ -169,7 +210,13 @@ bool eaclip_queue_test_command(void) {
         id menu = (__bridge NSString *)kAXMenuItemRole;
         id role = (__bridge NSString *)kAXTextFieldRole;
         id secure = (__bridge NSString *)kAXSecureTextFieldSubrole;
-        return ecPasteTitle(@"粘贴") && ecPasteTitle(@"Paste") && !ecPasteTitle(@"Delete") &&
+        return !eaclip_queue_snapshot(0) && eaclip_queue_begin(NULL) == ECNoTarget &&
+            ecMatchesFocus(@"window", @"field", @[@"window", @"field"]) &&
+            !ecMatchesFocus(@"window", @"field", @[@"window", @"another field"]) &&
+            !ecMatchesFocus(@"window", @"field", @[@"other window", @"field"]) &&
+            !ecMatchesFocus(@"window", @"field", @[@"window"]) &&
+            !ecMatchesFocus(@"window", @"field", nil) &&
+            ecPasteTitle(@"粘贴") && ecPasteTitle(@"Paste") && !ecPasteTitle(@"Delete") &&
             ecCommand(menu,@"V",@0) && ecCommand(menu,@"v",@0) &&
             !ecCommand(menu,@"v",nil) && !ecCommand(menu,@"v",@1) &&
             !ecCommand(menu,@"v",@8) && !ecCommand(menu,@"c",@0) &&

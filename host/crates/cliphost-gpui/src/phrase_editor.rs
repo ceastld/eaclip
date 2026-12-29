@@ -2,9 +2,9 @@
 use super::*;
 
 impl PhraseState {
-    fn accepts_text(&self, folder: &str, body: &str, from_image: bool) -> bool {
+    fn accepts_text(&self, folder: &str, body: &str, prefilled: bool) -> bool {
         self.ready
-            && (!from_image || (!self.loading && !self.dirty && self.error.is_none()))
+            && (!prefilled || (!self.loading && !self.dirty && self.error.is_none()))
             && self.tree.folder_exists(folder)
             && !body.trim().is_empty()
     }
@@ -37,6 +37,30 @@ impl ClipboardPreview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let from_image = recognized.is_some();
+        self.open_text_draft_with(target, compact, recognized, from_image, window, cx);
+    }
+
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    pub(in crate::view) fn open_clipboard_text_draft(
+        &mut self,
+        target: String,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_text_draft_with(target, false, Some(text), false, window, cx);
+    }
+
+    fn open_text_draft_with(
+        &mut self,
+        target: String,
+        compact: bool,
+        initial: Option<String>,
+        from_image: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.phrases.draft.is_some() || self.history_dialog || self.exit_pending {
             return;
         }
@@ -58,7 +82,7 @@ impl ClipboardPreview {
             input.set_placeholder(tr("默认使用正文首行", "Defaults to the first line"), cx);
             input
         });
-        let from_image = recognized.is_some();
+        let prefilled = initial.is_some();
         let body = cx.new(|cx| {
             let mut input = MultilineInput::new(window, cx);
             input.set_colors(colors, cx);
@@ -67,7 +91,7 @@ impl ClipboardPreview {
                 tr("输入或粘贴要收藏的文字…", "Type or paste text to save…"),
                 cx,
             );
-            if let Some(text) = recognized {
+            if let Some(text) = initial {
                 input.set_text(text, window, cx);
             }
             input
@@ -97,6 +121,7 @@ impl ClipboardPreview {
             title,
             body,
             from_image,
+            prefilled,
             target,
             scope: compact.then(|| self.phrases.source.clone()),
             picking: false,
@@ -105,7 +130,7 @@ impl ClipboardPreview {
             error: None,
             _subscriptions: subscriptions,
         });
-        if from_image {
+        if prefilled {
             self.invalidate_phrases(cx);
         }
         self.sync_overlay_guard();
@@ -153,7 +178,7 @@ impl ClipboardPreview {
         }
         if !self
             .phrases
-            .accepts_text(&draft.target, draft.body.read(cx).text(), draft.from_image)
+            .accepts_text(&draft.target, draft.body.read(cx).text(), draft.prefilled)
         {
             return;
         }
@@ -248,12 +273,14 @@ impl ClipboardPreview {
             && self.phrases.accepts_text(
                 &draft.target,
                 draft.body.read(cx).text(),
-                draft.from_image,
+                draft.prefilled,
             );
         let card_width = (f32::from(window.viewport_size().width) - 24.).clamp(100., 392.);
         let card_height = (f32::from(window.viewport_size().height) - 24.).max(130.);
         let caption = if draft.from_image {
             tr("核对识别文字", "Review recognized text")
+        } else if draft.prefilled {
+            tr("核对剪贴板文字", "Review clipboard text")
         } else {
             tr("添加文本收藏", "Add text")
         };

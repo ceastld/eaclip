@@ -217,8 +217,12 @@ fn main_page_search_schema(id: &str) -> Option<Value> {
             {"key":"runtime","label":tr("重启或退出 EaClip", "Restart or quit EaClip"),"description":"程序管理 重启程序 退出程序 重启 EaClip 退出 EaClip restart EaClip quit EaClip exit"}
         ])),
         DEVICES_PAGE => (tr("跨设备", "Devices"), json!([
-            {"key":"pairing","label":tr("设备发现与互传", "Device discovery and sharing"),"description":"局域网互传 设备互传 配对码 连接 附近设备 同账号设备 跨网发现 直连 手机 Alinko LAN VPN transfer pair devices connections"},
-            {"key":"sync","label":tr("剪贴板同步", "Clipboard sync"),"description":"设备同步 同步到同账号设备 文本 图片 自动同步 sync text images automatic"},
+            {"key":"pairing","label":tr("设备发现与互传", "Device discovery and sharing"),"description":if cfg!(target_os = "macos") {
+                "局域网互传 设备互传 配对码 连接 附近设备 直连 手机 LAN transfer pair devices connections"
+            } else { "局域网互传 设备互传 配对码 连接 附近设备 同账号设备 跨网发现 直连 手机 Alinko LAN VPN transfer pair devices connections" }},
+            {"key":"sync","label":tr("剪贴板同步", "Clipboard sync"),"description":if cfg!(target_os = "macos") {
+                "设备同步 文本 图片 sync text images"
+            } else { "设备同步 同步到同账号设备 文本 图片 自动同步 sync text images automatic" }},
             {"key":"receive","label":tr("接收文件", "Received files"),"description":"收到文件后加入剪贴板列表 received files clipboard"},
             {"key":"advanced","label":tr("高级连接设置", "Connection settings"),"description":"监听端口 本机设备名称 本机名称 port device name"}
         ])),
@@ -7926,8 +7930,8 @@ impl Render for SettingsWindow {
                     <div text_size={px(s.description_font_size)} line_height={relative(1.6)}
                         text_color={color(&t.text_muted)}>
                         {if cfg!(target_os = "macos") {
-                            tr("请仅与信任的设备配对。启用同步后，已配对的设备将自动同步剪贴板。",
-                                "Pair only trusted devices. Paired devices share clipboard content automatically when sync is on.")
+                            tr("仅与信任的设备配对。开发版会把手动配对的凭据保存在本机配置文件中，尚未使用钥匙串。",
+                                "Pair only trusted devices. This build stores manual pairing credentials in local settings outside Keychain.")
                         } else {
                             tr("登录同一 Alinko 账号可跨网发现设备。互传和同步需要直连。",
                                 "Sign in to the same Alinko account to find devices across networks. Sharing and sync require a direct connection.")

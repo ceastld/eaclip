@@ -1397,7 +1397,14 @@ pub fn render_row_number(
     let foreground = if shortcut.is_none() { color(&t.text_muted).opacity(0.8) } else { crate::motion::mix_hsla(
         color(&t.text_muted).opacity(p.paused_text_alpha), active_text, active_amount,
     ) };
-    let description = if active {
+    let description = if cfg!(target_os = "macos") && active {
+        format!("{} {label} {}", tr("按", "Press"), tr(
+            "复制此条，再到目标应用按 ⌘V 粘贴。",
+            "to copy this item, then press ⌘V in the destination app.",
+        ))
+    } else if cfg!(target_os = "macos") {
+        inactive_reason.to_owned()
+    } else if active {
         format!("{} {label} {}", tr("按", "Press"), tr(
             "粘贴此条。外部开始打字后退出数字接管；数字开头请先按 Esc。",
             "to paste this item. Typing outside releases digit keys; press Esc before entering a number.",

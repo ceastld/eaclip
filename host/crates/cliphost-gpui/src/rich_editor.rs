@@ -1154,6 +1154,14 @@ mod clipboard_paste;
 #[cfg(any(target_os = "macos", test))]
 #[path = "editor_paste.rs"]
 mod macos_paste;
+
+/// Capture just once on AppKit's main thread after an explicit user choice.
+/// The returned job projects rich-only formats into inert text off-thread.
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+pub(crate) fn macos_favorite_text_reader() -> Option<impl FnOnce() -> Option<String> + Send + 'static> {
+    let snapshot = macos_paste::read(false)?;
+    Some(move || snapshot.project().text)
+}
 use clipboard_paste::{HtmlClipboardLine, HtmlClipboardPlan, HtmlClipboardSpan};
 #[path = "editor_html_list_autofill.rs"]
 mod html_list_autofill;

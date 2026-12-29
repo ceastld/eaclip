@@ -1305,6 +1305,14 @@ impl ClipboardPreview {
             match event {
                 FavoritesEvent::AddTextInFolder(parent) => this.open_phrase_draft(parent.clone(), false, window, cx),
                 #[cfg(all(target_os = "macos", feature = "fusion"))]
+                FavoritesEvent::MacClipboardText { folder, text, ticket } => {
+                    if this.favorites_active && !this.exit_pending && !this.list_overlay_open()
+                        && this.model.host().is_some_and(|host| host.is_native_clipboard_action_current(ticket))
+                    {
+                        this.open_clipboard_text_draft(folder.clone(), text.clone(), window, cx);
+                    }
+                }
+                #[cfg(all(target_os = "macos", feature = "fusion"))]
                 FavoritesEvent::MacImageOrPin(action) => {
                     if this.favorites_active {
                         this.macos_open_selected(*action, cx);
@@ -1437,7 +1445,32 @@ impl ClipboardPreview {
         }
     }
 
-    fn sync_keyboard_paste_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    #[cfg(target_os = "macos")]
+    fn macos_digit_copy(&self, window: &Window, cx: &gpui::App) -> crate::history_keyboard::MacDigitCopy {
+        let search = self.search.read(cx);
+        crate::history_keyboard::MacDigitCopy {
+            enabled: self.configuration["usingNumberKeyToPaste"].as_bool().unwrap_or(true),
+            history_focused: self.macos_list_edit_target(window, cx) == Some(ListEditTarget::History),
+            searching: !self.query.is_empty() || !search.text().is_empty()
+                || search.focus_handle().is_focused(window) || search.is_composing(),
+            editing: self.editor_window.is_some() || crate::editor::has_active_input_windows(),
+            blocked: self.loading || self.phrases.picking_source || !self.macos_history_drag_ready(cx)
+                || self.native_drag_over.is_some() || cx.has_active_drag()
+                || self.image_ocr_pending.is_some() || self.main_transition_pending
+                || !self.model.host().is_some_and(|host| {
+                    // AppKit context menus also hold a host lease while they
+                    // prepare an action, before the popup itself is visible.
+                    let state = host.hide_snapshot();
+                    host.native_clipboard_list_presented() && !state.spa_modal_open
+                        && !state.has_open_host_overlay && !state.is_layout_busy
+                        && !state.move_interaction_active
+                }),
+            rows: self.page.rows.len(),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn hooked_digit_status(&self, window: &Window, cx: &gpui::App) -> (bool, bool, Option<&'static str>) {
         let editing = self.editor_window.is_some() || crate::editor::has_active_input_windows();
         let searching = !self.query.is_empty() || self.search.read(cx).focus_handle().is_focused(window)
             || self.search.read(cx).is_composing();
@@ -1492,6 +1525,18 @@ impl ClipboardPreview {
         if !active && reason.is_none() {
             reason = Some(tr("当前未接管数字键。", "Number keys are not currently captured."));
         }
+        (visible, active, reason)
+    }
+
+    fn sync_keyboard_paste_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(not(target_os = "macos"))]
+        let (visible, active, reason) = self.hooked_digit_status(window, cx);
+        #[cfg(target_os = "macos")]
+        let (visible, active, reason) = {
+            let reason = self.macos_digit_copy(window, cx).inactive_reason();
+            let visible = !self.favorites_active && !self.exit_pending && window.is_window_active();
+            (visible, visible && reason.is_none(), reason)
+        };
         let reason = reason.map(str::to_owned);
         if self.keyboard_paste_active != active || self.keyboard_paste_reason != reason
             || self.keyboard_paste_visible != visible
@@ -7549,6 +7594,17 @@ impl Render for ClipboardPreview {
                     return;
                 }
                 let modifiers = &event.keystroke.modifiers;
+                #[cfg(target_os = "macos")]
+                if let Some(index) = this.macos_digit_copy(window, cx).index(
+                    &event.keystroke.key, modifiers, event.is_held,
+                ) {
+                    this.select_single(index);
+                    this.execute_selected("copy", cx);
+                    cx.notify();
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.focus.is_focused(window)
                     && crate::history_keyboard::shortcut_modifier(modifiers)
                     && modifiers.number_of_modifiers() == 1

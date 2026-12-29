@@ -77,6 +77,8 @@ mod macos_local_paths;
 #[cfg(any(target_os = "macos", all(windows, test)))]
 #[path = "macos_fifo.rs"]
 mod macos_fifo;
+#[cfg(target_os = "macos")]
+pub use macos_fifo::MacPasteTarget;
 #[path = "reopen_host.rs"]
 mod reopen_host;
 #[cfg(feature = "fusion")]

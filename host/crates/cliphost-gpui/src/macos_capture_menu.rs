@@ -1,6 +1,6 @@
 //! Install only for an interactive, non-isolated session. Nothing captures or
 //! reads the pasteboard until the user chooses a menu action.
-use cliphost_core::{i18n::tr, HostState};
+use cliphost_core::{host::MacPasteTarget, i18n::tr, HostState};
 use cliphost_gpui::view::ClipboardPreview;
 use gpui::{actions, App, KeyBinding, Menu, MenuItem, PromptLevel, WindowHandle};
 use rustshot::{
@@ -10,9 +10,13 @@ use rustshot::{
 };
 use std::{
     cell::Cell,
+    ffi::c_void,
     fmt::Display,
     rc::Rc,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -154,7 +158,10 @@ fn start_recording(handle: MainWindow, cx: &mut App) {
 // AppKit callbacks may arrive inside an existing App borrow. Queue
 // the command and its source before invoking GPUI or presenting a panel.
 unsafe extern "C" {
-    fn eaclip_macos_status_install(send: extern "C" fn(u32, u64, i32), chinese: bool) -> bool;
+    fn eaclip_macos_status_install(
+        send: extern "C" fn(u32, u64, *mut c_void),
+        chinese: bool,
+    ) -> bool;
     fn eaclip_macos_queue_sync(token: u64, next: u32, total: u32, busy: bool);
     fn eaclip_macos_queue_error(text: *const u8, len: usize);
 }
@@ -162,19 +169,47 @@ unsafe extern "C" {
 struct StatusCommand {
     command: u32,
     token: u64,
-    pid: i32,
+    target: Option<MacPasteTarget>,
     received: Instant,
 }
 
 static STATUS: std::sync::OnceLock<tokio::sync::mpsc::Sender<StatusCommand>> =
     std::sync::OnceLock::new();
 
-extern "C" fn status_command(command: u32, token: u64, pid: i32) {
+struct QueueCancel {
+    token: u64,
+    cancelled: Arc<AtomicBool>,
+    changed: Arc<tokio::sync::Notify>,
+}
+
+thread_local! {
+    // Only the AppKit main thread updates or invokes this menu capability.
+    static QUEUE_CANCEL: Cell<Option<QueueCancel>> = const { Cell::new(None) };
+}
+
+extern "C" fn status_command(command: u32, token: u64, snapshot: *mut c_void) {
+    // Take ownership immediately, including on channel saturation or shutdown.
+    let target = (command == 14 || !snapshot.is_null())
+        .then(|| unsafe { MacPasteTarget::from_raw(snapshot) });
+    if command == 15 {
+        // Cancellation must reach the final AX guard synchronously, even if
+        // the status channel is full or the worker just rotated its token.
+        QUEUE_CANCEL.with(|slot| {
+            let Some(active) = slot.take() else { return };
+            if active.token == token {
+                active.cancelled.store(true, Ordering::Release);
+                active.changed.notify_one();
+            } else {
+                slot.set(Some(active));
+            }
+        });
+        return;
+    }
     if let Some(tx) = STATUS.get() {
         let _ = tx.try_send(StatusCommand {
             command,
             token,
-            pid,
+            target,
             received: Instant::now(),
         });
     }
@@ -186,14 +221,23 @@ fn follow_queue(host: Arc<HostState>, cx: &mut App) {
         let mut last = None;
         loop {
             let worker = host.clone();
-            let state = cx
+            let indicator = cx
                 .background_executor()
                 .spawn(async move { worker.macos_fifo_indicator() })
                 .await;
+            let state = indicator.as_ref().map(|(status, _)| *status);
             if state != last {
                 let (token, next, total, busy) = state.unwrap_or_default();
+                let cancel = indicator.map(|(_, cancelled)| QueueCancel {
+                    token,
+                    cancelled,
+                    changed: changed.clone(),
+                });
                 if cx
-                    .update(|_| unsafe { eaclip_macos_queue_sync(token, next, total, busy) })
+                    .update(|_| {
+                        QUEUE_CANCEL.with(|slot| slot.set(cancel));
+                        unsafe { eaclip_macos_queue_sync(token, next, total, busy) }
+                    })
                     .is_err()
                 {
                     break;
@@ -230,14 +274,10 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
         while let Some(StatusCommand {
             command,
             token,
-            pid,
+            target,
             received,
         }) = rx.recv().await
         {
-            if command == 15 {
-                host.macos_fifo_cancel(token);
-                continue;
-            }
             if matches!(command, 13 | 14) {
                 let worker = host.clone();
                 // Keep Cancel available while the target application responds.
@@ -246,9 +286,7 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
                         if received.elapsed() > Duration::from_secs(2) {
                             return;
                         }
-                        if let Err(message) =
-                            worker.macos_fifo_next(token, (command == 14).then_some(pid), received)
-                        {
+                        if let Err(message) = worker.macos_fifo_next(token, target, received) {
                             // AppKit copies the message and presents it on the main queue.
                             unsafe { eaclip_macos_queue_error(message.as_ptr(), message.len()) };
                         }

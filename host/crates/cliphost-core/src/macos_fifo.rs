@@ -53,12 +53,21 @@ fn fresh_token() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+// AX has already checked the foreground control and pasteboard. Waiting for
+// another operation here would make those observations stale before Press.
+fn final_press_check<T>(state: &host_lock::HostLock<T>, current: impl FnOnce(&T) -> bool) -> bool {
+    state.try_lock().is_some_and(|inner| current(&inner))
+}
+
 pub(super) struct Queue {
     entries: Vec<Entry>,
     consumed: usize,
     token: u64,
     version: Option<i64>,
     busy: bool,
+    // This handle belongs to the whole preview, including retries. The menu
+    // can cancel it immediately, without a round trip through a busy worker.
+    cancelled: Arc<AtomicBool>,
 }
 
 impl Queue {
@@ -86,12 +95,16 @@ impl Queue {
             token: fresh_token(),
             version,
             busy: false,
+            cancelled: Arc::new(AtomicBool::new(false)),
         })
     }
 
     // Match the complete suffix. Removing an item elsewhere in the app
     // must not paste its neighbour into a field that expected the missing item.
     fn head(&self, ids: &[String]) -> Option<&Entry> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return None;
+        }
         let rest = self.entries.get(self.consumed..)?;
         (rest.iter().map(|e| &e.id).eq(ids.iter()))
             .then(|| rest.first())
@@ -99,7 +112,11 @@ impl Queue {
     }
 
     fn reserve(&mut self, token: u64, board: i64) -> Result<(), String> {
-        if token == 0 || self.token != token || self.version != Some(board) {
+        if self.cancelled.load(Ordering::Acquire)
+            || token == 0
+            || self.token != token
+            || self.version != Some(board)
+        {
             return Err(RETIRED.into());
         }
         if self.busy {
@@ -153,7 +170,7 @@ mod native {
     }
 
     unsafe extern "C" {
-        fn eaclip_queue_begin(pid: i32, output: *mut *mut c_void) -> i32;
+        fn eaclip_queue_begin(handle: *mut c_void) -> i32;
         fn eaclip_queue_execute(
             handle: *mut c_void,
             version: i64,
@@ -177,17 +194,20 @@ mod native {
         }
     }
 
-    // Lives entirely on one background worker. No event taps or global
-    // keystrokes. The target's own Paste command is invoked at most once.
-    struct Target(*mut c_void);
-    impl Target {
-        fn capture(pid: i32) -> Result<Self, String> {
-            let mut pointer = std::ptr::null_mut();
-            target_result(unsafe { eaclip_queue_begin(pid, &mut pointer) })?;
-            if pointer.is_null() {
-                return Err(RETIRED.into());
-            }
-            Ok(Self(pointer))
+    /// A single-use focus snapshot taken at the initiating menu/key event.
+    /// Even a missing target stays a paste attempt, never a copy-only action.
+    pub struct MacPasteTarget(*mut c_void);
+    // The AppKit callback transfers ownership to a single worker. The retained
+    // AX references can be used/released off the main thread. No shared access.
+    unsafe impl Send for MacPasteTarget {}
+    impl MacPasteTarget {
+        /// # Safety
+        /// Pass only NULL or a unique +1 result of eaclip_queue_snapshot.
+        pub unsafe fn from_raw(handle: *mut c_void) -> Self {
+            Self(handle)
+        }
+        fn begin(&self) -> Result<(), String> {
+            target_result(unsafe { eaclip_queue_begin(self.0) })
         }
         fn check(
             &self,
@@ -196,17 +216,28 @@ mod native {
             step: &Step,
             host: &HostState,
         ) -> Result<(), String> {
-            struct Gate<'a>(&'a Step, &'a HostState);
+            struct Gate<'a> {
+                step: &'a Step,
+                host: &'a HostState,
+                press: bool,
+            }
             extern "C" fn current(context: *const c_void) -> bool {
                 // Synchronous and only after the last blocking accessibility
                 // query. Never hold the host lock across the target action.
                 let gate = unsafe { &*context.cast::<Gate<'_>>() };
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    gate.0.current(gate.1).is_ok()
+                    if gate.press {
+                        final_press_check(gate.host.inner.as_ref(), |inner| {
+                            gate.step.matches(inner)
+                        })
+                    } else {
+                        // The preparation pass still has a full recheck ahead.
+                        gate.step.current(gate.host).is_ok()
+                    }
                 }))
                 .unwrap_or(false)
             }
-            let guard = Gate(step, host);
+            let guard = Gate { step, host, press };
             target_result(unsafe {
                 eaclip_queue_execute(
                     self.0,
@@ -218,7 +249,7 @@ mod native {
             })
         }
     }
-    impl Drop for Target {
+    impl Drop for MacPasteTarget {
         fn drop(&mut self) {
             unsafe { eaclip_queue_release(self.0) }
         }
@@ -242,16 +273,17 @@ mod native {
     }
 
     impl Step {
-        fn current(&self, host: &HostState) -> Result<(), String> {
-            let inner = host.inner.lock();
-            if Instant::now() >= self.deadline
-                || inner.fifo_generation != self.generation
-                || !inner.macos_fifo.current.as_ref().is_some_and(|q| {
+        fn matches(&self, inner: &HostInner) -> bool {
+            Instant::now() < self.deadline
+                && inner.fifo_generation == self.generation
+                && inner.macos_fifo.current.as_ref().is_some_and(|q| {
                     q.token == self.token
                         && q.busy
                         && q.head(inner.fifo.as_deref().unwrap_or_default()) == Some(&self.entry)
                 })
-            {
+        }
+        fn current(&self, host: &HostState) -> Result<(), String> {
+            if !self.matches(&host.inner.lock()) {
                 return Err(RETIRED.into());
             }
             Ok(())
@@ -302,7 +334,7 @@ mod native {
         fn deliver(
             &self,
             host: &HostState,
-            pid: Option<i32>,
+            target: Option<MacPasteTarget>,
             received: Instant,
             published: &mut Option<i64>,
         ) -> Result<(), String> {
@@ -310,7 +342,9 @@ mod native {
             if received.elapsed() > Duration::from_millis(300) {
                 return Err(RETIRED.into());
             }
-            let target = pid.map(Target::capture).transpose()?;
+            if let Some(target) = &target {
+                target.begin()?;
+            }
             let item = self.load(host)?;
             let handles = if item.kind == ClipKind::FileClipItem {
                 macos_local_paths::pin_paths(&item.file_paths, None)?
@@ -374,10 +408,10 @@ mod native {
             self.inner.lock().macos_fifo.changed.clone()
         }
 
-        /// Only the ordinal, total and opaque action token leave the host.
+        /// Only progress, the action token and this queue's cancellation flag.
         /// Unlike fifo_status, this must not fetch or reveal the next item.
-        pub fn macos_fifo_indicator(&self) -> Option<(u64, u32, u32, bool)> {
-            let (generation, version, expired, status) = {
+        pub fn macos_fifo_indicator(&self) -> Option<((u64, u32, u32, bool), Arc<AtomicBool>)> {
+            let (generation, version, expired, status, cancel) = {
                 let inner = self.inner.lock();
                 let q = inner.macos_fifo.current.as_ref()?;
                 let ids = inner.fifo.as_deref()?;
@@ -390,6 +424,7 @@ mod native {
                     q.version,
                     stale,
                     (q.token, next, total, q.busy),
+                    q.cancelled.clone(),
                 )
             };
             if expired || (!status.3 && (version.is_none() || fifo_version() != version)) {
@@ -397,30 +432,16 @@ mod native {
                 // Reading changeCount may race our own successful write. Never
                 // cancel the replacement head or a newly armed queue.
                 if inner.fifo_generation != generation
-                    || !inner
-                        .macos_fifo
-                        .current
-                        .as_ref()
-                        .is_some_and(|q| q.token == status.0 && !q.busy)
+                    || !inner.macos_fifo.current.as_ref().is_some_and(|q| {
+                        q.token == status.0 && (!q.busy || cancel.load(Ordering::Acquire))
+                    })
                 {
                     return None;
                 }
                 retire_locked(&mut inner);
                 return None;
             }
-            Some(status)
-        }
-
-        pub fn macos_fifo_cancel(&self, token: u64) {
-            let mut inner = self.inner.lock();
-            if inner
-                .macos_fifo
-                .current
-                .as_ref()
-                .is_some_and(|q| q.token == token)
-            {
-                retire_locked(&mut inner);
-            }
+            Some((status, cancel))
         }
 
         /// A single action uses a fresh receiver, captured by the menu/hotkey
@@ -428,7 +449,7 @@ mod native {
         pub fn macos_fifo_next(
             &self,
             token: u64,
-            pid: Option<i32>,
+            target: Option<MacPasteTarget>,
             received: Instant,
         ) -> Result<(), String> {
             self.require_external_effects("advance Mac paste queue")?;
@@ -465,7 +486,7 @@ mod native {
                 step
             };
             let mut published = None;
-            let result = step.deliver(self, pid, received, &mut published);
+            let result = step.deliver(self, target, received, &mut published);
             let mut inner = self.inner.lock();
             if inner.fifo_generation == step.generation {
                 if inner.fifo.is_none() {
@@ -487,6 +508,8 @@ mod native {
         inner.fifo_last_activity = None;
     }
 }
+#[cfg(target_os = "macos")]
+pub use native::MacPasteTarget;
 #[cfg(target_os = "macos")]
 pub(super) use native::Session;
 
@@ -551,6 +574,45 @@ mod tests {
         assert!(q.reserve(q.token, 96 + (1i64 << 32)).is_err());
         let mut next = Queue::from_preview(&entries(&items), &items, Some(96)).unwrap();
         assert!(next.reserve(q.token, 96).is_err());
+    }
+
+    #[test]
+    fn macos_fifo_final_press_rejects_contention_and_rechecks_the_live_token() {
+        let state = host_lock::HostLock::new(12_u64);
+        assert!(final_press_check(&state, |token| *token == 12));
+        {
+            let mut guard = state.lock();
+            assert!(!final_press_check(&state, |_| panic!(
+                "busy state was read"
+            )));
+            *guard = 13;
+        }
+        assert!(!final_press_check(&state, |token| *token == 12));
+        assert!(final_press_check(&state, |token| *token == 13));
+    }
+
+    #[test]
+    fn macos_fifo_cancel_follows_a_busy_queue_but_never_its_replacement() {
+        let items = [sample("first"), sample("second")];
+        let ids = items.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+        for advanced in [false, true] {
+            let mut q = Queue::from_preview(&entries(&items), &items, Some(1)).unwrap();
+            let menu = q.cancelled.clone();
+            let token = q.token;
+            q.reserve(token, 1).unwrap();
+            if !advanced {
+                menu.store(true, Ordering::Release);
+                assert!(q.head(&ids).is_none());
+            }
+            q.release(token, Some(2), advanced);
+            assert_ne!(q.token, token);
+            menu.store(true, Ordering::Release);
+            assert!(q.head(&ids[usize::from(advanced)..]).is_none());
+            assert!(q.reserve(q.token, 2).is_err());
+            let mut next = Queue::from_preview(&entries(&items), &items, Some(2)).unwrap();
+            menu.store(true, Ordering::Release);
+            assert!(next.reserve(next.token, 2).is_ok());
+        }
     }
 
     #[cfg(target_os = "macos")]

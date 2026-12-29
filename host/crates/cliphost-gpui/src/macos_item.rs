@@ -15,6 +15,7 @@ unsafe extern "C" {
 struct Selected {
     id: String,
     ids: Vec<String>,
+    images: bool,
     favorite: bool,
     folder: String,
     actions: Vec<ItemAction>,
@@ -82,8 +83,12 @@ fn menu_actions(rows: &[(&str, bool)], favorite: bool) -> Vec<ItemAction> {
         }
     }
     if !favorite {
-        if !single && rows.iter().all(|row| image_kind(row.0) == Some(true)) {
-            actions.push(PinImages);
+        if (2..=4096).contains(&rows.len())
+            && rows.iter().all(|row| image_kind(row.0) == Some(true))
+        {
+            if rows.len() <= 24 {
+                actions.push(PinImages);
+            }
             actions.push(Compose);
         }
         if single && matches!(kind, "ImageClipItem" | "Image" | "FileClipItem" | "File") {
@@ -104,6 +109,43 @@ fn menu_actions(rows: &[(&str, bool)], favorite: bool) -> Vec<ItemAction> {
         actions.push(Delete);
     }
     actions
+}
+
+// Placement changes the history context menu only. It must not change the
+// payload kind, app menu, keyboard commands or a favorite's available tools.
+fn image_menu_layout(actions: &mut Vec<ItemAction>, config: &serde_json::Value) -> Vec<ItemAction> {
+    use cliphost_core::image_menu::{Placement, TOOLS};
+    use ItemAction::*;
+    let mut submenu = Vec::new();
+    actions.retain(|action| {
+        let key = match action {
+            Pin | PinImages => "raishot-pin",
+            Annotate => "raishot-edit",
+            Adjust => "image-adjust",
+            Compare => "image-compare",
+            Compose => "image-collage",
+            Recognize => "raishot-ocr",
+            Inspect => "image-view",
+            SplitImage => "image-split",
+            CopyGif => "copy-as-gif",
+            ExportPdf => "image-pdf",
+            ExportBatch => "image-batch",
+            _ => return true,
+        };
+        match TOOLS
+            .iter()
+            .find(|tool| tool.key == key)
+            .map(|tool| tool.placement(config))
+        {
+            Some(Placement::Secondary) => {
+                submenu.push(*action);
+                true
+            }
+            Some(Placement::Primary) => true,
+            _ => false,
+        }
+    });
+    submenu
 }
 
 fn split_action(kind: &str, summary: &str, display: &str, files: i32) -> Option<ItemAction> {
@@ -304,12 +346,13 @@ impl ClipboardPreview {
         {
             return None;
         }
-        let (id, ids, actions, generation, folder) = if self.favorites_active {
+        let (id, ids, images, actions, generation, folder) = if self.favorites_active {
             let (item, generation) = self.favorites.as_ref()?.read(cx).macos_selected(cx)?;
             let actions = menu_actions(&[(&item.kind, false)], true);
             (
                 &item.id,
                 vec![item.id.clone()],
+                image_kind(&item.kind) == Some(true),
                 actions,
                 generation,
                 item.parent_id.clone(),
@@ -354,6 +397,7 @@ impl ClipboardPreview {
             (
                 &self.selected_id,
                 ids,
+                rows.iter().all(|row| image_kind(row.0) == Some(true)),
                 actions,
                 self.generation,
                 String::new(),
@@ -365,6 +409,7 @@ impl ClipboardPreview {
         Some(Selected {
             id: id.clone(),
             ids,
+            images,
             favorite: self.favorites_active,
             folder,
             actions,
@@ -415,8 +460,13 @@ impl ClipboardPreview {
                     && r.item.text_length.is_some()
                     && r.item.summary.ends_with("...")
             });
+        let mut actions = item.actions.clone();
+        let submenu = if item.images {
+            image_menu_layout(&mut actions, &self.configuration)
+        } else {
+            Vec::new()
+        };
         cx.spawn(async move |this, cx| {
-            let mut actions = item.actions.clone();
             if truncated {
                 let worker = host.clone();
                 let ticket = request.clone();
@@ -441,7 +491,7 @@ impl ClipboardPreview {
                 return;
             }
             let (tx, rx) = tokio::sync::oneshot::channel();
-            macos_pin::item_menu(&actions, move |action| {
+            macos_pin::item_menu_with_tools(&actions, &submenu, move |action| {
                 let _ = tx.send(action);
             });
             let choice = rx.await.ok().flatten();
@@ -477,7 +527,14 @@ impl ClipboardPreview {
                         if unsafe { eaclip_macos_queue_available() } {
                             this.open_fifo(item.ids, cx);
                         } else {
-                            this.show_notice(tr("连续粘贴需要菜单栏图标。","The menu bar item is required for the paste queue.").into(),cx);
+                            this.show_notice(
+                                tr(
+                                    "连续粘贴需要菜单栏图标。",
+                                    "The menu bar item is required for the paste queue.",
+                                )
+                                .into(),
+                                cx,
+                            );
                         }
                     }
                     ItemAction::CopyGif => {
@@ -500,8 +557,12 @@ impl ClipboardPreview {
                     ItemAction::SplitLines => this.run_menu_action("split-lines", item.ids, cx),
                     ItemAction::SplitFiles => this.run_menu_action("split-files", item.ids, cx),
                     ItemAction::Reveal => this.run_menu_action("reveal-file", item.ids, cx),
-                    ItemAction::Compose | ItemAction::ExportPdf | ItemAction::ExportBatch
-                    | ItemAction::SplitImage | ItemAction::Adjust | ItemAction::Inspect
+                    ItemAction::Compose
+                    | ItemAction::ExportPdf
+                    | ItemAction::ExportBatch
+                    | ItemAction::SplitImage
+                    | ItemAction::Adjust
+                    | ItemAction::Inspect
                     | ItemAction::Compare => this.macos_open_selected(action, cx),
                     ItemAction::MoveToTop | ItemAction::Unpin | ItemAction::ToggleTop => {
                         this.run_menu_action("pin-toggle", item.ids, cx)
@@ -540,7 +601,10 @@ impl ClipboardPreview {
         }) else {
             self.show_notice(
                 if pdf {
-                    tr("请选择 1 至 128 张静态图片。", "Select 1 to 128 still images.")
+                    tr(
+                        "请选择 1 至 128 张静态图片。",
+                        "Select 1 to 128 still images.",
+                    )
                 } else if compose {
                     tr(
                         "请在历史中选中至少两张静态图片。",
@@ -575,8 +639,8 @@ impl ClipboardPreview {
         let ticket = request.clone();
         let ids = item.ids.clone();
         let favorite = item.favorite;
-        let batch = item.actions.contains(&ItemAction::PinImages);
-        let image = batch || item.actions.contains(&ItemAction::Annotate);
+        let batch = pin && ids.len() > 1;
+        let image = item.images;
         cx.spawn(async move |this, cx| {
             let data = cx
                 .background_executor()
@@ -674,8 +738,10 @@ mod tests {
         );
         assert_eq!(
             menu_actions(&[image], false),
-            [Copy, PasteQueue, CopyGif, Pin, Annotate, Recognize, Adjust, Inspect, SplitImage, ExportPdf,
-             Reveal, Edit, Favorite, FavoriteTo, Unpin, Delete]
+            [
+                Copy, PasteQueue, CopyGif, Pin, Annotate, Recognize, Adjust, Inspect, SplitImage,
+                ExportPdf, Reveal, Edit, Favorite, FavoriteTo, Unpin, Delete
+            ]
         );
         assert_eq!(
             menu_actions(&[text, ("TextClipItem", true)], false),
@@ -692,7 +758,15 @@ mod tests {
         );
         assert_eq!(
             menu_actions(&[files, text, image], false),
-            [Copy, CopyReversed, PasteQueue, Favorite, FavoriteTo, ToggleTop, Delete]
+            [
+                Copy,
+                CopyReversed,
+                PasteQueue,
+                Favorite,
+                FavoriteTo,
+                ToggleTop,
+                Delete
+            ]
         );
         assert!(!menu_actions(&[files], false).contains(&Pin));
         assert!(!menu_actions(&[image, image], false).contains(&Recognize));
@@ -705,20 +779,20 @@ mod tests {
     #[test]
     fn macos_queue_menu_supports_history_only_and_caps_explicit_selections() {
         use ItemAction::PasteQueue;
-        let text=("TextClipItem",false);
-        assert!(menu_actions(&[text],false).contains(&PasteQueue));
-        assert!(menu_actions(&[text;50],false).contains(&PasteQueue));
-        assert!(!menu_actions(&[text;51],false).contains(&PasteQueue));
-        assert!(!menu_actions(&[text],true).contains(&PasteQueue));
-        assert!(!menu_actions(&[text,("QuickerAction",false)],false).contains(&PasteQueue));
+        let text = ("TextClipItem", false);
+        assert!(menu_actions(&[text], false).contains(&PasteQueue));
+        assert!(menu_actions(&[text; 50], false).contains(&PasteQueue));
+        assert!(!menu_actions(&[text; 51], false).contains(&PasteQueue));
+        assert!(!menu_actions(&[text], true).contains(&PasteQueue));
+        assert!(!menu_actions(&[text, ("QuickerAction", false)], false).contains(&PasteQueue));
     }
 
     #[test]
     fn macos_image_tools_route_exact_counts_and_reject_mixed_records() {
         use ItemAction::*;
         let image = ("ImageClipItem", false);
-        for n in [1,2,3,24,25,128,129] {
-            let actions = menu_actions(&vec![image;n], false);
+        for n in [1, 2, 3, 24, 25, 128, 129] {
+            let actions = menu_actions(&vec![image; n], false);
             for tool in [Inspect, Adjust, SplitImage] {
                 assert_eq!(actions.contains(&tool), n == 1);
             }
@@ -751,6 +825,32 @@ mod tests {
         assert!(!menu_actions(&[image, image], false).contains(&CopyGif));
         assert!(!menu_actions(&[("FileClipItem", false)], false).contains(&CopyGif));
         assert!(!menu_actions(&[("Text", false)], true).contains(&CopyGif));
+    }
+
+    #[test]
+    fn macos_image_menu_places_only_enabled_tools_and_caps_multi_pin() {
+        use ItemAction::*;
+        let image = ("ImageClipItem", false);
+        let mut actions = menu_actions(&[image], false);
+        let tools = image_menu_layout(
+            &mut actions,
+            &json!({"imageMenu":{
+                "raishot-pin":"hidden","raishot-edit":"secondary","copy-as-gif":"primary",
+                "image-pdf":"Hidden","image-view":"invalid"
+            }}),
+        );
+        assert!(!actions.contains(&Pin) && !actions.contains(&ExportPdf));
+        assert!(actions.contains(&CopyGif) && !tools.contains(&CopyGif));
+        assert!(tools.contains(&Annotate) && tools.contains(&Inspect));
+        assert!(actions.contains(&Copy) && actions.contains(&Delete));
+        let mut pair = menu_actions(&[image; 24], false);
+        assert!(pair.contains(&PinImages));
+        image_menu_layout(&mut pair, &json!({"imageMenu":{"raishot-pin":"hidden"}}));
+        assert!(!pair.contains(&PinImages) && pair.contains(&Compose));
+        let large = menu_actions(&[image; 25], false);
+        assert!(
+            !large.contains(&PinImages) && large.contains(&Compose) && large.contains(&ExportPdf)
+        );
     }
 
     #[test]

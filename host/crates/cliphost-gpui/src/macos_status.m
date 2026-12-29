@@ -4,7 +4,10 @@
 #import <Carbon/Carbon.h>
 #include <stdbool.h>
 
-typedef void (*EaClipAction)(uint32_t action, uint64_t token, int32_t pid);
+// A non-NULL snapshot is owned by the callback even if its queue is full.
+typedef void (*EaClipAction)(uint32_t action, uint64_t token, void *snapshot);
+extern void *eaclip_queue_snapshot(int32_t pid);
+extern void eaclip_queue_release(void *snapshot);
 enum { ECShow = 1, ECRegion, ECPin, ECAnnotate, ECManage, ECRecord, ECStop, ECQuit,
        ECMultiscreen, ECGallery, ECQuickSave, ECFavorites,
        ECQueueCopy, ECQueuePaste, ECQueueCancel, ECSettings };
@@ -15,7 +18,14 @@ static EventHandlerRef ecHandler;
 static EventHotKeyRef ecNext;
 static uint64_t ecToken, ecDown;
 static int32_t ecReceiver;
+static void *ecHeldTarget;
 static BOOL ecWorking;
+
+static void ecClearHeld(void) {
+    ecDown = 0;
+    if (ecHeldTarget) eaclip_queue_release(ecHeldTarget);
+    ecHeldTarget = NULL;
+}
 
 static int32_t ecFront(void) {
     NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
@@ -27,7 +37,7 @@ static void ecQueueShortcut(void) {
     if (ecNext && (!ecToken || !ecHandler)) {
         UnregisterEventHotKey(ecNext);
         ecNext = NULL;
-        ecDown = 0;
+        ecClearHeld();
     }
     if (ecHandler && ecToken && !ecNext) {
         EventHotKeyID key = {ecSignature, ECQueuePaste};
@@ -45,12 +55,23 @@ static OSStatus ecPressed(EventHandlerCallRef next, EventRef event, void *unused
         return eventNotHandledErr;
     if (key.id == ECQueuePaste && ecNext) {
         if (GetEventKind(event) == kEventHotKeyPressed) {
-            if (!ecDown && !ecWorking) { ecDown = ecToken; ecReceiver = ecFront(); }
+            if (!ecDown && !ecWorking) {
+                ecDown = ecToken;
+                ecReceiver = ecFront();
+                void *snapshot = eaclip_queue_snapshot(ecReceiver);
+                if (ecDown && ecDown == ecToken && !ecWorking) ecHeldTarget = snapshot;
+                else eaclip_queue_release(snapshot);
+            }
         } else {
             uint64_t held = ecDown;
-            ecDown = 0;
-            if (held && held == ecToken && !ecWorking)
-                ecSend(ECQueuePaste,held,ecReceiver == ecFront() ? ecReceiver : 0);
+            BOOL active = held && held == ecToken && !ecWorking;
+            void *target = NULL;
+            if (active && ecReceiver == ecFront()) {
+                target = ecHeldTarget;
+                ecHeldTarget = NULL;
+            }
+            ecClearHeld();
+            if (active) ecSend(ECQueuePaste,held,target);
         }
         return noErr;
     }
@@ -97,7 +118,9 @@ static BOOL ecEnable(void) {
     if (!ecSend) return;
     if (sender.tag >= ECQueueCopy && sender.tag <= ECQueueCancel) {
         if (!ecToken || (ecWorking && sender.tag != ECQueueCancel)) return;
-        ecSend((uint32_t)sender.tag,ecToken,sender.tag == ECQueuePaste ? ecFront() : 0);
+        uint64_t token = ecToken;
+        void *target = sender.tag == ECQueuePaste ? eaclip_queue_snapshot(ecFront()) : NULL;
+        ecSend((uint32_t)sender.tag,token,target);
     } else ecSend((uint32_t)sender.tag,0,0);
 }
 - (void)renderQueue {
@@ -205,7 +228,7 @@ bool eaclip_macos_queue_available(void) {
 
 void eaclip_macos_queue_sync(uint64_t token,uint32_t next,uint32_t total,bool busy) {
     if (!NSThread.isMainThread || !ecStatus) return;
-    if (ecToken != token) ecDown = 0;
+    if (ecToken != token || busy) ecClearHeld();
     ecToken = token;
     ecWorking = busy;
     ecStatus.next = next;
