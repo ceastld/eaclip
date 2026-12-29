@@ -55,6 +55,8 @@ pub mod reopen;
 pub mod platform;
 pub mod preview;
 mod sensitive_text;
+#[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+pub mod macos_quick;
 pub mod process_filters;
 pub mod raster_layout;
 pub mod service;

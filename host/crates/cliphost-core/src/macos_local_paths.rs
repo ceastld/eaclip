@@ -100,6 +100,18 @@ impl HostState {
         if item.kind != crate::model::ClipKind::ImageClipItem {
             return crate::paste::prepare_copy_record(item, &self.paste_options());
         }
+        crate::clipboard_payload::prepare_managed_image(self.read_macos_managed_image(item, history_digest)?)
+    }
+
+    pub(super) fn read_macos_managed_image(
+        &self,
+        item: &crate::model::ClipRecord,
+        history_digest: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
+        crate::clipboard_payload::require_output_projection(item)?;
+        if item.kind != crate::model::ClipKind::ImageClipItem {
+            return Err("找不到原图。".into());
+        }
         let paths = self.inner.lock().paths.clone();
         let path = Path::new(item.image_path.as_deref().ok_or("找不到原图。")?);
         if !path.starts_with(&paths.image_library) || !paths.is_allowed_image_content_file(path) {
@@ -112,7 +124,7 @@ impl HostState {
         }) {
             return Err("原图已更改，请重新选择。".into());
         }
-        crate::clipboard_payload::prepare_managed_image(bytes)
+        Ok(bytes)
     }
 }
 

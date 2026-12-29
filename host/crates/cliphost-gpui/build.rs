@@ -7,10 +7,17 @@ fn main() {
         if env::var_os("CARGO_FEATURE_FUSION").is_some() {
             sources.extend([
                 "src/macos_status.m",
+                "src/macos_quick.m",
+                "src/macos_quick_panel.m",
                 "src/macos_favorites.m",
                 "src/macos_destination.m",
             ]);
             println!("cargo:rustc-link-lib=framework=Carbon");
+            println!("cargo:rustc-link-lib=framework=ImageIO");
+            println!("cargo:rustc-link-lib=framework=CoreGraphics");
+            println!("cargo:rustc-link-lib=framework=CoreFoundation");
+            println!("cargo:rerun-if-changed=src/macos_quick_panel.h");
+            println!("cargo:rerun-if-changed=src/macos_quick.h");
         }
         let mut build = cc::Build::new();
         for source in sources {

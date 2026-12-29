@@ -26,6 +26,7 @@ actions!(
         ShowHistory,
         ShowFavorites,
         SearchHistoryAndFavorites,
+        QuickCopy,
         OpenPreferences,
         CopyMainDisplay,
         CaptureRegion,
@@ -354,6 +355,8 @@ fn show_search(host: &HostState, cx: &mut App) {
 }
 
 pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
+    cliphost_gpui::macos_quick::install(host.clone(), cx);
+    cx.on_action(|_: &QuickCopy, _| cliphost_gpui::macos_quick::open_copy());
     let search = host.clone();
     cx.on_action(move |_: &SearchHistoryAndFavorites, cx| show_search(&search, cx));
     let clipboard = host.clone();
@@ -462,6 +465,7 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
                     tr("搜索历史与收藏…", "Search History and Favorites…"),
                     SearchHistoryAndFavorites,
                 ),
+                MenuItem::action(tr("便捷复制…", "Quick Copy…"), QuickCopy),
                 MenuItem::action(tr("设置…", "Settings…"), OpenPreferences),
                 MenuItem::separator(),
                 MenuItem::action(tr("退出 EaClip", "Quit EaClip"), QuitEaClip),

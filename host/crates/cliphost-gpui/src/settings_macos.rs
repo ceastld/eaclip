@@ -38,7 +38,7 @@ pub(super) fn excluded_apps_hint() -> &'static str {
 
 pub(super) fn project_schema(id: &str, mut form: Value) -> Value {
     if id == "quickPaste" {
-        form["configLabel"] = json!(tr("连续粘贴", "Sequential paste"));
+        form["configLabel"] = json!(tr("便捷粘贴", "Quick paste"));
     }
     if let Some(fields) = form["fields"].as_array_mut() {
         project_fields(id, fields);
@@ -92,7 +92,12 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
             }
             "quickPaste" => matches!(
                 key,
-                "BurstGapSeconds" | "MaxQueueLength" | "SessionIdleSeconds"
+                "ListLimit"
+                    | "RememberSelection"
+                    | "SelectionMemorySeconds"
+                    | "BurstGapSeconds"
+                    | "MaxQueueLength"
+                    | "SessionIdleSeconds"
             ),
             "global" => matches!(
                 key,
@@ -103,6 +108,18 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
     });
     for field in fields {
         match field["key"].as_str().unwrap_or_default() {
+            "ListLimit" => {
+                field["description"] = json!(tr(
+                    "显示最近的非置顶记录，置顶记录排在后面，共最多 256 条。可从菜单栏选择便捷复制，或单独启用本次便捷粘贴快捷键。",
+                    "Recent unpinned items appear first, then pinned items, up to 256 in total. Use Quick Copy from the menu bar or enable the Quick Paste shortcut for this session.",
+                ));
+            }
+            "RememberSelection" => {
+                field["description"] = json!(tr(
+                    "在有效期内再次打开时，成功后移到下一项，取消后停在原项。关闭此设置则每次从第一项开始。",
+                    "Within the memory period, resume at the next item after success or the same item after cancellation. Turn off to start at the first item.",
+                ));
+            }
             // The legacy DTO uses i32. A larger i64 would wrap on save, even
             // turning a request for unlimited retention into a limit of one.
             "MaxItemSize" => field["max"] = json!(i32::MAX),
@@ -360,6 +377,9 @@ mod tests {
             "BlackList",
             "UiLanguage",
             "WindowBackgroundColor",
+            "ListLimit",
+            "RememberSelection",
+            "SelectionMemorySeconds",
             "BurstGapSeconds",
         ] {
             assert!(
@@ -501,7 +521,7 @@ mod tests {
             ("SessionIdleSeconds", 90),
         ] {
             let form = project_schema("quickPaste", schema("quickPaste", &quick));
-            assert_eq!(form["fields"].as_array().unwrap().len(), 3);
+            assert_eq!(form["fields"].as_array().unwrap().len(), 6);
             let value = number_json(field(&form, key), number as f64);
             apply_quick_paste(&mut quick, &json!({(key): value}));
         }
@@ -513,5 +533,29 @@ mod tests {
         assert_eq!(field(&form, "SessionIdleSeconds")["value"], 90);
         assert_eq!(saved.mouse_wheel_trigger, "x2");
         assert_eq!(saved.list_limit, 8);
+    }
+
+    #[test]
+    fn macos_settings_quick_paste_limits_and_memory_survive_reopening() {
+        let mut quick = QuickPasteConfig::default();
+        let initial_gap = quick.burst_gap_seconds;
+        let initial_trigger = quick.mouse_wheel_trigger.clone();
+        for (key, value) in [
+            ("ListLimit", json!(12)),
+            ("RememberSelection", json!(true)),
+            ("SelectionMemorySeconds", json!(27)),
+        ] {
+            let form = project_schema("quickPaste", schema("quickPaste", &quick));
+            assert_eq!(field(&form, key)["key"], key);
+            apply_quick_paste(&mut quick, &json!({(key): value}));
+        }
+        let saved: QuickPasteConfig =
+            serde_json::from_value(serde_json::to_value(&quick).unwrap()).unwrap();
+        let form = project_schema("quickPaste", schema("quickPaste", &saved));
+        assert_eq!(field(&form, "ListLimit")["value"], 12);
+        assert_eq!(field(&form, "RememberSelection")["value"], true);
+        assert_eq!(field(&form, "SelectionMemorySeconds")["value"], 27);
+        assert_eq!(saved.burst_gap_seconds, initial_gap);
+        assert_eq!(saved.mouse_wheel_trigger, initial_trigger);
     }
 }

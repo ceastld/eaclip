@@ -1,0 +1,29 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Main thread only. Events carry absolute zero-based indices. The callback
+// may close or replace the panel synchronously, including on selection.
+typedef void (*ECQuickPanelEvent)(uint64_t session, uint32_t action, uint32_t index);
+enum {
+    ECQuickPanelChanged = 1,
+    ECQuickPanelConfirm = 2,
+    ECQuickPanelCancel = 3,
+};
+
+bool ec_quick_panel_show(uint64_t session, const uint8_t *json, size_t len,
+                         bool english, bool paste, ECQuickPanelEvent event);
+bool ec_quick_panel_select(uint64_t session, uint32_t index);
+bool ec_quick_panel_contains_pointer(uint64_t session);
+void ec_quick_panel_image(uint64_t session, uint32_t index, const uint8_t *png, size_t len);
+void ec_quick_panel_close(uint64_t session);
+
+#ifdef __cplusplus
+}
+#endif

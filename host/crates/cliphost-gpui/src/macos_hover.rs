@@ -185,6 +185,27 @@ fn valid_size((w, h): (u32, u32)) -> bool {
     w > 0 && h > 0 && w.max(h) <= 65_535 && u64::from(w) * u64::from(h) <= 32_000_000
 }
 
+/// The native quick panel receives an inert, size-limited thumbnail. The
+/// hover view stores BGRA, while the PNG encoder consumes RGBA.
+#[cfg(any(feature = "fusion", test))]
+pub(crate) fn quick_thumbnail(bytes: Vec<u8>) -> Option<Vec<u8>> {
+    let Preview::Image(mut raster, ..) = decode(bytes, true)? else {
+        return None;
+    };
+    for pixel in raster.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let image = image::DynamicImage::ImageRgba8(raster);
+    let image = if image.width().max(image.height()) > 640 {
+        image.thumbnail(640, 640)
+    } else {
+        image
+    };
+    let mut output = Cursor::new(Vec::new());
+    image.write_to(&mut output, image::ImageFormat::Png).ok()?;
+    (output.get_ref().len() <= 3 * 1024 * 1024).then(|| output.into_inner())
+}
+
 fn oriented(
     mut decoder: impl image::ImageDecoder,
     limits: image::Limits,
@@ -221,7 +242,11 @@ mod ui {
         HitboxBehavior, MouseButton, MouseExitEvent, MouseMoveEvent, ObjectFit, RenderImage, Task,
         TooltipId, WeakEntity, Window,
     };
-    use std::{cell::{Cell, RefCell}, rc::{Rc, Weak}, sync::Arc};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::{Rc, Weak},
+        sync::Arc,
+    };
 
     #[derive(Clone)]
     pub(crate) enum Page {
@@ -234,31 +259,61 @@ mod ui {
             match self {
                 Self::Clipboard(view) => view.upgrade().is_some_and(|view| {
                     let view = view.read(cx);
-                    !view.snapshot && !view.list_hover_blocked(cx)
+                    !view.snapshot
+                        && !view.list_hover_blocked(cx)
                         && !view.search.read(cx).is_composing()
                         && (row.favorite || !view.history_delete_pending.contains(&row.id))
-                        && (!row.image || view.configuration["clipListImageHoverPreviewEnabled"].as_bool() != Some(false))
-                        && view.list_hover_current(ListHoverTarget {
-                            column: if row.favorite { ClipboardColumn::Phrases } else { ClipboardColumn::History },
-                            index: row.index, generation: row.generation, session: row.session,
-                        }, &row.id)
+                        && (!row.image
+                            || view.configuration["clipListImageHoverPreviewEnabled"].as_bool()
+                                != Some(false))
+                        && view.list_hover_current(
+                            ListHoverTarget {
+                                column: if row.favorite {
+                                    ClipboardColumn::Phrases
+                                } else {
+                                    ClipboardColumn::History
+                                },
+                                index: row.index,
+                                generation: row.generation,
+                                session: row.session,
+                            },
+                            &row.id,
+                        )
                 }),
-                Self::Favorites(view) => row.favorite && view.upgrade().is_some_and(|view| {
-                    view.read(cx).macos_hover_current(
-                        &row.id, row.index, row.generation, row.session, row.image, cx,
-                    )
-                }),
+                Self::Favorites(view) => {
+                    row.favorite
+                        && view.upgrade().is_some_and(|view| {
+                            view.read(cx).macos_hover_current(
+                                &row.id,
+                                row.index,
+                                row.generation,
+                                row.session,
+                                row.image,
+                                cx,
+                            )
+                        })
+                }
             }
         }
 
         fn actions(&self, row: &Row, cx: &App) -> Vec<Action> {
             let allowed = |key| match self {
-                Self::Clipboard(view) if row.image && !row.favorite => view.upgrade().is_some_and(|view| {
-                    ClipboardColumn::History.allows_preview_action(key, true, &view.read(cx).configuration)
-                }),
+                Self::Clipboard(view) if row.image && !row.favorite => {
+                    view.upgrade().is_some_and(|view| {
+                        ClipboardColumn::History.allows_preview_action(
+                            key,
+                            true,
+                            &view.read(cx).configuration,
+                        )
+                    })
+                }
                 _ => true,
             };
-            row.actions(cfg!(feature = "fusion"), allowed("raishot-pin"), allowed("raishot-edit"))
+            row.actions(
+                cfg!(feature = "fusion"),
+                allowed("raishot-pin"),
+                allowed("raishot-edit"),
+            )
         }
     }
 
@@ -282,7 +337,9 @@ mod ui {
 
     impl Controller {
         pub(crate) fn over_preview(&self, window: &Window) -> bool {
-            self.0.borrow().as_ref()
+            self.0
+                .borrow()
+                .as_ref()
                 .and_then(|pending| pending.tooltip)
                 .is_some_and(|id| id.is_hovered(window))
         }
@@ -350,7 +407,13 @@ mod ui {
             Some(self.bind(host, page, row, theme))
         }
 
-        fn bind(&self, host: Arc<HostState>, page: Page, row: Row, theme: &ThemeTokens) -> AnyElement {
+        fn bind(
+            &self,
+            host: Arc<HostState>,
+            page: Page,
+            row: Row,
+            theme: &ThemeTokens,
+        ) -> AnyElement {
             let owner = self.clone();
             let paint = self.clone();
             let palette = theme.clone();
@@ -401,11 +464,13 @@ mod ui {
                         if phase != DispatchPhase::Bubble {
                             return;
                         }
-                        if available(window, cx) && paint.0.borrow().as_ref().is_some_and(|p| {
-                            p.card_bounds.get().is_some_and(|rect| {
-                                !rect.contains(&event.position) && over_card(Some(rect), event.position)
+                        if available(window, cx)
+                            && paint.0.borrow().as_ref().is_some_and(|p| {
+                                p.card_bounds.get().is_some_and(|rect| {
+                                    !rect.contains(&event.position)
+                                        && over_card(Some(rect), event.position)
+                                })
                             })
-                        })
                         {
                             return;
                         }
@@ -473,9 +538,9 @@ mod ui {
                         && bounds.contains(&window.mouse_position())
                         && page.current(&key, cx)
                         && state.upgrade().is_some_and(|s| {
-                            s.borrow()
-                                .as_ref()
-                                .is_some_and(|p| key.still_bound(&p.row, Arc::ptr_eq(&p.ticket, &request)))
+                            s.borrow().as_ref().is_some_and(|p| {
+                                key.still_bound(&p.row, Arc::ptr_eq(&p.ticket, &request))
+                            })
                         })
                         && host.is_native_clipboard_action_current(&request)
                 };
@@ -505,8 +570,12 @@ mod ui {
                     if let Some(owner) = state.upgrade() {
                         if let Some(pending) = owner.borrow_mut().as_mut() {
                             let source = Source {
-                                state: state.clone(), host: host.clone(), ticket: request.clone(),
-                                row: key.clone(), page: page.clone(), digest,
+                                state: state.clone(),
+                                host: host.clone(),
+                                ticket: request.clone(),
+                                row: key.clone(),
+                                page: page.clone(),
+                                digest,
                             };
                             pending.anchor = window.mouse_position();
                             pending.card = Some(cx.new(|cx| Card::new(preview, theme, source, cx)));
@@ -543,7 +612,8 @@ mod ui {
             available(window, cx)
                 && self.state.upgrade().is_some_and(|state| {
                     state.borrow().as_ref().is_some_and(|pending| {
-                        self.row.still_bound(&pending.row, Arc::ptr_eq(&self.ticket, &pending.ticket))
+                        self.row
+                            .still_bound(&pending.row, Arc::ptr_eq(&self.ticket, &pending.ticket))
                             && pending.tooltip.is_some_and(|id| id.is_hovered(window))
                     })
                 })
@@ -564,7 +634,12 @@ mod ui {
     }
 
     impl Card {
-        fn new(preview: Preview, theme: ThemeTokens, source: Source, cx: &mut Context<Self>) -> Self {
+        fn new(
+            preview: Preview,
+            theme: ThemeTokens,
+            source: Source,
+            cx: &mut Context<Self>,
+        ) -> Self {
             match preview {
                 Preview::Text(text, count) => Self {
                     theme,
@@ -611,35 +686,47 @@ mod ui {
                 // The card retains just a thumbnail or a bounded text excerpt.
                 // Recover the full original and reject edits under the same ID.
                 let result: Result<Option<Vec<u8>>, String> = if action == Action::Copy {
-                    let prepared = cx.background_executor().spawn(async move {
-                        let (id, favorite, image) = row.copy_request();
-                        host.prepare_macos_hover_copy(id, favorite, image, digest, &ticket)
-                    }).await;
+                    let prepared = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let (id, favorite, image) = row.copy_request();
+                            host.prepare_macos_hover_copy(id, favorite, image, digest, &ticket)
+                        })
+                        .await;
                     // A slow read can outlive a row, a query, or a whole tab.
                     // Recheck the visible owner before handing off the copy.
-                    let ready = this.update_in(cx, |this, window, cx| {
-                        if this.source.current(action, window, cx) {
-                            return true;
-                        }
-                        this.busy = false;
-                        this.status = None;
-                        cx.notify();
-                        false
-                    }).unwrap_or(false);
+                    let ready = this
+                        .update_in(cx, |this, window, cx| {
+                            if this.source.current(action, window, cx) {
+                                return true;
+                            }
+                            this.busy = false;
+                            this.status = None;
+                            cx.notify();
+                            false
+                        })
+                        .unwrap_or(false);
                     if !ready {
                         return;
                     }
-                    cx.background_executor().spawn(async move {
-                        prepared.and_then(|commit| commit()).map(|_| None)
-                    }).await
+                    cx.background_executor()
+                        .spawn(async move { prepared.and_then(|commit| commit()).map(|_| None) })
+                        .await
                 } else {
-                    cx.background_executor().spawn(async move {
-                        let bytes = host.macos_rustshot_item(&row.id, row.favorite, row.image, &ticket)?;
-                        if blake3::hash(&bytes) != digest {
-                            return Err(tr("内容已变化", "Content changed").into());
-                        }
-                        Ok(Some(bytes))
-                    }).await
+                    cx.background_executor()
+                        .spawn(async move {
+                            let bytes = host.macos_rustshot_item(
+                                &row.id,
+                                row.favorite,
+                                row.image,
+                                &ticket,
+                            )?;
+                            if blake3::hash(&bytes) != digest {
+                                return Err(tr("内容已变化", "Content changed").into());
+                            }
+                            Ok(Some(bytes))
+                        })
+                        .await
                 };
                 let _ = this.update_in(cx, |this, window, cx| {
                     this.busy = false;
@@ -655,7 +742,9 @@ mod ui {
                             (Action::Pin, true) => rustshot::macos_pin::pin_image(&bytes).is_ok(),
                             (Action::Pin, false) => std::str::from_utf8(&bytes)
                                 .is_ok_and(|text| rustshot::macos_pin::pin_text(text).is_ok()),
-                            (Action::Annotate, true) => rustshot::macos_editor::edit(&bytes, None).is_ok(),
+                            (Action::Annotate, true) => {
+                                rustshot::macos_editor::edit(&bytes, None).is_ok()
+                            }
                             _ => false,
                         },
                         _ => false,
@@ -668,7 +757,8 @@ mod ui {
                     });
                     cx.notify();
                 });
-            }).detach();
+            })
+            .detach();
         }
     }
 
@@ -678,21 +768,46 @@ mod ui {
             let height = (f32::from(window.viewport_size().height) * 0.5 - 64.).clamp(20., 330.);
             let t = &self.theme;
             let actions = self.source.page.actions(&self.source.row, cx);
-            let toolbar = div().w_full().flex().items_center().gap(px(3.))
-                .child(div().flex_1().min_w_0().text_ellipsis().text_size(px(11.))
-                    .line_height(px(16.)).text_color(color(&t.text_muted))
-                    .child(self.status.map(str::to_owned).unwrap_or_else(|| self.caption.clone())))
+            let toolbar = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_ellipsis()
+                        .text_size(px(11.))
+                        .line_height(px(16.))
+                        .text_color(color(&t.text_muted))
+                        .child(
+                            self.status
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| self.caption.clone()),
+                        ),
+                )
                 .children(actions.into_iter().map(|action| {
                     let (id, label) = match action {
-                        Action::Copy if !self.source.row.image => ("hover-copy", tr("复制文字", "Copy Text")),
+                        Action::Copy if !self.source.row.image => {
+                            ("hover-copy", tr("复制文字", "Copy Text"))
+                        }
                         Action::Copy => ("hover-copy", tr("复制", "Copy")),
                         Action::Pin => ("hover-pin", tr("贴图", "Pin")),
                         Action::Annotate => ("hover-annotate", tr("标注", "Annotate")),
                     };
                     let hover = color(&t.hover);
-                    div().id(id).flex_none().px(px(7.)).py(px(4.)).rounded_md()
-                        .text_size(px(12.)).line_height(px(16.)).text_color(color(&t.accent))
-                        .cursor_pointer().hover(move |style| style.bg(hover))
+                    div()
+                        .id(id)
+                        .flex_none()
+                        .px(px(7.))
+                        .py(px(4.))
+                        .rounded_md()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(color(&t.accent))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(hover))
                         .when(self.busy, |button| button.opacity(0.5))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
@@ -781,12 +896,30 @@ mod tests {
         assert!(original.still_bound(&synthetic_row(), true));
         assert!(!original.still_bound(&synthetic_row(), false));
         for stale in [
-            Row { id: "different".into(), ..synthetic_row() },
-            Row { index: 6, ..synthetic_row() },
-            Row { generation: 8, ..synthetic_row() },
-            Row { session: 12, ..synthetic_row() },
-            Row { favorite: true, ..synthetic_row() },
-            Row { image: false, ..synthetic_row() },
+            Row {
+                id: "different".into(),
+                ..synthetic_row()
+            },
+            Row {
+                index: 6,
+                ..synthetic_row()
+            },
+            Row {
+                generation: 8,
+                ..synthetic_row()
+            },
+            Row {
+                session: 12,
+                ..synthetic_row()
+            },
+            Row {
+                favorite: true,
+                ..synthetic_row()
+            },
+            Row {
+                image: false,
+                ..synthetic_row()
+            },
         ] {
             assert!(!original.still_bound(&stale, true));
         }

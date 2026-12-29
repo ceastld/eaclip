@@ -1,0 +1,771 @@
+// View only. The caller owns input registration, deadlines and all effects.
+#import "macos_quick_panel.h"
+#import <AppKit/AppKit.h>
+#import <ImageIO/ImageIO.h>
+#include <math.h>
+#include <string.h>
+
+static const CGFloat rowHeight = 40, rowsTop = 50;
+static const NSInteger closeHit = -2, noHit = -1;
+
+@interface ECQuickPanel : NSPanel
+@end
+
+@implementation ECQuickPanel
+- (BOOL)canBecomeKeyWindow { return NO; }
+- (BOOL)canBecomeMainWindow { return NO; }
+@end
+
+@interface ECQuickSurface : NSView
+@property(nonatomic) uint64_t session;
+@property(nonatomic) ECQuickPanelEvent callback;
+@property(nonatomic, copy) NSArray<NSDictionary *> *items;
+@property(nonatomic) BOOL english, paste, canArm, closeHovered;
+@property(nonatomic) NSInteger selected, first, visibleRows, pressed;
+@property(nonatomic) NSPoint hoverAnchor;
+@property(nonatomic) CGFloat scrollRemainder;
+@property(nonatomic, strong) NSTrackingArea *tracking;
+@property(nonatomic) uint64_t imageRevision;
+@property(nonatomic, strong) NSData *pendingImage;
+@property(nonatomic, strong) NSImage *preview;
+@property(nonatomic) BOOL unavailable;
+- (void)selectRow:(NSInteger)index;
+- (void)resetPointer;
+@end
+
+static ECQuickPanel *activePanel;
+static ECQuickSurface *surface(void) {
+    return (ECQuickSurface *)activePanel.contentView;
+}
+
+static BOOL isFlag(id value) {
+    return [value isKindOfClass:NSNumber.class] &&
+        CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID();
+}
+
+// Bounds match Rust's chars().count(), not NSString's UTF-16 length.
+static BOOL validString(NSString *text, NSUInteger limit) {
+    if (![text isKindOfClass:NSString.class] || text.length > 2 * limit) return NO;
+    if (text.length <= limit) return YES;
+    NSUInteger count = 0;
+    for (NSUInteger i = 0; i < text.length; ++i) {
+        if (!CFStringIsSurrogateLowCharacter([text characterAtIndex:i]) && ++count > limit)
+            return NO;
+    }
+    return YES;
+}
+
+static NSDictionary *readModel(const uint8_t *json, size_t len) {
+    if (!json || !len || len > 8 * 1024 * 1024) return nil;
+    NSData *bytes = [NSData dataWithBytes:json length:len];
+    NSDictionary *model = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:NULL];
+    if (![model isKindOfClass:NSDictionary.class]) return nil;
+    NSArray *items = model[@"items"];
+    NSNumber *selected = model[@"selected"];
+    if (![items isKindOfClass:NSArray.class] || !items.count || items.count > 256 ||
+        ![selected isKindOfClass:NSNumber.class] || isFlag(selected) ||
+        !isfinite(selected.doubleValue) || selected.doubleValue < 0 ||
+        selected.doubleValue >= items.count || floor(selected.doubleValue) != selected.doubleValue ||
+        (model[@"canArm"] && !isFlag(model[@"canArm"]))) return nil;
+    NSArray *types = @[@"text", @"html", @"image", @"link", @"file"];
+    for (NSDictionary *item in items) {
+        if (![item isKindOfClass:NSDictionary.class] || !isFlag(item[@"pinned"]) ||
+            !validString(item[@"title"], 200) || !validString(item[@"preview"], 4096) ||
+            ![item[@"kind"] isKindOfClass:NSString.class] || ![types containsObject:item[@"kind"]])
+            return nil;
+    }
+    return model;
+}
+
+static NSRect usableArea(NSScreen *screen) {
+    NSRect area = screen.visibleFrame;
+    if (@available(macOS 12.0, *)) {
+        NSEdgeInsets inset = screen.safeAreaInsets;
+        NSRect safe = screen.frame;
+        safe.origin.x += inset.left;
+        safe.origin.y += inset.bottom;
+        safe.size.width -= inset.left + inset.right;
+        safe.size.height -= inset.top + inset.bottom;
+        area = NSIntersectionRect(area, safe);
+    }
+    return area;
+}
+
+static CGFloat footerHeight(CGFloat width) {
+    return width < 580 ? 62 : 42;
+}
+
+// AppKit screens use a bottom-left origin. The content view is flipped.
+// Put the selected row at pointer height whenever the screen permits.
+static NSRect panelFrame(NSRect area, NSPoint pointer, NSInteger count, NSInteger selected,
+                         NSInteger *first, NSInteger *rows) {
+    NSRect work = NSInsetRect(area, 10, 10);
+    if (work.size.width < 350 || work.size.height < 215) return NSZeroRect;
+    CGFloat width = MIN(706, floor(work.size.width));
+    CGFloat chrome = rowsTop + 8 + footerHeight(width);
+    NSInteger capacity = (NSInteger)floor((work.size.height - chrome) / rowHeight);
+    *rows = MIN(capacity, MIN(9, MAX(4, count)));
+    *first = MAX(0, MIN(selected - *rows / 2, count - *rows));
+    CGFloat height = *rows * rowHeight + chrome;
+    CGFloat top = pointer.y + rowsTop + (selected - *first + .5) * rowHeight;
+    CGFloat x = MAX(NSMinX(work), MIN(floor(pointer.x - 29), NSMaxX(work) - width));
+    CGFloat y = MAX(NSMinY(work), MIN(floor(top - height), NSMaxY(work) - height));
+    return NSMakeRect(x, y, width, height);
+}
+
+static void fillRound(NSRect rect, CGFloat radius, NSColor *color) {
+    [color setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:rect xRadius:radius yRadius:radius] fill];
+}
+
+static void drawLine(NSString *text, NSRect rect, NSFont *font, NSColor *color,
+                     NSTextAlignment alignment) {
+    NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
+    style.alignment = alignment;
+    style.lineBreakMode = NSLineBreakByTruncatingTail;
+    CGFloat height = ceil(font.ascender - font.descender + font.leading);
+    rect.origin.y = floor(NSMidY(rect) - height / 2);
+    rect.size.height = height;
+    [text drawInRect:rect withAttributes:@{NSFontAttributeName:font,
+        NSForegroundColorAttributeName:color, NSParagraphStyleAttributeName:style}];
+}
+
+static void drawSymbol(NSString *name, NSRect box, NSColor *tint) {
+    NSImage *image = [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
+    if (@available(macOS 12.0, *)) {
+        NSImageSymbolConfiguration *config =
+            [NSImageSymbolConfiguration configurationWithHierarchicalColor:tint];
+        image = [image imageWithSymbolConfiguration:config] ?: image;
+    }
+    if (!image || image.size.width <= 0 || image.size.height <= 0) return;
+    CGFloat fit = MIN(box.size.width / image.size.width, box.size.height / image.size.height);
+    CGFloat w = round(image.size.width * fit), h = round(image.size.height * fit);
+    NSRect target = NSMakeRect(floor(NSMidX(box) - w/2), floor(NSMidY(box) - h/2), w, h);
+    [image drawInRect:target fromRect:NSZeroRect operation:NSCompositingOperationSourceOver
+        fraction:1 respectFlipped:YES hints:nil];
+}
+
+static NSString *kindName(NSString *type, BOOL english) {
+    if ([type isEqualToString:@"image"]) return english ? @"Image" : @"图片";
+    if ([type isEqualToString:@"html"]) return english ? @"Rich text" : @"富文本";
+    if ([type isEqualToString:@"link"]) return english ? @"Link" : @"链接";
+    if ([type isEqualToString:@"file"]) return english ? @"File" : @"文件";
+    return english ? @"Text" : @"文字";
+}
+
+static NSString *kindSymbol(NSString *type) {
+    if ([type isEqualToString:@"image"]) return @"photo";
+    if ([type isEqualToString:@"html"]) return @"doc.richtext";
+    if ([type isEqualToString:@"link"]) return @"link";
+    if ([type isEqualToString:@"file"]) return @"doc";
+    return @"text.alignleft";
+}
+
+@implementation ECQuickSurface
+- (BOOL)isFlipped { return YES; }
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    self.needsDisplay = YES;
+}
+- (void)viewDidChangeBackingProperties {
+    [super viewDidChangeBackingProperties];
+    self.needsDisplay = YES;
+}
+- (BOOL)acceptsFirstResponder { return NO; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+- (BOOL)needsPanelToBecomeKey { return NO; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (NSMenu *)menuForEvent:(NSEvent *)event { return nil; }
+
+- (CGFloat)split { return floor(self.bounds.size.width * .46); }
+- (NSRect)closeRect { return NSMakeRect(NSMaxX(self.bounds) - 38, 9, 26, 26); }
+- (NSRect)rowRect:(NSInteger)index {
+    return NSMakeRect(8, rowsTop + (index - _first) * rowHeight, self.split - 17, rowHeight);
+}
+- (NSInteger)hit:(NSPoint)point {
+    if (NSPointInRect(point, self.closeRect)) return closeHit;
+    NSInteger slot = (NSInteger)floor((point.y - rowsTop) / rowHeight);
+    NSInteger index = _first + slot;
+    if (slot >= 0 && slot < _visibleRows && index < (NSInteger)_items.count &&
+        NSPointInRect(point, [self rowRect:index])) return index;
+    return noHit;
+}
+
+- (void)selectRow:(NSInteger)index {
+    if (index == _selected) return;
+    _selected = index;
+    _first = MAX(0, MAX(index - _visibleRows + 1, MIN(_first, index)));
+    _pressed = noHit;
+    ++_imageRevision;
+    _pendingImage = nil;
+    _preview = nil;
+    _unavailable = NO;
+    self.needsDisplay = YES;
+}
+
+- (void)emit:(uint32_t)action {
+    if (!_callback || surface() != self) return;
+    // Confirm/cancel may synchronously close the old window and open a new one.
+    // Keep this receiver alive until the callback unwinds; never touch the
+    // replacement's state on return.
+    __attribute__((objc_precise_lifetime)) ECQuickPanel *owner = activePanel;
+    ECQuickPanelEvent callback = _callback;
+    // In Option mode a click may just update the candidate. Only close()
+    // revokes events; the host decides when a gesture has finished.
+    callback(_session, action, (uint32_t)_selected);
+    (void)owner;
+}
+
+- (void)changeTo:(NSInteger)index {
+    if (index == _selected || index < 0 || index >= (NSInteger)_items.count) return;
+    [self selectRow:index];
+    [self emit:ECQuickPanelChanged];
+}
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_tracking) [self removeTrackingArea:_tracking];
+    _tracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited |
+                NSTrackingActiveAlways | NSTrackingInVisibleRect owner:self userInfo:nil];
+    [self addTrackingArea:_tracking];
+}
+
+- (NSPoint)eventPoint:(NSEvent *)event {
+    return [self convertPoint:event.locationInWindow fromView:nil];
+}
+- (void)resetPointer {
+    _hoverAnchor = [self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil];
+    _scrollRemainder = 0;
+}
+- (void)pointerMoved:(NSPoint)point {
+    // Scrolling rows and keyboard selection can cause tracking area events even
+    // when the pointer has not moved. They must not change the selection back.
+    if (!_callback || surface() != self) return;
+    if (hypot(point.x - _hoverAnchor.x, point.y - _hoverAnchor.y) < 3) return;
+    _hoverAnchor = point;
+    NSInteger hit = [self hit:point];
+    if (_closeHovered != (hit == closeHit)) {
+        _closeHovered = hit == closeHit;
+        self.needsDisplay = YES;
+    }
+    if (hit >= 0 && _pressed == noHit) {
+        _scrollRemainder = 0;
+        [self changeTo:hit];
+    }
+}
+- (void)mouseMoved:(NSEvent *)event { [self pointerMoved:[self eventPoint:event]]; }
+- (void)mouseEntered:(NSEvent *)event { [self pointerMoved:[self eventPoint:event]]; }
+- (void)mouseExited:(NSEvent *)event {
+    _hoverAnchor = [self eventPoint:event];
+    _closeHovered = NO;
+    self.needsDisplay = YES;
+}
+
+- (void)wheel:(CGFloat)amount precise:(BOOL)precise point:(NSPoint)point {
+    _hoverAnchor = point;
+    _pressed = noHit;
+    if (!isfinite(amount) || amount == 0) return;
+    NSInteger step = amount < 0 ? 1 : -1;
+    if (precise) {
+        if (_scrollRemainder * amount < 0) _scrollRemainder = 0;
+        _scrollRemainder += amount;
+        if (fabs(_scrollRemainder) < 24) return;
+        step *= (NSInteger)MIN(3, floor(fabs(_scrollRemainder) / 24));
+        _scrollRemainder = fmod(_scrollRemainder, 24);
+    } else {
+        _scrollRemainder = 0;
+    }
+    NSInteger count = (NSInteger)_items.count;
+    [self changeTo:((_selected + step) % count + count) % count];
+}
+- (void)scrollWheel:(NSEvent *)event {
+    if (event.momentumPhase != NSEventPhaseNone) return;
+    if (event.phase & (NSEventPhaseEnded | NSEventPhaseCancelled)) {
+        _scrollRemainder = 0;
+        return;
+    }
+    if (event.phase & NSEventPhaseBegan) _scrollRemainder = 0;
+    [self wheel:event.scrollingDeltaY precise:event.hasPreciseScrollingDeltas point:[self eventPoint:event]];
+}
+- (void)mouseDown:(NSEvent *)event { _pressed = [self hit:[self eventPoint:event]]; }
+- (void)releaseAt:(NSPoint)point {
+    NSInteger hit = [self hit:point], pressed = _pressed;
+    _pressed = noHit;
+    if (hit != pressed || hit == noHit) return;
+    if (hit >= 0) [self selectRow:hit];
+    [self emit:hit == closeHit ? ECQuickPanelCancel : ECQuickPanelConfirm];
+}
+- (void)mouseUp:(NSEvent *)event { [self releaseAt:[self eventPoint:event]]; }
+- (void)cancelAt:(NSPoint)point window:(NSWindow *)window {
+    if (window && window == self.window && NSPointInRect(point, self.bounds))
+        [self emit:ECQuickPanelCancel];
+}
+- (void)rightMouseDown:(NSEvent *)event {
+    [self cancelAt:[self eventPoint:event] window:event.window];
+}
+
+- (void)drawRow:(NSInteger)index {
+    NSRect row = [self rowRect:index];
+    BOOL selected = index == _selected;
+    NSDictionary *item = _items[index];
+    NSColor *accent = NSColor.controlAccentColor;
+    if (selected) {
+        fillRound(NSInsetRect(row, 0, 2), 8, [accent colorWithAlphaComponent:.15]);
+        fillRound(NSMakeRect(row.origin.x, NSMidY(row) - 8, 3, 16), 1.5, accent);
+    }
+    NSRect badge = NSMakeRect(row.origin.x + 9, NSMidY(row) - 11, 27, 22);
+    fillRound(badge, 5, selected ? accent : [NSColor.labelColor colorWithAlphaComponent:.065]);
+    NSString *number = [NSString stringWithFormat:@"%ld", (long)(index == 9 ? 0 : index + 1)];
+    drawLine(number, badge, [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightSemibold],
+             selected ? NSColor.whiteColor : NSColor.secondaryLabelColor, NSTextAlignmentCenter);
+    NSString *title = item[@"title"];
+    if (!title.length) title = kindName(item[@"kind"], _english);
+    title = [[title componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]
+        componentsJoinedByString:@" "];
+    BOOL pinned = [item[@"pinned"] boolValue];
+    NSRect name = NSMakeRect(NSMaxX(badge) + 10, row.origin.y,
+                             row.size.width - (pinned ? 74 : 56), rowHeight);
+    drawLine(title, name, [NSFont systemFontOfSize:13 weight:selected ? NSFontWeightSemibold : NSFontWeightRegular],
+             NSColor.labelColor, NSTextAlignmentNatural);
+    if (pinned) drawSymbol(@"pin.fill", NSMakeRect(NSMaxX(row) - 21, NSMidY(row) - 7, 14, 14),
+                           NSColor.systemOrangeColor);
+}
+
+- (void)drawPreview:(NSRect)area {
+    NSDictionary *item = _items[_selected];
+    fillRound(area, 9, NSColor.controlBackgroundColor);
+    NSRect inside = NSInsetRect(area, 14, 12);
+    if ([item[@"kind"] isEqualToString:@"image"]) {
+        if (!_preview) {
+            NSString *status = _unavailable ?
+                (_english ? @"Preview unavailable" : @"无法预览图片") :
+                (_english ? @"Loading preview…" : @"正在加载预览…");
+            drawLine(status, inside, [NSFont systemFontOfSize:12],
+                     NSColor.secondaryLabelColor, NSTextAlignmentCenter);
+            return;
+        }
+        NSSize image = _preview.size;
+        CGFloat scale = MIN(1, MIN(inside.size.width / image.width, inside.size.height / image.height));
+        CGFloat w = MAX(1, round(image.width * scale)), h = MAX(1, round(image.height * scale));
+        NSRect frame = NSMakeRect(floor(NSMidX(inside)-w/2), floor(NSMidY(inside)-h/2), w, h);
+        [NSGraphicsContext saveGraphicsState];
+        NSGraphicsContext.currentContext.imageInterpolation = NSImageInterpolationHigh;
+        [_preview drawInRect:frame fromRect:NSZeroRect operation:NSCompositingOperationSourceOver
+            fraction:1 respectFlipped:YES hints:nil];
+        [NSGraphicsContext restoreGraphicsState];
+        return;
+    }
+    NSString *text = item[@"preview"];
+    if (!text.length) text = item[@"title"];
+    if (!text.length) text = _english ? @"No preview" : @"暂无预览";
+    NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
+    style.lineSpacing = 3;
+    style.lineBreakMode = NSLineBreakByWordWrapping;
+    [NSGraphicsContext saveGraphicsState];
+    NSRectClip(inside);
+    [text drawWithRect:inside options:NSStringDrawingUsesLineFragmentOrigin |
+        NSStringDrawingUsesFontLeading | NSStringDrawingTruncatesLastVisibleLine
+        attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:14],
+            NSForegroundColorAttributeName:NSColor.labelColor, NSParagraphStyleAttributeName:style}];
+    [NSGraphicsContext restoreGraphicsState];
+}
+
+- (void)drawFooter:(NSRect)area {
+    BOOL narrow = area.size.height > 50;
+    NSString *main = _paste ? (_english ? @"Release ⌥ to paste" : @"松开 ⌥ 粘贴") :
+                              (_english ? @"Click an item to copy" : @"单击条目复制");
+    NSString *keys = _paste ? (_english ? @"↑ ↓ Select     Esc Cancel" : @"↑ ↓ 选择     Esc 取消") :
+                              (_english ? @"Scroll to select     Right-click to cancel" : @"滚轮选择     右键取消");
+    if (_items.count == 1) {
+        keys = _paste ? (_english ? @"Esc Cancel" : @"Esc 取消") :
+                        (_english ? @"Right-click to cancel" : @"右键取消");
+    }
+    if (_paste && _canArm) {
+        keys = [keys stringByAppendingString:_english ? @"     F Start paste queue" : @"     按 F 开始连续粘贴"];
+    }
+    NSRect leading = NSMakeRect(16, NSMinY(area), narrow ? area.size.width - 32 : 168, narrow ? 30 : 42);
+    NSRect trailing = NSMakeRect(narrow ? 16 : 186, NSMinY(area) + (narrow ? 27 : 0),
+                                area.size.width - (narrow ? 32 : 202), narrow ? 28 : 42);
+    drawLine(main, leading, [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold],
+             NSColor.labelColor, NSTextAlignmentLeft);
+    drawLine(keys, trailing, [NSFont systemFontOfSize:narrow ? 11 : 12], NSColor.secondaryLabelColor,
+             narrow ? NSTextAlignmentLeft : NSTextAlignmentRight);
+}
+
+- (void)drawRect:(NSRect)dirty {
+    NSRect bounds = self.bounds;
+    CGFloat width = bounds.size.width, split = self.split;
+    CGFloat hairline = 1 / MAX(1, self.window.backingScaleFactor);
+    fillRound(bounds, 15, NSColor.windowBackgroundColor);
+    NSBezierPath *border = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(bounds, hairline/2, hairline/2)
+        xRadius:15 yRadius:15];
+    [NSColor.separatorColor setStroke];
+    border.lineWidth = hairline;
+    [border stroke];
+    NSString *mode = _paste ? (_english ? @"Quick Paste" : @"便捷粘贴") :
+                              (_english ? @"Quick Copy" : @"便捷复制");
+    drawLine(mode, NSMakeRect(17, 0, split - 91, 44),
+             [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold], NSColor.labelColor, NSTextAlignmentLeft);
+    NSString *count = [NSString stringWithFormat:@"%ld / %ld", (long)_selected + 1, (long)_items.count];
+    drawLine(count, NSMakeRect(split - 78, 0, 63, 44),
+             [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium],
+             NSColor.secondaryLabelColor, NSTextAlignmentRight);
+    NSString *kind = _items[_selected][@"kind"];
+    drawSymbol(kindSymbol(kind), NSMakeRect(split + 16, 14, 16, 16), NSColor.controlAccentColor);
+    drawLine(kindName(kind, _english), NSMakeRect(split + 40, 0, width - split - 84, 44),
+             [NSFont systemFontOfSize:13 weight:NSFontWeightMedium], NSColor.secondaryLabelColor, NSTextAlignmentLeft);
+    NSRect close = self.closeRect;
+    fillRound(close, 13, [NSColor.labelColor colorWithAlphaComponent:_closeHovered ? .15 : .07]);
+    drawSymbol(@"xmark", NSInsetRect(close, 7, 7), NSColor.labelColor);
+    CGFloat footer = footerHeight(width);
+    CGFloat bottom = bounds.size.height - footer;
+    [NSColor.separatorColor setFill];
+    NSRectFill(NSMakeRect(1, 43, width-2, hairline));
+    NSRectFill(NSMakeRect(split, 44, hairline, bottom-44));
+    NSRectFill(NSMakeRect(1, bottom, width-2, hairline));
+    NSInteger last = MIN((NSInteger)_items.count, _first + _visibleRows);
+    for (NSInteger i = _first; i < last; ++i) [self drawRow:i];
+    if (_visibleRows < (NSInteger)_items.count) {
+        CGFloat height = rowHeight * _visibleRows;
+        CGFloat thumb = MAX(22, floor(height * _visibleRows / _items.count));
+        CGFloat top = floor((height - thumb) * _first / ((NSInteger)_items.count - _visibleRows));
+        fillRound(NSMakeRect(split - 5, rowsTop + top, 3, thumb), 1.5, NSColor.tertiaryLabelColor);
+    }
+    [self drawPreview:NSMakeRect(split + 9, rowsTop + 2, width - split - 18, bottom - rowsTop - 12)];
+    [self drawFooter:NSMakeRect(0, bottom, width, footer)];
+}
+@end
+
+// Rust supplies a reduced, static PNG, never a filename. Recheck size and
+// image type here before asking ImageIO to materialize any pixels.
+static CGImageRef decodePreview(NSData *data) CF_RETURNS_RETAINED;
+static CGImageRef decodePreview(NSData *data) {
+    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+    if (!source) return NULL;
+    CGImageRef result = NULL;
+    CFStringRef type = CGImageSourceGetType(source);
+    if (type && CFEqual(type, CFSTR("public.png")) && CGImageSourceGetCount(source) == 1 &&
+        CGImageSourceGetStatus(source) == kCGImageStatusComplete) {
+        NSDictionary *info = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
+        NSUInteger w = [info[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedIntegerValue];
+        NSUInteger h = [info[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedIntegerValue];
+        if (w && h && w <= 640 && h <= 640) {
+            NSDictionary *options = @{(__bridge NSString *)kCGImageSourceShouldCacheImmediately:@YES};
+            result = CGImageSourceCreateImageAtIndex(source, 0, (__bridge CFDictionaryRef)options);
+            if (result && (CGImageGetWidth(result) != w || CGImageGetHeight(result) != h ||
+                           CGImageSourceGetStatusAtIndex(source, 0) != kCGImageStatusComplete)) {
+                CGImageRelease(result);
+                result = NULL;
+            }
+        }
+    }
+    CFRelease(source);
+    return result;
+}
+
+// Bound work during rapid navigation to one decode and the latest pending
+// payload. Apart from the actual ImageIO job, all state lives on the main thread.
+static BOOL decoding;
+static dispatch_queue_t imageQueue;
+
+static void nextPreview(void) {
+    ECQuickSurface *view = surface();
+    if (decoding || !view.pendingImage) return;
+    if (!imageQueue) imageQueue = dispatch_queue_create("cc.alinko.eaclip.quick-preview", DISPATCH_QUEUE_SERIAL);
+    NSData *data = view.pendingImage;
+    view.pendingImage = nil;
+    uint64_t revision = view.imageRevision;
+    NSInteger index = view.selected;
+    __weak ECQuickSurface *owner = view;
+    decoding = YES;
+    dispatch_async(imageQueue, ^{
+        @autoreleasepool {
+            id image = CFBridgingRelease(decodePreview(data));
+            dispatch_async(dispatch_get_main_queue(), ^{
+                decoding = NO;
+                ECQuickSurface *current = surface();
+                if (current && owner == current && current.selected == index &&
+                    current.imageRevision == revision) {
+                    CGImageRef cg = (__bridge CGImageRef)image;
+                    current.preview = cg ? [[NSImage alloc] initWithCGImage:cg
+                        size:NSMakeSize(CGImageGetWidth(cg), CGImageGetHeight(cg))] : nil;
+                    current.unavailable = current.preview == nil;
+                    current.needsDisplay = YES;
+                }
+                nextPreview();
+            });
+        }
+    });
+}
+
+bool ec_quick_panel_select(uint64_t session, uint32_t index) {
+    if (!NSThread.isMainThread) return false;
+    ECQuickSurface *view = surface();
+    if (!view || session != view.session || index >= view.items.count) return false;
+    [view resetPointer];
+    [view selectRow:index];
+    return true;
+}
+
+bool ec_quick_panel_contains_pointer(uint64_t session) {
+    if (!NSThread.isMainThread || !activePanel || surface().session != session) return false;
+    return activePanel.visible && NSPointInRect(NSEvent.mouseLocation, activePanel.frame);
+}
+
+void ec_quick_panel_image(uint64_t session, uint32_t index, const uint8_t *png, size_t len) {
+    if (!NSThread.isMainThread) return;
+    ECQuickSurface *view = surface();
+    if (!view || session != view.session || index != view.selected ||
+        ![view.items[index][@"kind"] isEqualToString:@"image"]) return;
+    ++view.imageRevision;
+    view.preview = nil;
+    view.pendingImage = nil;
+    view.unavailable = !png || !len || len > 3 * 1024 * 1024;
+    if (!view.unavailable) {
+        view.pendingImage = [NSData dataWithBytes:png length:len];
+        nextPreview();
+    }
+    view.needsDisplay = YES;
+}
+
+void ec_quick_panel_close(uint64_t session) {
+    if (!NSThread.isMainThread || !activePanel || surface().session != session) return;
+    ECQuickPanel *retired = activePanel;
+    activePanel = nil;
+    ECQuickSurface *view = (ECQuickSurface *)retired.contentView;
+    view.callback = NULL;
+    view.pendingImage = nil;
+    view.preview = nil;
+    [retired orderOut:nil];
+    [retired close];
+}
+
+bool ec_quick_panel_show(uint64_t session, const uint8_t *json, size_t len,
+                         bool english, bool paste, ECQuickPanelEvent event) {
+    if (!NSThread.isMainThread || !event) return false;
+    @autoreleasepool {
+        NSDictionary *model = readModel(json, len);
+        if (!model) return false;
+        NSInteger selected = [model[@"selected"] integerValue];
+        NSArray *items = model[@"items"];
+        NSPoint pointer = NSEvent.mouseLocation;
+        NSScreen *screen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+        for (NSScreen *candidate in NSScreen.screens) {
+            if (NSPointInRect(pointer, candidate.frame)) { screen = candidate; break; }
+        }
+        if (!screen) return false;
+        NSInteger first, rows;
+        NSRect frame = panelFrame(usableArea(screen), pointer, items.count, selected, &first, &rows);
+        if (NSIsEmptyRect(frame)) return false;
+        ECQuickPanel *panel = [[ECQuickPanel alloc] initWithContentRect:frame
+            styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+            backing:NSBackingStoreBuffered defer:NO screen:screen];
+        if (!panel) return false;
+        panel.releasedWhenClosed = NO;
+        panel.hidesOnDeactivate = NO;
+        panel.becomesKeyOnlyIfNeeded = YES;
+        panel.acceptsMouseMovedEvents = YES;
+        panel.opaque = NO;
+        panel.backgroundColor = NSColor.clearColor;
+        panel.hasShadow = YES;
+        panel.animationBehavior = NSWindowAnimationBehaviorNone;
+        panel.level = NSPopUpMenuWindowLevel;
+        panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+            NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
+        ECQuickSurface *view = [[ECQuickSurface alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
+        view.session = session;
+        view.items = items;
+        view.english = english;
+        view.paste = paste;
+        view.canArm = paste && [model[@"canArm"] boolValue];
+        view.visibleRows = rows;
+        view.first = first;
+        view.selected = selected;
+        view.pressed = noHit;
+        panel.contentView = view;
+        // initWithContentRect:...screen: takes screen-relative coordinates.
+        // Explicit positioning here uses the global visible-frame coordinates.
+        [panel setFrame:frame display:NO];
+        if (activePanel) ec_quick_panel_close(surface().session);
+        activePanel = panel;
+#ifndef EACLIP_QUICK_PANEL_SMOKE
+        [panel orderFrontRegardless];
+        if (!panel.visible || activePanel != panel) {
+            if (activePanel == panel) ec_quick_panel_close(session);
+            return false;
+        }
+#endif
+        [view resetPointer];
+        view.callback = event;
+        return true;
+    }
+}
+
+#ifdef EACLIP_QUICK_PANEL_SMOKE
+// Standalone AppKit checks. The test panel is never ordered in and all data,
+// including the PNG, is generated in memory.
+#include <stdio.h>
+
+static uint64_t testSession;
+static uint32_t testCount, testAction, testIndex;
+static NSData *testModel;
+
+static void fixtureEvent(uint64_t session, uint32_t action, uint32_t index) {
+    ++testCount;
+    testSession = session;
+    testAction = action;
+    testIndex = index;
+    if (action != ECQuickPanelChanged && !(session == 55 && action == ECQuickPanelConfirm)) {
+        ec_quick_panel_close(session);
+        if (session == 51 && action == ECQuickPanelConfirm) {
+            ec_quick_panel_show(52, testModel.bytes, testModel.length, false, false, fixtureEvent);
+        }
+    }
+}
+
+static NSPoint fixturePoint(NSRect rect) { return NSMakePoint(NSMidX(rect), NSMidY(rect)); }
+
+static NSBitmapImageRep *testBitmap(NSInteger width, NSInteger height) {
+    return [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:width pixelsHigh:height
+        bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
+        bytesPerRow:width * 4 bitsPerPixel:32];
+}
+
+static NSMutableData *testPNG(NSInteger width) {
+    NSBitmapImageRep *bitmap = testBitmap(width, 3);
+    if (!bitmap.bitmapData) return nil;
+    memset(bitmap.bitmapData, 0xff, bitmap.bytesPerRow * bitmap.pixelsHigh);
+    return [[bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}] mutableCopy];
+}
+
+static BOOL waitForPreview(void) {
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+    while (decoding && deadline.timeIntervalSinceNow > 0) {
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.01]];
+    }
+    return !decoding;
+}
+
+static BOOL paintFixture(ECQuickSurface *view, NSAppearanceName appearance) {
+    NSBitmapImageRep *bitmap = testBitmap((NSInteger)NSWidth(view.bounds), (NSInteger)NSHeight(view.bounds));
+    NSGraphicsContext *context = [NSGraphicsContext graphicsContextWithBitmapImageRep:bitmap];
+    if (!context) return NO;
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext.currentContext = context;
+    [[NSAppearance appearanceNamed:appearance] performAsCurrentDrawingAppearance:^{
+        [view drawRect:view.bounds];
+    }];
+    [NSGraphicsContext restoreGraphicsState];
+    return YES;
+}
+
+#define CHECK(x) do { if (!(x)) { fprintf(stderr,"Quick panel failure on line %d\n",__LINE__); return 1; } } while (0)
+
+int main(void) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        NSWindow *key = NSApp.keyWindow;
+        NSInteger first, rows;
+        NSRect screen = NSMakeRect(-1600, -800, 1280, 720);
+        NSRect frame = panelFrame(screen, NSMakePoint(-326, -798), 256, 255, &first, &rows);
+        CHECK(NSContainsRect(screen, frame) && first + rows == 256);
+        CHECK(NSIsEmptyRect(panelFrame(NSMakeRect(0,0,240,140), NSZeroPoint, 1, 0, &first, &rows)));
+        CHECK(!ec_quick_panel_show(51, NULL, 0, true, false, fixtureEvent));
+        CHECK(!readModel((const uint8_t *)"[]", 2));
+        CHECK(!readModel((const uint8_t *)"{}", 8 * 1024 * 1024 + 1));
+        NSMutableArray *items = [NSMutableArray array];
+        for (NSInteger i = 0; i < 15; ++i) {
+            [items addObject:@{@"kind":i == 1 ? @"image" : @"text",
+                @"title":@"示例 🖊", @"pinned":i == 2 ? @YES : @NO, @"preview":@"Hello\n第二行"}];
+        }
+        NSDictionary *model = @{@"selected":@2, @"items":items, @"canArm":@YES};
+        testModel = [NSJSONSerialization dataWithJSONObject:model options:0 error:NULL];
+        NSData *invalid = [NSJSONSerialization dataWithJSONObject:@{@"selected":@15, @"items":items}
+                                                          options:0 error:NULL];
+        CHECK(!readModel(invalid.bytes, invalid.length));
+        CHECK(!ec_quick_panel_show(51, testModel.bytes, testModel.length, true, true, NULL));
+        CHECK(ec_quick_panel_show(51, testModel.bytes, testModel.length, true, true, fixtureEvent));
+        ECQuickSurface *view = surface();
+        CHECK(view && !activePanel.canBecomeKeyWindow && !activePanel.canBecomeMainWindow);
+        CHECK((activePanel.styleMask & NSWindowStyleMaskNonactivatingPanel) && !activePanel.visible);
+        CHECK(!ec_quick_panel_contains_pointer(51) && NSApp.keyWindow == key);
+        CHECK(testCount == 0 && view.canArm && view.selected == 2);
+        CHECK(paintFixture(view, NSAppearanceNameAqua));
+        CHECK(!ec_quick_panel_select(50, 1) && !ec_quick_panel_select(51, 15));
+        CHECK(ec_quick_panel_select(51, 14) && view.first + view.visibleRows == 15);
+        CHECK(ec_quick_panel_select(51, 0) && view.first == 0 && testCount == 0);
+        NSPoint p = fixturePoint([view rowRect:0]);
+        [view wheel:1 precise:NO point:p];
+        CHECK(testAction == ECQuickPanelChanged && testIndex == 14);
+        [view wheel:-1 precise:NO point:p];
+        CHECK(testCount == 2 && view.selected == 0);
+        [view wheel:-12 precise:YES point:p];
+        CHECK(testCount == 2);
+        [view wheel:-12 precise:YES point:p];
+        CHECK(testCount == 3 && testIndex == 1);
+        [view pointerMoved:p];
+        CHECK(testCount == 3 && view.selected == 1);
+        [view pointerMoved:fixturePoint([view rowRect:3])];
+        CHECK(testCount == 4 && testIndex == 3);
+        CHECK(ec_quick_panel_select(51, 1));
+        [view pointerMoved:view.hoverAnchor];
+        CHECK(testCount == 4 && view.selected == 1);
+
+        NSMutableData *png = testPNG(2);
+        CHECK(png.length);
+        ec_quick_panel_image(52, 1, NULL, 0);
+        ec_quick_panel_image(51, 0, NULL, 0);
+        CHECK(!view.unavailable);
+        ec_quick_panel_image(51, 1, png.bytes, png.length);
+        CHECK(ec_quick_panel_select(51, 0) && ec_quick_panel_select(51, 1));
+        CHECK(waitForPreview() && !view.preview && !view.unavailable);
+        ec_quick_panel_image(51, 1, png.bytes, png.length);
+        memset(png.mutableBytes, 0, png.length);
+        CHECK(waitForPreview() && view.preview && view.preview.size.width == 2);
+        CHECK(paintFixture(view, NSAppearanceNameDarkAqua));
+        NSData *wide = testPNG(641);
+        CHECK(wide.length);
+        ec_quick_panel_image(51, 1, wide.bytes, wide.length);
+        CHECK(waitForPreview() && !view.preview && view.unavailable);
+        ec_quick_panel_image(51, 1, NULL, 0);
+        CHECK(view.unavailable && testCount == 4);
+
+        view.pressed = 1;
+        [view releaseAt:fixturePoint([view rowRect:2])];
+        CHECK(testCount == 4);
+        view.pressed = 2;
+        [view releaseAt:fixturePoint([view rowRect:2])];
+        CHECK(testCount == 5 && testSession == 51 && testAction == ECQuickPanelConfirm && testIndex == 2);
+        CHECK(surface() && surface() != view && !surface().canArm && !surface().paste);
+        ec_quick_panel_close(51);
+        CHECK(surface().session == 52 && !ec_quick_panel_select(51, 5));
+        [view pointerMoved:fixturePoint([view rowRect:0])];
+        CHECK(testCount == 5);
+        ECQuickSurface *copy = surface();
+        copy.pressed = closeHit;
+        [copy releaseAt:fixturePoint(copy.closeRect)];
+        CHECK(testCount == 6 && testAction == ECQuickPanelCancel && testSession == 52 && !activePanel);
+        CHECK(ec_quick_panel_show(53, testModel.bytes, testModel.length, true, false, fixtureEvent));
+        [surface() cancelAt:p window:copy.window];
+        [surface() cancelAt:NSMakePoint(-2, -3) window:activePanel];
+        CHECK(testCount == 6 && activePanel);
+        [surface() cancelAt:p window:activePanel];
+        CHECK(testCount == 7 && testAction == ECQuickPanelCancel && testSession == 53 && !activePanel);
+        CHECK(ec_quick_panel_show(54, testModel.bytes, testModel.length, true, false, fixtureEvent));
+        surface().pressed = 1;
+        [surface() releaseAt:fixturePoint([surface() rowRect:1])];
+        CHECK(testCount == 8 && testAction == ECQuickPanelConfirm && testSession == 54 && testIndex == 1);
+        CHECK(ec_quick_panel_show(55, testModel.bytes, testModel.length, true, true, fixtureEvent));
+        surface().pressed = 1;
+        [surface() releaseAt:fixturePoint([surface() rowRect:1])];
+        CHECK(testCount == 9 && testSession == 55 && testAction == ECQuickPanelConfirm && testIndex == 1);
+        [surface() wheel:-1 precise:NO point:p];
+        CHECK(testCount == 10 && testSession == 55 && testAction == ECQuickPanelChanged && testIndex == 2);
+        ec_quick_panel_close(55);
+        CHECK(!activePanel && testCount == 10 && NSApp.keyWindow == key);
+        puts("Quick Paste panel interactions passed");
+        return 0;
+    }
+}
+#endif

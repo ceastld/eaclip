@@ -1,0 +1,477 @@
+//! A quick-paste gesture lives from the Carbon press or explicit menu command
+//! to one guarded host operation. Cocoa owns focus and the preview window.
+//! The panel gets only display strings and a thumbnail, never a record ID,
+//! original file name to open or transferable clipboard payload.
+use cliphost_core::i18n::tr;
+use serde::Serialize;
+
+const MAX_ROWS: usize = 256;
+const MAX_JSON: usize = 8 * 1024 * 1024;
+
+#[derive(Serialize)]
+struct DisplayRow<'a> {
+    title: &'a str,
+    preview: &'a str,
+    kind: &'static str,
+    pinned: bool,
+}
+
+fn display_row<'a>(
+    title: &'a str,
+    preview: &'a str,
+    source: &str,
+    kind: &str,
+    pinned: bool,
+    truncated: bool,
+    mask: bool,
+) -> Option<DisplayRow<'a>> {
+    let kind = match kind {
+        "TextClipItem" => "text",
+        "LinkClipItem" => "link",
+        "QQRichTextItem" | "HtmlClipItem" => "html",
+        "FileClipItem" => "file",
+        "ImageClipItem" => "image",
+        _ => return None,
+    };
+    if title.chars().nth(200).is_some() || preview.chars().nth(4096).is_some() {
+        return None;
+    }
+    // Never leak a password through an alternative title or a partial prefix.
+    let hide = mask
+        && (truncated
+            || [title, preview, source]
+                .iter()
+                .any(|part| crate::sensitive_text::contains_sensitive_text(part)));
+    Some(if hide {
+        DisplayRow {
+            title: tr("已隐藏内容", "Hidden content"),
+            preview: tr(
+                "已开启敏感文字遮挡。请在历史里核对内容。",
+                "Sensitive text masking is on. Check this item in history.",
+            ),
+            kind: "text",
+            pinned,
+        }
+    } else {
+        DisplayRow {
+            title,
+            preview,
+            kind,
+            pinned,
+        }
+    })
+}
+
+fn encode(rows: &[DisplayRow<'_>], selected: usize, can_arm: bool) -> Option<Vec<u8>> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Display<'a> {
+        items: &'a [DisplayRow<'a>],
+        selected: usize,
+        can_arm: bool,
+    }
+    if selected >= rows.len() || rows.len() > MAX_ROWS {
+        return None;
+    }
+    let bytes = serde_json::to_vec(&Display {
+        items: rows,
+        selected,
+        can_arm,
+    })
+    .ok()?;
+    (bytes.len() <= MAX_JSON).then_some(bytes)
+}
+
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+pub use native::{install, open_copy};
+
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+mod native {
+    use super::*;
+    use cliphost_core::{
+        host::{MacPasteTarget, MacQuickSession},
+        HostState,
+    };
+    use std::{
+        cell::RefCell,
+        ffi::c_void,
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc, OnceLock,
+        },
+        time::Instant,
+    };
+    use tokio::sync::{mpsc, watch};
+
+    const START: u32 = 1;
+    const CANCEL: u32 = 2;
+    const REMEMBER: u32 = 3;
+    const PREVIEW: u32 = 4;
+    const COPY: u32 = 5;
+    const PASTE: u32 = 6;
+    const ARM: u32 = 7;
+
+    unsafe extern "C" {
+        fn ec_quick_install(
+            send: extern "C" fn(u64, u32, u32, i64, *mut c_void) -> bool,
+            english: bool,
+        );
+        fn ec_quick_ready(
+            session: u64,
+            json: *const u8,
+            len: usize,
+            count: u32,
+            selected: u32,
+            can_arm: bool,
+        );
+        fn ec_quick_finish(session: u64, error: *const u8, len: usize);
+        fn ec_quick_panel_image(session: u64, index: u32, bytes: *const u8, len: usize);
+        fn ec_quick_copy();
+    }
+
+    struct Gesture {
+        id: u64,
+        version: i64,
+        cancelled: Arc<AtomicBool>,
+        data: OnceLock<MacQuickSession>,
+        image: AtomicUsize,
+        committing: AtomicBool,
+    }
+
+    impl Gesture {
+        fn live(&self) -> bool {
+            !self.cancelled.load(Ordering::Acquire)
+        }
+        fn preview_current(&self, index: usize) -> bool {
+            self.live()
+                && !self.committing.load(Ordering::Acquire)
+                && self.image.load(Ordering::Acquire) == index
+        }
+    }
+
+    enum Action {
+        Start,
+        Copy,
+        Paste(MacPasteTarget),
+        Arm,
+    }
+    struct Work {
+        gesture: Arc<Gesture>,
+        action: Action,
+        index: usize,
+        received: Instant,
+    }
+
+    struct Bridge {
+        host: Arc<HostState>,
+        work: mpsc::Sender<Work>,
+        preview: watch::Sender<Option<(Arc<Gesture>, usize)>>,
+        active: Option<Arc<Gesture>>,
+    }
+
+    thread_local! {
+        static BRIDGE: RefCell<Option<Bridge>> = const { RefCell::new(None) };
+    }
+
+    impl Bridge {
+        fn accept(
+            &mut self,
+            id: u64,
+            action: u32,
+            index: usize,
+            version: i64,
+            target: Option<MacPasteTarget>,
+        ) -> bool {
+            let received = Instant::now();
+            if id == 0 {
+                return false;
+            }
+            if action == START {
+                if self.active.is_some()
+                    || version < 0
+                    || HostState::macos_quick_version() != Some(version)
+                {
+                    return false;
+                }
+                self.active = Some(Arc::new(Gesture {
+                    id,
+                    version,
+                    data: OnceLock::new(),
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    image: AtomicUsize::new(usize::MAX),
+                    committing: AtomicBool::new(false),
+                }));
+            }
+            let Some(gesture) = self.active.as_ref().filter(|g| g.id == id).cloned() else {
+                return false;
+            };
+            if matches!(action, CANCEL | REMEMBER) {
+                if action == REMEMBER && !gesture.committing.load(Ordering::Acquire) {
+                    if let Some(data) = gesture.data.get() {
+                        self.host.macos_quick_remember(data, index);
+                    }
+                }
+                gesture.cancelled.store(true, Ordering::Release);
+                self.preview.send_replace(None);
+                self.active = None;
+                return true;
+            }
+            if !gesture.live() || gesture.committing.load(Ordering::Acquire) {
+                return false;
+            }
+            if action != START && !gesture.data.get().is_some_and(|s| index < s.rows.len()) {
+                return false;
+            }
+            if action == PREVIEW {
+                gesture.image.store(index, Ordering::Release);
+                self.preview.send_replace(Some((gesture, index)));
+                return true;
+            }
+            let command = match (action, target) {
+                (START, None) => Action::Start,
+                (COPY, None) => Action::Copy,
+                (PASTE, Some(receiver)) => Action::Paste(receiver),
+                (ARM, None) => Action::Arm,
+                _ => return false,
+            };
+            if action != START {
+                gesture.committing.store(true, Ordering::Release);
+                self.preview.send_replace(None);
+            }
+            if self
+                .work
+                .try_send(Work {
+                    gesture: gesture.clone(),
+                    action: command,
+                    index,
+                    received,
+                })
+                .is_err()
+            {
+                gesture.cancelled.store(true, Ordering::Release);
+                self.active = None;
+                return false;
+            }
+            true
+        }
+    }
+
+    extern "C" fn send(id: u64, action: u32, index: u32, version: i64, raw: *mut c_void) -> bool {
+        // Consume the retained focus snapshot on every path, even if no work
+        // can be queued. A null paste receiver cannot become a Copy action.
+        let target = (!raw.is_null()).then(|| unsafe { MacPasteTarget::from_raw(raw) });
+        BRIDGE.with(|state| {
+            let Ok(mut bridge) = state.try_borrow_mut() else {
+                return false;
+            };
+            bridge
+                .as_mut()
+                .is_some_and(|b| b.accept(id, action, index as usize, version, target))
+        })
+    }
+
+    fn start(host: &HostState, g: &Gesture) -> Result<Vec<u8>, String> {
+        let data = host.macos_quick_start(g.version, g.cancelled.clone())?;
+        let rows = data
+            .rows
+            .iter()
+            .map(|row| {
+                display_row(
+                    &row.title,
+                    &row.preview,
+                    &row.source,
+                    &row.kind,
+                    row.pinned,
+                    row.truncated,
+                    data.mask_sensitive,
+                )
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or("无法预览这组记录。")?;
+        let json = encode(&rows, data.selected, data.can_arm).ok_or("便捷粘贴列表过大或为空。")?;
+        g.data.set(data).map_err(|_| "便捷粘贴已过期。")?;
+        Ok(json)
+    }
+
+    fn execute(host: &HostState, work: Work) -> Result<Option<Vec<u8>>, String> {
+        let g = work.gesture;
+        if !g.live() {
+            return Ok(None);
+        }
+        if matches!(work.action, Action::Start) {
+            return start(host, &g).map(Some);
+        }
+        let data = g.data.get().ok_or("便捷粘贴已取消。")?;
+        match work.action {
+            Action::Copy => host.macos_quick_commit(data, work.index, None, work.received)?,
+            Action::Paste(target) => {
+                host.macos_quick_commit(data, work.index, Some(target), work.received)?
+            }
+            Action::Arm => host.macos_quick_arm(data, work.index)?,
+            Action::Start => unreachable!(),
+        }
+        Ok(None)
+    }
+
+    fn complete(g: &Gesture, result: Result<Option<Vec<u8>>, String>) {
+        if !g.live() {
+            return;
+        }
+        if let (Ok(Some(bytes)), Some(data)) = (&result, g.data.get()) {
+            // ec_quick_ready can synchronously close the panel or request a
+            // frame. Do not borrow BRIDGE over this call.
+            unsafe {
+                ec_quick_ready(
+                    g.id,
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    data.rows.len() as u32,
+                    data.selected as u32,
+                    data.can_arm,
+                )
+            };
+            return;
+        }
+        BRIDGE.with(|slot| {
+            if let Some(b) = slot
+                .borrow_mut()
+                .as_mut()
+                .filter(|b| b.active.as_ref().is_some_and(|a| a.id == g.id))
+            {
+                b.active = None;
+                b.preview.send_replace(None);
+            }
+        });
+        let message = result.err().unwrap_or_default();
+        unsafe { ec_quick_finish(g.id, message.as_ptr(), message.len()) };
+    }
+
+    pub fn install(host: Arc<HostState>, cx: &mut gpui::App) {
+        let (work, mut jobs) = mpsc::channel::<Work>(4);
+        let (preview, mut frames) = watch::channel::<Option<(Arc<Gesture>, usize)>>(None);
+        BRIDGE.with(|slot| {
+            slot.replace(Some(Bridge {
+                host: host.clone(),
+                work,
+                preview,
+                active: None,
+            }))
+        });
+        unsafe { ec_quick_install(send, cliphost_core::i18n::is_english()) };
+        let worker = host.clone();
+        cx.spawn(async move |cx| {
+            while let Some(job) = jobs.recv().await {
+                let g = job.gesture.clone();
+                if !g.live() {
+                    continue;
+                }
+                let host = worker.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { execute(&host, job) })
+                    .await;
+                complete(&g, result);
+            }
+        })
+        .detach();
+        // One decoder, latest selection wins. Rapid wheel movement cannot
+        // enqueue a separate large allocation per row.
+        cx.spawn(async move |cx| {
+            while frames.changed().await.is_ok() {
+                let Some((g, index)) = frames.borrow_and_update().clone() else {
+                    continue;
+                };
+                if !g.preview_current(index) {
+                    continue;
+                }
+                let owner = host.clone();
+                let active = g.clone();
+                let bytes = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let data = active.data.get()?;
+                        let row = data.rows.get(index)?;
+                        if row.kind != "ImageClipItem" || !active.preview_current(index) {
+                            return None;
+                        }
+                        let bytes = owner.macos_quick_image(data, index)?;
+                        if !active.preview_current(index) {
+                            return None;
+                        }
+                        crate::view::macos_hover::quick_thumbnail(bytes)
+                    })
+                    .await;
+                if g.preview_current(index) {
+                    let bytes = bytes.as_deref().unwrap_or_default();
+                    unsafe {
+                        ec_quick_panel_image(g.id, index as u32, bytes.as_ptr(), bytes.len())
+                    };
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn open_copy() {
+        unsafe { ec_quick_copy() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_quick_display_masks_the_whole_row_and_never_sends_source_or_ids() {
+        for (title, summary, source, clipped) in [
+            ("密码：abc123", "private", "Notes", false),
+            ("private", "password=abc123", "Notes", false),
+            ("private", "private", "token=abc123", false),
+            ("private", "cut short", "Notes", true),
+        ] {
+            let row =
+                display_row(title, summary, source, "TextClipItem", false, clipped, true).unwrap();
+            let json = String::from_utf8(encode(&[row], 0, false).unwrap()).unwrap();
+            for value in ["private", "abc123", "Notes", "source", "recordId"] {
+                assert!(!json.contains(value));
+            }
+        }
+        let row = display_row(
+            "工作",
+            "第一行\n第二行",
+            "Notes",
+            "HtmlClipItem",
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(encode(&[row], 1, false).is_none());
+        assert!(display_row("", "", "", "ActionClipItem", false, false, false).is_none());
+        let rows = (0..=MAX_ROWS)
+            .map(|_| display_row("t", "v", "", "TextClipItem", false, false, false).unwrap())
+            .collect::<Vec<_>>();
+        assert!(encode(&rows, 0, false).is_none());
+        let val: serde_json::Value =
+            serde_json::from_slice(&encode(&rows[..1], 0, true).unwrap()).unwrap();
+        assert_eq!(val["canArm"], true);
+        assert_eq!(val["selected"], 0);
+    }
+
+    #[test]
+    fn macos_quick_thumbnails_preserve_channel_order_and_bound_memory() {
+        use crate::view::macos_hover::quick_thumbnail;
+        use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+        let raster = RgbaImage::from_pixel(1700, 850, Rgba([192, 80, 4, 255]));
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(raster)
+            .write_to(&mut encoded, ImageFormat::Png)
+            .unwrap();
+        let thumb = quick_thumbnail(encoded.into_inner()).unwrap();
+        assert!(thumb.len() < 3 * 1024 * 1024);
+        let result = image::load_from_memory(&thumb).unwrap().into_rgba8();
+        assert_eq!(result.dimensions(), (640, 320));
+        assert_eq!(result.get_pixel(5, 5).0, [192, 80, 4, 255]);
+        assert!(quick_thumbnail(b"not an image".to_vec()).is_none());
+    }
+}
