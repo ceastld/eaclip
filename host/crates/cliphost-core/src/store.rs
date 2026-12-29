@@ -961,12 +961,34 @@ impl AppStore {
     pub fn delete_clips(&self, ids: &[String]) -> Result<usize, StoreError> {
         if let Some((c,core))=self.conn.core(){return core.delete_exact(c,"history",ids).map_err(core_error);}
         let transaction = self.conn.unchecked_transaction()?;
+        let n = self.delete_clip_ids_in_transaction(ids)?;
+        transaction.commit()?;
+        Ok(n)
+    }
+
+    fn delete_clip_ids_in_transaction(&self, ids: &[String]) -> Result<usize, StoreError> {
         let mut n = 0;
         for id in ids {
             n += self.delete_clip_with_missing_status(id)?;
         }
-        transaction.commit()?;
         Ok(n)
+    }
+
+    // A previously accepted pin may complete during the Undo countdown. Keep
+    // both the original snapshot and the latest pin state authoritative.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn delete_unpinned_snapshot(&self, mut ids: Vec<String>) -> Result<usize, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let allowed = self.list_clip_keys()?.into_iter().filter(|row| !row.is_top)
+            .map(|row| row.id).collect::<std::collections::HashSet<_>>();
+        ids.retain(|id| allowed.contains(id));
+        let removed = if let Some((connection, core)) = self.conn.core() {
+            core.delete_exact(connection, "history", &ids).map_err(core_error)?
+        } else {
+            self.delete_clip_ids_in_transaction(&ids)?
+        };
+        tx.commit()?;
+        Ok(removed)
     }
 
     pub fn counts(&self) -> Result<(i32, i32), StoreError> {

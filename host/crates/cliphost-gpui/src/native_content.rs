@@ -395,6 +395,12 @@ fn decoded_image_bytes(image: &Image) -> Option<usize> {
 /// malformed descriptors and oversized individual/accumulated canvas buffers
 /// before GPUI's unrestricted animation decoder can allocate them.
 fn gif_decoded_bytes(bytes: &[u8]) -> Option<usize> {
+    gif_layout(bytes, CONTENT_RESOURCE_BUDGET_BYTES / 2).map(|(_, total)| total)
+}
+
+/// The list retains full frames. The hover view separately caps source
+/// work and retained thumbnails, using the same GIF block validation.
+pub(crate) fn gif_layout(bytes: &[u8], limit: usize) -> Option<(usize, usize)> {
     if !matches!(bytes.get(..6)?, b"GIF87a" | b"GIF89a") {
         return None;
     }
@@ -403,7 +409,7 @@ fn gif_decoded_bytes(bytes: &[u8]) -> Option<usize> {
     };
     let (width, height) = (word(6)?, word(8)?);
     let canvas = rgba_bytes(width, height)?;
-    if canvas > CONTENT_RESOURCE_BUDGET_BYTES / 2 {
+    if canvas > limit {
         return None;
     }
     let table_size = |packed: u8| -> usize { 3 * (1usize << ((packed & 7) + 1)) };
@@ -434,7 +440,7 @@ fn gif_decoded_bytes(bytes: &[u8]) -> Option<usize> {
         let marker = *bytes.get(at)?;
         at = at.checked_add(1)?;
         match marker {
-            0x3b => return (total > 0).then_some(total),
+            0x3b => return (total > 0).then_some((frames, total)),
             0x21 => {
                 bytes.get(at)?;
                 at = at.checked_add(1)?;
@@ -448,7 +454,7 @@ fn gif_decoded_bytes(bytes: &[u8]) -> Option<usize> {
                     return None;
                 }
                 let frame = rgba_bytes(frame_width, frame_height)?;
-                if frame.checked_add(canvas)? > CONTENT_RESOURCE_BUDGET_BYTES / 2 {
+                if frame.checked_add(canvas)? > limit {
                     return None;
                 }
                 let packed = *bytes.get(at + 8)?;
@@ -467,7 +473,7 @@ fn gif_decoded_bytes(bytes: &[u8]) -> Option<usize> {
                     return None;
                 }
                 total = total.checked_add(canvas.checked_add(ANIMATION_FRAME_METADATA_BYTES)?)?;
-                if total > CONTENT_RESOURCE_BUDGET_BYTES / 2 {
+                if total > limit {
                     return None;
                 }
             }

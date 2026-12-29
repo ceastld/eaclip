@@ -48,7 +48,7 @@ impl HostState {
         self.hold_native_reveal(page, target)
     }
 
-    fn hold_native_reveal(
+    pub(super) fn hold_native_reveal(
         &self,
         page: NativeClipboardActionRequest,
         target: Option<InputTarget>,

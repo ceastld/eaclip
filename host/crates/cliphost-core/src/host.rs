@@ -603,6 +603,12 @@ pub use native_file_browser::{FileBrowserNativeSnapshot, NativeFileBrowserOpenRe
 mod native_clipboard_action_requests;
 pub use native_clipboard_action_requests::NativeClipboardActionRequest;
 
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos_history_actions.rs"]
+mod macos_history_actions;
+#[cfg(any(target_os = "macos", test))]
+pub use macos_history_actions::{MacHistoryClear, MacHistorySplit};
+
 #[path = "native_shell_requests.rs"]
 mod native_shell_requests;
 
@@ -3578,6 +3584,12 @@ impl HostState {
             .filter(|i| !non_top_only || !i.is_top)
             .map(|i| i.id)
             .collect();
+        self.schedule_history_clear(ids, non_top_only)
+    }
+
+    // Caller holds history_operation. Both surfaces use the same fixed ID
+    // snapshot, undo token, deadline and deferred deletion worker.
+    fn schedule_history_clear(&self, ids: Vec<String>, non_top_only: bool) -> Result<Value, String> {
         let mode = if non_top_only { "nonTop" } else { "all" };
         if ids.is_empty() {
             let had_pending = {
@@ -3656,14 +3668,21 @@ impl HostState {
 
     pub fn commit_pending_clear(&self) {
         let _operation = self.history_operation.lock();
-        let (store, ids) = {
+        let (store, ids, _unpinned) = {
             let inner = self.inner.lock();
             let Some(pending) = inner.pending_clear.as_ref() else { return; };
             if Instant::now() < pending.expires_at { return; }
-            (inner.store.clone(), pending.ids.clone())
+            (inner.store.clone(), pending.ids.clone(), pending.kind == "nonTop")
         };
         // Keep the undo snapshot hidden while committing, without holding the
         // host lock through database I/O. Schedule/cancel share this operation lock.
+        #[cfg(target_os = "macos")]
+        let result = if _unpinned {
+            store.lock().delete_unpinned_snapshot(ids)
+        } else {
+            store.lock().delete_clips(&ids)
+        };
+        #[cfg(not(target_os = "macos"))]
         let result = store.lock().delete_clips(&ids);
         {
             let mut inner = self.inner.lock();
@@ -12007,6 +12026,7 @@ impl HostState {
             expand_grace_until_ms: inner.expand_grace_until_ms,
             no_focus_show_grace_until_ms: inner.no_focus_show_grace_until_ms,
             has_open_host_overlay: inner.has_open_host_overlay || inner.spa_modal_open || inner.spa_overlay_open
+                || (cfg!(target_os = "macos") && inner.native_reveal_in_flight > 0)
                 || native_context_menu_for(inner, "clipboard"),
             web_view_ready: inner.clipboard_web_view_ready,
             ..HostHideSnapshot::default()
@@ -14964,6 +14984,7 @@ fn clipboard_deactivation_snapshot(inner: &HostInner) -> HostHideSnapshot {
         enable_no_focus_mode: inner.config.enable_no_focus_mode,
         is_active: clipboard_is_active(inner),
         has_open_host_overlay: inner.has_open_host_overlay || inner.spa_modal_open || inner.spa_overlay_open
+            || (cfg!(target_os = "macos") && inner.native_reveal_in_flight > 0)
             || native_context_menu_for(inner, "clipboard"),
         no_focus_show_grace_until_ms: inner.no_focus_show_grace_until_ms,
         ignore_pointer_until_leave: inner.ignore_pointer_until_leave,
@@ -17222,10 +17243,11 @@ fn resolve_clip_list_display_mode(cfg: &ClipConfigDto) -> String {
 }
 
 fn split_nonempty_lines(text: &str) -> Vec<String> {
-    text.split(['\r', '\n'])
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| line.to_string())
-        .collect()
+    nonempty_history_lines(text).map(str::to_owned).collect()
+}
+
+fn nonempty_history_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split(['\r', '\n']).filter(|line| !line.trim().is_empty())
 }
 
 fn split_lines_like_wpf(text: &str) -> Vec<String> {

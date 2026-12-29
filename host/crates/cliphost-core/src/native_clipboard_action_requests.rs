@@ -704,6 +704,182 @@ mod tests {
         }
     }
 
+    fn history_fixture() -> Fixture {
+        let f = fixture(0);
+        {
+            let mut inner = f.host.inner.lock();
+            inner.ui.clipboard_route = "/clipboard".into();
+            inner.config.split_lines_max_count = 10;
+            inner.config.do_not_remind_on_clear = false;
+        }
+        f
+    }
+
+    #[test]
+    fn macos_history_split_counts_nonblank_lines_and_preserves_order_and_duplicates() {
+        let f = history_fixture();
+        let original = format!("{}\r\n \r\ntwo\rthree\nfour\n5\n6\n7\n8\n 9 \n 9 \n", "图".repeat(1100));
+        let mut src = ClipRecord::new_text(&original, "fixture");
+        src.kind = ClipKind::HtmlClipItem;
+        src.html_data = Some("<p>fixture</p>".into());
+        insert_history(&f, &src);
+        let request = f.host.capture_native_clipboard_action(None).unwrap();
+        let plan = f.host.prepare_macos_split(src.id.clone(), request).unwrap();
+        assert_eq!(plan.lines(), 10);
+        assert_eq!(plan.threshold(), 10);
+        assert!(!plan.needs_confirmation());
+        assert_eq!(f.host.split_macos_history(plan, false).unwrap()["count"], 10);
+        let rows = f.host.store().lock().list_clips().unwrap();
+        assert_eq!(rows.len(), 11);
+        assert!(rows.iter().any(|r| r.id == src.id && r.body_text == src.body_text));
+        let added: Vec<_> = rows.iter().filter(|r| r.id != src.id).collect();
+        assert!(added.iter().all(|r| r.kind == ClipKind::TextClipItem));
+        for (i, row) in added.iter().enumerate() {
+            assert_eq!(row.sub_index, i as i32);
+            assert_eq!(row.create_time, added[0].create_time);
+        }
+        assert_eq!(added[1].body_text.as_deref(), Some("two"));
+        assert_eq!(added[2].body_text.as_deref(), Some("three"));
+        assert_eq!(added[8].body_text.as_deref(), Some(" 9 "));
+        assert_eq!(added[9].body_text, added[8].body_text);
+        assert_eq!(f.writes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn macos_history_split_sheet_holds_only_automatic_dismissal_until_commit_or_cancel() {
+        let f = history_fixture();
+        let text = ClipRecord::new_text("line\n".repeat(11), "fixture");
+        insert_history(&f, &text);
+        let prepare = || {
+            let ticket = f.host.capture_native_clipboard_action(None).unwrap();
+            f.host.prepare_macos_split(text.id.clone(), ticket).unwrap()
+        };
+        assert!(!f.host.hide_snapshot().spa_modal_open);
+        let plan = prepare();
+        assert!(plan.needs_confirmation());
+        assert!(f.host.hide_snapshot().spa_modal_open);
+        #[cfg(target_os = "macos")]
+        {
+            let ticket = f.host.capture_native_clipboard_action(None).unwrap();
+            {
+                let mut inner = f.host.inner.lock();
+                inner.config.enable_no_focus_mode = true;
+                inner.has_host_fake_focus = true;
+                inner.no_focus_session_active = true;
+            }
+            f.host.notify_deactivated();
+            f.host.poll_hide();
+            assert!(f.host.is_native_clipboard_action_current(&ticket));
+        }
+        drop(plan);
+        assert!(!f.host.hide_snapshot().spa_modal_open);
+        let plan = prepare();
+        f.host.window_hide();
+        assert!(f.host.split_macos_history(plan, true).is_err());
+        assert!(!f.host.hide_snapshot().spa_modal_open);
+        assert_eq!(f.host.store().lock().list_clips().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn macos_history_split_rechecks_consent_source_threshold_and_page_before_writing() {
+        let f = history_fixture();
+        let text = ClipRecord::new_text("line\n".repeat(11), "fixture");
+        insert_history(&f, &text);
+        let prepare = || {
+            let ticket = f.host.capture_native_clipboard_action(None).unwrap();
+            f.host.prepare_macos_split(text.id.clone(), ticket).unwrap()
+        };
+        let plan = prepare();
+        assert_eq!(plan.lines(), 11);
+        assert!(plan.needs_confirmation());
+        assert!(f.host.split_macos_history(plan, false).is_err());
+        let plan = prepare();
+        let mut current = f.host.store().lock().get_clip(&text.id).unwrap();
+        current.body_text = Some("different\n".repeat(11));
+        f.host.store().lock().save_clip(&current).unwrap();
+        assert!(f.host.split_macos_history(plan, true).is_err());
+        let plan = prepare();
+        f.host.inner.lock().config.split_lines_max_count = 20;
+        assert!(f.host.split_macos_history(plan, true).is_err());
+        f.host.inner.lock().config.split_lines_max_count = 10;
+        let plan = prepare();
+        f.host.inner.lock().ui.clipboard_route = "/favorites".into();
+        assert!(f.host.split_macos_history(plan, true).is_err());
+        assert_eq!(f.host.store().lock().list_clips().unwrap().len(), 1);
+        f.host.inner.lock().ui.clipboard_route = "/clipboard".into();
+        assert_eq!(f.host.split_macos_history(prepare(), true).unwrap()["count"], 11);
+        assert_eq!(f.writes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn macos_history_clear_preserves_late_pins_and_new_copies_at_commit() {
+        let f = history_fixture();
+        let keep = insert_history(&f, &ClipRecord::new_text("pin during undo", "fixture"));
+        let remove = insert_history(&f, &ClipRecord::new_text("remove", "fixture"));
+        let ticket = f.host.capture_native_clipboard_action(None).unwrap();
+        let plan = f.host.prepare_macos_clear(ticket).unwrap();
+        f.host.clear_macos_history(&plan, true, true).unwrap();
+        f.host.toggle_pin(&json!({"id": keep})).unwrap();
+        let new = insert_history(&f, &ClipRecord::new_text("new copy", "fixture"));
+        #[cfg(target_os = "macos")]
+        {
+            f.host.inner.lock().pending_clear.as_mut().unwrap().expires_at = std::time::Instant::now();
+            f.host.commit_pending_clear();
+            assert!(f.host.clear_pending().is_null());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let ids = f.host.inner.lock().pending_clear.as_ref().unwrap().ids.clone();
+            assert_eq!(f.host.store().lock().delete_unpinned_snapshot(ids).unwrap(), 1);
+        }
+        let store = f.host.store();
+        let db = store.lock();
+        assert!(db.get_clip(&keep).unwrap().is_top);
+        assert!(db.get_clip(&new).is_ok());
+        assert!(db.get_clip(&remove).is_err());
+    }
+
+    #[test]
+    fn macos_history_clear_guards_scope_snapshot_and_existing_undo() {
+        let f = history_fixture();
+        let mut protected = ClipRecord::new_text("keep", "fixture");
+        protected.is_top = true;
+        insert_history(&f, &protected);
+        let id = insert_history(&f, &ClipRecord::new_text("clear", "fixture"));
+        let snapshot = || {
+            let ticket = f.host.capture_native_clipboard_action(None).unwrap();
+            f.host.prepare_macos_clear(ticket).unwrap()
+        };
+        let initial = snapshot();
+        assert!(!initial.skip_unpinned());
+        assert!(f.host.clear_macos_history(&initial, true, false).is_err());
+        f.host.inner.lock().config.do_not_remind_on_clear = true;
+        let plan = snapshot();
+        assert!(plan.skip_unpinned());
+        assert!(f.host.clear_macos_history(&plan, false, false).is_err());
+        f.host.inner.lock().config.do_not_remind_on_clear = false;
+        assert!(f.host.clear_macos_history(&plan, true, false).is_err());
+        f.host.inner.lock().config.do_not_remind_on_clear = true;
+        insert_history(&f, &ClipRecord::new_text("new", "fixture"));
+        assert!(f.host.clear_macos_history(&plan, false, true).is_err());
+        assert!(f.host.clear_pending().is_null());
+        let plan = snapshot();
+        let scheduled = f.host.clear_macos_history(&plan, true, false).unwrap();
+        assert_eq!(scheduled["itemCount"], 2);
+        assert_eq!(scheduled["mode"], "nonTop");
+        assert!(f.host.inner.lock().deferred_hidden.lock().contains(&id));
+        assert!(!f.host.inner.lock().deferred_hidden.lock().contains(&protected.id));
+        assert!(f.host.clear_macos_history(&plan, false, true).is_err());
+        assert_eq!(f.host.clear_pending()["clearId"], scheduled["clearId"]);
+        f.host.clear_cancel(&scheduled).unwrap();
+        let all = f.host.clear_macos_history(&snapshot(), false, true).unwrap();
+        assert_eq!(all["itemCount"], 3);
+        assert!(f.host.clear_cancel(&scheduled).is_err());
+        f.host.clear_cancel(&all).unwrap();
+        assert_eq!(f.host.store().lock().list_clips().unwrap().len(), 3);
+        assert_eq!(f.writes.load(Ordering::SeqCst), 0);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_history_checks_line_breaks_beyond_the_preview() {

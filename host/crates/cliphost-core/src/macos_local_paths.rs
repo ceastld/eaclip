@@ -1,6 +1,5 @@
-//! Local file access for Mac history OCR, RustShot and explicit Finder selections.
-//! A selected path is a reference. Never read its contents or convert a
-//! missing file into a text favorite.
+//! Mac local file access. Finder selection itself only stores references.
+//! Reading a preview requires a separate action and the original metadata pin.
 use super::{favor_from_path_kind, tr, HostState, NativeClipboardActionRequest};
 use crate::{model::FavorRecord, AppStore, StoreError};
 use serde_json::{json, Value};
@@ -69,9 +68,25 @@ fn open_local(path: &Path, directory: bool, metadata_only: bool) -> Option<File>
 }
 
 pub(super) fn read_local_image(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    read_snapshot(path, limit, None)
+}
+
+pub(super) fn read_pinned_preview(path: &Path, pin: &File, limit: usize) -> Option<Vec<u8>> {
+    read_snapshot(path, limit as u64, Some(pin))
+}
+
+fn read_snapshot(path: &Path, limit: u64, pin: Option<&File>) -> Option<Vec<u8>> {
     use std::io::Read;
     let file = open_local(path, false, false)?;
     let before = file.metadata().ok()?;
+    // Do not read even a prefix if a different file won the race between
+    // the menu's metadata check and opening a read-capable descriptor.
+    if let Some(pin) = pin {
+        let held = pin.metadata().ok()?;
+        if (before.dev(), before.ino()) != (held.dev(), held.ino()) {
+            return None;
+        }
+    }
     let size = before.len();
     if size == 0 || size > limit {
         return None;

@@ -7,6 +7,7 @@
 #import <Vision/Vision.h>
 #import "macos_quick_save.h"
 #import "macos_selection.h"
+#import "macos_watermark.h"
 #include <stdbool.h>
 #include <stdlib.h>
 #include <math.h>
@@ -40,7 +41,7 @@ typedef NS_ENUM(NSInteger, RSETool) {
     RSESelect, RSEPolygon, RSERegions, RSEEdit, RSEPen, RSEHighlight, RSELine, RSEArrow, RSEBox, RSEOval, RSEText,
     RSENumber, RSEMosaic, RSECover, RSELocalFill, RSEPicker, RSEColour, RSEWeight, RSEUndo, RSERedo,
     RSERecognize, RSECode, RSEScroll, RSEMovie, RSEPin, RSESave, RSEQuickSave, RSECopy, RSECancel,
-    RSEApplyPin, RSEObjects
+    RSEApplyPin, RSEObjects, RSEWatermark
 };
 typedef NS_ENUM(NSInteger, RSEObjectAction) {
     RSEObjectCopy, RSEObjectPaste, RSEObjectDuplicate, RSEObjectRaise, RSEObjectLower,
@@ -130,6 +131,7 @@ static void rseOutline(void *context, double x, double y, double w, double h) {
 // 256 pointers and preserves exact z-order, even for a discontiguous selection.
 @interface RSEChange : NSObject
 @property(copy) NSArray<RSEMark *> *before, *after, *oldPicks, *nextPicks;
+@property(strong) RSWatermark *oldWatermark, *nextWatermark;
 @property BOOL selectionChange;
 @property(strong) RSShape *oldShape, *nextShape;
 @property NSRect oldCrop, nextCrop;
@@ -424,8 +426,20 @@ static void rseMark(CGContextRef c, RSEMark *m) {
     CGContextRestoreGState(c);
 }
 
-static void rseDraw(CGContextRef c, CGImageRef source, NSArray<RSEMark *> *marks, RSEMark *draft) {
+static void rseDraw(CGContextRef c, CGImageRef source, NSArray<RSEMark *> *marks, RSEMark *draft,
+                    CGRect crop, RSWatermark *watermark, RSShape *previewMask) {
     rseImage(c, source, CGRectMake(0, 0, CGImageGetWidth(source), CGImageGetHeight(source)));
+    // As in the Windows editor, the watermark is below all user ink. It is
+    // clipped to the same selection during preview and masked once on export.
+    if (watermark) {
+        CGContextSaveGState(c);
+        if (previewMask) {
+            CGContextAddPath(c,previewMask.path);
+            CGContextClip(c);
+        }
+        rswDraw(c,crop,watermark);
+        CGContextRestoreGState(c);
+    }
     for (RSEMark *mark in marks) if (mark.tool != RSECover) rseMark(c, mark);
     if (draft.tool == RSELocalFill) {
         CGContextSaveGState(c);
@@ -439,13 +453,14 @@ static void rseDraw(CGContextRef c, CGImageRef source, NSArray<RSEMark *> *marks
     for (RSEMark *mark in marks) if (mark.tool == RSECover) rseMark(c, mark);
 }
 
-static id rseComposite(CGImageRef source, CGRect crop, NSArray<RSEMark *> *marks) {
+static id rseComposite(CGImageRef source, CGRect crop, NSArray<RSEMark *> *marks, RSWatermark *watermark) {
     if (CGRectIsEmpty(crop)) return nil;
     CGContextRef ctx = rseBitmap(crop.size.width, crop.size.height);
     if (!ctx) return nil;
+    CGContextClearRect(ctx,(CGRect){CGPointZero,crop.size});
     CGContextTranslateCTM(ctx, -crop.origin.x, CGRectGetMaxY(crop));
     CGContextScaleCTM(ctx, 1, -1);
-    rseDraw(ctx, source, marks, nil);
+    rseDraw(ctx,source,marks,nil,crop,watermark,nil);
     CGImageRef rendered = CGBitmapContextCreateImage(ctx);
     CGContextRelease(ctx);
     return CFBridgingRelease(rendered);
@@ -454,13 +469,14 @@ static id rseComposite(CGImageRef source, CGRect crop, NSArray<RSEMark *> *marks
 static id rseRender(CGImageRef source, CGRect crop, NSArray<RSEMark *> *marks) {
     if (CGRectIsEmpty(crop)) return nil;
     if (!marks.count) return CFBridgingRelease(CGImageCreateWithImageInRect(source,crop));
-    return rseComposite(source,crop,marks);
+    return rseComposite(source,crop,marks,nil);
 }
 
 // Composite all marks once in source coordinates, then mask or rearrange
 // those pixels. This includes covers even when there is no visible ink.
-static id rseRenderSelection(CGImageRef source, CGRect crop, NSArray<RSEMark *> *marks, RSShape *shape) {
-    if (!shape) return rseRender(source,crop,marks);
+static id rseRenderSelection(CGImageRef source, CGRect crop, NSArray<RSEMark *> *marks, RSShape *shape,
+                             RSWatermark *watermark) {
+    if (!shape) return watermark ? rseComposite(source,crop,marks,watermark) : rseRender(source,crop,marks);
     if (!CGRectEqualToRect(crop,shape.crop) || CGRectIsEmpty(crop)) return nil;
     RSShapeInfo s = shape.info;
     CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -471,7 +487,7 @@ static id rseRenderSelection(CGImageRef source, CGRect crop, NSArray<RSEMark *> 
         CGContextClearRect(ctx,CGRectMake(0,0,s.width,s.height));
         CGContextTranslateCTM(ctx,-crop.origin.x,CGRectGetMaxY(crop));
         CGContextScaleCTM(ctx,1,-1);
-        rseDraw(ctx,source,marks,nil);
+        rseDraw(ctx,source,marks,nil,crop,watermark,nil);
         CGContextFlush(ctx);
         uint8_t *bytes = NULL;
         size_t length = 0;
@@ -625,6 +641,7 @@ static int rseFillColor(RSEFillJob *job, uint32_t *rgb) {
 @property(strong) id opaqueSource;
 @property(strong) RSEFillJob *fillJob;
 @property(copy) NSArray<RSEMark *> *marks, *picks, *preview, *copiedMarks;
+@property(strong) RSWatermark *watermark;
 @property(strong) NSMutableArray<RSEChange *> *history, *undone;
 @property(readonly) RSEMark *picked;
 @property BOOL editingDrag;
@@ -868,7 +885,8 @@ static BOOL rseCopyString(NSString *text) {
         @[@"bolt.fill", @"快存", @"快速保存 PNG 到默认目录 ⌥⌘S"],
         @[@"doc.on.doc", @"复制", @"复制图片 ↩"], @[@"xmark", @"取消", @"取消 Esc"],
         @[@"", @"应用", @"应用选区和标注到原贴图 ⌘↩"],
-        @[@"square.3.layers.3d", @"对象", @"标注对象 · 复制一份 ⌘D，画布内复制 / 粘贴 ⇧⌘C / ⇧⌘V，调整图层顺序"]
+        @[@"square.3.layers.3d", @"对象", @"标注对象 · 复制一份 ⌘D，画布内复制 / 粘贴 ⇧⌘C / ⇧⌘V，调整图层顺序"],
+        @[@"", @"水印", @"添加、编辑或移除选区内的文字和图片水印"]
     ];
     NSInteger i = 0;
     for (NSArray *entry in actions) {
@@ -885,7 +903,9 @@ static BOOL rseCopyString(NSString *text) {
             NSImage *icon = [NSImage imageWithSystemSymbolName:entry[0] accessibilityDescription:entry[1]];
             if (icon) { button.image = icon; button.imagePosition = NSImageOnly; }
         }
-        if (button.tag == RSEObjects)
+        if (button.tag == RSEWatermark)
+            [self.bar addSubview:button positioned:NSWindowAbove relativeTo:[self.bar viewWithTag:RSEText]];
+        else if (button.tag == RSEObjects)
             [self.bar addSubview:button positioned:NSWindowAbove relativeTo:self.bar.subviews[RSEEdit]];
         else if (button.tag == RSEApplyPin)
             [self.bar addSubview:button positioned:NSWindowBelow relativeTo:self.bar.subviews.lastObject];
@@ -941,7 +961,8 @@ static BOOL rseCopyString(NSString *text) {
         if (i == RSECancel && self.fillJob) button.enabled = !self.fillJob.cancelled;
         if (i == RSEUndo) button.enabled &= self.history.count != 0;
         if (i == RSERedo) button.enabled &= self.undone.count != 0;
-        if (i == RSEScroll || i == RSEMovie) button.enabled &= self.displayID && !self.marks.count && !self.shape;
+        if (i == RSEScroll || i == RSEMovie)
+            button.enabled &= self.displayID && !self.marks.count && !self.shape && !self.watermark;
         if (draft) {
             BOOL output = i == RSECopy || i == RSEPin || i == RSEApplyPin || i == RSESave || i == RSEQuickSave ||
                 i == RSERecognize || i == RSECode || i == RSEEdit;
@@ -951,7 +972,8 @@ static BOOL rseCopyString(NSString *text) {
         if (i == RSEQuickSave && rsqDirectory().length)
             button.toolTip = [NSString stringWithFormat:@"快速保存 PNG ⌥⌘S\n%@",rsqDirectory()];
         button.contentTintColor = i == RSEColour ? (self.picked.colour ?: self.sample ?: self.palette[self.colourIndex]) :
-            (i == active || i == RSECopy || i == RSEApplyPin ? NSColor.systemTealColor : NSColor.whiteColor);
+            (i == active || i == RSECopy || i == RSEApplyPin || (i == RSEWatermark && self.watermark)
+                ? NSColor.systemTealColor : NSColor.whiteColor);
         if (i == RSEWeight) button.title = [NSString stringWithFormat:@"%.0f px", self.picked ? self.picked.weight : self.weight];
     }
     self.hint.stringValue = valid ?
@@ -1000,7 +1022,10 @@ static BOOL rseCopyString(NSString *text) {
     CGContextScaleCTM(c, self.scale, self.scale);
     NSArray *visible = self.preview ? rseReplacing(self.marks,self.picks,self.preview) : self.marks;
     if (!visible) visible = self.marks;
-    rseDraw(c, (__bridge CGImageRef)self.source, visible, self.draft);
+    if (self.watermark) CGContextBeginTransparencyLayer(c,NULL);
+    rseDraw(c,(__bridge CGImageRef)self.source,visible,self.draft,
+            self.selecting ? self.rectanglePreview : self.selection,self.watermark,self.selecting ? nil : self.shape);
+    if (self.watermark) CGContextEndTransparencyLayer(c);
     RSShape *shape = self.selecting ? nil : (self.shapeDraft ?: self.shape);
     if (shape) {
         // Nonzero winding matches Rust's polygon coverage. Clear the selected
@@ -1061,6 +1086,10 @@ static BOOL rseCopyString(NSString *text) {
 }
 
 - (void)applyChange:(RSEChange *)change forward:(BOOL)forward {
+    if (change.oldWatermark || change.nextWatermark) {
+        self.watermark = forward ? change.nextWatermark : change.oldWatermark;
+        return;
+    }
     if (change.selectionChange) {
         self.picks = nil;
         self.copiedMarks = nil;
@@ -1080,7 +1109,47 @@ static BOOL rseCopyString(NSString *text) {
     if (self.history.count == 256) [self.history removeObjectAtIndex:0];
     [self.history addObject:change];
     [self.undone removeAllObjects];
+    if (change.oldWatermark || change.nextWatermark) {
+        // Each watermark transition shares its predecessor with history.
+        // Charge each retained stamp once, then retire a contiguous prefix.
+        NSUInteger used = self.watermark.bytes;
+        for (NSUInteger i=self.history.count; i>0; --i) {
+            used += self.history[i-1].oldWatermark.bytes;
+            if (used <= rseLimit) continue;
+            [self.history removeObjectsInRange:NSMakeRange(0,i)];
+            break;
+        }
+    }
     [self refresh];
+}
+- (void)commitWatermark:(RSWatermark *)next {
+    if (self.watermark == next) return;
+    RSEChange *change = [RSEChange new];
+    change.oldWatermark = self.watermark;
+    change.nextWatermark = next;
+    [self recordChange:change];
+}
+- (void)editWatermark {
+    NSWindow *parent = self.window;
+    if (!parent || parent.attachedSheet) return;
+    CGRect crop = self.selection;
+    id source = self.source;
+    RSShape *shape = self.shape;
+    NSArray *marks = self.marks;
+    RSWatermark *initial = self.watermark;
+    BOOL opened = rswEdit(parent,crop.size,initial,^(CGContextRef ctx, RSWatermark *draft) {
+        CGContextTranslateCTM(ctx,-crop.origin.x,-crop.origin.y);
+        if (shape) {
+            CGContextAddPath(ctx,shape.path);
+            CGContextClip(ctx);
+        }
+        rseDraw(ctx,(__bridge CGImageRef)source,marks,nil,crop,draft,nil);
+    }, ^(BOOL applied, RSWatermark *result) {
+        if (!applied || self.window != parent || self.source != source || self.watermark != initial ||
+            self.marks != marks || self.shape != shape || !CGRectEqualToRect(self.selection,crop)) return;
+        [self commitWatermark:result];
+    });
+    if (!opened) self.hint.stringValue = @"请先完成另一项水印操作";
 }
 - (void)updateMarks:(NSArray<RSEMark *> *)marks picks:(NSArray<RSEMark *> *)picks {
     if (!marks || [marks isEqualToArray:self.marks]) return;
@@ -1649,6 +1718,7 @@ static BOOL rseCopyString(NSString *text) {
     RSShape *shape = self.shape;
     id source = self.source;
     NSArray *marks = [self.marks copy];
+    RSWatermark *watermark = self.watermark;
     __weak RSECanvas *weak = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         @autoreleasepool {
@@ -1658,8 +1728,8 @@ static BOOL rseCopyString(NSString *text) {
             @try {
                 // Even an unmarked crop returned to a pin must own independent
                 // pixels, not a subimage keeping a much larger source alive.
-                id rendered = apply && !shape ? rseComposite((__bridge CGImageRef)source,crop,marks)
-                                              : rseRenderSelection((__bridge CGImageRef)source,crop,marks,shape);
+                id rendered = apply && !shape ? rseComposite((__bridge CGImageRef)source,crop,marks,watermark)
+                                              : rseRenderSelection((__bridge CGImageRef)source,crop,marks,shape,watermark);
                 if (analyze && rendered) text = rseRecognize(rendered, tool == RSECode);
                 else if (rendered) png = rseEncode(rendered);
                 if (apply && png.length <= rseLimit) {
@@ -1784,12 +1854,14 @@ static BOOL rseCopyString(NSString *text) {
         if (![self finishShape]) return;
     }
     if (NSIsEmptyRect(self.selection) && tool != RSEUndo && tool != RSERedo) return;
-    if (tool == RSEApplyPin && !self.shape && !self.marks.count && NSEqualRects(self.selection,self.full)) {
+    if (tool == RSEWatermark) { [self editWatermark]; return; }
+    if (tool == RSEApplyPin && !self.shape && !self.marks.count && !self.watermark && NSEqualRects(self.selection,self.full)) {
         self.hint.stringValue = @"尚未修改贴图，请先标注或调整选区";
         return;
     }
     if (tool == RSELocalFill && self.shape) { self.hint.stringValue = rseFillMessage(RSEFillShape); return; }
-    if ((tool == RSEScroll || tool == RSEMovie) && (!self.displayID || self.marks.count || self.shape)) return;
+    if ((tool == RSEScroll || tool == RSEMovie) &&
+        (!self.displayID || self.marks.count || self.shape || self.watermark)) return;
     if (self.picked && (tool == RSEColour || tool == RSEWeight)) {
         [self restyle:tool];
         return;
@@ -2201,7 +2273,7 @@ NSData *rustshot_macos_editor_pin_fixture(CGImageRef source) {
     mask.colour = NSColor.blackColor;
     mask.start = CGPointMake(2,2);
     mask.end = CGPointMake(6,6);
-    return rseEncode(rseComposite(source,CGRectMake(2,2,6,6),@[mask]));
+    return rseEncode(rseComposite(source,CGRectMake(2,2,6,6),@[mask],nil));
 }
 
 int rustshot_macos_editor_open(bool clipboard) {
@@ -2391,13 +2463,21 @@ static int rseSmokeShapes(id source) {
     for (NSButton *button in canvas.bar.subviews) {
         if ((button.tag == RSEScroll || button.tag == RSEMovie) && button.enabled) return 33;
     }
-    id triangle = rseRenderSelection((__bridge CGImageRef)source,canvas.selection,canvas.marks,canvas.shape);
+    id triangle = rseRenderSelection((__bridge CGImageRef)source,canvas.selection,canvas.marks,canvas.shape,canvas.watermark);
     if (!triangle || !rseDecode(rseEncode(triangle))) return 34;
     CGImageRef tri = (__bridge CGImageRef)triangle;
     size_t pitch = CGImageGetBytesPerRow(tri);
     NSData *data = CFBridgingRelease(CGDataProviderCopyData(CGImageGetDataProvider(tri)));
     const uint8_t *pixels = data.bytes;
     if (pitch < 160 || data.length < pitch*40 || pixels[3] != 255 || pixels[39*pitch+159] != 0) return 35;
+    RSWatermark *stamp = rswMake(@"X",nil,0,12,100,0,0,RSWTile);
+    id marked = rseRenderSelection((__bridge CGImageRef)source,canvas.selection,@[],canvas.shape,stamp);
+    if (!stamp || !marked) return 113;
+    CGImageRef markedTri = (__bridge CGImageRef)marked;
+    NSData *markedBytes = CFBridgingRelease(CGDataProviderCopyData(CGImageGetDataProvider(markedTri)));
+    if (markedBytes.length != data.length || [markedBytes isEqualToData:data]) return 114;
+    for (NSUInteger i=3; i<data.length; i+=4)
+        if (pixels[i] != ((const uint8_t *)markedBytes.bytes)[i]) return 115;
 
     RSEMark *cover = [RSEMark new];
     cover.tool = RSECover;
@@ -2421,7 +2501,7 @@ static int rseSmokeShapes(id source) {
     if (![canvas finishShape] || canvas.marks.firstObject != cover ||
         [canvas containsSelectedPoint:NSMakePoint(13,23)] || canvas.shape.info.outputWidth != 20)
         return 38;
-    id packed = rseRenderSelection((__bridge CGImageRef)source,canvas.selection,canvas.marks,canvas.shape);
+    id packed = rseRenderSelection((__bridge CGImageRef)source,canvas.selection,canvas.marks,canvas.shape,canvas.watermark);
     if (!packed || !rseDecode(rseEncode(packed))) return 39;
     CGImageRef output = (__bridge CGImageRef)packed;
     if (CGImageGetWidth(output) != 20 || CGImageGetHeight(output) != 10) return 40;
@@ -2453,7 +2533,7 @@ static id rseFillFixture(BOOL transparent) {
 }
 
 static BOOL rseFillPixels(RSECanvas *canvas, BOOL filled) {
-    id output = rseRenderSelection((__bridge CGImageRef)canvas.source,canvas.selection,canvas.marks,canvas.shape);
+    id output = rseRenderSelection((__bridge CGImageRef)canvas.source,canvas.selection,canvas.marks,canvas.shape,canvas.watermark);
     if (!output) return NO;
     CGImageRef image = (__bridge CGImageRef)output;
     size_t stride = CGImageGetBytesPerRow(image);
@@ -2554,7 +2634,7 @@ static int rseSmokeShift(id source) {
     [canvas dragMarkTo:canvas.draftPointer shift:YES];
     [canvas commit:line];
     if (canvas.history.count != 1) return 55;
-    id result = rseRenderSelection((__bridge CGImageRef)source,canvas.selection,canvas.marks,nil);
+    id result = rseRenderSelection((__bridge CGImageRef)source,canvas.selection,canvas.marks,nil,nil);
     if (!result) return 56;
     CGImageRef image = (__bridge CGImageRef)result;
     size_t stride = CGImageGetBytesPerRow(image);
@@ -2832,6 +2912,81 @@ static BOOL rseSmokeQuickSave(void) {
     return YES;
 }
 
+// Check the actual image-pixel composition, not the small panel preview.
+static NSData *rseWatermarkPixels(id source, CGRect crop, NSArray *marks, RSWatermark *watermark) {
+    id output = rseRenderSelection((__bridge CGImageRef)source,crop,marks,nil,watermark);
+    CGImageRef image = (__bridge CGImageRef)output;
+    if (!image || CGImageGetWidth(image) != crop.size.width || CGImageGetHeight(image) != crop.size.height ||
+        CGImageGetBytesPerRow(image) != crop.size.width*4) return nil;
+    NSData *data = CFBridgingRelease(CGDataProviderCopyData(CGImageGetDataProvider(image)));
+    return data.length == crop.size.width*crop.size.height*4 ? data : nil;
+}
+
+static int rseSmokeWatermark(id source) {
+    if (rswMake(@"  \n",nil,0,32,30,0,0,RSWTile) || rswMake(@"A",nil,0,257,30,0,0,RSWTile) ||
+        rswMake(@"A",nil,0,32,0,0,0,RSWCenter) || rswMake(@"A",nil,0,32,30,181,0,RSWTile) ||
+        rswMake(@"A",nil,0,32,30,0,513,RSWTile)) return 101;
+    RSWatermark *text = rswMake(@"EaClip 测试",nil,0x1122cc,28,65,-30,36,RSWTile);
+    if (!text || !text.bytes || text.bytes > rseLimit) return 102;
+    NSData *letters = rseWatermarkPixels(source,CGRectMake(31,27,400,300),@[],text);
+    NSUInteger ink = 0;
+    for (NSUInteger i=0; i<letters.length; i+=4) {
+        const uint8_t *p = (const uint8_t *)letters.bytes+i;
+        if (p[3] != 255) return 103;
+        if (p[0] < 200 && p[2] > p[0]+30) ++ink;
+    }
+    if (ink < 200) return 104;
+    CGContextRef ctx = rseBitmap(8,4);
+    if (!ctx) return 105;
+    CGContextSetRGBFillColor(ctx,1,0,0,1);
+    CGContextFillRect(ctx,CGRectMake(0,2,8,2));
+    CGContextSetRGBFillColor(ctx,0,0,1,1);
+    CGContextFillRect(ctx,CGRectMake(0,0,8,2));
+    id logo = CFBridgingRelease(CGBitmapContextCreateImage(ctx));
+    CGContextRelease(ctx);
+    RSWatermark *corner = rswMake(nil,logo,0,16,50,0,4,RSWTopLeft);
+    RSWatermark *rotated = rswMake(nil,logo,0,16,100,90,0,RSWCenter);
+    if (!corner || !rotated) return 106;
+    CGRect crop = CGRectMake(60,35,96,80);
+    NSData *data = rseWatermarkPixels(source,crop,@[],corner);
+    if (!data) return 107;
+    const uint8_t *p = (const uint8_t *)data.bytes+4*(96*5+10);
+    if (p[0]<235 || p[1]<115 || p[1]>140 || p[2]>150) return 107;
+    p = (const uint8_t *)data.bytes+4*(96*10+10);
+    if (p[2]<235 || p[0]>150 || p[1]<115 || p[1]>140) return 108;
+    data = rseWatermarkPixels(source,crop,@[],rotated);
+    if (!data) return 109;
+    p = (const uint8_t *)data.bytes+4*(96*46+48);
+    if (p[1] > 10 || ((const uint8_t *)data.bytes)[4*(96*40+54)+1] < 245) return 109;
+    RSEMark *cover = [RSEMark new];
+    cover.tool = RSECover;
+    cover.start = NSMakePoint(63,38);
+    cover.end = NSMakePoint(82,49);
+    cover.colour = NSColor.blackColor;
+    data = rseWatermarkPixels(source,crop,@[cover],corner);
+    if (!data) return 110;
+    p = (const uint8_t *)data.bytes+4*(96*5+10);
+    if (p[0] || p[1] || p[2] || p[3] != 255) return 110;
+
+    RSESaveProbe *view = [[RSESaveProbe alloc] initWithFrame:NSMakeRect(0,0,880,600)];
+    view.source = source;
+    view.applyToPin = ^NSString *(CGImageRef image, NSData *png) { return nil; };
+    [view configure];
+    [view commitWatermark:text];
+    [view invoke:RSEApplyPin];
+    if (view.command != RSEApplyPin || view.marks.count || view.history.count != 1) return 111;
+    [view commitWatermark:corner];
+    [view commitWatermark:nil];
+    [view invoke:RSEUndo];
+    if (view.watermark != corner) return 112;
+    [view invoke:RSEUndo];
+    if (view.watermark != text) return 112;
+    [view invoke:RSERedo];
+    if (view.watermark != corner || view.history.count != 2) return 112;
+    [view commitWatermark:rotated];
+    return view.undone.count || view.watermark != rotated ? 112 : 0;
+}
+
 static BOOL rseSmokeApplyPin(id source) {
     RSESaveProbe *canvas = [[RSESaveProbe alloc] initWithFrame:NSMakeRect(0,0,880,600)];
     canvas.source = source;
@@ -2876,13 +3031,15 @@ int rustshot_macos_canvas_smoke(void) {
             id source = CFBridgingRelease(CGBitmapContextCreateImage(ctx));
             CGContextRelease(ctx);
             if (!rseSmokeApplyPin(source)) return 31;
+            int watermark = rseSmokeWatermark(source);
+            if (watermark) return watermark;
             int objects = rseSmokeObjects(source);
             if (objects) return objects;
             RSECanvas *canvas = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,880,600)];
             canvas.source = source;
             [canvas configure];
             [canvas layoutSubtreeIfNeeded];
-            if (canvas.bar.subviews.count != RSECancel || NSIsEmptyRect(canvas.frameForImage)) return 3;
+            if (canvas.bar.subviews.count != RSECancel+1 || NSIsEmptyRect(canvas.frameForImage)) return 3;
             NSRect fit = canvas.frameForImage;
             NSPoint focus = NSMakePoint(NSMidX(fit),NSMidY(fit)-12);
             [canvas zoomTo:3 at:focus];
@@ -2925,7 +3082,7 @@ int rustshot_macos_canvas_smoke(void) {
             overlay.selection = overlay.full;
             [overlay refresh];
             [overlay layoutSubtreeIfNeeded];
-            if (overlay.bar.subviews.count != RSECancel+2) return 11;
+            if (overlay.bar.subviews.count != RSECancel+3) return 11;
             for (NSButton *button in overlay.bar.subviews) {
                 if ((button.tag == RSEScroll || button.tag == RSEMovie) && !button.enabled) return 12;
             }

@@ -255,6 +255,28 @@ NSDictionary *rsgVideoEntry(NSURL *url) {
     return gVideo(row) ? row : nil;
 }
 
+// GPUI retains the handle through this call. Snapshot its identity without
+// opening any paths on the main thread. The worker's gCurrent must match it
+// before reading even the movie header. This entry never enters the catalog.
+NSDictionary *rsgPinnedVideo(const uint8_t *path, size_t len, int pinned) {
+    if (!path || !len || len > 16384 || pinned < 0) return nil;
+    NSString *name = [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding];
+    if (!gPathOK(name) || ![gKind(name) isEqual:@"Movie"]) return nil;
+    struct stat info;
+    NSString *identity = gIdentity(pinned);
+    if (!identity || fstat(pinned, &info) || info.st_size <= 0 ||
+        info.st_size > 512LL * 1024 * 1024 || ![gIdentity(pinned) isEqual:identity]) return nil;
+    return @{@"path":name, @"kind":@"Movie", @"identity":identity, @"size":@(info.st_size)};
+}
+
+bool rustshot_gallery_open_video(const uint8_t *path, size_t len, int pinned) {
+    if (!NSThread.isMainThread) return false;
+    @autoreleasepool {
+        @try { return rsgOpenGIF(rsgPinnedVideo(path, len, pinned)); }
+        @catch (NSException *error) { return false; }
+    }
+}
+
 BOOL rsgVideoCurrent(NSDictionary *entry) {
     if (!gVideo(entry)) return NO;
     int fd = gCurrent(entry);

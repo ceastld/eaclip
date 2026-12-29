@@ -44,6 +44,10 @@ mod image_ocr;
 mod macos_item;
 
 #[cfg(all(target_os = "macos", feature = "fusion"))]
+#[path = "macos_history_split.rs"]
+mod macos_history_split;
+
+#[cfg(all(target_os = "macos", feature = "fusion"))]
 #[path = "macos_finder_drop.rs"]
 pub(crate) mod macos_finder_drop;
 
@@ -3890,6 +3894,7 @@ impl ClipboardPreview {
                     &clipboard_request.expect("captured clipboard request"),
                 )
             }),
+            #[cfg(not(target_os = "macos"))]
             "split-lines" => self.run_host(true, None, cx, move |host| {
                 host.split_lines(&json!({ "id": first }))
             }),

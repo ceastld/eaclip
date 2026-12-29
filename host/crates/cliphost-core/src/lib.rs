@@ -63,6 +63,7 @@ mod file_icon_cache;
 pub mod file_menu;
 pub mod file_browser;
 pub mod file_menu_extract;
+pub mod macos_file_preview;
 pub mod hide_policy;
 pub mod host_hit_test;
 pub mod hooks;

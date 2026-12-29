@@ -11,6 +11,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_pin_ocr.h");
         println!("cargo:rerun-if-changed=src/macos_pin_session.h");
         println!("cargo:rerun-if-changed=src/macos_image_adjust.h");
+        println!("cargo:rerun-if-changed=src/macos_watermark.h");
         println!("cargo:rerun-if-changed=src/macos_selection.h");
         if std::env::var_os("CARGO_FEATURE_SMOKE_TESTS").is_some() {
             build.define("RUSTSHOT_SMOKE", None);
@@ -18,6 +19,7 @@ fn main() {
         for source in [
             "src/macos_capture.m",
             "src/macos_editor.m",
+            "src/macos_watermark.m",
             "src/macos_selection_size.m",
             "src/macos_multiscreen.m",
             "src/macos_gallery.m",

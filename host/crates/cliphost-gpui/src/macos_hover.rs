@@ -9,6 +9,7 @@ struct Row {
     id: String,
     favorite: bool,
     image: bool,
+    files: Option<FileList>,
     index: usize,
     generation: u64,
     session: u64,
@@ -23,6 +24,9 @@ enum Action {
 
 impl Row {
     fn actions(&self, fusion: bool, pin: bool, edit: bool) -> Vec<Action> {
+        if self.files.is_some() {
+            return Vec::new();
+        }
         let mut actions = vec![Action::Copy];
         if fusion && pin {
             actions.push(Action::Pin);
@@ -42,6 +46,65 @@ impl Row {
     }
 }
 
+/// List metadata only. Never stat, follow, or decode a file on pointer entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileList {
+    count: i32,
+    visible: std::sync::Arc<str>,
+}
+
+impl FileList {
+    fn new(count: i32, paths: &[String]) -> Option<Self> {
+        if count <= 0 || paths.is_empty() {
+            return None;
+        }
+        let mut lines = vec![];
+        for path in paths.iter().take(8) {
+            if path.trim().is_empty() {
+                continue;
+            }
+            // Use list text verbatim except for characters that could add a
+            // fake row or reverse the apparent filename extension.
+            let clean = |s: &str| {
+                let mut chars = s.chars().map(|c| {
+                    if c.is_control()
+                        || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                    {
+                        '�'
+                    } else {
+                        c
+                    }
+                });
+                let mut line = chars.by_ref().take(220).collect::<String>();
+                if chars.next().is_some() {
+                    line.push('…');
+                }
+                line
+            };
+            if count == 1 {
+                lines.push(clean(path));
+            } else {
+                let name = path
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(path);
+                lines.push(format!("{}  {}", lines.len() + 1, clean(name)));
+            }
+        }
+        if lines.is_empty() {
+            return None;
+        }
+        if count as usize > lines.len() {
+            lines.push(format!("… +{}", count as usize - lines.len()));
+        }
+        Some(Self {
+            count,
+            visible: lines.join("\n").into(),
+        })
+    }
+}
+
 // GPUI leaves one pixel between the tooltip and its anchor on either side.
 // Bridge the gap without keeping the preview open across unrelated rows.
 fn over_card(card: Option<Bounds<Pixels>>, cursor: Point<Pixels>) -> bool {
@@ -53,13 +116,20 @@ fn project(
     source: RowHoverSource,
     length: Option<i32>,
     images: bool,
+    file_count: i32,
     position: (usize, u64, u64),
 ) -> Option<Row> {
     if input.id.is_empty() {
         return None;
     }
+    let mut files = None;
     let image = match input.kind {
         "ImageClipItem" | "Image" if images => true,
+        "File" | "FileClipItem" | "Directory" => {
+            files = Some(FileList::new(file_count, input.file_paths)?);
+            false
+        }
+        "LinkClipItem" | "Link" => false,
         "TextClipItem" | "HtmlClipItem" | "QQRichTextItem" | "Text" | "Html" | "QQRichText" => {
             if length.unwrap_or_default() <= 36
                 && ![input.summary, input.display_text].iter().any(|s| {
@@ -99,6 +169,7 @@ fn project(
         id,
         favorite,
         image,
+        files,
         index,
         generation,
         session,
@@ -107,10 +178,66 @@ fn project(
 
 enum Preview {
     Text(String, usize),
-    Image(image::RgbaImage, u32, u32),
+    Image(Vec<image::Frame>, u32, u32),
+}
+
+fn bgra_frame(mut pixels: image::RgbaImage, delay: image::Delay) -> image::Frame {
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    image::Frame::from_parts(pixels, 0, 0, delay)
+}
+
+// Limit both source work and retained BGRA frames. Shrink each composited
+// canvas immediately so a 100-frame recording never retains 100 originals.
+fn gif_preview(bytes: &[u8], limits: image::Limits, still_only: bool) -> Option<Preview> {
+    use image::{AnimationDecoder, ImageDecoder};
+    let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
+    let (w, h) = decoder.dimensions();
+    if !valid_size((w, h)) || bytes.last() != Some(&0x3b) {
+        return None;
+    }
+    let (count, _) = crate::native_content::gif_layout(bytes, 641_000_000)?;
+    let area = u64::from(w) * u64::from(h);
+    if count > 1024 || area * count as u64 > 160_000_000 {
+        return None;
+    }
+    decoder.set_limits(limits).ok()?;
+    let wanted = if still_only { 1 } else { count };
+    const BUDGET: usize = 24 * 1024 * 1024;
+    let scale = ((BUDGET / 4 / wanted) as f64 / area as f64)
+        .sqrt()
+        .min(960.0 / w.max(h) as f64)
+        .min(1.);
+    let width = ((w as f64 * scale) as u32).max(1);
+    let height = ((h as f64 * scale) as u32).max(1);
+    let mut frames = Vec::with_capacity(wanted);
+    let mut source = decoder.into_frames();
+    for _ in 0..wanted {
+        let frame = source.next()?.ok()?;
+        let delay = frame.delay();
+        let pixels = frame.into_buffer();
+        if pixels.dimensions() != (w, h) {
+            return None;
+        }
+        let pixels = if (width, height) == (w, h) {
+            pixels
+        } else {
+            image::imageops::thumbnail(&pixels, width, height)
+        };
+        frames.push(bgra_frame(pixels, delay));
+    }
+    if !still_only && source.next().is_some() {
+        return None;
+    }
+    Some(Preview::Image(frames, w, h))
 }
 
 fn decode(bytes: Vec<u8>, image: bool) -> Option<Preview> {
+    decode_preview(bytes, image, false)
+}
+
+fn decode_preview(bytes: Vec<u8>, image: bool, still_only: bool) -> Option<Preview> {
     if !image {
         let text = String::from_utf8(bytes).ok()?;
         if text.trim().is_empty() {
@@ -123,7 +250,7 @@ fn decode(bytes: Vec<u8>, image: bool) -> Option<Preview> {
         }
         return Some(Preview::Text(visible, count));
     }
-    use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat};
+    use image::ImageFormat;
     if bytes.len() > 32 * 1024 * 1024 {
         return None;
     }
@@ -134,19 +261,7 @@ fn decode(bytes: Vec<u8>, image: bool) -> Option<Preview> {
     limits.max_image_height = Some(65_535);
     limits.max_alloc = Some(192 * 1024 * 1024);
     let raster = match format {
-        ImageFormat::Gif => {
-            let mut decoder = image::codecs::gif::GifDecoder::new(input).ok()?;
-            if !valid_size(decoder.dimensions()) {
-                return None;
-            }
-            decoder.set_limits(limits).ok()?;
-            let mut frames = decoder.into_frames();
-            let first = frames.next()?.ok()?;
-            if frames.next().is_some() {
-                return None;
-            }
-            DynamicImage::ImageRgba8(first.into_buffer())
-        }
+        ImageFormat::Gif => return gif_preview(&bytes, limits, still_only),
         ImageFormat::Png => {
             let decoder =
                 image::codecs::png::PngDecoder::with_limits(input, limits.clone()).ok()?;
@@ -170,15 +285,16 @@ fn decode(bytes: Vec<u8>, image: bool) -> Option<Preview> {
         _ => return None,
     };
     let (w, h) = (raster.width(), raster.height());
-    let mut pixels = if w.max(h) > 960 {
+    let pixels = if w.max(h) > 960 {
         raster.thumbnail(960, 960).into_rgba8()
     } else {
         raster.into_rgba8()
     };
-    for pixel in pixels.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
-    Some(Preview::Image(pixels, w, h))
+    Some(Preview::Image(
+        vec![bgra_frame(pixels, image::Delay::from_numer_denom_ms(0, 1))],
+        w,
+        h,
+    ))
 }
 
 fn valid_size((w, h): (u32, u32)) -> bool {
@@ -189,9 +305,10 @@ fn valid_size((w, h): (u32, u32)) -> bool {
 /// hover view stores BGRA, while the PNG encoder consumes RGBA.
 #[cfg(any(feature = "fusion", test))]
 pub(crate) fn quick_thumbnail(bytes: Vec<u8>) -> Option<Vec<u8>> {
-    let Preview::Image(mut raster, ..) = decode(bytes, true)? else {
+    let Preview::Image(mut frames, ..) = decode_preview(bytes, true, true)? else {
         return None;
     };
+    let mut raster = frames.pop()?.into_buffer();
     for pixel in raster.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
@@ -363,7 +480,7 @@ mod ui {
                 title: &item.title,
                 summary: &item.summary,
                 display_text: &item.display_text,
-                file_paths: &[],
+                file_paths: &item.file_paths,
                 im_rich_segments: &[],
             };
             let row = project(
@@ -371,6 +488,7 @@ mod ui {
                 RowHoverSource::History,
                 item.text_length,
                 images,
+                item.file_count,
                 position,
             )?;
             Some(self.bind(host, page, row, theme))
@@ -394,7 +512,7 @@ mod ui {
                 title: &item.title,
                 summary: &item.summary,
                 display_text: &item.summary,
-                file_paths: &[],
+                file_paths: &item.file_paths,
                 im_rich_segments: &[],
             };
             let row = project(
@@ -402,6 +520,7 @@ mod ui {
                 RowHoverSource::Favorite,
                 item.text_length,
                 images,
+                item.file_count,
                 position,
             )?;
             Some(self.bind(host, page, row, theme))
@@ -553,11 +672,19 @@ mod ui {
                 let preview = cx
                     .background_executor()
                     .spawn(async move {
+                        if let Some(files) = source.files {
+                            // Passive list metadata has no copy, editor or pin
+                            // action. No record lookup can turn it into an open.
+                            return Some((
+                                Preview::Text(files.visible.to_string(), files.count as usize),
+                                None,
+                            ));
+                        }
                         let bytes = worker
                             .macos_rustshot_item(&source.id, source.favorite, source.image, &token)
                             .ok()?;
                         let digest = blake3::hash(&bytes);
-                        Some((decode(bytes, source.image)?, digest))
+                        Some((decode(bytes, source.image)?, Some(digest)))
                     })
                     .await;
                 let Some((preview, digest)) = preview else {
@@ -604,7 +731,7 @@ mod ui {
         ticket: Arc<NativeClipboardActionRequest>,
         row: Row,
         page: Page,
-        digest: blake3::Hash,
+        digest: Option<blake3::Hash>,
     }
 
     impl Source {
@@ -643,15 +770,19 @@ mod ui {
             match preview {
                 Preview::Text(text, count) => Self {
                     theme,
-                    caption: format!("{} · {count}", tr("文字预览", "Text preview")),
+                    caption: if source.row.files.is_some() {
+                        format!("{} · {count}", tr("文件列表", "File list"))
+                    } else {
+                        format!("{} · {count}", tr("文字预览", "Text preview"))
+                    },
                     text,
                     image: None,
                     source,
                     busy: false,
                     status: None,
                 },
-                Preview::Image(pixels, w, h) => {
-                    let image = Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]));
+                Preview::Image(frames, w, h) => {
+                    let image = Arc::new(RenderImage::new(frames));
                     cx.on_release(|card, cx| {
                         if let Some((image, _)) = card.image.take() {
                             cx.drop_image(image, None);
@@ -660,7 +791,11 @@ mod ui {
                     .detach();
                     Self {
                         theme,
-                        caption: format!("{w} × {h} px"),
+                        caption: if image.frame_count() > 1 {
+                            format!("GIF · {w} × {h} px")
+                        } else {
+                            format!("{w} × {h} px")
+                        },
                         text: String::new(),
                         image: Some((image, w as f32 / h as f32)),
                         source,
@@ -671,8 +806,27 @@ mod ui {
             }
         }
 
+        fn actions(&self, cx: &App) -> Vec<Action> {
+            let mut actions = self.source.page.actions(&self.source.row, cx);
+            // Pinning or editing an animation as a still would lose frames.
+            if self
+                .image
+                .as_ref()
+                .is_some_and(|(image, _)| image.frame_count() > 1)
+            {
+                actions.retain(|action| *action == Action::Copy);
+            }
+            actions
+        }
+
         fn invoke(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
-            if self.busy || !self.source.current(action, window, cx) {
+            let Some(digest) = self.source.digest else {
+                return;
+            };
+            if self.busy
+                || !self.actions(cx).contains(&action)
+                || !self.source.current(action, window, cx)
+            {
                 return;
             }
             self.busy = true;
@@ -681,7 +835,6 @@ mod ui {
             let host = self.source.host.clone();
             let ticket = self.source.ticket.clone();
             let row = self.source.row.clone();
-            let digest = self.source.digest;
             cx.spawn_in(window, async move |this, cx| {
                 // The card retains just a thumbnail or a bounded text excerpt.
                 // Recover the full original and reject edits under the same ID.
@@ -767,7 +920,7 @@ mod ui {
             let width = (f32::from(window.viewport_size().width) - 32.).clamp(96., 440.);
             let height = (f32::from(window.viewport_size().height) * 0.5 - 64.).clamp(20., 330.);
             let t = &self.theme;
-            let actions = self.source.page.actions(&self.source.row, cx);
+            let actions = self.actions(cx);
             let toolbar = div()
                 .w_full()
                 .flex()
@@ -840,7 +993,8 @@ mod ui {
                     img(image.clone())
                         .w(px(width))
                         .h(px(height.min(width / ratio)))
-                        .object_fit(ObjectFit::Contain),
+                        .object_fit(ObjectFit::Contain)
+                        .id(("hover-media", image.id.0)),
                 )
             } else {
                 card.child(
@@ -868,6 +1022,7 @@ mod tests {
             id: "hovered".into(),
             favorite: false,
             image: true,
+            files: None,
             index: 3,
             generation: 7,
             session: 11,
@@ -958,6 +1113,7 @@ mod tests {
                 source,
                 Some(length),
                 images,
+                0,
                 (1, generation, 9),
             )
         };
@@ -999,9 +1155,10 @@ mod tests {
         let pixels = RgbaImage::from_pixel(1920, 8, Rgba([11, 42, 99, 200]));
         let mut bytes = Cursor::new(Vec::new());
         pixels.write_to(&mut bytes, ImageFormat::Png).unwrap();
-        let Some(Preview::Image(scaled, width, height)) = decode(bytes.into_inner(), true) else {
+        let Some(Preview::Image(frames, width, height)) = decode(bytes.into_inner(), true) else {
             panic!()
         };
+        let scaled = frames[0].buffer();
         assert_eq!((width, height), (1920, 8));
         assert_eq!(scaled.dimensions(), (960, 4));
         assert_eq!(scaled.get_pixel(0, 0).0, [99, 42, 11, 200]);
@@ -1009,7 +1166,7 @@ mod tests {
     }
 
     #[test]
-    fn macos_hover_rotates_exif_and_refuses_animation() {
+    fn macos_hover_rotates_exif_and_preserves_gif_timing_and_color() {
         let mut bytes = Cursor::new(Vec::new());
         DynamicImage::new_rgb8(5, 3)
             .write_to(&mut bytes, ImageFormat::Jpeg)
@@ -1031,10 +1188,76 @@ mod tests {
                 let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
                 for n in 0..count {
                     let pixels = RgbaImage::from_pixel(2, 2, Rgba([n, 20, 80, 255]));
-                    encoder.encode_frame(image::Frame::new(pixels)).unwrap();
+                    encoder
+                        .encode_frame(image::Frame::from_parts(
+                            pixels,
+                            0,
+                            0,
+                            image::Delay::from_numer_denom_ms(60 + n as u32 * 20, 1),
+                        ))
+                        .unwrap();
                 }
             }
-            assert_eq!(decode(gif, true).is_some(), count == 1);
+            let Some(Preview::Image(frames, 2, 2)) = decode(gif.clone(), true) else {
+                panic!()
+            };
+            let image = gpui::RenderImage::new(frames);
+            assert_eq!(image.frame_count(), count as usize);
+            for i in 0..image.frame_count() {
+                assert_eq!(&image.as_bytes(i).unwrap()[..4], &[80, 20, i as u8, 255]);
+                assert_eq!(
+                    std::time::Duration::from(image.delay(i)).as_millis(),
+                    60 + i as u128 * 20
+                );
+            }
+            let quick = quick_thumbnail(gif.clone()).unwrap();
+            let still = image::load_from_memory(&quick).unwrap().into_rgba8();
+            assert_eq!(still.get_pixel(0, 0).0, [0, 20, 80, 255]);
+            gif.pop();
+            assert!(decode(gif, true).is_none());
         }
+    }
+
+    #[test]
+    fn macos_hover_file_names_are_inert_bounded_and_do_not_change_text_actions() {
+        let paths = vec!["/a/one.mov".into(), "/b/伪\n行\u{202e}.jpg".into()];
+        let row = |kind, source| {
+            project(
+                RowHoverInput {
+                    id: "row",
+                    kind,
+                    title: "",
+                    display_text: "",
+                    summary: "",
+                    file_paths: &paths,
+                    im_rich_segments: &[],
+                },
+                source,
+                None,
+                false,
+                12,
+                (0, 2, 3),
+            )
+            .unwrap()
+        };
+        for (kind, source) in [
+            ("FileClipItem", RowHoverSource::History),
+            ("File", RowHoverSource::Favorite),
+        ] {
+            let entry = row(kind, source);
+            assert!(entry.actions(true, true, true).is_empty());
+            assert_eq!(
+                &*entry.files.unwrap().visible,
+                "1  one.mov\n2  伪�行�.jpg\n… +10"
+            );
+        }
+        let link = row("LinkClipItem", RowHoverSource::History);
+        assert!(link.files.is_none());
+        assert_eq!(link.actions(true, true, true), [Action::Copy, Action::Pin]);
+        assert!(FileList::new(1, &[]).is_none());
+        let many = FileList::new(50, &vec!["x".repeat(400); 50]).unwrap();
+        assert_eq!(many.visible.lines().count(), 9);
+        assert!(many.visible.ends_with("… +42"));
+        assert!(many.visible.len() < 2048);
     }
 }

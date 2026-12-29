@@ -250,6 +250,9 @@ pub enum ItemAction {
     SplitImage = 8388608,
     ExportBatch = 16777216,
     PasteQueue = 33554432,
+    PreviewVideo = 67108864,
+    PreviewText = 134217728,
+    PreviewImage = 268435456,
 }
 
 /// The host retains the original list lease until a choice or cancellation.
