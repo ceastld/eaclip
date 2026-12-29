@@ -605,7 +605,7 @@ fn image_clip_file_size_bytes(item: &ClipRecord) -> Option<i64> {
     }
 }
 
-const FILE_LIST_PREVIEW_LIMIT: usize = 10;
+pub(crate) const FILE_LIST_PREVIEW_LIMIT: usize = 10;
 
 /// C# `ClipboardItemDtoMapper.BuildFileListForList` + image FullPath list row.
 fn clip_list_file_meta(item: &ClipRecord, query: Option<&str>) -> (i32, Vec<String>) {

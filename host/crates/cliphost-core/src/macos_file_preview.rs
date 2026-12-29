@@ -9,6 +9,34 @@ pub enum Kind {
     Video,
 }
 
+/// Limit the amount of list metadata and the size of the native chooser.
+pub const MAX_GROUP_FILES: usize = 128;
+
+#[cfg(target_os = "macos")]
+pub struct FileGroup {
+    pub(crate) id: String,
+    pub(crate) favorite: bool,
+    pub(crate) lease: u64,
+    pub(crate) request: crate::host::NativeClipboardActionRequest,
+    pub(crate) files: Vec<String>,
+    pub(crate) updated: chrono::DateTime<chrono::Utc>,
+    pub(crate) revision: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+impl FileGroup {
+    pub fn paths(&self) -> &[String] {
+        &self.files
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub enum FileContents {
+    Text(String),
+    Image(Vec<u8>),
+    Video(std::fs::File),
+}
+
 /// Never probe the file system while constructing a menu. Parse '/' even
 /// on Windows, where the menu and classification tests also run.
 pub fn classify(path: &str) -> Option<Kind> {

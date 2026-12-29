@@ -323,3 +323,200 @@ fn macos_favorite_clipboard_rejects_private_or_nonlocal_file_batches_and_retired
     assert!(board.prepare(&host, version, None).is_err());
     assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
 }
+
+fn local_image_plan(
+    host: &HostState,
+    path: &Path,
+    parent: Option<&str>,
+) -> Result<MacClipboardFavorite, String> {
+    // Fixtures live below .tmp. Exercise the real pin, decode, destination and
+    // transaction without a dialog, a user folder or a general pasteboard.
+    host.prepare_local_image(
+        path,
+        parent,
+        &host.favorite_drag_revision()?,
+        &host.capture_native_clipboard_action(None)?,
+    )
+}
+
+fn animation() -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut writer = image::codecs::gif::GifEncoder::new(&mut data);
+    writer
+        .set_repeat(image::codecs::gif::Repeat::Infinite)
+        .unwrap();
+    for value in [0, 255] {
+        let frame = image::RgbaImage::from_pixel(3, 2, image::Rgba([value, 0, 0, 255]));
+        writer.encode_frame(image::Frame::new(frame)).unwrap();
+    }
+    drop(writer);
+    data
+}
+
+#[test]
+fn macos_favorite_image_preserves_originals_after_move_in_root_and_folder() {
+    let (root, host, _board) = fixture();
+    let folder = host.favor_folder_create(&json!({"title":"album"})).unwrap();
+    let id = folder["id"].as_str().unwrap();
+    let gif = animation();
+    let mut jpeg = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(800, 400)
+        .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+        .unwrap();
+    for (extension, expected, bytes, parent) in [
+        ("PNG", "png", png(11), None),
+        ("jpeg", "jpg", jpeg.into_inner(), Some(id)),
+        ("Gif", "gif", gif.clone(), Some(id)),
+    ] {
+        let file = root.path().join(format!("private-name.{extension}"));
+        fs::write(&file, &bytes).unwrap();
+        let plan = local_image_plan(&host, &file, parent).unwrap();
+        assert_eq!((plan.kind(), plan.count()), ("image", 1));
+        let (preview, ext, width, height, size) = plan.local_image_preview().unwrap();
+        assert_eq!((ext, size), (expected, bytes.len()));
+        assert_eq!(
+            image::guess_format(preview).unwrap(),
+            image::ImageFormat::Png
+        );
+        let thumb = image::load_from_memory(preview).unwrap().into_rgba8();
+        if expected == "jpg" {
+            assert_eq!((width, height), (800, 400));
+            assert_eq!(thumb.dimensions(), (512, 256));
+        } else {
+            assert_eq!((width, height), (3, 2));
+            let first = if expected == "gif" {
+                [0, 0, 0, 255]
+            } else {
+                [11, 90, 180, 199]
+            };
+            assert_eq!(thumb.get_pixel(0, 0).0, first);
+        }
+        let saved = plan.save(&host, || {}).unwrap();
+        fs::remove_file(file).unwrap();
+        let child = saved["createdIds"][0].as_str().unwrap();
+        let store = host.store();
+        let db = store.lock();
+        let row = db.get_favor(child).unwrap();
+        assert_eq!(row.kind, ClipKind::ImageClipItem);
+        assert_eq!(row.parent_id.as_deref(), parent);
+        assert!(row.source_clip_id.is_none() && row.file_paths.is_empty());
+        assert!(!json!(row).to_string().contains("private-name"));
+        let copy = PathBuf::from(row.image_path.unwrap());
+        assert_eq!(copy.extension().unwrap(), expected);
+        assert_eq!(fs::read(copy).unwrap(), bytes);
+        if let Some(id) = parent {
+            assert!(db
+                .get_favor(id)
+                .unwrap()
+                .children
+                .iter()
+                .any(|s| s == child));
+        }
+        assert!(db.list_clips().unwrap().is_empty());
+    }
+    assert_eq!(published(&host).len(), 3);
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+    // Exercise the account attachment projection locally after removing
+    // the original Finder paths. No network client is constructed.
+    let paths = host.inner.lock().paths.clone();
+    let bundle = crate::webdav_favorites::export_favorites(
+        &host.store().lock(),
+        &paths,
+        &crate::webdav_favorites::Limits::account(),
+    )
+    .unwrap();
+    assert!(bundle.issues.is_empty());
+    assert_eq!(bundle.blobs.len(), 3);
+    assert!(bundle.blobs.values().any(|bytes| bytes == &gif));
+    assert!(!json!(bundle.entries).to_string().contains("private-name"));
+}
+
+#[test]
+fn macos_favorite_image_cancel_replacement_and_stale_requests_leave_no_assets() {
+    let (root, host, _board) = fixture();
+    let file = root.path().join("original.png");
+    fs::write(&file, png(1)).unwrap();
+    let before = host.favorite_drag_revision().unwrap();
+    let prepare = || local_image_plan(&host, &file, None).unwrap();
+    let pending = prepare();
+    assert!(published(&host).is_empty());
+    drop(pending);
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+    let mut expired = prepare();
+    expired.selection.expires = Instant::now();
+    assert!(expired.save(&host, || panic!()).is_err());
+    let edited = prepare();
+    fs::write(&file, b"edited").unwrap();
+    assert!(edited.save(&host, || panic!()).is_err());
+    fs::write(&file, png(2)).unwrap();
+    let replacement = root.path().join("replacement.png");
+    fs::write(&replacement, png(2)).unwrap();
+    assert!(prepare()
+        .save(&host, || {
+            assert_eq!(published(&host).len(), 1);
+            fs::rename(&replacement, &file).unwrap();
+        })
+        .is_err());
+    assert!(prepare()
+        .save(&host, || host.retire_native_clipboard_list_input())
+        .is_err());
+    assert_eq!(host.favorite_drag_revision().unwrap(), before);
+    let stale = prepare();
+    host.favor_folder_create(&json!({"title":"other"})).unwrap();
+    let after = host.favorite_drag_revision().unwrap();
+    assert!(stale.save(&host, || panic!()).is_err());
+    assert_eq!(host.favorite_drag_revision().unwrap(), after);
+    assert!(published(&host).is_empty());
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+}
+
+#[test]
+fn macos_favorite_image_rejects_links_mismatches_limits_and_isolation() {
+    let (root, host, _board) = fixture();
+    let file = root.path().join("source.png");
+    fs::write(&file, png(3)).unwrap();
+    let revision = host.favorite_drag_revision().unwrap();
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    assert!(host
+        .macos_prepare_favorite_image(&file, None, &revision, &ticket)
+        .is_err());
+    assert!(host
+        .macos_commit_clipboard_favorite(local_image_plan(&host, &file, None).unwrap())
+        .is_err());
+    let ready = local_image_plan(&host, &file, None).unwrap();
+    host.inner.lock().macos_isolated_core = true;
+    assert!(ready.save(&host, || panic!()).is_err());
+    assert!(local_image_plan(&host, &file, None).is_err());
+    host.inner.lock().macos_isolated_core = false;
+    let link = root.path().join("alias.png");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let hard = root.path().join("hard.png");
+    fs::hard_link(&file, &hard).unwrap();
+    let cloud = root.path().join("CloudStorage");
+    fs::create_dir(&cloud).unwrap();
+    let cloud = cloud.join("blocked.png");
+    fs::write(&cloud, png(4)).unwrap();
+    let huge = root.path().join("large.png");
+    File::create(&huge)
+        .unwrap()
+        .set_len(crate::clipboard_sync::MAX_IMAGE_BYTES as u64 + 1)
+        .unwrap();
+    for rejected in [link, hard, cloud, huge] {
+        assert!(local_image_plan(&host, &rejected, None).is_err());
+    }
+    let mut damaged = animation();
+    damaged.pop();
+    for (name, bytes) in [
+        ("mismatch.jpg", png(1)),
+        ("bad.gif", damaged),
+        ("broken.png", b"broken".to_vec()),
+        ("image.txt", png(2)),
+    ] {
+        let path = root.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        assert!(local_image_plan(&host, &path, None).is_err());
+    }
+    assert!(published(&host).is_empty());
+    assert_eq!(host.favorite_drag_revision().unwrap(), revision);
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+}

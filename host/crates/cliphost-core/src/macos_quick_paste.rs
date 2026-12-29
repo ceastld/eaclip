@@ -361,6 +361,20 @@ mod native {
             session.image(self, index, pasteboard_version)
         }
 
+        /// Final main-thread gate after loading the selected original on a
+        /// worker. A pin consumes the chooser without touching paste history.
+        pub fn macos_quick_claim_pin(
+            &self,
+            session: &MacQuickSession,
+            index: usize,
+            received: Instant,
+        ) -> Result<(), String> {
+            if self.keyboard_input_qa {
+                return Err(RETIRED.into());
+            }
+            session.claim_pin(self, index, received, pasteboard_version)
+        }
+
         /// Pass None only for an explicit copy. A failed paste never falls
         /// back to copying into a new context or to a different receiver.
         pub fn macos_quick_commit(
@@ -463,6 +477,29 @@ mod native {
             crate::clipboard_payload::require_output_projection(&item)?;
             self.check(host, index)?;
             Ok(item)
+        }
+
+        fn claim_pin(
+            &self,
+            host: &HostState,
+            index: usize,
+            received: Instant,
+            board: impl Fn() -> Option<i64>,
+        ) -> Result<(), String> {
+            if !self.rows.get(index).is_some_and(|row| row.kind == "ImageClipItem")
+                || board() != Some(self.ticket.version)
+            {
+                return Err(RETIRED.into());
+            }
+            let inner = host.inner.try_lock().ok_or(BUSY)?;
+            if inner.macos_isolated_core
+                || !self.valid(&inner, index)
+                || received.elapsed() > Duration::from_secs(5)
+                || self.ticket.claimed.swap(true, Ordering::AcqRel)
+            {
+                return Err(RETIRED.into());
+            }
+            Ok(())
         }
 
         fn image(&self, host: &HostState, index: usize, board: impl Fn() -> Option<i64>) -> Option<Vec<u8>> {
@@ -831,6 +868,40 @@ mod native {
             );
             assert!(inner.macos_fifo.armed());
             assert_eq!(inner.qp.remembered.unwrap().next_index, 3);
+        }
+
+        #[test]
+        fn macos_quick_pin_claim_is_image_only_current_and_exclusive_with_paste() {
+            let (_root, host) = fixture();
+            let text = ClipRecord::new_text("plain", "fixture");
+            host.store().lock().insert_clip(&text, true).unwrap();
+            let first = open(&host, VERSION);
+            let now = Instant::now();
+            let board = || Some(VERSION);
+            assert!(first.claim_pin(&host, 0, now, board).is_err());
+            let path = host.inner.lock().paths.image_library.join("pin.png");
+            image::RgbaImage::new(3, 2).save(&path).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let mut item = ClipRecord::new_text("", "fixture");
+            item.kind = ClipKind::ImageClipItem;
+            item.image_path = Some(path.to_string_lossy().into_owned());
+            item.content_hash = crate::model::sha256_hex(&bytes);
+            host.store().lock().insert_clip(&item, true).unwrap();
+            let session = open(&host, VERSION);
+            let index = session.rows.iter().position(|row| row.kind == "ImageClipItem").unwrap();
+            assert_eq!(session.image(&host, index, board), Some(bytes));
+            assert!(host.macos_quick_claim_pin(&session, index, now).is_err());
+            assert!(session.claim_pin(&host, index, now, || Some(VERSION + 1)).is_err());
+            assert!(session.claim_pin(&host, index, now - Duration::from_secs(6), board).is_err());
+            assert!(session.claim_pin(&host, index, now, board).is_ok());
+            assert!(session.claim_pin(&host, index, now, board).is_err());
+            assert!(session.claim(&host, index, true).is_err());
+            assert!(session.image(&host, index, board).is_none());
+            assert!(host.inner.lock().qp.remembered.is_none());
+            assert_eq!(host.store().lock().get_clip(&item.id).unwrap().usage_count, item.usage_count);
+            let cancelled = open(&host, VERSION);
+            cancelled.ticket.cancelled.store(true, Ordering::Release);
+            assert!(cancelled.claim_pin(&host, index, now, board).is_err());
         }
 
         #[test]

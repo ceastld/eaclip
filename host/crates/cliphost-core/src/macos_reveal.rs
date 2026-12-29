@@ -1,7 +1,9 @@
 //! Finder reveal and explicit local previews. Only the stored record
 //! supplies file paths. A menu path can disqualify a selection, never open one.
 use super::*;
-use crate::macos_file_preview::{classify, decode, Kind as PreviewKind};
+use crate::macos_file_preview::{
+    classify, decode, FileContents, FileGroup, Kind as PreviewKind, MAX_GROUP_FILES,
+};
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::process::{Command, Stdio};
@@ -42,7 +44,9 @@ impl<'a> Source<'a> {
         }
     }
 
-    fn read(&self, db: &AppStore, paths: &AppPaths) -> Result<Selection, String> {
+    // Only Finder reveal may resolve an image record. Preview must never
+    // probe a replacement record's image path, even for a stale file menu.
+    fn read(&self, db: &AppStore, reveal_paths: Option<&AppPaths>) -> Result<Selection, String> {
         let (kind, files, image, updated, revision) = match self {
             Self::History(id) | Self::ContainingFolder(id) => {
                 let row = db.get_clip(id).map_err(item_not_found)?;
@@ -74,6 +78,7 @@ impl<'a> Source<'a> {
         let files = match kind {
             ClipKind::FileClipItem if !files.is_empty() => files,
             ClipKind::ImageClipItem => {
+                let paths = reveal_paths.ok_or_else(unavailable)?;
                 let image = image.ok_or_else(unavailable)?;
                 let path = Path::new(&image);
                 if !path.starts_with(&paths.image_library)
@@ -102,6 +107,11 @@ struct Selection {
     revision: Option<String>,
 }
 
+enum PreviewChoice<'a> {
+    Single(&'a str),
+    Member(&'a FileGroup, usize),
+}
+
 fn preview_text(path: &Path, pin: &File) -> Result<String, String> {
     macos_local_paths::read_pinned_preview(path, pin, decode::TEXT_LIMIT)
         .and_then(decode::text)
@@ -127,6 +137,104 @@ fn preview_image(path: &Path, pin: &File) -> Result<Vec<u8>, String> {
 }
 
 impl HostState {
+    /// Capture database metadata only. A history row may expose just its first
+    /// ten names. A filtered subset must not grant access to hidden names.
+    pub fn macos_preview_file_group(
+        &self,
+        id: &str,
+        favorite: bool,
+        count: usize,
+        shown: &[String],
+        lease: u64,
+        request: &NativeClipboardActionRequest,
+    ) -> Result<FileGroup, String> {
+        let verify = || {
+            let inner = self.inner.lock();
+            self.verify_native_clipboard_action_locked(&inner, request)?;
+            if !inner
+                .native_context_menu
+                .is_some_and(|menu| menu.id == lease && menu.owner == "clipboard")
+                || (!favorite && !macos_fifo::visible(&inner, id))
+            {
+                return Err(unavailable());
+            }
+            Ok(())
+        };
+        if id.trim().is_empty() || !(2..=MAX_GROUP_FILES).contains(&count) {
+            return Err(unavailable());
+        }
+        verify()?;
+        let source = if favorite {
+            Source::Favorite(id)
+        } else {
+            Source::History(id)
+        };
+        let Selection {
+            files,
+            updated,
+            revision,
+            ..
+        } = source.read(&self.store().lock(), None)?;
+        let visible = if favorite {
+            count
+        } else {
+            count.min(crate::dto::FILE_LIST_PREVIEW_LIMIT)
+        };
+        if files.len() != count
+            || shown != &files[..visible]
+            || files.iter().any(|p| p.len() > 16 * 1024)
+            || !files.iter().any(|p| classify(p).is_some())
+        {
+            return Err(unavailable());
+        }
+        verify()?;
+        Ok(FileGroup {
+            id: id.to_owned(),
+            favorite,
+            lease,
+            request: request.clone(),
+            files,
+            updated,
+            revision,
+        })
+    }
+
+    /// Consume the exact chooser snapshot, never a free-form path or an
+    /// index in a newly queried row. Only the chosen member may be pinned.
+    pub fn macos_preview_group_member(
+        &self,
+        group: FileGroup,
+        index: usize,
+    ) -> Result<FileContents, String> {
+        self.allow_local_preview()?;
+        self.preview_group_member(&group, index)
+    }
+
+    fn preview_group_member(
+        &self,
+        group: &FileGroup,
+        index: usize,
+    ) -> Result<FileContents, String> {
+        let kind = group
+            .files
+            .get(index)
+            .and_then(|p| classify(p))
+            .ok_or_else(unavailable)?;
+        let (pin, contents) = self.with_preview_choice(
+            &group.id,
+            group.favorite,
+            PreviewChoice::Member(group, index),
+            &group.request,
+            kind,
+            |path, pin| match kind {
+                PreviewKind::Text => preview_text(path, pin).map(FileContents::Text).map(Some),
+                PreviewKind::Image => preview_image(path, pin).map(FileContents::Image).map(Some),
+                PreviewKind::Video => Ok(None),
+            },
+        )?;
+        Ok(contents.unwrap_or(FileContents::Video(pin)))
+    }
+
     /// Search may project just one matching path from a larger file group.
     /// Check the full stored list without even opening a metadata descriptor.
     pub fn macos_can_preview_history_file(
@@ -245,9 +353,36 @@ impl HostState {
         kind: PreviewKind,
         read: impl FnOnce(&Path, &File) -> Result<T, String>,
     ) -> Result<(File, T), String> {
+        self.with_preview_choice(
+            id,
+            favorite,
+            PreviewChoice::Single(expected_path),
+            request,
+            kind,
+            read,
+        )
+    }
+
+    fn with_preview_choice<T>(
+        &self,
+        id: &str,
+        favorite: bool,
+        choice: PreviewChoice<'_>,
+        request: &NativeClipboardActionRequest,
+        kind: PreviewKind,
+        read: impl FnOnce(&Path, &File) -> Result<T, String>,
+    ) -> Result<(File, T), String> {
         let verify = || {
             let inner = self.inner.lock();
             self.verify_native_clipboard_action_locked(&inner, request)?;
+            if let PreviewChoice::Member(group, _) = &choice {
+                if !inner
+                    .native_context_menu
+                    .is_some_and(|menu| menu.id == group.lease && menu.owner == "clipboard")
+                {
+                    return Err(unavailable());
+                }
+            }
             if id.trim().is_empty() || (!favorite && !macos_fifo::visible(&inner, id)) {
                 return Err(unavailable());
             }
@@ -259,24 +394,30 @@ impl HostState {
         } else {
             Source::History(id)
         };
-        let (store, paths) = {
-            let inner = self.inner.lock();
-            (inner.store.clone(), inner.paths.clone())
-        };
-        let selected = source.read(&store.lock(), &paths)?;
+        let store = self.store();
+        let selected = source.read(&store.lock(), None)?;
         verify()?;
-        let [raw] = selected.files.as_slice() else {
-            return Err(unavailable());
-        };
         // Compare strings, not Path: Unicode, case and redundant separators
         // must match the row from which the user opened the menu exactly.
-        if selected.kind != ClipKind::FileClipItem
-            || raw != expected_path
-            || classify(raw) != Some(kind)
-        {
+        let raw = match &choice {
+            PreviewChoice::Single(expected) => match selected.files.as_slice() {
+                [path] if path == *expected => path,
+                _ => return Err(unavailable()),
+            },
+            PreviewChoice::Member(group, index) => {
+                if selected.updated != group.updated
+                    || selected.revision != group.revision
+                    || selected.files != group.files
+                {
+                    return Err(unavailable());
+                }
+                selected.files.get(*index).ok_or_else(unavailable)?
+            }
+        };
+        if selected.kind != ClipKind::FileClipItem || classify(raw) != Some(kind) {
             return Err(unavailable());
         }
-        let pin = macos_local_paths::pin_paths(&selected.files, Some(false))?
+        let pin = macos_local_paths::pin_paths(std::slice::from_ref(raw), Some(false))?
             .pop()
             .ok_or_else(unavailable)?;
         let stamp = || {
@@ -296,7 +437,7 @@ impl HostState {
         verify()?;
         let result = read(Path::new(raw), &pin)?;
         verify()?;
-        if selected != source.read(&store.lock(), &paths)? {
+        if selected != source.read(&store.lock(), None)? {
             return Err(unavailable());
         }
         macos_local_paths::verify_pin(raw, &pin).map_err(|_| unavailable())?;
@@ -395,7 +536,7 @@ impl HostState {
             let inner = self.inner.lock();
             (inner.store.clone(), inner.paths.clone())
         };
-        let selected = source.read(&store.lock(), &paths)?;
+        let selected = source.read(&store.lock(), Some(&paths))?;
         verify()?;
         // Pin the whole selection until dispatch. Bound descriptor use and
         // never silently reveal just the first few paths of a longer record.
@@ -444,7 +585,7 @@ impl HostState {
         };
         after_read();
         verify()?;
-        if selected != source.read(&store.lock(), &paths)? {
+        if selected != source.read(&store.lock(), Some(&paths))? {
             return Err(unavailable());
         }
         for (path, original) in selected.files.iter().zip(&pinned) {

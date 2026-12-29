@@ -199,8 +199,20 @@ static void preview(ECQuickGesture *g) {
 static void panelEvent(uint64_t session, uint32_t action, uint32_t index) {
     ECQuickGesture *g = active;
     if (!g || g.session != session || g.submitting || !g.ready) return;
-    if (action == 3) { cancelByUser(g); return; }
+    if (action == ECQuickPanelCancel) { cancelByUser(g); return; }
     if (index >= g.count || !valid(g, NO)) { stop(g, NO); return; }
+    if (action == ECQuickPanelPin) {
+        // A pin consumes the gesture even when Option was released between
+        // drawing the button and the click. Never fall through to a paste.
+        if (g.queue || g.selected != index ||
+            (g.paste && (g.optionUpAt || flags() != NSEventModifierFlagOption))) {
+            stop(g, NO);
+            return;
+        }
+        if (g.target) { eaclip_queue_release(g.target); g.target = NULL; }
+        submit(g, ECQuickPin);
+        return;
+    }
     // Pointer delivery can race the first modifier poll. Keep the displayed
     // and accepted row identical, even during the Escape grace period.
     if (g.paste && (g.optionUpAt || flags() != NSEventModifierFlagOption)) {
@@ -298,7 +310,7 @@ void ec_quick_queue_sync(uint64_t token, uint32_t next, uint32_t total, bool bus
 }
 
 // Start on the actual trigger, before any background hop. Only the paste
-// gesture takes an AX focus snapshot. The menu command is copy-only.
+// gesture takes an AX focus snapshot. The menu never sends a paste.
 static void beginGesture(BOOL paste) {
     if (!sendQuick || !NSThread.isMainThread || active || queueBusy) return;
     if (paste && flags() != NSEventModifierFlagOption) return;
@@ -463,6 +475,7 @@ void ec_quick_install(ECQuickSend send, bool en) {
 #include <stdio.h>
 // No global hotkey, general pasteboard, AX request, or visible window.
 static unsigned starts, previews, copies, pastes, arms, deletes, remembers, cancels, steps, aborts;
+static unsigned pins;
 static unsigned allocations, releases, opens, closes;
 static uint64_t shown;
 static uint32_t row;
@@ -503,6 +516,7 @@ static bool deliver(uint64_t id, uint32_t action, uint32_t index, int64_t versio
         case ECQuickPaste: ++pastes; row = index; break;
         case ECQuickArm: ++arms; row = index; break;
         case ECQuickDelete: ++deletes; row = index; break;
+        case ECQuickPin: ++pins; row = index; break;
         default: abort();
     }
     return true;
@@ -636,6 +650,28 @@ int main(void) {
         mockVersion++;
         useCommand(ECKeyDelete);
         if (active || shown || deletes != 1 || pastes != 2) return 23;
+        mockFlags = NSEventModifierFlagOption;
+        useCommand(ECKeyNext);
+        uint64_t pinSession = active.session;
+        list(pinSession);
+        panelEvent(pinSession, ECQuickPanelPin, active.selected);
+        panelEvent(pinSession, ECQuickPanelPin, active.selected);
+        releaseOption();
+        if (!active.submitting || shown || active.target || pins != 1 || pastes != 2) return 28;
+        ec_quick_finish(pinSession,NULL,0);
+        mockFlags = NSEventModifierFlagOption;
+        useCommand(ECKeyNext);
+        list(active.session);
+        mockFlags = 0;
+        panelEvent(active.session, ECQuickPanelPin, active.selected);
+        releaseOption();
+        if (active || shown || pins != 1 || pastes != 2) return 26;
+        ec_quick_copy();
+        list(active.session);
+        panelEvent(pinSession, ECQuickPanelPin, active.selected);
+        panelEvent(active.session, ECQuickPanelPin, active.selected);
+        if (!active.submitting || shown || pins != 2 || copies != 1) return 27;
+        ec_quick_finish(active.session,NULL,0);
         if (opens != closes || allocations != releases || errors || !previews || !cancels) return 16;
         puts("Quick paste passed isolated focus, key-up, selection, cancellation, copy and FIFO checks");
     }

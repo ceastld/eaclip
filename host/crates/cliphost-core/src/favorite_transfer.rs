@@ -84,7 +84,7 @@ pub(super) struct Picture {
 
 // Skip unavailable source images on export. The same failure in a supplied
 // archive invalidates the whole import. Exceeding the batch limit always fails.
-fn picture(bytes: Vec<u8>, remaining: &mut u64) -> Result<Option<Picture>, String> {
+pub(super) fn picture(bytes: Vec<u8>, remaining: &mut u64) -> Result<Option<Picture>, String> {
     use image::ImageFormat;
     let Ok(format) = image::guess_format(&bytes) else {
         return Ok(None);

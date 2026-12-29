@@ -1,7 +1,7 @@
 // One native popup per request. Rust owns selection, commands and all writes.
-// Only display labels cross the FFI boundary, never file contents or callbacks
-// that borrow the GPUI application.
+// Sheets receive only display text and re-encoded thumbnail pixels.
 #import <AppKit/AppKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <dispatch/dispatch.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -60,6 +60,96 @@ bool eaclip_macos_favorite_menu(const uint8_t *json, size_t length,
                     if (index >= 0) version = choice.version;
                 } @catch (NSException *error) {}
                 reply(context, index, version);
+            });
+            return true;
+        } @catch (NSException *error) { return false; }
+    }
+}
+
+// Disable known cloud folders in the picker as well as checking every
+// component, link, mount and dataless flag again when opening in Rust.
+@interface ECFavoriteLocalImage : NSObject <NSOpenSavePanelDelegate>
+@end
+
+@implementation ECFavoriteLocalImage
+- (BOOL)panel:(id)sender shouldEnableURL:(NSURL *)url {
+    if (!url.isFileURL || (url.host.length && ![url.host.lowercaseString isEqualToString:@"localhost"])) return NO;
+    for (NSString *component in url.pathComponents) {
+        NSString *part = component.lowercaseString;
+        if ([part isEqualToString:@"cloudstorage"] || [part isEqualToString:@"mobile documents"]
+            || [part hasPrefix:@"onedrive"] || [part hasPrefix:@"icloud"]
+            || [part hasPrefix:@"dropbox"] || [part hasSuffix:@".icloud"]) return NO;
+    }
+    return YES;
+}
+@end
+
+typedef void (*ECImageReply)(void *, int32_t, const uint8_t *, size_t);
+
+bool eaclip_macos_favorite_image_sheet(void *view, bool english,
+                                      const uint8_t *png, size_t size,
+                                      const uint8_t *detail, size_t length,
+                                      void *context, ECImageReply reply) {
+    if (!NSThread.isMainThread || !view || !reply || !context || size > 2 * 1024 * 1024
+        || length > 4096 || ((size == 0) != (length == 0)) || (size && (!png || !detail))) return false;
+    @autoreleasepool {
+        @try {
+            NSWindow *owner = [(__bridge NSView *)view window];
+            if (!owner || !owner.isVisible || owner.attachedSheet || !owner.isKeyWindow) return false;
+            NSData *thumbnail = size ? [NSData dataWithBytes:png length:size] : nil;
+            NSString *message = length ? [[NSString alloc] initWithBytes:detail length:length
+                                                                encoding:NSUTF8StringEncoding] : nil;
+            if (size && (!thumbnail || !message)) return false;
+            __block BOOL delivered = NO;
+            void (^finish)(int32_t, NSData *) = ^(int32_t result, NSData *path) {
+                if (delivered) return;
+                delivered = YES;
+                reply(context, result, path.bytes, path.length);
+            };
+            dispatch_async(dispatch_get_main_queue(), ^{
+                @try {
+                    if (!owner.isVisible || owner.isMiniaturized || !owner.isKeyWindow || owner.attachedSheet) {
+                        finish(-1, nil);
+                        return;
+                    }
+                    if (!thumbnail) {
+                        NSOpenPanel *picker = NSOpenPanel.openPanel;
+                        ECFavoriteLocalImage *gate = [ECFavoriteLocalImage new];
+                        picker.delegate = gate;
+                        picker.allowedContentTypes = @[UTTypePNG, UTTypeJPEG, UTTypeGIF];
+                        picker.canChooseFiles = YES;
+                        picker.canChooseDirectories = NO;
+                        picker.allowsMultipleSelection = NO;
+                        picker.resolvesAliases = NO;
+                        picker.message = english ? @"Choose one local PNG, JPEG or GIF (up to 32 MiB)."
+                                                 : @"选择一张本机 PNG、JPEG 或 GIF 图片，不超过 32 MiB。";
+                        picker.prompt = english ? @"Preview" : @"预览";
+                        [picker beginSheetModalForWindow:owner completionHandler:^(NSModalResponse result) {
+                            @try {
+                                if (result != NSModalResponseOK) { finish(0, nil); return; }
+                                NSURL *file = picker.URLs.count == 1 ? picker.URL : nil;
+                                NSData *path = [gate panel:picker shouldEnableURL:file]
+                                    ? [file.path dataUsingEncoding:NSUTF8StringEncoding] : nil;
+                                finish(path.length ? 1 : -1, path);
+                            } @catch (NSException *error) { finish(-1, nil); }
+                        }];
+                        return;
+                    }
+                    NSImage *image = [[NSImage alloc] initWithData:thumbnail];
+                    if (!image.isValid) { finish(-1, nil); return; }
+                    NSImageView *preview = [[NSImageView alloc] initWithFrame:NSMakeRect(0, 0, 320, 210)];
+                    preview.imageScaling = NSImageScaleProportionallyUpOrDown;
+                    preview.image = image;
+                    NSAlert *alert = [NSAlert new];
+                    alert.messageText = english ? @"Import a copy into Favorites?" : @"将图片副本导入收藏？";
+                    alert.informativeText = message;
+                    alert.accessoryView = preview;
+                    [alert addButtonWithTitle:english ? @"Cancel" : @"取消"];
+                    [alert addButtonWithTitle:english ? @"Import Copy" : @"导入副本"];
+                    [alert beginSheetModalForWindow:owner completionHandler:^(NSModalResponse result) {
+                        finish(result == NSAlertSecondButtonReturn ? 2 : 0, nil);
+                    }];
+                } @catch (NSException *error) { finish(-1, nil); }
             });
             return true;
         } @catch (NSException *error) { return false; }

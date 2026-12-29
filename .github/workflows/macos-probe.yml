@@ -433,6 +433,13 @@ jobs:
           grep -F 'macos_quick_rejects_replaced_file_references_before_private_board_write ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_arm_uses_visible_endpoint_once_without_displacing_a_queue ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_image_reads_only_unchanged_local_managed_bytes ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_quick_pin_claim_is_image_only_current_and_exclusive_with_paste ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_file_preview_group_checks_full_history_prefix_and_reads_only_clicked_member ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_file_preview_group_rechecks_favorite_order_links_and_page ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_favorite_image_uses_local_visible_image_paths_only ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_favorite_image_preserves_originals_after_move_in_root_and_folder ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_favorite_image_cancel_replacement_and_stale_requests_leave_no_assets ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_favorite_image_rejects_links_mismatches_limits_and_isolation ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_summary_bounds_unicode_and_omits_paths_and_commands ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_rows_filter_before_limit_and_preserve_shared_order_and_numbering ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_ceabox_search_binds_rich_content_and_private_pasteboard_version ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -467,7 +474,7 @@ jobs:
         if: ${{ !cancelled() && steps.link.outcome == 'success' }}
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
-            -- macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: \
+            -- macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_image_ \
             history_multi_select:: process::model::tests:: favorite_transfer_ macos_selection_export_ \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_pages_are_flat_and_every_field_has_one_destination \
             macos_destination::tests:: history_ocr::tests:: macos_editor_paste_ macos_list_edit_menu_ macos_hover_ \
@@ -481,6 +488,9 @@ jobs:
           grep -F 'macos_instance_isolation_and_socket_cleanup_do_not_touch_replacements ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_instance_secondary_reopens_same_host_then_recovers_a_crashed_owner ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'favorite_transfer_windows_picker_accepts_one_path_or_cancel_only ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_file_preview_group_limits_and_typed_names_use_no_io ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_file_preview_group_preserves_original_indices_and_disambiguates_names ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_favorites_image_confirmation_cannot_be_a_picker_reply ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_finder_only_reveals_file_and_image_rows ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_return_binds_the_original_application_and_presentation_once ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'multi_select_chronological_actions_require_a_complete_batch ... ok' "$RUNNER_TEMP/mac-actions.txt"
