@@ -38,7 +38,7 @@ static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
 
 static CANDIDATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[!-~]{6,}").unwrap());
 
-#[cfg(all(target_os = "macos", feature = "fusion"))]
+#[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
 pub(crate) fn contains_sensitive_text(text: &str) -> bool {
     text.lines().any(|line| !sensitive_ranges(line).is_empty())
 }

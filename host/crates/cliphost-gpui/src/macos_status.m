@@ -2,6 +2,7 @@
 // The extra queue shortcut exists only during an armed session.
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
+#import "macos_quick.h"
 #include <stdbool.h>
 
 // A non-NULL snapshot is owned by the callback even if its queue is full.
@@ -21,6 +22,16 @@ static uint64_t ecToken, ecDown;
 static int32_t ecReceiver;
 static void *ecHeldTarget;
 static BOOL ecWorking;
+
+// The status item owns the FIFO capability. Reuse its exact, single-step
+// callback if the optional quick shortcut began during an armed queue.
+void ec_quick_queue_action(uint64_t token, bool cancel, void *target) {
+    if (!ecSend || !token || token != ecToken || (ecWorking && !cancel)) {
+        eaclip_queue_release(target);
+        return;
+    }
+    ecSend(cancel ? ECQueueCancel : ECQueuePaste, token, target);
+}
 
 static void ecClearHeld(void) {
     ecDown = 0;
@@ -128,6 +139,7 @@ static BOOL ecEnable(void) {
 @implementation EaClipStatus
 - (void)performItem:(NSMenuItem *)sender {
     if (!ecSend) return;
+    ec_quick_interrupt();
     if (sender.tag >= ECQueueCopy && sender.tag <= ECQueueCancel) {
         if (!ecToken || (ecWorking && sender.tag != ECQueueCancel)) return;
         uint64_t token = ecToken;
@@ -163,6 +175,15 @@ static BOOL ecEnable(void) {
     sender.state = ecHandler ? NSControlStateValueOn : NSControlStateValueOff;
     [self renderQueue];
 }
+- (void)quickCopy:(NSMenuItem *)sender {
+    ec_quick_copy();
+}
+- (void)toggleQuick:(NSMenuItem *)sender {
+    bool enabled = sender.state != NSControlStateValueOn;
+    if (ec_quick_enable(enabled)) {
+        sender.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+}
 - (void)install {
     self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     NSImage *icon = [NSImage imageWithSystemSymbolName:@"clipboard" accessibilityDescription:@"EaClip"];
@@ -179,6 +200,12 @@ static BOOL ecEnable(void) {
     for (NSInteger tag = ECShow; tag <= ECQuit; tag++) {
         if (tag == ECRecord || tag == ECQuit) [menu addItem:NSMenuItem.separatorItem];
         if (tag == ECQuit) {
+            NSMenuItem *quickKey = [menu addItemWithTitle:self.chinese ?
+                @"本次启用便捷粘贴    ⌥`" : @"Enable Quick Paste for This Session    ⌥`"
+                action:@selector(toggleQuick:) keyEquivalent:@""];
+            quickKey.target = self;
+            quickKey.toolTip = self.chinese ? @"会占用重音键组合。按住 ⌥ 并按一下 `，松开 ⌥ 粘贴。" :
+                @"Uses the grave accent shortcut. Hold Option, tap `, then release Option to paste.";
             NSMenuItem *settings = [menu addItemWithTitle:self.chinese ? @"设置…" : @"Settings…"
                 action:@selector(performItem:) keyEquivalent:@""];
             settings.target = self;
@@ -206,6 +233,9 @@ static BOOL ecEnable(void) {
             _search = [menu addItemWithTitle:@"" action:@selector(performItem:) keyEquivalent:@""];
             _search.target = self;
             _search.tag = ECSearch;
+            NSMenuItem *quickCopy = [menu addItemWithTitle:self.chinese ? @"便捷复制…" : @"Quick Copy…"
+                action:@selector(quickCopy:) keyEquivalent:@""];
+            quickCopy.target = self;
             _queueSeparator = NSMenuItem.separatorItem;
             [menu addItem:_queueSeparator];
             _queuePaste = [menu addItemWithTitle:@"" action:@selector(performItem:) keyEquivalent:@""];
@@ -248,6 +278,7 @@ void eaclip_macos_queue_sync(uint64_t token,uint32_t next,uint32_t total,bool bu
     if (ecToken != token || busy) ecClearHeld();
     ecToken = token;
     ecWorking = busy;
+    ec_quick_queue_sync(token, next, total, busy);
     ecStatus.next = next;
     ecStatus.total = total;
     ecQueueShortcut();

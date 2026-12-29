@@ -63,6 +63,16 @@ jobs:
             crates/cliphost-gpui/src/macos_ceabox.m -framework AppKit -o "$RUNNER_TEMP/search-window"
           "$RUNNER_TEMP/search-window"
 
+      - name: Check quick paste gestures and the nonactivating preview on synthetic inputs
+        run: |
+          xcrun clang -fobjc-arc -fblocks -DEACLIP_QUICK_INPUT_SMOKE \
+            crates/cliphost-gpui/src/macos_quick.m -framework AppKit -framework Carbon -o "$RUNNER_TEMP/quick-input"
+          "$RUNNER_TEMP/quick-input"
+          xcrun clang -fobjc-arc -fblocks -DEACLIP_QUICK_PANEL_SMOKE \
+            crates/cliphost-gpui/src/macos_quick_panel.m -framework AppKit -framework ImageIO \
+            -framework CoreGraphics -framework CoreFoundation -o "$RUNNER_TEMP/quick-panel"
+          "$RUNNER_TEMP/quick-panel"
+
       - name: Require native fonts and the embedded capture engine in the default build
         id: features
         run: |
@@ -248,7 +258,7 @@ jobs:
             favorite_drag_copy_isolated_subgraph_retains_internal_sharing_and_assets \
             favorite_drag_missing_image_rejects_entire_copy_and_removes_prepared_assets \
             favorite_drag_batch_order_revision_idempotency_and_undo \
-            fifo::tests:: native_fifo_preview_requests::tests:: \
+            fifo::tests:: native_fifo_preview_requests::tests:: quick_paste::tests:: \
             ceabox::tests:: ceabox_matcher::tests:: \
             image_search_matches_filename_not_path_body_like_csharp image_file_names_keep_both_platforms_directories_out_of_search \
             --test-threads=1 | tee "$RUNNER_TEMP/core-tests.txt"
@@ -295,6 +305,13 @@ jobs:
           grep -F 'macos_fifo_one_gesture_one_item_rejects_replay_missing_rows_and_external_copy ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_fifo_cancel_follows_a_busy_queue_but_never_its_replacement ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_fifo_final_press_rejects_contention_and_rechecks_the_live_token ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_quick_session_is_bound_cancelable_and_remembers_only_the_current_selection ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_quick_publish_checks_rich_content_and_private_board_exactly_once ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_quick_rejects_replaced_file_references_before_private_board_write ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_quick_arm_uses_visible_endpoint_once_without_displacing_a_queue ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_quick_image_reads_only_unchanged_local_managed_bytes ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_quick_summary_bounds_unicode_and_omits_paths_and_commands ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_quick_rows_filter_before_limit_and_preserve_shared_order_and_numbering ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_ceabox_search_binds_rich_content_and_private_pasteboard_version ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_ceabox_ignores_hidden_rows_commands_and_changed_selection ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_ceabox_folder_uses_the_favorites_route_and_rejects_replay ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -330,7 +347,7 @@ jobs:
             -- macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: \
             macos_destination::tests:: history_ocr::tests:: macos_editor_paste_ macos_list_edit_menu_ macos_hover_ \
             macos_option_drag_ macos_history_drop_ macos_favorite_rasters_ \
-            fifo_panel::tests:: macos_settings_ \
+            fifo_panel::tests:: macos_settings_ macos_quick_ \
             ceabox::tests:: ceabox::localization_tests:: ceabox::streaming_tests:: \
             editor_save_respects_platform_and_capture_shortcuts editor_image_zoom_uses_the_platform_command_key \
             rich_shortcuts_respect_platform_ime_and_document_kind | tee "$RUNNER_TEMP/mac-actions.txt"
@@ -342,6 +359,9 @@ jobs:
           grep -F 'macos_image_tools_route_exact_counts_and_reject_mixed_records ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_queue_menu_supports_history_only_and_caps_explicit_selections ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_settings_search_only_indexes_visible_controls ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_settings_quick_paste_limits_and_memory_survive_reopening ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_quick_display_masks_the_whole_row_and_never_sends_source_or_ids ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_quick_thumbnails_preserve_channel_order_and_bound_memory ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_image_menu_places_only_enabled_tools_and_caps_multi_pin ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_ceabox_window_identity_and_deactivation_protect_pending_execution ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_ceabox_command_and_source_keys_preserve_composing_text ... ok' "$RUNNER_TEMP/mac-actions.txt"

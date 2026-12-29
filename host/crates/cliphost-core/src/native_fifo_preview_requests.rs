@@ -258,6 +258,10 @@ impl HostState {
         let queue = ids.clone();
         checkpoint(ArmCheckpoint::BeforeCommit);
         {
+            // Mac quick paste keeps this reservation through the last AX
+            // check. Do not install a queue between that check and its write.
+            #[cfg(target_os = "macos")]
+            let _write = self.clipboard_operation.try_lock().ok_or(NATIVE_FIFO_PREVIEW_RETIRED)?;
             let mut inner = self.inner.lock();
             // Lease retirement, cancel/rearm and the source's hide/reopen all
             // serialize against this final check AND mutation. Never call the

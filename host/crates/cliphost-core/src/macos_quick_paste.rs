@@ -1,0 +1,839 @@
+//! One explicit action per Mac chooser. Only short summaries, ordering and
+//! content receipts survive the load. No window or paste target lives here.
+use super::*;
+use crate::quick_paste;
+
+const MAX_ROWS: usize = 256;
+const RETIRED: &str = "便捷粘贴已失效，请重新选择。";
+const CHANGED: &str = "记录已变化，请重新选择。";
+const BUSY: &str = "剪贴板正忙，请稍后重试。";
+
+#[derive(Clone, serde::Serialize)]
+pub struct MacQuickRow {
+    pub title: String,
+    pub preview: String,
+    pub source: String,
+    pub kind: String,
+    pub pinned: bool,
+    pub number: i32,
+    /// A mask applied to only the visible prefix could miss a secret.
+    pub truncated: bool,
+}
+
+fn bounded(value: &str, max: usize, multiline: bool) -> (String, bool) {
+    let mut chars = value.chars();
+    let mut text: String = chars
+        .by_ref()
+        .take(max)
+        .map(|ch| match ch {
+            '\n' | '\r' | '\t' if multiline => ch,
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let truncated = chars.next().is_some();
+    if truncated {
+        text.pop();
+        text.push('…');
+    }
+    (text, truncated)
+}
+
+fn summary(item: &ClipRecord) -> Option<MacQuickRow> {
+    let source = item.source_process_name.rsplit(['/', '\\']).next()?;
+    let (source, short_source) = bounded(source, 95, false);
+    let derived;
+    let (preview, title) = match item.kind {
+        ClipKind::ImageClipItem => ("", tr("图片", "Image")),
+        ClipKind::FileClipItem => {
+            if item.file_paths.is_empty() || item.file_paths.len() > 50 {
+                return None;
+            }
+            let names = item
+                .file_paths
+                .iter()
+                .map(|raw| Path::new(raw).file_name()?.to_str())
+                .collect::<Option<Vec<_>>>()?;
+            derived = names.join("\n");
+            (derived.as_str(), "")
+        }
+        kind if kind.is_text_like() => {
+            let mut body = item.body_text.as_deref().unwrap_or_default();
+            if body.is_empty() && matches!(kind, ClipKind::HtmlClipItem | ClipKind::QQRichTextItem) {
+                derived = crate::clipboard::macos_rich::html_text(item.html_data.as_deref()?)?;
+                body = &derived;
+            }
+            if body.is_empty() {
+                return None;
+            }
+            (body, item.title.as_deref().unwrap_or_default().trim())
+        }
+        _ => return None,
+    };
+    let (preview, short_preview) = bounded(preview, 4095, true);
+    let (title, short_title) = if title.is_empty() {
+        // The mask also sees the longer preview, including the title prefix.
+        (bounded(preview.trim(), 199, false).0, false)
+    } else {
+        bounded(title, 199, false)
+    };
+    Some(MacQuickRow {
+        title,
+        preview,
+        source,
+        kind: item.kind.as_str().into(),
+        pinned: item.is_top,
+        number: 0,
+        truncated: short_title || short_source || short_preview,
+    })
+}
+
+struct Candidate {
+    row: MacQuickRow,
+    order: FifoCandidate,
+    entry: macos_fifo::Entry,
+}
+
+// Read through the millisecond tie at each limit. Timestamps in the row
+// documents are more precise than the SQLite index. Filter before clipping
+// so hidden rows and commands cannot crowd out older usable records.
+fn candidates(
+    store: &Mutex<AppStore>,
+    hidden: &HashSet<String>,
+    limit: i32,
+    current: impl Fn() -> bool,
+    eligible: impl Fn(&ClipRecord) -> bool,
+) -> Result<Vec<Candidate>, String> {
+    let keys = store.lock().list_clip_keys().map_err(|_| CHANGED)?;
+    let mut result = Vec::new();
+    for pinned in [false, true] {
+        let capacity = if pinned {
+            MAX_ROWS - result.len()
+        } else {
+            quick_paste::clamp_list_limit(limit) as usize
+        };
+        if capacity == 0 {
+            break;
+        }
+        let mut rows = Vec::<Candidate>::new();
+        let mut iter = keys
+            .iter()
+            .filter(|k| {
+                k.is_top == pinned
+                    && !hidden.contains(&k.id)
+                    && (k.kind.is_text_like()
+                        || matches!(k.kind, ClipKind::ImageClipItem | ClipKind::FileClipItem))
+            })
+            .peekable();
+        while let Some(key) = iter.peek() {
+            if rows.len() >= capacity
+                && key.create_ms < rows[capacity - 1].order.created_at.timestamp_millis()
+            {
+                break;
+            }
+            if !current() {
+                return Err(RETIRED.into());
+            }
+            let ids: Vec<_> = iter.by_ref().take(12).map(|k| k.id.as_str()).collect();
+            let items = store.lock().list_clips_by_ids(&ids).map_err(|_| CHANGED)?;
+            for id in ids {
+                let Some(item) = items.get(id) else { continue };
+                if item.is_top != pinned || !eligible(item) {
+                    continue;
+                }
+                let Some(row) = summary(item) else { continue };
+                rows.push(Candidate {
+                    row,
+                    order: fifo_candidate(item),
+                    entry: macos_fifo::Entry::new(item)?,
+                });
+            }
+            rows.sort_by(|a, b| {
+                b.order
+                    .created_at
+                    .cmp(&a.order.created_at)
+                    .then_with(|| a.order.sub_index.cmp(&b.order.sub_index))
+            });
+            rows.truncate(capacity);
+        }
+        let count = rows.len();
+        for (i, mut candidate) in rows.into_iter().enumerate() {
+            candidate.row.number = (if pinned { count - i } else { i + 1 }) as i32;
+            result.push(candidate);
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(target_os = "macos")]
+pub use native::MacQuickSession;
+#[cfg(target_os = "macos")]
+pub(super) use native::Ticket;
+
+#[cfg(target_os = "macos")]
+mod native {
+    use super::*;
+    use crate::clipboard_payload::{pasteboard_version, PreparedClipboard};
+    use macos_fifo::visible;
+
+    pub(in crate::host) struct Ticket {
+        cancelled: Arc<AtomicBool>,
+        claimed: AtomicBool,
+        version: i64,
+        deadline: Instant,
+        fifo_generation: u64,
+        cancel_generation: u64,
+        config: QuickPasteConfig,
+        mask_sensitive: bool,
+    }
+
+    pub struct MacQuickSession {
+        pub rows: Vec<MacQuickRow>,
+        pub selected: usize,
+        pub deadline: Instant,
+        pub mask_sensitive: bool,
+        pub can_arm: bool,
+        ticket: Arc<Ticket>,
+        order: Vec<FifoCandidate>,
+        entries: Vec<macos_fifo::Entry>,
+    }
+
+    fn idle(inner: &HostInner) -> bool {
+        !inner.macos_fifo.armed()
+            && inner.fifo.as_ref().is_none_or(Vec::is_empty)
+            && !inner.qp.overlay_visible
+            && !inner.qp.commit_in_flight
+    }
+
+    impl Ticket {
+        fn current(&self, inner: &HostInner) -> bool {
+            std::ptr::eq(inner.macos_quick.as_ptr(), self)
+                && !self.cancelled.load(Ordering::Acquire)
+                && Instant::now() < self.deadline
+                && inner.fifo_generation == self.fifo_generation
+                && inner.qp.cancel_generation == self.cancel_generation
+                && inner.config.mask_sensitive_text == self.mask_sensitive
+                && idle(inner)
+        }
+    }
+
+    fn eligible(paths: &AppPaths, item: &ClipRecord) -> bool {
+        if item.id.trim().is_empty() || crate::clipboard_payload::require_output_projection(item).is_err() {
+            return false;
+        }
+        match item.kind {
+            ClipKind::ImageClipItem => {
+                let Some(name) = &item.image_path else {
+                    return false;
+                };
+                let path = Path::new(name);
+                path.starts_with(&paths.image_library)
+                    && paths.is_allowed_image_content_file(path)
+                    && item.content_hash.len() == 64
+                    && item.content_hash.bytes().all(|c| c.is_ascii_hexdigit())
+                    && macos_local_paths::open_for_reveal(path, true)
+                        .and_then(|f| f.metadata().ok())
+                        .is_some_and(|m| {
+                            (1..=crate::clipboard_sync::MAX_IMAGE_BYTES as u64).contains(&m.len())
+                        })
+            }
+            ClipKind::FileClipItem => macos_local_paths::pin_paths(&item.file_paths, None).is_ok(),
+            kind => kind.is_text_like(),
+        }
+    }
+
+    impl HostState {
+        /// Sample synchronously at the key/menu event. Never read the contents.
+        pub fn macos_quick_version() -> Option<i64> {
+            pasteboard_version()
+        }
+
+        pub fn macos_quick_start(
+            &self,
+            version: i64,
+            cancelled: Arc<AtomicBool>,
+        ) -> Result<MacQuickSession, String> {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            self.require_external_effects("start Mac quick paste")?;
+            self.quick_load(version, cancelled, deadline, pasteboard_version)
+        }
+
+        fn quick_load(
+            &self,
+            version: i64,
+            cancelled: Arc<AtomicBool>,
+            deadline: Instant,
+            board: impl Fn() -> Option<i64>,
+        ) -> Result<MacQuickSession, String> {
+            if version < 0 || board() != Some(version) {
+                return Err(RETIRED.into());
+            }
+            let (ticket, store, paths, hidden) = {
+                let mut inner = self.inner.lock();
+                if cancelled.load(Ordering::Acquire) || deadline <= Instant::now() {
+                    return Err(RETIRED.into());
+                }
+                if !idle(&inner) {
+                    return Err("请先完成或取消连续粘贴。".into());
+                }
+                let ticket = Arc::new(Ticket {
+                    cancelled,
+                    claimed: AtomicBool::new(false),
+                    version,
+                    deadline,
+                    fifo_generation: inner.fifo_generation,
+                    cancel_generation: inner.qp.cancel_generation,
+                    config: inner.qp_config.clone(),
+                    mask_sensitive: inner.config.mask_sensitive_text,
+                });
+                inner.macos_quick = Arc::downgrade(&ticket);
+                let mut hidden = inner.deferred_hidden.lock().clone();
+                if let Some(clear) = &inner.pending_clear {
+                    hidden.extend(clear.ids.iter().cloned());
+                }
+                (ticket, inner.store.clone(), inner.paths.clone(), hidden)
+            };
+            let list = candidates(
+                &store,
+                &hidden,
+                ticket.config.list_limit,
+                || ticket.current(&self.inner.lock()),
+                |item| eligible(&paths, item),
+            )?;
+            if board() != Some(version) {
+                return Err(RETIRED.into());
+            }
+            let selected = {
+                let inner = self.inner.lock();
+                if !ticket.current(&inner) || list.iter().any(|row| !visible(&inner, &row.order.id)) {
+                    return Err(RETIRED.into());
+                }
+                if list.is_empty() {
+                    return Err("没有可用的便捷粘贴记录。".into());
+                }
+                let (index, age) = inner
+                    .qp
+                    .remembered
+                    .map(|m| (m.next_index, m.at.elapsed().as_secs_f64()))
+                    .unwrap_or((i32::MIN, f64::MAX));
+                resolve_chord_selection_index(
+                    0,
+                    list.len() as i32,
+                    inner.qp_config.remember_selection,
+                    inner.qp_config.selection_memory_seconds,
+                    index,
+                    age,
+                )
+            };
+            let mut session = MacQuickSession {
+                rows: Vec::with_capacity(list.len()),
+                selected,
+                deadline,
+                mask_sensitive: ticket.mask_sensitive,
+                can_arm: ticket.config.enable_fifo_shortcut,
+                ticket,
+                order: Vec::with_capacity(list.len()),
+                entries: Vec::with_capacity(list.len()),
+            };
+            for item in list {
+                session.rows.push(item.row);
+                session.order.push(item.order);
+                session.entries.push(item.entry);
+            }
+            Ok(session)
+        }
+
+        /// A cancelled chooser may remember its selection, never advance it.
+        /// Called before the UI sets its cancellation flag. No database or AX.
+        pub fn macos_quick_remember(&self, session: &MacQuickSession, index: usize) {
+            if let Some(mut inner) = self.inner.try_lock() {
+                if !session.ticket.claimed.load(Ordering::Acquire) {
+                    session.remember(&mut inner, index);
+                }
+            }
+        }
+
+        /// A selected managed image is the only resource read for preview.
+        pub fn macos_quick_image(&self, session: &MacQuickSession, index: usize) -> Option<Vec<u8>> {
+            self.require_external_effects("preview Mac quick paste").ok()?;
+            session.image(self, index, pasteboard_version)
+        }
+
+        /// Pass None only for an explicit copy. A failed paste never falls
+        /// back to copying into a new context or to a different receiver.
+        pub fn macos_quick_commit(
+            &self,
+            session: &MacQuickSession,
+            index: usize,
+            target: Option<MacPasteTarget>,
+            received: Instant,
+        ) -> Result<(), String> {
+            session.claim(self, index, true)?;
+            self.require_external_effects("commit Mac quick paste")?;
+            if received.elapsed() > Duration::from_millis(300)
+                || pasteboard_version() != Some(session.ticket.version)
+            {
+                return Err(RETIRED.into());
+            }
+            if let Some(target) = &target {
+                session.check(self, index)?;
+                target.begin()?;
+            }
+            let item = session.load(self, index)?;
+            let handles = if item.kind == ClipKind::FileClipItem {
+                macos_local_paths::pin_paths(&item.file_paths, None)?
+            } else {
+                vec![]
+            };
+            let prepared = self.prepare_macos_record(&item, Some(&item.content_hash))?;
+            session.publish(self, index, received, prepared, &handles, target)?;
+            session.remember(&mut self.inner.lock(), (index + 1) % session.entries.len());
+            self.touch_clip_usage(&item.id);
+            Ok(())
+        }
+
+        pub fn macos_quick_arm(&self, session: &MacQuickSession, index: usize) -> Result<(), String> {
+            session.claim(self, index, false)?;
+            self.require_external_effects("arm Mac quick paste")?;
+            session.arm(self, index, pasteboard_version)
+        }
+    }
+
+    impl MacQuickSession {
+        fn valid(&self, inner: &HostInner, index: usize) -> bool {
+            self.ticket.current(inner) && self.order.get(index).is_some_and(|row| visible(inner, &row.id))
+        }
+
+        fn check(&self, host: &HostState, index: usize) -> Result<(), String> {
+            if !self.valid(&host.inner.lock(), index) {
+                return Err(RETIRED.into());
+            }
+            Ok(())
+        }
+
+        fn remember(&self, inner: &mut HostInner, index: usize) {
+            if self.valid(inner, index)
+                && inner.qp_config.remember_selection
+                && inner.qp_config.selection_memory_seconds > 0
+            {
+                inner.qp.remembered = Some(QuickPasteSelectionMemory {
+                    next_index: index as i32,
+                    session_revision: inner.qp.session_revision,
+                    at: Instant::now(),
+                });
+            }
+        }
+
+        fn claim(&self, host: &HostState, index: usize, remember: bool) -> Result<(), String> {
+            let mut inner = host.inner.lock();
+            if !self.ticket.current(&inner)
+                || index >= self.order.len()
+                || self.ticket.claimed.swap(true, Ordering::AcqRel)
+                || !visible(&inner, &self.order[index].id)
+            {
+                return Err(RETIRED.into());
+            }
+            if remember {
+                self.remember(&mut inner, index);
+            }
+            Ok(())
+        }
+
+        fn load(&self, host: &HostState, index: usize) -> Result<ClipRecord, String> {
+            self.check(host, index)?;
+            let item = host
+                .store()
+                .lock()
+                .get_clip(&self.order[index].id)
+                .map_err(|_| CHANGED)?;
+            self.entries[index].check(&item).map_err(|_| CHANGED)?;
+            let item = host.project_output_clip(&item)?;
+            crate::clipboard_payload::require_output_projection(&item)?;
+            self.check(host, index)?;
+            Ok(item)
+        }
+
+        fn image(&self, host: &HostState, index: usize, board: impl Fn() -> Option<i64>) -> Option<Vec<u8>> {
+            let active = || {
+                !self.ticket.claimed.load(Ordering::Acquire)
+                    && self.check(host, index).is_ok()
+                    && board() == Some(self.ticket.version)
+            };
+            if !active() {
+                return None;
+            }
+            let item = self.load(host, index).ok()?;
+            let bytes = host
+                .read_macos_managed_image(&item, Some(&item.content_hash))
+                .ok()?;
+            self.load(host, index).ok()?;
+            active().then_some(bytes)
+        }
+
+        fn publish(
+            &self,
+            host: &HostState,
+            index: usize,
+            received: Instant,
+            prepared: PreparedClipboard,
+            handles: &[std::fs::File],
+            target: Option<MacPasteTarget>,
+        ) -> Result<(), String> {
+            let _operation = host.clipboard_operation.try_lock().ok_or(BUSY)?;
+            let fresh = || received.elapsed() < Duration::from_secs(10);
+            let verify = || -> Result<(), String> {
+                let item = self.load(host, index)?;
+                if item.kind == ClipKind::FileClipItem {
+                    if handles.len() != item.file_paths.len() {
+                        return Err(CHANGED.into());
+                    }
+                    for (handle, path) in handles.iter().zip(&item.file_paths) {
+                        macos_local_paths::verify_pin(path, handle).map_err(|_| CHANGED)?;
+                    }
+                }
+                self.check(host, index)
+            };
+            // The last gate runs synchronously after AX checks. It must not
+            // wait for the database, another input operation or a host lock.
+            let gate = || {
+                fresh()
+                    && host
+                        .inner
+                        .try_lock()
+                        .is_some_and(|inner| self.valid(&inner, index))
+            };
+            let version = prepared.write_macos_if_unchanged(self.ticket.version, || {
+                if let Some(target) = &target {
+                    target.guarded(self.ticket.version, false, &gate)?;
+                }
+                // Recheck the document and files after the potentially slow
+                // AX queries, then let AppKit compare the original version.
+                verify()?;
+                if !gate() {
+                    return Err(RETIRED.into());
+                }
+                Ok(())
+            })?;
+            if let Some(target) = target {
+                verify()?;
+                target.guarded(version, true, &gate)?;
+            }
+            Ok(())
+        }
+
+        fn arm(&self, host: &HostState, index: usize, board: impl Fn() -> Option<i64>) -> Result<(), String> {
+            let cfg = &self.ticket.config;
+            self.check(host, index)?;
+            if !cfg.enable_fifo_shortcut || board() != Some(self.ticket.version) {
+                return Err(RETIRED.into());
+            }
+            let ids = infer_from_endpoint(
+                &self.order,
+                &self.order[index].id,
+                cfg.burst_gap_seconds.max(0) as u32,
+                cfg.max_queue_length.max(1) as usize,
+                true,
+            );
+            let paths = host.inner.lock().paths.clone();
+            let mut entries = Vec::with_capacity(ids.len());
+            for id in &ids {
+                let position = self.order.iter().position(|row| &row.id == id).ok_or(CHANGED)?;
+                let item = self.load(host, position)?;
+                if !eligible(&paths, &item) {
+                    return Err(CHANGED.into());
+                }
+                entries.push(self.entries[position].clone());
+            }
+            let queue = macos_fifo::Queue::from_verified(entries, Some(self.ticket.version))?;
+            let _operation = host.clipboard_operation.try_lock().ok_or(BUSY)?;
+            if board() != Some(self.ticket.version) {
+                return Err(RETIRED.into());
+            }
+            let mut inner = host.inner.lock();
+            if !self.ticket.current(&inner)
+                || !inner.qp_config.enable_fifo_shortcut
+                || ids.iter().any(|id| !visible(&inner, id))
+            {
+                return Err(RETIRED.into());
+            }
+            HostState::qp_retire_fifo_session_locked(&mut inner);
+            inner.fifo_generation = inner.fifo_generation.wrapping_add(1);
+            inner.fifo_total = ids.len() as i32;
+            inner.fifo = Some(ids);
+            inner.fifo_last_activity = Some(Instant::now());
+            inner.macos_fifo.arm(queue);
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::clipboard_payload::private_search_record;
+
+        const VERSION: i64 = (1_i64 << 32) + 9;
+
+        fn fixture() -> (tempfile::TempDir, HostState) {
+            crate::clipboard::force_headless(true);
+            let root = super::super::test_root();
+            let paths = AppPaths::from_data_root(root.path().to_owned());
+            let host = HostState::open_isolated_visual(paths, 29065).unwrap();
+            (root, host)
+        }
+
+        fn open(host: &HostState, board: i64) -> MacQuickSession {
+            host.quick_load(
+                board,
+                Arc::new(AtomicBool::new(false)),
+                Instant::now() + Duration::from_secs(30),
+                || Some(board),
+            )
+            .unwrap()
+        }
+
+        #[test]
+        fn macos_quick_session_is_bound_cancelable_and_remembers_only_the_current_selection() {
+            fn shareable<T: Send + Sync>() {}
+            shareable::<MacQuickSession>();
+            let (_root, host) = fixture();
+            let (_other, other) = fixture();
+            let items = super::super::samples(3);
+            host.store().lock().insert_clips(&items).unwrap();
+            host.inner.lock().config.mask_sensitive_text = true;
+            let cancel = Arc::new(AtomicBool::new(false));
+            assert_eq!(HostState::macos_quick_version(), None);
+            assert!(host.macos_quick_start(VERSION, cancel.clone()).is_err());
+            assert!(host
+                .quick_load(VERSION, cancel.clone(), Instant::now(), || Some(VERSION))
+                .is_err());
+            assert!(host
+                .quick_load(VERSION, cancel, Instant::now() + Duration::from_secs(1), || Some(
+                    VERSION as u32 as i64
+                ))
+                .is_err());
+            let first = open(&host, VERSION);
+            assert!(first.mask_sensitive);
+            assert!(first.claim(&other, 0, false).is_err());
+            assert!(first.claim(&host, first.rows.len(), false).is_err());
+            host.macos_quick_remember(&first, 2);
+            let second = open(&host, VERSION);
+            assert_eq!(second.selected, 2);
+            assert!(first.claim(&host, 0, false).is_err());
+            second.ticket.cancelled.store(true, Ordering::Release);
+            assert!(second.claim(&host, 2, true).is_err());
+            {
+                let mut inner = host.inner.lock();
+                inner.qp.remembered.as_mut().unwrap().at = Instant::now() - Duration::from_secs(11);
+            }
+            let third = open(&host, VERSION);
+            assert_eq!(third.selected, 0);
+            host.inner
+                .lock()
+                .deferred_hidden
+                .lock()
+                .insert(items[0].id.clone());
+            assert!(third.claim(&host, 0, true).is_err());
+            let fourth = open(&host, VERSION);
+            assert_eq!(fourth.rows.len(), 2);
+            assert!(host.macos_quick_commit(&fourth, 0, None, Instant::now()).is_err());
+            assert!(fourth.claim(&host, 0, false).is_err());
+        }
+
+        #[test]
+        fn macos_quick_publish_checks_rich_content_and_private_board_exactly_once() {
+            let (_root, host) = fixture();
+            let mut item = ClipRecord::new_text("text", "fixture");
+            item.kind = ClipKind::HtmlClipItem;
+            item.html_data = Some("<b>text</b>".into());
+            host.store().lock().insert_clip(&item, true).unwrap();
+            for mode in 0..4 {
+                let (prepared, board) = private_search_record(&item).unwrap();
+                let version = if mode == 1 { board + (1_i64 << 32) } else { board };
+                let session = open(&host, version);
+                session.claim(&host, 0, true).unwrap();
+                assert!(session.claim(&host, 0, false).is_err());
+                if mode == 2 {
+                    session.ticket.cancelled.store(true, Ordering::Release);
+                } else if mode == 3 {
+                    let mut edited = host.store().lock().get_clip(&item.id).unwrap();
+                    edited.html_data = Some("<i>text</i>".into());
+                    host.store().lock().save_clip(&edited).unwrap();
+                }
+                assert_eq!(
+                    session
+                        .publish(&host, 0, Instant::now(), prepared, &[], None)
+                        .is_ok(),
+                    mode == 0
+                );
+            }
+        }
+
+        #[test]
+        fn macos_quick_rejects_replaced_file_references_before_private_board_write() {
+            let (root, host) = fixture();
+            let path = root.path().join("attachment.txt");
+            std::fs::write(&path, b"first").unwrap();
+            let mut item = ClipRecord::new_text("", "fixture");
+            item.kind = ClipKind::FileClipItem;
+            item.file_paths = vec![path.to_string_lossy().into_owned()];
+            host.store().lock().insert_clip(&item, true).unwrap();
+            let (prepared, version) = private_search_record(&item).unwrap();
+            let session = open(&host, version);
+            let handles = macos_local_paths::pin_paths(&item.file_paths, None).unwrap();
+            session.claim(&host, 0, true).unwrap();
+            std::fs::rename(&path, root.path().join("old.txt")).unwrap();
+            std::fs::write(&path, b"replacement").unwrap();
+            assert_eq!(
+                session.publish(&host, 0, Instant::now(), prepared, &handles, None),
+                Err(CHANGED.into())
+            );
+        }
+
+        #[test]
+        fn macos_quick_arm_uses_visible_endpoint_once_without_displacing_a_queue() {
+            let (_root, host) = fixture();
+            let mut items = super::super::samples(5);
+            items[4].is_top = true;
+            host.store().lock().insert_clips(&items).unwrap();
+            host.inner.lock().qp_config.max_queue_length = 2;
+            let first = open(&host, VERSION);
+            assert!(first.can_arm);
+            host.macos_quick_remember(&first, 3);
+            first.claim(&host, 1, false).unwrap();
+            assert!(first.arm(&host, 1, || Some(9)).is_err());
+            let second = open(&host, VERSION);
+            second.claim(&host, 1, false).unwrap();
+            host.inner
+                .lock()
+                .deferred_hidden
+                .lock()
+                .insert(items[2].id.clone());
+            assert!(second.arm(&host, 1, || Some(VERSION)).is_err());
+            let last = open(&host, VERSION);
+            last.claim(&host, 1, false).unwrap();
+            last.arm(&host, 1, || Some(VERSION)).unwrap();
+            assert!(last.arm(&host, 1, || Some(VERSION)).is_err());
+            assert!(host
+                .quick_load(
+                    VERSION,
+                    Arc::new(AtomicBool::new(false)),
+                    Instant::now() + Duration::from_secs(1),
+                    || Some(VERSION)
+                )
+                .is_err());
+            let inner = host.inner.lock();
+            assert_eq!(
+                inner.fifo.as_ref().unwrap(),
+                &vec![items[3].id.clone(), items[1].id.clone()]
+            );
+            assert!(inner.macos_fifo.armed());
+            assert_eq!(inner.qp.remembered.unwrap().next_index, 3);
+        }
+
+        #[test]
+        fn macos_quick_image_reads_only_unchanged_local_managed_bytes() {
+            let (root, host) = fixture();
+            let path = host.inner.lock().paths.image_library.join("sample.png");
+            image::RgbaImage::new(2, 2).save(&path).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let mut item = ClipRecord::new_text("", "fixture");
+            item.kind = ClipKind::ImageClipItem;
+            item.image_path = Some(path.to_string_lossy().into_owned());
+            item.content_hash = crate::model::sha256_hex(&bytes);
+            host.store().lock().insert_clip(&item, true).unwrap();
+            let session = open(&host, VERSION);
+            assert!(!session.rows[0].title.contains("sample.png"));
+            assert!(host.macos_quick_image(&session, 0).is_none());
+            assert_eq!(session.image(&host, 0, || Some(VERSION)).as_ref(), Some(&bytes));
+            assert!(session.image(&host, 0, || Some(9)).is_none());
+            std::fs::write(&path, b"changed").unwrap();
+            assert!(session.image(&host, 0, || Some(VERSION)).is_none());
+            let outside = root.path().join("outside.png");
+            std::fs::write(&outside, &bytes).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(&outside, &path).unwrap();
+            assert!(session.image(&host, 0, || Some(VERSION)).is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+fn test_root() -> tempfile::TempDir {
+    let parent = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap()
+        .join(".tmp");
+    std::fs::create_dir_all(&parent).unwrap();
+    tempfile::Builder::new()
+        .prefix("macos-quick-")
+        .tempdir_in(parent)
+        .unwrap()
+}
+
+#[cfg(test)]
+fn samples(n: usize) -> Vec<ClipRecord> {
+    let now = Utc::now();
+    (0..n)
+        .map(|i| {
+            let mut item = ClipRecord::new_text(format!("row-{i}"), "fixture");
+            item.create_time = now - chrono::Duration::seconds(i as i64);
+            item
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_quick_summary_bounds_unicode_and_omits_paths_and_commands() {
+        let mut item = ClipRecord::new_text(format!("a\nb\0{}", "🎨".repeat(5000)), "/path/Sample.app");
+        item.title = Some("长".repeat(250));
+        let row = summary(&item).unwrap();
+        assert!(row.preview.starts_with("a\nb "));
+        assert_eq!(row.preview.chars().count(), 4095);
+        assert_eq!(row.title.chars().count(), 199);
+        assert_eq!(row.source, "Sample.app");
+        assert!(row.truncated);
+        item.kind = ClipKind::FileClipItem;
+        item.file_paths = vec!["/private/one".into(), "/private/two".into()];
+        let row = summary(&item).unwrap();
+        assert_eq!(row.preview, "one\ntwo");
+        assert!(!row.title.contains("private"));
+        item.kind = ClipKind::CmdClipItem;
+        assert!(summary(&item).is_none());
+        item.kind = ClipKind::HtmlClipItem;
+        item.body_text = None;
+        item.html_data = Some("<b>富文本</b>".into());
+        assert_eq!(summary(&item).unwrap().preview, "富文本");
+    }
+
+    #[test]
+    fn macos_quick_rows_filter_before_limit_and_preserve_shared_order_and_numbering() {
+        let root = test_root();
+        let db = Mutex::new(AppStore::open(&root.path().join("userdata.db")).unwrap());
+        let mut items = samples(270);
+        items[0].kind = ClipKind::ActionClipItem;
+        items[1].kind = ClipKind::CmdClipItem;
+        items[2].kind = ClipKind::StepClipItem;
+        items[4].create_time = items[5].create_time;
+        items[4].sub_index = 17;
+        for row in &mut items[9..] {
+            row.is_top = true;
+        }
+        db.lock().insert_clips(&items).unwrap();
+        let hidden = HashSet::from([items[3].id.clone()]);
+        let rows = candidates(&db, &hidden, 3, || true, |_| true).unwrap();
+        let mut expected = quick_paste::select_session_items(&items[4..], 3);
+        expected.truncate(MAX_ROWS);
+        assert_eq!(rows.len(), MAX_ROWS);
+        for (i, actual) in rows.iter().enumerate() {
+            assert_eq!(actual.order.id, expected[i].id);
+            assert_eq!(actual.row.number, quick_paste::get_display_number(&expected, i));
+            actual.entry.check(&expected[i]).unwrap();
+        }
+        assert!(candidates(&db, &hidden, 3, || false, |_| true).is_err());
+    }
+}

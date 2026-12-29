@@ -9,7 +9,7 @@
 | [宿主](../crates/cliphost-gpui/src/main.rs)与窗口 | GPUI 启用 Mac 字体后端，支持 Dock、菜单栏、会话快捷键、同一数据目录的进程锁和原生文件选择 | 在有 Metal 设备的桌面实测中文输入法、Retina、焦点、快捷键冲突与多桌面。补齐命令行二次唤起和开机启动 |
 | [历史采集](../crates/cliphost-core/src/macos_clipboard.rs)与[写回](../crates/cliphost-core/src/macos_clipboard_write.rs) | 每次启动默认暂停。开启后采集新复制的文字、HTML、RTF、单张或多张图片及文件 URL，按来源应用排除。复用 SQLite、去重和搜索，支持多选复制 | Finder、浏览器、办公软件的往返与授权变更。自动回贴需单独授权并复核目标 |
 | [截图](../crates/rustshot/src/macos_capture.rs)与[标注](../crates/rustshot/src/macos_editor.m) | 主屏复制、单屏和跨屏选区、横向与纵向滚动截图、图形、文字、序号、取色、遮盖、撤销重做、保存、复制和本机中英文 OCR 与扫码 | 实机授权、混合缩放下的跨屏拖动、连续滚动及识别质量 |
-| [连续粘贴](../crates/cliphost-core/src/macos_fifo.rs)和[设置](../crates/cliphost-gpui/src/settings_macos.rs) | 队列预览、裁剪、逐项复制或由前台应用执行粘贴，剪贴板和队列设置 | 实测系统授权、焦点切换、不同应用的菜单语义与重启后的偏好 |
+| [便捷粘贴](../crates/cliphost-core/src/macos_quick_paste.rs)、[队列](../crates/cliphost-core/src/macos_fifo.rs)和[设置](../crates/cliphost-gpui/src/settings_macos.rs) | 不抢焦点的预览、松键提交、便捷复制、记录选择记忆、队列预览和逐项粘贴 | 实测系统授权、焦点切换、不同应用的菜单语义、输入源、快捷键冲突与重启后的偏好 |
 | [聚合搜索](../crates/cliphost-gpui/src/ceabox.rs)和[结果处理](../crates/cliphost-core/src/macos_ceabox.rs) | 同时搜索本地历史和收藏，按来源筛选，复制选中记录或进入收藏夹 | 在桌面实测中文组合输入、焦点切换、长列表翻页、拖动和重复唤起 |
 | [本地图库](../crates/rustshot/src/macos_gallery.m) | 已保存或手动添加的本地媒体、缩略图、搜索、分类、星标、定位、播放、视频截帧、多选管理和图片工具 | 实测外接盘断开、文件被移动、权限变更与批量导入 |
 | [贴图](../crates/rustshot/src/macos_pin.m)与[图片工具](../crates/rustshot/src/macos_image_tools.m) | 图文贴图、识字打码、分组、平铺、恢复最近关闭的贴图、手动保存和恢复快照。图片调整、对比、拼接、分割、PDF、GIF 和批量导出 | 实测全屏应用、不同色彩空间和多屏重排后的快照恢复 |
@@ -83,6 +83,10 @@ python3 scripts/macos_dev_bundle.py --binary target/debug/cliphost-gpui --output
 - **快速保存**　单独测试框选后直接保存、编辑器 ⌥⌘S、贴图右键与普通另存为。首次保存默认使用系统“图片”目录下的 `RaiShot`，仅在明确选择时更新默认目录。核对同名递增、同目录并发保存、不可写或已移动的目录、普通截图取消不落盘和图库登记。
 
 ### 多选、贴图和录屏验收
+
+- **便捷复制与粘贴**　在没有辅助功能权限时先检查菜单便捷复制。单独开启 Option 加反引号，确认只在预览期间注册操作键。按住 Option 测试 ↑、↓、数字键、反引号、滚轮和触控板，松开时应只执行一次。按 F 只准备队列，按 Esc 或右键取消。检查快速松手、延迟加载、重按、失去焦点、快捷键冲突和工作区切换。面板会话最长 30 秒，确认没有旧窗口、原图或标题残留。
+- **时序与权限**　只在已启动的便捷粘贴手势中读取[当前修饰键状态](https://developer.apple.com/documentation/appkit/nsevent/modifierflags-swift.type.property)，不监听任意输入。观察[工作区切换和休眠](https://developer.apple.com/documentation/appkit/nsworkspace)时取消未完成操作。两个独立 AppKit 测试分别用模拟输入校验提交时机、用隐藏窗口校验深浅色和滚动。还需真实应用验证快捷键注册、授权、焦点切换和实际接收。
+- **标注多选**　在 V 编辑工具中用 Shift 选择不连续的对象。检查整组移动、键盘微调、删除、改样式、图层顺序、撤销和重做。用交叉线验证上下层颜色。检查 ⇧⌘C 和 ⇧⌘V 不读写系统剪贴板，⌘C 仍导出。遮盖后不能从画布缓存重新粘贴遮盖前的对象。
 
 - **聚合搜索**　在主程序按 ⇧⌘F 或启用本次全局快捷键后按 ⌥⌘B。模拟快捷键冲突，确认历史、截图和贴图快捷键仍可用。按 ⌘1/2/3 和 Tab 切换来源，检查中文拼音搜索、组合输入、敏感文字、选中查询文本后的 ⌘C 以及固定窗口。验证[按下鼠标拖动标题栏](https://developer.apple.com/documentation/appkit/nswindow/performdrag%28with%3A%29)时不覆盖输入框选区。替换相同摘要的富文本、更换文件、重新复制或隐藏窗口后旧请求不得写入。收藏夹打开收藏页，文件和链接只复制。
 - **恢复一张贴图**　分别单独关闭图片和文字，检查分组、隐藏和穿透。只恢复最近关闭的一张，重复恢复、显式清除、关闭全部、退出、取消或撤销打码后均不能取回旧图。检查容量不足和恢复失败时不丢失桌面。清除最近关闭记录不删除已保存的快照。

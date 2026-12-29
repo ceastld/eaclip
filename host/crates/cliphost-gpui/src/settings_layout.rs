@@ -95,8 +95,6 @@ pub(super) fn section(page: &str, key: &str) -> Option<&'static Section> {
 }
 
 pub(super) fn page_label(id: &str) -> Option<&'static str> {
-    #[cfg(target_os = "macos")]
-    if id == "quickPaste" { return Some(tr("连续粘贴", "Sequential paste")); }
     #[cfg(all(windows, feature = "fusion"))]
     if id == "trigger" { return Some(tr("动作与触发", "Actions & triggers")); }
     let labels = layout()

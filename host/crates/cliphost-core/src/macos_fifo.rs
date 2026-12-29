@@ -15,7 +15,7 @@ pub(super) struct Entry {
 }
 
 impl Entry {
-    fn new(record: &ClipRecord) -> Result<Self, String> {
+    pub(super) fn new(record: &ClipRecord) -> Result<Self, String> {
         if record.id.is_empty()
             || !matches!(
                 record.kind,
@@ -39,7 +39,7 @@ impl Entry {
         })
     }
 
-    fn check(&self, record: &ClipRecord) -> Result<(), String> {
+    pub(super) fn check(&self, record: &ClipRecord) -> Result<(), String> {
         if &Self::new(record)? == self {
             Ok(())
         } else {
@@ -59,6 +59,14 @@ fn final_press_check<T>(state: &host_lock::HostLock<T>, current: impl FnOnce(&T)
     state.try_lock().is_some_and(|inner| current(&inner))
 }
 
+// A deferred clear hides rows immediately, ahead of the database delete.
+// This check also runs in the AX callback and must never wait for a lock.
+#[cfg(target_os = "macos")]
+pub(super) fn visible(inner: &HostInner, id: &str) -> bool {
+    !inner.pending_clear.as_ref().is_some_and(|clear| clear.ids.iter().any(|v| v == id))
+        && inner.deferred_hidden.try_lock().is_some_and(|hidden| !hidden.contains(id))
+}
+
 pub(super) struct Queue {
     entries: Vec<Entry>,
     consumed: usize,
@@ -76,9 +84,6 @@ impl Queue {
         items: &[ClipRecord],
         version: Option<i64>,
     ) -> Result<Self, String> {
-        if !cfg!(test) && version.is_none() {
-            return Err(RETIRED.into());
-        }
         if items.is_empty()
             || items.len() > crate::fifo::MAX_MAX_QUEUE_LENGTH
             || items.len() > preview.len()
@@ -89,8 +94,18 @@ impl Queue {
         for (entry, item) in entries.iter().zip(items) {
             entry.check(item)?;
         }
+        Self::from_verified(entries.to_vec(), version)
+    }
+
+    pub(super) fn from_verified(entries: Vec<Entry>, version: Option<i64>) -> Result<Self, String> {
+        if entries.is_empty()
+            || entries.len() > crate::fifo::MAX_MAX_QUEUE_LENGTH
+            || (!cfg!(test) && version.is_none())
+        {
+            return Err(RETIRED.into());
+        }
         Ok(Self {
-            entries: entries.to_vec(),
+            entries,
             consumed: 0,
             token: fresh_token(),
             version,
@@ -184,13 +199,13 @@ mod native {
     fn target_result(code: i32) -> Result<(), String> {
         match code {
             0 => Ok(()),
-            1 => Err("粘贴需要在系统设置中允许辅助功能。也可以从菜单栏选择“复制下一项”。".into()),
+            1 => Err("粘贴需要在系统设置中允许辅助功能。也可以仅复制并手动粘贴。".into()),
             2 => Err("请先点选其他应用里的目标输入框。".into()),
             3 => Err("目标应用、窗口或输入位置已变化，已停止粘贴。".into()),
-            4 => Err("无法确认目标可粘贴。请使用“复制下一项”并手动粘贴。".into()),
+            4 => Err("无法确认目标可粘贴。请仅复制并手动粘贴。".into()),
             5 => Err("剪贴板已变化，未发送粘贴。".into()),
-            7 => Err(RETIRED.into()),
-            _ => Err("应用未确认粘贴，队列未前进。请先核对目标内容。".into()),
+            7 => Err("粘贴操作已失效，请重新选择。".into()),
+            _ => Err("应用未确认粘贴。请先核对目标内容。".into()),
         }
     }
 
@@ -206,7 +221,7 @@ mod native {
         pub unsafe fn from_raw(handle: *mut c_void) -> Self {
             Self(handle)
         }
-        fn begin(&self) -> Result<(), String> {
+        pub(in crate::host) fn begin(&self) -> Result<(), String> {
             target_result(unsafe { eaclip_queue_begin(self.0) })
         }
         fn check(
@@ -216,35 +231,34 @@ mod native {
             step: &Step,
             host: &HostState,
         ) -> Result<(), String> {
-            struct Gate<'a> {
-                step: &'a Step,
-                host: &'a HostState,
-                press: bool,
-            }
-            extern "C" fn current(context: *const c_void) -> bool {
+            self.guarded(version, press, &|| {
+                if press {
+                    final_press_check(host.inner.as_ref(), |inner| step.matches(inner))
+                } else {
+                    step.current(host).is_ok()
+                }
+            })
+        }
+
+        pub(in crate::host) fn guarded<F: Fn() -> bool>(
+            &self,
+            version: i64,
+            press: bool,
+            check: &F,
+        ) -> Result<(), String> {
+            extern "C" fn current<F: Fn() -> bool>(context: *const c_void) -> bool {
                 // Synchronous and only after the last blocking accessibility
                 // query. Never hold the host lock across the target action.
-                let gate = unsafe { &*context.cast::<Gate<'_>>() };
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if gate.press {
-                        final_press_check(gate.host.inner.as_ref(), |inner| {
-                            gate.step.matches(inner)
-                        })
-                    } else {
-                        // The preparation pass still has a full recheck ahead.
-                        gate.step.current(gate.host).is_ok()
-                    }
-                }))
-                .unwrap_or(false)
+                let verify = unsafe { &*context.cast::<F>() };
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(verify)).unwrap_or(false)
             }
-            let guard = Gate { step, host, press };
             target_result(unsafe {
                 eaclip_queue_execute(
                     self.0,
                     version,
                     press,
-                    current,
-                    std::ptr::from_ref(&guard).cast(),
+                    current::<F>,
+                    std::ptr::from_ref(check).cast(),
                 )
             })
         }
@@ -276,6 +290,7 @@ mod native {
         fn matches(&self, inner: &HostInner) -> bool {
             Instant::now() < self.deadline
                 && inner.fifo_generation == self.generation
+                && visible(inner, &self.entry.id)
                 && inner.macos_fifo.current.as_ref().is_some_and(|q| {
                     q.token == self.token
                         && q.busy
