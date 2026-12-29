@@ -3708,6 +3708,15 @@ mod tests {
         assert_eq!(custom.host_icon_with(&icons), "fa:Solid_Heart");
     }
 
+    fn connected_bookmarks() -> BookmarkNode {
+        parse_extension_tree(&json!([{
+            "id": "0",
+            "children": [{ "id": "1", "title": "书签栏", "children": [
+                { "id": "2", "title": "Example", "url": "https://example.com" }
+            ] }]
+        }]), Some("test-profile")).unwrap()
+    }
+
     #[test]
     fn favor_root_match_configs_and_save_as_match_csharp() {
         let mut menu_cfg = MenuGlobalSettings::default();
@@ -3722,13 +3731,23 @@ mod tests {
         let mut ctx = MenuBuildContext {
             menu_cfg: menu_cfg.clone(),
             favors: favors.clone(),
-            bookmarks: None,
+            bookmark_error: Some(BookmarkError::ConnectorOffline),
             ..MenuBuildContext::default()
         };
+        let (offline, _, _) = favor_root(&ctx);
+        let setup = offline.iter().find(|n| n.role.as_deref() == Some("bookmark-setup")).unwrap();
+        assert_eq!(setup.invoke_mode, "Invoke");
+        assert_eq!(setup.description, BookmarkError::ConnectorOffline.message());
+        assert!(!offline.iter().any(|n| n.role.as_deref() == Some("bookmark")));
+
+        ctx.bookmark_error = None;
+        ctx.bookmarks = Some(connected_bookmarks());
         let (items, _, _) = favor_root(&ctx);
         let roles: Vec<&str> = items.iter().filter_map(|n| n.role.as_deref()).collect();
         assert_eq!(roles[0], "favor-add");
-        assert!(roles.contains(&"bookmark"));
+        let root = items.iter().find(|n| n.role.as_deref() == Some("bookmark")).unwrap();
+        assert!(root.has_children);
+        assert_eq!(root.invoke_mode, "None");
         assert!(roles.contains(&"favor"));
         assert!(!roles.contains(&"favor-folder"));
         assert_eq!(
@@ -4065,6 +4084,7 @@ mod tests {
     #[test]
     fn quicker_json_template_metadata_expands_but_parameters_keep_the_action() {
         let folder = rec("home", None, true, "首页", &["action"]);
+        let bookmarks = connected_bookmarks();
         let mut action = rec("action", Some("home"), false, "模板收藏", &[]);
         action.kind = ClipKind::ActionClipItem;
         for key in ["TemplateId", "sharedActionId"] {
@@ -4079,9 +4099,20 @@ mod tests {
                 action.body_text = Some(json!({"Id":"local-action-id", key:template}).to_string());
                 for (parameter, expected) in [("", role), (" ", "favor")] {
                     action.execute_param = parameter.into();
-                    let ctx = MenuBuildContext {favors:vec![folder.clone(), action.clone()], ..MenuBuildContext::default()};
+                    let mut ctx = MenuBuildContext {
+                        favors: vec![folder.clone(), action.clone()],
+                        bookmarks: Some(bookmarks.clone()),
+                        ..MenuBuildContext::default()
+                    };
                     let (nodes, _) = favor_children_of(&ctx.favors, "home", &ctx);
                     assert_eq!(nodes[0].role.as_deref(), Some(expected), "{key}: {template} / {parameter:?}");
+                    if template == crate::quicker_action::MENU_BOOKMARKS {
+                        ctx.bookmarks = None;
+                        ctx.bookmark_error = Some(BookmarkError::ConnectorOffline);
+                        let (offline, _) = favor_children_of(&ctx.favors, "home", &ctx);
+                        let role = if parameter.is_empty() { "bookmark-setup" } else { "favor" };
+                        assert_eq!(offline[0].role.as_deref(), Some(role), "{key} / {parameter:?}");
+                    }
                 }
             }
         }

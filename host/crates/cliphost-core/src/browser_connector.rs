@@ -171,26 +171,32 @@ mod tests {
     async fn broker_is_shared_and_exits_when_the_last_owner_is_gone() {
         let pipe = format!(r"\\.\pipe\eaclip-bookmark-test-{}", uuid::Uuid::new_v4());
         let owner = Arc::new(Connector::default());
+        let other = owner.clone();
         let (one, two) = tokio::join!(
             owner.start_and_connect(&pipe, None),
-            owner.start_and_connect(&pipe, None),
+            other.start_and_connect(&pipe, None),
         );
         assert_eq!(
             one.unwrap().profiles().await.unwrap(),
             serde_json::json!([])
         );
+        drop(owner);
         assert_eq!(
             two.unwrap().profiles().await.unwrap(),
             serde_json::json!([])
         );
-        drop(owner);
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while omnitrigger_browser::platform::connect(&pipe).await.is_ok() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
+        // A client probe can create another connection during shutdown and
+        // retry a busy pipe for the entire timeout. Require exclusive reuse.
+        assert!(omnitrigger_browser::platform::create(&pipe, true).is_err());
+        drop(other);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while let Err(error) = omnitrigger_browser::platform::create(&pipe, true) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "broker did not release pipe: {error}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[test]
