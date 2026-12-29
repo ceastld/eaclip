@@ -7,6 +7,7 @@
 #import <Vision/Vision.h>
 #import "macos_quick_save.h"
 #import "macos_selection.h"
+#import "macos_editor_arrow.h"
 #import "macos_watermark.h"
 #include <stdbool.h>
 #include <stdlib.h>
@@ -40,7 +41,7 @@ typedef NS_ENUM(NSInteger, RSETool) {
     RSESelect, RSEPolygon, RSERegions, RSEEdit, RSEPen, RSEHighlight, RSELine, RSEArrow, RSEBox, RSEOval, RSEText,
     RSENumber, RSEMosaic, RSECover, RSELocalFill, RSEPicker, RSEColour, RSEWeight, RSEUndo, RSERedo,
     RSERecognize, RSECode, RSEScroll, RSEMovie, RSEPin, RSESave, RSEQuickSave, RSECopy, RSECancel,
-    RSEApplyPin, RSEObjects, RSEWatermark, RSESpotlight, RSELens, RSEEffect, RSEStitch
+    RSEApplyPin, RSEObjects, RSEWatermark, RSESpotlight, RSELens, RSEEffect, RSEStitch, RSEArrowStyle
 };
 typedef NS_ENUM(NSInteger, RSEObjectAction) {
     RSEObjectCopy, RSEObjectPaste, RSEObjectDuplicate, RSEObjectRaise, RSEObjectLower,
@@ -105,6 +106,9 @@ static void rseOutline(void *context, double x, double y, double w, double h) {
 @property RSETool tool;
 @property CGPoint start, end, offset;
 @property CGFloat weight;
+@property RSEArrowKind arrowKind;
+@property BOOL dashed;
+@property CGPoint bend; // midpoint displacement from the chord, in image pixels
 @property NSUInteger level; // lens magnification or shared spotlight dimming percent
 @property(strong) NSColor *colour;
 @property(strong) NSMutableArray<NSValue *> *path;
@@ -125,6 +129,9 @@ static void rseOutline(void *context, double x, double y, double w, double h) {
     m.end = self.end;
     m.offset = self.offset;
     m.weight = self.weight;
+    m.arrowKind = self.arrowKind;
+    m.dashed = self.dashed;
+    m.bend = self.bend;
     m.level = self.level;
     m.colour = self.colour;
     m.path = self.path;
@@ -305,16 +312,19 @@ static CGRect rseBadge(CGPoint center, NSSize size) {
     return CGRectMake(center.x-radius, center.y-radius, 2*radius, 2*radius);
 }
 
-static CGPathRef rseCreateHead(RSEMark *m) {
-    CGPoint a = m.start, b = m.end;
-    CGFloat angle = atan2(b.y - a.y, b.x - a.x);
-    CGFloat length = MIN(hypot(b.y - a.y, b.x - a.x), m.weight * 5);
-    CGMutablePathRef head = CGPathCreateMutable();
-    CGPathMoveToPoint(head, NULL, b.x, b.y);
-    CGPathAddLineToPoint(head, NULL, b.x - length*cos(angle+.48), b.y - length*sin(angle+.48));
-    CGPathAddLineToPoint(head, NULL, b.x - length*cos(angle-.48), b.y - length*sin(angle-.48));
-    CGPathCloseSubpath(head);
-    return head;
+static BOOL rseArrowTool(RSETool tool) {
+    return tool == RSEArrow || tool == RSELine;
+}
+enum { RSEASolid = RSEADart+1, RSEADashed, RSEAStraighten };
+static RSEArrowKind rseKind(RSEMark *m) {
+    return m.tool == RSELine ? RSEALine : m.arrowKind;
+}
+static RSEArrowPaths rseArrowPaths(RSEMark *m) {
+    return rseaPaths((RSEAxis){m.start,m.end,m.bend},rseKind(m),m.weight);
+}
+static CGPoint rseArrowHandle(RSEMark *m) {
+    CGPoint mid = rseaAt((RSEAxis){m.start,m.end,m.bend},.5);
+    return rseaAdd(mid,m.offset,1);
 }
 
 static CGFloat rseInkWidth(RSEMark *m) {
@@ -327,15 +337,15 @@ static CGRect rseInkBounds(RSEMark *m) {
         box = (CGRect){m.start,rseTextLayout(m,nil)};
     } else if (m.tool == RSENumber) {
         box = rseBadge(m.start,[m.label sizeWithAttributes:rseLabelStyle(m)]);
+    } else if (rseArrowTool(m.tool)) {
+        RSEArrowPaths paths = rseArrowPaths(m);
+        CGRect ink = rseaBounds(paths,m.weight);
+        rseaRelease(paths);
+        if (!CGRectIsNull(ink)) box = ink;
     } else {
         for (NSValue *v in m.path) box = CGRectUnion(box,(CGRect){v.pointValue,CGSizeZero});
         CGFloat pad = rseInkWidth(m)/2;
         box = CGRectInset(box,-pad,-pad);
-        if (m.tool == RSEArrow) {
-            CGPathRef head = rseCreateHead(m);
-            box = CGRectUnion(box,CGPathGetBoundingBox(head));
-            CGPathRelease(head);
-        }
     }
     return CGRectOffset(box,m.offset.x,m.offset.y);
 }
@@ -380,11 +390,11 @@ static BOOL rseHit(RSEMark *m, CGPoint p, CGFloat tolerance) {
         CGPathRelease(ellipse);
         return hit;
     }
-    if (m.tool == RSEArrow) {
-        CGPathRef head = rseCreateHead(m);
-        BOOL hit = CGPathContainsPoint(head,NULL,p,false);
-        CGPathRelease(head);
-        if (hit) return YES;
+    if (rseArrowTool(m.tool)) {
+        RSEArrowPaths paths = rseArrowPaths(m);
+        BOOL hit = rseaHit(paths,p,m.weight,tolerance);
+        rseaRelease(paths);
+        return hit;
     }
     CGPoint a = m.start;
     for (NSValue *v in m.path) {
@@ -547,17 +557,12 @@ static void rseMark(CGContextRef c, RSEMark *m) {
             CGContextStrokePath(c);
             break;
         case RSELine:
-        case RSEArrow:
-            CGContextMoveToPoint(c, a.x, a.y);
-            CGContextAddLineToPoint(c, b.x, b.y);
-            CGContextStrokePath(c);
-            if (m.tool == RSEArrow) {
-                CGPathRef head = rseCreateHead(m);
-                CGContextAddPath(c, head);
-                CGPathRelease(head);
-                CGContextFillPath(c);
-            }
+        case RSEArrow: {
+            RSEArrowPaths paths = rseArrowPaths(m);
+            rseaDraw(c,paths,m.weight,m.dashed);
+            rseaRelease(paths);
             break;
+        }
         case RSENumber:
         case RSEText: {
             NSDictionary *attrs = nil;
@@ -1146,6 +1151,8 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 @property(strong) NSMutableArray<RSEChange *> *history, *undone;
 @property(readonly) RSEMark *picked;
 @property BOOL editingDrag;
+@property BOOL bending, dashed;
+@property RSEArrowKind arrowKind;
 @property(strong) RSEMark *draft;
 @property NSPoint draftPointer;
 @property(strong) NSView *bar;
@@ -1174,6 +1181,8 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 - (void)configure;
 - (void)refresh;
 - (BOOL)finishShape;
+- (BOOL)canStyleArrows;
+- (BOOL)containsSelectedPoint:(NSPoint)point;
 @end
 
 // Only one editor can be active, including during save sheets.
@@ -1403,8 +1412,8 @@ static BOOL rseCopyString(NSString *text) {
         @[@"cursorarrow", @"编辑", @"编辑标注 V · ⇧ 点选多个，拖动或方向键移动，双击改文字，Delete 删除"],
         @[@"pencil", @"画笔", @"画笔 · 按住 ⇧ 起笔画直线（22.5° 吸附）"],
         @[@"highlighter", @"荧光", @"荧光笔 H · 按住 ⇧ 起笔画直线（45° 吸附）"],
-        @[@"line.diagonal", @"直线", @"直线 · ⇧ 吸附到 45° 的倍数"],
-        @[@"arrow.up.right", @"箭头", @"箭头 · ⇧ 吸附到 45° 的倍数"],
+        @[@"line.diagonal", @"直线", @"直线 · 在线型中切换虚实，⇧ 吸附到 45° 的倍数"],
+        @[@"arrow.up.right", @"箭头", @"箭头 · 在线型中切换箭头，⇧ 吸附到 45° 的倍数"],
         @[@"rectangle", @"方框", @"矩形 · ⇧ 画正方形"], @[@"circle", @"圆形", @"椭圆 · ⇧ 画正圆"],
         @[@"textformat", @"文字", @"文字 X · ⇧↩ 换行，V 双击修改文字、字号和样式"], @[@"1.circle", @"序号", @"连续编号 N"],
         @[@"square.grid.3x3.fill", @"马赛克", @"马赛克 M · ⇧ 画正方形（隐私内容请用实心遮盖）"],
@@ -1426,7 +1435,8 @@ static BOOL rseCopyString(NSString *text) {
         @[@"scope", @"聚光", @"聚光灯 S · 框选要突出的区域，可连续添加。⇧ 画正方形"],
         @[@"plus.magnifyingglass", @"放大", @"局部放大 Z · 拖出放大框，⇧ 画正方形，移动后放大新位置"],
         @[@"", @"强度", @"调整聚光灯暗度或局部放大倍数"],
-        @[@"", @"拼接并编辑", @"在拼接后的画面上继续标注 ⌘J"]
+        @[@"", @"拼接并编辑", @"在拼接后的画面上继续标注 ⌘J"],
+        @[@"", @"线型", @"设置直线和箭头样式、虚实或拉直曲线，可批量修改选中的线条"]
     ];
     NSInteger i = 0;
     for (NSArray *entry in actions) {
@@ -1447,7 +1457,9 @@ static BOOL rseCopyString(NSString *text) {
         if (button.tag == RSESpotlight || button.tag == RSELens || button.tag == RSEEffect) {
             NSInteger tag = button.tag == RSESpotlight ? RSEOval : button.tag == RSELens ? RSESpotlight : RSELens;
             [self.bar addSubview:button positioned:NSWindowAbove relativeTo:[self.bar viewWithTag:tag]];
-        } else if (button.tag == RSEWatermark)
+        } else if (button.tag == RSEArrowStyle)
+            [self.bar addSubview:button positioned:NSWindowAbove relativeTo:[self.bar viewWithTag:RSEArrow]];
+        else if (button.tag == RSEWatermark)
             [self.bar addSubview:button positioned:NSWindowAbove relativeTo:[self.bar viewWithTag:RSEText]];
         else if (button.tag == RSEObjects)
             [self.bar addSubview:button positioned:NSWindowAbove relativeTo:self.bar.subviews[RSEEdit]];
@@ -1508,6 +1520,7 @@ static BOOL rseCopyString(NSString *text) {
         button.enabled = !self.working && (i == RSECancel || i == RSESelect || valid || i == RSEUndo || i == RSERedo);
         if (i == RSEPolygon || i == RSERegions) button.enabled = !self.working && !self.quickOptions;
         if (i == RSELocalFill) button.enabled &= !self.shape;
+        if (i == RSEArrowStyle) button.enabled &= self.canStyleArrows;
         if (i == RSEEffect) {
             RSETool effect = self.effectTool;
             button.enabled &= effect != RSESelect && !self.editingDrag && !self.selecting && !self.draft;
@@ -1587,6 +1600,10 @@ static BOOL rseCopyString(NSString *text) {
             self.shape ? (double)self.shape.info.outputHeight : NSHeight(self.selection)];
     if (valid && !draft && self.tool == RSEText)
         self.hint.stringValue = @"点击放置文字    ⇧↩ 换行    ↩ 确认    V 双击修改文字和样式";
+    if (valid && !draft && rseArrowTool(self.tool))
+        self.hint.stringValue = @"线型切换箭头或虚实    ⇧ 吸附角度    V 选中后拖动中点弯曲";
+    if (valid && !draft && self.picks.count == 1 && rseArrowTool(self.picked.tool))
+        self.hint.stringValue = @"拖中点弯曲    拖线身移动    线型切换箭头、虚实或拉直    ⇧ 点选多个    Esc 取消";
     if (valid && !draft && self.effectTool == RSESpotlight)
         self.hint.stringValue = @"聚光灯 S    可连续框选    点击百分比调暗度    V 移动或删除    ⇧ 画正方形";
     if (valid && !draft && self.effectTool == RSELens)
@@ -1606,6 +1623,11 @@ static BOOL rseCopyString(NSString *text) {
             NSWidth(self.selection),NSHeight(self.selection)] : @"拼接成品    拖选范围或 ⌘A 全选    ⌘J 返回原图";
     self.needsLayout = YES;
     self.needsDisplay = YES;
+}
+- (BOOL)showBendHandle:(RSEMark *)mark {
+    if (self.picks.count != 1 || !rseArrowTool(mark.tool)) return NO;
+    CGPoint p = rseArrowHandle(mark);
+    return [self containsSelectedPoint:p] && !rseTouchesMask(CGRectMake(p.x-.5,p.y-.5,1,1),self.marks,nil);
 }
 - (void)drawRect:(NSRect)dirty {
     [[NSColor colorWithWhite:.09 alpha:1] setFill];
@@ -1661,6 +1683,15 @@ static BOOL rseCopyString(NSString *text) {
         CGContextSetLineDash(c,0,dash,2);
         CGContextSetStrokeColorWithColor(c,NSColor.blackColor.CGColor);
         CGContextStrokeRect(c,box);
+        if ([self showBendHandle:mark]) {
+            CGPoint p = rseArrowHandle(mark);
+            CGRect handle = CGRectMake(p.x-5*unit,p.y-5*unit,10*unit,10*unit);
+            CGContextSetLineDash(c,0,NULL,0);
+            CGContextSetFillColorWithColor(c,NSColor.systemTealColor.CGColor);
+            CGContextSetStrokeColorWithColor(c,NSColor.whiteColor.CGColor);
+            CGContextFillEllipseInRect(c,handle);
+            CGContextStrokeEllipseInRect(c,handle);
+        }
     }
     CGContextRestoreGState(c);
     if (shape) return;
@@ -1782,6 +1813,85 @@ static BOOL rseCopyString(NSString *text) {
 }
 - (void)replacePicks:(NSArray<RSEMark *> *)next {
     [self updateMarks:rseReplacing(self.marks,self.picks,next) picks:next];
+}
+- (BOOL)canStyleArrows {
+    if (self.working || self.saving || self.scrolling || self.editingDrag || self.selecting ||
+        self.shapeDraft || self.draft || self.window.attachedSheet || NSIsEmptyRect(self.selection)) return NO;
+    if (self.tool == RSEEdit) {
+        for (RSEMark *m in self.picks) if (rseArrowTool(m.tool)) return YES;
+        return NO;
+    }
+    return rseArrowTool(self.tool);
+}
+- (void)chooseArrow:(NSMenuItem *)item {
+    if (!item.enabled || !self.canStyleArrows) return;
+    NSInteger action = item.tag;
+    if (action < RSEAClassic || action > RSEAStraighten) return;
+    if (!self.picks.count) {
+        if (![item.representedObject isEqual:@(self.tool)] || action == RSEAStraighten) return;
+        if (action <= RSEADart) {
+            self.tool = action == RSEALine ? RSELine : RSEArrow;
+            if (self.tool == RSEArrow) self.arrowKind = action;
+            if (action == RSEADart) self.dashed = NO;
+            [self.window invalidateCursorRectsForView:self];
+        } else if (self.tool == RSELine || self.arrowKind != RSEADart) self.dashed = action == RSEADashed;
+        [self refresh];
+        return;
+    }
+    // A stale menu cannot style a different selection. Non-line marks in a
+    // group retain their identity and layer position. One command undoes all.
+    if (item.representedObject != self.picks) return;
+    NSMutableArray<RSEMark *> *next = [self.picks mutableCopy];
+    for (NSUInteger i=0; i<next.count; ++i) {
+        RSEMark *m = self.picks[i];
+        if (!rseArrowTool(m.tool)) continue;
+        RSEMark *copy = [m copy];
+        if (action == RSEAStraighten) copy.bend = CGPointZero;
+        else if (action <= RSEADart) {
+            copy.tool = action == RSEALine ? RSELine : RSEArrow;
+            copy.arrowKind = action;
+            if (action == RSEADart) copy.dashed = NO;
+        } else if (rseKind(m) != RSEADart) copy.dashed = action == RSEADashed;
+        if (rseKind(copy) != rseKind(m) || copy.dashed != m.dashed || !CGPointEqualToPoint(copy.bend,m.bend))
+            next[i] = copy;
+    }
+    [self replacePicks:next];
+}
+- (NSMenu *)arrowMenu {
+    NSMenu *menu = [NSMenu new];
+    menu.autoenablesItems = NO;
+    NSUInteger counts[RSEAStraighten+1] = {0};
+    NSUInteger total = 0;
+    for (RSEMark *m in self.picks) {
+        if (!rseArrowTool(m.tool)) continue;
+        total++;
+        counts[rseKind(m)]++;
+        counts[m.dashed ? RSEADashed : RSEASolid]++;
+        if (!CGPointEqualToPoint(m.bend,CGPointZero)) counts[RSEAStraighten]++;
+    }
+    if (!total && rseArrowTool(self.tool)) {
+        RSEArrowKind kind = self.tool == RSELine ? RSEALine : self.arrowKind;
+        total = 1;
+        counts[kind]++;
+        counts[self.dashed && kind != RSEADart ? RSEADashed : RSEASolid]++;
+    }
+    NSArray *names = @[@"原版箭头（默认）",@"线段（无箭头）",@"单箭头",@"双箭头",@"实心箭头",
+                       @"实心双箭头",@"尖尾箭头",@"实线",@"虚线",@"恢复直线"];
+    for (NSInteger i=0; i<=RSEAStraighten; ++i) {
+        if (i == RSEASolid || i == RSEAStraighten) [menu addItem:NSMenuItem.separatorItem];
+        NSMenuItem *item = [menu addItemWithTitle:names[i] action:@selector(chooseArrow:) keyEquivalent:@""];
+        item.target = self;
+        item.tag = i;
+        item.representedObject = self.picks.count ? (id)self.picks : @(self.tool);
+        item.enabled = self.canStyleArrows;
+        if (i == RSEAStraighten) item.enabled &= counts[i] > 0;
+        else if (counts[i]) item.state = counts[i] == total ? NSControlStateValueOn : NSControlStateValueMixed;
+        if (i == RSEADashed && counts[RSEADart]) {
+            item.enabled &= counts[RSEADart] < total;
+            item.title = @"虚线（尖尾除外）";
+        }
+    }
+    return menu;
 }
 - (void)chooseLevel:(NSMenuItem *)sender {
     RSETool tool = self.effectTool;
@@ -2234,6 +2344,15 @@ static BOOL rseCopyString(NSString *text) {
     if (editing) [form.input selectAll:nil];
 }
 - (void)pickAt:(NSPoint)p doubleClick:(BOOL)twice toggle:(BOOL)toggle {
+    self.bending = !toggle && [self showBendHandle:self.picked] &&
+        rseaDist(p,rseArrowHandle(self.picked))*self.scale <= 7 &&
+        [self containsSelectedPoint:p] && !rseTouchesMask(CGRectMake(p.x-.5,p.y-.5,1,1),self.marks,nil);
+    if (self.bending) {
+        self.anchor = p;
+        self.editingDrag = YES;
+        [self refresh];
+        return;
+    }
     RSEMark *hit = [self containsSelectedPoint:p] ? rsePick(self.marks,p,4/self.scale) : nil;
     BOOL text = !toggle && twice && hit.tool == RSEText;
     if (toggle) {
@@ -2256,13 +2375,23 @@ static BOOL rseCopyString(NSString *text) {
 - (void)dragPickTo:(NSPoint)p {
     CGFloat dx = p.x-self.anchor.x, dy = p.y-self.anchor.y;
     if (hypot(dx,dy)*self.scale < 2 && !self.preview) return;
-    self.preview = rseMoved(self.picks,self.selection,round(dx),round(dy));
+    if (self.bending) {
+        RSEMark *mark = self.picked;
+        CGPoint mid = rseArrowHandle(mark);
+        NSRect crop = self.selection;
+        NSPoint next = NSMakePoint(MAX(NSMinX(crop),MIN(NSMaxX(crop)-.5,mid.x+round(dx))),
+                                   MAX(NSMinY(crop),MIN(NSMaxY(crop)-.5,mid.y+round(dy))));
+        RSEMark *copy = [mark copy];
+        copy.bend = CGPointMake(mark.bend.x+next.x-mid.x,mark.bend.y+next.y-mid.y);
+        self.preview = CGPointEqualToPoint(mark.bend,copy.bend) ? nil : @[copy];
+    } else self.preview = rseMoved(self.picks,self.selection,round(dx),round(dy));
     self.needsDisplay = YES;
 }
 - (void)finishDrag:(BOOL)commit {
     NSArray *next = self.preview;
     self.preview = nil;
     self.editingDrag = NO;
+    self.bending = NO;
     if (commit && next) [self replacePicks:next];
     else [self refresh];
 }
@@ -2284,6 +2413,10 @@ static BOOL rseCopyString(NSString *text) {
     self.moving = NSPointInRect(p,s) && !NSEqualRects(s,self.full);
 }
 - (void)beginMark:(RSEMark *)mark shift:(BOOL)shift {
+    if (rseArrowTool(mark.tool)) {
+        mark.arrowKind = mark.tool == RSELine ? RSEALine : self.arrowKind;
+        mark.dashed = self.dashed && mark.arrowKind != RSEADart;
+    }
     if (mark.tool == RSESpotlight || mark.tool == RSELens)
         mark.level = [self levelFor:mark.tool];
     // Freehand and straight strokes are different gestures. Choose once on
@@ -2448,6 +2581,11 @@ static BOOL rseCopyString(NSString *text) {
         [self finishSelection];
         if (self.working) return;
     } else {
+        if (rseArrowTool(self.draft.tool) && rseaDist(self.draft.start,self.draft.end) < 1) {
+            self.draft = nil;
+            [self refresh];
+            return;
+        }
         if (self.draft.tool == RSELocalFill) {
             [self fillArea:rseBounds(self.draft)];
             return;
@@ -2865,6 +3003,10 @@ static BOOL rseCopyString(NSString *text) {
     return menu;
 }
 - (void)press:(NSButton *)sender {
+    if (sender.tag == RSEArrowStyle) {
+        if (sender.enabled) [self.arrowMenu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
+        return;
+    }
     if (sender.tag == RSEEffect) {
         if (sender.enabled) [self.effectMenu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
         return;
@@ -3860,6 +4002,136 @@ static NSData *rseWatermarkPixels(id source, CGRect crop, NSArray *marks, RSWate
     return data.length == crop.size.width*crop.size.height*4 ? data : nil;
 }
 
+// Nonzero crop origin, original image coordinates and a white source. Sample
+// the actual composited pixels, independently of hit geometry and toolbar state.
+static BOOL rseArrowSample(NSData *pixels, NSUInteger x, NSUInteger y, BOOL black) {
+    if (pixels.length != 384*216*4 || x < 32 || x >= 416 || y < 18 || y >= 234) return NO;
+    const uint8_t *p = (const uint8_t *)pixels.bytes+4*((y-18)*384+x-32);
+    return p[3] == 255 && (black ? p[0] < 70 : p[0] > 245);
+}
+static int rseSmokeArrows(id source) {
+    RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,880,620)];
+    v.source = source;
+    [v configure];
+    v.selection = NSMakeRect(32,18,384,216);
+    [v refresh];
+    [v layoutSubtreeIfNeeded];
+    NSButton *style = (NSButton *)[v.bar viewWithTag:RSEArrowStyle];
+    if (!style.enabled || v.tool != RSEArrow ||
+        [v.arrowMenu itemWithTag:RSEAClassic].state != NSControlStateValueOn) return 190;
+    RSEMark *mark = nil;
+    for (NSInteger kind=RSEAClassic; kind<=RSEADart; ++kind) {
+        NSMenuItem *item = [v.arrowMenu itemWithTag:kind];
+        if (!item.enabled) return 191;
+        [v chooseArrow:item];
+        mark = [RSEMark new];
+        mark.tool = v.tool;
+        mark.weight = 4;
+        mark.colour = NSColor.blackColor;
+        mark.start = mark.end = NSMakePoint(72,90);
+        [v beginMark:mark shift:NO];
+        [v dragMarkTo:NSMakePoint(272,90) shift:NO];
+        v.draft = nil;
+        if (rseKind(mark) != kind || mark.dashed || v.history.count) return 192;
+        NSData *pixels = rseWatermarkPixels(source,v.selection,@[mark],nil);
+        if (!rseArrowSample(pixels,200,90,YES)) return 193;
+        BOOL open = kind == RSEASingle || kind == RSEADouble;
+        BOOL both = kind == RSEADouble || kind == RSEAFilledDouble;
+        CGPoint wing = CGPointMake(open ? 252 : 262,open ? 96 : 93);
+        if (kind == RSEAClassic) wing = CGPointMake(256,95);
+        if (kind == RSEADart) wing = CGPointMake(259,96);
+        if (!rseArrowSample(pixels,wing.x,wing.y,kind != RSEALine) ||
+            !rseArrowSample(pixels,343-wing.x,wing.y,both)) return 194;
+        if (kind != RSEALine && (!rseHit(mark,wing,0) || !CGRectContainsPoint(rseInkBounds(mark),wing)))
+            return 195;
+        if (open && !rseArrowSample(pixels,252,93,NO)) return 196;
+        RSEMark *tiny = [mark copy];
+        tiny.end = NSMakePoint(74,90);
+        CGRect bounds = rseInkBounds(tiny);
+        if (CGRectIsEmpty(bounds) || CGRectGetWidth(bounds) > 7 || CGRectGetHeight(bounds) > 7 ||
+            !rseHit(tiny,NSMakePoint(73,90),1)) return 197;
+        tiny.end = tiny.start;
+        if (rseHit(tiny,tiny.start,1)) return 198;
+    }
+    if ([v.arrowMenu itemWithTag:RSEADashed].enabled) return 199;
+    [v chooseArrow:[v.arrowMenu itemWithTag:RSEALine]];
+    [v chooseArrow:[v.arrowMenu itemWithTag:RSEADashed]];
+    RSEMark *line = [mark copy];
+    line.tool = v.tool;
+    [v beginMark:line shift:NO];
+    [v commit:line];
+    NSData *dashes = rseWatermarkPixels(source,v.selection,v.marks,nil);
+    if (line.tool != RSELine || !line.dashed || !rseArrowSample(dashes,82,90,YES) ||
+        !rseArrowSample(dashes,90,90,NO) || !rseArrowSample(dashes,99,90,YES) ||
+        !rseHit(line,NSMakePoint(90,90),0)) return 200;
+    [v invoke:RSEEdit];
+    [v pickAt:NSMakePoint(90,90) doubleClick:NO];
+    [v finishDrag:YES];
+    [v chooseArrow:[v.arrowMenu itemWithTag:RSEADouble]];
+    RSEMark *arrow = v.picked;
+    NSData *heads = rseWatermarkPixels(source,v.selection,v.marks,nil);
+    if (!arrow.dashed || arrow.tool != RSEArrow || rseKind(arrow) != RSEADouble ||
+        !rseArrowSample(heads,252,96,YES) || !rseArrowSample(heads,91,96,YES)) return 201;
+    [v chooseArrow:[v.arrowMenu itemWithTag:RSEASolid]];
+    arrow = v.picked;
+    NSUInteger before = v.history.count;
+    CGPoint middle = NSMakePoint(172,90), bend = NSMakePoint(172,170);
+    for (int i=0; i<2; ++i) {
+        [v pickAt:middle doubleClick:NO];
+        [v dragPickTo:bend];
+        if (!v.bending || v.preview.count != 1 || !rseHit(v.preview.firstObject,bend,0)) return 202;
+        if (!i) {
+            [v editKey:53 shift:NO];
+            if (v.preview || v.bending || v.picked != arrow || v.history.count != before) return 203;
+        } else [v finishDrag:YES];
+    }
+    RSEMark *curved = v.picked;
+    NSData *output = rseWatermarkPixels(source,v.selection,v.marks,nil);
+    if (v.history.count != before+1 || curved.dashed || !rseArrowSample(output,172,170,YES) ||
+        !rseArrowSample(output,172,90,NO) || rseHit(curved,middle,0) ||
+        !CGRectContainsPoint(rseInkBounds(curved),bend)) return 204;
+    [v invoke:RSEUndo];
+    if (v.picked != arrow) return 205;
+    [v invoke:RSERedo];
+    if (v.picked != curved) return 206;
+    [v chooseArrow:[v.arrowMenu itemWithTag:RSEAStraighten]];
+    if (v.picked == curved || !rseHit(v.picked,middle,0) || [v.arrowMenu itemWithTag:RSEAStraighten].enabled)
+        return 207;
+    [v invoke:RSEUndo];
+    RSEMark *moved = rseMoved(@[curved],v.selection,14,5).firstObject;
+    if (!moved || !rseHit(moved,NSMakePoint(186,175),0) ||
+        !CGPointEqualToPoint(rseArrowHandle(moved),NSMakePoint(186,175))) return 208;
+
+    // Mixed selection, one history entry, unchanged unrelated mark, stale
+    // menu protection and the solid dart constraint for a former dashed line.
+    RSEMark *box = [line copy];
+    box.tool = RSEBox;
+    box.end = NSMakePoint(100,110);
+    [v commit:box];
+    [v commit:line];
+    v.picks = @[curved,box,line];
+    before = v.history.count;
+    NSMenuItem *stale = [v.arrowMenu itemWithTag:RSEASingle];
+    [v chooseArrow:[v.arrowMenu itemWithTag:RSEADart]];
+    [v chooseArrow:stale];
+    if (v.history.count != before+1 || v.marks[1] != box || v.picks.count != 3 ||
+        rseKind(v.marks[0]) != RSEADart || rseKind(v.marks[2]) != RSEADart ||
+        v.marks[2].dashed || [v.arrowMenu itemWithTag:RSEADashed].enabled ||
+        !rseArrowSample(rseWatermarkPixels(source,v.selection,v.marks,nil),172,170,YES)) return 209;
+    [v invoke:RSEUndo];
+    if (v.marks[0] != curved || v.marks[2] != line || !v.picked.dashed) return 210;
+    RSEMark *cover = [box copy];
+    cover.tool = RSECover;
+    cover.start = NSMakePoint(156,155);
+    cover.end = NSMakePoint(190,185);
+    cover.colour = NSColor.whiteColor;
+    [v commit:cover];
+    v.picks = @[curved];
+    if ([v showBendHandle:curved] || rsePick(v.marks,bend,1) ||
+        !rseArrowSample(rseWatermarkPixels(source,v.selection,v.marks,nil),172,170,NO)) return 211;
+    return 0;
+}
+
 // Exercise double-click routing without presenting a sheet.
 @interface RSETextProbe : RSECanvas
 @property(strong) RSEMark *requested;
@@ -4371,13 +4643,15 @@ int rustshot_macos_canvas_smoke(void) {
             if (watermark) return watermark;
             int multiline = rseSmokeMultiline(source);
             if (multiline) return multiline;
+            int arrows = rseSmokeArrows(source);
+            if (arrows) return arrows;
             int objects = rseSmokeObjects(source);
             if (objects) return objects;
             RSECanvas *canvas = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,880,600)];
             canvas.source = source;
             [canvas configure];
             [canvas layoutSubtreeIfNeeded];
-            if (canvas.bar.subviews.count != RSECancel+5 || NSIsEmptyRect(canvas.frameForImage)) return 3;
+            if (canvas.bar.subviews.count != RSECancel+6 || NSIsEmptyRect(canvas.frameForImage)) return 3;
             NSRect fit = canvas.frameForImage;
             NSPoint focus = NSMakePoint(NSMidX(fit),NSMidY(fit)-12);
             [canvas zoomTo:3 at:focus];
@@ -4420,7 +4694,7 @@ int rustshot_macos_canvas_smoke(void) {
             overlay.selection = overlay.full;
             [overlay refresh];
             [overlay layoutSubtreeIfNeeded];
-            if (overlay.bar.subviews.count != RSECancel+7) return 11;
+            if (overlay.bar.subviews.count != RSECancel+8) return 11;
             for (NSButton *button in overlay.bar.subviews) {
                 if ((button.tag == RSEScroll || button.tag == RSEMovie) && !button.enabled) return 12;
             }

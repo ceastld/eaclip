@@ -390,6 +390,7 @@ static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
     return history;
 }
 
+@class RSPinInput;
 @interface RSPinPanel : NSPanel
 @property(nonatomic, strong) NSImage *picture;
 @property(nonatomic, copy) NSData *png;
@@ -409,6 +410,7 @@ static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
 @property(nonatomic,readonly) RSPinPrivacy privacy;
 @property(nonatomic) BOOL finishingPin;
 @property(nonatomic) NSUInteger contentEpoch;
+@property(nonatomic,strong) RSPinInput *input;
 - (void)moveHistory:(RSPinOperation)op;
 - (void)transform:(RSPinOperation)op crop:(CGRect)crop;
 - (void)setPlainText:(NSString *)text;
@@ -426,6 +428,13 @@ static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
 - (void)quickTextImage:(id)sender;
 - (void)editImage:(id)sender;
 - (void)editText:(id)sender;
+- (void)beginTextAt:(NSEvent *)event;
+- (void)applyText:(id)sender;
+- (void)cancelText:(id)sender;
+- (void)resumeText;
+- (void)detachInput;
+- (BOOL)inputKey:(NSEvent *)event;
+- (NSRect)editorBounds;
 - (void)replaceText:(NSString *)text operation:(RSPinOperation)op;
 - (void)recover:(id)sender;
 - (void)copyContent:(id)sender;
@@ -446,6 +455,7 @@ static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
 @property(nonatomic, copy) NSString *sample;
 @property(nonatomic, strong) VNRecognizeTextRequest *readingRequest;
 @property(nonatomic, strong) RSPinReading *reading;
+- (BOOL)hasTextBody;
 - (void)selectTool:(RSPinOperation)tool;
 - (void)readText:(id)sender;
 - (NSMenu *)readingMenu;
@@ -567,10 +577,11 @@ static NSDictionary *textStyle(CGFloat size) {
     } else [self selectTool:RSNone];
 }
 - (void)cancelOperation:(id)sender {
+    RSPinPanel *pin = (RSPinPanel *)self.window;
+    if (pin.input) { [pin cancelText:sender]; return; }
     if (self.tool == RSReadText) [self exitReading:sender];
     else if (self.tool) [self selectTool:RSNone];
     else {
-        RSPinPanel *pin = (RSPinPanel *)self.window;
         if (pin.keyWindow && !pin.working && !pin.locked && !shelf().confirming) [pin closePin:sender];
     }
 }
@@ -620,6 +631,7 @@ static NSDictionary *textStyle(CGFloat size) {
 }
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
     RSPinPanel *pin = (RSPinPanel *)self.window;
+    if (pin.input) return [pin inputKey:event] || [super performKeyEquivalent:event];
     NSEventModifierFlags flags = event.modifierFlags & (NSEventModifierFlagCommand |
         NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
     if ([pin isKeyWindow] && (flags & NSEventModifierFlagCommand) && !pin.finishingPin) {
@@ -656,6 +668,7 @@ static NSDictionary *textStyle(CGFloat size) {
 }
 - (void)keyDown:(NSEvent *)event {
     RSPinPanel *pin = (RSPinPanel *)self.window;
+    if (pin.input) { [super keyDown:event]; return; }
     NSEventModifierFlags keys = event.modifierFlags & (NSEventModifierFlagCommand |
         NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
     if (pin.keyWindow && !keys && !pin.finishingPin) {
@@ -690,6 +703,7 @@ static NSDictionary *textStyle(CGFloat size) {
     [super resetCursorRects];
     if (self.tool) [self addCursorRect:self.bounds cursor:
         self.tool == RSReadText && !self.reading.reviewing ? NSCursor.IBeamCursor : NSCursor.crosshairCursor];
+    else if ([self hasTextBody]) [self addCursorRect:NSInsetRect(self.bounds,7,7) cursor:NSCursor.IBeamCursor];
 }
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
@@ -704,6 +718,10 @@ static NSDictionary *textStyle(CGFloat size) {
 - (NSRect)controlAt:(NSInteger)index {
     return NSMakeRect(NSMaxX(self.bounds) - 28 - 26 * index, NSMaxY(self.bounds) - 28, 23, 23);
 }
+- (BOOL)hasTextBody {
+    RSPinPanel *pin = (RSPinPanel *)self.window;
+    return pin.text && !pin.locked && !pin.working && !pin.compact && !pin.ignoresMouseEvents;
+}
 - (void)drawRect:(NSRect)dirtyRect {
     RSPinPanel *pin = (RSPinPanel *)self.window;
     if (!pin) return;
@@ -713,6 +731,11 @@ static NSDictionary *textStyle(CGFloat size) {
     [edge addClip];
     [NSColor.textBackgroundColor setFill];
     [edge fill];
+    if (pin.input) {
+        [NSColor.controlAccentColor setStroke];
+        [edge stroke];
+        return;
+    }
     if (pin.redacting) {
         // Never flash the original text between confirmation and PNG commit.
         [NSColor.blackColor setFill];
@@ -830,6 +853,12 @@ static NSDictionary *textStyle(CGFloat size) {
     RSPinPanel *pin = (RSPinPanel *)self.window;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
     [pin makeKeyWindow];
+    if (pin.input) {
+        if (event.modifierFlags & NSEventModifierFlagControl)
+            [NSMenu popUpContextMenu:pin.pinMenu withEvent:event forView:self];
+        else if (!pin.locked) [pin performWindowDragWithEvent:event];
+        return;
+    }
     [pin makeFirstResponder:self];
     if (self.tool == RSReadText) {
         if (event.modifierFlags & NSEventModifierFlagControl)
@@ -861,9 +890,10 @@ static NSDictionary *textStyle(CGFloat size) {
                (event.modifierFlags & NSEventModifierFlagControl)) {
         [NSMenu popUpContextMenu:pin.pinMenu withEvent:event forView:self];
     } else if (self.hovering && NSPointInRect(p, [self controlAt:2])) {
-        pin.locked = !pin.locked;
-        self.needsDisplay = YES;
-        [shelf() refresh];
+        [pin toggleLock:self];
+    } else if (self.hasTextBody && !(event.modifierFlags & NSEventModifierFlagOption) &&
+               NSPointInRect(p,NSInsetRect(self.bounds,7,7))) {
+        [pin beginTextAt:event];
     } else if (!pin.locked) {
         if (event.clickCount == 2) [pin recover:self];
         else [pin performWindowDragWithEvent:event];
@@ -902,10 +932,58 @@ static NSString *groupTitle(NSInteger group) {
     return [NSString stringWithFormat:label(@"第 %ld 组", @"Group %ld"), (long)group];
 }
 
+static BOOL pinTextFits(NSString *text) {
+    if (!text || text.length > MaxText) return NO;
+    NSUInteger bytes = [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    return (!text.length || bytes) && bytes <= MaxText;
+}
+
 static BOOL validPinText(NSString *text) {
-    return text.length && text.length <= MaxText &&
-        [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding] <= MaxText &&
+    return pinTextFits(text) &&
         [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length;
+}
+
+static BOOL pinRangeFits(NSString *s, NSRange range) {
+    return range.location <= s.length && range.length <= s.length-range.location;
+}
+
+// An invalid or stale range must never turn a selection copy into a full copy.
+static NSString *pinSelectedText(NSString *text, NSRange range) {
+    if (!pinRangeFits(text,range)) return nil;
+    return range.length ? [text substringWithRange:range] : text;
+}
+
+static BOOL pinPublishText(NSPasteboard *board, NSInteger expected, NSString *text) {
+    if (!board || expected < 0 || !text.length || !pinTextFits(text)) return NO;
+    NSPasteboardItem *item = [NSPasteboardItem new];
+    if (![item setString:text forType:NSPasteboardTypeString] ||
+        ![item setData:[NSData data] forType:@"org.nspasteboard.AutoGeneratedType"] ||
+        ![item setString:@"1" forType:@"cc.alinko.eaclip.internal"] ||
+        board.changeCount != expected) return NO;
+    NSInteger version = [board clearContents];
+    return version >= 0 && version != expected && board.changeCount == version &&
+        [board writeObjects:@[item]];
+}
+
+static BOOL pinPlainSource(NSArray<NSPasteboardType> *types) {
+    for (NSString *type in @[@"org.nspasteboard.ConcealedType",@"org.nspasteboard.TransientType",
+                             @"com.agilebits.onepassword",@"com.apple.is-remote-clipboard",
+                             NSPasteboardTypeFileURL]) {
+        if ([types containsObject:type]) return NO;
+    }
+    return [types containsObject:NSPasteboardTypeString] &&
+        (![types containsObject:@"org.nspasteboard.AutoGeneratedType"] ||
+         [types containsObject:@"cc.alinko.eaclip.internal"]);
+}
+
+// Invoked only by an explicit Paste command. Never decode RTF, a file URL,
+// attachments or HTML. Reading a promised string can re-enter AppKit.
+static NSString *pinReadPlain(NSPasteboard *board, NSInteger expected) {
+    if (!board || expected < 0 || board.changeCount != expected || !pinPlainSource(board.types)) return nil;
+    NSArray<NSPasteboardItem *> *items = board.pasteboardItems;
+    if (items.count != 1 || !pinPlainSource(items.firstObject.types) || board.changeCount != expected) return nil;
+    NSString *text = [items.firstObject stringForType:NSPasteboardTypeString];
+    return text.length && pinTextFits(text) && board.changeCount == expected ? text : nil;
 }
 
 // The on-screen card deliberately truncates previews. Layout for exporting
@@ -1109,6 +1187,162 @@ static RSPinHistory *pinRasterChange(RSPinHistory *history, RSPinOperation op, C
     return pinHistoryChange(history,op,prior,pinReplacementCost(image,png.length),budget);
 }
 
+// The draft lives entirely in this panel. The editor owns a short, independent
+// undo stack. One successful Apply creates one normal pin-history step.
+enum { PinDraftReserve = 24 * MaxText };
+@interface RSPinInput : NSTextView
+@property(nonatomic,weak) NSView *body;
+@property(nonatomic,weak) NSTextField *hint;
+@property(nonatomic,strong) NSUndoManager *edits;
+@property(nonatomic) NSRect original;
+@property(nonatomic) NSPoint initial;
+@property(nonatomic) BOOL dirty;
+@property(nonatomic) BOOL handlingCandidate;
+@property(nonatomic) NSUInteger revision;
+- (void)copyFull:(id)sender;
+- (void)warn:(NSString *)text;
+- (void)updateDirty;
+- (void)publish:(BOOL)full cut:(BOOL)cut;
+- (BOOL)current;
+@end
+
+@implementation RSPinInput
+- (BOOL)needsPanelToBecomeKey { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+- (NSUndoManager *)undoManager { return self.edits; }
+- (RSPinPanel *)pin { return (RSPinPanel *)self.window; }
+- (BOOL)current {
+    RSPinPanel *pin = self.pin;
+    return pin.input == self && pin.visible && !pin.finishingPin && !pin.ignoresMouseEvents &&
+        !pin.locked && !shelf().confirming && [shelf().pins containsObject:pin];
+}
+- (void)warn:(NSString *)text {
+    self.hint.textColor = NSColor.systemRedColor;
+    self.hint.stringValue = text;
+    self.hint.toolTip = text;
+    NSBeep();
+}
+- (void)updateDirty {
+    BOOL dirty = self.pin.input == self && (self.hasMarkedText || ![self.string isEqualToString:self.pin.text]);
+    if (dirty == self.dirty) return;
+    self.dirty = dirty;
+    if (dirty) ++pendingPinEdits;
+    else --pendingPinEdits;
+}
+- (void)didChangeText {
+    ++self.revision;
+    [self updateDirty];
+    self.hint.textColor = NSColor.secondaryLabelColor;
+    self.hint.stringValue = label(@"⌘↩ 应用", @"⌘↩ Apply");
+    self.hint.toolTip = nil;
+    [super didChangeText];
+}
+- (void)setMarkedText:(id)string selectedRange:(NSRange)selected replacementRange:(NSRange)replacement {
+    [super setMarkedText:string selectedRange:selected replacementRange:replacement];
+    [self updateDirty];
+}
+- (void)unmarkText {
+    [super unmarkText];
+    [self updateDirty];
+}
+- (void)insertTab:(id)sender {
+    [self insertText:@"\t" replacementRange:self.selectedRange];
+}
+- (BOOL)shouldChangeTextInRange:(NSRange)range replacementString:(NSString *)replacement {
+    if (!self.edits) return [super shouldChangeTextInRange:range replacementString:replacement];
+    NSString *s = self.string;
+    if (!self.current || !pinRangeFits(s,range)) return NO;
+    if (replacement && (replacement.length > MaxText - MIN(MaxText,s.length-range.length) ||
+        !pinTextFits([s stringByReplacingCharactersInRange:range withString:replacement]))) {
+        [self warn:label(@"上限 1 MiB", @"1 MiB limit")];
+        return NO;
+    }
+    return [super shouldChangeTextInRange:range replacementString:replacement];
+}
+- (void)mouseDown:(NSEvent *)event {
+    if (event.modifierFlags & NSEventModifierFlagOption) {
+        if (self.current) [self.window performWindowDragWithEvent:event];
+    } else [super mouseDown:event];
+}
+- (void)keyDown:(NSEvent *)event {
+    if (self.hasMarkedText) {
+        self.handlingCandidate = YES;
+        @try { [super keyDown:event]; }
+        @finally { self.handlingCandidate = NO; }
+    } else if (event.keyCode == 53) {
+        if (!event.isARepeat) [self.pin cancelText:self];
+    } else [super keyDown:event];
+}
+- (void)cancelOperation:(id)sender {
+    if (!self.hasMarkedText && !self.handlingCandidate) [self.pin cancelText:sender];
+}
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    return [self.pin inputKey:event] || [super performKeyEquivalent:event];
+}
+- (NSMenu *)menuForEvent:(NSEvent *)event { return self.pin.pinMenu; }
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender { return NO; }
+- (BOOL)dragSelectionWithEvent:(NSEvent *)event offset:(NSSize)offset slideBack:(BOOL)back { return NO; }
+- (BOOL)writeSelectionToPasteboard:(NSPasteboard *)board types:(NSArray<NSPasteboardType> *)types { return NO; }
+- (BOOL)readSelectionFromPasteboard:(NSPasteboard *)board type:(NSPasteboardType)type { return NO; }
+- (void)copyFull:(id)sender { [self publish:YES cut:NO]; }
+- (void)copy:(id)sender { [self publish:NO cut:NO]; }
+- (void)cut:(id)sender { [self publish:NO cut:YES]; }
+- (void)publish:(BOOL)full cut:(BOOL)cut {
+    if (!self.current || self.hasMarkedText || self.selectedRanges.count != 1) return;
+    NSRange range = self.selectedRange;
+    if (cut && !range.length) return;
+    NSUInteger revision = self.revision;
+    @try {
+        NSPasteboard *board = NSPasteboard.generalPasteboard;
+        NSInteger expected = board.changeCount;
+        NSString *text = full ? self.string : pinSelectedText(self.string,range);
+        if (self.current && self.revision == revision && NSEqualRanges(range,self.selectedRange) &&
+            pinPublishText(board,expected,text)) {
+            if (cut && self.current && !self.hasMarkedText && self.revision == revision &&
+                NSEqualRanges(range,self.selectedRange)) [self insertText:@"" replacementRange:range];
+            return;
+        }
+    } @catch (NSException *exception) {}
+    [self warn:label(@"复制失败",@"Copy failed")];
+}
+- (void)pasteAsPlainText:(id)sender { [self paste:sender]; }
+- (void)pasteAsRichText:(id)sender { [self paste:sender]; }
+- (void)paste:(id)sender {
+    if (!self.current || !self.pin.keyWindow || self.hasMarkedText || self.selectedRanges.count != 1) return;
+    NSUInteger revision = self.revision, epoch = self.pin.contentEpoch;
+    NSRange range = self.selectedRange;
+    @try {
+        NSPasteboard *board = NSPasteboard.generalPasteboard;
+        NSInteger expected = board.changeCount;
+        NSString *text = pinReadPlain(board,expected);
+        if (text && self.current && self.pin.keyWindow && self.pin.firstResponder == self &&
+            !self.hasMarkedText && self.pin.contentEpoch == epoch && self.revision == revision &&
+            NSEqualRanges(range,self.selectedRange) && board.changeCount == expected) {
+            [self insertText:text replacementRange:range];
+            return;
+        }
+    } @catch (NSException *exception) {}
+    [self warn:label(@"无法粘贴",@"Can't paste")];
+}
+@end
+
+// Empty space around the editor must still drag the pin via its canvas.
+@interface RSPinEditBody : NSView
+@end
+@implementation RSPinEditBody
+- (NSView *)hitTest:(NSPoint)point {
+    NSView *hit = [super hitTest:point];
+    return hit == self ? nil : hit;
+}
+@end
+
+static NSRect pinEditorFrame(NSRect pin, NSRect work) {
+    CGFloat w = MIN(NSWidth(work),MAX(326,NSWidth(pin)));
+    CGFloat h = MIN(NSHeight(work),MAX(138,NSHeight(pin)));
+    return NSMakeRect(clampValue(NSMinX(pin),NSMinX(work),NSMaxX(work)-w),
+                      clampValue(NSMaxY(pin)-h,NSMinY(work),NSMaxY(work)-h), w,h);
+}
+
 @implementation RSPinPanel
 - (RSPinPrivacy)privacy {
     return self.history ? self.history.privacy : (RSPinPrivacy){NO,NO};
@@ -1138,6 +1372,7 @@ static RSPinHistory *pinRasterChange(RSPinHistory *history, RSPinOperation op, C
                                   work.size.height / self.natural.height));
     self.zoom = MIN(maxScale, MAX(0.05, zoom));
     NSRect frame = pinFrame(self.natural, self.zoom, center, work, self.compact);
+    if (self.input) frame = pinEditorFrame(frame,work);
     [self setFrame:frame display:YES];
     [self invalidateShadow];
     [shelf() refresh];
@@ -1155,9 +1390,16 @@ static RSPinHistory *pinRasterChange(RSPinHistory *history, RSPinOperation op, C
 - (void)toggleCompact:(id)sender {
     if (self.locked || self.working || self.finishingPin || ((RSPinCanvas *)self.contentView).tool) return;
     self.compact = !self.compact;
+    [self invalidateCursorRectsForView:self.contentView];
     [self refit];
 }
 - (void)recover:(id)sender {
+    if (self.input) {
+        [self makeKeyAndOrderFront:nil];
+        [self makeFirstResponder:self.input];
+        [shelf() refresh];
+        return;
+    }
     [(RSPinCanvas *)self.contentView selectTool:RSNone];
     self.compact = NO;
     self.locked = NO;
@@ -1171,12 +1413,15 @@ static RSPinHistory *pinRasterChange(RSPinHistory *history, RSPinOperation op, C
     [shelf() refresh];
 }
 - (void)toggleLock:(id)sender {
+    if (self.input) return;
     if (self.picture) ++self.contentEpoch;
     self.locked = !self.locked;
+    [self invalidateCursorRectsForView:self.contentView];
     self.contentView.needsDisplay = YES;
     [shelf() refresh];
 }
 - (void)togglePassThrough:(id)sender {
+    if (self.input) return;
     ++self.contentEpoch;
     [(RSPinCanvas *)self.contentView selectTool:RSNone];
     self.ignoresMouseEvents = !self.ignoresMouseEvents;
@@ -1199,9 +1444,18 @@ static RSPinHistory *pinRasterChange(RSPinHistory *history, RSPinOperation op, C
 - (void)closePin:(id)sender {
     [self finishCloseRemembering:YES];
 }
+- (void)performClose:(id)sender {
+    if (self.input) [self closePin:sender];
+    else [super performClose:sender];
+}
 - (void)finishCloseRemembering:(BOOL)remember {
     RSPinShelf *owner = shelf();
     if (self.finishingPin || ![owner.pins containsObject:self]) return;
+    if (self.input) {
+        [self.input updateDirty];
+        if (self.input.dirty) { [self resumeText]; return; }
+        [self detachInput];
+    }
     self.finishingPin = YES;
     // Snapshot visibility and the privacy state before orderOut exits tools.
     if (remember) [owner.recent remember:self];
@@ -1214,6 +1468,7 @@ static RSPinHistory *pinRasterChange(RSPinHistory *history, RSPinOperation op, C
     dispatch_async(dispatch_get_main_queue(), finish);
 }
 - (void)copyContent:(id)sender {
+    if (self.input) { [self resumeText]; return; }
     if (self.working) return;
     RSPinCanvas *canvas = (RSPinCanvas *)self.contentView;
     if (canvas.tool == RSReadText) {
@@ -1226,18 +1481,11 @@ static RSPinHistory *pinRasterChange(RSPinHistory *history, RSPinOperation op, C
 }
 - (void)copyHex:(NSString *)hex {
     @try {
-        NSPasteboardItem *item = [NSPasteboardItem new];
-        BOOL ready = hex || self.text ? [item setString:hex ?: self.text forType:NSPasteboardTypeString]
-                                      : [item setData:self.png forType:NSPasteboardTypePNG];
-        BOOL tagged = ready && (hex || self.text
-            ? [item setData:[NSData data] forType:@"org.nspasteboard.AutoGeneratedType"]
-            : [item setString:@"1" forType:@"cc.alinko.eaclip.internal"]);
-        if (tagged) {
-            NSPasteboard *board = NSPasteboard.generalPasteboard;
-            NSInteger version = [board clearContents];
-            if (board && version >= 0 && version == board.changeCount &&
-                [board writeObjects:@[item]]) return;
-        }
+        NSPasteboard *board = NSPasteboard.generalPasteboard;
+        NSInteger expected = board.changeCount;
+        if (hex || self.text) {
+            if (pinPublishText(board,expected,hex ?: self.text)) return;
+        } else if (!rustshot_publish_pin_png(board,self.png,expected)) return;
     } @catch (NSException *exception) {}
     [shelf() report:label(@"未能复制贴图。", @"Could not copy this pin.")];
 }
@@ -1448,43 +1696,173 @@ static RSPinHistory *pinRasterChange(RSPinHistory *history, RSPinOperation op, C
     [self setPlainText:text];
     [self refit];
 }
-- (void)editText:(id)sender {
-    if (!self.text || self.working || shelf().confirming) return;
-    [NSApp activateIgnoringOtherApps:YES];
-    [shelf() showManager:nil];
-    if (shelf().manager.attachedSheet) return;
-    NSAlert *alert = [NSAlert new];
-    alert.messageText = label(@"编辑文字贴图", @"Edit Text Pin");
-    alert.informativeText = label(@"仅修改当前贴图，最多 1 MiB。", @"Only this pin changes. Maximum 1 MiB.");
-    [alert addButtonWithTitle:label(@"应用", @"Apply")];
-    [alert addButtonWithTitle:label(@"取消", @"Cancel")];
-    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,410,195)];
+- (void)editText:(id)sender { [self beginTextAt:nil]; }
+- (NSRect)editorBounds { return (self.screen ?: pointerScreen()).visibleFrame; }
+- (void)beginTextAt:(NSEvent *)event {
+    if (self.input || self.working || self.locked || self.finishingPin || self.ignoresMouseEvents ||
+        !self.visible || !self.text || self.picture || shelf().confirming ||
+        ![shelf().pins containsObject:self]) return;
+    NSRect work = self.editorBounds;
+    if (NSIsEmptyRect(work) || pinAvailable(shelf(),nil) < PinDraftReserve) {
+        [shelf() report:label(@"请先关闭部分贴图以释放内存。",@"Close some pins to free memory.")];
+        return;
+    }
+    NSRect original = self.frame;
+    NSRect frame = pinEditorFrame(original,work);
+    NSPoint point = event ? [self convertPointToScreen:event.locationInWindow] : NSZeroPoint;
+    CGFloat scale = self.compact ? 1 : clampValue(MIN(NSWidth(original)/self.natural.width,
+        NSHeight(original)/self.natural.height),.75,3);
+    RSPinEditBody *body = [[RSPinEditBody alloc] initWithFrame:NSMakeRect(0,0,NSWidth(frame),NSHeight(frame))];
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:
+        NSMakeRect(6,38,MAX(1,NSWidth(frame)-12),MAX(1,NSHeight(frame)-44))];
+    scroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     scroll.hasVerticalScroller = YES;
-    scroll.borderType = NSBezelBorder;
-    NSTextView *input = [[NSTextView alloc] initWithFrame:NSMakeRect(0,0,scroll.contentSize.width,195)];
+    scroll.autohidesScrollers = YES;
+    scroll.drawsBackground = NO;
+    [body addSubview:scroll];
+    NSSize size = scroll.contentSize;
+    RSPinInput *input = [[RSPinInput alloc] initWithFrame:NSMakeRect(0,0,size.width,size.height)];
+    input.original = original;
+    input.initial = frame.origin;
+    input.body = body;
     input.richText = NO;
     input.importsGraphics = NO;
-    input.allowsUndo = YES;
     input.automaticTextReplacementEnabled = NO;
     input.automaticSpellingCorrectionEnabled = NO;
     input.continuousSpellCheckingEnabled = NO;
-    input.font = [NSFont systemFontOfSize:14];
-    input.textContainerInset = NSMakeSize(6,6);
-    input.string = self.text;
+    input.grammarCheckingEnabled = NO;
+    input.automaticTextCompletionEnabled = NO;
+    input.automaticQuoteSubstitutionEnabled = NO;
+    input.automaticDashSubstitutionEnabled = NO;
+    input.automaticLinkDetectionEnabled = NO;
+    input.automaticDataDetectionEnabled = NO;
+    input.drawsBackground = NO;
+    input.font = [NSFont systemFontOfSize:16*scale];
+    input.textColor = NSColor.labelColor;
+    input.textContainerInset = NSMakeSize(14*scale-6,12*scale-6);
+    input.textContainer.lineFragmentPadding = 0;
+    input.minSize = NSMakeSize(0,size.height);
+    input.maxSize = NSMakeSize(CGFLOAT_MAX,CGFLOAT_MAX);
+    input.verticallyResizable = YES;
+    input.horizontallyResizable = NO;
+    input.autoresizingMask = NSViewWidthSizable;
+    input.textContainer.containerSize = NSMakeSize(size.width,CGFLOAT_MAX);
+    input.textContainer.widthTracksTextView = YES;
+    input.string = self.text; // never use the truncated preview
+    input.edits = [NSUndoManager new];
+    input.edits.levelsOfUndo = 8;
+    input.allowsUndo = YES;
     scroll.documentView = input;
-    alert.accessoryView = scroll;
-    alert.window.initialFirstResponder = input;
-    __weak RSPinPanel *owner = self;
+    [input unregisterDraggedTypes];
+    NSTextField *hint = [NSTextField labelWithString:label(@"⌘↩ 应用",@"⌘↩ Apply")];
+    hint.textColor = NSColor.secondaryLabelColor;
+    hint.font = [NSFont systemFontOfSize:11];
+    hint.frame = NSMakeRect(11,10,MAX(1,NSWidth(frame)-238),17);
+    hint.autoresizingMask = NSViewWidthSizable;
+    [body addSubview:hint];
+    input.hint = hint;
+    NSArray<NSButton *> *buttons = @[
+        [NSButton buttonWithTitle:label(@"复制",@"Copy") target:input action:@selector(copy:)],
+        [NSButton buttonWithTitle:label(@"取消",@"Cancel") target:self action:@selector(cancelText:)],
+        [NSButton buttonWithTitle:label(@"应用",@"Apply") target:self action:@selector(applyText:)]];
+    for (NSUInteger i=0;i<buttons.count;i++) {
+        NSButton *button = buttons[i];
+        button.frame = NSMakeRect(NSWidth(frame)-222+72*i,4,72,28);
+        button.autoresizingMask = NSViewMinXMargin;
+        button.refusesFirstResponder = YES;
+        [body addSubview:button];
+    }
+    buttons.firstObject.toolTip = label(@"复制选区，无选区时复制全文",@"Copy selection or all text");
+    self.input = input;
     self.working = YES;
-    pendingPinEdits++;
-    [alert beginSheetModalForWindow:shelf().manager completionHandler:^(NSModalResponse result) {
-        pendingPinEdits--;
-        RSPinPanel *pin = owner;
-        if (!pin || ![shelf().pins containsObject:pin]) return;
-        pin.working = NO;
-        pin.contentView.needsDisplay = YES;
-        if (result == NSAlertFirstButtonReturn) [pin replaceText:input.string operation:RSNone];
-    }];
+    self.cost += PinDraftReserve;
+    [self setFrame:frame display:NO];
+    body.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [self.contentView addSubview:body];
+    [self makeKeyWindow];
+    [self makeFirstResponder:input];
+    [self invalidateCursorRectsForView:self.contentView];
+    self.contentView.needsDisplay = YES;
+    [shelf() refresh];
+    if (event && self.input == input) {
+        // The editor grows at the bottom. Rebase the first click so a drag
+        // selects on the very first gesture, even after the frame changed.
+        NSEvent *down = [NSEvent mouseEventWithType:event.type location:[self convertPointFromScreen:point]
+            modifierFlags:event.modifierFlags timestamp:event.timestamp windowNumber:self.windowNumber
+            context:nil eventNumber:event.eventNumber clickCount:event.clickCount pressure:event.pressure];
+        if (down) [input mouseDown:down];
+    }
+}
+- (void)resumeText {
+    if (!self.input || self.finishingPin) return;
+    // A bulk close or manager action must not expose a hidden draft.
+    if (!self.visible) {
+        [shelf() report:label(@"有隐藏的文字贴图正在编辑。请先显示它，再应用或取消修改。",
+                             @"A hidden text pin is being edited. Show it and apply or cancel the changes.")];
+        return;
+    }
+    [self makeKeyAndOrderFront:nil];
+    [self makeFirstResponder:self.input];
+    [self.input warn:label(@"请先应用或取消",@"Apply or cancel")];
+}
+- (void)detachInput {
+    RSPinInput *input = self.input;
+    if (!input) return;
+    NSRect original = input.original;
+    original.origin.x += NSMinX(self.frame) - input.initial.x;
+    original.origin.y += NSMinY(self.frame) - input.initial.y;
+    [self makeFirstResponder:self.contentView];
+    self.input = nil;
+    [input updateDirty];
+    [input.edits removeAllActions];
+    [input.body removeFromSuperview];
+    self.working = NO;
+    self.cost -= PinDraftReserve;
+    [self setFrame:original display:NO];
+    [self invalidateCursorRectsForView:self.contentView];
+}
+- (void)cancelText:(id)sender {
+    if (!self.input || self.input.hasMarkedText || self.input.handlingCandidate || shelf().confirming) return;
+    [self detachInput];
+    [self refit];
+}
+- (void)applyText:(id)sender {
+    if (!self.input.current || self.input.hasMarkedText || self.input.handlingCandidate) return;
+    NSString *text = self.input.string.copy;
+    if ([self.text isEqualToString:text]) { [self cancelText:sender]; return; }
+    if (!validPinText(text)) {
+        [self.input warn:label(@"需正文 ≤1 MiB",@"Text ≤1 MiB")];
+        return;
+    }
+    RSPinHistory *next = pinTextChange(self.history,RSNone,self.text,text,pinAvailable(shelf(),self));
+    if (!next) { [self.input warn:label(@"内存不足",@"Low memory")]; return; }
+    [self detachInput];
+    self.history = next;
+    self.cost = next.cost;
+    [self setPlainText:text];
+    [self refit];
+}
+- (BOOL)inputKey:(NSEvent *)event {
+    RSPinInput *input = self.input;
+    if (!input || !self.keyWindow || self.firstResponder != input) return NO;
+    NSEventModifierFlags flags = event.modifierFlags & (NSEventModifierFlagCommand |
+        NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
+    if (!(flags & NSEventModifierFlagCommand)) return NO;
+    NSString *key = event.charactersIgnoringModifiers.lowercaseString;
+    if (input.hasMarkedText || input.handlingCandidate) return NO; // leave candidate confirmation to the IME
+    BOOL plain = flags == NSEventModifierFlagCommand;
+    if (plain && (event.keyCode == 36 || event.keyCode == 76)) {
+        if (!event.isARepeat) [self applyText:input];
+    } else if (plain && [key isEqual:@"a"]) [input selectAll:input];
+    else if (plain && [key isEqual:@"c"]) { if (!event.isARepeat) [input copy:input]; }
+    else if (plain && [key isEqual:@"x"]) { if (!event.isARepeat) [input cut:input]; }
+    else if (plain && [key isEqual:@"v"]) { if (!event.isARepeat) [input paste:input]; }
+    else if (plain && [key isEqual:@"w"]) { if (!event.isARepeat) [self closePin:input]; }
+    else if (plain && [key isEqual:@"z"]) [input.edits undo];
+    else if (flags == (NSEventModifierFlagCommand|NSEventModifierFlagShift) && [key isEqual:@"z"])
+        [input.edits redo];
+    else return NO;
+    return YES;
 }
 - (void)moveHistory:(RSPinOperation)op {
     if (self.locked || self.working || self.finishingPin || !self.visible || self.ignoresMouseEvents ||
@@ -1583,6 +1961,23 @@ static RSPinHistory *pinRasterChange(RSPinHistory *history, RSPinOperation op, C
     if (canvas.tool == RSReadText) return canvas.readingMenu;
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
     menu.autoenablesItems = NO;
+    if (self.input) {
+        RSPinInput *input = self.input;
+        BOOL selected = input.selectedRange.length != 0;
+        if (selected) menuAction(menu,label(@"复制选区  ⌘C",@"Copy Selection  ⌘C"),input,@selector(copy:));
+        menuAction(menu,label(@"复制全文",@"Copy All Text"),input,@selector(copyFull:));
+        menuAction(menu,label(@"剪切  ⌘X",@"Cut  ⌘X"),input,@selector(cut:)).enabled = selected;
+        menuAction(menu,label(@"粘贴纯文本  ⌘V",@"Paste Plain Text  ⌘V"),input,@selector(paste:));
+        menuAction(menu,label(@"全选  ⌘A",@"Select All  ⌘A"),input,@selector(selectAll:));
+        [menu addItem:NSMenuItem.separatorItem];
+        menuAction(menu,label(@"撤销输入  ⌘Z",@"Undo Typing  ⌘Z"),input.edits,@selector(undo)).enabled = input.edits.canUndo;
+        menuAction(menu,label(@"重做输入  ⇧⌘Z",@"Redo Typing  ⇧⌘Z"),input.edits,@selector(redo)).enabled = input.edits.canRedo;
+        [menu addItem:NSMenuItem.separatorItem];
+        menuAction(menu,label(@"应用  ⌘↩",@"Apply  ⌘↩"),self,@selector(applyText:));
+        menuAction(menu,label(@"取消  Esc",@"Cancel  Esc"),self,@selector(cancelText:));
+        if (input.hasMarkedText) for (NSMenuItem *item in menu.itemArray) item.enabled = NO;
+        return menu;
+    }
     menuAction(menu, label(@"复制", @"Copy"), self, @selector(copyContent:)).enabled = !self.working;
     menuAction(menu, label(@"保存副本…  ⌘S", @"Save a Copy…  ⌘S"), self, @selector(saveCopy:)).enabled = !self.working;
     if (self.png)
@@ -1832,7 +2227,8 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
         pin.managerTitle = caption(doc, NSMakeRect(74, y + 12, 188, 19), title, 13);
         NSMutableArray<NSString *> *status = [NSMutableArray array];
         if (pin.pinGroup) [status addObject:groupTitle(pin.pinGroup)];
-        if (pin.working) [status addObject:label(@"处理中", @"Working")];
+        if (pin.input) [status addObject:label(@"编辑中", @"Editing")];
+        else if (pin.working) [status addObject:label(@"处理中", @"Working")];
         if (!pin.visible) [status addObject:label(@"已隐藏", @"Hidden")];
         if (pin.ignoresMouseEvents) [status addObject:label(@"穿透", @"Click-through")];
         if (pin.locked) [status addObject:label(@"已锁定", @"Locked")];
@@ -1903,6 +2299,10 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
 - (void)closeAll:(id)sender {
     if (self.confirming || self.manager.attachedSheet || self.recent.restoring ||
         (!self.pins.count && !self.pending && !self.recent.pin)) return;
+    for (RSPinPanel *pin in self.pins) {
+        [pin.input updateDirty];
+        if (pin.input.dirty) { [pin resumeText]; return; }
+    }
     [self showManager:nil];
     self.confirming = YES;
     NSAlert *alert = [NSAlert new];
@@ -2558,6 +2958,8 @@ bool rustshot_macos_pin_test_compact(void) {
 @end
 @implementation RSPinKeyFixture
 - (BOOL)isKeyWindow { return YES; }
+- (void)makeKeyWindow {}
+- (NSRect)editorBounds { return NSMakeRect(0,0,1000,700); }
 - (BOOL)isVisible { return self.simulatedVisible || [super isVisible]; }
 - (void)refit {
     [self setFrame:pinFrame(self.natural,self.zoom,NSMakePoint(500,350),
@@ -2573,6 +2975,53 @@ bool rustshot_macos_pin_test_compact(void) {
 - (void)quickTextImage:(id)sender { self.result = 8; }
 - (void)moveHistory:(RSPinOperation)op { self.result = op == RSUndo ? 9 : op == RSRedo ? 10 : -1; }
 @end
+
+static int pinInlineSmoke(RSPinKeyFixture *pin) {
+    NSUInteger pending = pendingPinEdits;
+    NSString *source = [@"原" stringByPaddingToLength:2500 withString:@"文" startingAtIndex:0];
+    [pin setPlainText:source];
+    pin.cost = source.length * 2;
+    pin.simulatedVisible = YES;
+    [shelf().pins addObject:pin];
+    @try {
+        pin.locked = YES;
+        [pin beginTextAt:nil];
+        if (pin.input || pin.working) return 31;
+        pin.locked = NO;
+        [pin beginTextAt:nil];
+        RSPinInput *input = pin.input;
+        if (!input || ![input.string isEqual:source] || [input.string isEqual:pin.preview] ||
+            input.richText || input.importsGraphics || !pin.working || sessionCaptureOne(pin)) return 32;
+        if ([pin.pinMenu indexOfItemWithTarget:input andAction:@selector(copyFull:)] < 0) return 33;
+        [input setSelectedRange:NSMakeRange(0,1)];
+        [input setMarkedText:@"zhong" selectedRange:NSMakeRange(5,0) replacementRange:NSMakeRange(0,1)];
+        if (!input.hasMarkedText) return 34;
+        [pin applyText:input];
+        [pin cancelText:input];
+        if (pin.input != input || ![pin.text isEqual:source]) return 35;
+        [input insertText:@"中" replacementRange:input.markedRange];
+        if (input.hasMarkedText || !input.dirty || pendingPinEdits != pending+1) return 36;
+        NSString *draft = input.string.copy;
+        [pin orderOut:nil];
+        if (pin.input != input || ![input.string isEqual:draft] || sessionCaptureOne(pin)) return 37;
+        [pin toggleLock:nil];
+        [pin togglePassThrough:nil];
+        if (pin.locked || pin.ignoresMouseEvents) return 38;
+        [pin applyText:input];
+        if (pin.input || pin.working || ![pin.text isEqual:draft] || pendingPinEdits != pending ||
+            ![pin.history.past.lastObject.text isEqual:source] || pin.cost != pin.history.cost) return 39;
+        [pin beginTextAt:nil];
+        [pin.input insertText:@"丢弃" replacementRange:NSMakeRange(0,1)];
+        [pin.input cancelOperation:nil];
+        if (pin.input || pin.working || ![pin.text isEqual:draft] || pendingPinEdits != pending ||
+            pin.history.past.count != 1 || pin.cost != pin.history.cost) return 40;
+        return 0;
+    } @finally {
+        [pin detachInput];
+        [shelf().pins removeObjectIdenticalTo:pin];
+        pin.simulatedVisible = NO;
+    }
+}
 
 int rustshot_pin_shortcuts_smoke(void) {
     if (!NSThread.isMainThread) return 1;
@@ -2648,6 +3097,9 @@ int rustshot_pin_shortcuts_smoke(void) {
             if (pin.result != 9) return 28;
             pin.history = nil;
             [testShelf.pins removeAllObjects];
+            int inlineStatus = pinInlineSmoke(pin);
+            if (inlineStatus) return inlineStatus;
+            pin.history = nil;
             pin.picture = [[NSImage alloc] initWithSize:NSMakeSize(20,20)];
             pin.text = nil;
             if ([pin.pinMenu indexOfItemWithTarget:pin andAction:@selector(copyTextImage:)] >= 0) return 19;
@@ -2831,6 +3283,55 @@ bool rustshot_macos_pin_test_text(void) {
     @autoreleasepool {
         NSString *large = [@"测" stringByPaddingToLength:MaxText / 3 + 1 withString:@"测" startingAtIndex:0];
         return !validPinText(large) && !validPinText(@" \n") && validPinText(@"测试 🎨\nText");
+    }
+}
+
+int rustshot_macos_pin_test_inline(bool clipboard) {
+    @autoreleasepool {
+        NSPasteboard *board = nil;
+        @try {
+            NSString *source = @"甲👩‍💻\nBeta";
+            NSRange selection = [source rangeOfString:@"👩‍💻"];
+            NSString *part = pinSelectedText(source,selection);
+            if (![part isEqual:@"👩‍💻"] || pinSelectedText(source,NSMakeRange(NSNotFound,0)) ||
+                pinSelectedText(source,NSMakeRange(1,NSUIntegerMax)) ||
+                ![pinSelectedText(source,NSMakeRange(source.length,0)) isEqual:source]) return 1;
+            if (!clipboard) {
+                NSRect work = NSMakeRect(-800,0,800,600);
+                NSRect frame = pinEditorFrame(NSMakeRect(-120,0,90,60),work);
+                if (!NSContainsRect(work,frame) || NSWidth(frame)<326 || NSHeight(frame)<138) return 2;
+                NSString *full = [@"a" stringByPaddingToLength:MaxText withString:@"a" startingAtIndex:0];
+                if (!pinTextFits(full) || pinTextFits([full stringByAppendingString:@"中"]) ||
+                    !pinTextFits(@"") || validPinText(@"") || !validPinText(source)) return 3;
+                RSPinHistory *history = pinTextChange(nil,RSNone,full,source,MaxResident);
+                if (![history.past.lastObject.text isEqualToString:full] ||
+                    pinTextChange(history,RSNone,source,@" \n",MaxResident) ||
+                    pinTextChange(history,RSNone,source,part,1) ||
+                    pinTextChange(history,RSNone,source,source,MaxResident) != history) return 4;
+                return 0;
+            }
+            board = [NSPasteboard pasteboardWithUniqueName];
+            if (!board) return 5;
+            NSInteger old = board.changeCount;
+            if (!pinPublishText(board,old,part)) return 6;
+            NSInteger now = board.changeCount;
+            if (![board.types containsObject:@"org.nspasteboard.AutoGeneratedType"] ||
+                ![pinReadPlain(board,now) isEqual:part] || pinReadPlain(board,old) ||
+                pinPublishText(board,old,source) || board.changeCount != now) return 7;
+            if (!pinPublishText(board,now,pinSelectedText(source,NSMakeRange(2,0))) ||
+                ![pinReadPlain(board,board.changeCount) isEqual:source]) return 8;
+            for (NSString *type in @[@"org.nspasteboard.ConcealedType",@"org.nspasteboard.TransientType",
+                 @"org.nspasteboard.AutoGeneratedType",@"com.agilebits.onepassword",
+                 @"com.apple.is-remote-clipboard",NSPasteboardTypeFileURL]) {
+                NSPasteboardItem *item = [NSPasteboardItem new];
+                [item setString:source forType:NSPasteboardTypeString];
+                [item setString:@"1" forType:type];
+                [board clearContents];
+                if (![board writeObjects:@[item]] || pinReadPlain(board,board.changeCount)) return 9;
+            }
+            return 0;
+        } @catch (NSException *exception) { return 10; }
+        @finally { [board releaseGlobally]; }
     }
 }
 

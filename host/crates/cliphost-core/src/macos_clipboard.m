@@ -2,6 +2,7 @@
 #import <dispatch/dispatch.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <fcntl.h>
 #include <sys/mount.h>
@@ -58,6 +59,16 @@ void eaclip_favorite_image_discard(int directory, const char *name, int file) {
         current.st_dev == original.st_dev && current.st_ino == original.st_ino) {
         unlinkat(directory, name, 0);
     }
+}
+
+bool eaclip_favorite_publish_file(int directory, const char *name, int file, const char *destination) {
+    struct stat current, original;
+    if (directory < 0 || !name || !*name || strchr(name, '/') ||
+        !destination || !*destination || strchr(destination, '/') ||
+        fstat(file, &original) != 0 || !availableLocalEntry(&original, true) ||
+        fstatat(directory, name, &current, AT_SYMLINK_NOFOLLOW) != 0 ||
+        current.st_dev != original.st_dev || current.st_ino != original.st_ino) return false;
+    return renameatx_np(directory, name, directory, destination, RENAME_EXCL) == 0;
 }
 
 void eaclip_clipboard_queue(void *context, dispatch_function_t task) {

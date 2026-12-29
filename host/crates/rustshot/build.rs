@@ -13,6 +13,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_image_adjust.h");
         println!("cargo:rerun-if-changed=src/macos_watermark.h");
         println!("cargo:rerun-if-changed=src/macos_selection.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_arrow.h");
         if std::env::var_os("CARGO_FEATURE_SMOKE_TESTS").is_some() {
             build.define("RUSTSHOT_SMOKE", None);
         }

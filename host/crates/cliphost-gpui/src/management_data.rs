@@ -10,6 +10,10 @@ mod storage;
 #[cfg(all(windows, feature = "fusion"))]
 pub(super) use storage::StorageState;
 
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos_favorite_transfer.rs"]
+pub(super) mod transfer;
+
 // Preserve both ends, even for an unusually long final directory name.
 // Only the displayed label is shortened. Commands and tooltips use the original.
 fn folder_label(path: &str, fits: impl Fn(&str) -> bool) -> String {
@@ -60,7 +64,8 @@ impl ManagementPage {
     }
 
     pub(super) fn can_edit_folder(&self) -> bool {
-        !self.data_leave_locked && !self.loading && !self.saving && !self.picking && !self.folder_overridden()
+        !self.data_leave_locked && !self.loading && !self.saving && !self.picking
+            && !self.folder_overridden() && !self.transfer_busy()
     }
 
     fn edit_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -182,6 +187,10 @@ impl ManagementPage {
             .gap(px(20.))
             .child(folders.child(widgets::card(locations, s, view.palette)))
             .map(|sections| {
+                #[cfg(target_os = "macos")]
+                let sections = sections.when(self.embedded_data, |sections| {
+                    sections.child(view.favorite_transfer())
+                });
                 if cfg!(all(windows, feature = "fusion")) {
                     sections.child(history).child(maintenance)
                 } else {
@@ -228,6 +237,21 @@ fn actions() -> Div {
 
 impl DataView<'_, '_> {
     fn action(
+        &self,
+        id: impl Into<SharedString>,
+        label: &'static str,
+        style: ActionStyle,
+        enabled: bool,
+        run: impl Fn(&mut ManagementPage, &mut Window, &mut Context<ManagementPage>) + 'static,
+    ) -> Stateful<Div> {
+        self.data_button(id, label, style, enabled && !self.page.transfer_busy(), move |page, window, cx| {
+            if !page.transfer_busy() {
+                run(page, window, cx);
+            }
+        })
+    }
+
+    fn data_button(
         &self,
         id: impl Into<SharedString>,
         label: &'static str,

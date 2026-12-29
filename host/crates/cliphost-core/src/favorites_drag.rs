@@ -433,7 +433,7 @@ fn local_path(path: &str) -> Result<PathBuf, String> {
 /// Resolve legacy image-root-relative locators and file URLs before checking
 /// the component boundary. The descriptor walk still checks every component.
 #[cfg(any(target_os = "macos", test))]
-fn macos_drag_asset_path(locator: &str, library: &Path) -> Result<PathBuf, String> {
+pub(super) fn macos_drag_asset_path(locator: &str, library: &Path) -> Result<PathBuf, String> {
     let source = local_path(locator)?;
     if !source.is_absolute() && locator.contains("://") {
         return Err("收藏图片必须来自本地图片库。".into());
