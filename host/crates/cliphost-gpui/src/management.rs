@@ -37,6 +37,8 @@ mod help;
 pub(crate) use help::{version_info, CHANGELOG_URL, FEEDBACK_URL, PROJECT_URL, SITE_URL};
 #[path = "management_data.rs"]
 mod data;
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+pub(crate) use data::transfer::macos_favorite_export::run as export_favorites;
 
 /// Root gates new LAN actions before awaiting this on normal exit/restart.
 pub async fn flush_management_lan_writes() -> Result<(), String> {
@@ -155,6 +157,8 @@ pub struct ManagementPage {
     data_palette: Option<SettingsPalette>,
     #[cfg(all(windows, feature = "fusion"))]
     storage: data::StorageState,
+    #[cfg(target_os = "macos")]
+    transfer: data::transfer::State<cliphost_core::host::MacFavoriteTransfer>,
     editing_folder: bool,
     change_folder_focus: gpui::FocusHandle,
     data_leave_locked: bool,
@@ -296,6 +300,8 @@ impl ManagementPage {
             data_palette: None,
             #[cfg(all(windows, feature = "fusion"))]
             storage: data::StorageState::default(),
+            #[cfg(target_os = "macos")]
+            transfer: Default::default(),
             editing_folder: false,
             change_folder_focus: cx.focus_handle(),
             data_leave_locked: false,
@@ -343,7 +349,18 @@ impl ManagementPage {
 
     pub fn is_composing(&self, cx: &App) -> bool { self.folder.read(cx).is_composing() }
 
-    pub fn pending_data_writes(&self) -> bool { self.saving || self.clearing }
+    pub fn pending_data_writes(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.transfer.writing() { return true; }
+        self.saving || self.clearing
+    }
+
+    fn transfer_busy(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        { self.transfer.busy() }
+        #[cfg(not(target_os = "macos"))]
+        { false }
+    }
 
     pub fn data_persistence_error(&self) -> Option<String> {
         let errors: Vec<_> = [&self.data_save_error, &self.data_clear_error]
@@ -352,7 +369,7 @@ impl ManagementPage {
     }
 
     pub fn projection_busy(&self, cx: &App) -> bool {
-        self.is_composing(cx) || self.picking || self.pending_data_writes()
+        self.is_composing(cx) || self.picking || self.pending_data_writes() || self.transfer_busy()
     }
 
     pub fn preflight_data_leave(&self, cx: &App) -> Result<(), String> {
@@ -366,6 +383,8 @@ impl ManagementPage {
     pub fn set_data_leave_locked(&mut self, locked: bool, cx: &mut Context<Self>) {
         if self.data_leave_locked != locked {
             self.data_leave_locked = locked;
+            #[cfg(target_os = "macos")]
+            if locked { self.transfer.retire(); }
             self.folder.update(cx, |input, cx| input.set_read_only(locked, cx));
             cx.notify();
         }
@@ -396,6 +415,8 @@ impl ManagementPage {
         if self.page == next {
             return;
         }
+        #[cfg(target_os = "macos")]
+        self.transfer.retire();
         window.blur();
         if next == "docs" {
             self.help = help::HelpState::new(cx);

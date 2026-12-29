@@ -138,6 +138,9 @@ fn menu_actions(rows: &[(&str, bool)], favorite: bool) -> Vec<ItemAction> {
         }
         actions.push(Favorite);
         actions.push(FavoriteTo);
+        if rows.len() <= 50 && rows.iter().all(|row| image_kind(row.0).is_some()) {
+            actions.push(ExportFavorites);
+        }
         actions.push(if rows.iter().all(|row| row.1) {
             Unpin
         } else if rows.iter().any(|row| row.1) {
@@ -555,6 +558,7 @@ impl ClipboardPreview {
         } else {
             Vec::new()
         };
+        let owner = self.window;
         cx.spawn(async move |this, cx| {
             if let Some(source) = item.file_preview.clone() {
                 let worker = host.clone();
@@ -606,6 +610,27 @@ impl ClipboardPreview {
                 },
             );
             let choice = rx.await.ok().flatten();
+            let export_error = if choice == Some(ItemAction::ExportFavorites) {
+                crate::management::export_favorites(
+                    &host,
+                    owner,
+                    lease,
+                    &request,
+                    &item.ids,
+                    false,
+                    cx,
+                    |cx| {
+                        this.update(cx, |view, cx| {
+                            view.macos_selection(cx).as_ref() == Some(&item)
+                        })
+                        .unwrap_or(false)
+                    },
+                )
+                .await
+                .err()
+            } else {
+                None
+            };
             let tools = if choice == Some(ItemAction::TextTools) {
                 Some(
                     Owner::run(tools_owner, &host, &item.ids, false, &request, cx, |cx| {
@@ -732,6 +757,11 @@ impl ClipboardPreview {
                     ItemAction::Edit => this.run_menu_action("edit", item.ids, cx),
                     ItemAction::Favorite => this.favorite_save_invoked(item.id, None, None, cx),
                     ItemAction::FavoriteTo => this.open_favorite_save(item.ids, cx),
+                    ItemAction::ExportFavorites => {
+                        if let Some(error) = export_error {
+                            this.show_notice(error, cx);
+                        }
+                    }
                     ItemAction::SplitLines => this.macos_split_lines(item.id, request, cx),
                     ItemAction::SplitFiles => this.run_menu_action("split-files", item.ids, cx),
                     ItemAction::Reveal | ItemAction::RevealFolder => {
@@ -942,7 +972,16 @@ mod tests {
         assert_eq!(
             menu_actions(&[text], false),
             [
-                Copy, CopyPlain, TextTools, PasteQueue, Pin, Edit, Favorite, FavoriteTo, MoveToTop,
+                Copy,
+                CopyPlain,
+                TextTools,
+                PasteQueue,
+                Pin,
+                Edit,
+                Favorite,
+                FavoriteTo,
+                ExportFavorites,
+                MoveToTop,
                 Delete
             ]
         );
@@ -964,6 +1003,7 @@ mod tests {
                 Edit,
                 Favorite,
                 FavoriteTo,
+                ExportFavorites,
                 Unpin,
                 Delete
             ]
@@ -978,6 +1018,7 @@ mod tests {
                 PasteQueue,
                 Favorite,
                 FavoriteTo,
+                ExportFavorites,
                 ToggleTop,
                 Delete
             ]
@@ -1002,6 +1043,27 @@ mod tests {
         assert!(!menu_actions(&[image, text], false).contains(&PinImages));
         assert!(!menu_actions(&[files], false).contains(&Recognize));
         assert!(menu_actions(&[], false).is_empty());
+    }
+
+    #[test]
+    fn macos_selection_export_history_checks_every_row_and_limit() {
+        let text = ("TextClipItem", false);
+        let image = ("ImageClipItem", true);
+        let allowed = |rows: &[(&str, bool)]| {
+            menu_actions(rows, false).contains(&ItemAction::ExportFavorites)
+        };
+        assert!(allowed(&[
+            image,
+            ("HtmlClipItem", false),
+            text,
+            ("LinkClipItem", true)
+        ]));
+        assert!(allowed(&[("QQRichTextItem", false); 50]));
+        assert!(!allowed(&[text; 51]));
+        assert!(!allowed(&[]));
+        for kind in ["FileClipItem", "Directory", "QuickerAction", "Unknown"] {
+            assert!(!allowed(&[text, (kind, true), image]));
+        }
     }
 
     #[test]

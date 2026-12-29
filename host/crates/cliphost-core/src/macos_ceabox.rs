@@ -1,5 +1,5 @@
-//! The Mac search surface copies a single accepted snapshot or opens a
-//! favorites folder. It never starts an external app or sends keyboard events.
+//! Return and Copy never start an external app or send keyboard events.
+//! An explicit paste back requires a separate, one-shot list destination.
 use super::*;
 use crate::clipboard_payload::{pasteboard_version, PreparedClipboard};
 
@@ -149,6 +149,56 @@ impl Accepted {
 }
 
 impl HostState {
+    // Compete for the same one-shot ticket as Enter/Copy. A failed paste
+    // cannot replay its ticket through the copy path, or vice versa.
+    pub(in crate::host) fn claim_search_paste(
+        &self,
+        request: &NativeCeaBoxExecuteRequest,
+        version: i64,
+    ) -> Result<(String, bool, [u8; 32]), String> {
+        let row = request.macos_result.as_ref().ok_or(RETIRED)?;
+        let mut inner = self.inner.lock();
+        if request.owner != Arc::as_ptr(&self.inner) as usize
+            || !request_matches(&inner.ceabox, request)
+            || inner.ceabox.execution_claimed
+            || !inner.ceabox.source.includes(row.target.source)
+            || row.folder
+            || version < 0
+            || row.board != Some(version)
+        {
+            return Err(RETIRED.into());
+        }
+        inner.ceabox.execution_claimed = true;
+        Ok((
+            row.target.id.clone(),
+            row.target.source == CeaBoxSource::Favorite,
+            row.revision,
+        ))
+    }
+
+    pub(in crate::host) fn search_paste_current(
+        &self,
+        inner: &HostInner,
+        request: &NativeCeaBoxExecuteRequest,
+    ) -> bool {
+        request.owner == Arc::as_ptr(&self.inner) as usize
+            && request_matches(&inner.ceabox, request)
+            && inner.ceabox.execution_claimed
+    }
+
+    #[cfg(test)]
+    pub(in crate::host) fn search_paste_fixture(
+        &self,
+        item: &ceabox::CeaBoxItem,
+        version: i64,
+    ) -> NativeCeaBoxExecuteRequest {
+        let mut request = self.capture_macos_ceabox_execute(item).unwrap();
+        let row = request.macos_result.as_mut().unwrap();
+        assert!(row.board.is_none()); // headless fixture, never sample the general board
+        row.board = Some(version);
+        request
+    }
+
     /// Called on the UI thread before dispatch. Bind the source, row and full
     /// pasteboard change count here, never after the asynchronous store read.
     pub fn capture_macos_ceabox_execute(

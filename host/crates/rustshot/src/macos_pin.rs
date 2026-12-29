@@ -67,6 +67,8 @@ unsafe extern "C" {
     #[cfg(test)]
     fn rustshot_macos_pin_test_text() -> bool;
     #[cfg(test)]
+    fn rustshot_macos_pin_test_inline(clipboard: bool) -> i32;
+    #[cfg(test)]
     fn rustshot_macos_pin_test_text_image(clipboard: bool) -> i32;
     #[cfg(test)]
     fn rustshot_macos_pin_test_reading() -> bool;
@@ -164,7 +166,8 @@ pub fn pin_images(images: &[Vec<u8>]) -> Result<(), PinError> {
     check(unsafe { rustshot_macos_pin_images(parts.as_ptr(), parts.len()) })
 }
 
-/// Pin plain UTF-8 text. Copy always uses the entire original string.
+/// Pin plain UTF-8 text. Inline edits affect only the pin. Copy uses the
+/// selection when present and the entire text otherwise.
 pub fn pin_text(text: &str) -> Result<(), PinError> {
     if text.trim().is_empty() {
         return Err(PinError::InvalidContent);
@@ -274,6 +277,7 @@ pub enum ItemAction {
     PastePlainTo = 1 << 31,
     PasteReversedTo = 1 << 32,
     RevealFolder = 1 << 33,
+    ExportFavorites = 1 << 34,
 }
 
 fn menu_mask(actions: &[ItemAction]) -> u64 {
@@ -365,6 +369,13 @@ mod tests {
         assert_eq!(menu_choice(&choices, reverse | 1), None);
         assert_eq!(menu_choice(&choices, 0), None);
         assert_eq!(menu_choice(&choices, 1 << 31), Some(PastePlainTo));
+        let export = 1u64 << 34;
+        assert_eq!(menu_choice(&choices, export), None);
+        assert_eq!(menu_mask(&[ExportFavorites]), export);
+        assert_eq!(
+            menu_choice(&[ExportFavorites], export),
+            Some(ExportFavorites)
+        );
     }
 
     #[test]
@@ -468,6 +479,16 @@ mod tests {
     #[test]
     fn edited_text_is_limited_by_utf8_bytes_without_opening_a_window() {
         assert!(unsafe { rustshot_macos_pin_test_text() });
+    }
+
+    #[test]
+    fn macos_pin_inline_selection_limits_and_history_are_independent_of_preview() {
+        assert_eq!(unsafe { rustshot_macos_pin_test_inline(false) }, 0);
+    }
+
+    #[test]
+    fn macos_pin_inline_private_pasteboard_copies_selection_and_guards_plain_paste() {
+        assert_eq!(unsafe { rustshot_macos_pin_test_inline(true) }, 0);
     }
 
     #[test]

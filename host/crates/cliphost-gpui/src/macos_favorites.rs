@@ -146,6 +146,12 @@ fn choices(
             }
             entries.push(SEPARATOR);
         }
+        if folder || text || image {
+            entries.push((
+                "export-favorites",
+                tr("导出为收藏文件…", "Export as Favorites File…"),
+            ));
+        }
         entries.extend([
             ("edit", tr("编辑…", "Edit…")),
             ("rename", tr("重命名…", "Rename…")),
@@ -524,11 +530,37 @@ impl NativeFavoritesView {
             })
             .collect::<Vec<_>>();
         let choice = popup_with_version(&labels, clipboard_indices(&items, &id, scope.full_page));
+        let owner = self.window;
         cx.spawn(async move |this, cx| {
             let (key, version) = choice
                 .await
                 .map(|(i, version)| (items.get(i).map(|entry| entry.0), version))
                 .unwrap_or((None, -1));
+            let current = |cx: &mut gpui::AsyncApp| {
+                this.update(cx, |view, cx| {
+                    view.menu_lease
+                        .as_ref()
+                        .is_some_and(|(current, item)| *current == lease && *item == id)
+                        && view.macos_menu_scope(&id, cx).as_ref() == Some(&scope)
+                })
+                .unwrap_or(false)
+            };
+            let export_error = if key == Some("export-favorites") {
+                crate::management::export_favorites(
+                    &host,
+                    owner,
+                    lease,
+                    &ticket,
+                    std::slice::from_ref(&id),
+                    true,
+                    cx,
+                    &current,
+                )
+                .await
+                .err()
+            } else {
+                None
+            };
             let tools = if key == Some("text-tools") {
                 Some(
                     Owner::run(
@@ -538,15 +570,7 @@ impl NativeFavoritesView {
                         true,
                         &ticket,
                         cx,
-                        |cx| {
-                            this.update(cx, |view, cx| {
-                                view.menu_lease
-                                    .as_ref()
-                                    .is_some_and(|(current, item)| *current == lease && *item == id)
-                                    && view.macos_menu_scope(&id, cx).as_ref() == Some(&scope)
-                            })
-                            .unwrap_or(false)
-                        },
+                        current,
                     )
                     .await,
                 )
@@ -663,6 +687,7 @@ impl NativeFavoritesView {
                     return;
                 }
                 match key {
+                    "export-favorites" => this.error = export_error,
                     "paste-to" | "paste-plain-to" => {
                         let (Some(target), Some(selection)) = (target, selection) else {
                             return;
@@ -973,12 +998,13 @@ mod tests {
     #[test]
     fn macos_favorites_only_offer_supported_row_commands() {
         let management = ["edit", "rename", "move", "delete"];
-        assert_eq!(keys(Some(("Favorites", true)), true), management);
+        let portable = ["export-favorites", "edit", "rename", "move", "delete"];
+        assert_eq!(keys(Some(("Favorites", true)), true), portable);
         assert_eq!(keys(Some(("QuickerAction", false)), true), management);
         for kind in ["Text", "Html", "QQRichText", "Link"] {
             let actions = keys(Some((kind, false)), true);
             assert_eq!(&actions[..3], &["copy-only", "text-tools", "pin"]);
-            assert_eq!(&actions[3..], &management);
+            assert_eq!(&actions[3..], &portable);
             assert!(keys(Some((kind, false)), false).contains(&"text-tools"));
             assert!(!keys(Some((kind, true)), false).contains(&"text-tools"));
         }
@@ -1003,8 +1029,23 @@ mod tests {
                 "reveal-file"
             ]
         );
-        assert_eq!(&image[10..], &management);
+        assert_eq!(&image[10..], &portable);
         assert!(!keys(Some(("Image", false)), false).contains(&"ocr"));
+    }
+
+    #[test]
+    fn macos_selection_export_favorites_include_subtrees_in_both_views() {
+        for full in [false, true] {
+            let export = |row| keys(row, full).contains(&"export-favorites");
+            assert!(export(Some(("Favorites", true))));
+            for kind in ["Text", "Html", "QQRichText", "Link", "Image"] {
+                assert!(export(Some((kind, false))));
+            }
+            for kind in ["File", "Directory", "QuickerAction", "Unknown"] {
+                assert!(!export(Some((kind, false))));
+            }
+            assert!(!export(None));
+        }
     }
 
     #[test]

@@ -23,6 +23,53 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+/// Reopen a staged child by its generated leaf, even if the parent directory
+/// has since moved. Only for checking identity before rollback.
+pub(super) fn staged_child(parent: &File, name: &std::ffi::CStr) -> Option<File> {
+    if name.to_bytes().contains(&b'/') {
+        return None;
+    }
+    let fd = unsafe { eaclip_open_local_child(parent.as_raw_fd(), name.as_ptr(), true, true) };
+    (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) })
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Stamp {
+    identity: (u64, u64),
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    pub(super) fn read(file: &File) -> Result<Self, String> {
+        let m = file.metadata().map_err(|_| unavailable())?;
+        Ok(Self {
+            identity: (m.dev(), m.ino()),
+            size: m.len(),
+            modified: (m.mtime(), m.mtime_nsec()),
+            changed: (m.ctime(), m.ctime_nsec()),
+        })
+    }
+
+    pub(super) fn verify(&self, path: &Path) -> Result<(), String> {
+        let file = open_for_reveal(path, true).ok_or_else(unavailable)?;
+        if *self != Self::read(&file)? {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+
+    // A successful rename can change ctime, never identity, size or mtime.
+    pub(super) fn renamed(&self, file: &File) -> Result<Self, String> {
+        let new = Self::read(file)?;
+        if new.identity != self.identity || new.size != self.size || new.modified != self.modified {
+            return Err(unavailable());
+        }
+        Ok(new)
+    }
+}
+
 pub(super) fn cloud_path(path: &Path) -> bool {
     path.components().any(|part| {
         let name = part.as_os_str().to_string_lossy().to_ascii_lowercase();
@@ -119,7 +166,9 @@ impl HostState {
         if item.kind != crate::model::ClipKind::ImageClipItem {
             return crate::paste::prepare_copy_record(item, &self.paste_options());
         }
-        crate::clipboard_payload::prepare_managed_image(self.read_macos_managed_image(item, history_digest)?)
+        crate::clipboard_payload::prepare_managed_image(
+            self.read_macos_managed_image(item, history_digest)?,
+        )
     }
 
     pub(super) fn read_macos_managed_image(
@@ -138,9 +187,9 @@ impl HostState {
         }
         let bytes = read_local_image(path, crate::clipboard_sync::MAX_IMAGE_BYTES as u64)
             .ok_or("请确认受管图片仍可访问且未超过 32 MiB。")?;
-        if history_digest.is_some_and(|digest| {
-            !crate::model::sha256_hex(&bytes).eq_ignore_ascii_case(digest)
-        }) {
+        if history_digest
+            .is_some_and(|digest| !crate::model::sha256_hex(&bytes).eq_ignore_ascii_case(digest))
+        {
             return Err("原图已更改，请重新选择。".into());
         }
         Ok(bytes)

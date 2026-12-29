@@ -1,5 +1,6 @@
 //! An explicit, one-shot media import. Only the first phase reads AppKit
 //! contents; checking and committing are workers and never start a monitor.
+use super::macos_local_paths::Stamp;
 use super::*;
 use crate::clipboard::{FavoriteBoard, FavoriteMedia};
 use std::{
@@ -236,7 +237,7 @@ impl Selection {
     }
 }
 
-fn root_order(paths: &AppPaths) -> Result<Vec<String>, String> {
+pub(super) fn root_order(paths: &AppPaths) -> Result<Vec<String>, String> {
     let config: crate::extra_settings::FavorSettings =
         crate::config_compat::load(&paths.configs.join("FavorConfig.json"))
             .map_err(|_| failed())?;
@@ -326,15 +327,21 @@ impl MacClipboardFavorite {
 unsafe extern "C" {
     fn eaclip_favorite_image_create(directory: i32, name: *const c_char) -> i32;
     fn eaclip_favorite_image_discard(directory: i32, name: *const c_char, file: i32);
+    fn eaclip_favorite_publish_file(
+        directory: i32,
+        name: *const c_char,
+        file: i32,
+        destination: *const c_char,
+    ) -> bool;
 }
 
-struct Asset {
+pub(super) struct Asset {
     directory: Arc<File>,
     name: CString,
-    file: File,
+    file: Option<File>,
     path: String,
     committed: bool,
-    stamp: Option<(u64, std::time::SystemTime)>,
+    stamp: Option<Stamp>,
 }
 
 impl Asset {
@@ -346,8 +353,17 @@ impl Asset {
     ) -> Result<Self, String> {
         let extension = if gif { "gif" } else { "png" };
         let leaf = format!("favorite-{}.{extension}", Uuid::new_v4().simple());
+        Self::write_new(directory, library, &leaf, bytes)
+    }
+
+    pub(super) fn write_new(
+        directory: Arc<File>,
+        library: &Path,
+        leaf: &str,
+        bytes: &[u8],
+    ) -> Result<Self, String> {
         let path = library
-            .join(&leaf)
+            .join(leaf)
             .into_os_string()
             .into_string()
             .map_err(|_| failed())?;
@@ -359,47 +375,87 @@ impl Asset {
         let mut asset = Self {
             directory,
             name,
-            file: unsafe { File::from_raw_fd(fd) },
+            file: Some(unsafe { File::from_raw_fd(fd) }),
             path,
             committed: false,
             stamp: None,
         };
-        asset.file.write_all(bytes).map_err(|_| failed())?;
-        asset.file.sync_all().map_err(|_| failed())?;
-        asset.stamp = Some(asset.stamp()?);
-        let actual = macos_local_paths::read_pinned_preview(
-            Path::new(&asset.path),
-            &asset.file,
-            bytes.len(),
-        );
+        let file = asset.file.as_mut().ok_or_else(failed)?;
+        file.write_all(bytes).map_err(|_| failed())?;
+        file.sync_all().map_err(|_| failed())?;
+        asset.stamp = Some(Stamp::read(file)?);
+        let actual =
+            macos_local_paths::read_pinned_preview(Path::new(&asset.path), file, bytes.len());
         if actual.as_deref() != Some(bytes) {
             return Err(failed());
         }
         Ok(asset)
     }
 
-    fn stamp(&self) -> Result<(u64, std::time::SystemTime), String> {
-        let meta = self.file.metadata().map_err(|_| failed())?;
-        Ok((meta.len(), meta.modified().map_err(|_| failed())?))
+    /// A large import keeps one directory handle plus per-file metadata.
+    pub(super) fn release_handle(&mut self) {
+        self.file = None;
     }
 
-    fn verify(&self) -> Result<(), String> {
-        macos_local_paths::verify_pin(&self.path, &self.file).map_err(|_| changed())?;
-        if self.stamp != Some(self.stamp()?) {
-            return Err(changed());
+    pub(super) fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub(super) fn retain(&mut self) {
+        self.committed = true;
+    }
+
+    // Only expose a complete package. Both names are relative to the same
+    // pinned directory, and a competing writer's file can never be replaced.
+    pub(super) fn finish_as(mut self, leaf: &str) -> Result<(), String> {
+        let name = CString::new(leaf).map_err(|_| failed())?;
+        let path = Path::new(&self.path)
+            .with_file_name(leaf)
+            .into_os_string()
+            .into_string()
+            .map_err(|_| failed())?;
+        self.verify()?;
+        let file = self.file.as_ref().ok_or_else(failed)?;
+        if !unsafe {
+            eaclip_favorite_publish_file(
+                self.directory.as_raw_fd(),
+                self.name.as_ptr(),
+                file.as_raw_fd(),
+                name.as_ptr(),
+            )
+        } {
+            return Err(failed());
         }
+        self.name = name;
+        self.path = path;
+        self.stamp = Some(self.stamp.as_ref().ok_or_else(failed)?.renamed(file)?);
+        self.verify()?;
+        self.retain();
         Ok(())
+    }
+
+    pub(super) fn verify(&self) -> Result<(), String> {
+        self.stamp
+            .as_ref()
+            .ok_or_else(changed)?
+            .verify(Path::new(&self.path))
+            .map_err(|_| changed())
     }
 }
 
 impl Drop for Asset {
     fn drop(&mut self) {
         if !self.committed {
+            let held = self.file.take().or_else(|| {
+                let file = macos_local_paths::staged_child(&self.directory, &self.name)?;
+                (self.stamp.as_ref()? == &Stamp::read(&file).ok()?).then_some(file)
+            });
+            let Some(file) = held else { return };
             unsafe {
                 eaclip_favorite_image_discard(
                     self.directory.as_raw_fd(),
                     self.name.as_ptr(),
-                    self.file.as_raw_fd(),
+                    file.as_raw_fd(),
                 );
             }
         }

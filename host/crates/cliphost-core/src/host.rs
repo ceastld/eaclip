@@ -79,6 +79,14 @@ mod macos_local_paths;
 mod macos_favorite_clipboard;
 #[cfg(target_os = "macos")]
 pub use macos_favorite_clipboard::MacClipboardFavorite;
+#[cfg(any(target_os = "macos", test))]
+#[path = "favorite_transfer.rs"]
+mod favorite_transfer;
+#[cfg(target_os = "macos")]
+#[path = "macos_favorite_transfer.rs"]
+mod macos_favorite_transfer;
+#[cfg(target_os = "macos")]
+pub use macos_favorite_transfer::{MacFavoriteTransfer, MacSelectionExport};
 #[cfg(any(target_os = "macos", all(windows, test)))]
 #[path = "macos_fifo.rs"]
 mod macos_fifo;

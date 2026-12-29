@@ -41,7 +41,8 @@ static BOOL ecWorking;
 
 static void ecOpen(uint32_t action) {
     uint64_t token = 0;
-    if (action == ECShow || action == ECFavorites || action == ECResume) token = ec_return_capture();
+    if (action == ECShow || action == ECFavorites || action == ECResume ||
+        (action == ECSearch && !ecToken)) token = ec_return_capture();
     else ec_return_clear();
     ecSend(action, token, NULL);
 }
@@ -263,8 +264,8 @@ static BOOL ecEnable(void) {
                 @"本次启用列表回贴    ⌘↩" : @"Enable Paste Back from Lists for This Session    ⌘↩"
                 action:@selector(toggleReturn:) keyEquivalent:@""];
             back.target = self;
-            back.toolTip = self.chinese ? @"从其他应用打开历史或收藏，选中后按 ⌘↩ 粘贴到原输入框。" :
-                @"Open History or Favorites from another app. Select an item and press ⌘↩ to paste back.";
+            back.toolTip = self.chinese ? @"从其他应用打开历史、收藏或聚合搜索，选中后按 ⌘↩ 粘贴到原输入框。" :
+                @"Open History, Favorites or Search from another app. Select an item and press ⌘↩ to paste back.";
             NSMenuItem *quickKey = [menu addItemWithTitle:self.chinese ?
                 @"本次启用便捷粘贴    ⌥`" : @"Enable Quick Paste for This Session    ⌥`"
                 action:@selector(toggleQuick:) keyEquivalent:@""];
@@ -433,11 +434,13 @@ int main(void) {
         if (ecShortcutEvent(ECResume, YES) != noErr || sent != ECResume || lastToken != 2) return 10;
         ecOpen(ECShow);
         if (sent != ECShow || lastToken != 3 || sends != 3 || clears) return 11;
+        if (ecShortcutEvent(ECSearch, YES) != noErr || sent != ECSearch || lastToken != 4) return 15;
+        ecToken = 7; // No return snapshot while a queue is armed.
         for (NSNumber *tag in @[@(ECSearch), @(ECRegion), @(ECPin)]) {
             if (ecShortcutEvent(tag.unsignedIntValue, YES) != noErr || lastToken != 0) return 12;
         }
-        if (sends != 6 || clears != 3 || captures != 3) return 13;
-        if (ecShortcutEvent(ECQuit, YES) != eventNotHandledErr || sends != 6) return 14;
+        if (sends != 7 || clears != 3 || captures != 4) return 13;
+        if (ecShortcutEvent(ECQuit, YES) != eventNotHandledErr || sends != 7) return 14;
         puts("History and Favorites passed independent shortcut and target checks.");
     }
     return 0;

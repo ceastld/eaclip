@@ -128,6 +128,8 @@ jobs:
           grep -F 'macos_pin_text_image_renders_full_multiline_both_themes_and_rejects_overflow ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_text_image_private_pasteboard_rejects_stale_copy_and_tags_png ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_history_text_trims_oldest_and_keeps_redo_until_edit ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_pin_inline_selection_limits_and_history_are_independent_of_preview ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_pin_inline_private_pasteboard_copies_selection_and_guards_plain_paste ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_history_byte_budget_preserves_the_immediate_inverse ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_history_images_keep_both_stacks_on_rejected_restores ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_history_redaction_protects_branches_and_closed_snapshots ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -412,6 +414,21 @@ jobs:
           grep -F 'macos_finder_opens_only_the_first_checked_parent_and_rejects_replacements ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_delete_consumes_only_the_visible_original_revision ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_delete_transaction_rolls_back_after_a_late_cancel ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_transfer_roundtrip_preserves_shared_order_and_clears_provenance ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_transfer_omits_external_files_commands_and_unavailable_images ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_transfer_rejects_damaged_unknown_cyclic_or_oversized_packages ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_transfer_append_uses_one_transaction_and_never_updates_existing_favorites ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_transfer_native_preview_roundtrips_into_a_new_folder_and_notifies_once ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_transfer_native_rolls_back_assets_and_rows_on_cancel_or_replacement ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_transfer_native_never_overwrites_or_publishes_a_changed_snapshot ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_transfer_native_rejects_links_wrong_hosts_and_stale_destinations ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_selected_export_keeps_only_descendants_and_internal_shared_edges ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_selected_export_history_uses_the_selection_order_without_source_mutation ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_selected_export_rechecks_page_revision_visibility_and_directory ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_selected_export_folder_skips_actions_but_never_exports_unselected_siblings ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_selected_export_history_images_require_the_original_encoded_bytes ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_ceabox_paste_checks_displayed_revision_window_and_board_without_fallback ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_ceabox_paste_private_board_retires_before_delivery_or_press ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_publish_checks_rich_content_and_private_board_exactly_once ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_rejects_replaced_file_references_before_private_board_write ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_arm_uses_visible_endpoint_once_without_displacing_a_queue ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -451,7 +468,7 @@ jobs:
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
             -- macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: \
-            history_multi_select:: process::model::tests:: \
+            history_multi_select:: process::model::tests:: macos_favorite_transfer_ macos_selection_export_ \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_pages_are_flat_and_every_field_has_one_destination \
             macos_destination::tests:: history_ocr::tests:: macos_editor_paste_ macos_list_edit_menu_ macos_hover_ \
             macos_option_drag_ macos_history_drop_ macos_favorite_rasters_ \
@@ -497,6 +514,16 @@ jobs:
           grep -F 'super_menu_navigation_combines_counts_without_changing_config_routes ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_list_edit_menu_requires_one_focused_unblocked_list ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_finder_uses_the_first_selected_record_even_for_mixed_batches ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_favorite_transfer_only_confirms_the_reviewed_plan_once ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_favorite_transfer_closing_or_replacing_cancels_each_stage ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_favorite_transfer_uses_unambiguous_archive_names_and_sizes ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_favorite_transfer_search_opens_the_retained_data_page ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_selection_export_favorites_include_subtrees_in_both_views ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_selection_export_history_checks_every_row_and_limit ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_selection_export_preview_includes_destination_and_disclosures ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_selection_export_requires_current_order_and_explicit_confirmation ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_ceabox_paste_back_needs_an_unmodified_command_and_visible_target ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_return_search_binds_only_the_requested_presentation ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_copy_as_gif_requires_a_single_image ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'pdf_requires_one_to_128_managed_images ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_image_tools_route_exact_counts_and_reject_mixed_records ... ok' "$RUNNER_TEMP/mac-actions.txt"
