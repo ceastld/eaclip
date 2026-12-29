@@ -8,10 +8,12 @@
 
 0.34.7 在安装升级验证中发现兼容性问题，未公开发布。
 
-## [EaClip 0.34.16](https://github.com/ceastld/eaclip/releases/tag/rust-v0.34.16)
+0.34.16 在书签回归测试中未通过，未公开发布，相关改动由 0.34.17 承接。
+
+## [EaClip 0.34.17](https://github.com/ceastld/eaclip/releases/tag/rust-v0.34.17)
 
 - 在贴图上直接选字后，取消选择即可使用右上角悬浮按钮，按 `Esc` 或双击空白处可关闭贴图。双击文字选词，三击选中整行。
-- 新增本地收藏迁移和单条浏览器书签删除，简化书签连接，粘贴进程和剪贴板黑名单支持搜索多选。详见[完整更新说明](../release-notes/rust-v0.34.16.md)。
+- 新增本地收藏迁移和单条浏览器书签删除，简化书签连接，粘贴进程和剪贴板黑名单支持搜索多选。详见[完整更新说明](../release-notes/rust-v0.34.17.md)。
 
 ## [EaClip 0.34.15](https://github.com/ceastld/eaclip/releases/tag/rust-v0.34.15)
 
