@@ -6,7 +6,7 @@
 #include <string.h>
 
 static const CGFloat rowHeight = 40, rowsTop = 50;
-static const NSInteger closeHit = -2, noHit = -1;
+static const NSInteger pinHit = -3, closeHit = -2, noHit = -1;
 
 @interface ECQuickPanel : NSPanel
 @end
@@ -21,6 +21,7 @@ static const NSInteger closeHit = -2, noHit = -1;
 @property(nonatomic) ECQuickPanelEvent callback;
 @property(nonatomic, copy) NSArray<NSDictionary *> *items;
 @property(nonatomic) BOOL english, paste, canArm, canDelete, closeHovered;
+@property(nonatomic) BOOL pinHovered;
 @property(nonatomic) NSInteger selected, first, visibleRows, pressed;
 @property(nonatomic) NSPoint hoverAnchor;
 @property(nonatomic) CGFloat scrollRemainder;
@@ -180,11 +181,17 @@ static NSString *kindSymbol(NSString *type) {
 
 - (CGFloat)split { return floor(self.bounds.size.width * .46); }
 - (NSRect)closeRect { return NSMakeRect(NSMaxX(self.bounds) - 38, 9, 26, 26); }
+- (NSRect)pinRect { return NSMakeRect(NSMinX(self.closeRect) - 68, 9, 60, 26); }
+- (BOOL)canPin {
+    return _preview && !_unavailable && _selected >= 0 && _selected < (NSInteger)_items.count &&
+        [_items[_selected][@"kind"] isEqual:@"image"];
+}
 - (NSRect)rowRect:(NSInteger)index {
     return NSMakeRect(8, rowsTop + (index - _first) * rowHeight, self.split - 17, rowHeight);
 }
 - (NSInteger)hit:(NSPoint)point {
     if (NSPointInRect(point, self.closeRect)) return closeHit;
+    if (self.canPin && NSPointInRect(point, self.pinRect)) return pinHit;
     NSInteger slot = (NSInteger)floor((point.y - rowsTop) / rowHeight);
     NSInteger index = _first + slot;
     if (slot >= 0 && slot < _visibleRows && index < (NSInteger)_items.count &&
@@ -195,6 +202,7 @@ static NSString *kindSymbol(NSString *type) {
 - (void)selectRow:(NSInteger)index {
     if (index == _selected) return;
     _selected = index;
+    _pinHovered = NO;
     _first = MAX(0, MAX(index - _visibleRows + 1, MIN(_first, index)));
     _pressed = noHit;
     ++_imageRevision;
@@ -246,7 +254,8 @@ static NSString *kindSymbol(NSString *type) {
     if (hypot(point.x - _hoverAnchor.x, point.y - _hoverAnchor.y) < 3) return;
     _hoverAnchor = point;
     NSInteger hit = [self hit:point];
-    if (_closeHovered != (hit == closeHit)) {
+    if (_closeHovered != (hit == closeHit) || _pinHovered != (hit == pinHit)) {
+        _pinHovered = hit == pinHit;
         _closeHovered = hit == closeHit;
         self.needsDisplay = YES;
     }
@@ -260,6 +269,7 @@ static NSString *kindSymbol(NSString *type) {
 - (void)mouseExited:(NSEvent *)event {
     _hoverAnchor = [self eventPoint:event];
     _closeHovered = NO;
+    _pinHovered = NO;
     self.needsDisplay = YES;
 }
 
@@ -289,7 +299,15 @@ static NSString *kindSymbol(NSString *type) {
     if (event.phase & NSEventPhaseBegan) _scrollRemainder = 0;
     [self wheel:event.scrollingDeltaY precise:event.hasPreciseScrollingDeltas point:[self eventPoint:event]];
 }
-- (void)mouseDown:(NSEvent *)event { _pressed = [self hit:[self eventPoint:event]]; }
+- (void)pressAt:(NSPoint)point {
+    _pressed = [self hit:point];
+    // Resolve on mouse down so a subsequent Option-up cannot paste instead.
+    if (_pressed == pinHit) {
+        _pressed = noHit;
+        [self emit:ECQuickPanelPin];
+    }
+}
+- (void)mouseDown:(NSEvent *)event { [self pressAt:[self eventPoint:event]]; }
 - (void)releaseAt:(NSPoint)point {
     NSInteger hit = [self hit:point], pressed = _pressed;
     _pressed = noHit;
@@ -415,7 +433,17 @@ static NSString *kindSymbol(NSString *type) {
              NSColor.secondaryLabelColor, NSTextAlignmentRight);
     NSString *kind = _items[_selected][@"kind"];
     drawSymbol(kindSymbol(kind), NSMakeRect(split + 16, 14, 16, 16), NSColor.controlAccentColor);
-    drawLine(kindName(kind, _english), NSMakeRect(split + 40, 0, width - split - 84, 44),
+    CGFloat titleWidth = width - split - 84;
+    if (self.canPin) {
+        NSRect pin = self.pinRect;
+        titleWidth -= 68;
+        NSColor *tint = NSColor.controlAccentColor;
+        fillRound(pin, 13, [tint colorWithAlphaComponent:_pinHovered ? .24 : .12]);
+        drawSymbol(@"pin", NSMakeRect(pin.origin.x + 8, 15, 14, 14), tint);
+        drawLine(_english ? @"Pin" : @"贴图", NSMakeRect(pin.origin.x + 24, 9, 30, 26),
+                 [NSFont systemFontOfSize:12 weight:NSFontWeightMedium], tint, NSTextAlignmentCenter);
+    }
+    drawLine(kindName(kind, _english), NSMakeRect(split + 40, 0, titleWidth, 44),
              [NSFont systemFontOfSize:13 weight:NSFontWeightMedium], NSColor.secondaryLabelColor, NSTextAlignmentLeft);
     NSRect close = self.closeRect;
     fillRound(close, 13, [NSColor.labelColor colorWithAlphaComponent:_closeHovered ? .15 : .07]);
@@ -767,6 +795,20 @@ int main(void) {
         CHECK(testCount == 10 && testSession == 55 && testAction == ECQuickPanelChanged && testIndex == 2);
         ec_quick_panel_close(55);
         CHECK(!activePanel && testCount == 10 && NSApp.keyWindow == key);
+        CHECK(ec_quick_panel_show(56, testModel.bytes, testModel.length, false, true, fixtureEvent));
+        ECQuickSurface *pinView = surface();
+        NSPoint pinPoint = fixturePoint(pinView.pinRect);
+        CHECK([pinView hit:pinPoint] != pinHit && ec_quick_panel_select(56, 1));
+        CHECK([pinView hit:pinPoint] != pinHit);
+        NSData *still = testPNG(3);
+        ec_quick_panel_image(56, 1, still.bytes, still.length);
+        CHECK(waitForPreview() && pinView.canPin && [pinView hit:pinPoint] == pinHit);
+        [pinView pointerMoved:pinPoint];
+        CHECK(paintFixture(pinView, NSAppearanceNameAqua));
+        [pinView pressAt:pinPoint];
+        [pinView releaseAt:pinPoint];
+        CHECK(!activePanel && testCount == 11 && testAction == ECQuickPanelPin &&
+              testSession == 56 && testIndex == 1 && NSApp.keyWindow == key);
         puts("Quick Paste panel interactions passed");
         return 0;
     }

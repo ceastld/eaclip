@@ -15,6 +15,7 @@ enum {
     ECQuickPanelChanged = 1,
     ECQuickPanelConfirm = 2,
     ECQuickPanelCancel = 3,
+    ECQuickPanelPin = 4,
 };
 
 bool ec_quick_panel_show(uint64_t session, const uint8_t *json, size_t len,

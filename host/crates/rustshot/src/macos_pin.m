@@ -2678,6 +2678,7 @@ bool rustshot_macos_pin_menu(uint64_t actions, uint64_t submenu, const uint8_t *
                 add(33554432, @"连续粘贴…", @"Paste Queue…");
                 add(67108864, @"预览视频、截帧与 GIF…", @"Preview Video, Extract Frame or GIF…");
                 add(134217728, @"预览文本文件…", @"Preview Text File…");
+                add(1ull << 35, @"选择文件预览…", @"Choose File to Preview…");
                 add(268435456, @"查看图片、取色与测量…", @"Inspect Image, Pick Color and Measure…");
                 add(2, @"贴到屏幕", @"Pin to Screen");
                 add(32768, @"多图贴到屏幕", @"Pin Selected Images");

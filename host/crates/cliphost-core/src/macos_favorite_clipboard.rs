@@ -1,5 +1,5 @@
-//! An explicit, one-shot media import. Only the first phase reads AppKit
-//! contents; checking and committing are workers and never start a monitor.
+//! Explicit one-shot media imports. Only clipboard imports read AppKit
+//! contents. Checking and committing use workers and never start a monitor.
 use super::macos_local_paths::Stamp;
 use super::*;
 use crate::clipboard::{FavoriteBoard, FavoriteMedia};
@@ -9,6 +9,9 @@ use std::{
     io::Write,
     os::fd::{AsRawFd, FromRawFd},
 };
+
+#[path = "macos_favorite_image.rs"]
+mod local_image;
 
 #[cfg(test)]
 #[path = "macos_favorite_clipboard_tests.rs"]
@@ -39,8 +42,7 @@ fn failed() -> String {
 }
 
 struct Selection {
-    board: FavoriteBoard,
-    version: i64,
+    clipboard: Option<(FavoriteBoard, i64)>,
     page: NativeClipboardActionRequest,
     _hold: NativeRevealRequest,
     expires: Instant,
@@ -53,6 +55,7 @@ enum Media {
     Raw(FavoriteMedia),
     Images(Vec<(bool, Vec<u8>)>),
     Files(Vec<String>, Vec<File>),
+    LocalImage(local_image::Import),
 }
 
 /// Intentionally not cloneable. Dropping a confirmation releases the page
@@ -76,6 +79,7 @@ impl MacClipboardFavorite {
             Media::Raw(_) => 0,
             Media::Images(items) => items.len(),
             Media::Files(paths, _) => paths.len(),
+            Media::LocalImage(_) => 1,
         }
     }
 }
@@ -101,32 +105,11 @@ impl HostState {
         expected: i64,
         ticket: &NativeClipboardActionRequest,
     ) -> Result<MacClipboardFavorite, String> {
-        if self.keyboard_input_qa
-            || expected < 0
-            || revision.is_empty()
-            || parent.is_some_and(|id| {
-                id.trim().is_empty()
-                    || crate::panel::is_root_folder_id(id)
-                    || crate::panel::is_orphans_folder_id(id)
-            })
-        {
+        if expected < 0 {
             return Err(changed());
         }
-        let selection = Selection {
-            board,
-            version: expected,
-            page: ticket.clone(),
-            _hold: self
-                .hold_native_reveal(ticket.clone(), None)
-                .map_err(|_| changed())?,
-            expires: Instant::now() + Duration::from_secs(120),
-            blacklist: self.inner.lock().config.black_list.clone(),
-            parent: parent.map(str::to_owned),
-            revision: revision.to_owned(),
-        };
-        selection.verify_page(self, &self.inner.lock())?;
-        let data = selection
-            .board
+        let mut selection = Selection::capture(self, parent, revision, ticket)?;
+        let data = board
             .read(expected, &selection.blacklist)
             .map_err(|status| match status {
                 -2 => changed(),
@@ -137,6 +120,7 @@ impl HostState {
                 .to_owned(),
                 _ => unsupported(),
             })?;
+        selection.clipboard = Some((board, expected));
         selection.verify(self)?;
         Ok(MacClipboardFavorite {
             selection,
@@ -192,11 +176,51 @@ impl HostState {
         &self,
         prepared: MacClipboardFavorite,
     ) -> Result<Value, String> {
+        if matches!(&prepared.media, Media::LocalImage(_)) && !self.native_path_dialogs_enabled() {
+            return Err(changed());
+        }
         prepared.save(self, || {})
     }
 }
 
 impl Selection {
+    fn capture(
+        host: &HostState,
+        parent: Option<&str>,
+        revision: &str,
+        ticket: &NativeClipboardActionRequest,
+    ) -> Result<Self, String> {
+        if host.keyboard_input_qa
+            || revision.is_empty()
+            || parent.is_some_and(|id| {
+                id.trim().is_empty()
+                    || crate::panel::is_root_folder_id(id)
+                    || crate::panel::is_orphans_folder_id(id)
+            })
+        {
+            return Err(changed());
+        }
+        let selection = Self {
+            clipboard: None,
+            page: ticket.clone(),
+            _hold: host
+                .hold_native_reveal(ticket.clone(), None)
+                .map_err(|_| changed())?,
+            expires: Instant::now() + Duration::from_secs(120),
+            blacklist: host.inner.lock().config.black_list.clone(),
+            parent: parent.map(str::to_owned),
+            revision: revision.to_owned(),
+        };
+        selection.verify_page(host, &host.inner.lock())?;
+        Ok(selection)
+    }
+
+    fn clipboard_current(&self) -> bool {
+        self.clipboard
+            .as_ref()
+            .is_none_or(|(board, version)| board.current(*version))
+    }
+
     fn verify_page(&self, host: &HostState, inner: &HostInner) -> Result<(), String> {
         if Instant::now() >= self.expires
             || inner.macos_isolated_core
@@ -210,7 +234,7 @@ impl Selection {
     }
 
     fn verify(&self, host: &HostState) -> Result<(), String> {
-        if !self.board.current(self.version) {
+        if !self.clipboard_current() {
             return Err(changed());
         }
         self.verify_page(host, &host.inner.lock())
@@ -253,6 +277,13 @@ impl MacClipboardFavorite {
         let mut rows = Vec::with_capacity(self.count());
         match &self.media {
             Media::Raw(_) => return Err(changed()),
+            Media::LocalImage(source) => {
+                source.verify()?;
+                let asset = source.publish(&paths.image_library)?;
+                let title = tr("导入的图片", "Imported image").to_owned();
+                rows.push(image_row(&asset, title, selection));
+                images.push(asset);
+            }
             Media::Files(names, _) => {
                 for name in names {
                     rows.push(favor_from_path_kind(name, selection.parent.clone(), true));
@@ -267,18 +298,9 @@ impl MacClipboardFavorite {
                     selection.verify(host)?;
                     let asset =
                         Asset::publish(directory.clone(), &paths.image_library, *gif, bytes)?;
-                    let mut clip = ClipRecord::new_text("", "");
-                    clip.kind = ClipKind::ImageClipItem;
-                    clip.body_text = None;
-                    clip.image_path = Some(asset.path.clone());
-                    clip.title = Some(format!(
-                        "{} {}",
-                        tr("剪贴板图片", "Clipboard image"),
-                        rows.len() + 1
-                    ));
-                    let mut row = FavorRecord::from_clip(&clip, selection.parent.clone());
-                    row.source_clip_id = None;
-                    rows.push(row);
+                    let title =
+                        format!("{} {}", tr("剪贴板图片", "Clipboard image"), rows.len() + 1);
+                    rows.push(image_row(&asset, title, selection));
                     images.push(asset);
                 }
             }
@@ -308,7 +330,10 @@ impl MacClipboardFavorite {
             for image in &images {
                 image.verify()?;
             }
-            if root_order(&paths)? != roots || !selection.board.current(selection.version) {
+            if let Media::LocalImage(source) = &self.media {
+                source.verify()?;
+            }
+            if root_order(&paths)? != roots || !selection.clipboard_current() {
                 return Err(changed());
             }
             // Do not wait for a window lock while holding SQLite.
@@ -322,6 +347,17 @@ impl MacClipboardFavorite {
         host.emit_favorites_changed(&ids, &[]);
         Ok(json!({"ok":true,"count":ids.len(),"createdIds":ids}))
     }
+}
+
+fn image_row(asset: &Asset, title: String, selection: &Selection) -> FavorRecord {
+    let mut clip = ClipRecord::new_text("", "");
+    clip.kind = ClipKind::ImageClipItem;
+    clip.body_text = None;
+    clip.image_path = Some(asset.path.clone());
+    clip.title = Some(title);
+    let mut row = FavorRecord::from_clip(&clip, selection.parent.clone());
+    row.source_clip_id = None;
+    row
 }
 
 unsafe extern "C" {

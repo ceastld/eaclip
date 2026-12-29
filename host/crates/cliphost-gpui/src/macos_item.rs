@@ -560,16 +560,21 @@ impl ClipboardPreview {
         };
         let owner = self.window;
         cx.spawn(async move |this, cx| {
+            let mut prepared = None;
             if let Some(source) = item.file_preview.clone() {
-                let worker = host.clone();
-                let ticket = request.clone();
-                let id = item.id.clone();
                 let action = source.action();
-                if !cx
-                    .background_executor()
-                    .spawn(async move { source.history_eligible(&worker, &id, &ticket) })
+                prepared = source
+                    .prepare(
+                        host.clone(),
+                        item.id.clone(),
+                        false,
+                        lease,
+                        request.clone(),
+                        cx,
+                    )
                     .await
-                {
+                    .ok();
+                if prepared.is_none() {
                     actions.retain(|entry| *entry != action);
                 }
             } else if truncated {
@@ -644,22 +649,19 @@ impl ClipboardPreview {
             } else {
                 None
             };
-            let preview = if let Some(source) = item.file_preview.clone().filter(|source| {
-                choice == Some(source.action())
-                    && this
-                        .update(cx, |this, cx| {
+            let preview = if let Some(source) = prepared.filter(|_| {
+                item.file_preview
+                    .as_ref()
+                    .is_some_and(|p| choice == Some(p.action()))
+            }) {
+                source
+                    .choose(cx, |cx| {
+                        this.update(cx, |this, cx| {
                             this.macos_selection(cx).as_ref() == Some(&item)
                         })
                         .unwrap_or(false)
-            }) {
-                let worker = host.clone();
-                let ticket = request.clone();
-                let id = item.id.clone();
-                Some(
-                    cx.background_executor()
-                        .spawn(async move { source.load(&worker, &id, false, lease, &ticket) })
-                        .await,
-                )
+                    })
+                    .await
             } else {
                 None
             };
@@ -702,7 +704,8 @@ impl ClipboardPreview {
                         Some(Err(error)) => this.show_notice(error, cx),
                         _ => {}
                     },
-                    ItemAction::PreviewVideo
+                    ItemAction::PreviewFiles
+                    | ItemAction::PreviewVideo
                     | ItemAction::PreviewText
                     | ItemAction::PreviewImage => {
                         if let Some(Err(error)) =
@@ -961,6 +964,9 @@ mod tests {
             assert_eq!(candidate.action(), expected);
             assert!(Candidate::new("FileClipItem", 2, &paths).is_none());
         }
+        let paths = ["/work/one.txt".into(), "/work/two.png".into()];
+        let group = Candidate::new("FileClipItem", 2, &paths).unwrap();
+        assert_eq!(group.action(), ItemAction::PreviewFiles);
     }
 
     #[test]

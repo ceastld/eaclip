@@ -60,6 +60,87 @@ fn macos_file_preview_menu_rejects_a_filtered_group_without_touching_files() {
 }
 
 #[test]
+fn macos_file_preview_group_checks_full_history_prefix_and_reads_only_clicked_member() {
+    let (root, host) = fixture();
+    let lease = 1001;
+    assert!(host.acquire_native_context_menu(lease, "clipboard"));
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    let text = root.path().join("note.md");
+    fs::write(&text, "explicit only").unwrap();
+    let mut paths: Vec<String> = (0..10)
+        .map(|i| path_str(&root.path().join(format!("missing-{i}.txt"))))
+        .collect();
+    paths.push(path_str(&text));
+    paths.push(path_str(&root.path().join("CloudStorage/not-local.txt")));
+    let row = files(&host, paths.clone());
+    let capture = |count, shown: &[String]| {
+        host.macos_preview_file_group(&row.id, false, count, shown, lease, &ticket)
+    };
+    assert!(capture(10, &paths[..10]).is_err());
+    assert!(capture(12, &paths[1..11]).is_err());
+    assert!(capture(12, &paths[..2]).is_err());
+    assert!(capture(MAX_GROUP_FILES + 1, &paths[..10]).is_err());
+    let group = capture(12, &paths[..10]).unwrap();
+    assert_eq!(group.paths(), paths);
+    assert!(
+        matches!(host.preview_group_member(&group, 10), Ok(FileContents::Text(s)) if s == "explicit only")
+    );
+    for i in [0, 11, 12, usize::MAX] {
+        assert!(host.preview_group_member(&group, i).is_err());
+    }
+    assert_eq!(
+        host.store().lock().get_clip(&row.id).unwrap().file_paths,
+        paths
+    );
+    // The public read remains disabled in tests/headless mode.
+    assert!(host.macos_preview_group_member(group, 10).is_err());
+    let group = capture(12, &paths[..10]).unwrap();
+    assert!(host.release_native_context_menu(lease));
+    assert!(host.preview_group_member(&group, 10).is_err());
+    assert!(capture(12, &paths[..10]).is_err());
+}
+
+#[test]
+fn macos_file_preview_group_rechecks_favorite_order_links_and_page() {
+    let (root, host) = fixture();
+    let lease = 1002;
+    assert!(host.acquire_native_context_menu(lease, "clipboard"));
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    let image = root.path().join("photo.bmp");
+    image::RgbImage::new(3, 2).save(&image).unwrap();
+    let link = root.path().join("alias.bmp");
+    symlink(&image, &link).unwrap();
+    let movie = root.path().join("movie.mp4");
+    fs::write(&movie, b"only pin, never play").unwrap();
+    let paths = vec![path_str(&link), path_str(&image), path_str(&movie)];
+    let row = files(&host, paths.clone());
+    let mut item = FavorRecord::from_clip(&row, None);
+    host.store().lock().insert_favor(&item).unwrap();
+    let group = host
+        .macos_preview_file_group(&item.id, true, 3, &paths, lease, &ticket)
+        .unwrap();
+    assert!(host.preview_group_member(&group, 0).is_err());
+    assert!(
+        matches!(host.preview_group_member(&group, 1), Ok(FileContents::Image(bytes))
+        if matches!(image::guess_format(&bytes), Ok(image::ImageFormat::Png)))
+    );
+    assert!(matches!(
+        host.preview_group_member(&group, 2),
+        Ok(FileContents::Video(_))
+    ));
+    // The chosen index still resolves to the same path. Swapping two
+    // siblings is enough to revoke the previously displayed group.
+    item.file_paths.swap(0, 2);
+    host.store().lock().save_favor(&item).unwrap();
+    assert!(host.preview_group_member(&group, 1).is_err());
+    let current = host
+        .macos_preview_file_group(&item.id, true, 3, &item.file_paths, lease, &ticket)
+        .unwrap();
+    host.window_hide();
+    assert!(host.preview_group_member(&current, 1).is_err());
+}
+
+#[test]
 fn macos_file_preview_pins_single_history_and_favorite_snapshots_before_reading() {
     let (root, host) = fixture();
     let ticket = host.capture_native_clipboard_action(None).unwrap();

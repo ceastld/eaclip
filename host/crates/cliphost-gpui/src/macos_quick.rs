@@ -118,6 +118,7 @@ mod native {
     const PASTE: u32 = 6;
     const ARM: u32 = 7;
     const DELETE: u32 = 8;
+    const PIN: u32 = 9;
 
     unsafe extern "C" {
         fn ec_quick_install(
@@ -164,6 +165,17 @@ mod native {
         Paste(MacPasteTarget),
         Arm,
         Delete,
+        Pin,
+    }
+
+    enum Output {
+        List(Vec<u8>),
+        Pin {
+            bytes: Vec<u8>,
+            index: usize,
+            received: Instant,
+        },
+        Done,
     }
     struct Work {
         gesture: Arc<Gesture>,
@@ -242,6 +254,13 @@ mod native {
                 (COPY, None) => Action::Copy,
                 (PASTE, Some(receiver)) => Action::Paste(receiver),
                 (ARM, None) => Action::Arm,
+                (PIN, None)
+                    if gesture.version == version
+                        && gesture.preview_current(index)
+                        && gesture.data.get().is_some_and(|s| visible_image(s, index)) =>
+                {
+                    Action::Pin
+                }
                 (DELETE, None) if gesture.data.get().is_some_and(|s| s.can_delete) => {
                     Action::Delete
                 }
@@ -307,13 +326,30 @@ mod native {
         Ok(json)
     }
 
-    fn execute(host: &HostState, work: Work) -> Result<Option<Vec<u8>>, String> {
+    fn visible_image(session: &MacQuickSession, index: usize) -> bool {
+        let Some(row) = session.rows.get(index) else {
+            return false;
+        };
+        row.kind == "ImageClipItem"
+            && display_row(
+                &row.title,
+                &row.preview,
+                &row.source,
+                &row.kind,
+                row.pinned,
+                row.truncated,
+                session.mask_sensitive,
+            )
+            .is_some_and(|display| display.kind == "image")
+    }
+
+    fn execute(host: &HostState, work: Work) -> Result<Output, String> {
         let g = work.gesture;
         if !g.live() {
-            return Ok(None);
+            return Ok(Output::Done);
         }
         if matches!(work.action, Action::Start) {
-            return start(host, &g).map(Some);
+            return start(host, &g).map(Output::List);
         }
         let data = g.data.get().ok_or("便捷粘贴已取消。")?;
         match work.action {
@@ -323,16 +359,32 @@ mod native {
             }
             Action::Arm => host.macos_quick_arm(data, work.index)?,
             Action::Delete => host.macos_quick_delete(data, work.index, work.received)?,
+            Action::Pin => {
+                // Reload the verified original. The AppKit thumbnail may be
+                // downscaled and is never used as the pinned content.
+                let bytes = host.macos_quick_image(data, work.index).ok_or_else(|| {
+                    tr(
+                        "图片已更改或不可用，无法贴图。",
+                        "The image changed or is unavailable. Could not pin it.",
+                    )
+                    .to_owned()
+                })?;
+                return Ok(Output::Pin {
+                    bytes,
+                    index: work.index,
+                    received: work.received,
+                });
+            }
             Action::Start => unreachable!(),
         }
-        Ok(None)
+        Ok(Output::Done)
     }
 
-    fn complete(g: &Gesture, result: Result<Option<Vec<u8>>, String>) {
+    fn complete(host: &HostState, g: &Gesture, result: Result<Output, String>) {
         if !g.live() {
             return;
         }
-        if let (Ok(Some(bytes)), Some(data)) = (&result, g.data.get()) {
+        if let (Ok(Output::List(bytes)), Some(data)) = (&result, g.data.get()) {
             // ec_quick_ready can synchronously close the panel or request a
             // frame. Do not borrow BRIDGE over this call.
             unsafe {
@@ -348,6 +400,19 @@ mod native {
             };
             return;
         }
+        let result = result.and_then(|output| {
+            if let Output::Pin {
+                bytes,
+                index,
+                received,
+            } = output
+            {
+                let data = g.data.get().ok_or("便捷粘贴已取消。")?;
+                host.macos_quick_claim_pin(data, index, received)?;
+                rustshot::macos_pin::pin_image(&bytes).map_err(|err| err.to_string())?;
+            }
+            Ok(())
+        });
         BRIDGE.with(|slot| {
             if let Some(b) = slot
                 .borrow_mut()
@@ -386,7 +451,7 @@ mod native {
                     .background_executor()
                     .spawn(async move { execute(&host, job) })
                     .await;
-                complete(&g, result);
+                complete(&worker, &g, result);
             }
         })
         .detach();
@@ -406,8 +471,7 @@ mod native {
                     .background_executor()
                     .spawn(async move {
                         let data = active.data.get()?;
-                        let row = data.rows.get(index)?;
-                        if row.kind != "ImageClipItem" || !active.preview_current(index) {
+                        if !visible_image(data, index) || !active.preview_current(index) {
                             return None;
                         }
                         let bytes = owner.macos_quick_image(data, index)?;

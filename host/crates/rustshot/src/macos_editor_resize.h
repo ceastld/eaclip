@@ -1,0 +1,232 @@
+#pragma once
+// Private to macos_editor.m. Handles and all transforms use unscaled image
+// pixels. A gesture always starts from the same immutable selection snapshot.
+typedef NS_ENUM(NSInteger, RSEGrip) {
+    RSEGripNone, RSEGripNW, RSEGripN, RSEGripNE, RSEGripW, RSEGripE,
+    RSEGripSW, RSEGripS, RSEGripSE, RSEGripStart, RSEGripEnd
+};
+
+typedef struct {
+    CGRect box;
+    CGPoint start, end;
+    BOOL endpoints, uniform;
+} RSEGripLayout;
+
+static BOOL rseSizeLabel(RSEMark *m) { return m.tool == RSEText || m.tool == RSENumber; }
+
+static BOOL rseResizeAllowed(NSArray<RSEMark *> *picks, NSArray<RSEMark *> *marks,
+                             CGRect crop, RSShape *shape) {
+    // Never expand a partly concealed label (or a previously disabled lens)
+    // to reveal its hidden content. Also recheck the destination on release.
+    if (!rseCanTransfer(picks,marks)) return NO;
+    for (RSEMark *m in picks) {
+        if (shape && !rseSampleInside(CGRectIntegral(rseInkBounds(m)),crop,shape)) return NO;
+        if (m.tool == RSELens && !rseLensSafe(m,crop,shape,marks,nil)) return NO;
+    }
+    return YES;
+}
+
+static RSEGripLayout rseGripLayout(NSArray<RSEMark *> *picks) {
+    RSEGripLayout s = {.box = CGRectNull};
+    if (!picks.count) return s;
+    RSEMark *m = picks.firstObject;
+    if (picks.count == 1) {
+        if (rseProtected(m) || m.tool == RSEPolyline) return s; // existing vertex controls
+        if (rseArrowTool(m.tool)) {
+            s.endpoints = YES;
+            s.start = rseaAdd(m.start,m.offset,1);
+            s.end = rseaAdd(m.end,m.offset,1);
+            return s;
+        }
+        if (!rseSizeLabel(m)) {
+            if (m.tool == RSEPen || m.tool == RSEHighlight) {
+                s.box = CGRectInset(rseInkBounds(m),rseInkWidth(m)/2,rseInkWidth(m)/2);
+            } else s.box = CGRectOffset(rseBounds(m),m.offset.x,m.offset.y);
+            if (s.box.size.width >= 1 && s.box.size.height >= 1) return s;
+            // A horizontal/vertical freehand trace still has a visible width.
+            s.box = CGRectNull;
+        }
+    }
+    s.uniform = YES;
+    for (RSEMark *mark in picks) {
+        if (rseProtected(mark)) return (RSEGripLayout){.box = CGRectNull};
+        s.box = CGRectUnion(s.box,rseInkBounds(mark));
+    }
+    return s;
+}
+
+static BOOL rseGripCorner(RSEGrip g) {
+    return g == RSEGripNW || g == RSEGripNE || g == RSEGripSW || g == RSEGripSE;
+}
+static CGPoint rseGripPoint(RSEGripLayout s, RSEGrip g) {
+    if (g == RSEGripStart || g == RSEGripEnd) return g == RSEGripStart ? s.start : s.end;
+    static const CGFloat x[] = {0, 0,.5,1, 0,1, 0,.5,1};
+    static const CGFloat y[] = {0, 0, 0,0,.5,.5,1, 1,1};
+    return CGPointMake(s.box.origin.x+s.box.size.width*x[g],s.box.origin.y+s.box.size.height*y[g]);
+}
+static BOOL rseGripAvailable(RSEGripLayout s, RSEGrip g, CGFloat unit) {
+    if (s.endpoints) return g == RSEGripStart || g == RSEGripEnd;
+    if (CGRectIsEmpty(s.box) || g < RSEGripNW || g > RSEGripSE) return NO;
+    if (rseGripCorner(g)) return YES;
+    return !s.uniform && ((g == RSEGripN || g == RSEGripS) ? s.box.size.width : s.box.size.height) >= 24*unit;
+}
+
+static RSEMark *rseChangeEndpoint(RSEMark *m, BOOL start, CGPoint p) {
+    CGPoint q = rseaAdd(p,m.offset,-1);
+    if (CGPointEqualToPoint(q,start ? m.start : m.end)) return nil;
+    RSEMark *copy = [m copy];
+    if (start) copy.start = q; else copy.end = q;
+    if (rseaDist(copy.start,copy.end) < 1) return nil;
+    // Preserve longitudinal and perpendicular bend fractions when rotating
+    // or lengthening the chord (annotation.rs::move_arrow_handle).
+    CGFloat dx = m.end.x-m.start.x, dy = m.end.y-m.start.y;
+    CGFloat nx = copy.end.x-copy.start.x, ny = copy.end.y-copy.start.y;
+    CGFloat length2 = dx*dx+dy*dy;
+    if (length2 < 1) return nil;
+    CGFloat a = (dx*nx+dy*ny)/length2, b = (dx*ny-dy*nx)/length2;
+    copy.bend = CGPointMake(m.bend.x*a-m.bend.y*b,m.bend.x*b+m.bend.y*a);
+    return copy;
+}
+
+static RSEMark *rseDragEndpoint(RSEMark *m, RSEGripLayout s, RSEGrip g,
+                                CGPoint p, CGRect crop, BOOL shift) {
+    BOOL start = g == RSEGripStart;
+    CGPoint pivot = start ? s.end : s.start;
+    if (shift) {
+        RSEFrame bounds = {crop.origin.x,crop.origin.y,crop.size.width,crop.size.height};
+        p = rustshot_editor_snap(bounds,pivot,p,RSESnapDirection);
+    } else {
+        p.x = MIN(CGRectGetMaxX(crop),MAX(CGRectGetMinX(crop),p.x));
+        p.y = MIN(CGRectGetMaxY(crop),MAX(CGRectGetMinY(crop),p.y));
+    }
+    RSEMark *next = rseChangeEndpoint(m,start,p);
+    if (!next) return nil;
+    CGRect allowed = CGRectInset(CGRectUnion(crop,rseInkBounds(m)),-.001,-.001);
+    if (CGRectContainsRect(allowed,rseInkBounds(next))) return next;
+    // Limit the actual curve and open/filled head, retaining the requested
+    // angle and fixed endpoint. Endpoints alone don't bound a bent arrow.
+    CGFloat low = 1/rseaDist(pivot,p), high = 1;
+    RSEMark *best = nil;
+    for (int i=0; i<16; i++) {
+        CGFloat t = (low+high)/2;
+        CGPoint end = CGPointMake(pivot.x+(p.x-pivot.x)*t,pivot.y+(p.y-pivot.y)*t);
+        RSEMark *test = rseChangeEndpoint(m,start,end);
+        if (test && CGRectContainsRect(allowed,rseInkBounds(test))) { best = test; low = t; }
+        else high = t;
+    }
+    return best;
+}
+
+static CGFloat rseLimitAxis(CGFloat anchor, CGFloat a, CGFloat b, CGFloat low, CGFloat high) {
+    CGFloat scale = 64;
+    if (anchor > a) scale = MIN(scale,(anchor-low)/(anchor-a));
+    if (anchor < b) scale = MIN(scale,(high-anchor)/(b-anchor));
+    return MAX(1,scale);
+}
+
+static RSEMark *rseScaledMark(RSEMark *m, CGPoint pivot, CGFloat sx, CGFloat sy, BOOL uniform, BOOL group) {
+    CGAffineTransform world = CGAffineTransformMake(sx,0,0,sy,pivot.x*(1-sx),pivot.y*(1-sy));
+    CGAffineTransform local = CGAffineTransformTranslate(world,m.offset.x,m.offset.y);
+    RSEMark *copy = [m copy];
+    copy.start = CGPointApplyAffineTransform(m.start,local);
+    copy.end = CGPointApplyAffineTransform(m.end,local);
+    copy.offset = CGPointZero;
+    if (m.path.count) {
+        copy.traceTransform = CGAffineTransformConcat(rseTrace(m),local);
+        if (m.tool == RSEPolyline) copy.end = rseLastVertex(copy);
+    }
+    if (rseArrowTool(m.tool)) copy.bend = CGPointMake(m.bend.x*sx,m.bend.y*sy);
+    if (rseSizeLabel(m)) {
+        copy.fontSize = MIN(RSEFontMax,MAX(RSEFontMin,round(rseFontSize(m)*sx)));
+        if (!group && copy.fontSize == rseFontSize(m)) return m;
+        // Re-measure real glyphs; line height and fallback fonts aren't
+        // linear. Pin the opposite corner, or the label's center in a group.
+        CGRect old = rseInkBounds(m), measured = rseInkBounds(copy);
+        CGRect dest = CGRectApplyAffineTransform(old,world);
+        CGFloat fx = group ? .5 : (pivot.x > CGRectGetMidX(old) ? 1 : 0);
+        CGFloat fy = group ? .5 : (pivot.y > CGRectGetMidY(old) ? 1 : 0);
+        copy.start = CGPointMake(copy.start.x + (dest.origin.x-measured.origin.x) +
+                                     fx*(dest.size.width-measured.size.width),
+                                 copy.start.y + (dest.origin.y-measured.origin.y) +
+                                     fy*(dest.size.height-measured.size.height));
+        copy.end = copy.start;
+    } else if (uniform && m.tool != RSESpotlight && m.tool != RSEHighlightBox) {
+        copy.weight = MIN(64,MAX(.5,m.weight*sx));
+    }
+    return copy;
+}
+
+static NSArray<RSEMark *> *rseResize(NSArray<RSEMark *> *picks, RSEGrip g, CGPoint delta,
+                                     CGRect crop, BOOL shift) {
+    if (!picks.count || !isfinite(delta.x) || !isfinite(delta.y) || CGPointEqualToPoint(delta,CGPointZero))
+        return nil;
+    RSEGripLayout s = rseGripLayout(picks);
+    if (!rseGripAvailable(s,g,0)) return nil;
+    RSEMark *m = picks.firstObject;
+    CGPoint handle = rseGripPoint(s,g), p = rseaAdd(handle,delta,1);
+    if (s.endpoints) {
+        RSEMark *next = rseDragEndpoint(m,s,g,p,crop,shift);
+        return next ? @[next] : nil;
+    }
+    CGPoint anchor = rseGripPoint(s,(RSEGrip)(RSEGripNW+RSEGripSE-g));
+    CGFloat dx = handle.x-anchor.x, dy = handle.y-anchor.y;
+    CGFloat pad = s.uniform || m.tool == RSEHighlightBox ? 0 : rseInkWidth(m)/2;
+    CGRect inner = CGRectInset(crop,pad,pad);
+    CGRect limit = CGRectIsEmpty(inner) ? s.box : CGRectUnion(inner,s.box);
+    CGFloat maxX = rseLimitAxis(anchor.x,CGRectGetMinX(s.box),CGRectGetMaxX(s.box),
+                              CGRectGetMinX(limit),CGRectGetMaxX(limit));
+    CGFloat maxY = rseLimitAxis(anchor.y,CGRectGetMinY(s.box),CGRectGetMaxY(s.box),
+                              CGRectGetMinY(limit),CGRectGetMaxY(limit));
+    CGFloat minimum = (m.tool == RSESpotlight || m.tool == RSELens) ? 8 : 2;
+    CGFloat minX = MIN(1,minimum/s.box.size.width), minY = MIN(1,minimum/s.box.size.height);
+    CGFloat sx = dx ? MIN(maxX,MAX(minX,(p.x-anchor.x)/dx)) : 1;
+    CGFloat sy = dy ? MIN(maxY,MAX(minY,(p.y-anchor.y)/dy)) : 1;
+    if (s.uniform || shift) {
+        CGFloat lower = MAX(.02,MAX(minX,minY)), upper = MIN(maxX,maxY);
+        for (RSEMark *mark in picks) {
+            if (rseSizeLabel(mark)) {
+                lower = MAX(lower,RSEFontMin/rseFontSize(mark));
+                upper = MIN(upper,RSEFontMax/rseFontSize(mark));
+            } else if (rseArrowTool(mark.tool)) {
+                lower = MAX(lower,1/MAX(1,rseaDist(mark.start,mark.end)));
+            } else if (mark.tool == RSESpotlight || mark.tool == RSELens) {
+                CGRect box = rseBounds(mark);
+                lower = MAX(lower,8/MAX(8,MIN(box.size.width,box.size.height)));
+            }
+        }
+        // Project onto the original diagonal, as in selection_transform.rs.
+        CGFloat ratio = ((p.x-anchor.x)*dx+(p.y-anchor.y)*dy)/(dx*dx+dy*dy);
+        sx = sy = MIN(upper,MAX(lower,ratio));
+    }
+    if (fabs(sx-1)<1e-7 && fabs(sy-1)<1e-7) return nil;
+    BOOL group = picks.count > 1;
+    NSMutableArray<RSEMark *> *result = [NSMutableArray arrayWithCapacity:picks.count];
+    // Nonlinear metrics (text, open heads) may need a slightly smaller scale
+    // at the crop edge. Recompute from the original on every attempt.
+    CGFloat low = 1, high = sx;
+    NSArray *best = nil;
+    for (NSUInteger pass=0; pass<10; ++pass) {
+        [result removeAllObjects];
+        BOOL fits = YES;
+        for (RSEMark *mark in picks) {
+            RSEMark *copy = rseScaledMark(mark,anchor,sx,sy,s.uniform,group);
+            if (copy == mark) return best;
+            if (s.uniform) {
+                CGRect allowed = CGRectUnion(crop,s.box);
+                if (!CGRectContainsRect(CGRectInset(allowed,-.001,-.001),rseInkBounds(copy))) {
+                    fits = NO;
+                    break;
+                }
+            }
+            [result addObject:copy];
+        }
+        if (fits) {
+            if (!pass) return result;
+            best = [result copy];
+            low = sx;
+        } else high = sx;
+        if (!s.uniform || high <= low+.0001) break;
+        sx = sy = (low+high)/2;
+    }
+    return best;
+}

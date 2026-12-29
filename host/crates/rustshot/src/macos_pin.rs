@@ -278,6 +278,7 @@ pub enum ItemAction {
     PasteReversedTo = 1 << 32,
     RevealFolder = 1 << 33,
     ExportFavorites = 1 << 34,
+    PreviewFiles = 1 << 35,
 }
 
 fn menu_mask(actions: &[ItemAction]) -> u64 {

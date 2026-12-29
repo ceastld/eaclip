@@ -139,6 +139,9 @@ static void rseOutline(void *context, double x, double y, double w, double h) {
 @property NSUInteger level; // lens magnification or shared spotlight dimming percent
 @property(strong) NSColor *colour;
 @property(strong) NSMutableArray<NSValue *> *path;
+// Preserve immutable, potentially long traces through resize previews and
+// history. This maps stored samples to local pixels before applying offset.
+@property CGAffineTransform traceTransform;
 @property(copy) NSString *label;
 // Zero-initialized text keeps the original bold, left-aligned, weight-based style.
 @property CGFloat fontSize;
@@ -149,8 +152,8 @@ static void rseOutline(void *context, double x, double y, double w, double h) {
 @property BOOL brushOverflow;
 @end
 @implementation RSEMark
-// Committed paths never change. A drag only translates the local geometry,
-// so history and a pending export can share even a long freehand stroke.
+// Resizing and moving share committed samples with history and pending exports.
+// A vertex edit replaces the path with its own mutable copy.
 - (id)copyWithZone:(NSZone *)zone {
     RSEMark *m = [[RSEMark allocWithZone:zone] init];
     m.tool = self.tool;
@@ -165,6 +168,7 @@ static void rseOutline(void *context, double x, double y, double w, double h) {
     m.level = self.level;
     m.colour = self.colour;
     m.path = self.path;
+    m.traceTransform = self.traceTransform;
     m.label = self.label;
     m.fontSize = self.fontSize;
     m.regular = self.regular;
@@ -316,7 +320,7 @@ static NSUInteger rseLayer(RSEMark *m) {
 enum { RSETextLimit = 2048, RSEFontMin = 8, RSEFontMax = 144 };
 
 static CGFloat rseFontSize(RSEMark *m) {
-    return m.tool == RSEText && m.fontSize ? m.fontSize : MAX(14, m.weight * 5);
+    return (m.tool == RSEText || m.tool == RSENumber) && m.fontSize ? m.fontSize : MAX(14, m.weight * 5);
 }
 
 static NSDictionary *rseLabelStyle(RSEMark *m) {
@@ -396,11 +400,15 @@ static CGPoint rseArrowHandle(RSEMark *m) {
 
 // A polyline stores its first vertex in start and all other fixed vertices
 // in path. Only the live draft can have an extra segment to the pointer.
+static CGAffineTransform rseTrace(RSEMark *m) {
+    CGAffineTransform t = m.traceTransform;
+    return t.a == 0 ? CGAffineTransformIdentity : t;
+}
 static CGPoint rseLastVertex(RSEMark *m) {
-    return m.path.count ? m.path.lastObject.pointValue : m.start;
+    return m.path.count ? CGPointApplyAffineTransform(m.path.lastObject.pointValue,rseTrace(m)) : m.start;
 }
 static CGPoint rseVertex(RSEMark *m, NSUInteger i) {
-    CGPoint p = i ? m.path[i-1].pointValue : m.start;
+    CGPoint p = i ? CGPointApplyAffineTransform(m.path[i-1].pointValue,rseTrace(m)) : m.start;
     return CGPointMake(p.x+m.offset.x,p.y+m.offset.y);
 }
 static BOOL rseFillable(RSEMark *m) {
@@ -419,7 +427,8 @@ static CGPathRef rseCreateFigure(RSEMark *m) {
     CGMutablePathRef path = CGPathCreateMutable();
     if (m.tool == RSEPolyline) {
         CGPathMoveToPoint(path,NULL,m.start.x,m.start.y);
-        for (NSValue *v in m.path) CGPathAddLineToPoint(path,NULL,v.pointValue.x,v.pointValue.y);
+        CGAffineTransform trace = rseTrace(m);
+        for (NSValue *v in m.path) CGPathAddLineToPoint(path,&trace,v.pointValue.x,v.pointValue.y);
         if (!CGPointEqualToPoint(m.end,rseLastVertex(m))) CGPathAddLineToPoint(path,NULL,m.end.x,m.end.y);
         if (rseFigureFilled(m)) CGPathCloseSubpath(path);
         return path;
@@ -470,7 +479,9 @@ static CGRect rseInkBounds(RSEMark *m) {
         rseaRelease(paths);
         if (!CGRectIsNull(ink)) box = ink;
     } else {
-        for (NSValue *v in m.path) box = CGRectUnion(box,(CGRect){v.pointValue,CGSizeZero});
+        CGAffineTransform trace = rseTrace(m);
+        for (NSValue *v in m.path)
+            box = CGRectUnion(box,(CGRect){CGPointApplyAffineTransform(v.pointValue,trace),CGSizeZero});
         CGFloat pad = rseInkWidth(m)/2;
         box = CGRectInset(box,-pad,-pad);
     }
@@ -518,9 +529,11 @@ static BOOL rseHit(RSEMark *m, CGPoint p, CGFloat tolerance) {
         return hit;
     }
     CGPoint a = m.start;
+    CGAffineTransform trace = rseTrace(m);
     for (NSValue *v in m.path) {
-        if (rseNearSegment(p,a,v.pointValue,radius)) return YES;
-        a = v.pointValue;
+        CGPoint b = CGPointApplyAffineTransform(v.pointValue,trace);
+        if (rseNearSegment(p,a,b,radius)) return YES;
+        a = b;
     }
     return rseNearSegment(p,a,m.end,radius);
 }
@@ -624,6 +637,8 @@ static BOOL rseCanTransfer(NSArray<RSEMark *> *picks, NSArray<RSEMark *> *marks)
     }
     return YES;
 }
+
+#import "macos_editor_resize.h"
 
 // Compact, premultiplied RGBA. Two separable binomial passes approximate a
 // Gaussian. Replicate the edge pixels; no halo may sample outside the crop.
@@ -744,13 +759,18 @@ static void rseMark(CGContextRef c, RSEMark *m, BOOL allowSample) {
             CGContextFillRect(c, CGRectIntegral(box));
             break;
         case RSEPen:
-        case RSEHighlight:
+        case RSEHighlight: {
             if (m.tool == RSEHighlight) CGContextSetAlpha(c, 0.35);
             CGContextMoveToPoint(c, a.x, a.y);
-            for (NSValue *p in m.path) CGContextAddLineToPoint(c, p.pointValue.x, p.pointValue.y);
+            CGAffineTransform trace = rseTrace(m);
+            for (NSValue *p in m.path) {
+                CGPoint q = CGPointApplyAffineTransform(p.pointValue,trace);
+                CGContextAddLineToPoint(c,q.x,q.y);
+            }
             CGContextAddLineToPoint(c, b.x, b.y);
             CGContextStrokePath(c);
             break;
+        }
         case RSELine:
         case RSEArrow: {
             RSEArrowPaths paths = rseArrowPaths(m);
@@ -1405,6 +1425,9 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 @property(readonly) RSEMark *picked;
 @property BOOL editingDrag;
 @property BOOL bending, dashed;
+@property RSEGrip resizeGrip;
+@property NSPoint resizePointer;
+@property BOOL toggleAfterGrip;
 @property RSEArrowKind arrowKind;
 @property BOOL figureFilled;
 @property NSUInteger movingVertex; // selected polyline vertex index + 1
@@ -1442,6 +1465,8 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 - (BOOL)containsSelectedPoint:(NSPoint)point;
 - (void)finishPolyline:(BOOL)commit;
 - (void)editVertices:(RSETool)action;
+- (void)dragPickTo:(NSPoint)p shift:(BOOL)shift;
+- (void)finishDrag:(BOOL)commit;
 @end
 
 // Only one editor can be active, including during save sheets.
@@ -1529,6 +1554,7 @@ static BOOL rseCopyString(NSString *text) {
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     if (self.saving || self.scrolling || sender.attachedSheet) return NO;
+    if (self.resizeGrip) { [self finishDrag:NO]; return NO; }
     if (self.draft.tool == RSEPolyline) { [self finishPolyline:NO]; return NO; }
     if (self.stitchJob || self.stitchBase || [(RSEWindow *)sender parked].hasResultEdits) {
         [self invoke:RSECancel];
@@ -1537,6 +1563,9 @@ static BOOL rseCopyString(NSString *text) {
     return YES;
 }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+- (void)windowDidResignKey:(NSNotification *)note {
+    if (self.resizeGrip) [self finishDrag:NO];
+}
 - (void)resetCursorRects {
     [self addCursorRect:self.bounds cursor:self.tool == RSEEdit && !self.shapeDraft ? NSCursor.arrowCursor : NSCursor.crosshairCursor];
 }
@@ -1841,11 +1870,13 @@ static BOOL rseCopyString(NSString *text) {
         if (i == RSEWeight) {
             if (self.tool == RSEHighlightBox || (self.picks.count == 1 && self.picked.tool == RSEHighlightBox))
                 button.enabled = NO;
-            BOOL text = (self.picked ? self.picked.tool : self.tool) == RSEText;
+            RSETool kind = self.picked ? self.picked.tool : self.tool;
+            BOOL text = kind == RSEText || kind == RSENumber;
             CGFloat size = self.picked ? rseFontSize(self.picked) : MAX(14,self.weight*5);
             button.title = text ? [NSString stringWithFormat:@"%.0f",size] :
                 [NSString stringWithFormat:@"%.0f px",self.picked ? self.picked.weight : self.weight];
-            button.toolTip = text ? @"切换预设字号（像素），在编辑模式下双击文字可自定义字号" :
+            button.toolTip = kind == RSENumber ? @"切换序号字号，编辑模式下可拖四角缩放" :
+                text ? @"切换预设字号（像素），在编辑模式下双击文字可自定义字号" :
                 @"切换粗细或字号，选中时修改所选标注";
             if (rseBrush(self.tool)) {
                 button.title = [NSString stringWithFormat:@"%.0f",rseDiameter(self.weight)];
@@ -1889,7 +1920,7 @@ static BOOL rseCopyString(NSString *text) {
     if (valid && !draft && rseArrowTool(self.tool))
         self.hint.stringValue = @"线型切换箭头或虚实    ⇧ 吸附角度    V 选中后拖动中点弯曲";
     if (valid && !draft && self.picks.count == 1 && rseArrowTool(self.picked.tool))
-        self.hint.stringValue = @"拖中点弯曲    拖线身移动    线型切换箭头、虚实或拉直    ⇧ 点选多个    Esc 取消";
+        self.hint.stringValue = @"拖方形端点调整长短    ⇧ 吸附方向    拖圆点弯曲    拖线身移动    线型切换箭头或拉直";
     if (valid && !draft && self.effectTool == RSESpotlight)
         self.hint.stringValue = @"聚光灯 S    可连续框选    点击百分比调暗度    V 移动或删除    ⇧ 画正方形";
     if (valid && !draft && self.effectTool == RSELens)
@@ -1912,6 +1943,17 @@ static BOOL rseCopyString(NSString *text) {
     }
     if (self.picks.count == 1 && self.picked.tool == RSEPolyline && !self.working)
         self.hint.stringValue = @"拖动顶点调整折线    拖动线身移动    形状菜单切换开放或闭合填充";
+    if (valid && !draft && !self.working && self.tool == RSEEdit && self.picked) {
+        if (!rseResizeAllowed(self.picks,self.marks,self.selection,self.shape))
+            self.hint.stringValue = @"标注与保护区域或选区边界相交，无法缩放";
+        else if (self.picks.count > 1)
+            self.hint.stringValue = [NSString stringWithFormat:@"已选 %lu 项    拖外框四角等比缩放    ⇧ 点选增减    方向键微调    Esc 取消",
+                (unsigned long)self.picks.count];
+        else if (rseSizeLabel(self.picked))
+            self.hint.stringValue = @"拖四角等比缩放    方向键微调    ⇧ 点选多个    ⌘D 复制一份    Esc 取消";
+        else if (!rseArrowTool(self.picked.tool) && self.picked.tool != RSEPolyline)
+            self.hint.stringValue = @"拖边角调整大小    ⇧ 保持比例    ⇧ 点选多个    方向键微调    Esc 取消";
+    }
     if (valid && !draft) for (RSEMark *m in self.marks) {
         if (m.mosaic && !rseFilterSafe(m,self.selection,self.shape,self.marks,nil)) {
             self.hint.stringValue = @"采样区与遮盖、孔洞或选区外相交，相关打码和模糊暂用实心黑色遮挡";
@@ -1945,6 +1987,54 @@ static BOOL rseCopyString(NSString *text) {
     for (RSEMark *m in self.marks)
         if (rseProtected(m) && CGRectIntersectsRect(hit,rseFrame(m))) return NO;
     return YES;
+}
+- (BOOL)gripPoint:(RSEGrip)grip layout:(RSEGripLayout)layout unit:(CGFloat)unit point:(CGPoint *)out {
+    if (!rseGripAvailable(layout,grip,unit)) return NO;
+    CGPoint p = rseGripPoint(layout,grip);
+    // The right and bottom crop edges are half-open. Make a handle on the
+    // boundary reachable without changing the real point used for resizing.
+    if (!CGRectContainsPoint(CGRectInset(self.selection,-unit,-unit),p)) return NO;
+    p.x = MIN(NSMaxX(self.selection)-.01,MAX(NSMinX(self.selection),p.x));
+    p.y = MIN(NSMaxY(self.selection)-.01,MAX(NSMinY(self.selection),p.y));
+    if (![self showVertex:p radius:5*unit]) return NO;
+    *out = p;
+    return YES;
+}
+- (RSEGrip)resizeAt:(CGPoint)p {
+    if (self.tool != RSEEdit || !self.picks.count || ![self containsSelectedPoint:p] ||
+        rseTouchesMask(rseDab(p,1),self.marks,nil) ||
+        !rseResizeAllowed(self.picks,self.marks,self.selection,self.shape)) return RSEGripNone;
+    CGFloat unit = 1/self.scale, nearest = 7*unit;
+    if ([self showBendHandle:self.picked]) nearest = MIN(nearest,rseaDist(p,rseArrowHandle(self.picked)));
+    RSEGripLayout layout = rseGripLayout(self.picks);
+    RSEGrip found = RSEGripNone;
+    for (RSEGrip g=RSEGripNW; g<=RSEGripEnd; g++) {
+        CGPoint point;
+        if (![self gripPoint:g layout:layout unit:unit point:&point]) continue;
+        CGFloat d = rseaDist(p,point);
+        if (d <= nearest) { nearest = d; found = g; }
+    }
+    return found;
+}
+- (void)drawResizeGrips:(CGContextRef)c marks:(NSArray<RSEMark *> *)items {
+    if (self.tool != RSEEdit || !items.count || !rseResizeAllowed(items,self.marks,self.selection,self.shape))
+        return;
+    RSEGripLayout layout = rseGripLayout(items);
+    CGFloat unit = 1/self.scale;
+    CGContextSaveGState(c);
+    CGContextSetLineDash(c,0,NULL,0);
+    CGContextSetLineWidth(c,1.5*unit);
+    CGContextSetStrokeColorWithColor(c,NSColor.systemTealColor.CGColor);
+    CGContextSetFillColorWithColor(c,NSColor.whiteColor.CGColor);
+    if (items.count > 1) CGContextStrokeRect(c,layout.box);
+    for (RSEGrip g=RSEGripNW; g<=RSEGripEnd; g++) {
+        CGPoint p;
+        if (![self gripPoint:g layout:layout unit:unit point:&p]) continue;
+        CGRect rect = rseDab(p,(g == self.resizeGrip ? 9 : 7)*unit);
+        CGContextFillRect(c,rect);
+        CGContextStrokeRect(c,rect);
+    }
+    CGContextRestoreGState(c);
 }
 - (void)drawVertices:(RSEMark *)mark context:(CGContextRef)c {
     CGFloat unit = 1/self.scale;
@@ -2028,6 +2118,7 @@ static BOOL rseCopyString(NSString *text) {
             CGContextStrokeEllipseInRect(c,handle);
         }
     }
+    [self drawResizeGrips:c marks:self.preview ?: self.picks];
     CGContextRestoreGState(c);
     if (shape) return;
     NSRect s = self.screenSelection;
@@ -2714,7 +2805,7 @@ static BOOL rseCopyString(NSString *text) {
         colour = self.palette[current == NSNotFound ? 0 : (current+1)%self.palette.count];
     } else {
         NSUInteger i = 0;
-        if (mark.tool == RSEText) {
+        if (mark.tool == RSEText || mark.tool == RSENumber) {
             while (i < RSEWeightCount && MAX(14,rseWeights[i]*5) <= rseFontSize(mark)) ++i;
         } else {
             while (i < RSEWeightCount && rseWeights[i] <= mark.weight) ++i;
@@ -2727,7 +2818,7 @@ static BOOL rseCopyString(NSString *text) {
         if (colour) copy.colour = colour;
         else {
             copy.weight = weight;
-            if (m.tool == RSEText) copy.fontSize = 0;
+            if (m.tool == RSEText || m.tool == RSENumber) copy.fontSize = 0;
         }
         [next addObject:copy];
     }
@@ -2766,8 +2857,25 @@ static BOOL rseCopyString(NSString *text) {
     [sheet makeFirstResponder:form.input];
     if (editing) [form.input selectAll:nil];
 }
+- (void)togglePicked:(RSEMark *)hit {
+    if (!hit) return;
+    NSMutableArray *next = [self.picks mutableCopy] ?: [NSMutableArray array];
+    if ([next containsObject:hit]) [next removeObjectIdenticalTo:hit];
+    else [next addObject:hit];
+    self.picks = next;
+}
 - (void)pickAt:(NSPoint)p doubleClick:(BOOL)twice toggle:(BOOL)toggle {
     self.movingVertex = 0;
+    BOOL editLabel = twice && !toggle && rsePick(self.marks,p,4/self.scale).tool == RSEText;
+    self.resizeGrip = editLabel ? RSEGripNone : [self resizeAt:p];
+    self.toggleAfterGrip = self.resizeGrip && toggle;
+    if (self.resizeGrip) {
+        self.bending = NO;
+        self.resizePointer = self.anchor = p;
+        self.editingDrag = YES;
+        [self refresh];
+        return;
+    }
     if (!toggle && self.picks.count == 1 && self.picked.tool == RSEPolyline &&
         [self containsSelectedPoint:p] && !rseTouchesMask(rseDab(p,1),self.marks,nil)) {
         CGFloat best = 7/self.scale;
@@ -2793,10 +2901,7 @@ static BOOL rseCopyString(NSString *text) {
     BOOL text = !toggle && twice && hit.tool == RSEText;
     if (toggle) {
         if (!hit) return;
-        NSMutableArray *next = [self.picks mutableCopy] ?: [NSMutableArray array];
-        if ([next containsObject:hit]) [next removeObjectIdenticalTo:hit];
-        else [next addObject:hit];
-        self.picks = next;
+        [self togglePicked:hit];
     } else if (!hit || text || ![self.picks containsObject:hit]) {
         self.picks = hit ? @[hit] : nil;
     }
@@ -2809,7 +2914,25 @@ static BOOL rseCopyString(NSString *text) {
     [self pickAt:p doubleClick:twice toggle:NO];
 }
 - (void)dragPickTo:(NSPoint)p {
+    [self dragPickTo:p shift:NO];
+}
+- (void)dragPickTo:(NSPoint)p shift:(BOOL)shift {
     CGFloat dx = p.x-self.anchor.x, dy = p.y-self.anchor.y;
+    if (self.resizeGrip) {
+        self.resizePointer = p;
+        self.preview = nil;
+        if (hypot(dx,dy)*self.scale >= 2) {
+            self.toggleAfterGrip = NO;
+            NSArray *next = rseResize(self.picks,self.resizeGrip,CGPointMake(dx,dy),self.selection,shift);
+            if (next) {
+                NSArray *marks = rseReplacing(self.marks,self.picks,next);
+                if (marks && rseResizeAllowed(next,marks,self.selection,self.shape) && ![self checkEffects:marks])
+                    self.preview = next;
+            }
+        }
+        self.needsDisplay = YES;
+        return;
+    }
     if (hypot(dx,dy)*self.scale < 2 && !self.preview) return;
     if (self.movingVertex) {
         RSEMark *m = self.picked;
@@ -2823,7 +2946,8 @@ static BOOL rseCopyString(NSString *text) {
         // History and canvas-clipboard copies share the committed vertices.
         if (i) {
             copy.path = [m.path mutableCopy];
-            copy.path[i-1] = [NSValue valueWithPoint:local];
+            copy.path[i-1] = [NSValue valueWithPoint:
+                CGPointApplyAffineTransform(local,CGAffineTransformInvert(rseTrace(m)))];
             copy.end = rseLastVertex(copy);
         } else copy.start = local;
         self.preview = CGPointEqualToPoint(p2,old) ? nil : @[copy];
@@ -2841,6 +2965,13 @@ static BOOL rseCopyString(NSString *text) {
 }
 - (void)finishDrag:(BOOL)commit {
     NSArray *next = self.preview;
+    if (self.resizeGrip && commit) {
+        if (self.toggleAfterGrip) [self togglePicked:rsePick(self.marks,self.anchor,4/self.scale)];
+        else if (next && (!rseResizeAllowed(self.picks,self.marks,self.selection,self.shape) ||
+                          !rseResizeAllowed(next,self.marks,self.selection,self.shape))) next = nil;
+    }
+    self.resizeGrip = RSEGripNone;
+    self.toggleAfterGrip = NO;
     self.preview = nil;
     self.editingDrag = NO;
     self.bending = NO;
@@ -2996,7 +3127,9 @@ static BOOL rseCopyString(NSString *text) {
     self.needsDisplay = YES;
 }
 - (void)flagsChanged:(NSEvent *)event {
-    if (self.draft && rseShiftConstraint(self.draft.tool)) {
+    if (self.editingDrag && self.resizeGrip) {
+        [self dragPickTo:self.resizePointer shift:(event.modifierFlags & NSEventModifierFlagShift) != 0];
+    } else if (self.draft && rseShiftConstraint(self.draft.tool)) {
         [self dragMarkTo:self.draftPointer shift:(event.modifierFlags & NSEventModifierFlagShift) != 0];
     } else [super flagsChanged:event];
 }
@@ -3101,7 +3234,10 @@ static BOOL rseCopyString(NSString *text) {
         self.needsDisplay = YES;
         return;
     }
-    if (self.editingDrag) { [self dragPickTo:p]; return; }
+    if (self.editingDrag) {
+        [self dragPickTo:p shift:(event.modifierFlags & NSEventModifierFlagShift) != 0];
+        return;
+    }
     if (self.selecting) {
         [self dragRectangleTo:p];
     } else if (self.draft) {
@@ -3131,7 +3267,7 @@ static BOOL rseCopyString(NSString *text) {
         return;
     }
     if (self.editingDrag) {
-        [self dragPickTo:[self point:event]];
+        [self dragPickTo:[self point:event] shift:(event.modifierFlags & NSEventModifierFlagShift) != 0];
         [self finishDrag:YES];
         return;
     }
@@ -3355,6 +3491,7 @@ static BOOL rseCopyString(NSString *text) {
         return;
     }
     if (tool == RSEApplyPin && (!self.applyToPin || self.overlay)) return;
+    if (tool == RSECancel && self.resizeGrip) { [self finishDrag:NO]; return; }
     if (self.draft.tool == RSEPolyline) {
         if (tool == RSECancel) [self finishPolyline:NO];
         else if (tool == RSEUndo || tool == RSERedo || tool == RSEColour || tool == RSEWeight)
@@ -4961,6 +5098,178 @@ static BOOL rseEffectPixel(NSData *data, size_t x, size_t y, int r, int g, int b
     return abs(p[0]-r)<=3 && abs(p[1]-g)<=3 && abs(p[2]-b)<=3 && p[3]==255;
 }
 
+static int rseSmokeResize(id source) {
+    RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,880,600)];
+    v.source = source;
+    [v configure];
+    v.selection = CGRectMake(32,24,128,96);
+    [v invoke:RSEEdit];
+    [v layoutSubtreeIfNeeded];
+    RSEMark *box = rseEffectFixture(RSEBox,CGPointMake(48,36),CGPointMake(108,76));
+    box.offset = CGPointMake(4,6);
+    [v commit:box];
+    CGPoint a = CGPointMake(52,42), b = CGPointMake(112,82);
+    if ([v resizeAt:b] != RSEGripSE || [v resizeAt:CGPointMake(112,62)] != RSEGripE) return 290;
+    CGContextRef ctx = rseBitmap(160,120);
+    if (!ctx) return 291;
+    CGContextClearRect(ctx,CGRectMake(0,0,160,120));
+    CGContextTranslateCTM(ctx,0,120);
+    CGContextScaleCTM(ctx,1,-1);
+    [v drawResizeGrips:ctx marks:v.picks];
+    CGContextFlush(ctx);
+    const uint8_t *pixels = CGBitmapContextGetData(ctx);
+    BOOL visible = pixels[(82*160+112)*4+3] && pixels[(62*160+112)*4+3];
+    CGContextRelease(ctx);
+    if (!visible) return 291;
+
+    // Recompute on modifier change without accumulating a previous transform.
+    [v pickAt:b doubleClick:NO];
+    [v dragPickTo:CGPointMake(142,82)];
+    if (!CGPointEqualToPoint(v.preview.firstObject.end,CGPointMake(142,82))) return 292;
+    [v dragPickTo:CGPointMake(142,82) shift:YES];
+    CGRect frame = rseBounds(v.preview.firstObject);
+    if (rseaDist(frame.origin,a) > .001 || !(frame.size.width > 60) ||
+        fabs(frame.size.width/frame.size.height-1.5) > .001) return 293;
+    [v editKey:53 shift:NO];
+    if (v.editingDrag || v.resizeGrip || v.preview || v.history.count != 1 || v.picked != box) return 294;
+    [v pickAt:b doubleClick:NO toggle:YES];
+    [v dragPickTo:CGPointMake(142,102) shift:YES];
+    [v finishDrag:YES];
+    RSEMark *larger = v.picked;
+    NSData *out = rseWatermarkPixels(source,v.selection,v.marks,nil);
+    if (v.history.count != 2 || !CGRectEqualToRect(rseBounds(larger),CGRectMake(52,42,90,60)) ||
+        !rseEffectPixel(out,110,48,0,0,0) || !rseEffectPixel(out,80,48,255,255,255) ||
+        !rseEffectPixel(out,113,48,255,255,255)) return 295;
+    [v invoke:RSEUndo];
+    if (v.picked != box || !CGPointEqualToPoint(box.offset,CGPointMake(4,6))) return 296;
+    [v invoke:RSERedo];
+    if (v.picked != larger) return 297;
+    RSEMark *clipped = rseResize(v.picks,RSEGripE,CGPointMake(500,30),v.selection,NO).firstObject;
+    if (!clipped || !CGRectContainsRect(v.selection,rseInkBounds(clipped)) ||
+        clipped.end.x < 158 || clipped.end.y != 102) return 298;
+
+    // Privacy guards apply to the original, the live preview and the release.
+    RSEMark *lens = rseEffectFixture(RSELens,CGPointMake(48,36),CGPointMake(88,76));
+    [v commit:lens];
+    RSEMark *cover = rseEffectFixture(RSECover,CGPointMake(108,46),CGPointMake(116,66));
+    [v commit:cover];
+    if (rseResizeAllowed(@[larger],v.marks,v.selection,nil) ||
+        rseResize(@[cover],RSEGripSE,CGPointMake(10,10),v.selection,NO)) return 299;
+    v.picks = @[lens];
+    [v pickAt:CGPointMake(88,56) doubleClick:NO];
+    [v dragPickTo:CGPointMake(96,56)];
+    if (v.resizeGrip != RSEGripE || !v.preview) return 300;
+    [v dragPickTo:CGPointMake(120,56)];
+    if (v.preview) return 301;
+    [v finishDrag:YES];
+    if (v.picked != lens || v.history.count != 4 || v.marks.lastObject != cover) return 302;
+
+    v.selection = v.full;
+    RSEMark *curve = rseEffectFixture(RSEArrow,CGPointMake(80,80),CGPointMake(180,80));
+    curve.offset = CGPointMake(10,10);
+    curve.bend = CGPointMake(0,20);
+    curve.arrowKind = RSEAFilledDouble;
+    curve.dashed = YES;
+    [v commit:curve];
+    [v pickAt:CGPointMake(190,90) doubleClick:NO];
+    [v dragPickTo:CGPointMake(90,240)];
+    if (v.resizeGrip != RSEGripEnd || !v.preview) return 303;
+    [v finishDrag:YES];
+    RSEMark *rotated = v.picked;
+    CGPoint center = CGPointMake(60,165);
+    if (!CGPointEqualToPoint(rotated.start,curve.start) || !CGPointEqualToPoint(rotated.bend,CGPointMake(-30,0)) ||
+        !CGPointEqualToPoint(rseArrowHandle(rotated),center) || !rseHit(rotated,center,1) ||
+        !rotated.dashed || rotated.arrowKind != RSEAFilledDouble) return 304;
+    [v pickAt:center doubleClick:NO];
+    if (!v.bending || v.resizeGrip) return 305;
+    [v finishDrag:NO];
+    [v invoke:RSEUndo];
+    if (v.picked != curve) return 306;
+    [v invoke:RSERedo];
+    if (v.picked != rotated) return 307;
+    RSEMark *line = rseEffectFixture(RSELine,CGPointMake(180,100),CGPointMake(280,100));
+    [v commit:line];
+    [v pickAt:line.start doubleClick:NO];
+    [v dragPickTo:CGPointMake(145,115) shift:YES];
+    RSEMark *snap = v.preview.firstObject;
+    if (!snap || v.resizeGrip != RSEGripStart || !CGPointEqualToPoint(line.end,snap.end) ||
+        fabs(snap.start.y-line.end.y) > .001 || snap.start.x >= line.start.x) return 308;
+    [v dragPickTo:line.end];
+    [v finishDrag:YES];
+    if (v.picked != line) return 309;
+    RSEMark *limited = rseResize(@[curve],RSEGripEnd,CGPointMake(1000,0),v.full,NO).firstObject;
+    if (!limited || limited.end.x <= curve.end.x ||
+        !CGRectContainsRect(CGRectInset(v.full,-.002,-.002),rseInkBounds(limited))) return 318;
+    for (NSNumber *n in @[@(RSEMosaic),@(RSEMosaicBrush),@(RSEBlur),@(RSEBlurBrush),@(RSECover),@(RSELocalFill)]) {
+        RSEMark *locked = rseEffectFixture(n.integerValue,CGPointMake(125,107),CGPointMake(155,117));
+        if (rseResizeAllowed(@[locked],@[locked],v.full,nil) ||
+            rseResize(@[curve,locked],RSEGripSE,CGPointMake(12,12),v.full,NO) ||
+            rseResizeAllowed(@[curve],@[curve,locked],v.full,nil)) return 319;
+    }
+    return 0;
+}
+
+static int rseSmokeGroupResize(id source) {
+    RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,880,600)];
+    v.source = source;
+    [v configure];
+    v.selection = v.full;
+    [v invoke:RSEEdit];
+    [v layoutSubtreeIfNeeded];
+    RSEMark *poly = rseEffectFixture(RSEPolyline,CGPointMake(60,60),CGPointMake(120,100));
+    poly.path = [@[[NSValue valueWithPoint:CGPointMake(120,60)],[NSValue valueWithPoint:poly.end]] mutableCopy];
+    poly.offset = CGPointMake(10,10);
+    RSEMark *pen = rseEffectFixture(RSEPen,CGPointMake(60,130),CGPointMake(120,140));
+    pen.path = [@[[NSValue valueWithPoint:CGPointMake(90,150)],[NSValue valueWithPoint:pen.end]] mutableCopy];
+    [v commit:poly];
+    [v commit:pen];
+    v.picks = @[poly,pen];
+    RSEGripLayout s = rseGripLayout(v.picks);
+    CGPoint pivot = rseGripPoint(s,RSEGripNW), corner = rseGripPoint(s,RSEGripSE);
+    if ([v resizeAt:corner] != RSEGripSE || [v resizeAt:rseGripPoint(s,RSEGripE)]) return 310;
+    [v pickAt:corner doubleClick:NO];
+    [v dragPickTo:rseaAdd(corner,CGPointMake(s.box.size.width,s.box.size.height),.5)];
+    [v finishDrag:YES];
+    RSEMark *path = v.marks[0], *ink = v.marks[1];
+    CGPoint node = rseVertex(path,1);
+    CGPoint target = rseaAdd(pivot,rseaAdd(CGPointMake(130,70),pivot,-1),1.5);
+    CGPoint peak = rseaAdd(pivot,rseaAdd(CGPointMake(90,150),pivot,-1),1.5);
+    if (v.history.count != 3 || v.picks.count != 2 || ink.weight != 3 || path.path != poly.path ||
+        ink.path != pen.path || !rseHit(ink,peak,1) || !rseHit(path,target,1) ||
+        rseaDist(node,target) > .001 || !CGPointEqualToPoint(rseVertex(poly,1),CGPointMake(130,70))) return 311;
+    [v invoke:RSEUndo];
+    if (v.marks[0] != poly || v.marks[1] != pen) return 312;
+    [v invoke:RSERedo];
+    if (v.marks[0] != path || v.marks[1] != ink) return 313;
+
+    // The independent vertex editor must invert the trace transform. Other
+    // points and the original path in history must remain unchanged.
+    v.picks = @[path];
+    [v pickAt:node doubleClick:NO];
+    if (v.resizeGrip || v.movingVertex != 2) return 314;
+    CGPoint moved = rseaAdd(node,CGPointMake(-14,12),1);
+    [v dragPickTo:moved];
+    [v finishDrag:YES];
+    if (rseaDist(rseVertex(v.picked,1),moved) > .001 || v.picked.path == path.path ||
+        !CGPointEqualToPoint(rseVertex(path,1),node) ||
+        !CGPointEqualToPoint(rseVertex(v.picked,2),rseVertex(path,2))) return 315;
+    RSEMark *twice = rseResize(@[ink],RSEGripSE,CGPointMake(90,30),v.selection,NO).firstObject;
+    CGPoint apex = rseaAdd(peak,CGPointMake(45,30),1);
+    if (!twice || twice.path != pen.path || !rseHit(twice,apex,1) || rseHit(ink,apex,1)) return 316;
+
+    for (NSNumber *n in @[@(RSENumber),@(RSEText)]) {
+        RSEMark *label = rseEffectFixture(n.integerValue,CGPointMake(150,150),CGPointMake(150,150));
+        label.label = label.tool == RSEText ? @"A\nB" : @"1";
+        label.fontSize = 20;
+        CGRect before = rseInkBounds(label);
+        CGPoint delta = CGPointMake(before.size.width/2,before.size.height/2);
+        RSEMark *large = rseResize(@[label],RSEGripSE,delta,v.selection,NO).firstObject;
+        if (!large || rseFontSize(large) != 30 || rseFontSize(label) != 20 ||
+            rseaDist(before.origin,rseInkBounds(large).origin) > .001) return 317;
+    }
+    return 0;
+}
+
 static int rseSmokeFigures(id source) {
     RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,880,600)];
     v.source = source;
@@ -5537,6 +5846,10 @@ int rustshot_macos_canvas_smoke(void) {
             if (arrows) return arrows;
             int figures = rseSmokeFigures(source);
             if (figures) return figures;
+            int resize = rseSmokeResize(source);
+            if (resize) return resize;
+            int groupResize = rseSmokeGroupResize(source);
+            if (groupResize) return groupResize;
             int polyline = rseSmokePolyline(source);
             if (polyline) return polyline;
             int objects = rseSmokeObjects(source);

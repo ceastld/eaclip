@@ -2,7 +2,7 @@
 //! the change counter observed at that click.
 //! The host keeps the original list ticket and the view checks the presentation.
 use super::{tr, Context, FavoritesEvent, NativeFavoritesView};
-use crate::macos_file_preview::Candidate;
+use crate::macos_file_preview::{Candidate, Offer};
 use crate::macos_text_tools::{Outcome, Owner};
 use crate::native_dialog::PathPicker;
 use crate::view::macos_return_ui::{Mode, Selection};
@@ -14,6 +14,9 @@ use rustshot::macos_pin::ItemAction;
 use serde_json::Value;
 use std::{ffi::c_void, future::Future};
 use tokio::sync::oneshot;
+
+#[path = "macos_favorite_image.rs"]
+mod local_image;
 
 unsafe extern "C" {
     fn eaclip_macos_favorite_menu(
@@ -94,7 +97,7 @@ fn choices(
     row: Option<(&str, bool)>,
     full_page: bool,
     undo: bool,
-    preview: Option<Kind>,
+    preview: Option<Offer>,
 ) -> Vec<Choice> {
     let mut entries = Vec::new();
     if let Some((kind, folder)) = row {
@@ -125,19 +128,22 @@ fn choices(
                     ));
                 }
             }
-            if let Some(kind) = preview.filter(|_| kind == "File") {
+            if let Some(offer) = preview
+                .filter(|offer| kind == "File" || (kind == "Directory" && *offer == Offer::Group))
+            {
                 entries.push((
                     "preview-file",
-                    match kind {
-                        Kind::Video => tr(
+                    match offer {
+                        Offer::Group => tr("选择文件预览…", "Choose File to Preview…"),
+                        Offer::Single(Kind::Video) => tr(
                             "预览视频、截帧与 GIF…",
                             "Preview Video, Extract Frame or GIF…",
                         ),
-                        Kind::Image => tr(
+                        Offer::Single(Kind::Image) => tr(
                             "查看图片、取色与测量…",
                             "Inspect Image, Pick Color and Measure…",
                         ),
-                        Kind::Text => tr("预览文本文件…", "Preview Text File…"),
+                        Offer::Single(Kind::Text) => tr("预览文本文件…", "Preview Text File…"),
                     },
                 ));
             }
@@ -175,7 +181,8 @@ fn choices(
                 tr("批量添加文本（每行一条）…", "Add Text by Line…"),
             ),
             SEPARATOR,
-            ("add-files", tr("添加文件…", "Add Files…")),
+            ("import-image", tr("导入图片副本…", "Import Image Copy…")),
+            ("add-files", tr("添加文件引用…", "Add File References…")),
             (
                 "add-directories",
                 tr("添加本地文件夹…", "Add Local Folder…"),
@@ -325,6 +332,21 @@ impl Scope {
             && live == Some(self)
     }
 
+    fn current_add(
+        &self,
+        this: &NativeFavoritesView,
+        lease: u64,
+        ticket: &NativeClipboardActionRequest,
+        cx: &gpui::App,
+    ) -> bool {
+        self.owns_add_menu(
+            this.menu_lease.as_ref(),
+            lease,
+            this.macos_menu_scope("", cx).as_ref(),
+        ) && this.host.native_context_menu_is_current(lease)
+            && this.host.is_native_clipboard_action_current(ticket)
+    }
+
     async fn confirm_media(
         &self,
         view: &gpui::WeakEntity<NativeFavoritesView>,
@@ -333,14 +355,8 @@ impl Scope {
         version: i64,
         cx: &mut gpui::AsyncApp,
     ) -> Result<Option<MacClipboardFavorite>, String> {
-        let current = |this: &NativeFavoritesView, cx: &gpui::App| {
-            self.owns_add_menu(
-                this.menu_lease.as_ref(),
-                lease,
-                this.macos_menu_scope("", cx).as_ref(),
-            ) && this.host.native_context_menu_is_current(lease)
-                && this.host.is_native_clipboard_action_current(ticket)
-        };
+        let current =
+            |this: &NativeFavoritesView, cx: &gpui::App| self.current_add(this, lease, ticket, cx);
         let (host, owner) = view
             .update(cx, |this, cx| {
                 current(this, cx).then(|| (this.host.clone(), this.window))
@@ -490,7 +506,7 @@ impl NativeFavoritesView {
             row,
             self.active,
             self.has_drag_undo(),
-            scope.file_preview.as_ref().map(|source| source.kind),
+            scope.file_preview.as_ref().map(|source| source.offer),
         );
         if items.is_empty() {
             return;
@@ -570,34 +586,34 @@ impl NativeFavoritesView {
                         true,
                         &ticket,
                         cx,
-                        current,
+                        &current,
                     )
                     .await,
                 )
             } else {
                 None
             };
-            let preview =
-                if let Some(source) = scope.file_preview.clone().filter(|_| {
-                    key == Some("preview-file")
-                        && this
-                            .update(cx, |this, cx| {
-                                this.macos_menu_scope(&id, cx).as_ref() == Some(&scope)
-                            })
-                            .unwrap_or(false)
-                }) {
-                    let worker = host.clone();
-                    let request = ticket.clone();
-                    let selected = id.clone();
-                    Some(cx.background_executor().spawn(async move {
-                    source.load(&worker, &selected, true, lease, &request)
-                }).await)
-                } else {
-                    None
-                };
+            let preview = if let Some(source) = scope
+                .file_preview
+                .as_ref()
+                .filter(|_| key == Some("preview-file") && current(cx))
+            {
+                match source
+                    .clone()
+                    .prepare(host.clone(), id.clone(), true, lease, ticket.clone(), cx)
+                    .await
+                {
+                    Ok(ready) => ready.choose(cx, &current).await,
+                    Err(error) => Some(Err(error)),
+                }
+            } else {
+                None
+            };
             // Only an explicit choice in the full page's Add menu can read
             // the clipboard. Keep its lease until the sheet has been answered.
-            let media = if key == Some("add-clipboard-media") && scope.full_page && id.is_empty() {
+            let media = if key == Some("import-image") && scope.full_page && id.is_empty() {
+                Some(scope.confirm_image(&this, lease, &ticket, cx).await)
+            } else if key == Some("add-clipboard-media") && scope.full_page && id.is_empty() {
                 Some(
                     scope
                         .confirm_media(&this, lease, &ticket, version, cx)
@@ -716,7 +732,7 @@ impl NativeFavoritesView {
                             this.error = Some(error);
                         }
                     }
-                    "add-clipboard-media" => match media {
+                    "add-clipboard-media" | "import-image" => match media {
                         Some(Ok(Some(checked))) => this.run(true, cx, move |host| {
                             host.macos_commit_clipboard_favorite(checked)
                         }),
@@ -833,6 +849,7 @@ mod tests {
                 "add-clipboard-media",
                 "add-text",
                 "add-batch-text",
+                "import-image",
                 "add-files",
                 "add-directories",
                 "new-folder"
@@ -967,8 +984,12 @@ mod tests {
                         .any(|entry| entry.0 == "preview-file")
                 };
                 for media in [Kind::Image, Kind::Text, Kind::Video] {
-                    assert_eq!(preview(Some(media)), kind == "File");
+                    assert_eq!(preview(Some(Offer::Single(media))), kind == "File");
                 }
+                assert_eq!(
+                    preview(Some(Offer::Group)),
+                    matches!(kind, "File" | "Directory")
+                );
                 assert!(!preview(None));
             }
         }
