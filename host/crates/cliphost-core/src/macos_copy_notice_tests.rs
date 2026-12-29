@@ -1,0 +1,405 @@
+use super::*;
+
+fn fixture() -> (tempfile::TempDir, HostState, Receiver<MacCopyNotice>) {
+    crate::clipboard::force_headless(true);
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap()
+        .join(".tmp");
+    std::fs::create_dir_all(&base).unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("macos-notice-")
+        .tempdir_in(base)
+        .unwrap();
+    let host = HostState::open(AppPaths::from_data_root(root.path().to_owned()), 29065).unwrap();
+    assert!(!host.inner.lock().config.show_copy_message);
+    let receiver = host.macos_copy_notices();
+    host.set_clip_monitor_live(true);
+    {
+        let mut inner = host.inner.lock();
+        inner.macos_notices.test_session = Some(9);
+        inner.config.copy_toast_placement = "TopRight".into();
+    }
+    (root, host, receiver)
+}
+
+fn send(host: &HostState, item: &ClipRecord) {
+    let capture = host.inner.lock().capture.clone();
+    if let Some(send) = capture.prepare_macos_notice() {
+        send(item);
+    }
+}
+
+fn save(host: &HostState, item: &ClipRecord) -> ClipRecord {
+    let saved = host
+        .store()
+        .lock()
+        .persist_capture(item, true, |_| false)
+        .unwrap();
+    send(host, &saved);
+    saved
+}
+
+fn enable(host: &HostState) {
+    host.config_update(&json!({"showCopyMessage":true}))
+        .unwrap();
+}
+
+#[test]
+fn macos_notice_policy_is_bound_before_a_waiting_capture_persists() {
+    let (_root, host, mut rx) = fixture();
+    let store = host.store();
+    let capture = host.inner.lock().capture.clone();
+    let (observed, ready) = std::sync::mpsc::channel();
+    let notifications = Arc::new(AtomicUsize::new(0));
+    let fired = notifications.clone();
+    capture.set_on_new_item_factory(move || {
+        // The policy and FIFO notification are bound to this exact event.
+        observed.send(()).unwrap();
+        let fired = fired.clone();
+        Box::new(move || {
+            fired.fetch_add(1, Ordering::Relaxed);
+        })
+    });
+    for step in 0..6 {
+        if step == 1 {
+            host.config_update(&json!({"maskSensitiveText":true}))
+                .unwrap();
+        }
+        let item = ClipRecord::new_text(format!("private-{step}"), "fixture");
+        let id = item.id.clone();
+        let worker_store = store.clone();
+        let worker_hub = capture.clone();
+        let busy = store.lock();
+        let worker = std::thread::spawn(move || {
+            crate::clipboard::persist_monitored_capture(
+                &worker_store,
+                &worker_hub,
+                &item,
+                true,
+                &HashSet::new(),
+            );
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        match step {
+            0 => enable(&host), // observed while disabled
+            1 => {
+                host.config_update(&json!({"maskSensitiveText":false}))
+                    .unwrap();
+            }
+            2 => {
+                host.config_update(&json!({"showCopyMessage":false}))
+                    .unwrap();
+                enable(&host);
+            }
+            3 => {
+                host.set_clip_monitor_live(false);
+                host.set_clip_monitor_live(true);
+            }
+            4 => host.inner.lock().macos_notices.test_session = Some(10),
+            _ => {}
+        }
+        drop(busy);
+        worker.join().unwrap();
+        assert!(store.lock().get_clip(&id).is_ok());
+        assert_eq!(notifications.load(Ordering::Relaxed), step + 1);
+        if step < 5 {
+            assert!(rx.try_recv().is_err());
+        } else {
+            assert_eq!(rx.try_recv().unwrap().summary, "private-5");
+        }
+    }
+}
+
+#[test]
+fn macos_notice_private_opt_in_bounded_receiver_and_replacement() {
+    fn shareable<T: Send + Sync>() {}
+    shareable::<MacCopyNotice>();
+    let (_root, host, mut rx) = fixture();
+    save(&host, &ClipRecord::new_text("disabled", "fixture"));
+    assert!(rx.try_recv().is_err());
+    enable(&host);
+    host.drain_push_events();
+    let _ = host.take_toast_push();
+    for i in 0..CAPACITY + 2 {
+        save(
+            &host,
+            &ClipRecord::new_text(format!("private-{i}"), "fixture"),
+        );
+    }
+    assert_eq!(rx.len(), CAPACITY);
+    let card = rx.try_recv().unwrap();
+    assert_eq!(card.summary, "private-0");
+    assert_eq!(card.placement, "top-right");
+    assert!(host.macos_notice_current(&card));
+    assert!(host.take_toast_push().is_none());
+    assert!(!host
+        .drain_push_events()
+        .iter()
+        .any(|e| e.1.to_string().contains("private-")));
+    let mut next = host.macos_copy_notices();
+    assert!(!host.macos_notice_current(&card));
+    assert!(!host.macos_notice_current(&rx.try_recv().unwrap()));
+    save(&host, &ClipRecord::new_text("next", "fixture"));
+    let fresh = next.try_recv().unwrap();
+    assert!(host.macos_notice_current(&fresh));
+    drop(next);
+    assert!(!host.macos_notice_current(&fresh));
+}
+
+#[test]
+fn macos_notice_masking_suppresses_text_and_paths_and_retires_previous_cards() {
+    let (root, host, mut rx) = fixture();
+    enable(&host);
+    let raw = "保密文本".repeat(100);
+    save(&host, &ClipRecord::new_text(&raw, "fixture"));
+    let card = rx.try_recv().unwrap();
+    assert!(card.pinnable && !card.masked && card.summary.chars().count() <= 120);
+    assert_eq!(host.macos_notice_text(&card).unwrap(), raw);
+    host.config_update(&json!({"maskSensitiveText":true}))
+        .unwrap();
+    assert!(!host.macos_notice_current(&card));
+    save(&host, &ClipRecord::new_text(&raw, "fixture"));
+    let hidden = rx.try_recv().unwrap();
+    assert!(hidden.masked && !hidden.pinnable);
+    assert!(!hidden.summary.contains("保密"));
+    assert!(!host
+        .macos_notice_text(&hidden)
+        .unwrap_err()
+        .contains("保密"));
+    host.config_update(&json!({"maskSensitiveText":false}))
+        .unwrap();
+    assert!(!host.macos_notice_current(&card) && !host.macos_notice_current(&hidden));
+    let mut file = ClipRecord::new_text("private-file-name", "fixture");
+    file.kind = ClipKind::FileClipItem;
+    file.file_paths = vec![root
+        .path()
+        .join("private-file-name")
+        .to_string_lossy()
+        .into_owned()];
+    save(&host, &file);
+    let files = rx.try_recv().unwrap();
+    assert!(!files.pinnable && !files.image);
+    assert!(!format!("{}{}", files.title, files.summary).contains("private-file-name"));
+    assert!(host.macos_notice_text(&files).is_err());
+    for kind in [
+        ClipKind::ActionClipItem,
+        ClipKind::StepClipItem,
+        ClipKind::CmdClipItem,
+        ClipKind::FavoriteClipItem,
+    ] {
+        let mut command = ClipRecord::new_text("private command", "fixture");
+        command.kind = kind;
+        assert!(!supported(&command));
+        send(&host, &command);
+    }
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn macos_notice_expires_on_cancel_pause_reenable_expiry_and_hidden_rows() {
+    let (_root, host, mut rx) = fixture();
+    enable(&host);
+    let item = ClipRecord::new_text("one", "fixture");
+    save(&host, &item);
+    let next = |rx: &mut Receiver<MacCopyNotice>| {
+        send(&host, &item);
+        let card = rx.try_recv().unwrap();
+        assert!(host.macos_notice_current(&card));
+        card
+    };
+    let first = rx.try_recv().unwrap();
+    first.cancel();
+    assert!(!host.macos_notice_current(&first));
+    let mut card = next(&mut rx);
+    card.expires = Instant::now();
+    assert!(!host.macos_notice_current(&card));
+    let card = next(&mut rx);
+    host.set_clip_monitor_live(false);
+    host.set_clip_monitor_live(true);
+    assert!(!host.macos_notice_current(&card));
+    let card = next(&mut rx);
+    host.inner.lock().macos_notices.test_session = Some(10);
+    assert!(!host.macos_notice_current(&card));
+    host.inner.lock().macos_notices.test_session = None;
+    send(&host, &item);
+    assert!(rx.try_recv().is_err());
+    host.inner.lock().macos_notices.test_session = Some(11);
+    let card = next(&mut rx);
+    host.config_update(&json!({"showCopyMessage":false}))
+        .unwrap();
+    enable(&host);
+    assert!(!host.macos_notice_current(&card));
+    let card = next(&mut rx);
+    host.inner
+        .lock()
+        .deferred_hidden
+        .lock()
+        .insert(item.id.clone());
+    assert!(!host.macos_notice_current(&card));
+    host.inner.lock().deferred_hidden.lock().remove(&item.id);
+    host.delete_item(&json!({"id":item.id})).unwrap();
+    assert!(!host.macos_notice_current(&card));
+}
+
+#[test]
+fn macos_notice_deduplication_binds_real_saved_row_and_full_rich_revision() {
+    let (_root, host, mut rx) = fixture();
+    enable(&host);
+    let first = save(&host, &ClipRecord::new_text("Hello\r\n", "fixture"));
+    let old = rx.try_recv().unwrap();
+    let incoming = ClipRecord::new_text("Hello", "fixture");
+    let merged = host
+        .store()
+        .lock()
+        .persist_capture(&incoming, false, |_| false)
+        .unwrap();
+    assert_eq!(first.id, merged.id);
+    send(&host, &merged);
+    let current = rx.try_recv().unwrap();
+    assert!(!host.macos_notice_current(&old));
+    assert_eq!(current.live.id, first.id);
+    assert_eq!(host.macos_notice_text(&current).unwrap(), "Hello\r\n");
+    let mut rich = ClipRecord::new_text("same", "fixture");
+    rich.kind = ClipKind::HtmlClipItem;
+    rich.html_data = Some("<b>same</b>".into());
+    save(&host, &rich);
+    let card = rx.try_recv().unwrap();
+    rich.html_data = Some("<i>same</i>".into());
+    host.store().lock().save_clip(&rich).unwrap();
+    assert!(host.macos_notice_text(&card).is_err());
+    assert!(host.macos_notice_favorite(&card).is_err());
+}
+
+#[test]
+fn macos_notice_favorite_rechecks_in_transaction_and_preserves_rich_content_once() {
+    let (_root, host, mut rx) = fixture();
+    enable(&host);
+    let mut rich = ClipRecord::new_text("text", "fixture");
+    rich.kind = ClipKind::HtmlClipItem;
+    rich.html_data = Some("<b>text</b>".into());
+    save(&host, &rich);
+    let card = rx.try_recv().unwrap();
+    assert!(host.save_notice_favorite(&card, || card.cancel()).is_err());
+    assert!(host.store().lock().list_favors().unwrap().is_empty());
+    send(&host, &rich);
+    let card = rx.try_recv().unwrap();
+    host.macos_notice_favorite(&card).unwrap();
+    assert!(host.macos_notice_favorite(&card).is_err());
+    let saved = host.store().lock().list_favors().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].source_clip_id.as_deref(), Some(rich.id.as_str()));
+    assert_eq!(saved[0].html_data, rich.html_data);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_notice_favorite_rolls_back_on_file_replacement_before_commit() {
+    let (root, host, mut rx) = fixture();
+    enable(&host);
+    let original = root.path().join("file.txt");
+    std::fs::write(&original, b"one").unwrap();
+    let mut file = ClipRecord::new_text("", "fixture");
+    file.kind = ClipKind::FileClipItem;
+    file.file_paths = vec![original.to_string_lossy().into_owned()];
+    save(&host, &file);
+    let card = rx.try_recv().unwrap();
+    let result = host.save_notice_favorite(&card, || {
+        std::fs::rename(&original, root.path().join("old.txt")).unwrap();
+        std::fs::write(&original, b"replacement").unwrap();
+    });
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(&original).unwrap(), b"replacement");
+    assert!(host.store().lock().list_favors().unwrap().is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_notice_private_board_rechecks_click_version_and_cancellation() {
+    let (_root, host, mut rx) = fixture();
+    enable(&host);
+    let item = ClipRecord::new_text("fixture", "fixture");
+    save(&host, &item);
+    let card = rx.try_recv().unwrap();
+    assert!(host.macos_notice_copy(&card, 0).is_err());
+    for step in 0..3 {
+        let (payload, version, pins) = host.prepare_notice_copy(&card).unwrap();
+        let expected = if step == 1 {
+            version + (1_i64 << 32)
+        } else {
+            version
+        };
+        if step == 2 {
+            card.cancel();
+        }
+        assert_eq!(
+            host.publish_notice_copy(&card, expected, payload, &pins)
+                .is_ok(),
+            step == 0
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_notice_masks_and_verifies_managed_image_and_pins_batched_files() {
+    let (root, host, mut rx) = fixture();
+    enable(&host);
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let folder = host.inner.lock().paths.image_temp.clone();
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("private-notice.png");
+    std::fs::write(&path, png.get_ref()).unwrap();
+    let mut image = ClipRecord::new_text("", "fixture");
+    image.kind = ClipKind::ImageClipItem;
+    image.image_path = Some(path.to_string_lossy().into_owned());
+    image.content_hash = crate::model::sha256_hex(png.get_ref());
+    save(&host, &image);
+    let card = rx.try_recv().unwrap();
+    assert!(card.pinnable && card.image);
+    assert_eq!(&host.macos_notice_preview(&card).unwrap(), png.get_ref());
+    host.config_update(&json!({"maskSensitiveText":true}))
+        .unwrap();
+    send(&host, &image);
+    let masked = rx.try_recv().unwrap();
+    assert!(masked.masked && !masked.pinnable);
+    assert!(host.macos_notice_preview(&masked).is_err());
+    host.macos_notice_favorite(&masked).unwrap();
+    let saved = host.store().lock().list_favors().unwrap();
+    assert_ne!(saved[0].image_path, image.image_path);
+    // A cancelled insert must roll back both the favorite and the retained
+    // asset, including when the card is masked.
+    send(&host, &image);
+    let cancelled = rx.try_recv().unwrap();
+    let count = || std::fs::read_dir(folder.parent().unwrap()).unwrap().count();
+    let before = count();
+    assert!(host
+        .save_notice_favorite(&cancelled, || cancelled.cancel())
+        .is_err());
+    assert_eq!(before, count());
+    assert_eq!(host.store().lock().list_favors().unwrap().len(), 1);
+    send(&host, &image);
+    let masked = rx.try_recv().unwrap();
+    std::fs::write(&path, b"replacement").unwrap();
+    assert!(host.prepare_notice_copy(&masked).is_err());
+    let mut file = ClipRecord::new_text("", "fixture");
+    file.kind = ClipKind::FileClipItem;
+    let original = root.path().join("file.txt");
+    std::fs::write(&original, b"one").unwrap();
+    file.file_paths = vec![
+        original.to_string_lossy().into_owned(),
+        folder.to_string_lossy().into_owned(),
+    ];
+    save(&host, &file);
+    let card = rx.try_recv().unwrap();
+    let (payload, version, pins) = host.prepare_notice_copy(&card).unwrap();
+    std::fs::rename(&original, root.path().join("old.txt")).unwrap();
+    std::fs::write(&original, b"new").unwrap();
+    assert!(host
+        .publish_notice_copy(&card, version, payload, &pins)
+        .is_err());
+}

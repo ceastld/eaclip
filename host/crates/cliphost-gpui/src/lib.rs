@@ -59,6 +59,8 @@ mod sensitive_text;
 pub mod macos_quick;
 #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
 pub mod macos_return;
+#[cfg(any(target_os = "macos", test))]
+pub mod macos_notice;
 #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
 mod macos_file_preview;
 #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]

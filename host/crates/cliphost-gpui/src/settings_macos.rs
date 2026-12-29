@@ -76,6 +76,8 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
                         | "ClipListSeparatePinnedUi"
                         | "ClearFilterWhileHide"
                         | "AllowDuplicateCopy"
+                        | "ShowCopyMessage"
+                        | "CopyToastPlacement"
                         | "IgnoreWhiteSpace"
                         | "DoNotRemindOnClear"
                         | "TextProcessExpresstion"
@@ -150,6 +152,19 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
             }
             "ImageMenuCollage" => {
                 field["label"] = json!(tr("拼图与 GIF", "Combine images or create GIF"));
+            }
+            "ShowCopyMessage" => {
+                field["label"] = json!(tr("复制时显示提示", "Show copy notifications"));
+                field["description"] = json!(tr(
+                    "新记录保存后显示短暂提示。开启「遮挡疑似密码和密钥」时，提示会隐藏全部文字和图片预览。",
+                    "Show a brief notification after saving a new entry. Masking sensitive text hides text and image previews in notifications.",
+                ));
+            }
+            "CopyToastPlacement" => {
+                field["description"] = json!(tr(
+                    "在鼠标指针所在的屏幕显示复制和系统操作提示。",
+                    "Show copy and app notifications on the display with the pointer.",
+                ));
             }
             "BlackList" => field["description"] = json!(excluded_apps_hint()),
             "SplitLinesMaxCount" => field["description"] = json!(split_hint()),
@@ -423,6 +438,8 @@ mod tests {
             "ClipListImageHoverPreviewEnabled",
             "IgnoreWhiteSpace",
             "AllowDuplicateCopy",
+            "ShowCopyMessage",
+            "CopyToastPlacement",
             #[cfg(feature = "fusion")]
             "SplitLinesMaxCount",
             "DoNotRemindOnClear",
@@ -503,6 +520,8 @@ mod tests {
         use cliphost_core::dto::ClipConfigDto;
         let prefs = ClipConfigDto {
             max_item_size: 314,
+            show_copy_message: true,
+            copy_toast_placement: "topright".into(),
             using_number_key_to_paste: false,
             clear_filter_while_hide: true,
             split_lines_max_count: 30,
@@ -535,6 +554,8 @@ mod tests {
         );
         for (key, expected) in [
             ("MaxItemSize", json!(314)),
+            ("ShowCopyMessage", json!(true)),
+            ("CopyToastPlacement", json!("topright")),
             ("UsingNumberKeyToPaste", json!(false)),
             ("ClearFilterWhileHide", json!(true)),
             #[cfg(feature = "fusion")]

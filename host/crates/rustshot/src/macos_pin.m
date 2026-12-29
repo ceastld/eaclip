@@ -13,7 +13,6 @@
 #include <string.h>
 
 extern int rustshot_macos_edit_pin(CGImageRef pixels, NSString *(^apply)(CGImageRef, NSData *));
-extern void rustshot_gallery_saved(NSURL *);
 
 // Keep in sync with PinError and check() in macos_pin.rs.
 enum {
@@ -1086,7 +1085,7 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
     self.working = YES;
     pendingPinEdits++;
     // self.png already includes committed crop, rotation and flip operations.
-    rsqSavePNG(self.png,rsqDirectory(),^(NSURL *url, NSString *error) {
+    rsqSavePNG(self.png,rsqCurrent(),^(NSURL *url, NSString *error) {
         owner.working = NO;
         pendingPinEdits--;
         if (!url) [shelf() report:error];
@@ -1099,6 +1098,7 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
     save.nameFieldStringValue = self.png ? @"EaClip.png" : @"EaClip.txt";
     NSData *data = self.png ?: [self.text dataUsingEncoding:NSUTF8StringEncoding];
     BOOL imageCopy = self.png != nil;
+    BOOL history = rsqKeepHistory();
     NSButton *remember = imageCopy ? rsqRememberOption(save) : nil;
     __weak RSPinPanel *owner = self;
     [NSApp activateIgnoringOtherApps:YES];
@@ -1115,12 +1115,12 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSError *error = nil;
             BOOL saved = [data writeToURL:destination options:NSDataWritingAtomic error:&error];
+            if (saved && imageCopy && history) rsqIndexSaved(destination,data);
             dispatch_async(dispatch_get_main_queue(), ^{
                 owner.working = NO;
                 pendingPinEdits--;
                 if (saved && imageCopy) {
                     rsqRememberIfChecked(remember,destination);
-                    rustshot_gallery_saved(destination);
                 }
                 if (!saved) [shelf() report:error.localizedDescription ?:
                     label(@"未能保存副本。", @"Unable to save the copy.")];
@@ -1276,7 +1276,7 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
     menuAction(menu, label(@"复制", @"Copy"), self, @selector(copyContent:)).enabled = !self.working;
     menuAction(menu, label(@"保存副本…  ⌘S", @"Save a Copy…  ⌘S"), self, @selector(saveCopy:)).enabled = !self.working;
     if (self.png)
-        menuAction(menu, label(@"快速保存 PNG  ⌃⌘S", @"Quick Save PNG  ⌃⌘S"), self, @selector(quickSave:)).enabled = !self.working;
+        menuAction(menu, rsqQuickTitle(rsqCurrent(),NO), self, @selector(quickSave:)).enabled = !self.working;
     if (self.png) {
         menuAction(menu, label(@"识别并选取文字…  E", @"Select Text in Image…  E"), canvas,
                    @selector(readText:)).enabled = !self.working;

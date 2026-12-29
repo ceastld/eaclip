@@ -355,6 +355,52 @@ mod tests {
     }
 
     #[test]
+    fn macos_notice_image_batch_uses_one_observation_and_one_fifo_notification() {
+        use crate::{clipboard::CaptureHub, store::AppStore};
+        use parking_lot::Mutex;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = Mutex::new(AppStore::open(&dir.path().join("userdata.db")).unwrap());
+        let hub = CaptureHub::default();
+        let fifo = Arc::new(AtomicUsize::new(0));
+        let count = fifo.clone();
+        hub.set_on_new_item(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        let ids = Arc::new(Mutex::new(Vec::new()));
+        let captured = ids.clone();
+        hub.set_macos_notice_factory(move || {
+            let captured = captured.clone();
+            Some(Box::new(move |item: &crate::model::ClipRecord| {
+                captured.lock().push(item.id.clone())
+            }))
+        });
+        let notification = hub.capture_notifications();
+        hub.set_macos_notice_factory(|| panic!("do not reissue after saving"));
+        let mut data = Payload::default();
+        assert!(data.accept(6, &image_sample(image::ImageFormat::Png)));
+        assert!(data.accept(9, &image_sample(image::ImageFormat::Gif)));
+        data.image_batch(dir.path()).unwrap().publish(
+            &store,
+            &hub,
+            true,
+            &Default::default(),
+            notification,
+            || true,
+            |_| true,
+        );
+        assert_eq!(fifo.load(Ordering::Relaxed), 1);
+        let ids = ids.lock();
+        assert_eq!(ids.len(), 2);
+        for id in ids.iter() {
+            assert!(store.lock().get_clip(id).is_ok());
+        }
+    }
+
+    #[test]
     fn macos_image_batch_preserves_order_reuses_ids_and_reclaims_duplicates() {
         use crate::{
             clipboard::{CaptureHub, ClipImageDirs},
@@ -391,7 +437,7 @@ mod tests {
                 &hub,
                 allow,
                 &Default::default(),
-                None,
+                hub.capture_notifications(),
                 || true,
                 |_| true,
             );
@@ -471,7 +517,7 @@ mod tests {
             &hub,
             true,
             &Default::default(),
-            None,
+            hub.capture_notifications(),
             || {
                 checks.set(checks.get() + 1);
                 checks.get() == 1
@@ -488,7 +534,7 @@ mod tests {
                 &hub,
                 false,
                 &Default::default(),
-                None,
+                hub.capture_notifications(),
                 || current,
                 |_| {
                     checks.set(checks.get() + 1);
@@ -708,7 +754,7 @@ mod tests {
             &CaptureHub::default(),
             false,
             &Default::default(),
-            None,
+            Default::default(),
             || true,
             |_| true,
         );

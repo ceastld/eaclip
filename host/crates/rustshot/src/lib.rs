@@ -57,6 +57,9 @@ mod macos_scroll;
 #[cfg(target_os = "macos")]
 pub mod macos_editor;
 
+#[cfg(target_os = "macos")]
+mod save_options;
+
 #[cfg(any(target_os = "macos", all(windows, test)))]
 mod macos_local_fill;
 

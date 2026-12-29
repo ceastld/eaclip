@@ -14,7 +14,7 @@ extern uint64_t ec_return_capture(void);
 extern void ec_return_clear(void);
 enum { ECShow = 1, ECRegion, ECPin, ECAnnotate, ECManage, ECRecord, ECStop, ECQuit,
        ECMultiscreen, ECGallery, ECQuickSave, ECFavorites,
-       ECQueueCopy, ECQueuePaste, ECQueueCancel, ECSettings, ECSearch };
+       ECQueueCopy, ECQueuePaste, ECQueueCancel, ECSettings, ECSearch, ECSavePreferences };
 static EaClipAction ecSend;
 static const OSType ecSignature = 0x4541434C; // EACL
 static EventHotKeyRef ecKeys[3];
@@ -283,6 +283,10 @@ static BOOL ecEnable(void) {
                 action:@selector(performItem:) keyEquivalent:@""];
             quick.target = self;
             quick.tag = ECQuickSave;
+            NSMenuItem *output = [menu addItemWithTitle:self.chinese ? @"保存与输出…" : @"Save & Output…"
+                action:@selector(performItem:) keyEquivalent:@""];
+            output.target = self;
+            output.tag = ECSavePreferences;
         }
         if (tag == ECRegion || tag == ECManage) {
             BOOL region = tag == ECRegion;

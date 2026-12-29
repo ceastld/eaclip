@@ -94,7 +94,7 @@ mod native {
             capacity: usize,
         ) -> usize;
         fn ec_return_end(token: u64);
-        fn ec_return_error(token: u64, bytes: *const u8, len: usize);
+        fn ec_return_latest(token: u64) -> bool;
         fn ec_return_stage(token: u64) -> i32;
         fn ec_return_activate(token: u64) -> bool;
         fn ec_return_take(token: u64) -> *mut c_void;
@@ -360,11 +360,15 @@ mod native {
                 Ok(()) if still_current && !host.hide_snapshot().is_pinned => {
                     host.hide_native_clipboard_if_current(s.offer.activation);
                 }
-                Err(error) if same_invocation => unsafe {
-                    let title = tr("回贴未完成", "Paste Back Incomplete");
-                    let message = format!("{title}\n{error}");
-                    ec_return_error(target.token, message.as_ptr(), message.len());
-                },
+                Err(error) if same_invocation && unsafe { ec_return_latest(target.token) } => {
+                    host.show_host_toast(
+                        &error,
+                        "warning",
+                        Some(tr("回贴未完成", "Paste Back Incomplete")),
+                        Some(5000),
+                        None,
+                    );
+                }
                 _ => {}
             }
             let _ = cx.update(|cx| cx.refresh_windows());

@@ -33,6 +33,7 @@ actions!(
         CaptureRegion,
         QuickSaveRegion,
         QuickSaveFolder,
+        SavePreferences,
         CaptureDesktop,
         ShowGallery,
         AnnotateClipboard,
@@ -317,6 +318,7 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
                         9 => return begin_multiscreen(handle, &busy, cx),
                         10 => gallery::show(),
                         11 => return begin_capture(handle, &busy, CaptureMode::QuickSave, cx),
+                        18 => editor::open_save_settings(),
                         17 => {
                             show_search(&host, cx);
                             return;
@@ -418,6 +420,7 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     });
     bind!(ShowGallery, gallery::show);
     bind!(QuickSaveFolder, editor::choose_quick_save_folder);
+    bind!(SavePreferences, editor::open_save_settings);
     bind!(PinClipboard, pin::pin_clipboard);
     bind!(ManagePins, pin::show_manager);
     bind!(ReopenLastPin, pin::reopen_last);
@@ -481,6 +484,7 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
                     tr("框选后直接保存", "Capture Region and Save"),
                     QuickSaveRegion,
                 ),
+                MenuItem::action(tr("保存与输出…", "Save & Output…"), SavePreferences),
                 MenuItem::action(
                     tr("设置快速保存目录…", "Choose Quick Save Folder…"),
                     QuickSaveFolder,

@@ -3,8 +3,64 @@
 use crate::{
     geometry::{aspect_point, pen_line_point, snap_angle, Point, Rect},
     image_tool_geometry::ContentRect,
+    save_options::{file_name, FilenameTemplate, SaveFormat, SaveMoment, DATE_FORMATS},
 };
 use std::{ffi::c_void, fmt};
+
+// Use the Windows template language for both the live example and publication.
+// macOS also limits the UTF-8 leaf size and hides names starting with a dot.
+#[no_mangle]
+unsafe extern "C" fn rustshot_quick_save_name(
+    input: *const u8,
+    len: usize,
+    width: u32,
+    height: u32,
+    moment: SaveMoment,
+    jpeg: bool,
+    output: *mut u8,
+    capacity: usize,
+) -> bool {
+    if input.is_null() || len == 0 || len > 1024 || output.is_null() || capacity == 0 {
+        return false;
+    }
+    let Ok(pattern) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(input, len) }) else {
+        return false;
+    };
+    let format = if jpeg {
+        SaveFormat::Jpeg
+    } else {
+        SaveFormat::Png
+    };
+    let template = FilenameTemplate {
+        filename_template: pattern,
+        date_format: DATE_FORMATS[0],
+        format,
+    };
+    let name = template
+        .suggested_stem_at(width, height, moment)
+        .and_then(|stem| file_name(&stem, format));
+    let (valid, text) = match name {
+        Ok(name) if name.len() <= 240 && !name.starts_with('.') => (true, name),
+        Ok(_) => (
+            false,
+            tr!(
+                "文件名不能以点开头，且应在 240 字节内",
+                "Use at most 240 bytes and avoid a leading dot"
+            )
+            .to_owned(),
+        ),
+        Err(error) => (false, error.to_string()),
+    };
+    if text.len() >= capacity {
+        return false;
+    }
+    // The synchronous AppKit caller supplies a distinct, zeroed output buffer.
+    unsafe {
+        std::ptr::copy_nonoverlapping(text.as_ptr(), output, text.len());
+        output.add(text.len()).write(0);
+    }
+    valid
+}
 
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
@@ -154,6 +210,7 @@ unsafe extern "C" {
     fn rustshot_macos_multiscreen() -> i32;
     fn rustshot_quick_save_install(root: *const u8, len: usize) -> i32;
     fn rustshot_quick_save_choose() -> i32;
+    fn rustshot_save_settings() -> i32;
     fn rustshot_macos_quick_region(bytes: *const u8, length: usize, display: u32) -> i32;
     fn rustshot_macos_editor_active() -> bool;
 }
@@ -208,7 +265,7 @@ pub fn capture_multiscreen() -> Result<(), EditorError> {
     check(unsafe { rustshot_macos_multiscreen() })
 }
 
-/// Bind the folder preference only in an interactive desktop session.
+/// Bind the profile's output settings only in an interactive desktop session.
 pub fn install_quick_save(root: &std::path::Path) -> Result<(), String> {
     use std::os::unix::ffi::OsStrExt;
     let bytes = root.as_os_str().as_bytes();
@@ -225,8 +282,21 @@ pub fn install_quick_save(root: &std::path::Path) -> Result<(), String> {
 pub fn choose_quick_save_folder() -> Result<(), String> {
     match unsafe { rustshot_quick_save_choose() } {
         0 => Ok(()),
-        3 => Err("请先完成当前的目录选择。".into()),
+        3 => Err("请先完成当前的保存设置。".into()),
         _ => Err("无法设置快速保存目录，请检查保存权限。".into()),
+    }
+}
+
+/// Show the native, modeless Save & Output panel on the AppKit main thread.
+pub fn open_save_settings() -> Result<(), String> {
+    match unsafe { rustshot_save_settings() } {
+        0 => Ok(()),
+        3 => Err(tr!(
+            "请先完成当前的保存设置。",
+            "Finish the current save settings first."
+        )
+        .into()),
+        _ => Err(tr!("无法打开保存与输出设置。", "Could not open Save & Output.").into()),
     }
 }
 
@@ -330,12 +400,18 @@ mod tests {
     unsafe extern "C" {
         fn rustshot_macos_editor_test() -> bool;
         fn rustshot_quick_save_test() -> bool;
+        fn rustshot_save_settings_test() -> i32;
     }
 
     #[test]
     fn quick_save_keeps_existing_files_and_rejects_unsafe_destinations() {
         assert!(install_quick_save(std::path::Path::new("./relative")).is_err());
         assert!(unsafe { rustshot_quick_save_test() });
+    }
+
+    #[test]
+    fn save_settings_round_trip_templates_legacy_jpeg_and_transparent_png() {
+        assert_eq!(unsafe { rustshot_save_settings_test() }, 0);
     }
 
     #[test]

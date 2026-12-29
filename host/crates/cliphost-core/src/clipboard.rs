@@ -40,6 +40,13 @@ pub fn macos_editor_html_text(data: &str) -> Option<String> {
 }
 #[cfg(target_os = "macos")]
 pub use macos_clipboard::native::{macos_text_monitoring, set_macos_text_monitoring};
+#[cfg(all(target_os = "macos", not(test)))]
+pub(crate) fn macos_notice_session() -> Option<u64> {
+    if std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() == Ok("1") {
+        return None;
+    }
+    macos_clipboard::native::session()
+}
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 pub use macos_clipboard::native::macos_history_ocr_sessions;
 #[cfg(all(target_os = "macos", feature = "fusion"))]
@@ -115,12 +122,39 @@ const BITMAPV5HEADER_SIZE: usize = 124;
 pub type NewItemNotification = Box<dyn FnOnce() + Send>;
 type NewItemNotificationFactory = Arc<dyn Fn() -> NewItemNotification + Send + Sync>;
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) type MacNoticeDelivery = Box<dyn Fn(&ClipRecord) + Send>;
+#[cfg(any(target_os = "macos", test))]
+type MacNoticeFactory = Arc<dyn Fn() -> Option<MacNoticeDelivery> + Send + Sync>;
+
+// One pasteboard observation may persist multiple images. Send the FIFO
+// notification once, then use the same original notice policy for each row.
+#[derive(Default)]
+struct CaptureNotifications {
+    fifo: Option<NewItemNotification>,
+    #[cfg(any(target_os = "macos", test))]
+    notice: Option<MacNoticeDelivery>,
+}
+
+impl CaptureNotifications {
+    fn deliver(self, hub: &CaptureHub, rows: impl IntoIterator<Item = ClipRecord>) {
+        if let Some(notify) = self.fifo { notify(); }
+        for item in rows {
+            #[cfg(any(target_os = "macos", test))]
+            if let Some(notify) = &self.notice { notify(&item); }
+            hub.notify_captured(item);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct CaptureHub {
     suppress_until: Arc<Mutex<Instant>>,
     events: Arc<Mutex<Vec<(String, Value)>>>,
     event_wakeup: Arc<tokio::sync::Notify>,
     on_new_item: Arc<Mutex<Option<NewItemNotificationFactory>>>,
+    #[cfg(any(target_os = "macos", test))]
+    macos_notice: Arc<Mutex<Option<MacNoticeFactory>>>,
     on_captured: Arc<Mutex<Option<Arc<dyn Fn(ClipRecord) + Send + Sync>>>>,
     on_raw_snapshot: Arc<Mutex<Option<Arc<dyn Fn(u32, &ClipboardSnapshot) + Send + Sync>>>>,
     raw_enabled: Arc<AtomicBool>,
@@ -134,6 +168,8 @@ impl Default for CaptureHub {
             events: Arc::new(Mutex::new(Vec::new())),
             event_wakeup: Arc::new(tokio::sync::Notify::new()),
             on_new_item: Arc::new(Mutex::new(None)),
+            #[cfg(any(target_os = "macos", test))]
+            macos_notice: Arc::new(Mutex::new(None)),
             on_captured: Arc::new(Mutex::new(None)),
             on_raw_snapshot: Arc::new(Mutex::new(None)),
             raw_enabled: Arc::new(AtomicBool::new(false)),
@@ -203,6 +239,25 @@ impl CaptureHub {
     pub fn prepare_new_item_notification(&self) -> Option<NewItemNotification> {
         let factory = self.on_new_item.lock().clone();
         factory.map(|factory| factory())
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn set_macos_notice_factory(&self, factory: impl Fn() -> Option<MacNoticeDelivery> + Send + Sync + 'static) {
+        *self.macos_notice.lock() = Some(Arc::new(factory));
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn prepare_macos_notice(&self) -> Option<MacNoticeDelivery> {
+        let factory = self.macos_notice.lock().clone();
+        factory.and_then(|factory| factory())
+    }
+
+    fn capture_notifications(&self) -> CaptureNotifications {
+        CaptureNotifications {
+            #[cfg(any(target_os = "macos", test))]
+            notice: self.prepare_macos_notice(),
+            fifo: self.prepare_new_item_notification(),
+        }
     }
 
     pub fn notify_new_item(&self) {
@@ -284,7 +339,7 @@ struct ClipboardRead {
 struct PendingMonitoredCopy {
     sequence: u32,
     source_process: String,
-    notification: Option<NewItemNotification>,
+    notification: CaptureNotifications,
 }
 
 impl PendingMonitoredCopy {
@@ -295,7 +350,7 @@ impl PendingMonitoredCopy {
         read_source: impl FnOnce() -> String,
     ) {
         if pending.as_ref().is_some_and(|copy| copy.sequence == sequence) { return; }
-        let notification = hub.prepare_new_item_notification();
+        let notification = hub.capture_notifications();
         *pending = Some(Self {
             sequence,
             source_process: crate::file_icon::normalize_exe_key(&read_source()),
@@ -1374,7 +1429,7 @@ fn run_monitor(
         let capture = match macos_clipboard::native::read(Some(seq)) {
             Ok((sequence, Some(data))) if data.has_images() => {
                 last_seq = sequence;
-                let notification = pending_copy.take().and_then(|copy| copy.notification);
+                let notification = pending_copy.take().map(|copy| copy.notification).unwrap_or_default();
                 let allowed = |apps: &[String]| {
                     !stop.is_stopped() && monitor_on.load(Ordering::Relaxed)
                         && macos_clipboard::native::session() == Some(session)
@@ -1424,7 +1479,7 @@ fn run_monitor(
             pending_copy = None;
             continue;
         }
-        let notification = pending_copy.take().and_then(|copy| copy.notification);
+        let notification = pending_copy.take().map(|copy| copy.notification).unwrap_or_default();
         if process_is_blacklisted(&item.source_process_name, &blacklist.lock()) {
             continue;
         }
@@ -1453,14 +1508,16 @@ fn consume_monitored_capture(
 }
 
 #[cfg(test)]
-fn persist_monitored_capture(
+pub(crate) fn persist_monitored_capture(
     store: &Mutex<AppStore>,
     hub: &CaptureHub,
     item: &ClipRecord,
     allow_duplicate: bool,
     hidden: &HashSet<String>,
 ) {
-    let notification = hub.prepare_new_item_notification();
+    let mut pending = None;
+    PendingMonitoredCopy::observe(&mut pending, 1, hub, String::new);
+    let notification = pending.unwrap().notification;
     persist_monitored_capture_with_notification(store, hub, item, allow_duplicate, hidden, notification);
 }
 
@@ -1470,7 +1527,7 @@ fn persist_monitored_capture_with_notification(
     item: &ClipRecord,
     allow_duplicate: bool,
     hidden: &HashSet<String>,
-    notification: Option<NewItemNotification>,
+    notification: CaptureNotifications,
 ) {
     // Wait for an in-flight search/edit instead of dropping the captured item.
     // Release the database lock before callbacks can query the host/store again.
@@ -1492,7 +1549,7 @@ fn persist_monitored_capture_with_notification(
 fn persist_monitored_capture_with_retry<E: std::fmt::Display>(
     hub: &CaptureHub,
     item: &ClipRecord,
-    notification: Option<NewItemNotification>,
+    notification: CaptureNotifications,
     mut persist: impl FnMut(&ClipRecord) -> Result<ClipRecord, E>,
     mut sleep: impl FnMut(Duration),
 ) {
@@ -1505,8 +1562,7 @@ fn persist_monitored_capture_with_retry<E: std::fmt::Display>(
                     "clipChanged",
                     clip_changed_delta(std::slice::from_ref(&saved), &[]),
                 );
-                if let Some(notification) = notification { notification(); }
-                hub.notify_captured(saved);
+                notification.deliver(hub, [saved]);
                 return;
             }
             Err(error) if attempt + 1 < MONITORED_CAPTURE_SAVE_ATTEMPTS => {
@@ -2609,7 +2665,7 @@ mod tests {
         persist_monitored_capture_with_retry(
             &hub,
             &item,
-            hub.prepare_new_item_notification(),
+            hub.capture_notifications(),
             |capture| {
                 assert!(std::ptr::eq(capture, &item), "retry must retain the captured record");
                 attempts.push(serde_json::to_value(capture).unwrap());
@@ -2656,7 +2712,7 @@ mod tests {
         persist_monitored_capture_with_retry(
             &hub,
             &item,
-            Some(notification),
+            CaptureNotifications { fifo: Some(notification), ..Default::default() },
             |capture| -> Result<ClipRecord, &str> {
                 attempts.push(serde_json::to_value(capture).unwrap());
                 Err("persistent save failure")
