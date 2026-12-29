@@ -46,6 +46,20 @@ fn reject(_: Command) -> Result<(), String> {
 }
 
 #[test]
+fn macos_file_preview_menu_rejects_a_filtered_group_without_touching_files() {
+    let (_root, host) = fixture();
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    let path = "/Users/example/does-not-exist.txt";
+    let item = files(&host, vec![path.into()]);
+    let group = files(&host, vec![path.into(), "/Users/example/second.mov".into()]);
+    assert!(host.macos_can_preview_history_file(&item.id, path, &ticket));
+    assert!(!host.macos_can_preview_history_file(&group.id, path, &ticket));
+    assert!(!host.macos_can_preview_history_file(&item.id, "/Users/example/second.mov", &ticket));
+    host.window_hide();
+    assert!(!host.macos_can_preview_history_file(&item.id, path, &ticket));
+}
+
+#[test]
 fn macos_file_preview_pins_single_history_and_favorite_snapshots_before_reading() {
     let (root, host) = fixture();
     let ticket = host.capture_native_clipboard_action(None).unwrap();

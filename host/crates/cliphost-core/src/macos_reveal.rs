@@ -122,6 +122,24 @@ fn preview_image(path: &Path, pin: &File) -> Result<Vec<u8>, String> {
 }
 
 impl HostState {
+    /// Search may project just one matching path from a larger file group.
+    /// Check the full stored list without even opening a metadata descriptor.
+    pub fn macos_can_preview_history_file(
+        &self,
+        id: &str,
+        expected_path: &str,
+        ticket: &NativeClipboardActionRequest,
+    ) -> bool {
+        if !self.is_native_clipboard_action_current(ticket) || classify(expected_path).is_none() {
+            return false;
+        }
+        let item = self.store().lock().get_clip(id);
+        item.is_ok_and(|item| {
+            item.kind == ClipKind::FileClipItem
+                && matches!(item.file_paths.as_slice(), [path] if path == expected_path)
+        }) && self.is_native_clipboard_action_current(ticket)
+    }
+
     fn allow_local_preview(&self) -> Result<(), String> {
         if cfg!(test)
             || crate::clipboard::is_headless()

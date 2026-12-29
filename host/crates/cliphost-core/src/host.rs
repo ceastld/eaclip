@@ -3668,14 +3668,21 @@ impl HostState {
 
     pub fn commit_pending_clear(&self) {
         let _operation = self.history_operation.lock();
-        let (store, ids) = {
+        let (store, ids, _unpinned) = {
             let inner = self.inner.lock();
             let Some(pending) = inner.pending_clear.as_ref() else { return; };
             if Instant::now() < pending.expires_at { return; }
-            (inner.store.clone(), pending.ids.clone())
+            (inner.store.clone(), pending.ids.clone(), pending.kind == "nonTop")
         };
         // Keep the undo snapshot hidden while committing, without holding the
         // host lock through database I/O. Schedule/cancel share this operation lock.
+        #[cfg(target_os = "macos")]
+        let result = if _unpinned {
+            store.lock().delete_unpinned_snapshot(ids)
+        } else {
+            store.lock().delete_clips(&ids)
+        };
+        #[cfg(not(target_os = "macos"))]
         let result = store.lock().delete_clips(&ids);
         {
             let mut inner = self.inner.lock();
@@ -12019,6 +12026,7 @@ impl HostState {
             expand_grace_until_ms: inner.expand_grace_until_ms,
             no_focus_show_grace_until_ms: inner.no_focus_show_grace_until_ms,
             has_open_host_overlay: inner.has_open_host_overlay || inner.spa_modal_open || inner.spa_overlay_open
+                || (cfg!(target_os = "macos") && inner.native_reveal_in_flight > 0)
                 || native_context_menu_for(inner, "clipboard"),
             web_view_ready: inner.clipboard_web_view_ready,
             ..HostHideSnapshot::default()
@@ -14976,6 +14984,7 @@ fn clipboard_deactivation_snapshot(inner: &HostInner) -> HostHideSnapshot {
         enable_no_focus_mode: inner.config.enable_no_focus_mode,
         is_active: clipboard_is_active(inner),
         has_open_host_overlay: inner.has_open_host_overlay || inner.spa_modal_open || inner.spa_overlay_open
+            || (cfg!(target_os = "macos") && inner.native_reveal_in_flight > 0)
             || native_context_menu_for(inner, "clipboard"),
         no_focus_show_grace_until_ms: inner.no_focus_show_grace_until_ms,
         ignore_pointer_until_leave: inner.ignore_pointer_until_leave,

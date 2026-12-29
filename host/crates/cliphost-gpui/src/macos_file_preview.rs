@@ -42,6 +42,15 @@ mod ui {
     }
 
     impl Candidate {
+        pub(crate) fn history_eligible(
+            &self,
+            host: &HostState,
+            id: &str,
+            ticket: &NativeClipboardActionRequest,
+        ) -> bool {
+            host.macos_can_preview_history_file(id, &self.path, ticket)
+        }
+
         pub(crate) fn action(&self) -> ItemAction {
             match self.kind {
                 Kind::Video => ItemAction::PreviewVideo,

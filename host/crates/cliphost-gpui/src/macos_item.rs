@@ -475,7 +475,19 @@ impl ClipboardPreview {
             Vec::new()
         };
         cx.spawn(async move |this, cx| {
-            if truncated {
+            if let Some(source) = item.file_preview.clone() {
+                let worker = host.clone();
+                let ticket = request.clone();
+                let id = item.id.clone();
+                let action = source.action();
+                if !cx
+                    .background_executor()
+                    .spawn(async move { source.history_eligible(&worker, &id, &ticket) })
+                    .await
+                {
+                    actions.retain(|entry| *entry != action);
+                }
+            } else if truncated {
                 let worker = host.clone();
                 let ticket = request.clone();
                 let id = item.id.clone();

@@ -34,6 +34,9 @@ impl MacHistoryClear {
 }
 
 pub struct MacHistorySplit {
+    // The AppKit sheet temporarily takes key focus. Hold automatic dismissal
+    // through the worker commit, leaving explicit hide and route changes live.
+    _presentation: NativeRevealRequest,
     request: NativeClipboardActionRequest,
     id: String,
     revision: blake3::Hash,
@@ -152,6 +155,7 @@ impl HostState {
         id: String,
         request: NativeClipboardActionRequest,
     ) -> Result<MacHistorySplit, String> {
+        let presentation = self.hold_native_reveal(request.clone(), None)?;
         self.verify_macos_history(&self.inner.lock(), &request)?;
         let item = self.store().lock().get_clip(&id).map_err(|_| stale())?;
         let lines = nonempty_history_lines(item.body_text.as_deref().unwrap_or("")).count();
@@ -168,7 +172,14 @@ impl HostState {
         if inner.deferred_hidden.lock().contains(&id) {
             return Err(stale());
         }
-        Ok(MacHistorySplit { request, id, revision, lines, threshold: threshold(&inner) })
+        Ok(MacHistorySplit {
+            _presentation: presentation,
+            request,
+            id,
+            revision,
+            lines,
+            threshold: threshold(&inner),
+        })
     }
 
     pub fn split_macos_history(
