@@ -137,10 +137,12 @@ jobs:
 
       - name: Check core without opening the clipboard
         id: core
+        if: ${{ !cancelled() && steps.features.outcome == 'success' }}
         run: cargo check --locked -p cliphost-core --lib
 
       - name: Verify Metal compiler and linker
         id: metal
+        if: ${{ !cancelled() && steps.features.outcome == 'success' }}
         run: |
           cd "$RUNNER_TEMP"
           cat > probe.metal <<'METAL'

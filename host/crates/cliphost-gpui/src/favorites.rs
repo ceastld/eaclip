@@ -1469,6 +1469,15 @@ impl NativeFavoritesView {
     pub fn resume(&mut self, cx: &mut Context<Self>) {
         self.active = true;
         self.refresh_raishot(cx);
+        // Hovering the tab already started a load in set_route. The visibility
+        // tick is not a store change: do not discard that result or debounce a
+        // second time while the user is waiting to release the drag.
+        #[cfg(target_os = "macos")]
+        if self.loading && self.drag_ui.history_handoff.is_some() && cx.has_active_drag()
+            && self.refresh_request_scope.as_ref() == Some(&self.favorite_scope())
+        {
+            return;
+        }
         self.refresh(cx);
     }
 
@@ -1816,6 +1825,8 @@ impl NativeFavoritesView {
     /// Called on owner hide, tab departure or window replacement. Results may
     /// finish on workers, but no old search/dialog/menu can reappear afterward.
     pub fn suspend(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        { self.drag_ui.history_handoff = None; }
         self.cancel_content_drag(cx);
         self.save_view_memory(cx);
         self.active = false;
@@ -4286,7 +4297,13 @@ impl NativeFavoritesView {
                         {cliphost_core::trf!("{} 项", "{} items", count)}
                     </div>
                 }
-                    .when(self.loading && !self.background_refresh, |e| e.child(tr(" · 更新中…", " · Updating…")))
+                    .when(self.loading && (!self.background_refresh || (cfg!(target_os = "macos") && cx.has_active_drag())), |e| {
+                        if cfg!(target_os = "macos") && cx.has_active_drag() {
+                            e.child(tr(" · 请等待收藏夹加载完成再松手", " · Wait for folders to load before dropping"))
+                        } else {
+                            e.child(tr(" · 更新中…", " · Updating…"))
+                        }
+                    })
                     .when(cfg!(target_os = "macos") && !self.loading && count > 0, |e| {
                         e.child(tr(" · 回车复制，⌘V 粘贴", " · Return to copy, ⌘V to paste"))
                     }),

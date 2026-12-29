@@ -1398,26 +1398,54 @@ static int writeSyntheticMovie(NSURL *url, BOOL silentTrack) {
 static BOOL continuousSamples(AVURLAsset *asset, AVMediaType type) {
     NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:type];
     if (tracks.count != 1) return NO;
+    // Verify playback, including edits trimming AAC priming and the video
+    // splice. Compressed packets can include decoder-only samples and carry
+    // no individual duration. The fixture is 30 fps and 48 kHz throughout.
+    BOOL video = [type isEqualToString:AVMediaTypeVideo];
+    NSDictionary *settings = video ?
+        @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_32BGRA)} :
+        @{AVFormatIDKey:@(kAudioFormatLinearPCM),AVLinearPCMBitDepthKey:@16,
+          AVLinearPCMIsFloatKey:@NO,AVLinearPCMIsBigEndianKey:@NO};
     AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:NULL];
     AVAssetReaderTrackOutput *out = [AVAssetReaderTrackOutput
-        assetReaderTrackOutputWithTrack:tracks.firstObject outputSettings:nil];
+        assetReaderTrackOutputWithTrack:tracks.firstObject outputSettings:settings];
     if (![reader canAddOutput:out]) return NO;
     [reader addOutput:out];
     if (![reader startReading]) return NO;
-    double previous = 0, lastStart = -1;
-    BOOL continuous = YES;
+    double previous = 0, lastStart = -1, decoded = 0;
+    int count = 0;
+    const char *track = video ? "video" : "audio";
     for (;;) {
         CMSampleBufferRef sample = [out copyNextSampleBuffer];
         if (!sample) break;
-        double time = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample));
-        double duration = CMTimeGetSeconds(CMSampleBufferGetDuration(sample));
-        if (!isfinite(time) || !isfinite(duration) || duration <= 0 ||
-            time + .001 < lastStart || time - previous > .10) continuous = NO;
+        CMItemCount samples = CMSampleBufferGetNumSamples(sample);
+        if (!samples) {
+            CFRelease(sample);
+            continue;
+        }
+        double time = CMTimeGetSeconds(CMSampleBufferGetOutputPresentationTimeStamp(sample));
+        double duration = CMTimeGetSeconds(CMSampleBufferGetOutputDuration(sample));
+        double media = video ? 1./30. : samples/48000.;
+        BOOL hasData = video ? CMSampleBufferGetImageBuffer(sample) != NULL :
+            CMSampleBufferGetTotalSampleSize(sample) > 0;
+        if (!isfinite(duration) || duration <= 0) duration = media;
+        if (!hasData || !isfinite(time) || time + .001 < lastStart || time - previous > .10) {
+            fprintf(stderr,"Joined fixture %s discontinuity #%d: previous=%.6f pts=%.6f duration=%.6f samples=%ld data=%d\n",
+                    track,count,previous,time,duration,(long)samples,hasData);
+            CFRelease(sample);
+            return NO;
+        }
+        ++count;
+        decoded += media;
         lastStart = time;
         previous = MAX(previous,time + duration);
         CFRelease(sample);
     }
-    return continuous && previous > 1.9 && previous < 2.1 && reader.status == AVAssetReaderStatusCompleted;
+    BOOL ok = previous > 1.9 && previous < 2.1 && decoded > 1.9 && decoded < 2.1 &&
+              reader.status == AVAssetReaderStatusCompleted;
+    if (!ok) fprintf(stderr,"Joined fixture %s: buffers=%d end=%.6f decoded=%.6f status=%ld error=%ld\n",
+                     track,count,previous,decoded,(long)reader.status,(long)reader.error.code);
+    return ok;
 }
 
 // Real H.264 + AAC clips, sealed and joined using the same worker paths as

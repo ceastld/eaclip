@@ -58,6 +58,7 @@ static BOOL gifIncludes(RSGifRange range, int64_t shown) {
 @property(nonatomic,strong) NSDictionary *entry;
 @property(nonatomic,strong) id lease;
 @property(nonatomic,strong) AVURLAsset *asset;
+@property(nonatomic,strong) AVAssetTrack *video;
 @property(nonatomic) int64_t first, duration, frameStep;
 @property(nonatomic) uint32_t width, height;
 @end
@@ -70,6 +71,7 @@ static BOOL gifIncludes(RSGifRange range, int64_t shown) {
 @property(nonatomic) BOOL published;
 @property(nonatomic) struct stat outputIdentity;
 @property(nonatomic) BOOL committing;
+@property(nonatomic) BOOL diagnostic;
 @property(nonatomic) NSTimeInterval deadline;
 - (void)cancel;
 @end
@@ -117,6 +119,7 @@ static RSGifCode gifLoad(RSGifMovie *movie, NSDictionary *entry, RSGifJob *job) 
     NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeVideo];
     if (tracks.count != 1 || asset.hasProtectedContent) return GifSource;
     AVAssetTrack *track = tracks.firstObject;
+    movie.video = track;
     int64_t duration = MIN(gifTicks(asset.duration),gifTicks(CMTimeRangeGetEnd(track.timeRange)));
     if (duration <= 0 || duration > 6LL*3600*GIFClock) return GifSource;
     movie.first = MAX(0,gifTicks(track.timeRange.start));
@@ -141,21 +144,112 @@ static RSGifPlan gifPlan(RSGifMovie *movie, RSGifRange range) {
                                      movie.width,movie.height);
 }
 
-static AVAssetImageGenerator *gifGenerator(RSGifMovie *movie, uint32_t side) {
+// Resolve the sample on the track's own clock before asking ImageGenerator
+// for its pixels. A 60 kHz mark may be only 1/90000 s past a sample boundary.
+// Preview and export each cache a bounded window of compressed timestamps.
+@interface RSGifFrames : NSObject
+@property(nonatomic,strong) RSGifMovie *movie;
+@property(nonatomic,strong) AVAssetImageGenerator *generator;
+@property(nonatomic,copy) NSArray<NSValue *> *times;
+@property(nonatomic) int64_t from, until;
+@end
+@implementation RSGifFrames
+@end
+
+static RSGifFrames *gifGenerator(RSGifMovie *movie, uint32_t side) {
     AVAssetImageGenerator *g = [AVAssetImageGenerator assetImageGeneratorWithAsset:movie.asset];
     g.appliesPreferredTrackTransform = YES;
     g.maximumSize = CGSizeMake(side,side);
     g.requestedTimeToleranceBefore = kCMTimeZero;
     g.requestedTimeToleranceAfter = kCMTimeZero;
-    return g;
+    RSGifFrames *frames = [RSGifFrames new];
+    frames.movie = movie;
+    frames.generator = g;
+    return frames;
 }
 
-static RSGifCode gifFrame(AVAssetImageGenerator *generator, int64_t tick, RSGifJob *job,
+static RSGifCode gifReadTimes(RSGifFrames *frames, int64_t tick, RSGifJob *job) {
+    RSGifMovie *movie = frames.movie;
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 10;
+    if (tick < movie.first || tick >= movie.duration) return GifDecode;
+    int64_t from = MAX(0,tick-GIFClock), until = MIN(movie.duration,tick+5*GIFClock);
+    int64_t through = MIN(movie.duration,until+GIFClock);
+    AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:movie.asset error:NULL];
+    AVAssetReaderTrackOutput *track = [AVAssetReaderTrackOutput
+        assetReaderTrackOutputWithTrack:movie.video outputSettings:nil];
+    track.alwaysCopiesSampleData = NO;
+    if (![reader canAddOutput:track]) return GifDecode;
+    [reader addOutput:track];
+    reader.timeRange = CMTimeRangeMake(CMTimeMake(from,GIFClock),CMTimeMake(through-from,GIFClock));
+    if (![reader startReading]) {
+        if (job.diagnostic) fprintf(stderr,"GIF fixture reader start error=%ld\n",(long)reader.error.code);
+        return GifDecode;
+    }
+    NSMutableArray<NSValue *> *times = [NSMutableArray array];
+    NSUInteger packets = 0;
+    @try {
+        for (;;) {
+            RSGifCode code = gifProceed(job);
+            if (code) return code;
+            if (NSProcessInfo.processInfo.systemUptime >= deadline) return GifTimeout;
+            CMSampleBufferRef sample = [track copyNextSampleBuffer];
+            if (!sample) break;
+            @try {
+                CMItemCount count = CMSampleBufferGetNumSamples(sample);
+                if (++packets > 8192 || count < 0 || (NSUInteger)count > 8192-times.count) return GifLimit;
+                for (CMItemIndex n=0; n<count; ++n) {
+                    CMSampleTimingInfo timing;
+                    if (CMSampleBufferGetSampleTimingInfo(sample,n,&timing)) return GifDecode;
+                    CMTime pts = timing.presentationTimeStamp;
+                    int64_t shown = gifTicks(pts);
+                    if (shown >= 0 && shown < movie.duration)
+                        [times addObject:[NSValue valueWithCMTime:pts]];
+                }
+            } @finally { CFRelease(sample); }
+        }
+        if (reader.status != AVAssetReaderStatusCompleted || !times.count) {
+            if (job.diagnostic) fprintf(stderr,"GIF fixture reader status=%ld error=%ld samples=%zu\n",
+                (long)reader.status,(long)reader.error.code,(size_t)times.count);
+            return GifDecode;
+        }
+    } @finally {
+        if (reader.status == AVAssetReaderStatusReading) [reader cancelReading];
+    }
+    // Compressed B-frames arrive in decode order.
+    [times sortUsingComparator:^NSComparisonResult(NSValue *a,NSValue *b) {
+        return (NSComparisonResult)CMTimeCompare(a.CMTimeValue,b.CMTimeValue);
+    }];
+    frames.times = times;
+    frames.from = tick;
+    frames.until = until;
+    return GifOK;
+}
+
+static RSGifCode gifFrame(RSGifFrames *frames, int64_t tick, RSGifJob *job,
                           id *pixels, int64_t *displayTime) {
+    if (tick < frames.from || tick >= frames.until) {
+        RSGifCode loaded = gifReadTimes(frames,tick,job);
+        if (loaded) return loaded;
+    }
+    NSArray<NSValue *> *times = frames.times;
+    NSUInteger lo = 0, hi = times.count;
+    while (lo < hi) {
+        NSUInteger mid = lo + (hi-lo)/2;
+        if (gifTicks(times[mid].CMTimeValue) <= tick) lo = mid+1;
+        else hi = mid;
+    }
+    if (!lo) return GifDecode;
+    int64_t start = gifTicks(times[lo-1].CMTimeValue);
+    int64_t end = lo < times.count ? gifTicks(times[lo].CMTimeValue) : frames.movie.duration;
+    if (end <= start) return GifDecode;
+    // Stay strictly inside this sample, away from timescale conversions at
+    // its leading edge. Report the sample PTS, never this interior seek time.
+    int64_t seek = start + MIN((end-start)/2,GIFClock/100);
+    AVAssetImageGenerator *generator = frames.generator;
     dispatch_semaphore_t ready = dispatch_semaphore_create(0);
     __block id result = nil;
     __block int64_t shown = -1;
-    [generator generateCGImagesAsynchronouslyForTimes:@[[NSValue valueWithCMTime:CMTimeMake(tick,GIFClock)]]
+    [generator generateCGImagesAsynchronouslyForTimes:@[[NSValue valueWithCMTime:CMTimeMake(seek,GIFClock)]]
         completionHandler:^(CMTime asked, CGImageRef frame, CMTime actual, AVAssetImageGeneratorResult status, NSError *error) {
             if (frame && status == AVAssetImageGeneratorSucceeded) {
                 result = CFBridgingRelease(CGImageRetain(frame));
@@ -165,9 +259,12 @@ static RSGifCode gifFrame(AVAssetImageGenerator *generator, int64_t tick, RSGifJ
         }];
     RSGifCode code = gifWait(ready,job);
     if (code) { [generator cancelAllCGImageGeneration]; return code; }
-    if (!result || shown < 0) return GifDecode;
+    if (job.diagnostic) fprintf(stderr,
+        "GIF fixture requested=%lld sample=[%lld,%lld) seek=%lld actual=%lld\n",
+        (long long)tick,(long long)start,(long long)end,(long long)seek,(long long)shown);
+    if (!result || shown < start || shown >= end) return GifDecode;
     *pixels = result;
-    *displayTime = shown;
+    *displayTime = start;
     return GifOK;
 }
 
@@ -195,6 +292,22 @@ static size_t gifWriteBytes(void *context, const void *bytes, size_t length) {
     return done;
 }
 
+// AVFoundation may hand back a decoder-native color space and row layout.
+// Give the GIF palette encoder an owned, opaque, fixed-size sRGB image.
+static CGImageRef gifRaster(CGImageRef frame, size_t w, size_t h) {
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!space) return NULL;
+    CGContextRef ctx = CGBitmapContextCreate(NULL,w,h,8,w*4,space,
+        kCGImageAlphaNoneSkipLast|kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(space);
+    if (!ctx) return NULL;
+    CGContextSetInterpolationQuality(ctx,kCGInterpolationHigh);
+    CGContextDrawImage(ctx,CGRectMake(0,0,w,h),frame);
+    CGImageRef raster = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    return raster;
+}
+
 static RSGifCode gifEncode(RSGifMovie *movie, RSGifRange range, RSGifPlan plan, int fd,
                            RSGifJob *job, RSGifProgress progress) {
     RSGifSink sink = {fd,0,(__bridge void *)job,GifOK};
@@ -209,8 +322,10 @@ static RSGifCode gifEncode(RSGifMovie *movie, RSGifRange range, RSGifPlan plan, 
         NSDictionary *loop = @{(__bridge NSString *)kCGImagePropertyGIFDictionary:
             @{(__bridge NSString *)kCGImagePropertyGIFLoopCount:@0}};
         CGImageDestinationSetProperties(dest,(__bridge CFDictionaryRef)loop);
-        AVAssetImageGenerator *gen = gifGenerator(movie,plan.side);
-        size_t width = 0, height = 0;
+        RSGifFrames *gen = gifGenerator(movie,plan.side);
+        double scale = MIN(1.,(double)plan.side/MAX(movie.width,movie.height));
+        size_t width = MAX(1,llround(movie.width*scale)), height = MAX(1,llround(movie.height*scale));
+        if (width*height*plan.frames > 64000000) return GifLimit;
         for (uint32_t i=0; i<plan.frames; ++i) {
             @autoreleasepool {
                 RSGifCode status = gifProceed(job);
@@ -224,15 +339,15 @@ static RSGifCode gifEncode(RSGifMovie *movie, RSGifRange range, RSGifPlan plan, 
                 if (!gifIncludes(range,shown)) return GifDecode;
                 CGImageRef frame = (__bridge CGImageRef)pixels;
                 size_t w = CGImageGetWidth(frame), h = CGImageGetHeight(frame);
-                if (!w || !h || w > plan.side || h > plan.side || w*h*plan.frames > 64000000 ||
-                    (i && (w != width || h != height))) return GifLimit;
-                width = w;
-                height = h;
+                if (!w || !h || w > plan.side || h > plan.side || w*h*plan.frames > 64000000) return GifLimit;
                 // Round cumulative times, not each 1/15 s delay independently.
                 long long cs = MAX(2,(b+300)/600-(a+300)/600);
                 NSDictionary *delay = @{(__bridge NSString *)kCGImagePropertyGIFDictionary:
                     @{(__bridge NSString *)kCGImagePropertyGIFDelayTime:@(cs/100.0)}};
-                CGImageDestinationAddImage(dest,frame,(__bridge CFDictionaryRef)delay);
+                CGImageRef raster = gifRaster(frame,width,height);
+                if (!raster) return GifWrite;
+                @try { CGImageDestinationAddImage(dest,raster,(__bridge CFDictionaryRef)delay); }
+                @finally { CGImageRelease(raster); }
                 if (sink.error) return sink.error;
                 if (progress) progress(i+1,plan.frames);
             }
@@ -342,7 +457,7 @@ static RSGifCode gifExport(RSGifMovie *movie, RSGifRange range, NSURL *url, RSGi
 @property(nonatomic,strong) NSWindow *window;
 @property(nonatomic,strong) RSGifMovie *movie;
 @property(nonatomic,strong) RSGifJob *loading, *reading, *writing;
-@property(nonatomic,strong) AVAssetImageGenerator *preview;
+@property(nonatomic,strong) RSGifFrames *preview;
 @property(nonatomic,strong) NSImageView *image;
 @property(nonatomic,strong) NSSlider *timeline;
 @property(nonatomic,strong) NSTextField *position, *timeLabel, *rangeLabel, *status;
@@ -421,7 +536,7 @@ static NSString *gifTime(int64_t tick) {
     _timeline.doubleValue = (double)_wanted/GIFClock;
     if (_reading) return;
     int64_t requested = _wanted;
-    AVAssetImageGenerator *preview = _preview;
+    RSGifFrames *preview = _preview;
     RSGifJob *job = [RSGifJob new];
     _reading = job;
     [self controls];
@@ -682,7 +797,11 @@ static CMTime gifFixtureTime(int frame) {
 static BOOL gifFixture(NSURL *url) {
     AVAssetWriter *writer = [[AVAssetWriter alloc] initWithURL:url fileType:AVFileTypeMPEG4 error:NULL];
     NSDictionary *settings = @{AVVideoCodecKey:AVVideoCodecTypeH264, AVVideoWidthKey:@160,
-        AVVideoHeightKey:@96, AVVideoCompressionPropertiesKey:@{AVVideoAllowFrameReorderingKey:@NO}};
+        AVVideoHeightKey:@96, AVVideoCompressionPropertiesKey:@{AVVideoAllowFrameReorderingKey:@NO},
+        AVVideoColorPropertiesKey:@{AVVideoColorPrimariesKey:AVVideoColorPrimaries_ITU_R_709_2,
+            AVVideoTransferFunctionKey:AVVideoTransferFunction_ITU_R_709_2,
+            AVVideoYCbCrMatrixKey:AVVideoYCbCrMatrix_ITU_R_709_2}};
+    writer.movieTimeScale = 90000;
     AVAssetWriterInput *input = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
                                                                outputSettings:settings];
     input.mediaTimeScale = 90000;
@@ -725,34 +844,65 @@ static BOOL gifFixture(NSURL *url) {
     return writer.status == AVAssetWriterStatusCompleted;
 }
 
-static BOOL gifSampleColors(NSData *bytes) {
+// Inspect a source pixel without minifying an indexed GIF into a single
+// filtered pixel. Check the center and opposite quadrants independently.
+static int gifCheckPixels(CGImageRef frame, size_t index, BOOL preview) {
+    static const uint8_t expected[][3] = {{0,255,0},{0,0,255},{255,255,0}};
+    size_t w = CGImageGetWidth(frame), h = CGImageGetHeight(frame);
+    for (size_t point=1; point<=3; ++point) {
+        CGImageRef sample = CGImageCreateWithImageInRect(frame,CGRectMake(w*point/4,h*point/4,1,1));
+        if (!sample) return 80+(int)index;
+        uint8_t rgba[4] = {0};
+        CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef ctx = CGBitmapContextCreate(rgba,1,1,8,4,rgb,
+            kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(rgb);
+        if (ctx) {
+            CGContextSetBlendMode(ctx,kCGBlendModeCopy);
+            CGContextDrawImage(ctx,CGRectMake(0,0,1,1),sample);
+            CGContextRelease(ctx);
+        }
+        CGImageRelease(sample);
+        if (!ctx) return 83+(int)index;
+        int failure = rgba[3] < 240 ? 90+(int)index : 0;
+        for (int j=0; j<3 && !failure; ++j)
+            if (abs((int)rgba[j]-(int)expected[index][j]) > 48) failure = 100+10*j+(int)index;
+        if (failure) {
+            fprintf(stderr,"GIF fixture %s frame %zu point %zu: %zux%zu rgba=%u,%u,%u,%u expected=%u,%u,%u,255\n",
+                preview ? "preview" : "output",index,point,w,h,rgba[0],rgba[1],rgba[2],rgba[3],
+                expected[index][0],expected[index][1],expected[index][2]);
+            return failure+(preview ? 100 : 0);
+        }
+    }
+    return 0;
+}
+
+static int gifSampleColors(NSData *bytes) {
+    if (!bytes.length) return 50;
     CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)bytes,NULL);
-    if (!source) return NO;
+    if (!source) return 51;
     @try {
-        if (CGImageSourceGetCount(source) != 3) return NO;
-        const uint8_t expected[][3] = {{0,255,0},{0,0,255},{255,255,0}};
+        if (CGImageSourceGetCount(source) != 3) return 52;
         for (size_t i=0; i<3; ++i) {
             NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source,i,NULL));
             NSDictionary *gif = props[(__bridge NSString *)kCGImagePropertyGIFDictionary];
-            if (fabs([gif[(__bridge NSString *)kCGImagePropertyGIFDelayTime] doubleValue]-.2) > .011) return NO;
-            CGImageRef frame = CGImageSourceCreateImageAtIndex(source,i,NULL);
-            if (!frame) return NO;
-            uint8_t rgba[4] = {0};
-            CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-            CGContextRef ctx = CGBitmapContextCreate(rgba,1,1,8,4,rgb,
-                kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big);
-            CGColorSpaceRelease(rgb);
-            size_t w = CGImageGetWidth(frame), h = CGImageGetHeight(frame);
-            if (ctx) {
-                CGContextDrawImage(ctx,CGRectMake(0,0,1,1),frame);
-                CGContextRelease(ctx);
+            double delay = [gif[(__bridge NSString *)kCGImagePropertyGIFDelayTime] doubleValue];
+            if (!isfinite(delay) || fabs(delay-.2) > .011) {
+                fprintf(stderr,"GIF fixture frame %zu: delay=%.6f expected=0.200\n",i,delay);
+                return 60+(int)i;
             }
+            CGImageRef frame = CGImageSourceCreateImageAtIndex(source,i,NULL);
+            if (!frame) return 70+(int)i;
+            size_t w = CGImageGetWidth(frame), h = CGImageGetHeight(frame);
+            int result = gifCheckPixels(frame,i,NO);
             CGImageRelease(frame);
-            if (w < 120 || w > 128 || !h || h > 128 || rgba[3] < 240) return NO;
-            for (int j=0; j<3; ++j)
-                if (abs((int)rgba[j]-(int)expected[i][j]) > 48) return NO;
+            if (w != 128 || h != 77) {
+                fprintf(stderr,"GIF fixture frame %zu: size=%zux%zu expected=128x77\n",i,w,h);
+                return 73+(int)i;
+            }
+            if (result) return result;
         }
-        return YES;
+        return 0;
     } @finally { CFRelease(source); }
 }
 
@@ -774,20 +924,47 @@ int rustshot_gallery_test_movie_gif(void) {
             RSGifMovie *movie = [RSGifMovie new];
             RSGifCode loaded = gifLoad(movie,entry,[RSGifJob new]);
             if (loaded) return 10+loaded;
+            RSGifFrames *preview = gifGenerator(movie,680);
+            RSGifJob *read = [RSGifJob new];
+            read.diagnostic = YES;
+            RSGifCode measured = gifReadTimes(preview,0,read);
+            if (measured || preview.times.count != 6) {
+                fprintf(stderr,"GIF fixture timing status=%d samples=%zu expected=6\n",
+                    (int)measured,(size_t)preview.times.count);
+                return 42;
+            }
+            for (int i=0; i<6; ++i) {
+                CMTime actual = preview.times[i].CMTimeValue, expected = gifFixtureTime(i);
+                if (CMTimeCompare(actual,expected)) {
+                    fprintf(stderr,"GIF fixture input %d: PTS=%lld/%d expected=%lld/%d\n",i,
+                        (long long)actual.value,actual.timescale,(long long)expected.value,expected.timescale);
+                    return 130+i;
+                }
+            }
             // Start on green, stop before magenta. The frame at end must not appear.
-            RSGifRange range = {gifTicks(gifFixtureTime(1)),gifTicks(gifFixtureTime(4)),5,128};
+            RSGifRange range = {gifTicks(preview.times[1].CMTimeValue),gifTicks(preview.times[4].CMTimeValue),5,128};
             if (range.start != 12002 || range.end != 48002 ||
                 gifIncludes(range,range.start-1) || !gifIncludes(range,range.start) ||
                 !gifIncludes(range,range.end-1) || gifIncludes(range,range.end)) return 37;
+            for (int i=0; i<3; ++i) {
+                int64_t mark = range.start+i*GIFClock/5, shown = -1;
+                id frame = nil;
+                // Mark from inside the displayed frame, then export at its boundary.
+                if (gifFrame(preview,mark+GIFClock/10,read,&frame,&shown) || shown != mark) return 140+i;
+                int result = gifCheckPixels((__bridge CGImageRef)frame,i,YES);
+                if (result) return result;
+            }
             __block uint32_t finished = 0;
             RSGifJob *job = [RSGifJob new];
+            job.diagnostic = YES;
             RSGifCode code = gifExport(movie,range,output,job,^(uint32_t done, uint32_t total) {
                 if (done == finished+1 && total == 3) finished = done;
             });
             if (code) return 20+code;
             if (finished != 3 || !gifPublishedCurrent(job,output)) return 30;
             NSData *data = [NSData dataWithContentsOfURL:output];
-            if (!data || !gifSampleColors(data)) return 31;
+            int check = gifSampleColors(data);
+            if (check) return check;
             if (gifExport(movie,range,output,[RSGifJob new],nil) != GifExists ||
                 ![[NSData dataWithContentsOfURL:output] isEqualToData:data]) return 32;
             RSGifJob *stop = [RSGifJob new];
