@@ -518,6 +518,7 @@ enum Kind {
     MenuCategories,
     Switch,
     Choice,
+    Processes,
     Number,
     Slider,
     Text,
@@ -565,6 +566,8 @@ fn kind(field: &Value) -> Kind {
     let editor = field["formEditor"].as_str().unwrap_or("default");
     match (field["inputType"].as_str().unwrap_or(""), editor) {
         ("text", _) if field["key"] == "VisibleCategories" => Kind::MenuCategories,
+        #[cfg(windows)]
+        ("text", "processnames") => Kind::Processes,
         (_, "hotkey") => Kind::Hotkey,
         (_, "fileMenuPaths") => Kind::Lines,
         (_, "filterItems") => Kind::Tags,
@@ -835,6 +838,7 @@ struct SettingsChoiceSession {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsChoiceTarget {
     Field,
+    Processes,
     FileMenuActions(Option<u64>),
 }
 
@@ -2068,6 +2072,10 @@ impl SettingsForm {
             .values()
             .chain(self.lines.values().flatten())
             .any(|input| input.read(cx).is_composing())
+            || self.choice_popup.as_ref().is_some_and(|session| {
+                session.target == SettingsChoiceTarget::Processes
+                    && session.popup.read(cx).process_composing(cx)
+            })
     }
 
     fn projection_busy(&self, cx: &App) -> bool {
@@ -2559,7 +2567,7 @@ impl SettingsForm {
                     Kind::Hotkey | Kind::Switch if self.config_id == "trigger" || kind(&field) == Kind::Hotkey => {
                         self.choice_focus.insert(key, cx.focus_handle().tab_stop(true));
                     }
-                    Kind::Choice => {
+                    Kind::Choice | Kind::Processes => {
                         self.choice_focus
                             .insert(key.clone(), cx.focus_handle().tab_stop(true));
                         self.choice_anchors.insert(key, Arc::new(Mutex::new(None)));
@@ -2918,7 +2926,7 @@ impl SettingsForm {
         cx: &mut Context<Self>,
     ) -> bool {
         assert!(cliphost_core::is_headless());
-        if !self.field(key).is_some_and(|field| kind(field) == Kind::Choice)
+        if !self.field(key).is_some_and(|field| matches!(kind(field), Kind::Choice | Kind::Processes))
             || self.choice_anchors.get(key).and_then(|anchor| *anchor.lock().unwrap()).is_none()
         {
             return false;
@@ -2948,7 +2956,7 @@ impl SettingsForm {
         }
         let Some(field) = self
             .field(key)
-            .filter(|field| kind(field) == Kind::Choice)
+            .filter(|field| matches!(kind(field), Kind::Choice | Kind::Processes))
             .cloned()
         else {
             return;
@@ -2973,12 +2981,13 @@ impl SettingsForm {
                 })
             })
             .collect::<Vec<_>>();
-        if options.is_empty() {
+        let processes = kind(&field) == Kind::Processes;
+        if !processes && options.is_empty() {
             return;
         }
         self.show_choice_popup(
             key,
-            SettingsChoiceTarget::Field,
+            if processes { SettingsChoiceTarget::Processes } else { SettingsChoiceTarget::Field },
             field["value"].as_str().unwrap_or_default().to_string(),
             options,
             anchor,
@@ -3002,9 +3011,9 @@ impl SettingsForm {
         let theme = self.tokens.theme(self.dark).clone();
         let palette = self.palette(&theme);
         let popup = cx.new(|cx| {
-            SettingsChoicePopup::new(
+            let mut popup = SettingsChoicePopup::new(
                 key.to_string(),
-                current,
+                &current,
                 options,
                 &theme,
                 palette,
@@ -3014,7 +3023,11 @@ impl SettingsForm {
             .with_list_settings(
                 self.list_settings_popover
                     && matches!(key, "DismissBehavior" | "ClipListExecuteMode"),
-            )
+            );
+            if target == SettingsChoiceTarget::Processes {
+                popup.init_processes(self.host.clone(), &current, &self.tokens, &theme, window, cx);
+            }
+            popup
         });
         let (generation, leave_epoch, config_id) =
             (self.generation, self.leave_epoch, self.config_id.clone());
@@ -3035,6 +3048,18 @@ impl SettingsForm {
                         .is_some_and(|keys| !keys.contains(&trigger_key))
                 {
                     return;
+                }
+                // Each toggle is an ordinary field edit. Keep the popup and
+                // its search focus alive while the save queue drains.
+                if target == SettingsChoiceTarget::Processes {
+                    if let SettingsChoiceEvent::Chosen { key, value } = event {
+                        if *key == trigger_key && this.field_visible(key)
+                            && this.field(key).is_some_and(|field| kind(field) == Kind::Processes)
+                        {
+                            this.save(key, json!(value), window, cx);
+                        }
+                        return;
+                    }
                 }
                 this.choice_popup = None;
                 let restore_focus = !matches!(
@@ -4591,6 +4616,7 @@ impl SettingsForm {
                 }
                 _ => self.read_only(text_value(field), t),
             },
+            Kind::Processes => self.process_trigger(field, t, cx),
             Kind::Text => match self.inputs.get(&key) {
                 Some(input) => rsx! {
                     <div flex items_center gap={px(6.0)} w_full min_w_0>
@@ -4866,6 +4892,7 @@ impl SettingsForm {
             || matches!(
                 kind(field),
                 Kind::Text
+                    | Kind::Processes
                     | Kind::Slider
                     | Kind::Folder
                     | Kind::ImageFile

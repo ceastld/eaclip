@@ -1239,7 +1239,8 @@ pub(crate) fn kill_all_by_process_name_with(
     verify()
 }
 
-fn collect_process_entries() -> Result<Vec<(u32, String)>, String> {
+/// One process snapshot of (PID, image name), including background processes.
+pub fn collect_process_entries() -> Result<Vec<(u32, String)>, String> {
     #[cfg(windows)]
     unsafe {
         use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
