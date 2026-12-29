@@ -57,6 +57,8 @@ unsafe extern "C" {
     #[cfg(test)]
     fn rustshot_macos_pin_test_geometry() -> bool;
     #[cfg(test)]
+    fn rustshot_macos_pin_test_compact() -> bool;
+    #[cfg(test)]
     fn rustshot_macos_pin_test_image() -> bool;
     #[cfg(test)]
     fn rustshot_macos_pin_test_tools() -> bool;
@@ -83,6 +85,14 @@ unsafe extern "C" {
 /// Main thread only. Pending edits, saves and image batches must finish before quit.
 pub fn is_busy() -> bool {
     unsafe { rustshot_macos_pin_busy() }
+}
+
+#[cfg(feature = "smoke-tests")]
+pub fn check_offscreen_pin_shortcuts() -> i32 {
+    unsafe extern "C" {
+        fn rustshot_pin_shortcuts_smoke() -> i32;
+    }
+    unsafe { rustshot_pin_shortcuts_smoke() }
 }
 
 fn check(status: i32) -> Result<(), PinError> {
@@ -253,6 +263,7 @@ pub enum ItemAction {
     PreviewVideo = 67108864,
     PreviewText = 134217728,
     PreviewImage = 268435456,
+    TextTools = 536870912,
 }
 
 /// The host retains the original list lease until a choice or cancellation.
@@ -359,6 +370,11 @@ mod tests {
         assert_eq!(pin_text("  \n"), Err(PinError::InvalidContent));
         assert_eq!(check(4), Err(PinError::LimitReached));
         assert_eq!(check(999), Err(PinError::Unavailable));
+    }
+
+    #[test]
+    fn macos_pin_compact_restores_the_expanded_scale_and_limits_wheel_steps() {
+        assert!(unsafe { rustshot_macos_pin_test_compact() });
     }
 
     #[test]

@@ -79,6 +79,12 @@ jobs:
             crates/cliphost-gpui/src/macos_text_preview.m -framework AppKit -o "$RUNNER_TEMP/text-preview"
           "$RUNNER_TEMP/text-preview"
 
+      - name: Verify text rule selection, stale preview rejection and explicit confirmation offscreen
+        run: |
+          xcrun clang -fobjc-arc -fblocks -DEACLIP_RULES_SMOKE \
+            crates/cliphost-gpui/src/macos_text_tools.m -framework AppKit -o "$RUNNER_TEMP/text-tools"
+          "$RUNNER_TEMP/text-tools"
+
       - name: Require native fonts and the embedded capture engine in the default build
         id: features
         run: |
@@ -118,6 +124,7 @@ jobs:
           grep -F 'gallery_video_frame_keeps_native_pixels_timestamp_and_file_identity ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'gallery_synthetic_mp4_exports_multiple_gif_frames_without_screen_or_ui ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_reading_tracks_unicode_reverse_selection_and_preview_cancellation ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_pin_compact_restores_the_expanded_scale_and_limits_wheel_steps ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_redacted_png_is_opaque_through_export_and_undo ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'gallery_selection_preserves_order_and_rejects_stale_groups_atomically ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'gallery_image_actions_enforce_tool_and_encoded_size_limits ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -259,6 +266,7 @@ jobs:
           launch_test=quicker_action::tests::non_windows_quicker_launch_is_unavailable
           cargo test --locked -p cliphost-core --lib --features fusion -- \
             clip_dedupe::tests:: active_window::tests:: macos_ clipboard_payload::macos::tests:: "$launch_test" \
+            text_actions::tests:: text_actions_ui::tests:: \
             favorite_save::tests:: split_lines_only_splits_text_and_honors_cr split_files_requires_multiple_paths history_ocr_ \
             internal_clipboard_drag_allows_tab_change_but_rejects_retired_windows_and_leases \
             favorite_drag_copy_isolated_subgraph_retains_internal_sharing_and_assets \
@@ -269,6 +277,14 @@ jobs:
             image_search_matches_filename_not_path_body_like_csharp image_file_names_keep_both_platforms_directories_out_of_search \
             --test-threads=1 | tee "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_ocr_reads_only_managed_verified_images_and_caches_results ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_text_action_builtin_catalog_is_local_and_read_only ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_text_action_manager_checks_tokens_and_preserves_unsupported_rules ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_text_action_bounded_replacements_preserve_legacy_syntax ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_text_action_rejects_dynamic_actions_oversized_results_and_parser_leaks ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_text_action_history_keeps_order_and_rechecks_full_source ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_text_action_favorite_sidebar_and_page_recheck_rule_ticket_and_row ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_text_action_private_board_requires_full_version_and_live_ticket ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'text_actions_ui_host_persists_stars_and_checks_all_native_mutations ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_split_counts_nonblank_lines_and_preserves_order_and_duplicates ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_split_rechecks_consent_source_threshold_and_page_before_writing ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_split_sheet_holds_only_automatic_dismissal_until_commit_or_cancel ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -368,10 +384,22 @@ jobs:
             macos_destination::tests:: history_ocr::tests:: macos_editor_paste_ macos_list_edit_menu_ macos_hover_ \
             macos_option_drag_ macos_history_drop_ macos_favorite_rasters_ \
             fifo_panel::tests:: macos_settings_ macos_quick_ macos_file_preview_ macos_clear_preference_ gif_budget_ \
+            macos_text_tools_ macos_text_actions_ text_actions::tests:: \
+            main_window_pages_group_navigation_and_join_search super_menu_navigation_combines_counts_without_changing_config_routes \
             ceabox::tests:: ceabox::localization_tests:: ceabox::streaming_tests:: \
             editor_save_respects_platform_and_capture_shortcuts editor_image_zoom_uses_the_platform_command_key \
             rich_shortcuts_respect_platform_ime_and_document_kind | tee "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_finder_only_reveals_file_and_image_rows ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_text_tools_labels_never_include_payloads_ids_tokens_or_unavailable_rules ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_text_tools_copy_requires_the_last_displayed_preview_exactly_once ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_text_tools_history_requires_one_to_fifty_text_rows ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_text_actions_multiline_uses_command_and_system_edit_menu_actions ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_text_actions_filter_without_renumbering_or_rewriting_hidden_rules ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_text_actions_sample_exposes_only_local_parameters ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_text_actions_shortcuts_leave_typing_and_other_modifiers_alone ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_settings_text_actions_use_one_search_result_and_keep_editor_routes ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'main_window_pages_group_navigation_and_join_search ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'super_menu_navigation_combines_counts_without_changing_config_routes ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_list_edit_menu_requires_one_focused_unblocked_list ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'compose_requires_images_and_finder_requires_a_single_record ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_copy_as_gif_requires_a_single_image ... ok' "$RUNNER_TEMP/mac-actions.txt"

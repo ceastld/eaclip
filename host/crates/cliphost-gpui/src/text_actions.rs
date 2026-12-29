@@ -25,6 +25,9 @@ use crate::{
 
 #[path = "text_actions_management.rs"]
 mod management;
+#[cfg(any(target_os = "macos", test))]
+#[path = "text_actions_macos.rs"]
+mod macos;
 
 fn text(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().to_string()
@@ -351,6 +354,13 @@ impl TextActionsPage {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn focus_manager(&self, window: &mut Window, cx: &App) {
+        if !self.composing(cx) && !self.create_open {
+            self.manager_focus.focus(window);
+        }
+    }
+
     /// Settings can leave an ordinary unsaved draft without implicitly saving
     /// it. An accepted Save/Delete or provisional IME input must finish first.
     pub fn has_active_save_or_composition(&self, cx: &App) -> bool {
@@ -422,7 +432,12 @@ impl TextActionsPage {
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { host.text_action_list() })
+                .spawn(async move {
+                    #[cfg(target_os = "macos")]
+                    return macos::project(host.macos_text_action_list());
+                    #[cfg(not(target_os = "macos"))]
+                    host.text_action_list()
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.load_generation != generation {
@@ -440,6 +455,8 @@ impl TextActionsPage {
                     .unwrap_or_default();
                 this.loaded = true;
                 this.loading = false;
+                #[cfg(target_os = "macos")]
+                { this.delete_target = None; }
                 if this.editor.is_none() {
                     this.invalidate_preview();
                 }
@@ -490,6 +507,12 @@ impl TextActionsPage {
     }
 
     fn open_editor(&mut self, action: Option<Value>, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if self.loading || self.deleting || action.as_ref().is_some_and(|row| !macos::editable(row)) {
+            self.message = Some((true, macos::unsupported()));
+            cx.notify();
+            return;
+        }
         if self.editor.is_some() || self.composing(cx) || self.common_pending.is_some() {
             self.message = Some((
                 true,
@@ -599,6 +622,7 @@ impl TextActionsPage {
         self.single("title", text(&draft, "title"), window, cx);
         self.single("group", text(&draft, "group"), window, cx);
         self.multiple("description", text(&draft, "description"), 64., window, cx);
+        #[cfg(not(target_os = "macos"))]
         self.single(
             "simulateDelay",
             draft["simulateDelay"]
@@ -625,6 +649,7 @@ impl TextActionsPage {
                     cx,
                 );
             }
+            #[cfg(not(target_os = "macos"))]
             "ZExpression" => self.multiple(
                 "data:Expresstion",
                 text(&draft["data"], "Expresstion"),
@@ -632,6 +657,7 @@ impl TextActionsPage {
                 window,
                 cx,
             ),
+            #[cfg(not(target_os = "macos"))]
             "QuickerAction" => self.single("data:Id", text(&draft["data"], "Id"), window, cx),
             "Pair" => {
                 self.multiple(
@@ -708,6 +734,10 @@ impl TextActionsPage {
     }
 
     fn change_type(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if !macos::KINDS.contains(&kind) {
+            return;
+        }
         if self.composing(cx) {
             return;
         }
@@ -728,6 +758,10 @@ impl TextActionsPage {
         editor.revision += 1;
         self.invalidate_preview();
         self.rebuild_inputs(window, cx);
+        #[cfg(target_os = "macos")]
+        if let Some(title) = self.singles.get("title") {
+            window.focus(&title.read(cx).focus_handle());
+        }
         cx.notify();
     }
 
@@ -769,6 +803,15 @@ impl TextActionsPage {
         payload["simulateDelay"] = json!(delay);
         let kind = text(&payload, "type");
         payload["data"]["ObjType"] = default_data(&kind)["ObjType"].clone();
+        #[cfg(target_os = "macos")]
+        {
+            if !macos::local_draft(&payload) {
+                editor.error = Some(macos::unsupported());
+                cx.notify();
+                return;
+            }
+            payload["simulateDelay"] = json!(0);
+        }
         let session = editor.session;
         let revision = editor.revision;
         editor.saving = true;
@@ -777,7 +820,12 @@ impl TextActionsPage {
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { host.text_action_upsert(&payload) })
+                .spawn(async move {
+                    #[cfg(target_os = "macos")]
+                    return host.macos_text_action_upsert(&payload);
+                    #[cfg(not(target_os = "macos"))]
+                    host.text_action_upsert(&payload)
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let matching = this
@@ -799,6 +847,18 @@ impl TextActionsPage {
                         ) {
                             SaveReceipt::Close => {
                                 this.close_editor(cx);
+                                #[cfg(target_os = "macos")]
+                                {
+                                    // The saved title or group may have stopped matching
+                                    // the previous filter. Show the rule the user saved.
+                                    this.query.clear();
+                                    this.group = "all".into();
+                                    this.scope = "all".into();
+                                    if let Some(input) = &this.search_input {
+                                        input.update(cx, |input, cx| input.set_text(String::new(), window, cx));
+                                    }
+                                    this.focus_manager(window, cx);
+                                }
                                 this.message = Some((false, tr("已保存", "Saved.").into()));
                             }
                             SaveReceipt::KeepDraft => {
@@ -835,15 +895,25 @@ impl TextActionsPage {
         let Some(target) = self.delete_target.clone() else {
             return;
         };
+        #[cfg(target_os = "macos")]
+        if self.loading || self.editor.is_some() || self.has_active_save_or_composition(cx)
+            || !macos::editable(&target) || self.manager_selected().as_ref() != Some(&target)
+        {
+            self.delete_target = None;
+            cx.notify();
+            return;
+        }
         self.deleting = true;
         let host = self.host.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    host.text_action_delete(
-                        &json!({"id": target["id"], "expectedRuleToken":target["ruleToken"]}),
-                    )
+                    let params = json!({"id": target["id"], "expectedRuleToken":target["ruleToken"]});
+                    #[cfg(target_os = "macos")]
+                    return host.macos_text_action_delete(&params);
+                    #[cfg(not(target_os = "macos"))]
+                    host.text_action_delete(&params)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -851,6 +921,13 @@ impl TextActionsPage {
                 match result {
                     Ok(_) => {
                         this.delete_target = None;
+                        #[cfg(target_os = "macos")]
+                        {
+                            this.detail_open = false;
+                            this.selected_id = None;
+                            this.invalidate_preview();
+                            this.focus_manager(window, cx);
+                        }
                         this.message = Some((false, tr("已删除", "Deleted.").into()));
                         this.refresh(window, cx);
                     }
@@ -1016,7 +1093,15 @@ impl TextActionsPage {
                         }),
                     ));
                 }
+                #[cfg(target_os = "macos")]
+                if draft["data"]["UseRegex"] == true {
+                    body = body.child(div().text_size(px(11.)).text_color(color(&t.text_muted)).child(tr(
+                        "正则模式最多 512 字节，样例最多 32 KiB。替换可用 $1 引用分组。查找不支持环视和反向引用。",
+                        "Regex patterns allow 512 bytes and samples allow 32 KiB. Use $1 in replacements. Patterns cannot use lookaround or backreferences.",
+                    )));
+                }
             }
+            #[cfg(not(target_os = "macos"))]
             "ZExpression" => {
                 body = body
                     .child(self.field(tr("表达式", "Expression"), "data:Expresstion"))
@@ -1025,6 +1110,7 @@ impl TextActionsPage {
                         "Available variables: {text}, {list}",
                     )))
             }
+            #[cfg(not(target_os = "macos"))]
             "QuickerAction" => body = body.child(self.field(tr("动作 ID", "Action ID"), "data:Id")),
             "Pair" => {
                 body = body
@@ -1053,7 +1139,11 @@ impl TextActionsPage {
         body = body.child(
             self.button(
                 "action-advanced-options",
-                if self.advanced {
+                if cfg!(target_os = "macos") && self.advanced {
+                    tr("⌄ 收起说明与规则选项", "⌄ Hide description and rule options")
+                } else if cfg!(target_os = "macos") {
+                    tr("› 说明与规则选项", "› Description and rule options")
+                } else if self.advanced {
                     tr(
                         "⌄ 收起补充说明与输出选项",
                         "⌄ Hide description and output options",
@@ -1106,7 +1196,7 @@ impl TextActionsPage {
                 );
         }
         let needs_input = action_needs_input(&self.types, &kind);
-        if needs_input && self.advanced {
+        if !cfg!(target_os = "macos") && needs_input && self.advanced {
             body = body.child(self.check(
                 "simulate",
                 tr(
@@ -1148,13 +1238,22 @@ impl TextActionsPage {
             }
             .child(
                 self.button("cancel-action", tr("取消", "Cancel"), !editor.saving, t)
-                    .on_click(cx.listener(|this, _, _, cx| this.close_editor(cx))),
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.close_editor(cx);
+                        #[cfg(target_os = "macos")]
+                        if this.editor.is_none() {
+                            this.detail_open = false;
+                            this.focus_manager(_window, cx);
+                        }
+                    })),
             )
             .child(
                 self.button(
                     "save-action",
                     if editor.saving {
                         tr("保存中…", "Saving…")
+                    } else if cfg!(target_os = "macos") {
+                        tr("保存 ⌘S", "Save ⌘S")
                     } else {
                         tr("保存", "Save")
                     },

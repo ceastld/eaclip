@@ -8,6 +8,7 @@ use std::{collections::BTreeSet, time::Instant};
 
 // Keyboard navigation and the popup must expose the same advanced choices.
 const ADVANCED_KINDS: &[&str] = &[
+    #[cfg(not(target_os = "macos"))]
     "ZExpression",
     #[cfg(windows)]
     "QuickerAction",
@@ -24,14 +25,36 @@ pub(super) fn initialize(
         input.set_colors(colors, cx);
         input.set_metrics(33., 12., 10., cx);
         input.set_placeholder(
-            tr("搜索名称、用途、类型…", "Search actions…"),
+            if cfg!(target_os = "macos") {
+                tr("搜索操作或分组 ⌘F", "Find actions or groups ⌘F")
+            } else {
+                tr("搜索名称、用途、类型…", "Search actions…")
+            },
             cx,
         );
         input.set_double_click_clears(false);
         input
     });
     page.manager_subscriptions
-        .push(cx.subscribe_in(&search, window, |this, _, event, _, cx| {
+        .push(cx.subscribe_in(&search, window, |this, _, event, _window, cx| {
+            #[cfg(target_os = "macos")]
+            match event {
+                SearchEvent::Submit if this.editor.is_none() && !this.has_active_save_or_composition(cx) => {
+                    if let Some(action) = this.manager_selected() {
+                        this.manager_select(action, _window, cx);
+                    }
+                }
+                SearchEvent::Escape if !this.query.is_empty() && !this.composing(cx) => {
+                    this.query.clear();
+                    if let Some(input) = &this.search_input {
+                        input.update(cx, |input, cx| input.set_text(String::new(), _window, cx));
+                    }
+                    this.invalidate_preview();
+                    cx.notify();
+                }
+                SearchEvent::Changed(_) => this.delete_target = None,
+                _ => {}
+            }
             if let SearchEvent::Changed(query) = event {
                 this.query = query.clone();
                 if this.editor.is_none() {
@@ -126,6 +149,7 @@ pub(super) fn kind_label(kind: &str) -> &'static str {
         "Internal" => tr("清理／格式化", "Clean / format"),
         "SingleReplace" => tr("查找替换", "Find & replace"),
         "Pair" => tr("添加前后缀", "Prefix / suffix"),
+        "Send" if cfg!(target_os = "macos") => tr("固定文本", "Fixed text"),
         "Send" => tr("插入文本", "Insert text"),
         "ZExpression" => tr("表达式", "Expression"),
         "QuickerAction" if cfg!(windows) => tr("启动 Quicker 动作", "Run Quicker action"),
@@ -146,7 +170,7 @@ impl TextActionsPage {
         )
     }
 
-    fn manager_selected(&self) -> Option<Value> {
+    pub(super) fn manager_selected(&self) -> Option<Value> {
         // Selection is derived from the current result set synchronously. A
         // new query or filter cannot leave a hidden rule as the current target.
         let visible = self.manager_visible();
@@ -161,6 +185,8 @@ impl TextActionsPage {
     }
 
     fn manager_select(&mut self, action: Value, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        { self.delete_target = None; }
         if self.editor.is_some() || self.composing(cx) {
             self.message = Some((
                 true,
@@ -191,6 +217,8 @@ impl TextActionsPage {
         if self.composing(cx) {
             return;
         }
+        #[cfg(target_os = "macos")]
+        { self.delete_target = None; }
         if let Some(scope) = scope {
             self.scope = scope.into();
             self.group = "all".into();
@@ -206,6 +234,10 @@ impl TextActionsPage {
     }
 
     fn manager_create(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if !macos::KINDS.contains(&kind) || self.loading {
+            return;
+        }
         if self.editor.is_some()
             || self.has_active_save_or_composition(cx)
             || self.common_pending.is_some()
@@ -224,6 +256,10 @@ impl TextActionsPage {
     }
 
     fn manager_common(&mut self, action: Value, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if !macos::editable(&action) || self.composing(cx) {
+            return;
+        }
         if self.common_pending.is_some() || self.deleting || self.loading {
             return;
         }
@@ -236,15 +272,28 @@ impl TextActionsPage {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    host.text_action_set_common(
-                        &json!({"id":id,"expectedRuleToken":token,"common":common}),
-                    )
+                    let params = json!({"id":id,"expectedRuleToken":token,"common":common});
+                    #[cfg(target_os = "macos")]
+                    return host.macos_text_action_set_common(&params);
+                    #[cfg(not(target_os = "macos"))]
+                    host.text_action_set_common(&params)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.common_pending = None;
                 match result {
                     Ok(saved) => {
+                        #[cfg(target_os = "macos")]
+                        {
+                            this.delete_target = None;
+                            if this.editor.is_none() {
+                                this.invalidate_preview();
+                            }
+                            if !macos::editable(&saved) {
+                                this.refresh(window, cx);
+                                return;
+                            }
+                        }
                         if let Some(action) = this.actions.iter_mut().find(|action| {
                             action["id"] == saved["id"] && action["ruleToken"] == saved["ruleToken"]
                         }) {
@@ -266,6 +315,10 @@ impl TextActionsPage {
     }
 
     fn manager_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if self.preview_pending || self.deleting || self.loading {
+            return;
+        }
         if self.composing(cx) {
             return;
         }
@@ -286,6 +339,9 @@ impl TextActionsPage {
             let result =
                 cx.background_executor()
                     .spawn(async move {
+                        #[cfg(target_os = "macos")]
+                        return host.macos_text_action_sample(&macos::sample(&action, &input)?);
+                        #[cfg(not(target_os = "macos"))]
                         host.text_action_preview(&json!({"action":action,"input":input}))
                     })
                     .await;
@@ -324,6 +380,35 @@ impl TextActionsPage {
         let key = event.keystroke.key.to_lowercase();
         let modifiers = event.keystroke.modifiers;
         let tab = key == "tab" && modifiers.number_of_modifiers() == u8::from(modifiers.shift);
+        #[cfg(target_os = "macos")]
+        if let Some(command) = macos::shortcut(&key, modifiers) {
+            cx.stop_propagation();
+            if event.is_held || self.has_active_save_or_composition(cx) || self.create_open {
+                return;
+            }
+            window.prevent_default();
+            match command {
+                macos::Shortcut::Find => {
+                    if let Some(input) = &self.search_input {
+                        input.read(cx).focus_handle().focus(window);
+                    }
+                }
+                macos::Shortcut::Create if !self.loading && self.editor.is_none() => {
+                    self.delete_target = None;
+                    self.create_open = true;
+                    self.create_selected = 0;
+                    self.popup_focus.focus(window);
+                    cx.notify();
+                }
+                macos::Shortcut::Save if self.editor.is_some() => self.save(window, cx),
+                macos::Shortcut::Preview => {
+                    self.detail_open = true;
+                    self.manager_preview(window, cx);
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.composing(cx) {
             if tab {
                 cx.stop_propagation();
@@ -340,7 +425,13 @@ impl TextActionsPage {
                 "up" | "down" | "home" | "end" | "enter" | "space"
             )
         {
-            let count = if self.create_advanced { 5 + ADVANCED_KINDS.len() } else { 5 };
+            let count = if ADVANCED_KINDS.is_empty() {
+                4
+            } else if self.create_advanced {
+                5 + ADVANCED_KINDS.len()
+            } else {
+                5
+            };
             match key.as_str() {
                 "up" => self.create_selected = (self.create_selected + count - 1) % count,
                 "down" => self.create_selected = (self.create_selected + 1) % count,
@@ -350,7 +441,10 @@ impl TextActionsPage {
                 _ => {
                     let kind = match self.create_selected {
                         index @ 0..=3 => ["Internal", "SingleReplace", "Pair", "Send"][index],
-                        index => ADVANCED_KINDS[index - 5],
+                        index => {
+                            let Some(kind) = ADVANCED_KINDS.get(index - 5) else { return };
+                            *kind
+                        }
                     };
                     self.manager_create(kind, window, cx);
                 }
@@ -415,14 +509,30 @@ impl TextActionsPage {
             cx.stop_propagation();
             return;
         }
-        if event.keystroke.modifiers.control && key == "f" {
+        #[cfg(target_os = "macos")]
+        if !event.is_held && modifiers.number_of_modifiers() == 0 && self.manager_focus.is_focused(window) {
+            if key == "escape" && self.delete_target.is_some() && !self.deleting {
+                self.delete_target = None;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if key == "enter" && self.editor.is_none() && self.delete_target.is_none() {
+                if let Some(action) = self.manager_selected() {
+                    self.open_editor(Some(action), window, cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if !cfg!(target_os = "macos") && event.keystroke.modifiers.control && key == "f" {
             if let Some(search) = &self.search_input {
                 search.read(cx).focus_handle().focus(window);
             }
             cx.stop_propagation();
             return;
         }
-        if event.keystroke.modifiers.control && key == "s" && self.editor.is_some() {
+        if !cfg!(target_os = "macos") && event.keystroke.modifiers.control && key == "s" && self.editor.is_some() {
             self.save(window, cx);
             cx.stop_propagation();
             return;
@@ -516,7 +626,7 @@ impl TextActionsPage {
         rsx! { <div flex flex_col gap={px(8.)} mt={px(15.)} pt={px(15.)} border_t_1 border_color={color(&t.border)} /> }
             .child(div().flex().items_center().justify_between()
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(tr("看看处理结果", "Try the result")))
-                .child(self.button("text-action-preview", if self.preview_pending { tr("计算中…", "Computing…") } else { tr("预览结果", "Preview") }, !self.preview_pending, t)
+                .child(self.button("text-action-preview", if self.preview_pending { tr("计算中…", "Computing…") } else if cfg!(target_os = "macos") { tr("预览结果 ⌘↩", "Preview ⌘↩") } else { tr("预览结果", "Preview") }, !self.preview_pending, t)
                     .on_click(cx.listener(|this, _, window, cx| this.manager_preview(window, cx)))))
             .child(div().text_size(px(11.)).text_color(color(&t.text_muted)).child(tr("输入", "Input")))
             .children(self.preview_input.clone())
@@ -698,7 +808,11 @@ impl TextActionsPage {
                         div()
                             .text_size(px(10.))
                             .text_color(color(&t.text_muted))
-                            .child(tr("用于处理所选文本", "For selected text")),
+                            .child(if cfg!(target_os = "macos") {
+                                tr("仅在本机处理", "Processed locally")
+                            } else {
+                                tr("用于处理所选文本", "For selected text")
+                            }),
                     ),
             )
             .into_any_element()
@@ -766,10 +880,12 @@ impl TextActionsPage {
             ),
             (
                 "Send",
-                tr(
+                if cfg!(target_os = "macos") {
+                    tr("输出预设的纯文本，忽略样例内容", "Return fixed text, ignoring the sample")
+                } else { tr(
                     "发送预设文字，不需要选区",
                     "Insert preset text without a selection",
-                ),
+                ) },
             ),
         ]
         .into_iter()
@@ -801,26 +917,28 @@ impl TextActionsPage {
                 ),
             );
         }
-        card = card.child(
-            self.manager_button(
-                "create-advanced".into(),
-                tr("高级扩展  ›", "Advanced  ›"),
-                self.create_selected == 4,
-                true,
-                t,
-                window,
-                cx,
-            )
-            .mt(px(5.))
-            .border_t_1()
-            .border_color(color(&t.border))
-            .text_size(px(11.))
-            .text_color(color(&t.text_muted))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.create_advanced = !this.create_advanced;
-                cx.notify();
-            })),
-        );
+        if !ADVANCED_KINDS.is_empty() {
+            card = card.child(
+                self.manager_button(
+                    "create-advanced".into(),
+                    tr("高级扩展  ›", "Advanced  ›"),
+                    self.create_selected == 4,
+                    true,
+                    t,
+                    window,
+                    cx,
+                )
+                .mt(px(5.))
+                .border_t_1()
+                .border_color(color(&t.border))
+                .text_size(px(11.))
+                .text_color(color(&t.text_muted))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.create_advanced = !this.create_advanced;
+                    cx.notify();
+                })),
+            );
+        }
         if self.create_advanced {
             for (index, &kind) in ADVANCED_KINDS.iter().enumerate() {
                 card =
@@ -884,6 +1002,13 @@ pub(super) fn render(
         // Capture Tab before MultilineInput treats it as literal text. Only
         // controls rendered by this manager participate in its focus cycle.
         .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            #[cfg(target_os = "macos")]
+            if macos::shortcut(&event.keystroke.key, event.keystroke.modifiers).is_some() {
+                // MultilineInput owns bare Return. Catch the Command variant
+                // before the field can insert a newline into the rule.
+                this.manager_key_down(event, window, cx);
+                return;
+            }
             if event.keystroke.key.eq_ignore_ascii_case("tab") {
                 this.manager_key_down(event, window, cx);
             }
@@ -910,7 +1035,8 @@ pub(super) fn render(
     let add = page
         .manager_button(
             "manager-add".into(),
-            tr("＋ 添加操作", "+ Add action"),
+            if cfg!(target_os = "macos") { tr("＋ 添加操作 ⌘N", "+ Add action ⌘N") }
+            else { tr("＋ 添加操作", "+ Add action") },
             false,
             enabled && page.editor.is_none(),
             &t,
@@ -932,9 +1058,12 @@ pub(super) fn render(
         .bg(color(&t.accent))
         .text_color(color(&t.background))
         .on_click(cx.listener(|this, _, window, cx| {
-            if this.loading || this.deleting || this.editor.is_some() || this.composing(cx) {
+            if this.loading || this.deleting || this.editor.is_some() || this.composing(cx)
+                || (cfg!(target_os = "macos") && this.common_pending.is_some()) {
                 return;
             }
+            #[cfg(target_os = "macos")]
+            { this.delete_target = None; }
             this.create_open = !this.create_open;
             if this.create_open {
                 this.create_selected = 0;
@@ -974,8 +1103,15 @@ pub(super) fn render(
         .border_color(color(&t.border));
     for (id, label) in [
         ("all", tr("全部", "All")),
+        #[cfg(not(target_os = "macos"))]
         ("transform", tr("处理选中文字", "Transform text")),
+        #[cfg(target_os = "macos")]
+        ("transform", tr("处理文本", "Transform text")),
+        #[cfg(not(target_os = "macos"))]
         ("insert", tr("插入文本", "Insert text")),
+        #[cfg(target_os = "macos")]
+        ("insert", tr("固定文本", "Fixed text")),
+        #[cfg(not(target_os = "macos"))]
         ("external", tr("高级扩展", "Advanced")),
     ] {
         scopes = scopes.child(
@@ -991,6 +1127,14 @@ pub(super) fn render(
             .text_size(px(11.))
             .min_h(px(25.))
             .on_click(cx.listener(move |this, _, _, cx| this.manager_filter(Some(id), None, cx))),
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        scopes = scopes.child(
+            div().flex_1().min_w_0().pt(px(5.)).text_size(px(11.)).text_color(color(&t.text_muted))
+                .child(tr("仅在本机处理。内置操作可从历史或收藏的右键菜单使用。",
+                    "Local processing only. Built-in actions are available in history and favorites menus.")),
         );
     }
     root = root.child(scopes);
@@ -1145,10 +1289,16 @@ pub(super) fn render(
             );
         }
         if !page.loading && visible.is_empty() {
-            list = list.child(div().p(px(14.)).text_color(color(&t.text_muted)).child(tr(
-                "没有找到操作。试试其它用途、分组或关键词。",
-                "No actions found. Try another purpose, group or query.",
-            )));
+            let hint = if cfg!(target_os = "macos") && page.actions.is_empty() {
+                tr(
+                    "点击「添加操作」创建本地规则。其他平台的扩展规则会保留，不在这里显示。",
+                    "Choose Add action to create a local rule. Extensions for other platforms are kept but hidden.",
+                )
+            } else {
+                tr("没有找到操作。试试其它用途、分组或关键词。",
+                    "No actions found. Try another purpose, group or query.")
+            };
+            list = list.child(div().p(px(14.)).text_color(color(&t.text_muted)).child(hint));
         }
         for action in &visible {
             let id = text(action, "id");
@@ -1283,7 +1433,7 @@ pub(super) fn render(
     }
     if !narrow || page.detail_open {
         let mut detail = div().flex_1().min_w_0().min_h_0().flex().flex_col();
-        if narrow {
+        if narrow && !(cfg!(target_os = "macos") && page.editor.is_some()) {
             detail = detail.child(
                 page.manager_button(
                     "manager-back".into(),

@@ -11,6 +11,7 @@ fn main() {
                 "src/macos_quick_panel.m",
                 "src/macos_favorites.m",
                 "src/macos_text_preview.m",
+                "src/macos_text_tools.m",
                 "src/macos_destination.m",
             ]);
             println!("cargo:rustc-link-lib=framework=Carbon");

@@ -18,9 +18,42 @@ pub(super) struct Compiled {
 }
 
 pub(super) fn compile(pattern: &str, options: i32) -> Result<Compiled, String> {
+    compile_impl::<false>(pattern, options)
+}
+
+// The local previewer must never fall back to a backtracking engine.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn compile_bounded(pattern: &str, options: i32) -> Result<Compiled, String> {
+    compile_impl::<true>(pattern, options)
+}
+
+// Stop nested counted repetitions before expanding instructions. The NFA
+// size cap is a second bound, especially for Unicode character classes.
+fn expansion_cost(hir: &Hir) -> usize {
+    let children = match hir.kind() {
+        HirKind::Repetition(rep) => {
+            let copies = rep.max.unwrap_or_else(|| rep.min.saturating_add(1));
+            expansion_cost(&rep.sub).saturating_mul(copies as usize)
+        }
+        HirKind::Capture(cap) => expansion_cost(&cap.sub),
+        HirKind::Concat(nodes) | HirKind::Alternation(nodes) => nodes
+            .iter()
+            .map(expansion_cost)
+            .fold(0usize, usize::saturating_add),
+        HirKind::Literal(bytes) => bytes.0.len(),
+        _ => 0,
+    };
+    children.saturating_add(1)
+}
+
+fn compile_impl<const BOUNDED: bool>(pattern: &str, options: i32) -> Result<Compiled, String> {
     let translated = super::regex_character_class::translate(pattern, options)?;
     let pattern = translated.as_str();
-    let hir = regex_syntax::ParserBuilder::new()
+    let mut parser = regex_syntax::ParserBuilder::new();
+    if BOUNDED {
+        parser.nest_limit(24);
+    }
+    let hir = parser
         .case_insensitive(options & 1 != 0)
         .multi_line(options & 2 != 0)
         .dot_matches_new_line(options & 16 != 0)
@@ -29,19 +62,34 @@ pub(super) fn compile(pattern: &str, options: i32) -> Result<Compiled, String> {
         .parse(pattern);
     let hir = match hir {
         Ok(hir) => hir,
+        Err(_) if BOUNDED => return Err("Unsupported regular expression.".into()),
         Err(_) => return super::regex_advanced::compile(pattern, options),
     };
     let mut names = vec![None];
     let hir = rewrite(hir, options & 4 != 0, options & 64 != 0, &mut names)?;
+    if BOUNDED && (names.len() > 33 || expansion_cost(&hir) > 8192) {
+        return Err("Regular expression exceeds the complexity limit.".into());
+    }
     let (numbers, aliases) = super::regex_captures::assign(&names)?;
     if aliases
         .iter()
         .enumerate()
         .any(|(slot, &alias)| slot != alias)
     {
+        if BOUNDED {
+            return Err("Unsupported capture groups.".into());
+        }
         return super::regex_advanced::compile(pattern, options);
     }
-    let regex = Regex::builder()
+    let mut builder = Regex::builder();
+    if BOUNDED {
+        builder.configure(
+            Regex::config()
+                .nfa_size_limit(Some(256 * 1024))
+                .dfa_size_limit(Some(1024 * 1024)),
+        );
+    }
+    let regex = builder
         .build_from_hir(&hir)
         .map_err(|error| error.to_string())?;
     Ok(Compiled {

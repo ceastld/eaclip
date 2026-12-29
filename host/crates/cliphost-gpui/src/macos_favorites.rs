@@ -2,6 +2,7 @@
 //! The host keeps the original list ticket and the view checks the presentation.
 use super::{tr, Context, FavoritesEvent, NativeFavoritesView};
 use crate::macos_file_preview::Candidate;
+use crate::macos_text_tools::{Outcome, Owner};
 use crate::native_dialog::PathPicker;
 use cliphost_core::host::NativeClipboardActionRequest;
 use cliphost_core::macos_file_preview::Kind;
@@ -70,6 +71,9 @@ fn choices(
         let image = kind == "Image";
         if !folder && (text || image || matches!(kind, "File" | "Directory")) {
             entries.push(("copy-only", tr("复制", "Copy")));
+            if text {
+                entries.push(("text-tools", tr("文本操作…", "Text Actions…")));
+            }
             if image {
                 entries.push(("copy-as-gif", tr("复制为 GIF", "Copy as GIF")));
             }
@@ -269,7 +273,7 @@ impl NativeFavoritesView {
             .items
             .get(&id)
             .map(|item| (item.kind.as_str(), item.is_folder));
-        let items = choices(
+        let mut items = choices(
             row,
             self.active,
             self.has_drag_undo(),
@@ -291,6 +295,14 @@ impl NativeFavoritesView {
         self.menu_lease = Some((lease, id.clone()));
         self.cancel_native_hover();
         cx.notify();
+        let tools_owner = items
+            .iter()
+            .any(|entry| entry.0 == "text-tools")
+            .then(|| Owner::arm(lease))
+            .flatten();
+        if tools_owner.is_none() {
+            items.retain(|entry| entry.0 != "text-tools");
+        }
         let labels = items
             .iter()
             .map(|(_, label)| label.to_string())
@@ -298,6 +310,30 @@ impl NativeFavoritesView {
         let choice = popup(&labels);
         cx.spawn(async move |this, cx| {
             let key = choice.await.and_then(|i| items.get(i)).map(|entry| entry.0);
+            let tools = if key == Some("text-tools") {
+                Some(
+                    Owner::run(
+                        tools_owner,
+                        &host,
+                        std::slice::from_ref(&id),
+                        true,
+                        &ticket,
+                        cx,
+                        |cx| {
+                            this.update(cx, |view, cx| {
+                                view.menu_lease
+                                    .as_ref()
+                                    .is_some_and(|(current, item)| *current == lease && *item == id)
+                                    && view.macos_menu_scope(&id, cx).as_ref() == Some(&scope)
+                            })
+                            .unwrap_or(false)
+                        },
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
             let preview =
                 if let Some(source) = scope.file_preview.clone().filter(|_| {
                     key == Some("preview-file")
@@ -394,6 +430,14 @@ impl NativeFavoritesView {
                     return;
                 }
                 match key {
+                    "text-tools" => match tools {
+                        Some(Ok(Outcome::Manage)) => {
+                            host.show_web_route("/main/settings/textActions")
+                        }
+                        Some(Ok(Outcome::Copied)) => this.error = None,
+                        Some(Err(error)) => this.error = Some(error),
+                        _ => {}
+                    },
                     "preview-file" => {
                         if let Some(Err(error)) =
                             preview.map(|source| source.and_then(|v| v.open()))
@@ -556,8 +600,10 @@ mod tests {
         assert_eq!(keys(Some(("QuickerAction", false)), true), management);
         for kind in ["Text", "Html", "QQRichText", "Link"] {
             let actions = keys(Some((kind, false)), true);
-            assert_eq!(&actions[..2], &["copy-only", "pin"]);
-            assert_eq!(&actions[2..], &management);
+            assert_eq!(&actions[..3], &["copy-only", "text-tools", "pin"]);
+            assert_eq!(&actions[3..], &management);
+            assert!(keys(Some((kind, false)), false).contains(&"text-tools"));
+            assert!(!keys(Some((kind, true)), false).contains(&"text-tools"));
         }
         for kind in ["File", "Directory"] {
             let actions = keys(Some((kind, false)), true);

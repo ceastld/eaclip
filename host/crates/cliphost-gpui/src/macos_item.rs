@@ -2,6 +2,7 @@
 //! and core window ticket must both survive asynchronous loading.
 use super::{json, tr, ActionNotice, ClipboardPreview, Context, HashSet, UiModel};
 use crate::macos_file_preview::Candidate;
+use crate::macos_text_tools::{Outcome, Owner};
 use gpui::prelude::*;
 use rustshot::{
     macos_editor,
@@ -56,6 +57,9 @@ fn menu_actions(rows: &[(&str, bool)], favorite: bool) -> Vec<ItemAction> {
                 .all(|&(kind, _)| image_kind(kind) == Some(false))
         {
             actions.push(CopyPlain);
+            if rows.len() <= 50 {
+                actions.push(TextTools);
+            }
         }
         if !single {
             actions.push(CopyReversed);
@@ -469,6 +473,13 @@ impl ClipboardPreview {
                     && r.item.summary.ends_with("...")
             });
         let mut actions = item.actions.clone();
+        let tools_owner = actions
+            .contains(&ItemAction::TextTools)
+            .then(|| Owner::arm(lease))
+            .flatten();
+        if tools_owner.is_none() {
+            actions.retain(|action| *action != ItemAction::TextTools);
+        }
         let submenu = if item.images {
             image_menu_layout(&mut actions, &self.configuration)
         } else {
@@ -515,6 +526,19 @@ impl ClipboardPreview {
                 let _ = tx.send(action);
             });
             let choice = rx.await.ok().flatten();
+            let tools = if choice == Some(ItemAction::TextTools) {
+                Some(
+                    Owner::run(tools_owner, &host, &item.ids, false, &request, cx, |cx| {
+                        this.update(cx, |view, cx| {
+                            view.macos_selection(cx).as_ref() == Some(&item)
+                        })
+                        .unwrap_or(false)
+                    })
+                    .await,
+                )
+            } else {
+                None
+            };
             let preview = if let Some(source) = item.file_preview.clone().filter(|source| {
                 choice == Some(source.action())
                     && this
@@ -547,6 +571,16 @@ impl ClipboardPreview {
                     return;
                 };
                 match action {
+                    ItemAction::TextTools => match tools {
+                        Some(Ok(Outcome::Manage)) => {
+                            this.open_settings_route("/main/settings/textActions", cx)
+                        }
+                        Some(Ok(Outcome::Copied)) => {
+                            this.show_notice(ActionNotice::MacCopy.text(), cx)
+                        }
+                        Some(Err(error)) => this.show_notice(error, cx),
+                        _ => {}
+                    },
                     ItemAction::PreviewVideo
                     | ItemAction::PreviewText
                     | ItemAction::PreviewImage => {
@@ -796,7 +830,10 @@ mod tests {
         let files = ("FileClipItem", false);
         assert_eq!(
             menu_actions(&[text], false),
-            [Copy, CopyPlain, PasteQueue, Pin, Edit, Favorite, FavoriteTo, MoveToTop, Delete]
+            [
+                Copy, CopyPlain, TextTools, PasteQueue, Pin, Edit, Favorite, FavoriteTo, MoveToTop,
+                Delete
+            ]
         );
         assert_eq!(
             menu_actions(&[image], false),
@@ -810,6 +847,7 @@ mod tests {
             [
                 Copy,
                 CopyPlain,
+                TextTools,
                 CopyReversed,
                 PasteQueue,
                 Favorite,
@@ -836,6 +874,25 @@ mod tests {
         assert!(!menu_actions(&[image, text], false).contains(&PinImages));
         assert!(!menu_actions(&[files], false).contains(&Recognize));
         assert!(menu_actions(&[], false).is_empty());
+    }
+
+    #[test]
+    fn macos_text_tools_history_requires_one_to_fifty_text_rows() {
+        use ItemAction::TextTools;
+        for kind in [
+            "TextClipItem",
+            "HtmlClipItem",
+            "QQRichTextItem",
+            "LinkClipItem",
+        ] {
+            let text = (kind, false);
+            assert!(menu_actions(&[text], false).contains(&TextTools));
+            assert!(menu_actions(&[text; 50], false).contains(&TextTools));
+            assert!(!menu_actions(&[text; 51], false).contains(&TextTools));
+            for other in ["FileClipItem", "ImageClipItem", "QuickerAction"] {
+                assert!(!menu_actions(&[text, (other, false)], false).contains(&TextTools));
+            }
+        }
     }
 
     #[test]

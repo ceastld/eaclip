@@ -34,13 +34,28 @@ actions!(
         SelectHome,
         SelectEnd,
         DocumentHome,
-        DocumentEnd,
-        SelectAll,
-        Copy,
-        Cut,
-        Paste
+        DocumentEnd
     ]
 );
+
+// The macOS Edit menu dispatches the single-line input actions. Alias the
+// types so both the menu and shortcuts use this control's own IME, read-only
+// and delegated-paste guards.
+#[cfg(target_os = "macos")]
+pub use crate::input::{Copy, Cut, Paste, SelectAll};
+#[cfg(not(target_os = "macos"))]
+actions!(clip_multiline, [SelectAll, Copy, Cut, Paste]);
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_edit_bindings() -> [KeyBinding; 4] {
+    let context = Some("ClipMultilineInput");
+    [
+        KeyBinding::new("cmd-a", crate::input::SelectAll, context),
+        KeyBinding::new("cmd-c", crate::input::Copy, context),
+        KeyBinding::new("cmd-x", crate::input::Cut, context),
+        KeyBinding::new("cmd-v", crate::input::Paste, context),
+    ]
+}
 
 #[derive(Debug, Clone)]
 pub enum MultilineEvent {
@@ -231,11 +246,17 @@ impl MultilineInput {
             KeyBinding::new("shift-end", SelectEnd, context),
             KeyBinding::new("ctrl-home", DocumentHome, context),
             KeyBinding::new("ctrl-end", DocumentEnd, context),
+            #[cfg(not(target_os = "macos"))]
             KeyBinding::new("ctrl-a", SelectAll, context),
+            #[cfg(not(target_os = "macos"))]
             KeyBinding::new("ctrl-c", Copy, context),
+            #[cfg(not(target_os = "macos"))]
             KeyBinding::new("ctrl-x", Cut, context),
+            #[cfg(not(target_os = "macos"))]
             KeyBinding::new("ctrl-v", Paste, context),
         ]);
+        #[cfg(target_os = "macos")]
+        cx.bind_keys(macos_edit_bindings());
         Self {
             state: TextState::default(),
             focus: cx.focus_handle(),
@@ -616,6 +637,8 @@ impl MultilineInput {
         }
     }
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if self.is_composing() { return; }
         if !self.state.selection.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.state.text[self.state.selection.clone()].to_owned(),
@@ -1211,6 +1234,22 @@ impl Render for MultilineInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_text_actions_multiline_uses_command_and_system_edit_menu_actions() {
+        use gpui::Action;
+        let expected: [&dyn Action; 4] = [
+            &crate::input::SelectAll, &crate::input::Copy, &crate::input::Cut, &crate::input::Paste,
+        ];
+        for ((binding, action), key) in macos_edit_bindings().iter().zip(expected).zip(["a", "c", "x", "v"]) {
+            let [stroke] = binding.keystrokes() else { panic!() };
+            assert_eq!(stroke.key(), key);
+            assert!(stroke.modifiers().platform);
+            assert_eq!(stroke.modifiers().number_of_modifiers(), 1);
+            assert_eq!(binding.action().name(), action.name());
+            assert!(binding.predicate().is_some());
+        }
+    }
 
     #[test]
     fn compact_composer_uses_shaped_wrapped_rows_and_caps_its_scroll_viewport() {

@@ -234,7 +234,7 @@ fn main_page_search_schema(id: &str) -> Option<Value> {
             {"key":"ReOpenShowMenu","label":tr("记录设置 · 显示快捷重开窗", "History settings · Show quick window"),"description":"重开动作 直接重开最近目录 快捷窗 reopen quick window"}
         ])),
         TEXT_ACTIONS_PAGE => (tr("文本操作", "Text actions"), json!([
-            {"key":"rules","label":tr("管理文本操作", "Edit text actions"),"description":"文本操作 规则 正则 替换 清理 格式 模板 text actions rules regex replace"}
+            {"key":"rules","label":tr("管理文本操作", "Edit text actions"),"description":"文本操作 规则 正则 查找 替换 前后缀 清理 空行 格式 模板 JSON 固定文本 text actions rules regex replace prefix suffix"}
         ])),
         HELP_PAGE => (tr("帮助", "Help"), json!([
             {"key":"docs","label":tr("软件核心与使用帮助", "Project & help"),"description":"帮助 官网 文档 说明 快捷键 关于 赞赏 开源 项目源码 更新记录 常见问题 问题反馈 作者 help docs usage shortcuts source github feedback faq changelog"},
@@ -275,6 +275,8 @@ fn settings_page_id(config_id: &str) -> &str {
         "global"
     } else if matches!(config_id, LAN_PAGE | "deviceSync") {
         DEVICES_PAGE
+    } else if cfg!(target_os = "macos") && matches!(config_id, "textAction" | TEXT_ACTIONS_PAGE) {
+        TEXT_ACTIONS_PAGE
     } else if matches!(config_id, "menu_file" | "textAction" | TEXT_ACTIONS_PAGE) {
         "menu_global"
     } else {
@@ -292,7 +294,7 @@ fn settings_navigation_id(config_id: &str) -> &str {
 }
 
 fn sidebar_settings_page(id: &str) -> bool {
-    id != TEXT_ACTIONS_PAGE && settings_navigation_id(id) == id
+    (cfg!(target_os = "macos") || id != TEXT_ACTIONS_PAGE) && settings_navigation_id(id) == id
 }
 
 fn settings_scope_includes(scope: Option<&str>, config_id: &str) -> bool {
@@ -450,7 +452,7 @@ fn settings_schema_pages(
         .iter()
         .filter(|(id, _)| {
             searchable_settings_page(id)
-                || (id == "textAction" && active.is_some_and(|id| settings_page_id(id) == "menu_global"))
+                || (id == "textAction" && active.is_some_and(|id| matches!(settings_page_id(id), "menu_global" | TEXT_ACTIONS_PAGE)))
         })
         .cloned()
         .collect()
@@ -5433,11 +5435,11 @@ impl SettingsWindow {
                 .filter_map(|result| self.forms.get(&result.config_id).cloned())
                 .collect()
         } else {
-            if native_settings_page(&self.active) {
-                return Vec::new();
-            }
             if self.text_actions_manager {
                 return self.forms.get("textAction").cloned().into_iter().collect();
+            }
+            if native_settings_page(&self.active) {
+                return Vec::new();
             }
             let mut forms = vec![self.form.clone()];
             if self.active == "global" {
@@ -5868,7 +5870,7 @@ impl SettingsWindow {
     pub fn set_route(&mut self, route: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(page) = settings_page_from_route(route) {
             #[cfg(target_os = "macos")]
-            let (page, route) = if macos::available_page(&page) {
+            let (page, route) = if macos::available_page(&page) || page == "textAction" {
                 (page, route.to_owned())
             } else {
                 let target = macos::route_target(&page);
@@ -6299,10 +6301,13 @@ impl SettingsWindow {
     }
 
     fn ensure_super_menu_forms(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active != "menu_global" {
-            return;
-        }
-        for id in ["menu_file", "textAction"] {
+        let ids: &[&str] = match self.active.as_str() {
+            #[cfg(target_os = "macos")]
+            TEXT_ACTIONS_PAGE => &["textAction"],
+            "menu_global" => &["menu_file", "textAction"],
+            _ => return,
+        };
+        for &id in ids {
             if self.forms.contains_key(id) {
                 continue;
             }
@@ -6313,6 +6318,12 @@ impl SettingsWindow {
                 form
             });
             self.retain_form(id.into(), form, window, cx);
+        }
+        #[cfg(target_os = "macos")]
+        if self.active == TEXT_ACTIONS_PAGE {
+            if let Some(manager) = self.forms.get("textAction").and_then(|form| form.read(cx).text_actions.clone()) {
+                manager.read(cx).focus_manager(window, cx);
+            }
         }
     }
 
@@ -7305,6 +7316,9 @@ impl SettingsWindow {
         match self.forms.get("textAction").and_then(|form| form.read(cx).text_actions.clone()) {
             Some(actions) => {
                 actions.update(cx, |actions, cx| actions.set_embedded(false, cx));
+                #[cfg(target_os = "macos")]
+                return actions.into_any_element();
+                #[cfg(not(target_os = "macos"))]
                 self.super_menu_child_body(TEXT_ACTIONS_PAGE, actions, cx)
             }
             None => div().p(px(24.0)).child(tr("正在读取文本操作…", "Loading text actions…")).into_any_element(),
@@ -8233,11 +8247,15 @@ mod tests {
         let mut pages: Vec<(String, String)> = [HELP_PAGE, "global", DATA_PAGE, DEVICES_PAGE, HOME_PAGE, UPDATE_PAGE, TEXT_ACTIONS_PAGE, "clip"]
             .into_iter().map(|id| (id.to_string(), id.to_string())).collect();
         pages.sort_by_key(|(id, _)| settings_nav_order(id));
+        let mut expected = vec![HOME_PAGE, "clip", "global", DEVICES_PAGE, DATA_PAGE, HELP_PAGE, UPDATE_PAGE];
+        if cfg!(target_os = "macos") {
+            expected.insert(4, TEXT_ACTIONS_PAGE);
+        }
         assert_eq!(
             pages.iter().filter(|(id, _)| sidebar_settings_page(id)).map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
-            vec![HOME_PAGE, "clip", "global", DEVICES_PAGE, DATA_PAGE, HELP_PAGE, UPDATE_PAGE]
+            expected
         );
-        assert!(!sidebar_settings_page(TEXT_ACTIONS_PAGE));
+        assert_eq!(sidebar_settings_page(TEXT_ACTIONS_PAGE), cfg!(target_os = "macos"));
         assert!(!sidebar_settings_page("textAction"));
         assert!(!sidebar_settings_page(LAN_PAGE));
         for (route, page) in [("/main", HOME_PAGE), ("/main/sync/devices", HOME_PAGE), ("/docs", HELP_PAGE),
@@ -8255,8 +8273,13 @@ mod tests {
             index.upsert(id, id, &main_page_search_schema(id).unwrap());
         }
         let order = [HOME_PAGE, DEVICES_PAGE, HELP_PAGE, TEXT_ACTIONS_PAGE].map(String::from).to_vec();
+        for query in ["同账号设备", "跨网发现"] {
+            let hits = index.matches(query, &order);
+            assert_eq!(hits.first().map(|item| item.config_id.as_str()),
+                (!cfg!(target_os = "macos")).then_some(DEVICES_PAGE), "{query}");
+        }
         for (query, page) in [("互传", DEVICES_PAGE), ("同步", DEVICES_PAGE), ("配对码", DEVICES_PAGE),
-            ("同账号设备", DEVICES_PAGE), ("跨网发现", DEVICES_PAGE), ("局域网互传", DEVICES_PAGE),
+            ("局域网互传", DEVICES_PAGE),
             ("登录", HOME_PAGE), ("注册", HOME_PAGE), ("register", HOME_PAGE), ("Alinko", HOME_PAGE), ("sign out", HOME_PAGE),
             ("云端收藏", HOME_PAGE), ("cloud favorites", HOME_PAGE),
             ("云端编辑器", HOME_PAGE), ("cloud editor", HOME_PAGE),
@@ -8315,10 +8338,11 @@ mod tests {
     #[test]
     fn super_menu_navigation_combines_counts_without_changing_config_routes() {
         for (config, section) in [("menu_global", "general"), ("menu_file", "files"), ("textAction", "text-actions")] {
-            assert_eq!(settings_navigation_id(config), "menu_global");
+            let parent = if cfg!(target_os = "macos") && config == "textAction" { TEXT_ACTIONS_PAGE } else { "menu_global" };
+            assert_eq!(settings_navigation_id(config), parent);
             assert_eq!(super_menu_route_section(config), Some(section));
             assert_eq!(settings_page_from_route(&format!("/main/settings/{config}")).as_deref(), Some(config));
-            assert!(settings_scope_includes(Some("menu_global"), config));
+            assert!(settings_scope_includes(Some(parent), config));
         }
         // `show(Some("textActions"))` and a resolved HTTP deep link must
         // initialize the same retained manager, not a native placeholder page.
@@ -8326,7 +8350,7 @@ mod tests {
             let resolved = settings_page_from_route(&format!("/main/settings/{requested}")).unwrap();
             assert_eq!(resolved, "textAction");
             assert_eq!(settings_navigation_id(requested), settings_navigation_id(&resolved));
-            assert_eq!(settings_navigation_id(requested), "menu_global");
+            assert_eq!(settings_navigation_id(requested), if cfg!(target_os = "macos") { TEXT_ACTIONS_PAGE } else { "menu_global" });
             assert_eq!(super_menu_route_section(requested), Some("text-actions"));
             assert_eq!(super_menu_route_section(requested), super_menu_route_section(&resolved));
         }

@@ -13,6 +13,10 @@ mod regex_captures;
 mod regex_capture_stack;
 mod regex_linear;
 
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos_text_rules.rs"]
+pub(crate) mod macos;
+
 const TYPE_CATALOG: &[(&str, &str, i32, bool)] = &[
     ("Internal", "内置操作", 1, true),
     ("SingleReplace", "单次替换", 2, true),

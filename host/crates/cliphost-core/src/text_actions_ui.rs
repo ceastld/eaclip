@@ -93,7 +93,7 @@ pub fn filter_actions(
     }).cloned().collect()
 }
 
-fn action_kind(action: &Value) -> Option<&'static str> {
+pub(crate) fn action_kind(action: &Value) -> Option<&'static str> {
     let value = action.get("Type").or_else(|| action.get("type"))?;
     [ ("Internal", 1), ("SingleReplace", 2), ("ZExpression", 4),
       ("QuickerAction", 5), ("Pair", 6), ("Send", 7) ]

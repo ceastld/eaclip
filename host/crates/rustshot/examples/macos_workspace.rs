@@ -2,7 +2,8 @@
 #[cfg(target_os = "macos")]
 fn main() {
     assert_eq!(rustshot::macos_editor::check_offscreen_canvas(), 0);
-    println!("Offscreen RustShot canvas, object editing, toolbar, undo, redo and PNG export passed");
+    assert_eq!(rustshot::macos_pin::check_offscreen_pin_shortcuts(), 0);
+    println!("Offscreen RustShot canvas, spotlight, magnifier, pin shortcuts, undo, redo and PNG export passed");
     if let Some(file) = std::env::args_os().nth(1) {
         use std::io::Write;
         let list = rustshot::macos_editor::sample_text_png(true);
