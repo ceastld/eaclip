@@ -1037,12 +1037,19 @@ impl AppStore {
     /// Copy authority is an explicit command argument. source_clip_id remains
     /// provenance and never chooses which mutable payload should be copied.
     pub fn insert_favor_from_source(&self,item:&FavorRecord,source_table:&str,source_id:&str,expected_source_revision:Option<&str>)->Result<(),StoreError>{
+        self.insert_favor_from_source_guarded(item,source_table,source_id,expected_source_revision,|| Ok(()))
+    }
+    pub(crate) fn insert_favor_from_source_guarded(
+        &self, item: &FavorRecord, source_table: &str, source_id: &str,
+        expected_source_revision: Option<&str>, verify: impl FnOnce() -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
         let transaction=self.conn.unchecked_transaction()?;
         if let Some((c,core))=self.conn.core(){core.validate_source_revision(c,source_table,source_id,expected_source_revision).map_err(core_error)?;}
         else{self.conn.verify_revision(source_table,source_id,expected_source_revision)?;}
         self.insert_favor(item)?;
         self.conn.inherit_favorite_document(source_table,source_id,item)?;
         self.validate_favorite_graph()?;
+        verify()?;
         transaction.commit()?;
         Ok(())
     }

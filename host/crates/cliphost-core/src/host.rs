@@ -366,6 +366,8 @@ struct HostInner {
     macos_quick: std::sync::Weak<macos_quick_paste::Ticket>,
     #[cfg(any(target_os = "macos", test))]
     macos_list_generation: u64,
+    #[cfg(any(target_os = "macos", test))]
+    macos_notices: macos_copy_notice::Center,
     window_visible: bool,
     text_actions: Vec<Value>,
     panel_layout: Value,
@@ -662,6 +664,11 @@ mod native_fifo_keyboard_tests;
 #[path = "native_copy_toast_requests.rs"]
 mod native_copy_toast_requests;
 pub use native_copy_toast_requests::NativeCopyToastRequest;
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos_copy_notice.rs"]
+mod macos_copy_notice;
+#[cfg(target_os = "macos")]
+pub use macos_copy_notice::MacCopyNotice;
 
 #[path = "native_drop.rs"]
 mod native_drop;
@@ -1581,6 +1588,8 @@ impl HostState {
                 macos_quick: std::sync::Weak::new(),
                 #[cfg(any(target_os = "macos", test))]
                 macos_list_generation: 0,
+                #[cfg(any(target_os = "macos", test))]
+                macos_notices: Default::default(),
                 window_visible: !background,
                 text_actions,
                 panel_layout: json!({ "pages": [] }),
@@ -1815,10 +1824,16 @@ impl HostState {
             })
         });
         let clip_changed = host.clone();
-        host.inner.lock().capture.set_on_captured(move |item| {
+        host.inner.lock().capture.set_on_captured(move |_item| {
             clip_changed.trigger_cleanup();
-            clip_changed.on_clipboard_item_saved(&item);
+            #[cfg(not(target_os = "macos"))]
+            clip_changed.on_clipboard_item_saved(&_item);
         });
+        #[cfg(any(target_os = "macos", test))]
+        {
+            let notices = host.clone();
+            host.inner.lock().capture.set_macos_notice_factory(move || notices.observe_macos_copy_notice());
+        }
         let sync = host.clipboard_sync.clone();
         let capture = host.inner.lock().capture.clone();
         capture.set_raw_enabled(sync.raw_enabled.load(Ordering::Relaxed));
@@ -2850,6 +2865,10 @@ impl HostState {
     }
 
     fn emit_clip_changed(&self, items: &[ClipRecord], remove_ids: &[String]) {
+        #[cfg(any(target_os = "macos", test))]
+        self.inner.lock().macos_notices.retire_if(|id| {
+            items.iter().any(|row| row.id == id) || remove_ids.iter().any(|removed| removed == id)
+        });
         self.push_event("clipChanged", clip_changed_delta(items, remove_ids));
     }
 
@@ -3917,6 +3936,8 @@ impl HostState {
                 inner.vv_tab_pending = None;
                 inner.vv_tab_generation = inner.vv_tab_generation.wrapping_add(1);
             }
+            #[cfg(any(target_os = "macos", test))]
+            inner.macos_notices.config_changed(&inner.config, &cfg);
             inner.config = cfg.clone();
             if let Some(global) = global { inner.extras.global = global; }
         }
@@ -5192,6 +5213,8 @@ impl HostState {
                     let mut inner = self.inner.lock();
                     cfg.clip_monitor_on = inner.config.clip_monitor_on;
                     let event = serde_json::to_value(&cfg).map_err(|e| e.to_string())?;
+                    #[cfg(any(target_os = "macos", test))]
+                    inner.macos_notices.config_changed(&inner.config, &cfg);
                     inner.config = cfg;
                     inner.extras.global = extras.global;
                     event
@@ -11614,6 +11637,7 @@ impl HostState {
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn maybe_show_copy_toast(&self, item: &ClipRecord) {
         let (enabled, placement) = {
             let inner = self.inner.lock();
@@ -11820,6 +11844,7 @@ impl HostState {
         );
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn on_clipboard_item_saved(&self, item: &ClipRecord) {
         // 旧配置仍可往返保存，采集后的通知不会把剪贴内容交给外部动作。
         self.maybe_show_copy_toast(item);
@@ -12267,6 +12292,8 @@ impl HostState {
             "setMonitorPaused" => {
                 let on = !value;
                 let mut inner = self.inner.lock();
+                #[cfg(any(target_os = "macos", test))]
+                if !on { inner.macos_notices.reset(); }
                 inner.config.clip_monitor_on = on;
                 inner.monitor_on.store(on, Ordering::Relaxed);
                 #[cfg(all(target_os = "macos", feature = "fusion"))]
@@ -13081,6 +13108,8 @@ impl HostState {
     /// C# `ClipVerbHostLine` start/stop: `_clipDataService.IsMonitorOn` only (no ClipConfig.json).
     fn set_clip_monitor_live(&self, on: bool) {
         let mut inner = self.inner.lock();
+        #[cfg(any(target_os = "macos", test))]
+        if !on { inner.macos_notices.reset(); }
         inner.config.clip_monitor_on = on;
         inner.monitor_on.store(on, Ordering::Relaxed);
         #[cfg(all(target_os = "macos", feature = "fusion"))]
@@ -13279,6 +13308,8 @@ impl HostState {
 
     pub fn handle_clipboard(&self) -> Result<Value, String> {
         self.require_external_effects("collect the system clipboard")?;
+        #[cfg(target_os = "macos")]
+        let notice = self.observe_macos_copy_notice();
         let (data_root, allow, ignore_ws, collect, hidden, expr) = {
             let inner = self.inner.lock();
             let hidden = inner.deferred_hidden.lock().clone();
@@ -13317,6 +13348,9 @@ impl HostState {
         self.trigger_cleanup();
         self.emit_clip_changed(std::slice::from_ref(&saved), &[]);
         self.on_new_clip_added();
+        #[cfg(target_os = "macos")]
+        if let Some(notify) = notice { notify(&saved); }
+        #[cfg(not(target_os = "macos"))]
         self.on_clipboard_item_saved(&saved);
         Ok(json!({ "ok": true, "captured": true, "id": saved.id }))
     }
@@ -17489,11 +17523,13 @@ fn favor_as_clip(item: &FavorRecord) -> Result<ClipRecord, String> {
 }
 
 fn refresh_deferred_hidden(inner: &HostInner) {
-    let ids = inner
+    let ids: HashSet<String> = inner
         .pending_clear
         .as_ref()
         .map(|p| p.ids.iter().cloned().collect())
         .unwrap_or_default();
+    #[cfg(any(target_os = "macos", test))]
+    inner.macos_notices.retire_if(|id| ids.contains(id));
     *inner.deferred_hidden.lock() = ids;
 }
 
@@ -24834,7 +24870,10 @@ mod tests {
         let item = ClipRecord::new_text("monitor callback fixture", "fixture.exe");
         let saved = host.store().lock().persist_capture(&item, false, |_| false).unwrap();
         capture.notify_captured(saved.clone());
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(host.take_toast_push().unwrap()["clipItem"]["id"], saved.id);
+        #[cfg(target_os = "macos")]
+        assert!(host.take_toast_push().is_none());
         assert!(tokio::time::timeout(Duration::from_millis(100),
             crate::quicker_rpc::read_message(&mut peer)).await.is_err());
         assert!(matches!(calls.try_recv(), Err(mpsc::TryRecvError::Empty)));

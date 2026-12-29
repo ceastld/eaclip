@@ -299,7 +299,7 @@ impl Collector {
 
 // Match the payload even when the visible prefix is unchanged. A usage-count
 // update after a copy must not invalidate an otherwise unchanged pinned result.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn clip_revision(item: &ClipRecord) -> Option<[u8; 32]> {
     revision(&(
         &item.id,
@@ -320,7 +320,7 @@ pub(crate) fn clip_revision(item: &ClipRecord) -> Option<[u8; 32]> {
     ))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn revision(item: &impl Serialize) -> Option<[u8; 32]> {
     let mut hash = blake3::Hasher::new();
     serde_json::to_writer(&mut hash, item).ok()?;

@@ -5,11 +5,20 @@
 
 int rustshot_quick_save_install(const uint8_t *root, size_t len);
 int rustshot_quick_save_choose(void);
+int rustshot_save_settings(void);
 
-// UI calls run on the main thread. Capture the folder before any asynchronous
-// rendering so a later preferences change cannot redirect this request.
+// Main-thread UI. Snapshot the entire profile before asynchronous rendering.
+@class RSQOptions;
 BOOL rsqBusy(void);
-NSString *rsqDirectory(void);
+RSQOptions *rsqCurrent(void);
+NSString *rsqQuickTitle(RSQOptions *options, BOOL showPath);
+BOOL rsqKeepHistory(void);
+// Worker only, after the Save As panel's atomic write has succeeded.
+void rsqIndexSaved(NSURL *url, NSData *expected);
 NSButton *rsqRememberOption(NSSavePanel *panel);
 void rsqRememberIfChecked(NSButton *option, NSURL *saved);
-void rsqSavePNG(NSData *png, NSString *directory, void (^completion)(NSURL *, NSString *));
+void rsqSavePNG(NSData *png, RSQOptions *options, void (^completion)(NSURL *, NSString *));
+
+#ifdef RUSTSHOT_SMOKE
+BOOL rsqSettingsSmoke(void);
+#endif

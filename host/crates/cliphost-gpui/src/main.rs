@@ -630,6 +630,7 @@ fn run() -> Result<(), String> {
                 cx.on_system_quit_requested(move || {
                     host.chrome_web_action(&json!({"kind":"mainHostCommand", "command":"exit"}));
                 });
+                cliphost_gpui::macos_notice::install(service.state(), cx);
                 #[cfg(feature = "fusion")]
                 macos_capture_menu::install(handle, service.state(), cx);
                 #[cfg(not(feature = "fusion"))]

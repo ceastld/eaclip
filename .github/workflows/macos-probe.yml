@@ -73,6 +73,13 @@ jobs:
             -framework CoreGraphics -framework CoreFoundation -o "$RUNNER_TEMP/quick-panel"
           "$RUNNER_TEMP/quick-panel"
 
+      - name: Check notification privacy, layout, actions and dismissal offscreen
+        run: |
+          xcrun clang -fobjc-arc -fblocks -DEACLIP_NOTICE_SMOKE \
+            crates/cliphost-gpui/src/macos_notice.m -framework AppKit -framework Foundation \
+            -framework QuartzCore -framework ImageIO -framework CoreGraphics -o "$RUNNER_TEMP/notice"
+          "$RUNNER_TEMP/notice"
+
       - name: Check list paste activation and one-shot ownership without invoking Accessibility
         run: |
           xcrun clang -fobjc-arc -fblocks -DEACLIP_RETURN_SMOKE \
@@ -112,6 +119,7 @@ jobs:
           grep -F 'cropped_annotations_preserve_pixels_without_a_window ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'vision_index_distinguishes_blank_text_and_failed_requests ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'quick_save_keeps_existing_files_and_rejects_unsafe_destinations ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'save_settings_round_trip_templates_legacy_jpeg_and_transparent_png ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'batch_input_checks_count_bytes_and_empty_parts ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'batch_decodes_all_or_nothing_with_a_shared_memory_budget ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'batch_tiles_in_input_order_on_offset_displays ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -273,7 +281,7 @@ jobs:
           launch_test=quicker_action::tests::non_windows_quicker_launch_is_unavailable
           cargo test --locked -p cliphost-core --lib --features fusion -- \
             clip_dedupe::tests:: active_window::tests:: macos_ clipboard_payload::macos::tests:: "$launch_test" \
-            text_actions::tests:: text_actions_ui::tests:: \
+            text_actions::tests:: text_actions_ui::tests:: clipboard::tests::monitor_capture_ \
             favorite_save::tests:: split_lines_only_splits_text_and_honors_cr split_files_requires_multiple_paths history_ocr_ \
             internal_clipboard_drag_allows_tab_change_but_rejects_retired_windows_and_leases \
             favorite_drag_copy_isolated_subgraph_retains_internal_sharing_and_assets \
@@ -292,6 +300,19 @@ jobs:
           grep -F 'macos_list_paste_private_board_only_press_once_after_version_and_final_guards ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_list_paste_private_board_pins_managed_images_and_file_urls ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_list_paste_private_board_respects_plain_and_multi_copy_formats ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_notice_private_opt_in_bounded_receiver_and_replacement ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'monitor_capture_retries_same_snapshot_and_notifies_once_after_success ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'monitor_capture_persistent_failure_reports_error_once_without_success ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'monitor_capture_waits_for_busy_store_and_notifies_after_unlock ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_notice_masking_suppresses_text_and_paths_and_retires_previous_cards ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_notice_expires_on_cancel_pause_reenable_expiry_and_hidden_rows ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_notice_deduplication_binds_real_saved_row_and_full_rich_revision ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_notice_favorite_rechecks_in_transaction_and_preserves_rich_content_once ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_notice_private_board_rechecks_click_version_and_cancellation ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_notice_masks_and_verifies_managed_image_and_pins_batched_files ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_notice_policy_is_bound_before_a_waiting_capture_persists ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_notice_image_batch_uses_one_observation_and_one_fifo_notification ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_notice_favorite_rolls_back_on_file_replacement_before_commit ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_text_action_manager_checks_tokens_and_preserves_unsupported_rules ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_text_action_bounded_replacements_preserve_legacy_syntax ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_text_action_rejects_dynamic_actions_oversized_results_and_parser_leaks ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -398,7 +419,7 @@ jobs:
             macos_destination::tests:: history_ocr::tests:: macos_editor_paste_ macos_list_edit_menu_ macos_hover_ \
             macos_option_drag_ macos_history_drop_ macos_favorite_rasters_ \
             fifo_panel::tests:: macos_settings_ macos_quick_ macos_file_preview_ macos_clear_preference_ gif_budget_ \
-            macos_text_tools_ macos_text_actions_ macos_return_ text_actions::tests:: \
+            macos_text_tools_ macos_text_actions_ macos_return_ macos_notice_ text_actions::tests:: \
             main_window_pages_group_navigation_and_join_search super_menu_navigation_combines_counts_without_changing_config_routes \
             ceabox::tests:: ceabox::localization_tests:: ceabox::streaming_tests:: \
             editor_save_respects_platform_and_capture_shortcuts editor_image_zoom_uses_the_platform_command_key \
@@ -411,6 +432,9 @@ jobs:
           grep -F 'macos_return_menu_limits_files_records_and_plain_text ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_return_menu_only_exposes_available_history_modes ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_return_menu_favorites_keep_copy_first_and_plain_text_conditional ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_notice_mask_and_status_never_expose_a_record_or_hidden_tools ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_notice_commands_reject_replay_and_wrong_completions ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_notice_thumbnails_preserve_alpha_and_bound_the_native_preview ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_text_tools_labels_never_include_payloads_ids_tokens_or_unavailable_rules ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_text_tools_copy_requires_the_last_displayed_preview_exactly_once ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_text_tools_history_requires_one_to_fifty_text_rows ... ok' "$RUNNER_TEMP/mac-actions.txt"

@@ -1,0 +1,728 @@
+// Main-thread AppKit notices. Only a token and an explicit user command go
+// back to the host. No panel reads the pasteboard, loads a file or takes focus.
+#import <AppKit/AppKit.h>
+#import <ImageIO/ImageIO.h>
+#import <QuartzCore/QuartzCore.h>
+#import <dispatch/dispatch.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef void (*ECNoticeEvent)(uint64_t, uint32_t);
+enum { ECDismiss, ECCopy, ECFavorite, ECPin, ECAnnotate, ECHistory };
+typedef enum { ECTopRight, ECBottomRight, ECBottomCenter } ECPlacement;
+
+void ec_notice_close(uint64_t token);
+void ec_notice_close_all(void);
+
+#ifdef EACLIP_NOTICE_SMOKE
+static NSTimeInterval fixtureTime;
+static NSRect fixtureScreen;
+static NSPoint fixtureMouse;
+static NSTimeInterval clockNow(void) { return fixtureTime; }
+static NSPoint pointer(void) { return fixtureMouse; }
+static NSRect screenBounds(void) { return fixtureScreen; }
+#else
+static NSTimeInterval clockNow(void) { return NSProcessInfo.processInfo.systemUptime; }
+static NSPoint pointer(void) { return NSEvent.mouseLocation; }
+
+static NSRect screenBounds(void) {
+    NSPoint point = pointer();
+    NSScreen *screen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+    for (NSScreen *candidate in NSScreen.screens) {
+        if (NSPointInRect(point, candidate.frame)) { screen = candidate; break; }
+    }
+    if (!screen) return NSZeroRect;
+    NSRect bounds = screen.visibleFrame;
+    if (@available(macOS 12.0, *)) {
+        NSEdgeInsets inset = screen.safeAreaInsets;
+        NSRect safe = screen.frame;
+        safe.origin.x += inset.left;
+        safe.origin.y += inset.bottom;
+        safe.size.width -= inset.left + inset.right;
+        safe.size.height -= inset.top + inset.bottom;
+        bounds = NSIntersectionRect(bounds, safe);
+    }
+    return bounds;
+}
+#endif
+
+static BOOL isFlag(id value) {
+    return [value isKindOfClass:NSNumber.class] &&
+        CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID();
+}
+
+static NSString *displayText(NSString *text, NSUInteger limit) {
+    if (![text isKindOfClass:NSString.class]) return @"";
+    if (text.length > limit) {
+        NSRange prefix = [text rangeOfComposedCharacterSequencesForRange:NSMakeRange(0,limit)];
+        text = [[text substringWithRange:prefix] stringByAppendingString:@"…"];
+    }
+    NSString *line = [[text componentsSeparatedByCharactersInSet:NSCharacterSet.controlCharacterSet]
+        componentsJoinedByString:@" "];
+    return [line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
+
+static NSDictionary *readNotice(const uint8_t *bytes, size_t len) {
+    if (!bytes || !len || len > 64 * 1024) return nil;
+    NSData *data = [NSData dataWithBytes:bytes length:len];
+    NSDictionary *model = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    if (![model isKindOfClass:NSDictionary.class]) return nil;
+    for (NSString *key in @[@"english", @"copy", @"image", @"pinnable", @"masked"])
+        if (!isFlag(model[key])) return nil;
+    NSNumber *duration = model[@"durationMs"];
+    if (duration && (![duration isKindOfClass:NSNumber.class] || isFlag(duration) ||
+                     !isfinite(duration.doubleValue))) return nil;
+    if (![model[@"copy"] boolValue] && ![model[@"masked"] boolValue] &&
+        !displayText(model[@"title"],160).length && !displayText(model[@"summary"],600).length) return nil;
+    return model;
+}
+
+// Native controls remain discoverable with VoiceOver and honor the system
+// appearance. Neither a click nor the panel's first mouse promotes it to key.
+@interface ECNoticeButton : NSButton
+@end
+@implementation ECNoticeButton
+- (BOOL)acceptsFirstResponder { return NO; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+- (BOOL)needsPanelToBecomeKey { return NO; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (void)drawRect:(NSRect)dirty {
+    BOOL down = [self.cell isHighlighted];
+    if (self.tag != ECDismiss || down) {
+        NSColor *base = self.tag == ECCopy && self.enabled ? NSColor.controlAccentColor : NSColor.labelColor;
+        [[base colorWithAlphaComponent:down ? .20 : (self.enabled ? .09 : .035)] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:7 yRadius:7] fill];
+    }
+    [super drawRect:dirty];
+}
+@end
+
+@interface ECNoticeSurface : NSView
+@end
+@implementation ECNoticeSurface
+- (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstResponder { return NO; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+- (BOOL)needsPanelToBecomeKey { return NO; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    self.needsDisplay = YES;
+}
+- (void)drawRect:(NSRect)dirty {
+    NSBezierPath *outline = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,.5,.5)
+        xRadius:14 yRadius:14];
+    [NSColor.windowBackgroundColor setFill];
+    [outline fill];
+    [NSColor.separatorColor setStroke];
+    [outline stroke];
+}
+@end
+
+@interface ECNoticePanel : NSPanel
+@property(nonatomic) uint64_t token;
+@property(nonatomic) ECNoticeEvent notify;
+@property(nonatomic) ECPlacement placement;
+@property(nonatomic) NSRect work, position;
+@property(nonatomic) NSTimeInterval lastTick, remaining, deadline;
+@property(nonatomic) BOOL english, busy, succeeded, allowPreview;
+@property(nonatomic,strong) NSTextField *heading, *summary;
+@property(nonatomic,strong) NSImageView *icon;
+@property(nonatomic,strong) NSArray<ECNoticeButton *> *actions;
+- (void)build:(NSDictionary *)model width:(CGFloat)width;
+- (void)retire;
+- (void)selectCommand:(ECNoticeButton *)sender;
+@end
+
+// Oldest first. Each panel keeps its original monitor even if the pointer
+// moves before the next notice. Display and Space changes retire all notices.
+static NSMutableArray<ECNoticePanel *> *stack;
+static NSTimer *ticker;
+
+static ECNoticePanel *findNotice(uint64_t token) {
+    if (token) for (ECNoticePanel *card in stack) if (card.token == token) return card;
+    return nil;
+}
+
+static BOOL expired(ECNoticePanel *card, NSTimeInterval time, NSPoint mouse) {
+    if (time >= card.deadline) return YES;
+    if (!card.busy && !NSPointInRect(mouse, card.position))
+        card.remaining -= MAX(0.,time-card.lastTick);
+    card.lastTick = time;
+    return card.remaining <= 0.;
+}
+
+static ECNoticePanel *liveNotice(uint64_t token) {
+    ECNoticePanel *card = findNotice(token);
+    if (card && expired(card,clockNow(),pointer())) {
+        ec_notice_close(token);
+        return nil;
+    }
+    return card;
+}
+
+static NSImage *symbol(NSString *name, CGFloat size) {
+    NSImage *image = [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
+    return [image imageWithSymbolConfiguration:
+        [NSImageSymbolConfiguration configurationWithPointSize:size weight:NSFontWeightMedium]] ?: image;
+}
+
+static NSTextField *label(NSRect frame, NSString *text, BOOL heading) {
+    NSTextField *field = heading ? [NSTextField labelWithString:text] : [NSTextField wrappingLabelWithString:text];
+    field.frame = frame;
+    field.font = [NSFont systemFontOfSize:heading ? 13 : 12
+        weight:heading ? NSFontWeightSemibold : NSFontWeightRegular];
+    field.textColor = heading ? NSColor.labelColor : NSColor.secondaryLabelColor;
+    field.maximumNumberOfLines = heading ? 1 : 2;
+    field.lineBreakMode = NSLineBreakByTruncatingTail;
+    field.editable = NO;
+    field.selectable = NO;
+    return field;
+}
+
+@implementation ECNoticePanel
+- (BOOL)canBecomeKeyWindow { return NO; }
+- (BOOL)canBecomeMainWindow { return NO; }
+- (void)close {
+    if (self.notify) ec_notice_close(self.token);
+    else [super close];
+}
+
+- (ECNoticeButton *)button:(NSInteger)tag icon:(NSString *)name title:(NSString *)title help:(NSString *)help {
+    ECNoticeButton *button = [[ECNoticeButton alloc] initWithFrame:NSZeroRect];
+    button.tag = tag;
+    button.target = self;
+    button.action = @selector(selectCommand:);
+    [button setButtonType:NSButtonTypeMomentaryPushIn];
+    button.bordered = NO;
+    button.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+    button.title = title;
+    button.image = symbol(name,12);
+    button.imagePosition = !button.image ? NSNoImage : title.length ? NSImageLeft : NSImageOnly;
+    button.contentTintColor = tag == ECCopy ? NSColor.controlAccentColor : NSColor.labelColor;
+    button.toolTip = help;
+    [button setAccessibilityLabel:help];
+    [button setAccessibilityHelp:help];
+    [self.contentView addSubview:button];
+    return button;
+}
+
+- (void)build:(NSDictionary *)model width:(CGFloat)width {
+    self.releasedWhenClosed = NO;
+    self.restorable = NO;
+    self.opaque = NO;
+    self.backgroundColor = NSColor.clearColor;
+    self.hasShadow = YES;
+    self.movable = NO;
+    self.hidesOnDeactivate = NO;
+    self.becomesKeyOnlyIfNeeded = YES;
+    self.excludedFromWindowsMenu = YES;
+    self.level = NSStatusWindowLevel;
+    self.animationBehavior = NSWindowAnimationBehaviorNone;
+    self.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+        NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
+    self.title = @"EaClip";
+    self.contentView = [[ECNoticeSurface alloc] initWithFrame:self.contentView.bounds];
+    self.contentView.autoresizesSubviews = NO;
+
+    NSString *placement = model[@"placement"];
+    self.placement = [placement isEqual:@"bottom-center"] ? ECBottomCenter :
+        [placement isEqual:@"bottom-right"] ? ECBottomRight : ECTopRight;
+    NSTimeInterval duration = [model[@"durationMs"] doubleValue] / 1000.;
+    self.remaining = duration > 0 ? MIN(60.,duration) : 3.2;
+    self.lastTick = clockNow();
+    self.deadline = self.lastTick + 60.;
+    BOOL en = self.english = [model[@"english"] boolValue];
+    BOOL copyCard = [model[@"copy"] boolValue], masked = [model[@"masked"] boolValue];
+    self.allowPreview = copyCard && !masked && [model[@"image"] boolValue];
+    NSString *title = masked ? @"" : displayText(model[@"title"],160);
+    if (!title.length) title = copyCard ? (en ? @"Copied" : @"已复制") : @"EaClip";
+    NSString *detail = masked ? (en ? @"Content hidden" : @"内容已隐藏") :
+        displayText(model[@"summary"],600);
+    NSString *kind = model[@"kind"];
+    BOOL warning = [kind isEqual:@"warning"], error = [kind isEqual:@"error"];
+    NSString *glyph = masked ? @"lock.fill" : copyCard ? (self.allowPreview ? @"photo" : @"doc.on.doc") :
+        error ? @"xmark.circle.fill" : warning ? @"exclamationmark.triangle.fill" :
+        [kind isEqual:@"success"] ? @"checkmark.circle.fill" : @"info.circle.fill";
+
+    NSMutableArray<ECNoticeButton *> *buttons = [NSMutableArray array];
+    if (copyCard) {
+        [buttons addObject:[self button:ECCopy icon:@"doc.on.doc" title:en ? @"Copy" : @"复制"
+            help:en ? @"Copy this item again" : @"再次复制此条内容"]];
+        [buttons addObject:[self button:ECFavorite icon:@"star" title:en ? @"Favorite" : @"收藏"
+            help:en ? @"Save to the root of Favorites" : @"收藏到总目录"]];
+        if (!masked && [model[@"pinnable"] boolValue])
+            [buttons addObject:[self button:ECPin icon:@"pin" title:en ? @"Pin" : @"贴图"
+                help:en ? @"Pin to the desktop" : @"贴到桌面"]];
+        if (self.allowPreview)
+            [buttons addObject:[self button:ECAnnotate icon:@"pencil.tip" title:en ? @"Edit" : @"标注"
+                help:en ? @"Annotate this image" : @"标注图片"]];
+        [buttons addObject:[self button:ECHistory icon:@"clock.arrow.circlepath" title:en ? @"History" : @"历史"
+            help:en ? @"Open clipboard history" : @"打开剪贴板历史"]];
+    }
+    self.actions = buttons;
+    CGFloat totalWidth = 0;
+    for (ECNoticeButton *button in buttons) {
+        CGFloat textWidth = [button.title sizeWithAttributes:@{NSFontAttributeName:button.font}].width;
+        CGFloat w = MIN(width-22, MAX(55,ceil(textWidth)+34));
+        button.frame = NSMakeRect(0,0,w,26);
+        totalWidth += w+6;
+    }
+    CGFloat extra = buttons.count ? MAX(0,floor((width-16-totalWidth)/buttons.count)) : 0;
+    CGFloat x = 11, y = 70;
+    for (ECNoticeButton *button in buttons) {
+        CGFloat w = NSWidth(button.frame)+extra;
+        if (x+w > width-11) { x = 11; y += 31; }
+        button.frame = NSMakeRect(x,y,w,26);
+        x += w+6;
+    }
+    CGFloat height = copyCard ? y+37 : 70;
+    [self setContentSize:NSMakeSize(width,height)];
+    self.icon = [[NSImageView alloc] initWithFrame:
+        self.allowPreview ? NSMakeRect(12,11,48,48) : NSMakeRect(13,13,21,21)];
+    self.icon.image = symbol(glyph,17);
+    self.icon.imageScaling = NSImageScaleProportionallyDown;
+    self.icon.contentTintColor = error ? NSColor.systemRedColor :
+        warning ? NSColor.systemOrangeColor : [kind isEqual:@"success"] ? NSColor.systemGreenColor : NSColor.controlAccentColor;
+    [self.icon setAccessibilityElement:NO];
+    [self.contentView addSubview:self.icon];
+    CGFloat left = self.allowPreview ? 70 : 43;
+    self.heading = label(NSMakeRect(left,10,width-left-38,19),title,YES);
+    self.summary = label(NSMakeRect(left,31,width-left-12,34),detail,NO);
+    [self.contentView addSubview:self.heading];
+    [self.contentView addSubview:self.summary];
+    ECNoticeButton *close = [self button:ECDismiss icon:@"xmark" title:@"" help:en ? @"Dismiss" : @"关闭"];
+    if (!close.image) close.title = @"×";
+    close.frame = NSMakeRect(width-34,5,28,28);
+}
+
+- (void)selectCommand:(ECNoticeButton *)sender {
+    // The callback can close this panel and present another before returning.
+    __attribute__((objc_precise_lifetime)) ECNoticePanel *owner = self;
+    if (!owner.notify || liveNotice(owner.token) != owner || sender.target != owner) return;
+    NSInteger command = sender.tag;
+    if (command == ECDismiss) { ec_notice_close(owner.token); return; }
+    if (owner.busy || owner.succeeded || !sender.enabled || ![owner.actions containsObject:sender] ||
+        command < ECCopy || command > ECHistory) return;
+    owner.busy = YES;
+    for (NSButton *button in owner.actions) button.enabled = NO;
+    owner.summary.textColor = NSColor.secondaryLabelColor;
+    owner.summary.stringValue = owner.english ? @"Working…" : @"正在处理…";
+    owner.notify(owner.token,(uint32_t)command);
+}
+
+- (void)retire {
+    self.notify = NULL;
+    self.token = 0;
+    self.heading.stringValue = @"";
+    self.summary.stringValue = @"";
+    self.icon.image = nil;
+    self.icon.layer.contents = nil;
+    for (NSView *view in self.contentView.subviews) {
+        if ([view isKindOfClass:NSButton.class]) {
+            NSButton *button = (NSButton *)view;
+            button.target = nil;
+            button.action = NULL;
+            button.enabled = NO;
+        }
+    }
+    self.actions = nil;
+    [self orderOut:nil];
+    [super close];
+}
+@end
+
+// Place the newest first, walking away from the chosen edge. Cards using
+// different placements may meet on small displays, so test both axes.
+static NSRect nextFrame(ECNoticePanel *card, NSArray<ECNoticePanel *> *placed) {
+    NSRect area = card.work;
+    NSSize size = card.contentView.bounds.size;
+    BOOL top = card.placement == ECTopRight;
+    CGFloat x = card.placement == ECBottomCenter ? NSMidX(area)-size.width/2 : NSMaxX(area)-size.width;
+    NSRect frame = NSMakeRect(x,top ? NSMaxY(area)-size.height : NSMinY(area),size.width,size.height);
+    for (NSUInteger pass = 0; pass <= placed.count; ++pass) {
+        if (!NSContainsRect(area,frame)) return NSZeroRect;
+        BOOL overlap = NO;
+        for (ECNoticePanel *other in placed) {
+            if (!NSIntersectsRect(frame,NSInsetRect(other.position,-6,-7))) continue;
+            frame.origin.y = top ? NSMinY(other.position)-8-size.height : NSMaxY(other.position)+8;
+            overlap = YES;
+            break;
+        }
+        if (!overlap) return frame;
+    }
+    return NSZeroRect;
+}
+
+static void reflow(NSArray<ECNoticePanel *> *removed) {
+    NSMutableArray<ECNoticePanel *> *retired = [removed mutableCopy];
+    [stack removeObjectsInArray:removed];
+    if (stack.count > 4) {
+        [retired addObject:stack.firstObject];
+        [stack removeObjectAtIndex:0];
+    }
+    NSMutableArray<ECNoticePanel *> *placed = [NSMutableArray array];
+    for (ECNoticePanel *card in stack.reverseObjectEnumerator) {
+        NSRect frame = nextFrame(card,placed);
+        if (NSIsEmptyRect(frame)) { [retired addObject:card]; continue; }
+        card.position = frame;
+        [placed addObject:card];
+    }
+    [stack removeObjectsInArray:retired];
+
+    // Detach every capability before any callback. Rust may synchronously
+    // close another notice, drain the stack, or present a new notice here.
+    NSMutableArray<dispatch_block_t> *callbacks = [NSMutableArray array];
+    for (ECNoticePanel *card in retired) {
+        ECNoticeEvent notify = card.notify;
+        uint64_t token = card.token;
+        [card retire];
+        if (notify) [callbacks addObject:[^{ notify(token,ECDismiss); } copy]];
+    }
+    if (!stack.count) {
+        [ticker invalidate];
+        ticker = nil;
+    }
+#ifndef EACLIP_NOTICE_SMOKE
+    for (ECNoticePanel *card in placed) {
+        if (!card.notify) continue;
+        [card setFrame:card.position display:NO];
+        if (!card.visible) [card orderFrontRegardless];
+    }
+#endif
+    for (dispatch_block_t send in callbacks) send();
+}
+
+void ec_notice_close(uint64_t token) {
+    if (!NSThread.isMainThread) return;
+    ECNoticePanel *card = findNotice(token);
+    if (card) reflow(@[card]);
+}
+
+void ec_notice_close_all(void) {
+    if (NSThread.isMainThread && stack.count) reflow([stack copy]);
+}
+
+static void tick(void) {
+    NSPoint mouse = pointer();
+    NSTimeInterval time = clockNow();
+    NSMutableArray *done = [NSMutableArray array];
+    for (ECNoticePanel *card in stack) {
+        if (expired(card,time,mouse)) [done addObject:card];
+    }
+    if (done.count) reflow(done);
+}
+
+#ifndef EACLIP_NOTICE_SMOKE
+static void observe(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void (^clear)(NSNotification *) = ^(NSNotification *note) { ec_notice_close_all(); };
+        NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
+        for (NSString *name in @[NSWorkspaceWillSleepNotification, NSWorkspaceScreensDidSleepNotification,
+                                 NSWorkspaceSessionDidResignActiveNotification, NSWorkspaceActiveSpaceDidChangeNotification]) {
+            [workspace addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:clear];
+        }
+        for (NSString *name in @[NSApplicationDidChangeScreenParametersNotification, NSApplicationWillTerminateNotification]) {
+            [NSNotificationCenter.defaultCenter addObserverForName:name object:nil
+                queue:NSOperationQueue.mainQueue usingBlock:clear];
+        }
+    });
+    if (!ticker) {
+        ticker = [NSTimer timerWithTimeInterval:.1 repeats:YES block:^(NSTimer *timer) { tick(); }];
+        ticker.tolerance = .025;
+        [NSRunLoop.mainRunLoop addTimer:ticker forMode:NSRunLoopCommonModes];
+    }
+}
+#endif
+
+bool ec_notice_present(uint64_t token, const uint8_t *json, size_t len, ECNoticeEvent event) {
+    if (!NSThread.isMainThread || !token || !event || findNotice(token)) return false;
+    @autoreleasepool {
+        ECNoticePanel *card = nil;
+        @try {
+            NSDictionary *model = readNotice(json,len);
+            if (!model) return false;
+            NSRect work = NSInsetRect(screenBounds(),12,12);
+            if (NSWidth(work) < 220 || NSHeight(work) < 70) return false;
+            CGFloat width = MIN(floor(NSWidth(work)),[model[@"copy"] boolValue] ? 388 : 342);
+            card = [[ECNoticePanel alloc] initWithContentRect:NSMakeRect(0,0,width,70)
+                styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                backing:NSBackingStoreBuffered defer:NO];
+            if (!card) return false;
+            [card build:model width:width];
+            if (NSHeight(card.contentView.bounds) > NSHeight(work)) {
+                [card retire];
+                return false;
+            }
+            card.work = work;
+            card.token = token;
+            card.notify = event;
+            if (!stack) stack = [NSMutableArray array];
+            [stack addObject:card];
+#ifndef EACLIP_NOTICE_SMOKE
+            observe();
+#endif
+            reflow(@[]);
+            return true;
+        } @catch (NSException *error) {
+            if (card) {
+                [stack removeObjectIdenticalTo:card];
+                [card retire];
+            }
+            if (!stack.count) {
+                [ticker invalidate];
+                ticker = nil;
+            }
+            return false;
+        }
+    }
+}
+
+void ec_notice_result(uint64_t token, bool success, const uint8_t *text, size_t len) {
+    if (!NSThread.isMainThread) return;
+    @autoreleasepool {
+        ECNoticePanel *card = liveNotice(token);
+        if (!card.busy) return;
+        card.busy = NO;
+        card.succeeded = success;
+        card.remaining = success ? 2. : 5.;
+        for (NSButton *button in card.actions) button.enabled = !success;
+        NSString *line = text && len && len <= 16384
+            ? [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding] : nil;
+        NSString *message = displayText(line,600);
+        if (!message.length) message = success ? (card.english ? @"Done" : @"操作成功") :
+            (card.english ? @"Try again" : @"操作失败，请重试");
+        card.summary.stringValue = message;
+        card.summary.textColor = success ? NSColor.secondaryLabelColor : NSColor.systemRedColor;
+    }
+}
+
+static NSImage *previewImage(const uint8_t *png, size_t len) {
+    if (!png || len < 24 || len > 512 * 1024 || memcmp(png,"\x89PNG\r\n\x1a\n",8)) return nil;
+    NSData *data = [NSData dataWithBytes:png length:len];
+    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data,NULL);
+    if (!src) return nil;
+    CGImageRef pixels = NULL;
+    CFStringRef type = CGImageSourceGetType(src);
+    if (type && CFEqual(type,CFSTR("public.png")) && CGImageSourceGetCount(src) == 1 &&
+        CGImageSourceGetStatus(src) == kCGImageStatusComplete) {
+        NSDictionary *info = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src,0,NULL));
+        NSUInteger w = [info[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedIntegerValue];
+        NSUInteger h = [info[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedIntegerValue];
+        if (w && h && w <= 256 && h <= 256) {
+            NSDictionary *options = @{(__bridge NSString *)kCGImageSourceShouldCacheImmediately:@YES};
+            pixels = CGImageSourceCreateImageAtIndex(src,0,(__bridge CFDictionaryRef)options);
+            if (pixels && (CGImageGetWidth(pixels) != w || CGImageGetHeight(pixels) != h ||
+                           CGImageSourceGetStatusAtIndex(src,0) != kCGImageStatusComplete)) {
+                CGImageRelease(pixels);
+                pixels = NULL;
+            }
+        }
+    }
+    CFRelease(src);
+    if (!pixels) return nil;
+    NSImage *image = [[NSImage alloc] initWithCGImage:pixels size:NSZeroSize];
+    CGImageRelease(pixels);
+    return image;
+}
+
+void ec_notice_preview(uint64_t token, const uint8_t *png, size_t len) {
+    if (!NSThread.isMainThread) return;
+    @autoreleasepool {
+        ECNoticePanel *card = liveNotice(token);
+        if (!card.allowPreview || card.succeeded) return;
+        NSImage *preview = previewImage(png,len);
+        if (!preview || findNotice(token) != card) return;
+        card.icon.contentTintColor = nil;
+        card.icon.wantsLayer = YES;
+        card.icon.layer.cornerRadius = 7;
+        card.icon.layer.masksToBounds = YES;
+        card.icon.image = preview;
+    }
+}
+
+#ifdef EACLIP_NOTICE_SMOKE
+// A synthetic clock, pointer and displays drive the same controls and expiry
+// paths. No panel is ordered in. All bytes are produced in memory.
+#include <stdio.h>
+#include <stdlib.h>
+#define CHECK(x) do { if (!(x)) { fprintf(stderr,"Notice check failed on line %d\n",__LINE__); return 1; } } while (0)
+static unsigned fired[32][6];
+
+static void fixtureEvent(uint64_t token, uint32_t command) {
+    if (token >= 32 || command > ECHistory) abort();
+    ++fired[token][command];
+    if (command == ECDismiss) {
+        if (findNotice(token) || fired[token][0] > 1) abort();
+        ec_notice_close(token); // synchronous duplicate must not be echoed
+    } else if (token == 5) {
+        ec_notice_close(token);
+    } else if (token == 6) {
+        ec_notice_result(token,true,(const uint8_t *)"Saved",5);
+    }
+}
+
+static BOOL fixture(uint64_t token, NSString *placement, BOOL copyCard, BOOL masked, BOOL english) {
+    // Deliberately include a title, detail and image flag even on private cards.
+    NSData *data = [NSJSONSerialization dataWithJSONObject:@{
+        @"title":@"Private title", @"summary":@"Private summary", @"kind":@"success",
+        @"placement":placement, @"durationMs":@3200, @"english":@(english),
+        @"copy":@(copyCard), @"image":@YES, @"pinnable":@YES, @"masked":@(masked)
+    } options:0 error:NULL];
+    return ec_notice_present(token,data.bytes,data.length,fixtureEvent);
+}
+
+static ECNoticeButton *control(ECNoticePanel *card, NSInteger tag) {
+    for (NSView *view in card.contentView.subviews)
+        if ([view isKindOfClass:ECNoticeButton.class] && view.tag == tag) return (ECNoticeButton *)view;
+    return nil;
+}
+
+static BOOL click(ECNoticePanel *card, NSInteger tag) {
+    ECNoticeButton *button = control(card,tag);
+    return button.enabled && [button sendAction:button.action to:button.target];
+}
+
+static NSBitmapImageRep *bitmap(NSInteger w, NSInteger h) {
+    return [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:w pixelsHigh:h
+        bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
+        bytesPerRow:w*4 bitsPerPixel:32];
+}
+
+static NSData *fixturePNG(NSInteger w) {
+    NSBitmapImageRep *pixels = bitmap(w,3);
+    if (!pixels.bitmapData) return nil;
+    memset(pixels.bitmapData,0xff,pixels.bytesPerRow*pixels.pixelsHigh);
+    return [pixels representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+}
+
+static BOOL paint(ECNoticePanel *card, NSAppearanceName name) {
+    NSView *view = card.contentView;
+    NSBitmapImageRep *pixels = bitmap((NSInteger)NSWidth(view.bounds),(NSInteger)NSHeight(view.bounds));
+    NSGraphicsContext *context = [NSGraphicsContext graphicsContextWithBitmapImageRep:pixels];
+    if (!context) return NO;
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext.currentContext = context;
+    [[NSAppearance appearanceNamed:name] performAsCurrentDrawingAppearance:^{ [view drawRect:view.bounds]; }];
+    [NSGraphicsContext restoreGraphicsState];
+    return YES;
+}
+
+static BOOL fits(ECNoticePanel *card) {
+    if (!NSContainsRect(card.work,card.position)) return NO;
+    for (NSButton *button in card.actions) {
+        if (!NSContainsRect(card.contentView.bounds,button.frame) || !button.toolTip.length ||
+            !button.accessibilityLabel.length || !button.title.length) return NO;
+        for (NSButton *other in card.actions)
+            if (button != other && NSIntersectsRect(button.frame,other.frame)) return NO;
+    }
+    for (ECNoticePanel *other in stack)
+        if (other != card && NSIntersectsRect(other.position,card.position)) return NO;
+    return YES;
+}
+
+int main(void) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        NSWindow *key = NSApp.keyWindow;
+        fixtureScreen = NSMakeRect(-1280,-720,1280,720);
+        fixtureTime = 1.;
+        CHECK(!ec_notice_present(1,NULL,1,fixtureEvent));
+        CHECK(!ec_notice_present(1,(const uint8_t *)"[]",2,fixtureEvent));
+        CHECK(!fixture(0,@"top-right",YES,NO,NO));
+        CHECK(fixture(1,@"top-right",YES,NO,YES));
+        CHECK(!fixture(1,@"bottom-right",YES,NO,NO));
+        ECNoticePanel *card = findNotice(1);
+        CHECK(card.actions.count == 5 && fits(card) && !card.visible);
+        CHECK(!card.canBecomeKeyWindow && !card.canBecomeMainWindow && !card.hidesOnDeactivate);
+        CHECK((card.styleMask & NSWindowStyleMaskNonactivatingPanel) && !card.restorable);
+        CHECK(NSMaxY(card.position) == NSMaxY(card.work) && NSMaxX(card.position) == NSMaxX(card.work));
+        CHECK(paint(card,NSAppearanceNameAqua) && paint(card,NSAppearanceNameDarkAqua));
+        NSData *png = fixturePNG(256), *large = fixturePNG(257);
+        CHECK(png.length && large.length);
+        NSImage *symbolOnly = card.icon.image;
+        ec_notice_preview(1,large.bytes,large.length);
+        ec_notice_preview(1,png.bytes,512*1024+1);
+        ec_notice_preview(2,png.bytes,png.length);
+        CHECK(card.icon.image == symbolOnly);
+        ec_notice_preview(1,png.bytes,png.length);
+        CHECK(card.icon.image && card.icon.image != symbolOnly);
+        ec_notice_result(1,true,NULL,0);
+        CHECK(!card.succeeded);
+        for (NSInteger command = ECCopy; command <= ECHistory; command++) {
+            CHECK(click(card,command) && card.busy && fired[1][command] == 1);
+            [card selectCommand:control(card,command)];
+            CHECK(fired[1][command] == 1 && !click(card,ECCopy) && control(card,0).enabled);
+            ec_notice_result(1,command == ECHistory,NULL,0);
+            CHECK(!card.busy);
+        }
+        CHECK(card.succeeded && !click(card,ECFavorite));
+        fixtureTime += 2.1;
+        tick();
+        CHECK(fired[1][0] == 1 && !card.icon.image && !card.heading.stringValue.length &&
+            !card.summary.stringValue.length && !card.notify && !card.token);
+        ec_notice_preview(1,png.bytes,png.length);
+        CHECK(!card.icon.image);
+
+        CHECK(fixture(2,@"bottom-center",YES,YES,NO));
+        card = findNotice(2);
+        CHECK([card.heading.stringValue isEqual:@"已复制"] && [card.summary.stringValue isEqual:@"内容已隐藏"]);
+        CHECK(card.actions.count == 3 && !control(card,ECPin) && !control(card,ECAnnotate));
+        CHECK(NSMidX(card.position) == NSMidX(card.work) && NSMinY(card.position) == NSMinY(card.work));
+        symbolOnly = card.icon.image;
+        ec_notice_preview(2,png.bytes,png.length);
+        CHECK(card.icon.image == symbolOnly && click(card,ECFavorite) && click(card,ECDismiss));
+        ec_notice_result(2,false,NULL,0);
+        CHECK(fired[2][0] == 1 && !findNotice(2) && !card.summary.stringValue.length);
+
+        CHECK(fixture(3,@"bottom-right",NO,NO,YES));
+        card = findNotice(3);
+        CHECK(!card.actions.count && !click(card,ECCopy));
+        CHECK(NSMinY(card.position) == NSMinY(card.work) && NSMaxX(card.position) == NSMaxX(card.work));
+        fixtureMouse = NSMakePoint(NSMidX(card.position),NSMidY(card.position));
+        fixtureTime += 10.;
+        tick();
+        CHECK(findNotice(3));
+        fixtureMouse = NSZeroPoint;
+        fixtureTime += 3.;
+        tick();
+        CHECK(findNotice(3));
+        fixtureTime += .3;
+        tick();
+        CHECK(fired[3][0] == 1);
+
+        CHECK(fixture(4,@"top-right",YES,NO,NO) && click(findNotice(4),ECCopy));
+        fixtureTime += 4.;
+        tick();
+        CHECK(findNotice(4).busy);
+        fixtureTime += 57.;
+        tick();
+        CHECK(fired[4][0] == 1);
+        CHECK(fixture(5,@"top-right",YES,NO,NO) && click(findNotice(5),ECAnnotate));
+        CHECK(!findNotice(5) && fired[5][0] == 1);
+        CHECK(fixture(6,@"top-right",YES,NO,YES) && click(findNotice(6),ECFavorite));
+        CHECK(findNotice(6).succeeded && [findNotice(6).summary.stringValue isEqual:@"Saved"]);
+        ec_notice_close_all();
+
+        for (uint64_t token = 10; token <= 14; ++token) CHECK(fixture(token,@"top-right",YES,NO,YES));
+        CHECK(stack.count == 4 && fired[10][0] == 1);
+        for (ECNoticePanel *panel in stack) CHECK(fits(panel));
+        NSRect previous = findNotice(14).position;
+        ec_notice_close(14);
+        CHECK(NSEqualRects(findNotice(13).position,previous));
+        fixtureScreen = NSMakeRect(10,10,276,208);
+        CHECK(fixture(15,@"bottom-center",YES,NO,YES) && fits(findNotice(15)));
+        CHECK(fixture(16,@"top-right",NO,NO,NO) && fits(findNotice(16)));
+        CHECK(fired[15][0] == 1 && findNotice(13));
+        ec_notice_close_all();
+        ec_notice_close_all();
+        for (unsigned i = 10; i <= 16; ++i) CHECK(fired[i][0] == 1);
+        CHECK(!stack.count && !ticker && NSApp.keyWindow == key);
+        puts("EaClip notice view and lifetime checks passed");
+        return 0;
+    }
+}
+#endif

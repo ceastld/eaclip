@@ -1890,6 +1890,8 @@ impl ClipboardPreview {
             editor.update(cx, |editor, cx| editor.set_leave_locked(true, cx));
         }
         self.exit_pending = true;
+        #[cfg(target_os = "macos")]
+        crate::macos_notice::set_exit_pending(true);
         crate::filters::set_filter_tab_exit_pending(true);
         if let Some(actions) = &self.history_actions {
             actions.update(cx, |actions, cx| actions.set_exit_pending(true, cx));
@@ -2030,6 +2032,8 @@ impl ClipboardPreview {
                         log::warn!(target: "cliphost_gpui::lifecycle", "Accepted writes drained; quitting GPUI");
                         cx.quit();
                     } else {
+                        #[cfg(target_os = "macos")]
+                        crate::macos_notice::set_exit_pending(false);
                         crate::filters::set_filter_tab_exit_pending(false);
                         if let Some((editor, _)) = &this.tag_editor {
                             editor.update(cx, |editor, cx| editor.set_leave_locked(false, cx));
@@ -3101,6 +3105,13 @@ impl ClipboardPreview {
                 }
             }
             ChromeCommand::ShowToast => {
+                #[cfg(target_os = "macos")]
+                if host.prepare_chrome_task(task) {
+                    if let Some(message) = host.take_toast_push() {
+                        crate::macos_notice::show_status(&message);
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
                 cx.defer_in(window, move |this, _, cx| {
                     if !host.prepare_chrome_task(task) {
                         return;
@@ -3116,6 +3127,9 @@ impl ClipboardPreview {
                 });
             }
             ChromeCommand::HideToast => {
+                #[cfg(target_os = "macos")]
+                crate::macos_notice::hide_status();
+                #[cfg(not(target_os = "macos"))]
                 if let Some(toast) = self.toast {
                     CopyToastOverlay::hide(toast, cx);
                 }

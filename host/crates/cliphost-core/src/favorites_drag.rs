@@ -340,13 +340,29 @@ fn insert_members(
     Ok(members)
 }
 
-struct PreparedAssets {
+pub(super) struct PreparedAssets {
     paths: Vec<PathBuf>,
     committed: bool,
     #[cfg(not(target_os = "macos"))]
     isolated_core: bool,
 }
 impl PreparedAssets {
+    // The Mac notice prepares the same checked image copies as a history
+    // drag, outside the store lock. Drop rolls them back on cancellation.
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn notice(clip: &ClipRecord, library: &Path) -> Result<(FavorRecord, Self), String> {
+        let mut assets = Self::new(false);
+        let mut item = FavorRecord::from_clip(clip, None);
+        let digest = (clip.kind == ClipKind::ImageClipItem).then_some(clip.content_hash.as_str());
+        retain_assets(&mut item, library, &mut assets, digest)?;
+        Ok((item, assets))
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn commit_notice(mut self) {
+        self.committed = true;
+    }
+
     fn new(_isolated_core: bool) -> Self {
         Self {
             paths: Vec::new(),

@@ -2,7 +2,6 @@
 // crosses to the worker, after the original running application is frontmost.
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
-#import <QuartzCore/CALayer.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -200,53 +199,8 @@ void *ec_return_take(uint64_t token) {
     return ec_return_stage(token) == ECArrived ? handoff(token) : NULL;
 }
 
-// GPUI's toast placement currently requires a Windows handle. Report a
-// failed attempt without making the list or an alert the key window.
-static NSPanel *notice;
-static NSPanel *errorPanel(NSString *message) {
-    NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,370,88)
-        styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
-        backing:NSBackingStoreBuffered defer:NO];
-    panel.hidesOnDeactivate = NO;
-    panel.ignoresMouseEvents = YES;
-    panel.restorable = NO;
-    panel.releasedWhenClosed = NO;
-    panel.level = NSFloatingWindowLevel;
-    panel.hasShadow = YES;
-    panel.opaque = NO;
-    panel.backgroundColor = NSColor.clearColor;
-    NSVisualEffectView *view = [[NSVisualEffectView alloc] initWithFrame:panel.contentView.bounds];
-    view.material = NSVisualEffectMaterialPopover;
-    view.state = NSVisualEffectStateActive;
-    view.wantsLayer = YES;
-    view.layer.cornerRadius = 12;
-    view.layer.masksToBounds = YES;
-    NSTextField *text = [NSTextField wrappingLabelWithString:message];
-    text.frame = NSInsetRect(view.bounds,15,10);
-    text.font = [NSFont systemFontOfSize:13];
-    [view addSubview:text];
-    panel.contentView = view;
-    return panel;
-}
-
-void ec_return_error(uint64_t token, const uint8_t *bytes, size_t len) {
-    if (!NSThread.isMainThread || token != serial || !bytes || !len || len > 4096) return;
-    @autoreleasepool {
-        @try {
-            NSString *message = [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding];
-            NSScreen *screen = NSScreen.mainScreen;
-            if (!message.length || !screen) return;
-            [notice orderOut:nil];
-            NSPanel *panel = errorPanel(message);
-            notice = panel;
-            NSRect area = screen.visibleFrame;
-            [panel setFrameOrigin:NSMakePoint(NSMidX(area)-NSWidth(panel.frame)/2,NSMinY(area)+46)];
-            [panel orderFrontRegardless];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5*NSEC_PER_SEC),dispatch_get_main_queue(),^{
-                if (notice == panel) { [panel orderOut:nil]; notice = nil; }
-            });
-        } @catch (NSException *exception) {}
-    }
+bool ec_return_latest(uint64_t token) {
+    return NSThread.isMainThread && token && token == serial;
 }
 
 #ifdef EACLIP_RETURN_SMOKE
@@ -293,10 +247,8 @@ int main(void) {
         REQUIRE(cancelled == 12 && cancellations == 2 && releases == 1);
         eaclip_queue_release(&receiver);
         REQUIRE(releases == 2);
-        [NSApplication sharedApplication];
-        NSPanel *panel = errorPanel(@"回贴未完成\n目标已变化。");
-        REQUIRE(panel && !panel.visible && panel.ignoresMouseEvents && !panel.hidesOnDeactivate &&
-            (panel.styleMask & NSWindowStyleMaskNonactivatingPanel) && !panel.restorable);
+        serial = 12;
+        REQUIRE(ec_return_latest(12) && !ec_return_latest(11) && !ec_return_latest(0));
         return 0;
     }
 }

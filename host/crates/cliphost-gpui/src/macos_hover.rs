@@ -305,6 +305,13 @@ fn valid_size((w, h): (u32, u32)) -> bool {
 /// hover view stores BGRA, while the PNG encoder consumes RGBA.
 #[cfg(any(feature = "fusion", test))]
 pub(crate) fn quick_thumbnail(bytes: Vec<u8>) -> Option<Vec<u8>> {
+    thumbnail_png(bytes, 640, 3 * 1024 * 1024)
+}
+
+pub(crate) fn thumbnail_png(bytes: Vec<u8>, edge: u32, limit: usize) -> Option<Vec<u8>> {
+    if edge == 0 || limit == 0 {
+        return None;
+    }
     let Preview::Image(mut frames, ..) = decode_preview(bytes, true, true)? else {
         return None;
     };
@@ -313,14 +320,14 @@ pub(crate) fn quick_thumbnail(bytes: Vec<u8>) -> Option<Vec<u8>> {
         pixel.swap(0, 2);
     }
     let image = image::DynamicImage::ImageRgba8(raster);
-    let image = if image.width().max(image.height()) > 640 {
-        image.thumbnail(640, 640)
+    let image = if image.width().max(image.height()) > edge {
+        image.thumbnail(edge, edge)
     } else {
         image
     };
     let mut output = Cursor::new(Vec::new());
     image.write_to(&mut output, image::ImageFormat::Png).ok()?;
-    (output.get_ref().len() <= 3 * 1024 * 1024).then(|| output.into_inner())
+    (output.get_ref().len() <= limit).then(|| output.into_inner())
 }
 
 fn oriented(

@@ -3,7 +3,14 @@ use std::{env, fs, path::PathBuf};
 fn main() {
     #[cfg(target_os = "macos")]
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        let mut sources = vec!["src/macos_editor_paste.m", "src/macos_ceabox.m"];
+        let mut sources = vec![
+            "src/macos_editor_paste.m",
+            "src/macos_ceabox.m",
+            "src/macos_notice.m",
+        ];
+        for framework in ["Foundation", "ImageIO", "CoreGraphics", "QuartzCore"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
         if env::var_os("CARGO_FEATURE_FUSION").is_some() {
             sources.extend([
                 "src/macos_status.m",
@@ -17,8 +24,6 @@ fn main() {
             ]);
             println!("cargo:rustc-link-lib=framework=Carbon");
             println!("cargo:rustc-link-lib=framework=ApplicationServices");
-            println!("cargo:rustc-link-lib=framework=ImageIO");
-            println!("cargo:rustc-link-lib=framework=CoreGraphics");
             println!("cargo:rustc-link-lib=framework=CoreFoundation");
             println!("cargo:rerun-if-changed=src/macos_quick_panel.h");
             println!("cargo:rerun-if-changed=src/macos_quick.h");

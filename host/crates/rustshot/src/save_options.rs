@@ -1,6 +1,8 @@
 //! 保存格式与文件名的纯模型；默认 PNG 保留透明通道，编码器由 export 负责。
 use crate::Result;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 
 pub(crate) const DATE_FORMATS: [&str; 6] = [
     "yyyyMMdd",
@@ -11,6 +13,7 @@ pub(crate) const DATE_FORMATS: [&str; 6] = [
     "MMdd",
 ];
 /// 未保存过规则时按界面语言给出默认模板；已保存的模板保持原样。
+#[cfg(windows)]
 pub(crate) fn default_template() -> &'static str {
     tr!(
         "截图_{date}_{time}_{width}x{height}",
@@ -38,6 +41,7 @@ impl SaveFormat {
             Self::Webp => "webp",
         }
     }
+    #[cfg(windows)]
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Png => "PNG",
@@ -58,6 +62,7 @@ impl SaveFormat {
             _ => None,
         }
     }
+    #[cfg(windows)]
     pub(crate) fn id(self) -> &'static str {
         match self {
             Self::Jpeg => "jpeg",
@@ -66,6 +71,7 @@ impl SaveFormat {
     }
 }
 
+#[cfg(windows)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PngCompression {
     #[default]
@@ -73,6 +79,7 @@ pub(crate) enum PngCompression {
     Balanced,
     Small,
 }
+#[cfg(windows)]
 impl PngCompression {
     pub(crate) fn id(self) -> &'static str {
         match self {
@@ -91,6 +98,7 @@ impl PngCompression {
     }
 }
 
+#[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SaveEncoding {
     pub format: SaveFormat,
@@ -98,6 +106,7 @@ pub(crate) struct SaveEncoding {
     pub png_compression: PngCompression,
     pub webp: crate::image_webp_encode::WebpEncoding,
 }
+#[cfg(windows)]
 impl Default for SaveEncoding {
     fn default() -> Self {
         Self {
@@ -108,6 +117,7 @@ impl Default for SaveEncoding {
         }
     }
 }
+#[cfg(windows)]
 impl SaveEncoding {
     pub(crate) fn validate(self) -> Result<()> {
         if !(1..=100).contains(&self.jpeg_quality) {
@@ -118,6 +128,7 @@ impl SaveEncoding {
     }
 }
 
+#[cfg(windows)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SaveConfig {
     pub directory: PathBuf,
@@ -125,6 +136,7 @@ pub(crate) struct SaveConfig {
     pub filename_template: String,
     pub date_format: String,
 }
+#[cfg(windows)]
 impl Default for SaveConfig {
     fn default() -> Self {
         Self {
@@ -135,6 +147,7 @@ impl Default for SaveConfig {
         }
     }
 }
+#[cfg(windows)]
 impl SaveConfig {
     pub(crate) fn validate(&self) -> Result<()> {
         validate_directory(&self.directory)?;
@@ -158,8 +171,31 @@ impl SaveConfig {
         height: u32,
         moment: SaveMoment,
     ) -> Result<String> {
+        FilenameTemplate {
+            filename_template: &self.filename_template,
+            date_format: &self.date_format,
+            format: self.encoding.format,
+        }
+        .suggested_stem_at(width, height, moment)
+    }
+}
+
+/// Both platforms expand the same tokens and apply the same file name checks.
+pub(crate) struct FilenameTemplate<'a> {
+    pub filename_template: &'a str,
+    pub date_format: &'a str,
+    pub format: SaveFormat,
+}
+
+impl FilenameTemplate<'_> {
+    pub(crate) fn suggested_stem_at(
+        &self,
+        width: u32,
+        height: u32,
+        moment: SaveMoment,
+    ) -> Result<String> {
         moment.validate()?;
-        if !DATE_FORMATS.contains(&self.date_format.as_str()) {
+        if !DATE_FORMATS.contains(&self.date_format) {
             return Err(tr!(
                 "日期格式应选择支持的日期预设",
                 "Choose a supported date preset"
@@ -210,7 +246,7 @@ impl SaveConfig {
                 }
                 let folded = token.to_ascii_lowercase();
                 match folded.as_str() {
-                    "date" => rendered.push_str(&moment.format(&self.date_format)?),
+                    "date" => rendered.push_str(&moment.format(self.date_format)?),
                     "time" => rendered.push_str(&moment.format("HHmmssfff")?),
                     "width" => rendered.push_str(&width.to_string()),
                     "height" => rendered.push_str(&height.to_string()),
@@ -238,11 +274,12 @@ impl SaveConfig {
             .map(|ch| if invalid_name_char(ch) { '_' } else { ch })
             .collect();
         let stem = stem.trim().trim_end_matches(['.', ' ']).to_string();
-        file_name(&stem, self.encoding.format)?;
+        file_name(&stem, self.format)?;
         Ok(stem)
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn validate_directory(directory: &Path) -> Result<()> {
     let text = directory.to_str().ok_or(tr!(
         "保存目录必须是有效的 Unicode 路径",
@@ -314,6 +351,7 @@ fn reserved_name(name: &str) -> bool {
 }
 
 /// 无时区依赖的本地时刻值；固定字段便于验证模板，不读取桌面或剪贴板。
+#[cfg_attr(target_os = "macos", repr(C))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SaveMoment {
     pub year: u16,
@@ -325,6 +363,7 @@ pub(crate) struct SaveMoment {
     pub millisecond: u16,
 }
 impl SaveMoment {
+    #[cfg(windows)]
     pub(crate) const EXAMPLE: Self = Self {
         year: 2026,
         month: 9,
@@ -334,6 +373,7 @@ impl SaveMoment {
         second: 22,
         millisecond: 123,
     };
+    #[cfg(windows)]
     pub(crate) fn now() -> Self {
         let time = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
         Self {
@@ -563,7 +603,7 @@ impl SaveMoment {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     #[test]

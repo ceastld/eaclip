@@ -1,7 +1,7 @@
 //! One pasteboard item maps to one history image. Never unpack an image
 //! through file URLs or hand out paths before the whole copy has passed.
 use super::super::{
-    image_identity_preparation, CaptureHub, ClipImageDirs, NewItemNotification,
+    image_identity_preparation, CaptureHub, CaptureNotifications, ClipImageDirs,
     MONITORED_CAPTURE_SAVE_ATTEMPTS, MONITORED_CAPTURE_SAVE_RETRY_DELAY,
 };
 use crate::{
@@ -201,7 +201,7 @@ impl ImageBatch {
         hub: &CaptureHub,
         allow_duplicate: bool,
         hidden: &HashSet<String>,
-        notification: Option<NewItemNotification>,
+        notification: CaptureNotifications,
         current: impl Fn() -> bool,
         allowed: impl Fn(&[String]) -> bool,
     ) {
@@ -213,12 +213,7 @@ impl ImageBatch {
                 Ok(Some(saved)) => {
                     drop(self);
                     hub.push("clipChanged", clip_changed_delta(&saved, &[]));
-                    if let Some(notify) = notification {
-                        notify();
-                    }
-                    for item in saved {
-                        hub.notify_captured(item);
-                    }
+                    notification.deliver(hub, saved);
                     return;
                 }
                 Ok(None) => return,
