@@ -112,7 +112,7 @@ pub(crate) fn favorite_hover_plan(item: &FavorItemDto) -> crate::hover::RowHover
 pub enum FavoritesEvent {
     Edit(String),
     #[cfg(all(target_os = "macos", feature = "fusion"))]
-    MacPinSelected(bool),
+    MacImageOrPin(rustshot::macos_pin::ItemAction),
     RecognizeImage(String, cliphost_core::host::NativeClipboardActionRequest),
     /// Empty means the existing home panel; a folder id navigates that panel.
     OpenPanel(String),
@@ -266,6 +266,7 @@ pub(crate) fn favorite_resource_projection(item: &FavorItemDto) -> Option<Conten
     Some(ContentProjection::Mixed(parts))
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn load_favorite_resources(
     host: &HostState,
     item: &FavorItemDto,
@@ -290,10 +291,35 @@ pub(crate) fn load_favorite_resources(
     resources
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn favorite_bitmap_resources(host: &HostState, id: &str, height: u32) -> ContentResources {
     let mut resources = ContentResources::default();
     let bitmap = host.favor_image_bytes(id).ok()
         .and_then(|(bytes, _)| native_content::display_bitmap(&bytes, height));
+    resources.images.insert(PRIMARY_IMAGE_RESOURCE.into(), bitmap);
+    resources.limit_retained_bytes(native_content::CONTENT_RESOURCE_BUDGET_BYTES);
+    resources
+}
+
+// A Mac file favorite is a path reference. Merely painting its row must not
+// open that path, inspect rich text attachments or fetch a remote icon.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_favorite_raster_id(item: &FavorItemDto) -> Option<&str> {
+    (!item.is_folder && category(item) == Category::Image && !item.id.is_empty())
+        .then_some(item.id.as_str())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn load_macos_favorite_bitmap(
+    host: &HostState,
+    item: &FavorItemDto,
+    request: &cliphost_core::host::NativeClipboardActionRequest,
+    height: u32,
+) -> ContentResources {
+    let mut resources = ContentResources::default();
+    let bitmap = macos_favorite_raster_id(item)
+        .and_then(|id| host.macos_rustshot_item(id, true, true, request).ok())
+        .and_then(|bytes| native_content::display_bitmap(&bytes, height));
     resources.images.insert(PRIMARY_IMAGE_RESOURCE.into(), bitmap);
     resources.limit_retained_bytes(native_content::CONTENT_RESOURCE_BUDGET_BYTES);
     resources
@@ -815,6 +841,19 @@ impl NativeFavoritesView {
     #[cfg(target_os = "macos")]
     pub(crate) fn clear_macos_hover(&self) {
         self.macos_hover.clear();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn macos_hover_current(
+        &self, id: &str, index: usize, generation: u64, session: u64, image: bool, cx: &gpui::App,
+    ) -> bool {
+        self.active && self.native_owner_enabled && !self.loading && !self.blocks_external_navigation()
+            && !self.display_panel && self.menu_lease.is_none() && !self.scrollbar_drag_active()
+            && !self.native_dragging && !self.is_composing(cx)
+            && self.generation == generation && self.native_session == session
+            && (!image || !self.image_hover_disabled)
+            && self.visible.get(index).is_some_and(|item| item.id == id && !item.is_folder
+                && (category(item) == Category::Image) == image)
     }
 
     fn cancel_native_hover(&mut self) {
@@ -1430,6 +1469,15 @@ impl NativeFavoritesView {
     pub fn resume(&mut self, cx: &mut Context<Self>) {
         self.active = true;
         self.refresh_raishot(cx);
+        // Hovering the tab already started a load in set_route. The visibility
+        // tick is not a store change: do not discard that result or debounce a
+        // second time while the user is waiting to release the drag.
+        #[cfg(target_os = "macos")]
+        if self.loading && self.drag_ui.history_handoff.is_some() && cx.has_active_drag()
+            && self.refresh_request_scope.as_ref() == Some(&self.favorite_scope())
+        {
+            return;
+        }
         self.refresh(cx);
     }
 
@@ -1550,6 +1598,9 @@ impl NativeFavoritesView {
     /// is a pure cache consumer, and retiring a page keeps physical reservations
     /// occupied until its detached workers finish (four across page changes).
     fn maintain_content_resources(&mut self, cx: &mut Context<Self>) {
+        // Do not change row heights beneath the drag insertion marker.
+        #[cfg(target_os = "macos")]
+        if cx.has_active_drag() || self.drag_ui.active() { return; }
         let image_height = self.appearance.image_max_height_px.clamp(1, 640) as u32;
         if self.content_image_height != image_height {
             // Rasters are sized for the old setting; reload them at the new one.
@@ -1602,6 +1653,12 @@ impl NativeFavoritesView {
             .collect();
         self.content_cache.set_visible_items(rows.iter().map(|(item, _)| item.id.as_str()));
         for (item, projection) in rows {
+            #[cfg(target_os = "macos")]
+            let request = {
+                if macos_favorite_raster_id(&item).is_none() { continue; }
+                let Ok(request) = self.host.capture_native_clipboard_action(None) else { break; };
+                request
+            };
             let Some(ticket) = self.content_cache.reserve(
                 generation,
                 &item.id,
@@ -1613,12 +1670,18 @@ impl NativeFavoritesView {
             };
             let host = self.host.clone();
             let worker_item = item.clone();
+            #[cfg(not(target_os = "macos"))]
             let worker_foreground = foreground.clone();
+            #[cfg(target_os = "macos")]
+            let worker_request = request.clone();
             let reply_foreground = foreground.clone();
             cx.spawn(async move |this, cx| {
                 let resources = cx
                     .background_executor()
                     .spawn(async move {
+                        #[cfg(target_os = "macos")]
+                        return load_macos_favorite_bitmap(&host, &worker_item, &worker_request, image_height);
+                        #[cfg(not(target_os = "macos"))]
                         load_favorite_resources(&host, &worker_item, &worker_foreground, image_height)
                     })
                     .await;
@@ -1634,6 +1697,10 @@ impl NativeFavoritesView {
                             .and_then(favorite_resource_projection)
                             .as_ref()
                             == Some(&projection);
+                    #[cfg(target_os = "macos")]
+                    let current = current && this.native_owner_enabled && !cx.has_active_drag()
+                        && !this.drag_ui.active()
+                        && this.host.is_native_clipboard_action_current(&request);
                     let size = resources.images.values().flatten().next()
                         .map(|image| (image.width, image.height));
                     // A placeholder that already reserved this exact size keeps
@@ -1675,6 +1742,12 @@ impl NativeFavoritesView {
     /// Existing host navigation uses /favorites?draftId=...&focusSearch=1.
     /// folderId/parentId select a real folder without manufacturing a new root.
     pub fn set_route(&mut self, route: &str, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        {
+            // A deliberate hover switch hands off the gesture after set_route.
+            // A later independent navigation may not inherit it.
+            self.drag_ui.history_handoff = None;
+        }
         self.cancel_scrollbar_drags();
         self.leave_sidebar(cx);
         self.active = true;
@@ -1752,6 +1825,8 @@ impl NativeFavoritesView {
     /// Called on owner hide, tab departure or window replacement. Results may
     /// finish on workers, but no old search/dialog/menu can reappear afterward.
     pub fn suspend(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        { self.drag_ui.history_handoff = None; }
         self.cancel_content_drag(cx);
         self.save_view_memory(cx);
         self.active = false;
@@ -1923,6 +1998,10 @@ impl NativeFavoritesView {
     }
 
     fn blur_search_from_pointer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if self.macos_hover.over_preview(window) {
+            return;
+        }
         if self.dialog.is_some()
             || !self.search.read(cx).focus_handle().is_focused(window)
             || self.search.read(cx).is_composing()
@@ -3638,7 +3717,7 @@ impl NativeFavoritesView {
             (projection.total_entries == 1 && projection.entries.len() == 1)
                 .then(|| &projection.entries[0])
                 .filter(|entry| {
-                    entry.is_image
+                    !cfg!(target_os = "macos") && entry.is_image
                         && !resources
                             .paths
                             .get(&entry.path)
@@ -3993,7 +4072,8 @@ impl NativeFavoritesView {
         let row = row.when(self.active && !self.loading && !self.blocks_external_navigation()
             && !self.display_panel && self.menu_lease.is_none() && !self.scrollbar_drag_active()
             && !self.native_dragging && !self.is_composing(cx), |row| {
-            row.children(self.macos_hover.favorite(self.host.clone(), &item,
+            row.children(self.macos_hover.favorite(self.host.clone(),
+                crate::view::macos_hover::Page::Favorites(hover_owner.clone()), &item,
                 (index, generation, hover_session), !self.image_hover_disabled, theme))
         });
         let row = row
@@ -4036,7 +4116,7 @@ impl NativeFavoritesView {
                 let drag = event.dragged_item().downcast_ref::<ContentDrag>().expect("content drag");
                 let offset = f32::from(event.event.position.y - event.bounds.top());
                 let target = this.drag_target_for_row(&target_path, is_folder, offset, f32::from(event.bounds.size.height), first_child.as_deref());
-                this.hover_content_target(drag, target_path.clone(), target, false, event.event.modifiers.control, cx);
+                this.hover_content_target(drag, target_path.clone(), target, false, favorite_drag::copy_requested(&event.event.modifiers), cx);
                 this.offer_content_target(drag, event.bounds, window);
             }))
             .on_drop(cx.listener(move |this, drag: &ContentDrag, window, cx| {
@@ -4111,7 +4191,9 @@ impl NativeFavoritesView {
             }))
             .when(!self.tree.drag_revision.is_empty(), |row| {
                 row.on_drag(drag, move |drag: &ContentDrag, _, window, cx| {
-                    let _ = drag_owner.update(cx, |this, cx| this.begin_content_drag(drag, cx));
+                    if drag_owner.update(cx, |this, cx| this.begin_content_drag(drag, cx)).is_err() {
+                        drag.cancel();
+                    }
                     favorite_drag::activate_drag(drag, window, cx);
                     cx.new(|_| drag.clone())
                 })
@@ -4215,7 +4297,13 @@ impl NativeFavoritesView {
                         {cliphost_core::trf!("{} 项", "{} items", count)}
                     </div>
                 }
-                    .when(self.loading && !self.background_refresh, |e| e.child(tr(" · 更新中…", " · Updating…")))
+                    .when(self.loading && (!self.background_refresh || (cfg!(target_os = "macos") && cx.has_active_drag())), |e| {
+                        if cfg!(target_os = "macos") && cx.has_active_drag() {
+                            e.child(tr(" · 请等待收藏夹加载完成再松手", " · Wait for folders to load before dropping"))
+                        } else {
+                            e.child(tr(" · 更新中…", " · Updating…"))
+                        }
+                    })
                     .when(cfg!(target_os = "macos") && !self.loading && count > 0, |e| {
                         e.child(tr(" · 回车复制，⌘V 粘贴", " · Return to copy, ⌘V to paste"))
                     }),
@@ -4655,7 +4743,7 @@ impl Render for NativeFavoritesView {
                     .on_drag_move(cx.listener(|this, event: &gpui::DragMoveEvent<ContentDrag>, window, cx| {
                         if !event.bounds.contains(&event.event.position) { return; }
                         let drag = event.dragged_item().downcast_ref::<ContentDrag>().expect("content drag");
-                        this.hover_content_target(drag, Vec::new(), Some(DropTarget { parent_id: None, anchor_id: None, placement: Placement::Into }), true, event.event.modifiers.control, cx);
+                        this.hover_content_target(drag, Vec::new(), Some(DropTarget { parent_id: None, anchor_id: None, placement: Placement::Into }), true, favorite_drag::copy_requested(&event.event.modifiers), cx);
                         this.offer_content_target(drag, event.bounds, window);
                     }))
                     .on_drop(cx.listener(|this, drag: &ContentDrag, window, cx| {
@@ -4708,7 +4796,9 @@ impl Render for NativeFavoritesView {
                         })
                     })
                     .on_drag(drag, move |drag: &ContentDrag, _, window, cx| {
-                        let _ = drag_owner.update(cx, |this, cx| this.begin_content_drag(drag, cx));
+                        if drag_owner.update(cx, |this, cx| this.begin_content_drag(drag, cx)).is_err() {
+                            drag.cancel();
+                        }
                         favorite_drag::activate_drag(drag, window, cx);
                         cx.new(|_| drag.clone())
                     })
@@ -4717,7 +4807,7 @@ impl Render for NativeFavoritesView {
                         let drag = event.dragged_item().downcast_ref::<ContentDrag>().expect("content drag");
                         let offset = f32::from(event.event.position.y - event.bounds.top());
                         let target = this.drag_target_for_row(&target_path, true, offset, f32::from(event.bounds.size.height), first_child.as_deref());
-                        this.hover_content_target(drag, target_path.clone(), target, true, event.event.modifiers.control, cx);
+                        this.hover_content_target(drag, target_path.clone(), target, true, favorite_drag::copy_requested(&event.event.modifiers), cx);
                         this.offer_content_target(drag, event.bounds, window);
                     }))
                     .on_drop(cx.listener(move |this, drag: &ContentDrag, window, cx| {
@@ -4862,7 +4952,7 @@ impl Render for NativeFavoritesView {
                     .on_drag_move(cx.listener(move |this, event: &gpui::DragMoveEvent<ContentDrag>, window, cx| {
                         if !event.bounds.contains(&event.event.position) { return; }
                         let drag = event.dragged_item().downcast_ref::<ContentDrag>().expect("content drag");
-                        this.hover_content_target(drag, target_parent.clone(), Some(DropTarget { parent_id: target_parent.last().cloned(), anchor_id: None, placement: Placement::Into }), false, event.event.modifiers.control, cx);
+                        this.hover_content_target(drag, target_parent.clone(), Some(DropTarget { parent_id: target_parent.last().cloned(), anchor_id: None, placement: Placement::Into }), false, favorite_drag::copy_requested(&event.event.modifiers), cx);
                         this.offer_content_target(drag, event.bounds, window);
                     }))
                     .on_drop(cx.listener(move |this, drag: &ContentDrag, window, cx| {
@@ -4936,7 +5026,7 @@ impl Render for NativeFavoritesView {
                                 if !event.bounds.contains(&event.event.position) { return; }
                                 let drag = event.dragged_item().downcast_ref::<ContentDrag>().expect("content drag");
                                 let scope = this.scope_path();
-                                if this.query.is_empty() || !scope.is_empty() { this.hover_content_background(drag, scope, event.event.modifiers.control); }
+                                if this.query.is_empty() || !scope.is_empty() { this.hover_content_background(drag, scope, favorite_drag::copy_requested(&event.event.modifiers)); }
                                 this.offer_content_target(drag, event.bounds, window);
                             }))
                             .on_drop(cx.listener(|this, drag: &ContentDrag, window, cx| {
@@ -4953,7 +5043,7 @@ impl Render for NativeFavoritesView {
                                         if !event.bounds.contains(&event.event.position) { return; }
                                         let drag = event.dragged_item().downcast_ref::<ContentDrag>().expect("content drag");
                                         let scope = this.scope_path();
-                                        if this.query.is_empty() || !scope.is_empty() { this.hover_content_background(drag, scope, event.event.modifiers.control); }
+                                        if this.query.is_empty() || !scope.is_empty() { this.hover_content_background(drag, scope, favorite_drag::copy_requested(&event.event.modifiers)); }
                                         this.offer_content_target(drag, event.bounds, window);
                                         this.drag_auto_scroll(drag, &event.event, event.bounds, false, cx);
                                     }))
@@ -5453,6 +5543,21 @@ mod tests {
         );
         assert_eq!(favorite_secondary_projection(&row).unwrap().links.len(), 1);
         assert_eq!(serde_json::to_value(&row).unwrap(), before);
+    }
+
+    #[test]
+    fn macos_favorite_rasters_only_load_image_records_by_id() {
+        let mut row = item("selected", "", false);
+        row.kind = "Image".into();
+        assert_eq!(macos_favorite_raster_id(&row), Some("selected"));
+        row.is_folder = true;
+        assert!(macos_favorite_raster_id(&row).is_none());
+        row.is_folder = false;
+        row.im_rich_segments = vec![json!({"kind":"image","path":"/tmp/file.png"})];
+        for kind in ["File", "Directory", "QQRichTextItem", "Text", "Link", "Html"] {
+            row.kind = kind.into();
+            assert!(macos_favorite_raster_id(&row).is_none());
+        }
     }
 
     #[test]

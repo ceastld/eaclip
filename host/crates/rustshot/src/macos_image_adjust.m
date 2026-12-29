@@ -1,0 +1,847 @@
+// One immutable, EXIF-oriented input. Every edit starts from those pixels.
+// The preview is decoded from the exact byte stream that Save Copy publishes.
+#import <AppKit/AppKit.h>
+#import <ImageIO/ImageIO.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import "macos_image_adjust.h"
+#include <errno.h>
+#include <math.h>
+#include <stdlib.h>
+#include <stdio.h>
+
+extern void rustshot_gallery_saved_if_current(NSURL *, uint64_t, uint64_t);
+
+enum { AdjustMaxBytes = 64*1024*1024 };
+typedef struct {
+    ToolSize size;
+    int turns;
+    BOOL mirrorX, mirrorY, jpeg;
+    int brightness, contrast, saturation, quality;
+} RSAdjustment;
+
+static BOOL adjustValid(RSAdjustment p, ToolLimits limits) {
+    return p.size.width && p.size.height && p.size.width <= limits.side && p.size.height <= limits.side &&
+        (uint64_t)p.size.width*p.size.height <= limits.pixels && p.turns >= 0 && p.turns < 4 &&
+        p.brightness >= -100 && p.brightness <= 100 && p.contrast >= 0 && p.contrast <= 200 &&
+        p.saturation >= 0 && p.saturation <= 200 && p.quality >= 1 && p.quality <= 100;
+}
+
+static ToolSize adjustOriented(ToolSize input, int turns) {
+    return turns & 1 ? (ToolSize){input.height,input.width} : input;
+}
+
+// Always use the source ratio. Repeated changes must not accumulate rounding.
+static uint32_t adjustLinked(uint32_t value, uint32_t from, uint32_t to) {
+    return (uint32_t)MAX(1,((uint64_t)value*to + from/2)/from);
+}
+
+@interface RSAdjustJob : NSObject
+@property(atomic) BOOL cancelled;
+@property(nonatomic) BOOL committing, overflow;
+@property(nonatomic,strong) NSMutableData *buffer;
+- (void)cancel;
+- (BOOL)claimPublication;
+@end
+@implementation RSAdjustJob
+- (void)cancel {
+    @synchronized (self) { if (!_committing) self.cancelled = YES; }
+}
+- (BOOL)claimPublication {
+    @synchronized (self) {
+        if (self.cancelled || _committing) return NO;
+        _committing = YES;
+        return YES;
+    }
+}
+@end
+
+@interface RSAdjustResult : NSObject
+@property(nonatomic,strong) NSData *data;
+@property(nonatomic,strong) id preview;
+@property(nonatomic) RSAdjustment options;
+@end
+@implementation RSAdjustResult
+@end
+
+// Operate directly on the sRGB premultiplied channels. The neutral point and
+// brightness offset scale with alpha. JPEG gets a white matte *after* edits.
+static int adjustColors(CGContextRef context, RSAdjustment p, RSAdjustJob *job) {
+    if (!p.jpeg && !p.brightness && p.contrast == 100 && p.saturation == 100) return ToolOK;
+    uint8_t *base = CGBitmapContextGetData(context);
+    if (!base) return ToolInput;
+    size_t stride = CGBitmapContextGetBytesPerRow(context);
+    float contrast = p.contrast/100.f, saturation = p.saturation/100.f;
+    float offset = (1.f-contrast)*.5f + p.brightness/100.f;
+    for (uint32_t y=0; y<p.size.height; ++y) {
+        if (job.cancelled) return ToolCancel;
+        uint8_t *pixel = base + stride*y;
+        for (uint32_t x=0; x<p.size.width; ++x, pixel+=4) {
+            int alpha = pixel[3];
+            float luma = .2126f*pixel[0] + .7152f*pixel[1] + .0722f*pixel[2];
+            for (int c=0; c<3; ++c) {
+                float v = (luma+(pixel[c]-luma)*saturation)*contrast + offset*alpha;
+                pixel[c] = (uint8_t)(MIN(alpha,MAX(0,(int)(v+.5f))) + (p.jpeg ? 255-alpha : 0));
+            }
+            if (p.jpeg) pixel[3] = 255;
+        }
+    }
+    return ToolOK;
+}
+
+static size_t adjustAppend(void *context, const void *bytes, size_t length) {
+    RSAdjustJob *job = (__bridge RSAdjustJob *)context;
+    if (job.cancelled || job.overflow) return 0;
+    if (length > AdjustMaxBytes-job.buffer.length) { job.overflow = YES; return 0; }
+    [job.buffer appendBytes:bytes length:length];
+    return length;
+}
+
+static int adjustEncode(CGImageRef frame, RSAdjustment p, RSAdjustJob *job) {
+    job.buffer = [NSMutableData data];
+    CGDataConsumerCallbacks callbacks = {adjustAppend,NULL};
+    CGDataConsumerRef sink = CGDataConsumerCreate((__bridge void *)job,&callbacks);
+    if (!sink) return ToolSave;
+    CFStringRef type = p.jpeg ? CFSTR("public.jpeg") : CFSTR("public.png");
+    CGImageDestinationRef dest = CGImageDestinationCreateWithDataConsumer(sink,type,1,NULL);
+    CGDataConsumerRelease(sink);
+    if (!dest) return ToolSave;
+    @try {
+        NSDictionary *options = p.jpeg ? @{
+            (__bridge NSString *)kCGImageDestinationLossyCompressionQuality:@(p.quality/100.0)
+        } : nil;
+        CGImageDestinationAddImage(dest,frame,(__bridge CFDictionaryRef)options);
+        BOOL ok = CGImageDestinationFinalize(dest);
+        if (job.cancelled) return ToolCancel;
+        if (job.overflow) return ToolOutputLimit;
+        return ok && job.buffer.length ? ToolOK : ToolSave;
+    } @finally { CFRelease(dest); }
+}
+
+static int adjustRender(CGImageRef input, RSAdjustment p, ToolLimits limits,
+                        RSAdjustJob *job, RSAdjustResult *result) {
+    if (!input) return ToolInput;
+    if (!adjustValid(p,limits)) return ToolSizeError;
+    if (job.cancelled) return ToolCancel;
+    CGContextRef context = newBitmap(p.size);
+    if (!context) return ToolSizeError;
+    @try {
+        // Mirror along the final display axes. Integer quarter-turn matrices
+        // avoid interpolation at a half-pixel boundary on odd-sized images.
+        const int cosines[] = {1,0,-1,0}, sines[] = {0,-1,0,1};
+        int c = cosines[p.turns], s = sines[p.turns];
+        CGContextTranslateCTM(context,p.size.width/2.,p.size.height/2.);
+        CGContextScaleCTM(context,p.mirrorX ? -1 : 1,p.mirrorY ? -1 : 1);
+        CGContextConcatCTM(context,CGAffineTransformMake(c,s,-s,c,0,0));
+        ToolSize draw = adjustOriented(p.size,p.turns);
+        CGContextSetBlendMode(context,kCGBlendModeCopy);
+        CGContextSetInterpolationQuality(context,kCGInterpolationHigh);
+        CGContextDrawImage(context,CGRectMake(-(draw.width/2.),-(draw.height/2.),draw.width,draw.height),input);
+        int status = adjustColors(context,p,job);
+        if (status || job.cancelled) return status ?: ToolCancel;
+        CGImageRef frame = CGBitmapContextCreateImage(context);
+        if (!frame) return ToolSizeError;
+        @try { status = adjustEncode(frame,p,job); }
+        @finally { CGImageRelease(frame); }
+        if (status) return status;
+    } @finally { CGContextRelease(context); }
+
+    if (job.cancelled) return ToolCancel;
+    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)job.buffer,NULL);
+    if (!source) return ToolSave;
+    @try {
+        CFStringRef type = CGImageSourceGetType(source);
+        if (!type || !CFEqual(type,p.jpeg ? CFSTR("public.jpeg") : CFSTR("public.png")) ||
+            CGImageSourceGetCount(source) != 1) return ToolSave;
+        NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source,0,NULL));
+        if ([props[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedLongLongValue] != p.size.width ||
+            [props[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedLongLongValue] != p.size.height)
+            return ToolSave;
+        NSDictionary *options = @{
+            (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways:@YES,
+            (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize:@(MIN(1100,MAX(p.size.width,p.size.height))),
+            (__bridge NSString *)kCGImageSourceShouldCacheImmediately:@YES
+        };
+        id preview = CFBridgingRelease(CGImageSourceCreateThumbnailAtIndex(source,0,(__bridge CFDictionaryRef)options));
+        if (!preview || CGImageSourceGetStatus(source) != kCGImageStatusComplete) return ToolSave;
+        if (job.cancelled) return ToolCancel;
+        result.preview = preview;
+        result.data = job.buffer;
+        result.options = p;
+        job.buffer = nil;
+        return ToolOK;
+    } @finally { CFRelease(source); }
+}
+
+static BOOL adjustLocalURL(NSURL *url) {
+    return url.isFileURL && (!url.host.length || [url.host.lowercaseString isEqual:@"localhost"]) &&
+        !url.user && !url.password && !url.port && !url.query && !url.fragment && gPathOK(url.path);
+}
+
+static int adjustTarget(NSURL *target, BOOL jpeg, struct stat *parent) {
+    NSString *ext = target.pathExtension.lowercaseString;
+    BOOL match = jpeg ? ([ext isEqual:@"jpg"] || [ext isEqual:@"jpeg"]) : [ext isEqual:@"png"];
+    if (!match || !adjustLocalURL(target)) return ToolSave;
+    int dir = gLocal(target.URLByDeletingLastPathComponent.path,YES);
+    if (dir < 0) return ToolSave;
+    struct stat found;
+    int status = ToolSave;
+    if (!fstat(dir,parent)) {
+        if (!fstatat(dir,target.lastPathComponent.fileSystemRepresentation,&found,AT_SYMLINK_NOFOLLOW))
+            status = ToolExists;
+        else if (errno == ENOENT) status = ToolOK;
+    }
+    close(dir);
+    return status;
+}
+
+// Stage under an unguessable name in the selected directory, using its open
+// descriptor throughout. No existing entry can be followed or overwritten.
+static int adjustSave(RSAdjustResult *result, NSURL *target, struct stat expected,
+                      RSAdjustJob *job, struct stat *published) {
+    if (job.cancelled) return ToolCancel;
+    NSData *data = result.data;
+    if (!data.length || data.length > AdjustMaxBytes) return ToolOutputLimit;
+    struct stat parent;
+    int status = adjustTarget(target,result.options.jpeg,&parent);
+    if (status) return status;
+    if (parent.st_dev != expected.st_dev || parent.st_ino != expected.st_ino) return ToolSave;
+    NSURL *folder = target.URLByDeletingLastPathComponent;
+    int dir = gLocal(folder.path,YES);
+    if (dir < 0) return ToolSave;
+    NSString *temporary = [@".eaclip-adjust-" stringByAppendingString:NSUUID.UUID.UUIDString];
+    const char *temp = temporary.fileSystemRepresentation;
+    const char *name = target.lastPathComponent.fileSystemRepresentation;
+    int fd = -1;
+    BOOL staged = NO;
+    struct stat identity;
+    @try {
+        if (fstat(dir,&parent) || parent.st_dev != expected.st_dev || parent.st_ino != expected.st_ino)
+            return ToolSave;
+        fd = openat(dir,temp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+        if (fd < 0 || fstat(fd,&identity)) return ToolSave;
+        staged = YES;
+        for (size_t done=0; done<data.length;) {
+            if (job.cancelled) return ToolCancel;
+            ssize_t n = write(fd,(const uint8_t *)data.bytes+done,MIN(data.length-done,1024*1024));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return ToolSave;
+            done += n;
+        }
+        if (fsync(fd)) return ToolSave;
+        int failed = close(fd);
+        fd = -1;
+        struct stat current;
+        if (failed || !currentToolPath(folder,YES,&expected) ||
+            fstatat(dir,temp,&current,AT_SYMLINK_NOFOLLOW) || current.st_dev != identity.st_dev ||
+            current.st_ino != identity.st_ino || current.st_nlink != 1 || current.st_size != (off_t)data.length)
+            return ToolSave;
+        if (![job claimPublication]) return ToolCancel;
+        if (renameatx_np(dir,temp,dir,name,RENAME_EXCL)) return errno == EEXIST ? ToolExists : ToolSave;
+        staged = NO;
+        if (!currentToolPath(target,NO,&current)) return ToolSave;
+        *published = current;
+        return ToolOK;
+    } @finally {
+        struct stat left;
+        if (staged && !fstatat(dir,temp,&left,AT_SYMLINK_NOFOLLOW) &&
+            left.st_dev == identity.st_dev && left.st_ino == identity.st_ino)
+            unlinkat(dir,temp,0);
+        if (fd >= 0) close(fd);
+        close(dir);
+    }
+}
+
+static NSString *adjustText(NSString *zh, NSString *en) {
+    return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? zh : en;
+}
+
+static NSString *adjustError(int status) {
+    if (status == ToolSizeError) return adjustText(@"宽高各限 1 至 65535 像素，总计最多 3200 万像素。",
+        @"Choose dimensions up to 65,535 px per side and 32 MP total.");
+    if ([NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"]) return rsImageToolError(status);
+    switch (status) {
+        case ToolInput: return @"Choose one downloaded local still image. Animated or multi-page files cannot be opened.";
+        case ToolExists: return @"This file already exists. Choose a different name.";
+        case ToolOutputLimit: return @"Output exceeds 64 MiB. Reduce the dimensions or choose JPEG.";
+        default: return @"Could not save. Check the folder, available space and file permissions.";
+    }
+}
+
+@interface RSAdjustPreview : NSImageView
+@end
+@implementation RSAdjustPreview
+- (void)drawRect:(NSRect)dirty {
+    [NSColor.controlBackgroundColor setFill];
+    NSRectFill(dirty);
+    [[NSColor.labelColor colorWithAlphaComponent:.075] setFill];
+    for (int y=0; y<self.bounds.size.height; y+=16)
+        for (int x=(y%32 ? 16 : 0); x<self.bounds.size.width; x+=32)
+            NSRectFill(NSMakeRect(x,y,16,16));
+    [super drawRect:dirty];
+}
+@end
+
+static uint32_t adjustDimension(NSTextField *field) {
+    NSString *value = field.stringValue;
+    if (!value.length || value.length > 5 ||
+        [value rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet].location != NSNotFound)
+        return 0;
+    return value.intValue;
+}
+
+@interface RSAdjustmentWindow : NSObject <NSWindowDelegate,NSTextFieldDelegate,NSOpenSavePanelDelegate>
+- (void)open:(id)input limits:(ToolLimits)limits completion:(dispatch_block_t)completion;
+@end
+static RSAdjustmentWindow *adjustSession;
+
+@implementation RSAdjustmentWindow {
+    ToolLimits _limits;
+    ToolSize _original;
+    id _source;
+    dispatch_queue_t _queue;
+    dispatch_block_t _finished;
+    RSAdjustJob *_job;
+    RSAdjustResult *_ready;
+    NSTimer *_delay;
+    NSWindow *_window;
+    NSSavePanel *_panel;
+    RSAdjustPreview *_image;
+    NSTextField *_sourceLabel, *_status, *_width, *_height, *_angle, *_note;
+    NSButton *_lock, *_mirrorX, *_mirrorY, *_save, *_cancel;
+    NSPopUpButton *_format;
+    NSMutableArray<NSSlider *> *_sliders;
+    NSMutableArray<NSTextField *> *_values;
+    int _turns;
+    BOOL _heightEdited, _saving, _closeAfterSave;
+}
+
+- (NSTextField *)label:(NSString *)title rect:(NSRect)rect {
+    NSTextField *label = [NSTextField labelWithString:title];
+    label.frame = rect;
+    label.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    [_window.contentView addSubview:label];
+    return label;
+}
+
+- (NSButton *)button:(NSString *)title rect:(NSRect)rect action:(SEL)action {
+    NSButton *button = [NSButton buttonWithTitle:title target:self action:action];
+    button.frame = rect;
+    [_window.contentView addSubview:button];
+    return button;
+}
+
+- (NSButton *)check:(NSString *)title rect:(NSRect)rect {
+    NSButton *check = [NSButton checkboxWithTitle:title target:self action:@selector(changed:)];
+    check.frame = rect;
+    [_window.contentView addSubview:check];
+    return check;
+}
+
+- (NSTextField *)dimension:(NSString *)label x:(CGFloat)x {
+    [self label:label rect:NSMakeRect(x,478,50,22)];
+    NSTextField *field = [NSTextField textFieldWithString:@""];
+    field.frame = NSMakeRect(x+51,478,88,24);
+    field.delegate = self;
+    field.alignment = NSTextAlignmentRight;
+    [field setAccessibilityLabel:label];
+    [_window.contentView addSubview:field];
+    return field;
+}
+
+- (void)slider:(NSString *)label y:(CGFloat)y min:(double)min max:(double)max {
+    [self label:label rect:NSMakeRect(526,y,88,22)];
+    NSSlider *slider = [NSSlider sliderWithValue:max/2 minValue:min maxValue:max
+                                         target:self action:@selector(changed:)];
+    slider.frame = NSMakeRect(612,y,156,24);
+    slider.continuous = YES;
+    [slider setAccessibilityLabel:label];
+    [_window.contentView addSubview:slider];
+    [_sliders addObject:slider];
+    NSTextField *value = [self label:@"" rect:NSMakeRect(768,y,54,22)];
+    value.alignment = NSTextAlignmentRight;
+    [_values addObject:value];
+}
+
+- (void)buildWindow {
+    _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,844,554)
+        styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable
+        backing:NSBackingStoreBuffered defer:NO];
+    _window.title = adjustText(@"调整大小与格式",@"Resize and Format");
+    _window.releasedWhenClosed = NO;
+    _window.delegate = self;
+    _sourceLabel = [self label:adjustText(@"输出预览",@"Output preview") rect:NSMakeRect(18,512,486,22)];
+    _image = [[RSAdjustPreview alloc] initWithFrame:NSMakeRect(18,96,486,406)];
+    _image.imageScaling = NSImageScaleProportionallyUpOrDown;
+    [_window.contentView addSubview:_image];
+    [self label:adjustText(@"输出尺寸（像素）",@"Output size (pixels)") rect:NSMakeRect(526,512,295,22)];
+    _width = [self dimension:adjustText(@"宽度",@"Width") x:526];
+    _height = [self dimension:adjustText(@"高度",@"Height") x:682];
+    _lock = [self check:adjustText(@"锁定原始比例",@"Lock aspect ratio") rect:NSMakeRect(526,441,162,24)];
+    NSPopUpButton *scale = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(690,440,135,26) pullsDown:NO];
+    [scale addItemsWithTitles:@[adjustText(@"缩放到…",@"Scale to…"),@"25%",@"50%",@"75%",@"100%",@"150%",@"200%"]];
+    scale.target = self;
+    scale.action = @selector(scale:);
+    [_window.contentView addSubview:scale];
+    [self button:adjustText(@"向左旋转",@"Rotate left") rect:NSMakeRect(522,398,116,32)
+        action:@selector(rotate:)].tag = -1;
+    [self button:adjustText(@"向右旋转",@"Rotate right") rect:NSMakeRect(640,398,120,32)
+        action:@selector(rotate:)].tag = 1;
+    _angle = [self label:@"" rect:NSMakeRect(773,403,52,22)];
+    _angle.alignment = NSTextAlignmentRight;
+    _mirrorX = [self check:adjustText(@"水平镜像",@"Flip horizontally") rect:NSMakeRect(526,365,155,24)];
+    _mirrorY = [self check:adjustText(@"垂直镜像",@"Flip vertically") rect:NSMakeRect(682,365,145,24)];
+    _sliders = [NSMutableArray array];
+    _values = [NSMutableArray array];
+    [self slider:adjustText(@"亮度",@"Brightness") y:318 min:-100 max:100];
+    [self slider:adjustText(@"对比度",@"Contrast") y:280 min:0 max:200];
+    [self slider:adjustText(@"饱和度",@"Saturation") y:242 min:0 max:200];
+    [self label:adjustText(@"格式",@"Format") rect:NSMakeRect(526,192,82,20)];
+    _format = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(612,190,212,27) pullsDown:NO];
+    [_format addItemsWithTitles:@[@"PNG",@"JPEG"]];
+    _format.target = self;
+    _format.action = @selector(changed:);
+    [_window.contentView addSubview:_format];
+    [self slider:adjustText(@"质量",@"Quality") y:153 min:1 max:100];
+    _note = [self label:@"" rect:NSMakeRect(526,96,296,44)];
+    _note.lineBreakMode = NSLineBreakByWordWrapping;
+    _note.maximumNumberOfLines = 2;
+    _note.textColor = NSColor.secondaryLabelColor;
+    _status = [self label:adjustText(@"正在读取图片…",@"Opening image…") rect:NSMakeRect(18,55,805,23)];
+    [self button:adjustText(@"重置",@"Reset") rect:NSMakeRect(13,10,96,32) action:@selector(reset:)];
+    _cancel = [self button:@"" rect:NSMakeRect(541,10,126,32) action:@selector(cancel:)];
+    _cancel.keyEquivalent = @"\e";
+    _save = [self button:adjustText(@"另存副本…",@"Save Copy…") rect:NSMakeRect(667,10,163,32) action:@selector(save:)];
+    _save.keyEquivalent = @"\r";
+    [self controls];
+    [_window center];
+    [_window makeKeyAndOrderFront:nil];
+}
+
+- (void)controls {
+    BOOL enabled = _source && !_panel && !_saving;
+    for (NSView *item in _window.contentView.subviews) {
+        if ([item isKindOfClass:NSButton.class] || [item isKindOfClass:NSSlider.class] ||
+            item == _width || item == _height) ((NSControl *)item).enabled = enabled;
+    }
+    BOOL jpeg = _format.indexOfSelectedItem == 1;
+    _sliders[3].enabled = enabled && jpeg;
+    _values[3].hidden = !jpeg;
+    _save.enabled = enabled && _ready != nil;
+    _cancel.enabled = !_panel && !(_saving && _job.cancelled);
+    _cancel.title = _saving ? adjustText(@"取消保存",@"Cancel Save") : adjustText(@"关闭",@"Close");
+    _note.stringValue = jpeg
+        ? adjustText(@"有损压缩，透明区域填充为白色。",@"Lossy compression. Transparent areas become white.")
+        : adjustText(@"无损压缩，保留透明区域。",@"Lossless compression preserves transparency.");
+}
+
+- (void)linked {
+    if (_lock.state != NSControlStateValueOn) return;
+    ToolSize base = adjustOriented(_original,_turns);
+    uint32_t value = adjustDimension(_heightEdited ? _height : _width);
+    if (!value || value > _limits.side) return;
+    if (_heightEdited) _width.stringValue = @(adjustLinked(value,base.height,base.width)).stringValue;
+    else _height.stringValue = @(adjustLinked(value,base.width,base.height)).stringValue;
+}
+
+- (void)controlTextDidChange:(NSNotification *)notification {
+    _heightEdited = notification.object == _height;
+    [self linked];
+    [self changed:nil];
+}
+
+- (void)rotate:(NSButton *)sender {
+    _turns = (_turns + (int)sender.tag + 4)%4;
+    NSString *old = _width.stringValue;
+    _width.stringValue = _height.stringValue;
+    _height.stringValue = old;
+    _heightEdited = !_heightEdited;
+    [self changed:nil];
+}
+
+- (void)scale:(NSPopUpButton *)sender {
+    int percent = sender.selectedItem.title.intValue;
+    [sender selectItemAtIndex:0];
+    if (!percent) return;
+    ToolSize size = adjustOriented(_original,_turns);
+    _width.stringValue = @(adjustLinked(percent,100,size.width)).stringValue;
+    _height.stringValue = @(adjustLinked(percent,100,size.height)).stringValue;
+    _heightEdited = NO;
+    [self changed:nil];
+}
+
+- (void)reset:(id)sender {
+    _turns = 0;
+    _heightEdited = NO;
+    _width.stringValue = @(_original.width).stringValue;
+    _height.stringValue = @(_original.height).stringValue;
+    _lock.state = NSControlStateValueOn;
+    _mirrorX.state = _mirrorY.state = NSControlStateValueOff;
+    [_format selectItemAtIndex:0];
+    _sliders[0].intValue = 0;
+    _sliders[1].intValue = _sliders[2].intValue = 100;
+    _sliders[3].intValue = 90;
+    [self changed:nil];
+}
+
+- (void)changed:(id)sender {
+    if (!_source || _panel || _saving) return;
+    if (sender == _lock) [self linked];
+    [_delay invalidate];
+    _delay = nil;
+    [_job cancel];
+    _job = nil;
+    _ready = nil;
+    _image.alphaValue = .45;
+    _angle.stringValue = [NSString stringWithFormat:@"%d°",90*_turns];
+    for (NSUInteger i=0; i<_sliders.count; ++i)
+        _values[i].stringValue = [NSString stringWithFormat:@"%d%%",_sliders[i].intValue];
+    RSAdjustment p = {
+        {adjustDimension(_width),adjustDimension(_height)}, _turns,
+        _mirrorX.state == NSControlStateValueOn, _mirrorY.state == NSControlStateValueOn,
+        _format.indexOfSelectedItem == 1, _sliders[0].intValue, _sliders[1].intValue,
+        _sliders[2].intValue, _sliders[3].intValue
+    };
+    [self controls];
+    if (!adjustValid(p,_limits)) {
+        _status.stringValue = adjustError(ToolSizeError);
+        return;
+    }
+    _status.stringValue = adjustText(@"正在更新预览…",@"Updating preview…");
+    // Coalesce typing and slider drags. Serial work also bounds the number
+    // of full-size bitmaps and encoders alive at any one time.
+    _delay = [NSTimer scheduledTimerWithTimeInterval:.18 repeats:NO block:^(NSTimer *timer) {
+        if (self->_delay != timer) return;
+        self->_delay = nil;
+        RSAdjustJob *job = [RSAdjustJob new];
+        self->_job = job;
+        id input = self->_source;
+        ToolLimits limits = self->_limits;
+        dispatch_async(self->_queue, ^{
+            @autoreleasepool {
+                RSAdjustResult *output = [RSAdjustResult new];
+                int status = ToolSave;
+                @try { status = adjustRender((__bridge CGImageRef)input,p,limits,job,output); }
+                @catch (NSException *exception) {}
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (self->_job != job || job.cancelled) return;
+                    self->_job = nil;
+                    if (status) self->_status.stringValue = adjustError(status);
+                    else {
+                        self->_ready = output;
+                        self->_image.image = [[NSImage alloc] initWithCGImage:(__bridge CGImageRef)output.preview
+                                                                         size:NSZeroSize];
+                        self->_image.alphaValue = 1;
+                        NSString *bytes = [NSByteCountFormatter stringFromByteCount:(int64_t)output.data.length
+                                                                          countStyle:NSByteCountFormatterCountStyleFile];
+                        self->_status.stringValue = [NSString stringWithFormat:@"%@   ·   %u × %u px   ·   %@",
+                            p.jpeg ? @"JPEG" : @"PNG",p.size.width,p.size.height,bytes];
+                    }
+                    [self controls];
+                });
+            }
+        });
+    }];
+}
+
+- (BOOL)panel:(id)sender validateURL:(NSURL *)url error:(NSError **)error {
+    struct stat parent;
+    int status = adjustTarget(url,_ready.options.jpeg,&parent);
+    if (!status) return YES;
+    if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain
+        code:status == ToolExists ? NSFileWriteFileExistsError : NSFileWriteNoPermissionError
+        userInfo:@{NSLocalizedDescriptionKey:adjustError(status)}];
+    return NO;
+}
+
+- (void)publish:(NSURL *)target {
+    RSAdjustResult *output = _ready;
+    struct stat parent;
+    int check = adjustTarget(target,output.options.jpeg,&parent);
+    if (check) {
+        _status.stringValue = adjustError(check);
+        [self controls];
+        return;
+    }
+    _saving = YES;
+    _status.stringValue = adjustText(@"正在保存副本…",@"Saving copy…");
+    RSAdjustJob *job = [RSAdjustJob new];
+    _job = job;
+    [self controls];
+    dispatch_async(_queue, ^{
+        @autoreleasepool {
+            struct stat published = {0};
+            int status = ToolSave;
+            @try { status = adjustSave(output,target,parent,job,&published); }
+            @catch (NSException *exception) {}
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self->_saving = NO;
+                self->_job = nil;
+                if (!status && currentToolPath(target,NO,&published)) {
+                    rustshot_gallery_saved_if_current(target,published.st_dev,published.st_ino);
+                    if (!self->_closeAfterSave)
+                        [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[target]];
+                    [self->_window close];
+                    return;
+                }
+                if (self->_closeAfterSave) { [self->_window close]; return; }
+                self->_status.stringValue = status == ToolCancel
+                    ? adjustText(@"已取消，未保存副本。",@"Cancelled. No copy was saved.")
+                    : adjustError(status ?: ToolSave);
+                [self controls];
+            });
+        }
+    });
+}
+
+- (void)save:(id)sender {
+    if (!_ready || _saving || _panel) return;
+    BOOL jpeg = _ready.options.jpeg;
+    _panel = [NSSavePanel savePanel];
+    _panel.title = adjustText(@"另存图片副本",@"Save Image Copy");
+    _panel.allowedContentTypes = @[jpeg ? UTTypeJPEG : UTTypePNG];
+    _panel.canCreateDirectories = YES;
+    _panel.nameFieldStringValue = jpeg ? @"EaClip-copy.jpg" : @"EaClip-copy.png";
+    _panel.delegate = self;
+    [self controls];
+    [_panel beginSheetModalForWindow:_window completionHandler:^(NSModalResponse response) {
+        NSURL *url = self->_panel.URL;
+        self->_panel = nil;
+        if (response == NSModalResponseOK && url) [self publish:url];
+        else [self controls];
+    }];
+}
+
+- (void)cancel:(id)sender {
+    if (!_saving) { [_window performClose:nil]; return; }
+    [_job cancel];
+    if (_job.cancelled) _status.stringValue = adjustText(@"正在取消…",@"Cancelling…");
+    [self controls];
+}
+
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    if (_panel) return NO;
+    if (!_saving) return YES;
+    _closeAfterSave = YES;
+    [self cancel:nil];
+    return NO;
+}
+
+- (void)finish {
+    if (!_finished) return;
+    [_delay invalidate];
+    _delay = nil;
+    [_job cancel];
+    _job = nil;
+    _source = nil;
+    _ready = nil;
+    dispatch_block_t done = _finished;
+    _finished = nil;
+    // A close while decoding must not release the shared busy flag until
+    // that worker has relinquished its image and left the serial queue.
+    dispatch_async(_queue, ^{ dispatch_async(dispatch_get_main_queue(),done); });
+    adjustSession = nil;
+}
+
+- (void)windowWillClose:(NSNotification *)notification { [self finish]; }
+
+- (void)load:(id)input {
+    [self buildWindow];
+    RSAdjustJob *job = [RSAdjustJob new];
+    _job = job;
+    ToolLimits limits = _limits;
+    dispatch_async(_queue, ^{
+        @autoreleasepool {
+            uint64_t remaining = limits.pixels;
+            CGImageRef image = NULL;
+            int status = job.cancelled ? ToolCancel : rsToolLoadStill(input,limits,&remaining,&image);
+            id pixels = CFBridgingRelease(image);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self->_job != job || job.cancelled) return;
+                self->_job = nil;
+                if (status || !pixels) {
+                    self->_status.stringValue = adjustError(status ?: ToolInput);
+                    return;
+                }
+                self->_source = pixels;
+                self->_original = (ToolSize){(uint32_t)CGImageGetWidth((__bridge CGImageRef)pixels),
+                                             (uint32_t)CGImageGetHeight((__bridge CGImageRef)pixels)};
+                self->_sourceLabel.stringValue = [NSString stringWithFormat:
+                    adjustText(@"输出预览    ·    原图 %u × %u px",@"Output preview    ·    Source %u × %u px"),
+                    self->_original.width,self->_original.height];
+                [self reset:nil];
+            });
+        }
+    });
+}
+
+- (void)open:(id)input limits:(ToolLimits)limits completion:(dispatch_block_t)completion {
+    _limits = limits;
+    _finished = [completion copy];
+    _queue = dispatch_queue_create("cc.alinko.eaclip.adjust",DISPATCH_QUEUE_SERIAL);
+    if (input) { [self load:input]; return; }
+    NSOpenPanel *picker = [NSOpenPanel openPanel];
+    picker.title = adjustText(@"选择一张本地静态图片",@"Choose a local still image");
+    picker.prompt = adjustText(@"调整图片",@"Adjust");
+    picker.allowedContentTypes = @[UTTypeImage];
+    picker.resolvesAliases = NO;
+    picker.canChooseDirectories = NO;
+    picker.allowsMultipleSelection = NO;
+    [picker beginWithCompletionHandler:^(NSModalResponse response) {
+        if (response != NSModalResponseOK) { [self finish]; return; }
+        @try { [self load:adjustLocalURL(picker.URL) ? picker.URL : nil]; }
+        @catch (NSException *exception) { [self finish]; }
+    }];
+}
+@end
+
+void rsOpenAdjustment(id input, ToolLimits limits, dispatch_block_t finished) {
+    RSAdjustmentWindow *session = [RSAdjustmentWindow new];
+    [session open:input limits:limits completion:finished];
+    adjustSession = session;
+}
+
+// Synthetic pixels only. The fixture never opens a window, consults a screen,
+// requests permissions, reads the general pasteboard or updates the gallery.
+static CGImageRef adjustFixtureImage(void) {
+    CGContextRef surface = newBitmap((ToolSize){80,48});
+    if (!surface) return NULL;
+    uint8_t *base = CGBitmapContextGetData(surface);
+    const uint8_t colors[][4] = {{255,0,0,255},{0,255,0,255},{0,0,255,255},{0,0,0,0}};
+    for (size_t y=0; y<48; ++y) {
+        for (size_t x=0; x<80; ++x) {
+            unsigned quadrant = (y>=24 ? 2 : 0) + (x>=40);
+            memcpy(base+y*CGBitmapContextGetBytesPerRow(surface)+4*x,colors[quadrant],4);
+        }
+    }
+    CGImageRef image = CGBitmapContextCreateImage(surface);
+    CGContextRelease(surface);
+    return image;
+}
+
+static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int green, int blue, int alpha) {
+    CGImageRef frame = (__bridge CGImageRef)result.preview;
+    if (!frame) return NO;
+    size_t x = CGImageGetWidth(frame)*(quadrant & 1 ? 3 : 1)/4;
+    size_t y = CGImageGetHeight(frame)*(quadrant & 2 ? 3 : 1)/4;
+    CGImageRef sample = CGImageCreateWithImageInRect(frame,CGRectMake(x,y,1,1));
+    if (!sample) return NO;
+    CGContextRef surface = newBitmap((ToolSize){1,1});
+    if (!surface) { CGImageRelease(sample); return NO; }
+    CGContextSetBlendMode(surface,kCGBlendModeCopy);
+    CGContextDrawImage(surface,CGRectMake(0,0,1,1),sample);
+    CGImageRelease(sample);
+    uint8_t *pixel = CGBitmapContextGetData(surface);
+    int tolerance = result.options.jpeg ? 20 : 5;
+    BOOL match = abs(pixel[0]-red) <= tolerance && abs(pixel[1]-green) <= tolerance &&
+                 abs(pixel[2]-blue) <= tolerance && abs(pixel[3]-alpha) <= 1;
+    CGContextRelease(surface);
+    return match;
+}
+
+static int adjustFixtureSave(RSAdjustResult *png, RSAdjustResult *jpeg, ToolLimits limits) {
+    char path[] = "/private/tmp/eaclip-adjust-XXXXXX";
+    if (!mkdtemp(path)) return 20;
+    NSString *root = [NSString stringWithUTF8String:path];
+    int dir = gLocal(root,YES);
+    @try {
+        if (dir < 0) return 21;
+        NSURL *folder = [NSURL fileURLWithPath:root isDirectory:YES];
+        NSURL *file = [folder URLByAppendingPathComponent:@"copy.png"];
+        NSURL *photo = [folder URLByAppendingPathComponent:@"copy.jpg"];
+        struct stat expected, published;
+        if (adjustTarget(file,NO,&expected) || adjustSave(png,file,expected,[RSAdjustJob new],&published) ||
+            !currentToolPath(file,NO,&published) ||
+            ![[NSData dataWithContentsOfURL:file] isEqualToData:png.data]) return 22;
+        uint64_t remaining = limits.pixels;
+        CGImageRef read = NULL;
+        int decoded = rsToolLoadStill(file,limits,&remaining,&read);
+        if (read) CGImageRelease(read);
+        if (decoded || remaining != limits.pixels - 80*48) return 23;
+        RSAdjustJob *cancelled = [RSAdjustJob new];
+        [cancelled cancel];
+        if (adjustSave(jpeg,photo,expected,cancelled,&published) != ToolCancel ||
+            adjustTarget(photo,YES,&expected)) return 24;
+        if (adjustSave(jpeg,photo,expected,[RSAdjustJob new],&published) ||
+            ![[NSData dataWithContentsOfURL:photo] isEqualToData:jpeg.data]) return 25;
+        if (renameat(dir,"copy.png",dir,"previous.png") ||
+            ![jpeg.data writeToURL:file options:NSDataWritingWithoutOverwriting error:NULL] ||
+            adjustSave(png,file,expected,[RSAdjustJob new],&published) != ToolExists ||
+            ![[NSData dataWithContentsOfURL:file] isEqualToData:jpeg.data]) return 26;
+        if (mkdirat(dir,"out",0700)) return 27;
+        NSURL *nested = [[folder URLByAppendingPathComponent:@"out" isDirectory:YES]
+            URLByAppendingPathComponent:@"try.png"];
+        if (adjustTarget(nested,NO,&expected) || renameat(dir,"out",dir,"moved") ||
+            mkdirat(dir,"out",0700) || adjustSave(png,nested,expected,[RSAdjustJob new],&published) != ToolSave ||
+            unlinkat(dir,"out",AT_REMOVEDIR) || unlinkat(dir,"moved",AT_REMOVEDIR)) return 28;
+        NSArray *contents = [NSFileManager.defaultManager contentsOfDirectoryAtPath:root error:NULL];
+        return contents.count == 3 ? 0 : 29;
+    } @finally {
+        if (dir >= 0) {
+            unlinkat(dir,"out",AT_REMOVEDIR);
+            unlinkat(dir,"moved",AT_REMOVEDIR);
+            unlinkat(dir,"copy.jpg",0);
+            unlinkat(dir,"copy.png",0);
+            unlinkat(dir,"previous.png",0);
+            close(dir);
+        }
+        rmdir(path);
+    }
+}
+
+int rustshot_image_adjust_fixture(ToolLimits limits) {
+    @autoreleasepool {
+        CGImageRef input = adjustFixtureImage();
+        if (!input) return 1;
+        @try {
+            RSAdjustment p = {.size={80,48},.contrast=100,.saturation=100,.quality=90};
+            RSAdjustResult *png = [RSAdjustResult new];
+            if (adjustRender(input,p,limits,[RSAdjustJob new],png) ||
+                !adjustPixel(png,0,255,0,0,255) || !adjustPixel(png,3,0,0,0,0)) return 2;
+            CGImageRef read = NULL;
+            uint64_t available = limits.pixels*2;
+            int status = rustshot_decode_still(png.data,&available,&read);
+            if (read) CGImageRelease(read);
+            if (status || available != limits.pixels*2 - 80*48) return 3;
+            available = 80*48 - 1;
+            if (rustshot_decode_still(png.data,&available,&read) != ToolSizeError ||
+                read || available != 80*48-1) return 4;
+            if (adjustLinked(25,80,48) != 15 || adjustLinked(1,80,1) != 1) return 5;
+            p.turns = 1;
+            p.size = adjustOriented((ToolSize){40,24},p.turns);
+            RSAdjustResult *edit = [RSAdjustResult new];
+            if (p.size.width != 24 || p.size.height != 40 ||
+                adjustRender(input,p,limits,[RSAdjustJob new],edit) ||
+                !adjustPixel(edit,0,0,0,255,255) || !adjustPixel(edit,1,255,0,0,255) ||
+                !adjustPixel(edit,2,0,0,0,0)) return 6;
+            p.mirrorX = YES;
+            if (adjustRender(input,p,limits,[RSAdjustJob new],edit) ||
+                !adjustPixel(edit,0,255,0,0,255)) return 7;
+            p.mirrorY = YES;
+            if (adjustRender(input,p,limits,[RSAdjustJob new],edit) ||
+                !adjustPixel(edit,0,0,255,0,255)) return 8;
+            p = png.options;
+            p.brightness = 20;
+            p.contrast = 50;
+            p.saturation = 0;
+            if (adjustRender(input,p,limits,[RSAdjustJob new],edit) ||
+                !adjustPixel(edit,0,142,142,142,255) || !adjustPixel(edit,3,0,0,0,0)) return 9;
+            p = png.options;
+            p.jpeg = YES;
+            RSAdjustResult *jpeg = [RSAdjustResult new];
+            if (adjustRender(input,p,limits,[RSAdjustJob new],jpeg) ||
+                !adjustPixel(jpeg,0,255,0,0,255) || !adjustPixel(jpeg,3,255,255,255,255)) return 10;
+            p.quality = 25;
+            if (adjustRender(input,p,limits,[RSAdjustJob new],edit) ||
+                [edit.data isEqualToData:jpeg.data]) return 11;
+            RSAdjustJob *stop = [RSAdjustJob new];
+            [stop cancel];
+            if (adjustRender(input,p,limits,stop,edit) != ToolCancel) return 12;
+            p.size = (ToolSize){8192,8192};
+            if (adjustRender(input,p,limits,[RSAdjustJob new],edit) != ToolSizeError) return 13;
+            p.size = (ToolSize){65536,1};
+            if (adjustValid(p,limits)) return 14;
+            return adjustFixtureSave(png,jpeg,limits);
+        } @catch (NSException *error) { return 30; }
+        @finally { CGImageRelease(input); }
+    }
+}

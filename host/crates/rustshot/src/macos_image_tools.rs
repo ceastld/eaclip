@@ -1,5 +1,5 @@
 //! Geometry is calculated once in physical pixels. ImageIO handles the
-//! orientation-aware decode and the PNG/GIF encoders on a background queue.
+//! orientation-aware decode and the PNG/JPEG/GIF encoders on a background queue.
 use crate::{geometry::Rect, image_tool_geometry::ContentRect};
 use std::fmt;
 
@@ -16,7 +16,7 @@ impl fmt::Display for ImageToolsError {
         f.write_str(match self {
             Self::MainThread => "请在主线程打开图片工具。",
             Self::Busy => "图片工具正在运行。",
-            Self::Selection => "请选择至少两张静态图片，合计不超过 64 MiB。",
+            Self::Selection => "请检查所选静态图片的数量和大小，合计不超过 64 MiB。",
             Self::Unavailable => "无法打开图片工具。",
         })
     }
@@ -37,6 +37,14 @@ const LIMITS: Limits = Limits {
     items: 4096,
     pixels: 32_000_000,
     side: 65_535,
+};
+
+// PDF decodes one page at a time. The native decoder independently caps
+// each page at the same 32 MP as the collage input.
+const PDF_LIMITS: Limits = Limits {
+    items: 128,
+    pixels: 256_000_000,
+    side: LIMITS.side,
 };
 
 #[repr(C)]
@@ -215,21 +223,43 @@ struct ImagePart {
 }
 
 unsafe extern "C" {
-    fn rustshot_image_tools_open(planner: Planner, limits: Limits) -> i32;
+    fn rustshot_image_tools_open(planner: Planner, limits: Limits, pdf: bool) -> i32;
+    fn rustshot_image_tools_adjust(limits: Limits, bytes: *const u8, len: usize) -> i32;
     fn rustshot_image_tools_history(
         planner: Planner,
         limits: Limits,
         parts: *const ImagePart,
         count: usize,
+        pdf: bool,
     ) -> i32;
     fn rustshot_image_tools_busy() -> bool;
     #[cfg(all(test, target_os = "macos"))]
     fn rustshot_image_tools_fixture(planner: Planner, limits: Limits) -> i32;
+    #[cfg(all(test, target_os = "macos"))]
+    fn rustshot_image_adjust_fixture(limits: Limits) -> i32;
 }
 
 /// Present the picker, order controls and export dialog from the main thread.
 pub fn open() -> Result<(), ImageToolsError> {
-    check(unsafe { rustshot_image_tools_open(layout, LIMITS) })
+    check(unsafe { rustshot_image_tools_open(layout, LIMITS, false) })
+}
+
+pub fn open_pdf() -> Result<(), ImageToolsError> {
+    check(unsafe { rustshot_image_tools_open(layout, PDF_LIMITS, true) })
+}
+
+/// Pick one local still image and adjust a new copy on the application main thread.
+pub fn open_adjust() -> Result<(), ImageToolsError> {
+    check(unsafe { rustshot_image_tools_adjust(LIMITS, std::ptr::null(), 0) })
+}
+
+/// Adjust a managed history or favorite snapshot, without opening its original
+/// path. The native side copies the encoded bytes before returning.
+pub fn adjust_image(bytes: &[u8]) -> Result<(), ImageToolsError> {
+    if !(1..=64 * 1024 * 1024).contains(&bytes.len()) {
+        return Err(ImageToolsError::Selection);
+    }
+    check(unsafe { rustshot_image_tools_adjust(LIMITS, bytes.as_ptr(), bytes.len()) })
 }
 
 fn check(status: i32) -> Result<(), ImageToolsError> {
@@ -241,8 +271,13 @@ fn check(status: i32) -> Result<(), ImageToolsError> {
     }
 }
 
-fn history_size_ok(lengths: impl ExactSizeIterator<Item = usize>) -> bool {
-    if !(2..=LIMITS.items).contains(&lengths.len()) {
+fn valid_inputs(lengths: impl ExactSizeIterator<Item = usize>, pdf: bool) -> bool {
+    let allowed = if pdf {
+        1..=PDF_LIMITS.items
+    } else {
+        2..=LIMITS.items
+    };
+    if !allowed.contains(&lengths.len()) {
         return false;
     }
     let mut remaining = 64usize * 1024 * 1024;
@@ -258,7 +293,15 @@ fn history_size_ok(lengths: impl ExactSizeIterator<Item = usize>) -> bool {
 /// The caller holds a validated list ticket. AppKit copies each snapshot
 /// synchronously and decodes thumbnails on a worker before displaying a panel.
 pub fn open_images(images: &[Vec<u8>]) -> Result<(), ImageToolsError> {
-    if !history_size_ok(images.iter().map(Vec::len)) {
+    present_images(images, false)
+}
+
+pub fn images_to_pdf(images: &[Vec<u8>]) -> Result<(), ImageToolsError> {
+    present_images(images, true)
+}
+
+fn present_images(images: &[Vec<u8>], pdf: bool) -> Result<(), ImageToolsError> {
+    if !valid_inputs(images.iter().map(Vec::len), pdf) {
         return Err(ImageToolsError::Selection);
     }
     let inputs = images
@@ -268,7 +311,10 @@ pub fn open_images(images: &[Vec<u8>]) -> Result<(), ImageToolsError> {
             len: data.len(),
         })
         .collect::<Vec<_>>();
-    check(unsafe { rustshot_image_tools_history(layout, LIMITS, inputs.as_ptr(), inputs.len()) })
+    let limits = if pdf { PDF_LIMITS } else { LIMITS };
+    check(unsafe {
+        rustshot_image_tools_history(layout, limits, inputs.as_ptr(), inputs.len(), pdf)
+    })
 }
 
 pub fn is_busy() -> bool {
@@ -281,6 +327,9 @@ mod tests {
 
     #[test]
     fn history_image_inputs_respect_encoded_and_item_limits() {
+        fn history_size_ok(lengths: impl ExactSizeIterator<Item = usize>) -> bool {
+            valid_inputs(lengths, false)
+        }
         let max = 64usize * 1024 * 1024;
         assert!(history_size_ok([1, max - 1].into_iter()));
         assert!(!history_size_ok([1, max].into_iter()));
@@ -289,6 +338,16 @@ mod tests {
         assert!(!history_size_ok([1].into_iter()));
         assert!(history_size_ok(std::iter::repeat_n(1, LIMITS.items)));
         assert!(!history_size_ok(std::iter::repeat_n(1, LIMITS.items + 1)));
+    }
+
+    #[test]
+    fn pdf_accepts_a_single_image_and_bounds_ordered_pages() {
+        assert!(!valid_inputs(std::iter::empty(), true));
+        assert!(valid_inputs([1].into_iter(), true));
+        assert!(valid_inputs(std::iter::repeat_n(1, 128), true));
+        assert!(!valid_inputs(std::iter::repeat_n(1, 129), true));
+        assert!(!valid_inputs([0].into_iter(), true));
+        assert!(!valid_inputs([64 * 1024 * 1024, 1].into_iter(), true));
     }
 
     const fn size(width: u32, height: u32) -> Size {
@@ -323,7 +382,14 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn imageio_exports_pngs_and_animated_gif_from_synthetic_inputs() {
+    fn synthetic_images_export_ordered_pdf_pages_png_and_animated_gif() {
         assert_eq!(unsafe { rustshot_image_tools_fixture(layout, LIMITS) }, 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn adjustment_renders_and_saves_verified_copies_without_ui() {
+        assert_eq!(adjust_image(&[]), Err(ImageToolsError::Selection));
+        assert_eq!(unsafe { rustshot_image_adjust_fixture(LIMITS) }, 0);
     }
 }

@@ -27,6 +27,8 @@ actions!(
         AnnotateFile,
         ComposeImages,
         ComposeSelection,
+        ImagesToPdf,
+        AdjustImage,
         PinClipboard,
         ManagePins,
         HidePins,
@@ -34,6 +36,7 @@ actions!(
         RestorePins,
         ClosePins,
         StartRecording,
+        ToggleRecordingPause,
         StopRecording,
         QuitEaClip
     ]
@@ -256,6 +259,8 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     });
     bind!(AnnotateFile, editor::open_file);
     bind!(ComposeImages, tools::open);
+    bind!(ImagesToPdf, tools::open_pdf);
+    bind!(AdjustImage, tools::open_adjust);
     cx.on_action(move |_: &ComposeSelection, cx| {
         let _ = handle.update(cx, |view, _, cx| view.macos_compose_selected(cx));
     });
@@ -268,6 +273,7 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     bind!(RestorePins, pin::restore_all);
     bind!(ClosePins, pin::close_all);
     bind!(StopRecording, record::stop_interactive);
+    bind!(ToggleRecordingPause, record::toggle_pause_interactive);
     cx.on_action(move |_: &StartRecording, cx| start_recording(handle, cx));
     cx.on_action(move |_: &QuitEaClip, _| {
         host.chrome_web_action(&serde_json::json!({"kind":"mainHostCommand","command":"exit"}));
@@ -334,10 +340,16 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
                     tr("拼图与 GIF…", "Combine Images or Create GIF…"),
                     ComposeImages,
                 ),
+                MenuItem::action(tr("本地图片转 PDF…", "Local Images to PDF…"), ImagesToPdf),
+                MenuItem::action(tr("调整本地图片大小与格式…", "Resize and Convert Local Image…"), AdjustImage),
                 MenuItem::separator(),
                 MenuItem::action(
                     tr("录制当前屏幕…", "Record Current Display…"),
                     StartRecording,
+                ),
+                MenuItem::action(
+                    tr("暂停或继续录屏", "Pause or Resume Recording"),
+                    ToggleRecordingPause,
                 ),
                 MenuItem::action(tr("停止录屏", "Stop Recording"), StopRecording),
             ],

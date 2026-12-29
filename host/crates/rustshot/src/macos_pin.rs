@@ -59,6 +59,10 @@ unsafe extern "C" {
     #[cfg(test)]
     fn rustshot_macos_pin_test_text() -> bool;
     #[cfg(test)]
+    fn rustshot_macos_pin_test_reading() -> bool;
+    #[cfg(test)]
+    fn rustshot_macos_pin_test_redacted_png() -> bool;
+    #[cfg(test)]
     fn rustshot_macos_pin_test_batch() -> bool;
     #[cfg(test)]
     fn rustshot_macos_pin_test_batch_layout() -> bool;
@@ -191,6 +195,12 @@ pub enum ItemAction {
     Compose = 65536,
     Reveal = 131072,
     CopyGif = 262144,
+    ExportPdf = 524288,
+    Adjust = 1048576,
+    Inspect = 2097152,
+    Compare = 4194304,
+    SplitImage = 8388608,
+    ExportBatch = 16777216,
 }
 
 /// The host retains the original list lease until a choice or cancellation.
@@ -220,6 +230,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_pin_reading_tracks_unicode_reverse_selection_and_preview_cancellation() {
+        assert!(unsafe { rustshot_macos_pin_test_reading() });
+    }
+
+    #[test]
+    fn macos_pin_redacted_png_is_opaque_through_export_and_undo() {
+        assert!(unsafe { rustshot_macos_pin_test_redacted_png() });
+    }
 
     #[test]
     fn invalid_input_does_not_create_a_window() {

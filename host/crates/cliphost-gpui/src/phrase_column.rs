@@ -511,20 +511,35 @@ impl ClipboardPreview {
         #[cfg(debug_assertions)]
         let host = host.or_else(|| self.phrases.fixture_host.clone());
         let Some(host) = host else { return; };
+        #[cfg(target_os = "macos")]
+        let request = {
+            if cx.has_active_drag() || crate::favorites::macos_favorite_raster_id(item).is_none() { return; }
+            let Ok(request) = host.capture_native_clipboard_action(None) else { return; };
+            request
+        };
         let generation = self.phrases.content_generation;
         let Some(ticket) = self.phrases.content_cache.reserve(
             generation, &item.id, projection, ContentMode::Standard, foreground,
         ) else { return; };
         let item = item.clone();
+        #[cfg(not(target_os = "macos"))]
         let foreground = foreground.to_owned();
         let image_height = self.phrases.image_height;
         cx.spawn(async move |this, cx| {
             let id = item.id.clone();
+            #[cfg(target_os = "macos")]
+            let worker_request = request.clone();
             let resources = cx.background_executor().spawn(async move {
+                #[cfg(target_os = "macos")]
+                return crate::favorites::load_macos_favorite_bitmap(&host, &item, &worker_request, image_height);
+                #[cfg(not(target_os = "macos"))]
                 crate::favorites::load_favorite_resources(&host, &item, &foreground, image_height)
             }).await;
             let _ = this.update(cx, |this, cx| {
                 let current = this.phrases.content_generation == generation;
+                #[cfg(target_os = "macos")]
+                let current = current && !cx.has_active_drag() && this.model.host()
+                    .is_some_and(|host| host.is_native_clipboard_action_current(&request));
                 if this.phrases.content_cache.finish(ticket, resources, current) {
                     if let Some(index) = this.phrases.rows.iter().position(|row| row == &id) {
                         let anchor = this.phrases.list.logical_scroll_top();
@@ -684,7 +699,7 @@ impl ClipboardPreview {
         let row = row.when(!self.snapshot && !self.list_hover_blocked(cx)
             && !self.phrases.loading && !self.search.read(cx).is_composing(), |row| {
             row.children(self.model.host().and_then(|host| self.macos_hover.favorite(
-                host, &item, (index, generation, session),
+                host, crate::view::macos_hover::Page::Clipboard(owner.clone()), &item, (index, generation, session),
                 self.configuration["clipListImageHoverPreviewEnabled"].as_bool() != Some(false), t,
             )))
         });

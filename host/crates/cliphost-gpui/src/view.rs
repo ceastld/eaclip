@@ -144,7 +144,7 @@ enum ClipboardColumn {
     Phrases,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl ClipboardColumn {
     fn preferred_preview_right(self, split: bool) -> Option<bool> {
         split.then_some(matches!(self, Self::Phrases))
@@ -163,7 +163,7 @@ impl ClipboardColumn {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone, Copy)]
 struct ListHoverTarget {
     column: ClipboardColumn,
@@ -1071,7 +1071,33 @@ impl ClipboardPreview {
         let _ = (window, cx);
     }
 
+    #[cfg(target_os = "macos")]
+    fn macos_history_drag_ready(&self, cx: &gpui::App) -> bool {
+        matches!(&self.model, UiModel::Live(service) if !service.isolated())
+            && !self.snapshot && !self.native_dragging && !self.list_overlay_open()
+            && self.menu_lease.is_none() && self.favorite_lease.is_none()
+            && !self.scrollbar_drag_active(cx) && !self.search.read(cx).is_composing()
+            && !self.favorites.as_ref().is_some_and(|view| view.read(cx).sidebar_menu_open())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_history_drag_current(&self, drag: &crate::favorite_drag::ContentDrag, window: &Window, cx: &gpui::App) -> bool {
+        !self.exit_pending && !self.favorites_active && !self.loading
+            && self.page_generation == self.generation && self.generation == drag.generation
+            && self.native_session == drag.session && self.macos_history_drag_ready(cx)
+            && (drag.item_ids.len() == 1 || self.selected_ids == drag.item_ids)
+            && self.history_content_drag.as_ref().is_some_and(|source| source.operation_id == drag.operation_id)
+            && self.model.host().is_some_and(|host| drag.macos_current(&host, window))
+    }
+
     fn start_history_drag(&mut self, drag: &crate::favorite_drag::ContentDrag, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if !self.macos_history_drag_ready(cx) || drag.item_ids.len() > 500
+            || (drag.item_ids.len() > 1 && self.selected_ids != drag.item_ids)
+        {
+            drag.cancel();
+            return;
+        }
         if self.favorites_active
             || self.exit_pending
             || self.loading
@@ -1085,17 +1111,30 @@ impl ClipboardPreview {
                 .iter()
                 .any(|id| !self.page.rows.iter().any(|row| &row.item.id == id))
         {
+            drag.cancel();
             return;
         }
         self.cancel_native_hover();
         crate::favorite_drag::activate_drag(drag,window,cx);
+        if !drag.active() {
+            return;
+        }
+        self.drag_tab_hover = None;
         self.history_content_drag=Some(drag.clone());
         self.native_suppress_click=Some(Instant::now()+Duration::from_millis(300));
         if let Some(host)=self.model.host() {
             let drag=drag.clone();
             cx.spawn(async move |this,cx| {
                 let result=cx.background_executor().spawn(async move {host.favorite_drag_revision()}).await;
-                match result {Ok(revision)=>drag.set_revision(revision),Err(error)=>{let _=this.update(cx,|this,cx| {this.error=Some(error);cx.notify();});}}
+                if !drag.active() { return; }
+                match result {
+                    Ok(revision) => drag.set_revision(revision),
+                    Err(error) => {
+                        #[cfg(target_os = "macos")]
+                        drag.cancel();
+                        let _ = this.update(cx, |this, cx| { this.error = Some(error); cx.notify(); });
+                    }
+                }
             }).detach();
         }
         cx.notify();
@@ -1135,7 +1174,7 @@ impl ClipboardPreview {
         ))
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn list_hover_current(&self, target: ListHoverTarget, id: &str) -> bool {
         if self.favorites_active || self.native_session != target.session {
             return false;
@@ -1264,9 +1303,9 @@ impl ClipboardPreview {
             match event {
                 FavoritesEvent::AddTextInFolder(parent) => this.open_phrase_draft(parent.clone(), false, window, cx),
                 #[cfg(all(target_os = "macos", feature = "fusion"))]
-                FavoritesEvent::MacPinSelected(pin) => {
+                FavoritesEvent::MacImageOrPin(action) => {
                     if this.favorites_active {
-                        this.macos_edit_selected(*pin, cx);
+                        this.macos_open_selected(*action, cx);
                     }
                 }
                 FavoritesEvent::RecognizeImage(id, request) => this.recognize_image(id.clone(), true, request.clone(), cx),
@@ -1758,6 +1797,7 @@ impl ClipboardPreview {
     #[cfg(all(target_os = "macos", feature = "fusion"))]
     fn macos_tool_in_use() -> bool {
         rustshot::macos_record::is_busy() || rustshot::macos_image_tools::is_busy()
+            || rustshot::macos_image_batch::is_busy() || rustshot::macos_image_inspect::is_busy()
             || rustshot::macos_gallery::is_busy()
             || rustshot::macos_editor::is_active() || rustshot::macos_pin::is_busy()
     }
@@ -2056,6 +2096,10 @@ impl ClipboardPreview {
     }
 
     fn blur_search_from_pointer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if self.macos_hover.over_preview(window) {
+            return;
+        }
         if !self.search.read(cx).focus_handle().is_focused(window)
             || self.search.read(cx).is_composing()
             || self.process_editor.is_some()
@@ -2462,7 +2506,20 @@ impl ClipboardPreview {
                 }
                 if this
                     .update_in(cx, |this, window, cx| {
+                        #[cfg(not(target_os = "macos"))]
                         cx.defer(crate::favorite_drag::maintain);
+                        #[cfg(target_os = "macos")]
+                        {
+                            let stale_history = !this.favorites_active && this.history_content_drag.as_ref()
+                                .is_some_and(|drag| drag.active() && !this.macos_history_drag_current(drag, window, cx));
+                            crate::favorite_drag::maintain_macos(window,
+                                this.exit_pending || this.list_overlay_open() || stale_history, cx);
+                            if let Some(view) = this.favorites.as_ref().filter(|_| this.favorites_active) {
+                                let enabled = !this.exit_pending && !this.list_overlay_open()
+                                    && matches!(&this.model, UiModel::Live(service) if !service.isolated());
+                                view.update(cx, |view, cx| view.maintain_native_interactions(enabled, cx));
+                            }
+                        }
                         if this.history_content_drag.as_ref().is_some_and(|drag|!drag.active()) {
                             crate::favorite_drag::HistoryFolderDrop::clear_offer(window);
                             let drag=this.history_content_drag.take().unwrap();
@@ -6435,15 +6492,21 @@ impl ClipboardPreview {
             && generation == self.generation && !self.list_hover_blocked(cx)
             && !self.search.read(cx).is_composing(), |element| {
             element.children(self.model.host().and_then(|host| self.macos_hover.history(
-                host, &row.item, (index, generation, hover_session),
+                host, macos_hover::Page::Clipboard(hover_owner.clone()), &row.item, (index, generation, hover_session),
                 self.configuration["clipListImageHoverPreviewEnabled"].as_bool() != Some(false), t,
             )))
         });
+        #[cfg(target_os = "macos")]
+        let drag_enabled = !self.snapshot && matches!(&self.model, UiModel::Live(service) if !service.isolated());
+        #[cfg(not(target_os = "macos"))]
+        let drag_enabled = self.model.host().is_some() && cfg!(windows);
         let element = element
         .cursor_pointer()
-        .when(self.model.host().is_some() && cfg!(windows), |row| {
+        .when(drag_enabled, |row| {
             row.on_drag(drag, move |drag: &crate::favorite_drag::ContentDrag, _, window, cx| {
-                let _ = drag_owner.update(cx, |this, cx| this.start_history_drag(drag, window, cx));
+                if drag_owner.update(cx, |this, cx| this.start_history_drag(drag, window, cx)).is_err() {
+                    drag.cancel();
+                }
                 cx.new(|_| drag.clone())
             })
         })
@@ -6976,22 +7039,31 @@ impl Render for ClipboardPreview {
                                 this.set_clipboard_route(route, window, cx)
                             }))
                             .on_drag_move(cx.listener(move |this,event:&gpui::DragMoveEvent<crate::favorite_drag::ContentDrag>,window,cx| {
-                                if key!="favorites" || this.favorites_active || !event.bounds.contains(&event.event.position)
-                                    || !event.dragged_item().downcast_ref::<crate::favorite_drag::ContentDrag>()
-                                        .is_some_and(|drag|matches!(drag.source,crate::favorite_drag::DragSource::History{..})) {
+                                if key != "favorites" || this.favorites_active { return; }
+                                let Some(drag) = event.dragged_item().downcast_ref::<crate::favorite_drag::ContentDrag>() else { return; };
+                                if !event.bounds.contains(&event.event.position) || !drag.active()
+                                    || !matches!(drag.source, crate::favorite_drag::DragSource::History { .. }) {
+                                    this.drag_tab_hover = None;
                                     return;
                                 }
                                 if this.drag_tab_hover.is_none() {
                                     let began=Instant::now(); this.drag_tab_hover=Some(began);
                                     let owner=window.window_handle(); let bounds=event.bounds;
+                                    let drag = drag.clone();
                                     cx.spawn(async move |this,cx| {
                                         Timer::after(Duration::from_millis(500)).await;
                                         let _=owner.update(cx,|_,window,cx| {
                                             let _=this.update(cx,|this,cx| {
                                                 if this.drag_tab_hover==Some(began) {
                                                     this.drag_tab_hover=None;
-                                                    if crate::favorite_drag::active(cx) && bounds.contains(&window.mouse_position()) {
+                                                    #[cfg(target_os = "macos")]
+                                                    if !cx.has_active_drag() || !this.macos_history_drag_current(&drag, window, cx) { return; }
+                                                    if drag.active() && crate::favorite_drag::active(cx) && bounds.contains(&window.mouse_position()) {
                                                         this.set_clipboard_route("/favorites",window,cx);
+                                                        #[cfg(target_os = "macos")]
+                                                        if let Some(view) = this.favorites.as_ref().filter(|_| this.favorites_active) {
+                                                            view.update(cx, |view, _| view.accept_history_handoff(&drag));
+                                                        }
                                                     }
                                                 }
                                             });

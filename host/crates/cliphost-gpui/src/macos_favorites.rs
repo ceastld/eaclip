@@ -4,6 +4,7 @@ use super::{tr, Context, FavoritesEvent, NativeFavoritesView};
 use crate::native_dialog::PathPicker;
 use cliphost_core::host::NativeClipboardActionRequest;
 use gpui::prelude::*;
+use rustshot::macos_pin::ItemAction;
 use serde_json::Value;
 use std::{ffi::c_void, future::Future};
 use tokio::sync::oneshot;
@@ -69,6 +70,10 @@ fn choices(row: Option<(&str, bool)>, full_page: bool, undo: bool) -> Vec<Choice
                 entries.push(("pin", tr("贴到屏幕", "Pin to Screen")));
                 if image {
                     entries.push(("annotate", tr("标注图片…", "Annotate Image…")));
+                    entries.push(("adjust", tr("调整大小与格式…", "Resize and Convert…")));
+                    entries.push(("inspect", tr("查看大图、取色与测量…", "Inspect, Pick Color and Measure…")));
+                    entries.push(("split", tr("分割图片…", "Split Image…")));
+                    entries.push(("pdf", tr("转为 PDF…", "Export as PDF…")));
                     entries.push((
                         "ocr",
                         tr("识别文字并收藏…", "Recognize Text and Save to Favorites…"),
@@ -274,7 +279,12 @@ impl NativeFavoritesView {
                     return;
                 }
                 match key {
-                    "pin" | "annotate" => cx.emit(FavoritesEvent::MacPinSelected(key == "pin")),
+                    "pin" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::Pin)),
+                    "annotate" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::Annotate)),
+                    "adjust" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::Adjust)),
+                    "inspect" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::Inspect)),
+                    "split" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::SplitImage)),
+                    "pdf" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::ExportPdf)),
                     "ocr" => cx.emit(FavoritesEvent::RecognizeImage(id, ticket)),
                     "copy-as-gif" => this.run(false, cx, move |host| {
                         host.copy_macos_gif_native(&id, true, &ticket)
@@ -366,10 +376,11 @@ mod tests {
         }
         let image = keys(Some(("Image", false)), true);
         assert_eq!(
-            &image[..6],
-            &["copy-only", "copy-as-gif", "pin", "annotate", "ocr", "reveal-file"]
+            &image[..10],
+            &["copy-only", "copy-as-gif", "pin", "annotate", "adjust", "inspect", "split",
+              "pdf", "ocr", "reveal-file"]
         );
-        assert_eq!(&image[6..], &management);
+        assert_eq!(&image[10..], &management);
         assert!(!keys(Some(("Image", false)), false).contains(&"ocr"));
     }
 

@@ -4,6 +4,7 @@
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import "macos_quick_save.h"
+#import "macos_pin_ocr.h"
 #import <dispatch/dispatch.h>
 #include <math.h>
 #include <stdbool.h>
@@ -204,7 +205,7 @@ static NSRect batchFrame(NSRect work, NSUInteger index, NSUInteger count, NSSize
 }
 
 typedef NS_ENUM(NSInteger, RSPinOperation) {
-    RSNone, RSCrop, RSPick, RSRight, RSLeft, RSMirrorX, RSMirrorY, RSUndo
+    RSNone, RSCrop, RSPick, RSRight, RSLeft, RSMirrorX, RSMirrorY, RSUndo, RSReadText, RSRedact
 };
 
 static dispatch_queue_t pinDecoder(void) {
@@ -321,6 +322,7 @@ static RSPinShelf *shelf(void) {
 @property(nonatomic) BOOL locked;
 @property(nonatomic) NSInteger pinGroup;
 @property(nonatomic) BOOL working;
+@property(nonatomic) BOOL redacting;
 @property(nonatomic) BOOL redo;
 @property(nonatomic, copy) NSData *previousPNG;
 @property(nonatomic, copy) NSString *previousText;
@@ -344,8 +346,14 @@ static RSPinShelf *shelf(void) {
 @property(nonatomic) NSPoint pointer;
 @property(nonatomic) BOOL draggingCrop;
 @property(nonatomic, copy) NSString *sample;
+@property(nonatomic, strong) VNRecognizeTextRequest *readingRequest;
+@property(nonatomic, strong) RSPinReading *reading;
 - (void)selectTool:(RSPinOperation)tool;
+- (void)readText:(id)sender;
+- (NSMenu *)readingMenu;
 @end
+
+static NSMenuItem *menuAction(NSMenu *, NSString *, id, SEL);
 
 static NSDictionary *textStyle(CGFloat size) {
     return @{
@@ -356,17 +364,178 @@ static NSDictionary *textStyle(CGFloat size) {
 
 @implementation RSPinCanvas
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+- (BOOL)acceptsFirstResponder { return ((RSPinPanel *)self.window).picture != nil; }
+- (BOOL)needsPanelToBecomeKey { return self.acceptsFirstResponder; }
 - (void)selectTool:(RSPinOperation)tool {
+    [self.readingRequest cancel];
+    self.readingRequest = nil;
+    self.reading = nil;
     self.tool = tool;
     self.draggingCrop = NO;
     self.sample = nil;
-    self.window.acceptsMouseMovedEvents = tool == RSPick;
+    self.window.acceptsMouseMovedEvents = tool == RSPick || tool == RSReadText;
     [self.window invalidateCursorRectsForView:self];
     self.needsDisplay = YES;
 }
+- (void)readText:(id)sender {
+    RSPinPanel *pin = (RSPinPanel *)self.window;
+    if (!pin.picture || pin.working || !pin.visible || pin.ignoresMouseEvents ||
+        self.tool || shelf().confirming || ![shelf().pins containsObject:pin]) return;
+    if (shelf().batchActive || shelf().pending >= MaxPending) {
+        [shelf() report:label(@"图片处理中，请稍后重试。", @"Images are busy. Try again shortly.")];
+        return;
+    }
+    CGImageRef image = [pin.picture CGImageForProposedRect:NULL context:nil hints:nil];
+    if (!image) return;
+    id pixels = CFBridgingRelease(CGImageRetain(image));
+    VNRecognizeTextRequest *request = [VNRecognizeTextRequest new];
+    request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+    request.recognitionLanguages = @[@"zh-Hans",@"en-US"];
+    request.usesLanguageCorrection = NO;
+    [self selectTool:RSReadText];
+    self.readingRequest = request;
+    [pin makeKeyWindow];
+    [pin makeFirstResponder:self];
+    __weak RSPinCanvas *owner = self;
+    shelf().pending++;
+    ++pendingPinEdits;
+    dispatch_async(pinDecoder(), ^{
+        @autoreleasepool {
+            RSPinReading *result = nil;
+            @try { result = rsPinRead((__bridge CGImageRef)pixels,request); }
+            @catch (NSException *exception) {}
+            dispatch_async(dispatch_get_main_queue(), ^{
+                shelf().pending--;
+                --pendingPinEdits;
+                RSPinCanvas *canvas = owner;
+                // Cancellation, hiding, closing, recovery and image changes
+                // retire the original request, even if E was pressed again.
+                if (!canvas || canvas.readingRequest != request) return;
+                canvas.readingRequest = nil;
+                RSPinPanel *current = (RSPinPanel *)canvas.window;
+                if (!current.visible || ![shelf().pins containsObject:current] ||
+                    current.working || canvas.tool != RSReadText) {
+                    [canvas selectTool:RSNone];
+                    return;
+                }
+                if (!result) {
+                    [canvas selectTool:RSNone];
+                    [shelf() report:label(@"无法识别文字，请尝试更小、清晰的图片。",
+                                          @"Could not read text. Try a smaller, clearer image.")];
+                    return;
+                }
+                canvas.reading = result;
+                canvas.needsDisplay = YES;
+            });
+        }
+    });
+}
+- (void)selectReading:(id)sender {
+    [self.reading selectAll];
+    self.needsDisplay = YES;
+}
+- (void)reviewPrivate:(id)sender {
+    if (((RSPinPanel *)self.window).locked) return;
+    [self.reading beginReview];
+    [self.window invalidateCursorRectsForView:self];
+    self.needsDisplay = YES;
+}
+- (void)applyPrivate:(id)sender {
+    if (self.reading.reviewing && self.reading.checkedCount)
+        [(RSPinPanel *)self.window transform:RSRedact crop:CGRectZero];
+}
+- (void)togglePrivate:(NSMenuItem *)item {
+    if (item.representedObject != self.reading) return;
+    [self.reading toggleAt:item.tag];
+    self.needsDisplay = YES;
+}
+- (void)exitReading:(id)sender {
+    if (self.reading.reviewing) {
+        [self.reading endReview];
+        [self.window invalidateCursorRectsForView:self];
+        self.needsDisplay = YES;
+    } else [self selectTool:RSNone];
+}
+- (void)cancelOperation:(id)sender {
+    if (self.tool == RSReadText) [self exitReading:sender];
+    else if (self.tool) [self selectTool:RSNone];
+    else [super cancelOperation:sender];
+}
+- (NSMenu *)readingMenu {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
+    menu.autoenablesItems = NO;
+    RSPinPanel *pin = (RSPinPanel *)self.window;
+    if (self.reading.reviewing) {
+        menuAction(menu,label(@"请复核选区，识别可能遗漏", @"Check every area. Detection may miss details."),
+                   nil,NULL).enabled = NO;
+        NSMenuItem *choose = menuAction(menu,label(@"选择遮挡项目", @"Choose Matches"),nil,NULL);
+        NSMenu *matches = [[NSMenu alloc] initWithTitle:choose.title];
+        matches.autoenablesItems = NO;
+        for (NSUInteger i=0; i<self.reading.matchCount; i++) {
+            NSUInteger kind = [self.reading kindAt:i];
+            NSString *type = kind == 1 ? label(@"邮箱", @"Email") : kind == 2 ?
+                label(@"电话", @"Phone") : label(@"身份证号", @"ID number");
+            NSString *title = [NSString stringWithFormat:@"%lu  %@",(unsigned long)i+1,type];
+            NSMenuItem *entry = menuAction(matches,title,self,@selector(togglePrivate:));
+            entry.tag = i;
+            entry.representedObject = self.reading;
+            entry.state = [self.reading isChecked:i] ? NSControlStateValueOn : NSControlStateValueOff;
+        }
+        choose.submenu = matches;
+        menuAction(menu,label(@"选中全部候选  ⌘A", @"Select All Matches  ⌘A"),self,@selector(selectReading:));
+        menuAction(menu,label(@"确认实心遮挡  ↩", @"Apply Solid Redaction  ↩"),self,
+                   @selector(applyPrivate:)).enabled = self.reading.checkedCount && !pin.locked;
+        menuAction(menu,label(@"取消打码预览  Esc", @"Cancel Preview  Esc"),self,@selector(exitReading:));
+        return menu;
+    }
+    menuAction(menu,label(@"复制所选文字  ⌘C", @"Copy Selected Text  ⌘C"),pin,
+               @selector(copyContent:)).enabled = self.reading.selectedText.length > 0;
+    menuAction(menu,label(@"全选文字  ⌘A", @"Select All Text  ⌘A"),self,
+               @selector(selectReading:)).enabled = self.reading != nil;
+    if (self.reading) {
+        [menu addItem:NSMenuItem.separatorItem];
+        menuAction(menu,label(@"电话、邮箱、身份证号 · 请复核可能的遗漏",
+                              @"Phone, email and ID · Check for missed details"),nil,NULL).enabled = NO;
+        NSString *title = self.reading.canReview ?
+            label(@"隐私信息打码…", @"Review Private Information…") :
+            label(@"暂无可定位的隐私候选", @"No Reliable Matches");
+        menuAction(menu,title,self,@selector(reviewPrivate:)).enabled = self.reading.canReview && !pin.locked;
+    }
+    [menu addItem:NSMenuItem.separatorItem];
+    menuAction(menu,label(@"退出选字  Esc", @"Exit Text Selection  Esc"),self,@selector(exitReading:));
+    return menu;
+}
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    RSPinPanel *pin = (RSPinPanel *)self.window;
+    NSEventModifierFlags flags = event.modifierFlags & (NSEventModifierFlagCommand |
+        NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
+    if ([pin isKeyWindow] && pin.picture && flags == NSEventModifierFlagCommand) {
+        NSString *key = event.charactersIgnoringModifiers.lowercaseString;
+        if (self.tool == RSReadText && [key isEqualToString:@"a"]) { [self selectReading:self]; return YES; }
+        if ([key isEqualToString:@"c"]) { [pin copyContent:self]; return YES; }
+        if (!self.tool && [key isEqualToString:@"z"] && pin.previousPNG && !pin.redo && !pin.locked) {
+            [pin transform:RSUndo crop:CGRectZero];
+            return YES;
+        }
+    }
+    return [super performKeyEquivalent:event];
+}
+- (void)keyDown:(NSEvent *)event {
+    if (self.tool == RSReadText) {
+        if (event.keyCode == 53) { [self exitReading:self]; return; }
+        if (event.keyCode == 36 || event.keyCode == 76) { [self applyPrivate:self]; return; }
+    } else if (!self.tool && !(event.modifierFlags & (NSEventModifierFlagCommand |
+        NSEventModifierFlagControl | NSEventModifierFlagOption)) &&
+        [event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"e"]) {
+        [self readText:self];
+        return;
+    }
+    [super keyDown:event];
+}
 - (void)resetCursorRects {
     [super resetCursorRects];
-    if (self.tool) [self addCursorRect:self.bounds cursor:NSCursor.crosshairCursor];
+    if (self.tool) [self addCursorRect:self.bounds cursor:
+        self.tool == RSReadText && !self.reading.reviewing ? NSCursor.IBeamCursor : NSCursor.crosshairCursor];
 }
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
@@ -390,7 +559,11 @@ static NSDictionary *textStyle(CGFloat size) {
     [edge addClip];
     [NSColor.textBackgroundColor setFill];
     [edge fill];
-    if (pin.picture) {
+    if (pin.redacting) {
+        // Never flash the original text between confirmation and PNG commit.
+        [NSColor.blackColor setFill];
+        [edge fill];
+    } else if (pin.picture) {
         [pin.picture drawInRect:imageFrame(rect, pin.picture.size)];
     } else {
         CGFloat scale = MIN(rect.size.width / pin.natural.width, rect.size.height / pin.natural.height);
@@ -419,6 +592,15 @@ static NSDictionary *textStyle(CGFloat size) {
             }
         } else if (self.tool == RSPick) {
             hint = self.sample ?: label(@"点击复制色值 · 右键取消", @"Click to copy HEX · Right-click cancels");
+        } else if (self.tool == RSReadText) {
+            [self.reading drawInFrame:imageFrame(rect,pin.picture.size)];
+            if (!self.reading) hint = label(@"本机识别中 · Esc 取消", @"Reading locally · Esc cancels");
+            else if (self.reading.reviewing) {
+                hint = [NSString stringWithFormat:label(@"已选 %lu/%lu · 点击框选 · 回车确认 · Esc 取消",
+                    @"%lu/%lu · Click to select · Return applies · Esc cancels"),
+                    (unsigned long)self.reading.checkedCount,(unsigned long)self.reading.matchCount];
+            } else hint = label(@"拖选文字 · ⌘C 复制 · 右键打码 · Esc 退出",
+                                @"Select text · ⌘C copy · Right-click to redact · Esc exits");
         }
         NSDictionary *style = @{NSForegroundColorAttributeName:NSColor.whiteColor,
             NSFontAttributeName:[NSFont systemFontOfSize:12 weight:NSFontWeightMedium]};
@@ -442,10 +624,18 @@ static NSDictionary *textStyle(CGFloat size) {
     }
 }
 - (NSMenu *)menuForEvent:(NSEvent *)event {
+    if (self.tool == RSReadText) return self.readingMenu;
     if (self.tool) { [self selectTool:RSNone]; return nil; }
     return [(RSPinPanel *)self.window pinMenu];
 }
 - (void)mouseMoved:(NSEvent *)event {
+    if (self.tool == RSReadText) {
+        NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+        BOOL moved = (self.pointer.y > NSMidY(self.bounds)) != (p.y > NSMidY(self.bounds));
+        self.pointer = p;
+        if (moved) self.needsDisplay = YES;
+        return;
+    }
     if (self.tool != RSPick) return;
     NSImage *image = ((RSPinPanel *)self.window).picture;
     NSRect frame = imageFrame(self.bounds, image.size);
@@ -461,6 +651,13 @@ static NSDictionary *textStyle(CGFloat size) {
     self.needsDisplay = YES;
 }
 - (void)mouseDragged:(NSEvent *)event {
+    if (self.tool == RSReadText) {
+        self.pointer = [self convertPoint:event.locationInWindow fromView:nil];
+        RSPinPanel *pin = (RSPinPanel *)self.window;
+        [self.reading extendTo:self.pointer frame:imageFrame(self.bounds,pin.picture.size)];
+        self.needsDisplay = YES;
+        return;
+    }
     if (!self.draggingCrop) return;
     self.pointer = [self convertPoint:event.locationInWindow fromView:nil];
     self.needsDisplay = YES;
@@ -478,6 +675,17 @@ static NSDictionary *textStyle(CGFloat size) {
 - (void)mouseDown:(NSEvent *)event {
     RSPinPanel *pin = (RSPinPanel *)self.window;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    if (pin.picture) { [pin makeKeyWindow]; [pin makeFirstResponder:self]; }
+    if (self.tool == RSReadText) {
+        if (event.modifierFlags & NSEventModifierFlagControl)
+            [NSMenu popUpContextMenu:self.readingMenu withEvent:event forView:self];
+        else {
+            self.pointer = p;
+            [self.reading startAt:p frame:imageFrame(self.bounds,pin.picture.size)];
+            self.needsDisplay = YES;
+        }
+        return;
+    }
     if (self.tool) {
         if (event.modifierFlags & NSEventModifierFlagControl) {
             [self selectTool:RSNone];
@@ -535,7 +743,7 @@ static BOOL validPinText(NSString *text) {
 }
 
 @implementation RSPinPanel
-- (BOOL)canBecomeKeyWindow { return NO; }
+- (BOOL)canBecomeKeyWindow { return self.picture != nil && !self.ignoresMouseEvents; }
 - (BOOL)canBecomeMainWindow { return NO; }
 - (void)orderOut:(id)sender {
     if ([self.contentView isKindOfClass:RSPinCanvas.class]) {
@@ -581,6 +789,7 @@ static BOOL validPinText(NSString *text) {
     [shelf() refresh];
 }
 - (void)togglePassThrough:(id)sender {
+    [(RSPinCanvas *)self.contentView selectTool:RSNone];
     self.ignoresMouseEvents = !self.ignoresMouseEvents;
     ((RSPinCanvas *)self.contentView).hovering = NO;
     self.contentView.needsDisplay = YES;
@@ -608,6 +817,13 @@ static BOOL validPinText(NSString *text) {
 }
 - (void)copyContent:(id)sender {
     if (self.working) return;
+    RSPinCanvas *canvas = (RSPinCanvas *)self.contentView;
+    if (canvas.tool == RSReadText) {
+        NSString *selection = canvas.reading.selectedText;
+        if (selection.length) [self copyHex:selection];
+        else NSBeep();
+        return;
+    }
     [self copyHex:nil];
 }
 - (void)copyHex:(NSString *)hex {
@@ -747,6 +963,9 @@ static BOOL validPinText(NSString *text) {
 }
 - (void)transform:(RSPinOperation)op crop:(CGRect)crop {
     if (self.working || shelf().confirming || !self.picture) return;
+    RSPinCanvas *canvas = (RSPinCanvas *)self.contentView;
+    NSArray<NSValue *> *boxes = op == RSRedact ? [canvas.reading checkedBoxes] : nil;
+    if (op == RSRedact && (self.locked || !boxes.count)) return;
     if (shelf().batchActive || shelf().pending >= MaxPending) {
         [shelf() report:label(@"图片处理中，请稍后重试。", @"Images are busy. Try again shortly.")];
         return;
@@ -758,6 +977,12 @@ static BOOL validPinText(NSString *text) {
     id pixels = CFBridgingRelease(CGImageRetain(source));
     NSData *undo = op == RSUndo ? self.previousPNG : nil;
     __weak RSPinPanel *owner = self;
+    [canvas selectTool:RSNone];
+    if (op == RSRedact) {
+        ++pendingPinEdits;
+        self.redacting = YES;
+        [shelf() refresh];
+    }
     self.working = YES;
     self.contentView.needsDisplay = YES;
     shelf().pending += 1;
@@ -768,16 +993,21 @@ static BOOL validPinText(NSString *text) {
             @try {
                 if (undo) result = CFBridgingRelease(decodeImage(undo, NO, &png));
                 else {
-                    result = CFBridgingRelease(transformPin((__bridge CGImageRef)pixels, op, crop));
+                    CGImageRef processed = op == RSRedact
+                        ? rsPinRedact((__bridge CGImageRef)pixels,boxes)
+                        : transformPin((__bridge CGImageRef)pixels, op, crop);
+                    result = CFBridgingRelease(processed);
                     if (result) png = pngData((__bridge CGImageRef)result);
                 }
             } @catch (NSException *exception) {}
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (op == RSRedact) --pendingPinEdits;
                 shelf().pending -= 1;
                 [shelf() refresh];
                 RSPinPanel *pin = owner;
                 if (!pin || ![shelf().pins containsObject:pin]) return;
                 pin.working = NO;
+                pin.redacting = NO;
                 pin.contentView.needsDisplay = YES;
                 CGImageRef image = (__bridge CGImageRef)result;
                 if (!image || !png) {
@@ -818,6 +1048,8 @@ static BOOL validPinText(NSString *text) {
     [shelf() refresh];
 }
 - (NSMenu *)pinMenu {
+    RSPinCanvas *canvas = (RSPinCanvas *)self.contentView;
+    if (canvas.tool == RSReadText) return canvas.readingMenu;
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
     menu.autoenablesItems = NO;
     menuAction(menu, label(@"复制", @"Copy"), self, @selector(copyContent:)).enabled = !self.working;
@@ -825,6 +1057,8 @@ static BOOL validPinText(NSString *text) {
     if (self.png)
         menuAction(menu, label(@"快速保存 PNG", @"Quick Save PNG"), self, @selector(quickSave:)).enabled = !self.working;
     if (self.png) {
+        menuAction(menu, label(@"识别并选取文字…  E", @"Select Text in Image…  E"), canvas,
+                   @selector(readText:)).enabled = !self.working;
         menuAction(menu, label(@"标注图片…", @"Annotate Image…"), self, @selector(editImage:)).enabled = !self.working;
         NSMenuItem *crop = menuAction(menu, label(@"拖动裁剪…", @"Drag to Crop…"), self, @selector(operate:));
         crop.tag = RSCrop;
@@ -1003,7 +1237,9 @@ static void button(NSView *parent, NSRect frame, NSString *title, id target, SEL
     }
     CGFloat y = 0;
     for (RSPinPanel *pin in self.pins.reverseObjectEnumerator) {
-        if (pin.picture) {
+        if (pin.redacting) {
+            caption(doc, NSMakeRect(22, y + 14, 38, 32), @"•••", 16);
+        } else if (pin.picture) {
             NSImageView *thumb = [NSImageView imageViewWithImage:pin.picture];
             thumb.frame = NSMakeRect(16, y + 8, 46, 46);
             thumb.imageScaling = NSImageScaleProportionallyUpOrDown;
@@ -1423,15 +1659,28 @@ bool rustshot_macos_pin_menu(uint32_t actions, void *context, PinMenuReply reply
                         menuAction(menu, label(zh, en), choice, @selector(selectItem:)).tag = tag;
                 };
                 add(1, @"复制", @"Copy");
-                add(262144, @"复制为 GIF", @"Copy as GIF");
                 add(8, @"复制为纯文本", @"Copy as Plain Text");
                 add(16, @"按选择顺序倒序复制", @"Copy in Reverse Selection Order");
                 add(2, @"贴到屏幕", @"Pin to Screen");
                 add(32768, @"多图贴到屏幕", @"Pin Selected Images");
-                add(65536, @"拼图与 GIF…", @"Combine Images or Create GIF…");
-                add(131072, @"在 Finder 中显示", @"Show in Finder");
                 add(4, @"标注图片…", @"Annotate Image…");
-                add(2048, @"识别文字并收藏…", @"Recognize Text and Save to Favorites…");
+                add(1048576, @"调整大小与格式…", @"Resize and Convert…");
+                add(4194304, @"对比图片…", @"Compare Images…");
+                add(65536, @"拼图与 GIF…", @"Combine Images or Create GIF…");
+                NSMenu *tools = [[NSMenu alloc] initWithTitle:label(@"图片工具", @"Image Tools")];
+                void (^tool)(uint32_t, NSString *, NSString *) = ^(uint32_t tag, NSString *zh, NSString *en) {
+                    if (actions & tag)
+                        menuAction(tools, label(zh, en), choice, @selector(selectItem:)).tag = tag;
+                };
+                tool(2097152, @"查看大图、取色与测量…", @"Inspect, Pick Color and Measure…");
+                tool(8388608, @"分割图片…", @"Split Image…");
+                tool(2048, @"识别文字并收藏…", @"Recognize Text and Save to Favorites…");
+                tool(262144, @"复制为 GIF", @"Copy as GIF");
+                tool(524288, @"转为 PDF…", @"Export as PDF…");
+                tool(16777216, @"批量导出…", @"Batch Export…");
+                if (tools.numberOfItems)
+                    [menu addItemWithTitle:tools.title action:NULL keyEquivalent:@""].submenu = tools;
+                add(131072, @"在 Finder 中显示", @"Show in Finder");
                 if (menu.numberOfItems && (actions & 512)) [menu addItem:NSMenuItem.separatorItem];
                 add(32, @"编辑内容…", @"Edit Content…");
                 add(8192, @"按行拆分", @"Split by Line");
@@ -1569,6 +1818,48 @@ bool rustshot_macos_pin_test_tools(void) {
         if (clipped) CGImageRelease(clipped);
         CGImageRelease(original);
         return ok;
+    }
+}
+
+bool rustshot_macos_pin_test_redacted_png(void) {
+    @autoreleasepool {
+        // Test exact edges and alpha after the same PNG round trip used by
+        // Copy, Save and Undo. A formerly transparent pixel must be opaque.
+        uint8_t pixels[8*8*4] = {0};
+        for (int i=0; i<64; ++i) {
+            if (i==2) continue;
+            pixels[4*i] = pixels[4*i+3] = 255;
+        }
+        CGContextRef c = pinBitmap(8,8,pixels);
+        if (!c) return false;
+        CGImageRef source = CGBitmapContextCreateImage(c);
+        CGContextRelease(c);
+        if (!source) return false;
+        NSData *original = pngData(source);
+        NSValue *mask = [NSValue valueWithRect:NSMakeRect(.1875,.5625,.375,.375)];
+        CGImageRef redacted = rsPinRedact(source,@[mask]);
+        CGImageRelease(source);
+        if (!redacted) return false;
+        NSData *png = pngData(redacted);
+        CGImageRelease(redacted);
+        if (!original || !png) return false;
+        for (NSData *input in @[png,original]) {
+            NSData *encoded = nil;
+            CGImageRef decoded = decodeImage(input,NO,&encoded);
+            if (!decoded) return false;
+            uint8_t out[8*8*4] = {0};
+            c = pinBitmap(8,8,out);
+            if (!c) { CGImageRelease(decoded); return false; }
+            CGContextDrawImage(c,CGRectMake(0,0,8,8),decoded);
+            CGContextRelease(c);
+            CGImageRelease(decoded);
+            for (int i=0; i<64; i++) {
+                bool covered = input == png && i/8<4 && i%8>=1 && i%8<5;
+                const uint8_t black[4] = {0,0,0,255};
+                if (memcmp(out+4*i,covered ? black : pixels+4*i,4)) return false;
+            }
+        }
+        return true;
     }
 }
 

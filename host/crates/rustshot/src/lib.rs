@@ -11,6 +11,11 @@ mod geometry;
 mod pin_color_display;
 
 #[cfg(any(windows, target_os = "macos"))]
+mod ocr_sensitive_formats;
+#[cfg(any(target_os = "macos", all(windows, test)))]
+mod macos_pin_ocr;
+
+#[cfg(any(windows, target_os = "macos"))]
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[cfg(any(windows, target_os = "macos"))]
 mod capture_image;
@@ -74,6 +79,15 @@ pub mod macos_record;
 
 #[cfg(target_os = "macos")]
 pub mod macos_image_tools;
+
+#[cfg(target_os = "macos")]
+mod image_split;
+
+#[cfg(any(target_os = "macos", all(windows, test)))]
+pub mod macos_image_batch;
+
+#[cfg(target_os = "macos")]
+pub mod macos_image_inspect;
 
 #[cfg(target_os = "macos")]
 #[path = "image_tool_geometry.rs"]

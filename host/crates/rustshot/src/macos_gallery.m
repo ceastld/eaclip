@@ -5,6 +5,7 @@
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import "macos_local_file.h"
+#import "macos_gallery_gif.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
@@ -20,8 +21,9 @@ extern int rustshot_macos_edit_image(const uint8_t *, size_t);
 extern int rustshot_macos_clipboard_version(int64_t *);
 
 typedef NSDictionary<NSString *, id> *GalleryEntry;
+typedef struct { uint64_t device, inode; } RSGFileID;
 typedef NS_ENUM(NSInteger, GalleryChange) { GReload, GImport, GStar, GRemove, GClear };
-typedef NS_ENUM(NSInteger, GalleryAction) { GOpen, GReveal, GCopy, GEdit, GPin };
+typedef NS_ENUM(NSInteger, GalleryAction) { GOpen, GReveal, GCopy, GEdit, GPin, GConvert };
 enum { MaxEntries = 2000, MaxIndex = 8 * 1024 * 1024, MaxImage = 64 * 1024 * 1024 };
 static const char *IndexName = "index.json";
 
@@ -140,7 +142,7 @@ static BOOL gStore(int dir, NSArray<GalleryEntry> *rows) {
 
 // Indexing reads only the selected file's metadata. The first thumbnail or
 // explicit action validates content separately against the recorded identity.
-static GalleryEntry gEntry(NSURL *url) {
+static GalleryEntry gEntryChecked(NSURL *url, RSGFileID expected) {
     if (!url.isFileURL || (url.host.length && ![url.host.lowercaseString isEqual:@"localhost"]) ||
         url.user || url.password || url.port || url.query || url.fragment) return nil;
     NSString *path = url.path, *kind = gKind(path);
@@ -151,9 +153,14 @@ static GalleryEntry gEntry(NSURL *url) {
     NSString *identity = gIdentity(fd);
     BOOL valid = identity && fstat(fd, &s) == 0;
     close(fd);
-    if (!valid) return nil;
+    if (!valid || (expected.inode && (expected.device != (uint64_t)s.st_dev ||
+                                      expected.inode != (uint64_t)s.st_ino))) return nil;
     return @{@"path":path, @"kind":kind, @"identity":identity, @"size":@(s.st_size),
              @"added":@((long long)NSDate.date.timeIntervalSince1970), @"star":@NO};
+}
+
+static GalleryEntry gEntry(NSURL *url) {
+    return gEntryChecked(url, (RSGFileID){0});
 }
 
 static BOOL gMatches(GalleryEntry row, NSInteger filter, NSString *query) {
@@ -189,10 +196,11 @@ static BOOL gMatches(GalleryEntry row, NSInteger filter, NSString *query) {
         off_t end = data.requestsAllDataToEndOfResource ? self.size :
             start + MIN(self.size - start, (off_t)data.requestedLength);
         if (pos > end || end - pos > (off_t)self.remaining) return NO;
-        while (pos < end && ![request isCancelled]) {
+        while (pos < end && ![request isCancelled]) @autoreleasepool {
             NSUInteger wanted = (NSUInteger)MIN(end - pos, 128 * 1024);
             NSMutableData *part = [NSMutableData dataWithLength:wanted];
             ssize_t n = pread(self.handle, part.mutableBytes, wanted, pos);
+            if (n < 0 && errno == EINTR) continue;
             if (n <= 0) {
                 [request finishLoadingWithError:[NSError errorWithDomain:NSPOSIXErrorDomain code:EIO userInfo:nil]];
                 return YES;
@@ -215,21 +223,55 @@ static BOOL gMovieHeader(int fd) {
          !memcmp(header + 4, "mdat", 4) || !memcmp(header + 4, "wide", 4));
 }
 
-static id gMoviePreview(int fd, GalleryEntry row) {
+static AVURLAsset *gMovieAsset(int fd, GalleryEntry row, NSUInteger budget, id *lease) {
     if (!gMovieHeader(fd)) return nil;
-    __attribute__((objc_precise_lifetime)) RSGFilmSource *source = [RSGFilmSource new];
+    RSGFilmSource *source = [RSGFilmSource new];
     source.handle = dup(fd);
     if (source.handle < 0) return nil;
     source.size = [row[@"size"] longLongValue];
-    source.remaining = 32 * 1024 * 1024;
+    source.remaining = budget;
     BOOL mov = [[row[@"path"] pathExtension].lowercaseString isEqual:@"mov"];
     source.type = mov ? UTTypeQuickTimeMovie.identifier : UTTypeMPEG4Movie.identifier;
-    source.url = [NSURL URLWithString:mov ? @"eaclip-media://local/frame.mov" : @"eaclip-media://local/frame.mp4"];
+    NSString *url = [NSString stringWithFormat:@"eaclip-media://local/%@.%@",NSUUID.UUID.UUIDString,mov ? @"mov" : @"mp4"];
+    source.url = [NSURL URLWithString:url];
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:source.url options:@{
-        AVURLAssetReferenceRestrictionsKey: @(AVAssetReferenceRestrictionForbidAll)
+        AVURLAssetReferenceRestrictionsKey: @(AVAssetReferenceRestrictionForbidAll),
+        AVURLAssetPreferPreciseDurationAndTimingKey: @YES
     }];
     dispatch_queue_t reader = dispatch_queue_create("cc.alinko.gallery.movie", DISPATCH_QUEUE_SERIAL);
     [asset.resourceLoader setDelegate:source queue:reader];
+    *lease = source;
+    return asset;
+}
+
+static BOOL gMP4(GalleryEntry row) {
+    return [row[@"kind"] isEqual:@"Movie"] && [[row[@"path"] pathExtension].lowercaseString isEqual:@"mp4"];
+}
+
+NSDictionary *rsgMP4Entry(NSURL *url) {
+    GalleryEntry row = gEntry(url);
+    return gMP4(row) ? row : nil;
+}
+
+BOOL rsgMP4Current(NSDictionary *entry) {
+    int fd = gCurrent(entry);
+    if (fd < 0) return NO;
+    close(fd);
+    return YES;
+}
+
+AVURLAsset *rsgMP4Asset(NSDictionary *entry, id *lease) {
+    if (!gMP4(entry) || [entry[@"size"] unsignedLongLongValue] > 512ULL*1024*1024) return nil;
+    int fd = gCurrent(entry);
+    if (fd < 0) return nil;
+    @try { return gMovieAsset(fd,entry,4ULL*1024*1024*1024,lease); }
+    @finally { close(fd); }
+}
+
+static id gMoviePreview(int fd, GalleryEntry row) {
+    __attribute__((objc_precise_lifetime)) id source = nil;
+    AVURLAsset *asset = gMovieAsset(fd,row,32*1024*1024,&source);
+    if (!asset) return nil;
     AVAssetImageGenerator *generator = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
     generator.appliesPreferredTrackTransform = YES;
     generator.maximumSize = CGSizeMake(224, 144);
@@ -315,14 +357,16 @@ static NSUInteger gFind(NSArray<GalleryEntry> *rows, NSString *path) {
 
 // Serial read/modify/replace. A stale star/remove/clear never applies to newly
 // imported objects. None of these operations unlinks or rewrites the media.
-static NSArray<GalleryEntry> *gUpdate(int dir, GalleryChange change, NSArray<NSURL *> *urls,
-                                      GalleryEntry selected, NSArray *shown, NSUInteger *skipped) {
+static NSArray<GalleryEntry> *gUpdateChecked(int dir, GalleryChange change, NSArray<NSURL *> *urls,
+    GalleryEntry selected, NSArray *shown, NSUInteger *skipped, RSGFileID expected) {
     NSArray *before = gLoad(dir);
     if (!before || change == GReload) return before;
     NSMutableArray<GalleryEntry> *rows = [before mutableCopy];
     if (change == GImport) {
         for (NSURL *url in urls.reverseObjectEnumerator) {
-            GalleryEntry row = gEntry(url);
+            // The queued catalog transaction may run well after publication.
+            // Verify the item against the writer's descriptor at indexing time.
+            GalleryEntry row = gEntryChecked(url, expected);
             if (!row) { ++*skipped; continue; }
             NSUInteger index = gFind(rows, row[@"path"]);
             if (index != NSNotFound) {
@@ -380,6 +424,7 @@ static NSArray<GalleryEntry> *gUpdate(int dir, GalleryChange change, NSArray<NSU
 @property(nonatomic) NSUInteger pending;
 @property(nonatomic) BOOL acting;
 - (void)update:(GalleryChange)change urls:(NSArray<NSURL *> *)urls;
+- (void)update:(GalleryChange)change urls:(NSArray<NSURL *> *)urls expected:(RSGFileID)expected;
 - (void)show;
 @end
 
@@ -479,7 +524,8 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
         [self button:gText(@"在 Finder 中显示", @"Show in Finder") x:106 y:9 width:145 action:@selector(media:)],
         [self button:gText(@"复制图片", @"Copy Image") x:255 y:9 width:115 action:@selector(media:)],
         [self button:gText(@"标注…", @"Annotate…") x:374 y:9 width:104 action:@selector(media:)],
-        [self button:gText(@"贴到屏幕", @"Pin to Screen") x:482 y:9 width:119 action:@selector(media:)]
+        [self button:gText(@"贴到屏幕", @"Pin to Screen") x:482 y:9 width:119 action:@selector(media:)],
+        [self button:gText(@"转 GIF…", @"To GIF…") x:255 y:9 width:115 action:@selector(media:)]
     ];
     for (NSUInteger i = 0; i < self.actions.count; i++) self.actions[i].tag = i;
     self.star = [self button:gText(@"加星", @"Star") x:606 y:9 width:97 action:@selector(starItem:)];
@@ -495,6 +541,11 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
     self.actions[GOpen].title = movie ? gText(@"播放", @"Play") : gText(@"打开", @"Open");
     self.actions[GOpen].enabled = self.actions[GReveal].enabled = ready;
     self.actions[GCopy].enabled = ready && !movie;
+    self.actions[GCopy].hidden = gMP4(entry);
+    self.actions[GConvert].hidden = !gMP4(entry);
+    self.actions[GConvert].enabled = ready && gMP4(entry);
+    self.actions[GConvert].toolTip = gText(@"选择一段本机 MP4 转为无声 GIF（源文件最多 512 MB）。",
+        @"Convert a local MP4 up to 512 MB to a silent GIF clip.");
     self.actions[GEdit].enabled = self.actions[GPin].enabled = ready && image;
     self.star.title = [entry[@"star"] boolValue] ? gText(@"取消星标", @"Unstar") : gText(@"加星", @"Star");
     self.star.enabled = self.remove.enabled = ready && !self.pending;
@@ -586,6 +637,9 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
     return cell;
 }
 - (void)update:(GalleryChange)change urls:(NSArray<NSURL *> *)urls {
+    [self update:change urls:urls expected:(RSGFileID){0}];
+}
+- (void)update:(GalleryChange)change urls:(NSArray<NSURL *> *)urls expected:(RSGFileID)expected {
     GalleryEntry selected = self.selected;
     NSArray *shown = self.all;
     NSString *root = self.root;
@@ -597,7 +651,7 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
             NSUInteger skipped = 0;
             NSArray *rows = nil;
             if (dir >= 0) {
-                @try { rows = gUpdate(dir, change, urls, selected, shown, &skipped); }
+                @try { rows = gUpdateChecked(dir, change, urls, selected, shown, &skipped, expected); }
                 @catch (NSException *error) {}
                 @finally { close(dir); }
             }
@@ -670,7 +724,9 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
     GalleryAction action = sender.tag;
     BOOL movie = [entry[@"kind"] isEqual:@"Movie"];
     BOOL gif = [entry[@"kind"] isEqual:@"GIF"];
-    if ((movie && action >= GCopy) || (gif && action >= GEdit)) return;
+    if (action == GConvert) {
+        if (!gMP4(entry)) return;
+    } else if ((movie && action >= GCopy) || (gif && action >= GEdit)) return;
     int64_t version = -1;
     if (action == GCopy && rustshot_macos_clipboard_version(&version) != 0) {
         self.status.stringValue = gText(@"剪贴板不可用。", @"Clipboard unavailable.");
@@ -738,6 +794,7 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
                         }
                         case GEdit: ok = !rustshot_macos_edit_image(bytes.bytes, bytes.length); break;
                         case GPin: ok = !rustshot_macos_pin_image(bytes.bytes, bytes.length); break;
+                        case GConvert: ok = rsgOpenGIF(entry); break;
                     }
                 } @catch (NSException *error) {}
                 self.status.stringValue = ok ? (action == GCopy ? gText(@"已复制图片", @"Image copied") :
@@ -795,14 +852,22 @@ int rustshot_gallery_show(void) {
 }
 
 bool rustshot_gallery_busy(void) {
-    return NSThread.isMainThread && gallery.pending != 0;
+    return NSThread.isMainThread && (gallery.pending != 0 || rsgGIFBusy());
 }
 
 // Called exclusively after a successful user-initiated save, on AppKit's queue.
-void rustshot_gallery_saved(NSURL *url) {
+static void gSaved(NSURL *url, RSGFileID expected) {
     if (!NSThread.isMainThread || !gallery || !url.isFileURL || !gKind(url.path)) return;
-    @try { [gallery update:GImport urls:@[[url copy]]]; }
+    @try { [gallery update:GImport urls:@[[url copy]] expected:expected]; }
     @catch (NSException *error) {}
+}
+
+void rustshot_gallery_saved(NSURL *url) {
+    gSaved(url, (RSGFileID){0});
+}
+
+void rustshot_gallery_saved_if_current(NSURL *url, uint64_t device, uint64_t inode) {
+    if (inode) gSaved(url, (RSGFileID){device, inode});
 }
 
 // Synthetic off-screen tests. No entry point touches the live catalog,
@@ -878,6 +943,11 @@ bool rustshot_gallery_test_media(void) {
     }
 }
 
+static NSArray<GalleryEntry> *gUpdate(int dir, GalleryChange change, NSArray<NSURL *> *urls,
+                                      GalleryEntry selected, NSArray *shown, NSUInteger *skipped) {
+    return gUpdateChecked(dir, change, urls, selected, shown, skipped, (RSGFileID){0});
+}
+
 bool rustshot_gallery_test_catalog(void) {
     @autoreleasepool {
         char root[] = "/private/tmp/eaclip-gallery-XXXXXX";
@@ -908,10 +978,18 @@ bool rustshot_gallery_test_catalog(void) {
                 ![gLoad(dir) isEqualToArray:rows]) return false;
             // All media actions use gCurrent. A replacement at the same path
             // must be rejected until the user explicitly imports it again.
+            struct stat published;
+            if (fstatat(parent, "fixture.png", &published, AT_SYMLINK_NOFOLLOW)) return false;
+            RSGFileID expected = {(uint64_t)published.st_dev, (uint64_t)published.st_ino};
+            if (!expected.inode || !gEntryChecked(url, expected)) return false;
             if (renameat(parent, "fixture.png", parent, "old.png") ||
                 ![png writeToURL:url options:NSDataWritingAtomic error:NULL]) return false;
             int stale = gCurrent(initial);
             if (stale >= 0) { close(stale); return false; }
+            NSArray *delayed = gUpdateChecked(dir, GImport, @[url], nil, nil, &skipped, expected);
+            if (skipped != 1 || ![delayed isEqualToArray:rows] || ![gLoad(dir) isEqualToArray:rows])
+                return false;
+            skipped = 0;
             rows = gUpdate(dir, GImport, @[url], nil, nil, &skipped);
             if (rows.count != 1 || ![rows.firstObject[@"star"] boolValue] ||
                 !gThumbnail(rows.firstObject)) return false;

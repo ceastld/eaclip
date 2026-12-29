@@ -11,6 +11,12 @@ impl ClipboardPreview {
     }
 
     fn accepts_phrase_drop(&self, drag: &ContentDrag) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.loading || self.page_generation != self.generation || self.generation != drag.generation
+            || self.phrases.loading || self.phrases.dirty || self.phrases.error.is_some()
+        {
+            return false;
+        }
         self.phrase_enabled()
             && !self.favorites_active
             && !self.exit_pending
@@ -66,6 +72,12 @@ impl ClipboardPreview {
             painted.offer(&drag, bounds, window, host.clone());
         }).absolute().inset_0())
         .on_drop(cx.listener(move |this, drag: &ContentDrag, window, cx| {
+            #[cfg(target_os = "macos")]
+            if !this.macos_history_drag_current(drag, window, cx)
+                || this.phrases.tree.revision != destination.revision
+            {
+                return;
+            }
             if !this.accepts_phrase_drop(drag) || this.phrase_drop_folder() != destination.folder || !drag.claim() {
                 return;
             }

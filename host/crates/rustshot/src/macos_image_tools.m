@@ -3,6 +3,10 @@
 #import <AppKit/AppKit.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import "macos_image_adjust.h"
+#include <limits.h>
+#include <math.h>
+#include <stdlib.h>
 #include <errno.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -10,23 +14,23 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-extern void rustshot_gallery_saved(NSURL *);
+extern void rustshot_gallery_saved_if_current(NSURL *, uint64_t, uint64_t);
 
-typedef struct { size_t items; uint64_t pixels; uint32_t side; } ToolLimits;
-typedef struct { uint32_t width, height; } ToolSize;
 typedef struct { uint32_t x, y, width, height; } ToolPlacement;
 typedef bool (*Planner)(const ToolSize *, size_t, uint32_t, uint32_t, uint32_t,
                         ToolPlacement *, ToolSize *);
 typedef struct { uint32_t mode, columns, gap; double seconds; } ToolOptions;
-enum { RSVertical, RSHorizontal, RSGrid, RSLongImage, RSAnimation };
-enum { ToolOK, ToolCount, ToolInput, ToolSizeError, ToolExists, ToolSave, ToolCancel };
+enum { RSVertical, RSHorizontal, RSGrid, RSLongImage, RSAnimation, RSPdf };
 
-static NSString *toolError(int status) {
+NSString *rsImageToolError(int status) {
     switch (status) {
         case ToolCount: return @"请选择 2 至 4096 张本地静态图片。";
+        case ToolPdfCount: return @"请选择 1 至 128 张本地静态图片。";
+        case ToolPdfSize: return @"PDF 每页最多 3200 万像素，全部图片合计最多 2.56 亿像素。";
         case ToolInput: return @"无法打开图片，请检查文件是否已下载到本地、格式是否受支持，且不是动图或多页文件。";
         case ToolSizeError: return @"图片过大。输入和输出各限 3200 万像素，单边最多 65535 像素。GIF 按全部帧合计。";
         case ToolExists: return @"文件已存在，请选择其他文件名。";
+        case ToolOutputLimit: return @"文件超过 64 MiB，请减小尺寸或改用 JPEG。";
         default: return @"图片导出失败，请检查可用空间和文件夹的写入权限。";
     }
 }
@@ -50,7 +54,8 @@ static int decodeStaticImage(CGImageSourceRef source, ToolLimits limits, uint64_
     NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
     uint64_t w = [props[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedLongLongValue];
     uint64_t h = [props[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedLongLongValue];
-    if (!w || !h || w > limits.side || h > limits.side || w * h > *remaining) return ToolSizeError;
+    if (!w || !h || w > limits.side || h > limits.side || w * h > *remaining || w * h > 32000000)
+        return ToolSizeError;
     NSDictionary *options = @{
         (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
         (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
@@ -90,15 +95,18 @@ static int readStaticImage(id input, ToolLimits limits, uint64_t *remaining,
         } @finally { CFRelease(source); }
     }
     NSURL *url = input;
+    if (!url.isFileURL) return ToolInput;
+    int fd = gLocal(url.path, NO);
+    if (fd < 0) return ToolInput;
     struct stat st;
-    NSNumber *local = nil;
-    if (!url.isFileURL || ![url getResourceValue:&local forKey:NSURLVolumeIsLocalKey error:NULL] ||
-        !local.boolValue || lstat(url.fileSystemRepresentation, &st) || !S_ISREG(st.st_mode) ||
-        st.st_size <= 0 || (uint64_t)st.st_size > limits.pixels * 4 + 1024 * 1024) return ToolInput;
-#ifdef SF_DATALESS
-    if (st.st_flags & SF_DATALESS) return ToolInput;
-#endif
-    CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+    NSData *data = nil;
+    @try {
+        if (fstat(fd,&st) || st.st_size <= 0 || st.st_size > 128000000 + 1024*1024) return ToolInput;
+        NSFileHandle *file = [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:NO];
+        data = [file readDataUpToLength:(NSUInteger)st.st_size error:NULL];
+        if (data.length != (NSUInteger)st.st_size) return ToolInput;
+    } @finally { close(fd); }
+    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
     if (!source) return ToolInput;
     @try {
         return decodeStaticImage(source,limits,remaining,images,size,nil);
@@ -107,13 +115,33 @@ static int readStaticImage(id input, ToolLimits limits, uint64_t *remaining,
     }
 }
 
-static CGContextRef newBitmap(ToolSize size) {
-    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    if (!space) return NULL;
-    CGContextRef context = CGBitmapContextCreate(NULL, size.width, size.height, 8, size.width * 4,
-        space, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-    CGColorSpaceRelease(space);
-    return context;
+int rsToolLoadStill(id input, ToolLimits limits, uint64_t *remaining, CGImageRef *out) {
+    if (!out) return ToolInput;
+    *out = NULL;
+    if (!input || !remaining) return ToolInput;
+    @autoreleasepool {
+        @try {
+            NSMutableArray *images = [NSMutableArray arrayWithCapacity:1];
+            uint64_t budget = MIN(*remaining,limits.pixels);
+            uint64_t available = budget;
+            ToolSize size;
+            int status = readStaticImage(input,limits,&available,images,&size);
+            if (status) return status;
+            if (images.count != 1 || available >= budget) return ToolInput;
+            *out = CGImageRetain((__bridge CGImageRef)images.firstObject);
+            *remaining -= budget - available;
+            return ToolOK;
+        } @catch (NSException *error) { return ToolInput; }
+    }
+}
+
+int rustshot_decode_still(NSData *data, uint64_t *remaining, CGImageRef *out) {
+    if (!out) return ToolInput;
+    *out = NULL;
+    if (!data.length || data.length > 128000000 + 1024*1024) return ToolInput;
+    RSHistoryImage *source = [RSHistoryImage new];
+    source.data = data;
+    return rsToolLoadStill(source,(ToolLimits){1,32000000,65535},remaining,out);
 }
 
 static int encodeImages(NSArray *images, ToolOptions options, ToolSize canvas,
@@ -163,11 +191,75 @@ static int encodeImages(NSArray *images, ToolOptions options, ToolSize canvas,
     }
 }
 
-static int exportImages(NSArray *urls, NSURL *target, ToolOptions options,
-                        Planner planner, ToolLimits limits, atomic_bool *cancel) {
-    if (urls.count < 2 || urls.count > limits.items) return ToolCount;
+// The PDF path never builds a stitched bitmap. One oriented image per page
+// allows mixed aspect ratios and bounds the live decode to a single raster.
+static int encodePdf(NSArray *sources, NSURL *file, ToolLimits limits,
+                     NSUInteger paper, CGFloat margin, atomic_bool *cancel) {
+    if (paper > 2 || !isfinite(margin) || margin < 0 || margin > 72) return ToolInput;
+    CGContextRef pdf = CGPDFContextCreateWithURL((__bridge CFURLRef)file, NULL, NULL);
+    if (!pdf) return ToolSave;
+    uint64_t remaining = limits.pixels;
+    @try {
+        for (id source in sources) {
+            @autoreleasepool {
+                if (atomic_load(cancel)) return ToolCancel;
+                NSMutableArray *page = [NSMutableArray arrayWithCapacity:1];
+                ToolSize size = {0};
+                int result = readStaticImage(source,limits,&remaining,page,&size);
+                if (result) return result == ToolSizeError ? ToolPdfSize : result;
+                if (atomic_load(cancel)) return ToolCancel;
+                CGFloat w = size.width, h = size.height;
+                CGSize sheet;
+                if (paper == 0) {
+                    CGFloat factor = MIN(1.,(14400.-2*margin)/MAX(w,h));
+                    sheet = CGSizeMake(w*factor+2*margin,h*factor+2*margin);
+                } else {
+                    sheet = paper == 1 ? CGSizeMake(595.276,841.890) : CGSizeMake(612,792);
+                    if (w > h) sheet = CGSizeMake(sheet.height,sheet.width);
+                }
+                CGRect box = (CGRect){CGPointZero,sheet};
+                CGFloat scale = MIN((sheet.width-2*margin)/w,(sheet.height-2*margin)/h);
+                CGRect dest = CGRectMake((sheet.width-w*scale)/2,(sheet.height-h*scale)/2,
+                                         w*scale,h*scale);
+                NSDictionary *settings = @{(__bridge NSString *)kCGPDFContextMediaBox:
+                    [NSData dataWithBytes:&box length:sizeof(box)]};
+                CGPDFContextBeginPage(pdf,(__bridge CFDictionaryRef)settings);
+                CGContextSetRGBFillColor(pdf,1,1,1,1);
+                CGContextFillRect(pdf,box);
+                CGContextDrawImage(pdf,dest,(__bridge CGImageRef)page.firstObject);
+                CGPDFContextEndPage(pdf);
+            }
+        }
+    } @finally {
+        CGPDFContextClose(pdf);
+        CGContextRelease(pdf);
+    }
+    if (atomic_load(cancel)) return ToolCancel;
+    CGPDFDocumentRef doc = CGPDFDocumentCreateWithURL((__bridge CFURLRef)file);
+    if (!doc) return ToolSave;
+    BOOL complete = CGPDFDocumentGetNumberOfPages(doc) == sources.count;
+    for (size_t i=1; complete && i<=sources.count; ++i) {
+        CGPDFPageRef page = CGPDFDocumentGetPage(doc,i);
+        complete = page && !CGRectIsEmpty(CGPDFPageGetBoxRect(page,kCGPDFMediaBox));
+    }
+    CGPDFDocumentRelease(doc);
+    return complete ? ToolOK : ToolSave;
+}
+
+static int exportImagesTo(NSArray *urls, NSURL *target, ToolOptions options,
+                          Planner planner, ToolLimits limits, atomic_bool *cancel, struct stat *published) {
+    BOOL pdf = options.mode == RSPdf;
+    if (pdf && (!urls.count || urls.count > 128)) return ToolPdfCount;
+    if (!pdf && (urls.count < 2 || urls.count > limits.items)) return ToolCount;
+    if (atomic_load(cancel)) return ToolCancel;
     struct stat st;
-    if (!target.isFileURL) return ToolSave;
+    if (!target.isFileURL || !gPathOK(target.path)) return ToolSave;
+    int dir = gLocal(target.URLByDeletingLastPathComponent.path, YES);
+    if (dir < 0) return ToolSave;
+    struct stat destination;
+    int error = fstat(dir,&destination);
+    close(dir);
+    if (error) return ToolSave;
     if (!lstat(target.fileSystemRepresentation, &st)) return ToolExists;
     if (errno != ENOENT) return ToolSave;
     NSMutableArray *images = [NSMutableArray arrayWithCapacity:urls.count];
@@ -175,7 +267,7 @@ static int exportImages(NSArray *urls, NSURL *target, ToolOptions options,
     NSMutableData *cells = [NSMutableData dataWithLength:urls.count * sizeof(ToolPlacement)];
     ToolSize *input = sizes.mutableBytes;
     uint64_t remaining = limits.pixels;
-    for (NSUInteger i = 0; i < urls.count; ++i) {
+    for (NSUInteger i = 0; !pdf && i < urls.count; ++i) {
         @autoreleasepool {
             if (atomic_load(cancel)) return ToolCancel;
             int status = readStaticImage(urls[i], limits, &remaining, images, &input[i]);
@@ -183,25 +275,43 @@ static int exportImages(NSArray *urls, NSURL *target, ToolOptions options,
         }
     }
     ToolSize canvas;
-    if (!planner(sizes.bytes, urls.count, options.mode, options.columns, options.gap,
+    if (!pdf && !planner(sizes.bytes, urls.count, options.mode, options.columns, options.gap,
                  cells.mutableBytes, &canvas)) return ToolSizeError;
     NSURL *parent = target.URLByDeletingLastPathComponent;
     NSString *name = [@".eaclip-images-" stringByAppendingString:NSUUID.UUID.UUIDString];
     NSURL *folder = [parent URLByAppendingPathComponent:name isDirectory:YES];
-    if (![NSFileManager.defaultManager createDirectoryAtURL:folder withIntermediateDirectories:NO
-        attributes:@{NSFilePosixPermissions: @(0700)} error:NULL]) return ToolSave;
-    NSURL *file = [folder URLByAppendingPathComponent:target.lastPathComponent];
+    dir = gLocal(parent.path,YES);
+    if (dir < 0) return ToolSave;
+    NSString *filename = target.lastPathComponent;
+    NSURL *file = [folder URLByAppendingPathComponent:filename];
+    int staging = -1;
+    const char *leaf = filename.fileSystemRepresentation;
+    const char *stage = name.fileSystemRepresentation;
     @try {
-        int status = encodeImages(images, options, canvas, cells.bytes, file, cancel);
+        if (fstat(dir,&st) || st.st_dev != destination.st_dev || st.st_ino != destination.st_ino ||
+            mkdirat(dir,stage,0700)) return ToolSave;
+        staging = gChild(dir,stage,YES);
+        if (staging < 0 || fstat(staging,&st) || !currentToolPath(folder,YES,&st)) return ToolSave;
+        int status = pdf ? encodePdf(urls, file, limits, options.columns, options.gap, cancel)
+                         : encodeImages(images, options, canvas, cells.bytes, file, cancel);
         if (status) return status;
         if (atomic_load(cancel)) return ToolCancel;
         // Also protect an existing destination created while encoding.
-        if (renamex_np(file.fileSystemRepresentation, target.fileSystemRepresentation, RENAME_EXCL))
+        if (!currentToolPath(parent,YES,&destination) || !currentToolPath(folder,YES,&st) ||
+            fstatat(staging,leaf,&st,AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode) ||
+            st.st_nlink != 1 || !st.st_size) return ToolSave;
+        if (renameatx_np(staging,leaf,dir,leaf,RENAME_EXCL))
             return errno == EEXIST ? ToolExists : ToolSave;
+        if (!currentToolPath(target,NO,&st)) return ToolSave;
+        if (published) *published = st;
         return ToolOK;
     } @finally {
-        unlink(file.fileSystemRepresentation);
-        rmdir(folder.fileSystemRepresentation);
+        if (staging >= 0) {
+            unlinkat(staging,leaf,0);
+            close(staging);
+            unlinkat(dir,stage,AT_REMOVEDIR);
+        }
+        close(dir);
     }
 }
 
@@ -209,7 +319,7 @@ static atomic_bool toolsBusy;
 bool rustshot_image_tools_busy(void) { return atomic_load(&toolsBusy); }
 
 static NSMutableArray<RSHistoryImage *> *copyHistory(const RSHistoryBytes *parts, size_t count, ToolLimits limits) {
-    if (!parts || count<2 || count>limits.items) return nil;
+    if (!parts || !count || count>limits.items) return nil;
     NSUInteger remaining = 64*1024*1024;
     NSMutableArray *items = [NSMutableArray arrayWithCapacity:count];
     for (size_t i=0; i<count; i++) {
@@ -224,7 +334,7 @@ static NSMutableArray<RSHistoryImage *> *copyHistory(const RSHistoryBytes *parts
 }
 
 static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, atomic_bool *cancel) {
-    if (items.count<2 || items.count>limits.items) return ToolCount;
+    if (!items.count || items.count>limits.items) return ToolCount;
     uint64_t remaining = limits.pixels;
     for (RSHistoryImage *item in items) {
         @autoreleasepool {
@@ -237,6 +347,7 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
 }
 
 @interface EaClipImageTools : NSObject <NSTableViewDataSource, NSTableViewDelegate, NSOpenSavePanelDelegate>
+@property(nonatomic) BOOL pdf;
 - (void)choose:(Planner)planner limits:(ToolLimits)limits;
 - (void)chooseHistory:(NSMutableArray<RSHistoryImage *> *)items planner:(Planner)planner limits:(ToolLimits)limits;
 - (void)chooseOutput;
@@ -301,6 +412,11 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
 }
 
 - (void)modeChanged:(id)sender {
+    if (_pdf) {
+        _save.allowedContentTypes = @[UTTypePDF];
+        _save.nameFieldStringValue = @"EaClip.pdf";
+        return;
+    }
     BOOL gif = _mode.indexOfSelectedItem == RSAnimation;
     _columns.enabled = _mode.indexOfSelectedItem == RSGrid;
     _gap.enabled = !gif;
@@ -346,6 +462,16 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
         button.frame = NSMakeRect(i * 148, 76, 144, 28);
         [box addSubview:button];
     }
+    if (_pdf) {
+        _columns = [self picker:@[@"适合原图", @"A4", @"Letter"] title:@"纸张"
+            frame:NSMakeRect(52,39,162,28) view:box];
+        _gap = [self picker:@[@"0 pt", @"12 pt", @"24 pt", @"36 pt"] title:@"页边距"
+            frame:NSMakeRect(281,39,156,28) view:box];
+        NSTextField *tip = [NSTextField labelWithString:@"每张图片一页，按上方顺序导出。纸张随图片方向自动旋转。"];
+        tip.frame = NSMakeRect(0,6,440,22);
+        [box addSubview:tip];
+        return box;
+    }
     _mode = [self picker:@[@"纵向拼接", @"横向拼接", @"网格拼图", @"等宽长图", @"GIF 动图"]
         title:@"布局" frame:NSMakeRect(52, 39, 162, 28) view:box];
     _mode.target = self;
@@ -364,12 +490,11 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
     if (_progress) [NSStatusBar.systemStatusBar removeStatusItem:_progress];
     _progress = nil;
     if (status == ToolOK) {
-        rustshot_gallery_saved(target);
         [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[target]];
     } else if (status != ToolCancel) {
         NSAlert *alert = [NSAlert new];
         alert.messageText = @"EaClip 图片工具";
-        alert.informativeText = toolError(status);
+        alert.informativeText = rsImageToolError(status);
         [alert runModal];
     }
     atomic_store(&toolsBusy, false);
@@ -389,21 +514,31 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
 }
 
 - (void)exportTo:(NSURL *)target {
-    ToolOptions options = {(uint32_t)_mode.indexOfSelectedItem,
-                           (uint32_t)_columns.titleOfSelectedItem.intValue,
-                           (uint32_t)_gap.titleOfSelectedItem.intValue,
-                           _speed.titleOfSelectedItem.doubleValue};
+    ToolOptions options = {0};
+    options.gap = (uint32_t)_gap.titleOfSelectedItem.intValue;
     NSArray *ordered = [_sources copy];
-    [self progress:@"正在合成图片…"];
+    if (_pdf) {
+        options.mode = RSPdf;
+        options.columns = (uint32_t)_columns.indexOfSelectedItem;
+    } else {
+        options.mode = (uint32_t)_mode.indexOfSelectedItem;
+        options.columns = (uint32_t)_columns.titleOfSelectedItem.intValue;
+        options.seconds = _speed.titleOfSelectedItem.doubleValue;
+    }
+    [self progress:_pdf ? @"正在导出 PDF…" : @"正在合成图片…"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             int status;
+            struct stat output = {0};
             @try {
-                status = exportImages(ordered, target, options, self->_planner, self->_limits, &self->_cancel);
+                status = exportImagesTo(ordered, target, options, self->_planner, self->_limits, &self->_cancel,&output);
             } @catch (NSException *exception) {
                 status = ToolSave;
             }
-            dispatch_async(dispatch_get_main_queue(), ^{ [self complete:status target:target]; });
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!status && !self->_pdf) rustshot_gallery_saved_if_current(target,output.st_dev,output.st_ino);
+                [self complete:status target:target];
+            });
         }
     });
 }
@@ -412,13 +547,13 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
     struct stat info;
     if (lstat(url.fileSystemRepresentation, &info) && errno == ENOENT) return YES;
     if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteFileExistsError
-        userInfo:@{NSLocalizedDescriptionKey:toolError(ToolExists)}];
+        userInfo:@{NSLocalizedDescriptionKey:rsImageToolError(ToolExists)}];
     return NO;
 }
 
 - (void)chooseOutput {
     _save = [NSSavePanel savePanel];
-    _save.title = @"拼接图片与制作 GIF";
+    _save.title = _pdf ? @"将图片转为 PDF" : @"拼接图片与制作 GIF";
     _save.prompt = @"导出";
     _save.delegate = self;
     _save.canCreateDirectories = YES;
@@ -449,7 +584,10 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
             @catch (NSException *error) {}
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (atomic_load(&self->_cancel)) { [self complete:ToolCancel target:nil]; return; }
-                if (status) { [self complete:status target:nil]; return; }
+                if (status) {
+                    [self complete:self->_pdf && status == ToolSizeError ? ToolPdfSize : status target:nil];
+                    return;
+                }
                 @try {
                     if (self->_progress) [NSStatusBar.systemStatusBar removeStatusItem:self->_progress];
                     self->_progress = nil;
@@ -466,7 +604,7 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
     _limits = limits;
     atomic_init(&_cancel, false);
     NSOpenPanel *panel = [NSOpenPanel openPanel];
-    panel.title = @"选择两张或更多本地静态图片";
+    panel.title = _pdf ? @"选择要转为 PDF 的本地静态图片" : @"选择两张或更多本地静态图片";
     panel.prompt = @"排列图片";
     panel.allowedContentTypes = @[UTTypeImage];
     panel.allowsMultipleSelection = YES;
@@ -475,8 +613,8 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
     [panel beginWithCompletionHandler:^(NSModalResponse response) {
         if (response != NSModalResponseOK) {
             [self complete:ToolCancel target:nil];
-        } else if (panel.URLs.count < 2 || panel.URLs.count > limits.items) {
-            [self complete:ToolCount target:nil];
+        } else if (panel.URLs.count < (self->_pdf ? 1 : 2) || panel.URLs.count > limits.items) {
+            [self complete:self->_pdf ? ToolPdfCount : ToolCount target:nil];
         } else {
             self->_sources = [panel.URLs mutableCopy];
             dispatch_async(dispatch_get_main_queue(), ^{ [self chooseOutput]; });
@@ -485,14 +623,18 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
 }
 @end
 
-int rustshot_image_tools_history(Planner planner, ToolLimits limits, const RSHistoryBytes *parts, size_t count) {
+int rustshot_image_tools_adjust(ToolLimits limits, const uint8_t *bytes, size_t len) {
     @autoreleasepool {
         if (!NSThread.isMainThread) return 1;
         if (atomic_exchange(&toolsBusy,true)) return 2;
         @try {
-            NSMutableArray *items = copyHistory(parts,count,limits);
-            if (!items) { atomic_store(&toolsBusy,false); return 3; }
-            [[EaClipImageTools new] chooseHistory:items planner:planner limits:limits];
+            RSHistoryImage *source = nil;
+            if (bytes || len) {
+                RSHistoryBytes part = {bytes,len};
+                source = copyHistory(&part,1,limits).firstObject;
+                if (!source) { atomic_store(&toolsBusy,false); return 3; }
+            }
+            rsOpenAdjustment(source,limits,^{ atomic_store(&toolsBusy,false); });
             return 0;
         } @catch (NSException *error) {
             atomic_store(&toolsBusy,false);
@@ -501,12 +643,32 @@ int rustshot_image_tools_history(Planner planner, ToolLimits limits, const RSHis
     }
 }
 
-int rustshot_image_tools_open(Planner planner, ToolLimits limits) {
+int rustshot_image_tools_history(Planner planner, ToolLimits limits, const RSHistoryBytes *parts, size_t count, bool pdf) {
+    @autoreleasepool {
+        if (!NSThread.isMainThread) return 1;
+        if (atomic_exchange(&toolsBusy,true)) return 2;
+        @try {
+            NSMutableArray *items = copyHistory(parts,count,limits);
+            if (!items || (!pdf && count < 2)) { atomic_store(&toolsBusy,false); return 3; }
+            EaClipImageTools *tools = [EaClipImageTools new];
+            tools.pdf = pdf;
+            [tools chooseHistory:items planner:planner limits:limits];
+            return 0;
+        } @catch (NSException *error) {
+            atomic_store(&toolsBusy,false);
+            return 3;
+        }
+    }
+}
+
+int rustshot_image_tools_open(Planner planner, ToolLimits limits, bool pdf) {
     @autoreleasepool {
         if (!NSThread.isMainThread) return 1;
         if (atomic_exchange(&toolsBusy, true)) return 2;
         @try {
-            [[EaClipImageTools new] choose:planner limits:limits];
+            EaClipImageTools *tools = [EaClipImageTools new];
+            tools.pdf = pdf;
+            [tools choose:planner limits:limits];
             return 0;
         } @catch (NSException *exception) {
             atomic_store(&toolsBusy, false);
@@ -552,9 +714,46 @@ static bool expectedPixel(CGImageSourceRef source, size_t index, size_t x, size_
     return ok;
 }
 
+static int exportImages(NSArray *urls, NSURL *target, ToolOptions options,
+                        Planner planner, ToolLimits limits, atomic_bool *cancel) {
+    struct stat output = {0};
+    int status = exportImagesTo(urls,target,options,planner,limits,cancel,&output);
+    if (!status && !currentToolPath(target,NO,&output)) return ToolSave;
+    return status;
+}
+
+static BOOL pdfMatches(NSURL *url, size_t count, BOOL firstRed, BOOL originalSize) {
+    CGPDFDocumentRef pdf = CGPDFDocumentCreateWithURL((__bridge CFURLRef)url);
+    if (!pdf) return NO;
+    BOOL valid = CGPDFDocumentGetNumberOfPages(pdf) == count;
+    for (size_t i=1; valid && i<=count; i++) {
+        CGPDFPageRef page = CGPDFDocumentGetPage(pdf,i);
+        if (!page) { valid = NO; break; }
+        CGRect box = CGPDFPageGetBoxRect(page,kCGPDFMediaBox);
+        if (originalSize ? (box.size.width != 8 || box.size.height != 8) :
+            (fabs(box.size.width-595.) > 1. || fabs(box.size.height-842.) > 1.)) {
+            valid = NO;
+            break;
+        }
+        CGContextRef raster = newBitmap((ToolSize){32,32});
+        if (!raster) { valid = NO; break; }
+        CGContextScaleCTM(raster,32./box.size.width,32./box.size.height);
+        CGContextDrawPDFPage(raster,page);
+        const uint8_t *bytes = CGBitmapContextGetData(raster);
+        const uint8_t *p = bytes + 4*(16*32+16);
+        BOOL red = i == 1 ? firstRed : !firstRed;
+        valid = p[red?0:2] > 200 && p[red?2:0] < 50 && p[3] == 255;
+        CGContextRelease(raster);
+    }
+    CGPDFDocumentRelease(pdf);
+    return valid;
+}
+
 int rustshot_image_tools_fixture(Planner planner, ToolLimits limits) {
     @autoreleasepool {
-        NSURL *dir = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES]
+        char root[PATH_MAX];
+        if (!realpath(NSTemporaryDirectory().fileSystemRepresentation, root)) return ToolSave;
+        NSURL *dir = [[NSURL fileURLWithFileSystemRepresentation:root isDirectory:YES relativeToURL:nil]
                        URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
         if (![NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:NO
             attributes:@{NSFilePosixPermissions: @(0700)} error:NULL]) return ToolSave;
@@ -563,9 +762,15 @@ int rustshot_image_tools_fixture(Planner planner, ToolLimits limits) {
         NSArray *sources = @[first, second];
         NSURL *png = [dir URLByAppendingPathComponent:@"collage.png"];
         NSURL *gif = [dir URLByAppendingPathComponent:@"animation.gif"];
+        NSURL *pdf = [dir URLByAppendingPathComponent:@"book.pdf"];
         atomic_bool cancel = false;
         @try {
             if (!colourSource(first, YES) || !colourSource(second, NO)) return ToolInput;
+            ToolOptions pages = {RSPdf,0,0,0};
+            if (exportImages(@[first],pdf,pages,planner,limits,&cancel) ||
+                !pdfMatches(pdf,1,YES,YES)) return 91;
+            if (exportImages(sources,pdf,pages,planner,limits,&cancel) != ToolExists ||
+                !pdfMatches(pdf,1,YES,YES) || unlink(pdf.fileSystemRepresentation)) return 92;
             for (uint32_t mode = RSVertical; mode <= RSAnimation; ++mode) {
                 ToolOptions options = {mode, 2, 0, .25};
                 NSURL *target = mode == RSAnimation ? gif : png;
@@ -594,6 +799,10 @@ int rustshot_image_tools_fixture(Planner planner, ToolLimits limits) {
             if (prepareHistory(history,limits,&cancel) || !history[0].preview || !history[1].preview) return 82;
             [history exchangeObjectAtIndex:0 withObjectAtIndex:1];
             if (history[0].index != 1 || history[1].index != 0) return 83;
+            pages.columns = 1;
+            pages.gap = 24;
+            if (exportImages(history,pdf,pages,planner,limits,&cancel) ||
+                !pdfMatches(pdf,2,NO,NO) || unlink(pdf.fileSystemRepresentation)) return 93;
             for (int n=0; n<2; ++n) {
                 NSURL *target = n ? gif : png;
                 ToolOptions layout = {n ? RSAnimation : RSHorizontal,2,0,.25};
@@ -605,9 +814,13 @@ int rustshot_image_tools_fixture(Planner planner, ToolLimits limits) {
                 if (!match || unlink(target.fileSystemRepresentation)) return 86;
             }
             history[1].data = [@"invalid" dataUsingEncoding:NSUTF8StringEncoding];
+            if (exportImages(history,pdf,pages,planner,limits,&cancel) != ToolInput ||
+                [NSFileManager.defaultManager fileExistsAtPath:pdf.path]) return 94;
             if (prepareHistory(history,limits,&cancel) != ToolInput) return 87;
             atomic_store(&cancel, true);
             if (prepareHistory(history,limits,&cancel) != ToolCancel) return 88;
+            if (exportImages(history,pdf,pages,planner,limits,&cancel) != ToolCancel ||
+                [NSFileManager.defaultManager fileExistsAtPath:pdf.path]) return 95;
             ToolOptions options = {RSVertical, 1, 0, .25};
             if (exportImages(sources, png, options, planner, limits, &cancel) != ToolCancel ||
                 [NSFileManager.defaultManager fileExistsAtPath:png.path]) return 80;
@@ -615,7 +828,7 @@ int rustshot_image_tools_fixture(Planner planner, ToolLimits limits) {
         } @catch (NSException *exception) {
             return 90;
         } @finally {
-            for (NSURL *url in @[first, second, png, gif]) unlink(url.fileSystemRepresentation);
+            for (NSURL *url in @[first, second, png, gif, pdf]) unlink(url.fileSystemRepresentation);
             rmdir(dir.fileSystemRepresentation);
         }
     }

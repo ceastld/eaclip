@@ -159,8 +159,15 @@ pub(super) fn prepare_text_and_files(
 }
 
 fn image_item(path: &Path, gif_only: bool) -> Result<Item, String> {
-    use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
     let bytes = resources::read_local_file_bounded(path, clipboard_sync::MAX_IMAGE_BYTES as u64)?;
+    image_bytes_item(bytes, gif_only)
+}
+
+fn image_bytes_item(bytes: Vec<u8>, gif_only: bool) -> Result<Item, String> {
+    use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
+    if bytes.len() > clipboard_sync::MAX_IMAGE_BYTES {
+        return Err("图片超过剪贴板限制。".into());
+    }
     let format = image::guess_format(&bytes).map_err(|_| UNSUPPORTED)?;
     if gif_only && format != ImageFormat::Gif {
         return Err("所选文件不是 GIF。".into());
@@ -210,6 +217,29 @@ fn image_item(path: &Path, gif_only: bool) -> Result<Item, String> {
 
 pub(crate) fn prepare_gif_file(path: &str) -> Result<PreparedClipboard, String> {
     prepare(|| Ok(vec![image_item(Path::new(path), true)?]))
+}
+
+fn hover_items(bytes: Vec<u8>, image: bool, digest: blake3::Hash) -> Result<Vec<Item>, String> {
+    if bytes.is_empty() || blake3::hash(&bytes) != digest {
+        return Err("预览内容已更改。".into());
+    }
+    let item = if image {
+        image_bytes_item(bytes, false)?
+    } else {
+        // The card shows a plain-text projection, never the hidden HTML,
+        // RTF links or attachments of a rich message.
+        std::str::from_utf8(&bytes).map_err(|_| UNSUPPORTED)?;
+        vec![(TEXT, bytes)]
+    };
+    Ok(vec![item])
+}
+
+pub(crate) fn prepare_hover_snapshot(
+    read: impl FnOnce() -> Result<Vec<u8>, String>,
+    image: bool,
+    digest: blake3::Hash,
+) -> Result<PreparedClipboard, String> {
+    prepare(|| hover_items(read()?, image, digest))
 }
 
 pub(crate) fn prepare_gif_snapshot(
@@ -529,6 +559,29 @@ mod tests {
             let image = clipboard_sync::validate_image(png).unwrap();
             assert_eq!((image.width, image.height), (3, 2));
         }
+    }
+
+    #[test]
+    fn macos_hover_copy_uses_only_verified_original_bytes_and_refuses_board_changes() {
+        let full = "示例🦀\n".repeat(1200).into_bytes();
+        let digest = blake3::hash(&full);
+        assert!(hover_items(b"edited".to_vec(),false,digest).is_err());
+        let prepared = isolated(hover_items(full.clone(),false,digest).unwrap());
+        assert_eq!(prepared.items[0].len(),1);
+        prepared.write(None, || Ok(())).unwrap();
+        expect(&prepared,0,TEXT,&full);
+        expect(&prepared,0,HTML,&[]);
+        assert!(prepared.write(None, || Ok(())).is_err());
+
+        let mut png = Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(3,2,image::Rgba([12,34,56,200]))
+            .write_to(&mut png,image::ImageFormat::Png).unwrap();
+        let png = png.into_inner();
+        let digest = blake3::hash(&png);
+        let copy = isolated(hover_items(png.clone(),true,digest).unwrap());
+        assert!(hover_items(full,true,digest).is_err());
+        copy.write(None, || Ok(())).unwrap();
+        expect(&copy,0,PNG,&png);
     }
 
     #[test]
