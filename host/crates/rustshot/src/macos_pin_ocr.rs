@@ -76,6 +76,27 @@ mod tests {
     }
 
     #[test]
+    fn macos_smart_review_enforces_remaining_match_budget_across_lines() {
+        fn matches(line: &str, output: &mut [Match]) -> i32 {
+            unsafe {
+                rustshot_pin_matches(line.as_ptr(), line.len(), output.as_mut_ptr(), output.len())
+            }
+        }
+
+        let mut out = [Match::default(); MAX_CANDIDATES];
+        let first = "a@example.org ".repeat(MAX_CANDIDATES - 1);
+        let used = matches(&first, &mut out);
+        assert_eq!(used, (MAX_CANDIDATES - 1) as i32);
+        let rest = &mut out[used as usize..];
+        assert_eq!(matches("a@example.org b@example.com", rest), -1);
+        assert_eq!(rest[0], Match::default());
+        assert_eq!(matches("🎨 b@example.com", rest), 1);
+        assert_eq!(rest[0].start, 3);
+        assert_eq!(matches("no matches", &mut []), 0);
+        assert_eq!(matches("a@example.org", &mut []), -1);
+    }
+
+    #[test]
     fn macos_pin_matches_refuse_partial_output_and_bad_input() {
         let mut out = Match::default();
         let two = "a@example.org b@example.com";

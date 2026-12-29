@@ -116,10 +116,9 @@ fn choices(
                 if image {
                     entries.push(("annotate", tr("标注图片…", "Annotate Image…")));
                     entries.push(("adjust", tr("调整大小与格式…", "Resize and Convert…")));
-                    entries.push((
-                        "inspect",
-                        tr("查看大图、取色与测量…", "Inspect, Pick Color and Measure…"),
-                    ));
+                    entries.push(("inspect", tr("查看大图…", "View Full Image…")));
+                    entries.push(("measure", tr("取色与测量…", "Pick Color and Measure…")));
+                    entries.push(("barcode", tr("识别条码…", "Read Barcodes…")));
                     entries.push(("split", tr("分割图片…", "Split Image…")));
                     entries.push(("pdf", tr("转为 PDF…", "Export as PDF…")));
                     entries.push((
@@ -584,6 +583,7 @@ impl NativeFavoritesView {
                         &host,
                         std::slice::from_ref(&id),
                         true,
+                        selection.as_ref().and(target.as_ref()),
                         &ticket,
                         cx,
                         &current,
@@ -722,6 +722,17 @@ impl NativeFavoritesView {
                             host.show_web_route("/main/settings/textActions")
                         }
                         Some(Ok(Outcome::Copied)) => this.error = None,
+                        Some(Ok(Outcome::Paste(plan))) => {
+                            let (Some(target), Some(selection)) = (target, selection) else {
+                                return;
+                            };
+                            if this.macos_return_favorite(&id).as_ref() != Some(&selection) {
+                                return;
+                            }
+                            if let Err(error) = selection.paste_result(host, target, plan, cx) {
+                                this.macos_return_error(error, cx);
+                            }
+                        }
                         Some(Err(error)) => this.error = Some(error),
                         _ => {}
                     },
@@ -757,6 +768,8 @@ impl NativeFavoritesView {
                     "annotate" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::Annotate)),
                     "adjust" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::Adjust)),
                     "inspect" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::Inspect)),
+                    "measure" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::Measure)),
+                    "barcode" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::Barcode)),
                     "split" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::SplitImage)),
                     "pdf" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::ExportPdf)),
                     "ocr" => cx.emit(FavoritesEvent::RecognizeImage(id, ticket)),
@@ -1036,7 +1049,7 @@ mod tests {
         }
         let image = keys(Some(("Image", false)), true);
         assert_eq!(
-            &image[..10],
+            &image[..12],
             &[
                 "copy-only",
                 "copy-as-gif",
@@ -1044,13 +1057,16 @@ mod tests {
                 "annotate",
                 "adjust",
                 "inspect",
+                "measure",
+                "barcode",
                 "split",
                 "pdf",
                 "ocr",
                 "reveal-file"
             ]
         );
-        assert_eq!(&image[10..], &portable);
+        assert_eq!(&image[12..], &portable);
+        assert!(!keys(Some(("Image", false)), false).contains(&"barcode"));
         assert!(!keys(Some(("Image", false)), false).contains(&"ocr"));
     }
 

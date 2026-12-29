@@ -2,6 +2,7 @@
 // pasteboard. Input images never leave memory and are never modified.
 #import <AppKit/AppKit.h>
 #import <ImageIO/ImageIO.h>
+#import <Vision/Vision.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -161,7 +162,7 @@ static bool copyColor(NSString *color) {
 }
 
 @interface RSInspectView : NSView
-- (void)showImages:(NSArray *)images;
+- (void)showImages:(NSArray *)images startPicking:(BOOL)pick;
 @end
 
 @implementation RSInspectView {
@@ -211,7 +212,7 @@ static bool copyColor(NSString *color) {
     return self;
 }
 
-- (void)showImages:(NSArray *)images {
+- (void)showImages:(NSArray *)images startPicking:(BOOL)pick {
     if (!images.count) {
         _status.stringValue = @"无法查看。请选择静态图片，每张最多 3200 万像素。按 Esc 关闭。";
         return;
@@ -227,7 +228,7 @@ static bool copyColor(NSString *color) {
         target:self action:@selector(changeTool:)];
     _tools.frame = NSMakeRect(12, y, 192, 27);
     _tools.autoresizingMask = NSViewMinYMargin;
-    _tools.selectedSegment = 0;
+    _tools.selectedSegment = pick && !self.pair ? InspectPick : 0;
     [self addSubview:_tools];
     [self button:@"−" frame:NSMakeRect(216, y, 36, 27) action:@selector(smaller:)];
     [self button:@"＋" frame:NSMakeRect(252, y, 36, 27) action:@selector(larger:)];
@@ -460,6 +461,7 @@ static bool copyColor(NSString *color) {
 
 static RSInspectController *inspector; // main queue only
 static atomic_bool decoding;
+static atomic_bool scanning;
 
 @implementation RSInspectController
 - (void)windowWillClose:(NSNotification *)notification {
@@ -467,7 +469,7 @@ static atomic_bool decoding;
 }
 @end
 
-bool rustshot_inspect_busy(void) { return atomic_load(&decoding); }
+bool rustshot_inspect_busy(void) { return atomic_load(&decoding) || atomic_load(&scanning); }
 
 static NSArray<NSData *> *copyInputs(const InspectPart *parts, size_t count) {
     if (!parts || count < 1 || count > 2) return nil;
@@ -481,7 +483,48 @@ static NSArray<NSData *> *copyInputs(const InspectPart *parts, size_t count) {
     return inputs.copy;
 }
 
-int rustshot_inspect_open(const InspectPart *parts, size_t count) {
+// Synchronous worker call. Only local pixel data and plain textual payloads
+// cross the boundary. Never resolve a URL or act on the detected content.
+int rustshot_inspect_barcodes(const uint8_t *bytes, size_t length, void *context,
+                              void (*sink)(void *, const uint8_t *, size_t)) {
+    if (NSThread.isMainThread || !context || !sink) return 1;
+    if (!bytes || !length || length > 32 * 1024 * 1024) return 3;
+    if (atomic_exchange(&scanning, true)) return 2;
+    @autoreleasepool {
+        @try {
+            InspectPart part = {bytes, length};
+            NSArray *frames = decodeFrames(copyInputs(&part, 1));
+            if (frames.count != 1) return 3;
+            CGImageRef image = (__bridge CGImageRef)frames.firstObject;
+            VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
+                initWithCGImage:image options:@{}];
+            VNDetectBarcodesRequest *request = [VNDetectBarcodesRequest new];
+            if (![handler performRequests:@[request] error:NULL]) return 4;
+            NSMutableArray<NSString *> *values = [NSMutableArray array];
+            NSUInteger total = 0;
+            for (VNBarcodeObservation *observation in request.results) {
+                NSString *value = observation.payloadStringValue;
+                if (!value.length) continue;
+                if (values.count >= 128 || value.length > 65536 || total + value.length > 262144)
+                    return 5;
+                total += value.length;
+                [values addObject:value];
+            }
+            if (!values.count) return 6;
+            NSData *contents = [[values componentsJoinedByString:@"\n\n"]
+                dataUsingEncoding:NSUTF8StringEncoding];
+            if (!contents.length || contents.length > 1024 * 1024) return 5;
+            sink(context, contents.bytes, contents.length);
+            return 0;
+        } @catch (NSException *exception) {
+            return 4;
+        } @finally {
+            atomic_store(&scanning, false);
+        }
+    }
+}
+
+static int openInspector(const InspectPart *parts, size_t count, bool pick) {
     @autoreleasepool {
         if (!NSThread.isMainThread) return 1;
         if (atomic_exchange(&decoding, true)) return 2;
@@ -502,7 +545,8 @@ int rustshot_inspect_open(const InspectPart *parts, size_t count) {
             window.releasedWhenClosed = NO;
             window.restorable = NO;
             window.contentMinSize = NSMakeSize(760, 300);
-            window.title = count == 2 ? @"EaClip · 图片对比" : @"EaClip · 大图预览";
+            window.title = count == 2 ? @"EaClip · 图片对比" :
+                pick ? @"EaClip · 取色与测量" : @"EaClip · 大图预览";
             window.contentView = view;
             window.delegate = owner;
             [window center];
@@ -521,7 +565,7 @@ int rustshot_inspect_open(const InspectPart *parts, size_t count) {
                         atomic_store(&decoding, false);
                         RSInspectController *current = ticket;
                         if (!current || inspector != current) return; // Esc during decode
-                        @try { [(RSInspectView *)current.window.contentView showImages:images]; }
+                        @try { [(RSInspectView *)current.window.contentView showImages:images startPicking:pick]; }
                         @catch (NSException *exception) { [current close]; }
                     });
                 }
@@ -533,6 +577,14 @@ int rustshot_inspect_open(const InspectPart *parts, size_t count) {
             return 3;
         }
     }
+}
+
+int rustshot_inspect_open(const InspectPart *parts, size_t count) {
+    return openInspector(parts, count, false);
+}
+
+int rustshot_inspect_pick(const InspectPart *part) {
+    return openInspector(part, 1, true);
 }
 
 // Geometry, ImageIO and bitmap tests. No application, window, pasteboard,

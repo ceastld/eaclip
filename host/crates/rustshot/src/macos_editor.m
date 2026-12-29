@@ -42,7 +42,7 @@ typedef NS_ENUM(NSInteger, RSETool) {
     RSENumber, RSEMosaic, RSECover, RSELocalFill, RSEPicker, RSEColour, RSEWeight, RSEUndo, RSERedo,
     RSERecognize, RSECode, RSEScroll, RSEMovie, RSEPin, RSESave, RSEQuickSave, RSECopy, RSECancel,
     RSEApplyPin, RSEObjects, RSEWatermark, RSESpotlight, RSELens, RSEEffect, RSEStitch, RSEArrowStyle,
-    RSEMosaicBrush, RSEBlur, RSEBlurBrush, RSEFigures,
+    RSEMosaicBrush, RSEBlur, RSEBlurBrush, RSEFigures, RSESmart,
     RSETriangle, RSEDiamond, RSEStar, RSEHighlightBox, RSEPolyline
 };
 typedef NS_ENUM(NSInteger, RSEObjectAction) {
@@ -991,6 +991,8 @@ static id rseRenderSelection(CGImageRef source, CGRect crop, NSArray<RSEMark *> 
     }
 }
 
+#import "macos_editor_smart.h"
+
 static NSData *rseEncode(id image) {
     if (!image) return nil;
     NSMutableData *png = [NSMutableData data];
@@ -1416,6 +1418,7 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 @property(strong) id source;
 @property(strong) id opaqueSource;
 @property(strong) RSEFillJob *fillJob;
+@property(strong) RSESmartPass *smartPass;
 @property(strong) RSEStitchBase *stitchJob, *stitchBase;
 @property BOOL rendering, renderCancelled;
 @property(strong) NSButton *stitchButton;
@@ -1467,6 +1470,7 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 - (void)editVertices:(RSETool)action;
 - (void)dragPickTo:(NSPoint)p shift:(BOOL)shift;
 - (void)finishDrag:(BOOL)commit;
+- (void)cancelSmart;
 @end
 
 // Only one editor can be active, including during save sheets.
@@ -1554,6 +1558,7 @@ static BOOL rseCopyString(NSString *text) {
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     if (self.saving || self.scrolling || sender.attachedSheet) return NO;
+    if (self.smartPass) { [self cancelSmart]; return NO; }
     if (self.resizeGrip) { [self finishDrag:NO]; return NO; }
     if (self.draft.tool == RSEPolyline) { [self finishPolyline:NO]; return NO; }
     if (self.stitchJob || self.stitchBase || [(RSEWindow *)sender parked].hasResultEdits) {
@@ -1582,6 +1587,10 @@ static BOOL rseCopyString(NSString *text) {
     self.applyToPin = nil;
     self.fillJob.cancelled = YES;
     self.fillJob = nil;
+    self.smartPass.cancelled = YES;
+    [self.smartPass.request cancel];
+    [self.smartPass.reading endReview];
+    self.smartPass = nil;
     if (note.object == rseWindow) rseWindow = nil;
 }
 
@@ -1731,7 +1740,8 @@ static BOOL rseCopyString(NSString *text) {
         @[@"", @"打码笔", @"打码笔 ⇧M · 拖动自由涂抹，按住 ⇧ 起笔画直线"],
         @[@"", @"模糊", @"矩形模糊 B · ⇧ 画正方形，粗细调强度"],
         @[@"", @"模糊笔", @"模糊笔 ⇧B · 拖动自由涂抹，按住 ⇧ 起笔画直线"],
-        @[@"", @"形状", @"三角形、菱形、五角星、矩形荧光、折线及形状填充"]
+        @[@"", @"形状", @"三角形、菱形、五角星、矩形荧光、折线及形状填充"],
+        @[@"", @"智能", @"智能打码 ⇧R · 在本机查找邮箱、电话和身份证号，逐项确认后实心遮盖"]
     ];
     NSInteger i = 0;
     for (NSArray *entry in actions) {
@@ -1759,6 +1769,8 @@ static BOOL rseCopyString(NSString *text) {
             [self.bar addSubview:button positioned:NSWindowAbove relativeTo:[self.bar viewWithTag:tag]];
         } else if (button.tag == RSEFigures)
             [self.bar addSubview:button positioned:NSWindowAbove relativeTo:[self.bar viewWithTag:RSEOval]];
+        else if (button.tag == RSESmart)
+            [self.bar addSubview:button positioned:NSWindowAbove relativeTo:[self.bar viewWithTag:RSECover]];
         else if (button.tag == RSEArrowStyle)
             [self.bar addSubview:button positioned:NSWindowAbove relativeTo:[self.bar viewWithTag:RSEArrow]];
         else if (button.tag == RSEWatermark)
@@ -1822,6 +1834,7 @@ static BOOL rseCopyString(NSString *text) {
         button.enabled = !self.working && (i == RSECancel || i == RSESelect || valid || i == RSEUndo || i == RSERedo);
         if (i == RSEPolygon || i == RSERegions) button.enabled = !self.working && !self.quickOptions;
         if (i == RSELocalFill) button.enabled &= !self.shape;
+        if (i == RSESmart) button.enabled &= !self.editingDrag && !self.draft && !self.selecting;
         if (i == RSEArrowStyle) button.enabled &= self.canStyleArrows;
         if (i == RSEFigures) button.enabled &= !self.editingDrag && !self.selecting && !self.draft;
         if (i == RSEEffect) {
@@ -1857,6 +1870,10 @@ static BOOL rseCopyString(NSString *text) {
             button.enabled = !self.renderCancelled;
         if (i == RSECancel) button.toolTip = self.stitchJob ? @"取消拼接 Esc" :
             (self.stitchBase && !draft ? @"返回原图 Esc" : @"取消 Esc");
+        if (i == RSECancel && self.smartPass) {
+            button.enabled = !self.smartPass.cancelled && !self.smartPass.reading;
+            button.toolTip = @"取消智能打码 Esc";
+        }
         if (i == RSEQuickSave) button.toolTip = rsqQuickTitle(self.quickOptions ?: rsqCurrent(),YES);
         if (self.draft.tool == RSEPolyline) {
             button.enabled = !self.working && (i == RSECancel || i == RSEUndo || i == RSEFigures ||
@@ -3311,6 +3328,139 @@ static BOOL rseCopyString(NSString *text) {
     if (!self.shape) self.selection = NSZeroRect;
     [self refresh];
 }
+- (RSESmartPass *)prepareSmart {
+    if (self.working || self.smartPass || self.saving || self.scrolling || self.editingDrag ||
+        self.selecting || self.regionDragging || self.shapeDraft || self.draft || self.window.attachedSheet ||
+        !self.source || NSIsEmptyRect(self.selection) || !NSContainsRect(self.full,self.selection)) return nil;
+    if (self.shape && !self.shape.info.polygon) {
+        self.hint.stringValue = @"多孔选区请先用 ⌘J 拼接并编辑，在成品上使用智能打码";
+        return nil;
+    }
+    if (self.marks.count >= 256) {
+        self.hint.stringValue = @"标注已达 256 项上限，请先减少标注";
+        return nil;
+    }
+    if (NSWidth(self.selection)*NSHeight(self.selection) > 40000000) {
+        self.hint.stringValue = @"智能打码最多识别 4000 万像素，请缩小选区";
+        return nil;
+    }
+    RSESmartPass *pass = [RSESmartPass new];
+    pass.source = self.source;
+    pass.crop = self.selection;
+    pass.shape = self.shape;
+    pass.marks = self.marks;
+    pass.watermark = self.watermark;
+    self.smartPass = pass;
+    self.working = YES;
+    self.bar.hidden = self.hint.hidden = NO;
+    [self refresh];
+    self.hint.stringValue = @"正在本机查找邮箱、电话和身份证号…    Esc 取消";
+    return pass;
+}
+- (BOOL)smartCurrent:(RSESmartPass *)pass {
+    return pass && self.smartPass == pass && self.working && !pass.cancelled &&
+        self.source == pass.source && self.marks == pass.marks && self.watermark == pass.watermark &&
+        self.shape == pass.shape && NSEqualRects(self.selection,pass.crop) &&
+        !self.draft && !self.shapeDraft && !self.editingDrag && !self.selecting;
+}
+- (void)cancelSmart {
+    RSESmartPass *pass = self.smartPass;
+    if (!pass || pass.cancelled) return;
+    pass.cancelled = YES;
+    [pass.request cancel];
+    [self refresh];
+    self.hint.stringValue = @"正在取消智能打码…";
+}
+// Only this path can change the model. All checked covers go into one history
+// item, using the ordinary protection, redo and copy-invalidation rules.
+- (void)finishSmart:(RSESmartPass *)pass apply:(BOOL)apply message:(NSString *)message {
+    if (!pass || self.smartPass != pass) return;
+    BOOL current = [self smartCurrent:pass];
+    NSArray *covers = current && apply ? pass.selection : nil;
+    [pass.reading endReview];
+    // A dismissing sheet may survive until the next run loop. Drop the
+    // immutable image and cached effects as soon as the worker has retired.
+    pass.source = pass.marks = nil;
+    pass.shape = nil;
+    pass.watermark = nil;
+    pass.reading = nil;
+    pass.covers = nil;
+    self.smartPass = nil;
+    self.working = NO;
+    if (!current && !pass.cancelled) message = @"画面已变化，智能打码结果已丢弃";
+    else if (covers.count && self.marks.count + covers.count > 256)
+        message = @"标注超过 256 项，未添加遮盖";
+    else if (covers.count) {
+        NSArray *next = [self.marks arrayByAddingObjectsFromArray:covers];
+        [self updateMarks:next picks:nil];
+        if ([self.marks isEqualToArray:next])
+            self.hint.stringValue = @"已添加实心遮盖    请检查是否遗漏    ⌘Z 整批撤销";
+        return;
+    }
+    [self refresh];
+    self.hint.stringValue = message ?: @"已取消智能打码，未修改图片";
+}
+- (void)reviewSmart:(RSESmartPass *)pass result:(RSPinReading *)result {
+    if (self.smartPass != pass) return;
+    pass.request = nil;
+    NSWindow *owner = self.window;
+    if (![self smartCurrent:pass] || !owner || owner != rseWindow || owner.contentView != self ||
+        !owner.visible || owner.miniaturized || owner.attachedSheet) {
+        [self finishSmart:pass apply:NO message:nil];
+        return;
+    }
+    if (![pass prepareReview:result]) {
+        NSString *error = !result ? @"本机识别失败或文字过多，请缩小选区重试" :
+            result.canReview || result.incomplete ? @"候选位置不完整或超过 128 项，未添加遮盖，请缩小选区重试" :
+            @"未找到邮箱、电话或身份证号。识别可能遗漏，请手动检查";
+        [self finishSmart:pass apply:NO message:error];
+        return;
+    }
+    [self refresh];
+    self.hint.stringValue = @"请检查候选，确认后才会添加遮盖";
+    NSRect available = owner.screen.visibleFrame;
+    NSRect frame = NSMakeRect(0,0,MAX(560,MIN(900,NSWidth(available)-60)),
+                                MAX(300,MIN(580,NSHeight(available)-120)));
+    NSPanel *sheet = [[NSPanel alloc] initWithContentRect:frame styleMask:NSWindowStyleMaskTitled
+        backing:NSBackingStoreBuffered defer:NO];
+    sheet.title = @"智能打码 · 本机识别";
+    sheet.restorable = NO;
+    sheet.releasedWhenClosed = NO;
+    sheet.hidesOnDeactivate = NO;
+    sheet.contentView = [[RSESmartSheet alloc] initWithFrame:frame pass:pass];
+    __weak RSECanvas *weak = self;
+    [owner beginSheet:sheet completionHandler:^(NSModalResponse response) {
+        RSECanvas *canvas = weak;
+        if (!canvas || canvas.smartPass != pass) return;
+        NSWindow *window = canvas.window;
+        BOOL valid = window && window == rseWindow && window.contentView == canvas;
+        [canvas finishSmart:pass apply:valid && response == NSModalResponseOK message:nil];
+        if (valid) [window makeFirstResponder:canvas];
+    }];
+}
+- (void)startSmart {
+    if (!self.window || self.window != rseWindow || self.window.contentView != self) return;
+    RSESmartPass *pass = [self prepareSmart];
+    if (!pass) return;
+    VNRecognizeTextRequest *request = [VNRecognizeTextRequest new];
+    request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+    request.recognitionLanguages = @[@"zh-Hans",@"en-US"];
+    request.usesLanguageCorrection = NO;
+    pass.request = request;
+    __weak RSECanvas *weak = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        @autoreleasepool {
+            RSPinReading *reading = nil;
+            @try {
+                id pixels = pass.renderInput;
+                if (pixels && !pass.cancelled) reading = rsReadSensitive((__bridge CGImageRef)pixels,request);
+            } @catch (NSException *e) {}
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weak reviewSmart:pass result:reading];
+            });
+        }
+    });
+}
 - (void)showText:(NSString *)text {
     if (!text.length) {
         self.hint.stringValue = text ? @"选区中没有识别到内容" : @"无法识别，请缩小选区后重试";
@@ -3486,6 +3636,10 @@ static BOOL rseCopyString(NSString *text) {
 }
 - (void)invoke:(RSETool)tool confirmed:(BOOL)confirmed {
     if (self.window.attachedSheet || self.saving || self.scrolling) return;
+    if (self.smartPass) {
+        if (tool == RSECancel) [self cancelSmart];
+        return;
+    }
     if (self.stitchJob) {
         if (tool == RSECancel) { self.stitchJob.cancelled = YES; [self refresh]; }
         return;
@@ -3572,6 +3726,13 @@ static BOOL rseCopyString(NSString *text) {
     if (tool == RSEStitch) { [self toggleStitch]; return; }
     if (NSIsEmptyRect(self.selection) && tool != RSEUndo && tool != RSERedo) return;
     if (tool == RSEWatermark) { [self editWatermark]; return; }
+    if (tool == RSESmart) {
+        if (!confirmed && owner.parked.hasResultEdits && (!self.shape || self.shape.info.polygon))
+            [self confirmStitch:@"当前选区不包含拼接成品上另加的遮盖和标注，复核时可能显示原图内容。"
+                        button:@"识别当前选区" then:^{ [self invoke:RSESmart confirmed:YES]; }];
+        else [self startSmart];
+        return;
+    }
     if (tool == RSEApplyPin && !self.stitchBase && !self.shape && !self.marks.count &&
         !self.watermark && NSEqualRects(self.selection,self.full)) {
         self.hint.stringValue = @"尚未修改贴图，请先标注或调整选区";
@@ -3815,6 +3976,7 @@ static BOOL rseCopyString(NSString *text) {
     NSString *key = event.charactersIgnoringModifiers.lowercaseString;
     RSETool tool;
     if ([key isEqual:@"v"]) tool = RSEEdit;
+    else if ([key isEqual:@"r"]) tool = event.modifierFlags & NSEventModifierFlagShift ? RSESmart : RSERecognize;
     else if ([key isEqual:@"m"]) tool = event.modifierFlags & NSEventModifierFlagShift ? RSEMosaicBrush : RSEMosaic;
     else if ([key isEqual:@"b"]) tool = event.modifierFlags & NSEventModifierFlagShift ? RSEBlurBrush : RSEBlur;
     else if (event.modifierFlags & NSEventModifierFlagShift) return NO;
@@ -3824,7 +3986,6 @@ static BOOL rseCopyString(NSString *text) {
     else if ([key isEqual:@"h"]) tool = RSEHighlight;
     else if ([key isEqual:@"s"]) tool = RSESpotlight;
     else if ([key isEqual:@"z"]) tool = RSELens;
-    else if ([key isEqual:@"r"]) tool = RSERecognize;
     else if ([key isEqual:@"l"]) tool = RSEScroll;
     else if ([key isEqual:@"g"]) tool = RSEMovie;
     else return NO;
@@ -3845,6 +4006,10 @@ static BOOL rseCopyString(NSString *text) {
 - (void)keyDown:(NSEvent *)event {
     if (self.window.attachedSheet || (self.window && self.window.firstResponder != self)) {
         [super keyDown:event];
+        return;
+    }
+    if (self.smartPass) {
+        if (event.keyCode == 53 && !event.isARepeat) [self cancelSmart];
         return;
     }
     if (self.applyToPin && rseApplyShortcut(event.keyCode,event.modifierFlags)) {
@@ -4270,6 +4435,12 @@ static int rseSmokeShapes(id source) {
     NSData *data = CFBridgingRelease(CGDataProviderCopyData(CGImageGetDataProvider(tri)));
     const uint8_t *pixels = data.bytes;
     if (pitch < 160 || data.length < pitch*40 || pixels[3] != 255 || pixels[39*pitch+159] != 0) return 35;
+    RSESmartPass *pass = [canvas prepareSmart];
+    id scan = pass.renderInput;
+    if (!scan) return 349;
+    NSData *masked = CFBridgingRelease(CGDataProviderCopyData(CGImageGetDataProvider((__bridge CGImageRef)scan)));
+    [canvas finishSmart:pass apply:NO message:nil];
+    if (![data isEqual:masked] || canvas.working) return 349;
     RSWatermark *stamp = rswMake(@"X",nil,0,12,100,0,0,RSWTile);
     id marked = rseRenderSelection((__bridge CGImageRef)source,canvas.selection,@[],canvas.shape,stamp);
     if (!stamp || !marked) return 113;
@@ -4301,6 +4472,7 @@ static int rseSmokeShapes(id source) {
     if (![canvas finishShape] || canvas.marks.firstObject != cover ||
         [canvas containsSelectedPoint:NSMakePoint(13,23)] || canvas.shape.info.outputWidth != 20)
         return 38;
+    if ([canvas prepareSmart] || canvas.working) return 350;
     id packed = rseRenderSelection((__bridge CGImageRef)source,canvas.selection,canvas.marks,canvas.shape,canvas.watermark);
     if (!packed || !rseDecode(rseEncode(packed))) return 39;
     CGImageRef output = (__bridge CGImageRef)packed;
@@ -5058,12 +5230,12 @@ static BOOL rseSmokeShortcuts(void) {
     view.selection = NSMakeRect(0,0,160,120);
     view.overlay = YES;
     view.displayID = 1;
-    NSArray *keys = @[@"x",@"n",@"m",@"M",@"b",@"B",@"h",@"s",@"z",@"r",@"l",@"g",@"v",@"0"];
+    NSArray *keys = @[@"x",@"n",@"m",@"M",@"b",@"B",@"h",@"s",@"z",@"r",@"R",@"l",@"g",@"v",@"0"];
     RSETool tools[] = {RSEText,RSENumber,RSEMosaic,RSEMosaicBrush,RSEBlur,RSEBlurBrush,RSEHighlight,RSESpotlight,RSELens,
-                       RSERecognize,RSEScroll,RSEMovie,RSEEdit,RSEEdit};
+                       RSERecognize,RSESmart,RSEScroll,RSEMovie,RSEEdit,RSEEdit};
     for (NSUInteger i=0; i<keys.count; ++i) {
         NSString *k = keys[i];
-        NSEventModifierFlags flags = rseBrush(tools[i]) ? NSEventModifierFlagShift : 0;
+        NSEventModifierFlags flags = (rseBrush(tools[i]) || tools[i] == RSESmart) ? NSEventModifierFlagShift : 0;
         NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:flags
             timestamp:0 windowNumber:0 context:nil characters:k charactersIgnoringModifiers:k isARepeat:NO keyCode:0];
         view.command = RSECancel;
@@ -5096,6 +5268,129 @@ static BOOL rseEffectPixel(NSData *data, size_t x, size_t y, int r, int g, int b
     if (data.length != 128*96*4 || x >= 128 || y >= 96) return NO;
     const uint8_t *p = (const uint8_t *)data.bytes + (128*y+x)*4;
     return abs(p[0]-r)<=3 && abs(p[1]-g)<=3 && abs(p[2]-b)<=3 && p[3]==255;
+}
+
+// Synthetic measured ranges cover the whole path after Vision. No screen,
+// pasteboard, external image, permission prompt, or visible window.
+static int rseSmokeSmart(id source) {
+    RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,880,600)];
+    v.source = source;
+    [v configure];
+    CGRect crop = CGRectMake(32,24,128,96);
+    v.selection = crop;
+    RSEMark *old = rseEffectFixture(RSECover,CGPointMake(34,64),CGPointMake(42,72));
+    [v commit:old];
+    [v layoutSubtreeIfNeeded];
+    NSButton *button = (NSButton *)[v.bar viewWithTag:RSESmart];
+    if (!button.enabled || !NSContainsRect(v.bar.bounds,button.frame)) return 320;
+
+    NSString *text = @"测试 🎨：a@example.org，电话：138-0000-1234，证件 11010519491231002X";
+    NSMutableDictionary *boxes = [@{
+        [NSValue valueWithRange:[text rangeOfString:@"a@example.org"]]:[NSValue valueWithRect:NSMakeRect(.125,.75,.25,.125)],
+        [NSValue valueWithRange:[text rangeOfString:@"138-0000-1234"]]:[NSValue valueWithRect:NSMakeRect(.5,.125,.25,.125)]
+    } mutableCopy];
+    RSPinReading *partial = rsSensitiveFixture(text,crop.size,boxes);
+    if (!partial.incomplete || partial.canReview) return 321;
+    boxes[[NSValue valueWithRange:[text rangeOfString:@"11010519491231002X"]]] =
+        [NSValue valueWithRect:NSMakeRect(.8125,.9375,.1875,.0625)];
+    RSPinReading *reading = rsSensitiveFixture(text,crop.size,boxes);
+    if (!reading.canReview || reading.matchCount != 3 || [reading kindAt:0] != 1 ||
+        [reading kindAt:1] != 2 || [reading kindAt:2] != 3 || reading.selectedText) return 322;
+    RSESmartPass *cancel = [v prepareSmart];
+    if (!cancel || [v prepareSmart] || !v.working || button.enabled || [cancel prepareReview:partial]) return 323;
+    [v invoke:RSECancel];
+    [v reviewSmart:cancel result:reading];
+    if (v.working || v.smartPass || reading.reviewing || v.history.count != 1 || !cancel.cancelled) return 324;
+
+    RSESmartPass *stale = [v prepareSmart];
+    [v reviewSmart:cancel result:reading]; // a late callback cannot retire a new pass
+    if (v.smartPass != stale || ![stale prepareReview:reading]) return 325;
+    [reading selectAll];
+    v.selection = CGRectOffset(crop,1,0);
+    [v finishSmart:stale apply:YES message:nil];
+    if (v.working || v.marks.count != 1 || reading.reviewing || v.history.count != 1) return 326;
+    v.selection = crop;
+    RSESmartPass *discard = [v prepareSmart];
+    if (![discard prepareReview:reading]) return 327;
+    [reading selectAll];
+    [v finishSmart:discard apply:NO message:nil];
+    if (v.working || v.marks.count != 1 || reading.checkedCount || v.history.count != 1) return 328;
+
+    RSESmartPass *pass = [v prepareSmart];
+    id rendered = pass.renderInput;
+    if (!rendered || ![pass prepareReview:reading] || reading.checkedCount) return 329;
+    CGImageRef pixels = (__bridge CGImageRef)rendered;
+    NSData *input = CFBridgingRelease(CGDataProviderCopyData(CGImageGetDataProvider(pixels)));
+    if (!rseEffectPixel(input,6,44,0,0,0) || !rseEffectPixel(input,32,18,255,255,255)) return 330;
+    CGRect first = rseFrame(pass.covers.firstObject), last = rseFrame(pass.covers.lastObject);
+    if (!CGRectContainsRect(first,CGRectMake(46,34,36,16)) || CGRectGetMaxY(first) > 51 ||
+        !CGRectContainsRect(crop,last) || CGRectGetMaxX(last) != 160 || CGRectGetMinY(last) != 24) return 331;
+    RSESmartSheet *form = [[RSESmartSheet alloc] initWithFrame:NSMakeRect(0,0,750,440) pass:pass];
+    if (form.apply.enabled || form.checks.count != 3) return 332;
+    [form checkAll:nil];
+    if (!form.apply.enabled || reading.checkedCount != 3) return 333;
+    [form clearChecks:nil];
+    if (reading.checkedCount || form.apply.enabled) return 334;
+    [form locate:form.checks[1]];
+    if (form.image.focusIndex != 1 || reading.checkedCount) return 335;
+    [form overview:nil];
+    form.image.frame = NSMakeRect(0,0,144,112); // 1:1 pixels plus eight-point margins
+    if ([form.image matchAtPoint:CGPointMake(40,26)] != 0 ||
+        [form.image matchAtPoint:CGPointMake(88,86)] != 1 ||
+        [form.image matchAtPoint:CGPointMake(40,86)] != NSNotFound) return 336;
+    form.image.choose(0);
+    [form toggle:form.checks[2]];
+    if (!form.apply.enabled || ![reading isChecked:0] || [reading isChecked:1] ||
+        ![reading isChecked:2] || v.marks.count != 1 || v.history.count != 1) return 337;
+    CGContextRef ctx = rseBitmap(144,112);
+    if (!ctx) return 338;
+    BOOL drawn = NO;
+    [NSGraphicsContext saveGraphicsState];
+    @try {
+        CGContextTranslateCTM(ctx,0,112);
+        CGContextScaleCTM(ctx,1,-1);
+        NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:YES];
+        [form.image drawRect:form.image.bounds];
+        CGContextFlush(ctx);
+        const uint8_t *p = CGBitmapContextGetData(ctx);
+        drawn = p[(26*144+40)*4] < 5 && p[(26*144+40)*4+3] == 255 && p[(86*144+88)*4] > 250;
+    } @finally { [NSGraphicsContext restoreGraphicsState]; CGContextRelease(ctx); }
+    if (!drawn) return 339;
+    v.copiedMarks = @[rseEffectFixture(RSELine,CGPointMake(50,40),CGPointMake(60,40))];
+    [v finishSmart:pass apply:YES message:nil];
+    if (v.working || v.smartPass || reading.reviewing || v.history.count != 2 || v.marks.count != 3 ||
+        v.copiedMarks || v.marks[0] != old || !rseProtected(v.marks[1]) || !rseProtected(v.marks[2])) return 340;
+    NSData *out = rseWatermarkPixels(source,crop,v.marks,nil);
+    if (!rseEffectPixel(out,32,18,0,0,0) || !rseEffectPixel(out,80,78,255,255,255) ||
+        !rseEffectPixel(out,127,0,0,0,0) || !rseEffectPixel(out,32,78,255,255,255) ||
+        !rseEffectPixel(out,6,44,0,0,0)) return 341;
+    [v invoke:RSEUndo];
+    if (v.marks.count != 1 || v.marks.firstObject != old ||
+        ![input isEqual:rseWatermarkPixels(source,crop,v.marks,nil)]) return 342;
+    [v invoke:RSERedo];
+    if (![out isEqual:rseWatermarkPixels(source,crop,v.marks,nil)]) return 343;
+
+    // Two intersecting lenses, in reverse order. Expanding the first cover
+    // must not reveal a newly unzoomed word from the second lens.
+    RSEMark *lens = rseEffectFixture(RSELens,CGPointMake(42,28),CGPointMake(100,68));
+    RSEMark *second = rseEffectFixture(RSELens,CGPointMake(96,60),CGPointMake(120,82));
+    v.marks = @[second,lens];
+    pass = [v prepareSmart];
+    if (![pass prepareReview:reading] || !pass.includesLens) return 344;
+    [reading toggleAt:0];
+    if (!CGRectEqualToRect(rseFrame(pass.selection.firstObject),CGRectMake(42,28,78,54))) return 345;
+    v.marks = @[old]; // even an equal crop cannot reuse the previous mark list
+    [v finishSmart:pass apply:YES message:nil];
+    if (v.marks.count != 1 || v.marks.firstObject != old || v.history.count != 2) return 346;
+    NSMutableArray *many = [NSMutableArray array];
+    while (many.count < 255) [many addObject:old];
+    v.marks = many;
+    pass = [v prepareSmart];
+    if (![pass prepareReview:reading]) return 347;
+    [reading selectAll];
+    [v finishSmart:pass apply:YES message:nil];
+    if (v.marks.count != 255 || v.history.count != 2 || v.working) return 348;
+    return 0;
 }
 
 static int rseSmokeResize(id source) {
@@ -5850,6 +6145,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (resize) return resize;
             int groupResize = rseSmokeGroupResize(source);
             if (groupResize) return groupResize;
+            int smart = rseSmokeSmart(source);
+            if (smart) return smart;
             int polyline = rseSmokePolyline(source);
             if (polyline) return polyline;
             int objects = rseSmokeObjects(source);
@@ -5858,7 +6155,7 @@ int rustshot_macos_canvas_smoke(void) {
             canvas.source = source;
             [canvas configure];
             [canvas layoutSubtreeIfNeeded];
-            if (canvas.bar.subviews.count != RSECancel+10 || NSIsEmptyRect(canvas.frameForImage)) return 3;
+            if (canvas.bar.subviews.count != RSECancel+11 || NSIsEmptyRect(canvas.frameForImage)) return 3;
             NSRect fit = canvas.frameForImage;
             NSPoint focus = NSMakePoint(NSMidX(fit),NSMidY(fit)-12);
             [canvas zoomTo:3 at:focus];
@@ -5901,7 +6198,7 @@ int rustshot_macos_canvas_smoke(void) {
             overlay.selection = overlay.full;
             [overlay refresh];
             [overlay layoutSubtreeIfNeeded];
-            if (overlay.bar.subviews.count != RSECancel+12) return 11;
+            if (overlay.bar.subviews.count != RSECancel+13) return 11;
             for (NSButton *button in overlay.bar.subviews) {
                 if ((button.tag == RSEScroll || button.tag == RSEMovie) && !button.enabled) return 12;
             }

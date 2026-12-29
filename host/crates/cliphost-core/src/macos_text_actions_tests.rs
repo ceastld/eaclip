@@ -177,6 +177,37 @@ fn preview(
 }
 
 #[test]
+fn macos_text_action_paste_rechecks_rule_input_output_and_settings() {
+    let (_dir, host) = fixture();
+    let clip = ClipRecord::new_text("A\n\nB", "fixture");
+    host.store().lock().insert_clip(&clip, true).unwrap();
+    let ids = [clip.id];
+    let plan = || preview(&host, &ids, false, 42).unwrap();
+    let mut forged = plan();
+    forged.output.push('!');
+    assert!(forged.paste_source(&host).is_err());
+    let mut edited = plan();
+    edited.input = "A\nB".to_owned();
+    assert!(edited.paste_source(&host).is_err());
+    let mut empty = plan();
+    empty.output.clear();
+    assert!(empty.paste_source(&host).is_err());
+    let mut stale = plan();
+    stale.rule_token.clear();
+    assert!(stale.paste_source(&host).is_err());
+    let reviewed = plan();
+    assert_eq!(reviewed.output(), "A\nB");
+    assert_eq!(reviewed.paste_source(&host).unwrap().3, 42);
+    let mut inner = host.inner.lock();
+    assert!(reviewed.paste_current(&host, &inner));
+    inner.config.paste_with_new_line ^= true;
+    assert!(!reviewed.paste_current(&host, &inner));
+    inner.config.paste_with_new_line ^= true;
+    inner.fifo_generation += 1;
+    assert!(!reviewed.paste_current(&host, &inner));
+}
+
+#[test]
 fn macos_text_action_history_keeps_order_and_rechecks_full_source() {
     fn shareable<T: Send + Sync>() {}
     shareable::<MacTextPreview>();

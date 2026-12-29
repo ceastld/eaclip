@@ -4,6 +4,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreVideo/CoreVideo.h>
+#import <ImageIO/ImageIO.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import "macos_display_filter.h"
 #import "macos_local_file.h"
@@ -26,7 +27,8 @@ enum {
     MoviePath, MovieExists, MovieCodec, MovieStart, MovieTimeout, MovieFailed,
     MovieInvalid, MoviePublish, MovieBusy, MovieIdle, MovieRegionInvalid,
     MovieMicDenied, MovieMicUsage, MovieNoMic, MovieStartupCancelled, MovieOverlayUnavailable,
-    MovieExclusionUnavailable, MovieJoin, MovieCleanup, MovieSavedCleanup, MovieChanged, MovieTransition
+    MovieExclusionUnavailable, MovieJoin, MovieCleanup, MovieSavedCleanup, MovieChanged, MovieTransition,
+    MovieGifFailed, MovieGifCancelled
 };
 
 const char *rustshot_movie_message(int code) {
@@ -35,7 +37,7 @@ const char *rustshot_movie_message(int code) {
         case MovieThread: return "录屏操作所在的线程不正确。";
         case MovieAccess: return "请在系统设置的“隐私与安全性”中允许 EaClip 录制屏幕，再重新启动应用。";
         case MovieDisplay: return "所选显示器不可用，请重新选择。";
-        case MoviePath: return "无法创建录屏文件，请选择可写的本地文件夹和 MP4 文件名。";
+        case MoviePath: return "无法创建录屏文件，请选择可写的本地文件夹并核对文件格式。";
         case MovieExists: return "目标文件已存在，请换一个文件名。";
         case MovieCodec: return "当前设备无法录制 H.264 格式的 MP4 视频。";
         case MovieStart: return "ScreenCaptureKit 未能开始录屏。";
@@ -56,6 +58,7 @@ const char *rustshot_movie_message(int code) {
         case MovieSavedCleanup: return "录屏已保存，部分临时片段未能清理。请检查保存目录。";
         case MovieChanged: return "保存位置已变化，无法确认录屏文件，请检查目标目录。";
         case MovieTransition: return "正在切换录屏状态，暂停或继续未生效。请查看菜单栏状态并重试。";
+        case MovieGifFailed: return "未能保存 GIF，请检查本地保存位置或缩短录制时间。";
         default: return "系统录屏服务出错。";
     }
 }
@@ -69,13 +72,28 @@ typedef struct {
 typedef struct {
     MovieRegion region;
     int fps, shortSide;
-    bool systemAudio, microphone, cursor, annotate;
+    bool systemAudio, microphone, cursor, annotate, gif;
     CGWindowID inkWindow;
     CGSize expectedPixels;
 } MovieOptions;
 
 static MovieOptions movieDefaults(void) {
     return (MovieOptions){ .fps = 30, .shortSide = 2160, .cursor = true };
+}
+
+static NSString *movieText(NSString *zh, NSString *en) {
+    return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? zh : en;
+}
+
+// Apply before any authorization query, not just at the encoder.
+static MovieOptions movieFormat(MovieOptions options, BOOL gif) {
+    options.gif = gif;
+    if (gif) {
+        options.systemAudio = options.microphone = false;
+        options.shortSide = 720;
+        options.fps = RSGRecordFPS;
+    }
+    return options;
 }
 
 // Keep H.264 dimensions even and fit both portrait and landscape screens.
@@ -152,6 +170,48 @@ static int stageMovie(NSURL *target, NSURL **temporary) {
         attributes:@{NSFilePosixPermissions: @(0700)} error:NULL]) return MoviePath;
     *temporary = [dir URLByAppendingPathComponent:@"recording.mp4"];
     return MovieOK;
+}
+
+// GIF output can be on a different volume. Keep the intermediate H.264
+// segments out of that folder, including when it is moved or replaced.
+static int stageGifMovie(NSURL **temporary) {
+    char path[PATH_MAX];
+    if (!realpath(NSTemporaryDirectory().fileSystemRepresentation, path)) return MoviePath;
+    NSURL *base = [NSURL fileURLWithFileSystemRepresentation:path isDirectory:YES relativeToURL:nil];
+    int parent = gLocal(base.path,YES);
+    if (parent < 0) return MoviePath;
+    NSString *leaf = [@".eaclip-recording-" stringByAppendingString:NSUUID.UUID.UUIDString];
+    if (mkdirat(parent,leaf.fileSystemRepresentation,0700)) {
+        close(parent);
+        return MoviePath;
+    }
+    int dir = gChild(parent,leaf.fileSystemRepresentation,YES);
+    struct stat info;
+    BOOL valid = dir >= 0 && !fstat(dir,&info) && info.st_uid == geteuid() && !(info.st_mode & 0077);
+    if (dir >= 0) close(dir);
+    if (!valid) unlinkat(parent,leaf.fileSystemRepresentation,AT_REMOVEDIR);
+    close(parent);
+    if (!valid) return MoviePath;
+    *temporary = [[base URLByAppendingPathComponent:leaf isDirectory:YES]
+                  URLByAppendingPathComponent:@"recording.mp4" isDirectory:NO];
+    return MovieOK;
+}
+
+// Hold the actual chosen destination directory through the last rename.
+static NSFileHandle *gifOutputFolder(NSURL *url, struct stat *folder) {
+    if (!url.isFileURL || (url.host.length && ![url.host.lowercaseString isEqual:@"localhost"]) ||
+        url.user || url.password || url.port || url.query || url.fragment || !gPathOK(url.path) ||
+        ![url.pathExtension.lowercaseString isEqual:@"gif"]) return nil;
+    int dir = gLocal(url.URLByDeletingLastPathComponent.path,YES);
+    if (dir < 0) return nil;
+    struct stat entry;
+    if (fstat(dir,folder) ||
+        !fstatat(dir,url.lastPathComponent.fileSystemRepresentation,&entry,AT_SYMLINK_NOFOLLOW) ||
+        errno != ENOENT) {
+        close(dir);
+        return nil;
+    }
+    return [[NSFileHandle alloc] initWithFileDescriptor:dir closeOnDealloc:YES];
 }
 
 static BOOL sameMovieFile(const struct stat *a, const struct stat *b) {
@@ -252,6 +312,7 @@ API_AVAILABLE(macos(15.0))
 - (BOOL)cancelStartup;
 - (BOOL)abortStart;
 - (BOOL)bindTemporary:(NSURL *)temporary;
+- (BOOL)discardGifInput;
 - (void)rememberOutput;
 @end
 
@@ -375,6 +436,7 @@ API_AVAILABLE(macos(15.0))
 }
 
 - (int)begin:(uint32_t)displayID options:(MovieOptions)options {
+    if (options.gif) options = movieFormat(options, YES);
     if ([self startupCancelled]) return MovieStartupCancelled;
     if (!CGPreflightScreenCaptureAccess()) return MovieAccess;
     if (!displayID) displayID = CGMainDisplayID();
@@ -431,7 +493,7 @@ API_AVAILABLE(macos(15.0))
         ![movie.availableVideoCodecTypes containsObject:AVVideoCodecTypeH264]) return MovieCodec;
     if ([self startupCancelled]) return MovieStartupCancelled;
     NSURL *temporary;
-    int result = stageMovie(self.target, &temporary);
+    int result = options.gif ? stageGifMovie(&temporary) : stageMovie(self.target, &temporary);
     if (result) return result;
     if (![self bindTemporary:temporary]) return MoviePath;
     if ([self startupCancelled]) return MovieStartupCancelled;
@@ -466,6 +528,17 @@ API_AVAILABLE(macos(15.0))
     struct stat opened;
     if (!fstat(fd,&opened) && opened.st_nlink == 1) _workingFile = opened;
     close(fd);
+}
+
+- (BOOL)discardGifInput {
+    if (!self.temporary) return YES;
+    struct stat info;
+    if (lstat(self.temporary.fileSystemRepresentation,&info) && errno == ENOENT) {
+        NSURL *dir = self.temporary.URLByDeletingLastPathComponent;
+        if (lstat(dir.fileSystemRepresentation,&info)) return errno == ENOENT;
+        return sameMovieFile(&_workingDirectory,&info) && !rmdir(dir.fileSystemRepresentation);
+    }
+    return discardMovieMatching(self.temporary,&_workingDirectory,_workingFile.st_ino ? &_workingFile : NULL);
 }
 
 - (int)seal:(BOOL)cancel {
@@ -519,7 +592,10 @@ static int startMovie(EaClipMovie *movie, uint32_t display, MovieOptions options
     } @catch (NSException *exception) {
         status = MovieStart;
     }
-    if (status && ![movie abortStart]) return MovieCleanup;
+    if (status && ![movie abortStart]) {
+        if (options.gif) [movie discardGifInput];
+        return MovieCleanup;
+    }
     return status;
 }
 
@@ -577,6 +653,7 @@ int rustshot_movie_finish(void *handle, bool cancel, bool detached) {
 @interface RSMoviePart : NSObject
 @property(nonatomic, readonly) NSURL *url;
 @property(nonatomic, readonly) CMTime duration;
+@property(nonatomic, readonly) struct stat identity;
 - (instancetype)initWithSealedURL:(NSURL *)url;
 - (BOOL)unchanged;
 - (BOOL)discard;
@@ -641,12 +718,13 @@ static BOOL movieTrackCovers(AVAssetTrack *track, double start, double end) {
 
 // Worker only. Append all tracks of each segment at the accumulated media
 // time. Wall time spent paused, opening the next stream or saving is absent.
-static int joinMovie(NSArray<RSMoviePart *> *parts, NSURL *output) {
+static int joinMovie(NSArray<RSMoviePart *> *parts, NSURL *output, RSGifJob *job) {
     AVMutableComposition *sequence = [AVMutableComposition composition];
     CMTime cursor = kCMTimeZero;
     NSUInteger audioCount = NSNotFound;
     CGSize size = CGSizeZero;
     for (RSMoviePart *part in parts) {
+        if (job.cancelled) return MovieGifCancelled;
         if (!part.unchanged) return MovieJoin;
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:part.url options:nil];
         NSArray<AVAssetTrack *> *video = [asset tracksWithMediaType:AVMediaTypeVideo];
@@ -671,7 +749,16 @@ static int joinMovie(NSArray<RSMoviePart *> *parts, NSURL *output) {
     exporter.outputURL = output;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     [exporter exportAsynchronouslyWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
-    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 600LL*NSEC_PER_SEC))) {
+    if (job) {
+        NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 120;
+        while (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 100*NSEC_PER_MSEC))) {
+            if (!job.cancelled && NSProcessInfo.processInfo.systemUptime < deadline) continue;
+            [exporter cancelExport];
+            dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5*NSEC_PER_SEC));
+            return job.cancelled ? MovieGifCancelled : MovieTimeout;
+        }
+        if (job.cancelled) return MovieGifCancelled;
+    } else if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 600LL*NSEC_PER_SEC))) {
         [exporter cancelExport];
         return MovieTimeout;
     }
@@ -698,7 +785,7 @@ static int saveParts(NSArray<RSMoviePart *> *parts, NSURL *target, struct stat *
     int status = stageMovie(target, &joined);
     if (status) return status;
     @try {
-        status = joinMovie(parts, joined);
+        status = joinMovie(parts, joined, nil);
         if (!status) status = publishMovie(joined, target, published);
         if (!status) {
             joined = nil;
@@ -710,6 +797,38 @@ static int saveParts(NSArray<RSMoviePart *> *parts, NSURL *target, struct stat *
     } @finally {
         discardMovie(joined);
     }
+}
+
+// GIF sessions own all their intermediate movies. Unlike MP4 recovery,
+// conversion failure or cancellation also retires every sealed segment.
+static int saveGifParts(NSArray<RSMoviePart *> *parts, NSURL *target, struct stat folder,
+                        RSGifJob *job, struct stat *published, NSString **failure,
+                        void (^progress)(uint32_t, uint32_t)) {
+    NSURL *joined = nil;
+    RSMoviePart *source = parts.firstObject;
+    int status = MovieGifFailed;
+    @try {
+        if (source && !job.cancelled) {
+            if (parts.count > 1) {
+                source = nil;
+                if (!stageGifMovie(&joined) && !joinMovie(parts,joined,job))
+                    source = [[RSMoviePart alloc] initWithSealedURL:joined];
+            }
+            if (source.unchanged && !job.cancelled) {
+                NSString *error = rsgExportRecordingGIF(job,source.url,source.identity,
+                                                       target,folder,published,progress);
+                if (!error) status = MovieOK;
+                else if (failure) *failure = error;
+            }
+        }
+    } @catch (NSException *exception) {
+        status = MovieGifFailed;
+    }
+    BOOL removed = discardParts(parts);
+    if (joined && !(source ? [source discard] : discardMovie(joined))) removed = NO;
+    if (!removed) return status ? MovieCleanup : MovieSavedCleanup;
+    if (status && job.cancelled) return MovieGifCancelled;
+    return status;
 }
 
 // User-initiated UI. Only the system save panel and the status menu touch
@@ -736,6 +855,14 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
 
 @implementation EaClipRecordMenu {
     NSSavePanel *_panel;
+    NSPopUpButton *_format, *_rate, *_resolution;
+    NSButton *_audio, *_mic;
+    NSTextField *_quality, *_gifHint;
+    BOOL _savedAudio, _savedMic;
+    RSGifJob *_gifJob;
+    NSFileHandle *_gifDirectory;
+    struct stat _gifFolder;
+    NSString *_gifFailure;
     NSStatusItem *_indicator;
     NSMenuItem *_save;
     NSMenuItem *_cancel;
@@ -754,6 +881,9 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
 }
 
 - (void)complete:(int)status {
+    if (activeMenu != self) return;
+    _gifJob = nil;
+    _gifDirectory = nil;
     [NSNotificationCenter.defaultCenter removeObserver:self];
     [_overlay close];
     _overlay = nil;
@@ -764,7 +894,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     NSMutableArray<NSURL *> *recovery = [NSMutableArray array];
     if (status) {
         for (RSMoviePart *p in _parts) {
-            if (status != MovieCleanup && status != MovieSavedCleanup) [recovery addObject:p.url];
+            if (!_options.gif && status != MovieCleanup && status != MovieSavedCleanup) [recovery addObject:p.url];
             else if ([NSFileManager.defaultManager fileExistsAtPath:p.url.path]) [recovery addObject:p.url];
         }
         if (_unconfirmed.count) [recovery addObjectsFromArray:_unconfirmed];
@@ -775,8 +905,11 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     _movie = nil;
     if (status) {
         NSAlert *alert = [NSAlert new];
-        alert.messageText = @"EaClip 录屏";
-        alert.informativeText = [NSString stringWithUTF8String:rustshot_movie_message(status)];
+        alert.messageText = movieText(@"EaClip 录屏", @"EaClip Recording");
+        alert.informativeText = _gifFailure ?: [NSString stringWithUTF8String:rustshot_movie_message(status)];
+        if (_options.gif && (status == MovieCleanup || status == MovieSavedCleanup))
+            alert.informativeText = movieText(@"请检查临时录屏目录，未能确认所有片段都已清理。",
+                                              @"Some private recording segments could not be removed.");
         if (recovery.count) {
             NSString *label = (status == MovieCleanup || status == MovieSavedCleanup) ?
                 @"请核对临时文件路径" : @"可尝试按以下顺序恢复片段";
@@ -795,7 +928,14 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
 }
 
 - (void)cancel:(id)sender {
-    if (_stopping) return;
+    if (_stopping) {
+        [_gifJob cancel];
+        if (_gifJob.cancelled) {
+            _cancel.enabled = NO;
+            _indicator.button.title = movieText(@"正在取消 GIF…", @"Cancelling GIF…");
+        }
+        return;
+    }
     _cancelled = YES;
     [self stop:sender];
 }
@@ -820,23 +960,46 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     NSArray<RSMoviePart *> *parts = [_parts copy];
     NSURL *target = _target;
     BOOL cancel = _cancelled;
+    BOOL gif = _options.gif;
+    RSGifJob *job = _gifJob = gif && !cancel ? [RSGifJob new] : nil;
+    struct stat folder = _gifFolder;
+    if (job) {
+        _indicator.button.title = movieText(@"正在保存 GIF…", @"Saving GIF…");
+        _cancel.title = movieText(@"取消 GIF 导出", @"Cancel GIF Export");
+        _cancel.enabled = YES;
+    }
     BOOL unconfirmed = _unconfirmed.count > 0;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             int status = MovieOK;
             struct stat output = {0};
+            NSString *failure = nil;
             if (cancel) {
                 if (!discardParts(parts) || unconfirmed) status = MovieCleanup;
             } else {
-                status = saveParts(parts, target, &output);
+                if (gif) {
+                    status = saveGifParts(parts,target,folder,job,&output,&failure,
+                        ^(uint32_t completed, uint32_t total) {
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                if (activeMenu != self || self->_gifJob != job || job.cancelled) return;
+                                self->_indicator.button.title = [NSString stringWithFormat:
+                                    @"GIF · %u/%u",completed,total];
+                            });
+                        });
+                } else {
+                    status = saveParts(parts, target, &output);
+                }
                 if (!status && unconfirmed) status = MovieSavedCleanup;
+                else if (gif && status && unconfirmed) status = MovieCleanup;
             }
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (activeMenu != self || self->_gifJob != job) return;
+                if (status == MovieGifFailed) self->_gifFailure = failure;
                 BOOL saved = !cancel && (!status || status == MovieSavedCleanup);
                 if (saved)
                     rustshot_gallery_saved_if_current(target,output.st_dev,output.st_ino);
-                [self complete:status];
-                if (saved) rsgPreviewRecording(target,output);
+                [self complete:status == MovieGifCancelled ? MovieOK : status];
+                if (saved && !gif) rsgPreviewRecording(target,output);
             });
         }
     });
@@ -860,6 +1023,8 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     _timer = nil;
     if (!_finishRequested) _indicator.button.title = @"正在暂停…";
     EaClipMovie *movie = _movie;
+    BOOL gif = _options.gif;
+    NSArray<RSMoviePart *> *previous = gif ? [_parts copy] : nil;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             int status;
@@ -873,8 +1038,18 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
             } @catch (NSException *exception) {
                 status = MovieFailed;
             }
+            if (status && gif) {
+                BOOL cleaned = [movie discardGifInput];
+                if (discard) status = cleaned ? MovieOK : MovieCleanup;
+                else if (!discardParts(previous) || !cleaned) status = MovieCleanup;
+            }
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (activeMenu != self || self->_movie != movie) return;
                 self->_pausing = NO;
+                if (gif && status && !discard) {
+                    [self complete:status];
+                    return;
+                }
                 if (self->_cancelled || discard) {
                     if (discard ? status != MovieOK :
                         ![part discard])
@@ -885,6 +1060,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
                 } else {
                     [self->_parts addObject:part];
                     self->_elapsed += CMTimeGetSeconds(part.duration);
+                    if (gif && self->_elapsed >= RSGRecordSeconds) self->_finishRequested = YES;
                 }
                 self->_movie = nil;
                 if (self->_finishRequested) [self finalizeSession];
@@ -941,6 +1117,14 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
         return;
     }
     unsigned seconds = (unsigned)(_elapsed + NSProcessInfo.processInfo.systemUptime - _startTime);
+    if (_options.gif && seconds >= RSGRecordSeconds) {
+        [self stop:nil];
+        return;
+    }
+    if (_options.gif) {
+        _indicator.button.title = [NSString stringWithFormat:@"● GIF %02u/%ds",seconds,RSGRecordSeconds];
+        return;
+    }
     _indicator.button.title = [NSString stringWithFormat:@"● %02u:%02u", seconds / 60, seconds % 60];
 }
 
@@ -963,13 +1147,15 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     }
     _indicator = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     _indicator.button.title = @"正在准备录屏…";
-    _indicator.button.toolTip = options.microphone ? @"EaClip 录屏 · 麦克风已启用" : @"EaClip 录屏";
+    _indicator.button.toolTip = options.gif ? movieText(@"EaClip GIF 录屏 · 静音",@"EaClip GIF · Silent") :
+        (options.microphone ? @"EaClip 录屏 · 麦克风已启用" : @"EaClip 录屏");
     NSMenu *menu = [NSMenu new];
     menu.autoenablesItems = NO;
     _pause = [menu addItemWithTitle:@"暂停录屏" action:@selector(togglePause:) keyEquivalent:@""];
     _pause.target = self;
     _pause.enabled = NO;
-    _save = [menu addItemWithTitle:@"停止并保存" action:@selector(stop:) keyEquivalent:@""];
+    _save = [menu addItemWithTitle:options.gif ? movieText(@"停止并保存 GIF",@"Stop and Save GIF") : @"停止并保存"
+                            action:@selector(stop:) keyEquivalent:@""];
     _cancel = [menu addItemWithTitle:@"取消并丢弃录屏" action:@selector(cancel:) keyEquivalent:@""];
     _cancel.target = _save.target = self;
     _save.enabled = NO;
@@ -1003,6 +1189,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
         @autoreleasepool {
             int result = startMovie(movie, displayID, options);
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (activeMenu != self || self->_movie != movie) return;
                 self->_starting = NO;
                 if (result == MovieCleanup && movie.temporary) [self->_unconfirmed addObject:movie.temporary];
                 if (self->_finishRequested) {
@@ -1028,8 +1215,12 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
                     self->_showTools.enabled = self->_hideTools.enabled = YES;
                     [self->_overlay showControls];
                     self->_startTime = NSProcessInfo.processInfo.systemUptime;
-                    self->_timer = [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES
-                        block:^(NSTimer *timer) { (void)timer; [self refresh]; }];
+                    self->_timer = [NSTimer timerWithTimeInterval:options.gif ? .2 : 1 repeats:YES
+                        block:^(NSTimer *timer) {
+                            if (activeMenu == self && timer == self->_timer) [self refresh];
+                        }];
+                    [NSRunLoop.mainRunLoop addTimer:self->_timer
+                        forMode:options.gif ? NSRunLoopCommonModes : NSDefaultRunLoopMode];
                     [self refresh];
                 }
             });
@@ -1068,6 +1259,15 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
 }
 
 - (BOOL)panel:(id)sender validateURL:(NSURL *)url error:(NSError **)error {
+    if (_format.indexOfSelectedItem == 1) {
+        _gifDirectory = gifOutputFolder(url,&_gifFolder);
+        if (_gifDirectory) return YES;
+        if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError
+            userInfo:@{NSLocalizedDescriptionKey: movieText(
+                @"请在本地文件夹中选择未使用的 .gif 文件名。",
+                @"Choose a new .gif filename in a local folder.")}];
+        return NO;
+    }
     struct stat info;
     if (lstat(url.fileSystemRepresentation, &info) && errno == ENOENT) return YES;
     if (error) {
@@ -1077,10 +1277,31 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     return NO;
 }
 
+- (void)formatChanged:(NSPopUpButton *)sender {
+    if (activeMenu != self || !_panel || sender != _format) return;
+    BOOL gif = sender.indexOfSelectedItem == 1;
+    _gifDirectory = nil;
+    _gifHint.hidden = !gif;
+    _quality.hidden = _resolution.hidden = _rate.hidden = gif;
+    if (gif && _audio.enabled) {
+        _savedAudio = _audio.state == NSControlStateValueOn;
+        _savedMic = _mic.state == NSControlStateValueOn;
+    }
+    _audio.enabled = _mic.enabled = !gif;
+    _audio.state = !gif && _savedAudio ? NSControlStateValueOn : NSControlStateValueOff;
+    _mic.state = !gif && _savedMic ? NSControlStateValueOn : NSControlStateValueOff;
+    NSString *name = _panel.nameFieldStringValue;
+    if ([@[@"gif", @"mp4"] containsObject:name.pathExtension.lowercaseString])
+        name = name.stringByDeletingPathExtension;
+    NSString *ext = gif ? @"gif" : @"mp4";
+    _panel.allowedContentTypes = @[[UTType typeWithFilenameExtension:ext]];
+    if (name.length) _panel.nameFieldStringValue = [name stringByAppendingPathExtension:ext];
+}
+
 - (void)chooseOutput:(uint32_t)displayID region:(MovieRegion)region {
     _panel = [NSSavePanel savePanel];
-    _panel.title = region.enabled ? @"录制选区" : @"录制屏幕";
-    _panel.prompt = @"开始录屏";
+    _panel.title = region.enabled ? movieText(@"录制选区",@"Record Region") : movieText(@"录制屏幕",@"Record Screen");
+    _panel.prompt = movieText(@"开始录屏",@"Start Recording");
     _panel.allowedContentTypes = @[[UTType typeWithFilenameExtension:@"mp4"]];
     _panel.canCreateDirectories = YES;
     _panel.delegate = self;
@@ -1089,12 +1310,13 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     format.dateFormat = @"yyyyMMdd-HHmmss";
     _panel.nameFieldStringValue = [NSString stringWithFormat:@"EaClip-%@.mp4",
                                    [format stringFromDate:NSDate.date]];
-    NSView *options = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 420, 106)];
-    NSTextField *label = [NSTextField labelWithString:region.enabled ? @"选区" : @"显示器"];
+    NSView *options = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 460, 154)];
+    NSTextField *label = [NSTextField labelWithString:region.enabled ?
+        movieText(@"选区",@"Region") : movieText(@"显示器",@"Display")];
     [label sizeToFit];
-    [label setFrameOrigin:NSMakePoint(0, 78)];
+    [label setFrameOrigin:NSMakePoint(0, 123)];
     [options addSubview:label];
-    NSPopUpButton *screens = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(56, 72, 364, 28)
+    NSPopUpButton *screens = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(63, 117, 397, 28)
                                                          pullsDown:NO];
     if (!displayID) displayID = CGMainDisplayID();
     NSInteger selected = -1;
@@ -1114,36 +1336,62 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     [screens selectItemAtIndex:selected];
     screens.enabled = !region.enabled;
     [options addSubview:screens];
-    NSTextField *quality = [NSTextField labelWithString:@"上限"];
+    NSTextField *formatLabel = [NSTextField labelWithString:movieText(@"格式",@"Format")];
+    [formatLabel sizeToFit];
+    [formatLabel setFrameOrigin:NSMakePoint(0, 89)];
+    [options addSubview:formatLabel];
+    _format = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(63,83,397,28) pullsDown:NO];
+    [_format addItemsWithTitles:@[movieText(@"MP4 视频",@"MP4 Video"),movieText(@"GIF 动图（静音）",@"Animated GIF (silent)")]];
+    _format.accessibilityLabel = formatLabel.stringValue;
+    _format.target = self;
+    _format.action = @selector(formatChanged:);
+    [options addSubview:_format];
+    _gifHint = [NSTextField wrappingLabelWithString:[NSString stringWithFormat:movieText(
+        @"静音，录满 %d 秒自动停止（暂停不计时）。%d 帧/秒，最长边不超过 %d 像素，按时长自动缩放。仅保存 GIF，最大 64 MiB。",
+        @"Silent. Stops at %d s, excluding pauses. %d fps, auto-scaled to a long edge of at most %d px. Saves only a GIF, up to 64 MiB."),
+        RSGRecordSeconds,RSGRecordFPS,RSGRecordSide]];
+    _gifHint.frame = NSMakeRect(1,33,458,47);
+    _gifHint.font = [NSFont systemFontOfSize:12];
+    _gifHint.hidden = YES;
+    [options addSubview:_gifHint];
+    NSTextField *quality = [NSTextField labelWithString:movieText(@"上限",@"Limit")];
     [quality sizeToFit];
-    [quality setFrameOrigin:NSMakePoint(0, 43)];
+    [quality setFrameOrigin:NSMakePoint(0, 51)];
     [options addSubview:quality];
-    NSPopUpButton *resolution = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(56, 37, 200, 28)
+    NSPopUpButton *resolution = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(63, 45, 222, 28)
                                                             pullsDown:NO];
-    [resolution addItemsWithTitles:@[@"720p", @"1080p", @"原始尺寸（最高 4K）"]];
+    [resolution addItemsWithTitles:@[@"720p", @"1080p", movieText(@"原始尺寸（最高 4K）",@"Original (up to 4K)")]];
     [resolution selectItemAtIndex:2];
     [options addSubview:resolution];
-    NSPopUpButton *rate = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(262, 37, 158, 28)
+    NSPopUpButton *rate = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(291, 45, 169, 28)
                                                       pullsDown:NO];
-    [rate addItemsWithTitles:@[@"15 帧/秒", @"24 帧/秒", @"30 帧/秒", @"60 帧/秒"]];
+    for (NSNumber *fps in @[@15,@24,@30,@60])
+        [rate addItemWithTitle:[NSString stringWithFormat:movieText(@"%@ 帧/秒",@"%@ fps"),fps]];
     [rate selectItemAtIndex:2];
     [options addSubview:rate];
-    NSButton *audio = [NSButton checkboxWithTitle:@"系统音频" target:nil action:nil];
-    NSButton *mic = [NSButton checkboxWithTitle:@"麦克风" target:nil action:nil];
-    NSButton *cursor = [NSButton checkboxWithTitle:@"显示光标" target:nil action:nil];
-    NSButton *annotate = [NSButton checkboxWithTitle:@"实时标注" target:nil action:nil];
-    annotate.toolTip = @"录制画笔、箭头和矩形，不录制标注工具栏。右键可恢复鼠标穿透。";
+    NSButton *audio = [NSButton checkboxWithTitle:movieText(@"系统音频",@"System audio") target:nil action:nil];
+    NSButton *mic = [NSButton checkboxWithTitle:movieText(@"麦克风",@"Microphone") target:nil action:nil];
+    NSButton *cursor = [NSButton checkboxWithTitle:movieText(@"显示光标",@"Show cursor") target:nil action:nil];
+    NSButton *annotate = [NSButton checkboxWithTitle:movieText(@"实时标注",@"Annotate") target:nil action:nil];
+    annotate.toolTip = movieText(@"录制画笔、箭头和矩形，不录制标注工具栏。右键可恢复鼠标穿透。",
+        @"Record ink, arrows and rectangles without the toolbar. Right-click to restore click-through.");
+    _audio = audio;
+    _mic = mic;
+    _quality = quality;
+    _rate = rate;
+    _resolution = resolution;
     audio.state = mic.state = NSControlStateValueOff;
     annotate.state = NSControlStateValueOff;
     cursor.state = NSControlStateValueOn;
     NSArray<NSButton *> *checks = @[audio, mic, cursor, annotate];
     for (NSUInteger i = 0; i < checks.count; i++) {
         [checks[i] sizeToFit];
-        [checks[i] setFrameOrigin:NSMakePoint(8 + 103 * i, 8)];
+        [checks[i] setFrameOrigin:NSMakePoint(4 + 117 * i, 8)];
         [options addSubview:checks[i]];
     }
     _panel.accessoryView = options;
     [_panel beginWithCompletionHandler:^(NSModalResponse result) {
+        if (activeMenu != self || !self->_panel) return;
         NSURL *target = self->_panel.URL;
         NSNumber *selectedDisplay = screens.selectedItem.representedObject;
         self->_panel = nil;
@@ -1154,6 +1402,17 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
                    (region.enabled && selectedDisplay.unsignedIntValue != displayID)) {
             [self complete:MovieDisplay];
         } else {
+            BOOL gif = self->_format.indexOfSelectedItem == 1;
+            if (gif) {
+                struct stat current;
+                NSFileHandle *directory = gifOutputFolder(target,&current);
+                if (!directory || (self->_gifDirectory && !sameMovieFile(&self->_gifFolder,&current))) {
+                    [self complete:MovieChanged];
+                    return;
+                }
+                self->_gifDirectory = directory;
+                self->_gifFolder = current;
+            }
             MovieOptions settings = movieDefaults();
             settings.region = region;
             settings.fps = rate.titleOfSelectedItem.intValue;
@@ -1163,7 +1422,8 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
             settings.microphone = mic.state == NSControlStateValueOn;
             settings.cursor = cursor.state == NSControlStateValueOn;
             settings.annotate = annotate.state == NSControlStateValueOn;
-            [self authorizeAndLaunch:selectedDisplay.unsignedIntValue url:target options:settings];
+            [self authorizeAndLaunch:selectedDisplay.unsignedIntValue url:target
+                             options:movieFormat(settings,gif)];
         }
     }];
 }
@@ -1296,6 +1556,12 @@ int rustshot_movie_config_test(void) {
             options.expectedPixels = CGSizeMake(2880,1800);
             if (configureStream(config, options, points, 1) != MovieRegionInvalid ||
                 configureStream(config, options, points, 2)) return 8;
+            options.microphone = options.systemAudio = YES;
+            MovieOptions gif = movieFormat(options, YES);
+            if (!gif.gif || gif.microphone || gif.systemAudio || gif.fps != 10 ||
+                configureStream(config,gif,points,2) || config.captureMicrophone || config.capturesAudio ||
+                CMTimeCompare(config.minimumFrameInterval,CMTimeMake(1,10)) ||
+                !options.microphone || !options.systemAudio || options.gif) return 9;
             return 0;
         }
         return -1;
@@ -1532,6 +1798,93 @@ int rustshot_movie_pause_test(void) {
             }
         }
         return -1;
+    }
+}
+
+// Offscreen production path. Encode synthetic H.264 parts, join when paused,
+// and verify the published GIF, a competing writer, cancellation and a
+// replacement destination. Never start a stream, show a panel or index a file.
+int rustshot_movie_gif_test(void) {
+    @autoreleasepool {
+        NSURL *base = movieTestFolder();
+        if (!base) return 1;
+        NSURL *folder = [base URLByAppendingPathComponent:@"output" isDirectory:YES];
+        NSURL *moved = [base URLByAppendingPathComponent:@"old" isDirectory:YES];
+        NSURL *target = [folder URLByAppendingPathComponent:@"recording.gif"];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSURL *pending = nil;
+        NSMutableArray<RSMoviePart *> *parts = [NSMutableArray array];
+        @try {
+            if (![fm createDirectoryAtURL:folder withIntermediateDirectories:NO attributes:nil error:NULL]) return 2;
+            NSData *existing = [@"original" dataUsingEncoding:NSUTF8StringEncoding];
+            for (int mode = 0; mode < 4; ++mode) {
+                struct stat bound = {0}, published = {0}, actual = {0};
+                __attribute__((objc_precise_lifetime)) NSFileHandle *hold = gifOutputFolder(target,&bound);
+                if (!hold || !bound.st_ino) return 3;
+                for (int i=0; i<(mode == 0 ? 2 : 1); ++i) {
+                    if (stageGifMovie(&pending)) return 4;
+                    if (stat(pending.URLByDeletingLastPathComponent.fileSystemRepresentation,&actual) ||
+                        (actual.st_mode & 0777) != 0700 || actual.st_uid != geteuid()) return 5;
+                    if (writeSyntheticMovie(pending,NO)) return 6;
+                    RSMoviePart *part = [[RSMoviePart alloc] initWithSealedURL:pending];
+                    if (!part) return 7;
+                    [parts addObject:part];
+                    pending = nil;
+                }
+                if (mode == 3 && (![fm moveItemAtURL:folder toURL:moved error:NULL] ||
+                    ![fm createDirectoryAtURL:folder withIntermediateDirectories:NO attributes:nil error:NULL]))
+                    return 9;
+                RSGifJob *job = [RSGifJob new];
+                __block uint32_t count = 0;
+                NSString *failure = nil;
+                int status = saveGifParts(parts,target,bound,job,&published,&failure,
+                    ^(uint32_t done, uint32_t total) {
+                        if (done <= total) count = done;
+                        // Race the final rename, after the initial existence check.
+                        if (mode == 1 && done == 1)
+                            [existing writeToURL:target options:NSDataWritingWithoutOverwriting error:NULL];
+                        if (mode == 2 && done == 1) [job cancel];
+                    });
+                for (RSMoviePart *part in parts)
+                    if ([fm fileExistsAtPath:part.url.URLByDeletingLastPathComponent.path]) return 10;
+                [parts removeAllObjects];
+                if (mode == 0) {
+                    if (status || !movieIdentity(target,&actual) || !sameMovieFile(&published,&actual) ||
+                        (actual.st_mode & 0077) || count < 19 || count > 21) {
+                        fprintf(stderr,"GIF recording test: status=%d frames=%u detail=%s\n",
+                            status,count,failure.UTF8String ?: "");
+                        return 11;
+                    }
+                    NSData *bytes = [NSData dataWithContentsOfURL:target];
+                    if (!bytes.length) return 12;
+                    CGImageSourceRef gif = CGImageSourceCreateWithData((__bridge CFDataRef)bytes,NULL);
+                    if (!gif) return 12;
+                    BOOL valid = CGImageSourceGetCount(gif) == count && CGImageSourceGetType(gif) &&
+                        CFEqual(CGImageSourceGetType(gif),CFSTR("com.compuserve.gif"));
+                    CGImageRef frame = CGImageSourceCreateImageAtIndex(gif,count-1,NULL);
+                    valid = valid && frame && CGImageGetWidth(frame) == 320 && CGImageGetHeight(frame) == 180;
+                    if (frame) CGImageRelease(frame);
+                    CFRelease(gif);
+                    if (!valid) return 13;
+                    [job cancel];
+                    if (job.cancelled || ![fm removeItemAtURL:target error:NULL]) return 14;
+                } else if (mode == 1) {
+                    if (status != MovieGifFailed || ![[NSData dataWithContentsOfURL:target] isEqual:existing] ||
+                        ![fm removeItemAtURL:target error:NULL]) return 15;
+                } else if (mode == 2) {
+                    if (status != MovieGifCancelled || count != 1 || published.st_ino) return 16;
+                } else if (status != MovieGifFailed || published.st_ino ||
+                    [fm contentsOfDirectoryAtPath:moved.path error:NULL].count) return 17;
+                if ([fm contentsOfDirectoryAtPath:folder.path error:NULL].count) return 18;
+            }
+            return 0;
+        } @catch (NSException *exception) {
+            return 19;
+        } @finally {
+            discardMovie(pending);
+            discardParts(parts);
+            [fm removeItemAtURL:base error:NULL];
+        }
     }
 }
 

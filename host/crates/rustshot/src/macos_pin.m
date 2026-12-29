@@ -2686,12 +2686,17 @@ bool rustshot_macos_pin_menu(uint64_t actions, uint64_t submenu, const uint8_t *
                 add(1048576, @"调整大小与格式…", @"Resize and Convert…");
                 add(4194304, @"对比图片…", @"Compare Images…");
                 add(65536, @"拼图与 GIF…", @"Combine Images or Create GIF…");
-                add(2097152, @"查看大图、取色与测量…", @"Inspect, Pick Color and Measure…");
+                add(2097152, @"查看大图…", @"View Full Image…");
                 add(8388608, @"分割图片…", @"Split Image…");
+                add(1ull << 36, @"取色与测量…", @"Pick Color and Measure…");
+                add(1ull << 37, @"识别条码…", @"Read Barcodes…");
                 add(2048, @"识别文字并收藏…", @"Recognize Text and Save to Favorites…");
                 add(262144, @"复制为 GIF", @"Copy as GIF");
                 add(524288, @"转为 PDF…", @"Export as PDF…");
                 add(16777216, @"批量导出…", @"Batch Export…");
+                if (tools.numberOfItems && (submenu & (1ull << 38)))
+                    [tools addItem:NSMenuItem.separatorItem];
+                add(1ull << 38, @"自定义图片菜单…", @"Customize Image Menu…");
                 if (tools.numberOfItems)
                     [menu addItemWithTitle:tools.title action:NULL keyEquivalent:@""].submenu = tools;
                 add(131072, @"在 Finder 中显示", @"Show in Finder");

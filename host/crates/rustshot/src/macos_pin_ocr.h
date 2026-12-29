@@ -3,16 +3,18 @@
 #import <Vision/Vision.h>
 
 // All boxes use Vision's normalized, bottom-left coordinate system.
-// A reading belongs to one immutable pin image. No input file or pasteboard.
+// A reading belongs to one immutable image. No input file or pasteboard.
 @interface RSPinReading : NSObject
 @property(nonatomic, readonly) NSString *selectedText;
 @property(nonatomic, readonly) BOOL reviewing;
 @property(nonatomic, readonly) BOOL canReview;
+@property(nonatomic, readonly) BOOL incomplete;
 @property(nonatomic, readonly) NSUInteger matchCount;
 @property(nonatomic, readonly) NSUInteger checkedCount;
 - (void)beginReview;
 - (void)endReview;
 - (NSUInteger)kindAt:(NSUInteger)index;
+- (CGRect)boxAt:(NSUInteger)index;
 - (BOOL)isChecked:(NSUInteger)index;
 - (void)toggleAt:(NSUInteger)index;
 - (void)selectAll;
@@ -23,4 +25,10 @@
 @end
 
 extern RSPinReading *rsPinRead(CGImageRef image, VNRecognizeTextRequest *request);
+// The screenshot editor needs only measured candidate boxes. Retain neither
+// OCR text nor character geometry while the user reviews them.
+extern RSPinReading *rsReadSensitive(CGImageRef image, VNRecognizeTextRequest *request);
+#ifdef RUSTSHOT_SMOKE
+extern RSPinReading *rsSensitiveFixture(NSString *text, CGSize size, NSDictionary<NSValue *, NSValue *> *boxes);
+#endif
 extern CGImageRef rsPinRedact(CGImageRef image, NSArray<NSValue *> *boxes) CF_RETURNS_RETAINED;

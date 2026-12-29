@@ -107,6 +107,8 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
                             | "ImageMenuOcr"
                             | "ImageMenuView"
                             | "ImageMenuSplit"
+                            | "ImageMenuMeasure"
+                            | "ImageMenuBarcode"
                             | "ImageMenuPdf"
                             | "ImageMenuBatch"
                             | "ImageMenuCopyGif"
@@ -146,12 +148,6 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
             // The legacy DTO uses i32. A larger i64 would wrap on save, even
             // turning a request for unlimited retention into a limit of one.
             "MaxItemSize" => field["max"] = json!(i32::MAX),
-            "ImageMenuView" => {
-                field["label"] = json!(tr(
-                    "查看大图、取色与测量",
-                    "Inspect, pick color and measure"
-                ));
-            }
             "ImageMenuCollage" => {
                 field["label"] = json!(tr("拼图与 GIF", "Combine images or create GIF"));
             }
@@ -483,8 +479,14 @@ mod tests {
             .filter_map(|field| field["key"].as_str())
             .filter(|key| key.starts_with("ImageMenu"))
             .collect::<Vec<_>>();
-        assert_eq!(menu.len(), if cfg!(feature = "fusion") { 11 } else { 0 });
-        assert!(!menu.contains(&"ImageMenuMeasure") && !menu.contains(&"ImageMenuBarcode"));
+        if cfg!(feature = "fusion") {
+            assert_eq!(menu.len(), cliphost_core::image_menu::TOOLS.len());
+            for tool in cliphost_core::image_menu::TOOLS {
+                assert!(menu.contains(&tool.field), "{}", tool.field);
+            }
+        } else {
+            assert!(menu.is_empty());
+        }
         for field in clip["fields"].as_array().unwrap() {
             assert!(pages.contains(&ClipboardPage::for_key(field["key"].as_str().unwrap())));
         }
