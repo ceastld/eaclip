@@ -58,6 +58,7 @@ encoding_rs = "=0.8.42"
 html5ever = "=0.38.0"
 
 [target.'cfg(windows)'.dependencies]
+zip = { version = "=2.4.2", default-features = false, features = ["deflate"] }
 windows = { workspace = true, features = ["Win32_UI_Controls_Dialogs"] }
 windows-core = { workspace = true }
 omnitrigger-browser = { git = "https://github.com/ceastld/omnitrigger-browser", rev = "a5adc50022120cc4e6b0596bb56e14ed0ec2d02e" }

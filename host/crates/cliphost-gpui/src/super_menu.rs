@@ -39,6 +39,9 @@ mod file_preview;
 #[path = "super_menu_window_titles.rs"]
 mod window_titles;
 
+#[path = "super_menu_bookmarks.rs"]
+mod bookmark_setup;
+
 #[path = "super_menu_browser.rs"]
 pub mod browser_workspace;
 use browser_workspace::BrowserPanel;
@@ -487,7 +490,8 @@ fn row_height(category: Category, style: &Value, node: &Value, font: f32) -> f32
 
 fn column_body_height(category: Category, style: &Value, col: &Column, font: f32) -> f32 {
     let rows: f32 = col.items.iter().map(|node| row_height(category, style, node, font)).sum();
-    (rows + 16.0 + if col.cursor.is_some() { 34.0 } else { 0.0 }).max(70.0)
+    (rows + bookmark_setup::header_height(category, col)
+        + 16.0 + if col.cursor.is_some() { 34.0 } else { 0.0 }).max(70.0)
 }
 
 fn opening_panel_size(category: Category, style: &Value, root: &Column) -> (f32, f32) {
@@ -722,7 +726,7 @@ const BOOKMARK_SETTINGS: &[SettingSpec] = &[
         setting("menu_global", "ShowBookMarksMenu", ("在收藏中也显示书签", "Also show in Favorites"), SettingControl::Switch),
         ("收藏分类末尾附加当前来源的书签", "Appends the current source to Favorites"),
     ),
-    setting("menu_global", "", ("扩展安装指南", "Extension setup guide"), SettingControl::Link(SettingLink::BookmarkInstall)),
+    setting("menu_global", "", ("Reflex Browser 商店页", "Reflex Browser in the store"), SettingControl::Link(SettingLink::BookmarkInstall)),
 ];
 
 const TEXT_SETTINGS: &[SettingSpec] = &[hinted(
@@ -932,7 +936,8 @@ fn icon_key(node: &Value) -> &'static str {
         "window" | "window-group" => "window",
         "setting" => "settings",
         "text" | "text-action" => "text",
-        "bookmark" | "bookmarks" | "bookmark-install" | "favor-link" => "link",
+        "bookmark" | "bookmarks" | "bookmark-install" | "bookmark-store" | "bookmark-setup" | "favor-link" => "link",
+        "bookmark-connector-install" | "bookmark-choose" => "gear",
         "file" | "opened-folder" => "file",
         _ => "clipboard",
     }
@@ -1808,6 +1813,8 @@ pub struct SuperMenuWindow {
     /// 书签来源 for the settings panel; read on first paint, cleared on reload.
     bookmark_sources: RefCell<Option<cliphost_core::bookmarks::BookmarkSources>>,
     bookmark_sources_task: Option<Task<()>>,
+    bookmark_setup: bookmark_setup::Setup,
+    bookmark_delete: Option<Rc<bookmark_setup::DeleteRequest>>,
     #[cfg(all(windows, debug_assertions))]
     settings_control_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     /// A docked opening shows its menu once a card was hovered or clicked.
@@ -1859,6 +1866,8 @@ impl SuperMenuWindow {
             settings_reload_pending: false,
             bookmark_sources: RefCell::default(),
             bookmark_sources_task: None,
+            bookmark_setup: bookmark_setup::Setup::default(),
+            bookmark_delete: None,
             #[cfg(all(windows, debug_assertions))]
             settings_control_bounds: Rc::default(),
             dock_engaged: false,
@@ -2136,7 +2145,7 @@ impl SuperMenuWindow {
 
     fn active_window_actions(&self) -> Option<&Column> {
         if !matches!(self.category, Category::Window | Category::Favor)
-            || self.settings_open || self.kill_confirm.is_some() || self.dock_waiting()
+            || self.settings_open || self.kill_confirm.is_some() || self.bookmark_delete.is_some() || self.dock_waiting()
         {
             return None;
         }
@@ -2202,6 +2211,10 @@ impl SuperMenuWindow {
         self.category_wheel.retire();
         self.bookmark_icons.clear();
         self.bookmark_icon_task = None;
+        self.bookmark_sources_task = None;
+        self.bookmark_sources.take();
+        self.bookmark_setup = bookmark_setup::Setup::default();
+        self.bookmark_delete = None;
         self.session = None;
         self.serial = self.serial.wrapping_add(1);
         self.category_request = self.category_request.wrapping_add(1);
@@ -2436,6 +2449,8 @@ impl SuperMenuWindow {
         }
         if pending {
             self.change_category(self.selected_category(), cx);
+        } else {
+            self.watch_bookmark_setup(cx);
         }
         cx.notify();
     }
@@ -2524,7 +2539,7 @@ impl SuperMenuWindow {
 
     fn preview_file(&mut self, index: usize, row: usize, node: &Value, window: &Window) {
         if !self.file_preview_enabled || self.busy || self.settings_open || self.dirs_open
-            || self.kill_confirm.is_some() {
+            || self.kill_confirm.is_some() || self.bookmark_delete.is_some() {
             self.cancel_file_preview();
             return;
         }
@@ -2947,6 +2962,13 @@ impl SuperMenuWindow {
             return false;
         }
         if down { self.cancel_file_preview(); }
+        if self.bookmark_delete.is_some() {
+            if down && matches!(key, "escape" | "Escape") {
+                self.bookmark_delete = None;
+                cx.notify();
+            }
+            return true;
+        }
         let value_key = match key {
             "left" | "ArrowLeft" => "left",
             "right" | "ArrowRight" => "right",
@@ -3035,7 +3057,12 @@ impl SuperMenuWindow {
     }
 
     fn invoke_or_confirm(&mut self, index: usize, node: Value, keep_open: bool, cx: &mut Context<Self>) {
-        if window_kill_role(&node) {
+        if self.bookmark_delete.is_some() || self.busy {
+            return;
+        }
+        if node["role"] == "bookmark-delete" {
+            self.confirm_bookmark_delete(index, node, cx);
+        } else if window_kill_role(&node) {
             self.kill_confirm = Some(kill_confirm_for(&node, column_parent(&self.columns, index)));
             cx.notify();
         } else {
@@ -3053,11 +3080,30 @@ impl SuperMenuWindow {
         if node["kind"].as_str() == Some("Value") {
             return;
         }
+        self.dispatch_command(node, json!({}), keep_open, cx);
+    }
+
+    fn dispatch_command(&mut self, node: Value, params: Value, keep_open: bool, cx: &mut Context<Self>) {
+        if (node["role"] == "bookmark-delete") != (params["confirmBookmarkDelete"] == true) {
+            return;
+        }
         self.active_value = None;
         let Some(key) = self.session.clone() else {
             return;
         };
         if self.busy || !enabled(&node) || !self.current(&key) {
+            return;
+        }
+        if node["role"] == "bookmark-setup" {
+            self.change_category(Category::Bookmarks, cx);
+            return;
+        }
+        if self.category == Category::Bookmarks && node["role"] == "bookmark-choose" {
+            self.open_settings();
+            cx.notify();
+            return;
+        }
+        if node["role"] == "bookmark-connector-install" && self.bookmark_setup.installing() {
             return;
         }
         let request = match self.accepted_action_request(&key) {
@@ -3082,7 +3128,7 @@ impl SuperMenuWindow {
                 if !load_key.is_current(&host) {
                     return Err("Session not found".to_string());
                 }
-                host.menu_invoke_native(&id, &json!({}), &request)
+                host.menu_invoke_native(&id, &params, &request)
             })
             .await;
             let _ = this.update(cx, |menu, cx| {
@@ -3104,6 +3150,9 @@ impl SuperMenuWindow {
                 }
                 menu.busy = false;
                 menu.action_task = None;
+                if node["role"] == "bookmark-connector-install" && result.is_ok() {
+                    menu.watch_bookmark_setup(cx);
+                }
                 if !menu
                     .host
                     .native_super_menu_request_is_current(&reply_request)
@@ -3883,7 +3932,8 @@ impl SuperMenuWindow {
             }
                 .into_any_element();
         }
-        let node = node.clone();
+        let mut node = node.clone();
+        self.bookmark_setup.prepare_install_row(&mut node);
         let invoke_node = node.clone();
         let hover_node = node.clone();
         let context_node = node.clone();
@@ -4161,7 +4211,7 @@ impl SuperMenuWindow {
                     );
             }
         }
-        if window_kill_role(&node) {
+        if window_kill_role(&node) || node["role"] == "bookmark-delete" {
             item = item.text_color(color(&t.error));
         }
         if node["role"] == "window-opacity-menu" {
@@ -4441,6 +4491,10 @@ impl SuperMenuWindow {
             if let Some(parent) = info_parent {
                 card = card.child(self.window_header(parent, window_visual(parent).unwrap_or(&Value::Null), thumbnail));
             }
+            let setup_height = bookmark_setup::header_height(self.category, col);
+            if setup_height > 0.0 {
+                card = card.child(self.bookmark_setup_header(col, cx));
+            }
             if col.loading && col.items.is_empty() {
                 card = card.child(div().p(px(12.0)).child(tr("加载中…", "Loading…")));
             } else if col.items.is_empty() {
@@ -4450,7 +4504,7 @@ impl SuperMenuWindow {
                     col.message.clone()
                 }));
             } else {
-                let mut y = rect.y;
+                let mut y = rect.y + setup_height;
                 for (row, node) in col.items.iter().enumerate() {
                     card = card.child(self.node_row(
                         index,
@@ -4791,16 +4845,8 @@ impl SuperMenuWindow {
 
     fn request_bookmark_sources(&mut self, cx: &mut Context<Self>) {
         if !self.settings_open || self.category != Category::Bookmarks
-            || self.bookmark_sources.borrow().is_some() || self.bookmark_sources_task.is_some() { return; }
-        let host = self.host.clone();
-        self.bookmark_sources_task = Some(cx.spawn(async move |this, cx| {
-            let sources = cx.background_executor().spawn(async move { host.bookmark_sources() }).await;
-            let _ = this.update(cx, |menu, cx| {
-                menu.bookmark_sources_task = None;
-                menu.bookmark_sources.replace(Some(sources));
-                cx.notify();
-            });
-        }));
+            || self.bookmark_sources.borrow().is_some() { return; }
+        self.fetch_bookmark_sources(cx);
     }
 
     fn bookmark_source_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -4851,6 +4897,10 @@ impl SuperMenuWindow {
                         .child(name.to_owned())
                         .children(detail.map(|id| div().text_size(px(10.5)).text_color(color(&t.text_muted)).child(id))),
                 )
+                .when(active, |row| row.child(
+                    div().flex_none().text_size(px(11.0)).text_color(color(&t.accent))
+                        .child(tr("已连接", "Connected")),
+                ))
                 .child(radio)
                 .on_click(cx.listener(move |menu, _, _, cx| menu.set_bookmark_source(target.clone(), cx)));
             rows.push(row.into_any_element());
@@ -4871,7 +4921,7 @@ impl SuperMenuWindow {
                 self.dismiss(cx);
             }
             SettingLink::BookmarkInstall => {
-                cx.open_url(cliphost_core::bookmarks::INSTALL_GUIDE_URL);
+                cx.open_url(cliphost_core::bookmarks::EXTENSION_STORE_URL);
                 self.dismiss(cx);
             }
         }
@@ -4982,6 +5032,7 @@ impl SuperMenuWindow {
         self.dock_engaged = true;
         self.dock_leaving = false;
         self.dock_watch = None;
+        self.watch_bookmark_setup(cx);
         self.bind_native_keyboard();
         cx.notify();
     }
@@ -6413,7 +6464,7 @@ impl Render for SuperMenuWindow {
             )
             .child(pointer_events)
             .capture_key_down(cx.listener(|menu, event: &gpui::KeyDownEvent, window, cx| {
-                if menu.settings_open && event.keystroke.key == "escape"
+                if menu.bookmark_delete.is_none() && menu.settings_open && event.keystroke.key == "escape"
                     && !event.keystroke.modifiers.modified()
                     && !menu.browser_composing(cx)
                     && !menu.text_launcher.as_ref().is_some_and(|launcher| launcher.read(cx).has_composition(cx)) {
@@ -6553,6 +6604,9 @@ impl Render for SuperMenuWindow {
             root = root.child(self.settings_panel(strip, size, cx));
         }
         if let Some(card) = self.kill_confirm_card(size, menu_anchor, cx) {
+            root = root.child(card);
+        }
+        if let Some(card) = self.bookmark_delete_card(size, menu_anchor, cx) {
             root = root.child(card);
         }
         root

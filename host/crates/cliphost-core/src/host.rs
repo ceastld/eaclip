@@ -294,6 +294,8 @@ pub struct HostState {
     verb_rpc_listening: Arc<AtomicBool>,
     verb_rpc_stop: Arc<crate::pipe_rpc::StopSignal>,
     quicker_rpc: Arc<crate::quicker_rpc::Registry>,
+    #[cfg(windows)]
+    bookmark_connector: Option<Arc<crate::browser_connector::Connector>>,
     #[cfg(all(test, windows))]
     bookmark_test_pipe: Option<String>,
     lan: Arc<Mutex<LanRuntime>>,
@@ -1546,6 +1548,10 @@ impl HostState {
             verb_rpc_listening: Arc::new(AtomicBool::new(false)),
             verb_rpc_stop: Arc::new(crate::pipe_rpc::StopSignal::default()),
             quicker_rpc,
+            #[cfg(windows)]
+            bookmark_connector: (background_services && !cfg!(test) && !crate::NATIVE_ACCEPTANCE_BUILD
+                && !crate::is_headless() && std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() != Ok("1"))
+                .then(Default::default),
             #[cfg(all(test, windows))]
             bookmark_test_pipe: None,
             lan: Arc::new(Mutex::new(lan)),
@@ -2255,6 +2261,8 @@ impl HostState {
         let verb_rpc_listening = self.verb_rpc_listening.clone();
         let verb_rpc_stop = self.verb_rpc_stop.clone();
         let quicker_rpc = self.quicker_rpc.clone();
+        #[cfg(windows)]
+        let bookmark_connector = self.bookmark_connector.clone();
         let lan = self.lan.clone();
         let clipboard_sync = self.clipboard_sync.clone();
         let lan_running = self.lan_running.clone();
@@ -2303,6 +2311,8 @@ impl HostState {
                     verb_rpc_listening: verb_rpc_listening.clone(),
                     verb_rpc_stop: verb_rpc_stop.clone(),
                     quicker_rpc: quicker_rpc.clone(),
+                    #[cfg(windows)]
+                    bookmark_connector: bookmark_connector.clone(),
                     #[cfg(all(test, windows))]
                     bookmark_test_pipe: None,
                     lan: lan.clone(),
@@ -10003,7 +10013,19 @@ impl HostState {
         if let Some(pipe) = &self.bookmark_test_pipe {
             return crate::omnitrigger_bookmarks::OmniTriggerBookmarks::at_pipe(pipe.clone());
         }
-        crate::omnitrigger_bookmarks::OmniTriggerBookmarks::discover()
+        crate::omnitrigger_bookmarks::OmniTriggerBookmarks::discover(
+            #[cfg(windows)]
+            self.bookmark_connector.clone(),
+        )
+    }
+
+    /// In-memory snapshot only. Downloading and registration run outside the UI thread.
+    pub fn bookmark_connector_status(&self) -> (bool, String) {
+        #[cfg(windows)]
+        if let Some(connector) = &self.bookmark_connector {
+            return connector.status();
+        }
+        (false, String::new())
     }
 
     /// Cached Chromium icons for the profile that supplied a visible bookmark row.
@@ -11469,7 +11491,19 @@ impl HostState {
                 }
                 Ok(invoke_ok(true, "None", Value::Null))
             }
-            Some("bookmark-install") => {
+            #[cfg(windows)]
+            Some("bookmark-connector-install") => {
+                // Installation requires a live native menu click. A replayed API
+                // request or a synthetic menu session must not register software.
+                native.ok_or("请在 EaClip 的超级菜单中安装连接器。")?;
+                self.bookmark_connector.as_ref().ok_or("当前实例不能安装连接器。")?.install()?;
+                Ok(invoke_ok(false, "None", Value::Null))
+            }
+            Some("bookmark-store") => {
+                self.open_shell_target(crate::bookmarks::EXTENSION_STORE_URL)?;
+                Ok(invoke_ok(true, "None", Value::Null))
+            }
+            Some("bookmark-install" | "bookmark-setup" | "bookmark-choose") => {
                 self.open_shell_target(crate::bookmarks::INSTALL_GUIDE_URL)?;
                 Ok(invoke_ok(true, "None", Value::Null))
             }
@@ -11527,7 +11561,7 @@ impl HostState {
                 Ok(invoke_ok(true, "None", Value::Null))
             }
             Some("bookmark-delete") => {
-                Err("当前宿主尚未接通浏览器书签删除；书签未删除。".into())
+                Err("请在 EaClip 超级菜单中确认删除书签。".into())
             }
             Some("setting") => {
                 let page = node
@@ -21452,18 +21486,18 @@ mod tests {
     }
 
     #[test]
-    fn bookmark_delete_reports_unavailable_instead_of_success() {
+    fn bookmark_delete_rejects_unconfirmed_bridge_invocation() {
         crate::clipboard::force_headless(true);
         let dir = tempdir().unwrap();
         let host = HostState::open(AppPaths::from_data_root(dir.path().join("BetterClipTauri")), 28965).unwrap();
         let ctx = crate::menu_api::MenuBuildContext {
             bookmarks: Some(crate::bookmarks::BookmarkNode {
-                icon_profile: None,
+                origin: None,
                 id: "0".into(),
                 title: "浏览器书签".into(),
                 url: String::new(),
                 children: vec![crate::bookmarks::BookmarkNode {
-                    icon_profile: None,
+                    origin: None,
                     id: "fixture-bookmark".into(),
                     title: "Test bookmark".into(),
                     url: "https://example.com".into(),
@@ -21479,7 +21513,7 @@ mod tests {
         let delete = context["items"].as_array().unwrap().iter()
             .find(|item| item["role"] == "bookmark-delete").expect("bookmark delete action");
         let error = host.menu_invoke(session, delete["id"].as_str().unwrap(), &json!({})).unwrap_err();
-        assert_eq!(error, "当前宿主尚未接通浏览器书签删除；书签未删除。");
+        assert_eq!(error, "请在 EaClip 超级菜单中确认删除书签。");
         assert!(host.take_toast_push().is_none(), "unavailable deletion must not emit a success toast");
         let unchanged = host.menu_nodes(session, "root").unwrap();
         assert_eq!(unchanged["items"][0]["payload"]["id"], "fixture-bookmark");

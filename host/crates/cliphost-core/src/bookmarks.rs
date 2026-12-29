@@ -1,4 +1,4 @@
-//! Read-only browser bookmarks for the Super menu.
+//! Browser bookmark snapshots and deletion targets for the Super menu.
 
 use serde_json::Value;
 use std::sync::Arc;
@@ -6,6 +6,67 @@ use std::sync::Arc;
 /// Official download and setup instructions for the Windows connector and browser extension.
 pub const INSTALL_GUIDE_URL: &str =
     "https://github.com/ceastld/omnitrigger-browser#%E4%B8%8B%E8%BD%BD%E4%B8%8E%E6%8F%92%E4%BB%B6%E5%AE%89%E8%A3%85";
+pub const EXTENSION_STORE_URL: &str =
+    "https://chromewebstore.google.com/detail/reflex-browser/ocebifdpabhodfndkajodapkkacfapcc";
+
+#[derive(Debug, Clone)]
+pub(crate) struct BookmarkOrigin {
+    pub profile: Arc<str>,
+    pub managed: bool,
+}
+
+/// Parameters come from the host's menu snapshot, never the invoke request.
+/// The URL and title are guards, not alternate ways to look up a bookmark.
+#[derive(Debug)]
+pub(crate) struct DeleteTarget<'a> {
+    pub profile: &'a str,
+    pub id: &'a str,
+    pub title: &'a str,
+    pub url: &'a str,
+}
+
+impl<'a> DeleteTarget<'a> {
+    pub fn from_payload(payload: &'a Value) -> Result<Self, &'static str> {
+        const INVALID: &str = "无法确认书签来源，请重新打开书签。";
+        if payload["managed"] == true {
+            return Err("此书签由组织管理，无法删除。");
+        }
+        let profile = payload["browserInstanceId"]
+            .as_str()
+            .filter(|id| valid_profile_id(id))
+            .ok_or(INVALID)?;
+        let id = payload["id"]
+            .as_str()
+            .filter(|id| valid_bookmark_id(id))
+            .ok_or(INVALID)?;
+        let title = payload["title"].as_str().ok_or(INVALID)?;
+        let url = payload["url"]
+            .as_str()
+            .filter(|url| !url.is_empty())
+            .ok_or(INVALID)?;
+        Ok(Self {
+            profile,
+            id,
+            title,
+            url,
+        })
+    }
+
+    pub fn matches_current(&self, response: &Value) -> bool {
+        let Some([node]) = response.as_array().map(Vec::as_slice) else {
+            return false;
+        };
+        node["id"] == self.id
+            && node["url"] == self.url
+            && node["title"] == self.title
+            && node["children"].is_null()
+            && node["unmodifiable"].is_null()
+    }
+}
+
+fn valid_bookmark_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.trim() == id && !id.chars().any(char::is_control)
+}
 
 #[derive(Debug, Clone)]
 pub struct BookmarkNode {
@@ -13,7 +74,7 @@ pub struct BookmarkNode {
     pub title: String,
     pub url: String,
     pub children: Vec<BookmarkNode>,
-    pub(crate) icon_profile: Option<Arc<str>>,
+    pub(crate) origin: Option<BookmarkOrigin>,
 }
 
 impl BookmarkNode {
@@ -61,6 +122,10 @@ pub(crate) fn valid_profile_id(id: &str) -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BookmarkError {
+    ConnectorOffline,
+    NoBrowser,
+    ProfileOffline,
+    ChooseProfile,
     Setup(&'static str),
     Status(&'static str),
 }
@@ -68,13 +133,31 @@ pub enum BookmarkError {
 impl BookmarkError {
     pub fn message(self) -> &'static str {
         match self {
+            Self::ConnectorOffline => crate::i18n::tr(
+                "先安装本机连接器，再在 Edge 或 Chrome 中添加扩展。已装扩展可跳过第二步。", "Install the desktop connector first, then add the extension in Edge or Chrome if needed."),
+            Self::NoBrowser => crate::i18n::tr(
+                "本机已就绪。请在 Edge 或 Chrome 中添加扩展。已安装请点扩展中的「重连」。", "Desktop ready. Add Reflex Browser in Edge or Chrome, or reconnect in the extension."),
+            Self::ProfileOffline => crate::i18n::tr(
+                "所选浏览器配置离线，请打开对应窗口或切换书签来源。", "The selected browser profile is offline. Open it or switch profiles."),
+            Self::ChooseProfile => crate::i18n::tr(
+                "多个浏览器已连接，请选择书签来源。", "Multiple profiles connected. Choose a bookmark source."),
             Self::Setup(message) | Self::Status(message) => message,
         }
     }
+
+    pub fn needs_connector(self) -> bool {
+        matches!(self, Self::ConnectorOffline)
+    }
+
+    pub fn waiting_for_browser(self) -> bool {
+        matches!(
+            self,
+            Self::ConnectorOffline | Self::NoBrowser | Self::ProfileOffline
+        )
+    }
 }
 
-pub(crate) const PROFILE_OFFLINE: BookmarkError =
-    BookmarkError::Status("所选浏览器配置离线，请打开该配置并检查 OmniTrigger Browser 扩展连接。");
+pub(crate) const PROFILE_OFFLINE: BookmarkError = BookmarkError::ProfileOffline;
 
 pub(crate) trait BookmarkProvider {
     fn connections(&self) -> Result<Vec<BookmarkConnection>, BookmarkError>;
@@ -86,9 +169,7 @@ fn selected_profile(
     profiles: &[BookmarkConnection],
 ) -> Result<usize, BookmarkError> {
     if profiles.is_empty() {
-        return Err(BookmarkError::Setup(
-            "未发现浏览器连接，请打开浏览器并启用 OmniTrigger Browser 扩展。",
-        ));
+        return Err(BookmarkError::NoBrowser);
     }
     if !profile_id.is_empty() {
         return profiles
@@ -99,9 +180,7 @@ fn selected_profile(
     if profiles.len() == 1 {
         return Ok(0);
     }
-    Err(BookmarkError::Status(
-        "有多个浏览器配置在线，请在书签设置中选择一个。",
-    ))
+    Err(BookmarkError::ChooseProfile)
 }
 
 pub(crate) fn extension_sources(
@@ -193,7 +272,7 @@ pub(crate) fn parse_extension_tree(
         title: "浏览器书签".into(),
         url: String::new(),
         children: items,
-        icon_profile: None,
+        origin: None,
     })
 }
 
@@ -231,17 +310,24 @@ fn parse_chrome_node(value: &Value, profile: &Option<Arc<str>>) -> Option<Bookma
     {
         return None;
     }
-    let icon_profile = profile.clone().filter(|_| {
-        !id.is_empty()
-            && id.len() <= 32
-            && id.bytes().all(|byte| byte.is_ascii_digit())
-            && (url.starts_with("https://") || url.starts_with("http://"))
-    });
+    // The legacy guid fallback is display-only. Only a browser-issued ID
+    // within the original profile can identify a link for removal.
+    let origin = profile
+        .as_ref()
+        .filter(|profile| {
+            valid_profile_id(profile)
+                && !url.is_empty()
+                && value["id"].as_str().is_some_and(valid_bookmark_id)
+        })
+        .map(|profile| BookmarkOrigin {
+            profile: profile.clone(),
+            managed: !value["unmodifiable"].is_null(),
+        });
     Some(BookmarkNode {
         id,
         title,
         url,
-        icon_profile,
+        origin,
         children,
     })
 }

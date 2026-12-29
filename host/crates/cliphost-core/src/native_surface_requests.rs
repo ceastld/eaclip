@@ -1330,10 +1330,10 @@ impl HostState {
     pub fn menu_invoke_native(
         &self,
         node_id: &str,
-        _params: &Value,
+        params: &Value,
         request: &NativeSuperMenuPasteRequest,
     ) -> Result<Value, String> {
-        self.menu_invoke_native_after_node(node_id, request, || {})
+        self.menu_invoke_native_after_node(node_id, request, params["confirmBookmarkDelete"] == true, || {})
     }
 
     /// Native value requests are scoped to the accepted original session and
@@ -1424,6 +1424,7 @@ impl HostState {
         &self,
         node_id: &str,
         request: &NativeSuperMenuPasteRequest,
+        _confirmed_bookmark_delete: bool,
         after_node: impl FnOnce(),
     ) -> Result<Value, String> {
         self.verify_super_menu_lifecycle(request)?;
@@ -1437,6 +1438,25 @@ impl HostState {
             .and_then(Value::as_str)
             .unwrap_or("");
         match node.role.as_deref() {
+            #[cfg(windows)]
+            Some("bookmark-delete") => {
+                if !_confirmed_bookmark_delete {
+                    return Err("请先确认删除这条浏览器书签。".into());
+                }
+                if !node.is_enabled {
+                    return Err("此书签无法删除，请重新打开书签。".into());
+                }
+                self.require_external_effects("delete a browser bookmark")?;
+                let target = crate::bookmarks::DeleteTarget::from_payload(&node.payload)?;
+                self.bookmark_provider().remove_bookmark(target, || {
+                    self.verify_super_menu_lifecycle(request)?;
+                    self.menus.with_session(&request.session_id, |registry| {
+                        registry.claim_bookmark_delete(&request.session_id, node_id)
+                    })
+                })?;
+                self.popup_success(crate::i18n::tr("已删除浏览器书签", "Browser bookmark deleted"));
+                Ok(invoke_ok(false, "Root", Value::Null))
+            }
             Some("window-copy")
             | Some("file-copy")
             | Some("file-copy-path")
@@ -2238,6 +2258,11 @@ fn verify_surface_foreground(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[cfg(windows)]
+    mod bookmark_delete_tests {
+        include!("bookmark_delete_tests.rs");
+    }
 
     #[test]
     #[cfg(windows)]
@@ -4185,7 +4210,7 @@ mod tests {
             }
             assert_eq!(f.inputs.load(Ordering::SeqCst), 0);
             assert_eq!(f.writes.load(Ordering::SeqCst), 0);
-            assert!(f.host.menu_invoke_native_after_node(&node, &request, || {
+            assert!(f.host.menu_invoke_native_after_node(&node, &request, false, || {
                 f.host.super_menu_hide_session();
             }).is_err());
             assert!(launches.try_recv().is_err());
@@ -4247,7 +4272,7 @@ mod tests {
                     job()
                 });
             }
-            let result = f.host.menu_invoke_native_after_node(&node, &request, || {
+            let result = f.host.menu_invoke_native_after_node(&node, &request, false, || {
                 if cancellation == "read" {
                     f.host.super_menu_hide_session();
                     f.host.menu_create_session_ex("text", "", 200, 42);
@@ -4262,7 +4287,7 @@ mod tests {
     fn native_menu_copy_node_works_without_target_and_does_not_replace_global_runners() {
         let f = fixture();
         let leaf = crate::bookmarks::BookmarkNode {
-            icon_profile: None,
+            origin: None,
             id: "bookmark".into(),
             title: "native bookmark".into(),
             url: "https://example.invalid/native-menu".into(),
@@ -4270,7 +4295,7 @@ mod tests {
         };
         let context = crate::menu_api::MenuBuildContext {
             bookmarks: Some(crate::bookmarks::BookmarkNode {
-                icon_profile: None,
+            origin: None,
                 id: "root".into(),
                 title: "root".into(),
                 url: String::new(),

@@ -228,8 +228,18 @@ async fn independent_menus_skip_bookmarks_and_favorite_expression_callbacks() {
     // Even a requested bookmark root must never query the connected plugin.
     let testing = host.clone();
     let bookmarks = tokio::task::spawn_blocking(move || testing.menu_create_session("bookmarks")).await.unwrap();
-    let install = &bookmarks["root"]["items"][0];
-    assert_eq!(install["role"], "bookmark-install");
+    let items = bookmarks["root"]["items"].as_array().unwrap();
+    #[cfg(windows)]
+    {
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["role"], "bookmark-connector-install");
+        assert_eq!(items[0]["payload"]["waitingForBrowser"], true);
+        // Neither automation nor an isolated test instance may install software.
+        assert!(host.menu_invoke(bookmarks["sessionId"].as_str().unwrap(),
+            items[0]["id"].as_str().unwrap(), &json!({})).is_err());
+        assert_eq!(host.bookmark_connector_status(), (false, String::new()));
+    }
+    let install = items.last().unwrap();
     assert_eq!(install["isEnabled"], true);
     let opened = Arc::new(Mutex::new(Vec::new()));
     let recorded = opened.clone();
@@ -240,6 +250,12 @@ async fn independent_menus_skip_bookmarks_and_favorite_expression_callbacks() {
     let session_id = bookmarks["sessionId"].as_str().unwrap();
     let node_id = install["id"].as_str().unwrap();
     assert_eq!(host.menu_invoke(session_id, node_id, &json!({})).unwrap()["closeMenu"], true);
+    #[cfg(windows)]
+    {
+        assert_eq!(install["role"], "bookmark-store");
+        assert_eq!(*opened.lock(), [crate::bookmarks::EXTENSION_STORE_URL]);
+    }
+    #[cfg(not(windows))]
     assert_eq!(*opened.lock(), [crate::bookmarks::INSTALL_GUIDE_URL]);
     host.menu_close_session(session_id);
     let all_calls = peer.calls.lock().clone();
@@ -247,7 +263,7 @@ async fn independent_menus_skip_bookmarks_and_favorite_expression_callbacks() {
     let _ = responding.await;
     serving.await.unwrap().unwrap();
     assert!(all_calls.is_empty(), "unexpected Quicker callbacks: {all_calls:?}");
-    assert!(bookmarks["message"].as_str().unwrap().contains("OmniTrigger Browser"));
+    assert!(!bookmarks["message"].as_str().unwrap().is_empty());
 }
 
 #[cfg(windows)]
@@ -379,7 +395,8 @@ async fn standalone_bookmarks_share_connector_and_keep_selected_profile() {
         }
     }).await.unwrap();
     let missing = tokio::task::spawn_blocking(move || host.menu_create_session("bookmarks")).await.unwrap();
-    assert!(missing["root"]["items"].as_array().unwrap().is_empty());
+    assert_eq!(missing["root"]["items"][0]["role"], "bookmark-choose");
+    assert_eq!(missing["root"]["items"][0]["payload"]["waitingForBrowser"], true);
     assert!(missing["message"].as_str().unwrap().contains("离线"));
     drop(other);
     broker_task.abort();

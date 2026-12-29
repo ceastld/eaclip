@@ -11,6 +11,10 @@ pub mod alinko;
 #[cfg(windows)]
 mod windows_dpapi;
 pub mod bookmarks;
+#[cfg(windows)]
+mod browser_connector;
+#[cfg(windows)]
+mod browser_connector_install;
 mod omnitrigger_bookmarks;
 pub mod browser;
 pub mod cf_html;

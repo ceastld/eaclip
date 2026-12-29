@@ -378,7 +378,7 @@ pub struct MenuGlobalSettings {
     pub show_window_menu_item: bool,
     pub expand_window_menu: bool,
     pub show_book_marks_menu: bool,
-    /// Stable ID advertised by the OmniTrigger Browser extension.
+    /// Stable ID advertised by the Reflex Browser extension.
     #[serde(default)]
     pub bookmark_browser_instance_id: String,
     pub grouping: bool,

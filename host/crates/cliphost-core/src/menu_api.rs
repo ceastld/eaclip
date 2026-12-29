@@ -277,9 +277,9 @@ impl MenuRegistry {
                 }
                 None => {
                     let error = ctx.bookmark_error.unwrap_or(BookmarkError::Status(
-                        "无法获取浏览器书签，请检查 OmniTrigger Browser 扩展连接。",
+                        "无法获取浏览器书签，请检查 Reflex Browser 扩展连接。",
                     ));
-                    (bookmark_install_node(error).into_iter().collect(), HashMap::new(),
+                    (bookmark_setup_nodes(error), HashMap::new(),
                         error.message().into())
                 }
             },
@@ -635,6 +635,18 @@ impl MenuRegistry {
             .get(node_id)
             .cloned()
             .ok_or_else(|| "Node not found".into())
+    }
+
+    /// A confirmation is valid for one dispatch from this exact menu. Keep
+    /// it consumed even if the browser disconnects before acknowledging.
+    #[cfg(windows)]
+    pub(crate) fn claim_bookmark_delete(&mut self, session_id: &str, node_id: &str) -> Result<(), String> {
+        let node = self.sessions.get_mut(session_id)
+            .and_then(|session| session.nodes.get_mut(node_id))
+            .filter(|node| node.role.as_deref() == Some("bookmark-delete") && node.is_enabled)
+            .ok_or("删除请求已失效，请重新打开书签。")?;
+        node.is_enabled = false;
+        Ok(())
     }
 
     pub fn patch_check(&mut self, session_id: &str, node_id: &str, checked: bool) -> Result<Value, String> {
@@ -1564,8 +1576,13 @@ fn bookmark_node(node: &BookmarkNode) -> MenuItemNode {
         );
         item.has_context_menu = true;
         item.description = node.url.clone();
-        if let Some(profile) = &node.icon_profile {
-            item.visual = Some(json!({ "bookmarkIcon": { "profile": profile.as_ref(), "id": node.id } }));
+        if let Some(origin) = &node.origin {
+            item.payload["browserInstanceId"] = json!(origin.profile.as_ref());
+            item.payload["managed"] = json!(origin.managed);
+            if node.id.len() <= 32 && node.id.bytes().all(|b| b.is_ascii_digit())
+                && (node.url.starts_with("https://") || node.url.starts_with("http://")) {
+                item.visual = Some(json!({ "bookmarkIcon": { "profile": origin.profile.as_ref(), "id": node.id } }));
+            }
         }
         item
     }
@@ -1714,16 +1731,35 @@ fn bookmark_root_folder_node(ctx: &MenuBuildContext, item: &FavorRecord) -> Menu
     node
 }
 
-fn bookmark_install_node(error: BookmarkError) -> Option<MenuItemNode> {
-    let BookmarkError::Setup(message) = error else { return None; };
-    let mut node = command_icon(
-        crate::i18n::tr("安装 OmniTrigger Browser 扩展", "Install OmniTrigger Browser extension"),
-        "bookmark-install",
-        json!({}),
-        "fa:Light_Globe",
-    );
-    node.description = message.into();
-    Some(node)
+fn bookmark_setup_nodes(error: BookmarkError) -> Vec<MenuItemNode> {
+    use crate::i18n::tr;
+    let mut nodes = Vec::new();
+    let action = |label: &str, role: &str, description: &str| {
+        let mut node = command_icon(label, role, json!({
+            "waitingForBrowser": error.waiting_for_browser(),
+        }), "fa:Light_Globe");
+        node.description = description.into();
+        node
+    };
+    if error.needs_connector() {
+        nodes.push(keep_open(action(
+            tr("安装本机连接器", "Install desktop connector"), "bookmark-connector-install",
+            tr("下载并为当前用户安装，EaClip 会在后台启动连接器。", "Install for this user. EaClip runs the connector in the background."),
+        )));
+    }
+    match error {
+        BookmarkError::ConnectorOffline | BookmarkError::NoBrowser => nodes.push(action(
+            tr("安装 Reflex Browser 扩展", "Get Reflex Browser"), "bookmark-store",
+            tr("在 Edge 或 Chrome 中确认添加。已安装请打开扩展并恢复连接。", "Add in Edge or Chrome. If installed, open the extension and resume the connection."),
+        )),
+        BookmarkError::ProfileOffline | BookmarkError::ChooseProfile => nodes.push(keep_open(action(
+            tr("选择书签来源", "Choose bookmark source"), "bookmark-choose", error.message(),
+        ))),
+        BookmarkError::Setup(_) | BookmarkError::Status(_) => nodes.push(action(
+            tr("查看连接帮助", "Connection help"), "bookmark-install", error.message(),
+        )),
+    }
+    nodes
 }
 
 /// The Favorites shortcut uses a local globe icon for the bookmark root.
@@ -1737,8 +1773,12 @@ fn bookmark_session_root(tree: Option<&BookmarkNode>, error: Option<BookmarkErro
         }
         node
     } else {
-        error.and_then(bookmark_install_node)
-            .unwrap_or_else(|| command_icon("浏览器书签", "bookmark", json!({}), ICON_EARTH))
+        let mut node = command_icon(
+            crate::i18n::tr("连接浏览器书签", "Connect browser bookmarks"),
+            "bookmark-setup", json!({}), ICON_EARTH,
+        );
+        node.description = error.map(BookmarkError::message).unwrap_or_default().into();
+        node
     }
 }
 
@@ -2451,8 +2491,15 @@ fn bookmark_leaf_context(payload: &Value) -> (Vec<MenuItemNode>, HashMap<String,
     let mut copy_title = command("复制标题+链接", "bookmark-copy-title", payload.clone());
     copy_title.description = "标题...\r\n链接...".into();
     let mut delete = command_icon("删除", "bookmark-delete", payload.clone(), "fa:Light_Times:red");
-    delete.is_enabled = false;
-    delete.description = "当前未接通，请在浏览器中删除书签。".into();
+    match crate::bookmarks::DeleteTarget::from_payload(payload) {
+        Ok(_) if cfg!(windows) => {
+            delete.description = crate::i18n::tr("从浏览器中删除此书签", "Delete this bookmark from the browser").into();
+        }
+        result => {
+            delete.is_enabled = false;
+            delete.description = result.err().unwrap_or("仅 Windows 支持删除浏览器书签。").into();
+        }
+    }
     (
         vec![
             command("复制链接", "bookmark-copy", payload.clone()),
@@ -2658,7 +2705,7 @@ mod tests {
     }
 
     #[test]
-    fn bookmarks_session_keeps_browsing_and_disables_unavailable_delete() {
+    fn bookmarks_session_keeps_browsing_and_disables_unbound_delete() {
         let tree = parse_extension_tree(&json!([{
             "id": "0",
             "children": [{
@@ -2700,14 +2747,44 @@ mod tests {
         }
         let delete = items.iter().find(|item| item["role"] == "bookmark-delete").expect("bookmark delete action");
         assert_eq!(delete["isEnabled"], false);
-        assert_eq!(delete["description"], "当前未接通，请在浏览器中删除书签。");
+        assert!(delete["description"].as_str().unwrap().contains("书签来源"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn bookmark_delete_is_bound_to_the_original_leaf_even_without_a_favicon() {
+        let tree = parse_extension_tree(&json!([{"id":"0","children":[{"id":"1","children":[
+            {"id":"42","title":"本地文档","url":"file:///C:/example.html"},
+            {"id":"43","title":"托管","url":"https://example.test/","unmodifiable":"managed"},
+            {"guid":"legacy","title":"旧数据","url":"https://example.test/"}
+        ]}]}]), Some("edge-work")).unwrap();
+        let delete = |leaf: &BookmarkNode| {
+            let item = bookmark_node(leaf);
+            bookmark_leaf_context(&item.payload).0.into_iter().find(|n| n.role.as_deref() == Some("bookmark-delete")).unwrap()
+        };
+        assert!(bookmark_node(&tree.children[0]).visual.is_none());
+        let command = delete(&tree.children[0]);
+        assert!(command.is_enabled);
+        let target = crate::bookmarks::DeleteTarget::from_payload(&command.payload).unwrap();
+        assert_eq!(target.profile, "edge-work");
+        let link = json!({"id":"42","title":"本地文档","url":"file:///C:/example.html"});
+        assert!(target.matches_current(&json!([link])));
+        for (field, value) in [("title", json!("renamed")), ("id", json!("7")),
+            ("url", Value::Null), ("children", json!([])), ("unmodifiable", json!("managed"))] {
+            let mut changed = link.clone();
+            changed[field] = value;
+            assert!(!target.matches_current(&json!([changed])));
+        }
+        assert!(!target.matches_current(&json!([link, link])));
+        assert!(!delete(&tree.children[1]).is_enabled);
+        assert!(!delete(&tree.children[2]).is_enabled);
     }
 
     #[test]
     fn bookmarks_session_empty_tree_uses_csharp_empty_message() {
         let ctx = MenuBuildContext {
             bookmarks: Some(crate::bookmarks::BookmarkNode {
-                icon_profile: None,
+                origin: None,
                 id: "0".into(),
                 title: "浏览器书签".into(),
                 url: String::new(),
@@ -4030,7 +4107,7 @@ mod tests {
         assert_eq!(adder.invoke_mode, "None");
 
         let bookmark_folder = bookmark_node(&BookmarkNode {
-            icon_profile: None,
+            origin: None,
             id: "1".into(),
             title: "folder".into(),
             url: String::new(),
