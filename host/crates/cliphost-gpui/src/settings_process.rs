@@ -56,7 +56,12 @@ impl SettingsChoicePopup {
             let mut input = SearchInput::new(window, cx);
             input.set_metrics(30., 13., 0., cx);
             input.set_double_click_clears(false);
-            input.set_placeholder(tr("搜索进程名或窗口标题", "Search processes or window titles"), cx);
+            let hint = if cfg!(target_os = "macos") {
+                tr("搜索或输入应用名或 Bundle ID", "Search or enter an app name or bundle ID")
+            } else {
+                tr("搜索进程名或窗口标题", "Search processes or window titles")
+            };
+            input.set_placeholder(hint, cx);
             input
         });
         self.focus = search.read(cx).focus_handle();
@@ -90,8 +95,16 @@ impl SettingsChoicePopup {
         };
         picker.update_colors(theme, cx);
         self.processes = Some(Box::new(picker));
+        #[cfg(target_os = "macos")]
+        let running = model::running_apps();
         cx.spawn(async move |this, cx| {
-            let options = cx.background_executor().spawn(async move { model::load_options(&host) }).await;
+            let options = cx.background_executor().spawn(async move {
+                #[cfg(target_os = "macos")]
+                let options = model::app_options(running, host.macos_source_app_names());
+                #[cfg(not(target_os = "macos"))]
+                let options = model::load_options(&host);
+                options
+            }).await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(picker) = &mut this.processes {
                     picker.loading = false;
@@ -214,7 +227,11 @@ impl SettingsForm {
                         .min_w_0()
                         .truncate()
                         .text_color(muted)
-                        .child(tr("选择或输入进程名", "Select or enter a process name")),
+                        .child(if cfg!(target_os = "macos") {
+                            tr("选择应用或输入应用名、Bundle ID", "Select an app or enter its name or bundle ID")
+                        } else {
+                            tr("选择或输入进程名", "Select or enter a process name")
+                        }),
                 )
             })
             .children(selected.into_iter().map(|name| {
@@ -399,7 +416,15 @@ impl ProcessPicker {
         let body = div().relative().w_full().h(px(height)).overflow_hidden();
         let body = if count == 0 {
             body.flex().items_center().justify_center().text_size(px(12.)).text_color(muted).child(
-                if self.loading {
+                if cfg!(target_os = "macos") {
+                    if self.loading {
+                        tr("正在加载应用…", "Loading apps…")
+                    } else if query.is_empty() {
+                        tr("请输入应用名或 Bundle ID", "Enter an app name or bundle ID")
+                    } else {
+                        tr("没有匹配的应用", "No matching apps")
+                    }
+                } else if self.loading {
                     tr("正在读取进程…", "Loading processes…")
                 } else if query.is_empty() {
                     tr("暂无进程，可输入名称添加", "Enter a process name to add it")
@@ -459,7 +484,9 @@ impl ProcessPicker {
         }
         // The virtual list requests just the visible rows. Bound Shell work
         // during rapid scrolling and refill from the latest viewport.
-        if !cliphost_core::is_headless() && self.pending_icons < 4 && !self.icons.contains_key(name) {
+        if !cfg!(target_os = "macos") && !cliphost_core::is_headless()
+            && self.pending_icons < 4 && !self.icons.contains_key(name)
+        {
             self.pending_icons += 1;
             self.icons.insert(name.to_owned(), None);
             let name = name.to_owned();
@@ -516,10 +543,27 @@ impl ProcessPicker {
         let name = option.name.clone();
         let selected = self.choices.selected(&name);
         let running = option.running;
-        let detail = if running { option.title.clone() } else { tr("未运行", "Not running").to_owned() };
+        let (label, detail) = if cfg!(target_os = "macos") {
+            if !option.title.is_empty() {
+                (option.title.clone(), name.clone())
+            } else {
+                let source = if running {
+                    tr("正在运行", "Running")
+                } else if selected {
+                    tr("已添加", "Saved")
+                } else {
+                    tr("历史来源", "Recent source")
+                };
+                (name.clone(), source.to_owned())
+            }
+        } else {
+            let detail = if running { option.title.clone() } else { tr("未运行", "Not running").to_owned() };
+            (name.clone(), detail)
+        };
         self.row_frame(index, cx)
+            .when(cfg!(target_os = "macos"), |row| row.tooltip(settings_help(name.clone(), self.theme.clone())))
             .child(div().size(px(16.)).flex_none().child(self.icon(&name, window, cx)))
-            .child(div().min_w_0().max_w_full().truncate().child(name))
+            .child(div().min_w_0().max_w_full().truncate().child(label))
             .child(
                 div()
                     .flex_1()

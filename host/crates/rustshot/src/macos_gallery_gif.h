@@ -2,6 +2,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
 #include <stdbool.h>
+#include <sys/stat.h>
 
 // The gallery owns path validation. A retained lease keeps the private,
 // descriptor-backed resource loader alive for an AVURLAsset.
@@ -9,10 +10,18 @@ NSDictionary *rsgVideoEntry(NSURL *url);
 NSDictionary *rsgPinnedVideo(const uint8_t *path, size_t len, int pinned);
 AVURLAsset *rsgVideoAsset(NSDictionary *entry, id *lease);
 BOOL rsgVideoCurrent(NSDictionary *entry);
+NSFileHandle *rsgHoldMovie(NSDictionary *entry);
+BOOL rsgHeldMovieCurrent(NSDictionary *entry, NSFileHandle *file);
+AVURLAsset *rsgPlaybackAsset(NSDictionary *entry, NSFileHandle *file, id *lease);
+BOOL rsgOpenMovie(NSDictionary *entry, BOOL saveCopy);
+void rsgPreviewRecording(NSURL *url, struct stat published);
+void rsgPauseMovie(void);
+BOOL rsgMovieBusy(void);
 BOOL rsgOpenGIF(NSDictionary *entry);
 BOOL rsgGIFBusy(void);
 typedef NS_ENUM(NSInteger, GalleryCopyResult) { GCopyDone, GCopyChanged, GCopyFailed };
 GalleryCopyResult rsgCopyData(NSPasteboard *board, NSData *bytes, NSString *type, int64_t expected);
+GalleryCopyResult rsgCopyMovie(NSPasteboard *board, NSDictionary *entry, NSFileHandle *file, int64_t expected);
 extern int rustshot_macos_pin_image(const uint8_t *, size_t);
 extern int rustshot_macos_edit_image(const uint8_t *, size_t);
 extern int rustshot_macos_clipboard_version(int64_t *);

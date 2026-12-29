@@ -34,8 +34,8 @@ pub(super) fn route_target(id: &str) -> &str {
 
 pub(super) fn excluded_apps_hint() -> &'static str {
     tr(
-        "在这些应用中复制时不记录历史。输入应用名或 Bundle ID，用逗号或分号分隔。",
-        "Skip copies from these apps. Separate app names or bundle IDs with commas or semicolons.",
+        "忽略来自这些应用的复制。选择运行中的应用或历史来源，也可输入应用名或 Bundle ID 后点「添加」。多个用逗号或分号分隔。",
+        "Skip copies from these apps. Pick a running app or recent source, or enter app names or bundle IDs separated by commas or semicolons and click Add.",
     )
 }
 
@@ -519,10 +519,32 @@ mod tests {
     }
 
     #[test]
+    fn macos_settings_excluded_apps_use_the_privacy_picker() {
+        let form = project_schema("clip", schema("clip", &Default::default()));
+        let apps = field(&form, "BlackList");
+        assert_eq!(apps["formEditor"], "processnames");
+        #[cfg(any(target_os = "macos", windows))]
+        assert_eq!(kind(apps), Kind::Processes);
+        let page = ClipboardPage::for_key("BlackList");
+        assert_eq!(page.id, "privacy");
+        assert!(CLIPBOARD_PAGES.contains(&page));
+        assert!(!excluded_apps_hint().contains(".exe"));
+        assert!(excluded_apps_hint().to_lowercase().contains("bundle id"));
+        #[cfg(target_os = "macos")]
+        assert_ne!(
+            kind(&json!({
+                "key":"UseShiftInsertToPasteProc", "inputType":"text", "formEditor":"processnames"
+            })),
+            Kind::Processes
+        );
+    }
+
+    #[test]
     fn macos_settings_reopen_preserves_history_text_and_list_preferences() {
         use cliphost_core::dto::ClipConfigDto;
         let prefs = ClipConfigDto {
             max_item_size: 314,
+            black_list: "My App;com.example.Editor;Test Config.exe".into(),
             show_copy_message: true,
             copy_toast_placement: "topright".into(),
             using_number_key_to_paste: false,
@@ -558,6 +580,10 @@ mod tests {
         );
         for (key, expected) in [
             ("MaxItemSize", json!(314)),
+            (
+                "BlackList",
+                json!("My App;com.example.Editor;Test Config.exe"),
+            ),
             ("ShowCopyMessage", json!(true)),
             ("CopyToastPlacement", json!("topright")),
             ("UsingNumberKeyToPaste", json!(false)),

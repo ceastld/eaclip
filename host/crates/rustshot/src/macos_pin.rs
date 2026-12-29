@@ -67,6 +67,8 @@ unsafe extern "C" {
     #[cfg(test)]
     fn rustshot_macos_pin_test_text() -> bool;
     #[cfg(test)]
+    fn rustshot_macos_pin_test_text_image(clipboard: bool) -> i32;
+    #[cfg(test)]
     fn rustshot_macos_pin_test_reading() -> bool;
     #[cfg(test)]
     fn rustshot_macos_pin_test_redacted_png() -> bool;
@@ -443,6 +445,16 @@ mod tests {
     #[test]
     fn edited_text_is_limited_by_utf8_bytes_without_opening_a_window() {
         assert!(unsafe { rustshot_macos_pin_test_text() });
+    }
+
+    #[test]
+    fn macos_pin_text_image_renders_full_multiline_both_themes_and_rejects_overflow() {
+        assert_eq!(unsafe { rustshot_macos_pin_test_text_image(false) }, 0);
+    }
+
+    #[test]
+    fn macos_pin_text_image_private_pasteboard_rejects_stale_copy_and_tags_png() {
+        assert_eq!(unsafe { rustshot_macos_pin_test_text_image(true) }, 0);
     }
 
     #[test]

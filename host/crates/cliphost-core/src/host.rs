@@ -93,7 +93,7 @@ pub use macos_quick_paste::{MacQuickRow, MacQuickSession};
 #[path = "macos_list_paste.rs"]
 mod macos_list_paste;
 #[cfg(target_os = "macos")]
-pub use macos_list_paste::MacListPaste;
+pub use macos_list_paste::{MacHistoryOrder, MacListPaste};
 #[path = "reopen_host.rs"]
 mod reopen_host;
 #[cfg(feature = "fusion")]
@@ -4011,6 +4011,33 @@ impl HostState {
 
     pub fn source_processes(&self) -> Result<Value, String> {
         Ok(json!(self.source_process_rows()))
+    }
+
+    /// The Mac exclusion picker needs the recorded name, without the
+    /// Windows executable suffix used by the cross-client history filter.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn macos_source_app_names(&self) -> Vec<String> {
+        let (store, hidden) = {
+            let inner = self.inner.lock();
+            (inner.store.clone(), inner.deferred_hidden.clone())
+        };
+        // Read indexed columns only. A pinned row need not be a recent copy.
+        let mut rows = store.lock().list_clip_keys().unwrap_or_default();
+        rows.sort_by_key(|row| std::cmp::Reverse(row.create_ms));
+        let hidden = hidden.lock().clone();
+        let mut seen = HashSet::new();
+        let mut apps = Vec::new();
+        for row in rows {
+            let name = row.source_process_name.trim();
+            if hidden.contains(&row.id) || name.is_empty() || name.len() > 1024
+                || name.contains([',', '，', ';', '；', '/', '\\']) || name.chars().any(char::is_control)
+                || !seen.insert(name.to_ascii_lowercase())
+            {
+                continue;
+            }
+            apps.push(name.to_owned());
+        }
+        apps
     }
 
     fn source_process_rows(&self) -> Vec<Value> {

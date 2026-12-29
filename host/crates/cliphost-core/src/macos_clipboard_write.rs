@@ -532,6 +532,25 @@ mod tests {
     }
 
     #[test]
+    fn macos_history_order_private_board_publishes_the_chosen_chronology() {
+        use crate::host::MacHistoryOrder::*;
+        let early = record(ClipKind::TextClipItem, "early");
+        let mut later = record(ClipKind::HtmlClipItem, "later");
+        later.create_time = early.create_time + chrono::Duration::seconds(30);
+        later.html_data = Some("<b>later</b>".into());
+        later.is_top = true;
+        for (order, text) in [(OldestFirst, b"early\r\nlater"), (NewestFirst, b"later\r\nearly")] {
+            let rows = order.arrange(vec![later.clone(), early.clone()]).unwrap();
+            let (payload, version) = prepare_pinned_records(
+                &rows, &Default::default(), &|_| panic!("no images expected")
+            ).unwrap();
+            let prepared = payload.macos.unwrap();
+            prepared.write_queue(version, || Ok(())).unwrap();
+            expect(&prepared, 0, TEXT, text);
+        }
+    }
+
+    #[test]
     fn macos_list_paste_private_board_respects_plain_and_multi_copy_formats() {
         let mut html = record(ClipKind::HtmlClipItem, "one");
         html.html_data = Some("<b>one</b>".into());

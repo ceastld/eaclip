@@ -92,14 +92,20 @@ mod native {
             plain: bool,
             cx: &mut App,
         ) -> Result<(), String> {
-            let state = host.hide_snapshot();
+            self.paste_with_batch(host, target, plain, None, cx)
+        }
+
+        pub(in crate::view) fn paste_with_batch(
+            self,
+            host: Arc<HostState>,
+            target: Destination,
+            plain: bool,
+            batch: Option<cliphost_core::host::MacListPaste>,
+            cx: &mut App,
+        ) -> Result<(), String> {
             if cx.has_active_drag()
                 || crate::editor::has_active_input_windows()
-                || !host.native_clipboard_list_presented()
-                || state.spa_modal_open
-                || state.has_open_host_overlay
-                || state.is_layout_busy
-                || state.move_interaction_active
+                || !host.macos_list_action_ready(batch.as_ref())
                 || !can_return(&target, macos_return::destination(&host), self.mode, plain)
             {
                 return Err(tr(
@@ -108,7 +114,7 @@ mod native {
                 )
                 .into());
             }
-            macos_return::paste(host, target, self.ids, self.favorite, plain, cx)
+            macos_return::paste(host, target, self.ids, self.favorite, plain, batch, cx)
         }
     }
 

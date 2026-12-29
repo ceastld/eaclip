@@ -80,6 +80,113 @@ fn macos_list_paste_admits_only_complete_copyable_batches() {
 }
 
 #[test]
+fn macos_history_order_uses_copy_time_and_subindex_without_changing_selection() {
+    use MacHistoryOrder::*;
+    let (_root, host) = fixture();
+    let mut early = ClipRecord::new_text("early", "fixture");
+    let mut second = ClipRecord::new_text("second", "fixture");
+    let mut first = ClipRecord::new_text("first", "fixture");
+    let mut last = ClipRecord::new_text("last", "fixture");
+    early.create_time = first.create_time - chrono::Duration::seconds(2);
+    last.create_time = first.create_time + chrono::Duration::seconds(2);
+    last.is_top = true;
+    second.create_time = first.create_time;
+    second.sub_index = 1;
+    first.sub_index = 0;
+    let selected = [second, early, last, first];
+    let ids = selected.each_ref().map(|row| row.id.clone());
+    host.store().lock().insert_clips(&selected).unwrap();
+    for (order, expected) in [(OldestFirst, [1, 3, 0, 2]), (NewestFirst, [2, 0, 3, 1])] {
+        let (scope, rows) = capture(&host, &ids, false, false).unwrap();
+        let ordered = order.arrange(rows).unwrap();
+        assert_eq!(
+            ordered.iter().map(|r| &r.id).collect::<Vec<_>>(),
+            expected.map(|i| &ids[i])
+        );
+        assert_eq!(scope.ids, ids);
+        scope.verify(&host).unwrap();
+    }
+    assert!(OldestFirst.arrange(vec![selected[0].clone()]).is_err());
+    assert!(NewestFirst.arrange(vec![selected[0].clone(); 51]).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_history_order_rechecks_its_own_hold_but_rejects_competing_ui() {
+    let (_root, host) = fixture();
+    let (_other_root, other) = fixture();
+    let rows = [
+        ClipRecord::new_text("a", "test"),
+        ClipRecord::new_text("b", "test"),
+    ];
+    let ids = rows.each_ref().map(|row| row.id.clone());
+    host.store().lock().insert_clips(&rows).unwrap();
+    assert!(host.macos_list_action_ready(None));
+    let batch = prepare(&host, &ids).unwrap();
+    assert!(!host.macos_list_action_ready(None));
+    assert!(host.macos_list_action_ready(Some(&batch)));
+    assert!(!other.macos_list_action_ready(Some(&batch)));
+    let other_hold = host.capture_native_reveal().unwrap();
+    assert!(!host.macos_list_action_ready(Some(&batch)));
+    drop(other_hold);
+    for flag in 0..5 {
+        {
+            let mut inner = host.inner.lock();
+            inner.spa_modal_open = flag == 0;
+            inner.spa_overlay_open = flag == 1;
+            inner.has_open_host_overlay = flag == 2;
+            inner.is_layout_busy = flag == 3;
+            inner.move_interaction_active = flag == 4;
+        }
+        assert!(!host.macos_list_action_ready(Some(&batch)));
+    }
+    host.inner.lock().move_interaction_active = false;
+    assert!(host.macos_list_action_ready(Some(&batch)));
+    host.retire_native_clipboard_list_input();
+    assert!(!host.macos_list_action_ready(Some(&batch)));
+    drop(batch);
+    assert!(host.macos_list_action_ready(None));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_history_order_private_copy_checks_board_and_records_without_paste_usage() {
+    let (_root, host) = fixture();
+    let rows = [
+        ClipRecord::new_text("alpha", "test"),
+        ClipRecord::new_text("beta", "test"),
+    ];
+    let ids = rows.each_ref().map(|row| row.id.clone());
+    host.store().lock().insert_clips(&rows).unwrap();
+    let plan = || {
+        let (selection, rows) = capture(&host, &ids, false, false).unwrap();
+        let ordered = MacHistoryOrder::NewestFirst.arrange(rows).unwrap();
+        MacListPaste::prepare(&host, selection, &ordered).unwrap()
+    };
+    let prepared = plan();
+    assert!(prepared.matches_history(&ids, prepared.version));
+    assert!(!prepared.matches_history(&[ids[1].clone(), ids[0].clone()], prepared.version));
+    assert!(!prepared.matches_history(&ids, prepared.version + 1));
+    prepared.copy_history(&host).unwrap();
+    assert_eq!(
+        host.store().lock().get_clip(&ids[0]).unwrap().usage_count,
+        0
+    );
+    let mut changed = plan();
+    changed.version += 1i64 << 32;
+    assert!(changed.copy_history(&host).is_err());
+    let stale = plan();
+    host.retire_native_clipboard_list_input();
+    assert!(stale.copy_history(&host).is_err());
+    let edited = plan();
+    let mut row = host.store().lock().get_clip(&ids[1]).unwrap();
+    row.body_text = Some("other".into());
+    host.store().lock().save_clip(&row).unwrap();
+    assert!(edited.copy_history(&host).is_err());
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+}
+
+#[test]
 fn macos_list_paste_keeps_selection_order_and_retires_replaced_or_edited_rows() {
     let (_root, host) = fixture();
     let (_other, other) = fixture();
@@ -137,8 +244,16 @@ fn macos_list_paste_rechecks_window_settings_hidden_rows_queue_and_deadline() {
     assert!(!plan.current(&host));
     host.inner.lock().config.standard_paste = plan.opts.standard_paste;
     host.inner.lock().fifo = Some(ids.to_vec());
+    assert!(!host.macos_history_output_idle());
     assert!(!plan.current(&host));
     host.inner.lock().fifo = None;
+    host.inner.lock().qp.overlay_visible = true;
+    assert!(!host.macos_history_output_idle());
+    host.inner.lock().qp.overlay_visible = false;
+    host.inner.lock().qp.commit_in_flight = true;
+    assert!(!host.macos_history_output_idle());
+    host.inner.lock().qp.commit_in_flight = false;
+    assert!(host.macos_history_output_idle());
     host.inner.lock().fifo_generation += 1;
     assert!(!plan.current(&host));
     let (next, _) = capture(&host, &ids, false, false).unwrap();

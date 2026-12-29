@@ -3410,7 +3410,8 @@ impl ClipboardPreview {
                 self.focus_search(window, cx)
             }
             ChromeCommand::ClipboardAppendSearch(ch) => {
-                if self.handle_multi_select_key(ch, task.is_key_repeat(), Some(task), window, cx) {
+                let multi = self.multi_select_snapshot(window, cx);
+                if self.handle_multi_select_key(ch, task.is_key_repeat(), Some(task), multi.as_ref(), window, cx) {
                     return;
                 }
                 self.query.push(ch);
@@ -7624,6 +7625,8 @@ impl Render for ClipboardPreview {
         let return_target = self.model.host().and_then(|host| crate::macos_return::destination(&host));
         #[cfg(all(target_os = "macos", feature = "fusion"))]
         let return_hint = return_target.as_ref().map(|target| self.macos_return_hint(target, window, cx));
+        let multi = self.multi_select_snapshot(window, cx);
+        let multi_keys = multi.clone();
         let element = div()
             .capture_any_mouse_down(cx.listener(|this, _, _, _| {
                 if !this.favorites_active {
@@ -7784,7 +7787,7 @@ impl Render for ClipboardPreview {
                 }
                 if modifiers.number_of_modifiers() == 0 && event.keystroke.key.len() == 1
                     && this.handle_multi_select_key(
-                        event.keystroke.key.as_bytes()[0] as char, event.is_held, None, window, cx,
+                        event.keystroke.key.as_bytes()[0] as char, event.is_held, None, multi_keys.as_ref(), window, cx,
                     )
                 {
                     window.prevent_default();
@@ -7995,7 +7998,7 @@ impl Render for ClipboardPreview {
                                         }
                                     )
                                 })
-                                .children(self.multi_select_toolbar(window, cx))
+                                .children(self.multi_select_toolbar(multi, window, cx))
                                 .child(history_scrollbar),
                         )
                         .when(self.error.is_some(), |element| {

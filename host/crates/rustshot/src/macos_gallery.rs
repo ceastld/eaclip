@@ -159,6 +159,8 @@ unsafe extern "C" {
     fn rustshot_gallery_test_movie_gif() -> i32;
     #[cfg(test)]
     fn rustshot_gallery_test_video_frame() -> i32;
+    #[cfg(test)]
+    fn rustshot_gallery_test_video_file_actions() -> i32;
 }
 
 fn checked(code: i32) -> Result<(), String> {
@@ -245,6 +247,11 @@ mod tests {
             rustshot_gallery_gif_plan(u64::MAX, 0, u64::MAX, 5, 320, 320, 180).frames,
             0
         );
+    }
+
+    #[test]
+    fn gallery_video_file_actions_preserve_original_and_reject_stale_files_and_boards() {
+        assert_eq!(unsafe { rustshot_gallery_test_video_file_actions() }, 0);
     }
 
     #[test]
