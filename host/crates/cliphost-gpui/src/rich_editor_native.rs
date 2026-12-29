@@ -32,7 +32,9 @@ use unicode_segmentation::UnicodeSegmentation;
 
 // AppKit sends the same actions to the focused search field and editor.
 #[cfg(target_os = "macos")]
-use crate::input::{Copy, Cut, Paste, SelectAll};
+pub(in crate::editor) use crate::input::Copy;
+#[cfg(target_os = "macos")]
+use crate::input::{Cut, Paste, SelectAll};
 use crate::editor::{editor_command, save_shortcut};
 
 #[path = "rich_editor_image_layout.rs"]
