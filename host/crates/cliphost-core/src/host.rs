@@ -279,8 +279,6 @@ type OperationRunner =
 pub struct HostState {
     inner: Arc<host_lock::HostLock<HostInner>>,
     keyboard_input_qa: bool,
-    #[cfg(target_os = "macos")]
-    macos_isolated_core: bool,
     menus: Arc<MenuSessions>,
     api_port: u16,
     verb_rpc_listening: Arc<AtomicBool>,
@@ -349,6 +347,8 @@ type FusionShortcutValidator = fn(&str, &Value) -> Result<(), String>;
 
 struct HostInner {
     alinko: Option<crate::alinko::Account>,
+    #[cfg(target_os = "macos")]
+    macos_isolated_core: bool,
     file_history: Arc<Mutex<crate::file_history::VisibleFileHistory>>,
     input_companions: input_companion_cache::InputCompanionCache,
     input_can_tuck: bool,
@@ -1526,8 +1526,6 @@ impl HostState {
         let maintenance_wakeup = Arc::new(tokio::sync::Notify::new());
         let host = Self {
             keyboard_input_qa: keyboard_qa,
-            #[cfg(target_os = "macos")]
-            macos_isolated_core: isolated_core,
             api_port,
             menus: Arc::new(MenuSessions::default()),
             verb_rpc_listening: Arc::new(AtomicBool::new(false)),
@@ -1566,6 +1564,8 @@ impl HostState {
             search_pages: Arc::new(Mutex::new(None)),
             inner: Arc::new(host_lock::HostLock::new(HostInner {
                 alinko: None,
+                #[cfg(target_os = "macos")]
+                macos_isolated_core: isolated_core,
                 input_companions: input_companion_cache::InputCompanionCache::default(),
                 input_can_tuck: false,
                 input_menu_cleanup: Vec::new(),

@@ -244,6 +244,18 @@ static NSUInteger rsqPNGOrientation(NSData *png, NSDictionary *props) {
     return 0;
 }
 
+// ImageIO's metadata dictionary need not report a depth for a PNG. The
+// mandatory IHDR has the original bit depth even for a downsampled decode.
+static BOOL rsqSupportedDepth(NSData *png) {
+    if (png.length < 33) return NO;
+    const uint8_t *header = png.bytes;
+    if (memcmp(header,"\x89PNG\r\n\x1a\n",8) || memcmp(header+12,"IHDR",4)) return NO;
+    switch (header[24]) {
+        case 1: case 2: case 4: case 8: return YES;
+        default: return NO;
+    }
+}
+
 static RSQSource *rsqSource(NSData *png, BOOL checkOpacity) {
     if (!png.length) return nil;
     CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)png,NULL);
@@ -261,8 +273,7 @@ static RSQSource *rsqSource(NSData *png, BOOL checkOpacity) {
         NSUInteger orientation = rsqPNGOrientation(png,props);
         source.width = orientation >= 5 ? h : w;
         source.height = orientation >= 5 ? w : h;
-        NSUInteger depth = [props[(__bridge NSString *)kCGImagePropertyDepth] unsignedIntegerValue];
-        if (checkOpacity && orientation && depth && depth <= 8) {
+        if (checkOpacity && orientation && rsqSupportedDepth(png)) {
             // Match the pin's full-size display transform, including mirrors.
             // JPEG gets already-oriented pixels and no orientation metadata.
             NSDictionary *options = @{
@@ -271,7 +282,7 @@ static RSQSource *rsqSource(NSData *png, BOOL checkOpacity) {
                 (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize:@(MAX(w,h)),
                 (__bridge NSString *)kCGImageSourceShouldCacheImmediately:@YES
             };
-            CGImageRef image = orientation == 1 ? CGImageSourceCreateImageAtIndex(src,0,NULL) :
+            CGImageRef image = orientation == 1 ? CGImageSourceCreateImageAtIndex(src,0,(__bridge CFDictionaryRef)options) :
                 CGImageSourceCreateThumbnailAtIndex(src,0,(__bridge CFDictionaryRef)options);
             if (image) {
                 @try {
@@ -282,7 +293,7 @@ static RSQSource *rsqSource(NSData *png, BOOL checkOpacity) {
                     if (!missingAlpha && CGImageGetWidth(image) == source.width &&
                         CGImageGetHeight(image) == source.height &&
                         CGImageGetBitsPerComponent(image) <= 8 && rsqOpaque(image) &&
-                        CGImageSourceGetStatusAtIndex(src,0) == kCGImageStatusComplete)
+                        CGImageSourceGetStatus(src) == kCGImageStatusComplete)
                         source.opaqueImage = (__bridge id)image;
                 } @finally { CGImageRelease(image); }
             }
@@ -1323,7 +1334,22 @@ int rustshot_save_as_test(void) {
                 ![rsqChangeExtension(@"Test.jpg.png",YES) isEqual:@"Test.jpg"] ||
                 ![rsqChangeExtension(@"New",NO) isEqual:@"New.png"]) return 3;
             RSQSource *opaque = rsqSource(rsqFixture(NO),YES), *alpha = rsqSource(rsqFixture(YES),YES);
-            if (!opaque.opaqueImage || alpha.opaqueImage || !alpha.png || rsqJPEG(alpha,90) ||
+            if (!opaque.png || !alpha.png) return 40;
+            if (!rsqSupportedDepth(opaque.png)) return 41;
+            if (!opaque.opaqueImage) {
+                CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)opaque.png,NULL);
+                if (!src) return 42;
+                NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src,0,NULL));
+                CGImageRef image = CGImageSourceCreateImageAtIndex(src,0,NULL);
+                NSLog(@"Synthetic PNG orientation=%lu depth=%@ alpha=%@ status=%d decoded=%d opaque=%d",
+                    (unsigned long)rsqPNGOrientation(opaque.png,props),props[(__bridge NSString *)kCGImagePropertyDepth],
+                    props[(__bridge NSString *)kCGImagePropertyHasAlpha],(int)CGImageSourceGetStatus(src),
+                    image != NULL,image && rsqOpaque(image));
+                if (image) CGImageRelease(image);
+                CFRelease(src);
+                return 43;
+            }
+            if (alpha.opaqueImage || rsqJPEG(alpha,90) ||
                 rsqJPEG(opaque,0) || rsqJPEG(opaque,101) || rsqSource(NSData.data,YES)) return 4;
             NSURL *photo = [folder URLByAppendingPathComponent:@"Edited.JPG"];
             NSURL *graphic = [folder URLByAppendingPathComponent:@"Edited.png"];

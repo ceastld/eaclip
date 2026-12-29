@@ -101,7 +101,6 @@ impl HostState {
         ticket: &NativeClipboardActionRequest,
     ) -> Result<MacClipboardFavorite, String> {
         if self.keyboard_input_qa
-            || self.macos_isolated_core
             || expected < 0
             || revision.is_empty()
             || parent.is_some_and(|id| {
@@ -199,6 +198,7 @@ impl HostState {
 impl Selection {
     fn verify_page(&self, host: &HostState, inner: &HostInner) -> Result<(), String> {
         if Instant::now() >= self.expires
+            || inner.macos_isolated_core
             || inner.ui.clipboard_route.split(['?', '#']).next() != Some("/favorites")
             || inner.config.black_list != self.blacklist
         {
