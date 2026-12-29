@@ -222,6 +222,9 @@ jobs:
             clip_dedupe::tests:: active_window::tests:: macos_ clipboard_payload::macos::tests:: "$launch_test" \
             favorite_save::tests:: split_lines_only_splits_text_and_honors_cr split_files_requires_multiple_paths history_ocr_ \
             internal_clipboard_drag_allows_tab_change_but_rejects_retired_windows_and_leases \
+            favorite_drag_copy_isolated_subgraph_retains_internal_sharing_and_assets \
+            favorite_drag_missing_image_rejects_entire_copy_and_removes_prepared_assets \
+            favorite_drag_batch_order_revision_idempotency_and_undo \
             image_search_matches_filename_not_path_body_like_csharp image_file_names_keep_both_platforms_directories_out_of_search \
             --test-threads=1 | tee "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_ocr_reads_only_managed_verified_images_and_caches_results ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -268,6 +271,9 @@ jobs:
           grep -F 'macos_drag_assets_require_a_managed_image_directory_boundary ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_favorite_drag_checks_history_hash_and_keeps_the_owned_copy_independent ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_favorite_drag_rich_images_reject_links_cloud_and_external_files ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'favorite_drag_copy_isolated_subgraph_retains_internal_sharing_and_assets ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'favorite_drag_missing_image_rejects_entire_copy_and_removes_prepared_assets ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'favorite_drag_batch_order_revision_idempotency_and_undo ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_finder_drop_favorites_bind_parent_and_revision ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_finder_drop_rejects_incomplete_links_and_unrepresentable_names ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_finder_drop_rolls_back_replacements_and_retired_list_tickets ... ok' "$RUNNER_TEMP/core-tests.txt"
