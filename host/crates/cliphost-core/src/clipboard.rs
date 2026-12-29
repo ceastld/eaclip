@@ -808,9 +808,9 @@ pub fn foreground_process_name_for_list_filter() -> String {
         let hwnd = resolve_foreground_root_window(hint);
         crate::file_icon::normalize_exe_key(&process_name_and_class(hwnd).0)
     }
-    #[cfg(target_os = "macos")]
-    { macos_clipboard::native::observed_app() }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    // The Mac list uses the owning host's latest external activation.
+    // observed_app() must stay frozen at the original copy for monitoring.
+    #[cfg(not(windows))]
     String::new()
 }
 

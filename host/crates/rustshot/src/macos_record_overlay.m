@@ -105,21 +105,76 @@ static const CGFloat head = 14;
 }
 @end
 
-static void paintInk(CGContextRef context, CGRect dirty, NSArray<EaClipInkMark *> *marks,
-                     EaClipInkMark *draft) {
+// Keep the captured window in the stream while hiding the drawing. Closing
+// and reopening the surface would invalidate the filter's window ID.
+@interface EaClipInkDrawing : NSObject
+@property(nonatomic, readonly) NSArray<EaClipInkMark *> *marks;
+@property(nonatomic, strong) EaClipInkMark *draft;
+@property(nonatomic) BOOL concealed;
+- (void)finish;
+- (void)undo;
+- (void)redo;
+- (void)clear;
+- (void)paint:(CGContextRef)context dirty:(CGRect)dirty;
+@end
+
+@implementation EaClipInkDrawing {
+    NSMutableArray<EaClipInkMark *> *_strokes, *_undone;
+}
+- (instancetype)init {
+    if ((self = [super init])) {
+        _strokes = [NSMutableArray array];
+        _undone = [NSMutableArray array];
+    }
+    return self;
+}
+- (NSArray<EaClipInkMark *> *)marks { return _strokes; }
+- (void)setConcealed:(BOOL)value {
+    _concealed = value;
+    if (value) self.draft = nil;
+}
+- (void)finish {
+    if (!self.concealed && self.draft) {
+        [_strokes addObject:self.draft];
+        [_undone removeAllObjects];
+    }
+    self.draft = nil;
+}
+- (void)undo {
+    if (self.concealed) return;
+    if (self.draft) self.draft = nil;
+    else if (_strokes.count) {
+        [_undone addObject:_strokes.lastObject];
+        [_strokes removeLastObject];
+    }
+}
+- (void)redo {
+    if (self.concealed || self.draft || !_undone.count) return;
+    [_strokes addObject:_undone.lastObject];
+    [_undone removeLastObject];
+}
+- (void)clear {
+    if (self.concealed) return;
+    self.draft = nil;
+    [_strokes removeAllObjects];
+    [_undone removeAllObjects];
+}
+- (void)paint:(CGContextRef)context dirty:(CGRect)dirty {
     CGContextSaveGState(context);
     CGContextClipToRect(context, dirty);
     CGContextClearRect(context, dirty);
-    for (EaClipInkMark *mark in marks) [mark paint:context];
-    [draft paint:context];
+    if (!self.concealed) {
+        for (EaClipInkMark *mark in _strokes) [mark paint:context];
+        [self.draft paint:context];
+    }
     CGContextRestoreGState(context);
 }
+@end
 
 @interface EaClipInkView : NSView
 @property(nonatomic) InkTool tool;
 @property(nonatomic) NSUInteger colour;
-@property(nonatomic, strong) NSMutableArray<EaClipInkMark *> *marks;
-@property(nonatomic, strong) EaClipInkMark *draft;
+@property(nonatomic, strong) EaClipInkDrawing *drawing;
 @property(nonatomic, weak) NSSegmentedControl *switcher;
 @end
 
@@ -128,7 +183,7 @@ static void paintInk(CGContextRef context, CGRect dirty, NSArray<EaClipInkMark *
 - (BOOL)isOpaque { return NO; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (void)drawRect:(NSRect)dirty {
-    paintInk(NSGraphicsContext.currentContext.CGContext, dirty, self.marks, self.draft);
+    [self.drawing paint:NSGraphicsContext.currentContext.CGContext dirty:dirty];
 }
 
 - (void)resetCursorRects {
@@ -142,18 +197,18 @@ static void paintInk(CGContextRef context, CGRect dirty, NSArray<EaClipInkMark *
 }
 
 - (void)mouseDown:(NSEvent *)event {
-    if (self.tool == InkPass) return;
-    if (self.marks.count >= 256) { NSBeep(); return; }
+    if (self.tool == InkPass || self.drawing.concealed) return;
+    if (self.drawing.marks.count >= 256) { NSBeep(); return; }
     EaClipInkMark *mark = [EaClipInkMark new];
     mark.tool = self.tool;
     mark.colour = self.colour;
     mark.start = mark.end = [self local:event];
-    self.draft = mark;
+    self.drawing.draft = mark;
     [self setNeedsDisplayInRect:NSMakeRect(mark.start.x-4, mark.start.y-4, 8, 8)];
 }
 
 - (void)mouseDragged:(NSEvent *)event {
-    EaClipInkMark *mark = self.draft;
+    EaClipInkMark *mark = self.drawing.draft;
     if (!mark) return;
     CGPoint before = mark.end;
     [mark extend:[self local:event]];
@@ -167,10 +222,9 @@ static void paintInk(CGContextRef context, CGRect dirty, NSArray<EaClipInkMark *
 }
 
 - (void)mouseUp:(NSEvent *)event {
-    if (!self.draft) return;
+    if (!self.drawing.draft) return;
     [self mouseDragged:event];
-    [self.marks addObject:self.draft];
-    self.draft = nil;
+    [self.drawing finish];
 }
 
 - (void)rightMouseDown:(NSEvent *)event {
@@ -207,6 +261,7 @@ static NSPanel *moviePanel(NSRect frame, NSInteger level) {
     CGFloat _backingScale;
     NSPanel *_surface, *_toolbar;
     EaClipInkView *_canvas;
+    NSArray<NSControl *> *_editingControls;
 }
 
 - (CGWindowID)windowID {
@@ -228,7 +283,7 @@ static NSPanel *moviePanel(NSRect frame, NSInteger level) {
     _surface.title = @"EaClip 录屏标注";
     _canvas = [[EaClipInkView alloc] initWithFrame:_surface.contentView.bounds];
     _canvas.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    _canvas.marks = [NSMutableArray array];
+    _canvas.drawing = [EaClipInkDrawing new];
     _canvas.wantsLayer = YES;
     _surface.contentView = _canvas;
     [_surface setFrame:area display:YES];
@@ -244,8 +299,8 @@ static NSPanel *moviePanel(NSRect frame, NSInteger level) {
 }
 
 - (void)selectTool:(NSSegmentedControl *)control {
-    _canvas.draft = nil;
-    _canvas.tool = control.selectedSegment;
+    _canvas.drawing.draft = nil;
+    _canvas.tool = _canvas.drawing.concealed ? InkPass : control.selectedSegment;
     _surface.ignoresMouseEvents = _canvas.tool == InkPass;
     [_surface invalidateCursorRectsForView:_canvas];
     _canvas.needsDisplay = YES;
@@ -256,22 +311,35 @@ static NSPanel *moviePanel(NSRect frame, NSInteger level) {
 }
 
 - (void)undo:(id)sender {
-    if (_canvas.draft) _canvas.draft = nil;
-    else if (_canvas.marks.count) [_canvas.marks removeLastObject];
+    [_canvas.drawing undo];
+    _canvas.needsDisplay = YES;
+}
+
+- (void)redo:(id)sender {
+    [_canvas.drawing redo];
     _canvas.needsDisplay = YES;
 }
 
 - (void)clear:(id)sender {
-    _canvas.draft = nil;
-    [_canvas.marks removeAllObjects];
+    [_canvas.drawing clear];
     _canvas.needsDisplay = YES;
+}
+
+- (void)toggleMarks:(NSButton *)sender {
+    BOOL hide = !_canvas.drawing.concealed;
+    _canvas.drawing.concealed = hide;
+    _canvas.switcher.selectedSegment = InkPass;
+    [self selectTool:_canvas.switcher];
+    for (NSControl *control in _editingControls) control.enabled = !hide;
+    sender.title = hide ? @"显示标注" : @"隐藏标注";
+    sender.toolTip = hide ? @"恢复已有标注，保持鼠标穿透。" : @"临时隐藏标注并恢复鼠标穿透，不影响已录制的画面。";
 }
 
 - (void)showControls {
     if (!_surface || ![self matchesDisplay]) return;
     NSRect available = movieScreen(_display).visibleFrame;
     NSRect area = _surface.frame;
-    CGFloat w = 442, h = 44;
+    CGFloat w = 588, h = 44;
     CGFloat x = MAX(NSMinX(available), MIN(NSMidX(area)-w/2, NSMaxX(available)-w));
     CGFloat y = NSMaxY(area)+8;
     if (y+h > NSMaxY(available)) y = NSMinY(area)-h-8;
@@ -311,9 +379,18 @@ static NSPanel *moviePanel(NSRect frame, NSInteger level) {
         NSButton *undo = [NSButton buttonWithTitle:@"撤销" target:self action:@selector(undo:)];
         undo.frame = NSMakeRect(313,8,58,28);
         [bar addSubview:undo];
+        NSButton *redo = [NSButton buttonWithTitle:@"重做" target:self action:@selector(redo:)];
+        redo.frame = NSMakeRect(372,8,58,28);
+        [bar addSubview:redo];
         NSButton *clear = [NSButton buttonWithTitle:@"清空" target:self action:@selector(clear:)];
-        clear.frame = NSMakeRect(372,8,60,28);
+        clear.frame = NSMakeRect(431,8,58,28);
+        clear.toolTip = @"清空所有标注和撤销记录。";
         [bar addSubview:clear];
+        _editingControls = @[tools, colour, undo, redo, clear];
+        NSButton *visibility = [NSButton buttonWithTitle:@"隐藏标注" target:self action:@selector(toggleMarks:)];
+        visibility.frame = NSMakeRect(490,8,88,28);
+        visibility.toolTip = @"临时隐藏标注并恢复鼠标穿透，不影响已录制的画面。";
+        [bar addSubview:visibility];
     }
     [_toolbar setFrame:position display:YES];
     [_toolbar orderFrontRegardless];
@@ -323,7 +400,7 @@ static NSPanel *moviePanel(NSRect frame, NSInteger level) {
     // Preserve the included window and its ID through encoder shutdown. It
     // must never intercept clicks or leave the controls up while saving.
     _surface.ignoresMouseEvents = YES;
-    _canvas.draft = nil;
+    _canvas.drawing.draft = nil;
     _canvas.tool = InkPass;
     _canvas.switcher.selectedSegment = InkPass;
     _canvas.needsDisplay = YES;
@@ -336,6 +413,7 @@ static NSPanel *moviePanel(NSRect frame, NSInteger level) {
     [_toolbar close];
     [_surface close];
     _toolbar = nil;
+    _editingControls = nil;
     _surface = nil;
     _canvas = nil;
 }
@@ -378,17 +456,18 @@ int rustshot_movie_overlay_test(void) {
         CGColorSpaceRelease(space);
         if (!context) return 5;
         int result = 0;
-        NSMutableArray<EaClipInkMark *> *marks = [NSMutableArray array];
+        EaClipInkDrawing *drawing = [EaClipInkDrawing new];
         for (NSInteger i = 0; i < 3; i++) {
             EaClipInkMark *mark = [EaClipInkMark new];
             mark.tool = InkPen + i;
             mark.colour = i == 0 ? 0 : i + 1;
             mark.start = mark.end = CGPointMake(10, 10 + 28*i);
             [mark extend:CGPointMake(82, 18 + 28*i)];
-            [marks addObject:mark];
+            drawing.draft = mark;
+            [drawing finish];
         }
-        for (int step = 0; step < 3; ++step) {
-            paintInk(context, CGRectMake(0, 0, 100, 100), marks, nil);
+        for (int step = 0; step < 6; ++step) {
+            [drawing paint:context dirty:CGRectMake(0, 0, 100, 100)];
             NSUInteger red = 0, green = 0, blue = 0, painted = 0;
             for (int i = 0; i < 10000; ++i) {
                 const uint8_t *p = pixels + i*4;
@@ -397,13 +476,34 @@ int rustshot_movie_overlay_test(void) {
                 green += p[1] > 200 && p[0] < 100;
                 blue += p[2] > 200 && p[0] < 100;
             }
-            if (painted > 3000 || (step < 2 && (!red || !green)) ||
-                ((step == 0) != (blue != 0)) || (step == 2 && painted)) {
+            BOOL blank = step == 2 || step == 5;
+            if (painted > 3000 || (!blank && (!red || !green)) ||
+                ((step == 0 || step == 4) != (blue != 0)) || (blank && painted)) {
                 result = 6 + step;
                 break;
             }
-            if (step == 0) [marks removeLastObject];
-            else [marks removeAllObjects];
+            if (step == 0) [drawing undo];
+            if (step == 1) {
+                drawing.draft = [EaClipInkMark new];
+                drawing.concealed = YES;
+                [drawing undo];
+                [drawing clear];
+                [drawing redo];
+                if (drawing.draft || drawing.marks.count != 2) { result = 12; break; }
+            }
+            if (step == 2) drawing.concealed = NO;
+            if (step == 3) [drawing redo];
+            if (step == 4) {
+                [drawing undo];
+                drawing.draft = [EaClipInkMark new];
+                [drawing finish];
+                [drawing redo];
+                if (drawing.marks.count != 3) { result = 13; break; }
+                [drawing undo];
+                [drawing clear];
+                [drawing redo];
+                if (drawing.marks.count) { result = 14; break; }
+            }
         }
         CGContextRelease(context);
         return result;

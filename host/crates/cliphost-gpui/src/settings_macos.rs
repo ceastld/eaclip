@@ -115,6 +115,7 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
             "quickPaste" => matches!(
                 key,
                 "ListLimit"
+                    | "EnableDeleteShortcut"
                     | "RememberSelection"
                     | "SelectionMemorySeconds"
                     | "BurstGapSeconds"
@@ -455,6 +456,8 @@ mod tests {
             "UiLanguage",
             "WindowBackgroundColor",
             "ListLimit",
+            #[cfg(target_os = "macos")]
+            "EnableDeleteShortcut",
             "RememberSelection",
             "SelectionMemorySeconds",
             "BurstGapSeconds",
@@ -655,7 +658,7 @@ mod tests {
             ("SessionIdleSeconds", 90),
         ] {
             let form = project_schema("quickPaste", schema("quickPaste", &quick));
-            assert_eq!(form["fields"].as_array().unwrap().len(), 6);
+            assert_eq!(form["fields"].as_array().unwrap().len(), if cfg!(target_os = "macos") { 7 } else { 6 });
             let value = number_json(field(&form, key), number as f64);
             apply_quick_paste(&mut quick, &json!({(key): value}));
         }
@@ -678,6 +681,8 @@ mod tests {
             ("ListLimit", json!(12)),
             ("RememberSelection", json!(true)),
             ("SelectionMemorySeconds", json!(27)),
+            #[cfg(target_os = "macos")]
+            ("EnableDeleteShortcut", json!(false)),
         ] {
             let form = project_schema("quickPaste", schema("quickPaste", &quick));
             assert_eq!(field(&form, key)["key"], key);
@@ -689,6 +694,8 @@ mod tests {
         assert_eq!(field(&form, "ListLimit")["value"], 12);
         assert_eq!(field(&form, "RememberSelection")["value"], true);
         assert_eq!(field(&form, "SelectionMemorySeconds")["value"], 27);
+        #[cfg(target_os = "macos")]
+        assert_eq!(field(&form, "EnableDeleteShortcut")["value"], false);
         assert_eq!(saved.burst_gap_seconds, initial_gap);
         assert_eq!(saved.mouse_wheel_trigger, initial_trigger);
     }

@@ -475,6 +475,8 @@ struct HostInner {
     /// still hand foreground back. Update the captured fallback during that handoff.
     keyboard_target_rebind_until_ms: i64,
     last_foreground_broadcast_ms: i64,
+    #[cfg(any(target_os = "macos", test))]
+    macos_active_app: MacActiveApp,
     clipboard_normal_size: (f64, f64),
     file_menu: FileMenuPaths,
     blacklist: Arc<parking_lot::Mutex<String>>,
@@ -1792,6 +1794,8 @@ impl HostState {
                 keyboard_target_hwnd: 0,
                 keyboard_target_rebind_until_ms: 0,
                 last_foreground_broadcast_ms: 0,
+                #[cfg(any(target_os = "macos", test))]
+                macos_active_app: MacActiveApp::default(),
                 clipboard_normal_size,
                 file_menu,
                 blacklist: blacklist.clone(),
@@ -2943,7 +2947,17 @@ impl HostState {
             .unwrap_or_default();
         let star_type = request.filter_item.as_ref().map(|f| f.star_type).unwrap_or(0);
         let now = Utc::now();
+        #[cfg(not(target_os = "macos"))]
         let foreground = crate::clipboard::foreground_process_name_for_list_filter();
+        #[cfg(target_os = "macos")]
+        let foreground = if request.process_filter.as_ref()
+            .and_then(|filter| filter.include_exe_names.as_ref())
+            .is_some_and(|names| names.iter().any(|s| s.trim().eq_ignore_ascii_case("foreground")))
+        {
+            self.inner.lock().macos_active_app.clone()
+        } else {
+            MacActiveApp::default()
+        };
         let (page, total) = if query.is_empty() && request.create_time_filter.unwrap_or(0) == 0 {
             // Browsing must not decode the whole history for one page.
             let db = store.lock();
@@ -2996,7 +3010,7 @@ impl HostState {
     #[allow(clippy::too_many_arguments)]
     fn filter_sort(
         &self, items: Vec<ClipRecord>, ocr: &HashMap<String, String>, request: &ClipListRequest, query: &str, filter_type: &str,
-        hidden: &HashSet<String>, star_type: i32, now: chrono::DateTime<Utc>, foreground: &str,
+        hidden: &HashSet<String>, star_type: i32, now: chrono::DateTime<Utc>, foreground: &FilterForeground,
     ) -> Vec<ClipRecord> {
         use crate::clip_fuzzy::ceabox_matcher::ImageOcrText;
         let lower_query = query.to_lowercase();
@@ -4011,6 +4025,32 @@ impl HostState {
 
     pub fn source_processes(&self) -> Result<Value, String> {
         Ok(json!(self.source_process_rows()))
+    }
+
+    /// AppKit reports activations independently of pasteboard changes. Do
+    /// not update the captured copy source or publish either identifier.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn macos_active_app_changed(&self, pid: u32, name: &str, bundle: &str) {
+        if pid == 0 || pid == std::process::id() {
+            return;
+        }
+        let clean = |raw: &str| {
+            let s = raw.trim();
+            if s.len() > 1024 || s.contains(char::is_control) || s.contains(['/', '\\']) {
+                String::new()
+            } else {
+                s.to_owned()
+            }
+        };
+        let keys = [clean(name), clean(bundle)];
+        let mut inner = self.inner.lock();
+        if inner.macos_active_app.keys == keys {
+            return;
+        }
+        inner.macos_active_app.keys = keys;
+        inner.macos_active_app.revision = inner.macos_active_app.revision.wrapping_add(1);
+        drop(inner);
+        self.push_event("foregroundProcessChanged", json!({"ts":crate::dto::event_unix_ts_ms()}));
     }
 
     /// The Mac exclusion picker needs the recorded name, without the
@@ -16331,11 +16371,34 @@ fn contains_ignore_ascii(haystack: &str, needle: &str) -> bool {
         .contains(&needle.to_ascii_lowercase())
 }
 
-fn matches_process(item: &ClipRecord, spec: Option<&crate::dto::ClipProcessFilterSpec>, foreground: &str) -> bool {
+// Only a revision enters the query cache key. These identities are private
+// to this host and may be needed even when capture is paused.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default, Clone, serde::Serialize)]
+struct MacActiveApp {
+    #[serde(skip)]
+    keys: [String; 2],
+    revision: u64,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MacActiveApp {
+    fn matches(&self, source: &str) -> bool {
+        let source = source.trim();
+        !source.is_empty() && self.keys.iter().any(|key| key.eq_ignore_ascii_case(source))
+    }
+}
+
+#[cfg(target_os = "macos")]
+type FilterForeground = MacActiveApp;
+#[cfg(not(target_os = "macos"))]
+type FilterForeground = str;
+
+fn matches_process(item: &ClipRecord, spec: Option<&crate::dto::ClipProcessFilterSpec>, foreground: &FilterForeground) -> bool {
     matches_process_name(&item.source_process_name, spec, foreground)
 }
 
-fn matches_process_name(source_process_name: &str, spec: Option<&crate::dto::ClipProcessFilterSpec>, foreground: &str) -> bool {
+fn matches_process_name(source_process_name: &str, spec: Option<&crate::dto::ClipProcessFilterSpec>, foreground: &FilterForeground) -> bool {
     let Some(spec) = spec else {
         return true;
     };
@@ -16352,10 +16415,14 @@ fn matches_process_name(source_process_name: &str, spec: Option<&crate::dto::Cli
         return true;
     }
     let item_norm = csharp_source_process_name(source_process_name);
+    #[cfg(not(target_os = "macos"))]
     let fg_norm = csharp_source_process_name(foreground);
     tokens.iter().any(|token| {
         if token.eq_ignore_ascii_case("foreground") {
-            !fg_norm.is_empty() && item_norm.eq_ignore_ascii_case(&fg_norm)
+            #[cfg(target_os = "macos")]
+            { foreground.matches(source_process_name) }
+            #[cfg(not(target_os = "macos"))]
+            { !fg_norm.is_empty() && item_norm.eq_ignore_ascii_case(&fg_norm) }
         } else {
             let want = csharp_source_process_name(token);
             !want.is_empty() && item_norm.eq_ignore_ascii_case(&want)
@@ -18663,6 +18730,64 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(old["total"], 0);
+    }
+
+    #[test]
+    fn macos_foreground_filter_follows_external_apps_without_exposing_identity() {
+        crate::clipboard::force_headless(true);
+        let dir = tempdir().unwrap();
+        let host = HostState::open(AppPaths::from_data_root(dir.path().join("data")), 28965).unwrap();
+        host.set_clipboard_ui_runner(|_| panic!("app filtering cannot read the pasteboard"));
+        let external = std::process::id().wrapping_add(1);
+        let _ = host.drain_push_events();
+        host.macos_active_app_changed(external, " My App ", "org.example.Writer");
+        host.macos_active_app_changed(external, "My App", "org.example.Writer");
+        host.macos_active_app_changed(std::process::id(), "EaClip", "ignored");
+        let current = host.inner.lock().macos_active_app.clone();
+        assert!(current.matches("MY APP"));
+        assert!(current.matches("org.example.writer"));
+        assert!(!current.matches("My App.exe"));
+        assert!(!current.matches("EaClip"));
+        assert_eq!(json!(current), json!({"revision":1}));
+        let events: Vec<_> = host.drain_push_events().into_iter()
+            .filter(|(key, _)| key == "foregroundProcessChanged").collect();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].1["ts"].as_i64().unwrap() > 0);
+        assert_eq!(events[0].1.as_object().unwrap().len(), 1);
+        host.macos_active_app_changed(external, "另一个应用", "org.example.Reader");
+        let next = host.inner.lock().macos_active_app.clone();
+        assert!(next.matches("另一个应用"));
+        assert!(!next.matches("My App"));
+        assert_ne!(next.revision, current.revision);
+        host.macos_active_app_changed(external, "x\nhidden", "/path");
+        assert!(!host.inner.lock().macos_active_app.matches("另一个应用"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_foreground_filter_updates_browsing_and_cached_search_without_copying() {
+        crate::clipboard::force_headless(true);
+        let dir = tempdir().unwrap();
+        let host = HostState::open(AppPaths::from_data_root(dir.path().join("data")), 28965).unwrap();
+        host.set_clipboard_ui_runner(|_| panic!("the filter must not use a clipboard route"));
+        for (i, source) in ["My App", "org.example.Writer", "Other", "My App.exe"].iter().enumerate() {
+            let item = ClipRecord::new_text(format!("needle {i}"), *source);
+            host.store().lock().insert_clip(&item, true).unwrap();
+        }
+        let search = |query: &str| {
+            host.search_items(&json!({
+                "webSessionId":"fixture", "query":query,
+                "processFilter":{"includeExeNames":[" FoReGrOuNd "]}
+            })).unwrap()["total"].as_i64().unwrap()
+        };
+        assert_eq!(search(""), 0);
+        let external = std::process::id().wrapping_add(1);
+        host.macos_active_app_changed(external, "My App", "org.example.writer");
+        assert_eq!(search(""), 2);
+        assert_eq!(search("needle"), 2);
+        host.macos_active_app_changed(external, "Other", "org.example.Other");
+        assert_eq!(search("needle"), 1);
+        assert_eq!(search(""), 1);
     }
 
     #[test]

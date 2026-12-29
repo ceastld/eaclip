@@ -77,6 +77,8 @@ unsafe extern "C" {
     #[cfg(test)]
     fn rustshot_macos_pin_test_apply() -> i32;
     #[cfg(test)]
+    fn rustshot_macos_pin_test_history(scenario: u32) -> i32;
+    #[cfg(test)]
     fn rustshot_macos_pin_test_batch() -> bool;
     #[cfg(test)]
     fn rustshot_macos_pin_test_batch_layout() -> bool;
@@ -271,6 +273,7 @@ pub enum ItemAction {
     PasteTo = 1 << 30,
     PastePlainTo = 1 << 31,
     PasteReversedTo = 1 << 32,
+    RevealFolder = 1 << 33,
 }
 
 fn menu_mask(actions: &[ItemAction]) -> u64 {
@@ -411,6 +414,26 @@ mod tests {
     #[test]
     fn pin_annotation_rejects_stale_targets_and_roundtrips_undo_redo() {
         assert_eq!(unsafe { rustshot_macos_pin_test_apply() }, 0);
+    }
+
+    #[test]
+    fn macos_pin_history_text_trims_oldest_and_keeps_redo_until_edit() {
+        assert_eq!(unsafe { rustshot_macos_pin_test_history(0) }, 0);
+    }
+
+    #[test]
+    fn macos_pin_history_byte_budget_preserves_the_immediate_inverse() {
+        assert_eq!(unsafe { rustshot_macos_pin_test_history(1) }, 0);
+    }
+
+    #[test]
+    fn macos_pin_history_images_keep_both_stacks_on_rejected_restores() {
+        assert_eq!(unsafe { rustshot_macos_pin_test_history(2) }, 0);
+    }
+
+    #[test]
+    fn macos_pin_history_redaction_protects_branches_and_closed_snapshots() {
+        assert_eq!(unsafe { rustshot_macos_pin_test_history(3) }, 0);
     }
 
     #[test]

@@ -22,24 +22,29 @@ fn unavailable() -> String {
 
 enum Source<'a> {
     History(&'a str),
+    ContainingFolder(&'a str),
     Favorite(&'a str),
 }
 
 impl<'a> Source<'a> {
     fn history(params: &'a Value) -> Result<Self, String> {
-        if params.as_object().map(|obj| obj.len()) != Some(2) || params["target"] != "file" {
+        if params.as_object().map(|obj| obj.len()) != Some(2) {
             return Err(unavailable());
         }
         let id = params["id"]
             .as_str()
             .filter(|id| !id.is_empty())
             .ok_or_else(unavailable)?;
-        Ok(Self::History(id))
+        match params["target"].as_str() {
+            Some("file") => Ok(Self::History(id)),
+            Some("folder") => Ok(Self::ContainingFolder(id)),
+            _ => Err(unavailable()),
+        }
     }
 
     fn read(&self, db: &AppStore, paths: &AppPaths) -> Result<Selection, String> {
         let (kind, files, image, updated, revision) = match self {
-            Self::History(id) => {
+            Self::History(id) | Self::ContainingFolder(id) => {
                 let row = db.get_clip(id).map_err(item_not_found)?;
                 if row.id != *id {
                     return Err(unavailable());
@@ -302,13 +307,20 @@ impl HostState {
         Ok((pin, result))
     }
 
-    /// A favorite menu already owns a page ticket. Do not capture a new one
+    /// A menu already owns a page ticket. Do not capture a new one
     /// after the AppKit menu closes and accidentally revive a stale click.
-    pub fn capture_macos_favorite_reveal(
+    pub fn capture_macos_menu_reveal(
         &self,
         page: NativeClipboardActionRequest,
     ) -> Result<NativeRevealRequest, String> {
         self.hold_native_reveal(page, None)
+    }
+
+    pub fn capture_macos_favorite_reveal(
+        &self,
+        page: NativeClipboardActionRequest,
+    ) -> Result<NativeRevealRequest, String> {
+        self.capture_macos_menu_reveal(page)
     }
 
     pub fn reveal_item_native(
@@ -369,13 +381,22 @@ impl HostState {
         after_read: impl FnOnce(),
         run: impl FnOnce(Command) -> Result<(), String>,
     ) -> Result<Value, String> {
-        self.verify_native_reveal(request)?;
+        let verify = || {
+            self.verify_native_reveal(request)?;
+            if let Source::History(id) | Source::ContainingFolder(id) = &source {
+                if !macos_fifo::visible(&self.inner.lock(), id) {
+                    return Err(unavailable());
+                }
+            }
+            Ok(())
+        };
+        verify()?;
         let (store, paths) = {
             let inner = self.inner.lock();
             (inner.store.clone(), inner.paths.clone())
         };
         let selected = source.read(&store.lock(), &paths)?;
-        self.verify_native_reveal(request)?;
+        verify()?;
         // Pin the whole selection until dispatch. Bound descriptor use and
         // never silently reveal just the first few paths of a longer record.
         if selected.files.len() > MAX_FILES {
@@ -400,8 +421,29 @@ impl HostState {
             .iter()
             .map(|raw| open(raw))
             .collect::<Result<Vec<_>, _>>()?;
+        // Match the desktop history command: use the first path in the
+        // first selected record. Never accept a parent supplied by the UI.
+        let parent = if matches!(&source, Source::ContainingFolder(_)) {
+            let folder = selected
+                .files
+                .first()
+                .and_then(|s| Path::new(s).parent())
+                .and_then(Path::to_str)
+                .ok_or_else(unavailable)?;
+            // A directory named *.app is launchable. Never ask Launch
+            // Services to open it, even when a file inside was selected.
+            if folder.to_ascii_lowercase().ends_with(".app") {
+                return Err(unavailable());
+            }
+            let handle = macos_local_paths::pin_paths(&[folder.to_owned()], Some(true))?
+                .pop()
+                .ok_or_else(unavailable)?;
+            Some((folder, handle))
+        } else {
+            None
+        };
         after_read();
-        self.verify_native_reveal(request)?;
+        verify()?;
         if selected != source.read(&store.lock(), &paths)? {
             return Err(unavailable());
         }
@@ -415,13 +457,17 @@ impl HostState {
         // Every argument is a validated absolute path, never a URL, option
         // or shell expression. -R asks Finder to select, even for .app files.
         let mut command = Command::new("/usr/bin/open");
+        if let Some((folder, pin)) = &parent {
+            macos_local_paths::verify_pin(folder, pin).map_err(|_| unavailable())?;
+            command.args(["-b", "com.apple.finder", *folder]);
+        } else {
+            command.arg("-R").args(&selected.files);
+        }
         command
-            .arg("-R")
-            .args(&selected.files)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        self.verify_native_reveal(request)?;
+        verify()?;
         run(command)?;
         Ok(json!({"ok":true}))
     }
