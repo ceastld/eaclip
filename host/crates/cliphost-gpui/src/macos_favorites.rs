@@ -1,12 +1,14 @@
-//! Local AppKit menus for favorites. Only the choice index comes from AppKit.
+//! AppKit returns the choice index and, only for explicit clipboard actions,
+//! the change counter observed at that click.
 //! The host keeps the original list ticket and the view checks the presentation.
 use super::{tr, Context, FavoritesEvent, NativeFavoritesView};
 use crate::macos_file_preview::Candidate;
 use crate::macos_text_tools::{Outcome, Owner};
 use crate::native_dialog::PathPicker;
 use crate::view::macos_return_ui::{Mode, Selection};
-use cliphost_core::host::NativeClipboardActionRequest;
+use cliphost_core::host::{MacClipboardFavorite, NativeClipboardActionRequest};
 use cliphost_core::macos_file_preview::Kind;
+use cliphost_core::HostState;
 use gpui::prelude::*;
 use rustshot::macos_pin::ItemAction;
 use serde_json::Value;
@@ -17,8 +19,10 @@ unsafe extern "C" {
     fn eaclip_macos_favorite_menu(
         json: *const u8,
         len: usize,
+        text_index: i32,
+        media_index: i32,
         context: *mut c_void,
-        reply: extern "C" fn(*mut c_void, i32),
+        reply: extern "C" fn(*mut c_void, i32, i64),
     ) -> bool;
 }
 
@@ -32,28 +36,39 @@ fn interactive() -> bool {
 /// Show a single level of dynamic labels. Empty strings are separators and
 /// count toward the returned zero-based index. The caller owns the menu lease.
 pub(crate) fn popup(labels: &[String]) -> impl Future<Output = Option<usize>> + 'static {
-    extern "C" fn finish(context: *mut c_void, index: i32) {
+    let choice = popup_with_version(labels, [-1, -1]);
+    async move { choice.await.map(|(index, _)| index) }
+}
+
+fn popup_with_version(
+    labels: &[String],
+    [text, media]: [i32; 2],
+) -> impl Future<Output = Option<(usize, i64)>> + 'static {
+    extern "C" fn finish(context: *mut c_void, index: i32, version: i64) {
         // The panel delivers one result, including cancellation. If it failed
         // before queuing a reply, the caller below completes it instead.
-        let tx = unsafe { Box::from_raw(context.cast::<oneshot::Sender<i32>>()) };
-        let _ = tx.send(index);
+        let tx = unsafe { Box::from_raw(context.cast::<oneshot::Sender<(i32, i64)>>()) };
+        let _ = tx.send((index, version));
     }
 
     let enabled = labels.iter().map(|s| !s.is_empty()).collect::<Vec<_>>();
-    let (tx, rx) = oneshot::channel::<i32>();
+    let (tx, rx) = oneshot::channel::<(i32, i64)>();
     let context = Box::into_raw(Box::new(tx)).cast();
     let queued = interactive()
         && enabled.contains(&true)
         && serde_json::to_vec(labels).is_ok_and(|data| {
             // AppKit copies the strings before returning to this frame.
-            unsafe { eaclip_macos_favorite_menu(data.as_ptr(), data.len(), context, finish) }
+            unsafe {
+                eaclip_macos_favorite_menu(data.as_ptr(), data.len(), text, media, context, finish)
+            }
         });
     if !queued {
-        finish(context, -1);
+        finish(context, -1, -1);
     }
     async move {
-        let index = usize::try_from(rx.await.ok()?).ok()?;
-        enabled.get(index).copied()?.then_some(index)
+        let (index, version) = rx.await.ok()?;
+        let index = usize::try_from(index).ok()?;
+        enabled.get(index).copied()?.then_some((index, version))
     }
 }
 
@@ -144,6 +159,10 @@ fn choices(
                 "add-clipboard-text",
                 tr("从剪贴板收藏文字…", "Save Clipboard Text…"),
             ),
+            (
+                "add-clipboard-media",
+                tr("从剪贴板收藏图片或文件…", "Save Clipboard Images or Files…"),
+            ),
             ("add-text", tr("添加文本…", "Add Text…")),
             (
                 "add-batch-text",
@@ -167,6 +186,66 @@ fn choices(
 
 fn clipboard_text_requested(key: Option<&str>, id: &str, full_page: bool) -> bool {
     full_page && id.is_empty() && key == Some("add-clipboard-text")
+}
+
+fn clipboard_indices(items: &[Choice], id: &str, full_page: bool) -> [i32; 2] {
+    if !full_page || !id.is_empty() {
+        return [-1, -1];
+    }
+    ["add-clipboard-text", "add-clipboard-media"].map(|key| {
+        items
+            .iter()
+            .position(|item| item.0 == key)
+            .and_then(|i| i32::try_from(i).ok())
+            .unwrap_or(-1)
+    })
+}
+
+fn changed() -> String {
+    tr(
+        "剪贴板或收藏位置已变化，请重新选择。",
+        "The clipboard or destination changed. Please choose again.",
+    )
+    .to_owned()
+}
+
+fn same_version(clicked: i64, observed: Option<i64>) -> bool {
+    clicked >= 0 && observed == Some(clicked)
+}
+
+// A confirmation needs only the count, type and destination scope. Keep names,
+// paths and image bytes out of the dialog, even when masking is disabled.
+fn media_prompt(kind: &str, count: usize, root: bool) -> Option<(String, &'static str)> {
+    let folder = if root {
+        tr("收藏总目录", "the root of Favorites")
+    } else {
+        tr("当前收藏夹", "the current folder")
+    };
+    match (kind, count) {
+        ("image", 1..=20) => Some((
+            cliphost_core::trf!("将 {count} 张图片保存到{folder}？", "Save clipboard images ({count}) to {folder}?"),
+            tr("将保存图片副本，不会开启自动记录。", "Saves image copies without enabling automatic capture."),
+        )),
+        ("file", 1..=50) => Some((
+            cliphost_core::trf!("将 {count} 个文件或目录添加到{folder}？", "Add Finder items ({count}) to {folder}?"),
+            tr("仅保存本机路径。原件移动或删除后，收藏可能无法打开。", "Only local paths are saved. Moving or deleting the originals may break these links."),
+        )),
+        _ => None,
+    }
+}
+
+fn approved<T>(
+    plan: T,
+    answer: Option<usize>,
+    current: impl FnOnce() -> bool,
+) -> Result<Option<T>, String> {
+    if answer != Some(1) {
+        return Ok(None);
+    }
+    if !current() {
+        return Err(changed());
+    }
+    Ok(Some(plan))
 }
 
 // Same UTF-16 ceiling as clipboard history, including projected HTML/RTF.
@@ -231,6 +310,85 @@ struct Scope {
     folder: Option<String>,
     revision: String,
     selected_path: Vec<String>,
+}
+
+impl Scope {
+    fn owns_add_menu(&self, held: Option<&(u64, String)>, lease: u64, live: Option<&Self>) -> bool {
+        self.full_page
+            && held.is_some_and(|(active, id)| *active == lease && id.is_empty())
+            && live == Some(self)
+    }
+
+    async fn confirm_media(
+        &self,
+        view: &gpui::WeakEntity<NativeFavoritesView>,
+        lease: u64,
+        ticket: &NativeClipboardActionRequest,
+        version: i64,
+        cx: &mut gpui::AsyncApp,
+    ) -> Result<Option<MacClipboardFavorite>, String> {
+        let current = |this: &NativeFavoritesView, cx: &gpui::App| {
+            self.owns_add_menu(
+                this.menu_lease.as_ref(),
+                lease,
+                this.macos_menu_scope("", cx).as_ref(),
+            ) && this.host.native_context_menu_is_current(lease)
+                && this.host.is_native_clipboard_action_current(ticket)
+        };
+        let (host, owner) = view
+            .update(cx, |this, cx| {
+                current(this, cx).then(|| (this.host.clone(), this.window))
+            })
+            .ok()
+            .flatten()
+            .ok_or_else(changed)?;
+        if !same_version(version, HostState::macos_quick_version()) {
+            return Err(changed());
+        }
+        // AppKit can prompt during the read. Release the GPUI entity first.
+        // Image decoding and Finder metadata checks run on the worker.
+        let captured = host.macos_prepare_clipboard_favorite(
+            self.folder.as_deref(),
+            &self.revision,
+            version,
+            ticket,
+        )?;
+        let checked = cx
+            .background_executor()
+            .spawn(async move { host.macos_check_clipboard_favorite(captured) })
+            .await?;
+        let still_current = |cx: &mut gpui::AsyncApp| {
+            view.update(cx, |this, cx| current(this, cx))
+                .unwrap_or(false)
+                && same_version(version, HostState::macos_quick_version())
+        };
+        if !still_current(cx) {
+            return Err(changed());
+        }
+        let (title, detail) = media_prompt(checked.kind(), checked.count(), self.folder.is_none())
+            .ok_or_else(changed)?;
+        let Ok(Some(prompt)) = owner.update(cx, |_, window, cx| {
+            window.is_window_active().then(|| {
+                window.prompt(
+                    gpui::PromptLevel::Info,
+                    &title,
+                    Some(detail),
+                    &[
+                        gpui::PromptButton::Cancel(tr("取消", "Cancel").into()),
+                        gpui::PromptButton::new(tr("收藏", "Save to Favorites")),
+                    ],
+                    cx,
+                )
+            })
+        }) else {
+            return Err(tr(
+                "请回到收藏窗口后重试。",
+                "Return to the Favorites window and try again.",
+            )
+            .into());
+        };
+        approved(checked, prompt.await.ok(), || still_current(cx))
+    }
 }
 
 impl NativeFavoritesView {
@@ -365,9 +523,12 @@ impl NativeFavoritesView {
                 _ => label.to_string(),
             })
             .collect::<Vec<_>>();
-        let choice = popup(&labels);
+        let choice = popup_with_version(&labels, clipboard_indices(&items, &id, scope.full_page));
         cx.spawn(async move |this, cx| {
-            let key = choice.await.and_then(|i| items.get(i)).map(|entry| entry.0);
+            let (key, version) = choice
+                .await
+                .map(|(i, version)| (items.get(i).map(|entry| entry.0), version))
+                .unwrap_or((None, -1));
             let tools = if key == Some("text-tools") {
                 Some(
                     Owner::run(
@@ -410,21 +571,35 @@ impl NativeFavoritesView {
                 } else {
                     None
                 };
-            // Menu construction and dismissal must never inspect the pasteboard.
-            // Retain the same ticket through AppKit access and text conversion.
+            // Only an explicit choice in the full page's Add menu can read
+            // the clipboard. Keep its lease until the sheet has been answered.
+            let media = if key == Some("add-clipboard-media") && scope.full_page && id.is_empty() {
+                Some(
+                    scope
+                        .confirm_media(&this, lease, &ticket, version, cx)
+                        .await,
+                )
+            } else {
+                None
+            };
             let draft = if clipboard_text_requested(key, &id, scope.full_page) {
-                let reader = this
+                let current = this
                     .update(cx, |this, cx| {
-                        if !host.native_context_menu_is_current(lease)
-                            || !host.is_native_clipboard_action_current(&ticket)
-                            || this.macos_menu_scope(&id, cx).as_ref() != Some(&scope)
-                        {
-                            return None;
-                        }
-                        crate::editor::rich_editor::macos_favorite_text_reader()
+                        host.native_context_menu_is_current(lease)
+                            && host.is_native_clipboard_action_current(&ticket)
+                            && scope.owns_add_menu(
+                                this.menu_lease.as_ref(),
+                                lease,
+                                this.macos_menu_scope(&id, cx).as_ref(),
+                            )
                     })
-                    .ok()
-                    .flatten();
+                    .unwrap_or(false);
+                let reader = if current && same_version(version, HostState::macos_quick_version()) {
+                    crate::editor::rich_editor::macos_favorite_text_reader()
+                        .filter(|_| same_version(version, HostState::macos_quick_version()))
+                } else {
+                    None
+                };
                 Some(match reader {
                     Some(read) => {
                         cx.background_executor()
@@ -515,6 +690,18 @@ impl NativeFavoritesView {
                         {
                             this.error = Some(error);
                         }
+                    }
+                    "add-clipboard-media" => match media {
+                        Some(Ok(Some(checked))) => this.run(true, cx, move |host| {
+                            host.macos_commit_clipboard_favorite(checked)
+                        }),
+                        Some(Err(error)) => this.error = Some(error),
+                        _ => {}
+                    },
+                    "add-clipboard-text"
+                        if !same_version(version, HostState::macos_quick_version()) =>
+                    {
+                        this.error = Some(changed());
                     }
                     "add-clipboard-text" => match draft {
                         Some(Ok(text)) => cx.emit(FavoritesEvent::MacClipboardText {
@@ -618,6 +805,7 @@ mod tests {
             keys(None, true),
             [
                 "add-clipboard-text",
+                "add-clipboard-media",
                 "add-text",
                 "add-batch-text",
                 "add-files",
@@ -646,6 +834,101 @@ mod tests {
         assert_eq!(
             choices(None, true, true, None).last().unwrap().0,
             "undo-drag"
+        );
+    }
+
+    #[test]
+    fn macos_favorites_clipboard_choice_binds_only_explicit_add_commands() {
+        let items = choices(None, true, true, None);
+        let [text, media] = clipboard_indices(&items, "", true);
+        assert_eq!(items[text as usize].0, "add-clipboard-text");
+        assert_eq!(items[media as usize].0, "add-clipboard-media");
+        assert_eq!(clipboard_indices(&items, "item", true), [-1, -1]);
+        assert_eq!(clipboard_indices(&items, "", false), [-1, -1]);
+        let row = choices(Some(("Image", false)), true, false, None);
+        assert_eq!(clipboard_indices(&row, "", true), [-1, -1]);
+        assert!(same_version(0, Some(0)));
+        assert!(!same_version(-1, Some(-1)));
+        assert!(!same_version(42, None));
+        assert!(!same_version(42, Some(43)));
+    }
+
+    #[test]
+    fn macos_favorites_clipboard_media_confirmation_is_bounded_and_private() {
+        for (kind, max) in [("image", 20), ("file", 50)] {
+            assert!(media_prompt(kind, 0, true).is_none());
+            assert!(media_prompt(kind, max + 1, false).is_none());
+            let (root, detail) = media_prompt(kind, max, true).unwrap();
+            let (folder, _) = media_prompt(kind, max, false).unwrap();
+            assert_ne!(folder, root);
+            assert!(root.contains(&max.to_string()));
+            assert!(!detail.is_empty());
+            assert!(media_prompt(kind, 1, false).is_some());
+        }
+        for kind in ["text", "action", "unknown", "/Users/hidden/example.png"] {
+            assert!(media_prompt(kind, 1, true).is_none());
+        }
+    }
+
+    #[test]
+    fn macos_favorites_clipboard_media_requires_same_folder_ticket_and_approval() {
+        let scope = || Scope {
+            file_preview: None,
+            session: 1,
+            generation: 7,
+            dialog_generation: 2,
+            full_page: true,
+            folder: Some("destination".into()),
+            revision: "original".into(),
+            selected_path: vec!["item".into()],
+        };
+        let original = scope();
+        let held = (3, String::new());
+        let valid = |now: &Scope| original.owns_add_menu(Some(&held), 3, Some(now));
+        assert!(valid(&scope()));
+        assert!(!original.owns_add_menu(None, 3, Some(&scope())));
+        assert!(!original.owns_add_menu(Some(&held), 4, Some(&scope())));
+        assert!(!original.owns_add_menu(Some(&held), 3, None));
+        for now in [
+            Scope {
+                session: 2,
+                ..scope()
+            },
+            Scope {
+                generation: 9,
+                ..scope()
+            },
+            Scope {
+                dialog_generation: 3,
+                ..scope()
+            },
+            Scope {
+                full_page: false,
+                ..scope()
+            },
+            Scope {
+                folder: None,
+                ..scope()
+            },
+            Scope {
+                revision: "changed".into(),
+                ..scope()
+            },
+        ] {
+            assert!(approved("plan", Some(1), || valid(&now)).is_err());
+        }
+        for answer in [None, Some(0), Some(2)] {
+            assert_eq!(
+                approved("plan", answer, || panic!(
+                    "cancel must not inspect the clipboard"
+                )),
+                Ok(None)
+            );
+        }
+        assert!(approved("plan", Some(1), || same_version(3, Some(4))).is_err());
+        assert_eq!(
+            approved("plan", Some(1), || valid(&scope())),
+            Ok(Some("plan"))
         );
     }
 

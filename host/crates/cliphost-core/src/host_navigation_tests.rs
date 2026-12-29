@@ -245,6 +245,37 @@ fn native_navigation_restores_hidden_or_folded_clipboard_without_stealing_focus(
 }
 
 #[test]
+fn macos_reopen_resolves_only_the_primary_tab_for_this_session() {
+    crate::clipboard::force_headless(true);
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_data_root(dir.path().join("data"));
+    let host = HostState::open(paths.clone(), 28965).unwrap();
+    let report = |route: &str| {
+        host.chrome_web_action(&json!({
+            "kind": "clipboardHostChrome", "sourceHostWindow": "clipboard", "route": route
+        }));
+    };
+    report("/favorites");
+    assert!(!host.native_clipboard_reopens_favorites());
+    host.settings_form_update(&json!({
+        "configId": "clip", "values": { "RememberClipboardTab": true }
+    })).unwrap();
+    for route in ["/clipboard", "/favorites-other", "/quick-edit?from=/favorites"] {
+        report(route);
+        assert!(!host.native_clipboard_reopens_favorites(), "{route}");
+    }
+    for route in ["/favorites/new?draftId=old", "/favorites#folder", "/favorites?itemId=a"] {
+        report(route);
+        assert!(host.native_clipboard_reopens_favorites(), "{route}");
+    }
+    drop(host);
+    let host = HostState::open(paths, 28965).unwrap();
+    assert!(!host.native_clipboard_reopens_favorites());
+    host.chrome_web_action(&json!({"kind":"clipboardHostChrome", "route":"/favorites"}));
+    assert!(host.native_clipboard_reopens_favorites());
+}
+
+#[test]
 fn remember_clipboard_tab_applies_to_show_and_toggle_without_replaying_navigation() {
     crate::clipboard::force_headless(true);
     let dir = tempdir().unwrap();

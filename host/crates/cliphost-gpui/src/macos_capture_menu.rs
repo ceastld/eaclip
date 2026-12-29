@@ -303,9 +303,17 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
             if cx
                 .update(|cx| {
                     let result = match command {
-                        1 | 12 => {
+                        1 | 12 | 19 => {
+                            // Resolve once so the presented page and its one-shot
+                            // return offer always refer to the same tab.
+                            let favorites = command == 12
+                                || (command == 19 && host.native_clipboard_reopens_favorites());
                             cliphost_gpui::macos_return::show(
-                                handle, host.clone(), token, command == 12, cx,
+                                handle,
+                                host.clone(),
+                                token,
+                                favorites,
+                                cx,
                             );
                             return;
                         }

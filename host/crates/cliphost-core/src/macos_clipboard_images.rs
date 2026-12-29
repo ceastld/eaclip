@@ -20,7 +20,7 @@ const MAX_ITEMS: usize = 20;
 const MAX_INPUT: usize = MAX_IMAGE_PIXELS as usize * 4 + 1024 * 1024;
 
 #[derive(Default)]
-pub(super) struct Images {
+pub(crate) struct Images {
     parts: Vec<(ImageFormat, Vec<u8>)>,
     bytes: usize,
     rejected: bool,
@@ -59,7 +59,9 @@ impl Images {
         true
     }
 
-    pub(super) fn stage(self, root: &Path, apps: Vec<String>) -> Option<ImageBatch> {
+    /// Decode the complete batch before a manual confirmation. Do not publish
+    /// capture files or create history entries for a direct favorite.
+    pub(crate) fn normalized(self) -> Option<Vec<(bool, Vec<u8>)>> {
         if self.rejected || self.parts.is_empty() {
             return None;
         }
@@ -71,7 +73,11 @@ impl Images {
             remaining = remaining.checked_sub(bytes.len())?;
             validated.push((format == ImageFormat::Gif, bytes));
         }
+        Some(validated)
+    }
 
+    pub(super) fn stage(self, root: &Path, apps: Vec<String>) -> Option<ImageBatch> {
+        let validated = self.normalized()?;
         let directory = ClipImageDirs::under(root).temp;
         directory.to_str()?;
         let mut batch = ImageBatch {

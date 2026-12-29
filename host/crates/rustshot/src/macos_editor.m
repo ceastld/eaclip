@@ -1123,7 +1123,7 @@ static BOOL rseCopyString(NSString *text) {
         @[@"text.viewfinder", @"识字", @"识别中英文 R"], @[@"qrcode.viewfinder", @"扫码", @"识别二维码和条形码"],
         @[@"rectangle.expand.vertical", @"长图", @"滚动截图 L（请先选择未标注的屏幕区域）"],
         @[@"video", @"录屏", @"录制选区 G（请先选择未标注的屏幕区域）"],
-        @[@"pin", @"贴图", @"贴到桌面 ⌘P"], @[@"square.and.arrow.down", @"另存", @"另存为 PNG ⌘S"],
+        @[@"pin", @"贴图", @"贴到桌面 ⌘P"], @[@"square.and.arrow.down", @"另存", @"另存为 PNG 或 JPEG ⌘S"],
         @[@"bolt.fill", @"快存", @"快速保存到默认目录 ⌃⌘S"],
         @[@"doc.on.doc", @"复制", @"复制图片 ↩"], @[@"xmark", @"取消", @"取消 Esc"],
         @[@"", @"应用", @"应用选区和标注到原贴图 ⌘↩"],
@@ -2185,34 +2185,19 @@ static BOOL rseCopyString(NSString *text) {
     }];
 }
 - (void)save:(NSData *)png {
-    NSSavePanel *panel = [NSSavePanel savePanel];
-    panel.allowedContentTypes = @[UTTypePNG];
-    panel.nameFieldStringValue = @"EaClip.png";
-    BOOL history = rsqKeepHistory();
-    NSButton *remember = rsqRememberOption(panel);
-    [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
-        if (result != NSModalResponseOK) return;
-        NSURL *destination = panel.URL;
-        self.saving = YES;
-        self.working = YES;
+    if (!self.window || self.saving || self.window.attachedSheet) return;
+    self.saving = self.working = YES;
+    [self refresh];
+    self.hint.stringValue = @"正在准备另存图片…";
+    rsqSaveImageAs(png,self.window,^BOOL {
+        return self.window && self.window == rseWindow && self.window.contentView == self && self.saving;
+    },^(NSURL *saved, NSString *error) {
+        self.saving = self.working = NO;
+        if (!self.window || self.window != rseWindow || self.window.contentView != self) return;
         [self refresh];
-        self.hint.stringValue = @"正在保存…";
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
-            NSError *error = nil;
-            BOOL ok = [png writeToURL:destination options:NSDataWritingAtomic error:&error];
-            if (ok && history) rsqIndexSaved(destination,png);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                self.saving = NO;
-                self.working = NO;
-                [self refresh];
-                if (ok) {
-                    rsqRememberIfChecked(remember,destination);
-                    [self.window close];
-                }
-                else self.hint.stringValue = error.localizedDescription ?: @"未能保存图片";
-            });
-        });
-    }];
+        if (saved) [self.window close];
+        else if (error) self.hint.stringValue = error;
+    });
 }
 - (BOOL)acceptRender {
     self.rendering = NO;
@@ -3934,6 +3919,7 @@ int rustshot_macos_canvas_smoke(void) {
             if (!rustshot_scroll_check()) return 10;
             if (!rustshot_multiscreen_check()) return 15;
             if (!rseSmokeQuickSave() || !rsqSettingsSmoke()) return 30;
+            if (!rsqSaveAsSmoke()) return 168;
             int effects = rseSmokeEffects();
             if (effects) return effects;
             int fill = rseSmokeLocalFill();

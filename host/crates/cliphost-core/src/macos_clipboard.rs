@@ -4,6 +4,12 @@ mod images;
 #[path = "macos_clipboard_payload.rs"]
 mod payload;
 
+#[cfg(target_os = "macos")]
+pub(crate) enum FavoriteMedia {
+    Images(images::Images),
+    Files(Vec<String>),
+}
+
 pub(super) fn blocked(apps: &[String], blacklist: &str) -> bool {
     apps.iter().any(|name| {
         super::process_is_blacklisted(name, blacklist)
@@ -120,6 +126,8 @@ pub(super) mod native {
         fn eaclip_clipboard_version(request: *mut c_void, emit: Sink) -> i64;
         fn eaclip_clipboard_frontmost(context: *mut c_void, emit: Sink);
         fn eaclip_clipboard_read(version: i64, context: *mut c_void, emit: Sink) -> i32;
+        fn eaclip_favorite_read(scope: u64, version: i64, context: *mut c_void, emit: Sink) -> i32;
+        fn eaclip_favorite_current(scope: u64, version: i64) -> bool;
     }
 
     pub(in crate::clipboard) fn register_blacklist(list: &Arc<Mutex<String>>) {
@@ -187,6 +195,63 @@ pub(super) mod native {
 
     pub(crate) fn mark_macos_self_write(version: i64) {
         STATE.lock().own_write = Some(version);
+    }
+
+    /// Only a test can select a private board. The user's clipboard is never
+    /// a fallback when a named board is unavailable.
+    pub(crate) struct FavoriteBoard(u64);
+
+    impl FavoriteBoard {
+        pub(crate) fn general() -> Option<Self> {
+            (allowed() && std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() != Ok("1"))
+                .then_some(Self(0))
+        }
+
+        #[cfg(test)]
+        pub(crate) fn private(scope: u64) -> Self {
+            assert_ne!(scope, 0);
+            Self(scope)
+        }
+
+        pub(crate) fn current(&self, expected: i64) -> bool {
+            expected >= 0
+                && (self.0 != 0 || Self::general().is_some())
+                && unsafe { eaclip_favorite_current(self.0, expected) }
+        }
+
+        pub(crate) fn read(
+            &self,
+            expected: i64,
+            blacklist: &str,
+        ) -> Result<super::FavoriteMedia, i32> {
+            if expected < 0 || (self.0 == 0 && Self::general().is_none()) {
+                return Err(-1);
+            }
+            let mut payload = Payload::default();
+            // The current foreground app is usually EaClip. A recorded source
+            // is useful only for this exact version, never a previous copy.
+            if let Some((version, apps)) = &STATE.lock().observed {
+                if self.0 == 0 && *version == expected {
+                    payload.apps = apps.clone();
+                }
+            }
+            payload.blacklist = blacklist.to_owned();
+            if payload.blocked() {
+                return Err(0);
+            }
+            let status = unsafe {
+                eaclip_favorite_read(
+                    self.0,
+                    expected,
+                    std::ptr::from_mut(&mut payload).cast(),
+                    receive,
+                )
+            };
+            match status {
+                1 => payload.favorite_media().ok_or(0),
+                other => Err(other),
+            }
+        }
     }
 
     // No state lock crosses an AppKit call. The main queue never waits for the

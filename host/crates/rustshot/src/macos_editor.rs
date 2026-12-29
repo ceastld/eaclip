@@ -401,6 +401,7 @@ mod tests {
         fn rustshot_macos_editor_test() -> bool;
         fn rustshot_quick_save_test() -> bool;
         fn rustshot_save_settings_test() -> i32;
+        fn rustshot_save_as_test() -> i32;
     }
 
     #[test]
@@ -412,6 +413,11 @@ mod tests {
     #[test]
     fn save_settings_round_trip_templates_legacy_jpeg_and_transparent_png() {
         assert_eq!(unsafe { rustshot_save_settings_test() }, 0);
+    }
+
+    #[test]
+    fn save_as_preserves_alpha_and_checks_format_collision_folder_and_defaults() {
+        assert_eq!(unsafe { rustshot_save_as_test() }, 0);
     }
 
     #[test]

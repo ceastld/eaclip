@@ -21,6 +21,18 @@ pub(in crate::clipboard) struct Payload {
 }
 
 impl Payload {
+    #[cfg(target_os = "macos")]
+    pub(super) fn favorite_media(self) -> Option<super::FavoriteMedia> {
+        if self.blocked() {
+            return None;
+        }
+        match (self.snapshot.files.is_empty(), self.images.is_empty()) {
+            (false, true) => Some(super::FavoriteMedia::Files(self.snapshot.files)),
+            (true, false) => Some(super::FavoriteMedia::Images(self.images)),
+            _ => None,
+        }
+    }
+
     pub(super) fn blocked(&self) -> bool {
         super::blocked(&self.apps, &self.blacklist)
     }

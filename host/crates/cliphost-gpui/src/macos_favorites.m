@@ -8,15 +8,26 @@
 
 @interface ECFavoriteChoice : NSObject
 @property(nonatomic) NSInteger tag;
+@property(nonatomic) int64_t version;
 @end
 
 @implementation ECFavoriteChoice
-- (void)selectRow:(NSMenuItem *)item { self.tag = item.tag; }
+- (void)selectRow:(NSMenuItem *)item {
+    self.tag = item.tag;
+    self.version = -1;
+    // Freeze the counter at the actual click. NSMenu's nested tracking loop
+    // may finish after another app has already changed the pasteboard.
+    if ([item.representedObject boolValue]) {
+        NSPasteboard *board = NSPasteboard.generalPasteboard;
+        if (board) self.version = board.changeCount;
+    }
+}
 @end
 
-typedef void (*ECFavoriteReply)(void *, int32_t);
+typedef void (*ECFavoriteReply)(void *, int32_t, int64_t);
 
-bool eaclip_macos_favorite_menu(const uint8_t *json, size_t length, void *context, ECFavoriteReply reply) {
+bool eaclip_macos_favorite_menu(const uint8_t *json, size_t length,
+                               int32_t textIndex, int32_t mediaIndex, void *context, ECFavoriteReply reply) {
     if (![NSThread isMainThread] || !NSApp || !json || !length || !reply) return false;
     @autoreleasepool {
         @try {
@@ -28,6 +39,7 @@ bool eaclip_macos_favorite_menu(const uint8_t *json, size_t length, void *contex
             // before entering it, and answer exactly once even on dismissal.
             dispatch_async(dispatch_get_main_queue(), ^{
                 int32_t index = -1;
+                int64_t version = -1;
                 @try {
                     ECFavoriteChoice *choice = [ECFavoriteChoice new];
                     NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
@@ -41,11 +53,13 @@ bool eaclip_macos_favorite_menu(const uint8_t *json, size_t length, void *contex
                         NSMenuItem *item = [menu addItemWithTitle:title action:@selector(selectRow:) keyEquivalent:@""];
                         item.target = choice;
                         item.tag = i + 1;
+                        if ((int32_t)i == textIndex || (int32_t)i == mediaIndex) item.representedObject = @YES;
                     }
                     [menu popUpMenuPositioningItem:nil atLocation:point inView:nil];
                     index = (int32_t)choice.tag - 1;
+                    if (index >= 0) version = choice.version;
                 } @catch (NSException *error) {}
-                reply(context, index);
+                reply(context, index, version);
             });
             return true;
         } @catch (NSException *error) { return false; }

@@ -30,37 +30,48 @@ fn dimensions(decoder: &dyn ImageDecoder) -> Result<u64, String> {
     Ok(pixels)
 }
 
+pub(crate) const GIF_PIXEL_BUDGET: u64 = 160_000_000;
+
+// Validate every frame, sharing a decoded-pixel budget across a batch.
+// Keep the original palette, looping, disposal method, timing and metadata.
+pub(crate) fn validate_animation(source: &[u8], remaining: &mut u64) -> Result<(), String> {
+    if source.len() > MAX_IMAGE_BYTES || source.last() != Some(&0x3b) {
+        return Err("GIF 数据不完整。".into());
+    }
+    let mut gif =
+        image::codecs::gif::GifDecoder::new(Cursor::new(source)).map_err(|e| e.to_string())?;
+    let pixels = dimensions(&gif)?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_IMAGE_PIXELS * 8);
+    gif.set_limits(limits).map_err(|e| e.to_string())?;
+    let mut count = 0;
+    for frame in gif.into_frames() {
+        frame.map_err(|e| e.to_string())?;
+        count += 1;
+        if count > 1024 || *remaining < pixels {
+            return Err("GIF 动画过大。".into());
+        }
+        *remaining -= pixels;
+    }
+    if count == 0 {
+        return Err("GIF 没有可用帧。".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn encode(source: Vec<u8>) -> Result<Vec<u8>, String> {
     if source.is_empty() || source.len() > MAX_IMAGE_BYTES {
         return Err("请选择不超过 32 MiB 的图片。".into());
     }
     let format = image::guess_format(&source).map_err(|e| e.to_string())?;
+    if format == ImageFormat::Gif {
+        let mut remaining = GIF_PIXEL_BUDGET;
+        validate_animation(&source, &mut remaining)?;
+        return Ok(source);
+    }
     let input = Cursor::new(source.as_slice());
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_IMAGE_PIXELS * 8);
-    if format == ImageFormat::Gif {
-        if source.last() != Some(&0x3b) {
-            return Err("GIF 数据不完整。".into());
-        }
-        let mut gif = image::codecs::gif::GifDecoder::new(input).map_err(|e| e.to_string())?;
-        let pixels = dimensions(&gif)?;
-        gif.set_limits(limits).map_err(|e| e.to_string())?;
-        // Validate one frame at a time, including the tail. Preserve the
-        // original palette, looping, disposal method, timing and metadata.
-        let mut frames = gif.into_frames();
-        let max_frames = (160_000_000 / pixels).min(1024);
-        for index in 0..=max_frames {
-            match frames.next() {
-                None if index == 0 => return Err("GIF 没有可用帧。".into()),
-                None => break,
-                Some(Err(e)) => return Err(e.to_string()),
-                Some(Ok(_)) if index == max_frames => return Err("GIF 动画过大。".into()),
-                Some(Ok(_)) => {}
-            }
-        }
-        drop(frames);
-        return Ok(source);
-    }
     let mut decoder: Box<dyn ImageDecoder + '_> = match format {
         ImageFormat::Png => {
             if !source.ends_with(b"\0\0\0\0IEND\xae\x42\x60\x82") {
@@ -143,6 +154,17 @@ mod tests {
             }
         }
         assert_eq!(encode(data.clone()).unwrap(), data);
+        let mut budget = 6 * 4 * 5;
+        validate_animation(&data, &mut budget).unwrap();
+        assert_eq!(budget, 6 * 4 * 2);
+        assert!(validate_animation(&data, &mut budget).is_err());
+        // Corrupt the last image descriptor but keep the GIF trailer and
+        // the first two decodable frames intact.
+        let last_frame = data.windows(3).rposition(|w| w == [0x21, 0xf9, 4]).unwrap();
+        let mut damaged = data[..last_frame + 8].to_vec();
+        damaged.extend_from_slice(&[0x2c, 0, 0, 0x3b]);
+        assert!(image::load_from_memory(&damaged).is_ok());
+        assert!(encode(damaged).is_err());
         data.pop();
         assert!(encode(data).is_err());
     }

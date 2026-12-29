@@ -65,6 +65,12 @@ fn layout() -> &'static Layout {
             term.label = None;
             term.aliases = Some("常用设置 Frequently used 点击操作 单击复制 双击复制 鼠标 click double click".into());
         }
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if let Some(tabs) = layout.sections.get_mut("clip").and_then(|sections| {
+            sections.iter_mut().find(|s| s.keys.iter().any(|key| key == "ClipListTabMode"))
+        }) {
+            tabs.keys.push("RememberClipboardTab".into());
+        }
         #[cfg(not(feature = "fusion"))]
         if let Some(sections) = layout.sections.get_mut("clip") {
             for section in sections {

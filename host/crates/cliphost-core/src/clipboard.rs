@@ -40,6 +40,8 @@ pub fn macos_editor_html_text(data: &str) -> Option<String> {
 }
 #[cfg(target_os = "macos")]
 pub use macos_clipboard::native::{macos_text_monitoring, set_macos_text_monitoring};
+#[cfg(target_os = "macos")]
+pub(crate) use macos_clipboard::{native::FavoriteBoard, FavoriteMedia};
 #[cfg(all(target_os = "macos", not(test)))]
 pub(crate) fn macos_notice_session() -> Option<u64> {
     if std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() == Ok("1") {

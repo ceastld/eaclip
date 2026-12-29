@@ -80,6 +80,12 @@ jobs:
             -framework QuartzCore -framework ImageIO -framework CoreGraphics -o "$RUNNER_TEMP/notice"
           "$RUNNER_TEMP/notice"
 
+      - name: Check history and favorites shortcuts without registering system hotkeys
+        run: |
+          xcrun clang -fobjc-arc -fblocks -DEACLIP_STATUS_SMOKE \
+            crates/cliphost-gpui/src/macos_status.m -framework AppKit -framework Carbon -o "$RUNNER_TEMP/status"
+          "$RUNNER_TEMP/status"
+
       - name: Check list paste activation and one-shot ownership without invoking Accessibility
         run: |
           xcrun clang -fobjc-arc -fblocks -DEACLIP_RETURN_SMOKE \
@@ -119,6 +125,8 @@ jobs:
           grep -F 'cropped_annotations_preserve_pixels_without_a_window ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'vision_index_distinguishes_blank_text_and_failed_requests ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'quick_save_keeps_existing_files_and_rejects_unsafe_destinations ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_pin_menu_requires_a_single_allowed_tag_including_reverse_paste ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'save_as_preserves_alpha_and_checks_format_collision_folder_and_defaults ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'save_settings_round_trip_templates_legacy_jpeg_and_transparent_png ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'batch_input_checks_count_bytes_and_empty_parts ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'batch_decodes_all_or_nothing_with_a_shared_memory_budget ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -281,7 +289,7 @@ jobs:
           launch_test=quicker_action::tests::non_windows_quicker_launch_is_unavailable
           cargo test --locked -p cliphost-core --lib --features fusion -- \
             clip_dedupe::tests:: active_window::tests:: macos_ clipboard_payload::macos::tests:: "$launch_test" \
-            text_actions::tests:: text_actions_ui::tests:: clipboard::tests::monitor_capture_ \
+            text_actions::tests:: text_actions_ui::tests:: clipboard::tests::monitor_capture_ remember_clipboard_tab_ \
             favorite_save::tests:: split_lines_only_splits_text_and_honors_cr split_files_requires_multiple_paths history_ocr_ \
             internal_clipboard_drag_allows_tab_change_but_rejects_retired_windows_and_leases \
             favorite_drag_copy_isolated_subgraph_retains_internal_sharing_and_assets \
@@ -294,6 +302,15 @@ jobs:
           grep -F 'macos_history_ocr_reads_only_managed_verified_images_and_caches_results ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_text_action_builtin_catalog_is_local_and_read_only ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_list_paste_admits_only_complete_copyable_batches ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_favorite_clipboard_private_images_preserve_order_without_monitoring ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_favorite_clipboard_private_markers_blacklist_and_partial_batches_fail_closed ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_favorite_clipboard_rechecks_version_folder_and_page_before_commit ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_favorite_clipboard_private_finder_pins_paths_and_rolls_back_replacements ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_favorite_clipboard_rollback_keeps_replacement_and_rejects_redirected_library ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_favorite_clipboard_rejects_private_or_nonlocal_file_batches_and_retired_pages ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_reopen_resolves_only_the_primary_tab_for_this_session ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'remember_clipboard_tab_applies_to_show_and_toggle_without_replaying_navigation ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'remember_clipboard_tab_persists_the_preference_but_starts_on_history ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_list_paste_keeps_selection_order_and_retires_replaced_or_edited_rows ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_list_paste_rechecks_window_settings_hidden_rows_queue_and_deadline ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_list_paste_favorites_bind_sidebar_or_page_and_never_execute ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -416,6 +433,7 @@ jobs:
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
             -- macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: \
+            layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_pages_are_flat_and_every_field_has_one_destination \
             macos_destination::tests:: history_ocr::tests:: macos_editor_paste_ macos_list_edit_menu_ macos_hover_ \
             macos_option_drag_ macos_history_drop_ macos_favorite_rasters_ \
             fifo_panel::tests:: macos_settings_ macos_quick_ macos_file_preview_ macos_clear_preference_ gif_budget_ \
@@ -426,6 +444,12 @@ jobs:
             rich_shortcuts_respect_platform_ime_and_document_kind | tee "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_finder_only_reveals_file_and_image_rows ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_return_binds_the_original_application_and_presentation_once ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'layout_covers_live_schemas_once_and_keeps_future_fields_reachable ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'clipboard_pages_are_flat_and_every_field_has_one_destination ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_favorites_clipboard_choice_binds_only_explicit_add_commands ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_favorites_clipboard_media_confirmation_is_bounded_and_private ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_favorites_clipboard_media_requires_same_folder_ticket_and_approval ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_return_reverse_requires_multiple_rows_and_a_live_target ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_return_accepts_single_favorites_and_never_uses_an_ambiguous_label ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_return_routes_focus_and_rejects_replaced_targets ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_return_shortcut_is_explicit_and_ignores_repeats ... ok' "$RUNNER_TEMP/mac-actions.txt"
