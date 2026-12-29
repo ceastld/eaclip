@@ -69,6 +69,7 @@ fn choices(row: Option<(&str, bool)>, full_page: bool, undo: bool) -> Vec<Choice
                 entries.push(("pin", tr("贴到屏幕", "Pin to Screen")));
                 if image {
                     entries.push(("annotate", tr("标注图片…", "Annotate Image…")));
+                    entries.push(("pdf", tr("转为 PDF…", "Export as PDF…")));
                     entries.push((
                         "ocr",
                         tr("识别文字并收藏…", "Recognize Text and Save to Favorites…"),
@@ -275,6 +276,7 @@ impl NativeFavoritesView {
                 }
                 match key {
                     "pin" | "annotate" => cx.emit(FavoritesEvent::MacPinSelected(key == "pin")),
+                    "pdf" => cx.emit(FavoritesEvent::MacExportPdf),
                     "ocr" => cx.emit(FavoritesEvent::RecognizeImage(id, ticket)),
                     "copy-as-gif" => this.run(false, cx, move |host| {
                         host.copy_macos_gif_native(&id, true, &ticket)
@@ -366,10 +368,10 @@ mod tests {
         }
         let image = keys(Some(("Image", false)), true);
         assert_eq!(
-            &image[..6],
-            &["copy-only", "copy-as-gif", "pin", "annotate", "ocr", "reveal-file"]
+            &image[..7],
+            &["copy-only", "copy-as-gif", "pin", "annotate", "pdf", "ocr", "reveal-file"]
         );
-        assert_eq!(&image[6..], &management);
+        assert_eq!(&image[7..], &management);
         assert!(!keys(Some(("Image", false)), false).contains(&"ocr"));
     }
 

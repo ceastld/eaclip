@@ -343,17 +343,22 @@ fn insert_members(
 struct PreparedAssets {
     paths: Vec<PathBuf>,
     committed: bool,
+    #[cfg(not(target_os = "macos"))]
     isolated_core: bool,
 }
 impl PreparedAssets {
-    fn new(isolated_core: bool) -> Self {
+    fn new(_isolated_core: bool) -> Self {
         Self {
             paths: Vec::new(),
             committed: false,
-            isolated_core,
+            #[cfg(not(target_os = "macos"))]
+            isolated_core: _isolated_core,
         }
     }
-    fn copy(&mut self, source: &str, library: &Path) -> Result<String, String> {
+    fn copy(&mut self, source: &str, library: &Path, _history_hash: Option<&str>) -> Result<String, String> {
+        #[cfg(target_os = "macos")]
+        let source = macos_drag_asset_path(source, library)?;
+        #[cfg(not(target_os = "macos"))]
         let source = local_path(source)?;
         let extension = source
             .extension()
@@ -365,10 +370,26 @@ impl PreparedAssets {
             Uuid::new_v4().simple(),
             extension
         );
-        let publish = if self.isolated_core { crate::storage_core::resources::publish_copy }
-            else { crate::storage_core::resources::publish_copy_compatible };
-        let destination = publish(&source, library, &preferred)
-            .map_err(|error| format!("副本图片不可用：{error}"))?;
+        #[cfg(target_os = "macos")]
+        let published = {
+            // Publish the verified snapshot. Reopening the name after validation
+            // could follow a replacement link or hydrate a placeholder.
+            let bytes = macos_local_paths::read_local_image(&source, 64 * 1024 * 1024)
+                .ok_or("图片不可访问或超过 64 MiB。")?;
+            if _history_hash.is_some_and(|hash| {
+                hash.len() == 64 && !hash.eq_ignore_ascii_case(&crate::model::sha256_hex(&bytes))
+            }) {
+                return Err("原图已更改，请重新选择。".into());
+            }
+            crate::storage_core::resources::publish_bytes(library, &preferred, &bytes)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let published = {
+            let publish = if self.isolated_core { crate::storage_core::resources::publish_copy }
+                else { crate::storage_core::resources::publish_copy_compatible };
+            publish(&source, library, &preferred)
+        };
+        let destination = published.map_err(|error| format!("副本图片不可用：{error}"))?;
         self.paths.push(destination.clone());
         Ok(destination.to_string_lossy().into_owned())
     }
@@ -393,13 +414,34 @@ fn local_path(path: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(path))
 }
 
+/// Resolve legacy image-root-relative locators and file URLs before checking
+/// the component boundary. The descriptor walk still checks every component.
+#[cfg(any(target_os = "macos", test))]
+fn macos_drag_asset_path(locator: &str, library: &Path) -> Result<PathBuf, String> {
+    let source = local_path(locator)?;
+    if !source.is_absolute() && locator.contains("://") {
+        return Err("收藏图片必须来自本地图片库。".into());
+    }
+    let path = library.join(source);
+    if !library.is_absolute() || !path.strip_prefix(library).is_ok_and(|suffix| {
+        !suffix.as_os_str().is_empty()
+            && suffix.components().all(|part| matches!(part, std::path::Component::Normal(_)))
+    }) {
+        return Err("收藏图片必须来自本地图片库。".into());
+    }
+    Ok(path)
+}
+
 fn retain_assets(
     item: &mut FavorRecord,
     library: &Path,
     assets: &mut PreparedAssets,
+    history_hash: Option<&str>,
 ) -> Result<(), String> {
     if let Some(path) = item.image_path.as_deref().filter(|path| !path.is_empty()) {
-        item.image_path = Some(assets.copy(path, library)?);
+        item.image_path = Some(assets.copy(path, library, history_hash)?);
+    } else if cfg!(target_os = "macos") && item.kind == ClipKind::ImageClipItem {
+        return Err("收藏图片缺少定位。".into());
     }
     if let Some(raw) = item.qq_rich_text.as_deref().filter(|raw| !raw.is_empty()) {
         use crate::im_rich::document::{ImRichDocument, RichNodeKind, RichOrigin};
@@ -418,7 +460,8 @@ fn retain_assets(
             .map(|node| (node.id(), node.path().to_string()))
             .collect();
         for (id, path) in images {
-            let copied = assets.copy(&path, library)?;
+            // The envelope hash is not the digest of an individual attachment.
+            let copied = assets.copy(&path, library, None)?;
             document.set_path(id, &copied).map_err(|e| e.to_string())?;
         }
         item.qq_rich_text = Some(document.serialize());
@@ -536,7 +579,8 @@ impl HostState {
                 let clip = db.get_clip(id).map_err(|_| "来源历史已不存在。")?;
                 let mut item = FavorRecord::from_clip(&clip, request.target_parent_id.clone());
                 item = db.core_output_favor(&item).map_err(|e| e.to_string())?;
-                retain_assets(&mut item, &paths.image_library, &mut assets)?;
+                let history_hash = (clip.kind == ClipKind::ImageClipItem).then_some(clip.content_hash.as_str());
+                retain_assets(&mut item, &paths.image_library, &mut assets, history_hash)?;
                 created_sources.insert(item.id.clone(), ("clip_item", id.clone()));
                 selected.push(item.id.clone());
                 created.push(item);
@@ -629,7 +673,8 @@ impl HostState {
                     item.create_time = Utc::now();
                     item.update_time = item.create_time;
                     item = db.core_output_favor(&item).map_err(|e| e.to_string())?;
-                    retain_assets(&mut item, &paths.image_library, &mut assets)?;
+                    // Favorites own their copy independently of source_clip_id.
+                    retain_assets(&mut item, &paths.image_library, &mut assets, None)?;
                     created_sources.insert(item.id.clone(), ("favor_item", id.clone()));
                     created.push(item);
                 }

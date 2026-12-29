@@ -18,6 +18,23 @@ use gpui::{
 };
 use serde_json::{json, Value};
 
+/// Use the modifier of the current event, including the final mouse-up.
+pub(crate) fn copy_requested(modifiers: &gpui::Modifiers) -> bool {
+    copy_modifier(modifiers, cfg!(target_os = "macos"))
+}
+
+fn copy_modifier(modifiers: &gpui::Modifiers, macos: bool) -> bool {
+    if macos { modifiers.alt } else { modifiers.control }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_interactive() -> bool {
+    !cfg!(test)
+        && !cliphost_core::NATIVE_ACCEPTANCE_BUILD
+        && !cliphost_core::is_headless()
+        && std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() != Ok("1")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DragSource {
     Favorite {
@@ -192,6 +209,39 @@ impl ContentDrag {
     pub fn set_revision(&self, revision: String) {
         *self.state.revision.lock().unwrap() = Some(revision);
     }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub fn matches_favorites(
+        &self,
+        generation: u64,
+        session: u64,
+        revision: &str,
+        history_handoff: Option<&str>,
+    ) -> bool {
+        if !self.active() || revision.is_empty() {
+            return false;
+        }
+        match &self.source {
+            DragSource::Favorite { revision: source, .. } => {
+                self.session == session && self.generation == generation && source == revision
+            }
+            // Switching tabs retires the history session. Only the gesture
+            // explicitly handed over by the owner may enter the new page.
+            DragSource::History { .. } => {
+                history_handoff == Some(self.operation_id.as_str())
+                    && self.state.revision.lock().unwrap().as_deref() == Some(revision)
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn macos_current(&self, host: &Arc<HostState>, window: &Window) -> bool {
+        let hwnd = window.window_handle().window_id().as_u64() as isize;
+        self.active() && window.is_window_active()
+            && self.state.leases.lock().unwrap().iter().any(|(owner, id)| {
+                Arc::ptr_eq(owner, host) && host.native_clipboard_drag_is_current(*id, hwnd)
+            })
+    }
     pub fn mark_native_accepted(&self) {
         self.state.native_accepted.store(true, Ordering::Release);
     }
@@ -229,10 +279,10 @@ impl ContentDrag {
 /// In-window fallback, used only when the popup preview cannot open.
 impl Render for ContentDrag {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        if self.state.preview.load(Ordering::Acquire) {
+        if !self.active() || self.state.preview.load(Ordering::Acquire) {
             return div().into_any_element();
         }
-        crate::drag_preview::label(self.preview_label(window.modifiers().control, false), None, window)
+        crate::drag_preview::label(self.preview_label(copy_requested(&window.modifiers()), false), None, window)
             .into_any_element()
     }
 }
@@ -658,7 +708,9 @@ pub(crate) fn register_surface(
     let hwnd = crate::platform::hwnd(window)
         .map(|hwnd| hwnd.0 as isize)
         .unwrap_or(0);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let hwnd = window.window_handle().window_id().as_u64() as isize;
+    #[cfg(not(any(windows, target_os = "macos")))]
     let hwnd = 0;
     if !cx.has_global::<Routing>() {
         cx.set_global(Routing::default());
@@ -677,6 +729,14 @@ pub(crate) fn register_surface(
 }
 
 pub(crate) fn activate_drag(drag: &ContentDrag, window: &mut Window, cx: &mut App) {
+    if !drag.active() {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if !macos_interactive() || !window.is_window_active() {
+        drag.cancel();
+        return;
+    }
     if !cx.has_global::<Routing>() {
         cx.set_global(Routing::default());
     }
@@ -698,6 +758,11 @@ pub(crate) fn activate_drag(drag: &ContentDrag, window: &mut Window, cx: &mut Ap
                 .unwrap()
                 .push((surface.host.clone(), lease));
         }
+    }
+    #[cfg(target_os = "macos")]
+    if drag.state.leases.lock().unwrap().is_empty() {
+        drag.cancel();
+        return;
     }
     cx.global_mut::<Routing>().current = Some((drag.clone(), window.window_handle()));
     // Set by GPUI only while an `on_drag` constructor runs: the dragged row.
@@ -724,6 +789,24 @@ pub(crate) fn cancel_active(window: &mut Window, cx: &mut App) -> bool {
         .retain(|_, target| target.drag.operation_id != drag.operation_id);
     cx.stop_active_drag(window);
     true
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn maintain_macos(window: &mut Window, blocked: bool, cx: &mut App) {
+    // GPUI owns the mouse sequence. The host lease must also end if the
+    // window loses focus or is hidden while the mouse is still down.
+    let stale = cx.try_global::<Routing>().is_some_and(|routing| {
+        routing.current.as_ref().is_some_and(|(drag, owner)| {
+            *owner == window.window_handle() && drag.active()
+                && (blocked || !routing.surfaces.iter().any(|surface| {
+                    surface.handle == *owner && drag.macos_current(&surface.host, window)
+                }))
+        })
+    });
+    if stale {
+        cancel_active(window, cx);
+    }
+    maintain(cx);
 }
 
 /// Release the hold even when a mouse-up had no valid target.
@@ -964,6 +1047,60 @@ mod tests {
     use super::*;
 
     static NATIVE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn macos_option_drag_copies_but_command_selects_and_windows_still_uses_control() {
+        let option = gpui::Modifiers { alt: true, ..Default::default() };
+        let command = gpui::Modifiers { platform: true, ..Default::default() };
+        let control = gpui::Modifiers { control: true, ..Default::default() };
+        assert!(copy_modifier(&option, true));
+        assert!(!copy_modifier(&command, true));
+        assert!(!copy_modifier(&control, true));
+        assert!(!copy_modifier(&option, false));
+        assert!(copy_modifier(&control, false));
+        assert_eq!(copy_requested(&option), cfg!(target_os = "macos"));
+        let drag = ContentDrag::favorite(
+            Some("from".into()), ids(&["c", "a"]), vec![ids(&["from", "c"]), ids(&["from", "a"])],
+            "v1".into(), 7, 9, "selection".into(),
+        );
+        let target = DropTarget {
+            parent_id: Some("to".into()), anchor_id: Some("b".into()), placement: Placement::Before,
+        };
+        let request = drag.request(&target, copy_modifier(&option, true));
+        assert_eq!(request["copy"], true);
+        assert_eq!(request["itemIds"], json!(["c", "a"]));
+        assert_eq!(request["sourceParentId"], "from");
+        assert_eq!(request["targetParentId"], "to");
+        assert_eq!(request["anchorId"], "b");
+        assert_eq!(request["placement"], "before");
+        assert_eq!(drag.request(&target, copy_modifier(&command, true))["copy"], false);
+        assert!(drag.matches_favorites(7, 9, "v1", None));
+        assert!(!drag.matches_favorites(8, 9, "v1", None));
+        assert!(!drag.matches_favorites(7, 10, "v1", None));
+        assert!(!drag.matches_favorites(7, 9, "v2", None));
+    }
+
+    #[test]
+    fn macos_history_drop_needs_exact_handoff_and_revision_and_keeps_pick_order() {
+        let drag = ContentDrag::history(ids(&["3", "1", "2"]), String::new(), 7, 9, "batch".into());
+        let handoff = Some(drag.operation_id.as_str());
+        assert!(!drag.matches_favorites(2, 10, "v1", handoff));
+        drag.clone().set_revision("v1".into());
+        assert!(!drag.matches_favorites(2, 10, "v1", None));
+        assert!(!drag.matches_favorites(2, 10, "v1", Some("another gesture")));
+        assert!(!drag.matches_favorites(2, 10, "v2", handoff));
+        assert!(drag.matches_favorites(2, 10, "v1", handoff));
+        let request = drag.request(&DropTarget {
+            parent_id: Some("work".into()), anchor_id: None, placement: Placement::Into,
+        }, false);
+        assert_eq!(request["itemIds"], json!(["3", "1", "2"]));
+        assert_eq!(request["copy"], true);
+        assert_eq!(request["expectedRevision"], "v1");
+        assert_eq!(request["operationId"], drag.operation_id);
+        drag.clone().cancel();
+        assert!(!drag.matches_favorites(2, 10, "v1", handoff));
+        assert!(!drag.claim());
+    }
 
     #[test]
     fn one_gesture_can_commit_once_even_across_cloned_payloads() {

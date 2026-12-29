@@ -105,6 +105,15 @@ impl HostState {
         Ok(id)
     }
 
+    /// The in-window Mac drag can change tabs without changing its window.
+    /// A hidden/replaced window or a newer gesture invalidates the old lease.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn native_clipboard_drag_is_current(&self, id: u64, hwnd: isize) -> bool {
+        let inner = self.inner.lock();
+        inner.native_incoming_drag.is_some_and(|drag| drag.id == id && drag.owner == "clipboard")
+            && verify_drop_surface(&inner, Surface::History, hwnd).is_ok()
+    }
+
     /// A late Leave can only release its own lease, never a subsequent Enter.
     pub fn release_native_incoming_drag(&self, id: u64) -> bool {
         let mut inner = self.inner.lock();
@@ -563,7 +572,9 @@ mod tests {
     use super::*;
 
     fn test_root() -> tempfile::TempDir {
-        let root_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.tmp");
+        // The same fixture runs on Mac, whose data root rejects ".." components.
+        let root_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors().nth(3).expect("host/crates/cliphost-core").join(".tmp");
         std::fs::create_dir_all(&root_dir).unwrap();
         tempfile::Builder::new()
             .prefix("native-drop-")
@@ -821,6 +832,29 @@ mod tests {
                 &admitted
             )
             .is_err());
+    }
+
+    #[test]
+    fn internal_clipboard_drag_allows_tab_change_but_rejects_retired_windows_and_leases() {
+        let f = fixture();
+        let host = &f.host;
+        host.inner.lock().ui.clipboard_route = "/clipboard".into();
+        let first = host.acquire_native_incoming_drag("clipboard", 101).unwrap();
+        assert!(host.native_clipboard_drag_is_current(first, 101));
+        assert!(!host.native_clipboard_drag_is_current(first, 102));
+        host.apply_window_action("setSpaOverlayOpen", true);
+        assert!(!host.native_clipboard_drag_is_current(first, 101));
+        host.apply_window_action("setSpaOverlayOpen", false);
+        host.inner.lock().ui.clipboard_route = "/favorites".into();
+        assert!(host.native_clipboard_drag_is_current(first, 101));
+        let second = host.acquire_native_incoming_drag("favorites", 101).unwrap();
+        assert!(!host.native_clipboard_drag_is_current(first, 101));
+        assert!(host.native_clipboard_drag_is_current(second, 101));
+        host.inner.lock().window_visible = false;
+        assert!(!host.native_clipboard_drag_is_current(second, 101));
+        assert!(host.release_native_incoming_drag(second));
+        host.inner.lock().window_visible = true;
+        assert!(!host.native_clipboard_drag_is_current(second, 101));
     }
 
     #[test]

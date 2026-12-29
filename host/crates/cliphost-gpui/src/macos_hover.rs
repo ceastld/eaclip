@@ -580,6 +580,11 @@ mod tests {
         // A synthetic JPEG APP1 block containing only EXIF Orientation = 6.
         let orientation = b"\xff\xe1\0\x22Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
         jpeg.splice(2..2, orientation.iter().copied());
+        #[cfg(target_os = "macos")]
+        {
+            let thumbnail = crate::native_content::display_bitmap(&jpeg, 320).unwrap();
+            assert_eq!((thumbnail.width, thumbnail.height), (3., 5.));
+        }
         assert!(matches!(decode(jpeg, true), Some(Preview::Image(_, 3, 5))));
 
         for count in [1, 2] {

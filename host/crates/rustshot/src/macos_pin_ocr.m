@@ -1,0 +1,273 @@
+#import "macos_pin_ocr.h"
+#include <stdbool.h>
+#include <stdint.h>
+#include <math.h>
+
+typedef struct { uint32_t start, length, kind; } RSPinMatch;
+extern int32_t rustshot_pin_matches(const uint8_t *, size_t, RSPinMatch *, size_t);
+
+enum { RSMaxPinMatches = 128, RSMaxPinCharacters = 16384 };
+
+@interface RSPinSpan : NSObject
+@property(nonatomic) NSRange range;
+@property(nonatomic) CGRect box;
+@property(nonatomic) uint32_t kind;
+@end
+@implementation RSPinSpan
+@end
+
+static CGRect validBox(CGRect box) {
+    if (!isfinite(box.origin.x) || !isfinite(box.origin.y) ||
+        !isfinite(box.size.width) || !isfinite(box.size.height) ||
+        box.size.width <= 0 || box.size.height <= 0) return CGRectZero;
+    CGRect clipped = CGRectIntersection(box, CGRectMake(0,0,1,1));
+    return CGRectIsEmpty(clipped) ? CGRectZero : clipped;
+}
+
+static CGRect projectBox(CGRect box, CGRect frame) {
+    return CGRectMake(CGRectGetMinX(frame)+box.origin.x*frame.size.width,
+                      CGRectGetMinY(frame)+box.origin.y*frame.size.height,
+                      box.size.width*frame.size.width, box.size.height*frame.size.height);
+}
+
+static RSPinSpan *span(NSRange range, CGRect box) {
+    RSPinSpan *s = [RSPinSpan new];
+    s.range = range;
+    s.box = box;
+    return s;
+}
+
+@interface RSPinReading ()
+@property(nonatomic,copy) NSString *text;
+@property(nonatomic,strong) NSMutableArray<RSPinSpan *> *words, *matches;
+@property(nonatomic,strong) NSMutableIndexSet *checked;
+@property(nonatomic) NSUInteger anchor;
+@property(nonatomic) NSRange selected;
+@property(nonatomic) BOOL reviewing, incomplete;
+@end
+
+@implementation RSPinReading
+- (instancetype)init {
+    if ((self = [super init])) {
+        _words = [NSMutableArray array];
+        _matches = [NSMutableArray array];
+        _checked = [NSMutableIndexSet indexSet];
+        _anchor = NSNotFound;
+    }
+    return self;
+}
+- (NSString *)selectedText {
+    return self.reviewing || !self.selected.length ? nil : [self.text substringWithRange:self.selected];
+}
+- (BOOL)canReview { return !self.incomplete && self.matches.count > 0; }
+- (NSUInteger)matchCount { return self.matches.count; }
+- (NSUInteger)checkedCount { return self.checked.count; }
+- (void)beginReview {
+    if (!self.canReview) return;
+    self.reviewing = YES;
+    self.anchor = NSNotFound;
+    self.selected = NSMakeRange(0,0);
+    [self.checked removeAllIndexes];
+}
+- (void)endReview {
+    self.reviewing = NO;
+    [self.checked removeAllIndexes];
+}
+- (NSUInteger)kindAt:(NSUInteger)i { return i < self.matches.count ? self.matches[i].kind : 0; }
+- (BOOL)isChecked:(NSUInteger)i { return [self.checked containsIndex:i]; }
+- (void)toggleAt:(NSUInteger)i {
+    if (!self.reviewing || i >= self.matches.count) return;
+    if ([self.checked containsIndex:i]) [self.checked removeIndex:i];
+    else [self.checked addIndex:i];
+}
+- (void)selectAll {
+    if (self.reviewing) [self.checked addIndexesInRange:NSMakeRange(0,self.matches.count)];
+    else self.selected = NSMakeRange(0,self.text.length);
+}
+- (NSUInteger)nearest:(NSPoint)p frame:(NSRect)frame strict:(BOOL)strict {
+    CGFloat best = strict ? 9 : CGFLOAT_MAX;
+    NSUInteger index = NSNotFound;
+    NSArray<RSPinSpan *> *choices = self.reviewing ? self.matches : self.words;
+    for (NSUInteger i=0; i<choices.count; i++) {
+        NSRect box = projectBox(choices[i].box,frame);
+        CGFloat dx = MAX(0,MAX(NSMinX(box)-p.x,p.x-NSMaxX(box)));
+        CGFloat dy = MAX(0,MAX(NSMinY(box)-p.y,p.y-NSMaxY(box)));
+        CGFloat distance = dx*dx+dy*dy;
+        if (distance < best) { best = distance; index = i; }
+    }
+    return index;
+}
+- (void)startAt:(NSPoint)p frame:(NSRect)frame {
+    NSUInteger i = [self nearest:p frame:frame strict:YES];
+    if (self.reviewing) {
+        [self toggleAt:i];
+    } else {
+        self.anchor = i;
+        self.selected = i == NSNotFound ? NSMakeRange(0,0) : self.words[i].range;
+    }
+}
+- (void)extendTo:(NSPoint)p frame:(NSRect)frame {
+    if (self.reviewing || self.anchor == NSNotFound) return;
+    NSUInteger i = [self nearest:p frame:frame strict:NO];
+    if (i != NSNotFound) self.selected = NSUnionRange(self.words[self.anchor].range,self.words[i].range);
+}
+- (void)drawInFrame:(NSRect)frame {
+    if (self.reviewing) {
+        NSDictionary *style = @{NSFontAttributeName:[NSFont boldSystemFontOfSize:10],
+            NSBackgroundColorAttributeName:NSColor.blackColor,NSForegroundColorAttributeName:NSColor.whiteColor};
+        for (NSUInteger i=0; i<self.matches.count; i++) {
+            NSRect r = projectBox(self.matches[i].box,frame);
+            BOOL checked = [self.checked containsIndex:i];
+            if (checked) { [NSColor.blackColor setFill]; NSRectFill(r); }
+            [(checked ? NSColor.systemTealColor : NSColor.systemOrangeColor) setStroke];
+            [NSBezierPath strokeRect:NSInsetRect(r,-1,-1)];
+            NSString *tag = [NSString stringWithFormat:@" %lu ",(unsigned long)i+1];
+            [tag drawAtPoint:NSMakePoint(MAX(NSMinX(frame),NSMinX(r)-[tag sizeWithAttributes:style].width-2),
+                NSMidY(r)-6) withAttributes:style];
+        }
+        return;
+    }
+    NSColor *fill = [NSColor.systemBlueColor colorWithAlphaComponent:.36];
+    NSColor *ink = [NSColor.systemTealColor colorWithAlphaComponent:.8];
+    for (RSPinSpan *word in self.words) {
+        NSRect r = projectBox(word.box,frame);
+        if (NSIntersectionRange(word.range,self.selected).length) [fill setFill];
+        else { [ink setFill]; r.size.height = 1; }
+        NSRectFillUsingOperation(r,NSCompositingOperationSourceOver);
+    }
+}
+- (NSArray<NSValue *> *)checkedBoxes {
+    if (!self.reviewing || !self.canReview) return @[];
+    NSMutableArray *result = [NSMutableArray array];
+    [self.checked enumerateIndexesUsingBlock:^(NSUInteger i, BOOL *stop) {
+        [result addObject:[NSValue valueWithRect:self.matches[i].box]];
+    }];
+    return result;
+}
+@end
+
+// Accurate Vision commonly returns the same box for each character of a
+// word. Coalesce those boxes. A missing glyph box falls back to the line for
+// selection only; a privacy match always needs its own measured range.
+static void addLine(RSPinReading *out, VNRecognizedText *line, CGRect bounds, NSUInteger base, CGSize size) {
+    NSString *text = line.string;
+    NSUInteger start = out.words.count;
+    NSCharacterSet *space = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+    for (NSUInteger i=0; i<text.length;) {
+        NSRange range = [text rangeOfComposedCharacterSequenceAtIndex:i];
+        i = NSMaxRange(range);
+        if ([space characterIsMember:[text characterAtIndex:range.location]]) continue;
+        VNRectangleObservation *glyph = [line boundingBoxForRange:range error:NULL];
+        CGRect box = glyph ? validBox(glyph.boundingBox) : CGRectZero;
+        if (CGRectIsEmpty(box)) {
+            [out.words removeObjectsInRange:NSMakeRange(start,out.words.count-start)];
+            [out.words addObject:span(NSMakeRange(base,text.length),bounds)];
+            break;
+        }
+        range.location += base;
+        if (out.words.count > start && CGRectEqualToRect(out.words.lastObject.box,box))
+            out.words.lastObject.range = NSUnionRange(out.words.lastObject.range,range);
+        else [out.words addObject:span(range,box)];
+    }
+    if (out.incomplete) return;
+    NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
+    RSPinMatch found[RSMaxPinMatches];
+    int count = rustshot_pin_matches(utf8.bytes,utf8.length,found,RSMaxPinMatches-out.matches.count);
+    if (count < 0) { out.incomplete = YES; return; }
+    for (int i=0; i<count; ++i) {
+        NSRange range = NSMakeRange(found[i].start,found[i].length);
+        if (!range.length || NSMaxRange(range)>text.length) { out.incomplete = YES; return; }
+        VNRectangleObservation *candidate = [line boundingBoxForRange:range error:NULL];
+        CGRect box = candidate ? validBox(candidate.boundingBox) : CGRectZero;
+        if (CGRectIsEmpty(box)) { out.incomplete = YES; return; }
+        range.location += base;
+        CGFloat pad = MAX(2,box.size.height*size.height*.12);
+        RSPinSpan *match = span(range,validBox(CGRectInset(box,-pad/size.width,-pad/size.height)));
+        match.kind = found[i].kind;
+        [out.matches addObject:match];
+    }
+}
+
+RSPinReading *rsPinRead(CGImageRef image, VNRecognizeTextRequest *request) {
+    if (!image || !request || NSThread.isMainThread) return nil;
+    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
+    if (![handler performRequests:@[request] error:NULL] || request.results.count > 4096) return nil;
+    RSPinReading *out = [RSPinReading new];
+    NSMutableString *body = [NSMutableString string];
+    CGSize size = CGSizeMake(CGImageGetWidth(image),CGImageGetHeight(image));
+    for (VNRecognizedTextObservation *observation in request.results) {
+        @autoreleasepool {
+            VNRecognizedText *line = [observation topCandidates:1].firstObject;
+            if (!line.string.length) continue;
+            CGRect box = validBox(observation.boundingBox);
+            if (CGRectIsEmpty(box)) return nil;
+            if (body.length) [body appendString:@"\n"];
+            if (body.length + line.string.length > RSMaxPinCharacters) return nil;
+            addLine(out,line,box,body.length,size);
+            [body appendString:line.string];
+        }
+    }
+    out.text = body;
+    return out.words.count ? out : nil;
+}
+
+// Composite into a new independent sRGB bitmap. Outward rounding and copy
+// blending overwrite every covered pixel, including formerly transparent ones.
+CGImageRef rsPinRedact(CGImageRef image, NSArray<NSValue *> *boxes) {
+    if (!image || !boxes.count || boxes.count > RSMaxPinMatches) return NULL;
+    size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
+    if (!w || !h || w>32768 || h>32768 || w*h>40000000) return NULL;
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!space) return NULL;
+    CGContextRef c = CGBitmapContextCreate(NULL,w,h,8,w*4,space,
+        kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(space);
+    if (!c) return NULL;
+    @try {
+        CGRect frame = CGRectMake(0,0,w,h);
+        CGContextSetBlendMode(c,kCGBlendModeCopy);
+        CGContextDrawImage(c,frame,image);
+        CGContextSetShouldAntialias(c,false);
+        CGContextSetRGBFillColor(c,0,0,0,1);
+        for (NSValue *value in boxes) {
+            CGRect box = validBox(value.rectValue);
+            if (CGRectIsEmpty(box)) return NULL;
+            CGContextFillRect(c,CGRectIntegral(projectBox(box,frame)));
+        }
+        return CGBitmapContextCreateImage(c);
+    } @finally { CGContextRelease(c); }
+}
+
+// Synthetic ranges only. This fixture needs no AppKit window, Vision model,
+// permission prompt or general pasteboard.
+bool rustshot_macos_pin_test_reading(void) {
+    @autoreleasepool {
+        RSPinReading *r = [RSPinReading new];
+        r.text = @"A 🎨\nB";
+        [r.words addObject:span(NSMakeRange(0,1),CGRectMake(.1,.7,.2,.2))];
+        [r.words addObject:span(NSMakeRange(2,2),CGRectMake(.4,.7,.2,.2))];
+        [r.words addObject:span(NSMakeRange(5,1),CGRectMake(.1,.1,.2,.2))];
+        NSRect frame = NSMakeRect(20,30,200,100);
+        [r startAt:NSMakePoint(60,50) frame:frame];
+        [r extendTo:NSMakePoint(120,110) frame:frame];
+        if (![r.selectedText isEqualToString:@"🎨\nB"]) return false;
+        [r selectAll];
+        if (![r.selectedText isEqualToString:r.text]) return false;
+        [r.matches addObject:r.words.firstObject];
+        [r.matches addObject:r.words.lastObject];
+        [r beginReview];
+        if (!r.reviewing || r.selectedText || r.checkedBoxes.count) return false;
+        [r startAt:NSMakePoint(60,110) frame:frame];
+        if (r.checkedCount != 1 || !NSEqualRects(r.checkedBoxes.firstObject.rectValue,r.words.firstObject.box))
+            return false;
+        [r startAt:NSMakePoint(60,110) frame:frame];
+        if (r.checkedCount) return false;
+        [r selectAll];
+        if (r.checkedCount != 2 || r.selectedText) return false;
+        [r endReview];
+        if (r.reviewing || r.checkedBoxes.count) return false;
+        r.incomplete = YES;
+        [r beginReview];
+        return !r.reviewing && !r.canReview;
+    }
+}

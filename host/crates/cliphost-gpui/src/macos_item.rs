@@ -64,6 +64,9 @@ fn menu_actions(rows: &[(&str, bool)], favorite: bool) -> Vec<ItemAction> {
             actions.push(Recognize);
         }
     }
+    if rows.len() <= 128 && rows.iter().all(|row| image_kind(row.0) == Some(true)) {
+        actions.push(ExportPdf);
+    }
     if !favorite {
         if !single && rows.iter().all(|row| image_kind(row.0) == Some(true)) {
             actions.push(PinImages);
@@ -477,6 +480,7 @@ impl ClipboardPreview {
                     ItemAction::SplitFiles => this.run_menu_action("split-files", item.ids, cx),
                     ItemAction::Reveal => this.run_menu_action("reveal-file", item.ids, cx),
                     ItemAction::Compose => this.macos_compose_selected(cx),
+                    ItemAction::ExportPdf => this.macos_pdf_selected(cx),
                     ItemAction::MoveToTop | ItemAction::Unpin | ItemAction::ToggleTop => {
                         this.run_menu_action("pin-toggle", item.ids, cx)
                     }
@@ -505,14 +509,21 @@ impl ClipboardPreview {
         self.macos_open_selected(ItemAction::Compose, cx);
     }
 
+    pub fn macos_pdf_selected(&mut self, cx: &mut Context<Self>) {
+        self.macos_open_selected(ItemAction::ExportPdf, cx);
+    }
+
     fn macos_open_selected(&mut self, action: ItemAction, cx: &mut Context<Self>) {
         let pin = action == ItemAction::Pin;
         let compose = action == ItemAction::Compose;
+        let pdf = action == ItemAction::ExportPdf;
         let Some(item) = self.macos_selection(cx).filter(|item| {
             item.actions.contains(&action) || (pin && item.actions.contains(&ItemAction::PinImages))
         }) else {
             self.show_notice(
-                if compose {
+                if pdf {
+                    tr("请选择 1 至 128 张静态图片。", "Select 1 to 128 still images.")
+                } else if compose {
                     tr(
                         "请在历史中选中至少两张静态图片。",
                         "Select at least two still images in history.",
@@ -559,7 +570,7 @@ impl ClipboardPreview {
                         )
                         .to_owned());
                     }
-                    if !compose && (ids.is_empty() || ids.len() > 24) {
+                    if !compose && !pdf && (ids.is_empty() || ids.len() > 24) {
                         return Err(
                             tr("一次最多贴出 24 张图片。", "Select up to 24 images.").to_owned()
                         );
@@ -588,6 +599,10 @@ impl ClipboardPreview {
                     return;
                 }
                 let result = data.and_then(|parts| {
+                    if pdf {
+                        return rustshot::macos_image_tools::images_to_pdf(&parts)
+                            .map_err(|error| error.to_string());
+                    }
                     if compose {
                         return rustshot::macos_image_tools::open_images(&parts)
                             .map_err(|error| error.to_string());
@@ -630,7 +645,7 @@ mod tests {
         );
         assert_eq!(
             menu_actions(&[image], false),
-            [Copy, CopyGif, Pin, Annotate, Recognize, Reveal, Edit, Favorite, FavoriteTo, Unpin, Delete]
+            [Copy, CopyGif, Pin, Annotate, Recognize, ExportPdf, Reveal, Edit, Favorite, FavoriteTo, Unpin, Delete]
         );
         assert_eq!(
             menu_actions(&[text, ("TextClipItem", true)], false),
@@ -654,6 +669,16 @@ mod tests {
         assert!(!menu_actions(&[image, text], false).contains(&PinImages));
         assert!(!menu_actions(&[files], false).contains(&Recognize));
         assert!(menu_actions(&[], false).is_empty());
+    }
+
+    #[test]
+    fn pdf_requires_one_to_128_managed_images() {
+        use ItemAction::ExportPdf;
+        let image = ("ImageClipItem", false);
+        assert!(menu_actions(&[image], false).contains(&ExportPdf));
+        assert!(menu_actions(&[image; 128], false).contains(&ExportPdf));
+        assert!(!menu_actions(&[image; 129], false).contains(&ExportPdf));
+        assert!(!menu_actions(&[image, ("File", false)], false).contains(&ExportPdf));
     }
 
     #[test]
@@ -710,7 +735,7 @@ mod tests {
         assert_eq!(menu_actions(&[("Text", false)], true), [Copy, Pin]);
         assert_eq!(
             menu_actions(&[("Image", false)], true),
-            [Copy, CopyGif, Pin, Annotate, Recognize]
+            [Copy, CopyGif, Pin, Annotate, Recognize, ExportPdf]
         );
         assert!(menu_actions(&[("File", false)], true).is_empty());
         assert!(menu_actions(&[("Text", false), ("Text", false)], true).is_empty());

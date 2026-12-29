@@ -83,7 +83,15 @@ jobs:
           grep -F 'synthetic_png_decodes_without_reading_the_desktop_or_pasteboard ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'encoder_sizes_are_even_and_native_when_supported ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'synthetic_video_survives_exclusive_publication_without_overwrite ... ok' "$RUNNER_TEMP/rustshot.txt"
-          grep -F 'imageio_exports_pngs_and_animated_gif_from_synthetic_inputs ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'paused_segments_join_without_a_gap_and_keep_the_audio_track ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'synthetic_images_export_ordered_pdf_pages_png_and_animated_gif ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'pdf_accepts_a_single_image_and_bounds_ordered_pages ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'gallery_gif_plan_keeps_the_start_and_excludes_the_end_within_budget ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'gallery_synthetic_mp4_exports_multiple_gif_frames_without_screen_or_ui ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_pin_reading_tracks_unicode_reverse_selection_and_preview_cancellation ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_pin_redacted_png_is_opaque_through_export_and_undo ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_pin_formats_return_utf16_ranges_and_verified_ids ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_pin_matches_refuse_partial_output_and_bad_input ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'history_image_inputs_respect_encoded_and_item_limits ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'polygon_masks_premultiplied_colors_with_fractional_edges ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'packed_pixels_preserve_holes_offsets_and_row_order_through_the_ffi ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -213,6 +221,7 @@ jobs:
           cargo test --locked -p cliphost-core --lib --features fusion -- \
             clip_dedupe::tests:: active_window::tests:: macos_ clipboard_payload::macos::tests:: "$launch_test" \
             favorite_save::tests:: split_lines_only_splits_text_and_honors_cr split_files_requires_multiple_paths history_ocr_ \
+            internal_clipboard_drag_allows_tab_change_but_rejects_retired_windows_and_leases \
             image_search_matches_filename_not_path_body_like_csharp image_file_names_keep_both_platforms_directories_out_of_search \
             --test-threads=1 | tee "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_ocr_reads_only_managed_verified_images_and_caches_results ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -255,6 +264,10 @@ jobs:
           grep -F 'macos_copy_as_gif_only_writes_a_complete_image_to_the_original_board ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_native_gif_rejects_retired_or_isolated_requests_without_export ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_finder_drop_history_preserves_order_and_only_stores_references ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'internal_clipboard_drag_allows_tab_change_but_rejects_retired_windows_and_leases ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_drag_assets_require_a_managed_image_directory_boundary ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_favorite_drag_checks_history_hash_and_keeps_the_owned_copy_independent ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_favorite_drag_rich_images_reject_links_cloud_and_external_files ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_finder_drop_favorites_bind_parent_and_revision ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_finder_drop_rejects_incomplete_links_and_unrepresentable_names ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_finder_drop_rolls_back_replacements_and_retired_list_tickets ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -267,12 +280,17 @@ jobs:
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
             -- macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: \
             macos_destination::tests:: history_ocr::tests:: macos_editor_paste_ macos_list_edit_menu_ macos_hover_ \
+            macos_option_drag_ macos_history_drop_ macos_favorite_rasters_ \
             editor_save_respects_platform_and_capture_shortcuts editor_image_zoom_uses_the_platform_command_key \
             rich_shortcuts_respect_platform_ime_and_document_kind | tee "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_finder_only_reveals_file_and_image_rows ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_list_edit_menu_requires_one_focused_unblocked_list ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'compose_requires_images_and_finder_requires_a_single_record ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_copy_as_gif_requires_a_single_image ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'pdf_requires_one_to_128_managed_images ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_option_drag_copies_but_command_selects_and_windows_still_uses_control ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_history_drop_needs_exact_handoff_and_revision_and_keeps_pick_order ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_favorite_rasters_only_load_image_records_by_id ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_hover_only_projects_long_text_and_enabled_managed_images ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_hover_bounds_text_without_breaking_unicode ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_hover_bounds_rasters_and_preserves_bgra_alpha ... ok' "$RUNNER_TEMP/mac-actions.txt"

@@ -671,7 +671,20 @@ pub fn display_bitmap(bytes: &[u8], max_height_px: u32) -> Option<ContentImage> 
     limits.max_image_width = Some(16_384);
     limits.max_image_height = Some(16_384);
     reader.limits(limits);
+    #[cfg(not(target_os = "macos"))]
     let decoded = reader.decode().ok()?;
+    #[cfg(target_os = "macos")]
+    let decoded = {
+        use image::ImageDecoder;
+        let mut decoder = reader.into_decoder().ok()?;
+        if decoder.total_bytes() > 64 * 1024 * 1024 {
+            return None;
+        }
+        let orientation = decoder.orientation().ok()?;
+        let mut raster = image::DynamicImage::from_decoder(decoder).ok()?;
+        raster.apply_orientation(orientation);
+        raster
+    };
     let (width, height) = (decoded.width() as f32, decoded.height() as f32);
     display_image(&decoded, width, height, max_height_px)
 }

@@ -6,6 +6,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import "macos_display_filter.h"
+#import "macos_local_file.h"
 #import "macos_record_overlay.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <math.h>
@@ -13,18 +14,20 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <errno.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
 
-extern void rustshot_gallery_saved(NSURL *url);
+extern void rustshot_gallery_saved_if_current(NSURL *, uint64_t, uint64_t);
 
 enum {
     MovieOK = 0, MovieUnsupported, MovieThread, MovieAccess, MovieDisplay,
     MoviePath, MovieExists, MovieCodec, MovieStart, MovieTimeout, MovieFailed,
     MovieInvalid, MoviePublish, MovieBusy, MovieIdle, MovieRegionInvalid,
     MovieMicDenied, MovieMicUsage, MovieNoMic, MovieStartupCancelled, MovieOverlayUnavailable,
-    MovieExclusionUnavailable
+    MovieExclusionUnavailable, MovieJoin, MovieCleanup, MovieSavedCleanup, MovieChanged
 };
 
 const char *rustshot_movie_message(int code) {
@@ -49,6 +52,10 @@ const char *rustshot_movie_message(int code) {
         case MovieNoMic: return "没有可用的麦克风，请连接输入设备或取消勾选麦克风。";
         case MovieOverlayUnavailable: return "无法单独录制标注画布。请重试，或取消勾选实时标注。";
         case MovieExclusionUnavailable: return "无法排除 EaClip 窗口，已停止录屏。请打开主窗口后重试。";
+        case MovieJoin: return "无法合并录屏片段，已保留原始片段。";
+        case MovieCleanup: return "未能确认所有临时录屏都已删除，请检查保存目录。";
+        case MovieSavedCleanup: return "录屏已保存，部分临时片段未能清理。请检查保存目录。";
+        case MovieChanged: return "保存位置已变化，无法确认录屏文件，请检查目标目录。";
         default: return "系统录屏服务出错。";
     }
 }
@@ -64,6 +71,7 @@ typedef struct {
     int fps, shortSide;
     bool systemAudio, microphone, cursor, annotate;
     CGWindowID inkWindow;
+    CGSize expectedPixels;
 } MovieOptions;
 
 static MovieOptions movieDefaults(void) {
@@ -101,6 +109,8 @@ static bool validRegion(MovieRegion region) {
 static int configureStream(SCStreamConfiguration *config, MovieOptions options,
                            CGSize displayPoints, double scale) API_AVAILABLE(macos(15.0)) {
     CGSize pixels = CGSizeMake(round(displayPoints.width * scale), round(displayPoints.height * scale));
+    if (options.expectedPixels.width && !CGSizeEqualToSize(pixels,options.expectedPixels))
+        return MovieRegionInvalid;
     if (options.region.enabled) {
         if (!validRegion(options.region) || !CGSizeEqualToSize(pixels, options.region.imageSize))
             return MovieRegionInvalid;
@@ -130,6 +140,9 @@ static int configureStream(SCStreamConfiguration *config, MovieOptions options,
 static int stageMovie(NSURL *target, NSURL **temporary) {
     if (!target.isFileURL || !target.path.isAbsolutePath ||
         ![target.pathExtension.lowercaseString isEqualToString:@"mp4"]) return MoviePath;
+    int parent = gLocal(target.URLByDeletingLastPathComponent.path, YES);
+    if (parent < 0) return MoviePath;
+    close(parent);
     struct stat metadata;
     if (!lstat(target.fileSystemRepresentation, &metadata)) return MovieExists;
     if (errno != ENOENT) return MoviePath;
@@ -141,16 +154,32 @@ static int stageMovie(NSURL *target, NSURL **temporary) {
     return MovieOK;
 }
 
-static void discardMovie(NSURL *temporary) {
-    if (!temporary) return;
-    unlink(temporary.fileSystemRepresentation);
-    rmdir(temporary.URLByDeletingLastPathComponent.fileSystemRepresentation);
+static BOOL discardMovie(NSURL *temporary) {
+    if (!temporary) return YES;
+    NSURL *folder = temporary.URLByDeletingLastPathComponent;
+    if (![folder.lastPathComponent hasPrefix:@".eaclip-recording-"] ||
+        ![temporary.lastPathComponent isEqual:@"recording.mp4"]) return NO;
+    int dir = gLocal(folder.path,YES);
+    if (dir < 0) return NO;
+    struct stat info;
+    BOOL removed = !fstatat(dir,"recording.mp4",&info,AT_SYMLINK_NOFOLLOW)
+        ? (S_ISREG(info.st_mode) && info.st_nlink == 1 && !unlinkat(dir,"recording.mp4",0))
+        : errno == ENOENT;
+    close(dir);
+    if (removed) rmdir(folder.fileSystemRepresentation);
+    return removed;
 }
 
-static int publishMovie(NSURL *temporary, NSURL *target) {
+static BOOL movieIdentity(NSURL *url, struct stat *info);
+static int publishMovie(NSURL *temporary, NSURL *target, struct stat *published) {
+    struct stat staged, final;
+    if (!movieIdentity(temporary, &staged)) return MoviePublish;
     if (renamex_np(temporary.fileSystemRepresentation, target.fileSystemRepresentation, RENAME_EXCL))
         return MoviePublish;
     rmdir(temporary.URLByDeletingLastPathComponent.fileSystemRepresentation);
+    if (!movieIdentity(target,&final) || staged.st_dev != final.st_dev || staged.st_ino != final.st_ino)
+        return MovieChanged;
+    if (published) *published = final;
     return MovieOK;
 }
 
@@ -202,8 +231,10 @@ API_AVAILABLE(macos(15.0))
 @interface EaClipMovie : NSObject <SCRecordingOutputDelegate, SCStreamDelegate>
 @property(nonatomic, strong) NSURL *target;
 @property(nonatomic, strong) NSURL *temporary;
+@property(nonatomic) CGSize capturedPixels;
 - (int)begin:(uint32_t)displayID options:(MovieOptions)options;
 - (BOOL)running;
+- (int)seal:(BOOL)cancel;
 - (int)finish:(BOOL)cancel;
 - (void)cancelStartup;
 - (void)abortStart;
@@ -362,6 +393,8 @@ API_AVAILABLE(macos(15.0))
     SCStreamConfiguration *config = [SCStreamConfiguration new];
     int configured = configureStream(config, options, filter.contentRect.size, filter.pointPixelScale);
     if (configured) return configured;
+    self.capturedPixels = CGSizeMake(round(filter.contentRect.size.width * filter.pointPixelScale),
+                                     round(filter.contentRect.size.height * filter.pointPixelScale));
     SCRecordingOutputConfiguration *movie = [SCRecordingOutputConfiguration new];
     if (![movie.availableOutputFileTypes containsObject:AVFileTypeMPEG4] ||
         ![movie.availableVideoCodecTypes containsObject:AVVideoCodecTypeH264]) return MovieCodec;
@@ -392,26 +425,30 @@ API_AVAILABLE(macos(15.0))
     return [self waitForStart:YES deadline:deadline];
 }
 
-- (int)finish:(BOOL)cancel {
+- (int)seal:(BOOL)cancel {
     [self stopStream];
     int status = [self waitForStart:NO deadline:dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)];
     _stream = nil;
     _output = nil;
-    if (cancel) {
-        discardMovie(self.temporary);
-        return status;
-    }
+    if (cancel) return discardMovie(self.temporary) ? status : MovieCleanup;
     if (!status && !hasVideo(self.temporary)) status = MovieInvalid;
-    if (!status) {
-        NSURL *target = self.target;
-        status = publishMovie(self.temporary, target);
-        if (!status) dispatch_async(dispatch_get_main_queue(), ^{ rustshot_gallery_saved(target); });
-        return status;
-    }
+    if (!status) return MovieOK;
     // Keep nonempty data on disk for manual recovery after disk/encoder errors.
     struct stat info;
     if (lstat(self.temporary.fileSystemRepresentation, &info) || !info.st_size)
         discardMovie(self.temporary);
+    return status;
+}
+
+- (int)finish:(BOOL)cancel {
+    int status = [self seal:cancel];
+    if (status || cancel) return status;
+    NSURL *target = self.target;
+    struct stat output = {0};
+    status = publishMovie(self.temporary, target, &output);
+    if (!status) dispatch_async(dispatch_get_main_queue(), ^{
+        rustshot_gallery_saved_if_current(target,output.st_dev,output.st_ino);
+    });
     return status;
 }
 
@@ -489,12 +526,150 @@ int rustshot_movie_finish(void *handle, bool cancel, bool detached) {
     }
 }
 
+// Pausing closes the entire capture, including both audio inputs. Keep each
+// finalized MP4 private until the user saves or discards the whole session.
+@interface RSMoviePart : NSObject
+@property(nonatomic, readonly) NSURL *url;
+@property(nonatomic, readonly) CMTime duration;
+- (instancetype)initWithSealedURL:(NSURL *)url;
+- (BOOL)unchanged;
+@end
+
+static BOOL movieIdentity(NSURL *url, struct stat *info) {
+    int fd = gLocal(url.path, NO);
+    if (fd < 0) return NO;
+    BOOL valid = !fstat(fd, info) && info->st_nlink == 1 && info->st_size > 0;
+    close(fd);
+    return valid;
+}
+
+@implementation RSMoviePart {
+    struct stat _identity;
+}
+- (instancetype)initWithSealedURL:(NSURL *)url {
+    if ((self = [super init])) {
+        if (!movieIdentity(url, &_identity)) return nil;
+        _url = url;
+        _duration = [AVURLAsset URLAssetWithURL:url options:nil].duration;
+        if (!CMTIME_IS_NUMERIC(_duration) || _duration.value <= 0) return nil;
+    }
+    return self;
+}
+- (BOOL)unchanged {
+    struct stat s;
+    return movieIdentity(_url, &s) && s.st_dev == _identity.st_dev && s.st_ino == _identity.st_ino &&
+        s.st_size == _identity.st_size && s.st_mtimespec.tv_sec == _identity.st_mtimespec.tv_sec &&
+        s.st_mtimespec.tv_nsec == _identity.st_mtimespec.tv_nsec;
+}
+@end
+
+static BOOL discardParts(NSArray<RSMoviePart *> *parts) {
+    BOOL complete = YES;
+    for (RSMoviePart *part in parts) {
+        if (!part.unchanged || !discardMovie(part.url)) complete = NO;
+    }
+    return complete;
+}
+
+// A whole-file duration can be correct even if one track stops midway.
+// Check that each input track is present throughout the intended interval.
+static BOOL movieTrackCovers(AVAssetTrack *track, double start, double end) {
+    const double tolerance = .12;
+    CMTimeRange range = track.timeRange;
+    double first = CMTimeGetSeconds(range.start);
+    double last = CMTimeGetSeconds(CMTimeRangeGetEnd(range));
+    if (!isfinite(first) || !isfinite(last) || first > start+tolerance || last < end-tolerance ||
+        last <= first) return NO;
+    for (AVAssetTrackSegment *segment in track.segments) {
+        if (![segment isEmpty]) continue;
+        CMTimeRange gap = segment.timeMapping.target;
+        double a = CMTimeGetSeconds(gap.start), b = CMTimeGetSeconds(CMTimeRangeGetEnd(gap));
+        if (!isfinite(a) || !isfinite(b) || MIN(end,b) - MAX(start,a) > tolerance) return NO;
+    }
+    return YES;
+}
+
+// Worker only. Append all tracks of each segment at the accumulated media
+// time. Wall time spent paused, opening the next stream or saving is absent.
+static int joinMovie(NSArray<RSMoviePart *> *parts, NSURL *output) {
+    AVMutableComposition *sequence = [AVMutableComposition composition];
+    CMTime cursor = kCMTimeZero;
+    NSUInteger audioCount = NSNotFound;
+    CGSize size = CGSizeZero;
+    for (RSMoviePart *part in parts) {
+        if (!part.unchanged) return MovieJoin;
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:part.url options:nil];
+        NSArray<AVAssetTrack *> *video = [asset tracksWithMediaType:AVMediaTypeVideo];
+        if (video.count != 1) return MovieJoin;
+        if (size.width && !CGSizeEqualToSize(size,video.firstObject.naturalSize)) return MovieJoin;
+        size = video.firstObject.naturalSize;
+        NSArray<AVAssetTrack *> *audio = [asset tracksWithMediaType:AVMediaTypeAudio];
+        if (audioCount != NSNotFound && audioCount != audio.count) return MovieJoin;
+        audioCount = audio.count;
+        for (AVAssetTrack *track in audio) {
+            if (!movieTrackCovers(track,0,CMTimeGetSeconds(part.duration))) return MovieJoin;
+        }
+        CMTimeRange range = CMTimeRangeMake(kCMTimeZero, part.duration);
+        if (![sequence insertTimeRange:range ofAsset:asset atTime:cursor error:NULL]) return MovieJoin;
+        cursor = CMTimeAdd(cursor, part.duration);
+        if (!CMTIME_IS_NUMERIC(cursor)) return MovieJoin;
+    }
+    AVAssetExportSession *exporter = [[AVAssetExportSession alloc]
+        initWithAsset:sequence presetName:AVAssetExportPresetPassthrough];
+    if (![exporter.supportedFileTypes containsObject:AVFileTypeMPEG4]) return MovieJoin;
+    exporter.outputFileType = AVFileTypeMPEG4;
+    exporter.outputURL = output;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    [exporter exportAsynchronouslyWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 600LL*NSEC_PER_SEC))) {
+        [exporter cancelExport];
+        return MovieTimeout;
+    }
+    if (exporter.status != AVAssetExportSessionStatusCompleted || !hasVideo(output)) return MovieJoin;
+    AVURLAsset *result = [AVURLAsset URLAssetWithURL:output options:nil];
+    NSArray<AVAssetTrack *> *audio = [result tracksWithMediaType:AVMediaTypeAudio];
+    NSArray<AVAssetTrack *> *video = [result tracksWithMediaType:AVMediaTypeVideo];
+    if (video.count != 1 || audio.count != audioCount ||
+        !CGSizeEqualToSize(size,video.firstObject.naturalSize) ||
+        !movieTrackCovers(video.firstObject,0,CMTimeGetSeconds(cursor)) ||
+        !CMTIME_IS_NUMERIC(result.duration) ||
+        fabs(CMTimeGetSeconds(CMTimeSubtract(cursor,result.duration))) > .12) return MovieJoin;
+    for (AVAssetTrack *track in audio)
+        if (!movieTrackCovers(track,0,CMTimeGetSeconds(cursor))) return MovieJoin;
+    for (RSMoviePart *part in parts) if (!part.unchanged) return MovieJoin;
+    return MovieOK;
+}
+
+static int saveParts(NSArray<RSMoviePart *> *parts, NSURL *target, struct stat *published) {
+    if (!parts.count) return MovieInvalid;
+    if (parts.count == 1)
+        return parts.firstObject.unchanged ? publishMovie(parts.firstObject.url,target,published) : MovieJoin;
+    NSURL *joined = nil;
+    int status = stageMovie(target, &joined);
+    if (status) return status;
+    @try {
+        status = joinMovie(parts, joined);
+        if (!status) status = publishMovie(joined, target, published);
+        if (!status) {
+            joined = nil;
+            if (!discardParts(parts)) return MovieSavedCleanup;
+        }
+        return status;
+    } @catch (NSException *exception) {
+        return MovieJoin;
+    } @finally {
+        discardMovie(joined);
+    }
+}
+
 // User-initiated UI. Only the system save panel and the status menu touch
 // AppKit. The controller remains busy until the encoder and file are closed.
 API_AVAILABLE(macos(15.0))
 @interface EaClipRecordMenu : NSObject <NSOpenSavePanelDelegate>
 - (void)chooseOutput:(uint32_t)displayID region:(MovieRegion)region;
 - (void)stop:(id)sender;
+- (void)togglePause:(id)sender;
+- (void)startPart;
 @end
 
 static EaClipRecordMenu *activeMenu API_AVAILABLE(macos(15.0));
@@ -513,12 +688,18 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     NSStatusItem *_indicator;
     NSMenuItem *_save;
     NSMenuItem *_cancel;
+    NSMenuItem *_pause;
     NSMenuItem *_showTools, *_hideTools;
     EaClipRecordOverlay *_overlay;
     NSTimer *_timer;
     EaClipMovie *_movie;
-    NSTimeInterval _startTime;
-    BOOL _starting, _stopping, _cancelled, _waitingForMic;
+    NSMutableArray<RSMoviePart *> *_parts;
+    NSURL *_target;
+    NSURL *_unconfirmed;
+    uint32_t _displayID;
+    MovieOptions _options;
+    NSTimeInterval _startTime, _elapsed;
+    BOOL _starting, _pausing, _paused, _stopping, _finishRequested, _cancelled, _waitingForMic;
 }
 
 - (void)complete:(int)status {
@@ -529,24 +710,34 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     _timer = nil;
     if (_indicator) [NSStatusBar.systemStatusBar removeStatusItem:_indicator];
     _indicator = nil;
-    NSURL *target = _movie.target;
-    NSURL *recovery = _movie.temporary;
+    NSMutableArray<NSURL *> *recovery = [NSMutableArray array];
+    if (status) {
+        for (RSMoviePart *p in _parts) {
+            if (status != MovieCleanup && status != MovieSavedCleanup) [recovery addObject:p.url];
+            else if ([NSFileManager.defaultManager fileExistsAtPath:p.url.path]) [recovery addObject:p.url];
+        }
+        if (_unconfirmed) [recovery addObject:_unconfirmed];
+        if (_movie.temporary && ![recovery containsObject:_movie.temporary] &&
+            [NSFileManager.defaultManager fileExistsAtPath:_movie.temporary.path])
+            [recovery addObject:_movie.temporary];
+    }
     _movie = nil;
     if (status) {
         NSAlert *alert = [NSAlert new];
         alert.messageText = @"EaClip 录屏";
         alert.informativeText = [NSString stringWithUTF8String:rustshot_movie_message(status)];
-        if (recovery && [NSFileManager.defaultManager fileExistsAtPath:recovery.path]) {
-            alert.informativeText = [alert.informativeText stringByAppendingFormat:@"\n\n可尝试恢复\n%@", recovery.path];
+        if (recovery.count) {
+            NSString *label = (status == MovieCleanup || status == MovieSavedCleanup) ?
+                @"请核对临时文件路径" : @"可尝试按以下顺序恢复片段";
+            alert.informativeText = [alert.informativeText stringByAppendingFormat:
+                @"\n\n%@\n%@",label,[[recovery valueForKey:@"path"] componentsJoinedByString:@"\n"]];
             [alert addButtonWithTitle:@"在访达中显示"];
             [alert addButtonWithTitle:@"关闭"];
             if ([alert runModal] == NSAlertFirstButtonReturn)
-                [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[recovery]];
+                [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:recovery];
         } else {
             [alert runModal];
         }
-    } else if (!_cancelled && target) {
-        [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[target]];
     }
     activeMenu = nil;
     atomic_store(&interactiveBusy, false);
@@ -563,11 +754,103 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
 }
 
 - (void)showTools:(id)sender {
-    if (!_starting && !_stopping) [_overlay showControls];
+    if (!_starting && !_stopping && !_pausing && !_paused) [_overlay showControls];
 }
 
 - (void)hideTools:(id)sender {
     [_overlay deactivate];
+}
+
+- (void)finalizeSession {
+    if (_stopping) return;
+    _stopping = YES;
+    _pause.enabled = _cancel.enabled = _save.enabled = NO;
+    _indicator.button.title = _cancelled ? @"正在取消录屏…" : @"正在保存录屏…";
+    NSArray<RSMoviePart *> *parts = [_parts copy];
+    NSURL *target = _target;
+    BOOL cancel = _cancelled;
+    BOOL unconfirmed = _unconfirmed != nil;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            int status = MovieOK;
+            struct stat output = {0};
+            if (cancel) {
+                if (!discardParts(parts) || unconfirmed) status = MovieCleanup;
+            } else {
+                status = saveParts(parts, target, &output);
+                if (!status && unconfirmed) status = MovieSavedCleanup;
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!cancel && (!status || status == MovieSavedCleanup)) {
+                    rustshot_gallery_saved_if_current(target,output.st_dev,output.st_ino);
+                    [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[target]];
+                }
+                [self complete:status];
+            });
+        }
+    });
+}
+
+- (void)displayPaused {
+    _paused = YES;
+    _save.enabled = _cancel.enabled = _pause.enabled = YES;
+    _pause.title = @"继续录屏";
+    unsigned seconds = (unsigned)_elapsed;
+    _indicator.button.title = [NSString stringWithFormat:@"Ⅱ %02u:%02u", seconds/60, seconds%60];
+}
+
+// Executed only once per capture. A stop or quit requested while the writer
+// closes must wait for its trailer, then save all the completed segments.
+- (void)sealPartDiscarding:(BOOL)discard {
+    _pausing = YES;
+    _pause.enabled = _showTools.enabled = _hideTools.enabled = NO;
+    [_overlay deactivate];
+    [_timer invalidate];
+    _timer = nil;
+    if (!_finishRequested) _indicator.button.title = @"正在暂停…";
+    EaClipMovie *movie = _movie;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            int status;
+            RSMoviePart *part = nil;
+            @try {
+                status = [movie seal:discard];
+                if (!status && !discard) {
+                    part = [[RSMoviePart alloc] initWithSealedURL:movie.temporary];
+                    if (!part) status = MovieInvalid;
+                }
+            } @catch (NSException *exception) {
+                status = MovieFailed;
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self->_pausing = NO;
+                if (self->_cancelled || discard) {
+                    if (discard ? status != MovieOK :
+                        !(part && part.unchanged && discardMovie(movie.temporary)))
+                        self->_unconfirmed = movie.temporary;
+                } else if (status) {
+                    [self complete:status];
+                    return;
+                } else {
+                    [self->_parts addObject:part];
+                    self->_elapsed += CMTimeGetSeconds(part.duration);
+                }
+                self->_movie = nil;
+                if (self->_finishRequested) [self finalizeSession];
+                else [self displayPaused];
+            });
+        }
+    });
+}
+
+- (void)togglePause:(id)sender {
+    if (_stopping || _starting || _pausing || _finishRequested || !_pause.enabled) return;
+    if (_paused) {
+        if (_overlay && ![_overlay matchesDisplay]) { [self stop:nil]; return; }
+        [self startPart];
+    } else if ([_movie running]) {
+        [self sealPartDiscarding:NO];
+    }
 }
 
 - (void)stop:(id)sender {
@@ -583,28 +866,18 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
         [_panel cancel:nil];
         return;
     }
-    if (_stopping || !_movie) return;
-    _cancel.enabled = _save.enabled = NO;
-    _showTools.enabled = _hideTools.enabled = NO;
-    [_overlay deactivate];
-    [_timer invalidate];
-    _timer = nil;
+    if (_stopping || _finishRequested || !_target) return;
+    _finishRequested = YES;
+    _pause.enabled = _cancel.enabled = _save.enabled = NO;
+    _indicator.button.title = _cancelled ? @"正在取消录屏…" : @"正在保存录屏…";
+    if (_pausing) return;
     if (_starting) {
-        _cancelled = YES;
+        if (!_parts.count) _cancelled = YES;
         [_movie cancelStartup];
-        _indicator.button.title = @"正在取消录屏…";
         return;
     }
-    _stopping = YES;
-    _indicator.button.title = _cancelled ? @"正在取消录屏…" : @"正在保存录屏…";
-    BOOL cancel = _cancelled;
-    EaClipMovie *movie = _movie;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        @autoreleasepool {
-            int status = finishMovie(movie, cancel);
-            dispatch_async(dispatch_get_main_queue(), ^{ [self complete:status]; });
-        }
-    });
+    if (_paused) [self finalizeSession];
+    else [self sealPartDiscarding:_cancelled];
 }
 
 - (void)refresh {
@@ -612,7 +885,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
         [self stop:nil];
         return;
     }
-    unsigned seconds = (unsigned)(NSProcessInfo.processInfo.systemUptime - _startTime);
+    unsigned seconds = (unsigned)(_elapsed + NSProcessInfo.processInfo.systemUptime - _startTime);
     _indicator.button.title = [NSString stringWithFormat:@"● %02u:%02u", seconds / 60, seconds % 60];
 }
 
@@ -638,6 +911,9 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     _indicator.button.toolTip = options.microphone ? @"EaClip 录屏 · 麦克风已启用" : @"EaClip 录屏";
     NSMenu *menu = [NSMenu new];
     menu.autoenablesItems = NO;
+    _pause = [menu addItemWithTitle:@"暂停录屏" action:@selector(togglePause:) keyEquivalent:@""];
+    _pause.target = self;
+    _pause.enabled = NO;
     _save = [menu addItemWithTitle:@"停止并保存" action:@selector(stop:) keyEquivalent:@""];
     _cancel = [menu addItemWithTitle:@"取消并丢弃录屏" action:@selector(cancel:) keyEquivalent:@""];
     _cancel.target = _save.target = self;
@@ -650,20 +926,46 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
         _showTools.enabled = _hideTools.enabled = NO;
     }
     _indicator.menu = menu;
+    _options = options;
+    _displayID = displayID;
+    _parts = [NSMutableArray array];
+    _target = target;
+    [self startPart];
+}
+
+- (void)startPart {
     _starting = YES;
+    _paused = NO;
+    _pause.enabled = NO;
+    _indicator.button.title = _parts.count ? @"正在继续录屏…" : @"正在准备录屏…";
+    MovieOptions options = _options;
+    uint32_t displayID = _displayID;
     _movie = [EaClipMovie new];
-    _movie.target = target;
+    _movie.target = _target;
     EaClipMovie *movie = _movie;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             int result = startMovie(movie, displayID, options);
             dispatch_async(dispatch_get_main_queue(), ^{
                 self->_starting = NO;
-                if (result) {
-                    [self complete:self->_cancelled ? MovieOK : result];
-                } else if (self->_cancelled) {
-                    [self stop:nil];
+                if (self->_finishRequested) {
+                    if (!result) [self sealPartDiscarding:YES];
+                    else [self finalizeSession];
+                } else if (result && self->_parts.count) {
+                    // The previous recording is still usable when a device
+                    // disappears, the microphone is denied, or resume fails.
+                    self->_movie = nil;
+                    [self displayPaused];
+                    NSAlert *alert = [NSAlert new];
+                    alert.messageText = @"无法继续录屏，已录内容仍可保存";
+                    alert.informativeText = [NSString stringWithUTF8String:rustshot_movie_message(result)];
+                    [alert runModal];
+                } else if (result) {
+                    [self complete:result];
                 } else {
+                    self->_options.expectedPixels = movie.capturedPixels;
+                    self->_pause.enabled = YES;
+                    self->_pause.title = @"暂停录屏";
                     self->_save.enabled = YES;
                     self->_showTools.enabled = self->_hideTools.enabled = YES;
                     [self->_overlay showControls];
@@ -836,6 +1138,18 @@ int rustshot_movie_interactive(bool start, uint32_t displayID) {
     return interactiveMovie(start, displayID, (MovieRegion){0});
 }
 
+int rustshot_movie_toggle_pause(void) {
+    @autoreleasepool {
+        if (@available(macOS 15.0, *)) {
+            if (!NSThread.isMainThread) return MovieThread;
+            if (!activeMenu) return MovieIdle;
+            [activeMenu togglePause:nil];
+            return MovieOK;
+        }
+        return MovieUnsupported;
+    }
+}
+
 int rustshot_movie_region(uint32_t displayID, CGRect selectionPixels, CGSize imagePixels) {
     return interactiveMovie(true, displayID, (MovieRegion){true, selectionPixels, imagePixels});
 }
@@ -913,15 +1227,55 @@ int rustshot_movie_config_test(void) {
             if (configureStream(config, options, points, 2) || config.width != 200 ||
                 config.height != 100 || !CGRectEqualToRect(config.sourceRect, CGRectMake(1.5, 2.5, 100.5, 50.5)))
                 return 7;
+            options.region.enabled = NO;
+            options.expectedPixels = CGSizeMake(2880,1800);
+            if (configureStream(config, options, points, 1) != MovieRegionInvalid ||
+                configureStream(config, options, points, 2)) return 8;
             return 0;
         }
         return -1;
     }
 }
 
+static NSURL *movieTestFolder(void) {
+    char path[PATH_MAX];
+    if (!realpath(NSTemporaryDirectory().fileSystemRepresentation, path)) return nil;
+    NSURL *tmp = [NSURL fileURLWithFileSystemRepresentation:path isDirectory:YES relativeToURL:nil];
+    NSURL *base = [tmp URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
+    if (![NSFileManager.defaultManager createDirectoryAtURL:base withIntermediateDirectories:NO
+        attributes:@{NSFilePosixPermissions: @(0700)} error:NULL]) return nil;
+    return base;
+}
+
+// One video frame worth of silent 48 kHz PCM for the isolated pause test.
+static BOOL writeSilence(AVAssetWriterInput *audio, int index) {
+    AudioStreamBasicDescription pcm = {
+        .mSampleRate = 48000, .mFormatID = kAudioFormatLinearPCM,
+        .mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
+        .mFramesPerPacket = 1, .mBytesPerPacket = 2, .mBytesPerFrame = 2,
+        .mChannelsPerFrame = 1, .mBitsPerChannel = 16
+    };
+    CMAudioFormatDescriptionRef format = NULL;
+    CMBlockBufferRef data = NULL;
+    CMSampleBufferRef buffer = NULL;
+    BOOL ok = NO;
+    if (!CMAudioFormatDescriptionCreate(NULL,&pcm,0,NULL,0,NULL,NULL,&format) &&
+        !CMBlockBufferCreateWithMemoryBlock(NULL,NULL,3200,NULL,NULL,0,3200,0,&data) &&
+        !CMBlockBufferFillDataBytes(0,data,0,3200) &&
+        !CMAudioSampleBufferCreateReadyWithPacketDescriptions(NULL,data,format,1600,
+                CMTimeMake(index*1600,48000),NULL,&buffer)) {
+        for (int i=0; i<200 && !audio.readyForMoreMediaData; ++i) usleep(10000);
+        ok = audio.readyForMoreMediaData && [audio appendSampleBuffer:buffer];
+    }
+    if (buffer) CFRelease(buffer);
+    if (data) CFRelease(data);
+    if (format) CFRelease(format);
+    return ok;
+}
+
 // A full second of generated frames exercises delayed H.264 encoders too.
 // No display, microphone, screen permission or user's files are involved.
-static int writeSyntheticMovie(NSURL *url) {
+static int writeSyntheticMovie(NSURL *url, BOOL silentTrack) {
     AVAssetWriter *writer = [[AVAssetWriter alloc] initWithURL:url
                                                      fileType:AVFileTypeMPEG4 error:NULL];
     NSDictionary *settings = @{ AVVideoCodecKey: AVVideoCodecTypeH264,
@@ -934,6 +1288,14 @@ static int writeSyntheticMovie(NSURL *url) {
                                                                   sourcePixelBufferAttributes:nil];
     if (![writer canAddInput:input]) return MovieCodec;
     [writer addInput:input];
+    AVAssetWriterInput *audio = nil;
+    if (silentTrack) {
+        audio = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio
+            outputSettings:@{AVFormatIDKey:@(kAudioFormatMPEG4AAC),AVSampleRateKey:@48000,
+                             AVNumberOfChannelsKey:@1,AVEncoderBitRateKey:@64000}];
+        if (![writer canAddInput:audio]) return MovieCodec;
+        [writer addInput:audio];
+    }
     if (![writer startWriting]) return MovieCodec;
     [writer startSessionAtSourceTime:kCMTimeZero];
     for (int frame = 0; frame < 30; ++frame) {
@@ -953,13 +1315,14 @@ static int writeSyntheticMovie(NSURL *url) {
         BOOL ok = input.readyForMoreMediaData &&
             [adaptor appendPixelBuffer:pixels withPresentationTime:CMTimeMake(frame, 30)];
         CVPixelBufferRelease(pixels);
-        if (!ok) {
+        if (!ok || (audio && !writeSilence(audio,frame))) {
             [writer cancelWriting];
             return MovieFailed;
         }
     }
     [writer endSessionAtSourceTime:CMTimeMake(30, 30)];
     [input markAsFinished];
+    [audio markAsFinished];
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     [writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
     if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)))
@@ -967,18 +1330,110 @@ static int writeSyntheticMovie(NSURL *url) {
     return writer.status == AVAssetWriterStatusCompleted ? MovieOK : MovieFailed;
 }
 
+static BOOL continuousSamples(AVURLAsset *asset, AVMediaType type) {
+    NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:type];
+    if (tracks.count != 1) return NO;
+    AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:NULL];
+    AVAssetReaderTrackOutput *out = [AVAssetReaderTrackOutput
+        assetReaderTrackOutputWithTrack:tracks.firstObject outputSettings:nil];
+    if (![reader canAddOutput:out]) return NO;
+    [reader addOutput:out];
+    if (![reader startReading]) return NO;
+    double previous = 0, lastStart = -1;
+    BOOL continuous = YES;
+    for (;;) {
+        CMSampleBufferRef sample = [out copyNextSampleBuffer];
+        if (!sample) break;
+        double time = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample));
+        double duration = CMTimeGetSeconds(CMSampleBufferGetDuration(sample));
+        if (!isfinite(time) || !isfinite(duration) || duration <= 0 ||
+            time + .001 < lastStart || time - previous > .10) continuous = NO;
+        lastStart = time;
+        previous = MAX(previous,time + duration);
+        CFRelease(sample);
+    }
+    return continuous && previous > 1.9 && previous < 2.1 && reader.status == AVAssetReaderStatusCompleted;
+}
+
+// Real H.264 + AAC clips, sealed and joined using the same worker paths as
+// pause/resume. No stream, general pasteboard, microphone, screen or gallery.
+int rustshot_movie_pause_test(void) {
+    @autoreleasepool {
+        if (@available(macOS 15.0, *)) {
+            NSURL *base = movieTestFolder();
+            if (!base) return 1;
+            NSURL *target = [base URLByAppendingPathComponent:@"joined.mp4"];
+            NSMutableArray<RSMoviePart *> *parts = [NSMutableArray array];
+            NSURL *pending = nil;
+            @try {
+                for (int i=0; i<2; ++i) {
+                    if (stageMovie(target,&pending)) return 2;
+                    if (writeSyntheticMovie(pending,YES)) return 3;
+                    EaClipMovie *movie = [EaClipMovie new];
+                    movie.target = target;
+                    movie.temporary = pending;
+                    [movie recordingOutputDidFinishRecording:nil];
+                    if ([movie seal:NO]) return 4;
+                    RSMoviePart *part = [[RSMoviePart alloc] initWithSealedURL:pending];
+                    if (!part || !part.unchanged) return 5;
+                    [parts addObject:part];
+                    pending = nil;
+                }
+                // A destination collision cannot discard the captured parts.
+                NSData *existing = [@"keep" dataUsingEncoding:NSUTF8StringEncoding];
+                if (![existing writeToURL:target options:NSDataWritingWithoutOverwriting error:NULL]) return 6;
+                if (saveParts(parts,target,NULL) != MovieExists || !parts[0].unchanged || !parts[1].unchanged ||
+                    ![[NSData dataWithContentsOfURL:target] isEqual:existing]) return 7;
+                struct stat output, actual;
+                if (unlink(target.fileSystemRepresentation) || saveParts(parts,target,&output)) return 8;
+                if (!movieIdentity(target,&actual) || output.st_ino != actual.st_ino ||
+                    output.st_dev != actual.st_dev) return 19;
+                AVURLAsset *joined = [AVURLAsset URLAssetWithURL:target options:nil];
+                if (!continuousSamples(joined,AVMediaTypeVideo)) return 9;
+                if (!continuousSamples(joined,AVMediaTypeAudio)) return 10;
+                if (parts[0].unchanged || parts[1].unchanged) return 11;
+                // Simulate stopping from a paused state with just one segment.
+                NSURL *single = [base URLByAppendingPathComponent:@"single.mp4"];
+                if (stageMovie(single,&pending) ||
+                    ![NSFileManager.defaultManager copyItemAtURL:target toURL:pending error:NULL]) return 12;
+                RSMoviePart *part = [[RSMoviePart alloc] initWithSealedURL:pending];
+                if (!part || saveParts(@[part],single,NULL)) return 13;
+                pending = nil;
+                BOOL valid = hasVideo(single);
+                unlink(single.fileSystemRepresentation);
+                if (!valid) return 14;
+                // Explicit discard removes only the session's own part.
+                if (stageMovie(single,&pending) ||
+                    ![NSFileManager.defaultManager copyItemAtURL:target toURL:pending error:NULL]) return 15;
+                RSMoviePart *cancelled = [[RSMoviePart alloc] initWithSealedURL:pending];
+                if (!cancelled) return 16;
+                if (!discardParts(@[cancelled])) return 20;
+                if (cancelled.unchanged || !hasVideo(target)) return 17;
+                pending = nil;
+                return 0;
+            } @catch (NSException *exception) {
+                return 18;
+            } @finally {
+                discardMovie(pending);
+                discardParts(parts);
+                unlink(target.fileSystemRepresentation);
+                rmdir(base.fileSystemRepresentation);
+            }
+        }
+        return -1;
+    }
+}
+
 int rustshot_movie_isolated_test(void) {
     @autoreleasepool {
-        NSURL *base = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES]
-                            URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
-        if (![NSFileManager.defaultManager createDirectoryAtURL:base withIntermediateDirectories:NO
-            attributes:@{NSFilePosixPermissions: @(0700)} error:NULL]) return MoviePath;
+        NSURL *base = movieTestFolder();
+        if (!base) return MoviePath;
         NSURL *target = [base URLByAppendingPathComponent:@"sample.mp4"];
         NSURL *temporary = nil;
         @try {
             int status = stageMovie(target, &temporary);
             if (status) return status;
-            status = writeSyntheticMovie(temporary);
+            status = writeSyntheticMovie(temporary, NO);
             if (status) return status;
             if (!hasVideo(temporary)) return MovieInvalid;
 
@@ -986,12 +1441,12 @@ int rustshot_movie_isolated_test(void) {
             NSData *original = [@"original" dataUsingEncoding:NSUTF8StringEncoding];
             if (![original writeToURL:target options:NSDataWritingWithoutOverwriting error:NULL])
                 return MoviePath;
-            if (publishMovie(temporary, target) != MoviePublish ||
+            if (publishMovie(temporary, target, NULL) != MoviePublish ||
                 ![[NSData dataWithContentsOfURL:target] isEqualToData:original]) return MovieExists;
             NSURL *unused;
             if (stageMovie(target, &unused) != MovieExists) return MovieExists;
             if (unlink(target.fileSystemRepresentation)) return MoviePath;
-            if (publishMovie(temporary, target)) return MoviePublish;
+            if (publishMovie(temporary, target, NULL)) return MoviePublish;
             temporary = nil;
             if (!hasVideo(target)) return MovieInvalid;
             return MovieOK;

@@ -20,9 +20,12 @@ unsafe extern "C" {
     fn rustshot_movie_running(handle: *mut c_void) -> bool;
     fn rustshot_movie_finish(handle: *mut c_void, cancel: bool, detached: bool) -> i32;
     fn rustshot_movie_interactive(start: bool, display: u32) -> i32;
+    fn rustshot_movie_toggle_pause() -> i32;
     fn rustshot_movie_busy() -> bool;
     #[cfg(test)]
     fn rustshot_movie_isolated_test() -> i32;
+    #[cfg(test)]
+    fn rustshot_movie_pause_test() -> i32;
     #[cfg(test)]
     fn rustshot_movie_config_test() -> i32;
     #[cfg(test)]
@@ -64,6 +67,11 @@ pub fn start_interactive(display_id: u32) -> Result<(), RecordError> {
 /// Asynchronously stop and save, or dismiss a pending recording setup.
 pub fn stop_interactive() -> Result<(), RecordError> {
     check(unsafe { rustshot_movie_interactive(false, 0) })
+}
+
+/// Pause by closing the live stream, or resume with the same display and options.
+pub fn toggle_pause_interactive() -> Result<(), RecordError> {
+    check(unsafe { rustshot_movie_toggle_pause() })
 }
 
 /// Includes the save panel, startup and finalization. Keep the application
@@ -158,6 +166,11 @@ mod tests {
         if let Err(error) = check(unsafe { rustshot_movie_isolated_test() }) {
             panic!("isolated AVFoundation recording test failed: {error} ({error:?})");
         }
+    }
+
+    #[test]
+    fn paused_segments_join_without_a_gap_and_keep_the_audio_track() {
+        assert_eq!(unsafe { rustshot_movie_pause_test() }, 0);
     }
 
     #[test]

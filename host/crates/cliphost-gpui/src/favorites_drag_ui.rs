@@ -7,6 +7,8 @@ pub(super) struct FavoriteDragUi {
     selected: HashSet<OccurrencePath>,
     anchor: Option<OccurrencePath>,
     source: Option<ContentDrag>,
+    #[cfg(target_os = "macos")]
+    pub(super) history_handoff: Option<String>,
     target: Option<(OccurrencePath, DropTarget)>,
     candidate: Option<(OccurrencePath, DropTarget)>,
     hover: Option<OccurrencePath>,
@@ -200,7 +202,7 @@ impl NativeFavoritesView {
         self.drag_ui.suppress_release || self.drag_ui.active()
     }
 
-    pub(super) fn maintain_content_drag(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn maintain_content_drag(&mut self, cx: &mut Context<Self>) {
         self.settle_drag_navigation(cx);
         if self
             .drag_ui
@@ -274,7 +276,14 @@ impl NativeFavoritesView {
         // native OLE could append into the parent beneath an invalid row.
         favorite_drag::clear_target(window);
         self.drag_ui.offer = None;
-        if let Some((path, target)) = &self.drag_ui.target {
+        // On macOS Option may change while the pointer is stationary. Keep
+        // the hit occurrence for revalidation on mouse-up, including a row
+        // currently rejected as a move but valid as a copy next to itself.
+        #[cfg(target_os = "macos")]
+        let offered = &self.drag_ui.candidate;
+        #[cfg(not(target_os = "macos"))]
+        let offered = &self.drag_ui.target;
+        if let Some((path, target)) = offered {
             favorite_drag::offer_target(drag, target, bounds, window, self.host.clone());
             self.drag_ui.offer = Some(ContentOffer {
                 operation_id: drag.operation_id.clone(),
@@ -625,7 +634,32 @@ impl NativeFavoritesView {
         )
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn accept_history_handoff(&mut self, drag: &ContentDrag) {
+        self.drag_ui.history_handoff = Some(drag.operation_id.clone());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_drag_blocked(&self, cx: &gpui::App) -> bool {
+        self.blocks_external_navigation() || self.display_panel || self.menu_lease.is_some()
+            || self.native_dragging || self.is_composing(cx)
+            || self.list_scrollbar.is_dragging() || self.sidebar_scrollbar.is_dragging()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_accepts_drag(&self, drag: &ContentDrag) -> bool {
+        drag.matches_favorites(self.generation, self.native_session, &self.tree.drag_revision,
+            self.drag_ui.history_handoff.as_deref())
+    }
+
     pub(super) fn begin_content_drag(&mut self, drag: &ContentDrag, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if self.macos_drag_blocked(cx) || !self.macos_accepts_drag(drag)
+            || !(1..=500).contains(&drag.item_ids.len())
+        {
+            drag.cancel();
+            return;
+        }
         if !self.active
             || self.busy
             || self.loading
@@ -664,6 +698,10 @@ impl NativeFavoritesView {
     }
 
     fn accepts_content_target(&self, drag: &ContentDrag, target: &DropTarget, copy: bool) -> bool {
+        #[cfg(target_os = "macos")]
+        if !self.macos_accepts_drag(drag) {
+            return false;
+        }
         if !drag.active() || !self.active || self.busy || self.loading || self.dialog.is_some() {
             return false;
         }
@@ -726,6 +764,10 @@ impl NativeFavoritesView {
         copy: bool,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(target_os = "macos")]
+        if self.macos_drag_blocked(cx) || !self.macos_accepts_drag(drag) {
+            return;
+        }
         self.drag_ui.candidate = target.clone().map(|t| (path.clone(), t));
         let navigate = !sidebar
             && !self.memory.layout.is_tree()
@@ -782,6 +824,10 @@ impl NativeFavoritesView {
                     if !source.active() || this.drag_ui.hover.as_ref() != Some(&path) {
                         return;
                     }
+                    #[cfg(target_os = "macos")]
+                    if !cx.has_active_drag() || this.macos_drag_blocked(cx) || !this.macos_accepts_drag(&source) {
+                        return;
+                    }
                     if navigate {
                         this.navigate_during_drag(path.clone(), source.clone(), cx);
                     } else if sidebar {
@@ -825,8 +871,17 @@ impl NativeFavoritesView {
         let Some((_, target)) = self.drag_ui.candidate.clone().filter(|(p, _)| p == path) else {
             return;
         };
-        if !self.accepts_content_target(drag, &target, window.modifiers().control) || !drag.claim()
+        #[cfg(target_os = "macos")]
+        if self.macos_drag_blocked(cx) || !drag.macos_current(&self.host, window)
+            || !self.drag_ui.offer.as_ref().is_some_and(|offer| {
+                offer.is_current(&drag.operation_id, self.generation, self.native_session)
+                    && offer.destination == favorite_drag::destination_path(path, &target)
+            })
         {
+            return;
+        }
+        let modifier = favorite_drag::copy_requested(&window.modifiers());
+        if !self.accepts_content_target(drag, &target, modifier) || !drag.claim() {
             return;
         }
         let accepted = match crate::native_interactions::accept_content_write() {
@@ -837,8 +892,8 @@ impl NativeFavoritesView {
                 return;
             }
         };
-        let copy = window.modifiers().control || matches!(drag.source, DragSource::History { .. });
-        let request = drag.request(&target, window.modifiers().control);
+        let copy = modifier || matches!(drag.source, DragSource::History { .. });
+        let request = drag.request(&target, modifier);
         self.drag_ui.placement_only = if copy {
             HashSet::new()
         } else {

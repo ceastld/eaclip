@@ -2,6 +2,14 @@ use super::*;
 
 fn fixture() -> (tempfile::TempDir, HostState) {
     crate::clipboard::force_headless(true);
+    // Mac file admission checks every component, including the system /var alias.
+    #[cfg(target_os = "macos")]
+    let dir = {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap().join(".tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        tempfile::tempdir_in(root).unwrap()
+    };
+    #[cfg(not(target_os = "macos"))]
     let dir = tempfile::tempdir().unwrap();
     let host = HostState::open(
         AppPaths::from_data_root(dir.path().join("BetterClipTauri")),
@@ -173,7 +181,11 @@ fn favorite_drag_copy_isolated_subgraph_retains_internal_sharing_and_assets() {
     let root = folder(&host, "Root", None);
     let left = folder(&host, "Left", Some(&root));
     let right = folder(&host, "Right", Some(&root));
-    let source_image = dir.path().join("source.png");
+    let source_image = if cfg!(target_os = "macos") {
+        host.inner.lock().paths.image_library.join("source.png")
+    } else {
+        dir.path().join("source.png")
+    };
     std::fs::write(&source_image, b"exact-image-fixture").unwrap();
     let mut image = FavorRecord::from_clip(&ClipRecord::new_text("image", ""), Some(left.clone()));
     image.kind = ClipKind::ImageClipItem;
@@ -395,6 +407,106 @@ fn favorite_drag_copy_before_or_after_itself_creates_adjacent_independent_item()
 }
 
 #[test]
+fn macos_drag_assets_require_a_managed_image_directory_boundary() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let library = root.join("Image");
+    let local = library.join("Temp").join("photo.png");
+    assert_eq!(macos_drag_asset_path(local.to_str().unwrap(), &library).unwrap(), local);
+    assert_eq!(macos_drag_asset_path("Temp/photo.png", &library).unwrap(), local);
+    for path in [
+        root.join("Image-other").join("photo.png"),
+        root.join("Configs").join("photo.png"),
+        library.join("..").join("photo.png"),
+        library.clone(),
+    ] {
+        assert!(macos_drag_asset_path(path.to_str().unwrap(), &library).is_err());
+    }
+    assert!(macos_drag_asset_path("../photo.png", &library).is_err());
+    assert!(macos_drag_asset_path("https://example.invalid/photo.png", &library).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_favorite_drag_checks_history_hash_and_keeps_the_owned_copy_independent() {
+    let (_dir, host) = fixture();
+    let from = folder(&host, "From", None);
+    let to = folder(&host, "To", None);
+    let paths = host.inner.lock().paths.clone();
+    let source = paths.image_temp.join("synthetic.png");
+    image::RgbaImage::from_pixel(2, 1, image::Rgba([10, 20, 30, 255])).save(&source).unwrap();
+    let bytes = std::fs::read(&source).unwrap();
+    let mut clip = ClipRecord::new_text("", "");
+    clip.kind = ClipKind::ImageClipItem;
+    clip.image_path = Some(source.to_str().unwrap().into());
+    clip.content_hash = crate::model::sha256_hex(&bytes);
+    host.store().lock().insert_clip(&clip, true).unwrap();
+    let mut params = request(&host, None, &[&clip.id], Some(&from), None, "into", false);
+    params["sourceKind"] = json!("history");
+    std::fs::write(&source, b"changed").unwrap();
+    assert!(host.favorite_drag_apply(&params).is_err());
+    assert!(children(&host, &from).is_empty());
+    std::fs::write(&source, &bytes).unwrap();
+    let saved = host.favorite_drag_apply(&params).unwrap();
+    let id = saved["selectedIds"][0].as_str().unwrap();
+    std::fs::remove_file(&source).unwrap();
+    let first = item(&host, id).image_path.unwrap();
+    assert_eq!(Path::new(&first).parent(), Some(paths.image_library.as_path()));
+    assert_eq!(std::fs::read(&first).unwrap(), bytes);
+    let copy = host.favorite_drag_apply(&request(
+        &host, Some(&from), &[id], Some(&to), None, "into", true,
+    )).unwrap();
+    let second = item(&host, copy["selectedIds"][0].as_str().unwrap()).image_path.unwrap();
+    assert_ne!(first, second);
+    assert_eq!(std::fs::read(second).unwrap(), bytes);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_favorite_drag_rich_images_reject_links_cloud_and_external_files() {
+    use crate::im_rich::{collect_image_paths, parse_segments, qq_image_envelope, ImRichOrigin};
+    use std::{fs, os::unix::fs::symlink};
+    let (dir, host) = fixture();
+    let paths = host.inner.lock().paths.clone();
+    let library = &paths.image_library;
+    let source = paths.image_temp.join("local fixture.png");
+    fs::write(&source, b"attachment").unwrap();
+    let mut clip = ClipRecord::new_text("message", "QQ.exe");
+    clip.kind = ClipKind::QQRichTextItem;
+    clip.qq_rich_text = Some(qq_image_envelope(url::Url::from_file_path(&source).unwrap().as_str()));
+    let mut record = FavorRecord::from_clip(&clip, None);
+    let mut assets = PreparedAssets::new(false);
+    retain_assets(&mut record, library, &mut assets, None).unwrap();
+    let segments = parse_segments(record.qq_rich_text.as_deref().unwrap(), ImRichOrigin::Qq);
+    let copies = collect_image_paths(&segments);
+    assert_eq!(copies.len(), 1);
+    assert_eq!(Path::new(&copies[0]).parent(), Some(library.as_path()));
+    assert_eq!(fs::read(&copies[0]).unwrap(), b"attachment");
+
+    let external = dir.path().join("external.png");
+    fs::write(&external, b"outside").unwrap();
+    let external_url = url::Url::from_file_path(&external).unwrap();
+    assert!(macos_drag_asset_path(external_url.as_str(), library).is_err());
+    let alias = library.join("hard-linked.png");
+    fs::hard_link(&external, &alias).unwrap();
+    let link = library.join("linked.png");
+    symlink(&source, &link).unwrap();
+    let linked_dir = library.join("linked-folder");
+    symlink(&paths.image_temp, &linked_dir).unwrap();
+    let cloud = library.join("CloudStorage");
+    fs::create_dir(&cloud).unwrap();
+    let cloud_file = cloud.join("cloud.png");
+    fs::write(&cloud_file, b"fixture only").unwrap();
+    for blocked in [external, alias, link, linked_dir.join("local fixture.png"), cloud_file] {
+        let mut record = FavorRecord::from_clip(&clip, None);
+        record.qq_rich_text = Some(qq_image_envelope(blocked.to_str().unwrap()));
+        assert!(retain_assets(&mut record, library, &mut assets, None).is_err());
+    }
+    assert_eq!(assets.paths.len(), 1);
+    drop(assets);
+    assert!(!Path::new(&copies[0]).exists());
+}
+
+#[test]
 fn favorite_drag_history_preserves_original_html_and_history() {
     let (_dir, host) = fixture();
     let root = folder(&host, "Root", None);
@@ -537,9 +649,14 @@ fn favorite_drag_missing_image_rejects_entire_copy_and_removes_prepared_assets()
     let target = folder(&host, "Target", None);
     let a = text(&host, "a", &root);
     let b = text(&host, "b", &root);
-    let source = dir.path().join("image.png");
+    let images = if cfg!(target_os = "macos") {
+        host.inner.lock().paths.image_library.clone()
+    } else {
+        dir.path().to_path_buf()
+    };
+    let source = images.join("image.png");
     std::fs::write(&source, b"image").unwrap();
-    for (id, path) in [(&a, source), (&b, dir.path().join("missing.png"))] {
+    for (id, path) in [(&a, source), (&b, images.join("missing.png"))] {
         let mut row = item(&host, id);
         row.kind = ClipKind::ImageClipItem;
         row.image_path = Some(path.to_string_lossy().into_owned());
