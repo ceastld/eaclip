@@ -846,6 +846,7 @@ static int rseFillColor(RSEFillJob *job, uint32_t *rgb) {
 @property(strong) id opaqueSource;
 @property(strong) RSEFillJob *fillJob;
 @property(strong) RSEStitchBase *stitchJob, *stitchBase;
+@property BOOL rendering, renderCancelled;
 @property(strong) NSButton *stitchButton;
 @property(copy) NSArray<RSEMark *> *marks, *picks, *preview, *copiedMarks;
 @property(strong) RSWatermark *watermark;
@@ -1237,6 +1238,8 @@ static BOOL rseCopyString(NSString *text) {
             button.toolTip = self.stitchBase ? @"保留成品并返回原图 ⌘J" : @"在拼接成品上继续标注 ⌘J";
         }
         if (i == RSECancel && self.stitchJob) button.enabled = !self.stitchJob.cancelled;
+        if (i == RSECancel && self.rendering && !self.saving)
+            button.enabled = !self.renderCancelled;
         if (i == RSECancel) button.toolTip = self.stitchJob ? @"取消拼接 Esc" :
             (self.stitchBase && !draft ? @"返回原图 Esc" : @"取消 Esc");
         if (i == RSEQuickSave && rsqDirectory().length)
@@ -2205,6 +2208,14 @@ static BOOL rseCopyString(NSString *text) {
         });
     }];
 }
+- (BOOL)acceptRender {
+    self.rendering = NO;
+    if (!self.renderCancelled) return YES;
+    self.renderCancelled = self.working = NO;
+    [self refresh];
+    self.hint.stringValue = @"已取消输出，当前画面已保留";
+    return NO;
+}
 - (void)renderTool:(RSETool)tool quickDirectory:(NSString *)folder {
     int64_t version = -1;
     if (tool == RSECopy && rustshot_macos_clipboard_version(&version) != 0) {
@@ -2215,6 +2226,8 @@ static BOOL rseCopyString(NSString *text) {
     BOOL quick = tool == RSEQuickSave;
     BOOL apply = tool == RSEApplyPin;
     self.saving = quick;
+    self.rendering = YES;
+    self.renderCancelled = NO;
     if (quick) self.bar.hidden = self.hint.hidden = NO;
     self.working = YES;
     [self refresh];
@@ -2244,7 +2257,7 @@ static BOOL rseCopyString(NSString *text) {
             } @catch (NSException *e) {}
             dispatch_async(dispatch_get_main_queue(), ^{
                 RSECanvas *canvas = weak;
-                if (!canvas || !rseWindow || canvas.window != rseWindow) return;
+                if (!canvas || !rseWindow || canvas.window != rseWindow || ![canvas acceptRender]) return;
                 if (apply) {
                     // Closing while the worker renders cancels the operation.
                     // Once back on main, guard the commit against reentrant UI.
@@ -2347,6 +2360,15 @@ static BOOL rseCopyString(NSString *text) {
     }
     RSEWindow *owner = (RSEWindow *)self.window;
     if (tool == RSECancel && (self.stitchBase || owner.parked.hasResultEdits)) {
+        if (self.rendering) {
+            // Keep the worker reserved until its result arrives, but discard
+            // it before any copy, save dialog, pin writeback or OCR preview.
+            self.renderCancelled = YES;
+            self.bar.hidden = self.hint.hidden = NO;
+            [self refresh];
+            self.hint.stringValue = @"正在取消输出…";
+            return;
+        }
         if (self.working) return;
         if (self.editingDrag) { [self finishDrag:NO]; return; }
         if (self.draft || self.selecting) {
@@ -2400,10 +2422,16 @@ static BOOL rseCopyString(NSString *text) {
     if (tool == RSELocalFill && self.shape) { self.hint.stringValue = rseFillMessage(RSEFillShape); return; }
     if ((tool == RSEScroll || tool == RSEMovie) &&
         (!self.displayID || self.marks.count || self.shape || self.watermark)) return;
+    // Recognition exposes source pixels too. Copying its text closes the
+    // editor, so confirm before showing a potentially unredacted result.
+    BOOL recognize = tool == RSERecognize || tool == RSECode;
     BOOL exits = tool == RSECopy || tool == RSESave || tool == RSEQuickSave || tool == RSEPin ||
-        tool == RSEApplyPin || tool == RSEScroll || tool == RSEMovie;
+        tool == RSEApplyPin || tool == RSEScroll || tool == RSEMovie || recognize;
     if (exits && !confirmed && owner.parked.hasResultEdits) {
-        [self confirmStitch:@"当前操作只使用原图，不含成品上另加的遮盖和标注。成功后将关闭编辑器并丢弃成品的未保存修改。"
+        NSString *message = recognize ?
+            @"将识别原图，可能显示成品上已遮盖的内容。复制识别结果后将关闭编辑器并丢弃成品的未保存修改。" :
+            @"当前操作只使用原图，不含成品上另加的遮盖和标注。成功后将关闭编辑器并丢弃成品的未保存修改。";
+        [self confirmStitch:message
                     button:@"继续使用原图" then:^{ [self invoke:tool confirmed:YES]; }];
         return;
     }
@@ -3828,13 +3856,22 @@ static int rseSmokeStitch(id source) {
         [v invoke:RSECopy];
         [v invoke:RSECancel];
         if (v.prompts != 2 || v.command != RSESelect || window.contentView != v) return 156;
+        [v invoke:RSERecognize];
+        [v invoke:RSECode];
+        if (v.prompts != 4 || v.command != RSESelect || window.parked != out) return 163;
+        v.accept = YES;
+        [v invoke:RSERecognize];
+        if (v.prompts != 5 || v.command != RSERecognize) return 164;
+        [v invoke:RSECode];
+        if (v.prompts != 6 || v.command != RSECode) return 165;
+        v.accept = NO;
         [v invoke:RSEStitch];
         if (window.contentView != out || out.marks.firstObject != black || out.history.count != 1) return 157;
         [out invoke:RSEStitch];
         [v commit:rseEffectFixture(RSECover,NSMakePoint(40,20),NSMakePoint(50,30))];
         if ([v matchesStitch:job] || [v switchCanvas:out]) return 158;
         [v invoke:RSEStitch]; // decline replacement
-        if (v.prompts != 3 || v.working || window.parked != out) return 159;
+        if (v.prompts != 7 || v.working || window.parked != out) return 159;
         v.accept = YES;
         [v invoke:RSEStitch];
         if (!v.stitchJob || [v finishStitch:v.stitchJob image:nil] || window.parked != out) return 160;
@@ -3842,6 +3879,14 @@ static int rseSmokeStitch(id source) {
         if (![v matchesStitch:job]) return 161;
         [v invoke:RSEStitch];
         if (window.contentView != out || out.marks.firstObject != black || window.visible) return 162;
+        out.working = out.rendering = YES;
+        [out invoke:RSECancel];
+        if (!out.renderCancelled || !out.working || [out acceptRender] || out.working ||
+            window.contentView != out || window.parked != v) return 166;
+        [out invoke:RSEStitch];
+        v.working = v.rendering = YES;
+        if ([v windowShouldClose:window] || !v.renderCancelled || [v acceptRender] ||
+            window.contentView != v || window.parked != out || !out.hasResultEdits) return 167;
         return 0;
     } @finally {
         [window close];

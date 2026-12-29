@@ -94,6 +94,7 @@ mod native {
             capacity: usize,
         ) -> usize;
         fn ec_return_end(token: u64);
+        fn ec_return_error(token: u64, bytes: *const u8, len: usize);
         fn ec_return_stage(token: u64) -> i32;
         fn ec_return_activate(token: u64) -> bool;
         fn ec_return_take(token: u64) -> *mut c_void;
@@ -334,18 +335,20 @@ mod native {
                 Err(error) => Err(error),
             };
             let still_current = s.current();
+            // A denied activation or a changed board cancels the capability
+            // before delivering its error. Still explain an explicit attempt,
+            // without showing an old error in a newly opened list.
+            let same_invocation = s.offer.activation == host.native_clipboard_activation_stamp();
             s.end();
             match result {
                 Ok(()) if still_current && !host.hide_snapshot().is_pinned => {
                     host.hide_native_clipboard_if_current(s.offer.activation);
                 }
-                Err(error) if still_current => host.show_host_toast(
-                    &error,
-                    "warning",
-                    Some(tr("回贴未完成", "Paste Back Incomplete")),
-                    Some(5000),
-                    None,
-                ),
+                Err(error) if same_invocation => unsafe {
+                    let title = tr("回贴未完成", "Paste Back Incomplete");
+                    let message = format!("{title}\n{error}");
+                    ec_return_error(target.token, message.as_ptr(), message.len());
+                },
                 _ => {}
             }
             let _ = cx.update(|cx| cx.refresh_windows());
