@@ -13,6 +13,7 @@ use std::ffi::c_void;
 const MAX_SIDE: u32 = 32_768;
 const MAX_PIXELS: u64 = 40_000_000;
 const MAX_VERTICES: usize = 256;
+const MAX_LASSO_SAMPLES: usize = 2048;
 
 struct Shape {
     canvas: Rect,
@@ -226,6 +227,111 @@ fn step(
     })
 }
 
+// One whole freehand stroke, never a series of clicks: a near pass by
+// the start does not close it. Use the same host-clipped, physical pixel
+// coordinates and nonzero winding rule as the Windows lasso.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LassoPoint {
+    x: f64,
+    y: f64,
+}
+
+fn lasso(blank: &Shape, host: [f64; 4], raw: &[LassoPoint]) -> std::result::Result<Shape, i32> {
+    let [x, y, width, height] = host;
+    if blank.draft.mode != Mode::Polygon
+        || blank.count() != 0
+        || !(3..=MAX_LASSO_SAMPLES).contains(&raw.len())
+        || host
+            .iter()
+            .any(|v| !v.is_finite() || *v < 0. || v.fract() != 0.)
+        || width < 5.
+        || height < 5.
+        || x + width > f64::from(blank.canvas.width)
+        || y + height > f64::from(blank.canvas.height)
+    {
+        return Err(-1);
+    }
+    let mut draft = Draft::new(Mode::Polygon, None).map_err(|_| -1)?;
+    for &sample in raw {
+        if !(x..=x + width).contains(&sample.x) || !(y..=y + height).contains(&sample.y) {
+            return Err(-1);
+        }
+        let point = Point {
+            x: sample.x as f32,
+            y: sample.y as f32,
+        };
+        if draft
+            .vertices
+            .last()
+            .is_none_or(|p| p.distance(point) >= 0.5)
+        {
+            draft.vertices.push(point);
+        }
+    }
+    // Reject pathological scribbles before tessellation on the main thread.
+    // Bounding-box overlap is a conservative upper bound on intersections.
+    let points = &draft.vertices;
+    let mut budget = 8192_u32;
+    for (i, a) in points.iter().enumerate() {
+        let b = points[(i + 1) % points.len()];
+        for (j, c) in points.iter().enumerate().take(i.saturating_sub(1)) {
+            let d = points[j + 1];
+            if a.x.max(b.x) >= c.x.min(d.x)
+                && c.x.max(d.x) >= a.x.min(b.x)
+                && a.y.max(b.y) >= c.y.min(d.y)
+                && c.y.max(d.y) >= a.y.min(b.y)
+            {
+                budget = budget.checked_sub(1).ok_or(-2)?;
+            }
+        }
+    }
+    let (crop, mask) = draft.polygon(blank.canvas).map_err(|_| -1)?;
+    if u64::from(crop.height) * points.len() as u64 > 16_777_216 {
+        return Err(-2);
+    }
+    Ok(Shape {
+        canvas: blank.canvas,
+        draft,
+        mask: Some(mask),
+    })
+}
+
+#[no_mangle]
+unsafe extern "C" fn rustshot_shape_lasso(
+    state: *const c_void,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    points: *const LassoPoint,
+    count: usize,
+    out: *mut Info,
+) -> i32 {
+    if state.is_null()
+        || points.is_null()
+        || !points.is_aligned()
+        || out.is_null()
+        || !(3..=MAX_LASSO_SAMPLES).contains(&count)
+    {
+        return -1;
+    }
+    std::panic::catch_unwind(|| {
+        // AppKit keeps both the blank snapshot and the sample storage alive
+        // until this synchronous call returns. Only owned points escape.
+        let blank = unsafe { &*state.cast::<Shape>() };
+        let samples = unsafe { std::slice::from_raw_parts(points, count) };
+        match lasso(blank, [x, y, width, height], samples) {
+            Ok(shape) => {
+                unsafe { out.write(shape.into_info()) };
+                1
+            }
+            Err(status) => status,
+        }
+    })
+    .unwrap_or(-1)
+}
+
 #[no_mangle]
 unsafe extern "C" fn rustshot_shape_step(
     old: *const c_void,
@@ -327,6 +433,116 @@ unsafe extern "C" fn rustshot_shape_release(_: *mut c_void, data: *const c_void,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_lasso_offset_concavity_and_premultiplied_alpha_through_ffi() {
+        let blank = step(None, 1, [0., 0., 160., 120.], 1.).unwrap().into_info();
+        let points = [
+            (40.25, 20.25),
+            (60., 20.25),
+            (60., 30.),
+            (50., 30.),
+            (50., 40.),
+            (40.25, 40.),
+        ]
+        .map(|(x, y)| LassoPoint { x, y });
+        let mut result = std::mem::MaybeUninit::<Info>::uninit();
+        let status = unsafe {
+            rustshot_shape_lasso(
+                blank.state,
+                40.,
+                20.,
+                20.,
+                20.,
+                points.as_ptr(),
+                points.len(),
+                result.as_mut_ptr(),
+            )
+        };
+        unsafe { rustshot_shape_drop(blank.state) };
+        assert_eq!(status, 1);
+        let info = unsafe { result.assume_init() };
+        assert_eq!(
+            (info.x, info.y, info.width, info.height, info.count),
+            (40, 20, 20, 20, 6)
+        );
+        let mut pixels = [50, 60, 70, 128].repeat(400);
+        let mut unused = std::ptr::null_mut();
+        let mut len = 0;
+        let status = unsafe {
+            rustshot_shape_render(
+                info.state,
+                pixels.as_mut_ptr(),
+                pixels.len(),
+                &mut unused,
+                &mut len,
+            )
+        };
+        unsafe { rustshot_shape_drop(info.state) };
+        assert_eq!(status, 1);
+        assert!(unused.is_null());
+        let at = |x: usize, y: usize| {
+            let i = 4 * (y * 20 + x);
+            &pixels[i..i + 4]
+        };
+        assert_eq!(at(15, 5), &[50, 60, 70, 128]);
+        assert_eq!(at(5, 15), &[50, 60, 70, 128]);
+        assert_eq!(at(15, 15), &[0; 4]);
+        assert!((1..128).contains(&at(0, 0)[3]));
+        assert!(pixels
+            .chunks_exact(4)
+            .all(|p| p[..3].iter().all(|c| *c <= p[3])));
+    }
+
+    #[test]
+    fn macos_lasso_dense_stroke_does_not_snap_or_close_on_returning_near_start() {
+        let bounds = [0., 0., 400., 400.];
+        let blank = step(None, 1, bounds, 1.).unwrap();
+        // Draw the same loop twice. A click-polygon would close prematurely;
+        // an even-odd mask would punch a transparent hole through the center.
+        let points = (0..720)
+            .map(|n| {
+                let angle = f64::from(n % 360).to_radians();
+                LassoPoint {
+                    x: 200. + angle.cos() * 150.,
+                    y: 200. + angle.sin() * 150.,
+                }
+            })
+            .collect::<Vec<_>>();
+        let shape = lasso(&blank, bounds, &points).unwrap();
+        assert_eq!(shape.count(), 720);
+        assert_eq!(blank.count(), 0);
+        let rect = Rect {
+            x: 199,
+            y: 199,
+            width: 2,
+            height: 2,
+        };
+        assert_eq!(shape.mask.unwrap().coverage(rect), vec![255; 4]);
+    }
+
+    #[test]
+    fn macos_lasso_rejects_degenerate_unbounded_and_pathological_traces() {
+        let blank = step(None, 1, [0., 0., 100., 100.], 1.).unwrap();
+        let bounds = [10., 10., 30., 30.];
+        let p = |x, y| LassoPoint { x, y };
+        for points in [
+            [p(11., 11.), p(12., 12.), p(30., 30.)],
+            [p(11., 11.), p(11.1, 11.1), p(30., 20.)],
+            [p(11., 11.), p(14., 11.), p(11., 32.)],
+            [p(9., 11.), p(28., 11.), p(11., 32.)],
+            [p(11., 11.), p(28., 11.), p(f64::NAN, 32.)],
+            [p(11., 11.), p(28., 11.), p(11., 41.)],
+        ] {
+            assert!(lasso(&blank, bounds, &points).is_err());
+        }
+        let points = [p(11., 11.), p(39., 39.), p(11., 39.), p(39., 11.)];
+        assert!(lasso(&blank, [10., 10., 120., 120.], &points).is_err());
+        assert!(lasso(&blank, bounds, &points.repeat(MAX_LASSO_SAMPLES / 4 + 1)).is_err());
+        assert_eq!(lasso(&blank, bounds, &points.repeat(80)).err(), Some(-2));
+        assert!(lasso(&blank, bounds, &points[..3]).is_ok());
+        assert!(blank.mask.is_none() && blank.count() == 0);
+    }
 
     #[test]
     fn polygon_masks_premultiplied_colors_with_fractional_edges() {

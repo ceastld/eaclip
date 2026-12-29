@@ -79,6 +79,11 @@ mod macos_local_paths;
 mod macos_favorite_clipboard;
 #[cfg(target_os = "macos")]
 pub use macos_favorite_clipboard::MacClipboardFavorite;
+#[cfg(target_os = "macos")]
+#[path = "macos_history_share.rs"]
+mod macos_history_share;
+#[cfg(target_os = "macos")]
+pub use macos_history_share::MacHistoryShare;
 #[cfg(any(windows, target_os = "macos", test))]
 #[path = "favorite_transfer.rs"]
 mod favorite_transfer;
@@ -2499,11 +2504,14 @@ impl HostState {
         };
         // A queued transfer cannot follow a device across accounts or a
         // manual re-pairing. Old deliveries without a binding are manual.
-        let binding = payload["deliveries"].as_array().into_iter().flatten()
-            .find(|d| d["id"] == delivery_id).and_then(|d| d["accountBinding"].as_str());
+        let delivery = payload["deliveries"].as_array().into_iter().flatten()
+            .find(|d| d["id"] == delivery_id);
+        let binding = delivery.and_then(|d| d["accountBinding"].as_str());
         let peer = self.lan.lock().discovered.get(device_id)
             .filter(|peer| peer.trusted() && peer.account_key.as_deref()
-                .map(crate::lan::sha256_utf8_hex).as_deref() == binding).cloned();
+                .map(crate::lan::sha256_utf8_hex).as_deref() == binding)
+            .filter(|peer| delivery.and_then(|d| d.get("pairingBinding")).is_none_or(|expected|
+                expected.as_str() == Some(Self::lan_pairing_binding(peer).as_str()))).cloned();
         let Some(peer) = peer else {
             let _ = self.map_lan_delivery(delivery_id, |delivery| {
                 let attempts = delivery.get("attemptCount").and_then(|v| v.as_i64()).unwrap_or(1);
@@ -2530,6 +2538,7 @@ impl HostState {
             .get("createdAtUtc")
             .cloned()
             .unwrap_or_else(|| json!(Utc::now()));
+        let reviewed = delivery.is_some_and(|d| d.get("pairingBinding").is_some());
         let staged = restage_lan_attachments(&payload);
         let total_bytes = payload
             .get("deliveries")
@@ -2541,6 +2550,24 @@ impl HostState {
             .unwrap_or_else(|| staged.iter().map(|(meta, _)| meta.size_bytes).sum());
         let last_reported = AtomicI64::new(-1);
         let outcome = with_delivery_cancel(flag.clone(), || {
+            if reviewed && staged.len() != payload["attachments"].as_array().map_or(0, Vec::len) {
+                return Err("待发送的附件已丢失，请重新选择。".into());
+            }
+            #[cfg(target_os = "macos")]
+            let snapshots = reviewed.then(|| macos_history_share::snapshots(&staged)).transpose()?;
+            #[cfg(not(target_os = "macos"))]
+            let snapshots: Option<Vec<Vec<u8>>> = None;
+            // Staging may have taken a while. Do not start a connection if
+            // sharing was disabled or a reviewed pairing retired meanwhile.
+            if let Some(binding) = delivery.and_then(|d| d["pairingBinding"].as_str()) {
+                let lan = self.lan.lock();
+                if !lan.enabled || payload["senderDeviceId"] != lan.identity.device_id
+                    || !lan.discovered.get(device_id).is_some_and(|current|
+                        current.trusted() && !current.is_pull() && Self::lan_pairing_binding(current) == binding)
+                {
+                    return Err("发送设备或配对已变化。".into());
+                }
+            }
             deliver_lan_peer(
                 &identity,
                 &alias,
@@ -2550,6 +2577,7 @@ impl HostState {
                 &created,
                 &peer,
                 &staged,
+                snapshots.as_deref(),
                 |transferred| {
                     let total = total_bytes.max(0) as u64;
                     let last = last_reported.load(Ordering::Relaxed);
@@ -7600,7 +7628,6 @@ impl HostState {
             return Err("请输入消息或选择文件。".into());
         }
         let lan_root = self.lan.lock().lan_root.clone();
-        let mut staged = Vec::new();
         let mut attachments = Vec::new();
         for path in &file_paths {
             let path = self.project_output_path(path)?;
@@ -7609,10 +7636,24 @@ impl HostState {
             att["localPath"] = json!(staged_path);
             att["status"] = json!("staged");
             attachments.push(att);
-            staged.push((meta, staged_path));
         }
         let targets = self.lan_delivery_targets(&conversation)?;
-        let total_bytes: i64 = staged.iter().map(|(meta, _)| meta.size_bytes).sum();
+        let payload = Self::lan_outgoing(&self.lan.lock(), &id, &conversation, &text, attachments, &targets);
+        self.persist_lan_payload(&payload)?;
+        self.notify_lan_outgoing(&id, &payload);
+        Ok(payload)
+    }
+
+    fn lan_pairing_binding(peer: &crate::lan::LanDiscoveredPeer) -> String {
+        crate::lan::sha256_utf8_hex(&json!([peer.device_id, peer.paired_certificate_fingerprint,
+            peer.token, peer.account_key]).to_string())
+    }
+
+    fn lan_outgoing(
+        lan: &LanRuntime, id: &str, conversation: &str, text: &str,
+        attachments: Vec<Value>, targets: &[crate::lan::LanDiscoveredPeer],
+    ) -> Value {
+        let total_bytes: i64 = attachments.iter().filter_map(|att| att["sizeBytes"].as_i64()).sum();
         let now = Utc::now();
         let deliveries: Vec<Value> = targets
             .iter()
@@ -7634,8 +7675,8 @@ impl HostState {
         let payload = json!({
             "id": id,
             "conversationId": conversation,
-            "senderDeviceId": self.lan.lock().identity.device_id,
-            "senderAlias": self.lan.lock().alias,
+            "senderDeviceId": lan.identity.device_id,
+            "senderAlias": lan.alias,
             "direction": "outgoing",
             "targetKind": if conversation == ALL_CONVERSATION_ID { "group" } else { "direct" },
             "text": text,
@@ -7645,13 +7686,15 @@ impl HostState {
             "attachments": attachments,
             "deliveries": deliveries,
         });
-        self.persist_lan_payload(&payload)?;
+        payload
+    }
+
+    fn notify_lan_outgoing(&self, id: &str, payload: &Value) {
         self.inner.lock().capture.push(
             crate::lan::SHARE_CHANGED_EVENT,
             json!({ "messageId": id }),
         );
-        self.enqueue_lan_deliveries(&payload);
-        Ok(payload)
+        self.enqueue_lan_deliveries(payload);
     }
 
     pub fn lan_send_clips(&self, params: &Value) -> Result<Value, String> {
@@ -17869,6 +17912,7 @@ fn deliver_lan_peer(
     created: &Value,
     peer: &crate::lan::LanDiscoveredPeer,
     staged: &[(crate::lan::LanProtocolAttachment, PathBuf)],
+    snapshots: Option<&[Vec<u8>]>,
     mut progress: impl FnMut(u64),
 ) -> Result<DateTime<Utc>, String> {
     crate::lan::throw_if_canceled()?;
@@ -17933,11 +17977,13 @@ fn deliver_lan_peer(
                 .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
                 .unwrap_or_default();
             let mut transferred = 0u64;
-            for (meta, path) in staged {
+            for (index, (meta, path)) in staged.iter().enumerate() {
                 if !required.contains(&meta.id) {
                     continue;
                 }
-                crate::lan::https_put_file(
+                let body = crate::lan::HttpBody::File(path);
+                let body = snapshots.map_or(body, |bytes| crate::lan::HttpBody::Bytes(&bytes[index]));
+                crate::lan::https_put_attachment(
                     &host,
                     port,
                     &format!(
@@ -17946,7 +17992,7 @@ fn deliver_lan_peer(
                         crate::lan::encode_path_segment(&meta.id)
                     ),
                     &peer.certificate_fingerprint,
-                    path,
+                    body,
                     &meta.mime_type,
                     &header_refs,
                     |bytes| progress(transferred + bytes),

@@ -35,6 +35,10 @@ unsafe extern "C" {
     #[cfg(test)]
     fn rustshot_movie_overlay_test() -> i32;
     #[cfg(test)]
+    fn rustshot_movie_ink_styles_test() -> i32;
+    #[cfg(test)]
+    fn rustshot_movie_ink_interaction_test() -> i32;
+    #[cfg(test)]
     fn rustshot_movie_size(width: f64, height: f64, scale: f64, w: *mut u32, h: *mut u32) -> bool;
 }
 
@@ -161,6 +165,16 @@ mod tests {
     #[test]
     fn overlay_filters_only_our_canvas_and_draws_on_transparent_pixels() {
         assert_eq!(unsafe { rustshot_movie_overlay_test() }, 0);
+    }
+
+    #[test]
+    fn overlay_ink_renders_translucent_highlighter_lines_ellipses_and_undoable_clear() {
+        assert_eq!(unsafe { rustshot_movie_ink_styles_test() }, 0);
+    }
+
+    #[test]
+    fn overlay_ink_limits_history_input_and_toolbar_to_the_recording() {
+        assert_eq!(unsafe { rustshot_movie_ink_interaction_test() }, 0);
     }
 
     #[test]

@@ -46,6 +46,10 @@ mod image_ocr;
 #[path = "macos_item.rs"]
 mod macos_item;
 
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+#[path = "macos_history_share.rs"]
+pub(crate) mod macos_history_share;
+
 #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
 #[path = "macos_return_ui.rs"]
 pub(crate) mod macos_return_ui;
@@ -4038,6 +4042,7 @@ impl ClipboardPreview {
         self.send_history_to_lan_target(ids, count, "all".into(), cx);
     }
 
+    #[cfg(not(all(target_os = "macos", feature = "fusion")))]
     fn send_history_to_lan_target(&mut self, ids: Vec<String>, count: usize, conversation: String, cx: &mut Context<Self>) {
         if self.exit_pending { return; }
         if ids.iter().collect::<std::collections::HashSet<_>>().len() > 100 {

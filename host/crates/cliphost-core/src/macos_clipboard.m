@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <fcntl.h>
+#include <errno.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -38,6 +39,22 @@ int eaclip_open_local_child(int parent, const char *name, bool file, bool metada
         return -1;
     }
     return fd;
+}
+
+int eaclip_outbox_child(int parent, const char *leaf, bool exclusive) {
+    if (parent < 0 || !leaf || !*leaf || strchr(leaf, '/') || leaf[0] == '.') return -1;
+    if (mkdirat(parent, leaf, 0700) && (exclusive || errno != EEXIST)) return -1;
+    return eaclip_open_local_child(parent, leaf, false, false);
+}
+
+void eaclip_discard_empty_outbox(int parent, const char *leaf, int directory) {
+    struct stat current, original;
+    if (parent >= 0 && leaf && !strchr(leaf, '/') &&
+        fstat(directory, &original) == 0 &&
+        fstatat(parent, leaf, &current, AT_SYMLINK_NOFOLLOW) == 0 &&
+        current.st_dev == original.st_dev && current.st_ino == original.st_ino) {
+        unlinkat(parent, leaf, AT_REMOVEDIR);
+    }
 }
 
 bool eaclip_clipboard_is_main(void) {

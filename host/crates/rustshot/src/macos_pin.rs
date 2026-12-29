@@ -282,6 +282,7 @@ pub enum ItemAction {
     Measure = 1 << 36,
     Barcode = 1 << 37,
     ImageMenuSettings = 1 << 38,
+    SendToDevice = 1 << 39,
 }
 
 fn menu_mask(actions: &[ItemAction]) -> u64 {
@@ -378,7 +379,7 @@ mod tests {
         let export = 1u64 << 34;
         assert_eq!(menu_choice(&choices, export), None);
         assert_eq!(menu_mask(&[ExportFavorites]), export);
-        let tools = [Measure, Barcode, ImageMenuSettings];
+        let tools = [Measure, Barcode, ImageMenuSettings, SendToDevice];
         for (index, choice) in tools.into_iter().enumerate() {
             let tag = 1u64 << (36 + index);
             assert_eq!(menu_choice(&tools, tag), Some(choice));

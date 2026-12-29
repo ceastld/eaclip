@@ -239,8 +239,35 @@ impl LanManagementPage {
             cx.notify();
             return;
         }
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        {
+            let host = self.host.clone();
+            let ids = drag.item_ids.clone();
+            let owner = window.window_handle();
+            cx.spawn(async move |this, cx| {
+                let result = crate::view::macos_history_share::to_conversation(
+                    &host, owner, &ids, &conversation, cx, |cx| {
+                        this.update(cx, |page, _| {
+                            page.history_click_target().as_deref() == Ok(conversation.as_str())
+                        }).unwrap_or(false)
+                    },
+                ).await;
+                let _ = this.update(cx, |page, cx| {
+                    if page.active && page.selected == conversation {
+                        match result {
+                            Ok(true) => page.notice = Some(tr("已加入发送队列。", "Added to send queue.").into()),
+                            Ok(false) => return,
+                            Err(error) => page.report_error(error, cx),
+                        }
+                        cx.notify();
+                    }
+                });
+            }).detach();
+        }
+        #[cfg(not(all(target_os = "macos", feature = "fusion")))]
         let (_, reply) =
             SharedHistorySend::accept_to(&self.host, drag.item_ids.clone(), &conversation);
+        #[cfg(not(all(target_os = "macos", feature = "fusion")))]
         cx.spawn_in(window, async move |this, cx| {
             let result = reply
                 .await

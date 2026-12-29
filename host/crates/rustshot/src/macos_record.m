@@ -1161,8 +1161,10 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     _save.enabled = NO;
     if (_overlay) {
         [menu addItem:NSMenuItem.separatorItem];
-        _showTools = [menu addItemWithTitle:@"显示标注工具" action:@selector(showTools:) keyEquivalent:@""];
-        _hideTools = [menu addItemWithTitle:@"隐藏工具并穿透" action:@selector(hideTools:) keyEquivalent:@""];
+        _showTools = [menu addItemWithTitle:movieText(@"显示标注工具", @"Show Annotation Tools")
+                                    action:@selector(showTools:) keyEquivalent:@""];
+        _hideTools = [menu addItemWithTitle:movieText(@"隐藏工具并穿透", @"Hide Tools and Pass Clicks Through")
+                                    action:@selector(hideTools:) keyEquivalent:@""];
         _showTools.target = _hideTools.target = self;
         _showTools.enabled = _hideTools.enabled = NO;
     }
@@ -1373,8 +1375,8 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     NSButton *mic = [NSButton checkboxWithTitle:movieText(@"麦克风",@"Microphone") target:nil action:nil];
     NSButton *cursor = [NSButton checkboxWithTitle:movieText(@"显示光标",@"Show cursor") target:nil action:nil];
     NSButton *annotate = [NSButton checkboxWithTitle:movieText(@"实时标注",@"Annotate") target:nil action:nil];
-    annotate.toolTip = movieText(@"录制画笔、箭头和矩形，不录制标注工具栏。右键可恢复鼠标穿透。",
-        @"Record ink, arrows and rectangles without the toolbar. Right-click to restore click-through.");
+    annotate.toolTip = movieText(@"录入画笔、荧光笔、箭头、直线、矩形和椭圆，不录入工具栏。绘图时按 Esc 或右键恢复穿透。",
+                                 @"Record pen, highlighter, arrows, lines, rectangles and ellipses without the toolbar. Press Esc or right-click while drawing for click-through.");
     _audio = audio;
     _mic = mic;
     _quality = quality;

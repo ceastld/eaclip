@@ -1615,8 +1615,20 @@ pub fn set_companion_visible(window: &gpui::Window, visible: bool) -> Result<(),
 pub fn dock_companion(_: &gpui::Window, _: isize, _: f64) -> Result<(), String> { Ok(()) }
 #[cfg(not(windows))]
 pub fn undock_companion(_: &gpui::Window) -> Result<(), String> { Ok(()) }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn set_companion_visible(_: &gpui::Window, _: bool) -> Result<(), String> { Ok(()) }
+
+#[cfg(target_os = "macos")]
+pub(crate) fn show_companion(window: &gpui::Window) -> Result<(), String> {
+    macos_retained_window(window, 1)
+}
+
+#[cfg(target_os = "macos")]
+pub fn set_companion_visible(window: &gpui::Window, visible: bool) -> Result<(), String> {
+    // Reopening the clipboard must not redirect its keyboard input to the chat.
+    if visible && cliphost_core::is_headless() { return Ok(()); }
+    macos_retained_window(window, if visible { 3 } else { 0 })
+}
 
 #[cfg(windows)]
 pub fn begin_companion_move(window: &gpui::Window, host: &HostState) -> Result<(), String> {
@@ -1632,7 +1644,12 @@ pub fn begin_companion_move(window: &gpui::Window, host: &HostState) -> Result<(
     }))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn begin_companion_move(window: &gpui::Window, _: &HostState) -> Result<(), String> {
+    macos_retained_window(window, 2)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn begin_companion_move(_: &gpui::Window, _: &HostState) -> Result<(), String> { Ok(()) }
 
 #[cfg(windows)]
@@ -1734,7 +1751,7 @@ pub(crate) fn initialize_centered_geometry(
 // GPUI's window ID is an ownership token, not an NSWindow address. Borrow
 // only this window's view, on the main thread, for the duration of the call.
 #[cfg(target_os = "macos")]
-fn macos_ceabox_window(window: &gpui::Window, operation: u32) -> Result<(), String> {
+fn macos_retained_window(window: &gpui::Window, operation: u32) -> Result<(), String> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     unsafe extern "C" {
         fn eaclip_ceabox_window(view: *mut std::ffi::c_void, operation: u32) -> bool;
@@ -1745,17 +1762,17 @@ fn macos_ceabox_window(window: &gpui::Window, operation: u32) -> Result<(), Stri
             return Ok(());
         }
     }
-    Err(cliphost_core::i18n::tr("搜索窗口不可用。", "Search window unavailable.").into())
+    Err(cliphost_core::i18n::tr("窗口不可用。", "Window unavailable.").into())
 }
 
 #[cfg(target_os = "macos")]
 pub(crate) fn show_ceabox(window: &mut gpui::Window) -> Result<(), String> {
-    macos_ceabox_window(window, 1)
+    macos_retained_window(window, 1)
 }
 
 #[cfg(target_os = "macos")]
 pub(crate) fn hide_ceabox(window: &gpui::Window) -> Result<(), String> {
-    macos_ceabox_window(window, 0)
+    macos_retained_window(window, 0)
 }
 
 #[cfg(not(windows))]
@@ -2282,7 +2299,7 @@ pub fn begin_host_move_at_client(
         if !state.visible || state.hwnd != window.window_handle().window_id().as_u64() as isize {
             return Ok(());
         }
-        return macos_ceabox_window(window, 2);
+        return macos_retained_window(window, 2);
     }
     #[cfg(not(windows))] { let _ = (host, label, origin); begin_owned_move(window) }
 }

@@ -134,6 +134,13 @@ impl LanCompanionWindow {
     }
 
     fn present(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        // A retained Mac window starts ordered out. Queue its presentation
+        // before taking protection so a missing NSView cannot leave it active.
+        #[cfg(target_os = "macos")]
+        if !cliphost_core::is_headless() {
+            cx.activate(true);
+            crate::platform::show_companion(window)?;
+        }
         self.open = true;
         self.owner_presented = true;
         self.protection
@@ -142,6 +149,7 @@ impl LanCompanionWindow {
             .update(cx, |page, cx| page.set_active(true, window, cx));
         self.page.read(cx).focus_composer(window, cx);
         crate::platform::dock_companion(window, self.host.host_hwnd(), 320.)?;
+        #[cfg(not(target_os = "macos"))]
         if cliphost_core::is_headless() {
             crate::platform::set_no_activate(window, true)?;
             crate::platform::show_no_activate(window)?;
@@ -159,9 +167,12 @@ impl LanCompanionWindow {
         self.page
             .update(cx, |page, cx| page.set_active(false, window, cx));
         self.protection = None;
-        if let Err(error) =
-            crate::platform::undock_companion(window).and_then(|_| crate::platform::hide(window))
-        {
+        #[cfg(target_os = "macos")]
+        let hidden = crate::platform::set_companion_visible(window, false);
+        #[cfg(not(target_os = "macos"))]
+        let hidden =
+            crate::platform::undock_companion(window).and_then(|_| crate::platform::hide(window));
+        if let Err(error) = hidden {
             log::warn!("Cannot hide the LAN companion: {error}");
         }
         cx.notify();
