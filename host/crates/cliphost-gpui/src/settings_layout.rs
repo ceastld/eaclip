@@ -58,7 +58,9 @@ fn layout() -> &'static Layout {
         let mut layout: Layout = serde_json::from_str(include_str!("../../../../ui-design/settings-layout.json"))
             .expect("valid built-in settings layout");
         if let Some(sections) = layout.sections.get_mut("trigger") {
-            sections.retain(|section| section.anchor.as_deref() != Some("capture") || cfg!(all(windows, feature = "fusion")));
+            // The shared shortcut catalog includes capture fields with fusion.
+            // Platform-specific page visibility is applied by the native UI.
+            sections.retain(|section| section.anchor.as_deref() != Some("capture") || cfg!(feature = "fusion"));
         }
         #[cfg(target_os = "macos")]
         if let Some(term) = layout.terms.get_mut("ClipListExecuteMode") {

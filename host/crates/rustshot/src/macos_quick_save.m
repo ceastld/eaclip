@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 extern void rustshot_gallery_saved_if_current(NSURL *, uint64_t, uint64_t);
 
@@ -224,8 +225,34 @@ static BOOL rsqOpaque(CGImageRef image) {
 @implementation RSQSource
 @end
 
-// Some ImageIO versions ignore the PNG eXIf chunk. Without an explicit,
-// valid orientation in that case, keep the original lossless bytes.
+static uint32_t rsqExifNumber(const uint8_t *bytes, size_t count, BOOL little) {
+    uint32_t result = 0;
+    for (size_t i = 0; i < count; ++i)
+        result = (result << 8) | bytes[little ? count - 1 - i : i];
+    return result;
+}
+
+// A PNG eXIf chunk can contain only resolution or color metadata. When
+// ImageIO reports no orientation, check just the primary TIFF directory.
+// Do not follow offsets to other images or guess a missing transform.
+static BOOL rsqExifIsUpright(const uint8_t *data, size_t length) {
+    if (length >= 6 && !memcmp(data,"Exif\0\0",6)) { data += 6; length -= 6; }
+    if (length < 8) return NO;
+    BOOL little = !memcmp(data,"II",2);
+    if ((!little && memcmp(data,"MM",2)) || rsqExifNumber(data+2,2,little) != 42) return NO;
+    size_t start = rsqExifNumber(data+4,4,little);
+    if (start < 8 || start > length - 2) return NO;
+    size_t count = rsqExifNumber(data+start,2,little);
+    if (count > (length - start - 2) / 12) return NO;
+    for (size_t i = 0; i < count; ++i) {
+        const uint8_t *entry = data + start + 2 + i * 12;
+        if (rsqExifNumber(entry,2,little) != 0x0112) continue;
+        if (rsqExifNumber(entry+2,2,little) != 3 || rsqExifNumber(entry+4,4,little) != 1 ||
+            rsqExifNumber(entry+8,2,little) != 1) return NO;
+    }
+    return YES;
+}
+
 static NSUInteger rsqPNGOrientation(NSData *png, NSDictionary *props) {
     NSNumber *tag = props[(__bridge NSString *)kCGImagePropertyOrientation];
     if (tag) {
@@ -236,8 +263,9 @@ static NSUInteger rsqPNGOrientation(NSData *png, NSDictionary *props) {
     const uint8_t *bytes = png.bytes;
     for (NSUInteger offset = 8; offset + 12 <= png.length;) {
         const uint8_t *chunk = bytes + offset;
-        NSUInteger length = ((NSUInteger)chunk[0] << 24) | (chunk[1] << 16) | (chunk[2] << 8) | chunk[3];
-        if (length > png.length - offset - 12 || !memcmp(chunk + 4,"eXIf",4)) return 0;
+        NSUInteger length = rsqExifNumber(chunk,4,NO);
+        if (length > png.length - offset - 12) return 0;
+        if (!memcmp(chunk + 4,"eXIf",4) && !rsqExifIsUpright(chunk+8,length)) return 0;
         if (!memcmp(chunk + 4,"IEND",4)) return 1;
         offset += length + 12;
     }
@@ -1146,6 +1174,11 @@ static NSData *rsqTaggedFixture(BOOL transparent, BOOL mirror) {
 }
 
 static BOOL rsqOrientationSmoke(void) {
+    // An eXIf block without an orientation is not evidence of rotation.
+    const uint8_t units[] = { 'I','I',42,0,8,0,0,0,1,0,0x28,1,3,0,1,0,0,0,2,0,0,0,0,0,0,0 };
+    const uint8_t rotated[] = { 'M','M',0,42,0,0,0,8,0,1,1,0x12,0,3,0,0,0,1,0,6,0,0,0,0,0,0 };
+    if (!rsqExifIsUpright(units,sizeof units) || rsqExifIsUpright(units,15) ||
+        rsqExifIsUpright(rotated,sizeof rotated)) return NO;
     for (NSUInteger i = 0; i < 2; ++i) {
         BOOL mirror = i == 1;
         NSData *png = rsqTaggedFixture(NO,mirror);
@@ -1341,10 +1374,12 @@ int rustshot_save_as_test(void) {
                 if (!src) return 42;
                 NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src,0,NULL));
                 CGImageRef image = CGImageSourceCreateImageAtIndex(src,0,NULL);
-                NSLog(@"Synthetic PNG orientation=%lu depth=%@ alpha=%@ status=%d decoded=%d opaque=%d",
-                    (unsigned long)rsqPNGOrientation(opaque.png,props),props[(__bridge NSString *)kCGImagePropertyDepth],
+                NSLog(@"Synthetic PNG orientation=%lu tag=%@ depth=%@ alpha=%@ status=%d decoded=%d opaque=%d",
+                    (unsigned long)rsqPNGOrientation(opaque.png,props),props[(__bridge NSString *)kCGImagePropertyOrientation],
+                    props[(__bridge NSString *)kCGImagePropertyDepth],
                     props[(__bridge NSString *)kCGImagePropertyHasAlpha],(int)CGImageSourceGetStatus(src),
                     image != NULL,image && rsqOpaque(image));
+                NSLog(@"Synthetic PNG headers: %@", [opaque.png subdataWithRange:NSMakeRange(0,MIN(opaque.png.length,256))]);
                 if (image) CGImageRelease(image);
                 CFRelease(src);
                 return 43;

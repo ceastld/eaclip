@@ -280,6 +280,9 @@ fn remember_clipboard_tab_applies_to_show_and_toggle_without_replaying_navigatio
     crate::clipboard::force_headless(true);
     let dir = tempdir().unwrap();
     let host = HostState::open(AppPaths::from_data_root(dir.path().join("data")), 28965).unwrap();
+    // The first cases exercise no-focus mode. macOS starts in focus mode.
+    // Both modes are tested explicitly below regardless of the OS default.
+    host.inner.lock().config.enable_no_focus_mode = true;
     let report_route = |route: &str| {
         host.chrome_web_action(&json!({
             "kind": "clipboardHostChrome", "sourceHostWindow": "clipboard", "route": route
@@ -337,7 +340,8 @@ fn remember_clipboard_tab_persists_the_preference_but_starts_on_history() {
         .find(|field| field["key"] == "RememberClipboardTab").unwrap();
     assert_eq!(field["value"], true);
     host.execute_verb("clip show").unwrap();
-    assert_eq!(host.take_pending_nav("clipboard").as_deref(), Some("/clipboard"));
+    let initial = if cfg!(target_os = "macos") { "/clipboard?focusSearch=1" } else { "/clipboard" };
+    assert_eq!(host.take_pending_nav("clipboard").as_deref(), Some(initial));
 }
 
 #[test]
