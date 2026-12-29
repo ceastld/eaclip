@@ -1378,6 +1378,8 @@ impl ClipboardPreview {
             .unwrap_or(route)
             .starts_with("/favorites");
         if active != self.favorites_active {
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            crate::macos_return::route_changed(&host, route);
             self.sidebar_favorite_dialog = false;
             self.cancel_column_scrollbars();
             self.cancel_native_hover();

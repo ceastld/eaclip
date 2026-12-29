@@ -60,7 +60,7 @@ impl Offer {
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 pub use native::show;
 #[cfg(all(target_os = "macos", feature = "fusion"))]
-pub(crate) use native::{destination, paste};
+pub(crate) use native::{destination, paste, route_changed};
 
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 mod native {
@@ -292,6 +292,22 @@ mod native {
             let _ = cx.update(|cx| cx.refresh_windows());
         })
         .detach();
+    }
+
+    // The list input epoch also changes during regular menu tracking. Retire
+    // on the actual page transition instead, even if Tab is pressed twice
+    // between consecutive workspace checks.
+    pub(crate) fn route_changed(host: &Arc<HostState>, route: &str) {
+        if let Some(s) = active() {
+            if Arc::ptr_eq(host, &s.host)
+                && s.presentation.get().is_some()
+                && !s
+                    .offer
+                    .matches(host.native_clipboard_activation_stamp(), route)
+            {
+                s.end();
+            }
+        }
     }
 
     pub(crate) fn destination(host: &Arc<HostState>) -> Option<Destination> {
