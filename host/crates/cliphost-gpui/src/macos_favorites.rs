@@ -273,7 +273,7 @@ impl NativeFavoritesView {
             .items
             .get(&id)
             .map(|item| (item.kind.as_str(), item.is_folder));
-        let items = choices(
+        let mut items = choices(
             row,
             self.active,
             self.has_drag_undo(),
@@ -300,6 +300,9 @@ impl NativeFavoritesView {
             .any(|entry| entry.0 == "text-tools")
             .then(|| Owner::arm(lease))
             .flatten();
+        if tools_owner.is_none() {
+            items.retain(|entry| entry.0 != "text-tools");
+        }
         let labels = items
             .iter()
             .map(|(_, label)| label.to_string())

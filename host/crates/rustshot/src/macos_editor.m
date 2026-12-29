@@ -56,7 +56,8 @@ static BOOL rseApplyShortcut(unsigned short key, NSEventModifierFlags flags) {
 
 static RSETool rseSaveShortcut(NSEventModifierFlags flags) {
     NSEventModifierFlags extra = flags & (NSEventModifierFlagOption|NSEventModifierFlagControl|NSEventModifierFlagShift);
-    return extra == NSEventModifierFlagOption ? RSEQuickSave : RSESave;
+    // Keep the old Option shortcut when the optional global capture hotkey is off.
+    return (extra == NSEventModifierFlagControl || extra == NSEventModifierFlagOption) ? RSEQuickSave : RSESave;
 }
 
 static const CGFloat rseWeights[] = {2, 4, 8, 14};
@@ -1080,7 +1081,7 @@ static BOOL rseCopyString(NSString *text) {
         @[@"rectangle.expand.vertical", @"长图", @"滚动截图 L（请先选择未标注的屏幕区域）"],
         @[@"video", @"录屏", @"录制选区 G（请先选择未标注的屏幕区域）"],
         @[@"pin", @"贴图", @"贴到桌面 ⌘P"], @[@"square.and.arrow.down", @"另存", @"另存为 PNG ⌘S"],
-        @[@"bolt.fill", @"快存", @"快速保存 PNG 到默认目录 ⌥⌘S"],
+        @[@"bolt.fill", @"快存", @"快速保存 PNG 到默认目录 ⌃⌘S"],
         @[@"doc.on.doc", @"复制", @"复制图片 ↩"], @[@"xmark", @"取消", @"取消 Esc"],
         @[@"", @"应用", @"应用选区和标注到原贴图 ⌘↩"],
         @[@"square.3.layers.3d", @"对象", @"标注对象 · 复制一份 ⌘D，画布内复制 / 粘贴 ⇧⌘C / ⇧⌘V，调整图层顺序"],
@@ -1180,7 +1181,7 @@ static BOOL rseCopyString(NSString *text) {
                 (i == RSEUndo && info.count) || (i == RSERedo && self.shapeRedo.count) || (output && ready));
         }
         if (i == RSEQuickSave && rsqDirectory().length)
-            button.toolTip = [NSString stringWithFormat:@"快速保存 PNG ⌥⌘S\n%@",rsqDirectory()];
+            button.toolTip = [NSString stringWithFormat:@"快速保存 PNG ⌃⌘S\n%@",rsqDirectory()];
         button.contentTintColor = i == RSEColour ? (self.picked.colour ?: self.sample ?: self.palette[self.colourIndex]) :
             (i == active || i == RSECopy || i == RSEApplyPin || (i == RSEWatermark && self.watermark)
                 ? NSColor.systemTealColor : NSColor.whiteColor);
@@ -3235,8 +3236,10 @@ static BOOL rseSmokeQuickSave(void) {
     view.command = RSESelect;
     [view finishSelection]; // a retry or normal selection must not save on release
     if (view.command != RSESelect) return NO;
-    for (NSInteger quick=0; quick<2; ++quick) {
-        NSEventModifierFlags flags = NSEventModifierFlagCommand | (quick ? NSEventModifierFlagOption : 0);
+    NSEventModifierFlags extra[] = {0, NSEventModifierFlagControl, NSEventModifierFlagOption};
+    for (NSInteger quick=0; quick<3; ++quick) {
+        view.command = RSESelect;
+        NSEventModifierFlags flags = NSEventModifierFlagCommand | extra[quick];
         NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:flags
             timestamp:0 windowNumber:0 context:nil characters:@"s" charactersIgnoringModifiers:@"s"
             isARepeat:NO keyCode:1];

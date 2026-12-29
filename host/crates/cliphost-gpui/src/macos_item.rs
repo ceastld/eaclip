@@ -477,6 +477,9 @@ impl ClipboardPreview {
             .contains(&ItemAction::TextTools)
             .then(|| Owner::arm(lease))
             .flatten();
+        if tools_owner.is_none() {
+            actions.retain(|action| *action != ItemAction::TextTools);
+        }
         let submenu = if item.images {
             image_menu_layout(&mut actions, &self.configuration)
         } else {

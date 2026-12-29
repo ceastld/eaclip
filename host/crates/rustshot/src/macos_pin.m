@@ -52,7 +52,9 @@ static NSRect pinFrame(NSSize natural, CGFloat zoom, NSPoint center, NSRect work
     return fittedFrame(natural,zoom,center,work);
 }
 
-static CGFloat pinWheelDelta(CGFloat units, BOOL precise, BOOL fine) {
+static CGFloat pinWheelDelta(CGFloat y, CGFloat x, BOOL precise, BOOL fine) {
+    // Shift can cause AppKit to deliver a vertical wheel on the horizontal axis.
+    CGFloat units = fine && y == 0 ? x : y;
     if (!isfinite(units)) return 0;
     CGFloat step = clampValue(units * (precise ? .006 : .10), -.25, .25);
     return fine ? step / 4 : step;
@@ -583,7 +585,7 @@ static NSDictionary *textStyle(CGFloat size) {
         if (plain && [key isEqual:@"c"]) { if (!event.isARepeat) [pin copyContent:self]; return YES; }
         if (self.tool || pin.working || shelf().confirming) return [super performKeyEquivalent:event];
         if (plain && [key isEqual:@"s"]) { if (!event.isARepeat) [pin saveCopy:self]; return YES; }
-        if (pin.picture && flags == (NSEventModifierFlagCommand|NSEventModifierFlagOption) && [key isEqual:@"s"]) {
+        if (pin.picture && flags == (NSEventModifierFlagCommand|NSEventModifierFlagControl) && [key isEqual:@"s"]) {
             if (!event.isARepeat) [pin quickSave:self];
             return YES;
         }
@@ -821,7 +823,7 @@ static NSDictionary *textStyle(CGFloat size) {
 - (void)scrollWheel:(NSEvent *)event {
     RSPinPanel *pin = (RSPinPanel *)self.window;
     if (self.tool || pin.working || pin.finishingPin) return;
-    CGFloat delta = pinWheelDelta(event.scrollingDeltaY,event.hasPreciseScrollingDeltas,
+    CGFloat delta = pinWheelDelta(event.scrollingDeltaY,event.scrollingDeltaX,event.hasPreciseScrollingDeltas,
                                   !!(event.modifierFlags & NSEventModifierFlagShift));
     if (!delta) return;
     if (event.modifierFlags & NSEventModifierFlagCommand) {
@@ -1274,7 +1276,7 @@ static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData 
     menuAction(menu, label(@"复制", @"Copy"), self, @selector(copyContent:)).enabled = !self.working;
     menuAction(menu, label(@"保存副本…  ⌘S", @"Save a Copy…  ⌘S"), self, @selector(saveCopy:)).enabled = !self.working;
     if (self.png)
-        menuAction(menu, label(@"快速保存 PNG", @"Quick Save PNG"), self, @selector(quickSave:)).enabled = !self.working;
+        menuAction(menu, label(@"快速保存 PNG  ⌃⌘S", @"Quick Save PNG  ⌃⌘S"), self, @selector(quickSave:)).enabled = !self.working;
     if (self.png) {
         menuAction(menu, label(@"识别并选取文字…  E", @"Select Text in Image…  E"), canvas,
                    @selector(readText:)).enabled = !self.working;
@@ -2065,8 +2067,9 @@ bool rustshot_macos_pin_test_compact(void) {
     return NSEqualRects(full,fittedFrame(size,.5,center,work)) && NSContainsRect(full,small) &&
         NSWidth(small) == 158 && NSHeight(small) <= 110 && NSContainsRect(work,moved) &&
         NSContainsRect(work,restored) && NSEqualSizes(full.size,restored.size) &&
-        pinWheelDelta(300,YES,NO) == .25 && pinWheelDelta(-300,NO,YES) == -.0625 &&
-        pinWheelDelta(NAN,YES,NO) == 0 && pinWheelDelta(1,NO,YES) == .025;
+        pinWheelDelta(300,0,YES,NO) == .25 && pinWheelDelta(-300,0,NO,YES) == -.0625 &&
+        pinWheelDelta(NAN,0,YES,NO) == 0 && pinWheelDelta(1,-2,NO,YES) == .025 &&
+        pinWheelDelta(0,1,NO,YES) == .025 && pinWheelDelta(0,1,NO,NO) == 0;
 }
 
 #ifdef RUSTSHOT_SMOKE
@@ -2130,6 +2133,8 @@ int rustshot_pin_shortcuts_smoke(void) {
             key(1,@"s",NSEventModifierFlagCommand);
             if (pin.result != 4) return 9;
             key(1,@"s",NSEventModifierFlagCommand|NSEventModifierFlagOption);
+            if (pin.result != 4) return 14;
+            key(1,@"s",NSEventModifierFlagCommand|NSEventModifierFlagControl);
             if (pin.result != 5) return 10;
             [view selectTool:RSCrop];
             key(53,@"\e",0);

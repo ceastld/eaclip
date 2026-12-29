@@ -26,6 +26,7 @@ typedef NSDictionary<NSString *, id> *ECRuleLabel;
 @end
 
 static __weak NSWindow *owner;
+static __weak NSWindow *keyAtArm;
 static uint64_t currentLease;
 static ECTextTools *active;
 
@@ -271,11 +272,28 @@ static NSTextField *label(NSView *container, NSString *title, NSRect frame, BOOL
 }
 @end
 
+// Called synchronously from the row's mouse-down handler. A right click can
+// target an inactive window, so the key window is never a substitute owner.
+static NSWindow *contextWindow(NSEventType type, NSEventModifierFlags flags, NSWindow *target) {
+    if (type == NSEventTypeRightMouseDown ||
+        (type == NSEventTypeLeftMouseDown && (flags & NSEventModifierFlagControl)))
+        return target;
+    return nil;
+}
+
+static BOOL canPresent(NSWindow *parent) {
+    NSWindow *key = NSApp.keyWindow;
+    return parent.visible && !parent.attachedSheet && key &&
+        (key == parent || (key == keyAtArm && NSApp.isActive));
+}
+
 bool ec_rules_arm(uint64_t lease) {
     if (!NSThread.isMainThread || !lease || currentLease) return false;
-    NSWindow *window = NSApp.keyWindow;
+    NSEvent *event = NSApp.currentEvent;
+    NSWindow *window = event ? contextWindow(event.type,event.modifierFlags,event.window) : nil;
     if (!window.visible || window.attachedSheet) return false;
     owner = window;
+    keyAtArm = NSApp.keyWindow;
     currentLease = lease;
     return true;
 }
@@ -286,6 +304,7 @@ void ec_rules_close(uint64_t lease) {
     NSWindow *parent = owner;
     active = nil;
     owner = nil;
+    keyAtArm = nil;
     currentLease = 0;
     if (!sheet) return;
     sheet.finished = YES;
@@ -303,7 +322,7 @@ bool ec_rules_open(uint64_t lease, const uint8_t *json, size_t len, size_t count
     @autoreleasepool {
         @try {
             NSWindow *parent = owner;
-            if (!parent.visible || parent.attachedSheet || NSApp.keyWindow != parent) return false;
+            if (!canPresent(parent)) return false;
             NSArray *rows = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:len]
                 options:0 error:NULL];
             if (![rows isKindOfClass:NSArray.class] || !rows.count || rows.count > 4096) return false;
@@ -326,6 +345,13 @@ bool ec_rules_open(uint64_t lease, const uint8_t *json, size_t len, size_t count
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (active != panel || currentLease != lease) return;
                 @try {
+                    if (!canPresent(parent)) {
+                        [panel stop:ECCancel];
+                        return;
+                    }
+                    // Only the explicit Text Actions choice may raise the clicked window.
+                    if (NSApp.keyWindow != parent) [parent makeKeyAndOrderFront:nil];
+                    if (active != panel || currentLease != lease) return;
                     if (!parent.visible || parent.attachedSheet || NSApp.keyWindow != parent) {
                         [panel stop:ECCancel];
                         return;
@@ -415,6 +441,11 @@ int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         ECTextTools *panel = fixture(77,NO);
+        REQUIRE(contextWindow(NSEventTypeRightMouseDown,0,panel) == panel);
+        REQUIRE(contextWindow(NSEventTypeLeftMouseDown,NSEventModifierFlagControl,panel) == panel);
+        REQUIRE(!contextWindow(NSEventTypeLeftMouseDown,0,panel));
+        REQUIRE(!contextWindow(NSEventTypeRightMouseUp,0,panel));
+        REQUIRE(!contextWindow(NSEventTypeRightMouseDown,0,nil));
         REQUIRE(!panel.visible && !panel.restorable && !panel.input.editable && !panel.output.selectable);
         REQUIRE(panel.rows.count == 3 && sent == ECPreview && sentRow == 0 && !panel.applyButton.enabled);
         [panel confirm:nil];
@@ -456,8 +487,12 @@ int main(void) {
         REQUIRE(sent == ECManage && sentLease == 78);
         ec_rules_close(78);
         panel = fixture(79,YES);
+        uint64_t pending = sentSerial;
         [panel cancelOperation:nil];
+        [panel manage:nil];
         REQUIRE(sent == ECCancel && sentLease == 79);
+        REQUIRE(!ec_rules_result(79,0,pending,text.bytes,text.length,text.bytes,text.length,true));
+        REQUIRE(!panel.applyButton.enabled && !panel.input.string.length);
         ec_rules_close(79);
         return 0;
     }

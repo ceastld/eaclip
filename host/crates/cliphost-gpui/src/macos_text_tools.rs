@@ -292,14 +292,31 @@ mod native {
                         let request = ticket.clone();
                         let worker = host.clone();
                         let selected = ids.to_vec();
-                        let result = cx
-                            .background_executor()
-                            .spawn(async move {
-                                worker.macos_text_action_preview(
-                                    &selected, favorite, &id, &token, version, &request,
-                                )
-                            })
-                            .await;
+                        let mut task = cx.background_executor().spawn(async move {
+                            worker.macos_text_action_preview(
+                                &selected, favorite, &id, &token, version, &request,
+                            )
+                        });
+                        // A blocked store read must not keep the sheet modal. Watch
+                        // dismissal separately so only the latest pending selection
+                        // runs after this job, without starting concurrent previews.
+                        let mut dismissal = rx.clone();
+                        let result = loop {
+                            tokio::select! {
+                                biased;
+                                stop = dismissal.wait_for(|event| matches!(event, Event::Cancel | Event::Manage)) => {
+                                    return Ok(if matches!(stop.as_deref(), Ok(Event::Manage)) {
+                                        Outcome::Manage
+                                    } else {
+                                        Outcome::Cancelled
+                                    });
+                                }
+                                _ = cx.background_executor().timer(Duration::from_millis(300)) => {
+                                    if !valid(cx) { return Ok(Outcome::Cancelled); }
+                                }
+                                result = &mut task => break result,
+                            }
+                        };
                         if !valid(cx) {
                             return Ok(Outcome::Cancelled);
                         }
