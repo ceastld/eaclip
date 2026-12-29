@@ -7,6 +7,9 @@ use crate::verb::{VerbAction, VerbRunContext};
 
 #[path = "native_ceabox_search.rs"]
 mod search;
+#[cfg(target_os = "macos")]
+#[path = "macos_ceabox.rs"]
+mod macos;
 
 const RETIRED: &str = "搜索操作已取消。";
 
@@ -43,7 +46,10 @@ pub struct NativeCeaBoxExecuteRequest {
     source_hwnd: isize,
     generation: u64,
     execution_generation: u64,
+    #[cfg(not(target_os = "macos"))]
     target: Option<InputTarget>,
+    #[cfg(target_os = "macos")]
+    macos_result: Option<macos::Accepted>,
 }
 
 impl HostState {
@@ -149,7 +155,7 @@ impl HostState {
 
     pub fn capture_native_ceabox_execute(&self) -> Result<NativeCeaBoxExecuteRequest, String> {
         let foreground = native_paste_foreground();
-        let (source_hwnd, generation, execution_generation, target_hwnd) = {
+        let (source_hwnd, generation, execution_generation, _target_hwnd) = {
             let mut inner = self.inner.lock();
             if !inner.ceabox.visible || inner.ceabox.hwnd == 0 {
                 return Err(RETIRED.into());
@@ -172,7 +178,10 @@ impl HostState {
             source_hwnd,
             generation,
             execution_generation,
-            target: InputTarget::capture(target_hwnd).ok(),
+            #[cfg(not(target_os = "macos"))]
+            target: InputTarget::capture(_target_hwnd).ok(),
+            #[cfg(target_os = "macos")]
+            macos_result: None,
         };
         self.verify_ceabox_request(&request)?;
         Ok(request)
@@ -205,6 +214,9 @@ impl HostState {
             }
             inner.ceabox.execution_claimed = true;
         }
+        #[cfg(target_os = "macos")]
+        let result = self.execute_macos_ceabox(request, target);
+        #[cfg(not(target_os = "macos"))]
         let result = self.execute_native_ceabox_inner(request, target);
         let mut inner = self.inner.lock();
         if request.generation == inner.ceabox.generation
@@ -219,6 +231,7 @@ impl HostState {
         result
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn execute_native_ceabox_inner(
         &self,
         request: &NativeCeaBoxExecuteRequest,
@@ -406,14 +419,15 @@ fn hide_locked(inner: &mut HostInner) {
 mod tests {
     use super::*;
 
-    struct Fixture {
+    pub(super) struct Fixture {
         _root: tempfile::TempDir,
-        host: HostState,
+        pub(super) host: HostState,
     }
 
-    fn fixture() -> Fixture {
+    pub(super) fn fixture() -> Fixture {
         crate::clipboard::force_headless(true);
-        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.tmp");
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors().nth(3).unwrap().join(".tmp");
         std::fs::create_dir_all(&parent).unwrap();
         let root = tempfile::Builder::new()
             .prefix("ceabox-core-")
@@ -878,6 +892,7 @@ mod tests {
         assert!(f.host.take_chrome_command().is_none());
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn clipboard_links_paste_and_successful_pinned_execution_keeps_its_window() {
         let f = fixture();
@@ -928,6 +943,7 @@ mod tests {
         assert!(!f.host.ceabox_native_snapshot().visible);
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn favorite_links_open_without_requesting_an_input_receiver() {
         let f = fixture();
@@ -954,6 +970,7 @@ mod tests {
         assert_eq!(*opened.lock(), ["https://example.invalid/"]);
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn favorite_action_executes_its_original_action_id_and_parameters() {
         let f = fixture();
@@ -987,6 +1004,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn retirement_on_the_clipboard_dispatcher_prevents_write_and_late_input() {
         let f = fixture();
@@ -1045,7 +1063,12 @@ mod tests {
             count.fetch_add(1, Ordering::SeqCst);
             Ok(())
         });
+        #[cfg(not(target_os = "macos"))]
         let request = f.host.capture_native_ceabox_execute().unwrap();
+        #[cfg(target_os = "macos")]
+        let request = f.host.capture_macos_ceabox_execute(
+            &f.host.ceabox_search("", CeaBoxSource::Favorite, 0, 1).unwrap().items[0],
+        ).unwrap();
         let store = f.host.store();
         let locked = store.lock();
         let host = f.host.clone();
@@ -1066,6 +1089,7 @@ mod tests {
         assert_eq!(launched.load(Ordering::SeqCst), 0);
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn ceabox_file_execution_rechecks_lifetime_between_each_shell_open() {
         let f = fixture();

@@ -155,13 +155,139 @@ fn icon_name(item: &CeaBoxItem) -> &'static str {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn is_quicker_action(item: &CeaBoxItem) -> bool {
     !item.is_folder
         && item.source == CeaBoxSource::Favorite
         && item.kind.eq_ignore_ascii_case("ActionClipItem")
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacResult {
+    Copy,
+    Folder,
+    Unsupported,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_result(item: &CeaBoxItem) -> MacResult {
+    if item.source == CeaBoxSource::All {
+        return MacResult::Unsupported;
+    }
+    if item.is_folder || item.kind == "FavoriteClipItem" {
+        return if item.source == CeaBoxSource::Favorite {
+            MacResult::Folder
+        } else {
+            MacResult::Unsupported
+        };
+    }
+    match item.kind.as_str() {
+        "TextClipItem" | "HtmlClipItem" | "QQRichTextItem" | "ImageClipItem"
+        | "FileClipItem" | "LinkClipItem" => MacResult::Copy,
+        #[cfg(any(debug_assertions, test))]
+        "text" | "link" | "image" | "file" | "code" => MacResult::Copy,
+        _ => MacResult::Unsupported,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacCopyTarget {
+    Input,
+    Result,
+    Ignore,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_copy_target(has_query_selection: bool, item: Option<MacResult>) -> MacCopyTarget {
+    if has_query_selection {
+        MacCopyTarget::Input
+    } else if item == Some(MacResult::Copy) {
+        MacCopyTarget::Result
+    } else {
+        MacCopyTarget::Ignore
+    }
+}
+
+fn visible_error(error: String) -> String {
+    // File and database errors can include paths and unmasked user content.
+    if cfg!(target_os = "macos") {
+        tr("操作未完成，请重新搜索后再试。", "Could not complete the action. Search again and retry.").into()
+    } else {
+        error
+    }
+}
+
+fn execution_disabled(item: &CeaBoxItem) -> bool {
+    #[cfg(target_os = "macos")]
+    return mac_result(item) == MacResult::Unsupported;
+    #[cfg(not(target_os = "macos"))]
+    { !cfg!(windows) && is_quicker_action(item) }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_window_id(raw: u64) -> Result<isize, String> {
+    isize::try_from(raw)
+        .ok()
+        .filter(|id| *id != 0)
+        .ok_or_else(|| "Invalid GPUI CeaBox window ID.".to_owned())
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum MacKey {
+    FocusSearch,
+    Close,
+    Copy,
+    Source(CeaBoxSource),
+    ConsumeRepeat,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_key(
+    key: &str,
+    modifiers: &gpui::Modifiers,
+    held: bool,
+    composing: bool,
+    source: CeaBoxSource,
+) -> Option<MacKey> {
+    if composing {
+        return None;
+    }
+    let command = if key == "tab" && modifiers.number_of_modifiers() == u8::from(modifiers.shift) {
+        let current = SEARCH_SOURCES.iter().position(|item| *item == source)?;
+        let count = SEARCH_SOURCES.len();
+        let step = if modifiers.shift { count - 1 } else { 1 };
+        MacKey::Source(SEARCH_SOURCES[(current + step) % count])
+    } else if modifiers.platform && modifiers.number_of_modifiers() == 1 {
+        match key {
+            "f" => MacKey::FocusSearch,
+            "w" => MacKey::Close,
+            "c" => MacKey::Copy,
+            "1" => MacKey::Source(SEARCH_SOURCES[0]),
+            "2" => MacKey::Source(SEARCH_SOURCES[1]),
+            "3" => MacKey::Source(SEARCH_SOURCES[2]),
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    Some(if held { MacKey::ConsumeRepeat } else { command })
+}
+
+fn dismiss_after_blur(activated: bool, pinned: bool, executing: bool, pending: bool) -> bool {
+    activated && !pinned && !executing && !pending
+}
+
 fn action_label(item: Option<&CeaBoxItem>) -> Text {
+    #[cfg(target_os = "macos")]
+    return match item.map(mac_result) {
+        Some(MacResult::Folder) => Text("打开收藏夹", "Open folder"),
+        Some(MacResult::Unsupported) => Text("不支持", "Unsupported"),
+        _ => Text("复制", "Copy"),
+    };
+    #[cfg(not(target_os = "macos"))]
     match item {
         Some(item) if item.is_folder => Text("打开", "Open"),
         Some(item) if is_quicker_action(item) => {
@@ -236,6 +362,8 @@ pub struct CeaBoxWindow {
     focus: FocusHandle,
     _subscription: Subscription,
     _window_drag_subscription: Subscription,
+    #[cfg(target_os = "macos")]
+    _activation_subscription: Subscription,
     window_drag_requests: usize,
     source: CeaBoxSource,
     query: String,
@@ -286,6 +414,10 @@ impl CeaBoxWindow {
         if !host.ceabox_native_snapshot().visible {
             return Ok(());
         }
+        #[cfg(target_os = "macos")]
+        if existing.as_ref().is_some_and(|handle| handle.read(cx).is_err()) {
+            *existing = None;
+        }
         let incoming = tokens.clone();
         let handle = if let Some(handle) = existing {
             *handle
@@ -327,8 +459,17 @@ impl CeaBoxWindow {
                 {
                     this.hwnd = platform::hwnd(window)?.0 as isize;
                 }
+                #[cfg(target_os = "macos")]
+                {
+                    this.hwnd = mac_window_id(window.window_handle().window_id().as_u64())?;
+                }
                 host.ceabox_set_hwnd(this.hwnd);
                 let snapshot = host.ceabox_native_snapshot();
+                #[cfg(target_os = "macos")]
+                if !snapshot.visible || snapshot.hwnd != this.hwnd {
+                    this.suspend(window, cx);
+                    return Ok(());
+                }
                 this.display = snapshot.generation;
                 this.source = snapshot.source;
                 this.pinned = snapshot.pinned;
@@ -344,6 +485,16 @@ impl CeaBoxWindow {
                     snapshot.visible && snapshot.generation == generation
                 });
                 platform::set_no_activate(window, false)?;
+                #[cfg(target_os = "macos")]
+                {
+                    cx.activate(true);
+                    if let Err(error) = platform::show_ceabox(window) {
+                        this.suspend(window, cx);
+                        return Err(error);
+                    }
+                    this.had_activation = window.is_window_active();
+                }
+                #[cfg(not(target_os = "macos"))]
                 platform::show(window, true, true)?;
                 this.search.read(cx).focus_handle().focus(window);
                 this.reload(cx);
@@ -395,7 +546,7 @@ impl CeaBoxWindow {
     pub fn maintain(handle: WindowHandle<Self>, host: &HostState, dark: bool, cx: &mut App) {
         let snapshot = host.ceabox_native_snapshot();
         let _ = handle.update(cx, |this, window, cx| {
-            if !snapshot.visible || snapshot.generation != this.display {
+            if !snapshot.visible || snapshot.generation != this.display || snapshot.hwnd != this.hwnd {
                 if this.active {
                     this.suspend(window, cx);
                 }
@@ -410,7 +561,10 @@ impl CeaBoxWindow {
             } else {
                 this.search
                     .update(cx, |input, _| input.cancel_window_drag());
-                if this.had_activation && !this.pinned && !snapshot.executing {
+                // The UI claims the row before the background worker begins.
+                // AppKit can deactivate the window anywhere in that interval.
+                if dismiss_after_blur(this.had_activation, this.pinned, snapshot.executing,
+                    cfg!(target_os = "macos") && this.busy) {
                     host.ceabox_hide();
                     this.suspend(window, cx);
                     return;
@@ -427,7 +581,7 @@ impl CeaBoxWindow {
                 this.refresh_preserving(cx);
             }
             if let Some(error) = platform::take_error(window).ok().flatten() {
-                this.error = Some(error);
+                this.error = Some(visible_error(error));
                 cx.notify();
             }
             if this
@@ -461,7 +615,29 @@ impl CeaBoxWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let search = cx.new(|cx| SearchInput::new(window, cx));
-        search.update(cx, |input, _| input.set_window_draggable(true));
+        search.update(cx, |input, _| {
+            // On Mac the field supports drag-to-select. Only the surrounding
+            // caption starts an AppKit window drag.
+            input.set_window_draggable(!cfg!(target_os = "macos"));
+            #[cfg(target_os = "macos")]
+            input.set_double_click_clears(false);
+        });
+        #[cfg(target_os = "macos")]
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if !this.current() {
+                return;
+            }
+            if window.is_window_active() {
+                this.had_activation = true;
+                this.search.read(cx).focus_handle().focus(window);
+            } else {
+                this.pressed = None;
+                this.search.update(cx, |input, _| input.cancel_window_drag());
+            }
+            // Dismissal stays in maintain(), where the host execution state
+            // and this window's generation are checked together.
+            cx.notify();
+        });
         let subscription =
             cx.subscribe_in(&search, window, |this, _, event, window, cx| match event {
                 SearchEvent::Changed(query) => {
@@ -486,6 +662,8 @@ impl CeaBoxWindow {
             focus: cx.focus_handle(),
             _subscription: subscription,
             _window_drag_subscription: window_drag_subscription,
+            #[cfg(target_os = "macos")]
+            _activation_subscription: activation,
             window_drag_requests: 0,
             source: CeaBoxSource::All,
             query: String::new(),
@@ -607,6 +785,22 @@ impl CeaBoxWindow {
         self.search
             .update(cx, |input, _| input.cancel_window_drag());
         self.active = false;
+        #[cfg(target_os = "macos")]
+        {
+            self.had_activation = false;
+            self.pressed = None;
+            // A hidden window cannot finish an IME candidate. Restore the last
+            // committed query and discard results belonging to this showing.
+            if self.search.read(cx).is_composing() {
+                self.search.update(cx, |input, cx| input.set_text(self.query.clone(), window, cx));
+            }
+            window.blur();
+            self.items.clear();
+            self.list.reset(0);
+            self.results_generation = None;
+            self.selected = None;
+            self.feedback = None;
+        }
         self.search_lease = None;
         self.load = None;
         self.loading = false;
@@ -618,11 +812,20 @@ impl CeaBoxWindow {
         self.scrollbar.cancel();
         self.hovered.clear();
         self.motion.borrow_mut().clear();
+        #[cfg(target_os = "macos")]
+        if let Err(error) = platform::hide_ceabox(window) {
+            log::warn!("Could not hide CeaBox: {error}");
+        }
+        #[cfg(not(target_os = "macos"))]
         let _ = platform::hide(window);
         cx.notify();
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if !self.current() {
+            return;
+        }
         if let Some(host) = &self.host {
             host.ceabox_hide();
         }
@@ -651,7 +854,7 @@ impl CeaBoxWindow {
             platform::begin_owned_move_at_client(window, origin)
         };
         if let Err(error) = result {
-            self.error = Some(error);
+            self.error = Some(visible_error(error));
         }
         cx.notify();
     }
@@ -869,7 +1072,7 @@ impl CeaBoxWindow {
                         }
                         if let Some(error) = delivery.error.clone() {
                             this.has_more = false;
-                            this.error = Some(error);
+                            this.error = Some(visible_error(error));
                         }
                         // A worker can close without a snapshot only when retired.
                         cx.notify();
@@ -908,7 +1111,13 @@ impl CeaBoxWindow {
             .sources
             .iter()
             .filter(|status| !status.available)
-            .find_map(|status| status.message.clone());
+            .find_map(|status| {
+                if cfg!(target_os = "macos") {
+                    Some(cliphost_core::trf!("{}暂不可用", "{} unavailable", source_label(status.source).get()))
+                } else {
+                    status.message.clone()
+                }
+            });
         self.error = None;
         self.search_updates += 1;
         if self.first_results_ms.is_none() && !page.items.is_empty() {
@@ -936,6 +1145,12 @@ impl CeaBoxWindow {
                 .cloned(),
         );
         let new_keys: Vec<_> = items.iter().map(row_key).collect();
+        // The same ID can be edited or moved by an arriving search batch
+        // between mouse-down and release. Don't execute the replacement.
+        #[cfg(target_os = "macos")]
+        if self.pressed.is_some() && self.items.get(previous_index) != items.get(previous_index) {
+            self.pressed = None;
+        }
         self.selected = retain_selection(self.selected.take(), previous_index, &new_keys);
         let changed = self.items != items;
         self.items = items;
@@ -994,7 +1209,57 @@ impl CeaBoxWindow {
         cx.notify();
     }
 
+    // GPUI dispatches the editor's Copy action before raw key events. Respect
+    // a real query selection, otherwise copy the selected result. In particular
+    // Command-C never opens a folder, even though Return can.
+    #[cfg(target_os = "macos")]
+    fn copy_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.current() || !window.is_window_active() || self.search.read(cx).is_composing() {
+            cx.stop_propagation();
+            return;
+        }
+        let has_selection = self.search.read(cx).focus_handle().is_focused(window)
+            && self.search.update(cx, |input, cx| {
+                gpui::EntityInputHandler::selected_text_range(input, false, window, cx)
+                    .is_none_or(|selection| !selection.range.is_empty())
+            });
+        match mac_copy_target(has_selection, self.selected_item().map(mac_result)) {
+            MacCopyTarget::Input => return cx.propagate(),
+            MacCopyTarget::Result => self.execute(window, cx),
+            MacCopyTarget::Ignore => {}
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        {
+            if !self.current() || !window.is_window_active() {
+                return;
+            }
+            if let Some(command) = mac_key(
+                &event.keystroke.key,
+                &event.keystroke.modifiers,
+                event.is_held,
+                self.search.read(cx).is_composing(),
+                self.source,
+            ) {
+                match command {
+                    MacKey::Copy => return self.copy_result(window, cx),
+                    MacKey::FocusSearch => {
+                        self.search.read(cx).focus_handle().focus(window);
+                        self.search.update(cx, |input, cx| input.select_all_text(cx));
+                    }
+                    MacKey::Close => self.dismiss(window, cx),
+                    MacKey::Source(source) => self.choose_source(source, window, cx),
+                    MacKey::ConsumeRepeat => {}
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+        }
         if self.search.read(cx).is_composing()
             || event.keystroke.modifiers.number_of_modifiers() != 0
         {
@@ -1006,6 +1271,7 @@ impl CeaBoxWindow {
             "up" => self.navigate(-1, cx),
             "pagedown" => self.navigate(8, cx),
             "pageup" => self.navigate(-8, cx),
+            #[cfg(not(target_os = "macos"))]
             "tab" => {
                 if !event.is_held {
                     self.execute(window, cx);
@@ -1038,26 +1304,43 @@ impl CeaBoxWindow {
         let Some(item) = self.selected_item().cloned() else {
             return;
         };
-        if !cfg!(windows) && is_quicker_action(&item) {
+        if execution_disabled(&item) {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if !window.is_window_active() || self.search.read(cx).text() != self.query {
             return;
         }
         let Some(host) = self.host.clone() else {
             self.feedback = Some((
-                format!("{}: {} “{}”", tr("预览", "Preview"), action_name(Some(&item)), item.title),
+                if cfg!(target_os = "macos") {
+                    action_name(Some(&item)).to_owned()
+                } else {
+                    format!("{}: {} “{}”", tr("预览", "Preview"), action_name(Some(&item)), item.title)
+                },
                 Instant::now(),
             ));
             cx.notify();
             return;
         };
-        let request = match host.capture_native_ceabox_execute() {
+        #[cfg(target_os = "macos")]
+        let captured = host.capture_macos_ceabox_execute(&item);
+        #[cfg(not(target_os = "macos"))]
+        let captured = host.capture_native_ceabox_execute();
+        let request = match captured {
             Ok(request) => request,
             Err(error) => {
-                self.error = Some(error);
+                self.error = Some(visible_error(error));
                 cx.notify();
                 return;
             }
         };
         self.busy = true;
+        #[cfg(target_os = "macos")]
+        {
+            self.feedback = None;
+            self.error = None;
+        }
         self.operation = self.operation.wrapping_add(1);
         let operation = self.operation;
         let display = self.display;
@@ -1075,15 +1358,20 @@ impl CeaBoxWindow {
                 this.busy = false;
                 match result {
                     Ok(reply) if reply["ok"].as_bool() != Some(false) => {
-                        this.feedback = Some((
-                            format!("{}: {} “{}”", tr("已完成", "Completed"), action_name(Some(&item)), item.title),
-                            Instant::now(),
-                        ));
+                        #[cfg(target_os = "macos")]
+                        let message = if mac_result(&item) == MacResult::Folder {
+                            tr("已打开收藏夹", "Folder opened").to_owned()
+                        } else {
+                            tr("已复制，回到目标应用按 ⌘V 粘贴", "Copied. Press ⌘V in the destination app.").to_owned()
+                        };
+                        #[cfg(not(target_os = "macos"))]
+                        let message = format!("{}: {} “{}”", tr("已完成", "Completed"), action_name(Some(&item)), item.title);
+                        this.feedback = Some((message, Instant::now()));
                     }
                     Ok(reply) => {
-                        this.error = Some(reply["error"].as_str().unwrap_or(tr("操作未完成", "Operation did not complete")).into())
+                        this.error = Some(visible_error(reply["error"].as_str().unwrap_or(tr("操作未完成", "Operation did not complete")).into()))
                     }
-                    Err(error) => this.error = Some(error),
+                    Err(error) => this.error = Some(visible_error(error)),
                 }
                 cx.notify();
             });
@@ -1104,7 +1392,7 @@ impl CeaBoxWindow {
     }
 
     fn choose_source(&mut self, source: CeaBoxSource, window: &mut Window, cx: &mut Context<Self>) {
-        if self.search.read(cx).is_composing() {
+        if self.search.read(cx).is_composing() || !self.current() {
             return;
         }
         self.source = source;
@@ -1252,7 +1540,9 @@ impl CeaBoxWindow {
                     .path(self.tokens.icons.get("star").cloned().unwrap_or_default()).size(px(10.0)).text_color(color(&t.pin))))
             .child(source_label(item.source).get()))
             .when(!context.is_empty(), |element| element.child("·").child(div().min_w_0().truncate().child(context.to_string())));
-        let tail = if selected {
+        let tail = if selected && cfg!(target_os = "macos") && execution_disabled(&item) {
+            "—".to_string()
+        } else if selected {
             "↵".to_string()
         } else if item.source == CeaBoxSource::Clipboard {
             display_time(&item.time)
@@ -1292,7 +1582,8 @@ impl CeaBoxWindow {
                 <div size={px(p.icon_box_size)} flex_none flex items_center justify_center>
                     {svg().path(self.tokens.icons.get(icon).cloned().unwrap_or_default()).size(px(p.icon_size)).text_color(icon_color)}
                 </div>
-                <div flex_1 min_w_0 flex flex_col justify_center gap={px(4.0)}>
+                <div flex_1 min_w_0 flex flex_col justify_center gap={px(4.0)}
+                    mask_sensitive_text={cfg!(target_os = "macos")}>
                     <div w_full min_w_0 line_clamp={1} h={px(p.title_font_size * 1.35)} line_height={relative(1.35)}
                         text_size={px(p.title_font_size)} font_weight={FontWeight::MEDIUM} text_color={color(&t.text)}>{title_text(&item.title, &self.query)}</div>
                     {meta}
@@ -1305,16 +1596,29 @@ impl CeaBoxWindow {
                 if *hovered { this.hovered.insert(hover_key.clone()); } else { this.hovered.remove(&hover_key); }
                 cx.notify();
             }))
-            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                 cx.stop_propagation();
                 if !this.results_current() { return; }
+                if cfg!(target_os = "macos") {
+                    this.pressed = None;
+                    if !this.current() || generation != this.query_generation
+                        || this.search.read(cx).is_composing() || this.scrollbar.is_dragging()
+                        || event.modifiers.modified()
+                        || (event.click_count > 1 && this.selected.as_ref() != Some(&down_key))
+                    { return; }
+                    this.search.read(cx).focus_handle().focus(window);
+                    window.prevent_default();
+                }
                 this.retire_execution();
                 this.selected = Some(down_key.clone());
                 this.pressed = Some((down_key.clone(), generation));
                 cx.notify();
             }))
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, click: &gpui::ClickEvent, window, cx| {
                 let pressed = this.pressed.take();
+                if cfg!(target_os = "macos") && (click.click_count() != 2
+                    || generation != this.query_generation || this.items.get(index) != Some(&item))
+                { return; }
                 if this.results_current() && window.modifiers().number_of_modifiers() == 0
                     && pressed == Some((click_key.clone(), this.query_generation))
                     && this.selected.as_ref() == Some(&click_key)
@@ -1358,6 +1662,11 @@ impl Render for CeaBoxWindow {
         let mut header = rsx! { <div id={"ceabox-caption"} h={px(p.search_height)} flex_none flex items_center gap={px(8.0)} pl={px(12.0)} pr={px(8.0)} /> }
             .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                 this.search.read(cx).focus_handle().focus(window);
+                #[cfg(target_os = "macos")]
+                if event.click_count == 1 && !event.modifiers.modified() {
+                    this.begin_window_drag(event.position, window, cx);
+                }
+                #[cfg(not(target_os = "macos"))]
                 this.search.update(cx, |input, _| input.arm_window_drag(event));
                 cx.stop_propagation();
             }))
@@ -1373,6 +1682,7 @@ impl Render for CeaBoxWindow {
         header = header.child(rsx! { <div flex flex_none items_center h={px(20.0)} pl={px(6.0)} border_l_1 border_color={color(&t.border)} /> }
             .child(self.icon_button("ceabox-pin", "pin", if self.pinned { tr("取消固定", "Unpin window") } else { tr("固定窗口", "Pin window") }, self.pinned, window, cx)
                 .on_click(cx.listener(|this, _, _, cx| {
+                    if !this.current() { return; }
                     this.pinned = !this.pinned;
                     if let Some(host) = &this.host { host.ceabox_set_pinned(this.pinned); }
                     cx.notify();
@@ -1380,8 +1690,13 @@ impl Render for CeaBoxWindow {
             .child(self.icon_button("ceabox-close", "close", tr("关闭 CeaBox（Esc）", "Close CeaBox (Esc)"), false, window, cx)
                 .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx)))));
         let mut tabs = rsx! { <div h={px(p.filter_height)} flex_none px={px(12.0)} flex items_center gap={px(3.0)} border_b_1 border_color={color(&t.border).opacity(0.65)} /> };
-        for source in SEARCH_SOURCES {
+        for (index, source) in SEARCH_SOURCES.into_iter().enumerate() {
             let active = self.source == source;
+            let label = if cfg!(target_os = "macos") && !narrow {
+                format!("{}  ⌘{}", source_label(source).get(), index + 1)
+            } else {
+                source_label(source).get().to_owned()
+            };
             let key: SharedString = format!("ceabox-source-{}", source_name(source)).into();
             let background = self.background(
                 key.clone(),
@@ -1400,7 +1715,7 @@ impl Render for CeaBoxWindow {
             tabs = tabs.child(rsx! { <div id={key.clone()}
                 h={px(24.0)} px={px(8.0)} flex_none flex items_center rounded={px(4.0)}
                 bg={background}
-                text_size={px(12.0)} text_color={color(if active { &t.text } else { &t.text_muted })} cursor_pointer>{source_label(source).get()}</div> }
+                text_size={px(12.0)} text_color={color(if active { &t.text } else { &t.text_muted })} cursor_pointer>{label}</div> }
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                     if *hovered { this.hovered.insert(key.clone()); } else { this.hovered.remove(&key); }
                     cx.notify();
@@ -1503,6 +1818,8 @@ impl Render for CeaBoxWindow {
         }
         let footer_label = if let Some(error) = &self.error {
             error.clone()
+        } else if self.busy && cfg!(target_os = "macos") {
+            tr("处理中…", "Working…").into()
         } else if self.busy {
             tr("正在执行…", "Running…").into()
         } else if self.loading {
@@ -1521,19 +1838,29 @@ impl Render for CeaBoxWindow {
             }
         };
         let execute_label = action_name(self.selected_item());
-        let windows_only = !cfg!(windows) && self.selected_item().is_some_and(is_quicker_action);
-        let can_execute = self.selected_item().is_some() && !self.busy && !windows_only;
-        let hint = if windows_only { execute_label.to_string() } else { format!("{execute_label}  ↵") };
+        let unsupported = self.selected_item().is_some_and(execution_disabled);
+        let can_execute = self.selected_item().is_some() && !self.busy && !unsupported;
+        let hint = if unsupported { execute_label.to_string() } else { format!("{execute_label}  ↵") };
+        #[cfg(target_os = "macos")]
+        let hint = if self.selected_item().map(mac_result) == Some(MacResult::Copy) {
+            if narrow {
+                tr("↵ 复制 · ⌘V 粘贴", "↵ Copy · ⌘V Paste").to_string()
+            } else {
+                tr("回车或 ⌘C 复制，回到目标应用按 ⌘V", "↵ or ⌘C to copy · ⌘V in the destination app").to_string()
+            }
+        } else {
+            hint
+        };
         let execute_button = rsx! { <div id={"ceabox-execute"} flex_none px={px(5.0)} py={px(4.0)} rounded={px(4.0)}
             text_color={color(if can_execute { &t.text_secondary } else { &t.text_muted })}>{hint}</div> }
-            .when(!windows_only, |button| button.cursor_pointer()
+            .when(!unsupported, |button| button.cursor_pointer()
                 .on_click(cx.listener(|this, _, window, cx| this.execute(window, cx))));
         let footer = rsx! { <div h={px(p.footer_height)} flex_none flex items_center gap={px(8.0)} pl={px(19.0)} pr={px(13.0)} border_t_1 border_color={color(&t.border).opacity(0.65)} text_size={px(11.0)} text_color={color(&t.text_muted)}>
             <div flex_1 min_w_0 truncate>{footer_label}</div>
             <div flex_none>{tr("↑ ↓ 选择", "↑ ↓ Select")}</div>
             {execute_button}
         </div> };
-        div()
+        let root = div()
             .id("ceabox-root")
             .relative()
             .size_full()
@@ -1550,7 +1877,106 @@ impl Render for CeaBoxWindow {
             .child(header)
             .child(tabs)
             .child(results)
-            .child(footer)
+            .child(footer);
+        #[cfg(target_os = "macos")]
+        let root = root.capture_action(cx.listener(|this, _: &crate::input::Copy, window, cx| {
+            this.copy_result(window, cx);
+        }));
+        root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_ceabox_window_identity_and_deactivation_protect_pending_execution() {
+        assert!(mac_window_id(0).is_err());
+        assert!(mac_window_id(u64::MAX).is_err());
+        assert_eq!(mac_window_id(42).unwrap(), 42);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(mac_window_id(0x1_0000_002a).unwrap(), 0x1_0000_002a);
+        assert!(!dismiss_after_blur(false, false, false, false));
+        assert!(!dismiss_after_blur(true, false, false, true));
+        assert!(!dismiss_after_blur(true, false, true, false));
+        assert!(!dismiss_after_blur(true, true, false, false));
+        assert!(dismiss_after_blur(true, false, false, false));
+    }
+
+    #[test]
+    fn macos_ceabox_command_and_source_keys_preserve_composing_text() {
+        use CeaBoxSource::{All, Clipboard, Favorite};
+        use MacKey::{Close, ConsumeRepeat, Copy, FocusSearch, Source};
+        let command = gpui::Modifiers { platform: true, ..Default::default() };
+        let plain = gpui::Modifiers::default();
+        let shift = gpui::Modifiers { shift: true, ..plain };
+        for (key, action) in [
+            ("1", Source(All)), ("2", Source(Favorite)), ("3", Source(Clipboard)),
+            ("c", Copy), ("f", FocusSearch), ("w", Close),
+        ] {
+            assert_eq!(mac_key(key, &command, false, false, All), Some(action));
+            assert_eq!(mac_key(key, &command, true, false, All), Some(ConsumeRepeat));
+            assert_eq!(mac_key(key, &command, false, true, All), None);
+            assert_eq!(mac_key(key, &plain, false, false, All), None);
+        }
+        let other = gpui::Modifiers { shift: true, ..command };
+        assert_eq!(mac_key("f", &other, false, false, All), None);
+        for (source, next) in [(All, Favorite), (Favorite, Clipboard), (Clipboard, All)] {
+            assert_eq!(mac_key("tab", &plain, false, false, source), Some(Source(next)));
+            assert_eq!(mac_key("tab", &shift, false, false, next), Some(Source(source)));
+            assert_eq!(mac_key("tab", &plain, false, true, source), None);
+        }
+        for key in ["a", "v", "x", "z", "left", "right"] {
+            assert_eq!(mac_key(key, &command, false, false, All), None);
+        }
+    }
+
+    #[test]
+    fn macos_ceabox_copy_respects_text_selection_and_never_opens_folders() {
+        use CeaBoxSource::{Clipboard, Favorite};
+        let fixture: Value = serde_json::from_str(FIXTURE_JSON).unwrap();
+        let mut item = fixture_item(&fixture["items"][0]);
+        for source in [Favorite, Clipboard] {
+            item.source = source;
+            item.target.source = source;
+            for kind in ["TextClipItem", "HtmlClipItem", "QQRichTextItem", "ImageClipItem", "FileClipItem", "LinkClipItem"] {
+                item.kind = kind.into();
+                assert_eq!(mac_result(&item), MacResult::Copy);
+                assert_eq!(mac_copy_target(false, Some(mac_result(&item))), MacCopyTarget::Result);
+                assert_eq!(mac_copy_target(true, Some(mac_result(&item))), MacCopyTarget::Input);
+            }
+            for kind in ["CmdClipItem", "ActionClipItem", "StepClipItem", "Unknown"] {
+                item.kind = kind.into();
+                assert_eq!(mac_result(&item), MacResult::Unsupported);
+                assert_eq!(mac_copy_target(false, Some(mac_result(&item))), MacCopyTarget::Ignore);
+            }
+        }
+        item.source = Favorite;
+        item.target.source = Favorite;
+        item.kind = "FavoriteClipItem".into();
+        assert_eq!(mac_result(&item), MacResult::Folder);
+        item.kind = "TextClipItem".into();
+        item.is_folder = true;
+        assert_eq!(mac_result(&item), MacResult::Folder);
+        assert_eq!(mac_copy_target(false, Some(mac_result(&item))), MacCopyTarget::Ignore);
+        assert_eq!(mac_copy_target(true, Some(mac_result(&item))), MacCopyTarget::Input);
+        assert_eq!(mac_copy_target(false, None), MacCopyTarget::Ignore);
+        assert_eq!(mac_copy_target(true, None), MacCopyTarget::Input);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_ceabox_display_preserves_private_revision_and_omits_raw_errors() {
+        let fixture: Value = serde_json::from_str(FIXTURE_JSON).unwrap();
+        let mut item = fixture_item(&fixture["items"][0]);
+        item.macos_revision = Some([42; 32]);
+        let original = item.clone();
+        let _ = title_text(&item.title, "项目");
+        let _ = action_label(Some(&item));
+        assert_eq!(item, original);
+        assert_eq!(item.clone().macos_revision, Some([42; 32]));
+        assert!(!visible_error("private-file-name".into()).contains("private-file-name"));
     }
 }
 
@@ -1603,10 +2029,21 @@ mod localization_tests {
             let item = CeaBoxItem {
                 id: "用户-id".into(), source, kind: kind.into(), title: "用户原文".into(),
                 context: "D:\\文档".into(), time: String::new(), is_folder,
+                #[cfg(target_os = "macos")]
+                macos_revision: None,
                 target: cliphost_core::ceabox::CeaBoxExecutionTarget { source, id: "用户-id".into() },
             };
             let key = row_key(&item);
             let Text(zh, en) = action_label(Some(&item));
+            let (chinese, english) = if cfg!(target_os = "macos") {
+                match kind {
+                    "FolderClipItem" => ("打开收藏夹", "Open folder"),
+                    "ActionClipItem" => ("不支持", "Unsupported"),
+                    _ => ("复制", "Copy"),
+                }
+            } else {
+                (chinese, english)
+            };
             assert_eq!(tr_for(LanguageMode::Chinese, zh, en), chinese);
             assert_eq!(tr_for(LanguageMode::English, zh, en), english);
             assert_eq!(row_key(&item), key);
@@ -1616,8 +2053,9 @@ mod localization_tests {
             assert_eq!(item.context, "D:\\文档");
         }
         let Text(zh, en) = action_label(None);
-        assert_eq!(tr_for(LanguageMode::Chinese, zh, en), "粘贴");
-        assert_eq!(tr_for(LanguageMode::English, zh, en), "Paste");
+        let expected = if cfg!(target_os = "macos") { ("复制", "Copy") } else { ("粘贴", "Paste") };
+        assert_eq!(tr_for(LanguageMode::Chinese, zh, en), expected.0);
+        assert_eq!(tr_for(LanguageMode::English, zh, en), expected.1);
     }
 }
 

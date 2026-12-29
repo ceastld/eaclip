@@ -87,7 +87,7 @@ fn fifo_preview_clipboard_sequence() -> Option<i64> {
     // Headless fixtures must never probe the user's clipboard. Pure guard
     // tests inject sequences to cover copies before capture is committed.
     #[cfg(target_os = "macos")]
-    { crate::clipboard_payload::fifo_version() }
+    { crate::clipboard_payload::pasteboard_version() }
     #[cfg(not(target_os = "macos"))]
     { (!crate::clipboard::is_headless()).then(crate::clipboard::sequence_number).map(i64::from) }
 }

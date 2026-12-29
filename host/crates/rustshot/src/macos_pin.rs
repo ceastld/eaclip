@@ -13,6 +13,7 @@ pub enum PinError {
     ClipboardUnavailable,
     NoDisplay,
     Unavailable,
+    NoClosedPin,
 }
 
 impl fmt::Display for PinError {
@@ -25,6 +26,7 @@ impl fmt::Display for PinError {
             Self::ClipboardUnavailable => "无法访问剪贴板，请确认访问权限后重试。",
             Self::NoDisplay => "无法找到可用的显示器。",
             Self::Unavailable => "暂时无法操作贴图。",
+            Self::NoClosedPin => "没有可恢复的最近关闭贴图。",
         })
     }
 }
@@ -74,6 +76,8 @@ unsafe extern "C" {
     fn rustshot_macos_pin_test_batch_layout() -> bool;
     #[cfg(test)]
     fn rustshot_macos_pin_test_session(guardrails: bool) -> i32;
+    #[cfg(test)]
+    fn rustshot_macos_pin_test_reopen(privacy: bool) -> i32;
 }
 
 /// Main thread only. Pending edits, saves and image batches must finish before quit.
@@ -90,6 +94,7 @@ fn check(status: i32) -> Result<(), PinError> {
         4 => PinError::LimitReached,
         5 => PinError::ClipboardUnavailable,
         6 => PinError::NoDisplay,
+        8 => PinError::NoClosedPin,
         _ => PinError::Unavailable,
     })
 }
@@ -180,6 +185,16 @@ pub fn close_all() -> Result<(), PinError> {
     check(unsafe { rustshot_macos_pin_command(4) })
 }
 
+/// Restore the last individually closed pin once, without reading the saved session.
+pub fn reopen_last() -> Result<(), PinError> {
+    check(unsafe { rustshot_macos_pin_command(5) })
+}
+
+/// Drop the one in-memory recovery entry without changing the desktop or disk.
+pub fn clear_last_closed() -> Result<(), PinError> {
+    check(unsafe { rustshot_macos_pin_command(6) })
+}
+
 fn session(command: i32, root: &Path) -> Result<(), PinError> {
     let path = root.to_str().ok_or(PinError::Unavailable)?;
     if !root.is_absolute() || path.len() > 4096 || path.as_bytes().contains(&0) {
@@ -199,7 +214,8 @@ pub fn restore_session(root: &Path) -> Result<(), PinError> {
     session(1, root)
 }
 
-/// Ask before deleting only the saved snapshot. Open windows are untouched.
+/// Ask before clearing the saved snapshot and the in-memory recovery entry.
+/// Open windows are untouched.
 pub fn clear_session(root: &Path) -> Result<(), PinError> {
     session(2, root)
 }
@@ -284,6 +300,17 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_pin_reopen_is_single_use_and_keeps_layout_on_failed_restore() {
+        assert_eq!(check(8), Err(PinError::NoClosedPin));
+        assert_eq!(unsafe { rustshot_macos_pin_test_reopen(false) }, 0);
+    }
+
+    #[test]
+    fn macos_pin_reopen_discards_private_edits_and_counts_only_the_current_raster() {
+        assert_eq!(unsafe { rustshot_macos_pin_test_reopen(true) }, 0);
+    }
 
     #[test]
     fn macos_pin_session_roundtrips_text_redacted_pixels_and_layout() {

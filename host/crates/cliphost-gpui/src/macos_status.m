@@ -10,12 +10,13 @@ extern void *eaclip_queue_snapshot(int32_t pid);
 extern void eaclip_queue_release(void *snapshot);
 enum { ECShow = 1, ECRegion, ECPin, ECAnnotate, ECManage, ECRecord, ECStop, ECQuit,
        ECMultiscreen, ECGallery, ECQuickSave, ECFavorites,
-       ECQueueCopy, ECQueuePaste, ECQueueCancel, ECSettings };
+       ECQueueCopy, ECQueuePaste, ECQueueCancel, ECSettings, ECSearch };
 static EaClipAction ecSend;
 static const OSType ecSignature = 0x4541434C; // EACL
 static EventHotKeyRef ecKeys[3];
 static EventHandlerRef ecHandler;
 static EventHotKeyRef ecNext;
+static EventHotKeyRef ecSearch;
 static uint64_t ecToken, ecDown;
 static int32_t ecReceiver;
 static void *ecHeldTarget;
@@ -75,12 +76,18 @@ static OSStatus ecPressed(EventHandlerCallRef next, EventRef event, void *unused
         }
         return noErr;
     }
+    if (key.id == ECSearch && ecSearch) {
+        if (GetEventKind(event) == kEventHotKeyPressed) ecSend(ECSearch,0,NULL);
+        return noErr;
+    }
     if (key.id < ECShow || key.id > ECPin || !ecKeys[key.id-1]) return eventNotHandledErr;
     if (GetEventKind(event) == kEventHotKeyPressed) ecSend(key.id,0,0);
     return noErr;
 }
 
 static void ecDisable(void) {
+    if (ecSearch) UnregisterEventHotKey(ecSearch);
+    ecSearch = NULL;
     for (int i = 0; i < 3; i++) {
         if (ecKeys[i]) UnregisterEventHotKey(ecKeys[i]);
         ecKeys[i] = NULL;
@@ -102,6 +109,10 @@ static BOOL ecEnable(void) {
             return NO;
         }
     }
+    // A busy search shortcut must not take the other three shortcuts away.
+    EventHotKeyID search = {ecSignature, ECSearch};
+    if (RegisterEventHotKey(kVK_ANSI_B, cmdKey | optionKey, search,
+                            GetApplicationEventTarget(), 0, &ecSearch) != noErr) ecSearch = NULL;
     ecQueueShortcut();
     return YES;
 }
@@ -110,6 +121,7 @@ static BOOL ecEnable(void) {
 @property(strong) NSStatusItem *item;
 @property BOOL chinese;
 @property(strong) NSMenuItem *queueCopy, *queuePaste, *queueCancel, *queueSeparator;
+@property(strong) NSMenuItem *search;
 @property NSUInteger next, total;
 @end
 
@@ -124,6 +136,8 @@ static BOOL ecEnable(void) {
     } else ecSend((uint32_t)sender.tag,0,0);
 }
 - (void)renderQueue {
+    NSString *search = self.chinese ? @"搜索历史与收藏…" : @"Search History and Favorites…";
+    self.search.title = ecSearch ? [search stringByAppendingString:@"    ⌥⌘B"] : search;
     for (NSMenuItem *item in @[_queueCopy,_queuePaste,_queueCancel,_queueSeparator])
         item.hidden = !ecToken;
     _queueCopy.enabled = _queuePaste.enabled = !ecWorking;
@@ -189,6 +203,9 @@ static BOOL ecEnable(void) {
                 action:@selector(performItem:) keyEquivalent:@""];
             favorites.target = self;
             favorites.tag = ECFavorites;
+            _search = [menu addItemWithTitle:@"" action:@selector(performItem:) keyEquivalent:@""];
+            _search.target = self;
+            _search.tag = ECSearch;
             _queueSeparator = NSMenuItem.separatorItem;
             [menu addItem:_queueSeparator];
             _queuePaste = [menu addItemWithTitle:@"" action:@selector(performItem:) keyEquivalent:@""];

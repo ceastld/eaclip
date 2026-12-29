@@ -1718,6 +1718,33 @@ pub(crate) fn initialize_ceabox_geometry(
     }))
 }
 
+// GPUI's window ID is an ownership token, not an NSWindow address. Borrow
+// only this window's view, on the main thread, for the duration of the call.
+#[cfg(target_os = "macos")]
+fn macos_ceabox_window(window: &gpui::Window, operation: u32) -> Result<(), String> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    unsafe extern "C" {
+        fn eaclip_ceabox_window(view: *mut std::ffi::c_void, operation: u32) -> bool;
+    }
+    let handle = HasWindowHandle::window_handle(window).map_err(|e| e.to_string())?;
+    if let RawWindowHandle::AppKit(app) = handle.as_raw() {
+        if unsafe { eaclip_ceabox_window(app.ns_view.as_ptr(), operation) } {
+            return Ok(());
+        }
+    }
+    Err(cliphost_core::i18n::tr("搜索窗口不可用。", "Search window unavailable.").into())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn show_ceabox(window: &mut gpui::Window) -> Result<(), String> {
+    macos_ceabox_window(window, 1)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn hide_ceabox(window: &gpui::Window) -> Result<(), String> {
+    macos_ceabox_window(window, 0)
+}
+
 #[cfg(not(windows))]
 pub(crate) fn initialize_ceabox_geometry(
     window: &gpui::Window,
@@ -2234,6 +2261,14 @@ pub fn begin_host_move_at_client(
             }
             Ok(())
         }))
+    }
+    #[cfg(target_os = "macos")]
+    if label == "ceabox" {
+        let state = host.ceabox_native_snapshot();
+        if !state.visible || state.hwnd != window.window_handle().window_id().as_u64() as isize {
+            return Ok(());
+        }
+        return macos_ceabox_window(window, 2);
     }
     #[cfg(not(windows))] { let _ = (host, label, origin); begin_owned_move(window) }
 }

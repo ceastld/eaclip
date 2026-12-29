@@ -145,7 +145,7 @@ impl Queue {
 #[cfg(target_os = "macos")]
 mod native {
     use super::*;
-    use crate::clipboard_payload::{fifo_version, prepare_fifo_image, PreparedClipboard};
+    use crate::clipboard_payload::pasteboard_version;
     use std::ffi::c_void;
 
     #[derive(Default)]
@@ -299,38 +299,6 @@ mod native {
             Ok(item)
         }
 
-        fn prepare(
-            &self,
-            host: &HostState,
-            item: &ClipRecord,
-        ) -> Result<PreparedClipboard, String> {
-            let (paths, opts) = {
-                let inner = host.inner.lock();
-                (
-                    inner.paths.clone(),
-                    paste_options_from_config(&inner.config),
-                )
-            };
-            if item.kind == ClipKind::ImageClipItem {
-                let path = Path::new(item.image_path.as_deref().ok_or(CHANGED)?);
-                if !path.starts_with(&paths.image_library)
-                    || !paths.is_allowed_image_content_file(path)
-                {
-                    return Err(CHANGED.into());
-                }
-                let bytes = macos_local_paths::read_local_image(
-                    path,
-                    crate::clipboard_sync::MAX_IMAGE_BYTES as u64,
-                )
-                .ok_or("请确认受管图片仍可访问且未超过 32 MiB。")?;
-                if !crate::model::sha256_hex(&bytes).eq_ignore_ascii_case(&item.content_hash) {
-                    return Err(CHANGED.into());
-                }
-                return prepare_fifo_image(bytes);
-            }
-            crate::paste::prepare_copy_record(item, &opts)
-        }
-
         fn deliver(
             &self,
             host: &HostState,
@@ -351,7 +319,7 @@ mod native {
             } else {
                 Vec::new()
             };
-            let prepared = self.prepare(host, &item)?;
+            let prepared = host.prepare_macos_record(&item, Some(&item.content_hash))?;
             let _write = host.clipboard_operation.try_lock().ok_or(BUSY)?;
             let verify = || -> Result<(), String> {
                 self.current(host)?;
@@ -361,7 +329,7 @@ mod native {
                 self.load(host)?;
                 self.current(host)
             };
-            let version = prepared.write_macos_fifo(self.board, || {
+            let version = prepared.write_macos_if_unchanged(self.board, || {
                 if let Some(target) = &target {
                     target.check(self.board, false, self, host)?;
                 }
@@ -427,7 +395,7 @@ mod native {
                     q.cancelled.clone(),
                 )
             };
-            if expired || (!status.3 && (version.is_none() || fifo_version() != version)) {
+            if expired || (!status.3 && (version.is_none() || pasteboard_version() != version)) {
                 let mut inner = self.inner.lock();
                 // Reading changeCount may race our own successful write. Never
                 // cancel the replacement head or a newly armed queue.
@@ -453,7 +421,7 @@ mod native {
             received: Instant,
         ) -> Result<(), String> {
             self.require_external_effects("advance Mac paste queue")?;
-            let board = fifo_version().ok_or(RETIRED)?;
+            let board = pasteboard_version().ok_or(RETIRED)?;
             let step = {
                 let mut inner = self.inner.lock();
                 let until = deadline(&inner).ok_or(RETIRED)?;
