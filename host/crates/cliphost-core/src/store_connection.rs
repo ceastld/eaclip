@@ -201,6 +201,12 @@ impl StoreConnection {
     pub fn change_stamp(&self) -> rusqlite::Result<(u64, i64)> {
         Ok((self.inner.total_changes(), self.version()?))
     }
+    // Last AX gate: read the connection's in-memory counter without issuing a
+    // statement, taking a filesystem lock, or polling the document projection.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn local_change_count(&self) -> u64 {
+        self.inner.total_changes()
+    }
     pub fn is_document_store(&self) -> bool {
         self.documents.is_some()
     }

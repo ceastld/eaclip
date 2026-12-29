@@ -147,9 +147,17 @@ fn append_files(
     if existing.is_empty() {
         return Err("找不到可复制的文件。".into());
     }
-    for path in existing {
-        let url = url::Url::from_file_path(&path).map_err(|_| "需要本地文件的绝对路径。")?;
-        if seen.insert(path) {
+    append_urls(items, &existing, seen)
+}
+
+fn append_urls(
+    items: &mut Vec<Item>,
+    paths: &[String],
+    seen: &mut HashSet<String>,
+) -> Result<(), String> {
+    for path in paths {
+        let url = url::Url::from_file_path(path).map_err(|_| "需要本地文件的绝对路径。")?;
+        if seen.insert(path.clone()) {
             items.push(vec![(FILE, url.to_string().into_bytes())]);
         }
     }
@@ -316,6 +324,18 @@ fn records(
     new_line: bool,
     standard: bool,
 ) -> Result<Vec<Item>, String> {
+    record_items(records, plain_only, new_line, standard, None)
+}
+
+type PinnedImage<'a> = dyn Fn(&ClipRecord) -> Result<Vec<u8>, String> + 'a;
+
+fn record_items(
+    records: &[ClipRecord],
+    plain_only: bool,
+    new_line: bool,
+    standard: bool,
+    pinned: Option<&PinnedImage<'_>>,
+) -> Result<Vec<Item>, String> {
     let mut items = Vec::new();
     let mut seen = HashSet::new();
     let mut texts = Vec::new();
@@ -324,13 +344,22 @@ fn records(
     for record in records {
         match record.kind {
             ClipKind::ImageClipItem => {
-                let path = record.image_path.as_deref().ok_or("找不到图片。")?;
-                let item = image_item(Path::new(path), false)?;
+                let item = if let Some(read) = pinned {
+                    image_bytes_item(read(record)?, false)?
+                } else {
+                    let path = record.image_path.as_deref().ok_or("找不到图片。")?;
+                    image_item(Path::new(path), false)?
+                };
                 image_bytes += item.iter().map(|(_, data)| data.len() as u64).sum::<u64>();
                 if image_bytes > clipboard_sync::MAX_IMAGE_PIXELS * 4 {
                     return Err("所选图片过大，请分批复制。".into());
                 }
                 items.push(item);
+            }
+            // A pinned batch was checked as a whole. Do not probe linked
+            // paths again or silently omit a changed URL during preparation.
+            ClipKind::FileClipItem if pinned.is_some() => {
+                append_urls(&mut items, &record.file_paths, &mut seen)?
             }
             ClipKind::FileClipItem => append_files(&mut items, &record.file_paths, &mut seen)?,
             ClipKind::TextClipItem
@@ -379,6 +408,34 @@ pub(super) fn prepare_records(
         require_output_projection(item)?;
     }
     prepare(|| records(items, plain_only, new_line, standard))
+}
+
+/// Preserve ordinary single/multi copy formatting while taking every image
+/// from a checked descriptor. Under test Board::new is always private.
+pub(crate) fn prepare_pinned_records(
+    items: &[ClipRecord],
+    options: &crate::paste::PasteOptions,
+    read: &PinnedImage<'_>,
+) -> Result<(PreparedClipboard, i64), String> {
+    for item in items {
+        require_output_projection(item)?;
+    }
+    #[cfg(not(test))]
+    if pasteboard_version().is_none() {
+        return Err(UNSUPPORTED.into());
+    }
+    let single = items.len() == 1;
+    let payload = prepare_on_board(Board::new(), || {
+        record_items(
+            items,
+            options.plain_text,
+            single && options.paste_with_new_line,
+            single && options.standard_paste,
+            Some(read),
+        )
+    })?;
+    let version = payload.macos.as_ref().ok_or(UNSUPPORTED)?.version;
+    Ok((payload, version))
 }
 
 impl Prepared {
@@ -472,6 +529,38 @@ mod tests {
         let mut record = ClipRecord::new_text(text, "fixture");
         record.kind = kind;
         record
+    }
+
+    #[test]
+    fn macos_list_paste_private_board_respects_plain_and_multi_copy_formats() {
+        let mut html = record(ClipKind::HtmlClipItem, "one");
+        html.html_data = Some("<b>one</b>".into());
+        let rows = [html, record(ClipKind::TextClipItem, "two")];
+        for count in 1..=2 {
+            let opts = crate::paste::PasteOptions {
+                plain_text: count == 1,
+                paste_with_new_line: true,
+                ..Default::default()
+            };
+            let (payload, version) =
+                prepare_pinned_records(&rows[..count], &opts, &|_| panic!("no image expected"))
+                    .unwrap();
+            let prepared = payload.macos.unwrap();
+            prepared.write_queue(version, || Ok(())).unwrap();
+            if count == 1 {
+                expect(&prepared, 0, TEXT, b"one\r\n");
+                expect(&prepared, 0, HTML, &[]);
+                expect(&prepared, 0, RTF, &[]);
+            } else {
+                expect(&prepared, 0, TEXT, b"one\r\ntwo");
+                expect(
+                    &prepared,
+                    0,
+                    HTML,
+                    b"<b>one</b><br><span style=\"white-space:pre-wrap\">two</span>",
+                );
+            }
+        }
     }
 
     #[test]

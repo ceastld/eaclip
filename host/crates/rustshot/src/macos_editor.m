@@ -41,7 +41,7 @@ typedef NS_ENUM(NSInteger, RSETool) {
     RSESelect, RSEPolygon, RSERegions, RSEEdit, RSEPen, RSEHighlight, RSELine, RSEArrow, RSEBox, RSEOval, RSEText,
     RSENumber, RSEMosaic, RSECover, RSELocalFill, RSEPicker, RSEColour, RSEWeight, RSEUndo, RSERedo,
     RSERecognize, RSECode, RSEScroll, RSEMovie, RSEPin, RSESave, RSEQuickSave, RSECopy, RSECancel,
-    RSEApplyPin, RSEObjects, RSEWatermark, RSESpotlight, RSELens, RSEEffect
+    RSEApplyPin, RSEObjects, RSEWatermark, RSESpotlight, RSELens, RSEEffect, RSEStitch
 };
 typedef NS_ENUM(NSInteger, RSEObjectAction) {
     RSEObjectCopy, RSEObjectPaste, RSEObjectDuplicate, RSEObjectRaise, RSEObjectLower,
@@ -821,12 +821,33 @@ static int rseFillColor(RSEFillJob *job, uint32_t *rgb) {
     } @finally { CGContextRelease(ctx); }
 }
 
+@class RSECanvas;
+// The window owns exactly one active canvas and at most one parked canvas.
+// A result remembers only the identities of its immutable inputs. It cannot
+// retain discarded source annotations, masks or original pixels on its own.
+@interface RSEStitchBase : NSObject
+@property(weak) RSECanvas *origin;
+@property uintptr_t sourceID;
+@property(weak) NSArray *marks;
+@property(weak) RSShape *shape;
+@property(weak) RSWatermark *watermark;
+@property BOOL hadWatermark;
+@property(copy) NSString *title;
+@property(atomic) BOOL cancelled;
+@end
+@implementation RSEStitchBase
+@end
+
 @interface RSEWindow : NSPanel
+@property(strong) RSECanvas *parked;
 @end
 @interface RSECanvas : NSView <NSWindowDelegate>
 @property(strong) id source;
 @property(strong) id opaqueSource;
 @property(strong) RSEFillJob *fillJob;
+@property(strong) RSEStitchBase *stitchJob, *stitchBase;
+@property BOOL rendering, renderCancelled;
+@property(strong) NSButton *stitchButton;
 @property(copy) NSArray<RSEMark *> *marks, *picks, *preview, *copiedMarks;
 @property(strong) RSWatermark *watermark;
 @property(strong) NSMutableArray<RSEChange *> *history, *undone;
@@ -854,6 +875,10 @@ static int rseFillColor(RSEFillJob *job, uint32_t *rgb) {
 @property(copy) NSString *quickFolder;
 @property(copy) RSEPinApply applyToPin;
 - (void)invoke:(RSETool)tool;
+- (void)invoke:(RSETool)tool confirmed:(BOOL)confirmed;
+- (BOOL)matchesStitch:(RSEStitchBase *)base;
+- (BOOL)hasResultEdits;
+- (void)configure;
 - (void)refresh;
 - (BOOL)finishShape;
 @end
@@ -935,12 +960,25 @@ static BOOL rseCopyString(NSString *text) {
 - (RSEMark *)picked { return self.picks.lastObject; }
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
-- (BOOL)windowShouldClose:(NSWindow *)sender { return !self.saving && !self.scrolling; }
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    if (self.saving || self.scrolling || sender.attachedSheet) return NO;
+    if (self.stitchJob || self.stitchBase || [(RSEWindow *)sender parked].hasResultEdits) {
+        [self invoke:RSECancel];
+        return NO;
+    }
+    return YES;
+}
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (void)resetCursorRects {
     [self addCursorRect:self.bounds cursor:self.tool == RSEEdit && !self.shapeDraft ? NSCursor.arrowCursor : NSCursor.crosshairCursor];
 }
 - (void)windowWillClose:(NSNotification *)note {
+    RSEWindow *owner = note.object;
+    self.stitchJob.cancelled = YES;
+    self.stitchJob = self.stitchBase = nil;
+    owner.parked.applyToPin = nil;
+    owner.parked.copiedMarks = nil;
+    owner.parked = nil;
     self.copiedMarks = nil;
     self.applyToPin = nil;
     self.fillJob.cancelled = YES;
@@ -1088,7 +1126,8 @@ static BOOL rseCopyString(NSString *text) {
         @[@"", @"水印", @"添加、编辑或移除选区内的文字和图片水印"],
         @[@"scope", @"聚光", @"聚光灯 S · 框选要突出的区域，可连续添加。⇧ 画正方形"],
         @[@"plus.magnifyingglass", @"放大", @"局部放大 Z · 拖出放大框，⇧ 画正方形，移动后放大新位置"],
-        @[@"", @"强度", @"调整聚光灯暗度或局部放大倍数"]
+        @[@"", @"强度", @"调整聚光灯暗度或局部放大倍数"],
+        @[@"", @"拼接并编辑", @"在拼接后的画面上继续标注 ⌘J"]
     ];
     NSInteger i = 0;
     for (NSArray *entry in actions) {
@@ -1096,7 +1135,8 @@ static BOOL rseCopyString(NSString *text) {
         button.tag = i++;
         if (button.tag == RSEApplyPin && !self.applyToPin) continue;
         if (!self.overlay && (button.tag == RSEScroll || button.tag == RSEMovie)) continue;
-        button.bordered = NO;
+        button.bordered = button.tag == RSEStitch;
+        if (button.tag == RSEStitch) self.stitchButton = button;
         button.focusRingType = NSFocusRingTypeNone;
         button.refusesFirstResponder = YES;
         button.toolTip = entry[2];
@@ -1129,9 +1169,11 @@ static BOOL rseCopyString(NSString *text) {
 - (void)layout {
     [super layout];
     if (!self.bar) return;
-    NSInteger columns = MAX(1, MIN((NSInteger)self.bar.subviews.count,
-                                   (NSInteger)((NSWidth(self.bounds) - 32)/36)));
-    NSInteger rows = (self.bar.subviews.count + columns - 1)/columns;
+    NSInteger capacity = MAX(1,(NSInteger)((NSWidth(self.bounds)-32)/36));
+    NSInteger span = self.stitchButton.hidden ? 0 : MIN(3,capacity);
+    NSInteger count = (NSInteger)self.bar.subviews.count - 1 + span;
+    NSInteger columns = MAX(1,MIN(count,capacity));
+    NSInteger rows = (count+columns-1)/columns;
     CGFloat width = columns*36+12, height = rows*34+10;
     CGFloat y = MAX(0, NSHeight(self.bounds) - height - 14);
     [self.bar setFrameSize:NSMakeSize(width, height)];
@@ -1143,8 +1185,10 @@ static BOOL rseCopyString(NSString *text) {
     }
     CGFloat x = floor((NSWidth(self.bounds)-width)/2);
     [self.bar setFrameOrigin:NSMakePoint(x,y)];
-    NSInteger slot = 0;
+    self.stitchButton.frame = NSMakeRect(6,5+(rows-1)*34,MAX(1,span)*36,34);
+    NSInteger slot = span;
     for (NSView *item in self.bar.subviews) {
+        if (item == self.stitchButton) continue;
         NSInteger i = slot++;
         item.frame = NSMakeRect(6+(i%columns)*36,5+(rows-1-i/columns)*34,36,34);
     }
@@ -1152,6 +1196,10 @@ static BOOL rseCopyString(NSString *text) {
 }
 - (void)refresh {
     BOOL valid = !NSIsEmptyRect(self.selection);
+    RSEWindow *owner = (RSEWindow *)self.window;
+    BOOL resume = [self matchesStitch:owner.parked.stitchBase];
+    if (!self.stitchBase && owner.parked && !resume && !owner.parked.hasResultEdits && !self.shapeDraft)
+        owner.parked = nil;
     RSShape *draft = self.shapeDraft;
     RSShapeInfo info = draft ? draft.info : (RSShapeInfo){0};
     BOOL ready = info.polygon ? info.count >= 3 : info.outputWidth != 0;
@@ -1180,6 +1228,20 @@ static BOOL rseCopyString(NSString *text) {
             button.enabled = !self.working && (i == RSECancel || i == RSEPolygon || i == RSERegions ||
                 (i == RSEUndo && info.count) || (i == RSERedo && self.shapeRedo.count) || (output && ready));
         }
+        if (i == RSEStitch) {
+            button.hidden = self.stitchBase ? draft != nil :
+                (draft ? info.polygon : (!self.shape || self.shape.info.polygon));
+            button.enabled = !button.hidden && !self.working && !self.selecting && !self.editingDrag &&
+                !self.draft && !self.regionDragging && (!draft || ready);
+            button.title = self.stitchBase ? @"返回原图" : (resume && !draft ? @"继续成品" : @"拼接并编辑");
+            button.accessibilityLabel = button.title;
+            button.toolTip = self.stitchBase ? @"保留成品并返回原图 ⌘J" : @"在拼接成品上继续标注 ⌘J";
+        }
+        if (i == RSECancel && self.stitchJob) button.enabled = !self.stitchJob.cancelled;
+        if (i == RSECancel && self.rendering && !self.saving)
+            button.enabled = !self.renderCancelled;
+        if (i == RSECancel) button.toolTip = self.stitchJob ? @"取消拼接 Esc" :
+            (self.stitchBase && !draft ? @"返回原图 Esc" : @"取消 Esc");
         if (i == RSEQuickSave && rsqDirectory().length)
             button.toolTip = [NSString stringWithFormat:@"快速保存 PNG ⌃⌘S\n%@",rsqDirectory()];
         button.contentTintColor = i == RSEColour ? (self.picked.colour ?: self.sample ?: self.palette[self.colourIndex]) :
@@ -1194,7 +1256,7 @@ static BOOL rseCopyString(NSString *text) {
     if (draft) {
         self.hint.stringValue = info.polygon ?
             [NSString stringWithFormat:@"多边形 · %u 点    单击加点    双击或 ↩ 闭合    ⌘Z 撤销    Esc 取消",info.count] :
-            [NSString stringWithFormat:@"多孔 %u/32 · %u × %u px    拖选增加    ⌥ 拖选扣除    ↩ 拼接    Esc 取消",
+            [NSString stringWithFormat:@"多孔 %u/32 · %u × %u px    ⌥ 拖选扣除    ↩ 确认    ⌘J 拼接并编辑    Esc 取消",
                 info.count,info.outputWidth,info.outputHeight];
     }
     else if (self.quickFolder) self.hint.stringValue = @"拖动选择区域，松开即快速保存    Esc 取消";
@@ -1227,6 +1289,13 @@ static BOOL rseCopyString(NSString *text) {
             break;
         }
     }
+    if (self.stitchJob) self.hint.stringValue = self.stitchJob.cancelled ?
+        @"正在取消拼接…" : @"正在拼接选区和标注…    Esc 取消";
+    else if (self.stitchBase && !draft && !self.picked && !self.shape &&
+             !self.applyToPin && self.tool != RSELocalFill && self.effectTool == RSESelect)
+        self.hint.stringValue = valid ? [NSString stringWithFormat:
+            @"拼接成品 · %.0f × %.0f px    ⌘J 返回原图    ↩ 复制    ⌘S 另存",
+            NSWidth(self.selection),NSHeight(self.selection)] : @"拼接成品    拖选范围或 ⌘A 全选    ⌘J 返回原图";
     self.needsLayout = YES;
     self.needsDisplay = YES;
 }
@@ -1555,6 +1624,154 @@ static BOOL rseCopyString(NSString *text) {
         (self.overlay || !NSEqualRects(self.selection,self.full)))
         [self stepShape:RSAddArea value:self.selection];
 }
+
+// The source and result are separate documents. In particular, unpacking
+// a redacted result is never implemented by undoing a raster operation.
+- (BOOL)hasResultEdits {
+    return self.stitchBase && (self.history.count || self.undone.count || self.marks.count ||
+        self.shape || self.watermark || !NSEqualRects(self.selection,self.full));
+}
+- (BOOL)matchesStitch:(RSEStitchBase *)base {
+    return base && !base.cancelled && base.origin == self && self.shape && !self.shape.info.polygon &&
+        base.sourceID == (uintptr_t)(__bridge void *)self.source &&
+        self.shape == base.shape && self.marks == base.marks &&
+        self.watermark == base.watermark && (self.watermark != nil) == base.hadWatermark &&
+        NSEqualRects(self.selection,self.shape.crop);
+}
+- (BOOL)switchCanvas:(RSECanvas *)next {
+    RSEWindow *owner = (RSEWindow *)self.window;
+    if (!owner || owner.contentView != self || owner.attachedSheet || !next || next == self ||
+        self.working || self.selecting || self.editingDrag || self.draft || self.shapeDraft) return NO;
+    if (next.stitchBase ? ![self matchesStitch:next.stitchBase] : self.stitchBase.origin != next) return NO;
+    RSECanvas *previous = owner.parked;
+    NSString *title = owner.title;
+    @try {
+        next.frame = self.frame;
+        next.autoresizingMask = self.autoresizingMask;
+        next.bar.hidden = next.hint.hidden = NO;
+        owner.parked = self;
+        owner.contentView = next;
+        owner.delegate = next;
+        owner.title = next.stitchBase ? @"EaClip · 拼接成品" : (self.stitchBase.title ?: @"");
+        [next refresh];
+        [next layoutSubtreeIfNeeded];
+        [owner invalidateCursorRectsForView:next];
+        [owner makeFirstResponder:next];
+        self.copiedMarks = nil;
+        return YES;
+    } @catch (NSException *error) {
+        owner.contentView = self;
+        owner.delegate = self;
+        owner.parked = previous;
+        owner.title = title;
+        [owner makeFirstResponder:self];
+        return NO;
+    }
+}
+- (void)confirmStitch:(NSString *)message button:(NSString *)button then:(dispatch_block_t)accepted {
+    RSEWindow *owner = (RSEWindow *)self.window;
+    if (!owner || owner.attachedSheet || owner.contentView != self) return;
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"拼接成品";
+    alert.informativeText = message;
+    [alert addButtonWithTitle:@"取消"];
+    [alert addButtonWithTitle:button];
+    [alert beginSheetModalForWindow:owner completionHandler:^(NSModalResponse response) {
+        if (response == NSAlertSecondButtonReturn && self.window == owner && owner.contentView == self &&
+            !self.working && !self.draft && !self.editingDrag && !self.selecting) accepted();
+    }];
+}
+- (RSEStitchBase *)prepareStitch {
+    RSEWindow *owner = (RSEWindow *)self.window;
+    if (!owner || owner.contentView != self || owner.attachedSheet || self.working || self.stitchBase ||
+        self.draft || self.editingDrag || self.selecting || self.shapeDraft || !self.source ||
+        !self.shape || self.shape.info.polygon || !NSEqualRects(self.selection,self.shape.crop)) return nil;
+    RSShapeInfo s = self.shape.info;
+    // Account for the original, retained edited result, bounding bitmap,
+    // packed output and one temporary piece while the Rust planner renders.
+    uint64_t out = (uint64_t)s.outputWidth*s.outputHeight;
+    uint64_t crop = (uint64_t)s.width*s.height;
+    CGImageRef source = (__bridge CGImageRef)self.source;
+    CGImageRef parked = (__bridge CGImageRef)owner.parked.source;
+    uint64_t used = CGImageGetHeight(source)*CGImageGetBytesPerRow(source);
+    if (parked) used += CGImageGetHeight(parked)*CGImageGetBytesPerRow(parked);
+    if (!out || out > 32000000 || !crop || crop > 40000000 ||
+        used + 4*(crop+out+MIN(crop,out)) > 512ULL*1024*1024) {
+        self.hint.stringValue = @"拼接编辑所需内存过大，请缩小选区或直接输出";
+        return nil;
+    }
+    RSEStitchBase *base = [RSEStitchBase new];
+    base.origin = self;
+    base.sourceID = (uintptr_t)(__bridge void *)self.source;
+    base.shape = self.shape;
+    base.marks = self.marks;
+    base.watermark = self.watermark;
+    base.hadWatermark = self.watermark != nil;
+    base.title = owner.title;
+    self.stitchJob = base;
+    self.working = YES;
+    self.bar.hidden = self.hint.hidden = NO;
+    [self refresh];
+    return base;
+}
+- (BOOL)finishStitch:(RSEStitchBase *)base image:(id)image {
+    if (!base || self.stitchJob != base) return NO;
+    self.stitchJob = nil;
+    self.working = NO;
+    [self refresh];
+    if (base.cancelled) { self.hint.stringValue = @"已取消拼接，原图未更改"; return NO; }
+    CGImageRef pixels = (__bridge CGImageRef)image;
+    if (pixels && [self matchesStitch:base] && CGImageGetWidth(pixels) == self.shape.info.outputWidth &&
+        CGImageGetHeight(pixels) == self.shape.info.outputHeight) {
+        @try {
+            RSECanvas *result = [[[self class] alloc] initWithFrame:self.bounds];
+            result.source = image;
+            result.stitchBase = base;
+            result.applyToPin = self.applyToPin;
+            [result configure];
+            if ([self switchCanvas:result]) return YES;
+        } @catch (NSException *e) {}
+    }
+    self.hint.stringValue = @"未能打开拼接成品，请确认选区后重试";
+    return NO;
+}
+- (void)startStitch {
+    RSEStitchBase *base = [self prepareStitch];
+    if (!base) return;
+    // Capture immutable inputs for only the lifetime of this render. The
+    // result is the same premultiplied raster used for direct copy and save.
+    id source = self.source;
+    RSShape *shape = self.shape;
+    NSArray *marks = self.marks;
+    RSWatermark *watermark = self.watermark;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        @autoreleasepool {
+            id image = nil;
+            @try {
+                if (!base.cancelled) image = rseRenderSelection((__bridge CGImageRef)source,
+                    shape.crop,marks,shape,watermark);
+            } @catch (NSException *e) {}
+            dispatch_async(dispatch_get_main_queue(), ^{ [base.origin finishStitch:base image:image]; });
+        }
+    });
+}
+- (void)toggleStitch {
+    RSEWindow *owner = (RSEWindow *)self.window;
+    if (self.stitchBase) {
+        if (!self.hasResultEdits) { [self switchCanvas:owner.parked]; return; }
+        [self confirmStitch:@"成品上的修改和遮盖不会应用到原图。原图可能显示已遮盖的内容。保持原选区和标注不变，即可继续编辑此成品。"
+                    button:@"返回原图" then:^{ [self switchCanvas:owner.parked]; }];
+        return;
+    }
+    if (!self.shape || self.shape.info.polygon) return;
+    if ([self matchesStitch:owner.parked.stitchBase]) {
+        [self switchCanvas:owner.parked];
+    } else if (owner.parked.hasResultEdits) {
+        [self confirmStitch:@"原图或选区已更改。重新拼接会替换上次成品并丢弃成品上未保存的修改。取消后可先在原图上撤销更改。"
+                    button:@"替换成品" then:^{ [self startStitch]; }];
+    } else [self startStitch];
+}
+
 - (BOOL)containsSelectedPoint:(NSPoint)point {
     return NSPointInRect(point,self.selection) && (!self.shape ||
         CGPathContainsPoint(self.shape.path,NULL,point,false));
@@ -1991,6 +2208,14 @@ static BOOL rseCopyString(NSString *text) {
         });
     }];
 }
+- (BOOL)acceptRender {
+    self.rendering = NO;
+    if (!self.renderCancelled) return YES;
+    self.renderCancelled = self.working = NO;
+    [self refresh];
+    self.hint.stringValue = @"已取消输出，当前画面已保留";
+    return NO;
+}
 - (void)renderTool:(RSETool)tool quickDirectory:(NSString *)folder {
     int64_t version = -1;
     if (tool == RSECopy && rustshot_macos_clipboard_version(&version) != 0) {
@@ -2001,6 +2226,8 @@ static BOOL rseCopyString(NSString *text) {
     BOOL quick = tool == RSEQuickSave;
     BOOL apply = tool == RSEApplyPin;
     self.saving = quick;
+    self.rendering = YES;
+    self.renderCancelled = NO;
     if (quick) self.bar.hidden = self.hint.hidden = NO;
     self.working = YES;
     [self refresh];
@@ -2030,7 +2257,7 @@ static BOOL rseCopyString(NSString *text) {
             } @catch (NSException *e) {}
             dispatch_async(dispatch_get_main_queue(), ^{
                 RSECanvas *canvas = weak;
-                if (!canvas || !rseWindow || canvas.window != rseWindow) return;
+                if (!canvas || !rseWindow || canvas.window != rseWindow || ![canvas acceptRender]) return;
                 if (apply) {
                     // Closing while the worker renders cancels the operation.
                     // Once back on main, guard the commit against reentrant UI.
@@ -2110,7 +2337,14 @@ static BOOL rseCopyString(NSString *text) {
     }];
 }
 - (void)invoke:(RSETool)tool {
+    [self invoke:tool confirmed:NO];
+}
+- (void)invoke:(RSETool)tool confirmed:(BOOL)confirmed {
     if (self.window.attachedSheet || self.saving || self.scrolling) return;
+    if (self.stitchJob) {
+        if (tool == RSECancel) { self.stitchJob.cancelled = YES; [self refresh]; }
+        return;
+    }
     if (tool == RSEApplyPin && (!self.applyToPin || self.overlay)) return;
     if (tool == RSECancel && (self.fillJob || self.draft.tool == RSELocalFill)) {
         self.fillJob.cancelled = YES;
@@ -2119,7 +2353,39 @@ static BOOL rseCopyString(NSString *text) {
         self.hint.stringValue = self.fillJob ? @"正在取消局部填充…" : rseFillMessage(RSEFillCancelled);
         return;
     }
-    if (self.shapeDraft && tool == RSECancel) { [self endShapeDraft]; return; }
+    if (self.shapeDraft && tool == RSECancel) {
+        if (self.regionDragging) { self.regionDragging = NO; [self refresh]; }
+        else [self endShapeDraft];
+        return;
+    }
+    RSEWindow *owner = (RSEWindow *)self.window;
+    if (tool == RSECancel && (self.stitchBase || owner.parked.hasResultEdits)) {
+        if (self.rendering) {
+            // Keep the worker reserved until its result arrives, but discard
+            // it before any copy, save dialog, pin writeback or OCR preview.
+            self.renderCancelled = YES;
+            self.bar.hidden = self.hint.hidden = NO;
+            [self refresh];
+            self.hint.stringValue = @"正在取消输出…";
+            return;
+        }
+        if (self.working) return;
+        if (self.editingDrag) { [self finishDrag:NO]; return; }
+        if (self.draft || self.selecting) {
+            self.draft = nil;
+            self.selecting = NO;
+            self.rectanglePreview = NSZeroRect;
+            self.bar.hidden = self.hint.hidden = NO;
+            [self refresh];
+            return;
+        }
+        if (self.stitchBase) { [self toggleStitch]; return; }
+        if (!confirmed) {
+            [self confirmStitch:@"关闭会丢弃拼接成品中未保存的修改。"
+                        button:@"放弃修改并关闭" then:^{ [self invoke:RSECancel confirmed:YES]; }];
+            return;
+        }
+    }
     if (tool == RSECancel) { [self.window close]; return; }
     if (self.working || self.selecting || self.editingDrag || self.draft) return;
     if (self.regionDragging) {
@@ -2140,19 +2406,35 @@ static BOOL rseCopyString(NSString *text) {
             }
             return;
         }
-        if (tool != RSECopy && tool != RSEPin && tool != RSEApplyPin && tool != RSESave && tool != RSEQuickSave &&
+        if (tool == RSEStitch && (self.stitchBase || self.shapeDraft.info.polygon)) return;
+        if (tool != RSEStitch && tool != RSECopy && tool != RSEPin && tool != RSEApplyPin && tool != RSESave && tool != RSEQuickSave &&
             tool != RSERecognize && tool != RSECode && tool != RSEEdit) return;
         if (![self finishShape]) return;
     }
+    if (tool == RSEStitch) { [self toggleStitch]; return; }
     if (NSIsEmptyRect(self.selection) && tool != RSEUndo && tool != RSERedo) return;
     if (tool == RSEWatermark) { [self editWatermark]; return; }
-    if (tool == RSEApplyPin && !self.shape && !self.marks.count && !self.watermark && NSEqualRects(self.selection,self.full)) {
+    if (tool == RSEApplyPin && !self.stitchBase && !self.shape && !self.marks.count &&
+        !self.watermark && NSEqualRects(self.selection,self.full)) {
         self.hint.stringValue = @"尚未修改贴图，请先标注或调整选区";
         return;
     }
     if (tool == RSELocalFill && self.shape) { self.hint.stringValue = rseFillMessage(RSEFillShape); return; }
     if ((tool == RSEScroll || tool == RSEMovie) &&
         (!self.displayID || self.marks.count || self.shape || self.watermark)) return;
+    // Recognition exposes source pixels too. Copying its text closes the
+    // editor, so confirm before showing a potentially unredacted result.
+    BOOL recognize = tool == RSERecognize || tool == RSECode;
+    BOOL exits = tool == RSECopy || tool == RSESave || tool == RSEQuickSave || tool == RSEPin ||
+        tool == RSEApplyPin || tool == RSEScroll || tool == RSEMovie || recognize;
+    if (exits && !confirmed && owner.parked.hasResultEdits) {
+        NSString *message = recognize ?
+            @"将识别原图，可能显示成品上已遮盖的内容。复制识别结果后将关闭编辑器并丢弃成品的未保存修改。" :
+            @"当前操作只使用原图，不含成品上另加的遮盖和标注。成功后将关闭编辑器并丢弃成品的未保存修改。";
+        [self confirmStitch:message
+                    button:@"继续使用原图" then:^{ [self invoke:tool confirmed:YES]; }];
+        return;
+    }
     if (self.picked && (tool == RSEColour || tool == RSEWeight)) {
         [self restyle:tool];
         return;
@@ -2286,6 +2568,11 @@ static BOOL rseCopyString(NSString *text) {
         return YES;
     }
     NSString *k = event.charactersIgnoringModifiers.lowercaseString;
+    if ([k isEqualToString:@"j"] && !(event.modifierFlags & (NSEventModifierFlagOption |
+        NSEventModifierFlagControl | NSEventModifierFlagShift))) {
+        if (!event.isARepeat && self.stitchButton && !self.stitchButton.hidden) [self invoke:RSEStitch];
+        return YES;
+    }
     if (!(event.modifierFlags & (NSEventModifierFlagOption|NSEventModifierFlagControl))) {
         BOOL shift = (event.modifierFlags & NSEventModifierFlagShift) != 0;
         NSInteger action = -1;
@@ -2398,7 +2685,7 @@ static BOOL rseCopyString(NSString *text) {
     }
     if (self.shapeDraft) {
         switch (event.keyCode) {
-            case 53: [self endShapeDraft]; return;
+            case 53: [self invoke:RSECancel]; return;
             case 36: case 76: [self finishShape]; return;
             case 51: case 117: [self invoke:RSEUndo]; return;
             case 49:
@@ -3478,6 +3765,134 @@ static int rseSmokeEffects(void) {
     return 0;
 }
 
+// Only scheduling, prompts and external actions are intercepted. Use the
+// production shape renderer, real window view swap and actual undo stacks.
+@interface RSEStitchProbe : RSESaveProbe
+@property BOOL accept;
+@property NSUInteger prompts;
+@end
+@implementation RSEStitchProbe
+- (void)startStitch { [self prepareStitch]; }
+- (void)confirmStitch:(NSString *)message button:(NSString *)button then:(dispatch_block_t)accepted {
+    self.prompts++;
+    if (self.accept) accepted();
+}
+@end
+
+static int rseSmokeStitch(id source) {
+    RSEWindow *window = [[RSEWindow alloc] initWithContentRect:NSMakeRect(0,0,800,530)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    if (!window) return 138;
+    window.releasedWhenClosed = NO;
+    @try {
+        RSEStitchProbe *v = [[RSEStitchProbe alloc] initWithFrame:window.contentView.bounds];
+        v.source = source;
+        v.applyToPin = ^NSString *(CGImageRef image, NSData *bytes) { return @"fixture"; };
+        v.autoresizingMask = NSViewWidthSizable|NSViewHeightSizable;
+        [v configure];
+        window.contentView = v;
+        window.delegate = v;
+        [window makeFirstResponder:v];
+        RSEMark *red = rseEffectFixture(RSECover,NSMakePoint(10,20),NSMakePoint(20,30));
+        red.colour = [NSColor colorWithSRGBRed:1 green:0 blue:0 alpha:1];
+        [v commit:red];
+        if (window.visible || !v.stitchButton.hidden) return 139;
+        [v invoke:RSERegions];
+        if (v.stitchButton.hidden || v.stitchButton.enabled) return 140;
+        [v stepShape:RSAddArea value:NSMakeRect(10,20,10,10)];
+        [v stepShape:RSAddArea value:NSMakeRect(40,20,10,10)];
+        [v stepShape:RSRemoveArea value:NSMakeRect(12,22,4,4)];
+        [v layoutSubtreeIfNeeded];
+        if (!v.stitchButton.enabled || NSWidth(v.stitchButton.frame)<100 ||
+            !NSContainsRect(v.bar.bounds,v.stitchButton.frame)) return 141;
+        [v invoke:RSECopy]; // direct output still confirms without opening a second document
+        if (v.command != RSECopy || v.shapeDraft || !v.shape || v.stitchJob) return 142;
+        v.command = RSESelect;
+        RSShape *shape = v.shape;
+        NSUInteger count = v.history.count;
+        [v invoke:RSERegions];
+        [v press:v.stitchButton];
+        RSEStitchBase *cancelled = v.stitchJob;
+        if (!cancelled || !v.working || v.shape != shape || v.history.count != count) return 143;
+        [v invoke:RSECancel];
+        if (!cancelled.cancelled || [v finishStitch:cancelled image:source] || v.working ||
+            window.contentView != v || v.shape != shape || window.parked) return 144;
+        [v press:v.stitchButton];
+        if (!v.stitchJob || [v finishStitch:v.stitchJob image:source] || window.contentView != v) return 145;
+        if (!rseSmokeObjectKey(v,@"j",38,NO) || !v.stitchJob) return 146;
+        RSEStitchBase *job = v.stitchJob;
+        id pixels = rseRenderSelection((__bridge CGImageRef)source,v.selection,v.marks,shape,v.watermark);
+        if (!pixels || [v finishStitch:cancelled image:pixels] || ![v finishStitch:job image:pixels]) return 147;
+        RSEStitchProbe *out = (RSEStitchProbe *)window.contentView;
+        if (out == v || window.parked != v || out.stitchBase != job || out.overlay || out.displayID ||
+            out.marks.count || out.history.count || out.shape || out.watermark || out.hasResultEdits ||
+            !NSEqualRects(out.selection,NSMakeRect(0,0,20,10)) || !out.applyToPin ||
+            out.stitchButton.hidden || !out.stitchButton.enabled) return 148;
+        [out invoke:RSEApplyPin];
+        if (out.command != RSEApplyPin) return 149;
+        [out invoke:RSECancel]; // pristine result returns to the source with no prompt
+        if (window.contentView != v || window.parked != out || v.history.count != count ||
+            v.shape != shape || v.marks.firstObject != red || out.prompts) return 150;
+        [v press:v.stitchButton];
+        if (window.contentView != out || v.stitchJob) return 151;
+
+        // The second source piece started at x=40. Its new origin is x=10.
+        RSEMark *black = rseEffectFixture(RSECover,NSMakePoint(13,1),NSMakePoint(18,6));
+        [out commit:black];
+        NSData *edited = rseWatermarkPixels(out.source,out.selection,out.marks,nil);
+        const uint8_t *p = edited.bytes;
+        if (edited.length != 800 || p[0] < 250 || p[1] > 5 || p[2] > 5 || p[3] != 255 ||
+            p[3*80+3*4+3] || p[3*80+15*4] > 5 || p[3*80+15*4+3] != 255) return 152;
+        [out invoke:RSEUndo];
+        if (out.marks.count || !out.undone.count || v.history.count != count ||
+            !rseDecode(rseEncode(out.source))) return 153;
+        [out invoke:RSERedo];
+        [out invoke:RSESave];
+        [out invoke:RSEStitch]; // decline the warning that new masks stay on the result
+        if (out.command != RSESave || out.prompts != 1 || window.contentView != out) return 154;
+        out.accept = YES;
+        [out press:out.stitchButton];
+        if (window.contentView != v || window.parked != out || ![v matchesStitch:job]) return 155;
+        [v invoke:RSECopy];
+        [v invoke:RSECancel];
+        if (v.prompts != 2 || v.command != RSESelect || window.contentView != v) return 156;
+        [v invoke:RSERecognize];
+        [v invoke:RSECode];
+        if (v.prompts != 4 || v.command != RSESelect || window.parked != out) return 163;
+        v.accept = YES;
+        [v invoke:RSERecognize];
+        if (v.prompts != 5 || v.command != RSERecognize) return 164;
+        [v invoke:RSECode];
+        if (v.prompts != 6 || v.command != RSECode) return 165;
+        v.accept = NO;
+        [v invoke:RSEStitch];
+        if (window.contentView != out || out.marks.firstObject != black || out.history.count != 1) return 157;
+        [out invoke:RSEStitch];
+        [v commit:rseEffectFixture(RSECover,NSMakePoint(40,20),NSMakePoint(50,30))];
+        if ([v matchesStitch:job] || [v switchCanvas:out]) return 158;
+        [v invoke:RSEStitch]; // decline replacement
+        if (v.prompts != 7 || v.working || window.parked != out) return 159;
+        v.accept = YES;
+        [v invoke:RSEStitch];
+        if (!v.stitchJob || [v finishStitch:v.stitchJob image:nil] || window.parked != out) return 160;
+        [v invoke:RSEUndo];
+        if (![v matchesStitch:job]) return 161;
+        [v invoke:RSEStitch];
+        if (window.contentView != out || out.marks.firstObject != black || window.visible) return 162;
+        out.working = out.rendering = YES;
+        [out invoke:RSECancel];
+        if (!out.renderCancelled || !out.working || [out acceptRender] || out.working ||
+            window.contentView != out || window.parked != v) return 166;
+        [out invoke:RSEStitch];
+        v.working = v.rendering = YES;
+        if ([v windowShouldClose:window] || !v.renderCancelled || [v acceptRender] ||
+            window.contentView != v || window.parked != out || !out.hasResultEdits) return 167;
+        return 0;
+    } @finally {
+        [window close];
+    }
+}
+
 static BOOL rseSmokeApplyPin(id source) {
     RSESaveProbe *canvas = [[RSESaveProbe alloc] initWithFrame:NSMakeRect(0,0,880,600)];
     canvas.source = source;
@@ -3524,6 +3939,8 @@ int rustshot_macos_canvas_smoke(void) {
             id source = CFBridgingRelease(CGBitmapContextCreateImage(ctx));
             CGContextRelease(ctx);
             if (!rseSmokeApplyPin(source)) return 31;
+            int stitched = rseSmokeStitch(source);
+            if (stitched) return stitched;
             int watermark = rseSmokeWatermark(source);
             if (watermark) return watermark;
             int objects = rseSmokeObjects(source);
@@ -3532,7 +3949,7 @@ int rustshot_macos_canvas_smoke(void) {
             canvas.source = source;
             [canvas configure];
             [canvas layoutSubtreeIfNeeded];
-            if (canvas.bar.subviews.count != RSECancel+4 || NSIsEmptyRect(canvas.frameForImage)) return 3;
+            if (canvas.bar.subviews.count != RSECancel+5 || NSIsEmptyRect(canvas.frameForImage)) return 3;
             NSRect fit = canvas.frameForImage;
             NSPoint focus = NSMakePoint(NSMidX(fit),NSMidY(fit)-12);
             [canvas zoomTo:3 at:focus];
@@ -3575,7 +3992,7 @@ int rustshot_macos_canvas_smoke(void) {
             overlay.selection = overlay.full;
             [overlay refresh];
             [overlay layoutSubtreeIfNeeded];
-            if (overlay.bar.subviews.count != RSECancel+6) return 11;
+            if (overlay.bar.subviews.count != RSECancel+7) return 11;
             for (NSButton *button in overlay.bar.subviews) {
                 if ((button.tag == RSEScroll || button.tag == RSEMovie) && !button.enabled) return 12;
             }

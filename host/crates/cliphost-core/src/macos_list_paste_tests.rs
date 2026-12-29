@@ -1,0 +1,303 @@
+use super::*;
+
+fn fixture() -> (tempfile::TempDir, HostState) {
+    crate::clipboard::force_headless(true);
+    let parent = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap()
+        .join(".tmp");
+    std::fs::create_dir_all(&parent).unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("macos-list-paste-")
+        .tempdir_in(parent)
+        .unwrap();
+    let host =
+        HostState::open_isolated_visual(AppPaths::from_data_root(root.path().to_owned()), 29065)
+            .unwrap();
+    host.set_window_runtime_ready(true);
+    host.set_clipboard_web_view_ready(true);
+    {
+        let mut inner = host.inner.lock();
+        inner.host_hwnd = 100;
+        inner.window_visible = true;
+        inner.ui.clipboard_route = "/clipboard".into();
+    }
+    (root, host)
+}
+
+fn capture(
+    host: &HostState,
+    ids: &[String],
+    favorite: bool,
+    plain: bool,
+) -> Result<(Selection, Vec<ClipRecord>), String> {
+    Selection::capture(
+        host,
+        ids,
+        favorite,
+        plain,
+        &host.capture_native_clipboard_action(None)?,
+        Instant::now() + Duration::from_secs(10),
+    )
+}
+
+#[test]
+fn macos_list_paste_admits_only_complete_copyable_batches() {
+    let mut ids: Vec<_> = (0..50).map(|id| id.to_string()).collect();
+    assert!(validate_batch(&ids, false).is_ok());
+    assert!(validate_batch(&ids, true).is_err());
+    ids.push("50".into());
+    assert!(validate_batch(&ids, false).is_err());
+    assert!(validate_batch(&[], false).is_err());
+    assert!(validate_batch(&["a".into(), "a".into()], false).is_err());
+    let mut item = ClipRecord::new_text("test", "fixture");
+    for kind in [
+        ClipKind::CmdClipItem,
+        ClipKind::StepClipItem,
+        ClipKind::ActionClipItem,
+        ClipKind::FavoriteClipItem,
+    ] {
+        item.kind = kind;
+        assert!(validate_item(&item, false).is_err());
+        assert!(validate_item(&item, true).is_err());
+    }
+    item.kind = ClipKind::FileClipItem;
+    assert!(validate_item(&item, false).is_err());
+    item.file_paths = vec!["test".into()];
+    assert!(validate_item(&item, false).is_ok());
+    assert!(validate_item(&item, true).is_err());
+    item.kind = ClipKind::ImageClipItem;
+    item.image_path = Some("test".into());
+    assert!(validate_item(&item, false).is_ok());
+    assert!(validate_item(&item, true).is_err());
+    item.kind = ClipKind::HtmlClipItem;
+    item.body_text = None;
+    item.html_data = Some("<strong>text</strong>".into());
+    assert!(validate_item(&item, true).is_ok());
+    item.storage_revision = Some("core2:unprojected".into());
+    assert!(validate_item(&item, false).is_err());
+}
+
+#[test]
+fn macos_list_paste_keeps_selection_order_and_retires_replaced_or_edited_rows() {
+    let (_root, host) = fixture();
+    let (_other, other) = fixture();
+    let one = ClipRecord::new_text("a", "fixture");
+    let mut two = ClipRecord::new_text("b", "fixture");
+    two.kind = ClipKind::HtmlClipItem;
+    two.html_data = Some("<b>b</b>".into());
+    let ids = [two.id.clone(), one.id.clone()];
+    host.store().lock().insert_clips(&[one, two]).unwrap();
+    assert!(capture(&host, &[ids[1].clone(), "missing".into()], false, false).is_err());
+    let (first, rows) = capture(&host, &ids, false, false).unwrap();
+    assert_eq!(rows[0].id, ids[0]);
+    assert_eq!(rows[1].id, ids[1]);
+    assert!(!first.current(&other));
+    let (current, _) = capture(&host, &ids, false, true).unwrap();
+    assert!(!first.current(&host));
+    assert!(current.opts.plain_text);
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 2);
+    drop(first);
+    current.verify(&host).unwrap();
+    let store = host.store();
+    {
+        let _busy = store.lock();
+        assert!(!current.current(&host));
+    }
+    {
+        let _busy = host.inner.lock();
+        assert!(!current.current(&host));
+    }
+    let mut row = store.lock().get_clip(&ids[0]).unwrap();
+    row.html_data = Some("<i>b</i>".into());
+    store.lock().save_clip(&row).unwrap();
+    assert_ne!(current.read().unwrap().1, current.revision);
+    assert!(!current.current(&host));
+    assert!(current.verify(&host).is_err());
+    drop(current);
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+}
+
+#[test]
+fn macos_list_paste_rechecks_window_settings_hidden_rows_queue_and_deadline() {
+    let (_root, host) = fixture();
+    let row = ClipRecord::new_text("visible", "fixture");
+    host.store().lock().insert_clip(&row, true).unwrap();
+    let ids = [row.id];
+    let (mut plan, _) = capture(&host, &ids, false, false).unwrap();
+    host.inner
+        .lock()
+        .deferred_hidden
+        .lock()
+        .insert(ids[0].clone());
+    assert!(!plan.current(&host));
+    host.inner.lock().deferred_hidden.lock().remove(&ids[0]);
+    host.inner.lock().config.standard_paste = !plan.opts.standard_paste;
+    assert!(!plan.current(&host));
+    host.inner.lock().config.standard_paste = plan.opts.standard_paste;
+    host.inner.lock().fifo = Some(ids.to_vec());
+    assert!(!plan.current(&host));
+    host.inner.lock().fifo = None;
+    host.inner.lock().fifo_generation += 1;
+    assert!(!plan.current(&host));
+    let (next, _) = capture(&host, &ids, false, false).unwrap();
+    host.inner.lock().window_visible = false;
+    assert!(!next.current(&host));
+    host.inner.lock().window_visible = true;
+    plan = capture(&host, &ids, false, false).unwrap().0;
+    assert!(plan.current(&host));
+    plan.deadline = Instant::now();
+    assert!(!plan.current(&host));
+}
+
+#[test]
+fn macos_list_paste_favorites_bind_sidebar_or_page_and_never_execute() {
+    let (_root, host) = fixture();
+    let mut favorite = FavorRecord::from_clip(&ClipRecord::new_text("text", "fixture"), None);
+    favorite.execute_param = "must never be invoked".into();
+    let ids = [favorite.id.clone()];
+    host.store().lock().insert_favor(&favorite).unwrap();
+    let (sidebar, rows) = capture(&host, &ids, true, true).unwrap();
+    assert_eq!(rows[0].body_text.as_deref(), Some("text"));
+    host.inner.lock().ui.clipboard_route = "/favorites?parentId=root".into();
+    assert!(!sidebar.current(&host));
+    let (page, _) = capture(&host, &ids, true, false).unwrap();
+    page.verify(&host).unwrap();
+    let mut row = host.store().lock().get_favor(&ids[0]).unwrap();
+    row.kind = ClipKind::CmdClipItem;
+    host.store().lock().save_favor(&row).unwrap();
+    assert!(page.verify(&host).is_err());
+    assert!(capture(&host, &ids, true, false).is_err());
+    let folder = host.favor_folder_create(&json!({"title":"group"})).unwrap();
+    assert!(capture(
+        &host,
+        &[folder["id"].as_str().unwrap().to_owned()],
+        true,
+        false
+    )
+    .is_err());
+}
+
+#[cfg(target_os = "macos")]
+fn prepare(host: &HostState, ids: &[String]) -> Result<MacListPaste, String> {
+    let (selection, rows) = capture(host, ids, false, false)?;
+    MacListPaste::prepare(host, selection, &rows)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_list_paste_private_board_only_press_once_after_version_and_final_guards() {
+    use std::cell::Cell;
+    fn transferable<T: Send>() {}
+    transferable::<MacListPaste>();
+    let (_root, host) = fixture();
+    let row = ClipRecord::new_text("private board", "fixture");
+    host.store().lock().insert_clip(&row, true).unwrap();
+    let ids = [row.id];
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    assert!(host
+        .macos_prepare_list_paste(&ids, false, false, 0, &ticket)
+        .is_err());
+    for mode in 0..8 {
+        let mut plan = prepare(&host, &ids).unwrap();
+        let version = plan.version;
+        if mode == 1 {
+            plan.version += 1i64 << 32;
+        }
+        let cancelled = AtomicBool::new(mode == 2);
+        let attempts = Cell::new(0);
+        let presses = Cell::new(0);
+        let result = plan.deliver(
+            &host,
+            &cancelled,
+            || {
+                assert_ne!(mode, 2);
+                if mode == 7 {
+                    return Err(retired());
+                }
+                Ok(())
+            },
+            |actual, press, gate| {
+                if press {
+                    assert_ne!(actual, version);
+                    if mode == 4 {
+                        cancelled.store(true, Ordering::Release);
+                    }
+                    if mode == 5 {
+                        host.inner.lock().fifo_generation += 1;
+                    }
+                    if mode == 6 {
+                        // Simulate editing the row during the final AX query.
+                        let mut item = host.store().lock().get_clip(&ids[0]).unwrap();
+                        item.body_text = Some("updated".into());
+                        host.store().lock().save_clip(&item).unwrap();
+                    }
+                    if !gate() {
+                        return Err(retired());
+                    }
+                    presses.set(presses.get() + 1);
+                } else {
+                    assert_eq!(actual, version);
+                    attempts.set(attempts.get() + 1);
+                    if mode == 3 {
+                        cancelled.store(true, Ordering::Release);
+                    }
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(result.is_ok(), mode == 0);
+        assert_eq!(presses.get(), if mode == 0 { 1 } else { 0 });
+        assert_eq!(
+            attempts.get(),
+            if matches!(mode, 1 | 2 | 7) { 0 } else { 1 }
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_list_paste_private_board_pins_managed_images_and_file_urls() {
+    let (root, host) = fixture();
+    let path = root.path().join("reference.txt");
+    std::fs::write(&path, b"file reference").unwrap();
+    let mut file = ClipRecord::new_text("reference", "fixture");
+    file.kind = ClipKind::FileClipItem;
+    file.file_paths = vec![path.to_str().unwrap().to_owned()];
+    let library = host.inner.lock().paths.image_library.clone();
+    std::fs::create_dir_all(&library).unwrap();
+    let image_path = library.join("sample.png");
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(&image_path, png.get_ref()).unwrap();
+    let mut image = ClipRecord::new_text("picture", "fixture");
+    image.kind = ClipKind::ImageClipItem;
+    image.image_path = Some(image_path.to_str().unwrap().to_owned());
+    image.content_hash = crate::model::sha256_hex(png.get_ref());
+    let mut rich = ClipRecord::new_text("words", "fixture");
+    rich.kind = ClipKind::HtmlClipItem;
+    rich.html_data = Some("<b>words</b>".into());
+    let ids = [file.id.clone(), rich.id.clone(), image.id.clone()];
+    host.store()
+        .lock()
+        .insert_clips(&[file, rich, image])
+        .unwrap();
+    assert!(capture(&host, &ids, false, true).is_err());
+    let plan = prepare(&host, &ids).unwrap();
+    assert!(host.macos_list_paste_current(&plan));
+    std::fs::rename(&path, root.path().join("original.txt")).unwrap();
+    std::fs::write(&path, b"replacement").unwrap();
+    assert!(plan
+        .deliver(
+            &host,
+            &AtomicBool::new(false),
+            || panic!("must not start AX"),
+            |_, _, _| panic!()
+        )
+        .is_err());
+    std::fs::write(&image_path, b"changed").unwrap();
+    assert!(prepare(&host, &ids).is_err());
+}

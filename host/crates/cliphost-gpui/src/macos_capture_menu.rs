@@ -1,5 +1,6 @@
 //! Install only for an interactive, non-isolated session. Nothing captures or
-//! reads the pasteboard until the user chooses a menu action.
+//! reads clipboard contents until a user action. Opt-in list paste captures
+//! only the pasteboard version and the original receiver on list invocation.
 use cliphost_core::{host::MacPasteTarget, i18n::tr, HostState};
 use cliphost_gpui::view::ClipboardPreview;
 use gpui::{actions, App, KeyBinding, Menu, MenuItem, PromptLevel, WindowHandle};
@@ -302,12 +303,9 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
                 .update(|cx| {
                     let result = match command {
                         1 | 12 => {
-                            host.show_web_route(if command == 1 {
-                                "/clipboard"
-                            } else {
-                                "/favorites"
-                            });
-                            cx.activate(true);
+                            cliphost_gpui::macos_return::show(
+                                handle, host.clone(), token, command == 12, cx,
+                            );
                             return;
                         }
                         2 => return begin_capture(handle, &busy, CaptureMode::Annotate, cx),

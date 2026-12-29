@@ -42,6 +42,12 @@ pub(super) struct PhraseState {
 }
 
 impl PhraseState {
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    pub(super) fn return_row_ready(&self, id: &str) -> bool {
+        self.ready && !self.dirty && !self.loading && self.search_task.is_none()
+            && self.rows.iter().any(|row| row == id)
+    }
+
     pub(super) fn reset_picker(&mut self) {
         self.picking_source = false;
     }

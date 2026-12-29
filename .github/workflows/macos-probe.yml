@@ -73,6 +73,13 @@ jobs:
             -framework CoreGraphics -framework CoreFoundation -o "$RUNNER_TEMP/quick-panel"
           "$RUNNER_TEMP/quick-panel"
 
+      - name: Check list paste activation and one-shot ownership without invoking Accessibility
+        run: |
+          xcrun clang -fobjc-arc -fblocks -DEACLIP_RETURN_SMOKE \
+            crates/cliphost-gpui/src/macos_return.m -framework AppKit -framework ApplicationServices \
+            -o "$RUNNER_TEMP/list-return"
+          "$RUNNER_TEMP/list-return"
+
       - name: Check the read-only text preview and local Find without opening a window
         run: |
           xcrun clang -fobjc-arc -fblocks -DEACLIP_TEXT_PREVIEW_SMOKE \
@@ -278,6 +285,13 @@ jobs:
             --test-threads=1 | tee "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_ocr_reads_only_managed_verified_images_and_caches_results ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_text_action_builtin_catalog_is_local_and_read_only ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_list_paste_admits_only_complete_copyable_batches ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_list_paste_keeps_selection_order_and_retires_replaced_or_edited_rows ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_list_paste_rechecks_window_settings_hidden_rows_queue_and_deadline ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_list_paste_favorites_bind_sidebar_or_page_and_never_execute ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_list_paste_private_board_only_press_once_after_version_and_final_guards ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_list_paste_private_board_pins_managed_images_and_file_urls ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_list_paste_private_board_respects_plain_and_multi_copy_formats ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_text_action_manager_checks_tokens_and_preserves_unsupported_rules ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_text_action_bounded_replacements_preserve_legacy_syntax ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_text_action_rejects_dynamic_actions_oversized_results_and_parser_leaks ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -384,12 +398,19 @@ jobs:
             macos_destination::tests:: history_ocr::tests:: macos_editor_paste_ macos_list_edit_menu_ macos_hover_ \
             macos_option_drag_ macos_history_drop_ macos_favorite_rasters_ \
             fifo_panel::tests:: macos_settings_ macos_quick_ macos_file_preview_ macos_clear_preference_ gif_budget_ \
-            macos_text_tools_ macos_text_actions_ text_actions::tests:: \
+            macos_text_tools_ macos_text_actions_ macos_return_ text_actions::tests:: \
             main_window_pages_group_navigation_and_join_search super_menu_navigation_combines_counts_without_changing_config_routes \
             ceabox::tests:: ceabox::localization_tests:: ceabox::streaming_tests:: \
             editor_save_respects_platform_and_capture_shortcuts editor_image_zoom_uses_the_platform_command_key \
             rich_shortcuts_respect_platform_ime_and_document_kind | tee "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_finder_only_reveals_file_and_image_rows ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_return_binds_the_original_application_and_presentation_once ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_return_accepts_single_favorites_and_never_uses_an_ambiguous_label ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_return_routes_focus_and_rejects_replaced_targets ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_return_shortcut_is_explicit_and_ignores_repeats ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_return_menu_limits_files_records_and_plain_text ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_return_menu_only_exposes_available_history_modes ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_return_menu_favorites_keep_copy_first_and_plain_text_conditional ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_text_tools_labels_never_include_payloads_ids_tokens_or_unavailable_rules ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_text_tools_copy_requires_the_last_displayed_preview_exactly_once ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_text_tools_history_requires_one_to_fifty_text_rows ... ok' "$RUNNER_TEMP/mac-actions.txt"

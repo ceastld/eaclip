@@ -1917,18 +1917,20 @@ int rustshot_macos_pin_command(int command) {
 - (void)selectItem:(NSMenuItem *)item { self.selected = item.tag; }
 @end
 
-typedef void (*PinMenuReply)(void *, int);
-bool rustshot_macos_pin_menu(uint32_t actions, uint32_t submenu, void *context, PinMenuReply reply) {
+typedef void (*PinMenuReply)(void *, uint32_t);
+bool rustshot_macos_pin_menu(uint32_t actions, uint32_t submenu, const uint8_t *target, size_t targetLen,
+                            void *context, PinMenuReply reply) {
     if (![NSThread isMainThread] || !reply) return false;
     @autoreleasepool {
+        NSString *name = target && targetLen && targetLen <= 1024
+            ? [[NSString alloc] initWithBytes:target length:targetLen encoding:NSUTF8StringEncoding] : nil;
         NSPoint point = NSEvent.mouseLocation;
         dispatch_async(dispatch_get_main_queue(), ^{
-            int selection = 0;
+            uint32_t selection = 0;
             @try {
                 RSPinChoice *choice = [RSPinChoice new];
                 NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
-                // Only the selected action flags cross the boundary. No row
-                // contents or file paths are exposed to AppKit for the menu.
+                // Only action flags and an optional app name cross the boundary.
                 NSMenu *tools = [[NSMenu alloc] initWithTitle:label(@"图片工具", @"Image Tools")];
                 void (^add)(uint32_t, NSString *, NSString *) = ^(uint32_t tag, NSString *zh, NSString *en) {
                     if (actions & tag)
@@ -1936,6 +1938,12 @@ bool rustshot_macos_pin_menu(uint32_t actions, uint32_t submenu, void *context, 
                 };
                 add(1, @"复制", @"Copy");
                 add(8, @"复制为纯文本", @"Copy as Plain Text");
+                if (name.length) {
+                    add(1u << 30, [NSString stringWithFormat:@"粘贴到 %@  ⌘↩",name],
+                        [NSString stringWithFormat:@"Paste to %@  ⌘↩",name]);
+                    add(1u << 31, [NSString stringWithFormat:@"粘贴纯文本到 %@  ⇧⌘↩",name],
+                        [NSString stringWithFormat:@"Paste Plain Text to %@  ⇧⌘↩",name]);
+                }
                 add(536870912, @"文本操作…", @"Text Actions…");
                 add(16, @"按选择顺序倒序复制", @"Copy in Reverse Selection Order");
                 add(33554432, @"连续粘贴…", @"Paste Queue…");
@@ -1969,7 +1977,7 @@ bool rustshot_macos_pin_menu(uint32_t actions, uint32_t submenu, void *context, 
                 if (actions & 512) [menu addItem:NSMenuItem.separatorItem];
                 add(512, @"删除", @"Delete");
                 [menu popUpMenuPositioningItem:nil atLocation:point inView:nil];
-                selection = (int)choice.selected;
+                selection = (uint32_t)choice.selected;
             } @catch (NSException *exception) {}
             reply(context, selection);
         });
