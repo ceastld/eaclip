@@ -1,8 +1,10 @@
 //! Local AppKit menus for favorites. Only the choice index comes from AppKit.
 //! The host keeps the original list ticket and the view checks the presentation.
 use super::{tr, Context, FavoritesEvent, NativeFavoritesView};
+use crate::macos_file_preview::Candidate;
 use crate::native_dialog::PathPicker;
 use cliphost_core::host::NativeClipboardActionRequest;
+use cliphost_core::macos_file_preview::Kind;
 use gpui::prelude::*;
 use rustshot::macos_pin::ItemAction;
 use serde_json::Value;
@@ -56,7 +58,12 @@ pub(crate) fn popup(labels: &[String]) -> impl Future<Output = Option<usize>> + 
 type Choice = (&'static str, &'static str);
 const SEPARATOR: Choice = ("", "");
 
-fn choices(row: Option<(&str, bool)>, full_page: bool, undo: bool) -> Vec<Choice> {
+fn choices(
+    row: Option<(&str, bool)>,
+    full_page: bool,
+    undo: bool,
+    preview: Option<Kind>,
+) -> Vec<Choice> {
     let mut entries = Vec::new();
     if let Some((kind, folder)) = row {
         let text = matches!(kind, "Text" | "Html" | "QQRichText" | "Link");
@@ -82,6 +89,22 @@ fn choices(row: Option<(&str, bool)>, full_page: bool, undo: bool) -> Vec<Choice
                         tr("识别文字并收藏…", "Recognize Text and Save to Favorites…"),
                     ));
                 }
+            }
+            if let Some(kind) = preview.filter(|_| kind == "File") {
+                entries.push((
+                    "preview-file",
+                    match kind {
+                        Kind::Video => tr(
+                            "预览视频、截帧与 GIF…",
+                            "Preview Video, Extract Frame or GIF…",
+                        ),
+                        Kind::Image => tr(
+                            "查看图片、取色与测量…",
+                            "Inspect Image, Pick Color and Measure…",
+                        ),
+                        Kind::Text => tr("预览文本文件…", "Preview Text File…"),
+                    },
+                ));
             }
             if image || matches!(kind, "File" | "Directory") {
                 entries.push(("reveal-file", tr("在 Finder 中显示", "Show in Finder")));
@@ -180,6 +203,7 @@ fn picked_paths(reply: Value, folder: bool) -> Result<Vec<String>, String> {
 
 #[derive(PartialEq, Eq)]
 struct Scope {
+    file_preview: Option<Candidate>,
     session: u64,
     generation: u64,
     dialog_generation: u64,
@@ -217,6 +241,12 @@ impl NativeFavoritesView {
             }
         }
         Some(Scope {
+            file_preview: self
+                .action_tree()
+                .items
+                .get(id)
+                .filter(|item| !item.is_folder)
+                .and_then(|item| Candidate::new(&item.kind, item.file_count, &item.file_paths)),
             session: self.native_session,
             generation: self.generation,
             dialog_generation: self.dialog_generation,
@@ -239,7 +269,12 @@ impl NativeFavoritesView {
             .items
             .get(&id)
             .map(|item| (item.kind.as_str(), item.is_folder));
-        let items = choices(row, self.active, self.has_drag_undo());
+        let items = choices(
+            row,
+            self.active,
+            self.has_drag_undo(),
+            scope.file_preview.as_ref().map(|source| source.kind),
+        );
         if items.is_empty() {
             return;
         }
@@ -263,6 +298,24 @@ impl NativeFavoritesView {
         let choice = popup(&labels);
         cx.spawn(async move |this, cx| {
             let key = choice.await.and_then(|i| items.get(i)).map(|entry| entry.0);
+            let preview =
+                if let Some(source) = scope.file_preview.clone().filter(|_| {
+                    key == Some("preview-file")
+                        && this
+                            .update(cx, |this, cx| {
+                                this.macos_menu_scope(&id, cx).as_ref() == Some(&scope)
+                            })
+                            .unwrap_or(false)
+                }) {
+                    let worker = host.clone();
+                    let request = ticket.clone();
+                    let selected = id.clone();
+                    Some(cx.background_executor().spawn(async move {
+                    source.load(&worker, &selected, true, lease, &request)
+                }).await)
+                } else {
+                    None
+                };
             // Menu construction and dismissal must never inspect the pasteboard.
             // Retain the same ticket through AppKit access and text conversion.
             let draft = if clipboard_text_requested(key, &id, scope.full_page) {
@@ -341,6 +394,13 @@ impl NativeFavoritesView {
                     return;
                 }
                 match key {
+                    "preview-file" => {
+                        if let Some(Err(error)) =
+                            preview.map(|source| source.and_then(|v| v.open()))
+                        {
+                            this.error = Some(error);
+                        }
+                    }
                     "add-clipboard-text" => match draft {
                         Some(Ok(text)) => cx.emit(FavoritesEvent::MacClipboardText {
                             folder: scope.folder.unwrap_or_default(),
@@ -406,7 +466,7 @@ mod tests {
     use serde_json::json;
 
     fn keys(row: Option<(&str, bool)>, full_page: bool) -> Vec<&'static str> {
-        choices(row, full_page, false)
+        choices(row, full_page, false, None)
             .into_iter()
             .map(|(key, _)| key)
             .filter(|key| !key.is_empty())
@@ -445,7 +505,27 @@ mod tests {
                 key == "add-clipboard-text"
             );
         }
-        assert_eq!(choices(None, true, true).last().unwrap().0, "undo-drag");
+        assert_eq!(
+            choices(None, true, true, None).last().unwrap().0,
+            "undo-drag"
+        );
+    }
+
+    #[test]
+    fn macos_file_preview_favorites_offer_only_typed_files_in_either_presentation() {
+        for page in [true, false] {
+            for kind in ["File", "Text", "Link", "Directory", "Image"] {
+                let preview = |enabled| {
+                    choices(Some((kind, false)), page, false, enabled)
+                        .iter()
+                        .any(|entry| entry.0 == "preview-file")
+                };
+                for media in [Kind::Image, Kind::Text, Kind::Video] {
+                    assert_eq!(preview(Some(media)), kind == "File");
+                }
+                assert!(!preview(None));
+            }
+        }
     }
 
     #[test]

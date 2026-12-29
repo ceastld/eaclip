@@ -603,6 +603,12 @@ pub use native_file_browser::{FileBrowserNativeSnapshot, NativeFileBrowserOpenRe
 mod native_clipboard_action_requests;
 pub use native_clipboard_action_requests::NativeClipboardActionRequest;
 
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos_history_actions.rs"]
+mod macos_history_actions;
+#[cfg(any(target_os = "macos", test))]
+pub use macos_history_actions::{MacHistoryClear, MacHistorySplit};
+
 #[path = "native_shell_requests.rs"]
 mod native_shell_requests;
 
@@ -3578,6 +3584,12 @@ impl HostState {
             .filter(|i| !non_top_only || !i.is_top)
             .map(|i| i.id)
             .collect();
+        self.schedule_history_clear(ids, non_top_only)
+    }
+
+    // Caller holds history_operation. Both surfaces use the same fixed ID
+    // snapshot, undo token, deadline and deferred deletion worker.
+    fn schedule_history_clear(&self, ids: Vec<String>, non_top_only: bool) -> Result<Value, String> {
         let mode = if non_top_only { "nonTop" } else { "all" };
         if ids.is_empty() {
             let had_pending = {
@@ -17222,10 +17234,11 @@ fn resolve_clip_list_display_mode(cfg: &ClipConfigDto) -> String {
 }
 
 fn split_nonempty_lines(text: &str) -> Vec<String> {
-    text.split(['\r', '\n'])
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| line.to_string())
-        .collect()
+    nonempty_history_lines(text).map(str::to_owned).collect()
+}
+
+fn nonempty_history_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split(['\r', '\n']).filter(|line| !line.trim().is_empty())
 }
 
 fn split_lines_like_wpf(text: &str) -> Vec<String> {

@@ -6,6 +6,7 @@
 // The gallery owns path validation. A retained lease keeps the private,
 // descriptor-backed resource loader alive for an AVURLAsset.
 NSDictionary *rsgVideoEntry(NSURL *url);
+NSDictionary *rsgPinnedVideo(const uint8_t *path, size_t len, int pinned);
 AVURLAsset *rsgVideoAsset(NSDictionary *entry, id *lease);
 BOOL rsgVideoCurrent(NSDictionary *entry);
 BOOL rsgOpenGIF(NSDictionary *entry);

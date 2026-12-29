@@ -36,6 +36,20 @@ pub(super) fn excluded_apps_hint() -> &'static str {
     )
 }
 
+pub(super) fn clear_hint() -> &'static str {
+    tr(
+        "只对历史列表底部的「清空非置顶」生效。约 5 秒内可撤销。清空全部记录仍需确认。",
+        "Applies only to Clear unpinned in the history footer. You have about 5 seconds to undo. Clearing all items still requires confirmation.",
+    )
+}
+
+pub(super) fn split_hint() -> &'static str {
+    tr(
+        "右键选择「按行拆分」时，只计算非空行。超过此行数会先询问，确认后保留原记录并添加所有非空行。",
+        "Split by Line counts nonblank lines only. Above this limit, you’ll be asked before adding each line as a new item. The original is kept.",
+    )
+}
+
 pub(super) fn project_schema(id: &str, mut form: Value) -> Value {
     if id == "quickPaste" {
         form["configLabel"] = json!(tr("便捷粘贴", "Quick paste"));
@@ -60,6 +74,7 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
                         | "ClearFilterWhileHide"
                         | "AllowDuplicateCopy"
                         | "IgnoreWhiteSpace"
+                        | "DoNotRemindOnClear"
                         | "TextProcessExpresstion"
                         | "ClipListExecuteMode"
                         | "UsingNumberKeyToPaste"
@@ -77,7 +92,8 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
                 ) || (cfg!(feature = "fusion")
                     && matches!(
                         key,
-                        "ImageMenuPin"
+                        "SplitLinesMaxCount"
+                            | "ImageMenuPin"
                             | "ImageMenuEdit"
                             | "ImageMenuAdjust"
                             | "ImageMenuCompare"
@@ -133,6 +149,14 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
                 field["label"] = json!(tr("拼图与 GIF", "Combine images or create GIF"));
             }
             "BlackList" => field["description"] = json!(excluded_apps_hint()),
+            "SplitLinesMaxCount" => field["description"] = json!(split_hint()),
+            "DoNotRemindOnClear" => {
+                field["label"] = json!(tr(
+                    "清空非置顶记录时不再询问",
+                    "Skip confirmation for Clear unpinned"
+                ));
+                field["description"] = json!(clear_hint());
+            }
             "ClearFilterWhileHide" => {
                 field["label"] = json!(tr(
                     "隐藏时清空搜索和筛选",
@@ -355,8 +379,6 @@ mod tests {
             "HotkeyQuickPaste",
             "MouseWheelTrigger",
             "WindowBackgroundImagePath",
-            "SplitLinesMaxCount",
-            "DoNotRemindOnClear",
         ] {
             assert!(index.matches(key, &order).is_empty(), "{key}");
         }
@@ -369,6 +391,9 @@ mod tests {
             "ClipListImageHoverPreviewEnabled",
             "IgnoreWhiteSpace",
             "AllowDuplicateCopy",
+            #[cfg(feature = "fusion")]
+            "SplitLinesMaxCount",
+            "DoNotRemindOnClear",
             "TextProcessExpresstion",
             "StandardPaste",
             "PasteWithNewLine",
@@ -448,6 +473,8 @@ mod tests {
             max_item_size: 314,
             using_number_key_to_paste: false,
             clear_filter_while_hide: true,
+            split_lines_max_count: 30,
+            do_not_remind_on_clear: true,
             auto_scroll_to_top: true,
             auto_scroll_to_top_idle_seconds: 197,
             clip_list_font_size_px: 17,
@@ -478,6 +505,9 @@ mod tests {
             ("MaxItemSize", json!(314)),
             ("UsingNumberKeyToPaste", json!(false)),
             ("ClearFilterWhileHide", json!(true)),
+            #[cfg(feature = "fusion")]
+            ("SplitLinesMaxCount", json!(30)),
+            ("DoNotRemindOnClear", json!(true)),
             ("AutoScrollToTop", json!(true)),
             ("AutoScrollToTopIdleSeconds", json!(197)),
             ("ClipListFontSizePx", json!(17)),
@@ -490,6 +520,25 @@ mod tests {
         ] {
             assert_eq!(field(&form, key)["value"], expected, "{key}");
         }
+    }
+
+    #[test]
+    fn macos_settings_history_split_and_clear_keep_safe_defaults_and_destinations() {
+        let clip = project_schema("clip", schema("clip", &Default::default()));
+        if cfg!(feature = "fusion") {
+            let split = field(&clip, "SplitLinesMaxCount");
+            assert_eq!(ClipboardPage::for_key("SplitLinesMaxCount").id, "copy");
+            assert_eq!(split["value"], 500);
+            assert_eq!(number_json(split, 1.), json!(10));
+            assert_eq!(number_json(split, 5_001.), json!(5_000));
+            assert_eq!(split["description"], split_hint());
+        } else {
+            assert!(clip["fields"].as_array().unwrap().iter().all(|f| f["key"] != "SplitLinesMaxCount"));
+        }
+        let clear = field(&clip, "DoNotRemindOnClear");
+        assert_eq!(ClipboardPage::for_key("DoNotRemindOnClear").id, "privacy");
+        assert_eq!(clear["value"], false);
+        assert_eq!(clear["description"], clear_hint());
     }
 
     #[test]

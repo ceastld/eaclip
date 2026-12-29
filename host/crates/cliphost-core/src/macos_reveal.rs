@@ -1,6 +1,8 @@
-//! Reveal the original records in Finder. Do not pass a path supplied by a
-//! menu to Launch Services, or fall back to opening a file on failure.
+//! Finder reveal and explicit local previews. Only the stored record
+//! supplies file paths. A menu path can disqualify a selection, never open one.
 use super::*;
+use crate::macos_file_preview::{classify, decode, Kind as PreviewKind};
+use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::process::{Command, Stdio};
 
@@ -39,6 +41,9 @@ impl<'a> Source<'a> {
         let (kind, files, image, updated, revision) = match self {
             Self::History(id) => {
                 let row = db.get_clip(id).map_err(item_not_found)?;
+                if row.id != *id {
+                    return Err(unavailable());
+                }
                 (
                     row.kind,
                     row.file_paths,
@@ -49,7 +54,7 @@ impl<'a> Source<'a> {
             }
             Self::Favorite(id) => {
                 let row = db.get_favor(id).map_err(favorite_not_found)?;
-                if row.is_folder {
+                if row.is_folder || row.id != *id {
                     return Err(unavailable());
                 }
                 (
@@ -92,7 +97,193 @@ struct Selection {
     revision: Option<String>,
 }
 
+fn preview_text(path: &Path, pin: &File) -> Result<String, String> {
+    macos_local_paths::read_pinned_preview(path, pin, decode::TEXT_LIMIT)
+        .and_then(decode::text)
+        .ok_or_else(|| {
+            tr(
+                "请选择不超过 1 MiB 的 UTF-8 或带字节顺序标记的 UTF-16 文本。",
+                "Choose a UTF-8 or BOM-marked UTF-16 text file up to 1 MiB.",
+            )
+            .to_owned()
+        })
+}
+
+fn preview_image(path: &Path, pin: &File) -> Result<Vec<u8>, String> {
+    macos_local_paths::read_pinned_preview(path, pin, crate::clipboard_sync::MAX_IMAGE_BYTES)
+        .and_then(|bytes| decode::still(bytes, path))
+        .ok_or_else(|| {
+            tr(
+                "请选择不超过 32 MiB 的受支持静态图片，或缩小图片尺寸。",
+                "Choose a supported still image up to 32 MiB, or reduce its dimensions.",
+            )
+            .to_owned()
+        })
+}
+
 impl HostState {
+    fn allow_local_preview(&self) -> Result<(), String> {
+        if cfg!(test)
+            || crate::clipboard::is_headless()
+            || crate::NATIVE_ACCEPTANCE_BUILD
+            || std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() == Ok("1")
+        {
+            return Err(tr(
+                "隔离模式下无法预览本地文件。",
+                "Local file preview is unavailable in isolation.",
+            )
+            .into());
+        }
+        self.require_external_effects("preview a local file")
+    }
+
+    /// Worker only. Display this snapshot as literal text, including HTML.
+    pub fn macos_text_preview(
+        &self,
+        id: &str,
+        favorite: bool,
+        expected_path: &str,
+        request: &NativeClipboardActionRequest,
+    ) -> Result<String, String> {
+        self.allow_local_preview()?;
+        self.with_preview(
+            id,
+            favorite,
+            expected_path,
+            request,
+            PreviewKind::Text,
+            preview_text,
+        )
+        .map(|(_, text)| text)
+    }
+
+    /// Worker only. Hand off only normalized PNG pixels to the image viewer.
+    pub fn macos_image_preview(
+        &self,
+        id: &str,
+        favorite: bool,
+        expected_path: &str,
+        request: &NativeClipboardActionRequest,
+    ) -> Result<Vec<u8>, String> {
+        self.allow_local_preview()?;
+        self.with_preview(
+            id,
+            favorite,
+            expected_path,
+            request,
+            PreviewKind::Image,
+            preview_image,
+        )
+        .map(|(_, image)| image)
+    }
+
+    /// Worker only, following the user's Preview Video command. The returned
+    /// O_EVTONLY descriptor pins the selected file, not a readable video
+    /// stream. Keep it alive while checking the decoder's opened descriptor.
+    pub fn macos_video_source(
+        &self,
+        id: &str,
+        favorite: bool,
+        expected_path: &str,
+        request: &NativeClipboardActionRequest,
+    ) -> Result<File, String> {
+        self.allow_local_preview()?;
+        self.pin_video_source(id, favorite, expected_path, request, || {})
+    }
+
+    fn pin_video_source(
+        &self,
+        id: &str,
+        favorite: bool,
+        expected_path: &str,
+        request: &NativeClipboardActionRequest,
+        after_pin: impl FnOnce(),
+    ) -> Result<File, String> {
+        self.with_preview(
+            id,
+            favorite,
+            expected_path,
+            request,
+            PreviewKind::Video,
+            |_, _| {
+                after_pin();
+                Ok(())
+            },
+        )
+        .map(|(pin, ())| pin)
+    }
+
+    fn with_preview<T>(
+        &self,
+        id: &str,
+        favorite: bool,
+        expected_path: &str,
+        request: &NativeClipboardActionRequest,
+        kind: PreviewKind,
+        read: impl FnOnce(&Path, &File) -> Result<T, String>,
+    ) -> Result<(File, T), String> {
+        let verify = || {
+            let inner = self.inner.lock();
+            self.verify_native_clipboard_action_locked(&inner, request)?;
+            if id.trim().is_empty() || (!favorite && !macos_fifo::visible(&inner, id)) {
+                return Err(unavailable());
+            }
+            Ok(())
+        };
+        verify()?;
+        let source = if favorite {
+            Source::Favorite(id)
+        } else {
+            Source::History(id)
+        };
+        let (store, paths) = {
+            let inner = self.inner.lock();
+            (inner.store.clone(), inner.paths.clone())
+        };
+        let selected = source.read(&store.lock(), &paths)?;
+        verify()?;
+        let [raw] = selected.files.as_slice() else {
+            return Err(unavailable());
+        };
+        // Compare strings, not Path: Unicode, case and redundant separators
+        // must match the row from which the user opened the menu exactly.
+        if selected.kind != ClipKind::FileClipItem
+            || raw != expected_path
+            || classify(raw) != Some(kind)
+        {
+            return Err(unavailable());
+        }
+        let pin = macos_local_paths::pin_paths(&selected.files, Some(false))?
+            .pop()
+            .ok_or_else(unavailable)?;
+        let stamp = || {
+            let meta = pin.metadata().map_err(|_| unavailable())?;
+            if !meta.is_file() || meta.len() == 0 {
+                return Err(unavailable());
+            }
+            Ok((
+                meta.dev(),
+                meta.ino(),
+                meta.len(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+            ))
+        };
+        let original = stamp()?;
+        verify()?;
+        let result = read(Path::new(raw), &pin)?;
+        verify()?;
+        if selected != source.read(&store.lock(), &paths)? {
+            return Err(unavailable());
+        }
+        macos_local_paths::verify_pin(raw, &pin).map_err(|_| unavailable())?;
+        if stamp()? != original {
+            return Err(unavailable());
+        }
+        verify()?;
+        Ok((pin, result))
+    }
+
     /// A favorite menu already owns a page ticket. Do not capture a new one
     /// after the AppKit menu closes and accidentally revive a stale click.
     pub fn capture_macos_favorite_reveal(

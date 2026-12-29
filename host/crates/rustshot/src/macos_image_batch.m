@@ -3,6 +3,7 @@
 #import <AppKit/AppKit.h>
 #import <ImageIO/ImageIO.h>
 #import "macos_image_adjust.h"
+#import "macos_watermark.h"
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
@@ -18,24 +19,41 @@ typedef size_t (*RSPlanner)(uint32_t, uint32_t, uint32_t, const char *, const ch
 typedef struct { const uint8_t *bytes; size_t len; } RSBatchPart;
 typedef struct { BOOL jpeg; double quality; uint32_t longest; } RSBatchOptions;
 
-static NSData *batchEncode(CGImageRef source, RSBatchOptions options) {
+static ToolSize batchSize(CGImageRef source, RSBatchOptions options) {
     size_t w = CGImageGetWidth(source), h = CGImageGetHeight(source);
     double scale = options.longest ? MIN(1., (double)options.longest / MAX(w,h)) : 1.;
-    ToolSize size = {MAX(1, lround(w*scale)), MAX(1, lround(h*scale))};
+    return (ToolSize){MAX(1,lround(w*scale)),MAX(1,lround(h*scale))};
+}
+
+// The preview and final output both use a top-left origin and the final
+// scaled pixel dimensions. JPEG gets its opaque white background first.
+static void batchDraw(CGContextRef ctx, CGImageRef source, ToolSize size, BOOL jpeg, RSWatermark *mark) {
+    CGRect box = CGRectMake(0,0,size.width,size.height);
+    CGContextSaveGState(ctx);
+    if (jpeg) {
+        CGContextSetRGBFillColor(ctx,1,1,1,1);
+        CGContextFillRect(ctx,box);
+    } else CGContextClearRect(ctx,box);
+    CGContextSetInterpolationQuality(ctx,kCGInterpolationHigh);
+    CGContextTranslateCTM(ctx,0,size.height);
+    CGContextScaleCTM(ctx,1,-1);
+    CGContextDrawImage(ctx,box,source);
+    CGContextRestoreGState(ctx);
+    rswDraw(ctx,box,mark);
+}
+
+static NSData *batchEncode(CGImageRef source, RSBatchOptions options, RSWatermark *mark) {
+    ToolSize size = batchSize(source,options);
     CGContextRef context = NULL;
     CGImageRef converted = NULL;
     CGImageDestinationRef dst = NULL;
     @try {
-        if (options.jpeg || scale < 1.) {
+        if (options.jpeg || mark || CGImageGetWidth(source) != size.width || CGImageGetHeight(source) != size.height) {
             context = newBitmap(size);
             if (!context) return nil;
-            CGRect box = CGRectMake(0,0,size.width,size.height);
-            if (options.jpeg) {
-                CGContextSetRGBFillColor(context,1,1,1,1);
-                CGContextFillRect(context,box);
-            } else CGContextClearRect(context,box);
-            CGContextSetInterpolationQuality(context,kCGInterpolationHigh);
-            CGContextDrawImage(context,box,source);
+            CGContextTranslateCTM(context,0,size.height);
+            CGContextScaleCTM(context,1,-1);
+            batchDraw(context,source,size,options.jpeg,mark);
             converted = CGBitmapContextCreateImage(context);
             if (!converted) return nil;
         }
@@ -109,7 +127,7 @@ static BOOL batchCountMatches(int work, size_t expected) {
 // validation of the last item, before the exclusive directory rename.
 static int batchExportTo(NSArray<NSData *> *images, CGImageRef split, NSData *plan, RSBatchOptions options,
                          NSURL *destination, atomic_int *cancel, struct stat *publishedFolder,
-                         NSURL *__strong *recovery) {
+                         NSURL *__strong *recovery, RSWatermark *mark, const struct stat *expectedParent) {
     BOOL slicing = split != NULL;
     size_t count = slicing ? plan.length / sizeof(RSCell) : images.count;
     if (count < 2 || count > RSMaxPieces || (slicing && count*sizeof(RSCell) != plan.length) ||
@@ -126,7 +144,8 @@ static int batchExportTo(NSArray<NSData *> *images, CGImageRef split, NSData *pl
     if (dir < 0) return ToolSave;
     int work = -1;
     @try {
-        if (fstat(dir,&root) || mkdirat(dir,stage.fileSystemRepresentation,0700)) return ToolSave;
+        if (fstat(dir,&root) || (expectedParent && (root.st_dev != expectedParent->st_dev ||
+            root.st_ino != expectedParent->st_ino)) || mkdirat(dir,stage.fileSystemRepresentation,0700)) return ToolSave;
         created = YES;
         work = gChild(dir,stage.fileSystemRepresentation,YES);
         if (work < 0 || fstat(work,&folder)) return ToolSave;
@@ -152,7 +171,7 @@ static int batchExportTo(NSArray<NSData *> *images, CGImageRef split, NSData *pl
                         name = [NSString stringWithFormat:@"%03zu.%@",i+1,ext];
                     }
                     if (atomic_load(cancel)) return ToolCancel;
-                    NSData *encoded = batchEncode(image,options);
+                    NSData *encoded = batchEncode(image,options,mark);
                     if (!encoded) return ToolSave;
                     if (encoded.length > space) return ToolOutputLimit;
                     space -= encoded.length;
@@ -242,6 +261,8 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
     NSTextField *_columns, *_rows, *_status;
     NSPopUpButton *_mode, *_format, *_size;
     NSSlider *_quality;
+    NSButton *_includeMark;
+    struct stat _watermarkParent;
     NSStatusItem *_progress;
     atomic_int _cancel;
     NSURL *_recovery;
@@ -313,15 +334,20 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
     return YES;
 }
 
-- (void)export:(NSURL *)parent {
-    [self refresh:nil];
-    if ((_preview && !_preview.cells.length) || !parent.isFileURL) { [self finish:ToolInput at:nil]; return; }
+- (RSBatchOptions)options {
     RSBatchOptions options = {_format.indexOfSelectedItem == 1,_quality.doubleValue,0};
     if (_size) {
         uint32_t sizes[] = {0,640,1280,1920,2560};
         NSInteger index = _size.indexOfSelectedItem;
         if (index>0 && index<=4) options.longest = sizes[index];
     }
+    return options;
+}
+
+- (void)export:(NSURL *)parent watermark:(RSWatermark *)mark {
+    [self refresh:nil];
+    if ((_preview && !_preview.cells.length) || !parent.isFileURL) { [self finish:ToolInput at:nil]; return; }
+    RSBatchOptions options = self.options;
     NSString *name = [NSString stringWithFormat:@"EaClip-%@-%@",_preview ? @"Split":@"Batch",
                       [NSUUID.UUID.UUIDString substringToIndex:8]];
     NSURL *target = [parent URLByAppendingPathComponent:name isDirectory:YES];
@@ -333,11 +359,45 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
             int result;
             struct stat folder = {0};
             NSURL *recovery = nil;
-            @try { result = batchExportTo(self->_sources,(__bridge CGImageRef)raster,plan,options,target,&self->_cancel,&folder,&recovery); }
+            @try { result = batchExportTo(self->_sources,(__bridge CGImageRef)raster,plan,options,
+                target,&self->_cancel,&folder,&recovery,mark,mark ? &self->_watermarkParent : NULL); }
             @catch (NSException *error) { result = ToolSave; }
             dispatch_async(dispatch_get_main_queue(), ^{
                 self->_recovery = recovery;
                 [self finish:(!result && !currentToolPath(target,YES,&folder)) ? ToolSave : result at:target];
+            });
+        }
+    });
+}
+
+- (void)prepareWatermark:(NSURL *)parent {
+    int fd = parent.isFileURL ? gLocal(parent.path,YES) : -1;
+    BOOL valid = fd >= 0 && !fstat(fd,&_watermarkParent);
+    if (fd >= 0) close(fd);
+    if (!valid) { [self finish:ToolSave at:nil]; return; }
+    [self progress:@"正在准备水印预览…"];
+    RSBatchOptions options = self.options;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        @autoreleasepool {
+            uint64_t remaining = 32000000;
+            CGImageRef image = NULL;
+            int result = ToolInput;
+            @try { result = rustshot_decode_still(self->_sources.firstObject,&remaining,&image); }
+            @catch (NSException *e) {}
+            id pixels = CFBridgingRelease(image);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self removeProgress];
+                if (atomic_load(&self->_cancel)) { [self finish:ToolCancel at:nil]; return; }
+                if (result || !pixels) { [self finish:result ?: ToolInput at:nil]; return; }
+                ToolSize size = batchSize((__bridge CGImageRef)pixels,options);
+                BOOL opened = rswEdit(nil,CGSizeMake(size.width,size.height),nil,
+                    ^(CGContextRef ctx, RSWatermark *draft) {
+                        batchDraw(ctx,(__bridge CGImageRef)pixels,size,options.jpeg,draft);
+                    }, ^(BOOL applied, RSWatermark *mark) {
+                        if (!applied || !mark) [self finish:ToolCancel at:nil];
+                        else [self export:parent watermark:mark];
+                    });
+                if (!opened) [self finish:ToolInput at:nil];
             });
         }
     });
@@ -399,6 +459,9 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
         _size = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(70,40,145,28) pullsDown:NO];
         [_size addItemsWithTitles:@[@"保留原尺寸",@"640 px",@"1280 px",@"1920 px",@"2560 px"]];
         [view addSubview:_size];
+        _includeMark = [NSButton checkboxWithTitle:@"为整批添加水印…" target:nil action:NULL];
+        _includeMark.frame = NSMakeRect(236,41,205,26);
+        [view addSubview:_includeMark];
     }
     [self refresh:nil];
     _panel.accessoryView = view;
@@ -407,8 +470,9 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
         NSURL *parent = self->_panel.URL;
         self->_panel.delegate = nil;
         self->_panel = nil;
-        if (response == NSModalResponseOK) [self export:parent];
-        else [self finish:ToolCancel at:nil];
+        if (response != NSModalResponseOK) [self finish:ToolCancel at:nil];
+        else if (self->_includeMark.state == NSControlStateValueOn) [self prepareWatermark:parent];
+        else [self export:parent watermark:nil];
     }];
 }
 
@@ -470,7 +534,7 @@ int rustshot_batch_open(const RSBatchPart *parts, size_t count, RSPlanner planne
 // No windows, source files, system pasteboard or gallery writes in this test.
 static int batchExport(NSArray<NSData *> *images, CGImageRef split, NSData *plan, RSBatchOptions options,
                        NSURL *destination, atomic_int *cancel) {
-    return batchExportTo(images,split,plan,options,destination,cancel,NULL,NULL);
+    return batchExportTo(images,split,plan,options,destination,cancel,NULL,NULL,nil,NULL);
 }
 
 enum { BatchRed, BatchWhite, BatchClear };
@@ -522,12 +586,21 @@ int rustshot_batch_test(RSPlanner planner) {
             NSData *plan = [NSData dataWithBytes:cells length:sizeof(cells)];
             RSBatchOptions png = {NO,1,0}, jpg = {YES,.88,3};
             struct stat identity;
-            if (batchExportTo(nil,image,plan,png,folder,&cancel,&identity,NULL) ||
+            if (batchExportTo(nil,image,plan,png,folder,&cancel,&identity,NULL,nil,NULL) ||
                 !currentToolPath(folder,YES,&identity)) return 6;
             if (batchClaim(&cancel,BatchCancelled) || atomic_load(&cancel) != BatchPublishing) return 16;
             NSData *red = [NSData dataWithContentsOfURL:one];
             NSData *clear = [NSData dataWithContentsOfURL:two];
             if (!batchSample(red,3,3,BatchRed) || !batchSample(clear,4,3,BatchClear)) return 7;
+            // Logo-only construction requires no AppKit text system or window.
+            // A PNG preserves the transparent source while JPEG is white before
+            // applying the same red watermark at its final, reduced dimensions.
+            id logo = CFBridgingRelease(CGImageCreateWithImageInRect(image,CGRectMake(0,0,3,3)));
+            id blank = CFBridgingRelease(CGImageCreateWithImageInRect(image,CGRectMake(3,0,4,3)));
+            RSWatermark *mark = rswMake(nil,logo,0,3,100,0,0,RSWTile);
+            if (!blank || !mark || rswMake(nil,blank,0,3,100,0,0,RSWTile)) return 18;
+            if (!batchSample(batchEncode((__bridge CGImageRef)blank,png,mark),4,3,BatchClear) ||
+                !batchSample(batchEncode((__bridge CGImageRef)blank,jpg,mark),3,2,BatchRed)) return 19;
             atomic_store(&cancel,BatchWorking);
             if (batchExport(nil,image,plan,png,folder,&cancel) != ToolExists ||
                 ![[NSData dataWithContentsOfURL:one] isEqual:red]) return 8;

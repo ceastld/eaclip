@@ -34,6 +34,13 @@ pub enum ClearScope {
     NonTop,
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn macos_skip_clear_prompt(scope: Option<ClearScope>, enabled: bool) -> bool {
+    // “Clear…” always needs a scope choice. Never infer permission to delete
+    // pinned records from a preference for the footer shortcut.
+    enabled && scope == Some(ClearScope::NonTop)
+}
+
 impl ClearScope {
     fn non_top(self) -> bool {
         self == Self::NonTop
@@ -173,7 +180,14 @@ impl AddDraft {
 #[derive(Debug, Clone)]
 enum HistoryWrite {
     Add(AddDraft),
+    #[cfg(any(not(target_os = "macos"), test))]
     Clear(ClearScope),
+    #[cfg(target_os = "macos")]
+    MacClear {
+        scope: ClearScope,
+        snapshot: cliphost_core::host::MacHistoryClear,
+        confirmed: bool,
+    },
     Cancel(String),
 }
 
@@ -217,7 +231,12 @@ impl HistoryWriteQueue {
     fn new(host: &Arc<HostState>) -> Arc<Self> {
         Self::with_writer(host, |host, write| match write {
             HistoryWrite::Add(draft) => host.add_text(&draft.request()),
+            #[cfg(any(not(target_os = "macos"), test))]
             HistoryWrite::Clear(scope) => host.clear_all(scope.non_top()),
+            #[cfg(target_os = "macos")]
+            HistoryWrite::MacClear { scope, snapshot, confirmed } => {
+                host.clear_macos_history(snapshot, scope.non_top(), *confirmed)
+            }
             // The ID belongs to the accepted Undo, never a replacement clear.
             HistoryWrite::Cancel(clear_id) => host.clear_cancel(&json!({"clearId":clear_id})),
         })
@@ -471,6 +490,8 @@ pub struct HistoryActions {
     scroll: ScrollHandle,
     error: Option<String>,
     pending: Option<PendingClear>,
+    #[cfg(target_os = "macos")]
+    clear_snapshot: Option<cliphost_core::host::MacHistoryClear>,
     seconds_left: u64,
     last_pending_check: Instant,
     _subscriptions: Vec<Subscription>,
@@ -514,6 +535,8 @@ impl HistoryActions {
             );
         let mut actions = Self {
             pending: PendingClear::from_value(&host.clear_pending()),
+            #[cfg(target_os = "macos")]
+            clear_snapshot: None,
             writes: history_queue(&host),
             host,
             tokens,
@@ -681,6 +704,9 @@ impl HistoryActions {
 
     /// ClipboardPage's existing one-step choice: all / unpinned / cancel.
     pub fn open_clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        self.prepare_clear(None, window, cx);
+        #[cfg(not(target_os = "macos"))]
         self.open(Dialog::Clear(None), window, cx);
     }
 
@@ -691,7 +717,61 @@ impl HistoryActions {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(target_os = "macos")]
+        self.prepare_clear(Some(scope), window, cx);
+        #[cfg(not(target_os = "macos"))]
         self.open(Dialog::Clear(Some(scope)), window, cx);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn prepare_clear(
+        &mut self,
+        scope: Option<ClearScope>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.active || self.has_dialog() || self.busy || self.exit_pending || self.undo_busy {
+            return;
+        }
+        let Ok(request) = self.host.capture_native_clipboard_action(None) else {
+            return;
+        };
+        let host = self.host.clone();
+        let ticket = request.clone();
+        self.operation = self.operation.wrapping_add(1);
+        let owner = (self.generation, self.operation);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_executor()
+                .spawn(async move { host.prepare_macos_clear(ticket) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !this.active || this.busy || this.undo_busy || this.exit_pending
+                    || this.dialog.is_some() || (this.generation, this.operation) != owner
+                    || !this.host.is_native_clipboard_action_current(&request)
+                {
+                    return;
+                }
+                let snapshot = match result {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => return this.report_error(error, cx),
+                };
+                if macos_skip_clear_prompt(scope, snapshot.skip_unpinned())
+                    && !cfg!(test)
+                    && !cliphost_core::is_headless()
+                    && !cliphost_core::NATIVE_ACCEPTANCE_BUILD
+                {
+                    this.submit_clear(HistoryWrite::MacClear {
+                        scope: ClearScope::NonTop,
+                        snapshot,
+                        confirmed: false,
+                    }, window, cx);
+                } else {
+                    this.open(Dialog::Clear(scope), window, cx);
+                    this.clear_snapshot = Some(snapshot);
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -712,6 +792,8 @@ impl HistoryActions {
 
     fn retire_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let had_dialog = self.dialog.take().is_some();
+        #[cfg(target_os = "macos")]
+        { self.clear_snapshot = None; }
         self.generation = self.generation.wrapping_add(1);
         self.operation = self.operation.wrapping_add(1);
         self.busy = false;
@@ -887,10 +969,19 @@ impl HistoryActions {
         {
             return;
         }
+        #[cfg(target_os = "macos")]
+        let write = {
+            let Some(snapshot) = self.clear_snapshot.take() else { return };
+            HistoryWrite::MacClear { scope, snapshot, confirmed: true }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let write = HistoryWrite::Clear(scope);
+        self.submit_clear(write, window, cx);
+    }
+
+    fn submit_clear(&mut self, write: HistoryWrite, window: &mut Window, cx: &mut Context<Self>) {
         let accepted = self.accept();
-        let (write_id, reply) =
-            self.writes
-                .submit(self.host.clone(), HistoryWrite::Clear(scope), None);
+        let (write_id, reply) = self.writes.submit(self.host.clone(), write, None);
         cx.spawn_in(window, async move |this, cx| {
             let result = reply.await.unwrap_or_else(|_| {
                 Err(tr("历史操作线程不可用", "History operation worker unavailable").into())
@@ -911,6 +1002,8 @@ impl HistoryActions {
                 match result {
                     Ok(_) => this.retire_dialog(window, cx),
                     Err(error) => {
+                        #[cfg(target_os = "macos")]
+                        this.retire_dialog(window, cx);
                         this.last_failure_seen = this.last_failure_seen.max(write_id);
                         this.report_error(error, cx);
                         this.writes.acknowledge(write_id);
@@ -1069,6 +1162,11 @@ impl HistoryActions {
                 "将内容加入剪贴历史。勾选「每行一条」时按换行拆成多条；否则整段作为一条。",
                 "Add text to clipboard history. With one record per line enabled, split at line breaks; otherwise keep the complete text as one record.")),
             Dialog::Clear(Some(scope)) => (scope.heading(), scope.description()),
+            #[cfg(target_os = "macos")]
+            Dialog::Clear(None) => (tr("清空剪贴历史", "Clear history"), tr(
+                "清空全部会移除所有记录，包括置顶和当前筛选未显示的记录。清空非置顶会保留置顶记录。约 5 秒内可撤销，之后将永久删除。",
+                "Clear all includes pinned items and records hidden by filters. Clear unpinned keeps pinned items. Undo is available for about 5 seconds before permanent deletion.")),
+            #[cfg(not(target_os = "macos"))]
             Dialog::Clear(None) => (tr("清空剪贴历史", "Clear history"), tr(
                 "确认后将立即从列表隐藏所选范围；约 5 秒内可撤销，超时后才会永久删除。",
                 "The chosen records will be hidden immediately. Undo is available for about 5 seconds before permanent deletion.")),
@@ -1259,6 +1357,8 @@ mod tests {
             worker_completed.lock().unwrap().push(match write {
                 HistoryWrite::Add(draft) => draft.text.clone(),
                 HistoryWrite::Clear(_) => "clear".into(),
+                #[cfg(target_os = "macos")]
+                HistoryWrite::MacClear { .. } => "clear".into(),
                 HistoryWrite::Cancel(id) => format!("cancel:{id}"),
             });
             Ok(json!({"ok":true}))
@@ -1470,6 +1570,14 @@ mod tests {
         assert!(!submitted.owns_dialog(8, 3, 6, false)); // newer committed text
         assert!(!submitted.owns_dialog(8, 3, 5, true)); // IME has not emitted Changed
         assert!(!submitted.owns_dialog(9, 3, 5, false)); // replacement operation
+    }
+
+    #[test]
+    fn macos_clear_preference_never_skips_scope_selection_or_pinned_confirmation() {
+        for scope in [None, Some(ClearScope::All), Some(ClearScope::NonTop)] {
+            assert!(!macos_skip_clear_prompt(scope, false));
+            assert_eq!(macos_skip_clear_prompt(scope, true), scope == Some(ClearScope::NonTop));
+        }
     }
 
     #[test]

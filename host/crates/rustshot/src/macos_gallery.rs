@@ -145,6 +145,7 @@ unsafe extern "C" fn rustshot_gallery_image_action(
 unsafe extern "C" {
     fn rustshot_gallery_install(root: *const u8, len: usize) -> i32;
     fn rustshot_gallery_show() -> i32;
+    fn rustshot_gallery_open_video(path: *const u8, len: usize, pinned: i32) -> bool;
     fn rustshot_gallery_busy() -> bool;
     #[cfg(test)]
     fn rustshot_gallery_test_catalog() -> bool;
@@ -183,6 +184,14 @@ pub fn install(root: &Path) -> Result<(), String> {
 
 pub fn show() -> Result<(), String> {
     checked(unsafe { rustshot_gallery_show() })
+}
+
+/// Explicit preview of a single file from the clipboard UI. The path is the
+/// spelling revalidated against the record. The descriptor is metadata-only
+/// and stays owned by the caller. No gallery entry is persisted.
+pub fn preview_video(path: &str, pinned: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    unsafe { rustshot_gallery_open_video(path.as_ptr(), path.len(), pinned.as_raw_fd()) }
 }
 
 /// Includes media reads, save panels, GIF and still-frame exports, and catalog writes.

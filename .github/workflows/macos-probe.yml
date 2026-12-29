@@ -73,6 +73,12 @@ jobs:
             -framework CoreGraphics -framework CoreFoundation -o "$RUNNER_TEMP/quick-panel"
           "$RUNNER_TEMP/quick-panel"
 
+      - name: Check the read-only text preview and local Find without opening a window
+        run: |
+          xcrun clang -fobjc-arc -fblocks -DEACLIP_TEXT_PREVIEW_SMOKE \
+            crates/cliphost-gpui/src/macos_text_preview.m -framework AppKit -o "$RUNNER_TEMP/text-preview"
+          "$RUNNER_TEMP/text-preview"
+
       - name: Require native fonts and the embedded capture engine in the default build
         id: features
         run: |
@@ -148,7 +154,7 @@ jobs:
           grep -F 'cancel_wakes_both_startup_waits_and_rejects_late_permission_replies ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'stitch_regression_aa_text_continues_multiple_frames_without_losing_stable_ink_or_blank_rows ... ok' "$RUNNER_TEMP/rustshot.txt"
 
-      - name: Exercise the offscreen AppKit editor on the main thread
+      - name: Exercise the offscreen AppKit editor, watermarks and masks on the main thread
         if: ${{ !cancelled() && steps.features.outcome == 'success' }}
         run: |
           export RUSTSHOT_LONG_FIXTURE="$RUNNER_TEMP/synthetic-list.png"
@@ -263,6 +269,17 @@ jobs:
             image_search_matches_filename_not_path_body_like_csharp image_file_names_keep_both_platforms_directories_out_of_search \
             --test-threads=1 | tee "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_ocr_reads_only_managed_verified_images_and_caches_results ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_split_counts_nonblank_lines_and_preserves_order_and_duplicates ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_split_rechecks_consent_source_threshold_and_page_before_writing ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_clear_guards_scope_snapshot_and_existing_undo ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_video_source_binds_exact_history_and_favorite_paths_without_opening_a_player ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_video_source_rejects_links_cloud_directories_mixed_rows_and_nonvideo_types ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_video_source_rechecks_ticket_row_visibility_identity_and_size_after_pin ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_file_preview_pins_single_history_and_favorite_snapshots_before_reading ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_file_preview_refuses_private_oversized_or_replaced_sources ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_file_preview_classifies_documents_without_resolving_paths ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_file_preview_text_accepts_strict_utf8_and_bom_utf16_only ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_file_preview_only_returns_bounded_single_frame_png_pixels ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_ocr_reissue_invalidates_the_previous_session ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'history_ocr_persists_empty_results_and_rejects_stale_writes ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'history_ocr_search_refreshes_both_cached_pages_without_exposing_recognized_text ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -347,7 +364,7 @@ jobs:
             -- macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: \
             macos_destination::tests:: history_ocr::tests:: macos_editor_paste_ macos_list_edit_menu_ macos_hover_ \
             macos_option_drag_ macos_history_drop_ macos_favorite_rasters_ \
-            fifo_panel::tests:: macos_settings_ macos_quick_ \
+            fifo_panel::tests:: macos_settings_ macos_quick_ macos_file_preview_ macos_clear_preference_ gif_budget_ \
             ceabox::tests:: ceabox::localization_tests:: ceabox::streaming_tests:: \
             editor_save_respects_platform_and_capture_shortcuts editor_image_zoom_uses_the_platform_command_key \
             rich_shortcuts_respect_platform_ime_and_document_kind | tee "$RUNNER_TEMP/mac-actions.txt"
@@ -385,7 +402,16 @@ jobs:
           grep -F 'macos_hover_only_projects_long_text_and_enabled_managed_images ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_hover_bounds_text_without_breaking_unicode ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_hover_bounds_rasters_and_preserves_bgra_alpha ... ok' "$RUNNER_TEMP/mac-actions.txt"
-          grep -F 'macos_hover_rotates_exif_and_refuses_animation ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_clear_preference_never_skips_scope_selection_or_pinned_confirmation ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_settings_history_split_and_clear_keep_safe_defaults_and_destinations ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_file_preview_offers_only_one_typed_local_path_without_io ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_file_preview_maps_each_supported_format_to_its_own_action ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_file_preview_favorites_offer_only_typed_files_in_either_presentation ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_hover_file_names_are_inert_bounded_and_do_not_change_text_actions ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_hover_rotates_exif_and_preserves_gif_timing_and_color ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'gif_budget_walks_blocks_counts_full_canvases_and_rejects_bad_subframes ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'gif_budget_rejects_accumulated_frames_and_large_canvas_before_decode ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'gif_budget_caps_tiny_frame_count_and_charges_frame_metadata_without_decoding ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_editor_paste_uses_one_snapshot_for_html_and_plain_text ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_editor_paste_discards_invalid_or_replaced_data ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_editor_paste_projects_rtf_without_attachments_or_hidden_text ... ok' "$RUNNER_TEMP/mac-actions.txt"

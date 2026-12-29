@@ -46,6 +46,11 @@ pub(super) fn caption(key: &str) -> Option<&'static str> {
             "重新打开时回到第一条，保留搜索和筛选条件。",
             "Return to the first item on reopen without clearing your search or filters.",
         ),
+        #[cfg(target_os = "macos")]
+        "SplitLinesMaxCount" => super::macos::split_hint(),
+        #[cfg(target_os = "macos")]
+        "DoNotRemindOnClear" => super::macos::clear_hint(),
+        #[cfg(not(target_os = "macos"))]
         "DoNotRemindOnClear" => tr(
             "开启后，清空历史记录前将跳过确认。",
             "Clear history without asking for confirmation.",
@@ -104,7 +109,6 @@ impl ClipboardPage {
         #[cfg(target_os = "macos")]
         match self.id {
             "paste" => return tr("复制与格式", "Copy & formatting"),
-            "privacy" => return tr("隐私", "Privacy"),
             _ => {}
         }
         tr(self.zh, self.en)

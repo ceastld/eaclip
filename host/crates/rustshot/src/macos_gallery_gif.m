@@ -1010,7 +1010,10 @@ BOOL rsgOpenGIF(NSDictionary *entry) {
     if (!NSThread.isMainThread || !entry) return NO;
     if (gifSession) {
         [gifSession.window makeKeyAndOrderFront:nil];
-        return [gifSession.movie.entry isEqual:entry];
+        // Gallery entries include catalog fields (e.g. star and import date)
+        // which a transient clipboard preview deliberately does not retain.
+        NSDictionary *shown = gifSession.movie.entry;
+        return [shown[@"path"] isEqual:entry[@"path"]] && [shown[@"identity"] isEqual:entry[@"identity"]];
     }
     @try {
         gifSession = [RSGifSession new];
@@ -1174,7 +1177,17 @@ int rustshot_gallery_test_video_frame(void) {
             RSGifMovie *movie = [RSGifMovie new];
             RSGifJob *job = [RSGifJob new];
             job.diagnostic = YES;
-            RSGifCode code = gifLoad(movie,rsgVideoEntry(input),job);
+            // Enter through the same metadata-only pin as the clipboard.
+            int pinned = openat(dir,"source.mp4",O_EVTONLY|O_NOFOLLOW|O_CLOEXEC);
+            if (pinned < 0) return 67;
+            NSData *path = [input.path dataUsingEncoding:NSUTF8StringEncoding];
+            NSData *bad = [output.path dataUsingEncoding:NSUTF8StringEncoding];
+            NSDictionary *transient = rsgPinnedVideo(path.bytes,path.length,pinned);
+            BOOL invalid = rsgPinnedVideo(bad.bytes,bad.length,pinned) ||
+                rsgPinnedVideo(path.bytes,path.length,dir);
+            close(pinned);
+            if (!transient || transient[@"added"] || invalid || !rsgVideoCurrent(transient)) return 68;
+            RSGifCode code = gifLoad(movie,transient,job);
             if (code) return 10+code;
             if (movie.width != 96 || movie.height != 160) return 4;
             RSGifFrames *preview = gifGenerator(movie,80);

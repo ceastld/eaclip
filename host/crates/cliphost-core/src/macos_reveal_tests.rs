@@ -4,14 +4,17 @@ use std::{fs, os::unix::fs::symlink};
 
 fn fixture() -> (tempfile::TempDir, HostState) {
     crate::clipboard::force_headless(true);
-    // macOS's default /var temp directory is a symlink.
+    // /var is a symlink and dot directories must fail the real preview policy.
     let base = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
-        .nth(3)
+        .nth(2)
         .unwrap()
-        .join(".tmp");
+        .join("target");
     fs::create_dir_all(&base).unwrap();
-    let root = tempfile::tempdir_in(base).unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("macos-preview-")
+        .tempdir_in(base)
+        .unwrap();
     let host = HostState::open(AppPaths::from_data_root(root.path().join("data")), 29065).unwrap();
     host.set_window_runtime_ready(true);
     host.set_clipboard_web_view_ready(true);
@@ -40,6 +43,273 @@ fn files(host: &HostState, paths: Vec<String>) -> ClipRecord {
 
 fn reject(_: Command) -> Result<(), String> {
     panic!("invalid requests must not reach Finder")
+}
+
+#[test]
+fn macos_file_preview_pins_single_history_and_favorite_snapshots_before_reading() {
+    let (root, host) = fixture();
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    let html = root.path().join("example.html");
+    let value = "<img src='about:blank'>示例";
+    fs::write(&html, value).unwrap();
+    let path = path_str(&html);
+    let row = files(&host, vec![path.clone()]);
+    let favorite = FavorRecord::from_clip(&row, None);
+    host.store().lock().insert_favor(&favorite).unwrap();
+    for (id, personal) in [(&row.id, false), (&favorite.id, true)] {
+        assert!(host
+            .macos_text_preview(id, personal, &path, &ticket)
+            .is_err());
+        let (_, text) = host
+            .with_preview(
+                id,
+                personal,
+                &path,
+                &ticket,
+                PreviewKind::Text,
+                preview_text,
+            )
+            .unwrap();
+        assert_eq!(text, value);
+        assert!(host
+            .with_preview::<()>(
+                id,
+                personal,
+                &path,
+                &ticket,
+                PreviewKind::Image,
+                |_, _| panic!("never decode the wrong type")
+            )
+            .is_err());
+    }
+    let bmp = root.path().join("fixture.bmp");
+    image::RgbImage::new(2, 3).save(&bmp).unwrap();
+    let image_path = path_str(&bmp);
+    let picture = files(&host, vec![image_path.clone()]);
+    assert!(host
+        .macos_image_preview(&picture.id, false, &image_path, &ticket)
+        .is_err());
+    let (_, png) = host
+        .with_preview(
+            &picture.id,
+            false,
+            &image_path,
+            &ticket,
+            PreviewKind::Image,
+            preview_image,
+        )
+        .unwrap();
+    assert_eq!(image::guess_format(&png).unwrap(), image::ImageFormat::Png);
+    assert!(host
+        .with_preview(
+            &row.id,
+            false,
+            &path,
+            &ticket,
+            PreviewKind::Text,
+            |name, pin| {
+                let text = preview_text(name, pin)?;
+                host.window_hide();
+                Ok(text)
+            }
+        )
+        .is_err());
+}
+
+#[test]
+fn macos_file_preview_refuses_private_oversized_or_replaced_sources() {
+    let (root, host) = fixture();
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    for name in [".hidden.txt", "credentials.json", "client.key.txt"] {
+        let path = root.path().join(name);
+        fs::write(&path, b"synthetic").unwrap();
+        let expected = path_str(&path);
+        let row = files(&host, vec![expected.clone()]);
+        assert!(host
+            .with_preview::<()>(
+                &row.id,
+                false,
+                &expected,
+                &ticket,
+                PreviewKind::Text,
+                |_, _| panic!("never read protected names")
+            )
+            .is_err());
+    }
+    let path = root.path().join("sample.txt");
+    let alternate = root.path().join("alt.txt");
+    fs::write(&path, b"original").unwrap();
+    fs::write(&alternate, b"replaced").unwrap();
+    let expected = path_str(&path);
+    let row = files(&host, vec![expected.clone()]);
+    let pin = macos_local_paths::pin_paths(&row.file_paths, Some(false))
+        .unwrap()
+        .pop()
+        .unwrap();
+    fs::rename(alternate, &path).unwrap();
+    assert!(preview_text(&path, &pin).is_err());
+    fs::File::create(&path)
+        .unwrap()
+        .set_len((decode::TEXT_LIMIT + 1) as u64)
+        .unwrap();
+    assert!(host
+        .with_preview(
+            &row.id,
+            false,
+            &expected,
+            &ticket,
+            PreviewKind::Text,
+            preview_text
+        )
+        .is_err());
+}
+
+#[test]
+fn macos_video_source_binds_exact_history_and_favorite_paths_without_opening_a_player() {
+    let (root, host) = fixture();
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    for ext in ["Mp4", "MOV", "m4v"] {
+        let path = root.path().join(format!("本地 clip #{ext}.{ext}"));
+        fs::write(&path, b"metadata only").unwrap();
+        let expected = path_str(&path);
+        let row = files(&host, vec![expected.clone()]);
+        let favorite = FavorRecord::from_clip(&row, None);
+        host.store().lock().insert_favor(&favorite).unwrap();
+        for (id, is_favorite) in [(&row.id, false), (&favorite.id, true)] {
+            assert!(host
+                .macos_video_source(id, is_favorite, &expected, &ticket)
+                .is_err());
+            let pin = host
+                .pin_video_source(id, is_favorite, &expected, &ticket, || {})
+                .unwrap();
+            let a = pin.metadata().unwrap();
+            let b = fs::metadata(&path).unwrap();
+            assert_eq!((a.dev(), a.ino(), a.len()), (b.dev(), b.ino(), b.len()));
+            let wrong_case = expected.replace("clip", "Clip");
+            for stale in [
+                wrong_case,
+                expected.replace("clip", "./clip"),
+                String::new(),
+            ] {
+                assert!(host
+                    .pin_video_source(id, is_favorite, &stale, &ticket, || panic!(
+                        "never pin a substituted path"
+                    ))
+                    .is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn macos_video_source_rejects_links_cloud_directories_mixed_rows_and_nonvideo_types() {
+    let (root, host) = fixture();
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    let file = root.path().join("local.mp4");
+    let directory = root.path().join("folder.mp4");
+    let link = root.path().join("alias.mov");
+    let bad = root.path().join("clip.mp4.txt");
+    let control = root.path().join("invisible\nname.mp4");
+    let empty = root.path().join("empty.m4v");
+    fs::write(&file, b"local").unwrap();
+    fs::create_dir(&directory).unwrap();
+    symlink(&file, &link).unwrap();
+    fs::write(&bad, b"other").unwrap();
+    fs::write(&control, b"synthetic").unwrap();
+    fs::write(&empty, []).unwrap();
+    let cloud = root.path().join("CloudStorage");
+    fs::create_dir(&cloud).unwrap();
+    fs::write(cloud.join("video.mp4"), b"synthetic").unwrap();
+    let reject = |id: &str, favorite, path: &str| {
+        assert!(host
+            .pin_video_source(id, favorite, path, &ticket, || panic!(
+                "ineligible sources must not reach preview"
+            ))
+            .is_err());
+    };
+    for path in [
+        path_str(&directory),
+        path_str(&link),
+        path_str(&empty),
+        path_str(&bad),
+        path_str(&control),
+        path_str(&cloud.join("video.mp4")),
+        path_str(&directory.join("../local.mp4")),
+        format!("file://{}", file.display()),
+        "https://example.invalid/video.mp4".into(),
+        "relative.mp4".into(),
+        path_str(&root.path().join("missing.mov")),
+    ] {
+        let row = files(&host, vec![path.clone()]);
+        reject(&row.id, false, &path);
+    }
+    let local = path_str(&file);
+    let multi = files(&host, vec![local.clone(), path_str(&bad)]);
+    reject(&multi.id, false, &local);
+    let mut row = ClipRecord::new_text(local.clone(), "fixture");
+    row.kind = ClipKind::LinkClipItem;
+    row.file_paths = vec![local.clone()];
+    host.store().lock().insert_clip(&row, true).unwrap();
+    reject(&row.id, false, &local);
+    let row = files(&host, vec![local.clone()]);
+    let mut folder = FavorRecord::from_clip(&row, None);
+    folder.is_folder = true;
+    host.store().lock().insert_favor(&folder).unwrap();
+    reject(&folder.id, true, &local);
+    fs::hard_link(&file, root.path().join("hard-link.mp4")).unwrap();
+    reject(&row.id, false, &local);
+}
+
+#[test]
+fn macos_video_source_rechecks_ticket_row_visibility_identity_and_size_after_pin() {
+    let (root, host) = fixture();
+    let path = root.path().join("clip.mp4");
+    let next = root.path().join("other.mp4");
+    fs::write(&path, b"original").unwrap();
+    fs::write(&next, b"replaced").unwrap();
+    let local = path_str(&path);
+    let row = files(&host, vec![local.clone()]);
+    let mut favorite = FavorRecord::from_clip(&row, None);
+    host.store().lock().insert_favor(&favorite).unwrap();
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    let favorite_id = favorite.id.clone();
+    assert!(host
+        .pin_video_source(&favorite_id, true, &local, &ticket, || {
+            favorite.file_paths = vec![path_str(&next)];
+            host.store().lock().save_favor(&favorite).unwrap();
+        })
+        .is_err());
+    assert!(host
+        .pin_video_source(&row.id, false, &local, &ticket, || {
+            fs::rename(&next, &path).unwrap();
+        })
+        .is_err());
+    assert!(host
+        .pin_video_source(&row.id, false, &local, &ticket, || {
+            fs::write(&path, b"new length").unwrap();
+        })
+        .is_err());
+    assert!(host
+        .pin_video_source(&row.id, false, &local, &ticket, || {
+            host.inner
+                .lock()
+                .deferred_hidden
+                .lock()
+                .insert(row.id.clone());
+        })
+        .is_err());
+    host.inner.lock().deferred_hidden.lock().clear();
+    assert!(host
+        .pin_video_source(&row.id, false, &local, &ticket, || {
+            host.window_hide();
+            host.request_show();
+        })
+        .is_err());
+    assert!(host
+        .pin_video_source(&row.id, false, &local, &ticket, || panic!(
+            "a retired page must not resolve its file"
+        ))
+        .is_err());
 }
 
 #[test]

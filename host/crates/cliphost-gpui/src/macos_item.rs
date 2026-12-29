@@ -1,6 +1,7 @@
 //! Native Mac actions for the current history or favorites row. The selection
 //! and core window ticket must both survive asynchronous loading.
 use super::{json, tr, ActionNotice, ClipboardPreview, Context, HashSet, UiModel};
+use crate::macos_file_preview::Candidate;
 use gpui::prelude::*;
 use rustshot::{
     macos_editor,
@@ -19,6 +20,7 @@ struct Selected {
     favorite: bool,
     folder: String,
     actions: Vec<ItemAction>,
+    file_preview: Option<Candidate>,
     generation: u64,
     session: u64,
 }
@@ -346,6 +348,7 @@ impl ClipboardPreview {
         {
             return None;
         }
+        let mut file_preview = None;
         let (id, ids, images, actions, generation, folder) = if self.favorites_active {
             let (item, generation) = self.favorites.as_ref()?.read(cx).macos_selected(cx)?;
             let actions = menu_actions(&[(&item.kind, false)], true);
@@ -387,6 +390,10 @@ impl ClipboardPreview {
             let mut actions = menu_actions(&rows, false);
             if ids.len() == 1 {
                 let row = &self.page.rows.iter().find(|r| r.item.id == ids[0])?.item;
+                file_preview = Candidate::new(&row.kind, row.file_count, &row.file_paths);
+                if let Some(source) = &file_preview {
+                    actions.push(source.action());
+                }
                 actions.extend(split_action(
                     &row.kind,
                     &row.summary,
@@ -413,6 +420,7 @@ impl ClipboardPreview {
             favorite: self.favorites_active,
             folder,
             actions,
+            file_preview,
             generation,
             session: self.native_session,
         })
@@ -495,6 +503,25 @@ impl ClipboardPreview {
                 let _ = tx.send(action);
             });
             let choice = rx.await.ok().flatten();
+            let preview = if let Some(source) = item.file_preview.clone().filter(|source| {
+                choice == Some(source.action())
+                    && this
+                        .update(cx, |this, cx| {
+                            this.macos_selection(cx).as_ref() == Some(&item)
+                        })
+                        .unwrap_or(false)
+            }) {
+                let worker = host.clone();
+                let ticket = request.clone();
+                let id = item.id.clone();
+                Some(
+                    cx.background_executor()
+                        .spawn(async move { source.load(&worker, &id, false, lease, &ticket) })
+                        .await,
+                )
+            } else {
+                None
+            };
             if !host.release_native_context_menu(lease)
                 || !host.is_native_clipboard_action_current(&request)
             {
@@ -508,6 +535,15 @@ impl ClipboardPreview {
                     return;
                 };
                 match action {
+                    ItemAction::PreviewVideo
+                    | ItemAction::PreviewText
+                    | ItemAction::PreviewImage => {
+                        if let Some(Err(error)) =
+                            preview.map(|source| source.and_then(|v| v.open()))
+                        {
+                            this.show_notice(error, cx);
+                        }
+                    }
                     ItemAction::Copy | ItemAction::CopyPlain | ItemAction::CopyReversed => {
                         let mut ids = item.ids;
                         if action == ItemAction::CopyReversed {
@@ -554,7 +590,7 @@ impl ClipboardPreview {
                     ItemAction::Edit => this.run_menu_action("edit", item.ids, cx),
                     ItemAction::Favorite => this.favorite_save_invoked(item.id, None, None, cx),
                     ItemAction::FavoriteTo => this.open_favorite_save(item.ids, cx),
-                    ItemAction::SplitLines => this.run_menu_action("split-lines", item.ids, cx),
+                    ItemAction::SplitLines => this.macos_split_lines(item.id, request, cx),
                     ItemAction::SplitFiles => this.run_menu_action("split-files", item.ids, cx),
                     ItemAction::Reveal => this.run_menu_action("reveal-file", item.ids, cx),
                     ItemAction::Compose
@@ -725,6 +761,20 @@ impl ClipboardPreview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_file_preview_maps_each_supported_format_to_its_own_action() {
+        for (name, expected) in [
+            ("one.mov", ItemAction::PreviewVideo),
+            ("two.png", ItemAction::PreviewImage),
+            ("three.txt", ItemAction::PreviewText),
+        ] {
+            let paths = [format!("/Users/example/Desktop/{name}")];
+            let candidate = Candidate::new("FileClipItem", 1, &paths).unwrap();
+            assert_eq!(candidate.action(), expected);
+            assert!(Candidate::new("FileClipItem", 2, &paths).is_none());
+        }
+    }
 
     #[test]
     fn history_menu_actions_follow_the_entire_selection() {
