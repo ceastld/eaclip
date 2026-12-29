@@ -42,7 +42,8 @@ typedef NS_ENUM(NSInteger, RSETool) {
     RSENumber, RSEMosaic, RSECover, RSELocalFill, RSEPicker, RSEColour, RSEWeight, RSEUndo, RSERedo,
     RSERecognize, RSECode, RSEScroll, RSEMovie, RSEPin, RSESave, RSEQuickSave, RSECopy, RSECancel,
     RSEApplyPin, RSEObjects, RSEWatermark, RSESpotlight, RSELens, RSEEffect, RSEStitch, RSEArrowStyle,
-    RSEMosaicBrush, RSEBlur, RSEBlurBrush
+    RSEMosaicBrush, RSEBlur, RSEBlurBrush, RSEFigures,
+    RSETriangle, RSEDiamond, RSEStar, RSEHighlightBox, RSEPolyline
 };
 typedef NS_ENUM(NSInteger, RSEObjectAction) {
     RSEObjectCopy, RSEObjectPaste, RSEObjectDuplicate, RSEObjectRaise, RSEObjectLower,
@@ -69,11 +70,29 @@ static BOOL rseBlur(RSETool tool) { return tool == RSEBlur || tool == RSEBlurBru
 static BOOL rseFilter(RSETool tool) { return tool == RSEMosaic || tool == RSEMosaicBrush || rseBlur(tool); }
 static CGFloat rseDiameter(CGFloat weight) { return MAX(16,weight*8); }
 
+enum { RSEOutline = 1001, RSEFilled, RSEFinishLine, RSECancelLine, RSEMaxVertices = 512 };
+static BOOL rseFigure(RSETool tool) {
+    return tool == RSEBox || tool == RSEOval || (tool >= RSETriangle && tool <= RSEPolyline);
+}
+static NSString *rseFigureName(RSETool tool) {
+    switch (tool) {
+        case RSEBox: return @"矩形";
+        case RSEOval: return @"椭圆";
+        case RSETriangle: return @"三角形";
+        case RSEDiamond: return @"菱形";
+        case RSEStar: return @"五角星";
+        case RSEHighlightBox: return @"矩形荧光";
+        case RSEPolyline: return @"折线";
+        default: return nil;
+    }
+}
+
 enum { RSESnapPen = 1, RSESnapDirection, RSESnapSquare };
 static uint32_t rseShiftConstraint(RSETool tool) {
     switch (tool) {
         case RSEMosaicBrush: case RSEBlurBrush: return RSESnapPen;
-        case RSELine: case RSEArrow: return RSESnapDirection;
+        case RSELine: case RSEArrow: case RSEPolyline: return RSESnapDirection;
+        case RSETriangle: case RSEDiamond: case RSEStar: case RSEHighlightBox:
         case RSESpotlight: case RSELens:
         case RSEBox: case RSEOval: case RSEMosaic: case RSEBlur: return RSESnapSquare;
         default: return 0;
@@ -115,6 +134,7 @@ static void rseOutline(void *context, double x, double y, double w, double h) {
 @property CGFloat weight;
 @property RSEArrowKind arrowKind;
 @property BOOL dashed;
+@property BOOL filled;
 @property CGPoint bend; // midpoint displacement from the chord, in image pixels
 @property NSUInteger level; // lens magnification or shared spotlight dimming percent
 @property(strong) NSColor *colour;
@@ -140,6 +160,7 @@ static void rseOutline(void *context, double x, double y, double w, double h) {
     m.weight = self.weight;
     m.arrowKind = self.arrowKind;
     m.dashed = self.dashed;
+    m.filled = self.filled;
     m.bend = self.bend;
     m.level = self.level;
     m.colour = self.colour;
@@ -373,6 +394,57 @@ static CGPoint rseArrowHandle(RSEMark *m) {
     return rseaAdd(mid,m.offset,1);
 }
 
+// A polyline stores its first vertex in start and all other fixed vertices
+// in path. Only the live draft can have an extra segment to the pointer.
+static CGPoint rseLastVertex(RSEMark *m) {
+    return m.path.count ? m.path.lastObject.pointValue : m.start;
+}
+static CGPoint rseVertex(RSEMark *m, NSUInteger i) {
+    CGPoint p = i ? m.path[i-1].pointValue : m.start;
+    return CGPointMake(p.x+m.offset.x,p.y+m.offset.y);
+}
+static BOOL rseFillable(RSEMark *m) {
+    return rseFigure(m.tool) && m.tool != RSEHighlightBox && (m.tool != RSEPolyline || m.path.count >= 2);
+}
+static BOOL rseFigureFilled(RSEMark *m) {
+    return m.tool == RSEHighlightBox || (m.filled && rseFillable(m));
+}
+
+// Match annotation.rs::polygon_corners in top-left source coordinates. Use
+// one path for the outline, interior hit tests, selection bounds and export.
+static CGPathRef rseCreateFigure(RSEMark *m) {
+    CGRect box = rseBounds(m);
+    if (m.tool == RSEOval) return CGPathCreateWithEllipseInRect(box,NULL);
+    if (m.tool == RSEBox || m.tool == RSEHighlightBox) return CGPathCreateWithRect(box,NULL);
+    CGMutablePathRef path = CGPathCreateMutable();
+    if (m.tool == RSEPolyline) {
+        CGPathMoveToPoint(path,NULL,m.start.x,m.start.y);
+        for (NSValue *v in m.path) CGPathAddLineToPoint(path,NULL,v.pointValue.x,v.pointValue.y);
+        if (!CGPointEqualToPoint(m.end,rseLastVertex(m))) CGPathAddLineToPoint(path,NULL,m.end.x,m.end.y);
+        if (rseFigureFilled(m)) CGPathCloseSubpath(path);
+        return path;
+    }
+    CGFloat x = CGRectGetMidX(box), y = CGRectGetMidY(box);
+    CGPathMoveToPoint(path,NULL,x,CGRectGetMinY(box));
+    if (m.tool == RSETriangle) {
+        CGPathAddLineToPoint(path,NULL,CGRectGetMaxX(box),CGRectGetMaxY(box));
+        CGPathAddLineToPoint(path,NULL,CGRectGetMinX(box),CGRectGetMaxY(box));
+    } else if (m.tool == RSEDiamond) {
+        CGPathAddLineToPoint(path,NULL,CGRectGetMaxX(box),y);
+        CGPathAddLineToPoint(path,NULL,x,CGRectGetMaxY(box));
+        CGPathAddLineToPoint(path,NULL,CGRectGetMinX(box),y);
+    } else {
+        CGFloat half = cos(M_PI/10), height = 1+sin(3*M_PI/10);
+        for (int i=1; i<10; i++) {
+            CGFloat angle = -M_PI_2+i*M_PI/5, radius = i%2 ? .381966 : 1;
+            CGPathAddLineToPoint(path,NULL,x+box.size.width*radius*cos(angle)/(2*half),
+                box.origin.y+box.size.height*(1+radius*sin(angle))/height);
+        }
+    }
+    CGPathCloseSubpath(path);
+    return path;
+}
+
 static CGFloat rseInkWidth(RSEMark *m) {
     if (rseBrush(m.tool)) return rseDiameter(m.weight);
     return m.tool == RSEHighlight ? 5*m.weight : m.weight;
@@ -386,6 +458,12 @@ static CGRect rseInkBounds(RSEMark *m) {
         box = rseBadge(m.start,[m.label sizeWithAttributes:rseLabelStyle(m)]);
     } else if (rseBrush(m.tool)) {
         return rseFrame(m);
+    } else if (rseFigure(m.tool)) {
+        CGPathRef path = rseCreateFigure(m);
+        CGRect ink = CGPathGetPathBoundingBox(path);
+        CGPathRelease(path);
+        if (!CGRectIsNull(ink)) box = ink;
+        if (m.tool != RSEHighlightBox) box = CGRectInset(box,-m.weight/2,-m.weight/2);
     } else if (rseArrowTool(m.tool)) {
         RSEArrowPaths paths = rseArrowPaths(m);
         CGRect ink = rseaBounds(paths,m.weight);
@@ -426,17 +504,11 @@ static BOOL rseHit(RSEMark *m, CGPoint p, CGFloat tolerance) {
     CGRect box = rseBounds(m);
     if (m.tool == RSESpotlight || m.tool == RSELens)
         return CGRectContainsPoint(CGRectInset(box,-radius,-radius),p);
-    if (m.tool == RSEBox) {
-        return CGRectContainsPoint(CGRectInset(box,-radius,-radius),p) &&
-            (box.size.width <= 2*radius || box.size.height <= 2*radius ||
-             !CGRectContainsPoint(CGRectInset(box,radius,radius),p));
-    }
-    if (m.tool == RSEOval) {
-        CGPathRef ellipse = CGPathCreateWithEllipseInRect(box,NULL);
-        CGPathRef ring = CGPathCreateCopyByStrokingPath(ellipse,NULL,2*radius,kCGLineCapRound,kCGLineJoinRound,1);
-        BOOL hit = ring && CGPathContainsPoint(ring,NULL,p,false);
-        if (ring) CGPathRelease(ring);
-        CGPathRelease(ellipse);
+    if (rseFigure(m.tool)) {
+        CGPathRef path = rseCreateFigure(m);
+        BOOL hit = (rseFigureFilled(m) && CGPathContainsPoint(path,NULL,p,false)) ||
+            rseaOnStroke(path,p,2*(m.tool == RSEHighlightBox ? tolerance : radius));
+        CGPathRelease(path);
         return hit;
     }
     if (rseArrowTool(m.tool)) {
@@ -639,8 +711,17 @@ static void rseMark(CGContextRef c, RSEMark *m, BOOL allowSample) {
     CGPoint a = m.start, b = m.end;
     CGRect box = rseBounds(m);
     switch (m.tool) {
-        case RSEBox: CGContextStrokeRect(c, box); break;
-        case RSEOval: CGContextStrokeEllipseInRect(c, box); break;
+        case RSEBox: case RSEOval: case RSETriangle: case RSEDiamond: case RSEStar:
+        case RSEHighlightBox: case RSEPolyline: {
+            CGPathRef path = rseCreateFigure(m);
+            CGContextAddPath(c,path);
+            CGPathRelease(path);
+            if (m.tool == RSEHighlightBox) {
+                CGContextSetAlpha(c,.35);
+                CGContextFillPath(c);
+            } else CGContextDrawPath(c,rseFigureFilled(m) ? kCGPathFillStroke : kCGPathStroke);
+            break;
+        }
         case RSEMosaic: case RSEMosaicBrush: case RSEBlur: case RSEBlurBrush:
             box = CGRectIntegral(box);
             CGContextSetShouldAntialias(c,false);
@@ -1325,6 +1406,10 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 @property BOOL editingDrag;
 @property BOOL bending, dashed;
 @property RSEArrowKind arrowKind;
+@property BOOL figureFilled;
+@property NSUInteger movingVertex; // selected polyline vertex index + 1
+@property(strong) NSMutableArray<NSValue *> *vertexRedo;
+@property(strong) NSTrackingArea *vertexTracking;
 @property(strong) RSEMark *draft;
 @property NSPoint draftPointer;
 @property(strong) NSView *bar;
@@ -1355,6 +1440,8 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 - (BOOL)finishShape;
 - (BOOL)canStyleArrows;
 - (BOOL)containsSelectedPoint:(NSPoint)point;
+- (void)finishPolyline:(BOOL)commit;
+- (void)editVertices:(RSETool)action;
 @end
 
 // Only one editor can be active, including during save sheets.
@@ -1442,6 +1529,7 @@ static BOOL rseCopyString(NSString *text) {
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     if (self.saving || self.scrolling || sender.attachedSheet) return NO;
+    if (self.draft.tool == RSEPolyline) { [self finishPolyline:NO]; return NO; }
     if (self.stitchJob || self.stitchBase || [(RSEWindow *)sender parked].hasResultEdits) {
         [self invoke:RSECancel];
         return NO;
@@ -1454,6 +1542,8 @@ static BOOL rseCopyString(NSString *text) {
 }
 - (void)windowWillClose:(NSNotification *)note {
     RSEWindow *owner = note.object;
+    if (self.vertexTracking) [self removeTrackingArea:self.vertexTracking];
+    self.vertexTracking = nil;
     self.stitchJob.cancelled = YES;
     self.stitchJob = self.stitchBase = nil;
     owner.parked.applyToPin = nil;
@@ -1611,7 +1701,8 @@ static BOOL rseCopyString(NSString *text) {
         @[@"", @"线型", @"设置直线和箭头样式、虚实或拉直曲线，可批量修改选中的线条"],
         @[@"", @"打码笔", @"打码笔 ⇧M · 拖动自由涂抹，按住 ⇧ 起笔画直线"],
         @[@"", @"模糊", @"矩形模糊 B · ⇧ 画正方形，粗细调强度"],
-        @[@"", @"模糊笔", @"模糊笔 ⇧B · 拖动自由涂抹，按住 ⇧ 起笔画直线"]
+        @[@"", @"模糊笔", @"模糊笔 ⇧B · 拖动自由涂抹，按住 ⇧ 起笔画直线"],
+        @[@"", @"形状", @"三角形、菱形、五角星、矩形荧光、折线及形状填充"]
     ];
     NSInteger i = 0;
     for (NSArray *entry in actions) {
@@ -1637,7 +1728,9 @@ static BOOL rseCopyString(NSString *text) {
             NSInteger tag = button.tag == RSEMosaicBrush ? RSEMosaic :
                 (button.tag == RSEBlur ? RSEMosaicBrush : RSEBlur);
             [self.bar addSubview:button positioned:NSWindowAbove relativeTo:[self.bar viewWithTag:tag]];
-        } else if (button.tag == RSEArrowStyle)
+        } else if (button.tag == RSEFigures)
+            [self.bar addSubview:button positioned:NSWindowAbove relativeTo:[self.bar viewWithTag:RSEOval]];
+        else if (button.tag == RSEArrowStyle)
             [self.bar addSubview:button positioned:NSWindowAbove relativeTo:[self.bar viewWithTag:RSEArrow]];
         else if (button.tag == RSEWatermark)
             [self.bar addSubview:button positioned:NSWindowAbove relativeTo:[self.bar viewWithTag:RSEText]];
@@ -1701,6 +1794,7 @@ static BOOL rseCopyString(NSString *text) {
         if (i == RSEPolygon || i == RSERegions) button.enabled = !self.working && !self.quickOptions;
         if (i == RSELocalFill) button.enabled &= !self.shape;
         if (i == RSEArrowStyle) button.enabled &= self.canStyleArrows;
+        if (i == RSEFigures) button.enabled &= !self.editingDrag && !self.selecting && !self.draft;
         if (i == RSEEffect) {
             RSETool effect = self.effectTool;
             button.enabled &= effect != RSESelect && !self.editingDrag && !self.selecting && !self.draft;
@@ -1735,10 +1829,18 @@ static BOOL rseCopyString(NSString *text) {
         if (i == RSECancel) button.toolTip = self.stitchJob ? @"取消拼接 Esc" :
             (self.stitchBase && !draft ? @"返回原图 Esc" : @"取消 Esc");
         if (i == RSEQuickSave) button.toolTip = rsqQuickTitle(self.quickOptions ?: rsqCurrent(),YES);
+        if (self.draft.tool == RSEPolyline) {
+            button.enabled = !self.working && (i == RSECancel || i == RSEUndo || i == RSEFigures ||
+                i == RSEColour || i == RSEWeight || (i == RSERedo && self.vertexRedo.count));
+            if (i == RSECancel) button.toolTip = @"取消当前折线 Esc";
+        }
         button.contentTintColor = i == RSEColour ? (self.picked.colour ?: self.sample ?: self.palette[self.colourIndex]) :
-            (i == active || i == RSECopy || i == RSEApplyPin || (i == RSEWatermark && self.watermark)
+            (i == active || (i == RSEFigures && rseFigure(active)) ||
+             i == RSECopy || i == RSEApplyPin || (i == RSEWatermark && self.watermark)
                 ? NSColor.systemTealColor : NSColor.whiteColor);
         if (i == RSEWeight) {
+            if (self.tool == RSEHighlightBox || (self.picks.count == 1 && self.picked.tool == RSEHighlightBox))
+                button.enabled = NO;
             BOOL text = (self.picked ? self.picked.tool : self.tool) == RSEText;
             CGFloat size = self.picked ? rseFontSize(self.picked) : MAX(14,self.weight*5);
             button.title = text ? [NSString stringWithFormat:@"%.0f",size] :
@@ -1797,6 +1899,19 @@ static BOOL rseCopyString(NSString *text) {
             [NSString stringWithFormat:@"%@    直径 %.0f px    ⇧ 起笔画直线    敏感内容请用实心遮盖",
                 self.tool == RSEMosaicBrush ? @"打码笔" : @"模糊笔",rseDiameter(self.weight)] :
             @"拖出矩形    ⇧ 画正方形    粗细调强度    敏感内容请用实心遮盖";
+    if (valid && !draft && !self.working && rseFigure(self.tool)) {
+        if (self.draft.tool == RSEPolyline)
+            self.hint.stringValue = [NSString stringWithFormat:@"折线 · %lu 点    ⇧ 吸附    双击或 ↩ 确认    ⌘Z 撤点    Esc 取消",
+                (unsigned long)self.draft.path.count+1];
+        else if (self.tool == RSEPolyline)
+            self.hint.stringValue = @"折线    单击加点    双击或 ↩ 确认    形状菜单切换开放或闭合填充";
+        else if (self.tool == RSEHighlightBox)
+            self.hint.stringValue = @"矩形荧光    拖出高亮区域    ⇧ 正方形    敏感内容请用实心遮盖";
+        else self.hint.stringValue = [NSString stringWithFormat:@"%@ · %@    ⇧ 等宽高    形状菜单切换空心或填充    V 编辑",
+            rseFigureName(self.tool),self.figureFilled ? @"填充" : @"空心"];
+    }
+    if (self.picks.count == 1 && self.picked.tool == RSEPolyline && !self.working)
+        self.hint.stringValue = @"拖动顶点调整折线    拖动线身移动    形状菜单切换开放或闭合填充";
     if (valid && !draft) for (RSEMark *m in self.marks) {
         if (m.mosaic && !rseFilterSafe(m,self.selection,self.shape,self.marks,nil)) {
             self.hint.stringValue = @"采样区与遮盖、孔洞或选区外相交，相关打码和模糊暂用实心黑色遮挡";
@@ -1810,7 +1925,7 @@ static BOOL rseCopyString(NSString *text) {
     if (self.stitchJob) self.hint.stringValue = self.stitchJob.cancelled ?
         @"正在取消拼接…" : @"正在拼接选区和标注…    Esc 取消";
     else if (self.stitchBase && !draft && !self.picked && !self.shape &&
-             !self.applyToPin && self.tool != RSELocalFill && self.effectTool == RSESelect)
+             !self.applyToPin && self.tool != RSELocalFill && !rseFigure(self.tool) && self.effectTool == RSESelect)
         self.hint.stringValue = valid ? [NSString stringWithFormat:
             @"拼接成品 · %.0f × %.0f px    ⌘J 返回原图    ↩ 复制    ⌘S 另存",
             NSWidth(self.selection),NSHeight(self.selection)] : @"拼接成品    拖选范围或 ⌘A 全选    ⌘J 返回原图";
@@ -1821,6 +1936,31 @@ static BOOL rseCopyString(NSString *text) {
     if (self.picks.count != 1 || !rseArrowTool(mark.tool)) return NO;
     CGPoint p = rseArrowHandle(mark);
     return [self containsSelectedPoint:p] && !rseTouchesMask(CGRectMake(p.x-.5,p.y-.5,1,1),self.marks,nil);
+}
+- (BOOL)showVertex:(CGPoint)p radius:(CGFloat)radius {
+    if (![self containsSelectedPoint:p]) return NO;
+    CGRect hit = rseDab(p,2*radius);
+    // Keep handles off locked ink. Use a conservative box instead of walking
+    // thousands of brush samples for every vertex of a selected polyline.
+    for (RSEMark *m in self.marks)
+        if (rseProtected(m) && CGRectIntersectsRect(hit,rseFrame(m))) return NO;
+    return YES;
+}
+- (void)drawVertices:(RSEMark *)mark context:(CGContextRef)c {
+    CGFloat unit = 1/self.scale;
+    CGContextSaveGState(c);
+    CGContextSetLineDash(c,0,NULL,0);
+    CGContextSetLineWidth(c,unit);
+    CGContextSetFillColorWithColor(c,NSColor.systemTealColor.CGColor);
+    CGContextSetStrokeColorWithColor(c,NSColor.whiteColor.CGColor);
+    for (NSUInteger i=0; i<=mark.path.count; ++i) {
+        CGPoint p = rseVertex(mark,i);
+        if (![self showVertex:p radius:5*unit]) continue;
+        CGRect dot = rseDab(p,8*unit);
+        CGContextFillEllipseInRect(c,dot);
+        CGContextStrokeEllipseInRect(c,dot);
+    }
+    CGContextRestoreGState(c);
 }
 - (void)drawRect:(NSRect)dirty {
     [[NSColor colorWithWhite:.09 alpha:1] setFill];
@@ -1865,6 +2005,7 @@ static BOOL rseCopyString(NSString *text) {
         }
     }
     // Selection chrome belongs only to the view. Exports render the marks directly.
+    if (self.draft.tool == RSEPolyline) [self drawVertices:self.draft context:c];
     for (RSEMark *mark in (self.preview ?: self.picks)) {
         CGFloat unit = 1/self.scale;
         CGRect box = CGRectInset(rseInkBounds(mark),-3*unit,-3*unit);
@@ -1876,6 +2017,7 @@ static BOOL rseCopyString(NSString *text) {
         CGContextSetLineDash(c,0,dash,2);
         CGContextSetStrokeColorWithColor(c,NSColor.blackColor.CGColor);
         CGContextStrokeRect(c,box);
+        if (mark.tool == RSEPolyline && self.picks.count == 1) [self drawVertices:mark context:c];
         if ([self showBendHandle:mark]) {
             CGPoint p = rseArrowHandle(mark);
             CGRect handle = CGRectMake(p.x-5*unit,p.y-5*unit,10*unit,10*unit);
@@ -2006,6 +2148,83 @@ static BOOL rseCopyString(NSString *text) {
 }
 - (void)replacePicks:(NSArray<RSEMark *> *)next {
     [self updateMarks:rseReplacing(self.marks,self.picks,next) picks:next];
+}
+- (BOOL)canChooseFigure {
+    return !self.working && !self.saving && !self.scrolling && !self.editingDrag && !self.selecting &&
+        !self.shapeDraft && (!self.draft || self.draft.tool == RSEPolyline) &&
+        !self.window.attachedSheet && !NSIsEmptyRect(self.selection);
+}
+- (void)chooseFigure:(NSMenuItem *)item {
+    if (!item.enabled || !self.canChooseFigure) return;
+    if (self.draft || self.picks.count) {
+        if (item.representedObject != (self.draft ?: (id)self.picks)) return;
+    } else if (![item.representedObject isEqual:@(self.tool)]) return;
+    NSInteger action = item.tag;
+    if (rseFigure(action)) {
+        if (!self.draft) [self invoke:action];
+        return;
+    }
+    if (action == RSEFinishLine || action == RSECancelLine) {
+        [self finishPolyline:action == RSEFinishLine];
+        return;
+    }
+    if (action != RSEOutline && action != RSEFilled) return;
+    BOOL fill = action == RSEFilled;
+    if (!self.picks.count) {
+        self.figureFilled = fill;
+        if (self.draft) self.draft.filled = fill;
+        [self refresh];
+        return;
+    }
+    NSMutableArray<RSEMark *> *next = [self.picks mutableCopy];
+    for (NSUInteger i=0; i<next.count; i++) {
+        RSEMark *m = next[i];
+        if (!rseFillable(m) || m.filled == fill) continue;
+        RSEMark *copy = [m copy];
+        copy.filled = fill;
+        next[i] = copy;
+    }
+    [self replacePicks:next];
+}
+- (NSMenu *)figureMenu {
+    NSMenu *menu = [NSMenu new];
+    menu.autoenablesItems = NO;
+    id owner = self.draft ?: (self.picks.count ? (id)self.picks : @(self.tool));
+    NSMenuItem *(^add)(NSString *,NSInteger) = ^NSMenuItem *(NSString *title, NSInteger tag) {
+        NSMenuItem *item = [menu addItemWithTitle:title action:@selector(chooseFigure:) keyEquivalent:@""];
+        item.tag = tag;
+        item.target = self;
+        item.representedObject = owner;
+        item.enabled = self.canChooseFigure;
+        return item;
+    };
+    if (self.draft.tool == RSEPolyline) {
+        NSMenuItem *finish = add(@"完成折线  ↩",RSEFinishLine);
+        finish.enabled &= self.draft.path.count >= (self.draft.filled ? 2 : 1);
+        add(@"取消折线  Esc",RSECancelLine);
+    } else {
+        for (NSNumber *choice in @[@(RSEBox),@(RSEOval),@(RSETriangle),@(RSEDiamond),
+                                   @(RSEStar),@(RSEHighlightBox),@(RSEPolyline)]) {
+            RSETool tool = choice.integerValue;
+            NSMenuItem *item = add(rseFigureName(tool),tool);
+            if (self.tool == tool) item.state = NSControlStateValueOn;
+        }
+    }
+    [menu addItem:NSMenuItem.separatorItem];
+    NSUInteger count = 0, filled = 0;
+    if (self.picks.count) {
+        for (RSEMark *mark in self.picks) if (rseFillable(mark)) { count++; filled += mark.filled; }
+    } else if (self.tool != RSEHighlightBox) {
+        count = 1;
+        filled = self.draft ? self.draft.filled : self.figureFilled;
+    }
+    NSMenuItem *outline = add(@"空心形状 / 开放折线",RSEOutline);
+    NSMenuItem *fill = add(@"填充形状 / 闭合折线",RSEFilled);
+    if (!count) outline.enabled = fill.enabled = NO;
+    else if (filled && filled != count) outline.state = fill.state = NSControlStateValueMixed;
+    else if (filled) fill.state = NSControlStateValueOn;
+    else outline.state = NSControlStateValueOn;
+    return menu;
 }
 - (BOOL)canStyleArrows {
     if (self.working || self.saving || self.scrolling || self.editingDrag || self.selecting ||
@@ -2548,10 +2767,23 @@ static BOOL rseCopyString(NSString *text) {
     if (editing) [form.input selectAll:nil];
 }
 - (void)pickAt:(NSPoint)p doubleClick:(BOOL)twice toggle:(BOOL)toggle {
+    self.movingVertex = 0;
+    if (!toggle && self.picks.count == 1 && self.picked.tool == RSEPolyline &&
+        [self containsSelectedPoint:p] && !rseTouchesMask(rseDab(p,1),self.marks,nil)) {
+        CGFloat best = 7/self.scale;
+        for (NSUInteger i=0; i<=self.picked.path.count; ++i) {
+            CGPoint node = rseVertex(self.picked,i);
+            CGFloat distance = rseaDist(node,p);
+            if (distance <= best && [self showVertex:node radius:5/self.scale]) {
+                self.movingVertex = i+1;
+                best = distance;
+            }
+        }
+    }
     self.bending = !toggle && [self showBendHandle:self.picked] &&
         rseaDist(p,rseArrowHandle(self.picked))*self.scale <= 7 &&
         [self containsSelectedPoint:p] && !rseTouchesMask(CGRectMake(p.x-.5,p.y-.5,1,1),self.marks,nil);
-    if (self.bending) {
+    if (self.bending || self.movingVertex) {
         self.anchor = p;
         self.editingDrag = YES;
         [self refresh];
@@ -2579,7 +2811,23 @@ static BOOL rseCopyString(NSString *text) {
 - (void)dragPickTo:(NSPoint)p {
     CGFloat dx = p.x-self.anchor.x, dy = p.y-self.anchor.y;
     if (hypot(dx,dy)*self.scale < 2 && !self.preview) return;
-    if (self.bending) {
+    if (self.movingVertex) {
+        RSEMark *m = self.picked;
+        NSUInteger i = self.movingVertex-1;
+        CGPoint old = rseVertex(m,i);
+        CGPoint p2 = CGPointMake(old.x+round(dx),old.y+round(dy));
+        if (![self containsSelectedPoint:p2] || (i && rseaDist(p2,rseVertex(m,i-1)) < 1) ||
+            (i < m.path.count && rseaDist(p2,rseVertex(m,i+1)) < 1)) return;
+        RSEMark *copy = [m copy];
+        CGPoint local = CGPointMake(p2.x-m.offset.x,p2.y-m.offset.y);
+        // History and canvas-clipboard copies share the committed vertices.
+        if (i) {
+            copy.path = [m.path mutableCopy];
+            copy.path[i-1] = [NSValue valueWithPoint:local];
+            copy.end = rseLastVertex(copy);
+        } else copy.start = local;
+        self.preview = CGPointEqualToPoint(p2,old) ? nil : @[copy];
+    } else if (self.bending) {
         RSEMark *mark = self.picked;
         CGPoint mid = rseArrowHandle(mark);
         NSRect crop = self.selection;
@@ -2596,6 +2844,7 @@ static BOOL rseCopyString(NSString *text) {
     self.preview = nil;
     self.editingDrag = NO;
     self.bending = NO;
+    self.movingVertex = 0;
     if (commit && next) [self replacePicks:next];
     else [self refresh];
 }
@@ -2616,7 +2865,96 @@ static BOOL rseCopyString(NSString *text) {
     }
     self.moving = NSPointInRect(p,s) && !NSEqualRects(s,self.full);
 }
+- (void)finishPolyline:(BOOL)commit {
+    RSEMark *m = self.draft;
+    if (m.tool != RSEPolyline) return;
+    if (commit && m.path.count < (m.filled ? 2 : 1)) {
+        self.hint.stringValue = m.filled ? @"闭合填充至少需要 3 个点，可在形状菜单切换开放折线" :
+            @"请单击添加至少一个端点，或按 Esc 取消";
+        return;
+    }
+    if (self.vertexTracking) [self removeTrackingArea:self.vertexTracking];
+    self.vertexTracking = nil;
+    self.vertexRedo = nil;
+    self.draft = nil;
+    if (!commit) { [self refresh]; return; }
+    m.end = rseLastVertex(m);
+    [self commit:m];
+}
+- (void)editVertices:(RSETool)action {
+    RSEMark *m = self.draft;
+    if (m.tool != RSEPolyline) return;
+    if (action == RSEUndo) {
+        if (!m.path.count) { [self finishPolyline:NO]; return; }
+        [self.vertexRedo addObject:m.path.lastObject];
+        [m.path removeLastObject];
+    } else if (action == RSERedo) {
+        if (!self.vertexRedo.count) return;
+        [m.path addObject:self.vertexRedo.lastObject];
+        [self.vertexRedo removeLastObject];
+    } else if (action == RSEColour) {
+        self.sample = nil;
+        self.colourIndex = (self.colourIndex+1)%self.palette.count;
+        m.colour = self.palette[self.colourIndex];
+    } else if (action == RSEWeight) {
+        self.weightIndex = (self.weightIndex+1)%RSEWeightCount;
+        m.weight = self.weight;
+    }
+    m.end = rseLastVertex(m);
+    self.draftPointer = m.end;
+    [self refresh];
+}
+- (void)extendPolyline:(CGPoint)p shift:(BOOL)shift clickCount:(NSInteger)count {
+    RSEMark *m = self.draft;
+    if (m.tool != RSEPolyline) return;
+    // The first mouseDown in a double click already added the final point.
+    if (count >= 2) { [self finishPolyline:YES]; return; }
+    CGPoint last = rseLastVertex(m);
+    self.draftPointer = p;
+    if (shift) {
+        NSRect s = self.selection;
+        RSEFrame crop = {NSMinX(s),NSMinY(s),NSWidth(s),NSHeight(s)};
+        p = rustshot_editor_snap(crop,last,p,RSESnapDirection);
+    }
+    if (![self containsSelectedPoint:p]) {
+        m.end = last;
+        self.needsDisplay = YES;
+        return;
+    }
+    if (m.path.count+1 >= RSEMaxVertices) {
+        m.end = last;
+        self.hint.stringValue = @"折线最多 512 个点    ↩ 确认    ⌘Z 撤点    Esc 取消";
+        return;
+    }
+    m.end = p;
+    self.needsDisplay = YES;
+    if (!count || rseaDist(last,p) < 1) return;
+    [m.path addObject:[NSValue valueWithPoint:p]];
+    [self.vertexRedo removeAllObjects];
+    [self refresh];
+}
+- (void)mouseMoved:(NSEvent *)event {
+    if (self.draft.tool != RSEPolyline) { [super mouseMoved:event]; return; }
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    BOOL inside = NSPointInRect(p,self.viewport) && NSPointInRect(p,self.frameForImage) &&
+        (self.bar.hidden || !NSPointInRect(p,self.bar.frame));
+    [self extendPolyline:inside ? [self point:event] : rseLastVertex(self.draft)
+                   shift:inside && (event.modifierFlags & NSEventModifierFlagShift) clickCount:0];
+}
+- (void)mouseExited:(NSEvent *)event {
+    if (self.draft.tool == RSEPolyline) [self extendPolyline:rseLastVertex(self.draft) shift:NO clickCount:0];
+    else [super mouseExited:event];
+}
 - (void)beginMark:(RSEMark *)mark shift:(BOOL)shift {
+    if (rseFigure(mark.tool)) mark.filled = self.figureFilled && mark.tool != RSEHighlightBox;
+    if (mark.tool == RSEPolyline) {
+        mark.path = [NSMutableArray array];
+        self.vertexRedo = [NSMutableArray array];
+        self.vertexTracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect options:
+            NSTrackingMouseMoved|NSTrackingMouseEnteredAndExited|NSTrackingActiveInKeyWindow|NSTrackingInVisibleRect
+            owner:self userInfo:nil];
+        [self addTrackingArea:self.vertexTracking];
+    }
     if (rseArrowTool(mark.tool)) {
         mark.arrowKind = mark.tool == RSELine ? RSEALine : self.arrowKind;
         mark.dashed = self.dashed && mark.arrowKind != RSEADart;
@@ -2629,8 +2967,10 @@ static BOOL rseCopyString(NSString *text) {
         mark.path = [NSMutableArray array];
     self.draftPointer = mark.start;
     self.draft = mark;
+    if (mark.tool == RSEPolyline) [self refresh];
 }
 - (void)dragMarkTo:(NSPoint)p shift:(BOOL)shift {
+    if (self.draft.tool == RSEPolyline) { [self extendPolyline:p shift:shift clickCount:0]; return; }
     self.draftPointer = p;
     RSEMark *mark = self.draft;
     uint32_t constraint = shift ? rseShiftConstraint(mark.tool) : 0;
@@ -2661,6 +3001,14 @@ static BOOL rseCopyString(NSString *text) {
     } else [super flagsChanged:event];
 }
 - (void)mouseDown:(NSEvent *)event {
+    if (self.draft.tool == RSEPolyline) {
+        NSPoint view = [self convertPoint:event.locationInWindow fromView:nil];
+        if (!self.working && !self.window.attachedSheet && NSPointInRect(view,self.viewport) &&
+            NSPointInRect(view,self.frameForImage))
+            [self extendPolyline:[self point:event] shift:(event.modifierFlags & NSEventModifierFlagShift) != 0
+                      clickCount:event.clickCount];
+        return;
+    }
     if (self.working || self.draft || self.selecting || self.regionDragging || self.editingDrag || self.window.attachedSheet) return;
     NSPoint viewPoint = [self convertPoint:event.locationInWindow fromView:nil];
     if (!NSPointInRect(viewPoint,self.viewport)) return;
@@ -2773,6 +3121,7 @@ static BOOL rseCopyString(NSString *text) {
     if (quick) [self invoke:RSEQuickSave];
 }
 - (void)mouseUp:(NSEvent *)event {
+    if (self.draft.tool == RSEPolyline) return;
     if (self.regionDragging) {
         [self mouseDragged:event];
         self.regionDragging = NO;
@@ -2792,7 +3141,8 @@ static BOOL rseCopyString(NSString *text) {
         [self finishSelection];
         if (self.working) return;
     } else {
-        if (rseArrowTool(self.draft.tool) && rseaDist(self.draft.start,self.draft.end) < 1) {
+        if ((rseFigure(self.draft.tool) && CGRectIsEmpty(rseBounds(self.draft))) ||
+            (rseArrowTool(self.draft.tool) && rseaDist(self.draft.start,self.draft.end) < 1)) {
             self.draft = nil;
             [self refresh];
             return;
@@ -2808,6 +3158,7 @@ static BOOL rseCopyString(NSString *text) {
     [self refresh];
 }
 - (void)rightMouseDown:(NSEvent *)event {
+    if (rseFigure(self.draft.tool)) { [self invoke:RSECancel]; return; }
     if (self.fillJob || self.draft.tool == RSELocalFill || rseFilter(self.draft.tool)) { [self invoke:RSECancel]; return; }
     if (self.working || self.selecting || self.draft || self.window.attachedSheet) return;
     if (self.shapeDraft) {
@@ -3004,7 +3355,14 @@ static BOOL rseCopyString(NSString *text) {
         return;
     }
     if (tool == RSEApplyPin && (!self.applyToPin || self.overlay)) return;
-    if (tool == RSECancel && rseFilter(self.draft.tool)) {
+    if (self.draft.tool == RSEPolyline) {
+        if (tool == RSECancel) [self finishPolyline:NO];
+        else if (tool == RSEUndo || tool == RSERedo || tool == RSEColour || tool == RSEWeight)
+            [self editVertices:tool];
+        else self.hint.stringValue = @"折线尚未完成    双击或 ↩ 确认    Esc 取消";
+        return;
+    }
+    if (tool == RSECancel && (rseFilter(self.draft.tool) || rseFigure(self.draft.tool))) {
         self.draft = nil;
         [self refresh];
         return;
@@ -3215,6 +3573,11 @@ static BOOL rseCopyString(NSString *text) {
     return menu;
 }
 - (void)press:(NSButton *)sender {
+    if (sender.tag == RSEFigures) {
+        if (sender.enabled && self.canChooseFigure)
+            [self.figureMenu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
+        return;
+    }
     if (sender.tag == RSEArrowStyle) {
         if (sender.enabled) [self.arrowMenu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
         return;
@@ -3351,6 +3714,18 @@ static BOOL rseCopyString(NSString *text) {
         if (!event.isARepeat) [self invoke:RSEApplyPin];
         return;
     }
+    if (self.draft.tool == RSEPolyline) {
+        switch (event.keyCode) {
+            case 53: if (!event.isARepeat) [self finishPolyline:NO]; break;
+            case 36: case 76: if (!event.isARepeat) [self finishPolyline:YES]; break;
+            case 51: case 117: if (!event.isARepeat) [self editVertices:RSEUndo]; break;
+            default: [super keyDown:event];
+        }
+        return;
+    }
+    if (self.tool == RSEPolyline && event.isARepeat &&
+        (event.keyCode == 36 || event.keyCode == 76 || event.keyCode == 53 ||
+         event.keyCode == 51 || event.keyCode == 117)) return;
     if (self.shapeDraft) {
         switch (event.keyCode) {
             case 53: [self invoke:RSECancel]; return;
@@ -4586,6 +4961,151 @@ static BOOL rseEffectPixel(NSData *data, size_t x, size_t y, int r, int g, int b
     return abs(p[0]-r)<=3 && abs(p[1]-g)<=3 && abs(p[2]-b)<=3 && p[3]==255;
 }
 
+static int rseSmokeFigures(id source) {
+    RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,880,600)];
+    v.source = source;
+    [v configure];
+    v.selection = CGRectMake(32,24,128,96);
+    [v refresh];
+    [v layoutSubtreeIfNeeded];
+    NSButton *button = (NSButton *)[v.bar viewWithTag:RSEFigures];
+    if (!button.enabled || !NSContainsRect(v.bar.bounds,button.frame)) return 260;
+    CGPoint a = CGPointMake(48,36), b = CGPointMake(144,108), mid = CGPointMake(96,72);
+    for (NSNumber *n in @[@(RSEBox),@(RSEOval),@(RSETriangle),@(RSEDiamond),@(RSEStar),@(RSEHighlightBox)]) {
+        RSETool tool = n.integerValue;
+        [v chooseFigure:[v.figureMenu itemWithTag:tool]];
+        if (v.tool != tool) return 261;
+        RSEMark *m = rseEffectFixture(tool,a,a);
+        [v beginMark:m shift:NO];
+        [v dragMarkTo:CGPointMake(112,88) shift:YES];
+        CGRect square = rseBounds(m);
+        if (fabs(square.size.width-square.size.height) > .001 || square.size.width < 1) return 262;
+        [v invoke:RSECancel];
+        if (v.draft || v.history.count) return 263;
+        m = rseEffectFixture(tool,b,b);
+        [v beginMark:m shift:NO];
+        [v dragMarkTo:a shift:NO];
+        [v commit:m];
+        BOOL highlight = tool == RSEHighlightBox;
+        if (rseHit(m,mid,0) != highlight || !rseHit(m,CGPointMake(96,36),1) ||
+            (tool != RSEBox && !highlight && rseHit(m,CGPointMake(49,37),0))) return 264;
+        NSData *out = rseWatermarkPixels(source,v.selection,v.marks,nil);
+        int grey = highlight ? 166 : 255;
+        if (!rseEffectPixel(out,64,48,grey,grey,grey)) return 265;
+        [v invoke:RSEEdit];
+        [v pickAt:CGPointMake(96,36) doubleClick:NO];
+        [v finishDrag:YES];
+        NSMenuItem *fill = [v.figureMenu itemWithTag:RSEFilled];
+        if (v.picked != m || fill.enabled == highlight) return 266;
+        if (!highlight) {
+            [v chooseFigure:fill];
+            RSEMark *solid = v.picked;
+            if (!solid.filled || !rseHit(solid,mid,0) || m.filled ||
+                !rseEffectPixel(rseWatermarkPixels(source,v.selection,v.marks,nil),64,48,0,0,0)) return 267;
+            if (tool == RSEStar && rseHit(solid,CGPointMake(96,104),0)) return 268;
+            RSEMark *moved = rseMoved(@[solid],v.selection,10,6).firstObject;
+            if (!moved.filled || !rseHit(moved,CGPointMake(106,78),0)) return 269;
+            [v invoke:RSEUndo];
+            if (v.picked != m || v.history.count != 1) return 270;
+        }
+        [v invoke:RSEUndo];
+    }
+    RSEMark *triangle = rseEffectFixture(RSETriangle,a,b);
+    RSEMark *diamond = rseEffectFixture(RSEDiamond,a,b);
+    RSEMark *arrow = rseEffectFixture(RSEArrow,a,b);
+    RSEMark *cover = rseEffectFixture(RSECover,CGPointMake(86,62),CGPointMake(106,82));
+    cover.colour = NSColor.whiteColor;
+    for (RSEMark *m in @[cover,triangle,arrow,diamond]) [v commit:m];
+    v.picks = @[diamond,arrow,triangle];
+    NSMenuItem *stale = [v.figureMenu itemWithTag:RSEOutline];
+    [v chooseFigure:[v.figureMenu itemWithTag:RSEFilled]];
+    [v chooseFigure:stale];
+    if (v.history.count != 5 || !v.marks[1].filled || v.marks[2] != arrow || !v.marks[3].filled ||
+        rsePick(v.marks,mid,1) || rseCanTransfer(v.picks,v.marks) ||
+        !rseEffectPixel(rseWatermarkPixels(source,v.selection,v.marks,nil),64,48,255,255,255)) return 271;
+    [v invoke:RSEUndo];
+    if (v.marks[1] != triangle || v.marks[3] != diamond) return 272;
+    [v invoke:RSERedo];
+    return v.marks[1].filled && v.marks[3].filled && v.marks[2] == arrow ? 0 : 273;
+}
+
+static int rseSmokePolyline(id source) {
+    RSESaveProbe *v = [[RSESaveProbe alloc] initWithFrame:NSMakeRect(0,0,880,600)];
+    v.source = source;
+    [v configure];
+    v.selection = CGRectMake(32,24,128,96);
+    [v refresh];
+    [v layoutSubtreeIfNeeded];
+    [v chooseFigure:[v.figureMenu itemWithTag:RSEPolyline]];
+    CGPoint a = CGPointMake(52,46), b = CGPointMake(138,46), c = CGPointMake(138,98);
+    RSEMark *m = rseEffectFixture(RSEPolyline,a,a);
+    [v beginMark:m shift:NO];
+    [v extendPolyline:CGPointMake(103,51) shift:YES clickCount:1];
+    if (m.path.count != 1 || fabs(m.end.y-a.y) > .001 || !v.vertexTracking) return 274;
+    [v chooseFigure:[v.figureMenu itemWithTag:RSEFilled]];
+    [v finishPolyline:YES];
+    if (v.draft != m || v.marks.count || [v.figureMenu itemWithTag:RSEFinishLine].enabled) return 275;
+    [v invoke:RSEColour];
+    [v invoke:RSEWeight];
+    if (m.colour != v.palette[v.colourIndex] || m.weight != v.weight) return 276;
+    [v chooseFigure:[v.figureMenu itemWithTag:RSEOutline]];
+    [v invoke:RSECancel];
+    if (v.draft || v.vertexTracking || v.history.count) return 277;
+    m = rseEffectFixture(RSEPolyline,a,a);
+    [v beginMark:m shift:NO];
+    [v extendPolyline:b shift:NO clickCount:1];
+    [v extendPolyline:c shift:NO clickCount:1];
+    if (!rseSmokeObjectKey(v,@"z",6,NO) || m.path.count != 1 || !CGPointEqualToPoint(m.end,b) ||
+        !rseSmokeObjectKey(v,@"Z",6,YES) || m.path.count != 2 || !CGPointEqualToPoint(m.end,c)) return 278;
+    [v extendPolyline:CGPointMake(52,98) shift:NO clickCount:0];
+    if (!rseHit(m,CGPointMake(96,98),0)) return 279;
+    [v invoke:RSECopy];
+    if (v.command != RSESelect || v.history.count) return 280;
+    NSEvent *enter = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0
+        timestamp:0 windowNumber:0 context:nil characters:@"\r" charactersIgnoringModifiers:@"\r" isARepeat:NO keyCode:36];
+    [v keyDown:enter];
+    NSData *out = rseWatermarkPixels(source,v.selection,v.marks,nil);
+    if (v.vertexTracking || v.draft || v.history.count != 1 || v.marks.firstObject != m ||
+        !CGPointEqualToPoint(m.end,c) || !rseEffectPixel(out,64,74,255,255,255) ||
+        !rseEffectPixel(out,64,22,0,0,0) || !rseEffectPixel(out,106,44,0,0,0)) return 281;
+    [v invoke:RSEUndo];
+    RSEMark *cancelled = rseEffectFixture(RSEPolyline,a,a);
+    [v beginMark:cancelled shift:NO];
+    [v extendPolyline:c shift:NO clickCount:1];
+    NSEvent *right = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:NSZeroPoint
+        modifierFlags:0 timestamp:0 windowNumber:0 context:nil eventNumber:1 clickCount:1 pressure:1];
+    [v rightMouseDown:right];
+    if (v.draft || v.undone.count != 1) return 282;
+    [v invoke:RSERedo];
+    [v invoke:RSEEdit];
+    [v pickAt:CGPointMake(90,46) doubleClick:NO];
+    [v finishDrag:YES];
+    if (v.picked != m || v.canStyleArrows) return 283;
+    [v editObjects:RSEObjectCopy];
+    CGPoint moved = CGPointMake(122,58);
+    for (int i=0; i<2; ++i) {
+        [v pickAt:b doubleClick:NO];
+        [v dragPickTo:moved];
+        if (v.bending || v.movingVertex != 2 || !CGPointEqualToPoint(rseVertex(v.preview.firstObject,1),moved))
+            return 284;
+        [v finishDrag:i != 0];
+        if (!i && (v.picked != m || v.history.count != 1)) return 285;
+    }
+    if (!CGPointEqualToPoint(rseVertex(m,1),b) || !CGPointEqualToPoint(rseVertex(v.copiedMarks.firstObject,1),b) ||
+        !CGPointEqualToPoint(rseVertex(v.picked,1),moved)) return 286;
+    [v invoke:RSEUndo];
+    [v chooseFigure:[v.figureMenu itemWithTag:RSEFilled]];
+    CGPoint interior = CGPointMake(116,62);
+    if (!v.picked.filled || !rseHit(v.picked,interior,0) || rseHit(m,interior,0) ||
+        !rseEffectPixel(rseWatermarkPixels(source,v.selection,v.marks,nil),84,38,0,0,0)) return 287;
+    [v invoke:RSEPolyline];
+    RSEMark *next = rseEffectFixture(RSEPolyline,a,a);
+    [v beginMark:next shift:NO];
+    [v extendPolyline:c shift:NO clickCount:1];
+    [v extendPolyline:CGPointMake(c.x+1,c.y+1) shift:NO clickCount:2];
+    return !v.draft && v.marks.count == 2 && next.path.count == 1 && CGPointEqualToPoint(next.end,c) ? 0 : 288;
+}
+
 static BOOL rseHasRedOutsideMask(NSData *data) {
     if (data.length != 128*96*4) return YES;
     for (size_t y=0; y<96; ++y) for (size_t x=0; x<128; ++x) {
@@ -5015,13 +5535,17 @@ int rustshot_macos_canvas_smoke(void) {
             if (multiline) return multiline;
             int arrows = rseSmokeArrows(source);
             if (arrows) return arrows;
+            int figures = rseSmokeFigures(source);
+            if (figures) return figures;
+            int polyline = rseSmokePolyline(source);
+            if (polyline) return polyline;
             int objects = rseSmokeObjects(source);
             if (objects) return objects;
             RSECanvas *canvas = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,880,600)];
             canvas.source = source;
             [canvas configure];
             [canvas layoutSubtreeIfNeeded];
-            if (canvas.bar.subviews.count != RSECancel+9 || NSIsEmptyRect(canvas.frameForImage)) return 3;
+            if (canvas.bar.subviews.count != RSECancel+10 || NSIsEmptyRect(canvas.frameForImage)) return 3;
             NSRect fit = canvas.frameForImage;
             NSPoint focus = NSMakePoint(NSMidX(fit),NSMidY(fit)-12);
             [canvas zoomTo:3 at:focus];
@@ -5064,7 +5588,7 @@ int rustshot_macos_canvas_smoke(void) {
             overlay.selection = overlay.full;
             [overlay refresh];
             [overlay layoutSubtreeIfNeeded];
-            if (overlay.bar.subviews.count != RSECancel+11) return 11;
+            if (overlay.bar.subviews.count != RSECancel+12) return 11;
             for (NSButton *button in overlay.bar.subviews) {
                 if ((button.tag == RSEScroll || button.tag == RSEMovie) && !button.enabled) return 12;
             }

@@ -10,7 +10,7 @@ mod storage;
 #[cfg(all(windows, feature = "fusion"))]
 pub(super) use storage::StorageState;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[path = "macos_favorite_transfer.rs"]
 pub(super) mod transfer;
 
@@ -187,7 +187,7 @@ impl ManagementPage {
             .gap(px(20.))
             .child(folders.child(widgets::card(locations, s, view.palette)))
             .map(|sections| {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 let sections = sections.when(self.embedded_data, |sections| {
                     sections.child(view.favorite_transfer())
                 });

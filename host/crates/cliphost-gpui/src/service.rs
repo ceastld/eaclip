@@ -95,6 +95,8 @@ pub struct NativeHost {
     _instance: InstanceGuard,
     #[cfg(target_os = "macos")]
     _library_claim: std::fs::File,
+    #[cfg(target_os = "macos")]
+    reopens: Mutex<Option<crate::instance::macos::Reopens>>,
 }
 
 impl NativeHost {
@@ -205,11 +207,8 @@ impl NativeHost {
             },
             || InstanceGuard::acquire_for_launch(id, compatibility_window, options.background),
         )?;
-        let listener = bind_listener(options.api_port, options.isolated)?;
-        let port = listener
-            .local_addr()
-            .map_err(|error| error.to_string())?
-            .port();
+        #[cfg(not(target_os = "macos"))]
+        let (listener, port) = startup_listener(&options)?;
         if options.isolated {
             std::env::set_var("CLIPHOST_GPUI_ISOLATED", "1");
         }
@@ -218,16 +217,18 @@ impl NativeHost {
             cliphost_core::force_headless(true);
         }
         paths.ensure().map_err(|error| error.to_string())?;
-        // Finder routes launches to on_reopen. Direct launches of the binary
-        // must also stop before a second SQLite connection and monitor start.
+        // Direct Mac launches arbitrate on the selected library, before HTTP,
+        // SQLite or monitoring. Tests and isolated hosts only take the lock.
         #[cfg(target_os = "macos")]
-        let library_claim = paths.claim_macos_library().map_err(|error| match error {
-            std::fs::TryLockError::WouldBlock => format!(
-                "{} EaClip is already using this library",
-                crate::instance::EXISTING_INSTANCE_PREFIX
-            ),
-            std::fs::TryLockError::Error(error) => format!("Cannot lock EaClip data folder: {error}"),
-        })?;
+        let (library_claim, instance_server) = crate::instance::macos::claim(
+            &paths,
+            !cfg!(test) && !options.isolated && !options.headless
+                && !cliphost_core::NATIVE_ACCEPTANCE_BUILD
+                && std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() != Ok("1"),
+            options.background,
+        )?;
+        #[cfg(target_os = "macos")]
+        let (listener, port) = startup_listener(&options)?;
         init_tracing(&paths.logs);
         // Opening the core creates the database even for a sign-in launch.
         if !options.isolated && !options.headless {
@@ -417,6 +418,12 @@ impl NativeHost {
             }
         });
         let mut tasks = vec![event_task, server, event_flush, keyboard, maintenance];
+        #[cfg(target_os = "macos")]
+        let reopens = instance_server.map(|server| {
+            let (sender, receiver) = tokio::sync::mpsc::channel(1);
+            tasks.push(runtime.spawn(server.serve(sender)));
+            receiver
+        });
         if !cfg!(test)
             && !options.isolated
             && !options.headless
@@ -460,6 +467,8 @@ impl NativeHost {
             _instance: instance,
             #[cfg(target_os = "macos")]
             _library_claim: library_claim,
+            #[cfg(target_os = "macos")]
+            reopens: Mutex::new(reopens),
         }))
     }
 
@@ -471,6 +480,29 @@ impl NativeHost {
     }
     pub fn isolated(&self) -> bool {
         self.isolated
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn listen_for_reopens(self: &Arc<Self>, cx: &mut gpui::App) {
+        let Some(mut requests) = self.reopens.lock().unwrap().take() else { return };
+        let owner = Arc::downgrade(self);
+        cx.spawn(async move |cx| {
+            while let Some(reply) = requests.recv().await {
+                let Some(service) = owner.upgrade() else { break };
+                if cx.update(|cx| {
+                    if !reply.is_closed() && !service.stopped.load(Ordering::Acquire) {
+                        service.reopen(cx);
+                        let _ = reply.send(());
+                    }
+                }).is_err() { break; }
+            }
+        }).detach();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn reopen(&self, cx: &mut gpui::App) {
+        self.host.request_show();
+        cx.activate(true);
     }
     pub fn subscribe(&self) -> broadcast::Receiver<HostEvent> {
         self.events.subscribe()
@@ -727,6 +759,12 @@ fn validate_listener_port(port: u16, isolated: bool) -> Result<(), String> {
         return Err(format!("Native host cannot use reserved port {port}."));
     }
     Ok(())
+}
+
+fn startup_listener(options: &NativeHostOptions) -> Result<(TcpListener, u16), String> {
+    let listener = bind_listener(options.api_port, options.isolated)?;
+    let port = listener.local_addr().map_err(|error| error.to_string())?.port();
+    Ok((listener, port))
 }
 
 fn bind_listener(port: u16, isolated: bool) -> Result<TcpListener, String> {

@@ -1,5 +1,6 @@
 use super::*;
 use std::fs;
+#[cfg(target_os = "macos")]
 use std::os::unix::fs::{symlink, PermissionsExt};
 
 fn fixture() -> (tempfile::TempDir, HostState) {
@@ -15,6 +16,7 @@ fn fixture() -> (tempfile::TempDir, HostState) {
     (dir, host)
 }
 
+#[cfg(target_os = "macos")]
 fn page(host: &HostState, favorite: bool) -> NativeClipboardActionRequest {
     {
         let mut inner = host.inner.lock();
@@ -32,6 +34,7 @@ fn page(host: &HostState, favorite: bool) -> NativeClipboardActionRequest {
     host.capture_native_clipboard_action(None).unwrap()
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn macos_selected_export_history_uses_the_selection_order_without_source_mutation() {
     fn send<T: Send>() {}
@@ -85,6 +88,7 @@ fn macos_selected_export_history_uses_the_selection_order_without_source_mutatio
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn macos_selected_export_rechecks_page_revision_visibility_and_directory() {
     let (dir, host) = fixture();
@@ -145,6 +149,7 @@ fn macos_selected_export_rechecks_page_revision_visibility_and_directory() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn macos_selected_export_folder_skips_actions_but_never_exports_unselected_siblings() {
     let (dir, host) = fixture();
@@ -180,6 +185,7 @@ fn macos_selected_export_folder_skips_actions_but_never_exports_unselected_sibli
     assert_eq!(Package::decode(&bytes).unwrap().counts(), (1, 1, 1));
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn macos_selected_export_history_images_require_the_original_encoded_bytes() {
     let (dir, host) = fixture();
@@ -266,7 +272,7 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn export(host: &HostState, directory: &Path) -> PathBuf {
-    let plan = host.macos_plan_favorites_export(directory).unwrap();
+    let plan = host.plan_favorites_export(directory).unwrap();
     assert!(!plan.is_import());
     assert_eq!(
         (plan.folders, plan.texts, plan.images, plan.skipped),
@@ -275,10 +281,11 @@ fn export(host: &HostState, directory: &Path) -> PathBuf {
     let file = plan.path().to_owned();
     let size = plan.bytes;
     assert!(!file.exists());
-    host.macos_commit_favorites_transfer(plan, &AtomicBool::new(false))
+    host.commit_favorites_transfer(plan, &AtomicBool::new(false))
         .unwrap();
     let meta = file.metadata().unwrap();
     assert_eq!(meta.len(), size as u64);
+    #[cfg(target_os = "macos")]
     assert_eq!(meta.permissions().mode() & 0o077, 0);
     file
 }
@@ -286,14 +293,14 @@ fn export(host: &HostState, directory: &Path) -> PathBuf {
 #[test]
 fn macos_transfer_native_preview_roundtrips_into_a_new_folder_and_notifies_once() {
     fn send<T: Send>() {}
-    send::<MacFavoriteTransfer>();
+    send::<LocalFavoriteTransfer>();
     let (tmp, source) = fixture();
     let original = seed(&source);
     let file = export(&source, tmp.path());
     let (_dest_root, dest) = fixture();
     let home = dest.inner.lock().paths.image_library.clone();
     let baseline = dest.favorite_drag_revision().unwrap();
-    let plan = dest.macos_plan_favorites_import(&file).unwrap();
+    let plan = dest.plan_favorites_import(&file).unwrap();
     assert!(plan.is_import());
     assert_eq!(
         (plan.folders, plan.texts, plan.images, plan.skipped),
@@ -301,7 +308,7 @@ fn macos_transfer_native_preview_roundtrips_into_a_new_folder_and_notifies_once(
     );
     assert_eq!(dest.favorite_drag_revision().unwrap(), baseline);
     let _ = dest.drain_push_events();
-    dest.macos_commit_favorites_transfer(plan, &AtomicBool::new(false))
+    dest.commit_favorites_transfer(plan, &AtomicBool::new(false))
         .unwrap();
     let rows = dest.store().lock().list_favors().unwrap();
     assert_eq!(rows.len(), 4);
@@ -329,6 +336,7 @@ fn macos_transfer_native_preview_roundtrips_into_a_new_folder_and_notifies_once(
     assert_eq!(source.store().lock().list_favors().unwrap().len(), 4);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn macos_transfer_native_rolls_back_assets_and_rows_on_cancel_or_replacement() {
     let (dir, source) = fixture();
@@ -339,7 +347,7 @@ fn macos_transfer_native_rolls_back_assets_and_rows_on_cancel_or_replacement() {
     let library = dest.inner.lock().paths.image_library.clone();
     let files_before = files(&library);
     for mode in 0..3 {
-        let plan = dest.macos_plan_favorites_import(&file).unwrap();
+        let plan = dest.plan_favorites_import(&file).unwrap();
         let cancelled = AtomicBool::new(false);
         let called = std::cell::Cell::new(false);
         let result = plan.commit(&dest, &cancelled, || {
@@ -359,7 +367,7 @@ fn macos_transfer_native_rolls_back_assets_and_rows_on_cancel_or_replacement() {
         assert_eq!(files(&library), files_before);
         assert_eq!(dest.favorite_drag_revision().unwrap(), baseline);
     }
-    assert!(dest.macos_plan_favorites_import(&file).is_err());
+    assert!(dest.plan_favorites_import(&file).is_err());
 }
 
 #[test]
@@ -368,31 +376,32 @@ fn macos_transfer_native_never_overwrites_or_publishes_a_changed_snapshot() {
     let image = seed(&host);
     let path = dir.path().join("output");
     fs::create_dir(&path).unwrap();
-    let plan = host.macos_plan_favorites_export(&path).unwrap();
+    let plan = host.plan_favorites_export(&path).unwrap();
     let other = plan.path().to_owned();
     let cancelled = AtomicBool::new(false);
     assert!(plan
         .commit(&host, &cancelled, || fs::write(&other, b"keep").unwrap())
         .is_err());
     assert_eq!(fs::read(&other).unwrap(), b"keep");
-    let plan = host.macos_plan_favorites_export(&path).unwrap();
+    let plan = host.plan_favorites_export(&path).unwrap();
     assert!(plan
         .commit(&host, &cancelled, || cancelled
             .store(true, Ordering::Release))
         .is_err());
-    let plan = host.macos_plan_favorites_export(&path).unwrap();
+    let plan = host.plan_favorites_export(&path).unwrap();
     host.favor_folder_create(&json!({"title":"new"})).unwrap();
     assert!(host
-        .macos_commit_favorites_transfer(plan, &AtomicBool::new(false))
+        .commit_favorites_transfer(plan, &AtomicBool::new(false))
         .is_err());
-    let plan = host.macos_plan_favorites_export(&path).unwrap();
+    let plan = host.plan_favorites_export(&path).unwrap();
     fs::write(&image, b"replaced").unwrap();
     assert!(host
-        .macos_commit_favorites_transfer(plan, &AtomicBool::new(false))
+        .commit_favorites_transfer(plan, &AtomicBool::new(false))
         .is_err());
     assert_eq!(files(&path), [other]);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn macos_transfer_native_rejects_links_wrong_hosts_and_stale_destinations() {
     let (dir, host) = fixture();
@@ -402,28 +411,99 @@ fn macos_transfer_native_rejects_links_wrong_hosts_and_stale_destinations() {
     let cancel = AtomicBool::new(false);
     let link = tmp.path().join("linked.eaclip-favorites");
     symlink(&file, &link).unwrap();
-    assert!(other.macos_plan_favorites_import(&link).is_err());
+    assert!(other.plan_favorites_import(&link).is_err());
     let target = tmp.path().join("folder");
     fs::create_dir(&target).unwrap();
     let shortcut = tmp.path().join("alias");
     symlink(&target, &shortcut).unwrap();
-    assert!(host.macos_plan_favorites_export(&shortcut).is_err());
+    assert!(host.plan_favorites_export(&shortcut).is_err());
     let cloud = tmp.path().join("CloudStorage");
     fs::create_dir(&cloud).unwrap();
-    assert!(host.macos_plan_favorites_export(&cloud).is_err());
-    let plan = host.macos_plan_favorites_export(&target).unwrap();
+    assert!(host.plan_favorites_export(&cloud).is_err());
+    let plan = host.plan_favorites_export(&target).unwrap();
     fs::rename(&target, tmp.path().join("previous")).unwrap();
     fs::create_dir(&target).unwrap();
-    assert!(host.macos_commit_favorites_transfer(plan, &cancel).is_err());
+    assert!(host.commit_favorites_transfer(plan, &cancel).is_err());
     assert!(files(&target).is_empty());
-    let plan = other.macos_plan_favorites_import(&file).unwrap();
-    assert!(host.macos_commit_favorites_transfer(plan, &cancel).is_err());
-    let plan = other.macos_plan_favorites_import(&file).unwrap();
+    let plan = other.plan_favorites_import(&file).unwrap();
+    assert!(host.commit_favorites_transfer(plan, &cancel).is_err());
+    let plan = other.plan_favorites_import(&file).unwrap();
     other
         .favor_folder_create(&json!({"title":"another"}))
         .unwrap();
-    assert!(other
-        .macos_commit_favorites_transfer(plan, &cancel)
-        .is_err());
+    assert!(other.commit_favorites_transfer(plan, &cancel).is_err());
     assert_eq!(other.store().lock().list_favors().unwrap().len(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_transfer_holds_the_preview_and_rolls_back_new_assets_on_cancel() {
+    let (dir, source) = fixture();
+    seed(&source);
+    let file = export(&source, dir.path());
+    let (_tmp, dest) = fixture();
+    let library = dest.inner.lock().paths.image_library.clone();
+    let files_before = files(&library);
+    let baseline = dest.favorite_drag_revision().unwrap();
+    let plan = dest.plan_favorites_import(&file).unwrap();
+    assert!(fs::rename(&file, dir.path().join("replaced")).is_err());
+    assert!(fs::write(&file, b"changed").is_err());
+    let cancelled = AtomicBool::new(false);
+    let result = plan.commit(&dest, &cancelled, || {
+        let added = files(&library)
+            .into_iter()
+            .find(|p| !files_before.contains(p))
+            .unwrap();
+        assert!(fs::write(added, b"other").is_err());
+        cancelled.store(true, Ordering::Release);
+    });
+    assert!(cancelled.load(Ordering::Acquire) && result.is_err());
+    assert_eq!(files(&library), files_before);
+    assert_eq!(dest.favorite_drag_revision().unwrap(), baseline);
+    fs::write(&file, b"changed").unwrap();
+    assert!(dest.plan_favorites_import(&file).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_transfer_rejects_extra_links_unmanaged_paths_and_stale_targets() {
+    let (dir, source) = fixture();
+    let image = seed(&source);
+    let preview = source.plan_favorites_export(dir.path()).unwrap();
+    let pins = preview.check_source().unwrap();
+    assert_eq!(pins.len(), 1);
+    assert!(fs::write(&image, b"replacement").is_err());
+    drop(pins);
+    drop(preview);
+    let file = export(&source, dir.path());
+    let (other, dest) = fixture();
+    let library = source.inner.lock().paths.image_library.clone();
+    assert_eq!(asset_path("seed.png", &library).unwrap(), image);
+    assert_eq!(
+        asset_path(url::Url::from_file_path(&image).unwrap().as_str(), &library).unwrap(),
+        image
+    );
+    for raw in [
+        r"..\seed.png",
+        r"\\server\share\x",
+        "seed.png:stream",
+        file.to_str().unwrap(),
+    ] {
+        assert!(asset_path(raw, &library).is_err());
+    }
+    let link = other.path().join("linked.eaclip-favorites");
+    fs::hard_link(&file, &link).unwrap();
+    assert!(dest.plan_favorites_import(&link).is_err());
+    fs::remove_file(&link).unwrap();
+    let cloud = other.path().join("OneDrive");
+    fs::create_dir(&cloud).unwrap();
+    assert!(source.plan_favorites_export(&cloud).is_err());
+    let plan = dest.plan_favorites_import(&file).unwrap();
+    let cancel = AtomicBool::new(false);
+    assert!(source.commit_favorites_transfer(plan, &cancel).is_err());
+    let plan = dest.plan_favorites_import(&file).unwrap();
+    dest.favor_folder_create(&json!({"title":"another"}))
+        .unwrap();
+    assert!(dest.commit_favorites_transfer(plan, &cancel).is_err());
+    assert_eq!(dest.store().lock().list_favors().unwrap().len(), 1);
 }

@@ -516,11 +516,8 @@ fn run() -> Result<(), String> {
     let application = Application::new().with_assets(DesignAssets);
     #[cfg(target_os = "macos")]
     if let Some(service) = &running_service {
-        let host = service.state();
-        application.on_reopen(move |cx| {
-            host.request_show();
-            cx.activate(true);
-        });
+        let service = service.clone();
+        application.on_reopen(move |cx| service.reopen(cx));
     }
     // Take the first app snapshot before opening a window can activate us.
     #[cfg(target_os = "macos")]
@@ -660,6 +657,8 @@ fn run() -> Result<(), String> {
             cliphost_gpui::hover_card::install(service, card_tokens, cx);
             #[cfg(not(windows))]
             let _ = card_tokens;
+            #[cfg(target_os = "macos")]
+            service.listen_for_reopens(cx);
             if !options.background {
                 if options.workspace {
                     let host = service.state();

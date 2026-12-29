@@ -1,0 +1,289 @@
+// Private to macos_status.m. Only the five choices are preferences. Nothing
+// in this file installs a handler, requests access or observes key events.
+#pragma once
+#include <string.h>
+
+typedef struct {
+    UInt32 action, key, modifiers;
+    BOOL disabled;
+    EventHotKeyRef registration;
+} ECShortcut;
+
+static const ECShortcut ecDefaults[] = {
+    {ECResume,    kVK_ANSI_V, cmdKey | optionKey,              NO, NULL},
+    {ECFavorites, kVK_ANSI_V, cmdKey | optionKey | controlKey, NO, NULL},
+    {ECRegion,    kVK_ANSI_S, cmdKey | optionKey,              NO, NULL},
+    {ECPin,       kVK_ANSI_P, cmdKey | optionKey,              NO, NULL},
+    {ECSearch,    kVK_ANSI_B, cmdKey | optionKey,              NO, NULL},
+};
+enum { ECKeyCount = sizeof(ecDefaults) / sizeof(ecDefaults[0]) };
+static ECShortcut ecKeys[ECKeyCount];
+
+// Command plus Control or Option keeps typing, Quick Paste (Option), and
+// local Command / Shift-Command equivalents outside the configurable set.
+static const UInt32 ecMasks[] = {
+    optionKey | cmdKey, controlKey | cmdKey, controlKey | optionKey | cmdKey,
+    optionKey | shiftKey | cmdKey, controlKey | shiftKey | cmdKey,
+    controlKey | optionKey | shiftKey | cmdKey
+};
+static const UInt32 ecCodes[] = {
+    kVK_ANSI_A, kVK_ANSI_B, kVK_ANSI_C, kVK_ANSI_D, kVK_ANSI_E, kVK_ANSI_F,
+    kVK_ANSI_G, kVK_ANSI_H, kVK_ANSI_I, kVK_ANSI_J, kVK_ANSI_K, kVK_ANSI_L,
+    kVK_ANSI_M, kVK_ANSI_N, kVK_ANSI_O, kVK_ANSI_P, kVK_ANSI_Q, kVK_ANSI_R,
+    kVK_ANSI_S, kVK_ANSI_T, kVK_ANSI_U, kVK_ANSI_V, kVK_ANSI_W, kVK_ANSI_X,
+    kVK_ANSI_Y, kVK_ANSI_Z, kVK_ANSI_0, kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3,
+    kVK_ANSI_4, kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9
+};
+enum { ECMaskCount = sizeof(ecMasks) / sizeof(ecMasks[0]),
+       ECCodeCount = sizeof(ecCodes) / sizeof(ecCodes[0]) };
+
+static NSString *ecShortcutName(UInt32 action, BOOL zh) {
+    switch (action) {
+        case ECResume: return zh ? @"剪贴板（上次的页签）" : @"Clipboard (last tab)";
+        case ECFavorites: return zh ? @"显示收藏" : @"Show Favorites";
+        case ECRegion: return zh ? @"选区截图与标注" : @"Capture Region";
+        case ECPin: return zh ? @"贴出剪贴板内容" : @"Pin Clipboard";
+        case ECSearch: return zh ? @"搜索历史与收藏…" : @"Search History and Favorites…";
+        default: return @"";
+    }
+}
+
+static NSString *ecMainKey(UInt32 code) {
+    for (int i = 0; i < ECCodeCount; ++i) {
+        if (ecCodes[i] == code) return [@"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+            substringWithRange:NSMakeRange(i, 1)];
+    }
+    return nil;
+}
+
+static NSString *ecMaskLabel(UInt32 mask) {
+    for (int i = 0; i < ECMaskCount; ++i) {
+        if (mask == ecMasks[i]) return [NSString stringWithFormat:@"%@%@%@⌘",
+            mask & controlKey ? @"⌃" : @"", mask & optionKey ? @"⌥" : @"",
+            mask & shiftKey ? @"⇧" : @""];
+    }
+    return nil;
+}
+
+static NSString *ecChord(ECShortcut key) {
+    return [ecMaskLabel(key.modifiers) stringByAppendingString:ecMainKey(key.key)];
+}
+
+// Carbon registrations belong to a chord, not a command. Exchanging two
+// live shortcuts must not require dropping either OS reservation first.
+static UInt32 ecChordID(ECShortcut key) {
+    return 0x80000000u | (key.modifiers << 8) | key.key;
+}
+
+static NSString *ecShortcutProblem(const ECShortcut *keys, BOOL zh) {
+    for (int i = 0; i < ECKeyCount; ++i) {
+        ECShortcut k = keys[i];
+        if (k.action != ecDefaults[i].action || !ecMainKey(k.key) || !ecMaskLabel(k.modifiers))
+            return zh ? @"快捷键格式无效。" : @"Invalid shortcut.";
+        if (k.disabled) continue;
+        if (k.modifiers == (cmdKey | optionKey) && k.key == kVK_ANSI_N)
+            return zh ? @"⌥⌘N 已为连续粘贴保留。" : @"⌥⌘N is reserved for the paste queue.";
+        if ((k.modifiers == (cmdKey | shiftKey | optionKey) && k.key == kVK_ANSI_V) ||
+            (k.modifiers == (cmdKey | controlKey) && (k.key == kVK_ANSI_Q || k.key == kVK_ANSI_F)) ||
+            (k.modifiers == (cmdKey | optionKey) && (k.key == kVK_ANSI_H || k.key == kVK_ANSI_D)))
+            return [NSString stringWithFormat:zh ? @"%@ 是系统常用快捷键，请换一个。" :
+                @"%@ is reserved for macOS. Choose a different shortcut.", ecChord(k)];
+        for (int j = 0; j < i; ++j) {
+            if (!keys[j].disabled && ecChordID(k) == ecChordID(keys[j]))
+                return [NSString stringWithFormat:zh ? @"%@ 同时用于“%@”和“%@”。" :
+                    @"%@ is assigned to both %@ and %@.", ecChord(k),
+                    ecShortcutName(keys[j].action, zh), ecShortcutName(k.action, zh)];
+        }
+    }
+    return nil;
+}
+
+static NSString *const ecShortcutPreference = @"EaClip.GlobalShortcuts.v1";
+
+static NSArray *ecEncodeShortcuts(const ECShortcut *keys) {
+    NSMutableArray *rows = [NSMutableArray arrayWithCapacity:ECKeyCount];
+    for (int i = 0; i < ECKeyCount; ++i) {
+        ECShortcut k = keys[i];
+        [rows addObject:@[@(k.action), @(k.key), @(k.modifiers), @(k.disabled)]];
+    }
+    return rows;
+}
+
+// Accept the entire typed, validated profile or none of it. Never derive
+// actions, session enablement or registration handles from a preference.
+static BOOL ecDecodeShortcuts(id saved, ECShortcut *out) {
+    if (![saved isKindOfClass:NSArray.class] || [saved count] != ECKeyCount) return NO;
+    ECShortcut draft[ECKeyCount];
+    memcpy(draft, ecDefaults, sizeof(draft));
+    for (int i = 0; i < ECKeyCount; ++i) {
+        NSArray *row = [saved objectAtIndex:i];
+        if (![row isKindOfClass:NSArray.class] || row.count != 4) return NO;
+        for (id n in row) {
+            if (![n isKindOfClass:NSNumber.class] || ![n isEqualToNumber:@([n unsignedIntValue])]) return NO;
+        }
+        if ([row[0] unsignedIntValue] != draft[i].action || [row[3] unsignedIntValue] > 1) return NO;
+        draft[i].key = [row[1] unsignedIntValue];
+        draft[i].modifiers = [row[2] unsignedIntValue];
+        draft[i].disabled = [row[3] boolValue];
+    }
+    if (ecShortcutProblem(draft, NO)) return NO;
+    memcpy(out, draft, sizeof(draft));
+    return YES;
+}
+
+static BOOL ecWriteShortcuts(NSArray *rows) {
+    @try {
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        if ([defaults objectIsForcedForKey:ecShortcutPreference]) return NO;
+        [defaults setObject:rows forKey:ecShortcutPreference];
+        return YES;
+    } @catch (NSException *exception) {
+        return NO;
+    }
+}
+
+typedef EventHotKeyRef (^ECReserveKey)(ECShortcut);
+typedef void (^ECReleaseKey)(EventHotKeyRef);
+typedef BOOL (^ECStoreKeys)(NSArray *);
+
+// Main-thread transaction. Keep old registrations until every changed
+// chord and the preferences write have succeeded. No Carbon probe while off.
+static NSString *ecApplyShortcuts(const ECShortcut *draft, BOOL active, BOOL zh,
+                                  ECReserveKey reserve, ECReleaseKey releaseKey, ECStoreKeys save) {
+    NSString *error = ecShortcutProblem(draft, zh);
+    if (error) return error;
+    ECShortcut next[ECKeyCount];
+    BOOL acquired[ECKeyCount] = {0}, reused[ECKeyCount] = {0};
+    memcpy(next, draft, sizeof(next));
+    for (int i = 0; i < ECKeyCount; ++i) {
+        next[i].registration = NULL;
+        if (!active || next[i].disabled) continue;
+        for (int j = 0; j < ECKeyCount; ++j) {
+            if (ecKeys[j].registration && ecChordID(ecKeys[j]) == ecChordID(next[i])) {
+                next[i].registration = ecKeys[j].registration;
+                reused[j] = YES;
+                break;
+            }
+        }
+        if (next[i].registration) continue;
+        // An unrelated, unchanged shortcut that was unavailable at session
+        // start should not block fixing other rows.
+        if (!ecKeys[i].disabled && ecChordID(ecKeys[i]) == ecChordID(next[i])) continue;
+        next[i].registration = reserve(next[i]);
+        if (!next[i].registration) {
+            error = [NSString stringWithFormat:zh ? @"%@（%@）可能已被占用。未保存，原快捷键仍有效。" :
+                @"%@ (%@) may be in use. Not saved. Previous shortcuts are unchanged.",
+                ecChord(next[i]), ecShortcutName(next[i].action, zh)];
+            break;
+        }
+        acquired[i] = YES;
+    }
+    if (!error && !save(ecEncodeShortcuts(next)))
+        error = zh ? @"无法保存偏好，原快捷键未变。" :
+            @"Could not save preferences. Previous shortcuts are unchanged.";
+    for (int i = 0; i < ECKeyCount; ++i) {
+        if (error) {
+            if (acquired[i]) releaseKey(next[i].registration);
+        } else if (ecKeys[i].registration && !reused[i]) {
+            releaseKey(ecKeys[i].registration);
+        }
+    }
+    if (!error) memcpy(ecKeys, next, sizeof(next));
+    return error;
+}
+
+@interface ECShortcutForm : NSObject
+@property BOOL chinese;
+@property(strong) NSView *view;
+@property(strong) NSMutableArray<NSButton *> *boxes;
+@property(strong) NSMutableArray<NSPopUpButton *> *masks, *codes;
+@property(strong) NSTextField *feedback;
+@property(weak) NSButton *save;
+- (instancetype)initWithChinese:(BOOL)chinese save:(NSButton *)save;
+- (void)read:(ECShortcut *)draft;
+- (void)load:(const ECShortcut *)keys;
+- (void)changed:(id)sender;
+- (void)reset:(id)sender;
+@end
+
+@implementation ECShortcutForm
+- (instancetype)initWithChinese:(BOOL)chinese save:(NSButton *)save {
+    if (!(self = [super init])) return nil;
+    _chinese = chinese;
+    _save = save;
+    _view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 456, 250)];
+    _boxes = [NSMutableArray array];
+    _masks = [NSMutableArray array];
+    _codes = [NSMutableArray array];
+    for (int i = 0; i < ECKeyCount; ++i) {
+        NSString *name = ecShortcutName(ecDefaults[i].action, chinese);
+        CGFloat y = 217 - i * 33;
+        NSButton *box = [NSButton checkboxWithTitle:name target:self action:@selector(changed:)];
+        box.frame = NSMakeRect(0, y, 233, 24);
+        NSPopUpButton *mask = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(239,y-2,126,28) pullsDown:NO];
+        NSPopUpButton *code = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(371,y-2,84,28) pullsDown:NO];
+        for (int j = 0; j < ECMaskCount; ++j) {
+            [mask addItemWithTitle:ecMaskLabel(ecMasks[j])];
+            mask.lastItem.tag = ecMasks[j];
+        }
+        for (int j = 0; j < ECCodeCount; ++j) {
+            [code addItemWithTitle:ecMainKey(ecCodes[j])];
+            code.lastItem.tag = ecCodes[j];
+        }
+        mask.target = code.target = self;
+        mask.action = code.action = @selector(changed:);
+        mask.accessibilityLabel = [name stringByAppendingString:chinese ? @"，修饰键" : @", modifiers"];
+        code.accessibilityLabel = [name stringByAppendingString:chinese ? @"，主键" : @", key"];
+        [_boxes addObject:box];
+        [_masks addObject:mask];
+        [_codes addObject:code];
+        [_view addSubview:box];
+        [_view addSubview:mask];
+        [_view addSubview:code];
+    }
+    _feedback = [NSTextField wrappingLabelWithString:@""];
+    _feedback.frame = NSMakeRect(1, 36, 454, 43);
+    _feedback.font = [NSFont systemFontOfSize:12];
+    [_view addSubview:_feedback];
+    NSButton *reset = [NSButton buttonWithTitle:chinese ? @"恢复默认" : @"Restore Defaults"
+                                         target:self action:@selector(reset:)];
+    reset.frame = NSMakeRect(-5, 0, 151, 32);
+    [_view addSubview:reset];
+    [self load:ecKeys];
+    return self;
+}
+- (void)read:(ECShortcut *)draft {
+    memcpy(draft, ecDefaults, sizeof(ecDefaults));
+    for (int i = 0; i < ECKeyCount; ++i) {
+        draft[i].disabled = self.boxes[i].state != NSControlStateValueOn;
+        draft[i].key = (UInt32)self.codes[i].selectedItem.tag;
+        draft[i].modifiers = (UInt32)self.masks[i].selectedItem.tag;
+    }
+}
+- (void)changed:(id)sender {
+    (void)sender;
+    ECShortcut draft[ECKeyCount];
+    [self read:draft];
+    for (int i = 0; i < ECKeyCount; ++i) {
+        self.masks[i].enabled = self.codes[i].enabled = !draft[i].disabled;
+    }
+    NSString *error = ecShortcutProblem(draft, self.chinese);
+    self.save.enabled = !error;
+    self.feedback.textColor = error ? NSColor.systemRedColor : NSColor.secondaryLabelColor;
+    self.feedback.stringValue = error ?: (self.chinese ?
+        @"主键对应美式键盘位置。取消勾选可单独关闭。⌥⌘N 供连续粘贴使用。" :
+        @"Keys use US positions. Uncheck an action to disable it. ⌥⌘N is reserved for the paste queue.");
+}
+- (void)load:(const ECShortcut *)keys {
+    for (int i = 0; i < ECKeyCount; ++i) {
+        self.boxes[i].state = keys[i].disabled ? NSControlStateValueOff : NSControlStateValueOn;
+        [self.masks[i] selectItemWithTag:keys[i].modifiers];
+        [self.codes[i] selectItemWithTag:keys[i].key];
+    }
+    [self changed:nil];
+}
+- (void)reset:(id)sender {
+    (void)sender;
+    [self load:ecDefaults];
+}
+@end

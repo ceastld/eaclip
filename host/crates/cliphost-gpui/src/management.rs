@@ -157,8 +157,8 @@ pub struct ManagementPage {
     data_palette: Option<SettingsPalette>,
     #[cfg(all(windows, feature = "fusion"))]
     storage: data::StorageState,
-    #[cfg(target_os = "macos")]
-    transfer: data::transfer::State<cliphost_core::host::MacFavoriteTransfer>,
+    #[cfg(any(windows, target_os = "macos"))]
+    transfer: data::transfer::State<data::transfer::ReviewedPlan>,
     editing_folder: bool,
     change_folder_focus: gpui::FocusHandle,
     data_leave_locked: bool,
@@ -300,7 +300,7 @@ impl ManagementPage {
             data_palette: None,
             #[cfg(all(windows, feature = "fusion"))]
             storage: data::StorageState::default(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             transfer: Default::default(),
             editing_folder: false,
             change_folder_focus: cx.focus_handle(),
@@ -350,15 +350,15 @@ impl ManagementPage {
     pub fn is_composing(&self, cx: &App) -> bool { self.folder.read(cx).is_composing() }
 
     pub fn pending_data_writes(&self) -> bool {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         if self.transfer.writing() { return true; }
         self.saving || self.clearing
     }
 
     fn transfer_busy(&self) -> bool {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         { self.transfer.busy() }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         { false }
     }
 
@@ -383,7 +383,7 @@ impl ManagementPage {
     pub fn set_data_leave_locked(&mut self, locked: bool, cx: &mut Context<Self>) {
         if self.data_leave_locked != locked {
             self.data_leave_locked = locked;
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             if locked { self.transfer.retire(); }
             self.folder.update(cx, |input, cx| input.set_read_only(locked, cx));
             cx.notify();
@@ -415,7 +415,7 @@ impl ManagementPage {
         if self.page == next {
             return;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         self.transfer.retire();
         window.blur();
         if next == "docs" {

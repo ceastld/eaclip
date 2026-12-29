@@ -5,6 +5,7 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         let mut sources = vec![
             "src/macos_editor_paste.m",
+            "src/macos_instance.m",
             "src/macos_ceabox.m",
             "src/macos_notice.m",
         ];
@@ -27,6 +28,7 @@ fn main() {
             println!("cargo:rustc-link-lib=framework=CoreFoundation");
             println!("cargo:rerun-if-changed=src/macos_quick_panel.h");
             println!("cargo:rerun-if-changed=src/macos_quick.h");
+            println!("cargo:rerun-if-changed=src/macos_shortcuts.h");
         }
         let mut build = cc::Build::new();
         for source in sources {

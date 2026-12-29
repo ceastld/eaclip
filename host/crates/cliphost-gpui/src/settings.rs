@@ -252,9 +252,9 @@ fn data_page_search_fields() -> Vec<Value> {
             "description":tr("运行日志、查看最新日志、复制日志、重启程序", "Logs, view latest, copy logs, restart")}),
         json!({"key":"configuration", "label":tr("数据位置", "Data location"),
             "description":tr("打开配置文件目录", "Open configuration folder")}),
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         json!({"key":"favoriteTransfer", "label":tr("本地收藏迁移", "Transfer local favorites"),
-            "group":"导入收藏 导出收藏 import favorites export favorites",
+            "group":"导入收藏 导出收藏 收藏包 收藏文件 eaclip-favorites import favorites export favorites",
             "description":tr("导出收藏到本地文件，或将文件导入新收藏夹。", "Export favorites to a local file or import into a new folder.")}),
         json!({"key":"clearHistory", "label":tr("清空历史", "Clear history"),
             "description":tr("清空剪贴板历史、清空非置顶、清空全部记录", "Clear clipboard history, clear unpinned, clear all")}),
@@ -8958,11 +8958,11 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     fn macos_favorite_transfer_search_opens_the_retained_data_page() {
         let mut index = SettingsSearchIndex::default();
         index.upsert(DATA_PAGE, "Data", &json!({"fields":data_page_search_fields()}));
-        for query in ["导入收藏", "导出收藏", "import favorites", "export favorites"] {
+        for query in ["导入收藏", "导出收藏", "收藏包", "收藏文件", "eaclip-favorites", "import favorites", "export favorites"] {
             let hits = index.matches(query, &[DATA_PAGE.into()]);
             assert_eq!(hits.len(), 1, "{query}");
             assert!(hits[0].field_keys.contains("favoriteTransfer"), "{query}");

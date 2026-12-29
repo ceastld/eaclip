@@ -467,8 +467,8 @@ jobs:
         if: ${{ !cancelled() && steps.link.outcome == 'success' }}
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
-            -- macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: \
-            history_multi_select:: process::model::tests:: macos_favorite_transfer_ macos_selection_export_ \
+            -- macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: \
+            history_multi_select:: process::model::tests:: favorite_transfer_ macos_selection_export_ \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_pages_are_flat_and_every_field_has_one_destination \
             macos_destination::tests:: history_ocr::tests:: macos_editor_paste_ macos_list_edit_menu_ macos_hover_ \
             macos_option_drag_ macos_history_drop_ macos_favorite_rasters_ \
@@ -478,6 +478,9 @@ jobs:
             ceabox::tests:: ceabox::localization_tests:: ceabox::streaming_tests:: \
             editor_save_respects_platform_and_capture_shortcuts editor_image_zoom_uses_the_platform_command_key \
             rich_shortcuts_respect_platform_ime_and_document_kind | tee "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_instance_isolation_and_socket_cleanup_do_not_touch_replacements ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_instance_secondary_reopens_same_host_then_recovers_a_crashed_owner ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'favorite_transfer_windows_picker_accepts_one_path_or_cancel_only ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_finder_only_reveals_file_and_image_rows ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_return_binds_the_original_application_and_presentation_once ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'multi_select_chronological_actions_require_a_complete_batch ... ok' "$RUNNER_TEMP/mac-actions.txt"
