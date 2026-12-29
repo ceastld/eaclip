@@ -1,0 +1,488 @@
+//! A list paste belongs to the page and ordered selection accepted before
+//! returning to the original app. It never resolves a new receiver or retries.
+use super::*;
+
+fn retired() -> String {
+    tr(
+        "所选内容、窗口或剪贴板已变化，已取消粘贴。",
+        "The selection, window or clipboard changed. Paste cancelled.",
+    )
+    .into()
+}
+
+fn unsupported() -> String {
+    tr(
+        "请选择可粘贴的文字、受管图片或本机文件。",
+        "Select text, managed images or local files to paste.",
+    )
+    .into()
+}
+
+fn options(inner: &HostInner, plain: bool) -> PasteOptions {
+    let mut opts = paste_options_from_config(&inner.config);
+    opts.plain_text |= plain;
+    opts
+}
+
+fn validate_batch(ids: &[String], favorite: bool) -> Result<(), String> {
+    if ids.is_empty()
+        || ids.len() > 50
+        || (favorite && ids.len() != 1)
+        || ids.iter().any(|id| id.trim().is_empty())
+        || ids.iter().collect::<HashSet<_>>().len() != ids.len()
+    {
+        Err(tr(
+            "请选择 1 到 50 条历史记录或一条收藏。",
+            "Select 1–50 history entries or one favorite.",
+        )
+        .into())
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_item(item: &ClipRecord, plain: bool) -> Result<(), String> {
+    crate::clipboard_payload::require_output_projection(item).map_err(|_| unsupported())?;
+    let supported = match item.kind {
+        ClipKind::FileClipItem => !plain && !item.file_paths.is_empty(),
+        ClipKind::ImageClipItem => {
+            !plain && item.image_path.as_deref().is_some_and(|p| !p.is_empty())
+        }
+        kind if kind.is_text_like() => {
+            let text = item.body_text.as_deref().unwrap_or_default();
+            !text.contains('\0')
+                && (!text.is_empty()
+                    || matches!(kind, ClipKind::HtmlClipItem | ClipKind::QQRichTextItem)
+                        && item
+                            .html_data
+                            .as_deref()
+                            .is_some_and(|html| !html.is_empty()))
+        }
+        _ => false,
+    };
+    if supported {
+        Ok(())
+    } else {
+        Err(unsupported())
+    }
+}
+
+struct Selection {
+    _presentation: NativeRevealRequest,
+    ticket: NativeClipboardActionRequest,
+    ids: Vec<String>,
+    favorite: bool,
+    plain: bool,
+    opts: PasteOptions,
+    generation: u64,
+    fifo_generation: u64,
+    cancel_generation: u64,
+    #[cfg(target_os = "macos")]
+    quick: std::sync::Weak<macos_quick_paste::Ticket>,
+    deadline: Instant,
+    store: Arc<Mutex<AppStore>>,
+    revision: blake3::Hash,
+    changes: u64,
+}
+
+impl Selection {
+    fn capture(
+        host: &HostState,
+        ids: &[String],
+        favorite: bool,
+        plain: bool,
+        ticket: &NativeClipboardActionRequest,
+        deadline: Instant,
+    ) -> Result<(Self, Vec<ClipRecord>), String> {
+        validate_batch(ids, favorite)?;
+        let hold = host.hold_native_reveal(ticket.clone(), None)?;
+        let mut selection = {
+            let mut inner = host.inner.lock();
+            host.verify_native_clipboard_action_locked(&inner, ticket)?;
+            inner.macos_list_generation = inner.macos_list_generation.wrapping_add(1);
+            Self {
+                _presentation: hold,
+                ticket: ticket.clone(),
+                ids: ids.to_vec(),
+                favorite,
+                plain,
+                opts: options(&inner, plain),
+                generation: inner.macos_list_generation,
+                fifo_generation: inner.fifo_generation,
+                cancel_generation: inner.qp.cancel_generation,
+                #[cfg(target_os = "macos")]
+                quick: inner.macos_quick.clone(),
+                deadline,
+                store: inner.store.clone(),
+                revision: blake3::hash(&[]),
+                changes: 0,
+            }
+        };
+        if !selection.valid(host, &host.inner.lock()) {
+            return Err(retired());
+        }
+        let (rows, revision, changes) = selection.read()?;
+        selection.revision = revision;
+        selection.changes = changes;
+        if !selection.current(host) {
+            return Err(retired());
+        }
+        Ok((selection, rows))
+    }
+
+    fn valid(&self, host: &HostState, inner: &HostInner) -> bool {
+        if Instant::now() >= self.deadline
+            || inner.macos_list_generation != self.generation
+            || inner.fifo_generation != self.fifo_generation
+            || inner.qp.cancel_generation != self.cancel_generation
+            || inner.fifo.as_ref().is_some_and(|queue| !queue.is_empty())
+            || inner.qp.overlay_visible
+            || inner.qp.commit_in_flight
+            || host
+                .verify_native_clipboard_action_locked(inner, &self.ticket)
+                .is_err()
+        {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        if inner.macos_fifo.armed()
+            || !inner.macos_quick.ptr_eq(&self.quick)
+            || self.quick.strong_count() != 0
+        {
+            return false;
+        }
+        let cfg = &inner.config;
+        if self.opts.plain_text != (self.plain || cfg.plain_text_paste_by_default)
+            || self.opts.standard_paste != cfg.standard_paste
+            || self.opts.paste_with_new_line != cfg.paste_with_new_line
+        {
+            return false;
+        }
+        let route = &inner.ui.clipboard_route;
+        if self.favorite {
+            return is_clipboard_chrome_route(route)
+                || route
+                    .strip_prefix("/favorites")
+                    .is_some_and(|tail| tail.is_empty() || tail.starts_with(['/', '?', '#']));
+        }
+        is_clipboard_chrome_route(route)
+            && inner.deferred_hidden.try_lock().is_some_and(|hidden| {
+                self.ids.iter().all(|id| {
+                    !hidden.contains(id)
+                        && !inner
+                            .pending_clear
+                            .as_ref()
+                            .is_some_and(|clear| clear.ids.contains(id))
+                })
+            })
+    }
+
+    // The final AX callback may run after slow target queries. Fail closed on
+    // contention or a local write since verification. No SQL, path IO or wait.
+    fn current(&self, host: &HostState) -> bool {
+        let Some(inner) = host.inner.try_lock() else {
+            return false;
+        };
+        self.valid(host, &inner)
+            && self
+                .store
+                .try_lock()
+                .is_some_and(|db| db.connection().local_change_count() == self.changes)
+    }
+
+    // Read all or none in the caller's order. Bind the complete favorite,
+    // including folder/parent changes, before projecting it to copy data.
+    fn read(&self) -> Result<(Vec<ClipRecord>, blake3::Hash, u64), String> {
+        let mut rows = Vec::with_capacity(self.ids.len());
+        let mut hash = blake3::Hasher::new();
+        let mut bytes = 0usize;
+        let db = self.store.lock();
+        let before = db.change_stamp().map_err(|_| retired())?;
+        for id in &self.ids {
+            if Instant::now() >= self.deadline {
+                return Err(retired());
+            }
+            let item = if self.favorite {
+                let favor = db.get_favor(id).map_err(|_| retired())?;
+                serde_json::to_writer(&mut hash, &(&favor, &favor.storage_revision))
+                    .map_err(|_| retired())?;
+                favor_as_clip(&favor).map_err(|_| unsupported())?
+            } else {
+                let row = db.get_clip(id).map_err(|_| retired())?;
+                serde_json::to_writer(&mut hash, &(&row, &row.storage_revision))
+                    .map_err(|_| retired())?;
+                row
+            };
+            if item.id != *id {
+                return Err(retired());
+            }
+            validate_item(&item, self.plain)?;
+            bytes += [
+                &item.title,
+                &item.body_text,
+                &item.html_data,
+                &item.qq_rich_text,
+            ]
+            .into_iter()
+            .flatten()
+            .map(String::len)
+            .sum::<usize>();
+            if bytes > 16 * 1024 * 1024 {
+                return Err(tr(
+                    "所选文字过大，请分批粘贴。",
+                    "Too much text. Paste a smaller selection.",
+                )
+                .into());
+            }
+            rows.push(item);
+        }
+        if db.change_stamp().map_err(|_| retired())? != before {
+            return Err(retired());
+        }
+        Ok((rows, hash.finalize(), before.0))
+    }
+
+    fn verify(&self, host: &HostState) -> Result<(), String> {
+        if !self.current(host) || self.read()?.1 != self.revision || !self.current(host) {
+            return Err(retired());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod native {
+    use super::*;
+    use crate::clipboard_payload::{pasteboard_version, prepare_pinned_records, PreparedClipboard};
+    use std::{fs::File, os::unix::fs::MetadataExt};
+
+    struct Pin {
+        path: String,
+        file: File,
+        stamp: (u64, i64, i64, i64, i64),
+    }
+
+    impl Pin {
+        fn stamp(file: &File) -> Result<(u64, i64, i64, i64, i64), String> {
+            let m = file.metadata().map_err(|_| retired())?;
+            Ok((
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            ))
+        }
+
+        fn collect(host: &HostState, rows: &[ClipRecord]) -> Result<Vec<Self>, String> {
+            let paths = host.inner.lock().paths.clone();
+            let mut files = Vec::new();
+            let mut images = Vec::new();
+            for item in rows {
+                if item.kind == ClipKind::FileClipItem {
+                    if files.len() + item.file_paths.len() > macos_local_paths::MAX_PATHS {
+                        return Err(tr(
+                            "一次最多粘贴 50 个路径。",
+                            "Paste up to 50 paths at a time.",
+                        )
+                        .into());
+                    }
+                    files.extend(item.file_paths.iter().cloned());
+                } else if item.kind == ClipKind::ImageClipItem {
+                    let name = item.image_path.as_deref().ok_or_else(unsupported)?;
+                    let path = Path::new(name);
+                    if !path.starts_with(&paths.image_library)
+                        || !paths.is_allowed_image_content_file(path)
+                    {
+                        return Err(unsupported());
+                    }
+                    // Duplicate history is allowed. Pin its managed image
+                    // once, but keep every pasteboard item in selected order.
+                    if !images.iter().any(|p| p == name) {
+                        images.push(name.to_owned());
+                    }
+                }
+            }
+            let mut pins = Vec::new();
+            for (names, kind) in [(files, None), (images, Some(false))] {
+                if names.is_empty() {
+                    continue;
+                }
+                let handles = macos_local_paths::pin_paths(&names, kind)?;
+                for (path, file) in names.into_iter().zip(handles) {
+                    pins.push(Self {
+                        path,
+                        stamp: Self::stamp(&file)?,
+                        file,
+                    });
+                }
+            }
+            Ok(pins)
+        }
+    }
+
+    /// Only the worker can build the payload. Consuming it transfers the
+    /// original target exactly once, including failure and uncertain delivery.
+    pub struct MacListPaste {
+        selection: Selection,
+        pins: Vec<Pin>,
+        payload: PreparedClipboard,
+        pub(super) version: i64,
+    }
+
+    impl MacListPaste {
+        pub(super) fn prepare(
+            host: &HostState,
+            selection: Selection,
+            rows: &[ClipRecord],
+        ) -> Result<Self, String> {
+            let pins = Pin::collect(host, rows)?;
+            let read = |item: &ClipRecord| {
+                if !selection.current(host) {
+                    return Err(retired());
+                }
+                let path = item.image_path.as_deref().ok_or_else(unsupported)?;
+                let pin = pins
+                    .iter()
+                    .find(|pin| pin.path == path)
+                    .ok_or_else(retired)?;
+                let bytes = macos_local_paths::read_pinned_preview(
+                    Path::new(path),
+                    &pin.file,
+                    crate::clipboard_sync::MAX_IMAGE_BYTES,
+                )
+                .ok_or_else(retired)?;
+                if !selection.favorite
+                    && !crate::model::sha256_hex(&bytes).eq_ignore_ascii_case(&item.content_hash)
+                {
+                    return Err(retired());
+                }
+                Ok(bytes)
+            };
+            let (payload, version) =
+                prepare_pinned_records(rows, &selection.opts, &read).map_err(|_| unsupported())?;
+            let prepared = Self {
+                selection,
+                pins,
+                payload,
+                version,
+            };
+            verify(&prepared.selection, &prepared.pins, host)?;
+            Ok(prepared)
+        }
+
+        pub(super) fn deliver(
+            self,
+            host: &HostState,
+            cancelled: &AtomicBool,
+            begin: impl FnOnce() -> Result<(), String>,
+            target: impl Fn(i64, bool, &dyn Fn() -> bool) -> Result<(), String>,
+        ) -> Result<(), String> {
+            let Self {
+                selection,
+                pins,
+                payload,
+                version,
+            } = self;
+            let gate = || selection.current(host) && !cancelled.load(Ordering::Acquire);
+            if !gate() {
+                return Err(retired());
+            }
+            verify(&selection, &pins, host)?;
+            if !gate() {
+                return Err(retired());
+            }
+            begin()?;
+            let operation = host.clipboard_operation.try_lock().ok_or_else(retired)?;
+            let published = payload.write_macos_if_unchanged(version, || {
+                if !gate() {
+                    return Err(retired());
+                }
+                target(version, false, &gate)?;
+                verify(&selection, &pins, host)?;
+                if !gate() {
+                    return Err(retired());
+                }
+                Ok(())
+            })?;
+            verify(&selection, &pins, host)?;
+            if !gate() {
+                return Err(retired());
+            }
+            target(published, true, &gate)?;
+            drop(operation);
+            for id in &selection.ids {
+                if selection.favorite {
+                    host.touch_favor_usage(id);
+                } else {
+                    host.touch_clip_usage(id);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn verify(selection: &Selection, pins: &[Pin], host: &HostState) -> Result<(), String> {
+        for pin in pins {
+            macos_local_paths::verify_pin(&pin.path, &pin.file).map_err(|_| retired())?;
+            if Pin::stamp(&pin.file)? != pin.stamp {
+                return Err(retired());
+            }
+        }
+        selection.verify(host)
+    }
+
+    impl HostState {
+        pub fn macos_prepare_list_paste(
+            &self,
+            ids: &[String],
+            favorite: bool,
+            plain: bool,
+            version: i64,
+            ticket: &NativeClipboardActionRequest,
+        ) -> Result<MacListPaste, String> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            self.require_external_effects("prepare list paste")?;
+            if version < 0 || pasteboard_version() != Some(version) {
+                return Err(retired());
+            }
+            let (selection, rows) =
+                Selection::capture(self, ids, favorite, plain, ticket, deadline)?;
+            let prepared = MacListPaste::prepare(self, selection, &rows)?;
+            if prepared.version != version || pasteboard_version() != Some(version) {
+                return Err(retired());
+            }
+            Ok(prepared)
+        }
+
+        /// UI check before reactivation. The caller owns the cancellation flag.
+        pub fn macos_list_paste_current(&self, prepared: &MacListPaste) -> bool {
+            prepared.selection.current(self)
+        }
+
+        pub fn macos_commit_list_paste(
+            &self,
+            prepared: MacListPaste,
+            target: MacPasteTarget,
+            cancelled: Arc<AtomicBool>,
+        ) -> Result<(), String> {
+            self.require_external_effects("commit list paste")?;
+            if cancelled.load(Ordering::Acquire) || pasteboard_version() != Some(prepared.version) {
+                return Err(retired());
+            }
+            prepared.deliver(
+                self,
+                &cancelled,
+                || target.begin(),
+                |version, press, gate| target.guarded(version, press, &gate),
+            )
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use native::MacListPaste;
+
+#[cfg(test)]
+#[path = "macos_list_paste_tests.rs"]
+mod tests;

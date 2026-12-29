@@ -1,5 +1,5 @@
-// One explicit Paste Next command. No keyboard monitoring, event injection,
-// reading the focused text or activating another app on the user's behalf.
+// One explicit paste. The list can return to the original app via AppKit,
+// but AX never restores a field, reads its contents or synthesizes keystrokes.
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #include <stdbool.h>
@@ -111,7 +111,7 @@ static BOOL ecMatchesFocus(id window, id field, NSArray *pair) {
     return pair.count == 2 && ecMatches(window,pair[0]) && ecMatches(field,pair[1]);
 }
 
-static BOOL ecSameFocus(ECQueueReceiver *r) {
+static BOOL ecSafeField(ECQueueReceiver *r) {
     if (!AXIsProcessTrusted() || !ecHasPid(r.application,r.pid)) return NO;
     // Inspect the captured field first. A Tab during these potentially slow
     // role queries must invalidate the final pair, even in the same window.
@@ -122,7 +122,11 @@ static BOOL ecSameFocus(ECQueueReceiver *r) {
     id detail = CFBridgingRelease(subrole);
     if (status != kAXErrorSuccess && status != kAXErrorAttributeUnsupported && status != kAXErrorNoValue)
         return NO;
-    if (!ecSafeRole(ecRead(field,kAXRoleAttribute),detail)) return NO;
+    return ecSafeRole(ecRead(field,kAXRoleAttribute),detail);
+}
+
+static BOOL ecSameFocus(ECQueueReceiver *r) {
+    if (!ecSafeField(r)) return NO;
     id system = CFBridgingRelease(AXUIElementCreateSystemWide());
     if (!ecHasPid(ecRead(system,kAXFocusedApplicationAttribute),r.pid)) return NO;
     return ecMatchesFocus(r.window,r.field,ecFocusPair(r)) &&
@@ -150,6 +154,18 @@ void *eaclip_queue_snapshot(int32_t pid) {
             ECQueueReceiver *r = [ECQueueReceiver new];
             r.pid = pid;
             r.status = ecSnapshotFocus(r);
+            return (__bridge_retained void *)r;
+        } @catch (NSException *e) { return NULL; }
+    }
+}
+
+// A list destination is optional and is advertised only for a trusted, safe
+// snapshot. Never ask for AX access just because the user opened history.
+void *eaclip_list_snapshot(int32_t pid) {
+    @autoreleasepool {
+        @try {
+            ECQueueReceiver *r = CFBridgingRelease(eaclip_queue_snapshot(pid));
+            if (!r || r.status != ECReady || !ecSafeField(r)) return NULL;
             return (__bridge_retained void *)r;
         } @catch (NSException *e) { return NULL; }
     }
@@ -210,7 +226,7 @@ bool eaclip_queue_test_command(void) {
         id menu = (__bridge NSString *)kAXMenuItemRole;
         id role = (__bridge NSString *)kAXTextFieldRole;
         id secure = (__bridge NSString *)kAXSecureTextFieldSubrole;
-        return !eaclip_queue_snapshot(0) && eaclip_queue_begin(NULL) == ECNoTarget &&
+        return !eaclip_queue_snapshot(0) && !eaclip_list_snapshot(0) && eaclip_queue_begin(NULL) == ECNoTarget &&
             ecMatchesFocus(@"window", @"field", @[@"window", @"field"]) &&
             !ecMatchesFocus(@"window", @"field", @[@"window", @"another field"]) &&
             !ecMatchesFocus(@"window", @"field", @[@"other window", @"field"]) &&

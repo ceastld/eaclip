@@ -84,6 +84,11 @@ pub use macos_fifo::MacPasteTarget;
 mod macos_quick_paste;
 #[cfg(target_os = "macos")]
 pub use macos_quick_paste::{MacQuickRow, MacQuickSession};
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos_list_paste.rs"]
+mod macos_list_paste;
+#[cfg(target_os = "macos")]
+pub use macos_list_paste::MacListPaste;
 #[path = "reopen_host.rs"]
 mod reopen_host;
 #[cfg(feature = "fusion")]
@@ -359,6 +364,8 @@ struct HostInner {
     macos_fifo: macos_fifo::Session,
     #[cfg(target_os = "macos")]
     macos_quick: std::sync::Weak<macos_quick_paste::Ticket>,
+    #[cfg(any(target_os = "macos", test))]
+    macos_list_generation: u64,
     window_visible: bool,
     text_actions: Vec<Value>,
     panel_layout: Value,
@@ -1572,6 +1579,8 @@ impl HostState {
                 macos_fifo: macos_fifo::Session::default(),
                 #[cfg(target_os = "macos")]
                 macos_quick: std::sync::Weak::new(),
+                #[cfg(any(target_os = "macos", test))]
+                macos_list_generation: 0,
                 window_visible: !background,
                 text_actions,
                 panel_layout: json!({ "pages": [] }),

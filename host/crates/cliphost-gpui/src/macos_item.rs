@@ -1,5 +1,6 @@
 //! Native Mac actions for the current history or favorites row. The selection
 //! and core window ticket must both survive asynchronous loading.
+use super::macos_return_ui::{Mode, Selection};
 use super::{json, tr, ActionNotice, ClipboardPreview, Context, HashSet, UiModel};
 use crate::macos_file_preview::Candidate;
 use crate::macos_text_tools::{Outcome, Owner};
@@ -21,6 +22,7 @@ struct Selected {
     favorite: bool,
     folder: String,
     actions: Vec<ItemAction>,
+    return_mode: Option<Mode>,
     file_preview: Option<Candidate>,
     generation: u64,
     session: u64,
@@ -32,6 +34,15 @@ fn image_kind(kind: &str) -> Option<bool> {
         "TextClipItem" | "HtmlClipItem" | "LinkClipItem" | "QQRichTextItem" | "Text" | "Html"
         | "Link" | "QQRichText" => Some(false),
         _ => None,
+    }
+}
+
+fn add_return_actions(actions: &mut Vec<ItemAction>, mode: Option<Mode>) {
+    if let Some(mode) = mode {
+        actions.push(ItemAction::PasteTo);
+        if mode == Mode::WithPlainText {
+            actions.push(ItemAction::PastePlainTo);
+        }
     }
 }
 
@@ -353,6 +364,7 @@ impl ClipboardPreview {
             return None;
         }
         let mut file_preview = None;
+        let mut return_mode = None;
         let (id, ids, images, actions, generation, folder) = if self.favorites_active {
             let (item, generation) = self.favorites.as_ref()?.read(cx).macos_selected(cx)?;
             let actions = menu_actions(&[(&item.kind, false)], true);
@@ -381,16 +393,29 @@ impl ClipboardPreview {
             {
                 return None;
             }
-            let rows: Vec<_> = self
+            let mut rows = Vec::with_capacity(ids.len());
+            let items = self
                 .page
                 .rows
                 .iter()
                 .filter(|row| selected.contains(&row.item.id))
-                .map(|row| (row.item.kind.as_str(), row.item.is_top))
-                .collect();
+                .map(|row| &row.item);
+            let mut return_rows = Vec::with_capacity(ids.len().min(50));
+            for row in items {
+                rows.push((row.kind.as_str(), row.is_top));
+                if ids.len() <= 50 {
+                    return_rows.push((
+                        row.kind.as_str(),
+                        false,
+                        row.file_count,
+                        row.file_paths.len(),
+                    ));
+                }
+            }
             if rows.len() != ids.len() {
                 return None;
             }
+            return_mode = Mode::for_items(false, return_rows);
             let mut actions = menu_actions(&rows, false);
             if ids.len() == 1 {
                 let row = &self.page.rows.iter().find(|r| r.item.id == ids[0])?.item;
@@ -424,9 +449,22 @@ impl ClipboardPreview {
             favorite: self.favorites_active,
             folder,
             actions,
+            return_mode,
             file_preview,
             generation,
             session: self.native_session,
+        })
+    }
+
+    pub(super) fn macos_return_history(&self, cx: &gpui::App) -> Option<Selection> {
+        if self.favorites_active || self.selected_ids.len() > 50 {
+            return None;
+        }
+        let item = self.macos_selection(cx)?;
+        Some(Selection {
+            ids: item.ids,
+            favorite: false,
+            mode: item.return_mode?,
         })
     }
 
@@ -473,6 +511,9 @@ impl ClipboardPreview {
                     && r.item.summary.ends_with("...")
             });
         let mut actions = item.actions.clone();
+        let target = item
+            .return_mode
+            .and_then(|_| crate::macos_return::destination(&host));
         let tools_owner = actions
             .contains(&ItemAction::TextTools)
             .then(|| Owner::arm(lease))
@@ -521,10 +562,20 @@ impl ClipboardPreview {
                 host.release_native_context_menu(lease);
                 return;
             }
+            // File checks can outlive a return offer. Never substitute a new
+            // application while preparing the menu for this right click.
+            let target = target
+                .filter(|shown| crate::macos_return::destination(&host).as_ref() == Some(shown));
+            add_return_actions(&mut actions, target.as_ref().and(item.return_mode));
             let (tx, rx) = tokio::sync::oneshot::channel();
-            macos_pin::item_menu_with_tools(&actions, &submenu, move |action| {
-                let _ = tx.send(action);
-            });
+            macos_pin::item_menu_with_target(
+                &actions,
+                &submenu,
+                target.as_ref().map(|target| target.name.as_str()),
+                move |action| {
+                    let _ = tx.send(action);
+                },
+            );
             let choice = rx.await.ok().flatten();
             let tools = if choice == Some(ItemAction::TextTools) {
                 Some(
@@ -571,6 +622,22 @@ impl ClipboardPreview {
                     return;
                 };
                 match action {
+                    ItemAction::PasteTo | ItemAction::PastePlainTo => {
+                        let (Some(target), Some(mode)) = (target, item.return_mode) else {
+                            return;
+                        };
+                        let selection = Selection {
+                            ids: item.ids,
+                            favorite: false,
+                            mode,
+                        };
+                        if let Err(error) =
+                            selection.paste(host, target, action == ItemAction::PastePlainTo, cx)
+                        {
+                            this.error = Some(error);
+                            cx.notify();
+                        }
+                    }
                     ItemAction::TextTools => match tools {
                         Some(Ok(Outcome::Manage)) => {
                             this.open_settings_route("/main/settings/textActions", cx)
@@ -874,6 +941,20 @@ mod tests {
         assert!(!menu_actions(&[image, text], false).contains(&PinImages));
         assert!(!menu_actions(&[files], false).contains(&Recognize));
         assert!(menu_actions(&[], false).is_empty());
+    }
+
+    #[test]
+    fn macos_return_menu_only_exposes_available_history_modes() {
+        use ItemAction::*;
+        for (mode, expected) in [
+            (None, vec![Copy]),
+            (Some(Mode::Original), vec![Copy, PasteTo]),
+            (Some(Mode::WithPlainText), vec![Copy, PasteTo, PastePlainTo]),
+        ] {
+            let mut actions = vec![Copy];
+            add_return_actions(&mut actions, mode);
+            assert_eq!(actions, expected);
+        }
     }
 
     #[test]

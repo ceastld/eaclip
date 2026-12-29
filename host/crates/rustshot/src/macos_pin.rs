@@ -51,8 +51,10 @@ unsafe extern "C" {
     fn rustshot_macos_pin_menu(
         actions: u32,
         submenu: u32,
+        target: *const u8,
+        target_len: usize,
         context: *mut std::ffi::c_void,
-        reply: extern "C" fn(*mut std::ffi::c_void, i32),
+        reply: extern "C" fn(*mut std::ffi::c_void, u32),
     ) -> bool;
     #[cfg(test)]
     fn rustshot_macos_pin_test_geometry() -> bool;
@@ -264,6 +266,8 @@ pub enum ItemAction {
     PreviewText = 134217728,
     PreviewImage = 268435456,
     TextTools = 536870912,
+    PasteTo = 1 << 30,
+    PastePlainTo = 1 << 31,
 }
 
 /// The host retains the original list lease until a choice or cancellation.
@@ -291,13 +295,26 @@ pub fn item_menu_with_tools<F>(actions: &[ItemAction], submenu: &[ItemAction], o
 where
     F: FnOnce(Option<ItemAction>) + Send + 'static,
 {
+    item_menu_with_target(actions, submenu, None, on_select);
+}
+
+/// The target is a display name only. The host rechecks the real destination
+/// and selected records after the popup closes.
+pub fn item_menu_with_target<F>(
+    actions: &[ItemAction],
+    submenu: &[ItemAction],
+    target: Option<&str>,
+    on_select: F,
+) where
+    F: FnOnce(Option<ItemAction>) + Send + 'static,
+{
     extern "C" fn complete<F: FnOnce(Option<ItemAction>)>(
         context: *mut std::ffi::c_void,
-        tag: i32,
+        tag: u32,
     ) {
         // AppKit returns the exact pointer once, including cancellation.
         let (choices, callback) = *unsafe { Box::from_raw(context.cast::<(Vec<ItemAction>, F)>()) };
-        let action = choices.into_iter().find(|choice| *choice as i32 == tag);
+        let action = choices.into_iter().find(|choice| *choice as u32 == tag);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(action)));
     }
     let mask = actions
@@ -305,7 +322,17 @@ where
         .fold(0u32, |mask, choice| mask | *choice as u32);
     let context = Box::into_raw(Box::new((actions.to_vec(), on_select))).cast();
     let tools = submenu.iter().fold(0u32, |m, choice| m | *choice as u32);
-    if !unsafe { rustshot_macos_pin_menu(mask, mask & tools, context, complete::<F>) } {
+    let target = target.unwrap_or_default();
+    if !unsafe {
+        rustshot_macos_pin_menu(
+            mask,
+            mask & tools,
+            target.as_ptr(),
+            target.len(),
+            context,
+            complete::<F>,
+        )
+    } {
         // Nothing was queued, so ownership never passed to AppKit.
         complete::<F>(context, 0);
     }

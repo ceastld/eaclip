@@ -4,6 +4,7 @@ use super::{tr, Context, FavoritesEvent, NativeFavoritesView};
 use crate::macos_file_preview::Candidate;
 use crate::macos_text_tools::{Outcome, Owner};
 use crate::native_dialog::PathPicker;
+use crate::view::macos_return_ui::{Mode, Selection};
 use cliphost_core::host::NativeClipboardActionRequest;
 use cliphost_core::macos_file_preview::Kind;
 use gpui::prelude::*;
@@ -58,6 +59,21 @@ pub(crate) fn popup(labels: &[String]) -> impl Future<Output = Option<usize>> + 
 
 type Choice = (&'static str, &'static str);
 const SEPARATOR: Choice = ("", "");
+
+fn add_return_actions(items: &mut Vec<Choice>, mode: Option<Mode>) {
+    if !items.first().is_some_and(|item| item.0 == "copy-only") {
+        return;
+    }
+    if let Some(mode) = mode {
+        items.insert(1, ("paste-to", tr("粘贴到", "Paste to")));
+        if mode == Mode::WithPlainText {
+            items.insert(
+                2,
+                ("paste-plain-to", tr("粘贴纯文本到", "Paste Plain Text to")),
+            );
+        }
+    }
+}
 
 fn choices(
     row: Option<(&str, bool)>,
@@ -218,6 +234,39 @@ struct Scope {
 }
 
 impl NativeFavoritesView {
+    pub(crate) fn macos_return_selected_id(&self) -> &str {
+        &self.selected
+    }
+
+    pub(crate) fn macos_return_favorite(&self, id: &str) -> Option<Selection> {
+        if id.is_empty()
+            || self.native_dragging
+            || self.scrollbar_drag_active()
+            || self.drag_ui.active()
+        {
+            return None;
+        }
+        let row = self.presented_item(id)?;
+        Some(Selection {
+            ids: vec![id.to_owned()],
+            favorite: true,
+            mode: Mode::for_items(
+                true,
+                [(
+                    row.kind.as_str(),
+                    row.is_folder,
+                    row.file_count,
+                    row.file_paths.len(),
+                )],
+            )?,
+        })
+    }
+
+    pub(crate) fn macos_return_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.error = Some(error);
+        cx.notify();
+    }
+
     fn macos_menu_scope(&self, id: &str, cx: &gpui::App) -> Option<Scope> {
         if !self.actions_presented()
             || self.loading
@@ -295,6 +344,11 @@ impl NativeFavoritesView {
         self.menu_lease = Some((lease, id.clone()));
         self.cancel_native_hover();
         cx.notify();
+        let target = crate::macos_return::destination(&host);
+        let selection = target
+            .as_ref()
+            .and_then(|_| self.macos_return_favorite(&id));
+        add_return_actions(&mut items, selection.as_ref().map(|s| s.mode));
         let tools_owner = items
             .iter()
             .any(|entry| entry.0 == "text-tools")
@@ -305,7 +359,11 @@ impl NativeFavoritesView {
         }
         let labels = items
             .iter()
-            .map(|(_, label)| label.to_string())
+            .map(|&(key, label)| match (key, &target) {
+                ("paste-to", Some(app)) => format!("{label} {}  ⌘↩", app.name),
+                ("paste-plain-to", Some(app)) => format!("{label} {}  ⇧⌘↩", app.name),
+                _ => label.to_string(),
+            })
             .collect::<Vec<_>>();
         let choice = popup(&labels);
         cx.spawn(async move |this, cx| {
@@ -430,6 +488,19 @@ impl NativeFavoritesView {
                     return;
                 }
                 match key {
+                    "paste-to" | "paste-plain-to" => {
+                        let (Some(target), Some(selection)) = (target, selection) else {
+                            return;
+                        };
+                        if this.macos_return_favorite(&id).as_ref() != Some(&selection) {
+                            return;
+                        }
+                        if let Err(error) =
+                            selection.paste(host, target, key == "paste-plain-to", cx)
+                        {
+                            this.macos_return_error(error, cx);
+                        }
+                    }
                     "text-tools" => match tools {
                         Some(Ok(Outcome::Manage)) => {
                             host.show_web_route("/main/settings/textActions")
@@ -515,6 +586,29 @@ mod tests {
             .map(|(key, _)| key)
             .filter(|key| !key.is_empty())
             .collect()
+    }
+
+    #[test]
+    fn macos_return_menu_favorites_keep_copy_first_and_plain_text_conditional() {
+        for full_page in [true, false] {
+            let mut items = choices(Some(("Html", false)), full_page, false, None);
+            let original = items.clone();
+            add_return_actions(&mut items, None);
+            assert_eq!(items, original);
+            add_return_actions(&mut items, Some(Mode::WithPlainText));
+            assert_eq!(
+                (items[0].0, items[1].0, items[2].0),
+                ("copy-only", "paste-to", "paste-plain-to")
+            );
+            let mut image = choices(Some(("Image", false)), full_page, false, None);
+            add_return_actions(&mut image, Some(Mode::Original));
+            assert_eq!(image[1].0, "paste-to");
+            assert!(!image.iter().any(|row| row.0 == "paste-plain-to"));
+            let mut folder = choices(Some(("Text", true)), full_page, false, None);
+            let original = folder.clone();
+            add_return_actions(&mut folder, Some(Mode::WithPlainText));
+            assert_eq!(folder, original);
+        }
     }
 
     #[test]

@@ -43,6 +43,10 @@ mod image_ocr;
 #[path = "macos_item.rs"]
 mod macos_item;
 
+#[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+#[path = "macos_return_ui.rs"]
+pub(crate) mod macos_return_ui;
+
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 #[path = "macos_history_split.rs"]
 mod macos_history_split;
@@ -7458,6 +7462,10 @@ impl Render for ClipboardPreview {
                 })
             })
             .unwrap_or_default();
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let return_target = self.model.host().and_then(|host| crate::macos_return::destination(&host));
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let return_hint = return_target.as_ref().map(|target| self.macos_return_hint(target, window, cx));
         let element = div()
             .capture_any_mouse_down(cx.listener(|this, _, _, _| {
                 if !this.favorites_active {
@@ -7514,7 +7522,7 @@ impl Render for ClipboardPreview {
             // would steal it back when caption or page padding is clicked.
             .when(!self.favorites_active, |element| element.track_focus(&self.focus))
             .on_scroll_wheel(cx.listener(|this, _, _, _| this.cancel_native_hover()))
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key=="escape" && crate::favorite_drag::cancel_active(window,cx) {
                     this.native_suppress_click=Some(Instant::now()+Duration::from_millis(300));
                     cx.stop_propagation(); return;
@@ -7552,6 +7560,12 @@ impl Render for ClipboardPreview {
                         cx.stop_propagation();
                         return;
                     }
+                }
+                #[cfg(all(target_os = "macos", feature = "fusion"))]
+                if return_target.as_ref().is_some_and(|target| this.macos_return_key(event, target, window, cx)) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
                 }
                 if this.favorites_active {
                     return;
@@ -7735,7 +7749,10 @@ impl Render for ClipboardPreview {
             .relative()
             .children(wallpaper_layer)
             .children(wallpaper_tint)
-            .child(titlebar)
+            .child(titlebar);
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let element = element.children(return_hint);
+        let element = element
             .child(crate::favorite_drag::surface_events())
             .when(self.favorites_active, |element| {
                 element.children(self.favorites.clone())

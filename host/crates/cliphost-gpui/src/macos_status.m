@@ -9,6 +9,9 @@
 typedef void (*EaClipAction)(uint32_t action, uint64_t token, void *snapshot);
 extern void *eaclip_queue_snapshot(int32_t pid);
 extern void eaclip_queue_release(void *snapshot);
+extern bool ec_return_enable(bool enabled);
+extern uint64_t ec_return_capture(void);
+extern void ec_return_clear(void);
 enum { ECShow = 1, ECRegion, ECPin, ECAnnotate, ECManage, ECRecord, ECStop, ECQuit,
        ECMultiscreen, ECGallery, ECQuickSave, ECFavorites,
        ECQueueCopy, ECQueuePaste, ECQueueCancel, ECSettings, ECSearch };
@@ -22,6 +25,13 @@ static uint64_t ecToken, ecDown;
 static int32_t ecReceiver;
 static void *ecHeldTarget;
 static BOOL ecWorking;
+
+static void ecOpen(uint32_t action) {
+    uint64_t token = 0;
+    if (action == ECShow || action == ECFavorites) token = ec_return_capture();
+    else ec_return_clear();
+    ecSend(action, token, NULL);
+}
 
 // The status item owns the FIFO capability. Reuse its exact, single-step
 // callback if the optional quick shortcut began during an armed queue.
@@ -88,11 +98,11 @@ static OSStatus ecPressed(EventHandlerCallRef next, EventRef event, void *unused
         return noErr;
     }
     if (key.id == ECSearch && ecSearch) {
-        if (GetEventKind(event) == kEventHotKeyPressed) ecSend(ECSearch,0,NULL);
+        if (GetEventKind(event) == kEventHotKeyPressed) ecOpen(ECSearch);
         return noErr;
     }
     if (key.id < ECShow || key.id > ECPin || !ecKeys[key.id-1]) return eventNotHandledErr;
-    if (GetEventKind(event) == kEventHotKeyPressed) ecSend(key.id,0,0);
+    if (GetEventKind(event) == kEventHotKeyPressed) ecOpen(key.id);
     return noErr;
 }
 
@@ -145,7 +155,7 @@ static BOOL ecEnable(void) {
         uint64_t token = ecToken;
         void *target = sender.tag == ECQueuePaste ? eaclip_queue_snapshot(ecFront()) : NULL;
         ecSend((uint32_t)sender.tag,token,target);
-    } else ecSend((uint32_t)sender.tag,0,0);
+    } else ecOpen((uint32_t)sender.tag);
 }
 - (void)renderQueue {
     NSString *search = self.chinese ? @"搜索历史与收藏…" : @"Search History and Favorites…";
@@ -176,7 +186,21 @@ static BOOL ecEnable(void) {
     [self renderQueue];
 }
 - (void)quickCopy:(NSMenuItem *)sender {
+    ec_return_clear();
     ec_quick_copy();
+}
+- (void)toggleReturn:(NSMenuItem *)sender {
+    bool enabled = sender.state != NSControlStateValueOn;
+    if (ec_return_enable(enabled)) {
+        sender.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
+    } else {
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = self.chinese ? @"请允许辅助功能访问" : @"Allow Accessibility access";
+        alert.informativeText = self.chinese ?
+            @"请在系统设置中允许 EaClip 使用辅助功能，然后重新勾选此项。仍可正常复制。" :
+            @"Allow EaClip in System Settings → Privacy & Security → Accessibility, then choose this option again. Copy still works.";
+        [alert runModal];
+    }
 }
 - (void)toggleQuick:(NSMenuItem *)sender {
     bool enabled = sender.state != NSControlStateValueOn;
@@ -200,6 +224,12 @@ static BOOL ecEnable(void) {
     for (NSInteger tag = ECShow; tag <= ECQuit; tag++) {
         if (tag == ECRecord || tag == ECQuit) [menu addItem:NSMenuItem.separatorItem];
         if (tag == ECQuit) {
+            NSMenuItem *back = [menu addItemWithTitle:self.chinese ?
+                @"本次启用列表回贴    ⌘↩" : @"Enable Paste Back from Lists for This Session    ⌘↩"
+                action:@selector(toggleReturn:) keyEquivalent:@""];
+            back.target = self;
+            back.toolTip = self.chinese ? @"从其他应用打开历史或收藏，选中后按 ⌘↩ 粘贴到原输入框。" :
+                @"Open History or Favorites from another app. Select an item and press ⌘↩ to paste back.";
             NSMenuItem *quickKey = [menu addItemWithTitle:self.chinese ?
                 @"本次启用便捷粘贴    ⌥`" : @"Enable Quick Paste for This Session    ⌥`"
                 action:@selector(toggleQuick:) keyEquivalent:@""];
@@ -275,6 +305,7 @@ bool eaclip_macos_queue_available(void) {
 
 void eaclip_macos_queue_sync(uint64_t token,uint32_t next,uint32_t total,bool busy) {
     if (!NSThread.isMainThread || !ecStatus) return;
+    if (token) ec_return_clear();
     if (ecToken != token || busy) ecClearHeld();
     ecToken = token;
     ecWorking = busy;
