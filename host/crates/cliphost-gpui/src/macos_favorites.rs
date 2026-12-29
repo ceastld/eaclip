@@ -71,7 +71,10 @@ fn choices(row: Option<(&str, bool)>, full_page: bool, undo: bool) -> Vec<Choice
                 if image {
                     entries.push(("annotate", tr("标注图片…", "Annotate Image…")));
                     entries.push(("adjust", tr("调整大小与格式…", "Resize and Convert…")));
-                    entries.push(("inspect", tr("查看大图、取色与测量…", "Inspect, Pick Color and Measure…")));
+                    entries.push((
+                        "inspect",
+                        tr("查看大图、取色与测量…", "Inspect, Pick Color and Measure…"),
+                    ));
                     entries.push(("split", tr("分割图片…", "Split Image…")));
                     entries.push(("pdf", tr("转为 PDF…", "Export as PDF…")));
                     entries.push((
@@ -94,6 +97,10 @@ fn choices(row: Option<(&str, bool)>, full_page: bool, undo: bool) -> Vec<Choice
         ]);
     } else if full_page {
         entries.extend([
+            (
+                "add-clipboard-text",
+                tr("从剪贴板收藏文字…", "Save Clipboard Text…"),
+            ),
             ("add-text", tr("添加文本…", "Add Text…")),
             (
                 "add-batch-text",
@@ -113,6 +120,35 @@ fn choices(row: Option<(&str, bool)>, full_page: bool, undo: bool) -> Vec<Choice
         entries.extend([SEPARATOR, ("undo-drag", tr("撤销拖拽", "Undo Drag"))]);
     }
     entries
+}
+
+fn clipboard_text_requested(key: Option<&str>, id: &str, full_page: bool) -> bool {
+    full_page && id.is_empty() && key == Some("add-clipboard-text")
+}
+
+// Same UTF-16 ceiling as clipboard history, including projected HTML/RTF.
+// Never trim or truncate the user's draft, and never echo it in errors.
+fn clipboard_draft(text: Option<String>) -> Result<String, &'static str> {
+    const LIMIT: usize = 100 * 1024;
+    let Some(text) = text.filter(|s| !s.trim().is_empty() && !s.contains('\0')) else {
+        return Err(tr(
+            "没有可用文字。剪贴板内容可能受保护或无法读取。",
+            "No usable text. Clipboard content may be protected or unavailable.",
+        ));
+    };
+    if text.encode_utf16().take(LIMIT + 1).count() > LIMIT {
+        return Err(tr(
+            "文字过长，请先选取较短的内容。",
+            "Text is too long. Copy a shorter selection.",
+        ));
+    }
+    if crate::sensitive_text::contains_sensitive_text(&text) {
+        return Err(tr(
+            "文字可能包含密码或密钥，未自动填入。请核对后使用“添加文本”。",
+            "This may contain a password or key. Review it before using Add Text.",
+        ));
+    }
+    Ok(text)
 }
 
 fn picked_paths(reply: Value, folder: bool) -> Result<Vec<String>, String> {
@@ -227,6 +263,32 @@ impl NativeFavoritesView {
         let choice = popup(&labels);
         cx.spawn(async move |this, cx| {
             let key = choice.await.and_then(|i| items.get(i)).map(|entry| entry.0);
+            // Menu construction and dismissal must never inspect the pasteboard.
+            // Retain the same ticket through AppKit access and text conversion.
+            let draft = if clipboard_text_requested(key, &id, scope.full_page) {
+                let reader = this
+                    .update(cx, |this, cx| {
+                        if !host.native_context_menu_is_current(lease)
+                            || !host.is_native_clipboard_action_current(&ticket)
+                            || this.macos_menu_scope(&id, cx).as_ref() != Some(&scope)
+                        {
+                            return None;
+                        }
+                        crate::editor::rich_editor::macos_favorite_text_reader()
+                    })
+                    .ok()
+                    .flatten();
+                Some(match reader {
+                    Some(read) => {
+                        cx.background_executor()
+                            .spawn(async move { clipboard_draft(read()) })
+                            .await
+                    }
+                    None => clipboard_draft(None),
+                })
+            } else {
+                None
+            };
             // Keep the same owner through the native panel. Losing the list
             // while it is open invalidates the selection even after A → B → A.
             let picked = if matches!(key, Some("add-files" | "add-directories")) {
@@ -279,6 +341,15 @@ impl NativeFavoritesView {
                     return;
                 }
                 match key {
+                    "add-clipboard-text" => match draft {
+                        Some(Ok(text)) => cx.emit(FavoritesEvent::MacClipboardText {
+                            folder: scope.folder.unwrap_or_default(),
+                            text,
+                            ticket,
+                        }),
+                        Some(Err(message)) => this.error = Some(message.into()),
+                        None => {}
+                    },
                     "pin" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::Pin)),
                     "annotate" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::Annotate)),
                     "adjust" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::Adjust)),
@@ -348,6 +419,7 @@ mod tests {
         assert_eq!(
             keys(None, true),
             [
+                "add-clipboard-text",
                 "add-text",
                 "add-batch-text",
                 "add-files",
@@ -356,7 +428,45 @@ mod tests {
             ]
         );
         assert!(keys(None, false).is_empty());
+        assert!(!clipboard_text_requested(None, "", true));
+        assert!(!clipboard_text_requested(
+            Some("add-clipboard-text"),
+            "row",
+            true
+        ));
+        assert!(!clipboard_text_requested(
+            Some("add-clipboard-text"),
+            "",
+            false
+        ));
+        for key in keys(None, true) {
+            assert_eq!(
+                clipboard_text_requested(Some(key), "", true),
+                key == "add-clipboard-text"
+            );
+        }
         assert_eq!(choices(None, true, true).last().unwrap().0, "undo-drag");
+    }
+
+    #[test]
+    fn macos_favorites_clipboard_text_is_bounded_private_and_not_truncated() {
+        const LIMIT: usize = 100 * 1024;
+        let sample = "  第一行\n第二行 🖊  ".to_owned();
+        assert_eq!(clipboard_draft(Some(sample.clone())).unwrap(), sample);
+        assert!(clipboard_draft(None).is_err());
+        for value in [
+            "",
+            " \r\n ",
+            "x\0y",
+            "正文\n密码：abc123",
+            "token=example1234",
+        ] {
+            assert!(clipboard_draft(Some(value.into())).is_err());
+        }
+        let limit = "🖊".repeat(LIMIT / 2);
+        assert!(clipboard_draft(Some(limit.clone())).is_ok());
+        assert!(clipboard_draft(Some(format!("{limit}x"))).is_err());
+        assert!(crate::editor::rich_editor::macos_favorite_text_reader().is_none());
     }
 
     #[test]
@@ -377,8 +487,18 @@ mod tests {
         let image = keys(Some(("Image", false)), true);
         assert_eq!(
             &image[..10],
-            &["copy-only", "copy-as-gif", "pin", "annotate", "adjust", "inspect", "split",
-              "pdf", "ocr", "reveal-file"]
+            &[
+                "copy-only",
+                "copy-as-gif",
+                "pin",
+                "annotate",
+                "adjust",
+                "inspect",
+                "split",
+                "pdf",
+                "ocr",
+                "reveal-file"
+            ]
         );
         assert_eq!(&image[10..], &management);
         assert!(!keys(Some(("Image", false)), false).contains(&"ocr"));

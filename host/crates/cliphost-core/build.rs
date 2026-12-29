@@ -8,12 +8,13 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=src/macos_clipboard.m");
         println!("cargo:rerun-if-changed=src/macos_clipboard_write.m");
+        println!("cargo:rerun-if-changed=src/macos_clipboard_target.m");
         cc::Build::new()
-            .files(["src/macos_clipboard.m", "src/macos_clipboard_write.m"])
+            .files(["src/macos_clipboard.m", "src/macos_clipboard_write.m", "src/macos_clipboard_target.m"])
             .flag("-fobjc-arc")
             .flag("-fblocks")
             .compile("eaclip_macos_clipboard");
-        for framework in ["AppKit", "Foundation", "ImageIO", "CoreGraphics"] {
+        for framework in ["AppKit", "Foundation", "ImageIO", "CoreGraphics", "ApplicationServices"] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
         println!("cargo:rustc-link-lib=objc");

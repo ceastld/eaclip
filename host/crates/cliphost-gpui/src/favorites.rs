@@ -119,6 +119,12 @@ pub enum FavoritesEvent {
     /// The root opens the same shared list appearance/settings UI as history.
     OpenListSettings,
     AddTextInFolder(String),
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    MacClipboardText {
+        folder: String,
+        text: String,
+        ticket: cliphost_core::host::NativeClipboardActionRequest,
+    },
     OpenSettings,
     SwitchPrimaryTab,
 }

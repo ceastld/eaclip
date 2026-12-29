@@ -3,6 +3,45 @@
 use super::*;
 
 #[test]
+fn macos_history_digits_copy_only_the_first_ten_ready_rows_without_repeat() {
+    let active = MacDigitCopy {
+        enabled: true, history_focused: true, editing: false,
+        searching: false, blocked: false, rows: 25,
+    };
+    let plain = gpui::Modifiers::default();
+    assert!(active.inactive_reason().is_none());
+    for (index, digit) in "1234567890".chars().enumerate() {
+        let key = digit.to_string();
+        assert_eq!(active.index(&key, &plain, false), Some(index));
+        assert_eq!(active.index(&key, &plain, true), None);
+        assert_eq!(MacDigitCopy { rows: index, ..active }.index(&key, &plain, false), None);
+    }
+    for key in ["", "10", "１", "space", "a", "-"] {
+        assert_eq!(active.index(key, &plain, false), None);
+    }
+    for modifiers in [
+        gpui::Modifiers { platform: true, ..plain },
+        gpui::Modifiers { alt: true, ..plain },
+        gpui::Modifiers { control: true, ..plain },
+        gpui::Modifiers { shift: true, ..plain },
+        gpui::Modifiers { function: true, ..plain },
+    ] {
+        assert_eq!(active.index("2", &modifiers, false), None);
+    }
+    for paused in [
+        MacDigitCopy { enabled: false, ..active },
+        MacDigitCopy { history_focused: false, ..active },
+        MacDigitCopy { editing: true, ..active },
+        MacDigitCopy { searching: true, ..active },
+        MacDigitCopy { blocked: true, ..active },
+        MacDigitCopy { rows: 0, ..active },
+    ] {
+        assert!(paused.inactive_reason().is_some());
+        assert_eq!(paused.index("1", &plain, false), None);
+    }
+}
+
+#[test]
 fn list_shortcuts_and_multi_selection_use_the_platform_modifier() {
     let command = gpui::Modifiers { platform: true, ..Default::default() };
     let control = gpui::Modifiers { control: true, ..Default::default() };

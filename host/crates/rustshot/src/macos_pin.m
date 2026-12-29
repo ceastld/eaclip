@@ -1,4 +1,4 @@
-// Session-only pins. The manager owns every panel, including hidden and
+// Pins live in memory by default. The manager owns every panel, including hidden and
 // click-through panels. AppKit objects never cross the image decoding queue.
 #import <AppKit/AppKit.h>
 #import <ImageIO/ImageIO.h>
@@ -12,7 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-extern int rustshot_macos_edit_image(const uint8_t *bytes, size_t length);
+extern int rustshot_macos_edit_pin(CGImageRef pixels, NSString *(^apply)(CGImageRef, NSData *));
 extern void rustshot_gallery_saved(NSURL *);
 
 // Keep in sync with PinError and check() in macos_pin.rs.
@@ -316,6 +316,8 @@ static RSPinShelf *shelf(void) {
 @property(nonatomic, copy) NSData *png;
 @property(nonatomic, copy) NSString *text;
 @property(nonatomic, copy) NSString *preview;
+@property(nonatomic, weak) NSImageView *managerImage;
+@property(nonatomic, weak) NSTextField *managerTitle;
 @property(nonatomic) NSUInteger cost;
 @property(nonatomic) NSSize natural;
 @property(nonatomic) CGFloat zoom;
@@ -328,12 +330,14 @@ static RSPinShelf *shelf(void) {
 @property(nonatomic, copy) NSString *previousText;
 - (void)transform:(RSPinOperation)op crop:(CGRect)crop;
 - (void)setPlainText:(NSString *)text;
+- (void)refit;
 - (void)copyHex:(NSString *)hex;
 - (void)placeAt:(NSPoint)center screen:(NSScreen *)screen zoom:(CGFloat)zoom;
 - (void)zoomBy:(CGFloat)ratio;
 - (void)recover:(id)sender;
 - (void)copyContent:(id)sender;
 - (void)toggleVisible:(id)sender;
+- (void)concealManagerPreview;
 - (void)closePin:(id)sender;
 - (NSMenu *)pinMenu;
 @end
@@ -367,6 +371,7 @@ static NSDictionary *textStyle(CGFloat size) {
 - (BOOL)acceptsFirstResponder { return ((RSPinPanel *)self.window).picture != nil; }
 - (BOOL)needsPanelToBecomeKey { return self.acceptsFirstResponder; }
 - (void)selectTool:(RSPinOperation)tool {
+    BOOL leavingReview = self.reading.reviewing;
     [self.readingRequest cancel];
     self.readingRequest = nil;
     self.reading = nil;
@@ -374,6 +379,7 @@ static NSDictionary *textStyle(CGFloat size) {
     self.draggingCrop = NO;
     self.sample = nil;
     self.window.acceptsMouseMovedEvents = tool == RSPick || tool == RSReadText;
+    if (leavingReview) [shelf() refresh];
     [self.window invalidateCursorRectsForView:self];
     self.needsDisplay = YES;
 }
@@ -437,6 +443,10 @@ static NSDictionary *textStyle(CGFloat size) {
 - (void)reviewPrivate:(id)sender {
     if (((RSPinPanel *)self.window).locked) return;
     [self.reading beginReview];
+    if (self.reading.reviewing) {
+        [(RSPinPanel *)self.window concealManagerPreview];
+        [shelf() refresh];
+    }
     [self.window invalidateCursorRectsForView:self];
     self.needsDisplay = YES;
 }
@@ -452,6 +462,7 @@ static NSDictionary *textStyle(CGFloat size) {
 - (void)exitReading:(id)sender {
     if (self.reading.reviewing) {
         [self.reading endReview];
+        [shelf() refresh];
         [self.window invalidateCursorRectsForView:self];
         self.needsDisplay = YES;
     } else [self selectTool:RSNone];
@@ -742,10 +753,75 @@ static BOOL validPinText(NSString *text) {
         [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length;
 }
 
+// Each committed transform installs a fresh NSImage, including Undo/Redo.
+// An editor launch holds weak identities only, so closing a pin retires its
+// destination and a later content change cannot be overwritten by the editor.
+static NSString *pinApplyProblem(NSArray *pins, id pin, id expected, id current,
+                                 BOOL busy, BOOL restricted, BOOL activeTool) {
+    if (!pin || [pins indexOfObjectIdenticalTo:pin] == NSNotFound)
+        return label(@"原贴图已关闭，请另存副本或创建新贴图。",
+                     @"The original pin was closed. Save a copy or create a new pin.");
+    if (!expected || expected != current)
+        return label(@"原贴图已更改，无法覆盖。请另存副本或重新打开标注。",
+                     @"The original pin changed. Save a copy or reopen the editor.");
+    if (restricted || activeTool)
+        return label(@"请先显示并解锁原贴图，完成打码并退出贴图工具。",
+                     @"Show and unlock the pin, finish redaction and exit pin tools first.");
+    if (busy) return label(@"贴图正在处理中，请稍后重试。",@"Pins are busy. Try again shortly.");
+    return nil;
+}
+
+static NSString *pinCheckTarget(RSPinPanel *pin, NSImage *expected) {
+    RSPinShelf *owner = shelf();
+    RSPinCanvas *canvas = (RSPinCanvas *)pin.contentView;
+    return pinApplyProblem(owner.pins,pin,expected,pin.picture,
+        owner.confirming || owner.pending || owner.batchActive || pendingPinEdits ||
+            owner.manager.attachedSheet || pin.working || pin.attachedSheet,
+        !pin.visible || pin.locked || pin.redacting || canvas.reading.reviewing,
+        canvas.tool != RSNone || canvas.readingRequest != nil || canvas.reading != nil);
+}
+
+// Charge the replacement and exactly one compressed undo slot. The same
+// bounds as decodeBounded keep the new pixels eligible for a later Redo.
+static NSUInteger pinReplacementCost(CGImageRef image, NSUInteger encoded, NSUInteger previous) {
+    if (!image || !encoded || encoded > MaxEncoded || !previous || previous > MaxEncoded) return 0;
+    size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image), stride = CGImageGetBytesPerRow(image);
+    if (!w || !h || w > 32768 || h > 32768 || w > MaxPixels/h ||
+        !stride || stride > (MaxResident-encoded-previous)/h) return 0;
+    return h*stride + encoded + previous;
+}
+
+@interface RSPinRasterChange : NSObject
+@property(nonatomic,copy) NSData *png, *previousPNG;
+@property(nonatomic) NSUInteger cost;
+@property(nonatomic) BOOL redo;
+@end
+@implementation RSPinRasterChange
+@end
+
+static RSPinRasterChange *pinRasterChange(CGImageRef image, NSData *png, NSData *original,
+                                         BOOL undo, BOOL wasRedo, NSUInteger budget) {
+    NSUInteger cost = pinReplacementCost(image,png.length,original.length);
+    if (!cost || cost > budget) return nil;
+    RSPinRasterChange *change = [RSPinRasterChange new];
+    change.cost = cost;
+    change.png = png;
+    change.previousPNG = original;
+    change.redo = undo && !wasRedo;
+    return change;
+}
+
 @implementation RSPinPanel
 - (BOOL)canBecomeKeyWindow { return self.picture != nil && !self.ignoresMouseEvents; }
 - (BOOL)canBecomeMainWindow { return NO; }
+- (void)concealManagerPreview {
+    // Clear the live controls immediately. The next renderList is coalesced
+    // on the main queue and may run after a snapshot dialog opens.
+    self.managerImage.image = nil;
+    self.managerTitle.stringValue = @"•••";
+}
 - (void)orderOut:(id)sender {
+    [self concealManagerPreview];
     if ([self.contentView isKindOfClass:RSPinCanvas.class]) {
         [(RSPinCanvas *)self.contentView selectTool:RSNone];
     }
@@ -840,8 +916,42 @@ static BOOL validPinText(NSString *text) {
     } @catch (NSException *exception) {}
     [shelf() report:label(@"未能复制贴图。", @"Could not copy this pin.")];
 }
+- (NSString *)replaceRaster:(CGImageRef)image png:(NSData *)png undo:(BOOL)undo {
+    RSPinRasterChange *change = pinRasterChange(image,png,self.png,undo,self.redo,MaxResident);
+    if (!change || ![shelf() canReplace:self cost:change.cost])
+        return label(@"图片太大，请缩小选区或关闭其他贴图。",@"Reduce the selection or close other pins.");
+    NSSize size = NSMakeSize(CGImageGetWidth(image),CGImageGetHeight(image));
+    NSImage *picture = [[NSImage alloc] initWithCGImage:image size:size];
+    if (!picture) return label(@"无法处理图片。",@"Could not process this image.");
+    CGFloat scale = self.natural.width/self.picture.size.width;
+    self.previousPNG = change.previousPNG;
+    self.png = change.png;
+    self.picture = picture;
+    self.natural = NSMakeSize(size.width*scale,size.height*scale);
+    self.cost = change.cost;
+    self.redo = change.redo;
+    [self refit];
+    return nil;
+}
 - (void)editImage:(id)sender {
-    if (!self.png || rustshot_macos_edit_image(self.png.bytes, self.png.length))
+    NSString *problem = pinCheckTarget(self,self.picture);
+    if (problem) { [shelf() report:problem]; return; }
+    __weak RSPinPanel *owner = self;
+    __weak NSImage *revision = self.picture;
+    CGImageRef source = [self.picture CGImageForProposedRect:NULL context:nil hints:nil];
+    if (!source || !self.png || rustshot_macos_edit_pin(source,^NSString *(CGImageRef image, NSData *png) {
+        RSPinPanel *pin = owner;
+        NSString *failure = pinCheckTarget(pin,revision);
+        if (failure) return failure;
+        pin.working = YES;
+        @try {
+            [(RSPinCanvas *)pin.contentView selectTool:RSNone];
+            return [pin replaceRaster:image png:png undo:NO];
+        } @finally {
+            pin.working = NO;
+            [shelf() refresh];
+        }
+    }))
         [shelf() report:label(@"未能打开标注窗口。", @"Could not open the annotation editor.")];
 }
 - (void)quickSave:(id)sender {
@@ -1014,23 +1124,8 @@ static BOOL validPinText(NSString *text) {
                     [shelf() report:label(@"无法处理图片。", @"Could not process this image.")];
                     return;
                 }
-                NSUInteger cost = CGImageGetBytesPerRow(image) * CGImageGetHeight(image) +
-                                  png.length + pin.png.length;
-                if (![shelf() canReplace:pin cost:cost]) {
-                    [shelf() report:label(@"图片太大，请先关闭其他贴图。", @"Image too large. Close other pins first.")];
-                    return;
-                }
-                NSSize size = NSMakeSize(CGImageGetWidth(image), CGImageGetHeight(image));
-                NSImage *picture = [[NSImage alloc] initWithCGImage:image size:size];
-                if (!picture) return;
-                CGFloat scale = pin.natural.width / pin.picture.size.width;
-                pin.previousPNG = pin.png;
-                pin.png = png;
-                pin.picture = picture;
-                pin.natural = NSMakeSize(size.width * scale, size.height * scale);
-                pin.cost = cost;
-                pin.redo = undo && !pin.redo;
-                [pin refit];
+                NSString *failure = [pin replaceRaster:image png:png undo:(undo != nil)];
+                if (failure) [shelf() report:failure];
             });
         }
     });
@@ -1059,7 +1154,8 @@ static BOOL validPinText(NSString *text) {
     if (self.png) {
         menuAction(menu, label(@"识别并选取文字…  E", @"Select Text in Image…  E"), canvas,
                    @selector(readText:)).enabled = !self.working;
-        menuAction(menu, label(@"标注图片…", @"Annotate Image…"), self, @selector(editImage:)).enabled = !self.working;
+        menuAction(menu, label(@"标注图片…", @"Annotate Image…"), self, @selector(editImage:)).enabled =
+            !self.locked && !self.working && !self.redacting && canvas.tool == RSNone;
         NSMenuItem *crop = menuAction(menu, label(@"拖动裁剪…", @"Drag to Crop…"), self, @selector(operate:));
         crop.tag = RSCrop;
         crop.enabled = !self.working && !self.locked;
@@ -1136,6 +1232,18 @@ static void button(NSView *parent, NSRect frame, NSString *title, id target, SEL
     NSButton *button = [NSButton buttonWithTitle:title target:target action:action];
     button.frame = frame;
     [parent addSubview:button];
+}
+
+// Opening the manager (including a snapshot notice) must not reveal content
+// hidden by the user or a pre-redaction thumbnail during privacy review.
+static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, NSSize size,
+                                NSString *preview, BOOL *showImage) {
+    *showImage = visible && !privateReview && picture;
+    if (!visible || privateReview)
+        return picture ? label(@"图片贴图",@"Image pin") : label(@"文字贴图",@"Text pin");
+    if (picture) return [NSString stringWithFormat:@"%@  %.0f × %.0f",
+        label(@"图片",@"Image"),size.width,size.height];
+    return [preview stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
 }
 
 @implementation RSPinShelf
@@ -1237,20 +1345,22 @@ static void button(NSView *parent, NSRect frame, NSString *title, id target, SEL
     }
     CGFloat y = 0;
     for (RSPinPanel *pin in self.pins.reverseObjectEnumerator) {
-        if (pin.redacting) {
+        BOOL privateReview = pin.redacting || ((RSPinCanvas *)pin.contentView).reading.reviewing;
+        BOOL showImage = NO;
+        NSString *title = managerPreview(pin.visible,privateReview,pin.picture != nil,
+                                         pin.picture.size,pin.preview,&showImage);
+        if (!pin.visible || privateReview) {
             caption(doc, NSMakeRect(22, y + 14, 38, 32), @"•••", 16);
-        } else if (pin.picture) {
+        } else if (showImage) {
             NSImageView *thumb = [NSImageView imageViewWithImage:pin.picture];
+            pin.managerImage = thumb;
             thumb.frame = NSMakeRect(16, y + 8, 46, 46);
             thumb.imageScaling = NSImageScaleProportionallyUpOrDown;
             [doc addSubview:thumb];
         } else {
             caption(doc, NSMakeRect(22, y + 14, 38, 32), @"Aa", 21).textColor = NSColor.secondaryLabelColor;
         }
-        NSString *title = pin.picture ? [NSString stringWithFormat:@"%@  %.0f × %.0f",
-            label(@"图片", @"Image"), pin.picture.size.width, pin.picture.size.height] :
-            [pin.preview stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
-        caption(doc, NSMakeRect(74, y + 12, 188, 19), title, 13);
+        pin.managerTitle = caption(doc, NSMakeRect(74, y + 12, 188, 19), title, 13);
         NSMutableArray<NSString *> *status = [NSMutableArray array];
         if (pin.pinGroup) [status addObject:groupTitle(pin.pinGroup)];
         if (pin.working) [status addObject:label(@"处理中", @"Working")];
@@ -1519,6 +1629,8 @@ static void button(NSView *parent, NSRect frame, NSString *title, id target, SEL
 }
 @end
 
+#import "macos_pin_session.h"
+
 int rustshot_macos_pin_png(const uint8_t *bytes, size_t length) {
     if (![NSThread isMainThread]) return PinMainThread;
     if (!bytes || length < 8 || memcmp(bytes, "\x89PNG\r\n\x1a\n", 8)) return PinInvalid;
@@ -1643,7 +1755,7 @@ int rustshot_macos_pin_command(int command) {
 @end
 
 typedef void (*PinMenuReply)(void *, int);
-bool rustshot_macos_pin_menu(uint32_t actions, void *context, PinMenuReply reply) {
+bool rustshot_macos_pin_menu(uint32_t actions, uint32_t submenu, void *context, PinMenuReply reply) {
     if (![NSThread isMainThread] || !reply) return false;
     @autoreleasepool {
         NSPoint point = NSEvent.mouseLocation;
@@ -1654,30 +1766,27 @@ bool rustshot_macos_pin_menu(uint32_t actions, void *context, PinMenuReply reply
                 NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
                 // Only the selected action flags cross the boundary. No row
                 // contents or file paths are exposed to AppKit for the menu.
+                NSMenu *tools = [[NSMenu alloc] initWithTitle:label(@"图片工具", @"Image Tools")];
                 void (^add)(uint32_t, NSString *, NSString *) = ^(uint32_t tag, NSString *zh, NSString *en) {
                     if (actions & tag)
-                        menuAction(menu, label(zh, en), choice, @selector(selectItem:)).tag = tag;
+                        menuAction((submenu & tag) ? tools : menu, label(zh, en), choice, @selector(selectItem:)).tag = tag;
                 };
                 add(1, @"复制", @"Copy");
                 add(8, @"复制为纯文本", @"Copy as Plain Text");
                 add(16, @"按选择顺序倒序复制", @"Copy in Reverse Selection Order");
+                add(33554432, @"连续粘贴…", @"Paste Queue…");
                 add(2, @"贴到屏幕", @"Pin to Screen");
                 add(32768, @"多图贴到屏幕", @"Pin Selected Images");
                 add(4, @"标注图片…", @"Annotate Image…");
                 add(1048576, @"调整大小与格式…", @"Resize and Convert…");
                 add(4194304, @"对比图片…", @"Compare Images…");
                 add(65536, @"拼图与 GIF…", @"Combine Images or Create GIF…");
-                NSMenu *tools = [[NSMenu alloc] initWithTitle:label(@"图片工具", @"Image Tools")];
-                void (^tool)(uint32_t, NSString *, NSString *) = ^(uint32_t tag, NSString *zh, NSString *en) {
-                    if (actions & tag)
-                        menuAction(tools, label(zh, en), choice, @selector(selectItem:)).tag = tag;
-                };
-                tool(2097152, @"查看大图、取色与测量…", @"Inspect, Pick Color and Measure…");
-                tool(8388608, @"分割图片…", @"Split Image…");
-                tool(2048, @"识别文字并收藏…", @"Recognize Text and Save to Favorites…");
-                tool(262144, @"复制为 GIF", @"Copy as GIF");
-                tool(524288, @"转为 PDF…", @"Export as PDF…");
-                tool(16777216, @"批量导出…", @"Batch Export…");
+                add(2097152, @"查看大图、取色与测量…", @"Inspect, Pick Color and Measure…");
+                add(8388608, @"分割图片…", @"Split Image…");
+                add(2048, @"识别文字并收藏…", @"Recognize Text and Save to Favorites…");
+                add(262144, @"复制为 GIF", @"Copy as GIF");
+                add(524288, @"转为 PDF…", @"Export as PDF…");
+                add(16777216, @"批量导出…", @"Batch Export…");
                 if (tools.numberOfItems)
                     [menu addItemWithTitle:tools.title action:NULL keyEquivalent:@""].submenu = tools;
                 add(131072, @"在 Finder 中显示", @"Show in Finder");
@@ -1858,6 +1967,77 @@ bool rustshot_macos_pin_test_redacted_png(void) {
                 const uint8_t black[4] = {0,0,0,255};
                 if (memcmp(out+4*i,covered ? black : pixels+4*i,4)) return false;
             }
+        }
+        return true;
+    }
+}
+
+extern NSData *rustshot_macos_editor_pin_fixture(CGImageRef source);
+int rustshot_macos_pin_test_apply(void) {
+    @autoreleasepool {
+        // Identity checks do not require creating NSWindows or accessing the
+        // live shelf. Even a content-identical replacement has a new identity.
+        NSObject *pin = [NSObject new], *image = [NSObject new];
+        NSArray *pins = @[pin];
+        if (pinApplyProblem(pins,pin,image,image,NO,NO,NO)) return 1;
+        if (!pinApplyProblem(@[],pin,image,image,NO,NO,NO) ||
+            !pinApplyProblem(pins,nil,image,image,NO,NO,NO) ||
+            !pinApplyProblem(pins,pin,image,[NSObject new],NO,NO,NO) ||
+            !pinApplyProblem(pins,pin,nil,nil,NO,NO,NO)) return 2;
+        if (!pinApplyProblem(pins,pin,image,image,YES,NO,NO) ||
+            !pinApplyProblem(pins,pin,image,image,NO,YES,NO) ||
+            !pinApplyProblem(pins,pin,image,image,NO,NO,YES)) return 3;
+        CGContextRef ctx = pinBitmap(8,8,NULL);
+        if (!ctx) return 4;
+        CGContextSetRGBFillColor(ctx,1,0,0,1);
+        CGContextFillRect(ctx,CGRectMake(0,0,8,8));
+        CGImageRef source = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+        if (!source) return 5;
+        @try {
+            NSData *old = pngData(source);
+            NSData *annotated = rustshot_macos_editor_pin_fixture(source);
+            if (!old || !annotated || [old isEqualToData:annotated]) return 6;
+            RSPinRasterChange *state = nil;
+            for (int i=0; i<3; ++i) {
+                NSData *next = i ? state.previousPNG : annotated;
+                NSData *prior = i ? state.png : old;
+                NSData *png = nil;
+                CGImageRef frame = decodeBounded(next,NO,&png,MaxResident);
+                if (!frame) return 7;
+                @try {
+                    size_t side = i == 1 ? 8 : 6;
+                    if (CGImageGetWidth(frame) != side || CGImageGetHeight(frame) != side ||
+                        ![pinHex(frame,1,1) isEqual:(i == 1 ? @"#FF0000" : @"#000000")] ||
+                        ![pinHex(frame,5,5) isEqual:@"#FF0000"]) return 8+i;
+                    NSUInteger cost = CGImageGetBytesPerRow(frame)*side + next.length + prior.length;
+                    if (pinRasterChange(frame,png,prior,NO,NO,cost-1) ||
+                        pinReplacementCost(frame,MaxEncoded+1,prior.length)) return 11;
+                    state = pinRasterChange(frame,png,prior,i != 0,i == 0 || state.redo,cost);
+                    if (!state || state.cost != cost || state.redo != (i == 1) ||
+                        ![state.previousPNG isEqualToData:prior] || ![state.png isEqualToData:next]) return 12+i;
+                } @finally { CGImageRelease(frame); }
+            }
+            return 0;
+        } @catch (NSException *error) { return 15; }
+        @finally { CGImageRelease(source); }
+    }
+}
+
+bool rustshot_macos_pin_test_manager_preview(void) {
+    @autoreleasepool {
+        NSString *privateText = @"sample-private\nsecond-line";
+        NSSize size = NSMakeSize(1234,567);
+        BOOL image = YES;
+        for (int flags=0; flags<4; ++flags) {
+            BOOL visible = (flags & 1) != 0, review = (flags & 2) != 0;
+            BOOL allowed = visible && !review;
+            NSString *title = managerPreview(visible,review,YES,size,privateText,&image);
+            if (image != allowed || [title containsString:@"1234"] != allowed ||
+                [title containsString:@"sample-private"]) return false;
+            title = managerPreview(visible,review,NO,NSZeroSize,privateText,&image);
+            if (image || !title.length || [title containsString:@"sample-private"] != allowed ||
+                [title containsString:@"second-line"] != allowed || [title containsString:@"\n"]) return false;
         }
         return true;
     }

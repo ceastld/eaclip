@@ -99,6 +99,20 @@ fn prepare(build: impl FnOnce() -> Result<Vec<Item>, String>) -> Result<Prepared
     prepare_on_board(Board::new(), build)
 }
 
+/// Queue cancellation watches only changeCount, even when history capture
+/// is paused. No pasteboard items are read and no monitor session is started.
+pub(crate) fn fifo_version() -> Option<i64> {
+    if cfg!(test) || clipboard::is_headless() || crate::NATIVE_ACCEPTANCE_BUILD ||
+        std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() == Ok("1") {
+        return None;
+    }
+    Board::new().version().ok()
+}
+
+pub(crate) fn prepare_fifo_image(bytes: Vec<u8>) -> Result<PreparedClipboard,String> {
+    prepare(|| Ok(vec![image_bytes_item(bytes,false)?]))
+}
+
 fn prepare_on_board(
     board: Board,
     build: impl FnOnce() -> Result<Vec<Item>, String>,
@@ -368,6 +382,13 @@ pub(super) fn prepare_records(
 }
 
 impl Prepared {
+    pub(super) fn write_queue(&self, expected: i64, verify: impl Fn() -> Result<(),String>) -> Result<i64,String> {
+        if self.version != expected {
+            return Err("剪贴板已更新，连续粘贴已取消。".into());
+        }
+        self.publish(verify)
+    }
+
     pub(super) fn write(
         &self,
         expected_sequence: Option<u32>,
@@ -376,6 +397,10 @@ impl Prepared {
         if expected_sequence.is_some_and(|value| value == 0 || value != self.version as u32) {
             return Err("选区复制后剪贴板已变化，已取消本次文本回贴。".into());
         }
+        self.publish(verify).map(|_| ())
+    }
+
+    fn publish(&self, verify: impl Fn() -> Result<(),String>) -> Result<i64,String> {
         let parts: Vec<_> = self
             .items
             .iter()
@@ -402,7 +427,7 @@ impl Prepared {
             _ => {
                 #[cfg(not(test))]
                 clipboard::mark_macos_self_write(version);
-                Ok(())
+                Ok(version)
             }
         }
     }
@@ -436,6 +461,23 @@ mod tests {
         let mut record = ClipRecord::new_text(text, "fixture");
         record.kind = kind;
         record
+    }
+
+    #[test]
+    fn macos_fifo_private_board_follows_own_write_but_never_overwrites_a_new_copy() {
+        let mut prepared = isolated(vec![vec![(TEXT, b"first".to_vec())]]);
+        assert!(prepared.write_queue(prepared.version + (1i64 << 32), || Ok(())).is_err());
+        assert!(prepared.write_queue(prepared.version, || Err("cancelled".into())).is_err());
+        assert_eq!(prepared.board.version().unwrap(), prepared.version);
+        let first = prepared.write_queue(prepared.version, || Ok(())).unwrap();
+        assert_eq!(prepared.board.version().unwrap(), first);
+        expect(&prepared,0,TEXT,b"first");
+        prepared.version = first;
+        prepared.items[0][0].1 = b"external".to_vec();
+        prepared.write(None, || Ok(())).unwrap();
+        prepared.items[0][0].1 = b"second".to_vec();
+        assert!(prepared.write_queue(first, || Ok(())).is_err());
+        expect(&prepared,0,TEXT,b"external");
     }
 
     #[test]

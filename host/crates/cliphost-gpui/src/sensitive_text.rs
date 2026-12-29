@@ -38,6 +38,11 @@ static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
 
 static CANDIDATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[!-~]{6,}").unwrap());
 
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+pub(crate) fn contains_sensitive_text(text: &str) -> bool {
+    text.lines().any(|line| !sensitive_ranges(line).is_empty())
+}
+
 fn sensitive_ranges(line: &str) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     for captures in LABELED.captures_iter(line) {

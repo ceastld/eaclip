@@ -1,26 +1,82 @@
 // Created only by an interactive instance. Hot keys are optional per launch.
-// Register three discrete shortcuts, never a keyboard event tap.
+// The extra queue shortcut exists only during an armed session.
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
 #include <stdbool.h>
 
-typedef void (*EaClipAction)(uint32_t action);
+// A non-NULL snapshot is owned by the callback even if its queue is full.
+typedef void (*EaClipAction)(uint32_t action, uint64_t token, void *snapshot);
+extern void *eaclip_queue_snapshot(int32_t pid);
+extern void eaclip_queue_release(void *snapshot);
 enum { ECShow = 1, ECRegion, ECPin, ECAnnotate, ECManage, ECRecord, ECStop, ECQuit,
-       ECMultiscreen, ECGallery, ECQuickSave, ECFavorites };
+       ECMultiscreen, ECGallery, ECQuickSave, ECFavorites,
+       ECQueueCopy, ECQueuePaste, ECQueueCancel, ECSettings };
 static EaClipAction ecSend;
 static const OSType ecSignature = 0x4541434C; // EACL
 static EventHotKeyRef ecKeys[3];
 static EventHandlerRef ecHandler;
+static EventHotKeyRef ecNext;
+static uint64_t ecToken, ecDown;
+static int32_t ecReceiver;
+static void *ecHeldTarget;
+static BOOL ecWorking;
+
+static void ecClearHeld(void) {
+    ecDown = 0;
+    if (ecHeldTarget) eaclip_queue_release(ecHeldTarget);
+    ecHeldTarget = NULL;
+}
+
+static int32_t ecFront(void) {
+    NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (!app || app.terminated || app.processIdentifier == NSProcessInfo.processInfo.processIdentifier) return 0;
+    return app.processIdentifier;
+}
+
+static void ecQueueShortcut(void) {
+    if (ecNext && (!ecToken || !ecHandler)) {
+        UnregisterEventHotKey(ecNext);
+        ecNext = NULL;
+        ecClearHeld();
+    }
+    if (ecHandler && ecToken && !ecNext) {
+        EventHotKeyID key = {ecSignature, ECQueuePaste};
+        if (RegisterEventHotKey(kVK_ANSI_N, cmdKey | optionKey, key,
+            GetApplicationEventTarget(),0,&ecNext) != noErr) ecNext = NULL;
+    }
+}
 
 static OSStatus ecPressed(EventHandlerCallRef next, EventRef event, void *unused) {
     (void)next;
     (void)unused;
     EventHotKeyID key = {0};
     if (GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, NULL,
-                          sizeof(key), NULL, &key) != noErr || key.signature != ecSignature ||
-        key.id < ECShow || key.id > ECPin || !ecKeys[key.id-1] || !ecSend)
+                          sizeof(key), NULL, &key) != noErr || key.signature != ecSignature || !ecSend)
         return eventNotHandledErr;
-    ecSend(key.id);
+    if (key.id == ECQueuePaste && ecNext) {
+        if (GetEventKind(event) == kEventHotKeyPressed) {
+            if (!ecDown && !ecWorking) {
+                ecDown = ecToken;
+                ecReceiver = ecFront();
+                void *snapshot = eaclip_queue_snapshot(ecReceiver);
+                if (ecDown && ecDown == ecToken && !ecWorking) ecHeldTarget = snapshot;
+                else eaclip_queue_release(snapshot);
+            }
+        } else {
+            uint64_t held = ecDown;
+            BOOL active = held && held == ecToken && !ecWorking;
+            void *target = NULL;
+            if (active && ecReceiver == ecFront()) {
+                target = ecHeldTarget;
+                ecHeldTarget = NULL;
+            }
+            ecClearHeld();
+            if (active) ecSend(ECQueuePaste,held,target);
+        }
+        return noErr;
+    }
+    if (key.id < ECShow || key.id > ECPin || !ecKeys[key.id-1]) return eventNotHandledErr;
+    if (GetEventKind(event) == kEventHotKeyPressed) ecSend(key.id,0,0);
     return noErr;
 }
 
@@ -31,11 +87,12 @@ static void ecDisable(void) {
     }
     if (ecHandler) RemoveEventHandler(ecHandler);
     ecHandler = NULL;
+    ecQueueShortcut();
 }
 
 static BOOL ecEnable(void) {
-    EventTypeSpec type = {kEventClassKeyboard, kEventHotKeyPressed};
-    if (InstallApplicationEventHandler(ecPressed, 1, &type, NULL, &ecHandler) != noErr) return NO;
+    EventTypeSpec types[] = {{kEventClassKeyboard,kEventHotKeyPressed},{kEventClassKeyboard,kEventHotKeyReleased}};
+    if (InstallApplicationEventHandler(ecPressed, 2, types, NULL, &ecHandler) != noErr) return NO;
     UInt32 codes[] = {kVK_ANSI_V, kVK_ANSI_S, kVK_ANSI_P};
     for (int i = 0; i < 3; i++) {
         EventHotKeyID hotkey = {ecSignature, (UInt32)i+1};
@@ -45,17 +102,38 @@ static BOOL ecEnable(void) {
             return NO;
         }
     }
+    ecQueueShortcut();
     return YES;
 }
 
 @interface EaClipStatus : NSObject
 @property(strong) NSStatusItem *item;
 @property BOOL chinese;
+@property(strong) NSMenuItem *queueCopy, *queuePaste, *queueCancel, *queueSeparator;
+@property NSUInteger next, total;
 @end
 
 @implementation EaClipStatus
 - (void)performItem:(NSMenuItem *)sender {
-    if (ecSend) ecSend((uint32_t)sender.tag);
+    if (!ecSend) return;
+    if (sender.tag >= ECQueueCopy && sender.tag <= ECQueueCancel) {
+        if (!ecToken || (ecWorking && sender.tag != ECQueueCancel)) return;
+        uint64_t token = ecToken;
+        void *target = sender.tag == ECQueuePaste ? eaclip_queue_snapshot(ecFront()) : NULL;
+        ecSend((uint32_t)sender.tag,token,target);
+    } else ecSend((uint32_t)sender.tag,0,0);
+}
+- (void)renderQueue {
+    for (NSMenuItem *item in @[_queueCopy,_queuePaste,_queueCancel,_queueSeparator])
+        item.hidden = !ecToken;
+    _queueCopy.enabled = _queuePaste.enabled = !ecWorking;
+    NSString *progress = ecToken ? [NSString stringWithFormat:@"%lu/%lu",(unsigned long)_next,(unsigned long)_total] : @"";
+    NSString *label = self.chinese ? @"粘贴下一项" : @"Paste Next";
+    if (ecWorking) label = self.chinese ? @"正在处理…" : @"Working…";
+    _queuePaste.title = [NSString stringWithFormat:@"%@   %@%@",label,progress,ecNext ? @"   ⌥⌘N" : @""];
+    NSString *icon = self.item.button.image ? @"" : @"EaClip";
+    self.item.button.title = ecToken ? [icon stringByAppendingFormat:@" %@",progress] : icon;
+    self.item.button.imagePosition = self.item.button.image ? (ecToken ? NSImageLeft : NSImageOnly) : NSNoImage;
 }
 - (void)toggleKeys:(NSMenuItem *)sender {
     if (ecHandler) {
@@ -69,6 +147,7 @@ static BOOL ecEnable(void) {
         [alert runModal];
     }
     sender.state = ecHandler ? NSControlStateValueOn : NSControlStateValueOff;
+    [self renderQueue];
 }
 - (void)install {
     self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
@@ -77,6 +156,7 @@ static BOOL ecEnable(void) {
     else self.item.button.title = @"EaClip";
     self.item.button.toolTip = @"EaClip";
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"EaClip"];
+    menu.autoenablesItems = NO;
     NSArray *titles = self.chinese ?
         @[@"显示剪贴板历史", @"选区截图与标注", @"贴出剪贴板内容", @"标注剪贴板图片",
           @"管理贴图", @"录制屏幕…", @"停止录屏", @"退出 EaClip"] :
@@ -85,6 +165,10 @@ static BOOL ecEnable(void) {
     for (NSInteger tag = ECShow; tag <= ECQuit; tag++) {
         if (tag == ECRecord || tag == ECQuit) [menu addItem:NSMenuItem.separatorItem];
         if (tag == ECQuit) {
+            NSMenuItem *settings = [menu addItemWithTitle:self.chinese ? @"设置…" : @"Settings…"
+                action:@selector(performItem:) keyEquivalent:@""];
+            settings.target = self;
+            settings.tag = ECSettings;
             NSMenuItem *toggle = [menu addItemWithTitle:self.chinese ?
                 @"本次启用全局快捷键" : @"Enable Global Shortcuts for This Session"
                 action:@selector(toggleKeys:) keyEquivalent:@""];
@@ -93,6 +177,7 @@ static BOOL ecEnable(void) {
                 NSString *label = [NSString stringWithFormat:@"⌥⌘%@    %@", (@[@"V",@"S",@"P"])[i], titles[i]];
                 NSMenuItem *hint = [menu addItemWithTitle:label action:NULL keyEquivalent:@""];
                 hint.indentationLevel = 1;
+                hint.enabled = NO;
             }
             [menu addItem:NSMenuItem.separatorItem];
         }
@@ -104,6 +189,17 @@ static BOOL ecEnable(void) {
                 action:@selector(performItem:) keyEquivalent:@""];
             favorites.target = self;
             favorites.tag = ECFavorites;
+            _queueSeparator = NSMenuItem.separatorItem;
+            [menu addItem:_queueSeparator];
+            _queuePaste = [menu addItemWithTitle:@"" action:@selector(performItem:) keyEquivalent:@""];
+            _queueCopy = [menu addItemWithTitle:self.chinese ? @"复制下一项" : @"Copy Next"
+                action:@selector(performItem:) keyEquivalent:@""];
+            _queueCancel = [menu addItemWithTitle:self.chinese ? @"取消连续粘贴" : @"Cancel Paste Queue"
+                action:@selector(performItem:) keyEquivalent:@""];
+            _queueCopy.tag = ECQueueCopy;
+            _queuePaste.tag = ECQueuePaste;
+            _queueCancel.tag = ECQueueCancel;
+            _queuePaste.target = _queueCopy.target = _queueCancel.target = self;
         }
         if (tag == ECRegion) {
             NSMenuItem *quick = [menu addItemWithTitle:self.chinese ? @"框选后直接保存" : @"Capture Region and Save"
@@ -121,10 +217,39 @@ static BOOL ecEnable(void) {
         }
     }
     self.item.menu = menu;
+    [self renderQueue];
 }
 @end
 
 static EaClipStatus *ecStatus;
+bool eaclip_macos_queue_available(void) {
+    return NSThread.isMainThread && ecStatus.item != nil;
+}
+
+void eaclip_macos_queue_sync(uint64_t token,uint32_t next,uint32_t total,bool busy) {
+    if (!NSThread.isMainThread || !ecStatus) return;
+    if (ecToken != token || busy) ecClearHeld();
+    ecToken = token;
+    ecWorking = busy;
+    ecStatus.next = next;
+    ecStatus.total = total;
+    ecQueueShortcut();
+    [ecStatus renderQueue];
+}
+
+void eaclip_macos_queue_error(const uint8_t *bytes,size_t len) {
+    @autoreleasepool {
+        NSString *text = [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!text.length || !ecStatus) return;
+            NSAlert *alert = [NSAlert new];
+            alert.messageText = ecStatus.chinese ? @"连续粘贴未完成" : @"Paste Queue";
+            alert.informativeText = text;
+            [alert runModal];
+        });
+    }
+}
+
 bool eaclip_macos_status_install(EaClipAction send, bool chinese) {
     if (!NSThread.isMainThread || !send || ecStatus) return false;
     @try {

@@ -37,7 +37,7 @@ pub(super) struct PhraseState {
     reveal: Option<String>,
     pub(super) list: ListState,
     pub(super) scrollbar: ScrollbarState,
-    picking_source: bool,
+    pub(super) picking_source: bool,
     pub(super) draft: Option<PhraseDraft>,
 }
 
@@ -84,6 +84,7 @@ pub(super) struct PhraseDraft {
     title: Entity<SearchInput>,
     body: Entity<MultilineInput>,
     from_image: bool,
+    prefilled: bool,
     target: String,
     scope: Option<String>,
     picking: bool,

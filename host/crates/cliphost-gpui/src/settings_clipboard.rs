@@ -5,6 +5,9 @@ use super::*;
 /// reference text available on hover.
 pub(super) fn caption(key: &str) -> Option<&'static str> {
     Some(match key {
+        #[cfg(target_os = "macos")]
+        "BlackList" => super::macos::excluded_apps_hint(),
+        #[cfg(not(target_os = "macos"))]
         "BlackList" => tr(
             "在这些应用中复制时不记录历史。多个进程名用逗号或分号分隔。",
             "Skip copies from these apps. Separate process names with commas or semicolons.",
@@ -25,6 +28,12 @@ pub(super) fn caption(key: &str) -> Option<&'static str> {
             "多次复制相同内容时，每次都保留一条记录。",
             "Keep a separate history item each time you copy the same content.",
         ),
+        #[cfg(target_os = "macos")]
+        "TextProcessExpresstion" => tr(
+            "保存前在本机处理文本。富文本只处理其文字部分，保留原始格式数据。",
+            "Process text locally before saving. Only the text representation of rich content changes. Original formatting data is kept.",
+        ),
+        #[cfg(not(target_os = "macos"))]
         "TextProcessExpresstion" => tr(
             "保存前在本机处理文本。留空保留原文。",
             "Process text locally before saving. Leave blank to keep the original.",
@@ -92,7 +101,20 @@ impl ClipboardPage {
     }
 
     pub fn label(self) -> &'static str {
+        #[cfg(target_os = "macos")]
+        match self.id {
+            "paste" => return tr("复制与格式", "Copy & formatting"),
+            "privacy" => return tr("隐私", "Privacy"),
+            _ => {}
+        }
         tr(self.zh, self.en)
+    }
+
+    pub fn visible_pages() -> &'static [Self] {
+        #[cfg(target_os = "macos")]
+        return &super::macos::CLIPBOARD_PAGES;
+        #[cfg(not(target_os = "macos"))]
+        &Self::ALL
     }
 
     pub fn from_anchor(anchor: Option<&str>) -> Self {
@@ -108,8 +130,9 @@ impl ClipboardPage {
     }
 
     pub fn adjacent(self, key: &str) -> Option<Self> {
-        let index = Self::ALL.iter().position(|page| *page == self)?;
-        let n = Self::ALL.len();
+        let pages = Self::visible_pages();
+        let index = pages.iter().position(|page| *page == self)?;
+        let n = pages.len();
         let next = match key {
             "up" => (index + n - 1) % n,
             "down" => (index + 1) % n,
@@ -117,7 +140,7 @@ impl ClipboardPage {
             "end" => n - 1,
             _ => return None,
         };
-        Some(Self::ALL[next])
+        Some(pages[next])
     }
 }
 
@@ -136,7 +159,11 @@ impl SettingsForm {
     }
 
     pub(super) fn select_clipboard_page(&mut self, page: ClipboardPage, cx: &mut Context<Self>) {
-        self.clipboard_page = page;
+        self.clipboard_page = if ClipboardPage::visible_pages().contains(&page) {
+            page
+        } else {
+            ClipboardPage::default()
+        };
         self.sync_slider_visibility(cx);
         cx.notify();
     }

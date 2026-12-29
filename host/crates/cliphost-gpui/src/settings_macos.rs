@@ -1,0 +1,517 @@
+//! GPUI shares the Windows schema and its single-key save queue. Only project
+//! controls backed by the Mac host, including in search and language refreshes.
+use super::*;
+
+#[cfg(feature = "fusion")]
+pub(super) const CLIPBOARD_PAGES: [ClipboardPage; 6] = ClipboardPage::ALL;
+#[cfg(not(feature = "fusion"))]
+pub(super) const CLIPBOARD_PAGES: [ClipboardPage; 5] = [
+    ClipboardPage::ALL[0],
+    ClipboardPage::ALL[1],
+    ClipboardPage::ALL[2],
+    ClipboardPage::ALL[3],
+    ClipboardPage::ALL[5],
+];
+
+pub(super) fn available_page(id: &str) -> bool {
+    matches!(
+        id,
+        "clip" | "global" | "quickPaste" | DEVICES_PAGE | DATA_PAGE | HELP_PAGE
+    )
+}
+
+pub(super) fn route_target(id: &str) -> &str {
+    let page = settings_page_id(id);
+    if available_page(page) {
+        page
+    } else {
+        "clip"
+    }
+}
+
+pub(super) fn excluded_apps_hint() -> &'static str {
+    tr(
+        "在这些应用中复制时不记录历史。输入应用名或 Bundle ID，用逗号或分号分隔。",
+        "Skip copies from these apps. Separate app names or bundle IDs with commas or semicolons.",
+    )
+}
+
+pub(super) fn project_schema(id: &str, mut form: Value) -> Value {
+    if id == "quickPaste" {
+        form["configLabel"] = json!(tr("连续粘贴", "Sequential paste"));
+    }
+    if let Some(fields) = form["fields"].as_array_mut() {
+        project_fields(id, fields);
+    }
+    form
+}
+
+pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
+    fields.retain(|field| {
+        let key = field["key"].as_str().unwrap_or_default();
+        match id {
+            "clip" => {
+                matches!(
+                    key,
+                    "ClipListTabMode"
+                        | "FilterItems"
+                        | "MaxItemSize"
+                        | "ClipListSeparatePinnedUi"
+                        | "ClearFilterWhileHide"
+                        | "AllowDuplicateCopy"
+                        | "IgnoreWhiteSpace"
+                        | "TextProcessExpresstion"
+                        | "ClipListExecuteMode"
+                        | "UsingNumberKeyToPaste"
+                        | "PlainTextPasteByDefault"
+                        | "StandardPaste"
+                        | "PasteWithNewLine"
+                        | "ClipListFontSizePx"
+                        | "ClipListLayoutDensity"
+                        | "ClipListImageHoverPreviewEnabled"
+                        | "ClipListImagePreviewMaxHeightPx"
+                        | "AutoScrollToTop"
+                        | "AutoScrollToTopIdleSeconds"
+                        | "BlackList"
+                        | "MaskSensitiveText"
+                ) || (cfg!(feature = "fusion")
+                    && matches!(
+                        key,
+                        "ImageMenuPin"
+                            | "ImageMenuEdit"
+                            | "ImageMenuAdjust"
+                            | "ImageMenuCompare"
+                            | "ImageMenuCollage"
+                            | "ImageMenuOcr"
+                            | "ImageMenuView"
+                            | "ImageMenuSplit"
+                            | "ImageMenuPdf"
+                            | "ImageMenuBatch"
+                            | "ImageMenuCopyGif"
+                    ))
+            }
+            "quickPaste" => matches!(
+                key,
+                "BurstGapSeconds" | "MaxQueueLength" | "SessionIdleSeconds"
+            ),
+            "global" => matches!(
+                key,
+                "UiThemeMode" | "UiLanguage" | "WindowBackgroundColor" | "FontForegroundColor"
+            ),
+            _ => true,
+        }
+    });
+    for field in fields {
+        match field["key"].as_str().unwrap_or_default() {
+            // The legacy DTO uses i32. A larger i64 would wrap on save, even
+            // turning a request for unlimited retention into a limit of one.
+            "MaxItemSize" => field["max"] = json!(i32::MAX),
+            "ImageMenuView" => {
+                field["label"] = json!(tr(
+                    "查看大图、取色与测量",
+                    "Inspect, pick color and measure"
+                ));
+            }
+            "ImageMenuCollage" => {
+                field["label"] = json!(tr("拼图与 GIF", "Combine images or create GIF"));
+            }
+            "BlackList" => field["description"] = json!(excluded_apps_hint()),
+            "ClearFilterWhileHide" => {
+                field["label"] = json!(tr(
+                    "隐藏时清空搜索和筛选",
+                    "Clear search and filters on hide"
+                ));
+            }
+            "AutoScrollToTop" => {
+                field["description"] = json!(tr(
+                    "隐藏后重新打开历史列表时回到顶部，也可设置列表闲置多久后回顶。",
+                    "Return to the top when reopening history. You can also set an idle timeout.",
+                ));
+            }
+            "AutoScrollToTopIdleSeconds" => {
+                field["description"] = json!(tr(
+                    "切到收藏或列表闲置时等待的秒数。隐藏后重新打开不受此限制。",
+                    "Wait this long when the history list is idle or favorites are visible. Reopening after hiding is immediate.",
+                ));
+            }
+            "UsingNumberKeyToPaste" => {
+                field["label"] = json!(tr("使用数字键复制", "Number-key copy"));
+                field["description"] = json!(tr(
+                    "历史列表获得焦点且搜索为空时，按 1–9 或 0 复制前十条中对应的一条。到目标应用按 ⌘V 粘贴。",
+                    "With history focused and search empty, press 1–9 or 0 to copy one of the first ten items. Press ⌘V in the destination app.",
+                ));
+            }
+            "ClipListExecuteMode" => {
+                field["label"] = json!(tr("列表复制方式", "Copy on"));
+                field["description"] = json!(tr(
+                    "在历史或收藏列表中复制到剪贴板，再到目标应用按 ⌘V 粘贴。",
+                    "Copy from history or favorites, then press ⌘V in the destination app.",
+                ));
+                if let Some(choices) = field["selectionItems"].as_array_mut() {
+                    for choice in choices {
+                        let (name, hint) = match choice["key"].as_str() {
+                            Some("singleclickpaste") => {
+                                (tr("单击", "Click"), tr("单击复制。", "Click to copy."))
+                            }
+                            Some("copythendoubleclickpaste") => (
+                                tr("两者", "Both"),
+                                tr(
+                                    "单击和双击均复制。",
+                                    "Copy on either click or double-click.",
+                                ),
+                            ),
+                            Some("doubleclickonly") => (
+                                tr("双击", "2× click"),
+                                tr(
+                                    "单击选择，双击复制。",
+                                    "Click to select and double-click to copy.",
+                                ),
+                            ),
+                            _ => continue,
+                        };
+                        choice["name"] = json!(name);
+                        choice["des"] = json!(hint);
+                    }
+                }
+            }
+            "PlainTextPasteByDefault" => {
+                field["description"] = json!(tr(
+                    "复制富文本时只写入纯文本，不修改保存的原文。独立图片和文件保留原格式。",
+                    "Copy rich text as plain text without changing the saved original. Standalone images and files keep their formats.",
+                ));
+            }
+            "StandardPaste" => {
+                field["label"] = json!(tr("复制单条时规范文本", "Normalize single-item text"))
+            }
+            "PasteWithNewLine" => {
+                field["label"] = json!(tr(
+                    "复制单条文本时追加换行",
+                    "Append newline to single-item text"
+                ))
+            }
+            "ClipListImageHoverPreviewEnabled" => {
+                field["label"] = json!(tr("图片悬停预览", "Image hover preview"));
+                field["description"] = json!(tr(
+                    "在窗口内预览本地保存的静态图片。关闭后仍可预览长文本。",
+                    "Preview local static images in the window. Long text previews remain available when off.",
+                ));
+            }
+            "pairing" if id == DEVICES_PAGE => {
+                field["description"] = json!("局域网互传 设备互传 配对码 连接 附近设备 直连 LAN transfer pair devices connections");
+            }
+            "sync" if id == DEVICES_PAGE => {
+                field["description"] =
+                    json!("设备同步 已配对设备 文本 图片 自动同步 sync text images automatic");
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn reduces_history_limit(field: &Value, value: &Value) -> bool {
+    field["key"] == "MaxItemSize"
+        && matches!((field["value"].as_i64(), value.as_i64()), (Some(old), Some(next)) if next < old)
+}
+
+#[cfg(target_os = "macos")]
+impl SettingsForm {
+    pub(super) fn confirm_history_limit(
+        &mut self,
+        value: Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        const KEY: &str = "MaxItemSize";
+        if cfg!(test) || cliphost_core::NATIVE_ACCEPTANCE_BUILD || cliphost_core::is_headless() {
+            self.revert(KEY, window, cx);
+            return;
+        }
+        let generation = self.generation;
+        self.confirming_limit = true;
+        let detail = tr(
+            "超出上限的旧记录将永久删除。置顶记录不受影响。此操作无法撤销。",
+            "Older records over the new limit will be permanently deleted. Pinned records are kept. This cannot be undone.",
+        );
+        let prompt = window.prompt(
+            gpui::PromptLevel::Warning,
+            &format!(
+                "{} {value}?",
+                tr("将历史记录上限降至", "Lower the history limit to")
+            ),
+            Some(detail),
+            &[
+                gpui::PromptButton::Cancel(tr("取消", "Cancel").into()),
+                gpui::PromptButton::new(tr("降低并清理", "Lower and delete")),
+            ],
+            cx,
+        );
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let confirmed = matches!(prompt.await, Ok(1));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.confirming_limit = false;
+                cx.notify();
+                if this.generation != generation || this.leave_locked {
+                    return;
+                }
+                let current = this
+                    .field(KEY)
+                    .and_then(|f| this.input_value(f, cx).ok().flatten());
+                if current.as_ref() != Some(&value) {
+                    return;
+                }
+                if confirmed {
+                    this.enqueue_accepted_save(KEY, value, window, cx);
+                } else {
+                    this.revert(KEY, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cliphost_core::settings_form::{apply_quick_paste, build_form, QuickPasteConfig};
+
+    fn schema(id: &str, quick: &QuickPasteConfig) -> Value {
+        build_form(
+            id,
+            &Default::default(),
+            quick,
+            &Default::default(),
+            "",
+            &Default::default(),
+            &[],
+        )
+    }
+
+    fn field<'a>(schema: &'a Value, key: &str) -> &'a Value {
+        schema["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["key"] == key)
+            .unwrap()
+    }
+
+    #[test]
+    fn macos_settings_search_only_indexes_visible_controls() {
+        for id in [
+            "clip",
+            "global",
+            "quickPaste",
+            DEVICES_PAGE,
+            DATA_PAGE,
+            HELP_PAGE,
+        ] {
+            assert!(available_page(id));
+        }
+        for id in [
+            "trigger",
+            SYSTEM_PAGE,
+            "user",
+            HOME_PAGE,
+            UPDATE_PAGE,
+            "menu_global",
+        ] {
+            assert!(!available_page(id));
+        }
+        assert_eq!(route_target(SYSTEM_PAGE), "global");
+        assert_eq!(route_target("trigger"), "clip");
+        assert_eq!(route_target("textAction"), "clip");
+        assert_eq!(route_target("deviceSync"), DEVICES_PAGE);
+        let mut index = SettingsSearchIndex::default();
+        let order = ["clip", "global", "quickPaste"].map(str::to_owned);
+        for id in &order {
+            let form = project_schema(id, schema(id, &Default::default()));
+            index_settings_schema(&mut index, id, "", &form);
+        }
+        for key in [
+            "ClipMonitorOn",
+            "UseShiftInsertToPasteProc",
+            "EnableNoFocusMode",
+            "DismissBehavior",
+            "CollectQuickerSteps",
+            "HotkeyQuickPaste",
+            "MouseWheelTrigger",
+            "WindowBackgroundImagePath",
+            "SplitLinesMaxCount",
+            "DoNotRemindOnClear",
+        ] {
+            assert!(index.matches(key, &order).is_empty(), "{key}");
+        }
+        for key in [
+            "FilterItems",
+            "UsingNumberKeyToPaste",
+            "ClearFilterWhileHide",
+            "ClipListTabMode",
+            "ClipListLayoutDensity",
+            "ClipListImageHoverPreviewEnabled",
+            "IgnoreWhiteSpace",
+            "AllowDuplicateCopy",
+            "TextProcessExpresstion",
+            "StandardPaste",
+            "PasteWithNewLine",
+            "PlainTextPasteByDefault",
+            "MaskSensitiveText",
+            "BlackList",
+            "UiLanguage",
+            "WindowBackgroundColor",
+            "BurstGapSeconds",
+        ] {
+            assert!(
+                index
+                    .matches(key, &order)
+                    .iter()
+                    .any(|hit| hit.field_keys.contains(key)),
+                "{key}"
+            );
+        }
+        let clip = project_schema("clip", schema("clip", &Default::default()));
+        let pages = &CLIPBOARD_PAGES;
+        assert_eq!(
+            pages.iter().any(|page| page.id == "image-menu"),
+            cfg!(feature = "fusion")
+        );
+        let menu = clip["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|field| field["key"].as_str())
+            .filter(|key| key.starts_with("ImageMenu"))
+            .collect::<Vec<_>>();
+        assert_eq!(menu.len(), if cfg!(feature = "fusion") { 11 } else { 0 });
+        assert!(!menu.contains(&"ImageMenuMeasure") && !menu.contains(&"ImageMenuBarcode"));
+        for field in clip["fields"].as_array().unwrap() {
+            assert!(pages.contains(&ClipboardPage::for_key(field["key"].as_str().unwrap())));
+        }
+    }
+
+    #[test]
+    fn macos_settings_keep_original_values_and_copy_mode_wire_keys() {
+        let mut original = schema("clip", &Default::default());
+        let fields = original["fields"].as_array_mut().unwrap();
+        for field in fields {
+            if field["key"] == "ClipListExecuteMode" {
+                field["value"] = json!("doubleclickonly");
+            } else if field["key"] == "BlackList" {
+                field["value"] = json!("TextEdit.app;com.example.Excluded");
+            }
+        }
+        let form = project_schema("clip", original.clone());
+        for projected in form["fields"].as_array().unwrap() {
+            let key = projected["key"].as_str().unwrap();
+            assert_eq!(field(&original, key)["value"], projected["value"], "{key}");
+        }
+        let modes = field(&form, "ClipListExecuteMode");
+        assert_eq!(modes["value"], "doubleclickonly");
+        assert_eq!(
+            modes["options"],
+            field(&original, "ClipListExecuteMode")["options"]
+        );
+        assert_eq!(modes["selectionItems"][2]["key"], "doubleclickonly");
+        assert!(modes["description"].as_str().unwrap().contains("⌘V"));
+        assert_eq!(
+            field(&form, "BlackList")["description"],
+            excluded_apps_hint()
+        );
+        assert_eq!(project_schema("clip", form.clone()), form);
+    }
+
+    #[test]
+    fn macos_settings_reopen_preserves_history_text_and_list_preferences() {
+        use cliphost_core::dto::ClipConfigDto;
+        let prefs = ClipConfigDto {
+            max_item_size: 314,
+            using_number_key_to_paste: false,
+            clear_filter_while_hide: true,
+            auto_scroll_to_top: true,
+            auto_scroll_to_top_idle_seconds: 197,
+            clip_list_font_size_px: 17,
+            clip_list_layout_density: "relaxed".into(),
+            clip_list_image_hover_preview_enabled: false,
+            plain_text_paste_by_default: true,
+            standard_paste: true,
+            paste_with_new_line: true,
+            text_process_expression: "$={text}".into(),
+            ..Default::default()
+        };
+        let mut saved = serde_json::to_value(prefs).unwrap();
+        saved.as_object_mut().unwrap().remove("clipMonitorOn");
+        let restored: ClipConfigDto = serde_json::from_value(saved).unwrap();
+        let form = project_schema(
+            "clip",
+            build_form(
+                "clip",
+                &restored,
+                &Default::default(),
+                &Default::default(),
+                "",
+                &Default::default(),
+                &[],
+            ),
+        );
+        for (key, expected) in [
+            ("MaxItemSize", json!(314)),
+            ("UsingNumberKeyToPaste", json!(false)),
+            ("ClearFilterWhileHide", json!(true)),
+            ("AutoScrollToTop", json!(true)),
+            ("AutoScrollToTopIdleSeconds", json!(197)),
+            ("ClipListFontSizePx", json!(17)),
+            ("ClipListLayoutDensity", json!("relaxed")),
+            ("ClipListImageHoverPreviewEnabled", json!(false)),
+            ("PlainTextPasteByDefault", json!(true)),
+            ("StandardPaste", json!(true)),
+            ("PasteWithNewLine", json!(true)),
+            ("TextProcessExpresstion", json!("$={text}")),
+        ] {
+            assert_eq!(field(&form, key)["value"], expected, "{key}");
+        }
+    }
+
+    #[test]
+    fn macos_settings_limit_guards_preset_and_typed_reductions_without_i32_wrap() {
+        let form = project_schema("clip", schema("clip", &Default::default()));
+        let limit = field(&form, "MaxItemSize");
+        let old = limit["value"].as_f64().unwrap();
+        assert!(reduces_history_limit(limit, &number_json(limit, 1.)));
+        assert!(reduces_history_limit(limit, &number_json(limit, old - 1.)));
+        assert!(!reduces_history_limit(limit, &number_json(limit, old)));
+        assert!(!reduces_history_limit(limit, &number_json(limit, old + 1.)));
+        assert_eq!(number_json(limit, 4_294_967_297.), json!(i32::MAX));
+        assert!(!reduces_history_limit(
+            field(&form, "ClipListFontSizePx"),
+            &json!(10)
+        ));
+    }
+
+    #[test]
+    fn macos_settings_sequential_paste_round_trip_preserves_other_preferences() {
+        let mut quick = QuickPasteConfig {
+            list_limit: 8,
+            mouse_wheel_trigger: "x2".into(),
+            ..Default::default()
+        };
+        for (key, number) in [
+            ("BurstGapSeconds", 12),
+            ("MaxQueueLength", 23),
+            ("SessionIdleSeconds", 90),
+        ] {
+            let form = project_schema("quickPaste", schema("quickPaste", &quick));
+            assert_eq!(form["fields"].as_array().unwrap().len(), 3);
+            let value = number_json(field(&form, key), number as f64);
+            apply_quick_paste(&mut quick, &json!({(key): value}));
+        }
+        let serialized = serde_json::to_vec(&quick).unwrap();
+        let saved: QuickPasteConfig = serde_json::from_slice(&serialized).unwrap();
+        let form = project_schema("quickPaste", schema("quickPaste", &saved));
+        assert_eq!(field(&form, "BurstGapSeconds")["value"], 12);
+        assert_eq!(field(&form, "MaxQueueLength")["value"], 23);
+        assert_eq!(field(&form, "SessionIdleSeconds")["value"], 90);
+        assert_eq!(saved.mouse_wheel_trigger, "x2");
+        assert_eq!(saved.list_limit, 8);
+    }
+}

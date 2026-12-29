@@ -379,10 +379,15 @@ impl Render for DeviceSyncSettingsPage {
                         palette,
                     ))
                     .child(widgets::note(
-                        tr(
-                            "手动配对后自动同步。同账号设备需登录后另行开启。",
-                            "Manual pairs sync automatically. Sign in to enable account sync.",
-                        ),
+                        if cfg!(target_os = "macos") {
+                            tr("Mac 版尚不支持双向自动同步。开启剪贴板记录只保存本机历史，不会自动把新复制的内容发送给其他设备。",
+                               "Two-way automatic sync is not available yet. Mac clipboard history stays local. New copies are not sent automatically.")
+                        } else {
+                            tr(
+                                "手动配对后自动同步。同账号设备需登录后另行开启。",
+                                "Manual pairs sync automatically. Sign in to enable account sync.",
+                            )
+                        },
                         palette,
                     )),
             );

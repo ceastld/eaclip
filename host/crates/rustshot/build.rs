@@ -9,6 +9,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_gallery_gif.h");
         println!("cargo:rerun-if-changed=src/macos_quick_save.h");
         println!("cargo:rerun-if-changed=src/macos_pin_ocr.h");
+        println!("cargo:rerun-if-changed=src/macos_pin_session.h");
         println!("cargo:rerun-if-changed=src/macos_image_adjust.h");
         println!("cargo:rerun-if-changed=src/macos_selection.h");
         if std::env::var_os("CARGO_FEATURE_SMOKE_TESTS").is_some() {

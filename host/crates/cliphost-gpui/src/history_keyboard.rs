@@ -10,6 +10,51 @@ pub(crate) fn shortcut_modifier(modifiers: &gpui::Modifiers) -> bool {
     }
 }
 
+/// Mac digits are local to the focused list. The row labels and dispatch
+/// evaluate the same rules, without relying on the Windows keyboard hook.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MacDigitCopy {
+    pub enabled: bool,
+    pub history_focused: bool,
+    pub searching: bool,
+    pub editing: bool,
+    pub blocked: bool,
+    pub rows: usize,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MacDigitCopy {
+    pub fn inactive_reason(self) -> Option<&'static str> {
+        use cliphost_core::i18n::tr;
+        if !self.enabled {
+            Some(tr("已关闭数字键复制。", "Number-key copy is off."))
+        } else if self.editing {
+            Some(tr("请先结束编辑。", "Finish editing first."))
+        } else if self.searching {
+            Some(tr("请清空搜索并回到历史列表。", "Clear the search and return to history."))
+        } else if self.blocked || self.rows == 0 {
+            Some(tr("请关闭弹层并等待列表就绪。", "Close any popups and wait for the list to load."))
+        } else if !self.history_focused {
+            Some(tr("请先聚焦历史列表。", "Focus the history list first."))
+        } else {
+            None
+        }
+    }
+
+    pub fn index(self, key: &str, modifiers: &gpui::Modifiers, repeat: bool) -> Option<usize> {
+        if repeat || modifiers.modified() || self.inactive_reason().is_some() {
+            return None;
+        }
+        let index = match key.as_bytes() {
+            [b'0'] => 9,
+            [digit @ b'1'..=b'9'] => usize::from(*digit - b'1'),
+            _ => return None,
+        };
+        (index < self.rows).then_some(index)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     Left,
