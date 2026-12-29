@@ -474,7 +474,7 @@ fn clip_fields(cfg: &ClipConfigDto, filters: &[crate::dto::ClipFilterItemDto]) -
         process_names_field(
             "UseShiftInsertToPasteProc",
             tr("使用 Shift+Insert 粘贴的进程", "Shift+Insert apps"),
-            tr("从剪贴板历史来源进程中选择；与内置默认（cmd、ConsoleWindowClass 控制台等）合并生效。", "Choose from history source processes. Combined with built-in defaults such as cmd and ConsoleWindowClass consoles."),
+            tr("所选进程会与内置默认项（如 cmd 和部分控制台窗口）合并生效。", "Selected processes are added to the built-in defaults, including cmd and some console windows."),
             tr("粘贴", "Paste"),
             15,
             &cfg.use_shift_insert_to_paste_proc,

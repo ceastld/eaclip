@@ -192,6 +192,7 @@ mod fixture {
                         println!("settings_structure_visual --theme light|dark --language zh-CN|en --page home|shot-gallery|shot-tools|shot-pins|shot-capture|shot-quick-actions|shot-hotkeys|global|trigger|trigger/actions|trigger/keyboard|trigger/capture|trigger/gestures|trigger/window|onboarding|quickPaste|clip|panel|user|menu_global|menu_file|textAction|deviceSync|home|devices|lan|textActions|dataLocation|help|about [--default-size | --width 640 --height 600] --expand ClipListLayoutDensity --query font --choice ShowWindowLocation --scroll-y 300 --scroll-after-open 350 --exit-after-ms 10000 --report .tmp/report.json");
                         println!("--scenario fusion checks real workbench clicks and capture settings routes in one 1000x730 window.");
                         println!("--tab-style default|iconText|icons seeds the disposable --page clip category editor.");
+                        println!("--page clip --query Shift+Insert --choice UseShiftInsertToPasteProc or --query BlackList --choice BlackList opens a process picker with synthetic history.");
                         println!("--scenario clipboard probes the 900x640 Chinese clipboard settings with in-window clicks, keys and search.");
                         println!("--page clip/image-menu checks the shortcut to the clipboard image menu settings.");
                         println!("--scenario super-menu --page menu_global --exit-after-ms 20000 verifies real tab clicks, rapid navigation, a pixel wheel and retained forms across old menu routes.");
@@ -1124,6 +1125,22 @@ mod fixture {
         // has a headless guard. Explicit AppPaths never resolves product data.
         cliphost_core::force_headless(true);
         set_language(options.language);
+        let process_choice = options.choice.as_deref()
+            .filter(|key| matches!(*key, "UseShiftInsertToPasteProc" | "BlackList"));
+        if process_choice.is_some() {
+            // Give the picker a stable recency order without inspecting the desktop.
+            let store = cliphost_core::AppStore::open(&paths.db)?;
+            let now = chrono::Utc::now();
+            for (index, source) in [
+                "Cursor", "Code", "WeChat", "WindowsTerminal", "notepad", "chrome",
+                "explorer", "msedge", "Obsidian", "pwsh", "Code - Insiders",
+            ].into_iter().enumerate() {
+                let mut clip = cliphost_core::ClipRecord::new_text(source, source);
+                clip.create_time = now - chrono::Duration::minutes(index as i64);
+                clip.update_time = clip.create_time;
+                store.insert_clip(&clip, true)?;
+            }
+        }
         // The data page also queries the sidecar and legacy locations. Keep
         // those lookups inside the disposable root.
         let host = if matches!(options.page.as_str(), "dataLocation" | "help" | "about") {
@@ -1132,6 +1149,10 @@ mod fixture {
             HostState::open(paths, 29065)
         };
         let host = Arc::new(host.map_err(|error| anyhow!(error))?);
+        if let Some(key) = process_choice {
+            host.settings_form_update(&json!({"configId":"clip","values":{(key):"Cursor"}}))
+                .map_err(anyhow::Error::msg)?;
+        }
         if let Some(style) = options.tab_style.as_deref() {
             host.settings_form_update(&json!({"configId":"clip","values":{"ClipListTabMode":style}}))
                 .map_err(anyhow::Error::msg)?;

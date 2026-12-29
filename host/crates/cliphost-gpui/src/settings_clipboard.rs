@@ -9,8 +9,8 @@ pub(super) fn caption(key: &str) -> Option<&'static str> {
         "BlackList" => super::macos::excluded_apps_hint(),
         #[cfg(not(target_os = "macos"))]
         "BlackList" => tr(
-            "在这些应用中复制时不记录历史。多个进程名用逗号或分号分隔。",
-            "Skip copies from these apps. Separate process names with commas or semicolons.",
+            "在这些应用中复制时不记录历史。",
+            "Skip copies from these apps.",
         ),
         "MaskSensitiveText" => tr(
             "只在收藏列表和侧栏遮挡，历史记录和预览仍显示原文。",

@@ -20,6 +20,9 @@ use crate::{
     view::color,
 };
 
+#[path = "settings_process.rs"]
+mod process;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SettingsChoiceOption {
     pub(crate) key: String,
@@ -176,7 +179,7 @@ fn choice_layout(anchor: [f32; 4], viewport: [f32; 2], estimate: f32) -> ChoiceL
             y + height + 4.0
         },
         width,
-        max_height: if place_above { above } else { below }.clamp(1.0, 240.0),
+        max_height: if place_above { above } else { below }.clamp(1.0, estimate.max(240.0)),
         above: place_above,
     }
 }
@@ -184,6 +187,7 @@ fn choice_layout(anchor: [f32; 4], viewport: [f32; 2], estimate: f32) -> ChoiceL
 pub(crate) struct SettingsChoicePopup {
     field_key: String,
     state: ChoiceState,
+    processes: Option<Box<process::ProcessPicker>>,
     palette: SettingsPalette,
     text: Hsla,
     anchor: Bounds<Pixels>,
@@ -206,7 +210,7 @@ impl SettingsChoicePopup {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         field_key: String,
-        value: String,
+        value: impl AsRef<str>,
         options: Vec<SettingsChoiceOption>,
         theme: &ThemeTokens,
         palette: SettingsPalette,
@@ -215,7 +219,8 @@ impl SettingsChoicePopup {
     ) -> Self {
         Self {
             field_key,
-            state: ChoiceState::new(&value, options),
+            state: ChoiceState::new(value.as_ref(), options),
+            processes: None,
             palette,
             text: color(&theme.text),
             anchor,
@@ -278,6 +283,9 @@ impl SettingsChoicePopup {
     ) {
         self.palette = palette;
         self.text = color(&theme.text);
+        if let Some(processes) = &mut self.processes {
+            processes.update_colors(theme, cx);
+        }
         cx.notify();
     }
 
@@ -377,33 +385,9 @@ impl SettingsChoicePopup {
     }
 }
 
-impl Render for SettingsChoicePopup {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.confirmation_blur.is_none() {
-            self.confirmation_blur = Some(cx.on_blur(&self.focus, window, |this, _, _| {
-                this.state.cancel_confirmation();
-            }));
-        }
-        if !self.state.open {
-            return div().into_any_element();
-        }
-        let viewport = window.viewport_size();
-        let estimate = self.state.options.iter().fold(10.0_f32, |height, option| {
-            height + if option.des.is_empty() { 36.0 } else { 54.0 }
-        });
-        let layout = choice_layout(
-            [
-                f32::from(self.anchor.left()),
-                f32::from(self.anchor.top()),
-                f32::from(self.anchor.size.width),
-                f32::from(self.anchor.size.height),
-            ],
-            [f32::from(viewport.width), f32::from(viewport.height)],
-            estimate.min(240.0),
-        );
+impl SettingsChoicePopup {
+    fn option_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<impl IntoElement> {
         let palette = self.palette;
-        #[cfg(debug_assertions)]
-        { self.rendered_layout = Some(layout); }
         let now = Instant::now();
         let hover_progress = (0..self.state.options.len())
             .map(|index| {
@@ -415,7 +399,7 @@ impl Render for SettingsChoicePopup {
         if self.motion.any_active(now) {
             window.request_animation_frame();
         }
-        let rows = self
+        self
             .state
             .options
             .iter()
@@ -496,20 +480,47 @@ impl Render for SettingsChoicePopup {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| this.choose(index, cx)))
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+}
+
+impl Render for SettingsChoicePopup {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.confirmation_blur.is_none() {
+            self.confirmation_blur = Some(cx.on_blur(&self.focus, window, |this, _, _| {
+                this.state.cancel_confirmation();
+            }));
+        }
+        if !self.state.open {
+            return div().into_any_element();
+        }
+        let viewport = window.viewport_size();
+        let estimate = if self.processes.is_some() {
+            process::POPUP_HEIGHT
+        } else {
+            self.state.options.iter().fold(10.0_f32, |height, option| {
+                height + if option.des.is_empty() { 36.0 } else { 54.0 }
+            }).min(240.0)
+        };
+        let layout = choice_layout(
+            [
+                f32::from(self.anchor.left()),
+                f32::from(self.anchor.top()),
+                f32::from(self.anchor.size.width),
+                f32::from(self.anchor.size.height),
+            ],
+            [f32::from(viewport.width), f32::from(viewport.height)],
+            estimate,
+        );
+        let palette = self.palette;
+        #[cfg(debug_assertions)]
+        { self.rendered_layout = Some(layout); }
         let card = rsx! {
             <div id={"settings-choice-popup"} w={px(layout.width)} max_h={px(layout.max_height)}
                 flex flex_col p={px(4.0)} border_1 border_color={palette.control_border}
                 rounded={px(8.0)} shadow_md bg={palette.card} text_color={self.text} />
         }
-            .when(self.list_settings, |card| card.gap(px(2.0)))
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .smooth_wheel("choice-options", &self.scroll, cx)
-            .track_focus(&self.focus)
             .occlude()
-            .on_key_down(cx.listener(Self::key_down))
-            .on_key_up(cx.listener(Self::key_up))
             .on_any_mouse_down(|_, window, cx| {
                 window.prevent_default();
                 cx.stop_propagation();
@@ -520,11 +531,23 @@ impl Render for SettingsChoicePopup {
                 if !this.anchor.contains(&event.position) {
                     this.dismiss(SettingsChoiceDismissal::Outside, cx);
                 }
-            }))
-            .children(rows)
-            .when(self.state.options.is_empty(), |card| {
-                card.child(div().p(px(8.0)).child(tr("无可选项", "No options")))
-            });
+            }));
+        let card = if let Some(picker) = &self.processes {
+            picker.populate(card, layout, cx)
+        } else {
+            let rows = self.option_rows(window, cx);
+            card.when(self.list_settings, |card| card.gap(px(2.0)))
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .smooth_wheel("choice-options", &self.scroll, cx)
+                .track_focus(&self.focus)
+                .on_key_down(cx.listener(Self::key_down))
+                .on_key_up(cx.listener(Self::key_up))
+                .children(rows)
+                .when(self.state.options.is_empty(), |card| {
+                    card.child(div().p(px(8.0)).child(tr("无可选项", "No options")))
+                })
+        };
         #[cfg(debug_assertions)]
         let card = {
             let rendered_bounds = self.rendered_bounds.clone();
