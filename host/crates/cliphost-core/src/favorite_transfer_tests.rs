@@ -112,6 +112,9 @@ fn macos_transfer_omits_external_files_commands_and_unavailable_images() {
     })
     .unwrap();
     assert_eq!((reads, skipped, bundle.counts()), (1, 5, (0, 1, 0)));
+    let (partial, skipped) =
+        Package::collect(&rows, &[], |_| Ok(Some(b"GIF89a".to_vec()))).unwrap();
+    assert_eq!((skipped, partial.counts()), (5, (0, 1, 0)));
     assert!(!String::from_utf8(bundle.encode().unwrap())
         .unwrap()
         .contains("external-only"));
@@ -158,7 +161,7 @@ fn macos_transfer_rejects_damaged_unknown_cyclic_or_oversized_packages() {
         bundle.entries.push(entry);
     }
     assert!(bundle.validate().is_err());
-    assert!(picture(vec![0; 8], &mut 10).is_err());
+    assert!(picture(vec![0; 8], &mut 10).unwrap().is_none());
     assert!(picture(png(), &mut 3).is_err());
 }
 

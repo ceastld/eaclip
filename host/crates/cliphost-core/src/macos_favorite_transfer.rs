@@ -77,11 +77,10 @@ impl MacFavoriteTransfer {
         &self.path
     }
 
-    fn current(&self, host: &HostState, cancelled: &AtomicBool) -> Result<(), String> {
-        if cancelled.load(Ordering::Acquire) || host.keyboard_input_qa {
+    fn current(&self, inner: &HostInner, cancelled: &AtomicBool) -> Result<(), String> {
+        if cancelled.load(Ordering::Acquire) {
             return Err(changed());
         }
-        let inner = host.inner.try_lock().ok_or_else(changed)?;
         if inner.macos_isolated_core
             || !Arc::ptr_eq(&self.store, &inner.store)
             || inner.paths.data_root != self.paths.data_root
@@ -130,7 +129,16 @@ impl MacFavoriteTransfer {
         cancelled: &AtomicBool,
         before_commit: impl FnOnce(),
     ) -> Result<(), String> {
-        self.current(host, cancelled)?;
+        if host.keyboard_input_qa {
+            return Err(changed());
+        }
+        self.current(&host.inner.lock(), cancelled)?;
+        // The final gate runs under a database lock, so only that check
+        // must avoid waiting for the host. Ordinary reads can run during I/O.
+        let gate = || {
+            let inner = host.inner.try_lock().ok_or_else(changed)?;
+            self.current(&inner, cancelled)
+        };
         self.check_source()?;
         match &self.direction {
             Direction::Export {
@@ -149,7 +157,7 @@ impl MacFavoriteTransfer {
                 let db = self.store.lock();
                 self.check_favorites(&db)?;
                 self.check_source()?;
-                self.current(host, cancelled)?;
+                gate()?;
                 file.finish_as(leaf)
             }
             Direction::Import { package, .. } => {
@@ -163,7 +171,7 @@ impl MacFavoriteTransfer {
                     None
                 };
                 let rows = package.materialize(|image| {
-                    self.current(host, cancelled)?;
+                    self.current(&host.inner.lock(), cancelled)?;
                     let leaf = format!("favorite-{}.{}", Uuid::new_v4().simple(), image.extension);
                     let mut asset = Asset::write_new(
                         directory.clone().ok_or_else(failed)?,
@@ -194,7 +202,7 @@ impl MacFavoriteTransfer {
                     if root_order(&self.paths)? != roots {
                         return Err(changed());
                     }
-                    self.current(host, cancelled)?;
+                    gate()?;
                     tx.commit().map_err(|_| failed())?;
                     for file in &mut assets {
                         file.retain();

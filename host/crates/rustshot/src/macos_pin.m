@@ -3003,7 +3003,11 @@ static int pinInlineSmoke(RSPinKeyFixture *pin) {
         if (input.hasMarkedText || !input.dirty || pendingPinEdits != pending+1) return 36;
         NSString *draft = input.string.copy;
         [pin orderOut:nil];
-        if (pin.input != input || ![input.string isEqual:draft] || sessionCaptureOne(pin)) return 37;
+        pin.simulatedVisible = NO;
+        [pin applyText:input];
+        if (pin.input != input || ![input.string isEqual:draft] || ![pin.text isEqual:source] ||
+            !input.dirty || sessionCaptureOne(pin)) return 37;
+        pin.simulatedVisible = YES;
         [pin toggleLock:nil];
         [pin togglePassThrough:nil];
         if (pin.locked || pin.ignoresMouseEvents) return 38;

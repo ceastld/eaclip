@@ -4010,6 +4010,19 @@ static BOOL rseArrowSample(NSData *pixels, NSUInteger x, NSUInteger y, BOOL blac
     return p[3] == 255 && (black ? p[0] < 70 : p[0] > 245);
 }
 static int rseSmokeArrows(id source) {
+    RSEAxis stationary[] = {
+        {{100,40},{100,200},{0,40}},
+        {{200,90},{40,90},{-40,0}}
+    };
+    for (int i=0; i<2; ++i) {
+        RSEArrowPaths p = rseaPaths(stationary[i],RSEAClassic,4);
+        CGPoint inside = i ? CGPointMake(50,90) : CGPointMake(100,190);
+        CGPoint wrong = i ? CGPointMake(30,90) : CGPointMake(90,200);
+        BOOL ok = p.heads && CGPathContainsPoint(p.heads,NULL,inside,false)
+            && !CGPathContainsPoint(p.heads,NULL,wrong,false);
+        rseaRelease(p);
+        if (!ok) return 212+i;
+    }
     RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,880,620)];
     v.source = source;
     [v configure];

@@ -82,12 +82,19 @@ pub(super) struct Picture {
     pub bytes: Vec<u8>,
 }
 
-fn picture(bytes: Vec<u8>, remaining: &mut u64) -> Result<Picture, String> {
+// Skip unavailable source images on export. The same failure in a supplied
+// archive invalidates the whole import. Exceeding the batch limit always fails.
+fn picture(bytes: Vec<u8>, remaining: &mut u64) -> Result<Option<Picture>, String> {
     use image::ImageFormat;
-    let extension = match image::guess_format(&bytes).map_err(|_| invalid())? {
+    let Ok(format) = image::guess_format(&bytes) else {
+        return Ok(None);
+    };
+    let extension = match format {
         ImageFormat::Gif => {
             let mut budget = crate::image_gif::snapshot::GIF_PIXEL_BUDGET;
-            validate_animation(&bytes, &mut budget).map_err(|_| invalid())?;
+            if validate_animation(&bytes, &mut budget).is_err() {
+                return Ok(None);
+            }
             let pixels = crate::image_gif::snapshot::GIF_PIXEL_BUDGET - budget;
             *remaining = remaining.checked_sub(pixels).ok_or_else(limit)?;
             "gif"
@@ -96,9 +103,11 @@ fn picture(bytes: Vec<u8>, remaining: &mut u64) -> Result<Picture, String> {
             if (format == ImageFormat::Png && !bytes.ends_with(b"\0\0\0\0IEND\xae\x42\x60\x82"))
                 || (format == ImageFormat::Jpeg && !bytes.ends_with(&[0xff, 0xd9]))
             {
-                return Err(invalid());
+                return Ok(None);
             }
-            let info = validate_image(&bytes).map_err(|_| invalid())?;
+            let Ok(info) = validate_image(&bytes) else {
+                return Ok(None);
+            };
             *remaining = remaining
                 .checked_sub(u64::from(info.width) * u64::from(info.height))
                 .ok_or_else(limit)?;
@@ -108,9 +117,9 @@ fn picture(bytes: Vec<u8>, remaining: &mut u64) -> Result<Picture, String> {
                 "jpg"
             }
         }
-        _ => return Err(invalid()),
+        _ => return Ok(None),
     };
-    Ok(Picture { extension, bytes })
+    Ok(Some(Picture { extension, bytes }))
 }
 
 pub(super) struct Package {
@@ -164,7 +173,9 @@ impl Package {
                 };
                 let length = bytes.len();
                 budget = budget.checked_sub(length).ok_or_else(limit)?;
-                let value = picture(bytes, &mut remaining)?;
+                let Some(value) = picture(bytes, &mut remaining)? else {
+                    continue;
+                };
                 package.pictures.insert(index, value);
                 // Some legacy image titles were filled with the local locator.
                 let title = name.trim();
@@ -378,7 +389,7 @@ impl Package {
                 if size == 0 || size > MAX_IMAGE_BYTES || size > data.len() {
                     return Err(invalid());
                 }
-                let image = picture(data[..size].to_vec(), &mut remaining)?;
+                let image = picture(data[..size].to_vec(), &mut remaining)?.ok_or_else(invalid)?;
                 package.pictures.insert(package.entries.len(), image);
                 data = &data[size..];
             }

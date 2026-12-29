@@ -129,7 +129,13 @@ static RSEArrowPaths rseaPaths(RSEAxis s, RSEArrowKind kind, CGFloat width) {
         }
         if (kind == RSEAClassic) {
             CGFloat side = MIN(length,width*5);
-            rseaHead(paths.heads,s.b,rseaUnit(CGPointZero,rseaDerivative(s,1)),side*cos(.48),side*sin(.48),YES);
+            // If the quadratic control point coincides with the tip, the
+            // endpoint derivative vanishes. The limiting tangent then follows
+            // the chord, including vertical and leftward arrows.
+            CGPoint tangent = rseaDerivative(s,1);
+            CGPoint direction = hypot(tangent.x,tangent.y) < 1e-8
+                ? rseaUnit(s.a,s.b) : rseaUnit(CGPointZero,tangent);
+            rseaHead(paths.heads,s.b,direction,side*cos(.48),side*sin(.48),YES);
         } else {
             CGFloat side = 6+4.2*width, angle = 19*M_PI/180;
             CGFloat depth = paths.filled ? 3.2*width : side*cos(angle);
