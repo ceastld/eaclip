@@ -1,5 +1,6 @@
 //! Local favorites transfers use the same retained page and leave barrier
 //! as the other data controls. A preview is never a write authorization.
+use cliphost_core::i18n::tr;
 use std::{
     path::Path,
     sync::{
@@ -7,6 +8,10 @@ use std::{
         Arc,
     },
 };
+
+#[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+#[path = "macos_favorite_export.rs"]
+pub(crate) mod macos_favorite_export;
 
 type Ticket = Arc<AtomicBool>;
 
@@ -135,6 +140,27 @@ fn size_label(bytes: usize) -> String {
     } else {
         format!("{:.1} MiB", bytes as f64 / (1024. * 1024.))
     }
+}
+
+fn export_scope() -> &'static str {
+    tr(
+        "新建文件，不覆盖。富文本和链接仅保留文字。跳过文件、动作、无正文的富文本及外部或不可读的图片。",
+        "Creates a new file. Rich text and links become plain text. Skips files, actions, rich text without a text body, and external or unreadable images.",
+    )
+}
+
+fn image_warning() -> &'static str {
+    tr(
+        "PNG、JPEG、GIF 原样保存，可能含拍摄位置等元数据。",
+        "Original PNG, JPEG and GIF files may include location and other metadata.",
+    )
+}
+
+fn export_warning() -> &'static str {
+    tr(
+        "文件未加密，任何拿到文件的人都能读取。请妥善保管。",
+        "Anyone with this unencrypted file can read it. Keep it safe.",
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -431,19 +457,14 @@ mod native {
                             tr("在总目录新建「导入的收藏」，不覆盖原有收藏。若已开启同步，新内容也按现有设置同步。",
                                 "Adds a new top-level Imported Favorites folder without overwriting favorites. Existing sync settings apply to imported items.")
                         } else {
-                            tr("新建文件，不覆盖。富文本和链接仅保留文字。跳过文件、动作、无正文的富文本及外部或不可读的图片。",
-                                "Creates a new file. Rich text and links become plain text. Skips files, actions, rich text without a text body, and external or unreadable images.")
+                            super::export_scope()
                         }))
-                        .when(plan.images > 0, |row| row.child(description().child(tr(
-                            "PNG、JPEG、GIF 原样保存，可能含拍摄位置等元数据。",
-                            "Original PNG, JPEG and GIF files may include location and other metadata.",
-                        ))))
+                        .when(plan.images > 0, |row| row.child(description().child(super::image_warning())))
                         .child(description().text_color(color(&self.theme.error)).child(if import {
                             tr("文件未加密。请只导入来源可信的文件。",
                                 "Unencrypted file. Import only if you trust its source.")
                         } else {
-                            tr("文件未加密，任何拿到文件的人都能读取。请妥善保管。",
-                                "Anyone with this unencrypted file can read it. Keep it safe.")
+                            super::export_warning()
                         }));
                     if !portable(plan) {
                         row = row.child(description().child(tr(

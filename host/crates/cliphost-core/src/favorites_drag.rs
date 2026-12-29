@@ -303,6 +303,26 @@ impl Graph {
     }
 }
 
+/// Keep the panel's effective order, including shared and legacy parent-only
+/// edges, but do not follow an owner outside this explicitly selected subtree.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn selected_subtree(items: &[FavorRecord], id: &str) -> Result<Vec<FavorRecord>, String> {
+    let graph = Graph::new(items, &[]);
+    let order = graph.subtree(&[id.to_owned()])?;
+    let selected: HashSet<_> = order.iter().map(String::as_str).collect();
+    order.iter().map(|key| {
+        let mut row = graph.rows.get(key).ok_or_else(|| CONFLICT.to_owned())?.clone();
+        row.children = graph.children[key].clone();
+        if !row.is_folder && !row.children.is_empty() {
+            return Err(CONFLICT.into());
+        }
+        if row.parent_id.as_deref().is_some_and(|owner| !selected.contains(owner)) {
+            row.parent_id = None;
+        }
+        Ok(row)
+    }).collect()
+}
+
 fn parent_value(parent: &Option<String>) -> Result<Option<&str>, String> {
     match parent.as_deref() {
         None => Ok(None),

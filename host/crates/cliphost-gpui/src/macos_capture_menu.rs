@@ -328,7 +328,7 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
                         11 => return begin_capture(handle, &busy, CaptureMode::QuickSave, cx),
                         18 => editor::open_save_settings(),
                         17 => {
-                            show_search(&host, cx);
+                            cliphost_gpui::macos_return::show_search(&host, token, cx);
                             return;
                         }
                         16 => {

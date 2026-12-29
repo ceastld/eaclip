@@ -277,6 +277,7 @@ pub enum ItemAction {
     PastePlainTo = 1 << 31,
     PasteReversedTo = 1 << 32,
     RevealFolder = 1 << 33,
+    ExportFavorites = 1 << 34,
 }
 
 fn menu_mask(actions: &[ItemAction]) -> u64 {
@@ -368,6 +369,13 @@ mod tests {
         assert_eq!(menu_choice(&choices, reverse | 1), None);
         assert_eq!(menu_choice(&choices, 0), None);
         assert_eq!(menu_choice(&choices, 1 << 31), Some(PastePlainTo));
+        let export = 1u64 << 34;
+        assert_eq!(menu_choice(&choices, export), None);
+        assert_eq!(menu_mask(&[ExportFavorites]), export);
+        assert_eq!(
+            menu_choice(&[ExportFavorites], export),
+            Some(ExportFavorites)
+        );
     }
 
     #[test]

@@ -302,6 +302,103 @@ fn prepare(host: &HostState, ids: &[String]) -> Result<MacListPaste, String> {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn macos_ceabox_paste_checks_displayed_revision_window_and_board_without_fallback() {
+    use crate::ceabox::{clip_item, favor_item, CeaBoxSource};
+    let (_root, host) = fixture();
+    host.ceabox_set_hwnd(700);
+    host.ceabox_show(CeaBoxSource::All, None);
+    let mut text = ClipRecord::new_text("example", "fixture");
+    text.kind = ClipKind::HtmlClipItem;
+    text.html_data = Some("<b>example</b>".into());
+    host.store().lock().insert_clip(&text, true).unwrap();
+    let stored = host.store().lock().get_clip(&text.id).unwrap();
+    let item = clip_item(&stored);
+    let version = (1i64 << 32) + 35;
+    let capture =
+        |request, v| Selection::search(&host, request, v, Instant::now() + Duration::from_secs(10));
+    let ticket = host.search_paste_fixture(&item, version);
+    assert!(host
+        .macos_prepare_search_paste(ticket.clone(), version)
+        .is_err());
+    assert!(capture(ticket, 35).is_err());
+    let stale = host.search_paste_fixture(&item, version);
+    host.ceabox_retire_execution();
+    assert!(capture(stale, version).is_err());
+    let hidden = host.search_paste_fixture(&item, version);
+    host.inner
+        .lock()
+        .deferred_hidden
+        .lock()
+        .insert(text.id.clone());
+    assert!(capture(hidden, version).is_err());
+    host.inner.lock().deferred_hidden.lock().clear();
+    let changed = host.search_paste_fixture(&item, version);
+    let mut edit = stored;
+    edit.html_data = Some("<i>example</i>".into());
+    host.store().lock().save_clip(&edit).unwrap();
+    assert!(capture(changed, version).is_err());
+    let favor = FavorRecord::from_clip(&edit, None);
+    host.store().lock().insert_favor(&favor).unwrap();
+    let saved = host.store().lock().get_favor(&favor.id).unwrap();
+    let visible = favor_item(&saved, String::new());
+    let request = host.search_paste_fixture(&visible, version);
+    let (selection, rows) = capture(request.clone(), version).unwrap();
+    assert_eq!(rows[0].body_text, favor.body_text);
+    assert!(capture(request.clone(), version).is_err());
+    assert!(host
+        .execute_native_ceabox(&request, &visible.target)
+        .is_err());
+    assert!(selection.current(&host));
+    host.ceabox_hide();
+    assert!(!selection.current(&host));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_ceabox_paste_private_board_retires_before_delivery_or_press() {
+    use crate::ceabox::{clip_item, CeaBoxSource};
+    use std::cell::Cell;
+    let (_root, host) = fixture();
+    host.ceabox_set_hwnd(700);
+    host.ceabox_show(CeaBoxSource::All, None);
+    host.inner.lock().window_visible = false; // independent of the main list
+    let row = ClipRecord::new_text("fixture", "app");
+    host.store().lock().insert_clip(&row, true).unwrap();
+    for mode in 0..5 {
+        let item = clip_item(&host.store().lock().get_clip(&row.id).unwrap());
+        let request = host.search_paste_fixture(&item, 7);
+        let (selection, rows) =
+            Selection::search(&host, request, 7, Instant::now() + Duration::from_secs(10)).unwrap();
+        let plan = MacListPaste::prepare(&host, selection, &rows).unwrap();
+        if mode == 1 {
+            host.ceabox_retire_execution();
+        }
+        let cancelled = AtomicBool::new(mode == 2);
+        let presses = Cell::new(0);
+        let result = plan.deliver(
+            &host,
+            &cancelled,
+            || Ok(()),
+            |_, press, gate| {
+                if (!press && mode == 3) || (press && mode == 4) {
+                    host.ceabox_retire_execution();
+                }
+                if !gate() {
+                    return Err(retired());
+                }
+                if press {
+                    presses.set(presses.get() + 1);
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(result.is_ok(), mode == 0);
+        assert_eq!(presses.get(), usize::from(mode == 0));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn macos_list_paste_private_board_only_press_once_after_version_and_final_guards() {
     use std::cell::Cell;
     fn transferable<T: Send>() {}

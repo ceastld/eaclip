@@ -6,6 +6,10 @@ use super::macos_local_paths::Stamp;
 use super::*;
 use std::fs::File;
 
+#[path = "macos_selection_export.rs"]
+mod selection;
+pub use selection::MacSelectionExport;
+
 #[cfg(test)]
 #[path = "macos_favorite_transfer_tests.rs"]
 mod tests;
@@ -43,7 +47,7 @@ fn snapshot(
 enum Direction {
     Export {
         bytes: Vec<u8>,
-        directory: Arc<File>,
+        directory: Option<Arc<File>>,
         sources: Vec<(PathBuf, Stamp)>,
     },
     Import {
@@ -65,6 +69,7 @@ pub struct MacFavoriteTransfer {
     store: Arc<Mutex<AppStore>>,
     paths: AppPaths,
     revision: String,
+    selection: Option<selection::Scope>,
     direction: Direction,
 }
 
@@ -77,7 +82,12 @@ impl MacFavoriteTransfer {
         &self.path
     }
 
-    fn current(&self, inner: &HostInner, cancelled: &AtomicBool) -> Result<(), String> {
+    fn current(
+        &self,
+        host: &HostState,
+        inner: &HostInner,
+        cancelled: &AtomicBool,
+    ) -> Result<(), String> {
         if cancelled.load(Ordering::Acquire) {
             return Err(changed());
         }
@@ -87,6 +97,9 @@ impl MacFavoriteTransfer {
             || inner.paths.image_library != self.paths.image_library
         {
             return Err(changed());
+        }
+        if let Some(scope) = &self.selection {
+            scope.verify(host, inner)?;
         }
         Ok(())
     }
@@ -106,6 +119,7 @@ impl MacFavoriteTransfer {
                     .parent()
                     .and_then(Path::to_str)
                     .ok_or_else(local)?;
+                let directory = directory.as_ref().ok_or_else(local)?;
                 macos_local_paths::verify_pin(parent, directory).map_err(|_| changed())?;
                 for (path, stamp) in sources {
                     stamp.verify(path)?;
@@ -116,6 +130,14 @@ impl MacFavoriteTransfer {
     }
 
     fn check_favorites(&self, db: &AppStore) -> Result<Vec<String>, String> {
+        if let Some(scope) = &self.selection {
+            if let Some(revision) = scope.history_revision(db)? {
+                if revision != self.revision {
+                    return Err(changed());
+                }
+                return Ok(Vec::new());
+            }
+        }
         let (_, roots, revision) = snapshot(db, &self.paths)?;
         if revision != self.revision {
             return Err(changed());
@@ -132,12 +154,12 @@ impl MacFavoriteTransfer {
         if host.keyboard_input_qa {
             return Err(changed());
         }
-        self.current(&host.inner.lock(), cancelled)?;
+        self.current(host, &host.inner.lock(), cancelled)?;
         // The final gate runs under a database lock, so only that check
         // must avoid waiting for the host. Ordinary reads can run during I/O.
         let gate = || {
             let inner = host.inner.try_lock().ok_or_else(changed)?;
-            self.current(&inner, cancelled)
+            self.current(host, &inner, cancelled)
         };
         self.check_source()?;
         match &self.direction {
@@ -151,7 +173,8 @@ impl MacFavoriteTransfer {
                     .and_then(|s| s.to_str())
                     .ok_or_else(local)?;
                 let temp = format!(".eaclip-{}.part", Uuid::new_v4().simple());
-                let file = Asset::write_new(directory.clone(), parent, &temp, bytes)?;
+                let file =
+                    Asset::write_new(directory.clone().ok_or_else(local)?, parent, &temp, bytes)?;
                 before_commit();
                 let _operation = host.settings_operation.lock();
                 let db = self.store.lock();
@@ -171,7 +194,7 @@ impl MacFavoriteTransfer {
                     None
                 };
                 let rows = package.materialize(|image| {
-                    self.current(&host.inner.lock(), cancelled)?;
+                    self.current(host, &host.inner.lock(), cancelled)?;
                     let leaf = format!("favorite-{}.{}", Uuid::new_v4().simple(), image.extension);
                     let mut asset = Asset::write_new(
                         directory.clone().ok_or_else(failed)?,
@@ -229,19 +252,43 @@ impl HostState {
     ) -> Result<MacFavoriteTransfer, String> {
         let (store, paths) = self.favorite_transfer_target()?;
         let handle = macos_local_paths::open_image_library(directory).ok_or_else(local)?;
-        let path = directory.join(format!(
-            "EaClip-{}-{}.eaclip-favorites",
-            Local::now().format("%Y%m%d-%H%M%S"),
-            Uuid::new_v4().simple()
-        ));
-        path.to_str().ok_or_else(local)?;
         let (items, roots, revision) = {
             let _operation = self.settings_operation.lock();
             let db = store.lock();
             snapshot(&db, &paths)?
         };
+        Self::prepare_export(
+            store,
+            paths,
+            &items,
+            &roots,
+            revision,
+            None,
+            Some((directory, handle)),
+        )
+    }
+
+    fn prepare_export(
+        store: Arc<Mutex<AppStore>>,
+        paths: AppPaths,
+        items: &[FavorRecord],
+        roots: &[String],
+        revision: String,
+        selection: Option<selection::Scope>,
+        directory: Option<(&Path, File)>,
+    ) -> Result<MacFavoriteTransfer, String> {
+        let name = format!(
+            "EaClip-{}-{}.eaclip-favorites",
+            Local::now().format("%Y%m%d-%H%M%S"),
+            Uuid::new_v4().simple()
+        );
+        let (path, directory) = match directory {
+            Some((directory, handle)) => (directory.join(name), Some(Arc::new(handle))),
+            None => (PathBuf::from(name), None),
+        };
+        path.to_str().ok_or_else(local)?;
         let mut sources = Vec::new();
-        let (package, skipped) = Package::collect(&items, &roots, |locator| {
+        let (package, skipped) = Package::collect(items, roots, |locator| {
             let Ok(path) = favorites_drag::macos_drag_asset_path(locator, &paths.image_library)
             else {
                 return Ok(None);
@@ -258,6 +305,9 @@ impl HostState {
                 return Ok(None);
             };
             stamp.verify(&path)?;
+            if let Some(scope) = &selection {
+                scope.verify_image(locator, &bytes)?;
+            }
             if !matches!(
                 image::guess_format(&bytes),
                 Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::Gif)
@@ -267,6 +317,9 @@ impl HostState {
             sources.push((path, stamp));
             Ok(Some(bytes))
         })?;
+        if skipped != 0 && selection.as_ref().is_some_and(|scope| !scope.folder) {
+            return Err(selection::unsupported());
+        }
         let (folders, texts, images) = package.counts();
         let bytes = package.encode()?;
         Ok(MacFavoriteTransfer {
@@ -279,9 +332,10 @@ impl HostState {
             store,
             paths,
             revision,
+            selection,
             direction: Direction::Export {
                 bytes,
-                directory: Arc::new(handle),
+                directory,
                 sources,
             },
         })
@@ -317,6 +371,7 @@ impl HostState {
             store,
             paths,
             revision,
+            selection: None,
             direction: Direction::Import {
                 package,
                 source,

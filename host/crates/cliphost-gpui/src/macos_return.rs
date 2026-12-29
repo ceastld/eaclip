@@ -40,6 +40,20 @@ struct Offer {
     claimed: Cell<bool>,
 }
 
+// Setting the initial CeaBox window id advances its generation once. A second
+// show, a hide or a replacement invocation must not inherit the pending token.
+fn search_binding(
+    generation: u64,
+    before: cliphost_core::host::CeaBoxNativeSnapshot,
+    after: cliphost_core::host::CeaBoxNativeSnapshot,
+) -> bool {
+    before.visible
+        && before.generation == generation
+        && after.visible
+        && after.hwnd != 0
+        && after.generation == generation.wrapping_add(u64::from(before.hwnd != after.hwnd))
+}
+
 impl Offer {
     fn matches(&self, activation: (isize, u64), route: &str) -> bool {
         self.activation == activation
@@ -68,9 +82,11 @@ impl Offer {
 }
 
 #[cfg(all(target_os = "macos", feature = "fusion"))]
-pub use native::show;
+pub(crate) use native::{
+    bind_search, claim_search, destination, paste, returning, route_changed, search_destination,
+};
 #[cfg(all(target_os = "macos", feature = "fusion"))]
-pub(crate) use native::{destination, paste, returning, route_changed};
+pub use native::{show, show_search};
 
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 mod native {
@@ -116,6 +132,7 @@ mod native {
 
     struct Session {
         offer: Offer,
+        search: bool,
         host: Arc<HostState>,
         version: i64,
         cancelled: Arc<AtomicBool>,
@@ -124,6 +141,8 @@ mod native {
 
     thread_local! {
         static ACTIVE: RefCell<Option<Rc<Session>>> = const { RefCell::new(None) };
+        static PENDING_SEARCH: RefCell<Option<(std::sync::Weak<HostState>, u64, u64)>> =
+            const { RefCell::new(None) };
     }
 
     fn active() -> Option<Rc<Session>> {
@@ -184,6 +203,12 @@ mod native {
         }
 
         fn current(&self) -> bool {
+            if self.search {
+                let s = self.host.ceabox_native_snapshot();
+                return s.visible
+                    && (s.hwnd, s.generation) == self.offer.activation
+                    && !self.cancelled.load(Ordering::Acquire);
+            }
             self.offer.matches(
                 self.host.native_clipboard_activation_stamp(),
                 &self.host.native_clipboard_route(),
@@ -230,6 +255,110 @@ mod native {
         }
     }
 
+    // The status callback runs before CeaBox exists. Defer activation until
+    // bind_search can bind exactly that command's actual GPUI window.
+    pub fn show_search(host: &Arc<HostState>, token: u64, cx: &mut App) {
+        let generation = host.ceabox_native_snapshot().generation.wrapping_add(1);
+        host.ceabox_show(cliphost_core::ceabox::CeaBoxSource::All, None);
+        PENDING_SEARCH.with(|slot| {
+            slot.replace((token != 0).then(|| (Arc::downgrade(host), generation, token)))
+        });
+        if token == 0 {
+            cx.activate(true);
+        }
+    }
+
+    pub(crate) fn bind_search(
+        host: &Arc<HostState>,
+        before: cliphost_core::host::CeaBoxNativeSnapshot,
+        window: &Window,
+        cx: &mut App,
+    ) {
+        let Some((owner, generation, token)) = PENDING_SEARCH.with(|slot| slot.take()) else {
+            return;
+        };
+        let s = host.ceabox_native_snapshot();
+        let bound = (search_binding(generation, before, s) && owner.ptr_eq(&Arc::downgrade(host)))
+            .then(|| bind(token, window))
+            .flatten();
+        let Some((destination, version)) = bound else {
+            unsafe { ec_return_end(token) };
+            return;
+        };
+        let session = Rc::new(Session {
+            offer: Offer {
+                activation: (s.hwnd, s.generation),
+                destination,
+                favorites_page: false,
+                claimed: Cell::new(false),
+            },
+            search: true,
+            host: host.clone(),
+            version,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            presentation: Cell::new(None),
+        });
+        ACTIVE.with(|slot| slot.replace(Some(session.clone())));
+        cx.spawn(async move |cx| {
+            while session.current() && session.stage() == OPENING {
+                Timer::after(Duration::from_millis(30)).await;
+            }
+            let _ = cx.update(|cx| cx.refresh_windows());
+            while session.current() && session.stage() != 0 {
+                Timer::after(Duration::from_millis(150)).await;
+            }
+            session.end();
+            let _ = cx.update(|cx| cx.refresh_windows());
+        })
+        .detach();
+    }
+
+    pub(crate) fn search_destination(host: &Arc<HostState>) -> Option<Destination> {
+        let s = active()?;
+        (s.search
+            && Arc::ptr_eq(host, &s.host)
+            && !s.offer.claimed.get()
+            && s.current()
+            && s.stage() == CHOOSING
+            && host.macos_history_output_idle())
+        .then(|| s.offer.destination.clone())
+    }
+
+    pub(crate) struct SearchReturn(Rc<Session>);
+
+    pub(crate) fn claim_search(host: &Arc<HostState>, shown: &Destination) -> Option<SearchReturn> {
+        let s = active()?;
+        if !s.search
+            || !Arc::ptr_eq(host, &s.host)
+            || !s.current()
+            || s.stage() != CHOOSING
+            || !host.macos_history_output_idle()
+            || !s.offer.claim(shown, 1, false)
+        {
+            return None;
+        }
+        Some(SearchReturn(s))
+    }
+
+    impl SearchReturn {
+        pub(crate) fn version(&self) -> i64 {
+            self.0.version
+        }
+        pub(crate) async fn deliver(
+            self,
+            data: MacListPaste,
+            cx: &mut AsyncApp,
+        ) -> Result<(), String> {
+            self.0.deliver(data, cx).await
+        }
+    }
+
+    impl Drop for SearchReturn {
+        fn drop(&mut self) {
+            self.0.end();
+        }
+    }
+
     /// A normal show has no AX snapshot. Only the status item's explicit
     /// opt-in path can create one, before EaClip becomes the foreground app.
     pub fn show(
@@ -265,6 +394,7 @@ mod native {
         };
         let session = Rc::new(Session {
             offer,
+            search: false,
             host,
             version,
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -309,7 +439,8 @@ mod native {
     // between consecutive workspace checks.
     pub(crate) fn route_changed(host: &Arc<HostState>, route: &str) {
         if let Some(s) = active() {
-            if Arc::ptr_eq(host, &s.host)
+            if !s.search
+                && Arc::ptr_eq(host, &s.host)
                 && s.presentation.get().is_some()
                 && !s
                     .offer
@@ -322,7 +453,8 @@ mod native {
 
     pub(crate) fn destination(host: &Arc<HostState>) -> Option<Destination> {
         let s = active()?;
-        (Arc::ptr_eq(host, &s.host)
+        (!s.search
+            && Arc::ptr_eq(host, &s.host)
             && !s.offer.claimed.get()
             && s.current()
             && s.stage() == CHOOSING)
@@ -330,7 +462,7 @@ mod native {
     }
 
     pub(crate) fn returning(host: &Arc<HostState>) -> bool {
-        active().is_some_and(|s| Arc::ptr_eq(host, &s.host) && s.offer.claimed.get())
+        active().is_some_and(|s| !s.search && Arc::ptr_eq(host, &s.host) && s.offer.claimed.get())
     }
 
     pub(crate) fn paste(
@@ -344,7 +476,8 @@ mod native {
     ) -> Result<(), String> {
         let s = active().ok_or_else(stale)?;
         let request = host.capture_native_clipboard_action(None)?;
-        if !Arc::ptr_eq(&host, &s.host)
+        if s.search
+            || !Arc::ptr_eq(&host, &s.host)
             || !s.current()
             || s.stage() != CHOOSING
             || prepared.as_ref().is_some_and(|batch| {
@@ -417,6 +550,34 @@ mod tests {
             favorites_page,
             claimed: Cell::new(false),
         }
+    }
+
+    #[test]
+    fn macos_return_search_binds_only_the_requested_presentation() {
+        let first = cliphost_core::host::CeaBoxNativeSnapshot {
+            visible: true,
+            pinned: false,
+            generation: 4,
+            hwnd: 0,
+            source: cliphost_core::ceabox::CeaBoxSource::All,
+            executing: false,
+        };
+        let shown = cliphost_core::host::CeaBoxNativeSnapshot {
+            generation: 5,
+            hwnd: 31,
+            ..first
+        };
+        assert!(search_binding(4, first, shown));
+        assert!(search_binding(5, shown, shown));
+        assert!(!search_binding(4, first, first));
+        assert!(!search_binding(4, shown, shown));
+        let mut next = shown;
+        next.visible = false;
+        assert!(!search_binding(4, first, next));
+        next.visible = true;
+        next.generation += 1;
+        assert!(!search_binding(4, first, next));
+        assert!(!search_binding(5, shown, next));
     }
 
     #[test]

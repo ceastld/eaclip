@@ -29,6 +29,41 @@ fn png() -> Vec<u8> {
 }
 
 #[test]
+fn macos_selected_export_keeps_only_descendants_and_internal_shared_edges() {
+    let mut parent = folder("outside owner");
+    let mut sub = folder("selected");
+    sub.parent_id = Some(parent.id.clone());
+    let mut nested = folder("nested");
+    nested.parent_id = Some(sub.id.clone());
+    let shared = row("shared", Some(&parent));
+    let legacy = row("legacy", Some(&nested));
+    let secret = row("other private row", Some(&parent));
+    nested.children = vec![shared.id.clone()];
+    sub.children = vec![shared.id.clone(), nested.id.clone()];
+    parent.children = vec![sub.id.clone(), shared.id.clone(), secret.id.clone()];
+    let mut rows = [sub, parent, nested, shared, legacy, secret];
+    let selected = favorites_drag::selected_subtree(&rows, &rows[0].id).unwrap();
+    assert_eq!(selected.len(), 4);
+    assert!(selected[0].parent_id.is_none());
+    let (archive, skipped) = Package::collect(&selected, &[], |_| unreachable!()).unwrap();
+    assert_eq!((archive.counts(), skipped), ((2, 2, 0), 0));
+    let encoded = archive.encode().unwrap();
+    let display = String::from_utf8_lossy(&encoded);
+    assert!(!display.contains("outside owner") && !display.contains("other private row"));
+    let restored = archive.materialize(|_| unreachable!()).unwrap();
+    let nested = restored.iter().find(|row| row.name == "nested").unwrap();
+    let start = restored.iter().find(|row| row.name == "selected").unwrap();
+    assert_eq!(restored[0].children, [start.id.clone()]);
+    assert_eq!(start.children[0], nested.children[0]);
+    let one = favorites_drag::selected_subtree(&rows, &rows[3].id).unwrap();
+    assert_eq!(one.len(), 1);
+    assert!(one[0].parent_id.is_none());
+    let other = rows[5].id.clone();
+    rows[3].children.push(other);
+    assert!(favorites_drag::selected_subtree(&rows, &rows[3].id).is_err());
+}
+
+#[test]
 fn macos_transfer_roundtrip_preserves_shared_order_and_clears_provenance() {
     let mut a = folder("a");
     let mut b = folder("b");

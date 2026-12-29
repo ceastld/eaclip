@@ -37,6 +37,8 @@ mod help;
 pub(crate) use help::{version_info, CHANGELOG_URL, FEEDBACK_URL, PROJECT_URL, SITE_URL};
 #[path = "management_data.rs"]
 mod data;
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+pub(crate) use data::transfer::macos_favorite_export::run as export_favorites;
 
 /// Root gates new LAN actions before awaiting this on normal exit/restart.
 pub async fn flush_management_lan_writes() -> Result<(), String> {

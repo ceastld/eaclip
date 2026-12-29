@@ -2701,6 +2701,7 @@ bool rustshot_macos_pin_menu(uint64_t actions, uint64_t submenu, const uint8_t *
                 add(16384, @"按文件拆分", @"Split by File");
                 add(1024, @"收藏到总目录", @"Save to Favorites");
                 add(4096, @"选择收藏夹…", @"Save to Folder…");
+                add(1ull << 34, @"导出为收藏文件…", @"Export as Favorites File…");
                 add(64, @"置顶", @"Move to Top");
                 add(128, @"取消置顶", @"Unpin from Top");
                 add(256, @"切换置顶", @"Toggle Pin to Top");

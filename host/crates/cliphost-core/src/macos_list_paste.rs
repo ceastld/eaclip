@@ -104,9 +104,32 @@ impl HostState {
     }
 }
 
+enum Origin {
+    List {
+        _presentation: NativeRevealRequest,
+        ticket: NativeClipboardActionRequest,
+    },
+    #[cfg(target_os = "macos")]
+    Search {
+        request: NativeCeaBoxExecuteRequest,
+        revision: [u8; 32],
+    },
+}
+
+impl Origin {
+    fn current(&self, host: &HostState, inner: &HostInner) -> bool {
+        match self {
+            Self::List { ticket, .. } => host
+                .verify_native_clipboard_action_locked(inner, ticket)
+                .is_ok(),
+            #[cfg(target_os = "macos")]
+            Self::Search { request, .. } => host.search_paste_current(inner, request),
+        }
+    }
+}
+
 struct Selection {
-    _presentation: NativeRevealRequest,
-    ticket: NativeClipboardActionRequest,
+    origin: Origin,
     ids: Vec<String>,
     favorite: bool,
     plain: bool,
@@ -133,13 +156,41 @@ impl Selection {
     ) -> Result<(Self, Vec<ClipRecord>), String> {
         validate_batch(ids, favorite)?;
         let hold = host.hold_native_reveal(ticket.clone(), None)?;
+        let origin = Origin::List {
+            _presentation: hold,
+            ticket: ticket.clone(),
+        };
+        Self::capture_origin(host, ids, favorite, plain, origin, deadline)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn search(
+        host: &HostState,
+        request: NativeCeaBoxExecuteRequest,
+        version: i64,
+        deadline: Instant,
+    ) -> Result<(Self, Vec<ClipRecord>), String> {
+        let (id, favorite, revision) = host.claim_search_paste(&request, version)?;
+        let origin = Origin::Search { request, revision };
+        Self::capture_origin(host, &[id], favorite, false, origin, deadline)
+    }
+
+    fn capture_origin(
+        host: &HostState,
+        ids: &[String],
+        favorite: bool,
+        plain: bool,
+        origin: Origin,
+        deadline: Instant,
+    ) -> Result<(Self, Vec<ClipRecord>), String> {
         let mut selection = {
             let mut inner = host.inner.lock();
-            host.verify_native_clipboard_action_locked(&inner, ticket)?;
+            if !origin.current(host, &inner) {
+                return Err(retired());
+            }
             inner.macos_list_generation = inner.macos_list_generation.wrapping_add(1);
             Self {
-                _presentation: hold,
-                ticket: ticket.clone(),
+                origin,
                 ids: ids.to_vec(),
                 favorite,
                 plain,
@@ -173,9 +224,7 @@ impl Selection {
             || inner.fifo_generation != self.fifo_generation
             || inner.qp.cancel_generation != self.cancel_generation
             || !output_idle(inner)
-            || host
-                .verify_native_clipboard_action_locked(inner, &self.ticket)
-                .is_err()
+            || !self.origin.current(host, inner)
         {
             return false;
         }
@@ -190,15 +239,21 @@ impl Selection {
         {
             return false;
         }
-        let route = &inner.ui.clipboard_route;
-        if self.favorite {
-            return is_clipboard_chrome_route(route)
-                || route
-                    .strip_prefix("/favorites")
-                    .is_some_and(|tail| tail.is_empty() || tail.starts_with(['/', '?', '#']));
+        // The search window has its own presentation and execution epochs.
+        // Never borrow the clipboard page's visibility for a search result.
+        if matches!(self.origin, Origin::List { .. }) {
+            let route = &inner.ui.clipboard_route;
+            if !is_clipboard_chrome_route(route)
+                && !(self.favorite
+                    && route
+                        .strip_prefix("/favorites")
+                        .is_some_and(|tail| tail.is_empty() || tail.starts_with(['/', '?', '#'])))
+            {
+                return false;
+            }
         }
-        is_clipboard_chrome_route(route)
-            && inner.deferred_hidden.try_lock().is_some_and(|hidden| {
+        self.favorite
+            || inner.deferred_hidden.try_lock().is_some_and(|hidden| {
                 self.ids.iter().all(|id| {
                     !hidden.contains(id)
                         && !inner
@@ -236,11 +291,23 @@ impl Selection {
             }
             let item = if self.favorite {
                 let favor = db.get_favor(id).map_err(|_| retired())?;
+                #[cfg(target_os = "macos")]
+                if let Origin::Search { revision, .. } = &self.origin {
+                    if favor.is_folder || crate::ceabox::revision(&favor) != Some(*revision) {
+                        return Err(retired());
+                    }
+                }
                 serde_json::to_writer(&mut hash, &(&favor, &favor.storage_revision))
                     .map_err(|_| retired())?;
                 favor_as_clip(&favor).map_err(|_| unsupported())?
             } else {
                 let row = db.get_clip(id).map_err(|_| retired())?;
+                #[cfg(target_os = "macos")]
+                if let Origin::Search { revision, .. } = &self.origin {
+                    if crate::ceabox::clip_revision(&row) != Some(*revision) {
+                        return Err(retired());
+                    }
+                }
                 serde_json::to_writer(&mut hash, &(&row, &row.storage_revision))
                     .map_err(|_| retired())?;
                 row
@@ -521,6 +588,24 @@ mod native {
             ticket: &NativeClipboardActionRequest,
         ) -> Result<MacListPaste, String> {
             self.prepare_macos_list_output(ids, favorite, plain, None, version, ticket)
+        }
+
+        pub fn macos_prepare_search_paste(
+            &self,
+            request: NativeCeaBoxExecuteRequest,
+            version: i64,
+        ) -> Result<MacListPaste, String> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            self.require_external_effects("paste search result")?;
+            if pasteboard_version() != Some(version) {
+                return Err(retired());
+            }
+            let (selection, rows) = Selection::search(self, request, version, deadline)?;
+            let prepared = MacListPaste::prepare(self, selection, &rows)?;
+            if prepared.version != version || pasteboard_version() != Some(version) {
+                return Err(retired());
+            }
+            Ok(prepared)
         }
 
         pub fn macos_prepare_history_batch(
