@@ -132,12 +132,20 @@ mod win {
     // with replacement binds; GetProp followed by RemoveProp is not atomic.
     static OWNER_LINK_LOCK: Mutex<()> = Mutex::new(());
     const CACHE_BYTES: usize = 32 * 1024 * 1024;
+    const PREVIEW_IDLE: Duration = Duration::from_secs(30);
+    const SURFACE_IDLE_TIMER: usize = 5;
     const TEXT_FLAGS: DRAW_TEXT_FORMAT =
         DRAW_TEXT_FORMAT(DT_WORDBREAK.0 | DT_NOPREFIX.0 | DT_EDITCONTROL.0);
     use super::frames::Picture as Bitmap;
+    #[derive(Default)]
     struct Cache {
         entries: VecDeque<(String, Arc<Bitmap>)>,
         bytes: usize,
+        eviction: Option<CacheEviction>,
+    }
+    struct CacheEviction {
+        deadline: Instant,
+        task: tokio::task::JoinHandle<()>,
     }
     struct ImageInput {
         file: PathBuf,
@@ -228,6 +236,7 @@ mod win {
     #[derive(Default)]
     struct Render {
         shown: Option<Presentation>,
+        release_surface_at: Option<Instant>,
         offset: i32,
         wheel_remainder: i32,
         max_offset: i32,
@@ -414,9 +423,8 @@ mod win {
             state.owners.drain().collect()
         };
         shared.stopped.notify_waiters();
-        let mut cache = shared.cache.lock().unwrap();
-        cache.entries.clear();
-        cache.bytes = 0;
+        let cache = std::mem::take(&mut *shared.cache.lock().unwrap());
+        if let Some(eviction) = &cache.eviction { eviction.task.abort(); }
         drop(cache);
         // Do this before DestroyWindow can recycle the popup's numeric HWND.
         unlink_owners(shared, popup, owners);
@@ -468,24 +476,57 @@ mod win {
         }
         Ok(format!("{}:{}:{}:{:?}", dark, file.display(), metadata.len(), metadata.modified().ok()))
     }
-    fn cached_image(shared: &Shared, key: &str) -> Option<Arc<Bitmap>> {
+    // Hits, foreground decodes and speculative prefetches share one sleeper.
+    // Only the cache lock is needed at expiry. An active presentation has its
+    // own Arc, so it keeps painting even if its cached copy expires.
+    fn touch_cache(shared: &Arc<Shared>, cache: &mut Cache, now: Instant) {
+        let deadline = now + PREVIEW_IDLE;
+        if let Some(eviction) = cache.eviction.as_mut().filter(|job| !job.task.is_finished()) {
+            eviction.deadline = deadline;
+            return;
+        }
+        let weak = Arc::downgrade(shared);
+        let task = tokio::spawn(async move {
+            let mut next = deadline;
+            loop {
+                tokio::time::sleep_until(next.into()).await;
+                let Some(shared) = weak.upgrade() else { return; };
+                let Some(later) = expire_cache(&shared, Instant::now()) else { return; };
+                next = later;
+            }
+        });
+        cache.eviction = Some(CacheEviction { deadline, task });
+    }
+    fn expire_cache(shared: &Shared, now: Instant) -> Option<Instant> {
+        let mut cache = shared.cache.lock().unwrap();
+        let deadline = cache.eviction.as_ref()?.deadline;
+        if now < deadline { return Some(deadline); }
+        let expired = std::mem::take(&mut *cache);
+        drop(cache);
+        drop(expired);
+        None
+    }
+    fn cached_image(shared: &Arc<Shared>, key: &str) -> Option<Arc<Bitmap>> {
         let mut cache = shared.cache.lock().unwrap();
         let index = cache.entries.iter().position(|entry| entry.0 == key)?;
         let entry = cache.entries.remove(index).unwrap();
         let image = entry.1.clone();
         cache.entries.push_front(entry);
+        touch_cache(shared, &mut cache, Instant::now());
         Some(image)
     }
-    fn cache_image(shared: &Shared, key: String, image: &Arc<Bitmap>, generation: u64) -> Result<bool, String> {
+    fn cache_image(shared: &Arc<Shared>, key: String, image: &Arc<Bitmap>, generation: u64) -> Result<bool, String> {
         // Publishing a decoded cache entry and retiring the UI must be ordered.
         // The short control/cache critical section never spans I/O or decode.
         let state = shared.control.lock().unwrap();
         if state.closed { return Err(closed_error(&state)); }
         if state.generation != generation { return Ok(false); }
-        store_cache(&mut shared.cache.lock().unwrap(), key, image);
+        store_cache(shared, key, image);
         Ok(true)
     }
-    fn store_cache(cache: &mut Cache, key: String, image: &Arc<Bitmap>) {
+    fn store_cache(shared: &Arc<Shared>, key: String, image: &Arc<Bitmap>) {
+        if image.byte_len() > CACHE_BYTES { return; }
+        let mut cache = shared.cache.lock().unwrap();
         if let Some(index) = cache.entries.iter().position(|entry| entry.0 == key) {
             let (_, old) = cache.entries.remove(index).unwrap();
             cache.bytes -= old.byte_len();
@@ -496,12 +537,13 @@ mod win {
         }
         cache.bytes += image.byte_len();
         cache.entries.push_front((key, image.clone()));
+        touch_cache(shared, &mut cache, Instant::now());
     }
 
     fn shared_state() -> Arc<Shared> {
         Arc::new(Shared {
             control: Mutex::new(Control::default()),
-            cache: Mutex::new(Cache { entries: VecDeque::new(), bytes: 0 }),
+            cache: Mutex::new(Cache::default()),
             stopped: tokio::sync::Notify::new(),
             #[cfg(test)]
             created_hwnd: std::sync::atomic::AtomicIsize::new(0),
@@ -780,7 +822,7 @@ mod win {
                 let Ok(Some(image)) = super::frames::decode(&bytes, dark, open) else { return; };
                 let state = shared.control.lock().unwrap();
                 if state.closed { return; }
-                store_cache(&mut shared.cache.lock().unwrap(), key, &Arc::new(image));
+                store_cache(&shared, key, &Arc::new(image));
             }).await;
         }
         pub(crate) async fn request_with_options(
@@ -1228,12 +1270,35 @@ mod win {
         right
     }
     unsafe fn clear_presentation(hwnd: HWND, ui: &Ui) {
-        ui.render.lock().unwrap().clear();
+        let mut render = ui.render.lock().unwrap();
+        if render.shown.is_some() {
+            render.release_surface_at = Some(Instant::now() + PREVIEW_IDLE);
+            SetTimer(hwnd, SURFACE_IDLE_TIMER, PREVIEW_IDLE.as_millis() as u32, None);
+        }
+        render.clear();
+        drop(render);
         let _ = KillTimer(hwnd, 1);
         let _ = KillTimer(hwnd, 2);
         let _ = KillTimer(hwnd, 3);
         let _ = KillTimer(hwnd, 4);
         let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    // The DIB and its frame buffer can both retain the largest preview.
+    // Destroy them on the owning UI thread only. KillTimer does not retract
+    // a queued WM_TIMER, so recheck the current presentation and deadline.
+    unsafe fn release_idle_surface(hwnd: HWND, ui: &Ui, now: Instant) {
+        let mut render = ui.render.lock().unwrap();
+        let Some(deadline) = render.release_surface_at else { return; };
+        if now < deadline {
+            SetTimer(hwnd, SURFACE_IDLE_TIMER, (deadline - now).as_millis().max(1) as u32, None);
+            return;
+        }
+        let _ = KillTimer(hwnd, SURFACE_IDLE_TIMER);
+        render.release_surface_at = None;
+        if render.shown.is_some() { return; }
+        drop(render);
+        let surface = std::mem::take(&mut *ui.surface.lock().unwrap());
+        drop(surface);
     }
     unsafe fn measure(
         content: &Content,
@@ -1293,14 +1358,7 @@ mod win {
     unsafe fn apply(hwnd: HWND, ui: &Ui) {
         let pending = ui.shared.control.lock().unwrap().pending.take();
         match pending {
-            Some(Pending::Hide) => {
-                ui.render.lock().unwrap().clear();
-                let _ = KillTimer(hwnd, 1);
-                let _ = KillTimer(hwnd, 2);
-                let _ = KillTimer(hwnd, 3);
-                let _ = KillTimer(hwnd, 4);
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            }
+            Some(Pending::Hide) => clear_presentation(hwnd, ui),
             Some(Pending::Leave { generation, previous_generation, owner }) => {
                 if !current(&ui.shared, generation) { return; }
                 let mut render = ui.render.lock().unwrap();
@@ -1319,12 +1377,8 @@ mod win {
                 } else {
                     // A leave can replace the queued Hide/Show for a newer
                     // request. It must never revive the old rendered content.
-                    render.clear();
                     drop(render);
-                    let _ = KillTimer(hwnd, 1);
-                    let _ = KillTimer(hwnd, 2);
-                    let _ = KillTimer(hwnd, 3);
-                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    clear_presentation(hwnd, ui);
                 }
             }
             Some(Pending::Show(show)) => {
@@ -1533,9 +1587,11 @@ mod win {
                     .then(|| (Instant::now(), (from.left, from.top), (x, y)));
                 let fade = (show.glide && IsWindowVisible(hwnd).as_bool() && motion_enabled())
                     .then(Instant::now);
+                let _ = KillTimer(hwnd, SURFACE_IDLE_TIMER);
                 ui.render.lock().unwrap().clear();
                 *ui.render.lock().unwrap() = Render {
                     shown: Some(show),
+                    release_surface_at: None,
                     offset: 0,
                     wheel_remainder: 0,
                     max_offset,
@@ -1747,7 +1803,7 @@ mod win {
         let mut bounds = RECT::default();
         let _ = GetClientRect(hwnd, &mut bounds);
 
-        let mut render = ui.render.lock().unwrap();
+        let render = ui.render.lock().unwrap();
 
         if let Some(show) = &render.shown {
             let video_snapshot = show.content.video.as_ref().map(|video| video.player.snapshot());
@@ -1888,8 +1944,6 @@ mod win {
                 if !shown_valid(&ui.shared, show.generation) || !IsWindowVisible(handle(show.owner)).as_bool() {
                     surface.clear_link_hit();
                     drop(surface);
-                    render.clear();
-                    render.pressed_link = None;
                     drop(render);
                     clear_presentation(hwnd, ui);
                     return;
@@ -1911,8 +1965,6 @@ mod win {
                     eprintln!("Hover layered presentation failed: {error}; bounds={bounds:?}");
                     surface.clear_link_hit();
                     drop(surface);
-                    render.clear();
-                    render.pressed_link = None;
                     drop(render);
                     clear_presentation(hwnd, ui);
                     return;
@@ -2044,6 +2096,10 @@ mod win {
                     return LRESULT(0);
                 }
                 WM_TIMER => {
+                    if wp.0 == SURFACE_IDLE_TIMER {
+                        release_idle_surface(hwnd, ui, Instant::now());
+                        return LRESULT(0);
+                    }
                     if wp.0 == 4 {
                         glide_tick(hwnd, ui);
                         return LRESULT(0);
@@ -2090,12 +2146,8 @@ mod win {
                             .leaving
                             .is_some_and(|time| time.elapsed() >= Duration::from_millis(180))
                         {
-                            render.clear();
                             drop(render);
-                            let _ = KillTimer(hwnd, 1);
-                            let _ = KillTimer(hwnd, 2);
-                            let _ = KillTimer(hwnd, 3);
-                            let _ = ShowWindow(hwnd, SW_HIDE);
+                            clear_presentation(hwnd, ui);
                         } else if !in_popup && render.strip.as_ref().is_some_and(|s| s.hot.is_some() || s.pressed.is_some()) {
                             let strip = render.strip.as_mut().unwrap();
                             strip.hot = None;
@@ -2469,6 +2521,7 @@ mod win {
             fn drop(&mut self) {
                 unsafe {
                     let _ = KillTimer(self.popup.0, 1); let _ = KillTimer(self.popup.0, 2);
+                    let _ = KillTimer(self.popup.0, SURFACE_IDLE_TIMER);
                     // PeekMessage cannot remove WM_PAINT while its update region
                     // is invalid; an unpainted visible fixture would loop forever.
                     let _ = windows::Win32::Graphics::Gdi::ValidateRect(self.popup.0, None);
@@ -2479,6 +2532,86 @@ mod win {
                 }
             }
         }
+        #[test]
+        fn native_idle_surface_releases_hidden_buffers_and_ignores_stale_timers() {
+            let fixture = LeaveFixture::new();
+            let hwnd = fixture.popup.0;
+            let ui = &fixture.ui;
+            let owner = fixture.first.0.0 as isize;
+            let published = ui.surface.lock().unwrap().handles();
+            assert!(!published.1.is_invalid());
+            fixture.leave(owner, 2, true);
+            unsafe { apply(hwnd, ui); }
+            let first = ui.render.lock().unwrap().release_surface_at.unwrap();
+            assert_eq!(ui.surface.lock().unwrap().handles(), published);
+            test_runtime::block_on(fixture.svc.request(owner, 1.0,
+                request("text", 3, "original preview"), fixture.host.clone())).unwrap();
+            unsafe {
+                apply(hwnd, ui);
+                release_idle_surface(hwnd, ui, first);
+            }
+            assert!(ui.render.lock().unwrap().shown.is_some());
+            assert_eq!(ui.surface.lock().unwrap().handles(), published);
+            fixture.leave(owner, 4, true);
+            unsafe { apply(hwnd, ui); }
+            let due = ui.render.lock().unwrap().release_surface_at.unwrap();
+            unsafe { release_idle_surface(hwnd, ui, due - Duration::from_millis(1)); }
+            assert_eq!(ui.surface.lock().unwrap().handles(), published);
+            unsafe { release_idle_surface(hwnd, ui, due); }
+            assert!(ui.surface.lock().unwrap().handles().1.is_invalid());
+            assert!(ui.render.lock().unwrap().release_surface_at.is_none());
+        }
+
+        #[test]
+        fn native_idle_cache_prefetch_hits_extend_one_deadline_then_release_pixels() {
+            let fixture = LeaveFixture::new();
+            let file = fixture._data.path().join("prefetch.png");
+            image::RgbaImage::from_pixel(64, 48, image::Rgba([20, 90, 160, 255])).save(&file).unwrap();
+            let source = lifecycle_image_request(&file, 1).image_src.unwrap();
+            let prefetch = || test_runtime::block_on(
+                fixture.svc.prefetch_image(source.clone(), true, fixture.host.clone()));
+            prefetch();
+            let shared = &fixture.svc.shared;
+            let stale = Instant::now();
+            let (image, timer) = {
+                let mut cache = shared.cache.lock().unwrap();
+                let image = Arc::downgrade(&cache.entries[0].1);
+                let job = cache.eviction.as_mut().unwrap();
+                job.deadline = stale;
+                (image, job.task.abort_handle())
+            };
+            prefetch();
+            let due = expire_cache(shared, stale).expect("a prefetch hit must renew the deadline");
+            assert!(due >= stale + PREVIEW_IDLE);
+            {
+                let cache = shared.cache.lock().unwrap();
+                assert_eq!(cache.eviction.as_ref().unwrap().task.id(), timer.id());
+                assert!(image.ptr_eq(&Arc::downgrade(&cache.entries[0].1)));
+            }
+            assert!(expire_cache(shared, due).is_none());
+            timer.abort();
+            assert!(image.upgrade().is_none());
+            let cache = shared.cache.lock().unwrap();
+            assert!(cache.entries.is_empty() && cache.bytes == 0 && cache.eviction.is_none());
+        }
+
+        #[test]
+        fn native_idle_cache_never_pins_the_service_or_an_oversized_image() {
+            test_runtime::block_on(async {
+                let shared = shared_state();
+                let small = Arc::new(Bitmap::still(vec![0; 4], 1, 1));
+                assert!(cache_image(&shared, "small".into(), &small, 0).unwrap());
+                let large = Arc::new(Bitmap::still(vec![0; CACHE_BYTES + 4], 1, 1));
+                assert!(cache_image(&shared, "large".into(), &large, 0).unwrap());
+                assert_eq!(Arc::strong_count(&large), 1);
+                let hit = cached_image(&shared, "small").unwrap();
+                assert!(Arc::ptr_eq(&small, &hit));
+                let weak = Arc::downgrade(&shared);
+                drop(shared);
+                assert!(weak.upgrade().is_none());
+            });
+        }
+
         #[test]
         fn native_leave_queue_cancels_old_content_when_new_image_has_not_reached_ui() {
             let fixture = LeaveFixture::new();
@@ -3534,6 +3667,7 @@ mod win {
                 let ui = Ui {
                     shared: shared_state(),
                     render: Mutex::new(Render {
+                        release_surface_at: None,
                         shown: Some(Presentation {
                             content: Arc::new(Content { image: None, video: None, text: text("第一行\n第二行\n第三行"), dark: true, opener: None, truncated: false }),
                             owner: hwnd.0 as isize, anchor: RECT::default(), beside: None, scale: 1.0, generation: 1, glide: false, side_lock: false,

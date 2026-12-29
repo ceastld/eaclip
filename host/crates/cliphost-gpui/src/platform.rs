@@ -1672,22 +1672,30 @@ pub fn set_geometry(
     )
 }
 
-/// First placement for CeaBox only. Resolve the invocation monitor from the
-/// physical pointer, then move the hidden HWND there before correcting its
-/// logical client size against the destination monitor's actual window DPI.
-/// Callers own the one-time initialization flag; this never shows/activates.
-#[cfg(windows)]
 pub(crate) fn initialize_ceabox_geometry(
     window: &gpui::Window,
     client_size: (f64, f64),
 ) -> Result<(), String> {
+    initialize_centered_geometry(window, client_size, 0.)
+}
+
+/// Resolve the invocation monitor from the
+/// physical pointer, then move the hidden HWND there before correcting its
+/// logical client size against the destination monitor's actual window DPI.
+/// Callers own the one-time initialization flag; this never shows/activates.
+#[cfg(windows)]
+pub(crate) fn initialize_centered_geometry(
+    window: &gpui::Window,
+    client_size: (f64, f64),
+    cascade: f64,
+) -> Result<(), String> {
     use cliphost_core::window_place;
     let pointer = window_place::cursor_pos()
-        .ok_or_else(|| tr("无法读取 CeaBox 触发位置。", "Cannot read CeaBox invocation position.").to_string())?;
+        .ok_or_else(|| tr("无法读取鼠标位置。", "Cannot read the pointer position.").to_string())?;
     let area = window_place::overlay_work_area_from_point(pointer.0, pointer.1)
-        .ok_or_else(|| tr("无法读取 CeaBox 所在屏幕工作区。", "Cannot read the CeaBox monitor work area.").to_string())?;
+        .ok_or_else(|| tr("无法读取屏幕工作区。", "Cannot read the monitor work area.").to_string())?;
     let initial = ceabox_initial_rect(pointer, area, client_size)
-        .ok_or_else(|| tr("CeaBox 初始窗口尺寸无效。", "Invalid CeaBox initial window size.").to_string())?;
+        .ok_or_else(|| tr("初始窗口尺寸无效。", "Invalid initial window size.").to_string())?;
     post_native(window, Box::new(move |hwnd| {
         use windows::Win32::{Foundation::RECT, UI::WindowsAndMessaging::*};
         let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER;
@@ -1709,7 +1717,12 @@ pub(crate) fn initialize_ceabox_geometry(
             area.work,
             outer.right - outer.left,
             outer.bottom - outer.top,
-        ).ok_or_else(|| "Invalid CeaBox centered window rectangle.".to_string())?;
+        ).ok_or_else(|| "Invalid centered window rectangle.".to_string())?;
+        let position = window_place::clamp(
+            position.0 + (cascade * area.dpi_scale_x).round() as i32,
+            position.1 + (cascade * area.dpi_scale_y).round() as i32,
+            area.work, outer.right - outer.left, outer.bottom - outer.top,
+        );
         unsafe {
             SetWindowPos(hwnd, None, position.0, position.1, 0, 0, flags | SWP_NOSIZE)
                 .map_err(|error| error.to_string())?;
@@ -1746,9 +1759,10 @@ pub(crate) fn hide_ceabox(window: &gpui::Window) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn initialize_ceabox_geometry(
+pub(crate) fn initialize_centered_geometry(
     window: &gpui::Window,
     client_size: (f64, f64),
+    _: f64,
 ) -> Result<(), String> {
     // GPUI's creation bounds already center the non-Windows fixture.
     set_geometry(window, None, Some(client_size))

@@ -13,7 +13,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use gpui::{Image, ImageFormat};
+use gpui::{Image, ImageFormat, RenderImage};
 
 use crate::native_content::ContentImage;
 
@@ -31,6 +31,66 @@ const MISS: &str = "THUMB_CACHE_MISS";
 type CacheResult<T> = Result<T, &'static str>;
 type SharedResult = Result<ContentImage, String>;
 type Gate = Mutex<Option<SharedResult>>;
+
+// The list still owns the pixels and their budget. Index only live static
+// thumbnails so a second row can reuse the first row's decode after its
+// worker has exited. Neither the identity token nor the raster is pinned.
+const MAX_LIVE_DISPLAYS: usize = 512;
+
+struct WeakDisplay {
+    image: Weak<Image>,
+    render: Weak<RenderImage>,
+    width: f32,
+    height: f32,
+}
+
+impl WeakDisplay {
+    fn upgrade(&self) -> Option<ContentImage> {
+        Some(ContentImage {
+            image: self.image.upgrade()?,
+            render: Some(self.render.upgrade()?),
+            width: self.width,
+            height: self.height,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Registry {
+    gates: HashMap<PathBuf, Weak<Gate>>,
+    live: HashMap<PathBuf, WeakDisplay>,
+}
+
+impl Registry {
+    fn remember(&mut self, identity: PathBuf, image: &ContentImage) {
+        let Some(render) = &image.render else {
+            return;
+        };
+        if self.live.len() >= MAX_LIVE_DISPLAYS {
+            self.live.retain(|_, entry| {
+                entry.image.strong_count() != 0 && entry.render.strong_count() != 0
+            });
+        }
+        if self.live.len() < MAX_LIVE_DISPLAYS {
+            self.live.insert(
+                identity,
+                WeakDisplay {
+                    image: Arc::downgrade(&image.image),
+                    render: Arc::downgrade(render),
+                    width: image.width,
+                    height: image.height,
+                },
+            );
+        }
+    }
+}
+
+fn registry() -> std::sync::MutexGuard<'static, Registry> {
+    static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+    REGISTRY.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 #[derive(Clone, Copy)]
 struct Limits {
@@ -149,6 +209,12 @@ fn load_or_generate_prepared(
         }
         Ok(prepare_generated(image, display_height))
     });
+    // Publish before this gate can expire. The next caller will see either
+    // the gate or this weak entry; the source owner still verifies its file.
+    if let (Some(_), Ok(image)) = (display_height, &current) {
+        let identity = key_identity(root, &key);
+        registry().remember(identity, image);
+    }
     // Concurrent waiters also share a generated result when disk is read-only,
     // full, unsafe, or when the generator returned an admitted animation.
     *result = Some(current.clone());
@@ -177,24 +243,27 @@ fn display_cache_key(source_version: &str, height: u32) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-fn key_gate(root: &Path, key: &str) -> Arc<Gate> {
-    static GATES: OnceLock<Mutex<HashMap<PathBuf, Weak<Gate>>>> = OnceLock::new();
+fn key_identity(root: &Path, key: &str) -> PathBuf {
     let mut identity = normalized_root(root).join(key);
     #[cfg(windows)]
     {
         identity = PathBuf::from(identity.to_string_lossy().to_ascii_lowercase());
     }
-    let mut gates = GATES
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // Completed keys retain no image or strong reference between calls.
-    gates.retain(|_, value| value.strong_count() != 0);
-    if let Some(gate) = gates.get(&identity).and_then(Weak::upgrade) {
+    identity
+}
+
+fn key_gate(root: &Path, key: &str) -> Arc<Gate> {
+    let identity = key_identity(root, key);
+    let mut registry = registry();
+    registry.gates.retain(|_, value| value.strong_count() != 0);
+    if let Some(gate) = registry.gates.get(&identity).and_then(Weak::upgrade) {
         return gate;
     }
-    let gate = Arc::new(Mutex::new(None));
-    gates.insert(identity, Arc::downgrade(&gate));
+    // Never lock a gate while holding the registry. Concurrent waiters share
+    // this temporary strong result even if the original list row is retired.
+    let reused = registry.live.get(&identity).and_then(WeakDisplay::upgrade);
+    let gate = Arc::new(Mutex::new(reused.map(Ok)));
+    registry.gates.insert(identity, Arc::downgrade(&gate));
     gate
 }
 

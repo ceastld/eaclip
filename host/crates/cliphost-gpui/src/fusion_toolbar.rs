@@ -27,13 +27,15 @@ impl ButtonLayout {
 }
 
 impl ClipboardPreview {
-    fn capture_menu(&mut self, cx: &mut Context<Self>) {
+    fn capture_menu(&mut self, button: Option<(i32, i32, i32, i32)>, cx: &mut Context<Self>) {
         if let Some(host) = self.model.host() {
             self.close_more_menu(cx);
-            self.open_menu(
-                ClipboardMenu::Commands(menu_entries(&host.hotkey_binding_statuses())),
-                cx,
-            );
+            let menu = ClipboardMenu::Commands(menu_entries(&host.hotkey_binding_statuses()));
+            if let Some(button) = button {
+                self.open_menu_at(menu, MenuAnchor::Button(button), cx);
+            } else {
+                self.open_menu(menu, cx);
+            }
         }
     }
 
@@ -106,19 +108,26 @@ impl ClipboardPreview {
                         MouseButton::Right,
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            this.capture_menu(cx);
+                            this.capture_menu(None, cx);
                         }),
                     ),
             )
             .when(layout.arrow > 0., |group| {
+                let anchor = ButtonAnchor::default();
                 group.child(
                     button("capture-tools", layout.arrow)
+                        .relative()
+                        .child(anchor.track(false, cx))
                         .child(self.icon("chevron-down", l.icon_size, color(&t.text_secondary)))
                         .tooltip(preference_tooltip(
                             tr("截图与录屏", "Capture tools").into(),
                             t.clone(),
                         ))
-                        .on_click(cx.listener(|this, _, _, cx| this.capture_menu(cx))),
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let button = anchor.bounds()
+                                .and_then(|bounds| platform::client_rect_on_screen(window, bounds));
+                            this.capture_menu(button, cx)
+                        })),
                 )
             })
     }

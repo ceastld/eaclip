@@ -1110,7 +1110,7 @@ fn apply_canvas_block_mark(
     Ok(())
 }
 pub(super) use canvas_native::{
-    NativeCanvas as EditorTextInput, NativeCanvasEvent as EditorTextEvent,
+    Copy as EditorCopy, NativeCanvas as EditorTextInput, NativeCanvasEvent as EditorTextEvent,
 };
 
 #[path = "editor_im_insert.rs"]

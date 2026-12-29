@@ -105,6 +105,62 @@ fn stored_png_size(path: &Path) -> (u32, u32) {
 }
 
 #[test]
+fn live_display_reuses_both_arcs_without_disk_and_releases_them_with_the_last_row() {
+    let fixture = fixture();
+    let root = fixture.path();
+    let first = load_or_generate_display(root, "live", 13, || Ok(display(231))).unwrap();
+    fs::remove_file(display_file_for(root, "live", 13)).unwrap();
+    let second = load_or_generate_display(root, "live", 13, || panic!("already live")).unwrap();
+    assert_eq!((second.width, second.height), (3840.0, 1920.0));
+    assert!(Arc::ptr_eq(&first.image, &second.image));
+    assert!(Arc::ptr_eq(
+        first.render.as_ref().unwrap(),
+        second.render.as_ref().unwrap()
+    ));
+
+    let token = Arc::downgrade(&first.image);
+    let raster = Arc::downgrade(first.render.as_ref().unwrap());
+    drop((first, second));
+    assert!(token.upgrade().is_none());
+    assert!(raster.upgrade().is_none());
+    let regenerated = load_or_generate_display(root, "live", 13, || Ok(display(232))).unwrap();
+    assert_eq!(regenerated.render.unwrap().as_bytes(0).unwrap()[2], 232);
+}
+
+#[test]
+fn live_display_is_scoped_by_root_source_version_and_height() {
+    let primary = fixture();
+    let other = fixture();
+    let root = primary.path();
+    let first = load_or_generate_display(root, "revision-1", 11, || Ok(display(211))).unwrap();
+    for (path, version, height, color) in [
+        (other.path(), "revision-1", 11, 212),
+        (root, "revision-2", 11, 213),
+        (root, "revision-1", 12, 214),
+    ] {
+        let next = load_or_generate_display(path, version, height, || Ok(display(color))).unwrap();
+        assert_eq!(next.render.unwrap().as_bytes(0).unwrap()[2], color);
+    }
+    let again = load_or_generate_display(root, "revision-1", 11, || panic!("already live")).unwrap();
+    assert!(Arc::ptr_eq(&first.image, &again.image));
+}
+
+#[test]
+fn live_display_index_is_bounded_and_reclaims_expired_slots() {
+    let mut registry = Registry::default();
+    let prepared = prepare_generated(display(215), Some(12));
+    for id in 0..=MAX_LIVE_DISPLAYS {
+        registry.remember(PathBuf::from(id.to_string()), &prepared);
+    }
+    assert_eq!(registry.live.len(), MAX_LIVE_DISPLAYS);
+    drop(prepared);
+    let next = prepare_generated(display(216), Some(12));
+    registry.remember(PathBuf::from("new"), &next);
+    assert_eq!(registry.live.len(), 1);
+    assert!(registry.live.contains_key(Path::new("new")));
+}
+
+#[test]
 fn display_disk_hit_keeps_natural_dimensions_and_reuses_the_verified_pixels() {
     let fixture = fixture();
     let root = fixture.path();
@@ -151,6 +207,7 @@ fn display_heights_and_encoded_thumbnails_keep_separate_disk_entries() {
     assert_eq!(stored_png_size(&display_file_for(root, "display-heights", 16)), (32, 16));
     // The encoded caller still owns its own full-size entry.
     assert_eq!(stored_png_size(&file_for(root, "display-heights")), (32, 16));
+    drop(small);
     let small_again = load_or_generate_display(root, "display-heights", 8, || panic!("disk hit")).unwrap();
     assert_eq!(small_again.render.as_ref().unwrap().size(0).height.0, 8);
     let encoded_again = load_or_generate(root, "display-heights", || panic!("disk hit")).unwrap();

@@ -45,6 +45,18 @@ pub(super) fn native_history_shortcuts_available(inner: &HostInner) -> bool {
 }
 
 impl HostState {
+    /// Independent text pins own normal typing only while in the foreground.
+    /// Register before showing each window and unregister when it is destroyed.
+    pub fn register_text_pin_window(&self, hwnd: isize) {
+        if hwnd != 0 {
+            self.inner.lock().text_pin_hwnds.insert(hwnd);
+        }
+    }
+
+    pub fn unregister_text_pin_window(&self, hwnd: isize) {
+        self.inner.lock().text_pin_hwnds.remove(&hwnd);
+    }
+
     /// Read-only status for the native clipboard's number-paste indicator.
     /// Modifier chords remain transient pass-throughs; this reports ordinary
     /// number-key ownership without queueing a key or changing fake focus.
@@ -69,6 +81,9 @@ impl HostState {
             return false;
         }
         let foreground = crate::window_menu::foreground_hwnd();
+        if inner.text_pin_hwnds.contains(&foreground) {
+            return false;
+        }
         ![inner.host_hwnd, inner.panel_hwnd, inner.main_hwnd].into_iter().any(|owner| {
             crate::window_chrome::is_in_move_size(owner)
                 || crate::host_hit_test::is_owned_dialog(owner, foreground)
@@ -397,6 +412,13 @@ impl HostState {
         {
             self.input_cancel_text_instruction(inner);
             return false;
+        }
+        // Keep paired key releases above and global quick paste here. A pin
+        // must never type into a no-focus list or start a vv/Tab instruction.
+        if inner.text_pin_hwnds.contains(&foreground) {
+            self.input_cancel_text_instruction(inner);
+            return self.input_qp_handle_key(inner, ev).get("verdict").and_then(Value::as_str)
+                == Some("Swallow");
         }
         // Only keys passed to the foreground app may form its vv/vvv prefix.
         // In particular, letters used for no-focus search never reached it.
@@ -1004,7 +1026,7 @@ impl HostState {
             return true;
         }
         if let Some(ch) = search_char_from_vk(ev.vk, ev.shift) {
-            push_chrome(inner, ChromeCommand::ClipboardAppendSearch(ch));
+            push_chrome_with_flags(inner, ChromeCommand::ClipboardAppendSearch(ch), false, repeat);
             return true;
         }
         false

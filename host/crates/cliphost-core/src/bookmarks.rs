@@ -138,15 +138,10 @@ pub(crate) fn load_extension_tree(
     } else {
         profile_id
     };
-    let mut tree = provider.tree(remote_id)?;
-    tree.children
-        .retain(|node| !node.is_folder() || !node.children.is_empty());
-    flatten_single_folders(&mut tree);
-    Ok(tree)
+    provider.tree(remote_id)
 }
 
-/// A level holding only one folder shows that folder's items instead, so a
-/// profile with just 书签栏 opens straight onto its links (2026-10-30).
+/// Collapse single-folder chains inside a menu folder.
 pub fn flatten_single_folders(node: &mut BookmarkNode) {
     while node.children.len() == 1 && node.children[0].is_folder() {
         let only = node.children.pop().unwrap();
@@ -158,17 +153,46 @@ pub fn flatten_single_folders(node: &mut BookmarkNode) {
         .for_each(flatten_single_folders);
 }
 
-/// Chrome returns an array with one root. A root with no children is valid.
-pub(crate) fn parse_extension_tree(value: &Value, profile_id: Option<&str>) -> Option<BookmarkNode> {
+/// Chrome returns an array with one root. Show the bar's contents first,
+/// then the remaining roots in browser order. A root with no children is valid.
+pub(crate) fn parse_extension_tree(
+    value: &Value,
+    profile_id: Option<&str>,
+) -> Option<BookmarkNode> {
     let profile = profile_id.map(Arc::<str>::from);
     let root = value.as_array()?.first()?;
     let children = root.get("children")?.as_array()?;
     let id = root.get("id")?.as_str()?.to_string();
+    let mut items = Vec::new();
+    let mut remaining = Vec::new();
+    for child in children {
+        let Some(node) = parse_chrome_node(child, &profile) else {
+            continue;
+        };
+        let is_bar = match child.get("folderType").and_then(Value::as_str) {
+            Some(kind) => kind == "bookmarks-bar",
+            // Older Chromium versions omit folderType.
+            None => {
+                node.id == "1"
+                    || matches!(node.title.as_str(), "Bookmarks bar" | "书签栏" | "書籤列")
+            }
+        };
+        if node.is_folder() && is_bar {
+            items.extend(node.children);
+        } else if !node.is_folder() || !node.children.is_empty() {
+            remaining.push(node);
+        }
+    }
+    items.extend(remaining);
+    // Keep even a lone bar subfolder or Other/Mobile folder on the first level.
+    for folder in items.iter_mut().filter(|node| node.is_folder()) {
+        flatten_single_folders(folder);
+    }
     Some(BookmarkNode {
         id,
         title: "浏览器书签".into(),
         url: String::new(),
-        children: children.iter().filter_map(|node| parse_chrome_node(node, &profile)).collect(),
+        children: items,
         icon_profile: None,
     })
 }
@@ -193,7 +217,12 @@ fn parse_chrome_node(value: &Value, profile: &Option<Arc<str>>) -> Option<Bookma
     let children: Vec<BookmarkNode> = value
         .get("children")
         .and_then(|v| v.as_array())
-        .map(|items| items.iter().filter_map(|node| parse_chrome_node(node, profile)).collect())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|node| parse_chrome_node(node, profile))
+                .collect()
+        })
         .unwrap_or_default();
     if title.is_empty()
         && url.is_empty()
@@ -203,7 +232,9 @@ fn parse_chrome_node(value: &Value, profile: &Option<Arc<str>>) -> Option<Bookma
         return None;
     }
     let icon_profile = profile.clone().filter(|_| {
-        !id.is_empty() && id.len() <= 32 && id.bytes().all(|byte| byte.is_ascii_digit())
+        !id.is_empty()
+            && id.len() <= 32
+            && id.bytes().all(|byte| byte.is_ascii_digit())
             && (url.starts_with("https://") || url.starts_with("http://"))
     });
     Some(BookmarkNode {
@@ -249,8 +280,8 @@ mod tests {
     }
 
     #[test]
-    fn single_folder_levels_show_their_items() {
-        let mut tree = parse_extension_tree(&serde_json::json!([{
+    fn bookmarks_bar_keeps_its_items_and_collapses_nested_single_folder_levels() {
+        let tree = parse_extension_tree(&serde_json::json!([{
             "id":"0", "children":[{"id":"1","title":"书签栏","children":[
                 {"id":"2","title":"工作","children":[{"id":"3","title":"文档","children":[
                     {"id":"4","title":"A","url":"https://a.test"},{"id":"5","title":"B","url":"https://b.test"}
@@ -258,7 +289,6 @@ mod tests {
                 {"id":"6","title":"C","url":"https://c.test"}
             ]}]
         }]), None).unwrap();
-        flatten_single_folders(&mut tree);
         assert_eq!(
             tree.children
                 .iter()
@@ -277,11 +307,62 @@ mod tests {
     }
 
     #[test]
+    fn bookmarks_bar_precedes_other_roots_and_respects_folder_type() {
+        let tree = parse_extension_tree(
+            &serde_json::json!([{
+                "id": "0", "children": [
+                    {"id": "1", "folderType": "other", "children": [
+                        {"id": "4", "url": "https://other.test"}
+                    ]},
+                    {"id": "10", "folderType": "bookmarks-bar", "children": [
+                        {"id": "5", "url": "https://a.test"},
+                        {"id": "6", "title": "Bookmarks bar", "children": []}
+                    ]},
+                    {"id": "20", "folderType": "bookmarks-bar", "children": [
+                        {"id": "7", "url": "https://b.test"}
+                    ]}
+                ]
+            }]),
+            None,
+        )
+        .unwrap();
+        let ids: Vec<_> = tree.children.iter().map(|node| node.id.as_str()).collect();
+        assert_eq!(ids, ["5", "6", "7", "1"]);
+        assert_eq!(tree.children[3].children[0].id, "4");
+    }
+
+    #[test]
+    fn empty_bookmarks_bar_keeps_the_only_other_folder() {
+        let tree = parse_extension_tree(
+            &serde_json::json!([{
+                "id": "0", "children": [
+                    {"id": "1", "children": []},
+                    {"id": "2", "title": "Other bookmarks", "children": [
+                        {"id": "4", "url": "https://other.test"}
+                    ]},
+                    {"id": "3", "title": "Mobile bookmarks", "children": []}
+                ]
+            }]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(tree.children.len(), 1);
+        assert_eq!(tree.children[0].id, "2");
+        assert_eq!(tree.children[0].children[0].id, "4");
+    }
+
+    #[test]
     fn extension_bookmark_tree_retains_empty_folders_and_browser_ids() {
         let parse = |text| parse_extension_tree(&serde_json::from_str(text).ok()?, None);
-        let tree = parse(r#"[{"id":"0","children":[{"id":"1","guid":"not-browser-id","title":"书签栏","children":[{"id":"2","title":"站点","url":"https://example.test"}]},{"id":"3","title":"","children":[]}]}]"#).unwrap();
-        assert_eq!(tree.children[0].id, "1");
-        assert_eq!(tree.children[0].children[0].url, "https://example.test");
+        let tree = parse(
+            r#"[{"id":"0","children":[{"id":"1","children":[
+            {"id":"2","guid":"not-browser-id","title":"站点","url":"https://example.test"},
+            {"id":"3","title":"","children":[]}
+        ]}]}]"#,
+        )
+        .unwrap();
+        assert_eq!(tree.children[0].id, "2");
+        assert_eq!(tree.children[0].url, "https://example.test");
         assert_eq!(tree.children[1].id, "3");
         assert!(tree.children[1].is_folder());
         assert!(parse(r#"[{"id":"0","children":[]}]"#)

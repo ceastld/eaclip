@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ShareHost Condition="'$(QUICKER_SHARE_HOST)' != ''">$(QUICKER_SHARE_HOST)</ShareHost>
+    <ShareHost Condition="'$(ShareHost)' == ''">$(MSBuildThisFileDirectory)..\..\..\..\quickerorg\Quicker\QuickerPc\Quicker\bin\x64\Debug\$(TargetFramework)\win-x64</ShareHost>
+    <FindDependenciesOfExternallyResolvedReferences>false</FindDependenciesOfExternallyResolvedReferences>
+  </PropertyGroup>
+
+  <!-- The internal sharing APIs require an unobfuscated desktop build. Never
+       copy the client's DLLs into the tool or the launcher packages. -->
+  <ItemGroup>
+    <AssemblyMetadata Include="ShareHost" Value="$([System.IO.Path]::GetFullPath('$(ShareHost)'))" />
+    <Reference Include="Quicker;Quicker.Common;Quicker.AccountData;Quicker.StepEngine;Quicker.Public;Quicker.Public.Abstractions;Newtonsoft.Json">
+      <HintPath>$(ShareHost)\%(Identity).dll</HintPath>
+      <ExternallyResolved>true</ExternallyResolved>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+  <Target Name="CheckShareHost" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="!Exists('$(ShareHost)\Quicker.dll')" Text="请设置 QUICKER_SHARE_HOST 指向未混淆的 Quicker V2 桌面构建目录，当前找不到 $(ShareHost)\Quicker.dll。" />
+  </Target>
+</Project>

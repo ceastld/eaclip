@@ -1895,10 +1895,10 @@ pub(crate) fn wait(args: &[String]) -> Result<Option<CaptureRequest>> {
         gdi_primed,
         prewarm_failed: warm.is_none(),
     })?;
-    // 固定 CPU 缓存的后台准备不进入 WarmReady 或截图请求的等待链。
+    // 仅“始终”在待命时占用模型内存。默认由实际截图窗口接手，取消待命不加载 OCR。
     // Owner 随唯一 CaptureRequest 保留；退出时合作取消，不 join 原生初始化。
     let preferences = crate::preferences::Preferences::load();
-    if preferences.ocr_warmup != crate::ppocr::WarmupMode::Off {
+    if preferences.ocr_warmup.preload_while_waiting() {
         owner.ocr_warmup = crate::ppocr::start_cached_profile_warmup(
             preferences.ocr_profile,
             std::time::Duration::ZERO,

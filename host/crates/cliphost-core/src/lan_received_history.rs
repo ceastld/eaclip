@@ -5,9 +5,24 @@ use super::*;
 use std::io::Read;
 
 impl HostState {
-    /// The committed message is the durable receipt, including across restart.
-    /// Only an explicitly requested, incomplete import may be retried.
     pub(super) fn lan_received_history_receipt(
+        &self,
+        auth_device: &str,
+        message_id: &str,
+    ) -> Result<Value, String> {
+        let receipt = self.try_lan_received_history_receipt(auth_device, message_id);
+        // A user can delete the record during file validation or before a delivery
+        // retry. Acknowledge the original sender without re-creating either item.
+        if receipt.is_err() && self.store().lock()
+            .has_deleted_lan_receipt(auth_device, message_id).map_err(|e| e.to_string())?
+        {
+            return Ok(json!({ "delivered": true, "receivedAtUtc": Utc::now() }));
+        }
+        receipt
+    }
+
+    /// Only an explicitly requested, incomplete import may be retried.
+    fn try_lan_received_history_receipt(
         &self,
         auth_device: &str,
         message_id: &str,

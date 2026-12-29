@@ -210,6 +210,7 @@ Rust 路由与契约位于 [cliphost-bridge](../host/crates/cliphost-bridge/src/
 | `lan.peer.forget` | 解除设备配对 | — |
 | `lan.conversations.list` | 列出所有设备群聊和设备私聊 | — |
 | `lan.messages.list` | 读取局域网会话消息 | — |
+| `lan.messages.delete` | 按 conversationId 和 messageIds 删除本机会话中的互传记录，保留文件和剪贴板历史（仅 Rust） | — |
 | `lan.message.send` | 发送文本和文件消息 | — |
 | `lan.clipItems.send` | 将剪贴板条目发送到局域网会话 | — |
 | `lan.message.retry` | 重试失败的消息投递 | — |

@@ -149,6 +149,7 @@ impl LanManagementPage {
             && !self.devices
             && !self.sessions
             && self.preview.is_none()
+            && !self.selection.active()
     }
 
     /// Read under the caller's existing App borrow, then enqueue against this
@@ -196,7 +197,7 @@ impl LanManagementPage {
             self.companion,
             self.status["running"] == true,
             conversation_has_target(&self.peers, &self.selected),
-            self.exit_pending || self.devices || self.sessions || self.preview.is_some(),
+            self.exit_pending || self.devices || self.sessions || self.preview.is_some() || self.selection.active(),
             drag,
         )
     }

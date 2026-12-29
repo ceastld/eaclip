@@ -1,7 +1,5 @@
-//! Category-row filter popovers (custom categories, process filters).
-//! Both hang from the row's 「⋯」, right aligned, with a definite height so
-//! their own header and footer stay put while the body scrolls
-//! (ui-design/README.md, 2026-10-24).
+//! Search and category filter popovers. Editors use a definite height so
+//! their own header and footer stay put while the body scrolls.
 use super::*;
 use gpui::{AnimationExt, AnyElement};
 
@@ -9,33 +7,33 @@ use gpui::{AnimationExt, AnyElement};
 const WIDTH: f32 = 352.0;
 /// Gap to the window edges.
 const INSET: f32 = 8.0;
-/// Gap below the category row.
+/// Gap below the trigger.
 const ANCHOR_GAP: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct FilterPopoverGeometry {
     pub top: f32,
-    pub right: f32,
+    pub left: f32,
     pub width: f32,
     pub height: f32,
 }
 
 impl FilterPopoverGeometry {
-    /// `preferred` is the content height; the popover never extends past the
-    /// window and keeps that height definite for the scrolling body.
-    pub fn new(window_width: f32, window_height: f32, preferred: f32, tokens: &DesignTokens, anchor: Option<gpui::Point<gpui::Pixels>>) -> Self {
-        let l = &tokens.layout;
-        let top = anchor.map(|p| f32::from(p.y))
-            .unwrap_or(l.title_bar_height + l.content_padding_y + l.toolbar_height) + ANCHOR_GAP;
-        let width = WIDTH.min((window_width - INSET * 2.0).max(0.0));
-        let right = anchor.map(|p| window_width - f32::from(p.x)).unwrap_or(INSET)
-            .clamp(INSET, (window_width - width - INSET).max(INSET));
+    pub(super) fn below(
+        window_width: f32,
+        window_height: f32,
+        anchor: gpui::Point<gpui::Pixels>,
+        preferred_width: f32,
+        preferred_height: f32,
+    ) -> Self {
+        let top = f32::from(anchor.y) + ANCHOR_GAP;
+        let (left, width) = popover_horizontal(window_width, anchor.x.into(), preferred_width, INSET);
         let available = (window_height - top - INSET).max(0.0);
         Self {
             top,
-            right,
+            left,
             width,
-            height: preferred.max(0.0).min(available),
+            height: preferred_height.max(0.0).min(available),
         }
     }
 }
@@ -58,12 +56,15 @@ impl ClipboardPreview {
         let tokens = self.clipboard_tokens();
         let t = tokens.theme(self.dark);
         let size = window.viewport_size();
-        let geometry = FilterPopoverGeometry::new(
+        let Some(button) = self.category_anchor.bounds() else {
+            return div().into_any_element();
+        };
+        let geometry = FilterPopoverGeometry::below(
             size.width.into(),
             size.height.into(),
+            button.bottom_right(),
+            WIDTH,
             preferred_height,
-            &tokens,
-            self.category_more_anchor.get(),
         );
         let card = rsx! {
             <div id={SharedString::from(format!("{id}-card"))} relative size_full min_h_0 flex
@@ -85,7 +86,7 @@ impl ClipboardPreview {
             .child(
                 rsx! {
                     <div id={SharedString::from(id)} absolute top={px(geometry.top)}
-                        right={px(geometry.right)} w={px(geometry.width)} h={px(geometry.height)}
+                        left={px(geometry.left)} w={px(geometry.width)} h={px(geometry.height)}
                         min_h_0 />
                 }
                 .child(card.with_animation(
@@ -144,8 +145,9 @@ impl ClipboardPreview {
         };
         let size = window.viewport_size();
         let geometry = |preferred: f32| {
-            let g = FilterPopoverGeometry::new(size.width.into(), size.height.into(), preferred, &self.clipboard_tokens(), self.category_more_anchor.get());
-            json!({"top":g.top,"right":g.right,"width":g.width,"height":g.height,"preferred":preferred})
+            let Some(button) = self.category_anchor.bounds() else { return Value::Null };
+            let g = FilterPopoverGeometry::below(size.width.into(), size.height.into(), button.bottom_right(), WIDTH, preferred);
+            json!({"top":g.top,"right":f32::from(size.width)-g.left-g.width,"width":g.width,"height":g.height,"preferred":preferred})
         };
         let categories = self.tag_editor.as_ref().map(|(editor, _)| {
             let editor = editor.read(cx);
@@ -253,25 +255,32 @@ mod tests {
 
     #[test]
     fn popover_hangs_below_category_row_and_fits_small_windows() {
-        let tokens = DesignTokens::from_json(crate::preview::TOKENS_JSON).unwrap();
-        let roomy = FilterPopoverGeometry::new(380.0, 600.0, 420.0, &tokens, None);
+        let anchor = gpui::point(px(372.), px(68.));
+        let roomy = FilterPopoverGeometry::below(380.0, 600.0, anchor, WIDTH, 420.0);
         assert_eq!(roomy.width, WIDTH);
         assert_eq!(roomy.height, 420.0);
-        let l = &tokens.layout;
-        assert!(roomy.top > l.title_bar_height + l.toolbar_height);
-        let short = FilterPopoverGeometry::new(320.0, 420.0, 900.0, &tokens, None);
+        assert_eq!(roomy.top, 68. + ANCHOR_GAP);
+        let short = FilterPopoverGeometry::below(320.0, 420.0, anchor, WIDTH, 900.0);
         assert_eq!(short.width, 320.0 - INSET * 2.0);
         assert_eq!(short.top + short.height, 420.0 - INSET);
     }
 
     #[test]
     fn category_popover_follows_the_button_until_the_window_edge() {
-        let tokens = DesignTokens::from_json(crate::preview::TOKENS_JSON).unwrap();
         for (window, button_right, expected_left) in [(820., 405., 53.), (560., 275., INSET)] {
             let anchor = gpui::point(px(button_right), px(62.));
-            let panel = FilterPopoverGeometry::new(window, 600., 420., &tokens, Some(anchor));
-            assert_eq!(window - panel.right - panel.width, expected_left);
+            let panel = FilterPopoverGeometry::below(window, 600., anchor, WIDTH, 420.);
+            assert_eq!(panel.left, expected_left);
             assert_eq!(panel.top, 62. + ANCHOR_GAP);
         }
+    }
+
+    #[test]
+    fn search_filter_follows_the_centered_search_button_in_split_view() {
+        let anchor = gpui::point(px(412.), px(29.));
+        let panel = FilterPopoverGeometry::below(900., 620., anchor, 300., f32::INFINITY);
+        assert_eq!(panel.left + panel.width, 412.);
+        assert_eq!(panel.top, 29. + ANCHOR_GAP);
+        assert_eq!(panel.top + panel.height, 620. - INSET);
     }
 }

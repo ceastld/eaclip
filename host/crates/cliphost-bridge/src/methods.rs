@@ -220,6 +220,8 @@ impl HostBridgeMethods {
 
     pub const LAN_MESSAGES_LIST: &'static str = "lan.messages.list";
 
+    pub const LAN_MESSAGES_DELETE: &'static str = "lan.messages.delete";
+
     pub const LAN_MESSAGE_SEND: &'static str = "lan.message.send";
 
     pub const LAN_CLIP_ITEMS_SEND: &'static str = "lan.clipItems.send";
@@ -345,6 +347,7 @@ pub static ALL_METHODS: &[&str] = &[
     HostBridgeMethods::LAN_PEER_FORGET,
     HostBridgeMethods::LAN_CONVERSATIONS_LIST,
     HostBridgeMethods::LAN_MESSAGES_LIST,
+    HostBridgeMethods::LAN_MESSAGES_DELETE,
     HostBridgeMethods::LAN_MESSAGE_SEND,
     HostBridgeMethods::LAN_CLIP_ITEMS_SEND,
     HostBridgeMethods::LAN_MESSAGE_RETRY,

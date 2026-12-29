@@ -48,7 +48,16 @@ struct Ledger {
 
 struct Reservation {
     bytes: usize,
+    raster: Option<RasterCharge>,
     revoked: Arc<AtomicBool>,
+}
+
+/// GPUI allocates one ID per RenderImage. Only the newest FIFO holder pays
+/// for its pixels, since retiring an older alias cannot release them.
+#[derive(Clone, Copy)]
+pub(super) struct RasterCharge {
+    pub id: gpui::ImageId,
+    pub bytes: usize,
 }
 
 /// Clones share one accounting charge. Drop has no App/GPU operations.
@@ -223,14 +232,27 @@ impl ContentBudget {
     /// shortage, then fails. The caller retries after owners complete cleanup.
     /// Existing requests awaiting cleanup count toward the same shortage so
     /// repeated attempts cannot revoke the whole process cache unnecessarily.
+    #[cfg(test)]
     pub(super) fn try_acquire(&self, bytes: usize) -> Option<ContentBudgetLease> {
+        self.try_acquire_entry(bytes, None)
+    }
+
+    pub(super) fn try_acquire_entry(
+        &self, bytes: usize, raster: Option<RasterCharge>,
+    ) -> Option<ContentBudgetLease> {
         let mut state = self.ledger.lock().unwrap();
         if bytes > state.limit {
             return None;
         }
+        let previous = raster.and_then(|raster| {
+            state.entries.iter().rev().find_map(|(&id, entry)| {
+                entry.raster.filter(|old| old.id == raster.id).map(|old| (id, old.bytes))
+            })
+        });
+        let additional = bytes - previous.map_or(0, |(_, pixels)| pixels);
         let available = state.limit.saturating_sub(state.used);
-        if bytes > available {
-            let shortage = bytes - available;
+        if additional > available {
+            let shortage = additional - available;
             let mut requested: usize = state
                 .entries
                 .values()
@@ -261,9 +283,14 @@ impl ContentBudget {
         }
         let id = state.next_id.checked_add(1)?;
         let revoked = Arc::new(AtomicBool::new(false));
+        if let Some((previous, pixels)) = previous {
+            let old = state.entries.get_mut(&previous).unwrap();
+            old.bytes -= pixels;
+            old.raster.as_mut().unwrap().bytes = 0;
+        }
         state.next_id = id;
-        state.used += bytes;
-        state.entries.insert(id, Reservation { bytes, revoked: revoked.clone() });
+        state.used += additional;
+        state.entries.insert(id, Reservation { bytes, raster, revoked: revoked.clone() });
         Some(ContentBudgetLease(Arc::new(LeaseInner {
             ledger: self.ledger.clone(),
             id,
@@ -289,6 +316,17 @@ impl Drop for LeaseInner {
         let mut state = self.ledger.lock().unwrap();
         if let Some(entry) = state.entries.remove(&self.id) {
             state.used -= entry.bytes;
+            // A tab can close out of FIFO order. Transfer its pixel charge
+            // back to the newest surviving holder, including deferred drops.
+            if let Some(raster) = entry.raster.filter(|r| r.bytes != 0) {
+                if let Some(other) = state.entries.values_mut().rev()
+                    .find(|other| other.raster.is_some_and(|r| r.id == raster.id))
+                {
+                    other.bytes += raster.bytes;
+                    other.raster = Some(raster);
+                    state.used += raster.bytes;
+                }
+            }
         }
     }
 }

@@ -393,6 +393,7 @@ struct HostInner {
     ceabox: native_ceabox::CeaBoxRuntime,
     reopen: native_reopen::ReopenRuntime,
     file_browser: native_file_browser::FileBrowserRuntime,
+    text_pin_hwnds: HashSet<isize>,
     ui: HostChromeRuntime,
     qp_config: QuickPasteConfig,
     hotkeys: GlobalHotkeys,
@@ -544,6 +545,7 @@ pub enum ChromeCommand {
 struct QueuedChrome {
     command: ChromeCommand,
     presentation_epoch: Option<u64>,
+    key_repeat: bool,
 }
 
 /// Keep command-only inspection/cancellation compatible while queue entries
@@ -576,6 +578,7 @@ impl ChromeQueue {
 pub struct ChromeTask {
     command: ChromeCommand,
     presentation_epoch: Option<u64>,
+    key_repeat: bool,
     input_epoch: Option<ChromeInputEpoch>,
     escape_session: Uuid,
 }
@@ -685,6 +688,8 @@ struct ChromeInputEpoch {
 
 impl ChromeTask {
     pub fn command(self) -> ChromeCommand { self.command }
+    /// True for a repeated search keystroke forwarded by the no-focus hook.
+    pub fn is_key_repeat(&self) -> bool { self.key_repeat }
     pub fn escape_session_token(self) -> String { self.escape_session.as_simple().to_string() }
     pub fn escape_input_token(self) -> Option<String> {
         self.input_epoch.map(|epoch| format!("{:016x}{:016x}", epoch.window, epoch.list))
@@ -1719,6 +1724,7 @@ impl HostState {
                 ceabox: native_ceabox::CeaBoxRuntime::default(),
                 reopen: native_reopen::ReopenRuntime::default(),
                 file_browser: native_file_browser::FileBrowserRuntime::default(),
+                text_pin_hwnds: HashSet::new(),
                 ignore_ws,
                 pointer_in_host: false,
                 window_pinned: false,
@@ -2356,7 +2362,9 @@ impl HostState {
             }
             if changed {
                 refresh_lan_message_status(&mut payload);
-                let _ = self.persist_lan_payload(&payload);
+                if let Some(id) = payload["id"].as_str() {
+                    let _ = self.store().lock().update_lan_message(id, &payload.to_string());
+                }
             }
         }
     }
@@ -2444,18 +2452,18 @@ impl HostState {
         let marked = self.map_lan_delivery(delivery_id, |delivery| {
             let status = delivery.get("status").and_then(|v| v.as_str()).unwrap_or("");
             if status != "queued" && status != "failed" {
-                return false;
+                return None;
             }
             let attempts = delivery.get("attemptCount").and_then(|v| v.as_i64()).unwrap_or(0) + 1;
             delivery["attemptCount"] = json!(attempts);
             delivery["status"] = json!("sending");
             delivery["lastError"] = json!("");
-            true
+            // Register under the store lock so deletion cannot miss a transfer
+            // between claiming the delivery and starting network I/O.
+            Some(self.lan_cancels.lock().entry(message_id.to_string())
+                .or_insert_with(|| Arc::new(AtomicBool::new(false))).clone())
         });
-        if !matches!(marked, Some((_, true))) {
-            return;
-        }
-        let Some(payload) = self.load_lan_payload(message_id) else {
+        let Some((payload, Some(flag))) = marked else {
             return;
         };
         // A queued transfer cannot follow a device across accounts or a
@@ -2473,7 +2481,7 @@ impl HostState {
                 delivery["lastError"] = json!("目标设备尚未配对。");
                 delivery["nextAttemptAtUtc"] = json!(Utc::now() + chrono::Duration::seconds(delay));
             });
-            self.push_lan_delivery_changed(delivery_id, message_id);
+            self.push_lan_delivery_changed(delivery_id, message_id, &flag);
             return;
         };
         let (identity, alias) = {
@@ -2501,13 +2509,7 @@ impl HostState {
             .and_then(|item| item.get("totalBytes").and_then(|v| v.as_i64()))
             .unwrap_or_else(|| staged.iter().map(|(meta, _)| meta.size_bytes).sum());
         let last_reported = AtomicI64::new(-1);
-        let flag = self
-            .lan_cancels
-            .lock()
-            .entry(message_id.to_string())
-            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
-            .clone();
-        let outcome = with_delivery_cancel(flag, || {
+        let outcome = with_delivery_cancel(flag.clone(), || {
             deliver_lan_peer(
                 &identity,
                 &alias,
@@ -2571,12 +2573,15 @@ impl HostState {
                 });
             }
         }
-        self.push_lan_delivery_changed(delivery_id, message_id);
+        self.push_lan_delivery_changed(delivery_id, message_id, &flag);
     }
 
-    fn push_lan_delivery_changed(&self, delivery_id: &str, message_id: &str) {
-        let payload = self.load_lan_payload(message_id).unwrap_or(Value::Null);
-        self.inner.lock().capture.push(
+    fn push_lan_delivery_changed(&self, delivery_id: &str, message_id: &str, canceled: &AtomicBool) {
+        let Some(payload) = self.load_lan_payload(message_id) else { return };
+        let inner = self.inner.lock();
+        // A deletion may have published its event while this snapshot was in flight.
+        if canceled.load(Ordering::Relaxed) { return; }
+        inner.capture.push(
             crate::lan::SHARE_CHANGED_EVENT,
             json!({
                 "deliveryId": delivery_id,
@@ -7297,13 +7302,18 @@ impl HostState {
         self.lan.lock().receiver.clone()
     }
 
+    fn lan_already_committed(&self, sender: &str, id: &str) -> Result<bool, String> {
+        let store = self.store();
+        let db = store.lock();
+        Ok(db.has_lan_message(id).map_err(|e| e.to_string())?
+            || db.has_deleted_lan_receipt(sender, id).map_err(|e| e.to_string())?)
+    }
+
     pub fn lan_prepare_inbound(&self, auth_device: &str, params: &Value) -> Result<Value, String> {
         self.require_external_effects("receive LAN content")?;
         let request: LanPrepareMessageRequest =
             serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
-        let already = self.store().lock()
-            .has_lan_message(&request.id)
-            .map_err(|e| e.to_string())?;
+        let already = self.lan_already_committed(auth_device, &request.id)?;
         let (receiver, max_file_size) = {
             let lan = self.lan.lock();
             (lan.receiver.clone(), lan.max_incoming_file_size_bytes)
@@ -7340,10 +7350,7 @@ impl HostState {
 
     pub fn lan_commit_inbound(&self, auth_device: &str, message_id: &str) -> Result<Value, String> {
         self.require_external_effects("commit LAN content")?;
-        if self.store().lock()
-            .has_lan_message(message_id)
-            .map_err(|e| e.to_string())?
-        {
+        if self.lan_already_committed(auth_device, message_id)? {
             return self.lan_received_history_receipt(auth_device, message_id);
         }
         let session = self.lan_receiver().lock().take_commit(auth_device, message_id)?;
@@ -7402,11 +7409,15 @@ impl HostState {
         self.store().lock()
             .insert_lan_message(&session.request.id, &conversation_id, &payload.to_string())
             .map_err(|e| e.to_string())?;
-        self.inner.lock().capture.push(
-            crate::lan::SHARE_CHANGED_EVENT,
-            json!({ "messageId": message_id, "conversationId": conversation_id }),
-        );
-        self.lan_received_history_receipt(auth_device, message_id)
+        // The optional history import publishes its own change after file validation.
+        let receipt = self.lan_received_history_receipt(auth_device, message_id);
+        if !history_import_requested || receipt.is_err() {
+            self.push_event(
+                crate::lan::SHARE_CHANGED_EVENT,
+                json!({ "messageId": message_id, "conversationId": conversation_id }),
+            );
+        }
+        receipt
     }
 
     pub fn lan_cancel_inbound(&self, auth_device: &str, message_id: &str) {
@@ -7420,6 +7431,34 @@ impl HostState {
         let limit = limit.clamp(1, 500) as usize;
         let items = self.store().lock().list_recent_lan_messages(&id, limit).map_err(|e| e.to_string())?;
         Ok(json!(items))
+    }
+
+    pub fn lan_delete_messages(&self, params: &Value) -> Result<Value, String> {
+        let conversation = req_str(params, "conversationId")?;
+        let ids = params["messageIds"].as_array()
+            .filter(|ids| (1..=500).contains(&ids.len()))
+            .ok_or("请选择 1 到 500 条互传记录。")?;
+        let ids = ids.iter().map(|id| id.as_str().filter(|s| !s.trim().is_empty()))
+            .collect::<Option<Vec<_>>>().ok_or("互传记录标识无效。")?;
+        let deleted = {
+            let store = self.store();
+            let db = store.lock();
+            let deleted = db.delete_lan_messages(&conversation, &ids).map_err(|e| e.to_string())?;
+            let mut cancels = self.lan_cancels.lock();
+            for id in &deleted {
+                if let Some(flag) = cancels.remove(id) {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            }
+            deleted
+        };
+        if !deleted.is_empty() {
+            self.push_event(
+                crate::lan::SHARE_CHANGED_EVENT,
+                json!({ "conversationId": conversation, "deletedMessageIds": deleted }),
+            );
+        }
+        Ok(json!({ "ok": true, "deleted": deleted.len() }))
     }
 
     pub fn lan_send(&self, params: &Value) -> Result<Value, String> {
@@ -7638,7 +7677,7 @@ impl HostState {
             }
         }
         payload["status"] = json!("queued");
-        self.persist_lan_payload(&payload)?;
+        self.store().lock().update_lan_message(&id, &payload.to_string()).map_err(|e| e.to_string())?;
         if let Some(flag) = self.lan_cancels.lock().get(&id) {
             flag.store(false, Ordering::Relaxed);
         }
@@ -7675,7 +7714,7 @@ impl HostState {
             }
         }
         payload["status"] = json!("canceled");
-        self.persist_lan_payload(&payload)?;
+        self.store().lock().update_lan_message(id, &payload.to_string()).map_err(|e| e.to_string())?;
         self.inner.lock().capture.push(
             crate::lan::SHARE_CHANGED_EVENT,
             json!({ "messageId": id }),
@@ -12511,7 +12550,10 @@ impl HostState {
             if chrome_lifecycle_allowed(&inner, command) {
                 let input_epoch = command.input_window().and_then(chrome_input_index)
                     .map(|index| inner.chrome_input_epochs[index]);
-                return Some(ChromeTask { command, presentation_epoch: queued.presentation_epoch, input_epoch, escape_session: inner.clipboard_escape_session });
+                return Some(ChromeTask {
+                    command, presentation_epoch: queued.presentation_epoch, key_repeat: queued.key_repeat,
+                    input_epoch, escape_session: inner.clipboard_escape_session,
+                });
             }
         }
         None
@@ -14788,6 +14830,10 @@ fn push_chrome(inner: &mut HostInner, cmd: ChromeCommand) {
 }
 
 fn push_chrome_with_presentation(inner: &mut HostInner, cmd: ChromeCommand, explicit: bool) {
+    push_chrome_with_flags(inner, cmd, explicit, false);
+}
+
+fn push_chrome_with_flags(inner: &mut HostInner, cmd: ChromeCommand, explicit: bool, key_repeat: bool) {
     let hides_owner = match cmd {
         ChromeCommand::Hide | ChromeCommand::Fold | ChromeCommand::EdgeHide => Some("clipboard"),
         ChromeCommand::HidePanel => Some("panel"),
@@ -14797,7 +14843,7 @@ fn push_chrome_with_presentation(inner: &mut HostInner, cmd: ChromeCommand, expl
     };
     if let Some(menu) = inner.native_context_menu.filter(|menu| Some(menu.owner) == hides_owner) {
         release_native_context_menu_locked(inner, menu.id);
-        inner.chrome.push_back(QueuedChrome { command: ChromeCommand::DismissContextMenu(menu.id), presentation_epoch: None });
+        inner.chrome.push_back(QueuedChrome { command: ChromeCommand::DismissContextMenu(menu.id), presentation_epoch: None, key_repeat: false });
     }
     if inner.native_incoming_drag.is_some_and(|drag| Some(drag.owner) == hides_owner) {
         inner.native_incoming_drag = None;
@@ -14807,7 +14853,7 @@ fn push_chrome_with_presentation(inner: &mut HostInner, cmd: ChromeCommand, expl
     }
     let presentation_epoch = explicit.then(|| chrome_presentation_window(cmd)
         .and_then(chrome_input_index).map(|index| inner.chrome_presentation_epochs[index])).flatten();
-    inner.chrome.push_back(QueuedChrome { command: cmd, presentation_epoch });
+    inner.chrome.push_back(QueuedChrome { command: cmd, presentation_epoch, key_repeat });
     inner.chrome_wakeup.notify_one();
     inner.keyboard_wakeup.notify_one();
     inner.maintenance_wakeup.notify_one();
@@ -14837,7 +14883,7 @@ mod explicit_presentation_tests {
     use super::*;
 
     fn task(command: ChromeCommand, epoch: Option<u64>) -> ChromeTask {
-        ChromeTask { command, presentation_epoch: epoch, input_epoch: None, escape_session: Uuid::nil() }
+        ChromeTask { command, presentation_epoch: epoch, key_repeat: false, input_epoch: None, escape_session: Uuid::nil() }
     }
 
     #[test]
@@ -14850,8 +14896,8 @@ mod explicit_presentation_tests {
     #[test]
     fn command_inspection_and_cancellation_preserve_entry_permission() {
         let mut queue = ChromeQueue::default();
-        queue.push_back(QueuedChrome { command: ChromeCommand::Show, presentation_epoch: Some(7) });
-        queue.push_back(QueuedChrome { command: ChromeCommand::PushWindowState, presentation_epoch: None });
+        queue.push_back(QueuedChrome { command: ChromeCommand::Show, presentation_epoch: Some(7), key_repeat: false });
+        queue.push_back(QueuedChrome { command: ChromeCommand::PushWindowState, presentation_epoch: None, key_repeat: false });
         assert!(queue.contains(&ChromeCommand::Show));
         assert_eq!(queue.front(), Some(&ChromeCommand::Show));
         queue.retain(|command| *command == ChromeCommand::Show);
@@ -14883,7 +14929,7 @@ mod explicit_presentation_tests {
             let deferred = task(command, Some(7));
             let mut epochs = [7; 3];
             let mut queue = ChromeQueue::default();
-            queue.push_back(QueuedChrome { command, presentation_epoch: Some(7) });
+            queue.push_back(QueuedChrome { command, presentation_epoch: Some(7), key_repeat: false });
             assert!(deferred.input_epoch.is_none());
             assert!(!chrome_task_dispatch_allowed(deferred, true, false, &epochs));
             revoke_window_presentation(&mut epochs, &mut queue, chrome_presentation_window(command).unwrap());
@@ -14898,7 +14944,7 @@ mod explicit_presentation_tests {
         let mut input_epochs = [ChromeInputEpoch::default(); 3];
         let presentation_epochs = [7; 3];
         let mut queue = ChromeQueue::default();
-        queue.push_back(QueuedChrome { command: ChromeCommand::Show, presentation_epoch: Some(7) });
+        queue.push_back(QueuedChrome { command: ChromeCommand::Show, presentation_epoch: Some(7), key_repeat: false });
         let deferred = task(ChromeCommand::Show, Some(7));
         // The exact input-retirement helper used by PageLoad Started must not
         // remove the pending first Show or invalidate its independent epoch.
@@ -15066,6 +15112,7 @@ fn foreground_is_own_window(inner: &HostInner, foreground: isize) -> bool {
     [inner.host_hwnd, inner.panel_hwnd, inner.main_hwnd, inner.qp_hwnd, inner.super_menu_hwnd, inner.ceabox.hwnd, inner.reopen.hwnd, inner.file_browser.hwnd]
         .into_iter()
         .any(|hwnd| hwnd != 0 && hwnd == foreground)
+        || inner.text_pin_hwnds.contains(&foreground)
         || inner.native_context_menu.is_some_and(|menu| menu.popup_hwnd != 0 && menu.popup_hwnd == foreground)
         || (!crate::clipboard::is_headless() && crate::input_target::belongs_to_host(foreground))
 }

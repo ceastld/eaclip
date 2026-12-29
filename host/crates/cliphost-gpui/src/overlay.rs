@@ -59,6 +59,7 @@ pub struct QuickPasteOverlay {
     preview: Option<LoadedPreview>,
     preview_error: Option<String>,
     preview_task: Option<Task<()>>,
+    idle_release: Option<Task<()>>,
     preview_revision: u64,
     action_pending: Option<PreviewKey>,
     action_error: Option<String>,
@@ -575,6 +576,7 @@ impl QuickPasteOverlay {
             preview: None,
             preview_error: None,
             preview_task: None,
+            idle_release: None,
             preview_revision: 0,
             action_pending: None,
             action_error: None,
@@ -774,28 +776,12 @@ impl QuickPasteOverlay {
 
     pub fn hide(handle: WindowHandle<Self>, cx: &mut gpui::App) {
         let _ = handle.update(cx, |overlay, window, cx| {
-            if overlay.host.qp_state_detail()["visible"].as_bool() == Some(true) {
+            let state = overlay.host.qp_state_detail();
+            if state["visible"].as_bool() == Some(true) {
                 // An old queued Hide command cannot retire a newer core show.
                 return Ok::<_, String>(());
             }
-            overlay.presentation_live.store(false, Ordering::Release);
-            overlay.state["visible"] = json!(false);
-            overlay.action_pending = None;
-            overlay.action_error = None;
-            overlay.motion.borrow_mut().clear();
-            overlay.hovered_actions.clear();
-            overlay.action_bar_epoch.observe(false);
-            overlay.preview_offset_y = 0.0;
-            overlay.preview_offset_animate = false;
-            overlay.placement_last = None;
-            overlay.placement_pending = None;
-            // A finished preview is content, not session state: keep it so a
-            // reopen on the same item paints its image in the first frame.
-            if overlay.preview_task.is_some() || overlay.preview.is_none() {
-                overlay.clear_preview(cx);
-            }
-            overlay.refresh_row_generation(cx);
-            cx.notify();
+            overlay.update_state(state, cx);
             let guarded = overlay.host.clone();
             let _guard = platform::guard_condition(move || {
                 guarded.qp_state_detail()["visible"].as_bool() != Some(true)
@@ -1004,6 +990,10 @@ impl QuickPasteOverlay {
 
     fn update_state(&mut self, state: Value, cx: &mut Context<Self>) {
         let visible = state["visible"].as_bool() == Some(true);
+        if visible {
+            // Dropping the task cancels the previous hide's one-shot timer.
+            self.idle_release = None;
+        }
         if !visible
             || state["sessionRevision"] != self.state["sessionRevision"]
             || !self.presentation_live.load(Ordering::Acquire)
@@ -1053,6 +1043,25 @@ impl QuickPasteOverlay {
             self.action_error = None;
         }
         self.refresh_preview(cx);
+        if !visible && self.idle_release.is_none()
+            && (self.preview.is_some() || !self.row_snapshot.is_null())
+        {
+            // Reuse a completed preview on a quick reopen. The hidden HWND
+            // stays alive indefinitely, so it must retire its own resources.
+            self.idle_release = Some(cx.spawn(async move |this, cx| {
+                gpui::Timer::after(std::time::Duration::from_secs(30)).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.idle_release = None;
+                    if this.state["visible"] == true {
+                        return;
+                    }
+                    this.clear_preview(cx);
+                    this.row_snapshot = Value::Null;
+                    this.row_cache.retain(|_| false);
+                    this.row_cache.release_evicted(cx);
+                });
+            }));
+        }
         cx.notify();
     }
 

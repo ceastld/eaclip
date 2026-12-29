@@ -311,36 +311,7 @@ def _version_variable(variables: dict[str, dict], key: str, label: str) -> tuple
     return _version(_field(variable, "defaultValue"), f"{label}.{key}")
 
 
-def verify_action_evidence(action: dict, version: str, evidence_directory: Path) -> dict:
-    """Verify one action's immutable evidence and return compact aggregate data."""
-    action = _object(action, "action")
-    for key in ("key", "title", "actionId", "sharedActionId", "command"):
-        _text(action.get(key), f"action.{key}")
-    name = action["key"].rsplit("/", 1)[-1]
-    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name) is None:
-        _fail("Invalid evidence directory name in action key")
-    target = _version(version, "target version", allow_three=True)
-    directory = Path(evidence_directory) / name
-    preview_bytes = _read_bytes(directory / "preview.json")
-    preview = _parse_json(_decode(preview_bytes, "preview.json"), "preview.json")
-    owner, revision, public_body = _owner(_read_json(directory / "owner.json"), action, "owner")
-    try:
-        public_bytes = public_body.encode("utf-8")
-    except UnicodeEncodeError as error:
-        raise ActionEvidenceError("Public body is not valid UTF-8") from error
-    if preview_bytes != public_bytes:
-        _fail("Public body UTF-8 bytes do not exactly match the native preview")
-    # Parse independently to reject invalid or ambiguous public JSON as well.
-    _parse_json(public_body, "public body")
-
-    before_revision = None
-    before_path = directory / "before-owner.json"
-    if _exists_safely(before_path):
-        _, before_revision, _ = _owner(_read_json(before_path), action, "before-owner")
-        if revision <= before_revision:
-            _fail("Public revision did not advance from before-owner")
-
-    definitions = _programs(preview)
+def _embedded_launcher(action: dict, preview: dict, definitions: list[dict], target: tuple[int, ...]) -> tuple[int, ...]:
     # These maps are constructed only after the raw recursive uniqueness check.
     by_id = {_uuid(_field(item, "id"), "subprogram.id"): item for item in definitions}
     by_name = {_field(item, "name").casefold(): item for item in definitions}
@@ -398,29 +369,147 @@ def verify_action_evidence(action: dict, version: str, evidence_directory: Path)
         _fail("Embedded subprogram closure contains unreachable definitions")
 
     variables = {id(program): _variables(program) for program in [preview, *definitions]}
-    runtime_versions = {}
     for required in ("CeaCore_Run", "ClipHost"):
         program = by_name[required.casefold()]
         actual = _version_variable(variables[id(program)], "rust_version", required)
         if actual != target:
             _fail(f"{required}.rust_version does not match the target host version")
-        runtime_versions[required] = ".".join(map(str, actual))
     core_variables = variables[id(core)]
     if "handleActionParam" not in core_variables:
         _fail("CeaCore_Run is missing its native boolean handleActionParam variable")
     launcher = _version_variable(core_variables, "rust_launcher_version", "CeaCore_Run")
+    host_variables = variables[id(by_name["cliphost"])]
+    if "rust_launcher_version" in host_variables:
+        if _version_variable(host_variables, "rust_launcher_version", "ClipHost") != launcher:
+            _fail("Compatibility Host launcher version differs from Core")
+    return launcher
+
+
+def _native_shape(value: dict, fields: tuple[str, ...], **defaults: Any) -> None:
+    """Allow only the serializer's known default fields, with their exact JSON types."""
+    allowed = {*fields, *defaults}
+    if value.keys() - allowed - {key[0].upper() + key[1:] for key in allowed}:
+        _fail("Unexpected field in standalone clipboard action")
+    for key, expected in defaults.items():
+        actual = _field(value, key, expected)
+        if type(actual) is not type(expected) or actual != expected:
+            _fail(f"Unexpected standalone clipboard setting: {key}")
+
+
+def _check_clipboard_steps(steps: list, expected: list[dict]) -> None:
+    if len(steps) != len(expected):
+        _fail("Standalone clipboard step count differs from template")
+    for raw, template in zip(steps, expected):
+        step = _object(raw, "step")
+        _native_shape(step, ("stepRunnerKey", "inputParams", "outputParams", "ifSteps", "elseSteps"),
+                      disabled=False, delayMs=0, note=None, collapsed=False)
+        if _field(step, "elseSteps", None) != template.get("elseSteps"):
+            _fail("Standalone clipboard fallback branch differs from template")
+        if _field(step, "stepRunnerKey") != template["stepRunnerKey"]:
+            _fail("Standalone clipboard step differs from template")
+        if _field(step, "outputParams") != template["outputParams"]:
+            _fail("Standalone clipboard outputs differ from template")
+        inputs = _object(_field(step, "inputParams"), "step.inputParams")
+        if inputs.keys() != template["inputParams"].keys():
+            _fail("Standalone clipboard inputs differ from template")
+        for key, param in template["inputParams"].items():
+            cell = _object(inputs[key], f"input {key}")
+            _native_shape(cell, ("value",), varKey=None)
+            if _field(cell, "value") != param["value"]:
+                _fail(f"Standalone clipboard input differs from template: {key}")
+        nested = _field(step, "ifSteps", None)
+        if "ifSteps" in template:
+            _check_clipboard_steps(_array(nested, "step.ifSteps"), template["ifSteps"])
+        elif nested is not None:
+            _fail("Unexpected nested clipboard steps")
+
+
+def validate_clipboard_program(preview: dict) -> tuple[str, str]:
+    """Accept either a native preview or its V2 catalog form. Return both independent floors."""
+    _native_shape(preview, ("limitSingleInstance", "subPrograms", "variables", "steps"),
+                  payloadType="xAction", summaryExpression="")
+    if _field(preview, "limitSingleInstance") is not True:
+        _fail("Standalone clipboard must limit execution to a single instance")
+    if _field(preview, "subPrograms") != []:
+        _fail("Standalone clipboard cannot embed subprograms")
+    variables = _variables(preview)
+    if set(variables) not in ({"packagePath"}, {"packagePath", "rust_version"}):
+        _fail("Unexpected standalone clipboard variables")
+    variable_host = None
+    for key, variable in variables.items():
+        if _field(variable, "type") != 0:
+            _fail(f"Standalone clipboard {key} must be a text variable")
+        default = None
+        if key == "rust_version":
+            variable_host = default = _text(_field(variable, "defaultValue"), "rust_version")
+        _native_shape(variable, ("key", "type"), isLocked=False, desc=None,
+                      saveState=False, isInput=False, isOutput=False, defaultValue=default, paramName=None,
+                      inputParamInfo=None, outputParamInfo=None, tableDef=None, customType=None, group=None)
+
+    if __package__:
+        from .quicker_clipboard import clipboard_steps, read_versions
+    else:
+        from quicker_clipboard import clipboard_steps, read_versions
+
+    steps = _field(preview, "steps")
+    try:
+        host, launcher = read_versions(steps, variable_host)
+        expected = clipboard_steps(None if variable_host is not None else host, launcher)
+    except ValueError as error:
+        raise ActionEvidenceError("Invalid standalone clipboard versions") from error
+    _check_clipboard_steps(steps, expected)
+    return host, launcher
+
+
+def _standalone_launcher(action: dict, preview: dict, target: tuple[int, ...]) -> tuple[int, ...]:
+    if action["key"] != "eaclip/clipboard" or action["command"] != "clip toggle":
+        _fail("Only the registered clipboard toggle supports a standalone launcher")
+    host, launcher = validate_clipboard_program(preview)
+    if _version(host, "clipboard host") != target:
+        _fail("Standalone clipboard host does not match the target host version")
+    return _version(launcher, "clipboard launcher")
+
+
+def verify_action_evidence(action: dict, version: str, evidence_directory: Path) -> dict:
+    """Verify one action's immutable evidence and return compact aggregate data."""
+    action = _object(action, "action")
+    for key in ("key", "title", "actionId", "sharedActionId", "command"):
+        _text(action.get(key), f"action.{key}")
+    name = action["key"].rsplit("/", 1)[-1]
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name) is None:
+        _fail("Invalid evidence directory name in action key")
+    target = _version(version, "target version", allow_three=True)
+    directory = Path(evidence_directory) / name
+    preview_bytes = _read_bytes(directory / "preview.json")
+    preview = _parse_json(_decode(preview_bytes, "preview.json"), "preview.json")
+    owner, revision, public_body = _owner(_read_json(directory / "owner.json"), action, "owner")
+    try:
+        public_bytes = public_body.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ActionEvidenceError("Public body is not valid UTF-8") from error
+    if preview_bytes != public_bytes:
+        _fail("Public body UTF-8 bytes do not exactly match the native preview")
+    # Parse independently to reject invalid or ambiguous public JSON as well.
+    _parse_json(public_body, "public body")
+
+    before_revision = None
+    before_path = directory / "before-owner.json"
+    if _exists_safely(before_path):
+        _, before_revision, _ = _owner(_read_json(before_path), action, "before-owner")
+        if revision <= before_revision:
+            _fail("Public revision did not advance from before-owner")
+
+    definitions = _programs(preview)
+    launcher = (_embedded_launcher(action, preview, definitions, target) if definitions
+                else _standalone_launcher(action, preview, target))
+    # Launcher and host can legitimately share a version; they are independently
+    # checked against their explicit expectations, never inferred from each other.
     expected_launcher = action.get("expectedLauncherVersion")
     if expected_launcher is not None and launcher != _version(expected_launcher, "expectedLauncherVersion"):
         _fail("Launcher version does not match expectedLauncherVersion")
     minimum_launcher = action.get("minimumLauncherVersion")
     if minimum_launcher is not None and launcher < _version(minimum_launcher, "minimumLauncherVersion"):
         _fail("Launcher version is below minimumLauncherVersion")
-    # Launcher and host can legitimately share a version; they are independently
-    # checked against their explicit expectations, never inferred from each other.
-    host_variables = variables[id(by_name["cliphost"])]
-    if "rust_launcher_version" in host_variables:
-        if _version_variable(host_variables, "rust_launcher_version", "ClipHost") != launcher:
-            _fail("Compatibility Host launcher version differs from Core")
 
     changelog = _expected_changelog(action, directory, Path(evidence_directory))
     if changelog is not None:
@@ -438,13 +527,14 @@ def verify_action_evidence(action: dict, version: str, evidence_directory: Path)
         "beforeRevision": before_revision,
         "isPublic": True,
         "command": action["command"],
-        "hostVersion": runtime_versions["CeaCore_Run"],
+        "hostVersion": ".".join(map(str, target)),
         "launcherVersion": ".".join(map(str, launcher)),
         "bodySha256": hashlib.sha256(public_bytes).hexdigest(),
         "bodyUtf8Bytes": len(public_bytes),
         "rawSubProgramCount": len(definitions),
-        "uniqueIds": len(by_id),
-        "uniqueNames": len(by_name),
+        # _programs rejected every duplicate ID and name before dispatch.
+        "uniqueIds": len(definitions),
+        "uniqueNames": len(definitions),
         "changelogVerified": changelog is not None,
     }
 

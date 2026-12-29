@@ -300,11 +300,7 @@ fn wait_for_present(wait: PresentWait, window: &mut Window) {
                 match handoff_result {
                     Ok(events) => {
                         let _ = async_cx.update_window(own_window, |_, _, cx| {
-                            let _ = weak.update(cx, |view, cx| {
-                                view.control_selection_ready = true;
-                                view.request_control_probe(cx);
-                                cx.notify();
-                            });
+                            let _ = weak.update(cx, CaptureView::capture_window_ready);
                         });
                         // 旧原生窗口销毁后重申 GPUI 的缓存光标；此处所有 App/Window 借用已结束。
                         // 鼠标静止时也执行，不注入鼠标移动；backend 仍核验实际命中及跨线程捕获。

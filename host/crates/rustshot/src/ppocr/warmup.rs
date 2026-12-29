@@ -7,7 +7,7 @@ use windows::Win32::{
     System::Threading::{GetCurrentProcess, GetCurrentThread, GetProcessTimes, GetThreadTimes},
 };
 
-/// 默认只在截图待命进程预热；“始终”同时覆盖贴图宿主；“关闭”首次识别时再加载。
+/// 默认等截图界面就绪后再预热。保留原有的 standby 配置值，兼容已保存的“截图时”。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WarmupMode {
     Off,
@@ -17,6 +17,19 @@ pub enum WarmupMode {
 }
 
 impl WarmupMode {
+    pub(crate) fn preload_while_waiting(self) -> bool {
+        self == Self::Always
+    }
+
+    /// 只接手待命进程延后的预热。“始终”已在待命时启动，直接 CLI 和测试仍按需识别。
+    pub(crate) fn capture_profile(
+        self,
+        from_standby: bool,
+        profile: OcrProfile,
+    ) -> Option<OcrProfile> {
+        (from_standby && self == Self::Standby).then_some(profile)
+    }
+
     pub(crate) fn parse(value: &str) -> Option<Self> {
         match value {
             "off" => Some(Self::Off),
@@ -166,6 +179,28 @@ mod tests {
         assert_eq!(WarmupMode::default(), WarmupMode::Standby);
         assert_eq!(WarmupMode::parse(""), None);
         assert_eq!(WarmupMode::parse("ALWAYS"), None);
+    }
+
+    #[test]
+    fn default_and_saved_capture_mode_defer_the_selected_model_until_capture() {
+        for mode in [WarmupMode::default(), WarmupMode::parse("standby").unwrap()] {
+            assert!(!mode.preload_while_waiting());
+            for profile in [OcrProfile::Tiny, OcrProfile::Small] {
+                assert_eq!(mode.capture_profile(true, profile), Some(profile));
+                assert_eq!(mode.capture_profile(false, profile), None);
+            }
+        }
+    }
+
+    #[test]
+    fn always_preloads_once_and_off_never_preloads() {
+        assert!(WarmupMode::Always.preload_while_waiting());
+        assert!(!WarmupMode::Off.preload_while_waiting());
+        for mode in [WarmupMode::Always, WarmupMode::Off] {
+            for from_standby in [true, false] {
+                assert_eq!(mode.capture_profile(from_standby, OcrProfile::Tiny), None);
+            }
+        }
     }
 
     #[test]

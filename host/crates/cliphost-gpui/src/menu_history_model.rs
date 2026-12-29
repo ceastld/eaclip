@@ -55,6 +55,7 @@ impl Groups {
                 "paste",
                 "copy-only",
                 "raishot-pin",
+                "text-pin",
                 "favorite",
                 "pin-toggle",
                 "delete",
@@ -339,6 +340,13 @@ mod tests {
         assert!(!promoted.fits_count(240.0));
         assert!(promoted.rows.is_empty());
         assert_eq!(promoted.height(ROOT_WIDTH, true), before);
+        entries.pop();
+        entries.push(MenuAction::row("text-pin", "贴为文本悬浮窗"));
+        let text = Groups::new(entries.clone());
+        assert_eq!(text.primary[2].key, "text-pin");
+        assert_eq!(text.primary[2].icon(), Some("pin"));
+        assert_eq!(text.primary[4].icon(), Some("pin-top"));
+        assert!(text.rows.is_empty());
         entries.pop();
         entries.push(MenuAction::submenu(
             "image-tools",

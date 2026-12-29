@@ -229,6 +229,7 @@ fn dispatch(state: &HostState, method: &str, params: &Value) -> Result<Value, St
         HostBridgeMethods::LAN_PEER_FORGET => state.lan_forget(params),
         HostBridgeMethods::LAN_CONVERSATIONS_LIST => Ok(state.lan_conversations()),
         HostBridgeMethods::LAN_MESSAGES_LIST => state.lan_messages(params),
+        HostBridgeMethods::LAN_MESSAGES_DELETE => state.lan_delete_messages(params),
         HostBridgeMethods::LAN_MESSAGE_SEND => state.lan_send(params),
         HostBridgeMethods::LAN_CLIP_ITEMS_SEND => state.lan_send_clips(params),
         HostBridgeMethods::LAN_MESSAGE_RETRY => state.lan_retry(params),
@@ -345,6 +346,30 @@ mod tests {
         assert_eq!(rpc("lan.status.get", serde_json::json!({})).result.unwrap()["receivedFilesToHistory"], true);
         assert_eq!(rpc("deviceSync.status.get", serde_json::json!({})).result.unwrap()["enabled"], false,
             "manual file history must not resume explicitly paused clipboard sharing");
+    }
+
+    #[test]
+    fn lan_messages_delete_routes_selected_ids_and_reports_the_count() {
+        use serde_json::json;
+
+        cliphost_core::force_headless(true);
+        let dir = tempdir().unwrap();
+        let host = HostState::open(AppPaths::from_data_root(dir.path().join("host")), 28965).unwrap();
+        let now = host.health()["ts"].clone();
+        for id in ["first", "keep", "last"] {
+            host.lan_receive_text("peer", &json!({
+                "id": id, "senderDeviceId": "peer", "text": id, "createdAtUtc": now,
+            })).unwrap();
+        }
+        let response = handle_request(&host, &json!({
+            "id": "delete", "method": "lan.messages.delete",
+            "params": { "conversationId": "dm:peer", "messageIds": ["first", "last"] },
+        }).to_string());
+        assert!(response.ok, "{response:?}");
+        assert_eq!(response.result.unwrap(), json!({ "ok": true, "deleted": 2 }));
+        let remaining = host.lan_messages(&json!({ "conversationId": "dm:peer" })).unwrap();
+        assert_eq!(remaining.as_array().unwrap().len(), 1);
+        assert_eq!(remaining[0]["id"], "keep");
     }
 
     #[test]

@@ -10,6 +10,10 @@ fn text_like(kind: &str) -> bool {
     matches!(kind, "TextClipItem" | "HtmlClipItem" | "QQRichTextItem")
 }
 
+pub(super) fn can_pin_text(item: &ClipboardItemDto) -> bool {
+    !item.id.is_empty() && text_like(&item.kind)
+}
+
 fn images_only(items: &[&ClipboardItemDto], count: usize) -> bool {
     count > 0
         && items.len() == count
@@ -151,6 +155,12 @@ pub(crate) fn entries(
     if images {
         image_actions(count, raishot_available, config, &mut entries, &mut more);
     } else if single {
+        if first.is_some_and(can_pin_text) {
+            entries.push(MenuAction::row(
+                "text-pin",
+                tr("贴为文本悬浮窗", "Pin editable text"),
+            ));
+        }
         entries.push(MenuAction::row("edit", tr("编辑内容", "Edit")));
     }
     if let Some(item) = first.filter(|_| single) {
@@ -357,6 +367,33 @@ mod tests {
     }
 
     #[test]
+    fn text_pin_requires_one_resolved_text_item_and_no_external_tools() {
+        for kind in ["TextClipItem", "HtmlClipItem", "QQRichTextItem"] {
+            let text = item(kind, true);
+            let actions = root(&entries(&[&text], 1, (false, false), false));
+            assert!(actions.contains(&"text-pin"));
+            assert!(actions.contains(&"pin-toggle"));
+            assert!(actions.contains(&"edit"));
+        }
+        let text = item("TextClipItem", false);
+        let image = item("ImageClipItem", false);
+        let file = item("FileClipItem", false);
+        let mut missing = item("TextClipItem", false);
+        missing.id.clear();
+        for (items, count) in [
+            (vec![&missing], 1),
+            (vec![&image], 1),
+            (vec![&file], 1),
+            (vec![&text, &text], 2),
+            (vec![&text, &image], 2),
+            (vec![&text], 2),
+            (vec![], 1),
+        ] {
+            assert!(!keys(&entries(&items, count, (true, true), true)).contains(&"text-pin"));
+        }
+    }
+
+    #[test]
     fn raishot_history_requires_a_resolved_image_selection_and_available_tool() {
         let image = item("ImageClipItem", false);
         let mut file = item("FileClipItem", false);
@@ -426,6 +463,7 @@ mod tests {
                 "delete",
                 "paste-plain-text",
                 "fifo-paste",
+                "text-pin",
                 "edit",
                 "split-lines",
                 "lan-share"

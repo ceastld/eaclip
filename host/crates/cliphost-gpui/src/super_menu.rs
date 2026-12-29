@@ -4,7 +4,7 @@
 
 use gpui_rsx::rsx;
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::HashMap,
     rc::Rc,
     time::{Duration, Instant},
@@ -30,11 +30,14 @@ use crate::crisp_svg::svg;
 use crate::smooth_wheel::SmoothWheelExt;
 use serde_json::{json, Value};
 
-use crate::{motion, platform, preview::DesignTokens};
+use crate::{motion, native_content, platform, preview::DesignTokens};
 use crate::text_action_launcher::{TextActionLauncher, TextActionLauncherEvent};
 
 #[path = "super_menu_file_preview.rs"]
 mod file_preview;
+
+#[path = "super_menu_window_titles.rs"]
+mod window_titles;
 
 #[path = "super_menu_browser.rs"]
 pub mod browser_workspace;
@@ -243,6 +246,8 @@ struct Column {
     collection: &'static str,
     anchor_y: f32,
     items: Vec<Value>,
+    /// Derived from the complete column, including any appended pages.
+    window_titles: OnceCell<window_titles::Titles>,
     status: String,
     message: String,
     cursor: Option<String>,
@@ -262,6 +267,7 @@ impl Column {
             collection,
             anchor_y,
             items: strip_setting_rows(array(page, "items")),
+            window_titles: OnceCell::new(),
             status: page["status"].as_str().unwrap_or("Ready").to_string(),
             message: page["message"].as_str().unwrap_or("").to_string(),
             cursor: if page["hasMore"].as_bool() == Some(true) {
@@ -958,7 +964,7 @@ impl BookmarkIcon {
 const BOOKMARK_ICON_BATCH: usize = 24;
 const NODE_ICON_CACHE_LIMIT: usize = 512;
 const COLUMN_PADDING: f32 = 5.0;
-/// Window submenu header (icon, two-line title, app · exe) and its optional thumbnail.
+/// Right-click window information header and its optional thumbnail.
 const WINDOW_HEADER_HEIGHT: f32 = 58.0;
 const WINDOW_THUMB_HEIGHT: f32 = 110.0;
 const WINDOW_HINT_HEIGHT: f32 = 26.0;
@@ -1067,7 +1073,7 @@ fn window_chips(visual: &Value) -> Vec<(String, bool)> {
 
 enum WindowThumb {
     Loading,
-    Ready(Arc<Image>),
+    Ready(HubImage),
     Missing,
 }
 
@@ -1448,9 +1454,27 @@ const HUB_THUMB_HEIGHT: f32 = 72.0;
 const HUB_THUMB_PIXELS: (u32, u32) = (224, 144);
 const HUB_THUMB_RETAIN: usize = 96;
 
-#[derive(Clone)]
-struct HubThumb {
+/// GPUI holds the decoded image beyond the lifetime of the source Arc. Track
+/// the actual painted asset and let the last owner retire it across windows.
+struct HubImage {
     image: Arc<Image>,
+    _lease: native_content::ContentImageHolderLease,
+}
+
+impl HubImage {
+    fn new(image: Arc<Image>) -> Self {
+        let lease = native_content::ContentImageHolderLease::new(vec![image.clone()]);
+        Self { image, _lease: lease }
+    }
+
+    fn render(&self, style: impl FnOnce(gpui::Img) -> gpui::Img) -> AnyElement {
+        let child = style(img(self.image.clone())).object_fit(gpui::ObjectFit::Contain);
+        native_content::render_resource_image(self.image.clone(), child.into_any_element())
+    }
+}
+
+struct HubThumb {
+    bitmap: HubImage,
     width: u32,
     height: u32,
 }
@@ -1504,7 +1528,7 @@ fn hub_thumbnail(bytes: Vec<u8>) -> Option<HubThumb> {
     let mut output = std::io::Cursor::new(Vec::new());
     small.write_to(&mut output, image::ImageFormat::Png).ok()?;
     Some(HubThumb {
-        image: Arc::new(Image::from_bytes(ImageFormat::Png, output.into_inner())),
+        bitmap: HubImage::new(Arc::new(Image::from_bytes(ImageFormat::Png, output.into_inner()))),
         width,
         height,
     })
@@ -1626,24 +1650,28 @@ fn color(hex: &str) -> Hsla {
 
 struct Preview {
     text: String,
-    parts: Vec<(String, Option<Arc<Image>>)>,
-    image: Option<Arc<Image>>,
+    parts: Vec<(String, Option<HubImage>)>,
+    image: Option<HubImage>,
 }
 
-fn bytes_image(bytes: Vec<u8>, mime: &str) -> Option<Arc<Image>> {
-    Some(Arc::new(Image::from_bytes(
-        ImageFormat::from_mime_type(mime)?,
-        bytes,
-    )))
+/// Use the same bounded raster and animation policy as the history list.
+/// All images in a rich preview share one encoded + decoded + atlas budget.
+fn clip_preview_image(bytes: Vec<u8>, remaining: &mut usize) -> Option<HubImage> {
+    let bitmap = native_content::list_image(bytes)?;
+    let charge = native_content::content_image_retained_bytes(&bitmap)
+        .saturating_add(native_content::ContentImageHolderLease::estimate_retained_bytes(1));
+    *remaining = remaining.checked_sub(charge)?;
+    Some(HubImage::new(bitmap.image))
 }
 
 fn load_preview(host: &HostState, item: &Value) -> Result<Preview, String> {
     let id = item["id"].as_str().unwrap_or("");
     let detail = host.detail(&json!({ "id": id }))?;
+    let mut remaining = native_content::CONTENT_RESOURCE_BUDGET_BYTES;
     let image = if item["kind"].as_str() == Some("ImageClipItem") {
         host.image_bytes(id)
             .ok()
-            .and_then(|(bytes, mime)| bytes_image(bytes, &mime))
+            .and_then(|(bytes, _)| clip_preview_image(bytes, &mut remaining))
     } else {
         None
     };
@@ -1652,7 +1680,7 @@ fn load_preview(host: &HostState, item: &Value) -> Result<Preview, String> {
         let path = text(&segment, "path");
         let image = if segment["kind"].as_str() == Some("image") {
             host.local_image_bytes(&path)
-                .and_then(|(bytes, mime)| bytes_image(bytes, &mime))
+                .and_then(|(bytes, _)| clip_preview_image(bytes, &mut remaining))
         } else {
             None
         };
@@ -1709,8 +1737,8 @@ pub struct SuperMenuWindow {
     selected: usize,
     /// Node icon specs resolved to images, keyed by (spec, dark). `None` is
     /// pending or failed; the row keeps its generic glyph either way.
-    node_icons: HashMap<(String, bool), Option<Arc<Image>>>,
-    bookmark_icons: HashMap<BookmarkIcon, Option<Arc<Image>>>,
+    node_icons: HashMap<(String, bool), Option<HubImage>>,
+    bookmark_icons: HashMap<BookmarkIcon, Option<HubImage>>,
     bookmark_icon_task: Option<Task<()>>,
     clips: Vec<Value>,
     clips_total: usize,
@@ -1768,7 +1796,7 @@ pub struct SuperMenuWindow {
     folder_target_cache: RefCell<Option<(String, &'static str, String)>>,
     #[cfg(debug_assertions)]
     browser_fixture: bool,
-    /// Hover thumbnails by HWND, only when `windowThumbnail` is enabled.
+    /// Window information thumbnails by HWND, only when `windowThumbnail` is enabled.
     window_thumbs: HashMap<i64, WindowThumb>,
     kill_confirm: Option<KillConfirm>,
     /// In-menu settings panel; values are the settings form's current fields.
@@ -1798,6 +1826,7 @@ pub struct SuperMenuWindow {
 
 impl SuperMenuWindow {
     fn new(host: Arc<HostState>, tokens: DesignTokens, dark: bool, cx: &mut Context<Self>) -> Self {
+        native_content::ensure_image_retirement_scheduler(cx);
         Self {
             host,
             tokens,
@@ -3172,6 +3201,9 @@ impl SuperMenuWindow {
         for col in &mut self.columns {
             for item in &mut col.items {
                 if item["id"] == patched["id"] {
+                    if window_visual(item).is_some() || window_visual(patched).is_some() {
+                        col.window_titles.take();
+                    }
                     *item = patched.clone();
                 } else if let Some(percent) = opacity {
                     if item["id"] == patched["payload"]["opacityMenu"] {
@@ -3711,7 +3743,7 @@ impl SuperMenuWindow {
                 let Some(image) = image else { return };
                 let _ = this.update(cx, |menu, cx| {
                     if let Some(slot) = menu.node_icons.get_mut(&key) {
-                        *slot = Some(image);
+                        *slot = Some(HubImage::new(image));
                         cx.notify();
                     }
                 });
@@ -3766,7 +3798,7 @@ impl SuperMenuWindow {
             let _ = this.update(cx, |menu, cx| {
                 menu.bookmark_icon_task = None;
                 for (id, image) in icons {
-                    menu.bookmark_icons.insert(BookmarkIcon { profile: profile.clone(), id }, image);
+                    menu.bookmark_icons.insert(BookmarkIcon { profile: profile.clone(), id }, image.map(HubImage::new));
                 }
                 cx.notify();
             });
@@ -3780,13 +3812,7 @@ impl SuperMenuWindow {
                 .and_then(|spec| self.node_icons.get(&(spec.to_string(), self.dark)))
                 .and_then(Option::as_ref));
         match image {
-            Some(image) => Some(
-                img(image.clone())
-                    .size(px(size))
-                    .flex_none()
-                    .object_fit(gpui::ObjectFit::Contain)
-                    .into_any_element(),
-            ),
+            Some(image) => Some(image.render(|img| img.size(px(size)).flex_none())),
             None => self
                 .icon(icon_key(node), size)
                 .map(IntoElement::into_any_element),
@@ -4016,8 +4042,12 @@ impl SuperMenuWindow {
         let field = node["visual"]["field"].as_object().map(|_| node["visual"]["field"].clone());
         // Hover opens the window or group submenu. Keep the list clear of duplicate tooltips.
         if let Some(window) = &window {
-            let mut label = rsx! {
-                <div flex_1 min_w_0 overflow_hidden whitespace_nowrap text_ellipsis>{text(window, "title")}</div>
+            let col = &self.columns[index];
+            let titles = col.window_titles.get_or_init(|| window_titles::prepare(&col.items));
+            let label = div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap();
+            let mut label = match titles.get(&row) {
+                Some(title) => label.child(title.render(font)),
+                None => label.text_ellipsis().child(text(window, "title")),
             };
             if minimized {
                 label = label.text_color(color(&t.text_secondary));
@@ -4330,13 +4360,14 @@ impl SuperMenuWindow {
             } else {
                 width
             };
-            // Window submenus name their target window; the root lists the mouse mapping.
+            // Hover and the disclosure open actions directly beside the target row.
+            // Only the right-click information column needs a header or its space.
             let window_parent = (self.category == Category::Window)
                 .then(|| column_parent(&self.columns, index))
                 .flatten()
                 .filter(|node| window_visual(node).is_some());
-            let thumbnail = window_parent.is_some()
-                && col.collection == "children"
+            let info_parent = window_parent.filter(|_| col.collection == "context-menu");
+            let thumbnail = info_parent.is_some()
                 && window_thumbnails_enabled(&self.state["style"]);
             let window_hint = if self.category != Category::Window || col.items.is_empty() {
                 None
@@ -4349,7 +4380,7 @@ impl SuperMenuWindow {
             } else {
                 None
             };
-            let chrome = window_parent.map_or(0.0, |_| WINDOW_HEADER_HEIGHT)
+            let chrome = info_parent.map_or(0.0, |_| WINDOW_HEADER_HEIGHT)
                 + if thumbnail { WINDOW_THUMB_HEIGHT + 6.0 } else { 0.0 }
                 + window_hint.map_or(0.0, |_| WINDOW_HINT_HEIGHT);
             let height = chrome + if col.items.iter().any(|node| node["role"].as_str() == Some("window-copy")) {
@@ -4407,7 +4438,7 @@ impl SuperMenuWindow {
                         cx.stop_propagation();
                     }),
                 );
-            if let Some(parent) = window_parent {
+            if let Some(parent) = info_parent {
                 card = card.child(self.window_header(parent, window_visual(parent).unwrap_or(&Value::Null), thumbnail));
             }
             if col.loading && col.items.is_empty() {
@@ -4505,7 +4536,7 @@ impl SuperMenuWindow {
         }
     }
 
-    /// Target of a window submenu: optional thumbnail, icon, title and app · exe.
+    /// Target of the window information menu.
     fn window_header(&self, parent: &Value, visual: &Value, thumbnail: bool) -> gpui::Div {
         let t = self.tokens.theme(self.dark);
         let mut header = rsx! {
@@ -4520,7 +4551,7 @@ impl SuperMenuWindow {
             };
             frame = match self.window_thumbs.get(&window_handle(parent)) {
                 Some(WindowThumb::Ready(image)) => frame.child(
-                    img(image.clone()).max_w_full().max_h_full().object_fit(gpui::ObjectFit::Contain),
+                    image.render(|img| img.max_w_full().max_h_full()),
                 ),
                 Some(WindowThumb::Missing) => frame.children(self.node_icon(parent, 24.0)).child(
                     if visual["minimized"].as_bool() == Some(true) {
@@ -4555,14 +4586,14 @@ impl SuperMenuWindow {
         }
     }
 
-    /// Thumbnails for open window-actions submenus, captured off the UI thread.
+    /// Thumbnails for open window information menus, captured off the UI thread.
     fn request_window_thumbs(&mut self, cx: &mut Context<Self>) {
         if self.category != Category::Window || !window_thumbnails_enabled(&self.state["style"]) {
             return;
         }
         let mut wanted = Vec::new();
         for pair in self.columns.windows(2) {
-            if pair[1].collection != "children" {
+            if pair[1].collection != "context-menu" {
                 continue;
             }
             let Some(parent) = pair[0].items.iter().find(|node| text(node, "id") == pair[1].parent) else {
@@ -4581,7 +4612,7 @@ impl SuperMenuWindow {
                     .background_executor()
                     .spawn(async move {
                         cliphost_core::window_thumb::try_get_cached_or_capture(hwnd as isize, 320)
-                            .and_then(|jpeg| bytes_image(jpeg, "image/jpeg"))
+                            .map(|jpeg| HubImage::new(Arc::new(Image::from_bytes(ImageFormat::Jpeg, jpeg))))
                     })
                     .await;
                 let _ = this.update(cx, |menu, cx| {
@@ -5555,7 +5586,7 @@ impl SuperMenuWindow {
         let hover = color(&t.hover);
         let row_view = clip_row_view(item);
         let thumb = clip_thumb_source(item)
-            .map(|_| self.clip_thumbs.get(&text(item, "id")).cloned().flatten());
+            .map(|_| self.clip_thumbs.get(&text(item, "id")).and_then(Option::as_ref));
         let mut title = row_view.title;
         if let (Some(Some(thumb)), "ImageClipItem") = (&thumb, item["kind"].as_str().unwrap_or("")) {
             title = format!("{title} · {} × {}", thumb.width, thumb.height);
@@ -5573,10 +5604,7 @@ impl SuperMenuWindow {
                 .bg(color(&t.tertiary))
                 .map(|frame| match loaded {
                     Some(loaded) => frame.child(
-                        img(loaded.image.clone())
-                            .max_w(px(HUB_THUMB_WIDTH))
-                            .max_h(px(HUB_THUMB_HEIGHT))
-                            .object_fit(gpui::ObjectFit::Contain),
+                        loaded.bitmap.render(|img| img.max_w(px(HUB_THUMB_WIDTH)).max_h(px(HUB_THUMB_HEIGHT))),
                     ),
                     None => frame.children(self.tinted_icon("image", 18.0, muted)),
                 }),
@@ -6001,20 +6029,13 @@ impl SuperMenuWindow {
                 let image_height = (rect.height - 130.0).max(80.0);
                 if let Some(image) = &loaded.image {
                     preview = preview.items_center().child(
-                        img(image.clone())
-                            .w_full()
-                            .max_h(px(image_height))
-                            .rounded(px(6.0))
-                            .object_fit(gpui::ObjectFit::Contain),
+                        image.render(|img| img.w_full().max_h(px(image_height)).rounded(px(6.0))),
                     );
                 } else if !loaded.parts.is_empty() {
                     for (value, image) in &loaded.parts {
                         if let Some(image) = image {
                             preview = preview.child(
-                                img(image.clone())
-                                    .w_full()
-                                    .max_h(px(image_height))
-                                    .object_fit(gpui::ObjectFit::Contain),
+                                image.render(|img| img.w_full().max_h(px(image_height))),
                             );
                         }
                         if !value.is_empty() {
@@ -7306,9 +7327,44 @@ mod tests {
         image::DynamicImage::ImageRgba8(source).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
         let thumb = hub_thumbnail(bytes.into_inner()).unwrap();
         assert_eq!((thumb.width, thumb.height), (1280, 720));
-        let small = image::load_from_memory(&thumb.image.bytes).unwrap();
+        let small = image::load_from_memory(&thumb.bitmap.image.bytes).unwrap();
         assert!(small.width() <= HUB_THUMB_PIXELS.0 && small.height() <= HUB_THUMB_PIXELS.1);
         assert!(hub_thumbnail(b"not an image".to_vec()).is_none());
+    }
+
+    #[test]
+    fn clipboard_preview_and_thumbnail_release_only_the_last_image_claim() {
+        use native_content::image_holders::image_has_holders;
+        let source = image::RgbaImage::from_pixel(31, 27, image::Rgba([37, 81, 179, 255]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(source).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let bytes = bytes.into_inner();
+        let thumb = hub_thumbnail(bytes.clone()).unwrap();
+        let id = thumb.bitmap.image.id();
+        assert!(image_has_holders(id));
+        let mut remaining = native_content::CONTENT_RESOURCE_BUDGET_BYTES;
+        let preview = clip_preview_image(bytes, &mut remaining).unwrap();
+        assert_eq!(preview.image.id(), id, "a small image fits both surfaces unchanged");
+        drop(thumb);
+        assert!(image_has_holders(id), "the detail view still needs this image");
+        drop(preview);
+        assert!(!image_has_holders(id));
+    }
+
+    #[test]
+    fn clipboard_preview_bounds_large_images_and_accounts_for_rich_segments() {
+        let source = image::RgbaImage::from_pixel(1440, 900, image::Rgba([42, 73, 150, 255]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(source).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let bytes = bytes.into_inner();
+        let mut remaining = 8 * 1024 * 1024;
+        let first = clip_preview_image(bytes.clone(), &mut remaining).unwrap();
+        let scaled = image::load_from_memory(first.image.bytes()).unwrap();
+        assert_eq!((scaled.width(), scaled.height()), (1024, 640));
+        assert!(remaining <= 3 * 1024 * 1024, "account for both CPU and atlas pixels");
+        let before = remaining;
+        assert!(clip_preview_image(bytes, &mut remaining).is_none());
+        assert_eq!(remaining, before, "a failed segment leaves room for smaller images");
     }
 
     #[cfg(all(windows, feature = "fusion"))]

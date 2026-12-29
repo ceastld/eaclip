@@ -36,6 +36,9 @@ use list_preferences::{preference_tooltip, preset_writer, AppearanceWrites, Pres
 #[path = "phrase_column.rs"]
 mod phrase_column;
 
+#[path = "history_multi_select.rs"]
+mod history_multi_select;
+
 #[path = "image_ocr.rs"]
 mod image_ocr;
 
@@ -93,7 +96,7 @@ use crate::{
         AppearanceControls, AppearanceEvent, AppearanceSettings, HoverCommand, HoverInvocation,
         RowLayout, RowMetadata,
     },
-    editor::{EditorTarget, EditorWindow},
+    editor::{EditorTarget, EditorWindow, TextPin},
     favorites::{FavoritesEvent, NativeFavoritesView},
     fifo_panel::{FifoPanel, FifoPanelEvent},
     filters::{
@@ -104,7 +107,7 @@ use crate::{
     input::{InputColors, SearchEvent, SearchInput},
     lan_companion::LanCompanionWindow,
     management::{data_settings_route, ManagementWindow},
-    menu::{ContextMenuPopup, HistorySelectHandler, MenuAction, MenuEntry, MenuSelection, SelectHandler},
+    menu::{ContextMenuPopup, HistorySelectHandler, MenuAction, MenuAnchor, MenuEntry, MenuSelection, SelectHandler},
     native_content::{
         self,
         model::{project_history_item_with_text, ContentMode, ContentProjection},
@@ -414,6 +417,7 @@ pub struct ClipboardPreview {
     history_dialog: bool,
     history_visible: bool,
     list_settings: Option<Entity<SettingsForm>>,
+    list_settings_anchor: ButtonAnchor,
     list_settings_appearance: bool,
     list_settings_generation: u64,
     /// Enter animation key for the category-row filter popovers.
@@ -426,7 +430,7 @@ pub struct ClipboardPreview {
     process_loaded: bool,
     process_loading: bool,
     process_open_pending: bool,
-    /// Preset to edit once the pending load opens the popover.
+    /// Preset being opened or edited, also used to follow a visible trigger.
     process_edit_target: Option<String>,
     process_reload_requested: bool,
     process_icon_applied: HashSet<String>,
@@ -440,6 +444,8 @@ pub struct ClipboardPreview {
     content_cache: ContentResourceCache,
     /// Display height the cached history rasters were prepared for.
     content_image_height: u32,
+    #[cfg(debug_assertions)]
+    history_image_loads: u64,
     /// Rows whose completed resources may change their height, re-measured
     /// together with other completions on the next frame.
     content_dirty_rows: HashSet<String>,
@@ -451,10 +457,11 @@ pub struct ClipboardPreview {
     advanced: AdvancedFilter,
     /// Open search-box filter popover with its (start, end, single) date fields.
     filter_panel: Option<([Entity<SearchInput>; 3], Vec<Subscription>)>,
+    search_filter_anchor: ButtonAnchor,
     tag_editor: Option<(Entity<FilterTabsEditor>, Subscription)>,
     /// 「⋯」 category overflow and management menu.
     more_menu: bool,
-    category_more_anchor: Rc<std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>>,
+    category_anchor: ButtonAnchor,
     /// Core lease id and the ids it was opened for.
     menu_lease: Option<(u64, Vec<String>)>,
     menu_anchor: Option<(i32, i32)>,
@@ -477,6 +484,40 @@ pub struct ClipboardPreview {
     last_query_ms: f64,
     language: i18n::LanguageMode,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Window-local bounds of the actual button, including any split-layout offsets.
+#[derive(Clone, Default)]
+struct ButtonAnchor(Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>);
+
+impl ButtonAnchor {
+    fn bounds(&self) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.0.get()
+    }
+
+    fn track(&self, open: bool, cx: &Context<ClipboardPreview>) -> gpui::Canvas<()> {
+        let anchor = self.clone();
+        let owner = cx.entity_id();
+        gpui::canvas(
+            move |bounds, _, cx| {
+                if anchor.0.replace(Some(bounds)) != Some(bounds) && open {
+                    // Prepaint runs after layout. Reposition an open panel next frame.
+                    cx.defer(move |cx| cx.notify(owner));
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .size_full()
+    }
+}
+
+/// Right-align the card with its trigger. The viewport only limits overflow.
+fn popover_horizontal(viewport: f32, button_right: f32, preferred: f32, inset: f32) -> (f32, f32) {
+    let width = preferred.min((viewport - 2.0 * inset).max(0.0));
+    let left = (button_right - width).clamp(inset, (viewport - inset - width).max(inset));
+    (left, width)
 }
 
 fn caption_exclusion() -> impl IntoElement {
@@ -742,6 +783,7 @@ impl ClipboardPreview {
             history_dialog: false,
             history_visible: false,
             list_settings: None,
+            list_settings_anchor: Default::default(),
             list_settings_appearance: true,
             list_settings_generation: 0,
             filter_popover_generation: 0,
@@ -764,6 +806,8 @@ impl ClipboardPreview {
             source_icon_pixels: 0,
             content_cache: ContentResourceCache::default(),
             content_image_height: 0,
+            #[cfg(debug_assertions)]
+            history_image_loads: 0,
             content_dirty_rows: HashSet::new(),
             content_flush_pending: false,
             source_icon_pending: HashSet::new(),
@@ -771,8 +815,9 @@ impl ClipboardPreview {
             tabs: build_tabs(&Value::Null, true),
             advanced: AdvancedFilter::default(),
             filter_panel: None,
+            search_filter_anchor: Default::default(),
             more_menu: false,
-            category_more_anchor: Default::default(),
+            category_anchor: Default::default(),
             tag_editor: None,
             menu_lease: None,
             menu_anchor: None,
@@ -1632,6 +1677,24 @@ impl ClipboardPreview {
         });
     }
 
+    fn open_text_pin(&mut self, host: Arc<HostState>, id: String, cx: &mut Context<Self>) {
+        if !self.page.rows.iter().any(|row| row.item.id == id && history_context_menu::can_pin_text(&row.item)) {
+            return;
+        }
+        // Each click owns its source ID, independent of subsequent list selection or filtering.
+        let source = host.clone();
+        cx.spawn(async move |this, cx| {
+            let body = cx.background_executor().spawn(async move { TextPin::load(&source, &id) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.exit_pending { return; }
+                if let Err(error) = body.and_then(|text| TextPin::open(host, this.tokens.clone(), this.dark, text, cx)) {
+                    this.error = Some(error);
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
     fn open_editor(&mut self, id: String, favorite: bool, cx: &mut Context<Self>) {
         let Some(host) = self.model.host() else {
             return;
@@ -1863,6 +1926,13 @@ impl ClipboardPreview {
         if self.exit_pending || self.wait_for_phrase_save_on_exit() {
             return;
         }
+        if !TextPin::prepare_exit(cx) {
+            let message = tr("请先处理文本悬浮窗中的临时修改，再退出。", "Finish editing or copying the text pin before quitting.");
+            crate::settings::update_exit_cancelled(message);
+            self.error = Some(message.into());
+            cx.notify();
+            return;
+        }
         #[cfg(all(target_os = "macos", feature = "fusion"))]
         if Self::macos_tool_in_use() {
             if rustshot::macos_record::is_busy() {
@@ -1892,6 +1962,7 @@ impl ClipboardPreview {
         self.exit_pending = true;
         #[cfg(target_os = "macos")]
         crate::macos_notice::set_exit_pending(true);
+        TextPin::set_exit_pending(true, cx);
         crate::filters::set_filter_tab_exit_pending(true);
         if let Some(actions) = &self.history_actions {
             actions.update(cx, |actions, cx| actions.set_exit_pending(true, cx));
@@ -2034,6 +2105,7 @@ impl ClipboardPreview {
                     } else {
                         #[cfg(target_os = "macos")]
                         crate::macos_notice::set_exit_pending(false);
+                        TextPin::set_exit_pending(false, cx);
                         crate::filters::set_filter_tab_exit_pending(false);
                         if let Some((editor, _)) = &this.tag_editor {
                             editor.update(cx, |editor, cx| editor.set_leave_locked(false, cx));
@@ -3338,6 +3410,9 @@ impl ClipboardPreview {
                 self.focus_search(window, cx)
             }
             ChromeCommand::ClipboardAppendSearch(ch) => {
+                if self.handle_multi_select_key(ch, task.is_key_repeat(), Some(task), window, cx) {
+                    return;
+                }
                 self.query.push(ch);
                 self.search.update(cx, |input, cx| {
                     input.set_text(self.query.clone(), window, cx)
@@ -3433,6 +3508,16 @@ impl ClipboardPreview {
         task: Option<ChromeTask>,
         cx: &mut Context<Self>,
     ) {
+        self.execute_selection(operation, "selection", task, cx);
+    }
+
+    fn execute_selection(
+        &mut self,
+        operation: &'static str,
+        paste_order: &'static str,
+        task: Option<ChromeTask>,
+        cx: &mut Context<Self>,
+    ) {
         // Both local input and queued chrome tasks use the user-driven Mac
         // paste flow. No window activation or input injection is needed.
         #[cfg(target_os = "macos")]
@@ -3510,7 +3595,7 @@ impl ClipboardPreview {
                     let params = json!({"id": id, "ids": ids, "sourceHandle": source});
                     match operation {
                         "paste" if ids.len() > 1 => host.paste_native_items(
-                            &json!({ "ids": ids, "mode": "selection", "sourceHandle": source }),
+                            &json!({ "ids": ids, "mode": paste_order, "sourceHandle": source }),
                             &paste_request.expect("captured paste request"), false,
                         ),
                         "paste" => host
@@ -3618,18 +3703,22 @@ impl ClipboardPreview {
         self.open_menu(ClipboardMenu::Selection(self.selection()), cx);
     }
 
+    fn open_menu(&mut self, source: ClipboardMenu, cx: &mut Context<Self>) {
+        if let Some(point) = platform::cursor_position() {
+            self.open_menu_at(source, MenuAnchor::Pointer(point), cx);
+        }
+    }
+
     /// Acquire the core menu lease first: it retires queued list input and
     /// lets the low-level hook close the popup on an outside click or Escape.
-    fn open_menu(&mut self, source: ClipboardMenu, cx: &mut Context<Self>) {
+    fn open_menu_at(&mut self, source: ClipboardMenu, anchor: MenuAnchor, cx: &mut Context<Self>) {
         let Some(host) = self.model.host() else {
             return;
         };
         if self.list_dialog_open() || self.search.read(cx).is_composing() {
             return;
         }
-        let Some(point) = platform::cursor_position() else {
-            return;
-        };
+        let point = anchor.monitor_point();
         self.close_menu(cx);
         let lease = crate::menu::next_lease();
         if !host.acquire_native_context_menu(lease, "clipboard") {
@@ -3689,7 +3778,7 @@ impl ClipboardPreview {
                     &host,
                     host.host_hwnd(),
                     lease,
-                    point,
+                    anchor,
                     entries,
                     tokens,
                     dark,
@@ -3849,6 +3938,7 @@ impl ClipboardPreview {
         match key {
             "add-text" => self.open_history_dialog(HistoryDialog::AddText, cx),
             "clear-history" => self.open_history_dialog(HistoryDialog::Clear(None), cx),
+            "text-pin" if count == 1 => self.open_text_pin(host, first, cx),
             "edit" => self.open_editor(first, false, cx),
             "fifo-paste" => self.open_fifo(ids, cx),
             "scroll-top" => {
@@ -4454,6 +4544,7 @@ impl ClipboardPreview {
         if let Some((panel, _, _)) = &self.fifo_panel {
             panel.update(cx, |panel, cx| panel.set_design_tokens(self.tokens.clone(), dark, cx));
         }
+        TextPin::refresh_theme(&self.tokens, dark, cx);
         self.refresh_independent_surfaces(cx);
     }
 
@@ -4685,7 +4776,7 @@ impl ClipboardPreview {
                                     this.dark,
                                     snapshot.presets,
                                     this.process_selection.clone(),
-                                    this.process_edit_target.take(),
+                                    this.process_edit_target.clone(),
                                     writer,
                                     window,
                                     cx,
@@ -4745,6 +4836,9 @@ impl ClipboardPreview {
 
     /// Right-click on a process chip: edit or delete that preset.
     fn edit_process_preset(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        // The previous frame tracked the overflow button. Wait for the actual
+        // preset (or the overflow button if the preset is hidden) to lay out.
+        self.category_anchor = ButtonAnchor::default();
         self.open_process_editor_with(Some(id), window, cx);
     }
 
@@ -4772,6 +4866,7 @@ impl ClipboardPreview {
     /// a new revision. Ordinary cancellation does not save a draft.
     fn retire_process_editor(&mut self, cx: &mut Context<Self>) -> bool {
         let was_open = self.process_editor.is_some() || self.process_open_pending;
+        self.process_edit_target = None;
         self.process_generation = self.process_generation.wrapping_add(1);
         self.process_loading = false;
         self.process_open_pending = false;
@@ -5123,6 +5218,10 @@ impl ClipboardPreview {
             let requested_foreground = foreground.clone();
             let reply_foreground = foreground.clone();
             let requested_id = id.clone();
+            #[cfg(debug_assertions)]
+            if primary_image && self.qa_harness.is_some() {
+                self.history_image_loads += 1;
+            }
             cx.spawn(async move |this, cx| {
                 let (resources, thumbnail, retryable) = cx
                     .background_executor()
@@ -5145,8 +5244,11 @@ impl ClipboardPreview {
                     let current = !this.exit_pending
                         && this.page_generation == generation
                         && this.generation == generation
-                        && (primary_image || (this.content_mode() == mode
-                            && this.tokens.theme(this.dark).text == reply_foreground))
+                        && (if primary_image {
+                            this.content_image_height == image_height
+                        } else {
+                            this.content_mode() == mode && this.tokens.theme(this.dark).text == reply_foreground
+                        })
                         && this
                             .page
                             .rows
@@ -5449,6 +5551,12 @@ impl ClipboardPreview {
         })
     }
 
+    #[cfg(debug_assertions)]
+    pub fn open_search_filter_visual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        assert!(matches!(self.model, UiModel::Fixture(_)) && cliphost_core::is_headless());
+        self.toggle_filter_panel(window, cx);
+    }
+
     fn toggle_filter_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_process_editor(window, cx);
         if self.filter_panel.take().is_some() {
@@ -5674,16 +5782,25 @@ impl ClipboardPreview {
     fn filter_panel_view(
         &self,
         fields: [Entity<SearchInput>; 3],
+        button: gpui::Bounds<gpui::Pixels>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let t = self.tokens.theme(self.dark);
-        let l = &self.tokens.layout;
         let s = &self.tokens.settings;
+        let size = window.viewport_size();
+        let geometry = filter_popover::FilterPopoverGeometry::below(
+            size.width.into(),
+            size.height.into(),
+            button.bottom_right(),
+            s.panel_width - 20.0,
+            size.height.into(),
+        );
+        let compact = geometry.height < 240.0;
         let advanced = &self.advanced;
         let title = |text: &'static str| {
             rsx! {
-                <div pt={px(8.0)} pb={px(4.0)} text_size={px(12.0)}
+                <div pt={px(if compact { 3.0 } else { 8.0 })} pb={px(if compact { 1.0 } else { 4.0 })} text_size={px(12.0)}
                     font_weight={FontWeight::SEMIBOLD} text_color={color(&t.text_muted)}>
                     {text}
                 </div>
@@ -5724,14 +5841,17 @@ impl ClipboardPreview {
         };
         let card =
             rsx! {
-                <div id={"filter-panel"} absolute top={px(l.title_bar_height + 4.0)}
-                    right={px(l.content_padding_x + 4.0)} w={px(s.panel_width - 20.0)}
-                    max_w={relative(0.94)} flex flex_col px={px(14.0)} pb={px(10.0)}
+                <div id={"filter-panel"} absolute top={px(geometry.top)}
+                    left={px(geometry.left)} w={px(geometry.width)}
+                    max_h={px(geometry.height)} flex flex_col px={px(14.0)}
+                    pb={px(if compact { 6.0 } else { 10.0 })}
                     bg={self.popover_surface()} border_1
                     border_color={color(&t.border_secondary)} rounded={px(s.card_radius)}
                     shadow_lg />
             }
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        let content =
+            div().flex().flex_col().flex_none()
                 .child(title(tr("粘贴行为", "Paste mode")))
                 .child(
                     rsx! {
@@ -5814,12 +5934,16 @@ impl ClipboardPreview {
                             this.engage_keyboard(window, cx);
                         }
                     },
-                ))
+                ));
+        // Date fields and wrapped chips can grow. Keep the actions reachable.
+        let card = card
+                .child(div().id("filter-body").min_h_0().overflow_y_scroll().child(content))
                 .child(
                     div()
+                        .flex_none()
                         .flex()
                         .gap(px(8.0))
-                        .pt(px(12.0))
+                        .pt(px(if compact { 6.0 } else { 12.0 }))
                         .child(button("filter-reset", tr("重置", "Reset"), false).on_click(
                             cx.listener(|this, _, window, cx| {
                                 for field in this
@@ -6048,6 +6172,7 @@ impl ClipboardPreview {
     fn more_menu_view(
         &self,
         anchor: gpui::Point<gpui::Pixels>,
+        viewport_height: gpui::Pixels,
         overflow_tabs: &[usize],
         overflow_processes: Vec<crate::process_filters::ProcessTab>,
         process_handler: crate::process_filters::ProcessTabHandler,
@@ -6059,7 +6184,7 @@ impl ClipboardPreview {
         let item = |id: SharedString, checked: bool| {
             let hover = color(&t.hover);
             rsx! {
-                <div id={id} h={px(28.0)} px={px(8.0)} flex items_center gap={px(8.0)}
+                <div id={id} h={px(28.0)} px={px(8.0)} flex_none flex items_center gap={px(8.0)}
                     rounded={px(5.0)} text_size={px(tokens.typography.category_font_size)} />
             }
                 .text_color(color(if checked { &t.text } else { &t.text_secondary }))
@@ -6072,6 +6197,8 @@ impl ClipboardPreview {
                 bg={self.popover_surface()} border_1 border_color={color(&t.border)}
                 rounded={px(8.0)} shadow_lg occlude />
         }
+            .max_h((viewport_height - anchor.y - px(8.)).max(px(0.)))
+            .overflow_y_scroll()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         card = card
             .child(
@@ -6125,7 +6252,7 @@ impl ClipboardPreview {
         }
         if !overflow_tabs.is_empty() || !overflow_processes.is_empty() {
             card = card.child(rsx! {
-                <div h={px(1.0)} mx={px(2.0)} my={px(4.0)} bg={color(&t.border)} />
+                <div h={px(1.0)} flex_none mx={px(2.0)} my={px(4.0)} bg={color(&t.border)} />
             });
         }
         card = card
@@ -6799,6 +6926,16 @@ impl ClipboardPreview {
             report["listSettings"] = self.list_settings_diagnostics(window, cx);
             report["filterPopover"] = self.filter_popover_diagnostics(window, cx);
             if self.qa_harness.is_some() {
+                let ready: Vec<_> = self.page.rows.iter()
+                    .filter(|row| row.item.kind == "ImageClipItem")
+                    .filter_map(|row| {
+                        let projection = Self::content_projection(row, ContentMode::Standard)?;
+                        self.content_cache.get(self.page_generation, &row.item.id, &projection, ContentMode::Standard, "")?
+                            .images.get(crate::history_image_resources::PRIMARY_IMAGE_RESOURCE)?.as_ref()?;
+                        Some(row.item.id.as_str())
+                    }).collect();
+                report["contentResources"]["readyImageIds"] = json!(ready);
+                report["contentResources"]["imageLoads"] = json!(self.history_image_loads);
                 let qa = self.content_qa_report(window, cx);
                 report["qa"] = qa["qa"].clone();
                 report["qaHarness"] = qa["qaHarness"].clone();
@@ -7043,6 +7180,7 @@ impl Render for ClipboardPreview {
                             },
                         )
                     })
+                    .child(self.search_filter_anchor.track(self.filter_panel.is_some(), cx))
                     .tooltip(preference_tooltip(tr("筛选", "Filter").into(), t.clone()))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -7211,6 +7349,11 @@ impl Render for ClipboardPreview {
                 overflow_processes.push(index);
             }
         }
+        // A preset can move into the overflow menu while its editor is open.
+        let edit_tab = self.process_edit_target.as_ref()
+            .filter(|_| self.process_open_pending || self.process_editor.is_some())
+            .and_then(|id| strip_processes.iter().copied().find(|&i| process_tabs[i].id == *id));
+        let more_active = self.more_menu || (edit_tab.is_none() && self.filter_popover_open());
         let categories = rsx! {
             <div id={"category-bar"} min_w_0 overflow_hidden flex items_center
                 gap={px(l.chip_gap)} flex_none />
@@ -7250,6 +7393,9 @@ impl Render for ClipboardPreview {
                 let tab = &process_tabs[index];
                 let edit_id = tab.id.clone();
                 render_preset_tab(tab, &tokens, self.dark, process_handler.clone())
+                    .when(edit_tab == Some(index), |tab| {
+                        tab.relative().child(self.category_anchor.track(true, cx))
+                    })
                     .tooltip(preference_tooltip(
                         format!("{}\n{}", tab.tooltip, tr("右键编辑或删除", "Right-click to edit or delete")),
                         t.clone(),
@@ -7261,17 +7407,20 @@ impl Render for ClipboardPreview {
         let more_button = {
             let hover = color(&t.hover);
             rsx! {
-                <div id={"category-more"} size={px(l.icon_button_size)} flex_none flex
+                <div id={"category-more"} relative size={px(l.icon_button_size)} flex_none flex
                     items_center justify_center rounded={px(l.chip_radius)} cursor_pointer />
             }
                 .hover(move |style| style.bg(hover))
-                .when(self.more_menu || self.filter_popover_open(), |element| element.bg(neutral))
+                .when(edit_tab.is_none(), |button| {
+                    button.child(self.category_anchor.track(more_active, cx))
+                })
+                .when(more_active, |element| element.bg(neutral))
                 .child(self.icon(
                     "more",
                     l.icon_size,
-                    color(if self.more_menu || self.filter_popover_open() { &t.text } else { &t.text_muted }),
+                    color(if more_active { &t.text } else { &t.text_muted }),
                 ))
-                .when(!self.more_menu && !self.filter_popover_open(), |button| button.tooltip(preference_tooltip(
+                .when(!more_active, |button| button.tooltip(preference_tooltip(
                     tr("更多分类与列表选项", "Tabs & list options").into(),
                     t.clone(),
                 )))
@@ -7282,9 +7431,6 @@ impl Render for ClipboardPreview {
                     cx.notify();
                 }))
         };
-        let more_anchor = self.category_more_anchor.clone();
-        let owner = cx.entity_id();
-        let follow_anchor = self.more_menu || self.filter_popover_open();
         #[cfg(all(windows, feature = "fusion"))]
         let categories = categories.max_w(px(strip_available));
         let toolbar = rsx! {
@@ -7296,18 +7442,11 @@ impl Render for ClipboardPreview {
         };
         #[cfg(all(windows, feature = "fusion"))]
         let toolbar = toolbar.child(self.capture_button(capture, t, cx));
-        let toolbar = toolbar.child(more_button).on_children_prepainted(move |children, _, cx| {
-            if let Some(button) = children.last() {
-                let position = Some(gpui::point(button.right(), button.bottom()));
-                if more_anchor.replace(position) != position && follow_anchor {
-                    // Prepaint already uses this frame's layout; position the open menu on the next frame.
-                    cx.defer(move |cx| cx.notify(owner));
-                }
-            }
-        });
-        let more_menu = self.category_more_anchor.get().filter(|_| self.more_menu).map(|anchor| {
+        let toolbar = toolbar.child(more_button);
+        let more_menu = self.category_anchor.bounds().filter(|_| self.more_menu).map(|button| {
             self.more_menu_view(
-                anchor,
+                button.bottom_right(),
+                window.viewport_size().height,
                 &overflow_tabs,
                 overflow_processes
                     .iter()
@@ -7409,6 +7548,7 @@ impl Render for ClipboardPreview {
                     false,
                     t,
                 )
+                .child(self.list_settings_anchor.track(self.list_settings.is_some(), cx))
                 .when(self.list_settings.is_some(), |e| e.bg(neutral))
                 .tooltip(preference_tooltip(
                     tr("列表显示设置", "List style").into(),
@@ -7445,12 +7585,14 @@ impl Render for ClipboardPreview {
         let list_settings = self
             .list_settings
             .clone()
-            .map(|form| self.list_settings_panel(form, window, cx));
+            .zip(self.list_settings_anchor.bounds())
+            .map(|(form, button)| self.list_settings_panel(form, button, window, cx));
         let filter_panel = self
             .filter_panel
             .as_ref()
             .map(|(fields, _)| fields.clone())
-            .map(|fields| self.filter_panel_view(fields, window, cx));
+            .zip(self.search_filter_anchor.bounds())
+            .map(|(fields, button)| self.filter_panel_view(fields, button, window, cx));
         let tag_editor = self
             .tag_editor
             .as_ref()
@@ -7636,6 +7778,15 @@ impl Render for ClipboardPreview {
                     this.select_single(index);
                     this.execute_selected("copy", cx);
                     cx.notify();
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
+                if modifiers.number_of_modifiers() == 0 && event.keystroke.key.len() == 1
+                    && this.handle_multi_select_key(
+                        event.keystroke.key.as_bytes()[0] as char, event.is_held, None, window, cx,
+                    )
+                {
                     window.prevent_default();
                     cx.stop_propagation();
                     return;
@@ -7844,6 +7995,7 @@ impl Render for ClipboardPreview {
                                         }
                                     )
                                 })
+                                .children(self.multi_select_toolbar(window, cx))
                                 .child(history_scrollbar),
                         )
                         .when(self.error.is_some(), |element| {

@@ -82,7 +82,7 @@ fn sample() -> Value {
 }
 
 /// Same node shape as `menu_api::window_node` / `window_ops` / `window_context_from_info`.
-fn window_samples() -> (Value, Value, Value) {
+fn window_samples(similar: bool) -> (Value, Value, Value) {
     let window = |hwnd: i64, id: &str, title: &str, app: &str, exe: &str, icon: &str, state: Value| {
         let mut visual = json!({"title":title, "app":app, "exe":exe, "pid":4208, "foreground":false,
             "topmost":false, "minimized":false, "maximized":false, "opacity":100, "penetrate":false});
@@ -93,7 +93,7 @@ fn window_samples() -> (Value, Value, Value) {
             "isEnabled":true, "hasChildren":true, "hasContextMenu":true, "invokeMode":"InvokeAndExpand",
             "payload":{"windowHandle":hwnd}, "visual":{"window":visual}})
     };
-    let root = json!({"status":"Ready", "items":[
+    let mut root = json!({"status":"Ready", "items":[
         window(4208, "fixture-window-code", "super_menu.rs — clip — Visual Studio Code", "Visual Studio Code", "Code.exe",
             "fa:Light_Code", json!({"foreground":true, "opacity":80})),
         window(4209, "fixture-window-browser", "GPUI 文档 · Window - Microsoft Edge", "Microsoft Edge", "msedge.exe",
@@ -112,6 +112,26 @@ fn window_samples() -> (Value, Value, Value) {
         {"id":"fixture-separator", "kind":"Separator"},
         {"id":"fixture-setting", "kind":"Command", "role":"setting", "title":"设置", "icon":"fa:Light_Cog", "isEnabled":true}
     ]});
+    if similar {
+        let browser = |hwnd, region| window(hwnd, &format!("browser-{hwnd}"),
+            &format!("年度项目交付进度与验收计划汇总表 · {region} · 在线文档 - Google Chrome"),
+            "Google Chrome", "chrome.exe", "fa:Light_Globe", json!({"foreground":hwnd == 4208}));
+        let folder = |hwnd, project| {
+            let mut node = window(hwnd, &format!("folder-{hwnd}"), "设计稿", "Windows 资源管理器",
+                "explorer.exe", "icon:C:\\Windows\\explorer.exe", json!({"pid":5200}));
+            node["description"] = json!(format!(r"D:\项目\{project}\设计稿"));
+            node
+        };
+        let notes = |hwnd| window(hwnd, &format!("notes-{hwnd}"), "无标题 - 记事本", "Notepad",
+            "Notepad.exe", "icon:C:\\Windows\\System32\\notepad.exe", json!({"pid":6200}));
+        root["items"] = json!([
+            browser(4208, "华东区"), browser(4209, "华北区"),
+            folder(4210, "网站"), folder(4211, "桌面端"),
+            notes(4212), notes(4213),
+            window(4214, "fixture-photos", "界面草图.png - 照片", "Microsoft Photos", "Photos.exe",
+                "fa:Light_Image", json!({"pid":7200, "minimized":true})),
+        ]);
+    }
     let fields = [
         ("标题", "super_menu.rs — clip — Visual Studio Code"),
         ("句柄", "4208"),
@@ -252,7 +272,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
     let mut args = arguments.into_iter();
     while let Some(key) = args.next() {
         if matches!(key.as_str(), "--help" | "-h") {
-            println!("super_menu_style --output FRESH_ABSOLUTE_REPO_TMP_DIRECTORY [--theme dark|light] [--categories window,file,text] [--scenario file|favor|bookmarks|text|clipboard|window-root|window-info|window-management|window-opacity|window-kill-confirm|window-general-settings]\nFixed rows; own-HWND PNG; no input or native services.");
+            println!("super_menu_style --output FRESH_ABSOLUTE_REPO_TMP_DIRECTORY [--theme dark|light] [--categories window,file,text] [--scenario file|favor|bookmarks|text|clipboard|window-root|window-info|window-management|window-similar|window-opacity|window-kill-confirm|window-general-settings]\nFixed rows; own-HWND PNG; no input or native services.");
             return Ok(());
         }
         let value = args
@@ -268,7 +288,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
             "--scenario" => {
                 ensure!([
                     "file", "favor", "bookmarks", "text", "clipboard",
-                    "window-root", "window-info", "window-management", "window-opacity", "window-kill-confirm",
+                    "window-root", "window-info", "window-management", "window-similar", "window-opacity", "window-kill-confirm",
                     "window-settings", "file-settings", "window-general-settings",
                 ].contains(&value.as_str()), "Invalid scenario");
                 scenario = value;
@@ -304,6 +324,8 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
     )?;
     // Window rows carry real app and command icons (2026-10-23 design).
     let window_icons = scenario.starts_with("window-");
+    let similar = scenario == "window-similar";
+    let check_info_header = scenario == "window-info";
     Application::new().with_assets(DesignAssets).run(move |cx| {
         let viewport = match scenario.as_str() {
             "window-general-settings" => (900., 680.),
@@ -353,19 +375,21 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
                 menu.columns.push(Column::from_page("style-root".into(), "children", 240., &sample()));
             }
             if scenario.starts_with("window-") {
-                let (root, info, management) = window_samples();
+                let (root, info, management) = window_samples(similar);
                 menu.category = Category::Window;
                 menu.state["style"]["menuMaxWidth"] = json!(300.);
                 menu.state["style"]["menuFontSize"] = json!(12.);
                 menu.state["anchorScreenY"] = json!(126.);
-                menu.columns = vec![Column::from_page("".into(), "children", 126., &root)];
+                let anchor_y = menu.menu_anchor(viewport).1;
+                menu.columns = vec![Column::from_page("".into(), "children", anchor_y, &root)];
                 if scenario != "window-root" {
                     let (collection, page) = if scenario == "window-info" {
                         ("context-menu", info)
                     } else {
                         ("children", management)
                     };
-                    menu.columns.push(Column::from_page("fixture-window-code".into(), collection, 126., &page));
+                    let parent = super::text(&menu.columns[0].items[0], "id");
+                    menu.columns.push(Column::from_page(parent, collection, anchor_y, &page));
                     // Simulate the binding for this isolated view without a system hook.
                     menu.window_keys_bound = menu.active_window_actions().is_some();
                     if scenario == "window-management" {
@@ -397,7 +421,14 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
                         })
                     }).collect();
                     let opacity = json!({"items":choices});
-                    menu.columns.push(Column::from_page("fixture-opacity-menu".into(), "children", 406., &opacity));
+                    let style = &menu.state["style"];
+                    let (_, font) = super::column_metrics(style);
+                    let actions = &menu.columns[1];
+                    let row_y = actions.anchor_y + actions.items.iter()
+                        .take_while(|node| node["role"] != "window-opacity-menu")
+                        .map(|node| super::row_height(menu.category, style, node, font))
+                        .sum::<f32>();
+                    menu.columns.push(Column::from_page("fixture-opacity-menu".into(), "children", row_y, &opacity));
                     ensure!(menu.active_window_actions().is_none(), "Opacity submenu still claims numbers");
                 }
                 if scenario == "window-kill-confirm" {
@@ -435,6 +466,17 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
                     && (window_icons || menu.node_icons.is_empty()), "Unexpected menu host work");
                 ensure!(cliphost_core::is_headless() && host.lan_status()["enabled"] == false
                     && host.lan_listener_port().is_none(), "Core isolation failed");
+                if similar || check_info_header {
+                    let rows = menu.row_bounds.borrow();
+                    let target = rows.get(&(0, 0)).context("Missing window row")?;
+                    let first = rows.get(&(1, 0)).context("Missing first submenu row")?;
+                    let offset = f32::from(first.top() - target.top());
+                    if check_info_header {
+                        ensure!(offset > 40., "Missing window information header");
+                    } else {
+                        ensure!(offset.abs() <= 1.0, "First action is misaligned");
+                    }
+                }
                 let viewport = (f32::from(window.viewport_size().width), f32::from(window.viewport_size().height));
                 let category_bar = menu.strip_rect(viewport);
                 Ok(json!({"hwnd":hwnd.0 as usize,"noActivate":no_activate,
@@ -446,7 +488,9 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
                     "foregroundBefore":before,"foregroundAfter":after,"foregroundPreserved":after == before,
                     "headless":true,"apiStarted":false,"rpcStarted":false,"nativeHostStarted":false,
                     "captureStarted":false,"hooksStarted":false,"lanStarted":false,"inputInjected":false,
-                    "boundsMeasurement":"row bounds not instrumented; inspect actual rendered PNG"}))
+                    "boundsMeasurement":if similar {"first action aligned with target window"}
+                        else if check_info_header {"window header above information fields"}
+                        else {"row bounds not instrumented; inspect actual rendered PNG"}}))
             });
             // PrintWindow may enter the native dispatcher; release the GPUI
             // entity/window update borrow before requesting its own pixels.

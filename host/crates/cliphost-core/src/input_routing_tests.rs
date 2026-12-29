@@ -210,6 +210,7 @@ fn input_busy_rejects_an_already_drained_ui_task_after_waiting_for_the_host() {
                 shift: false,
             },
             presentation_epoch: None,
+            key_repeat: false,
             input_epoch: Some(inner.chrome_input_epochs[0]),
             escape_session: inner.clipboard_escape_session,
         }

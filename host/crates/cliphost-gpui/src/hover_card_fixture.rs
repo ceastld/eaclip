@@ -113,7 +113,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
         sizes.insert(path.clone(), fs::metadata(path).ok().map(|meta| meta.len()));
         if crate::hover::content::local_raster_path(path) {
             let image = crate::native_content::list_image(fs::read(path)?).context("Decode sample image")?;
-            images.insert(path.clone(), Slot::Ready(image));
+            images.insert(path.clone(), Slot::Ready(image.into()));
         } else if crate::hover::content::local_text_path(path) {
             texts.insert(path.clone(), Slot::Ready(crate::text_preview::read_preview(Path::new(path)).map_err(|error| anyhow!(error))?));
         }
@@ -134,9 +134,9 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
             card.layout = Some(layout);
             card.content = Some(content);
             card.focus = focus;
-            card.images = images;
-            card.texts = texts;
-            card.sizes = sizes;
+            card.cache.images = images;
+            card.cache.texts = texts;
+            card.cache.sizes = sizes;
             card.backdrop = true;
             card
         })).expect("Open hover card fixture");

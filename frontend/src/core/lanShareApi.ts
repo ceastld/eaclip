@@ -127,6 +127,9 @@ export const lanShareApi = {
   listMessages(conversationId: string, limit = 200): Promise<LanMessage[]> {
     return callHost<LanMessage[]>(HostBridgeMethods.LanMessagesList, { conversationId, limit });
   },
+  deleteMessages(conversationId: string, messageIds: string[]): Promise<{ ok: boolean; deleted: number }> {
+    return callHost<{ ok: boolean; deleted: number }>(HostBridgeMethods.LanMessagesDelete, { conversationId, messageIds });
+  },
   send(payload: { conversationId: string; text: string; filePaths: string[] }): Promise<LanMessage> {
     return callHost<LanMessage>(HostBridgeMethods.LanMessageSend, payload);
   },

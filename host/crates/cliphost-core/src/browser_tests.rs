@@ -283,8 +283,16 @@ async fn standalone_bookmarks_share_connector_and_keep_selected_profile() {
 
     let serving_profile = tokio::spawn(async move {
         let tree = json!([{"id":"0","children":[
-            {"id":"7","title":"工作书签","url":"https://example.test/bookmark"},
-            {"id":"8","title":"文".repeat(90_000),"url":"https://example.test/large"}
+            {"id":"1","title":"Bookmarks bar","folderType":"bookmarks-bar","children":[
+                {"id":"7","title":"工作书签","url":"https://example.test/bookmark"},
+                {"id":"8","title":"文".repeat(90_000),"url":"https://example.test/large"}
+            ]},
+            {"id":"2","title":"Other bookmarks","folderType":"other","children":[
+                {"id":"9","title":"Other","url":"https://example.test/other"}
+            ]},
+            {"id":"3","title":"Mobile bookmarks","folderType":"mobile","children":[
+                {"id":"10","title":"Mobile","url":"https://example.test/mobile"}
+            ]}
         ]}]);
         let bytes = serde_json::to_vec(&tree).unwrap();
         for _ in 0..3 {
@@ -339,6 +347,11 @@ async fn standalone_bookmarks_share_connector_and_keep_selected_profile() {
         assert_eq!(menu["root"]["items"][0]["title"], "工作书签");
         assert_eq!(menu["root"]["items"][0]["payload"]["id"], "7");
         assert_eq!(menu["root"]["items"][1]["title"].as_str().unwrap().chars().count(), 90_000);
+        for (index, title) in [(2, "Other bookmarks"), (3, "Mobile bookmarks")] {
+            let folder = &menu["root"]["items"][index];
+            assert_eq!(folder["title"], title);
+            assert_eq!(folder["hasChildren"], true);
+        }
         let favorites = checking.menu_create_session("favor");
         let bookmarks = favorites["root"]["items"].as_array().unwrap().iter()
             .find(|item| item["role"] == "bookmark").unwrap();
@@ -346,6 +359,8 @@ async fn standalone_bookmarks_share_connector_and_keep_selected_profile() {
         assert_eq!(children["items"][0]["title"], "工作书签");
         assert_eq!(children["items"][0]["visual"]["bookmarkIcon"], json!({"profile":"work","id":"7"}));
         assert_eq!(children["items"][0]["icon"], "fa:Light_Bookmark");
+        assert_eq!(children["items"][2]["payload"]["id"], "2");
+        assert_eq!(children["items"][3]["payload"]["id"], "3");
 
         // A previously configured file never takes precedence over the extension.
         checking.settings_form_update(&json!({"configId":"menu_global","values":{"BookmarkFilePath":custom_path}})).unwrap();

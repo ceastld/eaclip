@@ -1454,6 +1454,38 @@ impl AppStore {
         Ok(count > 0)
     }
 
+    // A peer may retry a committed transfer after its local history was deleted.
+    // Keep only a sender-scoped acknowledgement, never the message or file paths.
+    fn deleted_lan_receipt_key(sender: &str, id: &str) -> String {
+        let key = crate::lan::sha256_utf8_hex(&format!("{}:{sender}{id}", sender.len()));
+        format!("lan-deleted-receipt:{key}")
+    }
+
+    pub(crate) fn has_deleted_lan_receipt(&self, sender: &str, id: &str) -> Result<bool, StoreError> {
+        Ok(self.kv_get(&Self::deleted_lan_receipt_key(sender, id))?.is_some())
+    }
+
+    pub(crate) fn delete_lan_messages(&self, conversation: &str, ids: &[&str]) -> Result<Vec<String>, StoreError> {
+        let transaction = self.conn.unchecked_transaction()?;
+        let mut delete = self.conn.prepare(
+            "DELETE FROM lan_message WHERE id=?1 AND conversation_id=?2 RETURNING payload",
+        )?;
+        let mut deleted = Vec::new();
+        for &id in ids {
+            let raw: Option<String> = delete.query_row([id, conversation], |row| row.get(0)).optional()?;
+            let Some(raw) = raw else { continue };
+            let payload: serde_json::Value = serde_json::from_str(&raw)?;
+            if payload["direction"] == "incoming" {
+                if let Some(sender) = payload["senderDeviceId"].as_str() {
+                    self.kv_set(&Self::deleted_lan_receipt_key(sender, id), "1")?;
+                }
+            }
+            deleted.push(id.to_owned());
+        }
+        transaction.commit()?;
+        Ok(deleted)
+    }
+
     pub fn insert_lan_message(&self, id: &str, conversation_id: &str, payload: &str) -> Result<(), StoreError> {
         self.conn.execute(
             "INSERT INTO lan_message(id, conversation_id, payload, created_at) VALUES(?1,?2,?3,?4)",
