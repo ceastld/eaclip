@@ -90,10 +90,16 @@ fn macos_hover_files_reject_filters_stale_cards_menus_and_mask_transitions() {
     assert!(host.preview_group_member(&group, 11).is_err());
     assert!(capture(12, &paths[..10]).is_err());
     assert!(host.release_native_context_menu(7001));
-    let group = capture(12, &paths[..10]).unwrap();
+    // Opening the menu retires the old list epoch even after it closes.
+    assert!(capture(12, &paths[..10]).is_err());
+    assert!(host.preview_group_member(&group, 11).is_err());
+    let next = host.capture_native_clipboard_action(None).unwrap();
+    let capture_current = || host.macos_hover_files(&row.id, false, 12, &paths[..10], false, &next);
+    let group = capture_current().unwrap();
+    assert!(matches!(host.preview_group_member(&group, 11), Ok(FileContents::Text(_))));
     host.inner.lock().config.mask_sensitive_text = true;
     assert!(host.preview_group_member(&group, 11).is_err());
-    assert!(capture(12, &paths[..10]).is_err());
+    assert!(capture_current().is_err());
 }
 
 #[test]

@@ -126,8 +126,12 @@ static int movieDelay(NSInteger index) {
 static int movieCountdownLeft(int seconds, NSTimeInterval since, NSTimeInterval now) {
     if (seconds <= 0 || seconds > 10 || !isfinite(since) || !isfinite(now) || now < since)
         return -1;
-    NSTimeInterval remaining = seconds - (now - since);
-    return remaining <= 0 ? 0 : (int)ceil(remaining);
+    // Compare the clock with each absolute boundary. At a change in the
+    // clock's floating-point precision (since + 3) - since can be < 3.
+    for (int tick = 1; tick <= seconds; ++tick) {
+        if (now < since + tick) return seconds - tick + 1;
+    }
+    return 0;
 }
 
 static NSPopUpButton *movieDelayPicker(NSString *label) {
@@ -1770,6 +1774,15 @@ int rustshot_movie_countdown_test(void) {
     }
     if (movieCountdownLeft(3,10,9) != -1 || movieCountdownLeft(3,10,NAN) != -1 ||
         movieCountdownLeft(3,INFINITY,1) != -1 || movieCountdownLeft(0,10,11) != -1) return 5;
+    // Force a change of binary exponent during the countdown. Check the
+    // previous representable instant too, so we can't start a tick early.
+    NSTimeInterval start = nextafter(126., INFINITY);
+    for (int tick = 1; tick <= 10; ++tick) {
+        NSTimeInterval boundary = start + tick;
+        if (movieCountdownLeft(10,start,nextafter(boundary,-INFINITY)) != 11-tick ||
+            movieCountdownLeft(10,start,boundary) != 10-tick) return 6;
+    }
+    if (movieCountdownLeft(3,start,start+3) != 0) return 7;
     return 0;
 }
 
