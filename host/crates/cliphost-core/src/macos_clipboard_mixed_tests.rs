@@ -65,8 +65,11 @@ fn mixed_tokens(html: &str) -> Vec<String> {
 #[test]
 fn macos_mixed_private_board_keeps_text_red_text_blue_text_and_native_items() {
     let root = tempfile::tempdir().unwrap();
-    let red_path = root.path().join("private-red.png");
-    let blue_path = root.path().join("private-blue.png");
+    // macOS may place TMPDIR under /var, an alias of /private/var. Resolve
+    // only the fixture directory before constructing the history paths.
+    let folder = root.path().canonicalize().unwrap();
+    let red_path = folder.join("private-red.png");
+    let blue_path = folder.join("private-blue.png");
     let red = mixed_png(255, 0);
     let blue = mixed_png(0, 255);
     std::fs::write(&red_path, &red).unwrap();
@@ -97,6 +100,24 @@ fn macos_mixed_private_board_keeps_text_red_text_blue_text_and_native_items() {
     for index in 0..3 {
         expect(&prepared, index, FILE, &[]);
     }
+}
+
+#[test]
+fn macos_mixed_refuses_linked_images_before_publishing() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().canonicalize().unwrap();
+    let image = folder.join("original.png");
+    let link = folder.join("linked.png");
+    std::fs::write(&image, mixed_png(255, 0)).unwrap();
+    std::os::unix::fs::symlink(&image, &link).unwrap();
+    let rows = [
+        record(ClipKind::TextClipItem, "caption"),
+        mixed_photo(link.to_str().unwrap()),
+    ];
+    assert_eq!(
+        record_items(&rows, false, false, false, None).unwrap_err(),
+        "resource_link_refused"
+    );
 }
 
 #[test]

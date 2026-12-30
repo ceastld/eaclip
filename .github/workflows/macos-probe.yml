@@ -516,6 +516,7 @@ jobs:
           grep -F 'macos_quick_html_binds_plain_preview_to_the_original_revision ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_favorite_picker_binds_history_order_window_and_content_until_save ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_mixed_private_board_keeps_text_red_text_blue_text_and_native_items ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_mixed_refuses_linked_images_before_publishing ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_mixed_private_board_pinned_image_first_repeats_and_stale_paste ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_mixed_escapes_visible_text_and_drops_hidden_links_and_source_metadata ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_mixed_over_budget_and_animation_keep_complete_native_items_only ... ok' "$RUNNER_TEMP/core-tests.txt"
