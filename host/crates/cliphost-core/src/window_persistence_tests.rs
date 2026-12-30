@@ -12,6 +12,46 @@ fn fixture() -> (tempfile::TempDir, HostState) {
     (dir, host)
 }
 
+#[test]
+fn macos_placement_reopens_folded_window_on_original_screen_with_expanded_size() {
+    let (dir, host) = fixture();
+    let root = dir.path().join("BetterClipTauri");
+    let display = Uuid::new_v4();
+    assert_eq!(host.macos_clipboard_position(), None);
+    host.remember_macos_clipboard_frame(display, (32.5, 44.0, 489.0, 688.0));
+    host.apply_window_action("setPinned", true);
+    host.apply_window_action("setCollapsed", true);
+    host.remember_macos_clipboard_frame(display, (87.5, 133.0, 489.0, 36.0));
+    host.remember_macos_clipboard_frame(display, (0., 0., 450., 300.));
+    host.window_states.flush(&root, true).unwrap();
+    drop(host);
+    let reopened = HostState::open(AppPaths::from_data_root(root), 28965).unwrap();
+    assert_eq!(reopened.macos_clipboard_position(), Some((Some(display), 87.5, 133.)));
+    reopened.restored_host_window_rect("clipboard").unwrap();
+    assert_eq!(reopened.clipboard_window_size(false), (489., 688.));
+    assert_eq!(reopened.window_state_dto()["isPinned"], true);
+    reopened.remember_macos_clipboard_frame(display, (8., 20., 489., 36.));
+    assert_eq!(reopened.macos_clipboard_position(), Some((Some(display), 87.5, 133.)));
+}
+
+#[test]
+fn macos_placement_accepts_legacy_points_without_importing_another_windows_state() {
+    let (_dir, host) = fixture();
+    host.remember_physical_host_window_rect("clipboard", 250, 125, 640, 750, 1.);
+    host.remember_host_window_rect("main", 21., 99., 800., 600.);
+    host.remember_macos_clipboard_frame(Uuid::nil(), (3., 4., 500., 400.));
+    host.remember_macos_clipboard_frame(Uuid::new_v4(), (f64::NAN, 4., 500., 400.));
+    assert_eq!(host.macos_clipboard_position(), Some((None, 250., 125.)));
+    let other = Uuid::new_v4();
+    host.remember_macos_clipboard_frame(other, (250., 125., 640., 750.));
+    assert_eq!(host.macos_clipboard_position(), Some((Some(other), 250., 125.)));
+    assert_eq!(host.window_states.latest(MAIN_WINDOW).unwrap().left, 21.);
+    host.window_states.remember_property(
+        window_state::CLIP_WINDOW, "MacDisplayUuid", "invalid".into(), Instant::now(),
+    );
+    assert_eq!(host.macos_clipboard_position(), None);
+}
+
 #[cfg(windows)]
 #[test]
 #[ignore = "Uses a hidden native HWND and a process-wide headless override; run alone"]

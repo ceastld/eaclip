@@ -23,6 +23,8 @@ pub(super) fn exercise(tokens: DesignTokens, host: Arc<HostState>) {
         let handle = cx
             .open_window(
                 WindowOptions {
+                    titlebar: None,
+                    window_min_size: Some(size(px(300.), px(250.))),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     focus: true,
                     show: true,
@@ -112,7 +114,7 @@ pub(super) fn exercise(tokens: DesignTokens, host: Arc<HostState>) {
             handle
                 .update(cx, |view, window, cx| {
                     assert!(view.set_context_menu_layout_visual(false, cx));
-                    view.show_isolated_favorites_visual(host, window, cx);
+                    view.show_isolated_favorites_visual(host.clone(), window, cx);
                 })
                 .unwrap();
             let wait_for_favorites = async |cx: &mut gpui::AsyncApp, total: usize| {
@@ -152,8 +154,87 @@ pub(super) fn exercise(tokens: DesignTokens, host: Arc<HostState>) {
             assert_eq!(result["focus"]["favorites"]["query"], "3截");
             assert_eq!(result["query"], "快速复制");
             println!("GPUI list search filtered history and favorites and ignored menu input.");
+            exercise_placement(cx, target, &host).await;
             cx.update(|app| app.quit()).unwrap();
         })
         .detach();
     });
+}
+
+// The real GPUI window and an isolated store exercise AppKit's asynchronous
+// style/size changes. Never synthesize a system mouse event or move another app.
+async fn exercise_placement(cx: &mut gpui::AsyncApp, target: AnyWindowHandle, host: &HostState) {
+    use cliphost_gpui::macos_window::{initial_bounds, ClipboardWindow};
+    let mut placement = ClipboardWindow::default();
+    let mut settle = async |cx: &mut gpui::AsyncApp, height: Option<f32>| {
+        for _ in 0..80 {
+            Timer::after(Duration::from_millis(50)).await;
+            let frame = target
+                .update(cx, |_, window, _| {
+                    placement.observe(window, host).then(|| window.bounds())
+                })
+                .unwrap();
+            if let Some(frame) = frame {
+                if height.is_none_or(|h| (f32::from(frame.size.height) - h).abs() < 1.) {
+                    return frame;
+                }
+            }
+        }
+        panic!("Window did not settle at height {height:?}");
+    };
+    settle(cx, None).await;
+    target
+        .update(cx, |_, window, _| {
+            window.resize(size(px(463.), px(558.)));
+        })
+        .unwrap();
+    let normal = settle(cx, Some(558.)).await;
+    assert_eq!(normal.size.width, px(463.));
+    let saved = host
+        .macos_clipboard_position()
+        .expect("Missing screen position");
+    assert!(saved.1.is_finite() && saved.2.is_finite());
+    host.apply_window_action("setPinned", true);
+    host.apply_window_action("setCollapsed", true);
+    let folded = settle(cx, Some(36.)).await;
+    assert_eq!(folded.origin, normal.origin);
+    // Wait for GPUI to retire the previously focused favorites list, then
+    // exercise the otherwise destructive bindings with no visible rows.
+    Timer::after(Duration::from_millis(200)).await;
+    target
+        .update(cx, |_, window, cx| {
+            assert_eq!(window.viewport_size().height, px(36.));
+            for key in ["backspace", "delete", "ctrl-p"] {
+                window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+            }
+        })
+        .unwrap();
+    assert_eq!(
+        host.favor_tree().unwrap()["items"]
+            .as_object()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(host.clipboard_window_size(false), (463., 558.));
+    let (restored, display) = target
+        .update(cx, |_, _, app| {
+            initial_bounds(host, 463., 558., app).expect("No desktop work area")
+        })
+        .unwrap();
+    assert_eq!(restored, normal);
+    assert_eq!(
+        target
+            .update(cx, |_, window, app| window.display(app).unwrap().id())
+            .unwrap(),
+        display
+    );
+    host.apply_window_action("setCollapsed", false);
+    host.apply_window_action("setPinned", false);
+    let expanded = settle(cx, Some(558.)).await;
+    assert_eq!(expanded, normal);
+    assert_eq!(host.macos_clipboard_position(), Some(saved));
+    println!(
+        "Mac list restored screen-local bounds, pinning and the expanded window after folding."
+    );
 }

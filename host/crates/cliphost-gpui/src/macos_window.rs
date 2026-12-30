@@ -1,0 +1,272 @@
+//! Restore the clipboard and favorites window before the first GPUI paint.
+//! GPUI's Mac backend takes coordinates relative to the selected screen, in
+//! points. The visible area has already excluded the menu bar and Dock.
+use uuid::Uuid;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct Area {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    uuid: [u8; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Frame {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    screen: u32,
+}
+
+type Position = (Option<Uuid>, f64, f64);
+
+fn restore(
+    screens: &[(u32, Area)],
+    primary: u32,
+    saved: Option<Position>,
+    width: f64,
+    height: f64,
+) -> Option<Frame> {
+    let usable = |(_, area): &&(u32, Area)| {
+        [area.x, area.y, area.width, area.height]
+            .iter()
+            .all(|v| v.is_finite())
+            && area.width >= 300.
+            && area.height >= 250.
+    };
+    let mut available = screens.iter().filter(usable);
+    let preferred = saved.and_then(|s| s.0);
+    let matching = preferred.and_then(|id| {
+        available
+            .clone()
+            .find(|(_, area)| !id.is_nil() && area.uuid == *id.as_bytes())
+    });
+    let &(screen, work) = matching
+        .or_else(|| available.clone().find(|(n, _)| *n == primary))
+        .or_else(|| available.next())?;
+    let fit = |length: f64, min: f64, max: f64, default: f64| {
+        if length.is_finite() && length > 0. {
+            length
+        } else {
+            default
+        }
+        .clamp(min, max)
+    };
+    let width = fit(width, 300., work.width, 420.);
+    let height = fit(height, 250., work.height, 760.);
+    let located = saved.filter(|(id, x, y)| {
+        (id.is_none() || matching.is_some()) && x.is_finite() && y.is_finite()
+    });
+    let (x, y) = if let Some((_, x, y)) = located {
+        (
+            x.clamp(work.x, work.x + work.width - width),
+            y.clamp(work.y, work.y + work.height - height),
+        )
+    } else {
+        (
+            work.x + (work.width - width) / 2.,
+            work.y + (work.height - height) / 2.,
+        )
+    };
+    Some(Frame {
+        screen,
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub use native::{initial_bounds, ClipboardWindow};
+
+#[cfg(target_os = "macos")]
+mod native {
+    use super::*;
+    use cliphost_core::HostState;
+    use gpui::{point, px, size, App, Bounds, DisplayId, Pixels, Window};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    unsafe extern "C" {
+        fn eaclip_list_area(display: u32, area: *mut Area) -> bool;
+        fn eaclip_list_frame(
+            view: *mut std::ffi::c_void,
+            fold: bool,
+            pin: bool,
+            frame: *mut Frame,
+        ) -> bool;
+    }
+
+    fn area(id: u32) -> Option<Area> {
+        let mut value = Area::default();
+        unsafe { eaclip_list_area(id, &mut value) }.then_some(value)
+    }
+
+    pub fn initial_bounds(
+        host: &HostState,
+        width: f32,
+        height: f32,
+        cx: &App,
+    ) -> Option<(Bounds<Pixels>, DisplayId)> {
+        let primary = u32::from(cx.primary_display()?.id());
+        let displays = cx.displays();
+        let areas: Vec<_> = displays
+            .iter()
+            .filter_map(|d| {
+                let id = u32::from(d.id());
+                Some((id, area(id)?))
+            })
+            .collect();
+        let frame = restore(
+            &areas,
+            primary,
+            host.macos_clipboard_position(),
+            width.into(),
+            height.into(),
+        )?;
+        let display = displays
+            .iter()
+            .find(|d| u32::from(d.id()) == frame.screen)?
+            .id();
+        Some((
+            Bounds::new(
+                point(px(frame.x as f32), px(frame.y as f32)),
+                size(px(frame.width as f32), px(frame.height as f32)),
+            ),
+            display,
+        ))
+    }
+
+    #[derive(Default)]
+    pub struct ClipboardWindow {
+        last: Option<Frame>,
+    }
+
+    impl ClipboardWindow {
+        /// Only the live window's NSView may be borrowed for this call.
+        /// The store debounces writes and flushes the last frame on exit.
+        pub fn observe(&mut self, window: &Window, host: &HostState) -> bool {
+            let state = host.hide_snapshot();
+            if !state.visible {
+                return false;
+            }
+            let Ok(handle) = HasWindowHandle::window_handle(window) else {
+                return false;
+            };
+            let RawWindowHandle::AppKit(app) = handle.as_raw() else {
+                return false;
+            };
+            let mut frame = Frame::default();
+            if !unsafe {
+                eaclip_list_frame(
+                    app.ns_view.as_ptr(),
+                    state.is_collapsed,
+                    state.is_pinned,
+                    &mut frame,
+                )
+            } || state.is_collapsed != (frame.height < 80.)
+            {
+                return false;
+            }
+            if self.last != Some(frame) {
+                let Some(area) = area(frame.screen) else {
+                    return false;
+                };
+                let display = Uuid::from_bytes(area.uuid);
+                if display.is_nil() {
+                    // Some virtual displays have no stable identifier. Retain
+                    // their points and normal size just like an older profile.
+                    host.remember_host_window_rect(
+                        "clipboard",
+                        frame.x,
+                        frame.y,
+                        frame.width,
+                        frame.height,
+                    );
+                } else {
+                    host.remember_macos_clipboard_frame(
+                        display,
+                        (frame.x, frame.y, frame.width, frame.height),
+                    );
+                }
+                self.last = Some(frame);
+            }
+            true
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn screens() -> [(u32, Area); 2] {
+        [
+            (
+                10,
+                Area {
+                    x: 60.,
+                    y: 38.,
+                    width: 1440.,
+                    height: 900.,
+                    uuid: [12; 16],
+                },
+            ),
+            (
+                6,
+                Area {
+                    x: 0.,
+                    y: 24.,
+                    width: 1920.,
+                    height: 1040.,
+                    uuid: [15; 16],
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn macos_placement_selects_the_same_display_in_points_despite_new_display_ids() {
+        let saved = Some((Some(Uuid::from_bytes([15; 16])), 38.5, 77.));
+        let mut screens = screens();
+        screens[1].0 = 42;
+        let frame = restore(&screens, 10, saved, 410., 623.).unwrap();
+        assert_eq!(
+            frame,
+            Frame {
+                screen: 42,
+                x: 38.5,
+                y: 77.,
+                width: 410.,
+                height: 623.
+            }
+        );
+        let legacy = restore(&screens, 10, Some((None, 67., 88.)), 410., 623.).unwrap();
+        assert_eq!((legacy.screen, legacy.x, legacy.y), (10, 67., 88.));
+    }
+
+    #[test]
+    fn macos_placement_centers_missing_displays_and_avoids_the_dock_and_menu_bar() {
+        let gone = Some((Some(Uuid::from_bytes([3; 16])), 1190., 820.));
+        let frame = restore(&screens(), 10, gone, 500., 600.).unwrap();
+        assert_eq!((frame.screen, frame.x, frame.y), (10, 530., 188.));
+        let corner = restore(&screens(), 10, Some((None, -400., 1200.)), 400., 600.).unwrap();
+        assert_eq!((corner.x, corner.y), (60., 338.));
+        let small = restore(&screens(), 10, Some((None, 8000., 0.)), 90., 36.).unwrap();
+        assert_eq!(
+            (small.x, small.y, small.width, small.height),
+            (1200., 38., 300., 250.)
+        );
+        let huge = restore(&screens(), 10, None, 5010., 4010.).unwrap();
+        assert_eq!(
+            (huge.x, huge.y, huge.width, huge.height),
+            (60., 38., 1440., 900.)
+        );
+        assert!(restore(&[], 0, None, 400., 600.).is_none());
+    }
+}

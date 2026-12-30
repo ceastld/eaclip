@@ -9232,7 +9232,7 @@ impl HostState {
         width: f64,
         height: f64,
     ) {
-        self.remember_host_window_geometry(label, (left, top, width, height), None);
+        self.remember_host_window_geometry(label, (left, top, width, height), None, None);
     }
 
     pub fn remember_physical_host_window_rect(
@@ -9250,7 +9250,34 @@ impl HostState {
             (f64::from(left) / scale, f64::from(top) / scale,
                 f64::from(width) / scale, f64::from(height) / scale),
             Some((left, top)),
+            None,
         );
+    }
+
+    /// AppKit frames use points relative to the display's upper-left corner.
+    /// Preserve fractional positions without a Retina or physical-pixel conversion.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn remember_macos_clipboard_frame(&self, display: Uuid, frame: (f64, f64, f64, f64)) {
+        if !display.is_nil() {
+            self.remember_host_window_geometry("clipboard", frame, None, Some(display));
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub fn macos_clipboard_position(&self) -> Option<(Option<Uuid>, f64, f64)> {
+        let state = self.saved_host_window_state("clipboard")?;
+        if !(state.monitor_left && state.monitor_top && state.left.is_finite() && state.top.is_finite()) {
+            return None;
+        }
+        let display = match state.properties.get("MacDisplayUuid") {
+            Some(value) => {
+                let id = Uuid::parse_str(value).ok()?;
+                if id.is_nil() { return None; }
+                Some(id)
+            }
+            None => None, // Earlier Mac builds saved only the local coordinates.
+        };
+        Some((display, state.left, state.top))
     }
 
     fn remember_host_window_geometry(
@@ -9258,6 +9285,7 @@ impl HostState {
         label: &str,
         logical_rect: (f64, f64, f64, f64),
         physical_position: Option<(i32, i32)>,
+        display: Option<Uuid>,
     ) {
         let (left, top, width, height) = logical_rect;
         let Some(name) = crate::window_state::name_for_label(label) else {
@@ -9277,6 +9305,12 @@ impl HostState {
             }
             let mut state = crate::window_state::SavedWindowState::new(name, left, top, width, height);
             state.physical_position = physical_position;
+            if let Some(display) = display {
+                // A resize notification from before an asynchronous fold or
+                // expansion must not replace the normal frame after the switch.
+                if inner.is_collapsed != (height < 80.) { return; }
+                state.properties.insert("MacDisplayUuid".into(), display.to_string());
+            }
             if label == "clipboard" {
                 // A folded snapshot records 36 DIP geometry; retain the expanded
                 // client size separately so the next process can restore it.

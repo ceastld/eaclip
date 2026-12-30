@@ -3617,6 +3617,9 @@ impl ClipboardPreview {
 
     #[cfg(target_os = "macos")]
     fn macos_list_edit_target(&self, window: &Window, cx: &gpui::App) -> Option<ListEditTarget> {
+        if self.model.host().is_some_and(|host| !host.native_clipboard_list_presented()) {
+            return None;
+        }
         let blocked = !window.is_window_active() || self.exit_pending || self.list_overlay_open()
             || self.menu_lease.is_some() || self.favorite_lease.is_some() || self.native_dragging
             || self.search.read(cx).is_composing();
@@ -3670,6 +3673,10 @@ impl ClipboardPreview {
         let Some(host) = self.model.host() else {
             return;
         };
+        #[cfg(target_os = "macos")]
+        if !host.native_clipboard_list_presented() {
+            return;
+        }
         if self.selected_id.is_empty()
             || !self
                 .page
@@ -7100,6 +7107,56 @@ impl ClipboardPreview {
     }
 }
 
+#[cfg(target_os = "macos")]
+impl ClipboardPreview {
+    fn macos_unfold(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.window_state["isCollapsed"] != true { return; }
+        self.window_action("setCollapsed", "isCollapsed", cx);
+        if let Some(favorites) = self.favorites.as_ref().filter(|_| self.favorites_active) {
+            favorites.read(cx).focus_list(window);
+        } else {
+            self.focus.focus(window);
+        }
+    }
+
+    // Remove the entire list dispatch tree, including the hidden search
+    // input and favorite actions. A small viewport also covers the frame
+    // between an Unfold command and AppKit applying the expanded size.
+    fn macos_folded_bar(&self, t: &ThemeTokens, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let label = if self.favorites_active { tr("收藏", "Favorites") }
+            else { tr("剪贴板历史", "Clipboard History") };
+        let pinned = self.window_state["isPinned"] == true;
+        let hover = color(&t.hover);
+        div().size_full().flex().items_center().gap(px(6.)).px(px(8.))
+            .bg(color(&t.surface)).text_color(color(&t.text)).text_size(px(13.))
+            .track_focus(&self.focus).key_context("ClipFolded")
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if !event.is_held && !event.keystroke.modifiers.modified() {
+                    match event.keystroke.key.as_str() {
+                        "enter" => this.macos_unfold(window, cx),
+                        "escape" => this.dismiss(window),
+                        _ => {}
+                    }
+                }
+                cx.stop_propagation();
+            }))
+            .child(div().flex_1().h_full().flex().items_center().child(label)
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    let _ = platform::begin_owned_move(window);
+                    cx.stop_propagation();
+                }))
+            .child(div().id("expand-clipboard").cursor_pointer().rounded_md().px_2().py_1()
+                .text_color(color(&t.accent)).child(tr("展开", "Expand"))
+                .hover(move |style| style.bg(hover))
+                .on_click(cx.listener(|this, _, window, cx| this.macos_unfold(window, cx))))
+            .child(self.tool_button("pin", "pin", color(if pinned { &t.accent } else { &t.text_muted }), true, t)
+                .on_click(cx.listener(|this, _, _, cx| this.window_action("setPinned", "isPinned", cx))))
+            .child(self.tool_button("close", "close", color(&t.text_muted), true, t)
+                .on_click(cx.listener(|this, _, window, _| this.dismiss(window))))
+            .into_any_element()
+    }
+}
+
 impl Render for ClipboardPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::content_cache_owners::register(cx, |this, cx| {
@@ -7165,6 +7222,10 @@ impl Render for ClipboardPreview {
         }
         let tokens = self.clipboard_tokens();
         let t = tokens.theme(self.dark);
+        #[cfg(target_os = "macos")]
+        if self.window_state["isCollapsed"] == true || window.viewport_size().height == px(36.) {
+            return self.macos_folded_bar(t, cx);
+        }
         let l = &tokens.layout;
         let viewport_width = f32::from(window.viewport_size().width);
         // Clipboard and favorites share the compact titlebar search.
@@ -7457,7 +7518,22 @@ impl Render for ClipboardPreview {
                     })),
             )
             .child(titlebar_search)
-            .child(div().flex_1().min_w(px(titlebar_metrics.drag_width - search_offset)))
+            .child({
+                let space = div().flex_1().min_w(px(titlebar_metrics.drag_width - search_offset));
+                #[cfg(target_os = "macos")]
+                let space = space.h_full().on_mouse_down(MouseButton::Left, cx.listener(
+                    |this, event: &gpui::MouseDownEvent, window, cx| {
+                        if event.click_count == 1 && !event.modifiers.modified()
+                            && !this.list_overlay_open() && !cx.has_active_drag()
+                        {
+                            this.cancel_native_hover();
+                            let _ = platform::begin_owned_move(window);
+                            cx.stop_propagation();
+                        }
+                    },
+                ));
+                space
+            })
             .child(
                 rsx! {
                     <div flex flex_none items_center gap={px(controls.chrome_gap)} />
@@ -7481,7 +7557,18 @@ impl Render for ClipboardPreview {
                     .child(
                         self.tool_button("collapse", "collapse", color(&t.text_muted), true, t)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                #[cfg(target_os = "macos")]
+                                {
+                                    if this.list_overlay_open() || this.search.read(cx).is_composing()
+                                        || this.favorites.as_ref().is_some_and(|v| v.read(cx).is_composing(cx)
+                                            || v.read(cx).blocks_external_navigation())
+                                    {
+                                        return;
+                                    }
+                                    this.cancel_native_hover();
+                                    this.focus.focus(_window);
+                                }
                                 this.window_action("setCollapsed", "isCollapsed", cx)
                             })),
                     )

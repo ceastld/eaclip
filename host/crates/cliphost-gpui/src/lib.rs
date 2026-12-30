@@ -53,6 +53,8 @@ pub mod overlay;
 pub mod panel;
 pub mod reopen;
 pub mod platform;
+#[cfg(any(target_os = "macos", test))]
+pub mod macos_window;
 pub mod preview;
 mod sensitive_text;
 #[cfg(target_os = "macos")]

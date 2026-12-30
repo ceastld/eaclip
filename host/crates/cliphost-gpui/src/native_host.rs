@@ -10,7 +10,9 @@ use cliphost_core::{
 };
 use serde_json::json;
 
-use crate::platform::{self, Geometry};
+use crate::platform;
+#[cfg(not(target_os = "macos"))]
+use crate::platform::Geometry;
 
 #[path = "native_activation.rs"]
 mod activation;
@@ -19,7 +21,10 @@ use activation::ActivationObservation;
 pub struct NativeWindow {
     hwnd: isize,
     host: HostState,
+    #[cfg(not(target_os = "macos"))]
     geometry: Option<Geometry>,
+    #[cfg(target_os = "macos")]
+    placement: crate::macos_window::ClipboardWindow,
     foreground: isize,
     activation: ActivationObservation<(isize, u64)>,
     motion: Option<EdgeMotion>,
@@ -64,7 +69,10 @@ impl NativeWindow {
         let adapter = Self {
             hwnd,
             host: host.clone(),
+            #[cfg(not(target_os = "macos"))]
             geometry: None,
+            #[cfg(target_os = "macos")]
+            placement: Default::default(),
             foreground: cliphost_core::window_menu::foreground_hwnd(),
             activation: ActivationObservation::new(
                 host.native_clipboard_activation_stamp(),
@@ -82,6 +90,13 @@ impl NativeWindow {
         host.set_clipboard_web_view_ready(false);
         host.set_window_runtime_ready(false);
         platform::set_no_activate(window, host.clipboard_no_activate())?;
+        #[cfg(target_os = "macos")]
+        {
+            // Placement was supplied in WindowOptions. Restore IsPinned
+            // without translating display-local points to global pixels.
+            let _ = host.restored_host_window_rect("clipboard");
+        }
+        #[cfg(not(target_os = "macos"))]
         {
             let (position, size) = host
                 .restored_host_window_rect("clipboard")
@@ -354,6 +369,15 @@ impl NativeWindow {
         platform::begin_move(window, host)
     }
 
+    #[cfg(target_os = "macos")]
+    fn remember_geometry(&mut self, window: &gpui::Window, host: &HostState) -> Result<(), String> {
+        if !cliphost_core::is_headless() {
+            self.placement.observe(window, host);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn remember_geometry(&mut self, window: &gpui::Window, host: &HostState) -> Result<(), String> {
         let geometry = platform::geometry(window)?;
         if self.geometry != Some(geometry) && geometry.width > 0 && geometry.height > 0 {

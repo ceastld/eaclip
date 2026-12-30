@@ -7,6 +7,7 @@ fn main() {
             "src/macos_editor_paste.m",
             "src/macos_instance.m",
             "src/macos_ceabox.m",
+            "src/macos_window.m",
             "src/macos_notice.m",
         ];
         for framework in ["Foundation", "ImageIO", "CoreGraphics", "QuartzCore"] {
