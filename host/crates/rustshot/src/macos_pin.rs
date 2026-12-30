@@ -116,6 +116,10 @@ unsafe extern "C" {
     #[cfg(test)]
     fn rustshot_macos_pin_test_adjustments() -> i32;
     #[cfg(test)]
+    fn rustshot_macos_pin_test_mark_ranges() -> i32;
+    #[cfg(test)]
+    fn rustshot_macos_pin_test_mark_pixels() -> i32;
+    #[cfg(test)]
     fn rustshot_macos_pin_test_redacted_png() -> bool;
     #[cfg(test)]
     fn rustshot_macos_pin_test_manager_preview() -> bool;
@@ -568,6 +572,16 @@ mod tests {
     #[test]
     fn pin_adjustments_preserve_png_alpha_redactions_and_history() {
         assert_eq!(unsafe { rustshot_macos_pin_test_adjustments() }, 0);
+    }
+
+    #[test]
+    fn macos_pin_mark_ranges_only_cover_selected_complete_ocr_boxes() {
+        assert_eq!(unsafe { rustshot_macos_pin_test_mark_ranges() }, 0);
+    }
+
+    #[test]
+    fn macos_pin_mark_pixels_preserve_alpha_bounds_and_undo() {
+        assert_eq!(unsafe { rustshot_macos_pin_test_mark_pixels() }, 0);
     }
 
     #[test]

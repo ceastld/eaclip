@@ -2,7 +2,7 @@
 //! supplies file paths. A menu path can disqualify a selection, never open one.
 use super::*;
 use crate::macos_file_preview::{
-    classify, decode, FileContents, FileGroup, Kind as PreviewKind, MAX_GROUP_FILES,
+    classify, decode, FileContents, FileGroup, FileOrigin, Kind as PreviewKind, MAX_GROUP_FILES,
 };
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
@@ -112,6 +112,19 @@ enum PreviewChoice<'a> {
     Member(&'a FileGroup, usize),
 }
 
+fn owns_preview(origin: &FileOrigin, inner: &HostInner) -> bool {
+    match origin {
+        FileOrigin::Menu(lease) => inner
+            .native_context_menu
+            .is_some_and(|menu| menu.id == *lease && menu.owner == "clipboard"),
+        FileOrigin::Hover { masked, retired } => {
+            !retired.load(std::sync::atomic::Ordering::Acquire)
+                && inner.native_context_menu.is_none()
+                && inner.config.mask_sensitive_text == *masked
+        }
+    }
+}
+
 fn preview_text(path: &Path, pin: &File) -> Result<String, String> {
     macos_local_paths::read_pinned_preview(path, pin, decode::TEXT_LIMIT)
         .and_then(decode::text)
@@ -148,19 +161,50 @@ impl HostState {
         lease: u64,
         request: &NativeClipboardActionRequest,
     ) -> Result<FileGroup, String> {
+        self.preview_file_snapshot(id, favorite, count, shown, FileOrigin::Menu(lease), request)
+    }
+
+    /// Resolve the exact row and its remaining names from the local store.
+    /// Pointer entry never opens a file, checks its metadata or contacts Finder.
+    pub fn macos_hover_files(
+        &self,
+        id: &str,
+        favorite: bool,
+        count: usize,
+        shown: &[String],
+        masked: bool,
+        request: &NativeClipboardActionRequest,
+    ) -> Result<FileGroup, String> {
+        let origin = FileOrigin::Hover {
+            masked,
+            retired: false.into(),
+        };
+        self.preview_file_snapshot(id, favorite, count, shown, origin, request)
+    }
+
+    fn preview_file_snapshot(
+        &self,
+        id: &str,
+        favorite: bool,
+        count: usize,
+        shown: &[String],
+        origin: FileOrigin,
+        request: &NativeClipboardActionRequest,
+    ) -> Result<FileGroup, String> {
         let verify = || {
             let inner = self.inner.lock();
             self.verify_native_clipboard_action_locked(&inner, request)?;
-            if !inner
-                .native_context_menu
-                .is_some_and(|menu| menu.id == lease && menu.owner == "clipboard")
-                || (!favorite && !macos_fifo::visible(&inner, id))
-            {
+            if !owns_preview(&origin, &inner) || (!favorite && !macos_fifo::visible(&inner, id)) {
                 return Err(unavailable());
             }
             Ok(())
         };
-        if id.trim().is_empty() || !(2..=MAX_GROUP_FILES).contains(&count) {
+        let minimum = if matches!(origin, FileOrigin::Menu(_)) {
+            2
+        } else {
+            1
+        };
+        if id.trim().is_empty() || !(minimum..=MAX_GROUP_FILES).contains(&count) {
             return Err(unavailable());
         }
         verify()?;
@@ -191,7 +235,7 @@ impl HostState {
         Ok(FileGroup {
             id: id.to_owned(),
             favorite,
-            lease,
+            origin,
             request: request.clone(),
             files,
             updated,
@@ -207,7 +251,23 @@ impl HostState {
         index: usize,
     ) -> Result<FileContents, String> {
         self.allow_local_preview()?;
+        if !matches!(group.origin, FileOrigin::Menu(_)) {
+            return Err(unavailable());
+        }
         self.preview_group_member(&group, index)
+    }
+
+    /// Worker only, after the user explicitly picked a row in this card.
+    pub fn macos_preview_hover_file(
+        &self,
+        group: &FileGroup,
+        index: usize,
+    ) -> Result<FileContents, String> {
+        self.allow_local_preview()?;
+        if !matches!(group.origin, FileOrigin::Hover { .. }) {
+            return Err(unavailable());
+        }
+        self.preview_group_member(group, index)
     }
 
     fn preview_group_member(
@@ -376,10 +436,7 @@ impl HostState {
             let inner = self.inner.lock();
             self.verify_native_clipboard_action_locked(&inner, request)?;
             if let PreviewChoice::Member(group, _) = &choice {
-                if !inner
-                    .native_context_menu
-                    .is_some_and(|menu| menu.id == group.lease && menu.owner == "clipboard")
-                {
+                if !owns_preview(&group.origin, &inner) {
                     return Err(unavailable());
                 }
             }

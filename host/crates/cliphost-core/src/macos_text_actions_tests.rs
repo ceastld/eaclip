@@ -34,7 +34,12 @@ fn run(action: &Value, input: &str) -> Result<String, String> {
 fn macos_text_action_builtin_catalog_is_local_and_read_only() {
     let (_dir, host) = fixture();
     let list = host.macos_text_action_list();
-    assert_eq!(list["types"].as_array().unwrap().len(), 4);
+    assert_eq!(list["types"].as_array().unwrap().len(), 5);
+    assert!(list["types"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["id"] == "ZExpression"));
     assert_eq!(list["regexOptions"].as_array().unwrap().len(), 3);
     for (idx, (input, expected)) in [
         ("a\n\n \nb", "a\n \nb"),
@@ -123,6 +128,156 @@ fn macos_text_action_bounded_replacements_preserve_legacy_syntax() {
     assert_eq!(run(&pair, " a\r\n\nb ").unwrap(), "[a]\r\n[b]");
     let fixed = json!({"Type":7,"Data":{"Text":"$={text}"}});
     assert_eq!(run(&fixed, "sensitive").unwrap(), "$={text}");
+}
+
+fn expression(source: &str) -> Value {
+    json!({"type":"ZExpression","data":{"ObjType":4,"Expresstion":source}})
+}
+
+#[test]
+fn macos_text_action_expressions_match_windows_local_text_and_list_semantics() {
+    for (source, input, expected) in [
+        ("$={text}", "中文\n\nA", "中文\n\nA"),
+        ("$= {list} ", "甲\r\n \r乙\n\n丙", "甲\r\n \r\n乙\r\n丙"),
+        (
+            "$$📌 {list}\n原文 {text}",
+            "甲\n\n乙",
+            "📌 甲\r\n乙\n原文 甲\n\n乙",
+        ),
+        ("$$[{text}] {text}", "{list}", "[{list}] {list}"),
+        (r#"$={text}.Trim('"')"#, "\"\"中文\"\"", "中文"),
+        (r#"$={text}.Trim(new char[] { '\"', });"#, "\"abc\"", "abc"),
+        ("$=true", "ignored", "True"),
+        ("$=-42", "ignored", "-42"),
+        (r#"$="中文\nA""#, "ignored", "中文\nA"),
+    ] {
+        let rule = expression(source);
+        assert_eq!(run(&rule, input).unwrap(), expected);
+        assert_eq!(actions::apply(&rule, input).unwrap(), expected);
+    }
+}
+
+#[test]
+fn macos_text_action_expressions_reject_external_references_and_ambiguous_data() {
+    let (_dir, host) = fixture();
+    for source in [
+        "private",
+        "$={data}",
+        "$={text}.ToUpper()",
+        r#"$={text}.Trim('"').ToString()"#,
+        "$={text}+1",
+        "$={list}[0]",
+        "$={[cliptext]}",
+        "$$private {[cliptext]}",
+        "$${{text}}",
+        "$${private}",
+        "$${text",
+        "$=null",
+        "$=[]",
+        r#"$="a\u0000b""#,
+        "$$a\0b",
+    ] {
+        let rule = expression(source);
+        let sample = host
+            .macos_text_action_sample(&json!({"action":rule, "input":"private"}))
+            .unwrap();
+        assert_eq!(sample["supported"], false);
+        assert_eq!(sample["output"], "");
+        let reason = sample["unsupportedReason"].as_str().unwrap();
+        assert!(!reason.is_empty() && !reason.contains("private"));
+        assert_eq!(host.macos_text_action_upsert(&rule).unwrap_err(), reason);
+    }
+    for rule in [
+        json!({"Type":4,"Data":{"ObjType":7,"Expresstion":"$={text}"}}),
+        json!({"Type":4,"Data":{"Expression":"$={text}","Expresstion":"$={list}"}}),
+        json!({"Type":4,"Data":{"Expression":"$={text}"},"Simulate":true}),
+        json!({"Type":4,"Data":{"Expresstion":4}}),
+        json!({"Type":4,"Data":{}}),
+    ] {
+        assert!(run(&rule, "private").is_err());
+    }
+    assert!(host.inner.lock().text_actions.is_empty());
+}
+
+#[test]
+fn macos_text_action_expressions_bound_input_template_and_expansion_bytes() {
+    let template = expression(&format!("$${}", "中".repeat(1364)));
+    assert_eq!(run(&template, "").unwrap().len(), 4092);
+    assert_eq!(
+        run(&expression(&format!("$${}", "中".repeat(1365))), "").unwrap_err(),
+        local::too_large()
+    );
+    let repeat = expression("$${text}{text}");
+    let half = "🧭".repeat(local::LIMIT / 8);
+    assert_eq!(run(&repeat, &half).unwrap().len(), local::LIMIT);
+    assert_eq!(run(&repeat, &(half + "x")).unwrap_err(), local::too_large());
+    let list = expression(&format!("$${}", "{list}".repeat(682)));
+    assert!(run(&list, &"\n".repeat(local::LIMIT)).unwrap().is_empty());
+    assert_eq!(
+        run(&list, &"x\n".repeat(local::LIMIT / 2)).unwrap_err(),
+        local::too_large()
+    );
+    assert_eq!(
+        run(&expression("$=1"), &"x".repeat(local::LIMIT + 1)).unwrap_err(),
+        local::too_large()
+    );
+}
+
+#[test]
+fn macos_text_action_expressions_preserve_aliases_and_check_receipts_before_paste() {
+    let (_dir, host) = fixture();
+    let unsupported = json!({"Type":4,"Data":{"Expression":"$={[cliptext]}"}});
+    let legacy = json!({"Type":4,"Data":{"Expression":"$$原文 {text}"}});
+    host.inner.lock().text_actions = vec![unsupported.clone(), legacy.clone()];
+    let list = host.macos_text_action_list();
+    assert_eq!(list["actions"][0]["supported"], false);
+    let row = &list["actions"][1];
+    assert_eq!(row["data"]["Expresstion"], "$$原文 {text}");
+    assert_eq!(row["ruleToken"], ui::rule_token(&legacy));
+    assert_eq!(host.inner.lock().text_actions[1], legacy);
+    let saved = host
+        .macos_text_action_upsert(&json!({
+            "id":"1", "expectedRuleToken":row["ruleToken"], "type":"ZExpression",
+            "data":{"expresstion":"$$摘要 {list}"}
+        }))
+        .unwrap();
+    assert_eq!(
+        saved["data"],
+        json!({"Expresstion":"$$摘要 {list}","ObjType":4})
+    );
+    let sample = host
+        .macos_text_action_sample(&json!({"action":saved,"input":"甲\n\n乙"}))
+        .unwrap();
+    assert_eq!(sample["inputNeeded"], true);
+    assert_eq!(sample["output"], "摘要 甲\r\n乙");
+    let constant = host
+        .macos_text_action_sample(&json!({"action":expression("$=42")}))
+        .unwrap();
+    assert_eq!(constant["inputNeeded"], false);
+    assert_eq!(constant["output"], "42");
+    let clip = ClipRecord::new_text("甲\n\n乙", "fixture");
+    host.store().lock().insert_clip(&clip, true).unwrap();
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    let preview = host
+        .prepare_macos_text_action(
+            &[clip.id],
+            false,
+            "1",
+            saved["ruleToken"].as_str().unwrap(),
+            22,
+            &ticket,
+        )
+        .unwrap();
+    assert_eq!(preview.output(), "摘要 甲\r\n乙");
+    assert_eq!(preview.paste_source(&host).unwrap().3, 22);
+    host.macos_text_action_upsert(&json!({
+        "id":"1", "expectedRuleToken":saved["ruleToken"],
+        "type":"ZExpression", "data":{"Expresstion":"$={text}"}
+    }))
+    .unwrap();
+    assert!(preview.verify(&host).is_err());
+    assert!(preview.paste_source(&host).is_err());
+    assert_eq!(host.inner.lock().text_actions[0], unsupported);
 }
 
 #[test]

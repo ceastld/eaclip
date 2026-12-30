@@ -3,7 +3,7 @@
 //! including route-driven editing, keyboard creation and draft previews.
 use super::*;
 
-pub(super) const KINDS: [&str; 4] = ["Internal", "SingleReplace", "Pair", "Send"];
+pub(super) const KINDS: [&str; 5] = ["Internal", "SingleReplace", "Pair", "Send", "ZExpression"];
 const INTERNAL: [&str; 5] = [
     "RemoveEmptyLine",
     "RemoveWhiteSpaceLine",
@@ -17,6 +17,7 @@ pub(super) fn editable(row: &Value) -> bool {
         && row["builtin"] == false
         && row["simulate"] != true
         && row["type"].as_str().is_some_and(|kind| KINDS.contains(&kind))
+        && (row["type"] != "ZExpression" || row["data"]["Expresstion"].is_string())
         && row["id"].as_str().is_some_and(|id| !id.trim().is_empty())
         && row["ruleToken"].as_str().is_some_and(|token| !token.trim().is_empty())
 }
@@ -25,7 +26,9 @@ pub(super) fn project(mut list: Value) -> Value {
     // Keep the original positional IDs and version tokens. The other rules
     // remain in the user's configuration and are never sent back as a list.
     if let Some(rows) = list.get_mut("actions").and_then(Value::as_array_mut) {
+        let hidden = rows.iter().any(|row| row["type"] == "ZExpression" && !editable(row));
         rows.retain(editable);
+        list["hiddenExpressions"] = json!(hidden);
     }
     for (key, allow) in [
         ("types", KINDS.as_slice()),
@@ -49,6 +52,9 @@ pub(super) fn local_draft(action: &Value) -> bool {
         Some("SingleReplace") => data["Options"].is_null()
             || data["Options"].as_u64().is_some_and(|bits| bits & !(1 | 2 | 16) == 0),
         Some("Pair" | "Send") => true,
+        // Syntax, size and the local-only operation allowlist are checked in
+        // core for both preview and save, so users get the same specific error.
+        Some("ZExpression") => data["Expresstion"].is_string(),
         _ => false,
     }
 }
@@ -130,6 +136,23 @@ mod tests {
         assert_eq!(result["types"], json!([{"id":"Pair"}]));
         assert_eq!(result["internalTypes"], json!([{"id":"ZipJson"}]));
         assert_eq!(result["regexOptions"], json!([{"id":"IgnoreCase"}]));
+    }
+
+    #[test]
+    fn macos_text_actions_local_expression_filter_and_edit_preserve_tokens() {
+        let rule = json!({"id":"7","ruleToken":"current","type":"ZExpression",
+            "builtin":false,"supported":true,"data":{"ObjType":4,"Expresstion":"$$Note {text}"}});
+        let hidden = json!({"id":"2","ruleToken":"old","type":"ZExpression",
+            "builtin":false,"supported":false,"data":{"ObjType":4,"Expresstion":"$={[cliptext]}"}});
+        let list = project(json!({"actions":[hidden,rule],"types":[{"id":"ZExpression"},{"id":"QuickerAction"}]}));
+        assert_eq!(list["hiddenExpressions"], true);
+        assert_eq!(list["types"], json!([{"id":"ZExpression"}]));
+        let rows = cliphost_core::text_actions_ui::filter_actions(
+            list["actions"].as_array().unwrap(), "external", None, false, "");
+        assert_eq!(rows, vec![rule]);
+        let draft = editor_draft(rows.first(), "");
+        assert_eq!(draft["expectedRuleToken"], "current");
+        assert_eq!(sample(&draft, "A").unwrap()["action"]["data"]["Expresstion"], "$$Note {text}");
     }
 
     #[test]

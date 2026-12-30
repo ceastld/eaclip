@@ -456,7 +456,15 @@ impl TextActionsPage {
                 this.loaded = true;
                 this.loading = false;
                 #[cfg(target_os = "macos")]
-                { this.delete_target = None; }
+                {
+                    this.delete_target = None;
+                    if result["hiddenExpressions"] == true && this.message.is_none() {
+                        this.message = Some((false, tr(
+                            "已保留并隐藏无法在 Mac 本地运行的表达式。可新建只使用 {text} 和 {list} 的模板。",
+                            "Unsupported expressions are kept but hidden. Create a local template with {text} and {list}.",
+                        ).into()));
+                    }
+                }
                 if this.editor.is_none() {
                     this.invalidate_preview();
                 }
@@ -649,7 +657,6 @@ impl TextActionsPage {
                     cx,
                 );
             }
-            #[cfg(not(target_os = "macos"))]
             "ZExpression" => self.multiple(
                 "data:Expresstion",
                 text(&draft["data"], "Expresstion"),
@@ -1101,14 +1108,17 @@ impl TextActionsPage {
                     )));
                 }
             }
-            #[cfg(not(target_os = "macos"))]
             "ZExpression" => {
+                #[cfg(target_os = "macos")]
+                let hint = tr(
+                    r#"$$原文 {text} 可插入原文。$={list} 去空行，$={text}.Trim('"') 去掉首尾双引号。也可用 $= 加 JSON 字符串、布尔值或数字。表达式最多 4 KiB，输入和结果各限 256 KiB。"#,
+                    r#"Use $$Note {text} to insert the input. $={list} drops empty lines. $={text}.Trim('"') strips double quotes at both ends. $= also accepts a JSON string, boolean or number. Limit 4 KiB for the rule and 256 KiB each for input and output."#,
+                );
+                #[cfg(not(target_os = "macos"))]
+                let hint = tr("可用变量：{text}、{list}", "Available variables: {text}, {list}");
                 body = body
                     .child(self.field(tr("表达式", "Expression"), "data:Expresstion"))
-                    .child(div().text_color(color(&t.text_muted)).child(tr(
-                        "可用变量：{text}、{list}",
-                        "Available variables: {text}, {list}",
-                    )))
+                    .child(div().text_color(color(&t.text_muted)).child(hint))
             }
             #[cfg(not(target_os = "macos"))]
             "QuickerAction" => body = body.child(self.field(tr("动作 ID", "Action ID"), "data:Id")),

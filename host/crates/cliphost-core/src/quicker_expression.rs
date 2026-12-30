@@ -64,7 +64,7 @@ pub(crate) fn local(expression: &str, params: &Value) -> Option<Value> {
     }).into_owned()))
 }
 
-fn trims_double_quotes(body: &str) -> bool {
+pub(crate) fn trims_double_quotes(body: &str) -> bool {
     static RULE: OnceLock<Regex> = OnceLock::new();
     RULE.get_or_init(|| Regex::new(
         r#"\A\{text\}\s*\.\s*Trim\s*\(\s*(?:'\\?"'|new(?:\s+char)?\s*\[\s*\]\s*\{\s*'\\?"'\s*,?\s*\})\s*\)\s*;?\z"#

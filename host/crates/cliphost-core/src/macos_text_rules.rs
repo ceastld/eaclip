@@ -3,6 +3,9 @@
 use super::*;
 use crate::{i18n::tr, text_actions_ui as ui};
 
+#[path = "macos_text_expression.rs"]
+mod expression;
+
 pub(crate) const LIMIT: usize = 256 * 1024;
 const FIELD: usize = 4096;
 
@@ -44,6 +47,7 @@ fn label(id: &str) -> &'static str {
         "SingleReplace" => tr("单次替换", "Replace"),
         "Pair" => tr("对符（前后缀）", "Wrap text"),
         "Send" => tr("固定文本", "Fixed text"),
+        "ZExpression" => tr("本地表达式", "Local expression"),
         "RemoveEmptyLine" => tr("去除空行", "Remove empty lines"),
         "RemoveWhiteSpaceLine" => tr("去除空白行", "Remove blank lines"),
         "StandardText" => tr("规范粘贴", "Normalize text"),
@@ -77,6 +81,22 @@ pub(crate) fn localize(dto: &mut Value) {
     dto["typeLabel"] = json!(label(dto["type"].as_str().unwrap_or("")));
     if dto["type"] == "Internal" {
         dto["summary"] = json!(label(dto["data"]["Type"].as_str().unwrap_or("")));
+    } else if dto["type"] == "ZExpression" {
+        dto["summary"] = dto["typeLabel"].clone();
+        if dto["supported"] != false {
+            canonicalize_expression(dto);
+        }
+    }
+}
+
+pub(crate) fn canonicalize_expression(action: &mut Value) {
+    if ui::action_kind(action) == Some("ZExpression") {
+        let key = if action.get("data").is_some() {
+            "data"
+        } else {
+            "Data"
+        };
+        expression::canonicalize(&mut action[key]);
     }
 }
 
@@ -102,7 +122,7 @@ pub(crate) fn list(actions: &[Value]) -> Value {
             .into_iter()
             .filter_map(|mut item| {
                 let id = item["id"].as_str()?;
-                if matches!(id, "ZExpression" | "QuickerAction" | "RightToLeft") {
+                if matches!(id, "QuickerAction" | "RightToLeft") {
                     return None;
                 }
                 item["label"] = json!(label(id));
@@ -143,6 +163,7 @@ enum Operation<'a> {
     Regex(Box<regex_pattern::Compiled>, String),
     Pair(&'a Value),
     Fixed(&'a str),
+    Expression(expression::Expression<'a>),
 }
 
 impl<'a> Rule<'a> {
@@ -152,6 +173,14 @@ impl<'a> Rule<'a> {
 
     pub(crate) fn apply(&self, input: &str) -> Result<String, String> {
         self.0.apply(input)
+    }
+
+    pub(crate) fn needs_input(&self) -> bool {
+        match &self.0 {
+            Operation::Fixed(_) => false,
+            Operation::Expression(expr) => expr.needs_input(),
+            _ => true,
+        }
     }
 }
 
@@ -203,6 +232,7 @@ impl<'a> Operation<'a> {
                 Ok(Self::Pair(data))
             }
             "Send" => Ok(Self::Fixed(field(data, "Text")?)),
+            "ZExpression" => expression::Expression::parse(data).map(Self::Expression),
             "SingleReplace" => {
                 let pattern =
                     unescape(field(data, "Pattern")?, flag(data, "EscapePattern", false)?);
@@ -247,6 +277,7 @@ impl<'a> Operation<'a> {
             }
             Self::Internal(data) => apply_internal(data, input).map_err(|_| invalid())?,
             Self::Fixed(text) => (*text).to_owned(),
+            Self::Expression(expr) => expr.apply(input)?,
             Self::Literal(pattern, replacement) => {
                 let extra = replacement.len().saturating_sub(pattern.len());
                 if extra != 0

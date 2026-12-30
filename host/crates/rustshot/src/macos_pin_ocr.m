@@ -106,6 +106,35 @@ static RSPinSpan *span(NSRange range, CGRect box) {
     if (self.reviewing || !self.selected.length) return nil;
     return rsParagraphCopy(self.text,self.paragraphPlan,self.selected);
 }
+- (NSRange)selectionRange {
+    return self.reviewing ? NSMakeRange(0,0) : self.selected;
+}
+- (NSArray<NSValue *> *)selectionBoxes {
+    NSRange selected = self.selectionRange;
+    if (!selected.length || selected.location > self.text.length ||
+        selected.length > self.text.length-selected.location) return nil;
+    // Use the original selection, never a second search for the same text.
+    // Vision can return one shared box for a word or even an entire line.
+    // A permanent mark must not cover the remainder of a partially selected box.
+    NSCharacterSet *ink = NSCharacterSet.whitespaceAndNewlineCharacterSet.invertedSet;
+    NSMutableArray<NSValue *> *result = [NSMutableArray array];
+    NSUInteger next = selected.location, end = NSMaxRange(selected);
+    for (RSPinSpan *word in self.words) {
+        NSRange range = word.range;
+        if (range.location >= end) break;
+        if (NSMaxRange(range) <= selected.location) continue;
+        if (range.location < next || !range.length || range.length > end-range.location ||
+            result.count == RSMaxFindBoxes || CGRectIsEmpty(validBox(word.box)) ||
+            !CGRectContainsRect(CGRectMake(0,0,1,1),word.box)) return nil;
+        if (range.location > next && [self.text rangeOfCharacterFromSet:ink options:0
+            range:NSMakeRange(next,range.location-next)].location != NSNotFound) return nil;
+        [result addObject:[NSValue valueWithRect:word.box]];
+        next = NSMaxRange(range);
+    }
+    if (!result.count || (next < end && [self.text rangeOfCharacterFromSet:ink options:0
+        range:NSMakeRange(next,end-next)].location != NSNotFound)) return nil;
+    return result.copy;
+}
 - (RSPinHits *)findLiteral:(NSString *)query {
     if (self.reviewing || !self.text.length || !query.length || query.length > RSMaxFindQuery ||
         ![query stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length) return nil;
@@ -532,6 +561,47 @@ CGImageRef rsPinRedact(CGImageRef image, NSArray<NSValue *> *boxes) {
 
 // Synthetic ranges only. This fixture needs no AppKit window, Vision model,
 // permission prompt or general pasteboard.
+int rustshot_macos_pin_test_mark_ranges(void) {
+    @autoreleasepool {
+        RSPinReading *r = directWords();
+        CGRect frame = CGRectMake(0,0,100,100);
+        [r startAt:CGPointMake(20,26) frame:frame];
+        [r extendTo:CGPointMake(47,68) frame:frame];
+        [r endSelectionDrag];
+        NSArray<NSValue *> *boxes = r.selectionBoxes;
+        if (![r.selectedText isEqual:@"🎨\nBravo"] || boxes.count != 2 ||
+            !CGRectEqualToRect(boxes[0].rectValue,r.words[2].box) ||
+            !CGRectEqualToRect(boxes[1].rectValue,r.words[3].box)) return 1;
+        [r beginReview];
+        if (!r.reviewing || r.selectionBoxes || r.selectionRange.length) return 2;
+        r = [RSPinReading new];
+        r.text = @"重复 重复\n重复";
+        [r.words addObject:span(NSMakeRange(0,2),CGRectMake(.1,.7,.2,.1))];
+        [r.words addObject:span(NSMakeRange(3,2),CGRectMake(.5,.7,.2,.1))];
+        [r.words addObject:span(NSMakeRange(6,2),CGRectMake(.1,.2,.2,.1))];
+        RSPinHits *hits = [r findLiteral:@"重复"];
+        if (hits.count != 3 || ![hits selectIndex:1 inReading:r]) return 3;
+        boxes = r.selectionBoxes;
+        if (boxes.count != 1 || !CGRectEqualToRect(boxes[0].rectValue,r.words[1].box)) return 4;
+        // A partial Find match cannot authorize a whole shared word box.
+        if (![[r findLiteral:@"复"] selectIndex:1 inReading:r] || r.selectionBoxes) return 5;
+        [r selectAll];
+        if (r.selectionBoxes.count != 3) return 6;
+        [r.words removeObjectAtIndex:1];
+        if (r.selectionBoxes) return 7;
+        r = [RSPinReading new];
+        r.text = [@"文" stringByPaddingToLength:RSMaxFindBoxes+1 withString:@"文" startingAtIndex:0];
+        for (NSUInteger i=0; i<r.text.length; ++i)
+            [r.words addObject:span(NSMakeRange(i,1),CGRectMake(.1,.1,.2,.1))];
+        [r selectAll];
+        if (r.selectionBoxes) return 8;
+        r.selected = NSMakeRange(1,RSMaxFindBoxes);
+        if (r.selectionBoxes.count != RSMaxFindBoxes) return 9;
+        r.words.lastObject.box = CGRectMake(NAN,0,1,1);
+        return r.selectionBoxes ? 10 : 0;
+    }
+}
+
 int rustshot_macos_pin_test_find(void) {
     @autoreleasepool {
         RSPinReading *r = directWords();

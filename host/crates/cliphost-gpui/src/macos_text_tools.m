@@ -517,7 +517,8 @@ static ECTextTools *fixture(uint64_t lease, BOOL english) {
     panel.rules = @[
         @{@"title":@"Prefix",@"kind":@"Wrap",@"group":@"Work",@"common":@YES,@"builtin":@NO},
         @{@"title":@"前后缀",@"kind":@"Wrap",@"group":@"编辑",@"common":@NO,@"builtin":@NO},
-        @{@"title":@"Format JSON",@"kind":@"JSON",@"group":@"Built-in",@"common":@NO,@"builtin":@YES}
+        @{@"title":@"Format JSON",@"kind":@"JSON",@"group":@"Built-in",@"common":@NO,@"builtin":@YES},
+        @{@"title":@"摘要",@"kind":@"本地表达式",@"group":@"Work",@"common":@NO,@"builtin":@NO}
     ];
     [panel build:2];
     return panel;
@@ -532,14 +533,23 @@ int main(void) {
         REQUIRE(!contextWindow(NSEventTypeRightMouseUp,0,panel));
         REQUIRE(!contextWindow(NSEventTypeRightMouseDown,0,nil));
         REQUIRE(!panel.visible && !panel.restorable && !panel.input.editable && !panel.output.selectable);
-        REQUIRE(panel.rows.count == 3 && sent == ECPreview && sentRow == 0 && !panel.applyButton.enabled);
+        REQUIRE(panel.rows.count == 4 && sent == ECPreview && sentRow == 0 && !panel.applyButton.enabled);
         [panel confirm:nil];
         REQUIRE(!copies);
         NSData *text = [@"中文🧭\n<em>plain</em>" dataUsingEncoding:NSUTF8StringEncoding];
         uint64_t first = sentSerial;
+        panel.search.stringValue = @"本地表达式";
+        [panel filterChanged:nil];
+        REQUIRE(panel.rows.count == 1 && sentRow == 3 && sentSerial != first);
+        NSData *result = [@"摘要 中文🧭" dataUsingEncoding:NSUTF8StringEncoding];
+        REQUIRE(ec_rules_result(77,3,sentSerial,text.bytes,text.length,result.bytes,result.length,true));
+        REQUIRE(panel.applyButton.enabled && [panel.output.string isEqual:@"摘要 中文🧭"]);
+        uint64_t reviewed = sentSerial;
         panel.search.stringValue = @"编辑";
         [panel filterChanged:nil];
         REQUIRE(panel.rows.count == 1 && sentRow == 1 && sentSerial != first);
+        REQUIRE(!panel.applyButton.enabled && !panel.output.string.length);
+        REQUIRE(!ec_rules_result(77,3,reviewed,text.bytes,text.length,result.bytes,result.length,true));
         REQUIRE(!ec_rules_result(77,0,first,text.bytes,text.length,text.bytes,text.length,true));
         panel.search.stringValue = @"missing";
         [panel filterChanged:nil];

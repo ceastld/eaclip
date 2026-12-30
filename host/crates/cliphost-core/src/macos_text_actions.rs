@@ -45,14 +45,15 @@ impl HostState {
             None => "",
             Some(v) => v.as_str().ok_or_else(local::invalid)?,
         };
-        let input_needed = ui::action_kind(action) != Some("Send");
         let rule = match Rule::parse(action) {
             Ok(rule) => rule,
             Err(reason) => {
+                let input_needed = ui::action_kind(action) != Some("Send");
                 return Ok(json!({"inputNeeded":input_needed,"supported":false,
-                "unsupportedReason":reason,"error":null,"output":""}))
+                "unsupportedReason":reason,"error":null,"output":""}));
             }
         };
+        let input_needed = rule.needs_input();
         Ok(match rule.apply(input) {
             Ok(output) => json!({"inputNeeded":input_needed,"supported":true,
                 "unsupportedReason":null,"error":null,"output":output}),
@@ -80,6 +81,14 @@ impl HostState {
             self.check_macos_rule_target(params)?;
         }
         Rule::parse(params)?;
+        let mut canonical;
+        let params = if ui::action_kind(params) == Some("ZExpression") {
+            canonical = params.clone();
+            local::canonicalize_expression(&mut canonical);
+            &canonical
+        } else {
+            params
+        };
         let mut draft = Vec::new();
         // Verify what the shared normalizer will actually persist, including
         // the default flags for legacy replacement actions.

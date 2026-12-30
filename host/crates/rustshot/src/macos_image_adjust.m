@@ -16,21 +16,16 @@ extern int rustshot_sharpen_rgba(uint8_t *,size_t,uint32_t,uint32_t,uint16_t,voi
 enum { AdjustMaxBytes = 64*1024*1024 };
 typedef struct {
     ToolSize size;
-    int turns;
-    BOOL mirrorX, mirrorY, jpeg;
-    int brightness, contrast, saturation, quality;
+    RSImageEdits edits;
+    BOOL jpeg;
+    int quality;
     uint16_t sharpen;
 } RSAdjustment;
 
 static BOOL adjustValid(RSAdjustment p, ToolLimits limits) {
     return p.size.width && p.size.height && p.size.width <= limits.side && p.size.height <= limits.side &&
-        (uint64_t)p.size.width*p.size.height <= limits.pixels && p.turns >= 0 && p.turns < 4 &&
-        p.brightness >= -100 && p.brightness <= 100 && p.contrast >= 0 && p.contrast <= 200 &&
-        p.saturation >= 0 && p.saturation <= 200 && p.quality >= 1 && p.quality <= 100 && p.sharpen <= 200;
-}
-
-static ToolSize adjustOriented(ToolSize input, int turns) {
-    return turns & 1 ? (ToolSize){input.height,input.width} : input;
+        (uint64_t)p.size.width*p.size.height <= limits.pixels && rsEditsValid(p.edits) &&
+        p.quality >= 1 && p.quality <= 100 && p.sharpen <= 200;
 }
 
 // Always use the source ratio. Repeated changes must not accumulate rounding.
@@ -68,22 +63,26 @@ static uint32_t adjustLinked(uint32_t value, uint32_t from, uint32_t to) {
 
 // Operate directly on the sRGB premultiplied channels. The neutral point and
 // brightness offset scale with alpha. JPEG gets a white matte *after* edits.
-static int adjustColors(CGContextRef context, RSAdjustment p, RSAdjustJob *job) {
-    if (!p.brightness && p.contrast == 100 && p.saturation == 100) return ToolOK;
+static int adjustColors(CGContextRef context, ToolSize size, RSImageEdits e,
+                        void *job, RSImageCancelled cancelled) {
+    if (!e.brightness && !e.contrast && !e.saturation && !e.grayscale && !e.invert) return ToolOK;
     CGContextFlush(context);
     uint8_t *base = CGBitmapContextGetData(context);
     if (!base) return ToolInput;
     size_t stride = CGBitmapContextGetBytesPerRow(context);
-    float contrast = p.contrast/100.f, saturation = p.saturation/100.f;
-    float offset = (1.f-contrast)*.5f + p.brightness/100.f;
-    for (uint32_t y=0; y<p.size.height; ++y) {
-        if (job.cancelled) return ToolCancel;
+    float contrast = (100+e.contrast)/100.f, saturation = e.grayscale ? 0 : (100+e.saturation)/100.f;
+    float offset = (1.f-contrast)*.5f + e.brightness/100.f;
+    for (uint32_t y=0; y<size.height; ++y) {
+        if (cancelled(job)) return ToolCancel;
         uint8_t *pixel = base + stride*y;
-        for (uint32_t x=0; x<p.size.width; ++x, pixel+=4) {
+        for (uint32_t x=0; x<size.width; ++x, pixel+=4) {
             int alpha = pixel[3];
+            if (!alpha) continue;
             float luma = .2126f*pixel[0] + .7152f*pixel[1] + .0722f*pixel[2];
             for (int c=0; c<3; ++c) {
-                float v = (luma+(pixel[c]-luma)*saturation)*contrast + offset*alpha;
+                float value = luma+(pixel[c]-luma)*saturation;
+                if (e.invert) value = alpha-value;
+                float v = value*contrast + offset*alpha;
                 pixel[c] = (uint8_t)MIN(alpha,MAX(0,(int)(v+.5f)));
             }
         }
@@ -95,16 +94,34 @@ static bool adjustCancelled(void *context) {
     return ((__bridge RSAdjustJob *)context).cancelled;
 }
 
-// Runs on the worker after geometry and color edits. Composite onto white
+// Geometry, color and sharpening run on the worker. Composite onto white
 // only after sharpening, so transparent edges never pick up white fringes.
-int rsFinishPixels(CGContextRef context, uint16_t amount, BOOL jpeg, void *job, RSImageCancelled cancelled) {
-    if (!context || !job || !cancelled) return ToolInput;
+int rsRenderAdjusted(CGContextRef context, CGImageRef input, RSImageEdits edits, uint16_t amount,
+                     BOOL jpeg, void *job, RSImageCancelled cancelled) {
+    if (!context || !input || !job || !cancelled) return ToolInput;
+    if (!rsEditsValid(edits) || amount > 200) return ToolSizeError;
     if (cancelled(job)) return ToolCancel;
-    if (!amount && !jpeg) return ToolOK;
-    CGContextFlush(context);
     size_t w = CGBitmapContextGetWidth(context), h = CGBitmapContextGetHeight(context);
     if (!w || !h || w > 65535 || h > 65535 || w*h > 32000000 ||
         CGBitmapContextGetBytesPerRow(context) != w*4) return ToolSizeError;
+    ToolSize size = {(uint32_t)w,(uint32_t)h};
+    // Integer quarter turns avoid interpolation at a half-pixel boundary
+    // on odd-sized images. Keep the output axes for the watermark pass.
+    const int cosines[] = {1,0,-1,0}, sines[] = {0,-1,0,1};
+    int c = cosines[edits.turns], s = sines[edits.turns];
+    CGContextSaveGState(context);
+    CGContextTranslateCTM(context,w/2.,h/2.);
+    CGContextScaleCTM(context,edits.mirrorX ? -1 : 1,edits.mirrorY ? -1 : 1);
+    CGContextConcatCTM(context,CGAffineTransformMake(c,s,-s,c,0,0));
+    ToolSize draw = rsOrientedSize(size,edits.turns);
+    CGContextSetBlendMode(context,kCGBlendModeCopy);
+    CGContextSetInterpolationQuality(context,kCGInterpolationHigh);
+    CGContextDrawImage(context,CGRectMake(-(draw.width/2.),-(draw.height/2.),draw.width,draw.height),input);
+    CGContextRestoreGState(context);
+    if (cancelled(job)) return ToolCancel;
+    int color = adjustColors(context,size,edits,job,cancelled);
+    if (color || (!amount && !jpeg)) return color;
+    CGContextFlush(context);
     uint8_t *base = CGBitmapContextGetData(context);
     if (!base) return ToolInput;
     if (amount) {
@@ -160,19 +177,7 @@ static int adjustRender(CGImageRef input, RSAdjustment p, ToolLimits limits,
     CGContextRef context = newBitmap(p.size);
     if (!context) return ToolSizeError;
     @try {
-        // Mirror along the final display axes. Integer quarter-turn matrices
-        // avoid interpolation at a half-pixel boundary on odd-sized images.
-        const int cosines[] = {1,0,-1,0}, sines[] = {0,-1,0,1};
-        int c = cosines[p.turns], s = sines[p.turns];
-        CGContextTranslateCTM(context,p.size.width/2.,p.size.height/2.);
-        CGContextScaleCTM(context,p.mirrorX ? -1 : 1,p.mirrorY ? -1 : 1);
-        CGContextConcatCTM(context,CGAffineTransformMake(c,s,-s,c,0,0));
-        ToolSize draw = adjustOriented(p.size,p.turns);
-        CGContextSetBlendMode(context,kCGBlendModeCopy);
-        CGContextSetInterpolationQuality(context,kCGInterpolationHigh);
-        CGContextDrawImage(context,CGRectMake(-(draw.width/2.),-(draw.height/2.),draw.width,draw.height),input);
-        int status = adjustColors(context,p,job);
-        if (!status) status = rsFinishPixels(context,p.sharpen,p.jpeg,(__bridge void *)job,adjustCancelled);
+        int status = rsRenderAdjusted(context,input,p.edits,p.sharpen,p.jpeg,(__bridge void *)job,adjustCancelled);
         if (status || job.cancelled) return status ?: ToolCancel;
         CGImageRef frame = CGBitmapContextCreateImage(context);
         if (!frame) return ToolSizeError;
@@ -490,7 +495,7 @@ static RSAdjustmentWindow *adjustSession;
 
 - (void)linked {
     if (_lock.state != NSControlStateValueOn) return;
-    ToolSize base = adjustOriented(_original,_turns);
+    ToolSize base = rsOrientedSize(_original,_turns);
     uint32_t value = adjustDimension(_heightEdited ? _height : _width);
     if (!value || value > _limits.side) return;
     if (_heightEdited) _width.stringValue = @(adjustLinked(value,base.height,base.width)).stringValue;
@@ -516,7 +521,7 @@ static RSAdjustmentWindow *adjustSession;
     int percent = sender.selectedItem.title.intValue;
     [sender selectItemAtIndex:0];
     if (!percent) return;
-    ToolSize size = adjustOriented(_original,_turns);
+    ToolSize size = rsOrientedSize(_original,_turns);
     _width.stringValue = @(adjustLinked(percent,100,size.width)).stringValue;
     _height.stringValue = @(adjustLinked(percent,100,size.height)).stringValue;
     _heightEdited = NO;
@@ -551,10 +556,12 @@ static RSAdjustmentWindow *adjustSession;
     for (NSUInteger i=0; i<_sliders.count; ++i)
         _values[i].stringValue = [NSString stringWithFormat:@"%d%%",_sliders[i].intValue];
     RSAdjustment p = {
-        {adjustDimension(_width),adjustDimension(_height)}, _turns,
-        _mirrorX.state == NSControlStateValueOn, _mirrorY.state == NSControlStateValueOn,
-        _format.indexOfSelectedItem == 1, _sliders[0].intValue, _sliders[1].intValue,
-        _sliders[2].intValue, _sliders[3].intValue, (uint16_t)_sharpen.selectedItem.tag
+        .size={adjustDimension(_width),adjustDimension(_height)},
+        .edits={.turns=_turns,.mirrorX=_mirrorX.state == NSControlStateValueOn,
+                .mirrorY=_mirrorY.state == NSControlStateValueOn,.brightness=_sliders[0].intValue,
+                .contrast=_sliders[1].intValue-100,.saturation=_sliders[2].intValue-100},
+        .jpeg=_format.indexOfSelectedItem == 1,.quality=_sliders[3].intValue,
+        .sharpen=(uint16_t)_sharpen.selectedItem.tag
     };
     [self controls];
     if (!adjustValid(p,_limits)) {
@@ -757,10 +764,10 @@ void rsOpenAdjustment(id input, ToolLimits limits, dispatch_block_t finished) {
 
 // Synthetic pixels only. The fixture never opens a window, consults a screen,
 // requests permissions, reads the general pasteboard or updates the gallery.
-int rsSingleSharpenFixture(CGImageRef input, ToolSize size, uint16_t amount, id __strong *preview,
+int rsSingleSharpenFixture(CGImageRef input, ToolSize size, RSImageEdits edits, uint16_t amount, id __strong *preview,
                            NSData *__strong *encoded) {
     ToolLimits limits = {1,32000000,65535};
-    RSAdjustment p = {.size=size,.contrast=100,.saturation=100,.quality=90,.sharpen=amount};
+    RSAdjustment p = {.size=size,.edits=edits,.quality=90,.sharpen=amount};
     RSAdjustResult *result = [RSAdjustResult new];
     int code = adjustRender(input,p,limits,[RSAdjustJob new],result);
     if (!code) {
@@ -861,7 +868,7 @@ int rustshot_image_adjust_fixture(ToolLimits limits) {
         CGImageRef input = adjustFixtureImage();
         if (!input) return 1;
         @try {
-            RSAdjustment p = {.size={80,48},.contrast=100,.saturation=100,.quality=90};
+            RSAdjustment p = {.size={80,48},.quality=90};
             RSAdjustResult *png = [RSAdjustResult new];
             if (adjustRender(input,p,limits,[RSAdjustJob new],png) ||
                 !adjustPixel(png,0,255,0,0,255) || !adjustPixel(png,3,0,0,0,0)) return 2;
@@ -874,23 +881,23 @@ int rustshot_image_adjust_fixture(ToolLimits limits) {
             if (rustshot_decode_still(png.data,&available,&read) != ToolSizeError ||
                 read || available != 80*48-1) return 4;
             if (adjustLinked(25,80,48) != 15 || adjustLinked(1,80,1) != 1) return 5;
-            p.turns = 1;
-            p.size = adjustOriented((ToolSize){40,24},p.turns);
+            p.edits.turns = 1;
+            p.size = rsOrientedSize((ToolSize){40,24},p.edits.turns);
             RSAdjustResult *edit = [RSAdjustResult new];
             if (p.size.width != 24 || p.size.height != 40 ||
                 adjustRender(input,p,limits,[RSAdjustJob new],edit) ||
                 !adjustPixel(edit,0,0,0,255,255) || !adjustPixel(edit,1,255,0,0,255) ||
                 !adjustPixel(edit,2,0,0,0,0)) return 6;
-            p.mirrorX = YES;
+            p.edits.mirrorX = YES;
             if (adjustRender(input,p,limits,[RSAdjustJob new],edit) ||
                 !adjustPixel(edit,0,255,0,0,255)) return 7;
-            p.mirrorY = YES;
+            p.edits.mirrorY = YES;
             if (adjustRender(input,p,limits,[RSAdjustJob new],edit) ||
                 !adjustPixel(edit,0,0,255,0,255)) return 8;
             p = png.options;
-            p.brightness = 20;
-            p.contrast = 50;
-            p.saturation = 0;
+            p.edits.brightness = 20;
+            p.edits.contrast = -50;
+            p.edits.saturation = -100;
             if (adjustRender(input,p,limits,[RSAdjustJob new],edit) ||
                 !adjustPixel(edit,0,142,142,142,255) || !adjustPixel(edit,3,0,0,0,0)) return 9;
             p = png.options;

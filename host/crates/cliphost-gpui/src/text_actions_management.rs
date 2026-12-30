@@ -6,7 +6,11 @@ use crate::motion;
 use gpui::{anchored, deferred, point, Corner, KeyDownEvent, MouseButton};
 use std::{collections::BTreeSet, time::Instant};
 
-// Keyboard navigation and the popup must expose the same advanced choices.
+// Keyboard navigation and the popup must expose the same choices.
+#[cfg(target_os = "macos")]
+const CREATE_KINDS: &[&str] = &macos::KINDS;
+#[cfg(not(target_os = "macos"))]
+const CREATE_KINDS: &[&str] = &["Internal", "SingleReplace", "Pair", "Send"];
 const ADVANCED_KINDS: &[&str] = &[
     #[cfg(not(target_os = "macos"))]
     "ZExpression",
@@ -151,6 +155,7 @@ pub(super) fn kind_label(kind: &str) -> &'static str {
         "Pair" => tr("添加前后缀", "Prefix / suffix"),
         "Send" if cfg!(target_os = "macos") => tr("固定文本", "Fixed text"),
         "Send" => tr("插入文本", "Insert text"),
+        "ZExpression" if cfg!(target_os = "macos") => tr("本地表达式", "Local expression"),
         "ZExpression" => tr("表达式", "Expression"),
         "QuickerAction" if cfg!(windows) => tr("启动 Quicker 动作", "Run Quicker action"),
         "QuickerAction" => tr("Quicker 动作（仅 Windows）", "Quicker action (Windows only)"),
@@ -425,24 +430,24 @@ impl TextActionsPage {
                 "up" | "down" | "home" | "end" | "enter" | "space"
             )
         {
-            let count = if ADVANCED_KINDS.is_empty() {
-                4
+            let count = CREATE_KINDS.len() + if ADVANCED_KINDS.is_empty() {
+                0
             } else if self.create_advanced {
-                5 + ADVANCED_KINDS.len()
+                1 + ADVANCED_KINDS.len()
             } else {
-                5
+                1
             };
             match key.as_str() {
                 "up" => self.create_selected = (self.create_selected + count - 1) % count,
                 "down" => self.create_selected = (self.create_selected + 1) % count,
                 "home" => self.create_selected = 0,
                 "end" => self.create_selected = count - 1,
-                _ if self.create_selected == 4 => self.create_advanced = !self.create_advanced,
+                _ if self.create_selected == CREATE_KINDS.len() => self.create_advanced = !self.create_advanced,
                 _ => {
                     let kind = match self.create_selected {
-                        index @ 0..=3 => ["Internal", "SingleReplace", "Pair", "Send"][index],
+                        index if index < CREATE_KINDS.len() => CREATE_KINDS[index],
                         index => {
-                            let Some(kind) = ADVANCED_KINDS.get(index - 5) else { return };
+                            let Some(kind) = ADVANCED_KINDS.get(index - CREATE_KINDS.len() - 1) else { return };
                             *kind
                         }
                     };
@@ -862,35 +867,24 @@ impl TextActionsPage {
                     .text_color(color(&t.text_muted))
                     .child(tr("你想对文字做什么？", "What should this action do?")),
             );
-        for (index, (kind, description)) in [
-            (
-                "Internal",
-                tr("去空行、整理 JSON", "Remove empty lines, format JSON"),
-            ),
-            (
-                "SingleReplace",
-                tr("替换文字，可选正则", "Replace text, optionally with regex"),
-            ),
-            (
-                "Pair",
-                tr(
+        for (index, &kind) in CREATE_KINDS.iter().enumerate() {
+            let description = match kind {
+                "Internal" => tr("去空行、整理 JSON", "Remove empty lines, format JSON"),
+                "SingleReplace" => tr("替换文字，可选正则", "Replace text, optionally with regex"),
+                "Pair" => tr(
                     "引号、括号、Markdown 标记",
                     "Quotes, brackets, Markdown markers",
                 ),
-            ),
-            (
-                "Send",
-                if cfg!(target_os = "macos") {
+                "Send" if cfg!(target_os = "macos") => {
                     tr("输出预设的纯文本，忽略样例内容", "Return fixed text, ignoring the sample")
-                } else { tr(
+                }
+                "Send" => tr(
                     "发送预设文字，不需要选区",
                     "Insert preset text without a selection",
-                ) },
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+                ),
+                "ZExpression" => tr("套用模板、去掉引号", "Apply a template or strip quotes"),
+                _ => continue,
+            };
             card = card.child(
                 self.manager_button(
                     format!("create-task:{kind}"),
@@ -922,7 +916,7 @@ impl TextActionsPage {
                 self.manager_button(
                     "create-advanced".into(),
                     tr("高级扩展  ›", "Advanced  ›"),
-                    self.create_selected == 4,
+                    self.create_selected == CREATE_KINDS.len(),
                     true,
                     t,
                     window,
@@ -946,7 +940,7 @@ impl TextActionsPage {
                         self.manager_button(
                             format!("create-task:{kind}"),
                             kind_label(kind),
-                            self.create_selected == index + 5,
+                            self.create_selected == index + CREATE_KINDS.len() + 1,
                             true,
                             t,
                             window,
@@ -1113,6 +1107,8 @@ pub(super) fn render(
         ("insert", tr("固定文本", "Fixed text")),
         #[cfg(not(target_os = "macos"))]
         ("external", tr("高级扩展", "Advanced")),
+        #[cfg(target_os = "macos")]
+        ("external", tr("本地表达式", "Local expression")),
     ] {
         scopes = scopes.child(
             page.manager_button(
