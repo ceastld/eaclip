@@ -1,4 +1,4 @@
-//! 贴图的工具栏有独立 HWND，悬停气泡不能裁在 48 DIP 高的主栏里。
+//! 贴图的工具栏有独立 HWND，悬停气泡不能裁在主栏里。
 //! 只在这里处理跨窗悬停、定位和命令转发，组内工具及按钮使用截图画布的实现。
 use super::{own_toolbar, toolbar_window, Command, PinToolbar};
 use crate::{
@@ -9,6 +9,7 @@ use crate::{
     pin_keys::toolbar_shortcuts,
     pin_model::Placement,
     pin_native as native,
+    pin_toolbar_layout::PRIMARY_HEIGHT,
     pin_view::PinAction,
     toolbar_groups::Flyout,
     toolbar_layout::{
@@ -41,13 +42,25 @@ mod tests {
         };
         for dpi in [1., 1.25, 1.5, 2.] {
             for properties_above in [false, true] {
-                let bar = Placement {
-                    x: -1920,
-                    y: 220,
-                    width: (460. * dpi) as u32,
-                    height: (48. * dpi) as u32,
-                };
-                let (layout, p) = placement(work, bar, dpi, (40., 24.), 5, properties_above);
+                let bar = crate::pin_toolbar_layout::PinToolbarLayout::new(
+                    Placement {
+                        x: work.x,
+                        y: 0,
+                        width: 400,
+                        height: 200,
+                    },
+                    work,
+                    dpi,
+                )
+                .primary;
+                let (layout, p) = placement(
+                    work,
+                    bar,
+                    dpi,
+                    (40., PRIMARY_HEIGHT / 2.),
+                    5,
+                    properties_above,
+                );
                 assert_ne!(layout.above, properties_above);
                 assert!(p.x >= work.x && p.x + p.width as i32 <= 0);
                 assert_eq!(p.width, (182. * dpi).ceil() as u32);
@@ -86,7 +99,7 @@ fn placement(
         height: bar.height as f32 / dpi,
     };
     // 单行优先在属性栏对侧展开，换行时贴近对应按钮。
-    let above = if primary.height > 50. {
+    let above = if bar.height > (PRIMARY_HEIGHT * dpi).ceil() as u32 {
         anchor.1 < primary.height / 2.
     } else {
         !properties_above

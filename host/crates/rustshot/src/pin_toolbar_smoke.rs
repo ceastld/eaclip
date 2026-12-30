@@ -12,7 +12,7 @@ use crate::{
     pin_model::{PinState, Placement},
     pin_native as native,
     pin_toolbar::PinToolbar,
-    pin_toolbar_layout::PinToolbarLayout,
+    pin_toolbar_layout::{PinToolbarLayout, BAR_GAP, ITEM_GAP, PRIMARY_INSET},
     pin_view::{PinAction, PinView},
     toolbar_config::{ToolbarConfig, AVAILABLE_TOOLS, DEFAULT_TOOLS},
     toolbar_groups::{Flyout, Slot, ToolGroup, GRIP_WIDTH, TOOL_WIDTH},
@@ -598,7 +598,7 @@ fn pixels(bars: Bars, backdrop: &NativeBackdrop, background: u32) -> Result<[Ima
         let mut colours = BTreeMap::<[u8; 3], u32>::new();
         // 已去掉外侧 3 个物理像素。二级栏含边框仅 5 DIP，不能取到最后一个数值框。
         let inset = if bar == 0 {
-            8. * bars.primary.scale
+            PRIMARY_INSET * bars.primary.scale
         } else {
             crate::property_items::BAR_INSET * 0.5 * bars.properties.scale
         };
@@ -746,7 +746,8 @@ async fn grouped_hover(
         .map_err(|e| e.to_string())?;
     if positions.contains_key("more-tools")
         || positions.contains_key("ellipse")
-        || (positions["select"].0 - positions["move"].0 - (GRIP_WIDTH + TOOL_WIDTH) / 2. - 2.).abs()
+        || (positions["select"].0 - positions["move"].0 - (GRIP_WIDTH + TOOL_WIDTH) / 2. - ITEM_GAP)
+            .abs()
             > 1.
     {
         return Err("贴图主栏没有合并同类工具、移除更多按钮或收窄移动把手".into());
@@ -924,7 +925,7 @@ fn layout_valid(bars: Bars, pin: Placement) -> Result<()> {
     } else {
         return Err(format!("一级工具栏与贴图交叠：{main:?}；{pin:?}").into());
     };
-    if gap < 0 || gap > (12. * bars.primary.scale).ceil() as i32 {
+    if gap != (BAR_GAP * bars.primary.scale).ceil() as i32 {
         return Err(format!("两栏没有保持同侧连续排列或发生交叠：{main:?} {properties:?}").into());
     }
     Ok(())
@@ -1072,6 +1073,20 @@ async fn chrome_layout(pin: WindowHandle<PinView>, cx: &mut AsyncApp) -> Result<
                 && !centers.iter().any(|p| (p.1 - centers[0].1).abs() > 30.)
             {
                 return Err("全工具配置未在实际窗口内换行".into());
+            }
+            if slots.len() == ToolbarConfig::default().slots().len() && expected.width < work.width
+            {
+                let left = positions["move"].0 - GRIP_WIDTH / 2.;
+                let right = viewport.0 - positions["done"].0 - TOOL_WIDTH / 2.;
+                let top = positions["select"].1 - TOOL_WIDTH / 2.;
+                let bottom = viewport.1 - positions["done"].1 - TOOL_WIDTH / 2.;
+                if [left, right, top, bottom]
+                    .iter()
+                    .any(|&inset| (inset - PRIMARY_INSET).abs() > 1.)
+                    || rects[0].height != rects[1].height
+                {
+                    return Err(format!("一级栏四边留白不均或两栏高度不一致：{left} {right} {top} {bottom}，{rects:?}").into());
+                }
             }
             Ok((active, (rects, viewport, centers)))
         })();

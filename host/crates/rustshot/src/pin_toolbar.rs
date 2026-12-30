@@ -11,7 +11,7 @@ use crate::{
     pin_properties::{PinPropertyPopup, PopupAnchor},
     pin_property_bar::{self, PinPropertyBar, PropertyBarAnchor},
     pin_tool_picker::{self, PinToolPicker},
-    pin_toolbar_layout::PinToolbarLayout,
+    pin_toolbar_layout::{PinToolbarLayout, ITEM_GAP, PRIMARY_INSET, SEPARATOR_MARGIN},
     pin_view::{PinAction, PinView},
     toolbar_config::ToolbarConfig,
     toolbar_groups::{Flyout, Slot, ToolGroup, GRIP_WIDTH, TOOL_WIDTH},
@@ -779,7 +779,7 @@ impl Render for PinToolbar {
             .id("pin-tools")
             .flex()
             .flex_wrap()
-            .gap(px(2.))
+            .gap(px(ITEM_GAP))
             .items_center()
             .w_full()
             .flex_shrink_0();
@@ -826,14 +826,15 @@ impl Render for PinToolbar {
                 cx,
             ));
         }
-        tools = tools.child(
+        let separator = || {
             div()
                 .w(px(1.))
                 .h(px(20.))
-                .mx(px(3.))
+                .mx(px(SEPARATOR_MARGIN))
                 .flex_shrink_0()
-                .bg(rgb(palette.border)),
-        );
+                .bg(rgb(palette.border))
+        };
+        tools = tools.child(separator());
         for (id, label, icon, a) in [
             (
                 "undo",
@@ -867,14 +868,7 @@ impl Render for PinToolbar {
             ),
         ] {
             if id == "copy" {
-                tools = tools.child(
-                    div()
-                        .w(px(1.))
-                        .h(px(20.))
-                        .mx(px(3.))
-                        .flex_shrink_0()
-                        .bg(rgb(palette.border)),
-                );
+                tools = tools.child(separator());
             }
             // 读取失败（宿主重绘中）时保持可点，不误禁用。
             let enabled = match a {
@@ -897,7 +891,7 @@ impl Render for PinToolbar {
         div()
             .id("pin-toolbar-root")
             .size_full()
-            .p(px(7.))
+            .p(px(PRIMARY_INSET - 1.))
             .flex()
             .flex_col()
             .items_center()
@@ -915,7 +909,8 @@ impl Render for PinToolbar {
                 // 让主栏上下内边距也成为通往气泡的悬停区域。
                 if let Some(flyout) = v.hovered_group {
                     let y = f32::from(e.position.y);
-                    let edge = y <= 8. || y >= f32::from(w.viewport_size().height) - 8.;
+                    let edge = y <= PRIMARY_INSET
+                        || y >= f32::from(w.viewport_size().height) - PRIMARY_INSET;
                     if edge
                         && v.positions
                             .borrow()

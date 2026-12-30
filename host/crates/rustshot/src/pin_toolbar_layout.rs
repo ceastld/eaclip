@@ -10,7 +10,13 @@ use crate::{
 
 /// 自定义平铺的宽度上限。默认分组和较短的配置按实际内容收紧。
 const MAX_PRIMARY_WIDTH: f32 = 546.;
-const GAP: f32 = 8.;
+/// 主栏、属性栏同高，单侧留白包含 1 DIP 边框。原生窗口尺寸和按钮布局共用。
+pub(crate) const PRIMARY_INSET: f32 = crate::property_items::BAR_INSET / 2.;
+pub(crate) const PRIMARY_HEIGHT: f32 = TOOL_WIDTH + 2. * PRIMARY_INSET;
+pub(crate) const ITEM_GAP: f32 = 1.;
+pub(crate) const SEPARATOR_MARGIN: f32 = 3.;
+const PIN_GAP: f32 = 6.;
+pub(crate) const BAR_GAP: f32 = 4.;
 const TOOLS: [Tool; 24] = [
     Tool::Crop,
     Tool::Edit,
@@ -56,14 +62,19 @@ impl PinToolbarLayout {
     pub fn new_with_tool_count(pin: Placement, work: Placement, dpi: f32, count: usize) -> Self {
         let dpi = scale(dpi);
         let items = primary_items(count.min(crate::toolbar_config::AVAILABLE_TOOLS.len()));
-        let natural = items.iter().sum::<f32>() + items.len().saturating_sub(1) as f32 * 2. + 20.;
+        let natural = items.iter().sum::<f32>()
+            + items.len().saturating_sub(1) as f32 * ITEM_GAP
+            + 2. * PRIMARY_INSET;
         let logical_width = natural.min(MAX_PRIMARY_WIDTH);
         let physical_width = pixels(logical_width, dpi).min(work.width);
-        // 宿主边框 + p(7) 共占 16 DIP；额外 4 DIP 是默认栏原有余量。
-        let inner = (physical_width as f32 / dpi - 16.).max(TOOL_WIDTH);
+        let inner = (physical_width as f32 / dpi - 2. * PRIMARY_INSET).max(TOOL_WIDTH);
         let (mut rows, mut used) = (1_f32, 0_f32);
         for item in items {
-            let next = if used == 0. { item } else { used + 2. + item };
+            let next = if used == 0. {
+                item
+            } else {
+                used + ITEM_GAP + item
+            };
             if next > inner && used > 0. {
                 rows += 1.;
                 used = item;
@@ -71,7 +82,7 @@ impl PinToolbarLayout {
                 used = next;
             }
         }
-        let logical_height = rows * TOOL_WIDTH + (rows - 1.) * 2. + 16.;
+        let logical_height = PRIMARY_HEIGHT + (rows - 1.) * (TOOL_WIDTH + ITEM_GAP);
         Self::place(pin, work, dpi, logical_width, logical_height)
     }
 
@@ -91,7 +102,7 @@ impl PinToolbarLayout {
             work.height
         });
         let spare = work.height.saturating_sub(height);
-        let gap = pixels(GAP, dpi).min(spare.saturating_sub(1));
+        let gap = pixels(BAR_GAP, dpi).min(spare.saturating_sub(1));
         let reserve = TOOLS
             .into_iter()
             .flat_map(|tool| {
@@ -102,7 +113,7 @@ impl PinToolbarLayout {
             .unwrap_or(0)
             .min(spare.saturating_sub(gap));
         let group_height = height as i64 + gap as i64 + reserve as i64;
-        let outer_gap = pixels(GAP, dpi) as i64;
+        let outer_gap = pixels(PIN_GAP, dpi) as i64;
         let work_top = work.y as i64;
         let work_bottom = work_top + work.height as i64;
         let below = pin.y as i64 + pin.height as i64 + outer_gap;
@@ -205,7 +216,7 @@ impl PinToolbarLayout {
             (bottom - primary_bottom).max(0)
         }
         .min(work.height as i64) as u32;
-        let gap = pixels(GAP, dpi).min(available.saturating_sub(1));
+        let gap = pixels(BAR_GAP, dpi).min(available.saturating_sub(1));
         let height = pixels(logical_size.1, dpi).min(available.saturating_sub(gap));
         // 只有单像素/空工作区无法放下两个非零窗口，保持有界而不下溢。
         let height = if height == 0 && work.height > 0 {
@@ -231,8 +242,9 @@ fn primary_items(count: usize) -> Vec<f32> {
     let mut items = Vec::with_capacity(count + 10);
     items.push(GRIP_WIDTH);
     items.extend(std::iter::repeat_n(TOOL_WIDTH, count + 1)); // 编辑、绘制工具
+    let separator = 1. + 2. * SEPARATOR_MARGIN;
     items.extend([
-        7., TOOL_WIDTH, TOOL_WIDTH, 7., TOOL_WIDTH, TOOL_WIDTH, TOOL_WIDTH,
+        separator, TOOL_WIDTH, TOOL_WIDTH, separator, TOOL_WIDTH, TOOL_WIDTH, TOOL_WIDTH,
     ]);
     items
 }
@@ -275,18 +287,18 @@ mod tests {
             1.,
             crate::toolbar_config::DEFAULT_TOOLS.len(),
         );
-        assert_eq!((flat.primary.width, flat.primary.height), (494, 48));
-        assert_eq!(flat.primary.width - grouped.primary.width, 34);
+        assert_eq!((flat.primary.width, flat.primary.height), (469, 42));
+        assert_eq!(flat.primary.width - grouped.primary.width, 33);
         assert_eq!(primary_items(6)[0], GRIP_WIDTH);
         let empty = PinToolbarLayout::new_with_tool_count(pin, work(), 1., 0);
-        assert_eq!((empty.primary.width, empty.primary.height), (256, 48));
+        assert_eq!((empty.primary.width, empty.primary.height), (238, 42));
         let all = PinToolbarLayout::new_with_tool_count(
             pin,
             work(),
             1.,
             crate::toolbar_config::AVAILABLE_TOOLS.len(),
         );
-        assert_eq!((all.primary.width, all.primary.height), (546, 82));
+        assert_eq!((all.primary.width, all.primary.height), (546, 75));
         assert_eq!(
             all,
             PinToolbarLayout::new_with_tool_count(pin, work(), 1., usize::MAX)
@@ -409,16 +421,16 @@ mod tests {
         let pin = pin(250, 300);
         let layout = PinToolbarLayout::new(pin, work(), 1.);
         let secondary = properties(layout, work(), 1., Tool::Text, 1);
-        assert_eq!((layout.primary.width, layout.primary.height), (460, 48));
+        assert_eq!((layout.primary.width, layout.primary.height), (436, 42));
         assert!(!layout.properties_above);
-        assert_eq!(layout.primary.y, 558);
+        assert_eq!(layout.primary.y, 556);
         // 贴右下：一级、二级右缘都与图片右缘对齐。
         let right = |p: Placement| p.x + p.width as i32;
         assert_eq!(right(layout.primary), right(pin));
         assert_eq!(right(secondary), right(pin));
         assert_eq!(
             secondary.y,
-            layout.primary.y + layout.primary.height as i32 + 8
+            layout.primary.y + layout.primary.height as i32 + 4
         );
         assert!(contains(work(), secondary));
         assert!(!overlap(pin, layout.primary) && !overlap(pin, secondary));
@@ -434,10 +446,10 @@ mod tests {
             PinToolbarLayout::property_size(work(), 1., Tool::Rectangle, 1, false),
             PinToolbarLayout::property_size(work(), 1., Tool::Polyline, 1, false)
         );
-        assert_eq!(layout.primary.y + layout.primary.height as i32, pin.y - 8);
+        assert_eq!(layout.primary.y + layout.primary.height as i32, pin.y - 6);
         for tool in TOOLS {
             let secondary = properties(layout, work(), 1., tool, 1);
-            assert_eq!(secondary.y + secondary.height as i32, layout.primary.y - 8);
+            assert_eq!(secondary.y + secondary.height as i32, layout.primary.y - 4);
             assert!(contains(work(), secondary));
             assert!(!overlap(layout.primary, secondary));
             assert!(!overlap(pin, secondary));
@@ -482,7 +494,7 @@ mod tests {
             height: 240,
         };
         let layout = PinToolbarLayout::new(pin, work, 1.5);
-        assert_eq!((layout.primary.width, layout.primary.height), (690, 72));
+        assert_eq!((layout.primary.width, layout.primary.height), (654, 63));
         assert_eq!(layout.primary.x, work.x);
         for tool in TOOLS {
             let secondary = properties(layout, work, 1.5, tool, 1);
@@ -687,11 +699,11 @@ mod tests {
         };
         let layout = PinToolbarLayout::new(pin, work, 1.);
         assert!(!layout.properties_above);
-        assert_eq!(layout.primary.y, 88);
+        assert_eq!(layout.primary.y, 86);
         let secondary = properties(layout, work, 1., Tool::Polyline, 1);
         // 窄屏逐级收起（色块收成颜色按钮、分段收成下拉）后，折线加对象段两行（78），不需要滚动。
-        assert_eq!(layout.primary.height, 82);
-        assert_eq!((secondary.y, secondary.height), (178, 78));
+        assert_eq!(layout.primary.height, 75);
+        assert_eq!((secondary.y, secondary.height), (165, 78));
         assert!(contains(work, secondary));
         assert!(!overlap(pin, layout.primary) && !overlap(pin, secondary));
         assert!(!overlap(layout.primary, secondary));
