@@ -119,6 +119,7 @@ fn choices(
                     entries.push(("inspect", tr("查看大图…", "View Full Image…")));
                     entries.push(("measure", tr("取色与测量…", "Pick Color and Measure…")));
                     entries.push(("barcode", tr("识别条码…", "Read Barcodes…")));
+                    entries.push(("table", tr("识别表格…", "Recognize Table…")));
                     entries.push(("split", tr("分割图片…", "Split Image…")));
                     entries.push(("pdf", tr("转为 PDF…", "Export as PDF…")));
                     entries.push((
@@ -770,6 +771,7 @@ impl NativeFavoritesView {
                     "inspect" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::Inspect)),
                     "measure" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::Measure)),
                     "barcode" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::Barcode)),
+                    "table" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::Table)),
                     "split" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::SplitImage)),
                     "pdf" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::ExportPdf)),
                     "ocr" => cx.emit(FavoritesEvent::RecognizeImage(id, ticket)),
@@ -1049,7 +1051,7 @@ mod tests {
         }
         let image = keys(Some(("Image", false)), true);
         assert_eq!(
-            &image[..12],
+            &image[..13],
             &[
                 "copy-only",
                 "copy-as-gif",
@@ -1059,13 +1061,15 @@ mod tests {
                 "inspect",
                 "measure",
                 "barcode",
+                "table",
                 "split",
                 "pdf",
                 "ocr",
                 "reveal-file"
             ]
         );
-        assert_eq!(&image[12..], &portable);
+        assert_eq!(&image[13..], &portable);
+        assert!(!keys(Some(("Image", false)), false).contains(&"table"));
         assert!(!keys(Some(("Image", false)), false).contains(&"barcode"));
         assert!(!keys(Some(("Image", false)), false).contains(&"ocr"));
     }

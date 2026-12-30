@@ -110,7 +110,7 @@ fn menu_actions(rows: &[(&str, bool)], favorite: bool) -> Vec<ItemAction> {
         if visual == Some(true) {
             actions.push(Annotate);
             actions.push(Recognize);
-            actions.extend([Adjust, Inspect, Measure, Barcode, SplitImage]);
+            actions.extend([Adjust, Inspect, Measure, Barcode, Table, SplitImage]);
         }
     }
     if rows.len() <= 128 && rows.iter().all(|row| image_kind(row.0) == Some(true)) {
@@ -177,6 +177,7 @@ fn image_menu_layout(actions: &mut Vec<ItemAction>, config: &serde_json::Value) 
             Inspect => "image-view",
             Measure => "image-measure",
             Barcode => "image-barcode",
+            Table => "image-table",
             SplitImage => "image-split",
             CopyGif => "copy-as-gif",
             ExportPdf => "image-pdf",
@@ -210,6 +211,7 @@ fn image_menu_layout(actions: &mut Vec<ItemAction>, config: &serde_json::Value) 
 enum ImageReply {
     Content(Vec<Vec<u8>>),
     Barcodes(String),
+    Table(Vec<Vec<String>>),
 }
 
 fn barcode_error(error: rustshot::macos_image_inspect::BarcodeError) -> String {
@@ -928,6 +930,7 @@ impl ClipboardPreview {
                     ItemAction::Compose
                     | ItemAction::Measure
                     | ItemAction::Barcode
+                    | ItemAction::Table
                     | ItemAction::ExportPdf
                     | ItemAction::ExportBatch
                     | ItemAction::SplitImage
@@ -1027,13 +1030,19 @@ impl ClipboardPreview {
                             tr("一次最多贴出 24 张图片。", "Select up to 24 images.").to_owned()
                         );
                     }
-                    if action == ItemAction::Barcode {
+                    if matches!(action, ItemAction::Barcode | ItemAction::Table) {
                         let [id] = ids.as_slice() else {
                             return Err(tr("请先选择一张图片。", "Select one image.").to_owned());
                         };
                         let original = worker.macos_rustshot_item(id, favorite, true, &ticket)?;
-                        let text = rustshot::macos_image_inspect::read_barcodes(&original)
-                            .map_err(barcode_error)?;
+                        let reply = if action == ItemAction::Table {
+                            ImageReply::Table(macos_editor::recognize_table(&original)?)
+                        } else {
+                            ImageReply::Barcodes(
+                                rustshot::macos_image_inspect::read_barcodes(&original)
+                                    .map_err(barcode_error)?,
+                            )
+                        };
                         // Vision can take longer than a list revision. Verify both
                         // the original bytes and the owner before showing results.
                         if worker.macos_rustshot_item(id, favorite, true, &ticket)? != original {
@@ -1043,7 +1052,7 @@ impl ClipboardPreview {
                             )
                             .to_owned());
                         }
-                        return Ok(ImageReply::Barcodes(text));
+                        return Ok(reply);
                     }
                     let mut remaining = 64usize * 1024 * 1024;
                     let mut parts = Vec::with_capacity(ids.len());
@@ -1070,6 +1079,9 @@ impl ClipboardPreview {
                 }
                 let result = data.and_then(|reply| {
                     let parts = match reply {
+                        ImageReply::Table(rows) => {
+                            return rustshot::macos_table_preview::open(&rows);
+                        }
                         ImageReply::Barcodes(text) => {
                             return crate::macos_file_preview::show_read_only_text(
                                 tr("条码识别结果", "Barcode Results"),
@@ -1179,6 +1191,7 @@ mod tests {
                 Inspect,
                 Measure,
                 Barcode,
+                Table,
                 SplitImage,
                 ExportPdf,
                 Reveal,
@@ -1352,7 +1365,7 @@ mod tests {
         let image = ("ImageClipItem", false);
         for n in [1, 2, 3, 24, 25, 128, 129] {
             let actions = menu_actions(&vec![image; n], false);
-            for tool in [Inspect, Measure, Barcode, Adjust, SplitImage] {
+            for tool in [Inspect, Measure, Barcode, Table, Adjust, SplitImage] {
                 assert_eq!(actions.contains(&tool), n == 1);
             }
             assert_eq!(actions.contains(&Compare), n == 2);
@@ -1364,6 +1377,7 @@ mod tests {
                 Inspect,
                 Measure,
                 Barcode,
+                Table,
                 Adjust,
                 SplitImage,
                 Compare,
@@ -1392,6 +1406,39 @@ mod tests {
         assert!(!menu_actions(&[image, image], false).contains(&CopyGif));
         assert!(!menu_actions(&[("FileClipItem", false)], false).contains(&CopyGif));
         assert!(!menu_actions(&[("Text", false)], true).contains(&CopyGif));
+    }
+
+    #[test]
+    fn macos_table_requires_one_image_and_honors_its_own_menu_setting() {
+        use ItemAction::*;
+        let image = ("Image", false);
+        for name in ["Image", "ImageClipItem"] {
+            assert!(menu_actions(&[(name, false)], true).contains(&Table));
+        }
+        for rows in [
+            vec![image, image],
+            vec![image, ("Text", false)],
+            vec![("File", false)],
+            vec![("Text", false)],
+        ] {
+            assert!(!menu_actions(&rows, false).contains(&Table));
+        }
+        for (place, available, sub) in [
+            ("primary", true, false),
+            ("secondary", true, true),
+            ("hidden", false, false),
+            ("unknown", true, true),
+        ] {
+            let mut actions = menu_actions(&[image], false);
+            let secondary = image_menu_layout(
+                &mut actions,
+                &json!({"imageMenu":{"image-table":place,"raishot-ocr":"hidden"}}),
+            );
+            assert_eq!(actions.contains(&Table), available);
+            assert_eq!(secondary.contains(&Table), sub);
+            assert!(!actions.contains(&Recognize));
+            assert!(actions.contains(&Barcode));
+        }
     }
 
     #[test]
@@ -1498,7 +1545,7 @@ mod tests {
         assert_eq!(
             menu_actions(&[("Image", false)], true),
             [
-                Copy, CopyGif, Pin, Annotate, Recognize, Adjust, Inspect, Measure, Barcode,
+                Copy, CopyGif, Pin, Annotate, Recognize, Adjust, Inspect, Measure, Barcode, Table,
                 SplitImage, ExportPdf
             ]
         );

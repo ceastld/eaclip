@@ -1,0 +1,424 @@
+// Stable IDs are saved per user. AppKit tags, localized captions, grouping's
+// preferred tools and the active editor selection are all session-local.
+enum { RSEToolbarMore = 48000 };
+#ifdef RUSTSHOT_SMOKE
+static NSDictionary *rseTestToolbarSettings;
+static BOOL rseTestToolbarChinese;
+#endif
+
+static NSString *rseBarText(NSString *zh, NSString *en) {
+#ifdef RUSTSHOT_SMOKE
+    return rseTestToolbarChinese ? zh : en;
+#else
+    return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? zh : en;
+#endif
+}
+
+static NSArray<NSNumber *> *rseDefaultTools(void) {
+    // Keep the existing individual buttons for a new Mac installation.
+    return @[@(RSEPen),@(RSEHighlight),@(RSEPixelEraser),@(RSEEraser),@(RSELine),
+             @(RSEArrow),@(RSEBox),@(RSEOval),@(RSESpotlight),@(RSELens),@(RSEText),
+             @(RSENumber),@(RSEMosaic),@(RSEMosaicBrush),@(RSEBlur),@(RSEBlurBrush),
+             @(RSECover),@(RSELocalFill),@(RSEPicker)];
+}
+
+static NSDictionary<NSNumber *,NSArray<NSString *> *> *rseDrawingTools(void) {
+    static NSDictionary *tools;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        tools = @{
+            @(RSEPen):@[@"pen", @"画笔", @"Pen"],
+            @(RSEHighlight):@[@"highlighter", @"荧光笔", @"Highlighter"],
+            @(RSEHighlightBox):@[@"highlight-box", @"矩形荧光", @"Rectangle highlighter", @"rectangle.inset.filled"],
+            @(RSEPixelEraser):@[@"pixel-eraser", @"擦局部", @"Partial eraser", @"eraser"],
+            @(RSEEraser):@[@"eraser", @"擦对象", @"Object eraser", @"eraser.fill"],
+            @(RSELine):@[@"line", @"直线", @"Line"],
+            @(RSEArrow):@[@"arrow", @"箭头", @"Arrow"],
+            @(RSEPolyline):@[@"polyline", @"折线", @"Polyline", @"point.3.connected.trianglepath.dotted"],
+            @(RSEBox):@[@"rectangle", @"矩形", @"Rectangle"],
+            @(RSEOval):@[@"ellipse", @"椭圆", @"Ellipse"],
+            @(RSETriangle):@[@"triangle", @"三角形", @"Triangle", @"triangle"],
+            @(RSEDiamond):@[@"diamond", @"菱形", @"Diamond", @"diamond"],
+            @(RSEStar):@[@"star", @"五角星", @"Star", @"star"],
+            @(RSESpotlight):@[@"spotlight", @"聚光灯", @"Spotlight"],
+            @(RSELens):@[@"lens", @"放大镜", @"Magnifier"],
+            @(RSEText):@[@"text", @"文字", @"Text"],
+            @(RSENumber):@[@"number", @"序号", @"Number"],
+            @(RSEMosaic):@[@"mosaic", @"马赛克", @"Mosaic"],
+            @(RSEMosaicBrush):@[@"mosaic-brush", @"打码笔", @"Mosaic brush", @"square.grid.2x2"],
+            @(RSEBlur):@[@"blur", @"模糊", @"Blur", @"drop"],
+            @(RSEBlurBrush):@[@"blur-brush", @"模糊笔", @"Blur brush", @"drop.fill"],
+            @(RSECover):@[@"cover", @"实心遮盖", @"Solid cover"],
+            @(RSELocalFill):@[@"local-fill", @"局部填充", @"Local fill"],
+            @(RSEPicker):@[@"picker", @"取色", @"Color picker"]
+        };
+    });
+    return tools;
+}
+
+static NSString *rseToolLabel(NSNumber *tool) {
+    NSArray *entry = rseDrawingTools()[tool];
+    return rseBarText(entry[1],entry[2]);
+}
+
+static NSString *rseDrawingHint(NSNumber *tool, NSString *original) {
+    NSString *en;
+    switch (tool.integerValue) {
+        case RSEPen: en = @"Pen · Hold ⇧ as you start to draw straight lines in 22.5° steps"; break;
+        case RSEHighlight: en = @"Highlighter H · Hold ⇧ as you start to draw straight lines in 45° steps"; break;
+        case RSELine: en = @"Line · Set dashes in Line Style. Hold ⇧ to snap to 45° steps"; break;
+        case RSEArrow: en = @"Arrow · Set arrowheads in Line Style. Hold ⇧ to snap to 45° steps"; break;
+        case RSEBox: en = @"Rectangle · Hold ⇧ to draw a square"; break;
+        case RSEOval: en = @"Ellipse · Hold ⇧ to draw a circle"; break;
+        case RSESpotlight: en = @"Spotlight S · Drag over each area to highlight. Hold ⇧ for a square"; break;
+        case RSELens: en = @"Magnifier Z · Drag to enlarge an area. Move to magnify another spot. Hold ⇧ for a square"; break;
+        case RSEText: en = @"Text X · ⇧↩ adds a line. Press V and double-click to edit text, size and style"; break;
+        case RSENumber: en = @"Number N · Add sequential numbers"; break;
+        case RSEMosaic: en = @"Mosaic M · Hold ⇧ for a square. Use Solid cover for sensitive content"; break;
+        case RSEMosaicBrush: en = @"Mosaic brush ⇧M · Hold ⇧ as you start to draw a straight line"; break;
+        case RSEBlur: en = @"Blur B · Hold ⇧ for a square. Stroke width changes blur strength"; break;
+        case RSEBlurBrush: en = @"Blur brush ⇧B · Hold ⇧ as you start to draw a straight line"; break;
+        case RSELocalFill: en = @"Local fill · Sample nearby background colors. Use Solid cover for sensitive content"; break;
+        case RSEPicker: en = @"Color picker · Sample the original image. Double-click to copy the color"; break;
+        case RSEPixelEraser: en = @"Partial eraser E · Erase strokes. Protected layers stay locked"; break;
+        case RSEEraser: en = @"Object eraser ⇧E · Erase whole annotations. Protected layers stay locked"; break;
+        default: en = rseToolLabel(tool);
+    }
+    return rseBarText(original,en);
+}
+
+static NSArray<NSArray<NSNumber *> *> *rseDrawingGroups(void) {
+    static NSArray *groups;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        // Only persistent drawing modes can be cycled. Opening a sheet or
+        // starting recognition must always be a separate explicit command.
+        groups = @[
+            @[@(RSEBox),@(RSEOval),@(RSETriangle),@(RSEDiamond),@(RSEStar)],
+            @[@(RSEArrow),@(RSELine),@(RSEPolyline)],
+            @[@(RSEPen),@(RSEHighlight),@(RSEHighlightBox),@(RSESpotlight)],
+            @[@(RSEText),@(RSENumber)],
+            @[@(RSEMosaic),@(RSEBlur),@(RSEMosaicBrush),@(RSEBlurBrush),@(RSECover),@(RSELocalFill)],
+            @[@(RSEPixelEraser),@(RSEEraser)],
+            @[@(RSELens)], @[@(RSEPicker)]];
+    });
+    return groups;
+}
+
+static NSArray<NSNumber *> *rseToolFamily(NSNumber *tool) {
+    for (NSArray *members in rseDrawingGroups()) if ([members containsObject:tool]) return members;
+    return nil;
+}
+
+static NSString *rseFamilyLabel(NSNumber *first) {
+    switch (first.integerValue) {
+        case RSEBox: return rseBarText(@"形状",@"Shapes");
+        case RSEArrow: return rseBarText(@"线条",@"Lines");
+        case RSEPen: return rseBarText(@"标记",@"Markup");
+        case RSEText: return rseBarText(@"文字与序号",@"Text and numbers");
+        case RSEMosaic: return rseBarText(@"打码",@"Redaction");
+        case RSEPixelEraser: return rseBarText(@"橡皮擦",@"Erasers");
+        default: return rseToolLabel(first);
+    }
+}
+
+@interface RSEToolLayout : NSObject
+@property(copy) NSArray<NSNumber *> *order;
+@property BOOL grouped;
+@property(strong) NSMutableDictionary<NSNumber *,NSNumber *> *recent;
++ (instancetype)loadLayout;
++ (instancetype)fromProfile:(id)value;
+- (NSDictionary *)profile;
+- (void)save;
+- (NSArray<NSNumber *> *)slots;
+- (NSArray<NSNumber *> *)available;
+- (NSArray<NSNumber *> *)members:(NSNumber *)slot;
+- (NSNumber *)preferred:(NSNumber *)slot;
+- (void)remember:(RSETool)tool;
+- (void)toggle:(NSNumber *)slot;
+- (BOOL)move:(NSNumber *)slot to:(NSUInteger)position;
+@end
+
+@implementation RSEToolLayout
++ (instancetype)loadLayout {
+#ifdef RUSTSHOT_SMOKE
+    return [self fromProfile:rseTestToolbarSettings];
+#else
+    return [self fromProfile:[NSUserDefaults.standardUserDefaults objectForKey:@"cc.alinko.rustshot.editor.toolbar.v1"]];
+#endif
+}
++ (instancetype)fromProfile:(id)value {
+    RSEToolLayout *layout = [self new];
+    layout.recent = [NSMutableDictionary dictionary];
+    layout.order = rseDefaultTools();
+    if (![value isKindOfClass:NSDictionary.class] || ![value[@"tools"] isKindOfClass:NSArray.class] ||
+        [value[@"tools"] count] > 128 || ![value[@"grouped"] isKindOfClass:NSNumber.class]) return layout;
+    NSMutableDictionary *lookup = [NSMutableDictionary dictionary];
+    for (NSNumber *tool in rseDrawingTools()) lookup[rseDrawingTools()[tool][0]] = tool;
+    NSMutableArray *order = [NSMutableArray array];
+    for (id key in value[@"tools"]) {
+        if (![key isKindOfClass:NSString.class]) return layout;
+        NSNumber *tool = lookup[key];
+        if (tool && ![order containsObject:tool]) [order addObject:tool];
+    }
+    // [] means "hide all". A profile containing only unrecognized keys is
+    // different: fall back without overwriting a newer app's preferences.
+    if (order.count || ![value[@"tools"] count]) {
+        layout.order = order;
+        layout.grouped = [value[@"grouped"] boolValue];
+    }
+    return layout;
+}
+- (NSDictionary *)profile {
+    NSMutableArray *keys = [NSMutableArray array];
+    for (NSNumber *tool in self.order) [keys addObject:rseDrawingTools()[tool][0]];
+    return @{@"tools":keys.copy, @"grouped":@(self.grouped)};
+}
+- (void)save {
+#ifdef RUSTSHOT_SMOKE
+    rseTestToolbarSettings = self.profile;
+#else
+    [NSUserDefaults.standardUserDefaults setObject:self.profile forKey:@"cc.alinko.rustshot.editor.toolbar.v1"];
+#endif
+}
+- (NSArray<NSNumber *> *)slots {
+    if (!self.grouped) return self.order;
+    NSMutableArray *slots = [NSMutableArray array];
+    for (NSNumber *tool in self.order) {
+        NSNumber *slot = rseToolFamily(tool).firstObject;
+        if (slot && ![slots containsObject:slot]) [slots addObject:slot];
+    }
+    return slots;
+}
+- (NSArray<NSNumber *> *)available {
+    NSMutableArray *entries = self.slots.mutableCopy;
+    for (NSArray *family in rseDrawingGroups())
+        for (NSNumber *slot in (self.grouped ? @[family.firstObject] : family))
+            if (![entries containsObject:slot]) [entries addObject:slot];
+    return entries;
+}
+- (NSArray<NSNumber *> *)members:(NSNumber *)slot {
+    return self.grouped ? rseToolFamily(slot) : @[slot];
+}
+- (void)remember:(RSETool)tool {
+    NSArray *family = rseToolFamily(@(tool));
+    if (family.count > 1) self.recent[family.firstObject] = @(tool);
+}
+- (NSNumber *)preferred:(NSNumber *)slot {
+    return self.grouped ? (self.recent[slot] ?: slot) : slot;
+}
+- (void)toggle:(NSNumber *)slot {
+    if (!rseDrawingTools()[slot]) return;
+    NSMutableArray *order = self.order.mutableCopy;
+    if ([self.slots containsObject:slot]) [order removeObjectsInArray:[self members:slot]];
+    else [order addObject:slot];
+    self.order = order;
+}
+- (BOOL)move:(NSNumber *)slot to:(NSUInteger)position {
+    // Move all visible tools of a family as a unit. Ungrouping preserves
+    // which members were individually visible and their relative order.
+    if (!rseDrawingTools()[slot]) return NO;
+    NSMutableArray *slots = self.slots.mutableCopy;
+    NSUInteger index = [slots indexOfObject:slot];
+    if (position > slots.count || index == position) return NO;
+    NSMutableArray *tools = self.order.mutableCopy;
+    if (index == NSNotFound) [tools addObject:slot];
+    else [slots removeObjectAtIndex:index];
+    [slots insertObject:slot atIndex:MIN(position,slots.count)];
+    NSMutableArray *order = [NSMutableArray array];
+    for (NSNumber *key in slots) {
+        NSArray *members = [self members:key];
+        for (NSNumber *tool in tools) if ([members containsObject:tool]) [order addObject:tool];
+    }
+    self.order = order;
+    return YES;
+}
+@end
+
+// A real AppKit button (not a second hit surface above the canvas).
+// The chevron and secondary click expose a group's full set of tools.
+@interface RSEToolButton : NSButton
+@property NSUInteger digit;
+@property(copy) NSString *baseHint;
+@property(copy) NSMenu *(^choices)(void);
+@end
+@implementation RSEToolButton
+- (void)drawRect:(NSRect)dirty {
+    [super drawRect:dirty];
+    if (!self.enabled) return;
+    NSDictionary *attrs = @{NSFontAttributeName:[NSFont boldSystemFontOfSize:9],
+                            NSForegroundColorAttributeName:NSColor.whiteColor};
+    CGFloat y = self.isFlipped ? 0 : NSHeight(self.bounds)-11;
+    if (self.digit) [@(self.digit).stringValue drawAtPoint:NSMakePoint(1,y) withAttributes:attrs];
+    if (self.choices) [@"▾" drawAtPoint:NSMakePoint(NSWidth(self.bounds)-8,y) withAttributes:attrs];
+}
+- (void)showChoices {
+    NSMenu *menu = self.choices ? self.choices() : nil;
+    [menu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:self];
+}
+- (void)mouseDown:(NSEvent *)event {
+    if (self.choices && ((event.modifierFlags & NSEventModifierFlagControl) ||
+        [self convertPoint:event.locationInWindow fromView:nil].x >= NSWidth(self.bounds)-11)) {
+        [self showChoices];
+        return;
+    }
+    [super mouseDown:event];
+}
+- (void)rightMouseDown:(NSEvent *)event {
+    if (self.choices) [self showChoices];
+    else [super rightMouseDown:event];
+}
+@end
+
+// The draft never changes the toolbar until Apply. Dragging uses only
+// our own NSTableView's private drag pasteboard, never the system clipboard.
+static NSString *const RSEToolRowType = @"cc.alinko.rustshot.editor.toolbar-row";
+@interface RSELayoutForm : NSView <NSTableViewDataSource, NSTableViewDelegate>
+@property(strong) RSEToolLayout *draft;
+@property(strong) NSTableView *table;
+@property(strong) NSButton *groupSwitch, *earlier, *later, *toggle;
+@property(copy) NSArray<NSNumber *> *rows;
+@property NSUInteger shown;
+- (instancetype)initWithProfile:(NSDictionary *)profile height:(CGFloat)h;
+@end
+
+@implementation RSELayoutForm
+- (NSButton *)button:(NSString *)title x:(CGFloat)x y:(CGFloat)y width:(CGFloat)width action:(SEL)action {
+    NSButton *b = [NSButton buttonWithTitle:title target:self action:action];
+    b.frame = NSMakeRect(x,y,width,30);
+    [self addSubview:b];
+    return b;
+}
+- (instancetype)initWithProfile:(NSDictionary *)profile height:(CGFloat)h {
+    if (!(self = [super initWithFrame:NSMakeRect(0,0,414,h)])) return nil;
+    self.draft = [RSEToolLayout fromProfile:profile];
+    self.groupSwitch = [NSButton checkboxWithTitle:rseBarText(@"同类绘制工具分组",@"Group related drawing tools")
+                              target:self action:@selector(changeGroups:)];
+    self.groupSwitch.frame = NSMakeRect(16,h-36,385,22);
+    [self addSubview:self.groupSwitch];
+    NSTextField *hint = [NSTextField labelWithString:rseBarText(
+        @"拖动排序，双击增删。数字 1–9 可选择或轮换工具。",
+        @"Drag to reorder. Double-click to add or hide. Keys 1–9 cycle.")];
+    hint.frame = NSMakeRect(17,h-58,380,18);
+    hint.font = [NSFont systemFontOfSize:11];
+    hint.textColor = NSColor.secondaryLabelColor;
+    [self addSubview:hint];
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(16,93,382,h-160)];
+    scroll.borderType = NSBezelBorder;
+    scroll.hasVerticalScroller = YES;
+    self.table = [[NSTableView alloc] initWithFrame:scroll.contentView.bounds];
+    self.table.headerView = nil;
+    self.table.rowHeight = 25;
+    self.table.usesAlternatingRowBackgroundColors = YES;
+    self.table.allowsMultipleSelection = NO;
+    NSTableColumn *column = [[NSTableColumn alloc] initWithIdentifier:@"tool"];
+    column.width = 354;
+    column.resizingMask = NSTableColumnAutoresizingMask;
+    [self.table addTableColumn:column];
+    self.table.delegate = self;
+    self.table.dataSource = self;
+    self.table.target = self;
+    self.table.doubleAction = @selector(toggleSlot:);
+    [self.table registerForDraggedTypes:@[RSEToolRowType]];
+    [self.table setDraggingSourceOperationMask:NSDragOperationMove forLocal:YES];
+    [self.table setDraggingSourceOperationMask:NSDragOperationNone forLocal:NO];
+    scroll.documentView = self.table;
+    [self addSubview:scroll];
+    self.earlier = [self button:rseBarText(@"上移",@"Move up") x:12 y:52 width:98 action:@selector(moveRow:)];
+    self.later = [self button:rseBarText(@"下移",@"Move down") x:114 y:52 width:108 action:@selector(moveRow:)];
+    self.toggle = [self button:@"" x:226 y:52 width:176 action:@selector(toggleSlot:)];
+    [self button:rseBarText(@"恢复默认",@"Restore defaults") x:12 y:12 width:150 action:@selector(reset:)];
+    NSButton *cancel = [self button:rseBarText(@"取消",@"Cancel") x:208 y:12 width:94 action:@selector(cancel:)];
+    NSButton *save = [self button:rseBarText(@"应用",@"Apply") x:303 y:12 width:99 action:@selector(apply:)];
+    cancel.keyEquivalent = @"\x1b";
+    save.keyEquivalent = @"\r";
+    [self reloadSelecting:nil];
+    return self;
+}
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)table { return (NSInteger)self.rows.count; }
+- (NSView *)tableView:(NSTableView *)table viewForTableColumn:(NSTableColumn *)column row:(NSInteger)row {
+    NSNumber *slot = self.rows[row];
+    NSString *name = self.draft.grouped ? rseFamilyLabel(slot) : rseToolLabel(slot);
+    BOOL visible = row < (NSInteger)self.shown;
+    NSString *where = !visible ? rseBarText(@"更多",@"More")
+        : row < 9 ? @(row+1).stringValue : @"•";
+    NSTextField *label = [NSTextField labelWithString:[NSString stringWithFormat:@"  %@     %@",where,name]];
+    label.textColor = visible ? NSColor.labelColor : NSColor.secondaryLabelColor;
+    label.lineBreakMode = NSLineBreakByTruncatingTail;
+    if (self.draft.grouped) {
+        NSMutableArray *names = [NSMutableArray array];
+        for (NSNumber *tool in [self.draft members:slot]) [names addObject:rseToolLabel(tool)];
+        label.toolTip = [names componentsJoinedByString:@" · "];
+    }
+    return label;
+}
+- (void)tableViewSelectionDidChange:(NSNotification *)note {
+    NSInteger row = self.table.selectedRow;
+    BOOL valid = row >= 0 && row < (NSInteger)self.rows.count;
+    BOOL visible = valid && row < (NSInteger)self.shown;
+    self.earlier.enabled = visible && row > 0;
+    self.later.enabled = visible && row+1 < (NSInteger)self.shown;
+    self.toggle.enabled = valid;
+    self.toggle.title = visible ? rseBarText(@"移到更多",@"Move to More") :
+                                  rseBarText(@"添加到工具栏",@"Add to toolbar");
+}
+- (void)reloadSelecting:(NSNumber *)slot {
+    self.groupSwitch.state = self.draft.grouped ? NSControlStateValueOn : NSControlStateValueOff;
+    self.rows = self.draft.available;
+    self.shown = self.draft.slots.count;
+    [self.table reloadData];
+    NSUInteger row = slot ? [self.rows indexOfObject:slot] : NSNotFound;
+    if (row == NSNotFound) row = 0;
+    [self.table selectRowIndexes:[NSIndexSet indexSetWithIndex:row] byExtendingSelection:NO];
+    [self.table scrollRowToVisible:(NSInteger)row];
+    [self tableViewSelectionDidChange:nil];
+}
+- (void)changeGroups:(id)sender {
+    self.draft.grouped = self.groupSwitch.state == NSControlStateValueOn;
+    [self reloadSelecting:nil];
+}
+- (void)reset:(id)sender {
+    self.draft = [RSEToolLayout fromProfile:nil];
+    [self reloadSelecting:nil];
+}
+- (void)toggleSlot:(id)sender {
+    NSInteger row = sender == self.table ? self.table.clickedRow : self.table.selectedRow;
+    if (row < 0 || row >= (NSInteger)self.rows.count) return;
+    NSNumber *slot = self.rows[row];
+    [self.draft toggle:slot];
+    [self reloadSelecting:slot];
+}
+- (void)moveRow:(NSButton *)sender {
+    NSInteger row = self.table.selectedRow;
+    if (row < 0 || row >= (NSInteger)self.shown || !sender.enabled) return;
+    NSNumber *slot = self.rows[row];
+    if ([self.draft move:slot to:row+(sender == self.earlier ? -1 : 1)])
+        [self reloadSelecting:slot];
+}
+- (id<NSPasteboardWriting>)tableView:(NSTableView *)table pasteboardWriterForRow:(NSInteger)row {
+    if (row < 0 || row >= (NSInteger)self.rows.count) return nil;
+    NSPasteboardItem *item = [NSPasteboardItem new];
+    [item setString:self.rows[row].stringValue forType:RSEToolRowType];
+    return item;
+}
+- (NSDragOperation)tableView:(NSTableView *)table validateDrop:(id<NSDraggingInfo>)info
+                 proposedRow:(NSInteger)row proposedDropOperation:(NSTableViewDropOperation)op {
+    if (info.draggingSource != table || row < 0 || row > (NSInteger)self.shown) return NSDragOperationNone;
+    [table setDropRow:row dropOperation:NSTableViewDropAbove];
+    return NSDragOperationMove;
+}
+- (BOOL)tableView:(NSTableView *)table acceptDrop:(id<NSDraggingInfo>)info row:(NSInteger)row
+    dropOperation:(NSTableViewDropOperation)op {
+    if (info.draggingSource != table || row < 0 || row > (NSInteger)self.shown) return NO;
+    NSNumber *slot = @([info.draggingPasteboard stringForType:RSEToolRowType].integerValue);
+    NSUInteger source = [self.rows indexOfObject:slot];
+    if (source == NSNotFound) return NO;
+    if (source < (NSUInteger)row) --row;
+    if (![self.draft move:slot to:(NSUInteger)row]) return NO;
+    [self reloadSelecting:slot];
+    return YES;
+}
+- (void)apply:(id)sender { [self.window.sheetParent endSheet:self.window returnCode:NSModalResponseOK]; }
+- (void)cancel:(id)sender { [self.window.sheetParent endSheet:self.window returnCode:NSModalResponseCancel]; }
+- (void)cancelOperation:(id)sender { [self cancel:sender]; }
+@end

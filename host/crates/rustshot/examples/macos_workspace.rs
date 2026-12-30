@@ -27,6 +27,18 @@ fn main() {
         "{text}"
     );
     println!("Vision read the text drawn by the RustShot annotation renderer");
+
+    let table = rustshot::macos_editor::sample_table_png();
+    let rows = std::thread::spawn(move || rustshot::macos_editor::recognize_table(&table))
+        .join()
+        .expect("Table worker")
+        .expect("Vision should recognize the synthetic table");
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows.iter().all(|row| row.len() == 2), "{rows:?}");
+    assert_eq!(rows[0][0].trim().to_ascii_uppercase(), "SAMPLE");
+    assert_eq!(rows[1][1].trim(), "4286");
+    assert_eq!(rows[2][1].trim(), "7395");
+    println!("Vision recovered three rows and two columns from the synthetic table");
 }
 
 #[cfg(not(target_os = "macos"))]

@@ -2,7 +2,7 @@ use super::*;
 use crate::recognition::{RecognizedLine, RecognizedWord};
 
 fn geometry(rect: Rect) -> crate::recognition::TextGeometry {
-    use crate::annotation::Point;
+    use crate::geometry::Point;
     crate::recognition::TextGeometry {
         quad: [
             Point {
@@ -357,16 +357,16 @@ fn table_layout_real_detector_micro_tilt_remains_a_horizontal_table() {
         let top = rect.y as f32;
         let geometry = TextGeometry {
             quad: [
-                crate::annotation::Point { x: left, y: top },
-                crate::annotation::Point {
+                crate::geometry::Point { x: left, y: top },
+                crate::geometry::Point {
                     x: left + dx,
                     y: top + dy,
                 },
-                crate::annotation::Point {
+                crate::geometry::Point {
                     x: left + dx,
                     y: top + dy + 20.,
                 },
-                crate::annotation::Point {
+                crate::geometry::Point {
                     x: left,
                     y: top + 20.,
                 },
@@ -424,16 +424,16 @@ fn table_layout_dark_and_thick_detector_tilt_keeps_complete_table() {
         let top = rect.y as f32 + (-dy).max(0.);
         let geometry = TextGeometry {
             quad: [
-                crate::annotation::Point { x: left, y: top },
-                crate::annotation::Point {
+                crate::geometry::Point { x: left, y: top },
+                crate::geometry::Point {
                     x: left + dx,
                     y: top + dy,
                 },
-                crate::annotation::Point {
+                crate::geometry::Point {
                     x: left + dx,
                     y: top + dy + 20.,
                 },
-                crate::annotation::Point {
+                crate::geometry::Point {
                     x: left,
                     y: top + 20.,
                 },

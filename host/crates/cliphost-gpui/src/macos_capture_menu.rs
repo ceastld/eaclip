@@ -38,6 +38,7 @@ actions!(
         ShowGallery,
         AnnotateClipboard,
         AnnotateSelected,
+        ReadSelectedTable,
         PinSelected,
         AnnotateFile,
         ComposeImages,
@@ -54,6 +55,7 @@ actions!(
         SavePinSession,
         RestorePinSession,
         ClearPinSession,
+        ConfigurePinResume,
         ClosePins,
         StartRecording,
         ToggleRecordingPause,
@@ -389,6 +391,9 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     if editor::install_quick_save(&host.data_root()).is_err() {
         log::warn!("Quick Save is unavailable for this profile.");
     }
+    if pin::install_startup_restore(&host.data_root()).is_err() {
+        log::warn!("Automatic pin restore is unavailable for this profile.");
+    }
     install_status(handle, host.clone(), busy.clone(), cx);
     let desktop = busy.clone();
     cx.on_action(move |_: &CaptureDesktop, cx| begin_multiscreen(handle, &desktop, cx));
@@ -415,6 +420,9 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     bind!(AnnotateClipboard, editor::edit_clipboard);
     cx.on_action(move |_: &AnnotateSelected, cx| {
         let _ = handle.update(cx, |view, _, cx| view.macos_edit_selected(false, cx));
+    });
+    cx.on_action(move |_: &ReadSelectedTable, cx| {
+        let _ = handle.update(cx, |view, _, cx| view.macos_open_selected(pin::ItemAction::Table, cx));
     });
     cx.on_action(move |_: &PinSelected, cx| {
         let _ = handle.update(cx, |view, _, cx| view.macos_edit_selected(true, cx));
@@ -449,6 +457,7 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     session!(SavePinSession, pin::save_session);
     session!(RestorePinSession, pin::restore_session);
     session!(ClearPinSession, pin::clear_session);
+    session!(ConfigurePinResume, pin::configure_startup_restore);
     bind!(ClosePins, pin::close_all);
     bind!(StopRecording, record::stop_interactive);
     bind!(ToggleRecordingPause, record::toggle_pause_interactive);
@@ -515,6 +524,10 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
                     AnnotateSelected,
                 ),
                 MenuItem::action(tr("打开图片标注…", "Open Image…"), AnnotateFile),
+                MenuItem::action(
+                    tr("识别选中图片中的表格…", "Recognize Table in Selected Image…"),
+                    ReadSelectedTable,
+                ),
                 MenuItem::action(tr("本地图库", "Local Gallery"), ShowGallery),
                 MenuItem::action(
                     tr(
@@ -564,6 +577,10 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
                 MenuItem::action(tr("恢复位置并解锁", "Restore and Unlock Pins"), RestorePins),
                 MenuItem::separator(),
                 MenuItem::action(tr("保存当前贴图…", "Save Current Pins…"), SavePinSession),
+                MenuItem::action(
+                    tr("启动时恢复贴图…", "Restore Pins at Startup…"),
+                    ConfigurePinResume,
+                ),
                 MenuItem::action(
                     tr("恢复已保存的贴图", "Restore Saved Pins"),
                     RestorePinSession,

@@ -8,7 +8,7 @@
 
 enum { SessionSave, SessionRestore, SessionClear };
 enum { SessionText = 1, SessionHidden = 2, SessionLocked = 4, SessionThrough = 8 };
-enum { SessionMagic = 0x4E495045, SessionVersion = 1, SessionLimit = 256 * 1024 * 1024 };
+enum { SessionMagic = 0x4E495045, ResumeMagic = 0x52495045, SessionVersion = 1, SessionLimit = 256 * 1024 * 1024 };
 static const char sessionFolder[] = "PinSession";
 static const char sessionFile[] = "Current.eapins";
 static const char sessionStage[] = "Pending.eapins";
@@ -230,11 +230,11 @@ static NSData *sessionPayload(RSSessionPin *pin) {
     @try { return pngData(clean); } @finally { CGImageRelease(clean); }
 }
 
-static BOOL sessionEncode(int fd, NSArray<RSSessionPin *> *pins) {
+static BOOL sessionEncode(int fd, NSArray<RSSessionPin *> *pins, uint32_t magic) {
     if (!pins.count || pins.count > MaxPins) return NO;
     CC_SHA256_CTX digest;
     CC_SHA256_Init(&digest);
-    uint32_t header[] = {SessionMagic, SessionVersion, (uint32_t)pins.count};
+    uint32_t header[] = {magic, SessionVersion, (uint32_t)pins.count};
     if (!sessionWrite(fd, header, sizeof(header), &digest)) return NO;
     size_t remaining = SessionLimit - sizeof(header) - CC_SHA256_DIGEST_LENGTH;
     NSUInteger budget = MaxResident;
@@ -278,7 +278,7 @@ static BOOL sessionSaveChecked(NSString *root, NSArray<RSSessionPin *> *pins, BO
             return NO;
         }
         fd = openat(dir, sessionStage, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (fd < 0 || !sessionMatches(dir, sessionStage, fd) || !sessionEncode(fd, pins) ||
+        if (fd < 0 || !sessionMatches(dir, sessionStage, fd) || !sessionEncode(fd, pins, SessionMagic) ||
             fsync(fd) || !sessionSameDir(root, dir) || !sessionMatches(dir, sessionStage, fd) ||
             !sessionCheck(dir, sessionFile, NO)) return NO;
         committed = !renameat(dir, sessionStage, dir, sessionFile);
@@ -309,20 +309,26 @@ static BOOL sessionRead(int fd, void *bytes, size_t len, CC_SHA256_CTX *digest) 
     return YES;
 }
 
-static NSArray<RSSessionPin *> *sessionLoad(NSString *root, NSUInteger slots, NSUInteger budget) {
+static NSArray<RSSessionPin *> *sessionLoadNamed(NSString *root, const char *name, BOOL consume,
+                                                NSUInteger slots, NSUInteger budget) {
     int dir = sessionDirectory(root, NO), fd = -1;
     if (dir < 0) return nil;
     @try {
-        if (!sessionCheck(dir, sessionFile, NO)) return nil;
-        fd = gChild(dir, sessionFile, NO);
+        if (!sessionCheck(dir, name, NO)) return nil;
+        fd = gChild(dir, name, NO);
+        // A launch snapshot is single use. Claim it before decoding so that
+        // a crash or rejected batch cannot resurrect an earlier desktop.
+        if (fd < 0 || !sessionMatches(dir, name, fd) || !sessionSameDir(root, dir) ||
+            (consume && unlinkat(dir, name, 0))) return nil;
+        if (consume) fsync(dir);
         CC_SHA256_CTX digest;
         CC_SHA256_Init(&digest);
         uint32_t header[3];
         struct stat before, after;
-        if (fd < 0 || !sessionMatches(dir, sessionFile, fd) || fstat(fd, &before) ||
+        if (fstat(fd, &before) || (consume && before.st_nlink) ||
             before.st_size <= (off_t)(sizeof(header) + CC_SHA256_DIGEST_LENGTH) ||
             before.st_size > SessionLimit || !sessionRead(fd, header, sizeof(header), &digest) ||
-            header[0] != SessionMagic || header[1] != SessionVersion || !header[2] ||
+            header[0] != (consume ? ResumeMagic : SessionMagic) || header[1] != SessionVersion || !header[2] ||
             header[2] > MIN(MaxPins, slots)) return nil;
         size_t remaining = (size_t)before.st_size - sizeof(header) - CC_SHA256_DIGEST_LENGTH;
         NSMutableArray *ready = [NSMutableArray arrayWithCapacity:header[2]];
@@ -355,7 +361,8 @@ static NSArray<RSSessionPin *> *sessionLoad(NSString *root, NSUInteger slots, NS
         CC_SHA256_Final(actual, &digest);
         if (remaining || !sessionRead(fd, expected, sizeof(expected), NULL) ||
             memcmp(actual, expected, sizeof(actual)) || !sessionSameDir(root, dir) ||
-            !sessionMatches(dir, sessionFile, fd) || fstat(fd, &after) ||
+            (!consume && !sessionMatches(dir, name, fd)) || fstat(fd, &after) ||
+            (consume && after.st_nlink) ||
             before.st_size != after.st_size || before.st_mtimespec.tv_sec != after.st_mtimespec.tv_sec ||
             before.st_mtimespec.tv_nsec != after.st_mtimespec.tv_nsec) return nil;
         return ready.copy;
@@ -363,6 +370,10 @@ static NSArray<RSSessionPin *> *sessionLoad(NSString *root, NSUInteger slots, NS
         if (fd >= 0) close(fd);
         close(dir);
     }
+}
+
+static NSArray<RSSessionPin *> *sessionLoad(NSString *root, NSUInteger slots, NSUInteger budget) {
+    return sessionLoadNamed(root, sessionFile, NO, slots, budget);
 }
 
 // Only the main thread touches screens, panels or the live shelf.

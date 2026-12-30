@@ -1923,7 +1923,8 @@ impl ClipboardPreview {
         rustshot::macos_record::is_busy() || rustshot::macos_image_tools::is_busy()
             || rustshot::macos_image_batch::is_busy() || rustshot::macos_image_inspect::is_busy()
             || rustshot::macos_gallery::is_busy()
-            || rustshot::macos_editor::is_active() || rustshot::macos_pin::is_busy()
+            || rustshot::macos_editor::is_active() || rustshot::macos_table_preview::is_active()
+            || rustshot::macos_pin::is_busy()
     }
 
     fn request_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2027,6 +2028,9 @@ impl ClipboardPreview {
                 }
             }
             let appearance_queue = this.appearance_writes.clone();
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            let check_pin_restore = matches!(&this.model, UiModel::Live(service) if !service.isolated())
+                && !cliphost_core::is_headless() && !cliphost_core::NATIVE_ACCEPTANCE_BUILD;
 
             cx.spawn_in(window, async move |this, cx| {
                 let mut errors = Vec::new();
@@ -2084,6 +2088,22 @@ impl ClipboardPreview {
                         errors.push(error);
                     }
                 }
+                // Encode before authorizing the update/quit. If a later
+                // barrier rejects exit, dropping the ticket discards its file.
+                #[cfg(all(target_os = "macos", feature = "fusion"))]
+                let mut pin_exit = None;
+                #[cfg(all(target_os = "macos", feature = "fusion"))]
+                if check_pin_restore && errors.is_empty() {
+                    let (reply, result) = tokio::sync::oneshot::channel();
+                    rustshot::macos_pin::prepare_exit(move |ticket| { let _ = reply.send(ticket); });
+                    match result.await {
+                        Ok(Ok(ticket)) => pin_exit = Some(ticket),
+                        _ => errors.push(tr(
+                            "已取消退出。请完成贴图编辑和隐私打码，或检查磁盘空间后重试。",
+                            "Quit cancelled. Finish pin edits and redactions or check disk space and try again.",
+                        ).to_owned()),
+                    }
+                }
                 if errors.is_empty() {
                     if let Err(error) = cx.background_executor()
                         .spawn(async { crate::settings::authorize_update_exit() }).await {
@@ -2102,6 +2122,18 @@ impl ClipboardPreview {
                         let message = tr("请先完成标注、录屏或图片保存，再退出。", "Finish editing, recording or saving images before quitting.");
                         crate::settings::update_exit_cancelled(message);
                         errors.push(message.to_owned());
+                    }
+                    #[cfg(all(target_os = "macos", feature = "fusion"))]
+                    if errors.is_empty() {
+                        if let Some(ticket) = pin_exit.take() {
+                            let profile = this.model.host().map(|host| host.data_root());
+                            if ticket.commit(profile.as_deref()).is_err() {
+                                let message = tr("贴图或数据目录已变化，未保存自动快照。请核对后再次退出。",
+                                    "Pins or the data folder changed. Automatic snapshot not saved. Review and quit again.");
+                                crate::settings::update_exit_cancelled(message);
+                                errors.push(message.to_owned());
+                            }
+                        }
                     }
                     if errors.is_empty() {
                         log::warn!(target: "cliphost_gpui::lifecycle", "Accepted writes drained; quitting GPUI");

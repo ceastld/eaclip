@@ -57,6 +57,22 @@ mod macos_scroll;
 #[cfg(target_os = "macos")]
 pub mod macos_editor;
 
+#[cfg(any(target_os = "macos", all(windows, test)))]
+mod macos_table;
+#[cfg(target_os = "macos")]
+pub mod macos_table_preview;
+#[cfg(target_os = "macos")]
+#[path = "recognition_model.rs"]
+mod recognition;
+#[cfg(all(target_os = "macos", test))]
+mod table_export;
+#[cfg(target_os = "macos")]
+mod table_grid;
+#[cfg(target_os = "macos")]
+mod table_layout;
+#[cfg(target_os = "macos")]
+mod table_lines;
+
 #[cfg(target_os = "macos")]
 mod save_options;
 

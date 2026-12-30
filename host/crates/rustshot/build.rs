@@ -11,6 +11,8 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_pin_ocr.h");
         println!("cargo:rerun-if-changed=src/macos_pin_direct.h");
         println!("cargo:rerun-if-changed=src/macos_pin_session.h");
+        println!("cargo:rerun-if-changed=src/macos_pin_resume.h");
+        println!("cargo:rerun-if-changed=src/macos_table.h");
         println!("cargo:rerun-if-changed=src/macos_image_adjust.h");
         println!("cargo:rerun-if-changed=src/macos_watermark.h");
         println!("cargo:rerun-if-changed=src/macos_selection.h");
@@ -19,6 +21,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_editor_smart.h");
         println!("cargo:rerun-if-changed=src/macos_editor_eraser.h");
         println!("cargo:rerun-if-changed=src/macos_editor_lasso.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_toolbar.h");
         if std::env::var_os("CARGO_FEATURE_SMOKE_TESTS").is_some() {
             build.define("RUSTSHOT_SMOKE", None);
         }
@@ -40,6 +43,7 @@ fn main() {
             "src/macos_image_adjust.m",
             "src/macos_image_inspect.m",
             "src/macos_image_batch.m",
+            "src/macos_table_preview.m",
         ] {
             println!("cargo:rerun-if-changed={source}");
             build.file(source);

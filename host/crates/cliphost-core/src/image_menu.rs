@@ -85,6 +85,8 @@ pub const TOOLS: &[Tool] = &[
     tool("image-measure", "ImageMenuMeasure", Text("取色与测量", "Color & measure"), Secondary),
     #[cfg(feature = "fusion")]
     tool("image-barcode", "ImageMenuBarcode", Text("识别条码", "Read barcodes"), Secondary),
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    tool("image-table", "ImageMenuTable", Text("识别表格…", "Recognize table…"), Secondary),
     #[cfg(feature = "fusion")]
     tool("image-pdf", "ImageMenuPdf", Text("转为 PDF", "Convert to PDF"), Secondary),
     #[cfg(feature = "fusion")]
@@ -123,6 +125,7 @@ mod tests {
             let invalid = json!({"imageMenu": {(tool.key): "unrecognized"}});
             assert_eq!(tool.placement(&invalid), expected);
         }
-        assert_eq!(keys.len(), if cfg!(feature = "fusion") { 13 } else { 4 });
+        let expected = if cfg!(feature = "fusion") { 13 + usize::from(cfg!(target_os = "macos")) } else { 4 };
+        assert_eq!(keys.len(), expected);
     }
 }

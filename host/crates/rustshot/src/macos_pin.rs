@@ -1,4 +1,4 @@
-//! Desktop pins stay in memory unless the user explicitly saves a snapshot.
+//! Pins stay in memory unless users save a snapshot or enable startup restore.
 //! AppKit owns all windows. A serial queue handles image decoding and snapshot I/O.
 //! Invoke these functions from the main thread in response to a user action.
 
@@ -47,6 +47,13 @@ unsafe extern "C" {
     fn rustshot_macos_pin_clipboard() -> i32;
     fn rustshot_macos_pin_command(command: i32) -> i32;
     fn rustshot_macos_pin_session(command: i32, root: *const u8, len: usize) -> i32;
+    fn rustshot_macos_pin_resume(configure: bool, root: *const u8, len: usize) -> i32;
+    fn rustshot_macos_pin_prepare_exit(
+        context: *mut std::ffi::c_void,
+        reply: extern "C" fn(*mut std::ffi::c_void, i32, u64),
+    ) -> i32;
+    fn rustshot_macos_pin_finish_exit(token: u64, root: *const u8, len: usize) -> i32;
+    fn rustshot_macos_pin_abort_exit(token: u64);
     fn rustshot_macos_pin_busy() -> bool;
     fn rustshot_macos_pin_menu(
         actions: u64,
@@ -86,6 +93,8 @@ unsafe extern "C" {
     fn rustshot_macos_pin_test_batch_layout() -> bool;
     #[cfg(test)]
     fn rustshot_macos_pin_test_session(guardrails: bool) -> i32;
+    #[cfg(test)]
+    fn rustshot_macos_pin_test_resume(guardrails: bool) -> i32;
     #[cfg(test)]
     fn rustshot_macos_pin_test_reopen(privacy: bool) -> i32;
 }
@@ -214,11 +223,16 @@ pub fn clear_last_closed() -> Result<(), PinError> {
     check(unsafe { rustshot_macos_pin_command(6) })
 }
 
-fn session(command: i32, root: &Path) -> Result<(), PinError> {
+fn session_root(root: &Path) -> Result<&str, PinError> {
     let path = root.to_str().ok_or(PinError::Unavailable)?;
     if !root.is_absolute() || path.len() > 4096 || path.as_bytes().contains(&0) {
         return Err(PinError::Unavailable);
     }
+    Ok(path)
+}
+
+fn session(command: i32, root: &Path) -> Result<(), PinError> {
+    let path = session_root(root)?;
     // The native side owns a copy before presenting any confirmation sheet.
     check(unsafe { rustshot_macos_pin_session(command, path.as_ptr(), path.len()) })
 }
@@ -237,6 +251,62 @@ pub fn restore_session(root: &Path) -> Result<(), PinError> {
 /// Open windows are untouched.
 pub fn clear_session(root: &Path) -> Result<(), PinError> {
     session(2, root)
+}
+
+/// Called once, only by the interactive host after its first window opens.
+pub fn install_startup_restore(root: &Path) -> Result<(), PinError> {
+    let path = session_root(root)?;
+    check(unsafe { rustshot_macos_pin_resume(false, path.as_ptr(), path.len()) })
+}
+
+/// The confirmation sheet discloses hidden pins and unencrypted local storage.
+pub fn configure_startup_restore(root: &Path) -> Result<(), PinError> {
+    let path = session_root(root)?;
+    check(unsafe { rustshot_macos_pin_resume(true, path.as_ptr(), path.len()) })
+}
+
+/// The temporary file is not eligible for startup restoration until commit.
+/// Dropping a ticket also covers cancellation of the asynchronous exit task.
+pub struct PendingPinExit(u64);
+
+impl PendingPinExit {
+    pub fn commit(self, root: Option<&Path>) -> Result<(), PinError> {
+        let path = if self.0 == 0 {
+            ""
+        } else {
+            session_root(root.ok_or(PinError::Unavailable)?)?
+        };
+        check(unsafe { rustshot_macos_pin_finish_exit(self.0, path.as_ptr(), path.len()) })
+    }
+}
+
+impl Drop for PendingPinExit {
+    fn drop(&mut self) {
+        unsafe { rustshot_macos_pin_abort_exit(self.0) }
+    }
+}
+
+/// Start the optional save on the serial image worker while AppKit can
+/// still dispatch callbacks. GPUI's final application-quit hook is too late.
+pub fn prepare_exit<F>(reply: F)
+where
+    F: FnOnce(Result<PendingPinExit, PinError>) + Send + 'static,
+{
+    extern "C" fn done<F: FnOnce(Result<PendingPinExit, PinError>)>(
+        context: *mut std::ffi::c_void,
+        status: i32,
+        token: u64,
+    ) {
+        // A nonzero immediate status leaves the callback with the caller.
+        // Otherwise exactly one callback is made by the native implementation.
+        let reply = unsafe { Box::from_raw(context.cast::<F>()) };
+        reply(check(status).map(|()| PendingPinExit(token)));
+    }
+    let context = Box::into_raw(Box::new(reply)).cast();
+    let status = unsafe { rustshot_macos_pin_prepare_exit(context, done::<F>) };
+    if status != 0 {
+        done::<F>(context, status, 0);
+    }
 }
 
 // Bit values are also the native menu tags in macos_pin.m.
@@ -283,6 +353,7 @@ pub enum ItemAction {
     Barcode = 1 << 37,
     ImageMenuSettings = 1 << 38,
     SendToDevice = 1 << 39,
+    Table = 1 << 40,
 }
 
 fn menu_mask(actions: &[ItemAction]) -> u64 {
@@ -379,7 +450,7 @@ mod tests {
         let export = 1u64 << 34;
         assert_eq!(menu_choice(&choices, export), None);
         assert_eq!(menu_mask(&[ExportFavorites]), export);
-        let tools = [Measure, Barcode, ImageMenuSettings, SendToDevice];
+        let tools = [Measure, Barcode, ImageMenuSettings, SendToDevice, Table];
         for (index, choice) in tools.into_iter().enumerate() {
             let tag = 1u64 << (36 + index);
             assert_eq!(menu_choice(&tools, tag), Some(choice));
@@ -406,6 +477,24 @@ mod tests {
     #[test]
     fn macos_pin_session_roundtrips_text_redacted_pixels_and_layout() {
         assert_eq!(unsafe { rustshot_macos_pin_test_session(false) }, 0);
+    }
+
+    #[test]
+    fn macos_pin_resume_is_opt_in_single_use_and_preserves_manual_snapshots() {
+        assert_eq!(unsafe { rustshot_macos_pin_test_resume(false) }, 0);
+    }
+
+    #[test]
+    fn macos_pin_resume_rejects_stale_stages_unsafe_paths_and_corrupt_files() {
+        assert_eq!(
+            install_startup_restore(Path::new("relative")),
+            Err(PinError::Unavailable)
+        );
+        assert_eq!(
+            configure_startup_restore(Path::new("/tmp/\0bad")),
+            Err(PinError::Unavailable)
+        );
+        assert_eq!(unsafe { rustshot_macos_pin_test_resume(true) }, 0);
     }
 
     #[test]

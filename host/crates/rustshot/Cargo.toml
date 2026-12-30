@@ -29,6 +29,9 @@ png = "=0.18.1"
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 lyon_path = "=1.0.19"
 lyon_tessellation = "=1.0.22"
+serde_json = "=1.0.151"
+# OCR word geometry and table alignment use the same grapheme boundaries.
+unicode-segmentation = "=1.13.3"
 
 # Keep the Windows engine's hooks, codecs and updater off the Mac build graph.
 [target.'cfg(windows)'.dependencies]
@@ -59,11 +62,8 @@ pulldown-cmark = { version = "=0.13.0", default-features = false }
 flate2 = "=1.1.10"
 # 贴图工作区使用显式、有版本的 wire DTO；复用 GPUI 已有的依赖版本。
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.151"
 # 本机列表和贴图元数据；静态链接SQLite，首次实际访问存储时才打开。
 rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled", "fallible_uint"] }
-# 字符级浮层选择按 Unicode grapheme 边界，避免拆断组合字和 emoji。
-unicode-segmentation = "=1.13.3"
 # PP-OCR 管线在 Rust 进程内执行，固定 API24；原生库与模型按需校验下载。
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "alternative-backend", "api-24"] }
 libloading = "=0.8.9"

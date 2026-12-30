@@ -79,6 +79,12 @@ fn layout() -> &'static Layout {
         }) {
             tabs.keys.push("RememberClipboardTab".into());
         }
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if let Some(recognition) = layout.sections.get_mut("clip").and_then(|sections| {
+            sections.iter_mut().find(|s| s.keys.iter().any(|key| key == "ImageMenuBarcode"))
+        }) {
+            recognition.keys.push("ImageMenuTable".into());
+        }
         #[cfg(not(feature = "fusion"))]
         if let Some(sections) = layout.sections.get_mut("clip") {
             for section in sections {
@@ -539,6 +545,8 @@ mod tests {
         assert_eq!(normal[0].fields[1]["key"], "FilterItems");
         assert_eq!(ClipboardPage::for_key("Future"), ClipboardPage::default());
         assert_eq!(ClipboardPage::for_key("ImageMenuPin").id, "image-menu");
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        assert_eq!(ClipboardPage::for_key("ImageMenuTable").id, "image-menu");
     }
 
     #[test]

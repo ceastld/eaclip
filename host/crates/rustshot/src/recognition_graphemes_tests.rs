@@ -1,5 +1,5 @@
 use super::*;
-use crate::annotation::Point;
+use crate::geometry::Point;
 
 fn rect(x: u32, width: u32) -> Rect {
     Rect {

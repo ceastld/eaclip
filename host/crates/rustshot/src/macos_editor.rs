@@ -1,5 +1,6 @@
 //! AppKit owns the frozen image and all edits. The view and the exported crop
 //! use the same top-left, half-open physical pixel coordinates as RustShot.
+pub use crate::macos_table::recognize_table;
 use crate::{
     geometry::{aspect_point, pen_line_point, snap_angle, Point, Rect},
     image_tool_geometry::ContentRect,
@@ -366,12 +367,22 @@ fn vision_result(code: i32, text: Vec<u8>) -> Result<String, String> {
 
 #[cfg(feature = "smoke-tests")]
 pub fn sample_text_png(list: bool) -> Vec<u8> {
+    sample_png(u8::from(list))
+}
+
+#[cfg(feature = "smoke-tests")]
+pub fn sample_table_png() -> Vec<u8> {
+    sample_png(2)
+}
+
+#[cfg(feature = "smoke-tests")]
+fn sample_png(kind: u8) -> Vec<u8> {
     unsafe extern "C" {
-        fn rustshot_ocr_fixture(ctx: *mut c_void, sink: ByteSink, list: bool) -> bool;
+        fn rustshot_ocr_fixture(ctx: *mut c_void, sink: ByteSink, kind: u8) -> bool;
     }
     let mut image = Vec::new();
     assert!(unsafe {
-        rustshot_ocr_fixture(std::ptr::from_mut(&mut image).cast(), copy_bytes, list)
+        rustshot_ocr_fixture(std::ptr::from_mut(&mut image).cast(), copy_bytes, kind)
     });
     image
 }
