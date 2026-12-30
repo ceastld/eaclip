@@ -20,7 +20,7 @@ fn main() -> anyhow::Result<()> {
         settings::SettingsWindow,
         DesignAssets,
     };
-    use gpui::{AppContext, Application, Timer};
+    use gpui::{Application, Timer};
     use serde_json::json;
     use std::{env, fs, path::Path, sync::Arc, time::Duration};
 

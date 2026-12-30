@@ -110,12 +110,19 @@ func captureFixture(root: URL, host: URL, workspace: Bool, theme: String) throws
     capture.waitUntilExit()
     guard capture.terminationStatus == 0,
           ownedWindow(app, width: width, height: height) == window,
-          let png = try? Data(contentsOf: output), let bitmap = NSBitmapImageRep(data: png),
-          [1.0, 2.0].contains(where: { scale in
-              abs(Double(bitmap.pixelsWide) - scale * width) <= 4 &&
-              abs(Double(bitmap.pixelsHigh) - scale * height) <= 4
-          }) else {
+          let png = try? Data(contentsOf: output), let bitmap = NSBitmapImageRep(data: png) else {
         throw ProbeFailure("Could not capture the isolated \(name) window.")
+    }
+    // Keep scale and pixel arithmetic explicit for the Xcode 16 Swift compiler.
+    let pixelsWide = Double(bitmap.pixelsWide)
+    let pixelsHigh = Double(bitmap.pixelsHigh)
+    func matchesScale(_ scale: Double) -> Bool {
+        let dx: Double = pixelsWide - scale * width
+        let dy: Double = pixelsHigh - scale * height
+        return abs(dx) <= 4.0 && abs(dy) <= 4.0
+    }
+    guard matchesScale(1.0) || matchesScale(2.0) else {
+        throw ProbeFailure("Unexpected pixel dimensions for the isolated \(name) window.")
     }
     let brightness = try meanBrightness(bitmap)
     let frames = root.appendingPathComponent("mac-history")
