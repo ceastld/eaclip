@@ -85,6 +85,41 @@ impl MacClipboardFavorite {
 }
 
 impl HostState {
+    /// A direct Mac launch can prefill one text draft. The sole route argument
+    /// is its opaque ID. Saving still requires the usual Collect confirmation.
+    pub fn macos_open_text_draft(&self, title: String, data: String) -> bool {
+        if title.len().saturating_add(data.len()) > 128 * 1024
+            || title.contains('\0')
+            || data.contains('\0')
+        {
+            return false;
+        }
+        let mut item = FavorRecord::from_clip(&ClipRecord::new_text(data, ""), None);
+        item.source_clip_id = None;
+        item.name = if title.is_empty() {
+            item.body_text.clone().unwrap_or_default()
+        } else {
+            title
+        };
+        let id = self.register_collect_draft(item);
+        {
+            let mut inner = self.inner.lock();
+            // Two consecutive requests may arrive before GPUI next consumes
+            // navigation. Never replace another draft or a pending tab change.
+            if inner.ui.pending_nav.contains_key("clipboard") {
+                drop(inner);
+                let _ = self.collect_discard(&json!({"draftId":id}));
+                return false;
+            }
+            inner
+                .ui
+                .pending_nav
+                .insert("clipboard", format!("/favorites/new?draftId={id}"));
+        }
+        self.request_show();
+        true
+    }
+
     /// Call on the foreground thread with the menu event's changeCount.
     pub fn macos_prepare_clipboard_favorite(
         &self,

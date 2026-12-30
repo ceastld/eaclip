@@ -15,7 +15,7 @@ extern void ec_return_clear(void);
 enum { ECShow = 1, ECRegion, ECPin, ECAnnotate, ECManage, ECRecord, ECStop, ECQuit,
        ECMultiscreen, ECGallery, ECQuickSave, ECFavorites,
        ECQueueCopy, ECQueuePaste, ECQueueCancel, ECSettings, ECSearch, ECSavePreferences, ECResume,
-       ECCopyRegion = 20, ECPinRegion, ECCopyRegionText };
+       ECCopyRegion = 20, ECPinRegion, ECCopyRegionText, ECWorkspace };
 static EaClipAction ecSend;
 static const OSType ecSignature = 0x4541434C; // EACL
 #import "macos_shortcuts.h"
@@ -171,7 +171,7 @@ static BOOL ecEnable(void) {
 @property BOOL chinese;
 @property(strong) NSMenuItem *queueCopy, *queuePaste, *queueCancel, *queueSeparator;
 @property(strong) NSArray<NSMenuItem *> *shortcutHints;
-@property(strong) NSMenuItem *keysToggle;
+@property(strong) NSMenuItem *keysToggle, *quickToggle;
 @property(strong) NSMenuItem *returnToggle, *historyActions, *numberReturn, *doubleReturn;
 @property NSUInteger next, total;
 @end
@@ -400,8 +400,9 @@ static BOOL ecEnable(void) {
     self.doubleReturn = [actions addItemWithTitle:@"" action:@selector(toggleHistoryAction:) keyEquivalent:@""];
     self.numberReturn.target = self.doubleReturn.target = self;
     self.historyActions.submenu = actions;
-    [self entry:0 action:@selector(toggleQuick:) zh:@"本次启用便捷粘贴    ⌥`"
+    self.quickToggle = [self entry:0 action:@selector(toggleQuick:) zh:@"本次启用便捷粘贴    ⌥`"
              en:@"Enable Quick Paste for This Session    ⌥`"];
+    [self entry:ECWorkspace action:run zh:@"工作台…" en:@"Workspace…"];
     [self entry:ECSettings action:run zh:@"设置…" en:@"Settings…"];
     self.keysToggle = [self entry:0 action:@selector(toggleKeys:) zh:@"本次启用全局快捷键"
                               en:@"Enable Global Shortcuts for This Session"];
@@ -430,6 +431,65 @@ static BOOL ecEnable(void) {
 @end
 
 static EaClipStatus *ecStatus;
+
+// Keep the menu as the single owner of registrations and paste permissions.
+// GPUI can read status without resolving a pasteboard item or prompting.
+enum { ECWorkspaceKeys = 1, ECWorkspaceQuick = 2, ECWorkspaceReturn = 4,
+       ECWorkspaceNumbers = 8, ECWorkspaceDouble = 16, ECWorkspaceCustomize = 32 };
+typedef struct {
+    uint32_t flags;
+    char clipboard[32], capture[32];
+} ECWorkspaceState;
+
+bool eaclip_workspace_state(ECWorkspaceState *state) {
+    if (!NSThread.isMainThread || !ecSend || !ecStatus.menu || !state) return false;
+    *state = (ECWorkspaceState){0};
+    if (ecHandler) state->flags |= ECWorkspaceKeys;
+    if (ecStatus.quickToggle.state == NSControlStateValueOn) state->flags |= ECWorkspaceQuick;
+    if (ecStatus.returnToggle.state == NSControlStateValueOn) {
+        state->flags |= ECWorkspaceReturn;
+        if (ecStatus.numberReturn.state == NSControlStateValueOn) state->flags |= ECWorkspaceNumbers;
+        if (ecStatus.doubleReturn.state == NSControlStateValueOn) state->flags |= ECWorkspaceDouble;
+    }
+    for (int i = 0; ecHandler && i < ECKeyCount; ++i) {
+        ECShortcut key = ecKeys[i];
+        if (!key.registration || key.disabled) continue;
+        char *label = key.action == ECResume ? state->clipboard : key.action == ECRegion ? state->capture : NULL;
+        if (label && ![ecChord(key) getCString:label maxLength:32 encoding:NSUTF8StringEncoding]) label[0] = 0;
+    }
+    return true;
+}
+
+static bool ecWorkspaceMatches(uint32_t action, uint32_t expected) {
+    ECWorkspaceState state;
+    if (ecEditingKeys || !eaclip_workspace_state(&state) || state.flags != expected) return false;
+    switch (action) {
+        case ECWorkspaceKeys: case ECWorkspaceQuick: case ECWorkspaceReturn: case ECWorkspaceCustomize:
+            return true;
+        case ECWorkspaceNumbers: case ECWorkspaceDouble:
+            return (state.flags & ECWorkspaceReturn) != 0;
+        default: return false;
+    }
+}
+
+bool eaclip_workspace_action(uint32_t action, uint32_t expected) {
+    if (!NSThread.isMainThread || !ecWorkspaceMatches(action, expected)) return false;
+    // Do not run a modal alert while the GPUI view is borrowed. A stale
+    // second click cannot turn a permission back on after it was revoked.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!ecWorkspaceMatches(action, expected)) return;
+        switch (action) {
+            case ECWorkspaceKeys: [ecStatus toggleKeys:ecStatus.keysToggle]; break;
+            case ECWorkspaceQuick: [ecStatus toggleQuick:ecStatus.quickToggle]; break;
+            case ECWorkspaceReturn: [ecStatus toggleReturn:ecStatus.returnToggle]; break;
+            case ECWorkspaceNumbers: [ecStatus toggleHistoryAction:ecStatus.numberReturn]; break;
+            case ECWorkspaceDouble: [ecStatus toggleHistoryAction:ecStatus.doubleReturn]; break;
+            case ECWorkspaceCustomize: [ecStatus customizeKeys:nil]; break;
+        }
+    });
+    return true;
+}
+
 uint32_t ec_history_return_shortcuts(void) {
     if (!NSThread.isMainThread || ecToken || ecStatus.returnToggle.state != NSControlStateValueOn)
         return 0;
@@ -622,6 +682,10 @@ static int ecShortcutSmoke(void) {
     if (back < 0 || quick < 0 || ![[menu itemWithTag:ECGallery].title isEqual:@"Local Gallery"]) return 40;
     NSMenuItem *pasteBack = [menu itemAtIndex:back], *quickKey = [menu itemAtIndex:quick];
     pasteBack.state = quickKey.state = NSControlStateValueOn;
+    ECWorkspaceState registered;
+    if (!eaclip_workspace_state(&registered) || !(registered.flags & ECWorkspaceKeys) ||
+        !(registered.flags & ECWorkspaceQuick) || registered.capture[0] ||
+        !registered.clipboard[0]) return 60;
     ECShortcut before[ECKeyCount];
     memcpy(before, ecKeys, sizeof(before));
     UInt32 calls = sends, captured = captures, cleared = clears;
@@ -680,6 +744,13 @@ static int ecShortcutSmoke(void) {
     if (ec_history_return_shortcuts() != 1 || clears != cleared+1) return 51;
     [status toggleHistoryAction:status.doubleReturn];
     if (ec_history_return_shortcuts() != 3 || ![status.doubleReturn.title isEqual:@"双击回贴"]) return 52;
+    ECWorkspaceState state;
+    if (ECWorkspace != 23 || ![[menu itemWithTag:ECWorkspace].title isEqual:@"工作台…"] ||
+        !eaclip_workspace_state(&state) || !(state.flags & ECWorkspaceReturn) ||
+        !(state.flags & ECWorkspaceNumbers) || !(state.flags & ECWorkspaceDouble) ||
+        !ecWorkspaceMatches(ECWorkspaceNumbers, state.flags) ||
+        eaclip_workspace_action(ECWorkspaceQuick, state.flags ^ ECWorkspaceQuick) ||
+        eaclip_workspace_action(77, state.flags)) return 57;
     eaclip_macos_status_language(false);
     if (ec_history_return_shortcuts() != 3 || ![status.doubleReturn.title hasPrefix:@"Double-Click"] ||
         ![status.numberReturn.title containsString:@"Number Keys"] || clears != cleared+2) return 53;
@@ -689,9 +760,19 @@ static int ecShortcutSmoke(void) {
     [status toggleHistoryAction:status.numberReturn];
     if (ec_history_return_shortcuts() != 2 || clears != cleared+3) return 55;
     [status toggleReturn:pasteBack];
+    if (!eaclip_workspace_state(&state) || ecWorkspaceMatches(ECWorkspaceNumbers, state.flags) ||
+        (state.flags & (ECWorkspaceReturn | ECWorkspaceNumbers | ECWorkspaceDouble)) ||
+        state.clipboard[0] || state.capture[0] ||
+        ![[menu itemWithTag:ECWorkspace].title isEqual:@"Workspace…"]) return 58;
+    // Re-enabling the parent restores neither opt-in history action.
     [status toggleReturn:pasteBack];
     if (ec_history_return_shortcuts() || calls != sends || captured != captures) return 56;
+    if (!eaclip_workspace_state(&state) || !(state.flags & ECWorkspaceReturn) ||
+        (state.flags & (ECWorkspaceNumbers | ECWorkspaceDouble)) ||
+        !ecWorkspaceMatches(ECWorkspaceDouble, state.flags)) return 61;
     ecStatus = nil;
+    if (eaclip_workspace_state(&state) || eaclip_workspace_action(ECWorkspaceReturn, 0)) return 59;
+    puts("Workspace mirrors the active Mac session and rejects stale shortcut changes.");
     return 0;
 }
 

@@ -215,7 +215,7 @@ fn settings_nav_order(id: &str) -> (usize, usize) {
 }
 
 fn home_page_label() -> &'static str {
-    if cfg!(all(windows, feature = "fusion")) { tr("工作台", "Workspace") } else { tr("首页", "Home") }
+    if cfg!(all(any(windows, target_os = "macos"), feature = "fusion")) { tr("工作台", "Workspace") } else { tr("首页", "Home") }
 }
 
 /// Search metadata for main window pages, so one search finds tools and settings.
@@ -375,6 +375,13 @@ fn settings_navigation_match_count<'a>(
 #[cfg(not(all(windows, feature = "fusion")))]
 fn settings_default_size(height: f32, min_width: f32, min_height: f32) -> (f32, f32) {
     (900.0_f32.max(min_width), height.max(640.0).max(min_height))
+}
+
+#[cfg(all(feature = "fusion", any(target_os = "macos", test)))]
+fn macos_workspace_size(sidebar: f32, min: gpui::Size<Pixels>, screen: Option<gpui::Size<Pixels>>) -> gpui::Size<Pixels> {
+    let preferred = size(px(sidebar + 900.), px(760.));
+    let limit = screen.map_or(preferred, |area| size(area.width - px(48.), area.height - px(100.)));
+    size(preferred.width.min(limit.width).max(min.width), preferred.height.min(limit.height).max(min.height))
 }
 
 /// Reserve 900 logical pixels for the gallery and tools regardless of language.
@@ -5985,7 +5992,13 @@ impl SettingsWindow {
             cliphost_core::window_place::overlay_work_area_from_point(0, 0),
             cx,
         );
-        #[cfg(not(all(windows, feature = "fusion")))]
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let bounds = {
+            let screen = cx.primary_display().map(|display| display.bounds().size);
+            let preferred = macos_workspace_size(SettingsGeometry::sidebar_width(s), min, screen);
+            Bounds::centered(None, preferred, cx)
+        };
+        #[cfg(not(all(any(windows, target_os = "macos"), feature = "fusion")))]
         let bounds = {
             let (width, height) = settings_default_size(s.height, s.min_width, s.min_height);
             Bounds::centered(None, size(px(width), px(height)), cx)
@@ -5998,7 +6011,9 @@ impl SettingsWindow {
                     // Native presentation handles focus after GPUI releases
                     // its borrow, without the framework's synthetic Alt key.
                     focus: false,
-                    show: !background_qa,
+                    show: !background_qa || (cfg!(all(target_os = "macos", debug_assertions, feature = "fusion"))
+                        && std::env::var("EACLIP_MAC_WORKSPACE_VISUAL").as_deref() == Ok("1")
+                        && page.as_deref() == Some(HOME_PAGE)),
                     window_min_size: Some(min),
                     ..Default::default()
                 },
@@ -8054,6 +8069,8 @@ impl Render for SettingsWindow {
             flow = flow.child(self.form.clone());
             let related = match self.active.as_str() {
                 "quickPaste" => Some(("trigger", tr("修改便捷粘贴快捷键与鼠标手势", "Change the quick paste shortcut and mouse gesture"))),
+                "global" if cfg!(all(target_os = "macos", feature = "fusion")) =>
+                    Some((HOME_PAGE, tr("工作台 · 本次快捷键与回贴", "Workspace · Session shortcuts and paste back"))),
                 "global" => Some((HOME_PAGE, if cfg!(all(windows, feature = "fusion")) {
                     tr("工作台 · 托盘与关闭", "Workspace · Tray & close")
                 } else { tr("首页 · 托盘与关闭", "Home · Tray & close") })),
@@ -8710,6 +8727,20 @@ mod tests {
         assert_eq!(settings_default_size(580.0, 560.0, 420.0), (900.0, 640.0));
         assert_eq!(settings_default_size(700.0, 560.0, 420.0), (900.0, 700.0));
         assert_eq!(settings_default_size(580.0, 960.0, 650.0), (960.0, 650.0));
+    }
+
+    #[test]
+    #[cfg(feature = "fusion")]
+    fn macos_workspace_allows_two_cards_and_fits_small_screens() {
+        let min = size(px(560.), px(420.));
+        for sidebar in [160., 217.] {
+            let large = macos_workspace_size(sidebar, min, Some(size(px(1440.), px(900.))));
+            assert_eq!(large, size(px(sidebar + 900.), px(760.)));
+            assert_eq!(macos_workspace_size(sidebar, min, None), large);
+            let small = macos_workspace_size(sidebar, min, Some(size(px(1024.), px(720.))));
+            assert_eq!(small, size(px(976.), px(620.)));
+            assert_eq!(macos_workspace_size(sidebar, min, Some(min)), min);
+        }
     }
 
     #[test]

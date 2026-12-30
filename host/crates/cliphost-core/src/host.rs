@@ -4947,7 +4947,20 @@ impl HostState {
             Some(raw) if raw.eq_ignore_ascii_case(crate::panel::ROOT_FOLDER_ID) => None,
             Some(raw) => self.resolve_optional_favor_parent(Some(raw))?,
         };
-        let favor = FavorRecord {
+        let favor = Self::new_favor_folder(name, parent);
+        let store = self.inner.lock().store.clone();
+        store.lock().insert_favor_checked_at(&favor, favor_insert_index_from_params(params)).map_err(|e| e.to_string())?;
+        if favor.parent_id.is_none() {
+            let favors = self.store().lock().list_favors().map_err(|e| e.to_string())?;
+            self.ensure_root_children_order(&favors);
+        }
+        self.emit_favorites_changed(&[favor.id.clone()], &[]);
+        // C# `HandleFavorFolderCreate` returns `BuildDetail`.
+        Ok(favor_to_detail(&favor))
+    }
+
+    fn new_favor_folder(name: String, parent: Option<String>) -> FavorRecord {
+        FavorRecord {
             storage_revision: None,
             id: Uuid::new_v4().simple().to_string(),
             parent_id: parent,
@@ -4968,16 +4981,7 @@ impl HostState {
             sub_index: 0,
             icon: String::new(),
             execute_param: String::new(),
-        };
-        let store = self.inner.lock().store.clone();
-        store.lock().insert_favor_checked_at(&favor, favor_insert_index_from_params(params)).map_err(|e| e.to_string())?;
-        if favor.parent_id.is_none() {
-            let favors = self.store().lock().list_favors().map_err(|e| e.to_string())?;
-            self.ensure_root_children_order(&favors);
         }
-        self.emit_favorites_changed(&[favor.id.clone()], &[]);
-        // C# `HandleFavorFolderCreate` returns `BuildDetail`.
-        Ok(favor_to_detail(&favor))
     }
 
     pub fn favor_add_paths(&self, params: &Value) -> Result<Value, String> {
@@ -6376,6 +6380,22 @@ impl HostState {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "parentId is required.".to_string())?;
+        self.commit_collect_to_folder(params, id, parent_raw, false)
+    }
+
+    /// The native dialog explicitly offers to create the first folder on Save.
+    /// Keep the bridge contract unchanged. The two rows share one transaction.
+    pub fn collect_commit_in_new_folder(&self, params: &Value, name: &str) -> Result<Value, String> {
+        let id = req_str(params, "draftId")?;
+        if name.trim().is_empty() {
+            return Err("A folder name is required.".into());
+        }
+        self.commit_collect_to_folder(params, id, name.trim(), true)
+    }
+
+    fn commit_collect_to_folder(
+        &self, params: &Value, id: String, destination: &str, create: bool,
+    ) -> Result<Value, String> {
         let insert_index = params
             .get("insertIndex")
             .or_else(|| params.get("InsertIndex"))
@@ -6415,13 +6435,26 @@ impl HostState {
                     .to_string(),
             );
         }
-        let parent = self.resolve_favor_folder(parent_raw)?;
-        item.parent_id = Some(parent.id);
         let store = self.inner.lock().store.clone();
-        store.lock().insert_favor_checked_at(&item, insert_index).map_err(|e| e.to_string())?;
+        let mut changed = vec![item.id.clone()];
+        if create {
+            let folder = Self::new_favor_folder(destination.to_owned(), None);
+            item.parent_id = Some(folder.id.clone());
+            changed.push(folder.id.clone());
+            store.lock().insert_favors_checked_at(&[folder, item], -1).map_err(|e| e.to_string())?;
+        } else {
+            item.parent_id = Some(self.resolve_favor_folder(destination)?.id);
+            store.lock().insert_favor_checked_at(&item, insert_index).map_err(|e| e.to_string())?;
+        }
         drafts.remove(&id);
         drop(drafts);
-        self.emit_favorites_changed(&[item.id.clone()], &[]);
+        if create {
+            let items = store.lock().list_favors();
+            if let Ok(items) = items {
+                self.ensure_root_children_order(&items);
+            }
+        }
+        self.emit_favorites_changed(&changed, &[]);
         Ok(json!({ "ok": true }))
     }
 
@@ -10656,7 +10689,17 @@ impl HostState {
         if main {
             self.request_main_route(route);
         } else {
-            self.inner.lock().ui.pending_nav.insert("clipboard", route.to_owned());
+            let mut inner = self.inner.lock();
+            // A confirmed direct launch owns this slot until GPUI consumes its draft.
+            #[cfg(target_os = "macos")]
+            if inner.ui.pending_nav.get("clipboard")
+                .and_then(|pending| pending.strip_prefix("/favorites/new?draftId="))
+                .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+            {
+                return;
+            }
+            inner.ui.pending_nav.insert("clipboard", route.to_owned());
+            drop(inner);
             self.request_show();
         }
     }
@@ -19638,6 +19681,39 @@ mod tests {
         assert_eq!(clustered, vec!["aaaa-subindex", "aaaa-subindex", "zzzz-subindex"]);
         let empty = host.favor_get_by_ids(&json!({ "ids": [] })).unwrap();
         assert_eq!(empty, json!([]));
+    }
+
+    #[test]
+    fn collect_draft_first_folder_and_favorite_commit_once_together() {
+        crate::clipboard::force_headless(true);
+        let dir = tempdir().unwrap();
+        let host = HostState::open(AppPaths::from_data_root(dir.path().join("data")), 29065).unwrap();
+        let mut item = FavorRecord::from_clip(&ClipRecord::new_text("draft", ""), None);
+        item.source_clip_id = None;
+        let id = host.register_collect_draft(item.clone());
+        let params = json!({"draftId":id, "title":"标题", "content":" 正文\n"});
+        assert!(host.collect_commit(&params).is_err());
+        assert!(host.collect_commit_in_new_folder(&params, "  ").is_err());
+        host.collect_discard(&params).unwrap();
+        assert!(host.collect_commit_in_new_folder(&params, "我的收藏").is_err());
+        assert!(host.store().lock().list_favors().unwrap().is_empty());
+
+        let draft = host.register_collect_draft(item.clone());
+        let save = json!({"draftId":draft, "title":"标题", "content":" 正文\n"});
+        host.collect_commit_in_new_folder(&save, "我的收藏").unwrap();
+        assert!(host.collect_commit_in_new_folder(&save, "我的收藏").is_err());
+        let duplicate = host.register_collect_draft(item.clone());
+        let conflict = json!({"draftId":duplicate});
+        assert!(host.collect_commit_in_new_folder(&conflict, "重复").is_err());
+        assert!(host.collect_get(&conflict).is_ok());
+        let rows = host.store().lock().list_favors().unwrap();
+        assert_eq!(rows.len(), 2);
+        let folder = rows.iter().find(|r| r.is_folder).unwrap();
+        let saved = rows.iter().find(|r| !r.is_folder).unwrap();
+        assert_eq!(folder.name, "我的收藏");
+        assert_eq!(folder.children, vec![item.id]);
+        assert_eq!(saved.parent_id.as_ref(), Some(&folder.id));
+        assert_eq!(saved.body_text.as_deref(), Some(" 正文\n"));
     }
 
     #[test]

@@ -136,7 +136,7 @@ use crate::{
 };
 
 const CLIPBOARD_SEARCH_DELAY: Duration = Duration::from_millis(70);
-const SETTINGS_ROUTE: &str = if cfg!(all(windows, feature = "fusion")) {
+const SETTINGS_ROUTE: &str = if cfg!(all(any(windows, target_os = "macos"), feature = "fusion")) {
     "/main/home"
 } else if cfg!(target_os = "macos") {
     "/main/settings/clip"
@@ -144,12 +144,26 @@ const SETTINGS_ROUTE: &str = if cfg!(all(windows, feature = "fusion")) {
     "/main/settings"
 };
 
+pub(crate) const SETTINGS_SECONDARY_ROUTE: &str = if cfg!(target_os = "macos") {
+    "/main/settings/clip"
+} else {
+    "/main/settings/trigger"
+};
+
+#[cfg(any(test, target_os = "macos"))]
+fn pending_text_draft(route: &str) -> Option<&str> {
+    let id = route.strip_prefix("/favorites/new?draftId=")?;
+    (id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then_some(id)
+}
+
 pub(crate) fn settings_tip(default: &'static str) -> &'static str {
     if cfg!(all(windows, feature = "fusion")) {
         tr(
             "主窗口与设置 · 右键打开动作与触发",
             "Home and settings · Right-click for shortcuts and triggers",
         )
+    } else if cfg!(all(target_os = "macos", feature = "fusion")) {
+        tr("工作台与设置 · 右键打开剪贴板设置", "Workspace and settings · Right-click for clipboard settings")
     } else {
         default
     }
@@ -1424,10 +1438,29 @@ impl ClipboardPreview {
         self.refresh_clipboard_colors(cx);
     }
 
+    fn favorite_navigation_busy(&self, cx: &gpui::App) -> bool {
+        self.phrases.draft.is_some()
+            || self.favorites.as_ref().is_some_and(|favorites| favorites.read(cx).blocks_external_navigation())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn macos_accepts_collect_draft(&self, cx: &gpui::App) -> bool {
+        !self.exit_pending && !self.favorite_navigation_busy(cx)
+    }
+
     fn set_clipboard_route(&mut self, route: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(host) = self.model.host() else {
             return;
         };
+        #[cfg(target_os = "macos")]
+        if self.favorites_active && self.favorite_navigation_busy(cx) {
+            // Caption buttons are siblings of the modal, outside its input guard.
+            host.show_host_toast(
+                tr("请先完成或取消当前收藏操作。", "Finish or cancel the current favorite first."),
+                "warning", None, Some(3200), None,
+            );
+            return;
+        }
         if self.phrases.draft.is_some() {
             self.close_phrase_draft(window, cx);
             if self.phrases.draft.is_some() { return; }
@@ -2882,11 +2915,11 @@ impl ClipboardPreview {
                         if let Some(route) = host.take_pending_nav("clipboard") {
                             // Decide before a route can close a phrase draft, detach the
                             // favorites sidebar or replace a dialog's input controls.
-                            if this.phrases.draft.is_some()
-                                || this.favorites.as_ref().is_some_and(|favorites| {
-                                    favorites.read(cx).blocks_external_navigation()
-                                })
-                            {
+                            if this.favorite_navigation_busy(cx) {
+                                #[cfg(target_os = "macos")]
+                                if let Some(id) = pending_text_draft(&route) {
+                                    let _ = host.collect_discard(&json!({"draftId": id}));
+                                }
                                 host.show_host_toast(
                                     tr(
                                         "收藏操作尚未完成。已保留当前内容，请处理后重试。",
@@ -7646,10 +7679,10 @@ impl Render for ClipboardPreview {
                 self.tool_button("settings", "gear", color(&t.text_muted), false, t)
                     .tooltip(preference_tooltip(settings_tip(tr("设置", "Settings")).into(), t.clone()))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .when(cfg!(all(windows, feature = "fusion")), |button| button
+                    .when(cfg!(all(any(windows, target_os = "macos"), feature = "fusion")), |button| button
                         .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            this.open_settings_route("/main/settings/trigger", cx);
+                            this.open_settings_route(SETTINGS_SECONDARY_ROUTE, cx);
                         })))
                     .on_click(cx.listener(|this, _, _, cx| this.open_settings_route(SETTINGS_ROUTE, cx))),
             );
@@ -8230,6 +8263,22 @@ fn click_selection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_workspace_entry_and_pending_favorite_routes_are_unambiguous() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let route = format!("/favorites/new?draftId={id}");
+        assert_eq!(pending_text_draft(&route), Some(id));
+        for invalid in [format!("{route}&extra=1"), format!("{route}#next"),
+            route.replace("new", "edit"), route.replace(id, "abc"), route.replace(id, &"x".repeat(32))] {
+            assert_eq!(pending_text_draft(&invalid), None);
+        }
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        {
+            assert_eq!(SETTINGS_ROUTE, "/main/home");
+            assert_eq!(SETTINGS_SECONDARY_ROUTE, "/main/settings/clip");
+        }
+    }
 
     #[test]
     fn macos_list_edit_menu_requires_one_focused_unblocked_list() {

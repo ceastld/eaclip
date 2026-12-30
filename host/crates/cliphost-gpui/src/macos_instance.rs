@@ -1,6 +1,7 @@
 //! Finder uses AppKit's reopen callback. Direct executable launches can
-//! request the same presentation over a private Unix-domain socket. The
+//! request a presentation over a private Unix-domain socket. The
 //! library file lock alone decides ownership, including after a crash.
+use super::macos_activation::{Launch, MAX_FRAME};
 use cliphost_core::paths::AppPaths;
 use std::{
     ffi::OsStr,
@@ -31,11 +32,11 @@ unsafe extern "C" {
     fn ec_instance_parent_is_host() -> bool;
 }
 
-const SHOW: &[u8] = b"show\n";
 const ACK: u8 = 1;
 const WAIT_FOR_UI: Duration = Duration::from_secs(10);
 
-pub(crate) type Reopens = mpsc::Receiver<oneshot::Sender<()>>;
+type Reopen = (Launch, oneshot::Sender<()>);
+pub(crate) type Reopens = mpsc::Receiver<Reopen>;
 type Identity = (u64, u64);
 
 fn identity(m: &fs::Metadata) -> Identity {
@@ -123,7 +124,7 @@ impl Server {
         })
     }
 
-    pub(crate) async fn serve(self, requests: mpsc::Sender<oneshot::Sender<()>>) {
+    pub(crate) async fn serve(self, requests: mpsc::Sender<Reopen>) {
         let Self {
             listener,
             published: _published,
@@ -145,21 +146,26 @@ impl Server {
             if !unsafe { ec_instance_peer(peer.as_raw_fd()) } {
                 continue;
             }
+            // Require EOF after exactly one frame. A trailing byte disqualifies
+            // even a valid prefix, without allocating for untrusted lengths.
+            let mut body = Vec::new();
             let read = async {
-                let mut body = [0; SHOW.len()];
-                peer.read_exact(&mut body).await?;
-                Ok::<_, io::Error>(body.as_slice() == SHOW && peer.read(&mut [0]).await? == 0)
+                (&mut peer)
+                    .take(MAX_FRAME as u64 + 1)
+                    .read_to_end(&mut body)
+                    .await
             };
-            if !matches!(
-                timeout(Duration::from_millis(500), read).await,
-                Ok(Ok(true))
-            ) {
+            if !matches!(timeout(Duration::from_millis(500), read).await, Ok(Ok(_))) {
                 continue;
             }
-            // No argv forwarding. The UI confirms the existing show command
-            // after GPUI is ready, including a launch during initial startup.
+            let Some(launch) = Launch::decode(&body) else {
+                continue;
+            };
+            drop(body);
+            // Confirmation means the UI accepted this request, not that an
+            // unsaved draft has been committed.
             let (ack, shown) = oneshot::channel();
-            if requests.try_send(ack).is_err() {
+            if requests.try_send((launch, ack)).is_err() {
                 if requests.is_closed() {
                     return;
                 }
@@ -172,7 +178,7 @@ impl Server {
     }
 }
 
-fn notify(path: &Path) -> io::Result<bool> {
+fn notify(path: &Path, launch: &Launch) -> io::Result<bool> {
     let id = socket_identity(path).ok_or(io::ErrorKind::NotFound)?;
     let mut peer = UnixStream::connect(path)?;
     if !unsafe { ec_instance_peer(peer.as_raw_fd()) } || socket_identity(path) != Some(id) {
@@ -180,8 +186,9 @@ fn notify(path: &Path) -> io::Result<bool> {
     }
     peer.set_write_timeout(Some(Duration::from_millis(500)))?;
     peer.set_read_timeout(Some(WAIT_FOR_UI + Duration::from_secs(1)))?;
-    peer.write_all(SHOW)?;
-    peer.shutdown(Shutdown::Write)?;
+    if peer.write_all(&launch.encode()).is_err() || peer.shutdown(Shutdown::Write).is_err() {
+        return Ok(false);
+    }
     let mut ack = [0];
     Ok(peer.read_exact(&mut ack).is_ok() && ack == [ACK])
 }
@@ -190,12 +197,16 @@ pub(crate) fn claim(
     paths: &AppPaths,
     interactive: bool,
     background: bool,
+    launch: &Launch,
 ) -> Result<(File, Option<Server>), String> {
+    if launch != &Launch::Clipboard && (!interactive || background) {
+        return Err("A foreground EaClip instance is required.".into());
+    }
     // A direct child of this executable can be a restart even without the
     // Windows-specific predecessor argument. Never wake its exiting parent.
     let replacement = interactive && unsafe { ec_instance_parent_is_host() };
     let dir = interactive.then(user_dir).flatten();
-    let (lock, server) = claim_in(paths, dir.as_deref(), background, replacement)?;
+    let (lock, server) = claim_in(paths, dir.as_deref(), background, replacement, launch)?;
     if interactive && server.is_none() {
         // Failure to publish never relaxes the library lock or blocks Finder.
         eprintln!("Direct launch notification unavailable. Use Finder to reopen EaClip.");
@@ -208,6 +219,7 @@ fn claim_in(
     dir: Option<&Path>,
     background: bool,
     replacement: bool,
+    launch: &Launch,
 ) -> Result<(File, Option<Server>), String> {
     let wait = if replacement {
         30
@@ -233,6 +245,9 @@ fn claim_in(
             Err(TryLockError::WouldBlock) => {}
         }
         if Instant::now() >= deadline {
+            if launch != &Launch::Clipboard {
+                return Err("Cannot contact the EaClip instance using this library.".into());
+            }
             return Err(format!(
                 "{} EaClip is already using this library",
                 super::EXISTING_INSTANCE_PREFIX
@@ -241,12 +256,17 @@ fn claim_in(
         if !replacement && !attempted {
             let lock = paths.data_root.join(".eaclip.lock").symlink_metadata().ok();
             if let Some(path) = lock.and_then(|lock| endpoint(dir?, &lock)) {
-                if let Ok(shown) = notify(&path) {
+                if let Ok(shown) = notify(&path, launch) {
                     if shown {
                         return Err(format!(
                             "{} EaClip window requested",
                             super::EXISTING_INSTANCE_PREFIX
                         ));
+                    }
+                    if launch != &Launch::Clipboard {
+                        // An older host, a busy editor or a lost ACK must
+                        // never cause a second draft on a replacement host.
+                        return Err("EaClip did not confirm the request. Check the open window before trying again.".into());
                     }
                     attempted = true; // Ambiguous delivery: retry the lock, never the request.
                 }

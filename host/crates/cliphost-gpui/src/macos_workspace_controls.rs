@@ -1,0 +1,171 @@
+//! The workspace and the menu bar share one session. Read only registrations
+//! and checkmarks here. A click goes through the corresponding menu handler.
+use super::*;
+
+#[repr(u32)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Control {
+    Keys = 1,
+    Quick = 2,
+    Return = 4,
+    Numbers = 8,
+    Double = 16,
+    Customize = 32,
+}
+
+// ECWorkspaceState in macos_status.m. Shortcuts are short UTF-8 labels, never
+// physical key codes or a substitute for a confirmed registration.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
+pub(super) struct Session {
+    flags: u32,
+    clipboard: [u8; 32],
+    capture: [u8; 32],
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn eaclip_workspace_state(out: *mut Session) -> bool;
+    fn eaclip_workspace_action(action: u32, expected: u32) -> bool;
+}
+
+impl Session {
+    #[cfg(target_os = "macos")]
+    pub(super) fn read() -> Option<Self> {
+        if cfg!(test) || cliphost_core::is_headless() || cliphost_core::NATIVE_ACCEPTANCE_BUILD {
+            return None;
+        }
+        let mut state = Self::default();
+        // The native implementation checks the main thread and installed menu.
+        unsafe { eaclip_workspace_state(&mut state) }.then_some(state)
+    }
+
+    fn on(self, control: Control) -> bool {
+        self.flags & control as u32 != 0
+    }
+
+    fn can_change(self, control: Control) -> bool {
+        !matches!(control, Control::Numbers | Control::Double) || self.on(Control::Return)
+    }
+
+    pub(super) fn shortcut(self, capture: bool) -> Option<String> {
+        if !self.on(Control::Keys) {
+            return None;
+        }
+        let bytes = if capture { self.capture } else { self.clipboard };
+        let end = bytes.iter().position(|&b| b == 0)?;
+        let s = std::str::from_utf8(&bytes[..end]).ok()?;
+        (!s.is_empty() && !s.chars().any(char::is_control)).then(|| s.to_owned())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl HomeSettingsPage {
+    pub(super) fn refresh_session(&mut self, cx: &mut Context<Self>) {
+        let session = Session::read();
+        if self.session != session {
+            self.session = session;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn change_session(&mut self, control: Control, cx: &mut Context<Self>) {
+        if self.leave_locked || !self.active {
+            return;
+        }
+        let requested = self.session.is_some_and(|session| {
+            session.can_change(control)
+                && unsafe { eaclip_workspace_action(control as u32, session.flags) }
+        });
+        self.message = (!requested).then(|| (true, tr(
+            "菜单栏状态已改变或不可用，请检查本次快捷键设置。",
+            "The menu bar changed or is unavailable. Check your session shortcuts.",
+        ).to_owned()));
+        self.refresh_session(cx);
+        cx.notify();
+    }
+
+    pub(super) fn home_actions(&self, t: &ThemeTokens, p: SettingsPalette, cx: &Context<Self>) -> Div {
+        div().flex().items_center().gap(px(8.)).flex_wrap()
+            .children([
+                (TEXT_ACTIONS_PAGE, tr("文本操作", "Text actions")),
+                ("quickPaste", tr("便捷粘贴设置", "Quick paste settings")),
+                (DEVICES_PAGE, tr("跨设备", "Devices")),
+            ].map(|(id, label)| {
+                self.button(SharedString::from(format!("home-page-{id}")), label, t, p)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.active && !this.leave_locked {
+                            cx.emit(HomeEvent::Open(id));
+                        }
+                    }))
+            }))
+    }
+
+    pub(super) fn session_controls(&self, t: &ThemeTokens, p: SettingsPalette, cx: &Context<Self>) -> Div {
+        let s = &self.tokens.settings;
+        let available = self.session.is_some() && !self.leave_locked && self.active;
+        let state = self.session.unwrap_or_default();
+        let toggle = |id: &'static str, label: &'static str, control: Control| {
+            let enabled = available && state.can_change(control);
+            div().id(id).flex().min_w_0().items_center().gap(px(8.)).py(px(6.))
+                .text_size(px(13.)).text_color(color(&t.text))
+                .child(div().min_w_0().truncate().child(label))
+                .child(self.switch(state.on(control), t, p))
+                .when(!enabled, |d| d.opacity(0.5))
+                .when(enabled, |d| d.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.change_session(control, cx))))
+        };
+        let row = || widgets::row(false, false, s).flex_wrap().justify_between().gap_y(px(4.));
+        let shortcuts = row()
+            .child(toggle("home-session-keys", tr("全局快捷键", "Global shortcuts"), Control::Keys))
+            .child(self.button("home-session-customize", tr("自定义快捷键…", "Customize shortcuts…"), t, p)
+                .when(!available, |d| d.opacity(0.5).cursor_default())
+                .when(available, |d| d.on_click(cx.listener(|this, _, _, cx| {
+                    this.change_session(Control::Customize, cx);
+                }))));
+        let lists = row()
+            .child(toggle("home-session-quick", tr("便捷粘贴  ⌥`", "Quick paste  ⌥`"), Control::Quick))
+            .child(toggle("home-session-return", tr("列表回贴  ⌘↩", "Paste back  ⌘↩"), Control::Return));
+        let mut rows = vec![shortcuts.into_any_element(), lists.into_any_element()];
+        if state.on(Control::Return) {
+            rows.push(row()
+                .child(toggle("home-session-number", tr("按数字键回贴", "Paste with number keys"), Control::Numbers))
+                .child(toggle("home-session-double", tr("双击回贴", "Double-click to paste"), Control::Double))
+                .into_any_element());
+        }
+        widgets::section(tr("本次快捷键与回贴", "Session shortcuts and paste back"), s, t)
+            .child(widgets::card(rows, s, p))
+            .child(widgets::note(tr(
+                "开关仅本次运行有效。便捷粘贴和列表回贴需要辅助功能权限，请先在目标应用中定位光标。",
+                "Switches reset on quit. Quick paste and paste back require Accessibility access. Place the cursor in the destination app first.",
+            ), p))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_workspace_shortcuts_need_a_registration_and_paste_back_opt_in() {
+        assert_eq!(std::mem::size_of::<Session>(), 68);
+        let mut s = Session::default();
+        let keys = "⌥⌘S".as_bytes();
+        s.capture[..keys.len()].copy_from_slice(keys);
+        assert_eq!(s.shortcut(true), None);
+        assert!(s.can_change(Control::Customize));
+        assert!(s.can_change(Control::Quick));
+        assert!(!s.can_change(Control::Numbers));
+        assert!(!s.can_change(Control::Double));
+        s.flags = Control::Keys as u32 | Control::Return as u32;
+        assert!(s.can_change(Control::Numbers));
+        assert!(s.can_change(Control::Double));
+        assert_eq!(s.shortcut(true).as_deref(), Some("⌥⌘S"));
+        assert_eq!(s.shortcut(false), None);
+        s.clipboard = [b'V'; 32];
+        assert_eq!(s.shortcut(false), None);
+        s.clipboard[4] = 0;
+        s.clipboard[0] = 0xff;
+        assert_eq!(s.shortcut(false), None);
+    }
+}

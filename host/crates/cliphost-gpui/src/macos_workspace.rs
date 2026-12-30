@@ -1,0 +1,91 @@
+//! The Mac workspace dispatches the same typed actions as the application menu.
+//! Only interactive sessions install those handlers in macos_capture_menu.
+use cliphost_core::i18n::tr;
+use gpui::{Action, App};
+
+macro_rules! workspace_actions {
+    ($($id:literal => $action:ident),+ $(,)?) => {
+        gpui::actions!(eaclip, [$($action),+]);
+
+        fn resolve(id: &str) -> Option<&'static dyn Action> {
+            match id {
+                $($id => Some(&$action),)+
+                _ => None,
+            }
+        }
+    };
+}
+
+workspace_actions! {
+    "capture" => CaptureRegion,
+    "fullscreen" => CopyMainDisplay,
+    "all-screens" => CaptureDesktop,
+    "ocr" => CopyRegionText,
+    "record" => StartRecording,
+    "pin" => PinClipboard,
+    "shot-gallery" => ShowGallery,
+    "shot-pins" => ManagePins,
+    "shot-tools" => ComposeImages,
+    "shot-capture" => SavePreferences,
+    "quick-copy" => QuickCopy,
+    "copy-region" => CopyRegion,
+    "pin-region" => PinRegion,
+    "quick-save" => QuickSaveRegion,
+    "edit-clipboard" => AnnotateClipboard,
+    "edit-file" => AnnotateFile,
+    "image-adjust" => AdjustImage,
+    "images-pdf" => ImagesToPdf,
+}
+
+/// Called on the GPUI thread. The menu owns permission prompts, capture busy
+/// state, clipboard guards and error reporting. ScreenCaptureKit excludes this
+/// process, so the workspace can stay in place even if the user cancels.
+pub fn invoke(id: &str, cx: &mut App) -> Result<(), &'static str> {
+    let action = resolve(id).ok_or_else(|| tr("不支持此操作。", "Unsupported action."))?;
+    if !cx.is_action_available(action) {
+        return Err(tr(
+            "当前会话无法使用此操作。",
+            "This action is unavailable in this session.",
+        ));
+    }
+    // dispatch_action borrows the active window. Return the current click's
+    // window to GPUI before dispatching or the action would be dropped.
+    cx.defer(move |cx| cx.dispatch_action(action));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_workspace_resolves_only_explicit_menu_actions() {
+        let expected: &[(&str, &dyn Action)] = &[
+            ("capture", &CaptureRegion),
+            ("fullscreen", &CopyMainDisplay),
+            ("all-screens", &CaptureDesktop),
+            ("ocr", &CopyRegionText),
+            ("record", &StartRecording),
+            ("pin", &PinClipboard),
+            ("shot-gallery", &ShowGallery),
+            ("shot-pins", &ManagePins),
+            ("shot-tools", &ComposeImages),
+            ("shot-capture", &SavePreferences),
+            ("quick-copy", &QuickCopy),
+            ("copy-region", &CopyRegion),
+            ("pin-region", &PinRegion),
+            ("quick-save", &QuickSaveRegion),
+            ("edit-clipboard", &AnnotateClipboard),
+            ("edit-file", &AnnotateFile),
+            ("image-adjust", &AdjustImage),
+            ("images-pdf", &ImagesToPdf),
+        ];
+        for &(id, action) in expected {
+            assert!(resolve(id).unwrap().partial_eq(action), "{id}");
+        }
+        // Paste needs a physical Option gesture and a captured external target.
+        for id in ["quick-paste", "paste", "quit", "capture ", ""] {
+            assert!(resolve(id).is_none(), "{id}");
+        }
+    }
+}

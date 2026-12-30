@@ -1843,7 +1843,14 @@ impl NativeFavoritesView {
     /// finish on workers, but no old search/dialog/menu can reappear afterward.
     pub fn suspend(&mut self, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
-        { self.drag_ui.history_handoff = None; }
+        {
+            self.drag_ui.history_handoff = None;
+            if !self.busy {
+                if let Some(Dialog::Collect { draft_id, .. }) = &self.dialog {
+                    let _ = self.host.collect_discard(&json!({"draftId": draft_id}));
+                }
+            }
+        }
         self.cancel_content_drag(cx);
         self.save_view_memory(cx);
         self.active = false;
@@ -2773,6 +2780,10 @@ impl NativeFavoritesView {
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if !this.dialog_load.finish(generation, this.dialog_generation) || !this.active {
+                    #[cfg(target_os = "macos")]
+                    if let Ok((id, _)) = &result {
+                        let _ = this.host.collect_discard(&json!({"draftId": id}));
+                    }
                     return;
                 }
                 match result {
@@ -2898,15 +2909,21 @@ impl NativeFavoritesView {
             Some(Dialog::Collect {
                 draft_id,
                 parent_id,
-                ..
+                folders,
             }) => {
+                let new_folder = folders.is_empty().then(|| tr("我的收藏", "My Favorites"));
                 let (draft_id, parent_id, content) = (
                     draft_id.clone(),
                     parent_id.clone(),
                     self.body.read(cx).text().to_string(),
                 );
                 Box::new(move |host| {
-                    host.collect_commit(&json!({"draftId":draft_id,"parentId":parent_id,"title":name,"content":content,"insertIndex":0}))
+                    let save = json!({"draftId": draft_id, "parentId": parent_id,
+                        "title": name, "content": content, "insertIndex": 0});
+                    match new_folder {
+                        Some(folder) => host.collect_commit_in_new_folder(&save, folder),
+                        None => host.collect_commit(&save),
+                    }
                 })
             }
             Some(Dialog::Delete { id, .. }) => {
@@ -4432,7 +4449,7 @@ impl NativeFavoritesView {
                     .when(cfg!(feature = "fusion"), |button| button
                         .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            this.host.show_web_route("/main/settings/trigger");
+                            this.host.show_web_route(crate::view::SETTINGS_SECONDARY_ROUTE);
                         })))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(FavoritesEvent::OpenSettings))),
             )
@@ -4524,6 +4541,14 @@ impl NativeFavoritesView {
             } => {
                 card = card.child(self.name.clone()).child(self.body.clone());
                 let mut picker = div().flex().flex_wrap().gap_1();
+                if folders.is_empty() {
+                    picker = picker.child(
+                        div().text_size(px(12.0)).text_color(color(&t.text_muted)).child(tr(
+                            "保存时将新建「我的收藏」文件夹。",
+                            "Saving will create the My Favorites folder.",
+                        )),
+                    );
+                }
                 for (index, (id, title)) in folders.iter().enumerate() {
                     let id = id.clone();
                     picker = picker.child(
@@ -4546,7 +4571,13 @@ impl NativeFavoritesView {
                             })),
                     );
                 }
-                card = card.child(picker);
+                card = card.child(
+                    div()
+                        .id("collect-folder-picker")
+                        .max_h(px(96.0))
+                        .overflow_y_scroll()
+                        .child(picker),
+                );
             }
             Dialog::Delete { descendants, .. } => {
                 card = card.child(rsx! {
@@ -4615,6 +4646,8 @@ impl NativeFavoritesView {
                             tr("处理中…", "Working…")
                         } else if matches!(dialog, Dialog::Delete { .. }) {
                             tr("删除", "Delete")
+                        } else if matches!(dialog, Dialog::Collect { folders, .. } if folders.is_empty()) {
+                            tr("新建并保存", "Create and Save")
                         } else {
                             tr("保存", "Save")
                         })

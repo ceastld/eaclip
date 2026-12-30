@@ -59,6 +59,8 @@ mod sensitive_text;
 pub mod macos_language;
 #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
 pub mod macos_quick;
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+pub mod macos_workspace;
 #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
 pub mod macos_return;
 #[cfg(any(target_os = "macos", test))]
