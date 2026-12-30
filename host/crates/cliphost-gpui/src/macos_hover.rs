@@ -29,6 +29,7 @@ enum Action {
     Copy,
     Pin,
     Annotate,
+    OpenLink,
 }
 
 impl Row {
@@ -46,6 +47,16 @@ impl Row {
         actions
     }
 
+    fn link_body(&self, text: &str, count: usize) -> bool {
+        !self.image
+            && !self.rich
+            && self.files.is_none()
+            && count <= 2048
+            && text.chars().count() == count
+            && cliphost_core::macos_link::validated_url(text).is_some()
+            && !crate::sensitive_text::contains_sensitive_text(text)
+    }
+
     fn copy_request(&self) -> (&str, bool, bool) {
         (&self.id, self.favorite, self.image)
     }
@@ -53,6 +64,26 @@ impl Row {
     fn still_bound(&self, current: &Row, same_ticket: bool) -> bool {
         same_ticket && self == current
     }
+}
+
+// Only the display copy gets line breaks. Never offer navigation for a
+// clipped target. The address is already the ASCII serialization for AppKit.
+fn wrap_address(address: &str, width: f32, height: f32, advance: f32) -> Option<String> {
+    if width < 216. || !advance.is_finite() || advance <= 0. || !address.is_ascii() {
+        return None;
+    }
+    let columns = ((width - 4.) / advance.ceil()) as usize;
+    if columns == 0 || address.len().div_ceil(columns) > (height / 19.) as usize {
+        return None;
+    }
+    Some(
+        address
+            .as_bytes()
+            .chunks(columns)
+            .map(|chunk| std::str::from_utf8(chunk).expect("ASCII address"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
 /// List metadata only. Never stat, follow, or decode a file on pointer entry.
@@ -148,6 +179,7 @@ fn project(
             if !rich && length.unwrap_or_default() <= 36
                 && ![input.summary, input.display_text].iter().any(|s| {
                     s.contains(['\n', '\r']) || s.ends_with("...") || s.chars().nth(36).is_some()
+                        || cliphost_core::macos_link::validated_url(s).is_some()
                 })
             {
                 return None;
@@ -703,6 +735,7 @@ mod ui {
                                 Preview::Text(files.visible.to_string(), files.count as usize),
                                 None,
                                 None,
+                                None,
                             ));
                         }
                         let bytes = worker
@@ -721,10 +754,15 @@ mod ui {
                                 .and_then(|html| rich::RichPreview::project(&html, text, 2048)),
                             _ => None,
                         };
-                        Some((preview, Some(digest), styled))
+                        let link = match &preview {
+                            Preview::Text(text, count) if source.link_body(text, *count) => worker
+                                .macos_hover_link(&source.id, source.favorite, text, masked, &token),
+                            _ => None,
+                        };
+                        Some((preview, Some(digest), styled, link))
                     })
                     .await;
-                let Some((preview, digest, styled)) = preview else {
+                let Some((preview, digest, styled, link)) = preview else {
                     return;
                 };
                 let _ = cx.update(|window, cx| {
@@ -740,6 +778,8 @@ mod ui {
                                 row: key.clone(),
                                 page: page.clone(),
                                 digest,
+                                masked,
+                                link,
                             };
                             pending.anchor = window.mouse_position();
                             pending.card =
@@ -770,9 +810,19 @@ mod ui {
         row: Row,
         page: Page,
         digest: Option<blake3::Hash>,
+        masked: bool,
+        link: Option<cliphost_core::host::MacHoverLink>,
     }
 
     impl Source {
+        fn actions(&self, cx: &App) -> Vec<Action> {
+            let mut actions = self.page.actions(&self.row, cx);
+            if self.link.is_some() && self.masked == cx.try_global::<gpui::TextPaintMask>().is_some() {
+                actions.push(Action::OpenLink);
+            }
+            actions
+        }
+
         fn current(&self, action: Action, window: &Window, cx: &App) -> bool {
             available(window, cx)
                 && self.state.upgrade().is_some_and(|state| {
@@ -783,7 +833,7 @@ mod ui {
                     })
                 })
                 && self.page.current(&self.row, cx)
-                && self.page.actions(&self.row, cx).contains(&action)
+                && self.actions(cx).contains(&action)
                 && self.host.is_native_clipboard_action_current(&self.ticket)
         }
     }
@@ -850,8 +900,35 @@ mod ui {
             }
         }
 
-        fn actions(&self, cx: &App) -> Vec<Action> {
-            let mut actions = self.source.page.actions(&self.source.row, cx);
+        fn dimensions(window: &Window) -> (f32, f32) {
+            let width = (f32::from(window.viewport_size().width) - 32.).clamp(96., 440.);
+            let height = (f32::from(window.viewport_size().height) * 0.5 - 64.).clamp(20., 330.);
+            (width, height)
+        }
+
+        fn address_preview(&self, window: &Window, cx: &App) -> Option<String> {
+            let link = self.source.link.as_ref()?;
+            if self.source.masked != cx.try_global::<gpui::TextPaintMask>().is_some() {
+                return None;
+            }
+            let (width, height) = Self::dimensions(window);
+            let run = gpui::TextRun {
+                len: 1,
+                font: gpui::font("Menlo"),
+                color: color(&self.theme.text).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let line = window.text_system().shape_line("M".into(), px(13.), &[run], None);
+            wrap_address(link.address(), width, height, f32::from(line.width))
+        }
+
+        fn actions(&self, cx: &App, address_fits: bool) -> Vec<Action> {
+            let mut actions = self.source.actions(cx);
+            if !address_fits {
+                actions.retain(|action| *action != Action::OpenLink);
+            }
             // Pinning or editing an animation as a still would lose frames.
             if self
                 .image
@@ -868,9 +945,19 @@ mod ui {
                 return;
             };
             if self.busy
-                || !self.actions(cx).contains(&action)
+                || !self.actions(cx, self.address_preview(window, cx).is_some()).contains(&action)
                 || !self.source.current(action, window, cx)
             {
+                return;
+            }
+            if action == Action::OpenLink {
+                let link = self.source.link.take().expect("checked link action");
+                self.status = Some(if link.open(&self.source.host).is_ok() {
+                    tr("已打开网址", "URL opened")
+                } else {
+                    tr("无法打开网址", "Could not open URL")
+                });
+                cx.notify();
                 return;
             }
             self.busy = true;
@@ -951,6 +1038,7 @@ mod ui {
                         Action::Copy => tr("已复制", "Copied"),
                         Action::Pin => tr("已贴图", "Pinned"),
                         Action::Annotate => tr("已打开标注", "Editor opened"),
+                        Action::OpenLink => unreachable!("opened synchronously on click"),
                     });
                     cx.notify();
                 });
@@ -961,10 +1049,10 @@ mod ui {
 
     impl Render for Card {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let width = (f32::from(window.viewport_size().width) - 32.).clamp(96., 440.);
-            let height = (f32::from(window.viewport_size().height) * 0.5 - 64.).clamp(20., 330.);
+            let (width, height) = Self::dimensions(window);
             let t = &self.theme;
-            let actions = self.actions(cx);
+            let address = self.address_preview(window, cx);
+            let actions = self.actions(cx, address.is_some());
             let toolbar = div()
                 .w_full()
                 .flex()
@@ -992,6 +1080,7 @@ mod ui {
                         Action::Copy => ("hover-copy", tr("复制", "Copy")),
                         Action::Pin => ("hover-pin", tr("贴图", "Pin")),
                         Action::Annotate => ("hover-annotate", tr("标注", "Annotate")),
+                        Action::OpenLink => ("hover-open-link", tr("打开网址", "Open URL")),
                     };
                     let hover = color(&t.hover);
                     div()
@@ -1048,7 +1137,9 @@ mod ui {
                     .line_clamp((height / 19.) as usize)
                     .text_color(color(&t.text))
                     .overflow_hidden();
-                if let Some(styled) = &self.styled {
+                if let Some(address) = address {
+                    card.child(body.font_family("Menlo").whitespace_nowrap().child(address))
+                } else if let Some(styled) = &self.styled {
                     card.child(body.child(styled.styled(color(&t.surface).l < 0.5)))
                 } else {
                     card.child(body.child(self.text.clone()))
@@ -1090,6 +1181,52 @@ mod tests {
         row.image = false;
         assert_eq!(row.copy_request(), ("hovered", true, false));
         assert_eq!(row.actions(true, true, true), [Copy, Pin]);
+    }
+
+    #[test]
+    fn macos_hover_link_only_offers_the_entire_visible_plain_address() {
+        let url = "https://a.invalid/ok";
+        let candidate = |kind, body| {
+            project(
+                RowHoverInput {
+                    id: "item",
+                    kind,
+                    title: url,
+                    summary: body,
+                    display_text: body,
+                    file_paths: &[],
+                    im_rich_segments: &[],
+                },
+                RowHoverSource::History,
+                Some(20),
+                true,
+                0,
+                (0, 1, 2),
+            )
+        };
+        assert!(candidate("TextClipItem", "title only").is_none());
+        for kind in ["TextClipItem", "LinkClipItem"] {
+            let row = candidate(kind, url).unwrap();
+            assert!(row.link_body(url, url.len()));
+            assert!(!row.link_body(url, url.len() + 1));
+            let secret = "https://a.invalid/?token=test";
+            assert!(!row.link_body(secret, secret.len()));
+        }
+        for kind in ["ImageClipItem", "HtmlClipItem", "QQRichTextItem"] {
+            assert!(!candidate(kind, url).unwrap().link_body(url, url.len()));
+        }
+        let mut row = synthetic_row();
+        row.image = false;
+        row.files = FileList::new(1, &[url.into()]);
+        assert!(!row.link_body(url, url.len()));
+
+        let long = format!("{url}/{}", "a".repeat(32));
+        let visible = wrap_address(&long, 220., 38., 8.).unwrap();
+        assert_eq!(visible.lines().count(), 2);
+        assert_eq!(visible.replace('\n', ""), long);
+        assert!(wrap_address(&long, 220., 37., 8.).is_none());
+        assert!(wrap_address(url, 160., 100., 8.).is_none());
+        assert!(wrap_address(url, 220., 38., f32::NAN).is_none());
     }
 
     #[test]

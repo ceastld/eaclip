@@ -9,8 +9,10 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_clipboard.m");
         println!("cargo:rerun-if-changed=src/macos_clipboard_write.m");
         println!("cargo:rerun-if-changed=src/macos_clipboard_target.m");
+        println!("cargo:rerun-if-changed=src/macos_link.m");
         cc::Build::new()
             .files(["src/macos_clipboard.m", "src/macos_clipboard_write.m", "src/macos_clipboard_target.m"])
+            .file("src/macos_link.m")
             .flag("-fobjc-arc")
             .flag("-fblocks")
             .compile("eaclip_macos_clipboard");

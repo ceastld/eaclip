@@ -1,6 +1,9 @@
 //! 复制排版独立于原图选字；按识别行的几何分块判断段落，只替换同段续行的分隔符。
 use super::{HorizontalDirection, RecognizedText, RecognizedWord, TextGeometry};
-use crate::{annotation::Point, geometry::Rect, Result};
+use crate::{
+    geometry::{Point, Rect},
+    Result,
+};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 

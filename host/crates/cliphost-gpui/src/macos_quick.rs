@@ -13,6 +13,8 @@ struct DisplayRow<'a> {
     preview: &'a str,
     kind: &'static str,
     pinned: bool,
+    #[serde(rename = "canOpen")]
+    can_open: bool,
 }
 
 fn display_row<'a>(
@@ -49,6 +51,7 @@ fn display_row<'a>(
             preview: "",
             kind: "masked",
             pinned,
+            can_open: false,
         }
     } else {
         DisplayRow {
@@ -57,6 +60,12 @@ fn display_row<'a>(
             preview,
             kind,
             pinned,
+            // Only the entire visible body can authorize a click. Neither
+            // titles nor URLs inside rich content are navigation targets.
+            can_open: !truncated
+                && matches!(kind, "link" | "text")
+                && cliphost_core::macos_link::validated_url(preview).is_some()
+                && !crate::sensitive_text::contains_sensitive_text(preview),
         }
     })
 }
@@ -119,6 +128,7 @@ mod native {
     const ARM: u32 = 7;
     const DELETE: u32 = 8;
     const PIN: u32 = 9;
+    const OPEN_LINK: u32 = 10;
 
     unsafe extern "C" {
         fn ec_quick_install(
@@ -126,6 +136,7 @@ mod native {
             english: bool,
         );
         fn ec_quick_language(english: bool);
+        fn ec_quick_link_current(session: u64, index: u32, version: i64) -> bool;
         fn ec_quick_ready(
             session: u64,
             json: *const u8,
@@ -168,10 +179,15 @@ mod native {
         Arm,
         Delete,
         Pin,
+        OpenLink,
     }
 
     enum Output {
         List(Vec<u8>),
+        OpenLink {
+            index: usize,
+            received: Instant,
+        },
         Pin {
             bytes: Vec<u8>,
             index: usize,
@@ -263,6 +279,13 @@ mod native {
                 {
                     Action::Pin
                 }
+                (OPEN_LINK, None)
+                    if gesture.version == version
+                        && gesture.preview_current(index)
+                        && gesture.data.get().is_some_and(|s| visible_link(s, index)) =>
+                {
+                    Action::OpenLink
+                }
                 (DELETE, None) if gesture.data.get().is_some_and(|s| s.can_delete) => {
                     Action::Delete
                 }
@@ -334,7 +357,7 @@ mod native {
         Ok(json)
     }
 
-    fn visible_kind(session: &MacQuickSession, index: usize) -> Option<&'static str> {
+    fn visible_row(session: &MacQuickSession, index: usize) -> Option<DisplayRow<'_>> {
         let row = session.rows.get(index)?;
         display_row(
             &row.title,
@@ -345,7 +368,14 @@ mod native {
             row.truncated,
             session.mask_sensitive,
         )
-        .map(|display| display.kind)
+    }
+
+    fn visible_kind(session: &MacQuickSession, index: usize) -> Option<&'static str> {
+        visible_row(session, index).map(|row| row.kind)
+    }
+
+    fn visible_link(session: &MacQuickSession, index: usize) -> bool {
+        visible_row(session, index).is_some_and(|row| row.can_open)
     }
 
     fn visible_image(session: &MacQuickSession, index: usize) -> bool {
@@ -376,6 +406,13 @@ mod native {
             }
             Action::Arm => host.macos_quick_arm(data, work.index)?,
             Action::Delete => host.macos_quick_delete(data, work.index, work.received)?,
+            Action::OpenLink => {
+                host.macos_quick_check_link(data, work.index)?;
+                return Ok(Output::OpenLink {
+                    index: work.index,
+                    received: work.received,
+                });
+            }
             Action::Pin => {
                 // Reload the verified original. The AppKit thumbnail may be
                 // downscaled and is never used as the pinned content.
@@ -418,6 +455,18 @@ mod native {
             return;
         }
         let result = result.and_then(|output| {
+            if let Output::OpenLink { index, received } = output {
+                let data = g
+                    .data
+                    .get()
+                    .filter(|s| visible_link(s, index))
+                    .ok_or_else(|| tr("已无法打开此网址。", "This link is no longer available."))?;
+                if !unsafe { ec_quick_link_current(g.id, index as u32, g.version) } {
+                    return Err(tr("预览已失效，请重试。", "The preview expired. Try again.").into());
+                }
+                let body = host.macos_quick_claim_link(data, index, received)?;
+                return host.open_macos_link(&body);
+            }
             if let Output::Pin {
                 bytes,
                 index,
@@ -605,6 +654,37 @@ mod tests {
             display_row("Image", "", "password=abc123", "ImageClipItem", false, false, true).unwrap();
         assert_eq!(hidden.kind, "masked");
         assert!(hidden.title.is_empty() && hidden.preview.is_empty());
+    }
+
+    #[test]
+    fn macos_quick_links_require_a_complete_unmasked_http_body() {
+        let address = "https://example.org/path";
+        for (kind, body) in [("LinkClipItem", address), ("TextClipItem", "http://example.org/")] {
+            let row = display_row("caption", body, "Notes", kind, false, false, true).unwrap();
+            assert!(row.can_open);
+            let json: serde_json::Value =
+                serde_json::from_slice(&encode(&[row], 0, false, false).unwrap()).unwrap();
+            assert_eq!(json["items"][0]["canOpen"], true);
+            assert_eq!(json["items"][0]["preview"], body);
+        }
+        for (kind, text, source, truncated, mask) in [
+            ("LinkClipItem", address, "", true, false),
+            ("LinkClipItem", address, "password=abc123", false, true),
+            ("LinkClipItem", "https://a:b@example.org/", "", false, false),
+            ("TextClipItem", "https://example.org/?token=abc123", "", false, false),
+            ("TextClipItem", "https://example.org/\nsecond", "", false, false),
+            ("TextClipItem", "open https://example.org/", "", false, false),
+            ("LinkClipItem", "file:///private/file", "", false, false),
+            ("LinkClipItem", "javascript:alert(1)", "", false, false),
+            ("TextClipItem", "ordinary caption", "", false, false),
+            ("HtmlClipItem", address, "", false, false),
+            ("QQRichTextItem", address, "", false, false),
+            ("FileClipItem", address, "", false, false),
+            ("ImageClipItem", address, "", false, false),
+        ] {
+            let row = display_row(address, text, source, kind, false, truncated, mask).unwrap();
+            assert!(!row.can_open, "{kind}");
+        }
     }
 
     #[test]

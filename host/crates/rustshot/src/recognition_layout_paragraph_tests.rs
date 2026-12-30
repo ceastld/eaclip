@@ -139,7 +139,7 @@ fn evenly_spaced_short_lines_are_not_treated_as_wrapped_text() {
 
 #[test]
 fn sub_pixel_skew_from_detection_boxes_is_accepted_but_slant_is_not() {
-    use crate::annotation::Point;
+    use crate::geometry::Point;
     let rows = [
         ("第二段落用于检查段间距是否被识别为段落边界。截图中的网页正文通常行高", 26, 149, 844, 35),
         ("一点五倍到一点八倍，段间距更大，正文仍然需要合并成一段连续的文字。", 29, 186, 840, 31),

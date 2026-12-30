@@ -12,7 +12,8 @@ pub(crate) const MAX_BORDER_THICKNESS: f32 = 8.;
 const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
 const HALF_PIXEL_DIAGONAL: f64 = std::f64::consts::FRAC_1_SQRT_2;
 
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(windows, derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct SelectionFinishStyle {
     pub corner_enabled: bool,
     /// 关闭圆角仍保留最后档位；有效半径还会受选区短边限制。

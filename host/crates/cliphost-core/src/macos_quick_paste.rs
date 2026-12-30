@@ -101,6 +101,15 @@ struct Candidate {
     row: MacQuickRow,
     order: FifoCandidate,
     entry: macos_fifo::Entry,
+    #[cfg(target_os = "macos")]
+    storage_revision: Option<blake3::Hash>,
+}
+
+// Entry covers all serialized fields. The in-place document revision is
+// intentionally not serialized and never travels with the preview model.
+#[cfg(target_os = "macos")]
+fn storage_revision(item: &ClipRecord) -> Option<blake3::Hash> {
+    item.storage_revision.as_deref().map(|s| blake3::hash(s.as_bytes()))
 }
 
 // Read through the millisecond tie at each limit. Timestamps in the row
@@ -158,6 +167,8 @@ fn candidates(
                     row,
                     order: fifo_candidate(item),
                     entry: macos_fifo::Entry::new(item)?,
+                    #[cfg(target_os = "macos")]
+                    storage_revision: storage_revision(item),
                 });
             }
             rows.sort_by(|a, b| {
@@ -216,6 +227,7 @@ mod native {
         ticket: Arc<Ticket>,
         order: Vec<FifoCandidate>,
         entries: Vec<macos_fifo::Entry>,
+        storage_revisions: Vec<Option<blake3::Hash>>,
     }
 
     fn idle(inner: &HostInner) -> bool {
@@ -364,11 +376,13 @@ mod native {
                 ticket,
                 order: Vec::with_capacity(list.len()),
                 entries: Vec::with_capacity(list.len()),
+                storage_revisions: Vec::with_capacity(list.len()),
             };
             for item in list {
                 session.rows.push(item.row);
                 session.order.push(item.order);
                 session.entries.push(item.entry);
+                session.storage_revisions.push(item.storage_revision);
             }
             Ok(session)
         }
@@ -443,6 +457,38 @@ mod native {
                 return Err(RETIRED.get().into());
             }
             session.claim_pin(self, index, received, pasteboard_version)
+        }
+
+        /// Validate the clicked preview on the worker before handing it back
+        /// to AppKit. This action cannot consume or modify the clipboard.
+        pub fn macos_quick_check_link(
+            &self,
+            session: &MacQuickSession,
+            index: usize,
+        ) -> Result<(), String> {
+            self.require_external_effects("open a link from Quick Paste")?;
+            if self.keyboard_input_qa || session.ticket.claimed.load(Ordering::Acquire)
+                || pasteboard_version() != Some(session.ticket.version)
+            {
+                return Err(RETIRED.get().into());
+            }
+            let item = session.load_source(self, index)?;
+            session.link_body(index, &item)?;
+            session.check(self, index)
+        }
+
+        /// Final main-thread gate for an explicit Open click. Return only the
+        /// original URL shown by this chooser, never an arbitrary input URI.
+        pub fn macos_quick_claim_link(
+            &self,
+            session: &MacQuickSession,
+            index: usize,
+            received: Instant,
+        ) -> Result<String, String> {
+            if self.keyboard_input_qa {
+                return Err(RETIRED.get().into());
+            }
+            session.claim_link(self, index, received, pasteboard_version)
         }
 
         /// Pass None only for an explicit copy. A failed paste never falls
@@ -577,6 +623,59 @@ mod native {
                 return Err(RETIRED.get().into());
             }
             Ok(())
+        }
+
+        fn link_body(&self, index: usize, item: &ClipRecord) -> Result<&str, String> {
+            let row = self.rows.get(index).ok_or(RETIRED.get())?;
+            if row.truncated
+                || self.order.get(index).is_none_or(|entry| entry.id != item.id)
+                || self.storage_revisions.get(index) != Some(&storage_revision(item))
+                || !matches!(item.kind, ClipKind::TextClipItem | ClipKind::LinkClipItem)
+                || row.kind != item.kind.as_str()
+                || item.body_text.as_deref() != Some(row.preview.as_str())
+                || crate::macos_link::validated_url(&row.preview).is_none()
+            {
+                return Err(CHANGED.get().into());
+            }
+            Ok(&row.preview)
+        }
+
+        fn claim_link(
+            &self,
+            host: &HostState,
+            index: usize,
+            received: Instant,
+            board: impl Fn() -> Option<i64>,
+        ) -> Result<String, String> {
+            let fresh = || received.elapsed() < Duration::from_secs(5)
+                && !self.ticket.claimed.load(Ordering::Acquire);
+            if !fresh() || board() != Some(self.ticket.version) {
+                return Err(RETIRED.get().into());
+            }
+            let store = {
+                let inner = host.inner.try_lock().ok_or(BUSY.get())?;
+                if inner.macos_isolated_core || !self.valid(&inner, index) {
+                    return Err(RETIRED.get().into());
+                }
+                inner.store.clone()
+            };
+            // A queued main-thread callback may outlive the row that the
+            // worker inspected. Fail closed if a writer owns the database.
+            let db = store.try_lock().ok_or(BUSY.get())?;
+            let item = db.get_clip(&self.order[index].id).map_err(|_| CHANGED.get())?;
+            let body = self.link_body(index, &item)?;
+            self.entries[index].check(&item).map_err(|_| CHANGED.get())?;
+            if board() != Some(self.ticket.version) {
+                return Err(RETIRED.get().into());
+            }
+            let inner = host.inner.try_lock().ok_or(BUSY.get())?;
+            if !fresh() || !Arc::ptr_eq(&store, &inner.store) || inner.macos_isolated_core
+                || !self.valid(&inner, index)
+                || self.ticket.claimed.swap(true, Ordering::AcqRel)
+            {
+                return Err(RETIRED.get().into());
+            }
+            Ok(body.to_owned())
         }
 
         fn html(&self, host: &HostState, index: usize, board: impl Fn() -> Option<i64>) -> Option<String> {
@@ -996,6 +1095,73 @@ mod native {
             let cancelled = open(&host, VERSION);
             cancelled.ticket.cancelled.store(true, Ordering::Release);
             assert!(cancelled.claim_pin(&host, index, now, board).is_err());
+        }
+
+        #[test]
+        fn macos_quick_link_claim_requires_the_same_record_version_and_policy_once() {
+            let (_root, host) = fixture();
+            let address = "https://example.org/path";
+            let mut item = ClipRecord::new_text(address, "fixture");
+            item.kind = ClipKind::LinkClipItem;
+            host.store().lock().insert_clip(&item, true).unwrap();
+            let session = open(&host, VERSION);
+            let now = Instant::now();
+            let board = || Some(VERSION);
+            let claim = || session.claim_link(&host, 0, now, board);
+            assert!(host.macos_quick_check_link(&session, 0).is_err());
+            assert!(host.macos_quick_claim_link(&session, 0, now).is_err());
+            assert!(session.claim_link(&host, 1, now, board).is_err());
+            assert!(session.claim_link(&host, 0, now, || Some(VERSION + (1_i64 << 32))).is_err());
+            assert!(session.claim_link(&host, 0, now - Duration::from_secs(6), board).is_err());
+            {
+                let store = host.store();
+                let _busy = store.lock();
+                assert!(claim().is_err());
+            }
+            let mask = host.inner.lock().config.mask_sensitive_text;
+            host.inner.lock().config.mask_sensitive_text = !mask;
+            assert!(claim().is_err());
+            host.inner.lock().config.mask_sensitive_text = mask;
+            let mut edited = host.store().lock().get_clip(&item.id).unwrap();
+            edited.body_text = Some("https://example.org/changed".into());
+            host.store().lock().save_clip(&edited).unwrap();
+            assert!(claim().is_err());
+            let replaced = open(&host, VERSION);
+            let current = open(&host, VERSION);
+            assert!(replaced.claim_link(&host, 0, now, board).is_err());
+            // The fake gate only returns a string. No external opener or
+            // clipboard writer is called, including on the successful path.
+            assert_eq!(current.claim_link(&host, 0, now, board).unwrap(), "https://example.org/changed");
+            assert!(current.claim_link(&host, 0, now, board).is_err());
+            assert!(current.claim(&host, 0, false).is_err());
+            let cancelled = open(&host, VERSION);
+            cancelled.ticket.cancelled.store(true, Ordering::Release);
+            assert!(cancelled.claim_link(&host, 0, now, board).is_err());
+        }
+
+        #[test]
+        fn macos_quick_link_rejects_hidden_truncated_or_substituted_targets() {
+            let (_root, host) = fixture();
+            let address = "https://example.org/path";
+            let mut item = ClipRecord::new_text(address, "fixture");
+            item.kind = ClipKind::TextClipItem;
+            host.store().lock().insert_clip(&item, true).unwrap();
+            let mut session = open(&host, VERSION);
+            let mut item = host.store().lock().get_clip(&item.id).unwrap();
+            assert_eq!(session.link_body(0, &item).unwrap(), address);
+            let original = item.storage_revision.replace("different revision".into());
+            assert!(session.link_body(0, &item).is_err());
+            item.storage_revision = original;
+            session.rows[0].truncated = true;
+            assert!(session.link_body(0, &item).is_err());
+            session.rows[0].truncated = false;
+            session.rows[0].preview = "https://other.example.org/".into();
+            assert!(session.link_body(0, &item).is_err());
+            session.rows[0].preview = address.into();
+            item.kind = ClipKind::HtmlClipItem;
+            assert!(session.link_body(0, &item).is_err());
+            host.inner.lock().deferred_hidden.lock().insert(item.id.clone());
+            assert!(session.claim_link(&host, 0, Instant::now(), || Some(VERSION)).is_err());
         }
 
         #[test]

@@ -14,6 +14,8 @@ mod pin_color_display;
 mod ocr_sensitive_formats;
 #[cfg(any(target_os = "macos", all(windows, test)))]
 mod macos_pin_ocr;
+#[cfg(any(target_os = "macos", all(windows, test)))]
+mod macos_pin_paragraph;
 
 #[cfg(any(windows, target_os = "macos"))]
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -35,6 +37,11 @@ mod region_stitch;
 mod seam_alignment;
 #[cfg(any(windows, target_os = "macos"))]
 mod selection_size;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)] // The Windows editor also uses the preset store and preview overlays.
+mod selection_finish;
+#[cfg(any(target_os = "macos", all(windows, test)))]
+mod macos_finish;
 #[cfg(any(windows, target_os = "macos"))]
 mod shape_draft;
 #[cfg(any(windows, target_os = "macos"))]

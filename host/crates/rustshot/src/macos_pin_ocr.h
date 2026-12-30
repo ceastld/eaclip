@@ -8,6 +8,7 @@ enum { RSMaxFindHits = 512, RSMaxFindBoxes = 4096, RSMaxFindQuery = 256 };
 @class RSPinHits;
 @interface RSPinReading : NSObject
 @property(nonatomic, readonly) NSString *selectedText;
+@property(nonatomic, readonly) NSString *selectedParagraphs;
 @property(nonatomic, readonly) BOOL reviewing;
 @property(nonatomic, readonly) BOOL canReview;
 @property(nonatomic, readonly) BOOL incomplete;
@@ -43,6 +44,10 @@ enum { RSMaxFindHits = 512, RSMaxFindBoxes = 4096, RSMaxFindQuery = 256 };
 @end
 
 extern RSPinReading *rsPinRead(CGImageRef image, VNRecognizeTextRequest *request);
+// Decisions only, indexed by the original NSString. These must never
+// replace Vision's selection, find or sensitive-data coordinates.
+extern NSData *rsParagraphPlan(VNRecognizeTextRequest *request, NSString *text, CGSize pixels);
+extern NSString *rsParagraphCopy(NSString *text, NSData *plan, NSRange range);
 // The screenshot editor needs only measured candidate boxes. Retain neither
 // OCR text nor character geometry while the user reviews them.
 extern RSPinReading *rsReadSensitive(CGImageRef image, VNRecognizeTextRequest *request);

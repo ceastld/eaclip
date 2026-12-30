@@ -6,7 +6,7 @@
 #include <string.h>
 
 static const CGFloat rowHeight = 40, rowsTop = 50;
-static const NSInteger pinHit = -3, closeHit = -2, noHit = -1;
+static const NSInteger linkHit = -4, pinHit = -3, closeHit = -2, noHit = -1;
 
 @interface ECQuickPanel : NSPanel
 @end
@@ -22,6 +22,7 @@ static const NSInteger pinHit = -3, closeHit = -2, noHit = -1;
 @property(nonatomic, copy) NSArray<NSDictionary *> *items;
 @property(nonatomic) BOOL english, paste, canArm, canDelete, closeHovered;
 @property(nonatomic) BOOL pinHovered;
+@property(nonatomic) BOOL linkPainted, staleLink;
 @property(nonatomic) NSInteger selected, first, visibleRows, pressed;
 @property(nonatomic) NSPoint hoverAnchor;
 @property(nonatomic) CGFloat scrollRemainder;
@@ -57,6 +58,20 @@ static BOOL validString(NSString *text, NSUInteger limit) {
     return YES;
 }
 
+// The host validates the original and owns all navigation. Only allow the
+// button on the corresponding unmasked text row, never a title or HTML.
+static BOOL linkRow(NSDictionary *item) {
+    if (![item[@"kind"] isEqual:@"link"] && ![item[@"kind"] isEqual:@"text"]) return NO;
+    NSString *body = item[@"preview"];
+    if (!body.length || [body lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 2048 ||
+        [body rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound)
+        return NO;
+    NSURLComponents *url = [NSURLComponents componentsWithString:body];
+    NSString *scheme = url.scheme.lowercaseString;
+    return ([scheme isEqual:@"https"] || [scheme isEqual:@"http"]) &&
+        url.host.length && !url.user && !url.password;
+}
+
 static NSDictionary *readModel(const uint8_t *json, size_t len) {
     if (!json || !len || len > 8 * 1024 * 1024) return nil;
     NSData *bytes = [NSData dataWithBytes:json length:len];
@@ -76,6 +91,7 @@ static NSDictionary *readModel(const uint8_t *json, size_t len) {
             !validString(item[@"title"], 200) || !validString(item[@"preview"], 4096) ||
             ![item[@"kind"] isKindOfClass:NSString.class] || ![types containsObject:item[@"kind"]])
             return nil;
+        if (item[@"canOpen"] && !isFlag(item[@"canOpen"])) return nil;
         if ([item[@"kind"] isEqual:@"masked"] &&
             ([item[@"title"] length] || [item[@"preview"] length])) return nil;
         if ([item[@"kind"] isEqual:@"queue"] &&
@@ -271,6 +287,7 @@ static NSString *kindSymbol(NSString *type) {
 }
 - (NSInteger)hit:(NSPoint)point {
     if (NSPointInRect(point, self.closeRect)) return closeHit;
+    if (_linkPainted && NSPointInRect(point, self.pinRect)) return linkHit;
     if (self.canPin && NSPointInRect(point, self.pinRect)) return pinHit;
     NSInteger slot = (NSInteger)floor((point.y - rowsTop) / rowHeight);
     NSInteger index = _first + slot;
@@ -282,6 +299,8 @@ static NSString *kindSymbol(NSString *type) {
 - (void)selectRow:(NSInteger)index {
     if (index == _selected) return;
     _selected = index;
+    if (_linkPainted) _staleLink = YES;
+    _linkPainted = NO;
     _pinHovered = NO;
     _first = MAX(0, MAX(index - _visibleRows + 1, MIN(_first, index)));
     _pressed = noHit;
@@ -335,8 +354,9 @@ static NSString *kindSymbol(NSString *type) {
     if (hypot(point.x - _hoverAnchor.x, point.y - _hoverAnchor.y) < 3) return;
     _hoverAnchor = point;
     NSInteger hit = [self hit:point];
-    if (_closeHovered != (hit == closeHit) || _pinHovered != (hit == pinHit)) {
-        _pinHovered = hit == pinHit;
+    BOOL actionHovered = hit == pinHit || hit == linkHit;
+    if (_closeHovered != (hit == closeHit) || _pinHovered != actionHovered) {
+        _pinHovered = actionHovered;
         _closeHovered = hit == closeHit;
         self.needsDisplay = YES;
     }
@@ -381,11 +401,19 @@ static NSString *kindSymbol(NSString *type) {
     [self wheel:event.scrollingDeltaY precise:event.hasPreciseScrollingDeltas point:[self eventPoint:event]];
 }
 - (void)pressAt:(NSPoint)point {
+    if (_staleLink && NSPointInRect(point, self.pinRect)) {
+        // The visible button still belongs to a previous row. A click in
+        // this gap must neither navigate nor turn into a paste on key-up.
+        _pressed = noHit;
+        [self emit:ECQuickPanelCancel];
+        return;
+    }
     _pressed = [self hit:point];
     // Resolve on mouse down so a subsequent Option-up cannot paste instead.
-    if (_pressed == pinHit) {
+    if (_pressed == pinHit || _pressed == linkHit) {
+        uint32_t action = _pressed == linkHit ? ECQuickPanelOpenLink : ECQuickPanelPin;
         _pressed = noHit;
-        [self emit:ECQuickPanelPin];
+        [self emit:action];
     }
 }
 - (void)mouseDown:(NSEvent *)event { [self pressAt:[self eventPoint:event]]; }
@@ -431,7 +459,23 @@ static NSString *kindSymbol(NSString *type) {
                            NSColor.systemOrangeColor);
 }
 
-- (void)drawPreview:(NSRect)area {
+- (NSAttributedString *)linkFitting:(NSRect)area {
+    NSDictionary *item = _items[_selected];
+    if (![item[@"canOpen"] boolValue] || !linkRow(item)) return nil;
+    NSRect inside = NSInsetRect(area, 14, 12);
+    NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
+    style.lineBreakMode = NSLineBreakByCharWrapping;
+    style.baseWritingDirection = NSWritingDirectionLeftToRight;
+    style.lineSpacing = 3;
+    NSAttributedString *link = [[NSAttributedString alloc] initWithString:item[@"preview"]
+        attributes:@{NSFontAttributeName:[NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightRegular],
+                     NSForegroundColorAttributeName:NSColor.labelColor, NSParagraphStyleAttributeName:style}];
+    NSRect used = [link boundingRectWithSize:NSMakeSize(NSWidth(inside), CGFLOAT_MAX)
+        options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading context:nil];
+    return ceil(NSHeight(used)) <= NSHeight(inside) && ceil(NSWidth(used)) <= NSWidth(inside) ? link : nil;
+}
+
+- (void)drawPreview:(NSRect)area link:(NSAttributedString *)link {
     NSDictionary *item = _items[_selected];
     fillRound(area, 9, NSColor.controlBackgroundColor);
     NSRect inside = NSInsetRect(area, 14, 12);
@@ -455,11 +499,12 @@ static NSString *kindSymbol(NSString *type) {
         [NSGraphicsContext restoreGraphicsState];
         return;
     }
-    if (_richText && [item[@"kind"] isEqual:@"html"]) {
+    if (link || (_richText && [item[@"kind"] isEqual:@"html"])) {
         [NSGraphicsContext saveGraphicsState];
         NSRectClip(inside);
-        [_richText drawWithRect:inside options:NSStringDrawingUsesLineFragmentOrigin |
-            NSStringDrawingUsesFontLeading | NSStringDrawingTruncatesLastVisibleLine context:nil];
+        NSAttributedString *text = link ?: _richText;
+        [text drawWithRect:inside options:NSStringDrawingUsesLineFragmentOrigin |
+            NSStringDrawingUsesFontLeading | (link ? 0 : NSStringDrawingTruncatesLastVisibleLine) context:nil];
         [NSGraphicsContext restoreGraphicsState];
         return;
     }
@@ -517,16 +562,21 @@ static NSString *kindSymbol(NSString *type) {
     drawLine(count, NSMakeRect(split - 78, 0, 63, 44),
              [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium],
              NSColor.secondaryLabelColor, NSTextAlignmentRight);
-    NSString *kind = _items[_selected][@"kind"];
+    CGFloat footer = footerHeight(width);
+    CGFloat bottom = bounds.size.height - footer;
+    NSRect area = NSMakeRect(split + 9, rowsTop + 2, width - split - 18, bottom - rowsTop - 12);
+    NSAttributedString *link = [self linkFitting:area];
+    NSString *kind = link ? @"link" : _items[_selected][@"kind"];
     drawSymbol(kindSymbol(kind), NSMakeRect(split + 16, 14, 16, 16), NSColor.controlAccentColor);
     CGFloat titleWidth = width - split - 84;
-    if (self.canPin) {
+    if (self.canPin || link) {
         NSRect pin = self.pinRect;
         titleWidth -= 68;
         NSColor *tint = NSColor.controlAccentColor;
         fillRound(pin, 13, [tint colorWithAlphaComponent:_pinHovered ? .24 : .12]);
-        drawSymbol(@"pin", NSMakeRect(pin.origin.x + 8, 15, 14, 14), tint);
-        drawLine(_english ? @"Pin" : @"贴图", NSMakeRect(pin.origin.x + 24, 9, 30, 26),
+        drawSymbol(link ? @"arrow.up.right" : @"pin", NSMakeRect(pin.origin.x + 7, 15, 14, 14), tint);
+        NSString *action = link ? (_english ? @"Open" : @"打开") : (_english ? @"Pin" : @"贴图");
+        drawLine(action, NSMakeRect(pin.origin.x + 22, 9, 34, 26),
                  [NSFont systemFontOfSize:12 weight:NSFontWeightMedium], tint, NSTextAlignmentCenter);
     }
     drawLine(kindName(kind, _english), NSMakeRect(split + 40, 0, titleWidth, 44),
@@ -534,8 +584,6 @@ static NSString *kindSymbol(NSString *type) {
     NSRect close = self.closeRect;
     fillRound(close, 13, [NSColor.labelColor colorWithAlphaComponent:_closeHovered ? .15 : .07]);
     drawSymbol(@"xmark", NSInsetRect(close, 7, 7), NSColor.labelColor);
-    CGFloat footer = footerHeight(width);
-    CGFloat bottom = bounds.size.height - footer;
     [NSColor.separatorColor setFill];
     NSRectFill(NSMakeRect(1, 43, width-2, hairline));
     NSRectFill(NSMakeRect(split, 44, hairline, bottom-44));
@@ -548,7 +596,11 @@ static NSString *kindSymbol(NSString *type) {
         CGFloat top = floor((height - thumb) * _first / ((NSInteger)_items.count - _visibleRows));
         fillRound(NSMakeRect(split - 5, rowsTop + top, 3, thumb), 1.5, NSColor.tertiaryLabelColor);
     }
-    [self drawPreview:NSMakeRect(split + 9, rowsTop + 2, width - split - 18, bottom - rowsTop - 12)];
+    [self drawPreview:area link:link];
+    if (NSContainsRect(dirty, area) && NSContainsRect(dirty, self.pinRect)) {
+        _linkPainted = link != nil;
+        _staleLink = NO;
+    }
     [self drawFooter:NSMakeRect(0, bottom, width, footer)];
 }
 @end
@@ -969,6 +1021,44 @@ int main(void) {
         CHECK(!step.canArm && !step.canDelete && !step.canPin && testCount == 11);
         CHECK(paintFixture(step, NSAppearanceNameDarkAqua));
         ec_quick_panel_close(57);
+        // The panel only emits an action index. Never call NSWorkspace.
+        NSString *web = @"https://example.org/";
+        NSString *longLink = [web stringByAppendingString:[@"x" stringByPaddingToLength:1800
+            withString:@"x" startingAtIndex:0]];
+        NSArray *addresses = @[
+            @{@"kind":@"link", @"title":@"caption", @"preview":web, @"pinned":@NO, @"canOpen":@YES},
+            @{@"kind":@"text", @"title":web, @"preview":@"ordinary", @"pinned":@NO, @"canOpen":@NO},
+            @{@"kind":@"text", @"title":@"long", @"preview":longLink, @"pinned":@NO, @"canOpen":@YES},
+            @{@"kind":@"html", @"title":web, @"preview":web, @"pinned":@NO, @"canOpen":@YES},
+            @{@"kind":@"masked", @"title":@"", @"preview":@"", @"pinned":@NO, @"canOpen":@NO},
+            @{@"kind":@"text", @"title":@"unsafe", @"preview":@"https://user:pwd@example.org/",
+              @"pinned":@NO, @"canOpen":@YES}];
+        NSData *links = [NSJSONSerialization dataWithJSONObject:@{@"selected":@0, @"items":addresses}
+            options:0 error:NULL];
+        for (int mode = 0; mode < 2; ++mode) {
+            uint64_t session = 58 + mode;
+            uint32_t calls = testCount;
+            CHECK(ec_quick_panel_show(session, links.bytes, links.length, mode == 0, mode != 0, fixtureEvent));
+            ECQuickSurface *linkView = surface();
+            NSPoint openPoint = fixturePoint(linkView.pinRect);
+            CHECK([linkView hit:openPoint] != linkHit);
+            for (uint32_t i = 1; i < addresses.count; ++i) {
+                CHECK(ec_quick_panel_select(session,i) && paintFixture(linkView,NSAppearanceNameAqua));
+                CHECK([linkView hit:openPoint] != linkHit && !linkView.canPin && testCount == calls);
+            }
+            CHECK(ec_quick_panel_select(session,0) && paintFixture(linkView,NSAppearanceNameDarkAqua));
+            CHECK([linkView hit:openPoint] == linkHit && testCount == calls);
+            [linkView pressAt:openPoint];
+            [linkView releaseAt:openPoint];
+            CHECK(!activePanel && testCount == calls+1 && testAction == ECQuickPanelOpenLink &&
+                  testSession == session && testIndex == 0 && NSApp.keyWindow == key);
+        }
+        CHECK(ec_quick_panel_show(60, links.bytes, links.length, true, true, fixtureEvent));
+        ECQuickSurface *stale = surface();
+        CHECK(paintFixture(stale,NSAppearanceNameAqua) && ec_quick_panel_select(60,1));
+        [stale pressAt:fixturePoint(stale.pinRect)];
+        CHECK(!activePanel && testCount == 14 && testAction == ECQuickPanelCancel);
+        puts("Quick Paste web links required a complete painted address and one explicit click.");
         puts("Quick Paste panel interactions passed");
         puts("Quick Paste panel language changes preserved masked content, thumbnails and focus.");
         puts("Quick Paste rich text passed style, session, masking and read-only checks.");

@@ -44,7 +44,7 @@ typedef NS_ENUM(NSInteger, RSETool) {
     RSERecognize, RSECode, RSEScroll, RSEMovie, RSEPin, RSESave, RSEQuickSave, RSECopy, RSECancel,
     RSEApplyPin, RSEObjects, RSEWatermark, RSESpotlight, RSELens, RSEEffect, RSEStitch, RSEArrowStyle,
     RSEMosaicBrush, RSEBlur, RSEBlurBrush, RSEFigures, RSESmart,
-    RSEEraser, RSEPixelEraser, RSELasso, RSETable,
+    RSEEraser, RSEPixelEraser, RSELasso, RSETable, RSEFinish,
     RSETriangle, RSEDiamond, RSEStar, RSEHighlightBox, RSEPolyline
 };
 typedef NS_ENUM(NSInteger, RSEObjectAction) {
@@ -52,6 +52,7 @@ typedef NS_ENUM(NSInteger, RSEObjectAction) {
     RSEObjectFront, RSEObjectBack, RSEObjectDelete
 };
 #import "macos_editor_toolbar.h"
+#import "macos_editor_finish.h"
 
 static NSString *rseEditorTitle(BOOL stitched, BOOL pin) {
     if (stitched) return rseBarText(@"EaClip · 拼接成品",@"EaClip · Stitched Image");
@@ -205,6 +206,8 @@ static void rseOutline(void *context, double x, double y, double w, double h) {
 @interface RSEChange : NSObject
 @property(copy) NSArray<RSEMark *> *before, *after, *oldPicks, *nextPicks;
 @property(strong) RSWatermark *oldWatermark, *nextWatermark;
+@property BOOL finishChange;
+@property RSFStyle oldFinish, nextFinish;
 @property BOOL selectionChange;
 @property(strong) RSShape *oldShape, *nextShape;
 @property NSRect oldCrop, nextCrop;
@@ -1021,6 +1024,19 @@ static id rseRenderSelection(CGImageRef source, CGRect crop, NSArray<RSEMark *> 
     }
 }
 
+// Analysis and intermediate stitch canvases see only the protected selection.
+// Pin writeback needs independent pixels even when a plain crop has no marks.
+static id rseFinalPixels(CGImageRef source, CGRect crop, NSArray<RSEMark *> *marks,
+                         RSShape *shape, RSWatermark *watermark, RSFStyle finish, RSETool output) {
+    id pixels = output == RSEApplyPin && !shape ? rseComposite(source,crop,marks,watermark)
+        : rseRenderSelection(source,crop,marks,shape,watermark);
+    switch (output) {
+        case RSECopy: case RSESave: case RSEQuickSave: case RSEPin: case RSEApplyPin:
+            return rsfCompose(pixels,finish);
+        default: return pixels;
+    }
+}
+
 #import "macos_editor_smart.h"
 
 static NSData *rseEncode(id image) {
@@ -1218,6 +1234,7 @@ static int rseFillColor(RSEFillJob *job, uint32_t *rgb) {
 @property(weak) RSShape *shape;
 @property(weak) RSWatermark *watermark;
 @property BOOL hadWatermark;
+@property RSFStyle finishStyle;
 @property(copy) NSString *title;
 @property(atomic) BOOL cancelled;
 @end
@@ -1468,6 +1485,7 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 @property(strong) NSButton *stitchButton;
 @property(copy) NSArray<RSEMark *> *marks, *picks, *preview, *copiedMarks;
 @property(strong) RSWatermark *watermark;
+@property RSFStyle finishStyle;
 @property(strong) NSMutableArray<RSEChange *> *history, *undone;
 @property(readonly) RSEMark *picked;
 @property BOOL editingDrag;
@@ -1544,7 +1562,34 @@ bool rustshot_macos_editor_active(void) {
 - (BOOL)canBecomeMainWindow { return YES; }
 @end
 
-static NSString *rseRecognize(id pixels, BOOL codes) {
+#import "macos_pin_ocr.h"
+
+// The ordinary copy button always uses the editable field. A layout is
+// tied to the exact original text and must never restore a user's edits.
+@interface RSERecognitionField : NSTextView
+@property(copy) NSString *recognized;
+@property(copy) NSData *plan;
+@property(weak) NSButton *joinButton;
+- (NSString *)paragraphs;
+@end
+@implementation RSERecognitionField
+- (BOOL)matchesRecognition {
+    return self.plan && self.string.length == self.recognized.length &&
+        [self.string compare:self.recognized options:NSLiteralSearch] == NSOrderedSame;
+}
+- (void)didChangeText {
+    [super didChangeText];
+    self.joinButton.enabled = self.matchesRecognition;
+}
+- (NSString *)paragraphs {
+    if (!self.matchesRecognition || self.hasMarkedText || self.selectedRanges.count > 1) return nil;
+    NSRange range = self.selectedRange;
+    if (!range.length) range = NSMakeRange(0,self.string.length);
+    return rsParagraphCopy(self.string,self.plan,range);
+}
+@end
+
+static NSString *rseRecognize(id pixels, BOOL codes, NSData **plan) {
     CGImageRef image = (__bridge CGImageRef)pixels;
     VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
@@ -1564,6 +1609,11 @@ static NSString *rseRecognize(id pixels, BOOL codes) {
             NSString *line = [item topCandidates:1].firstObject.string;
             if (line.length) [lines addObject:line];
         }
+        if (plan) {
+            NSString *text = [lines componentsJoinedByString:@"\n"];
+            *plan = rsParagraphPlan(request,text,CGSizeMake(CGImageGetWidth(image),CGImageGetHeight(image)));
+            return text;
+        }
     }
     return [lines componentsJoinedByString:@"\n"];
 }
@@ -1580,7 +1630,7 @@ int rustshot_macos_recognize_text(const uint8_t *bytes, size_t length, void *con
         @try {
             id image = rseDecode([NSData dataWithBytes:bytes length:length]);
             if (!image) return 1;
-            NSString *text = rseRecognize(image,NO);
+            NSString *text = rseRecognize(image,NO,NULL);
             if (!text) return 4;
             if (![text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length)
                 return 2;
@@ -1993,7 +2043,9 @@ static BOOL rseCopyString(NSString *text) {
         @[@"lasso", rseBarText(@"套索",@"Lasso"),
           rseBarText(@"套索裁剪 ⇧L · 按住拖动勾勒选区，松开自动闭合",@"Lasso ⇧L · Drag to outline a selection. Release to close it.")],
         @[@"tablecells", rseBarText(@"表格",@"Table"),
-          rseBarText(@"识别并校对选区内的表格",@"Recognize and review the selected table")]
+          rseBarText(@"识别并校对选区内的表格",@"Recognize and review the selected table")],
+        @[rseBarText(@"",@"rectangle.inset.filled"), rseBarText(@"外观",@"Appearance"),
+          rseBarText(@"截图外观 · 预览圆角、边框和阴影",@"Screenshot appearance · Preview corners, border and shadow")]
     ];
 }
 // Keep the same buttons and tags when switching languages. The selected
@@ -2084,6 +2136,8 @@ static BOOL rseCopyString(NSString *text) {
             [self.bar addSubview:button positioned:NSWindowAbove relativeTo:[self.bar viewWithTag:RSEArrow]];
         else if (button.tag == RSEWatermark)
             [self.bar addSubview:button positioned:NSWindowAbove relativeTo:[self.bar viewWithTag:RSEText]];
+        else if (button.tag == RSEFinish)
+            [self.bar addSubview:button positioned:NSWindowAbove relativeTo:[self.bar viewWithTag:RSEWatermark]];
         else if (button.tag == RSEObjects)
             [self.bar addSubview:button positioned:NSWindowAbove relativeTo:self.bar.subviews[RSEEdit]];
         else if (button.tag == RSEApplyPin)
@@ -2179,10 +2233,18 @@ static BOOL rseCopyString(NSString *text) {
         if (i == RSEUndo) button.enabled &= self.history.count != 0;
         if (i == RSERedo) button.enabled &= self.undone.count != 0;
         if (i == RSEScroll || i == RSEMovie)
-            button.enabled &= self.displayID && !self.marks.count && !self.shape && !self.watermark;
+            button.enabled &= self.displayID && !self.marks.count && !self.shape && !self.watermark &&
+                !rsfEnabled(self.finishStyle);
+        if (i == RSEFinish) {
+            button.enabled &= !self.selecting && !self.editingDrag && !self.draft;
+            button.toolTip = rsfEnabled(self.finishStyle) ?
+                rseBarText(@"已启用输出外观 · 点此预览、调整或恢复原样",
+                    @"Appearance enabled for export · Preview, adjust or reset") :
+                rseBarText(@"截图外观 · 预览圆角、边框和阴影",@"Screenshot appearance · Preview corners, border and shadow");
+        }
         if (draft) {
             BOOL output = i == RSECopy || i == RSEPin || i == RSEApplyPin || i == RSESave || i == RSEQuickSave ||
-                i == RSERecognize || i == RSECode || i == RSETable || i == RSEEdit;
+                i == RSERecognize || i == RSECode || i == RSETable || i == RSEEdit || i == RSEFinish;
             button.enabled = !self.working && (i == RSECancel || i == RSEPolygon || i == RSERegions ||
                 (i == RSEUndo && info.count) || (i == RSERedo && self.shapeRedo.count) || (output && ready));
             if (self.lasso) {
@@ -2229,7 +2291,8 @@ static BOOL rseCopyString(NSString *text) {
         }
         button.contentTintColor = i == RSEColour ? (self.picked.colour ?: self.sample ?: self.palette[self.colourIndex]) :
             (i == active || (i == RSEFigures && rseFigure(active)) ||
-             i == RSECopy || i == RSEApplyPin || (i == RSEWatermark && self.watermark)
+             i == RSECopy || i == RSEApplyPin || (i == RSEWatermark && self.watermark) ||
+             (i == RSEFinish && rsfEnabled(self.finishStyle))
                 ? NSColor.systemTealColor : NSColor.whiteColor);
         if (i == RSEWeight) {
             if (self.tool == RSEHighlightBox || (self.picks.count == 1 && self.picked.tool == RSEHighlightBox))
@@ -2584,6 +2647,10 @@ static BOOL rseCopyString(NSString *text) {
 }
 
 - (void)applyChange:(RSEChange *)change forward:(BOOL)forward {
+    if (change.finishChange) {
+        self.finishStyle = forward ? change.nextFinish : change.oldFinish;
+        return;
+    }
     if (change.oldWatermark || change.nextWatermark) {
         self.watermark = forward ? change.nextWatermark : change.oldWatermark;
         return;
@@ -2619,6 +2686,40 @@ static BOOL rseCopyString(NSString *text) {
         }
     }
     [self refresh];
+}
+- (void)commitFinish:(RSFStyle)style {
+    if (rsfEqual(style,self.finishStyle)) return;
+    RSEChange *change = [RSEChange new];
+    change.finishChange = YES;
+    change.oldFinish = self.finishStyle;
+    change.nextFinish = rsfEnabled(style) ? style : (RSFStyle){0};
+    [self recordChange:change];
+}
+- (void)editFinish {
+    NSWindow *parent = self.window;
+    if (!parent || parent.attachedSheet || self.draft || self.selecting || self.editingDrag ||
+        self.working || self.shapeDraft || parent.contentView != self) return;
+    CGRect crop = self.selection;
+    id source = self.source;
+    RSShape *shape = self.shape;
+    NSArray *marks = self.marks;
+    RSWatermark *watermark = self.watermark;
+    RSFStyle previous = self.finishStyle;
+    RSFFinishPanel *panel = [[RSFFinishPanel alloc] initWithHeight:NSHeight(parent.screen.visibleFrame)-100
+        initial:previous];
+    if (!panel) return;
+    panel.renderSource = ^id{
+        return rseRenderSelection((__bridge CGImageRef)source,crop,marks,shape,watermark);
+    };
+    [parent beginSheet:panel.window completionHandler:^(NSModalResponse response) {
+        [panel discardPreview];
+        if (response != NSModalResponseOK || self.window != parent || parent.contentView != self ||
+            self.source != source || self.marks != marks || self.watermark != watermark ||
+            self.shape != shape || !CGRectEqualToRect(crop,self.selection) ||
+            !rsfEqual(previous,self.finishStyle)) return;
+        [self commitFinish:panel.style];
+    }];
+    [panel requestPreview];
 }
 - (void)commitWatermark:(RSWatermark *)next {
     if (self.watermark == next) return;
@@ -3087,6 +3188,7 @@ static BOOL rseCopyString(NSString *text) {
         base.sourceID == (uintptr_t)(__bridge void *)self.source &&
         self.shape == base.shape && self.marks == base.marks &&
         self.watermark == base.watermark && (self.watermark != nil) == base.hadWatermark &&
+        rsfEqual(self.finishStyle,base.finishStyle) &&
         NSEqualRects(self.selection,self.shape.crop);
 }
 - (BOOL)switchCanvas:(RSECanvas *)next {
@@ -3159,6 +3261,7 @@ static BOOL rseCopyString(NSString *text) {
     base.marks = self.marks;
     base.watermark = self.watermark;
     base.hadWatermark = self.watermark != nil;
+    base.finishStyle = self.finishStyle;
     base.title = owner.title;
     self.stitchJob = base;
     self.working = YES;
@@ -3181,6 +3284,9 @@ static BOOL rseCopyString(NSString *text) {
             result.source = image;
             result.stitchBase = base;
             result.applyToPin = self.applyToPin;
+            // Carry the setting, not a baked-in frame. A later crop or reset
+            // therefore never leaves an old border inside the stitched image.
+            result.finishStyle = base.finishStyle;
             [result configure];
             if ([self switchCanvas:result]) return YES;
         } @catch (NSException *e) {}
@@ -4101,7 +4207,7 @@ static BOOL rseCopyString(NSString *text) {
         }
     });
 }
-- (void)showText:(NSString *)text {
+- (void)showText:(NSString *)text paragraphPlan:(NSData *)plan {
     if (!text.length) {
         self.hint.stringValue = text ?
             rseBarText(@"选区中没有识别到内容",@"No content recognized in this area.") :
@@ -4112,7 +4218,7 @@ static BOOL rseCopyString(NSString *text) {
     alert.messageText = rseBarText(@"识别结果",@"Recognition Results");
     NSScrollView *pane = [[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,400,210)];
     pane.hasVerticalScroller = YES;
-    NSTextView *field = [[NSTextView alloc] initWithFrame:pane.bounds];
+    RSERecognitionField *field = [[RSERecognitionField alloc] initWithFrame:pane.bounds];
     field.richText = NO;
     field.verticallyResizable = YES;
     field.autoresizingMask = NSViewWidthSizable;
@@ -4122,10 +4228,21 @@ static BOOL rseCopyString(NSString *text) {
     pane.documentView = field;
     alert.accessoryView = pane;
     [alert addButtonWithTitle:rseBarText(@"复制文字",@"Copy Text")];
-    [alert addButtonWithTitle:rseBarText(@"返回标注",@"Back to Editor")];
+    [alert addButtonWithTitle:rseBarText(@"返回标注",@"Back to Editor")].keyEquivalent = @"\e";
+    if (plan.length && plan.length == text.length) {
+        field.recognized = text;
+        field.plan = plan;
+        field.joinButton = [alert addButtonWithTitle:rseBarText(@"段落复制",@"Join Lines")];
+        field.joinButton.keyEquivalent = @"c";
+        field.joinButton.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
+        alert.informativeText = rseBarText(@"复制文字保留换行。段落复制仅合并选中文字或全文中的同段折行，修改后请使用复制文字。",
+            @"Copy Text keeps line breaks. Join Lines merges wrapped lines in the selection or full text. Use Copy Text after edits.");
+    }
     [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
-        if (result == NSAlertFirstButtonReturn) {
-            if (rseCopyString(field.string)) [self.window close];
+        if (!self.window || self.window.contentView != self) return;
+        if (result == NSAlertFirstButtonReturn || (plan && result == NSAlertThirdButtonReturn)) {
+            NSString *value = result == NSAlertFirstButtonReturn ? field.string : field.paragraphs;
+            if (value.length && rseCopyString(value)) [self.window close];
             else self.hint.stringValue = rseBarText(@"未能复制文字，请重试",@"Could not copy the text. Try again.");
         }
     }];
@@ -4177,25 +4294,24 @@ static BOOL rseCopyString(NSString *text) {
     id source = self.source;
     NSArray *marks = [self.marks copy];
     RSWatermark *watermark = self.watermark;
+    RSFStyle finish = self.finishStyle;
     __weak RSECanvas *weak = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         @autoreleasepool {
             NSData *png = nil;
             NSString *text = nil;
+            NSData *paragraphPlan = nil;
             NSArray *table = nil;
             int tableStatus = 4;
             id pinPixels = nil;
             @try {
-                // Even an unmarked crop returned to a pin must own independent
-                // pixels, not a subimage keeping a much larger source alive.
-                id rendered = apply && !shape ? rseComposite((__bridge CGImageRef)source,crop,marks,watermark)
-                                              : rseRenderSelection((__bridge CGImageRef)source,crop,marks,shape,watermark);
+                id rendered = rseFinalPixels((__bridge CGImageRef)source,crop,marks,shape,watermark,finish,tool);
                 if (tool == RSETable && rendered) {
                     NSMutableData *data = [NSMutableData data];
                     tableStatus = rseReadTable(rendered,(__bridge void *)data,rseTableCollect);
                     if (tableStatus == 0 && data.length)
                         table = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
-                } else if (analyze && rendered) text = rseRecognize(rendered, tool == RSECode);
+                } else if (analyze && rendered) text = rseRecognize(rendered,tool == RSECode,&paragraphPlan);
                 else if (rendered) png = rseEncode(rendered);
                 if (apply && png.length <= rseLimit) {
                     png = [png copy];
@@ -4241,8 +4357,14 @@ static BOOL rseCopyString(NSString *text) {
                         canvas.hint.stringValue = rseTableError(tableStatus);
                     return;
                 }
-                if (analyze) { [canvas showText:text]; return; }
-                if (!png.length) { canvas.hint.stringValue = rseBarText(@"图片生成失败",@"Could not render the image."); return; }
+                if (analyze) { [canvas showText:text paragraphPlan:paragraphPlan]; return; }
+                if (!png.length) {
+                    canvas.hint.stringValue = rsfEnabled(finish) ?
+                        rseBarText(@"无法生成带外观的图片，请缩小选区或在外观中恢复原样。",
+                            @"Could not render this appearance. Reduce the selection or reset the style.") :
+                        rseBarText(@"图片生成失败",@"Could not render the image.");
+                    return;
+                }
                 if (tool == RSESave) { [canvas save:png]; return; }
                 if (tool == RSEPin) {
                     if (rustshot_macos_pin_png(png.bytes, png.length) != 0) {
@@ -4399,12 +4521,20 @@ static BOOL rseCopyString(NSString *text) {
         }
         if (tool == RSEStitch && (self.stitchBase || self.shapeDraft.info.polygon)) return;
         if (tool != RSEStitch && tool != RSECopy && tool != RSEPin && tool != RSEApplyPin && tool != RSESave && tool != RSEQuickSave &&
-            tool != RSERecognize && tool != RSECode && tool != RSETable && tool != RSEEdit) return;
+            tool != RSERecognize && tool != RSECode && tool != RSETable && tool != RSEEdit && tool != RSEFinish) return;
         if (![self finishShape]) return;
     }
     if (tool == RSEStitch) { [self toggleStitch]; return; }
     if (NSIsEmptyRect(self.selection) && tool != RSEUndo && tool != RSERedo) return;
     if (tool == RSEWatermark) { [self editWatermark]; return; }
+    if (tool == RSEFinish) {
+        if (!confirmed && owner.parked.hasResultEdits) {
+            [self confirmStitch:rseBarText(@"预览原图不包含拼接成品上另加的遮盖和标注，可能显示原内容。",
+                @"This preview may show content covered only on the stitched image.")
+                button:rseBarText(@"预览原图",@"Preview Original") then:^{ [self invoke:RSEFinish confirmed:YES]; }];
+        } else [self editFinish];
+        return;
+    }
     if (tool == RSESmart) {
         if (!confirmed && owner.parked.hasResultEdits && (!self.shape || self.shape.info.polygon))
             [self confirmStitch:rseBarText(@"当前选区不包含拼接成品上另加的遮盖和标注，复核时可能显示原图内容。",
@@ -4415,13 +4545,13 @@ static BOOL rseCopyString(NSString *text) {
         return;
     }
     if (tool == RSEApplyPin && !self.stitchBase && !self.shape && !self.marks.count &&
-        !self.watermark && NSEqualRects(self.selection,self.full)) {
+        !self.watermark && !rsfEnabled(self.finishStyle) && NSEqualRects(self.selection,self.full)) {
         self.hint.stringValue = rseBarText(@"尚未修改贴图，请先标注或调整选区",@"Annotate the pin or change the selection before applying.");
         return;
     }
     if (tool == RSELocalFill && self.shape) { self.hint.stringValue = rseFillMessage(RSEFillShape); return; }
     if ((tool == RSEScroll || tool == RSEMovie) &&
-        (!self.displayID || self.marks.count || self.shape || self.watermark)) return;
+        (!self.displayID || self.marks.count || self.shape || self.watermark || rsfEnabled(self.finishStyle))) return;
     // Recognition exposes source pixels too. Copying its text closes the
     // editor, so confirm before showing a potentially unredacted result.
     BOOL recognize = tool == RSERecognize || tool == RSECode || tool == RSETable;
@@ -4739,9 +4869,12 @@ static BOOL rseCopyString(NSString *text) {
         return YES;
     }
     if ((tool == RSEMovie || tool == RSEScroll) &&
-        (!self.overlay || !self.displayID || self.marks.count || self.watermark || self.shape)) {
-        self.hint.stringValue = rseBarText(@"录屏和滚动截图需要未标注的矩形屏幕选区",
-            @"Recording and scrolling capture require a rectangular screen area without annotations.");
+        (!self.overlay || !self.displayID || self.marks.count || self.watermark || self.shape ||
+         rsfEnabled(self.finishStyle))) {
+        self.hint.stringValue = rsfEnabled(self.finishStyle) ?
+            rseBarText(@"请在外观中恢复原样，再录屏或滚动截图。",@"Reset the appearance before recording or scrolling.") :
+            rseBarText(@"录屏和滚动截图需要未标注的矩形屏幕选区",
+                @"Recording and scrolling capture require a rectangular screen area without annotations.");
         return YES;
     }
     [self invoke:tool];
@@ -6113,7 +6246,7 @@ static BOOL rseSmokeToolbarFit(RSECanvas *view) {
         [visible addObject:button];
     }
     for (NSNumber *tag in @[@(RSECopy),@(RSEPin),@(RSESave),@(RSEQuickSave),@(RSERecognize),
-                            @(RSETable),@(RSECancel),@(RSEToolbarMore)]) {
+        @(RSETable),@(RSEFinish),@(RSECancel),@(RSEToolbarMore)]) {
         NSButton *button = (NSButton *)[view.bar viewWithTag:tag.integerValue];
         if (!button.enabled || button.hidden) return NO;
     }
@@ -6317,6 +6450,87 @@ static BOOL rseEffectPixel(NSData *data, size_t x, size_t y, int r, int g, int b
     if (data.length != 128*96*4 || x >= 128 || y >= 96) return NO;
     const uint8_t *p = (const uint8_t *)data.bytes + (128*y+x)*4;
     return abs(p[0]-r)<=3 && abs(p[1]-g)<=3 && abs(p[2]-b)<=3 && p[3]==255;
+}
+
+static NSData *rseFinishPixels(id pixels) {
+    if (!pixels) return nil;
+    CGImageRef image = (__bridge CGImageRef)pixels;
+    NSMutableData *data = [NSMutableData dataWithLength:CGImageGetWidth(image)*CGImageGetHeight(image)*4];
+    return rsfDraw(image,data.mutableBytes,data.length) ? data : nil;
+}
+
+static int rseSmokeFinish(id source) {
+    RSECanvas *view = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,480,360)];
+    view.source = source;
+    [view configure];
+    if (rsfEnabled(view.finishStyle) || !rseSmokeToolbarFit(view)) return 540;
+    RSFStyle plain = rustshot_finish_preset(0), framed = rustshot_finish_preset(4);
+    [view commitFinish:plain];
+    if (view.history.count || rsfCompose(source,plain) != source) return 541;
+    [view commitFinish:framed];
+    [view commitFinish:framed];
+    if (view.history.count != 1 || !rsfEqual(view.finishStyle,framed)) return 542;
+    [view invoke:RSEUndo];
+    if (rsfEnabled(view.finishStyle) || view.history.count || view.undone.count != 1) return 543;
+    [view invoke:RSERedo];
+    if (!rsfEqual(view.finishStyle,framed) || view.undone.count) return 544;
+
+    // A nonzero origin and an asymmetric cover catch flipped or shifted frames.
+    CGRect crop = CGRectMake(40,30,128,96);
+    CGImageRef original = (__bridge CGImageRef)source;
+    RSEMark *cover = rseEffectFixture(RSECover,CGPointMake(54,42),CGPointMake(86,62));
+    RSWatermark *stamp = rswMake(@"ABC",nil,0x0044aa,14,80,0,4,RSWTile);
+    id basePixels = rseRenderSelection(original,crop,@[cover],nil,stamp);
+    id expected = rsfCompose(basePixels,framed);
+    NSData *plainData = rseFinishPixels(basePixels), *styled = rseFinishPixels(expected);
+    if (!stamp || !expected || !plainData || !styled ||
+        [plainData isEqual:rseFinishPixels(rseRenderSelection(original,crop,@[cover],nil,nil))]) return 545;
+    CGImageRef rendered = (__bridge CGImageRef)expected;
+    NSUInteger w = CGImageGetWidth(rendered), h = CGImageGetHeight(rendered);
+    if (w<=128 || h<=96 || w-128 != h-96 || (w-128)%2 || styled.length != w*h*4) return 546;
+    NSUInteger pad = (w-128)/2;
+    const uint8_t *p = styled.bytes, *masked = p+((pad+20)*w+pad+24)*4;
+    if (masked[0] || masked[1] || masked[2] || masked[3]!=255 ||
+        p[3] || !p[((pad-3)*w+pad+60)*4+3] || p[((pad-3)*w+pad+60)*4+3]==255) return 547;
+    for (NSNumber *tool in @[@(RSESave),@(RSEQuickSave),@(RSECopy),@(RSEPin),@(RSEApplyPin),
+                             @(RSERecognize),@(RSECode),@(RSETable)]) {
+        BOOL analyze = tool.integerValue==RSERecognize || tool.integerValue==RSECode || tool.integerValue==RSETable;
+        id result = rseFinalPixels(original,crop,@[cover],nil,stamp,framed,tool.integerValue);
+        if (![rseFinishPixels(result) isEqual:(analyze ? plainData : styled)]) return 548;
+    }
+    id decoded = rseDecode(rseEncode(expected));
+    NSData *roundTrip = rseFinishPixels(decoded);
+    if (roundTrip.length != styled.length ||
+        memcmp((const uint8_t *)roundTrip.bytes+((pad+20)*w+pad+24)*4,masked,4)) return 549;
+    [view invoke:RSERegions];
+    [view stepShape:RSAddArea value:NSMakeRect(10,20,48,40)];
+    [view stepShape:RSAddArea value:NSMakeRect(90,20,48,40)];
+    [view stepShape:RSRemoveArea value:NSMakeRect(24,34,12,10)];
+    if (![view finishShape] || view.shape.info.outputWidth != 96 || view.shape.info.outputHeight != 40) return 550;
+    id packed = rseFinalPixels(original,view.selection,@[],view.shape,stamp,framed,RSECopy);
+    NSData *regions = rseFinishPixels(packed);
+    if (regions.length != (96+pad*2)*(40+pad*2)*4) return 551;
+    const uint8_t *row = (const uint8_t *)regions.bytes+((pad+18)*(96+pad*2)+pad)*4;
+    if (row[18*4+3] || row[40*4+3]!=255 || row[64*4+3]!=255) return 552;
+
+    RSFFinishPanel *panel = [[RSFFinishPanel alloc] initWithHeight:310 initial:framed];
+    @try {
+        if (!panel || panel.window.visible || panel.presets.indexOfSelectedItem != 4 ||
+            NSHeight(panel.preview.frame)<40 || !NSContainsRect(panel.window.contentView.bounds,panel.preview.frame))
+            return 553;
+        [panel showPreview:expected];
+        if (!panel.apply.enabled || panel.preview.image.size.width != w || panel.preview.image.size.height != h)
+            return 554;
+        panel.detail.state = NSControlStateValueOn;
+        [panel toggleDetail:panel.detail];
+        if (!panel.preview.detail) return 555;
+        [panel showPreview:nil];
+        if (panel.apply.enabled || panel.preview.image) return 556;
+        [panel discardPreview];
+        [panel showPreview:expected];
+        if (panel.preview.image || !rsfEqual(view.finishStyle,framed)) return 557;
+    } @finally { [panel close]; }
+    return 0;
 }
 
 static int rseSmokeErasers(id source) {
@@ -7160,6 +7374,27 @@ static int rseSmokeEffects(void) {
 }
 @end
 
+static int rseSmokeParagraphs(void) {
+    RSERecognitionField *field = [[RSERecognitionField alloc] initWithFrame:NSMakeRect(0,0,320,120)];
+    field.richText = NO;
+    field.string = @"中文\n继续";
+    field.recognized = field.string;
+    const uint8_t flags[] = {0,0,1,0,0};
+    field.plan = [NSData dataWithBytes:flags length:sizeof(flags)];
+    NSButton *join = [NSButton buttonWithTitle:@"Join Lines" target:nil action:NULL];
+    field.joinButton = join;
+    [field setSelectedRange:NSMakeRange(0,0)];
+    if (![field.paragraphs isEqual:@"中文继续"] || ![field.string isEqual:@"中文\n继续"]) return 530;
+    [field setSelectedRange:NSMakeRange(1,3)];
+    if (![field.paragraphs isEqual:@"文继"] || !NSEqualRanges(field.selectedRange,NSMakeRange(1,3))) return 531;
+    [field setSelectedRange:NSMakeRange(1,2)];
+    if (![field.paragraphs isEqual:@"文\n"]) return 532;
+    field.string = @"已改\n内容";
+    [field didChangeText];
+    if (join.enabled || field.paragraphs || ![field.string isEqual:@"已改\n内容"]) return 533;
+    return 0;
+}
+
 // Feed deterministic Vision observations through the native/Rust boundary.
 // Exercise the actual redacted raster without invoking the machine's OCR
 // model, opening a sheet, or touching the user's pasteboard.
@@ -7242,11 +7477,16 @@ static int rseSmokeStitch(id source) {
             window.contentView != v || v.shape != shape || window.parked) return 144;
         [v press:v.stitchButton];
         if (!v.stitchJob || [v finishStitch:v.stitchJob image:source] || window.contentView != v) return 145;
+        v.finishStyle = rustshot_finish_preset(4);
         if (!rseSmokeObjectKey(v,@"j",38,NO) || !v.stitchJob) return 146;
         RSEStitchBase *job = v.stitchJob;
         id pixels = rseRenderSelection((__bridge CGImageRef)source,v.selection,v.marks,shape,v.watermark);
         if (!pixels || [v finishStitch:cancelled image:pixels] || ![v finishStitch:job image:pixels]) return 147;
         RSEStitchProbe *out = (RSEStitchProbe *)window.contentView;
+        if (!rsfEqual(out.finishStyle,v.finishStyle) || !rsfEnabled(out.finishStyle)) return 558;
+        v.finishStyle = rustshot_finish_preset(0);
+        if ([v matchesStitch:job]) return 559;
+        v.finishStyle = out.finishStyle;
         if (out == v || window.parked != v || out.stitchBase != job || out.overlay || out.displayID ||
             out.marks.count || out.history.count || out.shape || out.watermark || out.hasResultEdits ||
             !NSEqualRects(out.selection,NSMakeRect(0,0,20,10)) || !out.applyToPin ||
@@ -7373,12 +7613,16 @@ int rustshot_macos_canvas_smoke(void) {
             if (!rseSmokeApplyPin(source)) return 31;
             int lasso = rseSmokeLasso(source);
             if (lasso) return lasso;
+            int paragraphs = rseSmokeParagraphs();
+            if (paragraphs) return paragraphs;
             int table = rseSmokeTable();
             if (table) return table;
             int stitched = rseSmokeStitch(source);
             if (stitched) return stitched;
             int watermark = rseSmokeWatermark(source);
             if (watermark) return watermark;
+            int finish = rseSmokeFinish(source);
+            if (finish) return finish;
             int multiline = rseSmokeMultiline(source);
             if (multiline) return multiline;
             int arrows = rseSmokeArrows(source);

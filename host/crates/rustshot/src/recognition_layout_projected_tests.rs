@@ -1,7 +1,7 @@
 //! 投影方向下的段落复制：垂直、180°、明显倾斜与透视保留原换行。
 use super::*;
 use crate::{
-    annotation::Point,
+    geometry::Point,
     recognition::{RecognizedLine, RecognizedWord},
 };
 

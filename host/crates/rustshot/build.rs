@@ -19,6 +19,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_watermark.h");
         println!("cargo:rerun-if-changed=src/macos_selection.h");
         println!("cargo:rerun-if-changed=src/macos_editor_arrow.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_finish.h");
         println!("cargo:rerun-if-changed=src/macos_editor_resize.h");
         println!("cargo:rerun-if-changed=src/macos_editor_smart.h");
         println!("cargo:rerun-if-changed=src/macos_editor_eraser.h");
