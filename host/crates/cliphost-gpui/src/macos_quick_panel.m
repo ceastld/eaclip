@@ -1342,8 +1342,6 @@ static int checkPinPaintGate(void) {
     static const uint8_t red[] = {0,0,255,255}, blue[] = {255,0,0,255};
     static char owner;
     const ECQuickGifFrame frames[] = {{red,sizeof(red),60}, {blue,sizeof(blue),120}};
-    NSData *png = testPNG(3);
-    CHECK(png.length);
     for (int mode=0; mode<2; ++mode) {
         for (int scenario=0; scenario<6; ++scenario) @autoreleasepool {
             uint64_t session = 80 + 6*mode + scenario;
@@ -1363,8 +1361,10 @@ static int checkPinPaintGate(void) {
                 // Even a fully painted loading placeholder has no Pin button.
                 CHECK(paintFixture(view,NSAppearanceNameAqua) && !view.imagePainted);
             } else {
-                ec_quick_panel_image(session,1,png.bytes,png.length);
-                CHECK(waitForPreview() && view.canPin && [view hit:point] == noHit);
+                // Install an eligible still synchronously. Pumping the run
+                // loop to decode a PNG may already paint the offscreen panel.
+                ec_quick_panel_gif(session,1,1,1,frames,1,1,&owner,retainFixtureGif,releaseFixtureGif);
+                CHECK(view.canPin && !view.imagePainted && [view hit:point] == noHit);
                 CHECK(paintRegion(view,NSAppearanceNameAqua,view.previewRect) && [view hit:point] == noHit);
                 if (scenario != 1) {
                     CHECK(paintFixture(view,NSAppearanceNameDarkAqua) && [view hit:point] == pinHit);
@@ -1718,7 +1718,10 @@ int main(void) {
         CHECK([pinView hit:pinPoint] != pinHit);
         NSData *still = testPNG(3);
         ec_quick_panel_image(56, 1, still.bytes, still.length);
-        CHECK(waitForPreview() && pinView.canPin && [pinView hit:pinPoint] == noHit);
+        CHECK(!pinView.imagePainted && [pinView hit:pinPoint] == noHit);
+        CHECK(waitForPreview());
+        CHECK(pinView.canPin);
+        CHECK([pinView hit:pinPoint] == (pinView.imagePainted ? pinHit : noHit));
         NSImage *decoded = pinView.preview;
         uint64_t revision = pinView.imageRevision;
         ec_quick_panel_language(56, true);
