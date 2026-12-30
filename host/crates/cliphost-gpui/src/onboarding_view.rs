@@ -245,7 +245,15 @@ impl Setup {
                 this.draft.capture = !this.draft.capture;
                 cx.notify();
             })));
-        page.child(startup)
+        page.child(startup).when(self.quicker, |page| {
+            page.child(toggle("setup-tray", "panel-right", tr("显示托盘图标", "Show tray icon"),
+                tr("关闭后仍可通过 Quicker 动作打开剪贴板。", "When off, you can still open the clipboard from Quicker."),
+                self.draft.show_tray_icon)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.draft.show_tray_icon = !this.draft.show_tray_icon;
+                    cx.notify();
+                })))
+        })
     }
 
     fn indicator(&self, selected: bool, t: &ThemeTokens) -> Div {
@@ -401,6 +409,14 @@ impl Setup {
                 "当前快捷键未能注册，请换一个组合键。",
                 "The current shortcut is unavailable. Choose another one.",
             )
+        } else if !self.draft.show_tray_icon {
+            if self.draft.shortcut == global_hotkey::DEFAULT_CLIP_TOGGLE {
+                tr("反引号键通常在 Esc 下方。", "The backtick key is usually below Esc.")
+            } else if self.quicker {
+                tr("也可以通过 Quicker 动作打开剪贴板。", "You can also open the clipboard from Quicker.")
+            } else {
+                tr("点「录制快捷键」可更换组合键。", "Click Record shortcut to choose a different key combination.")
+            }
         } else if self.draft.shortcut == global_hotkey::DEFAULT_CLIP_TOGGLE {
             tr(
                 "反引号键通常在 Esc 下方。也可以单击托盘图标打开历史。",

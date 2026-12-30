@@ -11,7 +11,7 @@ use gpui::{
     WindowBounds, WindowOptions,
 };
 use serde_json::{json, Value};
-use std::{fs, io, path::Path, sync::Arc};
+use std::{fs, io::{self, Read}, path::Path, sync::{Arc, OnceLock}};
 
 #[path = "onboarding_view.rs"]
 mod view;
@@ -25,7 +25,32 @@ const PENDING: &str = "first-run.pending";
 const CAPTURE_INTRO_SEEN: &str = "capture-intro.seen";
 const TOGGLE: &str = "HotkeyClipToggle";
 
+// Both distributions share an install directory, executable and package name.
+// Only the Quicker dependency marks its manifest. Unknown builds keep the tray.
+fn quicker_package(manifest: &Path) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Package {
+        distribution: String,
+    }
+    let Ok(file) = fs::File::open(manifest) else { return false };
+    // Match the launcher's manifest size limit and skip unrelated fields.
+    serde_json::from_reader::<_, Package>(io::BufReader::new(file.take(4 * 1024 * 1024)))
+        .is_ok_and(|package| package.distribution == "quicker")
+}
+
+fn quicker_install() -> bool {
+    static QUICKER: OnceLock<bool> = OnceLock::new();
+    *QUICKER.get_or_init(|| {
+        cfg!(windows) && std::env::current_exe()
+            .is_ok_and(|exe| quicker_package(&exe.with_file_name("build-info.json")))
+    })
+}
+
 pub(crate) fn prepare(paths: &AppPaths) -> io::Result<()> {
+    prepare_profile(paths, quicker_install)
+}
+
+fn prepare_profile(paths: &AppPaths, from_quicker: impl FnOnce() -> bool) -> io::Result<()> {
     // This wizard requires Windows global shortcuts and sign-in startup.
     if cfg!(target_os = "macos") {
         return Ok(());
@@ -33,6 +58,11 @@ pub(crate) fn prepare(paths: &AppPaths) -> io::Result<()> {
     // Also leave config-only profiles alone, even when their database was removed.
     if !paths.is_data_fallback() && !paths.db.try_exists()? && fs::read_dir(&paths.configs)?.next().is_none() {
         fs::File::create_new(paths.configs.join(PENDING))?;
+        // The tray starts before the first Show. Skipping setup should keep this
+        // default, but a later launch while setup is pending must not reset it.
+        if from_quicker() {
+            HostState::initialize_tray_icon(paths, false)?;
+        }
     }
     // A new profile already gets the capture choice in setup. This also covers
     // profiles created by a previous version at sign-in, before the first Show.
@@ -99,6 +129,7 @@ enum Step {
 struct Choices {
     theme: String,
     launch: bool,
+    show_tray_icon: bool,
     capture: bool,
     shortcut: String,
     dismiss: DismissBehavior,
@@ -142,6 +173,7 @@ impl Choices {
         Ok(Self {
             theme: config["uiThemeMode"].as_str().unwrap_or("auto").to_lowercase(),
             launch,
+            show_tray_icon: host.show_tray_icon(),
             capture: host.capture_enabled(),
             shortcut: binding(&statuses).and_then(|s| s["chord"].as_str()).unwrap_or_default().into(),
             dismiss: DismissBehavior::parse(config["dismissBehavior"].as_str().unwrap_or_default()),
@@ -214,6 +246,9 @@ impl Choices {
             host.settings_form_update(&json!({"configId":"clip","values":clip}))
                 .map_err(|e| (step, e))?;
         }
+        if self.show_tray_icon != original.show_tray_icon {
+            host.set_show_tray_icon(self.show_tray_icon).map_err(|e| (Step::Welcome, e))?;
+        }
         Ok(())
     }
 }
@@ -221,6 +256,7 @@ impl Choices {
 struct Setup {
     host: Arc<HostState>,
     first_run: bool,
+    quicker: bool,
     tokens: DesignTokens,
     custom_theme: Option<ThemeTokens>,
     focus: FocusHandle,
@@ -247,7 +283,9 @@ pub(crate) fn open(host: Arc<HostState>, first_run: bool, cx: &mut App) -> Resul
     let tokens = DesignTokens::from_json(TOKENS_JSON)?;
     let custom_theme = (original.theme == "custom")
         .then(|| crate::custom_theme::resolved_tokens(&tokens, &host.config_get()).themes.light);
-    let bounds = Bounds::centered(None, size(px(656.), px(496.)), cx);
+    let quicker = quicker_install();
+    let height = if quicker && cfg!(feature = "fusion") { 568. } else { 496. };
+    let bounds = Bounds::centered(None, size(px(656.), px(height)), cx);
     let handle = cx
         .open_window(
             WindowOptions {
@@ -269,6 +307,7 @@ pub(crate) fn open(host: Arc<HostState>, first_run: bool, cx: &mut App) -> Resul
                     Setup {
                         host,
                         first_run,
+                        quicker,
                         tokens,
                         custom_theme,
                         focus,
