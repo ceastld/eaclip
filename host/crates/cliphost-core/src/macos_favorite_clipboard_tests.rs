@@ -107,6 +107,51 @@ fn png(value: u8) -> Vec<u8> {
     data.into_inner()
 }
 
+#[test]
+fn macos_collect_text_draft_opens_once_and_waits_for_confirmation() {
+    let (_root, host, _board) = fixture();
+    let title = "--workspace";
+    let body = " 中文 \"原文\"\\\r\nA&B|/main/home ";
+    assert!(host.macos_open_text_draft(title.into(), body.into()));
+    assert!(!host.macos_open_text_draft("second".into(), "ignored".into()));
+    host.show_web_route("/clipboard");
+    host.show_web_route("/favorites");
+    let route = host.take_pending_nav("clipboard").unwrap();
+    let id = route.strip_prefix("/favorites/new?draftId=").unwrap();
+    assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(host.take_pending_nav("main").is_none());
+    let draft = host.collect_get(&json!({"draftId":id})).unwrap();
+    assert_eq!(draft["detail"]["bodyText"], body);
+    assert_eq!(draft["detail"]["title"], title);
+    assert_eq!(host.collect_drafts.lock().len(), 1);
+    assert!(host.store().lock().list_favors().unwrap().is_empty());
+    host.collect_discard(&json!({"draftId":id})).unwrap();
+    assert!(host.collect_drafts.lock().is_empty());
+    assert!(!host.macos_open_text_draft("invalid\0title".into(), String::new()));
+    assert!(!host.macos_open_text_draft(String::new(), "x".repeat(128 * 1024 + 1)));
+    assert!(host.macos_open_text_draft(String::new(), "订单 A".into()));
+    let route = host.take_pending_nav("clipboard").unwrap();
+    let id = route.strip_prefix("/favorites/new?draftId=").unwrap();
+    let draft = host.collect_get(&json!({"draftId":id})).unwrap();
+    assert_eq!(draft["detail"]["title"], "订单 A");
+    assert!(host.store().lock().list_favors().unwrap().is_empty());
+    let folder = host.favor_folder_create(&json!({"name": "收集"})).unwrap();
+    let save = json!({
+        "draftId": id, "parentId": folder["id"], "title": "已确认", "content": "订单 B"
+    });
+    host.collect_commit(&save).unwrap();
+    assert!(host.collect_commit(&save).is_err());
+    assert!(host.collect_drafts.lock().is_empty());
+    let saved = host.store().lock().list_favors().unwrap();
+    let items: Vec<_> = saved.iter().filter(|item| !item.is_folder).collect();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "已确认");
+    assert_eq!(items[0].body_text.as_deref(), Some("订单 B"));
+    assert_eq!(items[0].parent_id.as_deref(), folder["id"].as_str());
+    assert!(items[0].source_clip_id.is_none());
+    assert!(host.store().lock().list_clips().unwrap().is_empty());
+}
+
 fn published(host: &HostState) -> Vec<PathBuf> {
     fs::read_dir(&host.inner.lock().paths.image_library)
         .unwrap()

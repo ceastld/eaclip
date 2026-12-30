@@ -3,6 +3,10 @@
 
 use std::path::Path;
 
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos_activation.rs"]
+pub mod macos_activation;
+
 #[cfg(target_os = "macos")]
 #[path = "macos_instance.rs"]
 pub(crate) mod macos;

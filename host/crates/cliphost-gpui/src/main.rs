@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use cliphost_core::i18n::{self, tr, LanguageMode};
+#[cfg(target_os = "macos")]
+use cliphost_gpui::instance::macos_activation::Launch;
 use cliphost_gpui::{
     platform,
     preview::{DesignTokens, PreviewModel, FIXTURE_JSON, TOKENS_JSON},
@@ -84,6 +86,8 @@ struct Options {
     headless: bool,
     background: bool,
     workspace: bool,
+    #[cfg(target_os = "macos")]
+    launch: Launch,
     language: Option<LanguageMode>,
     /// Fixture-only list appearance slot (standard / simple) for design captures.
     appearance: Option<String>,
@@ -91,6 +95,14 @@ struct Options {
 
 impl Options {
     fn parse() -> Result<Option<Self>, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let args = std::env::args_os().skip(1)
+                .map(|arg| arg.into_string().map_err(|_| "EaClip arguments must be valid Unicode."))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Self::parse_from(args);
+        }
+        #[cfg(not(target_os = "macos"))]
         Self::parse_from(std::env::args().skip(1))
     }
 
@@ -123,8 +135,19 @@ impl Options {
             headless: false,
             background: false,
             workspace: false,
+            #[cfg(target_os = "macos")]
+            launch: Launch::Clipboard,
             language: None,
             appearance: None,
+        };
+        #[cfg(target_os = "macos")]
+        let arguments = {
+            let argv: Vec<_> = arguments.into_iter().collect();
+            if argv.first().is_some_and(|arg| Launch::text_command(arg)) {
+                options.launch = Launch::parse_text(&argv)?;
+                return Ok(Some(options));
+            }
+            argv
         };
         let mut args = arguments.into_iter();
         while let Some(arg) = args.next() {
@@ -132,6 +155,8 @@ impl Options {
                 "--help" | "-h" => {
                     #[cfg(feature = "fusion")]
                     println!("--workspace (open the EaClip workspace)");
+                    #[cfg(target_os = "macos")]
+                    println!("collect text --data TEXT [--title TITLE] (open an unsaved favorite draft)");
                     println!("EaClip — native clipboard host\n\nDefault: real history/capture/paste, selected product data root, single instance.\n--background (start at sign-in without showing the clipboard)\n--fixture (isolated design preview, no host or capture)\n--theme dark|light --language system|zh-CN|en --appearance standard|simple (fixture only) --query TEXT --type all|text|image|file|top\n--width DIP --height DIP --no-focus\n--stress --snapshot --inspect (fixture only)\n--data-root PATH --api-port PORT\n--test-instance (requires explicit isolated data root, no shared RPC/LAN)\n--script-test-instance (Debug native explicit-root profile; private target-validated RPC only)\n--headless (isolated core testing only)\n--exit-after-ms N --report PATH (explicit QA diagnostics)");
                     return Ok(None);
                 }
@@ -259,6 +284,13 @@ impl Options {
             || options.core_copy_acceptance || options.qa_keyboard_input || options.qa_content_fixture.is_some()) {
             return Err("--workspace requires a foreground EaClip instance.".into());
         }
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if options.workspace {
+            if options.headless || options.test_instance {
+                return Err("--workspace requires a foreground EaClip instance.".into());
+            }
+            options.launch = Launch::Workspace;
+        }
         if options.no_focus && !options.fixture {
             return Err(
                 "Live mode uses the saved EnableNoFocusMode setting; --no-focus is for --fixture."
@@ -338,7 +370,15 @@ fn run() -> Result<(), String> {
             core_copy_report::initialize(options.data_root.as_deref().unwrap(), report)?;
         }
     }
-    if !options.fixture {
+    #[cfg(target_os = "macos")]
+    let launch = std::mem::take(&mut options.launch);
+    // Only startup options can carry internal restart markers. Command values
+    // (including a literal --cliphost-restart-environment=...) are inert.
+    #[cfg(target_os = "macos")]
+    let check_restart = !options.fixture && !matches!(&launch, Launch::Collect(_));
+    #[cfg(not(target_os = "macos"))]
+    let check_restart = !options.fixture;
+    if check_restart {
         // A replacement must restore its app overrides and wait for the exact
         // predecessor before singleton acquisition, path selection or elevation.
         startup_diagnostics::phase("restart.wait_predecessor");
@@ -440,7 +480,12 @@ fn run() -> Result<(), String> {
             { NativeHost::open_keyboard_input_qa(native_options) }
             #[cfg(not(debug_assertions))]
             { Err("Keyboard QA requires a Debug build.".into()) }
-        } else { NativeHost::open_with_options(native_options) };
+        } else {
+            #[cfg(target_os = "macos")]
+            { NativeHost::open_with_macos_launch(native_options, &launch) }
+            #[cfg(not(target_os = "macos"))]
+            { NativeHost::open_with_options(native_options) }
+        };
         match opened {
             Ok(service) => Some(service),
             Err(error) if error.starts_with("EXISTING_INSTANCE:") => {
@@ -546,6 +591,10 @@ fn run() -> Result<(), String> {
     let active_app = running_service.as_ref()
         .filter(|service| !service.isolated() && !options.headless)
         .and_then(|service| macos_foreground::observe(service.state()));
+    #[cfg(target_os = "macos")]
+    let rejected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(target_os = "macos")]
+    let startup_rejected = rejected.clone();
     application.run(move |cx| {
         startup_diagnostics::phase("gpui.root_window.create");
         let card_tokens = tokens.clone();
@@ -561,7 +610,7 @@ fn run() -> Result<(), String> {
         let view_options = options.clone();
         // Only Windows has the deferred native Show message pump.
         let mac_foreground = cfg!(target_os = "macos") && running_service.is_some()
-            && !options.background && !options.headless;
+            && !options.background && !options.headless && !options.workspace;
         let handle = cx
             .open_window(
                 WindowOptions {
@@ -681,8 +730,24 @@ fn run() -> Result<(), String> {
             #[cfg(not(windows))]
             let _ = card_tokens;
             #[cfg(target_os = "macos")]
-            service.listen_for_reopens(cx);
+            service.listen_for_reopens(cx, move |cx| {
+                handle.update(cx, |view, _, cx| view.macos_accepts_collect_draft(cx)).unwrap_or(false)
+            });
             if !options.background {
+                #[cfg(target_os = "macos")]
+                if launch == Launch::Clipboard {
+                    service.state().request_show();
+                } else {
+                    if options.workspace {
+                        service.state().window_hide();
+                    }
+                    if !service.activate_macos_launch(launch, cx) {
+                        startup_rejected.store(true, std::sync::atomic::Ordering::Release);
+                        cx.quit();
+                        return;
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
                 if options.workspace {
                     let host = service.state();
                     host.window_hide();
@@ -764,6 +829,10 @@ fn run() -> Result<(), String> {
     if let Some(service) = service {
         service.shutdown();
     }
+    #[cfg(target_os = "macos")]
+    if rejected.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("EaClip could not accept the startup request.".into());
+    }
     Ok(())
 }
 
@@ -771,6 +840,15 @@ fn run() -> Result<(), String> {
 mod fusion_worker;
 
 fn main() -> std::process::ExitCode {
+    // A typed text launch owns the whole argument array. Even a literal
+    // "--apply-update" in the title is data, not an update helper invocation.
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).as_deref().and_then(std::ffi::OsStr::to_str)
+        .is_some_and(Launch::text_command)
+    {
+        clip_main();
+        return std::process::ExitCode::SUCCESS;
+    }
     // Consume update-helper requests, including malformed combinations, before
     // starting any capture worker, GPUI, product data or instance arbitration.
     if let Some(result) = cliphost_updater::maybe_apply_update_from_args() {
@@ -815,6 +893,30 @@ fn clip_main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_collect_text_startup_treats_option_like_values_as_data() {
+        for value in [
+            "--workspace", "--apply-update", "--background", "--fixture", "--headless",
+            "--cliphost-restart-environment=not-an-option", "--cliphost-restart-parent=1:2",
+        ] {
+            let args = ["verb", "--", "collect", "text", "--title", value, "-d", " 甲 \n乙 "];
+            let options = parse(&args);
+            assert!(!options.workspace && !options.background && !options.fixture && !options.headless);
+            assert!(options.launch == Launch::parse_text(&args.map(str::to_owned)).unwrap());
+        }
+        for args in [
+            &["collect", "clip"][..],
+            &["collect", "text", "body", "--workspace"],
+            &["--background", "collect", "text", "body"],
+            &["--test-instance", "collect", "text", "body"],
+        ] {
+            assert!(Options::parse_from(args.iter().map(|arg| arg.to_string())).is_err());
+        }
+        #[cfg(feature = "fusion")]
+        assert!(parse(&["--workspace"]).launch == Launch::Workspace);
+    }
 
     #[cfg(feature = "fusion")]
     #[test]

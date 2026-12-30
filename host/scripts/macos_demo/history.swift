@@ -1,78 +1,154 @@
-// QA only. Run the bundled fixture, with its real GPUI history view. Never
-// take a desktop image or fall back to the active/frontmost window.
+// CI only. Capture exactly one verified window belonging to a fresh fixture.
+// Never capture the desktop or fall back to the frontmost window.
 import AppKit
 import CoreGraphics
 import Metal
 
-func checkHistory(in root: URL) throws {
-    guard let device = MTLCreateSystemDefaultDevice() else {
-        print("::notice::No Metal device on this runner. No GPUI history frame was rendered.")
-        return
+struct ProbeFailure: Error, CustomStringConvertible {
+    let description: String
+    init(_ description: String) { self.description = description }
+}
+
+func ownedWindow(_ app: Process, width: Double, height: Double) -> UInt32? {
+    guard app.isRunning else { return nil }
+    let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                          kCGNullWindowID) as? [[String: Any]] ?? []
+    let owned = list.filter { row in
+        row[kCGWindowOwnerPID as String] as? Int32 == app.processIdentifier &&
+        row[kCGWindowLayer as String] as? Int == 0
     }
-    print("GPUI history renderer: \(device.name)")
-    let binary = root.appendingPathComponent("EaClip Dev.app/Contents/MacOS/cliphost-gpui")
-    for (theme, query) in [("light", ""), ("dark", "快速复制")] {
-        let report = root.appendingPathComponent("history-\(theme).json")
-        let output = root.appendingPathComponent("history-\(theme).png")
-        let app = Process()
-        app.executableURL = binary
+    guard owned.count == 1,
+          let bounds = owned[0][kCGWindowBounds as String] as? [String: Any],
+          let w = bounds["Width"] as? Double, let h = bounds["Height"] as? Double,
+          abs(w - width) <= 2, abs(h - height) <= 2,
+          let number = owned[0][kCGWindowNumber as String] as? UInt32, number > 0 else { return nil }
+    return number
+}
+
+// Catch a blank/transparent Metal surface even if the process reported a layout.
+func meanBrightness(_ image: NSBitmapImageRep) throws -> Double {
+    var values = [Double]()
+    for y in stride(from: 4, to: image.pixelsHigh, by: max(1, image.pixelsHigh / 80)) {
+        for x in stride(from: 4, to: image.pixelsWide, by: max(1, image.pixelsWide / 100)) {
+            guard let pixel = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                  pixel.alphaComponent > 0.5 else { continue }
+            values.append(Double(pixel.redComponent + pixel.greenComponent + pixel.blueComponent) / 3)
+        }
+    }
+    guard values.count > 1000, let low = values.min(), let high = values.max(), high-low > 0.2 else {
+        throw ProbeFailure("The GPUI window did not contain a rendered interface.")
+    }
+    return values.reduce(0, +) / Double(values.count)
+}
+
+func captureFixture(root: URL, host: URL, workspace: Bool, theme: String) throws -> Double {
+    let session = UUID().uuidString.lowercased()
+    let name = (workspace ? "workspace-" : "history-") + theme
+    let query = theme == "light" ? "" : "快速复制"
+    let output = root.appendingPathComponent("\(session).png")
+    let app = Process()
+    let report: URL
+    if workspace {
+        report = host.deletingLastPathComponent().appendingPathComponent(".tmp")
+            .appendingPathComponent("macos-workspace-\(session)").appendingPathComponent("ready.json")
+        app.executableURL = host.appendingPathComponent("target/debug/examples/macos_workspace_visual")
+        app.arguments = ["--workspace-fixture", theme, session]
+        var environment = ProcessInfo.processInfo.environment
+        environment["EACLIP_MAC_WORKSPACE_VISUAL"] = "1"
+        app.environment = environment
+    } else {
+        report = root.appendingPathComponent("\(session).json")
+        app.executableURL = root.appendingPathComponent("EaClip Dev.app/Contents/MacOS/cliphost-gpui")
         app.arguments = ["--fixture", "--snapshot", "--theme", theme, "--language", "zh-CN",
                          "--query", query, "--width", "440", "--height", "680",
                          "--report", report.path, "--exit-after-ms", "9000"]
-        try app.run()
-        defer {
-            if app.isRunning { app.terminate() }
-            app.waitUntilExit()
-        }
-        var window: UInt32?
-        for _ in 0..<42 {
-            Thread.sleep(forTimeInterval: 0.15)
-            guard app.isRunning else { break }
-            guard let data = try? Data(contentsOf: report),
-                  let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  info["mode"] as? String == "fixture", info["nativeHostStarted"] as? Bool == false,
+    }
+    try app.run()
+    defer {
+        if app.isRunning { app.terminate() }
+        app.waitUntilExit()
+    }
+    var window: UInt32?
+    var width = 440.0, height = 680.0
+    for _ in 0..<46 {
+        Thread.sleep(forTimeInterval: 0.15)
+        guard app.isRunning else { break }
+        guard let data = try? Data(contentsOf: report),
+              let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              info["theme"] as? String == theme, info["language"] as? String == "zh-CN" else { continue }
+        if workspace {
+            guard info["fixture"] as? String == "macos-workspace",
+                  info["pid"] as? Int32 == app.processIdentifier, info["session"] as? String == session,
+                  info["isolated"] as? Bool == true,
+                  info["active"] as? String == "home", info["home"] as? Bool == true,
+                  let pages = info["pages"] as? [String], pages.contains("home"), pages.contains("clip"),
+                  let w = info["width"] as? Double, let h = info["height"] as? Double,
+                  (600.0...2400.0).contains(w), (400.0...1800.0).contains(h) else {
+                throw ProbeFailure("\(name) did not reach the isolated GPUI workspace.")
+            }
+            width = w
+            height = h
+        } else {
+            guard info["mode"] as? String == "fixture", info["nativeHostStarted"] as? Bool == false,
                   info["snapshot"] as? Bool == true, info["query"] as? String == query,
                   (info["rowsBuilt"] as? Int ?? 0) > 0,
                   (info["rowBounds"] as? [Any])?.isEmpty == false,
                   (info["elapsedMs"] as? Double ?? 0) >= 1200 else { continue }
-            let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                                  kCGNullWindowID) as? [[String: Any]] ?? []
-            let owned = list.filter { row in
-                guard row[kCGWindowOwnerPID as String] as? Int32 == app.processIdentifier,
-                      row[kCGWindowLayer as String] as? Int == 0,
-                      let rect = row[kCGWindowBounds as String] as? [String: Any],
-                      let width = rect["Width"] as? Double, let height = rect["Height"] as? Double
-                else { return false }
-                return abs(width - 440) <= 2 && abs(height - 680) <= 2
-            }
-            if owned.count == 1, let number = owned[0][kCGWindowNumber as String] as? UInt32, number > 0 {
-                window = number
-                break
-            }
         }
-        guard let window, app.isRunning else {
-            print("::warning::No unique rendered GPUI fixture window. Skipped \(theme) frame.")
-            continue
+        if let candidate = ownedWindow(app, width: width, height: height) {
+            window = candidate
+            break
         }
-        let capture = Process()
-        capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        capture.arguments = ["-x", "-o", "-l\(window)", output.path]
-        try capture.run()
-        capture.waitUntilExit()
-        guard capture.terminationStatus == 0, app.isRunning,
-              let png = try? Data(contentsOf: output), let bitmap = NSBitmapImageRep(data: png),
-              bitmap.pixelsWide >= 430, bitmap.pixelsHigh >= 670 else {
-            print("::warning::The runner could not capture the isolated \(theme) fixture.")
-            continue
+    }
+    guard let window, app.isRunning else {
+        throw ProbeFailure("No unique rendered GPUI fixture window for \(name).")
+    }
+    let capture = Process()
+    capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+    capture.arguments = ["-x", "-o", "-l\(window)", output.path]
+    try capture.run()
+    capture.waitUntilExit()
+    guard capture.terminationStatus == 0,
+          ownedWindow(app, width: width, height: height) == window,
+          let png = try? Data(contentsOf: output), let bitmap = NSBitmapImageRep(data: png),
+          [1.0, 2.0].contains(where: { scale in
+              abs(Double(bitmap.pixelsWide) - scale * width) <= 4 &&
+              abs(Double(bitmap.pixelsHigh) - scale * height) <= 4
+          }) else {
+        throw ProbeFailure("Could not capture the isolated \(name) window.")
+    }
+    let brightness = try meanBrightness(bitmap)
+    let frames = root.appendingPathComponent("mac-history")
+    try FileManager.default.createDirectory(at: frames, withIntermediateDirectories: true)
+    try FileManager.default.moveItem(at: output, to: frames.appendingPathComponent("\(name).png"))
+    print("GPUI \(name): \(bitmap.pixelsWide) × \(bitmap.pixelsHigh)")
+    return brightness
+}
+
+func checkGPUI(in root: URL) throws {
+    guard let device = MTLCreateSystemDefaultDevice() else {
+        print("::notice::No Metal device on this runner. GPUI captures skipped.")
+        return
+    }
+    print("GPUI renderer: \(device.name)")
+    let host = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+    for workspace in [false, true] {
+        let light = try captureFixture(root: root, host: host, workspace: workspace, theme: "light")
+        let dark = try captureFixture(root: root, host: host, workspace: workspace, theme: "dark")
+        guard light > dark + 0.1 else {
+            throw ProbeFailure("Expected different light and dark GPUI surfaces.")
         }
-        let frames = root.appendingPathComponent("mac-history")
-        try FileManager.default.createDirectory(at: frames, withIntermediateDirectories: true)
-        try FileManager.default.moveItem(at: output, to: frames.appendingPathComponent(output.lastPathComponent))
-        print("GPUI history fixture \(theme): \(bitmap.pixelsWide) × \(bitmap.pixelsHigh)")
     }
 }
 
-if ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true",
-   let temp = ProcessInfo.processInfo.environment["RUNNER_TEMP"] {
-    try checkHistory(in: URL(fileURLWithPath: temp, isDirectory: true))
+if ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" {
+    do {
+        guard let temp = ProcessInfo.processInfo.environment["RUNNER_TEMP"], temp.hasPrefix("/") else {
+            throw ProbeFailure("Missing absolute RUNNER_TEMP.")
+        }
+        try checkGPUI(in: URL(fileURLWithPath: temp, isDirectory: true))
+    } catch {
+        print("::error::\(error)")
+        exit(1)
+    }
 }

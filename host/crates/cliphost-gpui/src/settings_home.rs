@@ -6,9 +6,13 @@ use super::*;
 use cliphost_core::alinko::{Account, AccountState, Error as AccountError};
 use gpui::{Div, EventEmitter};
 
-#[cfg(all(windows, feature = "fusion"))]
+#[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
 #[path = "fusion_home.rs"]
 mod fusion_home;
+
+#[cfg(all(feature = "fusion", any(target_os = "macos", test)))]
+#[path = "macos_workspace_controls.rs"]
+mod mac_controls;
 
 /// Asks SettingsWindow to open another page through its save/leave barrier.
 pub(super) enum HomeEvent {
@@ -27,6 +31,8 @@ pub(super) struct HomeSettingsPage {
     message: Option<(bool, String)>,
     #[cfg(all(windows, feature = "fusion"))]
     switching_capture: bool,
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    session: Option<mac_controls::Session>,
     leave_locked: bool,
     request: u64,
     account: Option<Account>,
@@ -40,7 +46,7 @@ pub(super) struct HomeSettingsPage {
     _watch: Task<()>,
 }
 
-#[cfg(not(all(windows, feature = "fusion")))]
+#[cfg(not(all(any(windows, target_os = "macos"), feature = "fusion")))]
 const QUICK_OPEN: [(&str, &str, &str, &str); 8] = [
     ("clipboard", "剪贴板", "Clipboard", "clipboard"),
     ("panel", "超级面板", "Panel", "star"),
@@ -70,6 +76,8 @@ impl HomeSettingsPage {
                     }
                     if window.is_window_active() {
                         this.refresh_cloud_status(cx);
+                        #[cfg(all(target_os = "macos", feature = "fusion"))]
+                        this.refresh_session(cx);
                     }
                     let status = this.host.main_host_state_dto();
                     if status != this.status {
@@ -121,6 +129,8 @@ impl HomeSettingsPage {
             message: None,
             #[cfg(all(windows, feature = "fusion"))]
             switching_capture: false,
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            session: mac_controls::Session::read(),
             leave_locked: false,
             request: 0,
             _watch: watch,
@@ -132,6 +142,8 @@ impl HomeSettingsPage {
     pub(super) fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active = true;
         self.refresh_cloud_status(cx);
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        self.refresh_session(cx);
         self.request = self.request.wrapping_add(1);
         let request = self.request;
         let host = self.host.clone();
@@ -263,7 +275,7 @@ impl HomeSettingsPage {
             .child(label.into())
     }
 
-    #[cfg(not(all(windows, feature = "fusion")))]
+    #[cfg(not(all(any(windows, target_os = "macos"), feature = "fusion")))]
     fn tile(
         &self,
         id: &'static str,
@@ -390,7 +402,8 @@ impl HomeSettingsPage {
             .child(action("exit", "close", tr("退出 EaClip", "Quit EaClip")))
     }
 
-    fn account_actions(&self, t: &ThemeTokens, palette: SettingsPalette, cx: &Context<Self>) -> Div {
+    #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+    fn home_actions(&self, t: &ThemeTokens, palette: SettingsPalette, cx: &Context<Self>) -> Div {
         let enabled = self.account.is_some() && !self.leave_locked;
         let accent = color(&t.accent);
         let button = |id: &'static str, label: &'static str, action: fn(&Account)| {
@@ -653,13 +666,13 @@ impl Render for HomeSettingsPage {
         let version = self.version();
         let title = rsx! {
             <div flex items_center flex_wrap gap={px(10.0)}>
-                <div text_size={px(18.0)} font_weight={FontWeight::SEMIBOLD}>{if cfg!(all(windows, feature = "fusion")) {home_page_label()}else{"EaClip"}}</div>
+                <div text_size={px(18.0)} font_weight={FontWeight::SEMIBOLD}>{if cfg!(all(any(windows, target_os = "macos"), feature = "fusion")) {home_page_label()}else{"EaClip"}}</div>
                 {widgets::description(palette).child(version)}
             </div>
         };
         #[cfg(all(windows, feature = "fusion"))]
         let title = title.child(self.capture_switch(&t, palette, cx));
-        #[cfg(not(all(windows, feature = "fusion")))]
+        #[cfg(not(all(any(windows, target_os = "macos"), feature = "fusion")))]
         let title = title.child(rsx! {
             <div h={px(20.0)} px={px(8.0)} flex items_center gap={px(5.0)} rounded_full
                 bg={color(&t.accent).opacity(0.12)} text_size={px(11.0)}
@@ -671,10 +684,10 @@ impl Render for HomeSettingsPage {
         let header = rsx! {
             <div w_full flex_none flex flex_wrap items_center justify_between gap={px(8.0)}>
                 {title}
-                {self.account_actions(&t, palette, cx)}
+                {self.home_actions(&t, palette, cx)}
             </div>
         };
-        #[cfg(not(all(windows, feature = "fusion")))]
+        #[cfg(not(all(any(windows, target_os = "macos"), feature = "fusion")))]
         let tiles = rsx! { <div w_full flex flex_wrap gap={px(8.0)} /> }
             .child(self.tile("clipboard", "clipboard", tr("剪贴板设置", "Clipboard settings"),
                 tr("调整粘贴方式、历史上限和列表显示", "Adjust pasting, history and list display"), &t, palette)
@@ -687,7 +700,7 @@ impl Render for HomeSettingsPage {
                 .on_click(cx.listener(|this, _, _, cx| if !this.leave_locked { cx.emit(HomeEvent::Open(UPDATE_PAGE)) })));
 
         // Wrap in groups of four so the last shortcut never occupies a row by itself.
-        #[cfg(not(all(windows, feature = "fusion")))]
+        #[cfg(not(all(any(windows, target_os = "macos"), feature = "fusion")))]
         let launch = rsx! { <div w_full flex flex_wrap gap={px(2.0)} p={px(4.0)} /> }
             .children(QUICK_OPEN.chunks(4).map(|group| {
                 let shortcuts = group.iter().map(|&(menu, zh, en, icon)| {
@@ -718,18 +731,26 @@ impl Render for HomeSettingsPage {
             .children(self.message.as_ref().map(|(error, message)| {
                 widgets::note(message.clone(), palette).text_color(color(if *error { &t.error } else { &t.accent }))
             }));
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         let top = top.child(self.workspace(&t, palette, cx));
+        #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+        let top = top.child(self.cloud_card(&t, palette, cx));
         let page = rsx! { <div w_full min_w_0 flex_none flex flex_col gap={px(20.0)} text_color={color(&t.text)} /> }
-            .child(top.child(self.cloud_card(&t, palette, cx)));
-        #[cfg(not(all(windows, feature = "fusion")))]
+            .child(top);
+        #[cfg(not(all(any(windows, target_os = "macos"), feature = "fusion")))]
         let page = page
             .child(tiles)
             .child(widgets::section(tr("快捷打开", "Quick open"), &s, &t)
                 .child(widgets::card([launch.into_any_element()], &s, palette)));
-        let width = SettingsGeometry::new(f32::from(window.viewport_size().width), &s).row_inner_width;
-        page.child(self.window_behavior(width, &t, palette, cx)
-            .child(self.app_actions(&t, palette, cx)))
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let page = page.child(self.session_controls(&t, palette, cx));
+        #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+        let page = {
+            let width = SettingsGeometry::new(f32::from(window.viewport_size().width), &s).row_inner_width;
+            page.child(self.window_behavior(width, &t, palette, cx)
+                .child(self.app_actions(&t, palette, cx)))
+        };
+        page
     }
 }
 

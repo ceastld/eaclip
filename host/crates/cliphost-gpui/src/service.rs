@@ -127,7 +127,26 @@ impl NativeHost {
         Self::open_with_options_internal(options, true, true)
     }
 
-    fn open_with_options_internal(mut options: NativeHostOptions, keyboard_qa: bool, script_test: bool) -> Result<Arc<Self>, String> {
+    #[cfg(target_os = "macos")]
+    pub fn open_with_macos_launch(
+        options: NativeHostOptions,
+        launch: &crate::instance::macos_activation::Launch,
+    ) -> Result<Arc<Self>, String> {
+        Self::open_target(options, false, false, launch)
+    }
+
+    fn open_with_options_internal(options: NativeHostOptions, keyboard_qa: bool, script_test: bool) -> Result<Arc<Self>, String> {
+        Self::open_target(
+            options, keyboard_qa, script_test,
+            #[cfg(target_os = "macos")]
+            &crate::instance::macos_activation::Launch::Clipboard,
+        )
+    }
+
+    fn open_target(
+        mut options: NativeHostOptions, keyboard_qa: bool, script_test: bool,
+        #[cfg(target_os = "macos")] launch: &crate::instance::macos_activation::Launch,
+    ) -> Result<Arc<Self>, String> {
         if script_test {
             validate_script_test_options(&options)?;
             options.data_root = Some(HostState::validate_script_test_startup_root(options.data_root.as_deref().unwrap())?);
@@ -226,6 +245,7 @@ impl NativeHost {
                 && !cliphost_core::NATIVE_ACCEPTANCE_BUILD
                 && std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() != Ok("1"),
             options.background,
+            launch,
         )?;
         #[cfg(target_os = "macos")]
         let (listener, port) = startup_listener(&options)?;
@@ -483,20 +503,52 @@ impl NativeHost {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn listen_for_reopens(self: &Arc<Self>, cx: &mut gpui::App) {
+    pub fn listen_for_reopens(
+        self: &Arc<Self>,
+        cx: &mut gpui::App,
+        accepts_draft: impl Fn(&mut gpui::App) -> bool + 'static,
+    ) {
+        use crate::instance::macos_activation::Launch;
         let Some(mut requests) = self.reopens.lock().unwrap().take() else { return };
         let owner = Arc::downgrade(self);
         cx.spawn(async move |cx| {
-            while let Some(reply) = requests.recv().await {
+            while let Some((launch, reply)) = requests.recv().await {
                 let Some(service) = owner.upgrade() else { break };
                 if cx.update(|cx| {
-                    if !reply.is_closed() && !service.stopped.load(Ordering::Acquire) {
-                        service.reopen(cx);
+                    if !reply.is_closed()
+                        && (!matches!(&launch, Launch::Collect(_)) || accepts_draft(cx))
+                        && service.activate_macos_launch(launch, cx)
+                    {
                         let _ = reply.send(());
                     }
                 }).is_err() { break; }
             }
         }).detach();
+    }
+
+    /// Shared by cold starts and the verified, local single-instance channel.
+    #[cfg(target_os = "macos")]
+    pub fn activate_macos_launch(
+        &self,
+        launch: crate::instance::macos_activation::Launch,
+        cx: &mut gpui::App,
+    ) -> bool {
+        use crate::instance::macos_activation::Launch;
+        if self.isolated || self.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        match launch {
+            Launch::Clipboard => self.host.request_show(),
+            #[cfg(feature = "fusion")]
+            Launch::Workspace => self.host.show_web_route("/main/home"),
+            Launch::Collect(draft) => {
+                if !self.host.macos_open_text_draft(draft.title, draft.data) {
+                    return false;
+                }
+            }
+        }
+        cx.activate(true);
+        true
     }
 
     #[cfg(target_os = "macos")]

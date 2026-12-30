@@ -2,7 +2,14 @@
 //! reads clipboard contents until a user action. Opt-in list paste captures
 //! only the pasteboard version and the original receiver on list invocation.
 use cliphost_core::{host::MacPasteTarget, i18n::tr, HostState};
-use cliphost_gpui::view::ClipboardPreview;
+use cliphost_gpui::{
+    macos_workspace::{
+        AdjustImage, AnnotateClipboard, AnnotateFile, CaptureDesktop, CaptureRegion, ComposeImages,
+        CopyMainDisplay, CopyRegion, CopyRegionText, ImagesToPdf, ManagePins, PinClipboard, PinRegion,
+        QuickCopy, QuickSaveRegion, SavePreferences, ShowGallery, StartRecording,
+    },
+    view::ClipboardPreview,
+};
 use gpui::{actions, App, KeyBinding, Menu, MenuItem, PromptLevel, WindowHandle};
 use rustshot::{
     macos_capture::{self as capture, CaptureError},
@@ -27,29 +34,13 @@ actions!(
         ShowHistory,
         ShowFavorites,
         SearchHistoryAndFavorites,
-        QuickCopy,
+        OpenWorkspace,
         OpenPreferences,
-        CopyMainDisplay,
-        CaptureRegion,
-        CopyRegion,
-        PinRegion,
-        CopyRegionText,
-        QuickSaveRegion,
         QuickSaveFolder,
-        SavePreferences,
-        CaptureDesktop,
-        ShowGallery,
-        AnnotateClipboard,
         AnnotateSelected,
         ReadSelectedTable,
         PinSelected,
-        AnnotateFile,
-        ComposeImages,
         ComposeSelection,
-        ImagesToPdf,
-        AdjustImage,
-        PinClipboard,
-        ManagePins,
         ReopenLastPin,
         ClearLastPin,
         HidePins,
@@ -60,7 +51,6 @@ actions!(
         ClearPinSession,
         ConfigurePinResume,
         ClosePins,
-        StartRecording,
         ToggleRecordingPause,
         StopRecording,
         QuitEaClip
@@ -347,6 +337,7 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
                             cliphost_gpui::macos_return::show_search(&host, token, cx);
                             return;
                         }
+                        23 => return show_workspace(&host, cx),
                         16 => {
                             host.show_web_route("/main/settings/clip");
                             cx.activate(true);
@@ -378,11 +369,18 @@ fn show_search(host: &HostState, cx: &mut App) {
     cx.activate(true);
 }
 
+fn show_workspace(host: &HostState, cx: &mut App) {
+    host.show_web_route("/main/home");
+    cx.activate(true);
+}
+
 pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     cliphost_gpui::macos_quick::install(host.clone(), cx);
     cx.on_action(|_: &QuickCopy, _| cliphost_gpui::macos_quick::open_copy());
     let search = host.clone();
     cx.on_action(move |_: &SearchHistoryAndFavorites, cx| show_search(&search, cx));
+    let workspace = host.clone();
+    cx.on_action(move |_: &OpenWorkspace, cx| show_workspace(&workspace, cx));
     let clipboard = host.clone();
     cx.on_action(move |_: &ShowHistory, cx| {
         clipboard.show_web_route("/clipboard");
@@ -519,6 +517,7 @@ fn set_application_menus(cx: &mut App, edit_menu: Menu) {
         Menu {
             name: "EaClip".into(),
             items: vec![
+                MenuItem::action(tr("工作台…", "Workspace…"), OpenWorkspace),
                 MenuItem::action(tr("显示剪贴板历史", "Show Clipboard History"), ShowHistory),
                 MenuItem::action(tr("显示收藏", "Show Favorites"), ShowFavorites),
                 MenuItem::action(

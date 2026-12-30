@@ -14,7 +14,7 @@ pub(super) const CLIPBOARD_PAGES: [ClipboardPage; 5] = [
 ];
 
 pub(super) fn available_page(id: &str) -> bool {
-    matches!(
+    (cfg!(feature = "fusion") && id == HOME_PAGE) || matches!(
         id,
         "clip" | "global" | "quickPaste" | TEXT_ACTIONS_PAGE | DEVICES_PAGE | DATA_PAGE | HELP_PAGE
     )
@@ -54,6 +54,15 @@ pub(super) fn split_hint() -> &'static str {
 }
 
 pub(super) fn project_schema(id: &str, mut form: Value) -> Value {
+    #[cfg(feature = "fusion")]
+    if id == HOME_PAGE {
+        form["fields"] = json!([
+            {"key":"quickOpen","label":tr("剪贴板与收藏", "Clipboard and favorites"),"description":"便捷复制 搜索历史与收藏 clipboard quick copy history favorites"},
+            {"key":"capture","label":tr("截图与录屏", "Screen capture"),"description":"区域截图 截图标注 主屏 跨屏 快速保存 截图设置 保存与输出 录屏 贴图 识别并复制 OCR capture screenshot screen recording pin"},
+            {"key":"tools","label":tr("素材与工具", "Media & tools"),"description":"图库 贴图管理 图片工具 拼图 GIF 调整图片 图片转 PDF library pins image tools"},
+            {"key":"windowBehavior","label":tr("本次快捷键与回贴", "Session shortcuts and paste back"),"description":"自定义全局快捷键 列表回贴 便捷粘贴 数字键 双击回贴 global shortcuts paste back quick paste"}
+        ]);
+    }
     if id == "quickPaste" {
         form["configLabel"] = json!(tr("便捷粘贴", "Quick paste"));
     }
@@ -413,7 +422,32 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "fusion")]
+    fn macos_workspace_indexes_only_supported_entry_points() {
+        for route in ["/main", "/main/home", "/main/settings/home"] {
+            let page = settings_page_from_route(route).unwrap();
+            assert_eq!(route_target(&page), HOME_PAGE, "{route}");
+        }
+        let schema = project_schema(HOME_PAGE, main_page_search_schema(HOME_PAGE).unwrap());
+        let order = [HOME_PAGE.to_owned()];
+        let mut index = SettingsSearchIndex::default();
+        index_settings_schema(&mut index, HOME_PAGE, home_page_label(), &schema);
+        for term in ["OCR", "录屏", "贴图管理", "便捷复制", "拼图", "GIF", "图片转 PDF",
+            "全局快捷键", "列表回贴", "paste back", "保存与输出"] {
+            let hits = index.matches(term, &order);
+            assert_eq!(hits.len(), 1, "{term}");
+            assert_eq!(hits[0].config_id, HOME_PAGE);
+        }
+        for term in ["Quicker", "托盘", "Alinko", "窗口菜单", "重启", "文件菜单"] {
+            assert!(index.matches(term, &order).is_empty(), "{term}");
+        }
+        let shortcuts = index.matches("列表回贴", &order);
+        assert_eq!(search_result_section(&shortcuts[0]), Some(SettingsSection::WindowBehavior));
+    }
+
+    #[test]
     fn macos_settings_search_only_indexes_visible_controls() {
+        assert_eq!(available_page(HOME_PAGE), cfg!(feature = "fusion"));
         for id in [
             "clip",
             "global",
@@ -428,7 +462,6 @@ mod tests {
             "trigger",
             SYSTEM_PAGE,
             "user",
-            HOME_PAGE,
             UPDATE_PAGE,
             "menu_global",
         ] {

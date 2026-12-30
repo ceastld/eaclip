@@ -107,7 +107,8 @@ jobs:
         run: |
           xcrun clang -fobjc-arc -fblocks -DEACLIP_STATUS_SMOKE \
             crates/cliphost-gpui/src/macos_status.m -framework AppKit -framework Carbon -o "$RUNNER_TEMP/status"
-          "$RUNNER_TEMP/status"
+          "$RUNNER_TEMP/status" | tee "$RUNNER_TEMP/workspace-commands.txt"
+          grep -F 'Workspace mirrors the active Mac session and rejects stale shortcut changes.' "$RUNNER_TEMP/workspace-commands.txt"
 
       - name: Check list paste activation and one-shot ownership without invoking Accessibility
         run: |
@@ -370,17 +371,19 @@ jobs:
           python3 scripts/macos_dev_bundle.py --binary target/debug/cliphost-gpui \
             --version "$version" --output "$RUNNER_TEMP/EaClip Dev.app"
 
-      - name: Check the actual GPUI history window when the runner has a Metal device
+      - name: Check the GPUI history and workspace windows on Metal
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' && (inputs.record_demo || contains(github.event.head_commit.message, '[mac demo]')) }}
-        timeout-minutes: 2
-        run: xcrun swift scripts/macos_demo/history.swift
+        timeout-minutes: 8
+        run: |
+          cargo build --locked -p cliphost-gpui --example macos_workspace_visual --config 'profile.dev.package.gpui.opt-level=0'
+          xcrun swift scripts/macos_demo/history.swift
 
-      - name: Keep only the isolated GPUI history windows for review
+      - name: Keep the isolated GPUI windows for review
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' && (inputs.record_demo || contains(github.event.head_commit.message, '[mac demo]')) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mac-gpui-history
-          path: ${{ runner.temp }}/mac-history/history-*.png
+          path: ${{ runner.temp }}/mac-history/*.png
           if-no-files-found: ignore
           retention-days: 1
 
@@ -423,7 +426,7 @@ jobs:
             image_menu_has_unique_tools_and_safe_defaults image_menu_form_saves_individual_choices_and_updates_the_live_menu \
             i18n::tests:: language_changes_preserve_unrelated_global_preferences ui_language_config_and_settings_persist_restart_and_publish_changes \
             text_actions::tests:: text_actions_ui::tests:: clipboard::tests::monitor_capture_ remember_clipboard_tab_ \
-            favorite_save::tests:: split_lines_only_splits_text_and_honors_cr split_files_requires_multiple_paths history_ocr_ \
+            favorite_save::tests:: collect_draft_ split_lines_only_splits_text_and_honors_cr split_files_requires_multiple_paths history_ocr_ \
             internal_clipboard_drag_allows_tab_change_but_rejects_retired_windows_and_leases \
             favorite_drag_copy_isolated_subgraph_retains_internal_sharing_and_assets \
             favorite_drag_missing_image_rejects_entire_copy_and_removes_prepared_assets \
@@ -438,6 +441,9 @@ jobs:
           grep -F 'macos_device_sync_only_projects_visible_text_from_eligible_history ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_device_sync_only_stages_one_decoded_static_image ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_device_sync_private_board_rechecks_versions_revocation_and_feedback_marker ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_collect_text_draft_opens_once_and_waits_for_confirmation ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_collect_text_launch_is_not_replayed_after_restart ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'collect_draft_first_folder_and_favorite_commit_once_together ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_transfer_rich_formats_preserve_shared_edges_web_links_and_cf_html ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_transfer_unsafe_or_oversized_formatting_downgrades_to_v1_text ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_transfer_rejects_forged_rich_archives_even_with_valid_checksum ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -668,11 +674,19 @@ jobs:
           grep -F 'account_devices_direct_tls_without_pair_code_and_logout ... ok' "$RUNNER_TEMP/mac-sync.txt"
           grep -F 'device_sync_rejects_oversize_and_unauthenticated_body_before_reading ... ok' "$RUNNER_TEMP/mac-sync.txt"
 
+      - name: Check Mac workspace and text draft startup arguments
+        if: ${{ !cancelled() && steps.link.outcome == 'success' }}
+        run: |
+          cargo test --locked -p cliphost-gpui --bin cliphost-gpui --config 'profile.dev.package.gpui.opt-level=0' \
+            -- macos_collect_text_ fusion_workspace_launch_ --test-threads=1 | tee "$RUNNER_TEMP/mac-startup.txt"
+          grep -F 'macos_collect_text_startup_treats_option_like_values_as_data ... ok' "$RUNNER_TEMP/mac-startup.txt"
+          grep -F 'fusion_workspace_launch_stays_separate_from_clipboard_and_login ... ok' "$RUNNER_TEMP/mac-startup.txt"
+
       - name: Test Mac history actions and Command shortcuts
         if: ${{ !cancelled() && steps.link.outcome == 'success' }}
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
-            -- macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_image_ \
+            -- macos_workspace_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_image_ \
             history_multi_select:: process::model::tests:: favorite_transfer_ macos_transfer_ macos_selection_export_ macos_history_transfer_ \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_pages_are_flat_and_every_field_has_one_destination \
             language_refresh_keeps_optimistic_values_and_form_shape \
@@ -686,6 +700,14 @@ jobs:
             rich_shortcuts_respect_platform_ime_and_document_kind | tee "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_instance_isolation_and_socket_cleanup_do_not_touch_replacements ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_instance_secondary_reopens_same_host_then_recovers_a_crashed_owner ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_workspace_entry_and_pending_favorite_routes_are_unambiguous ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_workspace_shortcuts_need_a_registration_and_paste_back_opt_in ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_workspace_indexes_only_supported_entry_points ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_workspace_allows_two_cards_and_fits_small_screens ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_workspace_resolves_only_explicit_menu_actions ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_instance_collect_text_preserves_windows_argv_values_and_aliases ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_instance_collect_text_rejects_extra_actions_and_never_echoes_input ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_instance_payload_is_bounded_typed_and_not_a_command_line ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'favorite_transfer_windows_picker_accepts_one_path_or_cancel_only ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_transfer_preview_separates_rich_links_and_plain_fallbacks ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_file_preview_group_limits_and_typed_names_use_no_io ... ok' "$RUNNER_TEMP/mac-actions.txt"

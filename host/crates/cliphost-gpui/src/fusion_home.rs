@@ -1,14 +1,22 @@
 //! A compact launcher for frequent operations. Large, stateful tools belong
 //! in the retained content area, never in a second settings window.
 use super::*;
+#[cfg(windows)]
 use crate::fusion_tools::{shortcut, CAPTURE, TOOLS};
 use gpui::{linear_color_stop, linear_gradient};
 
 type Command = (&'static str, &'static str, &'static str, &'static str);
+#[cfg(windows)]
 const CLIPS: [Command; 3] = [
     ("favor", "star", "收藏", "Favorites"),
     ("panel", "open-panel", "超级面板", "Panel"),
     ("super", "grid", "超级菜单", "Super menu"),
+];
+#[cfg(target_os = "macos")]
+const CLIPS: [Command; 3] = [
+    ("favor", "star", "收藏", "Favorites"),
+    ("quick-copy", "copy", "便捷复制", "Quick copy"),
+    ("search", "search", "搜索", "Search"),
 ];
 const CAPTURES: [Command; 3] = [
     ("record", "record", "录屏", "Record"),
@@ -18,8 +26,12 @@ const CAPTURES: [Command; 3] = [
 const LINKS: [Command; 3] = [
     ("shot-gallery", "image", "图库", "Library"),
     ("shot-pins", "pins", "贴图管理", "Pins"),
+    #[cfg(windows)]
     ("shot-tools", "grid", "图片工具", "Image tools"),
+    #[cfg(target_os = "macos")]
+    ("shot-tools", "grid", "拼图与 GIF", "Combine & GIF"),
 ];
+#[cfg(windows)]
 const MENUS: [Command; 4] = [
     ("clipboardMenu", "clipboard", "剪贴板菜单", "Clip menu"),
     ("window", "desktop", "窗口菜单", "Windows"),
@@ -27,8 +39,36 @@ const MENUS: [Command; 4] = [
     ("bookmarks", "link", "书签", "Bookmarks"),
 ];
 
+#[cfg(target_os = "macos")]
+const IMAGE_COMMANDS: [Command; 4] = [
+    ("edit-file", "edit", "标注文件", "Annotate file"),
+    ("edit-clipboard", "clipboard", "标注剪贴板图片", "Annotate clipboard"),
+    ("image-adjust", "sliders", "调整图片", "Adjust image"),
+    ("images-pdf", "file", "图片转 PDF", "Images to PDF"),
+];
+
+#[cfg(target_os = "macos")]
+const REGION_COMMANDS: [Command; 3] = [
+    ("copy-region", "copy", "框选即复制", "Select and copy"),
+    ("pin-region", "pin", "框选即贴图", "Select and pin"),
+    ("quick-save", "folder", "框选后直接保存", "Select and save"),
+];
+
+#[cfg(windows)]
+const SETTINGS: [Command; 2] = [
+    ("trigger", "keyboard", "动作与触发", "Actions & triggers"),
+    ("shot-capture", "sliders", "截图设置", "Capture settings"),
+];
+
+#[cfg(target_os = "macos")]
+const SETTINGS: [Command; 2] = [
+    ("clip", "clipboard", "剪贴板设置", "Clipboard settings"),
+    ("shot-capture", "sliders", "保存与输出", "Save & output"),
+];
+
 // Only the duplicate clipboard menu follows its category. Window, file and
 // bookmark shortcuts still launch their own menus even if their tabs are hidden.
+#[cfg(windows)]
 fn workspace_menus(style: &Value) -> &'static [Command] {
     let selected = style["visibleCategories"].as_str().unwrap_or_default();
     if cliphost_core::extra_settings::menu_categories(selected).contains(&"clipboard") {
@@ -39,6 +79,7 @@ fn workspace_menus(style: &Value) -> &'static [Command] {
 }
 
 impl HomeSettingsPage {
+    #[cfg(windows)]
     pub(super) fn capture_switch(
         &self,
         t: &ThemeTokens,
@@ -95,6 +136,7 @@ impl HomeSettingsPage {
             })
     }
 
+    #[cfg(windows)]
     fn invoke_workspace_action(
         &mut self,
         id: &'static str,
@@ -123,9 +165,43 @@ impl HomeSettingsPage {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn invoke_workspace_action(&mut self, id: &'static str, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.active || self.leave_locked {
+            return;
+        }
+        self.message = None;
+        match id {
+            "clip" | "quickPaste" | TEXT_ACTIONS_PAGE | DEVICES_PAGE => cx.emit(HomeEvent::Open(id)),
+            "clipboard" | "favor" => {
+                self.host.show_web_route(if id == "favor" { "/favorites" } else { "/clipboard" });
+                cx.activate(true);
+            }
+            "search" => {
+                self.host.ceabox_show(cliphost_core::ceabox::CeaBoxSource::All, None);
+                cx.activate(true);
+            }
+            "mac-keys" => self.change_session(mac_controls::Control::Customize, cx),
+            _ => if let Err(error) = crate::macos_workspace::invoke(id, cx) {
+                self.message = Some((true, error.to_owned()));
+            },
+        }
+        cx.notify();
+    }
+
     pub(super) fn workspace(&self, t: &ThemeTokens, p: SettingsPalette, cx: &Context<Self>) -> Div {
         let capture_enabled = self.host.capture_enabled();
+        #[cfg(windows)]
         let statuses = self.host.hotkey_binding_statuses();
+        #[cfg(windows)]
+        let capture_entry = (CAPTURE.action, CAPTURE.icon, CAPTURE.shortcut_with_page(&statuses));
+        #[cfg(windows)]
+        let clipboard_keys = (shortcut(&statuses, "HotkeyClipToggle")
+            .or_else(|| shortcut(&statuses, "UseWinVShortcut")), "trigger");
+        #[cfg(target_os = "macos")]
+        let capture_entry = ("capture", "capture", (self.session.and_then(|s| s.shortcut(true)), "mac-keys"));
+        #[cfg(target_os = "macos")]
+        let clipboard_keys = (self.session.and_then(|s| s.shortcut(false)), "mac-keys");
         let fg = color(&t.text);
         let secondary = color(&t.text_secondary);
         let primary = color(&t.accent);
@@ -135,12 +211,12 @@ impl HomeSettingsPage {
         let hero = |capture: bool| {
             let (id, icon, title, subtitle, tint, (shortcut, shortcut_page), tools) = if capture {
                 (
-                    CAPTURE.action,
-                    CAPTURE.icon,
+                    capture_entry.0,
+                    capture_entry.1,
                     tr("区域截图", "Capture region"),
                     " ",
                     secondary_accent,
-                    CAPTURE.shortcut_with_page(&statuses),
+                    capture_entry.2.clone(),
                     CAPTURES,
                 )
             } else {
@@ -150,11 +226,7 @@ impl HomeSettingsPage {
                     tr("剪贴板", "Clipboard"),
                     tr("浏览与粘贴历史记录", "Browse and paste history"),
                     primary,
-                    (
-                        shortcut(&statuses, "HotkeyClipToggle")
-                            .or_else(|| shortcut(&statuses, "UseWinVShortcut")),
-                        "trigger",
-                    ),
+                    clipboard_keys.clone(),
                     CLIPS,
                 )
             };
@@ -209,8 +281,14 @@ impl HomeSettingsPage {
                             d.child(
                                 div().flex().items_center().gap(px(10.)).children(
                                     [
+                                        #[cfg(windows)]
                                         ("fullscreen", "全屏", "Full screen"),
+                                        #[cfg(windows)]
                                         ("all-screens", "所有屏幕", "All screens"),
+                                        #[cfg(target_os = "macos")]
+                                        ("fullscreen", "复制主屏", "Copy display"),
+                                        #[cfg(target_os = "macos")]
+                                        ("all-screens", "跨屏", "All displays"),
                                     ]
                                     .map(
                                         |(command, zh, en)| {
@@ -271,6 +349,9 @@ impl HomeSettingsPage {
                 .px(px(7.))
                 .py(px(7.))
                 .children(tools.map(|(action, icon, zh, en)| {
+                    #[cfg(target_os = "macos")]
+                    let tooltip = tr(zh, en).to_owned();
+                    #[cfg(windows)]
                     let tooltip = TOOLS.iter().find(|tool| tool.action == action).map_or_else(
                         || tr(zh, en).to_string(),
                         |tool| tool.label(&statuses, "    "),
@@ -409,10 +490,7 @@ impl HomeSettingsPage {
             )
             .child(
                 div().flex().items_center().gap(px(14.)).children(
-                    [
-                        ("trigger", "keyboard", "动作与触发", "Actions & triggers"),
-                        ("shot-capture", "sliders", "截图设置", "Capture settings"),
-                    ]
+                    SETTINGS
                     .into_iter()
                     .filter(|(id, ..)| capture_enabled || *id == "trigger")
                     .map(|(id, icon, zh, en)| {
@@ -439,7 +517,7 @@ impl HomeSettingsPage {
                     }),
                 ),
             );
-        div()
+        let workspace = div()
             .w_full()
             .flex_none()
             .flex()
@@ -456,12 +534,18 @@ impl HomeSettingsPage {
                     .when(capture_enabled, |d| d.child(hero(true))),
             )
             .child(header)
-            .when(capture_enabled, |d| d.child(group(&LINKS, true)))
-            .child(group(workspace_menus(&self.host.super_menu_style()), false))
+            .when(capture_enabled, |d| d.child(group(&LINKS, true)));
+        #[cfg(windows)]
+        let workspace = workspace.child(group(workspace_menus(&self.host.super_menu_style()), false));
+        #[cfg(target_os = "macos")]
+        let workspace = workspace.when(capture_enabled, |d| {
+            d.child(group(&IMAGE_COMMANDS, false)).child(group(&REGION_COMMANDS, false))
+        });
+        workspace
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use serde_json::json;

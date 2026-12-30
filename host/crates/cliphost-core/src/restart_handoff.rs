@@ -24,6 +24,21 @@ fn parse_parent(args: impl IntoIterator<Item = String>) -> Result<Option<Parent>
     Ok(parent)
 }
 
+// A one-shot draft is neither a startup preference nor a restart argument.
+// Never put its title or body on another process's command line.
+#[cfg(any(target_os = "macos", test))]
+fn macos_restart_args(args: Vec<String>) -> Vec<String> {
+    let command = match args.as_slice() {
+        [verb, separator, rest @ ..] if verb.eq_ignore_ascii_case("verb") && separator == "--" => rest,
+        other => other,
+    };
+    if matches!(command, [name, kind, ..] if name.eq_ignore_ascii_case("collect") && kind.eq_ignore_ascii_case("text")) {
+        Vec::new()
+    } else {
+        args
+    }
+}
+
 pub(crate) fn replacement_arguments() -> Result<Vec<String>, String> {
     let mut args: Vec<_> = std::env::args().skip(1).filter(|arg| {
         !arg.starts_with(ARG_PREFIX)
@@ -36,6 +51,8 @@ pub(crate) fn replacement_arguments() -> Result<Vec<String>, String> {
         let created = creation_time(unsafe { GetCurrentProcess() })?;
         args.push(format!("{ARG_PREFIX}{}:{created}", std::process::id()));
     }
+    #[cfg(target_os = "macos")]
+    let args = macos_restart_args(args);
     Ok(args)
 }
 
@@ -90,6 +107,19 @@ fn wait_for_parent(parent: Parent, timeout_ms: u32) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_collect_text_launch_is_not_replayed_after_restart() {
+        for args in [
+            &["collect", "text", "private"][..],
+            &["verb", "--", "COLLECT", "Text", "-t", "--workspace", "--data", "private"],
+        ] {
+            assert!(macos_restart_args(args.iter().map(|s| s.to_string()).collect()).is_empty());
+        }
+        for ordinary in ["--workspace", "--background", "--test-instance"] {
+            assert_eq!(macos_restart_args(vec![ordinary.into()]), [ordinary]);
+        }
+    }
 
     #[test]
     fn restart_parent_requires_one_valid_identity() {
