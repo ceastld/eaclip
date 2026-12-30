@@ -88,7 +88,8 @@ jobs:
           xcrun clang -fobjc-arc -fblocks -DEACLIP_QUICK_PANEL_SMOKE \
             crates/cliphost-gpui/src/macos_quick_panel.m -framework AppKit -framework ImageIO \
             -framework CoreGraphics -framework CoreFoundation -o "$RUNNER_TEMP/quick-panel"
-          "$RUNNER_TEMP/quick-panel"
+          "$RUNNER_TEMP/quick-panel" | tee "$RUNNER_TEMP/quick-panel.txt"
+          grep -F 'Quick Copy and Paste passed long text and color swatch checks.' "$RUNNER_TEMP/quick-panel.txt"
 
       - name: Check favorite star placement, search and dismissal offscreen
         run: |
@@ -274,6 +275,8 @@ jobs:
           grep -F 'Read-only image and video previews kept navigation and blocked output tools' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Open pin controls, group filters, location and image shortcuts passed.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Quick Save folder changes preserved unsaved drafts and recent-folder privacy' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Gallery search matched dates, dimensions and multiple keywords without stale results.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Screenshot OCR find, navigation and undoable highlights passed.' "$RUNNER_TEMP/workspace-smoke.txt"
           test -s "$RUSTSHOT_LONG_FIXTURE"
           cargo test --locked -p rustshot --lib --features embedded-host -- --ignored \
             stitch_regression_user_report_png_square_viewports_keep_full_source_height_and_pixels \
@@ -295,19 +298,20 @@ jobs:
           python3 - <<'PY'
           import os, pathlib, shutil
           folder = pathlib.Path(os.environ["EACLIP_DEMO_FRAMES"])
-          for name, total in (("quick", 144), ("editor", 228), ("pins", 168), ("compare", 144), ("save", 2)):
+          for name, total in (("quick", 144), ("editor", 228), ("pins", 168), ("compare", 144), ("save", 2), ("preview", 2)):
               frames = sorted(folder.glob(name + "-*.png"))
               print(f"{name} recorded {len(frames)} frames")
               assert [p.name for p in frames] == [f"{name}-{i:04}.png" for i in range(total)]
           preview = folder.parent / "mac-feature-previews"
           preview.mkdir()
           shutil.copyfile(folder / "pins-0000.png", preview / "pins-0000.png")
-          for p in folder.glob("save-*.png"):
-              p.rename(preview / p.name)
+          for prefix in ("save", "preview"):
+              for p in folder.glob(prefix + "-*.png"):
+                  p.rename(preview / p.name)
           PY
           exit "$status"
 
-      - name: Keep synthetic Quick Save and pin manager previews
+      - name: Keep synthetic Quick Paste, Quick Save and pin manager previews
         if: ${{ !cancelled() && (inputs.record_demo || contains(github.event.head_commit.message, '[mac demo]')) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -393,11 +397,19 @@ jobs:
           python3 scripts/macos_dev_bundle.py --binary target/debug/cliphost-gpui \
             --version "$version" --output "$RUNNER_TEMP/EaClip Dev.app"
 
+      - name: Exercise native list search on Metal
+        if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          cargo build --locked -p cliphost-gpui --example macos_workspace_visual --config 'profile.dev.package.gpui.opt-level=0'
+          EACLIP_MAC_WORKSPACE_VISUAL=1 target/debug/examples/macos_workspace_visual \
+            --list-fixture light "$(uuidgen | tr '[:upper:]' '[:lower:]')" | tee "$RUNNER_TEMP/list-search.txt"
+          grep -F 'GPUI list search filtered history and favorites and ignored menu input.' "$RUNNER_TEMP/list-search.txt"
+
       - name: Check the GPUI history and workspace windows on Metal
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' && (inputs.record_demo || contains(github.event.head_commit.message, '[mac demo]')) }}
         timeout-minutes: 8
         run: |
-          cargo build --locked -p cliphost-gpui --example macos_workspace_visual --config 'profile.dev.package.gpui.opt-level=0'
           xcrun swift scripts/macos_demo/history.swift
 
       - name: Keep the isolated GPUI windows for review
@@ -642,6 +654,8 @@ jobs:
           grep -F 'macos_favorite_image_cancel_replacement_and_stale_requests_leave_no_assets ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_favorite_image_rejects_links_mismatches_limits_and_isolation ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_summary_bounds_unicode_and_omits_paths_and_commands ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_quick_long_text_pages_preserve_unicode_boundaries_and_middle ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_quick_long_text_rechecks_mask_version_and_unseen_tail ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_preview_distinguishes_body_and_metadata_truncation ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_link_normalizes_only_complete_http_addresses ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_link_rejects_embedded_targets_credentials_and_ambiguous_input ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -716,7 +730,7 @@ jobs:
         if: ${{ !cancelled() && steps.link.outcome == 'success' }}
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
-            -- macos_url_ macos_capture_feature_ macos_workspace_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_image_ \
+            -- macos_list_search_ macos_url_ macos_capture_feature_ macos_workspace_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_image_ \
             history_multi_select:: process::model::tests:: favorite_transfer_ macos_transfer_ macos_selection_export_ macos_history_transfer_ \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_pages_are_flat_and_every_field_has_one_destination \
             language_refresh_keeps_optimistic_values_and_form_shape \
@@ -731,6 +745,10 @@ jobs:
           grep -F 'macos_instance_isolation_and_socket_cleanup_do_not_touch_replacements ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_instance_secondary_reopens_same_host_then_recovers_a_crashed_owner ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_workspace_entry_and_pending_favorite_routes_are_unambiguous ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_quick_swatch_uses_complete_visible_plain_text_only ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_list_search_keeps_digits_for_history_shortcuts_until_searching ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_list_search_appends_after_selection_and_backspaces_whole_graphemes ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_list_search_marked_text_replaces_only_the_composition ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_workspace_shortcuts_need_a_registration_and_paste_back_opt_in ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_workspace_indexes_only_supported_entry_points ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_workspace_allows_two_cards_and_fits_small_screens ... ok' "$RUNNER_TEMP/mac-actions.txt"

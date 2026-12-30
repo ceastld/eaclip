@@ -8,6 +8,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_record_overlay.h");
         println!("cargo:rerun-if-changed=src/macos_local_file.h");
         println!("cargo:rerun-if-changed=src/macos_gallery_gif.h");
+        println!("cargo:rerun-if-changed=src/macos_gallery_search.h");
         println!("cargo:rerun-if-changed=src/macos_quick_save.h");
         println!("cargo:rerun-if-changed=src/macos_pin_ocr.h");
         println!("cargo:rerun-if-changed=src/macos_pin_direct.h");
@@ -23,6 +24,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_editor_arrow.h");
         println!("cargo:rerun-if-changed=src/macos_editor_colour.h");
         println!("cargo:rerun-if-changed=src/macos_editor_finish.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_find.h");
         println!("cargo:rerun-if-changed=src/macos_editor_resize.h");
         println!("cargo:rerun-if-changed=src/macos_editor_smart.h");
         println!("cargo:rerun-if-changed=src/macos_editor_eraser.h");

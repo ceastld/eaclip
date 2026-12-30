@@ -32,7 +32,7 @@ fn main() -> anyhow::Result<()> {
             && args.len() == 3
             && matches!(
                 args[0].as_str(),
-                "--workspace-fixture" | "--clipboard-only-fixture"
+                "--workspace-fixture" | "--clipboard-only-fixture" | "--list-fixture"
             )
             && matches!(args[1].as_str(), "light" | "dark")
             && uuid::Uuid::parse_str(&args[2])?.to_string() == args[2],
@@ -87,6 +87,13 @@ fn main() -> anyhow::Result<()> {
             store.insert_clip(&ClipRecord::new_text(text, "EaClip 演示"), true)?;
         }
         ensure!(store.counts()? == (3, 0), "Invalid workspace fixture data");
+        if args[0] == "--list-fixture" {
+            for text in ["3截图文件", "展位说明"] {
+                let clip = ClipRecord::new_text(text, "EaClip 演示");
+                store.insert_favor(&cliphost_core::FavorRecord::from_clip(&clip, None))?;
+            }
+            ensure!(store.list_favors()?.len() == 2, "Invalid favorites fixture");
+        }
     }
     let host = Arc::new(HostState::open_isolated_visual(paths, 29065).map_err(anyhow::Error::msg)?);
     let isolated = |host: &HostState| {
@@ -101,6 +108,10 @@ fn main() -> anyhow::Result<()> {
         "Unexpected workspace host state"
     );
     let tokens = DesignTokens::from_json(TOKENS_JSON).map_err(anyhow::Error::msg)?;
+    if args[0] == "--list-fixture" {
+        list_search::exercise(tokens, host);
+        return Ok(());
+    }
     Application::new().with_assets(DesignAssets).run(move |cx| {
         let pending = Rc::new(Cell::new(false));
         // Use the production switch and profile writer, but never install
@@ -166,3 +177,7 @@ fn main() -> anyhow::Result<()> {
     });
     Ok(())
 }
+
+#[cfg(all(target_os = "macos", debug_assertions, feature = "fusion"))]
+#[path = "macos_visual/list_search.rs"]
+mod list_search;

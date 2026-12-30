@@ -6,6 +6,7 @@
 #import "frames.h"
 
 static NSData *brief, *schedule, *poster;
+static NSData *handbookPage;
 static BOOL unexpected;
 static NSUInteger confirmations;
 
@@ -98,14 +99,20 @@ static NSData *makeModel(void) {
         [lines addObject:[line componentsJoinedByString:@"\t"]];
     }
     schedule = wireData(@{@"rows":rows});
+    NSString *page = [notes stringByPaddingToLength:8192 withString:@"\n\n活动安排\n\n" startingAtIndex:0];
+    handbookPage = [page dataUsingEncoding:NSUTF8StringEncoding];
+    NSMutableDictionary *longRow = [item(@"text",@"设计周完整手册",
+        [[page substringToIndex:4094] stringByAppendingString:@"…"],NO) mutableCopy];
+    longRow[@"previewTruncated"] = @YES;
+    NSMutableDictionary *colorRow = [item(@"text",@"#088B79B3",@"#088B79B3",NO) mutableCopy];
+    colorRow[@"swatch"] = @[@8,@139,@121,@179];
     NSArray *items = @[
         item(@"html",@"青屿设计周 · 开幕邀请",[[runs valueForKey:@"text"] componentsJoinedByString:@""],NO),
         item(@"text",@"开幕日现场执行手册",notes,NO),
         item(@"html",@"活动日程表 · 6 月 12 日",[lines componentsJoinedByString:@"\n"],NO),
         item(@"link",@"展览预约入口",@"https://example.org/qingyu",NO),
         item(@"image",@"设计周主海报",@"",NO),
-        item(@"text",@"工作坊报名说明",@"每场限 16 人，请提前十分钟到场。",NO),
-        item(@"text",@"导览集合地点",@"海岸艺术中心一层中庭",NO),
+        longRow, colorRow,
         item(@"text",@"场馆开放时间",@"09:30 — 18:00",YES),
         item(@"text",@"观众服务台",@"一层东侧入口，蓝色旗帜下。",YES)];
     // The demo exercises the capture-enabled image row. Real menus send the
@@ -150,6 +157,10 @@ static NSPoint cursor(ECQuickSurface *view, int frame) {
     return NSMakePoint(-1,-1);
 }
 
+static bool demoHandbookRequest(uint64_t session, uint32_t index, size_t page) {
+    return session == 701 && index == 5 && page == 1;
+}
+
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -184,6 +195,20 @@ int main(void) {
             CHECK(!unexpected && !activePanel.visible);
         }
         CHECK(confirmations == 4 && view.selected == 4 && view.canPin);
+        NSPoint outside = NSMakePoint(-1,-1);
+        CHECK(ec_quick_panel_select(701,5));
+        ec_quick_panel_text(701,5,0,2,handbookPage.bytes,handbookPage.length,demoHandbookRequest);
+        CHECK(paintFixture(view,NSAppearanceNameAqua) && view.pagerPainted);
+        [view pressAt:fixturePoint([view pageButton:3])];
+        CHECK(view.loadingPage && view.requestedPage == 1);
+        NSData *tail = [@"闭幕日  /  归还与交接\n\n16:00   归还工作室钥匙\n在一层服务台交还钥匙和胸卡。\n\n17:00   展品装箱\n请核对展品签收单，按展位号封箱。\n\n18:00   末班接驳车\n从艺术中心东门出发，直达南码头。"
+            dataUsingEncoding:NSUTF8StringEncoding];
+        ec_quick_panel_text(701,5,1,2,tail.bytes,tail.length,demoHandbookRequest);
+        CHECK(view.page == 1 && !view.loadingPage && view.selected == 5);
+        ecDemoFrame(view,@"preview",0,outside,NO);
+        CHECK(ec_quick_panel_select(701,6));
+        ecDemoFrame(view,@"preview",1,outside,NO);
+        CHECK(confirmations == 4 && !unexpected);
         ec_quick_panel_close(701);
         return 0;
     }

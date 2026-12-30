@@ -1,0 +1,159 @@
+//! Synthetic input goes through the real GPUI dispatch tree, without global
+//! events, the system pasteboard or a production profile.
+use cliphost_core::HostState;
+use cliphost_gpui::{
+    preview::{DesignTokens, PreviewModel, FIXTURE_JSON},
+    view::{ClipboardPreview, UiModel},
+    DesignAssets,
+};
+use gpui::{
+    prelude::*, px, size, AnyWindowHandle, Application, Bounds, Keystroke, Timer, WindowBounds,
+    WindowOptions,
+};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+pub(super) fn exercise(tokens: DesignTokens, host: Arc<HostState>) {
+    assert!(cliphost_core::is_headless());
+    let model = PreviewModel::from_json(FIXTURE_JSON).expect("Built-in history");
+    Application::new().with_assets(DesignAssets).run(move |cx| {
+        let bounds = Bounds::centered(None, size(px(440.), px(680.)), cx);
+        let handle = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    focus: true,
+                    show: true,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    cx.new(|cx| {
+                        ClipboardPreview::new(
+                            tokens,
+                            UiModel::Fixture(model),
+                            false,
+                            "all".into(),
+                            String::new(),
+                            false,
+                            false,
+                            Instant::now(),
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            )
+            .expect("Create list search window");
+        cx.activate(true);
+        let target = AnyWindowHandle::from(handle);
+        target
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.spawn(async move |cx| {
+            for _ in 0..60 {
+                Timer::after(Duration::from_millis(100)).await;
+                if target
+                    .update(cx, |_, window, _| window.is_window_active())
+                    .unwrap()
+                {
+                    break;
+                }
+            }
+            Timer::after(Duration::from_millis(350)).await;
+            let send = |cx: &mut gpui::AsyncApp, key: &str, committed: Option<&str>| {
+                let mut stroke = Keystroke::parse(key).expect("Simulation key");
+                if let Some(text) = committed {
+                    stroke.key_char = Some(text.into());
+                }
+                target
+                    .update(cx, |_, window, cx| {
+                        assert!(window.is_window_active(), "List window was not activated");
+                        window.dispatch_keystroke(stroke, cx);
+                    })
+                    .unwrap();
+            };
+            let report = |cx: &mut gpui::AsyncApp| {
+                handle
+                    .update(cx, |view, window, cx| view.report(window, cx))
+                    .unwrap()
+            };
+            let initial = report(cx);
+            assert_eq!(initial["focus"]["historyList"], true);
+            assert_eq!(initial["nativeHostStarted"], false);
+            // Use committed Unicode text, including a joined emoji. No physical
+            // keystroke is sent to the machine's active keyboard layout.
+            send(cx, "x", Some("快速复制"));
+            send(cx, "7", None);
+            send(cx, "x", Some("👩🏽‍💻"));
+            send(cx, "backspace", None);
+            assert_eq!(report(cx)["query"], "快速复制7");
+            send(cx, "backspace", None);
+            for _ in 0..40 {
+                Timer::after(Duration::from_millis(100)).await;
+                if report(cx)["total"] == 1 {
+                    break;
+                }
+            }
+            let result = report(cx);
+            assert_eq!(result["query"], "快速复制");
+            assert_eq!(result["total"], 1);
+            assert_eq!(result["focus"]["historyList"], true);
+            handle
+                .update(cx, |view, _, cx| {
+                    assert!(view.set_context_menu_layout_visual(true, cx));
+                })
+                .unwrap();
+            send(cx, "x", None);
+            assert_eq!(report(cx)["query"], "快速复制");
+            send(cx, "backspace", None);
+            assert_eq!(report(cx)["query"], "快速复制");
+            handle
+                .update(cx, |view, window, cx| {
+                    assert!(view.set_context_menu_layout_visual(false, cx));
+                    view.show_isolated_favorites_visual(host, window, cx);
+                })
+                .unwrap();
+            let wait_for_favorites = async |cx: &mut gpui::AsyncApp, total: usize| {
+                for _ in 0..60 {
+                    Timer::after(Duration::from_millis(100)).await;
+                    let state = report(cx);
+                    let page = &state["focus"]["favorites"];
+                    if page["loaded"] == true && page["total"] == total {
+                        return;
+                    }
+                }
+                panic!(
+                    "Favorites did not reach {total} matches, last list state {:?}",
+                    report(cx)["focus"]["favorites"]
+                );
+            };
+            wait_for_favorites(cx, 2).await;
+            // A query may finish before the platform has installed the new
+            // title bar's input handler. Wait for a fresh presentation first.
+            let (sender, ready) = tokio::sync::oneshot::channel();
+            target
+                .update(cx, |_, window, _| {
+                    window.on_next_frame(move |_, _| {
+                        let _ = sender.send(());
+                    });
+                    window.refresh();
+                })
+                .unwrap();
+            ready.await.unwrap();
+            assert_eq!(report(cx)["focus"]["favorites"]["list"], true);
+            send(cx, "3", None);
+            assert_eq!(report(cx)["focus"]["favorites"]["query"], "3");
+            send(cx, "x", Some("截图"));
+            send(cx, "backspace", None);
+            wait_for_favorites(cx, 1).await;
+            let result = report(cx);
+            assert_eq!(result["focus"]["favorites"]["query"], "3截");
+            assert_eq!(result["query"], "快速复制");
+            println!("GPUI list search filtered history and favorites and ignored menu input.");
+            cx.update(|app| app.quit()).unwrap();
+        })
+        .detach();
+    });
+}

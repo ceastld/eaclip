@@ -31,6 +31,16 @@ struct DisplayRow<'a> {
     can_open: bool,
     #[serde(rename = "previewTruncated")]
     preview_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    swatch: Option<[u8; 4]>,
+}
+
+fn swatch(kind: &str, preview: &str, truncated: bool) -> Option<[u8; 4]> {
+    if kind != "text" || truncated || preview.len() > 256 {
+        return None;
+    }
+    let color = crate::native_content::colors::parse_swatch_color(preview)?;
+    Some([color.red, color.green, color.blue, color.alpha])
 }
 
 fn display_row<'a>(
@@ -69,6 +79,7 @@ fn display_row<'a>(
             pinned,
             can_open: false,
             preview_truncated: false,
+            swatch: None,
         }
     } else {
         DisplayRow {
@@ -78,6 +89,7 @@ fn display_row<'a>(
             kind,
             pinned,
             preview_truncated,
+            swatch: swatch(kind, preview, truncated),
             // Only the entire visible body can authorize a click. Neither
             // titles nor URLs inside rich content are navigation targets.
             can_open: !truncated
@@ -187,6 +199,15 @@ mod native {
             release: extern "C" fn(*const c_void, *const c_void, usize),
         );
         fn ec_quick_panel_rich(session: u64, index: u32, bytes: *const u8, len: usize);
+        fn ec_quick_panel_text(
+            session: u64,
+            index: u32,
+            page: usize,
+            pages: usize,
+            bytes: *const u8,
+            len: usize,
+            request: extern "C" fn(u64, u32, usize) -> bool,
+        );
         fn ec_quick_copy();
         fn ec_quick_interrupt();
     }
@@ -250,10 +271,18 @@ mod native {
         received: Instant,
     }
 
+    #[derive(Clone)]
+    struct PreviewRequest {
+        gesture: Arc<Gesture>,
+        index: usize,
+        revision: usize,
+        page: usize,
+    }
+
     struct Bridge {
         host: Arc<HostState>,
         work: mpsc::Sender<Work>,
-        preview: watch::Sender<Option<(Arc<Gesture>, usize, usize)>>,
+        preview: watch::Sender<Option<PreviewRequest>>,
         active: Option<Arc<Gesture>>,
     }
 
@@ -262,6 +291,13 @@ mod native {
     }
 
     impl Bridge {
+        fn request_preview(&self, gesture: Arc<Gesture>, index: usize, page: usize) {
+            // Both row A → B → A and a later page of A retire prior work.
+            let revision = gesture.revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            gesture.image.store(index, Ordering::Release);
+            self.preview.send_replace(Some(PreviewRequest { gesture, index, revision, page }));
+        }
+
         fn accept(
             &mut self,
             id: u64,
@@ -313,10 +349,16 @@ mod native {
                 return false;
             }
             if action == PREVIEW {
-                // A → B → A must also retire the original A decode.
-                let revision = gesture.revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-                gesture.image.store(index, Ordering::Release);
-                self.preview.send_replace(Some((gesture, index, revision)));
+                // The gesture may re-confirm the same row while a page is
+                // loading. Do not replace that request with page zero.
+                if self.preview.borrow().as_ref().is_some_and(|old| {
+                    old.index == index && Arc::ptr_eq(&gesture, &old.gesture)
+                        && gesture.data.get().and_then(|data| data.rows.get(index))
+                            .is_some_and(|row| row.preview_truncated)
+                }) {
+                    return true;
+                }
+                self.request_preview(gesture, index, 0);
                 return true;
             }
             let command = match (action, target) {
@@ -364,6 +406,26 @@ mod native {
             }
             true
         }
+    }
+
+    // Page navigation is local to the preview. It cannot select a record,
+    // publish a clipboard item, arm an action or change the paste target.
+    extern "C" fn request_text_page(id: u64, index: u32, page: usize) -> bool {
+        let index = index as usize;
+        BRIDGE.try_with(|slot| {
+            let slot = slot.try_borrow().ok()?;
+            let bridge = slot.as_ref()?;
+            let gesture = bridge.active.as_ref()?;
+            let data = gesture.data.get()?;
+            if gesture.id != id
+                || !gesture.preview_current(index)
+                || !bridge.host.macos_quick_text_current(data, index)
+            {
+                return None;
+            }
+            bridge.request_preview(gesture.clone(), index, page);
+            Some(())
+        }).ok().flatten().is_some()
     }
 
     extern "C" fn send(id: u64, action: u32, index: u32, version: i64, raw: *mut c_void) -> bool {
@@ -430,6 +492,7 @@ mod native {
     }
 
     enum Frame {
+        Text(Option<(String, usize)>),
         Rich(Vec<u8>),
         Image(Vec<u8>),
         Animation(GifPreview),
@@ -599,7 +662,7 @@ mod native {
 
     pub fn install(host: Arc<HostState>, cx: &mut gpui::App) {
         let (work, mut jobs) = mpsc::channel::<Work>(4);
-        let (preview, mut frames) = watch::channel::<Option<(Arc<Gesture>, usize, usize)>>(None);
+        let (preview, mut frames) = watch::channel::<Option<PreviewRequest>>(None);
         BRIDGE.with(|slot| {
             slot.replace(Some(Bridge {
                 host: host.clone(),
@@ -635,7 +698,9 @@ mod native {
         // enqueue a separate large allocation per row.
         cx.spawn(async move |cx| {
             while frames.changed().await.is_ok() {
-                let Some((g, index, revision)) = frames.borrow_and_update().clone() else {
+                let Some(PreviewRequest { gesture: g, index, revision, page }) =
+                    frames.borrow_and_update().clone()
+                else {
                     continue;
                 };
                 if !g.request_current(index, revision) {
@@ -651,6 +716,9 @@ mod native {
                             return None;
                         }
                         match visible_kind(data, index)? {
+                            "text" | "link" | "html" if data.rows[index].preview_truncated => {
+                                Some(Frame::Text(owner.macos_quick_text_page(data, index, page)))
+                            }
                             "html" => {
                                 let html = owner.macos_quick_html(data, index)?;
                                 let bytes = crate::view::macos_hover::quick_rich_preview(
@@ -690,6 +758,24 @@ mod native {
                     .await;
                 if g.request_current(index, revision) {
                     match frame {
+                        Some(Frame::Text(result)) => {
+                            let (text, pages) = result
+                                .filter(|_| {
+                                    g.data.get().is_some_and(|data| {
+                                        host.macos_quick_text_current(data, index)
+                                    })
+                                })
+                                .unwrap_or_default();
+                            if !g.request_current(index, revision) {
+                                continue;
+                            }
+                            unsafe {
+                                ec_quick_panel_text(
+                                    g.id, index as u32, page, pages, text.as_ptr(), text.len(),
+                                    request_text_page,
+                                );
+                            }
+                        }
                         Some(Frame::Rich(bytes)) => unsafe {
                             ec_quick_panel_rich(g.id, index as u32, bytes.as_ptr(), bytes.len())
                         },
@@ -852,6 +938,41 @@ mod tests {
         ] {
             let row = display_row([address, text, source], kind, false, truncated, false, mask).unwrap();
             assert!(!row.can_open, "{kind}");
+        }
+    }
+
+    #[test]
+    fn macos_quick_swatch_uses_complete_visible_plain_text_only() {
+        for (value, rgba) in [
+            (" #abc ", [170, 187, 204, 255]),
+            ("#11223380", [17, 34, 51, 128]),
+            ("rgba(255,0,0,0.5)", [255, 0, 0, 128]),
+            ("rgb(100% 0% 50% / 50%)", [255, 0, 128, 128]),
+            ("hsl(120,100%,50%)", [0, 255, 0, 255]),
+        ] {
+            let row = display_row(["title", value, ""], "TextClipItem", false, false, false, false).unwrap();
+            assert_eq!(row.swatch, Some(rgba));
+            let model = serde_json::to_value(row).unwrap();
+            assert_eq!(model["swatch"], serde_json::json!(rgba));
+            assert_eq!(model["preview"], value);
+        }
+        for text in ["#abcd", "color #abc", "#abc\n#def", "rgb(?)", "#1234567"] {
+            assert!(swatch("text", text, false).is_none());
+        }
+        for (kind, text, source, truncated, masked) in [
+            ("HtmlClipItem", "#abc", "", false, false),
+            ("FileClipItem", "#abc", "", false, false),
+            ("TextClipItem", "plain", "", false, false),
+            ("TextClipItem", "#abc", "", true, false),
+            ("TextClipItem", "#abc", "token=abc123", false, true),
+        ] {
+            let row = display_row(["#123", text, source], kind, true, truncated, false, masked).unwrap();
+            let model = serde_json::to_value(row).unwrap();
+            assert!(model.get("swatch").is_none());
+            if masked {
+                assert_eq!(model["kind"], "masked");
+                assert_eq!(model["preview"], "");
+            }
         }
     }
 
