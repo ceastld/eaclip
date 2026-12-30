@@ -18,6 +18,7 @@ pub(crate) enum Control {
     Cancel,
     Reset,
     Browse,
+    UseRecent(PathBuf),
     OpenFolder,
     Format(SaveFormat),
     Compression(PngCompression),
@@ -191,6 +192,33 @@ impl SaveSettings {
     pub(crate) fn has_changes(&self) -> bool {
         self.draft != self.store.config
     }
+    /// 保存窗口可能在另一进程更新了快速保存位置和最近目录。
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.is_composing(cx) {
+            return;
+        }
+        let draft = self.store.refresh_draft(SaveStore::load(), &self.draft);
+        if draft != self.draft {
+            self.load_draft(draft, cx);
+        }
+    }
+
+    fn choose_directory(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        match SaveStore::set_quick_directory(path) {
+            Ok(store) => {
+                let mut draft = self.store.refresh_draft(store, &self.draft);
+                draft.directory = self.store.config.directory.clone();
+                self.load_draft(draft, cx);
+                self.status = tr!("快速保存位置已更新。", "Quick save folder updated.").into();
+            }
+            Err(error) => {
+                self.status = trf!(
+                    "无法更改快速保存位置：{error}",
+                    "Could not change the quick save folder: {error}"
+                );
+            }
+        }
+    }
     /// 草稿已是默认规则，页眉“恢复默认”无需再点。
     pub(crate) fn draft_is_default(&self) -> bool {
         self.draft == SaveConfig::default()
@@ -224,6 +252,7 @@ impl SaveSettings {
                 .into();
             }
             Control::Browse => self.browse(window, cx),
+            Control::UseRecent(path) => self.choose_directory(&path, cx),
             Control::OpenFolder => {
                 let directory = self.store.config.directory.clone();
                 if !directory.is_dir() {
@@ -261,7 +290,7 @@ impl SaveSettings {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(tr!("选择默认保存目录", "Choose the default save folder").into()),
+            prompt: Some(tr!("选择快速保存文件夹", "Choose a quick save folder").into()),
         });
         cx.spawn_in(window, async move |view, cx| {
             let chosen = receiver.await;
@@ -269,12 +298,7 @@ impl SaveSettings {
                 match chosen {
                     Ok(Ok(Some(paths))) => {
                         if let Some(path) = paths.first() {
-                            // 用对话框选的目录是明确的选择，直接生效。
-                            let path = path.clone();
-                            v.directory.update(cx, |v, cx| {
-                                v.set_text(path.to_string_lossy().into_owned(), cx)
-                            });
-                            v.commit(|config| config.directory = path.clone());
+                            v.choose_directory(path, cx);
                         }
                     }
                     Ok(Err(error)) => v.status = error.to_string(),
@@ -322,6 +346,90 @@ impl SaveSettings {
             .w_full()
             .child(field)
             .child(probe(self.positions.clone(), id.into()))
+            .into_any_element()
+    }
+
+    fn recent_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let path = self.store.alternate_recent_directory()?;
+        let id = "settings-save-use-recent";
+        let button = widgets::button(
+            id,
+            tr!("使用上次位置", "Use last folder"),
+            ButtonKind::Secondary,
+            widgets::palette(cx),
+            widgets::surface(cx),
+        )
+        .tooltip(widgets::hint(path.display().to_string()));
+        Some(self.bind(button, id, Control::UseRecent(path.to_owned()), cx))
+    }
+
+    /// 快捷键和动作详情展示磁盘上已生效的目录，不展示未应用的输入。
+    pub(crate) fn quick_folder_row(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let palette = widgets::palette(cx);
+        let path = self.store.config.directory.display().to_string();
+        let has_recent = self.store.alternate_recent_directory().is_some();
+        let stacked = width < 490. || (width < 620. && has_recent);
+        // GPUI 在纵向 flex 的首轮测量中会把百分比宽度算成零，导致短路径也只显示省略号。
+        // 为两侧边距和按钮预留空间，窄窗口的按钮独占下一行。
+        let buttons_width = match (stacked, has_recent) {
+            (true, _) => 0.,
+            (false, true) => 310.,
+            (false, false) => 196.,
+        };
+        let location = div()
+            .id("quick-save-location")
+            .min_w(px(0.))
+            .overflow_hidden()
+            .when(stacked, |d| d.w_full())
+            .when(!stacked, |d| d.flex_1())
+            .flex()
+            .flex_col()
+            .gap_1()
+            .tooltip(widgets::hint(path.clone()))
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .text_color(rgb(palette.foreground))
+                    .child(tr!("快速保存位置", "Quick save folder")),
+            )
+            .child(
+                div()
+                    .w(px((width - 48. - buttons_width).max(80.)))
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(rgb(palette.muted))
+                    .child(path),
+            );
+        div()
+            .w_full()
+            .min_w(px(0.))
+            .flex()
+            .gap_2()
+            .py_2()
+            .when(stacked, |d| d.flex_col())
+            .when(!stacked, |d| d.items_center())
+            .child(location)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(self.recent_button(cx))
+                    .child(self.button(
+                        "quick-save-browse",
+                        tr!("更改…", "Change…"),
+                        ButtonKind::Secondary,
+                        Control::Browse,
+                        cx,
+                    ))
+                    .child(self.button(
+                        "quick-save-open",
+                        tr!("打开文件夹", "Open folder"),
+                        ButtonKind::Secondary,
+                        Control::OpenFolder,
+                        cx,
+                    )),
+            )
             .into_any_element()
     }
     /// 文件名：一个模板输入框，下方即时示例与可插入的变量；日期格式只能从预设中选，点了即生效。
@@ -528,7 +636,7 @@ impl Render for SaveSettings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = crate::theme::palette(cx);
         let surface = widgets::surface(cx);
-        let location = widgets::field_block(tr!("默认保存目录", "Default save folder"), palette)
+        let location = widgets::field_block(tr!("快速保存位置", "Quick save folder"), palette)
             .child(
                 div()
                     .flex()
@@ -554,7 +662,10 @@ impl Render for SaveSettings {
                         Control::OpenFolder,
                         cx,
                     )),
-            );
+            )
+            .when_some(self.recent_button(cx), |block, button| {
+                block.child(div().flex().child(button))
+            });
         // “应用／取消修改”条与“恢复默认”由设置窗口底部和页眉提供，切到别的分类也看得到。
         div()
             .flex_shrink_0()
@@ -562,7 +673,7 @@ impl Render for SaveSettings {
             .flex_col()
             .gap_6()
             .child(widgets::note(
-                tr!("截图、贴图与图片编辑共用这些规则。选项点了即生效；手动改了文件夹或文件名后，在窗口底部点“应用”。", "Captures, pins and the image editor share these rules. Choices apply at once; after typing a folder or file name, click \"Apply\" at the bottom of the window."),
+                tr!("截图、贴图和图片编辑共用快速保存位置。选择文件夹后立即生效，手动输入路径或文件名模板后点「应用」。", "Captures, pins and the image editor share this quick save folder. Choosing a folder takes effect immediately. Click Apply after typing a path or name template."),
                 palette,
             ))
             .child(

@@ -2665,6 +2665,766 @@
           }
         }
       ]
+    },
+    {
+      "name": "wired-zh-faint-edge",
+      "image": "images/wired-zh-faint-edge.png",
+      "tags": [
+        "wired",
+        "zh",
+        "faint",
+        "edge",
+        "sparse"
+      ],
+      "rows": 6,
+      "columns": 4,
+      "row_edges": [
+        0,
+        58,
+        116,
+        174,
+        232,
+        290,
+        348
+      ],
+      "column_edges": [
+        0,
+        190,
+        380,
+        570,
+        760
+      ],
+      "cells": [
+        {
+          "row": 0,
+          "column": 0,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "办公用品"
+        },
+        {
+          "row": 0,
+          "column": 1,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "数量"
+        },
+        {
+          "row": 0,
+          "column": 2,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "备注"
+        },
+        {
+          "row": 0,
+          "column": 3,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "编号"
+        },
+        {
+          "row": 1,
+          "column": 0,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "打印纸"
+        },
+        {
+          "row": 1,
+          "column": 1,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "20"
+        },
+        {
+          "row": 1,
+          "column": 2,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "已入库"
+        },
+        {
+          "row": 1,
+          "column": 3,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "0001"
+        },
+        {
+          "row": 2,
+          "column": 0,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "文件夹"
+        },
+        {
+          "row": 2,
+          "column": 1,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "15"
+        },
+        {
+          "row": 2,
+          "column": 2,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": ""
+        },
+        {
+          "row": 2,
+          "column": 3,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "0002"
+        },
+        {
+          "row": 3,
+          "column": 0,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "订书机"
+        },
+        {
+          "row": 3,
+          "column": 1,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "12"
+        },
+        {
+          "row": 3,
+          "column": 2,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": ""
+        },
+        {
+          "row": 3,
+          "column": 3,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "0003"
+        },
+        {
+          "row": 4,
+          "column": 0,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "签字笔"
+        },
+        {
+          "row": 4,
+          "column": 1,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "30"
+        },
+        {
+          "row": 4,
+          "column": 2,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": ""
+        },
+        {
+          "row": 4,
+          "column": 3,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "0004"
+        },
+        {
+          "row": 5,
+          "column": 0,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "计算器"
+        },
+        {
+          "row": 5,
+          "column": 1,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "10"
+        },
+        {
+          "row": 5,
+          "column": 2,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": ""
+        },
+        {
+          "row": 5,
+          "column": 3,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "0005"
+        }
+      ],
+      "ocr": [
+        {
+          "text": "办公用品",
+          "rect": {
+            "x": 25,
+            "y": 17,
+            "width": 86,
+            "height": 21
+          }
+        },
+        {
+          "text": "数量",
+          "rect": {
+            "x": 214,
+            "y": 17,
+            "width": 44,
+            "height": 21
+          }
+        },
+        {
+          "text": "备注",
+          "rect": {
+            "x": 404,
+            "y": 16,
+            "width": 44,
+            "height": 22
+          }
+        },
+        {
+          "text": "编号",
+          "rect": {
+            "x": 594,
+            "y": 16,
+            "width": 44,
+            "height": 22
+          }
+        },
+        {
+          "text": "打印纸",
+          "rect": {
+            "x": 24,
+            "y": 74,
+            "width": 66,
+            "height": 22
+          }
+        },
+        {
+          "text": "20",
+          "rect": {
+            "x": 215,
+            "y": 77,
+            "width": 24,
+            "height": 17
+          }
+        },
+        {
+          "text": "已入库",
+          "rect": {
+            "x": 406,
+            "y": 74,
+            "width": 64,
+            "height": 22
+          }
+        },
+        {
+          "text": "0001",
+          "rect": {
+            "x": 595,
+            "y": 77,
+            "width": 46,
+            "height": 17
+          }
+        },
+        {
+          "text": "文件夹",
+          "rect": {
+            "x": 24,
+            "y": 131,
+            "width": 66,
+            "height": 23
+          }
+        },
+        {
+          "text": "15",
+          "rect": {
+            "x": 216,
+            "y": 135,
+            "width": 22,
+            "height": 17
+          }
+        },
+        {
+          "text": "0002",
+          "rect": {
+            "x": 595,
+            "y": 135,
+            "width": 50,
+            "height": 17
+          }
+        },
+        {
+          "text": "订书机",
+          "rect": {
+            "x": 24,
+            "y": 191,
+            "width": 66,
+            "height": 21
+          }
+        },
+        {
+          "text": "12",
+          "rect": {
+            "x": 216,
+            "y": 193,
+            "width": 23,
+            "height": 17
+          }
+        },
+        {
+          "text": "0003",
+          "rect": {
+            "x": 595,
+            "y": 193,
+            "width": 49,
+            "height": 17
+          }
+        },
+        {
+          "text": "签字笔",
+          "rect": {
+            "x": 24,
+            "y": 248,
+            "width": 65,
+            "height": 22
+          }
+        },
+        {
+          "text": "30",
+          "rect": {
+            "x": 215,
+            "y": 251,
+            "width": 24,
+            "height": 17
+          }
+        },
+        {
+          "text": "0004",
+          "rect": {
+            "x": 595,
+            "y": 251,
+            "width": 51,
+            "height": 17
+          }
+        },
+        {
+          "text": "计算器",
+          "rect": {
+            "x": 24,
+            "y": 306,
+            "width": 66,
+            "height": 22
+          }
+        },
+        {
+          "text": "10",
+          "rect": {
+            "x": 216,
+            "y": 309,
+            "width": 23,
+            "height": 17
+          }
+        },
+        {
+          "text": "0005",
+          "rect": {
+            "x": 595,
+            "y": 309,
+            "width": 49,
+            "height": 17
+          }
+        }
+      ]
+    },
+    {
+      "name": "wireless-zh-sparse",
+      "image": "images/wireless-zh-sparse.png",
+      "tags": [
+        "wireless",
+        "zh",
+        "sparse"
+      ],
+      "rows": 6,
+      "columns": 4,
+      "row_edges": [
+        0,
+        58,
+        116,
+        174,
+        232,
+        290,
+        348
+      ],
+      "column_edges": [
+        0,
+        190,
+        380,
+        570,
+        760
+      ],
+      "cells": [
+        {
+          "row": 0,
+          "column": 0,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "办公用品"
+        },
+        {
+          "row": 0,
+          "column": 1,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "数量"
+        },
+        {
+          "row": 0,
+          "column": 2,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "备注"
+        },
+        {
+          "row": 0,
+          "column": 3,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "编号"
+        },
+        {
+          "row": 1,
+          "column": 0,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "打印纸"
+        },
+        {
+          "row": 1,
+          "column": 1,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "20"
+        },
+        {
+          "row": 1,
+          "column": 2,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "已入库"
+        },
+        {
+          "row": 1,
+          "column": 3,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "0001"
+        },
+        {
+          "row": 2,
+          "column": 0,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "文件夹"
+        },
+        {
+          "row": 2,
+          "column": 1,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "15"
+        },
+        {
+          "row": 2,
+          "column": 2,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": ""
+        },
+        {
+          "row": 2,
+          "column": 3,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "0002"
+        },
+        {
+          "row": 3,
+          "column": 0,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "订书机"
+        },
+        {
+          "row": 3,
+          "column": 1,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "12"
+        },
+        {
+          "row": 3,
+          "column": 2,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": ""
+        },
+        {
+          "row": 3,
+          "column": 3,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "0003"
+        },
+        {
+          "row": 4,
+          "column": 0,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "签字笔"
+        },
+        {
+          "row": 4,
+          "column": 1,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "30"
+        },
+        {
+          "row": 4,
+          "column": 2,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": ""
+        },
+        {
+          "row": 4,
+          "column": 3,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "0004"
+        },
+        {
+          "row": 5,
+          "column": 0,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "计算器"
+        },
+        {
+          "row": 5,
+          "column": 1,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "10"
+        },
+        {
+          "row": 5,
+          "column": 2,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": ""
+        },
+        {
+          "row": 5,
+          "column": 3,
+          "rowspan": 1,
+          "colspan": 1,
+          "text": "0005"
+        }
+      ],
+      "ocr": [
+        {
+          "text": "办公用品",
+          "rect": {
+            "x": 25,
+            "y": 17,
+            "width": 86,
+            "height": 21
+          }
+        },
+        {
+          "text": "数量",
+          "rect": {
+            "x": 214,
+            "y": 17,
+            "width": 44,
+            "height": 21
+          }
+        },
+        {
+          "text": "备注",
+          "rect": {
+            "x": 404,
+            "y": 16,
+            "width": 44,
+            "height": 22
+          }
+        },
+        {
+          "text": "编号",
+          "rect": {
+            "x": 594,
+            "y": 16,
+            "width": 44,
+            "height": 22
+          }
+        },
+        {
+          "text": "打印纸",
+          "rect": {
+            "x": 24,
+            "y": 74,
+            "width": 66,
+            "height": 22
+          }
+        },
+        {
+          "text": "20",
+          "rect": {
+            "x": 215,
+            "y": 77,
+            "width": 24,
+            "height": 17
+          }
+        },
+        {
+          "text": "已入库",
+          "rect": {
+            "x": 406,
+            "y": 74,
+            "width": 64,
+            "height": 22
+          }
+        },
+        {
+          "text": "0001",
+          "rect": {
+            "x": 595,
+            "y": 77,
+            "width": 46,
+            "height": 17
+          }
+        },
+        {
+          "text": "文件夹",
+          "rect": {
+            "x": 24,
+            "y": 131,
+            "width": 66,
+            "height": 23
+          }
+        },
+        {
+          "text": "15",
+          "rect": {
+            "x": 216,
+            "y": 135,
+            "width": 22,
+            "height": 17
+          }
+        },
+        {
+          "text": "0002",
+          "rect": {
+            "x": 595,
+            "y": 135,
+            "width": 50,
+            "height": 17
+          }
+        },
+        {
+          "text": "订书机",
+          "rect": {
+            "x": 24,
+            "y": 191,
+            "width": 66,
+            "height": 21
+          }
+        },
+        {
+          "text": "12",
+          "rect": {
+            "x": 216,
+            "y": 193,
+            "width": 23,
+            "height": 17
+          }
+        },
+        {
+          "text": "0003",
+          "rect": {
+            "x": 595,
+            "y": 193,
+            "width": 49,
+            "height": 17
+          }
+        },
+        {
+          "text": "签字笔",
+          "rect": {
+            "x": 24,
+            "y": 248,
+            "width": 65,
+            "height": 22
+          }
+        },
+        {
+          "text": "30",
+          "rect": {
+            "x": 215,
+            "y": 251,
+            "width": 24,
+            "height": 17
+          }
+        },
+        {
+          "text": "0004",
+          "rect": {
+            "x": 595,
+            "y": 251,
+            "width": 51,
+            "height": 17
+          }
+        },
+        {
+          "text": "计算器",
+          "rect": {
+            "x": 24,
+            "y": 306,
+            "width": 66,
+            "height": 22
+          }
+        },
+        {
+          "text": "10",
+          "rect": {
+            "x": 216,
+            "y": 309,
+            "width": 23,
+            "height": 17
+          }
+        },
+        {
+          "text": "0005",
+          "rect": {
+            "x": 595,
+            "y": 309,
+            "width": 49,
+            "height": 17
+          }
+        }
+      ]
     }
   ]
 }

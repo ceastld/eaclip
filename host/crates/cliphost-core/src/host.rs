@@ -624,6 +624,9 @@ use native_surface_requests::NativeSuperMenuKeyboard;
 
 #[path = "native_ceabox.rs"]
 mod native_ceabox;
+#[path = "native_browser_page.rs"]
+mod native_browser_page;
+pub use native_browser_page::FavoriteOpenPages;
 pub use native_ceabox::{CeaBoxNativeSnapshot, NativeCeaBoxExecuteRequest};
 #[path = "native_reopen.rs"]
 mod native_reopen;
@@ -1031,6 +1034,8 @@ struct SuperMenuRuntime {
     dpi_scale_y: f64,
     shown_at: Option<Instant>,
     content_suppress_until: Option<Instant>,
+    // A file dragged out of this presentation owns its outside mouse-up until OLE returns.
+    file_drag_generation: Option<i32>,
     /// Hub category of the last published session; the hotkey reopens it.
     last_category: Option<&'static str>,
     /// Opened from the top-edge dock: the strip sits at the screen top and
@@ -1482,7 +1487,7 @@ impl HostState {
         } else {
             None
         };
-        if background_services {
+        if background_services && extras.file_menu.show_recent_files {
             crate::file_menu_extract::start_recent_files_service();
         }
         tracing::info!(elapsed_ms = startup.elapsed().as_millis(), "Host storage and monitors initialized");
@@ -1708,6 +1713,7 @@ impl HostState {
                     dpi_scale_y: 1.0,
                     shown_at: None,
                     content_suppress_until: None,
+                    file_drag_generation: None,
                     last_category: None,
                     docked: false,
                 },
@@ -5012,6 +5018,11 @@ impl HostState {
     }
 
     pub fn favor_add_link(&self, params: &Value) -> Result<Value, String> {
+        self.add_link_at_target(params, 0, || Ok(()))
+    }
+
+    fn add_link_at_target(&self, params: &Value, target: i64,
+        verify: impl FnOnce() -> Result<(), String>) -> Result<Value, String> {
         let parent = params
             .get("parentId")
             .or_else(|| params.get("favorId"))
@@ -5026,18 +5037,20 @@ impl HostState {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
-        let tab = match url {
-            Some(url) => crate::browser::BrowserTab::from_rpc(&json!({
-                "url": url, "title": params.get("title"), "icon": params.get("icon")
-            })).unwrap(),
-            None => {
-                let value = self.quicker_browser_call("quicker.getCurrentBrowserTab")?;
-                crate::browser::BrowserTab::from_rpc(&value)
-                    .ok_or_else(|| crate::browser::UNAVAILABLE.to_string())?
-            }
+        let check_destination = || {
+            // The folder may have been removed while the extension was responding.
+            self.resolve_optional_favor_parent(parent_id.as_deref())?;
+            verify()
         };
-        // The folder may have been removed while the extension was responding.
-        self.resolve_optional_favor_parent(parent_id.as_deref())?;
+        let tab = match url {
+            Some(url) => {
+                check_destination()?;
+                crate::browser::BrowserTab::from_rpc(&json!({
+                    "url": url, "title": params.get("title"), "icon": params.get("icon")
+                })).unwrap()
+            }
+            None => self.current_browser_page(target, check_destination)?,
+        };
         let favor = FavorRecord {
             storage_revision: None,
             id: Uuid::new_v4().simple().to_string(),
@@ -5630,6 +5643,11 @@ impl HostState {
     pub fn panel_invoke(&self, params: &Value) -> Result<Value, String> {
         let _favor_id = req_str(params, "favorId")?;
         let id = req_str(params, "itemId")?;
+        #[cfg(windows)]
+        let original = {
+            let inner = self.inner.lock();
+            (inner.last_non_host_fg, inner.super_menu.generation)
+        };
         let store = self.inner.lock().store.clone();
         let item = store
             .lock()
@@ -5659,6 +5677,11 @@ impl HostState {
         }
         if panel_click_is_paste(&file_click) {
             self.favor_paste(&json!({ "id": id, "sourceHandle": source }))?;
+            return Ok(json!({ "action": "executed", "navigateFolderId": Value::Null }));
+        }
+        #[cfg(windows)]
+        if let Some(action) = native_ceabox::menu::category(&item) {
+            self.open_panel_favorite_menu(&item, action, original, || self.menu_build_context(action, ""))?;
             return Ok(json!({ "action": "executed", "navigateFolderId": Value::Null }));
         }
         self.favor_execute_menu_item(&id, 0, source)?;
@@ -6369,17 +6392,6 @@ impl HostState {
         Ok(json!([]))
     }
 
-    fn quicker_browser_call(&self, method: &str) -> Result<Value, String> {
-        let session = self.quicker_rpc.select().ok_or(crate::browser::UNAVAILABLE)?;
-        session.call(method, Value::Null, crate::quicker_rpc::BROWSER_TIMEOUT)
-    }
-
-    fn quicker_browser_tabs(&self) -> Result<Vec<crate::browser::BrowserTab>, String> {
-        let result = self.quicker_browser_call("quicker.getAllBrowserTabs")?;
-        let values = result.as_array().ok_or(crate::browser::UNAVAILABLE)?;
-        Ok(values.iter().filter_map(crate::browser::BrowserTab::from_rpc).collect())
-    }
-
     fn quicker_presentation_call(&self, method: &str, params: Value) -> Option<Value> {
         let session = self.quicker_rpc.select()?;
         match session.call(method, params, crate::quicker_rpc::INTERACTIVE_TIMEOUT) {
@@ -6677,6 +6689,28 @@ impl HostState {
         Ok(self.capture_selection_versioned(target, read)?.map(|value| value.value))
     }
 
+    // Sample inside the actual input job. A clipboard write while that job is
+    // still queued must not be mistaken for a successful copy of the selection.
+    fn send_selection_copy(
+        &self,
+        target: InputTarget,
+        guard: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) -> Result<u32, String> {
+        let before = Arc::new(std::sync::OnceLock::new());
+        let captured = before.clone();
+        self.run_input(move || {
+            guard()?;
+            target.verify()?;
+            let sequence = crate::selection_capture::current_sequence();
+            if sequence == Some(0) {
+                return Err("无法读取剪贴板状态，已停止获取选中内容。".into());
+            }
+            let _ = captured.set(sequence.unwrap_or(0));
+            crate::paste::send_ctrl_c()
+        })?;
+        before.get().copied().ok_or_else(|| "未能发送复制指令。".into())
+    }
+
     fn capture_selection_versioned<T>(
         &self,
         target: InputTarget,
@@ -6685,11 +6719,7 @@ impl HostState {
         self.require_external_effects("capture external selection")?;
         let _operation = self.clipboard_operation.lock();
         self.suppress_clipboard_capture();
-        let prev = crate::clipboard::sequence_number();
-        if !crate::clipboard::is_headless() && prev == 0 {
-            return Err("无法读取剪贴板状态，已停止获取选中内容。".into());
-        }
-        self.run_input(move || { target.verify()?; crate::paste::send_ctrl_c() })?;
+        let prev = self.send_selection_copy(target, || Ok(()))?;
         let result = if crate::clipboard::is_headless() {
             Ok(read().map(|value| crate::selection_capture::Captured {
                 value, sequence: crate::selection_capture::current_sequence(),
@@ -9923,9 +9953,14 @@ impl HostState {
         save(&next, &settings, &path)?;
         let body = next.mutation_body();
         let mut inner = self.inner.lock();
+        let show_recent = settings.show_recent_files;
+        let recent_changed = show_recent != inner.extras.file_menu.show_recent_files;
         inner.file_menu = next;
         inner.extras.file_menu = settings;
         drop(inner);
+        if recent_changed && !crate::clipboard::is_headless() {
+            crate::file_menu_extract::set_recent_files_visible(show_recent);
+        }
         self.push_event("nativeSettingsChanged", json!({ "configId": "menu_file" }));
         Ok((result, body))
     }
@@ -10293,8 +10328,8 @@ impl HostState {
     fn resolve_menu_conditions(&self, ctx: &mut crate::menu_api::MenuBuildContext) {
         if ctx.target.is_browser() && ctx.favor_menu.config_items.iter()
             .any(|cfg| cfg.is_enable && cfg.matches_window(&ctx.target) && !cfg.url_pattern.is_empty()) {
-            ctx.target.browser_url = self.quicker_browser_call("quicker.getCurrentBrowserTab").ok()
-                .and_then(|value| crate::browser::BrowserTab::from_rpc(&value)).map(|tab| tab.url);
+            ctx.target.browser_url = self.current_browser_page(ctx.target_window_handle, || Ok(()))
+                .ok().map(|tab| tab.url);
         }
         let params = crate::favor_menu::expression_params(&ctx.target);
         let deadline = Instant::now() + crate::quicker_rpc::INTERACTIVE_TIMEOUT;
@@ -10321,7 +10356,7 @@ impl HostState {
             let favorite_root = matches!(action.as_str(), "favor" | "super");
             if favorite_root || matches!(action.as_str(), "file" | "reopen") {
                 ctx.opened = crate::explorer::list_opened_folders();
-                if action != "reopen" {
+                if action != "reopen" && ctx.file_cfg.show_add_clipboard_path {
                     ctx.clipboard_path = crate::clipboard::try_read_existing_path();
                 }
             }
@@ -10431,7 +10466,7 @@ impl HostState {
         };
         let dismiss = {
             let mut inner = self.inner.lock();
-            if !inner.super_menu.visible {
+            if !inner.super_menu.visible || inner.super_menu.file_drag_generation == Some(inner.super_menu.generation) {
                 return;
             }
             let armed = inner
@@ -10459,6 +10494,14 @@ impl HostState {
     pub fn super_menu_state_detail(&self) -> Value {
         let inner = self.inner.lock();
         super_menu_detail_unlocked(&inner)
+    }
+
+    /// Pointer and animation callbacks only need the presentation identity.
+    /// Avoid copying every root row and its JSON payload on each mouse move.
+    pub fn super_menu_session_is_current(&self, session_id: &str, generation: i32) -> bool {
+        let inner = self.inner.lock();
+        inner.super_menu.visible && inner.super_menu.generation == generation
+            && inner.super_menu.session_id.as_deref() == Some(session_id)
     }
 
     /// Current display settings, without rebuilding the active menu or copying its rows.
@@ -10862,14 +10905,14 @@ impl HostState {
             && cursor.map(str::trim).unwrap_or("").is_empty()
             && !node_id.is_empty() && !node_id.eq_ignore_ascii_case("root")
         {
-            let node = self.menus.node(session_id, node_id)?;
-            if matches!(node.lazy, Some(crate::menu_api::LazyKind::OpenBrowserTabs
-                | crate::menu_api::LazyKind::BrowserTabItems { .. }))
-            {
+            let generation = self.menus.with_session(session_id, |registry| {
+                registry.begin_browser_tabs(session_id, node_id)
+            })?;
+            if let Some(generation) = generation {
                 // No host, database or menu lock while waiting on the extension.
-                let tabs = self.quicker_browser_tabs();
+                let tabs = self.open_browser_pages();
                 return self.menus.with_session(session_id, |registry| {
-                    registry.set_browser_tabs(session_id, node_id, tabs)?;
+                    registry.set_browser_tabs(session_id, node_id, generation, tabs)?;
                     registry.get_nodes(session_id, node_id, kind, cursor)
                 });
             }
@@ -10970,24 +11013,104 @@ impl HostState {
         Ok(invoke_ok(true, "Root", Value::Null))
     }
 
-    fn favor_collect_from_clipboard_menu(&self, payload: &Value, source_handle: i64) -> Result<Value, String> {
-        let mut params = json!({});
-        if let Some(parent) = favor_parent_from_payload(payload) {
-            self.resolve_optional_favor_parent(Some(&parent))?;
-            params["parentId"] = json!(parent);
-        }
-        let target = self.prepare_selection_target(source_handle)?;
-        let Some(snapshot) = self.capture_selection_snapshot(target)? else {
-            return Err("获取选中内容失败，剪贴板未更新或暂不可用。".into());
+    fn collect_menu_favorite(
+        &self,
+        payload: &Value,
+        origin: MenuFavoriteSource,
+        native: Option<&NativeSuperMenuPasteRequest>,
+    ) -> Result<Value, String> {
+        // Resolve the displayed destination before sending any input. The checked
+        // insert also verifies the folder inside the write transaction.
+        let parent = favor_parent_from_payload(payload);
+        let destination = if let Some(id) = parent.as_deref() {
+            self.store().lock().get_favor(id).ok().filter(|folder| folder.is_folder)
+                .ok_or_else(|| tr("收藏夹已失效，请重新打开菜单。", "This folder is unavailable. Reopen the menu.").to_string())?
+                .visual_title()
+        } else {
+            tr("总目录", "Top level").into()
         };
-        params = self.with_menu_favor_insert_index(params);
-        let added = self.favor_from_snapshot(&params, snapshot)?;
-        let count = added.get("count").and_then(|v| v.as_i64()).unwrap_or(0);
-        if added.get("ok") != Some(&json!(true)) || count <= 0 {
-            // C# `FavorCollector.CollectFromCliboard` → `AppHelper.ShowWarning`.
-            self.popup_warning("无剪贴板内容");
+        self.menu_native_check(native)?;
+        let snapshot = match origin {
+            MenuFavoriteSource::Selection { source, target } => {
+                self.capture_menu_favorite_selection(source, target, native)?
+            }
+            MenuFavoriteSource::Clipboard => {
+                let _operation = self.clipboard_operation.lock();
+                self.menu_native_check(native)?;
+                peek_snapshot().ok_or_else(|| tr(
+                    "暂时无法读取剪贴板，请重试。", "Cannot read the clipboard. Try again.",
+                ).to_string())?
+            }
+        };
+        self.menu_native_check(native)?;
+        let params = self.with_menu_favor_insert_index(json!({"parentId": parent}));
+        let is_action = snapshot.quicker_action.as_deref().is_some_and(|action| !action.is_empty());
+        let file_count = snapshot.files.len() as u64;
+        let count = if is_action || file_count != 0 {
+            // Keep the existing Quicker action priority and ordered file batch.
+            self.favor_from_snapshot(&params, snapshot)?["count"].as_u64().unwrap_or(0)
+        } else {
+            // Explicit menu saves should retain indentation and rich formats even
+            // for short text. A selection has no backing history row.
+            let (root, library, collect_quicker) = {
+                let inner = self.inner.lock();
+                (inner.paths.data_root.clone(), inner.paths.image_library.clone(),
+                    inner.collect_quicker.load(Ordering::Relaxed))
+            };
+            // Match the app-specific capture order (e.g. browser images with
+            // alternate text). The current clipboard may belong to any app.
+            let process = match origin {
+                MenuFavoriteSource::Selection { target, .. } if !crate::clipboard::is_headless() => {
+                    crate::window_menu::query_target(target).process_name
+                }
+                _ => String::new(),
+            };
+            let Some(mut clip) = crate::clipboard::item_from_snapshot_ordered(
+                snapshot, &root, &process, true, collect_quicker, "",
+            ) else {
+                return Err(match origin {
+                    MenuFavoriteSource::Selection { .. } => tr(
+                        "选中内容为空或不支持收藏。", "The selection is empty or unsupported.",
+                    ),
+                    MenuFavoriteSource::Clipboard => tr(
+                        "剪贴板中没有可收藏的内容。", "There is nothing to save on the clipboard.",
+                    ),
+                }.into());
+            };
+            // Clipboard PNG decoding stages images in Image/Temp. A favorite
+            // must remain usable after that directory is cleaned.
+            if clip.kind == ClipKind::ImageClipItem {
+                let path = clip.image_path.as_deref().ok_or("收藏图片缺少定位。")?;
+                let retained = crate::im_rich::copy_image_to_library_folder(path, &library);
+                if retained.is_empty() {
+                    return Err(tr("无法将图片保存到收藏库。", "Could not save the image to the library.").into());
+                }
+                clip.image_path = Some(retained);
+            }
+            let mut favor = FavorRecord::from_clip(&clip, parent);
+            favor.source_clip_id = None;
+            self.menu_native_check(native)?;
+            self.insert_favors_indexed(&[favor], favor_insert_index_from_params(&params))?;
+            1
+        };
+        if count == 0 {
+            return Err(tr("没有可收藏的内容。", "There is nothing to save.").into());
         }
-        Ok(invoke_ok(true, "None", Value::Null))
+        if !is_action && file_count > count {
+            let remaining = file_count - count;
+            self.popup_warning(&if crate::i18n::is_english() {
+                format!("Saved the first {count} to “{destination}”. Save the remaining {remaining} separately.")
+            } else {
+                format!("已收藏前 {count} 项到「{destination}」，剩余 {remaining} 项请分批收藏。")
+            });
+        } else {
+            self.popup_success(&if crate::i18n::is_english() {
+                format!("Saved {count} to “{destination}”")
+            } else {
+                format!("已收藏 {count} 项到「{destination}」")
+            });
+        }
+        Ok(invoke_ok(true, "Root", Value::Null))
     }
 
     fn favor_execute_menu_item(&self, id: &str, target_hwnd: i64, source_hwnd: i64) -> Result<Value, String> {
@@ -11029,7 +11152,11 @@ impl HostState {
                 Ok(invoke_ok(true, "None", Value::Null))
             }
             ClipKind::ActionClipItem => {
-                // API callers have no native user gesture. Keep the legacy URI path.
+                // The item may have become a native submenu since the node was built.
+                #[cfg(windows)]
+                if native_ceabox::menu::category(&item).is_some() {
+                    return Err(native_ceabox::menu::STALE.into());
+                }
                 let action_id = crate::quicker_action::action_id_from_payload(item.body_text.as_deref().unwrap_or(""))?;
                 self.run_quicker_action(&action_id, &item.execute_param)?;
                 Ok(invoke_ok(true, "None", Value::Null))
@@ -11407,9 +11534,13 @@ impl HostState {
                     Ok(invoke_ok(false, "None", Value::Null))
                 }
             }
-            Some("favor-add") => self.favor_collect_from_clipboard_menu(&node.payload, source),
+            Some("favor-add") => self.collect_menu_favorite(
+                &node.payload, MenuFavoriteSource::Selection { source, target }, native,
+            ),
             Some("file-add-opened-root") => Ok(invoke_ok(false, "None", Value::Null)),
-            Some("favor-add-clipboard") => self.favor_collect_from_clipboard_menu(&node.payload, source),
+            Some("favor-add-clipboard") => self.collect_menu_favorite(
+                &node.payload, MenuFavoriteSource::Clipboard, native,
+            ),
             Some("favor-add-dirs") => {
                 // C# FavorItemAdder.AddDirs → FileUtils.SelectDirectories + InsertAndSave.
                 let picked = self.pick_directories_menu(&json!({}), native);
@@ -11437,21 +11568,42 @@ impl HostState {
                 }
                 Ok(invoke_ok(true, "Root", Value::Null))
             }
-            Some("favor-add-link") => match self.favor_add_link(&self.with_menu_favor_insert_index(node.payload.clone())) {
-                Ok(_) => Ok(invoke_ok(true, "None", Value::Null)),
-                Err(message) => {
-                    // C# `FavorItemAdder.AddLinkAsync` catches and `ShowWarning`.
+            Some("favor-add-link") => {
+                if target == 0 { return Err(crate::browser::UNAVAILABLE.into()); }
+                if let Some(ticket) = native { ticket.verify_browser_receiver()?; }
+                let result = self.add_link_at_target(
+                    &self.with_menu_favor_insert_index(node.payload.clone()), target, || {
+                        self.menu_native_check(native)?;
+                        if let Some(ticket) = native { ticket.verify_browser_receiver()?; }
+                        Ok(())
+                    });
+                if let Err(message) = result {
+                    self.menu_native_check(native)?;
                     self.popup_warning(&message);
-                    Ok(invoke_ok(true, "None", Value::Null))
                 }
+                Ok(invoke_ok(true, "None", Value::Null))
             },
             Some("favor-add-open-tab") => {
-                self.favor_add_link(&self.with_menu_favor_insert_index(node.payload.clone()))?;
+                // A tab entry must never fall back to the "add current page" operation.
+                if node.payload["url"].as_str().is_none_or(|url| url.trim().is_empty()) {
+                    return Err("页面地址不可用，请重新展开列表。".into());
+                }
+                self.add_link_at_target(&self.with_menu_favor_insert_index(node.payload.clone()), 0, || {
+                    self.menu_native_check(native)?;
+                    let current = self.browser_page_source();
+                    self.menus.with_session(session_id, |registry| {
+                        if registry.browser_tab_matches(session_id, node_id, &current) {
+                            Ok(())
+                        } else {
+                            Err(native_browser_page::SOURCE_CHANGED.into())
+                        }
+                    })
+                })?;
                 Ok(invoke_ok(true, "None", Value::Null))
             }
             Some("favor-add-open-tabs-empty") => {
                 self.popup_warning(node.payload.get("message").and_then(Value::as_str)
-                    .unwrap_or(crate::browser::UNAVAILABLE));
+                    .unwrap_or("请检查 Reflex Browser 的连接和书签来源。"));
                 Ok(invoke_ok(true, "None", Value::Null))
             }
             Some("text") => {
@@ -11621,11 +11773,18 @@ impl HostState {
         {
             return Ok(());
         }
+        self.activate_opened_or_reopen(&opened)
+    }
+
+    fn activate_opened_or_reopen(&self, opened: &[crate::explorer::OpenedFolder]) -> Result<(), String> {
         if let Some(first) = opened.iter().find(|f| f.hwnd != 0) {
             return crate::menu_api::activate_window(first.hwnd);
         }
-        self.reopen_last_folder()?;
-        Ok(())
+        // Third-party panes provide a directory, not an activatable Explorer tab.
+        if let Some(folder) = opened.iter().find(|f| !f.path.trim().is_empty()) {
+            return self.open_shell_target(&folder.path);
+        }
+        self.reopen_last_folder().map(|_| ())
     }
 
     fn execute_opened_folder_item(
@@ -11738,6 +11897,10 @@ impl HostState {
         verify: Arc<dyn Fn() -> Result<(), String> + Send + Sync>) -> Result<(), String> {
         crate::quicker_action::require_windows()?;
         self.require_external_effects("run an external Quicker action")?;
+        #[cfg(windows)]
+        if native_ceabox::menu::category(item).is_some() {
+            return Err(native_ceabox::menu::STALE.into());
+        }
         let action_id = crate::quicker_action::action_id_from_payload(
             item.body_text.as_deref().unwrap_or(""),
         )?;
@@ -13188,7 +13351,8 @@ impl HostState {
                     "cloud": body
                 })))
             }
-            HostVerb::Collect { kind, title, data } => self.execute_collect_verb(kind, title, data),
+            HostVerb::Collect { kind, title, data } => self.execute_collect_verb(kind, title, data,
+                ctx.map_or(0, |context| context.target_window_handle)),
             HostVerb::Panel { action, id } => self.execute_panel_verb(action, id, ctx),
             HostVerb::Paste {
                 index,
@@ -13554,7 +13718,7 @@ impl HostState {
         }))
     }
 
-    fn execute_collect_verb(&self, kind: String, title: String, data: String) -> Result<Value, String> {
+    fn execute_collect_verb(&self, kind: String, title: String, data: String, target: i64) -> Result<Value, String> {
         if kind != "text" {
             self.require_external_effects("collect external application content")?;
         }
@@ -13606,9 +13770,7 @@ impl HostState {
             execute_param: String::new(),
             },
             "link" => {
-                let value = self.quicker_browser_call("quicker.getCurrentBrowserTab")?;
-                let tab = crate::browser::BrowserTab::from_rpc(&value)
-                    .ok_or_else(|| crate::browser::UNAVAILABLE.to_string())?;
+                let tab = self.current_browser_page(target, || Ok(()))?;
                 FavorRecord {
                     storage_revision: None,
                     id: Uuid::new_v4().as_simple().to_string(),
@@ -15884,6 +16046,11 @@ fn favor_insert_index_from_params(params: &Value) -> i32 {
         .or_else(|| params.get("InsertIndex"))
         .and_then(|v| v.as_i64())
         .unwrap_or(-1) as i32
+}
+
+enum MenuFavoriteSource {
+    Selection { source: i64, target: i64 },
+    Clipboard,
 }
 
 fn favor_parent_from_payload(payload: &Value) -> Option<String> {
@@ -21684,6 +21851,39 @@ mod tests {
     }
 
     #[test]
+    fn file_menu_entry_switches_default_on_and_survive_partial_updates_and_restart() {
+        crate::clipboard::force_headless(true);
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::from_data_root(dir.path().join("menu-entry-options"));
+        std::fs::create_dir_all(&paths.configs).unwrap();
+        std::fs::write(paths.configs.join("FileMenuConfig.json"),
+            r#"{"Files":"custom","ShowExtension":false}"#).unwrap();
+        let mut host = HostState::open(paths.clone(), 28965).unwrap();
+        let check = |host: &HostState, recent: bool, paste: bool| {
+            let form = host.settings_form_get(&json!({"configId":"menu_file"})).unwrap();
+            let fields = form["fields"].as_array().unwrap();
+            for (key, shown) in [("ShowRecentFiles", recent), ("ShowAddClipboardPath", paste), ("ShowExtension", false)] {
+                let field = fields.iter().find(|field| field["key"] == key).unwrap();
+                assert_eq!(field["value"], shown, "{key}");
+            }
+            assert_eq!(host.file_menu_snapshot()["paths"], json!(["custom"]));
+        };
+        check(&host, true, true);
+        for (values, recent, paste) in [
+            (json!({"ShowRecentFiles":false}), false, true),
+            (json!({"ShowAddClipboardPath":false}), false, false),
+            (json!({"ShowRecentFiles":true}), true, false),
+            (json!({"ShowAddClipboardPath":true}), true, true),
+        ] {
+            host.settings_form_update(&json!({"configId":"menu_file","values":values})).unwrap();
+            check(&host, recent, paste);
+            drop(host);
+            host = HostState::open(paths.clone(), 28965).unwrap();
+            check(&host, recent, paste);
+        }
+    }
+
+    #[test]
     fn file_menu_settings_clear_survives_restart() {
         crate::clipboard::force_headless(true);
         let dir = tempdir().unwrap();
@@ -21970,6 +22170,19 @@ mod tests {
         };
         let request = host.capture_native_super_menu_action(&session, generation, 200).unwrap();
         (node_id, request)
+    }
+
+    #[test]
+    fn opened_folder_root_uses_a_live_manager_path_before_closed_history() {
+        let (root, host) = file_browser_native_menu_test_host();
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let captured = opened.clone();
+        host.set_shell_open_runner(move |path| { captured.lock().push(path.to_string()); Ok(()) });
+        let path = root.path().to_string_lossy().into_owned();
+        host.activate_opened_or_reopen(&[crate::explorer::OpenedFolder {
+            hwnd: 0, title: "项目".into(), path: path.clone(),
+        }]).unwrap();
+        assert_eq!(*opened.lock(), vec![path]);
     }
 
     #[test]
@@ -24240,9 +24453,10 @@ mod tests {
         let dir = tempdir().unwrap();
         let host = HostState::open(AppPaths::from_data_root(dir.path().join("BetterClipTauri")), 28965).unwrap();
         let _guard = crate::clipboard::install_test_snapshot(ClipboardSnapshot {
-            text: Some("menu-clip-favor".into()),
+            text: Some("  menu-clip-favor\r\n".into()),
             ..ClipboardSnapshot::default()
         });
+        host.set_input_runner(|_| panic!("saving the current clipboard must not send Ctrl+C"));
         let session = host.menu_create_session("favor");
         let adder = session["root"]["items"]
             .as_array()
@@ -24273,7 +24487,8 @@ mod tests {
         let favors = host.inner.lock().store.lock().list_favors().unwrap();
         assert!(favors
             .iter()
-            .any(|f| f.body_text.as_deref() == Some("menu-clip-favor")));
+            .any(|f| f.body_text.as_deref() == Some("  menu-clip-favor\r\n") && f.parent_id.is_none()));
+        assert_eq!(host.take_toast_push().unwrap()["message"], "已收藏 1 项到「总目录」");
     }
 
     #[test]

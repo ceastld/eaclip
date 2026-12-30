@@ -172,6 +172,12 @@ impl TextEngine {
     pub fn clear_prepared(&mut self) { self.prepared = None; }
     pub fn commit_hit(&mut self) { self.painted = self.prepared.take(); }
 
+    pub fn reticket(&mut self, previous: u64, generation: u64) {
+        if let Some((ticket, ..)) = &mut self.painted {
+            if *ticket == previous { *ticket = generation; }
+        }
+    }
+
     pub unsafe fn hit(&self, generation: u64, x: i32, y: i32) -> Option<String> {
         let (painted, left, top, clip) = self.painted?;
         if painted != generation || x < clip.left || x >= clip.right || y < clip.top || y >= clip.bottom {

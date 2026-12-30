@@ -60,7 +60,7 @@ fn fixtures() -> Fixtures {
     let bytes = std::fs::read(fixture_root().join("ground-truth.json")).unwrap();
     let fixtures: Fixtures = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(fixtures.schema_version, 1);
-    assert_eq!(fixtures.fixtures.len(), 14);
+    assert_eq!(fixtures.fixtures.len(), 16);
     fixtures
 }
 impl Fixture {
@@ -157,7 +157,8 @@ fn table_eval_synthetic_fixture_grid_and_text_contracts() {
         let source = fixture.source();
         let predicted = crate::table_layout::recognize(&source, Some(&image))
             .unwrap_or_else(|| panic!("{} 未产生表格", fixture.name));
-        let metrics = table_metrics::evaluate(&predicted, &fixture.truth()).unwrap();
+        let truth = fixture.truth();
+        let metrics = table_metrics::evaluate(&predicted, &truth).unwrap();
         assert_eq!(metrics.cell_f1, 1., "{} 结构 {:?}", fixture.name, predicted);
         assert_eq!(
             metrics.cell_text_f1, 1.,
@@ -166,6 +167,12 @@ fn table_eval_synthetic_fixture_grid_and_text_contracts() {
         );
         assert_eq!(metrics.teds_lite, 1., "{} TEDS", fixture.name);
         assert_eq!(metrics.cer, 0., "{} CER", fixture.name);
+        assert_eq!(
+            crate::table_export::tsv(&predicted).unwrap(),
+            crate::table_export::tsv(&truth).unwrap(),
+            "{} TSV",
+            fixture.name
+        );
     }
 }
 
@@ -211,21 +218,83 @@ fn legacy_output_grid(
     grid
 }
 
-#[test]
-#[ignore = "需要本机已有 Tiny OCR 模型缓存；不下载模型，不打开窗口"]
-fn table_eval_real_ocr_reports_source_metrics_and_tag_buckets() {
-    let owner = crate::recognition::task::CancelOwner::new();
+fn require_tiny_cache(task: &crate::recognition::task::TaskToken) {
     assert!(
-        crate::ppocr::assets::cached_cancellable(&owner.token())
+        crate::ppocr::assets::cached_cancellable(task)
             .unwrap()
             .is_some(),
         "请先通过应用完成 Tiny OCR 依赖准备，再运行真实评测"
     );
+}
+
+#[test]
+#[ignore = "需要本机已有 Tiny OCR 缓存，首次运行可能按需下载 SLANet_plus 结构模型"]
+fn table_eval_structure() {
+    use crate::pin_view::table_copy::TableCopy;
+    let owner = crate::recognition::task::CancelOwner::new();
+    let task = owner.token();
+    require_tiny_cache(&task);
+    let cases = fixtures().fixtures;
+    let count = cases.len();
+    let (mut f1, mut text_f1, mut exact) = (0., 0., 0usize);
+    for fixture in cases {
+        let image = crate::export::read_image(&fixture_root().join(&fixture.image)).unwrap();
+        let (source, table) = crate::ppocr::table::recognize_cancellable(
+            &image,
+            crate::ppocr::OcrProfile::Tiny,
+            &task,
+        )
+        .unwrap()
+        .into_parts();
+        let selected = TableCopy::with_structure(&source, (), 0, table.grid, table.region);
+        let truth = fixture.truth();
+        let expected = crate::table_export::tsv(&truth).unwrap();
+        let actual = selected.text(&(), 0, &source.text);
+        if let Some(grid) = selected.grid(&(), 0, &source.text) {
+            let scores = table_metrics::evaluate(grid, &truth).unwrap();
+            f1 += scores.cell_f1;
+            text_f1 += scores.cell_text_f1;
+            println!(
+                "{} {:?} {}x{} F1={:.3} TextF1={:.3}",
+                fixture.name,
+                grid.source,
+                grid.rows(),
+                grid.columns(),
+                scores.cell_f1,
+                scores.cell_text_f1
+            );
+        } else {
+            println!("{} 无表格 0x0 F1=0.000 TextF1=0.000", fixture.name);
+        }
+        if let Some(warning) = table.warning {
+            println!("  {warning}");
+        }
+        if actual == Some(expected.as_str()) {
+            exact += 1;
+        } else {
+            println!("  TSV 预期 {expected:?}\n  TSV 实际 {actual:?}");
+        }
+    }
+    println!(
+        "[全部] n={count} F1={:.3} TextF1={:.3} TSV 完全匹配 {exact}/{count}",
+        f1 / count as f64,
+        text_f1 / count as f64
+    );
+}
+
+#[test]
+#[ignore = "需要本机已有 Tiny OCR 模型缓存；不下载模型，不打开窗口"]
+fn table_eval_real_ocr_reports_source_metrics_and_tag_buckets() {
+    let owner = crate::recognition::task::CancelOwner::new();
+    require_tiny_cache(&owner.token());
     let mut buckets: BTreeMap<String, Vec<(TableMetrics, TableMetrics)>> = BTreeMap::new();
     let mut recognized = 0usize;
     let mut legacy_recognized = 0usize;
-    println!("评测范围：14 张合成浅色/深色/有线/无线/合并夹具，不含 RTL 或倒序来源；新结果使用生产 TableCopy 最终择优。");
-    for fixture in fixtures().fixtures {
+    let mut exact = 0usize;
+    let cases = fixtures().fixtures;
+    let count = cases.len();
+    println!("评测 {count} 张合成夹具的规则结果与旧矩阵，不含 RTL 或倒序来源。");
+    for fixture in cases {
         let image = crate::export::read_image(&fixture_root().join(&fixture.image)).unwrap();
         let started = Instant::now();
         let source = crate::ppocr::recognize(&image).unwrap();
@@ -271,6 +340,7 @@ fn table_eval_real_ocr_reports_source_metrics_and_tag_buckets() {
             table_metrics::evaluate(grid, &truth).unwrap()
         });
         recognized += usize::from(final_tsv.is_some());
+        exact += usize::from(final_tsv == Some(crate::table_export::tsv(&truth).unwrap().as_str()));
         legacy_recognized += usize::from(legacy.is_some());
         println!(
             "{} OCR={:.1}ms Grid={:.1}ms",
@@ -333,7 +403,7 @@ fn table_eval_real_ocr_reports_source_metrics_and_tag_buckets() {
             );
         }
     }
-    println!("实际 TSV 新最终 {recognized}/14，旧矩阵 {legacy_recognized}/14；无最终 TSV 计零分；SLANet 对照未接入");
+    println!("实际 TSV 规则识别 {recognized}/{count}，完全匹配 {exact}/{count}，旧矩阵 {legacy_recognized}/{count}。无最终 TSV 计零分。结构模型另见 table_eval_structure。");
 }
 
 /// 可视化口径：导出每张夹具的 OCR 行框、自动检测与手动表格识别的单元格和耗时，

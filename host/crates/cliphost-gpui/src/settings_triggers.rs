@@ -705,7 +705,11 @@ impl SettingsForm {
     ) -> gpui::Stateful<gpui::Div> {
         #[cfg(all(windows, feature = "fusion"))]
         if self.config_id == "trigger" {
-            return self.unified_action_row(field, t, window, cx);
+            let width = widgets::row_width(
+                f32::from(window.viewport_size().width),
+                &self.tokens.settings,
+            );
+            return self.unified_action_row(field, t, width, cx);
         }
         let key = field["key"].as_str().unwrap_or_default();
         let palette = self.palette(t);
@@ -800,24 +804,24 @@ impl SettingsForm {
             })
     }
 
-    pub(super) fn shortcut_control(
+    fn shortcut_box(
         &self,
-        field: &Value,
+        id: SharedString,
+        value: &str,
+        capturing: bool,
         t: &ThemeTokens,
         cx: &Context<Self>,
-    ) -> AnyElement {
-        let key = field["key"].as_str().unwrap_or_default().to_string();
-        let capturing = self.capture.as_deref() == Some(&key);
-        let value = text_value(field);
-        let default = global_hotkey::shortcut(&key)
-            .map(|s| s.default_chord())
-            .unwrap_or_default();
+    ) -> gpui::Stateful<gpui::Div> {
+        #[cfg(all(windows, feature = "fusion"))]
+        if self.config_id == "trigger" {
+            let keys = (!capturing && !value.is_empty()).then(|| vec![hotkey_display(value)]);
+            return rustshot::embedded_view::ActionList::shortcut_field(id, keys, capturing, cx)
+                .min_w_0()
+                .flex_1();
+        }
         let palette = self.palette(t);
-        let id = SharedString::from(format!("hotkey-{key}"));
         let hover = self.hover_progress(&id, motion::HOVER);
-        let click = key.clone();
-        let keyboard = key.clone();
-        let recorder = div()
+        div()
             .id(id.clone())
             .min_w_0()
             .flex_1()
@@ -842,10 +846,41 @@ impl SettingsForm {
             .cursor_pointer()
             .on_hover(Self::hover_listener(id, cx))
             .when(capturing, |d| {
+                d.text_color(color(&t.accent))
+                    .child(tr("请按下组合键…", "Press shortcut…"))
+            })
+            .when(!capturing && value.is_empty(), |d| {
+                d.text_color(palette.description)
+                    .child(tr("点击设置", "Set shortcut"))
+            })
+            .when(!capturing && !value.is_empty(), |d| {
+                d.text_color(color(&t.text))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(hotkey_display(value))
+            })
+    }
+
+    pub(super) fn shortcut_control(
+        &self,
+        field: &Value,
+        t: &ThemeTokens,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let key = field["key"].as_str().unwrap_or_default().to_string();
+        let capturing = self.capture.as_deref() == Some(&key);
+        let value = text_value(field);
+        let default = global_hotkey::shortcut(&key)
+            .map(|s| s.default_chord())
+            .unwrap_or_default();
+        let palette = self.palette(t);
+        let id = SharedString::from(format!("hotkey-{key}"));
+        let click = key.clone();
+        let keyboard = key.clone();
+        let recorder = self
+            .shortcut_box(id, &value, capturing, t, cx)
+            .when(capturing, |d| {
                 d.track_focus(&self.capture_focus)
                     .on_key_down(cx.listener(Self::capture_key))
-                    .text_color(color(&t.accent))
-                    .child(tr("请按下组合键…", "Press shortcut…"))
             })
             .when(!capturing, |d| {
                 d.when_some(self.choice_focus.get(&key), |d, focus| {
@@ -865,15 +900,6 @@ impl SettingsForm {
                             window.prevent_default();
                             cx.stop_propagation();
                         }))
-                })
-                .when(value.is_empty(), |d| {
-                    d.text_color(palette.description)
-                        .child(tr("点击设置", "Set shortcut"))
-                })
-                .when(!value.is_empty(), |d| {
-                    d.text_color(color(&t.text))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(hotkey_display(&value))
                 })
             })
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1017,5 +1043,18 @@ mod tests {
             !index.matches("HotkeyCaptureOcr", &ids).is_empty(),
             cfg!(all(windows, feature = "fusion"))
         );
+        #[cfg(all(windows, feature = "fusion"))]
+        for query in [
+            tr("截图+识别+复制", "Capture and copy text"),
+            "截图识别复制",
+            "框选识别并复制文字",
+        ] {
+            assert!(
+                index.matches(query, &ids).iter().any(|hit| {
+                    hit.config_id == "trigger" && hit.field_keys.contains("HotkeyCaptureOcr")
+                }),
+                "{query}"
+            );
+        }
     }
 }

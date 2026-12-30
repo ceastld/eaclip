@@ -430,6 +430,8 @@ impl Default for MenuGlobalSettings {
 pub struct FileMenuSettings {
     pub prefer_internal_browser: bool,
     pub expand_opened_folder: bool,
+    pub show_recent_files: bool,
+    pub show_add_clipboard_path: bool,
     pub files: String,
     pub file_sort_type: String,
     pub show_type: String,
@@ -450,6 +452,8 @@ impl Default for FileMenuSettings {
         Self {
             prefer_internal_browser: false,
             expand_opened_folder: true,
+            show_recent_files: true,
+            show_add_clipboard_path: true,
             files: String::new(),
             file_sort_type: "NA".into(),
             show_type: "dir_file".into(),
@@ -899,6 +903,12 @@ pub fn file_menu_fields(cfg: &FileMenuSettings) -> Vec<Value> {
         f("FileSearchParttern", tr("筛选文件", "File filter"), "", "", "text", 6, json!(cfg.file_search_parttern)),
         f("ShowHiddenFiles", tr("显示隐藏文件", "Hidden files"), "", "", "boolean", 7, json!(cfg.show_hidden_files)),
         f("SplitDirAndFile", tr("文件夹和文件分开显示", "Group folders & files"), "", "", "boolean", 8, json!(cfg.split_dir_and_file)),
+        f("ShowRecentFiles", tr("显示「最近使用的文件」", "Show recent files"),
+            tr("也控制文件对话框中收藏菜单的同名入口。", "Also applies to Favorites in file dialogs."),
+            "", "boolean", 9, json!(cfg.show_recent_files)),
+        f("ShowAddClipboardPath", tr("显示「粘贴路径添加」", "Show Add path from clipboard"),
+            tr("仅在剪贴板中有可用路径时显示。", "Shown only when the clipboard contains a valid path."),
+            "", "boolean", 10, json!(cfg.show_add_clipboard_path)),
         // 2026-10-31: the top-edge file line is shelved in favor of the
         // Super menu dock; its TopEdgeLine fields stay stored but unlisted.
     ]
@@ -1056,6 +1066,12 @@ pub fn apply_file_menu(cfg: &mut FileMenuSettings, values: &Value) {
     }
     if let Some(v) = take_bool(values, "ExpandOpenedFolder") {
         cfg.expand_opened_folder = v;
+    }
+    if let Some(v) = take_bool(values, "ShowRecentFiles") {
+        cfg.show_recent_files = v;
+    }
+    if let Some(v) = take_bool(values, "ShowAddClipboardPath") {
+        cfg.show_add_clipboard_path = v;
     }
     take_str(values, "Files").inspect(|v| cfg.files = v.clone());
     take_str(values, "FileSortType").inspect(|v| cfg.file_sort_type = v.clone());

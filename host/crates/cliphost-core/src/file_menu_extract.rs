@@ -550,6 +550,14 @@ pub fn start_recent_files_service() {
     let _ = global_recent_files();
 }
 
+/// A menu hidden at startup has no service yet. Its first expansion after
+/// re-enabling will initialize the service through list_recent_files.
+pub(crate) fn set_recent_files_visible(visible: bool) {
+    if let Some(service) = GLOBAL_RECENT_FILES.get() {
+        service.set_visible(visible);
+    }
+}
+
 /// Super Menu lazy children: C# `WhenReadyAsync(5s)` then `GetRecentFiles()`.
 pub fn list_recent_files() -> Vec<String> {
     let svc = global_recent_files();
@@ -567,6 +575,7 @@ fn global_recent_files() -> &'static RecentFilesService {
 
 struct RecentFilesState {
     cache: Option<(Instant, Vec<String>)>,
+    visible: bool,
     refresh_inflight: bool,
     debounce_scheduled: bool,
 }
@@ -588,6 +597,7 @@ impl RecentFilesService {
             headless,
             state: Arc::new(Mutex::new(RecentFilesState {
                 cache: None,
+                visible: true,
                 refresh_inflight: false,
                 debounce_scheduled: false,
             })),
@@ -603,10 +613,27 @@ impl RecentFilesService {
         self.request_refresh();
     }
 
+    fn set_visible(&self, visible: bool) {
+        let mut st = self.state.lock();
+        if st.visible == visible {
+            return;
+        }
+        st.visible = visible;
+        drop(st);
+        if visible {
+            self.request_refresh();
+        } else {
+            self.ready.notify_all();
+        }
+    }
+
     /// C# `GetRecentFiles`: empty until the first snapshot; expired snapshots still return.
     pub fn get_recent_files(&self) -> Vec<String> {
         let (paths, expired, missing) = {
             let st = self.state.lock();
+            if !st.visible {
+                return Vec::new();
+            }
             match &st.cache {
                 Some((at, paths)) => (
                     paths.clone(),
@@ -625,7 +652,7 @@ impl RecentFilesService {
     /// C# `WhenReadyAsync`.
     pub fn wait_ready(&self, timeout: Duration) {
         let mut st = self.state.lock();
-        if st.cache.is_some() {
+        if !st.visible || st.cache.is_some() {
             return;
         }
         let _ = self.ready.wait_for(&mut st, timeout);
@@ -635,7 +662,7 @@ impl RecentFilesService {
     pub fn on_recent_folder_changed(&self) {
         {
             let mut st = self.state.lock();
-            if st.debounce_scheduled {
+            if !st.visible || st.debounce_scheduled {
                 return;
             }
             st.debounce_scheduled = true;
@@ -651,7 +678,7 @@ impl RecentFilesService {
     pub fn request_refresh(&self) {
         {
             let mut st = self.state.lock();
-            if st.refresh_inflight {
+            if !st.visible || st.refresh_inflight {
                 return;
             }
             st.refresh_inflight = true;
@@ -1078,6 +1105,22 @@ mod tests {
         svc.seed_cache(vec![r"C:\stale.txt".into()], RECENT_CACHE_TTL + Duration::from_secs(5));
         assert_eq!(svc.get_recent_files(), vec![r"C:\stale.txt"]);
         assert!(svc.refresh_count() >= 2);
+    }
+
+    #[test]
+    fn recent_files_visibility_pauses_refresh_and_resumes_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = RecentFilesService::new(dir.path().to_path_buf(), true);
+        svc.set_visible(false);
+        svc.on_recent_folder_changed();
+        svc.request_refresh();
+        assert!(svc.get_recent_files().is_empty());
+        assert!(!svc.state.lock().debounce_scheduled);
+        assert_eq!(svc.refresh_count(), 0);
+        svc.set_visible(true);
+        svc.set_visible(true);
+        svc.wait_ready(RECENT_READY_WAIT);
+        assert_eq!(svc.refresh_count(), 1);
     }
 
     #[test]

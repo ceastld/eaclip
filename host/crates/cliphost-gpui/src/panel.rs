@@ -41,6 +41,8 @@ use crate::{
 
 #[cfg(windows)]
 use crate::native_interactions::{DropDestination, NativeInteractionEvent, NativeInteractions};
+#[cfg(windows)]
+use crate::favorites::open_pages;
 use crate::{service::NativeHost, view::next_native_session};
 #[path = "panel_surfaces.rs"]
 mod surfaces;
@@ -467,6 +469,8 @@ fn panel_icon_revision(item: &Value, tree: &Value) -> Value {
 
 #[derive(Clone)]
 enum Dialog {
+    #[cfg(windows)]
+    OpenPages(open_pages::OpenPages),
     Rename {
         id: String,
         revision: String,
@@ -1307,7 +1311,13 @@ impl PanelWindow {
             cx.subscribe_in(&name, window, |this, _, event, window, cx| match event {
                 SearchEvent::Submit => this.submit_dialog(window, cx),
                 SearchEvent::Escape => this.close_dialog(window, cx),
-                SearchEvent::Changed(_) => {}
+                SearchEvent::Changed(_query) => {
+                    #[cfg(windows)]
+                    if let Some(Dialog::OpenPages(picker)) = &mut this.dialog {
+                        picker.filter(_query);
+                        cx.notify();
+                    }
+                }
             });
         let body_subscription =
             cx.subscribe_in(&body, window, |this, _, event, window, cx| match event {
@@ -2527,7 +2537,8 @@ impl PanelWindow {
                     MenuAction::tile("add-action-hint", tr("动作", "Action")),
                     MenuAction::tile(
                         "add-link",
-                        tr("添加当前打开网址", "Add current URL"),
+                        if cfg!(windows) { tr("打开的页面…", "Open pages…") }
+                        else { tr("添加当前打开网址", "Add current URL") },
                     ),
                     MenuAction::tile("add-files", tr("文件", "Files")),
                     MenuAction::tile("add-directories", tr("文件夹", "Folders")),
@@ -2585,14 +2596,10 @@ impl PanelWindow {
                     .into(),
                 )
             }
-            "add-clipboard" | "add-link" => {
+            "add-clipboard" => {
                 let parent = text(&self.page, "currentFavorId");
                 self.run(true, cx, move |host| {
-                    if key == "add-link" {
-                        host.favor_add_link(&json!({"parentId":parent}))
-                    } else {
-                        host.favor_from_clipboard(&json!({"parentId":parent}))
-                    }
+                    host.favor_from_clipboard(&json!({"parentId":parent}))
                 });
             }
             "add-files" | "add-directories" => {
@@ -2664,7 +2671,7 @@ impl PanelWindow {
                 });
             }
             "rename" | "delete" | "move" | "new-folder" | "new-root-folder" | "add-text"
-            | "add-batch-text" => {
+            | "add-batch-text" | "add-link" => {
                 let view = cx.weak_entity();
                 let lifetime = self.lifetime();
                 let owner = self.window;
@@ -2675,6 +2682,13 @@ impl PanelWindow {
                                 return;
                             }
                             match key {
+                                #[cfg(windows)]
+                                "add-link" => this.pick_open_page(window, cx),
+                                #[cfg(not(windows))]
+                                "add-link" => {
+                                    let parent = text(&this.page, "currentFavorId");
+                                    this.run(true, cx, move |host| host.favor_add_link(&json!({"parentId":parent})));
+                                }
                                 "rename" => {
                                     if let Some(id) = ids.first() {
                                         this.rename(id.clone(), window, cx);
@@ -2742,6 +2756,15 @@ impl PanelWindow {
         }
         self.close_menu(cx);
         self.dialog_generation = self.dialog_generation.wrapping_add(1);
+        #[cfg(windows)]
+        self.name.update(cx, |input, cx| {
+            let placeholder = if matches!(dialog, Dialog::OpenPages(_)) {
+                tr("按标题或网址筛选", "Filter by title or URL")
+            } else {
+                tr("名称", "Name")
+            };
+            input.set_placeholder(placeholder, cx);
+        });
         self.dialog = Some(dialog);
         self.error = None;
         self.host
@@ -2785,6 +2808,41 @@ impl PanelWindow {
         window.blur();
         self.focus.focus(window);
         cx.notify();
+    }
+
+    #[cfg(windows)]
+    fn pick_open_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.action_available() || self.dialog.is_some() || self.settings_forms.is_some() {
+            return;
+        }
+        let picker = open_pages::OpenPages::new(text(&self.page, "currentFavorId"));
+        self.open_dialog(Dialog::OpenPages(picker), String::new(), window, cx);
+        let generation = self.dialog_generation;
+        let lifetime = self.lifetime();
+        let host = self.host.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { host.favorite_open_pages() }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.dialog_generation != generation || !this.accepts(&lifetime) {
+                    return;
+                }
+                if let Some(Dialog::OpenPages(picker)) = &mut this.dialog {
+                    picker.finish(result, this.name.read(cx).text());
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
+    #[cfg(windows)]
+    fn save_open_page(&mut self, choice: open_pages::Choice, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.action_available() || self.name.read(cx).is_composing() {
+            return;
+        }
+        let Some(Dialog::OpenPages(picker)) = &self.dialog else { return; };
+        if let Some(action) = picker.save(choice, &text(&self.page, "currentFavorId")) {
+            self.run_dialog(action, window, cx);
+        }
     }
 
     fn rename(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -2876,6 +2934,8 @@ impl PanelWindow {
                     }
                     Ok(json!({"ok":true}))
                 }),
+                #[cfg(windows)]
+                Some(Dialog::OpenPages(_)) => return,
                 _ => {
                     self.error = Some(tr("请输入内容", "Enter content").into());
                     cx.notify();
@@ -3862,6 +3922,8 @@ impl PanelWindow {
         let dialog = self.dialog.clone()?;
         let t = self.tokens.theme(self.dark).clone();
         let heading = match dialog {
+            #[cfg(windows)]
+            Dialog::OpenPages(_) => tr("从打开的页面添加", "Add from open pages"),
             Dialog::Rename { .. } => tr("编辑标题", "Edit title"),
             Dialog::AddFolder { .. } => tr("添加收藏夹", "Add folder"),
             Dialog::AddText { batch: true, .. } => tr("批量添加文本", "Add text lines"),
@@ -3879,6 +3941,10 @@ impl PanelWindow {
             </div>
         };
         match dialog {
+            #[cfg(windows)]
+            Dialog::OpenPages(picker) => {
+                card = card.child(self.name.clone()).child(picker.list(&t, cx, Self::save_open_page));
+            }
             Dialog::Rename { .. } | Dialog::AddFolder { .. } => {
                 card = card.child(self.name.clone())
             }
@@ -3955,7 +4021,10 @@ impl PanelWindow {
                     }
                 })),
         );
-        if !matches!(self.dialog, Some(Dialog::Move { .. })) {
+        let show_save = !matches!(self.dialog, Some(Dialog::Move { .. }));
+        #[cfg(windows)]
+        let show_save = show_save && !matches!(self.dialog, Some(Dialog::OpenPages(_)));
+        if show_save {
             actions = actions.child(
                 self.button(
                     "panel-dialog-submit",

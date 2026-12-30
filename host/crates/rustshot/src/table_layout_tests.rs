@@ -127,6 +127,93 @@ fn table_layout_all_text_columns_and_empty_cell_are_allowed() {
 }
 
 #[test]
+fn table_layout_sparse_middle_column_survives_empty_body_cells() {
+    let source = source(&[
+        vec![("项目", 10, 40), ("备注", 120, 40), ("金额", 230, 40)],
+        vec![("甲", 10, 40), ("已付", 118, 45), ("100", 240, 30)],
+        vec![("乙", 10, 40), ("30", 250, 20)],
+        vec![("丙", 10, 40), ("50", 250, 20)],
+        vec![("丁", 10, 40), ("200", 240, 30)],
+    ]);
+    let grid = recognize(&source, None).unwrap();
+    assert_eq!((grid.rows(), grid.columns()), (5, 3));
+    assert_eq!(
+        crate::table_export::tsv(&grid).unwrap(),
+        "项目\t备注\t金额\r\n甲\t已付\t100\r\n乙\t\t30\r\n丙\t\t50\r\n丁\t\t200"
+    );
+}
+
+#[test]
+fn table_layout_sparse_middle_and_trailing_empty_cells_keep_distinct_columns() {
+    let mut rows = vec![vec![("甲", 10, 40), ("已付", 120, 40), ("100", 230, 40)]; 2];
+    rows.extend(vec![vec![("乙", 10, 40), ("50", 230, 40)]; 5]);
+    rows.push(vec![("丙", 10, 40), ("待定", 120, 40)]);
+    let grid = recognize(&source(&rows), None).unwrap();
+    assert_eq!((grid.rows(), grid.columns()), (8, 3));
+    assert!(crate::table_export::tsv(&grid)
+        .unwrap()
+        .ends_with("乙\t\t50\r\n丙\t待定\t"));
+}
+
+#[test]
+fn table_layout_long_value_keeps_the_common_column_gap() {
+    let source = source(&[
+        vec![("设备", 10, 40), ("状态", 160, 40)],
+        vec![("手机", 10, 40), ("正常", 160, 40)],
+        vec![("无线网络适配器", 10, 130), ("可用", 160, 40)],
+        vec![("音箱", 10, 40), ("离线", 160, 40)],
+    ]);
+    let grid = recognize(&source, None).unwrap();
+    assert!((140..=160).contains(&grid.column_edges[1]));
+    assert_eq!(
+        crate::table_export::tsv(&grid).unwrap(),
+        "设备\t状态\r\n手机\t正常\r\n无线网络适配器\t可用\r\n音箱\t离线"
+    );
+}
+
+#[test]
+fn table_layout_dense_rows_tolerate_small_crop_overlap() {
+    for pitch in [19, 17] {
+        let source = source_at(&[
+            (10, vec![("名称", 10, 40), ("颜色", 120, 40)]),
+            (10 + pitch, vec![("甲", 10, 40), ("红", 120, 40)]),
+            (10 + pitch * 2, vec![("乙", 10, 40), ("蓝", 120, 40)]),
+        ]);
+        let grid = recognize(&source, None).unwrap();
+        assert_eq!(
+            crate::table_export::tsv(&grid).unwrap(),
+            "名称\t颜色\r\n甲\t红\r\n乙\t蓝"
+        );
+    }
+    let overlapping = source_at(&[
+        (10, vec![("名称", 10, 40), ("颜色", 120, 40)]),
+        (23, vec![("甲", 10, 40), ("红", 120, 40)]),
+        (36, vec![("乙", 10, 40), ("蓝", 120, 40)]),
+    ]);
+    assert!(recognize(&overlapping, None).is_none());
+}
+
+#[test]
+fn table_layout_same_cell_joins_fragments_in_visual_order_but_keeps_wraps() {
+    let source = source_at(&[
+        (10, vec![("姓名", 10, 40), ("张", 120, 20)]),
+        (9, vec![("三", 142, 20)]),
+        (50, vec![("产品", 10, 40), ("Pro", 175, 30)]),
+        (51, vec![("Alpha", 120, 48)]),
+        (78, vec![("第二行", 120, 60)]),
+        (
+            120,
+            vec![("编号", 10, 40), ("001", 120, 30), ("23", 152, 20)],
+        ),
+    ]);
+    let grid = recognize(&source, None).unwrap();
+    assert_eq!(
+        crate::table_export::tsv(&grid).unwrap(),
+        "姓名\t张三\r\n产品\t\"Alpha Pro\n第二行\"\r\n编号\t00123"
+    );
+}
+
+#[test]
 fn table_layout_header_spans_columns_without_splitting_text() {
     let source = source(&[
         vec![("合并表头", 10, 150)],
@@ -222,15 +309,75 @@ fn table_layout_inline_cells_preserve_spaces_within_words() {
 }
 
 #[test]
+fn table_layout_caption_does_not_turn_a_visible_grid_into_an_extra_row() {
+    let source = source(&[
+        vec![("地区", 20, 35), ("金额", 100, 35)],
+        vec![("上海", 20, 35), ("150", 100, 35)],
+        vec![("北京", 20, 35), ("230", 100, 35)],
+        vec![("说明", 20, 35)],
+    ]);
+    let mut image = Image {
+        width: 161,
+        height: 161,
+        bgra: vec![255; 161 * 161 * 4],
+        readback_ms: 0.,
+    };
+    for y in 5..=125 {
+        for x in 5..=155 {
+            if [5, 45, 85, 125].contains(&y) || [5, 80, 155].contains(&x) {
+                let offset = (y * 161 + x) * 4;
+                image.bgra[offset..offset + 3].fill(0);
+            }
+        }
+    }
+    let copy = crate::pin_view::table_copy::TableCopy::with_image(&source, (), 0, Some(&image));
+    assert_eq!(
+        copy.region(&(), 0, &source.text).unwrap(),
+        [0, 1, 2, 3, 4, 5]
+    );
+    assert_eq!(
+        copy.text(&(), 0, &source.text).unwrap(),
+        "地区\t金额\r\n上海\t150\r\n北京\t230"
+    );
+}
+
+#[test]
+fn table_layout_small_wired_region_keeps_merged_header_and_excludes_caption() {
+    let source = source(&[
+        vec![("汇总", 20, 110)],
+        vec![("左", 20, 25), ("右", 110, 25)],
+        vec![("图下说明", 20, 110)],
+    ]);
+    let lines = crate::table_lines::detect(&merged_header_image()).unwrap();
+    let (grid, Some(lines)) = recognize_candidate(&source, Some(&lines)).unwrap() else {
+        panic!("应保留网格外说明");
+    };
+    assert_eq!(lines, [0, 1, 2]);
+    assert_eq!(grid.source, TableSource::Lines);
+    assert_eq!(grid.cells[0].colspan, 2);
+    assert_eq!(crate::table_export::tsv(&grid).unwrap(), "汇总\t\r\n左\t右");
+}
+
+#[test]
 fn table_layout_wired_assigns_graphemes_and_multiline_to_merged_cell() {
     let source = source(&[
         vec![("合并", 20, 110)],
         vec![("左", 20, 25), ("右", 110, 25)],
     ]);
+    let grid = recognize(&source, Some(&merged_header_image())).unwrap();
+    assert_eq!(grid.source, TableSource::Lines);
+    assert!(grid
+        .cells
+        .iter()
+        .any(|cell| cell.colspan == 2 && cell.text == "合并"));
+    assert_eq!(crate::table_export::tsv(&grid).unwrap(), "合并\t\r\n左\t右");
+}
+
+fn merged_header_image() -> Image {
     let mut image = Image {
         width: 161,
-        height: 101,
-        bgra: vec![255; 161 * 101 * 4],
+        height: 121,
+        bgra: vec![255; 161 * 121 * 4],
         readback_ms: 0.,
     };
     let mut set = |x: u32, y: u32| {
@@ -250,13 +397,7 @@ fn table_layout_wired_assigns_graphemes_and_multiline_to_merged_cell() {
     for y in 45..=85 {
         set(80, y);
     }
-    let grid = recognize(&source, Some(&image)).unwrap();
-    assert_eq!(grid.source, TableSource::Lines);
-    assert!(grid
-        .cells
-        .iter()
-        .any(|cell| cell.colspan == 2 && cell.text == "合并"));
-    assert_eq!(crate::table_export::tsv(&grid).unwrap(), "合并\t\r\n左\t右");
+    image
 }
 
 #[test]
@@ -389,6 +530,41 @@ fn table_layout_real_detector_micro_tilt_remains_a_horizontal_table() {
 }
 
 #[test]
+fn table_layout_accepts_mild_skew_on_compact_headers_only() {
+    let mut header = sample();
+    let rect = Rect {
+        x: 120,
+        y: 6,
+        width: 47,
+        height: 41,
+    };
+    header.lines[1].rect = Some(rect);
+    header.lines[1].text = "Qty".into();
+    header.words[1].text = "Qty".into();
+    header.words[1].rect = rect;
+    header.words[1].geometry = Some(geometry(rect));
+    header.text = header.text.replace("编号", "Qty");
+    header.regions[1] = rect;
+    for dy in [5.18, 12.0] {
+        let mut crop = geometry(Rect {
+            width: 42,
+            height: 35,
+            ..rect
+        });
+        for point in &mut crop.quad[1..3] {
+            point.y += dy;
+        }
+        header.lines[1].geometry = Some(crop);
+        if dy < 6. {
+            let grid = recognize(&header, None).unwrap();
+            assert_eq!(grid.cells[1].text, "Qty");
+        } else {
+            assert!(recognize(&header, None).is_none());
+        }
+    }
+}
+
+#[test]
 fn table_layout_vertical_and_rtl_crop_do_not_use_horizontal_table_layout() {
     let mut vertical = sample();
     let quad = vertical.lines[0].geometry.unwrap().quad;
@@ -512,6 +688,9 @@ fn table_layout_region_finds_table_between_paragraphs_and_skips_prose_columns() 
     assert!(recognize(&mixed, None).is_none());
     let (grid, lines) = recognize_region(&mixed, None).unwrap();
     assert_eq!(lines, vec![1, 2, 3, 4, 5, 6]);
+    let inline = crate::pin_view::table_copy::inline_candidate(&mixed).unwrap();
+    assert_eq!(inline.0, grid);
+    assert_eq!(inline.1.as_ref(), Some(&lines));
     assert_eq!(
         crate::table_export::tsv(&grid).unwrap(),
         "模块\t耗时\r\ncapture\t38s\r\nocr\t51s"
@@ -533,6 +712,7 @@ fn table_layout_region_finds_table_between_paragraphs_and_skips_prose_columns() 
         vec![("结尾", 10, 40)],
     ]);
     assert!(recognize_region(&prose, None).is_none());
+    assert!(crate::pin_view::table_copy::inline_candidate(&prose).is_none());
 }
 
 #[test]

@@ -9,6 +9,18 @@ pub use crate::toolbar_icons::IconAssets;
 
 pub(crate) type Navigate = Rc<dyn Fn(&'static str)>;
 
+/// 流程行保留截图工作区的录入与编辑事件，交给宿主和普通动作一起排版。
+pub struct ActionList {
+    pub flows: Vec<(String, AnyElement)>,
+    pub flows_only: bool,
+    pub width: f32,
+}
+
+pub(crate) struct ActionListHost {
+    owner: gpui::EntityId,
+    pub render: Box<dyn Fn(ActionList, &mut Window, &mut App) -> AnyElement>,
+}
+
 #[derive(Default)]
 pub(crate) struct Panel {
     pub(crate) route: &'static str,
@@ -80,14 +92,40 @@ impl Workspace {
         self.navigate = Some(Rc::new(handler));
     }
 
-    /// 宿主提供内置动作分组。由工作区统一滚动，编辑流程时自动隐藏。
+    /// 兼容只在流程列表上方提供一块独立视图的宿主。
     pub fn set_action_header(&self, header: Option<gpui::AnyView>, cx: &mut App) {
-        let previous = self.view.read(cx).quick_actions.rows.header.as_ref();
-        if previous.map(|v| v.entity_id()) == header.as_ref().map(|v| v.entity_id()) {
+        let rows = &self.view.read(cx).quick_actions.rows;
+        if rows.host.is_none()
+            && rows.header.as_ref().map(|v| v.entity_id()) == header.as_ref().map(|v| v.entity_id())
+        {
             return;
         }
         self.view.update(cx, |view, cx| {
+            view.quick_actions.rows.host = None;
             view.quick_actions.rows.header = header;
+            cx.notify();
+        });
+    }
+
+    /// 宿主负责分组，工作区统一滚动并在编辑流程时隐藏列表。
+    pub fn set_action_list<T: 'static>(
+        &self,
+        owner: Entity<T>,
+        render: fn(&mut T, ActionList, &mut Window, &mut gpui::Context<T>) -> AnyElement,
+        cx: &mut App,
+    ) {
+        let previous = self.view.read(cx).quick_actions.rows.host.as_ref();
+        if previous.is_some_and(|host| host.owner == owner.entity_id()) {
+            return;
+        }
+        self.view.update(cx, |view, cx| {
+            view.quick_actions.rows.header = None;
+            view.quick_actions.rows.host = Some(ActionListHost {
+                owner: owner.entity_id(),
+                render: Box::new(move |list, window, cx| {
+                    owner.update(cx, |form, cx| render(form, list, window, cx))
+                }),
+            });
             cx.notify();
         });
     }

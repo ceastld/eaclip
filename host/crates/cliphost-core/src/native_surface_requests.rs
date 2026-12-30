@@ -52,6 +52,15 @@ struct NativeSuperMenuKeyIdentity {
 /// opacity slider. Its optional target must not become a receiver requirement.
 pub type NativeSuperMenuRequest = NativeSuperMenuPasteRequest;
 
+impl NativeSuperMenuRequest {
+    pub(super) fn verify_browser_receiver(&self) -> Result<(), String> {
+        let receiver = self.target.filter(|target| {
+            target.hwnd() != 0 && target.hwnd() == self.registry_target
+        }).ok_or(crate::browser::UNAVAILABLE)?;
+        receiver.verify().map_err(|_| crate::browser::UNAVAILABLE.to_owned())
+    }
+}
+
 /// Each scope claims only the keys handled by the active menu or slider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeSuperMenuKeyScope {
@@ -1517,9 +1526,6 @@ impl HostState {
                 }
                 Ok(invoke_ok(true, "None", Value::Null))
             }
-            Some("favor-add") | Some("favor-add-clipboard") => {
-                scoped.collect_native_menu_favor(&node.payload, request)
-            }
             Some("file-cut") => {
                 if !path.is_empty() {
                     let _operation = scoped.clipboard_operation.lock();
@@ -1716,16 +1722,8 @@ impl HostState {
         let guard = self.super_menu_request_guard(request);
         guard()?;
         self.suppress_clipboard_capture();
-        let previous = crate::clipboard::sequence_number();
-        if !crate::clipboard::is_headless() && previous == 0 {
-            return Err("无法读取剪贴板状态，已停止获取选中内容。".into());
-        }
         let copying_guard = guard.clone();
-        self.run_input(move || {
-            copying_guard()?;
-            target.verify()?;
-            crate::paste::send_ctrl_c()
-        })?;
+        let previous = self.send_selection_copy(target, move || copying_guard())?;
         let result = if crate::clipboard::is_headless() {
             let value = read();
             guard()?;
@@ -1960,30 +1958,47 @@ impl HostState {
         Ok(invoke_ok(true, "None", Value::Null))
     }
 
-    fn collect_native_menu_favor(
+    pub(super) fn capture_menu_favorite_selection(
         &self,
-        payload: &Value,
-        request: &NativeSuperMenuPasteRequest,
-    ) -> Result<Value, String> {
-        let mut params = json!({});
-        if let Some(parent) = favor_parent_from_payload(payload) {
-            self.resolve_optional_favor_parent(Some(&parent))?;
-            params["parentId"] = json!(parent);
+        source: i64,
+        target: i64,
+        native: Option<&NativeSuperMenuPasteRequest>,
+    ) -> Result<ClipboardSnapshot, String> {
+        self.require_external_effects("capture external selection")?;
+        if target == 0 || native.is_some_and(|request| request.target.is_none()) {
+            return Err(tr(
+                "找不到原窗口，请重新选中内容后打开菜单。",
+                "Original window unavailable. Select content and reopen the menu.",
+            ).into());
         }
-        let target = self.activate_native_menu_target(request)?;
-        let Some(snapshot) = self.capture_native_menu_selection(target, request, peek_snapshot)?
-        else {
-            return Err("获取选中内容失败，剪贴板未更新或暂不可用。".into());
+        let target = if let Some(request) = native {
+            self.activate_native_menu_target(request)?
+        } else {
+            // The WebView route must not switch to a different app that happened
+            // to take focus after the menu opened.
+            let target = InputTarget::capture(target as isize)?;
+            let source = if source == 0 { self.inner.lock().host_hwnd } else { source as isize };
+            self.run_input(move || {
+                verify_surface_foreground(source, target, native_paste_foreground())?;
+                target.activate()
+            })?;
+            target
         };
-        self.verify_super_menu_request(request, native_paste_foreground())?;
-        params = self.with_menu_favor_insert_index(params);
-        let added = self.favor_from_snapshot(&params, snapshot.value)?;
-        if added.get("ok") != Some(&json!(true))
-            || added.get("count").and_then(Value::as_i64).unwrap_or(0) <= 0
-        {
-            self.popup_warning("无剪贴板内容");
-        }
-        Ok(invoke_ok(true, "None", Value::Null))
+        // A shortcut or Ctrl-click may still have a modifier down. Wait before
+        // taking the clipboard sequence, without holding the clipboard lock.
+        crate::paste::wait_for_modifier_release_with_guard(|| {
+            self.menu_native_check(native)?;
+            target.verify()
+        })?;
+        let snapshot = if let Some(request) = native {
+            self.capture_native_menu_selection(target, request, peek_snapshot)?.map(|s| s.value)
+        } else {
+            self.capture_selection_snapshot(target)?
+        };
+        snapshot.ok_or_else(|| tr(
+            "未能复制选中内容。请先选中内容，或手动复制后选择「从剪贴板添加」。",
+            "Could not copy the selection. Select content first or copy it and choose Save from clipboard.",
+        ).to_string())
     }
 
     fn locate_native_menu_dialog(
@@ -2055,11 +2070,7 @@ impl HostState {
                 return Ok(invoke_ok(true, "None", Value::Null));
             }
             self.verify_super_menu_lifecycle(request)?;
-            if let Some(first) = opened.iter().find(|f| f.hwnd != 0) {
-                crate::menu_api::activate_window(first.hwnd)?;
-            } else {
-                self.reopen_last_folder()?;
-            }
+            self.activate_opened_or_reopen(&opened)?;
         } else if !path.trim().is_empty() {
             // Existing Open / Save As targets retain the guarded same-dialog
             // workflow. Merely browsing internally needs no external effects.
@@ -4336,6 +4347,163 @@ mod tests {
         assert_eq!(f.writes.load(Ordering::SeqCst), 0);
         // The original host still owns its original unguarded dispatcher.
         assert!(f.host.favor_copy(&json!({"id":f.favor})).is_ok());
+    }
+
+    #[test]
+    fn native_menu_selection_saves_fresh_rich_content_to_the_displayed_folder() {
+        let f = fixture();
+        let context = crate::menu_api::MenuBuildContext {
+            favors: f.host.store().lock().list_favors().unwrap(),
+            ..Default::default()
+        };
+        let (request, created) = menu_fixture(&f, "favor", context, 42);
+        let node = root_role(&created, "favor-add");
+        let _old = crate::clipboard::install_test_snapshot(ClipboardSnapshot {
+            text: Some("old clipboard".into()),
+            ..Default::default()
+        });
+        let calls = f.inputs.clone();
+        let selection = Mutex::new(None);
+        f.host.set_input_runner(move |job| {
+            job()?;
+            if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                *selection.lock() = Some(crate::clipboard::install_test_snapshot(ClipboardSnapshot {
+                    text: Some("    fresh selection\r\n".into()),
+                    html: Some("<b>fresh selection</b>".into()),
+                    chromium_source_url: Some("https://example.com/".into()),
+                    ..Default::default()
+                }));
+            }
+            Ok(())
+        });
+        f.host.inner.lock().last_non_host_fg = 43;
+        let reply = f.host.menu_invoke_native(&node, &json!({
+            "parentId": "other", "targetWindowHandle": 43,
+        }), &request).unwrap();
+        assert_eq!(reply["closeMenu"], true);
+        assert_eq!(reply["refresh"], "Root");
+        assert_eq!(f.inputs.load(Ordering::SeqCst), 2);
+        assert_eq!(f.host.menu_session_target_handle(&request.session_id), 42);
+        let db = f.host.store();
+        let folder = db.lock().get_favor(&f.folder).unwrap();
+        assert_eq!(folder.children.len(), 2);
+        assert_eq!(folder.children[1], f.favor);
+        let saved = db.lock().get_favor(&folder.children[0]).unwrap();
+        assert_eq!(saved.kind, ClipKind::HtmlClipItem);
+        assert_eq!(saved.body_text.as_deref(), Some("    fresh selection\r\n"));
+        assert_eq!(saved.html_data.as_deref(), Some("<b>fresh selection</b>"));
+        assert_eq!(saved.html_source_url.as_deref(), Some("https://example.com/"));
+        assert_eq!(saved.source_clip_id, None);
+        let toast = f.host.take_toast_push().unwrap();
+        assert_eq!(toast["kind"], "success");
+        assert!(toast["message"].as_str().unwrap().contains("surface panel"));
+    }
+
+    #[test]
+    fn native_menu_selection_never_uses_old_clipboard_when_target_or_copy_fails() {
+        for failure in ["no target", "copy", "retired", "invalid folder", "empty"] {
+            let f = fixture();
+            let mut context = crate::menu_api::MenuBuildContext {
+                favors: f.host.store().lock().list_favors().unwrap(),
+                ..Default::default()
+            };
+            if failure == "invalid folder" {
+                context.favors.iter_mut().find(|item| item.is_folder).unwrap().id = "gone".into();
+            }
+            let target = if failure == "no target" { 0 } else { 42 };
+            let (request, created) = menu_fixture(&f, "favor", context, target);
+            let node = root_role(&created, "favor-add");
+            let _old = crate::clipboard::install_test_snapshot(ClipboardSnapshot {
+                text: (failure != "empty").then(|| "old clipboard".into()),
+                ..Default::default()
+            });
+            let calls = f.inputs.clone();
+            let host = f.host.clone();
+            f.host.set_input_runner(move |job| {
+                if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                    match failure {
+                        "copy" => return Err("copy refused".into()),
+                        "retired" => host.super_menu_hide_session(),
+                        _ => {}
+                    }
+                }
+                job()
+            });
+            assert!(f.host.menu_invoke_native(&node, &json!({}), &request).is_err(), "{failure}");
+            assert_eq!(f.inputs.load(Ordering::SeqCst),
+                if matches!(failure, "no target" | "invalid folder") { 0 } else { 2 }, "{failure}");
+            assert_eq!(f.host.store().lock().list_favors().unwrap().len(), 2, "{failure}");
+            assert!(f.host.take_toast_push().is_none());
+        }
+    }
+
+    #[test]
+    fn native_menu_selection_folder_context_preserves_file_order_and_insert_position() {
+        let f = fixture();
+        let child = f.host.favor_folder_create(&json!({"title":"nested", "parentId":f.folder})).unwrap();
+        let child_id = child["id"].as_str().unwrap();
+        let old = f.host.favor_add_text_items(&json!({"text":"old", "parentId":child_id})).unwrap();
+        f.host.inner.lock().extras.favor.default_insert_pos = crate::extra_settings::InsertPosition::End;
+        let mut context = crate::menu_api::MenuBuildContext {
+            favors: f.host.store().lock().list_favors().unwrap(),
+            ..Default::default()
+        };
+        context.favor_menu.default_favorite1 = f.folder.clone();
+        let (request, created) = menu_fixture(&f, "favor", context, 42);
+        let folder = root_role(&created, "favor-folder");
+        let actions = f.host.menu_nodes_ex(&request.session_id, &folder, "context-menu", None).unwrap();
+        let save = actions["items"].as_array().unwrap().iter()
+            .find(|node| node["role"] == "favor-add").unwrap()["id"].as_str().unwrap();
+        assert_eq!(f.inputs.load(Ordering::SeqCst), 0);
+        let files: Vec<_> = ["b.txt", "a.txt"].into_iter().map(|name| {
+            let path = f._root.path().join(name);
+            std::fs::write(&path, name).unwrap();
+            path.to_string_lossy().into_owned()
+        }).collect();
+        let _copy = crate::clipboard::install_test_snapshot(ClipboardSnapshot {
+            files: files.clone(),
+            text: Some("do not save this".into()),
+            ..Default::default()
+        });
+        f.host.menu_invoke_native(save, &json!({}), &request).unwrap();
+        let db = f.host.store();
+        let children = db.lock().get_favor(child_id).unwrap().children;
+        assert_eq!(children.len(), 3);
+        assert_eq!(children[0], old["createdIds"][0]);
+        for (id, file) in children[1..].iter().zip(files) {
+            let saved = db.lock().get_favor(id).unwrap();
+            assert_eq!(saved.kind, ClipKind::FileClipItem);
+            assert_eq!(saved.file_paths, [file]);
+        }
+        assert_eq!(f.host.take_toast_push().unwrap()["message"], "已收藏 2 项到「nested」");
+    }
+
+    #[test]
+    fn native_menu_selection_clipboard_child_needs_no_target_or_input_and_persists_png() {
+        let f = fixture();
+        let (request, created) = menu_fixture(&f, "favor", Default::default(), 0);
+        let node = root_role(&created, "favor-add");
+        let children = f.host.menu_nodes_ex(&request.session_id, &node, "children", None).unwrap();
+        let clipboard = children["items"].as_array().unwrap().iter()
+            .find(|node| node["role"] == "favor-add-clipboard").unwrap()["id"].as_str().unwrap();
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255]))
+            .write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let png = bytes.into_inner();
+        let _current = crate::clipboard::install_test_snapshot(ClipboardSnapshot {
+            png: Some(png.clone()),
+            ..Default::default()
+        });
+        let reply = f.host.menu_invoke_native(clipboard, &json!({}), &request).unwrap();
+        assert_eq!(reply["closeMenu"], true);
+        assert_eq!(f.inputs.load(Ordering::SeqCst), 0);
+        assert_eq!(f.writes.load(Ordering::SeqCst), 0);
+        let items = f.host.store().lock().list_favors().unwrap();
+        let saved = items.iter().find(|item| item.kind == ClipKind::ImageClipItem).unwrap();
+        assert!(saved.parent_id.is_none());
+        let path = Path::new(saved.image_path.as_deref().unwrap());
+        assert_eq!(path.parent().unwrap(), f.host.inner.lock().paths.image_library);
+        assert_eq!(f.host.favor_image_bytes(&saved.id).unwrap().0, png);
     }
 
     #[test]

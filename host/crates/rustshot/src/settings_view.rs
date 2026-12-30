@@ -434,6 +434,7 @@ impl SettingsView {
                     v.show_page(page, cx);
                 }
                 v.refresh_content(cx);
+                v.refresh_save_settings(v.tab, cx);
                 let latest = Preferences::load();
                 v.preferences.pin_zoom_anchor = latest.pin_zoom_anchor;
                 v.preferences.theme = latest.theme;
@@ -461,6 +462,15 @@ impl SettingsView {
         let ui_positions = Rc::new(RefCell::new(HashMap::new()));
         let save_settings =
             cx.new(|cx| crate::settings_save::SaveSettings::new(window, ui_positions.clone(), cx));
+        // 快速保存目录也可以在截图和动作页修改，这两页使用工作区的提示条。
+        let save_changes = cx.observe(&save_settings, |view: &mut Self, save, cx| {
+            if matches!(view.tab, SettingsTab::Capture | SettingsTab::Hotkeys)
+                && !save.read(cx).status.is_empty()
+            {
+                view.status = save.update(cx, |save, _| std::mem::take(&mut save.status));
+            }
+            cx.notify();
+        });
         let preferences = Preferences::load();
         let translation_fields = translation::TranslationFields::new(&preferences, window, cx);
         Self {
@@ -489,7 +499,7 @@ impl SettingsView {
             trigger_recorder: None,
             recording_held: Vec::new(),
             recording_generation: 0,
-            _hotkey_subscriptions: vec![blur, activation],
+            _hotkey_subscriptions: vec![blur, activation, save_changes],
             ui_positions,
             save_settings,
             translation_fields,
@@ -957,6 +967,16 @@ impl SettingsView {
             cx.notify();
         }
     }
+    fn refresh_save_settings(&self, tab: SettingsTab, cx: &mut Context<Self>) {
+        if self.page == MainPage::Settings
+            && matches!(
+                tab,
+                SettingsTab::Save | SettingsTab::Capture | SettingsTab::Hotkeys
+            )
+        {
+            self.save_settings.update(cx, |save, cx| save.refresh(cx));
+        }
+    }
     fn switch_tab(&mut self, tab: SettingsTab, window: &mut Window, cx: &mut Context<Self>) {
         // 上一页的保存结果不带到新页面；下面取消录制等提示会重新写入。
         if self.page != MainPage::Settings || self.tab != tab {
@@ -965,6 +985,7 @@ impl SettingsView {
         if self.page != MainPage::Settings {
             self.show_page(MainPage::Settings, cx);
         }
+        self.refresh_save_settings(tab, cx);
         if self.tab == tab {
             return;
         }
@@ -1180,7 +1201,7 @@ impl SettingsView {
     }
 }
 impl SettingsView {
-    fn tab_content(&self, width: f32, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+    fn tab_content(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let palette = widgets::palette(cx);
         let surface = widgets::surface(cx);
         let column = div().w_full().flex_shrink_0().flex().flex_col().gap_6();
@@ -1325,7 +1346,7 @@ impl SettingsView {
             SettingsTab::Hotkeys if self.panel_route("quick-actions") => {
                 #[cfg(feature = "embedded-host")]
                 {
-                    column.child(self.embedded_action_rows(width, cx))
+                    column.child(self.embedded_action_rows(width, window, cx))
                 }
                 #[cfg(not(feature = "embedded-host"))]
                 {

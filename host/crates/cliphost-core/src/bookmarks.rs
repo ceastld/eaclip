@@ -164,7 +164,7 @@ pub(crate) trait BookmarkProvider {
     fn tree(&self, profile_id: &str) -> Result<BookmarkNode, BookmarkError>;
 }
 
-fn selected_profile(
+pub(crate) fn selected_profile(
     profile_id: &str,
     profiles: &[BookmarkConnection],
 ) -> Result<usize, BookmarkError> {

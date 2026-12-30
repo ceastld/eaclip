@@ -1,4 +1,4 @@
-//! Single-line labels for windows whose titles can look alike in one column.
+//! Single-line labels for windows and paths that look alike in one column.
 
 use std::{
     cell::RefCell,
@@ -39,11 +39,102 @@ pub(super) fn prepare(items: &[Value]) -> Titles {
         }
     }
 
-    // Compare labels in sorted order without changing the underlying menu.
+    fitted_titles(&mut rows)
+}
+
+pub(super) fn file_path(node: &Value) -> Option<&str> {
+    if !matches!(node["role"].as_str(), Some("file" | "opened-folder" | "file-add-opened" | "reopen")) {
+        return None;
+    }
+    let path = node["payload"]["path"].as_str()?;
+    path.contains(['\\', '/']).then_some(path)
+}
+
+/// Compute once per column, after pagination. Never probe a path or change
+/// the underlying command, its full-path hint or the user's directory list.
+pub(super) fn prepare_files(items: &[Value]) -> Titles {
+    let mut groups = HashMap::<String, Vec<(usize, &str)>>::new();
+    for (row, node) in items.iter().enumerate() {
+        if let (Some(path), Some(title)) = (file_path(node), node["title"].as_str()) {
+            groups.entry(title.to_lowercase()).or_default().push((row, path));
+        }
+    }
+    let mut rows = Vec::new();
+    for group in groups.values() {
+        if group.len() == 1 {
+            let row = group[0].0;
+            rows.push((row, super::text(&items[row], "title")));
+            continue;
+        }
+        let mut paths = Vec::new();
+        for &(row, path) in group {
+            let mut parts: Vec<_> = path.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
+            let leaf = parts.pop().unwrap_or_default();
+            paths.push((row, leaf, parts));
+        }
+        let parents: Vec<_> = paths.iter().map(|(_, _, parts)| parts.as_slice()).collect();
+        let levels = differing_levels(&parents);
+        for (row, leaf, parts) in paths {
+            let mut title = super::text(&items[row], "title");
+            // Files whose extensions were hidden can even share the same parent.
+            if items[row]["payload"]["isDirectory"] == false
+                && leaf.rsplit_once('.').is_some_and(|(stem, _)| stem == title)
+            {
+                title = leaf.to_owned();
+            }
+            let context: Vec<_> = levels.iter().rev()
+                .filter_map(|&depth| parts.iter().rev().nth(depth).copied())
+                .collect();
+            if !context.is_empty() {
+                title.push_str(" · ");
+                title.push_str(&context.join(" › "));
+            }
+            rows.push((row, title));
+        }
+    }
+    let mut titles = fitted_titles(&mut rows);
+    // A difference in casing can sort two otherwise identical names apart.
+    // Both still need their qualifiers even when their first letter differs.
+    for (row, text) in rows {
+        if items[row]["title"] != text {
+            let difference = items[row]["title"].as_str().unwrap_or_default().len();
+            titles.entry(row).or_insert_with(|| Title::new(&text, difference, 0));
+        }
+    }
+    titles
+}
+
+/// Compare from the leaf outwards. Keep a level only if it separates
+/// previously indistinguishable parents, e.g. A\build\out and B\build\out
+/// need A and B, never build. Group IDs avoid repeatedly joining long paths.
+fn differing_levels(parents: &[&[&str]]) -> Vec<usize> {
+    let mut groups = vec![0; parents.len()];
+    let mut count = 1;
+    let mut levels = Vec::new();
+    for depth in 0..parents.iter().map(|p| p.len()).max().unwrap_or(0) {
+        let mut partitions = HashMap::new();
+        for (parts, id) in parents.iter().zip(&mut groups) {
+            let part = parts.iter().rev().nth(depth).map(|s| s.to_lowercase());
+            let next = partitions.len();
+            *id = *partitions.entry((*id, part)).or_insert(next);
+        }
+        if partitions.len() > count {
+            levels.push(depth);
+            count = partitions.len();
+        }
+        if count == parents.len() {
+            break;
+        }
+    }
+    levels
+}
+
+// Compare labels in sorted order without changing the underlying menu.
+fn fitted_titles(rows: &mut [(usize, String)]) -> Titles {
     rows.sort_by(|a, b| a.1.cmp(&b.1));
     let mut titles = Titles::new();
     if rows.len() > 1 {
-        distinguish(&rows, 0, &mut titles);
+        distinguish(rows, 0, &mut titles);
     }
     titles
 }
@@ -62,15 +153,7 @@ fn distinguish(rows: &[(usize, String)], parent: usize, titles: &mut Titles) {
             distinguish(group, difference, titles);
         } else if difference > 0 {
             for (row, text) in group {
-                titles.insert(
-                    *row,
-                    Rc::new(Title {
-                        text: text.replace(['\r', '\n'], " ").into(),
-                        difference,
-                        parent,
-                        fitted: RefCell::default(),
-                    }),
-                );
+                titles.insert(*row, Title::new(text, difference, parent));
             }
         }
     }
@@ -132,6 +215,15 @@ fn path_suffix(path: &str, depth: usize) -> &str {
 }
 
 impl Title {
+    fn new(text: &str, difference: usize, parent: usize) -> Rc<Self> {
+        Rc::new(Self {
+            text: text.replace(['\r', '\n'], " ").into(),
+            difference,
+            parent,
+            fitted: RefCell::default(),
+        })
+    }
+
     pub(super) fn render(self: &Rc<Self>, font: f32) -> impl IntoElement {
         let title = self.clone();
         // Use the actual space left by the icon, state chips and arrow.
@@ -237,6 +329,70 @@ mod tests {
 
     fn width(s: &str) -> f32 {
         s.graphemes(true).count() as f32
+    }
+
+    fn folder(path: &str) -> Value {
+        let name = path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap();
+        json!({"role":"file", "title":name, "payload":{"path":path, "isDirectory":true}})
+    }
+
+    #[test]
+    fn file_titles_skip_repeated_ancestors_across_sections_and_leave_commands_untouched() {
+        let mut opened = folder(r"D:\项目\网站\新版\设计稿");
+        opened["role"] = json!("opened-folder");
+        let items = [
+            opened,
+            json!({"kind":"Separator"}),
+            folder("D:/项目/桌面端/新版/设计稿/"),
+            folder(r"D:\项目\素材"),
+            json!({"role":"file-add-clipboard","title":"设计稿","payload":{"path":"D:\\其他\\设计稿"}}),
+        ];
+        let before = items.clone();
+        let titles = prepare_files(&items);
+        assert_eq!(items, before);
+        assert_eq!(titles.len(), 2);
+        assert_eq!(titles[&0].text.as_ref(), "设计稿 · 网站");
+        assert_eq!(titles[&2].text.as_ref(), "设计稿 · 桌面端");
+    }
+
+    #[test]
+    fn file_titles_show_only_levels_needed_to_resolve_all_collisions() {
+        let items = [
+            folder(r"D:\甲\公共\春季\build\out"),
+            folder(r"D:\乙\公共\春季\build\out"),
+            folder(r"D:\乙\公共\秋季\build\out"),
+            folder(r"C:\Archive\Backup"),
+            folder(r"D:\Archive\backup"),
+        ];
+        let titles = prepare_files(&items);
+        for (row, label) in ["out · 甲 › 春季", "out · 乙 › 春季", "out · 乙 › 秋季",
+                              "Backup · C:", "backup · D:"].iter().enumerate() {
+            assert_eq!(titles[&row].text.as_ref(), *label);
+        }
+    }
+
+    #[test]
+    fn file_titles_compare_network_paths_as_text_and_ignore_duplicate_paths() {
+        let items = [folder(r"\\server1\Shared\文件"), folder(r"\\server2\shared\文件"),
+                     folder(r"\\SERVER2\SHARED\文件\")];
+        let titles = prepare_files(&items);
+        assert_eq!(titles[&0].text.as_ref(), "文件 · server1");
+        assert_eq!(titles[&1].text.as_ref(), "文件 · server2");
+        assert_eq!(titles[&2].text.as_ref(), "文件 · SERVER2");
+    }
+
+    #[test]
+    fn file_titles_keep_hidden_extensions_and_late_differences_visible_when_needed() {
+        let file = |ext: &str| json!({"role":"file", "title":"复盘",
+            "payload":{"path":format!(r"C:\样例\复盘.{ext}"),"isDirectory":false}});
+        let titles = prepare_files(&[
+            file("txt"), file("pdf"),
+            folder(r"D:\项目\年度项目交付与验收资料汇总表（华东区）"),
+            folder(r"D:\项目\年度项目交付与验收资料汇总表（华北区）"),
+        ]);
+        assert_eq!(titles[&0].text.as_ref(), "复盘.txt");
+        assert_eq!(titles[&1].text.as_ref(), "复盘.pdf");
+        assert_ne!(titles[&2].fit(10., width), titles[&3].fit(10., width));
     }
 
     #[test]

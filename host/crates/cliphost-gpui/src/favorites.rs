@@ -39,6 +39,9 @@ mod macos_favorite_drop;
 mod view_memory;
 #[path = "favorites_drag_ui.rs"]
 mod drag_ui;
+#[cfg(windows)]
+#[path = "favorites_open_pages.rs"]
+pub(crate) mod open_pages;
 use crate::smooth_wheel::SmoothWheelExt;
 use crate::favorite_drag::{self, ContentDrag, DragSource, DropTarget, Placement};
 use drag_ui::FavoriteDragUi;
@@ -676,6 +679,8 @@ pub(crate) fn step_counts(body: &str) -> Option<String> {
 
 enum Dialog {
     CreateFolder,
+    #[cfg(windows)]
+    OpenPages(open_pages::OpenPages),
     Rename {
         id: String,
         revision: String,
@@ -1167,7 +1172,13 @@ impl NativeFavoritesView {
             cx.subscribe_in(&name, window, |this, _, event, window, cx| match event {
                 SearchEvent::Submit => this.submit_dialog(window, cx),
                 SearchEvent::Escape => this.close_dialog(window, cx),
-                SearchEvent::Changed(_) => {}
+                SearchEvent::Changed(_query) => {
+                    #[cfg(windows)]
+                    if let Some(Dialog::OpenPages(picker)) = &mut this.dialog {
+                        picker.filter(_query);
+                        cx.notify();
+                    }
+                }
             });
         let body_subscription =
             cx.subscribe_in(&body, window, |this, _, event, window, cx| match event {
@@ -2617,6 +2628,15 @@ impl NativeFavoritesView {
         self.close_menu(cx);
         self.dialog_generation += 1;
         self.set_dialog_read_only(false, cx);
+        #[cfg(windows)]
+        self.name.update(cx, |input, cx| {
+            let placeholder = if matches!(dialog, Dialog::OpenPages(_)) {
+                tr("按标题或网址筛选", "Filter by title or URL")
+            } else {
+                tr("名称", "Name")
+            };
+            input.set_placeholder(placeholder, cx);
+        });
         self.dialog = Some(dialog);
         self.error = None;
         self.host.apply_window_action("setSpaModalOpen", true);
@@ -2669,6 +2689,44 @@ impl NativeFavoritesView {
         self.focus.focus(window);
         self.restore_browsing(window);
         cx.notify();
+    }
+
+    #[cfg(windows)]
+    fn pick_open_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.loading || self.dialog.is_some() || !self.actions_presented() {
+            return;
+        }
+        let parent = self.folder.clone();
+        let picker = open_pages::OpenPages::new(parent.clone().unwrap_or_default());
+        self.open_dialog(Dialog::OpenPages(picker), String::new(), window, cx);
+        let generation = self.dialog_generation;
+        let host = self.host.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { host.favorite_open_pages() }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.dialog_generation != generation || !this.actions_presented() {
+                    return;
+                }
+                if let Some(Dialog::OpenPages(picker)) = &mut this.dialog {
+                    let result = if this.folder == parent { result } else {
+                        Err(tr("收藏夹已切换，请重新选择页面。", "Folder changed. Reopen the page list.").into())
+                    };
+                    picker.finish(result, this.name.read(cx).text());
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
+    #[cfg(windows)]
+    fn save_open_page(&mut self, choice: open_pages::Choice, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.loading || !self.actions_presented() || self.name.read(cx).is_composing() {
+            return;
+        }
+        let Some(Dialog::OpenPages(picker)) = &self.dialog else { return; };
+        if let Some(action) = picker.save(choice, self.folder.as_deref().unwrap_or_default()) {
+            self.run_dialog(action, window, cx);
+        }
     }
 
     fn rename(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -2857,6 +2915,15 @@ impl NativeFavoritesView {
             }
             _ => return,
         };
+        self.run_dialog(action, window, cx);
+    }
+
+    fn run_dialog(
+        &mut self,
+        action: impl FnOnce(Arc<HostState>) -> Result<Value, String> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let host = self.host.clone();
         let generation = self.dialog_generation;
         self.busy = true;
@@ -2875,7 +2942,7 @@ impl NativeFavoritesView {
                 this.set_dialog_read_only(false, cx);
                 match result {
                     Ok(value) if value.get("ok").and_then(Value::as_bool) == Some(false) => {
-                        this.error = Some(tr("未能添加文本", "Could not add text").into());
+                        this.error = Some(tr("未能保存收藏", "Could not save favorite").into());
                     }
                     Ok(_) => {
                         this.close_dialog(window, cx);
@@ -3087,7 +3154,8 @@ impl NativeFavoritesView {
                 MenuAction::row("add-directories", tr("添加文件夹", "Add folders")),
                 MenuAction::row(
                     "add-link",
-                    tr("添加当前打开网址", "Add current URL"),
+                    if cfg!(windows) { tr("从打开的页面添加…", "Add from open pages…") }
+                    else { tr("添加当前打开网址", "Add current URL") },
                 ),
                 MenuEntry::Separator,
                 MenuAction::row("new-folder", tr("新建收藏夹", "New folder")),
@@ -3171,7 +3239,7 @@ impl NativeFavoritesView {
                 cx.emit(FavoritesEvent::OpenPanel(String::new()));
                 cx.notify();
             }
-            "delete" | "rename" | "move" | "new-folder" | "add-text" | "add-batch-text" => {
+            "delete" | "rename" | "move" | "new-folder" | "add-text" | "add-batch-text" | "add-link" => {
                 let view = cx.weak_entity();
                 let owner = self.window;
                 let scope = (self.native_session, self.generation, self.dialog_generation);
@@ -3189,6 +3257,13 @@ impl NativeFavoritesView {
                                 return;
                             }
                             match key {
+                                #[cfg(windows)]
+                                "add-link" => this.pick_open_page(window, cx),
+                                #[cfg(not(windows))]
+                                "add-link" => {
+                                    let parent = this.folder.clone();
+                                    this.run(true, cx, move |host| host.favor_add_link(&json!({"parentId":parent})));
+                                }
                                 "delete" => this.delete(id, window, cx),
                                 "rename" => this.rename(id, window, cx),
                                 "move" => {
@@ -3218,12 +3293,6 @@ impl NativeFavoritesView {
                 let parent = self.folder.clone();
                 self.run(true, cx, move |host| {
                     host.favor_from_clipboard(&json!({"parentId":parent}))
-                });
-            }
-            "add-link" => {
-                let parent = self.folder.clone();
-                self.run(true, cx, move |host| {
-                    host.favor_add_link(&json!({"parentId":parent}))
                 });
             }
             "add-files" | "add-directories" => {
@@ -4374,6 +4443,8 @@ impl NativeFavoritesView {
         let dialog = self.dialog.as_ref()?;
         let t = self.tokens.theme(self.dark).clone();
         let heading = match dialog {
+            #[cfg(windows)]
+            Dialog::OpenPages(_) => tr("从打开的页面添加", "Add from open pages").to_string(),
             Dialog::CreateFolder => tr("新建收藏夹", "New folder").to_string(),
             Dialog::Rename { .. } => tr("重命名", "Rename").to_string(),
             Dialog::AddText { .. } => tr("添加文本", "Add text").to_string(),
@@ -4393,6 +4464,11 @@ impl NativeFavoritesView {
             </div>
         };
         match dialog {
+            #[cfg(windows)]
+            Dialog::OpenPages(picker) => {
+                card = card.max_h_full().child(self.name.clone())
+                    .child(picker.list(&t, cx, Self::save_open_page));
+            }
             Dialog::CreateFolder | Dialog::Rename { .. } => card = card.child(self.name.clone()),
             Dialog::AddText { line_by_line } => {
                 let on = *line_by_line;
@@ -4513,6 +4589,9 @@ impl NativeFavoritesView {
             }
         }
         let cancel_hover = color(&t.hover);
+        let show_save = !matches!(dialog, Dialog::Move { .. });
+        #[cfg(windows)]
+        let show_save = show_save && !matches!(dialog, Dialog::OpenPages(_));
         let action_row = div()
             .flex()
             .justify_end()
@@ -4525,7 +4604,7 @@ impl NativeFavoritesView {
                     .child(tr("取消", "Cancel"))
                     .on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
             )
-            .when(!matches!(dialog, Dialog::Move { .. }), |e| {
+            .when(show_save, |e| {
                 e.child(
                     rsx! {
                         <div id={"favorite-dialog-save"} px_3 py_1 rounded_md

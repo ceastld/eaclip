@@ -1,6 +1,7 @@
 //! The built-in entries and recipe editor share the same scrollable action list.
 use super::*;
 use global_hotkey::Command;
+use rustshot::embedded_view::ActionList;
 
 #[derive(Default)]
 pub(in super::super) struct ActionRows {
@@ -42,7 +43,91 @@ fn run(host: &HostState, command: Command) -> Result<(), String> {
     Ok(())
 }
 
+// 只在展示时合并。宿主命令和流程可以同名（如 pin），各自的快捷键、托盘和保存逻辑不变。
+fn action_groups<T>(
+    mut flows: Vec<(String, T)>,
+    mut field: impl FnMut(&str) -> Option<T>,
+) -> Vec<(&'static str, Vec<T>)> {
+    let mut groups = Vec::new();
+    for section in settings_layout::sections("trigger") {
+        if !TriggerTab::Keyboard.includes(section.anchor.as_deref()) {
+            continue;
+        }
+        let mut rows: Vec<_> = section.keys.iter().filter_map(|key| field(key)).collect();
+        for flow in &section.flows {
+            if let Some(index) = flows.iter().position(|(id, _)| id == flow) {
+                rows.push(flows.remove(index).1);
+            }
+        }
+        if !rows.is_empty() {
+            groups.push((section.title(), rows));
+        }
+    }
+    // 保留自定义流程的原有顺序，也接纳改过步骤或单独绑键的截图和 OCR 预设。
+    if !flows.is_empty() {
+        groups.insert(
+            groups.len().min(1),
+            (
+                tr("其他动作流程", "Other flows"),
+                flows.into_iter().map(|(_, row)| row).collect(),
+            ),
+        );
+    }
+    groups
+}
+
 impl SettingsForm {
+    pub(in super::super) fn render_action_list(
+        &mut self,
+        list: ActionList,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.tokens.theme(self.dark);
+        let s = &self.tokens.settings;
+        let palette = self.palette(t);
+        let mut body = div()
+            .id("settings-form")
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(20.))
+            .on_key_down(cx.listener(Self::key_down))
+            .when(self.leave_locked, |body| {
+                body.capture_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            });
+        if !list.flows_only {
+            if let Some((error, text)) = self.message_text() {
+                body = body.child(
+                    widgets::description(palette)
+                        .when(error, |d| d.text_color(color(&t.error)))
+                        .child(text),
+                );
+            }
+        }
+        let groups = action_groups(list.flows, |key| {
+            if list.flows_only {
+                return None;
+            }
+            let field = self.field(key)?;
+            let row = if kind(field) == Kind::Hotkey {
+                self.unified_action_row(field, t, list.width, cx)
+            } else {
+                self.row(field, true, t, window, cx)
+            };
+            Some(row.into_any_element())
+        });
+        for (title, rows) in groups {
+            body = body.child(widgets::section(title, s, t).child(widgets::card(rows, s, palette)));
+        }
+        if self.motion.borrow().any_active(Instant::now()) {
+            window.request_animation_frame();
+        }
+        body.into_any_element()
+    }
+
     pub(in super::super) fn take_extra_target(&mut self) -> Option<&'static str> {
         self.action_rows.extra.take()
     }
@@ -75,17 +160,13 @@ impl SettingsForm {
         &self,
         field: &Value,
         t: &ThemeTokens,
-        window: &Window,
+        width: f32,
         cx: &Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let key = field["key"].as_str().unwrap_or_default();
         let palette = self.palette(t);
-        let width = widgets::row_width(
-            f32::from(window.viewport_size().width),
-            &self.tokens.settings,
-        );
-        let compact = width < 495.;
-        let stack = width < 338.;
+        let compact = width < 520.;
+        let stack = width < 468.;
         let gap = px(if compact { 6. } else { 10. });
         let active = self.capture.as_deref() == Some(key);
         let open = self.action_rows.open.as_deref() == Some(key);
@@ -130,55 +211,22 @@ impl SettingsForm {
         if let Some(visible) = crate::tray::action_visible(&self.host, key) {
             let name = key.to_owned();
             tray = tray.child(
-                self.chip(
-                    format!("action-tray-{key}").into(),
-                    tr("托盘", "Tray").into(),
-                    visible,
-                    false,
-                    t,
-                    cx,
-                )
-                .w_full()
-                .h(px(30.))
-                .justify_center()
-                .tooltip(settings_help(
-                    if visible {
-                        tr("从托盘菜单隐藏", "Hide from tray menu")
-                    } else {
-                        tr("在托盘菜单显示", "Show in tray menu")
-                    }
-                    .into(),
-                    t.clone(),
-                ))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_tray_action(name.clone(), !visible, cx)
-                })),
+                ActionList::tray_button(format!("action-tray-{key}").into(), visible, cx).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.set_tray_action(name.clone(), !visible, cx)
+                    }),
+                ),
             );
         } else {
             tray = tray.child(div().text_color(palette.description).child("—"));
         }
         let name = key.to_owned();
-        let more = div()
-            .id(SharedString::from(format!("action-more-{key}")))
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(30.))
-            .flex_none()
-            .rounded(px(6.))
-            .cursor_pointer()
-            .text_color(color(&t.text_secondary))
-            .hover(move |s| s.bg(palette.control_hover))
-            .when(open, |d| d.bg(palette.selected))
-            .tooltip(settings_help(
-                tr("更多操作", "More options").into(),
-                t.clone(),
-            ))
-            .child("⋯")
-            .on_click(cx.listener(move |form, _, _, cx| {
+        let more = ActionList::more_button(format!("action-more-{key}").into(), open, cx).on_click(
+            cx.listener(move |form, _, _, cx| {
                 form.action_rows.open = (!open).then(|| name.clone());
                 cx.notify();
-            }));
+            }),
+        );
         let controls = div()
             .flex()
             .flex_none()
@@ -296,6 +344,56 @@ impl SettingsForm {
             )
         })
     }
+}
+
+#[test]
+fn action_groups_mix_region_flows_and_commands_once() {
+    let flows: Vec<_> = rustshot::quick_action::BUILTIN_PRESETS
+        .iter()
+        .filter(|preset| !matches!(preset.id, "capture" | "ocr-copy"))
+        .map(|preset| (preset.id.to_owned(), preset.id.to_owned()))
+        .collect();
+    let all = action_groups(flows.clone(), |key| Some(key.to_owned()));
+    assert!(!all
+        .iter()
+        .any(|(label, _)| *label == tr("其他动作流程", "Other flows")));
+    let first = &all[0].1;
+    assert_eq!(&first[..2], ["HotkeyCapture", "HotkeyCaptureOcr"]);
+    for id in ["copy-save", "quick-save", "copy", "HotkeyCaptureRecord"] {
+        assert!(first.iter().any(|row| row == id), "{id}");
+    }
+    let last = &all.last().unwrap().1;
+    for id in [
+        "HotkeyCaptureFullscreen",
+        "HotkeyCaptureAllScreens",
+        "screen-save",
+    ] {
+        assert!(last.iter().any(|row| row == id), "{id}");
+    }
+    let rows: Vec<_> = all.iter().flat_map(|(_, rows)| rows).collect();
+    assert_eq!(rows.len(), global_hotkey::SHORTCUTS.len() + flows.len());
+    assert_eq!(rows.iter().collect::<HashSet<_>>().len(), rows.len());
+    assert!(global_hotkey::SHORTCUTS
+        .iter()
+        .all(|s| rows.iter().any(|r| r.as_str() == s.key)));
+}
+
+#[test]
+fn action_groups_filtered_view_keeps_custom_and_independently_bound_flows() {
+    let flows = [
+        "custom-b",
+        "ocr-copy",
+        "quick-save",
+        "custom-a",
+        "copy-save",
+        "table-copy",
+    ]
+    .map(|id| (id.to_owned(), id));
+    let filtered = action_groups(flows.to_vec(), |_| None);
+    assert_eq!(filtered.len(), 3);
+    assert_eq!(filtered[0].1, ["copy-save", "quick-save"]);
+    assert_eq!(filtered[1].1, ["custom-b", "ocr-copy", "custom-a"]);
+    assert_eq!(filtered[2].1, ["table-copy"]);
 }
 
 #[test]

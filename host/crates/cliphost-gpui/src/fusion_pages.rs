@@ -36,11 +36,11 @@ pub(super) const PAGES: &[Page] = &[
     page!("gallery","shot-gallery","image","图库","Library","截图历史 图片库 录屏 视频 查看器 多选 筛选 最近 截屏 媒体 相册 library history capture recording video image viewer"),
     page!("pins","shot-pins","pins","贴图管理","Pins","贴图 分组 穿透 恢复 锁定 重新打开 贴图工作区 显示器 pin groups workspace restore"),
     page!("tools","shot-gallery","grid","图片工具","Image tools","图片 对照 比较 拼图 拼接 转 PDF 批量导出 分割 取色 测量 识别条码 生成二维码 转 GIF 打开图片 视频 compare stitch split export merge barcode QR code measure"),
-    page!("quick-actions","trigger","play","动作流程","Action flows","快捷动作 动作快捷键 快捷动作快捷键 快捷动作热键 动作绑定 按键 录入 组合键 quick action shortcuts hotkeys bindings 自定义 编辑动作 采集方式 输出步骤 截图配方 识别并复制 快速保存 框选即保存 截图后保存 保存快捷键 quick save select & save 运行 quick action workflow recipe editor"),
+    page!("quick-actions","trigger","play","动作流程","Action flows","快捷动作 动作快捷键 快捷动作快捷键 快捷动作热键 动作绑定 按键 录入 组合键 quick action shortcuts hotkeys bindings 自定义 编辑动作 采集方式 输出步骤 截图配方 识别并复制 快速保存 框选即保存 框选即复制并保存 框选即贴图 复制并贴图 识别表格并复制 图片翻译贴图 当前屏保存 复制并快速保存 截图后保存 截图后立即保存 保存快捷键 quick save select & save copy & save 运行 quick action workflow recipe editor"),
     page!("capture","shot-capture","capture","截图与标注","Capture","截图与标注 框选 放大镜 辅助线 自动吸附 完成动作 双击 编辑 capture selection magnifier annotation finish"),
     page!("pin","shot-capture","pin","贴图","Pinning","贴图设置 边框 阴影 贴图比例 缩放 启动恢复 pinning restore zoom border shadow"),
     page!("translation","shot-capture","ocr","翻译","Translate","翻译 OCR 识别 提供方 翻译引擎 图片翻译 译文 language translation text recognition provider"),
-    page!("save","shot-capture","folder-open","保存与输出","Output","保存与输出 保存位置 文件名 目录 格式 导出 模板 save naming folder path export output"),
+    page!("save","shot-capture","folder-open","保存与输出","Output","保存与输出 快速保存位置 快速保存目录 截图保存路径 上次保存位置 文件名 目录 格式 导出 模板 quick save naming folder path export output"),
     page!("toolbar","shot-capture","sliders","工具栏","Toolbar","标注 工具栏顺序 按钮 分组 自定义 toolbar customization buttons layout"),
     page!("general","shot-capture","settings","截图偏好","General","保存截图历史 在本机保留历史 theme appearance capture preferences archive"),
     page!("hotkeys","trigger","keyboard","更多组合","Extra bindings","高级触发 截图快捷键 贴图热键 鼠标侧键 前缀键 滚轮 切换分组 触发器 CapsLock hotkeys shortcuts advanced triggers mouse wheel prefix"),
@@ -58,8 +58,20 @@ pub(super) fn find(id: &str) -> Option<&'static Page> {
 
 pub(super) fn schema(id: &str) -> Option<Value> {
     let page = find(id)?;
+    let mut keys = page.keys.to_owned();
+    if page.id == "shot-quick-actions" {
+        // 搜索同时接受「截图+保存」和「截图保存」。截图和 OCR 的默认入口在宿主动作列表。
+        for preset in rustshot::quick_action::BUILTIN_PRESETS {
+            if !matches!(preset.id, "capture" | "ocr-copy") {
+                keys.push(' ');
+                keys.push_str(preset.name.0);
+                keys.push(' ');
+                keys.push_str(&preset.name.0.replace('+', ""));
+            }
+        }
+    }
     Some(
-        json!({"configLabel":page.title(),"fields":[{"key":page.route(),"label":page.title(),"description":page.keys}]}),
+        json!({"configLabel":page.title(),"fields":[{"key":page.route(),"label":page.title(),"description":keys}]}),
     )
 }
 
@@ -105,7 +117,7 @@ impl SettingsWindow {
     ) -> AnyElement {
         self.ensure_workspace(window, cx);
         let workspace = self.shot.as_mut().unwrap();
-        workspace.set_action_header(Some(self.form.clone().into()), cx);
+        workspace.set_action_list(self.form.clone(), SettingsForm::render_action_list, cx);
         let body = workspace.panel(
             "quick-actions",
             self.dark,
@@ -321,6 +333,12 @@ mod tests {
             ("快捷动作快捷键", "shot-quick-actions"),
             ("截图后保存", "shot-quick-actions"),
             ("框选即保存", "shot-quick-actions"),
+            ("截图+保存", "shot-quick-actions"),
+            ("截图保存", "shot-quick-actions"),
+            ("截图+复制+保存", "shot-quick-actions"),
+            ("截图复制保存", "shot-quick-actions"),
+            ("复制并保存", "shot-quick-actions"),
+            ("截图后立即保存", "shot-quick-actions"),
             ("编辑动作", "shot-quick-actions"),
             ("截图历史", "shot-gallery"),
         ] {

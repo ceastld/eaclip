@@ -664,7 +664,8 @@ impl SettingsView {
         };
         let field_id = SharedString::from(format!("quick-hotkey-{id}"));
         #[cfg(feature = "embedded-host")]
-        let field = action_rows::shortcut_field(field_id, keys, recording, width, cx);
+        let field = crate::embedded_view::ActionList::shortcut_field(field_id, keys, recording, cx)
+            .w(px(width));
         #[cfg(not(feature = "embedded-host"))]
         let field =
             crate::settings_hotkey::hotkey_box(field_id, keys, recording, width, palette, surface);
@@ -821,12 +822,13 @@ impl SettingsView {
             .map(|action| action.recipe)
             .unwrap_or_default();
         let mut choices = widgets::segmented(surface);
-        for id in ["copy", "pin", "quick-save", "copy-pin"] {
+        for id in ["copy", "pin", "quick-save", "copy-save", "copy-pin"] {
             let recipe = builtin_action(id).unwrap().recipe;
             let label = match id {
                 "copy" => Step::CopyImage.label(),
                 "pin" => Step::Pin.label(),
                 "quick-save" => Step::QuickSave.label(),
+                "copy-save" => tr!("复制并保存", "Copy & save"),
                 _ => tr!("复制并贴图", "Copy & pin"),
             };
             choices = choices.child(
@@ -859,23 +861,48 @@ impl SettingsView {
             ),
             palette,
         )
-        .when(width < 580., |row| row.flex_col().items_start().gap_2())
+        .when(width < 740., |row| row.flex_col().items_start().gap_2())
         .child(choices)
         .into_any_element()];
+        rows.push(
+            div()
+                .px_4()
+                .py_1()
+                .child(
+                    self.save_settings
+                        .update(cx, |save, cx| save.quick_folder_row(width, cx)),
+                )
+                .into_any_element(),
+        );
         // 与动作列表共用同一个全局键。预设已经被改作其它用途时，不把它当成快存入口。
-        if let Some(action) = self
-            .quick_actions
-            .store
-            .find("quick-save")
-            .filter(|action| {
-                let recipe = action.recipe;
-                recipe.source == Source::Region
-                    && !recipe.edit
-                    && recipe.steps == [Some(Step::QuickSave), None, None]
-            })
-        {
+        for (id, hint) in [
+            (
+                "copy-save",
+                tr!(
+                    "松开鼠标，复制图片并快速保存，跳过标注工具栏。",
+                    "Release to copy and quick save without opening the toolbar."
+                ),
+            ),
+            (
+                "quick-save",
+                tr!(
+                    "松开鼠标即保存图片，剪贴板内容不变。",
+                    "Release to save the image without changing the clipboard."
+                ),
+            ),
+        ] {
+            let Some(action) = self.quick_actions.store.find(id) else {
+                continue;
+            };
+            let recipe = action.recipe;
+            if recipe.source != Source::Region
+                || recipe.edit
+                || recipe.steps != builtin_action(id).unwrap().recipe.steps
+            {
+                continue;
+            }
             let description = if action.enabled {
-                tr!("按全局快捷键开始框选，松开鼠标后存入默认文件夹。", "Press the global shortcut to select an area. Release to save to the default folder.")
+                hint
             } else {
                 tr!(
                     "此动作已停用。启用后可设置全局快捷键。",
@@ -894,15 +921,15 @@ impl SettingsView {
             } else {
                 row.child(
                     widgets::button(
-                        "enable-quick-save",
+                        SharedString::from(format!("enable-{id}")),
                         tr!("启用", "Enable"),
                         ButtonKind::Secondary,
                         palette,
                         surface,
                     )
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.toggle_quick_action("quick-save", false, cx)
-                    })),
+                    .on_click(
+                        cx.listener(move |view, _, _, cx| view.toggle_quick_action(id, false, cx)),
+                    ),
                 )
             };
             rows.push(row.into_any_element());

@@ -154,7 +154,11 @@ fn super_menu_trigger_reopens_the_last_left_category() {
     assert_eq!(host.super_menu_reopen_action(), "favor");
     let session = created["sessionId"].as_str().unwrap();
     let generation = host.super_menu_state_detail()["generation"].as_i64().unwrap() as i32;
+    assert!(host.super_menu_session_is_current(session, generation));
+    assert!(!host.super_menu_session_is_current(session, generation.wrapping_add(1)));
+    assert!(!host.super_menu_session_is_current("unrelated", generation));
     host.menu_create_session_for_current(session, generation, "text", 0).unwrap();
+    assert!(!host.super_menu_session_is_current(session, generation));
     assert_eq!(host.super_menu_reopen_action(), "text");
     // The file menu's recent-folder entry is not a Hub category to return to.
     host.menu_create_session_loading("reopen", "", 0, 43, |_, _| Default::default());

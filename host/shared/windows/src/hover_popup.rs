@@ -50,16 +50,28 @@ pub use win::Service;
 #[path = "hover_actions.rs"]
 mod actions;
 #[cfg(windows)]
+#[path = "hover_placement.rs"]
+pub(crate) mod placement;
+#[cfg(windows)]
 pub(crate) use actions::{ImageActions, ImageCommand};
 #[cfg(all(windows, test))]
 pub(crate) use win::tests::check_image_actions;
 
 /// Trusted in-process presentation options, outside the WebView request.
 #[cfg(windows)]
+#[derive(Clone, Default)]
+pub(crate) struct ItemPlacement {
+    pub preferred_right: Option<bool>,
+    /// Visible GPUI card when switching to a native preview.
+    pub previous: Option<std::sync::Arc<dyn Fn() -> Option<(bool, i32)> + Send + Sync>>,
+    pub presented: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+}
+
+#[cfg(windows)]
 #[derive(Default)]
 pub(crate) struct ScreenOptions {
     pub beside: Option<[i32; 4]>,
-    pub preferred_right: Option<bool>,
+    pub item: Option<ItemPlacement>,
     pub actions: Option<ImageActions>,
 }
 #[cfg(not(windows))]
@@ -83,7 +95,7 @@ impl Service {
 
 #[cfg(windows)]
 mod win {
-    use super::{actions::ActionStrip, surface::Surface, Request, ScreenOptions};
+    use super::{actions::ActionStrip, placement::{CenterMotion, CursorAnchor}, surface::Surface, ItemPlacement, Request, ScreenOptions};
     use std::{
         collections::{HashMap, HashSet, VecDeque},
         future::Future,
@@ -125,6 +137,7 @@ mod win {
     }
 
     const UPDATE: u32 = WM_APP + 71;
+    const TRACK_ITEM: u32 = WM_APP + 72;
     const INSTANCE_PROPERTY: windows::core::PCWSTR = w!("ClipHost.NativeHoverService");
     const OWNER_INSTANCE_PROPERTY: windows::core::PCWSTR = w!("ClipHost.NativeHoverOwnerService");
     const OWNER_POPUP_PROPERTY: windows::core::PCWSTR = w!("ClipHost.NativeHoverPreview");
@@ -182,7 +195,7 @@ mod win {
         anchor: RECT,
         /// Painted menu columns may occupy only part of a transparent owner.
         beside: Option<RECT>,
-        preferred_right: Option<bool>,
+        item: Option<ItemPlacement>,
         actions: Option<super::ImageActions>,
         scale: f64,
         generation: u64,
@@ -208,8 +221,12 @@ mod win {
         terminal_error: Option<String>,
         owners: HashSet<isize>,
         /// Shown content at or below this generation stays valid while a
-        /// `keep` request loads; any hide or ordinary request clears it.
+        /// `keep` request loads. A skipped list row may keep those pixels
+        /// for the rest of the original leave grace, without restoring input.
         keep_floor: Option<u64>,
+        /// Last published list position: owner, side, visible content center.
+        item_position: Option<(isize, bool, i32)>,
+        track_pending: bool,
     }
     struct Shared {
         control: Mutex<Control>,
@@ -236,6 +253,8 @@ mod win {
     #[derive(Default)]
     struct Render {
         shown: Option<Presentation>,
+        cursor: Option<CursorAnchor>,
+        item_motion: Option<CenterMotion>,
         release_surface_at: Option<Instant>,
         offset: i32,
         wheel_remainder: i32,
@@ -264,9 +283,32 @@ mod win {
                 video.player.stop();
             }
             self.shown = None;
+            self.cursor = None;
+            self.item_motion = None;
+            self.glide = None;
+            self.fade = None;
             self.strip = None;
             self.pressed_link = None;
             self.pressed_video = None;
+        }
+        fn content_center(&self, height: i32) -> i32 {
+            self.strip.as_ref().map_or(height / 2, |strip| (strip.image.top + strip.image.bottom) / 2)
+        }
+        fn track_item(&mut self, point: POINT, rect: RECT, now: Instant) -> Option<(i32, bool)> {
+            let a = self.shown.as_ref()?.anchor;
+            let current = self.cursor?;
+            let Some(mut cursor) = current.tracking([a.left, a.top, a.right, a.bottom], (point.x, point.y)) else {
+                self.item_motion = None;
+                return None;
+            };
+            cursor.y = CenterMotion::step(&mut self.item_motion, cursor.y, now);
+            if cursor.y == current.y { return None; }
+            self.cursor = Some(cursor);
+            let height = rect.bottom - rect.top;
+            Some(match &mut self.strip {
+                Some(strip) => strip.align_y(cursor, height, self.pad),
+                None => (cursor.center_top(height), false),
+            })
         }
         fn scroll(&mut self, delta: i16) -> bool {
             if self.max_offset <= 0 {
@@ -391,6 +433,7 @@ mod win {
         if !state.closed { state.generation += 1; }
         state.closed = true;
         state.owner = 0;
+        state.item_position = None;
         state.pending = None;
         state.tickets.clear();
         if state.terminal_error.is_none() { state.terminal_error = error; }
@@ -742,6 +785,21 @@ mod win {
             self.post(UPDATE, false)
         }
 
+        pub(crate) fn item_position(&self, owner: isize) -> Option<(bool, i32)> {
+            self.shared.control.lock().unwrap().item_position
+                .filter(|p| p.0 == owner).map(|(_, right, y)| (right, y))
+        }
+
+        /// Mouse input can arrive much faster than the UI thread can publish.
+        /// Queue one wake-up and read the newest pointer there, never replay a backlog.
+        pub(crate) fn track_pointer(&self, owner: isize) {
+            let mut state = self.shared.control.lock().unwrap();
+            if state.track_pending || !state.item_position.is_some_and(|p| p.0 == owner) { return; }
+            state.track_pending = true;
+            drop(state);
+            let _ = self.post(TRACK_ITEM, false);
+        }
+
         pub fn shutdown(&self) {
             // Keep the legacy idempotent teardown API, with a checked variant
             // for callers that need a dispatch error. Do not join on owner UI.
@@ -834,7 +892,7 @@ mod win {
             captured_anchor: Option<[i32; 4]>,
             options: ScreenOptions,
         ) -> Result<(), String> {
-            let ScreenOptions { beside, preferred_right, actions } = options;
+            let ScreenOptions { beside, item, actions } = options;
             let beside = beside.map(|[left, top, right, bottom]| {
                 if right <= left || bottom <= top {
                     return Err("Invalid captured hover menu bounds".to_owned());
@@ -864,7 +922,10 @@ mod win {
                         _ => state.generation,
                     };
                     state.generation += 1;
-                    state.keep_floor = None;
+                    if request.force || !state.item_position.is_some_and(|p| p.0 == owner) {
+                        state.keep_floor = None;
+                    }
+                    if request.force { state.item_position = None; }
                     state.pending = Some(if request.force {
                         Pending::Hide
                     } else {
@@ -888,6 +949,7 @@ mod win {
                 // Remove the previous item immediately; never show it during a
                 // new image load, except a warm switch that replaces it in place.
                 if !keep {
+                    state.item_position = None;
                     state.pending = Some(Pending::Hide);
                 }
                 state.generation
@@ -931,7 +993,7 @@ mod win {
                     owner,
                     anchor,
                     beside,
-                    preferred_right,
+                    item,
                     actions: None,
                     scale,
                     generation,
@@ -986,7 +1048,7 @@ mod win {
                 if state.generation != generation { return Ok(()); }
                 state.pending = Some(Pending::Show(Presentation {
                     content: Arc::new(content), owner, anchor, beside, scale, generation, glide: request.keep, side_lock: request.side_lock,
-                    preferred_right, actions: None,
+                    item, actions: None,
                 }));
                 drop(state);
                 return self.wake();
@@ -1064,7 +1126,7 @@ mod win {
                 owner,
                 anchor,
                 beside,
-                preferred_right,
+                item,
                 actions,
                 scale,
                 generation,
@@ -1214,8 +1276,8 @@ mod win {
     fn default_right(rooms: (i32, i32), scale: f64) -> bool {
         f64::from(rooms.0) >= COMFORT_DIP * scale || rooms.0 >= rooms.1
     }
-    /// History and favorites share a window. Prefer the near outer edge
-    /// even on a warm switch, unless it would leave too little usable room.
+    /// In split view prefer the outside of the hovered column. A narrow
+    /// side can wrap text or shrink media, but may never overlap the list.
     fn column_right(rooms: (i32, i32), scale: f64, prefer_right: bool) -> bool {
         let (near, far) = if prefer_right { rooms } else { (rooms.1, rooms.0) };
         if f64::from(near) < USABLE_DIP * scale && near < far { !prefer_right } else { prefer_right }
@@ -1270,6 +1332,7 @@ mod win {
         right
     }
     unsafe fn clear_presentation(hwnd: HWND, ui: &Ui) {
+        ui.shared.control.lock().unwrap().item_position = None;
         let mut render = ui.render.lock().unwrap();
         if render.shown.is_some() {
             render.release_surface_at = Some(Instant::now() + PREVIEW_IDLE);
@@ -1355,7 +1418,23 @@ mod win {
         (rect.right > 0 && rect.right <= max_width && rect.bottom > 0)
             .then_some((rect.right, rect.bottom))
     }
+    /// A row may be skipped while its media is decoding or its Show is in
+    /// the queue. Never promote the old bitmap to the skipped row's ticket.
+    unsafe fn keep_skipped_item(hwnd: HWND, ui: &Ui, owner: isize, skipped: Option<RECT>) -> bool {
+        let mut render = ui.render.lock().unwrap();
+        let Some(old) = &render.shown else { return false; };
+        if old.owner != owner || render.cursor.is_none() || skipped == Some(old.anchor)
+            || !shown_valid(&ui.shared, old.generation) {
+            return false;
+        }
+        render.leaving.get_or_insert_with(Instant::now);
+        if render.item_motion.take().is_some() { let _ = KillTimer(hwnd, 4); }
+        true
+    }
     unsafe fn apply(hwnd: HWND, ui: &Ui) {
+        apply_with_cursor(hwnd, ui, CursorAnchor::sample);
+    }
+    unsafe fn apply_with_cursor(hwnd: HWND, ui: &Ui, sample: impl FnOnce([i32; 4]) -> Option<CursorAnchor>) {
         let pending = ui.shared.control.lock().unwrap().pending.take();
         match pending {
             Some(Pending::Hide) => clear_presentation(hwnd, ui),
@@ -1367,9 +1446,16 @@ mod win {
                 {
                     render.shown.as_mut().unwrap().generation = generation;
                     render.leaving = Some(Instant::now());
+                    if render.item_motion.take().is_some() { let _ = KillTimer(hwnd, 4); }
                     render.pressed_link = None;
                     render.pressed_video = None;
-                    if let Some(strip) = &mut render.strip { strip.pressed = None; }
+                    let pressed = render.strip.as_mut().is_some_and(|strip| strip.pressed.take().is_some());
+                    if render.cursor.is_some() && !pressed {
+                        // Only the ticket changed. Keep the same pixels and
+                        // associate the existing link layout with that ticket.
+                        ui.surface.lock().unwrap().reticket_links(previous_generation, generation);
+                        return;
+                    }
                     drop(render);
                     // The retained content now belongs to this leave ticket;
                     // refresh the paint/hit generation together.
@@ -1378,24 +1464,42 @@ mod win {
                     // A leave can replace the queued Hide/Show for a newer
                     // request. It must never revive the old rendered content.
                     drop(render);
-                    clear_presentation(hwnd, ui);
+                    if !keep_skipped_item(hwnd, ui, owner, None) { clear_presentation(hwnd, ui); }
                 }
             }
-            Some(Pending::Show(show)) => {
+            Some(Pending::Show(mut show)) => {
                 if !current(&ui.shared, show.generation)
                     || !IsWindowVisible(handle(show.owner)).as_bool()
                 {
                     return;
                 }
-                let monitor = MonitorFromRect(&show.anchor, MONITOR_DEFAULTTONEAREST);
-                let mut info = MONITORINFO {
-                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
+                // Read the pointer after the delay and decode. It determines
+                // the monitor and center line, never the horizontal origin.
+                let mut cursor = if show.item.is_some() {
+                    let a = show.anchor;
+                    let Some(point) = sample([a.left, a.top, a.right, a.bottom]) else {
+                        if !show.glide || !keep_skipped_item(hwnd, ui, show.owner, Some(a)) {
+                            clear_presentation(hwnd, ui);
+                        }
+                        return;
+                    };
+                    show.scale = point.scale;
+                    Some(point)
+                } else { None };
+                let work = if let Some(point) = cursor {
+                    let (left, top, right, bottom) = point.work;
+                    RECT { left, top, right, bottom }
+                } else {
+                    let monitor = MonitorFromRect(&show.anchor, MONITOR_DEFAULTTONEAREST);
+                    let mut info = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                        return;
+                    }
+                    info.rcWork
                 };
-                if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-                    return;
-                }
-                let work = info.rcWork;
                 let shadow = super::style::shadow_padding(show.scale);
                 let content_pad = (if show.actions.is_some() { 3.0 }
                     else if show.content.media_dimensions().is_some() { 12.0 } else { 10.0 }
@@ -1408,22 +1512,34 @@ mod win {
                 let max_h = (work.bottom - work.top - 16)
                     .max(40)
                     .min((760.0 * show.scale) as i32);
-                // The image shadow already gives the list an 8 DIP margin.
-                let gap = if show.actions.is_some() { 0 } else { (8.0 * show.scale).round() as i32 };
+                let gap = cursor.map_or((8.0 * show.scale).round() as i32, |point| (point.gap - shadow).max(0));
+                let previous = show.item.as_mut().and_then(|item| item.previous.take());
+                let visible = IsWindowVisible(hwnd).as_bool();
+                let native = visible && ui.shared.control.lock().unwrap().item_position.is_some_and(|p| p.0 == show.owner);
+                let card = if native { None } else { previous.and_then(|position| position()) };
                 let locked = (show.side_lock && show.glide)
                     .then(|| *ui.side_lock.lock().unwrap())
                     .flatten()
                     .filter(|(owner, _)| *owner == show.owner)
                     .map(|(_, right)| right);
-                let mut avoid = show.beside;
-                let side = if let Some(prefer_right) = show.preferred_right {
+                let locked = card.map(|(right, _)| right).or(locked);
+                let side = if let Some(item) = &show.item {
                     let Some(owner) = placement_owner(&show) else {
                         clear_presentation(hwnd, ui);
                         return;
                     };
-                    avoid = Some(owner);
-                    let right = column_right(side_rooms(owner, work, gap), show.scale, prefer_right);
-                    let Some(side) = side_at(owner, work, gap, right).filter(|side| side.width > 2 * pad) else {
+                    let rooms = side_rooms(owner, work, gap);
+                    let right = if let Some(prefer) = item.preferred_right {
+                        column_right(rooms, show.scale, prefer)
+                    } else if let Some(image) = show.content.media_dimensions() {
+                        locked_image_right(owner, work, gap, show.scale, locked,
+                            image, pad, px * 3, max_w, max_h)
+                    } else {
+                        column_right(rooms, show.scale,
+                            locked.unwrap_or_else(|| default_right(rooms, show.scale)))
+                    };
+                    let Some(side) = side_at(owner, work, gap, right)
+                        .filter(|side| side.width >= 2 * pad + px) else {
                         clear_presentation(hwnd, ui);
                         return;
                     };
@@ -1523,11 +1639,13 @@ mod win {
                 {
                     return;
                 }
+                let animate_switch = show.glide && motion_enabled();
+                let mut item_start = None;
                 let (x, y) = if side.is_some() {
                     // Layout may pump owner messages. Recheck its current
                     // bounds so a move cannot put the preview over the list.
                     let locked_right = side.as_ref().map(|side| side.right)
-                        .filter(|_| show.side_lock || show.beside.is_some());
+                        .filter(|_| cursor.is_some() || show.side_lock || show.beside.is_some());
                     let fresh_side = placement_owner(&show)
                         .and_then(|owner| match locked_right {
                             Some(right) => side_at(owner, work, gap, right),
@@ -1541,18 +1659,30 @@ mod win {
                     if show.side_lock {
                         *ui.side_lock.lock().unwrap() = Some((show.owner, side.right));
                     }
-                    let (x, mut y) = side.position(show.anchor, work, width, height);
-                    if let Some(strip) = &mut strip {
-                        let mut pointer = POINT::default();
-                        let aim_y = if GetCursorPos(&mut pointer).is_ok() && contains(show.anchor, pointer) {
-                            pointer.y
-                        } else {
-                            show.anchor.top + (show.anchor.bottom - show.anchor.top) / 2
-                        };
-                        y = strip.position(side.right, RECT {
-                            left: pad, top: pad, right: width - pad, bottom: height - pad,
-                        }, body_width, aim_y, work);
+                    if let Some(point) = &mut cursor {
+                        // The new width and safe outside edge apply immediately.
+                        // Only interpolate the body center, never the HWND origin.
+                        let previous = card.or_else(|| {
+                            let render = ui.render.lock().unwrap();
+                            let old = render.shown.as_ref()?;
+                            if !native || old.owner != show.owner || old.anchor == show.anchor
+                                || render.cursor?.work != point.work { return None; }
+                            ui.shared.control.lock().unwrap().item_position.map(|(_, right, y)| (right, y))
+                        });
+                        if let Some((_, y)) = previous.filter(|(right, y)| animate_switch && *right == side.right
+                            && (work.top..work.bottom).contains(y) && y.abs_diff(point.y) > 1) {
+                            item_start = Some((y, point.y));
+                            point.y = y;
+                        }
                     }
+                    let (x, y) = side.position(show.anchor, work, width, height);
+                    let y = match (cursor, &mut strip) {
+                        (Some(point), Some(strip)) => strip.position(side.right, RECT {
+                            left: pad, top: pad, right: width - pad, bottom: height - pad,
+                        }, body_width, point),
+                        (Some(point), None) => point.center_top(height),
+                        (None, _) => y,
+                    };
                     (x, y)
                 } else if show.side_lock {
                     // Text follows the same session side beside the owner.
@@ -1581,16 +1711,20 @@ mod win {
                 let owner = show.owner;
                 let generation = show.generation;
                 let mut from = RECT::default();
-                let glide = (show.glide && IsWindowVisible(hwnd).as_bool() && motion_enabled()
+                // A growing or side-switching preview must never glide across the list.
+                let glide = (cursor.is_none() && animate_switch && visible
                     && GetWindowRect(hwnd, &mut from).is_ok() && (from.left, from.top) != (x, y)
-                    && beside_glide_safe(avoid, from, (x, y), width))
+                    && beside_glide_safe(show.beside, from, (x, y), width))
                     .then(|| (Instant::now(), (from.left, from.top), (x, y)));
-                let fade = (show.glide && IsWindowVisible(hwnd).as_bool() && motion_enabled())
-                    .then(Instant::now);
+                let fade = (cursor.is_none() && animate_switch && visible).then(Instant::now);
+                let presented = show.item.as_mut().and_then(|item| item.presented.take());
                 let _ = KillTimer(hwnd, SURFACE_IDLE_TIMER);
+                let _ = KillTimer(hwnd, 4);
                 ui.render.lock().unwrap().clear();
                 *ui.render.lock().unwrap() = Render {
                     shown: Some(show),
+                    cursor,
+                    item_motion: None,
                     release_surface_at: None,
                     offset: 0,
                     wheel_remainder: 0,
@@ -1612,20 +1746,37 @@ mod win {
                 SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner);
 
                 let (start_x, start_y) = glide.map_or((x, y), |(_, from, _)| from);
-                let _ = SetWindowPos(hwnd, HWND_TOPMOST, start_x, start_y, width, height,
-                    SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-                if glide.is_some() || fade.is_some() {
-                    SetTimer(hwnd, 4, 10, None);
+                if cursor.is_some() && visible {
+                    // Commit new pixels, size and position in a single composition
+                    // update. Resizing first briefly presents the old pixels there.
+                    draw_at(hwnd, ui, HDC::default(), Some((POINT { x, y }, width, height)));
+                } else {
+                    let _ = SetWindowPos(hwnd, HWND_TOPMOST, start_x, start_y, width, height,
+                        SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                    draw(hwnd, ui, HDC::default());
                 }
-
-                // A layered window has no displayed surface until its first
-                // UpdateLayeredWindow. Publish before ShowWindow rather than
-                // waiting for WM_PAINT to bootstrap that surface.
-                draw(hwnd, ui, HDC::default());
-                if !ui.render.lock().unwrap().shown.as_ref().is_some_and(|show| show.generation == generation) {
+                let mut render = ui.render.lock().unwrap();
+                if !render.shown.as_ref().is_some_and(|show| show.generation == generation) {
                     return;
                 }
+                let position = cursor.and_then(|_| side.as_ref())
+                    .map(|side| (owner, side.right, y + render.content_center(height)));
+                {
+                    let mut state = ui.shared.control.lock().unwrap();
+                    if state.generation == generation {
+                        state.keep_floor = None;
+                        state.item_position = position;
+                    }
+                }
+                // Start the clock after the first frame's layout and raster work.
+                render.item_motion = item_start.and_then(|(from, to)| CenterMotion::new(from, to, Instant::now()));
+                let moving = render.item_motion.is_some();
+                drop(render);
+                if moving || glide.is_some() || fade.is_some() {
+                    SetTimer(hwnd, 4, 10, None);
+                }
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                if let Some(presented) = presented { presented(); }
 
                 SetTimer(hwnd, 1, 50, None);
                 animate(hwnd, ui);
@@ -1633,9 +1784,34 @@ mod win {
             None => {}
         }
     }
-    /// Ease the window toward its warm-switch target and finish the fade.
+    /// Move the existing surface. Rasterize again only if the toolbar changed.
+    unsafe fn follow_item(hwnd: HWND, ui: &Ui, point: POINT, rect: RECT, now: Instant) {
+        let mut render = ui.render.lock().unwrap();
+        let running = render.item_motion.is_some();
+        let next = render.track_item(point, rect, now);
+        if running && render.item_motion.is_none() { let _ = KillTimer(hwnd, 4); }
+        let Some((top, flipped)) = next else { return; };
+        if top == rect.top && !flipped { return; }
+        let height = rect.bottom - rect.top;
+        let center = top + render.content_center(height);
+        drop(render);
+        if flipped {
+            draw_at(hwnd, ui, HDC::default(), Some((POINT { x: rect.left, y: top }, rect.right - rect.left, height)));
+        } else {
+            let _ = SetWindowPos(hwnd, None, rect.left, top, 0, 0,
+                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER);
+        }
+        if let Some(position) = &mut ui.shared.control.lock().unwrap().item_position {
+            position.2 = center;
+        }
+    }
+    /// Ease a menu preview toward its warm-switch target and finish the fade.
     unsafe fn glide_tick(hwnd: HWND, ui: &Ui) {
         let mut render = ui.render.lock().unwrap();
+        if render.glide.is_none() && render.fade.is_none() {
+            let _ = KillTimer(hwnd, 4);
+            return;
+        }
         let mut running = false;
         if let Some((started, from, to)) = render.glide {
             let t = (started.elapsed().as_secs_f64() / GLIDE.as_secs_f64()).min(1.0);
@@ -1712,7 +1888,7 @@ mod win {
         if !IsWindowVisible(hwnd).as_bool() { return None; }
         let render = ui.render.lock().unwrap();
         let show = render.shown.as_ref()?;
-        if !shown_valid(&ui.shared, show.generation) || !IsWindowVisible(handle(show.owner)).as_bool() {
+        if !current(&ui.shared, show.generation) || !IsWindowVisible(handle(show.owner)).as_bool() {
             return None;
         }
         let uri = ui.surface.lock().unwrap().hit_link(show.generation, point.x, point.y)?;
@@ -1762,7 +1938,7 @@ mod win {
         if !IsWindowVisible(hwnd).as_bool() { return None; }
         let render = ui.render.lock().unwrap();
         let show = render.shown.as_ref()?;
-        if !shown_valid(&ui.shared, show.generation) || !IsWindowVisible(handle(show.owner)).as_bool() { return None; }
+        if !current(&ui.shared, show.generation) || !IsWindowVisible(handle(show.owner)).as_bool() { return None; }
         let mut bounds = RECT::default();
         GetClientRect(hwnd, &mut bounds).ok()?;
         let pad = render.pad;
@@ -1800,8 +1976,16 @@ mod win {
         });
     }
     unsafe fn draw(hwnd: HWND, ui: &Ui, dc: HDC) {
+        draw_at(hwnd, ui, dc, None);
+    }
+    unsafe fn draw_at(hwnd: HWND, ui: &Ui, dc: HDC, frame: Option<(POINT, i32, i32)>) {
         let mut bounds = RECT::default();
-        let _ = GetClientRect(hwnd, &mut bounds);
+        if let Some((_, width, height)) = frame {
+            bounds.right = width;
+            bounds.bottom = height;
+        } else {
+            let _ = GetClientRect(hwnd, &mut bounds);
+        }
 
         let render = ui.render.lock().unwrap();
 
@@ -1957,7 +2141,8 @@ mod win {
                     SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8,
                 };
                 let size = windows::Win32::Foundation::SIZE { cx: bounds.right, cy: bounds.bottom };
-                if let Err(error) = UpdateLayeredWindow(hwnd, None, None, Some(&size), buffer,
+                let origin = frame.as_ref().map(|(point, _, _)| point as *const POINT);
+                if let Err(error) = UpdateLayeredWindow(hwnd, None, origin, Some(&size), buffer,
                     Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA)
                 {
                     tracing::warn!(%error, "Could not present hover popup");
@@ -2095,12 +2280,17 @@ mod win {
                     }
                     return LRESULT(0);
                 }
-                WM_TIMER => {
+                TRACK_ITEM | WM_TIMER => {
+                    if message == TRACK_ITEM {
+                        let mut state = ui.shared.control.lock().unwrap();
+                        state.track_pending = false;
+                        if state.item_position.is_none() { return LRESULT(0); }
+                    }
                     if wp.0 == SURFACE_IDLE_TIMER {
                         release_idle_surface(hwnd, ui, Instant::now());
                         return LRESULT(0);
                     }
-                    if wp.0 == 4 {
+                    if wp.0 == 4 && ui.render.lock().unwrap().item_motion.is_none() {
                         glide_tick(hwnd, ui);
                         return LRESULT(0);
                     }
@@ -2133,14 +2323,18 @@ mod win {
                         }));
                         // Keep the owner alive until GPUI has captured the
                         // command. A later preview owns a different channel.
+                        let active = render.cursor.is_none() || current(&ui.shared, show.generation);
                         if !IsWindowVisible(host).as_bool() || !shown_valid(&ui.shared, show.generation)
                             || show.actions.as_ref().is_some_and(|a| a.reply.is_closed())
                         {
                             render.leaving = Some(Instant::now() - Duration::from_secs(1));
-                        } else if in_anchor || in_popup || in_gap {
+                        } else if active && (in_anchor || in_popup || in_gap) {
                             render.leaving = None;
                         } else if render.leaving.is_none() {
                             render.leaving = Some(Instant::now());
+                        }
+                        if (!active || !in_anchor) && render.item_motion.take().is_some() {
+                            let _ = KillTimer(hwnd, 4);
                         }
                         if render
                             .leaving
@@ -2148,12 +2342,17 @@ mod win {
                         {
                             drop(render);
                             clear_presentation(hwnd, ui);
-                        } else if !in_popup && render.strip.as_ref().is_some_and(|s| s.hot.is_some() || s.pressed.is_some()) {
-                            let strip = render.strip.as_mut().unwrap();
-                            strip.hot = None;
-                            strip.pressed = None;
+                        } else if !in_popup {
+                            let track = active && in_anchor && render.cursor.is_some();
+                            let reset = render.strip.as_mut().is_some_and(|strip| {
+                                let changed = strip.hot.is_some() || strip.pressed.is_some();
+                                strip.hot = None;
+                                strip.pressed = None;
+                                changed
+                            });
                             drop(render);
-                            draw(hwnd, ui, HDC::default());
+                            if track { follow_item(hwnd, ui, point, rect, Instant::now()); }
+                            if reset { draw(hwnd, ui, HDC::default()); }
                         }
                     }
                     return LRESULT(0);
@@ -2521,6 +2720,7 @@ mod win {
             fn drop(&mut self) {
                 unsafe {
                     let _ = KillTimer(self.popup.0, 1); let _ = KillTimer(self.popup.0, 2);
+                    let _ = KillTimer(self.popup.0, 4);
                     let _ = KillTimer(self.popup.0, SURFACE_IDLE_TIMER);
                     // PeekMessage cannot remove WM_PAINT while its update region
                     // is invalid; an unpainted visible fixture would loop forever.
@@ -2847,15 +3047,226 @@ mod win {
         }
 
         #[test]
-        fn split_list_previews_prefer_the_source_column_even_when_the_other_side_is_larger() {
-            let work = RECT { left: -1920, top: -100, right: 0, bottom: 980 };
-            let centered = RECT { left: -1380, top: -50, right: -760, bottom: 930 };
-            let rooms = side_rooms(centered, work, 12);
-            assert!(!column_right(rooms, 1.5, false));
-            assert!(column_right(rooms, 1.5, true));
-            assert!(column_right((600, 320), 1.5, false));
-            assert!(!column_right((0, 600), 1.5, true));
-            assert!(!column_right((120, 170), 1.5, true));
+        fn native_item_stays_outside_the_owner_and_tracks_only_the_pointer_height() {
+            let fixture = LeaveFixture::new();
+            let (hwnd, ui) = (fixture.popup.0, &fixture.ui);
+            let owner = fixture.first.0.0 as isize;
+            let bounds = rect(fixture.first.0);
+            let anchor = [bounds.left + 5, bounds.top + 5, bounds.right - 5, bounds.top + 75];
+            let work = (bounds.left - 800, bounds.top - 500, bounds.right + 800, bounds.bottom + 500);
+            for (ticket, cursor) in [(2, Some((anchor[0], anchor[1]))),
+                (3, Some((anchor[2] - 1, anchor[3] - 1))), (4, None)] {
+                let mut next = request("text", ticket, "Pointer");
+                next.side_lock = true;
+                next.keep = ticket > 2;
+                let options = ScreenOptions {
+                    item: Some(ItemPlacement::default()),
+                    ..Default::default()
+                };
+                test_runtime::block_on(fixture.svc.request_with_options(owner, 1.0, next,
+                    fixture.host.clone(), Some(anchor), options)).unwrap();
+                unsafe {
+                    apply_with_cursor(hwnd, ui, |row| {
+                        assert_eq!(row, anchor);
+                        cursor.map(|point| CursorAnchor::new(point, work, 1.5))
+                    });
+                    let mut render = ui.render.lock().unwrap();
+                    let Some((_, y)) = cursor else {
+                        assert!(render.shown.is_none(), "left during layout");
+                        continue;
+                    };
+                    let shown = render.shown.as_ref().unwrap();
+                    assert_eq!(shown.scale, 1.5);
+                    assert!(contains(shown.anchor, POINT { x: anchor[2] - 1, y: anchor[1] }));
+                    assert!(render.glide.is_none());
+                    let popup = rect(hwnd);
+                    let shadow = super::super::style::shadow_padding(shown.scale);
+                    assert_eq!(popup.left + shadow, bounds.right + 18);
+                    assert_eq!(popup.top + (popup.bottom - popup.top) / 2, y);
+                    assert_eq!(render.track_item(POINT { x: anchor[0] + 40, y }, popup, Instant::now()), None);
+                    let dy = if ticket == 2 { 21 } else { -21 };
+                    assert_eq!(render.track_item(POINT { x: anchor[0], y: y + dy }, popup, Instant::now()), Some((popup.top + dy, false)));
+                    assert_eq!(render.track_item(POINT { x: popup.left + shadow, y }, popup, Instant::now()), None);
+                }
+            }
+        }
+
+        #[test]
+        fn native_item_switch_reuses_opaque_pixels_and_follows_without_redrawing() {
+            use std::sync::atomic::Ordering::SeqCst;
+            let fixture = LeaveFixture::new();
+            let _dispatcher = unsafe { fixture.dispatcher() };
+            let (hwnd, ui) = (fixture.popup.0, &fixture.ui);
+            let owner = fixture.first.0.0 as isize;
+            let bounds = rect(fixture.first.0);
+            let work = (bounds.left - 800, bounds.top - 500, bounds.right + 800, bounds.bottom + 500);
+            let x = bounds.left + 12;
+            let show_row = |ticket, y, value| {
+                let mut next = request("text", ticket, value);
+                next.side_lock = true;
+                next.keep = ticket > 2;
+                let options = ScreenOptions {
+                    item: Some(ItemPlacement { preferred_right: Some(true), ..Default::default() }),
+                    ..Default::default()
+                };
+                let anchor = [bounds.left, y - 30, bounds.right, y + 30];
+                test_runtime::block_on(fixture.svc.request_with_options(owner, 1.0, next,
+                    fixture.host.clone(), Some(anchor), options)).unwrap();
+                unsafe { apply_with_cursor(hwnd, ui, |_| Some(CursorAnchor::new((x, y), work, 1.0))); }
+            };
+            let center = || { let r = rect(hwnd); r.top + (r.bottom - r.top) / 2 };
+            let first = bounds.top + 32;
+            let second = first + 80;
+            show_row(2, first, "first");
+            let edge = rect(hwnd).left;
+            ui.shared.painted.store(0, SeqCst);
+            fixture.leave(owner, 3, false);
+            unsafe { apply(hwnd, ui); }
+            assert!(unsafe { IsWindowVisible(hwnd).as_bool() });
+            assert_eq!(ui.shared.painted.load(SeqCst), 0, "leave should keep the same bitmap");
+            show_row(4, second, "two\nlines of text");
+            assert_eq!(rect(hwnd).left, edge);
+            let enabled = motion_enabled();
+            {
+                let render = ui.render.lock().unwrap();
+                assert!(render.fade.is_none() && render.glide.is_none());
+                assert_eq!(render.item_motion.is_some(), enabled);
+            }
+            assert_eq!(center(), if enabled { first } else { second });
+            ui.shared.painted.store(0, SeqCst);
+            let t = Instant::now();
+            let follow = |y, ms| unsafe {
+                follow_item(hwnd, ui, POINT { x, y }, rect(hwnd), t + Duration::from_millis(ms));
+                assert_eq!(rect(hwnd).left, edge);
+                assert!(IsWindowVisible(hwnd).as_bool());
+            };
+            follow(second, 32);
+            if enabled {
+                assert!((first + 1..=second).contains(&center()));
+                let from = center();
+                show_row(5, first, "reversed");
+                assert_eq!(center(), from, "reversal must start at the visible position");
+                ui.shared.painted.store(0, SeqCst);
+            }
+            let target = if enabled { first } else { second };
+            follow(target, 180);
+            for delta in 0..24 {
+                follow(target + delta, 181 + delta as u64);
+                assert_eq!(center(), target + delta);
+            }
+            assert_eq!(ui.shared.painted.load(SeqCst), 0, "pure movement must not rasterize");
+            assert_eq!(fixture.svc.item_position(owner), Some((true, target + 23)));
+            // Many owner events still produce one asynchronous wake-up.
+            for _ in 0..50 { fixture.svc.track_pointer(owner); }
+            let mut message = MSG::default();
+            unsafe {
+                assert!(PeekMessageW(&mut message, hwnd, TRACK_ITEM, TRACK_ITEM, PM_REMOVE).as_bool());
+                assert!(!PeekMessageW(&mut message, hwnd, TRACK_ITEM, TRACK_ITEM, PM_REMOVE).as_bool());
+            }
+            fixture.leave(owner, 6, true);
+            unsafe { apply(hwnd, ui); }
+            assert_eq!(fixture.svc.item_position(owner), None);
+        }
+
+        #[test]
+        fn native_list_handoff_samples_the_latest_card_and_skips_stale_replacements() {
+            use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::SeqCst};
+            let fixture = LeaveFixture::new();
+            let (hwnd, ui) = (fixture.popup.0, &fixture.ui);
+            let owner = fixture.first.0.0 as isize;
+            let bounds = rect(fixture.first.0);
+            let work = (bounds.left - 800, bounds.top - 500, bounds.right + 800, bounds.bottom + 500);
+            let previous = Arc::new(AtomicI32::new(bounds.top));
+            let published = Arc::new(AtomicU64::new(0));
+            let queue = |ticket, y| {
+                let mut next = request("text", ticket, "next item");
+                next.side_lock = true;
+                next.keep = true;
+                let previous = previous.clone();
+                let published = published.clone();
+                let shared = Arc::downgrade(&ui.shared);
+                let item = ItemPlacement {
+                    preferred_right: None,
+                    previous: Some(Arc::new(move || Some((true, previous.load(SeqCst))))),
+                    presented: Some(Arc::new(move || {
+                        published.store(shared.upgrade().unwrap().painted.load(SeqCst), SeqCst);
+                    })),
+                };
+                let anchor = [bounds.left, y - 15, bounds.right, y + 15];
+                test_runtime::block_on(fixture.svc.request_with_options(owner, 1.0, next,
+                    fixture.host.clone(), Some(anchor), ScreenOptions { item: Some(item), ..Default::default() })).unwrap();
+            };
+            let first = bounds.top + 45;
+            queue(2, first);
+            assert_eq!(published.load(SeqCst), 0);
+            previous.store(first - 24, SeqCst);
+            unsafe { apply_with_cursor(hwnd, ui, |_| Some(CursorAnchor::new((bounds.left, first), work, 1.0))); }
+            assert_eq!(published.load(SeqCst), 2, "handoff must follow actual publication");
+            let pos = fixture.svc.item_position(owner);
+            assert_eq!(pos, Some((true, if motion_enabled() { first - 24 } else { first })));
+            fixture.leave(owner, 3, false);
+            unsafe { apply(hwnd, ui); }
+            let left = ui.render.lock().unwrap().leaving.unwrap();
+            // Pointer already crossed row 4. Its queued presentation and leave
+            // must not flash a blank frame, reset the grace or acquire input.
+            queue(4, first + 32);
+            unsafe { apply_with_cursor(hwnd, ui, |_| None); }
+            fixture.leave(owner, 5, false);
+            unsafe { apply(hwnd, ui); }
+            assert_eq!(fixture.svc.item_position(owner), pos);
+            assert_eq!(ui.render.lock().unwrap().leaving, Some(left));
+            assert!(shown_valid(&ui.shared, 3) && !current(&ui.shared, 3));
+            // Another leave overtakes Show before the UI thread processes it.
+            queue(6, first + 65);
+            fixture.leave(owner, 7, false);
+            unsafe { apply(hwnd, ui); }
+            assert!(unsafe { IsWindowVisible(hwnd).as_bool() });
+            assert_eq!(published.load(SeqCst), 2);
+            assert_eq!(ui.render.lock().unwrap().leaving, Some(left));
+            queue(8, first + 90);
+            unsafe { apply_with_cursor(hwnd, ui, |_| Some(CursorAnchor::new((bounds.left, first + 90), work, 1.0))); }
+            assert_eq!(published.load(SeqCst), 8);
+            if motion_enabled() { assert_eq!(fixture.svc.item_position(owner), pos); }
+            fixture.leave(owner, 9, true);
+            unsafe { apply(hwnd, ui); }
+            assert!(!unsafe { IsWindowVisible(hwnd).as_bool() });
+        }
+
+        #[test]
+        fn native_list_text_wraps_switches_sides_or_hides_instead_of_covering_items() {
+            let fixture = LeaveFixture::new();
+            let (hwnd, ui) = (fixture.popup.0, &fixture.ui);
+            let owner = fixture.first.0.0 as isize;
+            let r = rect(fixture.first.0);
+            let anchor = [r.left, r.top, r.right, r.bottom];
+            for (ticket, left, right, expect_right) in [
+                (2, 600, 420, Some(true)), (3, 350, 50, Some(false)),
+                (4, 80, 200, Some(true)), (5, 0, 0, None),
+            ] {
+                let mut next = request("text", ticket, &"long text ".repeat(150));
+                next.side_lock = true;
+                let options = ScreenOptions {
+                    item: Some(ItemPlacement { preferred_right: Some(true), ..Default::default() }),
+                    ..Default::default()
+                };
+                test_runtime::block_on(fixture.svc.request_with_options(owner, 1.0, next,
+                    fixture.host.clone(), Some(anchor), options)).unwrap();
+                let work = (r.left - left, r.top - 50, r.right + right, r.bottom + 50);
+                unsafe {
+                    apply_with_cursor(hwnd, ui, |_| Some(CursorAnchor::new((r.left, r.top), work, 1.0)));
+                    let Some(right) = expect_right else {
+                        assert!(ui.render.lock().unwrap().shown.is_none());
+                        assert!(!IsWindowVisible(hwnd).as_bool());
+                        continue;
+                    };
+                    let popup = rect(hwnd);
+                    assert!(if right { popup.left >= r.right } else { popup.right <= r.left });
+                    assert!(popup.left >= work.0 && popup.right <= work.2);
+                    assert_eq!(popup.top, work.1);
+                    assert!(popup.bottom <= work.3);
+                    assert!(ui.render.lock().unwrap().max_offset > 0);
+                }
+            }
         }
 
         pub(crate) fn check_image_actions(icon: super::super::actions::IconMask) {
@@ -2882,11 +3293,11 @@ mod win {
                 assert!(GetMonitorInfoW(monitor, &mut info).as_bool());
                 let work = info.rcWork;
                 let mid = (work.left + work.right) / 2;
-                let top = work.top + 80;
+                let top = (work.top + work.bottom) / 2 - 40;
                 SetWindowPos(fixture.first.0, None, mid - 80, top, 160, 180, SWP_NOACTIVATE | SWP_NOZORDER).unwrap();
                 for (ticket, right, scale) in [(2, false, 1.0), (4, true, 1.25), (8, false, 1.5)] {
-                    let below = ticket == 8;
-                    let top = if below {
+                    let at_bottom = ticket == 8;
+                    let top = if at_bottom {
                         SetWindowPos(fixture.first.0, None, mid - 80, work.bottom - 180,
                             160, 180, SWP_NOACTIVATE | SWP_NOZORDER).unwrap();
                         work.bottom - 80
@@ -2897,15 +3308,26 @@ mod win {
                     next.keep = ticket > 2; // Cold history, then a warm switch to favorites.
                     let (reply, mut results) = tokio::sync::mpsc::channel(1);
                     let options = ScreenOptions {
-                        beside: None, preferred_right: Some(right),
+                        beside: None, item: Some(ItemPlacement { preferred_right: Some(right), ..Default::default() }),
                         actions: Some(super::super::ImageActions { pin: true, edit: true, reply, icon }),
                     };
                     let x = if right { mid } else { mid - 80 };
                     test_runtime::block_on(fixture.svc.request_with_options(owner, scale, next,
                         fixture.host.clone(), Some([x, top, x + 80, top + 80]), options)).unwrap();
-                    apply(hwnd, ui);
+                    let point = CursorAnchor::new((x + 40, top + 40),
+                        (work.left, work.top, work.right, work.bottom), scale);
+                    apply_with_cursor(hwnd, ui, |_| Some(point));
                     let popup = rect(hwnd);
-                    assert!(if right { popup.left >= mid + 80 } else { popup.right <= mid - 80 });
+                    let shadow = super::super::style::shadow_padding(scale);
+                    assert_eq!(if right { popup.left + shadow } else { popup.right - shadow },
+                        if right { mid + 80 + point.gap } else { mid - 80 - point.gap });
+                    let frame = ui.render.lock().unwrap().strip.as_ref().unwrap().image;
+                    let below = frame.top == ui.render.lock().unwrap().pad;
+                    if at_bottom {
+                        assert_eq!(popup.bottom, work.bottom);
+                    } else {
+                        assert_eq!(popup.top + (frame.top + frame.bottom) / 2, point.y);
+                    }
                     assert!(ui.render.lock().unwrap().glide.is_none(), "must not glide across the owner");
                     let (width, height) = (popup.right - popup.left, popup.bottom - popup.top);
                     let find = |key| {
@@ -2937,8 +3359,7 @@ mod win {
                         let render = ui.render.lock().unwrap();
                         let strip = render.strip.as_ref().unwrap();
                         let image = strip.image;
-                        let distance = if right { popup.left + image.left - (mid + 80) }
-                            else { (mid - 80) - (popup.left + image.right) };
+                        let distance = if right { image.left } else { width - image.right };
                         assert_eq!(distance, render.pad, "commands must not add a side gutter");
                         assert_eq!(image.top + render.image_size.1, image.bottom);
                         assert!(if below { pin.y > image.bottom } else { pin.y < image.top });
@@ -2982,7 +3403,7 @@ mod win {
                     mouse(WM_LBUTTONDOWN, copy);
                     mouse(WM_LBUTTONUP, edit);
                     assert!(results.try_recv().is_err(), "drag between commands fired");
-                    let target = if below { edit } else { pin };
+                    let target = if at_bottom { edit } else { pin };
                     mouse(WM_LBUTTONDOWN, target);
                     if right {
                         fixture.leave(owner, ticket + 2, true);
@@ -2991,7 +3412,7 @@ mod win {
                     } else {
                         mouse(WM_LBUTTONUP, target);
                         let command = results.try_recv().unwrap();
-                        assert_eq!(command.key, if below { "raishot-edit" } else { "raishot-pin" });
+                        assert_eq!(command.key, if at_bottom { "raishot-edit" } else { "raishot-pin" });
                         let frame = ui.render.lock().unwrap().strip.as_ref().unwrap().image;
                         assert_eq!(command.bounds, [popup.left + frame.left, popup.top + frame.top,
                             frame.right - frame.left, frame.bottom - frame.top]);
@@ -3460,7 +3881,7 @@ mod win {
                             content: content.clone(), owner: fixture.first.0.0 as isize,
                             anchor: RECT { left: owner_left, top: work.top + 20, right: owner_left + 40, bottom: work.top + 60 },
                             beside: None,
-                            preferred_right: None, actions: None,
+                            item: None, actions: None,
                             scale, generation, glide: false, side_lock: false,
                         }));
                         apply(fixture.popup.0, &fixture.ui);
@@ -3671,9 +4092,9 @@ mod win {
                         shown: Some(Presentation {
                             content: Arc::new(Content { image: None, video: None, text: text("第一行\n第二行\n第三行"), dark: true, opener: None, truncated: false }),
                             owner: hwnd.0 as isize, anchor: RECT::default(), beside: None, scale: 1.0, generation: 1, glide: false, side_lock: false,
-                            preferred_right: None, actions: None,
+                            item: None, actions: None,
                         }),
-                        strip: None,
+                        strip: None, cursor: None, item_motion: None,
                         offset: 0, wheel_remainder: 0, max_offset: 60, pad: 18, image_size: (0, 0), leaving: None, frame: 0, animation_started: None, scrolled: None, pressed_link: None, pressed_video: None, video_revision: 0, glide: None, fade: None,
                     }),
                     side_lock: Mutex::new(None),

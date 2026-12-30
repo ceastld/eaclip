@@ -7,6 +7,9 @@ use crate::verb::{VerbAction, VerbRunContext};
 
 #[path = "native_ceabox_search.rs"]
 mod search;
+#[cfg(windows)]
+#[path = "native_ceabox/menu.rs"]
+pub(super) mod menu;
 #[cfg(target_os = "macos")]
 #[path = "macos_ceabox.rs"]
 mod macos;
@@ -22,6 +25,8 @@ pub(super) struct CeaBoxRuntime {
     execution_generation: u64,
     execution_claimed: bool,
     executing: bool,
+    #[cfg(windows)]
+    pending_menu: Option<i32>,
     source: CeaBoxSource,
     target_hwnd: isize,
     search_cache: Arc<Mutex<search::SearchCache>>,
@@ -71,7 +76,7 @@ impl HostState {
         if inner.ceabox.hwnd != hwnd {
             inner.ceabox.hwnd = hwnd;
             inner.ceabox.generation = inner.ceabox.generation.wrapping_add(1);
-            retire_execution(&mut inner.ceabox);
+            retire_execution(&mut inner);
             if hwnd == 0 {
                 inner.ceabox.visible = false;
             }
@@ -86,13 +91,13 @@ impl HostState {
         let mut inner = self.inner.lock();
         if inner.ceabox.source != source {
             inner.ceabox.source = source;
-            retire_execution(&mut inner.ceabox);
+            retire_execution(&mut inner);
         }
     }
 
     /// Text/selection changes invalidate a queued effect while preserving UI.
     pub fn ceabox_retire_execution(&self) {
-        retire_execution(&mut self.inner.lock().ceabox);
+        retire_execution(&mut self.inner.lock());
     }
 
     pub fn ceabox_show(&self, source: CeaBoxSource, ctx: Option<&VerbRunContext>) {
@@ -114,7 +119,7 @@ impl HostState {
         inner.ceabox.visible = true;
         inner.ceabox.source = source;
         inner.ceabox.generation = inner.ceabox.generation.wrapping_add(1);
-        retire_execution(&mut inner.ceabox);
+        retire_execution(&mut inner);
         drop_ceabox_commands(&mut inner);
         push_chrome(&mut inner, ChromeCommand::ShowCeaBox);
     }
@@ -160,7 +165,7 @@ impl HostState {
             if !inner.ceabox.visible || inner.ceabox.hwnd == 0 {
                 return Err(RETIRED.into());
             }
-            retire_execution(&mut inner.ceabox);
+            retire_execution(&mut inner);
             let target = if foreground != 0 && !foreground_is_own_window(&inner, foreground) {
                 foreground
             } else {
@@ -225,7 +230,7 @@ impl HostState {
             if result.is_ok() && !inner.ceabox.pinned {
                 hide_locked(&mut inner);
             } else {
-                retire_execution(&mut inner.ceabox);
+                retire_execution(&mut inner);
             }
         }
         result
@@ -321,6 +326,12 @@ impl HostState {
                 }
                 ClipKind::ActionClipItem => {
                     self.begin_ceabox_effect(request)?;
+                    #[cfg(windows)]
+                    if let Some(action) = menu::category(item) {
+                        self.open_ceabox_menu(request, action)?;
+                        self.touch_favor_usage(&item.id);
+                        return Ok(json!({"ok": true}));
+                    }
                     self.run_native_quicker_favorite(item, guard)?;
                     return Ok(json!({"ok": true}));
                 }
@@ -384,7 +395,10 @@ fn source_status(source: CeaBoxSource, message: Option<&str>) -> CeaBoxSourceSta
     }
 }
 
-fn retire_execution(state: &mut CeaBoxRuntime) {
+fn retire_execution(inner: &mut HostInner) {
+    #[cfg(windows)]
+    menu::cancel_pending(inner);
+    let state = &mut inner.ceabox;
     state.execution_generation = state.execution_generation.wrapping_add(1);
     state.execution_claimed = false;
     state.executing = false;
@@ -410,7 +424,7 @@ fn drop_ceabox_commands(inner: &mut HostInner) {
 fn hide_locked(inner: &mut HostInner) {
     inner.ceabox.visible = false;
     inner.ceabox.generation = inner.ceabox.generation.wrapping_add(1);
-    retire_execution(&mut inner.ceabox);
+    retire_execution(inner);
     drop_ceabox_commands(inner);
     push_chrome(inner, ChromeCommand::HideCeaBox);
 }
@@ -418,6 +432,11 @@ fn hide_locked(inner: &mut HostInner) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    mod menu_tests {
+        include!("native_ceabox/menu_tests.rs");
+    }
 
     pub(super) struct Fixture {
         _root: tempfile::TempDir,
