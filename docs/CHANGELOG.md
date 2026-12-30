@@ -10,6 +10,11 @@
 
 0.34.16 在书签回归测试中未通过，未公开发布，相关改动由 0.34.17 承接。
 
+## [EaClip 0.34.19](https://github.com/ceastld/eaclip/releases/tag/rust-v0.34.19)
+
+- 精简首次使用引导。通过 Quicker 全新安装时默认隐藏托盘图标，可在第二步「打开与隐藏」中开启。独立安装版和便携版仍默认显示，升级保留原有选择。
+- 修复了预览 YAML、INI 等配置文件时，引号内的井号被误标为注释的问题。详见[完整更新说明](../release-notes/rust-v0.34.19.md)。
+
 ## [EaClip 0.34.18](https://github.com/ceastld/eaclip/releases/tag/rust-v0.34.18)
 
 - 剪贴板顶部移除了截图按钮。点底部的齿轮即可到工作台截图，也可以在工作台或首次使用引导里关闭「截图与录屏」。
