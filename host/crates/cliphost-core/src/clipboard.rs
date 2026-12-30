@@ -1938,6 +1938,7 @@ pub(crate) enum ImagePasteTarget {
     FileDropOnly,
     QqImage,
     WeCom,
+    Excel,
     BitmapAndFile,
 }
 
@@ -2021,6 +2022,9 @@ pub(crate) fn classify_image_paste_target(process: &str, file_len: u64) -> Image
     }
     if stem == "wxwork" {
         return ImagePasteTarget::WeCom;
+    }
+    if stem == "excel" {
+        return ImagePasteTarget::Excel;
     }
     if matches!(stem.as_str(), "qq" | "wechat" | "weixin" | "tim") {
         return ImagePasteTarget::QqImage;
@@ -3370,14 +3374,16 @@ mod tests {
             classify_image_paste_target("Tim.exe", 100),
             ImagePasteTarget::QqImage
         );
-        assert_eq!(
-            classify_image_paste_target("WXWork.exe", 100),
-            ImagePasteTarget::WeCom
-        );
-        assert_eq!(
-            classify_image_paste_target("wxwork.exe", 3 * 1024 * 1024),
-            ImagePasteTarget::WeCom
-        );
+        for size in [100, 3 * 1024 * 1024] {
+            assert_eq!(
+                classify_image_paste_target("wxwork.exe", size),
+                ImagePasteTarget::WeCom
+            );
+            assert_eq!(
+                classify_image_paste_target("EXCEL.EXE", size),
+                ImagePasteTarget::Excel
+            );
+        }
         assert_eq!(
             classify_image_paste_target("chrome.exe", 100),
             ImagePasteTarget::BitmapAndFile

@@ -177,17 +177,32 @@ fn payload_from_single(
 }
 
 fn fill_image_formats(payload: &mut OleDragPayload, path: &str, process: &str) {
-    let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    match crate::clipboard::classify_image_paste_target(process, len) {
-        crate::clipboard::ImagePasteTarget::FileDropOnly => {
-            payload.files = vec![path.to_string()];
-        }
-        crate::clipboard::ImagePasteTarget::QqImage | crate::clipboard::ImagePasteTarget::WeCom => {
-            // Keep the existing OLE drag contract separate from clipboard paste.
+    use crate::clipboard::ImagePasteTarget;
+
+    let Ok(file) = std::fs::metadata(path) else {
+        return;
+    };
+    if !file.is_file() || file.len() == 0 {
+        return;
+    }
+    // The last foreground app is only a hint, not the eventual drop target.
+    // QQ accepts its XML on paste but needs CF_HDROP when dragging.
+    payload.files.push(path.to_owned());
+    match crate::clipboard::classify_image_paste_target(process, file.len()) {
+        ImagePasteTarget::FileDropOnly => {}
+        ImagePasteTarget::QqImage | ImagePasteTarget::WeCom => {
             payload.qq_rich = Some(crate::im_rich::qq_image_envelope(path));
         }
-        crate::clipboard::ImagePasteTarget::BitmapAndFile => {
-            payload.files = vec![path.to_string()];
+        ImagePasteTarget::Excel => {
+            // Excel accepts a file drop without inserting a picture. Its HTML
+            // importer embeds a local image at the drop cell.
+            if let Ok(url) = url::Url::from_file_path(path) {
+                let src = url.as_str().replace('&', "&amp;").replace('"', "&quot;");
+                let fragment = format!(r#"<img src="{src}">"#);
+                payload.html = Some(crate::cf_html::build_clipboard_html(&fragment, None));
+            }
+        }
+        ImagePasteTarget::BitmapAndFile => {
             payload.dib = crate::clipboard::encode_dib_from_path(path).ok();
         }
     }
@@ -208,7 +223,6 @@ pub fn apply_im_image_envelope(payload: &mut OleDragPayload, target_process: &st
         return;
     };
     // C# `SetQQImage` always writes QQ format, including WeChat/WXWork targets.
-    payload.files.clear();
     payload.dib = None;
     payload.wechat_rich = None;
     payload.qq_rich = Some(crate::im_rich::qq_image_envelope(&path));
@@ -1165,6 +1179,52 @@ mod win {
         }
 
         #[test]
+        fn im_single_image_drag_exposes_one_real_file_and_rich_format() {
+            use crate::model::{ClipKind, ClipRecord};
+
+            let dir = super::super::fixture_directory();
+            let path = dir.path().join("拖拽 图片.png");
+            image::RgbaImage::from_pixel(8, 6, image::Rgba([20, 90, 160, 255]))
+                .save(&path)
+                .unwrap();
+            let path = path.display().to_string();
+            let mut image = ClipRecord::new_text("", "fixture");
+            image.kind = ClipKind::ImageClipItem;
+            image.image_path = Some(path.clone());
+            let mut file = ClipRecord::new_text("", "fixture");
+            file.kind = ClipKind::FileClipItem;
+            file.file_paths = vec![path.clone()];
+
+            for (process, item) in [
+                ("QQ.exe", &image),
+                ("qq.exe", &file),
+                ("Weixin.exe", &image),
+                ("WeChat.exe", &file),
+            ] {
+                let payload = super::super::payload_from_items(
+                    std::slice::from_ref(item),
+                    false,
+                    false,
+                    false,
+                    process,
+                )
+                .unwrap();
+                let data = data_object(&payload);
+                let files = read(&data, CF_HDROP);
+                unsafe {
+                    let drop = HDROP(files.0.u.hGlobal.0);
+                    assert_eq!(DragQueryFileW(drop, u32::MAX, None), 1);
+                    let mut wide = vec![0; path.encode_utf16().count() + 1];
+                    let len = DragQueryFileW(drop, 0, Some(&mut wide)) as usize;
+                    assert_eq!(String::from_utf16(&wide[..len]).unwrap(), path);
+                }
+                let rich = bytes(&read(&data, register_format(FMT_QQ)));
+                assert!(rich.starts_with(crate::im_rich::qq_image_envelope(&path).as_bytes()));
+                assert!(payload.dib.is_none());
+            }
+        }
+
+        #[test]
         fn native_image_data_object_retains_dimensions_pixels_and_file_fallback() {
             let dir = super::super::fixture_directory();
             let path = dir.path().join("image.png");
@@ -1361,7 +1421,7 @@ mod tests {
             "WeChat.exe",
         ).unwrap();
         assert!(wechat.dib.is_none());
-        assert!(wechat.files.is_empty());
+        assert_eq!(wechat.files, explorer.files);
         assert!(wechat.wechat_rich.is_none());
         assert!(
             wechat
@@ -1379,6 +1439,41 @@ mod tests {
         ).unwrap();
         assert!(powerpnt.dib.is_none());
         assert_eq!(powerpnt.files.len(), 1);
+    }
+
+    #[test]
+    fn excel_drag_adds_an_escaped_local_image_without_losing_the_file() {
+        let dir = super::fixture_directory();
+        let path = dir.path().join("图片 #1 & 2.png");
+        image::RgbaImage::new(2, 2).save(&path).unwrap();
+        let mut item = ClipRecord::new_text("", "fixture");
+        item.kind = ClipKind::ImageClipItem;
+        item.image_path = Some(path.display().to_string());
+        let items = std::slice::from_ref(&item);
+        let excel = payload_from_items(items, false, false, false, "EXCEL.EXE").unwrap();
+        assert_eq!(excel.files, [path.display().to_string()]);
+        let html = excel.html.unwrap();
+        let (fragment, _) = crate::cf_html::try_extract_fragment_and_source_url(&html).unwrap();
+        assert!(fragment.starts_with(r#"<img src="file:///"#));
+        assert!(fragment.ends_with(r#"%20%231%20&amp;%202.png">"#));
+        for process in ["explorer.exe", "WINWORD.EXE", "QQ.exe", "Weixin.exe", ""] {
+            let drag = payload_from_items(items, false, false, false, process).unwrap();
+            assert_eq!(drag.files, excel.files);
+            assert!(drag.html.is_none(), "{process}");
+        }
+    }
+
+    #[test]
+    fn missing_or_empty_single_image_is_not_offered_for_drag() {
+        let dir = super::fixture_directory();
+        let path = dir.path().join("empty.png");
+        let mut item = ClipRecord::new_text("", "fixture");
+        item.kind = ClipKind::ImageClipItem;
+        item.image_path = Some(path.display().to_string());
+        let drag = || payload_from_items(std::slice::from_ref(&item), false, false, false, "QQ.exe").unwrap();
+        assert!(drag().is_empty());
+        std::fs::write(path, []).unwrap();
+        assert!(drag().is_empty());
     }
 
     #[test]
@@ -1406,7 +1501,7 @@ mod tests {
             ..OleDragPayload::default()
         };
         apply_im_image_envelope(&mut drag, "WeChat.exe");
-        assert!(drag.files.is_empty());
+        assert_eq!(drag.files, [r"D:\pic.png"]);
         assert!(drag.wechat_rich.is_none());
         assert!(
             drag.qq_rich

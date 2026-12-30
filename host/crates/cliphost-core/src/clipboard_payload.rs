@@ -55,10 +55,10 @@ impl Payload {
                     &crate::im_rich::qq_image_envelope(path),
                 );
             }
-            ImagePasteTarget::WeCom => {
-                // WXWork may ignore the QQ envelope or treat CF_HDROP as a file
-                // attachment. Publish pixels alone when we can preserve the image.
-                if let Some((dib, png)) = wecom_bitmap(Path::new(path)) {
+            ImagePasteTarget::WeCom | ImagePasteTarget::Excel => {
+                // Excel ignores file-only pastes. WXWork can treat a file list
+                // as an attachment. Offer pixels alone for static images.
+                if let Some((dib, png)) = static_bitmap(Path::new(path)) {
                     self.0.push((Format::Standard(8), dib));
                     if let Some(png) = png {
                         self.0.push((Format::Registered("PNG"), png));
@@ -118,7 +118,7 @@ impl Payload {
 
 /// Decode one bounded local snapshot before OpenClipboard. Keep animations,
 /// inaccessible files and oversized images as the original file drop.
-fn wecom_bitmap(path: &Path) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+fn static_bitmap(path: &Path) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     use crate::clipboard_sync::{MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS};
     use image::{DynamicImage, ImageDecoder, ImageFormat};
     use std::io::Cursor;
@@ -1330,7 +1330,7 @@ mod tests {
     }
 
     #[test]
-    fn wecom_pastes_pixels_without_private_formats_or_a_file_attachment() {
+    fn excel_and_wecom_paste_pixels_without_private_formats_or_a_file_attachment() {
         let dir = isolated_payload_root();
         let path = dir.path().join("截图 & 原图.png");
         image::RgbaImage::from_pixel(2, 1, image::Rgba([1, 2, 3, 128]))
@@ -1338,7 +1338,7 @@ mod tests {
             .unwrap();
         let original = std::fs::read(&path).unwrap();
         let mut item = image_record(&path);
-        for process in ["wxwork.exe", r"C:\Program Files (x86)\WXWork\WXWork.exe"] {
+        for process in ["EXCEL.EXE", "wxwork.exe", r"C:\Program Files (x86)\WXWork\WXWork.exe"] {
             for kind in [ClipKind::ImageClipItem, ClipKind::FileClipItem] {
                 item.kind = kind;
                 item.file_paths = vec![path.display().to_string()];
@@ -1367,26 +1367,32 @@ mod tests {
     }
 
     #[test]
-    fn wecom_decodes_large_bitmaps_and_keeps_animated_or_invalid_files_intact() {
+    fn excel_and_wecom_decode_large_bitmaps_and_keep_animated_or_invalid_files_intact() {
         let dir = isolated_payload_root();
         let path = dir.path().join("image.bmp");
         image::RgbImage::from_pixel(1024, 768, image::Rgb([4, 5, 6]))
             .save(&path)
             .unwrap();
         assert!(path.metadata().unwrap().len() > 2 * 1024 * 1024);
-        let prepare = || record_payload(&image_record(&path), false, false, false, "WXWork.exe").unwrap();
-        let payload = prepare();
-        assert_eq!(payload.0.len(), 1);
-        assert_eq!(payload.0[0].0, Format::Standard(8));
-        assert_eq!(&payload.0[0].1[40..44], &[6, 5, 4, 255]);
+        let prepare = |process| record_payload(&image_record(&path), false, false, false, process).unwrap();
+        for process in ["WXWork.exe", "excel.exe"] {
+            let payload = prepare(process);
+            assert_eq!(payload.0.len(), 1);
+            assert_eq!(payload.0[0].0, Format::Standard(8));
+            assert_eq!(&payload.0[0].1[40..44], &[6, 5, 4, 255]);
+        }
 
         // A file-drop capture can have a .png suffix regardless of its actual type.
         image::RgbaImage::new(2, 1).save_with_format(&path, image::ImageFormat::Gif).unwrap();
         let mut expected = Payload::default();
         expected.files(&[path.display().to_string()]);
-        assert_eq!(prepare().0, expected.0);
+        for process in ["WXWork.exe", "excel.exe"] {
+            assert_eq!(prepare(process).0, expected.0);
+        }
         std::fs::write(&path, b"\x89PNG\r\n\x1a\ntruncated").unwrap();
-        assert_eq!(prepare().0, expected.0);
+        for process in ["WXWork.exe", "excel.exe"] {
+            assert_eq!(prepare(process).0, expected.0);
+        }
     }
 
     #[test]
