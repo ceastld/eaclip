@@ -247,7 +247,7 @@ impl Choices {
                 .map_err(|e| (step, e))?;
         }
         if self.show_tray_icon != original.show_tray_icon {
-            host.set_show_tray_icon(self.show_tray_icon).map_err(|e| (Step::Welcome, e))?;
+            host.set_show_tray_icon(self.show_tray_icon).map_err(|e| (Step::Shortcut, e))?;
         }
         Ok(())
     }
@@ -283,9 +283,7 @@ pub(crate) fn open(host: Arc<HostState>, first_run: bool, cx: &mut App) -> Resul
     let tokens = DesignTokens::from_json(TOKENS_JSON)?;
     let custom_theme = (original.theme == "custom")
         .then(|| crate::custom_theme::resolved_tokens(&tokens, &host.config_get()).themes.light);
-    let quicker = quicker_install();
-    let height = if quicker && cfg!(feature = "fusion") { 568. } else { 496. };
-    let bounds = Bounds::centered(None, size(px(656.), px(height)), cx);
+    let bounds = Bounds::centered(None, size(px(656.), px(496.)), cx);
     let handle = cx
         .open_window(
             WindowOptions {
@@ -307,7 +305,7 @@ pub(crate) fn open(host: Arc<HostState>, first_run: bool, cx: &mut App) -> Resul
                     Setup {
                         host,
                         first_run,
-                        quicker,
+                        quicker: quicker_install(),
                         tokens,
                         custom_theme,
                         focus,
