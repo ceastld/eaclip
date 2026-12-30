@@ -124,9 +124,24 @@ pub(super) fn exercise(tokens: DesignTokens, host: Arc<HostState>) {
                         return;
                     }
                 }
-                panic!("Favorites did not reach {total} matches");
+                panic!(
+                    "Favorites did not reach {total} matches, last list state {:?}",
+                    report(cx)["focus"]["favorites"]
+                );
             };
             wait_for_favorites(cx, 2).await;
+            // A query may finish before the platform has installed the new
+            // title bar's input handler. Wait for a fresh presentation first.
+            let (sender, ready) = tokio::sync::oneshot::channel();
+            target
+                .update(cx, |_, window, _| {
+                    window.on_next_frame(move |_, _| {
+                        let _ = sender.send(());
+                    });
+                    window.refresh();
+                })
+                .unwrap();
+            ready.await.unwrap();
             assert_eq!(report(cx)["focus"]["favorites"]["list"], true);
             send(cx, "3", None);
             assert_eq!(report(cx)["focus"]["favorites"]["query"], "3");

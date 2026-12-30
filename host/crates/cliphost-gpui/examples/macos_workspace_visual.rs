@@ -90,8 +90,9 @@ fn main() -> anyhow::Result<()> {
         if args[0] == "--list-fixture" {
             for text in ["3截图文件", "展位说明"] {
                 let clip = ClipRecord::new_text(text, "EaClip 演示");
-                store.save_favor(&cliphost_core::FavorRecord::from_clip(&clip, None))?;
+                store.insert_favor(&cliphost_core::FavorRecord::from_clip(&clip, None))?;
             }
+            ensure!(store.list_favors()?.len() == 2, "Invalid favorites fixture");
         }
     }
     let host = Arc::new(HostState::open_isolated_visual(paths, 29065).map_err(anyhow::Error::msg)?);
