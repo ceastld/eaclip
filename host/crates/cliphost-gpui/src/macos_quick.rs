@@ -15,15 +15,16 @@ struct DisplayRow<'a> {
     pinned: bool,
     #[serde(rename = "canOpen")]
     can_open: bool,
+    #[serde(rename = "previewTruncated")]
+    preview_truncated: bool,
 }
 
 fn display_row<'a>(
-    title: &'a str,
-    preview: &'a str,
-    source: &str,
+    [title, preview, source]: [&'a str; 3],
     kind: &str,
     pinned: bool,
     truncated: bool,
+    preview_truncated: bool,
     mask: bool,
 ) -> Option<DisplayRow<'a>> {
     let kind = match kind {
@@ -38,6 +39,7 @@ fn display_row<'a>(
         return None;
     }
     // Never leak a password through an alternative title or a partial prefix.
+    let truncated = truncated || preview_truncated;
     let hide = mask
         && (truncated
             || [title, preview, source]
@@ -52,6 +54,7 @@ fn display_row<'a>(
             kind: "masked",
             pinned,
             can_open: false,
+            preview_truncated: false,
         }
     } else {
         DisplayRow {
@@ -60,6 +63,7 @@ fn display_row<'a>(
             preview,
             kind,
             pinned,
+            preview_truncated,
             // Only the entire visible body can authorize a click. Neither
             // titles nor URLs inside rich content are navigation targets.
             can_open: !truncated
@@ -329,20 +333,8 @@ mod native {
 
     fn start(host: &HostState, g: &Gesture) -> Result<Vec<u8>, String> {
         let data = host.macos_quick_start(g.version, g.cancelled.clone())?;
-        let rows = data
-            .rows
-            .iter()
-            .map(|row| {
-                display_row(
-                    &row.title,
-                    &row.preview,
-                    &row.source,
-                    &row.kind,
-                    row.pinned,
-                    row.truncated,
-                    data.mask_sensitive,
-                )
-            })
+        let rows = (0..data.rows.len())
+            .map(|index| visible_row(&data, index))
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| tr("无法预览这组记录。", "Could not preview these items."))?;
         let json = encode(&rows, data.selected, data.can_arm, data.can_delete).ok_or_else(|| {
@@ -360,12 +352,11 @@ mod native {
     fn visible_row(session: &MacQuickSession, index: usize) -> Option<DisplayRow<'_>> {
         let row = session.rows.get(index)?;
         display_row(
-            &row.title,
-            &row.preview,
-            &row.source,
+            [&row.title, &row.preview, &row.source],
             &row.kind,
             row.pinned,
             row.truncated,
+            row.preview_truncated,
             session.mask_sensitive,
         )
     }
@@ -610,7 +601,7 @@ mod tests {
             ("private", "cut short", "Notes", true),
         ] {
             let row =
-                display_row(title, summary, source, "TextClipItem", false, clipped, true).unwrap();
+                display_row([title, summary, source], "TextClipItem", false, clipped, false, true).unwrap();
             assert_eq!(row.kind, "masked");
             assert!(row.title.is_empty() && row.preview.is_empty());
             let json = String::from_utf8(encode(&[row], 0, false, false).unwrap()).unwrap();
@@ -619,19 +610,18 @@ mod tests {
             }
         }
         let row = display_row(
-            "工作",
-            "第一行\n第二行",
-            "Notes",
+            ["工作", "第一行\n第二行", "Notes"],
             "HtmlClipItem",
             true,
+            false,
             false,
             false,
         )
         .unwrap();
         assert!(encode(&[row], 1, false, false).is_none());
-        assert!(display_row("", "", "", "ActionClipItem", false, false, false).is_none());
+        assert!(display_row(["", "", ""], "ActionClipItem", false, false, false, false).is_none());
         let rows = (0..=MAX_ROWS)
-            .map(|_| display_row("t", "v", "", "TextClipItem", false, false, false).unwrap())
+            .map(|_| display_row(["t", "v", ""], "TextClipItem", false, false, false, false).unwrap())
             .collect::<Vec<_>>();
         assert!(encode(&rows, 0, false, false).is_none());
         let val: serde_json::Value =
@@ -644,14 +634,14 @@ mod tests {
     #[test]
     fn macos_quick_localizes_generated_labels_and_preserves_user_text() {
         let row =
-            display_row("图片", "", "", "ImageClipItem", true, false, false).unwrap();
+            display_row(["图片", "", ""], "ImageClipItem", true, false, false, false).unwrap();
         assert_eq!(row.kind, "image");
         assert!(row.title.is_empty() && row.pinned);
         let user =
-            display_row("图片", "Hidden content", "", "TextClipItem", false, false, false).unwrap();
+            display_row(["图片", "Hidden content", ""], "TextClipItem", false, false, false, false).unwrap();
         assert_eq!((user.title, user.preview), ("图片", "Hidden content"));
         let hidden =
-            display_row("Image", "", "password=abc123", "ImageClipItem", false, false, true).unwrap();
+            display_row(["Image", "", "password=abc123"], "ImageClipItem", false, false, false, true).unwrap();
         assert_eq!(hidden.kind, "masked");
         assert!(hidden.title.is_empty() && hidden.preview.is_empty());
     }
@@ -660,7 +650,7 @@ mod tests {
     fn macos_quick_links_require_a_complete_unmasked_http_body() {
         let address = "https://example.org/path";
         for (kind, body) in [("LinkClipItem", address), ("TextClipItem", "http://example.org/")] {
-            let row = display_row("caption", body, "Notes", kind, false, false, true).unwrap();
+            let row = display_row(["caption", body, "Notes"], kind, false, false, false, true).unwrap();
             assert!(row.can_open);
             let json: serde_json::Value =
                 serde_json::from_slice(&encode(&[row], 0, false, false).unwrap()).unwrap();
@@ -682,8 +672,27 @@ mod tests {
             ("FileClipItem", address, "", false, false),
             ("ImageClipItem", address, "", false, false),
         ] {
-            let row = display_row(address, text, source, kind, false, truncated, mask).unwrap();
+            let row = display_row([address, text, source], kind, false, truncated, false, mask).unwrap();
             assert!(!row.can_open, "{kind}");
+        }
+    }
+
+    #[test]
+    fn macos_quick_preview_only_reports_unmasked_body_truncation() {
+        let text = ["caption", "https://example.org/", "Notes"];
+        for (metadata, body, mask, reported, kind) in [
+            (true, false, false, false, "text"),
+            (false, true, false, true, "text"),
+            (true, true, true, false, "masked"),
+            (false, true, true, false, "masked"),
+        ] {
+            let row = display_row(text, "TextClipItem", false, metadata, body, mask).unwrap();
+            assert_eq!(row.kind, kind);
+            assert!(!row.can_open);
+            let json: serde_json::Value =
+                serde_json::from_slice(&encode(&[row], 0, false, false).unwrap()).unwrap();
+            assert_eq!(json["items"][0]["previewTruncated"], reported);
+            assert_eq!(json["items"][0]["preview"], if mask { "" } else { text[1] });
         }
     }
 

@@ -213,6 +213,12 @@ unsafe extern "C" {
     fn rustshot_quick_save_choose() -> i32;
     fn rustshot_save_settings() -> i32;
     fn rustshot_macos_quick_region(bytes: *const u8, length: usize, display: u32) -> i32;
+    fn rustshot_macos_direct_region(
+        bytes: *const u8,
+        length: usize,
+        display: u32,
+        action: u32,
+    ) -> i32;
     fn rustshot_macos_editor_active() -> bool;
 }
 
@@ -331,6 +337,29 @@ pub fn open_save_settings() -> Result<(), String> {
         .into()),
         _ => Err(tr!("无法打开保存与输出设置。", "Could not open Save & Output.").into()),
     }
+}
+
+/// One explicit action on the first nonempty drag in a new screen overlay.
+/// These wire values are independent of editor tools and status menu tags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum RegionAction {
+    CopyImage = 1,
+    Pin = 2,
+    CopyText = 3,
+}
+
+pub fn direct_region(
+    bytes: &[u8],
+    display: u32,
+    action: RegionAction,
+) -> Result<(), EditorError> {
+    if bytes.is_empty() || display == 0 {
+        return Err(EditorError::InvalidImage);
+    }
+    check(unsafe {
+        rustshot_macos_direct_region(bytes.as_ptr(), bytes.len(), display, action as u32)
+    })
 }
 
 pub fn quick_region(bytes: &[u8], display: u32) -> Result<(), EditorError> {
@@ -456,9 +485,28 @@ mod tests {
 
     unsafe extern "C" {
         fn rustshot_macos_editor_test() -> bool;
+        fn rustshot_macos_direct_text_test() -> i32;
         fn rustshot_quick_save_test() -> bool;
         fn rustshot_save_settings_test() -> i32;
         fn rustshot_save_as_test() -> i32;
+    }
+
+    #[test]
+    fn direct_region_actions_require_an_image_and_an_explicit_display() {
+        for (wire, action) in [
+            (1, RegionAction::CopyImage),
+            (2, RegionAction::Pin),
+            (3, RegionAction::CopyText),
+        ] {
+            assert_eq!(action as u32, wire);
+            assert_eq!(direct_region(&[], 1, action), Err(EditorError::InvalidImage));
+            assert_eq!(direct_region(&[1], 0, action), Err(EditorError::InvalidImage));
+        }
+    }
+
+    #[test]
+    fn direct_region_ocr_keeps_newer_copy_and_preserves_multiline_text() {
+        assert_eq!(unsafe { rustshot_macos_direct_text_test() }, 0);
     }
 
     #[test]

@@ -234,9 +234,13 @@ jobs:
           grep -F 'scrolled_pixels_match_source_on_both_axes_and_undo_restores_viewport ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'rendered_pixels_outlive_the_stitcher_and_preserve_row_order ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'cancel_wakes_both_startup_waits_and_rejects_late_permission_replies ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'direct_region_actions_require_an_image_and_an_explicit_display ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'direct_region_ocr_keeps_newer_copy_and_preserves_multiline_text ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_pin_barcodes_rejects_invalid_buffers_before_vision ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'recording_countdown_uses_elapsed_time_and_keeps_the_same_choices_for_gif ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'stitch_regression_aa_text_continues_multiple_frames_without_losing_stable_ink_or_blank_rows ... ok' "$RUNNER_TEMP/rustshot.txt"
 
-      - name: Exercise the offscreen AppKit editor, watermarks and masks on the main thread
+      - name: Exercise the offscreen AppKit editor, pins and recording countdown on the main thread
         if: ${{ !cancelled() && steps.features.outcome == 'success' }}
         run: |
           export RUSTSHOT_LONG_FIXTURE="$RUNNER_TEMP/synthetic-list.png"
@@ -525,6 +529,7 @@ jobs:
           grep -F 'macos_favorite_image_cancel_replacement_and_stale_requests_leave_no_assets ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_favorite_image_rejects_links_mismatches_limits_and_isolation ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_summary_bounds_unicode_and_omits_paths_and_commands ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_quick_preview_distinguishes_body_and_metadata_truncation ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_link_normalizes_only_complete_http_addresses ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_link_rejects_embedded_targets_credentials_and_ambiguous_input ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_hover_link_dispatches_the_shown_address_only_for_original_rows ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -603,6 +608,9 @@ jobs:
           grep -F 'clipboard_pages_are_flat_and_every_field_has_one_destination ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_settings_language_keeps_system_choice_and_native_names ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_quick_localizes_generated_labels_and_preserves_user_text ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_hover_scroll_checks_the_whole_cut_line_before_masking ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_hover_scroll_indicator_clamps_overscroll_and_hides_for_short_text ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_quick_preview_only_reports_unmasked_body_truncation ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_hover_link_only_offers_the_entire_visible_plain_address ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_quick_links_require_a_complete_unmasked_http_body ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_star_preserves_pick_order_and_never_selects_an_unrelated_row ... ok' "$RUNNER_TEMP/mac-actions.txt"

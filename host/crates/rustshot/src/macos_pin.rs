@@ -39,6 +39,38 @@ struct PinImage {
     len: usize,
 }
 
+type PinScanSink = unsafe extern "C" fn(*mut std::ffi::c_void, *const u8, usize);
+
+// The pin worker lends a single immutable PNG. Use the same Vision reader and
+// Unicode checks as the clipboard image tools before exposing any text to UI.
+#[no_mangle]
+unsafe extern "C" fn rustshot_macos_pin_barcodes(
+    bytes: *const u8,
+    len: usize,
+    context: *mut std::ffi::c_void,
+    sink: Option<PinScanSink>,
+) -> i32 {
+    use crate::macos_image_inspect::{read_barcodes, BarcodeError};
+    let Some(sink) = sink else { return 4 };
+    if context.is_null() || bytes.is_null() || !(1..=32 * 1024 * 1024).contains(&len) {
+        return 3;
+    }
+    // SAFETY: the worker keeps both NSData and its output buffer alive for
+    // this synchronous call. The callback copies the borrowed result once.
+    let input = unsafe { std::slice::from_raw_parts(bytes, len) };
+    match std::panic::catch_unwind(|| read_barcodes(input)) {
+        Ok(Ok(text)) => {
+            unsafe { sink(context, text.as_ptr(), text.len()) };
+            0
+        }
+        Ok(Err(BarcodeError::Busy)) => 2,
+        Ok(Err(BarcodeError::Image)) => 3,
+        Ok(Err(BarcodeError::InvalidText)) => 5,
+        Ok(Err(BarcodeError::NoText)) => 6,
+        Ok(Err(BarcodeError::Unavailable)) | Err(_) => 4,
+    }
+}
+
 unsafe extern "C" {
     fn rustshot_macos_pin_png(bytes: *const u8, len: usize) -> i32;
     fn rustshot_macos_pin_image(bytes: *const u8, len: usize) -> i32;
@@ -439,6 +471,25 @@ pub fn item_menu_with_target<F>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_pin_barcodes_rejects_invalid_buffers_before_vision() {
+        unsafe extern "C" fn mark(ptr: *mut std::ffi::c_void, _: *const u8, _: usize) {
+            unsafe { *ptr.cast::<bool>() = true };
+        }
+        let mut called = false;
+        let ctx = std::ptr::from_mut(&mut called).cast();
+        let scan = rustshot_macos_pin_barcodes;
+        let p = b"x".as_ptr();
+        unsafe {
+            assert_eq!(scan(p, 1, ctx, None), 4);
+            assert_eq!(scan(p, 1, std::ptr::null_mut(), Some(mark)), 3);
+            assert_eq!(scan(std::ptr::null(), 1, ctx, Some(mark)), 3);
+            assert_eq!(scan(p, 0, ctx, Some(mark)), 3);
+            assert_eq!(scan(p, usize::MAX, ctx, Some(mark)), 3);
+        }
+        assert!(!called);
+    }
 
     #[test]
     fn macos_pin_menu_requires_a_single_allowed_tag_including_reverse_paste() {

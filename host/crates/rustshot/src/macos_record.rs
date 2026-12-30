@@ -33,6 +33,8 @@ unsafe extern "C" {
     #[cfg(test)]
     fn rustshot_movie_cancel_test() -> i32;
     #[cfg(test)]
+    fn rustshot_movie_countdown_test() -> i32;
+    #[cfg(test)]
     fn rustshot_movie_overlay_test() -> i32;
     #[cfg(test)]
     fn rustshot_movie_ink_styles_test() -> i32;
@@ -155,6 +157,11 @@ mod tests {
     #[test]
     fn region_is_display_local_and_audio_defaults_to_off() {
         assert_eq!(unsafe { rustshot_movie_config_test() }, 0);
+    }
+
+    #[test]
+    fn recording_countdown_uses_elapsed_time_and_keeps_the_same_choices_for_gif() {
+        assert_eq!(unsafe { rustshot_movie_countdown_test() }, 0);
     }
 
     #[test]

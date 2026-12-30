@@ -94,10 +94,11 @@ static NSPasteboardItem *rsTableFormat(RSTableRows rows, NSIndexSet *indexes) {
     return item;
 }
 
-static BOOL rsTablePublish(NSPasteboard *board, NSInteger expected, RSTableRows rows, NSIndexSet *indexes) {
+static BOOL rsTablePublish(NSPasteboard *board, NSInteger expected, RSTableRows rows,
+                           NSIndexSet *indexes, BOOL (^sourceCurrent)(void)) {
     if (!board || expected < 0) return NO;
     NSPasteboardItem *item = rsTableFormat(rows,indexes);
-    if (!item || board.changeCount != expected) return NO;
+    if (!item || board.changeCount != expected || (sourceCurrent && !sourceCurrent())) return NO;
     NSInteger cleared = [board clearContents];
     return cleared >= 0 && cleared != expected && board.changeCount == cleared && [board writeObjects:@[item]];
 }
@@ -117,6 +118,7 @@ bool rustshot_macos_table_preview_active(void) {
 @property(strong) NSTextField *instructions;
 @property(strong) NSTextField *message;
 @property BOOL lastCopyFailed;
+@property(copy) BOOL (^sourceCurrent)(void);
 - (instancetype)initWithRows:(RSTableRows)rows;
 - (NSIndexSet *)prepareCopy:(id)sender;
 - (void)copyTable:(id)sender;
@@ -132,6 +134,7 @@ bool rustshot_macos_table_preview_active(void) {
 }
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
     RSTableReview *review = (RSTableReview *)self.windowController;
+    if (review.sourceCurrent && !review.sourceCurrent()) return YES;
     NSEventModifierFlags flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
     // Preserve the field editor's native copy/undo shortcuts while editing.
     if (flags == NSEventModifierFlagCommand && [event.charactersIgnoringModifiers.lowercaseString isEqual:@"c"] &&
@@ -319,6 +322,7 @@ bool rustshot_macos_table_preview_active(void) {
     if (rsTableHistory == self) rsTableHistory = nil;
 }
 - (NSIndexSet *)prepareCopy:(id)sender {
+    if (self.sourceCurrent && !self.sourceCurrent()) return nil;
     id responder = self.window.firstResponder;
     if ([responder conformsToProtocol:@protocol(NSTextInputClient)] &&
         [(id<NSTextInputClient>)responder hasMarkedText]) return nil;
@@ -333,7 +337,7 @@ bool rustshot_macos_table_preview_active(void) {
     if (!indexes.count) return;
     @try {
         NSPasteboard *board = NSPasteboard.generalPasteboard;
-        if (rsTablePublish(board,board.changeCount,self.values,indexes)) {
+        if (rsTablePublish(board,board.changeCount,self.values,indexes,self.sourceCurrent)) {
             [self finish:NSModalResponseOK];
             return;
         }
@@ -347,7 +351,8 @@ bool rustshot_macos_table_preview_active(void) {
 }
 @end
 
-bool rustshot_macos_table_preview(NSWindow *owner, RSTableRows rows) {
+static bool rsTablePreview(NSWindow *owner, RSTableRows rows, BOOL (^sourceCurrent)(void),
+                           void (^pinFinished)(void)) {
     if (!NSThread.isMainThread || !NSApp || !rsTableValid(rows)) return false;
     if (owner && (owner.attachedSheet || !owner.isVisible)) return false;
     if (!owner && rsTableHistory) return false;
@@ -355,10 +360,13 @@ bool rustshot_macos_table_preview(NSWindow *owner, RSTableRows rows) {
         RSTableReview *review = [[RSTableReview alloc] initWithRows:rows];
         if (!review) return false;
         if (owner) {
+            review.sourceCurrent = sourceCurrent;
+            if (sourceCurrent && !sourceCurrent()) return false;
             __weak NSWindow *parent = owner;
             [owner beginSheet:review.window completionHandler:^(NSModalResponse result) {
                 [review.window orderOut:nil];
-                if (result == NSModalResponseOK) [parent close];
+                if (pinFinished) pinFinished();
+                else if (result == NSModalResponseOK) [parent close];
             }];
         } else {
             // Defer the focus transition until the GPUI update has returned.
@@ -376,6 +384,16 @@ bool rustshot_macos_table_preview(NSWindow *owner, RSTableRows rows) {
         }
         return true;
     } @catch (NSException *exception) { return false; }
+}
+
+bool rustshot_macos_table_preview(NSWindow *owner, RSTableRows rows) {
+    return rsTablePreview(owner,rows,nil,nil);
+}
+
+// A pin is a persistent reference. Only dismiss the review, even after Copy.
+bool rustshot_macos_pin_table_preview(NSWindow *owner, RSTableRows rows,
+                                     BOOL (^sourceCurrent)(void), void (^finished)(void)) {
+    return owner && sourceCurrent && finished && rsTablePreview(owner,rows,sourceCurrent,finished);
 }
 
 static RSTableRows rsTableRead(const uint8_t *bytes, size_t count) {
@@ -396,6 +414,20 @@ int rustshot_macos_table_preview_json(const uint8_t *bytes, size_t count) {
 }
 
 #ifdef RUSTSHOT_TABLE_PREVIEW_SMOKE
+@interface RSTablePinFixture : NSPanel
+@property(nonatomic,strong) RSTableReview *review;
+@property(nonatomic,copy) void (^reply)(NSModalResponse);
+@property(nonatomic) BOOL closeRequested;
+@end
+@implementation RSTablePinFixture
+- (BOOL)isVisible { return !self.closeRequested; }
+- (void)close { self.closeRequested = YES; }
+- (void)beginSheet:(NSWindow *)sheet completionHandler:(void (^)(NSModalResponse))completion {
+    self.review = (RSTableReview *)sheet.windowController;
+    self.reply = completion;
+}
+@end
+
 // Keep the panel offscreen. All publishing, including the stale-version case,
 // targets a fresh named pasteboard. No OCR, screen or user data is required.
 int main(void) {
@@ -426,9 +458,17 @@ int main(void) {
             NSInteger old = board.changeCount;
             [board clearContents];
             if (![board setString:@"other" forType:NSPasteboardTypeString]) return 7;
-            if (rsTablePublish(board,old,review.values,subset) ||
+            if (rsTablePublish(board,old,review.values,subset,nil) ||
                 ![[board stringForType:NSPasteboardTypeString] isEqual:@"other"]) return 8;
-            if (!rsTablePublish(board,board.changeCount,review.values,subset)) return 9;
+            __block BOOL current = NO;
+            review.sourceCurrent = ^BOOL{ return current; };
+            NSInteger unchanged = board.changeCount;
+            if ([review prepareCopy:review.rowsButton] ||
+                rsTablePublish(board,unchanged,review.values,subset,review.sourceCurrent) ||
+                board.changeCount != unchanged ||
+                ![[board stringForType:NSPasteboardTypeString] isEqual:@"other"]) return 22;
+            current = YES;
+            if (!rsTablePublish(board,unchanged,review.values,subset,review.sourceCurrent)) return 9;
             NSString *text = [board stringForType:NSPasteboardTypeString];
             if (![[board stringForType:NSPasteboardTypeTabularText] isEqual:text]) return 13;
             if (![text isEqual:@"003\t-12.50\t\"x\"\"y\"\r\n\t'=B2\t<A&B>"]) return 10;
@@ -451,7 +491,7 @@ int main(void) {
             NSIndexSet *all = [review prepareCopy:review.allButton];
             if (all.count != 3 || review.grid.editedRow != -1 ||
                 ![review.values[1][0] isEqualToString:@"007"]) return 19;
-            if (!rsTablePublish(board,board.changeCount,review.values,all) ||
+            if (!rsTablePublish(board,board.changeCount,review.values,all,nil) ||
                 ![[board stringForType:NSPasteboardTypeString] hasPrefix:@"编号\t金额\t说明\r\n007\t"]) return 12;
             if (rustshot_macos_table_preview_active()) return 14;
             rsTableHistory = review;
@@ -460,6 +500,24 @@ int main(void) {
                 review.window.visible || rsTableHistory != review) return 15;
             [review.window close];
             if (rustshot_macos_table_preview_active()) return 16;
+            RSTablePinFixture *pin = [[RSTablePinFixture alloc] initWithContentRect:NSMakeRect(0,0,200,100)
+                styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+            __block NSUInteger finished = 0;
+            if (!rustshot_macos_pin_table_preview(pin,rows,^BOOL{ return current; },^{ ++finished; }) ||
+                !pin.reply || !pin.review || pin.review.window.visible || rustshot_macos_table_preview_active()) return 23;
+            RSTableReview *sheet = pin.review;
+            NSIndexSet *selected = [sheet prepareCopy:sheet.allButton];
+            NSInteger previous = board.changeCount;
+            current = NO;
+            if (selected.count != rows.count || [sheet prepareCopy:sheet.allButton] ||
+                rsTablePublish(board,previous,sheet.values,selected,sheet.sourceCurrent) ||
+                board.changeCount != previous) return 24;
+            current = YES;
+            if (!rsTablePublish(board,previous,sheet.values,selected,sheet.sourceCurrent) ||
+                ![[board stringForType:NSPasteboardTypeString] hasPrefix:@"编号\t金额\t说明\r\n003\t"]) return 25;
+            pin.reply(NSModalResponseOK);
+            if (pin.closeRequested || !pin.visible || finished != 1) return 26;
+            pin.reply = nil;
             puts("Table preview edited cells and copied selected rows and the full table on a private pasteboard");
             return 0;
         } @finally {

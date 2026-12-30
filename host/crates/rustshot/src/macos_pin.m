@@ -450,7 +450,7 @@ static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
     return history;
 }
 
-@class RSPinInput;
+@class RSPinInput, RSPinScan;
 @interface RSPinPanel : NSPanel
 @property(nonatomic, strong) NSImage *picture;
 @property(nonatomic, copy) NSData *png;
@@ -471,6 +471,7 @@ static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
 @property(nonatomic) BOOL finishingPin;
 @property(nonatomic) NSUInteger contentEpoch;
 @property(nonatomic,strong) RSPinInput *input;
+@property(nonatomic,strong) RSPinScan *scan;
 - (void)moveHistory:(RSPinOperation)op;
 - (void)transform:(RSPinOperation)op crop:(CGRect)crop;
 - (void)setPlainText:(NSString *)text;
@@ -539,6 +540,7 @@ static NSMenuItem *menuAction(NSMenu *, NSString *, id, SEL);
 
 #import "macos_pin_direct.h"
 #import "macos_pin_find.h"
+#import "macos_pin_scan.h"
 
 static void pinDispatchEdit(dispatch_queue_t queue, dispatch_block_t block) {
 #ifdef RUSTSHOT_SMOKE
@@ -715,6 +717,7 @@ static NSDictionary *textStyle(CGFloat size) {
     return pin.picture && [self.readyText hasTextAt:p frame:imageFrame(self.bounds,pin.picture.size)];
 }
 - (void)selectTool:(RSPinOperation)tool {
+    [((RSPinPanel *)self.window).scan cancel];
     BOOL leavingReview = self.reading.reviewing;
     self.selectionMenuToken = nil;
     [self discardDirect];
@@ -810,6 +813,7 @@ static NSDictionary *textStyle(CGFloat size) {
     self.needsDisplay = YES;
 }
 - (void)reviewPrivate:(id)sender {
+    if (((RSPinPanel *)self.window).scan) return;
     if ([sender isKindOfClass:NSMenuItem.class] && (!self.selectionMenuToken ||
         [(NSMenuItem *)sender representedObject] != self.selectionMenuToken)) return;
     if (((RSPinPanel *)self.window).locked || (self.temporaryReading && self.readyText != self.reading)) return;
@@ -851,6 +855,7 @@ static NSDictionary *textStyle(CGFloat size) {
 }
 - (void)cancelOperation:(id)sender {
     RSPinPanel *pin = (RSPinPanel *)self.window;
+    if (pin.scan) { [pin.scan cancel]; return; }
     if (pin.input) { [pin cancelText:sender]; return; }
     if (self.tool == RSReadText) [self exitReading:sender];
     else if (self.tool) [self selectTool:RSNone];
@@ -942,6 +947,7 @@ static NSDictionary *textStyle(CGFloat size) {
     menuAction(menu,label(@"全选文字  ⌘A", @"Select All Text  ⌘A"),self,
                @selector(selectReading:)).enabled = self.reading != nil;
     [self addFindToMenu:menu];
+    pinScanMenu(pin,menu);
     if (self.reading) {
         [menu addItem:NSMenuItem.separatorItem];
         menuAction(menu,label(@"电话、邮箱、身份证号 · 请复核可能的遗漏",
@@ -1109,7 +1115,9 @@ static NSDictionary *textStyle(CGFloat size) {
     [edge stroke];
     if (self.tool || pin.working) {
         NSString *hint = label(@"处理中…", @"Working…");
-        if (self.tool == RSCrop) {
+        if (pin.scan) {
+            hint = label(@"本机识别中 · Esc 取消", @"Reading locally · Esc cancels");
+        } else if (self.tool == RSCrop) {
             hint = label(@"拖动裁剪 · 右键取消", @"Drag to crop · Right-click cancels");
             if (self.draggingCrop) {
                 NSRect frame = imageFrame(rect, pin.picture.size);
@@ -1166,6 +1174,7 @@ static NSDictionary *textStyle(CGFloat size) {
     }
 }
 - (NSMenu *)menuForEvent:(NSEvent *)event {
+    if (((RSPinPanel *)self.window).scan) return nil;
     if (self.tool == RSReadText) return self.readingMenu;
     if (self.tool) { [self selectTool:RSNone]; return nil; }
     return [(RSPinPanel *)self.window pinMenu];
@@ -1219,6 +1228,7 @@ static NSDictionary *textStyle(CGFloat size) {
 }
 - (void)mouseDown:(NSEvent *)event {
     RSPinPanel *pin = (RSPinPanel *)self.window;
+    if (pin.scan) return;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
     [pin makeKeyWindow];
     if (pin.input) {
@@ -1746,7 +1756,14 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     return (self.picture || self.text) && !self.ignoresMouseEvents && !self.finishingPin;
 }
 - (BOOL)canBecomeMainWindow { return NO; }
+- (void)becomeKeyWindow {
+    [super becomeKeyWindow];
+    // An attached review takes key status from its pin. Switching to another
+    // pin still invalidates that review, including a pending Copy completion.
+    pinScanSwitch(self);
+}
 - (void)resignKeyWindow {
+    if (!self.scan.presenting) [self.scan cancel];
     RSPinCanvas *canvas = (RSPinCanvas *)self.contentView;
     if ([canvas isKindOfClass:RSPinCanvas.class] && canvas.textTracking) {
         canvas.textTracking = NO;
@@ -1767,6 +1784,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
 }
 - (void)orderOut:(id)sender {
     ++self.contentEpoch;
+    [self.scan cancel];
     [self concealManagerPreview];
     if ([self.contentView isKindOfClass:RSPinCanvas.class]) {
         [(RSPinCanvas *)self.contentView selectTool:RSNone];
@@ -1824,6 +1842,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
 }
 - (void)toggleLock:(id)sender {
     if (self.input) return;
+    [self.scan cancel];
     if (self.picture) {
         [(RSPinCanvas *)self.contentView discardDirect];
         ++self.contentEpoch;
@@ -1870,6 +1889,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
         [self detachInput];
     }
     self.finishingPin = YES;
+    [self.scan cancel];
     // Snapshot visibility and the privacy state before orderOut exits tools.
     if (remember) [owner.recent remember:self];
     dispatch_block_t finish = ^{ [self close]; };
@@ -1914,6 +1934,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     if (!picture) return label(@"无法处理图片。",@"Could not process this image.");
     CGFloat scale = self.natural.width/self.picture.size.width;
     if (change.privacy.current) [self concealManagerPreview];
+    [self.scan cancel];
     [(RSPinCanvas *)self.contentView discardDirect];
     ++self.contentEpoch;
     self.history = change;
@@ -2426,6 +2447,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
         menuAction(menu, label(@"连续选字与打码…  E", @"Select Text and Redact…  E"), canvas,
                    @selector(readText:)).enabled = !self.working;
         [canvas addFindToMenu:menu];
+        pinScanMenu(self,menu);
         NSMenuItem *direct = menuAction(menu, label(@"图片贴图直接选字（本机识别）",
             @"Select Text Directly on Image Pins (On Device)"),canvas,@selector(toggleDirect:));
         direct.state = pinDirectEnabled() ? NSControlStateValueOn : NSControlStateValueOff;
@@ -3705,6 +3727,89 @@ static int pinFindSmoke(RSPinKeyFixture *pin, RSPinCanvas *view) {
     return 0;
 }
 
+static NSMenuItem *pinScanItem(NSMenu *menu, BOOL table) {
+    for (NSMenuItem *item in menu.itemArray)
+        if ([item.representedObject isKindOfClass:RSPinScan.class] && item.tag == (table ? 1 : 0)) return item;
+    return nil;
+}
+
+static int pinScanSmoke(RSPinKeyFixture *pin, RSPinCanvas *view) {
+    NSUInteger pending = pendingPinEdits;
+    NSPasteboard *board = [NSPasteboard pasteboardWithUniqueName];
+    if (!board) return 160;
+    @try {
+        NSMenu *menu = pin.pinMenu;
+        NSMenuItem *code = pinScanItem(menu,NO), *table = pinScanItem(menu,YES);
+        RSPinScan *scan = code.representedObject;
+        if (!code.enabled || !table.enabled || code.target != scan || table.target != scan ||
+            code.action != @selector(run:) || table.action != @selector(run:) || ![scan begin] ||
+            !scan.current || !pin.working || pendingPinEdits != pending+1 || [scan begin]) return 161;
+        NSString *payload = @"https://example.invalid/\n\n物品 AB12";
+        NSData *utf8 = [payload dataUsingEncoding:NSUTF8StringEncoding];
+        NSMutableData *wire = [NSMutableData data];
+        pinScanCollect((__bridge void *)wire,utf8.bytes,4*MaxText+1);
+        if (wire.length) return 180;
+        pinScanCollect((__bridge void *)wire,utf8.bytes,utf8.length);
+        NSString *text = pinScanResult(NO,wire);
+        if (![text isEqual:payload] || pinScanResult(YES,wire)) return 181;
+        NSData *json = [@"[[\"A\",\"B\"],[\"1\",\"2\"]]" dataUsingEncoding:NSUTF8StringEncoding];
+        if (![pinScanResult(YES,json) isEqual:@[@[@"A",@"B"],@[@"1",@"2"]]]) return 182;
+        NSInteger untouched = board.changeCount;
+        NSAlert *review = pinCodeReview(text);
+        NSTextView *preview = [(NSScrollView *)review.accessoryView documentView];
+        if (![preview.string isEqual:text] || preview.editable || preview.selectable || preview.richText ||
+            preview.automaticLinkDetectionEnabled || preview.automaticDataDetectionEnabled ||
+            board.changeCount != untouched || ![scan copyCodes:text to:board] ||
+            ![[board stringForType:NSPasteboardTypeString] isEqual:text] ||
+            ![board.types containsObject:@"cc.alinko.eaclip.internal"] ||
+            [board.types containsObject:NSPasteboardTypeURL]) return 162;
+        NSInteger version = board.changeCount;
+        [scan finish];
+        if (pin.scan || pin.working || !pin.visible || scan.canStart ||
+            [scan copyCodes:@"stale" to:board] || pendingPinEdits != pending) return 163;
+        NSMenuItem *stale = pinScanItem(pin.pinMenu,YES);
+        ++pin.contentEpoch;
+        [(RSPinScan *)stale.target run:stale];
+        if (pin.scan || pin.working || shelf().pending) return 164;
+        scan = pinScanItem(pin.pinMenu,YES).representedObject;
+        if (![scan begin]) return 165;
+        NSData *png = pin.png;
+        pin.png = [@"changed" dataUsingEncoding:NSUTF8StringEncoding];
+        if (scan.current || [scan copyCodes:@"stale" to:board]) return 166;
+        [scan review:@[@[@"stale"]] table:YES status:0];
+        pin.png = png;
+        if (pin.scan || pin.working || scan.current) return 167;
+        scan = pinScanItem(pin.pinMenu,YES).representedObject;
+        if (![scan begin]) return 168;
+        scan.presenting = YES;
+        pinScanSwitch(pin);
+        if (!scan.current) return 169;
+        pinScanSwitch(nil);
+        if (pin.scan || scan.current || [scan copyCodes:@"stale" to:board]) return 170;
+        RSPinScan *later = pinScanItem(pin.pinMenu,NO).representedObject;
+        if (![later begin]) return 171;
+        [scan finish];
+        if (!later.current) return 172;
+        [view cancelOperation:nil];
+        if (later.current || pin.scan || pin.working || !pin.visible) return 173;
+        pin.history = pinProtectHistory(nil);
+        if (pinScanItem(pin.pinMenu,YES).enabled || pinScanItem(pin.pinMenu,NO).enabled) return 174;
+        pin.history = nil;
+        pin.redacting = YES;
+        if (pinScanItem(pin.pinMenu,YES).enabled || pinScanItem(pin.pinMenu,NO).enabled) return 175;
+        pin.redacting = NO;
+        later = pinScanItem(pin.pinMenu,NO).representedObject;
+        if (![later begin]) return 176;
+        [pin orderOut:nil];
+        [later review:text table:NO status:0];
+        if (pin.scan || pin.working || board.changeCount != version || pendingPinEdits != pending) return 177;
+        return 0;
+    } @finally {
+        [pin.scan cancel];
+        [board releaseGlobally];
+    }
+}
+
 static int pinDirectSelectionSmoke(void) {
     if (!pinDirectSize(NSMakeSize(2000,2000)) || pinDirectSize(NSMakeSize(2001,2000)) ||
         pinDirectSize(NSMakeSize(4097,1)) || pinDirectSize(NSZeroSize)) return 41;
@@ -3729,6 +3834,8 @@ static int pinDirectSelectionSmoke(void) {
     NSUInteger pending = pendingPinEdits;
     [shelf().pins addObject:pin];
     @try {
+        int scans = pinScanSmoke(pin,view);
+        if (scans) return scans;
         RSPinDirect *old = pinDirectTicket(pin);
         view.direct = old;
         pin.picture = [[NSImage alloc] initWithCGImage:(__bridge CGImageRef)pixels size:pin.natural];
@@ -3787,7 +3894,9 @@ static int pinDirectSelectionSmoke(void) {
         if (![pin.copiedText isEqual:@"Alpha 🎨 Bravo beta"] ||
             ![view.reading.selectedText isEqual:@"Alpha 🎨\nBravo beta"]) return 150;
         pin.copiedText = nil;
-        NSMenuItem *paragraph = [view.readingMenu itemAtIndex:1];
+        NSMenu *reading = view.readingMenu;
+        if (!pinScanItem(reading,YES).enabled || !pinScanItem(reading,NO).enabled) return 178;
+        NSMenuItem *paragraph = [reading itemAtIndex:1];
         if (!paragraph.enabled || paragraph.action != @selector(copyParagraphs:)) return 151;
         [view copyParagraphs:paragraph];
         if (![pin.copiedText isEqual:@"Alpha 🎨 Bravo beta"]) return 152;
@@ -3930,6 +4039,7 @@ int rustshot_pin_shortcuts_smoke(void) {
             pin.history = pinTextChange(pin.history,RSUndo,@"later",pin.history.past.lastObject.text,MaxResident);
             pin.cost = pin.history.cost;
             NSMenu *textMenu = pin.pinMenu;
+            if (pinScanItem(textMenu,YES) || pinScanItem(textMenu,NO)) return 179;
             if ([textMenu indexOfItemWithTarget:pin andAction:@selector(saveTextImage:)] < 0 ||
                 [textMenu indexOfItemWithTarget:pin andAction:@selector(saveCopy:)] < 0) return 18;
             NSMenuItem *undoItem = [textMenu itemWithTag:RSUndo], *redoItem = [textMenu itemWithTag:RSRedo];

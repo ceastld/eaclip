@@ -31,6 +31,9 @@ actions!(
         OpenPreferences,
         CopyMainDisplay,
         CaptureRegion,
+        CopyRegion,
+        PinRegion,
+        CopyRegionText,
         QuickSaveRegion,
         QuickSaveFolder,
         SavePreferences,
@@ -84,6 +87,7 @@ fn show_error(handle: MainWindow, error: impl Display, cx: &mut App) {
 enum CaptureMode {
     CopyMain,
     Annotate,
+    Direct(editor::RegionAction),
     QuickSave,
 }
 
@@ -127,10 +131,11 @@ fn begin_capture(handle: MainWindow, busy: &Rc<Cell<bool>>, mode: CaptureMode, c
                     show_error(handle, error, cx);
                 }
             } else {
-                let result = if mode == CaptureMode::QuickSave {
-                    editor::quick_region(&png, display)
-                } else {
-                    editor::edit(&png, Some(display))
+                let result = match mode {
+                    CaptureMode::QuickSave => editor::quick_region(&png, display),
+                    CaptureMode::Direct(action) => editor::direct_region(&png, display, action),
+                    CaptureMode::Annotate => editor::edit(&png, Some(display)),
+                    CaptureMode::CopyMain => return,
                 };
                 if let Err(error) = result {
                     show_error(handle, error, cx);
@@ -329,6 +334,14 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
                         9 => return begin_multiscreen(handle, &busy, cx),
                         10 => gallery::show(),
                         11 => return begin_capture(handle, &busy, CaptureMode::QuickSave, cx),
+                        20..=22 => {
+                            let action = match command {
+                                20 => editor::RegionAction::CopyImage,
+                                21 => editor::RegionAction::Pin,
+                                _ => editor::RegionAction::CopyText,
+                            };
+                            return begin_capture(handle, &busy, CaptureMode::Direct(action), cx);
+                        }
                         18 => editor::open_save_settings(),
                         17 => {
                             cliphost_gpui::macos_return::show_search(&host, token, cx);
@@ -402,6 +415,18 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     cx.on_action(move |_: &CaptureRegion, cx| {
         begin_capture(handle, &selection, CaptureMode::Annotate, cx)
     });
+    macro_rules! bind_region {
+        ($action:ty, $output:ident) => {{
+            let selection = busy.clone();
+            cx.on_action(move |_: &$action, cx| {
+                let mode = CaptureMode::Direct(editor::RegionAction::$output);
+                begin_capture(handle, &selection, mode, cx)
+            });
+        }};
+    }
+    bind_region!(CopyRegion, CopyImage);
+    bind_region!(PinRegion, Pin);
+    bind_region!(CopyRegionText, CopyText);
     let quick = busy.clone();
     cx.on_action(move |_: &QuickSaveRegion, cx| {
         begin_capture(handle, &quick, CaptureMode::QuickSave, cx)
@@ -513,6 +538,12 @@ fn set_application_menus(cx: &mut App, edit_menu: Menu) {
                 MenuItem::action(
                     tr("选区截图与标注", "Capture and Annotate Region"),
                     CaptureRegion,
+                ),
+                MenuItem::action(tr("框选即复制", "Select and Copy Image"), CopyRegion),
+                MenuItem::action(tr("框选即贴图", "Select and Pin"), PinRegion),
+                MenuItem::action(
+                    tr("框选识别并复制", "Select and Copy Recognized Text"),
+                    CopyRegionText,
                 ),
                 MenuItem::action(
                     tr("框选后直接保存", "Capture Region and Save"),

@@ -406,6 +406,117 @@ static CGRect keepInside(CGRect rect, CGRect visible) {
     return rect;
 }
 
+// Anchor on the chosen region, clamped to the visible desktop so that even
+// a tiny selection at the edge of a secondary display has a usable Cancel.
+static CGRect countdownFrame(CGRect visible, CGRect area) {
+    if (CGRectIsEmpty(area) || visible.size.width < 248 || visible.size.height < 76)
+        return CGRectZero;
+    return keepInside(CGRectMake(round(CGRectGetMidX(area))-124, round(CGRectGetMidY(area))-38,
+                                 248, 76), visible);
+}
+
+@implementation EaClipRecordCountdown {
+    uint32_t _display;
+    NSRect _screenFrame;
+    CGFloat _scale;
+    NSPanel *_panel;
+    NSTextField *_digits, *_title;
+    NSButton *_cancel;
+}
+
+- (void)updateSeconds:(int)seconds {
+    _digits.stringValue = [NSString stringWithFormat:@"%d",seconds];
+    _title.stringValue = inkText(@"即将录屏",@"Recording soon");
+    _cancel.title = inkText(@"取消",@"Cancel");
+    _panel.title = _title.stringValue;
+    _digits.accessibilityLabel = [NSString stringWithFormat:
+        inkText(@"%d 秒后开始录屏",@"Recording starts in %d s"), seconds];
+}
+
+- (void)prepareAt:(NSRect)frame seconds:(int)seconds target:(id)target cancel:(SEL)action {
+    _panel = moviePanel(frame, NSFloatingWindowLevel + 5, NO);
+    _panel.hasShadow = YES;
+    _panel.becomesKeyOnlyIfNeeded = YES;
+    NSView *box = _panel.contentView;
+    box.wantsLayer = YES;
+    box.layer.cornerRadius = 17;
+    box.layer.backgroundColor = [NSColor colorWithWhite:.10 alpha:.96].CGColor;
+    box.layer.borderColor = [NSColor colorWithWhite:1 alpha:.18].CGColor;
+    box.layer.borderWidth = 1;
+    _digits = [NSTextField labelWithString:@""];
+    _digits.frame = NSMakeRect(10, 14, 60, 48);
+    _digits.font = [NSFont monospacedDigitSystemFontOfSize:38 weight:NSFontWeightSemibold];
+    _digits.textColor = NSColor.whiteColor;
+    _digits.alignment = NSTextAlignmentCenter;
+    [box addSubview:_digits];
+    _title = [NSTextField labelWithString:@""];
+    _title.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+    _title.textColor = NSColor.whiteColor;
+    _title.frame = NSMakeRect(71, 28, 99, 20);
+    [box addSubview:_title];
+    _cancel = [NSButton buttonWithTitle:@"" target:target action:action];
+    _cancel.frame = NSMakeRect(171, 22, 70, 32);
+    // A press just before zero must win even if mouse-up is delivered late.
+    [_cancel sendActionOn:NSEventMaskLeftMouseDown];
+    [box addSubview:_cancel];
+    [self updateSeconds:seconds];
+}
+
+- (BOOL)showOnDisplay:(uint32_t)display pixels:(CGRect)selection imageSize:(CGSize)size
+              seconds:(int)seconds target:(id)target cancel:(SEL)action {
+    NSScreen *screen = movieScreen(display);
+    if (!screen) return NO;
+    _display = display;
+    _screenFrame = screen.frame;
+    _scale = screen.backingScaleFactor;
+    NSRect area = overlayFrame(_screenFrame, selection, size);
+    if (!NSContainsRect(NSInsetRect(_screenFrame, -.5, -.5), area)) return NO;
+    NSRect frame = countdownFrame(screen.visibleFrame, area);
+    if (NSIsEmptyRect(frame)) return NO;
+    [self prepareAt:frame seconds:seconds target:target cancel:action];
+    [_panel orderFrontRegardless];
+    [_panel displayIfNeeded];
+    return _panel.visible;
+}
+
+- (BOOL)matchesDisplay {
+    NSScreen *screen = movieScreen(_display);
+    return screen && NSEqualRects(screen.frame, _screenFrame) && screen.backingScaleFactor == _scale;
+}
+
+- (void)close {
+    _cancel.target = nil;
+    _cancel.action = NULL;
+    [_panel orderOut:nil];
+    [_panel close];
+    _panel = nil;
+    _cancel = nil;
+    _digits = _title = nil;
+}
+#ifdef RUSTSHOT_SMOKE
+- (BOOL)checkOffscreenSeconds:(int)seconds {
+    return !_panel.visible && _panel && _cancel.target && _cancel.action &&
+        _title.stringValue.length && _cancel.title.length && _digits.stringValue.intValue == seconds &&
+        NSContainsRect(_panel.contentView.bounds, _cancel.frame) &&
+        !NSIntersectsRect(_title.frame, _cancel.frame) && !NSIntersectsRect(_digits.frame, _title.frame);
+}
+- (BOOL)pressCancelForTest {
+    return _cancel.action && [_cancel sendAction:_cancel.action to:_cancel.target];
+}
+#endif
+@end
+
+#ifdef RUSTSHOT_SMOKE
+@implementation EaClipOffscreenCountdown
+- (BOOL)showOnDisplay:(uint32_t)display pixels:(CGRect)selection imageSize:(CGSize)size
+              seconds:(int)seconds target:(id)target cancel:(SEL)action {
+    [self prepareAt:NSMakeRect(0,0,248,76) seconds:seconds target:target cancel:action];
+    return [self checkOffscreenSeconds:seconds];
+}
+- (BOOL)matchesDisplay { return !_displayGone; }
+@end
+#endif
+
 static InkLayout inkLayout(CGRect visible, CGRect area) {
     // Keep the drag grip and controls reachable on portrait/small displays.
     // Wrap whole groups first, scaling down only on an exceptionally small screen.
@@ -735,6 +846,16 @@ int rustshot_movie_overlay_test(void) {
         window.owningApplication = mine;
         if (rustshotCaptureOwner(@[(id)other],@[(id)window]) != (id)mine) return 21;
         CGRect screen = CGRectMake(-1440, -200, 1440, 900);
+        CGRect visible = CGRectInset(screen, 0, 25);
+        CGRect badge = countdownFrame(visible, screen);
+        if (CGRectGetMidX(badge) != CGRectGetMidX(screen) ||
+            CGRectGetMidY(badge) != CGRectGetMidY(screen)) return 22;
+        for (int i = 0; i < 4; i++) {
+            CGRect region = CGRectMake(i & 1 ? 2870 : 0, i & 2 ? 1790 : 0, 10, 10);
+            CGRect area = overlayFrame(screen, region, CGSizeMake(2880,1800));
+            if (!CGRectContainsRect(visible, countdownFrame(visible, area))) return 23;
+        }
+        if (!CGRectIsEmpty(countdownFrame(CGRectMake(0,0,120,60), screen))) return 24;
         if (!CGRectEqualToRect(overlayFrame(screen, CGRectZero, CGSizeZero), screen)) return 2;
         CGRect crop = overlayFrame(screen, CGRectMake(20, 40, 640, 240), CGSizeMake(2880, 1800));
         if (!CGRectEqualToRect(crop, CGRectMake(-1430, 560, 320, 120))) return 3;
