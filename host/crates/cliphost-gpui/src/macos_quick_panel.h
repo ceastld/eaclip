@@ -25,6 +25,8 @@ bool ec_quick_panel_select(uint64_t session, uint32_t index);
 void ec_quick_panel_language(uint64_t session, bool english);
 bool ec_quick_panel_contains_pointer(uint64_t session);
 void ec_quick_panel_image(uint64_t session, uint32_t index, const uint8_t *png, size_t len);
+// Session zero retires the tool in whichever gesture is currently visible.
+void ec_quick_panel_disable_pin(uint64_t session);
 void ec_quick_panel_rich(uint64_t session, uint32_t index, const uint8_t *runs, size_t len);
 void ec_quick_panel_close(uint64_t session);
 

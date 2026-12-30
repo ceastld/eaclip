@@ -7,17 +7,22 @@ typedef struct {
     UInt32 action, key, modifiers;
     BOOL disabled;
     EventHotKeyRef registration;
+    UInt32 eventID;
 } ECShortcut;
 
 static const ECShortcut ecDefaults[] = {
-    {ECResume,    kVK_ANSI_V, cmdKey | optionKey,              NO, NULL},
-    {ECFavorites, kVK_ANSI_V, cmdKey | optionKey | controlKey, NO, NULL},
-    {ECRegion,    kVK_ANSI_S, cmdKey | optionKey,              NO, NULL},
-    {ECPin,       kVK_ANSI_P, cmdKey | optionKey,              NO, NULL},
-    {ECSearch,    kVK_ANSI_B, cmdKey | optionKey,              NO, NULL},
+    {ECResume,    kVK_ANSI_V, cmdKey | optionKey,              NO, NULL, 0},
+    {ECFavorites, kVK_ANSI_V, cmdKey | optionKey | controlKey, NO, NULL, 0},
+    {ECRegion,    kVK_ANSI_S, cmdKey | optionKey,              NO, NULL, 0},
+    {ECPin,       kVK_ANSI_P, cmdKey | optionKey,              NO, NULL, 0},
+    {ECSearch,    kVK_ANSI_B, cmdKey | optionKey,              NO, NULL, 0},
 };
 enum { ECKeyCount = sizeof(ecDefaults) / sizeof(ecDefaults[0]) };
 static ECShortcut ecKeys[ECKeyCount];
+
+static BOOL ecShortcutWanted(ECShortcut key) {
+    return !key.disabled && (ecCaptureEnabled || !ecCaptureAction(key.action));
+}
 
 // Command plus Control or Option keeps typing, Quick Paste (Option), and
 // local Command / Shift-Command equivalents outside the configurable set.
@@ -75,7 +80,18 @@ static UInt32 ecChordID(ECShortcut key) {
     return 0x80000000u | (key.modifiers << 8) | key.key;
 }
 
-static NSString *ecShortcutProblem(const ECShortcut *keys, BOOL zh) {
+// The saved order puts Search after both capture rows. Resolve precedence
+// from the complete profile before asking Carbon to register anything.
+static const ECShortcut *ecClipboardConflict(const ECShortcut *keys, ECShortcut key) {
+    if (!ecCaptureAction(key.action) || key.disabled) return NULL;
+    for (int i = 0; i < ECKeyCount; ++i) {
+        if (!keys[i].disabled && !ecCaptureAction(keys[i].action) && ecChordID(keys[i]) == ecChordID(key))
+            return &keys[i];
+    }
+    return NULL;
+}
+
+static NSString *ecShortcutProblem(const ECShortcut *keys, BOOL zh, BOOL captureActive) {
     for (int i = 0; i < ECKeyCount; ++i) {
         ECShortcut k = keys[i];
         if (k.action != ecDefaults[i].action || !ecMainKey(k.key) || !ecMaskLabel(k.modifiers))
@@ -89,6 +105,7 @@ static NSString *ecShortcutProblem(const ECShortcut *keys, BOOL zh) {
             return [NSString stringWithFormat:zh ? @"%@ 是系统常用快捷键，请换一个。" :
                 @"%@ is reserved for macOS. Choose a different shortcut.", ecChord(k)];
         for (int j = 0; j < i; ++j) {
+            if (!captureActive && ecCaptureAction(k.action) != ecCaptureAction(keys[j].action)) continue;
             if (!keys[j].disabled && ecChordID(k) == ecChordID(keys[j]))
                 return [NSString stringWithFormat:zh ? @"%@ 同时用于“%@”和“%@”。" :
                     @"%@ is assigned to both %@ and %@.", ecChord(k),
@@ -126,7 +143,9 @@ static BOOL ecDecodeShortcuts(id saved, ECShortcut *out) {
         draft[i].modifiers = [row[2] unsignedIntValue];
         draft[i].disabled = [row[3] boolValue];
     }
-    if (ecShortcutProblem(draft, NO)) return NO;
+    // Clipboard may have taken a capture chord while capture was off.
+    // Keep both choices across restarts, still rejecting duplicates within a group.
+    if (ecShortcutProblem(draft, NO, NO)) return NO;
     memcpy(out, draft, sizeof(draft));
     return YES;
 }
@@ -146,21 +165,35 @@ typedef EventHotKeyRef (^ECReserveKey)(ECShortcut);
 typedef void (^ECReleaseKey)(EventHotKeyRef);
 typedef BOOL (^ECStoreKeys)(NSArray *);
 
+// Event IDs belong to the lifetime of a Carbon reservation. A queued event
+// from before capture was disabled must not trigger its replacement binding.
+static void ecAcquireBinding(ECShortcut *key, const ECShortcut *profile, ECReserveKey reserve) {
+    static UInt32 sequence;
+    key->registration = NULL;
+    key->eventID = 0;
+    if (!ecShortcutWanted(*key) || ecClipboardConflict(profile, *key)) return;
+    key->eventID = 0x80000000u | ++sequence;
+    key->registration = reserve(*key);
+    if (!key->registration) key->eventID = 0;
+}
+
 // Main-thread transaction. Keep old registrations until every changed
 // chord and the preferences write have succeeded. No Carbon probe while off.
 static NSString *ecApplyShortcuts(const ECShortcut *draft, BOOL active, BOOL zh,
                                   ECReserveKey reserve, ECReleaseKey releaseKey, ECStoreKeys save) {
-    NSString *error = ecShortcutProblem(draft, zh);
+    NSString *error = ecShortcutProblem(draft, zh, ecCaptureEnabled);
     if (error) return error;
     ECShortcut next[ECKeyCount];
     BOOL acquired[ECKeyCount] = {0}, reused[ECKeyCount] = {0};
     memcpy(next, draft, sizeof(next));
     for (int i = 0; i < ECKeyCount; ++i) {
         next[i].registration = NULL;
-        if (!active || next[i].disabled) continue;
+        next[i].eventID = 0;
+        if (!active || !ecShortcutWanted(next[i])) continue;
         for (int j = 0; j < ECKeyCount; ++j) {
             if (ecKeys[j].registration && ecChordID(ecKeys[j]) == ecChordID(next[i])) {
                 next[i].registration = ecKeys[j].registration;
+                next[i].eventID = ecKeys[j].eventID;
                 reused[j] = YES;
                 break;
             }
@@ -168,8 +201,9 @@ static NSString *ecApplyShortcuts(const ECShortcut *draft, BOOL active, BOOL zh,
         if (next[i].registration) continue;
         // An unrelated, unchanged shortcut that was unavailable at session
         // start should not block fixing other rows.
-        if (!ecKeys[i].disabled && ecChordID(ecKeys[i]) == ecChordID(next[i])) continue;
-        next[i].registration = reserve(next[i]);
+        if (!ecKeys[i].disabled && ecChordID(ecKeys[i]) == ecChordID(next[i]) &&
+            !ecClipboardConflict(ecKeys, ecKeys[i])) continue;
+        ecAcquireBinding(&next[i], next, reserve);
         if (!next[i].registration) {
             error = [NSString stringWithFormat:zh ? @"%@（%@）可能已被占用。未保存，原快捷键仍有效。" :
                 @"%@ (%@) may be in use. Not saved. Previous shortcuts are unchanged.",
@@ -203,6 +237,7 @@ static NSString *ecApplyShortcuts(const ECShortcut *draft, BOOL active, BOOL zh,
 - (void)read:(ECShortcut *)draft;
 - (void)load:(const ECShortcut *)keys;
 - (void)changed:(id)sender;
+- (void)refreshCapture;
 - (void)reset:(id)sender;
 @end
 
@@ -249,16 +284,36 @@ static NSString *ecApplyShortcuts(const ECShortcut *draft, BOOL active, BOOL zh,
                                          target:self action:@selector(reset:)];
     reset.frame = NSMakeRect(-5, 0, 151, 32);
     [_view addSubview:reset];
+    [self refreshCapture];
     [self load:ecKeys];
     return self;
 }
 - (void)read:(ECShortcut *)draft {
     memcpy(draft, ecDefaults, sizeof(ecDefaults));
     for (int i = 0; i < ECKeyCount; ++i) {
+        if (!ecCaptureEnabled && ecCaptureAction(ecKeys[i].action)) {
+            // Reset and Save must leave the user's hidden choices untouched.
+            draft[i] = ecKeys[i];
+            continue;
+        }
         draft[i].disabled = self.boxes[i].state != NSControlStateValueOn;
         draft[i].key = (UInt32)self.codes[i].selectedItem.tag;
         draft[i].modifiers = (UInt32)self.masks[i].selectedItem.tag;
     }
+}
+- (void)refreshCapture {
+    int row = 0;
+    for (int i = 0; i < ECKeyCount; ++i) {
+        BOOL hidden = !ecCaptureEnabled && ecCaptureAction(ecDefaults[i].action);
+        self.boxes[i].hidden = self.masks[i].hidden = self.codes[i].hidden = hidden;
+        if (hidden) continue;
+        CGFloat y = ecCaptureEnabled ? 217 - 33 * row : 201 - 45 * row;
+        ++row;
+        [self.boxes[i] setFrameOrigin:NSMakePoint(0, y)];
+        [self.masks[i] setFrameOrigin:NSMakePoint(239, y-2)];
+        [self.codes[i] setFrameOrigin:NSMakePoint(371, y-2)];
+    }
+    [self changed:nil];
 }
 - (void)changed:(id)sender {
     (void)sender;
@@ -267,7 +322,7 @@ static NSString *ecApplyShortcuts(const ECShortcut *draft, BOOL active, BOOL zh,
     for (int i = 0; i < ECKeyCount; ++i) {
         self.masks[i].enabled = self.codes[i].enabled = !draft[i].disabled;
     }
-    NSString *error = ecShortcutProblem(draft, self.chinese);
+    NSString *error = ecShortcutProblem(draft, self.chinese, ecCaptureEnabled);
     self.save.enabled = !error;
     self.feedback.textColor = error ? NSColor.systemRedColor : NSColor.secondaryLabelColor;
     self.feedback.stringValue = error ?: (self.chinese ?
@@ -276,9 +331,10 @@ static NSString *ecApplyShortcuts(const ECShortcut *draft, BOOL active, BOOL zh,
 }
 - (void)load:(const ECShortcut *)keys {
     for (int i = 0; i < ECKeyCount; ++i) {
-        self.boxes[i].state = keys[i].disabled ? NSControlStateValueOff : NSControlStateValueOn;
-        [self.masks[i] selectItemWithTag:keys[i].modifiers];
-        [self.codes[i] selectItemWithTag:keys[i].key];
+        ECShortcut key = self.boxes[i].hidden ? ecKeys[i] : keys[i];
+        self.boxes[i].state = key.disabled ? NSControlStateValueOff : NSControlStateValueOn;
+        [self.masks[i] selectItemWithTag:key.modifiers];
+        [self.codes[i] selectItemWithTag:key.key];
     }
     [self changed:nil];
 }

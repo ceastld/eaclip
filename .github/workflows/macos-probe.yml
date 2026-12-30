@@ -109,6 +109,8 @@ jobs:
             crates/cliphost-gpui/src/macos_status.m -framework AppKit -framework Carbon -o "$RUNNER_TEMP/status"
           "$RUNNER_TEMP/status" | tee "$RUNNER_TEMP/workspace-commands.txt"
           grep -F 'Workspace mirrors the active Mac session and rejects stale shortcut changes.' "$RUNNER_TEMP/workspace-commands.txt"
+          grep -F 'Capture toggle preserved clipboard shortcuts and rejected stale Mac actions.' "$RUNNER_TEMP/workspace-commands.txt"
+          grep -F 'Clipboard shortcuts took priority over saved capture conflicts after restart.' "$RUNNER_TEMP/workspace-commands.txt"
 
       - name: Check list paste activation and one-shot ownership without invoking Accessibility
         run: |
@@ -145,6 +147,7 @@ jobs:
         if: ${{ !cancelled() && steps.features.outcome == 'success' }}
         run: |
           cargo test --locked -p rustshot --lib --features embedded-host | tee "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_capture_disable_refuses_background_thread ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'test macos_capture::tests::private_pasteboard_round_trips_synthetic_png_and_rejects_stale_writes ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'cropped_annotations_preserve_pixels_without_a_window ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'vision_index_distinguishes_blank_text_and_failed_requests ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -265,7 +268,9 @@ jobs:
         run: |
           export RUSTSHOT_LONG_FIXTURE="$RUNNER_TEMP/synthetic-list.png"
           cargo run --locked -p rustshot --example macos_workspace --features embedded-host,smoke-tests \
-            -- "$RUSTSHOT_LONG_FIXTURE"
+            -- "$RUSTSHOT_LONG_FIXTURE" | tee "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Capture switch rejected hidden pins and pending work and allowed idle shutdown' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Read-only image and video previews kept navigation and blocked output tools' "$RUNNER_TEMP/workspace-smoke.txt"
           test -s "$RUSTSHOT_LONG_FIXTURE"
           cargo test --locked -p rustshot --lib --features embedded-host -- --ignored \
             stitch_regression_user_report_png_square_viewports_keep_full_source_height_and_pixels \
@@ -422,7 +427,7 @@ jobs:
         run: |
           launch_test=quicker_action::tests::non_windows_quicker_launch_is_unavailable
           cargo test --locked -p cliphost-core --lib --features fusion -- \
-            clip_dedupe::tests:: active_window::tests:: macos_ clipboard_payload::macos::tests:: "$launch_test" \
+            clip_dedupe::tests:: active_window::tests:: macos_ capture_switch_ clipboard_payload::macos::tests:: "$launch_test" \
             image_menu_has_unique_tools_and_safe_defaults image_menu_form_saves_individual_choices_and_updates_the_live_menu \
             i18n::tests:: language_changes_preserve_unrelated_global_preferences ui_language_config_and_settings_persist_restart_and_publish_changes \
             text_actions::tests:: text_actions_ui::tests:: clipboard::tests::monitor_capture_ remember_clipboard_tab_ \
@@ -443,6 +448,8 @@ jobs:
           grep -F 'macos_device_sync_private_board_rechecks_versions_revocation_and_feedback_marker ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_collect_text_draft_opens_once_and_waits_for_confirmation ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_collect_text_launch_is_not_replayed_after_restart ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'capture_switch_keeps_state_on_busy_service_or_failed_save ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'capture_switch_persists_without_touching_history_or_other_preferences ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'collect_draft_first_folder_and_favorite_commit_once_together ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_transfer_rich_formats_preserve_shared_edges_web_links_and_cf_html ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_transfer_unsafe_or_oversized_formatting_downgrades_to_v1_text ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -678,7 +685,8 @@ jobs:
         if: ${{ !cancelled() && steps.link.outcome == 'success' }}
         run: |
           cargo test --locked -p cliphost-gpui --bin cliphost-gpui --config 'profile.dev.package.gpui.opt-level=0' \
-            -- macos_collect_text_ fusion_workspace_launch_ --test-threads=1 | tee "$RUNNER_TEMP/mac-startup.txt"
+            -- macos_collect_text_ fusion_workspace_launch_ macos_capture_feature_ --test-threads=1 | tee "$RUNNER_TEMP/mac-startup.txt"
+          grep -F 'macos_capture_feature_only_detaches_local_capture_bindings ... ok' "$RUNNER_TEMP/mac-startup.txt"
           grep -F 'macos_collect_text_startup_treats_option_like_values_as_data ... ok' "$RUNNER_TEMP/mac-startup.txt"
           grep -F 'fusion_workspace_launch_stays_separate_from_clipboard_and_login ... ok' "$RUNNER_TEMP/mac-startup.txt"
 
@@ -686,7 +694,7 @@ jobs:
         if: ${{ !cancelled() && steps.link.outcome == 'success' }}
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
-            -- macos_workspace_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_image_ \
+            -- macos_capture_feature_ macos_workspace_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_image_ \
             history_multi_select:: process::model::tests:: favorite_transfer_ macos_transfer_ macos_selection_export_ macos_history_transfer_ \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_pages_are_flat_and_every_field_has_one_destination \
             language_refresh_keeps_optimistic_values_and_form_shape \
@@ -705,6 +713,14 @@ jobs:
           grep -F 'macos_workspace_indexes_only_supported_entry_points ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_workspace_allows_two_cards_and_fits_small_screens ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_workspace_resolves_only_explicit_menu_actions ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_capture_feature_busy_and_failed_writes_keep_the_last_mode ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_capture_feature_rejects_old_commands_after_reenable ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_capture_feature_filters_tools_but_keeps_the_switch_and_clipboard_actions ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_capture_feature_favorites_keep_read_only_and_clipboard_actions ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_capture_feature_history_keeps_view_ocr_and_clipboard_actions ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_capture_feature_hover_keeps_copy_for_history_and_favorites ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_capture_feature_notice_keeps_thumbnail_without_pin_or_annotate ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_capture_feature_quick_keeps_image_preview_and_list_commands ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_instance_collect_text_preserves_windows_argv_values_and_aliases ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_instance_collect_text_rejects_extra_actions_and_never_echoes_input ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_instance_payload_is_bounded_typed_and_not_a_command_line ... ok' "$RUNNER_TEMP/mac-actions.txt"

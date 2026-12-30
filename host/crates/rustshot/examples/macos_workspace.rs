@@ -44,6 +44,7 @@ fn main() {
     unsafe extern "C" {
         fn rustshot_movie_countdown_smoke() -> i32;
         fn rustshot_inspect_controls_smoke() -> i32;
+        fn rustshot_read_only_video_smoke() -> i32;
         fn rustshot_editor_demo() -> i32;
         fn rustshot_compare_demo() -> i32;
         fn rustshot_pins_demo() -> i32;
@@ -63,9 +64,14 @@ fn main() {
     // Collect independent diagnostics on the AppKit thread. A canvas error
     // must not mask a failure in another tool or starve the Vision index test.
     let checks = [
+        (
+            "capture switch",
+            rustshot::macos_capture::check_offscreen_capture_switch(),
+        ),
         ("canvas", rustshot::macos_editor::check_offscreen_canvas()),
         ("pins", rustshot::macos_pin::check_offscreen_pin_shortcuts()),
         ("comparison", unsafe { rustshot_inspect_controls_smoke() }),
+        ("read-only video", unsafe { rustshot_read_only_video_smoke() }),
         ("countdown", unsafe { rustshot_movie_countdown_smoke() }),
     ];
     for (name, code) in checks {
@@ -82,7 +88,9 @@ fn main() {
             .unwrap();
     }
     assert!(checks.iter().all(|(_, code)| *code == 0), "{checks:?}");
+    println!("Capture switch rejected hidden pins and pending work and allowed idle shutdown");
     println!("Offscreen image comparison controls and swap passed");
+    println!("Read-only image and video previews kept navigation and blocked output tools");
     println!("Offscreen recording countdown, cancellation and resume passed");
     println!("Image pin adjustments, OCR find and highlight checks passed");
     println!("Offscreen RustShot canvas, spotlight, magnifier, pin shortcuts, undo, redo and PNG export passed");

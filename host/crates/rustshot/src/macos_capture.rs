@@ -1,6 +1,10 @@
 //! Single-display ScreenCaptureKit snapshots. Run blocking calls on a worker,
 //! with the main thread free to process the system's events.
-use std::{ffi::c_void, fmt};
+use std::{
+    ffi::c_void,
+    fmt,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 /// The origin is in desktop points. Width and height are output pixels.
 #[repr(C)]
@@ -116,6 +120,14 @@ fn check(status: i32) -> Result<(), CaptureError> {
 }
 
 unsafe extern "C" {
+    fn rustshot_capture_idle_on_main() -> bool;
+    fn rustshot_multiscreen_idle() -> bool;
+    fn rustshot_scroll_idle() -> bool;
+    fn rustshot_movie_idle() -> bool;
+    fn rustshot_pins_idle() -> bool;
+    fn rustshot_gallery_idle() -> bool;
+    fn rustshot_gallery_media_idle() -> bool;
+    fn rustshot_inspector_idle() -> bool;
     fn rustshot_macos_permission(request: bool) -> bool;
     fn rustshot_macos_read(
         requested: u32,
@@ -129,6 +141,64 @@ unsafe extern "C" {
     fn rustshot_macos_pixels(points: f64, scale: f64) -> u32;
     #[cfg(test)]
     fn rustshot_macos_private_roundtrip() -> i32;
+}
+
+// Explicit recognition can run on a host worker before the user sees any
+// review window. The independent clipboard search index does not take a slot.
+static RECOGNIZING: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn recognition_guard() -> impl Drop {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            RECOGNIZING.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    RECOGNIZING.fetch_add(1, Ordering::AcqRel);
+    Guard
+}
+
+/// Synchronous AppKit-thread check before turning off the capture feature.
+/// Open, hidden and minimized tool windows count even when they have no
+/// unsaved work. Does not initialize tools or query access to the screen.
+/// The host must also guard work it has queued but not delivered to RustShot.
+pub fn can_disable() -> bool {
+    // Keep the aggregation in Rust. Individual native smoke fixtures compile
+    // a subset of the Objective-C sources without linking the other tools.
+    unsafe {
+        rustshot_capture_idle_on_main()
+            && RECOGNIZING.load(Ordering::Acquire) == 0
+            && rustshot_movie_idle()
+            && rustshot_multiscreen_idle()
+            && rustshot_scroll_idle()
+            && !crate::macos_editor::is_active()
+            && rustshot_pins_idle()
+            && rustshot_gallery_idle()
+            && rustshot_gallery_media_idle()
+            && rustshot_inspector_idle()
+            && !crate::macos_image_tools::is_busy()
+            && !crate::macos_image_batch::is_busy()
+            && !crate::macos_table_preview::is_active()
+    }
+}
+
+#[cfg(feature = "smoke-tests")]
+pub fn check_offscreen_capture_switch() -> i32 {
+    unsafe extern "C" {
+        fn rustshot_pin_disable_smoke(idle: extern "C" fn() -> bool) -> i32;
+    }
+    extern "C" fn idle() -> bool {
+        can_disable()
+    }
+    {
+        let _first = recognition_guard();
+        let second = recognition_guard();
+        drop(second);
+        if can_disable() {
+            return 10;
+        }
+    }
+    unsafe { rustshot_pin_disable_smoke(idle) }
 }
 
 /// Checks the current grant without prompting.
@@ -186,6 +256,11 @@ pub fn capture_png(display_id: u32) -> Result<Vec<u8>, CaptureError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_capture_disable_refuses_background_thread() {
+        assert!(!std::thread::spawn(can_disable).join().unwrap());
+    }
 
     #[test]
     fn pixel_dimensions_follow_each_displays_scale() {

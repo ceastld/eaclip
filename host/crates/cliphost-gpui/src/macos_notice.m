@@ -69,7 +69,7 @@ static NSDictionary *readNotice(const uint8_t *bytes, size_t len) {
     NSData *data = [NSData dataWithBytes:bytes length:len];
     NSDictionary *model = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
     if (![model isKindOfClass:NSDictionary.class]) return nil;
-    for (NSString *key in @[@"english", @"copy", @"image", @"pinnable", @"masked"])
+    for (NSString *key in @[@"english", @"copy", @"image", @"annotate", @"pinnable", @"masked"])
         if (!isFlag(model[key])) return nil;
     NSNumber *duration = model[@"durationMs"];
     if (duration && (![duration isKindOfClass:NSNumber.class] || isFlag(duration) ||
@@ -256,7 +256,7 @@ static NSTextField *label(NSRect frame, NSString *text, BOOL heading) {
         if (!masked && [model[@"pinnable"] boolValue])
             [buttons addObject:[self button:ECPin icon:@"pin" title:en ? @"Pin" : @"贴图"
                 help:en ? @"Pin to the desktop" : @"贴到桌面"]];
-        if (self.allowPreview)
+        if (self.allowPreview && [model[@"annotate"] boolValue])
             [buttons addObject:[self button:ECAnnotate icon:@"pencil.tip" title:en ? @"Edit" : @"标注"
                 help:en ? @"Annotate this image" : @"标注图片"]];
         [buttons addObject:[self button:ECHistory icon:@"clock.arrow.circlepath" title:en ? @"History" : @"历史"
@@ -481,6 +481,24 @@ bool ec_notice_present(uint64_t token, const uint8_t *json, size_t len, ECNotice
     }
 }
 
+void ec_notice_hide_capture(uint64_t token) {
+    if (!NSThread.isMainThread) return;
+    @autoreleasepool {
+        ECNoticePanel *card = liveNotice(token);
+        if (!card) return;
+        // Don't slide History under the pointer while a tool is being retired.
+        NSMutableArray<ECNoticeButton *> *remaining = [card.actions mutableCopy];
+        for (ECNoticeButton *button in card.actions) {
+            if (button.tag != ECPin && button.tag != ECAnnotate) continue;
+            button.enabled = NO;
+            button.target = nil;
+            [button removeFromSuperview];
+            [remaining removeObjectIdenticalTo:button];
+        }
+        card.actions = remaining;
+    }
+}
+
 void ec_notice_result(uint64_t token, bool success, const uint8_t *text, size_t len) {
     if (!NSThread.isMainThread) return;
     @autoreleasepool {
@@ -565,14 +583,20 @@ static void fixtureEvent(uint64_t token, uint32_t command) {
     }
 }
 
-static BOOL fixture(uint64_t token, NSString *placement, BOOL copyCard, BOOL masked, BOOL english) {
+static BOOL fixtureWithTools(uint64_t token, NSString *placement, BOOL copyCard, BOOL masked,
+                             BOOL english, BOOL tools) {
     // Deliberately include a title, detail and image flag even on private cards.
     NSData *data = [NSJSONSerialization dataWithJSONObject:@{
         @"title":@"Private title", @"summary":@"Private summary", @"kind":@"success",
         @"placement":placement, @"durationMs":@3200, @"english":@(english),
-        @"copy":@(copyCard), @"image":@YES, @"pinnable":@YES, @"masked":@(masked)
+        @"copy":@(copyCard), @"image":@YES, @"annotate":@(tools),
+        @"pinnable":@(tools), @"masked":@(masked)
     } options:0 error:NULL];
     return ec_notice_present(token,data.bytes,data.length,fixtureEvent);
+}
+
+static BOOL fixture(uint64_t token, NSString *placement, BOOL copyCard, BOOL masked, BOOL english) {
+    return fixtureWithTools(token,placement,copyCard,masked,english,YES);
 }
 
 static ECNoticeButton *control(ECNoticePanel *card, NSInteger tag) {
@@ -705,6 +729,24 @@ int main(void) {
         CHECK(!findNotice(5) && fired[5][0] == 1);
         CHECK(fixture(6,@"top-right",YES,NO,YES) && click(findNotice(6),ECFavorite));
         CHECK(findNotice(6).succeeded && [findNotice(6).summary.stringValue isEqual:@"Saved"]);
+        ec_notice_close_all();
+
+        CHECK(fixture(7,@"top-right",YES,NO,NO));
+        card = findNotice(7);
+        ECNoticeButton *retired = control(card,ECAnnotate);
+        CHECK(retired && control(card,ECPin));
+        ec_notice_hide_capture(7);
+        [card selectCommand:retired];
+        CHECK(!card.busy && !retired.target && !fired[7][ECAnnotate]);
+        CHECK(fixtureWithTools(8,@"top-right",YES,NO,YES,NO));
+        for (uint64_t token = 7; token <= 8; ++token) {
+            card = findNotice(token);
+            CHECK(card.allowPreview && card.actions.count == 3 && fits(card));
+            CHECK(!control(card,ECPin) && !control(card,ECAnnotate));
+            symbolOnly = card.icon.image;
+            ec_notice_preview(token,png.bytes,png.length);
+            CHECK(card.icon.image && card.icon.image != symbolOnly && click(card,ECCopy));
+        }
         ec_notice_close_all();
 
         for (uint64_t token = 10; token <= 14; ++token) CHECK(fixture(token,@"top-right",YES,NO,YES));

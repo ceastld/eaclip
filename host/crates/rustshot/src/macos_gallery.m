@@ -576,6 +576,8 @@ static BOOL gAllCurrent(NSArray<GalleryEntry> *chosen) {
 @interface RSGallery : NSObject <NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSWindowDelegate>
 @property(nonatomic, copy) NSString *root;
 @property(nonatomic, strong) NSWindow *window;
+@property(nonatomic) BOOL opened;
+@property(nonatomic) NSUInteger reloads;
 @property(nonatomic, strong) NSTableView *table;
 @property(nonatomic, strong) NSSearchField *search;
 @property(nonatomic, strong) NSPopUpButton *filter;
@@ -928,6 +930,7 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
     NSArray *shown = self.all;
     NSString *root = self.root;
     if (change != GReload) ++self.pending;
+    else ++self.reloads;
     [self buttons];
     dispatch_async(self.catalog, ^{
         @autoreleasepool {
@@ -941,6 +944,7 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
             }
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (change != GReload) --self.pending;
+                else --self.reloads;
                 if (!self.window.visible) return;
                 if (!rows) {
                     self.status.stringValue = gText(@"记录已变化或图库不可写，请刷新。未修改原文件。",
@@ -1180,9 +1184,11 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
     if (self.window.miniaturized) [self.window deminiaturize:nil];
     [NSApp activateIgnoringOtherApps:YES];
     [self.window makeKeyAndOrderFront:nil];
+    self.opened = YES;
     [self reload:nil];
 }
 - (void)windowWillClose:(NSNotification *)notification {
+    self.opened = NO;
     ++self.generation;
     [self.previews cancelAllOperations];
     [self.loading removeAllObjects];
@@ -1259,6 +1265,14 @@ int rustshot_gallery_show(void) {
 
 bool rustshot_gallery_busy(void) {
     return NSThread.isMainThread && (gallery.pending != 0 || gallery.acting || rsgGIFBusy() || rsgMovieBusy());
+}
+
+bool rustshot_gallery_idle(void) {
+    // The reusable gallery object outlives its window. Hidden or minimized
+    // windows remain live until the delegate receives windowWillClose.
+    return NSThread.isMainThread && !gallery.opened && !gallery.window.visible &&
+        !gallery.window.attachedSheet && !gallery.reloads && !gallery.previews.operationCount &&
+        !rustshot_gallery_busy();
 }
 
 // Called exclusively after a successful user-initiated save, on AppKit's queue.

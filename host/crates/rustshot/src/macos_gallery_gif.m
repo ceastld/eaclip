@@ -653,6 +653,8 @@ static RSGifCode frameDeliver(RSGifMovie *movie, int64_t stamp, int64_t shown, R
 // Main-thread preview. At most one seek is outstanding. A drag overwrites
 // the pending time, never the timestamp of the frame currently on screen.
 @interface RSGifSession : NSObject <NSWindowDelegate, NSOpenSavePanelDelegate>
+@property(nonatomic,readonly) BOOL readOnly;
+- (instancetype)initReadOnly:(BOOL)readOnly;
 @property(nonatomic,strong) NSWindow *window;
 @property(nonatomic,copy) NSDictionary *sourceEntry;
 @property(nonatomic) int64_t initialTick;
@@ -685,6 +687,10 @@ static NSString *gifTime(int64_t tick) {
 }
 
 @implementation RSGifSession
+- (instancetype)initReadOnly:(BOOL)readOnly {
+    if ((self = [super init])) _readOnly = readOnly;
+    return self;
+}
 - (NSButton *)button:(NSString *)title frame:(NSRect)frame action:(SEL)action {
     NSButton *button = [NSButton buttonWithTitle:title target:self action:action];
     button.frame = frame;
@@ -719,7 +725,7 @@ static NSString *gifTime(int64_t tick) {
     BOOL settled = enabled && _shown >= 0 && !_reading && !_timer;
     _back.enabled = settled && gifAdjacent(_preview,_shown,NO) >= 0;
     _forward.enabled = settled && gifAdjacent(_preview,_shown,YES) >= 0;
-    _save.enabled = settled && gifPlan(_movie,self.range).frames;
+    if (!_readOnly) _save.enabled = settled && gifPlan(_movie,self.range).frames;
     for (NSButton *button in _frameButtons) button.enabled = settled;
     _cancel.enabled = !_panel && !_writing.cancelled;
     _cancel.title = _writing ? gifText(@"取消导出",@"Cancel Export") : gifText(@"关闭",@"Close");
@@ -727,6 +733,12 @@ static NSString *gifTime(int64_t tick) {
 }
 - (void)settings:(id)sender {
     if (!_movie || _writing) return;
+    if (_readOnly) {
+        _rangeSummary = gifText(@"只读预览 · 拖动进度条或输入秒数定位", @"Read-only preview · Scrub or enter a time in seconds");
+        _status.stringValue = _rangeSummary;
+        [self controls];
+        return;
+    }
     _rangeLabel.stringValue = [NSString stringWithFormat:@"%@ – %@",gifTime(_start),gifTime(_end)];
     RSGifPlan plan = gifPlan(_movie,self.range);
     _rangeSummary = plan.frames ? [NSString stringWithFormat:
@@ -814,7 +826,7 @@ static NSString *gifTime(int64_t tick) {
     [self seek:llround(seconds*GIFClock)];
 }
 - (void)mark:(NSButton *)sender {
-    if (_shown < 0) return;
+    if (_readOnly || _shown < 0) return;
     [self pause];
     if (_reading) [self seek:_shown];
     if (sender.tag == 0) { _start = _movie.first; _end = _movie.duration; }
@@ -860,7 +872,7 @@ static NSString *gifTime(int64_t tick) {
     _status.toolTip = _status.stringValue;
 }
 - (void)outputFrame:(RSGFrameAction)action stamp:(int64_t)stamp target:(NSURL *)target {
-    if (_panel || _writing || _reading || _timer || !_movie || stamp < 0 || stamp != _shown) return;
+    if (_readOnly || _panel || _writing || _reading || _timer || !_movie || stamp < 0 || stamp != _shown) return;
     int64_t version = -1;
     if (action == RSGCopyPNG && rustshot_macos_clipboard_version(&version)) {
         _status.stringValue = gifText(@"剪贴板不可用。",@"Clipboard unavailable.");
@@ -907,6 +919,7 @@ static NSString *gifTime(int64_t tick) {
     });
 }
 - (void)exportTo:(NSURL *)target range:(RSGifRange)range {
+    if (_readOnly) return;
     RSGifJob *job = [RSGifJob new];
     _writing = job;
     _progress.doubleValue = 0;
@@ -933,7 +946,7 @@ static NSString *gifTime(int64_t tick) {
     });
 }
 - (void)chooseOutput:(BOOL)frame {
-    if (_panel || _writing || !_movie || _reading || _timer || _shown < 0) return;
+    if (_readOnly || _panel || _writing || !_movie || _reading || _timer || _shown < 0) return;
     int64_t stamp = _shown;
     RSGifRange range = self.range;
     if (!frame && !gifPlan(_movie,range).frames) { [self settings:nil]; return; }
@@ -986,7 +999,8 @@ static NSString *gifTime(int64_t tick) {
     if (gifSession == self) gifSession = nil;
 }
 - (void)languageChanged:(NSNotification *)notification {
-    _window.title = [NSString stringWithFormat:@"%@ · %@",gifText(@"截帧 / GIF",@"Frame / GIF"),
+    _window.title = [NSString stringWithFormat:@"%@ · %@",
+        _readOnly ? gifText(@"视频预览",@"Video Preview") : gifText(@"截帧 / GIF",@"Frame / GIF"),
         [_sourceEntry[@"path"] lastPathComponent]];
     _back.title = gifText(@"上一帧",@"Prev");
     _forward.title = gifText(@"下一帧",@"Next");
@@ -994,6 +1008,12 @@ static NSString *gifTime(int64_t tick) {
         @"Pause to step by the presentation times of adjacent frames.");
     _position.placeholderString = gifText(@"秒数",@"Seconds");
     _go.title = gifText(@"定位",@"Go");
+    if (!_readOnly) [self updateOutputLanguage];
+    if (!notification || _loading) _status.stringValue = gifText(@"正在加载本地视频…",@"Loading local video…");
+    if (_movie && !_writing && [_status.stringValue isEqual:_rangeSummary]) [self settings:nil];
+    else [self controls];
+}
+- (void)updateOutputLanguage {
     _startButton.title = gifText(@"画面设为起点",@"Set Frame as Start");
     _endButton.title = gifText(@"画面设为终点",@"Set Frame as End");
     _fullButton.title = gifText(@"整段",@"Full Movie");
@@ -1008,37 +1028,48 @@ static NSString *gifTime(int64_t tick) {
         button.toolTip = gifText(@"暂停后使用当前帧的原始尺寸，不受 GIF 设置影响。",
             @"Pause to use the current frame at full size. GIF settings do not affect it.");
     _save.title = gifText(@"另存 GIF…",@"Save GIF As…");
-    if (!notification || _loading) _status.stringValue = gifText(@"正在加载本地视频…",@"Loading local video…");
-    if (_movie && !_writing && [_status.stringValue isEqual:_rangeSummary]) [self settings:nil];
-    else [self controls];
 }
-- (void)open:(NSDictionary *)entry {
+- (void)prepareWindow:(NSDictionary *)entry {
     _sourceEntry = [entry copy];
-    _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,720,624)
+    CGFloat offset = _readOnly ? 140 : 0;
+    _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,720,624-offset)
         styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable
         backing:NSBackingStoreBuffered defer:NO];
     _window.releasedWhenClosed = NO;
     _window.restorable = NO;
     _window.delegate = self;
-    _image = [[NSImageView alloc] initWithFrame:NSMakeRect(20,268,680,338)];
+    _image = [[NSImageView alloc] initWithFrame:NSMakeRect(20,268-offset,680,338)];
     _image.imageScaling = NSImageScaleProportionallyUpOrDown;
     _image.wantsLayer = YES;
     _image.layer.backgroundColor = NSColor.blackColor.CGColor;
     [_window.contentView addSubview:_image];
     _timeline = [NSSlider sliderWithValue:0 minValue:0 maxValue:1 target:self action:@selector(scrub:)];
     _timeline.continuous = YES;
-    _timeline.frame = NSMakeRect(19,235,682,25);
+    _timeline.frame = NSMakeRect(19,235-offset,682,25);
     [_window.contentView addSubview:_timeline];
-    _play = [self button:@"" frame:NSMakeRect(14,196,82,32) action:@selector(togglePlay:)];
-    _back = [self button:@"" frame:NSMakeRect(94,196,86,32) action:@selector(step:)];
-    _forward = [self button:@"" frame:NSMakeRect(178,196,82,32) action:@selector(step:)];
-    _position = [[NSTextField alloc] initWithFrame:NSMakeRect(269,201,86,23)];
+    _play = [self button:@"" frame:NSMakeRect(14,196-offset,82,32) action:@selector(togglePlay:)];
+    _back = [self button:@"" frame:NSMakeRect(94,196-offset,86,32) action:@selector(step:)];
+    _forward = [self button:@"" frame:NSMakeRect(178,196-offset,82,32) action:@selector(step:)];
+    _position = [[NSTextField alloc] initWithFrame:NSMakeRect(269,201-offset,86,23)];
     _position.target = self;
     _position.action = @selector(jump:);
     [_window.contentView addSubview:_position];
-    _go = [self button:@"" frame:NSMakeRect(358,196,65,32) action:@selector(jump:)];
-    _timeLabel = [self label:@"" frame:NSMakeRect(430,201,270,21)];
+    _go = [self button:@"" frame:NSMakeRect(358,196-offset,65,32) action:@selector(jump:)];
+    _timeLabel = [self label:@"" frame:NSMakeRect(430,201-offset,270,21)];
     _timeLabel.alignment = NSTextAlignmentRight;
+    if (_readOnly) {
+        // Build no export controls, key equivalents or save panel delegates.
+        _status = [self label:@"" frame:NSMakeRect(20,17,540,22)];
+        _cancel = [self button:@"" frame:NSMakeRect(572,12,126,32) action:@selector(cancel:)];
+    } else {
+        [self addOutputControls];
+    }
+    _shown = -1;
+    [self languageChanged:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(languageChanged:)
+        name:RSUILanguageDidChange object:nil];
+}
+- (void)addOutputControls {
     _startButton = [self button:@"" frame:NSMakeRect(14,156,158,32) action:@selector(mark:)];
     _startButton.tag = 1;
     _endButton = [self button:@"" frame:NSMakeRect(172,156,158,32) action:@selector(mark:)];
@@ -1065,10 +1096,9 @@ static NSString *gifTime(int64_t tick) {
     for (NSUInteger i=0; i<_frameButtons.count; ++i) _frameButtons[i].tag = i;
     _cancel = [self button:@"" frame:NSMakeRect(428,12,126,32) action:@selector(cancel:)];
     _save = [self button:@"" frame:NSMakeRect(554,12,150,32) action:@selector(saveClip:)];
-    _shown = -1;
-    [self languageChanged:nil];
-    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(languageChanged:)
-        name:RSUILanguageDidChange object:nil];
+}
+- (void)open:(NSDictionary *)entry {
+    [self prepareWindow:entry];
     [_window center];
     [_window makeKeyAndOrderFront:nil];
     RSGifJob *job = [RSGifJob new];
@@ -1100,12 +1130,56 @@ static BOOL sameMovie(NSDictionary *a, NSDictionary *b) {
     return [a[@"path"] isEqual:b[@"path"]] && [a[@"identity"] isEqual:b[@"identity"]];
 }
 
-static BOOL openFramesAt(NSDictionary *entry, int64_t tick) {
+static BOOL canReuseFrames(RSGifSession *session, NSDictionary *entry, BOOL readOnly) {
+    return session.readOnly == readOnly && sameMovie(session.sourceEntry,entry);
+}
+
+#ifdef RUSTSHOT_SMOKE
+// Build the real windows without ordering them front or starting a file read.
+int rustshot_read_only_video_smoke(void) {
+    @autoreleasepool {
+        if (!NSThread.isMainThread || !NSApp || gifSession) return 1;
+        NSDictionary *entry = @{@"path":@"Synthetic.mp4", @"identity":@"fixture"};
+        RSGifSession *viewer = [[RSGifSession alloc] initReadOnly:YES];
+        RSGifSession *full = [[RSGifSession alloc] initReadOnly:NO];
+        @try {
+            [viewer prepareWindow:entry];
+            [full prepareWindow:entry];
+            if (!viewer.window || viewer.window.visible || !full.window || full.window.visible) return 2;
+            if (!canReuseFrames(viewer,entry,YES) || canReuseFrames(viewer,entry,NO) ||
+                canReuseFrames(full,entry,YES) || !canReuseFrames(full,entry,NO)) return 3;
+            if (!full.save || full.frameButtons.count != 4 || !full.startButton || !full.fps) return 4;
+            viewer.movie = [RSGifMovie new];
+            viewer.movie.duration = viewer.end = GIFClock;
+            viewer.shown = GIFClock/2;
+            [viewer settings:nil];
+            [viewer languageChanged:[NSNotification notificationWithName:RSUILanguageDidChange object:nil]];
+            if (!viewer.play.enabled || !viewer.cancel.enabled || !viewer.timeline.enabled ||
+                !viewer.go.enabled || !viewer.position.enabled || !viewer.back || !viewer.forward) return 5;
+            if (viewer.frameButtons.count || viewer.startButton || viewer.endButton || viewer.save ||
+                viewer.fps || viewer.side || viewer.panel || !viewer.rangeSummary.length) return 6;
+            for (NSView *child in viewer.window.contentView.subviews) {
+                if (![child isKindOfClass:NSControl.class]) continue;
+                SEL action = ((NSControl *)child).action;
+                if (action == @selector(useFrame:) || action == @selector(saveClip:) ||
+                    action == @selector(mark:)) return 7;
+            }
+            [viewer mark:full.startButton];
+            [viewer outputFrame:RSGPinPNG stamp:viewer.shown target:nil];
+            if (viewer.start || viewer.writing || ![viewer windowShouldClose:viewer.window]) return 8;
+            return 0;
+        } @catch (NSException *error) { return 9; }
+        @finally { [viewer.window close]; [full.window close]; }
+    }
+}
+#endif
+
+static BOOL openFramesAt(NSDictionary *entry, int64_t tick, BOOL readOnly) {
     if (!NSThread.isMainThread || !entry || rsgMovieBusy()) return NO;
     if (gifSession) {
         // Gallery entries include catalog fields (e.g. star and import date)
         // which a transient clipboard preview deliberately does not retain.
-        if (!sameMovie(gifSession.sourceEntry,entry)) return NO;
+        if (!canReuseFrames(gifSession,entry,readOnly)) return NO;
         if (tick >= 0 && !rsgGIFBusy()) {
             [gifSession pause];
             gifSession.initialTick = tick;
@@ -1116,14 +1190,22 @@ static BOOL openFramesAt(NSDictionary *entry, int64_t tick) {
         return YES;
     }
     @try {
-        gifSession = [RSGifSession new];
+        gifSession = [[RSGifSession alloc] initReadOnly:readOnly];
         gifSession.initialTick = MAX(0,tick);
         [gifSession open:entry];
         return YES;
     } @catch (NSException *error) { gifSession = nil; return NO; }
 }
 
-BOOL rsgOpenGIF(NSDictionary *entry) { return openFramesAt(entry,-1); }
+BOOL rsgOpenGIF(NSDictionary *entry) { return openFramesAt(entry,-1,NO); }
+
+bool rustshot_gallery_preview_only(const uint8_t *path, size_t len, int pinned) {
+    if (!NSThread.isMainThread) return false;
+    @autoreleasepool {
+        @try { return openFramesAt(rsgPinnedVideo(path,len,pinned),-1,YES); }
+        @catch (NSException *error) { return false; }
+    }
+}
 
 BOOL rsgGIFBusy(void) { return gifSession.panel != nil || gifSession.writing != nil; }
 
@@ -1215,6 +1297,11 @@ static BOOL newMovieTarget(NSURL *target, NSDictionary *entry, struct stat *fold
 static RSGMovieSession *movieSession;
 
 BOOL rsgMovieBusy(void) { return movieSession.panel != nil || movieSession.writing != nil; }
+
+// An idle player or trim window must remain usable until explicitly closed.
+bool rustshot_gallery_media_idle(void) {
+    return NSThread.isMainThread && !movieSession && (!gifSession || gifSession.readOnly);
+}
 void rsgPauseMovie(void) {
     [movieSession.player pause];
     [gifSession pause];
@@ -1362,7 +1449,7 @@ void rsgPauseMovie(void) {
         return;
     }
     [_player pause];
-    if (!openFramesAt(_entry,_ready ? MAX(0,gifTicks(_player.currentTime)) : 0))
+    if (!openFramesAt(_entry,_ready ? MAX(0,gifTicks(_player.currentTime)) : 0,NO))
         [self message:gifText(@"请先关闭另一段视频的截帧窗口。",@"Close the other Frame / GIF window first.")];
 }
 - (void)copyFile:(id)sender {

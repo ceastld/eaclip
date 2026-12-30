@@ -276,6 +276,7 @@ unsafe extern "C" fn rustshot_macos_table_data(
 /// pasteboard. The host rechecks its history or favorite ticket before review.
 #[cfg(target_os = "macos")]
 pub fn recognize_table(bytes: &[u8]) -> Result<Rows, String> {
+    let _reading = crate::macos_capture::recognition_guard();
     unsafe extern "C" {
         fn rustshot_macos_recognize_table(
             bytes: *const u8,

@@ -41,9 +41,10 @@ func meanBrightness(_ image: NSBitmapImageRep) throws -> Double {
     return values.reduce(0, +) / Double(values.count)
 }
 
-func captureFixture(root: URL, host: URL, workspace: Bool, theme: String) throws -> Double {
+func captureFixture(root: URL, host: URL, workspace: Bool, theme: String, clipboardOnly: Bool = false) throws -> Double {
     let session = UUID().uuidString.lowercased()
-    let name = (workspace ? "workspace-" : "history-") + theme
+    let prefix = workspace ? "workspace-" : "history-"
+    let name = clipboardOnly ? "workspace-clipboard" : prefix + theme
     let query = theme == "light" ? "" : "快速复制"
     let output = root.appendingPathComponent("\(session).png")
     let app = Process()
@@ -52,7 +53,8 @@ func captureFixture(root: URL, host: URL, workspace: Bool, theme: String) throws
         report = host.deletingLastPathComponent().appendingPathComponent(".tmp")
             .appendingPathComponent("macos-workspace-\(session)").appendingPathComponent("ready.json")
         app.executableURL = host.appendingPathComponent("target/debug/examples/macos_workspace_visual")
-        app.arguments = ["--workspace-fixture", theme, session]
+        let mode = clipboardOnly ? "--clipboard-only-fixture" : "--workspace-fixture"
+        app.arguments = [mode, theme, session]
         var environment = ProcessInfo.processInfo.environment
         environment["EACLIP_MAC_WORKSPACE_VISUAL"] = "1"
         app.environment = environment
@@ -77,6 +79,9 @@ func captureFixture(root: URL, host: URL, workspace: Bool, theme: String) throws
               let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               info["theme"] as? String == theme, info["language"] as? String == "zh-CN" else { continue }
         if workspace {
+            guard let capture = info["capture"] as? Bool, capture != clipboardOnly else {
+                throw ProbeFailure("Unexpected capture setting for \(name).")
+            }
             guard info["fixture"] as? String == "macos-workspace",
                   info["pid"] as? Int32 == app.processIdentifier, info["session"] as? String == session,
                   info["isolated"] as? Bool == true,
@@ -146,6 +151,7 @@ func checkGPUI(in root: URL) throws {
             throw ProbeFailure("Expected different light and dark GPUI surfaces.")
         }
     }
+    _ = try captureFixture(root: root, host: host, workspace: true, theme: "light", clipboardOnly: true)
 }
 
 if ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" {

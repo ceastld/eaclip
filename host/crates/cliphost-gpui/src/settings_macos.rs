@@ -53,11 +53,24 @@ pub(super) fn split_hint() -> &'static str {
     )
 }
 
+/// Keep the switch itself searchable while the tools are hidden. Ordinary
+/// image preview, clipboard text recognition and GIF copy remain available.
+#[cfg(feature = "fusion")]
+pub(super) fn capture_field(page: &str, key: &str) -> bool {
+    match page {
+        HOME_PAGE => matches!(key, "capture" | "tools"),
+        "clip" => key.starts_with("ImageMenu")
+            && !matches!(key, "ImageMenuView" | "ImageMenuOcr" | "ImageMenuCopyGif"),
+        _ => false,
+    }
+}
+
 pub(super) fn project_schema(id: &str, mut form: Value) -> Value {
     #[cfg(feature = "fusion")]
     if id == HOME_PAGE {
         form["fields"] = json!([
             {"key":"quickOpen","label":tr("剪贴板与收藏", "Clipboard and favorites"),"description":"便捷复制 搜索历史与收藏 clipboard quick copy history favorites"},
+            {"key":"captureEnabled","label":tr("截图与录屏", "Screen capture"),"description":"功能选择 纯剪贴板 开启截图 关闭截图 录屏 剪贴板模式 enable capture disable capture screenshot recording clipboard only"},
             {"key":"capture","label":tr("截图与录屏", "Screen capture"),"description":"区域截图 截图标注 主屏 跨屏 快速保存 截图设置 保存与输出 录屏 贴图 识别并复制 OCR capture screenshot screen recording pin"},
             {"key":"tools","label":tr("素材与工具", "Media & tools"),"description":"图库 贴图管理 图片工具 拼图 GIF 调整图片 图片转 PDF library pins image tools"},
             {"key":"windowBehavior","label":tr("本次快捷键与回贴", "Session shortcuts and paste back"),"description":"自定义全局快捷键 列表回贴 便捷粘贴 数字键 双击回贴 global shortcuts paste back quick paste"}
@@ -443,6 +456,38 @@ mod tests {
         }
         let shortcuts = index.matches("列表回贴", &order);
         assert_eq!(search_result_section(&shortcuts[0]), Some(SettingsSection::WindowBehavior));
+    }
+
+    #[test]
+    #[cfg(feature = "fusion")]
+    fn macos_capture_feature_filters_tools_but_keeps_the_switch_and_clipboard_actions() {
+        for key in ["capture", "tools"] {
+            assert!(super::capture_field(HOME_PAGE, key));
+        }
+        for key in ["captureEnabled", "runtime", "quickOpen", "windowBehavior"] {
+            assert!(!super::capture_field(HOME_PAGE, key));
+        }
+        for key in ["ImageMenuPin", "ImageMenuEdit", "ImageMenuCompare", "ImageMenuBatch",
+            "ImageMenuCollage", "ImageMenuPdf", "ImageMenuMeasure", "ImageMenuTable"] {
+            assert!(super::capture_field("clip", key), "{key}");
+        }
+        for key in ["ImageMenuView", "ImageMenuOcr", "ImageMenuCopyGif", "AllowDuplicateCopy"] {
+            assert!(!super::capture_field("clip", key));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let schema = project_schema(HOME_PAGE, main_page_search_schema(HOME_PAGE).unwrap());
+            let mut index = SettingsSearchIndex::default();
+            index_settings_schema(&mut index, HOME_PAGE, home_page_label(), &schema);
+            let order = [HOME_PAGE.to_owned()];
+            for term in ["贴图管理", "拼图", "保存与输出", "图片转 PDF"] {
+                assert!(index.visible_matches(term, &order, false).is_empty(), "{term}");
+                assert!(!index.visible_matches(term, &order, true).is_empty(), "{term}");
+            }
+            for term in ["开启截图", "纯剪贴板", "便捷复制", "列表回贴"] {
+                assert!(!index.visible_matches(term, &order, false).is_empty(), "{term}");
+            }
+        }
     }
 
     #[test]

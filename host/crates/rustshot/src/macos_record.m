@@ -671,6 +671,10 @@ static int finishMovie(EaClipMovie *movie, BOOL cancel) API_AVAILABLE(macos(15.0
     }
 }
 
+// Programmatic recordings do not have an interactive menu. Keep their slot
+// until finalization actually ends, including a detached Recording::drop.
+static atomic_uint programmaticMovies;
+
 int rustshot_movie_start(uint32_t display, const char *path, bool audio, void **out) {
     @autoreleasepool {
         if (@available(macOS 15.0, *)) {
@@ -681,8 +685,10 @@ int rustshot_movie_start(uint32_t display, const char *path, bool audio, void **
             movie.target = [NSURL fileURLWithPath:name isDirectory:NO];
             MovieOptions options = movieDefaults();
             options.systemAudio = audio;
+            atomic_fetch_add(&programmaticMovies,1);
             int result = startMovie(movie, display, options);
             if (!result) *out = (__bridge_retained void *)movie;
+            else atomic_fetch_sub(&programmaticMovies,1);
             return result;
         }
         return MovieUnsupported;
@@ -702,11 +708,16 @@ int rustshot_movie_finish(void *handle, bool cancel, bool detached) {
             EaClipMovie *movie = (__bridge_transfer EaClipMovie *)handle;
             if (detached || NSThread.isMainThread) {
                 dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                    @autoreleasepool { finishMovie(movie, cancel); }
+                    @autoreleasepool {
+                        finishMovie(movie, cancel);
+                        atomic_fetch_sub(&programmaticMovies,1);
+                    }
                 });
                 return detached ? MovieOK : MovieThread;
             }
-            return finishMovie(movie, cancel);
+            int result = finishMovie(movie, cancel);
+            atomic_fetch_sub(&programmaticMovies,1);
+            return result;
         }
         return MovieUnsupported;
     }
@@ -1715,6 +1726,12 @@ int rustshot_movie_countdown_smoke(void) {
 
 bool rustshot_movie_busy(void) { return atomic_load(&interactiveBusy); }
 
+static BOOL moviePrompt;
+bool rustshot_movie_idle(void) {
+    return NSThread.isMainThread && !moviePrompt && !rustshot_movie_busy() &&
+        !atomic_load(&programmaticMovies);
+}
+
 static int interactiveMovie(bool start, uint32_t displayID, MovieRegion region) {
     @autoreleasepool {
         if (@available(macOS 15.0, *)) {
@@ -1724,9 +1741,13 @@ static int interactiveMovie(bool start, uint32_t displayID, MovieRegion region) 
                 [activeMenu stop:nil];
                 return MovieOK;
             }
-            if (activeMenu) return MovieBusy;
+            if (activeMenu || moviePrompt) return MovieBusy;
             if (region.enabled && (!displayID || !validRegion(region))) return MovieRegionInvalid;
-            if (!CGPreflightScreenCaptureAccess() && !CGRequestScreenCaptureAccess()) return MovieAccess;
+            if (!CGPreflightScreenCaptureAccess()) {
+                moviePrompt = YES;
+                @try { if (!CGRequestScreenCaptureAccess()) return MovieAccess; }
+                @finally { moviePrompt = NO; }
+            }
             activeMenu = [EaClipRecordMenu new];
             atomic_store(&interactiveBusy, true);
             rsgPauseMovie();

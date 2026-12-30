@@ -437,6 +437,7 @@ enum { AllPinGroups = -1, MaxClosedPins = 20, MaxClosedBytes = 256 * 1024 * 1024
 @property(nonatomic, strong) NSMutableArray<RSPinPanel *> *pins;
 @property(nonatomic, strong) RSClosedPins *recent;
 @property(nonatomic, strong) NSPanel *manager;
+@property(nonatomic) BOOL managerOpen;
 @property(nonatomic, strong) NSSegmentedControl *pages;
 @property(nonatomic, strong) NSPopUpButton *closedGroup;
 @property(nonatomic, strong) NSButton *clearGroupButton, *latestButton;
@@ -483,11 +484,11 @@ bool rustshot_macos_pin_busy(void) {
     return NSThread.isMainThread && pendingPinEdits != 0;
 }
 
+static RSPinShelf *pinShelf;
 static RSPinShelf *shelf(void) {
     // All entry points and AppKit callbacks are confined to the main thread.
-    static RSPinShelf *instance;
-    if (!instance) instance = [RSPinShelf new];
-    return instance;
+    if (!pinShelf) pinShelf = [RSPinShelf new];
+    return pinShelf;
 }
 
 // The closed-pin and session serializers may inspect only current privacy.
@@ -2906,6 +2907,7 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     [self.list.documentView scrollPoint:NSZeroPoint];
 }
 - (void)windowWillClose:(NSNotification *)note {
+    if (note.object == self.manager) self.managerOpen = NO;
     NSView *doc = self.list.documentView;
     for (NSView *child in doc.subviews.copy) [child removeFromSuperview];
 }
@@ -2978,6 +2980,7 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     [self renderList];
     if (!self.manager.screen) [self.manager center];
     [self.manager makeKeyAndOrderFront:nil];
+    self.managerOpen = YES;
 }
 - (void)showOpenPins {
     self.pages.selectedSegment = 0;
@@ -3296,6 +3299,16 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
 #import "macos_pin_session.h"
 #import "macos_pin_resume.h"
 
+// Unlike quitting, disabling would remove the controls for hidden and
+// click-through pins. Do not instantiate a shelf or load startup preferences.
+static NSUInteger clipboardPinRequests;
+bool rustshot_pins_idle(void) {
+    return NSThread.isMainThread && !clipboardPinRequests && !resumePending &&
+        !pinDirectQueued && !pinDirectRunning && !pinShelf.pins.count &&
+        !pinShelf.managerOpen && !pinShelf.manager.visible && !pinShelf.textImageBudget &&
+        resumeIdle(pinShelf);
+}
+
 int rustshot_macos_pin_png(const uint8_t *bytes, size_t length) {
     if (![NSThread isMainThread]) return PinMainThread;
     if (!bytes || length < 8 || memcmp(bytes, "\x89PNG\r\n\x1a\n", 8)) return PinInvalid;
@@ -3374,12 +3387,14 @@ int rustshot_macos_pin_clipboard(void) {
             NSUInteger generation = shelf().generation;
             // Leave the host menu callback before asking AppKit for data.
             // A system privacy prompt may run a nested application event loop.
+            ++clipboardPinRequests;
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (shelf().generation != generation) return;
                 int status = PinNoClipboard;
                 @try {
-                    status = pinClipboardItem(board, version, generation);
+                    if (shelf().generation == generation)
+                        status = pinClipboardItem(board, version, generation);
                 } @catch (NSException *exception) {}
+                @finally { --clipboardPinRequests; }
                 if (shelf().generation != generation) return;
                 if (status == PinNoClipboard)
                     [shelf() report:label(@"剪贴板已变化或无法读取。请确认访问权限，再重新复制。",
@@ -3453,10 +3468,10 @@ bool rustshot_macos_pin_menu(uint64_t actions, uint64_t submenu, const uint8_t *
                 add(536870912, @"文本操作…", @"Text Actions…");
                 add(16, @"按选择顺序倒序复制", @"Copy in Reverse Selection Order");
                 add(33554432, @"连续粘贴…", @"Paste Queue…");
-                add(67108864, @"预览视频、截帧与 GIF…", @"Preview Video, Extract Frame or GIF…");
+                add(67108864, @"预览视频…", @"Preview Video…");
                 add(134217728, @"预览文本文件…", @"Preview Text File…");
                 add(1ull << 35, @"选择文件预览…", @"Choose File to Preview…");
-                add(268435456, @"查看图片、取色与测量…", @"Inspect Image, Pick Color and Measure…");
+                add(268435456, @"查看图片…", @"View Image…");
                 add(2, @"贴到屏幕", @"Pin to Screen");
                 add(32768, @"多图贴到屏幕", @"Pin Selected Images");
                 add(4, @"标注图片…", @"Annotate Image…");
@@ -3843,6 +3858,48 @@ bool rustshot_macos_pin_test_compact(void) {
 }
 
 #ifdef RUSTSHOT_SMOKE
+// Exercise the public Rust aggregate through a callback so this translation
+// unit can still be linked without the host entry point. Never present a panel.
+int rustshot_pin_disable_smoke(bool (*idle)(void)) {
+    @autoreleasepool {
+        if (!NSThread.isMainThread || !idle || ![NSApplication sharedApplication] || !idle()) return 1;
+        RSPinShelf *owner = shelf();
+        RSPinPanel *panel = nil;
+        BOOL previous = pinDirectFixture;
+        pinDirectFixture = YES;
+        @try {
+            panel = [[RSPinPanel alloc] initWithContentRect:NSMakeRect(0,0,280,110)
+                styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
+                backing:NSBackingStoreBuffered defer:NO];
+            if (!panel) return 2;
+            panel.releasedWhenClosed = NO;
+            panel.restorable = NO;
+            panel.contentView = [[RSPinCanvas alloc] initWithFrame:panel.contentView.bounds];
+            [panel setPlainText:@"Synthetic hidden pin"];
+            panel.cost = panel.text.length * 2;
+            panel.locked = panel.ignoresMouseEvents = YES;
+            [owner.pins addObject:panel];
+            if (panel.visible || idle() || rustshot_macos_pin_busy()) return 3;
+            [panel finishCloseRemembering:NO];
+            if (!idle() || owner.pins.count) return 4;
+            ++owner.pending;
+            @try { if (idle()) return 5; } @finally { --owner.pending; }
+            ++pendingPinEdits;
+            @try { if (idle()) return 6; } @finally { --pendingPinEdits; }
+            ++clipboardPinRequests;
+            @try { if (idle()) return 7; } @finally { --clipboardPinRequests; }
+            return idle() ? 0 : 8;
+        } @catch (NSException *error) { return 9; }
+        @finally {
+            if (panel && !panel.finishingPin) {
+                [owner.pins removeObjectIdenticalTo:panel];
+                [panel close];
+            }
+            pinDirectFixture = previous;
+        }
+    }
+}
+
 // Exercise real responders without activating a panel or changing the desktop.
 @interface RSPinKeyFixture : RSPinPanel
 @property NSInteger result;

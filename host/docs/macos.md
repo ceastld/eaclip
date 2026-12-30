@@ -19,7 +19,16 @@
 | [账号](../crates/cliphost-core/src/alinko/vault.rs)和[设备互传](../crates/cliphost-core/src/macos_history_share.rs) | 历史右键、会话点选与内部拖放走同一确认流程。入队前复查记录、原件和配对，离线重试使用经过校验的快照。[自动同步](../crates/cliphost-core/src/macos_device_sync.rs)只在本次记录会话中单独授权，限文字正文和单张静态图 | 实测两台设备配对、收件、断线和重新配对。用 [Keychain](https://developer.apple.com/documentation/security/adding-a-password-to-the-keychain) 保存凭据，补齐授权回调、注销、离线恢复 |
 | [构建检查](../../.github/workflows/macos-probe.yml)和[打包](../scripts/macos_release_bundle.py) | 检查默认的 `fusion`、`rustshot/embedded-host` 和 `gpui/font-kit`，测试独立粘贴板，链接后组装及临时签名开发包。正式脚本默认仅离线预检 | 确认正式标识、Developer ID 签名、公证、干净系统首次安装与升级回退 |
 
-`--no-default-features` 只用于区分宿主与引擎错误。完整检查始终编译带 RustShot 的主程序。Windows 的工作进程、钩子、触发器与工作台页面保留在 Windows 后端。Mac 缺少的页面不能用空实现通过功能验收。
+`--no-default-features` 只用于区分宿主与引擎错误。完整检查始终编译带 RustShot 的主程序。工作台首页与剪贴板列表共用 Rust 和 GPUI，Windows 专有的工作进程、钩子与触发器仍留在 Windows 后端。
+
+## 工作台的截图与录屏开关
+
+默认开启。用户选择保存在数据目录的 `Configs/FeatureSettings.json`，字段为 `CaptureEnabled`。切换前由 GPUI 主线程检查未完成的截图和 RustShot 窗口，后台写入偏好后才更新菜单与快捷键。切换期间暂停接收新截图命令，过期的菜单事件与后台结果不能在重新启用后继续执行。
+
+1. 在工作台关闭截图与录屏，检查普通复制、收藏、快捷搜索、历史识字和只读预览。确认截图、贴图命令已收起，其他应用可使用释放的快捷键。
+2. 关闭后重启，检查此前的历史、图库文件和贴图快照。应保留文件，且不会自动恢复贴图或请求录屏权限。再启用时核对快捷键、菜单和自动恢复。
+3. 分别保持隐藏贴图、图库、标注和录屏，再尝试关闭。确认原任务可继续，结束任务后才可切换。把测试资料库的偏好文件设为不可写，检查保存失败时原有功能仍可用。
+4. 运行窗口检查时，`workspace-clipboard.png` 使用全新的关闭状态资料库，经过启用、模拟截图未完成时拒绝关闭、空闲时关闭后取图。该检查不会注册系统快捷键或操作真实剪贴板。
 
 ## 历史快捷回贴、表格预览、局部填充和双图对比验收
 

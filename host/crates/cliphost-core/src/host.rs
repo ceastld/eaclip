@@ -116,7 +116,7 @@ mod macos_list_paste;
 pub use macos_list_paste::{MacHistoryOrder, MacHistoryShortcut, MacListPaste};
 #[path = "reopen_host.rs"]
 mod reopen_host;
-#[cfg(all(windows, feature = "fusion"))]
+#[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
 #[path = "capture_settings.rs"]
 mod capture_settings;
 #[cfg(feature = "fusion")]
@@ -324,7 +324,7 @@ pub struct HostState {
     clipboard_operation: Arc<Mutex<()>>,
     file_menu_operation: Arc<Mutex<()>>,
     settings_operation: Arc<Mutex<()>>,
-    #[cfg(all(windows, feature = "fusion"))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
     capture_settings: Arc<capture_settings::CaptureSettings>,
     account_favorites: Arc<account_favorites::Runtime>,
     #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
@@ -1587,7 +1587,7 @@ impl HostState {
             clipboard_operation: Arc::new(Mutex::new(())),
             file_menu_operation: Arc::new(Mutex::new(())),
             settings_operation: Arc::new(Mutex::new(())),
-            #[cfg(all(windows, feature = "fusion"))]
+            #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
             capture_settings: Arc::new(capture_settings::CaptureSettings::load(&paths.configs)),
             account_favorites: Arc::default(),
             #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
@@ -2057,9 +2057,9 @@ impl HostState {
     }
 
     pub fn capture_enabled(&self) -> bool {
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         { self.capture_settings.enabled.load(Ordering::Acquire) }
-        #[cfg(not(all(windows, feature = "fusion")))]
+        #[cfg(not(all(any(windows, target_os = "macos"), feature = "fusion")))]
         { cfg!(feature = "fusion") }
     }
 
@@ -2315,7 +2315,7 @@ impl HostState {
         let clipboard_operation = self.clipboard_operation.clone();
         let file_menu_operation = self.file_menu_operation.clone();
         let settings_operation = self.settings_operation.clone();
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         let capture_settings = self.capture_settings.clone();
         let account_favorites = self.account_favorites.clone();
         #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
@@ -2369,7 +2369,7 @@ impl HostState {
                     clipboard_operation: clipboard_operation.clone(),
                     file_menu_operation: file_menu_operation.clone(),
                     settings_operation: settings_operation.clone(),
-                    #[cfg(all(windows, feature = "fusion"))]
+                    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
                     capture_settings: capture_settings.clone(),
                     account_favorites: account_favorites.clone(),
                     #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]

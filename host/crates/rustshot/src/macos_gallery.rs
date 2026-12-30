@@ -146,6 +146,7 @@ unsafe extern "C" {
     fn rustshot_gallery_install(root: *const u8, len: usize) -> i32;
     fn rustshot_gallery_show() -> i32;
     fn rustshot_gallery_open_video(path: *const u8, len: usize, pinned: i32) -> bool;
+    fn rustshot_gallery_preview_only(path: *const u8, len: usize, pinned: i32) -> bool;
     fn rustshot_gallery_busy() -> bool;
     #[cfg(test)]
     fn rustshot_gallery_test_catalog() -> bool;
@@ -194,6 +195,13 @@ pub fn show() -> Result<(), String> {
 pub fn preview_video(path: &str, pinned: &std::fs::File) -> bool {
     use std::os::fd::AsRawFd;
     unsafe { rustshot_gallery_open_video(path.as_ptr(), path.len(), pinned.as_raw_fd()) }
+}
+
+/// Keep the same pinned-file validation and navigation as a full preview.
+/// This window cannot become an export or annotation session after opening.
+pub fn preview_video_read_only(path: &str, pinned: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    unsafe { rustshot_gallery_preview_only(path.as_ptr(), path.len(), pinned.as_raw_fd()) }
 }
 
 /// Includes media reads, save panels, GIF and still-frame exports, and catalog writes.

@@ -108,7 +108,10 @@ static NSData *makeModel(void) {
         item(@"text",@"导览集合地点",@"海岸艺术中心一层中庭",NO),
         item(@"text",@"场馆开放时间",@"09:30 — 18:00",YES),
         item(@"text",@"观众服务台",@"一层东侧入口，蓝色旗帜下。",YES)];
-    return wireData(@{@"selected":@0, @"items":items, @"canArm":@YES, @"canDelete":@YES});
+    // The demo exercises the capture-enabled image row. Real menus send the
+    // same explicit capability, and a missing flag leaves Pin unavailable.
+    return wireData(@{@"selected":@0, @"items":items, @"canArm":@YES, @"canDelete":@YES,
+                      @"canPin":@YES});
 }
 
 static void showSelection(uint64_t session, uint32_t action, uint32_t index) {

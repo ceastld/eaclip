@@ -3,10 +3,11 @@
 //! only the pasteboard version and the original receiver on list invocation.
 use cliphost_core::{host::MacPasteTarget, i18n::tr, HostState};
 use cliphost_gpui::{
+    macos_capture_feature as feature,
     macos_workspace::{
         AdjustImage, AnnotateClipboard, AnnotateFile, CaptureDesktop, CaptureRegion, ComposeImages,
-        CopyMainDisplay, CopyRegion, CopyRegionText, ImagesToPdf, ManagePins, PinClipboard, PinRegion,
-        QuickCopy, QuickSaveRegion, SavePreferences, ShowGallery, StartRecording,
+        CopyMainDisplay, CopyRegion, CopyRegionText, ImagesToPdf, ManagePins, PinClipboard,
+        PinRegion, QuickCopy, QuickSaveRegion, SavePreferences, ShowGallery, StartRecording,
     },
     view::ClipboardPreview,
 };
@@ -82,7 +83,8 @@ enum CaptureMode {
 }
 
 fn begin_capture(handle: MainWindow, busy: &Rc<Cell<bool>>, mode: CaptureMode, cx: &mut App) {
-    if busy.get() {
+    let generation = feature::epoch();
+    if !feature::current(generation) || busy.get() {
         return;
     }
     if mode != CaptureMode::CopyMain && editor::is_active() {
@@ -90,6 +92,9 @@ fn begin_capture(handle: MainWindow, busy: &Rc<Cell<bool>>, mode: CaptureMode, c
     }
     if !capture::has_permission() && !capture::request_permission() {
         show_error(handle, CaptureError::PermissionDenied, cx);
+        return;
+    }
+    if !feature::current(generation) {
         return;
     }
     let (display, version) = if mode != CaptureMode::CopyMain {
@@ -112,6 +117,9 @@ fn begin_capture(handle: MainWindow, busy: &Rc<Cell<bool>>, mode: CaptureMode, c
             .await;
         let _ = cx.update(|cx| {
             busy.set(false);
+            if !feature::current(generation) {
+                return;
+            }
             let png = match result {
                 Ok(png) => png,
                 Err(error) => return show_error(handle, error, cx),
@@ -137,11 +145,18 @@ fn begin_capture(handle: MainWindow, busy: &Rc<Cell<bool>>, mode: CaptureMode, c
 }
 
 fn begin_multiscreen(handle: MainWindow, busy: &Rc<Cell<bool>>, cx: &mut App) {
+    let generation = feature::epoch();
+    if !feature::current(generation) {
+        return;
+    }
     if busy.get() || editor::is_active() {
         return show_error(handle, editor::EditorError::Busy, cx);
     }
     if !capture::has_permission() && !capture::request_permission() {
         return show_error(handle, CaptureError::PermissionDenied, cx);
+    }
+    if !feature::current(generation) {
+        return;
     }
     if let Err(error) = editor::capture_multiscreen() {
         show_error(handle, error, cx);
@@ -149,6 +164,9 @@ fn begin_multiscreen(handle: MainWindow, busy: &Rc<Cell<bool>>, cx: &mut App) {
 }
 
 fn start_recording(handle: MainWindow, cx: &mut App) {
+    if !feature::enabled() {
+        return;
+    }
     let display = match editor::pointer_display() {
         Ok(display) => display,
         Err(error) => return show_error(handle, error, cx),
@@ -166,12 +184,14 @@ unsafe extern "C" {
         chinese: bool,
     ) -> bool;
     fn eaclip_macos_status_language(chinese: bool);
+    fn eaclip_macos_status_capture(enabled: bool);
     fn eaclip_macos_queue_sync(token: u64, next: u32, total: u32, busy: bool);
     fn eaclip_macos_queue_error(text: *const u8, len: usize);
 }
 
 struct StatusCommand {
     command: u32,
+    generation: u64,
     token: u64,
     target: Option<MacPasteTarget>,
     received: Instant,
@@ -212,6 +232,7 @@ extern "C" fn status_command(command: u32, token: u64, snapshot: *mut c_void) {
     if let Some(tx) = STATUS.get() {
         let _ = tx.try_send(StatusCommand {
             command,
+            generation: feature::epoch(),
             token,
             target,
             received: Instant::now(),
@@ -277,6 +298,7 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
     cx.spawn(async move |cx| {
         while let Some(StatusCommand {
             command,
+            generation,
             token,
             target,
             received,
@@ -300,6 +322,9 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
             }
             if cx
                 .update(|cx| {
+                    if !feature::accepts_status(command, generation) {
+                        return;
+                    }
                     let result = match command {
                         1 | 12 | 19 => {
                             // Resolve once so the presented page and its one-shot
@@ -374,8 +399,62 @@ fn show_workspace(host: &HostState, cx: &mut App) {
     cx.activate(true);
 }
 
+// Installing startup restore consumes the automatic pin snapshot. Defer the
+// entire profile setup until capture is first enabled, then keep it attached.
+fn install_capture_profile(host: &HostState) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        if gallery::install(&host.data_root()).is_err() {
+            log::warn!("Local media gallery unavailable. Files can still be saved.");
+        }
+        if editor::install_quick_save(&host.data_root()).is_err() {
+            log::warn!("Quick Save is unavailable for this profile.");
+        }
+        if pin::install_startup_restore(&host.data_root()).is_err() {
+            log::warn!("Automatic pin restore is unavailable for this profile.");
+        }
+    });
+}
+
+fn is_capture_binding(binding: &KeyBinding) -> bool {
+    binding.action().partial_eq(&CaptureRegion) || binding.action().partial_eq(&PinClipboard)
+}
+
+fn bind_capture_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-shift-s", CaptureRegion, None),
+        KeyBinding::new("cmd-shift-p", PinClipboard, None),
+    ]);
+}
+
+fn apply_capture_change(host: &HostState, cx: &mut App) {
+    let on = feature::enabled();
+    unsafe { eaclip_macos_status_capture(on) };
+    if on {
+        bind_capture_keys(cx);
+        install_capture_profile(host);
+    } else {
+        // GPUI exposes only whole-keymap replacement. Retain all other
+        // actions, contexts, precedence and explicit unbindings in order.
+        let retained: Vec<_> = cx
+            .key_bindings()
+            .borrow()
+            .bindings()
+            .filter(|binding| !is_capture_binding(binding))
+            .cloned()
+            .collect();
+        cx.clear_key_bindings();
+        cx.bind_keys(retained);
+    }
+    set_application_menus(cx, cliphost_gpui::editor::localized_macos_edit_menu());
+}
+
 pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
+    let busy = Rc::new(Cell::new(false));
+    feature::install(&host, busy.clone(), apply_capture_change, cx);
+    unsafe { eaclip_macos_status_capture(feature::enabled()) };
     cliphost_gpui::macos_quick::install(host.clone(), cx);
+    feature::refresh_presentations();
     cx.on_action(|_: &QuickCopy, _| cliphost_gpui::macos_quick::open_copy());
     let search = host.clone();
     cx.on_action(move |_: &SearchHistoryAndFavorites, cx| show_search(&search, cx));
@@ -396,15 +475,8 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
         favorites.show_web_route("/favorites");
         cx.activate(true);
     });
-    let busy = Rc::new(Cell::new(false));
-    if gallery::install(&host.data_root()).is_err() {
-        log::warn!("Local media gallery unavailable. Files can still be saved.");
-    }
-    if editor::install_quick_save(&host.data_root()).is_err() {
-        log::warn!("Quick Save is unavailable for this profile.");
-    }
-    if pin::install_startup_restore(&host.data_root()).is_err() {
-        log::warn!("Automatic pin restore is unavailable for this profile.");
+    if feature::enabled() {
+        install_capture_profile(&host);
     }
     install_status(handle, host.clone(), busy.clone(), cx);
     let desktop = busy.clone();
@@ -434,7 +506,13 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     });
     macro_rules! bind {
         ($action:ty, $perform:path) => {
+            bind!($action, $perform, feature::enabled());
+        };
+        ($action:ty, $perform:path, $available:expr) => {
             cx.on_action(move |_: &$action, cx| {
+                if !$available {
+                    return;
+                }
                 if let Err(error) = $perform() {
                     show_error(handle, error, cx);
                 }
@@ -443,12 +521,23 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     }
     bind!(AnnotateClipboard, editor::edit_clipboard);
     cx.on_action(move |_: &AnnotateSelected, cx| {
+        if !feature::enabled() {
+            return;
+        }
         let _ = handle.update(cx, |view, _, cx| view.macos_edit_selected(false, cx));
     });
     cx.on_action(move |_: &ReadSelectedTable, cx| {
-        let _ = handle.update(cx, |view, _, cx| view.macos_open_selected(pin::ItemAction::Table, cx));
+        if !feature::enabled() {
+            return;
+        }
+        let _ = handle.update(cx, |view, _, cx| {
+            view.macos_open_selected(pin::ItemAction::Table, cx)
+        });
     });
     cx.on_action(move |_: &PinSelected, cx| {
+        if !feature::enabled() {
+            return;
+        }
         let _ = handle.update(cx, |view, _, cx| view.macos_edit_selected(true, cx));
     });
     bind!(AnnotateFile, editor::open_file);
@@ -456,6 +545,9 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     bind!(ImagesToPdf, tools::open_pdf);
     bind!(AdjustImage, tools::open_adjust);
     cx.on_action(move |_: &ComposeSelection, cx| {
+        if !feature::enabled() {
+            return;
+        }
         let _ = handle.update(cx, |view, _, cx| view.macos_compose_selected(cx));
     });
     bind!(ShowGallery, gallery::show);
@@ -472,6 +564,9 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
         ($action:ty, $perform:path) => {{
             let owner = host.clone();
             cx.on_action(move |_: &$action, cx| {
+                if !feature::enabled() {
+                    return;
+                }
                 if let Err(error) = $perform(&owner.data_root()) {
                     show_error(handle, error, cx);
                 }
@@ -482,9 +577,9 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     session!(RestorePinSession, pin::restore_session);
     session!(ClearPinSession, pin::clear_session);
     session!(ConfigurePinResume, pin::configure_startup_restore);
-    bind!(ClosePins, pin::close_all);
-    bind!(StopRecording, record::stop_interactive);
-    bind!(ToggleRecordingPause, record::toggle_pause_interactive);
+    bind!(ClosePins, pin::close_all, true);
+    bind!(StopRecording, record::stop_interactive, true);
+    bind!(ToggleRecordingPause, record::toggle_pause_interactive, true);
     cx.on_action(move |_: &StartRecording, cx| start_recording(handle, cx));
     cx.on_action(move |_: &QuitEaClip, _| {
         host.chrome_web_action(&serde_json::json!({"kind":"mainHostCommand","command":"exit"}));
@@ -493,9 +588,10 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
         KeyBinding::new("cmd-q", QuitEaClip, None),
         KeyBinding::new("cmd-,", OpenPreferences, None),
         KeyBinding::new("cmd-shift-f", SearchHistoryAndFavorites, None),
-        KeyBinding::new("cmd-shift-s", CaptureRegion, None),
-        KeyBinding::new("cmd-shift-p", PinClipboard, None),
     ]);
+    if feature::enabled() {
+        bind_capture_keys(cx);
+    }
     let edit_menu = cliphost_gpui::editor::macos_edit_menu(cx);
     set_application_menus(cx, edit_menu);
 }
@@ -513,7 +609,7 @@ pub(super) fn refresh_language(cx: &mut App) {
 }
 
 fn set_application_menus(cx: &mut App, edit_menu: Menu) {
-    cx.set_menus(vec![
+    let mut menus = vec![
         Menu {
             name: "EaClip".into(),
             items: vec![
@@ -531,6 +627,12 @@ fn set_application_menus(cx: &mut App, edit_menu: Menu) {
             ],
         },
         edit_menu,
+    ];
+    if !feature::enabled() {
+        cx.set_menus(menus);
+        return;
+    }
+    menus.extend([
         Menu {
             name: tr("截图", "Capture").into(),
             items: vec![
@@ -572,7 +674,10 @@ fn set_application_menus(cx: &mut App, edit_menu: Menu) {
                 ),
                 MenuItem::action(tr("打开图片标注…", "Open Image…"), AnnotateFile),
                 MenuItem::action(
-                    tr("识别选中图片中的表格…", "Recognize Table in Selected Image…"),
+                    tr(
+                        "识别选中图片中的表格…",
+                        "Recognize Table in Selected Image…",
+                    ),
                     ReadSelectedTable,
                 ),
                 MenuItem::action(tr("本地图库", "Local Gallery"), ShowGallery),
@@ -641,4 +746,26 @@ fn set_application_menus(cx: &mut App, edit_menu: Menu) {
             ],
         },
     ]);
+    cx.set_menus(menus);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_capture_feature_only_detaches_local_capture_bindings() {
+        let keys = [
+            KeyBinding::new("cmd-q", QuitEaClip, None),
+            KeyBinding::new("cmd-shift-s", CaptureRegion, None),
+            KeyBinding::new("cmd-shift-f", SearchHistoryAndFavorites, None),
+            KeyBinding::new("cmd-shift-p", PinClipboard, None),
+            KeyBinding::new("cmd-,", OpenPreferences, None),
+        ];
+        let kept: Vec<_> = keys.iter().filter(|key| !is_capture_binding(key)).collect();
+        assert_eq!(kept.len(), 3);
+        assert!(kept[0].action().partial_eq(&QuitEaClip));
+        assert!(kept[1].action().partial_eq(&SearchHistoryAndFavorites));
+        assert!(kept[2].action().partial_eq(&OpenPreferences));
+    }
 }

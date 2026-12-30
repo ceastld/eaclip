@@ -18,6 +18,17 @@ enum { ECShow = 1, ECRegion, ECPin, ECAnnotate, ECManage, ECRecord, ECStop, ECQu
        ECCopyRegion = 20, ECPinRegion, ECCopyRegionText, ECWorkspace };
 static EaClipAction ecSend;
 static const OSType ecSignature = 0x4541434C; // EACL
+static BOOL ecCaptureEnabled = YES;
+static BOOL ecCaptureAction(UInt32 action) {
+    switch (action) {
+        case ECRegion: case ECPin: case ECAnnotate: case ECManage:
+        case ECRecord: case ECStop: case ECMultiscreen: case ECGallery:
+        case ECQuickSave: case ECSavePreferences: case ECCopyRegion:
+        case ECPinRegion: case ECCopyRegionText:
+            return YES;
+        default: return NO;
+    }
+}
 #import "macos_shortcuts.h"
 static BOOL ecEditingKeys;
 static EventHandlerRef ecHandler;
@@ -28,6 +39,7 @@ static void *ecHeldTarget;
 static BOOL ecWorking;
 
 static void ecOpen(uint32_t action) {
+    if (!ecSend || (!ecCaptureEnabled && ecCaptureAction(action))) return;
     uint64_t token = 0;
     if (action == ECShow || action == ECFavorites || action == ECResume ||
         (action == ECSearch && !ecToken)) token = ec_return_capture();
@@ -72,7 +84,7 @@ static void ecQueueShortcut(void) {
 
 static OSStatus ecShortcutEvent(UInt32 action, BOOL pressed) {
     for (int i = 0; i < ECKeyCount; ++i) {
-        if (ecKeys[i].action != action || !ecKeys[i].registration) continue;
+        if (ecKeys[i].action != action || !ecKeys[i].registration || !ecShortcutWanted(ecKeys[i])) continue;
         if (pressed) ecOpen(action);
         return noErr;
     }
@@ -81,7 +93,7 @@ static OSStatus ecShortcutEvent(UInt32 action, BOOL pressed) {
 
 static OSStatus ecDispatchChord(UInt32 identifier, BOOL pressed) {
     for (int i = 0; i < ECKeyCount; ++i) {
-        if (ecKeys[i].registration && ecChordID(ecKeys[i]) == identifier)
+        if (ecKeys[i].registration && ecKeys[i].eventID == identifier)
             return ecShortcutEvent(ecKeys[i].action, pressed);
     }
     return eventNotHandledErr;
@@ -120,11 +132,31 @@ static OSStatus ecPressed(EventHandlerCallRef next, EventRef event, void *unused
     return ecDispatchChord(key.id, GetEventKind(event) == kEventHotKeyPressed);
 }
 
+#ifdef EACLIP_STATUS_SMOKE
+static ECReserveKey ecReserveShortcut;
+static ECReleaseKey ecReleaseShortcut;
+static NSString *ecSmokeAlert;
+#else
+static ECReserveKey const ecReserveShortcut = ^EventHotKeyRef(ECShortcut key) {
+    EventHotKeyID hotkey = {ecSignature, key.eventID};
+    EventHotKeyRef ref = NULL;
+    if (RegisterEventHotKey(key.key, key.modifiers, hotkey,
+                            GetApplicationEventTarget(), 0, &ref) != noErr) return NULL;
+    return ref;
+};
+static ECReleaseKey const ecReleaseShortcut = ^(EventHotKeyRef ref) {
+    UnregisterEventHotKey(ref);
+};
+#endif
+
+static void ecReleaseBinding(ECShortcut *key) {
+    if (key->registration) ecReleaseShortcut(key->registration);
+    key->registration = NULL;
+    key->eventID = 0;
+}
+
 static void ecDisable(void) {
-    for (int i = 0; i < ECKeyCount; i++) {
-        if (ecKeys[i].registration) UnregisterEventHotKey(ecKeys[i].registration);
-        ecKeys[i].registration = NULL;
-    }
+    for (int i = 0; i < ECKeyCount; i++) ecReleaseBinding(&ecKeys[i]);
     if (ecHandler) RemoveEventHandler(ecHandler);
     ecHandler = NULL;
     ecQueueShortcut();
@@ -134,29 +166,21 @@ static void ecDisable(void) {
 static BOOL ecRegisterKeys(ECReserveKey registerKey) {
     BOOL any = NO;
     for (int i = 0; i < ECKeyCount; i++) {
-        ecKeys[i].registration = ecKeys[i].disabled ? NULL : registerKey(ecKeys[i]);
+        ecAcquireBinding(&ecKeys[i], ecKeys, registerKey);
         if (ecKeys[i].registration) any = YES;
     }
     return any;
 }
 
-static EventHotKeyRef ecReserveShortcut(ECShortcut key) {
-    EventHotKeyID hotkey = {ecSignature, ecChordID(key)};
-    EventHotKeyRef ref = NULL;
-    if (RegisterEventHotKey(key.key, key.modifiers, hotkey,
-                            GetApplicationEventTarget(), 0, &ref) != noErr) return NULL;
-    return ref;
-}
-
 static BOOL ecEnable(void) {
     BOOL requested = NO;
-    for (int i = 0; i < ECKeyCount; ++i) requested |= !ecKeys[i].disabled;
+    for (int i = 0; i < ECKeyCount; ++i) requested |= ecShortcutWanted(ecKeys[i]);
     if (!requested) return NO;
     EventTypeSpec types[] = {{kEventClassKeyboard,kEventHotKeyPressed},{kEventClassKeyboard,kEventHotKeyReleased}};
     EventHandlerRef handler = NULL;
     if (InstallApplicationEventHandler(ecPressed, 2, types, NULL, &handler) != noErr) return NO;
     ecHandler = handler;
-    BOOL any = ecRegisterKeys(^EventHotKeyRef(ECShortcut key) { return ecReserveShortcut(key); });
+    BOOL any = ecRegisterKeys(ecReserveShortcut);
     if (!any) {
         ecDisable();
         return NO;
@@ -170,6 +194,8 @@ static BOOL ecEnable(void) {
 @property(strong) NSMenu *menu;
 @property BOOL chinese;
 @property(strong) NSMenuItem *queueCopy, *queuePaste, *queueCancel, *queueSeparator;
+@property(strong) NSMenuItem *recordSeparator;
+@property(weak) ECShortcutForm *shortcutForm;
 @property(strong) NSArray<NSMenuItem *> *shortcutHints;
 @property(strong) NSMenuItem *keysToggle, *quickToggle;
 @property(strong) NSMenuItem *returnToggle, *historyActions, *numberReturn, *doubleReturn;
@@ -178,7 +204,7 @@ static BOOL ecEnable(void) {
 
 @implementation EaClipStatus
 - (void)performItem:(NSMenuItem *)sender {
-    if (!ecSend) return;
+    if (!ecSend || (!ecCaptureEnabled && ecCaptureAction((UInt32)sender.tag))) return;
     ec_quick_interrupt();
     if (sender.tag >= ECQueueCopy && sender.tag <= ECQueueCancel) {
         if (!ecToken || (ecWorking && sender.tag != ECQueueCancel)) return;
@@ -192,9 +218,10 @@ static BOOL ecEnable(void) {
     for (int i = 0; i < ECKeyCount; ++i) {
         ECShortcut key = ecKeys[i];
         NSMenuItem *hint = self.shortcutHints[i];
+        hint.hidden = !ecCaptureEnabled && ecCaptureAction(key.action);
         NSString *name = ecShortcutName(key.action, self.chinese);
         NSString *chord = key.disabled ? (self.chinese ? @"已关闭" : @"Off") : ecChord(key);
-        NSString *suffix = ecHandler && !key.disabled && !key.registration ?
+        NSString *suffix = (ecHandler || ecClipboardConflict(ecKeys, key)) && !key.disabled && !key.registration ?
             (self.chinese ? @"（不可用）" : @" (unavailable)") : @"";
         hint.title = [NSString stringWithFormat:@"%@    %@%@", chord, name, suffix];
         if (key.action != ECResume) {
@@ -202,6 +229,15 @@ static BOOL ecEnable(void) {
             item.title = key.registration ? [NSString stringWithFormat:@"%@    %@", name, chord] : name;
         }
     }
+}
+- (void)renderCapture {
+    for (NSMenuItem *item in self.menu.itemArray) {
+        if (!ecCaptureAction((UInt32)item.tag)) continue;
+        item.hidden = !ecCaptureEnabled;
+        item.enabled = ecCaptureEnabled;
+    }
+    self.recordSeparator.hidden = !ecCaptureEnabled;
+    [self renderShortcuts];
 }
 - (void)renderQueue {
     for (NSMenuItem *item in @[_queueCopy,_queuePaste,_queueCancel,_queueSeparator])
@@ -215,6 +251,42 @@ static BOOL ecEnable(void) {
     self.item.button.title = ecToken ? [icon stringByAppendingFormat:@" %@",progress] : icon;
     self.item.button.imagePosition = self.item.button.image ? (ecToken ? NSImageLeft : NSImageOnly) : NSNoImage;
 }
+- (NSString *)shortcutFailuresForCaptureOnly:(BOOL)captureOnly {
+    NSMutableArray *busy = [NSMutableArray array];
+    for (int i = 0; i < ECKeyCount; ++i) {
+        ECShortcut key = ecKeys[i];
+        if (!ecShortcutWanted(key) || key.registration || (captureOnly && !ecCaptureAction(key.action))) continue;
+        const ECShortcut *owner = ecClipboardConflict(ecKeys, key);
+        if (owner) {
+            [busy addObject:[NSString stringWithFormat:self.chinese ?
+                @"%@  %@（已用于“%@”，请修改重复的快捷键）" :
+                @"%@  %@ (assigned to %@, change one of these shortcuts)",
+                ecChord(key), ecShortcutName(key.action, self.chinese), ecShortcutName(owner->action, self.chinese)]];
+            continue;
+        }
+        if (captureOnly && !ecHandler) continue;
+        [busy addObject:[NSString stringWithFormat:@"%@  %@", ecChord(key),
+                         ecShortcutName(key.action, self.chinese)]];
+    }
+    if (!busy.count) return nil;
+    NSString *note = ecHandler || captureOnly ?
+        (self.chinese ? @"以下快捷键不可用，其他可用快捷键不受影响。" :
+         @"These shortcuts are unavailable. Other available shortcuts are unaffected.") :
+        (self.chinese ? @"以下快捷键不可用，本次未启用全局快捷键。" :
+         @"These shortcuts are unavailable. No global shortcuts were enabled.");
+    return [NSString stringWithFormat:@"%@\n\n%@", note, [busy componentsJoinedByString:@"\n"]];
+}
+- (void)showShortcutMessage:(NSString *)message {
+    if (!message.length) return;
+#ifdef EACLIP_STATUS_SMOKE
+    ecSmokeAlert = message;
+#else
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = self.chinese ? @"全局快捷键" : @"Global Shortcuts";
+    alert.informativeText = message;
+    [alert runModal];
+#endif
+}
 - (void)toggleKeys:(NSMenuItem *)sender {
     (void)sender;
     if (ecEditingKeys) return;
@@ -223,32 +295,15 @@ static BOOL ecEnable(void) {
         ecDisable();
     } else {
         BOOL active = ecEnable();
-        NSMutableArray *busy = [NSMutableArray array];
-        for (int i = 0; i < ECKeyCount; ++i) {
-            if (ecKeys[i].disabled || ecKeys[i].registration) continue;
-            [busy addObject:[NSString stringWithFormat:@"%@  %@", ecChord(ecKeys[i]),
-                            ecShortcutName(ecKeys[i].action, self.chinese)]];
-        }
-        if (busy.count) {
-            NSString *note = active ?
-                (self.chinese ? @"以下快捷键可能已被占用，其余已启用。" :
-                 @"These shortcuts may be in use. The others are enabled.") :
-                (self.chinese ? @"以下快捷键不可用，本次未启用全局快捷键。" :
-                 @"These shortcuts are unavailable. No global shortcuts were enabled.");
-            message = [NSString stringWithFormat:@"%@\n\n%@", note, [busy componentsJoinedByString:@"\n"]];
-        } else if (!active) {
+        message = [self shortcutFailuresForCaptureOnly:NO];
+        if (!active && !message) {
             message = self.chinese ? @"请先在“自定义全局快捷键…”中勾选至少一项。" :
                 @"Select at least one action in Customize Global Shortcuts first.";
         }
     }
     [self renderShortcuts];
     [self renderQueue];
-    if (message) {
-        NSAlert *alert = [NSAlert new];
-        alert.messageText = self.chinese ? @"全局快捷键" : @"Global Shortcuts";
-        alert.informativeText = message;
-        [alert runModal];
-    }
+    [self showShortcutMessage:message];
 }
 - (void)customizeKeys:(NSMenuItem *)sender {
     (void)sender;
@@ -261,7 +316,9 @@ static BOOL ecEnable(void) {
         BOOL zh = self.chinese;
         NSAlert *alert = [NSAlert new];
         alert.messageText = zh ? @"自定义全局快捷键" : @"Customize Global Shortcuts";
-        alert.informativeText = ecHandler ?
+        alert.informativeText = !ecCaptureEnabled && ecHandler ?
+            (zh ? @"保存后立即生效。只更改剪贴板快捷键，截图和贴图键位会保留。" :
+                  @"Changes take effect when saved. Capture and pin shortcuts are preserved.") : ecHandler ?
             (zh ? @"保存后立即生效。下次启动仍需手动启用。全部取消勾选会关闭本次全局快捷键。" :
                   @"Changes take effect when saved. Enable again after relaunch. Unchecking all turns off global shortcuts for this session.") :
             (zh ? @"仅保存键位。勾选菜单栏的“本次启用全局快捷键”后才会检查系统占用并生效。" :
@@ -269,6 +326,7 @@ static BOOL ecEnable(void) {
         NSButton *save = [alert addButtonWithTitle:zh ? @"保存" : @"Save"];
         [alert addButtonWithTitle:zh ? @"取消" : @"Cancel"].keyEquivalent = @"\033";
         ECShortcutForm *form = [[ECShortcutForm alloc] initWithChinese:zh save:save];
+        self.shortcutForm = form;
         alert.accessoryView = form.view;
         if (@available(macOS 14.0, *)) [NSApp activate];
         else [NSApp activateIgnoringOtherApps:YES];
@@ -276,8 +334,7 @@ static BOOL ecEnable(void) {
             ECShortcut draft[ECKeyCount];
             [form read:draft];
             NSString *error = ecApplyShortcuts(draft, ecHandler != NULL, zh,
-                ^EventHotKeyRef(ECShortcut key) { return ecReserveShortcut(key); },
-                ^(EventHotKeyRef ref) { UnregisterEventHotKey(ref); },
+                ecReserveShortcut, ecReleaseShortcut,
                 ^BOOL(NSArray *rows) { return ecWriteShortcuts(rows); });
             if (error) {
                 form.feedback.textColor = NSColor.systemRedColor;
@@ -292,6 +349,7 @@ static BOOL ecEnable(void) {
             break;
         }
     } @finally {
+        self.shortcutForm = nil;
         ecEditingKeys = NO;
     }
 }
@@ -359,7 +417,7 @@ static BOOL ecEnable(void) {
     self.doubleReturn.toolTip = self.chinese ?
         @"上方显示目标应用时，单击选择历史记录，双击回贴。其他时候仍按列表复制方式操作。" :
         @"With a destination shown, click to select a history item and double-click to paste. Otherwise the usual copy setting applies.";
-    [self renderShortcuts];
+    [self renderCapture];
     [self renderQueue];
 }
 - (void)buildMenu {
@@ -386,7 +444,8 @@ static BOOL ecEnable(void) {
     [self entry:ECAnnotate action:run zh:@"标注剪贴板图片" en:@"Annotate Clipboard Image"];
     [self entry:ECManage action:run zh:@"管理贴图" en:@"Manage Pins"];
     [self entry:ECGallery action:run zh:@"本地图库" en:@"Local Gallery"];
-    [self.menu addItem:NSMenuItem.separatorItem];
+    self.recordSeparator = NSMenuItem.separatorItem;
+    [self.menu addItem:self.recordSeparator];
     [self entry:ECRecord action:run zh:@"录制屏幕…" en:@"Record Display…"];
     [self entry:ECStop action:run zh:@"停止录屏" en:@"Stop Recording"];
     [self.menu addItem:NSMenuItem.separatorItem];
@@ -453,7 +512,7 @@ bool eaclip_workspace_state(ECWorkspaceState *state) {
     }
     for (int i = 0; ecHandler && i < ECKeyCount; ++i) {
         ECShortcut key = ecKeys[i];
-        if (!key.registration || key.disabled) continue;
+        if (!key.registration || !ecShortcutWanted(key)) continue;
         char *label = key.action == ECResume ? state->clipboard : key.action == ECRegion ? state->capture : NULL;
         if (label && ![ecChord(key) getCString:label maxLength:32 encoding:NSUTF8StringEncoding]) label[0] = 0;
     }
@@ -501,6 +560,39 @@ void eaclip_macos_status_language(bool chinese) {
     if (!NSThread.isMainThread || !ecStatus || ecStatus.chinese == chinese) return;
     ecStatus.chinese = chinese;
     [ecStatus renderLanguage];
+}
+
+void eaclip_macos_status_capture(bool enabled) {
+    if (!NSThread.isMainThread || ecCaptureEnabled == enabled) return;
+    ecCaptureEnabled = enabled;
+    if (!ecStatus) return; // The first menu render uses the current setting.
+    static uint64_t revision;
+    uint64_t current = ++revision;
+    BOOL failed = NO;
+    for (int i = 0; i < ECKeyCount; ++i) {
+        ECShortcut *key = &ecKeys[i];
+        if (!ecCaptureAction(key->action)) continue;
+        if (!enabled) {
+            ecReleaseBinding(key);
+        } else if (ecShortcutWanted(*key) && !key->registration) {
+            if (ecHandler) ecAcquireBinding(key, ecKeys, ecReserveShortcut);
+            if (!key->registration && (ecHandler || ecClipboardConflict(ecKeys, *key))) failed = YES;
+        }
+    }
+    [ecStatus renderCapture];
+    [ecStatus.shortcutForm refreshCapture];
+    if (failed) {
+        // Never enter an AppKit modal loop while GPUI is updating settings.
+        void (^report)(void) = ^{
+            if (revision != current || !ecCaptureEnabled) return;
+            [ecStatus showShortcutMessage:[ecStatus shortcutFailuresForCaptureOnly:YES]];
+        };
+#ifdef EACLIP_STATUS_SMOKE
+        report();
+#else
+        dispatch_async(dispatch_get_main_queue(), report);
+#endif
+    }
 }
 
 bool eaclip_macos_queue_available(void) {
@@ -553,7 +645,7 @@ bool eaclip_macos_status_install(EaClipAction send, bool chinese) {
 #ifdef EACLIP_STATUS_SMOKE
 #include <stdio.h>
 // No system hotkeys, live clipboard, windows or Accessibility objects.
-static UInt32 sent, sends, captures, clears;
+static UInt32 sent, sends, captures, clears, interrupts;
 static uint64_t lastToken;
 static void receive(UInt32 action, uint64_t token, void *unused) {
     sent = action;
@@ -565,7 +657,7 @@ void ec_return_clear(void) { clears++; }
 bool ec_return_enable(bool enabled) { ec_return_clear(); return true; }
 void *eaclip_queue_snapshot(int32_t pid) { return NULL; }
 void eaclip_queue_release(void *snapshot) {}
-void ec_quick_interrupt(void) {}
+void ec_quick_interrupt(void) { interrupts++; }
 void ec_quick_copy(void) {}
 bool ec_quick_enable(bool enabled) { return false; }
 void ec_quick_queue_sync(uint64_t token, uint32_t next, uint32_t total, bool busy) {}
@@ -639,14 +731,16 @@ static int ecShortcutSmoke(void) {
     if (ecApplyShortcuts(draft, YES, YES, reserve, releaseKey, persist) ||
         requests != ECKeyCount + 1 || releases != 1 || saves != 2) return 33;
     EventHotKeyRef first = ecKeys[0].registration;
+    UInt32 firstID = ecKeys[0].eventID;
     draft[0].modifiers = ecDefaults[1].modifiers;
     draft[1].modifiers = ecDefaults[0].modifiers;
     if (ecApplyShortcuts(draft, YES, YES, reserve, releaseKey, persist) ||
         ecKeys[1].registration != first || requests != ECKeyCount + 1 ||
         releases != 1 || saves != 3) return 34;
-    if (ecDispatchChord(ecChordID(ecDefaults[0]), YES) != noErr || sent != ECFavorites) return 35;
+    if (ecDispatchChord(firstID, YES) != noErr || sent != ECFavorites) return 35;
     NSArray *unchanged = stored;
     EventHotKeyRef oldRegion = ecKeys[2].registration, oldPin = ecKeys[3].registration;
+    UInt32 oldPinID = ecKeys[3].eventID;
     draft[2].key = kVK_ANSI_K;
     draft[3].key = kVK_ANSI_G;
     blocked = YES;
@@ -662,8 +756,8 @@ static int ecShortcutSmoke(void) {
     draft[2].disabled = YES;
     if (ecApplyShortcuts(draft, YES, NO, reserve, releaseKey, persist) || releases != 6 ||
         saves != 4 || ecKeys[2].registration || !ecKeys[3].registration ||
-        ecDispatchChord(ecChordID(ecDefaults[3]), YES) != eventNotHandledErr ||
-        ecDispatchChord(ecChordID(draft[3]), YES) != noErr || sent != ECPin) return 38;
+        ecDispatchChord(oldPinID, YES) != eventNotHandledErr ||
+        ecDispatchChord(ecKeys[3].eventID, YES) != noErr || sent != ECPin) return 38;
     // Exercise the real menu without installing a system status item.
     EaClipStatus *status = ecStatus = [EaClipStatus new];
     ecHandler = (EventHandlerRef)&refs[0];
@@ -776,6 +870,204 @@ static int ecShortcutSmoke(void) {
     return 0;
 }
 
+static int ecCaptureToggleSmoke(void) {
+    // Use the exported setter, the offscreen menu and the real preference
+    // transaction. Only the Carbon calls, alert and preference store are fake.
+    static int refs[32];
+    __block int requests = 0, releases = 0, pinAttempts = 0;
+    __block BOOL blockPin = NO;
+    __block NSArray *profile = nil;
+    ecReserveShortcut = ^EventHotKeyRef(ECShortcut key) {
+        ++requests;
+        if (key.action == ECPin) {
+            ++pinAttempts;
+            if (blockPin) return NULL;
+        }
+        return key.eventID && requests < 30 ? (EventHotKeyRef)&refs[requests] : NULL;
+    };
+    ecReleaseShortcut = ^(EventHotKeyRef ref) { if (ref) ++releases; };
+    ECStoreKeys save = ^BOOL(NSArray *rows) { profile = rows; return YES; };
+    memcpy(ecKeys, ecDefaults, sizeof(ecKeys));
+    ecKeys[2].key = kVK_ANSI_K;
+    ecKeys[3].key = kVK_ANSI_G;
+    NSArray *original = ecEncodeShortcuts(ecKeys);
+    eaclip_macos_status_capture(false);
+    EaClipStatus *status = ecStatus = [EaClipStatus new];
+    [status buildMenu];
+    NSMenu *menu = status.menu;
+    if (![menu itemWithTag:ECRegion].hidden || !status.shortcutHints[3].hidden ||
+        !status.recordSeparator.hidden || [menu itemWithTag:ECWorkspace].hidden) return 62;
+    eaclip_macos_status_capture(true);
+    if (requests || releases || [menu itemWithTag:ECRegion].hidden || ecHandler) return 63;
+    eaclip_macos_status_capture(false);
+    ecHandler = (EventHandlerRef)&refs[0];
+    ecNext = (EventHotKeyRef)&refs[30];
+    ecDown = ecToken = 17;
+    ecHeldTarget = &refs[31];
+    status.returnToggle.state = status.numberReturn.state = status.quickToggle.state = NSControlStateValueOn;
+    if (!ecRegisterKeys(ecReserveShortcut) || requests != 3 ||
+        [status shortcutFailuresForCaptureOnly:NO] || ecKeys[2].registration || ecKeys[3].registration)
+        return 64;
+    EventHotKeyRef resume = ecKeys[0].registration, favorites = ecKeys[1].registration;
+    eaclip_macos_status_capture(true);
+    UInt32 oldRegion = ecKeys[2].eventID, oldPin = ecKeys[3].eventID;
+    if (requests != 5 || !oldRegion || !oldPin || ecSmokeAlert ||
+        ecDispatchChord(oldRegion, YES) != noErr || sent != ECRegion) return 65;
+    NSButton *saveButton = [NSButton new];
+    ECShortcutForm *form = [[ECShortcutForm alloc] initWithChinese:NO save:saveButton];
+    status.shortcutForm = form;
+    UInt32 calls = sends, captured = captures, cleared = clears, interrupted = interrupts;
+    eaclip_macos_status_capture(false);
+    eaclip_macos_status_capture(false);
+    eaclip_macos_status_language(true);
+    for (NSNumber *action in @[@(ECRegion), @(ECPin), @(ECAnnotate), @(ECManage), @(ECRecord),
+        @(ECStop), @(ECMultiscreen), @(ECGallery), @(ECQuickSave), @(ECSavePreferences),
+        @(ECCopyRegion), @(ECPinRegion), @(ECCopyRegionText)]) {
+        NSMenuItem *item = [menu itemWithTag:action.integerValue];
+        if (!item.hidden || item.enabled) return 66;
+        [status performItem:item];
+        ecOpen(action.unsignedIntValue);
+    }
+    ECWorkspaceState state;
+    if (requests != 5 || releases != 2 || sends != calls || captures != captured || clears != cleared ||
+        interrupts != interrupted || ecKeys[2].registration || ecKeys[3].registration ||
+        ecDispatchChord(oldPin, YES) != eventNotHandledErr ||
+        ecShortcutEvent(ECRegion, YES) != eventNotHandledErr ||
+        !eaclip_workspace_state(&state) || state.capture[0] || !state.clipboard[0] ||
+        state.flags != (ECWorkspaceKeys | ECWorkspaceQuick | ECWorkspaceReturn | ECWorkspaceNumbers) ||
+        ![ecEncodeShortcuts(ecKeys) isEqual:original]) return 67;
+    if (!form.boxes[2].hidden || !form.codes[3].hidden || !form.masks[2].hidden ||
+        form.boxes[4].hidden || status.shortcutHints[4].hidden || !status.shortcutHints[2].hidden ||
+        status.queuePaste.hidden || ![[menu itemWithTag:ECSearch].title containsString:@"搜索"]) return 68;
+    ECShortcut draft[ECKeyCount];
+    [form reset:nil];
+    [form read:draft];
+    if (![ecEncodeShortcuts(draft) isEqual:original]) return 69;
+    [form.codes[4] selectItemWithTag:kVK_ANSI_V];
+    [form changed:nil];
+    if (saveButton.enabled) return 70; // Reject two active clipboard commands sharing a key.
+    [form.codes[4] selectItemWithTag:kVK_ANSI_C];
+    [form changed:nil];
+    [form read:draft];
+    if (!saveButton.enabled || ecApplyShortcuts(draft, YES, NO, ecReserveShortcut, ecReleaseShortcut, save) ||
+        requests != 6 || releases != 3 || ![profile isEqual:ecEncodeShortcuts(ecKeys)] ||
+        ecKeys[2].registration || ecKeys[3].registration || ecKeys[4].key != kVK_ANSI_C) return 71;
+    EventHotKeyRef search = ecKeys[4].registration;
+    blockPin = YES;
+    eaclip_macos_status_capture(true);
+    eaclip_macos_status_capture(true);
+    if (requests != 8 || releases != 3 || !ecKeys[2].registration || ecKeys[3].registration ||
+        ![ecSmokeAlert containsString:@"⌥⌘G"] || ![ecSmokeAlert containsString:@"贴出剪贴板内容"] ||
+        ![status.shortcutHints[3].title containsString:@"不可用"] || status.shortcutHints[3].hidden ||
+        !eaclip_workspace_state(&state) || !state.capture[0] || form.boxes[2].hidden ||
+        [menu itemWithTag:ECRecord].hidden || status.recordSeparator.hidden) return 72;
+    blockPin = NO;
+    ecSmokeAlert = nil;
+    eaclip_macos_status_capture(false);
+    eaclip_macos_status_capture(true);
+    if (requests != 10 || releases != 4 || pinAttempts != 3 || ecSmokeAlert ||
+        ecDispatchChord(oldRegion, YES) != eventNotHandledErr ||
+        ecDispatchChord(oldPin, YES) != eventNotHandledErr || sends != calls ||
+        ecKeys[0].registration != resume || ecKeys[1].registration != favorites ||
+        ecKeys[4].registration != search || ecDown != 17 || ecToken != 17 ||
+        ecHeldTarget != &refs[31] || ecNext != (EventHotKeyRef)&refs[30] ||
+        ecHandler != (EventHandlerRef)&refs[0] || clears != cleared ||
+        ![profile isEqual:ecEncodeShortcuts(ecKeys)]) return 73;
+    for (int i = 0; i < ECKeyCount; ++i) {
+        if (ecDispatchChord(ecKeys[i].eventID, YES) != noErr || sent != ecKeys[i].action) return 74;
+    }
+    form.boxes[3].state = NSControlStateValueOff;
+    [form read:draft];
+    if (ecApplyShortcuts(draft, YES, NO, ecReserveShortcut, ecReleaseShortcut, save)) return 75;
+    eaclip_macos_status_capture(false);
+    eaclip_macos_status_capture(true);
+    if (requests != 11 || releases != 6 || pinAttempts != 3 || ecKeys[3].registration ||
+        !ecKeys[3].disabled || ecSmokeAlert || ![profile isEqual:ecEncodeShortcuts(ecKeys)]) return 76;
+    ecToken = ecDown = 0;
+    ecHeldTarget = NULL;
+    ecHandler = NULL;
+    ecNext = NULL;
+    ecStatus = nil;
+    ecReserveShortcut = nil;
+    ecReleaseShortcut = nil;
+    puts("Capture toggle preserved clipboard shortcuts and rejected stale Mac actions.");
+    return 0;
+}
+
+static int ecCaptureConflictSmoke(void) {
+    static int refs[16];
+    __block int requests = 0, releases = 0, captureRequests = 0;
+    __block NSArray *profile = nil;
+    ecReserveShortcut = ^EventHotKeyRef(ECShortcut key) {
+        if (ecCaptureAction(key.action)) ++captureRequests;
+        return ++requests < 16 ? (EventHotKeyRef)&refs[requests] : NULL;
+    };
+    ecReleaseShortcut = ^(EventHotKeyRef ref) { if (ref) ++releases; };
+    ECStoreKeys save = ^BOOL(NSArray *rows) { profile = rows; return YES; };
+    eaclip_macos_status_capture(false);
+    memcpy(ecKeys, ecDefaults, sizeof(ecKeys));
+    ecHandler = (EventHandlerRef)&refs[0];
+    if (!ecRegisterKeys(ecReserveShortcut) || requests != 3) return 77;
+    EaClipStatus *status = ecStatus = [EaClipStatus new];
+    [status buildMenu];
+    NSButton *saveButton = [NSButton new];
+    ECShortcutForm *form = [[ECShortcutForm alloc] initWithChinese:NO save:saveButton];
+    status.shortcutForm = form;
+    // Resume precedes Pin in the saved profile, Search follows Region.
+    // Neither choice may be erased when it takes a released capture shortcut.
+    [form.codes[0] selectItemWithTag:kVK_ANSI_P];
+    [form.codes[4] selectItemWithTag:kVK_ANSI_S];
+    [form changed:nil];
+    ECShortcut draft[ECKeyCount], decoded[ECKeyCount];
+    [form read:draft];
+    if (!saveButton.enabled || ecApplyShortcuts(draft, YES, NO, ecReserveShortcut, ecReleaseShortcut, save) ||
+        requests != 5 || releases != 2 || captureRequests || !ecDecodeShortcuts(profile, decoded) ||
+        decoded[0].key != kVK_ANSI_P || decoded[3].key != kVK_ANSI_P ||
+        decoded[4].key != kVK_ANSI_S || decoded[2].key != kVK_ANSI_S) return 78;
+    decoded[2].key = decoded[3].key;
+    if (ecDecodeShortcuts(ecEncodeShortcuts(decoded), decoded)) return 79;
+    memcpy(decoded, draft, sizeof(decoded));
+    decoded[0].key = decoded[4].key;
+    if (ecDecodeShortcuts(ecEncodeShortcuts(decoded), decoded)) return 80;
+    eaclip_macos_status_capture(true);
+    if (saveButton.enabled || form.boxes[2].hidden || ![form.feedback.stringValue containsString:@"⌥⌘P"] ||
+        !ecApplyShortcuts(draft, YES, NO, ecReserveShortcut, ecReleaseShortcut, save) ||
+        ![ecSmokeAlert containsString:@"Search"] || ![ecSmokeAlert containsString:@"Clipboard (last tab)"] ||
+        ![status.shortcutHints[2].title containsString:@"unavailable"] ||
+        ![status.shortcutHints[3].title containsString:@"unavailable"] ||
+        requests != 5 || releases != 2 || captureRequests ||
+        ecDispatchChord(ecKeys[4].eventID, YES) != noErr || sent != ECSearch ||
+        ecDispatchChord(ecKeys[0].eventID, YES) != noErr || sent != ECResume) return 81;
+    // Simulate a restart with capture already on and no session permission.
+    for (int i = 0; i < ECKeyCount; ++i) ecReleaseBinding(&ecKeys[i]);
+    ecHandler = NULL;
+    ecSmokeAlert = nil;
+    if (!ecDecodeShortcuts(profile, ecKeys)) return 82;
+    status = ecStatus = [EaClipStatus new];
+    [status buildMenu];
+    if (requests != 5 || releases != 5 || ![status.shortcutHints[2].title containsString:@"unavailable"])
+        return 83;
+    ecHandler = (EventHandlerRef)&refs[0];
+    if (!ecRegisterKeys(ecReserveShortcut) || requests != 8 || captureRequests ||
+        ecKeys[2].registration || ecKeys[3].registration ||
+        ![[status shortcutFailuresForCaptureOnly:NO] containsString:@"Search"] ||
+        ecDispatchChord(ecKeys[4].eventID, YES) != noErr || sent != ECSearch) return 84;
+    // Resolve one collision by editing capture, the other by moving Resume.
+    draft[2].key = kVK_ANSI_K;
+    draft[0].key = kVK_ANSI_V;
+    if (ecApplyShortcuts(draft, YES, NO, ecReserveShortcut, ecReleaseShortcut, save) ||
+        requests != 10 || captureRequests != 1 || releases != 5 || [status shortcutFailuresForCaptureOnly:NO] ||
+        ecDispatchChord(ecKeys[2].eventID, YES) != noErr || sent != ECRegion ||
+        ecDispatchChord(ecKeys[3].eventID, YES) != noErr || sent != ECPin) return 85;
+    for (int i = 0; i < ECKeyCount; ++i) ecReleaseBinding(&ecKeys[i]);
+    ecHandler = NULL;
+    ecStatus = nil;
+    ecReserveShortcut = nil;
+    ecReleaseShortcut = nil;
+    puts("Clipboard shortcuts took priority over saved capture conflicts after restart.");
+    return 0;
+}
+
 int main(void) {
     @autoreleasepool {
         memcpy(ecKeys, ecDefaults, sizeof(ecKeys));
@@ -807,6 +1099,10 @@ int main(void) {
         if (sends != 7 || clears != 3 || captures != 4) return 13;
         if (ecShortcutEvent(ECQuit, YES) != eventNotHandledErr || sends != 7) return 14;
         int result = ecShortcutSmoke();
+        if (result) return result;
+        result = ecCaptureToggleSmoke();
+        if (result) return result;
+        result = ecCaptureConflictSmoke();
         if (result) return result;
         puts("History and Favorites passed independent shortcut and target checks.");
         puts("Shortcut editor, preferences, conflict rollback and dispatch passed.");

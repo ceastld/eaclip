@@ -115,7 +115,7 @@ pub(crate) fn favorite_hover_plan(item: &FavorItemDto) -> crate::hover::RowHover
 pub enum FavoritesEvent {
     Edit(String),
     #[cfg(all(target_os = "macos", feature = "fusion"))]
-    MacImageOrPin(rustshot::macos_pin::ItemAction),
+    MacImageOrPin(rustshot::macos_pin::ItemAction, u64),
     RecognizeImage(String, cliphost_core::host::NativeClipboardActionRequest),
     /// Empty means the existing home panel; a folder id navigates that panel.
     OpenPanel(String),

@@ -15,6 +15,7 @@ struct Display {
     english: bool,
     copy: bool,
     image: bool,
+    annotate: bool,
     pinnable: bool,
     masked: bool,
 }
@@ -71,6 +72,7 @@ impl Display {
                 .clamp(1000, 60000),
             copy: false,
             image: false,
+            annotate: false,
             pinnable: false,
             masked: false,
         })
@@ -101,7 +103,8 @@ impl Display {
             duration_ms: 3200,
             english: is_english(),
             copy: true,
-            image: !masked && image && tools,
+            image: !masked && image,
+            annotate: !masked && image && tools,
             pinnable: !masked && pinnable && tools,
             masked,
         }
@@ -119,6 +122,10 @@ enum Action {
 }
 
 impl Action {
+    fn needs_capture(self) -> bool {
+        matches!(self, Self::PinText | Self::PinImage | Self::Annotate)
+    }
+
     fn success(self) -> &'static str {
         match self {
             Self::Copy => tr("已复制", "Copied"),
@@ -140,6 +147,7 @@ enum State {
 struct Controls {
     state: State,
     image: bool,
+    annotate: bool,
     pin: bool,
 }
 
@@ -148,6 +156,7 @@ impl Controls {
         display.copy.then_some(Self {
             state: State::Ready,
             image: display.image,
+            annotate: display.annotate,
             pin: display.pinnable,
         })
     }
@@ -161,7 +170,7 @@ impl Controls {
             2 => Action::Favorite,
             3 if self.pin && self.image => Action::PinImage,
             3 if self.pin => Action::PinText,
-            4 if self.image => Action::Annotate,
+            4 if self.annotate => Action::Annotate,
             5 => Action::History,
             _ => return None,
         };
@@ -178,6 +187,8 @@ impl Controls {
     }
 }
 
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+pub(crate) use native::capture_feature_changed;
 #[cfg(target_os = "macos")]
 pub use native::install;
 #[cfg(target_os = "macos")]
@@ -199,6 +210,8 @@ mod native {
             event: extern "C" fn(u64, u32),
         ) -> bool;
         fn ec_notice_preview(token: u64, bytes: *const u8, len: usize);
+        #[cfg(feature = "fusion")]
+        fn ec_notice_hide_capture(token: u64);
         fn ec_notice_result(token: u64, success: bool, bytes: *const u8, len: usize);
         fn ec_notice_close(token: u64);
         fn ec_notice_close_all();
@@ -207,11 +220,13 @@ mod native {
     struct Card {
         notice: Arc<MacCopyNotice>,
         controls: Controls,
+        capture_epoch: u64,
     }
     struct Request {
         token: u64,
         action: Action,
         version: Option<i64>,
+        capture_epoch: u64,
     }
     struct Stack {
         cards: HashMap<u64, Card>,
@@ -248,6 +263,39 @@ mod native {
         unsafe { ec_notice_close(token) };
     }
 
+    #[cfg(feature = "fusion")]
+    use crate::macos_capture_feature::current as capture_current;
+    #[cfg(not(feature = "fusion"))]
+    fn capture_current(_: u64) -> bool {
+        false
+    }
+
+    // A notice owns its original ticket for life. Never add tools to an old
+    // notice when the feature comes back, or cancel unrelated copy/star jobs.
+    #[cfg(feature = "fusion")]
+    pub(crate) fn capture_feature_changed() {
+        let stale = with_stack(|stack| {
+            let mut stale = Vec::new();
+            for (&token, card) in &mut stack.cards {
+                let tools = &mut card.controls;
+                if (tools.pin || tools.annotate) && !capture_current(card.capture_epoch) {
+                    tools.pin = false;
+                    tools.annotate = false;
+                    let busy = matches!(tools.state, State::Busy(action) if action.needs_capture());
+                    stale.push((token, busy));
+                }
+            }
+            stale
+        });
+        for (token, busy) in stale.unwrap_or_default() {
+            if busy {
+                close(token);
+            } else {
+                unsafe { ec_notice_hide_capture(token) };
+            }
+        }
+    }
+
     // AppKit can synchronously close an old card while presenting a new one.
     // Never call back into it or borrow GPUI while mutably borrowing the map.
     extern "C" fn event(token: u64, command: u32) {
@@ -259,11 +307,16 @@ mod native {
             if stack.exiting {
                 return None;
             }
-            let action = stack.cards.get_mut(&token)?.controls.begin(command)?;
-            Some((stack.actions.clone(), action))
+            let card = stack.cards.get_mut(&token)?;
+            let action = card.controls.begin(command)?;
+            Some((stack.actions.clone(), action, card.capture_epoch))
         })
         .flatten();
-        if let Some((sender, action)) = request {
+        if let Some((sender, action, capture_epoch)) = request {
+            if action.needs_capture() && !capture_current(capture_epoch) {
+                close(token);
+                return;
+            }
             // Bind event-time changeCount before a busy worker could stall.
             let version = if action == Action::Copy {
                 HostState::macos_quick_version()
@@ -275,6 +328,7 @@ mod native {
                     token,
                     action,
                     version,
+                    capture_epoch,
                 })
                 .is_err()
             {
@@ -354,6 +408,10 @@ mod native {
             notice.cancel();
             return;
         }
+        #[cfg(feature = "fusion")]
+        let capture_epoch = crate::macos_capture_feature::epoch();
+        #[cfg(not(feature = "fusion"))]
+        let capture_epoch = 0;
         let display = Display::saved(
             &notice.title,
             &notice.summary,
@@ -361,7 +419,7 @@ mod native {
             notice.image,
             notice.pinnable,
             notice.masked,
-            cfg!(feature = "fusion"),
+            capture_current(capture_epoch),
         );
         let Some(controls) = Controls::for_display(&display) else {
             return;
@@ -373,6 +431,7 @@ mod native {
                 Card {
                     notice: Arc::new(notice),
                     controls,
+                    capture_epoch,
                 },
             );
         });
@@ -447,6 +506,7 @@ mod native {
             token,
             action,
             version,
+            capture_epoch,
         } = request;
         let Some(notice) = current(host, token) else {
             return;
@@ -460,9 +520,18 @@ mod native {
         let worker = host.clone();
         let result = cx
             .background_executor()
-            .spawn(async move { execute(&worker, &notice, action, version) })
+            .spawn(async move {
+                if action.needs_capture() && !capture_current(capture_epoch) {
+                    return Ok(Output::Done);
+                }
+                execute(&worker, &notice, action, version)
+            })
             .await;
         if current(host, token).is_none() {
+            return;
+        }
+        if action.needs_capture() && !capture_current(capture_epoch) {
+            close(token);
             return;
         }
         let result = result.and_then(|out| display_result(action, out));
@@ -552,6 +621,30 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn macos_capture_feature_notice_keeps_thumbnail_without_pin_or_annotate() {
+        let image = Display::saved("图片", "摘要", "top-right", true, true, false, false);
+        let model = serde_json::to_value(&image).unwrap();
+        assert_eq!(model["image"], true);
+        assert_eq!(model["annotate"], false);
+        assert_eq!(model["pinnable"], false);
+        let mut controls = Controls::for_display(&image).unwrap();
+        assert_eq!(controls.begin(3), None);
+        assert_eq!(controls.begin(4), None);
+        for (command, action) in [
+            (1, Action::Copy),
+            (2, Action::Favorite),
+            (5, Action::History),
+        ] {
+            assert!(!action.needs_capture());
+            assert_eq!(controls.begin(command), Some(action));
+            assert!(controls.finish(action, false));
+        }
+        for action in [Action::PinText, Action::PinImage, Action::Annotate] {
+            assert!(action.needs_capture());
+        }
+    }
+
+    #[test]
     fn macos_notice_mask_and_status_never_expose_a_record_or_hidden_tools() {
         let sensitive = "private.field/secret";
         let notification = Display::saved(sensitive, sensitive, "TopRight", true, true, true, true);
@@ -559,7 +652,7 @@ mod tests {
         assert!(!payload.to_string().contains(sensitive));
         assert_eq!(payload["placement"], "top-right");
         assert_eq!(payload["durationMs"], 3200);
-        for flag in ["image", "pinnable"] {
+        for flag in ["image", "annotate", "pinnable"] {
             assert_eq!(payload[flag], false);
         }
         let mut buttons = Controls::for_display(&notification).unwrap();

@@ -24,7 +24,7 @@ typedef NS_ENUM(NSInteger, ECWheelTarget) {
 @property(nonatomic) ECQuickPanelEvent callback;
 @property(nonatomic, copy) NSArray<NSDictionary *> *items;
 @property(nonatomic) BOOL english, paste, canArm, canDelete, closeHovered;
-@property(nonatomic) BOOL pinHovered;
+@property(nonatomic) BOOL pinHovered, allowPin;
 @property(nonatomic) BOOL linkPainted, imagePainted, staleAction;
 @property(nonatomic) NSInteger selected, first, visibleRows, pressed;
 @property(nonatomic) NSPoint hoverAnchor;
@@ -100,6 +100,7 @@ static NSDictionary *readModel(const uint8_t *json, size_t len) {
         !isfinite(selected.doubleValue) || selected.doubleValue < 0 ||
         selected.doubleValue >= items.count || floor(selected.doubleValue) != selected.doubleValue ||
         (model[@"canArm"] && !isFlag(model[@"canArm"])) ||
+        (model[@"canPin"] && !isFlag(model[@"canPin"])) ||
         (model[@"canDelete"] && !isFlag(model[@"canDelete"]))) return nil;
     NSArray *types = @[@"text", @"html", @"image", @"link", @"file", @"masked", @"queue"];
     for (NSDictionary *item in items) {
@@ -394,7 +395,7 @@ static NSString *kindSymbol(NSString *type) {
         [_items[_selected][@"kind"] isEqual:@"image"];
 }
 - (BOOL)canPin {
-    return _preview && !_animatedSource && !_unavailable && self.imageRow;
+    return _allowPin && _preview && !_animatedSource && !_unavailable && self.imageRow;
 }
 
 - (void)clearImage {
@@ -601,10 +602,11 @@ static NSString *kindSymbol(NSString *type) {
 }
 - (void)pressAt:(NSPoint)point {
     if (NSPointInRect(point, self.pinRect) &&
-        (_staleAction || (self.imageRow && !_imagePainted))) {
+        (_staleAction || (self.imageRow && (!_imagePainted || !_allowPin)))) {
         // Pin and Open share this slot. A click on an old button, or before
         // the matching image and button are painted, must consume the gesture
-        // now so that a later Option-up cannot turn it into a paste.
+        // now so that a later Option-up cannot turn it into a paste. Reserve
+        // the slot even after the tool was removed by a preference change.
         _pressed = noHit;
         [self emit:ECQuickPanelCancel];
         return;
@@ -909,6 +911,19 @@ static NSString *kindSymbol(NSString *type) {
 }
 @end
 
+void ec_quick_panel_disable_pin(uint64_t session) {
+    if (!NSThread.isMainThread) return;
+    ECQuickSurface *view = surface();
+    if (!view.allowPin || (session && view.session != session)) return;
+    if (view.canPin) {
+        // Consume any click on the old button until the title is repainted.
+        view.staleAction = YES;
+        view.pinHovered = NO;
+        view.needsDisplay = YES;
+    }
+    view.allowPin = NO;
+}
+
 // Rust supplies a reduced, static PNG, never a filename. Recheck size and
 // image type here before asking ImageIO to materialize any pixels.
 static CGImageRef decodePreview(NSData *data) CF_RETURNS_RETAINED;
@@ -1166,6 +1181,7 @@ bool ec_quick_panel_show(uint64_t session, const uint8_t *json, size_t len,
         view.paste = paste;
         view.canArm = paste && [model[@"canArm"] boolValue];
         view.canDelete = paste && [model[@"canDelete"] boolValue];
+        view.allowPin = [model[@"canPin"] boolValue];
         view.visibleRows = rows;
         view.first = first;
         view.selected = selected;
@@ -1342,9 +1358,21 @@ static int checkPinPaintGate(void) {
     static const uint8_t red[] = {0,0,255,255}, blue[] = {255,0,0,255};
     static char owner;
     const ECQuickGifFrame frames[] = {{red,sizeof(red),60}, {blue,sizeof(blue),120}};
+    NSData *disabled = [NSJSONSerialization dataWithJSONObject:@{
+        @"selected":@0, @"canPin":@NO,
+        @"items":@[@{@"kind":@"image", @"title":@"", @"pinned":@YES, @"preview":@""}]
+    } options:0 error:NULL];
     for (int mode=0; mode<2; ++mode) {
-        for (int scenario=0; scenario<6; ++scenario) @autoreleasepool {
-            uint64_t session = 80 + 6*mode + scenario;
+        uint64_t disabledSession = 96 + mode;
+        CHECK(ec_quick_panel_show(disabledSession,disabled.bytes,disabled.length,false,mode != 0,fixtureEvent));
+        ec_quick_panel_gif(disabledSession,0,1,1,frames,1,1,&owner,retainFixtureGif,releaseFixtureGif);
+        ECQuickSurface *preview = surface();
+        CHECK(preview.preview && !preview.canPin && paintFixture(preview,NSAppearanceNameAqua));
+        CHECK(preview.imagePainted && [preview hit:fixturePoint(preview.pinRect)] == noHit);
+        [preview pressAt:fixturePoint(preview.pinRect)];
+        CHECK(!activePanel && testSession == disabledSession && testAction == ECQuickPanelCancel);
+        for (int scenario=0; scenario<7; ++scenario) @autoreleasepool {
+            uint64_t session = 80 + 7*mode + scenario;
             uint32_t calls = testCount;
             CHECK(ec_quick_panel_show(session,testModel.bytes,testModel.length,false,mode != 0,fixtureEvent));
             CHECK(ec_quick_panel_select(session,1));
@@ -1376,6 +1404,11 @@ static int checkPinPaintGate(void) {
                 } else if (scenario == 4) {
                     // Same row, different result. Its old button is stale.
                     ec_quick_panel_gif(session,1,1,1,frames,1,1,&owner,retainFixtureGif,releaseFixtureGif);
+                } else if (scenario == 6) {
+                    ec_quick_panel_disable_pin(session + 1);
+                    CHECK(view.canPin);
+                    ec_quick_panel_disable_pin(mode == 0 ? 0 : session);
+                    CHECK(!view.canPin && view.preview && view.staleAction);
                 }
             }
             CHECK([view hit:point] == (scenario == 5 ? pinHit : noHit));
@@ -1589,7 +1622,8 @@ int main(void) {
         items[1] = @{@"kind":@"image", @"title":@"", @"pinned":@NO, @"preview":@""};
         items[2] = @{@"kind":@"masked", @"title":@"", @"pinned":@YES, @"preview":@""};
         items[3] = @{@"kind":@"html", @"title":@"甲🦀", @"pinned":@NO, @"preview":@"甲🦀\n二\nBlue"};
-        NSDictionary *model = @{@"selected":@2, @"items":items, @"canArm":@YES, @"canDelete":@YES};
+        NSDictionary *model = @{@"selected":@2, @"items":items, @"canArm":@YES, @"canDelete":@YES,
+                                 @"canPin":@YES};
         testModel = [NSJSONSerialization dataWithJSONObject:model options:0 error:NULL];
         NSData *invalid = [NSJSONSerialization dataWithJSONObject:@{@"selected":@15, @"items":items}
                                                           options:0 error:NULL];

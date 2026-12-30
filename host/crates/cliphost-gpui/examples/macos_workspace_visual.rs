@@ -16,25 +16,30 @@ fn main() -> anyhow::Result<()> {
         AppPaths, AppStore, ClipRecord, HostState,
     };
     use cliphost_gpui::{
+        macos_capture_feature as capture,
         preview::{DesignTokens, TOKENS_JSON},
         settings::SettingsWindow,
         DesignAssets,
     };
     use gpui::{Application, Timer};
     use serde_json::json;
-    use std::{env, fs, path::Path, sync::Arc, time::Duration};
+    use std::{cell::Cell, env, fs, path::Path, rc::Rc, sync::Arc, time::Duration};
 
     let args: Vec<_> = env::args().skip(1).collect();
     ensure!(
         env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
             && env::var("EACLIP_MAC_WORKSPACE_VISUAL").as_deref() == Ok("1")
             && args.len() == 3
-            && args[0] == "--workspace-fixture"
+            && matches!(
+                args[0].as_str(),
+                "--workspace-fixture" | "--clipboard-only-fixture"
+            )
             && matches!(args[1].as_str(), "light" | "dark")
             && uuid::Uuid::parse_str(&args[2])?.to_string() == args[2],
         "Use scripts/macos_demo/history.swift on a Mac CI runner."
     );
     let dark = args[1] == "dark";
+    let clipboard_only = args[0] == "--clipboard-only-fixture";
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(3)
@@ -59,6 +64,12 @@ fn main() -> anyhow::Result<()> {
     cliphost_gpui::macos_language::sync_capture();
     let paths = AppPaths::from_data_root(root);
     fs::create_dir(&paths.configs)?;
+    if clipboard_only {
+        fs::write(
+            paths.configs.join("FeatureSettings.json"),
+            br#"{"CaptureEnabled":false}"#,
+        )?;
+    }
     let config = GlobalAppConfig {
         ui_theme_mode: args[1].clone(),
         ui_language: "zh-CN".into(),
@@ -84,11 +95,25 @@ fn main() -> anyhow::Result<()> {
             && host.main_host_state_dto()["verbRpcListenerReady"] == false
             && host.alinko().is_none()
             && host.ui_language() == LanguageMode::Chinese
-            && host.capture_enabled()
     };
-    ensure!(isolated(&host), "Unexpected workspace host state");
+    ensure!(
+        isolated(&host) && host.capture_enabled() != clipboard_only,
+        "Unexpected workspace host state"
+    );
     let tokens = DesignTokens::from_json(TOKENS_JSON).map_err(anyhow::Error::msg)?;
     Application::new().with_assets(DesignAssets).run(move |cx| {
+        let pending = Rc::new(Cell::new(false));
+        // Use the production switch and profile writer, but never install
+        // menus, register shortcuts or touch a system pasteboard in this fixture.
+        capture::install(
+            &host,
+            pending.clone(),
+            |host, _| {
+                assert_eq!(capture::enabled(), host.capture_enabled());
+            },
+            cx,
+        );
+        assert_eq!(capture::enabled(), !clipboard_only);
         let mut handle = None;
         SettingsWindow::show(
             &mut handle,
@@ -101,6 +126,20 @@ fn main() -> anyhow::Result<()> {
         .expect("Create the isolated production workspace");
         let handle = handle.expect("Missing workspace handle");
         cx.spawn(async move |cx| {
+            if clipboard_only {
+                capture::set_enabled(host.clone(), true, cx)
+                    .await
+                    .expect("Enable capture");
+                let active = capture::epoch();
+                pending.set(true);
+                assert!(capture::set_enabled(host.clone(), false, cx).await.is_err());
+                assert!(capture::current(active) && host.capture_enabled());
+                pending.set(false);
+                capture::set_enabled(host.clone(), false, cx)
+                    .await
+                    .expect("Disable capture");
+                assert!(!capture::current(active) && !host.capture_enabled());
+            }
             Timer::after(Duration::from_millis(1600)).await;
             let ready = handle
                 .update(cx, |view, window, cx| {
@@ -111,6 +150,7 @@ fn main() -> anyhow::Result<()> {
                         "session": args[2], "pid": std::process::id(),
                         "language": i18n::displayed_language().wire_name(), "theme": args[1],
                         "isolated": isolated(&host),
+                        "capture": host.capture_enabled(),
                         "active": info["activeCategory"],
                         "home": info["homePageRetained"],
                         "pages": info["sidebarPages"],

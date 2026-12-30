@@ -42,7 +42,11 @@ workspace_actions! {
 /// process, so the workspace can stay in place even if the user cancels.
 pub fn invoke(id: &str, cx: &mut App) -> Result<(), &'static str> {
     let action = resolve(id).ok_or_else(|| tr("不支持此操作。", "Unsupported action."))?;
-    if !cx.is_action_available(action) {
+    let generation = crate::macos_capture_feature::epoch();
+    let needs_capture = !action.partial_eq(&QuickCopy);
+    if !cx.is_action_available(action)
+        || (needs_capture && !crate::macos_capture_feature::current(generation))
+    {
         return Err(tr(
             "当前会话无法使用此操作。",
             "This action is unavailable in this session.",
@@ -50,7 +54,11 @@ pub fn invoke(id: &str, cx: &mut App) -> Result<(), &'static str> {
     }
     // dispatch_action borrows the active window. Return the current click's
     // window to GPUI before dispatching or the action would be dropped.
-    cx.defer(move |cx| cx.dispatch_action(action));
+    cx.defer(move |cx| {
+        if !needs_capture || crate::macos_capture_feature::current(generation) {
+            cx.dispatch_action(action);
+        }
+    });
     Ok(())
 }
 

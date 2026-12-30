@@ -155,6 +155,24 @@ fn menu_actions(rows: &[(&str, bool)], favorite: bool) -> Vec<ItemAction> {
     actions
 }
 
+fn needs_capture(action: ItemAction) -> bool {
+    use ItemAction::*;
+    matches!(
+        action,
+        Pin | PinImages
+            | Annotate
+            | Adjust
+            | Measure
+            | Barcode
+            | Table
+            | SplitImage
+            | ExportPdf
+            | ExportBatch
+            | Compare
+            | Compose
+    )
+}
+
 fn offer_device_share(actions: &mut Vec<ItemAction>, favorite: bool, count: usize) {
     if !favorite && (1..=100).contains(&count) && actions.contains(&ItemAction::Copy) {
         actions.push(ItemAction::SendToDevice);
@@ -789,11 +807,7 @@ impl ClipboardPreview {
         if tools_owner.is_none() {
             actions.retain(|action| *action != ItemAction::TextTools);
         }
-        let submenu = if item.images {
-            image_menu_layout(&mut actions, &self.configuration)
-        } else {
-            Vec::new()
-        };
+        let capture_epoch = crate::macos_capture_feature::epoch();
         let owner = self.window;
         cx.spawn(async move |this, cx| {
             let mut prepared = None;
@@ -825,11 +839,23 @@ impl ClipboardPreview {
                     actions.push(ItemAction::SplitLines);
                 }
             }
+            // Keep the selection identity independent of tool visibility. Apply
+            // the switch before placing commands in either menu level.
+            if !crate::macos_capture_feature::current(capture_epoch) {
+                actions.retain(|action| !needs_capture(*action));
+            }
+            let mut submenu = Vec::new();
             if !host.native_context_menu_is_current(lease)
                 || !host.is_native_clipboard_action_current(&request)
                 || !this
                     .update(cx, |this, cx| {
-                        this.macos_selection(cx).as_ref() == Some(&item)
+                        if this.macos_selection(cx).as_ref() != Some(&item) {
+                            return false;
+                        }
+                        if item.images {
+                            submenu = image_menu_layout(&mut actions, &this.configuration);
+                        }
+                        true
                     })
                     .unwrap_or(false)
             {
@@ -938,6 +964,9 @@ impl ClipboardPreview {
                 let Some(action) = choice else {
                     return;
                 };
+                if needs_capture(action) && !crate::macos_capture_feature::current(capture_epoch) {
+                    return;
+                }
                 match action {
                     ItemAction::PasteTo
                     | ItemAction::PastePlainTo
@@ -983,7 +1012,7 @@ impl ClipboardPreview {
                     | ItemAction::PreviewText
                     | ItemAction::PreviewImage => {
                         if let Some(Err(error)) =
-                            preview.map(|source| source.and_then(|v| v.open()))
+                            preview.map(|source| source.and_then(|v| v.open(capture_epoch)))
                         {
                             this.show_notice(error, cx);
                         }
@@ -1022,8 +1051,6 @@ impl ClipboardPreview {
                             host.copy_macos_gif_native(&item.id, item.favorite, &request)
                         });
                     }
-                    ItemAction::Pin | ItemAction::PinImages => this.macos_edit_selected(true, cx),
-                    ItemAction::Annotate => this.macos_edit_selected(false, cx),
                     ItemAction::Recognize => {
                         if this.image_ocr_pending.is_some() {
                             return;
@@ -1065,7 +1092,10 @@ impl ClipboardPreview {
                     ItemAction::ImageMenuSettings => {
                         this.open_settings_route(crate::settings::IMAGE_MENU_ROUTE, cx)
                     }
-                    ItemAction::Compose
+                    ItemAction::Pin
+                    | ItemAction::PinImages
+                    | ItemAction::Annotate
+                    | ItemAction::Compose
                     | ItemAction::Measure
                     | ItemAction::Barcode
                     | ItemAction::Table
@@ -1074,7 +1104,7 @@ impl ClipboardPreview {
                     | ItemAction::SplitImage
                     | ItemAction::Adjust
                     | ItemAction::Inspect
-                    | ItemAction::Compare => this.macos_open_selected(action, cx),
+                    | ItemAction::Compare => this.macos_open_selected_at(action, capture_epoch, cx),
                     ItemAction::MoveToTop | ItemAction::Unpin | ItemAction::ToggleTop => {
                         this.run_menu_action("pin-toggle", item.ids, cx)
                     }
@@ -1104,7 +1134,23 @@ impl ClipboardPreview {
     }
 
     pub fn macos_open_selected(&mut self, action: ItemAction, cx: &mut Context<Self>) {
-        let pin = action == ItemAction::Pin;
+        self.macos_open_selected_at(action, crate::macos_capture_feature::epoch(), cx);
+    }
+
+    pub(super) fn macos_open_selected_at(
+        &mut self,
+        action: ItemAction,
+        capture_epoch: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let permitted = move || {
+            action == ItemAction::Inspect
+                || (needs_capture(action) && crate::macos_capture_feature::current(capture_epoch))
+        };
+        if !permitted() {
+            return;
+        }
+        let pin = matches!(action, ItemAction::Pin | ItemAction::PinImages);
         let compose = action == ItemAction::Compose;
         let pdf = action == ItemAction::ExportPdf;
         let Some(item) = self.macos_selection(cx).filter(|item| {
@@ -1156,6 +1202,12 @@ impl ClipboardPreview {
             let data = cx
                 .background_executor()
                 .spawn(async move {
+                    let check = || {
+                        permitted().then_some(()).ok_or_else(|| {
+                            tr("图片工具已关闭。", "Image tools were disabled.").to_owned()
+                        })
+                    };
+                    check()?;
                     if compose && !(2..=4096).contains(&ids.len()) {
                         return Err(tr(
                             "请选择 2 至 4096 张静态图片。",
@@ -1173,6 +1225,7 @@ impl ClipboardPreview {
                             return Err(tr("请先选择一张图片。", "Select one image.").to_owned());
                         };
                         let original = worker.macos_rustshot_item(id, favorite, true, &ticket)?;
+                        check()?;
                         let reply = if action == ItemAction::Table {
                             ImageReply::Table(macos_editor::recognize_table(&original)?)
                         } else {
@@ -1183,6 +1236,7 @@ impl ClipboardPreview {
                         };
                         // Vision can take longer than a list revision. Verify both
                         // the original bytes and the owner before showing results.
+                        check()?;
                         if worker.macos_rustshot_item(id, favorite, true, &ticket)? != original {
                             return Err(tr(
                                 "原图已更改，请重新选择。",
@@ -1195,6 +1249,7 @@ impl ClipboardPreview {
                     let mut remaining = 64usize * 1024 * 1024;
                     let mut parts = Vec::with_capacity(ids.len());
                     for id in ids {
+                        check()?;
                         let bytes = worker.macos_rustshot_item(&id, favorite, image, &ticket)?;
                         remaining = remaining.checked_sub(bytes.len()).ok_or_else(|| {
                             tr(
@@ -1209,7 +1264,8 @@ impl ClipboardPreview {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.action_reply_sequence != sequence
+                if !permitted()
+                    || this.action_reply_sequence != sequence
                     || this.macos_selection(cx).as_ref() != Some(&item)
                     || !host.is_native_clipboard_action_current(&request)
                 {
@@ -1236,7 +1292,8 @@ impl ClipboardPreview {
                         return rustshot::macos_image_batch::open(&parts);
                     }
                     if matches!(action, ItemAction::Inspect | ItemAction::Compare) {
-                        return rustshot::macos_image_inspect::open(&parts)
+                        let read_only = !crate::macos_capture_feature::current(capture_epoch);
+                        return rustshot::macos_image_inspect::preview(&parts, read_only)
                             .map_err(|error| error.to_string());
                     }
                     if action == ItemAction::Adjust {
@@ -1276,6 +1333,39 @@ impl ClipboardPreview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_capture_feature_history_keeps_view_ocr_and_clipboard_actions() {
+        use ItemAction::*;
+        for count in [1, 2] {
+            let mut actions = menu_actions(&vec![("ImageClipItem", false); count], false);
+            assert!(actions.iter().any(|action| needs_capture(*action)));
+            actions.retain(|action| !needs_capture(*action));
+            let secondary = image_menu_layout(&mut actions, &serde_json::json!({}));
+            for action in [
+                Pin,
+                PinImages,
+                Annotate,
+                Measure,
+                Adjust,
+                Compare,
+                Compose,
+                SplitImage,
+                ExportPdf,
+                ExportBatch,
+                Barcode,
+                Table,
+            ] {
+                assert!(!actions.contains(&action) && !secondary.contains(&action));
+            }
+            for action in [Recognize, CopyGif, Inspect] {
+                assert_eq!(actions.contains(&action), count == 1);
+            }
+            assert!(actions.contains(&Copy) && actions.contains(&ImageMenuSettings));
+        }
+        assert!(!needs_capture(PreviewImage) && !needs_capture(PreviewVideo));
+        assert!(!needs_capture(Unpin) && !needs_capture(MoveToTop));
+    }
 
     #[test]
     fn macos_file_preview_maps_each_supported_format_to_its_own_action() {

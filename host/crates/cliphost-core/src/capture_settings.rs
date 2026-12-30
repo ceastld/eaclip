@@ -1,4 +1,4 @@
-//! Windows capture is optional independently of clipboard data and key assignments.
+//! Capture is optional independently of clipboard data and key assignments.
 use super::HostState;
 use crate::i18n::tr;
 use serde::{Deserialize, Serialize};
@@ -79,6 +79,8 @@ impl HostState {
             save()?;
         }
         settings.enabled.store(enabled, Ordering::Release);
+        // The Mac menu owns its Carbon registrations on the AppKit thread.
+        #[cfg(windows)]
         self.refresh_global_hotkeys();
         Ok(())
     }
@@ -90,6 +92,7 @@ mod tests {
     use crate::AppPaths;
     use std::fs;
 
+    #[cfg(windows)]
     #[test]
     fn capture_switch_restores_bindings_and_blocks_hidden_actions_across_restarts() {
         crate::clipboard::force_headless(true);
@@ -143,6 +146,7 @@ mod tests {
             .load(Ordering::Acquire));
     }
 
+    #[cfg(windows)]
     #[test]
     fn capture_switch_releases_shortcuts_for_clipboard_and_preserves_both_assignments() {
         crate::clipboard::force_headless(true);
@@ -168,6 +172,34 @@ mod tests {
         assert_eq!(conflict.state, crate::global_hotkey::BindingState::Failed);
         assert!(conflict.message.contains("与其他命令重复"));
         assert!(update(serde_json::json!({"HotkeyClipToggle": "Ctrl+D2"})).is_err());
+    }
+
+    #[test]
+    fn capture_switch_persists_without_touching_history_or_other_preferences() {
+        crate::clipboard::force_headless(true);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_data_root(dir.path().join("data"));
+        fs::create_dir_all(&paths.configs).unwrap();
+        let file = paths.configs.join(FILE);
+        fs::write(&file, br#"{"KeepMe":"preserved"}"#).unwrap();
+        let host = HostState::open(paths.clone(), 29065).unwrap();
+        assert!(host.capture_enabled());
+        let text = crate::ClipRecord::new_text("keep this", "fixture");
+        host.store().lock().insert_clip(&text, true).unwrap();
+        host.set_capture_enabled(false).unwrap();
+        assert!(!host.capture_enabled());
+        assert_eq!(host.store().lock().list_clips().unwrap()[0].id, text.id);
+        drop(host);
+        let host = HostState::open(paths.clone(), 29065).unwrap();
+        assert!(!host.capture_enabled());
+        assert_eq!(host.store().lock().list_clips().unwrap()[0].id, text.id);
+        host.set_capture_enabled(true).unwrap();
+        let saved = crate::config_compat::read(&file).unwrap().unwrap();
+        assert_eq!(saved["KeepMe"], "preserved");
+        assert_eq!(saved["CaptureEnabled"], true);
+        assert!(CaptureSettings::load(&paths.configs)
+            .enabled
+            .load(Ordering::Acquire));
     }
 
     #[test]

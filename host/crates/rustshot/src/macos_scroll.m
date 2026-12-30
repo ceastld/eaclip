@@ -124,6 +124,8 @@ typedef void (^RSSCompletion)(id, NSString *);
 
 static RSSSession *rssActive;
 
+bool rustshot_scroll_idle(void) { return NSThread.isMainThread && !rssActive; }
+
 static NSButton *rssButton(NSView *view, NSString *label, id target, SEL action, CGFloat x) {
     NSButton *button = [NSButton buttonWithTitle:label target:target action:action];
     button.frame = NSMakeRect(x,9,80,30);

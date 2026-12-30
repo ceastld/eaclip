@@ -78,6 +78,8 @@ static id rsmComposite(NSArray *images, const RSMTile *tiles, RSMCanvas canvas) 
 
 static RSMSession *rsmCurrent;
 
+bool rustshot_multiscreen_idle(void) { return NSThread.isMainThread && !rsmCurrent; }
+
 @interface RSMView : NSView
 @property(nonatomic,weak) RSMSession *session;
 @property(nonatomic,strong) NSImage *snapshot;

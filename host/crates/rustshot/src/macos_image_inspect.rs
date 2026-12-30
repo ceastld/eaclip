@@ -8,7 +8,7 @@ struct Snapshot {
 }
 
 unsafe extern "C" {
-    fn rustshot_inspect_open(parts: *const Snapshot, count: usize) -> i32;
+    fn rustshot_inspect_open(parts: *const Snapshot, count: usize, read_only: bool) -> i32;
     fn rustshot_inspect_pick(part: *const Snapshot) -> i32;
     fn rustshot_inspect_barcodes(
         bytes: *const u8,
@@ -42,7 +42,13 @@ fn valid_sizes(lengths: impl ExactSizeIterator<Item = usize>) -> bool {
 /// Present a single image or an ordered A/B comparison on the main thread.
 /// The native side copies both slices before starting its decode worker.
 pub fn open(images: &[Vec<u8>]) -> Result<(), ImageToolsError> {
-    if !valid_sizes(images.iter().map(Vec::len)) {
+    preview(images, false)
+}
+
+/// A read-only viewer permits one still image, zoom and pan. Its capabilities
+/// are fixed when opened, including through an asynchronous image decode.
+pub fn preview(images: &[Vec<u8>], read_only: bool) -> Result<(), ImageToolsError> {
+    if (read_only && images.len() != 1) || !valid_sizes(images.iter().map(Vec::len)) {
         return Err(ImageToolsError::Selection);
     }
     let parts = images
@@ -52,7 +58,7 @@ pub fn open(images: &[Vec<u8>]) -> Result<(), ImageToolsError> {
             len: bytes.len(),
         })
         .collect::<Vec<_>>();
-    open_result(unsafe { rustshot_inspect_open(parts.as_ptr(), parts.len()) })
+    open_result(unsafe { rustshot_inspect_open(parts.as_ptr(), parts.len(), read_only) })
 }
 
 /// Open one image with the color picker active. A pair opened with `open`
@@ -154,6 +160,10 @@ mod tests {
         assert!(!valid_sizes([limit, 1].into_iter()));
         assert!(!valid_sizes([1, usize::MAX].into_iter()));
         assert_eq!(open(&[]), Err(ImageToolsError::Selection));
+        assert_eq!(
+            preview(&[vec![1], vec![2]], true),
+            Err(ImageToolsError::Selection)
+        );
         assert_eq!(open(&[vec![1], vec![]]), Err(ImageToolsError::Selection));
         assert_eq!(
             open(&[vec![1], vec![2], vec![3]]),
