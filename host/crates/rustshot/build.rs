@@ -12,6 +12,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_pin_ocr.h");
         println!("cargo:rerun-if-changed=src/macos_pin_direct.h");
         println!("cargo:rerun-if-changed=src/macos_pin_find.h");
+        println!("cargo:rerun-if-changed=src/macos_pin_manager.h");
         println!("cargo:rerun-if-changed=src/macos_pin_scan.h");
         println!("cargo:rerun-if-changed=src/macos_pin_session.h");
         println!("cargo:rerun-if-changed=src/macos_pin_resume.h");
@@ -29,7 +30,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_editor_toolbar.h");
         if std::env::var_os("CARGO_FEATURE_SMOKE_TESTS").is_some() {
             build.define("RUSTSHOT_SMOKE", None);
-            for header in ["frames.h", "editor.h", "compare.h", "pins.h"] {
+            for header in ["frames.h", "editor.h", "compare.h", "pins.h", "save.h"] {
                 println!("cargo:rerun-if-changed=../../scripts/macos_demo/{header}");
             }
         }

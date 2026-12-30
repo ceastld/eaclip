@@ -3,6 +3,11 @@
 use super::*;
 use crate::macos_link::validated_url;
 
+#[path = "macos_menu_url.rs"]
+mod menu;
+#[cfg(target_os = "macos")]
+pub use menu::MacMenuUrl;
+
 fn stale() -> String {
     tr(
         "链接或窗口已变化，请重新预览。",
@@ -11,42 +16,88 @@ fn stale() -> String {
     .into()
 }
 
-pub struct MacHoverLink {
+struct Source {
     ticket: NativeClipboardActionRequest,
     id: String,
     favorite: bool,
     mask: bool,
+    mask_epoch: u64,
+}
+
+pub struct MacHoverLink {
+    source: Source,
     revision: blake3::Hash,
     address: String,
 }
 
-fn snapshot(db: &AppStore, id: &str, favorite: bool) -> Option<(String, blake3::Hash)> {
-    let mut hash = blake3::Hasher::new();
-    let (kind, body) = if favorite {
-        let row = db.get_favor(id).ok()?;
-        if row.id != id || row.is_folder {
-            return None;
-        }
-        serde_json::to_writer(&mut hash, &(&row, &row.storage_revision)).ok()?;
-        (row.kind, row.body_text?)
-    } else {
-        let row = db.get_clip(id).ok()?;
-        if row.id != id {
-            return None;
-        }
-        serde_json::to_writer(&mut hash, &(&row, &row.storage_revision)).ok()?;
-        (row.kind, row.body_text?)
-    };
-    matches!(kind, ClipKind::TextClipItem | ClipKind::LinkClipItem).then(|| (body, hash.finalize()))
+struct Snapshot {
+    body: String,
+    address: String,
+    title: String,
+    process: String,
+    revision: blake3::Hash,
 }
 
-impl MacHoverLink {
-    pub fn address(&self) -> &str {
-        &self.address
+fn snapshot(db: &AppStore, id: &str, favorite: bool) -> Option<Snapshot> {
+    let mut hash = blake3::Hasher::new();
+    let (body, address, title, process) = if favorite {
+        let row = db.get_favor(id).ok()?;
+        if row.id != id
+            || row.is_folder
+            || !matches!(row.kind, ClipKind::TextClipItem | ClipKind::LinkClipItem)
+        {
+            return None;
+        }
+        // Reject oversized text before hashing the entire record.
+        let address = validated_url(row.body_text.as_deref()?)?;
+        serde_json::to_writer(&mut hash, &(&row, &row.storage_revision)).ok()?;
+        (row.body_text?, address, row.name, row.source_process_name)
+    } else {
+        let row = db.get_clip(id).ok()?;
+        if row.id != id || !matches!(row.kind, ClipKind::TextClipItem | ClipKind::LinkClipItem) {
+            return None;
+        }
+        let address = validated_url(row.body_text.as_deref()?)?;
+        serde_json::to_writer(&mut hash, &(&row, &row.storage_revision)).ok()?;
+        (
+            row.body_text?,
+            address,
+            row.title.unwrap_or_default(),
+            row.source_process_name,
+        )
+    };
+    Some(Snapshot {
+        body,
+        address,
+        title,
+        process,
+        revision: hash.finalize(),
+    })
+}
+
+impl Source {
+    fn capture(
+        host: &HostState,
+        inner: &HostInner,
+        id: &str,
+        favorite: bool,
+        mask: bool,
+        ticket: &NativeClipboardActionRequest,
+    ) -> Option<Self> {
+        let source = Self {
+            id: id.into(),
+            favorite,
+            mask,
+            mask_epoch: inner.macos_mask_epoch,
+            ticket: ticket.clone(),
+        };
+        source.current(host, inner).then_some(source)
     }
 
     fn current(&self, host: &HostState, inner: &HostInner) -> bool {
-        if self.mask != inner.config.mask_sensitive_text
+        if self.id.is_empty()
+            || self.mask != inner.config.mask_sensitive_text
+            || self.mask_epoch != inner.macos_mask_epoch
             || host
                 .verify_native_clipboard_action_locked(inner, &self.ticket)
                 .is_err()
@@ -72,6 +123,12 @@ impl MacHoverLink {
                     .is_some_and(|items| !items.contains(&self.id))
         }
     }
+}
+
+impl MacHoverLink {
+    pub fn address(&self) -> &str {
+        &self.address
+    }
 
     fn dispatch(
         self,
@@ -83,12 +140,12 @@ impl MacHoverLink {
         {
             let store = host.inner.try_lock().ok_or_else(stale)?.store.clone();
             let db = store.try_lock().ok_or_else(stale)?;
-            let (body, revision) = snapshot(&db, &self.id, self.favorite).ok_or_else(stale)?;
-            if revision != self.revision || validated_url(&body).as_ref() != Some(&self.address) {
+            let row = snapshot(&db, &self.source.id, self.source.favorite).ok_or_else(stale)?;
+            if row.revision != self.revision || row.address != self.address {
                 return Err(stale());
             }
             let inner = host.inner.try_lock().ok_or_else(stale)?;
-            if !self.current(host, &inner) || !Arc::ptr_eq(&store, &inner.store) {
+            if !self.source.current(host, &inner) || !Arc::ptr_eq(&store, &inner.store) {
                 return Err(stale());
             }
         }
@@ -113,31 +170,29 @@ impl HostState {
         ticket: &NativeClipboardActionRequest,
     ) -> Option<MacHoverLink> {
         let address = validated_url(shown)?;
-        self.verify_native_clipboard_action_locked(&self.inner.lock(), ticket)
-            .ok()?;
-        let (body, revision) = snapshot(&self.store().lock(), id, favorite)?;
-        if body != shown {
+        let source = Source::capture(self, &self.inner.lock(), id, favorite, mask, ticket)?;
+        let row = snapshot(&self.store().lock(), id, favorite)?;
+        if row.body != shown || !source.current(self, &self.inner.lock()) {
             return None;
         }
-        let link = MacHoverLink {
-            ticket: ticket.clone(),
-            id: id.into(),
-            favorite,
-            mask,
-            revision,
+        Some(MacHoverLink {
+            source,
+            revision: row.revision,
             address,
-        };
-        link.current(self, &self.inner.lock()).then_some(link)
+        })
+    }
+
+    fn macos_link_interactive(&self) -> bool {
+        !cfg!(test)
+            && !self.keyboard_input_qa
+            && !crate::clipboard::is_headless()
+            && !crate::NATIVE_ACCEPTANCE_BUILD
+            && std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() != Ok("1")
     }
 
     #[cfg(target_os = "macos")]
     fn require_link_access(&self) -> Result<(), String> {
-        if cfg!(test)
-            || self.keyboard_input_qa
-            || crate::clipboard::is_headless()
-            || crate::NATIVE_ACCEPTANCE_BUILD
-            || std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() == Ok("1")
-        {
+        if !self.macos_link_interactive() {
             return Err(stale());
         }
         // Apply the same isolation gates as require_external_effects, but
@@ -175,8 +230,8 @@ fn launch(address: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    const URL: &str = "https://example.invalid/path?a=1";
-    fn fixture() -> (tempfile::TempDir, HostState, ClipRecord, FavorRecord) {
+    pub(super) const URL: &str = "https://example.invalid/path?a=1";
+    pub(super) fn fixture() -> (tempfile::TempDir, HostState, ClipRecord, FavorRecord) {
         crate::clipboard::force_headless(true);
         let root = tempfile::tempdir().unwrap();
         let host = HostState::open(

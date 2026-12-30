@@ -3,6 +3,7 @@
 //! The host keeps the original list ticket and the view checks the presentation.
 use super::{tr, Context, FavoritesEvent, NativeFavoritesView};
 use crate::macos_file_preview::{Candidate, Offer};
+use crate::macos_menu_url;
 use crate::macos_text_tools::{Outcome, Owner};
 use crate::native_dialog::PathPicker;
 use crate::view::macos_return_ui::{Mode, Selection};
@@ -12,7 +13,7 @@ use cliphost_core::HostState;
 use gpui::prelude::*;
 use rustshot::macos_pin::ItemAction;
 use serde_json::Value;
-use std::{ffi::c_void, future::Future};
+use std::{ffi::c_void, future::Future, time::Instant};
 use tokio::sync::oneshot;
 
 #[path = "macos_favorite_image.rs"]
@@ -40,22 +41,22 @@ fn interactive() -> bool {
 /// count toward the returned zero-based index. The caller owns the menu lease.
 pub(crate) fn popup(labels: &[String]) -> impl Future<Output = Option<usize>> + 'static {
     let choice = popup_with_version(labels, [-1, -1]);
-    async move { choice.await.map(|(index, _)| index) }
+    async move { choice.await.map(|(index, _, _)| index) }
 }
 
 fn popup_with_version(
     labels: &[String],
     [text, media]: [i32; 2],
-) -> impl Future<Output = Option<(usize, i64)>> + 'static {
+) -> impl Future<Output = Option<(usize, i64, Instant)>> + 'static {
     extern "C" fn finish(context: *mut c_void, index: i32, version: i64) {
         // The panel delivers one result, including cancellation. If it failed
         // before queuing a reply, the caller below completes it instead.
-        let tx = unsafe { Box::from_raw(context.cast::<oneshot::Sender<(i32, i64)>>()) };
-        let _ = tx.send((index, version));
+        let tx = unsafe { Box::from_raw(context.cast::<oneshot::Sender<(i32, i64, Instant)>>()) };
+        let _ = tx.send((index, version, Instant::now()));
     }
 
     let enabled = labels.iter().map(|s| !s.is_empty()).collect::<Vec<_>>();
-    let (tx, rx) = oneshot::channel::<(i32, i64)>();
+    let (tx, rx) = oneshot::channel::<(i32, i64, Instant)>();
     let context = Box::into_raw(Box::new(tx)).cast();
     let queued = interactive()
         && enabled.contains(&true)
@@ -69,9 +70,12 @@ fn popup_with_version(
         finish(context, -1, -1);
     }
     async move {
-        let (index, version) = rx.await.ok()?;
+        let (index, version, clicked) = rx.await.ok()?;
         let index = usize::try_from(index).ok()?;
-        enabled.get(index).copied()?.then_some((index, version))
+        enabled
+            .get(index)
+            .copied()?
+            .then_some((index, version, clicked))
     }
 }
 
@@ -111,6 +115,12 @@ fn add_return_actions(items: &mut Vec<Choice>, mode: Option<Mode>) {
                 ("paste-plain-to", tr("粘贴纯文本到", "Paste Plain Text to")),
             );
         }
+    }
+}
+
+fn offer_url(items: &mut Vec<Choice>) {
+    if items.first().is_some_and(|entry| entry.0 == "copy-only") {
+        items.insert(1, ("open-url", tr("打开网址", "Open URL")));
     }
 }
 
@@ -524,6 +534,10 @@ impl NativeFavoritesView {
         let Some(scope) = self.macos_menu_scope(&id, cx) else {
             return;
         };
+        let check_link = self.action_tree().items.get(&id).is_some_and(|item| {
+            macos_menu_url::eligible(&item.kind, item.is_folder, 1, item.text_length)
+        });
+        let masked = macos_menu_url::masked(cx);
         let row = self
             .action_tree()
             .items
@@ -560,7 +574,6 @@ impl NativeFavoritesView {
         let selection = target
             .as_ref()
             .and_then(|_| self.macos_return_favorite(&id));
-        add_return_actions(&mut items, selection.as_ref().map(|s| s.mode));
         let tools_owner = items
             .iter()
             .any(|entry| entry.0 == "text-tools")
@@ -569,21 +582,8 @@ impl NativeFavoritesView {
         if tools_owner.is_none() {
             items.retain(|entry| entry.0 != "text-tools");
         }
-        let labels = items
-            .iter()
-            .map(|&(key, label)| match (key, &target) {
-                ("paste-to", Some(app)) => format!("{label} {}  ⌘↩", app.name),
-                ("paste-plain-to", Some(app)) => format!("{label} {}  ⇧⌘↩", app.name),
-                _ => label.to_string(),
-            })
-            .collect::<Vec<_>>();
-        let choice = popup_with_version(&labels, clipboard_indices(&items, &id, scope.full_page));
         let owner = self.window;
         cx.spawn(async move |this, cx| {
-            let (key, version) = choice
-                .await
-                .map(|(i, version)| (items.get(i).map(|entry| entry.0), version))
-                .unwrap_or((None, -1));
             let current = |cx: &mut gpui::AsyncApp| {
                 this.update(cx, |view, cx| {
                     view.menu_lease
@@ -592,6 +592,50 @@ impl NativeFavoritesView {
                         && view.macos_menu_scope(&id, cx).as_ref() == Some(&scope)
                 })
                 .unwrap_or(false)
+            };
+            let link = if check_link {
+                macos_menu_url::prepare(&host, &id, true, masked, &ticket, cx).await
+            } else {
+                None
+            };
+            // A worker may finish after a different favorite was selected.
+            // A cancelled request still goes through the normal release path.
+            let choice = if host.native_context_menu_is_current(lease)
+                && host.is_native_clipboard_action_current(&ticket)
+                && current(cx)
+            {
+                if link.is_some() {
+                    offer_url(&mut items);
+                }
+                if target.is_some() && target == crate::macos_return::destination(&host) {
+                    add_return_actions(&mut items, selection.as_ref().map(|s| s.mode));
+                }
+                filter_capture_tools(
+                    &mut items,
+                    crate::macos_capture_feature::current(capture_epoch),
+                );
+                let labels = items
+                    .iter()
+                    .map(|&(key, label)| match (key, &target) {
+                        ("paste-to", Some(app)) => format!("{label} {}  ⌘↩", app.name),
+                        ("paste-plain-to", Some(app)) => format!("{label} {}  ⇧⌘↩", app.name),
+                        ("open-url", _) => {
+                            format!("{label}  {}", link.as_ref().expect("offered URL").site())
+                        }
+                        _ => label.to_owned(),
+                    })
+                    .collect::<Vec<_>>();
+                popup_with_version(&labels, clipboard_indices(&items, &id, scope.full_page)).await
+            } else {
+                None
+            };
+            let (key, version, clicked) = choice
+                .map(|(i, version, clicked)| (items.get(i).map(|entry| entry.0), version, clicked))
+                .unwrap_or_else(|| (None, -1, Instant::now()));
+            let open_url = if key == Some("open-url") && current(cx) {
+                Some(macos_menu_url::claim(&host, link, masked, clicked, cx).await)
+            } else {
+                None
             };
             let export_error = if key == Some("export-favorites") {
                 crate::management::export_favorites(
@@ -744,6 +788,7 @@ impl NativeFavoritesView {
                     return;
                 }
                 match key {
+                    "open-url" => this.error = macos_menu_url::open(&host, open_url, cx).err(),
                     "export-favorites" => this.error = export_error,
                     "paste-to" | "paste-plain-to" => {
                         let (Some(target), Some(selection)) = (target, selection) else {
@@ -860,6 +905,29 @@ mod tests {
             .map(|(key, _)| key)
             .filter(|key| !key.is_empty())
             .collect()
+    }
+
+    #[test]
+    fn macos_url_favorites_support_both_lists_without_consuming_the_clipboard() {
+        for full in [false, true] {
+            for kind in ["Link", "Text"] {
+                let mut items = choices(Some((kind, false)), full, false, None);
+                assert!(!items.iter().any(|item| item.0 == "open-url"));
+                offer_url(&mut items);
+                add_return_actions(&mut items, Some(Mode::WithPlainText));
+                filter_capture_tools(&mut items, false);
+                assert_eq!(
+                    items.iter().take(4).map(|item| item.0).collect::<Vec<_>>(),
+                    ["copy-only", "paste-to", "paste-plain-to", "open-url"]
+                );
+                assert_eq!(clipboard_indices(&items, "favorite", full), [-1, -1]);
+            }
+        }
+        let mut items = choices(None, true, false, None);
+        let before = clipboard_indices(&items, "", true);
+        offer_url(&mut items);
+        assert_eq!(clipboard_indices(&items, "", true), before);
+        assert!(!items.iter().any(|item| item.0 == "open-url"));
     }
 
     #[test]

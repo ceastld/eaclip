@@ -5,6 +5,7 @@ use super::macos_return_ui::{Mode, Selection};
 use super::macos_star::Star;
 use super::{json, tr, ActionNotice, ClipboardPreview, Context, HashSet, UiModel};
 use crate::macos_file_preview::Candidate;
+use crate::macos_menu_url;
 use crate::macos_text_tools::{Outcome, Owner};
 use gpui::prelude::*;
 use rustshot::{
@@ -788,6 +789,12 @@ impl ClipboardPreview {
             return false;
         };
         self.cancel_native_hover();
+        let check_link = item.ids.len() == 1
+            && self.page.rows.iter().any(|r| {
+                r.item.id == item.id
+                    && macos_menu_url::eligible(&r.item.kind, false, 1, r.item.text_length)
+            });
+        let masked = macos_menu_url::masked(cx);
         let truncated = item.ids.len() == 1
             && !item.actions.contains(&ItemAction::SplitLines)
             && self.page.rows.iter().any(|r| {
@@ -839,6 +846,14 @@ impl ClipboardPreview {
                     actions.push(ItemAction::SplitLines);
                 }
             }
+            let link = if check_link && host.native_context_menu_is_current(lease) {
+                macos_menu_url::prepare(&host, &item.id, false, masked, &request, cx).await
+            } else {
+                None
+            };
+            if link.is_some() {
+                actions.push(ItemAction::OpenUrl);
+            }
             // Keep the selection identity independent of tool visibility. Apply
             // the switch before placing commands in either menu level.
             if !crate::macos_capture_feature::current(capture_epoch) {
@@ -868,15 +883,23 @@ impl ClipboardPreview {
                 .filter(|shown| crate::macos_return::destination(&host).as_ref() == Some(shown));
             add_return_actions(&mut actions, target.as_ref().and(item.return_mode));
             let (tx, rx) = tokio::sync::oneshot::channel();
-            macos_pin::item_menu_with_target(
+            macos_pin::item_menu_with_site(
                 &actions,
                 &submenu,
                 target.as_ref().map(|target| target.name.as_str()),
+                link.as_ref().map(|url| url.site()),
                 move |action| {
-                    let _ = tx.send(action);
+                    let _ = tx.send((action, std::time::Instant::now()));
                 },
             );
-            let choice = rx.await.ok().flatten();
+            let (choice, clicked) = rx
+                .await
+                .unwrap_or_else(|_| (None, std::time::Instant::now()));
+            let open_url = if choice == Some(ItemAction::OpenUrl) {
+                Some(macos_menu_url::claim(&host, link, masked, clicked, cx).await)
+            } else {
+                None
+            };
             let share_notice = if choice == Some(ItemAction::SendToDevice) {
                 match share::run(&host, owner, lease, &request, &item.ids, None, cx, |cx| {
                     this.update(cx, |view, cx| {
@@ -968,6 +991,11 @@ impl ClipboardPreview {
                     return;
                 }
                 match action {
+                    ItemAction::OpenUrl => {
+                        if let Err(error) = macos_menu_url::open(&host, open_url, cx) {
+                            this.show_notice(error, cx);
+                        }
+                    }
                     ItemAction::PasteTo
                     | ItemAction::PastePlainTo
                     | ItemAction::PasteReversedTo => {
@@ -1333,6 +1361,24 @@ impl ClipboardPreview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_url_history_needs_an_explicit_offer_and_survives_clipboard_only_mode() {
+        let mut actions = menu_actions(&[("TextClipItem", false)], false);
+        assert!(!actions.contains(&ItemAction::OpenUrl));
+        actions.push(ItemAction::OpenUrl);
+        actions.retain(|action| !needs_capture(*action));
+        add_return_actions(&mut actions, Some(Mode::WithPlainText));
+        assert!(actions.starts_with(&[ItemAction::Copy, ItemAction::CopyPlain]));
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|a| **a == ItemAction::OpenUrl)
+                .count(),
+            1
+        );
+        assert!(actions.contains(&ItemAction::PastePlainTo));
+    }
 
     #[test]
     fn macos_capture_feature_history_keeps_view_ocr_and_clipboard_actions() {
