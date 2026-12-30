@@ -7,6 +7,42 @@ use std::io::Cursor;
 #[path = "macos_rich_preview.rs"]
 mod rich;
 
+const HOVER_TEXT_LIMIT: usize = 2048;
+
+// A prefix can end in the middle of a token. Check the complete line at
+// the cutoff on the worker, bounding even a single very long line. Short
+// plain text still uses GPUI's normal range mask without clipping.
+fn mask_allows_preview(text: &str, rich: bool) -> bool {
+    const BUDGET: usize = 16 * 1024;
+    let Some((cut, _)) = text.char_indices().nth(HOVER_TEXT_LIMIT) else {
+        return !rich || !crate::sensitive_text::contains_sensitive_text(text);
+    };
+    let bytes = text.as_bytes();
+    let end = if bytes[cut - 1] == b'\n' {
+        cut
+    } else if let Some(i) = bytes[cut..bytes.len().min(BUDGET)].iter().position(|&c| c == b'\n') {
+        cut + i
+    } else if bytes.len() <= BUDGET {
+        bytes.len()
+    } else {
+        return false;
+    };
+    !crate::sensitive_text::contains_sensitive_text(&text[..end])
+}
+
+// Each preview owns its scroll handle. GPUI stores downward offsets as
+// negative pixels, and can briefly overshoot either end during a fling.
+fn text_thumb(height: f32, maximum: f32, offset: f32) -> Option<(f32, f32)> {
+    if !height.is_finite() || !maximum.is_finite() || !offset.is_finite()
+        || height <= 0. || maximum <= 0.
+    {
+        return None;
+    }
+    let length = (height * height / (height + maximum)).max(16.).min(height);
+    let top = (height - length) * (-offset / maximum).clamp(0., 1.);
+    Some((top, length))
+}
+
 #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
 pub(crate) fn quick_rich_preview(html: &str, body: &str) -> Option<Vec<u8>> {
     rich::RichPreview::project(html, body, 4096)?.encode()
@@ -51,7 +87,7 @@ impl Row {
         !self.image
             && !self.rich
             && self.files.is_none()
-            && count <= 2048
+            && count <= HOVER_TEXT_LIMIT
             && text.chars().count() == count
             && cliphost_core::macos_link::validated_url(text).is_some()
             && !crate::sensitive_text::contains_sensitive_text(text)
@@ -291,8 +327,8 @@ fn decode_preview(bytes: Vec<u8>, image: bool, still_only: bool) -> Option<Previ
             return None;
         }
         let count = text.chars().count();
-        let mut visible = text.chars().take(2048).collect::<String>();
-        if count > 2048 {
+        let mut visible = text.chars().take(HOVER_TEXT_LIMIT).collect::<String>();
+        if count > HOVER_TEXT_LIMIT {
             visible.push('…');
         }
         return Some(Preview::Text(visible, count));
@@ -411,7 +447,7 @@ mod ui {
     use gpui::{
         canvas, div, img, prelude::*, AnyElement, AnyTooltip, App, Context, DispatchPhase, Entity,
         HitboxBehavior, MouseButton, MouseExitEvent, MouseMoveEvent, ObjectFit, RenderImage, Task,
-        TooltipId, WeakEntity, Window,
+        ScrollHandle, TooltipId, WeakEntity, Window,
     };
     use std::{
         cell::{Cell, RefCell},
@@ -710,7 +746,7 @@ mod ui {
                 let current = |window: &Window, cx: &App| {
                     available(window, cx)
                         && bounds.contains(&window.mouse_position())
-                        && (!key.rich || masked == cx.try_global::<gpui::TextPaintMask>().is_some())
+                        && (key.image || masked == cx.try_global::<gpui::TextPaintMask>().is_some())
                         && page.current(&key, cx)
                         && state.upgrade().is_some_and(|s| {
                             s.borrow().as_ref().is_some_and(|p| {
@@ -741,17 +777,17 @@ mod ui {
                         let bytes = worker
                             .macos_rustshot_item(&source.id, source.favorite, source.image, &token)
                             .ok()?;
+                        if masked && !source.image
+                            && !mask_allows_preview(std::str::from_utf8(&bytes).ok()?, source.rich)
+                        {
+                            return None;
+                        }
                         let digest = blake3::hash(&bytes);
                         let preview = decode(bytes, source.image)?;
                         let styled = match &preview {
-                            Preview::Text(text, count) if source.rich && masked
-                                && (*count > 2048 || crate::sensitive_text::contains_sensitive_text(text)) =>
-                            {
-                                return None;
-                            }
-                            Preview::Text(text, count) if source.rich && *count <= 2048 => worker
+                            Preview::Text(text, count) if source.rich && *count <= HOVER_TEXT_LIMIT => worker
                                 .macos_hover_html(&source.id, source.favorite, text, &token)
-                                .and_then(|html| rich::RichPreview::project(&html, text, 2048)),
+                                .and_then(|html| rich::RichPreview::project(&html, text, HOVER_TEXT_LIMIT)),
                             _ => None,
                         };
                         let link = match &preview {
@@ -842,6 +878,7 @@ mod ui {
         theme: ThemeTokens,
         caption: String,
         text: String,
+        scroll: ScrollHandle,
         styled: Option<rich::RichPreview>,
         image: Option<(Arc<RenderImage>, f32)>,
         source: Source,
@@ -862,12 +899,15 @@ mod ui {
                     theme,
                     caption: if source.row.files.is_some() {
                         format!("{} · {count}", tr("文件列表", "File list"))
+                    } else if count > HOVER_TEXT_LIMIT {
+                        format!("{} · {HOVER_TEXT_LIMIT}/{count}", tr("已截断", "Truncated"))
                     } else if styled.is_some() {
                         format!("{} · {count}", tr("富文本预览", "Rich text"))
                     } else {
                         format!("{} · {count}", tr("文字预览", "Text preview"))
                     },
                     text,
+                    scroll: ScrollHandle::new(),
                     styled,
                     image: None,
                     source,
@@ -890,6 +930,7 @@ mod ui {
                             format!("{w} × {h} px")
                         },
                         text: String::new(),
+                        scroll: ScrollHandle::new(),
                         styled: None,
                         image: Some((image, w as f32 / h as f32)),
                         source,
@@ -1049,6 +1090,11 @@ mod ui {
 
     impl Render for Card {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            if !self.source.row.image
+                && self.source.masked != cx.try_global::<gpui::TextPaintMask>().is_some()
+            {
+                return div();
+            }
             let (width, height) = Self::dimensions(window);
             let t = &self.theme;
             let address = self.address_preview(window, cx);
@@ -1134,16 +1180,62 @@ mod ui {
                     .w_full()
                     .text_size(px(13.))
                     .line_height(px(19.))
-                    .line_clamp((height / 19.) as usize)
-                    .text_color(color(&t.text))
-                    .overflow_hidden();
+                    .text_color(color(&t.text));
                 if let Some(address) = address {
-                    card.child(body.font_family("Menlo").whitespace_nowrap().child(address))
-                } else if let Some(styled) = &self.styled {
-                    card.child(body.child(styled.styled(color(&t.surface).l < 0.5)))
-                } else {
-                    card.child(body.child(self.text.clone()))
+                    // Navigation requires the entire destination in one viewport.
+                    return card.child(body.font_family("Menlo").whitespace_nowrap().child(address));
                 }
+                let content = if let Some(styled) = &self.styled {
+                    body.child(styled.styled(color(&t.surface).l < 0.5))
+                } else {
+                    body.child(self.text.clone())
+                };
+                let scroll = self.scroll.clone();
+                let thumb = scroll.clone();
+                let ink = color(&t.text_muted).opacity(0.6);
+                card.child(
+                    div()
+                        .relative()
+                        .w_full()
+                        // The inner scroll surface handles this event first. Keep
+                        // its wheel and momentum off the list even at either end.
+                        // Short previews, the toolbar and images pass through.
+                        .on_scroll_wheel(move |_, _, cx| {
+                            if scroll.max_offset().height > px(0.) {
+                                cx.stop_propagation();
+                            }
+                        })
+                        .child(
+                            div()
+                                .id("mac-hover-body")
+                                .w_full()
+                                .max_h(px(height))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.scroll)
+                                .child(content),
+                        )
+                        .child(
+                            canvas(
+                                |_, _, _| (),
+                                move |mut bounds, _, window, _| {
+                                    if let Some((top, length)) = text_thumb(
+                                        bounds.size.height.into(),
+                                        thumb.max_offset().height.into(),
+                                        thumb.offset().y.into(),
+                                    ) {
+                                        bounds.origin.y += px(top);
+                                        bounds.size.height = px(length);
+                                        window.paint_quad(gpui::fill(bounds, ink).corner_radii(px(1.5)));
+                                    }
+                                },
+                            )
+                            .absolute()
+                            .right(px(-5.))
+                            .top_0()
+                            .bottom_0()
+                            .w(px(3.)),
+                        ),
+                )
             }
         }
     }
@@ -1318,6 +1410,32 @@ mod tests {
                 assert!(candidate(source, kind, 500, true, 1).is_none());
             }
         }
+    }
+
+    #[test]
+    fn macos_hover_scroll_checks_the_whole_cut_line_before_masking() {
+        let ordinary = "第🦀行\n".repeat(1000);
+        let cut = "🦀".repeat(HOVER_TEXT_LIMIT - 8);
+        let sensitive = format!("{cut}\nnpm_examplevalue\n{}", "末".repeat(500));
+        for rich in [false, true] {
+            assert!(mask_allows_preview(&ordinary, rich));
+            assert!(mask_allows_preview(&"字".repeat(3000), rich));
+            assert!(!mask_allows_preview(&sensitive, rich));
+            assert!(!mask_allows_preview(&format!("password=1234\n{ordinary}"), rich));
+            assert!(!mask_allows_preview(&"🦀".repeat(5000), rich));
+        }
+        assert!(!mask_allows_preview("password=1234", true));
+    }
+
+    #[test]
+    fn macos_hover_scroll_indicator_clamps_overscroll_and_hides_for_short_text() {
+        assert_eq!(text_thumb(120., 0., 0.), None);
+        assert_eq!(text_thumb(120., 120., 5.), Some((0., 60.)));
+        assert_eq!(text_thumb(120., 120., -60.), Some((30., 60.)));
+        assert_eq!(text_thumb(120., 120., -300.), Some((60., 60.)));
+        assert_eq!(text_thumb(120., 50_000., -50_000.), Some((104., 16.)));
+        assert_eq!(text_thumb(0., 30., 0.), None);
+        assert_eq!(text_thumb(120., 120., f32::NAN), None);
     }
 
     #[test]

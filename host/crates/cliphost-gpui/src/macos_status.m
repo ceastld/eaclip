@@ -14,7 +14,8 @@ extern uint64_t ec_return_capture(void);
 extern void ec_return_clear(void);
 enum { ECShow = 1, ECRegion, ECPin, ECAnnotate, ECManage, ECRecord, ECStop, ECQuit,
        ECMultiscreen, ECGallery, ECQuickSave, ECFavorites,
-       ECQueueCopy, ECQueuePaste, ECQueueCancel, ECSettings, ECSearch, ECSavePreferences, ECResume };
+       ECQueueCopy, ECQueuePaste, ECQueueCancel, ECSettings, ECSearch, ECSavePreferences, ECResume,
+       ECCopyRegion = 20, ECPinRegion, ECCopyRegionText };
 static EaClipAction ecSend;
 static const OSType ecSignature = 0x4541434C; // EACL
 #import "macos_shortcuts.h"
@@ -355,6 +356,9 @@ static BOOL ecEnable(void) {
     _queueCopy = [self entry:ECQueueCopy action:run zh:@"复制下一项" en:@"Copy Next"];
     _queueCancel = [self entry:ECQueueCancel action:run zh:@"取消连续粘贴" en:@"Cancel Paste Queue"];
     [self entry:ECRegion action:run zh:@"选区截图与标注" en:@"Capture Region"];
+    [self entry:ECCopyRegion action:run zh:@"框选即复制" en:@"Select and Copy Image"];
+    [self entry:ECPinRegion action:run zh:@"框选即贴图" en:@"Select and Pin"];
+    [self entry:ECCopyRegionText action:run zh:@"框选识别并复制" en:@"Select and Copy Recognized Text"];
     [self entry:ECQuickSave action:run zh:@"框选后直接保存" en:@"Capture Region and Save"];
     [self entry:ECSavePreferences action:run zh:@"保存与输出…" en:@"Save & Output…"];
     [self entry:ECMultiscreen action:run zh:@"跨屏截图与标注" en:@"Capture Across Displays"];
@@ -586,6 +590,9 @@ static int ecShortcutSmoke(void) {
     ECShortcut before[ECKeyCount];
     memcpy(before, ecKeys, sizeof(before));
     UInt32 calls = sends, captured = captures, cleared = clears;
+    if (![[menu itemWithTag:20].title isEqual:@"Select and Copy Image"] ||
+        ![[menu itemWithTag:21].title isEqual:@"Select and Pin"] ||
+        ![[menu itemWithTag:22].title isEqual:@"Select and Copy Recognized Text"]) return 45;
     eaclip_macos_status_language(true);
     eaclip_macos_status_language(true);
     if (![pasteBack.title hasPrefix:@"本次启用列表回贴"] || ![pasteBack.toolTip containsString:@"历史"] ||
@@ -616,6 +623,14 @@ static int ecShortcutSmoke(void) {
     eaclip_macos_status_language(true);
     if (!status.queuePaste.hidden || !status.queueCancel.hidden || status.keysToggle.state != NSControlStateValueOff)
         return 44;
+    NSArray *direct = @[@"框选即复制",@"框选即贴图",@"框选识别并复制"];
+    for (NSInteger i=0; i<3; ++i) {
+        NSMenuItem *item = [menu itemWithTag:20+i];
+        if (![item.title isEqual:direct[i]] || item.target != status || item.action != @selector(performItem:))
+            return 46;
+        [status performItem:item];
+        if (sent != 20+i || lastToken || sends != calls+i+1 || captures != captured) return 47;
+    }
     ecStatus = nil;
     return 0;
 }

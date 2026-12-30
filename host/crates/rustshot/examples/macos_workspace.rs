@@ -43,6 +43,11 @@ fn check_languages() {
 fn main() {
     assert_eq!(rustshot::macos_editor::check_offscreen_canvas(), 0);
     assert_eq!(rustshot::macos_pin::check_offscreen_pin_shortcuts(), 0);
+    unsafe extern "C" {
+        fn rustshot_movie_countdown_smoke() -> i32;
+    }
+    assert_eq!(unsafe { rustshot_movie_countdown_smoke() }, 0);
+    println!("Offscreen recording countdown, cancellation and resume passed");
     println!("Image pin adjustments, OCR find and highlight checks passed");
     println!("Offscreen RustShot canvas, spotlight, magnifier, pin shortcuts, undo, redo and PNG export passed");
     check_languages();

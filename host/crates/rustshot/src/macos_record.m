@@ -100,7 +100,7 @@ typedef struct {
 
 typedef struct {
     MovieRegion region;
-    int fps, shortSide;
+    int fps, shortSide, startDelay;
     bool systemAudio, microphone, cursor, annotate, gif;
     CGWindowID inkWindow;
     CGSize expectedPixels;
@@ -112,6 +112,37 @@ static MovieOptions movieDefaults(void) {
 
 static NSString *movieText(NSString *zh, NSString *en) {
     return rsUIIsChinese() ? zh : en;
+}
+
+// Same options as recording_options::DELAY_CHOICES. Keep this UI delay
+// independent of the capture clock, including for short GIFs.
+static const int movieDelays[] = {0, 1, 2, 3, 5, 10};
+
+static int movieDelay(NSInteger index) {
+    return index >= 0 && (NSUInteger)index < sizeof(movieDelays)/sizeof(*movieDelays)
+        ? movieDelays[index] : -1;
+}
+
+static int movieCountdownLeft(int seconds, NSTimeInterval since, NSTimeInterval now) {
+    if (seconds <= 0 || seconds > 10 || !isfinite(since) || !isfinite(now) || now < since)
+        return -1;
+    NSTimeInterval remaining = seconds - (now - since);
+    return remaining <= 0 ? 0 : (int)ceil(remaining);
+}
+
+static NSPopUpButton *movieDelayPicker(NSString *label) {
+    NSPopUpButton *picker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(363,83,97,28) pullsDown:NO];
+    for (NSUInteger index = 0; index < sizeof(movieDelays)/sizeof(*movieDelays); ++index) {
+        int seconds = movieDelay(index);
+        [picker addItemWithTitle:seconds ?
+            [NSString stringWithFormat:movieText(@"%d 秒",@"%d s"),seconds] :
+            movieText(@"立即",@"Now")];
+    }
+    [picker selectItemAtIndex:0];
+    picker.accessibilityLabel = label;
+    picker.toolTip = movieText(@"授权后倒计时。开始前可以取消，暂停后继续不再倒数。",
+        @"Count down after permission is granted. Cancel before recording starts. Resuming skips this delay.");
+    return picker;
 }
 
 // Apply before any authorization query, not just at the encoder.
@@ -869,7 +900,24 @@ API_AVAILABLE(macos(15.0))
 - (void)togglePause:(id)sender;
 - (int)requestPauseChange;
 - (void)startPart;
+- (void)complete:(int)status;
 @end
+
+#ifdef RUSTSHOT_SMOKE
+// Exercise the real controls, countdown and cancellation paths on AppKit's
+// main thread. Stop at the capture boundary, with no permission or file I/O.
+API_AVAILABLE(macos(15.0))
+@interface RSCountdownProbe : EaClipRecordMenu
+@property(nonatomic) int starts;
+@end
+@implementation RSCountdownProbe
+- (void)startPart { ++_starts; }
+- (void)complete:(int)status {
+    if (status) _starts = -1;
+    [super complete:MovieOK]; // Never present an error alert in the offscreen test.
+}
+@end
+#endif
 
 static EaClipRecordMenu *activeMenu API_AVAILABLE(macos(15.0));
 static atomic_bool interactiveBusy;
@@ -899,6 +947,9 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     NSMenuItem *_showTools, *_hideTools;
     EaClipRecordOverlay *_overlay;
     NSTimer *_timer;
+    EaClipRecordCountdown *_countdown;
+    NSTimeInterval _countdownStart;
+    int _remaining;
     EaClipMovie *_movie;
     NSMutableArray<RSMoviePart *> *_parts;
     NSURL *_target;
@@ -909,8 +960,22 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     BOOL _starting, _pausing, _paused, _stopping, _finishRequested, _cancelled, _waitingForMic;
 }
 
+- (void)clearCountdown {
+    if (!_countdown) return;
+    [_timer invalidate];
+    _timer = nil;
+    [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
+    if (!_overlay)
+        [NSNotificationCenter.defaultCenter removeObserver:self
+            name:NSApplicationDidChangeScreenParametersNotification object:nil];
+    EaClipRecordCountdown *previous = _countdown;
+    _countdown = nil;
+    [previous close];
+}
+
 - (void)complete:(int)status {
     if (activeMenu != self) return;
+    [self clearCountdown];
     _gifJob = nil;
     _gifDirectory = nil;
     [NSNotificationCenter.defaultCenter removeObserver:self];
@@ -971,11 +1036,20 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
 }
 
 - (void)displayChanged:(NSNotification *)notification {
-    if (_overlay && ![_overlay matchesDisplay]) [self stop:nil];
+    if ((_countdown && ![_countdown matchesDisplay]) || (_overlay && ![_overlay matchesDisplay]))
+        [self stop:nil];
+}
+
+- (void)interruptCountdown:(NSNotification *)notification {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self interruptCountdown:notification]; });
+        return;
+    }
+    if (activeMenu == self && _countdown) [self stop:nil];
 }
 
 - (void)showTools:(id)sender {
-    if (!_starting && !_stopping && !_pausing && !_paused) [_overlay showControls];
+    if (!_countdown && !_starting && !_stopping && !_pausing && !_paused) [_overlay showControls];
 }
 
 - (void)hideTools:(id)sender {
@@ -990,6 +1064,11 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     return _parts.count ? movieText(@"正在继续录屏…",@"Resuming…") :
         movieText(@"正在准备录屏…",@"Preparing to Record…");
 }
+- (void)showCountdown {
+    [_countdown updateSeconds:_remaining];
+    _indicator.button.title = [NSString stringWithFormat:movieText(@"%d 秒后录屏",@"REC in %d s"),_remaining];
+    _cancel.title = movieText(@"取消倒计时",@"Cancel Countdown");
+}
 - (void)languageChanged:(NSNotification *)notification {
     _indicator.button.toolTip = _options.gif ? movieText(@"EaClip GIF 录屏 · 静音",@"EaClip GIF · Silent") :
         (_options.microphone ? movieText(@"EaClip 录屏 · 麦克风已启用",@"EaClip Recording · Microphone On") :
@@ -1002,7 +1081,8 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     _showTools.title = movieText(@"显示标注工具",@"Show Annotation Tools");
     _hideTools.title = movieText(@"隐藏工具并穿透",@"Hide Tools and Pass Clicks Through");
     // The timer and the encoder own their numeric progress. Do not restart either.
-    if (_gifJob) {
+    if (_countdown) [self showCountdown];
+    else if (_gifJob) {
         if (_gifJob.cancelled) _indicator.button.title = movieText(@"正在取消 GIF…",@"Cancelling GIF…");
         else if (![_indicator.button.title hasPrefix:@"GIF · "])
             _indicator.button.title = movieText(@"正在保存 GIF…",@"Saving GIF…");
@@ -1134,7 +1214,8 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
 }
 
 - (int)requestPauseChange {
-    if (_stopping || _starting || _pausing || _finishRequested || !_pause.enabled) return MovieTransition;
+    if (_countdown || _stopping || _starting || _pausing || _finishRequested || !_pause.enabled)
+        return MovieTransition;
     if (_paused) {
         if (_overlay && ![_overlay matchesDisplay]) { [self stop:nil]; return MovieDisplay; }
         [self startPart];
@@ -1145,6 +1226,13 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
 }
 
 - (void)stop:(id)sender {
+    if (_countdown) {
+        // No stream, segment directory or output was created yet. Quitting,
+        // stopping and the Cancel button all retire the same timer.
+        _cancelled = YES;
+        [self complete:MovieOK];
+        return;
+    }
     if (_waitingForMic) {
         // The system prompt cannot be dismissed by us. Retire its callback so
         // a delayed grant cannot begin recording after cancellation or quit.
@@ -1185,6 +1273,56 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
         return;
     }
     _indicator.button.title = [NSString stringWithFormat:@"● %02u:%02u", seconds / 60, seconds % 60];
+}
+
+- (void)tickCountdown:(NSTimer *)timer now:(NSTimeInterval)now {
+    if (activeMenu != self || !_countdown || timer != _timer || _cancelled || _finishRequested) return;
+    int left = movieCountdownLeft(_options.startDelay, _countdownStart, now);
+    if (left < 0 || left > _remaining || ![_countdown matchesDisplay]) {
+        [self stop:nil];
+        return;
+    }
+    if (left == _remaining) return;
+    _remaining = left;
+    if (left) {
+        [self showCountdown];
+        return;
+    }
+    [self clearCountdown];
+    _options.startDelay = 0;
+    [self languageChanged:nil];
+    [self startPart];
+}
+
+- (void)beginRecording:(EaClipRecordCountdown *)panel {
+    if (activeMenu != self || _countdown || _cancelled || _finishRequested || _movie) return;
+    if (!_options.startDelay) {
+        [self startPart];
+        return;
+    }
+    _countdown = panel;
+    _remaining = _options.startDelay;
+    if (![panel showOnDisplay:_displayID pixels:_options.region.selection imageSize:_options.region.imageSize
+                      seconds:_remaining target:self cancel:@selector(cancel:)]) {
+        [self complete:MovieDisplay];
+        return;
+    }
+    if (activeMenu != self || _countdown != panel) return;
+    [self showCountdown];
+    NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
+    for (NSString *name in @[NSWorkspaceWillSleepNotification, NSWorkspaceScreensDidSleepNotification,
+                             NSWorkspaceSessionDidResignActiveNotification]) {
+        [workspace addObserver:self selector:@selector(interruptCountdown:) name:name object:nil];
+    }
+    if (!_overlay)
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(displayChanged:)
+            name:NSApplicationDidChangeScreenParametersNotification object:nil];
+    _countdownStart = NSProcessInfo.processInfo.systemUptime;
+    __weak EaClipRecordMenu *owner = self;
+    _timer = [NSTimer timerWithTimeInterval:.1 repeats:YES block:^(NSTimer *timer) {
+        [owner tickCountdown:timer now:NSProcessInfo.processInfo.systemUptime];
+    }];
+    [NSRunLoop.mainRunLoop addTimer:_timer forMode:NSRunLoopCommonModes];
 }
 
 - (void)launch:(uint32_t)displayID url:(NSURL *)target options:(MovieOptions)options {
@@ -1230,7 +1368,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     _parts = [NSMutableArray array];
     _unconfirmed = [NSMutableArray array];
     _target = target;
-    [self startPart];
+    [self beginRecording:options.startDelay ? [EaClipRecordCountdown new] : nil];
 }
 
 - (void)startPart {
@@ -1400,12 +1538,18 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     [formatLabel sizeToFit];
     [formatLabel setFrameOrigin:NSMakePoint(0, 89)];
     [options addSubview:formatLabel];
-    _format = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(63,83,397,28) pullsDown:NO];
+    _format = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(63,83,206,28) pullsDown:NO];
     [_format addItemsWithTitles:@[movieText(@"MP4 视频",@"MP4 Video"),movieText(@"GIF 动图（静音）",@"Animated GIF (silent)")]];
     _format.accessibilityLabel = formatLabel.stringValue;
     _format.target = self;
     _format.action = @selector(formatChanged:);
     [options addSubview:_format];
+    NSTextField *delayLabel = [NSTextField labelWithString:movieText(@"倒计时",@"Start in")];
+    [delayLabel sizeToFit];
+    [delayLabel setFrameOrigin:NSMakePoint(286,89)];
+    NSPopUpButton *delay = movieDelayPicker(delayLabel.stringValue);
+    [options addSubview:delayLabel];
+    [options addSubview:delay];
     _gifHint = [NSTextField wrappingLabelWithString:[NSString stringWithFormat:movieText(
         @"静音，录满 %d 秒自动停止（暂停不计时）。%d 帧/秒，最长边不超过 %d 像素，按时长自动缩放。仅保存 GIF，最大 64 MiB。",
         @"Silent. Stops at %d s, excluding pauses. %d fps, auto-scaled to a long edge of at most %d px. Saves only a GIF, up to 64 MiB."),
@@ -1475,6 +1619,11 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
             }
             MovieOptions settings = movieDefaults();
             settings.region = region;
+            settings.startDelay = movieDelay(delay.indexOfSelectedItem);
+            if (settings.startDelay < 0) {
+                [self complete:MovieOK];
+                return;
+            }
             settings.fps = rate.titleOfSelectedItem.intValue;
             settings.shortSide = resolution.indexOfSelectedItem == 0 ? 720 :
                                  resolution.indexOfSelectedItem == 1 ? 1080 : 2160;
@@ -1487,7 +1636,78 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
         }
     }];
 }
+#ifdef RUSTSHOT_SMOKE
++ (int)checkCountdown {
+    if (!NSThread.isMainThread || activeMenu) return 1;
+    NSPopUpButton *picker = movieDelayPicker(@"Test");
+    if (picker.numberOfItems != 6 || picker.indexOfSelectedItem != 0) return 2;
+    for (NSInteger i = 0; i < picker.numberOfItems; ++i) {
+        [picker selectItemAtIndex:i];
+        if (movieDelay(picker.indexOfSelectedItem) != picker.titleOfSelectedItem.intValue) return 3;
+    }
+    for (int action = 0; action < 7; ++action) {
+        RSCountdownProbe *probe = [RSCountdownProbe new];
+        EaClipRecordMenu *menu = probe;
+        activeMenu = menu;
+        atomic_store(&interactiveBusy, true);
+        menu->_options = movieFormat(movieDefaults(), action % 2);
+        menu->_options.startDelay = action == 0 ? 0 : 3;
+        EaClipOffscreenCountdown *panel = [EaClipOffscreenCountdown new];
+        [menu beginRecording:panel];
+        if (action == 0) {
+            if (probe.starts != 1 || menu->_timer || menu->_countdown) return 4;
+            [menu complete:MovieOK];
+            continue;
+        }
+        NSTimer *tick = menu->_timer;
+        NSTimeInterval since = menu->_countdownStart;
+        if (![panel checkOffscreenSeconds:3] || !tick.valid || probe.starts ||
+            [menu requestPauseChange] != MovieTransition || menu->_movie) return 5;
+        [menu tickCountdown:nil now:since+5];
+        [menu tickCountdown:tick now:since+1.25];
+        [menu languageChanged:nil];
+        if (![panel checkOffscreenSeconds:2] || menu->_countdownStart != since) return 6;
+        [menu tickCountdown:tick now:since+2.99];
+        if (![panel checkOffscreenSeconds:1] || probe.starts) return 7;
+        if (action == 1) {
+            if (![panel pressCancelForTest]) return 8;
+        } else if (action == 2) {
+            [menu stop:nil];
+        } else if (action == 3) {
+            [menu interruptCountdown:nil];
+        } else if (action == 4) {
+            panel.displayGone = YES;
+            [menu displayChanged:nil];
+        } else {
+            [menu tickCountdown:tick now:since+3];
+            if (probe.starts != 1 || menu->_countdown || menu->_options.startDelay ||
+                menu->_elapsed != 0 || menu->_startTime != 0) return 9;
+            [menu tickCountdown:tick now:since+4];
+            if (probe.starts != 1) return 10;
+            menu->_pause = [NSMenuItem new];
+            menu->_pause.enabled = YES;
+            menu->_paused = YES;
+            if ([menu requestPauseChange] || probe.starts != 2 || menu->_timer) return 11;
+            [menu complete:MovieOK];
+        }
+        [menu tickCountdown:tick now:since+10];
+        if (activeMenu || atomic_load(&interactiveBusy) || menu->_countdown || menu->_timer ||
+            tick.valid || [panel pressCancelForTest] || probe.starts != (action < 5 ? 0 : 2))
+            return 12;
+    }
+    return 0;
+}
+#endif
 @end
+
+#ifdef RUSTSHOT_SMOKE
+int rustshot_movie_countdown_smoke(void) {
+    @autoreleasepool {
+        if (@available(macOS 15.0, *)) return [EaClipRecordMenu checkCountdown];
+        return -1;
+    }
+}
+#endif
 
 bool rustshot_movie_busy(void) { return atomic_load(&interactiveBusy); }
 
@@ -1530,6 +1750,27 @@ int rustshot_movie_toggle_pause(void) {
 
 int rustshot_movie_region(uint32_t displayID, CGRect selectionPixels, CGSize imagePixels) {
     return interactiveMovie(true, displayID, (MovieRegion){true, selectionPixels, imagePixels});
+}
+
+int rustshot_movie_countdown_test(void) {
+    const int expected[] = {0,1,2,3,5,10};
+    if (movieDefaults().startDelay || movieDelay(-1) != -1 || movieDelay(6) != -1) return 1;
+    for (int i = 0; i < 6; ++i) {
+        MovieOptions options = movieDefaults();
+        int seconds = options.startDelay = movieDelay(i);
+        if (seconds != expected[i] || movieFormat(options,YES).startDelay != seconds ||
+            movieFormat(options,NO).startDelay != seconds) return 2;
+        if (!seconds) continue;
+        for (int t = 0; t < seconds; ++t) {
+            if (movieCountdownLeft(seconds,100,100+t) != seconds-t ||
+                movieCountdownLeft(seconds,100,100+t+.999) != seconds-t) return 3;
+        }
+        if (movieCountdownLeft(seconds,100,100+seconds) ||
+            movieCountdownLeft(seconds,100,110+seconds)) return 4;
+    }
+    if (movieCountdownLeft(3,10,9) != -1 || movieCountdownLeft(3,10,NAN) != -1 ||
+        movieCountdownLeft(3,INFINITY,1) != -1 || movieCountdownLeft(0,10,11) != -1) return 5;
+    return 0;
 }
 
 // Exercise both cancellation waits with no screen query, live stream,

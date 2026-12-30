@@ -7,6 +7,9 @@
 
 static const CGFloat rowHeight = 40, rowsTop = 50;
 static const NSInteger linkHit = -4, pinHit = -3, closeHit = -2, noHit = -1;
+typedef NS_ENUM(NSInteger, ECWheelTarget) {
+    ECWheelIdle, ECWheelList, ECWheelPreview, ECWheelCancelled,
+};
 
 @interface ECQuickPanel : NSPanel
 @end
@@ -26,6 +29,10 @@ static const NSInteger linkHit = -4, pinHit = -3, closeHit = -2, noHit = -1;
 @property(nonatomic) NSInteger selected, first, visibleRows, pressed;
 @property(nonatomic) NSPoint hoverAnchor;
 @property(nonatomic) CGFloat scrollRemainder;
+@property(nonatomic) ECWheelTarget wheelTarget;
+@property(nonatomic) BOOL previewMomentum;
+@property(nonatomic) CGFloat previewOffset, previewMaximum;
+@property(nonatomic, strong) NSTextStorage *previewStorage;
 @property(nonatomic, strong) NSTrackingArea *tracking;
 @property(nonatomic) uint64_t imageRevision;
 @property(nonatomic, strong) NSData *pendingImage;
@@ -61,6 +68,7 @@ static BOOL validString(NSString *text, NSUInteger limit) {
 // The host validates the original and owns all navigation. Only allow the
 // button on the corresponding unmasked text row, never a title or HTML.
 static BOOL linkRow(NSDictionary *item) {
+    if ([item[@"previewTruncated"] boolValue]) return NO;
     if (![item[@"kind"] isEqual:@"link"] && ![item[@"kind"] isEqual:@"text"]) return NO;
     NSString *body = item[@"preview"];
     if (!body.length || [body lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 2048 ||
@@ -91,7 +99,8 @@ static NSDictionary *readModel(const uint8_t *json, size_t len) {
             !validString(item[@"title"], 200) || !validString(item[@"preview"], 4096) ||
             ![item[@"kind"] isKindOfClass:NSString.class] || ![types containsObject:item[@"kind"]])
             return nil;
-        if (item[@"canOpen"] && !isFlag(item[@"canOpen"])) return nil;
+        if ((item[@"canOpen"] && !isFlag(item[@"canOpen"])) ||
+            (item[@"previewTruncated"] && !isFlag(item[@"previewTruncated"]))) return nil;
         if ([item[@"kind"] isEqual:@"masked"] &&
             ([item[@"title"] length] || [item[@"preview"] length])) return nil;
         if ([item[@"kind"] isEqual:@"queue"] &&
@@ -251,6 +260,12 @@ static NSString *rowPreview(NSDictionary *item, BOOL english) {
     return english ? @"No preview" : @"暂无预览";
 }
 
+static NSString *previewHeading(NSDictionary *item, BOOL link, BOOL english) {
+    if ([item[@"previewTruncated"] boolValue] && ![item[@"kind"] isEqual:@"masked"])
+        return english ? @"Truncated" : @"预览已截断";
+    return kindName(link ? @"link" : item[@"kind"], english);
+}
+
 static NSString *kindSymbol(NSString *type) {
     if ([type isEqualToString:@"image"]) return @"photo";
     if ([type isEqualToString:@"html"]) return @"doc.richtext";
@@ -276,6 +291,10 @@ static NSString *kindSymbol(NSString *type) {
 - (NSMenu *)menuForEvent:(NSEvent *)event { return nil; }
 
 - (CGFloat)split { return floor(self.bounds.size.width * .46); }
+- (NSRect)previewRect {
+    CGFloat width = NSWidth(self.bounds), bottom = NSHeight(self.bounds) - footerHeight(width);
+    return NSMakeRect(self.split + 9, rowsTop + 2, width - self.split - 18, bottom - rowsTop - 12);
+}
 - (NSRect)closeRect { return NSMakeRect(NSMaxX(self.bounds) - 38, 9, 26, 26); }
 - (NSRect)pinRect { return NSMakeRect(NSMinX(self.closeRect) - 68, 9, 60, 26); }
 - (BOOL)canPin {
@@ -308,6 +327,10 @@ static NSString *kindSymbol(NSString *type) {
     _pendingImage = nil;
     _preview = nil;
     _richText = nil;
+    _previewStorage = nil;
+    _previewOffset = _previewMaximum = 0;
+    _previewMomentum = NO;
+    if (_wheelTarget == ECWheelPreview) _wheelTarget = ECWheelCancelled;
     _unavailable = NO;
     self.needsDisplay = YES;
 }
@@ -353,6 +376,8 @@ static NSString *kindSymbol(NSString *type) {
     if (!_callback || surface() != self) return;
     if (hypot(point.x - _hoverAnchor.x, point.y - _hoverAnchor.y) < 3) return;
     _hoverAnchor = point;
+    if (_wheelTarget == ECWheelPreview || _wheelTarget == ECWheelCancelled) return;
+    _previewMomentum = NO;
     NSInteger hit = [self hit:point];
     BOOL actionHovered = hit == pinHit || hit == linkHit;
     if (_closeHovered != (hit == closeHit) || _pinHovered != actionHovered) {
@@ -378,6 +403,25 @@ static NSString *kindSymbol(NSString *type) {
     _hoverAnchor = point;
     _pressed = noHit;
     if (!isfinite(amount) || amount == 0) return;
+    BOOL inside = NSPointInRect(point, self.previewRect);
+    // Keep an entire gesture in the pane where it began. Reaching a boundary
+    // or crossing the divider cannot select a different item for Option-up.
+    if (_wheelTarget == ECWheelCancelled || !NSPointInRect(point, self.bounds)) return;
+    if (point.x >= self.split && !inside) {
+        _scrollRemainder = 0;
+        return;
+    }
+    if (inside || _wheelTarget == ECWheelPreview) {
+        _scrollRemainder = 0;
+        if (!inside || _wheelTarget == ECWheelList || _previewMaximum <= 0) return;
+        CGFloat distance = precise ? amount : amount * 20;
+        CGFloat next = MIN(_previewMaximum, MAX(0, _previewOffset - distance));
+        if (next != _previewOffset) {
+            _previewOffset = next;
+            [self setNeedsDisplayInRect:self.previewRect];
+        }
+        return;
+    }
     NSInteger step = amount < 0 ? 1 : -1;
     if (precise) {
         if (_scrollRemainder * amount < 0) _scrollRemainder = 0;
@@ -391,14 +435,36 @@ static NSString *kindSymbol(NSString *type) {
     NSInteger count = (NSInteger)_items.count;
     [self changeTo:((_selected + step) % count + count) % count];
 }
-- (void)scrollWheel:(NSEvent *)event {
-    if (event.momentumPhase != NSEventPhaseNone) return;
-    if (event.phase & (NSEventPhaseEnded | NSEventPhaseCancelled)) {
+- (void)scrollBy:(CGFloat)amount precise:(BOOL)precise point:(NSPoint)point
+           phase:(NSEventPhase)phase momentum:(NSEventPhase)momentum {
+    if (momentum != NSEventPhaseNone) {
+        // Only the same preview may coast. In particular, inertial events
+        // from the list or a previous panel can never change the selection.
+        if (!NSPointInRect(point, self.previewRect) ||
+            (momentum & (NSEventPhaseEnded | NSEventPhaseCancelled))) _previewMomentum = NO;
+        if (_previewMomentum) [self wheel:amount precise:precise point:point];
+        return;
+    }
+    _previewMomentum = NO;
+    if (phase & (NSEventPhaseEnded | NSEventPhaseCancelled)) {
+        _previewMomentum = _wheelTarget == ECWheelPreview && (phase & NSEventPhaseEnded) &&
+            NSPointInRect(point, self.previewRect);
+        _wheelTarget = ECWheelIdle;
+        _hoverAnchor = point;
         _scrollRemainder = 0;
         return;
     }
-    if (event.phase & NSEventPhaseBegan) _scrollRemainder = 0;
-    [self wheel:event.scrollingDeltaY precise:event.hasPreciseScrollingDeltas point:[self eventPoint:event]];
+    if (phase == NSEventPhaseNone) {
+        _wheelTarget = ECWheelIdle;
+    } else if ((phase & (NSEventPhaseBegan | NSEventPhaseMayBegin)) || _wheelTarget == ECWheelIdle) {
+        _wheelTarget = point.x >= self.split ? ECWheelPreview : ECWheelList;
+        _scrollRemainder = 0;
+    }
+    [self wheel:amount precise:precise point:point];
+}
+- (void)scrollWheel:(NSEvent *)event {
+    [self scrollBy:event.scrollingDeltaY precise:event.hasPreciseScrollingDeltas
+             point:[self eventPoint:event] phase:event.phase momentum:event.momentumPhase];
 }
 - (void)pressAt:(NSPoint)point {
     if (_staleLink && NSPointInRect(point, self.pinRect)) {
@@ -475,6 +541,49 @@ static NSString *kindSymbol(NSString *type) {
     return ceil(NSHeight(used)) <= NSHeight(inside) && ceil(NSWidth(used)) <= NSWidth(inside) ? link : nil;
 }
 
+// The bounded preview is inert text. Keep one layout for this selection and
+// draw just the visible glyphs, even for thousands of short lines. No text
+// view, responder, data detector or HTML importer participates in scrolling.
+- (void)drawTextPreview:(NSDictionary *)item inside:(NSRect)inside {
+    if (!_previewStorage) {
+        if (_richText && [item[@"kind"] isEqual:@"html"]) {
+            _previewStorage = [[NSTextStorage alloc] initWithAttributedString:_richText];
+        } else {
+            NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
+            style.lineSpacing = 3;
+            style.lineBreakMode = NSLineBreakByWordWrapping;
+            _previewStorage = [[NSTextStorage alloc] initWithString:rowPreview(item, _english)
+                attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:14],
+                    NSForegroundColorAttributeName:NSColor.labelColor, NSParagraphStyleAttributeName:style}];
+        }
+        NSLayoutManager *layout = [NSLayoutManager new];
+        NSTextContainer *container = [[NSTextContainer alloc] initWithContainerSize:
+            NSMakeSize(NSWidth(inside), CGFLOAT_MAX)];
+        container.lineFragmentPadding = 0;
+        [layout addTextContainer:container];
+        [_previewStorage addLayoutManager:layout];
+    }
+    NSLayoutManager *layout = _previewStorage.layoutManagers.firstObject;
+    NSTextContainer *container = layout.textContainers.firstObject;
+    if (container.containerSize.width != NSWidth(inside))
+        container.containerSize = NSMakeSize(NSWidth(inside), CGFLOAT_MAX);
+    [layout ensureLayoutForTextContainer:container];
+    CGFloat height = ceil(NSMaxY([layout usedRectForTextContainer:container]));
+    _previewMaximum = MAX(0, height - NSHeight(inside));
+    _previewOffset = MIN(_previewOffset, _previewMaximum);
+    NSRect viewport = NSMakeRect(0, _previewOffset, NSWidth(inside), NSHeight(inside));
+    NSRange visible = [layout glyphRangeForBoundingRect:viewport inTextContainer:container];
+    [NSGraphicsContext saveGraphicsState];
+    NSRectClip(inside);
+    [layout drawGlyphsForGlyphRange:visible atPoint:NSMakePoint(NSMinX(inside), NSMinY(inside) - _previewOffset)];
+    [NSGraphicsContext restoreGraphicsState];
+    if (_previewMaximum > 0) {
+        CGFloat page = NSHeight(inside), thumb = MIN(page, MAX(16, floor(page * page / height)));
+        CGFloat y = NSMinY(inside) + (page - thumb) * _previewOffset / _previewMaximum;
+        fillRound(NSMakeRect(NSMaxX(inside) + 6, floor(y), 3, thumb), 1.5, NSColor.tertiaryLabelColor);
+    }
+}
+
 - (void)drawPreview:(NSRect)area link:(NSAttributedString *)link {
     NSDictionary *item = _items[_selected];
     fillRound(area, 9, NSColor.controlBackgroundColor);
@@ -499,26 +608,16 @@ static NSString *kindSymbol(NSString *type) {
         [NSGraphicsContext restoreGraphicsState];
         return;
     }
-    if (link || (_richText && [item[@"kind"] isEqual:@"html"])) {
+    if (link) {
+        _previewMaximum = _previewOffset = 0;
         [NSGraphicsContext saveGraphicsState];
         NSRectClip(inside);
-        NSAttributedString *text = link ?: _richText;
-        [text drawWithRect:inside options:NSStringDrawingUsesLineFragmentOrigin |
-            NSStringDrawingUsesFontLeading | (link ? 0 : NSStringDrawingTruncatesLastVisibleLine) context:nil];
+        [link drawWithRect:inside options:NSStringDrawingUsesLineFragmentOrigin |
+            NSStringDrawingUsesFontLeading context:nil];
         [NSGraphicsContext restoreGraphicsState];
         return;
     }
-    NSString *text = rowPreview(item, _english);
-    NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
-    style.lineSpacing = 3;
-    style.lineBreakMode = NSLineBreakByWordWrapping;
-    [NSGraphicsContext saveGraphicsState];
-    NSRectClip(inside);
-    [text drawWithRect:inside options:NSStringDrawingUsesLineFragmentOrigin |
-        NSStringDrawingUsesFontLeading | NSStringDrawingTruncatesLastVisibleLine
-        attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:14],
-            NSForegroundColorAttributeName:NSColor.labelColor, NSParagraphStyleAttributeName:style}];
-    [NSGraphicsContext restoreGraphicsState];
+    [self drawTextPreview:item inside:inside];
 }
 
 - (void)drawFooter:(NSRect)area {
@@ -526,7 +625,7 @@ static NSString *kindSymbol(NSString *type) {
     NSString *main = _paste ? (_english ? @"Release ⌥ to paste" : @"松开 ⌥ 粘贴") :
                               (_english ? @"Click an item to copy" : @"单击条目复制");
     NSString *keys = _paste ? (_english ? @"↑ ↓ Select     Esc Cancel" : @"↑ ↓ 选择     Esc 取消") :
-                              (_english ? @"Scroll to select     Right-click to cancel" : @"滚轮选择     右键取消");
+                              (_english ? @"Scroll list to select     Right-click to cancel" : @"滚动列表选择     右键取消");
     if (_items.count == 1) {
         keys = _paste ? (_english ? @"Esc Cancel" : @"Esc 取消") :
                         (_english ? @"Right-click to cancel" : @"右键取消");
@@ -564,7 +663,7 @@ static NSString *kindSymbol(NSString *type) {
              NSColor.secondaryLabelColor, NSTextAlignmentRight);
     CGFloat footer = footerHeight(width);
     CGFloat bottom = bounds.size.height - footer;
-    NSRect area = NSMakeRect(split + 9, rowsTop + 2, width - split - 18, bottom - rowsTop - 12);
+    NSRect area = self.previewRect;
     NSAttributedString *link = [self linkFitting:area];
     NSString *kind = link ? @"link" : _items[_selected][@"kind"];
     drawSymbol(kindSymbol(kind), NSMakeRect(split + 16, 14, 16, 16), NSColor.controlAccentColor);
@@ -579,7 +678,7 @@ static NSString *kindSymbol(NSString *type) {
         drawLine(action, NSMakeRect(pin.origin.x + 22, 9, 34, 26),
                  [NSFont systemFontOfSize:12 weight:NSFontWeightMedium], tint, NSTextAlignmentCenter);
     }
-    drawLine(kindName(kind, _english), NSMakeRect(split + 40, 0, titleWidth, 44),
+    drawLine(previewHeading(_items[_selected], link != nil, _english), NSMakeRect(split + 40, 0, titleWidth, 44),
              [NSFont systemFontOfSize:13 weight:NSFontWeightMedium], NSColor.secondaryLabelColor, NSTextAlignmentLeft);
     NSRect close = self.closeRect;
     fillRound(close, 13, [NSColor.labelColor colorWithAlphaComponent:_closeHovered ? .15 : .07]);
@@ -672,6 +771,7 @@ void ec_quick_panel_language(uint64_t session, bool english) {
     ECQuickSurface *view = surface();
     if (!view || session != view.session || view.english == english) return;
     view.english = english;
+    view.previewStorage = nil;
     view.needsDisplay = YES;
 }
 
@@ -695,6 +795,7 @@ void ec_quick_panel_rich(uint64_t session, uint32_t index, const uint8_t *runs, 
     if (!view || session != view.session || index != view.selected ||
         ![view.items[index][@"kind"] isEqual:@"html"]) return;
     view.richText = richPreview(runs, len);
+    view.previewStorage = nil;
     view.needsDisplay = YES;
 }
 
@@ -723,6 +824,7 @@ void ec_quick_panel_close(uint64_t session) {
     view.pendingImage = nil;
     view.preview = nil;
     view.richText = nil;
+    view.previewStorage = nil;
     [retired orderOut:nil];
     [retired close];
 }
@@ -848,6 +950,86 @@ static BOOL paintFixture(ECQuickSurface *view, NSAppearanceName appearance) {
 }
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"Quick panel failure on line %d\n",__LINE__); return 1; } } while (0)
+
+static int checkPreviewScrolling(void) {
+    NSString *body = [@"头\n" stringByPaddingToLength:3000 withString:@"A. 中 English\n" startingAtIndex:0];
+    NSString *address = @"https://example.org/";
+    NSString *longLink = [address stringByPaddingToLength:1900 withString:@"z" startingAtIndex:0];
+    NSArray *rows = @[
+        @{@"kind":@"text", @"title":@"较长", @"preview":body, @"pinned":@NO, @"previewTruncated":@YES},
+        @{@"kind":@"html", @"title":@"Rich", @"preview":body, @"pinned":@YES},
+        @{@"kind":@"masked", @"title":@"", @"preview":@"", @"pinned":@NO},
+        @{@"kind":@"link", @"title":@"long", @"preview":longLink, @"pinned":@NO, @"canOpen":@YES},
+        @{@"kind":@"text", @"title":@"cut", @"preview":address, @"pinned":@NO,
+          @"previewTruncated":@YES, @"canOpen":@YES},
+        @{@"kind":@"link", @"title":@"short", @"preview":address, @"pinned":@NO, @"canOpen":@YES}
+    ];
+    NSData *model = [NSJSONSerialization dataWithJSONObject:@{@"selected":@0, @"items":rows} options:0 error:NULL];
+    NSData *rich = [NSJSONSerialization dataWithJSONObject:@[@{@"text":body, @"flags":@5}] options:0 error:NULL];
+    NSWindow *key = NSApp.keyWindow;
+    for (int mode = 0; mode < 2; ++mode) {
+        uint64_t session = 61 + mode;
+        uint32_t calls = testCount;
+        CHECK(ec_quick_panel_show(session, model.bytes, model.length, true, mode != 0, fixtureEvent));
+        ECQuickSurface *view = surface();
+        NSPoint inside = fixturePoint(view.previewRect), list = fixturePoint([view rowRect:1]);
+        CHECK(paintFixture(view, NSAppearanceNameAqua) && view.previewMaximum > 200);
+        CHECK([previewHeading(view.items[0], NO, YES) isEqual:@"Truncated"]);
+        [view pressAt:list];
+        [view wheel:-1 precise:NO point:inside];
+        [view releaseAt:list];
+        CHECK(view.previewOffset == 20 && view.selected == 0 && testCount == calls);
+        ec_quick_panel_language(session, false);
+        CHECK(paintFixture(view, NSAppearanceNameDarkAqua) && view.previewOffset == 20);
+        CHECK([previewHeading(view.items[0], NO, NO) isEqual:@"预览已截断"]);
+        [view scrollBy:-12.5 precise:YES point:inside phase:NSEventPhaseBegan momentum:NSEventPhaseNone];
+        [view pointerMoved:list];
+        [view scrollBy:-40 precise:YES point:list phase:NSEventPhaseChanged momentum:NSEventPhaseNone];
+        CHECK(view.previewOffset == 32.5 && view.selected == 0 && testCount == calls);
+        [view scrollBy:0 precise:YES point:inside phase:NSEventPhaseEnded momentum:NSEventPhaseNone];
+        [view scrollBy:-10 precise:YES point:inside phase:NSEventPhaseNone momentum:NSEventPhaseBegan];
+        CHECK(view.previewOffset == 42.5);
+        [view scrollBy:-100 precise:YES point:list phase:NSEventPhaseNone momentum:NSEventPhaseChanged];
+        CHECK(view.previewOffset == 42.5 && view.selected == 0 && testCount == calls);
+        [view wheel:-1e6 precise:YES point:inside];
+        [view wheel:-1 precise:NO point:inside];
+        CHECK(view.previewOffset == view.previewMaximum && paintFixture(view, NSAppearanceNameDarkAqua));
+        [view wheel:1e6 precise:YES point:inside];
+        CHECK(view.previewOffset == 0 && view.selected == 0 && testCount == calls);
+
+        [view scrollBy:-48 precise:YES point:inside phase:NSEventPhaseBegan momentum:NSEventPhaseNone];
+        CHECK(ec_quick_panel_select(session, 1) && !view.previewStorage && view.previewOffset == 0);
+        CHECK(paintFixture(view, NSAppearanceNameAqua) && view.previewMaximum > 200);
+        [view scrollBy:-96 precise:YES point:inside phase:NSEventPhaseChanged momentum:NSEventPhaseNone];
+        [view scrollBy:0 precise:YES point:inside phase:NSEventPhaseEnded momentum:NSEventPhaseNone];
+        [view scrollBy:-40 precise:YES point:inside phase:NSEventPhaseNone momentum:NSEventPhaseChanged];
+        CHECK(view.previewOffset == 0);
+        [view wheel:-30 precise:YES point:inside];
+        ec_quick_panel_rich(session, 1, rich.bytes, rich.length);
+        CHECK(paintFixture(view, NSAppearanceNameDarkAqua) && view.previewOffset == 30);
+        CHECK([view.previewStorage attribute:NSUnderlineStyleAttributeName atIndex:1 effectiveRange:NULL]);
+        [view wheel:-1 precise:NO point:inside];
+        CHECK(view.previewOffset == 50 && view.selected == 1 && testCount == calls);
+        CHECK(ec_quick_panel_select(session, 2) && paintFixture(view, NSAppearanceNameAqua));
+        CHECK(view.previewOffset == 0 && [view.previewStorage.string isEqual:rowPreview(rows[2], NO)]);
+
+        CHECK(ec_quick_panel_select(session, 3) && paintFixture(view, NSAppearanceNameAqua));
+        [view wheel:-1e6 precise:YES point:inside];
+        CHECK(view.previewOffset > 0 && paintFixture(view, NSAppearanceNameAqua) && !view.linkPainted);
+        CHECK(ec_quick_panel_select(session, 4) && paintFixture(view, NSAppearanceNameAqua));
+        CHECK(!view.linkPainted && view.previewOffset == 0 && testCount == calls);
+        CHECK(ec_quick_panel_select(session, 5) && paintFixture(view, NSAppearanceNameAqua));
+        [view wheel:-1 precise:NO point:inside];
+        CHECK(view.linkPainted && view.previewOffset == 0 && testCount == calls && view.selected == 5);
+        [view scrollBy:-24 precise:YES point:list phase:NSEventPhaseBegan momentum:NSEventPhaseNone];
+        [view scrollBy:0 precise:YES point:list phase:NSEventPhaseEnded momentum:NSEventPhaseNone];
+        [view scrollBy:-48 precise:YES point:list phase:NSEventPhaseNone momentum:NSEventPhaseBegan];
+        CHECK(testCount == calls + 1 && testAction == ECQuickPanelChanged && view.selected == 0);
+        CHECK(!activePanel.visible && NSApp.keyWindow == key);
+        ec_quick_panel_close(session);
+    }
+    return 0;
+}
 
 int main(void) {
     @autoreleasepool {
@@ -1058,6 +1240,8 @@ int main(void) {
         CHECK(paintFixture(stale,NSAppearanceNameAqua) && ec_quick_panel_select(60,1));
         [stale pressAt:fixturePoint(stale.pinRect)];
         CHECK(!activePanel && testCount == 14 && testAction == ECQuickPanelCancel);
+        CHECK(checkPreviewScrolling() == 0);
+        puts("Quick Copy and Paste scrolled text and rich previews without switching or confirming rows.");
         puts("Quick Paste web links required a complete painted address and one explicit click.");
         puts("Quick Paste panel interactions passed");
         puts("Quick Paste panel language changes preserved masked content, thumbnails and focus.");

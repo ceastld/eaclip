@@ -27,6 +27,9 @@ pub struct MacQuickRow {
     pub number: i32,
     /// A mask applied to only the visible prefix could miss a secret.
     pub truncated: bool,
+    /// Titles and process names have independent, smaller display limits.
+    #[serde(skip)]
+    pub preview_truncated: bool,
 }
 
 fn bounded(value: &str, max: usize, multiline: bool) -> (String, bool) {
@@ -94,6 +97,7 @@ fn summary(item: &ClipRecord) -> Option<MacQuickRow> {
         pinned: item.is_top,
         number: 0,
         truncated: short_title || short_source || short_preview,
+        preview_truncated: short_preview,
     })
 }
 
@@ -1246,6 +1250,21 @@ fn samples(n: usize) -> Vec<ClipRecord> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_quick_preview_distinguishes_body_and_metadata_truncation() {
+        let mut item = ClipRecord::new_text("🦀".repeat(4095), "fixture");
+        item.title = Some("标".repeat(201));
+        let row = summary(&item).unwrap();
+        assert!(row.truncated && !row.preview_truncated);
+        assert_eq!(row.preview, item.body_text.as_deref().unwrap());
+        item.title = None;
+        item.body_text.as_mut().unwrap().push('末');
+        let row = summary(&item).unwrap();
+        assert!(row.truncated && row.preview_truncated);
+        assert_eq!(row.preview, format!("{}…", "🦀".repeat(4094)));
+        assert!(item.body_text.as_deref().unwrap().ends_with('末'));
+    }
 
     #[test]
     fn macos_quick_summary_bounds_unicode_and_omits_paths_and_commands() {
