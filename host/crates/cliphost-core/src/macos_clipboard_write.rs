@@ -1,6 +1,7 @@
 //! Prepare owned data on the caller. AppKit items live only on the commit
 //! thread, and no pasteboard contents are read to publish a copy.
 use super::{clipboard, require_output_projection, ClipKind, ClipRecord, PreparedClipboard};
+use crate::i18n::tr;
 use crate::{cf_html, clipboard_sync, storage_core::resources};
 use std::{
     collections::HashSet,
@@ -9,7 +10,10 @@ use std::{
     path::Path,
 };
 
-pub(super) const UNSUPPORTED: &str = "macOS 暂不支持复制这种内容。";
+pub(super) const UNSUPPORTED: crate::i18n::Text = crate::i18n::Text(
+    "macOS 暂不支持复制这种内容。",
+    "Copying this content is unavailable on macOS.",
+);
 const TEXT: &CStr = c"public.utf8-plain-text";
 const HTML: &CStr = c"public.html";
 const RTF: &CStr = c"public.rtf";
@@ -73,9 +77,13 @@ impl Board {
 
     fn version(&self) -> Result<i64, String> {
         let version = unsafe { eaclip_write_version(self.0) };
-        (version >= 0)
-            .then_some(version)
-            .ok_or_else(|| "无法连接到 macOS 剪贴板服务。".into())
+        (version >= 0).then_some(version).ok_or_else(|| {
+            tr(
+                "无法连接到 macOS 剪贴板服务。",
+                "Could not connect to the macOS clipboard service.",
+            )
+            .into()
+        })
     }
 }
 
@@ -121,7 +129,7 @@ fn prepare_on_board(
     let version = board.version()?;
     let items = build()?;
     if items.is_empty() {
-        return Err("没有可复制的内容。".into());
+        return Err(tr("没有可复制的内容。", "There is nothing to copy.").into());
     }
     Ok(PreparedClipboard {
         macos: Some(Prepared {
@@ -140,14 +148,16 @@ pub(super) fn prepare_text(text: &str) -> Result<PreparedClipboard, String> {
 /// Only this one plain representation belongs on the board.
 pub(crate) fn prepare_reviewed_text(text: &str) -> Result<(PreparedClipboard, i64), String> {
     if text.is_empty() || text.contains('\0') || text.len() > crate::text_actions::macos::LIMIT {
-        return Err(UNSUPPORTED.into());
+        return Err(UNSUPPORTED.get().into());
     }
     #[cfg(not(test))]
     if pasteboard_version().is_none() {
-        return Err(UNSUPPORTED.into());
+        return Err(UNSUPPORTED.get().into());
     }
-    let payload = prepare_on_board(Board::new(), || Ok(vec![vec![(TEXT, text.as_bytes().to_vec())]]))?;
-    let version = payload.macos.as_ref().ok_or(UNSUPPORTED)?.version;
+    let payload = prepare_on_board(Board::new(), || {
+        Ok(vec![vec![(TEXT, text.as_bytes().to_vec())]])
+    })?;
+    let version = payload.macos.as_ref().ok_or(UNSUPPORTED.get())?.version;
     Ok((payload, version))
 }
 
@@ -160,7 +170,7 @@ fn append_files(
     // including when the selected path happens to be an image.
     let existing = clipboard::copy_files_existing(paths);
     if existing.is_empty() {
-        return Err("找不到可复制的文件。".into());
+        return Err(tr("找不到可复制的文件。", "No files are available to copy.").into());
     }
     append_urls(items, &existing, seen)
 }
@@ -171,7 +181,12 @@ fn append_urls(
     seen: &mut HashSet<String>,
 ) -> Result<(), String> {
     for path in paths {
-        let url = url::Url::from_file_path(path).map_err(|_| "需要本地文件的绝对路径。")?;
+        let url = url::Url::from_file_path(path).map_err(|_| {
+            tr(
+                "需要本地文件的绝对路径。",
+                "An absolute path to a local file is required.",
+            )
+        })?;
         if seen.insert(path.clone()) {
             items.push(vec![(FILE, url.to_string().into_bytes())]);
         }
@@ -203,15 +218,19 @@ fn image_item(path: &Path, gif_only: bool) -> Result<Item, String> {
 fn image_bytes_item(bytes: Vec<u8>, gif_only: bool) -> Result<Item, String> {
     use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
     if bytes.len() > clipboard_sync::MAX_IMAGE_BYTES {
-        return Err("图片超过剪贴板限制。".into());
+        return Err(tr(
+            "图片超过剪贴板限制。",
+            "The image exceeds the clipboard size limit.",
+        )
+        .into());
     }
-    let format = image::guess_format(&bytes).map_err(|_| UNSUPPORTED)?;
+    let format = image::guess_format(&bytes).map_err(|_| UNSUPPORTED.get())?;
     if gif_only && format != ImageFormat::Gif {
-        return Err("所选文件不是 GIF。".into());
+        return Err(tr("所选文件不是 GIF。", "The selected file is not a GIF.").into());
     }
     if format == ImageFormat::Png {
         if !bytes.ends_with(b"\0\0\0\0IEND\xae\x42\x60\x82") {
-            return Err("PNG 数据不完整。".into());
+            return Err(tr("PNG 数据不完整。", "The PNG data is incomplete.").into());
         }
         clipboard_sync::validate_image(&bytes)?;
         return Ok(vec![(PNG, bytes)]);
@@ -222,7 +241,7 @@ fn image_bytes_item(bytes: Vec<u8>, gif_only: bool) -> Result<Item, String> {
         ImageFormat::Tiff => c"public.tiff",
         ImageFormat::WebP => c"org.webmproject.webp",
         ImageFormat::Gif if bytes.last() == Some(&0x3b) => GIF,
-        _ => return Err(UNSUPPORTED.into()),
+        _ => return Err(UNSUPPORTED.get().into()),
     };
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(clipboard_sync::MAX_IMAGE_PIXELS * 8);
@@ -231,7 +250,11 @@ fn image_bytes_item(bytes: Vec<u8>, gif_only: bool) -> Result<Item, String> {
     let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
     let (w, h) = decoder.dimensions();
     if w == 0 || h == 0 || u64::from(w) * u64::from(h) > clipboard_sync::MAX_IMAGE_PIXELS {
-        return Err("图片尺寸超出剪贴板限制。".into());
+        return Err(tr(
+            "图片尺寸超出剪贴板限制。",
+            "The image dimensions exceed the clipboard limit.",
+        )
+        .into());
     }
     let orientation = decoder.orientation().map_err(|e| e.to_string())?;
     let mut decoded = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
@@ -258,14 +281,14 @@ pub(crate) fn prepare_gif_file(path: &str) -> Result<PreparedClipboard, String> 
 
 fn hover_items(bytes: Vec<u8>, image: bool, digest: blake3::Hash) -> Result<Vec<Item>, String> {
     if bytes.is_empty() || blake3::hash(&bytes) != digest {
-        return Err("预览内容已更改。".into());
+        return Err(tr("预览内容已更改。", "The preview changed.").into());
     }
     let item = if image {
         image_bytes_item(bytes, false)?
     } else {
         // The card shows a plain-text projection, never the hidden HTML,
         // RTF links or attachments of a rich message.
-        std::str::from_utf8(&bytes).map_err(|_| UNSUPPORTED)?;
+        std::str::from_utf8(&bytes).map_err(|_| UNSUPPORTED.get())?;
         vec![(TEXT, bytes)]
     };
     Ok(vec![item])
@@ -362,12 +385,19 @@ fn record_items(
                 let item = if let Some(read) = pinned {
                     image_bytes_item(read(record)?, false)?
                 } else {
-                    let path = record.image_path.as_deref().ok_or("找不到图片。")?;
+                    let path = record
+                        .image_path
+                        .as_deref()
+                        .ok_or(tr("找不到图片。", "The image could not be found."))?;
                     image_item(Path::new(path), false)?
                 };
                 image_bytes += item.iter().map(|(_, data)| data.len() as u64).sum::<u64>();
                 if image_bytes > clipboard_sync::MAX_IMAGE_PIXELS * 4 {
-                    return Err("所选图片过大，请分批复制。".into());
+                    return Err(tr(
+                        "所选图片过大，请分批复制。",
+                        "The selected images are too large. Copy them in smaller batches.",
+                    )
+                    .into());
                 }
                 items.push(item);
             }
@@ -395,7 +425,7 @@ fn record_items(
                     clipboard::set_to_data_object_unicode(record, new_line, standard)
                 }
                 .filter(|value| !value.is_empty())
-                .ok_or("没有可复制的文字。")?;
+                .ok_or(tr("没有可复制的文字。", "There is no text to copy."))?;
                 let html = if plain_only {
                     None
                 } else {
@@ -404,7 +434,7 @@ fn record_items(
                 text_index.get_or_insert(items.len());
                 texts.push((text, html));
             }
-            _ => return Err(UNSUPPORTED.into()),
+            _ => return Err(UNSUPPORTED.get().into()),
         }
     }
     if let Some(index) = text_index {
@@ -437,7 +467,7 @@ pub(crate) fn prepare_pinned_records(
     }
     #[cfg(not(test))]
     if pasteboard_version().is_none() {
-        return Err(UNSUPPORTED.into());
+        return Err(UNSUPPORTED.get().into());
     }
     let single = items.len() == 1;
     let payload = prepare_on_board(Board::new(), || {
@@ -449,14 +479,18 @@ pub(crate) fn prepare_pinned_records(
             Some(read),
         )
     })?;
-    let version = payload.macos.as_ref().ok_or(UNSUPPORTED)?.version;
+    let version = payload.macos.as_ref().ok_or(UNSUPPORTED.get())?.version;
     Ok((payload, version))
 }
 
 impl Prepared {
     pub(super) fn write_queue(&self, expected: i64, verify: impl Fn() -> Result<(),String>) -> Result<i64,String> {
         if self.version != expected {
-            return Err("剪贴板已更新，本次操作已取消。".into());
+            return Err(tr(
+                "剪贴板已更新，本次操作已取消。",
+                "The clipboard changed. The operation was cancelled.",
+            )
+            .into());
         }
         self.publish(verify)
     }
@@ -467,7 +501,11 @@ impl Prepared {
         verify: impl Fn() -> Result<(), String>,
     ) -> Result<(), String> {
         if expected_sequence.is_some_and(|value| value == 0 || value != self.version as u32) {
-            return Err("选区复制后剪贴板已变化，已取消本次文本回贴。".into());
+            return Err(tr(
+                "选区复制后剪贴板已变化，已取消本次文本回贴。",
+                "The clipboard changed after copying the selection. Paste back was cancelled.",
+            )
+            .into());
         }
         self.publish(verify).map(|_| ())
     }
@@ -486,16 +524,32 @@ impl Prepared {
         // thread. The guard runs after even a large image has been transferred.
         let batch = NativeBatch(unsafe { eaclip_write_build(parts.as_ptr(), parts.len()) });
         if batch.0.is_null() {
-            return Err("无法准备 macOS 剪贴板数据。".into());
+            return Err(tr(
+                "无法准备 macOS 剪贴板数据。",
+                "Could not prepare data for the macOS clipboard.",
+            )
+            .into());
         }
         verify()?;
         if self.board.0 == 0 && clipboard::is_headless() {
-            return Err("无界面模式不写入系统剪贴板。".into());
+            return Err(tr(
+                "无界面模式不写入系统剪贴板。",
+                "Writing to the system clipboard is disabled in headless mode.",
+            )
+            .into());
         }
         let version = unsafe { eaclip_write_commit(self.board.0, self.version, batch.0) };
         match version {
-            -2 => Err("剪贴板已更新，已取消复制。".into()),
-            ..=-1 => Err("无法写入 macOS 剪贴板。".into()),
+            -2 => Err(tr(
+                "剪贴板已更新，已取消复制。",
+                "The clipboard changed. Copy was cancelled.",
+            )
+            .into()),
+            ..=-1 => Err(tr(
+                "无法写入 macOS 剪贴板。",
+                "Could not write to the macOS clipboard.",
+            )
+            .into()),
             _ => {
                 #[cfg(not(test))]
                 clipboard::mark_macos_self_write(version);

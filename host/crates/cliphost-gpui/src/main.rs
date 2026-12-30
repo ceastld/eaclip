@@ -28,6 +28,14 @@ mod macos_foreground;
 #[cfg(all(target_os = "macos", not(feature = "fusion")))]
 gpui::actions!(eaclip, [QuitClipboard]);
 
+#[cfg(all(target_os = "macos", not(feature = "fusion")))]
+fn set_clipboard_menus(edit: gpui::Menu, cx: &mut gpui::App) {
+    cx.set_menus(vec![gpui::Menu {
+        name: "EaClip".into(),
+        items: vec![gpui::MenuItem::action(tr("退出 EaClip", "Quit EaClip"), QuitClipboard)],
+    }, edit]);
+}
+
 struct PreviewLogger;
 impl log::Log for PreviewLogger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
@@ -338,6 +346,8 @@ fn run() -> Result<(), String> {
     }
     if options.fixture {
         i18n::set_language(options.language.unwrap_or_default());
+        #[cfg(target_os = "macos")]
+        cliphost_gpui::macos_language::sync_capture();
     }
     if !options.api_port_given {
         options.api_port = cliphost_core::resolve_listen_port();
@@ -363,6 +373,16 @@ fn run() -> Result<(), String> {
             "category":options.category, "query":options.query, "fixtureCount":model.len(),
             "width":tokens.window.width,"height":tokens.window.height,
             "productionHostStarted":false, "page":page });
+        #[cfg(target_os = "macos")]
+        let report = {
+            let mut report = report;
+            report["editMenu"] = json!(cliphost_gpui::editor::localized_macos_edit_menu().name.to_string());
+            #[cfg(feature = "fusion")]
+            {
+                report["captureLanguage"] = json!(if rustshot::i18n::is_english() { "en" } else { "zh-CN" });
+            }
+            report
+        };
         if let Some(path) = options.report {
             write_report(&path, &report)?;
         }
@@ -479,6 +499,8 @@ fn run() -> Result<(), String> {
     if let Some(service) = &service {
         let state = service.state();
         i18n::set_language(state.ui_language());
+        #[cfg(target_os = "macos")]
+        cliphost_gpui::macos_language::sync_capture();
         if !options.theme_given {
             match state.config_get()["uiThemeMode"]
                 .as_str()
@@ -636,7 +658,10 @@ fn run() -> Result<(), String> {
                 });
                 cliphost_gpui::macos_notice::install(service.state(), cx);
                 #[cfg(feature = "fusion")]
-                macos_capture_menu::install(handle, service.state(), cx);
+                {
+                    macos_capture_menu::install(handle, service.state(), cx);
+                    cliphost_gpui::macos_language::register_menus(macos_capture_menu::refresh_language, cx);
+                }
                 #[cfg(not(feature = "fusion"))]
                 {
                     let host = service.state();
@@ -645,12 +670,10 @@ fn run() -> Result<(), String> {
                     });
                     cx.bind_keys([gpui::KeyBinding::new("cmd-q", QuitClipboard, None)]);
                     let edit = cliphost_gpui::editor::macos_edit_menu(cx);
-                    cx.set_menus(vec![gpui::Menu {
-                        name: "EaClip".into(),
-                        items: vec![gpui::MenuItem::action(
-                            cliphost_core::i18n::tr("退出 EaClip", "Quit EaClip"), QuitClipboard,
-                        )],
-                    }, edit]);
+                    set_clipboard_menus(edit, cx);
+                    cliphost_gpui::macos_language::register_menus(|cx| {
+                        set_clipboard_menus(cliphost_gpui::editor::localized_macos_edit_menu(), cx);
+                    }, cx);
                 }
             }
             #[cfg(windows)]
@@ -672,11 +695,18 @@ fn run() -> Result<(), String> {
             let mut displayed_language = i18n::displayed_language();
             cx.spawn(async move |cx| loop {
                 Timer::after(Duration::from_secs(1)).await;
-                i18n::set_language(state.ui_language());
+                let changed = i18n::set_language(state.ui_language());
                 let next_language = i18n::displayed_language();
-                if displayed_language != next_language {
+                if changed || displayed_language != next_language {
                     displayed_language = next_language;
-                    if cx.update(|cx| cx.refresh_windows()).is_err() {
+                    if cx.update(|cx| {
+                        // A successful settings save already refreshed the menus.
+                        #[cfg(target_os = "macos")]
+                        if changed {
+                            cliphost_gpui::macos_language::refresh_native(cx);
+                        }
+                        cx.refresh_windows();
+                    }).is_err() {
                         break;
                     }
                 }

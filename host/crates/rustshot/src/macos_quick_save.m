@@ -1,6 +1,7 @@
 // All automatic screenshot outputs use one frozen, per-profile configuration.
 // The private JSON file never contains image bytes or the last output name.
 #import "macos_quick_save.h"
+#import "macos_language.h"
 #import "macos_local_file.h"
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -38,7 +39,7 @@ static BOOL rsqChoosing, rsqUpdating;
 static NSInteger rsqRevision;
 
 static NSString *rsqText(NSString *zh, NSString *en) {
-    return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? zh : en;
+    return rsUIIsChinese() ? zh : en;
 }
 
 static RSQMoment rsqMoment(NSDate *date) {
@@ -916,6 +917,10 @@ void rsqSaveImageAs(NSData *png, NSWindow *parent, BOOL (^current)(void),
 // panel open, the active profile unchanged and all entered values intact.
 @interface RSQPanel : NSWindowController <NSWindowDelegate, NSTextFieldDelegate>
 @property(strong) NSTextField *folder, *pattern, *sample, *qualityLabel, *status;
+@property(strong) NSTextField *heading, *folderLabel, *patternLabel, *sampleLabel, *formatLabel;
+@property(strong) NSTextField *jpegLabel, *formatHint, *historyHint;
+@property(strong) NSButton *chooseButton, *resetButton, *cancelButton;
+@property(copy) NSString *validationMessage;
 @property(strong) NSPopUpButton *format;
 @property(strong) NSSlider *quality;
 @property(strong) NSButton *history, *save;
@@ -948,63 +953,82 @@ void rsqSaveImageAs(NSData *png, NSWindow *parent, BOOL (^current)(void),
     panel.releasedWhenClosed = NO;
     panel.hidesOnDeactivate = NO;
     panel.delegate = self;
-    panel.title = rsqText(@"保存与输出",@"Save & Output");
-    [self label:rsqText(@"快速保存  ⌃⌘S",@"Quick Save  ⌃⌘S") x:22 y:388 width:350].font =
-        [NSFont boldSystemFontOfSize:14];
-    [self label:rsqText(@"本地目录",@"Local folder") x:22 y:348 width:110];
+    _heading = [self label:@"" x:22 y:388 width:350];
+    _heading.font = [NSFont boldSystemFontOfSize:14];
+    _folderLabel = [self label:@"" x:22 y:348 width:110];
     _folder = [self label:o.directory ?: path ?: @"" x:138 y:348 width:350];
     _folder.lineBreakMode = NSLineBreakByTruncatingMiddle;
     _folder.selectable = YES;
-    [self button:rsqText(@"选择…",@"Choose…") action:@selector(choose:) x:494 y:342 width:108];
-    [self label:rsqText(@"文件名模板",@"Name template") x:22 y:308 width:116];
+    _chooseButton = [self button:@"" action:@selector(choose:) x:494 y:342 width:108];
+    _patternLabel = [self label:@"" x:22 y:308 width:116];
     _pattern = [NSTextField textFieldWithString:o.pattern ?: rsqDefaultPattern()];
     _pattern.usesSingleLineMode = YES;
     _pattern.delegate = self;
     [self add:_pattern x:138 y:308 width:350 height:24];
-    NSButton *reset = [self button:rsqText(@"恢复默认",@"Reset name") action:@selector(reset:)
-        x:494 y:303 width:108];
-    reset.toolTip = rsqText(@"只恢复默认文件名模板",@"Restore only the default file name template");
+    _resetButton = [self button:@"" action:@selector(reset:) x:494 y:303 width:108];
     [self label:@"{date}   {date:yyyy-MM-dd}   {time}   {width}   {height}" x:138 y:283 width:455].textColor =
         NSColor.secondaryLabelColor;
-    [self label:rsqText(@"示例",@"Example") x:22 y:257 width:110];
+    _sampleLabel = [self label:@"" x:22 y:257 width:110];
     _sample = [self label:@"" x:138 y:257 width:460];
     _sample.lineBreakMode = NSLineBreakByTruncatingMiddle;
-    [self label:rsqText(@"快存格式",@"Save format") x:22 y:213 width:110];
+    _formatLabel = [self label:@"" x:22 y:213 width:110];
     _format = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     [_format addItemsWithTitles:@[@"PNG",@"JPEG"]];
     [_format selectItemAtIndex:o.jpeg ? 1 : 0];
     _format.target = self;
     _format.action = @selector(changed:);
     [self add:_format x:134 y:209 width:103 height:28];
-    [self label:rsqText(@"JPEG 质量",@"JPEG quality") x:252 y:213 width:105];
+    _jpegLabel = [self label:@"" x:252 y:213 width:105];
     _quality = [NSSlider sliderWithValue:o ? o.quality : 90 minValue:1 maxValue:100
                                 target:self action:@selector(changed:)];
     _quality.continuous = YES;
     [self add:_quality x:358 y:211 width:176 height:24];
     _qualityLabel = [self label:@"" x:546 y:213 width:55];
-    [self label:rsqText(@"含透明像素时自动保留 PNG。同名文件追加编号，不覆盖原文件。",
-        @"Transparent images stay PNG. A number is added if the name is taken.")
-        x:22 y:182 width:580].textColor = NSColor.secondaryLabelColor;
-    _history = [NSButton checkboxWithTitle:rsqText(@"保留截图历史",@"Keep screenshot history")
-        target:nil action:nil];
+    _formatHint = [self label:@"" x:22 y:182 width:580];
+    _formatHint.textColor = NSColor.secondaryLabelColor;
+    _history = [NSButton checkboxWithTitle:@"" target:nil action:nil];
     _history.state = o.history ? NSControlStateValueOn : NSControlStateValueOff;
     [self add:_history x:20 y:142 width:570 height:24];
-    [self label:rsqText(@"自动将截图或贴图保存的图片加入本地图库。已有记录和录屏不受影响。",
-        @"Add saved screenshots and pins to the gallery. Existing items and recordings stay.")
-        x:22 y:117 width:580].textColor = NSColor.secondaryLabelColor;
+    _historyHint = [self label:@"" x:22 y:117 width:580];
+    _historyHint.textColor = NSColor.secondaryLabelColor;
     _status = [NSTextField wrappingLabelWithString:@""];
     _status.textColor = NSColor.systemRedColor;
     [self add:_status x:22 y:60 width:576 height:46];
-    NSButton *cancel = [self button:rsqText(@"取消",@"Cancel") action:@selector(cancel:)
-        x:408 y:14 width:94];
-    cancel.keyEquivalent = @"\033";
-    _save = [self button:rsqText(@"保存",@"Save") action:@selector(commit:) x:505 y:14 width:97];
+    _cancelButton = [self button:@"" action:@selector(cancel:) x:408 y:14 width:94];
+    _cancelButton.keyEquivalent = @"\033";
+    _save = [self button:@"" action:@selector(commit:) x:505 y:14 width:97];
     _save.keyEquivalent = @"\r";
     panel.initialFirstResponder = _pattern;
+    [self languageChanged:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(languageChanged:)
+        name:RSUILanguageDidChange object:nil];
     [self changed:nil];
     if (!o) _status.stringValue = rsqText(@"无法载入原设置，请核对后保存。保存前快速保存与自动登记已停用。",
         @"Could not load settings. Review and save to re-enable Quick Save and automatic history.");
     return self;
+}
+- (void)languageChanged:(NSNotification *)note {
+    // Even an unchanged default pattern is a file name, not a translated label.
+    // Never end the field editor, reset a draft, touch the profile or re-enable a commit.
+    self.window.title = rsqText(@"保存与输出",@"Save & Output");
+    _heading.stringValue = rsqText(@"快速保存  ⌃⌘S",@"Quick Save  ⌃⌘S");
+    _folderLabel.stringValue = rsqText(@"本地目录",@"Local folder");
+    _chooseButton.title = rsqText(@"选择…",@"Choose…");
+    _patternLabel.stringValue = rsqText(@"文件名模板",@"Name template");
+    _resetButton.title = rsqText(@"恢复默认",@"Reset name");
+    _resetButton.toolTip = rsqText(@"只恢复默认文件名模板",@"Restore only the default file name template");
+    _sampleLabel.stringValue = rsqText(@"示例",@"Example");
+    _formatLabel.stringValue = rsqText(@"快存格式",@"Save format");
+    _jpegLabel.stringValue = rsqText(@"JPEG 质量",@"JPEG quality");
+    _formatHint.stringValue = rsqText(@"含透明像素时自动保留 PNG。同名文件追加编号，不覆盖原文件。",
+        @"Transparent images stay PNG. A number is added if the name is taken.");
+    _history.title = rsqText(@"保留截图历史",@"Keep screenshot history");
+    _historyHint.stringValue = rsqText(@"自动将截图或贴图保存的图片加入本地图库。已有记录和录屏不受影响。",
+        @"Add saved screenshots and pins to the gallery. Existing items and recordings stay.");
+    _cancelButton.title = rsqText(@"取消",@"Cancel");
+    _save.title = rsqText(@"保存",@"Save");
+    if (!_committing && _validationMessage.length && [_status.stringValue isEqual:_validationMessage])
+        [self changed:nil];
 }
 - (NSString *)input { return _pattern.currentEditor.string ?: _pattern.stringValue; }
 - (RSQOptions *)draft {
@@ -1028,7 +1052,8 @@ void rsqSaveImageAs(NSData *png, NSWindow *parent, BOOL (^current)(void),
         valid = NO;
         problem = rsqText(@"请选择本地文件夹，避开云盘和别名。",@"Choose a local folder outside cloud storage.");
     }
-    _status.stringValue = valid ? @"" : problem;
+    self.validationMessage = valid ? @"" : problem;
+    _status.stringValue = self.validationMessage;
     _save.enabled = valid && !_committing;
 }
 - (void)controlTextDidChange:(NSNotification *)notification { [self changed:nil]; }
@@ -1097,6 +1122,35 @@ int rustshot_save_settings(void) {
 }
 
 #ifdef RUSTSHOT_SMOKE
+int rustshot_quick_save_language_smoke(RSUITestSwitch choose) {
+    @autoreleasepool {
+        RSQOptions *current = rsqSettings;
+        NSInteger revision = rsqRevision;
+        RSQPanel *panel = nil;
+        @try {
+            panel = [[RSQPanel alloc] initWithOptions:rsqDefaults(@"/synthetic") defaultFolder:@"/other"];
+            panel.pattern.stringValue = @"草稿_Draft_{width}";
+            [panel.format selectItemAtIndex:1];
+            panel.quality.integerValue = 71;
+            panel.history.state = NSControlStateValueOff;
+            [panel changed:nil];
+            for (int i = 0; i < 3; ++i) {
+                BOOL zh = choose(i != 1);
+                if (panel.window.visible || ![panel.window.title isEqual:(zh ? @"保存与输出" : @"Save & Output")] ||
+                    ![panel.save.title isEqual:(zh ? @"保存" : @"Save")] ||
+                    ![panel.history.title isEqual:(zh ? @"保留截图历史" : @"Keep screenshot history")]) return 1;
+                RSQOptions *draft = panel.draft;
+                if (!draft.jpeg || draft.quality != 71 || draft.history || !panel.save.enabled ||
+                    ![draft.directory isEqual:@"/synthetic"] || ![draft.pattern isEqual:@"草稿_Draft_{width}"] ||
+                    ![panel.sample.stringValue isEqual:@"草稿_Draft_1920.jpg"]) return 2;
+            }
+            [panel cancel:nil];
+            return current == rsqSettings && revision == rsqRevision ? 0 : 3;
+        } @catch (NSException *error) { return 4; }
+        @finally { [panel close]; }
+    }
+}
+
 // Exercise the real view controls and Cancel without ordering a window front,
 // installing a profile or touching a user's saved settings.
 BOOL rsqSettingsSmoke(void) {

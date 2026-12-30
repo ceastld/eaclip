@@ -21,6 +21,7 @@ enum {
 bool ec_quick_panel_show(uint64_t session, const uint8_t *json, size_t len,
                          bool english, bool paste, ECQuickPanelEvent event);
 bool ec_quick_panel_select(uint64_t session, uint32_t index);
+void ec_quick_panel_language(uint64_t session, bool english);
 bool ec_quick_panel_contains_pointer(uint64_t session);
 void ec_quick_panel_image(uint64_t session, uint32_t index, const uint8_t *png, size_t len);
 void ec_quick_panel_close(uint64_t session);

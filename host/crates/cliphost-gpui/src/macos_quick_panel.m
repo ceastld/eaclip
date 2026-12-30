@@ -69,12 +69,17 @@ static NSDictionary *readModel(const uint8_t *json, size_t len) {
         selected.doubleValue >= items.count || floor(selected.doubleValue) != selected.doubleValue ||
         (model[@"canArm"] && !isFlag(model[@"canArm"])) ||
         (model[@"canDelete"] && !isFlag(model[@"canDelete"]))) return nil;
-    NSArray *types = @[@"text", @"html", @"image", @"link", @"file"];
+    NSArray *types = @[@"text", @"html", @"image", @"link", @"file", @"masked", @"queue"];
     for (NSDictionary *item in items) {
         if (![item isKindOfClass:NSDictionary.class] || !isFlag(item[@"pinned"]) ||
             !validString(item[@"title"], 200) || !validString(item[@"preview"], 4096) ||
             ![item[@"kind"] isKindOfClass:NSString.class] || ![types containsObject:item[@"kind"]])
             return nil;
+        if ([item[@"kind"] isEqual:@"masked"] &&
+            ([item[@"title"] length] || [item[@"preview"] length])) return nil;
+        if ([item[@"kind"] isEqual:@"queue"] &&
+            (items.count != 1 || [item[@"preview"] length] || [model[@"canArm"] boolValue] ||
+             [model[@"canDelete"] boolValue])) return nil;
     }
     return model;
 }
@@ -149,10 +154,33 @@ static void drawSymbol(NSString *name, NSRect box, NSColor *tint) {
 
 static NSString *kindName(NSString *type, BOOL english) {
     if ([type isEqualToString:@"image"]) return english ? @"Image" : @"图片";
+    if ([type isEqualToString:@"queue"]) return english ? @"Paste Queue" : @"连续粘贴";
     if ([type isEqualToString:@"html"]) return english ? @"Rich text" : @"富文本";
     if ([type isEqualToString:@"link"]) return english ? @"Link" : @"链接";
     if ([type isEqualToString:@"file"]) return english ? @"File" : @"文件";
     return english ? @"Text" : @"文字";
+}
+
+// Derive UI strings from row types at draw time. Never infer them from a
+// clipboard value that happens to match one of our localized captions.
+static NSString *rowTitle(NSDictionary *item, BOOL english) {
+    NSString *kind = item[@"kind"];
+    if ([kind isEqual:@"masked"]) return english ? @"Hidden content" : @"已隐藏内容";
+    if ([kind isEqual:@"queue"])
+        return [NSString stringWithFormat:@"%@   %@",kindName(kind,english),item[@"title"]];
+    return [item[@"title"] length] ? item[@"title"] : kindName(kind,english);
+}
+
+static NSString *rowPreview(NSDictionary *item, BOOL english) {
+    if ([item[@"kind"] isEqual:@"masked"])
+        return english ? @"Sensitive text masking is on. Check this item in history." :
+                         @"已开启敏感文字遮挡。请在历史里核对内容。";
+    if ([item[@"kind"] isEqual:@"queue"])
+        return english ? @"Release ⌥ to paste next. Esc cancels the queue." :
+                         @"松开 ⌥ 粘贴下一项。按 Esc 取消队列。";
+    if ([item[@"preview"] length]) return item[@"preview"];
+    if ([item[@"title"] length]) return item[@"title"];
+    return english ? @"No preview" : @"暂无预览";
 }
 
 static NSString *kindSymbol(NSString *type) {
@@ -338,8 +366,7 @@ static NSString *kindSymbol(NSString *type) {
     NSString *number = [NSString stringWithFormat:@"%ld", (long)(index == 9 ? 0 : index + 1)];
     drawLine(number, badge, [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightSemibold],
              selected ? NSColor.whiteColor : NSColor.secondaryLabelColor, NSTextAlignmentCenter);
-    NSString *title = item[@"title"];
-    if (!title.length) title = kindName(item[@"kind"], _english);
+    NSString *title = rowTitle(item, _english);
     title = [[title componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]
         componentsJoinedByString:@" "];
     BOOL pinned = [item[@"pinned"] boolValue];
@@ -375,9 +402,7 @@ static NSString *kindSymbol(NSString *type) {
         [NSGraphicsContext restoreGraphicsState];
         return;
     }
-    NSString *text = item[@"preview"];
-    if (!text.length) text = item[@"title"];
-    if (!text.length) text = _english ? @"No preview" : @"暂无预览";
+    NSString *text = rowPreview(item, _english);
     NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
     style.lineSpacing = 3;
     style.lineBreakMode = NSLineBreakByWordWrapping;
@@ -527,6 +552,14 @@ static void nextPreview(void) {
             });
         }
     });
+}
+
+void ec_quick_panel_language(uint64_t session, bool english) {
+    if (!NSThread.isMainThread) return;
+    ECQuickSurface *view = surface();
+    if (!view || session != view.session || view.english == english) return;
+    view.english = english;
+    view.needsDisplay = YES;
 }
 
 bool ec_quick_panel_select(uint64_t session, uint32_t index) {
@@ -710,6 +743,8 @@ int main(void) {
             [items addObject:@{@"kind":i == 1 ? @"image" : @"text",
                 @"title":@"示例 🖊", @"pinned":i == 2 ? @YES : @NO, @"preview":@"Hello\n第二行"}];
         }
+        items[1] = @{@"kind":@"image", @"title":@"", @"pinned":@NO, @"preview":@""};
+        items[2] = @{@"kind":@"masked", @"title":@"", @"pinned":@YES, @"preview":@""};
         NSDictionary *model = @{@"selected":@2, @"items":items, @"canArm":@YES, @"canDelete":@YES};
         testModel = [NSJSONSerialization dataWithJSONObject:model options:0 error:NULL];
         NSData *invalid = [NSJSONSerialization dataWithJSONObject:@{@"selected":@15, @"items":items}
@@ -722,7 +757,19 @@ int main(void) {
         CHECK((activePanel.styleMask & NSWindowStyleMaskNonactivatingPanel) && !activePanel.visible);
         CHECK(!ec_quick_panel_contains_pointer(51) && NSApp.keyWindow == key);
         CHECK(testCount == 0 && view.canArm && view.canDelete && view.selected == 2);
+        CHECK([rowTitle(view.items[2],view.english) isEqual:@"Hidden content"]);
+        ec_quick_panel_language(50, false);
+        CHECK(view.english);
+        ec_quick_panel_language(51, false);
+        CHECK(!view.english && surface() == view && view.selected == 2 && view.canArm && view.canDelete);
+        CHECK([rowTitle(view.items[2],view.english) isEqual:@"已隐藏内容"] &&
+              [rowPreview(view.items[2],view.english) containsString:@"敏感文字"] &&
+              [rowTitle(view.items[1],view.english) isEqual:@"图片"] &&
+              [rowTitle(view.items[0],view.english) isEqual:@"示例 🖊"]);
         CHECK(paintFixture(view, NSAppearanceNameAqua));
+        ec_quick_panel_language(51, true);
+        CHECK([rowTitle(view.items[1],view.english) isEqual:@"Image"] &&
+              [rowPreview(view.items[0],view.english) isEqual:@"Hello\n第二行"] && testCount == 0);
         CHECK(!ec_quick_panel_select(50, 1) && !ec_quick_panel_select(51, 15));
         CHECK(ec_quick_panel_select(51, 14) && view.first + view.visibleRows == 15);
         CHECK(ec_quick_panel_select(51, 0) && view.first == 0 && testCount == 0);
@@ -803,13 +850,31 @@ int main(void) {
         NSData *still = testPNG(3);
         ec_quick_panel_image(56, 1, still.bytes, still.length);
         CHECK(waitForPreview() && pinView.canPin && [pinView hit:pinPoint] == pinHit);
+        NSImage *decoded = pinView.preview;
+        uint64_t revision = pinView.imageRevision;
+        ec_quick_panel_language(56, true);
+        CHECK(pinView.english && pinView.preview == decoded && pinView.imageRevision == revision &&
+              pinView.selected == 1 && pinView.canPin && testCount == 10 && NSApp.keyWindow == key);
         [pinView pointerMoved:pinPoint];
         CHECK(paintFixture(pinView, NSAppearanceNameAqua));
         [pinView pressAt:pinPoint];
         [pinView releaseAt:pinPoint];
         CHECK(!activePanel && testCount == 11 && testAction == ECQuickPanelPin &&
               testSession == 56 && testIndex == 1 && NSApp.keyWindow == key);
+        NSDictionary *queue = @{@"selected":@0, @"items":@[
+            @{@"kind":@"queue", @"pinned":@NO, @"title":@"2/5", @"preview":@""}]};
+        NSData *queued = [NSJSONSerialization dataWithJSONObject:queue options:0 error:NULL];
+        CHECK(ec_quick_panel_show(57, queued.bytes, queued.length, true, true, fixtureEvent));
+        ECQuickSurface *step = surface();
+        CHECK([rowTitle(step.items[0],step.english) isEqual:@"Paste Queue   2/5"]);
+        ec_quick_panel_language(57, false);
+        CHECK([rowTitle(step.items[0],step.english) isEqual:@"连续粘贴   2/5"] &&
+              [rowPreview(step.items[0],step.english) containsString:@"取消队列"]);
+        CHECK(!step.canArm && !step.canDelete && !step.canPin && testCount == 11);
+        CHECK(paintFixture(step, NSAppearanceNameDarkAqua));
+        ec_quick_panel_close(57);
         puts("Quick Paste panel interactions passed");
+        puts("Quick Paste panel language changes preserved masked content, thumbnails and focus.");
         return 0;
     }
 }

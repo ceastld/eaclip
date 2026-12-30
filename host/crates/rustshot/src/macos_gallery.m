@@ -1,6 +1,7 @@
 // Explicit local media only. The catalog holds metadata, never thumbnails,
 // pasteboard contents, drafts, recordings in progress or automatic captures.
 #import <AppKit/AppKit.h>
+#import "macos_language.h"
 #import <AVFoundation/AVFoundation.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -30,7 +31,7 @@ enum { MaxEntries = 2000, MaxIndex = 8 * 1024 * 1024, MaxImage = 64 * 1024 * 102
 static const char *IndexName = "index.json";
 
 static NSString *gText(NSString *zh, NSString *en) {
-    return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? zh : en;
+    return rsUIIsChinese() ? zh : en;
 }
 
 static NSString *gKind(NSString *path) {
@@ -580,6 +581,8 @@ static BOOL gAllCurrent(NSArray<GalleryEntry> *chosen) {
 @property(nonatomic, strong) NSPopUpButton *filter;
 @property(nonatomic, strong) NSTextField *status;
 @property(nonatomic, strong) NSTextField *empty;
+@property(nonatomic, strong) NSButton *addButton, *refreshButton;
+@property(nonatomic, copy) NSString *selectionSummary;
 @property(nonatomic, strong) NSButton *star;
 @property(nonatomic, strong) NSButton *remove;
 @property(nonatomic, strong) NSButton *clear;
@@ -643,28 +646,24 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
                   NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable
         backing:NSBackingStoreBuffered defer:NO];
     self.window = window;
-    window.title = gText(@"EaClip · 图库", @"EaClip · Gallery");
     window.releasedWhenClosed = NO;
     window.restorable = NO;
     window.delegate = self;
     window.contentMinSize = NSMakeSize(850, 355);
     NSView *root = window.contentView;
-    [self button:gText(@"添加文件…", @"Add Files…") x:12 y:510 width:111 action:@selector(addFiles:)];
+    self.addButton = [self button:@"" x:12 y:510 width:111 action:@selector(addFiles:)];
     self.filter = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(129,510,125,32) pullsDown:NO];
-    [self.filter addItemsWithTitles:@[gText(@"全部", @"All"), gText(@"图片", @"Images"), @"GIF",
-        gText(@"录屏和视频", @"Videos"), gText(@"星标", @"Starred")]];
     self.filter.target = self;
     self.filter.action = @selector(filterRows:);
     self.filter.autoresizingMask = NSViewMinYMargin;
     [root addSubview:self.filter];
     self.search = [[NSSearchField alloc] initWithFrame:NSMakeRect(267,514,364,25)];
-    self.search.placeholderString = gText(@"搜索文件名或目录", @"Search filenames and folders");
     self.search.delegate = self;
     self.search.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
     [root addSubview:self.search];
-    NSButton *refresh = [self button:gText(@"刷新", @"Refresh") x:641 y:510 width:81 action:@selector(reload:)];
-    self.clear = [self button:gText(@"清空索引…", @"Clear Index…") x:725 y:510 width:115 action:@selector(clearIndex:)];
-    self.clear.autoresizingMask = refresh.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
+    self.refreshButton = [self button:@"" x:641 y:510 width:81 action:@selector(reload:)];
+    self.clear = [self button:@"" x:725 y:510 width:115 action:@selector(clearIndex:)];
+    self.clear.autoresizingMask = self.refreshButton.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
     NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 78, 850, 422)];
     scroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     scroll.hasVerticalScroller = YES;
@@ -694,36 +693,69 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
     self.empty.autoresizingMask = NSViewWidthSizable | NSViewMaxYMargin | NSViewMinYMargin;
     self.status = gLabel(root, NSMakeRect(20,47,535,21), 12, NO);
     self.status.autoresizingMask = NSViewWidthSizable | NSViewMaxYMargin;
-    self.selectVisible = [self button:gText(@"全选 ⌘A",@"Select All ⌘A") x:558 y:43 width:119
+    self.selectVisible = [self button:@"" x:558 y:43 width:119
                                action:@selector(selectVisibleItems:)];
     window.selectVisible = self.selectVisible;
     self.tools = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(681,43,155,30) pullsDown:YES];
     self.tools.autoresizingMask = self.selectVisible.autoresizingMask = NSViewMinXMargin | NSViewMaxYMargin;
-    [self.tools addItemWithTitle:gText(@"图片工具…",@"Image Tools…")];
     self.tools.menu.autoenablesItems = NO;
-    NSArray *titles = @[gText(@"拼接或制作 GIF…",@"Combine or Make GIF…"),
-        gText(@"转为 PDF…",@"Create PDF…"), gText(@"批量导出…",@"Batch Export…"),
-        gText(@"对比两张图片…",@"Compare Two Images…"), gText(@"调整大小与格式…",@"Resize and Format…")];
-    for (NSUInteger i=0; i<titles.count; ++i) {
-        NSMenuItem *item = [self.tools.menu addItemWithTitle:titles[i] action:@selector(media:) keyEquivalent:@""];
-        item.target = self;
-        item.tag = GStitch+i;
-    }
     [root addSubview:self.tools];
     self.actions = @[
-        [self button:gText(@"打开", @"Open") x:12 y:9 width:90 action:@selector(media:)],
-        [self button:gText(@"在 Finder 中显示", @"Show in Finder") x:106 y:9 width:145 action:@selector(media:)],
-        [self button:gText(@"复制图片", @"Copy Image") x:255 y:9 width:115 action:@selector(media:)],
-        [self button:gText(@"标注…", @"Annotate…") x:374 y:9 width:104 action:@selector(media:)],
-        [self button:gText(@"贴到屏幕", @"Pin to Screen") x:482 y:9 width:119 action:@selector(media:)],
-        [self button:gText(@"截帧 / GIF…", @"Frame / GIF…") x:374 y:9 width:104 action:@selector(media:)],
-        [self button:gText(@"另存副本…", @"Save Copy…") x:482 y:9 width:119 action:@selector(media:)]
+        [self button:@"" x:12 y:9 width:90 action:@selector(media:)],
+        [self button:@"" x:106 y:9 width:145 action:@selector(media:)],
+        [self button:@"" x:255 y:9 width:115 action:@selector(media:)],
+        [self button:@"" x:374 y:9 width:104 action:@selector(media:)],
+        [self button:@"" x:482 y:9 width:119 action:@selector(media:)],
+        [self button:@"" x:374 y:9 width:104 action:@selector(media:)],
+        [self button:@"" x:482 y:9 width:119 action:@selector(media:)]
     ];
     for (NSUInteger i = 0; i < self.actions.count; i++) self.actions[i].tag = i;
-    self.star = [self button:gText(@"加星", @"Star") x:606 y:9 width:97 action:@selector(starItem:)];
-    self.remove = [self button:gText(@"移出图库…", @"Remove…") x:711 y:9 width:125 action:@selector(removeItem:)];
-    self.remove.toolTip = gText(@"仅移除索引，保留原文件", @"Remove from the index and keep the original file");
+    self.star = [self button:@"" x:606 y:9 width:97 action:@selector(starItem:)];
+    self.remove = [self button:@"" x:711 y:9 width:125 action:@selector(removeItem:)];
+    [self languageChanged:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(languageChanged:)
+        name:RSUILanguageDidChange object:nil];
     [window center];
+}
+- (void)languageChanged:(NSNotification *)note {
+    // Keep the table, selection order, search field editor and preview jobs alive.
+    self.window.title = gText(@"EaClip · 图库", @"EaClip · Gallery");
+    self.addButton.title = gText(@"添加文件…", @"Add Files…");
+    self.refreshButton.title = gText(@"刷新", @"Refresh");
+    self.clear.title = gText(@"清空索引…", @"Clear Index…");
+    self.search.placeholderString = gText(@"搜索文件名或目录", @"Search filenames and folders");
+    self.selectVisible.title = gText(@"全选 ⌘A",@"Select All ⌘A");
+    self.actions[GReveal].title = gText(@"在 Finder 中显示", @"Show in Finder");
+    self.actions[GEdit].title = gText(@"标注…", @"Annotate…");
+    self.actions[GPin].title = gText(@"贴到屏幕", @"Pin to Screen");
+    self.actions[GConvert].title = gText(@"截帧 / GIF…", @"Frame / GIF…");
+    self.actions[GSaveMovie].title = gText(@"另存副本…", @"Save Copy…");
+    self.remove.title = gText(@"移出图库…", @"Remove…");
+    self.remove.toolTip = gText(@"仅移除索引，保留原文件", @"Remove from the index and keep the original file");
+    NSArray *filters = @[gText(@"全部", @"All"), gText(@"图片", @"Images"), @"GIF",
+        gText(@"录屏和视频", @"Videos"), gText(@"星标", @"Starred")];
+    if (!self.filter.numberOfItems) [self.filter addItemsWithTitles:filters];
+    else {
+        for (NSUInteger i=0; i<filters.count; ++i) [self.filter itemAtIndex:i].title = filters[i];
+        [self.filter synchronizeTitleAndSelectedItem];
+    }
+    NSArray *tools = @[gText(@"图片工具…",@"Image Tools…"), gText(@"拼接或制作 GIF…",@"Combine or Make GIF…"),
+        gText(@"转为 PDF…",@"Create PDF…"), gText(@"批量导出…",@"Batch Export…"),
+        gText(@"对比两张图片…",@"Compare Two Images…"), gText(@"调整大小与格式…",@"Resize and Format…")];
+    if (!note) {
+        [self.tools addItemWithTitle:tools[0]];
+        for (NSUInteger i=1; i<tools.count; ++i) {
+            NSMenuItem *item = [self.tools.menu addItemWithTitle:tools[i] action:@selector(media:) keyEquivalent:@""];
+            item.target = self;
+            item.tag = GStitch+i-1;
+        }
+    } else {
+        for (NSUInteger i=0; i<tools.count; ++i) [self.tools itemAtIndex:i].title = tools[i];
+        [self.tools synchronizeTitleAndSelectedItem];
+    }
+    [self updateEmptyMessage];
+    if (!note || [self.status.stringValue isEqualToString:self.selectionSummary]) [self showSelection];
+    else [self buttons]; // Preserve an outstanding warning or in-progress action.
 }
 - (void)buttons {
     GalleryEntry entry = self.selected;
@@ -777,10 +809,11 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
         RSGCell *cell = (RSGCell *)[self.table viewAtColumn:0 row:(NSInteger)i makeIfNecessary:NO];
         cell.textField.stringValue = [self titleFor:self.rows[i]];
     }
-    self.status.stringValue = [NSString stringWithFormat:
+    self.selectionSummary = [NSString stringWithFormat:
         gText(@"已选 %lu 项 · 显示 %lu/%lu · ⌘ 增减选择，Shift 连选",
               @"%lu selected · Showing %lu of %lu · ⌘ toggles, Shift selects a range"),
         (unsigned long)self.chosen.count,(unsigned long)self.rows.count,(unsigned long)self.all.count];
+    self.status.stringValue = self.selectionSummary;
     [self buttons];
 }
 - (void)selectVisibleItems:(id)sender {
@@ -815,9 +848,12 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
     if (indexes.count) [self.table scrollRowToVisible:indexes.firstIndex];
     self.restoring = NO;
     self.empty.hidden = self.rows.count > 0;
+    [self updateEmptyMessage];
+    [self showSelection];
+}
+- (void)updateEmptyMessage {
     self.empty.stringValue = self.all.count ? gText(@"没有匹配的项目", @"No matches") :
         gText(@"添加图片或录屏，或在 EaClip 中保存文件后回到这里。", @"Add images or recordings, or save a file in EaClip.");
-    [self showSelection];
 }
 - (void)controlTextDidChange:(NSNotification *)notification { [self filterRows:nil]; }
 - (void)tableViewSelectionDidChange:(NSNotification *)notification {
@@ -1159,6 +1195,40 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
 @end
 
 static RSGallery *gallery;
+
+#ifdef RUSTSHOT_SMOKE
+int rustshot_gallery_language_smoke(RSUITestSwitch choose) {
+    @autoreleasepool {
+        RSGallery *fixture = [RSGallery new];
+        @try {
+            [fixture makeWindow];
+            [fixture.filter selectItemAtIndex:3];
+            fixture.search.stringValue = @"搜索 Fixture";
+            // A synthetic selection only; do not load the catalog or request previews.
+            GalleryEntry movie = @{@"kind":@"Movie", @"path":@"Fixture.mp4", @"star":@YES};
+            fixture.chosen = @[movie];
+            [fixture showSelection];
+            NSUInteger generation = fixture.generation;
+            for (int i = 0; i < 3; ++i) {
+                BOOL zh = choose(i != 1);
+                if (rsUIIsChinese() != zh || fixture.window.visible ||
+                    ![fixture.window.title isEqual:(zh ? @"EaClip · 图库" : @"EaClip · Gallery")]) return 1;
+                if (fixture.filter.indexOfSelectedItem != 3 ||
+                    ![fixture.filter.titleOfSelectedItem isEqual:(zh ? @"录屏和视频" : @"Videos")] ||
+                    ![fixture.search.stringValue isEqual:@"搜索 Fixture"] || fixture.selected != movie ||
+                    fixture.generation != generation) return 2;
+                if (![fixture.actions[GCopy].title isEqual:(zh ? @"复制文件" : @"Copy File")] ||
+                    ![fixture.star.title isEqual:(zh ? @"取消星标" : @"Unstar")] ||
+                    ![fixture.status.stringValue hasPrefix:(zh ? @"已选 1 项" : @"1 selected")] ||
+                    ![[fixture.tools.menu itemWithTag:GInspect].title isEqual:
+                        (zh ? @"查看与测量…" : @"Inspect and Measure…")]) return 3;
+            }
+            return 0;
+        } @catch (NSException *error) { return 4; }
+        @finally { [fixture.window close]; }
+    }
+}
+#endif
 
 int rustshot_gallery_install(const uint8_t *path, size_t len) {
     if (!NSThread.isMainThread) return 1;

@@ -1,6 +1,7 @@
 // One verified local video at a time. Only the final, exclusive rename commits
 // an export. Preview and export never open source media by its pathname.
 #import "macos_gallery_gif.h"
+#import "macos_language.h"
 #import "macos_local_file.h"
 #import <ImageIO/ImageIO.h>
 #import <CoreVideo/CoreVideo.h>
@@ -23,7 +24,7 @@ typedef NS_ENUM(int, RSGifCode) {
 typedef NS_ENUM(NSInteger, RSGFrameAction) { RSGSavePNG, RSGCopyPNG, RSGPinPNG, RSGEditPNG };
 
 static NSString *gifText(NSString *zh, NSString *en) {
-    return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? zh : en;
+    return rsUIIsChinese() ? zh : en;
 }
 
 static NSString *gifMessage(RSGifCode code) {
@@ -662,6 +663,9 @@ static RSGifCode frameDeliver(RSGifMovie *movie, int64_t stamp, int64_t shown, R
 @property(nonatomic,strong) NSSlider *timeline;
 @property(nonatomic,strong) NSTextField *position, *timeLabel, *rangeLabel, *status;
 @property(nonatomic,strong) NSButton *play, *save, *cancel, *back, *forward;
+@property(nonatomic,strong) NSButton *go, *startButton, *endButton, *fullButton;
+@property(nonatomic,strong) NSTextField *fpsLabel, *sideLabel, *endHint;
+@property(nonatomic,copy) NSString *rangeSummary;
 @property(nonatomic,copy) NSArray<NSButton *> *frameButtons;
 @property(nonatomic,strong) NSPopUpButton *fps, *side;
 @property(nonatomic,strong) NSProgressIndicator *progress;
@@ -725,11 +729,12 @@ static NSString *gifTime(int64_t tick) {
     if (!_movie || _writing) return;
     _rangeLabel.stringValue = [NSString stringWithFormat:@"%@ – %@",gifTime(_start),gifTime(_end)];
     RSGifPlan plan = gifPlan(_movie,self.range);
-    _status.stringValue = plan.frames ? [NSString stringWithFormat:
+    _rangeSummary = plan.frames ? [NSString stringWithFormat:
         gifText(@"所选 %.3f 秒 · %u 帧 · GIF 不含声音和终点画面", @"%.3f s selected · %u frames · Silent GIF, end frame excluded"),
         (double)(_end-_start)/GIFClock,plan.frames] :
         gifText(@"当前帧可单独导出。GIF 请缩短片段或降低帧率和尺寸。",
                 @"Frame actions are available separately. For GIF, shorten the clip or reduce FPS or size.");
+    _status.stringValue = _rangeSummary;
     [self controls];
 }
 - (void)pause {
@@ -980,13 +985,38 @@ static NSString *gifTime(int64_t tick) {
     [_writing cancel];
     if (gifSession == self) gifSession = nil;
 }
+- (void)languageChanged:(NSNotification *)notification {
+    _window.title = [NSString stringWithFormat:@"%@ · %@",gifText(@"截帧 / GIF",@"Frame / GIF"),
+        [_sourceEntry[@"path"] lastPathComponent]];
+    _back.title = gifText(@"上一帧",@"Prev");
+    _forward.title = gifText(@"下一帧",@"Next");
+    _back.toolTip = _forward.toolTip = gifText(@"暂停后按相邻画面的实际时间定位。",
+        @"Pause to step by the presentation times of adjacent frames.");
+    _position.placeholderString = gifText(@"秒数",@"Seconds");
+    _go.title = gifText(@"定位",@"Go");
+    _startButton.title = gifText(@"画面设为起点",@"Set Frame as Start");
+    _endButton.title = gifText(@"画面设为终点",@"Set Frame as End");
+    _fullButton.title = gifText(@"整段",@"Full Movie");
+    _fpsLabel.stringValue = gifText(@"帧率",@"FPS");
+    _sideLabel.stringValue = gifText(@"最长边",@"Max side");
+    _endHint.stringValue = gifText(@"像素    ·    终点帧不包含在 GIF 内",@"px    ·    The end frame is excluded");
+    _frameButtons[0].title = gifText(@"另存帧 PNG…",@"Save PNG…");
+    _frameButtons[1].title = gifText(@"复制帧",@"Copy Frame");
+    _frameButtons[2].title = gifText(@"贴图",@"Pin");
+    _frameButtons[3].title = gifText(@"标注…",@"Annotate…");
+    for (NSButton *button in _frameButtons)
+        button.toolTip = gifText(@"暂停后使用当前帧的原始尺寸，不受 GIF 设置影响。",
+            @"Pause to use the current frame at full size. GIF settings do not affect it.");
+    _save.title = gifText(@"另存 GIF…",@"Save GIF As…");
+    if (!notification || _loading) _status.stringValue = gifText(@"正在加载本地视频…",@"Loading local video…");
+    if (_movie && !_writing && [_status.stringValue isEqual:_rangeSummary]) [self settings:nil];
+    else [self controls];
+}
 - (void)open:(NSDictionary *)entry {
     _sourceEntry = [entry copy];
     _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,720,624)
         styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable
         backing:NSBackingStoreBuffered defer:NO];
-    _window.title = [NSString stringWithFormat:@"%@ · %@",gifText(@"截帧 / GIF",@"Frame / GIF"),
-        [entry[@"path"] lastPathComponent]];
     _window.releasedWhenClosed = NO;
     _window.restorable = NO;
     _window.delegate = self;
@@ -1000,48 +1030,45 @@ static NSString *gifTime(int64_t tick) {
     _timeline.frame = NSMakeRect(19,235,682,25);
     [_window.contentView addSubview:_timeline];
     _play = [self button:@"" frame:NSMakeRect(14,196,82,32) action:@selector(togglePlay:)];
-    _back = [self button:gifText(@"上一帧",@"Prev") frame:NSMakeRect(94,196,86,32) action:@selector(step:)];
-    _forward = [self button:gifText(@"下一帧",@"Next") frame:NSMakeRect(178,196,82,32) action:@selector(step:)];
-    _back.toolTip = _forward.toolTip = gifText(@"暂停后按相邻画面的实际时间定位。",
-        @"Pause to step by the presentation times of adjacent frames.");
+    _back = [self button:@"" frame:NSMakeRect(94,196,86,32) action:@selector(step:)];
+    _forward = [self button:@"" frame:NSMakeRect(178,196,82,32) action:@selector(step:)];
     _position = [[NSTextField alloc] initWithFrame:NSMakeRect(269,201,86,23)];
-    _position.placeholderString = gifText(@"秒数",@"Seconds");
     _position.target = self;
     _position.action = @selector(jump:);
     [_window.contentView addSubview:_position];
-    [self button:gifText(@"定位",@"Go") frame:NSMakeRect(358,196,65,32) action:@selector(jump:)];
+    _go = [self button:@"" frame:NSMakeRect(358,196,65,32) action:@selector(jump:)];
     _timeLabel = [self label:@"" frame:NSMakeRect(430,201,270,21)];
     _timeLabel.alignment = NSTextAlignmentRight;
-    [self button:gifText(@"画面设为起点",@"Set Frame as Start") frame:NSMakeRect(14,156,158,32) action:@selector(mark:)].tag = 1;
-    [self button:gifText(@"画面设为终点",@"Set Frame as End") frame:NSMakeRect(172,156,158,32) action:@selector(mark:)].tag = 2;
-    [self button:gifText(@"整段",@"Full Movie") frame:NSMakeRect(330,156,112,32) action:@selector(mark:)];
+    _startButton = [self button:@"" frame:NSMakeRect(14,156,158,32) action:@selector(mark:)];
+    _startButton.tag = 1;
+    _endButton = [self button:@"" frame:NSMakeRect(172,156,158,32) action:@selector(mark:)];
+    _endButton.tag = 2;
+    _fullButton = [self button:@"" frame:NSMakeRect(330,156,112,32) action:@selector(mark:)];
     _rangeLabel = [self label:@"" frame:NSMakeRect(445,161,255,21)];
     _rangeLabel.alignment = NSTextAlignmentRight;
-    [self label:gifText(@"帧率",@"FPS") frame:NSMakeRect(20,122,48,22)];
+    _fpsLabel = [self label:@"" frame:NSMakeRect(20,122,48,22)];
     _fps = [self picker:@[@"5",@"10",@"15"] frame:NSMakeRect(64,118,85,28)];
-    [self label:gifText(@"最长边",@"Max side") frame:NSMakeRect(166,122,68,22)];
+    _sideLabel = [self label:@"" frame:NSMakeRect(166,122,68,22)];
     _side = [self picker:@[@"320",@"640",@"960",@"1280"] frame:NSMakeRect(230,118,95,28)];
-    [self label:gifText(@"像素    ·    终点帧不包含在 GIF 内",@"px    ·    The end frame is excluded") frame:NSMakeRect(332,122,367,22)];
+    _endHint = [self label:@"" frame:NSMakeRect(332,122,367,22)];
     _progress = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(20,90,680,12)];
     _progress.indeterminate = NO;
     _progress.maxValue = 1;
     [_window.contentView addSubview:_progress];
-    _status = [self label:gifText(@"正在加载本地视频…",@"Loading local video…") frame:NSMakeRect(20,57,680,22)];
+    _status = [self label:@"" frame:NSMakeRect(20,57,680,22)];
     _frameButtons = @[
-        [self button:gifText(@"另存帧 PNG…",@"Save PNG…") frame:NSMakeRect(14,12,116,32) action:@selector(useFrame:)],
-        [self button:gifText(@"复制帧",@"Copy Frame") frame:NSMakeRect(130,12,110,32) action:@selector(useFrame:)],
-        [self button:gifText(@"贴图",@"Pin") frame:NSMakeRect(240,12,68,32) action:@selector(useFrame:)],
-        [self button:gifText(@"标注…",@"Annotate…") frame:NSMakeRect(308,12,108,32) action:@selector(useFrame:)]
+        [self button:@"" frame:NSMakeRect(14,12,116,32) action:@selector(useFrame:)],
+        [self button:@"" frame:NSMakeRect(130,12,110,32) action:@selector(useFrame:)],
+        [self button:@"" frame:NSMakeRect(240,12,68,32) action:@selector(useFrame:)],
+        [self button:@"" frame:NSMakeRect(308,12,108,32) action:@selector(useFrame:)]
     ];
-    for (NSUInteger i=0; i<_frameButtons.count; ++i) {
-        _frameButtons[i].tag = i;
-        _frameButtons[i].toolTip = gifText(@"暂停后使用当前帧的原始尺寸，不受 GIF 设置影响。",
-            @"Pause to use the current frame at full size. GIF settings do not affect it.");
-    }
+    for (NSUInteger i=0; i<_frameButtons.count; ++i) _frameButtons[i].tag = i;
     _cancel = [self button:@"" frame:NSMakeRect(428,12,126,32) action:@selector(cancel:)];
-    _save = [self button:gifText(@"另存 GIF…",@"Save GIF As…") frame:NSMakeRect(554,12,150,32) action:@selector(saveClip:)];
+    _save = [self button:@"" frame:NSMakeRect(554,12,150,32) action:@selector(saveClip:)];
     _shown = -1;
-    [self controls];
+    [self languageChanged:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(languageChanged:)
+        name:RSUILanguageDidChange object:nil];
     [_window center];
     [_window makeKeyAndOrderFront:nil];
     RSGifJob *job = [RSGifJob new];
@@ -1164,6 +1191,8 @@ static BOOL newMovieTarget(NSURL *target, NSDictionary *entry, struct stat *fold
 @property(nonatomic,strong) NSFileHandle *file;
 @property(nonatomic,strong) NSWindow *window;
 @property(nonatomic,strong) NSButton *play, *mute, *finish;
+@property(nonatomic,strong) NSButton *fileCopyButton, *saveButton, *revealButton, *framesButton, *externalButton;
+@property(nonatomic,copy) NSString *playbackHint;
 @property(nonatomic,strong) NSTextField *timeLabel, *status;
 @property(nonatomic,strong) NSSlider *timeline;
 @property(nonatomic,strong) NSProgressIndicator *progress;
@@ -1280,9 +1309,7 @@ void rsgPauseMovie(void) {
         [self playbackFailed];
     }
     if (!_failed && item.status == AVPlayerItemStatusReadyToPlay && end > 0) {
-        if (!_ready && !_writing)
-            [self message:gifText(@"空格播放或暂停 · ⌘C 复制视频文件 · ⌘S 另存副本",
-                                  @"Space to play or pause · ⌘C copy video file · ⌘S save a copy")];
+        if (!_ready && !_writing) [self message:_playbackHint];
         _ready = YES;
         int64_t time = MAX(0,MIN(end,gifTicks(item.currentTime)));
         if (!_seeking && ![_timeline.cell isHighlighted]) _timeline.doubleValue = (double)time/end;
@@ -1463,6 +1490,22 @@ void rsgPauseMovie(void) {
     _file = nil;
     if (movieSession == self) movieSession = nil;
 }
+- (void)languageChanged:(NSNotification *)notification {
+    _window.title = [NSString stringWithFormat:@"%@ · %@",gifText(@"视频预览",@"Video Preview"),
+        [_entry[@"path"] lastPathComponent]];
+    _fileCopyButton.title = gifText(@"复制文件",@"Copy File");
+    _saveButton.title = gifText(@"另存副本…",@"Save Copy…");
+    _revealButton.title = gifText(@"在访达中显示",@"Show in Finder");
+    _framesButton.title = gifText(@"截帧 / GIF…",@"Frame / GIF…");
+    _externalButton.title = gifText(@"系统播放器",@"Open Externally");
+    BOOL showingHint = [_status.stringValue isEqual:_playbackHint];
+    _playbackHint = gifText(@"空格播放或暂停 · ⌘C 复制视频文件 · ⌘S 另存副本",
+        @"Space to play or pause · ⌘C copy video file · ⌘S save a copy");
+    if (!notification || (!_ready && !_failed && !_stale && !_writing && !_status.toolTip))
+        _status.stringValue = gifText(@"正在加载视频…",@"Loading video…");
+    else if (showingHint) [self message:_playbackHint];
+    [self controls];
+}
 - (void)open {
     _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,740,532)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
@@ -1470,8 +1513,6 @@ void rsgPauseMovie(void) {
     _window.releasedWhenClosed = NO;
     _window.restorable = NO;
     _window.delegate = self;
-    _window.title = [NSString stringWithFormat:@"%@ · %@",gifText(@"视频预览",@"Video Preview"),
-        [_entry[@"path"] lastPathComponent]];
     NSView *canvas = [[NSView alloc] initWithFrame:NSMakeRect(16,160,708,356)];
     id lease = nil;
     AVURLAsset *asset = rsgPlaybackAsset(_entry,_file,&lease);
@@ -1509,22 +1550,25 @@ void rsgPauseMovie(void) {
     _progress.indeterminate = NO;
     _progress.maxValue = 1;
     [_window.contentView addSubview:_progress];
-    _status = [NSTextField labelWithString:gifText(@"正在加载视频…",@"Loading video…")];
+    _status = [NSTextField labelWithString:@""];
     _status.frame = NSMakeRect(18,62,704,23);
     _status.lineBreakMode = NSLineBreakByTruncatingMiddle;
     [_window.contentView addSubview:_status];
-    NSButton *copy = [self button:gifText(@"复制文件",@"Copy File") x:10 y:15 width:104 action:@selector(copyFile:)];
-    copy.keyEquivalent = @"c";
-    copy.keyEquivalentModifierMask = NSEventModifierFlagCommand;
-    NSButton *save = [self button:gifText(@"另存副本…",@"Save Copy…") x:114 y:15 width:116 action:@selector(saveCopy:)];
-    save.keyEquivalent = @"s";
-    save.keyEquivalentModifierMask = NSEventModifierFlagCommand;
-    [self button:gifText(@"在访达中显示",@"Show in Finder") x:230 y:15 width:133 action:@selector(external:)].tag = 1;
-    [self button:gifText(@"截帧 / GIF…",@"Frame / GIF…") x:363 y:15 width:126 action:@selector(showFrames:)];
-    [self button:gifText(@"系统播放器",@"Open Externally") x:489 y:15 width:132 action:@selector(external:)];
+    _fileCopyButton = [self button:@"" x:10 y:15 width:104 action:@selector(copyFile:)];
+    _fileCopyButton.keyEquivalent = @"c";
+    _fileCopyButton.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+    _saveButton = [self button:@"" x:114 y:15 width:116 action:@selector(saveCopy:)];
+    _saveButton.keyEquivalent = @"s";
+    _saveButton.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+    _revealButton = [self button:@"" x:230 y:15 width:133 action:@selector(external:)];
+    _revealButton.tag = 1;
+    _framesButton = [self button:@"" x:363 y:15 width:126 action:@selector(showFrames:)];
+    _externalButton = [self button:@"" x:489 y:15 width:132 action:@selector(external:)];
     _finish = [self button:@"" x:621 y:15 width:111 action:@selector(finish:)];
     _began = _lastCheck = NSProcessInfo.processInfo.systemUptime;
-    [self controls];
+    [self languageChanged:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(languageChanged:)
+        name:RSUILanguageDidChange object:nil];
     [_window center];
     __weak RSGMovieSession *weak = self;
     _clock = [NSTimer scheduledTimerWithTimeInterval:.2 repeats:YES block:^(NSTimer *timer) { [weak pulse]; }];

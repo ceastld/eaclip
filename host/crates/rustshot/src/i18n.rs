@@ -1,5 +1,5 @@
 //! 界面语言：中文与英文。文案以 `tr!("中文", "English")` 就地成对书写，
-//! 不引入键表；语言来自本机偏好，`system` 按 Windows 显示语言解析。
+//! 不引入键表；语言来自本机偏好，`system` 按系统显示语言解析。
 //! 只影响界面文字，不参与截图像素、导出、配置字段或日志格式。
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -84,16 +84,34 @@ fn system_language() -> Language {
     }
 }
 
-/// 按偏好设置当前进程语言；返回语言是否发生变化。
-pub fn apply(mode: LanguageMode) -> bool {
+fn resolve_mode(mode: LanguageMode) -> u8 {
     // 单元测试会读到本机设置文件；固定中文，断言不受用户选择影响。
     let mode = if cfg!(test) {
         LanguageMode::Chinese
     } else {
         override_mode().unwrap_or(mode)
     };
-    let next = encode(mode.resolve());
-    CURRENT.swap(next, Ordering::Relaxed) != next
+    encode(mode.resolve())
+}
+
+/// 按偏好设置当前进程语言；返回语言是否发生变化。
+pub fn apply(mode: LanguageMode) -> bool {
+    let next = resolve_mode(mode);
+    let previous = CURRENT.swap(next, Ordering::Relaxed);
+    #[cfg(target_os = "macos")]
+    if previous != UNSET && previous != next {
+        unsafe extern "C" {
+            fn rustshot_macos_language_changed();
+        }
+        unsafe { rustshot_macos_language_changed() };
+    }
+    previous != next
+}
+
+#[cfg(target_os = "macos")]
+#[no_mangle]
+extern "C" fn rustshot_macos_ui_is_chinese() -> bool {
+    current() == Language::Chinese
 }
 
 pub fn current() -> Language {
@@ -102,7 +120,13 @@ pub fn current() -> Language {
         #[cfg(windows)]
         apply(crate::preferences::Preferences::load().language);
         #[cfg(target_os = "macos")]
-        apply(LanguageMode::System);
+        // A first lookup on a worker must not overwrite an explicit UI choice.
+        let _ = CURRENT.compare_exchange(
+            UNSET,
+            resolve_mode(LanguageMode::System),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
     }
     if CURRENT.load(Ordering::Relaxed) == ENGLISH {
         Language::English

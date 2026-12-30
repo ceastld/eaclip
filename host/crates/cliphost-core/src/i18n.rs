@@ -56,8 +56,24 @@ fn decode(mode: u8) -> LanguageMode {
     }
 }
 
+#[cfg(any(windows, test))]
 fn language_for_ui_id(id: u16) -> LanguageMode {
     if id & 0x3ff == 0x04 {
+        LanguageMode::Chinese
+    } else {
+        LanguageMode::English
+    }
+}
+
+// System tags can include script and region subtags. They are distinct from
+// the three stable configuration values accepted by LanguageMode::from_wire.
+#[cfg(any(target_os = "macos", test))]
+fn macos_language_for_tag(tag: &str) -> LanguageMode {
+    if tag
+        .split(['-', '_'])
+        .next()
+        .is_some_and(|lang| lang.eq_ignore_ascii_case("zh"))
+    {
         LanguageMode::Chinese
     } else {
         LanguageMode::English
@@ -74,14 +90,32 @@ pub fn system_language() -> LanguageMode {
         }
         language_for_ui_id(unsafe { GetUserDefaultUILanguage() })
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_char, CStr};
+        unsafe extern "C" {
+            fn eaclip_macos_first_language(tag: *mut c_char, capacity: usize) -> bool;
+        }
+        let mut tag = [0u8; 256];
+        // Foundation copies a terminated string into this buffer synchronously.
+        if unsafe { eaclip_macos_first_language(tag.as_mut_ptr().cast(), tag.len()) } {
+            if let Some(tag) = CStr::from_bytes_until_nul(&tag)
+                .ok()
+                .and_then(|s| s.to_str().ok())
+            {
+                return macos_language_for_tag(tag);
+            }
+        }
+        LanguageMode::English
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         LanguageMode::English
     }
 }
 
 /// Apply the configured mode and report whether the displayed language changed.
-/// Calling this again for System also detects a Windows display-language change.
+/// Resolving System again picks up changes exposed by the platform.
 pub fn set_language(mode: LanguageMode) -> bool {
     CURRENT_MODE.store(encode(mode), Ordering::Relaxed);
     let resolved = encode(mode.resolved());
@@ -159,6 +193,25 @@ mod tests {
         }
         assert_eq!(LanguageMode::from_wire(" en-US "), LanguageMode::English);
         assert_eq!(LanguageMode::from_wire("ZH-cn"), LanguageMode::Chinese);
+    }
+
+    #[test]
+    fn macos_language_handles_script_and_region_without_changing_saved_modes() {
+        for tag in [
+            "zh",
+            "zh-CN",
+            "zh-Hans",
+            "zh-Hant-TW",
+            "ZH_hant_HK",
+            "zh-Hans-SG",
+        ] {
+            assert_eq!(macos_language_for_tag(tag), LanguageMode::Chinese, "{tag}");
+        }
+        for tag in ["", "en", "en-HK", "ja", "fr-CN", "zhx", "de-zh"] {
+            assert_eq!(macos_language_for_tag(tag), LanguageMode::English, "{tag}");
+        }
+        assert_eq!(LanguageMode::from_wire("zh-Hant-TW"), LanguageMode::System);
+        assert_eq!(LanguageMode::System.wire_name(), "system");
     }
 
     #[test]

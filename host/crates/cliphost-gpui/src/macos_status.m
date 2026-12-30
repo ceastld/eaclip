@@ -166,6 +166,7 @@ static BOOL ecEnable(void) {
 
 @interface EaClipStatus : NSObject
 @property(strong) NSStatusItem *item;
+@property(strong) NSMenu *menu;
 @property BOOL chinese;
 @property(strong) NSMenuItem *queueCopy, *queuePaste, *queueCancel, *queueSeparator;
 @property(strong) NSArray<NSMenuItem *> *shortcutHints;
@@ -189,14 +190,14 @@ static BOOL ecEnable(void) {
     for (int i = 0; i < ECKeyCount; ++i) {
         ECShortcut key = ecKeys[i];
         NSMenuItem *hint = self.shortcutHints[i];
+        NSString *name = ecShortcutName(key.action, self.chinese);
         NSString *chord = key.disabled ? (self.chinese ? @"已关闭" : @"Off") : ecChord(key);
         NSString *suffix = ecHandler && !key.disabled && !key.registration ?
             (self.chinese ? @"（不可用）" : @" (unavailable)") : @"";
-        hint.title = [NSString stringWithFormat:@"%@    %@%@", chord, hint.representedObject, suffix];
+        hint.title = [NSString stringWithFormat:@"%@    %@%@", chord, name, suffix];
         if (key.action != ECResume) {
-            NSMenuItem *item = [self.item.menu itemWithTag:key.action];
-            item.title = key.registration ?
-                [NSString stringWithFormat:@"%@    %@", hint.representedObject, chord] : hint.representedObject;
+            NSMenuItem *item = [self.menu itemWithTag:key.action];
+            item.title = key.registration ? [NSString stringWithFormat:@"%@    %@", name, chord] : name;
         }
     }
 }
@@ -315,112 +316,94 @@ static BOOL ecEnable(void) {
         sender.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
     }
 }
+- (NSMenuItem *)entry:(NSInteger)tag action:(SEL)action zh:(NSString *)zh en:(NSString *)en {
+    NSMenuItem *item = [self.menu addItemWithTitle:self.chinese ? zh : en action:action keyEquivalent:@""];
+    item.target = self;
+    item.tag = tag;
+    item.enabled = YES;
+    item.representedObject = @[zh, en];
+    return item;
+}
+- (void)renderLanguage {
+    // Keep the original items, including session-only checkmarks and any
+    // command that is currently tracking. No hotkey or target changes here.
+    for (NSMenuItem *item in self.menu.itemArray) {
+        if (![item.representedObject isKindOfClass:NSArray.class]) continue;
+        NSArray *titles = item.representedObject;
+        item.title = titles[self.chinese ? 0 : 1];
+        if (item.action == @selector(toggleReturn:))
+            item.toolTip = self.chinese ? @"从其他应用打开历史、收藏或聚合搜索，选中后按 ⌘↩ 粘贴到原输入框。" :
+                @"Open History, Favorites or Search from another app. Select an item and press ⌘↩ to paste back.";
+        if (item.action == @selector(toggleQuick:))
+            item.toolTip = self.chinese ? @"会占用重音键组合。按住 ⌥ 并按一下 `，松开 ⌥ 粘贴。" :
+                @"Uses the grave accent shortcut. Hold Option, tap `, then release Option to paste.";
+    }
+    [self renderShortcuts];
+    [self renderQueue];
+}
+- (void)buildMenu {
+    self.menu = [[NSMenu alloc] initWithTitle:@"EaClip"];
+    self.menu.autoenablesItems = NO;
+    SEL run = @selector(performItem:);
+    [self entry:ECShow action:run zh:@"显示剪贴板历史" en:@"Show Clipboard History"];
+    [self entry:ECFavorites action:run zh:@"显示收藏" en:@"Show Favorites"];
+    [self entry:ECSearch action:run zh:@"搜索历史与收藏…" en:@"Search History and Favorites…"];
+    [self entry:0 action:@selector(quickCopy:) zh:@"便捷复制…" en:@"Quick Copy…"];
+    _queueSeparator = NSMenuItem.separatorItem;
+    [self.menu addItem:_queueSeparator];
+    _queuePaste = [self entry:ECQueuePaste action:run zh:@"" en:@""];
+    _queueCopy = [self entry:ECQueueCopy action:run zh:@"复制下一项" en:@"Copy Next"];
+    _queueCancel = [self entry:ECQueueCancel action:run zh:@"取消连续粘贴" en:@"Cancel Paste Queue"];
+    [self entry:ECRegion action:run zh:@"选区截图与标注" en:@"Capture Region"];
+    [self entry:ECQuickSave action:run zh:@"框选后直接保存" en:@"Capture Region and Save"];
+    [self entry:ECSavePreferences action:run zh:@"保存与输出…" en:@"Save & Output…"];
+    [self entry:ECMultiscreen action:run zh:@"跨屏截图与标注" en:@"Capture Across Displays"];
+    [self entry:ECPin action:run zh:@"贴出剪贴板内容" en:@"Pin Clipboard"];
+    [self entry:ECAnnotate action:run zh:@"标注剪贴板图片" en:@"Annotate Clipboard Image"];
+    [self entry:ECManage action:run zh:@"管理贴图" en:@"Manage Pins"];
+    [self entry:ECGallery action:run zh:@"本地图库" en:@"Local Gallery"];
+    [self.menu addItem:NSMenuItem.separatorItem];
+    [self entry:ECRecord action:run zh:@"录制屏幕…" en:@"Record Display…"];
+    [self entry:ECStop action:run zh:@"停止录屏" en:@"Stop Recording"];
+    [self.menu addItem:NSMenuItem.separatorItem];
+    [self entry:0 action:@selector(toggleReturn:) zh:@"本次启用列表回贴    ⌘↩"
+             en:@"Enable Paste Back from Lists for This Session    ⌘↩"];
+    [self entry:0 action:@selector(toggleQuick:) zh:@"本次启用便捷粘贴    ⌥`"
+             en:@"Enable Quick Paste for This Session    ⌥`"];
+    [self entry:ECSettings action:run zh:@"设置…" en:@"Settings…"];
+    self.keysToggle = [self entry:0 action:@selector(toggleKeys:) zh:@"本次启用全局快捷键"
+                              en:@"Enable Global Shortcuts for This Session"];
+    [self entry:0 action:@selector(customizeKeys:) zh:@"自定义全局快捷键…" en:@"Customize Global Shortcuts…"];
+    NSMutableArray *hints = [NSMutableArray array];
+    for (int i = 0; i < ECKeyCount; i++) {
+        NSMenuItem *hint = [self.menu addItemWithTitle:@"" action:NULL keyEquivalent:@""];
+        hint.indentationLevel = 1;
+        hint.enabled = NO;
+        [hints addObject:hint];
+    }
+    self.shortcutHints = hints;
+    [self.menu addItem:NSMenuItem.separatorItem];
+    [self entry:ECQuit action:run zh:@"退出 EaClip" en:@"Quit EaClip"];
+    [self renderLanguage];
+}
 - (void)install {
     self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     NSImage *icon = [NSImage imageWithSystemSymbolName:@"clipboard" accessibilityDescription:@"EaClip"];
     if (icon) self.item.button.image = icon;
     else self.item.button.title = @"EaClip";
     self.item.button.toolTip = @"EaClip";
-    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"EaClip"];
-    menu.autoenablesItems = NO;
-    NSArray *titles = self.chinese ?
-        @[@"显示剪贴板历史", @"选区截图与标注", @"贴出剪贴板内容", @"标注剪贴板图片",
-          @"管理贴图", @"录制屏幕…", @"停止录屏", @"退出 EaClip"] :
-        @[@"Show Clipboard History", @"Capture Region", @"Pin Clipboard", @"Annotate Clipboard Image",
-          @"Manage Pins", @"Record Display…", @"Stop Recording", @"Quit EaClip"];
-    for (NSInteger tag = ECShow; tag <= ECQuit; tag++) {
-        if (tag == ECRecord || tag == ECQuit) [menu addItem:NSMenuItem.separatorItem];
-        if (tag == ECQuit) {
-            NSMenuItem *back = [menu addItemWithTitle:self.chinese ?
-                @"本次启用列表回贴    ⌘↩" : @"Enable Paste Back from Lists for This Session    ⌘↩"
-                action:@selector(toggleReturn:) keyEquivalent:@""];
-            back.target = self;
-            back.toolTip = self.chinese ? @"从其他应用打开历史、收藏或聚合搜索，选中后按 ⌘↩ 粘贴到原输入框。" :
-                @"Open History, Favorites or Search from another app. Select an item and press ⌘↩ to paste back.";
-            NSMenuItem *quickKey = [menu addItemWithTitle:self.chinese ?
-                @"本次启用便捷粘贴    ⌥`" : @"Enable Quick Paste for This Session    ⌥`"
-                action:@selector(toggleQuick:) keyEquivalent:@""];
-            quickKey.target = self;
-            quickKey.toolTip = self.chinese ? @"会占用重音键组合。按住 ⌥ 并按一下 `，松开 ⌥ 粘贴。" :
-                @"Uses the grave accent shortcut. Hold Option, tap `, then release Option to paste.";
-            NSMenuItem *settings = [menu addItemWithTitle:self.chinese ? @"设置…" : @"Settings…"
-                action:@selector(performItem:) keyEquivalent:@""];
-            settings.target = self;
-            settings.tag = ECSettings;
-            NSMenuItem *toggle = [menu addItemWithTitle:self.chinese ?
-                @"本次启用全局快捷键" : @"Enable Global Shortcuts for This Session"
-                action:@selector(toggleKeys:) keyEquivalent:@""];
-            toggle.target = self;
-            self.keysToggle = toggle;
-            NSMenuItem *customize = [menu addItemWithTitle:self.chinese ?
-                @"自定义全局快捷键…" : @"Customize Global Shortcuts…"
-                action:@selector(customizeKeys:) keyEquivalent:@""];
-            customize.target = self;
-            NSMutableArray *hints = [NSMutableArray array];
-            for (int i = 0; i < ECKeyCount; i++) {
-                UInt32 action = ecKeys[i].action;
-                NSMenuItem *hint = [menu addItemWithTitle:@"" action:NULL keyEquivalent:@""];
-                hint.representedObject = ecShortcutName(action, self.chinese);
-                hint.indentationLevel = 1;
-                hint.enabled = NO;
-                [hints addObject:hint];
-            }
-            self.shortcutHints = hints;
-            [menu addItem:NSMenuItem.separatorItem];
-        }
-        NSMenuItem *item = [menu addItemWithTitle:titles[tag-1] action:@selector(performItem:) keyEquivalent:@""];
-        item.target = self;
-        item.tag = tag;
-        if (tag == ECShow) {
-            NSMenuItem *favorites = [menu addItemWithTitle:self.chinese ? @"显示收藏" : @"Show Favorites"
-                action:@selector(performItem:) keyEquivalent:@""];
-            favorites.target = self;
-            favorites.tag = ECFavorites;
-            NSMenuItem *search = [menu addItemWithTitle:self.chinese ? @"搜索历史与收藏…" : @"Search History and Favorites…"
-                action:@selector(performItem:) keyEquivalent:@""];
-            search.target = self;
-            search.tag = ECSearch;
-            NSMenuItem *quickCopy = [menu addItemWithTitle:self.chinese ? @"便捷复制…" : @"Quick Copy…"
-                action:@selector(quickCopy:) keyEquivalent:@""];
-            quickCopy.target = self;
-            _queueSeparator = NSMenuItem.separatorItem;
-            [menu addItem:_queueSeparator];
-            _queuePaste = [menu addItemWithTitle:@"" action:@selector(performItem:) keyEquivalent:@""];
-            _queueCopy = [menu addItemWithTitle:self.chinese ? @"复制下一项" : @"Copy Next"
-                action:@selector(performItem:) keyEquivalent:@""];
-            _queueCancel = [menu addItemWithTitle:self.chinese ? @"取消连续粘贴" : @"Cancel Paste Queue"
-                action:@selector(performItem:) keyEquivalent:@""];
-            _queueCopy.tag = ECQueueCopy;
-            _queuePaste.tag = ECQueuePaste;
-            _queueCancel.tag = ECQueueCancel;
-            _queuePaste.target = _queueCopy.target = _queueCancel.target = self;
-        }
-        if (tag == ECRegion) {
-            NSMenuItem *quick = [menu addItemWithTitle:self.chinese ? @"框选后直接保存" : @"Capture Region and Save"
-                action:@selector(performItem:) keyEquivalent:@""];
-            quick.target = self;
-            quick.tag = ECQuickSave;
-            NSMenuItem *output = [menu addItemWithTitle:self.chinese ? @"保存与输出…" : @"Save & Output…"
-                action:@selector(performItem:) keyEquivalent:@""];
-            output.target = self;
-            output.tag = ECSavePreferences;
-        }
-        if (tag == ECRegion || tag == ECManage) {
-            BOOL region = tag == ECRegion;
-            NSString *name = region ? (self.chinese ? @"跨屏截图与标注" : @"Capture Across Displays")
-                                    : (self.chinese ? @"本地图库" : @"Local Gallery");
-            NSMenuItem *extra = [menu addItemWithTitle:name action:@selector(performItem:) keyEquivalent:@""];
-            extra.target = self;
-            extra.tag = region ? ECMultiscreen : ECGallery;
-        }
-    }
-    self.item.menu = menu;
-    [self renderShortcuts];
-    [self renderQueue];
+    [self buildMenu];
+    self.item.menu = self.menu;
 }
 @end
 
 static EaClipStatus *ecStatus;
+void eaclip_macos_status_language(bool chinese) {
+    if (!NSThread.isMainThread || !ecStatus || ecStatus.chinese == chinese) return;
+    ecStatus.chinese = chinese;
+    [ecStatus renderLanguage];
+}
+
 bool eaclip_macos_queue_available(void) {
     return NSThread.isMainThread && ecStatus.item != nil;
 }
@@ -582,17 +565,58 @@ static int ecShortcutSmoke(void) {
         saves != 4 || ecKeys[2].registration || !ecKeys[3].registration ||
         ecDispatchChord(ecChordID(ecDefaults[3]), YES) != eventNotHandledErr ||
         ecDispatchChord(ecChordID(draft[3]), YES) != noErr || sent != ECPin) return 38;
-    EaClipStatus *status = [EaClipStatus new];
-    NSMutableArray *hints = [NSMutableArray array];
-    for (int i = 0; i < ECKeyCount; ++i) {
-        NSMenuItem *hint = [[NSMenuItem alloc] initWithTitle:@"" action:NULL keyEquivalent:@""];
-        hint.representedObject = ecShortcutName(ecKeys[i].action, NO);
-        [hints addObject:hint];
-    }
-    status.shortcutHints = hints;
-    [status renderShortcuts];
+    // Exercise the real menu without installing a system status item.
+    EaClipStatus *status = ecStatus = [EaClipStatus new];
+    ecHandler = (EventHandlerRef)&refs[0];
+    ecNext = (EventHotKeyRef)&refs[63];
+    ecDown = ecToken;
+    ecHeldTarget = &refs[62];
+    status.next = 2;
+    status.total = 5;
+    [status buildMenu];
     if (![status.shortcutHints[2].title containsString:@"Off"] ||
         ![status.shortcutHints[3].title containsString:@"⌥⌘G"]) return 39;
+    NSMenu *menu = status.menu;
+    NSArray *items = menu.itemArray;
+    NSInteger back = [menu indexOfItemWithTarget:status andAction:@selector(toggleReturn:)];
+    NSInteger quick = [menu indexOfItemWithTarget:status andAction:@selector(toggleQuick:)];
+    if (back < 0 || quick < 0 || ![[menu itemWithTag:ECGallery].title isEqual:@"Local Gallery"]) return 40;
+    NSMenuItem *pasteBack = [menu itemAtIndex:back], *quickKey = [menu itemAtIndex:quick];
+    pasteBack.state = quickKey.state = NSControlStateValueOn;
+    ECShortcut before[ECKeyCount];
+    memcpy(before, ecKeys, sizeof(before));
+    UInt32 calls = sends, captured = captures, cleared = clears;
+    eaclip_macos_status_language(true);
+    eaclip_macos_status_language(true);
+    if (![pasteBack.title hasPrefix:@"本次启用列表回贴"] || ![pasteBack.toolTip containsString:@"历史"] ||
+        ![quickKey.title hasPrefix:@"本次启用便捷粘贴"] || ![quickKey.toolTip containsString:@"重音"] ||
+        ![status.shortcutHints[2].title containsString:@"已关闭"] ||
+        ![[menu itemWithTag:ECPin].title isEqual:@"贴出剪贴板内容    ⌥⌘G"] ||
+        ![[menu itemWithTag:ECSettings].title isEqual:@"设置…"] ||
+        ![status.queuePaste.title isEqual:@"粘贴下一项   2/5   ⌥⌘N"] ||
+        status.queuePaste.hidden || !status.queuePaste.enabled) return 41;
+    ecWorking = YES;
+    eaclip_macos_status_language(false);
+    if (status.menu != menu || ![items isEqual:menu.itemArray] ||
+        pasteBack.state != NSControlStateValueOn || quickKey.state != NSControlStateValueOn ||
+        status.keysToggle.state != NSControlStateValueOn ||
+        ![pasteBack.title hasPrefix:@"Enable Paste Back"] || ![quickKey.title hasPrefix:@"Enable Quick Paste"] ||
+        ![status.queuePaste.title isEqual:@"Working…   2/5   ⌥⌘N"] ||
+        status.queuePaste.enabled || status.queueCopy.enabled || !status.queueCancel.enabled ||
+        ![status.queueCancel.title isEqual:@"Cancel Paste Queue"]) return 42;
+    if (ecToken != 7 || ecDown != ecToken || ecHeldTarget != &refs[62] ||
+        ecHandler != (EventHandlerRef)&refs[0] || ecNext != (EventHotKeyRef)&refs[63] ||
+        memcmp(before, ecKeys, sizeof(before)) || sends != calls || captures != captured || clears != cleared)
+        return 43;
+    ecWorking = NO;
+    ecDown = ecToken = 0;
+    ecHeldTarget = NULL;
+    ecHandler = NULL;
+    ecNext = NULL;
+    eaclip_macos_status_language(true);
+    if (!status.queuePaste.hidden || !status.queueCancel.hidden || status.keysToggle.state != NSControlStateValueOff)
+        return 44;
+    ecStatus = nil;
     return 0;
 }
 
@@ -630,6 +654,7 @@ int main(void) {
         if (result) return result;
         puts("History and Favorites passed independent shortcut and target checks.");
         puts("Shortcut editor, preferences, conflict rollback and dispatch passed.");
+        puts("Status menu language changes preserved queue, checkmarks and shortcut registrations.");
     }
     return 0;
 }

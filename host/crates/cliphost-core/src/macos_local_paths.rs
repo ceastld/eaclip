@@ -178,19 +178,34 @@ impl HostState {
     ) -> Result<Vec<u8>, String> {
         crate::clipboard_payload::require_output_projection(item)?;
         if item.kind != crate::model::ClipKind::ImageClipItem {
-            return Err("找不到原图。".into());
+            return Err(tr("找不到原图。", "The original image could not be found.").into());
         }
         let paths = self.inner.lock().paths.clone();
-        let path = Path::new(item.image_path.as_deref().ok_or("找不到原图。")?);
+        let path = Path::new(
+            item.image_path
+                .as_deref()
+                .ok_or(tr("找不到原图。", "The original image could not be found."))?,
+        );
         if !path.starts_with(&paths.image_library) || !paths.is_allowed_image_content_file(path) {
-            return Err("请使用图片库里的图片。".into());
+            return Err(tr(
+                "请使用图片库里的图片。",
+                "Choose an image from the library.",
+            )
+            .into());
         }
-        let bytes = read_local_image(path, crate::clipboard_sync::MAX_IMAGE_BYTES as u64)
-            .ok_or("请确认受管图片仍可访问且未超过 32 MiB。")?;
+        let bytes =
+            read_local_image(path, crate::clipboard_sync::MAX_IMAGE_BYTES as u64).ok_or(tr(
+                "请确认受管图片仍可访问且未超过 32 MiB。",
+                "Check that the managed image is still available and no larger than 32 MiB.",
+            ))?;
         if history_digest
             .is_some_and(|digest| !crate::model::sha256_hex(&bytes).eq_ignore_ascii_case(digest))
         {
-            return Err("原图已更改，请重新选择。".into());
+            return Err(tr(
+                "原图已更改，请重新选择。",
+                "The original image changed. Select it again.",
+            )
+            .into());
         }
         Ok(bytes)
     }

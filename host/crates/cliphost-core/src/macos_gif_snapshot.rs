@@ -1,6 +1,7 @@
 //! In-memory conversion for one explicit Copy as GIF. Never turn an
 //! animation into its first frame or leave a file behind on cancellation.
 use crate::clipboard_sync::{MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS};
+use crate::i18n::tr;
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use std::io::{self, Cursor, Write};
 
@@ -10,7 +11,10 @@ struct Output(Vec<u8>);
 impl Write for Output {
     fn write(&mut self, part: &[u8]) -> io::Result<usize> {
         if part.len() > MAX_IMAGE_BYTES - self.0.len() {
-            return Err(io::Error::other("GIF 超过 32 MiB。"));
+            return Err(io::Error::other(tr(
+                "GIF 超过 32 MiB。",
+                "The GIF exceeds 32 MiB.",
+            )));
         }
         self.0.extend_from_slice(part);
         Ok(part.len())
@@ -25,7 +29,11 @@ fn dimensions(decoder: &dyn ImageDecoder) -> Result<u64, String> {
     let (w, h) = decoder.dimensions();
     let pixels = u64::from(w) * u64::from(h);
     if pixels == 0 || pixels > MAX_IMAGE_PIXELS || w.max(h) > u32::from(u16::MAX) {
-        return Err("图片尺寸超出 GIF 限制。".into());
+        return Err(tr(
+            "图片尺寸超出 GIF 限制。",
+            "The image dimensions exceed the GIF limit.",
+        )
+        .into());
     }
     Ok(pixels)
 }
@@ -36,7 +44,7 @@ pub(crate) const GIF_PIXEL_BUDGET: u64 = 160_000_000;
 // Keep the original palette, looping, disposal method, timing and metadata.
 pub(crate) fn validate_animation(source: &[u8], remaining: &mut u64) -> Result<(), String> {
     if source.len() > MAX_IMAGE_BYTES || source.last() != Some(&0x3b) {
-        return Err("GIF 数据不完整。".into());
+        return Err(tr("GIF 数据不完整。", "The GIF data is incomplete.").into());
     }
     let mut gif =
         image::codecs::gif::GifDecoder::new(Cursor::new(source)).map_err(|e| e.to_string())?;
@@ -49,19 +57,23 @@ pub(crate) fn validate_animation(source: &[u8], remaining: &mut u64) -> Result<(
         frame.map_err(|e| e.to_string())?;
         count += 1;
         if count > 1024 || *remaining < pixels {
-            return Err("GIF 动画过大。".into());
+            return Err(tr("GIF 动画过大。", "The animated GIF is too large.").into());
         }
         *remaining -= pixels;
     }
     if count == 0 {
-        return Err("GIF 没有可用帧。".into());
+        return Err(tr("GIF 没有可用帧。", "The GIF has no usable frames.").into());
     }
     Ok(())
 }
 
 pub(crate) fn encode(source: Vec<u8>) -> Result<Vec<u8>, String> {
     if source.is_empty() || source.len() > MAX_IMAGE_BYTES {
-        return Err("请选择不超过 32 MiB 的图片。".into());
+        return Err(tr(
+            "请选择不超过 32 MiB 的图片。",
+            "Choose an image up to 32 MiB.",
+        )
+        .into());
     }
     let format = image::guess_format(&source).map_err(|e| e.to_string())?;
     if format == ImageFormat::Gif {
@@ -75,19 +87,27 @@ pub(crate) fn encode(source: Vec<u8>) -> Result<Vec<u8>, String> {
     let mut decoder: Box<dyn ImageDecoder + '_> = match format {
         ImageFormat::Png => {
             if !source.ends_with(b"\0\0\0\0IEND\xae\x42\x60\x82") {
-                return Err("PNG 数据不完整。".into());
+                return Err(tr("PNG 数据不完整。", "The PNG data is incomplete.").into());
             }
             let png = image::codecs::png::PngDecoder::with_limits(input, limits.clone())
                 .map_err(|e| e.to_string())?;
             if png.is_apng().map_err(|e| e.to_string())? {
-                return Err("暂不支持将 APNG 动画转为 GIF。".into());
+                return Err(tr(
+                    "暂不支持将 APNG 动画转为 GIF。",
+                    "Converting animated PNG to GIF is unavailable.",
+                )
+                .into());
             }
             Box::new(png)
         }
         ImageFormat::WebP => {
             let webp = image::codecs::webp::WebPDecoder::new(input).map_err(|e| e.to_string())?;
             if webp.has_animation() {
-                return Err("暂不支持将 WebP 动画转为 GIF。".into());
+                return Err(tr(
+                    "暂不支持将 WebP 动画转为 GIF。",
+                    "Converting animated WebP to GIF is unavailable.",
+                )
+                .into());
             }
             Box::new(webp)
         }
@@ -96,7 +116,13 @@ pub(crate) fn encode(source: Vec<u8>) -> Result<Vec<u8>, String> {
             reader.limits(limits.clone());
             Box::new(reader.into_decoder().map_err(|e| e.to_string())?)
         }
-        _ => return Err("请选择 PNG、JPEG、BMP、静态 WebP 或 GIF 图片。".into()),
+        _ => {
+            return Err(tr(
+                "请选择 PNG、JPEG、BMP、静态 WebP 或 GIF 图片。",
+                "Choose a PNG, JPEG, BMP, still WebP or GIF image.",
+            )
+            .into())
+        }
     };
     dimensions(&*decoder)?;
     decoder.set_limits(limits).map_err(|e| e.to_string())?;
@@ -108,7 +134,7 @@ pub(crate) fn encode(source: Vec<u8>) -> Result<Vec<u8>, String> {
         .encode_frame(image::Frame::new(image.into_rgba8()))
         .map_err(|e| e.to_string())?;
     if out.0.last() != Some(&0x3b) {
-        return Err("GIF 输出不完整。".into());
+        return Err(tr("GIF 输出不完整。", "The GIF output is incomplete.").into());
     }
     Ok(out.0)
 }

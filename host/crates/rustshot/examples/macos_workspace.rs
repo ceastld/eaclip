@@ -1,9 +1,50 @@
 //! AppKit tests run on the main thread, outside the threaded Rust test harness.
 #[cfg(target_os = "macos")]
+fn check_languages() {
+    use rustshot::i18n::{self, Language, LanguageMode};
+
+    type Switch = extern "C" fn(bool) -> bool;
+    unsafe extern "C" {
+        fn rustshot_gallery_language_smoke(choose: Switch) -> i32;
+        fn rustshot_pin_language_smoke(choose: Switch) -> i32;
+        fn rustshot_quick_save_language_smoke(choose: Switch) -> i32;
+    }
+
+    extern "C" fn choose(chinese: bool) -> bool {
+        i18n::apply(if chinese {
+            LanguageMode::Chinese
+        } else {
+            LanguageMode::English
+        });
+        i18n::current() == Language::Chinese
+    }
+
+    let original = i18n::current() == Language::Chinese;
+    let qa = std::env::var("RUSTSHOT_LANGUAGE").unwrap_or_default();
+    let forced = match qa.trim().to_ascii_lowercase().as_str() {
+        "zh" | "zh-cn" | "chinese" => Some(true),
+        "en" | "en-us" | "english" => Some(false),
+        "system" => Some(original),
+        _ => None,
+    };
+    for chinese in [true, false, true] {
+        assert_eq!(choose(chinese), forced.unwrap_or(chinese));
+    }
+    unsafe {
+        assert_eq!(rustshot_gallery_language_smoke(choose), 0, "gallery");
+        assert_eq!(rustshot_pin_language_smoke(choose), 0, "pins");
+        assert_eq!(rustshot_quick_save_language_smoke(choose), 0, "Quick Save");
+    }
+    assert_eq!(choose(original), original);
+    println!("RustShot language checks passed for the gallery, pins and Quick Save drafts");
+}
+
+#[cfg(target_os = "macos")]
 fn main() {
     assert_eq!(rustshot::macos_editor::check_offscreen_canvas(), 0);
     assert_eq!(rustshot::macos_pin::check_offscreen_pin_shortcuts(), 0);
     println!("Offscreen RustShot canvas, spotlight, magnifier, pin shortcuts, undo, redo and PNG export passed");
+    check_languages();
     if let Some(file) = std::env::args_os().nth(1) {
         use std::io::Write;
         let list = rustshot::macos_editor::sample_text_png(true);

@@ -227,10 +227,22 @@ pub enum EditorError {
 impl fmt::Display for EditorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::InvalidImage => "请使用不超过 64 MB、4000 万像素的静态图片。",
-            Self::NoScreen => "显示器已变更，请重试。",
-            Self::Busy => "请先完成当前标注或按 Esc 取消。",
-            Self::Unavailable => "无法打开标注窗口，请检查图片和访问权限。",
+            Self::InvalidImage => tr!(
+                "请使用不超过 64 MB、4000 万像素的静态图片。",
+                "Use a still image up to 64 MB and 40 megapixels."
+            ),
+            Self::NoScreen => tr!(
+                "显示器已变更，请重试。",
+                "The display configuration changed. Try again."
+            ),
+            Self::Busy => tr!(
+                "请先完成当前标注或按 Esc 取消。",
+                "Finish editing or press Esc to cancel."
+            ),
+            Self::Unavailable => tr!(
+                "无法打开标注窗口，请检查图片和访问权限。",
+                "Could not open the editor. Check the image and access permissions."
+            ),
         })
     }
 }
@@ -271,20 +283,40 @@ pub fn install_quick_save(root: &std::path::Path) -> Result<(), String> {
     use std::os::unix::ffi::OsStrExt;
     let bytes = root.as_os_str().as_bytes();
     if !root.is_absolute() || root.parent().is_none() || bytes.contains(&0) {
-        return Err("快速保存需要有效的本地数据目录。".into());
+        return Err(tr!(
+            "快速保存需要有效的本地数据目录。",
+            "Quick Save needs a valid local data folder."
+        )
+        .into());
     }
     match unsafe { rustshot_quick_save_install(bytes.as_ptr(), bytes.len()) } {
         0 => Ok(()),
-        3 => Err("快速保存已绑定其他数据目录。".into()),
-        _ => Err("当前数据目录无法启用快速保存。".into()),
+        3 => Err(tr!(
+            "快速保存已绑定其他数据目录。",
+            "Quick Save is already set up for another data folder."
+        )
+        .into()),
+        _ => Err(tr!(
+            "当前数据目录无法启用快速保存。",
+            "Quick Save is unavailable in this data folder."
+        )
+        .into()),
     }
 }
 
 pub fn choose_quick_save_folder() -> Result<(), String> {
     match unsafe { rustshot_quick_save_choose() } {
         0 => Ok(()),
-        3 => Err("请先完成当前的保存设置。".into()),
-        _ => Err("无法设置快速保存目录，请检查保存权限。".into()),
+        3 => Err(tr!(
+            "请先完成当前的保存设置。",
+            "Finish the current save settings first."
+        )
+        .into()),
+        _ => Err(tr!(
+            "无法设置快速保存目录，请检查保存权限。",
+            "Could not set the Quick Save folder. Check write permissions."
+        )
+        .into()),
     }
 }
 
@@ -317,7 +349,7 @@ pub fn edit_clipboard() -> Result<(), EditorError> {
 pub fn recognize_text(bytes: &[u8]) -> Result<String, String> {
     let text = read_text(bytes)?;
     if text.is_empty() {
-        return Err("图片中没有识别到文字。".into());
+        return Err(tr!("图片中没有识别到文字。", "No text was found in the image.").into());
     }
     Ok(text)
 }
@@ -357,11 +389,25 @@ fn read_text(bytes: &[u8]) -> Result<String, String> {
 
 fn vision_result(code: i32, text: Vec<u8>) -> Result<String, String> {
     match code {
-        0 if !text.is_empty() => String::from_utf8(text).map_err(|_| "无法读取识别结果。".into()),
+        0 if !text.is_empty() => String::from_utf8(text).map_err(|_| {
+            tr!(
+                "无法读取识别结果。",
+                "Could not read the recognition result."
+            )
+            .into()
+        }),
         1 => Err(EditorError::InvalidImage.to_string()),
         2 => Ok(String::new()),
-        3 => Err("识别内容超过 102400 个字符，请裁剪后再试。".into()),
-        _ => Err("无法识别这张图片，请裁剪或缩小后再试。".into()),
+        3 => Err(tr!(
+            "识别内容超过 102400 个字符，请裁剪后再试。",
+            "The recognized text exceeds 102,400 characters. Crop the image and try again."
+        )
+        .into()),
+        _ => Err(tr!(
+            "无法识别这张图片，请裁剪或缩小后再试。",
+            "Could not recognize text. Crop or resize the image and try again."
+        )
+        .into()),
     }
 }
 

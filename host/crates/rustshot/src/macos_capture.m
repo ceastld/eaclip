@@ -6,6 +6,7 @@
 #import <ImageIO/ImageIO.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import "macos_display_filter.h"
+#import "macos_language.h"
 #import <dispatch/dispatch.h>
 #include <math.h>
 #include <stdbool.h>
@@ -30,6 +31,16 @@ bool rustshot_macos_prefers_chinese(void) {
     @autoreleasepool {
         return [NSLocale.preferredLanguages.firstObject.lowercaseString hasPrefix:@"zh"];
     }
+}
+
+void rustshot_macos_language_changed(void) {
+    dispatch_block_t refresh = ^{
+        @autoreleasepool {
+            [NSNotificationCenter.defaultCenter postNotificationName:RSUILanguageDidChange object:nil];
+        }
+    };
+    if (NSThread.isMainThread) refresh();
+    else dispatch_async(dispatch_get_main_queue(), refresh);
 }
 
 bool rustshot_macos_permission(bool request) {

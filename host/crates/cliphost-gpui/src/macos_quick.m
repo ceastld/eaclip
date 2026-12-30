@@ -353,12 +353,9 @@ static void beginGesture(BOOL paste) {
     [NSRunLoop.mainRunLoop addTimer:g.timer forMode:NSRunLoopCommonModes];
 #endif
     if (g.queue) {
-        NSString *title = [NSString stringWithFormat:@"%@   %u/%u",
-            label(@"连续粘贴", @"Paste Queue"), queueNext, queueTotal];
+        NSString *progress = [NSString stringWithFormat:@"%u/%u", queueNext, queueTotal];
         NSDictionary *model = @{@"selected":@0, @"canArm":@NO, @"items":@[
-            @{@"kind":@"text", @"pinned":@NO, @"title":title,
-              @"preview":label(@"松开 ⌥ 粘贴下一项。按 Esc 取消队列。",
-                               @"Release ⌥ to paste next. Esc cancels the queue.")}]};
+            @{@"kind":@"queue", @"pinned":@NO, @"title":progress, @"preview":@""}]};
         NSData *data = [NSJSONSerialization dataWithJSONObject:model options:0 error:NULL];
         ec_quick_ready(g.session, data.bytes, data.length, 1, 0, false, false);
     } else if (!sendQuick(g.session, ECQuickStart, 0, g.version, NULL)) {
@@ -444,6 +441,13 @@ void ec_quick_copy(void) {
     beginGesture(NO);
 }
 
+void ec_quick_language(bool en) {
+    if (!NSThread.isMainThread || !sendQuick || english == en) return;
+    english = en;
+    ECQuickGesture *g = active;
+    if (g && g.ready && !g.submitting) ec_quick_panel_language(g.session, en);
+}
+
 void ec_quick_install(ECQuickSend send, bool en) {
     if (!NSThread.isMainThread || sendQuick || !send) return;
     sendQuick = send;
@@ -478,6 +482,8 @@ static unsigned starts, previews, copies, pastes, arms, deletes, remembers, canc
 static unsigned pins;
 static unsigned allocations, releases, opens, closes;
 static uint64_t shown;
+static bool shownEnglish;
+static unsigned languageChanges;
 static uint32_t row;
 static char receiver;
 int64_t eaclip_write_version(uint64_t scope) { return mockVersion; }
@@ -493,8 +499,14 @@ bool ec_quick_panel_show(uint64_t id, const uint8_t *bytes, size_t len,
                          bool en, bool paste, ECQuickPanelEvent event) {
     if (!id || !bytes || !len || shown || !event) return false;
     shown = id;
+    shownEnglish = en;
     ++opens;
     return true;
+}
+void ec_quick_panel_language(uint64_t id, bool en) {
+    if (!shown || shown != id) abort();
+    shownEnglish = en;
+    ++languageChanges;
 }
 void ec_quick_panel_close(uint64_t id) {
     if (shown == id) { ++closes; shown = 0; }
@@ -537,8 +549,14 @@ int main(void) {
         ec_quick_copy();
         if (mockBound[ECKeyDelete]) return 24;
         uint64_t first = active.session;
+        ec_quick_language(false);
         list(first);
+        if (shownEnglish || shown != first || languageChanges) return 30;
         panelEvent(first,1,3);
+        ec_quick_language(true);
+        ec_quick_language(true);
+        if (!shownEnglish || shown != first || active.selected != 3 || languageChanges != 1 ||
+            opens != 1 || closes || copies || pastes) return 31;
         panelEvent(first,2,3);
         panelEvent(first,2,5);
         if (pastes || copies != 1 || allocations || shown || row != 3) return 1;
@@ -552,6 +570,10 @@ int main(void) {
         if (row != 11) return 3;
         useCommand(ECKeyOne+9);
         if (row != 9) return 4;
+        void *target = active.target;
+        ec_quick_language(false);
+        if (shownEnglish || shown != second || active.selected != 9 || languageChanges != 2 ||
+            !target || active.target != target || !mockBound[ECKeyDelete] || row != 9) return 32;
         panelEvent(first,2,0);
         panelEvent(second,2,9);
         if (pastes || !shown) return 17;
@@ -616,6 +638,9 @@ int main(void) {
         ec_quick_finish(active.session,NULL,0);
         useCommand(ECKeyNext);
         if (mockBound[ECKeyDelete]) return 25;
+        ec_quick_language(true);
+        if (!shownEnglish || shown != active.session || active.queue != 101 || queueNext != 1 ||
+            queueTotal != 3 || steps || aborts || languageChanges != 3) return 33;
         releaseOption();
         if (steps != 1 || active || shown || pastes != 2) return 13;
         mockFlags = NSEventModifierFlagOption;
@@ -674,6 +699,7 @@ int main(void) {
         ec_quick_finish(active.session,NULL,0);
         if (opens != closes || allocations != releases || errors || !previews || !cancels) return 16;
         puts("Quick paste passed isolated focus, key-up, selection, cancellation, copy and FIFO checks");
+        puts("Quick Paste language changes preserved gestures, selections and queue targets.");
     }
     return 0;
 }

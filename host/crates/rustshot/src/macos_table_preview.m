@@ -1,6 +1,7 @@
 // Table results have no paths or live image handles. The only system
 // pasteboard access is the Copy action on a reviewed, editable grid.
 #import <AppKit/AppKit.h>
+#import "macos_language.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -8,7 +9,7 @@
 #include <stdbool.h>
 
 static NSString *rsTableLabel(NSString *zh, NSString *en) {
-    return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? zh : en;
+    return rsUIIsChinese() ? zh : en;
 }
 
 typedef NSArray<NSArray<NSString *> *> *RSTableRows;
@@ -112,7 +113,10 @@ bool rustshot_macos_table_preview_active(void) {
 @property(strong) NSTableView *grid;
 @property(strong) NSButton *allButton;
 @property(strong) NSButton *rowsButton;
+@property(strong) NSButton *cancelButton;
+@property(strong) NSTextField *instructions;
 @property(strong) NSTextField *message;
+@property BOOL lastCopyFailed;
 - (instancetype)initWithRows:(RSTableRows)rows;
 - (NSIndexSet *)prepareCopy:(id)sender;
 - (void)copyTable:(id)sender;
@@ -150,17 +154,14 @@ bool rustshot_macos_table_preview_active(void) {
     panel.releasedWhenClosed = NO;
     panel.hidesOnDeactivate = NO;
     panel.delegate = self;
-    panel.title = rsTableLabel(@"识别表格",@"Recognized Table");
     panel.contentMinSize = NSMakeSize(574,288);
     panel.restorable = NO;
     self.values = [NSMutableArray arrayWithCapacity:rows.count];
     for (NSArray *row in rows) [self.values addObject:[row mutableCopy]];
 
     NSView *content = panel.contentView;
-    NSTextField *title = [NSTextField labelWithString:[NSString stringWithFormat:
-        rsTableLabel(@"%lu 行 × %lu 列    双击单元格修改，按住 ⌘ 可选多行。",
-                     @"%lu rows × %lu columns    Double-click to edit. ⌘-click to select more rows."),
-        (unsigned long)rows.count,(unsigned long)rows.firstObject.count]];
+    NSTextField *title = [NSTextField labelWithString:@""];
+    self.instructions = title;
     title.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
     title.frame = NSMakeRect(18,410,744,22);
     title.autoresizingMask = NSViewWidthSizable|NSViewMinYMargin;
@@ -220,16 +221,14 @@ bool rustshot_macos_table_preview_active(void) {
     self.message.frame = NSMakeRect(18,60,744,21);
     self.message.autoresizingMask = NSViewWidthSizable|NSViewMaxYMargin;
     [content addSubview:self.message];
-    NSButton *cancel = [NSButton buttonWithTitle:rsTableLabel(@"取消",@"Cancel")
-        target:self action:@selector(cancelTable:)];
+    NSButton *cancel = [NSButton buttonWithTitle:@"" target:self action:@selector(cancelTable:)];
+    self.cancelButton = cancel;
     cancel.keyEquivalent = @"\x1b";
     cancel.frame = NSMakeRect(12,14,100,34);
     cancel.autoresizingMask = NSViewMaxXMargin|NSViewMaxYMargin;
-    self.rowsButton = [NSButton buttonWithTitle:rsTableLabel(@"复制选中行",@"Copy Selected Rows")
-        target:self action:@selector(copyTable:)];
+    self.rowsButton = [NSButton buttonWithTitle:@"" target:self action:@selector(copyTable:)];
     self.rowsButton.frame = NSMakeRect(448,14,164,34);
-    self.allButton = [NSButton buttonWithTitle:rsTableLabel(@"复制整个表格",@"Copy Table")
-        target:self action:@selector(copyTable:)];
+    self.allButton = [NSButton buttonWithTitle:@"" target:self action:@selector(copyTable:)];
     self.allButton.frame = NSMakeRect(612,14,156,34);
     self.allButton.keyEquivalent = @"\r";
     self.allButton.keyEquivalentModifierMask = NSEventModifierFlagCommand;
@@ -237,8 +236,22 @@ bool rustshot_macos_table_preview_active(void) {
     [content addSubview:cancel];
     [content addSubview:self.rowsButton];
     [content addSubview:self.allButton];
-    [self updateStatus];
+    [self languageChanged:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(languageChanged:)
+        name:RSUILanguageDidChange object:nil];
     return self;
+}
+- (void)languageChanged:(NSNotification *)note {
+    self.window.title = rsTableLabel(@"识别表格",@"Recognized Table");
+    self.instructions.stringValue = [NSString stringWithFormat:
+        rsTableLabel(@"%lu 行 × %lu 列    双击单元格修改，按住 ⌘ 可选多行。",
+                     @"%lu rows × %lu columns    Double-click to edit. ⌘-click to select more rows."),
+        (unsigned long)self.values.count,(unsigned long)self.values.firstObject.count];
+    self.cancelButton.title = rsTableLabel(@"取消",@"Cancel");
+    self.rowsButton.title = rsTableLabel(@"复制选中行",@"Copy Selected Rows");
+    self.allButton.title = rsTableLabel(@"复制整个表格",@"Copy Table");
+    if (self.lastCopyFailed) [self showCopyFailure];
+    else [self updateStatus];
 }
 
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {
@@ -265,6 +278,7 @@ bool rustshot_macos_table_preview_active(void) {
     [self updateStatus];
 }
 - (void)updateStatus {
+    self.lastCopyFailed = NO;
     BOOL valid = rsTableValid(self.values);
     self.allButton.enabled = valid;
     self.rowsButton.enabled = valid && self.grid.numberOfSelectedRows > 0;
@@ -324,6 +338,10 @@ bool rustshot_macos_table_preview_active(void) {
             return;
         }
     } @catch (NSException *exception) {}
+    [self showCopyFailure];
+}
+- (void)showCopyFailure {
+    self.lastCopyFailed = YES;
     self.message.textColor = NSColor.systemRedColor;
     self.message.stringValue = rsTableLabel(@"剪贴板已变化或无法写入，请重试。",@"The clipboard changed or is unavailable. Try again.");
 }
@@ -425,6 +443,11 @@ int main(void) {
             NSText *editor = [review.window fieldEditor:NO forObject:review.grid];
             if (!editor || review.grid.editedRow != 1) return 18;
             editor.string = @"007";
+            if (![review.allButton.title isEqual:@"Copy Table"]) return 20;
+            rsTableSmokeChinese = YES;
+            [NSNotificationCenter.defaultCenter postNotificationName:RSUILanguageDidChange object:nil];
+            if (![review.allButton.title isEqual:@"复制整个表格"] || ![review.window.title isEqual:@"识别表格"] ||
+                review.grid.editedRow != 1 || ![editor.string isEqual:@"007"]) return 21;
             NSIndexSet *all = [review prepareCopy:review.allButton];
             if (all.count != 3 || review.grid.editedRow != -1 ||
                 ![review.values[1][0] isEqualToString:@"007"]) return 19;
