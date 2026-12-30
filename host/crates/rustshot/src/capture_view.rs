@@ -4001,6 +4001,12 @@ impl CaptureView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.image_canvas.is_some()
+            && crate::file_launch_command::clipboard_only()
+            && matches!(action, Action::Pin | Action::WindowPin | Action::History | Action::Settings)
+        {
+            return;
+        }
         if self.long_clip_ui.is_some() && self.pin_handoff_pending {
             return;
         }

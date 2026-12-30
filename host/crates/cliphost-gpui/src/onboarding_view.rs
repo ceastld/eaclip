@@ -57,7 +57,7 @@ impl Setup {
     fn header(&self, t: &ThemeTokens, cx: &Context<Self>) -> Div {
         let accent = color(&t.accent);
         let steps = [
-            (Step::Welcome, tr("外观", "Look")),
+            (Step::Welcome, tr("偏好", "Setup")),
             (Step::Shortcut, tr("打开与隐藏", "Open & hide")),
             (Step::Paste, tr("粘贴", "Paste")),
         ];
@@ -159,7 +159,7 @@ impl Setup {
                         .p(px(10.))
                         .child(
                             widgets::theme_thumbnail(mode, t)
-                                .h(px(66.))
+                                .h(px(54.))
                                 .p(px(10.))
                                 .justify_center()
                                 .child(div().w(px(48.)).h(px(4.)).rounded_full().bg(color("#a0aaba"))),
@@ -181,31 +181,28 @@ impl Setup {
                 },
             ),
         );
-        let launch = self.draft.launch;
-        let toggle = div()
-            .id("setup-launch")
+        let toggle = |id: &'static str, icon: &str, title: &'static str, hint: &'static str, on: bool| div()
+            .id(id)
             .flex()
             .gap(px(12.))
             .items_center()
             .rounded(px(10.))
-            .p(px(14.))
+            .px(px(14.))
+            .py(px(9.))
             .bg(color(&t.surface))
             .border_1()
             .border_color(color(&t.border))
             .cursor_pointer()
             .hover(|s| s.border_color(color(&t.border_secondary)))
-            .child(self.icon("desktop", 22., color(&t.accent)))
+            .child(self.icon(icon, 22., color(&t.accent)))
             .child(
                 div()
                     .flex_1()
                     .flex()
                     .flex_col()
                     .gap(px(3.))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(tr("开机自启", "Start at login")))
-                    .child(div().text_color(color(&t.text_muted)).text_size(px(12.)).child(tr(
-                        "登录 Windows 后在后台运行，不弹出窗口。",
-                        "Run quietly in the background when you sign in to Windows.",
-                    ))),
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                    .child(div().text_color(color(&t.text_muted)).text_size(px(12.)).child(hint)),
             )
             .child(
                 div()
@@ -215,28 +212,40 @@ impl Setup {
                     .rounded_full()
                     .p(px(3.))
                     .flex()
-                    .bg(color(if launch { &t.accent } else { &t.text_muted }))
-                    .when(launch, |d| d.justify_end())
+                    .bg(color(if on { &t.accent } else { &t.text_muted }))
+                    .when(on, |d| d.justify_end())
                     .child(div().size(px(16.)).rounded_full().bg(gpui::white())),
-            )
+            );
+        let startup = toggle("setup-launch", "desktop", tr("开机自启", "Start at login"),
+            tr("登录 Windows 后在后台运行，不弹出窗口。", "Run quietly when you sign in to Windows."),
+            self.draft.launch)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.draft.launch = !this.draft.launch;
                 cx.notify();
             }));
-        div()
+        let page = div()
             .flex()
             .flex_col()
-            .gap(px(20.))
+            .gap(px(10.))
             .child(heading(
                 tr("欢迎使用 EaClip", "Welcome to EaClip"),
                 tr(
-                    "复制过的文字、图片和文件会留在本机历史中。先选一个喜欢的主题。",
-                    "Find copied text, images and files in your local history. Choose a theme to start.",
+                    "复制过的文字、图片和文件会留在本机历史中。",
+                    "Find copied text, images and files in your local history.",
                 ),
                 t,
             ))
-            .child(cards)
-            .child(toggle)
+            .child(cards);
+        #[cfg(all(windows, feature = "fusion"))]
+        let page = page.child(toggle("setup-capture", "capture", tr("截图与录屏", "Screen capture"),
+            tr("包含贴图和图库。只用剪贴板可关闭，随时能在工作台重新开启。",
+                "Includes pins and the library. Turn it back on anytime in Workspace."),
+            self.draft.capture)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.draft.capture = !this.draft.capture;
+                cx.notify();
+            })));
+        page.child(startup)
     }
 
     fn indicator(&self, selected: bool, t: &ThemeTokens) -> Div {
@@ -620,6 +629,7 @@ impl Render for Setup {
                         .min_h_full()
                         .px(px(30.))
                         .py(px(match self.step {
+                            Step::Welcome => 14.,
                             Step::Shortcut if compact => 10.,
                             Step::Shortcut => 16.,
                             _ => 30.,

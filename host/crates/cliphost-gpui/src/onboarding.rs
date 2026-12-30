@@ -59,6 +59,7 @@ enum Step {
 struct Choices {
     theme: String,
     launch: bool,
+    capture: bool,
     shortcut: String,
     dismiss: DismissBehavior,
     mode: i64,
@@ -101,6 +102,7 @@ impl Choices {
         Ok(Self {
             theme: config["uiThemeMode"].as_str().unwrap_or("auto").to_lowercase(),
             launch,
+            capture: host.capture_enabled(),
             shortcut: binding(&statuses).and_then(|s| s["chord"].as_str()).unwrap_or_default().into(),
             dismiss: DismissBehavior::parse(config["dismissBehavior"].as_str().unwrap_or_default()),
             mode: config["clipListExecuteMode"].as_i64().unwrap_or(1),
@@ -110,6 +112,20 @@ impl Choices {
     // Send only edited fields. A separate settings window may have made
     // unrelated changes while this user was previewing the guide.
     fn save(&self, original: &Self, host: &HostState) -> Result<(), (Step, String)> {
+        #[cfg(all(windows, feature = "fusion"))]
+        if self.capture != original.capture && self.capture != host.capture_enabled() {
+            // Release the old shortcuts before registering a newly selected clipboard key.
+            host.set_capture_enabled(self.capture).map_err(|e| (Step::Welcome, e))?;
+            let result = self.save_clipboard(original, host);
+            if result.is_err() {
+                host.set_capture_enabled(original.capture).map_err(|e| (Step::Welcome, e))?;
+            }
+            return result;
+        }
+        self.save_clipboard(original, host)
+    }
+
+    fn save_clipboard(&self, original: &Self, host: &HostState) -> Result<(), (Step, String)> {
         if self.shortcut != original.shortcut {
             let statuses = host.hotkey_binding_statuses();
             validate_shortcut(&self.shortcut, &statuses).map_err(|e| (Step::Shortcut, e.into()))?;
@@ -282,7 +298,13 @@ impl Setup {
     }
 
     fn choose_shortcut(&mut self, chord: &str, cx: &mut Context<Self>) {
-        match validate_shortcut(chord, &self.host.hotkey_binding_statuses()) {
+        let mut statuses = self.host.hotkey_binding_statuses();
+        if self.original.capture && !self.draft.capture {
+            if let Some(items) = statuses.as_array_mut() {
+                items.retain(|s| !super::capture_field("trigger", s["configKey"].as_str().unwrap_or_default()));
+            }
+        }
+        match validate_shortcut(chord, &statuses) {
             Ok(key) => {
                 self.draft.shortcut = key;
                 self.recording = false;
@@ -302,6 +324,19 @@ impl Setup {
             Step::Shortcut => return self.go(Step::Paste, cx),
             Step::Paste => {}
         }
+        // The guide can be reopened alongside an unsaved capture or action editor.
+        #[cfg(all(windows, feature = "fusion"))]
+        if self.original.capture && !self.draft.capture && cx.windows().into_iter()
+            .filter_map(|window| window.downcast::<super::SettingsWindow>())
+            .any(|window| window.read(cx).is_ok_and(|settings| settings.capture_edit_pending(cx)))
+        {
+            self.error = Some(tr(
+                "请先在工作台保存或取消编辑，并关闭图片工具，再关闭截图与录屏。",
+                "Finish editing in Workspace and close any image tools before turning off screen capture.",
+            ).into());
+            cx.notify();
+            return;
+        }
         self.saving = true;
         self.error = None;
         cx.notify();
@@ -313,7 +348,10 @@ impl Setup {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.saving = false;
                 match result {
-                    Ok(()) => this.dismiss(window),
+                    Ok(()) => {
+                        cx.refresh_windows();
+                        this.dismiss(window);
+                    }
                     Err((step, error)) => {
                         this.go(step, cx);
                         if let Ok(current) = Choices::read(&this.host) {

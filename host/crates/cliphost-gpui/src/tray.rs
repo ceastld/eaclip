@@ -116,12 +116,12 @@ mod win {
     const CALLBACK: u32 = WM_APP + 317;
     const LANGUAGE_TIMER: usize = 1;
 
-    fn tooltip() -> &'static str {
-        #[cfg(feature = "fusion")]
-        let text = tr("EaClip · 剪贴板与截图", "EaClip · Clipboard & Capture");
-        #[cfg(not(feature = "fusion"))]
-        let text = tr("EaClip · 剪贴板", "EaClip · Clipboard");
-        text
+    fn tooltip(host: &HostState) -> &'static str {
+        if host.capture_enabled() {
+            tr("EaClip · 剪贴板与截图", "EaClip · Clipboard & Capture")
+        } else {
+            tr("EaClip · 剪贴板", "EaClip · Clipboard")
+        }
     }
 
     struct TrayState {
@@ -185,10 +185,10 @@ mod win {
                 .map_err(|error| format!("Could not load the EaClip product icon: {error}"))?,
         };
         let mut state = Box::new(TrayState {
+            tooltip: RefCell::new(tooltip(&host).to_owned()),
             host,
             icon,
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
-            tooltip: RefCell::new(tooltip().to_owned()),
             visible: Cell::new(false),
         });
         let hwnd = CreateWindowExW(
@@ -249,7 +249,7 @@ mod win {
             hIcon: state.icon,
             ..Default::default()
         };
-        for (destination, ch) in data.szTip.iter_mut().zip(tooltip().encode_utf16()) {
+        for (destination, ch) in data.szTip.iter_mut().zip(tooltip(&state.host).encode_utf16()) {
             *destination = ch;
         }
         Shell_NotifyIconW(message, &data).as_bool()
@@ -279,7 +279,7 @@ mod win {
                         let operation = if visible { NIM_ADD } else { NIM_DELETE };
                         if notify_icon(hwnd, state, operation) { state.visible.set(visible); }
                     }
-                    let next = tooltip();
+                    let next = tooltip(&state.host);
                     let changed = state.tooltip.borrow().as_str() != next;
                     if changed && state.visible.get() {
                         *state.tooltip.borrow_mut() = next.to_owned();
@@ -368,7 +368,7 @@ mod win {
             fusion.populate(
                 menu,
                 &state.host.hotkey_binding_statuses(),
-                rustshot::embedded_resident::quick_actions(),
+                state.host.capture_enabled().then(rustshot::embedded_resident::quick_actions),
                 &state.host.fusion_tray_settings(),
             ).map_err(|e| e.to_string())?;
             // Win32 requires a foreground menu owner for outside-click dismissal.

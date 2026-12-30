@@ -1,7 +1,7 @@
 //! Native row clicks and shortcut arming use the existing QP session. Mount as
 //! a child of host.rs; no root clipboard-window input ticket is accepted here.
 use super::*;
-use crate::overlay_row_actions::{RowActionKind, RowItem, row_actions};
+use crate::overlay_row_actions::{RowActionKind, RowItem, row_actions_with_capture};
 
 pub(super) const QP_ROW_RETIRED: &str = "便捷粘贴会话已失效，已停止操作。";
 
@@ -43,18 +43,20 @@ fn record_row(item: &ClipRecord) -> RowItem {
 fn selected_actions(
     inner: &HostInner,
     item: &ClipRecord,
+    capture_enabled: bool,
 ) -> Vec<crate::overlay_row_actions::RowAction> {
     let provider = crate::overlay_row_actions::external_pin_provider(
         inner.qp.snipaste_available,
         inner.qp.pixpin_available,
     );
-    row_actions(
+    row_actions_with_capture(
         &record_row(item),
         [
             &inner.qp_config.shortcut1_action,
             &inner.qp_config.shortcut2_action,
         ],
         provider,
+        capture_enabled,
     )
 }
 
@@ -76,7 +78,7 @@ impl HostState {
     ) -> Result<(), String> {
         let (action, request, opts) = {
             let inner = self.inner.lock();
-            let action = selected_actions(&inner, item)
+            let action = selected_actions(&inner, item, self.capture_enabled())
                 .into_iter()
                 .find(|action| {
                     action.kind.name() == armed.kind
@@ -137,7 +139,7 @@ impl HostState {
         let Some(item) = inner.qp.items.get(inner.qp.active_index).cloned() else {
             return;
         };
-        let selected = selected_actions(&inner, &item)
+        let selected = selected_actions(&inner, &item, self.capture_enabled())
             .into_iter()
             .find(|action| action.shortcut == shortcut);
         // An unavailable slot clears the old operation instead of leaving an
@@ -223,7 +225,7 @@ impl HostState {
                 .ok_or(QP_ROW_RETIRED)?;
             // Do not trust an incoming path/provider. Resolve the configured
             // slot again from the accepted session's original record.
-            let action = selected_actions(&inner, &item)
+            let action = selected_actions(&inner, &item, self.capture_enabled())
                 .into_iter()
                 .find(|action| action.shortcut == shortcut)
                 .ok_or("此快捷操作当前不可用。")?;
@@ -611,6 +613,27 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[cfg(all(windows, feature = "fusion"))]
+    #[test]
+    fn clipboard_only_quick_paste_arms_external_image_pin() {
+        let (_root, host, _, inputs) = fixture();
+        let mut image = host.inner.lock().qp.items[0].clone();
+        image.kind = ClipKind::ImageClipItem;
+        host.set_capture_enabled(false).unwrap();
+        {
+            let mut inner = host.inner.lock();
+            inner.qp.overlay_visible = true;
+            inner.qp.items = vec![image];
+            inner.qp_config.shortcut1_action = "auto".into();
+            inner.qp.snipaste_available = true;
+        }
+        host.qp_arm_native_shortcut(1);
+        let inner = host.inner.lock();
+        let armed = inner.qp.armed.as_ref().unwrap();
+        assert_eq!(armed.pin_provider.as_deref(), Some("snipaste"));
+        assert_eq!(inputs.load(Ordering::SeqCst), 0);
     }
 
     #[cfg(feature = "fusion")]

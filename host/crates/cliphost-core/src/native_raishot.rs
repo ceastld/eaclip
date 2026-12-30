@@ -82,6 +82,12 @@ impl ImageTicket for ImageGuard {
 }
 
 impl HostState {
+    /// Standalone RaiShot is an external provider. Only built-in pins depend
+    /// on the capture module; image editing, conversion and OCR stay available.
+    pub fn image_pin_enabled(&self) -> bool {
+        !cfg!(all(windows, feature = "fusion")) || self.capture_enabled()
+    }
+
     /// 只在后台刷新菜单快照，执行时再次核验安装。
     pub fn raishot_available(&self) -> bool {
         #[cfg(windows)]
@@ -323,7 +329,14 @@ impl HostState {
         bounds: [i32; 4],
         request: &NativeClipboardActionRequest,
     ) -> Result<Value, String> {
-        self.send_record_image(id, favorite, native::Mode::pin_edit(bounds)?, request.clone())
+        // Editing from hover normally opens a pinned editor at the preview.
+        // The ordinary editor works without creating a persistent pin.
+        let mode = if self.image_pin_enabled() {
+            native::Mode::pin_edit(bounds)?
+        } else {
+            native::Mode::Edit
+        };
+        self.send_record_image(id, favorite, mode, request.clone())
     }
 
     /// 菜单和实际交接共用同一份工具与张数限制。非融合版本的外部 CLI 没有这一协议。
@@ -838,6 +851,13 @@ mod native {
             let mut cmd = Command::new(exe);
             #[cfg(feature = "fusion")]
             {
+                if !host.image_pin_enabled() {
+                    if self.mode.is_pin() {
+                        return Err(tr("截图与贴图已关闭。", "Capture and pinning are disabled.").into());
+                    }
+                    // The image worker deliberately has no access to the host's settings.
+                    cmd.env("EACLIP_CLIPBOARD_ONLY", "1");
+                }
                 if !install::is_current(exe) {
                     return Err(invalid());
                 }
@@ -1031,6 +1051,24 @@ mod native {
             fn history_tool(&self, tool: &str, ids: &[String]) -> Result<Transfer, String> {
                 Transfer::prepare_history(&self.host, ids, tool, &self.request, self.root.path())
             }
+        }
+
+        #[cfg(feature = "fusion")]
+        #[test]
+        fn clipboard_only_rejects_prepared_pins_but_keeps_the_image_editor() {
+            let f = fixture();
+            let exe = std::env::current_exe().unwrap();
+            let pin = f.prepare(false, Mode::Pin).unwrap();
+            let hover = f.prepare(true, Mode::pin_edit([0, 0, 300, 200]).unwrap()).unwrap();
+            f.host.set_capture_enabled(false).unwrap();
+            for transfer in [pin, hover] {
+                assert!(transfer.checked_command(&f.host, &f.request, &exe).is_err());
+            }
+            let edit = f.prepare(true, Mode::Edit).unwrap();
+            let (cmd, _images) = edit.checked_command(&f.host, &f.request, &exe).unwrap();
+            assert!(cmd.get_envs().any(|(name, value)| {
+                name == "EACLIP_CLIPBOARD_ONLY" && value == Some(std::ffi::OsStr::new("1"))
+            }));
         }
 
         #[cfg(feature = "fusion")]

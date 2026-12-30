@@ -165,7 +165,6 @@ impl ImageCollageView {
     ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus);
-        RecentCaptures::load(cx);
         let preview_pending = !paths.is_empty();
         ImageCollageView {
             paths,
@@ -185,7 +184,7 @@ impl ImageCollageView {
             failed: false,
             closing: false,
             focus,
-            recent: RecentCaptures::default(),
+            recent: RecentCaptures::new(host, cx),
             preview_pending,
             auto: None,
             host,
@@ -669,10 +668,7 @@ impl ImageCollageView {
             None if self.paths.is_empty() && self.host == ToolHost::Popup => {
                 tr!("从图库添加要拼接的图片", "Add images from the gallery")
             }
-            None if self.paths.is_empty() => tr!(
-                "选择最近截图，或添加图片文件",
-                "Pick recent captures or add image files"
-            ),
+            None if self.paths.is_empty() => RecentCaptures::empty_hint(),
             None if self.result.is_some() => tr!("拼接结果已就绪", "Collage ready"),
             None => tr!("即将更新预览…", "Updating preview…"),
         }
@@ -720,11 +716,8 @@ impl Render for ImageCollageView {
                 !self.busy() && self.paths.len() < MAX_SOURCES,
                 c,
             );
-            chrome::field(tr!("最近截图", "Recent captures"), c)
-                .child(
-                    self.recent
-                        .render(&self.paths, editable, c, cx, Self::toggle_capture),
-                )
+            self.recent
+                .source_field(&self.paths, editable, c, cx, Self::toggle_capture)
                 .child(if !self.busy() && self.paths.len() < MAX_SOURCES {
                     add.on_click(
                         cx.listener(|view, _, window, cx| view.control(Control::Add, window, cx)),

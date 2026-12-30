@@ -14,7 +14,9 @@ pub(super) fn shortcuts(
     tokens: &SettingsTokens,
     theme: &ThemeTokens,
     palette: SettingsPalette,
+    show_pin: bool,
 ) -> Div {
+    let pin = tr("图片贴图", "Pin image");
     let entries = [
         (
             tr("打开与粘贴", "Open & paste"),
@@ -56,7 +58,7 @@ pub(super) fn shortcuts(
             ),
         ),
         (
-            tr("图片贴图", "Pin image"),
+            pin,
             if cfg!(feature = "fusion") {
                 tr(
                     "选择图片条目，点击“贴到屏幕”。使用选中的图片，保留当前剪贴板内容。",
@@ -84,7 +86,7 @@ pub(super) fn shortcuts(
             ),
         ),
     ];
-    let rows = entries.into_iter().map(|(key, description)| {
+    let rows = entries.into_iter().filter(|(key, _)| show_pin || *key != pin).map(|(key, description)| {
         widgets::row(true, false, tokens)
             .child(rsx! {
                 <div min_w_0 text_size={px(13.0)} font_weight={FontWeight::MEDIUM}

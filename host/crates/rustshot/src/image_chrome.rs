@@ -229,15 +229,17 @@ impl CaptureView {
             ));
         let actions = group()
             .when(wide, |g| g.flex_1().justify_end())
-            .child(self.image_command(
-                "pin",
-                Some(Icon::Pin),
-                if wide { tr!("贴图", "Pin") } else { "" },
-                tr!("贴到桌面", "Pin to desktop"),
-                Action::Pin,
-                enabled(output),
-                cx,
-            ))
+            .when(!crate::file_launch_command::clipboard_only(), |bar| {
+                bar.child(self.image_command(
+                    "pin",
+                    Some(Icon::Pin),
+                    if wide { tr!("贴图", "Pin") } else { "" },
+                    tr!("贴到桌面", "Pin to desktop"),
+                    Action::Pin,
+                    enabled(output),
+                    cx,
+                ))
+            })
             .child(self.image_command(
                 "save",
                 Some(Icon::Save),

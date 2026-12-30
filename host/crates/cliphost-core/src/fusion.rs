@@ -53,13 +53,24 @@ pub fn destination(action: &str) -> Option<&'static str> {
 }
 
 impl HostState {
+    fn require_capture(&self) -> Result<(), String> {
+        if !self.capture_enabled() {
+            return Err(tr("截图功能已关闭。", "Screen capture is turned off.").into());
+        }
+        Ok(())
+    }
+
     pub fn open_capture_page(&self, page: &str) {
+        if !self.capture_enabled() {
+            return;
+        }
         if let Some(dest) = destination(page) {
             self.show_web_route(&format!("/main/settings/{dest}"));
         }
     }
 
     pub fn prepare_fusion_capture(&self, from_workspace: bool) -> Result<(), String> {
+        self.require_capture()?;
         // 全局快捷键可以截取主窗口本身。只有主窗口里的按钮才需要先收起它。
         let handles = self.fusion_window_handles(from_workspace);
         self.window_hide();
@@ -79,6 +90,7 @@ impl HostState {
     }
 
     fn launch_fusion_action(&self, action: &str, from_workspace: bool) -> Result<(), String> {
+        self.require_capture()?;
         if destination(action).is_some() {
             self.open_capture_page(action);
             return Ok(());

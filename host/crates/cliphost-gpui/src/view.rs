@@ -1271,6 +1271,9 @@ impl ClipboardPreview {
 
     #[cfg(windows)]
     fn preview_action_enabled(&self, column: ClipboardColumn, key: &str, cx: &gpui::App) -> bool {
+        if key == "raishot-pin" && !self.model.host().is_some_and(|host| host.image_pin_enabled()) {
+            return false;
+        }
         let available = match column {
             ClipboardColumn::History => self.raishot_available,
             ClipboardColumn::Phrases => self.favorites.as_ref()
@@ -3782,7 +3785,7 @@ impl ClipboardPreview {
                 let peers = history_context_menu::peers(&host.lan_peers());
                 let context = history_context_menu::context(&items, ids.len());
                 let entries = history_context_menu::entries(
-                    &items, ids.len(), self.pin_overlay, self.raishot_available,
+                    &items, ids.len(), self.pin_overlay, self.raishot_available, host.image_pin_enabled(),
                     &self.configuration, !peers.is_empty(),
                 );
                 (ids, entries, Some(context), peers)
@@ -7130,9 +7133,12 @@ impl Render for ClipboardPreview {
             - l.toolbar_gap
             - 4.0;
         #[cfg(all(windows, feature = "fusion"))]
-        let capture = fusion_toolbar::ButtonLayout::new(self.history_width(window), l.icon_button_size);
+        let capture = self.model.host().is_none_or(|host| host.capture_enabled())
+            .then(|| fusion_toolbar::ButtonLayout::new(self.history_width(window), l.icon_button_size));
         #[cfg(all(windows, feature = "fusion"))]
-        let strip_available = (strip_available - capture.width() - 2.0 * l.toolbar_gap).max(0.);
+        let strip_available = capture.as_ref().map_or(strip_available, |button| {
+            (strip_available - button.width() - 2.0 * l.toolbar_gap).max(0.)
+        });
         let strip_visible =
             visible_strip_entries(&strip_widths, &strip_required, strip_available, l.chip_gap);
         let tab_count = self.tabs.len();
@@ -7489,7 +7495,7 @@ impl Render for ClipboardPreview {
             </div>
         };
         #[cfg(all(windows, feature = "fusion"))]
-        let toolbar = toolbar.child(self.capture_button(capture, t, cx));
+        let toolbar = toolbar.when_some(capture, |bar, button| bar.child(self.capture_button(button, t, cx)));
         let toolbar = toolbar.child(more_button);
         let more_menu = self.category_anchor.bounds().filter(|_| self.more_menu).map(|button| {
             self.more_menu_view(

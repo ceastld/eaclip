@@ -1403,6 +1403,11 @@ impl CaptureView {
         // 图片编辑与贴图没有冻结桌面可刷新，也没有可查询的界面控件；
         // 控件文字和智能马赛克在这里只会退化成普通 OCR，与识别按钮重复。
         let keep = |item: &MoreItem| {
+            if image && crate::file_launch_command::clipboard_only()
+                && matches!(item.action, Action::History | Action::Settings)
+            {
+                return false;
+            }
             !(self.pin_mode && matches!(item.action, Action::WindowPin)
                 || image
                     && matches!(

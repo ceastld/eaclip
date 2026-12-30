@@ -140,6 +140,22 @@ fn capture_page(id: &str) -> bool {
     #[cfg(not(all(windows, feature = "fusion")))]
     { let _ = id; false }
 }
+// Keep the original field values and save queues intact when changing modules.
+fn capture_field(page: &str, key: &str) -> bool {
+    cfg!(all(windows, feature = "fusion"))
+        && ((matches!(page, "trigger" | "hotkeys") && key.starts_with("HotkeyCapture"))
+            || (page == "clip" && key == "ImageMenuPin"))
+}
+
+fn available_route(page: &str, capture_enabled: bool) -> &str {
+    if !capture_enabled && capture_page(page) {
+        HOME_PAGE
+    } else if !capture_enabled && page == "trigger/capture" {
+        "trigger"
+    } else {
+        page
+    }
+}
 const LAN_PAGE: &str = "lan";
 const HELP_PAGE: &str = "help";
 /// Navigation entry for the retained text actions manager (`textAction`).
@@ -210,9 +226,7 @@ fn main_page_search_schema(id: &str) -> Option<Value> {
         HOME_PAGE => (home_page_label(), json!([
             {"key":"alinko","label":tr("Alinko 账号", "Alinko account"),"description":"账号 登录 邮箱注册 登出 退出登录 身份 alinko account sign in sign out login register sign up"},
             {"key":"cloudFavorites","label":tr("云端收藏", "Cloud favorites"),"description":"云端收藏 云收藏 账号收藏 云存储 云端编辑器 浏览器编辑 容量 cloud favorites cloud storage cloud editor browser editor capacity"},
-            {"key":"quickOpen","label":tr("快捷打开", "Quick open"),"description":if cfg!(all(windows, feature = "fusion")) {
-                "剪贴板 超级面板 超级菜单 书签 文件 窗口 收藏 截图 贴图 录屏 OCR 历史 截图设置 clipboard panel super menu bookmarks capture pin recording ocr history settings"
-            } else { "剪贴板 超级面板 超级菜单 书签 文件 窗口 收藏 clipboard panel super menu bookmarks" }},
+            {"key":"quickOpen","label":tr("快捷打开", "Quick open"),"description":"剪贴板 超级面板 超级菜单 书签 文件 窗口 收藏 clipboard panel super menu bookmarks"},
             {"key":"windowBehavior","label":tr("托盘与关闭", "Tray & close"),"description":"窗口行为 显示托盘图标 关闭主界面时 关闭行为 在后台运行 缩小到托盘 退出程序 show tray icon on close close behavior minimize to tray keep running background"},
             {"key":"runtime","label":tr("重启或退出 EaClip", "Restart or quit EaClip"),"description":"程序管理 重启程序 退出程序 重启 EaClip 退出 EaClip restart EaClip quit EaClip exit"}
         ])),
@@ -243,7 +257,14 @@ fn main_page_search_schema(id: &str) -> Option<Value> {
         ])),
         _ => return None,
     };
-    Some(json!({"configLabel":label,"fields":fields}))
+    let mut schema = json!({"configLabel":label,"fields":fields});
+    if id == HOME_PAGE && cfg!(all(windows, feature = "fusion")) {
+        schema["fields"].as_array_mut()?.push(json!({
+            "key":"captureEnabled", "label":tr("截图与录屏", "Screen capture"),
+            "description":"功能选择 纯剪贴板 开启截图 关闭截图 截图设置 贴图 图库 录屏 OCR capture screenshot recording pins library"
+        }));
+    }
+    Some(schema)
 }
 
 fn data_page_search_fields() -> Vec<Value> {
@@ -513,7 +534,9 @@ fn settings_pages(host: &HostState) -> Vec<(String, String)> {
         (TEXT_ACTIONS_PAGE.into(), tr("文本操作", "Text actions").into()),
     ]);
     #[cfg(all(windows, feature = "fusion"))]
-    pages.extend(fusion_pages::PAGES.iter().map(|p| (p.id.into(), p.title().into())));
+    if host.capture_enabled() {
+        pages.extend(fusion_pages::PAGES.iter().map(|p| (p.id.into(), p.title().into())));
+    }
     // Stable sort keeps linked forms beside their visible page.
     pages.sort_by_key(|(id, _)| settings_nav_order(id));
     #[cfg(target_os = "macos")]
@@ -1630,6 +1653,9 @@ impl SettingsForm {
                     return None;
                 }
                 let key = field["key"].as_str()?;
+                if capture_field(&self.config_id, key) && !self.host.capture_enabled() {
+                    return None;
+                }
                 let baseline = self.undo_baseline.values.get(key)?;
                 let failed = self.failed_saves.contains(key)
                     || self
@@ -5177,7 +5203,8 @@ impl Render for SettingsForm {
                 }
                 let mut rows = vec![header];
                 if group.fields.is_empty() {
-                    rows.push(quick_paste_help::shortcuts(s, t, palette).into_any_element());
+                    let pin = !cfg!(all(windows, feature = "fusion")) || self.host.capture_enabled();
+                    rows.push(quick_paste_help::shortcuts(s, t, palette, pin).into_any_element());
                 }
                 rows.extend(group.fields.iter().map(|field|
                     self.row(field, false, t, window, cx).into_any_element()));
@@ -6083,6 +6110,7 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let pages = settings_pages(&host);
+        let page = page.map(|p| available_route(&p, host.capture_enabled()).to_owned());
         let pending_system_anchor = page
             .as_deref()
             .is_some_and(|page| settings_navigation_id(page) == "global" && page != "global");
@@ -6136,14 +6164,22 @@ impl SettingsWindow {
             },
         );
         let mut previous_language = displayed_language();
+        let mut previous_capture = host.capture_enabled();
         let language_watch = cx.spawn_in(window, async move |this, cx| loop {
             Timer::after(Duration::from_millis(250)).await;
             let current = displayed_language();
             let language_changed = current != previous_language;
             if this
                 .update_in(cx, |this, window, cx| {
-                    if language_changed {
+                    let capture = this.host.capture_enabled();
+                    let changed = capture != previous_capture && this.leave.is_none();
+                    if changed || language_changed {
                         this.pages = settings_pages(&this.host);
+                        if changed {
+                            previous_capture = capture;
+                            #[cfg(all(windows, feature = "fusion"))]
+                            this.refresh_capture_pages(window, cx);
+                        }
                         window.set_window_title("EaClip");
                         for form in this.forms.values() {
                             form.update(cx, |form, cx| form.refresh_language_schema(cx));
@@ -6859,7 +6895,7 @@ impl SettingsWindow {
             .filter(|(id, _)| searchable_settings_page(id))
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
-        let matches = self.search_index.matches(self.search_query.query(), &order);
+        let matches = self.search_index.visible_matches(self.search_query.query(), &order, self.host.capture_enabled());
         if self.search_query.is_active() {
             // Create only the matching editors, using already loaded schemas.
             for item in &matches {
@@ -6957,6 +6993,7 @@ impl SettingsWindow {
         if self.closed {
             return;
         }
+        let page = available_route(page, self.host.capture_enabled());
         #[cfg(target_os = "macos")]
         if !macos::available_page(settings_page_id(page)) {
             return;
@@ -8105,6 +8142,8 @@ impl Render for SettingsWindow {
         let data_locked = !searching && self.active == DATA_PAGE
             && self.data_page.as_ref().is_some_and(|page| page.read(cx).folder_overridden());
         let action_list = !searching && self.active == "trigger" && self.form.read(cx).trigger_tab.actions();
+        #[cfg(all(windows, feature = "fusion"))]
+        let action_list = action_list && (self.host.capture_enabled() || self.capture_edit_pending(cx));
         let status = if let Some(error) = &status_error {
             format!("{}{error}", tr("保存失败：", "Save failed: "))
         } else if self.pending_writes(cx) || self.leave.is_some() {

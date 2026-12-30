@@ -160,12 +160,14 @@ fn groups<'a>(
     fields: &'a [Value],
     standalone: bool,
     search: Option<&HashSet<String>>,
+    capture_enabled: bool,
 ) -> Vec<Group<'a>> {
     let mut remaining: Vec<_> = fields
         .iter()
         .filter(|field| {
             let key = field["key"].as_str().unwrap_or_default();
-            !(page == "menu_global" && key == "ShowSettingItem")
+            (capture_enabled || !capture_field(page, key))
+                && !(page == "menu_global" && key == "ShowSettingItem")
                 && !(standalone && super::settings_triggers::moved_to_trigger(page, key))
                 && search.is_none_or(|keys| keys.contains(key))
         })
@@ -223,6 +225,7 @@ impl SettingsForm {
             &self.fields,
             self.standalone_window && !self.compact,
             self.search_keys.as_ref(),
+            self.host.capture_enabled(),
         );
         if self.show_clipboard_page() {
             groups.retain(|group| ClipboardPage::from_anchor(group.anchor) == self.clipboard_page);
@@ -256,6 +259,9 @@ impl SettingsForm {
     }
 
     pub(super) fn field_visible(&self, key: &str) -> bool {
+        if capture_field(&self.config_id, key) && !self.host.capture_enabled() {
+            return false;
+        }
         if let Some(keys) = &self.search_keys {
             return keys.contains(key);
         }
@@ -506,7 +512,7 @@ mod tests {
             expected.sort();
             assert_eq!(layout, expected, "{page}");
             fields.push(json!({"key":"Future","group":"New"}));
-            let groups = groups(page, &fields, true, None);
+            let groups = groups(page, &fields, true, None, true);
             let keys: Vec<_> = groups
                 .iter()
                 .flat_map(|g| g.fields.iter().map(|f| f["key"].as_str().unwrap()))
@@ -526,7 +532,7 @@ mod tests {
     fn clipboard_pages_are_flat_and_every_field_has_one_destination() {
         let data = schema("clip");
         let fields = data["fields"].as_array().unwrap();
-        let normal = groups("clip", fields, true, None);
+        let normal = groups("clip", fields, true, None, true);
         assert!(normal.iter().all(|group| group.disclosure.is_none()));
         let mut covered = HashSet::new();
         for page in ClipboardPage::ALL {
@@ -575,7 +581,7 @@ mod tests {
             ),
         ] {
             let hits = index.matches(query, &["clip".into()]);
-            let results = groups("clip", fields, true, Some(&hits[0].field_keys));
+            let results = groups("clip", fields, true, Some(&hits[0].field_keys), true);
             assert!(results.iter().all(|g| g.disclosure.is_none()));
             assert!(
                 results
@@ -585,7 +591,7 @@ mod tests {
                 "{query}"
             );
         }
-        let embedded = groups("clip", fields, false, None);
+        let embedded = groups("clip", fields, false, None, true);
         assert!(embedded.iter().all(|g| g.disclosure.is_none()));
         assert!(embedded
             .iter()

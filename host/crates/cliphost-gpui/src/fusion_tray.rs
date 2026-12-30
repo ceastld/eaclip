@@ -131,7 +131,7 @@ impl FusionMenu {
         )
     }
 
-    pub(super) unsafe fn populate(
+    unsafe fn capture_items(
         &mut self,
         root: HMENU,
         statuses: &Value,
@@ -221,10 +221,28 @@ impl FusionMenu {
             self.tool(root, statuses, "history", "images")?;
         }
         self.extra(root, "tools", "apps", tr("图片工具", "Image tools"))?;
+        Ok(())
+    }
 
-        // Left click still opens the clipboard directly. Keep its secondary commands together.
-        separator(root)?;
-        let clip = self.group(root, "layers", tr("剪贴板", "Clipboard"))?;
+    pub(super) unsafe fn populate(
+        &mut self,
+        root: HMENU,
+        statuses: &Value,
+        capture_recipes: Option<Vec<(String, String)>>,
+        visibility: &FusionTraySettings,
+    ) -> Result<()> {
+        let separator = |menu| AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let visible = |key: &str| visibility.visible(key).unwrap_or(true);
+        // Some(empty) still includes the built-in capture tools. In clipboard-only
+        // mode there is no need for an extra submenu level to reach the clipboard.
+        let capture = capture_recipes.is_some();
+        let clip = if let Some(recipes) = capture_recipes {
+            self.capture_items(root, statuses, recipes, visibility)?;
+            separator(root)?;
+            self.group(root, "layers", tr("剪贴板", "Clipboard"))?
+        } else {
+            root
+        };
         if visible("HotkeyClipToggle") {
             self.item(
                 clip,
@@ -262,7 +280,9 @@ impl FusionMenu {
         )?;
         self.item(root, MAIN, "grid", tr("工作台", "Workspace"), None)?;
         let prefs = self.group(root, "settings", tr("设置与帮助", "Settings & help"))?;
-        self.tool(prefs, statuses, "settings", "sliders")?;
+        if capture {
+            self.tool(prefs, statuses, "settings", "sliders")?;
+        }
         self.item(
             prefs,
             TRIGGERS,
@@ -278,7 +298,9 @@ impl FusionMenu {
             None,
         )?;
         separator(prefs)?;
-        self.extra(prefs, "help", "help", tr("截图帮助", "Capture help"))?;
+        if capture {
+            self.extra(prefs, "help", "help", tr("截图帮助", "Capture help"))?;
+        }
         self.item(prefs, HELP, "file", tr("使用帮助", "Help"), None)?;
         self.item(root, EXIT, "power", tr("退出", "Exit"), None)
     }
@@ -323,6 +345,31 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_only_tray_promotes_clipboard_actions_and_respects_preferences() {
+        let prefs: FusionTraySettings =
+            serde_json::from_value(serde_json::json!({ "HiddenActions": ["favorites"] })).unwrap();
+        let mut popup = FusionMenu {
+            actions: Vec::new(),
+            icons: MenuIcons::for_test(16, false),
+        };
+        let mut items = BTreeMap::new();
+        unsafe {
+            let root = CreatePopupMenu().unwrap();
+            popup.populate(root, &Value::Null, None, &prefs).unwrap();
+            inspect(root, 0, &mut items);
+            DestroyMenu(root).unwrap();
+        }
+        assert!(popup.actions.is_empty());
+        assert!(!items.contains_key(&FAVORITES));
+        for id in [SHOW, SUPER_MENU, LAN_SHARE, MAIN, EXIT] {
+            assert_eq!(items[&id].0, 0);
+        }
+        for id in [TRIGGERS, SETTINGS, HELP] {
+            assert_eq!(items[&id].0, 1);
+        }
+    }
+
+    #[test]
     fn fusion_tray_can_hide_all_action_rows_without_empty_groups_or_dangling_commands() {
         for show_display in [false, true] {
             let mut hidden = vec![
@@ -354,7 +401,7 @@ mod tests {
             let mut items = BTreeMap::new();
             unsafe {
                 let root = CreatePopupMenu().unwrap();
-                popup.populate(root, &Value::Null, vec![], &prefs).unwrap();
+                popup.populate(root, &Value::Null, Some(vec![]), &prefs).unwrap();
                 inspect(root, 0, &mut items);
                 DestroyMenu(root).unwrap();
             }
@@ -410,7 +457,7 @@ mod tests {
                     .populate(
                         root,
                         &statuses,
-                        actions.clone(),
+                        Some(actions.clone()),
                         &FusionTraySettings::default(),
                     )
                     .unwrap();

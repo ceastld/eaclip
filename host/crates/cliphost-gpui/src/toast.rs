@@ -39,7 +39,7 @@ use crate::{
 mod copy_toast_paste;
 #[path = "toast_stack_motion.rs"]
 mod toast_stack_motion;
-use crate::overlay::actions::{auto_row_actions, row_item, RowAction, RowActionKind};
+use crate::overlay::actions::{auto_row_actions_with_capture, row_item, RowAction, RowActionKind};
 use crate::overlay::preview_model::{image_source, RasterSource};
 use crate::overlay::theme::OverlayTheme;
 use copy_toast_paste::CardTimer;
@@ -863,7 +863,9 @@ impl CopyToastOverlay {
         self.next_key += 1;
         let key = self.next_key;
         let raster = image_source(&detail["clipItem"]);
-        let initial_actions = auto_row_actions(&row_item(&detail["clipItem"]), None);
+        let initial_actions = auto_row_actions_with_capture(
+            &row_item(&detail["clipItem"]), None, self.host.capture_enabled(),
+        );
         let projection = compact_projection(&detail["clipItem"]);
         let foreground = self.tokens.theme(self.dark).text.clone();
         if self.cards.len() >= MAX_CARDS {
@@ -915,12 +917,13 @@ impl CopyToastOverlay {
                             return (Vec::new(), ContentResources::default());
                         }
                         let row = row_item(&item);
-                        let external = if cfg!(feature = "fusion") && row.kind == "ImageClipItem" {
+                        let capture_enabled = host.capture_enabled();
+                        let external = if capture_enabled && row.kind == "ImageClipItem" {
                             None
                         } else {
                             crate::overlay::actions::external_provider(&host.pin_overlay_status())
                         };
-                        let actions = auto_row_actions(&row, external);
+                        let actions = auto_row_actions_with_capture(&row, external, capture_enabled);
                         if !work_identity.live() {
                             return (actions, ContentResources::default());
                         }

@@ -64,6 +64,33 @@ pub(super) fn schema(id: &str) -> Option<Value> {
 }
 
 impl SettingsWindow {
+    pub(super) fn capture_edit_pending(&self, cx: &App) -> bool {
+        self.shot.as_ref().is_some_and(|shot| !shot.can_leave(cx))
+    }
+
+    // Setup is a separate window and can change the choice while Settings is open.
+    // Keep unrelated forms and drafts. Only discard an idle embedded workspace.
+    pub(super) fn refresh_capture_pages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.host.capture_enabled() {
+            self.action_filter = None;
+            if capture_page(&self.active) {
+                self.navigate(HOME_PAGE, window, cx);
+            }
+            if !capture_page(&self.active) && !self.capture_edit_pending(cx) {
+                if let Some(shot) = self.shot.take() {
+                    shot.suspend(window, cx);
+                }
+            }
+        }
+        if let Some(page) = &self.data_page {
+            page.update(cx, |_, cx| cx.notify());
+        }
+        for form in self.forms.values() {
+            form.update(cx, |_, cx| cx.notify());
+        }
+        self.refresh_projection(window, cx);
+    }
+
     pub(super) fn ensure_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.shot.is_some() {
             return;
@@ -80,7 +107,7 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> bool {
         if (find(&self.active).is_some() || self.active == "trigger")
-            && self.shot.as_ref().is_some_and(|s| !s.can_leave(cx))
+            && self.capture_edit_pending(cx)
         {
             let error = tr(
                 "请先保存或取消当前编辑，或关闭图片工具。",
@@ -266,6 +293,37 @@ impl SettingsWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_only_search_keeps_the_switch_and_omits_capture_destinations() {
+        for page in PAGES {
+            assert_eq!(available_route(page.id, false), HOME_PAGE);
+            assert_eq!(available_route(page.id, true), page.id);
+        }
+        assert_eq!(available_route("trigger/capture", false), "trigger");
+        assert_eq!(available_route("trigger/gestures", false), "trigger/gestures");
+        let mut index = SettingsSearchIndex::default();
+        index.upsert(HOME_PAGE, "", &main_page_search_schema(HOME_PAGE).unwrap());
+        for page in ["trigger", "clip"] {
+            let schema = cliphost_core::settings_form::build_form(
+                page, &Default::default(), &Default::default(), &Default::default(),
+                "", &Default::default(), &[],
+            );
+            index.upsert(page, "", &schema);
+        }
+        let order = [HOME_PAGE, "trigger", "clip"].map(String::from);
+        let hits = index.visible_matches("关闭截图", &order, false);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].field_keys.contains("captureEnabled"));
+        for key in ["HotkeyCapture", "ImageMenuPin"] {
+            assert!(index.visible_matches(key, &order, false).is_empty());
+            assert!(!index.visible_matches(key, &order, true).is_empty());
+        }
+        for key in ["HotkeyClipToggle", "ImageMenuOcr"] {
+            assert!(!index.visible_matches(key, &order, false).is_empty());
+        }
+    }
+
     #[test]
     fn fusion_native_pages_share_navigation_and_search() {
         let mut unique = HashSet::new();

@@ -100,7 +100,14 @@ impl SettingsSearchIndex {
     /// Mirrors SettingsPage.fieldMatchesQuery: one trimmed, case-insensitive
     /// substring must occur in one metadata string. Do not split into terms.
     /// Only the supplied visible catalog is searched, in its existing order.
+    #[cfg(test)]
     pub(super) fn matches(&self, query: &str, config_order: &[String]) -> Vec<SettingsSearchMatch> {
+        self.visible_matches(query, config_order, true)
+    }
+
+    pub(super) fn visible_matches(
+        &self, query: &str, config_order: &[String], capture_enabled: bool,
+    ) -> Vec<SettingsSearchMatch> {
         let needle = query.trim().to_lowercase();
         if needle.is_empty() {
             return Vec::new();
@@ -114,6 +121,7 @@ impl SettingsSearchIndex {
                 let field_keys: HashSet<_> = config
                     .fields
                     .iter()
+                    .filter(|field| capture_enabled || !super::capture_field(config_id, &field.key))
                     .filter(|field| field.haystacks.iter().any(|text| text.contains(&needle)))
                     .map(|field| field.key.clone())
                     .collect();

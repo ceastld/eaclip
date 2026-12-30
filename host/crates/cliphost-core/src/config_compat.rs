@@ -481,6 +481,7 @@ fn supported(path: &Path) -> bool {
             | "clipfilterconfig.json"
             | "quickpasteconfig.json"
             | "globalhotkeys.json"
+            | "featuresettings.json"
             | "globalconfig.json"
             | "panelconfig.json"
             | "userconfig.json"

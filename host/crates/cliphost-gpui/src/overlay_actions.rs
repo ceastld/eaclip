@@ -39,13 +39,14 @@ pub fn pin_label(provider: &str) -> &'static str {
     }
 }
 
-pub fn available_actions(item: &Value, state: &Value) -> Vec<RowAction> {
-    row_actions(
+pub fn available_actions(item: &Value, state: &Value, capture_enabled: bool) -> Vec<RowAction> {
+    row_actions_with_capture(
         &row_item(item),
         [
             state["shortcut1Action"].as_str().unwrap_or("auto"),
             state["shortcut2Action"].as_str().unwrap_or("auto"),
         ],
         external_provider(state),
+        capture_enabled,
     )
 }

@@ -1257,6 +1257,7 @@ impl QuickPasteOverlay {
             || !available_actions(
                 &self.state["items"][self.state["activeIndex"].as_u64().unwrap_or(0) as usize],
                 &self.state,
+                self.host.capture_enabled(),
             )
             .contains(&action)
         {
@@ -1330,7 +1331,7 @@ impl QuickPasteOverlay {
         let mut bar = rsx! {
             <div flex items_start gap={px(6.0)} p={px(6.0)} />
         };
-        let actions = available_actions(item, &self.state);
+        let actions = available_actions(item, &self.state, self.host.capture_enabled());
         let epoch = self.action_bar_epoch.observe(!actions.is_empty());
         let animate = !actions.is_empty() && !crate::motion::reduced_motion();
         for action in actions {
@@ -1889,7 +1890,7 @@ impl Render for QuickPasteOverlay {
         self.row_cache.set_visible_items(items.iter().filter_map(|item| item["id"].as_str()));
         let selected = items.get(active).cloned().unwrap_or_default();
         let has_preview = preview_width > 0.0 && !items.is_empty();
-        let has_actions = !available_actions(&selected, &self.state).is_empty();
+        let has_actions = !available_actions(&selected, &self.state, self.host.capture_enabled()).is_empty();
         if !has_actions {
             self.action_bar_epoch.observe(false);
             self.hovered_actions.clear();

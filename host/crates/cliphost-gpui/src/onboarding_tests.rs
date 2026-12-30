@@ -86,6 +86,11 @@ fn setup_saves_only_edits_and_recovers_when_hotkey_registration_fails() {
     draft.mode = 2;
     draft.dismiss = DismissBehavior::EdgeHide;
     draft.launch = !start.launch;
+    #[cfg(all(windows, feature = "fusion"))]
+    {
+        assert!(start.capture);
+        draft.capture = false;
+    }
     draft.shortcut = "Ctrl+Alt+V".into();
     // Headless deliberately has no Win32 listener.
     assert_eq!(draft.save(&start, &host).unwrap_err().0, Step::Shortcut);
@@ -93,6 +98,12 @@ fn setup_saves_only_edits_and_recovers_when_hotkey_registration_fails() {
     draft.shortcut.clone_from(&start.shortcut);
     draft.save(&start, &host).unwrap();
     assert_eq!(Choices::read(&host).unwrap(), draft);
+    #[cfg(all(windows, feature = "fusion"))]
+    {
+        let pages = super::super::settings_pages(&host);
+        assert!(!pages.iter().any(|(id, _)| id.starts_with("shot-")));
+        assert!(pages.iter().any(|(id, _)| id == "trigger"));
+    }
     start.save(&start, &host).unwrap();
     assert_eq!(Choices::read(&host).unwrap(), draft);
     complete(&paths.configs).unwrap();
@@ -114,7 +125,14 @@ fn setup_saves_only_edits_and_recovers_when_hotkey_registration_fails() {
     assert_eq!(reopened.config_get()["enableEdgeHide"], false);
     let mut normal = folded.clone();
     normal.dismiss = DismissBehavior::Hide;
+    #[cfg(all(windows, feature = "fusion"))]
+    {
+        assert!(!folded.capture);
+        normal.capture = true;
+    }
     normal.save(&folded, &reopened).unwrap();
     assert_eq!(Choices::read(&reopened).unwrap(), normal);
+    #[cfg(all(windows, feature = "fusion"))]
+    assert!(super::super::settings_pages(&reopened).iter().any(|(id, _)| id == "shot-gallery"));
     reopened.flush_for_shutdown();
 }

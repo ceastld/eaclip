@@ -1793,6 +1793,18 @@ fn run_impl(idle_probe: bool, smoke: bool) -> Result<()> {
                         }
                     }
                 }
+                #[cfg(feature = "embedded-host")]
+                crate::embedded_resident::STOP_IF_IDLE => {
+                    let idle = native.standby_pending.is_none()
+                        && matches!(native.reap_worker(), Ok(false))
+                        && native
+                            .pin_workers
+                            .iter_mut()
+                            .all(|child| matches!(child.try_wait(), Ok(Some(_))));
+                    if crate::embedded_resident::confirm_stop(idle) {
+                        break;
+                    }
+                }
                 UPDATE_EXIT => {
                     let requester = message.wParam.0 as u32;
                     let now = std::time::SystemTime::now()
