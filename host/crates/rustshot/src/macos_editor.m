@@ -207,6 +207,8 @@ static void rseOutline(void *context, double x, double y, double w, double h) {
 @property BOOL regular, italic;
 @property NSTextAlignment alignment;
 @property(strong) id mosaic;
+// Packed, disjoint source-pixel runs. No image samples or unmarked pixels.
+@property(strong) NSData *fillRuns;
 @property CGRect brushBox, filterFrame, filterFootprint;
 @property BOOL brushOverflow;
 @end
@@ -236,6 +238,7 @@ static void rseOutline(void *context, double x, double y, double w, double h) {
     m.italic = self.italic;
     m.alignment = self.alignment;
     m.mosaic = self.mosaic;
+    m.fillRuns = self.fillRuns;
     m.brushBox = self.brushBox;
     m.filterFrame = self.filterFrame;
     m.filterFootprint = self.filterFootprint;
@@ -782,16 +785,42 @@ static void rseClipBrush(CGContextRef c, RSEMark *m) {
     CGContextClip(c);
 }
 
-// All three draws (preview, worker mask, committed mark) use the exact same
-// round stroke. A truncated trace must never turn into a filled rectangle.
+typedef struct { uint16_t x,y,width; } RSEFillRun;
+
+// A vector clip can blend fractional edges into the output even when the
+// Gray8 sampling mask was binary. Replay the worker's exact marked pixels.
 static void rsePaintFillStroke(CGContextRef c, RSEMark *m) {
     if (m.brushOverflow || !(m.weight > 0)) return;
     CGContextSetShouldAntialias(c,false);
+    if (m.fillRuns) {
+        const RSEFillRun *runs = m.fillRuns.bytes;
+        NSUInteger count = m.fillRuns.length / sizeof(RSEFillRun);
+        CGRect spans[256];
+        for (NSUInteger i=0; i<count; ) {
+            NSUInteger n = MIN(256,count-i);
+            for (NSUInteger j=0; j<n; ++j) {
+                RSEFillRun run = runs[i++];
+                spans[j] = CGRectMake(run.x,run.y,run.width,1);
+            }
+            CGContextFillRects(c,spans,n);
+        }
+        return;
+    }
+    // Live cursor feedback only. The final mark never needs another vector
+    // rasterization, even on a scaled Retina canvas or after undo / redo.
+    if (!m.path.count && CGPointEqualToPoint(m.start,m.end)) {
+        CGContextFillEllipseInRect(c,rseDab(m.start,m.weight));
+        return;
+    }
     CGContextSetLineCap(c,kCGLineCapRound);
     CGContextSetLineJoin(c,kCGLineJoinRound);
     CGContextSetLineWidth(c,rseInkWidth(m));
-    rseClipBrush(c,m);
-    CGContextFillRect(c,CGRectIntegral(rseBounds(m)));
+    CGContextBeginPath(c);
+    CGContextMoveToPoint(c,m.start.x,m.start.y);
+    for (NSValue *p in m.path) CGContextAddLineToPoint(c,p.pointValue.x,p.pointValue.y);
+    if (!m.path.count || !CGPointEqualToPoint(m.path.lastObject.pointValue,m.end))
+        CGContextAddLineToPoint(c,m.end.x,m.end.y);
+    CGContextStrokePath(c);
 }
 
 static void rseMark(CGContextRef c, RSEMark *m, BOOL allowSample) {
@@ -1017,6 +1046,7 @@ static void rseDraw(CGContextRef c, CGImageRef source, NSArray<RSEMark *> *marks
         CGContextSaveGState(c);
         CGContextClipToRect(c,crop);
         CGContextSetRGBFillColor(c,.05,.88,.86,.6);
+        CGContextSetRGBStrokeColor(c,.05,.88,.86,.6);
         rsePaintFillStroke(c,draft);
         CGContextRestoreGState(c);
     } else if (draft.tool == RSELocalFill) {
@@ -1274,6 +1304,68 @@ static int rseCheckOpaque(RSEFillJob *job) {
     return RSEFillOK;
 }
 
+// Decide coverage at each source pixel's center, independently of the
+// display scale and Core Graphics' clip rounding. Restrict each row to the
+// part of the segment within one radius vertically, including round caps.
+static int rseStrokeMask(RSEFillJob *job, uint8_t *mask, size_t w) {
+    RSEMark *stroke = job.stroke;
+    CGRect sample = job.sample;
+    if (CGRectGetMaxX(sample) > UINT16_MAX || CGRectGetMaxY(sample) > UINT16_MAX) return RSEFillSize;
+    CGFloat r = stroke.weight/2;
+    if (!(r >= 2 && r <= 40) || stroke.brushOverflow) return RSEFillIncomplete;
+    NSInteger ox = sample.origin.x, oy = sample.origin.y;
+    NSUInteger budget = 128000000; // Bound repeated sweeps over the same area.
+    CGPoint a = stroke.start;
+    for (NSUInteger i=0; i<=stroke.path.count; ++i) {
+        CGPoint b = i<stroke.path.count ? stroke.path[i].pointValue : stroke.end;
+        if (!isfinite(a.x) || !isfinite(a.y) || !isfinite(b.x) || !isfinite(b.y)) return RSEFillIncomplete;
+        if (i && CGPointEqualToPoint(a,b)) continue;
+        CGFloat dx = b.x-a.x, dy = b.y-a.y;
+        NSInteger top = floor(MIN(a.y,b.y)-r), bottom = ceil(MAX(a.y,b.y)+r);
+        if (top < oy || bottom > CGRectGetMaxY(sample)) return RSEFillBorder;
+        for (NSInteger y=top; y<bottom; ++y) {
+            if (job.cancelled) return RSEFillCancelled;
+            CGFloat cy = y+.5, left = a.x, right = b.x;
+            if (dy != 0) {
+                left = a.x + dx*MAX(0,MIN(1,(cy-r-a.y)/dy));
+                right = a.x + dx*MAX(0,MIN(1,(cy+r-a.y)/dy));
+            }
+            NSInteger lo = MAX(ox,floor(MIN(left,right)-r));
+            NSInteger hi = MIN(CGRectGetMaxX(sample),ceil(MAX(left,right)+r));
+            if (hi <= lo || (NSUInteger)(hi-lo) > budget) return RSEFillLong;
+            budget -= hi-lo;
+            uint8_t *row = mask + (y-oy)*w;
+            for (NSInteger x=lo; x<hi; ++x) {
+                if (!row[x-ox] && rseNearSegment(CGPointMake(x+.5,cy),a,b,r)) row[x-ox] = 255;
+            }
+        }
+        a = b;
+    }
+    return RSEFillOK;
+}
+
+// At most 256 KiB of flat geometry per stroke. A single path may span
+// thousands of rows, but no AppKit objects are allocated per pixel or run.
+static int rseStoreFillRuns(RSEFillJob *job, const uint8_t *mask, size_t w, size_t h) {
+    NSMutableData *runs = [NSMutableData data];
+    size_t ox = job.sample.origin.x, oy = job.sample.origin.y;
+    for (size_t y=0; y<h; ++y) {
+        if (job.cancelled) return RSEFillCancelled;
+        const uint8_t *row = mask+y*w;
+        for (size_t x=0; x<w; ) {
+            if (!row[x]) { ++x; continue; }
+            size_t first = x;
+            while (x<w && row[x]) ++x;
+            RSEFillRun run = {(uint16_t)(ox+first),(uint16_t)(oy+y),(uint16_t)(x-first)};
+            if (runs.length + sizeof(run) > 256*1024) return RSEFillLong;
+            [runs appendBytes:&run length:sizeof(run)];
+        }
+    }
+    if (!runs.length) return RSEFillIncomplete;
+    job.stroke.fillRuns = runs.copy;
+    return RSEFillOK;
+}
+
 static int rseFillColor(RSEFillJob *job, uint32_t *rgb) {
     if (job.cancelled) return RSEFillCancelled;
     if (!job.knownOpaque) {
@@ -1283,35 +1375,23 @@ static int rseFillColor(RSEFillJob *job, uint32_t *rgb) {
     if (job.cancelled) return RSEFillCancelled;
     CGContextRef ctx = rseFillBitmap((__bridge CGImageRef)job.source,job.sample);
     if (!ctx) return RSEFillSize;
-    CGContextRef gray = NULL;
+    uint8_t *mask = NULL;
     @try {
         if (job.cancelled) return RSEFillCancelled;
         size_t w = CGBitmapContextGetWidth(ctx), h = CGBitmapContextGetHeight(ctx);
         if (CGBitmapContextGetBytesPerRow(ctx) != w*4) return RSEFillSize;
-        uint8_t *mask = NULL;
         if (job.stroke) {
-            CGColorSpaceRef space = CGColorSpaceCreateDeviceGray();
-            if (!space) return RSEFillSize;
-            gray = CGBitmapContextCreate(NULL,w,h,8,w,space,kCGImageAlphaNone);
-            CGColorSpaceRelease(space);
-            if (!gray || CGBitmapContextGetBytesPerRow(gray) != w) return RSEFillSize;
-            mask = CGBitmapContextGetData(gray);
+            mask = calloc(w*h,1);
             if (!mask) return RSEFillSize;
-            memset(mask,0,w*h);
-            // Same top-left image coordinates as rseComposite, translated
-            // into the sample crop. The two-pixel ring stays entirely black.
-            CGContextTranslateCTM(gray,-job.sample.origin.x,CGRectGetMaxY(job.sample));
-            CGContextScaleCTM(gray,1,-1);
-            CGContextSetAllowsAntialiasing(gray,false);
-            CGContextSetGrayFillColor(gray,1,1);
-            rsePaintFillStroke(gray,job.stroke);
-            CGContextFlush(gray);
+            int code = rseStrokeMask(job,mask,w);
+            if (code) return code;
         }
         if (job.cancelled) return RSEFillCancelled;
-        return rustshot_local_fill_color(CGBitmapContextGetData(ctx),w*h*4,(uint32_t)w,(uint32_t)h,
-                                         mask,mask ? w*h : 0,rgb);
+        int code = rustshot_local_fill_color(CGBitmapContextGetData(ctx),w*h*4,(uint32_t)w,(uint32_t)h,
+                                             mask,mask ? w*h : 0,rgb);
+        return code || !mask ? code : rseStoreFillRuns(job,mask,w,h);
     } @finally {
-        if (gray) CGContextRelease(gray);
+        free(mask);
         CGContextRelease(ctx);
     }
 }
@@ -3558,6 +3638,7 @@ static BOOL rseCopyString(NSString *text) {
     self.working = NO;
     if (job.cancelled || self.source != job.source || !CGRectEqualToRect(self.selection,job.selection))
         code = RSEFillCancelled;
+    if (!code && job.stroke && !job.stroke.fillRuns.length) code = RSEFillIncomplete;
     if (!code) {
         CGRect sample = CGRectZero;
         code = [self checkFill:job.target sample:&sample];
@@ -5677,20 +5758,39 @@ static id rseFillFixture(BOOL transparent) {
     return image;
 }
 
-static BOOL rseMatchFillPixels(id output, size_t firstBlueRow) {
-    if (!output) return NO;
+// Only called with the synthetic 24 x 22 red/blue fixture. Never emit
+// diagnostics from the production renderer or a user's pixels.
+static BOOL rseMatchFillCrop(id output, CGRect crop, size_t firstBlueRow) {
+    if (!output) {
+        NSLog(@"Synthetic local fill: no output for crop %@",NSStringFromRect(crop));
+        return NO;
+    }
     CGImageRef image = (__bridge CGImageRef)output;
-    size_t stride = CGImageGetBytesPerRow(image);
+    size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image), stride = CGImageGetBytesPerRow(image);
     NSData *bytes = CFBridgingRelease(CGDataProviderCopyData(CGImageGetDataProvider(image)));
-    if (stride < 96 || bytes.length < 22*stride) return NO;
-    for (size_t y=0; y<22; ++y) {
-        for (size_t x=0; x<24; ++x) {
-            const uint8_t *p = (const uint8_t *)bytes.bytes+y*stride+4*x;
+    if (w != crop.size.width || h != crop.size.height || stride < 4*w || bytes.length < h*stride) {
+        NSLog(@"Synthetic local fill: crop %@, image %zux%zu, stride %zu, length %lu",
+              NSStringFromRect(crop),w,h,stride,(unsigned long)bytes.length);
+        return NO;
+    }
+    for (size_t row=0; row<h; ++row) {
+        for (size_t col=0; col<w; ++col) {
+            size_t x = crop.origin.x+col, y = crop.origin.y+row;
+            const uint8_t *p = (const uint8_t *)bytes.bytes+row*stride+4*col;
             BOOL blue = x>=5 && x<10 && y>=firstBlueRow && y<8;
-            if (p[3]!=255 || p[1]>5 || p[blue?2:0]<250 || p[blue?0:2]>5) return NO;
+            if (p[3]!=255 || p[1]>5 || p[blue?2:0]<250 || p[blue?0:2]>5) {
+                NSLog(@"Synthetic local fill: crop %@ source (%zu,%zu), firstBlueRow %zu, expected %@, RGBA %u,%u,%u,%u",
+                      NSStringFromRect(crop),x,y,firstBlueRow,blue ? @"blue" : @"red",
+                      (unsigned)p[0],(unsigned)p[1],(unsigned)p[2],(unsigned)p[3]);
+                return NO;
+            }
         }
     }
     return YES;
+}
+
+static BOOL rseMatchFillPixels(id output, size_t firstBlueRow) {
+    return rseMatchFillCrop(output,CGRectMake(0,0,24,22),firstBlueRow);
 }
 
 static BOOL rseFillPixels(RSECanvas *canvas, BOOL filled) {
@@ -5708,6 +5808,31 @@ static NSEvent *rseSmokeDigit(NSString *, NSEventModifierFlags, BOOL);
 @implementation RSEFillProbe
 - (void)fillArea:(CGRect)bounds { [self prepareFill:bounds]; }
 @end
+
+// Test both legs and the round caps, even over pixels already red in the
+// source. Expected coverage is independent of the worker's scanline bounds.
+static BOOL rseCheckBentRuns(RSEMark *m) {
+    if (!m.fillRuns.length || m.fillRuns.length % sizeof(RSEFillRun)) return NO;
+    const RSEFillRun *runs = m.fillRuns.bytes;
+    uint8_t mask[22][24] = {0};
+    for (NSUInteger i=0; i<m.fillRuns.length / sizeof(RSEFillRun); ++i) {
+        RSEFillRun run = runs[i];
+        if (run.y >= 22 || !run.width || run.x+run.width > 24) return NO;
+        for (int x=run.x; x<run.x+run.width; ++x) if (mask[run.y][x]++) return NO;
+    }
+    for (int y=0; y<22; ++y) for (int x=0; x<24; ++x) {
+        CGFloat px = x+.5, py = y+.5;
+        CGFloat dx = MAX(0,MAX(m.start.x-px,px-m.end.x));
+        CGFloat dy = MAX(0,MAX(m.start.y-py,py-m.end.y));
+        BOOL expected = hypot(dx,py-m.start.y) <= 2 || hypot(px-m.end.x,dy) <= 2;
+        if (mask[y][x] != expected) {
+            NSLog(@"Synthetic fill trace %@ to %@ at (%d,%d): expected %d, got %d",
+                  NSStringFromPoint(m.start),NSStringFromPoint(m.end),x,y,expected,mask[y][x]);
+            return NO;
+        }
+    }
+    return YES;
+}
 
 static int rseSmokeFillBrush(void) {
     RSEFillProbe *v = [[RSEFillProbe alloc] initWithFrame:NSMakeRect(0,0,640,480)];
@@ -5727,6 +5852,7 @@ static int rseSmokeFillBrush(void) {
     [v invoke:RSEEdit];
     [v keyDown:rseSmokeDigit(@"f",0,NO)];
     if (v.tool != RSEFillBrush || v.fillSize != 4) return 585;
+    [v layoutSubtreeIfNeeded];
 
     // A bent trace covers the top two rows of the blue block only. A
     // vertically mirrored mask would miss the block entirely. A bounding-box
@@ -5748,20 +5874,34 @@ static int rseSmokeFillBrush(void) {
     [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,13,12.2)];
     RSEFillJob *job = v.fillJob;
     uint32_t rgb = 0;
-    if (!job.stroke || !v.working || v.draft || rseFillColor(job,&rgb) || rgb != 0xff0000) return 589;
+    int status = job.stroke ? rseFillColor(job,&rgb) : -1;
+    if (!job.stroke || !v.working || v.draft || status || rgb != 0xff0000) {
+        NSLog(@"Synthetic fill trace: sample %@, working %d, draft %d, status %d, color %06x",
+              NSStringFromRect(job.sample),v.working,v.draft != nil,status,rgb);
+        return 589;
+    }
     [v finishFill:job code:RSEFillOK rgb:rgb];
     RSEMark *patch = v.marks.lastObject;
     if (v.working || v.history.count != 1 || patch.tool != RSEFillBrush || !rseProtected(patch) ||
         !rseMaskTouches(patch,CGRectMake(13,11,1,1)) || rseMaskTouches(patch,CGRectMake(6,11,1,1)) ||
         rsePick(v.marks,CGPointMake(6,4),1)) return 590;
     id output = rseRenderSelection((__bridge CGImageRef)v.source,v.selection,v.marks,nil,nil);
-    if (!rseMatchFillPixels(output,6)) return 591;
+    if (!rseMatchFillPixels(output,6)) {
+        NSLog(@"Synthetic fill trace: %@ via %@ to %@, diameter %.3f, %lu runs, color %06x",
+              NSStringFromPoint(patch.start),NSStringFromPoint(patch.path.firstObject.pointValue),
+              NSStringFromPoint(patch.end),patch.weight,(unsigned long)(patch.fillRuns.length/sizeof(RSEFillRun)),rgb);
+        return 591;
+    }
     id decoded = rseDecode(rseEncode(output));
     if (!decoded || !rseMatchFillPixels(rseComposite((__bridge CGImageRef)decoded,v.full,@[],nil),6)) return 592;
+    if (!rseCheckBentRuns(patch)) return 607;
+    CGRect inset = CGRectMake(4,3,8,6);
+    if (!rseMatchFillCrop(rseRender((__bridge CGImageRef)v.source,inset,v.marks),inset,6)) return 608;
     [v invoke:RSEUndo];
     if (!rseFillPixels(v,NO) || v.marks.count) return 593;
     [v invoke:RSERedo];
-    if (!rseMatchFillPixels(rseRender((__bridge CGImageRef)v.source,v.selection,v.marks),6)) return 594;
+    if (v.marks.lastObject != patch || !rseCheckBentRuns(v.marks.lastObject) ||
+        !rseMatchFillPixels(rseRender((__bridge CGImageRef)v.source,v.selection,v.marks),6)) return 594;
     [v invoke:RSEUndo];
 
     [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,7,5)];

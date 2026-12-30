@@ -41,19 +41,23 @@ fn check_languages() {
 
 #[cfg(target_os = "macos")]
 fn main() {
-    assert_eq!(rustshot::macos_editor::check_offscreen_canvas(), 0);
-    assert_eq!(rustshot::macos_pin::check_offscreen_pin_shortcuts(), 0);
     unsafe extern "C" {
         fn rustshot_movie_countdown_smoke() -> i32;
         fn rustshot_inspect_controls_smoke() -> i32;
     }
-    assert_eq!(unsafe { rustshot_inspect_controls_smoke() }, 0);
-    println!("Offscreen image comparison controls and swap passed");
-    assert_eq!(unsafe { rustshot_movie_countdown_smoke() }, 0);
-    println!("Offscreen recording countdown, cancellation and resume passed");
-    println!("Image pin adjustments, OCR find and highlight checks passed");
-    println!("Offscreen RustShot canvas, spotlight, magnifier, pin shortcuts, undo, redo and PNG export passed");
-    check_languages();
+    // Collect independent diagnostics on the AppKit thread. A canvas error
+    // must not mask a failure in another tool or starve the Vision index test.
+    let checks = [
+        ("canvas", rustshot::macos_editor::check_offscreen_canvas()),
+        ("pins", rustshot::macos_pin::check_offscreen_pin_shortcuts()),
+        ("comparison", unsafe { rustshot_inspect_controls_smoke() }),
+        ("countdown", unsafe { rustshot_movie_countdown_smoke() }),
+    ];
+    for (name, code) in checks {
+        if code != 0 {
+            eprintln!("::error::Offscreen {name} check failed with code {code}");
+        }
+    }
     if let Some(file) = std::env::args_os().nth(1) {
         use std::io::Write;
         let list = rustshot::macos_editor::sample_text_png(true);
@@ -62,6 +66,12 @@ fn main() {
             .write_all(&list)
             .unwrap();
     }
+    assert!(checks.iter().all(|(_, code)| *code == 0), "{checks:?}");
+    println!("Offscreen image comparison controls and swap passed");
+    println!("Offscreen recording countdown, cancellation and resume passed");
+    println!("Image pin adjustments, OCR find and highlight checks passed");
+    println!("Offscreen RustShot canvas, spotlight, magnifier, pin shortcuts, undo, redo and PNG export passed");
+    check_languages();
     let sample = rustshot::macos_editor::sample_text_png(false);
     let text = std::thread::spawn(move || {
         let text = rustshot::macos_editor::recognize_text(&sample)?;
