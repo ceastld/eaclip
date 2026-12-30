@@ -140,8 +140,8 @@ impl HomeSettingsPage {
         widgets::section(tr("本次快捷键与回贴", "Session shortcuts and paste back"), s, t)
             .child(widgets::card(rows, s, p))
             .child(widgets::note(tr(
-                "开关仅本次运行有效。便捷粘贴和列表回贴需要辅助功能权限，请先在目标应用中定位光标。",
-                "Switches reset on quit. Quick paste and paste back require Accessibility access. Place the cursor in the destination app first.",
+                "本组开关退出后重置。便捷粘贴和列表回贴需要辅助功能权限，请先在目标应用中定位光标。",
+                "Only these session switches reset on quit. Quick paste and paste back require Accessibility access. Place the cursor in the destination app first.",
             ), p))
     }
 }
