@@ -22,9 +22,10 @@ extern bool rustshot_quick_save_name(const uint8_t *, size_t, uint32_t, uint32_t
                                     RSQMoment, bool, uint8_t *, size_t);
 
 @interface RSQOptions : NSObject
-@property(copy) NSString *directory, *pattern;
+@property(copy) NSString *directory, *pattern, *recent;
 @property BOOL jpeg, history;
-@property NSInteger quality;
+@property NSInteger quality, revision;
+@property NSUInteger historyEpoch;
 @end
 @implementation RSQOptions
 @end
@@ -37,6 +38,7 @@ static RSQPanel *rsqPanel;
 static RSQSaveAs *rsqActiveSave;
 static BOOL rsqChoosing, rsqUpdating;
 static NSInteger rsqRevision;
+static NSUInteger rsqPending;
 
 static NSString *rsqText(NSString *zh, NSString *en) {
     return rsUIIsChinese() ? zh : en;
@@ -94,7 +96,44 @@ static RSQOptions *rsqDefaults(NSString *folder) {
 }
 
 static RSQOptions *rsqWithFolder(RSQOptions *original, NSString *folder) {
-    return rsqMake(folder,original.pattern,original.jpeg,original.quality,original.history);
+    RSQOptions *next = rsqMake(folder,original.pattern,original.jpeg,original.quality,original.history);
+    next.recent = original.history ? original.recent : nil;
+    return next;
+}
+
+// Do not resolve symlinks, enumerate volumes, or touch a remembered directory
+// at startup. A user selecting the shortcut must pass the live folder checks.
+static NSString *rsqAlternate(RSQOptions *o) {
+    if (!o.history || !gPathOK(o.recent)) return nil;
+    // Only suppress duplicate hints. Keep the original spelling for writes.
+    NSCharacterSet *separators = [NSCharacterSet characterSetWithCharactersInString:@"/"];
+    NSString *last = [o.recent stringByTrimmingCharactersInSet:separators];
+    NSString *active = [o.directory stringByTrimmingCharactersInSet:separators];
+    if ([last caseInsensitiveCompare:active] == NSOrderedSame) return nil;
+    return o.recent;
+}
+
+static BOOL rsqSameOutput(RSQOptions *a, RSQOptions *b) {
+    return [a.directory isEqual:b.directory] && [a.pattern isEqual:b.pattern] &&
+        a.jpeg == b.jpeg && a.quality == b.quality;
+}
+
+static BOOL rsqSameRules(RSQOptions *a, RSQOptions *b) {
+    return rsqSameOutput(a,b) && a.history == b.history;
+}
+
+// Only explicit changes relative to the panel's baseline may replace newer
+// settings. A folder change never commits a template or privacy draft.
+static RSQOptions *rsqMerge(RSQOptions *latest, RSQOptions *base, RSQOptions *draft) {
+    if (!latest || !base || !draft) return nil;
+    RSQOptions *merged = rsqMake(
+        [base.directory isEqual:draft.directory] ? latest.directory : draft.directory,
+        [base.pattern isEqual:draft.pattern] ? latest.pattern : draft.pattern,
+        base.jpeg == draft.jpeg ? latest.jpeg : draft.jpeg,
+        base.quality == draft.quality ? latest.quality : draft.quality,
+        base.history == draft.history ? latest.history : draft.history);
+    merged.recent = merged.history ? latest.recent : nil;
+    return merged;
 }
 
 static NSString *rsqStage(int dir, NSData *data, struct stat *published) {
@@ -147,7 +186,12 @@ static RSQOptions *rsqRead(int root, NSString *fallback) {
             ![quality isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)quality) == CFBooleanGetTypeID() ||
             quality.doubleValue != quality.integerValue || ![history isKindOfClass:NSNumber.class] ||
             CFGetTypeID((__bridge CFTypeRef)history) != CFBooleanGetTypeID()) return nil;
-        return rsqMake(folder,json[@"template"],[format isEqual:@"jpeg"],quality.integerValue,history.boolValue);
+        RSQOptions *o = rsqMake(folder,json[@"template"],[format isEqual:@"jpeg"],
+                                quality.integerValue,history.boolValue);
+        // Older v2 profiles have no recentDirectory. Never let an invalid
+        // optional hint redirect output or invalidate the explicit rules.
+        if (o.history && gPathOK(json[@"recentDirectory"])) o.recent = json[@"recentDirectory"];
+        return o;
     } @finally { close(fd); }
 }
 
@@ -164,29 +208,95 @@ static int rsqOpenFolder(NSString *directory, BOOL createDefault) {
     return dir;
 }
 
-static BOOL rsqStore(NSString *root, RSQOptions *o, BOOL createDefault) {
-    if (!o) return NO;
+static BOOL rsqSame(int fd, struct stat expected);
+typedef NS_ENUM(NSInteger, RSQChange) { RSQRules, RSQFolder, RSQLastFolder, RSQImage };
+
+static BOOL rsqWritable(NSString *path, BOOL create) {
+    int fd = rsqOpenFolder(path,create);
+    if (fd < 0) return NO;
+    BOOL ok = !faccessat(fd,".",W_OK|X_OK,0);
+    close(fd);
+    return ok;
+}
+
+static BOOL rsqUnchanged(int dir, const char *name, const struct stat *before) {
+    struct stat now;
+    if (fstatat(dir,name,&now,AT_SYMLINK_NOFOLLOW)) return !before && errno == ENOENT;
+    return before && rsqConfigFile(&now) && now.st_dev == before->st_dev && now.st_ino == before->st_ino &&
+        now.st_size == before->st_size && now.st_ctimespec.tv_sec == before->st_ctimespec.tv_sec &&
+        now.st_ctimespec.tv_nsec == before->st_ctimespec.tv_nsec;
+}
+
+// Every live transaction runs on rsqOutputQueue. Read the latest profile
+// before merging, then reject a replaced profile, staged file or output.
+static RSQOptions *rsqUpdate(NSString *root, NSString *defaultFolder, RSQChange change,
+                             RSQOptions *base, RSQOptions *draft, NSURL *saved, struct stat output) {
+    if (!gPathOK(root) || (change != RSQImage && !draft)) return nil;
     int dir = gLocal(root,YES);
-    if (dir < 0) return NO;
+    if (dir < 0) return nil;
+    NSString *temp = nil;
     @try {
         const char *leaf = rsqConfig.fileSystemRepresentation;
-        struct stat info;
-        if (fstatat(dir,leaf,&info,AT_SYMLINK_NOFOLLOW) ? errno != ENOENT : !rsqConfigFile(&info)) return NO;
-        int folder = rsqOpenFolder(o.directory,createDefault);
-        if (folder < 0) return NO;
-        BOOL writable = !faccessat(folder,".",W_OK|X_OK,0);
-        close(folder);
-        if (!writable) return NO;
-        NSDictionary *json = @{@"version":@2,@"directory":o.directory,@"template":o.pattern,
-            @"format":o.jpeg ? @"jpeg" : @"png",@"jpegQuality":@(o.quality),@"keepHistory":o.history ? @YES : @NO};
+        struct stat parent, previous, staged;
+        if (fstat(dir,&parent)) return nil;
+        BOOL exists = !fstatat(dir,leaf,&previous,AT_SYMLINK_NOFOLLOW);
+        if (exists ? !rsqConfigFile(&previous) : errno != ENOENT) return nil;
+        RSQOptions *latest = exists ? rsqRead(dir,defaultFolder) : base;
+        // Only the settings form explicitly repairing an unreadable profile
+        // can replace it. An image or a folder choice must never do so.
+        if ((!latest || !base) && !(change == RSQRules && !base)) return nil;
+        RSQOptions *o = nil;
+        if (change == RSQFolder || change == RSQLastFolder) {
+            if (change == RSQLastFolder && ![draft.directory isEqual:rsqAlternate(latest)]) return nil;
+            o = rsqWithFolder(latest,draft.directory);
+        } else if (change == RSQImage) {
+            if (!draft && (!base.history || !latest.history)) return nil;
+            if (!saved.isFileURL || !rsqSame(gLocal(saved.path,NO),output)) return nil;
+            NSString *recent = saved.URLByDeletingLastPathComponent.path;
+            if (!gPathOK(recent)) return nil;
+            o = draft ? rsqMerge(latest,base,draft) : rsqWithFolder(latest,latest.directory);
+            if (base.history && latest.history && o.history) o.recent = recent;
+        } else {
+            o = base ? rsqMerge(latest,base,draft) : draft;
+        }
+        if (!o) return nil;
+        // Remembering an output alone must never access a different, possibly
+        // unmounted Quick Save folder. A missing recent folder is never created.
+        // Revoking history and clearing the last folder must work even when
+        // the unchanged output directory is disconnected. Do not recreate it.
+        BOOL privacyOnly = change == RSQRules && base.history && !draft.history && !o.history &&
+            rsqSameOutput(base,draft) && [base.directory isEqual:latest.directory] && rsqSameOutput(latest,o);
+        if (!privacyOnly && (change != RSQImage || (draft && ![o.directory isEqual:latest.directory]))) {
+            BOOL create = change != RSQLastFolder && [o.directory isEqual:defaultFolder];
+            if (!rsqWritable(o.directory,create)) return nil;
+        }
+        if (exists && base && o.history && rsqSameRules(latest,o) &&
+            (latest.recent == o.recent || [latest.recent isEqual:o.recent])) {
+            return rsqUnchanged(dir,leaf,&previous) && rsqSame(gLocal(root,YES),parent) ? latest : nil;
+        }
+        NSMutableDictionary *json = [@{@"version":@2,@"directory":o.directory,@"template":o.pattern,
+            @"format":o.jpeg ? @"jpeg" : @"png",@"jpegQuality":@(o.quality),
+            @"keepHistory":o.history ? @YES : @NO} mutableCopy];
+        if (o.history && gPathOK(o.recent)) json[@"recentDirectory"] = o.recent;
         NSData *bytes = [NSJSONSerialization dataWithJSONObject:json options:0 error:NULL];
-        if (bytes.length > 32768) return NO;
-        NSString *temp = rsqStage(dir,bytes,NULL);
-        if (!temp) return NO;
-        if (!renameat(dir,temp.fileSystemRepresentation,dir,leaf)) return YES;
-        unlinkat(dir,temp.fileSystemRepresentation,0);
-        return NO;
-    } @finally { close(dir); }
+        if (bytes.length > 32768) return nil;
+        temp = rsqStage(dir,bytes,&staged);
+        if (!temp || !rsqSame(gLocal(root,YES),parent) ||
+            !rsqUnchanged(dir,temp.fileSystemRepresentation,&staged) ||
+            (saved && !rsqSame(gLocal(saved.path,NO),output)) ||
+            !rsqUnchanged(dir,leaf,exists ? &previous : NULL)) return nil;
+        if (exists ? renameat(dir,temp.fileSystemRepresentation,dir,leaf) :
+            renameatx_np(dir,temp.fileSystemRepresentation,dir,leaf,RENAME_EXCL)) return nil;
+        temp = nil;
+        return o;
+    } @finally {
+        if (temp) unlinkat(dir,temp.fileSystemRepresentation,0);
+        close(dir);
+    }
+}
+
+static BOOL rsqStore(NSString *root, RSQOptions *o, BOOL createDefault) {
+    return rsqUpdate(root,createDefault ? o.directory : nil,RSQRules,nil,o,nil,(struct stat){0}) != nil;
 }
 
 // A PNG can carry a fully opaque alpha plane. Test actual pixels before
@@ -427,11 +537,23 @@ static NSURL *rsqWrite(NSData *png, RSQOptions *o, BOOL createDefault, RSQMoment
 }
 
 static BOOL rsqPreferencesBusy(void) { return rsqChoosing || rsqUpdating || rsqPanel != nil; }
-BOOL rsqBusy(void) { return rsqPreferencesBusy() || rsqActiveSave != nil; }
+BOOL rsqBusy(void) { return rsqPreferencesBusy() || rsqActiveSave != nil || rsqPending; }
 // A non-nil sentinel keeps the drag-to-save interaction recoverable even with
 // broken preferences. rsqEncode won't write until the user repairs the folder.
 RSQOptions *rsqCurrent(void) { return rsqSettings ?: [RSQOptions new]; }
 static BOOL rsqKeepHistory(void) { return !rsqRoot || rsqSettings.history; }
+
+// Only successfully applied privacy changes retire pending gallery work.
+// A change to the output name, format or folder still allows registration.
+static void rsqInheritHistory(RSQOptions *next, RSQOptions *previous) {
+    next.historyEpoch = previous.historyEpoch + (previous.history != next.history);
+}
+
+static BOOL rsqMayRegister(RSQOptions *snapshot, RSQOptions *current, BOOL installed) {
+    // Standalone Save As can operate without any installed preferences.
+    if (!installed) return YES;
+    return snapshot.history && current.history && snapshot.historyEpoch == current.historyEpoch;
+}
 
 NSString *rsqQuickTitle(RSQOptions *o, BOOL showPath) {
     NSString *format = o.jpeg ? rsqText(@"JPEG（透明图用 PNG）",@"JPEG (PNG for transparency)") : @"PNG";
@@ -447,16 +569,67 @@ static dispatch_queue_t rsqOutputQueue(void) {
     return queue;
 }
 
+static void rsqRefreshPanel(RSQOptions *latest);
+static void rsqCommit(RSQChange change, RSQOptions *base, RSQOptions *draft,
+                      NSURL *saved, struct stat output, void (^finish)(BOOL)) {
+    BOOL writesRules = draft != nil;
+    if (!rsqRoot || (writesRules && rsqUpdating)) { finish(NO); return; }
+    if (writesRules) rsqUpdating = YES;
+    ++rsqPending;
+    NSString *root = rsqRoot, *fallback = rsqDefault;
+    dispatch_async(rsqOutputQueue(), ^{
+        @autoreleasepool {
+            RSQOptions *next = nil;
+            @try { next = rsqUpdate(root,fallback,change,base,draft,saved,output); }
+            @catch (NSException *error) {}
+            dispatch_async(dispatch_get_main_queue(), ^{
+                --rsqPending;
+                if (writesRules) rsqUpdating = NO;
+                if (next) {
+                    if (!rsqSameRules(rsqSettings,next)) ++rsqRevision;
+                    rsqInheritHistory(next,rsqSettings);
+                    next.revision = rsqRevision;
+                    rsqSettings = next;
+                    rsqRefreshPanel(next);
+                }
+                finish(next != nil);
+            });
+        }
+    });
+}
+
+// A queued render may have captured rules that were subsequently changed,
+// including a history off/on cycle. Recent-only updates do not age the rules.
+static BOOL rsqMayRemember(RSQOptions *snapshot, RSQOptions *current, NSInteger revision) {
+    return snapshot && current && snapshot.revision == revision &&
+        current.revision == revision && rsqSameRules(snapshot,current);
+}
+
+static void rsqSaved(NSURL *url, struct stat output, RSQOptions *base, RSQOptions *draft) {
+    if (!rsqRoot || rsqUpdating || !url || !rsqMayRemember(base,rsqSettings,rsqRevision)) return;
+    if (!draft && !base.history) return;
+    rsqCommit(RSQImage,base,draft,url,output,^(BOOL ok) {
+        if (ok || !draft) return;
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = rsqText(@"已保存图片，未能更新快速保存设置",
+            @"Image saved. Quick Save settings could not be updated.");
+        [alert runModal];
+    });
+}
+
 void rsqSavePNG(NSData *png, RSQOptions *options, void (^completion)(NSURL *, NSString *)) {
     BOOL create = [options.directory isEqual:rsqDefault];
     RSQMoment now = rsqMoment(NSDate.date);
+    ++rsqPending;
     dispatch_async(rsqOutputQueue(), ^{
         @autoreleasepool {
             NSURL *url = nil;
             struct stat output = {0};
             @try { url = rsqWrite(png,options,create,now,&output); } @catch (NSException *error) {}
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (url && options.history && rsqKeepHistory())
+                --rsqPending;
+                if (url) rsqSaved(url,output,options,nil);
+                if (url && options.history && rsqMayRegister(options,rsqSettings,rsqRoot != nil))
                     rustshot_gallery_saved_if_current(url,output.st_dev,output.st_ino);
                 NSString *failure = output.st_ino ?
                     rsqText(@"图片已写入，但无法再确认文件位置。请先检查保存目录。未添加到图库。",
@@ -490,29 +663,11 @@ int rustshot_quick_save_install(const uint8_t *root, size_t len) {
     }
 }
 
-static void rsqCommit(RSQOptions *draft, void (^finish)(BOOL)) {
-    rsqUpdating = YES;
-    ++rsqRevision;
-    NSString *root = rsqRoot;
-    BOOL create = [draft.directory isEqual:rsqDefault];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
-        @autoreleasepool {
-            BOOL ok = NO;
-            @try { ok = rsqStore(root,draft,create); } @catch (NSException *error) {}
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (ok) rsqSettings = draft;
-                rsqUpdating = NO;
-                finish(ok);
-            });
-        }
-    });
-}
-
 static void rsqRemember(NSString *path) {
-    if (!rsqRoot || rsqBusy() || !path.length) return;
+    if (!rsqRoot || rsqPreferencesBusy() || !path.length) return;
     // Folder-only changes must preserve the user's format and privacy choices.
     RSQOptions *draft = rsqWithFolder(rsqSettings,path);
-    rsqCommit(draft,^(BOOL ok) {
+    rsqCommit(RSQFolder,rsqSettings,draft,nil,(struct stat){0},^(BOOL ok) {
         if (ok) return;
         NSAlert *alert = [NSAlert new];
         alert.messageText = rsqText(@"快速保存目录未更改", @"Quick save folder unchanged");
@@ -709,11 +864,11 @@ static RSQOptions *rsqChosenDefaults(RSQOptions *previous, NSString *folder, BOO
         @"Use format and quality for Quick Save") target:nil action:nil];
     _folderOption.frame = NSMakeRect(2,25,450,20);
     _formatOption.frame = NSMakeRect(2,2,450,20);
-    // Preserve the old folder checkbox. A one-off PNG never resets a user's
-    // JPEG preference unless they explicitly opt in to changing the format.
+    // Do not remember a one-off folder by default when history is off.
+    // Changing format and quality always requires an explicit opt-in.
     BOOL preferences = _profile && _revision == rsqRevision && !rsqPreferencesBusy();
     _folderOption.enabled = _formatOption.enabled = preferences;
-    _folderOption.state = preferences ? NSControlStateValueOn : NSControlStateValueOff;
+    _folderOption.state = preferences && _profile.history ? NSControlStateValueOn : NSControlStateValueOff;
     _formatOption.state = NSControlStateValueOff;
     [view addSubview:_folderOption];
     [view addSubview:_formatOption];
@@ -815,16 +970,9 @@ static RSQOptions *rsqChosenDefaults(RSQOptions *previous, NSString *folder, BOO
             @"The saved file moved. Check the folder. Gallery and settings unchanged.")];
         return;
     }
-    if (_history && rsqKeepHistory()) rustshot_gallery_saved_if_current(url,info.st_dev,info.st_ino);
-    if (draft && _profile == rsqSettings && _revision == rsqRevision && !rsqPreferencesBusy()) {
-        rsqCommit(draft,^(BOOL ok) {
-            if (ok) return;
-            NSAlert *alert = [NSAlert new];
-            alert.messageText = rsqText(@"已保存图片，未能更新快速保存设置",
-                @"Image saved. Quick Save settings could not be updated.");
-            [alert runModal];
-        });
-    }
+    if (_history && rsqMayRegister(_profile,rsqSettings,rsqRoot != nil))
+        rustshot_gallery_saved_if_current(url,info.st_dev,info.st_ino);
+    if (_revision == rsqRevision) rsqSaved(url,info,_profile,rsqPreferencesBusy() ? nil : draft);
     [self finish:url error:nil];
 }
 - (void)respond:(NSModalResponse)response {
@@ -913,13 +1061,14 @@ void rsqSaveImageAs(NSData *png, NSWindow *parent, BOOL (^current)(void),
     });
 }
 
-// Draft controls stay local until Save succeeds. A failed write leaves the
-// panel open, the active profile unchanged and all entered values intact.
+// Folder changes take effect immediately. Other controls stay local until Save.
 @interface RSQPanel : NSWindowController <NSWindowDelegate, NSTextFieldDelegate>
+@property(strong) RSQOptions *baseline;
 @property(strong) NSTextField *folder, *pattern, *sample, *qualityLabel, *status;
 @property(strong) NSTextField *heading, *folderLabel, *patternLabel, *sampleLabel, *formatLabel;
+@property(strong) NSTextField *folderHint, *recentLabel, *recentPath;
 @property(strong) NSTextField *jpegLabel, *formatHint, *historyHint;
-@property(strong) NSButton *chooseButton, *resetButton, *cancelButton;
+@property(strong) NSButton *chooseButton, *recentButton, *resetButton, *cancelButton;
 @property(copy) NSString *validationMessage;
 @property(strong) NSPopUpButton *format;
 @property(strong) NSSlider *quality;
@@ -928,7 +1077,12 @@ void rsqSaveImageAs(NSData *png, NSWindow *parent, BOOL (^current)(void),
 - (instancetype)initWithOptions:(RSQOptions *)o defaultFolder:(NSString *)path;
 - (RSQOptions *)draft;
 - (void)changed:(id)sender;
+- (void)refreshCommitted:(RSQOptions *)latest;
 @end
+
+static void rsqRefreshPanel(RSQOptions *latest) {
+    if (!rsqPanel.committing) [rsqPanel refreshCommitted:latest];
+}
 
 @implementation RSQPanel
 - (void)add:(NSView *)v x:(CGFloat)x y:(CGFloat)y width:(CGFloat)w height:(CGFloat)h {
@@ -947,19 +1101,28 @@ void rsqSaveImageAs(NSData *png, NSWindow *parent, BOOL (^current)(void),
     return b;
 }
 - (instancetype)initWithOptions:(RSQOptions *)o defaultFolder:(NSString *)path {
-    NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,620,430)
+    NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,620,476)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
     if (!(self = [super initWithWindow:panel])) return nil;
     panel.releasedWhenClosed = NO;
     panel.hidesOnDeactivate = NO;
     panel.delegate = self;
-    _heading = [self label:@"" x:22 y:388 width:350];
+    _baseline = o;
+    _heading = [self label:@"" x:22 y:434 width:220];
     _heading.font = [NSFont boldSystemFontOfSize:14];
-    _folderLabel = [self label:@"" x:22 y:348 width:110];
-    _folder = [self label:o.directory ?: path ?: @"" x:138 y:348 width:350];
+    _folderHint = [self label:@"" x:246 y:434 width:350];
+    _folderHint.alignment = NSTextAlignmentRight;
+    _folderHint.textColor = NSColor.secondaryLabelColor;
+    _folderLabel = [self label:@"" x:22 y:394 width:110];
+    _folder = [self label:o.directory ?: path ?: @"" x:138 y:394 width:308];
     _folder.lineBreakMode = NSLineBreakByTruncatingMiddle;
     _folder.selectable = YES;
-    _chooseButton = [self button:@"" action:@selector(choose:) x:494 y:342 width:108];
+    _chooseButton = [self button:@"" action:@selector(choose:) x:454 y:388 width:148];
+    _recentLabel = [self label:@"" x:22 y:354 width:110];
+    _recentPath = [self label:@"" x:138 y:354 width:308];
+    _recentPath.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    _recentPath.textColor = NSColor.secondaryLabelColor;
+    _recentButton = [self button:@"" action:@selector(useRecent:) x:454 y:348 width:148];
     _patternLabel = [self label:@"" x:22 y:308 width:116];
     _pattern = [NSTextField textFieldWithString:o.pattern ?: rsqDefaultPattern()];
     _pattern.usesSingleLineMode = YES;
@@ -986,14 +1149,16 @@ void rsqSaveImageAs(NSData *png, NSWindow *parent, BOOL (^current)(void),
     _qualityLabel = [self label:@"" x:546 y:213 width:55];
     _formatHint = [self label:@"" x:22 y:182 width:580];
     _formatHint.textColor = NSColor.secondaryLabelColor;
-    _history = [NSButton checkboxWithTitle:@"" target:nil action:nil];
+    _history = [NSButton checkboxWithTitle:@"" target:self action:@selector(changed:)];
     _history.state = o.history ? NSControlStateValueOn : NSControlStateValueOff;
     [self add:_history x:20 y:142 width:570 height:24];
-    _historyHint = [self label:@"" x:22 y:117 width:580];
+    _historyHint = [NSTextField wrappingLabelWithString:@""];
+    _historyHint.font = [NSFont systemFontOfSize:12];
+    [self add:_historyHint x:22 y:102 width:576 height:38];
     _historyHint.textColor = NSColor.secondaryLabelColor;
     _status = [NSTextField wrappingLabelWithString:@""];
     _status.textColor = NSColor.systemRedColor;
-    [self add:_status x:22 y:60 width:576 height:46];
+    [self add:_status x:22 y:52 width:576 height:44];
     _cancelButton = [self button:@"" action:@selector(cancel:) x:408 y:14 width:94];
     _cancelButton.keyEquivalent = @"\033";
     _save = [self button:@"" action:@selector(commit:) x:505 y:14 width:97];
@@ -1007,13 +1172,27 @@ void rsqSaveImageAs(NSData *png, NSWindow *parent, BOOL (^current)(void),
         @"Could not load settings. Review and save to re-enable Quick Save and automatic history.");
     return self;
 }
+- (void)updateRecent {
+    BOOL history = _history.state == NSControlStateValueOn;
+    NSString *path = history ? rsqAlternate(_baseline) : nil;
+    _recentPath.stringValue = path ?: (history ? rsqText(@"暂无其他位置",@"No other folder") :
+                                                  rsqText(@"未启用历史记录",@"History off"));
+    _recentPath.toolTip = _recentButton.toolTip = path;
+    _recentButton.hidden = !path;
+    _recentButton.enabled = path && !_committing;
+}
 - (void)languageChanged:(NSNotification *)note {
     // Even an unchanged default pattern is a file name, not a translated label.
     // Never end the field editor, reset a draft, touch the profile or re-enable a commit.
     self.window.title = rsqText(@"保存与输出",@"Save & Output");
     _heading.stringValue = rsqText(@"快速保存  ⌃⌘S",@"Quick Save  ⌃⌘S");
     _folderLabel.stringValue = rsqText(@"本地目录",@"Local folder");
+    _folderHint.stringValue = _baseline ? rsqText(@"更改目录立即生效，取消不会撤销。",@"Folder changes apply immediately, even on Cancel.") :
+                                         rsqText(@"修复配置后请点保存。",@"Save to repair the settings.");
     _chooseButton.title = rsqText(@"选择…",@"Choose…");
+    _recentLabel.stringValue = rsqText(@"上次保存",@"Last saved in");
+    _recentButton.title = rsqText(@"使用上次位置",@"Use last folder");
+    [self updateRecent];
     _patternLabel.stringValue = rsqText(@"文件名模板",@"Name template");
     _resetButton.title = rsqText(@"恢复默认",@"Reset name");
     _resetButton.toolTip = rsqText(@"只恢复默认文件名模板",@"Restore only the default file name template");
@@ -1023,8 +1202,8 @@ void rsqSaveImageAs(NSData *png, NSWindow *parent, BOOL (^current)(void),
     _formatHint.stringValue = rsqText(@"含透明像素时自动保留 PNG。同名文件追加编号，不覆盖原文件。",
         @"Transparent images stay PNG. A number is added if the name is taken.");
     _history.title = rsqText(@"保留截图历史",@"Keep screenshot history");
-    _historyHint.stringValue = rsqText(@"自动将截图或贴图保存的图片加入本地图库。已有记录和录屏不受影响。",
-        @"Add saved screenshots and pins to the gallery. Existing items and recordings stay.");
+    _historyHint.stringValue = rsqText(@"保存截图和贴图时加入图库，并记住上次保存目录。关闭并保存后会清除上次位置，已有图库记录和录屏不变。",
+        @"Add saved images to the gallery and remember the last folder. Turn off and save to clear the last folder. Existing entries and recordings stay.");
     _cancelButton.title = rsqText(@"取消",@"Cancel");
     _save.title = rsqText(@"保存",@"Save");
     if (!_committing && _validationMessage.length && [_status.stringValue isEqual:_validationMessage])
@@ -1037,7 +1216,8 @@ void rsqSaveImageAs(NSData *png, NSWindow *parent, BOOL (^current)(void),
 }
 - (void)changed:(id)sender {
     BOOL jpeg = _format.indexOfSelectedItem == 1;
-    _quality.enabled = jpeg;
+    _quality.enabled = jpeg && !_committing;
+    [self updateRecent];
     _qualityLabel.stringValue = [NSString stringWithFormat:@"%ld%%",(long)_quality.integerValue];
     _qualityLabel.textColor = jpeg ? NSColor.labelColor : NSColor.disabledControlTextColor;
     _folder.toolTip = _folder.stringValue;
@@ -1053,23 +1233,78 @@ void rsqSaveImageAs(NSData *png, NSWindow *parent, BOOL (^current)(void),
         problem = rsqText(@"请选择本地文件夹，避开云盘和别名。",@"Choose a local folder outside cloud storage.");
     }
     self.validationMessage = valid ? @"" : problem;
+    _status.textColor = NSColor.systemRedColor;
     _status.stringValue = self.validationMessage;
     _save.enabled = valid && !_committing;
 }
 - (void)controlTextDidChange:(NSNotification *)notification { [self changed:nil]; }
+- (void)refreshCommitted:(RSQOptions *)latest {
+    if (!latest || _committing) return;
+    RSQOptions *before = _baseline;
+    // A partially typed (even invalid) template belongs to the field editor.
+    // Leave it untouched during a directory-only update or IME composition.
+    if (before && ![latest.pattern isEqual:before.pattern] &&
+        !_pattern.currentEditor && [self.input isEqual:before.pattern])
+        _pattern.stringValue = latest.pattern;
+    if (before && (_format.indexOfSelectedItem == 1) == before.jpeg)
+        [_format selectItemAtIndex:latest.jpeg ? 1 : 0];
+    if (before && _quality.integerValue == before.quality) _quality.integerValue = latest.quality;
+    if (before && (_history.state == NSControlStateValueOn) == before.history)
+        _history.state = latest.history ? NSControlStateValueOn : NSControlStateValueOff;
+    _baseline = latest;
+    _folder.stringValue = latest.directory;
+    [self changed:nil];
+}
 - (void)reset:(id)sender {
     if (_committing) return;
     [self.window makeFirstResponder:nil];
     _pattern.stringValue = rsqDefaultPattern();
     [self changed:nil];
 }
+- (void)applyFolder:(NSString *)path recent:(BOOL)recent {
+    if (_committing) return;
+    if (!gPathOK(path)) {
+        _status.textColor = NSColor.systemRedColor;
+        _status.stringValue = rsqText(@"请选择本地文件夹，避开云盘和别名。",
+            @"Choose a local folder outside cloud storage.");
+        return;
+    }
+    if (!_baseline) {
+        // Repair mode requires explicit confirmation of all rules.
+        if (!recent) { _folder.stringValue = path; [self changed:nil]; }
+        return;
+    }
+    _committing = YES;
+    _chooseButton.enabled = _recentButton.enabled = _save.enabled = _cancelButton.enabled = NO;
+    _status.textColor = NSColor.secondaryLabelColor;
+    _status.stringValue = rsqText(@"正在更改快速保存目录…",@"Updating Quick Save folder…");
+    RSQOptions *directoryOnly = rsqWithFolder(_baseline,path);
+    rsqCommit(recent ? RSQLastFolder : RSQFolder,_baseline,directoryOnly,nil,(struct stat){0},^(BOOL ok) {
+        self.committing = NO;
+        self.chooseButton.enabled = self.cancelButton.enabled = YES;
+        [self refreshCommitted:rsqSettings ?: self.baseline];
+        if (!ok) {
+            self.status.textColor = NSColor.systemRedColor;
+            self.status.stringValue = rsqText(@"快速保存目录未更改。请确认位置仍可用，并检查本地目录的写入权限。",
+                @"Quick Save folder unchanged. Check that the folder still exists and is writable.");
+        } else if (!self.validationMessage.length) {
+            self.status.textColor = NSColor.secondaryLabelColor;
+            self.status.stringValue = rsqText(@"快速保存目录已更新，其他设置尚未保存。",
+                @"Quick Save folder updated. Other edits still need to be saved.");
+        }
+    });
+}
+- (void)useRecent:(id)sender {
+    if (_committing || self.window.attachedSheet || !_recentButton.enabled || _recentButton.hidden) return;
+    NSString *path = rsqAlternate(_baseline);
+    if (path && [path isEqual:_recentPath.stringValue]) [self applyFolder:path recent:YES];
+}
 - (void)choose:(id)sender {
     if (_committing || self.window.attachedSheet) return;
     NSOpenPanel *picker = rsqPicker();
     [picker beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
-        if (result != NSModalResponseOK || !picker.URL.isFileURL) return;
-        self.folder.stringValue = picker.URL.path;
-        [self changed:nil];
+        if (rsqPanel != self || result != NSModalResponseOK || !picker.URL.isFileURL || picker.URL.host.length) return;
+        [self applyFolder:picker.URL.path recent:NO];
     }];
 }
 - (void)commit:(id)sender {
@@ -1085,7 +1320,7 @@ void rsqSaveImageAs(NSData *png, NSWindow *parent, BOOL (^current)(void),
     for (NSControl *c in self.window.contentView.subviews)
         if ([c isKindOfClass:NSControl.class]) c.enabled = NO;
     _status.stringValue = @"";
-    rsqCommit(draft,^(BOOL ok) {
+    rsqCommit(RSQRules,_baseline,draft,nil,(struct stat){0},^(BOOL ok) {
         self.committing = NO;
         if (ok) { [self close]; return; }
         for (NSControl *c in self.window.contentView.subviews)
@@ -1122,13 +1357,17 @@ int rustshot_save_settings(void) {
 }
 
 #ifdef RUSTSHOT_SMOKE
+#import "../../../scripts/macos_demo/save.h"
+
 int rustshot_quick_save_language_smoke(RSUITestSwitch choose) {
     @autoreleasepool {
         RSQOptions *current = rsqSettings;
         NSInteger revision = rsqRevision;
         RSQPanel *panel = nil;
         @try {
-            panel = [[RSQPanel alloc] initWithOptions:rsqDefaults(@"/synthetic") defaultFolder:@"/other"];
+            RSQOptions *start = rsqDefaults(@"/synthetic");
+            start.recent = @"/synthetic-last";
+            panel = [[RSQPanel alloc] initWithOptions:start defaultFolder:@"/other"];
             panel.pattern.stringValue = @"草稿_Draft_{width}";
             [panel.format selectItemAtIndex:1];
             panel.quality.integerValue = 71;
@@ -1138,12 +1377,24 @@ int rustshot_quick_save_language_smoke(RSUITestSwitch choose) {
                 BOOL zh = choose(i != 1);
                 if (panel.window.visible || ![panel.window.title isEqual:(zh ? @"保存与输出" : @"Save & Output")] ||
                     ![panel.save.title isEqual:(zh ? @"保存" : @"Save")] ||
+                    ![panel.recentButton.title isEqual:(zh ? @"使用上次位置" : @"Use last folder")] ||
+                    !panel.recentButton.hidden || panel.recentPath.toolTip || panel.recentButton.toolTip ||
                     ![panel.history.title isEqual:(zh ? @"保留截图历史" : @"Keep screenshot history")]) return 1;
                 RSQOptions *draft = panel.draft;
                 if (!draft.jpeg || draft.quality != 71 || draft.history || !panel.save.enabled ||
                     ![draft.directory isEqual:@"/synthetic"] || ![draft.pattern isEqual:@"草稿_Draft_{width}"] ||
                     ![panel.sample.stringValue isEqual:@"草稿_Draft_1920.jpg"]) return 2;
             }
+            panel.history.state = NSControlStateValueOn;
+            [panel changed:nil];
+            if (panel.recentButton.hidden || !panel.recentButton.enabled ||
+                ![panel.recentPath.stringValue isEqual:start.recent] ||
+                ![panel.recentButton.toolTip isEqual:start.recent]) return 5;
+            [panel refreshCommitted:rsqWithFolder(start,start.recent)];
+            if (!panel.recentButton.hidden || panel.recentButton.toolTip ||
+                ![panel.folder.stringValue isEqual:start.recent] ||
+                ![panel.draft.pattern isEqual:@"草稿_Draft_{width}"] ||
+                !panel.draft.jpeg || panel.draft.quality != 71 || !panel.draft.history) return 6;
             [panel cancel:nil];
             return current == rsqSettings && revision == rsqRevision ? 0 : 3;
         } @catch (NSException *error) { return 4; }
@@ -1175,9 +1426,20 @@ BOOL rsqSettingsSmoke(void) {
         if (!panel.save.enabled || !reset.jpeg || reset.quality != 74 || reset.history ||
             ![reset.directory isEqual:start.directory] || ![reset.pattern isEqual:rsqDefaultPattern()]) return NO;
         panel.history.state = NSControlStateValueOn;
+        panel.pattern.stringValue = @"../unfinished";
+        [panel refreshCommitted:rsqWithFolder(start,@"/other")];
+        if (panel.save.enabled || panel.draft || ![panel.input isEqual:@"../unfinished"] ||
+            ![panel.folder.stringValue isEqual:@"/other"] || !panel.quality.enabled ||
+            panel.quality.integerValue != 74 || panel.history.state != NSControlStateValueOn) return NO;
+        panel.pattern.stringValue = @"Draft_{width}";
+        [panel changed:nil];
+        if (![panel.draft.directory isEqual:@"/other"] || ![panel.draft.pattern isEqual:@"Draft_{width}"] ||
+            !panel.draft.history || !panel.draft.jpeg || panel.draft.quality != 74) return NO;
         [panel cancel:nil];
-        return rsqSettings == current && revision == rsqRevision && !start.history && !start.jpeg &&
-            start.quality == 68 && [start.pattern isEqual:@"Test_{width}x{height}"];
+        if (rsqSettings != current || revision != rsqRevision || start.history || start.jpeg ||
+            start.quality != 68 || ![start.pattern isEqual:@"Test_{width}x{height}"]) return NO;
+        puts("Quick Save folder changes preserved unsaved drafts and recent-folder privacy");
+        return YES;
     } @finally { [panel close]; }
 }
 #endif
@@ -1358,7 +1620,7 @@ static BOOL rsqCheckFile(NSURL *url, CFStringRef type, BOOL opaque) {
 BOOL rsqSaveAsSmoke(void) {
     if (!rsqOrientationSmoke()) return NO;
     NSInteger revision = rsqRevision;
-    RSQOptions *profile = rsqMake(@"/synthetic",@"Test_{width}",YES,78,NO);
+    RSQOptions *profile = rsqMake(@"/synthetic",@"Test_{width}",YES,78,YES);
     RSQSaveAs *form = [RSQSaveAs new];
     form.profile = profile;
     form.revision = revision;
@@ -1396,6 +1658,13 @@ BOOL rsqSaveAsSmoke(void) {
     [form respond:NSModalResponseCancel];
     if (cancelled != 1 || !form.closed || form.ready || form.source || rsqRevision != revision ||
         !profile.jpeg || profile.quality != 78 || [form acceptPreview:jpg quality:57 ticket:late]) return NO;
+    RSQSaveAs *privateSave = [RSQSaveAs new];
+    privateSave.profile = rsqMake(@"/synthetic",@"Private_{width}",NO,90,NO);
+    privateSave.revision = revision;
+    privateSave.source = rsqSource(rsqFixture(NO),YES);
+    if (![privateSave accessory] || !privateSave.folderOption.enabled ||
+        privateSave.folderOption.state != NSControlStateValueOff) return NO;
+    [privateSave respond:NSModalResponseCancel];
     RSQSaveAs *alpha = [RSQSaveAs new];
     alpha.source = rsqSource(rsqFixture(YES),YES);
     if (![alpha accessory] || !alpha.prepared || alpha.format.numberOfItems != 1 ||
@@ -1495,6 +1764,97 @@ int rustshot_save_as_test(void) {
     }
 }
 
+// Use only the parent test's disposable profile. Exercise both actual writers
+// and the same merge and publication checks used by their main-queue callbacks.
+static int rsqRecentSmoke(int dir, NSString *root, NSData *png) {
+    NSString *other = [root stringByAppendingPathComponent:@"last"];
+    NSURL *url = [NSURL fileURLWithPath:[other stringByAppendingPathComponent:@"manual.png"] isDirectory:NO];
+    RSQMoment moment = {2026,9,4,15,30,22,123};
+    struct stat parent, manual, quick, none = {0};
+    RSQOptions *base = rsqMake(root,@"Quick_{width}",NO,78,YES);
+    if (mkdirat(dir,"last",0700)) return 20;
+    @try {
+        if (!rsqStore(root,base,NO) || rsqRead(dir,nil).recent || rsqAlternate(base)) return 21;
+        if (rsqTarget(url,NO,&parent) || rsqWriteAs(png,url,NO,parent,&manual)) return 22;
+        RSQOptions *first = rsqUpdate(root,root,RSQImage,base,nil,url,manual);
+        if (![rsqAlternate(first) isEqual:other] || ![rsqAlternate(rsqRead(dir,nil)) isEqual:other] ||
+            !rsqMayRemember(base,first,0)) return 23;
+        struct stat wrong = manual;
+        wrong.st_ino ^= 1;
+        if (rsqUpdate(root,root,RSQImage,first,nil,url,wrong)) return 24;
+        // An inaccessible or linked last location never falls back or changes
+        // the applied folder. The original bytes remain untouched.
+        RSQOptions *pick = rsqWithFolder(first,other);
+        if (renameat(dir,"last",dir,"held")) return 25;
+        BOOL missing = rsqUpdate(root,root,RSQLastFolder,first,pick,nil,none) == nil;
+        if (symlinkat("held",dir,"last")) return 26;
+        BOOL linked = rsqUpdate(root,root,RSQLastFolder,first,pick,nil,none) == nil;
+        if (unlinkat(dir,"last",0) || renameat(dir,"held",dir,"last") || !missing || !linked ||
+            ![rsqRead(dir,nil).directory isEqual:root] || !rsqSame(gLocal(url.path,NO),manual)) return 27;
+        // A later format edit survives the old panel's folder-only operation.
+        RSQOptions *changed = rsqMake(root,@"Live_{width}",YES,67,YES);
+        if (!rsqUpdate(root,root,RSQRules,first,changed,nil,none)) return 28;
+        RSQOptions *selected = rsqUpdate(root,root,RSQLastFolder,first,pick,nil,none);
+        if (![selected.directory isEqual:other] || rsqAlternate(selected) ||
+            !selected.jpeg || selected.quality != 67 || !selected.history ||
+            ![selected.pattern isEqual:changed.pattern] || rsqMayRemember(base,selected,0)) return 29;
+        RSQOptions *moved = rsqUpdate(root,root,RSQFolder,selected,base,nil,none);
+        if (![rsqAlternate(moved) isEqual:other] || !rsqSameRules(changed,moved)) return 30;
+        NSURL *image = rsqWrite(png,moved,NO,moment,&quick);
+        if (![image.lastPathComponent isEqual:@"Live_3.jpg"]) return 31;
+        RSQOptions *last = rsqUpdate(root,root,RSQImage,moved,nil,image,quick);
+        if (![last.recent isEqual:root] || rsqAlternate(last) || rsqAlternate(rsqRead(dir,nil)) ||
+            rsqUpdate(root,root,RSQLastFolder,first,pick,nil,none)) return 32;
+        RSQOptions *off = rsqMake(root,last.pattern,YES,67,NO);
+        RSQOptions *cleared = rsqUpdate(root,root,RSQRules,last,off,nil,none);
+        if (!cleared || cleared.history || cleared.recent || rsqRead(dir,nil).recent ||
+            rsqUpdate(root,root,RSQImage,last,nil,url,manual)) return 33;
+        RSQOptions *restored = rsqUpdate(root,root,RSQRules,cleared,changed,nil,none);
+        restored.revision = 2;
+        if (!rsqSameRules(restored,last) || restored.recent || rsqMayRemember(last,restored,2)) return 34;
+        if (rsqWithFolder(base,@"/OneDrive-test/unavailable") ||
+            rsqWithFolder(base,@"/Library/CloudStorage/placeholder")) return 35;
+        RSQOptions *spelling = rsqDefaults(@"/synthetic/Quick");
+        spelling.recent = @"/synthetic/quick/";
+        if (rsqAlternate(spelling)) return 36;
+        rsqInheritHistory(cleared,last);
+        rsqInheritHistory(restored,cleared);
+        if (rsqMayRegister(last,cleared,YES) || rsqMayRegister(last,restored,YES) ||
+            rsqMayRegister(cleared,restored,YES) || !rsqMayRegister(restored,restored,YES) ||
+            !rsqMayRegister(nil,nil,NO) || rsqMayRegister(nil,nil,YES)) return 37;
+        // New format, template, destination and a recent-only write all keep
+        // the same history permission, even after an earlier off/on cycle.
+        RSQOptions *rules = rsqMake(other,@"Later_{height}",NO,79,YES);
+        RSQOptions *renamed = rsqUpdate(root,root,RSQRules,restored,rules,nil,none);
+        rsqInheritHistory(renamed,restored);
+        RSQOptions *active = rsqUpdate(root,root,RSQImage,renamed,nil,image,quick);
+        rsqInheritHistory(active,renamed);
+        if (!rsqSameRules(active,rules) || ![rsqAlternate(active) isEqual:root] ||
+            !rsqMayRegister(restored,active,YES) || rsqMayRegister(last,active,YES)) return 38;
+        // Simulate a disconnected output disk while the profile is writable.
+        // A mixed edit still requires the folder. Revocation must not create it.
+        if (renameat(dir,"last",dir,"held")) return 39;
+        RSQOptions *mixed = rsqMake(other,@"Changed_{width}",NO,79,NO);
+        if (rsqUpdate(root,root,RSQRules,active,mixed,nil,none) ||
+            ![rsqRead(dir,nil).recent isEqual:root]) return 40;
+        RSQOptions *revoke = rsqMake(other,active.pattern,NO,79,NO);
+        RSQOptions *disabled = rsqUpdate(root,other,RSQRules,active,revoke,nil,none);
+        RSQOptions *disk = rsqRead(dir,nil);
+        struct stat absent;
+        if (!rsqSameRules(disabled,revoke) || !rsqSameRules(disk,revoke) || disk.recent ||
+            rsqUpdate(root,root,RSQRules,disabled,active,nil,none) ||
+            !fstatat(dir,"last",&absent,AT_SYMLINK_NOFOLLOW) || errno != ENOENT) return 41;
+        return 0;
+    } @finally {
+        unlinkat(dir,"Live_3.jpg",0);
+        unlinkat(dir,"last",0); // removes only a temporary symlink
+        unlinkat(dir,"last/manual.png",0);
+        unlinkat(dir,"held/manual.png",0);
+        unlinkat(dir,"last",AT_REMOVEDIR);
+        unlinkat(dir,"held",AT_REMOVEDIR);
+    }
+}
+
 int rustshot_save_settings_test(void) {
     @autoreleasepool {
         char path[] = "/private/tmp/eaclip-output-XXXXXX";
@@ -1546,8 +1906,10 @@ int rustshot_save_settings_test(void) {
             if (rsqMatchSaved(c,different,&saved)) return 17;
             if (![png writeToURL:c options:NSDataWritingAtomic error:NULL] ||
                 rsqSame(gLocal(c.path,NO),saved) || rsqMatchSaved(c,alpha,&saved)) return 18;
+            int recent = rsqRecentSmoke(dir,root,png);
+            if (recent) return recent;
             if (![[@"{}" dataUsingEncoding:NSUTF8StringEncoding] writeToURL:config options:0 error:NULL] ||
-                rsqRead(dir,root)) return 14;
+                rsqRead(dir,root) || rsqUpdate(root,root,RSQFolder,loaded,chosen,nil,(struct stat){0})) return 14;
             return 0;
         } @catch (NSException *e) { return 15; }
         @finally {

@@ -48,16 +48,18 @@ fn main() {
         fn rustshot_editor_demo() -> i32;
         fn rustshot_compare_demo() -> i32;
         fn rustshot_pins_demo() -> i32;
+        fn rustshot_save_demo() -> i32;
     }
     if std::env::var_os("EACLIP_DEMO_FRAMES").is_some() {
         rustshot::i18n::apply(rustshot::i18n::LanguageMode::Chinese);
         let editor = unsafe { rustshot_editor_demo() };
         let compare = unsafe { rustshot_compare_demo() };
         let pins = unsafe { rustshot_pins_demo() };
+        let save = unsafe { rustshot_save_demo() };
         assert_eq!(
-            (editor, compare, pins),
-            (0, 0, 0),
-            "editor, comparison and pins recording"
+            (editor, compare, pins, save),
+            (0, 0, 0, 0),
+            "editor, comparison, pins and save settings recording"
         );
         return;
     }

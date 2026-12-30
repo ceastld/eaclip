@@ -10,6 +10,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -253,6 +254,20 @@ static BOOL pinColorOperation(RSPinOperation op) {
     return op == RSGray || op == RSInvert || op == RSLighter || op == RSDarker;
 }
 
+// The separate annotation editor owns its own tool numbers. These are
+// unmodified digits on the idle image panel only.
+static const RSPinOperation pinImageKeys[] = {
+    RSRight, RSLeft, RSMirrorX, RSMirrorY, RSGray, RSInvert, RSLighter, RSDarker
+};
+static RSPinOperation pinImageKey(NSString *key) {
+    if (key.length != 1) return RSNone;
+    unichar c = [key characterAtIndex:0];
+    return c >= '1' && c <= '8' ? pinImageKeys[c-'1'] : RSNone;
+}
+static BOOL pinImageOperation(RSPinOperation op) {
+    return (op >= RSRight && op <= RSMirrorY) || pinColorOperation(op);
+}
+
 typedef NS_ENUM(NSInteger, RSTextOutput) { RSTextCopyImage, RSTextSaveImage, RSTextQuickImage };
 
 static dispatch_queue_t pinDecoder(void) {
@@ -440,6 +455,8 @@ enum { AllPinGroups = -1, MaxClosedPins = 20, MaxClosedBytes = 256 * 1024 * 1024
 @property(nonatomic) BOOL managerOpen;
 @property(nonatomic, strong) NSSegmentedControl *pages;
 @property(nonatomic, strong) NSPopUpButton *closedGroup;
+@property(nonatomic, strong) NSPopUpButton *openGroup;
+@property(nonatomic, strong) NSPanel *locationMarker;
 @property(nonatomic, strong) NSButton *clearGroupButton, *latestButton;
 @property(nonatomic, strong) NSButton *showButton, *hideButton, *restoreButton, *closeButton;
 @property(nonatomic, strong) NSPopUpButton *arrangement;
@@ -565,6 +582,7 @@ static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
 - (void)zoomBy:(CGFloat)ratio;
 - (void)toggleCompact:(id)sender;
 - (void)toggleLock:(id)sender;
+- (void)setPinThrough:(BOOL)through revealManager:(BOOL)reveal;
 - (void)resetZoom:(id)sender;
 - (void)saveCopy:(id)sender;
 - (void)quickSave:(id)sender;
@@ -1192,6 +1210,16 @@ static NSDictionary *textStyle(CGFloat size) {
         NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
     if (pin.keyWindow && !keys && !pin.finishingPin) {
         if (event.keyCode == 53) { if (!event.isARepeat) [self cancelOperation:self]; return; }
+        RSPinOperation imageKey = pinImageKey(event.charactersIgnoringModifiers);
+        if (imageKey && pin.picture) {
+            if (!event.isARepeat && pin.png && !self.tool && !self.find && !self.readingRequest &&
+                !pin.locked && !pin.working && !pin.redacting && !pin.scan && !pin.attachedSheet &&
+                pin.visible && !pin.ignoresMouseEvents && !shelf().confirming &&
+                !shelf().recent.terminating && !shelf().recent.restoring &&
+                [shelf().pins containsObject:pin])
+                [pin transform:imageKey crop:CGRectZero];
+            return;
+        }
         if (!self.tool && !pin.working && !shelf().confirming) {
             if (event.keyCode == 48) { if (!event.isARepeat) [pin toggleCompact:self]; return; }
             if ([event.charactersIgnoringModifiers.lowercaseString isEqual:@"l"]) {
@@ -2024,15 +2052,18 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     [shelf() refresh];
 }
 - (void)togglePassThrough:(id)sender {
+    [self setPinThrough:!self.ignoresMouseEvents revealManager:YES];
+}
+- (void)setPinThrough:(BOOL)through revealManager:(BOOL)reveal {
     if (self.input) return;
     ++self.contentEpoch;
     [(RSPinCanvas *)self.contentView selectTool:RSNone];
-    self.ignoresMouseEvents = !self.ignoresMouseEvents;
+    self.ignoresMouseEvents = through;
     ((RSPinCanvas *)self.contentView).hovering = NO;
     self.contentView.needsDisplay = YES;
     // An ignored panel cannot receive another right click. Always leave a
     // reachable recovery button, even if the app menu isn't installed.
-    if (self.ignoresMouseEvents) [shelf() showOpenPins];
+    if (through && reveal) [shelf() showOpenPins];
     [shelf() refresh];
 }
 - (void)changeOpacity:(NSMenuItem *)item {
@@ -2486,7 +2517,9 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     if (self.working || shelf().confirming || !self.picture) return;
     RSPinCanvas *canvas = (RSPinCanvas *)self.contentView;
     BOOL marking = pinMarkOperation(op);
-    BOOL adjustment = pinColorOperation(op) || op == RSHighlightHits || marking;
+    BOOL adjustment = pinImageOperation(op) || op == RSHighlightHits || marking;
+    if (pinImageOperation(op) && (self.scan || canvas.find || canvas.readingRequest ||
+                                  shelf().recent.restoring)) return;
     if (adjustment && (self.locked || self.finishingPin || self.redacting || self.input ||
         self.ignoresMouseEvents || !self.visible || self.attachedSheet || shelf().recent.terminating ||
         ![shelf().pins containsObject:self] || canvas.reading.reviewing ||
@@ -2574,7 +2607,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
 }
 - (void)operate:(NSMenuItem *)item {
     if (self.working || pinMarkOperation(item.tag)) return;
-    if (pinColorOperation(item.tag) && ![item.representedObject isEqual:@(self.contentEpoch)]) return;
+    if (pinImageOperation(item.tag) && ![item.representedObject isEqual:@(self.contentEpoch)]) return;
     if (item.tag == RSPick || item.tag == RSCrop)
         [(RSPinCanvas *)self.contentView selectTool:item.tag];
     else if (item.tag == RSUndo || item.tag == RSRedo) {
@@ -2642,24 +2675,24 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
         pick.enabled = !self.working;
         NSMenuItem *transform = menuAction(menu, label(@"旋转与翻转", @"Rotate and Flip"), nil, NULL);
         NSMenu *tools = [[NSMenu alloc] initWithTitle:transform.title];
-        menuAction(tools, label(@"向右旋转 90°", @"Rotate Right 90°"), self, @selector(operate:)).tag = RSRight;
-        menuAction(tools, label(@"向左旋转 90°", @"Rotate Left 90°"), self, @selector(operate:)).tag = RSLeft;
-        menuAction(tools, label(@"水平翻转", @"Flip Horizontally"), self, @selector(operate:)).tag = RSMirrorX;
-        menuAction(tools, label(@"垂直翻转", @"Flip Vertically"), self, @selector(operate:)).tag = RSMirrorY;
+        tools.autoenablesItems = NO;
         transform.submenu = tools;
-        transform.enabled = !self.working && !self.locked;
         NSMenuItem *adjust = menuAction(menu,label(@"图像调整",@"Image Adjustments"),nil,NULL);
         NSMenu *colors = [[NSMenu alloc] initWithTitle:adjust.title];
         colors.autoenablesItems = NO;
-        NSArray *names = @[label(@"灰度",@"Grayscale"),label(@"反色",@"Invert Colors"),
+        NSArray *names = @[label(@"向右旋转 90°", @"Rotate Right 90°"), label(@"向左旋转 90°", @"Rotate Left 90°"),
+            label(@"水平翻转", @"Flip Horizontally"),label(@"垂直翻转", @"Flip Vertically"),
+            label(@"灰度",@"Grayscale"),label(@"反色",@"Invert Colors"),
             label(@"亮度 +10%",@"Brightness +10%"),label(@"亮度 −10%",@"Brightness −10%")];
         for (NSUInteger i=0; i<names.count; ++i) {
-            NSMenuItem *action = menuAction(colors,names[i],self,@selector(operate:));
-            action.tag = RSGray+i;
+            NSString *title = [NSString stringWithFormat:@"%@    %lu", names[i], (unsigned long)i+1];
+            NSMenuItem *action = menuAction(i < 4 ? tools : colors,title,self,@selector(operate:));
+            action.tag = pinImageKeys[i];
             action.representedObject = @(self.contentEpoch);
         }
         adjust.submenu = colors;
-        adjust.enabled = !self.working && !self.locked && !self.redacting && canvas.tool == RSNone;
+        transform.enabled = adjust.enabled = !self.working && !self.locked && !self.redacting &&
+            !self.scan && !canvas.find && canvas.tool == RSNone;
     } else {
         menuAction(menu, label(@"编辑文字…  空格", @"Edit Text…  Space"), self, @selector(editText:)).enabled = !self.working && !self.locked;
     }
@@ -2747,6 +2780,8 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     return [preview stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
 }
 
+#import "macos_pin_manager.h"
+
 @implementation RSPinShelf
 - (BOOL)canReplace:(RSPinPanel *)pin cost:(NSUInteger)cost {
     return cost <= pinAvailable(self,pin);
@@ -2786,11 +2821,13 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     return self;
 }
 - (void)terminating:(NSNotification *)event {
+    pinEndLocation(self);
     ++self.generation;
     [self.recent terminate];
     for (RSPinPanel *pin in self.pins.copy) [(RSPinCanvas *)pin.contentView discardDirect];
 }
 - (void)screensChanged:(NSNotification *)event {
+    pinEndLocation(self);
     for (RSPinPanel *pin in self.pins.copy) {
         NSRect frame = pin.frame;
         [pin placeAt:NSMakePoint(NSMidX(frame), NSMidY(frame))
@@ -2835,6 +2872,10 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     [root addSubview:self.list];
     self.arrangement = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(10, 4, 117, 30) pullsDown:YES];
     [root addSubview:self.arrangement];
+    self.openGroup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(132, 4, 136, 30) pullsDown:NO];
+    self.openGroup.target = self;
+    self.openGroup.action = @selector(changePage:);
+    [root addSubview:self.openGroup];
     self.message = caption(root, NSMakeRect(136, 10, 434, 18), @"", 12);
     self.message.textColor = NSColor.secondaryLabelColor;
     [self updateManagerLanguage];
@@ -2856,14 +2897,14 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     [self.pages setLabel:[NSString stringWithFormat:label(@"最近关闭 (%lu)", @"Recently Closed (%lu)"),
         (unsigned long)self.recent.count] forSegment:1];
     self.showButton.hidden = self.hideButton.hidden = self.restoreButton.hidden = self.closeButton.hidden = closed;
-    self.arrangement.hidden = closed;
+    self.arrangement.hidden = self.openGroup.hidden = closed;
     self.closedGroup.hidden = self.clearGroupButton.hidden = self.latestButton.hidden = !closed;
-    self.message.frame = closed ? NSMakeRect(16,10,548,18) : NSMakeRect(136,10,434,18);
+    self.message.frame = closed ? NSMakeRect(16,10,548,18) : NSMakeRect(276,10,294,18);
     NSString *hint = closed
         ? label(@"仅本次运行保留，最多 20 条、256 MiB。关闭全部或退出时清空。",
                 @"Session only · up to 20 pins / 256 MiB. Cleared on Close All or quit.")
-        : label(@"右键贴图可编辑或分组。平铺保留已锁定贴图的位置。",
-                @"Right-click to edit or group. Tiling leaves locked pins in place.");
+        : label(@"点「⋯」定位、锁定、切换穿透或分组。",
+                @"Use ⋯ to locate, lock, group or click through.");
     if (!self.managerHint || [self.message.stringValue isEqual:self.managerHint]) {
         self.message.stringValue = hint;
         self.message.toolTip = hint;
@@ -2877,11 +2918,16 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     self.hideButton.title = label(@"隐藏全部", @"Hide All");
     self.restoreButton.title = label(@"恢复可操作", @"Unlock and Restore");
     self.closeButton.title = label(@"关闭全部…", @"Close All…");
-    NSInteger groupIndex = self.closedGroup.indexOfSelectedItem;
-    [self.closedGroup removeAllItems];
-    [self.closedGroup addItemWithTitle:label(@"所有分组", @"All Groups")];
-    for (NSInteger group = 0; group <= 3; ++group) [self.closedGroup addItemWithTitle:groupTitle(group)];
-    [self.closedGroup selectItemAtIndex:MAX(0, groupIndex)];
+    for (NSPopUpButton *filter in @[self.openGroup,self.closedGroup]) {
+        NSInteger groupIndex = filter.indexOfSelectedItem;
+        [filter removeAllItems];
+        [filter addItemWithTitle:label(@"所有分组", @"All Groups")];
+        for (NSInteger group = 0; group <= 3; ++group) [filter addItemWithTitle:groupTitle(group)];
+        [filter selectItemAtIndex:MAX(0, groupIndex)];
+    }
+    self.openGroup.toolTip = self.openGroup.accessibilityLabel =
+        label(@"筛选当前贴图。上方的全部操作仍作用于所有分组。",
+              @"Filter open pins. The buttons above still apply to all groups.");
     self.latestButton.title = label(@"恢复最新一条", @"Reopen Latest");
     NSPopUpButton *arrange = self.arrangement;
     [arrange removeAllItems];
@@ -2902,11 +2948,13 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     [self updateManagerPage];
 }
 - (void)changePage:(id)sender {
+    pinEndLocation(self);
     self.managerHint = nil;
     [self renderList];
     [self.list.documentView scrollPoint:NSZeroPoint];
 }
 - (void)windowWillClose:(NSNotification *)note {
+    pinEndLocation(self);
     if (note.object == self.manager) self.managerOpen = NO;
     NSView *doc = self.list.documentView;
     for (NSView *child in doc.subviews.copy) [child removeFromSuperview];
@@ -2919,16 +2967,22 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
         renderClosedPins(self, doc, self.closedGroup.indexOfSelectedItem - 1);
         return;
     }
-    doc.frame = NSMakeRect(0, 0, 558, MAX(305, 62 * self.pins.count));
-    if (!self.pins.count) {
+    NSInteger filter = pinOpenGroup(self);
+    NSMutableArray<RSPinPanel *> *shown = [NSMutableArray array];
+    for (RSPinPanel *pin in self.pins.reverseObjectEnumerator) {
+        if (filter == AllPinGroups || filter == pin.pinGroup) [shown addObject:pin];
+    }
+    doc.frame = NSMakeRect(0, 0, 558, MAX(305, 62 * shown.count));
+    if (!shown.count) {
         NSTextField *empty = caption(doc, NSMakeRect(15, 134, 530, 24),
             self.pending ? label(@"正在处理图片…", @"Preparing image…")
-                         : label(@"暂无贴图", @"No pins yet"), 15);
+                         : filter == AllPinGroups ? label(@"暂无贴图", @"No pins yet")
+                         : label(@"该分组暂无贴图", @"No open pins in this group"), 15);
         empty.alignment = NSTextAlignmentCenter;
         empty.textColor = NSColor.secondaryLabelColor;
     }
     CGFloat y = 0;
-    for (RSPinPanel *pin in self.pins.reverseObjectEnumerator) {
+    for (RSPinPanel *pin in shown) {
         BOOL privateReview = pin.privacy.current || pin.redacting ||
             ((RSPinCanvas *)pin.contentView).reading.reviewing;
         BOOL showImage = NO;
@@ -2945,7 +2999,7 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
         } else {
             caption(doc, NSMakeRect(22, y + 14, 38, 32), @"Aa", 21).textColor = NSColor.secondaryLabelColor;
         }
-        pin.managerTitle = caption(doc, NSMakeRect(74, y + 12, 188, 19), title, 13);
+        pin.managerTitle = caption(doc, NSMakeRect(74, y + 12, 150, 19), title, 13);
         NSMutableArray<NSString *> *status = [NSMutableArray array];
         if (pin.pinGroup) [status addObject:groupTitle(pin.pinGroup)];
         if (pin.input) [status addObject:label(@"编辑中", @"Editing")];
@@ -2954,12 +3008,23 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
         if (pin.ignoresMouseEvents) [status addObject:label(@"穿透", @"Click-through")];
         if (pin.locked) [status addObject:label(@"已锁定", @"Locked")];
         [status addObject:[NSString stringWithFormat:label(@"不透明度 %.0f%%", @"Opacity %.0f%%"), pin.alphaValue * 100]];
-        caption(doc, NSMakeRect(74, y + 32, 188, 18), [status componentsJoinedByString:@" · "], 11)
-            .textColor = NSColor.secondaryLabelColor;
-        button(doc, NSMakeRect(266, y + 16, 68, 30), pin.visible ? label(@"隐藏", @"Hide") : label(@"显示", @"Show"),
+        NSTextField *details = caption(doc, NSMakeRect(74, y + 32, 150, 18),
+                                       [status componentsJoinedByString:@" · "], 11);
+        details.textColor = NSColor.secondaryLabelColor;
+        details.toolTip = details.stringValue;
+        button(doc, NSMakeRect(228, y + 16, 62, 30), pin.visible ? label(@"隐藏", @"Hide") : label(@"显示", @"Show"),
                pin, @selector(toggleVisible:));
-        button(doc, NSMakeRect(334, y + 16, 74, 30), label(@"恢复", @"Restore"), pin, @selector(recover:));
-        button(doc, NSMakeRect(410, y + 16, 72, 30), label(@"复制", @"Copy"), pin, @selector(copyContent:));
+        button(doc, NSMakeRect(290, y + 16, 76, 30), label(@"恢复", @"Restore"), pin, @selector(recover:));
+        button(doc, NSMakeRect(366, y + 16, 64, 30), label(@"复制", @"Copy"), pin, @selector(copyContent:));
+        RSPinRowButton *more = [[RSPinRowButton alloc] initWithFrame:NSMakeRect(430, y + 16, 52, 30)];
+        more.owner = self;
+        more.pin = pin;
+        more.bezelStyle = NSBezelStyleRounded;
+        more.title = @"⋯";
+        more.toolTip = more.accessibilityLabel = label(@"定位、锁定、穿透与分组", @"Locate, lock, click through and group");
+        more.target = more;
+        more.action = @selector(openPinCommands:);
+        [doc addSubview:more];
         button(doc, NSMakeRect(482, y + 16, 72, 30), label(@"关闭", @"Close"), pin, @selector(closePin:));
         NSBox *rule = [[NSBox alloc] initWithFrame:NSMakeRect(17, y + 60, 534, 1)];
         rule.boxType = NSBoxSeparator;
@@ -2968,6 +3033,7 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     }
 }
 - (void)refresh {
+    pinEndLocation(self);
     if (!self.manager.visible || self.refreshing) return;
     self.refreshing = YES;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -2984,6 +3050,7 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
 }
 - (void)showOpenPins {
     self.pages.selectedSegment = 0;
+    [self.openGroup selectItemAtIndex:0];
     self.managerHint = nil;
     [self showManager:nil];
     [self.list.documentView scrollPoint:NSZeroPoint];
@@ -2992,6 +3059,7 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     [self showManager:nil];
     self.message.textColor = NSColor.systemRedColor;
     self.message.stringValue = message;
+    self.message.toolTip = message;
 }
 - (void)hideAll:(id)sender {
     self.hiddenThrough = self.latestTicket;
@@ -3438,18 +3506,21 @@ int rustshot_macos_pin_command(int command) {
 
 typedef void (*PinMenuReply)(void *, uint64_t);
 bool rustshot_macos_pin_menu(uint64_t actions, uint64_t submenu, const uint8_t *target, size_t targetLen,
+                            const uint8_t *site, size_t siteLen,
                             void *context, PinMenuReply reply) {
     if (![NSThread isMainThread] || !reply) return false;
     @autoreleasepool {
         NSString *name = target && targetLen && targetLen <= 1024
             ? [[NSString alloc] initWithBytes:target length:targetLen encoding:NSUTF8StringEncoding] : nil;
+        NSString *domain = site && siteLen && siteLen <= 260
+            ? [[NSString alloc] initWithBytes:site length:siteLen encoding:NSASCIIStringEncoding] : nil;
         NSPoint point = NSEvent.mouseLocation;
         dispatch_async(dispatch_get_main_queue(), ^{
             uint64_t selection = 0;
             @try {
                 RSPinChoice *choice = [RSPinChoice new];
                 NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
-                // Only action flags and an optional app name cross the boundary.
+                // Only display names and action flags cross this boundary.
                 NSMenu *tools = [[NSMenu alloc] initWithTitle:label(@"图片工具", @"Image Tools")];
                 void (^add)(uint64_t, NSString *, NSString *) = ^(uint64_t tag, NSString *zh, NSString *en) {
                     if (actions & tag)
@@ -3464,6 +3535,10 @@ bool rustshot_macos_pin_menu(uint64_t actions, uint64_t submenu, const uint8_t *
                         [NSString stringWithFormat:@"Paste Plain Text to %@  ⇧⌘↩",name]);
                     add(1ull << 32, [NSString stringWithFormat:@"逆序粘贴到 %@",name],
                         [NSString stringWithFormat:@"Paste in Reverse Order to %@",name]);
+                }
+                if (domain.length) {
+                    add(1ull << 41, [NSString stringWithFormat:@"打开网址  %@",domain],
+                        [NSString stringWithFormat:@"Open URL  %@",domain]);
                 }
                 add(536870912, @"文本操作…", @"Text Actions…");
                 add(16, @"按选择顺序倒序复制", @"Copy in Reverse Selection Order");
@@ -3906,6 +3981,7 @@ int rustshot_pin_disable_smoke(bool (*idle)(void)) {
 @property(copy) NSString *copiedText;
 @property BOOL simulatedVisible;
 @property NSUInteger moves;
+@property RSPinOperation lastTransform;
 @end
 @implementation RSPinKeyFixture
 - (BOOL)isKeyWindow { return YES; }
@@ -3913,6 +3989,10 @@ int rustshot_pin_disable_smoke(bool (*idle)(void)) {
 - (void)performWindowDragWithEvent:(NSEvent *)event { self.moves++; }
 - (NSRect)editorBounds { return NSMakeRect(0,0,1000,700); }
 - (BOOL)isVisible { return self.simulatedVisible || [super isVisible]; }
+- (void)transform:(RSPinOperation)op crop:(CGRect)crop {
+    self.lastTransform = op;
+    [super transform:op crop:crop];
+}
 - (void)refit {
     [self setFrame:pinFrame(self.natural,self.zoom,NSMakePoint(500,350),
         NSMakeRect(0,0,1000,700),self.compact) display:NO];
@@ -3928,6 +4008,146 @@ int rustshot_pin_disable_smoke(bool (*idle)(void)) {
 - (void)quickTextImage:(id)sender { self.result = 8; }
 - (void)moveHistory:(RSPinOperation)op { self.result = op == RSUndo ? 9 : op == RSRedo ? 10 : -1; }
 @end
+
+static RSPinRowButton *pinFixtureRow(RSPinShelf *owner) {
+    NSView *doc = owner.list.documentView;
+    for (NSView *child in doc.subviews)
+        if ([child isKindOfClass:RSPinRowButton.class]) return (RSPinRowButton *)child;
+    return nil;
+}
+
+// Drive the same controls and responder as the desktop. No real manager,
+// outline or pin is ordered front. The input is a fresh synthetic raster.
+static int pinManagerSmoke(void) {
+    RSPinShelf *previous = pinShelf;
+    RSPinShelf *owner = pinShelf = [RSPinShelf new];
+    RSPinKeyFixture *pin = nil;
+    NSUInteger pending = pendingPinEdits;
+    @try {
+        [owner makeManager];
+        owner.managerOpen = YES;
+        pin = [[RSPinKeyFixture alloc] initWithContentRect:NSMakeRect(20,20,300,160)
+            styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
+            backing:NSBackingStoreBuffered defer:NO];
+        pin.releasedWhenClosed = NO;
+        RSPinCanvas *view = [[RSPinCanvas alloc] initWithFrame:pin.contentView.bounds];
+        pin.contentView = view;
+        [pin setPlainText:@"Synthetic pin"];
+        pin.simulatedVisible = YES;
+        pin.zoom = .7;
+        pin.alphaValue = .65;
+        pin.locked = pin.compact = pin.ignoresMouseEvents = YES;
+        pin.pinGroup = 1;
+        [owner.pins addObject:pin];
+        NSRect original = pin.frame;
+        [owner.openGroup selectItemAtIndex:2];
+        [owner.closedGroup selectItemAtIndex:4];
+        [owner changePage:nil];
+        RSPinRowButton *row = pinFixtureRow(owner);
+        if (!row || row.pin != pin || owner.openGroup.hidden || !owner.closedGroup.hidden ||
+            owner.manager.visible || !NSContainsRect(owner.manager.contentView.bounds,owner.openGroup.frame) ||
+            NSIntersectsRect(owner.openGroup.frame,owner.message.frame)) return 501;
+        NSMenu *menu = row.commands;
+        NSMenuItem *through = [menu itemWithTag:RSPinRowThrough];
+        if (!through.enabled || through.state != NSControlStateValueOn ||
+            [menu itemWithTag:RSPinRowLock].state != NSControlStateValueOn ||
+            [menu itemWithTag:RSPinRowGroup+1].enabled) return 502;
+        [row applyPinCommand:through];
+        [row applyPinCommand:through];
+        if (pin.ignoresMouseEvents || !pin.locked || pinOpenGroup(owner) != 1 || owner.manager.visible)
+            return 503;
+        [row applyPinCommand:[row.commands itemWithTag:RSPinRowLock]];
+        if (pin.locked || !pin.compact || !NSEqualRects(pin.frame,original) ||
+            fabs(pin.alphaValue-.65) > .01 || pin.zoom != .7) return 504;
+        [row applyPinCommand:[row.commands itemWithTag:RSPinRowLocate]];
+        if (!owner.locationMarker || owner.locationMarker.visible || !owner.locationMarker.ignoresMouseEvents ||
+            !NSEqualRects(pin.frame,original) || !pin.compact || pin.zoom != .7) return 505;
+        pinEndLocation(owner);
+        NSRect work = NSMakeRect(-900,-400,900,600);
+        if (!NSEqualRects(pinLocationFrame(NSMakeRect(-960,-430,260,100),work),NSMakeRect(-900,-400,200,70)) ||
+            !NSIsEmptyRect(pinLocationFrame(NSMakeRect(400,200,300,300),work)) ||
+            !NSIsEmptyRect(pinLocationFrame(NSMakeRect(-904,-390,5,80),work))) return 506;
+        NSMenuItem *stale = [row.commands itemWithTag:RSPinRowLock];
+        ++pin.contentEpoch;
+        [row applyPinCommand:stale];
+        if (pin.locked) return 507;
+        pin.working = YES;
+        if ([row.commands itemWithTag:RSPinRowThrough].enabled ||
+            [row.commands itemWithTag:RSPinRowGroup+2].enabled) return 508;
+        pin.working = NO;
+        stale = [row.commands itemWithTag:RSPinRowLocate];
+        pin.history = pinProtectHistory(nil);
+        [row applyPinCommand:stale];
+        if (owner.locationMarker || [row.commands itemWithTag:RSPinRowLocate].enabled) return 509;
+        pin.history = nil;
+        pin.simulatedVisible = NO;
+        if ([row.commands itemWithTag:RSPinRowLocate].enabled) return 510;
+        [row applyPinCommand:[row.commands itemWithTag:RSPinRowGroup+2]];
+        if (pin.pinGroup != 2 || pin.visible || !pin.compact || pin.zoom != .7) return 511;
+        [owner renderList];
+        if (pinFixtureRow(owner)) return 512;
+        [owner.openGroup selectItemAtIndex:3];
+        [owner changePage:nil];
+        row = pinFixtureRow(owner);
+        if (!row || [pin.managerTitle.stringValue containsString:@"Synthetic"]) return 513;
+        stale = [row.commands itemWithTag:RSPinRowThrough];
+        owner.pages.selectedSegment = 1;
+        [owner changePage:nil];
+        [owner updateManagerLanguage];
+        if (owner.closedGroup.indexOfSelectedItem != 4 || !owner.openGroup.hidden ||
+            owner.closedGroup.hidden || pinOpenGroup(owner) != 2) return 514;
+        owner.pages.selectedSegment = 0;
+        [owner changePage:nil];
+        [row applyPinCommand:stale];
+        if (pin.ignoresMouseEvents || !pinFixtureRow(owner)) return 515;
+        pin.simulatedVisible = YES;
+        pin.compact = NO;
+        pin.text = nil;
+        CGContextRef ctx = pinBitmap(200,100,NULL);
+        if (!ctx) return 516;
+        CGContextSetRGBFillColor(ctx,1,.5,0,1);
+        CGContextFillRect(ctx,CGRectMake(0,0,200,100));
+        id pixels = CFBridgingRelease(CGBitmapContextCreateImage(ctx));
+        CGContextRelease(ctx);
+        if (!pixels) return 517;
+        pin.natural = NSMakeSize(200,100);
+        pin.picture = [[NSImage alloc] initWithCGImage:(__bridge CGImageRef)pixels size:pin.natural];
+        pin.png = pngData((__bridge CGImageRef)pixels);
+        pin.cost = pinReplacementCost((__bridge CGImageRef)pixels,pin.png.length);
+        if (!pin.png) return 518;
+        void (^digit)(NSUInteger,BOOL) = ^(NSUInteger n,BOOL repeated) {
+            NSString *text = @(n).stringValue;
+            [view keyDown:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                modifierFlags:0 timestamp:0 windowNumber:0 context:nil characters:text
+                charactersIgnoringModifiers:text isARepeat:repeated keyCode:18]];
+        };
+        pin.locked = YES;
+        digit(1,NO);
+        pin.locked = NO;
+        digit(3,YES);
+        [view selectTool:RSCrop];
+        digit(4,NO);
+        [view selectTool:RSNone];
+        if (pin.lastTransform || pinImageKey(@"0") || pinImageKey(@"９") || pinImageKey(@"10")) return 519;
+        RSPinOperation expected[] = {RSRight,RSLeft,RSMirrorX,RSMirrorY,RSGray,RSInvert,RSLighter,RSDarker};
+        for (NSUInteger i=0; i<8; ++i) {
+            digit(i+1,NO);
+            if (pin.lastTransform != expected[i] || pin.working || pendingPinEdits != pending ||
+                pin.picture.size.width != (i == 0 ? 100 : 200)) return 520+(int)i;
+        }
+        if (owner.manager.visible || !pin.history.past.count || owner.pending) return 528;
+        puts("Open pin controls, group filters, location and image shortcuts passed.");
+        return 0;
+    } @finally {
+        pinEndLocation(owner);
+        owner.managerOpen = NO;
+        [owner.pins removeAllObjects];
+        [owner.manager close];
+        pin.simulatedVisible = NO;
+        [pin close];
+        pinShelf = previous;
+    }
+}
 
 static int pinClosedPageSmoke(RSPinShelf *owner, RSPinKeyFixture *pin) {
     RSClosedPins *recent = owner.recent;
@@ -4560,6 +4780,8 @@ int rustshot_pin_shortcuts_smoke(void) {
             if (direct) return direct;
             int resume = pinResumeSmoke();
             if (resume) return resume;
+            int management = pinManagerSmoke();
+            if (management) return management;
             RSPinKeyFixture *pin = [[RSPinKeyFixture alloc] initWithContentRect:NSMakeRect(0,0,400,200)
                 styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
                 backing:NSBackingStoreBuffered defer:NO];

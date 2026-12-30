@@ -92,6 +92,8 @@ unsafe extern "C" {
         submenu: u64,
         target: *const u8,
         target_len: usize,
+        site: *const u8,
+        site_len: usize,
         context: *mut std::ffi::c_void,
         reply: extern "C" fn(*mut std::ffi::c_void, u64),
     ) -> bool;
@@ -397,6 +399,7 @@ pub enum ItemAction {
     ImageMenuSettings = 1 << 38,
     SendToDevice = 1 << 39,
     Table = 1 << 40,
+    OpenUrl = 1 << 41,
 }
 
 fn menu_mask(actions: &[ItemAction]) -> u64 {
@@ -447,6 +450,30 @@ pub fn item_menu_with_target<F>(
 ) where
     F: FnOnce(Option<ItemAction>) + Send + 'static,
 {
+    item_menu_with_site(actions, submenu, target, None, on_select);
+}
+
+fn menu_site(site: Option<&str>) -> Option<&str> {
+    site.filter(|text| {
+        !text.is_empty()
+            && text.len() <= 260
+            && text
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b".-_[]:".contains(&c))
+    })
+}
+
+/// Only the normalized domain and port are for display. Menu replies are
+/// action tags and never supply the host with an address to open.
+pub fn item_menu_with_site<F>(
+    actions: &[ItemAction],
+    submenu: &[ItemAction],
+    target: Option<&str>,
+    site: Option<&str>,
+    on_select: F,
+) where
+    F: FnOnce(Option<ItemAction>) + Send + 'static,
+{
     extern "C" fn complete<F: FnOnce(Option<ItemAction>)>(
         context: *mut std::ffi::c_void,
         tag: u64,
@@ -456,8 +483,13 @@ pub fn item_menu_with_target<F>(
         let action = menu_choice(&choices, tag);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(action)));
     }
-    let mask = menu_mask(actions);
-    let context = Box::into_raw(Box::new((actions.to_vec(), on_select))).cast();
+    let site = menu_site(site).unwrap_or_default();
+    let mut choices = actions.to_vec();
+    if site.is_empty() {
+        choices.retain(|a| *a != ItemAction::OpenUrl);
+    }
+    let mask = menu_mask(&choices);
+    let context = Box::into_raw(Box::new((choices, on_select))).cast();
     let tools = menu_mask(submenu);
     let target = target.unwrap_or_default();
     if !unsafe {
@@ -466,6 +498,8 @@ pub fn item_menu_with_target<F>(
             mask & tools,
             target.as_ptr(),
             target.len(),
+            site.as_ptr(),
+            site.len(),
             context,
             complete::<F>,
         )
@@ -496,6 +530,37 @@ mod tests {
             assert_eq!(scan(p, usize::MAX, ctx, Some(mark)), 3);
         }
         assert!(!called);
+    }
+
+    #[test]
+    fn macos_url_history_menu_displays_only_the_site_and_accepts_one_tag() {
+        for site in [
+            "example.invalid",
+            "127.0.0.1:8123",
+            "[::1]",
+            "xn--fsqu00a.invalid",
+        ] {
+            assert_eq!(menu_site(Some(site)), Some(site));
+        }
+        for bad in [
+            "",
+            "test.invalid/path",
+            "name@host",
+            "a\nb",
+            "host?secret",
+            "a#id",
+            "a b",
+            &"x".repeat(261),
+        ] {
+            assert_eq!(menu_site(Some(bad)), None);
+        }
+        use ItemAction::*;
+        let actions = [Copy, OpenUrl, PasteTo];
+        let tag = 1u64 << 41;
+        assert_eq!(menu_choice(&actions, tag), Some(OpenUrl));
+        assert_eq!(menu_choice(&actions, tag | 1), None);
+        assert_eq!(menu_choice(&[Copy], tag), None);
+        assert_ne!(menu_mask(&actions) & tag, 0);
     }
 
     #[test]

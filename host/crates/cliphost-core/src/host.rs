@@ -88,7 +88,7 @@ pub use macos_history_share::MacHistoryShare;
 #[path = "macos_hover_link.rs"]
 mod macos_hover_link;
 #[cfg(target_os = "macos")]
-pub use macos_hover_link::MacHoverLink;
+pub use macos_hover_link::{MacHoverLink, MacMenuUrl};
 #[cfg(any(windows, target_os = "macos", test))]
 #[path = "favorite_transfer.rs"]
 mod favorite_transfer;
@@ -404,6 +404,8 @@ struct HostInner {
     macos_list_generation: u64,
     #[cfg(any(target_os = "macos", test))]
     macos_notices: macos_copy_notice::Center,
+    #[cfg(any(target_os = "macos", test))]
+    macos_mask_epoch: u64,
     window_visible: bool,
     text_actions: Vec<Value>,
     panel_layout: Value,
@@ -522,6 +524,17 @@ struct HostInner {
     cleanup_busy: bool,
     /// C# `_pendingBulkCleanupAcknowledged` — settings confirmed a MaxItemSize prune this session.
     pending_bulk_cleanup_acknowledged: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl HostInner {
+    fn macos_config_changing(&mut self, next: &ClipConfigDto) {
+        // A change back to the original mask must not revive a pending link.
+        if self.config.mask_sensitive_text != next.mask_sensitive_text {
+            self.macos_mask_epoch = self.macos_mask_epoch.wrapping_add(1);
+        }
+        self.macos_notices.config_changed(&self.config, next);
+    }
 }
 
 struct CollectDraftEntry {
@@ -1644,6 +1657,8 @@ impl HostState {
                 macos_list_generation: 0,
                 #[cfg(any(target_os = "macos", test))]
                 macos_notices: Default::default(),
+                #[cfg(any(target_os = "macos", test))]
+                macos_mask_epoch: 0,
                 window_visible: !background,
                 text_actions,
                 panel_layout: json!({ "pages": [] }),
@@ -4051,7 +4066,7 @@ impl HostState {
                 inner.vv_tab_generation = inner.vv_tab_generation.wrapping_add(1);
             }
             #[cfg(any(target_os = "macos", test))]
-            inner.macos_notices.config_changed(&inner.config, &cfg);
+            inner.macos_config_changing(&cfg);
             inner.config = cfg.clone();
             if let Some(global) = global { inner.extras.global = global; }
         }
@@ -5396,7 +5411,7 @@ impl HostState {
                     cfg.clip_monitor_on = inner.config.clip_monitor_on;
                     let event = serde_json::to_value(&cfg).map_err(|e| e.to_string())?;
                     #[cfg(any(target_os = "macos", test))]
-                    inner.macos_notices.config_changed(&inner.config, &cfg);
+                    inner.macos_config_changing(&cfg);
                     inner.config = cfg;
                     inner.extras.global = extras.global;
                     event
