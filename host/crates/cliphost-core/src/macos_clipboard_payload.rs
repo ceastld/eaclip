@@ -12,7 +12,7 @@ const MAX_PATH_BYTES: usize = 1024 * 1024;
 
 #[derive(Default)]
 pub(in crate::clipboard) struct Payload {
-    pub(super) apps: Vec<String>,
+    pub(in crate::clipboard) apps: Vec<String>,
     pub(super) blacklist: String,
     snapshot: ClipboardSnapshot,
     rtf: Option<Vec<u8>>,

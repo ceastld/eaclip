@@ -185,6 +185,9 @@ impl LanManagementPage {
             self.sync_content_choice("imageEnabled", tr("图片", "Images"), t, window, cx);
         let detail = if !self.device_sync.is_object() {
             tr("正在读取…", "Loading…")
+        } else if cfg!(target_os = "macos") {
+            tr("本次记录期间与配对设备双向同步新复制的内容",
+               "Share new copies both ways with paired devices during this session")
         } else {
             tr(
                 "手动配对的设备默认参与同步",

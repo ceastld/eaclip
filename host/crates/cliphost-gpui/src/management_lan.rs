@@ -430,7 +430,7 @@ impl Action {
     fn execute(&self, host: &HostState) -> Result<Value, String> {
         match self {
             Self::Config(params) => host.lan_config_update(params),
-            Self::DeviceSync(params) => host.device_sync_config_update(params),
+            Self::DeviceSync(params) => host.device_sync_interactive_update(params),
             Self::Code => {
                 let value = host.lan_refresh_code();
                 if value["ok"] == false {

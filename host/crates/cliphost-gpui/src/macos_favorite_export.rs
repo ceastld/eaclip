@@ -1,6 +1,8 @@
 //! Export the exact history selection or favorite subtree from the open menu.
 //! The data page owns the common package format and privacy disclosures.
-use super::{archive, display_path, export_scope, export_warning, image_warning, size_label, tr};
+use super::{
+    archive, display_path, export_scope, export_warning, image_warning, tr, FavoriteCounts,
+};
 use std::{
     path::Path,
     sync::{
@@ -9,33 +11,18 @@ use std::{
     },
 };
 
-fn details(
-    directory: &Path,
-    name: &str,
-    folders: usize,
-    texts: usize,
-    images: usize,
-    skipped: usize,
-    bytes: usize,
-) -> Option<String> {
+fn details(directory: &Path, name: &str, summary: &FavoriteCounts) -> Option<String> {
     if !directory.is_absolute()
         || Path::new(name).file_name()?.to_str()? != name
         || !archive(Path::new(name))
-        || (folders == 0 && texts == 0 && images == 0)
+        || (summary.folders == 0 && summary.texts == 0 && summary.images == 0)
     {
         return None;
     }
     let path = directory.join(name);
-    let counts = [
-        format!("{} {folders}", tr("收藏夹", "Folders")),
-        format!("{} {texts}", tr("文本", "Texts")),
-        format!("{} {images}", tr("图片", "Images")),
-        format!("{} {skipped}", tr("跳过", "Skipped")),
-        size_label(bytes),
-    ]
-    .join(" · ");
+    let counts = summary.labels().join(" · ");
     let mut lines = vec![counts.as_str(), export_warning(), export_scope()];
-    if images != 0 {
+    if summary.images != 0 {
         lines.push(image_warning());
     }
     lines.push(tr(
@@ -169,16 +156,8 @@ pub(crate) async fn run(
         .background_executor()
         .spawn(async move { plan.with_directory(&destination) })
         .await?;
-    let detail = details(
-        &directory,
-        plan.file_name(),
-        plan.folders,
-        plan.texts,
-        plan.images,
-        plan.skipped,
-        plan.bytes,
-    )
-    .ok_or_else(invalid_folder)?;
+    let detail = details(&directory, plan.file_name(), &FavoriteCounts::new(&plan))
+        .ok_or_else(invalid_folder)?;
     // NSOpenPanel's completion can arrive just before the previous key
     // window becomes active again. Never activate or replace that window.
     for _ in 0..5 {
@@ -262,7 +241,15 @@ mod tests {
             Path::new("/Archive")
         };
         let filename = "我的收藏.eaclip-favorites";
-        let preview = |images, name| details(directory, name, 1, 2, images, 7, 1024).unwrap();
+        let summary = |images| FavoriteCounts {
+            folders: 1,
+            texts: 2,
+            images,
+            skipped: 7,
+            bytes: 1024,
+            ..Default::default()
+        };
+        let preview = |images, name| details(directory, name, &summary(images)).unwrap();
         let body = preview(1, filename);
         assert!(body.ends_with(directory.join(filename).to_str().unwrap()));
         assert!(body.contains(export_scope()));
@@ -277,10 +264,10 @@ mod tests {
             "a\nb.eaclip-favorites",
             "x\u{202e}.eaclip-favorites",
         ] {
-            assert!(details(directory, name, 0, 1, 0, 0, 1).is_none());
+            assert!(details(directory, name, &summary(0)).is_none());
         }
-        assert!(details(directory, filename, 0, 0, 0, 1, 1).is_none());
-        assert!(details(Path::new("relative"), filename, 0, 1, 0, 0, 1).is_none());
+        assert!(details(directory, filename, &FavoriteCounts::default()).is_none());
+        assert!(details(Path::new("relative"), filename, &summary(0)).is_none());
     }
 
     #[test]

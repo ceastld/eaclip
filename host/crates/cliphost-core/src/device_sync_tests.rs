@@ -60,7 +60,8 @@ fn device_sync_metadata_rewrite_does_not_republish_but_intervening_copy_preserve
 }
 
 fn temporary_root() -> tempfile::TempDir {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.tmp/device-sync-tests");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors().nth(3).unwrap().join(".tmp/device-sync-tests");
     std::fs::create_dir_all(&root).unwrap();
     tempfile::tempdir_in(root).unwrap()
 }
@@ -100,6 +101,117 @@ fn enable(host: &HostState, apply: bool, history: bool) {
 }
 fn text(id: &str, seq: u64, value: &str) -> SyncEvent {
     SyncEvent::text(id.into(), "windows-peer".into(), seq, value.into())
+}
+
+fn macos_device_fixture() -> (tempfile::TempDir, HostState, String, std::collections::HashMap<String, String>) {
+    let (root, host, auth) = fixture();
+    let peer = host.lan.lock().discovered["windows-peer"].inbound_token_hash.clone().unwrap();
+    host.clipboard_sync.devices.state.lock().macos =
+        Some(crate::device_sync::MacSyncSession::new(|| Some(11)));
+    (root, host, auth, [("windows-peer".into(), peer)].into())
+}
+
+#[test]
+fn macos_device_sync_requires_a_live_unmasked_grant_and_never_adopts_an_old_copy() {
+    let (_root, host, auth, peers) = macos_device_fixture();
+    let runtime = &host.clipboard_sync;
+    let baseline = (1_i64 << 32) + 7;
+    let item = ClipRecord::new_text("  你好\r\n", "App");
+    let snapshot = crate::device_sync::text_snapshot(Some(&item));
+    // A true master flag imported from another platform grants nothing.
+    assert!(runtime.devices.state.lock().durable.enabled);
+    assert_eq!(host.device_sync_status()["enabled"], false);
+    assert!(host.device_sync_authenticate(Some("windows-peer"), Some(&auth)).is_err());
+    runtime.observe_macos_device_copy(11, baseline + 1, &snapshot);
+    let old_observation = host.device_sync_observation();
+    {
+        let mut state = runtime.devices.state.lock();
+        assert!(state.outgoing.is_empty());
+        for (epoch, monitoring, masked, lan) in [
+            (10, true, false, true), (11, false, false, true),
+            (11, true, true, true), (11, true, false, false),
+        ] {
+            assert!(state.grant_macos_sync(epoch, baseline, monitoring, masked, lan, peers.clone()).is_err());
+        }
+        assert!(state.grant_macos_sync(11, baseline, true, false, true, Default::default()).is_err());
+        let generation = state.generation;
+        assert!(!state.revoke_macos_sync());
+        assert_ne!(generation, state.generation);
+        state.grant_macos_sync(11, baseline, true, false, true, peers.clone()).unwrap();
+        assert!(!state.macos.as_ref().unwrap().accepts_peer("windows-peer", Some("repaired")));
+    }
+    assert!(host.device_sync_receive_begin_observed("windows-peer", &auth,
+        text("previous", 1, "previous"), false, old_observation).is_err());
+    runtime.observe_macos_device_copy(10, baseline + 1, &snapshot);
+    runtime.observe_macos_device_copy(11, 7, &snapshot);
+    runtime.observe_macos_device_copy(11, baseline, &snapshot);
+    runtime.observe(8, &snapshot).unwrap();
+    assert!(runtime.devices.state.lock().outgoing.is_empty());
+    runtime.devices.state.lock().macos.as_mut().unwrap().advance_baseline(baseline + 1);
+    runtime.observe_macos_device_copy(11, baseline + 1, &snapshot);
+    assert!(runtime.devices.state.lock().outgoing.is_empty());
+    let baseline = baseline + 1;
+    runtime.observe_macos_device_copy(11, baseline + 1, &snapshot);
+    let job = runtime.devices.state.lock().outgoing["windows-peer"].clone();
+    assert_eq!(job.event.text.as_deref(), item.body_text.as_deref());
+    runtime.observe_macos_device_copy(11, baseline + 2, &snapshot);
+    assert!(runtime.devices.state.lock().delivery_current(&job));
+    runtime.observe_macos_device_copy(11, baseline + 3, &Default::default());
+    assert!(!runtime.devices.state.lock().delivery_current(&job));
+    runtime.observe_macos_device_copy(11, baseline + 4, &snapshot);
+    let current = runtime.devices.state.lock().outgoing["windows-peer"].clone();
+    assert_ne!(current.event.event_id, job.event.event_id);
+    host.device_sync_pair_peer("windows-peer").unwrap();
+    assert!(!runtime.devices.enabled());
+    assert!(!runtime.devices.state.lock().delivery_current(&current));
+}
+
+#[test]
+fn macos_device_sync_rechecks_image_consent_and_keeps_replays_off_the_clipboard() {
+    let (_root, host, auth, peers) = macos_device_fixture();
+    let runtime = &host.clipboard_sync;
+    runtime.devices.state.lock().grant_macos_sync(11, 19, true, false, true, peers.clone()).unwrap();
+    let png = image();
+    let snapshot = crate::clipboard::ClipboardSnapshot { png: Some(png.clone()), ..Default::default() };
+    runtime.observe_macos_device_copy(11, 20, &snapshot);
+    let job = runtime.devices.state.lock().outgoing["windows-peer"].clone();
+    assert_eq!(job.event.kind, SyncKind::Image);
+    assert_eq!(job.event.sha256, crate::model::sha256_hex(&png));
+    host.device_sync_receive_begin("windows-peer", &auth, image_event("pending", 1, &png), false).unwrap();
+    {
+        let mut state = runtime.devices.state.lock();
+        state.revoke_macos_sync();
+        state.grant_macos_sync(11, 20, true, false, true, peers).unwrap();
+        assert!(!state.delivery_current(&job));
+    }
+    assert!(host.device_sync_receive_media("windows-peer", &auth, "pending", Some(&png)).is_err());
+    assert!(host.store().lock().list_clips().unwrap().is_empty());
+    host.set_clipboard_ui_runner(|_| panic!("A replay must not write"));
+    let event = text("replay", 2, "受信设备");
+    let received = host.device_sync_receive_begin("windows-peer", &auth, event.clone(), true).unwrap();
+    assert_eq!(received["clipboard"], "replaySkipped");
+    assert_eq!(host.device_sync_receive_begin("windows-peer", &auth, event, false).unwrap(), received);
+    assert_eq!(host.store().lock().list_clips().unwrap().len(), 1);
+}
+
+#[test]
+fn macos_device_sync_only_projects_visible_text_from_eligible_history() {
+    let mut row = ClipRecord::new_text("visible", "Editor");
+    row.kind = ClipKind::HtmlClipItem;
+    row.html_data = Some("<b data-secret='private'>visible</b>".into());
+    let snapshot = crate::device_sync::text_snapshot(Some(&row));
+    assert_eq!(snapshot.text.as_deref(), Some("visible"));
+    assert!(snapshot.html.is_none());
+    for kind in [ClipKind::FileClipItem, ClipKind::ImageClipItem, ClipKind::ActionClipItem, ClipKind::CmdClipItem] {
+        row.kind = kind;
+        assert!(crate::device_sync::text_snapshot(Some(&row)).text.is_none());
+    }
+    row.kind = ClipKind::TextClipItem;
+    for text in [String::new(), "bad\0suffix".into(), "X".repeat(crate::clipboard_sync::MAX_TEXT_BYTES + 1)] {
+        row.body_text = Some(text);
+        assert!(crate::device_sync::text_snapshot(Some(&row)).text.is_none());
+    }
+    assert!(crate::device_sync::text_snapshot(None).text.is_none());
 }
 fn image() -> Vec<u8> {
     let image =

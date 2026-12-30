@@ -623,6 +623,28 @@ mod tests {
     }
 
     #[test]
+    fn macos_device_sync_private_board_rechecks_versions_revocation_and_feedback_marker() {
+        let body = "  另一台电脑复制的文字\r\n";
+        let mut board = isolated(vec![vec![(TEXT, body.as_bytes().to_vec())]]);
+        let version = board.write_queue(board.version, || Ok(())).unwrap();
+        expect(&board, 0, TEXT, body.as_bytes());
+        expect(&board, 0, c"cc.alinko.eaclip.internal", b"1");
+        board.version = version;
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(4, 3).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let png = bytes.into_inner();
+        board.items = vec![image_bytes_item(png.clone(), false).unwrap()];
+        assert!(board.write_queue(version + (1_i64 << 32), || panic!()).is_err());
+        assert!(board.write_queue(version, || Err("revoked".into())).is_err());
+        expect(&board, 0, TEXT, body.as_bytes());
+        board.write_queue(version, || Ok(())).unwrap();
+        expect(&board, 0, PNG, &png);
+        expect(&board, 0, c"cc.alinko.eaclip.internal", b"1");
+        assert!(board.write_queue(version, || Ok(())).is_err());
+        expect(&board, 0, PNG, &png);
+    }
+
+    #[test]
     fn macos_text_action_paste_private_board_keeps_exact_plain_result() {
         let result = "  <b>原文</b>\n🧭\r\n end  ";
         let (payload, version) = prepare_reviewed_text(result).unwrap();

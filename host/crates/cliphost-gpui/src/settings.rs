@@ -235,7 +235,7 @@ fn main_page_search_schema(id: &str) -> Option<Value> {
                 "局域网互传 设备互传 配对码 连接 附近设备 直连 手机 LAN transfer pair devices connections"
             } else { "局域网互传 设备互传 配对码 连接 附近设备 同账号设备 跨网发现 直连 手机 Alinko LAN VPN transfer pair devices connections" }},
             {"key":"sync","label":tr("剪贴板同步", "Clipboard sync"),"description":if cfg!(target_os = "macos") {
-                "设备同步 文本 图片 sync text images"
+                "设备同步 本次记录 双向同步 剪贴板 文本 图片 clipboard sync text images"
             } else { "设备同步 同步到同账号设备 文本 图片 自动同步 sync text images automatic" }},
             {"key":"receive","label":tr("接收文件", "Received files"),"description":"收到文件后加入剪贴板列表 received files clipboard"},
             {"key":"advanced","label":tr("高级连接设置", "Connection settings"),"description":"监听端口 本机设备名称 本机名称 port device name"}

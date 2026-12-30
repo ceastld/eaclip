@@ -196,10 +196,63 @@ fn size_label(bytes: usize) -> String {
     }
 }
 
+#[derive(Default)]
+struct FavoriteCounts {
+    folders: usize,
+    texts: usize,
+    links: usize,
+    rich_texts: usize,
+    flattened: usize,
+    images: usize,
+    skipped: usize,
+    bytes: usize,
+}
+
+impl FavoriteCounts {
+    #[cfg(any(windows, target_os = "macos"))]
+    fn new(plan: &cliphost_core::host::LocalFavoriteTransfer) -> Self {
+        Self {
+            folders: plan.folders,
+            texts: plan.texts,
+            links: plan.links,
+            rich_texts: plan.rich_texts,
+            flattened: plan.flattened,
+            images: plan.images,
+            skipped: plan.skipped,
+            bytes: plan.bytes,
+        }
+    }
+
+    fn labels(&self) -> Vec<String> {
+        let plain = self.texts.saturating_sub(self.links + self.rich_texts);
+        let mut parts = vec![
+            format!("{} {}", tr("收藏夹", "Folders"), self.folders),
+            format!("{} {plain}", tr("纯文本", "Plain text")),
+        ];
+        if self.flattened > 0 {
+            parts.push(format!(
+                "{} {}",
+                tr("其中转为纯文本", "Converted to plain text"),
+                self.flattened
+            ));
+        }
+        if self.rich_texts > 0 {
+            parts.push(format!("{} {}", tr("富文本", "Rich text"), self.rich_texts));
+        }
+        if self.links > 0 {
+            parts.push(format!("{} {}", tr("链接", "Links"), self.links));
+        }
+        parts.push(format!("{} {}", tr("图片", "Images"), self.images));
+        parts.push(format!("{} {}", tr("跳过", "Skipped"), self.skipped));
+        parts.push(size_label(self.bytes));
+        parts
+    }
+}
+
 fn export_scope() -> &'static str {
     tr(
-        "新建文件，不覆盖。富文本和链接仅保留文字。跳过文件、动作、无正文的富文本及外部或不可读的图片。",
-        "Creates a new file. Rich text and links become plain text. Skips files, actions, rich text without a text body, and external or unreadable images.",
+        "保留可移植的富文本和网页链接，导入这些格式需要新版 EaClip。含外部资源、格式不支持或超限的条目只保留正文。跳过文件、动作、无正文的富文本和不可用的图片。",
+        "Portable rich text and web links require a recent EaClip to import. External resources, unsupported formats and oversized formatting fall back to plain text. Files, actions, rich text without a text body and unavailable images are skipped.",
     )
 }
 
@@ -269,8 +322,7 @@ fn windows_choice(
 mod native {
     use super::super::*;
     use super::{
-        display_path, history, pick_failed, size_label, LocalPlan, Package, Phase, ReviewedPlan,
-        Ticket,
+        display_path, history, pick_failed, LocalPlan, Package, Phase, ReviewedPlan, Ticket,
     };
 
     fn unavailable(package: Package) -> String {
@@ -616,8 +668,8 @@ mod native {
                 Phase::Idle => {
                     let (scope, limits, export, import) = match package {
                         Package::Favorites => (
-                            tr("支持收藏夹、纯文本和 EaClip 保存的 PNG、JPEG、GIF。富文本和链接仅保留文字。",
-                                "Transfer folders, plain text and PNG, JPEG or GIF images stored by EaClip. Rich text and links become plain text."),
+                            tr("支持收藏夹、文字、网页链接、可移植的富文本和 EaClip 保存的 PNG、JPEG、GIF。",
+                                "Transfer folders, text, web links, portable rich text and PNG, JPEG or GIF images stored by EaClip."),
                             tr("导出到本机文件夹，或导入本地 .eaclip-favorites 文件。文件上限 128 MiB。",
                                 "Choose a local folder to export or a local .eaclip-favorites file to import. Limit 128 MiB."),
                             tr("导出收藏…", "Export favorites…"),
@@ -687,13 +739,7 @@ mod native {
                     };
                     let (parts, scope, warning, images, blocked) = match plan {
                         LocalPlan::Favorites(plan) => (
-                            vec![
-                                format!("{} {}", tr("收藏夹", "Folders"), plan.folders),
-                                format!("{} {}", tr("文本", "Texts"), plan.texts),
-                                format!("{} {}", tr("图片", "Images"), plan.images),
-                                format!("{} {}", tr("跳过", "Skipped"), plan.skipped),
-                                size_label(plan.bytes),
-                            ],
+                            super::FavoriteCounts::new(plan).labels(),
                             if import {
                                 tr("在总目录新建「导入的收藏」，不覆盖原有收藏。若已开启同步，新内容也按现有设置同步。",
                                     "Adds a new top-level Imported Favorites folder without overwriting favorites. Existing sync settings apply to imported items.")
@@ -904,6 +950,26 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_transfer_preview_separates_rich_links_and_plain_fallbacks() {
+        let counts = FavoriteCounts {
+            texts: 10,
+            rich_texts: 2,
+            links: 3,
+            flattened: 1,
+            ..Default::default()
+        };
+        let labels = counts.labels();
+        for (label, count) in [
+            (tr("纯文本", "Plain text"), 5),
+            (tr("富文本", "Rich text"), 2),
+            (tr("链接", "Links"), 3),
+            (tr("其中转为纯文本", "Converted to plain text"), 1),
+        ] {
+            assert!(labels.contains(&format!("{label} {count}")));
+        }
+    }
 
     #[test]
     fn favorite_transfer_windows_picker_accepts_one_path_or_cancel_only() {

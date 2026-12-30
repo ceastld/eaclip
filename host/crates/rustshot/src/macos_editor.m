@@ -195,6 +195,7 @@ static void rseOutline(void *context, double x, double y, double w, double h) {
 @property CGPoint bend; // midpoint displacement from the chord, in image pixels
 @property NSUInteger level; // lens magnification or shared spotlight dimming percent
 @property(strong) NSColor *colour;
+@property(copy) NSNumber *opacity; // Percent. Nil preserves the tool's original default.
 @property(strong) NSMutableArray<NSValue *> *path;
 // Preserve immutable, potentially long traces through resize previews and
 // history. This maps stored samples to local pixels before applying offset.
@@ -228,6 +229,7 @@ static void rseOutline(void *context, double x, double y, double w, double h) {
     m.bend = self.bend;
     m.level = self.level;
     m.colour = self.colour;
+    m.opacity = self.opacity;
     m.path = self.path;
     m.traceTransform = self.traceTransform;
     m.cut = self.cut;
@@ -302,6 +304,8 @@ static CGRect rseBounds(RSEMark *mark) {
 static BOOL rseProtected(RSEMark *mark) {
     return mark.tool == RSECover || rseFilter(mark.tool) || rseFillTool(mark.tool);
 }
+
+#import "macos_editor_colour.h"
 
 // A lens samples only its own current frame. Nothing copied into a history
 // entry or the internal object clipboard can contain a magnified raster.
@@ -824,16 +828,27 @@ static void rsePaintFillStroke(CGContextRef c, RSEMark *m) {
 }
 
 static void rseMark(CGContextRef c, RSEMark *m, BOOL allowSample) {
-    BOOL isolate = m.cut && !rseProtected(m) && rseLayer(m) == 2;
+    NSUInteger opacity = rseMarkOpacity(m);
+    if (!opacity) return;
+    // Fill + stroke, arrowheads and badges must fade as a single object.
+    // Reuse the partial eraser's bounded group instead of stacking layers.
+    BOOL compound = m.tool == RSENumber || m.tool == RSEText || m.tool == RSEArrow ||
+        (m.tool != RSEHighlightBox && rseFigureFilled(m));
+    BOOL isolate = (m.cut || (compound && opacity < 100)) && !rseProtected(m) && rseLayer(m) == 2;
+    CGContextSaveGState(c);
+    CGContextSetAlpha(c,opacity/100.);
     if (isolate) {
         CGRect clip = CGRectIntersection(CGContextGetClipBoundingBox(c),CGRectInset(rseInkBounds(m),-4,-4));
-        if (CGRectIsEmpty(clip)) return;
+        if (CGRectIsEmpty(clip)) { CGContextRestoreGState(c); return; }
         CGContextBeginTransparencyLayerWithRect(c,clip,NULL);
     }
     CGContextSaveGState(c);
     CGContextTranslateCTM(c, m.offset.x, m.offset.y);
-    CGContextSetStrokeColorWithColor(c, m.colour.CGColor);
-    CGContextSetFillColorWithColor(c, m.colour.CGColor);
+    // A mask cannot inherit alpha even from a malformed or old style.
+    NSColor *colour = m.colour ?: NSColor.blackColor;
+    if (rseProtected(m)) colour = [colour colorWithAlphaComponent:1];
+    CGContextSetStrokeColorWithColor(c,colour.CGColor);
+    CGContextSetFillColorWithColor(c,colour.CGColor);
     CGContextSetLineCap(c, kCGLineCapRound);
     CGContextSetLineJoin(c, kCGLineJoinRound);
     CGContextSetLineWidth(c, rseInkWidth(m));
@@ -845,10 +860,8 @@ static void rseMark(CGContextRef c, RSEMark *m, BOOL allowSample) {
             CGPathRef path = rseCreateFigure(m);
             CGContextAddPath(c,path);
             CGPathRelease(path);
-            if (m.tool == RSEHighlightBox) {
-                CGContextSetAlpha(c,.35);
-                CGContextFillPath(c);
-            } else CGContextDrawPath(c,rseFigureFilled(m) ? kCGPathFillStroke : kCGPathStroke);
+            if (m.tool == RSEHighlightBox) CGContextFillPath(c);
+            else CGContextDrawPath(c,rseFigureFilled(m) ? kCGPathFillStroke : kCGPathStroke);
             break;
         }
         case RSEMosaic: case RSEMosaicBrush: case RSEBlur: case RSEBlurBrush:
@@ -877,7 +890,6 @@ static void rseMark(CGContextRef c, RSEMark *m, BOOL allowSample) {
             break;
         case RSEPen:
         case RSEHighlight: {
-            if (m.tool == RSEHighlight) CGContextSetAlpha(c, 0.35);
             CGContextMoveToPoint(c, a.x, a.y);
             CGAffineTransform trace = rseTrace(m);
             for (NSValue *p in m.path) {
@@ -916,9 +928,10 @@ static void rseMark(CGContextRef c, RSEMark *m, BOOL allowSample) {
     }
     CGContextRestoreGState(c);
     if (isolate) {
-        rseClearCuts(c,m);
+        if (m.cut) rseClearCuts(c,m);
         CGContextEndTransparencyLayer(c);
     }
+    CGContextRestoreGState(c);
 }
 
 enum { RSELightLimit = 64, RSELensLimit = 16 };
@@ -973,6 +986,7 @@ static void rseLights(CGContextRef ctx, CGRect crop, NSArray<RSEMark *> *layers)
     CGContextSetRGBFillColor(ctx,0,0,0,MIN(90,level)/100.);
     CGContextFillRect(ctx,crop);
     for (RSEMark *light in layers) if (light.tool == RSESpotlight) {
+        CGContextSetAlpha(ctx,rseMarkOpacity(light)/100.);
         CGContextSetStrokeColorWithColor(ctx,light.colour.CGColor);
         CGContextSetLineWidth(ctx,light.weight);
         CGContextStrokeRect(ctx,rseFrame(light));
@@ -1010,6 +1024,7 @@ static void rseDrawLens(CGContextRef ctx, CGImageRef source, RSEMark *m, CGRect 
         CGFloat dash[] = {5,4};
         CGContextSetLineDash(ctx,0,dash,2);
     }
+    CGContextSetAlpha(ctx,rseMarkOpacity(m)/100.);
     CGContextSetLineWidth(ctx,m.weight);
     CGContextSetStrokeColorWithColor(ctx,m.colour.CGColor);
     CGContextStrokeRect(ctx,frame);
@@ -1683,6 +1698,7 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 @property(strong) NSTextField *hint;
 @property(strong) NSArray<NSColor *> *palette;
 @property(strong) NSColor *sample;
+@property NSUInteger inkOpacity, highlighterOpacity, editRevision;
 @property NSUInteger colourIndex, weightIndex, lensFactor, dimPercent;
 @property NSRect selection, rectanglePreview;
 @property(strong) RSShape *shape, *shapeDraft;
@@ -1709,6 +1725,8 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 - (void)refreshControlsResuming:(BOOL)resume;
 - (BOOL)finishShape;
 - (BOOL)canStyleArrows;
+- (void)editColour;
+- (NSUInteger)currentOpacity;
 - (BOOL)containsSelectedPoint:(NSPoint)point;
 - (void)finishPolyline:(BOOL)commit;
 - (void)editVertices:(RSETool)action;
@@ -2184,8 +2202,9 @@ static BOOL rseCopyString(NSString *text) {
               @"Local fill · Drag a rectangle to sample nearby background colors. Use Solid cover for sensitive content")],
         @[@"eyedropper", rseBarText(@"取色",@"Color picker"),
           rseBarText(@"取原图像素，双击复制色值",@"Color picker · Sample the original image. Double-click to copy the color")],
-        @[@"circle.fill", rseBarText(@"颜色",@"Color"),
-          rseBarText(@"切换颜色，选中时修改所选标注",@"Cycle colors or recolor the selected annotations")],
+        @[@"circle.fill", rseBarText(@"颜色与不透明度",@"Color and Opacity"),
+          rseBarText(@"点按切换颜色，右键或 ⇧⌘K 自定义颜色与不透明度",
+              @"Click to cycle colors. Right-click or press ⇧⌘K for custom color and opacity.")],
         @[@"", rseBarText(@"粗细",@"Size"),
           rseBarText(@"切换粗细或字号，选中时修改所选标注",@"Change stroke width or font size for the tool or selected annotations")],
         @[@"arrow.uturn.backward", rseBarText(@"撤销",@"Undo"), rseBarText(@"撤销 ⌘Z",@"Undo ⌘Z")],
@@ -2296,6 +2315,8 @@ static BOOL rseCopyString(NSString *text) {
     self.palette = @[NSColor.systemRedColor, NSColor.systemOrangeColor, NSColor.systemYellowColor,
                      NSColor.systemGreenColor, NSColor.systemBlueColor, NSColor.systemPurpleColor,
                      NSColor.blackColor, NSColor.whiteColor];
+    self.inkOpacity = 100;
+    self.highlighterOpacity = 35;
     self.weightIndex = 1;
     self.objectSize = 48;
     self.pixelSize = 16;
@@ -2311,8 +2332,16 @@ static BOOL rseCopyString(NSString *text) {
     NSArray *actions = self.toolbarActions;
     for (NSInteger i = 0; i < (NSInteger)actions.count; ++i) {
         NSNumber *tag = @(i);
-        NSButton *button = rseDrawingTools()[tag] ? [self drawingButton:tag] :
-            [NSButton buttonWithTitle:@"" target:self action:@selector(press:)];
+        NSButton *button;
+        if (i == RSEColour) {
+            RSEColourButton *split = [[RSEColourButton alloc] initWithFrame:NSZeroRect];
+            split.target = self;
+            split.action = @selector(press:);
+            __weak RSECanvas *weak = self;
+            split.customize = ^{ [weak editColour]; };
+            button = split;
+        } else button = rseDrawingTools()[tag] ? [self drawingButton:tag] :
+                [NSButton buttonWithTitle:@"" target:self action:@selector(press:)];
         button.tag = i;
         if (button.tag == RSEApplyPin && !self.applyToPin) continue;
         if (!self.overlay && (button.tag == RSEScroll || button.tag == RSEMovie)) continue;
@@ -2491,7 +2520,8 @@ static BOOL rseCopyString(NSString *text) {
             button.enabled = i == RSECancel;
             if (i == RSECancel) button.toolTip = rseBarText(@"取消本次擦除 Esc",@"Cancel erasing Esc");
         }
-        if ((rseEraser(self.tool) || self.tool == RSEFillBrush) && i == RSEColour) button.enabled = NO;
+        if (i == RSEColour && (rseEraser(self.tool) || rseFillTool(self.tool) || rseFilter(self.tool)))
+            button.enabled = NO;
         if (self.draft.tool == RSEPolyline) {
             button.enabled = !self.working && (i == RSECancel || i == RSEUndo || i == RSEFigures ||
                 i == RSEColour || i == RSEWeight || (i == RSERedo && self.vertexRedo.count));
@@ -2502,6 +2532,14 @@ static BOOL rseCopyString(NSString *text) {
              i == RSECopy || i == RSEApplyPin || (i == RSEWatermark && self.watermark) ||
              (i == RSEFinish && rsfEnabled(self.finishStyle))
                 ? NSColor.systemTealColor : NSColor.whiteColor);
+        if (i == RSEColour) {
+            NSString *value = [NSString stringWithFormat:@"#%06X · %lu%%",
+                rseColourRGB(button.contentTintColor),(unsigned long)self.currentOpacity];
+            button.accessibilityHelp = value;
+            button.toolTip = [NSString stringWithFormat:@"%@   %@",value,
+                rseBarText(@"点按切换颜色，右键或 ⇧⌘K 自定义颜色与不透明度",
+                    @"Click to cycle colors. Right-click or press ⇧⌘K for custom color and opacity.")];
+        }
         if (i == RSEWeight) {
             if (self.tool == RSEHighlightBox || (self.picks.count == 1 && self.picked.tool == RSEHighlightBox))
                 button.enabled = NO;
@@ -2864,6 +2902,7 @@ static BOOL rseCopyString(NSString *text) {
 }
 
 - (void)applyChange:(RSEChange *)change forward:(BOOL)forward {
+    ++self.editRevision;
     if (change.finishChange) {
         self.finishStyle = forward ? change.nextFinish : change.oldFinish;
         return;
@@ -3675,6 +3714,101 @@ static BOOL rseCopyString(NSString *text) {
         }
     });
 }
+- (NSUInteger)currentOpacity {
+    RSEMark *mark = self.picked ?: self.draft;
+    if (mark) return rseMarkOpacity(mark);
+    if (self.tool == RSECover || rseFillTool(self.tool) || rseFilter(self.tool)) return 100;
+    return rseHighlighter(self.tool) ? self.highlighterOpacity : self.inkOpacity;
+}
+- (void)applyInkToMark:(RSEMark *)mark {
+    mark.colour = self.sample ?: self.palette[self.colourIndex];
+    mark.opacity = @(rseProtected(mark) ? 100 : (rseHighlighter(mark.tool) ? self.highlighterOpacity : self.inkOpacity));
+}
+- (BOOL)allowsCustomColour {
+    if (!self.source || NSIsEmptyRect(self.selection) || self.working || self.selecting ||
+        self.editingDrag || self.regionDragging || self.scrolling || self.saving || self.shapeDraft ||
+        self.eraseJob || self.smartPass || self.regionAction || (self.draft && self.draft.tool != RSEPolyline) ||
+        rseEraser(self.tool) || rseFillTool(self.tool) || rseFilter(self.tool)) return NO;
+    for (RSEMark *m in self.picks) if (rseProtected(m)) return NO;
+    return YES;
+}
+- (BOOL)applyColour:(RSEColourForm *)form {
+    uint32_t rgb = 0;
+    if (!form.applyButton.enabled || !rseParseColour(form.hex.stringValue,&rgb) || rgb != form.rgb ||
+        form.opacity.integerValue < 0 || form.opacity.integerValue > 100) return NO;
+    BOOL setOpacity = form.opacityEdited && self.tool != RSECover;
+    NSUInteger opacity = form.opacity.integerValue;
+    NSColor *colour = form.colourEdited ? rseRGBColour(rgb) : nil;
+    if (self.picks.count) {
+        // Changing just the opacity retains each object's own colour, and
+        // vice versa. Preserve z-order and the entire selection in one undo.
+        NSMutableArray *next = [NSMutableArray arrayWithCapacity:self.picks.count];
+        for (RSEMark *m in self.picks) {
+            BOOL recolour = colour && rseColourRGB(m.colour) != rgb;
+            BOOL fade = setOpacity && rseMarkOpacity(m) != opacity;
+            RSEMark *copy = recolour || fade ? [m copy] : m;
+            if (recolour) copy.colour = colour;
+            if (fade) copy.opacity = @(opacity);
+            [next addObject:copy];
+        }
+        [self replacePicks:next];
+        return YES;
+    }
+    if (colour) {
+        self.sample = colour;
+        self.draft.colour = colour;
+    }
+    if (setOpacity) {
+        if (rseHighlighter(self.tool)) self.highlighterOpacity = opacity;
+        else self.inkOpacity = opacity;
+        self.draft.opacity = @(opacity);
+    }
+    [self refresh];
+    return YES;
+}
+// A sheet edits an isolated draft. Undo followed by redo can restore exactly
+// the same mark references, so compare the revision as well as the selection.
+- (BOOL (^)(RSEColourForm *))colourCommit {
+    id source = self.source;
+    NSArray *marks = self.marks, *picks = self.picks;
+    RSEMark *draft = self.draft;
+    NSUInteger vertices = draft.path.count, revision = self.editRevision, index = self.colourIndex;
+    NSColor *sample = self.sample;
+    NSUInteger opacity = self.currentOpacity;
+    NSRect crop = self.selection;
+    RSShape *shape = self.shape;
+    RSETool tool = self.tool;
+    return ^BOOL(RSEColourForm *form) {
+        if (!self.allowsCustomColour || self.source != source || self.marks != marks || self.picks != picks ||
+            self.tool != tool || self.editRevision != revision || self.draft != draft || draft.path.count != vertices ||
+            self.colourIndex != index || self.sample != sample || self.currentOpacity != opacity ||
+            self.shape != shape || !NSEqualRects(self.selection,crop)) return NO;
+        return [self applyColour:form];
+    };
+}
+- (void)editColour {
+    NSWindow *owner = self.window;
+    if (!owner || owner.contentView != self || owner.attachedSheet || !self.allowsCustomColour) return;
+    NSColor *colour = self.picked.colour ?: self.draft.colour ?: self.sample ?: self.palette[self.colourIndex];
+    RSEColourForm *form = [[RSEColourForm alloc] initWithColour:colour opacity:self.currentOpacity
+        cover:self.tool == RSECover];
+    NSPanel *sheet = [[NSPanel alloc] initWithContentRect:form.frame styleMask:NSWindowStyleMaskTitled
+        backing:NSBackingStoreBuffered defer:NO];
+    sheet.releasedWhenClosed = NO;
+    sheet.title = self.picks.count ?
+        [NSString stringWithFormat:rseBarText(@"颜色与不透明度 · 已选 %lu 项",@"Color and Opacity · %lu selected"),
+            (unsigned long)self.picks.count] : rseBarText(@"颜色与不透明度",@"Color and Opacity");
+    sheet.contentView = form;
+    BOOL (^commit)(RSEColourForm *) = self.colourCommit;
+    [owner beginSheet:sheet completionHandler:^(NSModalResponse result) {
+        if (self.window != owner || owner.contentView != self || !owner.visible) return;
+        [owner makeFirstResponder:self];
+        if (result == NSModalResponseOK && !commit(form))
+            self.hint.stringValue = rseBarText(@"编辑状态已改变，颜色未应用",@"Editing state changed. Color was not applied.");
+    }];
+    [sheet makeFirstResponder:form.hex];
+    [form.hex selectText:nil];
+}
 - (void)restyle:(RSETool)action {
     RSEMark *mark = self.picked;
     NSColor *colour = nil;
@@ -4193,7 +4327,7 @@ static BOOL rseCopyString(NSString *text) {
     RSEMark *mark = [RSEMark new];
     mark.tool = self.tool;
     mark.weight = self.weight;
-    mark.colour = self.sample ?: self.palette[self.colourIndex];
+    [self applyInkToMark:mark];
     mark.start = mark.end = p;
     if (self.tool == RSEText) {
         [self editText:mark replacing:NO];
@@ -5063,9 +5197,10 @@ static BOOL rseCopyString(NSString *text) {
         [self zoomTo:z at:NSMakePoint(NSMidX(v),NSMidY(v))];
         return YES;
     }
-    if ([k isEqualToString:@"k"] && !(event.modifierFlags & (NSEventModifierFlagOption |
-            NSEventModifierFlagControl | NSEventModifierFlagShift))) {
-        [self editSelectionSize:nil];
+    if ([k isEqualToString:@"k"] && !(event.modifierFlags & (NSEventModifierFlagOption | NSEventModifierFlagControl))) {
+        if (event.modifierFlags & NSEventModifierFlagShift) {
+            if (!event.isARepeat) [self editColour];
+        } else [self editSelectionSize:nil];
     } else if ([k isEqualToString:@"a"]) {
         if (!self.working && !self.draft && !self.selecting && !self.editingDrag && !self.shapeDraft) {
             self.regionAction = nil;
@@ -6813,6 +6948,7 @@ static int rseSmokeWatermark(id source) {
 @end
 @implementation RSEShortcutProbe
 - (void)invoke:(RSETool)tool { self.command = tool; }
+- (void)editColour { self.command = RSEColour; }
 @end
 
 static BOOL rseSmokeToolbarFit(RSECanvas *view) {
@@ -7040,6 +7176,157 @@ static NSData *rseFinishPixels(id pixels) {
     CGImageRef image = (__bridge CGImageRef)pixels;
     NSMutableData *data = [NSMutableData dataWithLength:CGImageGetWidth(image)*CGImageGetHeight(image)*4];
     return rsfDraw(image,data.mutableBytes,data.length) ? data : nil;
+}
+
+// Exercise the actual sheet controls and commit guard without opening a
+// window, sampling the desktop, writing a file or touching the pasteboard.
+static int rseSmokeColour(id source) {
+    uint32_t rgb = 0;
+    if (!rseParseColour(@" #f0A\n",&rgb) || rgb != 0xff00aa ||
+        !rseParseColour(@"12aBeF",&rgb) || rgb != 0x12abef) return 620;
+    for (NSString *bad in @[@"",@"#",@"##abc",@"#1234",@"abcdeG",@"#ffaa0088",@"-01",@"１２３"])
+        if (rseParseColour(bad,&rgb)) return 621;
+    if (rseColourRGB(rseHSVColour(360,1,1)) != 0xff0000 ||
+        rseColourRGB(rseHSVColour(120,1,1)) != 0x00ff00 ||
+        rseColourRGB(rseHSVColour(240,1,1)) != 0x0000ff) return 622;
+    NSNumber *language = rseTestToolbarChinese;
+    @try {
+        for (int zh=0; zh<=1; ++zh) {
+            rseTestToolbarChinese = @(zh);
+            RSEColourForm *cover = [[RSEColourForm alloc] initWithColour:NSColor.blackColor opacity:0 cover:YES];
+            if (cover.opacity.enabled || cover.opacity.integerValue != 100 ||
+                ![cover.applyButton.title isEqual:zh ? @"应用" : @"Apply"] ||
+                ![cover.notice.stringValue containsString:zh ? @"实心遮盖" : @"Solid covers"]) return 623;
+            for (NSView *control in cover.subviews)
+                if (!NSContainsRect(cover.bounds,control.frame)) return 624;
+        }
+    } @finally { rseTestToolbarChinese = language; }
+
+    RSEShortcutProbe *probe = [[RSEShortcutProbe alloc] initWithFrame:NSMakeRect(0,0,880,600)];
+    probe.source = source;
+    [probe configure];
+    if (!rseSmokeObjectKey(probe,@"K",40,YES) || probe.command != RSEColour) return 651;
+    probe.command = RSESelect;
+    [(RSEColourButton *)[probe.bar viewWithTag:RSEColour] rightMouseDown:nil];
+    if (probe.command != RSEColour || probe.colourIndex) return 652;
+
+    RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,880,600)];
+    v.source = source;
+    [v configure];
+    v.selection = NSMakeRect(10,20,128,96);
+    [v invoke:RSEBox];
+    RSEColourButton *button = (RSEColourButton *)[v.bar viewWithTag:RSEColour];
+    if (![button isKindOfClass:RSEColourButton.class] || !button.customize ||
+        ![button.toolTip containsString:@"⇧⌘K"] || v.currentOpacity != 100) return 625;
+    RSEColourForm *form = [[RSEColourForm alloc] initWithColour:rseRGBColour(0x12abef) opacity:100 cover:NO];
+    BOOL (^apply)(RSEColourForm *) = v.colourCommit;
+    form.hex.stringValue = @"#0G0";
+    [form controlTextDidChange:nil];
+    if (form.applyButton.enabled || apply(form) || v.sample || v.history.count) return 626;
+    form.hex.stringValue = @"#00f";
+    [form controlTextDidChange:nil];
+    if (!form.applyButton.enabled || fabs(form.hue.doubleValue-240) > .1 || form.rgb != 255) return 627;
+    form.hex.stringValue = @"#888";
+    [form controlTextDidChange:nil];
+    if (fabs(form.hue.doubleValue-240) > .1 || form.saturation.doubleValue > .01) return 628;
+    [form reset:nil];
+    if (form.colourEdited || form.opacityEdited || ![form.hex.stringValue isEqual:@"#12ABEF"]) return 629;
+    form.hue.doubleValue = 0;
+    form.saturation.doubleValue = form.value.doubleValue = 100;
+    [form slide:form.saturation];
+    form.opacity.integerValue = 50;
+    [form slide:form.opacity];
+    if (![form.hex.stringValue isEqual:@"#FF0000"] || v.sample || v.history.count ||
+        !apply(form) || v.currentOpacity != 50 || rseColourRGB(v.sample) != 0xff0000) return 630;
+    RSEMark *box = rseEffectFixture(RSEBox,NSMakePoint(20,34),NSMakePoint(74,80));
+    box.filled = YES;
+    box.weight = 6;
+    [v applyInkToMark:box];
+    [v commit:box];
+    [v press:button];
+    if (v.sample || v.colourIndex != 1 || v.currentOpacity != 50) return 631;
+    [v invoke:RSEHighlightBox];
+    if (v.currentOpacity != 35) return 632;
+    RSEMark *high = rseEffectFixture(RSEHighlightBox,NSMakePoint(80,34),NSMakePoint(112,80));
+    [v applyInkToMark:high];
+    high.colour = rseRGBColour(0x0000ff);
+    [v commit:high];
+    [v invoke:RSECover];
+    RSEMark *mask = rseEffectFixture(RSECover,NSMakePoint(42,34),NSMakePoint(50,80));
+    [v applyInkToMark:mask];
+    if (mask.opacity.integerValue != 100 || v.currentOpacity != 100) return 633;
+    // Simulate an invalid style entering from a different path. A cover
+    // must still replace all pixels, even underneath subsequently added ink.
+    mask.colour = [NSColor.blackColor colorWithAlphaComponent:.05];
+    mask.opacity = @0;
+    [v commit:mask];
+    NSData *pixels = rseWatermarkPixels(source,v.selection,v.marks,nil);
+    if (!rseEffectPixel(pixels,20,30,255,128,128) || !rseEffectPixel(pixels,11,30,255,128,128) ||
+        !rseEffectPixel(pixels,85,30,166,166,255) || !rseEffectPixel(pixels,35,30,0,0,0)) return 634;
+    id encoded = rseRender((__bridge CGImageRef)source,v.selection,v.marks);
+    NSData *png = rseFinishPixels(rseDecode(rseEncode(encoded))); // BGRA after PNG round-trip
+    if (!rseEffectPixel(png,20,30,128,128,255) || !rseEffectPixel(png,35,30,0,0,0)) return 635;
+
+    [v invoke:RSEEdit];
+    v.picks = @[high,box];
+    NSUInteger history = v.history.count;
+    form = [[RSEColourForm alloc] initWithColour:box.colour opacity:v.currentOpacity cover:NO];
+    form.opacity.integerValue = 65;
+    [form slide:form.opacity];
+    apply = v.colourCommit;
+    if (!apply(form) || v.history.count != history+1 || v.marks[2] != mask ||
+        v.picks[0] != v.marks[1] || v.picks[1] != v.marks[0] ||
+        rseMarkOpacity(v.picks[0]) != 65 || rseMarkOpacity(v.picks[1]) != 65 ||
+        v.picks[0].colour != high.colour || v.picks[1].colour != box.colour || apply(form)) return 636;
+    [v invoke:RSEUndo];
+    if (![v.picks isEqualToArray:@[high,box]] || v.history.count != history ||
+        v.undone.count != 1 || apply(form)) return 637;
+    [v invoke:RSERedo];
+    if (v.picks.count != 2 || v.currentOpacity != 65 || v.history.count != history+1) return 638;
+    [v invoke:RSEUndo];
+    [form reset:nil];
+    form.hex.stringValue = @"#00ff00";
+    [form controlTextDidChange:nil];
+    apply = v.colourCommit;
+    if (!apply(form) || v.undone.count || v.history.count != history+1 ||
+        rseMarkOpacity(v.picks[0]) != 35 || rseMarkOpacity(v.picks[1]) != 50 ||
+        rseColourRGB(v.picks[0].colour) != 0xff00 || rseColourRGB(v.picks[1].colour) != 0xff00) return 639;
+    apply = v.colourCommit;
+    if (!apply(form) || v.history.count != history+1) return 640;
+    v.picks = @[v.picks[0]];
+    if (apply(form)) return 641;
+    v.picks = @[mask];
+    if (v.allowsCustomColour) return 642;
+    v.picks = nil;
+    [v invoke:RSEPen];
+    apply = v.colourCommit;
+    v.working = YES;
+    if (apply(form)) return 643;
+    v.working = NO;
+    [v invoke:RSEArrow];
+    if (apply(form)) return 644;
+    apply = v.colourCommit;
+    v.selection = v.full;
+    if (apply(form)) return 645;
+    apply = v.colourCommit;
+    v.source = encoded;
+    if (apply(form)) return 646;
+
+    // On transparent PNGs, opacity must be applied once to premultiplied
+    // output and a solid mask must still create fully opaque pixels.
+    CGContextRef ctx = rseBitmap(128,96);
+    if (!ctx) return 647;
+    CGContextClearRect(ctx,CGRectMake(0,0,128,96));
+    id clear = CFBridgingRelease(CGBitmapContextCreateImage(ctx));
+    CGContextRelease(ctx);
+    if (!clear) return 648;
+    RSEMark *invisible = [high copy];
+    invisible.opacity = @0;
+    pixels = rseWatermarkPixels(clear,CGRectMake(0,0,128,96),@[mask,box,invisible],nil);
+    if (pixels.length != 128*96*4 || !rseEffectPixel(pixels,45,40,0,0,0)) return 649;
+    const uint8_t *rgba = pixels.bytes, *p = rgba+(40*128+30)*4;
+    if (abs(p[0]-128)>2 || p[1] || p[2] || abs(p[3]-128)>2 || rgba[(40*128+85)*4+3]) return 650;
+    return 0;
 }
 
 static int rseSmokeFinish(id source) {
@@ -8208,6 +8495,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (watermark) return watermark;
             int finish = rseSmokeFinish(source);
             if (finish) return finish;
+            int colour = rseSmokeColour(source);
+            if (colour) return colour;
             int multiline = rseSmokeMultiline(source);
             if (multiline) return multiline;
             int arrows = rseSmokeArrows(source);

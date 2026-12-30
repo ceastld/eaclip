@@ -1889,6 +1889,8 @@ impl HostState {
         let sync = host.clipboard_sync.clone();
         let capture = host.inner.lock().capture.clone();
         capture.set_raw_enabled(sync.raw_enabled.load(Ordering::Relaxed));
+        #[cfg(target_os = "macos")]
+        capture.set_macos_devices(&sync);
         capture.set_on_raw_snapshot(move |sequence, snapshot| {
             if let Err(error) = sync.observe(sequence, snapshot) {
                 sync.state.lock().error = Some(error.clone());
@@ -4046,6 +4048,10 @@ impl HostState {
             inner.macos_notices.config_changed(&inner.config, &cfg);
             inner.config = cfg.clone();
             if let Some(global) = global { inner.extras.global = global; }
+        }
+        #[cfg(target_os = "macos")]
+        if cfg.mask_sensitive_text || !cfg.clip_monitor_on {
+            self.revoke_macos_device_sync();
         }
         if previous_win_v != cfg.use_win_v_shortcut {
             // C# `ClipHostWinVShortcutRestartUi.TryPromptAfterPersistedChange`:
@@ -6901,6 +6907,10 @@ impl HostState {
             if params.get("accountUnblock").is_some() {
                 lan.links.probe.notify_one();
             }
+        }
+        #[cfg(target_os = "macos")]
+        if params.get("enabled").and_then(Value::as_bool) == Some(false) {
+            self.revoke_macos_device_sync();
         }
         self.refresh_account_sync();
         let _ = self.clipboard_sync.devices.changes.send(());
@@ -12548,15 +12558,7 @@ impl HostState {
                 inner.spa_overlay_open = value;
             }
             "setMonitorPaused" => {
-                let on = !value;
-                let mut inner = self.inner.lock();
-                #[cfg(any(target_os = "macos", test))]
-                if !on { inner.macos_notices.reset(); }
-                inner.config.clip_monitor_on = on;
-                inner.monitor_on.store(on, Ordering::Relaxed);
-                #[cfg(all(target_os = "macos", feature = "fusion"))]
-                crate::clipboard::update_macos_history_ocr(on);
-                push_chrome(&mut inner, ChromeCommand::PushWindowState);
+                self.set_clip_monitor_live(!value);
             }
             "beginWindowMove" => {
                 // `value` true: SPA already invoked Tauri `start_dragging` on pointerdown.
@@ -13376,6 +13378,11 @@ impl HostState {
         #[cfg(all(target_os = "macos", feature = "fusion"))]
         crate::clipboard::update_macos_history_ocr(on);
         push_chrome(&mut inner, ChromeCommand::PushWindowState);
+        #[cfg(target_os = "macos")]
+        if !on {
+            drop(inner);
+            self.revoke_macos_device_sync();
+        }
     }
 
     // Remember only the primary tab. Replaying a full route could reopen a
