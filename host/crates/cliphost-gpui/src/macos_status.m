@@ -760,12 +760,16 @@ static int ecShortcutSmoke(void) {
     [status toggleHistoryAction:status.numberReturn];
     if (ec_history_return_shortcuts() != 2 || clears != cleared+3) return 55;
     [status toggleReturn:pasteBack];
-    [status toggleReturn:pasteBack];
-    if (ec_history_return_shortcuts() || calls != sends || captured != captures) return 56;
     if (!eaclip_workspace_state(&state) || ecWorkspaceMatches(ECWorkspaceNumbers, state.flags) ||
         (state.flags & (ECWorkspaceReturn | ECWorkspaceNumbers | ECWorkspaceDouble)) ||
         state.clipboard[0] || state.capture[0] ||
         ![[menu itemWithTag:ECWorkspace].title isEqual:@"Workspace…"]) return 58;
+    // Re-enabling the parent restores neither opt-in history action.
+    [status toggleReturn:pasteBack];
+    if (ec_history_return_shortcuts() || calls != sends || captured != captures) return 56;
+    if (!eaclip_workspace_state(&state) || !(state.flags & ECWorkspaceReturn) ||
+        (state.flags & (ECWorkspaceNumbers | ECWorkspaceDouble)) ||
+        !ecWorkspaceMatches(ECWorkspaceDouble, state.flags)) return 61;
     ecStatus = nil;
     if (eaclip_workspace_state(&state) || eaclip_workspace_action(ECWorkspaceReturn, 0)) return 59;
     puts("Workspace mirrors the active Mac session and rejects stale shortcut changes.");
