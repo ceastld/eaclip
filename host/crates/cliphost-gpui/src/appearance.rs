@@ -1533,7 +1533,8 @@ pub fn render_minimal_trail(
 pub struct HoverInvocation {
     pub item_id: String,
     pub command: HoverCommand,
-    /// Painted favorite-button bounds in physical screen pixels.
+    /// Painted favorite-button bounds. Mac hover uses view-local points.
+    /// Windows uses physical screen pixels for its native menu hit test.
     pub anchor: Option<(i32, i32, i32, i32)>,
     /// Pointer entry/exit for the favorite chooser; None is an explicit click.
     pub hovered: Option<bool>,
@@ -1708,7 +1709,20 @@ pub fn render_hover_actions(
                 button.on_hover(move |hovered, window, cx| {
                     let mut invocation = hover_invocation.clone();
                     invocation.hovered = Some(*hovered);
-                    invocation.anchor = hover_bounds.borrow().and_then(|bounds| crate::platform::client_rect_on_screen(window, bounds));
+                    #[cfg(all(target_os = "macos", feature = "fusion"))]
+                    {
+                        invocation.anchor = hover_bounds.borrow().and_then(|bounds: gpui::Bounds<gpui::Pixels>| {
+                            let x = f32::from(bounds.origin.x).floor();
+                            let y = f32::from(bounds.origin.y).floor();
+                            let w = f32::from(bounds.right()).ceil() - x;
+                            let h = f32::from(bounds.bottom()).ceil() - y;
+                            (w > 0. && h > 0.).then_some((x as i32, y as i32, w as i32, h as i32))
+                        });
+                    }
+                    #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+                    {
+                        invocation.anchor = hover_bounds.borrow().and_then(|bounds| crate::platform::client_rect_on_screen(window, bounds));
+                    }
                     hover_handler(invocation, window, cx);
                 }).child(canvas(move |bounds, window, _| {
                     *painted_bounds.borrow_mut() = Some(bounds.intersect(&window.content_mask().bounds));

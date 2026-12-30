@@ -2,15 +2,26 @@
 //! Folders with multiple parents retain the precise path the user saw.
 use super::model::{Choices, Folder};
 use cliphost_core::{
+    host::FavoriteSaveSource,
     i18n::{is_english, tr},
     HostState,
 };
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::{json, Value};
 use std::{collections::HashSet, ffi::c_void};
 use tokio::sync::oneshot;
 
 unsafe extern "C" {
     fn eaclip_destination_begin(lease: u64) -> bool;
+    fn eaclip_destination_hover(
+        lease: u64,
+        view: *mut c_void,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        count: u32,
+    ) -> bool;
     fn eaclip_destination_close(lease: u64);
     fn eaclip_pick_destination(
         lease: u64,
@@ -44,6 +55,36 @@ fn unavailable() -> String {
 }
 
 impl Picker {
+    pub(crate) fn begin_hover(
+        lease: u64,
+        window: &gpui::Window,
+        (x, y, width, height): (i32, i32, i32, i32),
+        count: usize,
+    ) -> bool {
+        if width <= 0 || height <= 0 || !(1..=500).contains(&count) {
+            return false;
+        }
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return false;
+        };
+        let RawWindowHandle::AppKit(app) = handle.as_raw() else {
+            return false;
+        };
+        // The bridge validates the actual window and pointer synchronously.
+        // Only a weak owner and its screen-space anchor outlive this borrow.
+        unsafe {
+            eaclip_destination_hover(
+                lease,
+                app.ns_view.as_ptr(),
+                x.into(),
+                y.into(),
+                width.into(),
+                height.into(),
+                count as u32,
+            )
+        }
+    }
+
     pub(crate) fn begin(lease: u64) -> Result<(), String> {
         if unsafe { eaclip_destination_begin(lease) } {
             Ok(())
@@ -146,16 +187,17 @@ impl Destination {
         self,
         host: &HostState,
         ids: Vec<String>,
+        source: FavoriteSaveSource,
     ) -> Result<(String, Option<String>), String> {
         let mut request = json!({"ids": ids, "expectedRevision":self.revision,
             "operationId":format!("favorite-save-{}",uuid::Uuid::new_v4())});
         let (result, label) = if let Some(folder) = self.folder {
             request["parentId"] = Value::String(folder.id);
             request["path"] = json!(folder.path);
-            (host.favorite_save_history(&request)?, folder.label)
+            (source.save_to_folder(host, &request)?, folder.label)
         } else {
             (
-                host.favorite_save_history_to_root(&request)?,
+                source.save_to_root(host, &request)?,
                 tr("总目录", "Root").to_string(),
             )
         };

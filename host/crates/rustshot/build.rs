@@ -11,6 +11,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_quick_save.h");
         println!("cargo:rerun-if-changed=src/macos_pin_ocr.h");
         println!("cargo:rerun-if-changed=src/macos_pin_direct.h");
+        println!("cargo:rerun-if-changed=src/macos_pin_find.h");
         println!("cargo:rerun-if-changed=src/macos_pin_session.h");
         println!("cargo:rerun-if-changed=src/macos_pin_resume.h");
         println!("cargo:rerun-if-changed=src/macos_table.h");

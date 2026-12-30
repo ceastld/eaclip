@@ -29,6 +29,7 @@ static const NSInteger pinHit = -3, closeHit = -2, noHit = -1;
 @property(nonatomic) uint64_t imageRevision;
 @property(nonatomic, strong) NSData *pendingImage;
 @property(nonatomic, strong) NSImage *preview;
+@property(nonatomic, strong) NSAttributedString *richText;
 @property(nonatomic) BOOL unavailable;
 - (void)selectRow:(NSInteger)index;
 - (void)resetPointer;
@@ -82,6 +83,57 @@ static NSDictionary *readModel(const uint8_t *json, size_t len) {
              [model[@"canDelete"] boolValue])) return nil;
     }
     return model;
+}
+
+// Only the worker's bounded text runs cross this boundary. Do not use the
+// AppKit HTML importer, which can resolve resource URLs during conversion.
+static BOOL richNumber(id value, NSUInteger maximum) {
+    if (![value isKindOfClass:NSNumber.class] || isFlag(value)) return NO;
+    double n = [value doubleValue];
+    return isfinite(n) && n >= 0 && n <= maximum && floor(n) == n;
+}
+
+static NSColor *richColor(NSNumber *number) {
+    unsigned int color = number.unsignedIntValue;
+    return [NSColor colorWithSRGBRed:((color >> 16) & 255) / 255.
+        green:((color >> 8) & 255) / 255. blue:(color & 255) / 255. alpha:1];
+}
+
+static NSAttributedString *richPreview(const uint8_t *bytes, size_t length) {
+    if (!bytes || !length || length > 64 * 1024) return nil;
+    NSData *data = [NSData dataWithBytes:bytes length:length];
+    NSArray *runs = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    if (![runs isKindOfClass:NSArray.class] || !runs.count || runs.count > 256) return nil;
+    NSMutableParagraphStyle *paragraph = [NSMutableParagraphStyle new];
+    paragraph.lineSpacing = 3;
+    paragraph.lineBreakMode = NSLineBreakByWordWrapping;
+    NSMutableAttributedString *result = [[NSMutableAttributedString alloc] initWithString:@""];
+    for (NSDictionary *run in runs) {
+        if (![run isKindOfClass:NSDictionary.class] || !validString(run[@"text"],4096) ||
+            ![run[@"text"] length] || !richNumber(run[@"flags"],15)) return nil;
+        NSString *text = run[@"text"];
+        if (text.length + result.length > 8192) return nil;
+        NSUInteger flags = [run[@"flags"] unsignedIntegerValue];
+        NSFont *font = [NSFont systemFontOfSize:14 weight:(flags & 1) ? NSFontWeightBold : NSFontWeightRegular];
+        NSMutableDictionary *attributes = [@{NSFontAttributeName:font, NSParagraphStyleAttributeName:paragraph,
+                                             NSForegroundColorAttributeName:NSColor.labelColor} mutableCopy];
+        if (flags & 2) attributes[NSObliquenessAttributeName] = @0.2;
+        if (flags & 4) attributes[NSUnderlineStyleAttributeName] = @(NSUnderlineStyleSingle);
+        if (flags & 8) attributes[NSStrikethroughStyleAttributeName] = @(NSUnderlineStyleSingle);
+        NSArray *colors = run[@"colors"];
+        if (run.count != (colors ? 3 : 2)) return nil;
+        if (colors) {
+            if (![colors isKindOfClass:NSArray.class] || colors.count != 2 ||
+                !richNumber(colors[0],0xffffff) || !richNumber(colors[1],0xffffff)) return nil;
+            NSColor *light = richColor(colors[0]), *dark = richColor(colors[1]);
+            attributes[NSForegroundColorAttributeName] = [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *a) {
+                NSString *match = [a bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua,NSAppearanceNameDarkAqua]];
+                return [match isEqual:NSAppearanceNameDarkAqua] ? dark : light;
+            }];
+        }
+        [result appendAttributedString:[[NSAttributedString alloc] initWithString:text attributes:attributes]];
+    }
+    return validString(result.string,4096) ? result : nil;
 }
 
 static NSRect usableArea(NSScreen *screen) {
@@ -236,6 +288,7 @@ static NSString *kindSymbol(NSString *type) {
     ++_imageRevision;
     _pendingImage = nil;
     _preview = nil;
+    _richText = nil;
     _unavailable = NO;
     self.needsDisplay = YES;
 }
@@ -399,6 +452,14 @@ static NSString *kindSymbol(NSString *type) {
         NSGraphicsContext.currentContext.imageInterpolation = NSImageInterpolationHigh;
         [_preview drawInRect:frame fromRect:NSZeroRect operation:NSCompositingOperationSourceOver
             fraction:1 respectFlipped:YES hints:nil];
+        [NSGraphicsContext restoreGraphicsState];
+        return;
+    }
+    if (_richText && [item[@"kind"] isEqual:@"html"]) {
+        [NSGraphicsContext saveGraphicsState];
+        NSRectClip(inside);
+        [_richText drawWithRect:inside options:NSStringDrawingUsesLineFragmentOrigin |
+            NSStringDrawingUsesFontLeading | NSStringDrawingTruncatesLastVisibleLine context:nil];
         [NSGraphicsContext restoreGraphicsState];
         return;
     }
@@ -576,6 +637,15 @@ bool ec_quick_panel_contains_pointer(uint64_t session) {
     return activePanel.visible && NSPointInRect(NSEvent.mouseLocation, activePanel.frame);
 }
 
+void ec_quick_panel_rich(uint64_t session, uint32_t index, const uint8_t *runs, size_t len) {
+    if (!NSThread.isMainThread) return;
+    ECQuickSurface *view = surface();
+    if (!view || session != view.session || index != view.selected ||
+        ![view.items[index][@"kind"] isEqual:@"html"]) return;
+    view.richText = richPreview(runs, len);
+    view.needsDisplay = YES;
+}
+
 void ec_quick_panel_image(uint64_t session, uint32_t index, const uint8_t *png, size_t len) {
     if (!NSThread.isMainThread) return;
     ECQuickSurface *view = surface();
@@ -600,6 +670,7 @@ void ec_quick_panel_close(uint64_t session) {
     view.callback = NULL;
     view.pendingImage = nil;
     view.preview = nil;
+    view.richText = nil;
     [retired orderOut:nil];
     [retired close];
 }
@@ -745,6 +816,7 @@ int main(void) {
         }
         items[1] = @{@"kind":@"image", @"title":@"", @"pinned":@NO, @"preview":@""};
         items[2] = @{@"kind":@"masked", @"title":@"", @"pinned":@YES, @"preview":@""};
+        items[3] = @{@"kind":@"html", @"title":@"甲🦀", @"pinned":@NO, @"preview":@"甲🦀\n二\nBlue"};
         NSDictionary *model = @{@"selected":@2, @"items":items, @"canArm":@YES, @"canDelete":@YES};
         testModel = [NSJSONSerialization dataWithJSONObject:model options:0 error:NULL];
         NSData *invalid = [NSJSONSerialization dataWithJSONObject:@{@"selected":@15, @"items":items}
@@ -770,6 +842,30 @@ int main(void) {
         ec_quick_panel_language(51, true);
         CHECK([rowTitle(view.items[1],view.english) isEqual:@"Image"] &&
               [rowPreview(view.items[0],view.english) isEqual:@"Hello\n第二行"] && testCount == 0);
+        NSArray *runs = @[@{@"text":@"1. ",@"flags":@0}, @{@"text":@"甲🦀",@"flags":@1},
+                          @{@"text":@"\n二\n2. ",@"flags":@2},
+                          @{@"text":@"Blue",@"flags":@12,@"colors":@[@0x173f92,@0x91beef]}];
+        NSData *wire = [NSJSONSerialization dataWithJSONObject:runs options:0 error:NULL];
+        ec_quick_panel_rich(51, 2, wire.bytes, wire.length);
+        CHECK(!view.richText && ec_quick_panel_select(51,3));
+        ec_quick_panel_rich(52, 3, wire.bytes, wire.length);
+        ec_quick_panel_rich(51, 2, wire.bytes, wire.length);
+        CHECK(!view.richText && !richPreview(wire.bytes, 65537));
+        ec_quick_panel_rich(51, 3, wire.bytes, wire.length);
+        CHECK([view.richText.string isEqual:@"1. 甲🦀\n二\n2. Blue"] && !view.canPin);
+        NSFont *bold = [view.richText attribute:NSFontAttributeName atIndex:3 effectiveRange:NULL];
+        CHECK(([NSFontManager.sharedFontManager traitsOfFont:bold] & NSBoldFontMask) != 0);
+        NSDictionary *lastStyle = [view.richText attributesAtIndex:view.richText.length-1 effectiveRange:NULL];
+        CHECK(lastStyle[NSForegroundColorAttributeName] && lastStyle[NSUnderlineStyleAttributeName] &&
+              lastStyle[NSStrikethroughStyleAttributeName] && !lastStyle[NSLinkAttributeName]);
+        CHECK(paintFixture(view,NSAppearanceNameAqua) && paintFixture(view,NSAppearanceNameDarkAqua));
+        CHECK(ec_quick_panel_select(51,2) && !view.richText && testCount == 0 && NSApp.keyWindow == key);
+        for (id malformed in @[@{@"text":@"bad",@"flags":@YES}, @{@"text":@"bad",@"flags":@16},
+                               @{@"text":@"bad",@"flags":@0,@"colors":@[@1,@(-1)]},
+                               @{@"text":@"bad",@"flags":@0,@"url":@"file:///never-read"}]) {
+            NSData *bytes = [NSJSONSerialization dataWithJSONObject:@[malformed] options:0 error:NULL];
+            CHECK(!richPreview(bytes.bytes,bytes.length));
+        }
         CHECK(!ec_quick_panel_select(50, 1) && !ec_quick_panel_select(51, 15));
         CHECK(ec_quick_panel_select(51, 14) && view.first + view.visibleRows == 15);
         CHECK(ec_quick_panel_select(51, 0) && view.first == 0 && testCount == 0);
@@ -875,6 +971,7 @@ int main(void) {
         ec_quick_panel_close(57);
         puts("Quick Paste panel interactions passed");
         puts("Quick Paste panel language changes preserved masked content, thumbnails and focus.");
+        puts("Quick Paste rich text passed style, session, masking and read-only checks.");
         return 0;
     }
 }

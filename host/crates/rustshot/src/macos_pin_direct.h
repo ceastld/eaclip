@@ -63,13 +63,16 @@ static VNRecognizeTextRequest *pinReadRequest(void) {
 static void pinDirectFinish(RSPinCanvas *canvas, RSPinDirect *ticket, RSPinReading *reading) {
     if (!ticket || canvas.direct != ticket) return;
     ticket.request = nil;
-    if (canvas.tool || !pinDirectCurrent(canvas,ticket)) {
-        [canvas discardDirect];
+    BOOL finding = canvas.find && canvas.tool == RSReadText && !canvas.reading && !canvas.readingRequest;
+    if ((canvas.tool && !finding) || !pinDirectCurrent(canvas,ticket)) {
+        if (finding) [canvas selectTool:RSNone];
+        else [canvas discardDirect];
         return;
     }
     // Keep a completed ticket even for an empty result so repainting won't
     // spin the recognizer on a photo. E remains an explicit retry.
     ticket.result = reading;
+    if (finding) [canvas finishFindReading:reading];
     if (!reading) return;
     canvas.window.acceptsMouseMovedEvents = YES;
     [canvas.window invalidateCursorRectsForView:canvas];

@@ -43,6 +43,7 @@ fn check_languages() {
 fn main() {
     assert_eq!(rustshot::macos_editor::check_offscreen_canvas(), 0);
     assert_eq!(rustshot::macos_pin::check_offscreen_pin_shortcuts(), 0);
+    println!("Image pin adjustments, OCR find and highlight checks passed");
     println!("Offscreen RustShot canvas, spotlight, magnifier, pin shortcuts, undo, redo and PNG export passed");
     check_languages();
     if let Some(file) = std::env::args_os().nth(1) {

@@ -281,6 +281,8 @@ pub(crate) fn storage_core_favorite_revision(items: &[FavorRecord], roots: &[Str
 }
 #[path = "favorite_save.rs"]
 mod favorite_save;
+#[cfg(any(target_os = "macos", test))]
+pub use favorite_save::FavoriteSaveSource;
 #[cfg(test)]
 #[path = "clipboard_sync_tests.rs"]
 mod clipboard_sync_tests;
@@ -9347,6 +9349,16 @@ impl HostState {
 
     /// Private native UI lease. DOM overlays keep their independent ownership.
     pub fn acquire_native_context_menu(&self, id: u64, owner: &str) -> bool {
+        self.acquire_menu(id, owner, true)
+    }
+
+    /// A delayed pointer event must never replace a newer explicit command.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn try_acquire_history_star(&self, id: u64) -> bool {
+        self.acquire_menu(id, "clipboard", false)
+    }
+
+    fn acquire_menu(&self, id: u64, owner: &str, replace: bool) -> bool {
         let foreground = self.native_context_menu_foreground();
         let foreground_epoch = crate::active_window::raw_foreground_epoch();
         let mut inner = self.inner.lock();
@@ -9358,6 +9370,9 @@ impl HostState {
             _ => return false,
         };
         if let Some(old) = inner.native_context_menu {
+            if !replace {
+                return false;
+            }
             release_native_context_menu_locked(&mut inner, old.id);
         }
         inner.super_menu.native_keyboard.retire_binding();

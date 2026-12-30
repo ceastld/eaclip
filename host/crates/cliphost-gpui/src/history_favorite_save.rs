@@ -286,7 +286,8 @@ impl ClipboardPreview {
             self.save_favorite_to_root(ids, cx);
             return;
         }
-        // AppKit's destination sheet opens on explicit selection only.
+        // Mac hover is routed to macos_star_hover with its owning GPUI
+        // window. A click still uses the shared root-save path above.
         if cfg!(target_os = "macos") {
             return;
         }

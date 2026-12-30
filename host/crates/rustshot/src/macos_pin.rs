@@ -80,6 +80,10 @@ unsafe extern "C" {
     #[cfg(test)]
     fn rustshot_macos_pin_test_reading() -> bool;
     #[cfg(test)]
+    fn rustshot_macos_pin_test_find() -> i32;
+    #[cfg(test)]
+    fn rustshot_macos_pin_test_adjustments() -> i32;
+    #[cfg(test)]
     fn rustshot_macos_pin_test_redacted_png() -> bool;
     #[cfg(test)]
     fn rustshot_macos_pin_test_manager_preview() -> bool;
@@ -508,6 +512,16 @@ mod tests {
             Err(PinError::Unavailable)
         );
         assert_eq!(unsafe { rustshot_macos_pin_test_session(true) }, 0);
+    }
+
+    #[test]
+    fn pin_adjustments_preserve_png_alpha_redactions_and_history() {
+        assert_eq!(unsafe { rustshot_macos_pin_test_adjustments() }, 0);
+    }
+
+    #[test]
+    fn pin_find_handles_graphemes_overlaps_stale_results_and_limits() {
+        assert_eq!(unsafe { rustshot_macos_pin_test_find() }, 0);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! and core window ticket must both survive asynchronous loading.
 use super::macos_history_share as share;
 use super::macos_return_ui::{Mode, Selection};
+use super::macos_star::Star;
 use super::{json, tr, ActionNotice, ClipboardPreview, Context, HashSet, UiModel};
 use crate::macos_file_preview::Candidate;
 use crate::macos_text_tools::{Outcome, Owner};
@@ -318,35 +319,149 @@ impl ClipboardPreview {
     }
 
     pub(super) fn open_macos_destination(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        self.choose_history_folder(ids, None, cx);
+    }
+
+    fn macos_star_current(&self, star: &Star, lease: Option<u64>, cx: &gpui::App) -> bool {
+        matches!(&self.model, UiModel::Live(service) if !service.isolated())
+            && !cliphost_core::is_headless()
+            && !cliphost_core::NATIVE_ACCEPTANCE_BUILD
+            && !self.snapshot
+            && !self.favorites_active
+            && !self.loading
+            && !self.exit_pending
+            && !self.native_dragging
+            && !cx.has_active_drag()
+            && !self.scrollbar_drag_active(cx)
+            && !self.favorite_root_saving
+            && !self.list_overlay_open()
+            && self.menu_lease.is_none()
+            && self.favorite_lease == lease
+            && !self.search.read(cx).is_composing()
+            && self.page_generation == self.generation
+            && star.current(
+                &self.selected_id,
+                &self.selected_ids,
+                self.generation,
+                self.native_session,
+            )
+            && star.available(
+                self.page.rows.iter().map(|row| row.item.id.as_str()),
+                &self.history_delete_pending,
+            )
+    }
+
+    pub(super) fn macos_star_hover(
+        &mut self,
+        id: String,
+        anchor: Option<(i32, i32, i32, i32)>,
+        entered: bool,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !entered {
+            // Once visible the child panel owns the leave delay, so crossing
+            // the space between the button and panel cannot cancel a pick.
+            if self
+                .favorite_hover_pending
+                .as_ref()
+                .is_some_and(|(pending, _)| pending == &id)
+            {
+                self.cancel_favorite_hover();
+            }
+            return;
+        }
+        let Some(anchor) = anchor else { return };
+        if self.favorite_trigger_id.as_ref() == Some(&id) {
+            return;
+        }
+        if self.favorite_trigger_id.is_some() {
+            self.close_menu(cx);
+        }
+        self.cancel_favorite_hover();
+        let Some(star) = Star::capture(
+            id.clone(),
+            &self.selected_id,
+            self.selected_ids.clone(),
+            self.generation,
+            self.native_session,
+        ) else {
+            return;
+        };
+        if !self.macos_star_current(&star, None, cx) {
+            return;
+        }
+        let epoch = self.favorite_hover_epoch;
+        self.favorite_hover_pending = Some((id, epoch));
+        self.favorite_hover_task = Some(cx.spawn_in(window, async move |this, cx| {
+            gpui::Timer::after(crate::motion::FAVORITE_SAVE_OPEN).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if view.favorite_hover_pending.as_ref() != Some(&(star.trigger.clone(), epoch))
+                    || view.favorite_hover_epoch != epoch
+                {
+                    return;
+                }
+                view.favorite_hover_pending = None;
+                if view.macos_star_current(&star, None, cx) {
+                    view.choose_history_folder(star.ids.clone(), Some((star, window, anchor)), cx);
+                }
+            });
+        }));
+    }
+
+    fn choose_history_folder(
+        &mut self,
+        ids: Vec<String>,
+        hover: Option<(Star, &gpui::Window, (i32, i32, i32, i32))>,
+        cx: &mut Context<Self>,
+    ) {
         use crate::favorite_save::macos_destination::Picker;
         if self.favorite_root_saving {
             return;
         }
-        let Some(selection) = self
-            .macos_selection(cx)
-            .filter(|s| !s.favorite && s.ids == ids && s.actions.contains(&ItemAction::FavoriteTo))
-        else {
-            return;
+        let selection = if hover.is_none() {
+            let Some(selected) = self.macos_selection(cx).filter(|s| {
+                !s.favorite && s.ids == ids && s.actions.contains(&ItemAction::FavoriteTo)
+            }) else {
+                return;
+            };
+            Some(selected)
+        } else {
+            None
         };
         let Some(host) = self.model.host() else {
             return;
         };
         let lease = crate::menu::next_lease();
-        if !host.acquire_native_context_menu(lease, "clipboard") {
-            return;
-        }
+        let star = if let Some((star, window, anchor)) = hover {
+            if !Picker::begin_hover(lease, window, anchor, ids.len()) {
+                return;
+            }
+            if !host.try_acquire_history_star(lease) {
+                Picker::close(lease);
+                return;
+            }
+            Some(star)
+        } else {
+            if !host.acquire_native_context_menu(lease, "clipboard") {
+                return;
+            }
+            if let Err(error) = Picker::begin(lease) {
+                host.release_native_context_menu(lease);
+                self.show_notice(error, cx);
+                return;
+            }
+            None
+        };
         let Ok(ticket) = host.capture_native_clipboard_action(None) else {
+            Picker::close(lease);
             host.release_native_context_menu(lease);
             return;
         };
-        if let Err(error) = Picker::begin(lease) {
-            host.release_native_context_menu(lease);
-            self.show_notice(error, cx);
-            return;
-        }
         self.cancel_favorite_hover();
         self.cancel_native_hover();
         self.favorite_lease = Some(lease);
+        self.favorite_trigger_id = star.as_ref().map(|s| s.trigger.clone());
         self.action_reply_sequence = self.action_reply_sequence.wrapping_add(1);
         let scope = self.action_reply_sequence;
         let count = ids.len();
@@ -360,21 +475,43 @@ impl ClipboardPreview {
                     .to_owned()
                 };
                 let worker = host.clone();
-                let picker = cx
+                let snapshot_ticket = ticket.clone();
+                let (picker, source, ids) = cx
                     .background_executor()
-                    .spawn(async move { Picker::load(&worker) })
+                    .spawn(async move {
+                        let source = worker.capture_favorite_save_source(&ids, &snapshot_ticket, lease)?;
+                        Ok::<_, String>((Picker::load(&worker)?, source, ids))
+                    })
                     .await?;
                 let valid = |view: &ClipboardPreview, app: &gpui::App| {
                     view.action_reply_sequence == scope
                         && !view.favorite_root_saving
-                        && view.macos_selection_for(app, Some(lease)).as_ref() == Some(&selection)
+                        && match (&star, &selection) {
+                            (Some(star), None) => view.macos_star_current(star, Some(lease), app),
+                            (None, Some(selection)) => view.macos_selection_for(app, Some(lease)).as_ref() == Some(selection),
+                            _ => false,
+                        }
                         && host.native_context_menu_is_current(lease)
                         && host.is_native_clipboard_action_current(&ticket)
                 };
                 if !this.update(cx, |view, cx| valid(view, cx)).unwrap_or(false) {
                     return Err(stale());
                 }
-                let Some(destination) = picker.choose(lease).await? else {
+                // Retire a stale hover panel even if it is still under the
+                // pointer. AppKit only sees labels, never a history item.
+                let pending = picker.choose(lease);
+                tokio::pin!(pending);
+                let chosen = loop {
+                    tokio::select! {
+                        choice = &mut pending => break choice?,
+                        _ = gpui::Timer::after(std::time::Duration::from_millis(180)), if star.is_some() => {
+                            if !this.update(cx, |view, cx| valid(view, cx)).unwrap_or(false) {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                };
+                let Some(destination) = chosen else {
                     return Ok(None);
                 };
                 if !this.update(cx, |view, cx| valid(view, cx)).unwrap_or(false) {
@@ -388,7 +525,7 @@ impl ClipboardPreview {
                         {
                             return Err(stale());
                         }
-                        destination.save(&worker, ids).map(Some)
+                        destination.save(&worker, ids, source).map(Some)
                     })
                     .await
             }
@@ -398,6 +535,7 @@ impl ClipboardPreview {
             let _ = this.update(cx, |this, cx| {
                 if this.favorite_lease == Some(lease) {
                     this.favorite_lease = None;
+                    this.favorite_trigger_id = None;
                     cx.notify();
                 }
                 if this.exit_pending || this.action_reply_sequence != scope {

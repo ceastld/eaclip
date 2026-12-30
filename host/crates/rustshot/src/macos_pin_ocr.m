@@ -48,6 +48,46 @@ static RSPinSpan *span(NSRange range, CGRect box) {
 @property(nonatomic,readwrite) BOOL incomplete;
 @end
 
+@interface RSPinHits ()
+@property(nonatomic,weak) RSPinReading *source;
+@property(nonatomic,copy) NSArray<NSValue *> *ranges;
+@property(nonatomic,copy) NSArray<RSPinSpan *> *spans;
+@property(nonatomic,readwrite) BOOL truncated;
+@end
+
+@implementation RSPinHits
+- (NSUInteger)count { return _ranges.count; }
+- (BOOL)selectIndex:(NSUInteger)index inReading:(RSPinReading *)reading {
+    if (!reading || reading != _source || reading.reviewing || index >= self.count) return NO;
+    [reading endSelectionDrag];
+    reading.selected = _ranges[index].rangeValue;
+    return YES;
+}
+- (NSArray<NSValue *> *)boxes {
+    if (!_source || _source.reviewing || _truncated || !_spans.count) return nil;
+    NSMutableArray *boxes = [NSMutableArray arrayWithCapacity:_spans.count];
+    for (RSPinSpan *word in _spans) [boxes addObject:[NSValue valueWithRect:word.box]];
+    return [boxes copy];
+}
+- (void)drawInFrame:(NSRect)frame current:(NSUInteger)current {
+    if (!_source || _source.reviewing || current >= self.count) return;
+    NSRange range = _ranges[current].rangeValue;
+    NSBezierPath *all = [NSBezierPath bezierPath], *active = [NSBezierPath bezierPath];
+    for (RSPinSpan *word in _spans) {
+        NSRect rect = projectBox(word.box,frame);
+        [all appendBezierPathWithRect:rect];
+        if (NSIntersectionRange(range,word.range).length) [active appendBezierPathWithRect:rect];
+    }
+    [[NSColor colorWithSRGBRed:1 green:.82 blue:0 alpha:.42] setFill];
+    [all fill];
+    [[NSColor.systemOrangeColor colorWithAlphaComponent:.45] setFill];
+    [active fill];
+    [NSColor.systemOrangeColor setStroke];
+    active.lineWidth = 2;
+    [active stroke];
+}
+@end
+
 @implementation RSPinReading
 - (instancetype)init {
     if ((self = [super init])) {
@@ -60,6 +100,41 @@ static RSPinSpan *span(NSRange range, CGRect box) {
 }
 - (NSString *)selectedText {
     return self.reviewing || !self.selected.length ? nil : [self.text substringWithRange:self.selected];
+}
+- (RSPinHits *)findLiteral:(NSString *)query {
+    if (self.reviewing || !self.text.length || !query.length || query.length > RSMaxFindQuery ||
+        ![query stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length) return nil;
+    // Match the original UTF-16 literally, including overlapping matches. A
+    // partial emoji or combining sequence must never become a copy range.
+    RSPinHits *result = [RSPinHits new];
+    result.source = self;
+    NSMutableArray *ranges = [NSMutableArray array];
+    NSMutableArray *spans = [NSMutableArray array];
+    NSUInteger cursor = 0, first = 0, used = 0;
+    while (cursor < self.text.length) {
+        NSRange range = [self.text rangeOfString:query options:NSLiteralSearch
+            range:NSMakeRange(cursor,self.text.length-cursor)];
+        if (range.location == NSNotFound) break;
+        cursor = NSMaxRange([self.text rangeOfComposedCharacterSequenceAtIndex:range.location]);
+        if (!NSEqualRanges(range,[self.text rangeOfComposedCharacterSequencesForRange:range])) continue;
+        if (ranges.count == RSMaxFindHits) { result.truncated = YES; break; }
+        while (first < self.words.count && NSMaxRange(self.words[first].range) <= range.location) ++first;
+        if (first >= self.words.count || self.words[first].range.location >= NSMaxRange(range)) {
+            result.truncated = YES;
+            break;
+        }
+        // A measured word may cover several hits. Include each box just once,
+        // and never offer a partial batch for permanent highlighting.
+        NSUInteger begin = MAX(first,used);
+        used = begin;
+        while (used < self.words.count && self.words[used].range.location < NSMaxRange(range)) ++used;
+        if (spans.count+used-begin > RSMaxFindBoxes) { result.truncated = YES; break; }
+        for (NSUInteger j=begin; j<used; ++j) [spans addObject:self.words[j]];
+        [ranges addObject:[NSValue valueWithRange:range]];
+    }
+    result.ranges = ranges;
+    result.spans = spans;
+    return result;
 }
 - (BOOL)canReview { return !self.incomplete && self.matches.count > 0; }
 - (NSUInteger)matchCount { return self.matches.count; }
@@ -340,6 +415,34 @@ CGImageRef rsPinRedact(CGImageRef image, NSArray<NSValue *> *boxes) {
 
 // Synthetic ranges only. This fixture needs no AppKit window, Vision model,
 // permission prompt or general pasteboard.
+int rustshot_macos_pin_test_find(void) {
+    @autoreleasepool {
+        RSPinReading *r = directWords();
+        RSPinHits *hits = [r findLiteral:@"a"];
+        if (hits.count != 3 || hits.truncated || hits.boxes.count != 3 || r.selectedText ||
+            [hits selectIndex:0 inReading:directWords()] || [hits selectIndex:3 inReading:r]) return 1;
+        if (![hits selectIndex:1 inReading:r] || ![r.selectedText isEqual:@"a"] ||
+            r.selected.location != 11 || [r findLiteral:@"A"].count != 1) return 2;
+        RSPinHits *emoji = [r findLiteral:@"🎨"];
+        if (emoji.count != 1 || ![emoji selectIndex:0 inReading:r] || ![r.selectedText isEqual:@"🎨"] ||
+            [r findLiteral:@" \n"] || [r findLiteral:@"🎨\nBra"].boxes.count != 2) return 3;
+        [r beginReview];
+        if ([r findLiteral:@"Bravo"] || [hits selectIndex:0 inReading:r] || hits.boxes || r.selectedText) return 4;
+        r = [RSPinReading new];
+        r.text = @"aaaa e\u0301 👩‍💻";
+        [r.words addObject:span(NSMakeRange(0,r.text.length),CGRectMake(0,0,1,1))];
+        hits = [r findLiteral:@"aa"];
+        if (hits.count != 3 || hits.boxes.count != 1 || [r findLiteral:@"e"].count ||
+            [r findLiteral:@"👩"].count || [r findLiteral:@"👩‍💻"].count != 1) return 5;
+        r = [RSPinReading new];
+        r.text = [@"文" stringByPaddingToLength:RSMaxFindHits+1 withString:@"文" startingAtIndex:0];
+        [r.words addObject:span(NSMakeRange(0,r.text.length),CGRectMake(0,0,1,1))];
+        hits = [r findLiteral:@"文"];
+        if (!hits.truncated || hits.count != RSMaxFindHits || hits.boxes || [r findLiteral:r.text]) return 6;
+        return 0;
+    }
+}
+
 bool rustshot_macos_pin_test_reading(void) {
     @autoreleasepool {
         RSPinReading *direct = directWords();
