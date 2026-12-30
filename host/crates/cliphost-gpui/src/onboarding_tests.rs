@@ -1,6 +1,22 @@
 use super::*;
 
 #[test]
+fn only_the_quicker_distribution_opts_out_of_the_tray() {
+    let root = tempfile::tempdir().unwrap();
+    let manifest = root.path().join("build-info.json");
+    assert!(!quicker_package(&manifest));
+    for (contents, quicker) in [
+        ("invalid", false),
+        (r#"{"packageName":"cea.cliphost.rust","launcherVersion":"1.0.0.0"}"#, false),
+        (r#"{"distribution":"unknown"}"#, false),
+        (r#"{"packageName":"cea.cliphost.rust","distribution":"quicker"}"#, true),
+    ] {
+        fs::write(&manifest, contents).unwrap();
+        assert_eq!(quicker_package(&manifest), quicker, "{contents}");
+    }
+}
+
+#[test]
 fn new_profile_stays_pending_until_dismissal_even_after_background_bootstrap() {
     let root = tempfile::tempdir().unwrap();
     let paths = AppPaths::from_data_root(root.path().into());
@@ -26,7 +42,7 @@ fn upgrade_legacy_database_and_config_only_profiles_are_not_new() {
         let paths = AppPaths::from_data_root(root.path().into());
         paths.ensure().unwrap();
         fs::write(root.path().join(existing), b"existing").unwrap();
-        prepare(&paths).unwrap();
+        prepare_profile(&paths, || panic!("existing profiles must not use package defaults")).unwrap();
         assert!(!paths.configs.join(PENDING).exists(), "{existing}");
         #[cfg(all(windows, feature = "fusion"))]
         {
@@ -37,6 +53,63 @@ fn upgrade_legacy_database_and_config_only_profiles_are_not_new() {
             assert!(!claim_capture_intro(&paths.configs).unwrap());
         }
     }
+}
+
+#[test]
+fn quicker_tray_default_survives_background_start_and_skip_but_never_resets_a_choice() {
+    if !in_isolated_setup_process() { return; }
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    for (quicker, expected) in [(true, false), (false, true)] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_data_root(root.path().into());
+        paths.ensure().unwrap();
+        prepare_profile(&paths, || quicker).unwrap();
+        let host = HostState::open_for_launch(paths.clone(), 0, true).unwrap();
+        assert!(pending(&host));
+        assert_eq!(host.show_tray_icon(), expected);
+        host.flush_for_shutdown();
+        drop(host);
+
+        // Setup may be shown in a later session, even after switching packages.
+        prepare_profile(&paths, || !quicker).unwrap();
+        let host = HostState::open(paths.clone(), 0).unwrap();
+        let original = Choices::read(&host).unwrap();
+        assert_eq!(original.show_tray_icon, expected);
+        complete(&paths.configs).unwrap();
+        host.flush_for_shutdown();
+        drop(host);
+
+        prepare_profile(&paths, || !quicker).unwrap();
+        let host = HostState::open(paths.clone(), 0).unwrap();
+        assert!(!pending(&host));
+        assert_eq!(host.show_tray_icon(), expected);
+        let mut draft = original.clone();
+        draft.show_tray_icon = !expected;
+        draft.save(&original, &host).unwrap();
+        assert_eq!(host.show_tray_icon(), !expected);
+        // An unchanged guide must not undo an edit from Workspace.
+        original.save(&original, &host).unwrap();
+        host.flush_for_shutdown();
+        drop(host);
+
+        prepare_profile(&paths, || quicker).unwrap();
+        let host = HostState::open(paths, 0).unwrap();
+        assert_eq!(Choices::read(&host).unwrap().show_tray_icon, !expected);
+        host.flush_for_shutdown();
+    }
+}
+
+#[test]
+fn quicker_preserves_existing_window_preferences_even_without_a_database() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = AppPaths::from_data_root(root.path().into());
+    paths.ensure().unwrap();
+    let file = paths.data_root.join("clip-host-ui-preferences.json");
+    let prefs = br#"{"showTrayIcon":true,"closeBehavior":"ExitApplication"}"#;
+    fs::write(&file, prefs).unwrap();
+    prepare_profile(&paths, || true).unwrap();
+    assert_eq!(fs::read(file).unwrap(), prefs);
 }
 
 #[test]

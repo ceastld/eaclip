@@ -10634,6 +10634,19 @@ impl HostState {
         self.inner.lock().ui.show_tray_icon
     }
 
+    /// Seed a new profile before startup, without replacing existing window preferences.
+    pub fn initialize_tray_icon(paths: &AppPaths, show: bool) -> std::io::Result<()> {
+        let path = paths.data_root.join(UI_PREFERENCES_FILE);
+        if !path.try_exists()? {
+            save_json(&path, &json!({ "showTrayIcon": show })).map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_show_tray_icon(&self, show: bool) -> Result<(), String> {
+        self.save_ui_preferences(None, Some(show))
+    }
+
     pub fn main_host_state_dto(&self) -> Value {
         let connection = self.quicker_rpc.connection_state();
         let listening = self.verb_rpc_listening.load(Ordering::Acquire);
@@ -10793,7 +10806,7 @@ impl HostState {
             }
             "setShowTrayIcon" => {
                 let show = body.get("show").and_then(|v| v.as_bool()).unwrap_or(true);
-                match self.save_ui_preferences(None, Some(show)) {
+                match self.set_show_tray_icon(show) {
                     Ok(()) => json!({ "ok": true, "showTrayIcon": show }),
                     Err(error) => self.ui_preferences_save_failed(command, error),
                 }
@@ -10872,7 +10885,7 @@ impl HostState {
         let (path, prefs) = {
             let inner = self.inner.lock();
             (
-                inner.paths.data_root.join("clip-host-ui-preferences.json"),
+                inner.paths.data_root.join(UI_PREFERENCES_FILE),
                 UiPreferences {
                     close_behavior: close_behavior.unwrap_or(&inner.ui.close_behavior).into(),
                     show_tray_icon: show_tray_icon.unwrap_or(inner.ui.show_tray_icon),
@@ -10906,7 +10919,7 @@ impl HostState {
                 return Ok(());
             }
             (
-                inner.paths.data_root.join("clip-host-ui-preferences.json"),
+                inner.paths.data_root.join(UI_PREFERENCES_FILE),
                 UiPreferences {
                     close_behavior: inner.ui.close_behavior.clone(),
                     show_tray_icon: inner.ui.show_tray_icon,
@@ -17061,6 +17074,8 @@ fn persisted_clip_config(cfg: &ClipConfigDto) -> Result<Value, String> {
     Ok(value)
 }
 
+const UI_PREFERENCES_FILE: &str = "clip-host-ui-preferences.json";
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UiPreferences {
@@ -17103,7 +17118,7 @@ fn default_show_tray() -> bool {
 }
 
 fn load_ui_preferences(paths: &AppPaths) -> UiPreferences {
-    load_json(&paths.data_root.join("clip-host-ui-preferences.json")).unwrap_or(UiPreferences {
+    load_json(&paths.data_root.join(UI_PREFERENCES_FILE)).unwrap_or(UiPreferences {
         close_behavior: default_close_behavior(),
         show_tray_icon: default_show_tray(),
         recent_colors: Vec::new(),

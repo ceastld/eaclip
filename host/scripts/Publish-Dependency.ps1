@@ -172,6 +172,8 @@ function Prepare-RustDependency {
         throw 'The standalone manifest must contain the executable and redistributable VC runtime.'
     }
     $info['packageName'] = $packageName
+    # The standalone package shares the same package name and install directory.
+    $info['distribution'] = 'quicker'
     $info['version'] = $Version
     $info['renderer'] = $Renderer.ToLowerInvariant()
     # Existing launchers read this field as the compatibility floor, not the build version.
