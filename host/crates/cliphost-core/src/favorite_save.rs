@@ -8,6 +8,104 @@ const RECENT_LIMIT: usize = 3;
 const MAX_PATH_DEPTH: usize = 128;
 const MAX_STATE_BYTES: u64 = 64 * 1024;
 
+/// Opaque history snapshot for the native folder chooser. Keep only row
+/// identities and fingerprints while the user browses or searches.
+pub struct FavoriteSaveSource {
+    ticket: NativeClipboardActionRequest,
+    lease: u64,
+    rows: Vec<(String, blake3::Hash)>,
+}
+
+fn changed_source() -> String {
+    tr(
+        "记录或窗口已变化，请重新选择要收藏的内容。",
+        "The items or window changed. Select the items to save again.",
+    )
+    .into()
+}
+
+fn fingerprint(record: &ClipRecord) -> Result<blake3::Hash, String> {
+    let mut sum = blake3::Hasher::new();
+    serde_json::to_writer(&mut sum, record).map_err(|_| changed_source())?;
+    Ok(sum.finalize())
+}
+
+impl FavoriteSaveSource {
+    pub(super) fn check_owner(
+        &self,
+        host: &HostState,
+        inner: &HostInner,
+        ids: &[String],
+    ) -> Result<(), String> {
+        if !inner.native_context_menu.is_some_and(|menu| {
+            menu.id == self.lease && menu.owner == "clipboard"
+        }) || host.verify_native_clipboard_action_locked(inner, &self.ticket).is_err()
+            || !self.rows.iter().map(|(id, _)| id).eq(ids)
+        {
+            return Err(changed_source());
+        }
+        let hidden = inner.deferred_hidden.try_lock().ok_or_else(changed_source)?;
+        if ids.iter().any(|id| {
+            hidden.contains(id)
+                || inner.pending_clear.as_ref().is_some_and(|clear| clear.ids.contains(id))
+        }) {
+            return Err(changed_source());
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_row(&self, index: usize, row: &ClipRecord) -> Result<(), String> {
+        let (id, expected) = self.rows.get(index).ok_or_else(changed_source)?;
+        if id != &row.id || *expected != fingerprint(row)? {
+            return Err(changed_source());
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub fn save_to_folder(self, host: &HostState, params: &Value) -> Result<Value, String> {
+        host.save_history_folder(params, Some(&self))
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub fn save_to_root(self, host: &HostState, params: &Value) -> Result<Value, String> {
+        host.save_history_root(params, Some(&self))
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl HostState {
+    /// Runs on the chooser's worker. A folder decision cannot be reused for
+    /// a new list session, a reordered selection or edited history contents.
+    pub fn capture_favorite_save_source(
+        &self,
+        ids: &[String],
+        ticket: &NativeClipboardActionRequest,
+        lease: u64,
+    ) -> Result<FavoriteSaveSource, String> {
+        let mut seen = HashSet::new();
+        if !(1..=500).contains(&ids.len())
+            || ids.iter().any(|id| id.is_empty() || !seen.insert(id))
+            || !self.native_context_menu_is_current(lease)
+            || self.verify_native_clipboard_action_locked(&self.inner.lock(), ticket).is_err()
+        {
+            return Err(changed_source());
+        }
+        let mut rows = Vec::with_capacity(ids.len());
+        {
+            let store = self.store();
+            let db = store.lock();
+            for id in ids {
+                let item = db.get_clip(id).map_err(|_| changed_source())?;
+                rows.push((id.clone(), fingerprint(&item)?));
+            }
+        }
+        let source = FavoriteSaveSource { ticket: ticket.clone(), lease, rows };
+        source.check_owner(self, &self.inner.lock(), ids)?;
+        Ok(source)
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SaveState {
@@ -155,13 +253,17 @@ impl HostState {
     /// Reuses the structural transaction/receipt/undo without recording a recent
     /// folder, since the top level is a synthetic location rather than a folder.
     pub fn favorite_save_history_to_root(&self, params: &Value) -> Result<Value, String> {
+        self.save_history_root(params, None)
+    }
+
+    fn save_history_root(&self, params: &Value, source: Option<&FavoriteSaveSource>) -> Result<Value, String> {
         let request: RootSaveRequest = serde_json::from_value(params.clone()).map_err(|error| {
             format!(
                 "{}: {error}",
                 tr("总目录收藏请求无效", "Invalid root favorite request")
             )
         })?;
-        let mut result = self.favorite_drag_apply_internal(
+        let mut result = self.favorite_drag_apply_checked(
             &json!({
                 "sourceKind": "history",
                 "sourceParentId": null,
@@ -174,6 +276,7 @@ impl HostState {
                 "operationId": request.operation_id,
             }),
             true,
+            source,
         )?;
         let label = tr("总目录", "Root");
         result["savedFolder"] = json!({"id":"root", "path":[], "title":label, "pathLabel":label});
@@ -204,6 +307,10 @@ impl HostState {
     /// owns payload retention, atomic persistence, conflict checks and undo.
     /// `path` is an optional ordered occurrence path, including the target ID.
     pub fn favorite_save_history(&self, params: &Value) -> Result<Value, String> {
+        self.save_history_folder(params, None)
+    }
+
+    fn save_history_folder(&self, params: &Value, source: Option<&FavoriteSaveSource>) -> Result<Value, String> {
         let request: SaveRequest = serde_json::from_value(params.clone()).map_err(|error| {
             format!(
                 "{}: {error}",
@@ -234,7 +341,7 @@ impl HostState {
             )
             .into());
         }
-        let mut result = self.favorite_drag_apply(&json!({
+        let mut result = self.favorite_drag_apply_checked(&json!({
             "sourceKind": "history",
             "sourceParentId": null,
             "itemIds": request.ids,
@@ -244,7 +351,7 @@ impl HostState {
             "copy": true,
             "expectedRevision": request.expected_revision,
             "operationId": request.operation_id,
-        }))?;
+        }), false, source)?;
         // Recents are best-effort presentation state. Failure here must never
         // turn an already committed save into a failure that invites a retry.
         let current = match self.favor_tree() {
@@ -309,6 +416,63 @@ mod tests {
         json!({"ids":ids,"parentId":path.last(),"path":path,
             "expectedRevision":host.favorite_drag_revision().unwrap(),
             "operationId":Uuid::new_v4().simple().to_string()})
+    }
+
+    #[test]
+    fn macos_favorite_picker_binds_history_order_window_and_content_until_save() {
+        let (_dir, host) = fixture();
+        let folder_id = folder(&host, "Work", None);
+        let a = history(&host, "alpha");
+        let b = history(&host, "beta");
+        let ids = [a.clone(), b.clone()];
+        host.set_window_runtime_ready(true);
+        host.set_clipboard_web_view_ready(true);
+        {
+            let mut inner = host.inner.lock();
+            inner.host_hwnd = 100;
+            inner.window_visible = true;
+        }
+        let capture = |lease| {
+            assert!(host.acquire_native_context_menu(lease, "clipboard"));
+            let ticket = host.capture_native_clipboard_action(None).unwrap();
+            host.capture_favorite_save_source(&ids, &ticket, lease).unwrap()
+        };
+        let initial = host.favorite_save_choices().unwrap();
+        let batch = || request(&host, &[&a, &b], &[&folder_id]);
+        let old = capture(1);
+        assert!(!host.try_acquire_history_star(2));
+        assert!(host.native_context_menu_is_current(1));
+        let other = capture(2);
+        assert!(old.save_to_folder(&host, &batch()).is_err());
+        assert!(other.save_to_folder(&host, &request(&host, &[&b, &a], &[&folder_id])).is_err());
+        let hidden = capture(3);
+        host.inner.lock().deferred_hidden.lock().insert(b.clone());
+        assert!(hidden.save_to_folder(&host, &batch()).is_err());
+        host.inner.lock().deferred_hidden.lock().remove(&b);
+        let stale = capture(4);
+        let mut edited = host.store().lock().get_clip(&b).unwrap();
+        edited.title = Some("Edited while browsing".into());
+        host.store().lock().save_clip(&edited).unwrap();
+        assert!(stale.save_to_folder(&host, &batch()).is_err());
+        let moved = capture(5);
+        host.inner.lock().host_hwnd = 101;
+        assert!(moved.save_to_folder(&host, &batch()).is_err());
+        assert_eq!(host.favorite_save_choices().unwrap(), initial);
+
+        let saved = capture(6).save_to_folder(&host, &batch()).unwrap();
+        assert_eq!(saved["createdIds"].as_array().unwrap().len(), 2);
+        assert_eq!(saved["savedFolder"]["id"], folder_id);
+        host.favorite_drag_undo(&json!({"undoId": saved["undoId"]})).unwrap();
+        assert!(host.store().lock().get_favor(&folder_id).unwrap().children.is_empty());
+        let source = capture(7);
+        let root = json!({"ids": ids, "expectedRevision": host.favorite_drag_revision().unwrap(),
+            "operationId": Uuid::new_v4().to_string()});
+        let saved = source.save_to_root(&host, &root).unwrap();
+        assert_eq!(saved["savedFolder"]["id"], "root");
+        assert_eq!(saved["createdIds"].as_array().unwrap().len(), 2);
+        host.release_native_context_menu(7);
+        assert!(host.try_acquire_history_star(8));
+        host.release_native_context_menu(8);
     }
 
     #[test]

@@ -537,6 +537,15 @@ impl HostState {
     /// Only the native star's explicit root-save command may allow historical
     /// content at the top level. Ordinary drag/drop keeps its existing rules.
     pub(super) fn favorite_drag_apply_internal(&self, params: &Value, allow_history_root: bool) -> Result<Value, String> {
+        self.favorite_drag_apply_checked(params, allow_history_root, None)
+    }
+
+    pub(super) fn favorite_drag_apply_checked(
+        &self,
+        params: &Value,
+        allow_history_root: bool,
+        source: Option<&favorite_save::FavoriteSaveSource>,
+    ) -> Result<Value, String> {
         self.require_writable_document_view()?;
         let request: DragRequest =
             serde_json::from_value(params.clone()).map_err(|e| format!("拖动请求无效：{e}"))?;
@@ -569,6 +578,9 @@ impl HostState {
         let _operation = self.settings_operation.lock();
         let (store, paths, mut favor) = {
             let inner = self.inner.lock();
+            if let Some(source) = source {
+                source.check_owner(self, &inner, &request.item_ids)?;
+            }
             (
                 inner.store.clone(),
                 inner.paths.clone(),
@@ -613,6 +625,9 @@ impl HostState {
                     continue;
                 }
                 let clip = db.get_clip(id).map_err(|_| "来源历史已不存在。")?;
+                if let Some(source) = source {
+                    source.check_row(created.len(), &clip)?;
+                }
                 let mut item = FavorRecord::from_clip(&clip, request.target_parent_id.clone());
                 item = db.core_output_favor(&item).map_err(|e| e.to_string())?;
                 let history_hash = (clip.kind == ClipKind::ImageClipItem).then_some(clip.content_hash.as_str());
@@ -879,6 +894,14 @@ impl HostState {
             result.clone(),
         );
         save_state(&db, &drag_state)?;
+        if let Some(source) = source {
+            // This transaction owns the store. Never wait for a UI operation
+            // that could already hold the host lock and be waiting on us.
+            let inner = self.inner.try_lock().ok_or_else(|| {
+                tr("列表正忙，请重试。", "The list is busy. Please retry.").to_owned()
+            })?;
+            source.check_owner(self, &inner, &request.item_ids)?;
+        }
         commit_with_roots(
             transaction,
             &paths,

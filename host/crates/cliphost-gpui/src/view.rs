@@ -46,6 +46,10 @@ mod image_ocr;
 #[path = "macos_item.rs"]
 mod macos_item;
 
+#[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+#[path = "macos_star.rs"]
+mod macos_star;
+
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 #[path = "macos_history_share.rs"]
 pub(crate) mod macos_history_share;
@@ -5433,6 +5437,7 @@ impl ClipboardPreview {
         &mut self,
         invocation: HoverInvocation,
         generation: u64,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.favorites_active
@@ -5455,6 +5460,11 @@ impl ClipboardPreview {
         };
         let id = invocation.item_id;
         if invocation.command == HoverCommand::Favorite {
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            if let Some(hovered) = invocation.hovered {
+                self.macos_star_hover(id, invocation.anchor, hovered, _window, cx);
+                return;
+            }
             self.favorite_save_invoked(id, invocation.anchor, invocation.hovered, cx);
             return;
         }
@@ -6657,9 +6667,9 @@ impl ClipboardPreview {
             row_width,
             self.snapshot,
             self.menu_lease.is_some(),
-            Rc::new(move |invocation, _, cx| {
+            Rc::new(move |invocation, window, cx| {
                 let _ = action_view
-                    .update(cx, |this, cx| this.hover_action(invocation, generation, cx));
+                    .update(cx, |this, cx| this.hover_action(invocation, generation, window, cx));
             }),
         );
         let process_icon = self

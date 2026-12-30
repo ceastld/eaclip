@@ -10,6 +10,9 @@ use std::{
     path::Path,
 };
 
+#[path = "macos_clipboard_mixed.rs"]
+mod mixed;
+
 pub(super) const UNSUPPORTED: crate::i18n::Text = crate::i18n::Text(
     "macOS 暂不支持复制这种内容。",
     "Copying this content is unavailable on macOS.",
@@ -21,8 +24,8 @@ const FILE: &CStr = c"public.file-url";
 const PNG: &CStr = c"public.png";
 const GIF: &CStr = c"com.compuserve.gif";
 
-// Alternatives on one item (HTML + text, JPEG + PNG) describe the same data.
-// Distinct files and images are separate pasteboard items.
+// Distinct files and images are separate pasteboard items. For a mixed
+// selection the first item also offers HTML representing the entire batch.
 type Item = Vec<(&'static CStr, Vec<u8>)>;
 
 #[repr(C)]
@@ -379,6 +382,11 @@ fn record_items(
     let mut texts = Vec::new();
     let mut text_index = None;
     let mut image_bytes = 0u64;
+    // Only image records may supply inline pixels. Keep file selections on
+    // the URL path, even if a file happens to be an image.
+    let inline_images = !plain_only
+        && records.iter().any(|row| row.kind == ClipKind::ImageClipItem)
+        && !records.iter().any(|row| row.kind == ClipKind::FileClipItem);
     for record in records {
         match record.kind {
             ClipKind::ImageClipItem => {
@@ -426,7 +434,9 @@ fn record_items(
                 }
                 .filter(|value| !value.is_empty())
                 .ok_or(tr("没有可复制的文字。", "There is no text to copy."))?;
-                let html = if plain_only {
+                // A mixed selection uses the visible projection only. Never
+                // reintroduce hidden links if the optional HTML exceeds its limit.
+                let html = if plain_only || inline_images {
                     None
                 } else {
                     record.html_data.as_deref().and_then(fragment)
@@ -438,7 +448,17 @@ fn record_items(
         }
     }
     if let Some(index) = text_index {
+        let ordered = inline_images.then(|| mixed::html(records, &texts, &items)).flatten();
         items.insert(index, text_item(texts));
+        if let Some(html) = ordered {
+            // Keep all native items at their original indices. A leading
+            // photo remains the preferred representation for image clients.
+            if index == 0 {
+                items[0].insert(0, (HTML, html));
+            } else {
+                items[0].push((HTML, html));
+            }
+        }
     }
     Ok(items)
 }
@@ -573,6 +593,8 @@ pub(crate) fn private_search_record(item: &ClipRecord) -> Result<(PreparedClipbo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    include!("macos_clipboard_mixed_tests.rs");
 
     fn isolated(items: Vec<Item>) -> Prepared {
         let board = Board::new();

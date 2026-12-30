@@ -188,6 +188,13 @@ mod native {
     use crate::clipboard_payload::{pasteboard_version, PreparedClipboard};
     use macos_fifo::visible;
 
+    fn bounded_html(kind: ClipKind, html: Option<String>) -> Option<String> {
+        if !matches!(kind, ClipKind::HtmlClipItem | ClipKind::QQRichTextItem) {
+            return None;
+        }
+        html.filter(|s| !s.is_empty() && s.len() <= 64 * 1024 && !s.contains('\0'))
+    }
+
     pub(in crate::host) struct Ticket {
         cancelled: Arc<AtomicBool>,
         claimed: AtomicBool,
@@ -382,6 +389,48 @@ mod native {
             session.image(self, index, pasteboard_version)
         }
 
+        /// Fetch only the selected record on the preview worker. Keep markup
+        /// out of the chooser model and avoid projecting any resource paths.
+        pub fn macos_quick_html(&self, session: &MacQuickSession, index: usize) -> Option<String> {
+            self.require_external_effects("preview Mac quick paste").ok()?;
+            session.html(self, index, pasteboard_version)
+        }
+
+        /// Additional formatting for a previously authorized hover body.
+        /// A replaced record cannot supply styles for a different message.
+        pub fn macos_hover_html(
+            &self,
+            id: &str,
+            favorite: bool,
+            body: &str,
+            request: &NativeClipboardActionRequest,
+        ) -> Option<String> {
+            self.require_external_effects("preview rich text").ok()?;
+            let current = || {
+                let inner = self.inner.lock();
+                self.verify_native_clipboard_action_locked(&inner, request).is_ok()
+                    && (favorite || visible(&inner, id))
+            };
+            if body.is_empty() || body.chars().nth(2048).is_some() || !current() {
+                return None;
+            }
+            let store = self.store();
+            let (kind, plain, html) = if favorite {
+                let item = store.lock().get_favor(id).ok()?;
+                if item.is_folder {
+                    return None;
+                }
+                (item.kind, item.body_text, item.html_data)
+            } else {
+                let item = store.lock().get_clip(id).ok()?;
+                (item.kind, item.body_text, item.html_data)
+            };
+            if plain.as_deref() != Some(body) || !current() {
+                return None;
+            }
+            bounded_html(kind, html)
+        }
+
         /// Final main-thread gate after loading the selected original on a
         /// worker. A pin consumes the chooser without touching paste history.
         pub fn macos_quick_claim_pin(
@@ -486,7 +535,7 @@ mod native {
             Ok(())
         }
 
-        fn load(&self, host: &HostState, index: usize) -> Result<ClipRecord, String> {
+        fn load_source(&self, host: &HostState, index: usize) -> Result<ClipRecord, String> {
             self.check(host, index)?;
             let item = host
                 .store()
@@ -496,6 +545,11 @@ mod native {
             self.entries[index]
                 .check(&item)
                 .map_err(|_| CHANGED.get())?;
+            Ok(item)
+        }
+
+        fn load(&self, host: &HostState, index: usize) -> Result<ClipRecord, String> {
+            let item = self.load_source(host, index)?;
             let item = host.project_output_clip(&item)?;
             crate::clipboard_payload::require_output_projection(&item)?;
             self.check(host, index)?;
@@ -523,6 +577,23 @@ mod native {
                 return Err(RETIRED.get().into());
             }
             Ok(())
+        }
+
+        fn html(&self, host: &HostState, index: usize, board: impl Fn() -> Option<i64>) -> Option<String> {
+            let row = self.rows.get(index)?;
+            let active = || {
+                !self.ticket.claimed.load(Ordering::Acquire)
+                    && self.check(host, index).is_ok()
+                    && board() == Some(self.ticket.version)
+            };
+            if row.truncated || !matches!(row.kind.as_str(), "HtmlClipItem" | "QQRichTextItem")
+                || !active()
+            {
+                return None;
+            }
+            let item = self.load_source(host, index).ok()?;
+            let html = bounded_html(item.kind, item.html_data)?;
+            active().then_some(html)
         }
 
         fn image(&self, host: &HostState, index: usize, board: impl Fn() -> Option<i64>) -> Option<Vec<u8>> {
@@ -925,6 +996,32 @@ mod native {
             let cancelled = open(&host, VERSION);
             cancelled.ticket.cancelled.store(true, Ordering::Release);
             assert!(cancelled.claim_pin(&host, index, now, board).is_err());
+        }
+
+        #[test]
+        fn macos_quick_html_binds_plain_preview_to_the_original_revision() {
+            let (_root, host) = fixture();
+            let mut item = ClipRecord::new_text("styled", "fixture");
+            item.kind = ClipKind::HtmlClipItem;
+            item.html_data = Some("<b>styled</b>".into());
+            host.store().lock().insert_clip(&item, true).unwrap();
+            let session = open(&host, VERSION);
+            let read = || session.html(&host, 0, || Some(VERSION));
+            assert_eq!(read(), item.html_data);
+            assert_eq!(session.rows[0].preview, "styled");
+            assert!(session.html(&host, 0, || Some(VERSION + 1)).is_none());
+            assert!(session.html(&host, 1, || Some(VERSION)).is_none());
+            assert!(read().is_some());
+            let mut edited = host.store().lock().get_clip(&item.id).unwrap();
+            edited.html_data = Some("<i>styled</i>".into());
+            host.store().lock().save_clip(&edited).unwrap();
+            assert!(read().is_none());
+            let updated = open(&host, VERSION);
+            assert_eq!(updated.html(&host, 0, || Some(VERSION)), edited.html_data);
+            updated.ticket.cancelled.store(true, Ordering::Release);
+            assert!(updated.html(&host, 0, || Some(VERSION)).is_none());
+            assert!(bounded_html(ClipKind::HtmlClipItem, Some("x".repeat(65537))).is_none());
+            assert!(bounded_html(ClipKind::TextClipItem, item.html_data).is_none());
         }
 
         #[test]

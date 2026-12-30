@@ -137,6 +137,7 @@ mod native {
         );
         fn ec_quick_finish(session: u64, error: *const u8, len: usize);
         fn ec_quick_panel_image(session: u64, index: u32, bytes: *const u8, len: usize);
+        fn ec_quick_panel_rich(session: u64, index: u32, bytes: *const u8, len: usize);
         fn ec_quick_copy();
     }
 
@@ -333,21 +334,27 @@ mod native {
         Ok(json)
     }
 
+    fn visible_kind(session: &MacQuickSession, index: usize) -> Option<&'static str> {
+        let row = session.rows.get(index)?;
+        display_row(
+            &row.title,
+            &row.preview,
+            &row.source,
+            &row.kind,
+            row.pinned,
+            row.truncated,
+            session.mask_sensitive,
+        )
+        .map(|display| display.kind)
+    }
+
     fn visible_image(session: &MacQuickSession, index: usize) -> bool {
-        let Some(row) = session.rows.get(index) else {
-            return false;
-        };
-        row.kind == "ImageClipItem"
-            && display_row(
-                &row.title,
-                &row.preview,
-                &row.source,
-                &row.kind,
-                row.pinned,
-                row.truncated,
-                session.mask_sensitive,
-            )
-            .is_some_and(|display| display.kind == "image")
+        visible_kind(session, index) == Some("image")
+    }
+
+    enum Frame {
+        Rich(Vec<u8>),
+        Image(Vec<u8>),
     }
 
     fn execute(host: &HostState, work: Work) -> Result<Output, String> {
@@ -480,25 +487,52 @@ mod native {
                 }
                 let owner = host.clone();
                 let active = g.clone();
-                let bytes = cx
+                let frame = cx
                     .background_executor()
                     .spawn(async move {
                         let data = active.data.get()?;
-                        if !visible_image(data, index) || !active.preview_current(index) {
-                            return None;
-                        }
-                        let bytes = owner.macos_quick_image(data, index)?;
                         if !active.preview_current(index) {
                             return None;
                         }
-                        crate::view::macos_hover::quick_thumbnail(bytes)
+                        match visible_kind(data, index)? {
+                            "html" => {
+                                let html = owner.macos_quick_html(data, index)?;
+                                let bytes = crate::view::macos_hover::quick_rich_preview(
+                                    &html,
+                                    &data.rows[index].preview,
+                                )?;
+                                // Recheck the session, board and full item receipt after parsing.
+                                if !active.preview_current(index)
+                                    || owner.macos_quick_html(data, index)? != html
+                                {
+                                    return None;
+                                }
+                                Some(Frame::Rich(bytes))
+                            }
+                            "image" => {
+                                let bytes = owner.macos_quick_image(data, index)?;
+                                if !active.preview_current(index) {
+                                    return None;
+                                }
+                                crate::view::macos_hover::quick_thumbnail(bytes).map(Frame::Image)
+                            }
+                            _ => None,
+                        }
                     })
                     .await;
                 if g.preview_current(index) {
-                    let bytes = bytes.as_deref().unwrap_or_default();
-                    unsafe {
-                        ec_quick_panel_image(g.id, index as u32, bytes.as_ptr(), bytes.len())
-                    };
+                    match frame {
+                        Some(Frame::Rich(bytes)) => unsafe {
+                            ec_quick_panel_rich(g.id, index as u32, bytes.as_ptr(), bytes.len())
+                        },
+                        Some(Frame::Image(bytes)) => unsafe {
+                            ec_quick_panel_image(g.id, index as u32, bytes.as_ptr(), bytes.len())
+                        },
+                        // Only image rows react to a missing thumbnail.
+                        None => unsafe {
+                            ec_quick_panel_image(g.id, index as u32, std::ptr::null(), 0)
+                        },
+                    }
                 }
             }
         })

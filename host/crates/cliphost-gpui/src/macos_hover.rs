@@ -4,11 +4,20 @@ use crate::hover::{row_hover_content, Content, ImageSource, RowHoverInput, RowHo
 use gpui::{px, Bounds, Pixels, Point};
 use std::io::Cursor;
 
+#[path = "macos_rich_preview.rs"]
+mod rich;
+
+#[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+pub(crate) fn quick_rich_preview(html: &str, body: &str) -> Option<Vec<u8>> {
+    rich::RichPreview::project(html, body, 4096)?.encode()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Row {
     id: String,
     favorite: bool,
     image: bool,
+    rich: bool,
     files: Option<FileList>,
     index: usize,
     generation: u64,
@@ -123,6 +132,10 @@ fn project(
         return None;
     }
     let mut files = None;
+    let rich = matches!(
+        input.kind,
+        "HtmlClipItem" | "QQRichTextItem" | "Html" | "QQRichText"
+    );
     let image = match input.kind {
         "ImageClipItem" | "Image" if images => true,
         "File" | "FileClipItem" | "Directory" => {
@@ -131,7 +144,8 @@ fn project(
         }
         "LinkClipItem" | "Link" => false,
         "TextClipItem" | "HtmlClipItem" | "QQRichTextItem" | "Text" | "Html" | "QQRichText" => {
-            if length.unwrap_or_default() <= 36
+            // Even short rows can carry meaningful formatting.
+            if !rich && length.unwrap_or_default() <= 36
                 && ![input.summary, input.display_text].iter().any(|s| {
                     s.contains(['\n', '\r']) || s.ends_with("...") || s.chars().nth(36).is_some()
                 })
@@ -169,6 +183,7 @@ fn project(
         id,
         favorite,
         image,
+        rich,
         files,
         index,
         generation,
@@ -653,6 +668,7 @@ mod ui {
             let ticket = Arc::new(request);
             let request = ticket.clone();
             let key = row.clone();
+            let masked = cx.try_global::<gpui::TextPaintMask>().is_some();
             let host = host.clone();
             let page = page.clone();
             let theme = theme.clone();
@@ -662,6 +678,7 @@ mod ui {
                 let current = |window: &Window, cx: &App| {
                     available(window, cx)
                         && bounds.contains(&window.mouse_position())
+                        && (!key.rich || masked == cx.try_global::<gpui::TextPaintMask>().is_some())
                         && page.current(&key, cx)
                         && state.upgrade().is_some_and(|s| {
                             s.borrow().as_ref().is_some_and(|p| {
@@ -685,16 +702,29 @@ mod ui {
                             return Some((
                                 Preview::Text(files.visible.to_string(), files.count as usize),
                                 None,
+                                None,
                             ));
                         }
                         let bytes = worker
                             .macos_rustshot_item(&source.id, source.favorite, source.image, &token)
                             .ok()?;
                         let digest = blake3::hash(&bytes);
-                        Some((decode(bytes, source.image)?, Some(digest)))
+                        let preview = decode(bytes, source.image)?;
+                        let styled = match &preview {
+                            Preview::Text(text, count) if source.rich && masked
+                                && (*count > 2048 || crate::sensitive_text::contains_sensitive_text(text)) =>
+                            {
+                                return None;
+                            }
+                            Preview::Text(text, count) if source.rich && *count <= 2048 => worker
+                                .macos_hover_html(&source.id, source.favorite, text, &token)
+                                .and_then(|html| rich::RichPreview::project(&html, text, 2048)),
+                            _ => None,
+                        };
+                        Some((preview, Some(digest), styled))
                     })
                     .await;
-                let Some((preview, digest)) = preview else {
+                let Some((preview, digest, styled)) = preview else {
                     return;
                 };
                 let _ = cx.update(|window, cx| {
@@ -712,7 +742,8 @@ mod ui {
                                 digest,
                             };
                             pending.anchor = window.mouse_position();
-                            pending.card = Some(cx.new(|cx| Card::new(preview, theme, source, cx)));
+                            pending.card =
+                                Some(cx.new(|cx| Card::new(preview, styled, theme, source, cx)));
                             window.refresh();
                         }
                     }
@@ -761,6 +792,7 @@ mod ui {
         theme: ThemeTokens,
         caption: String,
         text: String,
+        styled: Option<rich::RichPreview>,
         image: Option<(Arc<RenderImage>, f32)>,
         source: Source,
         busy: bool,
@@ -770,6 +802,7 @@ mod ui {
     impl Card {
         fn new(
             preview: Preview,
+            styled: Option<rich::RichPreview>,
             theme: ThemeTokens,
             source: Source,
             cx: &mut Context<Self>,
@@ -779,10 +812,13 @@ mod ui {
                     theme,
                     caption: if source.row.files.is_some() {
                         format!("{} · {count}", tr("文件列表", "File list"))
+                    } else if styled.is_some() {
+                        format!("{} · {count}", tr("富文本预览", "Rich text"))
                     } else {
                         format!("{} · {count}", tr("文字预览", "Text preview"))
                     },
                     text,
+                    styled,
                     image: None,
                     source,
                     busy: false,
@@ -804,6 +840,7 @@ mod ui {
                             format!("{w} × {h} px")
                         },
                         text: String::new(),
+                        styled: None,
                         image: Some((image, w as f32 / h as f32)),
                         source,
                         busy: false,
@@ -1004,16 +1041,18 @@ mod ui {
                         .id(("hover-media", image.id.0)),
                 )
             } else {
-                card.child(
-                    div()
-                        .w_full()
-                        .text_size(px(13.))
-                        .line_height(px(19.))
-                        .line_clamp((height / 19.) as usize)
-                        .text_color(color(&t.text))
-                        .overflow_hidden()
-                        .child(self.text.clone()),
-                )
+                let body = div()
+                    .w_full()
+                    .text_size(px(13.))
+                    .line_height(px(19.))
+                    .line_clamp((height / 19.) as usize)
+                    .text_color(color(&t.text))
+                    .overflow_hidden();
+                if let Some(styled) = &self.styled {
+                    card.child(body.child(styled.styled(color(&t.surface).l < 0.5)))
+                } else {
+                    card.child(body.child(self.text.clone()))
+                }
             }
         }
     }
@@ -1029,6 +1068,7 @@ mod tests {
             id: "hovered".into(),
             favorite: false,
             image: true,
+            rich: false,
             files: None,
             index: 3,
             generation: 7,
@@ -1125,7 +1165,7 @@ mod tests {
             )
         };
         for (source, image, text) in [
-            (RowHoverSource::History, "ImageClipItem", "HtmlClipItem"),
+            (RowHoverSource::History, "ImageClipItem", "TextClipItem"),
             (RowHoverSource::Favorite, "Image", "Text"),
         ] {
             let row = candidate(source, image, 0, true, 1).unwrap();
@@ -1135,6 +1175,8 @@ mod tests {
             assert!(candidate(source, image, 0, false, 1).is_none());
             assert!(!candidate(source, text, 300, false, 1).unwrap().image);
             assert!(candidate(source, text, 5, true, 1).is_none());
+            assert!(candidate(source, "HtmlClipItem", 5, true, 1).unwrap().rich);
+            assert!(candidate(source, "Html", 5, true, 1).unwrap().rich);
             for kind in ["Directory", "File", "FileClipItem", "ActionClipItem"] {
                 assert!(candidate(source, kind, 500, true, 1).is_none());
             }
