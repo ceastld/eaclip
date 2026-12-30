@@ -775,3 +775,12 @@ jobs:
       release_tag: ${{ needs.publish.outputs.tag }}
     secrets:
       APP_UPDATES_DISPATCH_TOKEN: ${{ secrets.APP_UPDATES_DISPATCH_TOKEN }}
+
+  sync-website:
+    if: always() && !cancelled() && needs.publish.result == 'success' && !inputs.draft && inputs.architectures != 'arm64'
+    needs: publish
+    uses: ./.github/workflows/sync-website.yml
+    with:
+      release_tag: ${{ needs.publish.outputs.tag }}
+    secrets:
+      EACLIP_DOCS_DEPLOY_KEY: ${{ secrets.EACLIP_DOCS_DEPLOY_KEY }}

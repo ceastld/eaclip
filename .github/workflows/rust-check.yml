@@ -24,6 +24,8 @@ jobs:
        (github.event_name == 'push' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.request.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,6 +51,36 @@ jobs:
           overwrite: true
           if-no-files-found: error
           retention-days: 7
+
+  website-preview:
+    name: 核对正式版更新日志与官网下载入口
+    needs: release-request
+    if: needs.release-request.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ceastld/eaclip-docs
+          ref: main
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: .cache/eaclip
+          sparse-checkout: docs
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - name: 使用本次提交的手册试构建官网
+        env:
+          RELEASE_TAG: ${{ needs.release-request.outputs.tag }}
+        run: |
+          node scripts/sync-user-docs.mjs --src .cache/eaclip/docs
+          npm ci
+          npm run build
+          node scripts/check-handbook.mjs
 
   check:
     if: github.repository == 'ceastld/eaclip' && github.event.repository.private == false

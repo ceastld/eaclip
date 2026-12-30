@@ -20,6 +20,7 @@ class ReleaseChannelsTest(unittest.TestCase):
         self.assertIn("-f upload_cnb=true", auto)
         self.assertIn("uses: ./.github/workflows/mirror-cnb.yml", release)
         self.assertIn("uses: ./.github/workflows/notify-update-api.yml", release)
+        self.assertIn("uses: ./.github/workflows/sync-website.yml", release)
 
     def test_retired_mirror_is_unreachable_from_release_entry_points(self):
         for path in [

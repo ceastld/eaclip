@@ -1,0 +1,79 @@
+name: Sync EaClip website
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_tag:
+        required: true
+        type: string
+    secrets:
+      EACLIP_DOCS_DEPLOY_KEY:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    if: >-
+      github.repository == 'ceastld/eaclip' &&
+      (github.ref == 'refs/heads/main' ||
+       (github.ref_type == 'tag' && github.ref_name == inputs.release_tag))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency: eaclip-docs-notification
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - name: 核对发布标签，手动补同步时使用 Latest
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$TAG" ]]; then
+            TAG=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          fi
+          [[ "$TAG" =~ ^rust-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      # Only this job has the site key. Never run checked-out code with it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ceastld/eaclip-docs
+          ref: main
+          ssh-key: ${{ secrets.EACLIP_DOCS_DEPLOY_KEY }}
+          sparse-checkout: .github/workflows
+      - name: 触发官网同步，不改写官网 main
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Keep the previous notification as a parent so every retry fast-forwards.
+          ref=refs/heads/clip-release
+          parents=(-p HEAD)
+          if [[ -n "$(git ls-remote origin "$ref")" ]]; then
+            git fetch --no-tags --depth=1 origin "$ref"
+            parents+=(-p FETCH_HEAD)
+          fi
+          signal=$(git commit-tree HEAD^{tree} "${parents[@]}" -m "Sync $RELEASE_TAG (run $GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT)")
+          git push origin "$signal:$ref"
+
+  verify:
+    needs: notify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: host/scripts
+          persist-credentials: false
+      - name: 回读官网更新日志、首页和下载页
+        env:
+          RELEASE_TAG: ${{ needs.notify.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 host/scripts/verify_release_site.py

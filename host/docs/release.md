@@ -1,6 +1,6 @@
 # Rust / GPUI 发布
 
-Rust 源码、用户文档和发布说明在 eaclip 同一仓库评审。修改版本时，更新 `host/Cargo.toml` 和 `host/Cargo.lock`，并将面向用户的版本说明提交到 `release-notes/rust-v<版本>.md`。维护 [用户更新记录](../../docs/CHANGELOG.md) 时链接到相应 Release 及版本说明。
+Rust 源码、用户文档和发布说明在 eaclip 同一仓库评审。修改版本时，更新 `host/Cargo.toml` 和 `host/Cargo.lock`，并将面向用户的版本说明提交到 `release-notes/rust-v<版本>.md`。在 [用户更新记录](../../docs/CHANGELOG.md) 最上方加入本版摘要，标题链接到对应的 GitHub Release，正文链接到完整版本说明。
 
 ## 发布页排版
 
@@ -10,9 +10,17 @@ Rust 源码、用户文档和发布说明在 eaclip 同一仓库评审。修改�
 
 ## 自动发布 Windows x64 软件包
 
-1. 一次推送或合并包含递增的三段数字版本、锁文件和对应的发布说明。Rust Workspace Check 对比整次推送前后的版本，检查说明标题和正文。PR 只校验，合入 `main` 后才登记发布请求。
+1. 一次推送或合并包含递增的三段数字版本、锁文件、发布说明和更新日志。Rust Workspace Check 对比整次推送前后的版本，检查说明标题和正文，并使用本次提交的文档试构建官网。PR 只校验，合入 `main` 后才登记发布请求。
 2. CI 通过且提交仍是 `main` 最新提交后，[Auto Release](../../.github/workflows/auto-release.yml) 自动创建 `rust-v<版本>` 并从该标签启动一次 [Rust Windows Release](https://github.com/ceastld/eaclip/actions/workflows/rust-release.yml)。无需另推标签或再手动运行。分发和公开前会复核远端标签提交。
-3. x64 安装包和便携包在 GitHub 发布并下载复核后，更新通知和 CNB 镜像并行执行。分别确认检查、自动打标签和发布任务的结果，核对扫描和分发回执。
+3. x64 安装包和便携包在 GitHub 发布并下载复核后，更新通知、官网同步和 CNB 镜像并行执行。分别确认检查、自动打标签和发布任务的结果，核对扫描和分发回执。
+
+## 官网更新与补同步
+
+[官网仓库](https://github.com/ceastld/eaclip-docs) 从本仓库 `main` 同步使用手册，从 GitHub Latest 的标签读取 `docs/CHANGELOG.md`。新增手册页时，记得在官网仓库 `scripts/sync-user-docs.mjs` 的 `PAGES` 登记，核对链接和章节锚点。若某版未公开发布，下次发版前将该版从正式发布列表移到跳过的版本说明中。
+
+正式 x64 或双架构发布后，`sync-website` 通过官网专用部署密钥 `EACLIP_DOCS_DEPLOY_KEY` 更新官网仓库的 `clip-release` 通知分支。[官网同步任务](https://github.com/ceastld/eaclip-docs/actions/workflows/site.yml) 在官网 `main` 上构建并提交变更，随后由 Cloudflare 部署。EaClip 发布任务核对[更新日志](https://clip.alinko.cc/docs/changelog/)首条正式版、[首页](https://clip.alinko.cc/)和[下载页](https://clip.alinko.cc/download/)的安装包和便携包，确认与 GitHub Latest 一致。草稿、验包和纯 ARM64 发布跳过同步。
+
+官网检查失败时，先查看上述同步任务和 Cloudflare 构建记录。修复后从本仓库 `main` 单独运行 [Sync EaClip website](https://github.com/ceastld/eaclip/actions/workflows/sync-website.yml)，或运行 `gh workflow run sync-website.yml --ref main`。它会同步并核验当前 Latest，无需重复打包或发布。
 
 ## 暂缓、恢复和其他渠道
 
