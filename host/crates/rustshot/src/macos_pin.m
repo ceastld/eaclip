@@ -858,6 +858,18 @@ static NSDictionary *textStyle(CGFloat size) {
         if (pin.keyWindow && !pin.working && !pin.locked && !shelf().confirming) [pin closePin:sender];
     }
 }
+- (void)copyParagraphs:(id)sender {
+    RSPinPanel *pin = (RSPinPanel *)self.window;
+    if ([sender isKindOfClass:NSMenuItem.class] && (!self.selectionMenuToken ||
+        [(NSMenuItem *)sender representedObject] != self.selectionMenuToken)) return;
+    if (self.find || self.tool != RSReadText || self.reading.reviewing || pin.working ||
+        !pin.picture || !pin.visible || pin.finishingPin || pin.ignoresMouseEvents ||
+        shelf().confirming || ![shelf().pins containsObject:pin] ||
+        (self.temporaryReading && self.readyText != self.reading)) return;
+    self.selectionMenuToken = nil;
+    NSString *text = self.reading.selectedParagraphs;
+    if (text.length) [pin copyHex:text];
+}
 - (void)useSelection:(NSMenuItem *)item {
     RSPinPanel *pin = (RSPinPanel *)self.window;
     if (!self.selectionMenuToken || item.representedObject != self.selectionMenuToken ||
@@ -916,6 +928,12 @@ static NSDictionary *textStyle(CGFloat size) {
     copy.tag = 0;
     copy.representedObject = self.selectionMenuToken;
     copy.enabled = self.reading.selectedText.length > 0;
+    copy.toolTip = label(@"保留识别时的换行",@"Keep the original line breaks");
+    NSMenuItem *paragraph = menuAction(menu,label(@"段落复制  ⌥⌘C",@"Join Lines  ⌥⌘C"),self,
+                                       @selector(copyParagraphs:));
+    paragraph.representedObject = self.selectionMenuToken;
+    paragraph.enabled = copy.enabled;
+    paragraph.toolTip = label(@"仅合并所选文字中同一段的折行",@"Join wrapped lines within selected paragraphs");
     NSMenuItem *edit = menuAction(menu,label(@"将选区贴为文字并编辑…",@"Edit Selection in a New Text Pin…"),
                                   self,@selector(useSelection:));
     edit.tag = 1;
@@ -957,6 +975,11 @@ static NSDictionary *textStyle(CGFloat size) {
             return YES;
         }
         if (plain && self.tool == RSReadText && [key isEqual:@"a"]) { [self selectReading:self]; return YES; }
+        if (self.tool == RSReadText && flags == (NSEventModifierFlagCommand|NSEventModifierFlagOption) &&
+            ([key isEqual:@"c"] || event.keyCode == 8)) {
+            if (!event.isARepeat) [self copyParagraphs:self];
+            return YES;
+        }
         if (plain && [key isEqual:@"c"]) { if (!event.isARepeat) [pin copyContent:self]; return YES; }
         if (self.tool || pin.working || shelf().confirming) return [super performKeyEquivalent:event];
         if (pin.text && !pin.picture && flags == (NSEventModifierFlagCommand|NSEventModifierFlagShift) &&
@@ -1116,10 +1139,10 @@ static NSDictionary *textStyle(CGFloat size) {
                     @"%lu/%lu · Click to select · Return applies · Esc cancels"),
                     (unsigned long)self.reading.checkedCount,(unsigned long)self.reading.matchCount];
             } else if (self.temporaryReading)
-                hint = label(@"⌘C 复制 · E 连续选字 · 单击或 Esc 取消",
-                             @"⌘C copy · E keep selecting · Click or Esc to clear");
-            else hint = label(@"拖选文字 · ⌘C 复制 · 右键打码 · Esc 退出",
-                                @"Select text · ⌘C copy · Right-click to redact · Esc exits");
+                hint = label(@"⌘C 复制 · ⌥⌘C 段落复制 · E 连续选字 · Esc 取消",
+                             @"⌘C Copy · ⌥⌘C Join lines · E Keep selecting · Esc Clear");
+            else hint = label(@"拖选文字 · ⌘C 复制 · ⌥⌘C 段落复制 · 右键打码 · Esc 退出",
+                                @"⌘C Copy · ⌥⌘C Join lines · Right-click to redact · Esc Exit");
         }
         NSDictionary *style = @{NSForegroundColorAttributeName:NSColor.whiteColor,
             NSFontAttributeName:[NSFont systemFontOfSize:12 weight:NSFontWeightMedium]};
@@ -3464,6 +3487,7 @@ bool rustshot_macos_pin_test_compact(void) {
 // Exercise real responders without activating a panel or changing the desktop.
 @interface RSPinKeyFixture : RSPinPanel
 @property NSInteger result;
+@property(copy) NSString *copiedText;
 @property BOOL simulatedVisible;
 @property NSUInteger moves;
 @end
@@ -3478,6 +3502,7 @@ bool rustshot_macos_pin_test_compact(void) {
         NSMakeRect(0,0,1000,700),self.compact) display:NO];
 }
 - (void)copyContent:(id)sender { self.result = 1; }
+- (void)copyHex:(NSString *)hex { self.copiedText = hex; }
 - (void)editText:(id)sender { self.result = 2; }
 - (void)editImage:(id)sender { self.result = 3; }
 - (void)saveCopy:(id)sender { self.result = 4; }
@@ -3758,8 +3783,19 @@ static int pinDirectSelectionSmoke(void) {
             sessionCaptureOne(pin) || !pinCheckTarget(pin,pin.picture)) return 49;
         key(8,@"c",NSEventModifierFlagCommand);
         if (pin.result != 1) return 50;
+        key(8,@"c",NSEventModifierFlagCommand|NSEventModifierFlagOption);
+        if (![pin.copiedText isEqual:@"Alpha 🎨 Bravo beta"] ||
+            ![view.reading.selectedText isEqual:@"Alpha 🎨\nBravo beta"]) return 150;
+        pin.copiedText = nil;
+        NSMenuItem *paragraph = [view.readingMenu itemAtIndex:1];
+        if (!paragraph.enabled || paragraph.action != @selector(copyParagraphs:)) return 151;
+        [view copyParagraphs:paragraph];
+        if (![pin.copiedText isEqual:@"Alpha 🎨 Bravo beta"]) return 152;
+        pin.copiedText = nil;
         NSMenuItem *stale = [view.readingMenu itemAtIndex:0];
         key(53,@"\x1b",0);
+        [view copyParagraphs:paragraph];
+        if (pin.copiedText) return 153;
         pin.result = 0;
         [view useSelection:stale];
         if (pin.result || view.tool || view.reading || !view.readyText || !view.hovering) return 51;

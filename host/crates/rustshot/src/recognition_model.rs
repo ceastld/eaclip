@@ -1,6 +1,10 @@
 //! Provider-independent text geometry shared by Windows OCR and macOS Vision.
 use crate::geometry::Rect;
 
+#[cfg(target_os = "macos")]
+#[path = "recognition_layout.rs"]
+pub mod layout;
+
 #[path = "recognition_table.rs"]
 pub mod table;
 
@@ -58,6 +62,11 @@ pub struct RecognizedText {
 }
 
 impl RecognizedText {
+    #[cfg(target_os = "macos")]
+    pub fn copy_layout(&self) -> layout::OcrCopyLayout {
+        layout::OcrCopyLayout::new(self)
+    }
+
     /// 仅为完整可信短矩阵生成 TSV；不改原文／几何，不适用时保持普通复制路线。
     pub fn copy_table(&self) -> Option<table::OcrTableCopy> {
         table::OcrTableCopy::new(self)

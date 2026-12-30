@@ -929,13 +929,13 @@ fn auto_cjk_punctuation_keeps_source_whitespace_and_existing_geometry_and_list_g
         let (x, y, width, height) = (r.x as f32, r.y as f32, r.width as f32, r.height as f32);
         line.geometry = Some(TextGeometry {
             quad: [
-                crate::annotation::Point { x, y },
-                crate::annotation::Point { x: x + width, y },
-                crate::annotation::Point {
+                crate::geometry::Point { x, y },
+                crate::geometry::Point { x: x + width, y },
+                crate::geometry::Point {
                     x: x + width,
                     y: y + height,
                 },
-                crate::annotation::Point { x, y: y + height },
+                crate::geometry::Point { x, y: y + height },
             ],
         });
     }

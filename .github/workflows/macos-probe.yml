@@ -54,8 +54,15 @@ jobs:
       - name: Compile AppKit integrations against the runner SDK
         run: |
           xcrun clang -fsyntax-only -fobjc-arc -fblocks -Werror=implicit-function-declaration \
-            crates/cliphost-core/src/macos_clipboard*.m crates/rustshot/src/macos_*.m \
+            crates/cliphost-core/src/macos_clipboard*.m crates/cliphost-core/src/macos_link.m \
+            crates/rustshot/src/macos_*.m \
             crates/cliphost-gpui/src/macos_*.m
+
+      - name: Validate web addresses without opening a browser
+        run: |
+          xcrun clang -fobjc-arc -fblocks -DEACLIP_LINK_SMOKE \
+            crates/cliphost-core/src/macos_link.m -framework AppKit -o "$RUNNER_TEMP/web-link"
+          "$RUNNER_TEMP/web-link"
 
       - name: Edit OCR cells and verify table copies on a private pasteboard
         run: |
@@ -145,6 +152,11 @@ jobs:
           grep -F 'macos_table_uses_visible_rules_for_merged_headers_and_empty_slots ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_table_rejects_paragraphs_invalid_geometry_and_incomplete_buffers ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_resume_is_opt_in_single_use_and_preserves_manual_snapshots ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_finish_presets_match_shared_output_and_preserve_holes ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_finish_validates_growth_before_reading_pixels ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_paragraph_keeps_utf16_offsets_and_cjk_punctuation ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_paragraph_never_crosses_columns_or_wide_gaps ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_paragraph_rejects_split_surrogates_invalid_boxes_and_truncated_output ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'pin_adjustments_preserve_png_alpha_redactions_and_history ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'pin_find_handles_graphemes_overlaps_stale_results_and_limits ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_resume_rejects_stale_stages_unsafe_paths_and_corrupt_files ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -513,6 +525,12 @@ jobs:
           grep -F 'macos_favorite_image_cancel_replacement_and_stale_requests_leave_no_assets ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_favorite_image_rejects_links_mismatches_limits_and_isolation ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_summary_bounds_unicode_and_omits_paths_and_commands ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_link_normalizes_only_complete_http_addresses ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_link_rejects_embedded_targets_credentials_and_ambiguous_input ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_hover_link_dispatches_the_shown_address_only_for_original_rows ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_hover_link_rejects_stale_page_privacy_changes_hidden_and_rich_content ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_quick_link_claim_requires_the_same_record_version_and_policy_once ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_quick_link_rejects_hidden_truncated_or_substituted_targets ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_html_binds_plain_preview_to_the_original_revision ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_favorite_picker_binds_history_order_window_and_content_until_save ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_mixed_private_board_keeps_text_red_text_blue_text_and_native_items ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -585,6 +603,8 @@ jobs:
           grep -F 'clipboard_pages_are_flat_and_every_field_has_one_destination ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_settings_language_keeps_system_choice_and_native_names ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_quick_localizes_generated_labels_and_preserves_user_text ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_hover_link_only_offers_the_entire_visible_plain_address ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_quick_links_require_a_complete_unmasked_http_body ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_star_preserves_pick_order_and_never_selects_an_unrelated_row ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_star_rejects_empty_duplicate_or_excessive_batches_without_truncation ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_hover_rich_styles_lists_and_breaks_are_bounded_text_runs ... ok' "$RUNNER_TEMP/mac-actions.txt"

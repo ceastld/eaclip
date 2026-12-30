@@ -39,6 +39,7 @@ static RSPinSpan *span(NSRange range, CGRect box) {
 
 @interface RSPinReading ()
 @property(nonatomic,copy) NSString *text;
+@property(nonatomic,copy) NSData *paragraphPlan;
 @property(nonatomic,strong) NSMutableArray<RSPinSpan *> *words, *matches;
 @property(nonatomic,strong) NSMutableIndexSet *checked;
 @property(nonatomic) NSUInteger anchor;
@@ -100,6 +101,10 @@ static RSPinSpan *span(NSRange range, CGRect box) {
 }
 - (NSString *)selectedText {
     return self.reviewing || !self.selected.length ? nil : [self.text substringWithRange:self.selected];
+}
+- (NSString *)selectedParagraphs {
+    if (self.reviewing || !self.selected.length) return nil;
+    return rsParagraphCopy(self.text,self.paragraphPlan,self.selected);
 }
 - (RSPinHits *)findLiteral:(NSString *)query {
     if (self.reviewing || !self.text.length || !query.length || query.length > RSMaxFindQuery ||
@@ -320,6 +325,112 @@ static void addMatches(RSPinReading *out, NSString *text, NSUInteger base, CGSiz
     }
 }
 
+// Only the layout pass sees these temporary pixel measurements. Character
+// and redaction boxes above remain in Vision's normalized coordinate space.
+typedef struct { uint32_t start, length, word, x, y, width, height; } RSParagraphBox;
+extern bool rustshot_macos_paragraph_breaks(const uint8_t *,size_t,const RSParagraphBox *,size_t,
+                                             uint8_t *,size_t);
+
+static CGRect paragraphPixels(CGRect box, CGSize size) {
+    box = validBox(box);
+    if (CGRectIsEmpty(box)) return CGRectZero;
+    CGRect pixels = CGRectMake(box.origin.x*size.width,(1-CGRectGetMaxY(box))*size.height,
+                               box.size.width*size.width,box.size.height*size.height);
+    return CGRectIntersection(CGRectIntegral(pixels),(CGRect){CGPointZero,size});
+}
+
+static void paragraphAppend(NSMutableData *boxes, NSRange range, BOOL word, CGRect r) {
+    RSParagraphBox entry = {(uint32_t)range.location,(uint32_t)range.length,word ? 1u : 0u,
+        (uint32_t)r.origin.x,(uint32_t)r.origin.y,(uint32_t)r.size.width,(uint32_t)r.size.height};
+    [boxes appendBytes:&entry length:sizeof(entry)];
+}
+
+static NSData *paragraphPlan(NSString *text, NSData *boxes) {
+    if (!text.length || text.length > 100*1024 || !boxes.length ||
+        boxes.length % sizeof(RSParagraphBox)) return nil;
+    NSData *input = [text dataUsingEncoding:NSUTF8StringEncoding];
+    NSMutableData *flags = [NSMutableData dataWithLength:text.length];
+    if (!rustshot_macos_paragraph_breaks(input.bytes,input.length,boxes.bytes,
+        boxes.length/sizeof(RSParagraphBox),flags.mutableBytes,flags.length)) return nil;
+    return flags;
+}
+
+NSData *rsParagraphPlan(VNRecognizeTextRequest *request, NSString *text, CGSize pixels) {
+    if (NSThread.isMainThread || request.results.count < 2 || request.results.count > 4096 ||
+        !text.length || text.length > 100*1024 || !(pixels.width >= 1 && pixels.width <= 32768 &&
+        pixels.height >= 1 && pixels.height <= 32768)) return nil;
+    @try {
+        NSMutableData *boxes = [NSMutableData data];
+        NSUInteger offset = 0, remaining = 16384;
+        NSCharacterSet *space = NSCharacterSet.whitespaceCharacterSet, *ink = space.invertedSet;
+        for (VNRecognizedTextObservation *observation in request.results) {
+            @autoreleasepool {
+                VNRecognizedText *line = [observation topCandidates:1].firstObject;
+                NSString *s = line.string;
+                if (!s.length) continue;
+                if (offset) ++offset;
+                NSRange source = NSMakeRange(offset,s.length);
+                if (NSMaxRange(source) > text.length ||
+                    [text compare:s options:NSLiteralSearch range:source] != NSOrderedSame) return nil;
+                CGRect box = paragraphPixels(observation.boundingBox,pixels);
+                if (CGRectIsEmpty(box) || CGRectGetMinX(box) < 0 || CGRectGetMinY(box) < 0 ||
+                    fabs(observation.topLeft.y-observation.topRight.y)*pixels.height > box.size.height*.35)
+                    return nil;
+                paragraphAppend(boxes,source,NO,box);
+                offset += s.length;
+                if ([s rangeOfCharacterFromSet:space].location == NSNotFound) continue;
+                // Measure word gaps for table/column boundaries. Vision may
+                // return only a shared line box. In that case use line layout.
+                NSUInteger baseline = boxes.length;
+                CGFloat right = 0;
+                for (NSUInteger i=0; i<s.length;) {
+                    NSUInteger start = [s rangeOfCharacterFromSet:ink options:0
+                        range:NSMakeRange(i,s.length-i)].location;
+                    if (start == NSNotFound) break;
+                    if (!remaining) return nil;
+                    --remaining;
+                    i = [s rangeOfCharacterFromSet:space options:0
+                        range:NSMakeRange(start,s.length-start)].location;
+                    if (i == NSNotFound) i = s.length;
+                    NSRange word = NSMakeRange(start,i-start);
+                    VNRectangleObservation *part = [line boundingBoxForRange:word error:NULL];
+                    CGRect r = part ? CGRectIntersection(box,paragraphPixels(part.boundingBox,pixels)) : CGRectZero;
+                    if (CGRectIsEmpty(r) || CGRectGetMinX(r) < right) {
+                        boxes.length = baseline;
+                        break;
+                    }
+                    word.location += source.location;
+                    paragraphAppend(boxes,word,YES,r);
+                    right = CGRectGetMaxX(r);
+                }
+            }
+        }
+        return offset == text.length ? paragraphPlan(text,boxes) : nil;
+    } @catch (NSException *error) {
+        // Missing layout must not suppress a valid verbatim recognition.
+        return nil;
+    }
+}
+
+NSString *rsParagraphCopy(NSString *text, NSData *plan, NSRange range) {
+    if (!range.length || range.location > text.length || range.length > text.length-range.location ||
+        !NSEqualRanges(range,[text rangeOfComposedCharacterSequencesForRange:range])) return nil;
+    if (!plan || plan.length != text.length) return [text substringWithRange:range];
+    const uint8_t *flags = plan.bytes;
+    NSMutableString *out = [NSMutableString string];
+    NSUInteger start = range.location, end = NSMaxRange(range);
+    // Only join when the user selected a character on both sides of this
+    // line break. A selection ending with a newline retains that newline.
+    for (NSUInteger i=start+1; i+1<end; ++i) {
+        if (!flags[i] || [text characterAtIndex:i] != '\n') continue;
+        [out appendString:[text substringWithRange:NSMakeRange(start,i-start)]];
+        if (flags[i] == 2) [out appendString:@" "];
+        start = i+1;
+    }
+    [out appendString:[text substringWithRange:NSMakeRange(start,end-start)]];
+    return out;
+}
+
 static RSPinReading *readImage(CGImageRef image, VNRecognizeTextRequest *request, BOOL sensitiveOnly) {
     if (!image || !request || NSThread.isMainThread) return nil;
     VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
@@ -347,6 +458,8 @@ static RSPinReading *readImage(CGImageRef image, VNRecognizeTextRequest *request
         }
     }
     out.text = body;
+    if (!sensitiveOnly && out.words.count)
+        out.paragraphPlan = rsParagraphPlan(request,body,size);
     return sensitiveOnly || out.words.count ? out : nil;
 }
 
@@ -361,6 +474,10 @@ RSPinReading *rsReadSensitive(CGImageRef image, VNRecognizeTextRequest *request)
 static RSPinReading *directWords(void) {
     RSPinReading *r = [RSPinReading new];
     r.text = @"Alpha 🎨\nBravo beta";
+    NSMutableData *lines = [NSMutableData data];
+    paragraphAppend(lines,NSMakeRange(0,8),NO,CGRectMake(10,10,240,20));
+    paragraphAppend(lines,NSMakeRange(9,10),NO,CGRectMake(10,36,240,20));
+    r.paragraphPlan = paragraphPlan(r.text,lines);
     [r.words addObject:span(NSMakeRange(0,1),CGRectMake(.10,.62,.05,.12))];
     [r.words addObject:span(NSMakeRange(1,4),CGRectMake(.15,.62,.20,.12))];
     [r.words addObject:span(NSMakeRange(6,2),CGRectMake(.42,.62,.10,.12))];
@@ -454,12 +571,17 @@ bool rustshot_macos_pin_test_reading(void) {
         [direct endSelectionDrag];
         [direct extendTo:a frame:scaled];
         if (![direct.selectedText isEqual:@"Alpha 🎨\nBravo beta"]) return false;
+        if (![direct.selectedParagraphs isEqual:@"Alpha 🎨 Bravo beta"] ||
+            ![rsParagraphCopy(direct.text,direct.paragraphPlan,NSMakeRange(6,6)) isEqual:@"🎨 Bra"] ||
+            ![rsParagraphCopy(direct.text,direct.paragraphPlan,NSMakeRange(0,9)) isEqual:@"Alpha 🎨\n"] ||
+            rsParagraphCopy(direct.text,direct.paragraphPlan,NSMakeRange(7,4)) ||
+            rsParagraphCopy(direct.text,direct.paragraphPlan,NSMakeRange(NSNotFound,0))) return false;
         [direct beginSelectionAt:a frame:scaled clicks:2];
         if (![direct.selectedText isEqual:@"Alpha"]) return false;
         [direct beginSelectionAt:b frame:scaled clicks:3];
         if (![direct.selectedText isEqual:@"Bravo beta"]) return false;
         [direct clearSelection];
-        if (direct.selectedText) return false;
+        if (direct.selectedText || direct.selectedParagraphs) return false;
         RSPinReading *r = [RSPinReading new];
         r.text = @"A 🎨\nB";
         [r.words addObject:span(NSMakeRange(0,1),CGRectMake(.1,.7,.2,.2))];
@@ -474,7 +596,7 @@ bool rustshot_macos_pin_test_reading(void) {
         [r.matches addObject:r.words.firstObject];
         [r.matches addObject:r.words.lastObject];
         [r beginReview];
-        if (!r.reviewing || r.selectedText || r.checkedBoxes.count) return false;
+        if (!r.reviewing || r.selectedText || r.selectedParagraphs || r.checkedBoxes.count) return false;
         [r startAt:NSMakePoint(60,110) frame:frame];
         if (r.checkedCount != 1 || !NSEqualRects(r.checkedBoxes.firstObject.rectValue,r.words.firstObject.box))
             return false;

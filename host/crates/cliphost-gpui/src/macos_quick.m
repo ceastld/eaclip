@@ -35,7 +35,7 @@ static const NSTimeInterval maxWaitAfterRelease = .35;
 @property int64_t version;
 @property int32_t pid;
 @property void *target;
-@property BOOL paste, ready, canArm, canDelete, armed, submitting;
+@property BOOL paste, ready, canArm, canDelete, armed, submitting, openingLink;
 @property uint32_t count, selected;
 @property NSInteger offset;
 @property NSTimeInterval began, lastTick, optionUpAt, checked;
@@ -160,6 +160,13 @@ static BOOL valid(ECQuickGesture *g, BOOL checkBoard) {
     return active == g;
 }
 
+bool ec_quick_link_current(uint64_t session, uint32_t index, int64_t version) {
+    if (!NSThread.isMainThread) return false;
+    ECQuickGesture *g = active;
+    return g && g.openingLink && g.submitting && !g.queue && g.session == session &&
+        g.selected == index && g.version == version && valid(g, YES);
+}
+
 static void submit(ECQuickGesture *g, uint32_t action) {
     if (!g || active != g || g.submitting || !g.ready) return;
     if (!valid(g, YES) || g.selected >= g.count ||
@@ -170,6 +177,7 @@ static void submit(ECQuickGesture *g, uint32_t action) {
     }
     g.submitting = YES;
     g.armed = action == ECQuickArm;
+    g.openingLink = action == ECQuickOpenLink;
     closePanel(g);
     if (active != g) return;
     if (g.queue) {
@@ -201,8 +209,8 @@ static void panelEvent(uint64_t session, uint32_t action, uint32_t index) {
     if (!g || g.session != session || g.submitting || !g.ready) return;
     if (action == ECQuickPanelCancel) { cancelByUser(g); return; }
     if (index >= g.count || !valid(g, NO)) { stop(g, NO); return; }
-    if (action == ECQuickPanelPin) {
-        // A pin consumes the gesture even when Option was released between
+    if (action == ECQuickPanelPin || action == ECQuickPanelOpenLink) {
+        // These clicks consume the gesture even when Option was released between
         // drawing the button and the click. Never fall through to a paste.
         if (g.queue || g.selected != index ||
             (g.paste && (g.optionUpAt || flags() != NSEventModifierFlagOption))) {
@@ -210,7 +218,7 @@ static void panelEvent(uint64_t session, uint32_t action, uint32_t index) {
             return;
         }
         if (g.target) { eaclip_queue_release(g.target); g.target = NULL; }
-        submit(g, ECQuickPin);
+        submit(g, action == ECQuickPanelPin ? ECQuickPin : ECQuickOpenLink);
         return;
     }
     // Pointer delivery can race the first modifier poll. Keep the displayed
@@ -479,7 +487,7 @@ void ec_quick_install(ECQuickSend send, bool en) {
 #include <stdio.h>
 // No global hotkey, general pasteboard, AX request, or visible window.
 static unsigned starts, previews, copies, pastes, arms, deletes, remembers, cancels, steps, aborts;
-static unsigned pins;
+static unsigned pins, links;
 static unsigned allocations, releases, opens, closes;
 static uint64_t shown;
 static bool shownEnglish;
@@ -529,6 +537,7 @@ static bool deliver(uint64_t id, uint32_t action, uint32_t index, int64_t versio
         case ECQuickArm: ++arms; row = index; break;
         case ECQuickDelete: ++deletes; row = index; break;
         case ECQuickPin: ++pins; row = index; break;
+        case ECQuickOpenLink: ++links; row = index; break;
         default: abort();
     }
     return true;
@@ -697,9 +706,45 @@ int main(void) {
         panelEvent(active.session, ECQuickPanelPin, active.selected);
         if (!active.submitting || shown || pins != 2 || copies != 1) return 27;
         ec_quick_finish(active.session,NULL,0);
+        // A link consumes the held paste target without a copy, paste or
+        // system URL open. The fake receiver observes only the row number.
+        mockFlags = NSEventModifierFlagOption;
+        useCommand(ECKeyNext);
+        uint64_t linkSession = active.session;
+        list(linkSession);
+        useCommand(ECKeyOne+2);
+        if (ec_quick_link_current(linkSession,2,mockVersion)) return 34;
+        panelEvent(linkSession,ECQuickPanelOpenLink,2);
+        panelEvent(linkSession,ECQuickPanelOpenLink,2);
+        releaseOption();
+        if (shown || !active.submitting || active.target || row != 2 || links != 1 ||
+            pastes != 2 || copies != 1 || !ec_quick_link_current(linkSession,2,mockVersion) ||
+            ec_quick_link_current(linkSession,1,mockVersion) ||
+            ec_quick_link_current(linkSession,2,mockVersion+1)) return 35;
+        ++mockVersion;
+        if (ec_quick_link_current(linkSession,2,mockVersion-1)) return 36;
+        ec_quick_finish(linkSession,NULL,0);
+        ec_quick_copy();
+        list(active.session);
+        panelEvent(linkSession,ECQuickPanelOpenLink,active.selected);
+        if (links != 1 || !shown) return 37;
+        panelEvent(active.session,ECQuickPanelOpenLink,active.selected);
+        if (links != 2 || shown || copies != 1 || !active.submitting) return 38;
+        ec_quick_finish(active.session,NULL,0);
+        for (int late = 0; late < 3; ++late) {
+            mockFlags = NSEventModifierFlagOption;
+            useCommand(ECKeyNext);
+            list(active.session);
+            if (late == 0) mockFlags = 0;
+            if (late == 1) ++mockVersion;
+            panelEvent(active.session,ECQuickPanelOpenLink,active.selected + (late == 2));
+            releaseOption();
+            if (active || links != 2 || shown || pastes != 2 || copies != 1) return 39;
+        }
         if (opens != closes || allocations != releases || errors || !previews || !cancels) return 16;
         puts("Quick paste passed isolated focus, key-up, selection, cancellation, copy and FIFO checks");
         puts("Quick Paste language changes preserved gestures, selections and queue targets.");
+        puts("Quick link clicks consumed the gesture and rejected stale sessions and pasteboards.");
     }
     return 0;
 }
