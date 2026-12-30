@@ -13,6 +13,7 @@ const MAGIC: &[u8] = b"EaClip History 1\n";
 const LINE_LIMIT: usize = 16 * 1024 * 1024;
 const IMAGE_LIMIT: usize = crate::clipboard_sync::MAX_IMAGE_BYTES;
 const MAX_PIXELS: u64 = 1_000_000_000;
+const MAX_PATHS: usize = 100_000;
 const PLATFORM: &[u8] = if cfg!(windows) {
     b"windows\n"
 } else {
@@ -240,11 +241,37 @@ enum Content {
         html: Option<String>,
         url: Option<String>,
     },
-    Files(Vec<String>),
+    Files(#[serde(deserialize_with = "read_paths")] Vec<String>),
     Image {
         bytes: usize,
         caption: Option<String>,
     },
+}
+
+// Do not let a short JSON array of millions of empty strings allocate a
+// much larger Vec before the per-group limit can be applied.
+fn read_paths<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<String>, D::Error> {
+    struct Paths;
+    impl<'de> serde::de::Visitor<'de> for Paths {
+        type Value = Vec<String>;
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("up to 4096 file paths")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut paths = vec![];
+            while let Some(path) = seq.next_element::<String>()? {
+                if paths.len() >= 4096 || path.is_empty() || path.len() > 32 * 1024 {
+                    return Err(serde::de::Error::custom("invalid file group"));
+                }
+                paths.push(path);
+            }
+            Ok(paths)
+        }
+    }
+    input.deserialize_seq(Paths)
 }
 
 fn date_ok(time: &DateTime<Utc>) -> bool {
@@ -361,7 +388,10 @@ impl Entry {
         }
         match self.content {
             Content::Image { .. } => counts.images += 1,
-            Content::Files(_) => counts.files += 1,
+            Content::Files(ref paths) => {
+                counts.files += 1;
+                counts.paths += paths.len();
+            }
             Content::PlainFallback(_) => {
                 counts.texts += 1;
                 counts.plain_fallbacks += 1;
@@ -422,6 +452,7 @@ impl Entry {
 
 #[derive(Default, Debug, PartialEq)]
 pub(super) struct Counts {
+    paths: usize,
     pub texts: usize,
     pub images: usize,
     pub files: usize,
@@ -441,7 +472,7 @@ pub(super) struct Backup {
 }
 
 pub(super) fn encode(
-    rows: Vec<ClipRecord>,
+    rows: impl IntoIterator<Item = Result<ClipRecord, String>>,
     mut image: impl FnMut(&ClipRecord) -> Result<Option<Vec<u8>>, String>,
 ) -> Result<Backup, String> {
     let mut bytes = MAGIC.to_vec();
@@ -449,6 +480,7 @@ pub(super) fn encode(
     let mut counts = Counts::default();
     let mut remaining = MAX_PIXELS;
     for row in rows {
+        let row = row?;
         let pic = if row.kind == ClipKind::ImageClipItem {
             let Some(bytes) = image(&row)? else {
                 counts.skipped += 1;
@@ -481,6 +513,7 @@ pub(super) fn encode(
         if json.len() > LINE_LIMIT
             || bytes.len() + json.len() + 1 + data.len() + 64 > MAX_BYTES
             || counts.total() > MAX_ROWS
+            || counts.paths > MAX_PATHS
         {
             return Err(limit());
         }
@@ -537,6 +570,9 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Archive, String> {
             .ok_or_else(invalid)?;
         let entry: Entry = serde_json::from_slice(&tail[..n]).map_err(|_| invalid())?;
         entry.count(&mut counts)?;
+        if counts.paths > MAX_PATHS {
+            return Err(limit());
+        }
         tail = &tail[n + 1..];
         let pic = if let Content::Image { bytes, .. } = &entry.content {
             let (data, rest) = tail.split_at_checked(*bytes).ok_or_else(invalid)?;

@@ -19,8 +19,8 @@ fn changed() -> String {
     tr("历史、设置或所选文件已变化，或操作已取消。请重新选择并核对。","History, settings or the selected file changed, or the transfer was cancelled. Review again.").into()
 }
 fn limit() -> String {
-    tr("历史备份超出限制。最多 5 万条、512 MiB，单条说明和文本合计最多 16 MiB，图片总像素也有限制。",
-       "History backups support 50,000 items, 512 MiB and 16 MiB of text and metadata per item. Total image pixels are also limited.").into()
+    tr("历史备份超出限制。最多 5 万条、10 万条路径、512 MiB，单条说明和文本合计最多 16 MiB，图片总像素也有限制。",
+       "History backups support 50,000 items, 100,000 file paths, 512 MiB and 16 MiB of text and metadata per item. Total image pixels are also limited.").into()
 }
 fn local_only() -> String {
     tr("请使用本机普通目录或完整的 .eaclip-history 文件。不支持链接、云盘、离线文件或超过 512 MiB 的备份。",
@@ -53,24 +53,66 @@ fn check_db(db: &AppStore) -> Result<(), String> {
     Ok(())
 }
 
-fn snapshot(db: &AppStore) -> Result<(Vec<ClipRecord>, blake3::Hash), String> {
+// Bound both row count and bytes before decoding. Keep database locks out
+// of image validation and file reads. Retain rowid order for equal times.
+fn export_index(db: &AppStore) -> Result<Vec<Vec<String>>, String> {
     check_db(db)?;
-    let before = db.change_stamp().map_err(|_| unavailable())?;
-    let (plain, pinned) = db.counts().map_err(|_| unavailable())?;
-    if i64::from(plain) + i64::from(pinned) > MAX_ROWS as i64 {
-        return Err(limit());
+    let mut stmt = db
+        .connection()
+        .prepare(
+            "SELECT id,length(CAST(extra_json AS BLOB)) FROM clip_item
+         ORDER BY is_top DESC,create_time DESC,rowid ASC",
+        )
+        .map_err(|_| unavailable())?;
+    let index = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, usize>(1)?)))
+        .map_err(|_| unavailable())?;
+    let mut batches = vec![];
+    let mut batch = vec![];
+    let mut bytes = 0;
+    for (i, record) in index.enumerate() {
+        let (id, size) = record.map_err(|_| unavailable())?;
+        if i >= MAX_ROWS || size > 32 * 1024 * 1024 || id.len() > 4096 {
+            return Err(limit());
+        }
+        if !batch.is_empty() && (batch.len() >= 256 || bytes + size > 4 * 1024 * 1024) {
+            batches.push(std::mem::take(&mut batch));
+            bytes = 0;
+        }
+        batch.push(id);
+        bytes += size;
     }
-    let rows = db.list_clips().map_err(|_| unavailable())?;
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    Ok(batches)
+}
+
+fn export_batch(db: &AppStore, ids: &[String]) -> Result<Vec<ClipRecord>, String> {
+    let keys = ids.iter().map(String::as_str).collect::<Vec<_>>();
+    let mut batch = db.list_clips_by_ids(&keys).map_err(|_| unavailable())?;
+    ids.iter()
+        .map(|id| batch.remove(id).ok_or_else(changed))
+        .collect()
+}
+
+fn hash_row(hash: &mut blake3::Hasher, row: &ClipRecord) -> Result<(), String> {
+    crate::clipboard_payload::require_output_projection(row)?;
+    serde_json::to_writer(hash, &(row, &row.storage_revision)).map_err(|_| unavailable())
+}
+
+fn revision(db: &AppStore) -> Result<blake3::Hash, String> {
+    let before = db.change_stamp().map_err(|_| unavailable())?;
     let mut hash = blake3::Hasher::new();
-    for row in &rows {
-        crate::clipboard_payload::require_output_projection(row)?;
-        serde_json::to_writer(&mut hash, &(row, &row.storage_revision))
-            .map_err(|_| unavailable())?;
+    for ids in export_index(db)? {
+        for row in export_batch(db, &ids)? {
+            hash_row(&mut hash, &row)?;
+        }
     }
     if db.change_stamp().map_err(|_| unavailable())? != before {
         return Err(changed());
     }
-    Ok((rows, hash.finalize()))
+    Ok(hash.finalize())
 }
 
 struct Target {
@@ -153,7 +195,7 @@ impl Export {
         before();
         let _operation = host.history_operation.lock();
         let db = target.store.lock();
-        if snapshot(&db)?.1 != self.revision {
+        if revision(&db)? != self.revision {
             return Err(changed());
         }
         // Windows must retain handles without FILE_SHARE_WRITE/DELETE until publish.
@@ -262,6 +304,31 @@ impl Import {
         } else {
             None
         };
+        // Eligibility for restoring references must not affect detection of
+        // file groups that are already in this library.
+        let mut present = HashSet::new();
+        if data.same_platform && n != 0 && references.is_none() {
+            let (indexes, groups): (Vec<_>, Vec<_>) = data
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| {
+                    row.kind == ClipKind::FileClipItem
+                        && row.file_paths.iter().all(|p| Path::new(p).is_absolute())
+                })
+                .unzip();
+            if !groups.is_empty() {
+                let selected = db
+                    .history_transfer_candidates(&groups)
+                    .map_err(|_| unavailable())?;
+                present.extend(
+                    indexes
+                        .into_iter()
+                        .zip(selected)
+                        .filter_map(|(i, append)| (!append).then_some(i)),
+                );
+            }
+        }
         let mut paths = vec![];
         for (i, row) in data
             .rows
@@ -271,6 +338,9 @@ impl Import {
         {
             // A native file group already present on this machine must not
             // also generate a second history item containing path text.
+            if present.contains(&i) {
+                continue;
+            }
             if references.as_ref().is_some_and(|p| !p.selected[i]) {
                 paths.push((i, row.file_paths.clone()));
                 continue;
@@ -278,7 +348,9 @@ impl Import {
             let originals = std::mem::take(&mut row.file_paths);
             row.kind = ClipKind::TextClipItem;
             row.body_text = Some(originals.join("\n"));
-            paths.push((i, originals));
+            if references.is_some() {
+                paths.push((i, originals));
+            }
         }
         let plain = Preview::read(&db, &data.rows, target.limit)?;
         if db.change_stamp().map_err(|_| unavailable())? != before {
@@ -525,7 +597,19 @@ impl HostState {
             Uuid::new_v4().simple()
         ));
         path.to_str().ok_or_else(local_only)?;
-        let (rows, revision) = snapshot(&target.store.lock())?;
+        let batches = export_index(&target.store.lock())?;
+        let mut hash = blake3::Hasher::new();
+        let rows = batches
+            .into_iter()
+            .flat_map(|ids| match export_batch(&target.store.lock(), &ids) {
+                Ok(records) => records.into_iter().map(Ok).collect::<Vec<_>>(),
+                Err(error) => vec![Err(error)],
+            })
+            .map(|item| {
+                let row = item?;
+                hash_row(&mut hash, &row)?;
+                Ok(row)
+            });
         let mut images = Vec::new();
         let backup = archive::encode(rows, |row| {
             let Some(locator) = row.image_path.as_deref() else {
@@ -551,7 +635,7 @@ impl HostState {
         let export = Export {
             directory: Arc::new(handle),
             bytes: backup.bytes,
-            revision,
+            revision: hash.finalize(),
             images,
         };
         Ok(LocalHistoryTransfer::new(

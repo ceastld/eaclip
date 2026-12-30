@@ -245,10 +245,19 @@ mod native {
                 Timer::after(Duration::from_millis(25)).await;
                 match self.stage() {
                     RETURNING => continue,
-                    ARRIVED if self.current() && host.macos_list_paste_current(&prepared) => break,
+                    ARRIVED => break,
                     _ => return Err(stale()),
                 }
             }
+            // Keep the original AppKit ticket (including board and focus
+            // guards) alive until the wait ends. Only then transfer it to AX.
+            prepared
+                .wait_after_activation(
+                    &host,
+                    || self.current() && self.stage() == ARRIVED,
+                    Timer::after,
+                )
+                .await?;
             let snapshot = unsafe { ec_return_take(token) };
             if snapshot.is_null() {
                 return Err(stale());

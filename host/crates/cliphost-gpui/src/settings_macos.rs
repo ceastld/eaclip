@@ -98,6 +98,7 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
                     && matches!(
                         key,
                         "RememberClipboardTab"
+                            | "DefaultPasteDelay"
                             | "SplitLinesMaxCount"
                             | "ImageMenuPin"
                             | "ImageMenuEdit"
@@ -166,6 +167,12 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
             }
             "BlackList" => field["description"] = json!(excluded_apps_hint()),
             "SplitLinesMaxCount" => field["description"] = json!(split_hint()),
+            "DefaultPasteDelay" => {
+                field["description"] = json!(tr(
+                    "回到原应用后等待指定毫秒数，再写入剪贴板并粘贴。仅影响列表和搜索回贴。复制、便捷粘贴与连续粘贴不等待。",
+                    "Wait after returning to the original app before writing and pasting. Applies only to list and search paste back. Copy, Quick Paste and sequential paste remain immediate.",
+                ));
+            }
             "DoNotRemindOnClear" => {
                 field["label"] = json!(tr(
                     "清空非置顶记录时不再询问",
@@ -442,6 +449,8 @@ mod tests {
             "CopyToastPlacement",
             #[cfg(feature = "fusion")]
             "SplitLinesMaxCount",
+            #[cfg(feature = "fusion")]
+            "DefaultPasteDelay",
             "DoNotRemindOnClear",
             "TextProcessExpresstion",
             "StandardPaste",
@@ -556,6 +565,7 @@ mod tests {
             remember_clipboard_tab: true,
             clear_filter_while_hide: true,
             split_lines_max_count: 30,
+            default_paste_delay: 250,
             do_not_remind_on_clear: true,
             auto_scroll_to_top: true,
             auto_scroll_to_top_idle_seconds: 197,
@@ -597,6 +607,8 @@ mod tests {
             ("ClearFilterWhileHide", json!(true)),
             #[cfg(feature = "fusion")]
             ("SplitLinesMaxCount", json!(30)),
+            #[cfg(feature = "fusion")]
+            ("DefaultPasteDelay", json!(250)),
             ("DoNotRemindOnClear", json!(true)),
             ("AutoScrollToTop", json!(true)),
             ("AutoScrollToTopIdleSeconds", json!(197)),
@@ -610,6 +622,32 @@ mod tests {
         ] {
             assert_eq!(field(&form, key)["value"], expected, "{key}");
         }
+    }
+
+    #[test]
+    fn macos_settings_paste_delay_is_bounded_and_scoped_to_list_return() {
+        let clip = project_schema("clip", schema("clip", &Default::default()));
+        let key = "DefaultPasteDelay";
+        if cfg!(feature = "fusion") {
+            let delay = field(&clip, key);
+            assert_eq!(ClipboardPage::for_key(key).id, "paste");
+            assert_eq!(delay["value"], 0);
+            assert_eq!(delay["step"], 50);
+            assert_eq!(number_json(delay, -10.), json!(0));
+            assert_eq!(number_json(delay, 2_001.), json!(2_000));
+        } else {
+            assert!(clip["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|f| f["key"] != key));
+        }
+        let quick = project_schema("quickPaste", schema("quickPaste", &Default::default()));
+        assert!(quick["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["key"] != key));
     }
 
     #[test]

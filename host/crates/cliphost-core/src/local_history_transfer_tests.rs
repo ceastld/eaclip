@@ -207,9 +207,82 @@ fn macos_history_transfer_requires_explicit_local_references_and_never_embeds_fi
         .is_err());
 }
 
+#[test]
+fn macos_history_transfer_large_file_groups_match_before_plain_text_conversion() {
+    let (dir, host) = fixture();
+    let mut files = ClipRecord::new_text("", "files");
+    files.kind = ClipKind::FileClipItem;
+    files.body_text = None;
+    files.file_paths = (0..129)
+        .map(|n| {
+            dir.path()
+                .join(format!("missing-{n}"))
+                .to_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    files.content_hash = hash_files(&files.file_paths);
+    put(&host, &files);
+    let archive = export(&host, dir.path());
+    let same = host.plan_history_import(&archive).unwrap();
+    assert!(!same.can_restore_file_references());
+    assert_eq!(same.duplicates, 1);
+    assert!(host
+        .commit_history_transfer(same, &AtomicBool::new(false))
+        .is_err());
+    assert_eq!(host.store().lock().list_clips().unwrap().len(), 1);
+    let (_target, other) = fixture();
+    let new = other.plan_history_import(&archive).unwrap();
+    assert!(!new.can_restore_file_references());
+    other
+        .commit_history_transfer(new, &AtomicBool::new(false))
+        .unwrap();
+    let row = other.store().lock().list_clips().unwrap().remove(0);
+    assert_eq!(row.kind, ClipKind::TextClipItem);
+    assert_eq!(row.body_text, Some(files.file_paths.join("\n")));
+    let mut group = files;
+    group.file_paths = vec!["x".into(); 4096];
+    assert!(archive::encode((0..25).map(|_| Ok(group.clone())), |_| unreachable!()).is_err());
+}
+
 fn seal(mut body: Vec<u8>) -> Vec<u8> {
     body.extend_from_slice(crate::model::sha256_hex(&body).as_bytes());
     body
+}
+
+#[test]
+fn macos_history_transfer_batches_recheck_late_changes_and_keep_duplicate_order() {
+    let (dir, host) = fixture();
+    let now = Utc::now();
+    let mut rows = (0..270)
+        .map(|n| {
+            let mut row = ClipRecord::new_text(format!("line {n}"), "fixture");
+            row.create_time = now;
+            row.is_top = true;
+            row
+        })
+        .collect::<Vec<_>>();
+    host.store().lock().insert_clips(&rows).unwrap();
+    let batches = export_index(&host.store().lock()).unwrap();
+    assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [256, 14]);
+    let stale = host.plan_history_export(dir.path()).unwrap();
+    let last = rows.last_mut().unwrap();
+    last.description = "edited in the last batch".into();
+    host.store().lock().save_clip(last).unwrap();
+    let no = AtomicBool::new(false);
+    assert!(host.commit_history_transfer(stale, &no).is_err());
+    let file = export(&host, dir.path());
+    let (_other_dir, other) = fixture();
+    let plan = other.plan_history_import(&file).unwrap();
+    assert_eq!((plan.texts, plan.pinned, plan.duplicates), (270, 270, 0));
+    other.commit_history_transfer(plan, &no).unwrap();
+    let restored = other.store().lock().list_clips().unwrap();
+    assert_eq!(restored.len(), rows.len());
+    for (new, old) in restored.iter().zip(rows) {
+        assert_eq!(new.body_text, old.body_text);
+        assert_eq!(new.description, old.description);
+    }
 }
 
 #[test]
@@ -235,7 +308,9 @@ fn macos_history_transfer_validates_frames_and_downgrades_unsafe_rich_text() {
     let mut nested = chat.clone();
     nested.qq_rich_text=Some(r#"<QQRichEditFormat><EditElement type="0"><EditElement type="3" filepath="/private/example"/></EditElement></QQRichEditFormat>"#.into());
     let encoded = archive::encode(
-        vec![text, html, chat, action, blank, nested, header],
+        vec![text, html, chat, action, blank, nested, header]
+            .into_iter()
+            .map(Ok),
         |_| panic!("No image reads expected"),
     )
     .unwrap();

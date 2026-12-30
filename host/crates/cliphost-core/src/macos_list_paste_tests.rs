@@ -152,6 +152,8 @@ fn macos_history_order_rechecks_its_own_hold_but_rejects_competing_ui() {
 #[test]
 fn macos_history_order_private_copy_checks_board_and_records_without_paste_usage() {
     let (_root, host) = fixture();
+    // Even the longest configured return delay does not enter copy-only.
+    host.inner.lock().config.default_paste_delay = 2_000;
     let rows = [
         ClipRecord::new_text("alpha", "test"),
         ClipRecord::new_text("beta", "test"),
@@ -224,6 +226,100 @@ fn macos_list_paste_keeps_selection_order_and_retires_replaced_or_edited_rows() 
     assert!(current.verify(&host).is_err());
     drop(current);
     assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+}
+
+#[tokio::test]
+async fn macos_list_paste_delay_honors_zero_and_limits_without_holding_locks() {
+    let (_root, host) = fixture();
+    let row = ClipRecord::new_text("delay", "fixture");
+    host.store().lock().insert_clip(&row, true).unwrap();
+    let ids = [row.id];
+    assert_eq!(
+        capture(&host, &ids, false, false).unwrap().0.opts.delay_ms,
+        0
+    );
+    for (requested, expected) in [
+        (i32::MIN, 0),
+        (0, 0),
+        (50, 50),
+        (275, 275),
+        (i32::MAX, 2000),
+    ] {
+        host.inner.lock().config.default_paste_delay = requested;
+        let plan = capture(&host, &ids, false, true).unwrap().0;
+        let mut waited = Duration::ZERO;
+        plan.wait_after_activation(
+            &host,
+            || true,
+            |part| {
+                assert!(!part.is_zero() && part <= Duration::from_millis(100));
+                assert!(host.inner.try_lock().is_some());
+                assert!(host.clipboard_operation.try_lock().is_some());
+                assert!(host.settings_operation.try_lock().is_some());
+                assert!(plan.store.try_lock().is_some());
+                waited += part;
+                std::future::ready(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(waited, Duration::from_millis(expected));
+        assert_eq!(
+            host.store().lock().get_clip(&ids[0]).unwrap().usage_count,
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn macos_list_paste_delay_retires_changed_target_page_row_policy_and_deadline() {
+    use std::cell::Cell;
+    let (_root, host) = fixture();
+    let row = ClipRecord::new_text("original", "fixture");
+    host.store().lock().insert_clip(&row, true).unwrap();
+    let ids = [row.id];
+    for mode in 0..7 {
+        host.inner.lock().config.default_paste_delay = 250;
+        let mut plan = capture(&host, &ids, false, false).unwrap().0;
+        if mode == 0 {
+            plan.deadline = Instant::now() + Duration::from_millis(100);
+        }
+        let active = Cell::new(mode != 1);
+        let mut pauses = 0;
+        let result = plan
+            .wait_after_activation(
+                &host,
+                || active.get(),
+                |_| {
+                    pauses += 1;
+                    if pauses == 1 {
+                        match mode {
+                            // AppKit invalidates the original foreground target or board.
+                            2 => active.set(false),
+                            3 => host.retire_native_clipboard_list_input(),
+                            4 => host.inner.lock().config.default_paste_delay = 0,
+                            5 => host.inner.lock().fifo_generation += 1,
+                            6 => {
+                                let mut item = host.store().lock().get_clip(&ids[0]).unwrap();
+                                item.body_text = Some("edited".into());
+                                host.store().lock().save_clip(&item).unwrap();
+                            }
+                            _ => panic!("invalidated requests must not wait"),
+                        }
+                    }
+                    std::future::ready(())
+                },
+            )
+            .await;
+        assert!(result.is_err());
+        if mode <= 2 {
+            assert_eq!(pauses, usize::from(mode == 2));
+        }
+        assert_eq!(
+            host.store().lock().get_clip(&ids[0]).unwrap().usage_count,
+            0
+        );
+    }
 }
 
 #[test]
@@ -583,14 +679,15 @@ fn macos_ceabox_paste_private_board_retires_before_delivery_or_press() {
 }
 
 #[cfg(target_os = "macos")]
-#[test]
-fn macos_list_paste_private_board_only_press_once_after_version_and_final_guards() {
+#[tokio::test]
+async fn macos_list_paste_private_board_only_press_once_after_version_and_final_guards() {
     use std::cell::Cell;
     fn transferable<T: Send>() {}
     transferable::<MacListPaste>();
     let (_root, host) = fixture();
     let row = ClipRecord::new_text("private board", "fixture");
     host.store().lock().insert_clip(&row, true).unwrap();
+    host.inner.lock().config.default_paste_delay = 150;
     let ids = [row.id];
     let ticket = host.capture_native_clipboard_action(None).unwrap();
     assert!(host
@@ -599,6 +696,18 @@ fn macos_list_paste_private_board_only_press_once_after_version_and_final_guards
     for mode in 0..8 {
         let mut plan = prepare(&host, &ids).unwrap();
         let version = plan.version;
+        let mut waited = Duration::ZERO;
+        plan.wait_after_activation(
+            &host,
+            || true,
+            |slice| {
+                waited += slice;
+                std::future::ready(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(waited, Duration::from_millis(150));
         if mode == 1 {
             plan.version += 1i64 << 32;
         }

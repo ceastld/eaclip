@@ -156,7 +156,7 @@ impl AppStore {
     // Called inside the same snapshot as the capacity check and inserts.
     fn transfer_candidates_in_snapshot(
         &self,
-        rows: &[ClipRecord],
+        rows: &[impl std::borrow::Borrow<ClipRecord>],
     ) -> Result<Vec<bool>, StoreError> {
         if self.is_core_store() || self.document_recovery_status()?["readOnly"] == true {
             return Err(StoreError::Core(
@@ -167,6 +167,7 @@ impl AppStore {
         let mut counts = HashMap::<blake3::Hash, usize>::new();
         let mut times = Vec::with_capacity(rows.len());
         for item in rows {
+            let item: &ClipRecord = item.borrow();
             validate(item, false)?;
             let key = identity(item)?.ok_or_else(invalid)?;
             keys.push(key);
@@ -207,7 +208,7 @@ impl AppStore {
     /// verified file hash. The host can stage just the selected assets.
     pub(crate) fn history_transfer_candidates(
         &self,
-        rows: &[ClipRecord],
+        rows: &[impl std::borrow::Borrow<ClipRecord>],
     ) -> Result<Vec<bool>, StoreError> {
         let tx = self.conn.unchecked_transaction()?;
         let selected = self.transfer_candidates_in_snapshot(rows)?;
