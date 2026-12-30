@@ -50,8 +50,8 @@ static NSData *makePoster(void) {
         };
     label(@"青屿设计周",34,372,60,0x093f51);
     label(@"QINGYU    DESIGN    WEEK",38,338,21,0x093f51);
-    label(@"06 / 12 — 06 / 15",38,294,25,0x093f51);
-    label(@"海岸美术馆",40,22,20,0xfff4da);
+    label(@"06 / 12 — 06 / 16",38,294,25,0x093f51);
+    label(@"海岸艺术中心",40,22,20,0xfff4da);
     label(@"QY   /   07",474,22,20,0xfff4da);
     [NSGraphicsContext restoreGraphicsState];
     return [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
@@ -66,9 +66,9 @@ static NSData *makeModel(void) {
     NSArray *runs = @[
         @{@"text":@"青屿设计周  ·  开幕邀请\n\n", @"flags":@1, @"colors":@[@0x007c76,@0x67dccc]},
         @{@"text":@"六月，一起去海边看展。\n\n", @"flags":@1},
-        @{@"text":@"从旧码头的路牌到渔船上的手绘字，十二组设计师把小岛上的日常搬进了美术馆。\n\n", @"flags":@0},
+        @{@"text":@"从旧码头的路牌到渔船上的手绘字，十二组设计师把小岛上的日常搬进了艺术中心。\n\n", @"flags":@0},
         @{@"text":@"开幕导览\n", @"flags":@1, @"colors":@[@0x007c76,@0x67dccc]},
-        @{@"text":@"6 月 12 日  10:00\n海岸美术馆  ·  一层中庭\n\n欢迎带一本速写本来。", @"flags":@0}];
+        @{@"text":@"6 月 12 日  10:00\n海岸艺术中心  ·  一层中庭\n\n欢迎带一本速写本来。", @"flags":@0}];
     brief = wireData(runs);
     NSString *notes = @"开幕日  /  现场执行手册\n\n"
         @"08:00   场地交接\n检查入口雨棚和无障碍通道，预留推车空间。\n\n"
@@ -105,7 +105,7 @@ static NSData *makeModel(void) {
         item(@"link",@"展览预约入口",@"https://example.org/qingyu",NO),
         item(@"image",@"设计周主海报",@"",NO),
         item(@"text",@"工作坊报名说明",@"每场限 16 人，请提前十分钟到场。",NO),
-        item(@"text",@"导览集合地点",@"海岸美术馆一层中庭",NO),
+        item(@"text",@"导览集合地点",@"海岸艺术中心一层中庭",NO),
         item(@"text",@"场馆开放时间",@"09:30 — 18:00",YES),
         item(@"text",@"观众服务台",@"一层东侧入口，蓝色旗帜下。",YES)];
     return wireData(@{@"selected":@0, @"items":items, @"canArm":@YES, @"canDelete":@YES});

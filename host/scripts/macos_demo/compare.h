@@ -254,6 +254,9 @@ int rustshot_compare_demo(void) {
                 ecDemoFrame(view,@"compare",i,mouse,down);
             }
             return 0;
+        } @catch (NSException *error) {
+            NSLog(@"Synthetic comparison exception: %@ %@",error.name,error.reason);
+            return 20;
         } @finally { [window close]; }
     }
 }

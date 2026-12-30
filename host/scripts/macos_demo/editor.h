@@ -40,8 +40,8 @@ static id ecEditorPoster(void) {
         NSRectFill(NSMakeRect(126,494,466,1));
         ecPosterText(@"青屿设计周",120,156,85,NSFontWeightHeavy,1,navy);
         ecPosterText(@"让创意随潮汐生长",129,272,25,NSFontWeightMedium,4.5,0x19736e);
-        ecPosterText(@"06.18 – 06.22",126,348,43,NSFontWeightBold,0,navy);
-        ecPosterText(@"海湾艺术中心   /   一号展厅",129,416,22,NSFontWeightMedium,1.2,navy);
+        ecPosterText(@"06.12 – 06.16",126,348,43,NSFontWeightBold,0,navy);
+        ecPosterText(@"海岸艺术中心   /   一号展厅",129,416,22,NSFontWeightMedium,1.2,navy);
         ecPosterText(@"入场码",128,527,20,NSFontWeightSemibold,2,navy);
         [ecPosterInk(navy) setFill];
         [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(225,516,269,51) xRadius:8 yRadius:8] fill];
@@ -100,6 +100,10 @@ int rustshot_editor_demo(void) {
     if (!NSThread.isMainThread || ![NSApplication sharedApplication]) return 1;
     NSDictionary *profile = rseTestToolbarSettings;
     NSNumber *language = rseTestToolbarChinese;
+    RSEWindow *window = [[RSEWindow alloc] initWithContentRect:NSMakeRect(0,0,1200,750)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    window.releasedWhenClosed = NO;
+    window.restorable = NO;
     @try {
         rseTestToolbarSettings = nil;
         rseTestToolbarChinese = @YES;
@@ -107,6 +111,9 @@ int rustshot_editor_demo(void) {
         v.overlay = YES;
         v.source = ecEditorPoster();
         if (!v.source) return 2;
+        // The selection completion handler queries the editor window for a
+        // parked stitching canvas, even when the panel stays offscreen.
+        window.contentView = v;
         [v configure];
         [v layoutSubtreeIfNeeded];
         if (!NSEqualRects(v.frameForImage,v.bounds)) return 3;
@@ -175,7 +182,11 @@ int rustshot_editor_demo(void) {
         pointer = NSMakePoint(-1,-1);
         hold(11);
         return frame == 168 ? 0 : 9;
+    } @catch (NSException *error) {
+        NSLog(@"Synthetic editor exception: %@ %@",error.name,error.reason);
+        return 10;
     } @finally {
+        [window close];
         rseTestToolbarChinese = language;
         rseTestToolbarSettings = profile;
     }

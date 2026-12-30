@@ -10,15 +10,8 @@ static void ecDemoFrame(NSView *view, NSString *prefix, int index, NSPoint mouse
         if (!NSThread.isMainThread || !dir.isAbsolutePath || NSIsEmptyRect(bounds) ||
             NSWidth(bounds) > 1440 || NSHeight(bounds) > 1000 || index < 0 || index >= 240)
             abort();
-        // Some isolated editor tests use a detached canvas. Give AppKit a
-        // backing window so native button cells can draw without ordering it in.
-        static NSWindow *backing;
-        if (!view.window) {
-            backing = [[NSWindow alloc] initWithContentRect:bounds styleMask:NSWindowStyleMaskBorderless
-                backing:NSBackingStoreBuffered defer:NO];
-            backing.releasedWhenClosed = NO;
-            backing.contentView = view;
-        }
+        // Each fixture owns its native window and keeps it offscreen.
+        if (!view.window || view.window.visible) abort();
         NSAppearance *light = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
         view.appearance = light;
         [view layoutSubtreeIfNeeded];
