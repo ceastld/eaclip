@@ -116,6 +116,9 @@ mod macos_list_paste;
 pub use macos_list_paste::{MacHistoryOrder, MacHistoryShortcut, MacListPaste};
 #[path = "reopen_host.rs"]
 mod reopen_host;
+#[cfg(all(windows, feature = "fusion"))]
+#[path = "capture_settings.rs"]
+mod capture_settings;
 #[cfg(feature = "fusion")]
 #[path = "fusion_tray_settings.rs"]
 mod fusion_tray_settings;
@@ -321,6 +324,8 @@ pub struct HostState {
     clipboard_operation: Arc<Mutex<()>>,
     file_menu_operation: Arc<Mutex<()>>,
     settings_operation: Arc<Mutex<()>>,
+    #[cfg(all(windows, feature = "fusion"))]
+    capture_settings: Arc<capture_settings::CaptureSettings>,
     account_favorites: Arc<account_favorites::Runtime>,
     #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
     webdav_operation: Arc<Mutex<()>>,
@@ -1577,6 +1582,8 @@ impl HostState {
             clipboard_operation: Arc::new(Mutex::new(())),
             file_menu_operation: Arc::new(Mutex::new(())),
             settings_operation: Arc::new(Mutex::new(())),
+            #[cfg(all(windows, feature = "fusion"))]
+            capture_settings: Arc::new(capture_settings::CaptureSettings::load(&paths.configs)),
             account_favorites: Arc::default(),
             #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
             webdav_operation: Arc::new(Mutex::new(())),
@@ -2041,6 +2048,13 @@ impl HostState {
         }
     }
 
+    pub fn capture_enabled(&self) -> bool {
+        #[cfg(all(windows, feature = "fusion"))]
+        { self.capture_settings.enabled.load(Ordering::Acquire) }
+        #[cfg(not(all(windows, feature = "fusion")))]
+        { cfg!(feature = "fusion") }
+    }
+
     fn refresh_global_hotkeys(&self) {
         if self.keyboard_input_qa {
             let mut inner = self.inner.lock();
@@ -2054,6 +2068,13 @@ impl HostState {
         let (hotkeys, win_v) = {
             let inner = self.inner.lock();
             (inner.hotkeys.clone(), inner.config.use_win_v_shortcut)
+        };
+        // Only omit disabled entries from registration. Keep the user's chords for reactivation.
+        #[cfg(all(windows, feature = "fusion"))]
+        let hotkeys = if self.capture_enabled() {
+            hotkeys
+        } else {
+            GlobalHotkeys { capture_shortcuts: Default::default(), ..hotkeys }
         };
         let listener_ready = self.hotkey_listener.lock().is_some();
         let mut statuses =
@@ -2286,6 +2307,8 @@ impl HostState {
         let clipboard_operation = self.clipboard_operation.clone();
         let file_menu_operation = self.file_menu_operation.clone();
         let settings_operation = self.settings_operation.clone();
+        #[cfg(all(windows, feature = "fusion"))]
+        let capture_settings = self.capture_settings.clone();
         let account_favorites = self.account_favorites.clone();
         #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
         let webdav_operation = self.webdav_operation.clone();
@@ -2338,6 +2361,8 @@ impl HostState {
                     clipboard_operation: clipboard_operation.clone(),
                     file_menu_operation: file_menu_operation.clone(),
                     settings_operation: settings_operation.clone(),
+                    #[cfg(all(windows, feature = "fusion"))]
+                    capture_settings: capture_settings.clone(),
                     account_favorites: account_favorites.clone(),
                     #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
                     webdav_operation: webdav_operation.clone(),
@@ -3964,7 +3989,7 @@ impl HostState {
         }
         if cfg.use_win_v_shortcut != previous_win_v {
             #[cfg(feature = "fusion")]
-            if cfg.use_win_v_shortcut {
+            if cfg.use_win_v_shortcut && self.capture_enabled() {
                 let validator = self.inner.lock().fusion_shortcut_validator;
                 if let Some(check) = validator {
                     check("UseWinVShortcut", &Value::Bool(true))?;
@@ -5381,7 +5406,7 @@ impl HostState {
                         let inner = self.inner.lock();
                         (inner.fusion_shortcut_validator, inner.qp_config.mouse_wheel_trigger.clone())
                     };
-                    if let Some(check) = validator {
+                    if let Some(check) = validator.filter(|_| self.capture_enabled()) {
                         for entry in crate::global_hotkey::SHORTCUTS {
                             let chord = entry.chord(&hotkeys, prev_win_v);
                             if !chord.is_empty() && chord != entry.chord(&prev_hotkeys, prev_win_v) {

@@ -67,6 +67,7 @@ fn sample(scenario: &str) -> (Vec<MenuEntry>, HistoryMenuContext, Vec<HistoryMen
                 items.len(),
                 (false, false),
                 true,
+                true,
                 &Value::Null,
                 true,
             ),

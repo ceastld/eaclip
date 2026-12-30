@@ -25,6 +25,8 @@ pub(super) struct HomeSettingsPage {
     status: Value,
     info: Value,
     message: Option<(bool, String)>,
+    #[cfg(all(windows, feature = "fusion"))]
+    switching_capture: bool,
     leave_locked: bool,
     request: u64,
     account: Option<Account>,
@@ -117,6 +119,8 @@ impl HomeSettingsPage {
             palette: None,
             info: Value::Null,
             message: None,
+            #[cfg(all(windows, feature = "fusion"))]
+            switching_capture: false,
             leave_locked: false,
             request: 0,
             _watch: watch,
@@ -291,33 +295,37 @@ impl HomeSettingsPage {
             .tooltip(settings_help(detail.into(), t.clone()))
     }
 
+    fn switch(&self, on: bool, t: &ThemeTokens, palette: SettingsPalette) -> Div {
+        let s = &self.tokens.settings;
+        let knob = (s.switch_height - 6.0).max(1.0);
+        let travel = (s.switch_width - 6.0 - knob).max(0.0);
+        div()
+            .flex_none()
+            .w(px(s.switch_width))
+            .h(px(s.switch_height))
+            .rounded_full()
+            .border_1()
+            .border_color(if on { color(&t.accent) } else { palette.control_border })
+            .p(px(2.0))
+            .flex()
+            .bg(color(if on { &t.accent } else { &t.tertiary }))
+            .child(div().relative().left(px(if on { travel } else { 0.0 })).flex_none().size(px(knob))
+                .rounded_full().bg(if on { gpui::white() } else { color(&t.text_muted) }))
+    }
+
     fn window_behavior(&self, width: f32, t: &ThemeTokens, palette: SettingsPalette, cx: &Context<Self>) -> Div {
         let s = &self.tokens.settings;
         let show_tray = self.status["showTrayIcon"] != false;
         let background = self.status["closeBehavior"] != "ExitApplication";
         let enabled = self.active && !self.leave_locked;
         let side_by_side = width >= 560.;
-        let knob = (s.switch_height - 6.0).max(1.0);
-        let travel = (s.switch_width - 6.0 - knob).max(0.0);
-        let switch = div()
-            .flex_none()
-            .w(px(s.switch_width))
-            .h(px(s.switch_height))
-            .rounded_full()
-            .border_1()
-            .border_color(if show_tray { color(&t.accent) } else { palette.control_border })
-            .p(px(2.0))
-            .flex()
-            .bg(color(if show_tray { &t.accent } else { &t.tertiary }))
-            .child(div().relative().left(px(if show_tray { travel } else { 0.0 })).flex_none().size(px(knob))
-                .rounded_full().bg(if show_tray { gpui::white() } else { color(&t.text_muted) }));
         let tray = widgets::row(false, false, s)
             .id("home-tray-switch")
             .child(widgets::label_column(false).child(widgets::label(false, t)
                 .when(side_by_side, |label| label.gap(px(10.))
                     .child(svg().path(self.icon("desktop")).size(px(20.)).flex_none().text_color(color(&t.accent))))
                 .child(tr("显示托盘图标", "Show tray icon"))))
-            .child(switch)
+            .child(self.switch(show_tray, t, palette))
             .when(enabled, |row| row.cursor_pointer().hover(|style| style.bg(palette.row_hover))
                 .on_click(cx.listener(move |this, _, window, cx| this.command(
                     json!({"kind": "mainHostCommand", "command": "setShowTrayIcon", "show": !show_tray}), window, cx))));
@@ -649,6 +657,8 @@ impl Render for HomeSettingsPage {
                 {widgets::description(palette).child(version)}
             </div>
         };
+        #[cfg(all(windows, feature = "fusion"))]
+        let title = title.child(self.capture_switch(&t, palette, cx));
         #[cfg(not(all(windows, feature = "fusion")))]
         let title = title.child(rsx! {
             <div h={px(20.0)} px={px(8.0)} flex items_center gap={px(5.0)} rounded_full
@@ -704,14 +714,14 @@ impl Render for HomeSettingsPage {
                 div().flex_1().min_w_0().flex_basis(px(300.)).flex().gap(px(2.)).children(shortcuts)
             }));
 
-        let top = div().w_full().min_w_0().flex_none().flex().flex_col().gap(px(12.)).child(header);
-        #[cfg(all(windows, feature = "fusion"))]
-        let top = top.child(self.workspace(&t, palette, cx));
-        let page = rsx! { <div w_full min_w_0 flex_none flex flex_col gap={px(20.0)} text_color={color(&t.text)} /> }
-            .child(top.child(self.cloud_card(&t, palette, cx)))
+        let top = div().w_full().min_w_0().flex_none().flex().flex_col().gap(px(12.)).child(header)
             .children(self.message.as_ref().map(|(error, message)| {
                 widgets::note(message.clone(), palette).text_color(color(if *error { &t.error } else { &t.accent }))
             }));
+        #[cfg(all(windows, feature = "fusion"))]
+        let top = top.child(self.workspace(&t, palette, cx));
+        let page = rsx! { <div w_full min_w_0 flex_none flex flex_col gap={px(20.0)} text_color={color(&t.text)} /> }
+            .child(top.child(self.cloud_card(&t, palette, cx)));
         #[cfg(not(all(windows, feature = "fusion")))]
         let page = page
             .child(tiles)

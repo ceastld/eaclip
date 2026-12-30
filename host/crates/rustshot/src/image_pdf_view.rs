@@ -203,7 +203,6 @@ impl ImagePdfView {
     ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus);
-        RecentCaptures::load(cx);
         ImagePdfView {
             pages,
             options: PdfOptions::default(),
@@ -216,7 +215,7 @@ impl ImagePdfView {
             failed: false,
             closing: false,
             focus,
-            recent: RecentCaptures::default(),
+            recent: RecentCaptures::new(host, cx),
             host,
             thumbs: Thumbs::default(),
         }
@@ -621,11 +620,8 @@ impl Render for ImagePdfView {
             c,
         );
         let sources = (self.host == ToolHost::Window).then(|| {
-            chrome::field(tr!("最近截图", "Recent captures"), c)
-                .child(
-                    self.recent
-                        .render(&marked, unlocked, c, cx, Self::toggle_capture),
-                )
+            self.recent
+                .source_field(&marked, unlocked, c, cx, Self::toggle_capture)
                 .child(if can_add {
                     add.on_click(
                         cx.listener(|view, _, window, cx| view.control(Control::Add, window, cx)),
@@ -813,7 +809,7 @@ impl Render for ImagePdfView {
                 if self.host == ToolHost::Popup {
                     tr!("从图库添加图片", "Add images from the gallery")
                 } else {
-                    tr!("选择截图或添加图片文件", "Pick captures or add image files")
+                    RecentCaptures::empty_hint()
                 }
                 .into(),
                 Tone::Idle,

@@ -59,6 +59,7 @@ mod fixture {
         super_menu_scenario: bool,
         clipboard_scenario: bool,
         fusion_scenario: bool,
+        clipboard_only: bool,
         lan_enabled: bool,
         lan_running_fixture: bool,
     }
@@ -83,6 +84,7 @@ mod fixture {
                 super_menu_scenario: false,
                 clipboard_scenario: false,
                 fusion_scenario: false,
+                clipboard_only: false,
                 lan_enabled: false,
                 lan_running_fixture: false,
             };
@@ -97,6 +99,7 @@ mod fixture {
                         };
                     }
                     "--default-size" => options.default_size = true,
+                    "--clipboard-only" if cfg!(all(windows, feature = "fusion")) => options.clipboard_only = true,
                     "--width" | "--height" => {
                         let value: f32 = args.next().context("size requires a value")?.parse()?;
                         if !value.is_finite() || !(400.0..=1600.0).contains(&value) {
@@ -191,6 +194,7 @@ mod fixture {
                     "--help" | "-h" => {
                         println!("settings_structure_visual --theme light|dark --language zh-CN|en --page home|shot-gallery|shot-tools|shot-pins|shot-capture|shot-quick-actions|shot-hotkeys|global|trigger|trigger/actions|trigger/keyboard|trigger/capture|trigger/gestures|trigger/window|onboarding|quickPaste|clip|panel|user|menu_global|menu_file|textAction|deviceSync|home|devices|lan|textActions|dataLocation|help|about [--default-size | --width 640 --height 600] --expand ClipListLayoutDensity --query font --choice ShowWindowLocation --scroll-y 300 --scroll-after-open 350 --exit-after-ms 10000 --report .tmp/report.json");
                         println!("--scenario fusion checks real workbench clicks and capture settings routes in one 1000x730 window.");
+                        println!("--clipboard-only disables the capture module in the disposable Windows profile.");
                         println!("--tab-style default|iconText|icons seeds the disposable --page clip category editor.");
                         println!("--page clip --query Shift+Insert --choice UseShiftInsertToPasteProc or --query BlackList --choice BlackList opens a process picker with synthetic history.");
                         println!("--scenario clipboard probes the 900x640 Chinese clipboard settings with in-window clicks, keys and search.");
@@ -211,7 +215,7 @@ mod fixture {
                 bail!("--scroll-after-open requires --choice");
             }
             if options.fusion_scenario {
-                ensure!(!options.super_menu_scenario && !options.clipboard_scenario &&
+                ensure!(!options.clipboard_only && !options.super_menu_scenario && !options.clipboard_scenario &&
                     options.choice.is_none() && options.query.is_none() && options.expand.is_none());
                 options.page = "home".into();
                 options.language = LanguageMode::Chinese;
@@ -342,7 +346,7 @@ mod fixture {
         ("shot-gallery", Some((488., 74.))),
         ("shot-gallery", Some((255., 74.))), ("shot-gallery", Some((207., 74.))),
         ("shot-pins", Some((68., 139.))), ("shot-tools", None), ("shot-tools", Some((477., 73.))),
-        ("trigger", Some((68., 244.))), ("shot-capture", Some((68., 316.))),
+        ("trigger", Some((68., 400.))), ("shot-capture", Some((68., 462.))),
         ("shot-pin", Some((247., 69.))), ("shot-translation", None),
         ("shot-save", None), ("shot-toolbar", None), ("shot-general", None),
         ("shot-help", None), ("shot-capture", Some((235., 69.))), ("shot-hotkeys", None),
@@ -357,6 +361,8 @@ mod fixture {
         ("shot-gallery", Some((905., 74.))), ("shot-gallery", Some((470., 74.))),
         ("shot-gallery", Some((831., 74.))), ("shot-gallery", Some((470., 74.))),
         ("home", Some((70., 69.))),
+        ("home#off", Some((395., 80.))),
+        ("home#on", Some((395., 80.))),
     ];
 
     const MENU_SECTIONS: [&str; 5] = ["general", "items", "windows", "files", "text-actions"];
@@ -1149,6 +1155,10 @@ mod fixture {
             HostState::open(paths, 29065)
         };
         let host = Arc::new(host.map_err(|error| anyhow!(error))?);
+        #[cfg(all(windows, feature = "fusion"))]
+        if options.clipboard_only {
+            host.set_capture_enabled(false).map_err(anyhow::Error::msg)?;
+        }
         if let Some(key) = process_choice {
             host.settings_form_update(&json!({"configId":"clip","values":{(key):"Cursor"}}))
                 .map_err(anyhow::Error::msg)?;
@@ -1190,6 +1200,13 @@ mod fixture {
                 }).unwrap().unwrap();
                 cx.spawn(async move |cx| {
                     Timer::after(Duration::from_millis(450)).await;
+                    #[cfg(windows)]
+                    {
+                        let hwnd = handle.update(cx, |_, window, _| {
+                            platform::hwnd(window).unwrap().0 as isize
+                        }).unwrap();
+                        capture(hwnd, &output.with_extension("welcome.png")).unwrap();
+                    }
                     handle.update(cx, |_, window, cx| {
                         window.dispatch_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
                             keystroke: gpui::Keystroke { key: "right".into(), ..Default::default() },
@@ -1232,6 +1249,7 @@ mod fixture {
         let expect_scroll_after_open = options.scroll_after_open.is_some();
         let expect_super_menu_scenario = options.super_menu_scenario;
         let expect_fusion_scenario = options.fusion_scenario;
+        let clipboard_only = options.clipboard_only;
         let expect_clipboard_scenario = options.clipboard_scenario;
         let image_menu_route = options.page == "clip/image-menu";
         let screenshot = report.with_extension("png");
@@ -1361,10 +1379,19 @@ mod fixture {
                             && fusion_at.elapsed() >= Duration::from_millis(650)
                         {
                             let (expected, _) = FUSION_STEPS[fusion_step];
+                            let mode = expected.split_once('#').map(|(_, mode)| mode);
                             let expected = expected.split('#').next().unwrap();
                             let mut step = || -> Result<()> {
                                 ensure!(value["settings"]["activeCategory"] == expected,
                                     "expected {expected}, got {}", value["settings"]["activeCategory"]);
+                                if matches!(mode, Some("off" | "on")) {
+                                    let pages = value["settings"]["sidebarPages"].as_array().context("Missing sidebar")?;
+                                    for page in ["shot-gallery", "shot-pins", "shot-capture"] {
+                                        ensure!(pages.iter().any(|id| id == page) == (mode == Some("on")),
+                                            "capture switch did not update {page}");
+                                    }
+                                    ensure!(pages.iter().any(|id| id == "trigger"));
+                                }
                                 let png = report.with_extension(format!("{fusion_step}-{expected}.png"));
                                 let frame = capture(value["hwnd"].as_i64().unwrap_or_default() as isize, &png)?;
                                 ensure!(frame["nonuniform"] == true, "blank {expected} frame");
@@ -1458,8 +1485,9 @@ mod fixture {
             let settings = &final_value["settings"];
             let fields = settings["visibleClipKeys"].as_array().context("Missing clipboard fields")?;
             ensure!(settings["activeCategory"] == "clip" &&
-                cliphost_core::image_menu::TOOLS.iter().all(|tool| fields.iter().any(|key| key == tool.field)),
-                "Image menu route did not reveal all placement controls");
+                cliphost_core::image_menu::TOOLS.iter().all(|tool|
+                    fields.iter().any(|key| key == tool.field) == !(clipboard_only && tool.field == "ImageMenuPin")),
+                "Image menu route did not reveal the expected placement controls");
         }
         if expect_fusion_scenario {
             ensure!(final_value["fusionScenario"]["passed"] == true,

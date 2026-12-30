@@ -1,6 +1,8 @@
 //! 在 Clip 单实例和数据初始化之前分派。工作进程绝不加载 Clip 数据或注册热键。
-use cliphost_core::fusion;
+use cliphost_core::{fusion, HostState};
+use rustshot::embedded_resident as resident;
 use std::process::{Command, ExitCode};
+use std::sync::{Arc, Mutex};
 
 pub(super) fn dispatch() -> Option<ExitCode> {
     let mut args = std::env::args_os().skip(1);
@@ -59,15 +61,47 @@ fn check() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-pub(super) fn attach(
-    host: std::sync::Arc<cliphost_core::HostState>,
-) -> Result<rustshot::embedded_resident::Guard, String> {
-    use rustshot::embedded_resident as resident;
+/// Routing is installed once. The resident owns hooks, extra bindings and standby workers
+/// only while capture is enabled. The main loop retains the sole strong service reference.
+pub(super) fn attach(host: Arc<HostState>) -> Result<Arc<Mutex<Option<resident::Guard>>>, String> {
     cliphost_gpui::host_fusion_triggers::install(&host);
-    let routing = std::sync::Arc::downgrade(&host);
+    fusion::install(fusion::Runtime {
+        dispatch: resident::dispatch,
+        dispatch_from_workspace: resident::dispatch_from_workspace,
+        register_pin: resident::register_pin,
+    })?;
+    let initial = host.capture_enabled().then(|| start(&host)).transpose()?;
+    let service = Arc::new(Mutex::new(initial));
+    let weak_service = Arc::downgrade(&service);
+    let weak_host = Arc::downgrade(&host);
+    host.install_capture_switch(Box::new(move |enabled, save| {
+        let service = weak_service
+            .upgrade()
+            .ok_or_else(|| "宿主已退出".to_owned())?;
+        let mut guard = service.lock().unwrap_or_else(|e| e.into_inner());
+        if enabled {
+            let host = weak_host.upgrade().ok_or_else(|| "宿主已退出".to_owned())?;
+            let next = start(&host)?;
+            save()?;
+            *guard = Some(next);
+        } else {
+            if let Some(active) = guard.as_mut() {
+                active.stop_if_idle(save)?;
+            } else {
+                save()?;
+            }
+            *guard = None;
+        }
+        Ok(())
+    }))?;
+    Ok(service)
+}
+
+fn start(host: &Arc<HostState>) -> Result<resident::Guard, String> {
+    let routing = Arc::downgrade(host);
     let capture = routing.clone();
     let feedback = routing.clone();
-    let guard = resident::start(
+    resident::start(
         move |name| {
             if let Some(host) = routing.upgrade() {
                 host.open_capture_page(name);
@@ -90,13 +124,7 @@ pub(super) fn attach(
                 );
             }
         },
-    )?;
-    fusion::install(fusion::Runtime {
-        dispatch: resident::dispatch,
-        dispatch_from_workspace: resident::dispatch_from_workspace,
-        register_pin: resident::register_pin,
-    })?;
-    Ok(guard)
+    )
 }
 
 /// 跟热键验收一样，只在单独的测试进程、空配置下启动真实的消息线程。
@@ -119,7 +147,7 @@ fn fusion_resident_round_trip() {
         std::env::set_var("RUSTSHOT_QA_NO_RESIDENT_NOTIFY", "1");
         std::env::set_var("RUSTSHOT_CAPTURE_STANDBY", "0");
     }
-    let guard = resident::start(
+    let mut guard = resident::start(
         move |page| {
             let _ = tx.send(page);
         },
@@ -158,6 +186,12 @@ fn fusion_resident_round_trip() {
             expected
         );
     }
+    assert!(guard.stop_if_idle(|| Err("save failed".into())).is_err());
+    resident::dispatch("history").unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(4)).unwrap(), "gallery");
+    guard.stop_if_idle(|| Ok(())).unwrap();
     drop(guard);
     assert!(resident::dispatch("history").is_err());
+    let mut restored = resident::start(|_| {}, |_| Err("Intercepted".into()), |_, _| {}).unwrap();
+    restored.stop_if_idle(|| Ok(())).unwrap();
 }

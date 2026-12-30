@@ -1,7 +1,9 @@
 //! 工具窗口的“最近截图”来源：截图历史与带图片的贴图合在一起取最新几张，后台逐张生成缩略图；
 //! 点选加入当前工具，再点移出。工具主要处理截图，选文件只作补充入口。
 use crate::{
+    file_launch_command::clipboard_only,
     history,
+    image_tool_view::host::ToolHost,
     library::{self, Source},
     pin_workspace,
     tool_window_chrome::Chrome,
@@ -19,6 +21,9 @@ use std::{
 /// 最近的截图来源，按创建时间倒序：截图历史文件与贴图的图片资源（文字贴图没有图片，跳过）。
 /// 截图历史可能被关闭，贴图仍是截图的主要去处，所以两处都取。
 pub(crate) fn latest(limit: usize) -> Vec<(PathBuf, Source)> {
+    if clipboard_only() {
+        return Vec::new();
+    }
     let mut items: Vec<(SystemTime, PathBuf, Source)> = history::entries()
         .unwrap_or_default()
         .into_iter()
@@ -77,8 +82,24 @@ impl Drop for RecentCaptures {
 }
 
 impl RecentCaptures {
+    /// 图库弹层由宿主选图，纯剪贴板窗口只接受显式添加的文件。
+    pub(crate) fn new<V: RecentHost>(host: ToolHost, cx: &mut Context<V>) -> Self {
+        if host == ToolHost::Window && !clipboard_only() {
+            Self::load(cx);
+        }
+        Self::default()
+    }
+
+    pub(crate) fn empty_hint() -> &'static str {
+        if clipboard_only() {
+            tr!("添加图片文件", "Add image files")
+        } else {
+            tr!("选择最近截图，或添加图片文件", "Pick recent captures or add image files")
+        }
+    }
+
     /// 列出最近截图，再在后台逐张解码缩略图；窗口关闭后停止。
-    pub(crate) fn load<V: RecentHost>(cx: &mut Context<V>) {
+    fn load<V: RecentHost>(cx: &mut Context<V>) {
         cx.spawn(async move |view, cx| {
             let entries = cx
                 .background_executor()
@@ -134,8 +155,8 @@ impl RecentCaptures {
         .detach();
     }
 
-    /// 三列缩略图；已加入的显示强调边框和在当前列表中的序号。
-    pub(crate) fn render<V: RecentHost>(
+    /// 调用方在此容器后追加文件按钮。纯剪贴板模式不占用标题和缩略图空间。
+    pub(crate) fn source_field<V: RecentHost>(
         &self,
         marked: &[PathBuf],
         enabled: bool,
@@ -143,15 +164,20 @@ impl RecentCaptures {
         cx: &mut Context<V>,
         pick: fn(&mut V, PathBuf, &mut Window, &mut Context<V>),
     ) -> Div {
+        if clipboard_only() {
+            return div().flex().flex_col().flex_shrink_0();
+        }
+        let field = crate::tool_window_chrome::field(tr!("最近截图", "Recent captures"), c);
         if self.loaded && self.captures.is_empty() {
-            return crate::tool_window_chrome::hint(
+            return field.child(crate::tool_window_chrome::hint(
                 tr!(
                     "还没有截图或贴图；截图后会出现在这里。",
                     "No captures or pins yet; new captures appear here."
                 ),
                 c,
-            );
+            ));
         }
+        // 三列缩略图；已加入的显示强调边框和在当前列表中的序号。
         let mut grid = div().flex().flex_col().gap_2();
         let mut tiles = self.captures.iter().enumerate().peekable();
         while tiles.peek().is_some() {
@@ -215,7 +241,7 @@ impl RecentCaptures {
             }
             grid = grid.child(line);
         }
-        grid
+        field.child(grid)
     }
 }
 
@@ -228,6 +254,9 @@ pub(crate) fn describe(path: &std::path::Path) -> (String, Option<String>) {
         .to_string_lossy()
         .into_owned();
     let folder = path.parent().map(|parent| parent.display().to_string());
+    if clipboard_only() {
+        return (name, folder);
+    }
     let Some(time) = capture_time(&name) else {
         return (name, folder);
     };

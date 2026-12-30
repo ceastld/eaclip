@@ -314,6 +314,15 @@ fn open_file_viewer(launch: Launch) -> Result<()> {
     Ok(())
 }
 
+/// 图片工作进程沿用启动它时的功能选择，不读取剪贴板宿主的配置目录。
+pub(crate) fn clipboard_only() -> bool {
+    static VALUE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        cfg!(feature = "embedded-host")
+            && std::env::var("EACLIP_CLIPBOARD_ONLY").as_deref() == Ok("1")
+    })
+}
+
 /// 尚未通过人工验收的高级录屏与恢复操作，只在显式启用的本机实验环境显示。
 pub(crate) fn experimental_media_enabled() -> bool {
     std::env::var("RUSTSHOT_EXPERIMENTAL_MEDIA").is_ok_and(|value| value == "1")

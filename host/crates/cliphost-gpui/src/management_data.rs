@@ -130,7 +130,9 @@ impl ManagementPage {
         #[cfg(not(all(windows, feature = "fusion")))]
         locations.push(config);
         #[cfg(all(windows, feature = "fusion"))]
-        view.append_media(&mut locations);
+        if self.host.capture_enabled() {
+            view.append_media(&mut locations);
+        }
         let logs = view.row(
             "file",
             tr("运行日志", "Logs"),
@@ -166,7 +168,7 @@ impl ManagementPage {
         let (folders, maintenance, history) = (
             widgets::section("", s, theme).child(view.storage_heading()),
             view.legacy_folder().into_iter().chain([config, logs, restart]).collect::<Vec<_>>(),
-            vec![view.history(), view.scope_row()],
+            if self.host.capture_enabled() { vec![view.history(), view.scope_row()] } else { vec![view.history()] },
         );
         #[cfg(not(all(windows, feature = "fusion")))]
         let (folders, maintenance, history) = (
@@ -396,7 +398,7 @@ impl DataView<'_, '_> {
             .text_color(color(&t.accent))
             .bg(color(&t.accent).opacity(0.10))
             .child(status);
-        let heading = if cfg!(all(windows, feature = "fusion")) {
+        let heading = if cfg!(all(windows, feature = "fusion")) && page.host.capture_enabled() {
             self.heading("folder-open", tr("剪贴板数据", "Clipboard data"))
                 .id("clipboard-data-scope")
                 .whitespace_nowrap()

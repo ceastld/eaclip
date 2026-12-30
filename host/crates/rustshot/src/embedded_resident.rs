@@ -22,6 +22,7 @@ pub(crate) const ACTION: u32 = WM_APP + 0x310;
 pub(crate) const NAVIGATE: u32 = WM_APP + 0x311;
 /// 来源随单条请求排队，不能在热键和窗口按钮之间共享“下次隐藏”标记。
 pub(crate) const WORKSPACE_CAPTURE: u32 = WM_APP + 0x312;
+pub(crate) const STOP_IF_IDLE: u32 = WM_APP + 0x313;
 pub(crate) const CLOSE_PINS: usize = 0x100;
 pub(crate) const HIDE_PINS: usize = 0x101;
 pub(crate) const SHOW_PINS: usize = 0x102;
@@ -67,6 +68,10 @@ struct Snapshot {
     actions: QuickActionStore,
 }
 
+// The event loop offers an idle slot. Dropping the reply without sending cancels
+// shutdown, including a failed settings write or a host timeout.
+type StopRequest = mpsc::SyncSender<Option<mpsc::Sender<()>>>;
+
 struct Session {
     hwnd: AtomicUsize,
     stopping: AtomicBool,
@@ -75,6 +80,7 @@ struct Session {
     before_capture: Box<dyn Fn(bool) -> Result<(), String> + Send + Sync>,
     notify: Box<dyn Fn(&str, bool) + Send + Sync>,
     bindings: Mutex<Snapshot>,
+    stop_request: Mutex<Option<StopRequest>>,
     // 宿主图片交接保留 Child，另持进程句柄，原进程结束后不再按数字 PID 认领。
     extra_pins: Mutex<HashMap<u32, OwnedHandle>>,
 }
@@ -93,6 +99,65 @@ fn missing() -> String {
 pub struct Guard {
     session: Arc<Session>,
     worker: Option<JoinHandle<()>>,
+}
+
+impl Guard {
+    /// A user switching off capture must never terminate an active recording or pin.
+    /// Keep the event loop idle until the preference is durably saved.
+    pub fn stop_if_idle(
+        &mut self,
+        save: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
+            return save();
+        }
+        let (request, reply) = mpsc::sync_channel(0);
+        *self
+            .session
+            .stop_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(request);
+        let hwnd = HWND(self.session.hwnd.load(Ordering::Acquire) as _);
+        post(hwnd, STOP_IF_IDLE, 0)?;
+        let confirm = reply
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| missing())?
+            .ok_or_else(|| {
+                tr!(
+                    "请先结束截图或录屏，并关闭贴图后再试。",
+                    "Finish capturing or recording and close any pins before trying again."
+                )
+                .to_owned()
+            })?;
+        save()?;
+        let _ = confirm.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn confirm_stop(idle: bool) -> bool {
+    let Some(state) = session() else { return false };
+    let Some(request) = state
+        .stop_request
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    else {
+        return false;
+    };
+    // Serialize with clipboard pins registered from outside this event loop.
+    let mut pins = state.extra_pins.lock().unwrap_or_else(|e| e.into_inner());
+    pins.retain(|_, process| running(process));
+    let idle = idle && pins.is_empty();
+    let (confirm, decision) = mpsc::channel();
+    if request.send(idle.then_some(confirm)).is_err() || !idle || decision.recv().is_err() {
+        return false;
+    }
+    state.stopping.store(true, Ordering::SeqCst);
+    true
 }
 
 impl Drop for Guard {
@@ -129,6 +194,7 @@ pub fn start(
         before_capture: Box::new(before_capture),
         notify: Box::new(notify),
         bindings: Mutex::default(),
+        stop_request: Mutex::default(),
         extra_pins: Mutex::default(),
     });
     {
@@ -331,6 +397,9 @@ pub fn register_pin(pid: u32) {
     };
     let owned = unsafe { OwnedHandle::from_raw_handle(process.0) };
     let mut pins = s.extra_pins.lock().unwrap_or_else(|e| e.into_inner());
+    if s.stopping.load(Ordering::SeqCst) {
+        return;
+    }
     pins.retain(|_, process| running(process));
     pins.insert(pid, owned);
 }

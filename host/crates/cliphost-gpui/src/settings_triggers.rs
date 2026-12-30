@@ -148,7 +148,13 @@ fn conflict(chord: &str, label: &str) -> String {
     )
 }
 
-fn check_edit(fields: &[Value], key: &str, value: &Value) -> Result<(), String> {
+fn check_edit(
+    config_id: &str,
+    fields: &[Value],
+    capture_enabled: bool,
+    key: &str,
+    value: &Value,
+) -> Result<(), String> {
     let chord = if key == "UseWinVShortcut" {
         if value != true {
             return Ok(());
@@ -182,6 +188,9 @@ fn check_edit(fields: &[Value], key: &str, value: &Value) -> Result<(), String> 
     };
     for field in fields {
         let other = field["key"].as_str().unwrap_or_default();
+        if !capture_enabled && super::capture_field(config_id, other) {
+            continue;
+        }
         if other != key
             && kind(field) == Kind::Hotkey
             && global_hotkey::normalize(&text_value(field)) == chord
@@ -216,15 +225,21 @@ fn icon_for(key: &str) -> &'static str {
 mod navigation {
     use super::*;
 
-    const ROUTES: [&str; 4] = [
-        "trigger/actions",
-        "shot-hotkeys",
-        "trigger/gestures",
-        "trigger/window",
-    ];
+    fn routes(capture_enabled: bool) -> &'static [&'static str] {
+        if capture_enabled {
+            &[
+                "trigger/actions",
+                "shot-hotkeys",
+                "trigger/gestures",
+                "trigger/window",
+            ]
+        } else {
+            &["trigger/actions", "trigger/gestures", "trigger/window"]
+        }
+    }
 
-    fn active_index(page: &str, form_tab: TriggerTab) -> Option<usize> {
-        ROUTES.iter().position(|&route| {
+    fn active_index(routes: &[&str], page: &str, form_tab: TriggerTab) -> Option<usize> {
+        routes.iter().position(|&route| {
             if page == "trigger" {
                 TriggerTab::for_route(route) == Some(form_tab)
                     || (form_tab.actions() && route == "trigger/actions")
@@ -250,10 +265,10 @@ mod navigation {
         }
     }
 
-    fn next(index: usize, key: &str) -> Option<usize> {
+    fn next(index: usize, key: &str, count: usize) -> Option<usize> {
         match key {
-            "left" => Some((index + ROUTES.len() - 1) % ROUTES.len()),
-            "right" => Some((index + 1) % ROUTES.len()),
+            "left" => Some((index + count - 1) % count),
+            "right" => Some((index + 1) % count),
             _ => None,
         }
     }
@@ -261,14 +276,13 @@ mod navigation {
     impl SettingsWindow {
         fn switch_trigger_page(
             &mut self,
-            index: usize,
+            route: &str,
             window: &mut Window,
             cx: &mut Context<Self>,
         ) {
             if self.leave.is_some() || self.closed {
                 return;
             }
-            let route = ROUTES[index];
             self.navigate(route, window, cx);
             // request_leave blurs the window on an accepted transition. Restore
             // the persistent strip afterwards without stealing a failed editor's focus.
@@ -288,7 +302,8 @@ mod navigation {
             if self.search_query.is_active() || settings_navigation_id(&self.active) != "trigger" {
                 return None;
             }
-            let active = active_index(&self.active, self.form.read(cx).trigger_tab)?;
+            let routes = routes(self.host.capture_enabled());
+            let active = active_index(routes, &self.active, self.form.read(cx).trigger_tab)?;
             let t = self.tokens.theme(self.dark);
             let palette = self.palette(t);
             let compact = width < 650.;
@@ -312,14 +327,14 @@ mod navigation {
                     .track_focus(&self.trigger_strip_focus)
                     .focus(move |s| s.border_color(border))
                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                        let Some(index) = next(active, &event.keystroke.key) else {
+                        let Some(index) = next(active, &event.keystroke.key, routes.len()) else {
                             return;
                         };
                         window.prevent_default();
                         cx.stop_propagation();
-                        this.switch_trigger_page(index, window, cx);
+                        this.switch_trigger_page(routes[index], window, cx);
                     }))
-                    .children(ROUTES.into_iter().enumerate().map(|(index, route)| {
+                    .children(routes.iter().enumerate().map(|(index, &route)| {
                         let name = label(route, compact);
                         div()
                             .id(SharedString::from(format!(
@@ -356,7 +371,7 @@ mod navigation {
                             })
                             .child(name)
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.switch_trigger_page(index, window, cx)
+                                this.switch_trigger_page(route, window, cx)
                             }))
                     }))
                     .into_any_element(),
@@ -367,23 +382,34 @@ mod navigation {
     #[cfg(test)]
     #[test]
     fn fusion_trigger_strip_roundtrips_routes_and_wraps_at_both_ends() {
-        assert_eq!(next(0, "left"), Some(ROUTES.len() - 1));
-        assert_eq!(next(ROUTES.len() - 1, "right"), Some(0));
-        assert_eq!(next(0, "tab"), None);
-        assert_eq!(
-            active_index("shot-quick-actions", TriggerTab::Keyboard),
-            None
-        );
-        assert_eq!(active_index("trigger", TriggerTab::Capture), Some(0));
         assert_eq!(TriggerTab::flow_filter("trigger/capture"), Some(false));
         assert_eq!(TriggerTab::flow_filter("trigger/gestures"), None);
-        for (i, route) in ROUTES.into_iter().enumerate() {
-            let parsed = settings_page_from_route(&format!("/main/settings/{route}")).unwrap();
-            assert_eq!(parsed, route);
-            let tab = TriggerTab::for_route(route).unwrap_or_default();
-            assert_eq!(active_index(settings_page_id(route), tab), Some(i));
-            assert_eq!(settings_navigation_id(route), "trigger");
-            assert!(!label(route, true).is_empty());
+        assert_eq!(
+            routes(false),
+            &["trigger/actions", "trigger/gestures", "trigger/window"]
+        );
+        for capture_enabled in [true, false] {
+            let routes = routes(capture_enabled);
+            assert_eq!(routes.contains(&"shot-hotkeys"), capture_enabled);
+            assert_eq!(next(0, "left", routes.len()), Some(routes.len() - 1));
+            assert_eq!(next(routes.len() - 1, "right", routes.len()), Some(0));
+            assert_eq!(next(0, "tab", routes.len()), None);
+            assert_eq!(
+                active_index(routes, "shot-quick-actions", TriggerTab::Keyboard),
+                None
+            );
+            assert_eq!(
+                active_index(routes, "trigger", TriggerTab::Capture),
+                Some(0)
+            );
+            for (i, &route) in routes.iter().enumerate() {
+                let parsed = settings_page_from_route(&format!("/main/settings/{route}")).unwrap();
+                assert_eq!(parsed, route);
+                let tab = TriggerTab::for_route(route).unwrap_or_default();
+                assert_eq!(active_index(routes, settings_page_id(route), tab), Some(i));
+                assert_eq!(settings_navigation_id(route), "trigger");
+                assert!(!label(route, true).is_empty());
+            }
         }
     }
 }
@@ -535,7 +561,11 @@ impl SettingsForm {
             key: key.to_owned(),
             receipt: self.host.begin_shortcut_recording(hwnd),
             #[cfg(all(windows, feature = "fusion"))]
-            _embedded: rustshot::embedded_triggers::Recording::begin(hwnd),
+            _embedded: if self.host.capture_enabled() {
+                rustshot::embedded_triggers::Recording::begin(hwnd)
+            } else {
+                None
+            },
         });
         window.focus(&self.capture_focus);
         cx.notify();
@@ -569,6 +599,14 @@ impl SettingsForm {
         }
     }
 
+    #[cfg(all(windows, feature = "fusion"))]
+    fn check_embedded_binding(&self, key: &str, value: &Value) -> Result<(), String> {
+        if self.host.capture_enabled() {
+            crate::host_fusion_triggers::validate(key, value)?;
+        }
+        Ok(())
+    }
+
     // Undo bypasses the editor. Re-check the whole plan before enqueuing
     // any changes, including a key reassigned on the advanced page.
     #[cfg(all(windows, feature = "fusion"))]
@@ -579,7 +617,7 @@ impl SettingsForm {
         ) {
             for (key, value, write) in plan {
                 if *write {
-                    crate::host_fusion_triggers::validate(key, value)?;
+                    self.check_embedded_binding(key, value)?;
                 }
             }
         }
@@ -593,7 +631,7 @@ impl SettingsForm {
         cx: &mut Context<Self>,
     ) -> bool {
         #[cfg(all(windows, feature = "fusion"))]
-        if let Err(message) = crate::host_fusion_triggers::validate(key, value) {
+        if let Err(message) = self.check_embedded_binding(key, value) {
             if key == "MouseWheelTrigger" {
                 self.host
                     .show_host_toast(&message, "warning", None, Some(4200), None);
@@ -606,7 +644,13 @@ impl SettingsForm {
         if global_hotkey::shortcut(key).is_none() {
             return true;
         }
-        if let Err(error) = check_edit(&self.fields, key, value) {
+        if let Err(error) = check_edit(
+            &self.config_id,
+            &self.fields,
+            self.host.capture_enabled(),
+            key,
+            value,
+        ) {
             self.trigger_issue = Some((key.to_owned(), error));
             cx.notify();
             return false;
@@ -971,21 +1015,46 @@ mod tests {
     fn shortcut_editor_rejects_conflicts_and_protects_normal_typing() {
         let form = schema("trigger");
         let fields = form["fields"].as_array().unwrap();
+        let check = |key, value| check_edit("trigger", fields, true, key, &value);
         for duplicate in ["Alt+Oem3", "Win+Oem3", "Ctrl+Shift+Oem3", "Win+V"] {
-            assert!(check_edit(fields, "HotkeyClipToggle", &json!(duplicate)).is_err());
+            assert!(check("HotkeyClipToggle", json!(duplicate)).is_err());
         }
         for invalid in ["Q", "2", "Tab", "Unknown", "Ctrl+Invalid"] {
-            assert!(check_edit(fields, "HotkeyClipToggle", &json!(invalid)).is_err());
+            assert!(check("HotkeyClipToggle", json!(invalid)).is_err());
         }
         for valid in ["", "Ctrl+Oem3", "Ctrl+Shift+X", "F12", "PrintScreen"] {
-            assert!(check_edit(fields, "HotkeyClipToggle", &json!(valid)).is_ok());
+            assert!(check("HotkeyClipToggle", json!(valid)).is_ok());
         }
-        assert!(check_edit(fields, "UseWinVShortcut", &json!(true)).is_ok());
+        assert!(check("UseWinVShortcut", json!(true)).is_ok());
         assert_eq!(
             hotkey_chord("left", &Default::default()).as_deref(),
             Some("Left")
         );
         assert_eq!(hotkey_display("Ctrl+OemMinus"), "Ctrl + -");
+    }
+
+    #[cfg(all(windows, feature = "fusion"))]
+    #[test]
+    fn disabled_capture_bindings_do_not_reserve_keys_in_the_editor() {
+        let mut form = schema("trigger");
+        let fields = form["fields"].as_array_mut().unwrap();
+        let capture = fields
+            .iter_mut()
+            .find(|f| f["key"] == "HotkeyCapture")
+            .unwrap();
+        capture["value"] = json!("Ctrl+F12");
+        let check = |enabled, chord| {
+            check_edit(
+                "trigger",
+                fields,
+                enabled,
+                "HotkeyClipToggle",
+                &json!(chord),
+            )
+        };
+        assert!(check(true, "Ctrl+F12").is_err());
+        assert!(check(false, "Ctrl+F12").is_ok());
+        assert!(check(false, "Alt+Oem3").is_err());
     }
 
     #[test]

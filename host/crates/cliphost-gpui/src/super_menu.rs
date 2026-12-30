@@ -1386,11 +1386,13 @@ fn open_target(item: &Value) -> Option<OpenTarget> {
     Some(OpenTarget::Uri(uri))
 }
 
-fn selected_pin_provider(item: &Value, external: Option<&'static str>) -> Option<&'static str> {
+fn selected_pin_provider(
+    item: &Value, external: Option<&'static str>, capture_enabled: bool,
+) -> Option<&'static str> {
     if !can_pin(item) {
         return None;
     }
-    crate::overlay::actions::pin_provider(item["kind"].as_str()?, external)
+    crate::overlay::actions::pin_provider_with_capture(item["kind"].as_str()?, external, capture_enabled)
 }
 
 fn can_pin(item: &Value) -> bool {
@@ -3522,7 +3524,7 @@ impl SuperMenuWindow {
         let host = self.host.clone();
         let id = text(&item, "id");
         let id_after = id.clone();
-        let pin_provider = selected_pin_provider(&item, self.pin_provider);
+        let pin_provider = selected_pin_provider(&item, self.pin_provider, self.host.capture_enabled());
         let open = open_target(&item);
         self.action_task = Some(cx.spawn(async move |this, cx| {
             let load_key = key.clone();
@@ -6154,7 +6156,7 @@ impl SuperMenuWindow {
             {
                 entries.push(("simulate", "keyboard", tr("模拟输入", "Type text")));
             }
-            if let Some(provider) = selected_pin_provider(item, self.pin_provider) {
+            if let Some(provider) = selected_pin_provider(item, self.pin_provider, self.host.capture_enabled()) {
                 entries.push(("pin", "pin", crate::overlay::actions::pin_label(provider)));
             }
             if open_target(item).is_some() {
@@ -7427,15 +7429,16 @@ mod tests {
         let image = json!({"kind":"ImageClipItem", "id":"selected"});
         for external in [None, Some("snipaste"), Some("pixpin")] {
             assert_eq!(
-                selected_pin_provider(&image, external),
+                selected_pin_provider(&image, external, true),
                 Some(crate::overlay::actions::FUSION_PIN)
             );
+            assert_eq!(selected_pin_provider(&image, external, false), external);
         }
         let files =
             json!({"kind":"FileClipItem","fileCount":2,"filePaths":["C:\\a.png","C:\\b.png"]});
-        assert_eq!(selected_pin_provider(&files, Some("pixpin")), None);
+        assert_eq!(selected_pin_provider(&files, Some("pixpin"), true), None);
         assert_eq!(
-            selected_pin_provider(&json!({"kind":"TextClipItem"}), None),
+            selected_pin_provider(&json!({"kind":"TextClipItem"}), None, true),
             None
         );
     }

@@ -273,7 +273,6 @@ impl ImageBatchView {
     ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus);
-        RecentCaptures::load(cx);
         let suffix =
             cx.new(|cx| TextField::new("_processed".into(), tr!("输出后缀", "Output suffix"), cx));
         let template = cx.new(|cx| {
@@ -357,7 +356,7 @@ impl ImageBatchView {
             failed: false,
             closing: false,
             focus,
-            recent: RecentCaptures::default(),
+            recent: RecentCaptures::new(host, cx),
             _subscriptions: subscriptions,
             host,
             thumbs: Thumbs::default(),
@@ -1197,11 +1196,8 @@ impl Render for ImageBatchView {
         // —— 来源 ——
         let can_add = unlocked && self.paths.len() < max_items;
         let sources = (self.host == ToolHost::Window).then(|| {
-            chrome::field(tr!("最近截图", "Recent captures"), c)
-                .child(
-                    self.recent
-                        .render(&self.paths, unlocked, c, cx, Self::toggle_capture),
-                )
+            self.recent
+                .source_field(&self.paths, unlocked, c, cx, Self::toggle_capture)
                 .child(self.action(
                     "batch-add",
                     tr!("添加图片文件…", "Add image files…"),
@@ -1756,10 +1752,7 @@ impl Render for ImageBatchView {
                             "Use Add from gallery to pick captures to convert, resize or watermark"
                         )
                     } else {
-                        tr!(
-                            "选择最近截图，或添加图片文件",
-                            "Pick recent captures or add image files"
-                        )
+                        RecentCaptures::empty_hint()
                     },
                     c,
                 ))
@@ -1886,10 +1879,7 @@ impl Render for ImageBatchView {
                 if failed > 0 { Tone::Failed } else { Tone::Done },
             )
         } else if self.paths.is_empty() {
-            (
-                tr!("选择截图或添加图片文件", "Pick captures or add image files").into(),
-                Tone::Idle,
-            )
+            (RecentCaptures::empty_hint().into(), Tone::Idle)
         } else if self.directory.is_none() {
             (
                 trf!(

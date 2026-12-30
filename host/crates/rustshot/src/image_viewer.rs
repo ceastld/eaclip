@@ -2132,13 +2132,15 @@ impl ImageViewer {
             let result = completion
                 .result
                 .and_then(|output| match (completion.target, output) {
-                    // 编辑即贴出并展开工具栏，在贴图上原位标注；裁剪与识别仍进编辑窗口。
-                    (SnapshotTarget::Editor, SnapshotOutput::Image(image)) => {
+                    // 关闭贴图时，标注与裁剪、识别共用普通编辑窗口。
+                    (SnapshotTarget::Editor, SnapshotOutput::Image(image))
+                        if !crate::file_launch_command::clipboard_only() =>
+                    {
                         crate::pin_app::open_editing_at_cursor(image, cx)
                             .map_err(|error| error.to_string())
                     }
                     (
-                        target @ (SnapshotTarget::Crop | SnapshotTarget::Ocr),
+                        target @ (SnapshotTarget::Editor | SnapshotTarget::Crop | SnapshotTarget::Ocr),
                         SnapshotOutput::Image(image),
                     ) => crate::image_editor::open(image, Some(completion.path.clone()), cx)
                         .and_then(|handle| {
@@ -2638,6 +2640,9 @@ impl ImageViewer {
     }
 
     fn pin(&mut self, cx: &mut Context<Self>) {
+        if crate::file_launch_command::clipboard_only() {
+            return;
+        }
         let mut cursor = windows::Win32::Foundation::POINT::default();
         if let Err(error) =
             unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cursor) }

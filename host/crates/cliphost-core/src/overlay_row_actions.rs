@@ -167,7 +167,15 @@ pub fn pinable(item: &RowItem) -> bool {
 /// Only a stored image has a checked, immutable snapshot to hand to the worker.
 /// File/path rows retain the external-provider behavior.
 pub fn pin_provider<'a>(kind: &str, external: Option<&'a str>) -> Option<&'a str> {
-    if cfg!(feature = "fusion") && kind == "ImageClipItem" {
+    pin_provider_with_capture(kind, external, true)
+}
+
+pub fn pin_provider_with_capture<'a>(
+    kind: &str,
+    external: Option<&'a str>,
+    capture_enabled: bool,
+) -> Option<&'a str> {
+    if cfg!(feature = "fusion") && capture_enabled && kind == "ImageClipItem" {
         Some(FUSION_PIN)
     } else {
         external.filter(|provider| matches!(*provider, "snipaste" | "pixpin"))
@@ -187,9 +195,17 @@ pub fn external_pin_provider(snipaste: bool, pixpin: bool) -> Option<&'static st
 }
 
 pub fn auto_row_actions(item: &RowItem, provider: Option<&str>) -> Vec<RowAction> {
+    auto_row_actions_with_capture(item, provider, true)
+}
+
+pub fn auto_row_actions_with_capture(
+    item: &RowItem,
+    provider: Option<&str>,
+    capture_enabled: bool,
+) -> Vec<RowAction> {
     let mut automatic = Vec::new();
     if pinable(item) {
-        if let Some(provider) = pin_provider(&item.kind, provider) {
+        if let Some(provider) = pin_provider_with_capture(&item.kind, provider, capture_enabled) {
             automatic.push(RowActionKind::Pin {
                 provider: provider.to_string(),
             });
@@ -218,7 +234,16 @@ pub fn auto_row_actions(item: &RowItem, provider: Option<&str>) -> Vec<RowAction
 }
 
 pub fn row_actions(item: &RowItem, slots: [&str; 2], provider: Option<&str>) -> Vec<RowAction> {
-    let automatic = auto_row_actions(item, provider);
+    row_actions_with_capture(item, slots, provider, true)
+}
+
+pub fn row_actions_with_capture(
+    item: &RowItem,
+    slots: [&str; 2],
+    provider: Option<&str>,
+    capture_enabled: bool,
+) -> Vec<RowAction> {
+    let automatic = auto_row_actions_with_capture(item, provider, capture_enabled);
     let simulate = automatic
         .iter()
         .any(|action| matches!(action.kind, RowActionKind::Simulate));
@@ -307,6 +332,25 @@ pub fn preview_on_left(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clipboard_only_pin_falls_back_to_external_providers_or_the_next_action() {
+        let image = RowItem {
+            kind: "ImageClipItem".into(),
+            file_paths: vec!["C:\\a.png".into()],
+            ..Default::default()
+        };
+        for provider in [None, Some(FUSION_PIN)] {
+            let actions = row_actions_with_capture(&image, ["auto", "auto"], provider, false);
+            assert_eq!(actions.len(), 1);
+            assert_eq!((actions[0].shortcut, actions[0].kind.name()), (1, "open"));
+        }
+        for provider in ["snipaste", "pixpin"] {
+            let actions = auto_row_actions_with_capture(&image, Some(provider), false);
+            assert_eq!(actions[0].kind, RowActionKind::Pin { provider: provider.into() });
+            assert_eq!(actions[1].kind.name(), "open");
+        }
+    }
+
     #[test]
     fn configured_slots_keep_numbers_and_never_offer_unavailable_operations() {
         let image = RowItem {

@@ -1076,7 +1076,7 @@ impl NativeFavoritesView {
                 let owner = Arc::downgrade(&owner);
                 let id = id.to_owned();
                 crate::hover::PreviewActions::new(
-                    self.raishot_available, self.raishot_available, cx,
+                    self.raishot_available && self.host.image_pin_enabled(), self.raishot_available, cx,
                     move |key, bounds, cx| {
                         let _ = view.update(cx, |this, cx| {
                             if !owner.upgrade().is_some_and(|owner| owner.is_current())
@@ -3043,7 +3043,7 @@ impl NativeFavoritesView {
             // Keep the open menu immutable; the next menu will use the new snapshot.
             self.refresh_raishot(cx);
             if self.raishot_available {
-                entries.extend(MenuAction::raishot_rows());
+                entries.extend(MenuAction::raishot_rows(self.host.image_pin_enabled()));
             }
         }
         if is_folder {

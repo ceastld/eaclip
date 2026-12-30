@@ -784,7 +784,7 @@ impl AboutView<'_, '_> {
             .flex_none();
         #[cfg(not(feature = "fusion"))]
         let logo = self.page.icon("clipboard", logo_size, self.accent());
-        let description = if cfg!(feature = "fusion") {
+        let description = if self.page.host.capture_enabled() {
             tr("剪贴板管理、截图与录屏工具", "Clipboard, screenshots & recording")
         } else {
             tr("剪贴板管理与跨设备互传工具", "Clipboard manager and device sharing")

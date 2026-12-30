@@ -522,14 +522,16 @@ impl ImageViewer {
                 false,
                 cx,
             ))
-            .child(self.icon_button(
-                "pin",
-                Icon::Pin,
-                tr!("贴到屏幕 · P", "Pin to screen · P"),
-                Act::Pin,
-                false,
-                cx,
-            ))
+            .when(!crate::file_launch_command::clipboard_only(), |bar| {
+                bar.child(self.icon_button(
+                    "pin",
+                    Icon::Pin,
+                    tr!("贴到屏幕 · P", "Pin to screen · P"),
+                    Act::Pin,
+                    false,
+                    cx,
+                ))
+            })
             .when(!self.popup, |bar| {
                 bar.child(self.icon_button(
                     "tools",

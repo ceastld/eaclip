@@ -39,6 +39,62 @@ fn workspace_menus(style: &Value) -> &'static [Command] {
 }
 
 impl HomeSettingsPage {
+    pub(super) fn capture_switch(
+        &self,
+        t: &ThemeTokens,
+        palette: SettingsPalette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let on = self.host.capture_enabled();
+        let enabled = self.active && !self.leave_locked && !self.switching_capture;
+        div()
+            .id("home-capture-switch")
+            .h(px(32.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded(px(7.))
+            .text_size(px(13.))
+            .text_color(color(&t.text_secondary))
+            .child(if self.switching_capture {
+                tr("切换中…", "Switching…")
+            } else {
+                tr("截图与录屏", "Screen capture")
+            })
+            .child(self.switch(on, t, palette))
+            .tooltip(settings_help(
+                tr("包含截图、录屏、贴图和图库。关闭后释放相关快捷键，保留历史和设置。",
+                    "Includes recording, pins and the library. Turning it off releases shortcuts and keeps your history and settings.").into(),
+                t.clone(),
+            ))
+            .when(!enabled, |d| d.opacity(0.5))
+            .when(enabled, |d| {
+                d.cursor_pointer()
+                    .hover(|d| d.bg(palette.control_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.switching_capture || this.leave_locked || !this.active {
+                            return;
+                        }
+                        this.switching_capture = true;
+                        this.message = None;
+                        cx.notify();
+                        let host = this.host.clone();
+                        cx.spawn(async move |this, cx| {
+                            let result = cx.background_executor()
+                                .spawn(async move { host.set_capture_enabled(!on) })
+                                .await;
+                            let _ = this.update(cx, |this, cx| {
+                                this.switching_capture = false;
+                                this.message = result.err().map(|error| (true, error));
+                                cx.refresh_windows();
+                                cx.notify();
+                            });
+                        }).detach();
+                    }))
+            })
+    }
+
     fn invoke_workspace_action(
         &mut self,
         id: &'static str,
@@ -68,6 +124,7 @@ impl HomeSettingsPage {
     }
 
     pub(super) fn workspace(&self, t: &ThemeTokens, p: SettingsPalette, cx: &Context<Self>) -> Div {
+        let capture_enabled = self.host.capture_enabled();
         let statuses = self.host.hotkey_binding_statuses();
         let fg = color(&t.text);
         let secondary = color(&t.text_secondary);
@@ -344,7 +401,11 @@ impl HomeSettingsPage {
                     .text_size(px(14.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(fg)
-                    .child(tr("素材与工具", "Media & tools")),
+                    .child(if capture_enabled {
+                        tr("素材与工具", "Media & tools")
+                    } else {
+                        tr("快捷菜单", "Menus")
+                    }),
             )
             .child(
                 div().flex().items_center().gap(px(14.)).children(
@@ -352,6 +413,8 @@ impl HomeSettingsPage {
                         ("trigger", "keyboard", "动作与触发", "Actions & triggers"),
                         ("shot-capture", "sliders", "截图设置", "Capture settings"),
                     ]
+                    .into_iter()
+                    .filter(|(id, ..)| capture_enabled || *id == "trigger")
                     .map(|(id, icon, zh, en)| {
                         div()
                             .id(SharedString::from(format!("home-link-{id}")))
@@ -390,10 +453,10 @@ impl HomeSettingsPage {
                     .flex_wrap()
                     .gap(px(14.))
                     .child(hero(false))
-                    .child(hero(true)),
+                    .when(capture_enabled, |d| d.child(hero(true))),
             )
             .child(header)
-            .child(group(&LINKS, true))
+            .when(capture_enabled, |d| d.child(group(&LINKS, true)))
             .child(group(workspace_menus(&self.host.super_menu_style()), false))
     }
 }

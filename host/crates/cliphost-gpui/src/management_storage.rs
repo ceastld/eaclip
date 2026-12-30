@@ -7,6 +7,7 @@ use std::path::Path;
 pub(crate) struct StorageState {
     loading: bool,
     root: String,
+    include_media: bool,
     clipboard: Option<Usage>,
     media: Vec<MediaFolder>,
 }
@@ -20,11 +21,11 @@ struct MediaFolder {
     usage: Usage,
 }
 
-fn snapshot(root: String) -> StorageState {
+fn snapshot(root: String, include_media: bool) -> StorageState {
     let clipboard = Path::new(&root);
     let mut media = Vec::new();
     // 无截图隔离根的无界面测试不能回退到日常图库。
-    if !cliphost_core::is_headless() || std::env::var_os("RUSTSHOT_DATA_DIR").is_some() {
+    if include_media && (!cliphost_core::is_headless() || std::env::var_os("RUSTSHOT_DATA_DIR").is_some()) {
         let dirs = rustshot::embedded_storage::directories();
         for (key, icon, zh, en, path) in [
             ("history", "capture", "截图历史", "Captures", dirs.history),
@@ -61,6 +62,7 @@ fn snapshot(root: String) -> StorageState {
     StorageState {
         clipboard: Some(clipboard_usage(clipboard)),
         root,
+        include_media,
         media,
         loading: false,
     }
@@ -74,10 +76,11 @@ impl ManagementPage {
 
     pub(super) fn load_usage(&mut self, force: bool, cx: &mut Context<Self>) {
         let root = string(&self.paths, "dataRoot");
+        let include_media = self.host.capture_enabled();
         if self.loading
             || self.storage.loading
             || root.is_empty()
-            || (!force && self.storage.root == root)
+            || (!force && self.storage.root == root && self.storage.include_media == include_media)
         {
             return;
         }
@@ -88,7 +91,7 @@ impl ManagementPage {
         cx.spawn(async move |this, cx| {
             let report = cx
                 .background_executor()
-                .spawn(async move { snapshot(root) })
+                .spawn(async move { snapshot(root, include_media) })
                 .await;
             let _ = this.update(cx, |page, cx| {
                 if string(&page.paths, "dataRoot") == report.root {

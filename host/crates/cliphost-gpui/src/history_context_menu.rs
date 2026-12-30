@@ -25,6 +25,7 @@ fn images_only(items: &[&ClipboardItemDto], count: usize) -> bool {
 fn image_actions(
     count: usize,
     available: bool,
+    pin_enabled: bool,
     config: &Value,
     entries: &mut Vec<MenuEntry>,
     more: &mut Vec<MenuAction>,
@@ -34,6 +35,7 @@ fn image_actions(
         let usable = match tool.key {
             "copy-as-gif" => count == 1,
             "image-batch" if count < 2 => false,
+            "raishot-pin" if !pin_enabled => false,
             "raishot-pin" if count > 1 => {
                 available && HostState::history_image_tool_available("pin", count)
             }
@@ -82,6 +84,7 @@ pub(crate) fn entries(
     count: usize,
     providers: (bool, bool),
     raishot_available: bool,
+    pin_enabled: bool,
     config: &Value,
     has_peers: bool,
 ) -> Vec<MenuEntry> {
@@ -153,7 +156,7 @@ pub(crate) fn entries(
         }
     }
     if images {
-        image_actions(count, raishot_available, config, &mut entries, &mut more);
+        image_actions(count, raishot_available, pin_enabled, config, &mut entries, &mut more);
     } else if single {
         if first.is_some_and(can_pin_text) {
             entries.push(MenuAction::row(
@@ -302,7 +305,7 @@ mod tests {
         providers: (bool, bool),
         available: bool,
     ) -> Vec<MenuEntry> {
-        super::entries(items, count, providers, available, &Value::Null, false)
+        super::entries(items, count, providers, available, true, &Value::Null, false)
     }
     fn keys(entries: &[MenuEntry]) -> Vec<&'static str> {
         let mut keys = Vec::new();
@@ -452,7 +455,7 @@ mod tests {
         assert!(!keys(&result).contains(&"distinct"));
         let mut text = item("TextClipItem", false);
         text.summary = "one\ntwo".into();
-        let result = super::entries(&[&text], 1, (false, false), true, &Value::Null, true);
+        let result = super::entries(&[&text], 1, (false, false), true, true, &Value::Null, true);
         assert_eq!(
             root(&result),
             [
@@ -540,6 +543,29 @@ mod tests {
 
     #[test]
     #[cfg(all(windows, feature = "fusion"))]
+    fn clipboard_only_image_menu_keeps_external_pins_ocr_and_editing() {
+        let a = item("ImageClipItem", false);
+        let b = item("ImageClipItem", false);
+        for selection in [&[&a][..], &[&a, &b][..]] {
+            let actions = keys(&super::entries(
+                selection, selection.len(), (true, true), true, false,
+                &json!({"imageMenu":{"raishot-pin":"primary"}}), false,
+            ));
+            assert!(!actions.contains(&"raishot-pin"));
+            for key in ["pin-snipaste", "pin-pixpin", "pin-toggle", "copy-only"] {
+                assert!(actions.contains(&key));
+            }
+            if selection.len() == 1 {
+                assert!(actions.contains(&"raishot-ocr"));
+                assert!(actions.contains(&"raishot-edit"));
+            } else {
+                assert!(actions.contains(&"image-collage"));
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(all(windows, feature = "fusion"))]
     fn screen_pin_follows_the_same_placement_for_one_and_many_images() {
         let images = (0..9)
             .map(|_| item("ImageClipItem", false))
@@ -550,6 +576,7 @@ mod tests {
                 &selected,
                 count,
                 (false, false),
+                true,
                 true,
                 &json!({"imageMenu":{"raishot-pin":placement}}),
                 false,
@@ -574,7 +601,7 @@ mod tests {
     #[test]
     fn image_menu_preferences_move_without_duplicates_and_keep_settings_reachable() {
         let image = item("ImageClipItem", false);
-        let menu = |cfg: &Value| super::entries(&[&image], 1, (false, false), true, cfg, false);
+        let menu = |cfg: &Value| super::entries(&[&image], 1, (false, false), true, true, cfg, false);
         let result = menu(&json!({"imageMenu": {
             "raishot-edit":"hidden", "raishot-pin":"secondary", "copy-as-gif":"primary"
         }}));

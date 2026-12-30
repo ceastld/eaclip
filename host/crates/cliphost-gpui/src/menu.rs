@@ -35,7 +35,7 @@ pub struct MenuAction {
 }
 
 impl MenuAction {
-    pub(crate) fn raishot_rows() -> [MenuEntry; 3] {
+    pub(crate) fn raishot_rows(pin_enabled: bool) -> impl Iterator<Item = MenuEntry> {
         #[cfg(all(windows, feature = "fusion"))]
         let (pin, edit) = (tr("贴到屏幕", "Pin to screen"), tr("标注图片", "Annotate image"));
         #[cfg(not(all(windows, feature = "fusion")))]
@@ -44,11 +44,10 @@ impl MenuAction {
         let ocr = tr("图片识别并收藏…", "Read image and save text…");
         #[cfg(not(all(windows, feature = "fusion")))]
         let ocr = tr("识别文字并收藏…", "Recognize and save text…");
-        [
-            Self::row("raishot-pin", pin),
+        pin_enabled.then(|| Self::row("raishot-pin", pin)).into_iter().chain([
             Self::row("raishot-edit", edit),
             Self::row("raishot-ocr", ocr),
-        ]
+        ])
     }
 
     pub(crate) fn raishot_mode(key: &str) -> Option<&'static str> {
@@ -727,8 +726,13 @@ mod tests {
             ("edit", "edit", tr("用 RaiShot 编辑", "Edit with RaiShot")),
             ("ocr", "text", tr("识别文字并收藏…", "Recognize and save text…")),
         ];
-        assert_eq!(MenuAction::raishot_rows().len(), expected.len());
-        for (entry, (mode, icon, label)) in MenuAction::raishot_rows().into_iter().zip(expected) {
+        assert_eq!(MenuAction::raishot_rows(true).count(), expected.len());
+        let no_pins = MenuAction::raishot_rows(false).filter_map(|entry| match entry {
+            MenuEntry::Action(action) => Some(action.key),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(no_pins, ["raishot-edit", "raishot-ocr"]);
+        for (entry, (mode, icon, label)) in MenuAction::raishot_rows(true).zip(expected) {
             let MenuEntry::Action(action) = entry else { panic!("expected a menu row") };
             assert!(!action.tile && !action.danger);
             assert_eq!(action.label, label);

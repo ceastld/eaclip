@@ -28,7 +28,7 @@ impl ButtonLayout {
 
 impl ClipboardPreview {
     fn capture_menu(&mut self, button: Option<(i32, i32, i32, i32)>, cx: &mut Context<Self>) {
-        if let Some(host) = self.model.host() {
+        if let Some(host) = self.model.host().filter(|host| host.capture_enabled()) {
             self.close_more_menu(cx);
             let menu = ClipboardMenu::Commands(menu_entries(&host.hotkey_binding_statuses()));
             if let Some(button) = button {
@@ -43,7 +43,7 @@ impl ClipboardPreview {
         if self.exit_pending || self.list_dialog_open() {
             return;
         }
-        let Some(host) = self.model.host() else {
+        let Some(host) = self.model.host().filter(|host| host.capture_enabled()) else {
             return;
         };
         self.cancel_native_hover();
