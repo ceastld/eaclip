@@ -101,6 +101,31 @@ fn quicker_tray_default_survives_background_start_and_skip_but_never_resets_a_ch
 }
 
 #[test]
+fn tray_save_failure_returns_to_open_and_hide_for_retry() {
+    if !in_isolated_setup_process() { return; }
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let root = tempfile::tempdir().unwrap();
+    let paths = AppPaths::from_data_root(root.path().into());
+    paths.ensure().unwrap();
+    prepare_profile(&paths, || true).unwrap();
+    let host = HostState::open(paths.clone(), 0).unwrap();
+    let original = Choices::read(&host).unwrap();
+    let mut draft = original.clone();
+    draft.show_tray_icon = true;
+
+    let file = paths.data_root.join("clip-host-ui-preferences.json");
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    assert_eq!(draft.save(&original, &host).unwrap_err().0, Step::Shortcut);
+    assert!(!host.show_tray_icon());
+    fs::remove_dir(&file).unwrap();
+    draft.save(&original, &host).unwrap();
+    assert!(host.show_tray_icon());
+    host.flush_for_shutdown();
+}
+
+#[test]
 fn quicker_preserves_existing_window_preferences_even_without_a_database() {
     let root = tempfile::tempdir().unwrap();
     let paths = AppPaths::from_data_root(root.path().into());

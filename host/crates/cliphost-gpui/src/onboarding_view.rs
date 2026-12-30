@@ -40,6 +40,19 @@ fn choice(id: &'static str, active: bool, t: &ThemeTokens) -> Stateful<Div> {
         .hover(|s| s.border_color(color(&t.accent)))
 }
 
+fn toggle_switch(on: bool, t: &ThemeTokens) -> Div {
+    div()
+        .w(px(38.))
+        .h(px(22.))
+        .flex_none()
+        .rounded_full()
+        .p(px(3.))
+        .flex()
+        .bg(color(if on { &t.accent } else { &t.text_muted }))
+        .when(on, |d| d.justify_end())
+        .child(div().size(px(16.)).rounded_full().bg(gpui::white()))
+}
+
 fn heading(title: &'static str, detail: &'static str, t: &ThemeTokens) -> Div {
     rsx! {
         <div flex flex_col gap={px(6.)} flex_none>
@@ -54,7 +67,7 @@ impl Setup {
         svg().path(self.tokens.icons[name].clone()).flex_none().size(px(side)).text_color(tint)
     }
 
-    fn header(&self, t: &ThemeTokens, cx: &Context<Self>) -> Div {
+    fn header(&self, t: &ThemeTokens, compact: bool, cx: &Context<Self>) -> Div {
         let accent = color(&t.accent);
         let steps = [
             (Step::Welcome, tr("偏好", "Setup")),
@@ -120,7 +133,7 @@ impl Setup {
             .flex_none()
             .flex()
             .items_center()
-            .h(px(58.))
+            .h(px(if compact { 48. } else { 58. }))
             .pl(px(22.))
             .pr(px(12.))
             .bg(color(&t.surface))
@@ -142,7 +155,7 @@ impl Setup {
             )
     }
 
-    fn welcome(&self, t: &ThemeTokens, cx: &Context<Self>) -> Div {
+    fn welcome(&self, t: &ThemeTokens, compact: bool, cx: &Context<Self>) -> Div {
         let themes = [
             ("auto", tr("跟随系统", "System")),
             ("light", tr("浅色", "Light")),
@@ -159,7 +172,7 @@ impl Setup {
                         .p(px(10.))
                         .child(
                             widgets::theme_thumbnail(mode, t)
-                                .h(px(54.))
+                                .h(px(if compact { 32. } else { 54. }))
                                 .p(px(10.))
                                 .justify_center()
                                 .child(div().w(px(48.)).h(px(4.)).rounded_full().bg(color("#a0aaba"))),
@@ -181,52 +194,49 @@ impl Setup {
                 },
             ),
         );
-        let toggle = |id: &'static str, icon: &str, title: &'static str, hint: &'static str, on: bool| div()
+        let toggle = |id: &'static str, title: &'static str, hint: &'static str, on: bool| div()
             .id(id)
+            .flex_1()
+            .min_w_0()
             .flex()
             .gap(px(12.))
             .items_center()
-            .rounded(px(10.))
-            .px(px(14.))
-            .py(px(9.))
-            .bg(color(&t.surface))
-            .border_1()
-            .border_color(color(&t.border))
+            .p(px(if compact { 8. } else { 14. }))
             .cursor_pointer()
-            .hover(|s| s.border_color(color(&t.border_secondary)))
-            .child(self.icon(icon, 22., color(&t.accent)))
+            .hover(|s| s.bg(color(&t.secondary)))
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(3.))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
                     .child(div().text_color(color(&t.text_muted)).text_size(px(12.)).child(hint)),
             )
-            .child(
-                div()
-                    .w(px(38.))
-                    .h(px(22.))
-                    .flex_none()
-                    .rounded_full()
-                    .p(px(3.))
-                    .flex()
-                    .bg(color(if on { &t.accent } else { &t.text_muted }))
-                    .when(on, |d| d.justify_end())
-                    .child(div().size(px(16.)).rounded_full().bg(gpui::white())),
-            );
-        let startup = toggle("setup-launch", "desktop", tr("开机自启", "Start at login"),
-            tr("登录 Windows 后在后台运行，不弹出窗口。", "Run quietly when you sign in to Windows."),
+            .child(toggle_switch(on, t));
+        let options = div().flex().items_center().rounded(px(10.)).overflow_hidden()
+            .bg(color(&t.surface)).border_1().border_color(color(&t.border));
+        #[cfg(all(windows, feature = "fusion"))]
+        let options = options
+            .child(toggle("setup-capture", tr("截图与录屏", "Screen capture"),
+                tr("包含贴图和图库", "Includes pins and gallery"), self.draft.capture)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.draft.capture = !this.draft.capture;
+                    cx.notify();
+                })))
+            .child(div().w(px(1.)).h(px(32.)).bg(color(&t.border)));
+        let startup = toggle("setup-launch", tr("开机自启", "Start at login"),
+            tr("登录后在后台运行", "Run in the background"),
             self.draft.launch)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.draft.launch = !this.draft.launch;
                 cx.notify();
             }));
-        let page = div()
+        div()
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(px(if compact { 10. } else { 20. }))
             .child(heading(
                 tr("欢迎使用 EaClip", "Welcome to EaClip"),
                 tr(
@@ -235,25 +245,8 @@ impl Setup {
                 ),
                 t,
             ))
-            .child(cards);
-        #[cfg(all(windows, feature = "fusion"))]
-        let page = page.child(toggle("setup-capture", "capture", tr("截图与录屏", "Screen capture"),
-            tr("包含贴图和图库。只用剪贴板可关闭，随时能在工作台重新开启。",
-                "Includes pins and the library. Turn it back on anytime in Workspace."),
-            self.draft.capture)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.draft.capture = !this.draft.capture;
-                cx.notify();
-            })));
-        page.child(startup).when(self.quicker, |page| {
-            page.child(toggle("setup-tray", "panel-right", tr("显示托盘图标", "Show tray icon"),
-                tr("关闭后仍可通过 Quicker 动作打开剪贴板。", "When off, you can still open the clipboard from Quicker."),
-                self.draft.show_tray_icon)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.draft.show_tray_icon = !this.draft.show_tray_icon;
-                    cx.notify();
-                })))
-        })
+            .child(cards)
+            .child(options.child(startup))
     }
 
     fn indicator(&self, selected: bool, t: &ThemeTokens) -> Div {
@@ -288,20 +281,21 @@ impl Setup {
             .child(div().text_size(px(12.)).text_color(color(&t.text_muted)).child(detail))
     }
 
-    fn hide_options(&self, t: &ThemeTokens, cx: &Context<Self>) -> Div {
+    fn hide_options(&self, t: &ThemeTokens, compact: bool, cx: &Context<Self>) -> Div {
         let modes = [
             (DismissBehavior::Hide, "hide", tr("常规", "Normal"),
-                tr("完全隐藏，按快捷键再打开", "Hide completely. Use the shortcut to reopen.")),
+                tr("完全隐藏，按快捷键打开", "Hide the window completely.")),
             (DismissBehavior::EdgeHide, "edge", tr("贴边", "Edge"),
-                tr("靠边时收起，移到边缘展开", "Tuck at the screen edge. Hover to reopen.")),
+                tr("贴边收起，移到边缘展开", "Hover at the edge to reopen.")),
             (DismissBehavior::Fold, "fold", tr("折叠", "Fold"),
-                tr("只留标题栏，移入展开", "Keep the title bar. Hover to expand.")),
+                tr("只留标题栏，移入展开", "Hover over the title bar to expand.")),
         ];
-        div().flex().flex_col().flex_none().gap(px(10.))
+        div().flex().flex_col().flex_none().gap(px(if compact { 6. } else { 10. }))
             .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD)
                 .child(tr("窗口失去焦点时", "When the window loses focus")))
             .child(div().flex().gap(px(10.)).children(modes.into_iter().map(|(mode, id, title, detail)| {
                 self.mode_card(id, self.draft.dismiss == mode, title, detail, t)
+                    .when(compact, |card| card.p(px(6.)).gap(px(2.)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.saving {
                             this.draft.dismiss = mode;
@@ -409,11 +403,15 @@ impl Setup {
                 "当前快捷键未能注册，请换一个组合键。",
                 "The current shortcut is unavailable. Choose another one.",
             )
+        } else if self.quicker {
+            if self.draft.shortcut == global_hotkey::DEFAULT_CLIP_TOGGLE {
+                tr("反引号在 Esc 下方。也可用 Quicker 打开。", "The backtick is below Esc. Or use Quicker.")
+            } else {
+                tr("也可通过 Quicker 动作打开剪贴板。", "You can also open the clipboard from Quicker.")
+            }
         } else if !self.draft.show_tray_icon {
             if self.draft.shortcut == global_hotkey::DEFAULT_CLIP_TOGGLE {
                 tr("反引号键通常在 Esc 下方。", "The backtick key is usually below Esc.")
-            } else if self.quicker {
-                tr("也可以通过 Quicker 动作打开剪贴板。", "You can also open the clipboard from Quicker.")
             } else {
                 tr("点「录制快捷键」可更换组合键。", "Click Record shortcut to choose a different key combination.")
             }
@@ -431,7 +429,7 @@ impl Setup {
         div()
             .flex()
             .flex_col()
-            .gap(px(if compact { 10. } else { 14. }))
+            .gap(px(if compact { 6. } else { 14. }))
             .child(if compact {
                 div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD)
                     .child(tr("按快捷键打开或隐藏剪贴板", "Show or hide with a shortcut"))
@@ -452,11 +450,22 @@ impl Setup {
                     .items_center()
                     .gap(px(8.))
                     .text_size(px(13.))
-                    .text_color(color(if failed { &t.warning } else { &t.text_muted }))
-                    .child(self.icon("keyboard", 18., color(&t.text_muted)))
-                    .child(hint),
+                    .child(div().flex_1().min_w_0().flex().items_center().gap(px(8.))
+                        .text_color(color(if failed { &t.warning } else { &t.text_muted }))
+                        .child(self.icon("keyboard", 18., color(&t.text_muted)))
+                        .child(div().flex_1().min_w_0().child(hint)))
+                    .when(self.quicker, |row| row.child(
+                        div().id("setup-tray").flex_none().flex().items_center().gap(px(8.))
+                            .h(px(30.)).cursor_pointer().hover(|s| s.text_color(color(&t.accent)))
+                            .child(tr("显示托盘图标", "Show tray icon"))
+                            .child(toggle_switch(self.draft.show_tray_icon, t))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.draft.show_tray_icon = !this.draft.show_tray_icon;
+                                cx.notify();
+                            }))
+                    )),
             )
-            .child(self.hide_options(t, cx))
+            .child(self.hide_options(t, compact, cx))
     }
 
     fn paste(&self, t: &ThemeTokens, cx: &Context<Self>) -> Div {
@@ -551,7 +560,7 @@ impl Setup {
             .child(trial)
     }
 
-    fn footer(&self, t: &ThemeTokens, cx: &Context<Self>) -> Div {
+    fn footer(&self, t: &ThemeTokens, compact: bool, cx: &Context<Self>) -> Div {
         let blocked = self.recording || self.saving;
         let primary = if self.saving {
             tr("保存中…", "Saving…")
@@ -565,7 +574,7 @@ impl Setup {
         let accent = color(&t.accent);
         div()
             .flex_none()
-            .h(px(70.))
+            .h(px(if compact { 52. } else { 70. }))
             .px(px(30.))
             .flex()
             .items_center()
@@ -618,7 +627,7 @@ impl Render for Setup {
         };
         let compact = window.viewport_size().height < px(460.);
         let page = match self.step {
-            Step::Welcome => self.welcome(t, cx),
+            Step::Welcome => self.welcome(t, compact, cx),
             Step::Shortcut => self.shortcut(t, compact, cx),
             Step::Paste => self.paste(t, cx),
         };
@@ -634,7 +643,7 @@ impl Render for Setup {
             .flex()
             .flex_col()
             .on_key_down(cx.listener(Self::key_down))
-            .child(self.header(t, cx))
+            .child(self.header(t, compact, cx))
             .child(
                 div().id(match self.step {
                     Step::Welcome => "setup-welcome",
@@ -645,8 +654,8 @@ impl Render for Setup {
                         .min_h_full()
                         .px(px(30.))
                         .py(px(match self.step {
+                            Step::Welcome | Step::Shortcut if compact => 10.,
                             Step::Welcome => 14.,
-                            Step::Shortcut if compact => 10.,
                             Step::Shortcut => 16.,
                             _ => 30.,
                         }))
@@ -665,6 +674,6 @@ impl Render for Setup {
                     .text_size(px(13.))
                     .child(error.clone())
             }))
-            .child(self.footer(t, cx))
+            .child(self.footer(t, compact, cx))
     }
 }
