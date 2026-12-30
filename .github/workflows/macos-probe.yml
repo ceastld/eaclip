@@ -661,9 +661,11 @@ jobs:
         run: |
           cargo test --locked -p cliphost-http --lib -- \
             device_sync_loopback_tls_types_actions_retry_and_revocation \
+            account_devices_direct_tls_without_pair_code_and_logout \
             device_sync_rejects_oversize_and_unauthenticated_body_before_reading \
             --test-threads=1 | tee "$RUNNER_TEMP/mac-sync.txt"
           grep -F 'device_sync_loopback_tls_types_actions_retry_and_revocation ... ok' "$RUNNER_TEMP/mac-sync.txt"
+          grep -F 'account_devices_direct_tls_without_pair_code_and_logout ... ok' "$RUNNER_TEMP/mac-sync.txt"
           grep -F 'device_sync_rejects_oversize_and_unauthenticated_body_before_reading ... ok' "$RUNNER_TEMP/mac-sync.txt"
 
       - name: Test Mac history actions and Command shortcuts

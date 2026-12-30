@@ -86,7 +86,7 @@ impl Wire {
 async fn device_sync_loopback_tls_types_actions_retry_and_revocation() {
     cliphost_core::force_headless(true);
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../.tmp/device-sync-http-tests");
+        .ancestors().nth(3).unwrap().join(".tmp/device-sync-http-tests");
     std::fs::create_dir_all(&root).unwrap();
     let directory = tempfile::tempdir_in(root).unwrap();
     let a = HostState::open(AppPaths::from_data_root(directory.path().join("a")), 29065).unwrap();
@@ -223,7 +223,7 @@ async fn device_sync_loopback_tls_types_actions_retry_and_revocation() {
 async fn account_devices_direct_tls_without_pair_code_and_logout() {
     cliphost_core::force_headless(true);
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../.tmp/device-sync-http-tests");
+        .ancestors().nth(3).unwrap().join(".tmp/device-sync-http-tests");
     std::fs::create_dir_all(&root).unwrap();
     let directory = tempfile::tempdir_in(root).unwrap();
     let mut hosts = vec![];
@@ -280,15 +280,23 @@ async fn account_devices_direct_tls_without_pair_code_and_logout() {
         host.lan_config_update(&json!({"accountSyncEnabled":true}))
             .unwrap();
     }
-    let captured = a.account_text_for_test(&b.sync_device_id(), 2).unwrap();
-    let (code, ack) = wire.post(captured).await;
-    assert_eq!(code, 200, "{ack}");
-    assert_eq!(ack["clipboard"], "applied");
-    assert_eq!(
-        b.detail(&json!({"id":ack["historyId"]})).unwrap()["bodyText"],
-        "同账号直连 2"
-    );
-    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    let captured = a.account_text_for_test(&b.sync_device_id(), 2);
+    let expected_writes = if cfg!(target_os = "macos") {
+        // Account-level opt-in also cannot replace the Mac session grant.
+        assert!(captured.is_none());
+        assert_eq!(wire.post(event).await.0, 401);
+        0
+    } else {
+        let (code, ack) = wire.post(captured.unwrap()).await;
+        assert_eq!(code, 200, "{ack}");
+        assert_eq!(ack["clipboard"], "applied");
+        assert_eq!(
+            b.detail(&json!({"id":ack["historyId"]})).unwrap()["bodyText"],
+            "同账号直连 2"
+        );
+        1
+    };
+    assert_eq!(writes.load(Ordering::SeqCst), expected_writes);
     b.lan_config_update(&json!({"accountSyncEnabled":false}))
         .unwrap();
     assert_eq!(wire.post(wire.text("off", 2, "disabled")).await.0, 401);
@@ -301,7 +309,7 @@ async fn account_devices_direct_tls_without_pair_code_and_logout() {
         wire.post(wire.text("after-logout", 3, "expired")).await.0,
         401
     );
-    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    assert_eq!(writes.load(Ordering::SeqCst), expected_writes);
     a.lan_config_update(&json!({"accountBlock":b.sync_device_id()}))
         .unwrap();
     assert_eq!(a.lan_status()["accountDevices"][0]["blocked"], true);

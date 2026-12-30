@@ -60,7 +60,8 @@ fn device_sync_metadata_rewrite_does_not_republish_but_intervening_copy_preserve
 }
 
 fn temporary_root() -> tempfile::TempDir {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.tmp/device-sync-tests");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors().nth(3).unwrap().join(".tmp/device-sync-tests");
     std::fs::create_dir_all(&root).unwrap();
     tempfile::tempdir_in(root).unwrap()
 }
