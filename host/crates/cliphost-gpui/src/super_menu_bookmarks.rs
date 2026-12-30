@@ -120,7 +120,7 @@ impl SuperMenuWindow {
     }
 }
 
-const INSTALL: &str = "bookmark-connector-install";
+pub(super) const INSTALL: &str = "bookmark-connector-install";
 const CHOOSE: &str = "bookmark-choose";
 const PROBE_INTERVAL: Duration = Duration::from_secs(3);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(300);

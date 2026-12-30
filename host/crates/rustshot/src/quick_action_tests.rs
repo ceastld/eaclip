@@ -92,10 +92,17 @@ fn quick_action_rejects_malformed_and_incompatible_recipes() {
 #[test]
 fn quick_action_builtin_names_and_text_history() {
     let store = QuickActionStore::default();
-    assert_eq!(store.actions.len(), 13);
+    assert_eq!(store.actions.len(), 14);
     for action in &store.actions {
         action.validate().unwrap();
         assert!(action.hotkey.is_none());
+    }
+    for (id, name) in [
+        ("quick-save", "截图+保存"),
+        ("copy-save", "截图+复制+保存"),
+        ("ocr-copy", "截图+识别+复制"),
+    ] {
+        assert_eq!(store.find(id).unwrap().name, name);
     }
     assert!(store.resolve("capture").unwrap().edit);
     assert!(!store.resolve("copy").unwrap().edit);
@@ -115,6 +122,26 @@ fn quick_action_builtin_names_and_text_history() {
     assert_eq!(
         store.resolve("copy"),
         Err(ActionError::Disabled("copy".into()))
+    );
+}
+
+#[test]
+fn quick_action_copy_save_is_a_separate_automatic_region_preset() {
+    let store = QuickActionStore::default();
+    let recipe = store.resolve("copy-save").unwrap();
+    assert_eq!(
+        recipe,
+        QuickRecipe {
+            source: Source::Region,
+            edit: false,
+            steps: [Some(Step::CopyImage), Some(Step::QuickSave), None],
+            history: HistoryPolicy::Inherit,
+        }
+    );
+    assert_eq!(recipe.pack().unwrap(), 0xa500_0310);
+    assert_eq!(
+        store.resolve("quick-save").unwrap().steps,
+        [Some(Step::QuickSave), None, None]
     );
 }
 

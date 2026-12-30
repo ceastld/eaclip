@@ -965,7 +965,7 @@ fn raw_overlay_show(
     use windows::Win32::{
         Foundation::{HWND, LPARAM, RECT, WPARAM},
         System::Threading::{GetCurrentProcessId, GetCurrentThreadId},
-        UI::WindowsAndMessaging::*,
+        UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
     };
     let owner = HWND(owner as *mut _);
     let mut pid = 0;
@@ -1011,10 +1011,23 @@ fn raw_overlay_show(
         if GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) != owner.0 as isize {
             SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner.0 as isize);
         }
+        let previous_dpi = GetDpiForWindow(hwnd);
         // Visible calls still re-assert topmost; they only skip the restyle.
         SetWindowPos(hwnd, Some(HWND_TOPMOST), rect.0, rect.1, rect.2, rect.3, flags)
             .map_err(|error| error.to_string())?;
-        for _ in 0..plan.redraw_passes {
+        let dpi_changed = plan.move_or_size && GetDpiForWindow(hwnd) != previous_dpi;
+        if dpi_changed {
+            // GPUI applies the WM_DPICHANGED suggested rectangle synchronously.
+            // Our target already uses the destination monitor's physical pixels.
+            let mut actual = RECT::default();
+            GetWindowRect(hwnd, &mut actual).map_err(|error| error.to_string())?;
+            if (actual.left, actual.top, actual.right - actual.left, actual.bottom - actual.top) != rect {
+                SetWindowPos(hwnd, None, rect.0, rect.1, rect.2, rect.3,
+                    SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        for _ in 0..plan.redraw_passes.max(u8::from(dpi_changed)) {
             // Each pass flushes GPUI effects, so geometry deferred by the
             // previous paint is applied before the next one presents.
             SendMessageW(hwnd, GPUI_FORCE_UPDATE_WINDOW, Some(WPARAM(0)), Some(LPARAM(0)));

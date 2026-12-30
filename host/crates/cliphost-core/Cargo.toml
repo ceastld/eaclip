@@ -59,6 +59,7 @@ html5ever = "=0.38.0"
 
 [target.'cfg(windows)'.dependencies]
 html5ever = "=0.38.0"
+roxmltree = "0.20"
 zip = { version = "=2.4.2", default-features = false, features = ["deflate"] }
 windows = { workspace = true, features = ["Win32_UI_Controls_Dialogs"] }
 windows-core = { workspace = true }

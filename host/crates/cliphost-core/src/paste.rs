@@ -89,10 +89,18 @@ pub(crate) fn wait_for_modifier_release_to_with_guard(
     target: InputTarget,
     mut guard: impl FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
+    wait_for_modifier_release_with_guard(|| { guard()?; target.verify_for_paste() })
+}
+
+/// Fixed-target copy must never follow a different foreground application.
+/// Let the caller choose the target check for each poll.
+pub(crate) fn wait_for_modifier_release_with_guard(
+    verify: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
     if crate::clipboard::is_headless() { return Ok(()); }
     let started = std::time::Instant::now();
     wait_for_modifier_release_checked(
-        || { guard()?; target.verify_for_paste() },
+        verify,
         || {
             #[cfg(windows)]
             { modifiers_down() }
@@ -115,7 +123,10 @@ fn wait_for_modifier_release_checked(
         if !modifiers_down() { return Ok(()); }
         let elapsed = elapsed_ms();
         if elapsed >= MODIFIER_RELEASE_TIMEOUT_MS {
-            return Err("修饰键仍按住，已停止本次便捷粘贴；请松开后重试。".into());
+            return Err(crate::i18n::tr(
+                "修饰键仍按住，请松开后重试。",
+                "A modifier key is still held. Release it and try again.",
+            ).into());
         }
         wait(10.min(MODIFIER_RELEASE_TIMEOUT_MS - elapsed));
     }

@@ -1252,6 +1252,31 @@ fn close_owned_windows(cx: &mut App) {
 }
 
 #[test]
+#[ignore = "单独进程内使用隔离配置和合成图，验证截图动作的快速保存位置"]
+fn quick_directory_capture_roundtrip() -> Result<()> {
+    let qa = Qa::new()?;
+    let config = initial_config(&qa);
+    store_config(config.clone())?;
+    let image = fixture();
+    let recent = qa.root.join("上次保存");
+    std::fs::create_dir_all(&recent)?;
+    SaveStore::record_success(&recent, None)?;
+    let store = SaveStore::load();
+    assert_eq!(store.config.directory, config.directory);
+    SaveStore::set_quick_directory(store.alternate_recent_directory().unwrap())?;
+
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let report = crate::save_workflow::quick_save_cancellable(&image, None, &cancel)?;
+    assert_eq!(report.path, recent.join("QA_128x96.png"));
+    check_png(&std::fs::read(&report.path)?, &image)?;
+    let second = crate::save_workflow::quick_save(&image, None, false)?;
+    assert_eq!(second.path, recent.join("QA_128x96 (1).png"));
+    assert!(!config.directory.exists());
+    assert!(SaveStore::load().alternate_recent_directory().is_none());
+    Ok(())
+}
+
+#[test]
 #[ignore = "独立运行 GPUI 保存窗口验收，使用合成图片与隔离数据目录"]
 fn native_save_panel_roundtrip() {
     run().expect("保存窗口原生验收失败");

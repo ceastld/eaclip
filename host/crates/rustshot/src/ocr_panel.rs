@@ -3,7 +3,7 @@
 use crate::{annotation::Point, toolbar_layout::PanelRect};
 use std::ops::Range;
 
-pub(crate) const PANEL_WIDTH: f32 = 340.;
+const MIN_WIDTH: f32 = 340.;
 const PANEL_GAP: f32 = 12.;
 const EDGE: f32 = 8.;
 const MIN_HEIGHT: f32 = 360.;
@@ -35,7 +35,74 @@ pub(crate) struct PanelLayout {
     pub side: PanelSide,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PanelSize {
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PanelResize {
+    start: PanelLayout,
+    pointer: (f32, f32),
+}
+
+impl PanelResize {
+    pub(crate) fn new(start: PanelLayout, pointer: (f32, f32)) -> Self {
+        Self { start, pointer }
+    }
+
+    pub(crate) fn size_at(self, x: f32, y: f32) -> PanelSize {
+        let dx = x - self.pointer.0;
+        PanelSize {
+            width: self.start.panel.width + if self.start.grip_left() { -dx } else { dx },
+            height: self.start.panel.height + (y - self.pointer.1),
+        }
+    }
+}
+
 impl PanelLayout {
+    pub(crate) fn grip_left(self) -> bool {
+        self.side != PanelSide::Right
+    }
+
+    /// 固定靠选区的一边和顶边。拖动时不重新选停靠侧，也不盖住原本可用的工具栏。
+    pub(crate) fn resized(
+        self,
+        work: PanelRect,
+        toolbar: Option<PanelRect>,
+        size: PanelSize,
+    ) -> Self {
+        let mut panel = self.panel;
+        let right = panel.right();
+        let room = if self.grip_left() {
+            right - work.x - EDGE
+        } else {
+            work.right() - EDGE - panel.x
+        };
+        panel.width = size.width.max(MIN_WIDTH).min(room.max(1.));
+        if self.grip_left() {
+            panel.x = right - panel.width;
+        }
+        panel.height = size
+            .height
+            .max(MIN_HEIGHT)
+            .min((work.bottom() - EDGE - panel.y).max(1.));
+        if let Some(t) = toolbar.filter(|t| overlaps(panel, *t) && !overlaps(self.panel, *t)) {
+            if t.y >= self.panel.bottom() {
+                panel.height = (t.y - panel.y - EDGE).max(self.panel.height);
+            } else if t.bottom() > panel.y {
+                if self.grip_left() {
+                    panel.x = (t.right() + PANEL_GAP).min(self.panel.x);
+                    panel.width = right - panel.x;
+                } else {
+                    panel.width = (t.x - PANEL_GAP - panel.x).max(self.panel.width);
+                }
+            }
+        }
+        Self { panel, ..self }
+    }
+
     /// 标题以下的整块区域；敏感文字等临时内容覆盖在这里。
     pub(crate) fn sheet(self) -> PanelRect {
         let top = self.panel.y + HEADER_HEIGHT;
@@ -66,7 +133,7 @@ pub(crate) fn panel_layout(
     selection: PanelRect,
     toolbar: Option<PanelRect>,
 ) -> PanelLayout {
-    layout_with_width(monitor, selection, toolbar, PANEL_WIDTH, MIN_HEIGHT)
+    layout_with_width(monitor, selection, toolbar, MIN_WIDTH, MIN_HEIGHT)
 }
 
 pub(crate) fn document_panel_layout(
@@ -75,6 +142,87 @@ pub(crate) fn document_panel_layout(
     toolbar: Option<PanelRect>,
 ) -> PanelLayout {
     layout_with_width(monitor, selection, toolbar, 480., 480.)
+}
+
+/// 所有 OCR 页签共用一个阅读区域。识别前先选好停靠侧，拿到长文或表格后在原侧增宽。
+pub(crate) fn result_panel_layout(
+    monitor: PanelRect,
+    selection: PanelRect,
+    toolbar: Option<PanelRect>,
+    table_width: Option<f32>,
+    long_text: bool,
+) -> PanelLayout {
+    let base_width = (monitor.width * 0.30).clamp(480., 560.);
+    let (width, height) = if long_text {
+        (
+            (monitor.width * 0.36).clamp(520., 680.),
+            (monitor.height * 0.72).clamp(520., 840.),
+        )
+    } else {
+        (base_width, (monitor.height * 0.50).clamp(440., 540.))
+    };
+    let width = width.max((table_width.unwrap_or(0.) + 28.).min(760.));
+    let mut result = layout_with_width(monitor, selection, toolbar, base_width, MIN_HEIGHT);
+    if result.side == PanelSide::Inside {
+        let compact = panel_layout(monitor, selection, toolbar);
+        if compact.side != PanelSide::Inside {
+            result = compact;
+        }
+    }
+    grow_panel(result, monitor, toolbar, width, height)
+}
+
+/// 展开时可以覆盖选区。若工具栏把可用高度截短，则沿原侧扩展，保住可见行数。
+pub(crate) fn expanded_panel_layout(
+    monitor: PanelRect,
+    selection: PanelRect,
+    toolbar: Option<PanelRect>,
+    current: PanelLayout,
+) -> PanelLayout {
+    let width = (monitor.width * 0.8)
+        .clamp(720., 1120.)
+        .max(current.panel.width);
+    let height = (monitor.height * 0.84).max(620.).max(current.panel.height);
+    let wide = layout_with_width(monitor, selection, toolbar, width, MIN_HEIGHT);
+    let wide = grow_panel(wide, monitor, toolbar, width, height);
+    if wide.panel.height < current.panel.height
+        || toolbar.is_some_and(|t| overlaps(wide.panel, t) && !overlaps(current.panel, t))
+    {
+        return grow_panel(current, monitor, toolbar, width, height);
+    }
+    wide
+}
+
+fn grow_panel(
+    mut result: PanelLayout,
+    monitor: PanelRect,
+    toolbar: Option<PanelRect>,
+    width: f32,
+    height: f32,
+) -> PanelLayout {
+    if width > result.panel.width {
+        result = result.resized(
+            monitor,
+            toolbar,
+            PanelSize {
+                width,
+                height: result.panel.height,
+            },
+        );
+    }
+    let panel = &mut result.panel;
+    let mut top = monitor.y + EDGE;
+    let mut bottom = monitor.bottom() - EDGE;
+    if let Some(t) = toolbar.filter(|t| valid(*t) && t.x < panel.right() && t.right() > panel.x) {
+        if t.y >= panel.bottom() {
+            bottom = (t.y - EDGE).max(panel.bottom());
+        } else if t.bottom() <= panel.y {
+            top = (t.bottom() + EDGE).min(panel.y);
+        }
+    }
+    panel.height = panel.height.max(height).min((bottom - top).max(1.));
+    panel.y = panel.y.min(bottom - panel.height).max(top);
+    result
 }
 
 fn layout_with_width(
@@ -561,6 +709,118 @@ mod tests {
         ] {
             assert!(mark_bar_origin_avoiding(monitor, selected, 286., 38., &[invalid]).is_none());
         }
+    }
+
+    #[test]
+    fn ocr_panel_plain_text_grows_before_the_user_expands_it() {
+        let selection = rect(60., 100., 400., 140.);
+        let compact = panel_layout(MONITOR, selection, None);
+        let normal = result_panel_layout(MONITOR, selection, None, None, false);
+        let long = result_panel_layout(MONITOR, selection, None, None, true);
+        let expanded = expanded_panel_layout(MONITOR, selection, None, long);
+        assert_eq!(normal.panel, rect(472., 100., 480., 440.));
+        assert_eq!(long.panel, rect(472., 100., 520., 520.));
+        assert!(
+            normal.panel.width > compact.panel.width && normal.panel.height > compact.panel.height
+        );
+        assert!(
+            expanded.panel.width > long.panel.width && expanded.panel.height > long.panel.height
+        );
+        assert_eq!(long.side, PanelSide::Right);
+        assert!(!overlaps(long.panel, selection));
+        assert!(expanded.panel.right() <= MONITOR.right() - EDGE);
+        assert!(expanded.panel.bottom() <= MONITOR.bottom() - EDGE);
+    }
+
+    #[test]
+    fn long_result_keeps_the_original_dock_when_only_the_other_side_fits_full_width() {
+        let selection = rect(560., 100., 200., 150.);
+        let busy = result_panel_layout(MONITOR, selection, None, None, false);
+        let long = result_panel_layout(MONITOR, selection, None, None, true);
+        assert_eq!(busy.side, PanelSide::Right);
+        assert_eq!(long.side, busy.side);
+        assert_eq!(long.panel.x, busy.panel.x);
+        assert_eq!(long.panel.width, 500.);
+    }
+
+    #[test]
+    fn expand_does_not_lose_visible_rows_to_a_toolbar_in_the_middle() {
+        let selection = rect(60., 200., 300., 100.);
+        let toolbar = rect(20., 312., 630., 46.);
+        let normal = result_panel_layout(MONITOR, selection, Some(toolbar), None, false);
+        let wide = expanded_panel_layout(MONITOR, selection, Some(toolbar), normal);
+        assert!(wide.panel.width > normal.panel.width);
+        assert!(wide.panel.height > normal.panel.height);
+        assert!(!overlaps(wide.panel, toolbar));
+    }
+
+    #[test]
+    fn ocr_panel_growth_keeps_the_toolbar_and_selection_clear() {
+        let selection = rect(30., 42., 383., 438.);
+        let toolbar = rect(15., 495., 820., 58.);
+        let layout = result_panel_layout(MONITOR, selection, Some(toolbar), None, true);
+        assert!(!overlaps(layout.panel, selection));
+        assert!(!overlaps(layout.panel, toolbar));
+        assert_eq!(layout.panel.bottom(), toolbar.y - EDGE);
+        let grown = layout.resized(
+            MONITOR,
+            Some(toolbar),
+            PanelSize {
+                width: 950.,
+                height: 920.,
+            },
+        );
+        assert_eq!(grown.panel.bottom(), toolbar.y - EDGE);
+        assert!(grown.panel.right() <= MONITOR.right() - EDGE);
+    }
+
+    #[test]
+    fn ocr_panel_drag_keeps_docked_edge_and_respects_negative_work_area() {
+        let monitor = rect(-1920., -120., 1920., 1080.);
+        for (selection, dx, side) in [
+            (rect(-1850., 10., 430., 220.), 120., PanelSide::Right),
+            (rect(-590., 10., 430., 220.), -120., PanelSide::Left),
+        ] {
+            let layout = result_panel_layout(monitor, selection, None, None, false);
+            assert_eq!(layout.side, side);
+            let drag = PanelResize::new(layout, (-880., 550.));
+            let resized = layout.resized(monitor, None, drag.size_at(-880. + dx, 640.));
+            assert_eq!(resized.panel.width, layout.panel.width + 120.);
+            assert_eq!(resized.panel.height, layout.panel.height + 90.);
+            assert_eq!(resized.panel.y, layout.panel.y);
+            if layout.grip_left() {
+                assert_eq!(resized.panel.right(), layout.panel.right());
+            } else {
+                assert_eq!(resized.panel.x, layout.panel.x);
+            }
+            let small = layout.resized(
+                monitor,
+                None,
+                PanelSize {
+                    width: 10.,
+                    height: -1.,
+                },
+            );
+            assert_eq!(
+                (small.panel.width, small.panel.height),
+                (MIN_WIDTH, MIN_HEIGHT)
+            );
+        }
+    }
+
+    #[test]
+    fn table_panel_uses_available_side_and_expands_on_demand() {
+        let selection = rect(20., 30., 860., 220.);
+        let docked = result_panel_layout(MONITOR, selection, None, Some(540.), true);
+        assert_eq!(docked.side, PanelSide::Right);
+        assert_eq!(docked.panel.width, 380.);
+        let wide = expanded_panel_layout(MONITOR, selection, None, docked);
+        assert!(wide.panel.width > 860.);
+        assert!(wide.panel.right() <= MONITOR.right() && wide.panel.bottom() <= MONITOR.bottom());
+        let small = rect(0., 0., 300., 300.);
+        let narrow = result_panel_layout(small, selection, None, Some(540.), true);
+        let narrow = expanded_panel_layout(small, selection, None, narrow);
+        assert_eq!(narrow.panel.width, 284.);
     }
 
     #[test]

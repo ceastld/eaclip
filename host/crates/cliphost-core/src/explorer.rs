@@ -15,6 +15,10 @@ use crate::store::AppStore;
 #[path = "explorer_snapshot.rs"]
 mod snapshot;
 
+#[cfg(windows)]
+#[path = "explorer_managers.rs"]
+mod managers;
+
 pub const THIS_PC_SHELL: &str = "shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
 pub const HOME_SHELL: &str = "shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}";
 pub const RECYCLE_BIN_SHELL: &str = "shell:::{645FF040-5081-101B-9F08-00AA002F954E}";
@@ -147,10 +151,22 @@ pub fn list_opened_folders() -> Vec<OpenedFolder> {
     if crate::clipboard::is_headless() {
         return Vec::new();
     }
-    let live = live_explorer_tabs();
-    live.into_iter()
+    menu_folders()
+        .into_iter()
         .filter(|folder| is_valid_reopen_path(&folder.path))
         .collect()
+}
+
+// Third-party queries belong only to a user-requested menu. In particular
+// the history monitor must never launch a helper or record a query timeout
+// as if the user had closed a tab.
+fn menu_folders() -> Vec<OpenedFolder> {
+    #[cfg(windows)]
+    let pending = managers::start_query();
+    let folders = live_explorer_tabs();
+    #[cfg(windows)]
+    let folders = managers::finish_query(folders, pending);
+    folders
 }
 
 /// Management needs live tab identities without opening or checking the
@@ -165,7 +181,7 @@ pub fn list_opened_directory_paths() -> Vec<String> {
     if crate::clipboard::is_headless() {
         return Vec::new();
     }
-    opened_directory_paths_with(live_explorer_tabs(), crate::file_menu_extract::menu_directory_path_status)
+    opened_directory_paths_with(menu_folders(), crate::file_menu_extract::menu_directory_path_status)
 }
 
 fn opened_directory_paths_with(

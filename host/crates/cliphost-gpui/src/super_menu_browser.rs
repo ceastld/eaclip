@@ -53,6 +53,7 @@ fn browser_layout(size: (f32, f32), split: bool) -> BrowserLayout {
 const FILE_HINT_HEIGHT: f32 = 26.0;
 const FILE_HINT_GAP: f32 = 12.0;
 const FILE_HINT_ABOVE_GAP: f32 = 6.0;
+pub(super) const FILE_HINT_INSET: f32 = FILE_HINT_HEIGHT + FILE_HINT_ABOVE_GAP;
 const FILE_HINT_MIN_WIDTH: f32 = 120.0;
 
 /// A row that can be shown in the docked browser: real directories only.
@@ -86,6 +87,8 @@ impl SuperMenuWindow {
     // enter here. In particular the async browsePath route can still have
     // a live submenu and a pending hover card when the reply arrives.
     fn enter_browser(&mut self) {
+        self.hints = hint::Hints::default();
+        self.cascade.cancel();
         self.cancel_file_preview();
         self.columns.truncate(1);
         self.column_tasks.retain(|index, _| *index == 0);

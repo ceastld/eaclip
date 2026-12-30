@@ -20,6 +20,9 @@ use gpui::{
 };
 use std::{ops::Range, sync::Arc};
 
+#[path = "ocr_table_preview.rs"]
+mod table_preview;
+
 /// 与原位标记共用的四种标记色。
 pub(super) const MARK_COLORS: [u32; 4] = toolbar_icons::TEXT_MARK_COLORS;
 /// 识别层与悬停行在原图上的淡色带；选中仍用原有 0x609dff55。
@@ -105,6 +108,11 @@ fn translation_cards(state: &PanelState, text: &str, streaming: bool) -> Vec<Tra
 /// 面板的视图与悬停状态；行与段落划分在识别结果安装时一次算好。
 pub(super) struct PanelState {
     view: PanelView,
+    pub(super) expanded: bool,
+    pub(super) resize: Option<ocr_panel::PanelResize>,
+    pub(super) custom_size: Option<ocr_panel::PanelSize>,
+    long_text: bool,
+    table_width: std::cell::OnceCell<f32>,
     /// 当前悬停的识别行序号范围（段落视图为整段）。
     hover: Option<Range<usize>>,
     layer: bool,
@@ -131,7 +139,11 @@ pub(super) struct PanelClickContext {
 
 impl PanelState {
     /// `text` 须已平移到画布坐标，行色带与原位选字共用同一几何。
-    pub(super) fn new(text: &SelectionText, layout: &OcrCopyLayout) -> Self {
+    pub(super) fn new(
+        text: &SelectionText,
+        layout: &OcrCopyLayout,
+        region: Option<&[usize]>,
+    ) -> Self {
         let lines = ocr_panel::line_ranges(&text.text);
         let line_quads = lines
             .iter()
@@ -157,6 +169,18 @@ impl PanelState {
             })
             .unwrap_or_default();
         joined.sort_unstable();
+        // OCR 排版可能将标题、表格首行或尾注合并为同一段。在表格边界断开，
+        // 保证预览、悬停、选字和导出都使用同一组段落，不重放表格内的原文。
+        if let Some(region) = region {
+            joined.retain(|end| {
+                lines
+                    .binary_search_by_key(end, |line| line.end)
+                    .is_ok_and(|row| {
+                        region.binary_search(&row).is_ok()
+                            == region.binary_search(&(row + 1)).is_ok()
+                    })
+            });
+        }
         let paragraphs = ocr_panel::paragraph_groups(&lines, &joined);
         let paragraph_text = paragraphs
             .iter()
@@ -170,6 +194,11 @@ impl PanelState {
             .collect();
         Self {
             view: PanelView::default(),
+            expanded: false,
+            resize: None,
+            custom_size: None,
+            long_text: lines.len() >= 10 || text.text.chars().nth(319).is_some(),
+            table_width: Default::default(),
             hover: None,
             layer: true,
             menu_open: false,
@@ -182,6 +211,55 @@ impl PanelState {
             scroll: ScrollHandle::new(),
             intent_epoch: Arc::new(()),
         }
+    }
+
+    pub(super) fn set_expanded(&mut self, expanded: bool) {
+        self.expanded = expanded;
+        self.intent_epoch = Arc::new(());
+        self.close_menu();
+    }
+
+    pub(super) fn begin_resize(&mut self, layout: PanelLayout, event: &gpui::MouseDownEvent) {
+        self.close_menu();
+        self.intent_epoch = Arc::new(());
+        if event.click_count == 2 {
+            self.custom_size = None;
+            self.resize = None;
+        } else {
+            self.resize = Some(ocr_panel::PanelResize::new(
+                layout,
+                (f32::from(event.position.x), f32::from(event.position.y)),
+            ));
+        }
+    }
+
+    fn mixed_output(
+        &self,
+        grid: &crate::table_grid::TableGrid,
+        region: Option<&[usize]>,
+        markdown: bool,
+    ) -> Option<String> {
+        let table = if markdown {
+            crate::table_export::markdown(grid)?
+        } else {
+            crate::table_export::tsv(grid)?
+        };
+        let Some(region) = region else {
+            return Some(table);
+        };
+        let mut parts = Vec::new();
+        let mut placed = false;
+        for (rows, text) in self.paragraphs.iter().zip(&self.paragraph_text) {
+            if region.binary_search(&rows.start).is_ok() {
+                if !placed {
+                    parts.push(table.as_str());
+                    placed = true;
+                }
+            } else if !text.trim().is_empty() {
+                parts.push(text.as_ref());
+            }
+        }
+        placed.then(|| parts.join(if markdown { "\n\n" } else { "\n" }))
     }
 
     fn paragraph_of(&self, line: usize) -> Option<usize> {
@@ -691,49 +769,51 @@ impl CaptureView {
     /// 段落视图“复制全文”：正文按段落，表格部分按制表符分隔放在原位置；没有表格时为 None。
     pub(super) fn ocr_mixed_text(&self) -> Option<String> {
         let overlay = self.ocr_overlay.as_ref()?;
-        let state = &overlay.panel;
-        let tsv = crate::table_export::tsv(self.cached_table_grid()?)?;
-        let lines = self.table_line_set(state.lines.len());
-        let mut parts: Vec<String> = Vec::new();
-        let mut placed = false;
-        for (rows, text) in state.paragraphs.iter().zip(&state.paragraph_text) {
-            let inside = rows.clone().filter(|row| lines[*row]).count();
-            if inside > 0 && !placed {
-                placed = true;
-                parts.push(tsv.clone());
-            }
-            if inside < rows.len() && !text.trim().is_empty() {
-                parts.push(text.to_string());
-            }
-        }
-        Some(parts.join("\n"))
+        overlay
+            .panel
+            .mixed_output(self.cached_table_grid()?, self.cached_table_region(), false)
     }
 
-    /// 表格网格：列宽按原图列宽比例，悬停单元格与原图对应格联动加深。
+    pub(super) fn ocr_markdown(&self) -> Option<String> {
+        let overlay = self.ocr_overlay.as_ref()?;
+        if overlay.filter.model.has_hidden() {
+            return None;
+        }
+        let region = if overlay.panel.view() == PanelView::Table {
+            None
+        } else {
+            self.cached_table_region()
+        };
+        overlay
+            .panel
+            .mixed_output(self.cached_table_grid()?, region, true)
+    }
+
+    /// 预览按内容排版；原图描边与悬停仍直接引用识别时的网格。
     fn render_table_grid(
         &self,
         grid: &crate::table_grid::TableGrid,
+        panel_width: f32,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let row_height = 30.;
-        let left = grid.column_edges[0] as f32;
-        let total = (*grid.column_edges.last().unwrap_or(&0) as f32 - left).max(1.);
-        let x = |column: usize| (grid.column_edges[column] as f32 - left) / total;
+        let available = (panel_width - 24.).max(1.);
+        let layout = table_preview::layout(grid, available);
+        let width = layout.columns[grid.columns()];
+        let height = layout.rows[grid.rows()];
         let mut table = div()
-            .mx(px(4.))
-            .mt(px(2.))
             .flex_shrink_0()
             .relative()
-            .h(px(row_height * grid.rows() as f32))
-            .border_1()
+            .w(px(width))
+            .h(px(height))
+            .border_t_1()
+            .border_l_1()
             .border_color(rgb(p.border))
-            .rounded_md()
-            .overflow_hidden();
+            .rounded_sm();
         for (index, cell) in grid.cells.iter().enumerate() {
             let hot = self.table_hover == Some(index);
-            let start = x(cell.column);
-            let end = x(cell.column + cell.colspan);
+            let left = layout.columns[cell.column];
+            let top = layout.rows[cell.row];
             table = table.child(
                 div()
                     .id(("ocr-table-cell", index))
@@ -751,11 +831,12 @@ impl CaptureView {
                         }
                     }))
                     .absolute()
-                    .left(gpui::relative(start))
-                    .top(px(cell.row as f32 * row_height))
-                    .w(gpui::relative(end - start))
-                    .h(px(cell.rowspan as f32 * row_height))
-                    .border_1()
+                    .left(px(left))
+                    .top(px(top))
+                    .w(px(layout.columns[cell.column + cell.colspan] - left))
+                    .h(px(layout.rows[cell.row + cell.rowspan] - top))
+                    .border_r_1()
+                    .border_b_1()
                     .border_color(rgb(p.border))
                     .when(cell.row == 0, |l| {
                         l.bg(rgb(p.hover)).font_weight(FontWeight::SEMIBOLD)
@@ -764,11 +845,91 @@ impl CaptureView {
                     .px(px(6.))
                     .py(px(5.))
                     .text_size(px(12.5))
-                    .truncate()
+                    .line_height(px(18.))
+                    .overflow_hidden()
                     .child(cell.text.clone()),
             );
         }
-        table
+        div()
+            .mx(px(4.))
+            .min_w(px(0.))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .id("ocr-table-scroll")
+                    .w_full()
+                    .min_w(px(0.))
+                    .h(px(height + 2.))
+                    .when(width > available + 0.5, |s| s.overflow_x_scroll())
+                    .child(table),
+            )
+            .when(width > available + 0.5, |wrapper| {
+                wrapper.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(p.muted))
+                        .pt(px(3.))
+                        .child(tr!(
+                            "左右滚动查看其余列",
+                            "Scroll sideways for more columns"
+                        )),
+                )
+            })
+    }
+
+    fn table_actions(
+        &self,
+        grid: &crate::table_grid::TableGrid,
+        window: &Window,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let overlay = self.ocr_overlay.as_ref().unwrap();
+        let link = |id: &'static str, text: &'static str| {
+            div()
+                .id(id)
+                .h(px(26.))
+                .px(px(6.))
+                .flex()
+                .items_center()
+                .rounded_md()
+                .text_size(px(12.))
+                .text_color(rgb(p.accent))
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(p.hover)))
+                .child(text)
+        };
+        div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .pl(px(6.))
+            .pr(px(2.))
+            .mb(px(3.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(px(11.5))
+                    .text_color(rgb(p.muted))
+                    .truncate()
+                    .child(trf!(
+                        "{} 行 × {} 列",
+                        "{} rows × {} columns",
+                        grid.rows(),
+                        grid.columns()
+                    )),
+            )
+            .when(!overlay.filter.model.has_hidden(), |row| {
+                row.child(self.bind_ocr_panel_click(
+                    link("ocr-copy-markdown", tr!("复制 Markdown", "Copy Markdown")),
+                    "ocr-copy-markdown",
+                    PanelIntent::Operation(Operation::CopyMarkdown),
+                    window,
+                    cx,
+                ))
+            })
     }
 
     /// 窗口 UI 使用固定 DIP；图片编辑避开顶部图片控件，截图保留显示器工作区。
@@ -778,7 +939,10 @@ impl CaptureView {
         }
         let projection = self.ocr_projection(window)?;
         if self.image_canvas.is_some() {
-            return Some(projection.client_work(crate::toolbar_layout::IMAGE_HEADER + 8., crate::toolbar_layout::IMAGE_FOOTER + 8.));
+            return Some(projection.client_work(
+                crate::toolbar_layout::IMAGE_HEADER + 8.,
+                crate::toolbar_layout::IMAGE_FOOTER + 8.,
+            ));
         }
         let scale = window.scale_factor();
         let monitor = self.ui_monitor(self.toolbar_monitor);
@@ -792,14 +956,38 @@ impl CaptureView {
 
     /// 原图选区先投到客户区 DIP；面板自身不随图像缩放、平移或预览 ROI 改变尺寸。
     pub(crate) fn ocr_panel_frame(&self, window: &Window) -> Option<PanelLayout> {
+        if self.ocr_overlay.is_none()
+            && !self.ocr_panel_busy()
+            && self.current_result_text().is_none()
+        {
+            return None;
+        }
         let selected = self.selected().ok()?;
         let projection = self.ocr_projection(window)?;
         let toolbar = self.toolbar_layout(selected, window.scale_factor()).primary;
-        Some(ocr_panel::panel_layout(
-            self.ocr_ui_work(window)?,
-            projection.rect(selected),
+        let work = self.ocr_ui_work(window)?;
+        let selection = projection.rect(selected);
+        let panel = self.ocr_overlay.as_ref().map(|overlay| &overlay.panel);
+        let table_width = panel.and_then(|p| {
+            self.cached_table_grid().map(|grid| {
+                *p.table_width
+                    .get_or_init(|| table_preview::preferred_width(grid))
+            })
+        });
+        let mut layout = ocr_panel::result_panel_layout(
+            work,
+            selection,
             Some(toolbar),
-        ))
+            table_width,
+            panel.is_some_and(|p| p.long_text),
+        );
+        if let Some(size) = panel.and_then(|p| p.custom_size) {
+            layout = layout.resized(work, Some(toolbar), size);
+        }
+        if panel.is_some_and(|p| p.expanded) {
+            layout = ocr_panel::expanded_panel_layout(work, selection, Some(toolbar), layout);
+        }
+        Some(layout)
     }
 
     /// 选区整段识别进行中（行级重识别另有自己的进度）。
@@ -809,7 +997,7 @@ impl CaptureView {
             && self.local_ocr_progress().is_none()
     }
 
-    /// 识别进行中的骨架面板，与完成后的面板同位置，避免结果出现时跳动。
+    /// 识别进行中先按普通正文停靠，收到结果后按内容调整。
     pub(crate) fn render_ocr_busy_panel(
         &self,
         window: &Window,
@@ -902,6 +1090,7 @@ impl CaptureView {
                 let paragraph = paragraph?;
                 let Some(lines) = self
                     .cached_table_grid()
+                    .filter(|_| !overlay.filter.model.has_hidden())
                     .map(|_| self.table_line_set(state.lines.len()))
                 else {
                     return Some(paragraph);
@@ -1049,7 +1238,7 @@ impl CaptureView {
     }
 
     pub(crate) fn set_ocr_panel_view(&mut self, view: PanelView, cx: &mut Context<Self>) {
-        if view == PanelView::Table && !self.table_forced() {
+        if view == PanelView::Table && !self.table_forced() && self.cached_table_grid().is_none() {
             return;
         }
         self.cancel_ocr_panel_click();
@@ -1120,6 +1309,27 @@ impl CaptureView {
         let header = panel_header(trf!("{} 行", "{} lines", line_count).into(), p)
             .child(self.bind_ocr_panel_click(
                 icon_button(
+                    "ocr-panel-expand",
+                    if state.expanded {
+                        Icon::Fit
+                    } else {
+                        Icon::Fullscreen
+                    },
+                    if state.expanded {
+                        tr!("还原面板大小 · Esc", "Restore panel size · Esc")
+                    } else {
+                        tr!("展开阅读", "Expand reading area")
+                    },
+                    state.expanded,
+                    p,
+                ),
+                "ocr-panel-expand",
+                PanelIntent::Expand(!state.expanded),
+                window,
+                cx,
+            ))
+            .child(self.bind_ocr_panel_click(
+                icon_button(
                     "ocr-panel-find",
                     Icon::Search,
                     tr!("查找 · Ctrl+F", "Find · Ctrl+F"),
@@ -1165,7 +1375,11 @@ impl CaptureView {
                 icon_button(
                     "ocr-panel-close",
                     Icon::Close,
-                    tr!("关闭 · Esc", "Close · Esc"),
+                    if state.expanded {
+                        tr!("关闭", "Close")
+                    } else {
+                        tr!("关闭 · Esc", "Close · Esc")
+                    },
                     false,
                     p,
                 ),
@@ -1175,7 +1389,10 @@ impl CaptureView {
                 cx,
             ));
 
-        let tabs = panel_tabs(self.table_forced());
+        let mut tabs = panel_tabs(self.table_forced() || self.cached_table_grid().is_some());
+        if self.cached_table_region().is_some() && !overlay.filter.model.has_hidden() {
+            tabs[0].1 = tr!("混排", "Mixed");
+        }
         // 按实测文字宽度排布，任何界面语言都不溢出。
         let fit = strip_fit(
             layout.panel.width - 2.,
@@ -1264,7 +1481,8 @@ impl CaptureView {
             source_chip.opacity(0.)
         });
 
-        let body = self.render_ocr_panel_body(selection.as_ref(), window, p, cx);
+        let body =
+            self.render_ocr_panel_body(selection.as_ref(), layout.panel.width, window, p, cx);
 
         let mut panel = panel_shell("ocr-panel", layout, p)
             .on_mouse_down(
@@ -1313,6 +1531,9 @@ impl CaptureView {
             p,
             cx,
         ));
+        if !state.expanded {
+            panel = panel.child(self.panel_resize_grip(layout, p, cx));
+        }
         if state.menu_open {
             panel = panel.child(self.render_ocr_panel_menu(window, p, cx));
         }
@@ -1322,9 +1543,55 @@ impl CaptureView {
         Some(panel.into_any_element())
     }
 
+    fn panel_resize_grip(
+        &self,
+        layout: PanelLayout,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let left = layout.grip_left();
+        let mut grip = div()
+            .id("ocr-panel-resize")
+            .absolute()
+            .bottom_0()
+            .when(left, |g| g.left_0())
+            .when(!left, |g| g.right_0())
+            .size(px(18.))
+            .cursor(if left {
+                gpui::CursorStyle::ResizeUpRightDownLeft
+            } else {
+                gpui::CursorStyle::ResizeUpLeftDownRight
+            })
+            .tooltip(hint(tr!(
+                "拖动调整大小，双击恢复自动大小",
+                "Drag to resize, double-click for automatic size"
+            )))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, event, window, cx| {
+                    cx.stop_propagation();
+                    view.begin_ocr_panel_resize(layout, event, window, cx);
+                }),
+            );
+        for (x, y) in [(4., 4.), (4., 8.), (4., 12.), (8., 4.), (8., 8.), (12., 4.)] {
+            grip = grip.child(
+                div()
+                    .absolute()
+                    .bottom(px(y))
+                    .when(left, |dot| dot.left(px(x)))
+                    .when(!left, |dot| dot.right(px(x)))
+                    .size(px(2.))
+                    .rounded_full()
+                    .bg(rgb(p.muted)),
+            );
+        }
+        grip
+    }
+
     fn render_ocr_panel_body(
         &self,
         selection: Option<&Range<usize>>,
+        panel_width: f32,
         window: &Window,
         p: Palette,
         cx: &mut Context<Self>,
@@ -1455,6 +1722,7 @@ impl CaptureView {
                 // 段落与表格混排：表格所在的段落整体换成一张内嵌表格，放在首个相关段落的位置。
                 let table = self
                     .cached_table_grid()
+                    .filter(|_| !overlay.filter.model.has_hidden())
                     .map(|grid| (grid, self.table_line_set(state.lines.len())));
                 let mut placed = false;
                 for (index, rows) in state.paragraphs.iter().enumerate() {
@@ -1469,19 +1737,9 @@ impl CaptureView {
                                     .flex()
                                     .flex_col()
                                     .gap(px(4.))
-                                    .child(
-                                        div()
-                                            .px(px(8.))
-                                            .text_size(px(11.5))
-                                            .text_color(rgb(p.muted))
-                                            .child(trf!(
-                                                "表格 · {} 行 × {} 列",
-                                                "Table · {} × {}",
-                                                grid.rows(),
-                                                grid.columns()
-                                            )),
-                                    )
-                                    .child(self.render_table_grid(grid, p, cx)),
+                                    .min_w(px(0.))
+                                    .child(self.table_actions(grid, window, p, cx))
+                                    .child(self.render_table_grid(grid, panel_width, p, cx)),
                             );
                         }
                         if inside == rows.len() {
@@ -1519,12 +1777,12 @@ impl CaptureView {
                 }
             }
             PanelView::Translation => {
-                body = self.render_ocr_panel_translation_body(body, window, p, cx);
+                body = self.render_ocr_panel_translation_body(body, panel_width, window, p, cx);
             }
             PanelView::Table => {
                 body = match self.cached_table_grid() {
                     Some(grid) => {
-                        let table = self.render_table_grid(grid, p, cx);
+                        let table = self.render_table_grid(grid, panel_width, p, cx);
                         let source = match grid.source {
                             crate::table_grid::TableSource::Lines => tr!("线条", "Lines"),
                             crate::table_grid::TableSource::Alignment => tr!("对齐", "Alignment"),
@@ -1541,7 +1799,7 @@ impl CaptureView {
                         } else {
                             ""
                         };
-                        body.child(table).child(
+                        body.child(self.table_actions(grid, window, p, cx)).child(table).child(
                             div()
                                 .mx(px(6.))
                                 .mt(px(8.))
@@ -1624,6 +1882,7 @@ impl CaptureView {
     fn render_ocr_panel_translation_body(
         &self,
         mut body: gpui::Stateful<gpui::Div>,
+        panel_width: f32,
         window: &Window,
         p: Palette,
         cx: &mut Context<Self>,
@@ -1690,7 +1949,7 @@ impl CaptureView {
         };
         if let Some(grid) = &translation.table {
             return body.child(note(tr!("单元格译文 · 行列、合并和数值保持原样；复制时保留表格格式。", "Translated cells · rows, columns, merges and numbers are preserved. Copy keeps table formatting.").into()))
-                .child(self.render_table_grid(grid, p, cx));
+                .child(self.render_table_grid(grid, panel_width, p, cx));
         }
         // 流式译文与完成结果同样逐段对照；已收到的段落先显示，末尾提示仍在翻译。
         let (text, streaming) = match &translation.state {
@@ -1712,7 +1971,9 @@ impl CaptureView {
             TranslationState::Done(text) => (text.as_str(), false),
         };
         if !streaming {
-            if let Some(preview) = self.markdown_translation_preview(text, !crate::theme::is_light(cx)) {
+            if let Some(preview) =
+                self.markdown_translation_preview(text, !crate::theme::is_light(cx))
+            {
                 return body.child(crate::markdown_view::render(preview, p));
             }
         }
@@ -1825,7 +2086,7 @@ impl CaptureView {
                 ),
             );
         if self.ocr_sensitive_available() {
-            // 底栏只有 340 DIP，入口只放图标，说明放在提示里，给复制按钮留出宽度。
+            // 停靠空间有限时给复制按钮留出宽度。
             let chip = div()
                 .id("ocr-sensitive-open")
                 .size(px(28.))
@@ -2428,6 +2689,11 @@ mod panel_click_state_tests {
     fn state() -> PanelState {
         PanelState {
             view: PanelView::Lines,
+            expanded: false,
+            resize: None,
+            custom_size: None,
+            long_text: false,
+            table_width: Default::default(),
             hover: None,
             layer: true,
             menu_open: false,
@@ -2440,6 +2706,98 @@ mod panel_click_state_tests {
             scroll: ScrollHandle::new(),
             intent_epoch: Arc::new(()),
         }
+    }
+
+    #[test]
+    fn table_panel_mixed_copy_keeps_paragraphs_and_places_each_cell_once() {
+        let sample = crate::pin_view::table_copy::tests::recognized();
+        let table = sample.copy_table().unwrap();
+        let grid = crate::table_grid::TableGrid::from_legacy(&sample, &table).unwrap();
+        let mut panel = state();
+        panel.paragraphs = vec![0..2, 2..4, 4..8, 8..9];
+        panel.paragraph_text = vec![
+            "正文".into(),
+            "表格首行".into(),
+            "表格内容".into(),
+            "注释".into(),
+        ];
+        let rows = (2..8).collect::<Vec<_>>();
+        let md = crate::table_export::markdown(&grid).unwrap();
+        assert_eq!(
+            panel.mixed_output(&grid, Some(&rows), true).unwrap(),
+            format!("正文\n\n{md}\n\n注释")
+        );
+        assert_eq!(panel.mixed_output(&grid, None, true).unwrap(), md);
+        let tsv = crate::table_export::tsv(&grid).unwrap();
+        assert_eq!(
+            panel.mixed_output(&grid, Some(&rows), false).unwrap(),
+            format!("正文\n{tsv}\n注释")
+        );
+    }
+
+    #[test]
+    #[ignore = "使用 RUSTSHOT_TABLE_IMAGE 指定截图，打印两个入口的实际 Markdown 和布局；需本机模型"]
+    fn table_panel_image_markdown() {
+        let image = crate::export::read_image(std::path::Path::new(
+            &std::env::var("RUSTSHOT_TABLE_IMAGE").unwrap(),
+        ))
+        .unwrap();
+        let owner = crate::recognition::task::CancelOwner::new();
+        let recognized = crate::ppocr::table::recognize_cancellable(
+            &image,
+            crate::ppocr::OcrProfile::Tiny,
+            &owner.token(),
+        )
+        .unwrap();
+        let (source, table) = recognized.into_parts();
+        let text = SelectionText::from_recognized(&source);
+        let layout = source.copy_layout();
+        let ordinary = crate::pin_view::table_copy::inline_candidate(&source);
+        for (name, candidate) in [
+            ("ocr", ordinary),
+            ("table", table.grid.map(|grid| (grid, table.region))),
+        ] {
+            let Some((grid, region)) = candidate else {
+                println!("{name}: no table");
+                continue;
+            };
+            let panel = PanelState::new(&text, &layout, region.as_deref());
+            let md = panel.mixed_output(&grid, region.as_deref(), true).unwrap();
+            let narrow = table_preview::layout(&grid, 316.);
+            println!(
+                "PANEL {}",
+                serde_json::json!({
+                    "entry":name, "rows":grid.rows(), "columns":grid.columns(),
+                    "range":region, "source":format!("{:?}",grid.source),
+                    "markdown":md, "column_edges":narrow.columns, "row_edges":narrow.rows,
+                    "tsv":crate::table_export::tsv(&grid).unwrap()
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn ocr_panel_expansion_preserves_the_manual_size_across_views() {
+        let mut panel = state();
+        let manual = ocr_panel::PanelSize {
+            width: 550.,
+            height: 640.,
+        };
+        panel.custom_size = Some(manual);
+        let (before, _) = panel.click_state();
+        panel.set_expanded(true);
+        assert!(!Arc::ptr_eq(&before, &panel.click_state().0));
+        for view in [
+            PanelView::Paragraphs,
+            PanelView::Translation,
+            PanelView::Table,
+            PanelView::Lines,
+        ] {
+            panel.set_view(view);
+            assert!(panel.expanded);
+        }
+        panel.set_expanded(false);
+        assert_eq!(panel.custom_size, Some(manual));
     }
 
     #[test]

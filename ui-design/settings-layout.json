@@ -14,10 +14,12 @@
       { "title": ["窗口背景图", "Background image"], "hint": ["图片、混合比例、毛玻璃", "Image, blend, blur"], "keys": ["WindowBackgroundImagePath", "WindowBackgroundBlend", "WindowBackgroundFrostedGlass"] }
     ],
     "trigger": [
-      { "title": ["全局快捷键", "Global shortcuts"], "anchor": "keyboard", "keys": ["HotkeyClipToggle", "HotkeyQuickPaste", "HotkeyFavorToggle", "HotkeySuperMenu"] },
+      { "title": ["截图与录屏", "Capture & recording"], "anchor": "capture", "keys": ["HotkeyCapture", "HotkeyCaptureOcr", "HotkeyCaptureRecord"], "flows": ["copy-save", "quick-save", "copy"] },
+      { "title": ["贴图与图库", "Pins & library"], "anchor": "capture", "keys": ["HotkeyCapturePin", "HotkeyCapturePins", "HotkeyCaptureHistory"], "flows": ["pin", "copy-pin"] },
+      { "title": ["剪贴板与菜单", "Clipboard & menus"], "anchor": "keyboard", "keys": ["HotkeyClipToggle", "HotkeyQuickPaste", "HotkeyFavorToggle", "HotkeySuperMenu"] },
       { "title": ["系统快捷键", "Windows shortcut"], "anchor": "keyboard", "keys": ["UseWinVShortcut"] },
-      { "title": ["截图与录屏", "Capture & recording"], "anchor": "capture", "keys": ["HotkeyCapture", "HotkeyCaptureFullscreen", "HotkeyCaptureAllScreens", "HotkeyCaptureRecord", "HotkeyCaptureOcr"] },
-      { "title": ["贴图与历史", "Pins & history"], "anchor": "capture", "keys": ["HotkeyCapturePin", "HotkeyCapturePins", "HotkeyCaptureHistory"] },
+      { "title": ["识别与翻译", "Recognition & translation"], "anchor": "capture", "keys": [], "flows": ["table-copy", "translate-pin", "qr-copy", "qr-open"] },
+      { "title": ["更多截图方式", "More capture options"], "anchor": "capture", "keys": ["HotkeyCaptureFullscreen", "HotkeyCaptureAllScreens"], "flows": ["last-copy", "window-save", "screen-save"] },
       { "title": ["便捷粘贴", "Quick paste"], "anchor": "gestures", "keys": ["MouseWheelTrigger"] },
       { "title": ["超级菜单", "Super menu"], "anchor": "gestures", "keys": ["TopEdgeDock", "TopEdgeDockDelay"] },
       { "title": ["文本指令", "Text triggers"], "anchor": "gestures", "keys": ["EnableVvTabTextInstruction"] },
@@ -61,6 +63,7 @@
     ],
     "menu_file": [
       { "title": ["目录与打开方式", "Folders & opening"], "keys": ["Files", "PreferInternalBrowser", "ExpandOpenedFolder"] },
+      { "title": ["菜单入口", "Menu items"], "keys": ["ShowRecentFiles", "ShowAddClipboardPath"] },
       { "title": ["排序与显示", "Sort & display"], "keys": ["FileSortType", "ShowType", "SplitDirAndFile", "ShowExtension"] },
       { "title": ["文件筛选", "File filters"], "hint": ["隐藏文件、文件名匹配", "Hidden files, name pattern"], "keys": ["ShowHiddenFiles", "FileSearchParttern"] }
     ]
@@ -94,7 +97,7 @@
     "HotkeyCaptureFullscreen": {"aliases": "全屏 截屏 快捷键 热键 raishot capture screenshot hotkey shortcut"},
     "HotkeyCaptureAllScreens": {"aliases": "多屏 截屏 快捷键 热键 raishot capture screenshot hotkey shortcut"},
     "HotkeyCaptureRecord": {"aliases": "录屏 视频 快捷键 热键 raishot record hotkey shortcut"},
-    "HotkeyCaptureOcr": {"aliases": "OCR 提取文字 识屏 快捷键 热键 raishot hotkey shortcut"},
+    "HotkeyCaptureOcr": {"aliases": "OCR 截图识别复制 截图复制文字 框选识别并复制文字 提取文字 识屏 快捷键 热键 raishot hotkey shortcut"},
     "HotkeyCapturePin": {"aliases": "贴图 快捷键 热键 raishot pin hotkey shortcut"},
     "HotkeyCapturePins": {"aliases": "贴图 工作区 快捷键 热键 raishot pins hotkey shortcut"},
     "HotkeyCaptureHistory": {"aliases": "截图记录 快捷键 热键 raishot history hotkey shortcut"},
@@ -107,6 +110,8 @@
     "AutoScrollToTopIdleSeconds": {"label": ["闲置多久后回到顶部（秒）", "Scroll to top after (s)"]},
     "ListLimit": {"label": ["显示的非置顶条数", "Unpinned items to show"]},
     "BurstGapSeconds": {"label": ["相邻复制的最大间隔（秒）", "Max gap between copies (s)"]},
-    "ExpandOpenedFolder": {"label": ["展开已打开的文件夹", "Expand open folders"]}
+    "ExpandOpenedFolder": {"label": ["展开已打开的文件夹", "Expand open folders"]},
+    "ShowRecentFiles": {"aliases": "最近文件 隐藏最近文件 recent files"},
+    "ShowAddClipboardPath": {"aliases": "剪贴板路径 粘贴路径 隐藏粘贴路径 clipboard path paste path"}
   }
 }

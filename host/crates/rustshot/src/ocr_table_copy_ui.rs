@@ -1,6 +1,34 @@
 //! 表格 UI 的单次识别缓存；只持原文、来源键与 TSV，不拥有窗口或剪贴板。
 use crate::recognition::RecognizedText;
 
+pub(crate) type InlineTable = (crate::table_grid::TableGrid, Option<Vec<usize>>);
+
+/// 普通 OCR 只在后台读取已有文字框。独立的两列列表、双栏正文和零散缩进仍按原文处理。
+pub(crate) fn inline_candidate(recognized: &RecognizedText) -> Option<InlineTable> {
+    if recognized.lines.len() < 3 {
+        return None;
+    }
+    let (grid, region) = crate::table_layout::recognize_candidate(recognized, None)?;
+    let required = if region.is_some() { 2 } else { 3 };
+    if grid.rows() < 3 || grid.columns() < required {
+        return None;
+    }
+    let mut populated = vec![0usize; grid.rows()];
+    let mut long = 0usize;
+    for cell in &grid.cells {
+        if cell.colspan == 1 && !cell.text.trim().is_empty() {
+            populated[cell.row] += 1;
+            long += usize::from(cell.text.chars().take(24).count() == 24);
+        }
+    }
+    if populated.iter().filter(|&&count| count >= required).count() < 2
+        || long * 2 >= populated.iter().sum::<usize>()
+    {
+        return None;
+    }
+    Some((grid, region))
+}
+
 pub(crate) struct TableCopy<K> {
     source: K,
     generation: u64,
@@ -67,11 +95,17 @@ impl<K: PartialEq> TableCopy<K> {
         generation: u64,
         detected: Option<&crate::table_lines::DetectedLines>,
     ) -> Self {
-        if let Some(grid) = crate::table_layout::recognize_detected(recognized, detected) {
-            return Self::from_grid(recognized, source, generation, Some(grid));
-        }
-        let region = crate::table_layout::recognize_region(recognized, detected);
-        let (grid, lines) = region.map_or((None, None), |(grid, lines)| (Some(grid), Some(lines)));
+        let region = crate::table_layout::recognize_candidate(recognized, detected);
+        Self::from_candidate(recognized, source, generation, region)
+    }
+
+    pub(crate) fn from_candidate(
+        recognized: &RecognizedText,
+        source: K,
+        generation: u64,
+        region: Option<InlineTable>,
+    ) -> Self {
+        let (grid, lines) = region.map_or((None, None), |(grid, lines)| (Some(grid), lines));
         let mut cache = Self::from_grid(recognized, source, generation, grid);
         if cache.grid.is_some() {
             cache.region = lines;

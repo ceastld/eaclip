@@ -13,6 +13,7 @@ pub(super) enum PanelIntent {
     Menu(bool),
     FilterMenu(bool),
     Layer(bool),
+    Expand(bool),
     /// 译文页是否显示原文（持久化）。
     ShowSource(bool),
     Retry,
@@ -342,6 +343,12 @@ impl CaptureView {
                         PanelIntent::Layer(visible) => {
                             if let Some(overlay) = &mut view.ocr_overlay {
                                 overlay.panel.set_layer(visible);
+                            }
+                            cx.notify();
+                        }
+                        PanelIntent::Expand(expanded) => {
+                            if let Some(overlay) = &mut view.ocr_overlay {
+                                overlay.panel.set_expanded(expanded);
                             }
                             cx.notify();
                         }

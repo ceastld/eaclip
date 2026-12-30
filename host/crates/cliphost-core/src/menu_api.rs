@@ -10,6 +10,7 @@ use crate::extra_settings::{FileMenuSettings, MenuGlobalSettings, UserIcon};
 use crate::favor_menu::{FavorMenuConfigItem, FavorMenuData, MenuTargetWindow};
 use crate::file_menu::{CustomEntry, FileMenuPaths};
 use crate::file_menu_extract;
+use crate::i18n::tr;
 use crate::model::{ClipKind, FavorRecord};
 use crate::window_menu::{self, WindowEntry, WindowInfo};
 
@@ -33,7 +34,7 @@ pub enum LazyKind {
     WindowGroup { hwnds: Vec<i64> },
     FavorAdder,
     OpenBrowserTabs,
-    BrowserTabItems { tabs: Vec<crate::browser::BrowserTab>, parent: Value, error: Option<String> },
+    BrowserTabItems { source: String, tabs: Vec<crate::browser::BrowserTab>, parent: Value, error: Option<String> },
     ContextFile { path: String },
     ContextWindow { hwnd: i64 },
     ContextOpened,
@@ -174,6 +175,8 @@ pub(crate) struct MenuNodesLoad {
 }
 
 enum MenuNodesMaterialization {
+    WindowOps { hwnd: i64 },
+    WindowGroup { hwnds: Vec<i64>, skip_hwnd: isize, grouping: bool },
     Lazy { lazy: LazyKind, bits: LazySessionBits },
     NativeContext {
         role: Option<String>, payload: Value, custom_paths: Vec<String>,
@@ -190,6 +193,9 @@ pub(crate) struct MenuNodesResult {
 impl MenuNodesLoad {
     pub(crate) fn materialize(self) -> MenuNodesResult {
         let (built, extra) = match &self.materialization {
+            MenuNodesMaterialization::WindowOps { hwnd } => window_ops(*hwnd, window_menu::inspect(*hwnd)),
+            MenuNodesMaterialization::WindowGroup { hwnds, skip_hwnd, grouping } =>
+                (window_group_items(hwnds, *skip_hwnd, *grouping), HashMap::new()),
             MenuNodesMaterialization::Lazy { lazy, bits } => materialize_lazy(lazy, bits),
             MenuNodesMaterialization::NativeContext { role, payload, custom_paths, target_hwnd, clipboard_path } =>
                 context_for(role.as_deref(), payload, custom_paths, *target_hwnd, clipboard_path.as_deref()),
@@ -224,6 +230,14 @@ pub struct MenuBuildContext {
     pub favor_menu: FavorMenuData,
     pub target: MenuTargetWindow,
     pub user_icon: UserIcon,
+}
+
+impl MenuBuildContext {
+    // A supplied snapshot can also come from a nested file menu. Keep hidden
+    // clipboard paths out of the session, including both context-menu routes.
+    fn add_clipboard_path(&self) -> Option<&str> {
+        self.clipboard_path.as_deref().filter(|p| self.file_cfg.show_add_clipboard_path && !p.is_empty())
+    }
 }
 
 impl Default for MenuBuildContext {
@@ -327,7 +341,7 @@ impl MenuRegistry {
                 reopen_undo: ctx.reopen_undo.clone(),
                 custom_paths: ctx.file_menu.paths(),
                 extra_files: ctx.extra_files.clone(),
-                clipboard_path: ctx.clipboard_path.clone(),
+                clipboard_path: ctx.add_clipboard_path().map(str::to_owned),
                 text_actions: ctx.text_actions.clone(),
                 bookmarks: ctx.bookmarks.clone(),
                 skip_hwnd: ctx.skip_hwnd,
@@ -442,17 +456,21 @@ impl MenuRegistry {
         let reset = cursor.map(str::trim).filter(|c| !c.is_empty()).is_none();
         let materialization = match kind {
             CollectionKind::Children => {
-                let lazy = match &node.lazy {
-                    Some(lazy @ (LazyKind::FileDir { .. } | LazyKind::ThisPc | LazyKind::RecentFiles
-                        | LazyKind::ClipFiles { .. }
-                        | LazyKind::WindowOps { .. } | LazyKind::WindowGroup { .. }
-                        | LazyKind::ContextWindow { .. })) => lazy.clone(),
-                    _ => return Ok(None),
-                };
                 if !reset && !node.child_ids.is_empty() {
                     return Ok(None);
                 }
-                MenuNodesMaterialization::Lazy { lazy, bits: LazySessionBits::from_node(session, node) }
+                // Window hovers need fresh HWND queries, but no copy of the
+                // session's text actions, bookmarks or file settings under lock.
+                match &node.lazy {
+                    Some(LazyKind::WindowOps { hwnd }) => MenuNodesMaterialization::WindowOps { hwnd: *hwnd },
+                    Some(LazyKind::WindowGroup { hwnds }) => MenuNodesMaterialization::WindowGroup {
+                        hwnds: hwnds.clone(), skip_hwnd: session.skip_hwnd, grouping: session.menu_cfg.grouping,
+                    },
+                    Some(lazy @ (LazyKind::FileDir { .. } | LazyKind::ThisPc | LazyKind::RecentFiles
+                        | LazyKind::ClipFiles { .. } | LazyKind::ContextWindow { .. })) =>
+                        MenuNodesMaterialization::Lazy { lazy: lazy.clone(), bits: LazySessionBits::from_node(session, node) },
+                    _ => return Ok(None),
+                }
             }
             CollectionKind::ContextMenu => {
                 let window_context = matches!(node.role.as_deref(), Some("window" | "window-group"));
@@ -471,13 +489,18 @@ impl MenuRegistry {
                 }
             }
         };
+        let generation = self.next_node_generation(session_id, node_id, kind)?;
+        Ok(Some(MenuNodesLoad {
+            session_id: session_id.into(), node_id: node_id.into(),
+            kind, generation, reset, materialization,
+        }))
+    }
+
+    fn next_node_generation(&mut self, session_id: &str, node_id: &str, kind: CollectionKind) -> Result<u64, String> {
         let generation = self.node_load_generations
             .entry((session_id.into(), node_id.into(), kind)).or_default();
         *generation = generation.checked_add(1).ok_or("Menu load generation exhausted")?;
-        Ok(Some(MenuNodesLoad {
-            session_id: session_id.into(), node_id: node_id.into(),
-            kind, generation: *generation, reset, materialization,
-        }))
+        Ok(*generation)
     }
 
     pub(crate) fn commit_nodes(&mut self, result: MenuNodesResult) -> Result<Value, String> {
@@ -523,6 +546,24 @@ impl MenuRegistry {
         let (lazy, session_copy) = {
             let session = self.sessions.get(session_id).ok_or_else(|| "Session not found".to_string())?;
             let node = session.nodes.get(node_id).ok_or_else(|| "Node not found".to_string())?;
+            // Static favorites already have registered child IDs. Hovering them
+            // should not clone the whole bookmark tree and file menu settings.
+            if node.lazy.is_none() {
+                return Ok(());
+            }
+            // Continuations use the rows already committed by the native query.
+            if !reset && !node.child_ids.is_empty()
+                && matches!(node.lazy, Some(LazyKind::WindowOps { .. } | LazyKind::WindowGroup { .. }))
+            {
+                return Ok(());
+            }
+            // Keep one tab-list parent and one set of command IDs until set_browser_tabs
+            // invalidates them. Paging never needs to clone the full URL snapshot.
+            if !node.child_ids.is_empty() && matches!(&node.lazy,
+                Some(LazyKind::FavorAdder | LazyKind::OpenBrowserTabs | LazyKind::BrowserTabItems { .. }))
+            {
+                return Ok(());
+            }
             (
                 node.lazy.clone(),
                 LazySessionBits::from_node(session, node),
@@ -598,12 +639,44 @@ impl MenuRegistry {
         Ok(())
     }
 
-    pub(crate) fn set_browser_tabs(&mut self, session_id: &str, node_id: &str,
-        result: Result<Vec<crate::browser::BrowserTab>, String>) -> Result<(), String> {
+    pub(crate) fn begin_browser_tabs(&mut self, session_id: &str, node_id: &str) -> Result<Option<u64>, String> {
+        let session = self.sessions.get(session_id).ok_or("Session not found")?;
+        let node = session.nodes.get(node_id).ok_or("Node not found")?;
+        if !matches!(&node.lazy, Some(LazyKind::OpenBrowserTabs | LazyKind::BrowserTabItems { .. })) {
+            return Ok(None);
+        }
+        self.next_node_generation(session_id, node_id, CollectionKind::Children).map(Some)
+    }
+
+    // Keep the source with the snapshot, never in a client-provided node payload.
+    pub(crate) fn browser_tab_matches(&self, session_id: &str, id: &str, current: &str) -> bool {
+        self.sessions.get(session_id).is_some_and(|session| session.nodes.contains_key(id)
+            && session.nodes.values().any(|node| {
+                matches!(&node.lazy, Some(LazyKind::BrowserTabItems { source, .. }) if source == current)
+                    && node.child_ids.iter().any(|child| child == id)
+            }))
+    }
+
+    pub(crate) fn set_browser_tabs(&mut self, session_id: &str, node_id: &str, generation: u64,
+        result: Result<(String, Vec<crate::browser::BrowserTab>), String>) -> Result<(), String> {
         let session = self.sessions.get_mut(session_id).ok_or("Session not found")?;
         let node = session.nodes.get_mut(node_id).ok_or("Node not found")?;
-        let (tabs, error) = match result { Ok(tabs) => (tabs, None), Err(error) => (Vec::new(), Some(error)) };
-        node.lazy = Some(LazyKind::BrowserTabItems { tabs, parent: favor_parent_payload(&node.payload), error });
+        let key = (session_id.into(), node_id.into(), CollectionKind::Children);
+        if self.node_load_generations.get(&key) != Some(&generation)
+            || !matches!(&node.lazy, Some(LazyKind::OpenBrowserTabs | LazyKind::BrowserTabItems { .. }))
+        {
+            return Err("Node load superseded".into());
+        }
+        let (source, tabs, error) = match result {
+            Ok((source, tabs)) => (source, tabs, None),
+            Err(error) => (String::new(), Vec::new(), Some(error)),
+        };
+        node.lazy = Some(LazyKind::BrowserTabItems { source, tabs, parent: favor_parent_payload(&node.payload), error });
+        // Tab commands contain URLs. Retire all pages of the old snapshot, including stale click targets.
+        node.served = 0;
+        for id in std::mem::take(&mut node.child_ids) {
+            session.nodes.remove(&id);
+        }
         Ok(())
     }
 
@@ -980,6 +1053,11 @@ fn shell_location_node(path: &str, role: &str, payload: Value) -> MenuItemNode {
 /// C# `OpenedFolderMenuItemWrapper : FileMenuItemWrapper` — ExtraFileName title,
 /// HasSubEntries expand, HostPayload path + HWND so invoke can `WinProperty.Show`.
 fn opened_node(folder: &OpenedFolder, cfg: &FileMenuSettings) -> MenuItemNode {
+    // A manager's top-level window cannot identify an individual pane or tab.
+    // A path-only entry must never dispatch as the "opened-folder" root.
+    if folder.hwnd == 0 && !folder.path.is_empty() {
+        return file_node(&folder.path, cfg);
+    }
     let path = if folder.path.is_empty() {
         folder.title.clone()
     } else {
@@ -1088,7 +1166,7 @@ pub fn file_root(ctx: &MenuBuildContext) -> (Vec<MenuItemNode>, HashMap<String, 
     // the root keeps only locations and maintenance entries.
     items.push(file_add_dir_node());
     items.push(file_add_opened_root_node());
-    if let Some(path) = ctx.clipboard_path.as_deref().filter(|p| !p.is_empty()) {
+    if let Some(path) = ctx.add_clipboard_path() {
         items.push(file_add_clipboard_node(path));
     }
     items.push(separator());
@@ -1132,15 +1210,18 @@ pub fn file_root(ctx: &MenuBuildContext) -> (Vec<MenuItemNode>, HashMap<String, 
         items.push(separator());
     }
 
-    for drive in file_menu_extract::list_drives() {
-        items.push(file_node(&drive, &ctx.file_cfg));
+    let drives = file_menu_extract::list_drives();
+    for drive in &drives {
+        items.push(file_node(drive, &ctx.file_cfg));
     }
-    if !file_menu_extract::list_drives().is_empty() {
+    if !drives.is_empty() {
         items.push(separator());
     }
 
-    items.push(recent_files_root_node());
-    items.push(separator());
+    if ctx.file_cfg.show_recent_files {
+        items.push(recent_files_root_node());
+        items.push(separator());
+    }
     items.push(setting_item("menu_file"));
     (items, HashMap::new(), String::new())
 }
@@ -1179,21 +1260,35 @@ pub fn favor_root(ctx: &MenuBuildContext) -> (Vec<MenuItemNode>, HashMap<String,
         .first()
         .and_then(|cfg| cfg.resolve_favor(&ctx.favors))
         .or_else(|| ctx.favor_menu.default_favorite(&ctx.favors));
+    // A rule may point to a single command. Use its enclosing folder for
+    // additions, never the command itself as a parent.
+    let destination = root.and_then(|item| {
+        if item.is_folder {
+            Some(item)
+        } else {
+            ctx.favors.iter().find(|f| f.is_folder && Some(&f.id) == item.parent_id.as_ref())
+                .or_else(|| crate::favor_menu::first_favorites(&ctx.favors))
+        }
+    });
 
     if ctx.target.is_save_as() {
         items.push(opened_folder_root_node(&ctx.opened, &ctx.reopen_paths));
-        items.push(recent_files_root_node());
+        if ctx.file_cfg.show_recent_files {
+            items.push(recent_files_root_node());
+        }
     } else {
         if ctx.menu_cfg.show_adder_menu_item {
-            let mut adder = folder_lazy(
-                "添加选中",
-                "favor-add",
-                json!({"parentId": root.map(|item| &item.id)}),
-                "fa:Light_PlusCircle",
-                LazyKind::FavorAdder,
+            let mut adder = favor_adder(
+                json!({"parentId": destination.map(|item| &item.id)}),
+                destination,
             );
-            adder.description = "剪贴板或已打开的页面".into();
-            adder.has_context_menu = true;
+            if let Some(chooser) = selection_destinations(ctx, &mut extra) {
+                let mut commands = favor_adder_commands(&adder.payload);
+                commands.insert(1, chooser);
+                adder.child_ids = commands.iter().map(|node| node.id.clone()).collect();
+                extra.extend(commands.into_iter().map(|node| (node.id.clone(), node)));
+                adder.lazy = None;
+            }
             items.push(adder);
         }
         if ctx.menu_cfg.show_window_menu_item {
@@ -1218,7 +1313,7 @@ pub fn favor_root(ctx: &MenuBuildContext) -> (Vec<MenuItemNode>, HashMap<String,
         items.push(bookmark_session_root(ctx.bookmarks.as_ref(), ctx.bookmark_error));
     }
 
-    if let Some(root) = root {
+    if let Some(root) = destination {
         if matched.len() > 1 {
             for cfg in &matched {
                 let Some(item) = cfg.resolve_favor(&ctx.favors) else {
@@ -1233,6 +1328,12 @@ pub fn favor_root(ctx: &MenuBuildContext) -> (Vec<MenuItemNode>, HashMap<String,
             extra.extend(more);
             items.extend(children);
         }
+    } else if !ctx.favors.is_empty() {
+        // With no folder the adder saves at the top level. Keep those items
+        // reachable on the next opening, including the first ever save.
+        let (children, more) = build_favor_level(&ctx.favors, None, ctx);
+        extra.extend(more);
+        items.extend(children);
     }
 
     if ctx.menu_cfg.show_setting_item {
@@ -1694,17 +1795,11 @@ fn favor_action_template_node(item: &FavorRecord, ctx: &MenuBuildContext) -> Opt
         }
         Some(crate::quicker_action::MenuActionTemplate::Text) => Some(text_menu_root_folder_node(item)),
         Some(crate::quicker_action::MenuActionTemplate::Adder) => {
-            let parent = item.parent_id.clone().unwrap_or_default();
-            let mut node = folder_lazy(
-                "添加选中",
-                "favor-add",
+            let parent = item.parent_id.as_deref().unwrap_or_default();
+            Some(favor_adder(
                 json!({ "favorId": parent }),
-                "fa:Light_PlusCircle",
-                LazyKind::FavorAdder,
-            );
-            node.description = "剪贴板或已打开的页面".into();
-            node.has_context_menu = true;
-            Some(node)
+                ctx.favors.iter().find(|folder| folder.id == parent && folder.is_folder),
+            ))
         }
         None => None,
     }
@@ -1956,55 +2051,9 @@ fn materialize_lazy(lazy: &LazyKind, bits: &LazySessionBits) -> (Vec<MenuItemNod
         LazyKind::ReopenFolders => (reopen_menu_items(reopen_paths, &bits.reopen_recorded_at, bits.reopen_undo.as_ref()), HashMap::new()),
         LazyKind::AddOpenedFolders => (add_opened_folder_nodes(opened, custom_paths), HashMap::new()),
         LazyKind::WindowOps { hwnd } => window_ops(*hwnd, window_menu::inspect(*hwnd)),
-        LazyKind::WindowGroup { hwnds } => {
-            if hwnds.is_empty() {
-                let listed = window_menu::list_windows(bits.skip_hwnd, bits.menu_cfg.grouping);
-                (
-                    listed
-                        .into_iter()
-                        .map(|e| match e {
-                            WindowEntry::Single(info) => window_node(&info),
-                            WindowEntry::Group(wins) => window_group_node(&wins),
-                        })
-                        .collect(),
-                    HashMap::new(),
-                )
-            } else {
-                (
-                    hwnds
-                        .iter()
-                        .filter_map(|h| window_menu::inspect(*h).map(|info| window_node(&info)))
-                        .collect(),
-                    HashMap::new(),
-                )
-            }
-        }
-        LazyKind::FavorAdder => {
-            let parent = favor_parent_payload(&bits.node_payload);
-            let mut clipboard = command_icon(
-                "从剪贴板添加",
-                "favor-add-clipboard",
-                parent.clone(),
-                "fa:Light_Clipboard",
-            );
-            clipboard.description = "聚焦上一窗口并 Ctrl+C".into();
-            let mut open_tabs = folder_lazy(
-                "从打开的页面添加…",
-                "favor-add-open-tabs",
-                parent.clone(),
-                "fa:Light_Globe",
-                LazyKind::OpenBrowserTabs,
-            );
-            open_tabs.description = "需 Quicker 浏览器扩展在线".into();
-            (
-                vec![
-                    clipboard,
-                    command_icon("添加当前网址", "favor-add-link", parent, "fa:Light_Link"),
-                    open_tabs,
-                ],
-                HashMap::new(),
-            )
-        }
+        LazyKind::WindowGroup { hwnds } =>
+            (window_group_items(hwnds, bits.skip_hwnd, bits.menu_cfg.grouping), HashMap::new()),
+        LazyKind::FavorAdder => (favor_adder_commands(&bits.node_payload), HashMap::new()),
         LazyKind::BrowserTabItems { tabs, parent, .. } if !tabs.is_empty() => {
             let items = tabs.iter().map(|tab| {
                 let mut payload = parent.clone();
@@ -2019,8 +2068,6 @@ fn materialize_lazy(lazy: &LazyKind, bits: &LazySessionBits) -> (Vec<MenuItemNod
             (items, HashMap::new())
         }
         LazyKind::OpenBrowserTabs | LazyKind::BrowserTabItems { .. } => {
-            // C# FavorAdderMenuItemWrapper.GetOpenTabMenuItems uses Quicker ChromeControl.
-            // Without the plugin the empty-state node matches the catch path.
             let mut empty = command_icon(
                 "（无可用标签）",
                 "favor-add-open-tabs-empty",
@@ -2029,7 +2076,14 @@ fn materialize_lazy(lazy: &LazyKind, bits: &LazySessionBits) -> (Vec<MenuItemNod
             );
             empty.description = match lazy {
                 LazyKind::BrowserTabItems { error: Some(error), .. } => error.clone(),
-                _ => "确认 Quicker 插件与浏览器扩展已连接".into(),
+                LazyKind::BrowserTabItems { .. } => crate::i18n::tr(
+                    "所选浏览器的普通窗口中没有可收藏的 HTTP 或 HTTPS 页面。",
+                    "No HTTP or HTTPS pages to save in regular windows of the selected browser.",
+                ).into(),
+                _ => crate::i18n::tr(
+                    "请连接 Reflex Browser 浏览器扩展，并在书签设置中选择来源。",
+                    "Connect Reflex Browser and choose a source in bookmark settings.",
+                ).into(),
             };
             empty.payload = json!({"message": empty.description});
             (vec![empty], HashMap::new())
@@ -2046,6 +2100,20 @@ fn materialize_lazy(lazy: &LazyKind, bits: &LazySessionBits) -> (Vec<MenuItemNod
             let (items, extra, _) = text_root(&bits.text_actions);
             (items, extra)
         }
+    }
+}
+
+fn window_group_items(hwnds: &[i64], skip_hwnd: isize, grouping: bool) -> Vec<MenuItemNode> {
+    if hwnds.is_empty() {
+        window_menu::list_windows(skip_hwnd, grouping)
+            .into_iter()
+            .map(|entry| match entry {
+                WindowEntry::Single(info) => window_node(&info),
+                WindowEntry::Group(wins) => window_group_node(&wins),
+            })
+            .collect()
+    } else {
+        hwnds.iter().filter_map(|h| window_menu::inspect(*h).map(|info| window_node(&info))).collect()
     }
 }
 
@@ -2295,6 +2363,89 @@ fn file_context_with_types(
     (items, extra)
 }
 
+fn favor_adder(payload: Value, destination: Option<&FavorRecord>) -> MenuItemNode {
+    let mut node = folder_lazy(
+        tr("收藏选中内容", "Save selection"),
+        "favor-add",
+        payload,
+        "fa:Light_PlusCircle",
+        LazyKind::FavorAdder,
+    );
+    node.invoke_mode = "InvokeAndExpand".into();
+    node.keep_open_on_invoke = false;
+    node.has_context_menu = true;
+    let title = destination.map(FavorRecord::visual_title)
+        .unwrap_or_else(|| tr("总目录", "Top level").into());
+    node.description = if crate::i18n::is_english() {
+        format!("Click to save the selection to “{title}”. Expand for the clipboard or a page.")
+    } else {
+        format!("单击将原窗口的选中内容保存到「{title}」。展开可选择剪贴板或网页。")
+    };
+    node.visual = Some(json!({ "favoriteDestination": title }));
+    node
+}
+
+fn favor_selection_command(parent: Value) -> MenuItemNode {
+    let mut node = command_icon(tr("收藏选中内容", "Save selection"), "favor-add", parent, "fa:Light_PlusCircle");
+    node.description = tr("复制并收藏原窗口中选中的内容。", "Copy and save the selection in the original window.").into();
+    node
+}
+
+fn favor_adder_commands(payload: &Value) -> Vec<MenuItemNode> {
+    let parent = favor_parent_payload(payload);
+    vec![
+        favor_selection_command(parent.clone()),
+        favor_clipboard_command(parent.clone()),
+        command_icon("添加当前网址", "favor-add-link", parent.clone(), "fa:Light_Link"),
+        open_browser_tabs_node(parent),
+    ]
+}
+
+/// Include folders outside the active menu root. Reuse the favorites graph's
+/// ordering, shared branches and cycle handling, excluding all executable leaves.
+fn selection_destinations(
+    ctx: &MenuBuildContext, extra: &mut HashMap<String, MenuItemNode>,
+) -> Option<MenuItemNode> {
+    let folders = ctx.favors.iter().filter(|item| item.is_folder);
+    if folders.clone().nth(1).is_none() {
+        return None;
+    }
+    let folders: Vec<_> = folders.cloned().collect();
+    let (roots, descendants) = build_favor_level(&folders, None, ctx);
+    if roots.is_empty() {
+        return None;
+    }
+    let mut chooser = command_icon(
+        tr("选择收藏夹…", "Choose folder…"), "favor-destinations", json!({}), "fa:Light_Folder",
+    );
+    chooser.kind = "Folder".into();
+    chooser.has_children = true;
+    chooser.invoke_mode = "Expand".into();
+    chooser.description = tr("单击收藏夹，把原窗口的选中内容保存到里面。", "Click a folder to save the selection there.").into();
+    chooser.child_ids = roots.iter().map(|node| node.id.clone()).collect();
+    for mut folder in roots.into_iter().chain(descendants.into_values()) {
+        folder.role = Some("favor-add".into());
+        folder.payload = favor_parent_payload(&folder.payload);
+        folder.has_context_menu = false;
+        folder.keep_open_on_invoke = false;
+        folder.description = chooser.description.clone();
+        if folder.has_children {
+            folder.invoke_mode = "InvokeAndExpand".into();
+        } else {
+            folder.kind = "Command".into();
+            folder.invoke_mode = "Invoke".into();
+        }
+        extra.insert(folder.id.clone(), folder);
+    }
+    Some(chooser)
+}
+
+fn favor_clipboard_command(parent: Value) -> MenuItemNode {
+    let mut node = command_icon(tr("从剪贴板添加", "Save from clipboard"), "favor-add-clipboard", parent, "fa:Light_Clipboard");
+    node.description = tr("直接收藏剪贴板中已有的内容。", "Save the current clipboard contents.").into();
+    node
+}
+
 fn favor_parent_payload(payload: &Value) -> Value {
     let id = payload
         .get("parentId")
@@ -2302,6 +2453,21 @@ fn favor_parent_payload(payload: &Value) -> Value {
         .cloned()
         .unwrap_or(Value::Null);
     json!({ "parentId": id.clone(), "favorId": id })
+}
+
+fn open_browser_tabs_node(parent: Value) -> MenuItemNode {
+    let mut node = folder_lazy(
+        "从打开的页面添加…",
+        "favor-add-open-tabs",
+        parent,
+        "fa:Light_Globe",
+        LazyKind::OpenBrowserTabs,
+    );
+    node.description = crate::i18n::tr(
+        "沿用书签来源，通过 Reflex Browser 列出普通窗口中的网页。",
+        "List pages in regular windows using the selected Reflex Browser bookmark source.",
+    ).into();
+    node
 }
 
 /// Super Menu `FavorMenuItemWrapper.GetAdderMenu` (folder context) plus optional
@@ -2312,20 +2478,14 @@ fn favor_adder_context(
     include_setting: bool,
 ) -> (Vec<MenuItemNode>, HashMap<String, MenuItemNode>) {
     let p = favor_parent_payload(payload);
-    let mut open_tabs = folder_lazy(
-        "从打开的页面添加…",
-        "favor-add-open-tabs",
-        p.clone(),
-        "fa:Light_Globe",
-        LazyKind::OpenBrowserTabs,
-    );
-    open_tabs.description = "需 Quicker 浏览器扩展在线".into();
     let mut items = vec![
+        favor_selection_command(p.clone()),
+        favor_clipboard_command(p.clone()),
         command("添加收藏夹", "favor-add-folder", p.clone()),
         command_icon("添加文件夹", "favor-add-dirs", p.clone(), "fa:Light_Folder"),
         command_icon("添加文件", "favor-add-files", p.clone(), "fa:Light_File"),
         command("添加当前网址", "favor-add-link", p.clone()),
-        open_tabs,
+        open_browser_tabs_node(p.clone()),
     ];
     if include_delete {
         items.push(command("删除", "favor-delete", p.clone()));
@@ -3040,6 +3200,40 @@ mod tests {
     }
 
     #[test]
+    fn file_menu_entry_switches_are_independent_in_nested_and_context_menus() {
+        let dir = tempdir().unwrap();
+        for recent in [true, false] {
+            for paste in [true, false] {
+                let mut ctx = MenuBuildContext::default();
+                ctx.menu_cfg.quick_load_submenu = true;
+                ctx.file_cfg.show_recent_files = recent;
+                ctx.file_cfg.show_add_clipboard_path = paste;
+                ctx.clipboard_path = Some(dir.path().to_string_lossy().into_owned());
+                ctx.target.class_name = crate::favor_menu::SAVE_AS_CLASS.into();
+                let (favorites, _, _) = favor_root(&ctx);
+                assert_eq!(favorites.iter().any(|n| n.role.as_deref() == Some("recent-files")), recent);
+                assert!(favorites.iter().any(|n| n.role.as_deref() == Some("opened-folder")));
+
+                let mut registry = MenuRegistry::default();
+                let mut root = folder_lazy("文件", "file", json!({"root": true}), "", LazyKind::FileMenuRoot);
+                root.has_context_menu = true;
+                let id = root.id.clone();
+                let created = registry.create_fixture_session(&ctx, vec![root]);
+                let session = created["sessionId"].as_str().unwrap();
+                for kind in [CollectionKind::Children, CollectionKind::ContextMenu] {
+                    let page = registry.get_nodes(session, &id, kind, None).unwrap();
+                    let items = page["items"].as_array().unwrap();
+                    let has = |role: &str| items.iter().any(|node| node["role"] == role);
+                    assert_eq!(has("file-add-clipboard"), paste);
+                    assert_eq!(has("recent-files"), recent && kind == CollectionKind::Children);
+                    assert!(has("file-add-dir") && has("file-add-opened-root"));
+                    assert!(!items.windows(2).any(|w| w[0]["kind"] == "Separator" && w[1]["kind"] == "Separator"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn file_root_captions_match_csharp_file_root_menu_item_wrapper() {
         let (items, _) = file_root_context(Some(r"C:\Windows"));
         assert_eq!(items[0].title, "添加目录…");
@@ -3161,6 +3355,25 @@ mod tests {
         assert!(empty.is_enabled);
         assert!(empty.has_children);
         assert_eq!(empty.invoke_mode, "Expand");
+    }
+
+    #[test]
+    fn opened_folder_without_a_tab_handle_invokes_its_own_directory() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["first", "第二个目录"] {
+            let path = root.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            let folder = OpenedFolder {
+                hwnd: 0,
+                path: path.to_str().unwrap().to_string(),
+                title: "Same window".into(),
+            };
+            let node = opened_node(&folder, &FileMenuSettings::default());
+            assert_eq!(node.role.as_deref(), Some("file"));
+            assert_eq!(node.payload["path"], folder.path);
+            assert_eq!(node.payload["isDirectory"], true);
+            assert!(node.payload.get("windowHandle").is_none());
+        }
     }
 
     #[test]
@@ -3302,24 +3515,76 @@ mod tests {
     }
 
     #[test]
-    fn favor_adder_matches_csharp_open_tabs_child() {
-        let (items, _) = materialize_lazy(&LazyKind::FavorAdder, &lazy_bits(Vec::new(), Vec::new(), Vec::new()));
+    fn favor_adder_separates_selection_from_clipboard_and_preserves_destination() {
+        let mut bits = lazy_bits(Vec::new(), Vec::new(), Vec::new());
+        bits.node_payload = json!({"parentId": "chosen"});
+        let (items, _) = materialize_lazy(&LazyKind::FavorAdder, &bits);
         let roles: Vec<&str> = items.iter().filter_map(|n| n.role.as_deref()).collect();
         assert_eq!(
             roles,
-            ["favor-add-clipboard", "favor-add-link", "favor-add-open-tabs"]
+            ["favor-add", "favor-add-clipboard", "favor-add-link", "favor-add-open-tabs"]
         );
+        assert!(items.iter().all(|node| node.payload["parentId"] == "chosen"));
+        assert!(items[..2].iter().all(|node| node.invoke_mode == "Invoke" && !node.has_children));
+        assert!(items[3].description.contains("Reflex Browser"));
         let (tabs, _) = materialize_lazy(
             &LazyKind::OpenBrowserTabs,
             &lazy_bits(Vec::new(), Vec::new(), Vec::new()),
         );
         assert_eq!(tabs[0].title, "（无可用标签）");
         assert_eq!(tabs[0].role.as_deref(), Some("favor-add-open-tabs-empty"));
-        assert!(tabs[0].description.contains("浏览器扩展"));
+        assert!(tabs[0].description.contains("Reflex Browser"));
     }
 
     #[test]
-    fn favor_folder_context_matches_csharp_adder() {
+    fn browser_tabs_reject_late_loads_and_retire_every_page_on_refresh() {
+        let mut ctx = MenuBuildContext::default();
+        ctx.menu_cfg.quick_load_submenu = false;
+        ctx.menu_cfg.max_single_load_count = 5;
+        let tabs = open_browser_tabs_node(json!({"parentId":"folder-1"}));
+        let other = command("添加当前网址", "favor-add-link", json!({}));
+        let parent = tabs.id.clone();
+        let sibling = other.id.clone();
+        let mut registry = MenuRegistry::default();
+        let created = registry.create_fixture_session(&ctx, vec![tabs, other]);
+        let session = created["sessionId"].as_str().unwrap();
+        assert_eq!(registry.begin_browser_tabs(session, &sibling).unwrap(), None);
+        let older = registry.begin_browser_tabs(session, &parent).unwrap().unwrap();
+        let latest = registry.begin_browser_tabs(session, &parent).unwrap().unwrap();
+        let results = (0..6).map(|i| crate::browser::BrowserTab {
+            title: format!("Page {i}"), url: format!("https://example.test/{i}"), icon: String::new(),
+        }).collect();
+        registry.set_browser_tabs(session, &parent, latest, Ok(("work".into(), results))).unwrap();
+        let first = registry.get_nodes(session, &parent, CollectionKind::Children, None).unwrap();
+        assert_eq!(first["items"].as_array().unwrap().len(), 5);
+        assert_eq!(first["items"][0]["payload"]["parentId"], "folder-1");
+        let cursor = first["nextCursor"].as_str().unwrap();
+        assert_eq!(registry.set_browser_tabs(session, &parent, older, Ok(("work".into(), vec![]))).unwrap_err(), "Node load superseded");
+        let second = registry.get_nodes(session, &parent, CollectionKind::Children, Some(cursor)).unwrap();
+        assert_eq!(second["items"][0]["title"], "Page 5");
+        assert_eq!(second["hasMore"], false);
+        assert_eq!(registry.get_nodes(session, &parent, CollectionKind::Children, None).unwrap(), first);
+
+        let refresh = registry.begin_browser_tabs(session, &parent).unwrap().unwrap();
+        registry.set_browser_tabs(session, &parent, refresh, Ok(("work".into(), vec![]))).unwrap();
+        for page in [&first, &second] {
+            for item in page["items"].as_array().unwrap() {
+                assert!(registry.node(session, item["id"].as_str().unwrap()).is_err());
+            }
+        }
+        assert!(registry.node(session, &sibling).is_ok());
+        let empty = registry.get_nodes(session, &parent, CollectionKind::Children, None).unwrap();
+        assert_eq!(empty["items"][0]["role"], "favor-add-open-tabs-empty");
+        assert!(empty["items"][0]["description"].as_str().unwrap().contains("HTTP"));
+        let refresh = registry.begin_browser_tabs(session, &parent).unwrap().unwrap();
+        registry.set_browser_tabs(session, &parent, refresh, Err("请先选择书签来源。".into())).unwrap();
+        let failed = registry.get_nodes(session, &parent, CollectionKind::Children, None).unwrap();
+        assert_eq!(failed["items"][0]["description"], "请先选择书签来源。");
+        assert_eq!(failed["items"][0]["payload"]["message"], failed["items"][0]["description"]);
+    }
+
+    #[test]
+    fn favor_folder_context_can_save_selection_and_clipboard_here() {
         let (items, _) = context_for(
             Some("favor-folder"),
             &json!({ "favorId": "folder-1" }),
@@ -3331,6 +3596,8 @@ mod tests {
         assert_eq!(
             roles,
             [
+                "favor-add",
+                "favor-add-clipboard",
                 "favor-add-folder",
                 "favor-add-dirs",
                 "favor-add-files",
@@ -3339,12 +3606,12 @@ mod tests {
                 "favor-delete"
             ]
         );
-        assert_eq!(items[0].title, "添加收藏夹");
-        assert_eq!(items[1].title, "添加文件夹");
-        assert_eq!(items[2].title, "添加文件");
-        assert_eq!(items[0].payload["parentId"], "folder-1");
-        assert_eq!(items[4].description, "需 Quicker 浏览器扩展在线");
-        assert!(items[4].has_children);
+        assert_eq!(items[2].title, "添加收藏夹");
+        assert_eq!(items[3].title, "添加文件夹");
+        assert_eq!(items[4].title, "添加文件");
+        assert!(items.iter().all(|node| node.payload["parentId"] == "folder-1"));
+        assert!(items[6].description.contains("Reflex Browser"));
+        assert!(items[6].has_children);
     }
 
     #[test]
@@ -3363,6 +3630,8 @@ mod tests {
         assert_eq!(
             roles,
             [
+                "favor-add",
+                "favor-add-clipboard",
                 "favor-add-folder",
                 "favor-add-dirs",
                 "favor-add-files",
@@ -3718,6 +3987,71 @@ mod tests {
     }
 
     #[test]
+    fn selection_chooser_reaches_other_roots_and_only_lists_folders() {
+        let mut ctx = MenuBuildContext::default();
+        ctx.menu_cfg.show_adder_menu_item = true;
+        ctx.menu_cfg.show_window_menu_item = false;
+        ctx.favor_menu.default_favorite1 = "home".into();
+        ctx.favors = vec![
+            rec("home", None, true, "首页", &["note"]),
+            rec("note", Some("home"), false, "note", &[]),
+            rec("work", None, true, "工作", &["task", "notes"]),
+            rec("task", Some("work"), false, "task", &[]),
+            rec("notes", Some("work"), true, "笔记", &[]),
+        ];
+        let mut registry = MenuRegistry::default();
+        let session = registry.create_from_context("favor", json!({}), &ctx);
+        let mut expand = |node: &Value| registry.get_nodes(
+            session["sessionId"].as_str().unwrap(), node["id"].as_str().unwrap(),
+            CollectionKind::Children, None,
+        ).unwrap();
+        let sources = expand(&session["root"]["items"][0]);
+        let chooser = &sources["items"][1];
+        assert_eq!(chooser["role"], "favor-destinations");
+        assert_eq!(chooser["invokeMode"], "Expand");
+        let roots = expand(chooser);
+        assert_eq!(roots["items"].as_array().unwrap().len(), 2);
+        assert_eq!(roots["items"][0]["invokeMode"], "Invoke");
+        let work = &roots["items"][1];
+        assert_eq!(work["payload"]["parentId"], "work");
+        assert_eq!(work["invokeMode"], "InvokeAndExpand");
+        let nested = expand(work);
+        assert_eq!(nested["items"].as_array().unwrap().len(), 1);
+        let leaf = &nested["items"][0];
+        assert_eq!(leaf["role"], "favor-add");
+        assert_eq!(leaf["payload"]["parentId"], "notes");
+        assert_eq!(leaf["hasContextMenu"], false);
+        assert_eq!(leaf["hasChildren"], false);
+        assert_eq!(expand(chooser), roots);
+    }
+
+    #[test]
+    fn favor_menu_without_any_folder_shows_top_level_saves() {
+        let mut ctx = MenuBuildContext::default();
+        ctx.menu_cfg.show_window_menu_item = false;
+        ctx.menu_cfg.show_adder_menu_item = true;
+        ctx.favors.push(rec("note", None, false, "note", &[]));
+        let (items, _, _) = favor_root(&ctx);
+        assert!(items[0].payload["parentId"].is_null());
+        assert!(items.iter().any(|node| node.payload["favorId"] == "note"));
+    }
+
+    #[test]
+    fn favor_adder_never_uses_a_leaf_as_a_destination() {
+        let mut ctx = MenuBuildContext::default();
+        ctx.menu_cfg.show_window_menu_item = false;
+        ctx.menu_cfg.show_adder_menu_item = true;
+        ctx.favors = vec![
+            rec("family", None, true, "家庭", &["note"]),
+            rec("note", Some("family"), false, "note", &[]),
+        ];
+        ctx.favor_menu.default_favorite1 = "note".into();
+        let (items, _, _) = favor_root(&ctx);
+        assert_eq!(items[0].payload["parentId"], "family");
+        assert!(items.iter().any(|node| node.payload["favorId"] == "note"));
+    }
+
+    #[test]
     fn favor_root_match_configs_and_save_as_match_csharp() {
         let mut menu_cfg = MenuGlobalSettings::default();
         menu_cfg.show_window_menu_item = false;
@@ -3745,6 +4079,9 @@ mod tests {
         let (items, _, _) = favor_root(&ctx);
         let roles: Vec<&str> = items.iter().filter_map(|n| n.role.as_deref()).collect();
         assert_eq!(roles[0], "favor-add");
+        assert_eq!(items[0].invoke_mode, "InvokeAndExpand");
+        assert_eq!(items[0].visual.as_ref().unwrap()["favoriteDestination"], "首页");
+        assert_eq!(items[0].payload["parentId"], "home");
         let root = items.iter().find(|n| n.role.as_deref() == Some("bookmark")).unwrap();
         assert!(root.has_children);
         assert_eq!(root.invoke_mode, "None");
@@ -3857,6 +4194,30 @@ mod tests {
         let node = window_group_node(&[first, last]);
         assert_eq!(node.payload["windowHandle"], 22);
         assert_eq!(node.role.as_deref(), Some("window-group"));
+    }
+
+    #[test]
+    fn window_hover_loads_only_capture_window_query_arguments() {
+        let mut ctx = MenuBuildContext { skip_hwnd: 77, ..MenuBuildContext::default() };
+        ctx.menu_cfg.grouping = true;
+        ctx.text_actions.push(json!({"Title": "unrelated"}));
+        let one = WindowInfo { hwnd: 11, ..WindowInfo::default() };
+        let two = WindowInfo { hwnd: 22, ..WindowInfo::default() };
+        let single = window_node(&one);
+        let group = window_group_node(&[one, two]);
+        let root = folder_lazy("Windows", "window", json!({}), "", LazyKind::WindowGroup { hwnds: Vec::new() });
+        let mut registry = MenuRegistry::default();
+        let created = registry.create_fixture_session(&ctx, vec![single, group, root]);
+        let session = created["sessionId"].as_str().unwrap();
+        let mut prepare = |row: usize| {
+            let id = created["root"]["items"][row]["id"].as_str().unwrap();
+            registry.prepare_nodes(session, id, CollectionKind::Children, None).unwrap().unwrap().materialization
+        };
+        assert!(matches!(prepare(0), MenuNodesMaterialization::WindowOps { hwnd: 11 }));
+        assert!(matches!(prepare(1), MenuNodesMaterialization::WindowGroup { hwnds, .. } if hwnds == [11, 22]));
+        assert!(matches!(prepare(2), MenuNodesMaterialization::WindowGroup {
+            hwnds, skip_hwnd: 77, grouping: true,
+        } if hwnds.is_empty()));
     }
 
     #[test]
@@ -4106,6 +4467,10 @@ mod tests {
                     };
                     let (nodes, _) = favor_children_of(&ctx.favors, "home", &ctx);
                     assert_eq!(nodes[0].role.as_deref(), Some(expected), "{key}: {template} / {parameter:?}");
+                    if expected == "favor-add" {
+                        assert_eq!(nodes[0].invoke_mode, "InvokeAndExpand");
+                        assert_eq!(nodes[0].payload["favorId"], "home");
+                    }
                     if template == crate::quicker_action::MENU_BOOKMARKS {
                         ctx.bookmarks = None;
                         ctx.bookmark_error = Some(BookmarkError::ConnectorOffline);
@@ -4128,14 +4493,9 @@ mod tests {
         assert_eq!(file_menu_root_folder_node(&folder).invoke_mode, "None");
         assert_eq!(text_menu_root_folder_node(&folder).invoke_mode, "None");
 
-        let adder = folder_lazy(
-            "添加选中",
-            "favor-add",
-            json!({}),
-            "fa:Light_PlusCircle",
-            LazyKind::FavorAdder,
-        );
-        assert_eq!(adder.invoke_mode, "None");
+        let adder = favor_adder(json!({}), None);
+        assert_eq!(adder.invoke_mode, "InvokeAndExpand");
+        assert!(adder.has_children && adder.has_context_menu && !adder.keep_open_on_invoke);
 
         let bookmark_folder = bookmark_node(&BookmarkNode {
             origin: None,

@@ -56,6 +56,27 @@ impl SaveStore {
             config_read_failed: false,
         }
     }
+    /// 只看上次成功保存的位置。若已是快速保存目录，不再推荐更早的目录。
+    pub(crate) fn alternate_recent_directory(&self) -> Option<&Path> {
+        let recent = self.recent_directories.first()?;
+        (!same_directory(recent, &self.config.directory)).then_some(recent.as_path())
+    }
+
+    /// 更改快速保存位置不算一次图片保存，也不提交设置窗口中的其他草稿。
+    pub(crate) fn set_quick_directory(directory: &Path) -> Result<Self> {
+        Self::set_quick_directory_at(&store_path(), directory)
+    }
+    fn set_quick_directory_at(path: &Path, directory: &Path) -> Result<Self> {
+        validate_directory(directory)?;
+        let _lock = crate::config_recovery::lock(path)?;
+        let mut latest = read_snapshot_locked(path)?;
+        if latest.config.directory != directory {
+            latest.config.directory = directory.to_path_buf();
+            write_snapshot(path, &latest)?;
+        }
+        Ok(Self::from_snapshot(latest))
+    }
+
     pub(crate) fn save(&self) -> Result<()> {
         self.save_at(store_path())
     }
@@ -77,27 +98,42 @@ impl SaveStore {
         let _lock = crate::config_recovery::lock(path)?;
         let mut latest = read_snapshot_locked(path)?;
         let previous = latest.clone();
+        Self::merge_changes(&mut latest.config, &baseline, &self.config);
+        if latest != previous {
+            write_snapshot(path, &latest)?;
+        }
+        self.baseline.replace(self.config.clone());
+        Ok(())
+    }
+
+    /// 用最新的保存规则和最近目录刷新窗口，保留本地尚未应用的字段。
+    pub(crate) fn refresh_draft(&mut self, latest: Self, draft: &SaveConfig) -> SaveConfig {
+        if latest.config_read_failed {
+            return draft.clone();
+        }
+        let mut updated = latest.config.clone();
+        Self::merge_changes(&mut updated, &self.config, draft);
+        *self = latest;
+        updated
+    }
+
+    fn merge_changes(latest: &mut SaveConfig, baseline: &SaveConfig, draft: &SaveConfig) {
         macro_rules! changed {
             ($($field:ident),+ $(,)?) => {
-                $(if self.config.$field != baseline.$field {
-                    latest.config.$field = self.config.$field.clone();
+                $(if draft.$field != baseline.$field {
+                    latest.$field = draft.$field.clone();
                 })+
             };
         }
         changed!(directory, filename_template, date_format);
         macro_rules! encoding_changed {
             ($($field:ident),+ $(,)?) => {
-                $(if self.config.encoding.$field != baseline.encoding.$field {
-                    latest.config.encoding.$field = self.config.encoding.$field;
+                $(if draft.encoding.$field != baseline.encoding.$field {
+                    latest.encoding.$field = draft.encoding.$field;
                 })+
             };
         }
         encoding_changed!(format, jpeg_quality, png_compression);
-        if latest != previous {
-            write_snapshot(path, &latest)?;
-        }
-        self.baseline.replace(self.config.clone());
-        Ok(())
     }
 
     /// 成功保存后调用。None 只更新 MRU；Some 是用户明确记住面板显示的整套保存规则。
@@ -480,6 +516,7 @@ mod tests {
         store.config.encoding.jpeg_quality = 71;
         assert!(store.save_at(dir.config()).is_err());
         assert!(SaveStore::record_success_at(dir.config(), &dir.0, None).is_err());
+        assert!(SaveStore::set_quick_directory_at(&dir.config(), &dir.0).is_err());
         drop(denied);
         assert_eq!(std::fs::read(dir.config()).unwrap(), original);
         assert!(dir.backups().is_empty());
@@ -628,6 +665,81 @@ mod tests {
         assert!(SaveStore::record_success_at(&path, Path::new("relative"), None).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
+    #[test]
+    fn quick_directory_uses_only_the_latest_save_and_preserves_other_rules() {
+        let dir = TestDirectory::new();
+        let path = dir.config();
+        let mut draft = SaveStore::load_at(&path);
+        assert_eq!(draft.alternate_recent_directory(), None);
+        draft.config.encoding.jpeg_quality = 64;
+
+        let mut rules = SaveStore::load_at(&path).config;
+        rules.directory = dir.0.join("Original");
+        rules.encoding.format = SaveFormat::Jpeg;
+        rules.filename_template = "截图_{date}_{width}".into();
+        SaveStore::record_success_at(&path, &rules.directory, Some(rules.clone())).unwrap();
+        let recent = dir.0.join("Recent");
+        SaveStore::record_success_at(&path, &recent, None).unwrap();
+        let before = SaveStore::load_at(&path);
+        assert_eq!(before.config, rules);
+        assert_eq!(before.alternate_recent_directory(), Some(recent.as_path()));
+
+        let updated = SaveStore::set_quick_directory_at(&path, &recent).unwrap();
+        rules.directory = recent.clone();
+        assert_eq!(updated.config, rules);
+        assert_eq!(updated.recent_directories, before.recent_directories);
+        assert_eq!(updated.alternate_recent_directory(), None);
+        assert!(!recent.exists());
+
+        // 旧窗口只提交质量，返回的配置快照也不能回写其后发生的变化。
+        draft.save_at(&path).unwrap();
+        updated.save_at(&path).unwrap();
+        rules.encoding.jpeg_quality = 64;
+        let saved = SaveStore::load_at(&path);
+        assert_eq!(saved.config, rules);
+        assert_eq!(saved.recent_directories, before.recent_directories);
+        SaveStore::record_success_at(&path, &dir.0.join("RECENT/"), None).unwrap();
+        assert_eq!(SaveStore::load_at(&path).alternate_recent_directory(), None);
+    }
+
+    #[test]
+    fn refreshing_quick_directory_keeps_edits_and_ignores_failed_reads() {
+        let dir = TestDirectory::new();
+        let path = dir.config();
+        let mut store = SaveStore::load_at(&path);
+        let mut draft = store.config.clone();
+        draft.filename_template = "未完成_{width}".into();
+        let preset = dir.0.join("preset");
+        let recent = dir.0.join("recent");
+        SaveStore::set_quick_directory_at(&path, &preset).unwrap();
+        SaveStore::record_success_at(&path, &recent, None).unwrap();
+        let updated = store.refresh_draft(SaveStore::load_at(&path), &draft);
+        assert_eq!(updated.directory, preset);
+        assert_eq!(updated.filename_template, draft.filename_template);
+        assert_ne!(store.config.filename_template, draft.filename_template);
+        assert_eq!(store.alternate_recent_directory(), Some(recent.as_path()));
+
+        let failed = SaveStore {
+            config_read_failed: true,
+            ..SaveStore::default()
+        };
+        assert_eq!(store.refresh_draft(failed, &updated), updated);
+        assert_eq!(store.config.directory, preset);
+        assert_eq!(store.alternate_recent_directory(), Some(recent.as_path()));
+    }
+
+    #[test]
+    fn quick_directory_invalid_or_busy_keeps_previous_settings() {
+        let dir = TestDirectory::new();
+        let path = dir.config();
+        SaveStore::set_quick_directory_at(&path, &dir.0.join("first")).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(SaveStore::set_quick_directory_at(&path, Path::new("relative")).is_err());
+        let _lock = crate::config_recovery::lock(&path).unwrap();
+        assert!(SaveStore::set_quick_directory_at(&path, &dir.0.join("second")).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
     #[test]
     fn recent_directories_are_bounded_deduplicated_and_busy_write_preserves_file() {
         let dir = TestDirectory::new();

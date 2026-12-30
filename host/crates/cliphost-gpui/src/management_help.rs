@@ -38,7 +38,7 @@ const SITE: Action = Link(SITE_URL);
 const COMMANDS_DOC: Action = Link("https://www.wolai.com/rU43LqAXtZ8xDBNHxtKGni");
 const AUTHOR: Action = Link("https://getquicker.net/User/Actions/113342-Cea");
 const EMAIL: Action = Link("mailto:1950946176@qq.com");
-const GROUP: Action = Link("https://qm.qq.com/q/krMDRGFtLO");
+const GROUP: Action = Link("https://qm.qq.com/q/cYbl1b5I9q");
 
 impl Panel {
     fn actions(self) -> &'static [Action] {
@@ -405,7 +405,7 @@ impl HelpView<'_, '_> {
                 actions()
                     .child(self.button(AUTHOR, tr("Cea 分享的动作", "Cea’s actions")))
                     .child(self.button(EMAIL, "1950946176@qq.com"))
-                    .child(self.button(GROUP, tr("加入 QQ 群 824753837", "QQ group 824753837"))),
+                    .child(self.button(GROUP, tr("加入 QQ 群 1138261231", "QQ group 1138261231"))),
             )
             .child(
                 actions()

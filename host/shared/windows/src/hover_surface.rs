@@ -249,6 +249,10 @@ impl Surface {
         if let Some(engine) = &mut self.link_text { engine.commit_hit(); }
     }
 
+    pub fn reticket_links(&mut self, previous: u64, generation: u64) {
+        if let Some(engine) = &mut self.link_text { engine.reticket(previous, generation); }
+    }
+
     pub fn clear_link_hit(&mut self) {
         if let Some(engine) = &mut self.link_text { engine.clear_hit(); }
     }

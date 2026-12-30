@@ -94,7 +94,7 @@ export const SUPER_MENU_SETTINGS_SECTIONS: SuperMenuSection[] = [
     id: "items",
     label: ["收藏与书签", "Favorites & bookmarks"],
     fields: [
-      { id: "ShowAdderMenuItem", label: ["显示添加收藏菜单", "Add to favorites"], kind: "toggle", value: true },
+      { id: "ShowAdderMenuItem", label: ["显示「收藏选中内容」", "Show Save selection"], kind: "toggle", value: true },
       { id: "ShowBookMarksMenu", label: ["在收藏中显示书签", "Show bookmarks in Favorites"], kind: "toggle", value: false }
     ]
   },
@@ -114,6 +114,8 @@ export const SUPER_MENU_SETTINGS_SECTIONS: SuperMenuSection[] = [
     fields: [
       { id: "PreferInternalBrowser", label: ["文件夹优先在自有浏览器打开", "Built-in folder browser"], kind: "toggle", value: false },
       { id: "ExpandOpenedFolder", label: ["展开已打开的文件夹", "Expand open folders"], kind: "toggle", value: true },
+      { id: "ShowRecentFiles", label: ["显示「最近使用的文件」", "Show recent files"], kind: "toggle", value: true },
+      { id: "ShowAddClipboardPath", label: ["显示「粘贴路径添加」", "Show Add path from clipboard"], kind: "toggle", value: true },
       {
         id: "FileSortType",
         label: ["排序方式", "Sort order"],

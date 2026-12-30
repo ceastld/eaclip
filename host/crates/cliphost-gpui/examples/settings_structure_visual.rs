@@ -346,7 +346,11 @@ mod fixture {
         ("shot-gallery", Some((488., 74.))),
         ("shot-gallery", Some((255., 74.))), ("shot-gallery", Some((207., 74.))),
         ("shot-pins", Some((68., 139.))), ("shot-tools", None), ("shot-tools", Some((477., 73.))),
-        ("trigger", Some((68., 400.))), ("shot-capture", Some((68., 462.))),
+        ("trigger", Some((68., 400.))),
+        // Expand "Select, copy & save", adopt the recent folder, then collapse it.
+        ("trigger", Some((951., 363.))), ("trigger#recent", Some((734., 455.))),
+        ("trigger", Some((951., 363.))),
+        ("shot-capture", Some((68., 462.))),
         ("shot-pin", Some((247., 69.))), ("shot-translation", None),
         ("shot-save", None), ("shot-toolbar", None), ("shot-general", None),
         ("shot-help", None), ("shot-capture", Some((235., 69.))), ("shot-hotkeys", None),
@@ -1108,6 +1112,13 @@ mod fixture {
                 rustshot::embedded_view::seed_preview(&std::env::split_paths(&paths).collect::<Vec<_>>())
                     .map_err(|err| anyhow!(err.to_string()))?;
             }
+            if options.fusion_scenario {
+                fs::create_dir_all(root.join("capture"))?;
+                fs::write(root.join("capture/save.json"), serde_json::to_vec(&json!({
+                    "schema_version": 1,
+                    "recent_directories": [root.join("last-save")],
+                }))?)?;
+            }
         }
         let paths = AppPaths::from_data_root(root.clone());
         fs::create_dir(&paths.configs)?;
@@ -1391,6 +1402,10 @@ mod fixture {
                                             "capture switch did not update {page}");
                                     }
                                     ensure!(pages.iter().any(|id| id == "trigger"));
+                                } else if mode == Some("recent") {
+                                    let rules: Value = serde_json::from_slice(&fs::read(root.join("capture/save.json"))?)?;
+                                    ensure!(rules["save"]["directory"] == json!(root.join("last-save")),
+                                        "Use last folder must update the shared quick save directory");
                                 }
                                 let png = report.with_extension(format!("{fusion_step}-{expected}.png"));
                                 let frame = capture(value["hwnd"].as_i64().unwrap_or_default() as isize, &png)?;

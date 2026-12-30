@@ -20,10 +20,50 @@ pub fn tsv(grid: &TableGrid) -> Option<String> {
     Some(output)
 }
 
-pub fn html(grid: &TableGrid) -> Option<String> {
+/// GFM 表格以首行为表头。合并格在锚点矩阵中留下覆盖位，改用 HTML 保留跨度。
+pub(crate) fn markdown(grid: &TableGrid) -> Option<String> {
     let cells = anchors(grid)?;
+    if cells.iter().any(Option::is_none) {
+        return Some(html_table(grid, &cells, CellFormat::Html));
+    }
+    let mut output = String::new();
+    for (row, indices) in cells.chunks_exact(grid.columns()).enumerate() {
+        if row > 0 {
+            output.push('\n');
+        }
+        output.push('|');
+        for &index in indices {
+            output.push(' ');
+            encode_cell(&grid.cells[index?].text, CellFormat::Gfm, &mut output);
+            output.push_str(" |");
+        }
+        if row == 0 {
+            output.push_str("\n|");
+            for _ in indices {
+                output.push_str(" --- |");
+            }
+        }
+    }
+    Some(output)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellFormat {
+    Gfm,
+    Html,
+    Clipboard,
+}
+
+pub fn html(grid: &TableGrid) -> Option<String> {
+    Some(html_table(grid, &anchors(grid)?, CellFormat::Clipboard))
+}
+
+fn html_table(grid: &TableGrid, cells: &[Option<usize>], format: CellFormat) -> String {
     let mut output = String::from("<table><tbody>");
     for row in 0..grid.rows() {
+        if format == CellFormat::Html {
+            output.push('\n');
+        }
         output.push_str("<tr>");
         for column in 0..grid.columns() {
             let Some(index) = cells[row * grid.columns() + column] else {
@@ -37,21 +77,18 @@ pub fn html(grid: &TableGrid) -> Option<String> {
             if cell.colspan > 1 {
                 output.push_str(&format!(" colspan=\"{}\"", cell.colspan));
             }
-            // 使用文本格式保护前导零与超出电子表格精度的数字。
-            output.push_str(" style=\"mso-number-format:'\\@'\">");
-            let normalized = cell.text.replace("\r\n", "\n").replace('\r', "\n");
-            for (line, text) in normalized.split('\n').enumerate() {
-                if line > 0 {
-                    output.push_str("<br>");
-                }
-                escape_html(text, &mut output);
+            if format == CellFormat::Clipboard {
+                // 电子表格粘贴时按文本保护前导零与超出精度的数字。
+                output.push_str(" style=\"mso-number-format:'\\@'\"");
             }
+            output.push('>');
+            encode_cell(&cell.text, format, &mut output);
             output.push_str("</td>");
         }
         output.push_str("</tr>");
     }
     output.push_str("</tbody></table>");
-    Some(output)
+    output
 }
 
 pub fn cf_html(grid: &TableGrid) -> Option<String> {
@@ -98,15 +135,35 @@ fn encode_tsv(text: &str, output: &mut String) {
     }
 }
 
-fn escape_html(text: &str, output: &mut String) {
-    for character in text.chars() {
-        match character {
-            '&' => output.push_str("&amp;"),
-            '<' => output.push_str("&lt;"),
-            '>' => output.push_str("&gt;"),
-            '"' => output.push_str("&quot;"),
-            '\'' => output.push_str("&#39;"),
-            _ => output.push(character),
+fn encode_cell(text: &str, format: CellFormat, output: &mut String) {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    for (line, text) in normalized.split('\n').enumerate() {
+        if line > 0 {
+            output.push_str("<br>");
+        }
+        for (i, ch) in text.char_indices() {
+            match ch {
+                '&' => output.push_str("&amp;"),
+                '<' => output.push_str("&lt;"),
+                '>' => output.push_str("&gt;"),
+                '"' if format != CellFormat::Gfm => output.push_str("&quot;"),
+                '\'' if format != CellFormat::Gfm => output.push_str("&#39;"),
+                // Markdown 裁去首尾空格，HTML 合并连续空格。普通词间空格仍保持可读。
+                ' ' if format != CellFormat::Clipboard
+                    && (i == 0 || i + 1 == text.len() || text.as_bytes()[i - 1] == b' ') =>
+                {
+                    output.push_str("&nbsp;");
+                }
+                '\t' if format != CellFormat::Clipboard => output.push_str("&#9;"),
+                // 用实体避免转义方括号被数学解析器识别为公式定界符。
+                '[' if format == CellFormat::Gfm => output.push_str("&#91;"),
+                ']' if format == CellFormat::Gfm => output.push_str("&#93;"),
+                '\\' | '|' | '*' | '_' | '~' | '$' | '`' if format == CellFormat::Gfm => {
+                    output.push('\\');
+                    output.push(ch);
+                }
+                _ => output.push(ch),
+            }
         }
     }
 }

@@ -80,6 +80,17 @@ struct Selection {
     content: Content,
 }
 
+impl Selection {
+    fn preview_bounds(&self, row: Option<Bounds<Pixels>>) -> Bounds<Pixels> {
+        // Chips change focus within one card. Keep their exact hit boxes for
+        // repaint validation, but give the card a stable row identity.
+        match self.content {
+            Content::Files(_) | Content::Rich(_) => row.unwrap_or(self.bounds),
+            _ => self.bounds,
+        }
+    }
+}
+
 struct Lease {
     owner: Arc<HoverOwner>,
     ticket: Ticket,
@@ -309,7 +320,7 @@ impl HoverEvent {
         let Some(selected) = self.selected else {
             return Ok(());
         };
-        let bounds = selected.bounds;
+        let bounds = selected.preview_bounds(self.binding.0.borrow().row_bounds);
         let request = Request {
             anchor: [
                 f64::from(f32::from(bounds.left())),
@@ -618,6 +629,7 @@ mod tests {
             Target::Thumbnail(HoverThumbnailTarget::ImImage(4))
         );
         assert_eq!(selected.bounds, bounds(60., 20.));
+        assert_eq!(selected.preview_bounds(Some(bounds(0., 100.))), selected.bounds);
         let event = binding
             .change(epoch, Some(gpui::point(gpui::px(25.), gpui::px(10.))))
             .unwrap();
@@ -625,6 +637,35 @@ mod tests {
             event.selected.unwrap().target,
             Target::Thumbnail(HoverThumbnailTarget::ImImage(1))
         );
+    }
+    #[test]
+    fn moving_within_a_target_does_not_restart_its_preview() {
+        let binding = HoverBinding::new(plan());
+        let epoch = painted(&binding);
+        let at = |x| Some(gpui::point(gpui::px(x), gpui::px(12.)));
+        assert!(binding.change(epoch, at(5.)).is_some());
+        assert!(binding.change(epoch, at(95.)).is_none());
+        assert!(binding.change(epoch, at(21.)).is_some());
+        assert!(binding.change(epoch, at(38.)).is_none());
+    }
+    #[test]
+    fn file_chip_focus_keeps_the_rows_preview_bounds() {
+        let mut plan = plan();
+        plan.row_media = Some(Content::Files(crate::hover::FileCard {
+            paths: vec!["a.png".into(), "b.png".into()],
+            focus: None,
+        }));
+        let target = HoverThumbnailTarget::FileImage(1);
+        plan.thumbnails[0].target = target;
+        let binding = HoverBinding::new(plan);
+        let epoch = binding.begin_paint();
+        binding.record_thumbnail(target, bounds(20., 20.));
+        binding.finish_paint(epoch, bounds(0., 100.));
+        let chip = binding.change(epoch, Some(gpui::point(gpui::px(25.), gpui::px(12.))))
+            .unwrap().selected.unwrap();
+        assert_eq!(chip.bounds, bounds(20., 20.));
+        assert_eq!(chip.preview_bounds(binding.0.borrow().row_bounds), bounds(0., 100.));
+        assert!(matches!(chip.content, Content::Files(card) if card.focus == Some(1)));
     }
     #[test]
     #[cfg(windows)]

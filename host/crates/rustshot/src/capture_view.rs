@@ -1307,17 +1307,18 @@ impl CaptureView {
             return true;
         }
         self.toolbar_visibility.observe_crop(&self.editor);
-        let shown = self.toolbar_visibility.visible();
+        let shown = self.screenshot_toolbar_is_shown();
         let busy = self.screenshot_toolbar_menu_busy();
         self.screenshot_toolbar_menu
             .observe(&self.editor, true, shown, busy);
         shown
     }
     pub(crate) fn screenshot_toolbar_is_shown(&self) -> bool {
-        self.toolbar_visibility.visible()
+        self.toolbar_visibility.visible() && !self.quick_action.hides_toolbar()
     }
     pub(crate) fn screenshot_toolbar_menu_busy(&self) -> bool {
         !self.control_selection_ready
+            || self.quick_action.hides_toolbar()
             || self.saving
             || self.processing
             || self.pin_handoff_pending
@@ -1382,7 +1383,7 @@ impl CaptureView {
         if !self.screenshot_toolbar_menu.observe(
             &self.editor,
             !self.pin_mode && self.image_canvas.is_none(),
-            self.toolbar_visibility.visible(),
+            self.screenshot_toolbar_is_shown(),
             busy,
         ) {
             cx.notify();
@@ -4843,6 +4844,8 @@ impl CaptureView {
         }
         self.ocr_click_trace = click_trace.clone();
         let worker_trace = click_trace.clone();
+        let inline_table =
+            ordinary && !mosaic && !table_mode && !copy_only && !self.quick_ocr_pending();
         let task = cx.background_executor().spawn(async move {
             if let Some(trace) = &worker_trace {
                 trace.event("worker_started");
@@ -4864,14 +4867,25 @@ impl CaptureView {
                     &task_token,
                 )
             };
-            let receipt = ocr_task::Receipt::from_result(result);
+            let inline = if inline_table {
+                result
+                    .as_ref()
+                    .ok()
+                    .and_then(crate::pin_view::table_copy::inline_candidate)
+            } else {
+                None
+            };
+            let receipt = ocr_task::Receipt::from_result(result.and_then(|text| {
+                task_token.checkpoint()?;
+                Ok(text)
+            }));
             if let Some(trace) = &worker_trace {
                 trace.event("worker_done");
             }
-            (receipt, structure)
+            (receipt, structure, inline)
         });
         cx.spawn_in(window, async move |view, cx| {
-            let (result, mut structure) = task.await;
+            let (result, mut structure, mut inline) = task.await;
             let _ = view.update_in(cx, |view, window, cx| {
                 if let Some(trace) = &click_trace { trace.event("receipt_callback"); }
                 let previous_installation = view.ocr_result_installation;
@@ -4963,7 +4977,7 @@ impl CaptureView {
                                         tr!("本机文字识别", "Local text recognition"),
                                     );
                                     if let Ok(recognized) = result {
-                                        let note = view.install_table_copy_detected(&recognized, ocr_target.clone(), None, structure.take());
+                                        let note = view.install_table_copy_detected(&recognized, ocr_target.clone(), inline.take(), structure.take());
                                         view.install_ocr_overlay(&recognized, ocr_target.clone());
                                         view.install_local_ocr_input(local_input, recognized, window, cx);
                                         view.apply_ocr_intent(window, cx);
@@ -4984,7 +4998,7 @@ impl CaptureView {
                                 tr!("本机文字识别", "Local text recognition"),
                             );
                             if let Ok(recognized) = result {
-                                let note = view.install_table_copy_detected(&recognized, ocr_target.clone(), None, structure.take());
+                                let note = view.install_table_copy_detected(&recognized, ocr_target.clone(), inline.take(), structure.take());
                                 view.install_ocr_overlay(&recognized, ocr_target);
                                 view.install_local_ocr_input(local_input, recognized, window, cx);
                                 view.apply_ocr_intent(window, cx);
@@ -5645,21 +5659,27 @@ impl CaptureView {
             if let Some(trace) = &worker_trace {
                 trace.event("worker_started");
             }
-            let receipt = ocr_task::Receipt::from_result(
-                crate::recognition::recognize_with_profile_cancellable(
-                    image,
-                    provider,
-                    profile,
-                    &task_token,
-                ),
+            let result = crate::recognition::recognize_with_profile_cancellable(
+                image,
+                provider,
+                profile,
+                &task_token,
             );
+            let inline = result
+                .as_ref()
+                .ok()
+                .and_then(crate::pin_view::table_copy::inline_candidate);
+            let receipt = ocr_task::Receipt::from_result(result.and_then(|text| {
+                task_token.checkpoint()?;
+                Ok(text)
+            }));
             if let Some(trace) = &worker_trace {
                 trace.event("worker_done");
             }
-            receipt
+            (receipt, inline)
         });
         cx.spawn_in(window, async move |view, cx| {
-            let result = task.await;
+            let (result, inline) = task.await;
             let _ = view.update_in(cx, |view, window, cx| {
                 if let Some(trace) = &click_trace {
                     trace.event("receipt_callback");
@@ -5729,7 +5749,12 @@ impl CaptureView {
                             tr!("本机文字识别", "Local text recognition"),
                         );
                         if let Ok(recognized) = result {
-                            view.install_table_copy(&recognized, owned.target.clone());
+                            view.install_table_copy_detected(
+                                &recognized,
+                                owned.target.clone(),
+                                inline,
+                                None,
+                            );
                             view.install_ocr_overlay(&recognized, owned.target);
                             view.install_local_ocr_input(local_input, recognized, window, cx);
                         }
@@ -6043,22 +6068,32 @@ impl CaptureView {
         recognized: &crate::recognition::RecognizedText,
         target: text_result::OcrTarget,
     ) {
-        // 普通文字和重识别只保留原始输入，供用户稍后主动发起表格识别。
+        // 自动动作保持原始文字语义，仍可稍后主动发起表格识别。
         self.install_table_copy_detected(recognized, target, None, None);
     }
-    /// 只有独立表格任务提供的结构回执能安装表格；普通文字不推断或缓存网格。
+    /// 显式任务的模型结果与普通 OCR 的行列对齐结果分开，重试仍沿用原入口。
     fn install_table_copy_detected(
         &mut self,
         recognized: &crate::recognition::RecognizedText,
         target: text_result::OcrTarget,
-        _detected: Option<crate::table_lines::DetectedLines>,
+        inline: Option<crate::pin_view::table_copy::InlineTable>,
         structure: Option<crate::ppocr::table::TableResult>,
     ) -> Option<String> {
         let key = (target.clone(), self.result_content_revision());
         let forced = structure.is_some();
         let note = structure.as_ref().and_then(|table| table.warning.clone());
-        self.table_copy =
-            table_copy_for_explicit_result(recognized, key, self.result_generation, structure);
+        self.table_copy = if forced {
+            table_copy_for_explicit_result(recognized, key, self.result_generation, structure)
+        } else {
+            inline.map(|candidate| {
+                crate::pin_view::table_copy::TableCopy::from_candidate(
+                    recognized,
+                    key,
+                    self.result_generation,
+                    Some(candidate),
+                )
+            })
+        };
         self.table_forced = forced;
         self.table_hover = None;
         self.table_input = Some(TableInput {
@@ -7810,7 +7845,7 @@ mod ordinary_activation_cleanup_tests {
     }
 }
 
-/// 文字回执不触发表格算法；只有主动表格任务的独立结构回执能创建缓存。
+/// 显式任务保留原始结构和来源；缺少回执时不在 UI 线程运行表格算法。
 fn table_copy_for_explicit_result<K: PartialEq>(
     recognized: &crate::recognition::RecognizedText,
     key: K,
@@ -7837,7 +7872,8 @@ mod table_copy_publication_tests {
     fn ordinary_columnar_ocr_stays_text_but_explicit_table_keeps_the_grid() {
         let result = recognized();
         let original = result.text.clone();
-        // 真实列状 DTO 本可构造成表格，普通 OCR 仍不得创建布局缓存。
+        // 普通两列列表不强制转成表格，用户仍可主动指定表格识别。
+        assert!(crate::pin_view::table_copy::inline_candidate(&result).is_none());
         let legacy = result.copy_table().expect("列状测试内容");
         let grid = crate::table_grid::TableGrid::from_legacy(&result, &legacy).unwrap();
         assert_eq!((grid.rows(), grid.columns()), (3, 2));

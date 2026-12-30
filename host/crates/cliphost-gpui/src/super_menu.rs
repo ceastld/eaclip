@@ -4,7 +4,7 @@
 
 use gpui_rsx::rsx;
 use std::{
-    cell::{OnceCell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::HashMap,
     rc::Rc,
     time::{Duration, Instant},
@@ -36,11 +36,21 @@ use crate::text_action_launcher::{TextActionLauncher, TextActionLauncherEvent};
 #[path = "super_menu_file_preview.rs"]
 mod file_preview;
 
+#[cfg(windows)]
+#[path = "super_menu_file_drag.rs"]
+mod file_drag;
+
 #[path = "super_menu_window_titles.rs"]
 mod window_titles;
 
 #[path = "super_menu_bookmarks.rs"]
 mod bookmark_setup;
+
+#[path = "super_menu_cascade.rs"]
+mod cascade;
+
+#[path = "super_menu_hint.rs"]
+mod hint;
 
 #[path = "super_menu_browser.rs"]
 pub mod browser_workspace;
@@ -91,7 +101,7 @@ impl SessionKey {
     }
 
     fn is_current(&self, host: &HostState) -> bool {
-        Self::from_state(&host.super_menu_state_detail()).as_ref() == Some(self)
+        host.super_menu_session_is_current(&self.id, self.generation)
     }
 }
 
@@ -251,26 +261,31 @@ struct Column {
     items: Vec<Value>,
     /// Derived from the complete column, including any appended pages.
     window_titles: OnceCell<window_titles::Titles>,
+    file_titles: OnceCell<window_titles::Titles>,
     status: String,
     message: String,
     cursor: Option<String>,
     loading: bool,
     nonce: u64,
-    /// Identity of this column's appearance: fixed when it is created and
-    /// kept across refreshes, so only a newly appearing column plays its entrance.
+    /// Content identity for input, scrolling, previews and keyboard bindings.
     entry: u64,
+    /// Visual identity lasts until this level actually closes.
+    popup: u64,
+    pending: Option<cascade::Branch>,
 }
 
 static NEXT_COLUMN_ENTRY: AtomicU64 = AtomicU64::new(1);
 
 impl Column {
     fn from_page(parent: String, collection: &'static str, anchor_y: f32, page: &Value) -> Self {
+        let entry = NEXT_COLUMN_ENTRY.fetch_add(1, Ordering::Relaxed);
         Self {
             parent,
             collection,
             anchor_y,
             items: strip_setting_rows(array(page, "items")),
             window_titles: OnceCell::new(),
+            file_titles: OnceCell::new(),
             status: page["status"].as_str().unwrap_or("Ready").to_string(),
             message: page["message"].as_str().unwrap_or("").to_string(),
             cursor: if page["hasMore"].as_bool() == Some(true) {
@@ -280,7 +295,9 @@ impl Column {
             },
             loading: false,
             nonce: 0,
-            entry: NEXT_COLUMN_ENTRY.fetch_add(1, Ordering::Relaxed),
+            entry,
+            popup: entry,
+            pending: None,
         }
     }
 
@@ -288,6 +305,7 @@ impl Column {
     /// appearing again.
     fn refresh_of(mut self, previous: &Column) -> Self {
         self.entry = previous.entry;
+        self.popup = previous.popup;
         self
     }
 }
@@ -693,6 +711,9 @@ const WINDOW_SETTINGS: &[SettingSpec] = &[
 const FILE_SETTINGS: &[SettingSpec] = &[
     hinted(setting("menu_file", "PreferInternalBrowser", ("在超级菜单中打开文件夹", "Open folders in Super menu"), SettingControl::Switch),
         ("单击普通目录在浏览栏打开；文件对话框仍优先定位", "Plain folder clicks open here; file dialogs keep their location workflow")),
+    setting("menu_file", "ShowRecentFiles", ("显示「最近使用的文件」", "Show recent files"), SettingControl::Switch),
+    hinted(setting("menu_file", "ShowAddClipboardPath", ("显示「粘贴路径添加」", "Show Add path from clipboard"), SettingControl::Switch),
+        ("剪贴板中有可用路径时显示", "Shown for a valid path in the clipboard")),
     setting("menu_file", "ShowType", ("显示内容", "Show"), SettingControl::Choice(&[
         ("dir_file", "文件和文件夹", "Both"), ("dir", "只文件夹", "Folders"), ("file", "只文件", "Files"),
     ])),
@@ -710,7 +731,7 @@ const FILE_SETTINGS: &[SettingSpec] = &[
 ];
 
 const FAVOR_SETTINGS: &[SettingSpec] = &[
-    setting("menu_global", "ShowAdderMenuItem", ("显示「添加选中」", "Show Add selection"), SettingControl::Switch),
+    setting("menu_global", "ShowAdderMenuItem", ("显示「收藏选中内容」", "Show Save selection"), SettingControl::Switch),
     setting("menu_global", "ShowWindowMenuItem", ("显示窗口菜单", "Window menu"), SettingControl::Switch),
     SettingSpec {
         hint: Some(("关闭时收进「窗口管理」子菜单", "Otherwise grouped under Window management")),
@@ -977,6 +998,11 @@ const WINDOW_HINT_HEIGHT: f32 = 26.0;
 /// `visual.window` of a window row (2026-10-23 window menu design).
 fn window_visual(node: &Value) -> Option<&Value> {
     node["visual"]["window"].as_object().map(|_| &node["visual"]["window"])
+}
+
+fn window_branch(node: &Value) -> bool {
+    window_visual(node).is_some() || node["visual"]["windowGroup"].is_object()
+        || node["role"] == "window-group"
 }
 
 // Bind by role, never position. Explorer omits mouse penetration, and a
@@ -1733,6 +1759,9 @@ pub struct SuperMenuWindow {
     opening_size: (f32, f32),
     category_wheel: CategoryWheel,
     columns: Vec<Column>,
+    cascade: cascade::Cascade,
+    hints: hint::Hints,
+    hint_rect: Rc<Cell<Option<Rect>>>,
     status: String,
     busy: bool,
     serial: u64,
@@ -1776,6 +1805,8 @@ pub struct SuperMenuWindow {
     file_preview_owner: Option<Arc<crate::hover::HoverOwner>>,
     file_preview_ticket: Option<((u64, usize), crate::hover::Ticket)>,
     file_preview_enabled: bool,
+    #[cfg(windows)]
+    file_drag: file_drag::FileDrag,
     value_drag: Option<ValueDrag>,
     value_drafts: HashMap<String, ValueDraft>,
     value_tasks: HashMap<String, Task<()>>,
@@ -1847,6 +1878,9 @@ impl SuperMenuWindow {
             opening_size: (0.0, 0.0),
             category_wheel: CategoryWheel::default(),
             columns: Vec::new(),
+            cascade: cascade::Cascade::default(),
+            hints: hint::Hints::default(),
+            hint_rect: Rc::default(),
             status: String::new(),
             busy: false,
             serial: 0,
@@ -1903,6 +1937,8 @@ impl SuperMenuWindow {
             file_preview_owner: None,
             file_preview_ticket: None,
             file_preview_enabled: true,
+            #[cfg(windows)]
+            file_drag: Default::default(),
             value_drag: None,
             value_drafts: HashMap::new(),
             value_tasks: HashMap::new(),
@@ -2021,22 +2057,24 @@ impl SuperMenuWindow {
 
     pub fn maintain(handle: WindowHandle<Self>, cx: &mut App) {
         let _ = handle.update(cx, |menu, window, cx| {
-            let state = menu.host.super_menu_state_detail();
-            if SessionKey::from_state(&state).is_none() {
-                if menu.session.is_some() {
-                    menu.hide_inactive(window, cx);
-                }
+            // An unchanged menu needs input maintenance, but no JSON snapshot
+            // of every root row on the UI thread at each host tick.
+            if menu.session.is_none() && !menu.host.super_menu_active() {
                 return;
             }
-            if SessionKey::from_state(&state) != menu.session {
+            if !menu.session.as_ref().is_some_and(|key| key.is_current(&menu.host)) {
+                let state = menu.host.super_menu_state_detail();
+                let Some(next) = SessionKey::from_state(&state) else {
+                    if menu.session.is_some() {
+                        menu.hide_inactive(window, cx);
+                    }
+                    return;
+                };
                 // Creating a root reserves its core generation before the
                 // slow environment read completes. Keep this UI busy until
                 // the replacement id is published; do not re-enable old rows.
                 if menu.category_task.is_some()
-                    && SessionKey::from_state(&state)
-                        .as_ref()
-                        .zip(menu.session.as_ref())
-                        .is_some_and(|(next, old)| next.id == old.id)
+                    && menu.session.as_ref().is_some_and(|old| next.id == old.id)
                 {
                     return;
                 }
@@ -2049,6 +2087,10 @@ impl SuperMenuWindow {
                     });
                     let _ = platform::overlay_show(window, menu.host.host_hwnd(), rect);
                 }
+            }
+            #[cfg(windows)]
+            if menu.poll_file_drag(cx) {
+                return;
             }
             if let Ok(Some(error)) = platform::take_error(window) {
                 menu.status = error;
@@ -2200,6 +2242,8 @@ impl SuperMenuWindow {
     }
 
     fn retire(&mut self, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        { self.file_drag = Default::default(); }
         self.suspend_browsers(cx);
         // Browsers belong to this presentation. A fresh hotkey invocation
         // must not restore an invisible panel, draft or stale destination.
@@ -2221,6 +2265,9 @@ impl SuperMenuWindow {
         self.serial = self.serial.wrapping_add(1);
         self.category_request = self.category_request.wrapping_add(1);
         self.columns.clear();
+        self.cascade = cascade::Cascade::default();
+        self.hints.cancel(cx);
+        self.hint_rect.set(None);
         self.clips.clear();
         self.clips_total = 0;
         self.clips_more = false;
@@ -2570,6 +2617,8 @@ impl SuperMenuWindow {
     }
 
     fn change_category(&mut self, category: Category, cx: &mut Context<Self>) {
+        self.hints.cancel(cx);
+        self.cascade.cancel();
         self.cancel_file_preview();
         let Some(key) = self.session.clone() else {
             return;
@@ -2629,28 +2678,42 @@ impl SuperMenuWindow {
         let Some(key) = self.session.clone() else {
             return;
         };
-        if !self.current(&key) || index + 1 >= MAX_COLUMNS || (!context && !enabled(&node)) {
+        if !self.current(&key) || index >= self.columns.len() || index + 1 >= MAX_COLUMNS
+            || (!context && !enabled(&node)) {
             return;
         }
+        self.cascade.cancel();
         let parent = text(&node, "id");
         let collection = node_collection(context);
         if self
             .columns
             .get(index + 1)
-            .is_some_and(|col| col.parent == parent && col.collection == collection)
+            .is_some_and(|col| col.requested() == (parent.as_str(), collection) && col.status != "Error")
         {
             return;
         }
         self.cancel_file_preview();
-        self.columns.truncate(index + 1);
+        self.active_value = None;
         self.column_tasks
             .retain(|task_index, _| *task_index <= index);
         self.serial = self.serial.wrapping_add(1);
         let nonce = self.serial;
-        let mut column = Column::from_page(parent, collection, anchor_y, &Value::Null);
-        column.loading = true;
-        column.nonce = nonce;
-        self.columns.push(column);
+        // Keep a window action panel in motion during a live state lookup.
+        // Its old labels remain visible, but the staged column cannot accept
+        // commands or shortcuts until the new entry has been installed.
+        let slide_actions = !context && window_visual(&node).is_some()
+            && self.columns.get(index + 1).is_some_and(|col| col.collection == "children")
+            && column_parent(&self.columns, index + 1).and_then(window_visual).is_some();
+        let keep_digits = slide_actions && (self.columns[index + 1].pending.as_ref().is_some_and(|p| p.keep_digits)
+            || self.window_keys_bound && self.active_window_actions().is_some_and(|c| c.entry == self.columns[index + 1].entry));
+        Column::stage(&mut self.columns, index + 1, parent, collection, anchor_y, nonce);
+        if slide_actions {
+            let col = &mut self.columns[index + 1];
+            col.anchor_y = anchor_y;
+            if let Some(pending) = &mut col.pending {
+                pending.keep_digits = keep_digits;
+            }
+        }
         self.load_column(index + 1, false, key, nonce, cx);
         cx.notify();
     }
@@ -2666,43 +2729,56 @@ impl SuperMenuWindow {
         let Some(column) = self.columns.get(index) else {
             return;
         };
-        let parent = column.parent.clone();
-        let collection = column.collection;
-        let whole_column = collection == "children" && column_parent(&self.columns, index)
-            .is_some_and(|parent| window_visual(parent).is_some() || parent["role"] == "window-opacity-menu");
+        let (parent, collection) = column.requested();
+        let parent = parent.to_owned();
+        let staged = column.pending.is_some();
+        let whole_column = collection == "children" && index > 0 && self.columns[index - 1].items.iter()
+            .any(|node| node["id"] == parent && (window_visual(node).is_some() || node["role"] == "window-opacity-menu"));
         let cursor = if append { column.cursor.clone() } else { None };
         let presentation = self.value_presentation;
         let host = self.host.clone();
+        // Start the query before yielding to a redraw of the outgoing panel.
+        let load_key = key.clone();
+        let load_parent = parent.clone();
+        let mut load = cx.background_executor().spawn(async move {
+            load_menu_column(&host, &load_key, &load_parent, collection, cursor.as_deref(), whole_column)
+        });
         let task = cx.spawn(async move |this, cx| {
-            let load_key = key.clone();
-            let load_parent = parent.clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    load_menu_column(&host, &load_key, &load_parent,
-                        collection, cursor.as_deref(), whole_column)
-                })
-                .await;
+            let current = |menu: &Self| menu.value_presentation == presentation && menu.current(&key)
+                && menu.columns.get(index).is_some_and(|col| {
+                    col.nonce == nonce && col.requested() == (parent.as_str(), collection)
+                });
+            // A quick reply swaps pages in one paint, without a one-row
+            // loading card. Slow folders still get visible progress.
+            let result = tokio::select! {
+                biased;
+                result = &mut load => result,
+                _ = gpui::Timer::after(cascade::SHOW_LOADING), if staged => {
+                    let _ = this.update(cx, |menu, cx| {
+                        if current(menu) {
+                            menu.columns[index].reveal();
+                            cx.notify();
+                        }
+                    });
+                    load.await
+                }
+            };
             let _ = this.update(cx, |menu, cx| {
-                if !menu.current(&key)
-                    || !menu.columns.get(index).is_some_and(|col| {
-                        col.nonce == nonce && col.parent == parent && col.collection == collection
-                    })
-                    || menu.value_presentation != presentation
-                {
+                if !current(menu) {
                     return;
                 }
                 menu.column_tasks.remove(&index);
+                menu.columns[index].reveal();
                 menu.cancel_file_preview();
                 match result {
                     Ok(page) => {
                         let old = if append {
-                            menu.columns[index].items.clone()
+                            std::mem::take(&mut menu.columns[index].items)
                         } else {
                             Vec::new()
                         };
                         let y = menu.columns[index].anchor_y;
-                        let mut col = Column::from_page(parent, collection, y, &page)
+                        let mut col = Column::from_page(parent.clone(), collection, y, &page)
                             .refresh_of(&menu.columns[index]);
                         col.nonce = nonce;
                         if append {
@@ -2719,8 +2795,7 @@ impl SuperMenuWindow {
                     Err(error) => {
                         menu.columns[index].loading = false;
                         menu.columns[index].status = "Error".to_string();
-                        menu.columns[index].message = error.clone();
-                        menu.status = error;
+                        menu.columns[index].message = error;
                     }
                 }
                 cx.notify();
@@ -2963,7 +3038,10 @@ impl SuperMenuWindow {
         if !self.session.as_ref().is_some_and(|key| self.current(key)) {
             return false;
         }
-        if down { self.cancel_file_preview(); }
+        if down {
+            self.hints.cancel(cx);
+            self.cancel_file_preview();
+        }
         if self.bookmark_delete.is_some() {
             if down && matches!(key, "escape" | "Escape") {
                 self.bookmark_delete = None;
@@ -3014,7 +3092,9 @@ impl SuperMenuWindow {
             return false;
         }
         if let [digit @ b'1'..=b'7'] = key.as_bytes() {
-            if !self.window_keys_bound { return false; }
+            // During a dwell the pointer can name a different window than
+            // the visible shortcuts. Never send an operation to the old one.
+            if !self.window_keys_bound || self.cascade.switching() { return false; }
             let Some(node) = self.active_window_actions().and_then(|column| {
                 column.items.iter().find(|node| window_action_digit(node) == Some(*digit - b'0'))
             }) else { return false };
@@ -3255,6 +3335,9 @@ impl SuperMenuWindow {
                     if window_visual(item).is_some() || window_visual(patched).is_some() {
                         col.window_titles.take();
                     }
+                    if window_titles::file_path(item).is_some() || window_titles::file_path(patched).is_some() {
+                        col.file_titles.take();
+                    }
                     *item = patched.clone();
                 } else if let Some(percent) = opacity {
                     if item["id"] == patched["payload"]["opacityMenu"] {
@@ -3426,6 +3509,7 @@ impl SuperMenuWindow {
     /// File items reuse the file category's nodes: folders expand through the
     /// disclosure button and right-click opens the same context menu.
     fn load_clip_files(&mut self, item: &Value, cx: &mut Context<Self>) {
+        self.cascade.cancel();
         self.cancel_file_preview();
         self.columns.truncate(1);
         self.column_tasks.retain(|index, _| *index == 0);
@@ -3804,7 +3888,7 @@ impl SuperMenuWindow {
     }
 
     fn request_bookmark_icons(&mut self, cx: &mut Context<Self>) {
-        if self.bookmark_icon_task.is_some() || self.session.is_none() {
+        if self.category == Category::Window || self.bookmark_icon_task.is_some() || self.session.is_none() {
             return;
         }
         let mut visible = Vec::new();
@@ -3923,6 +4007,7 @@ impl SuperMenuWindow {
         row: usize,
         node: &Value,
         y: f32,
+        window_digits: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if node["kind"].as_str() == Some("Separator") {
@@ -3934,18 +4019,42 @@ impl SuperMenuWindow {
             }
                 .into_any_element();
         }
-        let mut node = node.clone();
-        self.bookmark_setup.prepare_install_row(&mut node);
-        let invoke_node = node.clone();
-        let hover_node = node.clone();
-        let context_node = node.clone();
-        let row_key = self.session.clone();
+        // During a slide the parent is painted on every frame. Capture a
+        // shared identity, not a copy of the JSON tree per event listener.
+        let row_key = Rc::new(self.session.clone());
         let row_presentation = self.value_presentation;
-        let pointer_key = row_key.clone();
-        let context_key = row_key.clone();
-        let hover_key = row_key.clone();
         let row_entry = self.columns[index].entry;
-        let invoke_key = row_key.clone();
+        let hint_row = hint::Row { index, row, entry: row_entry };
+        let row_id = Rc::new(node["id"].clone());
+        let event_key = row_key.clone();
+        let event_node = move |menu: &Self| {
+            if !menu.render_current(&event_key, row_presentation) {
+                return None;
+            }
+            let col = menu.columns.get(index)?;
+            if col.pending.is_some() || col.entry != row_entry {
+                return None;
+            }
+            let current = col.items.get(row).filter(|item| item["id"] == *row_id)?;
+            let mut current = current.clone();
+            menu.bookmark_setup.prepare_install_row(&mut current);
+            Some(current)
+        };
+        let for_context = event_node.clone();
+        let for_hover = event_node.clone();
+        let for_click = event_node.clone();
+        let mut install;
+        let node = if node["role"] == bookmark_setup::INSTALL {
+            install = node.clone();
+            self.bookmark_setup.prepare_install_row(&mut install);
+            &install
+        } else {
+            node
+        };
+        #[cfg(windows)]
+        let drag_id = file_drag::file_id(&node).map(str::to_owned);
+        let label_width = hint::eligible(node).then(|| Rc::new(Cell::new(px(0.))));
+        let hover_width = label_width.clone();
         let active = enabled(&node);
         let t = self.tokens.theme(self.dark);
         let hover = color(&t.hover);
@@ -3954,7 +4063,7 @@ impl SuperMenuWindow {
         let expanded = self
             .columns
             .get(index + 1)
-            .is_some_and(|col| col.parent == node["id"].as_str().unwrap_or(""));
+            .is_some_and(|col| col.requested().0 == node["id"].as_str().unwrap_or(""));
         let content_height = row_content_height(&node, font, icon_size);
         let row_bounds = self.row_bounds.clone();
         let mut item = rsx! {
@@ -3983,9 +4092,13 @@ impl SuperMenuWindow {
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |menu, _, _, cx| {
-                    if !menu.render_current(&pointer_key, row_presentation) {
+                cx.listener(move |menu, _event: &gpui::MouseDownEvent, _, cx| {
+                    if !menu.render_current(&row_key, row_presentation) {
                         return;
+                    }
+                    #[cfg(windows)]
+                    if let Some(id) = &drag_id {
+                        menu.arm_file_drag(hint_row, id, _event.position);
                     }
                     menu.content_pointer();
                     cx.stop_propagation();
@@ -3994,24 +4107,26 @@ impl SuperMenuWindow {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |menu, _, _, cx| {
-                    if !menu.render_current(&context_key, row_presentation) {
-                        return;
-                    }
+                    let Some(context_node) = for_context(menu) else { return };
                     menu.content_pointer();
                     cx.stop_propagation();
                     if context_node["hasContextMenu"].as_bool() == Some(true) {
                         let y = menu.row_anchor(index, row, y);
-                        menu.open_column(index, context_node.clone(), true, y, cx);
+                        menu.open_column(index, context_node, true, y, cx);
                     }
                 }),
             )
             .on_hover(cx.listener(move |menu, hovered: &bool, window, cx| {
-                if !menu.render_current(&hover_key, row_presentation)
-                    || !menu.columns.get(index).is_some_and(|col| col.entry == row_entry
-                        && col.items.get(row).is_some_and(|node| node["id"] == hover_node["id"])) {
+                let Some(hover_node) = for_hover(menu) else { return };
+                #[cfg(windows)]
+                if *hovered && menu.file_drag.tracking() {
                     return;
                 }
+                if let Some(width) = &hover_width {
+                    menu.hints.hover(hint::Target::Label(hint_row, width.get()), *hovered, window, cx);
+                }
                 if !*hovered {
+                    menu.cascade.leave(row_entry, row);
                     menu.leave_file_preview(row_entry, row);
                     return;
                 }
@@ -4026,26 +4141,17 @@ impl SuperMenuWindow {
                 if menu.category == Category::File && menu.browsing() {
                     return;
                 }
-                if *hovered && enabled(&hover_node) {
-                    if expandable(&hover_node) {
-                        let y = menu.row_anchor(index, row, y);
-                        menu.open_column(index, hover_node.clone(), false, y, cx);
-                    } else if menu.columns.len() > index + 1 {
-                        menu.cancel_file_preview();
-                        menu.columns.truncate(index + 1);
-                        menu.column_tasks
-                            .retain(|task_index, _| *task_index <= index);
-                        cx.notify();
-                    }
-                    if file_preview::content_for_node(&hover_node).is_some() {
-                        menu.preview_file(index, row, &hover_node, window);
-                    } else {
-                        menu.cancel_file_preview();
-                    }
+                menu.hover_branch(index, row, &hover_node, y, cx);
+                if file_preview::content_for_node(&hover_node).is_some() {
+                    menu.preview_file(index, row, &hover_node, window);
+                } else {
+                    menu.cancel_file_preview();
                 }
             }))
             .on_click(cx.listener(move |menu, event: &gpui::ClickEvent, window, cx| {
-                if !menu.render_current(&invoke_key, row_presentation) {
+                let Some(invoke_node) = for_click(menu) else { return };
+                #[cfg(windows)]
+                if menu.file_drag.consumed {
                     return;
                 }
                 if event.click_count() > 1 {
@@ -4064,13 +4170,13 @@ impl SuperMenuWindow {
                     }
                 }
                 if primary_invokes(&invoke_node) {
-                    menu.invoke_or_confirm(index, invoke_node.clone(), event.modifiers().control, cx);
+                    menu.invoke_or_confirm(index, invoke_node, event.modifiers().control, cx);
                 } else if expandable(&invoke_node) {
                     let y = menu.row_anchor(index, row, y);
-                    menu.open_column(index, invoke_node.clone(), false, y, cx);
+                    menu.open_column(index, invoke_node, false, y, cx);
                 }
             }));
-        let window = window_visual(&node).cloned();
+        let window = window_visual(node);
         let minimized = window.as_ref().is_some_and(|v| v["minimized"].as_bool() == Some(true));
         if node["role"] == "window-opacity-preset" && node["check"]["isChecked"] == true {
             item = item.bg(color(&t.selected)).text_color(color(&t.accent));
@@ -4090,8 +4196,8 @@ impl SuperMenuWindow {
         } else {
             item = item.children(self.node_icon(&node, icon_size));
         }
-        let group = node["visual"]["windowGroup"].as_object().map(|_| node["visual"]["windowGroup"].clone());
-        let field = node["visual"]["field"].as_object().map(|_| node["visual"]["field"].clone());
+        let group = node["visual"]["windowGroup"].is_object().then_some(&node["visual"]["windowGroup"]);
+        let field = node["visual"]["field"].is_object().then_some(&node["visual"]["field"]);
         // Hover opens the window or group submenu. Keep the list clear of duplicate tooltips.
         if let Some(window) = &window {
             let col = &self.columns[index];
@@ -4134,35 +4240,33 @@ impl SuperMenuWindow {
                         {text(field, "label")}
                     </div>
                 })
-                .child(div().flex_1().min_w_0().child(text(field, "value")))
-                .tooltip(crate::settings::settings_help(
-                    format!("{}\n{}", text(&node, "description"), tr("点击复制", "Click to copy")),
-                    t.clone(),
-                ));
+                .child(div().flex_1().min_w_0().child(text(field, "value")));
         } else if node["role"].as_str() == Some("window-copy") {
             // Information is the reason to open this menu: show complete values
             // rather than truncating them like ordinary command labels.
-            item = item.child(div().flex_1().min_w_0().child(node_label(&node)))
-                .tooltip(crate::settings::settings_help(text(&node, "description"), t.clone()));
+            item = item.child(div().flex_1().min_w_0().child(node_label(&node)));
         } else {
-            item = item.child(rsx! {
-                <div flex_1 min_w_0 overflow_hidden whitespace_nowrap text_ellipsis>
-                    {node_label(&node)}
-                </div>
+            let fitted = window_titles::file_path(&node).and_then(|_| {
+                let col = &self.columns[index];
+                col.file_titles.get_or_init(|| window_titles::prepare_files(&col.items)).get(&row)
             });
-            let window_action = window_action_digit(&node).is_some()
-                || matches!(node["role"].as_str(), Some("window-opacity-menu" | "window-opacity-preset"));
-            if !window_action && (!self.file_preview_enabled || self.file_preview_owner.is_none()
-                || file_preview::content_for_node(&node).is_none()) {
-                item = item.tooltip(crate::settings::settings_help({
-                    let label = node_label(&node);
-                    let description = text(&node, "description");
-                    if description.is_empty() || description == label {
-                        label
-                    } else {
-                        format!("{label}\n{description}")
-                    }
-                }, t.clone()));
+            let label = div().relative().flex_1().min_w_0().overflow_hidden().whitespace_nowrap();
+            let label = match fitted {
+                Some(title) => label.child(title.render(font)),
+                None => label.text_ellipsis().child(node_label(&node)),
+            };
+            item = item.child(label.when_some(label_width, |label, width| {
+                label.child(canvas(move |bounds, _, _| width.set(bounds.size.width), |_, _, _, _| {})
+                    .absolute().size_full())
+            }));
+        }
+        if let Some(destination) = node["visual"]["favoriteDestination"].as_str() {
+            let (width, _) = column_metrics(&self.state["style"]);
+            let available = (width - 94.0 - icon_size - font * 7.0).min(width * 0.4);
+            if available >= font * 2.0 {
+                item = item.child(div().flex_none().max_w(px(available)).overflow_hidden()
+                    .whitespace_nowrap().text_ellipsis().text_size(px((font - 1.).max(10.)))
+                    .text_color(color(&t.text_muted)).child(destination.to_owned()));
             }
         }
         if let Some(path) = (self.category == Category::File)
@@ -4177,7 +4281,8 @@ impl SuperMenuWindow {
                 item = item
                     .group(group.clone())
                     .on_mouse_down(MouseButton::Middle, cx.listener(move |menu, _, window, cx| {
-                        if menu.render_current(&middle_key, row_presentation) {
+                        if menu.render_current(&middle_key, row_presentation)
+                            && menu.columns.get(index).is_some_and(|col| col.entry == row_entry && col.pending.is_none()) {
                             menu.content_pointer();
                             cx.stop_propagation();
                             menu.browse_from_menu(middle_path.clone(), true, window, cx);
@@ -4198,13 +4303,14 @@ impl SuperMenuWindow {
                             .group_hover(group, |style| style.opacity(1.0))
                             .hover(move |style| style.bg(hover))
                             .children(self.icon("open-panel", 13.0))
-                            .tooltip(crate::settings::settings_help(tr("在浏览栏打开", "Open here").to_string(), t.clone()))
+                            .on_hover(self.hint_button(Some(hint_row), tr("在浏览栏打开", "Open here"), cx))
                             .on_mouse_down(MouseButton::Left, cx.listener(|menu, _, _, cx| {
                                 menu.content_pointer();
                                 cx.stop_propagation();
                             }))
                             .on_click(cx.listener(move |menu, _, window, cx| {
-                                if !menu.render_current(&browse_key, row_presentation) {
+                                if !menu.render_current(&browse_key, row_presentation)
+                                    || !menu.columns.get(index).is_some_and(|col| col.entry == row_entry && col.pending.is_none()) {
                                     return;
                                 }
                                 cx.stop_propagation();
@@ -4243,9 +4349,7 @@ impl SuperMenuWindow {
             };
             item = item.child(boxed);
         }
-        if let Some(digit) = window_action_digit(&node).filter(|_| {
-            self.window_keys_bound && self.active_window_actions().is_some_and(|column| column.entry == row_entry)
-        }) {
+        if let Some(digit) = window_action_digit(node).filter(|_| window_digits) {
             item = item.child(rsx! {
                 <div flex flex_none items_center justify_center w={px(20.0)} h={px(17.0)}
                     rounded={px(4.0)} border_1 border_color={color(&t.border)}
@@ -4307,6 +4411,7 @@ impl SuperMenuWindow {
                         MouseButton::Left,
                         cx.listener(move |menu, event: &gpui::MouseDownEvent, _, cx| {
                             if !menu.render_current(&slider_key, slider_presentation)
+                                || !menu.row_current(index, row, row_entry, &slider_node)
                                 || !enabled(&slider_node)
                             {
                                 return;
@@ -4339,7 +4444,6 @@ impl SuperMenuWindow {
                     .on_click(|_, _, cx| cx.stop_propagation()),
             );
         } else if expandable(&node) {
-            let expand_node = node;
             item = item.child(
                 // Keep the disclosure inside the row's content box. The shared
                 // action button adds vertical padding and makes folder rows taller.
@@ -4351,16 +4455,13 @@ impl SuperMenuWindow {
                     .children(self.icon("chevron-right", 13.0))
                     .hover(move |style| style.bg(hover))
                     .on_click(cx.listener(move |menu, _, _, cx| {
-                        if !menu.render_current(&row_key, row_presentation) {
-                            return;
-                        }
+                        let Some(expand_node) = event_node(menu) else { return };
                         cx.stop_propagation();
                         let y = menu.row_anchor(index, row, y);
-                        menu.open_column(index, expand_node.clone(), false, y, cx);
+                        menu.open_column(index, expand_node, false, y, cx);
                     })),
             );
         } else if node["hasContextMenu"].as_bool() == Some(true) {
-            let context_node = node;
             item = item.child(rsx! {
                 <div id={("super-context", index * 100_000 + row)} flex flex_none
                     items_center justify_center w={px(24.0)} h={px(content_height)}
@@ -4368,21 +4469,23 @@ impl SuperMenuWindow {
                     "⋮"
                 </div>
             }.hover(move |style| style.bg(hover))
-                .tooltip(crate::settings::settings_help(tr("更多操作", "More").to_string(), t.clone()))
+                .on_hover(self.hint_button(Some(hint_row), tr("更多操作", "More"), cx))
+                .on_mouse_down(MouseButton::Left, cx.listener(|menu, _, _, cx| {
+                    menu.content_pointer();
+                    cx.stop_propagation();
+                }))
                 .on_click(cx.listener(move |menu, _, _, cx| {
-                    if !menu.render_current(&row_key, row_presentation) {
-                        return;
-                    }
+                    let Some(context_node) = event_node(menu) else { return };
                     cx.stop_propagation();
                     let y = menu.row_anchor(index, row, y);
-                    menu.open_column(index, context_node.clone(), true, y, cx);
+                    menu.open_column(index, context_node, true, y, cx);
                 })));
         }
         item.into_any_element()
     }
 
     fn tree(
-        &self,
+        &mut self,
         size: (f32, f32),
         anchor: (f32, f32),
         cx: &mut Context<Self>,
@@ -4392,7 +4495,7 @@ impl SuperMenuWindow {
 
     /// Columns from `start`, cascading beside `first` (the clipboard hub) when given.
     fn tree_from(
-        &self,
+        &mut self,
         start: usize,
         first: Option<Rect>,
         size: (f32, f32),
@@ -4403,21 +4506,28 @@ impl SuperMenuWindow {
         let mut previous = first;
         let mut side = CascadeSide::Right;
         let mut result = Vec::new();
+        let now = Instant::now();
+        let action_entry = self.window_keys_bound.then(|| self.active_window_actions())
+            .flatten().map(|column| column.entry);
         for (index, col) in self.columns.iter().enumerate().skip(start) {
+            if col.waiting_to_appear() {
+                break;
+            }
             let column_key = self.session.clone();
             let column_presentation = self.value_presentation;
             let column_entry = col.entry;
-            let width = if column_parent(&self.columns, index).is_some_and(|p| p["role"] == "window-opacity-menu") {
+            let parent = column_parent(&self.columns, index);
+            let window_menu = parent.is_some_and(window_branch) && col.collection == "children";
+            let window_digits = action_entry == Some(col.entry)
+                || col.pending.as_ref().is_some_and(|p| p.keep_digits);
+            let width = if parent.is_some_and(|p| p["role"] == "window-opacity-menu") {
                 (font * 4.0 + 54.0).min(width)
             } else {
                 width
             };
             // Hover and the disclosure open actions directly beside the target row.
             // Only the right-click information column needs a header or its space.
-            let window_parent = (self.category == Category::Window)
-                .then(|| column_parent(&self.columns, index))
-                .flatten()
-                .filter(|node| window_visual(node).is_some());
+            let window_parent = parent.filter(|node| self.category == Category::Window && window_visual(node).is_some());
             let info_parent = window_parent.filter(|_| col.collection == "context-menu");
             let thumbnail = info_parent.is_some()
                 && window_thumbnails_enabled(&self.state["style"]);
@@ -4425,7 +4535,7 @@ impl SuperMenuWindow {
                 None
             } else if index == 0 {
                 Some(tr("单击切换 · 悬停操作 · 右键信息", "Click to switch · Hover for actions · Right-click for info"))
-            } else if self.window_keys_bound && self.active_window_actions().is_some_and(|column| column.entry == col.entry) {
+            } else if window_digits {
                 Some(tr("按数字键执行 · 右键窗口查看信息", "Press a number · Right-click a window for info"))
             } else if window_parent.is_some() && col.collection == "children" {
                 Some(tr("右键窗口查看信息", "Right-click a window for info"))
@@ -4447,13 +4557,22 @@ impl SuperMenuWindow {
             // The root never rises at all: every category starts at one top.
             let strip = self.strip_rect(size);
             let ceiling = if previous.is_none() { anchor.1 } else { strip.y + strip.height + 8.0 };
+            let full_height = height;
             let height = height.min((size.1 - EDGE - ceiling).max(70.0));
-            let (rect, next_side) = column_rect(previous, side, anchor, col.anchor_y, width, height, size);
+            let (mut rect, next_side) = column_rect(previous, side, anchor, col.anchor_y, width, height, size);
+            if previous.is_some() {
+                // Animate the clamped panel, not a nominal row offset. Feed the
+                // same intermediate bounds to hit testing, previews and paint.
+                rect.y = self.cascade.position(col.popup, rect.y, now, window_menu);
+                rect.height = rect.height.min((size.1 - EDGE - rect.y).max(1.0));
+            }
             self.column_rects.borrow_mut().insert(index, rect);
             previous = Some(rect);
             side = next_side;
             let mut card = self
-                .panel(("super-column", index))
+                // Give the rows a fresh input scope on a page swap. A press
+                // on the outgoing page must never release on the incoming one.
+                .panel(("super-column", column_entry))
                 // Opaque painting alone does not occlude GPUI hitboxes. Block
                 // parent hover/click/scroll even when this column flips over it.
                 .occlude()
@@ -4499,7 +4618,7 @@ impl SuperMenuWindow {
             }
             if col.loading && col.items.is_empty() {
                 card = card.child(div().p(px(12.0)).child(tr("加载中…", "Loading…")));
-            } else if col.items.is_empty() {
+            } else if col.items.is_empty() && col.status != "Error" {
                 card = card.child(div().p(px(12.0)).child(if col.message.is_empty() {
                     tr("没有菜单项", "No menu items").to_string()
                 } else {
@@ -4507,16 +4626,34 @@ impl SuperMenuWindow {
                 }));
             } else {
                 let mut y = rect.y + setup_height;
+                // Window and group rows have known single/two-line heights.
+                // Keep their scroll slots, but skip offscreen text shaping,
+                // icons and listeners. Mixed and wrapping columns use full layout.
+                let window_range = (full_height > rect.height && col.items.iter().all(window_branch))
+                    .then(|| {
+                        let scroll = crate::smooth_wheel::scroll_handle(("super-column", column_entry), cx);
+                        let offset = (-f32::from(scroll.offset().y)).clamp(0., full_height - rect.height);
+                        let top = rect.y + offset;
+                        (top - 64., top + rect.height + 64.)
+                    });
                 for (row, node) in col.items.iter().enumerate() {
+                    let height = row_height(self.category, &self.state["style"], node, font);
+                    if window_range.is_some_and(|(top, bottom)| y + height < top || y > bottom) {
+                        self.row_bounds.borrow_mut().remove(&(index, row));
+                        card = card.child(div().flex_none().h(px(height)));
+                        y += height;
+                        continue;
+                    }
                     card = card.child(self.node_row(
                         index,
                         row,
                         node,
                         // Nominal fallback until the row has been painted.
                         y,
+                        window_digits,
                         cx,
                     ));
-                    y += row_height(self.category, &self.state["style"], node, font);
+                    y += height;
                 }
             }
             if col.status == "Error" {
@@ -4544,16 +4681,20 @@ impl SuperMenuWindow {
                         }),
                 );
             }
-            // `super-menu-column-in`: 120ms ease-out, opacity and translateX(-4px).
+            // The window action card is already next to the hovered row. Keep
+            // the first frame legible; its stable popup id prevents re-entry.
             if motion::reduced_motion() {
                 result.push(card.into_any_element());
             } else {
                 let left = rect.x;
                 result.push(
                     card.with_animation(
-                        ("super-column-in", col.entry),
-                        motion::enter(motion::POPUP_ENTER, motion::EASE_OUT),
-                        move |card, t| card.opacity(t).left(px(left - 4.0 * (1.0 - t))),
+                        ("super-column-in", col.popup),
+                        motion::enter(if window_menu { cascade::WINDOW_ENTER } else { motion::POPUP_ENTER }, motion::EASE_OUT),
+                        move |card, t| {
+                            let t = if window_menu { 0.65 + 0.35 * t } else { t };
+                            card.opacity(t).left(px(left - 4.0 * (1.0 - t)))
+                        },
                     )
                     .into_any_element(),
                 );
@@ -5265,7 +5406,7 @@ impl SuperMenuWindow {
                 .children(self.icon(category.icon(), STRIP_ICON)
                     .map(|icon| if active { icon.text_color(color(&t.accent)) } else { icon }));
             tab = if icon_only {
-                tab.tooltip(crate::settings::settings_help(category.label().to_string(), t.clone()))
+                tab.on_hover(self.hint_button(None, category.label(), cx))
             } else {
                 tab.child(
                     rsx! {
@@ -5293,8 +5434,7 @@ impl SuperMenuWindow {
             .when(!self.settings_open, |gear| gear.hover(move |style| style.bg(hover)))
             .children(self.icon("gear", 16.0)
                 .map(|icon| if self.settings_open { icon.text_color(color(&t.accent)) } else { icon }))
-            .tooltip(crate::settings::settings_help(
-                tr("菜单设置（也可右键分类）", "Menu settings (or right-click a category)").to_string(), t.clone()))
+            .on_hover(self.hint_button(None, tr("菜单设置（也可右键分类）", "Menu settings (or right-click a category)"), cx))
             .on_mouse_down(MouseButton::Left, cx.listener(|menu, _, _, cx| {
                 menu.content_pointer();
                 cx.stop_propagation();
@@ -6042,7 +6182,7 @@ impl SuperMenuWindow {
                         for (row, node) in col.items.iter().enumerate() {
                             // Nominal fallback until the row has been painted.
                             let y = rect.y + 48.0 + row as f32 * 28.0;
-                            preview = preview.child(self.node_row(1, row, node, y, cx));
+                            preview = preview.child(self.node_row(1, row, node, y, false, cx));
                         }
                     }
                     Some(col) if !col.loading => {
@@ -6194,7 +6334,7 @@ impl SuperMenuWindow {
                     .rounded(px(6.0))
                     .cursor_pointer()
                     .hover(move |style| style.bg(danger.opacity(0.12)))
-                    .tooltip(crate::settings::settings_help(tr("删除", "Delete").to_string(), t.clone()))
+                    .on_hover(self.hint_button(None, tr("删除", "Delete"), cx))
                     .children(self.tinted_icon("delete", 14.0, muted))
                     .on_click(cx.listener(|menu, _, _, cx| menu.clip_action("delete", cx))),
             );
@@ -6373,6 +6513,7 @@ impl Render for SuperMenuWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.request_bookmark_sources(cx);
         self.column_rects.borrow_mut().clear();
+        self.hint_rect.set(None);
         self.bind_native_keyboard();
         self.request_node_icons(cx);
         self.request_bookmark_icons(cx);
@@ -6393,24 +6534,57 @@ impl Render for SuperMenuWindow {
         let key_up_key = render_key;
         let move_listener = cx.listener(move |menu, event: &gpui::MouseMoveEvent, _, cx| {
             if menu.render_current(&move_key, presentation) {
+                #[cfg(windows)]
+                if menu.move_file_drag(event, cx) {
+                    return;
+                }
+                menu.cascade.track((f32::from(event.position.x), f32::from(event.position.y)));
+                menu.hints.moved(event.position, cx);
                 menu.move_value_drag(event, cx);
             }
         });
         let cancel_key = self.session.clone();
-        let cancel_pointer = cx.listener(move |menu, _: &gpui::MouseDownEvent, _, _| {
+        let cancel_pointer = cx.listener(move |menu, _event: &gpui::MouseDownEvent, _, cx| {
             if menu.render_current(&cancel_key, presentation) {
+                #[cfg(windows)]
+                menu.file_drag.pointer_down(_event.button);
+                menu.hints.cancel(cx);
+                menu.cascade.cancel();
                 menu.cancel_file_preview();
             }
         });
+        #[cfg(windows)]
+        let release_file = cx.listener(move |menu, event: &gpui::MouseUpEvent, _, _| {
+            if menu.value_presentation == presentation && event.button == MouseButton::Left {
+                menu.file_drag.release(event.position);
+            }
+        });
         let scroll_key = self.session.clone();
-        let cancel_scroll = cx.listener(move |menu, _: &gpui::ScrollWheelEvent, _, _| {
-            if menu.render_current(&scroll_key, presentation) { menu.cancel_file_preview(); }
+        let cancel_exit = cx.listener(move |menu, _: &gpui::MouseExitEvent, _, cx| {
+            if menu.value_presentation == presentation {
+                menu.hints.cancel(cx);
+                menu.cascade.cancel();
+            }
+        });
+        let cancel_scroll = cx.listener(move |menu, _: &gpui::ScrollWheelEvent, _, cx| {
+            if menu.render_current(&scroll_key, presentation) {
+                menu.hints.cancel(cx);
+                menu.cascade.cancel();
+                menu.cancel_file_preview();
+            }
         });
         let pointer_events = canvas(
             |_, _, _| (),
             move |_, _, window, _| {
+                window.on_mouse_event(move |event: &gpui::MouseExitEvent, phase, window, cx| {
+                    if phase == gpui::DispatchPhase::Capture { cancel_exit(event, window, cx); }
+                });
                 window.on_mouse_event(move |event: &gpui::MouseDownEvent, phase, window, cx| {
                     if phase == gpui::DispatchPhase::Capture { cancel_pointer(event, window, cx); }
+                });
+                #[cfg(windows)]
+                window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
+                    if phase == gpui::DispatchPhase::Capture { release_file(event, window, cx); }
                 });
                 window.on_mouse_event(move |event: &gpui::ScrollWheelEvent, phase, window, cx| {
                     if phase == gpui::DispatchPhase::Capture { cancel_scroll(event, window, cx); }
@@ -6546,6 +6720,7 @@ impl Render for SuperMenuWindow {
         if self.dock_waiting() {
             return root;
         }
+        let frame_start = Instant::now();
         match self.category {
             Category::Text => {
                 if let Some(launcher) = &self.text_launcher {
@@ -6553,6 +6728,9 @@ impl Render for SuperMenuWindow {
                     let panel_height = TEXT_PANEL_SIZE.1.min((height - content_top - EDGE).max(1.0));
                     let panel_x = menu_anchor.0.clamp(EDGE, (width - panel_width - EDGE).max(EDGE));
                     let panel_y = content_top;
+                    self.column_rects.borrow_mut().insert(0, Rect {
+                        x: panel_x, y: panel_y, width: panel_width, height: panel_height,
+                    });
                     root = root.child(rsx! {
                         <div id={"super-text-actions-panel"} absolute left={px(panel_x)} top={px(panel_y)}
                             w={px(panel_width)} h={px(panel_height)} min_w_0 min_h_0 overflow_hidden
@@ -6580,13 +6758,18 @@ impl Render for SuperMenuWindow {
                 root = root.children(tree);
             }
         }
+        if self.cascade.needs_frame(&self.columns, frame_start) {
+            window.request_animation_frame();
+        }
+        root = root.children(self.menu_hint(size, strip, window));
         if !self.status.is_empty() {
+            let status_width = (width - EDGE * 2.0).clamp(1., 420.);
             root = root.child(
                 self.panel("super-menu-status")
                     .absolute()
-                    .left(px(strip.x))
+                    .left(px(strip.x.min(width - status_width - EDGE).max(EDGE)))
                     .top(px((height - 100.0).max(EDGE)))
-                    .max_w(px((width - EDGE * 2.0).max(1.0)))
+                    .max_w(px(status_width))
                     .p(px(8.0))
                     .text_size(px(12.0))
                     .child(self.status.clone())

@@ -5237,11 +5237,7 @@ impl Render for SettingsForm {
                     <div w_full min_w_0 flex_none flex flex_col />
                 }.children(rows));
             } else {
-                let group_title = if self.show_trigger_tabs() && self.trigger_tab.actions()
-                    && fields.iter().any(|field| field["key"] == "HotkeyClipToggle") {
-                    tr("剪贴板与菜单", "Clipboard & menus")
-                } else { group.title };
-                let title = settings_search_group_title(self.search_label.as_deref(), group_title);
+                let title = settings_search_group_title(self.search_label.as_deref(), group.title);
                 let mut section = widgets::section(title, s, t);
                 if sectioned {
                     if let Some(anchor) = group.anchor {

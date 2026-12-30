@@ -60,6 +60,97 @@ fn table_lines_dark_grid_uses_local_contrast() {
 }
 
 #[test]
+fn table_lines_faint_grid_survives_high_contrast_text() {
+    for (background, border, text) in [(255, 238, 0), (20, 38, 255)] {
+        let mut image = wired(background, border, 1);
+        // 四个小字块足以改变整张图的明暗分位数，不应抹掉浅色网格。
+        for left in [30, 100] {
+            for top in [25, 75] {
+                for y in top..top + 4 {
+                    for x in left..left + 9 {
+                        pixel(&mut image, x, y, text);
+                    }
+                }
+            }
+        }
+        let grid = detect(&image).unwrap().grid.unwrap();
+        assert_eq!(grid.column_edges, [10, 80, 150]);
+        assert_eq!(grid.row_edges, [10, 60, 110]);
+        assert_eq!(grid.cells.len(), 4);
+    }
+}
+
+#[test]
+fn table_lines_tight_crop_keeps_outer_stroke_centers() {
+    for (background, border, thickness) in [(255, 0, 1), (20, 190, 7)] {
+        let mut image = image(background);
+        let half = thickness / 2;
+        let rows = [half, 60, 120 - half];
+        let columns = [half, 80, 160 - half];
+        for y in rows {
+            line(&mut image, true, y, 0, 160, border, thickness);
+        }
+        for x in columns {
+            line(&mut image, false, x, 0, 120, border, thickness);
+        }
+        let grid = detect(&image).unwrap().grid.unwrap();
+        assert_eq!(grid.row_edges, rows);
+        assert_eq!(grid.column_edges, columns);
+        assert_eq!(grid.cells.len(), 4);
+    }
+}
+
+#[test]
+fn table_lines_single_cropped_edge_keeps_merged_header() {
+    let mut image = image(255);
+    for y in [0, 60, 110] {
+        line(&mut image, true, y, 10, 150, 0, 1);
+    }
+    for x in [10, 150] {
+        line(&mut image, false, x, 0, 110, 0, 1);
+    }
+    line(&mut image, false, 80, 60, 110, 0, 1);
+    let grid = detect(&image).unwrap().grid.unwrap();
+    assert_eq!(grid.row_edges, [0, 60, 110]);
+    assert_eq!(grid.column_edges, [10, 80, 150]);
+    assert_eq!(grid.cells.len(), 3);
+    assert_eq!(grid.cells[0].colspan, 2);
+}
+
+#[test]
+fn table_lines_narrow_margins_are_not_outer_strokes() {
+    for margin in [1, 3, 6, 12] {
+        let mut image = image(255);
+        let rows = [margin, 60, 120 - margin];
+        let columns = [margin, 80, 160 - margin];
+        for y in rows {
+            line(&mut image, true, y, margin, 160 - margin, 0, 1);
+        }
+        for x in columns {
+            line(&mut image, false, x, margin, 120 - margin, 0, 1);
+        }
+        let grid = detect(&image).unwrap().grid.unwrap();
+        assert_eq!(grid.row_edges, rows);
+        assert_eq!(grid.column_edges, columns);
+    }
+}
+
+#[test]
+fn table_lines_no_outer_strokes_does_not_invent_a_frame() {
+    let mut image = image(255);
+    for y in [10, 110] {
+        line(&mut image, true, y, 0, 160, 0, 1);
+    }
+    for x in [10, 150] {
+        line(&mut image, false, x, 0, 120, 0, 1);
+    }
+    let result = detect(&image).unwrap();
+    assert!(result.grid.is_none());
+    assert_eq!(axes(&result.horizontal), [10, 110]);
+    assert_eq!(axes(&result.vertical), [10, 150]);
+}
+
+#[test]
 fn table_lines_striped_grid_keeps_real_borders() {
     let mut image = image(245);
     for y in 61..110 {
