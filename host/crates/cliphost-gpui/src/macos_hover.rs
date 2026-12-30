@@ -947,6 +947,48 @@ mod ui {
             (width, height)
         }
 
+        fn table(&self, width: f32) -> Option<&rich::Table> {
+            let table = self.styled.as_ref()?.table.as_ref()?;
+            (width >= table.rows.first()?.len() as f32 * 28.).then_some(table)
+        }
+
+        fn table_view(&self, table: &rich::Table) -> gpui::Div {
+            let border = color(&self.theme.border);
+            let header = color(&self.theme.hover);
+            let mut grid = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .text_size(px(12.))
+                .line_height(px(17.))
+                .border_l_1()
+                .border_t_1()
+                .border_color(border);
+            for row in &table.rows {
+                let mut cells = div().flex().flex_none().w_full();
+                for cell in row {
+                    cells = cells.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h(px(24.))
+                            .overflow_hidden()
+                            .px(px(4.))
+                            .py(px(3.))
+                            .border_r_1()
+                            .border_b_1()
+                            .border_color(border)
+                            .when(cell.header, |cell| {
+                                cell.font_weight(gpui::FontWeight::BOLD).bg(header)
+                            })
+                            .child(cell.text.clone()),
+                    );
+                }
+                grid = grid.child(cells);
+            }
+            grid
+        }
+
         fn address_preview(&self, window: &Window, cx: &App) -> Option<String> {
             let link = self.source.link.as_ref()?;
             if self.source.masked != cx.try_global::<gpui::TextPaintMask>().is_some() {
@@ -1098,6 +1140,7 @@ mod ui {
             let (width, height) = Self::dimensions(window);
             let t = &self.theme;
             let address = self.address_preview(window, cx);
+            let table = self.table(width);
             let actions = self.actions(cx, address.is_some());
             let toolbar = div()
                 .w_full()
@@ -1115,7 +1158,15 @@ mod ui {
                         .child(
                             self.status
                                 .map(str::to_owned)
-                                .unwrap_or_else(|| self.caption.clone()),
+                                .unwrap_or_else(|| match table {
+                                    Some(table) => format!(
+                                        "{} · {} × {}",
+                                        tr("表格", "Table"),
+                                        table.rows.len(),
+                                        table.rows[0].len(),
+                                    ),
+                                    None => self.caption.clone(),
+                                }),
                         ),
                 )
                 .children(actions.into_iter().map(|action| {
@@ -1185,7 +1236,9 @@ mod ui {
                     // Navigation requires the entire destination in one viewport.
                     return card.child(body.font_family("Menlo").whitespace_nowrap().child(address));
                 }
-                let content = if let Some(styled) = &self.styled {
+                let content = if let Some(table) = table {
+                    body.child(self.table_view(table))
+                } else if let Some(styled) = self.styled.as_ref().filter(|s| s.table.is_none()) {
                     body.child(styled.styled(color(&t.surface).l < 0.5))
                 } else {
                     body.child(self.text.clone())

@@ -172,6 +172,7 @@ static BOOL ecEnable(void) {
 @property(strong) NSMenuItem *queueCopy, *queuePaste, *queueCancel, *queueSeparator;
 @property(strong) NSArray<NSMenuItem *> *shortcutHints;
 @property(strong) NSMenuItem *keysToggle;
+@property(strong) NSMenuItem *returnToggle, *historyActions, *numberReturn, *doubleReturn;
 @property NSUInteger next, total;
 @end
 
@@ -299,9 +300,12 @@ static BOOL ecEnable(void) {
     ec_quick_copy();
 }
 - (void)toggleReturn:(NSMenuItem *)sender {
+    if (sender != self.returnToggle) return;
     bool enabled = sender.state != NSControlStateValueOn;
     if (ec_return_enable(enabled)) {
         sender.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
+        self.historyActions.enabled = enabled;
+        self.numberReturn.state = self.doubleReturn.state = NSControlStateValueOff;
     } else {
         NSAlert *alert = [NSAlert new];
         alert.messageText = self.chinese ? @"请允许辅助功能访问" : @"Allow Accessibility access";
@@ -310,6 +314,14 @@ static BOOL ecEnable(void) {
             @"Allow EaClip in System Settings → Privacy & Security → Accessibility, then choose this option again. Copy still works.";
         [alert runModal];
     }
+}
+- (void)toggleHistoryAction:(NSMenuItem *)sender {
+    if (self.returnToggle.state != NSControlStateValueOn ||
+        (sender != self.numberReturn && sender != self.doubleReturn)) return;
+    // A change applies to the next invocation only. Don't turn a click on
+    // the still-visible list into a paste by changing an open session.
+    ec_return_clear();
+    sender.state = sender.state == NSControlStateValueOn ? NSControlStateValueOff : NSControlStateValueOn;
 }
 - (void)toggleQuick:(NSMenuItem *)sender {
     bool enabled = sender.state != NSControlStateValueOn;
@@ -339,6 +351,14 @@ static BOOL ecEnable(void) {
             item.toolTip = self.chinese ? @"会占用重音键组合。按住 ⌥ 并按一下 `，松开 ⌥ 粘贴。" :
                 @"Uses the grave accent shortcut. Hold Option, tap `, then release Option to paste.";
     }
+    self.numberReturn.title = self.chinese ? @"按数字键回贴" : @"Paste Back with Number Keys";
+    self.numberReturn.toolTip = self.chinese ?
+        @"需开启数字键复制。聚焦历史列表并清空搜索后，按 1–9 或 0 回贴到上方显示的应用。" :
+        @"Requires number-key copy. With history focused and search empty, press 1–9 or 0 to paste to the app shown above the list.";
+    self.doubleReturn.title = self.chinese ? @"双击回贴" : @"Double-Click to Paste Back";
+    self.doubleReturn.toolTip = self.chinese ?
+        @"上方显示目标应用时，单击选择历史记录，双击回贴。其他时候仍按列表复制方式操作。" :
+        @"With a destination shown, click to select a history item and double-click to paste. Otherwise the usual copy setting applies.";
     [self renderShortcuts];
     [self renderQueue];
 }
@@ -370,8 +390,16 @@ static BOOL ecEnable(void) {
     [self entry:ECRecord action:run zh:@"录制屏幕…" en:@"Record Display…"];
     [self entry:ECStop action:run zh:@"停止录屏" en:@"Stop Recording"];
     [self.menu addItem:NSMenuItem.separatorItem];
-    [self entry:0 action:@selector(toggleReturn:) zh:@"本次启用列表回贴    ⌘↩"
+    self.returnToggle = [self entry:0 action:@selector(toggleReturn:) zh:@"本次启用列表回贴    ⌘↩"
              en:@"Enable Paste Back from Lists for This Session    ⌘↩"];
+    self.historyActions = [self entry:0 action:NULL zh:@"历史快捷回贴" en:@"History Paste Back Shortcuts"];
+    self.historyActions.enabled = NO;
+    NSMenu *actions = [[NSMenu alloc] initWithTitle:self.historyActions.title];
+    actions.autoenablesItems = NO;
+    self.numberReturn = [actions addItemWithTitle:@"" action:@selector(toggleHistoryAction:) keyEquivalent:@""];
+    self.doubleReturn = [actions addItemWithTitle:@"" action:@selector(toggleHistoryAction:) keyEquivalent:@""];
+    self.numberReturn.target = self.doubleReturn.target = self;
+    self.historyActions.submenu = actions;
     [self entry:0 action:@selector(toggleQuick:) zh:@"本次启用便捷粘贴    ⌥`"
              en:@"Enable Quick Paste for This Session    ⌥`"];
     [self entry:ECSettings action:run zh:@"设置…" en:@"Settings…"];
@@ -402,6 +430,13 @@ static BOOL ecEnable(void) {
 @end
 
 static EaClipStatus *ecStatus;
+uint32_t ec_history_return_shortcuts(void) {
+    if (!NSThread.isMainThread || ecToken || ecStatus.returnToggle.state != NSControlStateValueOn)
+        return 0;
+    return (ecStatus.numberReturn.state == NSControlStateValueOn ? 1u : 0u) |
+           (ecStatus.doubleReturn.state == NSControlStateValueOn ? 2u : 0u);
+}
+
 void eaclip_macos_status_language(bool chinese) {
     if (!NSThread.isMainThread || !ecStatus || ecStatus.chinese == chinese) return;
     ecStatus.chinese = chinese;
@@ -467,7 +502,7 @@ static void receive(UInt32 action, uint64_t token, void *unused) {
 }
 uint64_t ec_return_capture(void) { return ++captures; }
 void ec_return_clear(void) { clears++; }
-bool ec_return_enable(bool enabled) { return false; }
+bool ec_return_enable(bool enabled) { ec_return_clear(); return true; }
 void *eaclip_queue_snapshot(int32_t pid) { return NULL; }
 void eaclip_queue_release(void *snapshot) {}
 void ec_quick_interrupt(void) {}
@@ -631,6 +666,31 @@ static int ecShortcutSmoke(void) {
         [status performItem:item];
         if (sent != 20+i || lastToken || sends != calls+i+1 || captures != captured) return 47;
     }
+    [status toggleReturn:pasteBack];
+    if (status.historyActions.enabled || ec_history_return_shortcuts()) return 48;
+    [status toggleHistoryAction:status.numberReturn];
+    if (status.numberReturn.state == NSControlStateValueOn) return 49;
+    [status toggleReturn:pasteBack];
+    if (!status.historyActions.enabled || ec_history_return_shortcuts() ||
+        status.historyActions.submenu.numberOfItems != 2) return 50;
+    calls = sends;
+    captured = captures;
+    cleared = clears;
+    [status toggleHistoryAction:status.numberReturn];
+    if (ec_history_return_shortcuts() != 1 || clears != cleared+1) return 51;
+    [status toggleHistoryAction:status.doubleReturn];
+    if (ec_history_return_shortcuts() != 3 || ![status.doubleReturn.title isEqual:@"双击回贴"]) return 52;
+    eaclip_macos_status_language(false);
+    if (ec_history_return_shortcuts() != 3 || ![status.doubleReturn.title hasPrefix:@"Double-Click"] ||
+        ![status.numberReturn.title containsString:@"Number Keys"] || clears != cleared+2) return 53;
+    ecToken = 1;
+    if (ec_history_return_shortcuts()) return 54;
+    ecToken = 0;
+    [status toggleHistoryAction:status.numberReturn];
+    if (ec_history_return_shortcuts() != 2 || clears != cleared+3) return 55;
+    [status toggleReturn:pasteBack];
+    [status toggleReturn:pasteBack];
+    if (ec_history_return_shortcuts() || calls != sends || captured != captures) return 56;
     ecStatus = nil;
     return 0;
 }
@@ -670,6 +730,7 @@ int main(void) {
         puts("History and Favorites passed independent shortcut and target checks.");
         puts("Shortcut editor, preferences, conflict rollback and dispatch passed.");
         puts("Status menu language changes preserved queue, checkmarks and shortcut registrations.");
+        puts("History number and double-click paste back stayed opt-in and session-only.");
     }
     return 0;
 }

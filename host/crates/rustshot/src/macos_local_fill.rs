@@ -1,5 +1,5 @@
-//! A rectangular fill only needs the completed ring color. The caller owns
-//! the scratch bitmap and never passes the editor's source or committed data.
+//! Rectangles and freehand strokes share the same complete ring fill. AppKit
+//! keeps the immutable drawing path. Only the sampled color goes into history.
 use crate::local_fill::{erase_bgra, FillOptions, FillPath, FillStats, MAX_FILL_PIXELS};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -33,11 +33,16 @@ extern "C" fn rustshot_local_fill_padding(width: u32, height: u32) -> u32 {
 
 fn complete(stats: FillStats, expected: u32) -> bool {
     // Boundary fallbacks may use different colors for different pixels.
-    // Only the ring path produces a single, complete, uniform rectangle.
+    // Only the ring path produces a single, complete, uniform fill.
     stats.path == FillPath::Ring && stats.requested == expected && stats.filled == expected
 }
 
-fn rectangle_color(scratch: &mut [u8], width: u32, height: u32) -> Result<u32, Rejected> {
+fn fill_color(
+    scratch: &mut [u8],
+    width: u32,
+    height: u32,
+    brush: Option<&[u8]>,
+) -> Result<u32, Rejected> {
     let options = FillOptions::default();
     let ring = usize::from(options.ring);
     if !valid_area(width, height) {
@@ -51,23 +56,50 @@ fn rectangle_color(scratch: &mut [u8], width: u32, height: u32) -> Result<u32, R
     if scratch.chunks_exact(4).any(|p| p[3] != 255) {
         return Err(Rejected::Transparent);
     }
-    let mut mask = Vec::new();
-    mask.try_reserve_exact(total).map_err(|_| Rejected::Size)?;
-    mask.resize(total, 0u8);
-    let start = (ring * w + ring) * 4;
-    let first: [u8; 4] = scratch[start..start + 4]
-        .try_into()
-        .map_err(|_| Rejected::Size)?;
+    let mut rectangle = Vec::new();
+    let mask = if let Some(mask) = brush {
+        if mask.len() != total {
+            return Err(Rejected::Size);
+        }
+        mask
+    } else {
+        rectangle
+            .try_reserve_exact(total)
+            .map_err(|_| Rejected::Size)?;
+        rectangle.resize(total, 0u8);
+        for y in ring..h - ring {
+            rectangle[y * w + ring..(y + 1) * w - ring].fill(255);
+        }
+        &rectangle
+    };
+    // Never accept a clipped sampling border or infer the color from an
+    // unpainted corner of a bent stroke. Gray8 is binary, with no feathering.
+    let mut start = 0;
+    let mut first = [0; 4];
     let mut uniform = true;
-    for y in ring..h - ring {
-        let a = y * w + ring;
-        let b = (y + 1) * w - ring;
-        mask[a..b].fill(255);
-        uniform = uniform && scratch[4 * a..4 * b].chunks_exact(4).all(|p| p == first);
+    let mut expected = 0;
+    for (y, row) in mask.chunks_exact(w).enumerate() {
+        for (x, &value) in row.iter().enumerate() {
+            if value == 0 {
+                continue;
+            }
+            if value != 255 || x < ring || y < ring || x >= w - ring || y >= h - ring {
+                return Err(Rejected::Incomplete);
+            }
+            let i = (y * w + x) * 4;
+            if expected == 0 {
+                start = i;
+                first.copy_from_slice(&scratch[i..i + 4]);
+            }
+            uniform = uniform && scratch[i..i + 4] == first;
+            expected += 1;
+        }
     }
-    let stats = erase_bgra(scratch, width, height, w * 4, &mask, w, options)
+    if expected == 0 {
+        return Err(Rejected::Incomplete);
+    }
+    let stats = erase_bgra(scratch, width, height, w * 4, mask, w, options)
         .map_err(|_| Rejected::Incomplete)?;
-    let expected = ((w - 2 * ring) * (h - 2 * ring)) as u32;
     if !complete(stats, expected) {
         return Err(Rejected::Incomplete);
     }
@@ -79,25 +111,31 @@ fn rectangle_color(scratch: &mut [u8], width: u32, height: u32) -> Result<u32, R
 }
 
 // AppKit supplies one private, tightly packed, premultiplied BGRA bitmap.
-// Both pointers remain valid and disjoint for this synchronous call.
+// The optional Gray8 mask is tightly packed too. All pointers remain valid
+// and disjoint for this synchronous call. NULL with length zero means a box.
 #[no_mangle]
 unsafe extern "C" fn rustshot_local_fill_color(
     scratch: *mut u8,
     length: usize,
     width: u32,
     height: u32,
+    mask: *const u8,
+    mask_len: usize,
     rgb: *mut u32,
 ) -> i32 {
     if scratch.is_null()
         || rgb.is_null()
         || !valid_area(width, height)
         || length != width as usize * height as usize * 4
+        || (mask.is_null() && mask_len != 0)
+        || (!mask.is_null() && mask_len != length / 4)
     {
         return Rejected::Size as i32;
     }
     std::panic::catch_unwind(|| {
         let data = unsafe { std::slice::from_raw_parts_mut(scratch, length) };
-        match rectangle_color(data, width, height) {
+        let brush = (!mask.is_null()).then(|| unsafe { std::slice::from_raw_parts(mask, mask_len) });
+        match fill_color(data, width, height, brush) {
             Ok(color) => {
                 unsafe {
                     rgb.write(color);
@@ -115,6 +153,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_fill_brush_samples_only_the_stroke_ring_and_leaves_gaps_intact() {
+        // The diagonal's bounding box has a mostly blue border. Only green
+        // pixels surround the actual stroke. Its top-left corner is unpainted.
+        let mut pixels = [220, 20, 10, 255].repeat(32 * 20);
+        let mut mask = vec![0u8; 32 * 20];
+        for x in 2..30 {
+            let y = 2 + (29 - x) * 15 / 27;
+            mask[32 * y + x] = 255;
+        }
+        for (i, value) in mask.iter().enumerate() {
+            if *value == 0 {
+                continue;
+            }
+            for y in i / 32 - 2..=i / 32 + 2 {
+                for x in i % 32 - 2..=i % 32 + 2 {
+                    let j = y * 32 + x;
+                    if mask[j] == 0 {
+                        pixels[j * 4..j * 4 + 4].copy_from_slice(&[5, 183, 17, 255]);
+                    }
+                }
+            }
+        }
+        let before = pixels.clone();
+        let mut rgb = 0;
+        let result = unsafe {
+            rustshot_local_fill_color(
+                pixels.as_mut_ptr(),
+                pixels.len(),
+                32,
+                20,
+                mask.as_ptr(),
+                mask.len(),
+                &mut rgb,
+            )
+        };
+        assert_eq!(result, 0);
+        assert_eq!(rgb, 0x11b705);
+        for (i, &m) in mask.iter().enumerate() {
+            let expected = if m == 0 {
+                &before[i * 4..i * 4 + 4]
+            } else {
+                &[5, 183, 17, 255][..]
+            };
+            assert_eq!(&pixels[i * 4..i * 4 + 4], expected);
+        }
+        assert_eq!(
+            fill_color(&mut pixels, 32, 20, Some(&mask)),
+            Err(Rejected::Unchanged)
+        );
+    }
+
+    #[test]
+    fn local_fill_brush_rejects_empty_short_soft_and_clipped_masks() {
+        let mut pixels = [40, 90, 200, 255].repeat(9 * 7);
+        let mut mask = [0u8; 9 * 7];
+        let mut rgb = 0xabcdef;
+        let before = pixels.clone();
+        for (index, value, len) in [(30, 0, 63), (30, 255, 62), (30, 9, 63), (28, 255, 63)] {
+            mask.fill(0);
+            mask[index] = value;
+            let code = unsafe {
+                rustshot_local_fill_color(
+                    pixels.as_mut_ptr(),
+                    pixels.len(),
+                    9,
+                    7,
+                    mask.as_ptr(),
+                    len,
+                    &mut rgb,
+                )
+            };
+            assert_ne!(code, 0);
+            assert_eq!(pixels, before);
+            assert_eq!(rgb, 0xabcdef);
+        }
+    }
+
+    #[test]
     fn local_fill_rect_samples_the_ring_and_preserves_bgra_channels() {
         let mut pixels = [25, 70, 180, 255].repeat(8 * 7);
         for y in 2..5 {
@@ -125,13 +241,22 @@ mod tests {
         }
         pixels[..4].copy_from_slice(&[0, 0, 0, 255]);
         let mut rgb = 0;
-        let status =
-            unsafe { rustshot_local_fill_color(pixels.as_mut_ptr(), pixels.len(), 8, 7, &mut rgb) };
+        let status = unsafe {
+            rustshot_local_fill_color(
+                pixels.as_mut_ptr(),
+                pixels.len(),
+                8,
+                7,
+                std::ptr::null(),
+                0,
+                &mut rgb,
+            )
+        };
         assert_eq!(status, 0);
         assert_eq!(rgb, 0xb44619);
         assert_eq!(&pixels[..4], &[0, 0, 0, 255]);
         assert!(pixels[4..].chunks_exact(4).all(|p| p == [25, 70, 180, 255]));
-        assert_eq!(rectangle_color(&mut pixels, 8, 7), Err(Rejected::Unchanged));
+        assert_eq!(fill_color(&mut pixels, 8, 7, None), Err(Rejected::Unchanged));
     }
 
     #[test]
@@ -141,7 +266,7 @@ mod tests {
             pixels[4 * index + 3] = 254;
             let before = pixels.clone();
             assert_eq!(
-                rectangle_color(&mut pixels, 5, 5),
+                fill_color(&mut pixels, 5, 5, None),
                 Err(Rejected::Transparent)
             );
             assert_eq!(pixels, before);
@@ -158,7 +283,17 @@ mod tests {
         let mut pixels = [0u8; 4 * 24];
         let mut rgb = 0x123456;
         assert_ne!(
-            unsafe { rustshot_local_fill_color(pixels.as_mut_ptr(), pixels.len(), 5, 5, &mut rgb) },
+            unsafe {
+                rustshot_local_fill_color(
+                    pixels.as_mut_ptr(),
+                    pixels.len(),
+                    5,
+                    5,
+                    std::ptr::null(),
+                    0,
+                    &mut rgb,
+                )
+            },
             0
         );
         assert_eq!(rgb, 0x123456);

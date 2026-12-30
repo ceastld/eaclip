@@ -113,7 +113,7 @@ pub use macos_quick_paste::{MacQuickRow, MacQuickSession};
 #[path = "macos_list_paste.rs"]
 mod macos_list_paste;
 #[cfg(target_os = "macos")]
-pub use macos_list_paste::{MacHistoryOrder, MacListPaste};
+pub use macos_list_paste::{MacHistoryOrder, MacHistoryShortcut, MacListPaste};
 #[path = "reopen_host.rs"]
 mod reopen_host;
 #[cfg(all(windows, feature = "fusion"))]

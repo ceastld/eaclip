@@ -134,6 +134,60 @@ impl Origin {
     }
 }
 
+/// A number or double-click refers to the history the user saw. Remember the
+/// connection and both change counters at query time, before the first paint.
+#[derive(Clone)]
+pub struct MacHistoryShortcut {
+    store: std::sync::Weak<Mutex<AppStore>>,
+    changes: (u64, i64),
+}
+
+impl HostState {
+    /// Run on the paging worker. Never hold the store while querying the host.
+    pub fn macos_history_page<T>(
+        &self,
+        read: impl FnOnce() -> T,
+    ) -> (T, Option<MacHistoryShortcut>) {
+        let store = self.store();
+        let before = store.lock().change_stamp().ok();
+        let page = read();
+        let stamp = before
+            .filter(|stamp| {
+                Arc::ptr_eq(&store, &self.store())
+                    && store.lock().change_stamp().ok() == Some(*stamp)
+            })
+            .map(|changes| MacHistoryShortcut {
+                store: Arc::downgrade(&store),
+                changes,
+            });
+        (page, stamp)
+    }
+}
+
+impl MacHistoryShortcut {
+    // No SQL or blocking lock acquisition in a click/key handler.
+    pub fn current(&self, host: &HostState) -> bool {
+        host.inner.try_lock().is_some_and(|inner| {
+            self.store.ptr_eq(&Arc::downgrade(&inner.store))
+                && inner
+                    .store
+                    .try_lock()
+                    .is_some_and(|db| db.connection().local_change_count() == self.changes.0)
+        })
+    }
+
+    // On the worker check external commits as well as same-process writes.
+    fn matches(&self, selection: &Selection) -> bool {
+        matches!(selection.origin, Origin::List { .. })
+            && !selection.favorite
+            && !selection.plain
+            && selection.ids.len() == 1
+            && selection.changes == self.changes.0
+            && self.store.ptr_eq(&Arc::downgrade(&selection.store))
+            && selection.store.lock().change_stamp().ok() == Some(self.changes)
+    }
+}
+
 struct Selection {
     origin: Origin,
     ids: Vec<String>,
@@ -490,6 +544,10 @@ mod native {
     }
 
     impl MacListPaste {
+        pub fn matches_history_shortcut(&self, shortcut: &MacHistoryShortcut) -> bool {
+            shortcut.matches(&self.selection)
+        }
+
         pub async fn wait_after_activation<F: std::future::Future>(
             &self,
             host: &HostState,

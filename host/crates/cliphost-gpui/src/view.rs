@@ -367,6 +367,10 @@ pub struct ClipboardPreview {
     native_hover_tickets: hover_binding::HoverBindings,
     #[cfg(target_os = "macos")]
     macos_hover: macos_hover::Controller,
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    first_history_click: macos_return_ui::FirstClick,
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    history_shortcut_stamp: Option<cliphost_core::host::MacHistoryShortcut>,
     native_drag_over: Option<u64>,
     native_dragging: bool,
     native_suppress_click: Option<Instant>,
@@ -732,6 +736,10 @@ impl ClipboardPreview {
             native_hover_tickets: hover_binding::HoverBindings::default(),
             #[cfg(target_os = "macos")]
             macos_hover: macos_hover::Controller::default(),
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            first_history_click: macos_return_ui::FirstClick::default(),
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            history_shortcut_stamp: None,
             native_drag_over: None,
             native_dragging: false,
             native_suppress_click: None,
@@ -2335,9 +2343,20 @@ impl ClipboardPreview {
             let page = cx
                 .background_executor()
                 .spawn(async move {
+                    #[cfg(all(target_os = "macos", feature = "fusion"))]
+                    {
+                        let read = || model.query(&request, &query, 0, take);
+                        match model.host() {
+                            Some(host) => host.macos_history_page(read),
+                            None => (read(), None),
+                        }
+                    }
+                    #[cfg(not(all(target_os = "macos", feature = "fusion")))]
                     model.query(&request, &query, 0, take)
                 })
                 .await;
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            let (page, shortcut_stamp) = page;
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
@@ -2415,6 +2434,8 @@ impl ClipboardPreview {
                 if let Some(anchor) = scroll_anchor {
                     this.list.scroll_to(anchor);
                 }
+                #[cfg(all(target_os = "macos", feature = "fusion"))]
+                { this.history_shortcut_stamp = shortcut_stamp; }
                 this.page = page;
                 this.committed_query = Some(committed_query);
                 this.sync_history_top_button(cx);
@@ -6351,6 +6372,8 @@ impl ClipboardPreview {
         index: usize,
         row: PreviewRow,
         now: chrono::DateTime<chrono::Utc>,
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        history_offer: Option<Rc<macos_return_ui::HistoryOffer>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -6847,6 +6870,11 @@ impl ClipboardPreview {
                     HistoryClickRoute::List => {}
                 }
                 this.restore_no_focus(window);
+                #[cfg(all(target_os = "macos", feature = "fusion"))]
+                if this.history_click_return(history_offer.as_deref(), index, &click_id, event, window, cx) {
+                    cx.notify();
+                    return;
+                }
                 let mode = this.configuration["clipListExecuteMode"]
                     .as_i64()
                     .unwrap_or(1);
@@ -7145,10 +7173,19 @@ impl Render for ClipboardPreview {
             UiModel::Fixture(model) => model.fixture().items.iter().map(|item| item.create_time)
                 .max().unwrap_or_else(chrono::Utc::now),
         };
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let return_target = self.model.host().and_then(|host| crate::macos_return::destination(&host));
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let history_offer = return_target.as_ref().and_then(|target| self.history_offer(target, window, cx));
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let mouse_offer = history_offer.clone();
         let list = list(self.list.clone(), move |index, window, cx| {
             weak.update(cx, |this, cx| {
                 let row = this.page.rows[index].clone();
-                this.row(index, row, now, window, cx)
+                this.row(index, row, now,
+                    #[cfg(all(target_os = "macos", feature = "fusion"))]
+                    mouse_offer.clone(),
+                    window, cx)
             })
             .unwrap_or_else(|_| div().into_any_element())
         })
@@ -7670,19 +7707,21 @@ impl Render for ClipboardPreview {
             })
             .unwrap_or_default();
         #[cfg(all(target_os = "macos", feature = "fusion"))]
-        let return_target = self.model.host().and_then(|host| crate::macos_return::destination(&host));
-        #[cfg(all(target_os = "macos", feature = "fusion"))]
         let return_hint = return_target.as_ref().map(|target| self.macos_return_hint(target, window, cx));
         let multi = self.multi_select_snapshot(window, cx);
         let multi_keys = multi.clone();
         let element = div()
-            .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+            .capture_any_mouse_down(cx.listener(|this, _event: &gpui::MouseDownEvent, _, _| {
+                #[cfg(all(target_os = "macos", feature = "fusion"))]
+                this.first_history_click.mouse_down(_event);
                 if !this.favorites_active {
                     this.cancel_native_hover();
                     this.history_idle.activity(Instant::now());
                 }
             }))
             .capture_key_down(cx.listener(|this,event:&gpui::KeyDownEvent,window,cx| {
+                #[cfg(all(target_os = "macos", feature = "fusion"))]
+                { this.first_history_click = macos_return_ui::FirstClick::default(); }
                 if !this.favorites_active {
                     this.history_idle.activity(Instant::now());
                 }
@@ -7827,7 +7866,13 @@ impl Render for ClipboardPreview {
                     &event.keystroke.key, modifiers, event.is_held,
                 ) {
                     this.select_single(index);
-                    this.execute_selected("copy", cx);
+                    #[cfg(feature = "fusion")]
+                    let handled = this.history_number_return(history_offer.as_deref(), index, window, cx);
+                    #[cfg(not(feature = "fusion"))]
+                    let handled = false;
+                    if !handled {
+                        this.execute_selected("copy", cx);
+                    }
                     cx.notify();
                     window.prevent_default();
                     cx.stop_propagation();

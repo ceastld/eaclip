@@ -1,0 +1,193 @@
+#import "frames.h"
+
+// Only the source poster is drawn here. All selection, tools, preview and
+// committed ink are drawn by the editor through the normal responder path.
+static NSColor *ecPosterInk(unsigned rgb) {
+    return [NSColor colorWithSRGBRed:(rgb>>16)/255.0 green:((rgb>>8)&255)/255.0 blue:(rgb&255)/255.0 alpha:1];
+}
+
+static void ecPosterText(NSString *text, CGFloat x, CGFloat y, CGFloat size, CGFloat weight,
+                         CGFloat tracking, unsigned rgb) {
+    [text drawAtPoint:NSMakePoint(x,y) withAttributes:@{
+        NSFontAttributeName:[NSFont systemFontOfSize:size weight:weight],
+        NSForegroundColorAttributeName:ecPosterInk(rgb), NSKernAttributeName:@(tracking)
+    }];
+}
+
+static id ecEditorPoster(void) {
+    CGContextRef g = rseBitmap(1200,750);
+    if (!g) return nil;
+    [NSGraphicsContext saveGraphicsState];
+    @try {
+        CGContextTranslateCTM(g,0,750);
+        CGContextScaleCTM(g,1,-1);
+        NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:g flipped:YES];
+        const unsigned navy = 0x103454, paper = 0xfff9e9, coral = 0xff663a;
+        [ecPosterInk(0x294b59) setFill];
+        NSRectFill(NSMakeRect(0,0,1200,750));
+        [ecPosterInk(paper) setFill];
+        NSRectFill(NSMakeRect(76,42,1048,568));
+        // Letterpress-style identity, event details and a fictitious ticket.
+        for (int i=0;i<3;++i) {
+            [ecPosterInk(i==2 ? coral : navy) setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(126+10*i,96-i*4,7,17+i*4)
+                                             xRadius:3.5 yRadius:3.5] fill];
+        }
+        ecPosterText(@"QINGYU   /   DESIGN WEEK",172,92,16,NSFontWeightBold,1.3,navy);
+        ecPosterText(@"2026",539,91,17,NSFontWeightBold,1.2,navy);
+        [ecPosterInk(0xa6bcb9) setFill];
+        NSRectFill(NSMakeRect(126,135,466,1));
+        NSRectFill(NSMakeRect(126,494,466,1));
+        ecPosterText(@"青屿设计周",120,156,85,NSFontWeightHeavy,1,navy);
+        ecPosterText(@"让创意随潮汐生长",129,272,25,NSFontWeightMedium,4.5,0x19736e);
+        ecPosterText(@"06.12 – 06.16",126,348,43,NSFontWeightBold,0,navy);
+        ecPosterText(@"海岸艺术中心   /   一号展厅",129,416,22,NSFontWeightMedium,1.2,navy);
+        ecPosterText(@"入场码",128,527,20,NSFontWeightSemibold,2,navy);
+        [ecPosterInk(navy) setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(225,516,269,51) xRadius:8 yRadius:8] fill];
+        ecPosterText(@"QY  7824  6316",246,523,27,NSFontWeightBold,2,paper);
+
+        // A two-tone headland, setting sun, layered waves and glints on the sea.
+        CGContextSaveGState(g);
+        CGContextClipToRect(g,CGRectMake(650,42,474,568));
+        [ecPosterInk(0x93dbd3) setFill];
+        NSRectFill(NSMakeRect(650,42,474,568));
+        [ecPosterInk(coral) setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(808,124,241,241)] fill];
+        [ecPosterInk(0x087876) setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(492,242,384,376)] fill];
+        [ecPosterInk(0x135977) setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(961,280,330,355)] fill];
+        unsigned layers[] = {0xffe4ac,0x38bcb1,0x116e88,0x113957};
+        for (int i=0;i<4;++i) {
+            CGFloat y = 362+i*56, d = (i%2 ? -1 : 1)*67;
+            NSBezierPath *wave = [NSBezierPath bezierPath];
+            [wave moveToPoint:NSMakePoint(647,y)];
+            [wave curveToPoint:NSMakePoint(1127,y-16)
+                 controlPoint1:NSMakePoint(788,y+d) controlPoint2:NSMakePoint(959,y-d)];
+            [wave lineToPoint:NSMakePoint(1127,612)];
+            [wave lineToPoint:NSMakePoint(647,612)];
+            [wave closePath];
+            [ecPosterInk(layers[i]) setFill];
+            [wave fill];
+        }
+        [ecPosterInk(paper) setFill];
+        for (int i=0;i<10;++i) {
+            CGFloat w = 96-7*i;
+            NSRectFill(NSMakeRect(928-w/2+17*sin(i*1.8),370+i*12,w,3));
+        }
+        [ecPosterInk(navy) setStroke];
+        for (int i=0;i<3;++i) {
+            CGFloat x = 705+i*41, y = i==1 ? 143 : 164+i*6;
+            NSBezierPath *wing = [NSBezierPath bezierPath];
+            [wing moveToPoint:NSMakePoint(x,y)];
+            [wing curveToPoint:NSMakePoint(x+19,y+9) controlPoint1:NSMakePoint(x+9,y) controlPoint2:NSMakePoint(x+13,y+3)];
+            [wing curveToPoint:NSMakePoint(x+38,y-3) controlPoint1:NSMakePoint(x+22,y+2) controlPoint2:NSMakePoint(x+30,y-3)];
+            wing.lineWidth = 3;
+            [wing stroke];
+        }
+        ecPosterText(@"QY     26",686,556,15,NSFontWeightSemibold,2,paper);
+        ecPosterText(@"FIRST LIGHT",936,556,15,NSFontWeightSemibold,2,paper);
+        CGContextRestoreGState(g);
+        return CFBridgingRelease(CGBitmapContextCreateImage(g));
+    } @finally {
+        [NSGraphicsContext restoreGraphicsState];
+        CGContextRelease(g);
+    }
+}
+
+int rustshot_editor_demo(void) {
+    if (!NSThread.isMainThread || ![NSApplication sharedApplication]) return 1;
+    NSDictionary *profile = rseTestToolbarSettings;
+    NSNumber *language = rseTestToolbarChinese;
+    RSEWindow *window = [[RSEWindow alloc] initWithContentRect:NSMakeRect(0,0,1200,750)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    window.releasedWhenClosed = NO;
+    window.restorable = NO;
+    @try {
+        rseTestToolbarSettings = nil;
+        rseTestToolbarChinese = @YES;
+        RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,1200,750)];
+        v.overlay = YES;
+        v.source = ecEditorPoster();
+        if (!v.source) return 2;
+        // The selection completion handler queries the editor window for a
+        // parked stitching canvas, even when the panel stays offscreen.
+        window.contentView = v;
+        [v configure];
+        [v layoutSubtreeIfNeeded];
+        if (!NSEqualRects(v.frameForImage,v.bounds)) return 3;
+        __block NSPoint pointer = NSMakePoint(366,245);
+        __block int frame = 0;
+        void (^take)(BOOL) = ^(BOOL down) {
+            @autoreleasepool {
+                [v layoutSubtreeIfNeeded];
+                ecDemoFrame(v,@"editor",frame++,pointer,down);
+            }
+        };
+        void (^hold)(int) = ^(int count) {
+            for (int i=0;i<count;++i) take(NO);
+        };
+        void (^move)(NSPoint,int,BOOL) = ^(NSPoint end,int count,BOOL drag) {
+            NSPoint start = pointer;
+            for (int i=1;i<=count;++i) {
+                CGFloat t = (CGFloat)i/count;
+                t = t*t*(3-2*t);
+                pointer = NSMakePoint(start.x+(end.x-start.x)*t,start.y+(end.y-start.y)*t);
+                if (drag) [v mouseDragged:rseLassoEvent(v,NSEventTypeLeftMouseDragged,pointer.x,pointer.y)];
+                take(drag);
+            }
+        };
+        void (^drag)(CGFloat,CGFloat,int) = ^(CGFloat x,CGFloat y,int count) {
+            [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,pointer.x,pointer.y)];
+            take(YES);
+            move(NSMakePoint(x,y),count,YES);
+            [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,x,y)];
+            take(NO);
+        };
+        BOOL (^click)(RSETool,int) = ^BOOL(RSETool tool,int travel) {
+            NSButton *button = (NSButton *)[v.bar viewWithTag:tool];
+            if (!button.enabled || button.hidden || v.bar.hidden) return NO;
+            NSPoint center = NSMakePoint(NSMidX(button.bounds),NSMidY(button.bounds));
+            move([button convertPoint:center toView:v],travel,NO);
+            [button highlight:YES];
+            take(YES);
+            [button highlight:NO];
+            [v press:button];
+            take(NO);
+            return YES;
+        };
+
+        move(NSMakePoint(76,42),9,NO);
+        drag(1124,610,18);
+        hold(3);
+        if (!NSEqualRects(v.selection,NSMakeRect(76,42,1048,568)) || !click(RSEArrow,8)) return 4;
+        move(NSMakePoint(597,294),6,NO);
+        drag(437,370,12);
+        hold(4);
+        if (v.marks.lastObject.tool != RSEArrow || !click(RSEHighlight,7) ||
+            !click(RSEColour,5) || !click(RSEColour,0)) return 5;
+        move(NSMakePoint(135,380),6,NO);
+        drag(407,380,12);
+        hold(4);
+        if (v.marks.lastObject.tool != RSEHighlight || !click(RSEMosaic,7)) return 6;
+        move(NSMakePoint(234,520),6,NO);
+        drag(485,562,10);
+        hold(5);
+        RSEMark *mask = v.marks.lastObject;
+        if (mask.tool != RSEMosaic || !mask.mosaic || v.marks.count != 3 ||
+            !click(RSEUndo,6) || v.marks.count != 2) return 7;
+        hold(4);
+        if (!click(RSERedo,3) || v.marks.lastObject != mask) return 8;
+        pointer = NSMakePoint(-1,-1);
+        hold(11);
+        return frame == 168 ? 0 : 9;
+    } @catch (NSException *error) {
+        NSLog(@"Synthetic editor exception: %@ %@",error.name,error.reason);
+        return 10;
+    } @finally {
+        [window close];
+        rseTestToolbarChinese = language;
+        rseTestToolbarSettings = profile;
+    }
+}

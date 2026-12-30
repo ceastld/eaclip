@@ -43,6 +43,73 @@ fn capture(
 }
 
 #[test]
+fn macos_list_shortcut_rejects_changed_rows_busy_store_and_replaced_connection() {
+    let (_root, host) = fixture();
+    let (_other_root, other) = fixture();
+    let mut row = ClipRecord::new_text("original", "fixture");
+    let second = ClipRecord::new_text("second", "fixture");
+    let ids = [row.id.clone(), second.id.clone()];
+    host.store()
+        .lock()
+        .insert_clips(&[row.clone(), second])
+        .unwrap();
+    let (displayed, stamp) =
+        host.macos_history_page(|| host.store().lock().get_clip(&ids[0]).unwrap());
+    let shown = stamp.unwrap();
+    assert!(shown.current(&host));
+    assert!(!shown.current(&other));
+    {
+        let store = host.store();
+        let _busy = store.lock();
+        assert!(!shown.current(&host));
+    }
+    assert!(!shown.matches(&capture(&host, &ids, false, false).unwrap().0));
+    assert!(!shown.matches(&capture(&host, &ids[..1], false, true).unwrap().0));
+    assert!(shown.matches(&capture(&host, &ids[..1], false, false).unwrap().0));
+    row.body_text = Some("edited under the same ID".into());
+    host.store().lock().save_clip(&row).unwrap();
+    assert_eq!(displayed.body_text.as_deref(), Some("original"));
+    assert!(!shown.current(&host));
+    let (selection, _) = capture(&host, &ids[..1], false, false).unwrap();
+    assert!(!shown.matches(&selection));
+    assert!(host
+        .macos_history_page(|| ())
+        .1
+        .unwrap()
+        .matches(&selection));
+    let (_, race) = host.macos_history_page(|| {
+        row.body_text = Some("changed while loading".into());
+        host.store().lock().save_clip(&row).unwrap();
+    });
+    assert!(race.is_none());
+}
+
+#[test]
+fn macos_list_shortcut_binds_search_results_before_first_paint() {
+    let (_root, host) = fixture();
+    let mut item = ClipRecord::new_text("matching preview", "fixture");
+    host.store().lock().insert_clip(&item, true).unwrap();
+    let ids = [item.id.clone()];
+    for query in ["", "matching"] {
+        let (result, stamp) = host.macos_history_page(|| {
+            host.search_items(&serde_json::json!({
+                "webSessionId": "history-shortcut", "query": query, "take": 10
+            }))
+        });
+        let shown = result.unwrap();
+        assert_eq!(shown["items"][0]["id"], ids[0]);
+        let stamp = stamp.unwrap();
+        assert!(stamp.matches(&capture(&host, &ids, false, false).unwrap().0));
+        // Edits between the worker reply and the first UI frame must not
+        // authorize a replacement under the same ID.
+        item.body_text.as_mut().unwrap().push('!');
+        host.store().lock().save_clip(&item).unwrap();
+        assert!(!stamp.current(&host));
+        assert!(!stamp.matches(&capture(&host, &ids, false, false).unwrap().0));
+    }
+}
+
+#[test]
 fn macos_list_paste_admits_only_complete_copyable_batches() {
     let mut ids: Vec<_> = (0..50).map(|id| id.to_string()).collect();
     assert!(validate_batch(&ids, false).is_ok());
