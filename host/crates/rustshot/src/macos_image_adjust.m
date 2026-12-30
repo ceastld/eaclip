@@ -1,6 +1,7 @@
 // One immutable, EXIF-oriented input. Every edit starts from those pixels.
 // The preview is decoded from the exact byte stream that Save Copy publishes.
 #import <AppKit/AppKit.h>
+#import "macos_language.h"
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import "macos_image_adjust.h"
@@ -252,13 +253,13 @@ static int adjustSave(RSAdjustResult *result, NSURL *target, struct stat expecte
 }
 
 static NSString *adjustText(NSString *zh, NSString *en) {
-    return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? zh : en;
+    return rsUIIsChinese() ? zh : en;
 }
 
 static NSString *adjustError(int status) {
     if (status == ToolSizeError) return adjustText(@"宽高各限 1 至 65535 像素，总计最多 3200 万像素。",
         @"Choose dimensions up to 65,535 px per side and 32 MP total.");
-    if ([NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"]) return rsImageToolError(status);
+    if (rsUIIsChinese()) return rsImageToolError(status);
     switch (status) {
         case ToolInput: return @"Choose one downloaded local still image. Animated or multi-page files cannot be opened.";
         case ToolExists: return @"This file already exists. Choose a different name.";

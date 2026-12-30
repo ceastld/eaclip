@@ -1,17 +1,18 @@
+#import "macos_language.h"
+
 // Stable IDs are saved per user. AppKit tags, localized captions, grouping's
 // preferred tools and the active editor selection are all session-local.
 enum { RSEToolbarMore = 48000 };
 #ifdef RUSTSHOT_SMOKE
 static NSDictionary *rseTestToolbarSettings;
-static BOOL rseTestToolbarChinese;
+static NSNumber *rseTestToolbarChinese;
 #endif
 
 static NSString *rseBarText(NSString *zh, NSString *en) {
 #ifdef RUSTSHOT_SMOKE
-    return rseTestToolbarChinese ? zh : en;
-#else
-    return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? zh : en;
+    if (rseTestToolbarChinese) return rseTestToolbarChinese.boolValue ? zh : en;
 #endif
+    return rsUIIsChinese() ? zh : en;
 }
 
 static NSArray<NSNumber *> *rseDefaultTools(void) {
@@ -59,32 +60,6 @@ static NSDictionary<NSNumber *,NSArray<NSString *> *> *rseDrawingTools(void) {
 static NSString *rseToolLabel(NSNumber *tool) {
     NSArray *entry = rseDrawingTools()[tool];
     return rseBarText(entry[1],entry[2]);
-}
-
-static NSString *rseDrawingHint(NSNumber *tool, NSString *original) {
-    NSString *en;
-    switch (tool.integerValue) {
-        case RSEPen: en = @"Pen · Hold ⇧ as you start to draw straight lines in 22.5° steps"; break;
-        case RSEHighlight: en = @"Highlighter H · Hold ⇧ as you start to draw straight lines in 45° steps"; break;
-        case RSELine: en = @"Line · Set dashes in Line Style. Hold ⇧ to snap to 45° steps"; break;
-        case RSEArrow: en = @"Arrow · Set arrowheads in Line Style. Hold ⇧ to snap to 45° steps"; break;
-        case RSEBox: en = @"Rectangle · Hold ⇧ to draw a square"; break;
-        case RSEOval: en = @"Ellipse · Hold ⇧ to draw a circle"; break;
-        case RSESpotlight: en = @"Spotlight S · Drag over each area to highlight. Hold ⇧ for a square"; break;
-        case RSELens: en = @"Magnifier Z · Drag to enlarge an area. Move to magnify another spot. Hold ⇧ for a square"; break;
-        case RSEText: en = @"Text X · ⇧↩ adds a line. Press V and double-click to edit text, size and style"; break;
-        case RSENumber: en = @"Number N · Add sequential numbers"; break;
-        case RSEMosaic: en = @"Mosaic M · Hold ⇧ for a square. Use Solid cover for sensitive content"; break;
-        case RSEMosaicBrush: en = @"Mosaic brush ⇧M · Hold ⇧ as you start to draw a straight line"; break;
-        case RSEBlur: en = @"Blur B · Hold ⇧ for a square. Stroke width changes blur strength"; break;
-        case RSEBlurBrush: en = @"Blur brush ⇧B · Hold ⇧ as you start to draw a straight line"; break;
-        case RSELocalFill: en = @"Local fill · Sample nearby background colors. Use Solid cover for sensitive content"; break;
-        case RSEPicker: en = @"Color picker · Sample the original image. Double-click to copy the color"; break;
-        case RSEPixelEraser: en = @"Partial eraser E · Erase strokes. Protected layers stay locked"; break;
-        case RSEEraser: en = @"Object eraser ⇧E · Erase whole annotations. Protected layers stay locked"; break;
-        default: en = rseToolLabel(tool);
-    }
-    return rseBarText(original,en);
 }
 
 static NSArray<NSArray<NSNumber *> *> *rseDrawingGroups(void) {

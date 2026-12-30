@@ -1,6 +1,7 @@
 // A recording canvas contains only transparent pixels and these vector marks.
 // It never takes a screen snapshot or installs a global input monitor.
 #import "macos_record_overlay.h"
+#import "macos_language.h"
 #import "macos_display_filter.h"
 #import <QuartzCore/QuartzCore.h>
 #include <math.h>
@@ -38,7 +39,7 @@ static CGRect overlayFrame(CGRect screen, CGRect selection, CGSize size) {
 }
 
 static NSString *inkText(NSString *zh, NSString *en) {
-    return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? zh : en;
+    return rsUIIsChinese() ? zh : en;
 }
 
 typedef NS_ENUM(NSInteger, InkTool) {

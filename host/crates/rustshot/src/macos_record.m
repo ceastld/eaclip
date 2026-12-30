@@ -1,6 +1,7 @@
 // ScreenCaptureKit owns both the audio/video clock and the MP4 writer.
 // All waits are on workers. The AppKit controller never blocks the main queue.
 #import <AppKit/AppKit.h>
+#import "macos_language.h"
 #import <AVFoundation/AVFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreVideo/CoreVideo.h>
@@ -32,34 +33,62 @@ enum {
 };
 
 const char *rustshot_movie_message(int code) {
+    BOOL zh = rsUIIsChinese();
     switch (code) {
-        case MovieUnsupported: return "录屏需要 macOS 15 或更高版本。";
-        case MovieThread: return "录屏操作所在的线程不正确。";
-        case MovieAccess: return "请在系统设置的“隐私与安全性”中允许 EaClip 录制屏幕，再重新启动应用。";
-        case MovieDisplay: return "所选显示器不可用，请重新选择。";
-        case MoviePath: return "无法创建录屏文件，请选择可写的本地文件夹并核对文件格式。";
-        case MovieExists: return "目标文件已存在，请换一个文件名。";
-        case MovieCodec: return "当前设备无法录制 H.264 格式的 MP4 视频。";
-        case MovieStart: return "ScreenCaptureKit 未能开始录屏。";
-        case MovieTimeout: return "等待系统录屏服务超时。";
-        case MovieFailed: return "录屏中断，请检查屏幕录制权限与磁盘可用空间。";
-        case MovieInvalid: return "未能读取有效视频帧，请延长录制时间后重试。";
-        case MoviePublish: return "无法发布到目标位置，已保留录制文件。";
-        case MovieBusy: return "正在录屏或保存文件，请先结束当前录屏。";
-        case MovieIdle: return "当前没有正在进行的录屏。";
-        case MovieRegionInvalid: return "录屏选区无效或显示器尺寸已变化，请重新框选。";
-        case MovieMicDenied: return "未取得麦克风权限。请在系统设置的“隐私与安全性”中允许 EaClip 使用麦克风，或取消勾选麦克风。";
-        case MovieMicUsage: return "当前程序包缺少麦克风用途声明，无法启用麦克风。";
-        case MovieNoMic: return "没有可用的麦克风，请连接输入设备或取消勾选麦克风。";
-        case MovieOverlayUnavailable: return "无法单独录制标注画布。请重试，或取消勾选实时标注。";
-        case MovieExclusionUnavailable: return "无法排除 EaClip 窗口，已停止录屏。请打开主窗口后重试。";
-        case MovieJoin: return "无法合并录屏片段，已保留原始片段。";
-        case MovieCleanup: return "未能确认所有临时录屏都已删除，请检查保存目录。";
-        case MovieSavedCleanup: return "录屏已保存，部分临时片段未能清理。请检查保存目录。";
-        case MovieChanged: return "保存位置已变化，无法确认录屏文件，请检查目标目录。";
-        case MovieTransition: return "正在切换录屏状态，暂停或继续未生效。请查看菜单栏状态并重试。";
-        case MovieGifFailed: return "未能保存 GIF，请检查本地保存位置或缩短录制时间。";
-        default: return "系统录屏服务出错。";
+        case MovieUnsupported: return zh ? "录屏需要 macOS 15 或更高版本。" :
+            "Recording requires macOS 15 or later.";
+        case MovieThread: return zh ? "录屏操作所在的线程不正确。" :
+            "Recording was called from the wrong thread.";
+        case MovieAccess: return zh ? "请在系统设置的“隐私与安全性”中允许 EaClip 录制屏幕，再重新启动应用。" :
+            "Allow EaClip to record the screen in System Settings → Privacy & Security, then restart EaClip.";
+        case MovieDisplay: return zh ? "所选显示器不可用，请重新选择。" :
+            "The selected display is no longer available. Choose another display.";
+        case MoviePath: return zh ? "无法创建录屏文件，请选择可写的本地文件夹并核对文件格式。" :
+            "Could not create a recording. Choose a writable local folder and check the file format.";
+        case MovieExists: return zh ? "目标文件已存在，请换一个文件名。" :
+            "That file already exists. Choose another name.";
+        case MovieCodec: return zh ? "当前设备无法录制 H.264 格式的 MP4 视频。" :
+            "This device cannot record H.264 video in an MP4 file.";
+        case MovieStart: return zh ? "ScreenCaptureKit 未能开始录屏。" :
+            "ScreenCaptureKit could not start recording.";
+        case MovieTimeout: return zh ? "等待系统录屏服务超时。" :
+            "The screen recording service timed out.";
+        case MovieFailed: return zh ? "录屏中断，请检查屏幕录制权限与磁盘可用空间。" :
+            "Recording stopped unexpectedly. Check your screen recording permission and available disk space.";
+        case MovieInvalid: return zh ? "未能读取有效视频帧，请延长录制时间后重试。" :
+            "No valid frames were found. Try a longer recording.";
+        case MoviePublish: return zh ? "无法发布到目标位置，已保留录制文件。" :
+            "Could not save to that location. The recording has been kept.";
+        case MovieBusy: return zh ? "正在录屏或保存文件，请先结束当前录屏。" :
+            "Recording or saving is in progress. Finish the current recording first.";
+        case MovieIdle: return zh ? "当前没有正在进行的录屏。" :
+            "There is no active recording.";
+        case MovieRegionInvalid: return zh ? "录屏选区无效或显示器尺寸已变化，请重新框选。" :
+            "The region is invalid or the display size changed. Select the region again.";
+        case MovieMicDenied: return zh ? "未取得麦克风权限。请在系统设置的“隐私与安全性”中允许 EaClip 使用麦克风，或取消勾选麦克风。" :
+            "Allow EaClip to use the microphone in System Settings → Privacy & Security, or turn off Microphone.";
+        case MovieMicUsage: return zh ? "当前程序包缺少麦克风用途声明，无法启用麦克风。" :
+            "The app bundle is missing a microphone usage description. Microphone recording is unavailable.";
+        case MovieNoMic: return zh ? "没有可用的麦克风，请连接输入设备或取消勾选麦克风。" :
+            "No microphone is available. Connect an input device or turn off Microphone.";
+        case MovieOverlayUnavailable: return zh ? "无法单独录制标注画布。请重试，或取消勾选实时标注。" :
+            "Could not capture the annotation layer separately. Try again or turn off Annotate.";
+        case MovieExclusionUnavailable: return zh ? "无法排除 EaClip 窗口，已停止录屏。请打开主窗口后重试。" :
+            "Recording stopped because EaClip windows could not be excluded. Open the main window and try again.";
+        case MovieJoin: return zh ? "无法合并录屏片段，已保留原始片段。" :
+            "Could not merge the recording. The original segments have been kept.";
+        case MovieCleanup: return zh ? "未能确认所有临时录屏都已删除，请检查保存目录。" :
+            "Some temporary recordings may remain. Check the destination folder.";
+        case MovieSavedCleanup: return zh ? "录屏已保存，部分临时片段未能清理。请检查保存目录。" :
+            "Recording saved. Some temporary files could not be removed. Check the destination folder.";
+        case MovieChanged: return zh ? "保存位置已变化，无法确认录屏文件，请检查目标目录。" :
+            "The destination changed. Check the folder to confirm that the recording was saved.";
+        case MovieTransition: return zh ? "正在切换录屏状态，暂停或继续未生效。请查看菜单栏状态并重试。" :
+            "Recording is changing state. Check the menu bar before trying to pause or resume again.";
+        case MovieGifFailed: return zh ? "未能保存 GIF，请检查本地保存位置或缩短录制时间。" :
+            "Could not save the GIF. Check the destination or try a shorter recording.";
+        default: return zh ? "系统录屏服务出错。" :
+            "The screen recording service encountered an error.";
     }
 }
 
@@ -82,7 +111,7 @@ static MovieOptions movieDefaults(void) {
 }
 
 static NSString *movieText(NSString *zh, NSString *en) {
-    return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? zh : en;
+    return rsUIIsChinese() ? zh : en;
 }
 
 // Apply before any authorization query, not just at the encoder.
@@ -912,11 +941,12 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
                                               @"Some private recording segments could not be removed.");
         if (recovery.count) {
             NSString *label = (status == MovieCleanup || status == MovieSavedCleanup) ?
-                @"请核对临时文件路径" : @"可尝试按以下顺序恢复片段";
+                movieText(@"请核对临时文件路径",@"Check these temporary files") :
+                movieText(@"可尝试按以下顺序恢复片段",@"Try recovering the segments in this order");
             alert.informativeText = [alert.informativeText stringByAppendingFormat:
                 @"\n\n%@\n%@",label,[[recovery valueForKey:@"path"] componentsJoinedByString:@"\n"]];
-            [alert addButtonWithTitle:@"在访达中显示"];
-            [alert addButtonWithTitle:@"关闭"];
+            [alert addButtonWithTitle:movieText(@"在访达中显示",@"Show in Finder")];
+            [alert addButtonWithTitle:movieText(@"关闭",@"Close")];
             if ([alert runModal] == NSAlertFirstButtonReturn)
                 [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:recovery];
         } else {
@@ -952,11 +982,40 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     [_overlay deactivate];
 }
 
+- (NSString *)finishingTitle {
+    return _cancelled ? movieText(@"正在取消录屏…",@"Cancelling Recording…") :
+        movieText(@"正在保存录屏…",@"Saving Recording…");
+}
+- (NSString *)startingTitle {
+    return _parts.count ? movieText(@"正在继续录屏…",@"Resuming…") :
+        movieText(@"正在准备录屏…",@"Preparing to Record…");
+}
+- (void)languageChanged:(NSNotification *)notification {
+    _indicator.button.toolTip = _options.gif ? movieText(@"EaClip GIF 录屏 · 静音",@"EaClip GIF · Silent") :
+        (_options.microphone ? movieText(@"EaClip 录屏 · 麦克风已启用",@"EaClip Recording · Microphone On") :
+                               movieText(@"EaClip 录屏",@"EaClip Recording"));
+    _pause.title = _paused ? movieText(@"继续录屏",@"Resume Recording") : movieText(@"暂停录屏",@"Pause Recording");
+    _save.title = _options.gif ? movieText(@"停止并保存 GIF",@"Stop and Save GIF") :
+        movieText(@"停止并保存",@"Stop and Save");
+    _cancel.title = _gifJob ? movieText(@"取消 GIF 导出",@"Cancel GIF Export") :
+        movieText(@"取消并丢弃录屏",@"Cancel and Discard Recording");
+    _showTools.title = movieText(@"显示标注工具",@"Show Annotation Tools");
+    _hideTools.title = movieText(@"隐藏工具并穿透",@"Hide Tools and Pass Clicks Through");
+    // The timer and the encoder own their numeric progress. Do not restart either.
+    if (_gifJob) {
+        if (_gifJob.cancelled) _indicator.button.title = movieText(@"正在取消 GIF…",@"Cancelling GIF…");
+        else if (![_indicator.button.title hasPrefix:@"GIF · "])
+            _indicator.button.title = movieText(@"正在保存 GIF…",@"Saving GIF…");
+    } else if (_stopping || _finishRequested) _indicator.button.title = self.finishingTitle;
+    else if (_starting) _indicator.button.title = self.startingTitle;
+    else if (_pausing) _indicator.button.title = movieText(@"正在暂停…",@"Pausing…");
+}
+
 - (void)finalizeSession {
     if (_stopping) return;
     _stopping = YES;
     _pause.enabled = _cancel.enabled = _save.enabled = NO;
-    _indicator.button.title = _cancelled ? @"正在取消录屏…" : @"正在保存录屏…";
+    _indicator.button.title = self.finishingTitle;
     NSArray<RSMoviePart *> *parts = [_parts copy];
     NSURL *target = _target;
     BOOL cancel = _cancelled;
@@ -1008,7 +1067,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
 - (void)displayPaused {
     _paused = YES;
     _save.enabled = _cancel.enabled = _pause.enabled = YES;
-    _pause.title = @"继续录屏";
+    _pause.title = movieText(@"继续录屏",@"Resume Recording");
     unsigned seconds = (unsigned)_elapsed;
     _indicator.button.title = [NSString stringWithFormat:@"Ⅱ %02u:%02u", seconds/60, seconds%60];
 }
@@ -1021,7 +1080,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     [_overlay deactivate];
     [_timer invalidate];
     _timer = nil;
-    if (!_finishRequested) _indicator.button.title = @"正在暂停…";
+    if (!_finishRequested) _indicator.button.title = movieText(@"正在暂停…",@"Pausing…");
     EaClipMovie *movie = _movie;
     BOOL gif = _options.gif;
     NSArray<RSMoviePart *> *previous = gif ? [_parts copy] : nil;
@@ -1101,7 +1160,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     if (_stopping || _finishRequested || !_target) return;
     _finishRequested = YES;
     _pause.enabled = _cancel.enabled = _save.enabled = NO;
-    _indicator.button.title = _cancelled ? @"正在取消录屏…" : @"正在保存录屏…";
+    _indicator.button.title = self.finishingTitle;
     if (_pausing) return;
     if (_starting) {
         if ([_movie cancelStartup] && !_parts.count) _cancelled = YES;
@@ -1146,30 +1205,27 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
         }
     }
     _indicator = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
-    _indicator.button.title = @"正在准备录屏…";
-    _indicator.button.toolTip = options.gif ? movieText(@"EaClip GIF 录屏 · 静音",@"EaClip GIF · Silent") :
-        (options.microphone ? @"EaClip 录屏 · 麦克风已启用" : @"EaClip 录屏");
     NSMenu *menu = [NSMenu new];
     menu.autoenablesItems = NO;
-    _pause = [menu addItemWithTitle:@"暂停录屏" action:@selector(togglePause:) keyEquivalent:@""];
+    _pause = [menu addItemWithTitle:@"" action:@selector(togglePause:) keyEquivalent:@""];
     _pause.target = self;
     _pause.enabled = NO;
-    _save = [menu addItemWithTitle:options.gif ? movieText(@"停止并保存 GIF",@"Stop and Save GIF") : @"停止并保存"
-                            action:@selector(stop:) keyEquivalent:@""];
-    _cancel = [menu addItemWithTitle:@"取消并丢弃录屏" action:@selector(cancel:) keyEquivalent:@""];
+    _save = [menu addItemWithTitle:@"" action:@selector(stop:) keyEquivalent:@""];
+    _cancel = [menu addItemWithTitle:@"" action:@selector(cancel:) keyEquivalent:@""];
     _cancel.target = _save.target = self;
     _save.enabled = NO;
     if (_overlay) {
         [menu addItem:NSMenuItem.separatorItem];
-        _showTools = [menu addItemWithTitle:movieText(@"显示标注工具", @"Show Annotation Tools")
-                                    action:@selector(showTools:) keyEquivalent:@""];
-        _hideTools = [menu addItemWithTitle:movieText(@"隐藏工具并穿透", @"Hide Tools and Pass Clicks Through")
-                                    action:@selector(hideTools:) keyEquivalent:@""];
+        _showTools = [menu addItemWithTitle:@"" action:@selector(showTools:) keyEquivalent:@""];
+        _hideTools = [menu addItemWithTitle:@"" action:@selector(hideTools:) keyEquivalent:@""];
         _showTools.target = _hideTools.target = self;
         _showTools.enabled = _hideTools.enabled = NO;
     }
     _indicator.menu = menu;
     _options = options;
+    [self languageChanged:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(languageChanged:)
+        name:RSUILanguageDidChange object:nil];
     _displayID = displayID;
     _parts = [NSMutableArray array];
     _unconfirmed = [NSMutableArray array];
@@ -1181,7 +1237,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     _starting = YES;
     _paused = NO;
     _pause.enabled = NO;
-    _indicator.button.title = _parts.count ? @"正在继续录屏…" : @"正在准备录屏…";
+    _indicator.button.title = self.startingTitle;
     MovieOptions options = _options;
     uint32_t displayID = _displayID;
     _movie = [EaClipMovie new];
@@ -1204,7 +1260,8 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
                     self->_movie = nil;
                     [self displayPaused];
                     NSAlert *alert = [NSAlert new];
-                    alert.messageText = @"无法继续录屏，已录内容仍可保存";
+                    alert.messageText = movieText(@"无法继续录屏，已录内容仍可保存",
+                        @"Could not resume. You can still save the recording.");
                     alert.informativeText = [NSString stringWithUTF8String:rustshot_movie_message(result)];
                     [alert runModal];
                 } else if (result) {
@@ -1212,7 +1269,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
                 } else {
                     self->_options.expectedPixels = movie.capturedPixels;
                     self->_pause.enabled = YES;
-                    self->_pause.title = @"暂停录屏";
+                    self->_pause.title = movieText(@"暂停录屏",@"Pause Recording");
                     self->_save.enabled = YES;
                     self->_showTools.enabled = self->_hideTools.enabled = YES;
                     [self->_overlay showControls];
@@ -1274,7 +1331,8 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     if (lstat(url.fileSystemRepresentation, &info) && errno == ENOENT) return YES;
     if (error) {
         *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteFileExistsError
-            userInfo:@{NSLocalizedDescriptionKey: @"请选择尚未使用的文件名，录屏不会替换已有文件。"}];
+            userInfo:@{NSLocalizedDescriptionKey: movieText(@"请选择尚未使用的文件名，录屏不会替换已有文件。",
+                @"Choose a new filename. Recordings do not replace existing files.")}];
     }
     return NO;
 }

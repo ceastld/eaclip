@@ -36,20 +36,59 @@ pub enum CaptureError {
 impl fmt::Display for CaptureError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Unsupported => "截图需要 macOS 14 或更高版本。",
-            Self::MainThread => "请从后台线程调用截图服务。",
-            Self::PermissionDenied => "请在系统设置的“隐私与安全性”中允许此应用录制屏幕。",
-            Self::NoDisplays => "没有可用的显示器。",
-            Self::DisplayNotFound => "所选显示器已断开，请重新选择。",
-            Self::Timeout => "等待屏幕截图超时，请重试。",
-            Self::InvalidSize => "无法确定显示器的像素尺寸。",
-            Self::CaptureFailed => "ScreenCaptureKit 无法读取屏幕内容。",
-            Self::EncodingFailed => "无法将屏幕截图编码为 PNG。",
-            Self::ClipboardChanged => "截图期间剪贴板已更新，已取消复制。",
-            Self::ClipboardUnavailable => "无法连接到 macOS 剪贴板服务。",
-            Self::InvalidPng => "截图的 PNG 数据无效。",
-            Self::ClipboardWriteFailed => "未能把截图写入剪贴板。",
-            Self::ClipboardMainThread => "请在主线程上访问系统剪贴板。",
+            Self::Unsupported => tr!(
+                "截图需要 macOS 14 或更高版本。",
+                "Screen capture requires macOS 14 or later."
+            ),
+            Self::MainThread => tr!(
+                "请从后台线程调用截图服务。",
+                "Start screen capture on a background thread."
+            ),
+            Self::PermissionDenied => tr!(
+                "请在系统设置的“隐私与安全性”中允许此应用录制屏幕。",
+                "Allow this app to record the screen in System Settings > Privacy & Security."
+            ),
+            Self::NoDisplays => tr!("没有可用的显示器。", "No displays are available."),
+            Self::DisplayNotFound => tr!(
+                "所选显示器已断开，请重新选择。",
+                "The selected display was disconnected. Choose another display."
+            ),
+            Self::Timeout => tr!(
+                "等待屏幕截图超时，请重试。",
+                "Screen capture timed out. Try again."
+            ),
+            Self::InvalidSize => tr!(
+                "无法确定显示器的像素尺寸。",
+                "Could not determine the display resolution."
+            ),
+            Self::CaptureFailed => tr!(
+                "ScreenCaptureKit 无法读取屏幕内容。",
+                "ScreenCaptureKit could not read the screen."
+            ),
+            Self::EncodingFailed => tr!(
+                "无法将屏幕截图编码为 PNG。",
+                "Could not encode the screenshot as PNG."
+            ),
+            Self::ClipboardChanged => tr!(
+                "截图期间剪贴板已更新，已取消复制。",
+                "Copy canceled because the clipboard changed during capture."
+            ),
+            Self::ClipboardUnavailable => tr!(
+                "无法连接到 macOS 剪贴板服务。",
+                "Could not connect to the macOS clipboard service."
+            ),
+            Self::InvalidPng => tr!(
+                "截图的 PNG 数据无效。",
+                "The screenshot contains invalid PNG data."
+            ),
+            Self::ClipboardWriteFailed => tr!(
+                "未能把截图写入剪贴板。",
+                "Could not copy the screenshot to the clipboard."
+            ),
+            Self::ClipboardMainThread => tr!(
+                "请在主线程上访问系统剪贴板。",
+                "Access the system clipboard on the main thread."
+            ),
         })
     }
 }

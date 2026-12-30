@@ -170,6 +170,7 @@ unsafe extern "C" {
         send: extern "C" fn(u32, u64, *mut c_void),
         chinese: bool,
     ) -> bool;
+    fn eaclip_macos_status_language(chinese: bool);
     fn eaclip_macos_queue_sync(token: u64, next: u32, total: u32, busy: bool);
     fn eaclip_macos_queue_error(text: *const u8, len: usize);
 }
@@ -473,6 +474,22 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
         KeyBinding::new("cmd-shift-p", PinClipboard, None),
     ]);
     let edit_menu = cliphost_gpui::editor::macos_edit_menu(cx);
+    set_application_menus(cx, edit_menu);
+}
+
+/// The status and quick-paste bridges own live capabilities. Only refresh
+/// presentation, keeping the installed actions and key bindings intact.
+pub(super) fn refresh_language(cx: &mut App) {
+    if STATUS.get().is_none() {
+        return;
+    }
+    let english = cliphost_core::i18n::is_english();
+    unsafe { eaclip_macos_status_language(!english) };
+    cliphost_gpui::macos_quick::refresh_language(english);
+    set_application_menus(cx, cliphost_gpui::editor::localized_macos_edit_menu());
+}
+
+fn set_application_menus(cx: &mut App, edit_menu: Menu) {
     cx.set_menus(vec![
         Menu {
             name: "EaClip".into(),

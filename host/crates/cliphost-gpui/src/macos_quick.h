@@ -10,6 +10,7 @@ enum { ECQuickStart=1, ECQuickCancel, ECQuickRemember, ECQuickPreview,
 typedef bool (*ECQuickSend)(uint64_t session, uint32_t action, uint32_t index,
                             int64_t clipboardVersion, void *target);
 void ec_quick_install(ECQuickSend send, bool english);
+void ec_quick_language(bool english);
 bool ec_quick_enable(bool enabled);
 void ec_quick_copy(void);
 void ec_quick_interrupt(void);

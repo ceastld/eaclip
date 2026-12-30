@@ -135,6 +135,12 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
     });
     for field in fields {
         match field["key"].as_str().unwrap_or_default() {
+            "UiLanguage" => {
+                field["description"] = json!(tr(
+                    "默认跟随 macOS 的首选语言。也可以为 EaClip 单独选择中文或英文。",
+                    "Use the preferred macOS language, or choose Chinese or English for EaClip.",
+                ));
+            }
             "ListLimit" => {
                 field["description"] = json!(tr(
                     "显示最近的非置顶记录，置顶记录排在后面，共最多 256 条。可从菜单栏选择便捷复制，或单独启用本次便捷粘贴快捷键。",
@@ -360,6 +366,21 @@ mod tests {
             .iter()
             .find(|f| f["key"] == key)
             .unwrap()
+    }
+
+    #[test]
+    fn macos_settings_language_keeps_system_choice_and_native_names() {
+        let form = project_schema("global", schema("global", &Default::default()));
+        let language = field(&form, "UiLanguage");
+        assert_eq!(language["value"], "system");
+        assert!(language["description"].as_str().unwrap().contains("macOS"));
+        let options = language["selectionItems"].as_array().unwrap();
+        assert_eq!(options.len(), 3);
+        assert_eq!(options[0]["key"], "system");
+        assert_eq!(options[1]["key"], "zh-CN");
+        assert_eq!(options[1]["name"], "中文");
+        assert_eq!(options[2]["key"], "en");
+        assert_eq!(options[2]["name"], "English");
     }
 
     #[test]

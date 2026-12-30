@@ -67,13 +67,20 @@ gpui::actions!(clip_editor, [Undo, Redo]);
 /// to the editor so they cannot change a draft while the list has focus.
 #[cfg(target_os = "macos")]
 pub fn macos_edit_menu(cx: &mut App) -> gpui::Menu {
-    use crate::input;
-    use gpui::{KeyBinding, Menu, MenuItem, OsAction};
+    use gpui::KeyBinding;
     let context = Some("ClipNativeCanvas");
     cx.bind_keys([
         KeyBinding::new("cmd-z", Undo, context),
         KeyBinding::new("cmd-shift-z", Redo, context),
     ]);
+    localized_macos_edit_menu()
+}
+
+/// Rebuild labels without adding another pair of editor key bindings.
+#[cfg(target_os = "macos")]
+pub fn localized_macos_edit_menu() -> gpui::Menu {
+    use crate::input;
+    use gpui::{Menu, MenuItem, OsAction};
     Menu {
         name: tr("编辑", "Edit").into(),
         items: vec![

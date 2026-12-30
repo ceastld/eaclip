@@ -4,9 +4,18 @@ use super::*;
 use crate::quick_paste;
 
 const MAX_ROWS: usize = 256;
-const RETIRED: &str = "便捷粘贴已失效，请重新选择。";
-const CHANGED: &str = "记录已变化，请重新选择。";
-const BUSY: &str = "剪贴板正忙，请稍后重试。";
+const RETIRED: crate::i18n::Text = crate::i18n::Text(
+    "便捷粘贴已失效，请重新选择。",
+    "Quick Paste expired. Select an item again.",
+);
+const CHANGED: crate::i18n::Text = crate::i18n::Text(
+    "记录已变化，请重新选择。",
+    "The item changed. Select it again.",
+);
+const BUSY: crate::i18n::Text = crate::i18n::Text(
+    "剪贴板正忙，请稍后重试。",
+    "The clipboard is busy. Try again shortly.",
+);
 
 #[derive(Clone, serde::Serialize)]
 pub struct MacQuickRow {
@@ -104,7 +113,7 @@ fn candidates(
     current: impl Fn() -> bool,
     eligible: impl Fn(&ClipRecord) -> bool,
 ) -> Result<Vec<Candidate>, String> {
-    let keys = store.lock().list_clip_keys().map_err(|_| CHANGED)?;
+    let keys = store.lock().list_clip_keys().map_err(|_| CHANGED.get())?;
     let mut result = Vec::new();
     for pinned in [false, true] {
         let capacity = if pinned {
@@ -132,10 +141,13 @@ fn candidates(
                 break;
             }
             if !current() {
-                return Err(RETIRED.into());
+                return Err(RETIRED.get().into());
             }
             let ids: Vec<_> = iter.by_ref().take(12).map(|k| k.id.as_str()).collect();
-            let items = store.lock().list_clips_by_ids(&ids).map_err(|_| CHANGED)?;
+            let items = store
+                .lock()
+                .list_clips_by_ids(&ids)
+                .map_err(|_| CHANGED.get())?;
             for id in ids {
                 let Some(item) = items.get(id) else { continue };
                 if item.is_top != pinned || !eligible(item) {
@@ -267,15 +279,19 @@ mod native {
             board: impl Fn() -> Option<i64>,
         ) -> Result<MacQuickSession, String> {
             if version < 0 || board() != Some(version) {
-                return Err(RETIRED.into());
+                return Err(RETIRED.get().into());
             }
             let (ticket, store, paths, hidden) = {
                 let mut inner = self.inner.lock();
                 if cancelled.load(Ordering::Acquire) || deadline <= Instant::now() {
-                    return Err(RETIRED.into());
+                    return Err(RETIRED.get().into());
                 }
                 if !idle(&inner) {
-                    return Err("请先完成或取消连续粘贴。".into());
+                    return Err(tr(
+                        "请先完成或取消连续粘贴。",
+                        "Finish or cancel sequential paste first.",
+                    )
+                    .into());
                 }
                 let ticket = Arc::new(Ticket {
                     cancelled,
@@ -302,15 +318,20 @@ mod native {
                 |item| eligible(&paths, item),
             )?;
             if board() != Some(version) {
-                return Err(RETIRED.into());
+                return Err(RETIRED.get().into());
             }
             let selected = {
                 let inner = self.inner.lock();
-                if !ticket.current(&inner) || list.iter().any(|row| !visible(&inner, &row.order.id)) {
-                    return Err(RETIRED.into());
+                if !ticket.current(&inner) || list.iter().any(|row| !visible(&inner, &row.order.id))
+                {
+                    return Err(RETIRED.get().into());
                 }
                 if list.is_empty() {
-                    return Err("没有可用的便捷粘贴记录。".into());
+                    return Err(tr(
+                        "没有可用的便捷粘贴记录。",
+                        "No items are available for Quick Paste.",
+                    )
+                    .into());
                 }
                 let (index, age) = inner
                     .qp
@@ -370,7 +391,7 @@ mod native {
             received: Instant,
         ) -> Result<(), String> {
             if self.keyboard_input_qa {
-                return Err(RETIRED.into());
+                return Err(RETIRED.get().into());
             }
             session.claim_pin(self, index, received, pasteboard_version)
         }
@@ -389,7 +410,7 @@ mod native {
             if received.elapsed() > Duration::from_millis(300)
                 || pasteboard_version() != Some(session.ticket.version)
             {
-                return Err(RETIRED.into());
+                return Err(RETIRED.get().into());
             }
             if let Some(target) = &target {
                 session.check(self, index)?;
@@ -432,7 +453,7 @@ mod native {
 
         fn check(&self, host: &HostState, index: usize) -> Result<(), String> {
             if !self.valid(&host.inner.lock(), index) {
-                return Err(RETIRED.into());
+                return Err(RETIRED.get().into());
             }
             Ok(())
         }
@@ -457,7 +478,7 @@ mod native {
                 || self.ticket.claimed.swap(true, Ordering::AcqRel)
                 || !visible(&inner, &self.order[index].id)
             {
-                return Err(RETIRED.into());
+                return Err(RETIRED.get().into());
             }
             if remember {
                 self.remember(&mut inner, index);
@@ -471,8 +492,10 @@ mod native {
                 .store()
                 .lock()
                 .get_clip(&self.order[index].id)
-                .map_err(|_| CHANGED)?;
-            self.entries[index].check(&item).map_err(|_| CHANGED)?;
+                .map_err(|_| CHANGED.get())?;
+            self.entries[index]
+                .check(&item)
+                .map_err(|_| CHANGED.get())?;
             let item = host.project_output_clip(&item)?;
             crate::clipboard_payload::require_output_projection(&item)?;
             self.check(host, index)?;
@@ -489,15 +512,15 @@ mod native {
             if !self.rows.get(index).is_some_and(|row| row.kind == "ImageClipItem")
                 || board() != Some(self.ticket.version)
             {
-                return Err(RETIRED.into());
+                return Err(RETIRED.get().into());
             }
-            let inner = host.inner.try_lock().ok_or(BUSY)?;
+            let inner = host.inner.try_lock().ok_or(BUSY.get())?;
             if inner.macos_isolated_core
                 || !self.valid(&inner, index)
                 || received.elapsed() > Duration::from_secs(5)
                 || self.ticket.claimed.swap(true, Ordering::AcqRel)
             {
-                return Err(RETIRED.into());
+                return Err(RETIRED.get().into());
             }
             Ok(())
         }
@@ -528,16 +551,16 @@ mod native {
             handles: &[std::fs::File],
             target: Option<MacPasteTarget>,
         ) -> Result<(), String> {
-            let _operation = host.clipboard_operation.try_lock().ok_or(BUSY)?;
+            let _operation = host.clipboard_operation.try_lock().ok_or(BUSY.get())?;
             let fresh = || received.elapsed() < Duration::from_secs(10);
             let verify = || -> Result<(), String> {
                 let item = self.load(host, index)?;
                 if item.kind == ClipKind::FileClipItem {
                     if handles.len() != item.file_paths.len() {
-                        return Err(CHANGED.into());
+                        return Err(CHANGED.get().into());
                     }
                     for (handle, path) in handles.iter().zip(&item.file_paths) {
-                        macos_local_paths::verify_pin(path, handle).map_err(|_| CHANGED)?;
+                        macos_local_paths::verify_pin(path, handle).map_err(|_| CHANGED.get())?;
                     }
                 }
                 self.check(host, index)
@@ -559,7 +582,7 @@ mod native {
                 // AX queries, then let AppKit compare the original version.
                 verify()?;
                 if !gate() {
-                    return Err(RETIRED.into());
+                    return Err(RETIRED.get().into());
                 }
                 Ok(())
             })?;
@@ -581,7 +604,7 @@ mod native {
         ) -> Result<(), String> {
             self.claim(host, index, false)?;
             if !self.ticket.config.enable_delete_shortcut || board() != Some(self.ticket.version) {
-                return Err(RETIRED.into());
+                return Err(RETIRED.get().into());
             }
             let id = &self.order[index].id;
             let store = host.store();
@@ -598,15 +621,11 @@ mod native {
             };
             let deleted = store
                 .try_lock()
-                .ok_or(BUSY)?
-                .delete_clip_if_current(
-                    id,
-                    |item| self.entries[index].check(item).is_ok(),
-                    current,
-                )
-                .map_err(|_| CHANGED)?;
+                .ok_or(BUSY.get())?
+                .delete_clip_if_current(id, |item| self.entries[index].check(item).is_ok(), current)
+                .map_err(|_| CHANGED.get())?;
             if !deleted {
-                return Err(RETIRED.into());
+                return Err(RETIRED.get().into());
             }
             let mut inner = host.inner.lock();
             if std::ptr::eq(inner.macos_quick.as_ptr(), self.ticket.as_ref()) {
@@ -621,7 +640,7 @@ mod native {
             let cfg = &self.ticket.config;
             self.check(host, index)?;
             if !cfg.enable_fifo_shortcut || board() != Some(self.ticket.version) {
-                return Err(RETIRED.into());
+                return Err(RETIRED.get().into());
             }
             let ids = infer_from_endpoint(
                 &self.order,
@@ -633,24 +652,28 @@ mod native {
             let paths = host.inner.lock().paths.clone();
             let mut entries = Vec::with_capacity(ids.len());
             for id in &ids {
-                let position = self.order.iter().position(|row| &row.id == id).ok_or(CHANGED)?;
+                let position = self
+                    .order
+                    .iter()
+                    .position(|row| &row.id == id)
+                    .ok_or(CHANGED.get())?;
                 let item = self.load(host, position)?;
                 if !eligible(&paths, &item) {
-                    return Err(CHANGED.into());
+                    return Err(CHANGED.get().into());
                 }
                 entries.push(self.entries[position].clone());
             }
             let queue = macos_fifo::Queue::from_verified(entries, Some(self.ticket.version))?;
-            let _operation = host.clipboard_operation.try_lock().ok_or(BUSY)?;
+            let _operation = host.clipboard_operation.try_lock().ok_or(BUSY.get())?;
             if board() != Some(self.ticket.version) {
-                return Err(RETIRED.into());
+                return Err(RETIRED.get().into());
             }
             let mut inner = host.inner.lock();
             if !self.ticket.current(&inner)
                 || !inner.qp_config.enable_fifo_shortcut
                 || ids.iter().any(|id| !visible(&inner, id))
             {
-                return Err(RETIRED.into());
+                return Err(RETIRED.get().into());
             }
             HostState::qp_retire_fifo_session_locked(&mut inner);
             inner.fifo_generation = inner.fifo_generation.wrapping_add(1);
@@ -825,7 +848,7 @@ mod native {
             std::fs::write(&path, b"replacement").unwrap();
             assert_eq!(
                 session.publish(&host, 0, Instant::now(), prepared, &handles, None),
-                Err(CHANGED.into())
+                Err(CHANGED.get().into())
             );
         }
 

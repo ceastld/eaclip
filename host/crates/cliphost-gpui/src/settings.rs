@@ -3537,8 +3537,9 @@ impl SettingsForm {
                             {
                                 this.message = None;
                             }
-                            if updates_language {
-                                set_language(this.host.ui_language());
+                            if updates_language && set_language(this.host.ui_language()) {
+                                #[cfg(target_os = "macos")]
+                                crate::macos_language::refresh_native(cx);
                                 cx.refresh_windows();
                             }
                             merge_save_values(&mut form, &this.fields, &snapshot);

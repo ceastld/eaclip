@@ -417,9 +417,19 @@ impl MacPlatform {
                             .autorelease();
                     }
 
-                    let tag = actions.len() as NSInteger;
+                    // Relocalizing the main menu recreates its items. Reuse tags
+                    // for identical actions without invalidating the Dock menu
+                    // or an old item still being tracked by AppKit.
+                    let index = actions
+                        .iter()
+                        .position(|registered| registered.partial_eq(action.as_ref()))
+                        .unwrap_or_else(|| {
+                            let next = actions.len();
+                            actions.push(action.boxed_clone());
+                            next
+                        });
+                    let tag = index as NSInteger;
                     let _: () = msg_send![item, setTag: tag];
-                    actions.push(action.boxed_clone());
                     item
                 }
                 MenuItem::Submenu(Menu { name, items }) => {

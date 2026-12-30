@@ -51,6 +51,13 @@ typedef NS_ENUM(NSInteger, RSEObjectAction) {
     RSEObjectCopy, RSEObjectPaste, RSEObjectDuplicate, RSEObjectRaise, RSEObjectLower,
     RSEObjectFront, RSEObjectBack, RSEObjectDelete
 };
+#import "macos_editor_toolbar.h"
+
+static NSString *rseEditorTitle(BOOL stitched, BOOL pin) {
+    if (stitched) return rseBarText(@"EaClip · 拼接成品",@"EaClip · Stitched Image");
+    return pin ? rseBarText(@"EaClip · 标注原贴图",@"EaClip · Edit Original Pin")
+               : rseBarText(@"EaClip · 图片标注",@"EaClip · Image Editor");
+}
 
 static BOOL rseApplyShortcut(unsigned short key, NSEventModifierFlags flags) {
     NSEventModifierFlags mask = NSEventModifierFlagCommand | NSEventModifierFlagControl |
@@ -77,16 +84,7 @@ static BOOL rseFigure(RSETool tool) {
     return tool == RSEBox || tool == RSEOval || (tool >= RSETriangle && tool <= RSEPolyline);
 }
 static NSString *rseFigureName(RSETool tool) {
-    switch (tool) {
-        case RSEBox: return @"矩形";
-        case RSEOval: return @"椭圆";
-        case RSETriangle: return @"三角形";
-        case RSEDiamond: return @"菱形";
-        case RSEStar: return @"五角星";
-        case RSEHighlightBox: return @"矩形荧光";
-        case RSEPolyline: return @"折线";
-        default: return nil;
-    }
+    return rseFigure(tool) ? rseToolLabel(@(tool)) : nil;
 }
 
 enum { RSESnapPen = 1, RSESnapDirection, RSESnapSquare };
@@ -1077,14 +1075,18 @@ enum { RSEFillOK, RSEFillSize, RSEFillAlpha, RSEFillIncomplete, RSEFillSame,
 
 static NSString *rseFillMessage(int code) {
     switch (code) {
-        case RSEFillAlpha: return @"未能确认原图完全不透明，已取消局部填充";
-        case RSEFillIncomplete: return @"周围没有足够的背景色，请缩小填充范围";
-        case RSEFillSame: return @"区域已是相同颜色";
-        case RSEFillBorder: return @"请在矩形选区内拖动，四周各留 2 像素背景";
-        case RSEFillOverlap: return @"填充区域和周围的采样圈需避开已有标注、遮盖、打码和模糊";
-        case RSEFillShape: return @"局部填充仅支持矩形选区";
-        case RSEFillCancelled: return @"已取消局部填充";
-        default: return @"局部填充失败，请缩小范围（含采样圈最多 3200 万像素）";
+        case RSEFillAlpha: return rseBarText(@"未能确认原图完全不透明，已取消局部填充",
+            @"Local fill canceled. The image may contain transparent pixels.");
+        case RSEFillIncomplete: return rseBarText(@"周围没有足够的背景色，请缩小填充范围",@"Too few background pixels. Try a smaller area.");
+        case RSEFillSame: return rseBarText(@"区域已是相同颜色",@"This area already has the same color.");
+        case RSEFillBorder: return rseBarText(@"请在矩形选区内拖动，四周各留 2 像素背景",
+            @"Drag inside the rectangle. Leave 2 px of background on each side.");
+        case RSEFillOverlap: return rseBarText(@"填充区域和周围的采样圈需避开已有标注、遮盖、打码和模糊",
+            @"Keep the fill and its sampling border clear of annotations, covers, mosaics and blurs.");
+        case RSEFillShape: return rseBarText(@"局部填充仅支持矩形选区",@"Local fill requires a rectangular selection.");
+        case RSEFillCancelled: return rseBarText(@"已取消局部填充",@"Local fill canceled.");
+        default: return rseBarText(@"局部填充失败，请缩小范围（含采样圈最多 3200 万像素）",
+            @"Local fill failed. Keep the area and sampling border under 32 megapixels.");
     }
 }
 
@@ -1321,11 +1323,12 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
     _input.string = mark.label ?: @"";
     _input.allowsUndo = YES;
     _input.delegate = self;
-    _input.accessibilityLabel = @"标注文字";
+    _input.accessibilityLabel = rseBarText(@"标注文字",@"Annotation text");
     scroll.documentView = _input;
     [self addSubview:scroll];
 
-    NSTextField *help = [NSTextField labelWithString:@"⇧↩ 插入换行    ↩ 确认    Esc 取消    ·    输入框自动折行不计入成图"];
+    NSTextField *help = [NSTextField labelWithString:rseBarText(@"⇧↩ 插入换行    ↩ 确认    Esc 取消    ·    输入框自动折行不计入成图",
+        @"⇧↩ New line    ↩ Apply    Esc Cancel    ·    Only manual line breaks are saved.")];
     help.font = [NSFont systemFontOfSize:12];
     help.textColor = NSColor.secondaryLabelColor;
     help.frame = NSMakeRect(16,125,448,18);
@@ -1339,7 +1342,7 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
                                    target:self action:update];
     _sizeSlider.frame = NSMakeRect(68,152,106,24);
     _sizeSlider.continuous = YES;
-    _sizeSlider.accessibilityLabel = @"字号（原图像素）";
+    _sizeSlider.accessibilityLabel = rseBarText(@"字号（原图像素）",@"Font size in original pixels");
     [self addSubview:_sizeSlider];
     _stepper = [[NSStepper alloc] initWithFrame:NSMakeRect(177,149,19,28)];
     _stepper.minValue = RSEFontMin;
@@ -1347,33 +1350,38 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
     _stepper.valueWraps = NO;
     _stepper.target = self;
     _stepper.action = update;
-    _stepper.accessibilityLabel = @"微调字号";
+    _stepper.accessibilityLabel = rseBarText(@"微调字号",@"Fine-tune font size");
     [self addSubview:_stepper];
 
-    _bold = [NSButton checkboxWithTitle:@"粗体" target:self action:update];
+    _bold = [NSButton checkboxWithTitle:rseBarText(@"粗体",@"Bold") target:self action:update];
     _bold.frame = NSMakeRect(205,152,56,24);
     _bold.state = mark.regular ? NSControlStateValueOff : NSControlStateValueOn;
     [self addSubview:_bold];
-    _italic = [NSButton checkboxWithTitle:@"斜体" target:self action:update];
+    _italic = [NSButton checkboxWithTitle:rseBarText(@"斜体",@"Italic") target:self action:update];
     _italic.frame = NSMakeRect(264,152,56,24);
     _italic.state = mark.italic ? NSControlStateValueOn : NSControlStateValueOff;
     [self addSubview:_italic];
-    _alignment = [NSSegmentedControl segmentedControlWithLabels:@[@"左",@"居中",@"右"]
+    _alignment = [NSSegmentedControl segmentedControlWithLabels:@[rseBarText(@"左",
+        @"Left"),rseBarText(@"居中",
+        @"Center"),rseBarText(@"右",
+        @"Right")]
         trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:update];
     _alignment.frame = NSMakeRect(321,150,145,28);
     _alignment.selectedSegment = mark.alignment == NSTextAlignmentRight ? 2 :
         (mark.alignment == NSTextAlignmentCenter ? 1 : 0);
-    _alignment.toolTip = @"按最长一行对齐";
+    _alignment.toolTip = rseBarText(@"按最长一行对齐",@"Align text to the longest line");
     [self addSubview:_alignment];
 
     _info = [NSTextField labelWithString:@""];
     _info.font = [NSFont systemFontOfSize:12];
     _info.frame = NSMakeRect(16,290,448,18);
     [self addSubview:_info];
-    _cancelButton = [NSButton buttonWithTitle:@"取消" target:self action:@selector(finish:)];
+    _cancelButton = [NSButton buttonWithTitle:rseBarText(@"取消",@"Cancel") target:self action:@selector(finish:)];
     _cancelButton.frame = NSMakeRect(289,310,86,32);
     [self addSubview:_cancelButton];
-    _applyButton = [NSButton buttonWithTitle:mark.label ? @"应用" : @"添加" target:self action:@selector(finish:)];
+    _applyButton = [NSButton buttonWithTitle:mark.label ?
+        rseBarText(@"应用",@"Apply") :
+        rseBarText(@"添加",@"Add") target:self action:@selector(finish:)];
     _applyButton.frame = NSMakeRect(380,310,90,32);
     [self addSubview:_applyButton];
     _input.applyButton = _applyButton;
@@ -1388,7 +1396,8 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
     // Bound a large paste before TextKit lays it out. Short over-limit drafts
     // remain editable and cannot be committed. Do not trim IME candidates.
     if (replacement.length <= 2*RSETextLimit || view.hasMarkedText) return YES;
-    self.info.stringValue = @"粘贴的文字过长，单个标注最多 2048 个字符";
+    self.info.stringValue = rseBarText(@"粘贴的文字过长，单个标注最多 2048 个字符",
+        @"Pasted text is too long. Each annotation can contain up to 2,048 characters.");
     return NO;
 }
 - (void)refreshDraft:(id)sender {
@@ -1408,9 +1417,11 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
     self.applyButton.enabled = [self.draft.label stringByTrimmingCharactersInSet:
         NSCharacterSet.whitespaceAndNewlineCharacterSet].length > 0;
     self.extent = self.applyButton.enabled ? rseTextLayout(self.draft,nil) : CGSizeZero;
-    self.info.stringValue = tooLong ? @"单个标注最多 2048 个字符，请缩短后再确认" :
-        !self.applyButton.enabled ? @"输入文字后可在此预览" :
-        [NSString stringWithFormat:@"原图文字区域 %.0f × %.0f px    ·    超出选区的部分会裁掉",
+    self.info.stringValue = tooLong ?
+        rseBarText(@"单个标注最多 2048 个字符，请缩短后再确认",@"Shorten this annotation to 2,048 characters or fewer.") :
+        !self.applyButton.enabled ? rseBarText(@"输入文字后可在此预览",@"Type to preview your text.") :
+        [NSString stringWithFormat:rseBarText(@"原图文字区域 %.0f × %.0f px    ·    超出选区的部分会裁掉",
+            @"Text size %.0f × %.0f px    ·    Text outside the selection will be cropped."),
             ceil(self.extent.width),ceil(self.extent.height)];
     self.needsDisplay = YES;
     if (sender && !self.input.hasMarkedText) [self.window makeFirstResponder:self.input];
@@ -1446,7 +1457,6 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 @interface RSEWindow : NSPanel
 @property(strong) RSECanvas *parked;
 @end
-#import "macos_editor_toolbar.h"
 
 @interface RSECanvas : NSView <NSWindowDelegate>
 @property(strong) id source;
@@ -1504,6 +1514,7 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 - (BOOL)hasResultEdits;
 - (void)configure;
 - (void)refresh;
+- (void)refreshControlsResuming:(BOOL)resume;
 - (BOOL)finishShape;
 - (BOOL)canStyleArrows;
 - (BOOL)containsSelectedPoint:(NSPoint)point;
@@ -1693,7 +1704,8 @@ static BOOL rseCopyString(NSString *text) {
     self.focusFraction = NSMakePoint((point.x-NSMinX(from))/NSWidth(from)+(NSMidX(v)-point.x)/width,
                                      (point.y-NSMinY(from))/NSHeight(from)+(NSMidY(v)-point.y)/height);
     self.zoom = z;
-    self.hint.stringValue = [NSString stringWithFormat:@"%.0f%%    滚动平移    ⌘0 适合窗口    ⌘1 原始像素",100*z/self.pixelZoom];
+    self.hint.stringValue = [NSString stringWithFormat:rseBarText(@"%.0f%%    滚动平移    ⌘0 适合窗口    ⌘1 原始像素",
+        @"%.0f%%    Scroll to pan    ⌘0 Fit to window    ⌘1 Actual size"),100*z/self.pixelZoom];
     self.needsDisplay = YES;
 }
 - (void)magnifyWithEvent:(NSEvent *)event {
@@ -1814,7 +1826,6 @@ static BOOL rseCopyString(NSString *text) {
     return menu;
 }
 - (RSEToolButton *)drawingButton:(NSNumber *)tool {
-    NSArray *entry = rseDrawingTools()[tool];
     RSEToolButton *button = [[RSEToolButton alloc] initWithFrame:NSZeroRect];
     button.tag = tool.integerValue;
     button.target = self;
@@ -1823,12 +1834,6 @@ static BOOL rseCopyString(NSString *text) {
     button.refusesFirstResponder = YES;
     button.focusRingType = NSFocusRingTypeNone;
     button.font = [NSFont systemFontOfSize:10];
-    button.title = rseToolLabel(tool);
-    button.accessibilityLabel = button.title;
-    if (entry.count > 3) {
-        button.image = [NSImage imageWithSystemSymbolName:entry[3] accessibilityDescription:button.title];
-        if (button.image) button.imagePosition = NSImageOnly;
-    }
     return button;
 }
 - (void)installToolLayout {
@@ -1836,18 +1841,12 @@ static BOOL rseCopyString(NSString *text) {
     // These modes also remain available in the existing Figures menu.
     for (NSNumber *tag in @[@(RSETriangle),@(RSEDiamond),@(RSEStar),@(RSEHighlightBox),@(RSEPolyline)]) {
         RSEToolButton *extra = [self drawingButton:tag];
-        extra.baseHint = extra.title;
         [self.bar addSubview:extra positioned:NSWindowBelow relativeTo:[self.bar viewWithTag:RSEPicker]];
     }
-    NSString *title = rseBarText(@"更多工具与自定义工具栏",@"More Tools and Customize Toolbar");
     NSButton *more = [NSButton buttonWithTitle:@"…" target:self action:@selector(press:)];
     more.bordered = NO;
     more.refusesFirstResponder = YES;
     more.tag = RSEToolbarMore;
-    more.toolTip = title;
-    more.accessibilityLabel = title;
-    more.image = [NSImage imageWithSystemSymbolName:@"ellipsis.circle" accessibilityDescription:title];
-    if (more.image) more.imagePosition = NSImageOnly;
     [self.bar addSubview:more positioned:NSWindowBelow relativeTo:[self.bar viewWithTag:RSEColour]];
 }
 - (NSArray<NSButton *> *)orderedButtons {
@@ -1894,6 +1893,143 @@ static BOOL rseCopyString(NSString *text) {
     }
     return ordered;
 }
+- (NSArray<NSArray<NSString *> *> *)toolbarActions {
+    return @[
+        @[@"crop", rseBarText(@"选区",@"Select"),
+          rseBarText(@"拖动选区或四角调整范围，右键重选，⌘A 全选",
+              @"Drag the selection or its corners to adjust it. Right-click to start over. ⌘A selects all.")],
+        @[@"point.3.connected.trianglepath.dotted", rseBarText(@"多边",@"Polygon"),
+          rseBarText(@"多边形选区 · 单击添加顶点，双击或回车闭合",
+              @"Polygon selection · Click to add points. Double-click or press Return to close.")],
+        @[@"rectangle.on.rectangle", rseBarText(@"多孔",@"Multiple regions"),
+          rseBarText(@"多孔选区 · 连续拖选，按住 ⌥ 扣除，回车自动拼接",@"Drag to select regions. Hold ⌥ to subtract. Press Return to stitch.")],
+        @[@"cursorarrow", rseBarText(@"编辑",@"Edit"),
+          rseBarText(@"编辑标注 V · ⇧ 点选多个，拖动或方向键移动，双击改文字，Delete 删除",
+              @"Edit V · ⇧-click to select more. Drag or use arrow keys to move. Double-click to edit text. Delete to remove.")],
+        @[@"pencil", rseBarText(@"画笔",@"Pen"),
+          rseBarText(@"画笔 · 按住 ⇧ 起笔画直线（22.5° 吸附）",@"Pen · Hold ⇧ as you start to draw straight lines in 22.5° steps")],
+        @[@"highlighter", rseBarText(@"荧光",@"Highlighter"),
+          rseBarText(@"荧光笔 H · 按住 ⇧ 起笔画直线（45° 吸附）",
+              @"Highlighter H · Hold ⇧ as you start to draw straight lines in 45° steps")],
+        @[@"line.diagonal", rseBarText(@"直线",@"Line"),
+          rseBarText(@"直线 · 在线型中切换虚实，⇧ 吸附到 45° 的倍数",@"Line · Set dashes in Line Style. Hold ⇧ to snap to 45° steps")],
+        @[@"arrow.up.right", rseBarText(@"箭头",@"Arrow"),
+          rseBarText(@"箭头 · 在线型中切换箭头，⇧ 吸附到 45° 的倍数",@"Arrow · Set arrowheads in Line Style. Hold ⇧ to snap to 45° steps")],
+        @[@"rectangle", rseBarText(@"方框",@"Rectangle"),
+          rseBarText(@"矩形 · ⇧ 画正方形",@"Rectangle · Hold ⇧ to draw a square")],
+        @[@"circle", rseBarText(@"圆形",@"Ellipse"),
+          rseBarText(@"椭圆 · ⇧ 画正圆",@"Ellipse · Hold ⇧ to draw a circle")],
+        @[@"textformat", rseBarText(@"文字",@"Text"),
+          rseBarText(@"文字 X · ⇧↩ 换行，V 双击修改文字、字号和样式",
+              @"Text X · ⇧↩ adds a line. Press V and double-click to edit text, size and style")],
+        @[@"1.circle", rseBarText(@"序号",@"Number"),
+          rseBarText(@"连续编号 N",@"Number N · Add sequential numbers")],
+        @[@"square.grid.3x3.fill", rseBarText(@"马赛克",@"Mosaic"),
+          rseBarText(@"马赛克 M · ⇧ 画正方形（隐私内容请用实心遮盖）",@"Mosaic M · Hold ⇧ for a square. Use Solid cover for sensitive content")],
+        @[@"rectangle.fill", rseBarText(@"遮盖",@"Solid cover"), rseBarText(@"实心遮盖",@"Solid cover")],
+        @[@"paintbrush.fill", rseBarText(@"填充",@"Local fill"),
+          rseBarText(@"局部颜色填充 · 从四周取背景主色。敏感内容请用实心遮盖",
+              @"Local fill · Sample nearby background colors. Use Solid cover for sensitive content")],
+        @[@"eyedropper", rseBarText(@"取色",@"Color picker"),
+          rseBarText(@"取原图像素，双击复制色值",@"Color picker · Sample the original image. Double-click to copy the color")],
+        @[@"circle.fill", rseBarText(@"颜色",@"Color"),
+          rseBarText(@"切换颜色，选中时修改所选标注",@"Cycle colors or recolor the selected annotations")],
+        @[@"", rseBarText(@"粗细",@"Size"),
+          rseBarText(@"切换粗细或字号，选中时修改所选标注",@"Change stroke width or font size for the tool or selected annotations")],
+        @[@"arrow.uturn.backward", rseBarText(@"撤销",@"Undo"), rseBarText(@"撤销 ⌘Z",@"Undo ⌘Z")],
+        @[@"arrow.uturn.forward", rseBarText(@"重做",@"Redo"), rseBarText(@"重做 ⇧⌘Z",@"Redo ⇧⌘Z")],
+        @[@"text.viewfinder", rseBarText(@"识字",@"Recognize text"),
+          rseBarText(@"识别中英文 R",@"Recognize Chinese and English text R")],
+        @[@"qrcode.viewfinder", rseBarText(@"扫码",@"Scan codes"),
+          rseBarText(@"识别二维码和条形码",@"Scan QR codes and barcodes")],
+        @[@"rectangle.expand.vertical", rseBarText(@"长图",@"Scrolling capture"),
+          rseBarText(@"滚动截图 L（请先选择未标注的屏幕区域）",@"Scrolling capture L · First select a screen area with no annotations")],
+        @[@"video", rseBarText(@"录屏",@"Record screen"),
+          rseBarText(@"录制选区 G（请先选择未标注的屏幕区域）",@"Record selection G · First select a screen area with no annotations")],
+        @[@"pin", rseBarText(@"贴图",@"Pin"), rseBarText(@"贴到桌面 ⌘P",@"Pin to desktop ⌘P")],
+        @[@"square.and.arrow.down", rseBarText(@"另存",@"Save As"),
+          rseBarText(@"另存为 PNG 或 JPEG ⌘S",@"Save as PNG or JPEG ⌘S")],
+        @[@"bolt.fill", rseBarText(@"快存",@"Quick Save"),
+          rseBarText(@"快速保存到默认目录 ⌃⌘S",@"Quick Save to the default folder ⌃⌘S")],
+        @[@"doc.on.doc", rseBarText(@"复制",@"Copy"), rseBarText(@"复制图片 ↩",@"Copy image ↩")],
+        @[@"xmark", rseBarText(@"取消",@"Cancel"), rseBarText(@"取消 Esc",@"Cancel Esc")],
+        @[rseBarText(@"",@"checkmark.circle"), rseBarText(@"应用",@"Apply"),
+          rseBarText(@"应用选区和标注到原贴图 ⌘↩",@"Apply the selection and annotations to the original pin ⌘↩")],
+        @[@"square.3.layers.3d", rseBarText(@"对象",@"Objects"),
+          rseBarText(@"标注对象 · 复制一份 ⌘D，画布内复制 / 粘贴 ⇧⌘C / ⇧⌘V，调整图层顺序",
+              @"Annotation objects · Duplicate ⌘D, copy and paste on this canvas ⇧⌘C / ⇧⌘V, or change layer order")],
+        @[rseBarText(@"",@"seal"), rseBarText(@"水印",@"Watermark"),
+          rseBarText(@"添加、编辑或移除选区内的文字和图片水印",@"Add, edit or remove a text or image watermark")],
+        @[@"scope", rseBarText(@"聚光",@"Spotlight"),
+          rseBarText(@"聚光灯 S · 框选要突出的区域，可连续添加。⇧ 画正方形",
+              @"Spotlight S · Drag over each area to highlight. Hold ⇧ for a square")],
+        @[@"plus.magnifyingglass", rseBarText(@"放大",@"Magnifier"),
+          rseBarText(@"局部放大 Z · 拖出放大框，⇧ 画正方形，移动后放大新位置",
+              @"Magnifier Z · Drag to enlarge an area. Move to magnify another spot. Hold ⇧ for a square")],
+        @[@"", rseBarText(@"强度",@"Level"),
+          rseBarText(@"调整聚光灯暗度或局部放大倍数",@"Adjust background darkness or magnification")],
+        @[@"", rseBarText(@"拼接并编辑",@"Stitch & Edit"),
+          rseBarText(@"在拼接后的画面上继续标注 ⌘J",@"Annotate the stitched image ⌘J")],
+        @[rseBarText(@"",@"line.3.horizontal.decrease.circle"), rseBarText(@"线型",@"Line Style"),
+          rseBarText(@"设置直线和箭头样式、虚实或拉直曲线，可批量修改选中的线条",
+              @"Choose arrowheads and dashes or straighten curves. Applies to all selected lines.")],
+        @[@"", rseBarText(@"打码笔",@"Mosaic brush"),
+          rseBarText(@"打码笔 ⇧M · 拖动自由涂抹，按住 ⇧ 起笔画直线",@"Mosaic brush ⇧M · Hold ⇧ as you start to draw a straight line")],
+        @[@"", rseBarText(@"模糊",@"Blur"),
+          rseBarText(@"矩形模糊 B · ⇧ 画正方形，粗细调强度",@"Blur B · Hold ⇧ for a square. Stroke width changes blur strength")],
+        @[@"", rseBarText(@"模糊笔",@"Blur brush"),
+          rseBarText(@"模糊笔 ⇧B · 拖动自由涂抹，按住 ⇧ 起笔画直线",@"Blur brush ⇧B · Hold ⇧ as you start to draw a straight line")],
+        @[rseBarText(@"",@"square.on.circle"), rseBarText(@"形状",@"Shapes"),
+          rseBarText(@"三角形、菱形、五角星、矩形荧光、折线及形状填充",
+              @"Triangle, diamond, star, rectangle highlighter, polyline and fill options")],
+        @[rseBarText(@"",@"lock.shield"), rseBarText(@"智能",@"Smart redaction"),
+          rseBarText(@"智能打码 ⇧R · 在本机查找邮箱、电话和身份证号，逐项确认后实心遮盖",
+              @"Smart redaction ⇧R · Find emails, phone numbers and ID numbers on this Mac. Review before covering.")],
+        @[@"", rseBarText(@"擦对象",@"Object eraser"),
+          rseBarText(@"对象橡皮擦 ⇧E · 擦除整项标注，保护层保持锁定",
+              @"Object eraser ⇧E · Erase whole annotations. Protected layers stay locked")],
+        @[@"", rseBarText(@"擦局部",@"Partial eraser"),
+          rseBarText(@"局部橡皮擦 E · 仅擦除笔刷经过的标注，保护层保持锁定",@"Partial eraser E · Erase strokes. Protected layers stay locked")],
+        @[@"lasso", rseBarText(@"套索",@"Lasso"),
+          rseBarText(@"套索裁剪 ⇧L · 按住拖动勾勒选区，松开自动闭合",@"Lasso ⇧L · Drag to outline a selection. Release to close it.")],
+        @[@"tablecells", rseBarText(@"表格",@"Table"),
+          rseBarText(@"识别并校对选区内的表格",@"Recognize and review the selected table")]
+    ];
+}
+// Keep the same buttons and tags when switching languages. The selected
+// tool, history, active drags and the user's annotations belong to the canvas.
+- (void)localizeToolbar:(NSArray<NSArray<NSString *> *> *)actions {
+    for (NSButton *button in self.bar.subviews) {
+        NSNumber *tag = @(button.tag);
+        NSArray *drawing = rseDrawingTools()[tag];
+        NSArray *entry = (NSUInteger)button.tag < actions.count ? actions[button.tag] : nil;
+        NSString *title = drawing ? rseToolLabel(tag) : entry[1];
+        NSString *symbol = drawing.count > 3 ? drawing[3] : entry[0];
+        if (button.tag == RSEToolbarMore) {
+            title = rseBarText(@"更多工具与自定义工具栏",@"More Tools and Customize Toolbar");
+            symbol = @"ellipsis.circle";
+        }
+        if (drawing) {
+            ((RSEToolButton *)button).baseHint = entry[2] ?: title;
+            button.toolTip = nil; // orderedButtons restores digit and group hints.
+        } else {
+            button.toolTip = entry[2] ?: title;
+        }
+        button.accessibilityLabel = title;
+        button.title = button.tag == RSEToolbarMore ? @"…" : (entry[1] ?: title);
+        button.image = symbol.length ? [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:title] : nil;
+        button.imagePosition = button.image ? NSImageOnly : NSNoImage;
+    }
+}
+- (void)editorLanguageChanged:(NSNotification *)notification {
+    [self localizeToolbar:self.toolbarActions];
+    RSEWindow *owner = (RSEWindow *)self.window;
+    if (owner.contentView == self)
+        owner.title = rseEditorTitle(self.stitchBase != nil,self.applyToPin != nil);
+    if (self.stitchBase) self.stitchBase.title = rseEditorTitle(NO,self.stitchBase.origin.applyToPin != nil);
+    if (self.stitchJob) self.stitchJob.title = rseEditorTitle(NO,self.applyToPin != nil);
+    [self refreshControlsResuming:[self matchesStitch:owner.parked.stitchBase]];
+}
 - (void)configure {
     self.zoom = 1;
     self.focusFraction = NSMakePoint(.5,.5);
@@ -1914,72 +2050,18 @@ static BOOL rseCopyString(NSString *text) {
     self.bar.layer.cornerRadius = 10;
     self.bar.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     [self addSubview:self.bar];
-    NSArray *actions = @[
-        @[@"crop", @"选区", @"拖动选区或四角调整范围，右键重选，⌘A 全选"],
-        @[@"point.3.connected.trianglepath.dotted", @"多边", @"多边形选区 · 单击添加顶点，双击或回车闭合"],
-        @[@"rectangle.on.rectangle", @"多孔", @"多孔选区 · 连续拖选，按住 ⌥ 扣除，回车自动拼接"],
-        @[@"cursorarrow", @"编辑", @"编辑标注 V · ⇧ 点选多个，拖动或方向键移动，双击改文字，Delete 删除"],
-        @[@"pencil", @"画笔", @"画笔 · 按住 ⇧ 起笔画直线（22.5° 吸附）"],
-        @[@"highlighter", @"荧光", @"荧光笔 H · 按住 ⇧ 起笔画直线（45° 吸附）"],
-        @[@"line.diagonal", @"直线", @"直线 · 在线型中切换虚实，⇧ 吸附到 45° 的倍数"],
-        @[@"arrow.up.right", @"箭头", @"箭头 · 在线型中切换箭头，⇧ 吸附到 45° 的倍数"],
-        @[@"rectangle", @"方框", @"矩形 · ⇧ 画正方形"], @[@"circle", @"圆形", @"椭圆 · ⇧ 画正圆"],
-        @[@"textformat", @"文字", @"文字 X · ⇧↩ 换行，V 双击修改文字、字号和样式"], @[@"1.circle", @"序号", @"连续编号 N"],
-        @[@"square.grid.3x3.fill", @"马赛克", @"马赛克 M · ⇧ 画正方形（隐私内容请用实心遮盖）"],
-        @[@"rectangle.fill", @"遮盖", @"实心遮盖"],
-        @[@"paintbrush.fill", @"填充", @"局部颜色填充 · 从四周取背景主色。敏感内容请用实心遮盖"],
-        @[@"eyedropper", @"取色", @"取原图像素，双击复制色值"],
-        @[@"circle.fill", @"颜色", @"切换颜色，选中时修改所选标注"],
-        @[@"", @"粗细", @"切换粗细或字号，选中时修改所选标注"], @[@"arrow.uturn.backward", @"撤销", @"撤销 ⌘Z"],
-        @[@"arrow.uturn.forward", @"重做", @"重做 ⇧⌘Z"],
-        @[@"text.viewfinder", @"识字", @"识别中英文 R"], @[@"qrcode.viewfinder", @"扫码", @"识别二维码和条形码"],
-        @[@"rectangle.expand.vertical", @"长图", @"滚动截图 L（请先选择未标注的屏幕区域）"],
-        @[@"video", @"录屏", @"录制选区 G（请先选择未标注的屏幕区域）"],
-        @[@"pin", @"贴图", @"贴到桌面 ⌘P"], @[@"square.and.arrow.down", @"另存", @"另存为 PNG 或 JPEG ⌘S"],
-        @[@"bolt.fill", @"快存", @"快速保存到默认目录 ⌃⌘S"],
-        @[@"doc.on.doc", @"复制", @"复制图片 ↩"], @[@"xmark", @"取消", @"取消 Esc"],
-        @[@"", @"应用", @"应用选区和标注到原贴图 ⌘↩"],
-        @[@"square.3.layers.3d", @"对象", @"标注对象 · 复制一份 ⌘D，画布内复制 / 粘贴 ⇧⌘C / ⇧⌘V，调整图层顺序"],
-        @[@"", @"水印", @"添加、编辑或移除选区内的文字和图片水印"],
-        @[@"scope", @"聚光", @"聚光灯 S · 框选要突出的区域，可连续添加。⇧ 画正方形"],
-        @[@"plus.magnifyingglass", @"放大", @"局部放大 Z · 拖出放大框，⇧ 画正方形，移动后放大新位置"],
-        @[@"", @"强度", @"调整聚光灯暗度或局部放大倍数"],
-        @[@"", @"拼接并编辑", @"在拼接后的画面上继续标注 ⌘J"],
-        @[@"", @"线型", @"设置直线和箭头样式、虚实或拉直曲线，可批量修改选中的线条"],
-        @[@"", @"打码笔", @"打码笔 ⇧M · 拖动自由涂抹，按住 ⇧ 起笔画直线"],
-        @[@"", @"模糊", @"矩形模糊 B · ⇧ 画正方形，粗细调强度"],
-        @[@"", @"模糊笔", @"模糊笔 ⇧B · 拖动自由涂抹，按住 ⇧ 起笔画直线"],
-        @[@"", @"形状", @"三角形、菱形、五角星、矩形荧光、折线及形状填充"],
-        @[@"", @"智能", @"智能打码 ⇧R · 在本机查找邮箱、电话和身份证号，逐项确认后实心遮盖"],
-        @[@"", @"擦对象", @"对象橡皮擦 ⇧E · 擦除整项标注，保护层保持锁定"],
-        @[@"", @"擦局部", @"局部橡皮擦 E · 仅擦除笔刷经过的标注，保护层保持锁定"],
-        @[@"lasso", @"套索", @"套索裁剪 ⇧L · 按住拖动勾勒选区，松开自动闭合"],
-        @[@"tablecells", rseBarText(@"表格",@"Table"),
-          rseBarText(@"识别并校对选区内的表格",@"Recognize and review the selected table")]
-    ];
-    NSInteger i = 0;
-    for (NSArray *entry in actions) {
+    NSArray *actions = self.toolbarActions;
+    for (NSInteger i = 0; i < (NSInteger)actions.count; ++i) {
         NSNumber *tag = @(i);
-        RSEToolButton *drawing = rseDrawingTools()[tag] ? [self drawingButton:tag] : nil;
-        NSButton *button = drawing ?: [NSButton buttonWithTitle:entry[1] target:self action:@selector(press:)];
-        button.tag = i++;
+        NSButton *button = rseDrawingTools()[tag] ? [self drawingButton:tag] :
+            [NSButton buttonWithTitle:@"" target:self action:@selector(press:)];
+        button.tag = i;
         if (button.tag == RSEApplyPin && !self.applyToPin) continue;
         if (!self.overlay && (button.tag == RSEScroll || button.tag == RSEMovie)) continue;
         button.bordered = button.tag == RSEStitch;
         if (button.tag == RSEStitch) self.stitchButton = button;
         button.focusRingType = NSFocusRingTypeNone;
         button.refusesFirstResponder = YES;
-        if (drawing) {
-            drawing.baseHint = rseDrawingHint(tag,entry[2]);
-            if (!drawing.image) drawing.title = entry[1];
-        } else {
-            button.toolTip = entry[2];
-            button.accessibilityLabel = entry[1];
-        }
-        if ([entry[0] length]) {
-            NSImage *icon = [NSImage imageWithSystemSymbolName:entry[0] accessibilityDescription:entry[1]];
-            if (icon) { button.image = icon; button.imagePosition = NSImageOnly; }
-        }
         if (button.tag == RSESpotlight || button.tag == RSELens || button.tag == RSEEffect) {
             NSInteger tag = button.tag == RSESpotlight ? RSEOval : button.tag == RSELens ? RSESpotlight : RSELens;
             [self.bar addSubview:button positioned:NSWindowAbove relativeTo:[self.bar viewWithTag:tag]];
@@ -2009,6 +2091,9 @@ static BOOL rseCopyString(NSString *text) {
         else [self.bar addSubview:button];
     }
     [self installToolLayout];
+    [self localizeToolbar:actions];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(editorLanguageChanged:)
+        name:RSUILanguageDidChange object:nil];
     self.hint = [NSTextField labelWithString:@""];
     [self.hint addGestureRecognizer:[[NSClickGestureRecognizer alloc]
         initWithTarget:self action:@selector(editSelectionSize:)]];
@@ -2048,16 +2133,19 @@ static BOOL rseCopyString(NSString *text) {
     self.hint.frame = NSMakeRect(x, y >= 28 ? y-22 : y+height+2, width, 20);
 }
 - (void)refresh {
-    BOOL valid = !NSIsEmptyRect(self.selection);
     RSEWindow *owner = (RSEWindow *)self.window;
     BOOL resume = [self matchesStitch:owner.parked.stitchBase];
     if (!self.stitchBase && owner.parked && !resume && !owner.parked.hasResultEdits && !self.shapeDraft)
         owner.parked = nil;
+    [self.toolLayout remember:self.tool];
+    [self refreshControlsResuming:resume];
+}
+- (void)refreshControlsResuming:(BOOL)resume {
+    BOOL valid = !NSIsEmptyRect(self.selection);
     RSShape *draft = self.shapeDraft;
     RSShapeInfo info = draft ? draft.info : (RSShapeInfo){0};
     BOOL ready = info.polygon ? info.count >= 3 : info.outputWidth != 0;
     RSETool active = self.lasso ? RSELasso : draft ? (info.polygon ? RSEPolygon : RSERegions) : self.tool;
-    [self.toolLayout remember:self.tool];
     for (NSButton *button in self.bar.subviews) {
         NSInteger i = button.tag;
         if (i == RSEToolbarMore) {
@@ -2070,8 +2158,10 @@ static BOOL rseCopyString(NSString *text) {
         if (i == RSELasso) {
             button.enabled = !self.working && !self.quickOptions && !self.shape && !self.selecting &&
                 !self.editingDrag && !self.draft;
-            button.toolTip = self.shape ? @"请先重新拖出矩形，再使用套索" :
-                @"套索裁剪 ⇧L · 按住拖动，松开预览，回车应用";
+            button.toolTip = self.shape ?
+                rseBarText(@"请先重新拖出矩形，再使用套索",@"Make a new rectangular selection before using the lasso.") :
+                rseBarText(@"套索裁剪 ⇧L · 按住拖动，松开预览，回车应用",
+                    @"Lasso ⇧L · Drag to draw, release to preview, then press Return to apply.");
         }
         if (i == RSELocalFill) button.enabled &= !self.shape;
         if (i == RSESmart) button.enabled &= !self.editingDrag && !self.draft && !self.selecting;
@@ -2080,7 +2170,7 @@ static BOOL rseCopyString(NSString *text) {
         if (i == RSEEffect) {
             RSETool effect = self.effectTool;
             button.enabled &= effect != RSESelect && !self.editingDrag && !self.selecting && !self.draft;
-            button.title = effect == RSESelect ? @"强度" : [NSString stringWithFormat:
+            button.title = effect == RSESelect ? rseBarText(@"强度",@"Level") : [NSString stringWithFormat:
                 effect == RSELens ? @"%lu×" : @"%lu%%",(unsigned long)[self levelFor:effect]];
         }
         if (i == RSEObjects) button.enabled &= self.tool == RSEEdit && !self.editingDrag &&
@@ -2106,29 +2196,36 @@ static BOOL rseCopyString(NSString *text) {
                 (draft ? info.polygon : (!self.shape || self.shape.info.polygon));
             button.enabled = !button.hidden && !self.working && !self.selecting && !self.editingDrag &&
                 !self.draft && !self.regionDragging && (!draft || ready);
-            button.title = self.stitchBase ? @"返回原图" : (resume && !draft ? @"继续成品" : @"拼接并编辑");
+            button.title = self.stitchBase ?
+                rseBarText(@"返回原图",@"Original") : (resume && !draft ?
+                rseBarText(@"继续成品",@"Resume") :
+                rseBarText(@"拼接并编辑",@"Stitch & Edit"));
             button.accessibilityLabel = button.title;
-            button.toolTip = self.stitchBase ? @"保留成品并返回原图 ⌘J" : @"在拼接成品上继续标注 ⌘J";
+            button.toolTip = self.stitchBase ?
+                rseBarText(@"保留成品并返回原图 ⌘J",@"Keep the stitched image and return to the original ⌘J") :
+                rseBarText(@"在拼接成品上继续标注 ⌘J",@"Annotate the stitched image ⌘J");
         }
         if (i == RSECancel && self.stitchJob) button.enabled = !self.stitchJob.cancelled;
         if (i == RSECancel && self.rendering && !self.saving)
             button.enabled = !self.renderCancelled;
-        if (i == RSECancel) button.toolTip = self.stitchJob ? @"取消拼接 Esc" :
-            (self.stitchBase && !draft ? @"返回原图 Esc" : @"取消 Esc");
+        if (i == RSECancel) button.toolTip = self.stitchJob ? rseBarText(@"取消拼接 Esc",@"Cancel stitching Esc") :
+            (self.stitchBase && !draft ? rseBarText(@"返回原图 Esc",
+                @"Return to original Esc") : rseBarText(@"取消 Esc",
+                @"Cancel Esc"));
         if (i == RSECancel && self.smartPass) {
             button.enabled = !self.smartPass.cancelled && !self.smartPass.reading;
-            button.toolTip = @"取消智能打码 Esc";
+            button.toolTip = rseBarText(@"取消智能打码 Esc",@"Cancel smart redaction Esc");
         }
         if (i == RSEQuickSave) button.toolTip = rsqQuickTitle(self.quickOptions ?: rsqCurrent(),YES);
         if (self.eraseJob) {
             button.enabled = i == RSECancel;
-            if (i == RSECancel) button.toolTip = @"取消本次擦除 Esc";
+            if (i == RSECancel) button.toolTip = rseBarText(@"取消本次擦除 Esc",@"Cancel erasing Esc");
         }
         if (rseEraser(self.tool) && i == RSEColour) button.enabled = NO;
         if (self.draft.tool == RSEPolyline) {
             button.enabled = !self.working && (i == RSECancel || i == RSEUndo || i == RSEFigures ||
                 i == RSEColour || i == RSEWeight || (i == RSERedo && self.vertexRedo.count));
-            if (i == RSECancel) button.toolTip = @"取消当前折线 Esc";
+            if (i == RSECancel) button.toolTip = rseBarText(@"取消当前折线 Esc",@"Cancel polyline Esc");
         }
         button.contentTintColor = i == RSEColour ? (self.picked.colour ?: self.sample ?: self.palette[self.colourIndex]) :
             (i == active || (i == RSEFigures && rseFigure(active)) ||
@@ -2142,109 +2239,155 @@ static BOOL rseCopyString(NSString *text) {
             CGFloat size = self.picked ? rseFontSize(self.picked) : MAX(14,self.weight*5);
             button.title = text ? [NSString stringWithFormat:@"%.0f",size] :
                 [NSString stringWithFormat:@"%.0f px",self.picked ? self.picked.weight : self.weight];
-            button.toolTip = kind == RSENumber ? @"切换序号字号，编辑模式下可拖四角缩放" :
-                text ? @"切换预设字号（像素），在编辑模式下双击文字可自定义字号" :
-                @"切换粗细或字号，选中时修改所选标注";
+            button.toolTip = kind == RSENumber ?
+                rseBarText(@"切换序号字号，编辑模式下可拖四角缩放",@"Cycle number sizes. In Edit mode, drag a corner to resize.") :
+                text ?
+                    rseBarText(@"切换预设字号（像素），在编辑模式下双击文字可自定义字号",
+                        @"Cycle font sizes in pixels. In Edit mode, double-click the text for a custom size.") :
+                rseBarText(@"切换粗细或字号，选中时修改所选标注",@"Change stroke width or font size for the tool or selected annotations");
             if (rseEraser(self.tool)) {
                 button.title = [NSString stringWithFormat:@"%.0f",self.eraseSize];
-                button.toolTip = @"切换橡皮擦直径（原图像素） · [ ] 微调，⌥滚轮调整";
+                button.toolTip = rseBarText(@"切换橡皮擦直径（原图像素） · [ ] 微调，⌥滚轮调整",
+                    @"Change eraser size in original pixels. Fine-tune with [ ] or ⌥-scroll.");
             } else if (rseBrush(self.tool)) {
                 button.title = [NSString stringWithFormat:@"%.0f",rseDiameter(self.weight)];
-                button.toolTip = @"切换笔刷直径（原图像素），同时调整打码或模糊强度";
-            } else if (rseFilter(self.tool)) button.toolTip = @"切换马赛克颗粒大小或模糊强度";
+                button.toolTip = rseBarText(@"切换笔刷直径（原图像素），同时调整打码或模糊强度",
+                    @"Change brush size in original pixels and adjust mosaic or blur strength.");
+            } else if (rseFilter(self.tool)) button.toolTip = rseBarText(@"切换马赛克颗粒大小或模糊强度",
+                @"Change the mosaic block size or blur strength");
         }
     }
     self.hint.stringValue = valid ?
-        [NSString stringWithFormat:@"%.0f × %.0f px    ⌘K 精确选区    V 编辑    右键重选    ↩ 复制    Esc 取消",
-        NSWidth(self.selection), NSHeight(self.selection)] : @"拖动选择截图区域    ⌘K 精确选区    ⌘A 全选    Esc 取消";
+        [NSString stringWithFormat:rseBarText(@"%.0f × %.0f px    ⌘K 精确选区    V 编辑    右键重选    ↩ 复制    Esc 取消",
+            @"%.0f × %.0f px    ⌘K Set size    V Edit    Right-click to reselect    ↩ Copy    Esc Cancel"),
+        NSWidth(self.selection), NSHeight(self.selection)] :
+            rseBarText(@"拖动选择截图区域    ⌘K 精确选区    ⌘A 全选    Esc 取消",
+                @"Drag to capture    ⌘K Set size    ⌘A Select all    Esc Cancel");
     self.hint.toolTip = self.quickOptions ? rsqQuickTitle(self.quickOptions,YES) :
-        (draft || self.shape) ? nil : @"点此输入矩形位置与像素尺寸 ⌘K";
+        (draft || self.shape) ? nil : rseBarText(@"点此输入矩形位置与像素尺寸 ⌘K",@"Set rectangle position and size in pixels ⌘K");
     if (draft) {
         if (self.lasso) self.hint.stringValue = ready ?
-            [NSString stringWithFormat:@"套索 · %u × %u px    ↩ 应用    拖动重画    ⌘Z 撤销    Esc 取消",
+            [NSString stringWithFormat:rseBarText(@"套索 · %u × %u px    ↩ 应用    拖动重画    ⌘Z 撤销    Esc 取消",
+                @"Lasso · %u × %u px    ↩ Apply    Drag to redraw    ⌘Z Undo    Esc Cancel"),
                 info.outputWidth,info.outputHeight] :
-            @"套索 · 在矩形内按住拖动，松开预览    ↩ 应用    Esc 取消";
+            rseBarText(@"套索 · 在矩形内按住拖动，松开预览    ↩ 应用    Esc 取消",
+                @"Lasso · Drag inside the rectangle. Release to preview.    ↩ Apply    Esc Cancel");
         else self.hint.stringValue = info.polygon ?
-            [NSString stringWithFormat:@"多边形 · %u 点    单击加点    双击或 ↩ 闭合    ⌘Z 撤销    Esc 取消",info.count] :
-            [NSString stringWithFormat:@"多孔 %u/32 · %u × %u px    ⌥ 拖选扣除    ↩ 确认    ⌘J 拼接并编辑    Esc 取消",
+            [NSString stringWithFormat:rseBarText(@"多边形 · %u 点    单击加点    双击或 ↩ 闭合    ⌘Z 撤销    Esc 取消",
+                @"Polygon · %u points    Click to add    Double-click or ↩ to close    ⌘Z Undo    Esc Cancel"),info.count] :
+            [NSString stringWithFormat:rseBarText(@"多孔 %u/32 · %u × %u px    ⌥ 拖选扣除    ↩ 确认    ⌘J 拼接并编辑    Esc 取消",
+                @"Regions %u/32 · %u × %u px    ⌥-drag to subtract    ↩ Apply    ⌘J Stitch & Edit    Esc Cancel"),
                 info.count,info.outputWidth,info.outputHeight];
     }
-    else if (self.quickOptions) self.hint.stringValue = @"拖动选择区域，松开即快速保存    Esc 取消";
+    else if (self.quickOptions) self.hint.stringValue = rseBarText(@"拖动选择区域，松开即快速保存    Esc 取消",
+        @"Drag to select. Release to Quick Save.    Esc Cancel");
     else if (valid && self.tool == RSELocalFill)
-        self.hint.stringValue = @"拖出矩形，四周留 2 像素背景    ·    填充不用于脱敏    Esc 取消";
+        self.hint.stringValue = rseBarText(@"拖出矩形，四周留 2 像素背景    ·    填充不用于脱敏    Esc 取消",
+            @"Leave a 2 px border for local fill. Use Solid cover for private content.    Esc Cancel");
     else if (valid && self.tool == RSEEdit) {
         self.hint.stringValue = self.picked ?
-            [NSString stringWithFormat:@"已选 %lu 项    ⇧ 点选增减    方向键微调    ⌘D 复制一份    ⌘[ / ] 调层    Delete 删除    Esc 取消选择",
+            [NSString stringWithFormat:rseBarText(@"已选 %lu 项    ⇧ 点选增减    方向键微调    ⌘D 复制一份    ⌘[ / ] 调层    Delete 删除    Esc 取消选择",
+                @"%lu selected    ⇧-click to toggle    Arrows to move    ⌘D Duplicate    ⌘[ / ] Reorder    Delete Remove    Esc Deselect"),
              (unsigned long)self.picks.count] :
-            @"点选标注，⇧ 点选多个，双击改文字    ·    遮盖、打码、模糊和局部填充已锁定";
+            rseBarText(@"点选标注，⇧ 点选多个，双击改文字    ·    遮盖、打码、模糊和局部填充已锁定",
+                @"⇧-click to select more. Double-click to edit text. Covers, mosaics, blurs and fills are locked.");
     }
     if (self.shape && !draft && self.tool == RSESelect) {
-        self.hint.stringValue = @"拖动选择新矩形，松开后替换原选区";
+        self.hint.stringValue = rseBarText(@"拖动选择新矩形，松开后替换原选区",@"Drag a rectangle and release to replace the selection.");
     } else if (self.shape && !draft && !self.picked) {
         RSShapeInfo s = self.shape.info;
-        self.hint.stringValue = [NSString stringWithFormat:@"%@ · %u × %u px    ↩ 复制    ⌘S 另存    ⌘Z 撤销",
-            self.shape.lasso ? @"套索" : s.polygon ? @"多边形" : @"自动拼接",s.outputWidth,s.outputHeight];
+        self.hint.stringValue = [NSString stringWithFormat:rseBarText(@"%@ · %u × %u px    ↩ 复制    ⌘S 另存    ⌘Z 撤销",
+            @"%@ · %u × %u px    ↩ Copy    ⌘S Save As    ⌘Z Undo"),
+            self.shape.lasso ?
+                rseBarText(@"套索",@"Lasso") : s.polygon ?
+                rseBarText(@"多边形",@"Polygon") :
+                rseBarText(@"自动拼接",@"Auto stitch"),s.outputWidth,s.outputHeight];
     }
     if (self.applyToPin && valid && !draft && !self.picked && self.tool != RSELocalFill)
-        self.hint.stringValue = [NSString stringWithFormat:@"%.0f × %.0f px    ⌘↩ 应用到原贴图    ⌘P 新贴图    ↩ 复制    Esc 取消",
+        self.hint.stringValue = [NSString stringWithFormat:rseBarText(@"%.0f × %.0f px    ⌘↩ 应用到原贴图    ⌘P 新贴图    ↩ 复制    Esc 取消",
+            @"%.0f × %.0f px    ⌘↩ Apply to pin    ⌘P New pin    ↩ Copy    Esc Cancel"),
             self.shape ? (double)self.shape.info.outputWidth : NSWidth(self.selection),
             self.shape ? (double)self.shape.info.outputHeight : NSHeight(self.selection)];
     if (valid && !draft && self.tool == RSEText)
-        self.hint.stringValue = @"点击放置文字    ⇧↩ 换行    ↩ 确认    V 双击修改文字和样式";
+        self.hint.stringValue = rseBarText(@"点击放置文字    ⇧↩ 换行    ↩ 确认    V 双击修改文字和样式",
+            @"Click to add text    ⇧↩ New line    ↩ Apply    V then double-click to edit text or style");
     if (valid && !draft && rseArrowTool(self.tool))
-        self.hint.stringValue = @"线型切换箭头或虚实    ⇧ 吸附角度    V 选中后拖动中点弯曲";
+        self.hint.stringValue = rseBarText(@"线型切换箭头或虚实    ⇧ 吸附角度    V 选中后拖动中点弯曲",
+            @"Line Style sets arrows and dashes. Hold ⇧ to snap. Press V and drag the midpoint to bend.");
     if (valid && !draft && self.picks.count == 1 && rseArrowTool(self.picked.tool))
-        self.hint.stringValue = @"拖方形端点调整长短    ⇧ 吸附方向    拖圆点弯曲    拖线身移动    线型切换箭头或拉直";
+        self.hint.stringValue = rseBarText(@"拖方形端点调整长短    ⇧ 吸附方向    拖圆点弯曲    拖线身移动    线型切换箭头或拉直",
+            @"Drag a square to resize, the dot to bend, or the line to move. Hold ⇧ to snap. Line Style sets arrows or straightens.");
     if (valid && !draft && self.effectTool == RSESpotlight)
-        self.hint.stringValue = @"聚光灯 S    可连续框选    点击百分比调暗度    V 移动或删除    ⇧ 画正方形";
+        self.hint.stringValue = rseBarText(@"聚光灯 S    可连续框选    点击百分比调暗度    V 移动或删除    ⇧ 画正方形",
+            @"Spotlight S    Drag to add areas    Click the percentage to dim    V Move or delete    ⇧ Square");
     if (valid && !draft && self.effectTool == RSELens)
-        self.hint.stringValue = @"局部放大 Z    点击倍率调整    V 移动后放大新位置    避开遮盖和选区边界";
+        self.hint.stringValue = rseBarText(@"局部放大 Z    点击倍率调整    V 移动后放大新位置    避开遮盖和选区边界",
+            @"Magnifier Z    Click to change zoom    V Move    Keep clear of covers and selection edges");
     if (valid && !draft && rseFilter(self.tool))
         self.hint.stringValue = rseBrush(self.tool) ?
-            [NSString stringWithFormat:@"%@    直径 %.0f px    ⇧ 起笔画直线    敏感内容请用实心遮盖",
-                self.tool == RSEMosaicBrush ? @"打码笔" : @"模糊笔",rseDiameter(self.weight)] :
-            @"拖出矩形    ⇧ 画正方形    粗细调强度    敏感内容请用实心遮盖";
+            [NSString stringWithFormat:rseBarText(@"%@    直径 %.0f px    ⇧ 起笔画直线    敏感内容请用实心遮盖",
+                @"%@    Diameter %.0f px    Start with ⇧ for a line. Use Solid cover for private content."),
+                self.tool == RSEMosaicBrush ?
+                    rseBarText(@"打码笔",@"Mosaic brush") :
+                    rseBarText(@"模糊笔",@"Blur brush"),rseDiameter(self.weight)] :
+            rseBarText(@"拖出矩形    ⇧ 画正方形    粗细调强度    敏感内容请用实心遮盖",
+                @"Drag a rectangle. Hold ⇧ for a square. Size sets strength. Use Solid cover for private content.");
     if (valid && !draft && !self.working && rseFigure(self.tool)) {
         if (self.draft.tool == RSEPolyline)
-            self.hint.stringValue = [NSString stringWithFormat:@"折线 · %lu 点    ⇧ 吸附    双击或 ↩ 确认    ⌘Z 撤点    Esc 取消",
+            self.hint.stringValue = [NSString stringWithFormat:rseBarText(@"折线 · %lu 点    ⇧ 吸附    双击或 ↩ 确认    ⌘Z 撤点    Esc 取消",
+                @"Polyline · %lu points    ⇧ Snap    Double-click or ↩ to finish    ⌘Z Undo point    Esc Cancel"),
                 (unsigned long)self.draft.path.count+1];
         else if (self.tool == RSEPolyline)
-            self.hint.stringValue = @"折线    单击加点    双击或 ↩ 确认    形状菜单切换开放或闭合填充";
+            self.hint.stringValue = rseBarText(@"折线    单击加点    双击或 ↩ 确认    形状菜单切换开放或闭合填充",
+                @"Click to add points. Double-click or press ↩ to finish. Choose open or filled in Shapes.");
         else if (self.tool == RSEHighlightBox)
-            self.hint.stringValue = @"矩形荧光    拖出高亮区域    ⇧ 正方形    敏感内容请用实心遮盖";
-        else self.hint.stringValue = [NSString stringWithFormat:@"%@ · %@    ⇧ 等宽高    形状菜单切换空心或填充    V 编辑",
-            rseFigureName(self.tool),self.figureFilled ? @"填充" : @"空心"];
+            self.hint.stringValue = rseBarText(@"矩形荧光    拖出高亮区域    ⇧ 正方形    敏感内容请用实心遮盖",
+                @"Drag to highlight a rectangle. Hold ⇧ for a square. Use Solid cover for private content.");
+        else self.hint.stringValue = [NSString stringWithFormat:rseBarText(@"%@ · %@    ⇧ 等宽高    形状菜单切换空心或填充    V 编辑",
+            @"%@ · %@    ⇧ Equal sides    Shapes toggles fill    V Edit"),
+            rseFigureName(self.tool),self.figureFilled ? rseBarText(@"填充",@"Filled") : rseBarText(@"空心",@"Outline")];
     }
     if (self.picks.count == 1 && self.picked.tool == RSEPolyline && !self.working)
-        self.hint.stringValue = @"拖动顶点调整折线    拖动线身移动    形状菜单切换开放或闭合填充";
+        self.hint.stringValue = rseBarText(@"拖动顶点调整折线    拖动线身移动    形状菜单切换开放或闭合填充",
+            @"Drag points to reshape or the line to move. Choose open or filled in Shapes.");
     if (valid && !draft && !self.working && self.tool == RSEEdit && self.picked) {
         if (!rseResizeAllowed(self.picks,self.marks,self.selection,self.shape))
-            self.hint.stringValue = @"标注与保护区域或选区边界相交，无法缩放";
+            self.hint.stringValue = rseBarText(@"标注与保护区域或选区边界相交，无法缩放",
+                @"Cannot resize across a protected area or the selection edge.");
         else if (self.picks.count > 1)
-            self.hint.stringValue = [NSString stringWithFormat:@"已选 %lu 项    拖外框四角等比缩放    ⇧ 点选增减    方向键微调    Esc 取消",
+            self.hint.stringValue = [NSString stringWithFormat:rseBarText(@"已选 %lu 项    拖外框四角等比缩放    ⇧ 点选增减    方向键微调    Esc 取消",
+                @"%lu selected    Drag a corner to scale    ⇧-click to toggle    Arrows to move    Esc Cancel"),
                 (unsigned long)self.picks.count];
         else if (rseSizeLabel(self.picked))
-            self.hint.stringValue = @"拖四角等比缩放    方向键微调    ⇧ 点选多个    ⌘D 复制一份    Esc 取消";
+            self.hint.stringValue = rseBarText(@"拖四角等比缩放    方向键微调    ⇧ 点选多个    ⌘D 复制一份    Esc 取消",
+                @"Drag a corner to scale    Arrows to move    ⇧-click to select more    ⌘D Duplicate    Esc Cancel");
         else if (!rseArrowTool(self.picked.tool) && self.picked.tool != RSEPolyline)
-            self.hint.stringValue = @"拖边角调整大小    ⇧ 保持比例    ⇧ 点选多个    方向键微调    Esc 取消";
+            self.hint.stringValue = rseBarText(@"拖边角调整大小    ⇧ 保持比例    ⇧ 点选多个    方向键微调    Esc 取消",
+                @"Drag handles to resize    ⇧ Keep proportions    ⇧-click to select more    Arrows to move    Esc Cancel");
     }
     if (valid && !draft) for (RSEMark *m in self.marks) {
         if (m.mosaic && !rseFilterSafe(m,self.selection,self.shape,self.marks,nil)) {
-            self.hint.stringValue = @"采样区与遮盖、孔洞或选区外相交，相关打码和模糊暂用实心黑色遮挡";
+            self.hint.stringValue = rseBarText(@"采样区与遮盖、孔洞或选区外相交，相关打码和模糊暂用实心黑色遮挡",
+                @"A cover, cutout or selection edge blocks sampling. A solid black cover replaces the affected mosaic or blur.");
             break;
         }
         if (m.tool == RSELens && !rseLensSafe(m,self.selection,self.shape,self.marks,nil)) {
-            self.hint.stringValue = @"虚线框已暂停放大，避开遮盖和选区边界后可恢复    V 移动或删除";
+            self.hint.stringValue = rseBarText(@"虚线框已暂停放大，避开遮盖和选区边界后可恢复    V 移动或删除",
+                @"Magnifier paused. Move it clear of covers and selection edges.    V Move or delete");
             break;
         }
     }
     if (self.stitchJob) self.hint.stringValue = self.stitchJob.cancelled ?
-        @"正在取消拼接…" : @"正在拼接选区和标注…    Esc 取消";
+        rseBarText(@"正在取消拼接…",@"Canceling stitch…") :
+            rseBarText(@"正在拼接选区和标注…    Esc 取消",@"Stitching regions and annotations…    Esc Cancel");
     else if (self.stitchBase && !draft && !self.picked && !self.shape &&
              !self.applyToPin && self.tool != RSELocalFill && !rseFigure(self.tool) && self.effectTool == RSESelect)
         self.hint.stringValue = valid ? [NSString stringWithFormat:
-            @"拼接成品 · %.0f × %.0f px    ⌘J 返回原图    ↩ 复制    ⌘S 另存",
-            NSWidth(self.selection),NSHeight(self.selection)] : @"拼接成品    拖选范围或 ⌘A 全选    ⌘J 返回原图";
+            rseBarText(@"拼接成品 · %.0f × %.0f px    ⌘J 返回原图    ↩ 复制    ⌘S 另存",
+                @"Stitched image · %.0f × %.0f px    ⌘J Original    ↩ Copy    ⌘S Save As"),
+            NSWidth(self.selection),NSHeight(self.selection)] :
+                rseBarText(@"拼接成品    拖选范围或 ⌘A 全选    ⌘J 返回原图",
+                    @"Stitched image    Drag to select or press ⌘A for all    ⌘J Original");
     BOOL erase = valid && rseEraser(self.tool) && !self.working && !draft && !self.selecting;
     if (erase) {
         if (!self.eraseTracking) {
@@ -2253,8 +2396,11 @@ static BOOL rseCopyString(NSString *text) {
                 owner:self userInfo:nil];
             [self addTrackingArea:self.eraseTracking];
         }
-        self.hint.stringValue = [NSString stringWithFormat:@"%@ · %.0f px    [ ] 或 ⌥滚轮调直径    保护层已锁定    Esc 取消",
-            self.tool == RSEEraser ? @"对象橡皮擦 ⇧E · 擦除整项" : @"局部橡皮擦 E · 仅擦标注笔迹",self.eraseSize];
+        self.hint.stringValue = [NSString stringWithFormat:rseBarText(@"%@ · %.0f px    [ ] 或 ⌥滚轮调直径    保护层已锁定    Esc 取消",
+            @"%@ · %.0f px    [ ] or ⌥-scroll to resize    Protected layers locked    Esc Cancel"),
+            self.tool == RSEEraser ?
+                rseBarText(@"对象橡皮擦 ⇧E · 擦除整项",@"Object eraser ⇧E · Whole objects") :
+                rseBarText(@"局部橡皮擦 E · 仅擦标注笔迹",@"Partial eraser E · Strokes"),self.eraseSize];
     } else if (self.eraseTracking) {
         [self removeTrackingArea:self.eraseTracking];
         self.eraseTracking = nil;
@@ -2501,7 +2647,7 @@ static BOOL rseCopyString(NSString *text) {
             self.marks != marks || self.shape != shape || !CGRectEqualToRect(self.selection,crop)) return;
         [self commitWatermark:result];
     });
-    if (!opened) self.hint.stringValue = @"请先完成另一项水印操作";
+    if (!opened) self.hint.stringValue = rseBarText(@"请先完成另一项水印操作",@"Finish the other watermark action first.");
 }
 - (NSString *)checkEffects:(NSArray<RSEMark *> *)marks {
     NSUInteger lights = 0, lenses = 0;
@@ -2509,24 +2655,27 @@ static BOOL rseCopyString(NSString *text) {
     for (RSEMark *m in marks) {
         if (m.tool != RSESpotlight && m.tool != RSELens) continue;
         CGRect box = rseFrame(m);
-        if (box.size.width < 8 || box.size.height < 8) return @"请框选至少 8 × 8 像素的区域";
+        if (box.size.width < 8 || box.size.height < 8) return rseBarText(@"请框选至少 8 × 8 像素的区域",
+            @"Select an area of at least 8 × 8 pixels.");
         if (m.tool == RSESpotlight) {
-            if (++lights > RSELightLimit) return @"最多添加 64 处聚光灯";
+            if (++lights > RSELightLimit) return rseBarText(@"最多添加 64 处聚光灯",@"You can add up to 64 spotlights.");
             continue;
         }
         pixels += box.size.width*box.size.height;
         if (++lenses > RSELensLimit || pixels > 40000000)
-            return @"最多 16 个放大框，总计不超过 4000 万像素";
+            return rseBarText(@"最多 16 个放大框，总计不超过 4000 万像素",@"Use up to 16 magnifiers totaling at most 40 megapixels.");
         // A new mask is always allowed to suppress a pre-existing lens.
         // Refuse a new or moved lens that would already be suppressed.
         if (![self.marks containsObject:m] && !rseLensSafe(m,self.selection,self.shape,marks,nil))
-            return @"请把放大框完整放在选区内，并避开遮盖、打码、模糊、局部填充和孔洞";
+            return rseBarText(@"请把放大框完整放在选区内，并避开遮盖、打码、模糊、局部填充和孔洞",
+                @"Keep the magnifier inside the selection and clear of covers, mosaics, blurs, fills and cutouts.");
     }
     return nil;
 }
 - (void)updateMarks:(NSArray<RSEMark *> *)marks picks:(NSArray<RSEMark *> *)picks {
     if (!marks || [marks isEqualToArray:self.marks]) return;
-    if (marks.count > 256) { self.hint.stringValue = @"标注最多 256 项，请减少复制数量"; return; }
+    if (marks.count > 256) { self.hint.stringValue = rseBarText(@"标注最多 256 项，请减少复制数量",
+        @"The limit is 256 annotations. Copy fewer items."); return; }
     NSString *error = [self checkEffects:marks];
     if (error) { [self refresh]; self.hint.stringValue = error; return; }
     RSEChange *change = [RSEChange new];
@@ -2589,9 +2738,9 @@ static BOOL rseCopyString(NSString *text) {
         return item;
     };
     if (self.draft.tool == RSEPolyline) {
-        NSMenuItem *finish = add(@"完成折线  ↩",RSEFinishLine);
+        NSMenuItem *finish = add(rseBarText(@"完成折线  ↩",@"Finish Polyline  ↩"),RSEFinishLine);
         finish.enabled &= self.draft.path.count >= (self.draft.filled ? 2 : 1);
-        add(@"取消折线  Esc",RSECancelLine);
+        add(rseBarText(@"取消折线  Esc",@"Cancel Polyline  Esc"),RSECancelLine);
     } else {
         for (NSNumber *choice in @[@(RSEBox),@(RSEOval),@(RSETriangle),@(RSEDiamond),
                                    @(RSEStar),@(RSEHighlightBox),@(RSEPolyline)]) {
@@ -2608,8 +2757,8 @@ static BOOL rseCopyString(NSString *text) {
         count = 1;
         filled = self.draft ? self.draft.filled : self.figureFilled;
     }
-    NSMenuItem *outline = add(@"空心形状 / 开放折线",RSEOutline);
-    NSMenuItem *fill = add(@"填充形状 / 闭合折线",RSEFilled);
+    NSMenuItem *outline = add(rseBarText(@"空心形状 / 开放折线",@"Outline Shapes / Open Polylines"),RSEOutline);
+    NSMenuItem *fill = add(rseBarText(@"填充形状 / 闭合折线",@"Fill Shapes / Close Polylines"),RSEFilled);
     if (!count) outline.enabled = fill.enabled = NO;
     else if (filled && filled != count) outline.state = fill.state = NSControlStateValueMixed;
     else if (filled) fill.state = NSControlStateValueOn;
@@ -2677,8 +2826,18 @@ static BOOL rseCopyString(NSString *text) {
         counts[kind]++;
         counts[self.dashed && kind != RSEADart ? RSEADashed : RSEASolid]++;
     }
-    NSArray *names = @[@"原版箭头（默认）",@"线段（无箭头）",@"单箭头",@"双箭头",@"实心箭头",
-                       @"实心双箭头",@"尖尾箭头",@"实线",@"虚线",@"恢复直线"];
+    NSArray *names = @[
+        rseBarText(@"原版箭头（默认）",@"Original Arrow (Default)"),
+        rseBarText(@"线段（无箭头）",@"Line (No Arrowhead)"),
+        rseBarText(@"单箭头",@"Single Arrow"),
+        rseBarText(@"双箭头",@"Double Arrow"),
+        rseBarText(@"实心箭头",@"Filled Arrow"),
+        rseBarText(@"实心双箭头",@"Filled Double Arrow"),
+        rseBarText(@"尖尾箭头",@"Tapered Arrow"),
+        rseBarText(@"实线",@"Solid Line"),
+        rseBarText(@"虚线",@"Dashed Line"),
+        rseBarText(@"恢复直线",@"Straighten")
+    ];
     for (NSInteger i=0; i<=RSEAStraighten; ++i) {
         if (i == RSEASolid || i == RSEAStraighten) [menu addItem:NSMenuItem.separatorItem];
         NSMenuItem *item = [menu addItemWithTitle:names[i] action:@selector(chooseArrow:) keyEquivalent:@""];
@@ -2690,7 +2849,7 @@ static BOOL rseCopyString(NSString *text) {
         else if (counts[i]) item.state = counts[i] == total ? NSControlStateValueOn : NSControlStateValueMixed;
         if (i == RSEADashed && counts[RSEADart]) {
             item.enabled &= counts[RSEADart] < total;
-            item.title = @"虚线（尖尾除外）";
+            item.title = rseBarText(@"虚线（尖尾除外）",@"Dashed Line (Except Tapered Arrows)");
         }
     }
     return menu;
@@ -2728,7 +2887,9 @@ static BOOL rseCopyString(NSString *text) {
     NSArray *levels = tool == RSELens ? @[@2,@3,@4,@6] : @[@30,@50,@70,@85];
     NSUInteger active = [self levelFor:tool];
     for (NSNumber *number in levels) {
-        NSString *title = [NSString stringWithFormat:tool == RSELens ? @"放大 %@ 倍" : @"背景暗度 %@%%",number];
+        NSString *title = [NSString stringWithFormat:tool == RSELens ?
+            rseBarText(@"放大 %@ 倍",@"Magnify %@×") :
+            rseBarText(@"背景暗度 %@%%",@"Background darkness %@%%"),number];
         NSMenuItem *item = [menu addItemWithTitle:title action:@selector(chooseLevel:) keyEquivalent:@""];
         item.target = self;
         item.tag = number.integerValue;
@@ -2803,7 +2964,7 @@ static BOOL rseCopyString(NSString *text) {
 - (void)beginLassoAt:(CGPoint)point {
     if (!self.lasso || self.regionDragging || !self.shapeDraft) return;
     if (!CGRectContainsPoint(self.lasso.host,point)) {
-        self.hint.stringValue = @"请在当前矩形内起笔，Esc 退出套索";
+        self.hint.stringValue = rseBarText(@"请在当前矩形内起笔，Esc 退出套索",@"Start inside the rectangle. Press Esc to exit the lasso.");
         return;
     }
     [self.lasso reset];
@@ -2826,15 +2987,17 @@ static BOOL rseCopyString(NSString *text) {
     [self.lasso reset];
     [self refresh];
     if (status < 0) self.hint.stringValue = status == -2 ?
-        @"套索轨迹过长或交叉过多，请重新勾勒较简单的轮廓" :
-        @"请重新勾勒有面积的轮廓，宽高至少 5 像素";
+        rseBarText(@"套索轨迹过长或交叉过多，请重新勾勒较简单的轮廓",
+            @"The lasso path is too long or crosses itself too often. Draw a simpler outline.") :
+        rseBarText(@"请重新勾勒有面积的轮廓，宽高至少 5 像素",@"Outline an area at least 5 pixels wide and 5 pixels high.");
 }
 - (BOOL)finishShape {
     if (!self.shapeDraft || self.regionDragging) return NO;
     if (self.lasso) {
         RSShape *next = self.shapeDraft;
         if (!next.lasso) {
-            self.hint.stringValue = @"请先在选区内按住拖动，勾勒需要保留的区域";
+            self.hint.stringValue = rseBarText(@"请先在选区内按住拖动，勾勒需要保留的区域",
+                @"Drag inside the selection to outline the area to keep.");
             return NO;
         }
         [self endShapeDraft];
@@ -2846,7 +3009,9 @@ static BOOL rseCopyString(NSString *text) {
     RSShape *next = [RSShape step:RSComplete from:self.shapeDraft value:NSZeroRect scale:1 status:&status];
     if (!next) {
         self.hint.stringValue = self.shapeDraft.info.polygon ?
-            @"请至少选择三个不共线的顶点，宽高至少 5 像素" : @"请先拖选需要保留的区域";
+            rseBarText(@"请至少选择三个不共线的顶点，宽高至少 5 像素",
+                @"Choose at least three points forming an area at least 5 px wide and 5 px high.") :
+                rseBarText(@"请先拖选需要保留的区域",@"Drag to select the area to keep.");
         return NO;
     }
     [self endShapeDraft];
@@ -2863,8 +3028,10 @@ static BOOL rseCopyString(NSString *text) {
         self.shapeDraft = next;
     }
     [self refresh];
-    if (status < 0) self.hint.stringValue = status == -2 ? @"多边形最多 256 个顶点，请撤销或闭合" :
-        @"选区无效或超出限制，请缩小范围或撤销（最多 32 次，拼接上限 3200 万像素）";
+    if (status < 0) self.hint.stringValue = status == -2 ?
+        rseBarText(@"多边形最多 256 个顶点，请撤销或闭合",@"A polygon can have up to 256 points. Undo or close it.") :
+        rseBarText(@"选区无效或超出限制，请缩小范围或撤销（最多 32 次，拼接上限 3200 万像素）",
+            @"Invalid selection. Reduce the area or undo. Limit of 32 steps and 32 megapixels after stitching.");
 }
 - (void)beginShape:(RSETool)tool {
     if (self.lasso) {
@@ -2874,12 +3041,12 @@ static BOOL rseCopyString(NSString *text) {
     if (tool == RSELasso) {
         if (self.shapeDraft || self.quickOptions) return;
         if (self.shape) {
-            self.hint.stringValue = @"请先重新拖出矩形，再使用套索";
+            self.hint.stringValue = rseBarText(@"请先重新拖出矩形，再使用套索",@"Make a new rectangular selection before using the lasso.");
             return;
         }
         int status;
         RSShape *blank = [RSShape step:RSBeginPolygon from:nil value:self.full scale:1 status:&status];
-        if (!blank) { self.hint.stringValue = @"图片过大，无法使用套索"; return; }
+        if (!blank) { self.hint.stringValue = rseBarText(@"图片过大，无法使用套索",@"This image is too large for the lasso."); return; }
         self.lasso = [RSELassoTrace new];
         self.lasso.host = NSIsEmptyRect(self.selection) ? self.full : self.selection;
         self.lasso.blank = blank;
@@ -2896,7 +3063,8 @@ static BOOL rseCopyString(NSString *text) {
     RSShape *previous = self.shape && !self.shape.lasso && self.shape.info.polygon == polygon ? self.shape : nil;
     RSShape *draft = previous ?: [RSShape step:polygon ? RSBeginPolygon : RSBeginRegions
         from:nil value:self.full scale:1 status:&status];
-    if (!draft) { self.hint.stringValue = @"图片过大，无法使用此选区工具。"; return; }
+    if (!draft) { self.hint.stringValue = rseBarText(@"图片过大，无法使用此选区工具。",
+        @"This image is too large for this selection tool."); return; }
     self.picks = nil;
     self.shapeRedo = [NSMutableArray array];
     self.shapeDraft = draft;
@@ -2935,7 +3103,7 @@ static BOOL rseCopyString(NSString *text) {
         owner.parked = self;
         owner.contentView = next;
         owner.delegate = next;
-        owner.title = next.stitchBase ? @"EaClip · 拼接成品" : (self.stitchBase.title ?: @"");
+        owner.title = next.stitchBase ? rseEditorTitle(YES,NO) : (self.stitchBase.title ?: @"");
         [next refresh];
         [next layoutSubtreeIfNeeded];
         [owner invalidateCursorRectsForView:next];
@@ -2955,9 +3123,9 @@ static BOOL rseCopyString(NSString *text) {
     RSEWindow *owner = (RSEWindow *)self.window;
     if (!owner || owner.attachedSheet || owner.contentView != self) return;
     NSAlert *alert = [NSAlert new];
-    alert.messageText = @"拼接成品";
+    alert.messageText = rseBarText(@"拼接成品",@"Stitched Image");
     alert.informativeText = message;
-    [alert addButtonWithTitle:@"取消"];
+    [alert addButtonWithTitle:rseBarText(@"取消",@"Cancel")];
     [alert addButtonWithTitle:button];
     [alert beginSheetModalForWindow:owner completionHandler:^(NSModalResponse response) {
         if (response == NSAlertSecondButtonReturn && self.window == owner && owner.contentView == self &&
@@ -2980,7 +3148,8 @@ static BOOL rseCopyString(NSString *text) {
     if (parked) used += CGImageGetHeight(parked)*CGImageGetBytesPerRow(parked);
     if (!out || out > 32000000 || !crop || crop > 40000000 ||
         used + 4*(crop+out+MIN(crop,out)) > 512ULL*1024*1024) {
-        self.hint.stringValue = @"拼接编辑所需内存过大，请缩小选区或直接输出";
+        self.hint.stringValue = rseBarText(@"拼接编辑所需内存过大，请缩小选区或直接输出",
+            @"There isn’t enough memory to edit the stitched image. Select a smaller area or export directly.");
         return nil;
     }
     RSEStitchBase *base = [RSEStitchBase new];
@@ -3002,7 +3171,8 @@ static BOOL rseCopyString(NSString *text) {
     self.stitchJob = nil;
     self.working = NO;
     [self refresh];
-    if (base.cancelled) { self.hint.stringValue = @"已取消拼接，原图未更改"; return NO; }
+    if (base.cancelled) { self.hint.stringValue = rseBarText(@"已取消拼接，原图未更改",
+        @"Stitching canceled. The original is unchanged."); return NO; }
     CGImageRef pixels = (__bridge CGImageRef)image;
     if (pixels && [self matchesStitch:base] && CGImageGetWidth(pixels) == self.shape.info.outputWidth &&
         CGImageGetHeight(pixels) == self.shape.info.outputHeight) {
@@ -3015,7 +3185,8 @@ static BOOL rseCopyString(NSString *text) {
             if ([self switchCanvas:result]) return YES;
         } @catch (NSException *e) {}
     }
-    self.hint.stringValue = @"未能打开拼接成品，请确认选区后重试";
+    self.hint.stringValue = rseBarText(@"未能打开拼接成品，请确认选区后重试",
+        @"Could not open the stitched image. Check the selection and try again.");
     return NO;
 }
 - (void)startStitch {
@@ -3042,16 +3213,18 @@ static BOOL rseCopyString(NSString *text) {
     RSEWindow *owner = (RSEWindow *)self.window;
     if (self.stitchBase) {
         if (!self.hasResultEdits) { [self switchCanvas:owner.parked]; return; }
-        [self confirmStitch:@"成品上的修改和遮盖不会应用到原图。原图可能显示已遮盖的内容。保持原选区和标注不变，即可继续编辑此成品。"
-                    button:@"返回原图" then:^{ [self switchCanvas:owner.parked]; }];
+        [self confirmStitch:rseBarText(@"成品上的修改和遮盖不会应用到原图。原图可能显示已遮盖的内容。保持原选区和标注不变，即可继续编辑此成品。",
+            @"The original may reveal content covered on the stitched image. Edits and covers stay with the stitched image. Keep the original selection and annotations unchanged to resume editing it.")
+                    button:rseBarText(@"返回原图",@"Return to Original") then:^{ [self switchCanvas:owner.parked]; }];
         return;
     }
     if (!self.shape || self.shape.info.polygon) return;
     if ([self matchesStitch:owner.parked.stitchBase]) {
         [self switchCanvas:owner.parked];
     } else if (owner.parked.hasResultEdits) {
-        [self confirmStitch:@"原图或选区已更改。重新拼接会替换上次成品并丢弃成品上未保存的修改。取消后可先在原图上撤销更改。"
-                    button:@"替换成品" then:^{ [self startStitch]; }];
+        [self confirmStitch:rseBarText(@"原图或选区已更改。重新拼接会替换上次成品并丢弃成品上未保存的修改。取消后可先在原图上撤销更改。",
+            @"The original or selection changed. Stitching again replaces the previous result and discards its unsaved edits. Cancel to undo changes on the original first.")
+                    button:rseBarText(@"替换成品",@"Replace Stitched Image") then:^{ [self startStitch]; }];
     } else [self startStitch];
 }
 
@@ -3072,7 +3245,8 @@ static BOOL rseCopyString(NSString *text) {
     m.mosaic = rseFilterTexture(m,(__bridge CGImageRef)self.source,self.selection,self.shape,self.marks);
     [self commit:m];
     if (!m.mosaic && self.marks.lastObject == m)
-        self.hint.stringValue = @"采样范围越界、与遮盖相交或超过限制，已改用实心黑色遮挡    ⌘Z 撤销";
+        self.hint.stringValue = rseBarText(@"采样范围越界、与遮盖相交或超过限制，已改用实心黑色遮挡    ⌘Z 撤销",
+            @"A solid black cover was applied because the sample overlaps a cover or exceeds the allowed area.    ⌘Z Undo");
 }
 - (int)checkFill:(CGRect)target sample:(CGRect *)sample {
     if (self.shape || self.shapeDraft) return RSEFillShape;
@@ -3115,7 +3289,7 @@ static BOOL rseCopyString(NSString *text) {
     self.fillJob = job;
     self.working = YES;
     [self refresh];
-    self.hint.stringValue = @"正在计算背景颜色…    Esc 取消";
+    self.hint.stringValue = rseBarText(@"正在计算背景颜色…    Esc 取消",@"Sampling background color…    Esc Cancel");
     return job;
 }
 - (void)finishFill:(RSEFillJob *)job code:(int)code rgb:(uint32_t)rgb {
@@ -3206,7 +3380,7 @@ static BOOL rseCopyString(NSString *text) {
         backing:NSBackingStoreBuffered defer:NO];
     sheet.releasedWhenClosed = NO;
     sheet.hidesOnDeactivate = NO;
-    sheet.title = editing ? @"修改文字" : @"添加文字";
+    sheet.title = editing ? rseBarText(@"修改文字",@"Edit Text") : rseBarText(@"添加文字",@"Add Text");
     sheet.contentView = form;
     sheet.initialFirstResponder = form.input;
     [owner beginSheet:sheet completionHandler:^(NSModalResponse response) {
@@ -3362,8 +3536,10 @@ static BOOL rseCopyString(NSString *text) {
     RSEMark *m = self.draft;
     if (m.tool != RSEPolyline) return;
     if (commit && m.path.count < (m.filled ? 2 : 1)) {
-        self.hint.stringValue = m.filled ? @"闭合填充至少需要 3 个点，可在形状菜单切换开放折线" :
-            @"请单击添加至少一个端点，或按 Esc 取消";
+        self.hint.stringValue = m.filled ?
+            rseBarText(@"闭合填充至少需要 3 个点，可在形状菜单切换开放折线",
+                @"A filled polyline needs at least three points. Choose an open line in Shapes.") :
+            rseBarText(@"请单击添加至少一个端点，或按 Esc 取消",@"Click to add an endpoint or press Esc to cancel.");
         return;
     }
     if (self.vertexTracking) [self removeTrackingArea:self.vertexTracking];
@@ -3416,7 +3592,8 @@ static BOOL rseCopyString(NSString *text) {
     }
     if (m.path.count+1 >= RSEMaxVertices) {
         m.end = last;
-        self.hint.stringValue = @"折线最多 512 个点    ↩ 确认    ⌘Z 撤点    Esc 取消";
+        self.hint.stringValue = rseBarText(@"折线最多 512 个点    ↩ 确认    ⌘Z 撤点    Esc 取消",
+            @"Limit of 512 points    ↩ Finish    ⌘Z Undo point    Esc Cancel");
         return;
     }
     m.end = p;
@@ -3480,7 +3657,8 @@ static BOOL rseCopyString(NSString *text) {
     self.erasePointer = p;
     self.erasePointerVisible = [self containsSelectedPoint:p];
     [job extend:p];
-    if (job.failed) self.hint.stringValue = @"本次擦除过长或资源不足，未修改标注，请缩短笔迹或改用对象擦";
+    if (job.failed) self.hint.stringValue = rseBarText(@"本次擦除过长或资源不足，未修改标注，请缩短笔迹或改用对象擦",
+        @"Erase failed. Annotations are unchanged. Try a shorter stroke or the object eraser.");
     self.needsDisplay = YES;
 }
 - (void)beginErase:(CGPoint)p {
@@ -3505,7 +3683,8 @@ static BOOL rseCopyString(NSString *text) {
     } else {
         [self refresh];
         if (commit && job.failed)
-            self.hint.stringValue = @"本次擦除过长或资源不足，未修改标注，请缩短笔迹或改用对象擦";
+            self.hint.stringValue = rseBarText(@"本次擦除过长或资源不足，未修改标注，请缩短笔迹或改用对象擦",
+                @"Erase failed. Annotations are unchanged. Try a shorter stroke or the object eraser.");
     }
 }
 - (void)mouseMoved:(NSEvent *)event {
@@ -3625,7 +3804,8 @@ static BOOL rseCopyString(NSString *text) {
     if (self.tool == RSEPicker) {
         CGPoint origin = CGPointMake(floor(p.x),floor(p.y));
         if (rseTouchesMask((CGRect){origin,{1,1}},self.marks,nil)) {
-            self.hint.stringValue = @"遮盖、打码、模糊和局部填充区域不读取底图颜色";
+            self.hint.stringValue = rseBarText(@"遮盖、打码、模糊和局部填充区域不读取底图颜色",
+                @"Color sampling is disabled under covers, mosaics, blurs and local fills.");
             return;
         }
         CGImageRef pixel = CGImageCreateWithImageInRect((__bridge CGImageRef)self.source,
@@ -3644,13 +3824,16 @@ static BOOL rseCopyString(NSString *text) {
             NSString *hex = [NSString stringWithFormat:@"#%02X%02X%02X",r,g,b];
             BOOL copied = event.clickCount == 2 && rseCopyString(hex);
             self.hint.stringValue = [NSString stringWithFormat:@"%.0f, %.0f    %@    RGB (%d, %d, %d)    %@",
-                origin.x,origin.y,hex,r,g,b,copied ? @"已复制" : @"双击复制色值"];
+                origin.x,origin.y,hex,r,g,b,copied ?
+                    rseBarText(@"已复制",@"Copied") :
+                    rseBarText(@"双击复制色值",@"Double-click to copy the color")];
             CGContextRelease(one);
         }
         CGImageRelease(pixel);
         return;
     }
-    if (self.marks.count >= 256) { self.hint.stringValue = @"标注已达上限，请先保存。"; return; }
+    if (self.marks.count >= 256) { self.hint.stringValue = rseBarText(@"标注已达上限，请先保存。",
+        @"Annotation limit reached. Save the image first."); return; }
     RSEMark *mark = [RSEMark new];
     mark.tool = self.tool;
     mark.weight = self.weight;
@@ -3781,15 +3964,17 @@ static BOOL rseCopyString(NSString *text) {
         self.selecting || self.regionDragging || self.shapeDraft || self.draft || self.window.attachedSheet ||
         !self.source || NSIsEmptyRect(self.selection) || !NSContainsRect(self.full,self.selection)) return nil;
     if (self.shape && !self.shape.info.polygon) {
-        self.hint.stringValue = @"多孔选区请先用 ⌘J 拼接并编辑，在成品上使用智能打码";
+        self.hint.stringValue = rseBarText(@"多孔选区请先用 ⌘J 拼接并编辑，在成品上使用智能打码",
+            @"Press ⌘J to stitch the regions, then use Smart redaction on the stitched image.");
         return nil;
     }
     if (self.marks.count >= 256) {
-        self.hint.stringValue = @"标注已达 256 项上限，请先减少标注";
+        self.hint.stringValue = rseBarText(@"标注已达 256 项上限，请先减少标注",@"Limit of 256 annotations. Remove some first.");
         return nil;
     }
     if (NSWidth(self.selection)*NSHeight(self.selection) > 40000000) {
-        self.hint.stringValue = @"智能打码最多识别 4000 万像素，请缩小选区";
+        self.hint.stringValue = rseBarText(@"智能打码最多识别 4000 万像素，请缩小选区",
+            @"Smart redaction supports up to 40 megapixels. Select a smaller area.");
         return nil;
     }
     RSESmartPass *pass = [RSESmartPass new];
@@ -3802,7 +3987,8 @@ static BOOL rseCopyString(NSString *text) {
     self.working = YES;
     self.bar.hidden = self.hint.hidden = NO;
     [self refresh];
-    self.hint.stringValue = @"正在本机查找邮箱、电话和身份证号…    Esc 取消";
+    self.hint.stringValue = rseBarText(@"正在本机查找邮箱、电话和身份证号…    Esc 取消",
+        @"Checking for emails, phone numbers and ID numbers on this Mac…    Esc Cancel");
     return pass;
 }
 - (BOOL)smartCurrent:(RSESmartPass *)pass {
@@ -3817,7 +4003,7 @@ static BOOL rseCopyString(NSString *text) {
     pass.cancelled = YES;
     [pass.request cancel];
     [self refresh];
-    self.hint.stringValue = @"正在取消智能打码…";
+    self.hint.stringValue = rseBarText(@"正在取消智能打码…",@"Canceling smart redaction…");
 }
 // Only this path can change the model. All checked covers go into one history
 // item, using the ordinary protection, redo and copy-invalidation rules.
@@ -3835,18 +4021,20 @@ static BOOL rseCopyString(NSString *text) {
     pass.covers = nil;
     self.smartPass = nil;
     self.working = NO;
-    if (!current && !pass.cancelled) message = @"画面已变化，智能打码结果已丢弃";
+    if (!current && !pass.cancelled) message = rseBarText(@"画面已变化，智能打码结果已丢弃",
+        @"The image changed. Smart redaction results were discarded.");
     else if (covers.count && self.marks.count + covers.count > 256)
-        message = @"标注超过 256 项，未添加遮盖";
+        message = rseBarText(@"标注超过 256 项，未添加遮盖",@"The 256-annotation limit would be exceeded. No covers were added.");
     else if (covers.count) {
         NSArray *next = [self.marks arrayByAddingObjectsFromArray:covers];
         [self updateMarks:next picks:nil];
         if ([self.marks isEqualToArray:next])
-            self.hint.stringValue = @"已添加实心遮盖    请检查是否遗漏    ⌘Z 整批撤销";
+            self.hint.stringValue = rseBarText(@"已添加实心遮盖    请检查是否遗漏    ⌘Z 整批撤销",
+                @"Solid covers added. Check for missed items.    ⌘Z Undo this batch");
         return;
     }
     [self refresh];
-    self.hint.stringValue = message ?: @"已取消智能打码，未修改图片";
+    self.hint.stringValue = message ?: rseBarText(@"已取消智能打码，未修改图片",@"Smart redaction canceled. The image is unchanged.");
 }
 - (void)reviewSmart:(RSESmartPass *)pass result:(RSPinReading *)result {
     if (self.smartPass != pass) return;
@@ -3858,20 +4046,24 @@ static BOOL rseCopyString(NSString *text) {
         return;
     }
     if (![pass prepareReview:result]) {
-        NSString *error = !result ? @"本机识别失败或文字过多，请缩小选区重试" :
-            result.canReview || result.incomplete ? @"候选位置不完整或超过 128 项，未添加遮盖，请缩小选区重试" :
-            @"未找到邮箱、电话或身份证号。识别可能遗漏，请手动检查";
+        NSString *error = !result ?
+            rseBarText(@"本机识别失败或文字过多，请缩小选区重试",@"Local recognition failed or found too much text. Try a smaller area.") :
+            result.canReview || result.incomplete ?
+                rseBarText(@"候选位置不完整或超过 128 项，未添加遮盖，请缩小选区重试",
+                    @"Some positions are missing or there are over 128 matches. No covers were added. Try a smaller area.") :
+            rseBarText(@"未找到邮箱、电话或身份证号。识别可能遗漏，请手动检查",
+                @"No emails, phone numbers or ID numbers found. Check manually for missed items.");
         [self finishSmart:pass apply:NO message:error];
         return;
     }
     [self refresh];
-    self.hint.stringValue = @"请检查候选，确认后才会添加遮盖";
+    self.hint.stringValue = rseBarText(@"请检查候选，确认后才会添加遮盖",@"Review the matches and confirm before adding covers.");
     NSRect available = owner.screen.visibleFrame;
     NSRect frame = NSMakeRect(0,0,MAX(560,MIN(900,NSWidth(available)-60)),
                                 MAX(300,MIN(580,NSHeight(available)-120)));
     NSPanel *sheet = [[NSPanel alloc] initWithContentRect:frame styleMask:NSWindowStyleMaskTitled
         backing:NSBackingStoreBuffered defer:NO];
-    sheet.title = @"智能打码 · 本机识别";
+    sheet.title = rseBarText(@"智能打码 · 本机识别",@"Smart Redaction · On-Device Recognition");
     sheet.restorable = NO;
     sheet.releasedWhenClosed = NO;
     sheet.hidesOnDeactivate = NO;
@@ -3911,11 +4103,13 @@ static BOOL rseCopyString(NSString *text) {
 }
 - (void)showText:(NSString *)text {
     if (!text.length) {
-        self.hint.stringValue = text ? @"选区中没有识别到内容" : @"无法识别，请缩小选区后重试";
+        self.hint.stringValue = text ?
+            rseBarText(@"选区中没有识别到内容",@"No content recognized in this area.") :
+            rseBarText(@"无法识别，请缩小选区后重试",@"Recognition failed. Try a smaller area.");
         return;
     }
     NSAlert *alert = [NSAlert new];
-    alert.messageText = @"识别结果";
+    alert.messageText = rseBarText(@"识别结果",@"Recognition Results");
     NSScrollView *pane = [[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,400,210)];
     pane.hasVerticalScroller = YES;
     NSTextView *field = [[NSTextView alloc] initWithFrame:pane.bounds];
@@ -3927,12 +4121,12 @@ static BOOL rseCopyString(NSString *text) {
     field.string = text;
     pane.documentView = field;
     alert.accessoryView = pane;
-    [alert addButtonWithTitle:@"复制文字"];
-    [alert addButtonWithTitle:@"返回标注"];
+    [alert addButtonWithTitle:rseBarText(@"复制文字",@"Copy Text")];
+    [alert addButtonWithTitle:rseBarText(@"返回标注",@"Back to Editor")];
     [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
         if (result == NSAlertFirstButtonReturn) {
             if (rseCopyString(field.string)) [self.window close];
-            else self.hint.stringValue = @"未能复制文字，请重试";
+            else self.hint.stringValue = rseBarText(@"未能复制文字，请重试",@"Could not copy the text. Try again.");
         }
     }];
 }
@@ -3940,7 +4134,7 @@ static BOOL rseCopyString(NSString *text) {
     if (!self.window || self.saving || self.window.attachedSheet) return;
     self.saving = self.working = YES;
     [self refresh];
-    self.hint.stringValue = @"正在准备另存图片…";
+    self.hint.stringValue = rseBarText(@"正在准备另存图片…",@"Preparing to save the image…");
     rsqSaveImageAs(png,self.window,^BOOL {
         return self.window && self.window == rseWindow && self.window.contentView == self && self.saving;
     },^(NSURL *saved, NSString *error) {
@@ -3956,13 +4150,13 @@ static BOOL rseCopyString(NSString *text) {
     if (!self.renderCancelled) return YES;
     self.renderCancelled = self.working = NO;
     [self refresh];
-    self.hint.stringValue = @"已取消输出，当前画面已保留";
+    self.hint.stringValue = rseBarText(@"已取消输出，当前画面已保留",@"Export canceled. The current image is unchanged.");
     return NO;
 }
 - (void)renderTool:(RSETool)tool quickOptions:(RSQOptions *)options {
     int64_t version = -1;
     if (tool == RSECopy && rustshot_macos_clipboard_version(&version) != 0) {
-        self.hint.stringValue = @"剪贴板不可用";
+        self.hint.stringValue = rseBarText(@"剪贴板不可用",@"Clipboard unavailable.");
         return;
     }
     BOOL analyze = tool == RSERecognize || tool == RSECode || tool == RSETable;
@@ -3974,7 +4168,10 @@ static BOOL rseCopyString(NSString *text) {
     if (quick) self.bar.hidden = self.hint.hidden = NO;
     self.working = YES;
     [self refresh];
-    self.hint.stringValue = quick ? @"正在快速保存…" : analyze ? @"正在本机识别…" : @"正在生成图片…";
+    self.hint.stringValue = quick ?
+        rseBarText(@"正在快速保存…",@"Saving to the Quick Save folder…") : analyze ?
+        rseBarText(@"正在本机识别…",@"Recognizing on this Mac…") :
+        rseBarText(@"正在生成图片…",@"Rendering image…");
     NSRect crop = self.selection;
     RSShape *shape = self.shape;
     id source = self.source;
@@ -4012,7 +4209,8 @@ static BOOL rseCopyString(NSString *text) {
                     // Closing while the worker renders cancels the operation.
                     // Once back on main, guard the commit against reentrant UI.
                     canvas.saving = YES;
-                    NSString *failure = @"未能应用到原贴图，请缩小选区或另存副本";
+                    NSString *failure = rseBarText(@"未能应用到原贴图，请缩小选区或另存副本",
+                        @"Could not apply edits to the original pin. Select a smaller area or save a copy.");
                     @try {
                         if (canvas.applyToPin && pinPixels && png.length && png.length <= rseLimit)
                             failure = canvas.applyToPin((__bridge CGImageRef)pinPixels,png);
@@ -4044,15 +4242,16 @@ static BOOL rseCopyString(NSString *text) {
                     return;
                 }
                 if (analyze) { [canvas showText:text]; return; }
-                if (!png.length) { canvas.hint.stringValue = @"图片生成失败"; return; }
+                if (!png.length) { canvas.hint.stringValue = rseBarText(@"图片生成失败",@"Could not render the image."); return; }
                 if (tool == RSESave) { [canvas save:png]; return; }
                 if (tool == RSEPin) {
                     if (rustshot_macos_pin_png(png.bytes, png.length) != 0) {
-                        canvas.hint.stringValue = @"无法创建贴图，请缩小选区或关闭其他贴图";
+                        canvas.hint.stringValue = rseBarText(@"无法创建贴图，请缩小选区或关闭其他贴图",
+                            @"Could not create a pin. Select a smaller area or close other pins.");
                         return;
                     }
                 } else if (rustshot_macos_copy_png(png.bytes, png.length, version) != 0) {
-                    canvas.hint.stringValue = @"剪贴板已变化或不可用，请重试";
+                    canvas.hint.stringValue = rseBarText(@"剪贴板已变化或不可用，请重试",@"Clipboard changed or unavailable. Try again.");
                     return;
                 }
                 [canvas.window close];
@@ -4062,15 +4261,17 @@ static BOOL rseCopyString(NSString *text) {
 }
 - (void)startScroll {
     NSAlert *alert = [NSAlert new];
-    alert.messageText = @"滚动截图";
-    alert.informativeText = @"在原窗口缓慢滚动。绿色框标出当前视口，点击完成返回标注。";
-    NSButton *borders = [NSButton checkboxWithTitle:@"自动识别固定栏" target:nil action:nil];
+    alert.messageText = rseBarText(@"滚动截图",@"Scrolling Capture");
+    alert.informativeText = rseBarText(@"在原窗口缓慢滚动。绿色框标出当前视口，点击完成返回标注。",
+        @"Scroll slowly in the original window. The green outline marks the visible area. Click Done to return to the editor.");
+    NSButton *borders = [NSButton checkboxWithTitle:rseBarText(@"自动识别固定栏",
+        @"Detect fixed bars automatically") target:nil action:nil];
     borders.state = NSControlStateValueOn;
     [borders sizeToFit];
     alert.accessoryView = borders;
-    [alert addButtonWithTitle:@"纵向滚动"];
-    [alert addButtonWithTitle:@"横向滚动"];
-    [alert addButtonWithTitle:@"取消"];
+    [alert addButtonWithTitle:rseBarText(@"纵向滚动",@"Scroll Vertically")];
+    [alert addButtonWithTitle:rseBarText(@"横向滚动",@"Scroll Horizontally")];
+    [alert addButtonWithTitle:rseBarText(@"取消",@"Cancel")];
     [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse choice) {
         if (choice != NSAlertFirstButtonReturn && choice != NSAlertSecondButtonReturn) return;
         if (!rseWindow || self.window != rseWindow) return;
@@ -4116,7 +4317,8 @@ static BOOL rseCopyString(NSString *text) {
         if (tool == RSECancel) [self finishPolyline:NO];
         else if (tool == RSEUndo || tool == RSERedo || tool == RSEColour || tool == RSEWeight)
             [self editVertices:tool];
-        else self.hint.stringValue = @"折线尚未完成    双击或 ↩ 确认    Esc 取消";
+        else self.hint.stringValue = rseBarText(@"折线尚未完成    双击或 ↩ 确认    Esc 取消",
+            @"Unfinished polyline    Double-click or ↩ to finish    Esc Cancel");
         return;
     }
     if (tool == RSECancel && (rseFilter(self.draft.tool) || rseFigure(self.draft.tool))) {
@@ -4128,7 +4330,8 @@ static BOOL rseCopyString(NSString *text) {
         self.fillJob.cancelled = YES;
         self.draft = nil;
         [self refresh];
-        self.hint.stringValue = self.fillJob ? @"正在取消局部填充…" : rseFillMessage(RSEFillCancelled);
+        self.hint.stringValue = self.fillJob ? rseBarText(@"正在取消局部填充…",
+            @"Canceling local fill…") : rseFillMessage(RSEFillCancelled);
         return;
     }
     if (self.shapeDraft && tool == RSECancel) {
@@ -4144,7 +4347,7 @@ static BOOL rseCopyString(NSString *text) {
             self.renderCancelled = YES;
             self.bar.hidden = self.hint.hidden = NO;
             [self refresh];
-            self.hint.stringValue = @"正在取消输出…";
+            self.hint.stringValue = rseBarText(@"正在取消输出…",@"Canceling export…");
             return;
         }
         if (self.working) return;
@@ -4159,8 +4362,9 @@ static BOOL rseCopyString(NSString *text) {
         }
         if (self.stitchBase) { [self toggleStitch]; return; }
         if (!confirmed) {
-            [self confirmStitch:@"关闭会丢弃拼接成品中未保存的修改。"
-                        button:@"放弃修改并关闭" then:^{ [self invoke:RSECancel confirmed:YES]; }];
+            [self confirmStitch:rseBarText(@"关闭会丢弃拼接成品中未保存的修改。",@"Closing will discard unsaved edits on the stitched image.")
+                        button:rseBarText(@"放弃修改并关闭",
+                            @"Discard Edits and Close") then:^{ [self invoke:RSECancel confirmed:YES]; }];
             return;
         }
     }
@@ -4203,14 +4407,16 @@ static BOOL rseCopyString(NSString *text) {
     if (tool == RSEWatermark) { [self editWatermark]; return; }
     if (tool == RSESmart) {
         if (!confirmed && owner.parked.hasResultEdits && (!self.shape || self.shape.info.polygon))
-            [self confirmStitch:@"当前选区不包含拼接成品上另加的遮盖和标注，复核时可能显示原图内容。"
-                        button:@"识别当前选区" then:^{ [self invoke:RSESmart confirmed:YES]; }];
+            [self confirmStitch:rseBarText(@"当前选区不包含拼接成品上另加的遮盖和标注，复核时可能显示原图内容。",
+                @"The selection excludes covers and annotations added to the stitched image. The review may reveal the original content.")
+                        button:rseBarText(@"识别当前选区",
+                            @"Scan Current Selection") then:^{ [self invoke:RSESmart confirmed:YES]; }];
         else [self startSmart];
         return;
     }
     if (tool == RSEApplyPin && !self.stitchBase && !self.shape && !self.marks.count &&
         !self.watermark && NSEqualRects(self.selection,self.full)) {
-        self.hint.stringValue = @"尚未修改贴图，请先标注或调整选区";
+        self.hint.stringValue = rseBarText(@"尚未修改贴图，请先标注或调整选区",@"Annotate the pin or change the selection before applying.");
         return;
     }
     if (tool == RSELocalFill && self.shape) { self.hint.stringValue = rseFillMessage(RSEFillShape); return; }
@@ -4223,10 +4429,12 @@ static BOOL rseCopyString(NSString *text) {
         tool == RSEApplyPin || tool == RSEScroll || tool == RSEMovie || recognize;
     if (exits && !confirmed && owner.parked.hasResultEdits) {
         NSString *message = recognize ?
-            @"将识别原图，可能显示成品上已遮盖的内容。复制识别结果后将关闭编辑器并丢弃成品的未保存修改。" :
-            @"当前操作只使用原图，不含成品上另加的遮盖和标注。成功后将关闭编辑器并丢弃成品的未保存修改。";
+            rseBarText(@"将识别原图，可能显示成品上已遮盖的内容。复制识别结果后将关闭编辑器并丢弃成品的未保存修改。",
+                @"Recognition uses the original and may reveal content covered on the stitched image. Copying the results closes the editor and discards unsaved edits to the stitched image.") :
+            rseBarText(@"当前操作只使用原图，不含成品上另加的遮盖和标注。成功后将关闭编辑器并丢弃成品的未保存修改。",
+                @"This action uses the original without the stitched image’s covers and annotations. On success, the editor closes and discards unsaved edits to the stitched image.");
         [self confirmStitch:message
-                    button:@"继续使用原图" then:^{ [self invoke:tool confirmed:YES]; }];
+                    button:rseBarText(@"继续使用原图",@"Use Original") then:^{ [self invoke:tool confirmed:YES]; }];
         return;
     }
     if (self.picked && (tool == RSEColour || tool == RSEWeight)) {
@@ -4287,7 +4495,8 @@ static BOOL rseCopyString(NSString *text) {
     if (action >= RSEObjectRaise && action <= RSEObjectBack) {
         NSArray *ordered = rseOrdered(self.marks,self.picks,action);
         if (ordered) [self updateMarks:ordered picks:self.picks];
-        else self.hint.stringValue = @"已达当前图层边界，不能跨过隐私遮挡或底层效果";
+        else self.hint.stringValue = rseBarText(@"已达当前图层边界，不能跨过隐私遮挡或底层效果",
+            @"Layer boundary reached. Annotations cannot cross privacy covers or background effects.");
         return;
     }
     // Selection can be made in any order. Copies always retain the original
@@ -4299,26 +4508,30 @@ static BOOL rseCopyString(NSString *text) {
         source = ordered;
     }
     if (!source.count) {
-        self.hint.stringValue = action == RSEObjectPaste ? @"请先在本画布内复制标注 ⇧⌘C" : @"请先点选标注";
+        self.hint.stringValue = action == RSEObjectPaste ?
+            rseBarText(@"请先在本画布内复制标注 ⇧⌘C",@"Copy annotations on this canvas first with ⇧⌘C.") :
+            rseBarText(@"请先点选标注",@"Select an annotation first.");
         return;
     }
     if (!rseCanTransfer(source,self.marks)) {
-        self.hint.stringValue = @"所选标注与遮盖、打码、模糊或局部填充相交，无法复制";
+        self.hint.stringValue = rseBarText(@"所选标注与遮盖、打码、模糊或局部填充相交，无法复制",
+            @"Cannot copy annotations overlapping covers, mosaics, blurs or local fills.");
         return;
     }
     if (action == RSEObjectCopy) {
         self.copiedMarks = source;
         [self refresh];
-        self.hint.stringValue = [NSString stringWithFormat:@"已复制 %lu 项标注    仅在此画布内粘贴 ⇧⌘V",
+        self.hint.stringValue = [NSString stringWithFormat:rseBarText(@"已复制 %lu 项标注    仅在此画布内粘贴 ⇧⌘V",
+            @"Copied %lu annotations    Paste on this canvas only with ⇧⌘V"),
                                  (unsigned long)source.count];
         return;
     }
     if (rseCutCost(self.marks) + rseCutCost(source) > RSECutBudget) {
-        self.hint.stringValue = @"局部擦除轨迹过多，请减少复制数量";
+        self.hint.stringValue = rseBarText(@"局部擦除轨迹过多，请减少复制数量",@"Too many partial eraser strokes. Copy fewer items.");
         return;
     }
     if (self.marks.count + source.count > 256) {
-        self.hint.stringValue = @"标注最多 256 项，请减少复制数量";
+        self.hint.stringValue = rseBarText(@"标注最多 256 项，请减少复制数量",@"The limit is 256 annotations. Copy fewer items.");
         return;
     }
     // Match the Windows 12-pixel offset. At an edge, keep the entire group
@@ -4326,7 +4539,7 @@ static BOOL rseCopyString(NSString *text) {
     NSArray *copies = rseMoved(source,self.selection,12,12);
     if (!copies || !rseCanTransfer(copies,self.marks)) copies = rseMoved(source,self.selection,-12,-12);
     if (!copies || !rseCanTransfer(copies,self.marks)) {
-        self.hint.stringValue = @"选区内没有足够的安全空间放置副本";
+        self.hint.stringValue = rseBarText(@"选区内没有足够的安全空间放置副本",@"There is no safe space for a copy inside the selection.");
         return;
     }
     for (RSEMark *m in copies) if (m.tool == RSESpotlight) m.level = [self levelFor:RSESpotlight];
@@ -4339,9 +4552,16 @@ static BOOL rseCopyString(NSString *text) {
 - (NSMenu *)objectMenu {
     NSMenu *menu = [NSMenu new];
     menu.autoenablesItems = NO;
-    NSArray *titles = @[@"复制标注（仅本画布）    ⇧⌘C", @"粘贴标注    ⇧⌘V", @"复制一份    ⌘D",
-                        @"上移一层    ⌘]", @"下移一层    ⌘[", @"置于顶层    ⇧⌘]", @"置于底层    ⇧⌘[",
-                        @"删除所选标注    Delete"];
+    NSArray *titles = @[
+        rseBarText(@"复制标注（仅本画布）    ⇧⌘C",@"Copy Annotations (This Canvas Only)    ⇧⌘C"),
+        rseBarText(@"粘贴标注    ⇧⌘V",@"Paste Annotations    ⇧⌘V"),
+        rseBarText(@"复制一份    ⌘D",@"Duplicate    ⌘D"),
+        rseBarText(@"上移一层    ⌘]",@"Bring Forward    ⌘]"),
+        rseBarText(@"下移一层    ⌘[",@"Send Backward    ⌘["),
+        rseBarText(@"置于顶层    ⇧⌘]",@"Bring to Front    ⇧⌘]"),
+        rseBarText(@"置于底层    ⇧⌘[",@"Send to Back    ⇧⌘["),
+        rseBarText(@"删除所选标注    Delete",@"Delete Selected Annotations    Delete")
+    ];
     for (NSInteger i=0; i<(NSInteger)titles.count; ++i) {
         if (i == RSEObjectRaise || i == RSEObjectDelete) [menu addItem:NSMenuItem.separatorItem];
         NSMenuItem *item = [menu addItemWithTitle:titles[i] action:@selector(chooseObjectAction:) keyEquivalent:@""];
@@ -4400,7 +4620,8 @@ static BOOL rseCopyString(NSString *text) {
         if (action >= 0) {
             if (!event.isARepeat) {
                 if (self.tool == RSEEdit) [self editObjects:(RSEObjectAction)action];
-                else if (!self.working && !self.shapeDraft) self.hint.stringValue = @"按 V 进入编辑，再点选标注";
+                else if (!self.working && !self.shapeDraft) self.hint.stringValue = rseBarText(@"按 V 进入编辑，再点选标注",
+                    @"Press V to enter Edit mode, then select an annotation.");
             }
             return YES;
         }
@@ -4514,12 +4735,13 @@ static BOOL rseCopyString(NSString *text) {
     if (event.isARepeat || self.working || self.draft || self.editingDrag || self.selecting ||
         self.shapeDraft || self.saving || self.scrolling || self.window.attachedSheet) return YES;
     if (NSIsEmptyRect(self.selection) && tool != RSELasso) {
-        self.hint.stringValue = @"请先拖动选择截图区域";
+        self.hint.stringValue = rseBarText(@"请先拖动选择截图区域",@"Drag to select a screen area first.");
         return YES;
     }
     if ((tool == RSEMovie || tool == RSEScroll) &&
         (!self.overlay || !self.displayID || self.marks.count || self.watermark || self.shape)) {
-        self.hint.stringValue = @"录屏和滚动截图需要未标注的矩形屏幕选区";
+        self.hint.stringValue = rseBarText(@"录屏和滚动截图需要未标注的矩形屏幕选区",
+            @"Recording and scrolling capture require a rectangular screen area without annotations.");
         return YES;
     }
     [self invoke:tool];
@@ -4632,7 +4854,7 @@ static int rsePresent(id source, uint32_t display, RSQOptions *quickOptions, RSE
         backing:NSBackingStoreBuffered defer:NO];
     window.releasedWhenClosed = NO;
     window.hidesOnDeactivate = NO;
-    window.title = apply ? @"EaClip · 标注原贴图" : @"EaClip · 图片标注";
+    window.title = rseEditorTitle(NO,apply != nil);
     if (apply) window.level = NSFloatingWindowLevel + 2;
     if (display) {
         window.level = NSMainMenuWindowLevel + 1;
@@ -4694,8 +4916,10 @@ static void rseLoad(NSData *bytes, NSURL *url, uint32_t display, RSQOptions *qui
                 @try { status = rsePresent(source, display, quickOptions,nil); } @catch (NSException *e) {}
                 if (status) {
                     NSAlert *alert = [NSAlert new];
-                    alert.messageText = status == 2 ? @"显示器已变更，请重新截图" :
-                        @"无法读取图片，请选择不超过 64 MB、4000 万像素的本地静态图片";
+                    alert.messageText = status == 2 ? rseBarText(@"显示器已变更，请重新截图",
+                        @"The display changed. Take another screenshot.") :
+                        rseBarText(@"无法读取图片，请选择不超过 64 MB、4000 万像素的本地静态图片",
+                            @"Could not read the image. Choose a local still image up to 64 MB and 40 megapixels.");
                     [alert runModal];
                 }
             });
@@ -4715,7 +4939,7 @@ int rustshot_macos_multiscreen(void) {
                 @try { if (rsePresent(image,0,nil,nil) == 0) return; } @catch (NSException *e) {}
             }
             NSAlert *alert = [NSAlert new];
-            alert.messageText = error ?: @"无法打开跨屏标注窗口。";
+            alert.messageText = error ?: rseBarText(@"无法打开跨屏标注窗口。",@"Could not open the multi-display editor.");
             [alert runModal];
         });
     });
@@ -5901,9 +6125,53 @@ static NSEvent *rseSmokeDigit(NSString *key, NSEventModifierFlags flags, BOOL re
         timestamp:0 windowNumber:0 context:nil characters:key charactersIgnoringModifiers:key isARepeat:repeat keyCode:18];
 }
 
+static int rseSmokeEditorLanguage(id source) {
+    rseTestToolbarChinese = @NO;
+    RSECanvas *view = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,480,360)];
+    view.source = source;
+    view.overlay = YES;
+    [view configure];
+    NSButton *copy = (NSButton *)[view.bar viewWithTag:RSECopy];
+    if (![view.hint.stringValue containsString:@"Drag to capture"] ||
+        ![copy.toolTip isEqual:@"Copy image ↩"] ||
+        ![[view.bar viewWithTag:RSERecognize].toolTip containsString:@"Chinese and English"]) return 482;
+    view.selection = NSMakeRect(20,20,360,240);
+    RSEMark *text = [RSEMark new];
+    text.tool = RSEText;
+    text.start = text.end = NSMakePoint(40,40);
+    text.label = @"用户文字 · A & B";
+    text.weight = 4;
+    text.colour = NSColor.blackColor;
+    [view commit:text];
+    [view invoke:RSEText];
+    RSETextForm *form = [[RSETextForm alloc] initWithMark:text];
+    if (![form.applyButton.title isEqual:@"Apply"] || ![form.bold.title isEqual:@"Bold"] ||
+        ![form.input.string isEqual:text.label] ||
+        ![view.hint.stringValue containsString:@"Click to add text"]) return 483;
+    if (![[view.figureMenu itemWithTag:RSEStar].title isEqual:@"Star"] ||
+        ![[view.bar viewWithTag:RSESmart].toolTip containsString:@"Review before covering"] ||
+        ![rseFillMessage(RSEFillShape) containsString:@"rectangular"]) return 484;
+    NSArray *marks = view.marks;
+    NSUInteger count = view.history.count;
+    NSRect selection = view.selection;
+    rseTestToolbarChinese = @YES;
+    [view editorLanguageChanged:nil];
+    if (![copy.toolTip isEqual:@"复制图片 ↩"] || ![view.hint.stringValue containsString:@"点击放置文字"] ||
+        ![[view.figureMenu itemWithTag:RSEStar].title isEqual:@"五角星"]) return 485;
+    rseTestToolbarChinese = @NO;
+    [view editorLanguageChanged:nil];
+    if (![copy.toolTip isEqual:@"Copy image ↩"] || copy != [view.bar viewWithTag:RSECopy] ||
+        view.tool != RSEText || !NSEqualRects(selection,view.selection) ||
+        view.marks != marks || view.history.count != count ||
+        ![view.marks.firstObject.label isEqual:@"用户文字 · A & B"] || !rseSmokeToolbarFit(view)) return 486;
+    return 0;
+}
+
 static int rseSmokeToolbar(id source) {
     @try {
         RSEToolLayout *defaults = [RSEToolLayout fromProfile:nil];
+        int language = rseSmokeEditorLanguage(source);
+        if (language) return language;
         if (defaults.grouped || defaults.available.count != rseDrawingTools().count ||
             ![[RSEToolLayout fromProfile:@{@"tools":@[@"future"],@"grouped":@YES}].profile
                 isEqual:defaults.profile]) return 440;
@@ -5913,7 +6181,7 @@ static int rseSmokeToolbar(id source) {
         if (![grouped.profile isEqual:profile] ||
             ![grouped.slots isEqual:@[@(RSEPen),@(RSEArrow),@(RSEText)]]) return 441;
         for (int lang=0; lang<2; ++lang) {
-            rseTestToolbarChinese = lang != 0;
+            rseTestToolbarChinese = @(lang != 0);
             rseTestToolbarSettings = nil;
             RSELayoutForm *form = [[RSELayoutForm alloc] initWithProfile:defaults.profile height:lang ? 244 : 494];
             for (NSView *part in form.subviews) {
@@ -6001,7 +6269,7 @@ static int rseSmokeToolbar(id source) {
         return 0;
     } @finally {
         rseTestToolbarSettings = nil;
-        rseTestToolbarChinese = NO;
+        rseTestToolbarChinese = nil;
     }
 }
 

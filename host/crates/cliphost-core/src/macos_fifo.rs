@@ -4,9 +4,18 @@
 //! delayed worker cannot silently advance the next item.
 use super::*;
 
-const RETIRED: &str = "连续粘贴已失效，请重新选择。";
-const CHANGED: &str = "记录已更改，请重新选择连续粘贴的内容。";
-const BUSY: &str = "正在处理上一项，请稍后重试。";
+const RETIRED: crate::i18n::Text = crate::i18n::Text(
+    "连续粘贴已失效，请重新选择。",
+    "Sequential paste expired. Select the items again.",
+);
+const CHANGED: crate::i18n::Text = crate::i18n::Text(
+    "记录已更改，请重新选择连续粘贴的内容。",
+    "The items changed. Select them again for sequential paste.",
+);
+const BUSY: crate::i18n::Text = crate::i18n::Text(
+    "正在处理上一项，请稍后重试。",
+    "The previous item is still being processed. Try again shortly.",
+);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Entry {
@@ -27,12 +36,16 @@ impl Entry {
                     | ClipKind::ImageClipItem
             )
         {
-            return Err("队列中有不支持的记录，请重新选择。".into());
+            return Err(tr(
+                "队列中有不支持的记录，请重新选择。",
+                "The queue contains an unsupported item. Select the items again.",
+            )
+            .into());
         }
         // Include rich formats and file references, not just the text summary.
         // Never retain the full record or image in the queue.
         let mut hasher = blake3::Hasher::new();
-        serde_json::to_writer(&mut hasher, record).map_err(|_| CHANGED)?;
+        serde_json::to_writer(&mut hasher, record).map_err(|_| CHANGED.get())?;
         Ok(Self {
             id: record.id.clone(),
             revision: hasher.finalize(),
@@ -43,7 +56,7 @@ impl Entry {
         if &Self::new(record)? == self {
             Ok(())
         } else {
-            Err(CHANGED.into())
+            Err(CHANGED.get().into())
         }
     }
 }
@@ -88,7 +101,11 @@ impl Queue {
             || items.len() > crate::fifo::MAX_MAX_QUEUE_LENGTH
             || items.len() > preview.len()
         {
-            return Err("请选择 1 至 50 条历史记录。".into());
+            return Err(tr(
+                "请选择 1 至 50 条历史记录。",
+                "Select 1 to 50 history items.",
+            )
+            .into());
         }
         let entries = &preview[preview.len() - items.len()..];
         for (entry, item) in entries.iter().zip(items) {
@@ -102,7 +119,7 @@ impl Queue {
             || entries.len() > crate::fifo::MAX_MAX_QUEUE_LENGTH
             || (!cfg!(test) && version.is_none())
         {
-            return Err(RETIRED.into());
+            return Err(RETIRED.get().into());
         }
         Ok(Self {
             entries,
@@ -132,10 +149,10 @@ impl Queue {
             || self.token != token
             || self.version != Some(board)
         {
-            return Err(RETIRED.into());
+            return Err(RETIRED.get().into());
         }
         if self.busy {
-            return Err(BUSY.into());
+            return Err(BUSY.get().into());
         }
         self.busy = true;
         Ok(())
@@ -199,13 +216,13 @@ mod native {
     fn target_result(code: i32) -> Result<(), String> {
         match code {
             0 => Ok(()),
-            1 => Err("粘贴需要在系统设置中允许辅助功能。也可以仅复制并手动粘贴。".into()),
-            2 => Err("请先点选其他应用里的目标输入框。".into()),
-            3 => Err("目标应用、窗口或输入位置已变化，已停止粘贴。".into()),
-            4 => Err("无法确认目标可粘贴。请仅复制并手动粘贴。".into()),
-            5 => Err("剪贴板已变化，未发送粘贴。".into()),
-            7 => Err("粘贴操作已失效，请重新选择。".into()),
-            _ => Err("应用未确认粘贴。请先核对目标内容。".into()),
+            1 => Err(tr("粘贴需要在系统设置中允许辅助功能。也可以仅复制并手动粘贴。", "Allow Accessibility access in System Settings to paste, or copy and paste manually.").into()),
+            2 => Err(tr("请先点选其他应用里的目标输入框。", "Click the destination field in another app first.").into()),
+            3 => Err(tr("目标应用、窗口或输入位置已变化，已停止粘贴。", "The target app, window or input field changed. Pasting stopped.").into()),
+            4 => Err(tr("无法确认目标可粘贴。请仅复制并手动粘贴。", "Could not verify the paste destination. Copy and paste manually.").into()),
+            5 => Err(tr("剪贴板已变化，未发送粘贴。", "The clipboard changed. No paste command was sent.").into()),
+            7 => Err(tr("粘贴操作已失效，请重新选择。", "The paste request expired. Select the items again.").into()),
+            _ => Err(tr("应用未确认粘贴。请先核对目标内容。", "The app did not confirm the paste. Check the destination before trying again.").into()),
         }
     }
 
@@ -299,7 +316,7 @@ mod native {
         }
         fn current(&self, host: &HostState) -> Result<(), String> {
             if !self.matches(&host.inner.lock()) {
-                return Err(RETIRED.into());
+                return Err(RETIRED.get().into());
             }
             Ok(())
         }
@@ -308,7 +325,7 @@ mod native {
                 .store()
                 .lock()
                 .get_clip(&self.entry.id)
-                .map_err(|_| CHANGED)?;
+                .map_err(|_| CHANGED.get())?;
             self.entry.check(&item)?;
             crate::clipboard_payload::require_output_projection(&item)?;
             Ok(item)
@@ -323,7 +340,7 @@ mod native {
         ) -> Result<(), String> {
             self.current(host)?;
             if received.elapsed() > Duration::from_millis(300) {
-                return Err(RETIRED.into());
+                return Err(RETIRED.get().into());
             }
             if let Some(target) = &target {
                 target.begin()?;
@@ -335,11 +352,11 @@ mod native {
                 Vec::new()
             };
             let prepared = host.prepare_macos_record(&item, Some(&item.content_hash))?;
-            let _write = host.clipboard_operation.try_lock().ok_or(BUSY)?;
+            let _write = host.clipboard_operation.try_lock().ok_or(BUSY.get())?;
             let verify = || -> Result<(), String> {
                 self.current(host)?;
                 for (path, handle) in item.file_paths.iter().zip(&handles) {
-                    macos_local_paths::verify_pin(path, handle).map_err(|_| CHANGED)?;
+                    macos_local_paths::verify_pin(path, handle).map_err(|_| CHANGED.get())?;
                 }
                 self.load(host)?;
                 self.current(host)
@@ -356,7 +373,7 @@ mod native {
                 target.check(version, true, self, host)?;
             }
             if !host.fifo_mark_pasted(&self.entry.id, self.generation) {
-                return Err(RETIRED.into());
+                return Err(RETIRED.get().into());
             }
             Ok(())
         }
@@ -373,18 +390,25 @@ mod native {
                 || ids.len() > crate::fifo::MAX_MAX_QUEUE_LENGTH
                 || (selected.len() > 1 && ids.len() != selected.len())
             {
-                return Err("请重新选择 1 至 50 条历史记录。".into());
+                return Err(tr(
+                    "请重新选择 1 至 50 条历史记录。",
+                    "Select 1 to 50 history items again.",
+                )
+                .into());
             }
             let store = self.store();
             let db = store.lock();
             let mut entries = Vec::with_capacity(ids.len());
             let mut rows = Vec::with_capacity(ids.len());
             for id in ids {
-                let item = db.get_clip(&id).map_err(|_| CHANGED)?;
+                let item = db.get_clip(&id).map_err(|_| CHANGED.get())?;
                 entries.push(Entry::new(&item)?);
                 rows.push(clip_to_dto(&item, None));
             }
-            Ok((entries, serde_json::to_value(rows).map_err(|_| CHANGED)?))
+            Ok((
+                entries,
+                serde_json::to_value(rows).map_err(|_| CHANGED.get())?,
+            ))
         }
 
         pub fn macos_fifo_notifier(&self) -> Arc<tokio::sync::Notify> {
@@ -436,21 +460,21 @@ mod native {
             received: Instant,
         ) -> Result<(), String> {
             self.require_external_effects("advance Mac paste queue")?;
-            let board = pasteboard_version().ok_or(RETIRED)?;
+            let board = pasteboard_version().ok_or(RETIRED.get())?;
             let step = {
                 let mut inner = self.inner.lock();
-                let until = deadline(&inner).ok_or(RETIRED)?;
-                let q = inner.macos_fifo.current.as_ref().ok_or(RETIRED)?;
+                let until = deadline(&inner).ok_or(RETIRED.get())?;
+                let q = inner.macos_fifo.current.as_ref().ok_or(RETIRED.get())?;
                 if q.token != token || q.busy {
-                    return Err(RETIRED.into());
+                    return Err(RETIRED.get().into());
                 }
                 if q.version != Some(board) || Instant::now() >= until {
                     retire_locked(&mut inner);
-                    return Err(RETIRED.into());
+                    return Err(RETIRED.get().into());
                 }
                 let entry = q
                     .head(inner.fifo.as_deref().unwrap_or_default())
-                    .ok_or(CHANGED)?
+                    .ok_or(CHANGED.get())?
                     .clone();
                 let step = Step {
                     entry,
@@ -463,7 +487,7 @@ mod native {
                 state
                     .current
                     .as_mut()
-                    .ok_or(RETIRED)?
+                    .ok_or(RETIRED.get())?
                     .reserve(token, board)?;
                 state.changed.notify_one();
                 step

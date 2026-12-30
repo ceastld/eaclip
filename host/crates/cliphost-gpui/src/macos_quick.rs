@@ -2,7 +2,6 @@
 //! to one guarded host operation. Cocoa owns focus and the preview window.
 //! The panel gets only display strings and a thumbnail, never a record ID,
 //! original file name to open or transferable clipboard payload.
-use cliphost_core::i18n::tr;
 use serde::Serialize;
 
 const MAX_ROWS: usize = 256;
@@ -43,18 +42,18 @@ fn display_row<'a>(
                 .iter()
                 .any(|part| crate::sensitive_text::contains_sensitive_text(part)));
     Some(if hide {
+        // The panel draws the localized placeholder. Neither language ever
+        // receives the original content, even if it changes while visible.
         DisplayRow {
-            title: tr("已隐藏内容", "Hidden content"),
-            preview: tr(
-                "已开启敏感文字遮挡。请在历史里核对内容。",
-                "Sensitive text masking is on. Check this item in history.",
-            ),
-            kind: "text",
+            title: "",
+            preview: "",
+            kind: "masked",
             pinned,
         }
     } else {
         DisplayRow {
-            title,
+            // The image row's generated type label follows the panel locale.
+            title: if kind == "image" { "" } else { title },
             preview,
             kind,
             pinned,
@@ -90,13 +89,14 @@ fn encode(
 }
 
 #[cfg(all(target_os = "macos", feature = "fusion"))]
-pub use native::{install, open_copy};
+pub use native::{install, open_copy, refresh_language};
 
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 mod native {
     use super::*;
     use cliphost_core::{
         host::{MacPasteTarget, MacQuickSession},
+        i18n::tr,
         HostState,
     };
     use std::{
@@ -125,6 +125,7 @@ mod native {
             send: extern "C" fn(u64, u32, u32, i64, *mut c_void) -> bool,
             english: bool,
         );
+        fn ec_quick_language(english: bool);
         fn ec_quick_ready(
             session: u64,
             json: *const u8,
@@ -319,10 +320,16 @@ mod native {
                 )
             })
             .collect::<Option<Vec<_>>>()
-            .ok_or("无法预览这组记录。")?;
-        let json = encode(&rows, data.selected, data.can_arm, data.can_delete)
-            .ok_or("便捷粘贴列表过大或为空。")?;
-        g.data.set(data).map_err(|_| "便捷粘贴已过期。")?;
+            .ok_or_else(|| tr("无法预览这组记录。", "Could not preview these items."))?;
+        let json = encode(&rows, data.selected, data.can_arm, data.can_delete).ok_or_else(|| {
+            tr(
+                "便捷粘贴列表过大或为空。",
+                "The Quick Paste list is empty or too large.",
+            )
+        })?;
+        g.data
+            .set(data)
+            .map_err(|_| tr("便捷粘贴已过期。", "Quick Paste expired."))?;
         Ok(json)
     }
 
@@ -351,7 +358,10 @@ mod native {
         if matches!(work.action, Action::Start) {
             return start(host, &g).map(Output::List);
         }
-        let data = g.data.get().ok_or("便捷粘贴已取消。")?;
+        let data = g
+            .data
+            .get()
+            .ok_or_else(|| tr("便捷粘贴已取消。", "Quick Paste was cancelled."))?;
         match work.action {
             Action::Copy => host.macos_quick_commit(data, work.index, None, work.received)?,
             Action::Paste(target) => {
@@ -407,7 +417,10 @@ mod native {
                 received,
             } = output
             {
-                let data = g.data.get().ok_or("便捷粘贴已取消。")?;
+                let data = g
+                    .data
+                    .get()
+                    .ok_or_else(|| tr("便捷粘贴已取消。", "Quick Paste was cancelled."))?;
                 host.macos_quick_claim_pin(data, index, received)?;
                 rustshot::macos_pin::pin_image(&bytes).map_err(|err| err.to_string())?;
             }
@@ -492,6 +505,10 @@ mod native {
         .detach();
     }
 
+    pub fn refresh_language(english: bool) {
+        unsafe { ec_quick_language(english) }
+    }
+
     pub fn open_copy() {
         unsafe { ec_quick_copy() }
     }
@@ -511,6 +528,8 @@ mod tests {
         ] {
             let row =
                 display_row(title, summary, source, "TextClipItem", false, clipped, true).unwrap();
+            assert_eq!(row.kind, "masked");
+            assert!(row.title.is_empty() && row.preview.is_empty());
             let json = String::from_utf8(encode(&[row], 0, false, false).unwrap()).unwrap();
             for value in ["private", "abc123", "Notes", "source", "recordId"] {
                 assert!(!json.contains(value));
@@ -537,6 +556,21 @@ mod tests {
         assert_eq!(val["canArm"], true);
         assert_eq!(val["canDelete"], true);
         assert_eq!(val["selected"], 0);
+    }
+
+    #[test]
+    fn macos_quick_localizes_generated_labels_and_preserves_user_text() {
+        let row =
+            display_row("图片", "", "", "ImageClipItem", true, false, false).unwrap();
+        assert_eq!(row.kind, "image");
+        assert!(row.title.is_empty() && row.pinned);
+        let user =
+            display_row("图片", "Hidden content", "", "TextClipItem", false, false, false).unwrap();
+        assert_eq!((user.title, user.preview), ("图片", "Hidden content"));
+        let hidden =
+            display_row("Image", "", "password=abc123", "ImageClipItem", false, false, true).unwrap();
+        assert_eq!(hidden.kind, "masked");
+        assert!(hidden.title.is_empty() && hidden.preview.is_empty());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 // Pins live in memory by default. The manager owns every panel, including hidden and
 // click-through panels. AppKit objects never cross the image decoding queue.
 #import <AppKit/AppKit.h>
+#import "macos_language.h"
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import "macos_quick_save.h"
@@ -28,7 +29,7 @@ enum {
 };
 
 static NSString *label(NSString *zh, NSString *en) {
-    return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? zh : en;
+    return rsUIIsChinese() ? zh : en;
 }
 
 static CGFloat clampValue(CGFloat value, CGFloat low, CGFloat high) {
@@ -305,6 +306,9 @@ static NSString *pinHex(CGImageRef image, size_t x, size_t y) {
 @property(nonatomic, strong) NSMutableArray<RSPinPanel *> *pins;
 @property(nonatomic, strong) RSClosedSlot *recent;
 @property(nonatomic, strong) NSPanel *manager;
+@property(nonatomic, strong) NSButton *showButton, *hideButton, *restoreButton, *closeButton;
+@property(nonatomic, strong) NSPopUpButton *arrangement;
+@property(nonatomic, copy) NSString *managerHint;
 @property(nonatomic, strong) NSScrollView *list;
 @property(nonatomic, strong) NSTextField *message;
 @property(nonatomic) NSUInteger pending;
@@ -1387,6 +1391,7 @@ enum { PinDraftReserve = 24 * MaxText };
 @interface RSPinInput : NSTextView
 @property(nonatomic,weak) NSView *body;
 @property(nonatomic,weak) NSTextField *hint;
+@property(nonatomic,strong) NSArray<NSButton *> *buttons;
 @property(nonatomic,strong) NSUndoManager *edits;
 @property(nonatomic) NSRect original;
 @property(nonatomic) NSPoint initial;
@@ -1394,6 +1399,7 @@ enum { PinDraftReserve = 24 * MaxText };
 @property(nonatomic) BOOL handlingCandidate;
 @property(nonatomic) NSUInteger revision;
 - (void)copyFull:(id)sender;
+- (void)updateLanguage;
 - (void)warn:(NSString *)text;
 - (void)updateDirty;
 - (void)publish:(BOOL)full cut:(BOOL)cut;
@@ -1401,6 +1407,13 @@ enum { PinDraftReserve = 24 * MaxText };
 @end
 
 @implementation RSPinInput
+- (void)updateLanguage {
+    if (!self.hint.toolTip.length) self.hint.stringValue = label(@"⌘↩ 应用",@"⌘↩ Apply");
+    self.buttons[0].title = label(@"复制",@"Copy");
+    self.buttons[0].toolTip = label(@"复制选区，无选区时复制全文",@"Copy selection or all text");
+    self.buttons[1].title = label(@"取消",@"Cancel");
+    self.buttons[2].title = label(@"应用",@"Apply");
+}
 - (BOOL)needsPanelToBecomeKey { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (NSUndoManager *)undoManager { return self.edits; }
@@ -1969,7 +1982,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     input.allowsUndo = YES;
     scroll.documentView = input;
     [input unregisterDraggedTypes];
-    NSTextField *hint = [NSTextField labelWithString:label(@"⌘↩ 应用",@"⌘↩ Apply")];
+    NSTextField *hint = [NSTextField labelWithString:@""];
     hint.textColor = NSColor.secondaryLabelColor;
     hint.font = [NSFont systemFontOfSize:11];
     hint.frame = NSMakeRect(11,10,MAX(1,NSWidth(frame)-238),17);
@@ -1977,9 +1990,9 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     [body addSubview:hint];
     input.hint = hint;
     NSArray<NSButton *> *buttons = @[
-        [NSButton buttonWithTitle:label(@"复制",@"Copy") target:input action:@selector(copy:)],
-        [NSButton buttonWithTitle:label(@"取消",@"Cancel") target:self action:@selector(cancelText:)],
-        [NSButton buttonWithTitle:label(@"应用",@"Apply") target:self action:@selector(applyText:)]];
+        [NSButton buttonWithTitle:@"" target:input action:@selector(copy:)],
+        [NSButton buttonWithTitle:@"" target:self action:@selector(cancelText:)],
+        [NSButton buttonWithTitle:@"" target:self action:@selector(applyText:)]];
     for (NSUInteger i=0;i<buttons.count;i++) {
         NSButton *button = buttons[i];
         button.frame = NSMakeRect(NSWidth(frame)-222+72*i,4,72,28);
@@ -1987,7 +2000,8 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
         button.refusesFirstResponder = YES;
         [body addSubview:button];
     }
-    buttons.firstObject.toolTip = label(@"复制选区，无选区时复制全文",@"Copy selection or all text");
+    input.buttons = buttons;
+    [input updateLanguage];
     self.input = input;
     self.working = YES;
     self.cost += PinDraftReserve;
@@ -2299,10 +2313,11 @@ static NSTextField *caption(NSView *parent, NSRect frame, NSString *text, CGFloa
     return field;
 }
 
-static void button(NSView *parent, NSRect frame, NSString *title, id target, SEL action) {
+static NSButton *button(NSView *parent, NSRect frame, NSString *title, id target, SEL action) {
     NSButton *button = [NSButton buttonWithTitle:title target:target action:action];
     button.frame = frame;
     [parent addSubview:button];
+    return button;
 }
 
 // Opening the manager (including a snapshot notice) must not reveal content
@@ -2350,6 +2365,8 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
             name:NSApplicationWillTerminateNotification object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(screensChanged:)
             name:NSApplicationDidChangeScreenParametersNotification object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(languageChanged:)
+            name:RSUILanguageDidChange object:nil];
     }
     return self;
 }
@@ -2371,7 +2388,6 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
         backing:NSBackingStoreBuffered defer:NO];
     self.manager = panel;
-    panel.title = label(@"EaClip · 贴图管理", @"EaClip · Pins");
     panel.releasedWhenClosed = NO;
     panel.delegate = self;
     panel.hidesOnDeactivate = NO;
@@ -2380,17 +2396,40 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     panel.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace |
                                NSWindowCollectionBehaviorFullScreenAuxiliary;
     NSView *root = panel.contentView;
-    button(root, NSMakeRect(12, 355, 130, 30), label(@"显示全部", @"Show All"), self, @selector(showAll:));
-    button(root, NSMakeRect(148, 355, 130, 30), label(@"隐藏全部", @"Hide All"), self, @selector(hideAll:));
-    button(root, NSMakeRect(284, 355, 144, 30), label(@"恢复可操作", @"Unlock and Restore"), self, @selector(restoreAll:));
-    button(root, NSMakeRect(436, 355, 132, 30), label(@"关闭全部…", @"Close All…"), self, @selector(closeAll:));
+    self.showButton = button(root, NSMakeRect(12, 355, 130, 30), @"", self, @selector(showAll:));
+    self.hideButton = button(root, NSMakeRect(148, 355, 130, 30), @"", self, @selector(hideAll:));
+    self.restoreButton = button(root, NSMakeRect(284, 355, 144, 30), @"", self, @selector(restoreAll:));
+    self.closeButton = button(root, NSMakeRect(436, 355, 132, 30), @"", self, @selector(closeAll:));
     self.list = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 39, 580, 305)];
     self.list.hasVerticalScroller = YES;
     self.list.autohidesScrollers = YES;
     self.list.drawsBackground = NO;
     self.list.documentView = [[RSPinList alloc] initWithFrame:NSZeroRect];
     [root addSubview:self.list];
-    NSPopUpButton *arrange = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(10, 4, 117, 30) pullsDown:YES];
+    self.arrangement = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(10, 4, 117, 30) pullsDown:YES];
+    [root addSubview:self.arrangement];
+    self.message = caption(root, NSMakeRect(136, 10, 434, 18), @"", 12);
+    self.message.textColor = NSColor.secondaryLabelColor;
+    [self updateManagerLanguage];
+    [panel center];
+}
+- (void)languageChanged:(NSNotification *)note {
+    for (RSPinPanel *pin in self.pins.copy) {
+        [pin.input updateLanguage];
+        pin.contentView.needsDisplay = YES;
+    }
+    // Never order a hidden pin front, discard a draft, or start recognition.
+    if (self.manager) [self updateManagerLanguage];
+    if (self.manager.visible) [self renderList];
+}
+- (void)updateManagerLanguage {
+    self.manager.title = label(@"EaClip · 贴图管理", @"EaClip · Pins");
+    self.showButton.title = label(@"显示全部", @"Show All");
+    self.hideButton.title = label(@"隐藏全部", @"Hide All");
+    self.restoreButton.title = label(@"恢复可操作", @"Unlock and Restore");
+    self.closeButton.title = label(@"关闭全部…", @"Close All…");
+    NSPopUpButton *arrange = self.arrangement;
+    [arrange removeAllItems];
     [arrange addItemWithTitle:label(@"整理贴图", @"Arrange")];
     menuAction(arrange.menu, label(@"平铺可见贴图", @"Tile Visible Pins"), self, @selector(arrange:)).tag = 0;
     for (NSInteger i = 1; i <= 3; ++i) {
@@ -2405,12 +2444,10 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
                self, @selector(reopenClosed:));
     menuAction(arrange.menu, label(@"清除最近关闭记录", @"Forget Last Closed Pin"),
                self, @selector(forgetClosed:));
-    [root addSubview:arrange];
-    self.message = caption(root, NSMakeRect(136, 10, 434, 18),
-        label(@"右键贴图可编辑或分组。平铺保留已锁定贴图的位置。",
-              @"Right-click to edit or group. Tiling leaves locked pins in place."), 12);
-    self.message.textColor = NSColor.secondaryLabelColor;
-    [panel center];
+    NSString *hint = label(@"右键贴图可编辑或分组。平铺保留已锁定贴图的位置。",
+        @"Right-click to edit or group. Tiling leaves locked pins in place.");
+    if (!self.managerHint || [self.message.stringValue isEqual:self.managerHint]) self.message.stringValue = hint;
+    self.managerHint = hint;
 }
 - (void)windowWillClose:(NSNotification *)note {
     NSView *doc = self.list.documentView;
@@ -3208,6 +3245,50 @@ bool rustshot_macos_pin_test_compact(void) {
 - (void)quickTextImage:(id)sender { self.result = 8; }
 - (void)moveHistory:(RSPinOperation)op { self.result = op == RSUndo ? 9 : op == RSRedo ? 10 : -1; }
 @end
+
+int rustshot_pin_language_smoke(RSUITestSwitch choose) {
+    @autoreleasepool {
+        RSPinShelf *fixture = [RSPinShelf new];
+        RSPinKeyFixture *pin = nil;
+        NSUInteger pending = pendingPinEdits;
+        @try {
+            [fixture makeManager];
+            pin = [[RSPinKeyFixture alloc] initWithContentRect:NSMakeRect(0,0,400,200)
+                styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
+                backing:NSBackingStoreBuffered defer:NO];
+            pin.releasedWhenClosed = NO;
+            pin.contentView = [[RSPinCanvas alloc] initWithFrame:pin.contentView.bounds];
+            [pin setPlainText:@"Original"];
+            pin.cost = pin.text.length * 2;
+            pin.zoom = 1;
+            pin.simulatedVisible = YES;
+            [shelf().pins addObject:pin];
+            [pin beginTextAt:nil];
+            RSPinInput *input = pin.input;
+            [input insertText:@"草稿" replacementRange:NSMakeRange(0,input.string.length)];
+            [input setSelectedRange:NSMakeRange(0,1)];
+            for (int i = 0; i < 3; ++i) {
+                BOOL zh = choose(i != 1);
+                if (fixture.manager.visible || ![fixture.manager.title isEqual:(zh ? @"EaClip · 贴图管理" : @"EaClip · Pins")] ||
+                    ![fixture.showButton.title isEqual:(zh ? @"显示全部" : @"Show All")] ||
+                    ![[fixture.arrangement itemAtIndex:1].title isEqual:(zh ? @"平铺可见贴图" : @"Tile Visible Pins")]) return 1;
+                if (!input || input != pin.input || !input.dirty || pendingPinEdits != pending+1 ||
+                    ![pin.text isEqual:@"Original"] || ![input.string isEqual:@"草稿"] ||
+                    !NSEqualRanges(input.selectedRange,NSMakeRange(0,1)) ||
+                    ![input.buttons.lastObject.title isEqual:(zh ? @"应用" : @"Apply")]) return 2;
+            }
+            [pin cancelText:nil];
+            return pendingPinEdits == pending && !pin.input && [pin.text isEqual:@"Original"] ? 0 : 3;
+        } @catch (NSException *error) { return 4; }
+        @finally {
+            [pin detachInput];
+            if (pin) [shelf().pins removeObjectIdenticalTo:pin];
+            pin.simulatedVisible = NO;
+            [pin close];
+            [fixture.manager close];
+        }
+    }
+}
 
 static int pinInlineSmoke(RSPinKeyFixture *pin) {
     NSUInteger pending = pendingPinEdits;

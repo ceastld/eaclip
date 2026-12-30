@@ -10,6 +10,19 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+// NSLocale also respects the app-specific language preference. The caller can
+// run before NSApplication starts or from a worker without an autorelease pool.
+bool eaclip_macos_first_language(char *tag, size_t capacity) {
+    @autoreleasepool {
+        @try {
+            NSString *first = NSLocale.preferredLanguages.firstObject;
+            return first.length && [first getCString:tag maxLength:capacity encoding:NSUTF8StringEncoding];
+        } @catch (NSException *exception) {
+            return false;
+        }
+    }
+}
+
 static bool availableLocalEntry(const struct stat *entry, bool file) {
     if (file ? !S_ISREG(entry->st_mode) || entry->st_nlink != 1 : !S_ISDIR(entry->st_mode)) return false;
 #ifdef SF_DATALESS

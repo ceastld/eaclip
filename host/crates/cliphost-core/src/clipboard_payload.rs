@@ -109,7 +109,7 @@ impl Payload {
         }
         #[cfg(target_os = "macos")]
         {
-            Err(macos::UNSUPPORTED.into())
+            Err(macos::UNSUPPORTED.get().into())
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         Err("clipboard write is Windows-only".into())
