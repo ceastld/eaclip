@@ -6,6 +6,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import "macos_quick_save.h"
 #import "macos_pin_ocr.h"
+#import "macos_pin_document.h"
 #import <dispatch/dispatch.h>
 #include <math.h>
 #include <stdbool.h>
@@ -14,7 +15,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-extern int rustshot_macos_edit_pin(CGImageRef pixels, NSString *(^apply)(CGImageRef, NSData *));
 extern int rustshot_macos_clipboard_version(int64_t *);
 extern int rustshot_publish_pin_png(NSPasteboard *, NSData *, NSInteger);
 
@@ -517,9 +517,14 @@ static RSPinPrivacy pinPrivacyAfter(RSPinPrivacy before, BOOL undo, BOOL redacte
 
 enum { MaxPinSteps = 64, MaxPinHistoryBytes = 64 * 1024 * 1024 };
 
+static BOOL pinDocumentFits(RSEPinDocument *document, NSUInteger room) {
+    return document.cost && document.cost <= MIN(room,(NSUInteger)RSEPinDocumentLimit);
+}
+
 @interface RSPinStep : NSObject
 @property(nonatomic,copy) NSData *png;
 @property(nonatomic,copy) NSString *text;
+@property(nonatomic,strong) RSEPinDocument *document;
 @property(nonatomic) BOOL privatePixels;
 @property(nonatomic,readonly) NSUInteger bytes;
 @end
@@ -527,10 +532,13 @@ enum { MaxPinSteps = 64, MaxPinHistoryBytes = 64 * 1024 * 1024 };
 - (NSUInteger)bytes { return _png.length + _text.length * 2; }
 @end
 
-// Nearest step last on each stack. Only compressed PNG or complete text is
-// retained. No NSImage, OCR objects, views, paths or window layout.
+// Nearest step last on each stack. A PNG is always sufficient for undo.
+// Optional immutable documents are charged after all retained PNGs and are
+// never visible to recent pins, the clipboard or the session serializers.
 @interface RSPinHistory : NSObject
 @property(nonatomic,copy) NSArray<RSPinStep *> *past, *future;
+@property(nonatomic,strong) RSEPinDocument *document;
+@property(nonatomic) NSUInteger documentBytes;
 @property(nonatomic) RSPinPrivacy privacy;
 @property(nonatomic) NSUInteger cost;
 @end
@@ -544,10 +552,13 @@ static RSPinStep *pinHistoryTarget(RSPinHistory *history, RSPinOperation op) {
 static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
     if (!history) history = [RSPinHistory new];
     history.privacy = (RSPinPrivacy){YES,YES};
+    history.cost -= history.documentBytes;
+    history.documentBytes = 0;
+    history.document = nil;
     // A previously safe crop, or an old redo branch, can contain the same
     // text the user just marked private. Cancelling review cannot clear it.
-    for (RSPinStep *step in history.past) step.privatePixels = YES;
-    for (RSPinStep *step in history.future) step.privatePixels = YES;
+    for (RSPinStep *step in history.past) { step.privatePixels = YES; step.document = nil; }
+    for (RSPinStep *step in history.future) { step.privatePixels = YES; step.document = nil; }
     return history;
 }
 
@@ -568,6 +579,7 @@ static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
 @property(nonatomic) BOOL working;
 @property(nonatomic) BOOL redacting;
 @property(nonatomic,strong) RSPinHistory *history;
+@property(nonatomic,weak) RSEPinAccess *editingAccess;
 @property(nonatomic,readonly) RSPinPrivacy privacy;
 @property(nonatomic) BOOL finishingPin;
 @property(nonatomic) NSUInteger contentEpoch;
@@ -590,6 +602,7 @@ static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
 - (void)saveTextImage:(id)sender;
 - (void)quickTextImage:(id)sender;
 - (void)editImage:(id)sender;
+- (RSEDocumentApply)editorCallback;
 - (void)editText:(id)sender;
 - (void)beginTextAt:(NSEvent *)event;
 - (void)applyText:(id)sender;
@@ -607,6 +620,17 @@ static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
 - (void)finishCloseRemembering:(BOOL)remember;
 - (NSMenu *)pinMenu;
 @end
+
+static void pinAttachDocument(RSPinPanel *pin, RSEPinDocument *document, NSUInteger budget) {
+    if (!pin.png || !pin.picture || pin.history || pin.cost > budget ||
+        !pinDocumentFits(document,budget-pin.cost)) return;
+    RSPinHistory *history = [RSPinHistory new];
+    history.document = document;
+    history.documentBytes = document.cost;
+    pin.cost += document.cost;
+    history.cost = pin.cost;
+    pin.history = history;
+}
 
 // A closed menu must not keep a screenshot or any recognized text alive.
 // The exact range matters even if the next selection has the same spelling.
@@ -951,6 +975,8 @@ static NSDictionary *textStyle(CGFloat size) {
         // masks. Keep those pixels out of recovery even after such a dismissal.
         RSPinPanel *pin = (RSPinPanel *)self.window;
         ++pin.contentEpoch;
+        pin.editingAccess.revoked = YES;
+        pin.cost -= pin.history.documentBytes;
         pin.history = pinProtectHistory(pin.history);
         [pin concealManagerPreview];
         [shelf() refresh];
@@ -1674,6 +1700,44 @@ static NSUInteger pinAvailable(RSPinShelf *owner, RSPinPanel *replacing) {
     return available;
 }
 
+// A distant undo step's attachment is optional.
+// Never evict another live pin's editing document or any undo/redo PNG.
+static NSUInteger pinSpaceAfterTrim(RSPinShelf *owner, RSPinPanel *replacing) {
+    NSUInteger room = pinAvailable(owner,replacing);
+    for (RSPinPanel *pin in owner.pins) {
+        if (pin == replacing) continue;
+        RSPinHistory *history = pin.history;
+        room += history.documentBytes - history.document.cost;
+    }
+    return room;
+}
+
+static BOOL pinMakeRoom(RSPinShelf *owner, RSPinPanel *replacing, NSUInteger required) {
+    NSUInteger room = pinAvailable(owner,replacing);
+    if (required <= room) return YES;
+    if (required > pinSpaceAfterTrim(owner,replacing)) return NO;
+    for (NSUInteger distance=MaxPinSteps; distance; --distance) {
+        for (RSPinPanel *pin in owner.pins) {
+            RSPinHistory *history = pin.history;
+            if (pin == replacing || history.documentBytes == history.document.cost) continue;
+            for (int i=0; i<2; ++i) {
+                NSArray<RSPinStep *> *steps = i ? history.future : history.past;
+                if (steps.count < distance) continue;
+                RSPinStep *step = steps[steps.count-distance];
+                NSUInteger cost = step.document.cost;
+                if (!cost) continue;
+                step.document = nil;
+                history.documentBytes -= cost;
+                history.cost -= cost;
+                pin.cost -= cost;
+                room += cost;
+                if (room >= required) return YES;
+            }
+        }
+    }
+    return NO;
+}
+
 static NSUInteger pinTextImageBudget(RSPinShelf *owner) {
     if (owner.textImageBudget || owner.pending || owner.batchActive) return 0;
     return MIN(pinAvailable(owner,nil),(NSUInteger)TextImageBudget);
@@ -1705,13 +1769,20 @@ static NSString *pinApplyProblem(NSArray *pins, id pin, id expected, id current,
     return nil;
 }
 
+static NSString *pinPrivateEditorHint(void) {
+    return label(@"贴图处于隐私保护中。请按 E 重新复核并完成打码，或重做已撤销的打码后再标注。",
+                 @"This pin is protected. Press E to review and apply redactions, or redo the redaction before annotating.");
+}
+
 static NSString *pinCheckTarget(RSPinPanel *pin, NSImage *expected) {
+    if (pin.privacy.current) return pinPrivateEditorHint();
     RSPinShelf *owner = shelf();
     RSPinCanvas *canvas = (RSPinCanvas *)pin.contentView;
     return pinApplyProblem(owner.pins,pin,expected,pin.picture,
         owner.confirming || owner.pending || owner.batchActive || pendingPinEdits ||
             owner.manager.attachedSheet || pin.working || pin.attachedSheet,
-        !pin.visible || pin.locked || pin.redacting || canvas.reading.reviewing,
+        !pin.visible || pin.ignoresMouseEvents || pin.locked || pin.redacting || pin.finishingPin ||
+            pin.scan || pin.input || owner.recent.terminating || canvas.reading.reviewing,
         canvas.tool != RSNone || canvas.readingRequest != nil || canvas.reading != nil);
 }
 
@@ -1773,13 +1844,65 @@ static NSUInteger pinReplacementCost(CGImageRef image, NSUInteger encoded) {
     return h*stride + encoded;
 }
 
-static RSPinHistory *pinRasterChange(RSPinHistory *history, RSPinOperation op, CGImageRef image,
-                                    NSData *current, NSData *png, NSUInteger budget) {
+// Stage replacements without changing a still-live step. A failed publication
+// must not discard the user's current document, undo or redo stack.
+static void pinFitStep(NSMutableArray<RSPinStep *> *steps, NSUInteger distance, BOOL protect,
+                       NSUInteger *room) {
+    if (distance >= steps.count) return;
+    NSUInteger index = steps.count-1-distance;
+    RSPinStep *step = steps[index];
+    if (!protect && !step.document) return;
+    if (!protect && !step.privatePixels && pinDocumentFits(step.document,*room)) {
+        *room -= step.document.cost;
+        return;
+    }
+    RSPinStep *flat = [RSPinStep new];
+    flat.png = step.png;
+    flat.privatePixels = protect || step.privatePixels;
+    steps[index] = flat;
+}
+
+static RSPinHistory *pinRasterPlan(RSPinHistory *history, RSPinOperation op, CGImageRef image,
+                                   NSData *current, NSData *png, NSUInteger budget,
+                                   RSEPinDocument *document, BOOL sensitive) {
     if (!current.length || current.length > MaxEncoded) return nil;
-    if ((op == RSUndo || op == RSRedo) && pinHistoryTarget(history,op).png != png) return nil;
+    if (op == RSUndo || op == RSRedo) {
+        RSPinStep *target = pinHistoryTarget(history,op);
+        if (!target || target.png != png) return nil;
+        document = target.document;
+    }
     RSPinStep *prior = [RSPinStep new];
     prior.png = current;
-    return pinHistoryChange(history,op,prior,pinReplacementCost(image,png.length),budget);
+    prior.document = history.document;
+    NSUInteger live = pinReplacementCost(image,png.length);
+    RSPinHistory *next = pinHistoryChange(history,op,prior,live,budget);
+    if (!next) return nil;
+    // A crop, opaque mask or other protective edit may hide information in
+    // every prior background. Undo may show those PNGs only within this pin.
+    BOOL protect = sensitive || op == RSRedact || op == RSCrop;
+    if (protect) next.privacy = (RSPinPrivacy){next.privacy.current,YES};
+    NSUInteger extra = budget-next.cost;
+    if (!protect && !next.privacy.current && pinDocumentFits(document,extra)) {
+        next.document = document;
+        extra -= document.cost;
+    }
+    NSUInteger limit = MIN(extra,MaxPinHistoryBytes-(next.cost-live)), room = limit;
+    NSMutableArray *past = [next.past mutableCopy], *future = [next.future mutableCopy];
+    // Charge the immediate inverse first, then the closest remaining steps.
+    for (NSUInteger i=0; i<MAX(past.count,future.count); ++i) {
+        pinFitStep(op == RSUndo ? future : past,i,protect,&room);
+        pinFitStep(op == RSUndo ? past : future,i,protect,&room);
+    }
+    next.past = past;
+    next.future = future;
+    next.documentBytes = next.document.cost + limit-room;
+    next.cost += next.documentBytes;
+    return next;
+}
+
+static RSPinHistory *pinRasterChange(RSPinHistory *history, RSPinOperation op, CGImageRef image,
+                                    NSData *current, NSData *png, NSUInteger budget) {
+    return pinRasterPlan(history,op,image,current,png,budget,nil,NO);
 }
 
 // The draft lives entirely in this panel. The editor owns a short, independent
@@ -2126,14 +2249,26 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     } @catch (NSException *exception) {}
     [shelf() report:label(@"未能复制贴图。", @"Could not copy this pin.")];
 }
-- (NSString *)replaceRaster:(CGImageRef)image png:(NSData *)png operation:(RSPinOperation)op {
-    if (op != RSUndo && op != RSRedo && op != RSRedact && [png isEqualToData:self.png]) return nil;
-    RSPinHistory *change = pinRasterChange(self.history,op,image,self.png,png,pinAvailable(shelf(),self));
-    if (!change || ![shelf() canReplace:self cost:change.cost])
-        return label(@"图片太大，请缩小选区或关闭其他贴图。",@"Reduce the selection or close other pins.");
+- (NSString *)replaceRaster:(CGImageRef)image png:(NSData *)png operation:(RSPinOperation)op
+                  document:(RSEPinDocument *)document sensitive:(BOOL)sensitive {
+    if (op != RSUndo && op != RSRedo && op != RSRedact && !sensitive && !document &&
+        (op != RSNone || !self.history.document) && [png isEqualToData:self.png]) return nil;
+    RSPinShelf *owner = shelf();
+    NSUInteger budget = pinAvailable(owner,self);
+    RSPinHistory *change = pinRasterPlan(self.history,op,image,self.png,png,budget,document,sensitive);
+    if (!change) {
+        NSUInteger minimum = pinReplacementCost(image,png.length) + self.png.length;
+        if (minimum > budget && minimum <= pinSpaceAfterTrim(owner,self))
+            change = pinRasterPlan(self.history,op,image,self.png,png,minimum,document,sensitive);
+    }
+    NSString *tooLarge = label(@"图片太大，请缩小选区或关闭其他贴图。",@"Reduce the selection or close other pins.");
+    if (!change) return tooLarge;
     NSSize size = NSMakeSize(CGImageGetWidth(image),CGImageGetHeight(image));
     NSImage *picture = [[NSImage alloc] initWithCGImage:image size:size];
     if (!picture) return label(@"无法处理图片。",@"Could not process this image.");
+    if (!pinMakeRoom(owner,self,change.cost)) return tooLarge;
+    if (change.privacy.current || sensitive || op == RSRedact || op == RSCrop)
+        self.editingAccess.revoked = YES;
     CGFloat scale = self.natural.width/self.picture.size.width;
     if (change.privacy.current) [self concealManagerPreview];
     [self.scan cancel];
@@ -2148,26 +2283,44 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     self.contentView.needsDisplay = YES;
     return nil;
 }
-- (void)editImage:(id)sender {
-    NSString *problem = pinCheckTarget(self,self.picture);
-    if (problem) { [shelf() report:problem]; return; }
+- (NSString *)replaceRaster:(CGImageRef)image png:(NSData *)png operation:(RSPinOperation)op {
+    return [self replaceRaster:image png:png operation:op document:nil sensitive:NO];
+}
+- (RSEDocumentApply)editorCallback {
     __weak RSPinPanel *owner = self;
     __weak NSImage *revision = self.picture;
-    CGImageRef source = [self.picture CGImageForProposedRect:NULL context:nil hints:nil];
-    if (!source || !self.png || rustshot_macos_edit_pin(source,^NSString *(CGImageRef image, NSData *png) {
+    __weak NSData *original = self.png;
+    NSUInteger epoch = self.contentEpoch, generation = shelf().generation;
+    BOOL wasPrivate = self.privacy.current;
+    return ^NSString *(CGImageRef image, NSData *png, RSEPinDocument *document, BOOL sensitive) {
+        if (!NSThread.isMainThread) return label(@"无法应用标注。",@"Could not apply annotations.");
         RSPinPanel *pin = owner;
         NSString *failure = pinCheckTarget(pin,revision);
         if (failure) return failure;
+        // Closing a privacy review, unlocking or disabling click-through can
+        // leave the same NSImage visible. The old editor is still obsolete.
+        if (!original || pin.png != original || pin.contentEpoch != epoch ||
+            shelf().generation != generation || pin.privacy.current != wasPrivate)
+            return label(@"原贴图或保护状态已更改，请另存副本或重新打开标注。",
+                         @"The pin or its protection changed. Save a copy or reopen the editor.");
         pin.working = YES;
         @try {
             [(RSPinCanvas *)pin.contentView selectTool:RSNone];
-            return [pin replaceRaster:image png:png operation:RSNone];
+            return [pin replaceRaster:image png:png operation:RSNone document:document sensitive:sensitive];
         } @finally {
             pin.working = NO;
             [shelf() refresh];
         }
-    }))
+    };
+}
+- (void)editImage:(id)sender {
+    NSString *problem = pinCheckTarget(self,self.picture);
+    if (problem) { [shelf() report:problem]; return; }
+    CGImageRef source = [self.picture CGImageForProposedRect:NULL context:nil hints:nil];
+    RSEPinAccess *access = [RSEPinAccess new];
+    if (!source || !self.png || rustshot_macos_edit_document(source,self.history.document,access,self.editorCallback))
         [shelf() report:label(@"未能打开标注窗口。", @"Could not open the annotation editor.")];
+    else self.editingAccess = access;
 }
 - (void)outputTextImage:(RSTextOutput)action {
     RSPinShelf *owner = shelf();
@@ -2544,7 +2697,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     BOOL moving = op == RSUndo || op == RSRedo;
     NSData *restore = pinHistoryTarget(self.history,op).png;
     NSUInteger epoch = self.contentEpoch, generation = shelf().generation;
-    NSUInteger allowance = pinAvailable(shelf(),self);
+    NSUInteger allowance = pinSpaceAfterTrim(shelf(),self);
     id pixels = nil;
     if (moving) {
         if (!restore || self.locked) return;
@@ -2665,8 +2818,23 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
         direct.state = pinDirectEnabled() ? NSControlStateValueOn : NSControlStateValueOff;
         direct.toolTip = label(@"拖选文字，双击选词，三击选行。⌥ 拖动贴图。较大图片请按 E。",
             @"Drag text, double-click a word or triple-click a line. Option-drag to move. Use E for larger images.");
-        menuAction(menu, label(@"标注图片…  空格", @"Annotate Image…  Space"), self, @selector(editImage:)).enabled =
-            !self.locked && !self.working && !self.redacting && canvas.tool == RSNone;
+        BOOL layered = self.history.document && !self.privacy.current;
+        NSString *editTitle = layered ?
+            label(@"继续编辑标注…  空格",@"Edit Annotations…  Space") :
+            label(@"标注合成图…  空格", @"Annotate Flat Image…  Space");
+        NSMenuItem *edit = menuAction(menu,editTitle,self,@selector(editImage:));
+        edit.enabled = !self.locked && !self.working && !self.redacting && !self.ignoresMouseEvents &&
+            canvas.tool == RSNone;
+        edit.toolTip = layered ?
+            label(@"可选中并修改已有标注。关闭后只保留合成图。",
+                  @"Select and edit existing annotations. Only the flattened image survives closing.") :
+            label(@"当前图片已合成，可添加新标注，原标注无法单独修改。",
+                  @"This image is flat. Add new annotations, but existing marks cannot be edited separately.");
+        if (self.privacy.current) {
+            edit.title = label(@"完成打码后可标注",@"Finish Redaction to Annotate");
+            edit.toolTip = pinPrivateEditorHint();
+            edit.enabled = NO;
+        }
         NSMenuItem *crop = menuAction(menu, label(@"拖动裁剪…", @"Drag to Crop…"), self, @selector(operate:));
         crop.tag = RSCrop;
         crop.enabled = !self.working && !self.locked;
@@ -3005,6 +3173,8 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
         if (pin.input) [status addObject:label(@"编辑中", @"Editing")];
         else if (pin.working) [status addObject:label(@"处理中", @"Working")];
         if (!pin.visible) [status addObject:label(@"已隐藏", @"Hidden")];
+        else if (showImage && !privateReview)
+            [status addObject:pin.history.document ? label(@"标注可编辑",@"Editable") : label(@"合成图",@"Flat image")];
         if (pin.ignoresMouseEvents) [status addObject:label(@"穿透", @"Click-through")];
         if (pin.locked) [status addObject:label(@"已锁定", @"Locked")];
         [status addObject:[NSString stringWithFormat:label(@"不透明度 %.0f%%", @"Opacity %.0f%%"), pin.alphaValue * 100]];
@@ -3174,7 +3344,7 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     if (!screen) return PinNoScreen;
     NSUInteger cost = text.length * 2 + png.length;
     if (image) cost += CGImageGetBytesPerRow(image) * CGImageGetHeight(image);
-    if (![self canReplace:nil cost:cost] || self.pins.count >= MaxPins) return PinLimit;
+    if (cost > pinSpaceAfterTrim(self,nil) || self.pins.count >= MaxPins) return PinLimit;
     RSPinPanel *panel = [[RSPinPanel alloc] initWithContentRect:NSMakeRect(0, 0, 128, 64)
         styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
         backing:NSBackingStoreBuffered defer:NO];
@@ -3206,21 +3376,34 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     return PinOK;
 }
 - (int)presentText:(NSString *)text image:(CGImageRef)image png:(NSData *)png
-            ticket:(NSUInteger)ticket {
+            ticket:(NSUInteger)ticket document:(RSEPinDocument *)document requireVisible:(BOOL)requireVisible {
     NSScreen *screen = pointerScreen();
     RSPinPanel *panel = nil;
     int status = [self buildPanel:&panel text:text image:image png:png screen:screen];
     if (status != PinOK) return status;
+    if (!pinMakeRoom(self,nil,panel.cost)) return PinLimit;
+    if (document) pinAttachDocument(panel,document,pinAvailable(self,nil));
     NSRect work = screen.visibleFrame;
     CGFloat offset = ((NSInteger)(self.pins.count % 7) - 2) * 22;
     CGFloat zoom = MIN(1, MIN(.58 * work.size.width / panel.natural.width,
                               .58 * work.size.height / panel.natural.height));
     NSPoint center = NSMakePoint(NSMidX(work) + offset, NSMidY(work) - offset);
     [panel placeAt:center screen:screen zoom:zoom];
-    [self.pins addObject:panel];
-    if (ticket > self.hiddenThrough) [panel orderFrontRegardless];
-    [self refresh];
-    return PinOK;
+    BOOL committed = NO;
+    @try {
+        [self.pins addObject:panel];
+        if (ticket > self.hiddenThrough) [panel orderFrontRegardless];
+        if (requireVisible && (!panel.visible || ![self.pins containsObject:panel])) return PinUnavailable;
+        [self refresh];
+        committed = YES;
+        return PinOK;
+    } @finally {
+        if (!committed) {
+            [self.pins removeObjectIdenticalTo:panel];
+            [panel orderOut:nil];
+            [panel close];
+        }
+    }
 }
 - (int)publishBatch:(NSArray<RSPreparedPin *> *)ready display:(NSNumber *)display
              ticket:(NSUInteger)ticket generation:(NSUInteger)generation {
@@ -3324,7 +3507,7 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     if (text.length > MaxText) return PinTooLarge;
     if (!validPinText(text)) return PinInvalid;
     if (self.confirming || self.batchActive || self.pins.count + self.pending >= MaxPins) return PinLimit;
-    return [self presentText:text image:NULL png:nil ticket:++self.latestTicket];
+    return [self presentText:text image:NULL png:nil ticket:++self.latestTicket document:nil requireVisible:NO];
 }
 - (int)queueImage:(NSData *)data allowOther:(BOOL)allowOther {
     if (!data.length) return PinInvalid;
@@ -3348,7 +3531,8 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
                 --self.pending;
                 @try {
                     if (generation == self.generation) {
-                        int result = image ? [self presentText:nil image:image png:png ticket:ticket] : PinInvalid;
+                        int result = image ? [self presentText:nil image:image png:png ticket:ticket
+                                                     document:nil requireVisible:NO] : PinInvalid;
                         if (result != PinOK)
                             [self report:label(@"无法贴图，请使用较小的静态图片或关闭其他贴图。",
                                                @"Could not pin the image. Try a smaller still image or close other pins.")];
@@ -3384,6 +3568,33 @@ int rustshot_macos_pin_png(const uint8_t *bytes, size_t length) {
     @autoreleasepool {
         @try {
             return [shelf() queueImage:[NSData dataWithBytes:bytes length:length] allowOther:NO];
+        } @catch (NSException *exception) { return PinUnavailable; }
+    }
+}
+
+int rustshot_macos_pin_document(CGImageRef image, NSData *png, RSEPinDocument *document, BOOL sensitive) {
+    if (!NSThread.isMainThread) return PinMainThread;
+    @autoreleasepool {
+        @try {
+            if (png.length > MaxEncoded) return PinTooLarge;
+            // The editor already rendered independent pixels and encoded
+            // their PNG off the main thread. Return success only after the
+            // actual panel is visible, so failure never loses the canvas.
+            const uint8_t *bytes = png.bytes;
+            if (png.length < 24 || memcmp(bytes,"\x89PNG\r\n\x1a\n\0\0\0\rIHDR",16)) return PinInvalid;
+            uint32_t width, height;
+            memcpy(&width,bytes+16,4);
+            memcpy(&height,bytes+20,4);
+            NSUInteger w = CFSwapInt32BigToHost(width), h = CFSwapInt32BigToHost(height);
+            if (!image || w != CGImageGetWidth(image) || h != CGImageGetHeight(image)) return PinInvalid;
+            NSUInteger cost = pinReplacementCost(image,png.length);
+            if (!cost) return PinTooLarge;
+            RSPinShelf *owner = shelf();
+            if (owner.confirming || owner.batchActive || owner.pending || owner.recent.terminating ||
+                owner.recent.restoring || owner.pins.count >= MaxPins || cost > pinSpaceAfterTrim(owner,nil))
+                return PinLimit;
+            return [owner presentText:nil image:image png:png ticket:++owner.latestTicket
+                              document:sensitive ? nil : document requireVisible:YES];
         } @catch (NSException *exception) { return PinUnavailable; }
     }
 }
@@ -4008,6 +4219,160 @@ int rustshot_pin_disable_smoke(bool (*idle)(void)) {
 - (void)quickTextImage:(id)sender { self.result = 8; }
 - (void)moveHistory:(RSPinOperation)op { self.result = op == RSUndo ? 9 : op == RSRedo ? 10 : -1; }
 @end
+
+// Only the editor knows how to construct or inspect a real layer document.
+// This fixture gives the pin distinct opaque identities with deterministic costs.
+@interface RSPinDocumentProbe : NSObject
+@property(nonatomic) NSUInteger cost;
+@end
+@implementation RSPinDocumentProbe
+@end
+
+static RSEPinDocument *pinDocumentProbe(NSUInteger bytes) {
+    RSPinDocumentProbe *probe = [RSPinDocumentProbe new];
+    probe.cost = bytes;
+    return (RSEPinDocument *)(id)probe;
+}
+
+// Stop at the display boundary. Assert that a failed display is reported
+// synchronously, with no worker queued and no real screen or panel involved.
+@interface RSPinDeliveryProbe : RSPinShelf
+@property(nonatomic) NSUInteger calls;
+@property(nonatomic,strong) RSEPinDocument *received;
+@end
+@implementation RSPinDeliveryProbe
+- (int)presentText:(NSString *)text image:(CGImageRef)image png:(NSData *)png
+            ticket:(NSUInteger)ticket document:(RSEPinDocument *)document requireVisible:(BOOL)requireVisible {
+    if (!requireVisible || text || !image || !png.length) return PinInvalid;
+    self.calls++;
+    self.received = document;
+    return PinNoScreen;
+}
+@end
+
+static int pinLayerSmoke(void) {
+    RSPinShelf *previous = pinShelf;
+    RSPinDeliveryProbe *owner = [RSPinDeliveryProbe new];
+    pinShelf = owner;
+    RSPinKeyFixture *pin = nil;
+    @try {
+        NSData *red = nil, *blue = nil;
+        __attribute__((objc_precise_lifetime)) id first = CFBridgingRelease(decodeImage(pinBatchFixture(1,0),NO,&red));
+        __attribute__((objc_precise_lifetime)) id second = CFBridgingRelease(decodeImage(pinBatchFixture(0,1),NO,&blue));
+        if (!first || !second || !red || !blue) return 530;
+        CGImageRef a = (__bridge CGImageRef)first, b = (__bridge CGImageRef)second;
+        RSEPinDocument *one = pinDocumentProbe(8192), *two = pinDocumentProbe(4096);
+        owner.textImageBudget = MaxResident;
+        if (rustshot_macos_pin_document(a,red,one,NO) != PinLimit || owner.pending || owner.calls)
+            return 551;
+        owner.textImageBudget = 0;
+        owner.pending = 1;
+        if (rustshot_macos_pin_document(a,red,one,NO) != PinLimit || owner.calls) return 552;
+        owner.pending = 0;
+        if (rustshot_macos_pin_document(a,red,one,NO) != PinNoScreen || owner.received != one ||
+            rustshot_macos_pin_document(a,red,one,YES) != PinNoScreen || owner.received ||
+            owner.pending || owner.calls != 2 || owner.pins.count) return 553;
+        pin = [[RSPinKeyFixture alloc] initWithContentRect:NSMakeRect(20,20,300,160)
+            styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
+            backing:NSBackingStoreBuffered defer:NO];
+        pin.releasedWhenClosed = NO;
+        RSPinCanvas *view = [[RSPinCanvas alloc] initWithFrame:pin.contentView.bounds];
+        pin.contentView = view;
+        pin.simulatedVisible = YES;
+        pin.zoom = 1;
+        pin.natural = NSMakeSize(4,3);
+        pin.picture = [[NSImage alloc] initWithCGImage:a size:pin.natural];
+        pin.png = red;
+        pin.cost = pinReplacementCost(a,red.length);
+        NSUInteger base = pin.cost;
+        pinAttachDocument(pin,pinDocumentProbe(RSEPinDocumentLimit+1),MaxResident);
+        pinAttachDocument(pin,one,base+one.cost-1);
+        if (pin.cost != base || pin.history) return 531;
+        pinAttachDocument(pin,one,base+one.cost);
+        [owner.pins addObject:pin];
+        if (pin.history.document != one || pin.cost != base+one.cost || pin.history.cost != pin.cost) return 532;
+        // Under pressure, keep the inverse PNG before the current document,
+        // and the current document before an older editing attachment.
+        NSUInteger required = pinReplacementCost(b,blue.length)+red.length;
+        RSPinHistory *flat = pinRasterPlan(pin.history,RSNone,b,red,blue,required,two,NO);
+        RSPinHistory *partial = pinRasterPlan(pin.history,RSNone,b,red,blue,required+two.cost,two,NO);
+        if (pinRasterPlan(pin.history,RSNone,b,red,blue,required-1,two,YES) ||
+            flat.cost != required || flat.documentBytes || flat.past.lastObject.png != red ||
+            partial.document != two || partial.past.lastObject.document || partial.cost != required+two.cost ||
+            pin.history.document != one || pin.privacy.current) return 533;
+        RSEDocumentApply apply = pin.editorCallback;
+        if (apply(b,blue,two,NO) || !apply(a,red,one,NO) || pin.png != blue ||
+            pin.history.document != two || pin.history.past.lastObject.document != one ||
+            pin.cost != required+one.cost+two.cost || pin.history.cost != pin.cost) return 534;
+        RSSessionPin *snapshot = sessionCaptureOne(pin);
+        RSSessionPin *closed = closedRecord(snapshot,pin.png,pin.privacy.current,pin.cost);
+        if (!closed || closed.png != blue || closed.residentCost >= pin.cost ||
+            ![pinHex((__bridge CGImageRef)closed.pixels,1,1) isEqual:@"#0000FF"]) return 535;
+        [pin transform:RSUndo crop:CGRectZero];
+        if (pin.png != red || pin.history.document != one || pin.history.future.lastObject.document != two)
+            return 536;
+        [pin transform:RSRedo crop:CGRectZero];
+        if (pin.png != blue || pin.history.document != two || pin.history.past.lastObject.document != one)
+            return 537;
+        NSUInteger room = pinAvailable(owner,nil);
+        if (pinMakeRoom(owner,nil,room+one.cost+1) || pin.history.past.lastObject.document != one ||
+            !pinMakeRoom(owner,nil,room+1) || pin.history.document != two ||
+            pin.history.past.lastObject.document || pin.history.past.lastObject.png != red ||
+            pin.cost != required+two.cost || pin.history.cost != pin.cost) return 538;
+        [pin transform:RSInvert crop:CGRectZero];
+        if (pin.history.document || pin.history.past.lastObject.document != two) return 539;
+        [pin transform:RSUndo crop:CGRectZero];
+        if (pin.history.document != two || pin.png != blue) return 540;
+        apply = pin.editorCallback;
+        [pin setPinThrough:YES revealManager:NO];
+        if (!apply(a,red,one,NO)) return 541;
+        [pin setPinThrough:NO revealManager:NO];
+        if (!apply(a,red,one,NO) || pin.png != blue) return 542;
+        // A protective write flattens both sides. Its undo remains private,
+        // and redoing it restores just the safe composite.
+        apply = pin.editorCallback;
+        if (apply(a,red,one,YES) || pin.history.document || pin.history.documentBytes ||
+            pin.privacy.current || pin.history.future.count) return 543;
+        for (RSPinStep *step in pin.history.past)
+            if (step.document || !step.privatePixels) return 544;
+        [pin transform:RSUndo crop:CGRectZero];
+        if (pin.png != blue || !pin.privacy.current || sessionCaptureOne(pin) ||
+            ![pinCheckTarget(pin,pin.picture) isEqual:pinPrivateEditorHint()]) return 545;
+        [pin transform:RSRedo crop:CGRectZero];
+        if (pin.png != red || pin.privacy.current || pin.history.document) return 546;
+        apply = pin.editorCallback;
+        if (apply(b,blue,two,NO)) return 547;
+        apply = pin.editorCallback;
+        if (apply(a,red,one,NO)) return 548;
+        [pin transform:RSUndo crop:CGRectZero];
+        if (pin.history.document != two || pin.history.future.lastObject.document != one) return 549;
+        apply = pin.editorCallback;
+        NSUInteger flattened = pin.cost-pin.history.documentBytes;
+        RSEPinAccess *access = [RSEPinAccess new];
+        pin.editingAccess = access;
+        view.tool = RSReadText;
+        view.reading = rsDirectReadingFixture();
+        [view reviewPrivate:nil];
+        [view exitReading:nil];
+        [view selectTool:RSNone];
+        if (!pin.privacy.current || pin.history.document || pin.history.future.lastObject.document ||
+            pin.history.documentBytes || pin.cost != flattened || pin.history.cost != pin.cost ||
+            sessionCaptureOne(pin) || !apply(a,red,one,NO) || pin.png != blue) return 550;
+        NSMenu *menu = pin.pinMenu;
+        NSInteger edit = [menu indexOfItemWithTarget:pin andAction:@selector(editImage:)];
+        NSInteger review = [menu indexOfItemWithTarget:view andAction:@selector(readText:)];
+        if (!access.revoked || ![pinCheckTarget(pin,pin.picture) isEqual:pinPrivateEditorHint()] ||
+            edit < 0 || [menu itemAtIndex:edit].enabled || review < 0 || ![menu itemAtIndex:review].enabled)
+            return 554;
+        puts("Layered pin editing, budget, privacy and stale writeback checks passed.");
+        return 0;
+    } @finally {
+        [owner.pins removeAllObjects];
+        pin.simulatedVisible = NO;
+        [pin close];
+        pinShelf = previous;
+    }
+}
 
 static RSPinRowButton *pinFixtureRow(RSPinShelf *owner) {
     NSView *doc = owner.list.documentView;
@@ -4776,6 +5141,8 @@ int rustshot_pin_shortcuts_smoke(void) {
     @autoreleasepool {
         pinDirectFixture = YES;
         @try {
+            int layers = pinLayerSmoke();
+            if (layers) return layers;
             int direct = pinDirectSelectionSmoke();
             if (direct) return direct;
             int resume = pinResumeSmoke();

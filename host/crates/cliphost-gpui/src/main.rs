@@ -603,6 +603,14 @@ fn run() -> Result<(), String> {
             size(px(tokens.window.width), px(tokens.window.height)),
             cx,
         );
+        #[cfg(target_os = "macos")]
+        let (bounds, display_id) = running_service.as_ref()
+            .filter(|service| !service.isolated() && !options.headless)
+            .and_then(|service| cliphost_gpui::macos_window::initial_bounds(
+                &service.state(), tokens.window.width, tokens.window.height, cx,
+            ))
+            .map(|(frame, id)| (frame, Some(id)))
+            .unwrap_or((bounds, None));
         let no_focus = options.no_focus
             || running_service
                 .as_ref()
@@ -616,6 +624,8 @@ fn run() -> Result<(), String> {
                 WindowOptions {
                     titlebar: None,
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    #[cfg(target_os = "macos")]
+                    display_id,
                     focus: mac_foreground || (running_service.is_none() && !no_focus),
                     show: mac_foreground || running_service.is_none(),
                     window_min_size: Some(size(px(300.0), px(250.0))),

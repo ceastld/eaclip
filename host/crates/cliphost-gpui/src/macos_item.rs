@@ -42,11 +42,13 @@ fn image_kind(kind: &str) -> Option<bool> {
 
 fn add_return_actions(actions: &mut Vec<ItemAction>, mode: Option<Mode>) {
     if let Some(mode) = mode {
-        actions.push(ItemAction::PasteTo);
-        if mode == Mode::WithPlainText {
+        if mode.permits(false) {
+            actions.push(ItemAction::PasteTo);
+        }
+        if mode.permits(true) {
             actions.push(ItemAction::PastePlainTo);
         }
-        if actions.contains(&ItemAction::CopyReversed) {
+        if mode.permits(false) && actions.contains(&ItemAction::CopyReversed) {
             actions.push(ItemAction::PasteReversedTo);
         }
     }
@@ -59,9 +61,10 @@ fn paste_selection(mut ids: Vec<String>, mode: Mode, action: ItemAction) -> Opti
         return None;
     }
     match action {
-        ItemAction::PasteReversedTo if ids.len() > 1 => ids.reverse(),
+        ItemAction::PasteReversedTo if ids.len() > 1 && mode.permits(false) => ids.reverse(),
+        // Mixed text uses the page-bound worker, never the ordinary path.
         ItemAction::PastePlainTo if mode == Mode::WithPlainText => {}
-        ItemAction::PasteTo => {}
+        ItemAction::PasteTo if mode.permits(false) => {}
         _ => return None,
     }
     Some(Selection {
@@ -87,13 +90,15 @@ fn menu_actions(rows: &[(&str, bool)], favorite: bool) -> Vec<ItemAction> {
         .all(|&(kind, _)| image_kind(kind).is_some() || matches!(kind, "FileClipItem" | "File"));
     if copyable {
         actions.push(Copy);
-        if !favorite
-            && rows
+        if !favorite {
+            let texts = rows
                 .iter()
-                .all(|&(kind, _)| image_kind(kind) == Some(false))
-        {
-            actions.push(CopyPlain);
-            if rows.len() <= 50 {
+                .filter(|(kind, _)| image_kind(kind) == Some(false))
+                .count();
+            if texts == rows.len() || (texts > 0 && rows.len() <= 50) {
+                actions.push(CopyPlain);
+            }
+            if texts == rows.len() && rows.len() <= 50 {
                 actions.push(TextTools);
             }
         }
@@ -980,6 +985,27 @@ impl ClipboardPreview {
             {
                 return;
             }
+            if matches!(item.return_mode, Some(Mode::Mixed { .. }))
+                && matches!(
+                    choice,
+                    Some(ItemAction::CopyPlain | ItemAction::PastePlainTo)
+                )
+            {
+                let destination = if choice == Some(ItemAction::PastePlainTo) {
+                    let Some(target) = target else { return };
+                    Some(target)
+                } else {
+                    None
+                };
+                let _ = owner.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |view, cx| {
+                        if view.macos_selection(cx).as_ref() == Some(&item) {
+                            view.mac_history_text_output(destination, window, cx);
+                        }
+                    });
+                });
+                return;
+            }
             let _ = this.update(cx, |this, cx| {
                 if this.macos_selection(cx).as_ref() != Some(&item) {
                     return;
@@ -1497,6 +1523,7 @@ mod tests {
             menu_actions(&[files, text, image], false),
             [
                 Copy,
+                CopyPlain,
                 CopyReversed,
                 PasteQueue,
                 Reveal,
@@ -1558,6 +1585,44 @@ mod tests {
         for kind in ["FileClipItem", "Directory", "QuickerAction", "Unknown"] {
             assert!(!allowed(&[text, (kind, true), image]));
         }
+    }
+
+    #[test]
+    fn macos_history_text_menu_allows_mixed_plain_copy_and_only_explicit_return() {
+        use ItemAction::*;
+        let text = ("TextClipItem", false);
+        let file = ("FileClipItem", false);
+        let image = ("ImageClipItem", false);
+        for rows in [vec![text, image], vec![file, text], vec![file, image, text]] {
+            let mut actions = menu_actions(&rows, false);
+            assert!(actions.contains(&CopyPlain));
+            assert!(!actions.contains(&TextTools));
+            assert!(!actions.contains(&PastePlainTo));
+            let mode = Mode::Mixed { original: true };
+            add_return_actions(&mut actions, Some(mode));
+            for action in [PasteTo, PastePlainTo, PasteReversedTo] {
+                assert_eq!(actions.iter().filter(|a| **a == action).count(), 1);
+            }
+            // The ordinary return route must never accept this projection.
+            assert!(paste_selection(vec!["a".into(), "b".into()], mode, PastePlainTo).is_none());
+        }
+        let mut actions = menu_actions(&[file, text], false);
+        add_return_actions(&mut actions, Some(Mode::Mixed { original: false }));
+        assert!(actions.contains(&PastePlainTo));
+        assert!(!actions.contains(&PasteTo) && !actions.contains(&PasteReversedTo));
+        for rows in [
+            vec![file, image],
+            vec![file, file],
+            vec![text, ("QuickerAction", false)],
+        ] {
+            assert!(!menu_actions(&rows, false).contains(&CopyPlain));
+        }
+        let mut rows = vec![text; 49];
+        rows.push(file);
+        assert!(menu_actions(&rows, false).contains(&CopyPlain));
+        rows.push(text);
+        assert!(!menu_actions(&rows, false).contains(&CopyPlain));
+        assert!(menu_actions(&[text; 51], false).contains(&CopyPlain));
     }
 
     #[test]

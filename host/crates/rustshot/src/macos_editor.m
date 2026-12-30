@@ -6,6 +6,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <Vision/Vision.h>
 #import "macos_quick_save.h"
+#import "macos_pin_document.h"
 #import "macos_selection.h"
 #import "macos_editor_arrow.h"
 #import "macos_watermark.h"
@@ -20,7 +21,6 @@
 #include <errno.h>
 #include <unistd.h>
 
-extern int rustshot_macos_pin_png(const uint8_t *, size_t);
 extern void rustshot_edit_selection_size(NSWindow *, NSSize, NSRect, void (^)(NSRect));
 extern void rustshot_start_multiscreen(void (^)(id, NSString *));
 extern int rustshot_macos_clipboard_version(int64_t *);
@@ -32,7 +32,8 @@ extern const char *rustshot_movie_message(int);
 // All other editors (including clipboard, file and gallery) pass nil.
 typedef NSString *(^RSEPinApply)(CGImageRef, NSData *);
 @class RSERegionAction;
-static int rsePresent(id source, uint32_t display, RSERegionAction *region, RSEPinApply apply);
+static int rsePresent(id source, uint32_t display, RSERegionAction *region,
+                      RSEDocumentApply apply, RSEPinDocument *document, RSEPinAccess *access);
 typedef struct { double x, y, width, height; } RSEFrame;
 extern RSEFrame rustshot_editor_fit(RSEFrame, uint32_t, uint32_t);
 extern RSEFrame rustshot_editor_crop(double, double, double, double, uint32_t, uint32_t);
@@ -1136,10 +1137,11 @@ static id rseRenderSelection(CGImageRef source, CGRect crop, NSArray<RSEMark *> 
 }
 
 // Analysis and intermediate stitch canvases see only the protected selection.
-// Pin writeback needs independent pixels even when a plain crop has no marks.
+// Both pin paths keep the rendered pixels, so a plain crop without marks
+// must also get a private buffer, never a subimage retaining the desktop.
 static id rseFinalPixels(CGImageRef source, CGRect crop, NSArray<RSEMark *> *marks,
                          RSShape *shape, RSWatermark *watermark, RSFStyle finish, RSETool output) {
-    id pixels = output == RSEApplyPin && !shape ? rseComposite(source,crop,marks,watermark)
+    id pixels = (output == RSEApplyPin || output == RSEPin) && !shape ? rseComposite(source,crop,marks,watermark)
         : rseRenderSelection(source,crop,marks,shape,watermark);
     switch (output) {
         case RSECopy: case RSESave: case RSEQuickSave: case RSEPin: case RSEApplyPin:
@@ -1716,7 +1718,9 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 // Non-nil only until the first valid drag in the dedicated region action.
 @property(strong) RSERegionAction *regionAction;
 - (void)renderTool:(RSETool)tool quickOptions:(RSQOptions *)options directText:(BOOL)directText;
-@property(copy) RSEPinApply applyToPin;
+@property(copy) RSEDocumentApply applyToPin;
+@property(strong) RSEPinAccess *pinAccess;
+@property(copy) NSArray<RSEMark *> *openingPinMarks;
 - (void)invoke:(RSETool)tool;
 - (void)invoke:(RSETool)tool confirmed:(BOOL)confirmed;
 - (BOOL)matchesStitch:(RSEStitchBase *)base;
@@ -1874,6 +1878,7 @@ static BOOL rseCopyString(NSString *text) {
 }
 
 #import "macos_editor_find.h"
+#import "macos_editor_document.h"
 
 @implementation RSECanvas
 - (RSEMark *)picked { return self.picks.lastObject; }
@@ -1928,10 +1933,14 @@ static BOOL rseCopyString(NSString *text) {
     self.stitchJob.cancelled = YES;
     self.stitchJob = self.stitchBase = nil;
     owner.parked.applyToPin = nil;
+    owner.parked.pinAccess = nil;
+    owner.parked.openingPinMarks = nil;
     owner.parked.copiedMarks = nil;
     owner.parked = nil;
     self.copiedMarks = nil;
     self.applyToPin = nil;
+    self.pinAccess = nil;
+    self.openingPinMarks = nil;
     self.fillJob.cancelled = YES;
     self.fillJob = nil;
     self.smartPass.cancelled = YES;
@@ -2227,7 +2236,9 @@ static BOOL rseCopyString(NSString *text) {
           rseBarText(@"滚动截图 L（请先选择未标注的屏幕区域）",@"Scrolling capture L · First select a screen area with no annotations")],
         @[@"video", rseBarText(@"录屏",@"Record screen"),
           rseBarText(@"录制选区 G（请先选择未标注的屏幕区域）",@"Record selection G · First select a screen area with no annotations")],
-        @[@"pin", rseBarText(@"贴图",@"Pin"), rseBarText(@"贴到桌面 ⌘P",@"Pin to desktop ⌘P")],
+        @[@"pin", rseBarText(@"贴图",@"Pin"),
+          rseBarText(@"贴到桌面 ⌘P · 普通文字和线框可继续编辑。含打码时只贴合成图。",
+                     @"Pin to desktop ⌘P · Keep basic text and outlines editable. Redactions flatten the image.")],
         @[@"square.and.arrow.down", rseBarText(@"另存",@"Save As"),
           rseBarText(@"另存为 PNG 或 JPEG ⌘S",@"Save as PNG or JPEG ⌘S")],
         @[@"bolt.fill", rseBarText(@"快存",@"Quick Save"),
@@ -2626,7 +2637,10 @@ static BOOL rseCopyString(NSString *text) {
                 rseBarText(@"多边形",@"Polygon") :
                 rseBarText(@"自动拼接",@"Auto stitch"),s.outputWidth,s.outputHeight];
     }
-    if (self.applyToPin && valid && !draft && !self.picked && !rseFillTool(self.tool))
+    if (self.openingPinMarks.count && valid && !draft && !self.picked && self.tool == RSEEdit && !self.shape)
+        self.hint.stringValue = rseBarText(@"拖动标注    双击改文字    ⌘Z 撤销    ⌘↩ 应用到原贴图",
+            @"Drag marks    Double-click text to edit    ⌘Z Undo    ⌘↩ Apply to pin");
+    else if (self.applyToPin && valid && !draft && !self.picked && !rseFillTool(self.tool))
         self.hint.stringValue = [NSString stringWithFormat:rseBarText(@"%.0f × %.0f px    ⌘↩ 应用到原贴图    ⌘P 新贴图    ↩ 复制    Esc 取消",
             @"%.0f × %.0f px    ⌘↩ Apply to pin    ⌘P New pin    ↩ Copy    Esc Cancel"),
             self.shape ? (double)self.shape.info.outputWidth : NSWidth(self.selection),
@@ -3550,6 +3564,7 @@ static BOOL rseCopyString(NSString *text) {
             result.source = image;
             result.stitchBase = base;
             result.applyToPin = self.applyToPin;
+            result.pinAccess = self.pinAccess;
             // Carry the setting, not a baked-in frame. A later crop or reset
             // therefore never leaves an old border inside the stitched image.
             result.finishStyle = base.finishStyle;
@@ -4746,6 +4761,7 @@ static BOOL rseCopyString(NSString *text) {
     RSEFindPass *find = tool == RSERecognize && !directText ? [[RSEFindPass alloc] initWithCanvas:self] : nil;
     BOOL quick = tool == RSEQuickSave;
     BOOL apply = tool == RSEApplyPin;
+    BOOL pinOutput = apply || tool == RSEPin;
     self.saving = quick;
     self.rendering = YES;
     self.renderCancelled = NO;
@@ -4759,9 +4775,12 @@ static BOOL rseCopyString(NSString *text) {
     NSRect crop = self.selection;
     RSShape *shape = self.shape;
     id source = self.source;
-    NSArray *marks = [self.marks copy];
+    NSArray *marks = self.marks;
     RSWatermark *watermark = self.watermark;
     RSFStyle finish = self.finishStyle;
+    NSUInteger revision = self.editRevision;
+    BOOL sensitive = pinOutput && (rseSensitivePin(marks,shape,self.stitchBase != nil,apply,crop,self.full) ||
+        ((RSEWindow *)self.window).parked.hasResultEdits || (apply && (watermark || rsfEnabled(finish))));
     __weak RSECanvas *weak = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         @autoreleasepool {
@@ -4773,8 +4792,12 @@ static BOOL rseCopyString(NSString *text) {
             NSArray *table = nil;
             int tableStatus = 4;
             id pinPixels = nil;
+            RSEPinDocument *document = nil;
             @try {
-                id rendered = rseFinalPixels((__bridge CGImageRef)source,crop,marks,shape,watermark,finish,tool);
+                id rendered = pinOutput ?
+                    rsePinPixels((__bridge CGImageRef)source,crop,marks,shape,watermark,finish,tool,
+                                 sensitive,RSEPinDocumentLimit,&document) :
+                    rseFinalPixels((__bridge CGImageRef)source,crop,marks,shape,watermark,finish,tool);
                 if (tool == RSETable && rendered) {
                     NSMutableData *data = [NSMutableData data];
                     tableStatus = rseReadTable(rendered,(__bridge void *)data,rseTableCollect);
@@ -4786,7 +4809,7 @@ static BOOL rseCopyString(NSString *text) {
                 } else if (directText && rendered) text = rseRecognize(rendered,NO,NULL,NULL);
                 else if (analyze && rendered) text = rseRecognize(rendered,tool == RSECode,&paragraphPlan,NULL);
                 else if (rendered) png = rseEncode(rendered);
-                if (apply && png.length <= rseLimit) {
+                if (pinOutput && png.length <= rseLimit) {
                     png = [png copy];
                     pinPixels = rendered;
                 }
@@ -4795,6 +4818,13 @@ static BOOL rseCopyString(NSString *text) {
                 RSECanvas *canvas = weak;
                 if (!canvas || !rseWindow || canvas.window != rseWindow || rseWindow.contentView != canvas ||
                     ![canvas acceptRender]) return;
+                if (pinOutput && !rseCurrentPinRender(canvas,revision,source,crop,marks,shape,watermark,finish)) {
+                    canvas.saving = canvas.working = NO;
+                    [canvas refresh];
+                    canvas.hint.stringValue = rseBarText(@"画面已变化，请重新贴图。",
+                        @"The image changed. Try pinning it again.");
+                    return;
+                }
                 if (directText) {
                     canvas.saving = YES;
                     RSEPublish result = RSEPublishFailed;
@@ -4824,7 +4854,7 @@ static BOOL rseCopyString(NSString *text) {
                         @"Could not apply edits to the original pin. Select a smaller area or save a copy.");
                     @try {
                         if (canvas.applyToPin && pinPixels && png.length && png.length <= rseLimit)
-                            failure = canvas.applyToPin((__bridge CGImageRef)pinPixels,png);
+                            failure = canvas.applyToPin((__bridge CGImageRef)pinPixels,png,document,sensitive);
                     } @catch (NSException *error) {}
                     canvas.saving = canvas.working = NO;
                     if (!failure) { [canvas.window close]; return; }
@@ -4870,9 +4900,10 @@ static BOOL rseCopyString(NSString *text) {
                 }
                 if (tool == RSESave) { [canvas save:png]; return; }
                 if (tool == RSEPin) {
-                    if (rustshot_macos_pin_png(png.bytes, png.length) != 0) {
-                        canvas.hint.stringValue = rseBarText(@"无法创建贴图，请缩小选区或关闭其他贴图",
-                            @"Could not create a pin. Select a smaller area or close other pins.");
+                    if (!pinPixels || canvas.pinAccess.revoked ||
+                        rustshot_macos_pin_document((__bridge CGImageRef)pinPixels,png,document,sensitive) != 0) {
+                        canvas.hint.stringValue = rseBarText(@"无法创建贴图，画布已保留。请稍后重试、缩小选区或关闭其他贴图。",
+                            @"Could not create the pin. Edits kept. Retry, select a smaller area or close other pins.");
                         return;
                     }
                 } else if (rustshot_macos_copy_png(png.bytes, png.length, version) != 0) {
@@ -4908,7 +4939,7 @@ static BOOL rseCopyString(NSString *text) {
                 NSWindow *original = self.window;
                 self.working = self.scrolling = NO;
                 if (!original || original != rseWindow) return;
-                if (image && rsePresent(image,0,nil,nil) == 0) {
+                if (image && rsePresent(image,0,nil,nil,nil,nil) == 0) {
                     [original close];
                     return;
                 }
@@ -4937,6 +4968,11 @@ static BOOL rseCopyString(NSString *text) {
         return;
     }
     if (tool == RSEApplyPin && (!self.applyToPin || self.overlay)) return;
+    if ((tool == RSEPin || tool == RSEApplyPin) && self.pinAccess.revoked) {
+        self.hint.stringValue = rseBarText(@"原贴图已裁剪或进入隐私保护，不能再次贴出。请完成打码后重新打开。",
+            @"The original pin was cropped or protected. Finish redaction and reopen it before pinning.");
+        return;
+    }
     if (tool == RSECancel && self.resizeGrip) { [self finishDrag:NO]; return; }
     if (self.draft.tool == RSEPolyline) {
         if (tool == RSECancel) [self finishPolyline:NO];
@@ -5054,7 +5090,8 @@ static BOOL rseCopyString(NSString *text) {
         else [self startSmart];
         return;
     }
-    if (tool == RSEApplyPin && !self.stitchBase && !self.shape && !self.marks.count &&
+    if (tool == RSEApplyPin && !self.stitchBase && !self.shape &&
+        [self.marks isEqualToArray:self.openingPinMarks ?: @[]] &&
         !self.watermark && !rsfEnabled(self.finishStyle) && NSEqualRects(self.selection,self.full)) {
         self.hint.stringValue = rseBarText(@"尚未修改贴图，请先标注或调整选区",@"Annotate the pin or change the selection before applying.");
         return;
@@ -5477,7 +5514,8 @@ uint32_t rustshot_macos_pointer_display(void) {
         if (NSPointInRect(NSEvent.mouseLocation, screen.frame)) return rseID(screen);
     return rseID(NSScreen.mainScreen);
 }
-static int rsePresent(id source, uint32_t display, RSERegionAction *region, RSEPinApply apply) {
+static int rsePresent(id source, uint32_t display, RSERegionAction *region,
+                      RSEDocumentApply apply, RSEPinDocument *document, RSEPinAccess *access) {
     if (!source) return 1;
     NSScreen *screen = NSScreen.mainScreen;
     if (display) {
@@ -5515,9 +5553,11 @@ static int rsePresent(id source, uint32_t display, RSERegionAction *region, RSEP
     canvas.displayID = display;
     canvas.regionAction = region;
     canvas.applyToPin = apply;
+    canvas.pinAccess = access;
     canvas.source = source;
     canvas.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [canvas configure];
+    if (document && apply) rseResumePin(canvas,document);
     window.contentView = canvas;
     window.delegate = canvas;
     rseWindow = window;
@@ -5558,7 +5598,7 @@ static void rseLoad(NSData *bytes, NSURL *url, uint32_t display, RSERegionAction
             dispatch_async(dispatch_get_main_queue(), ^{
                 rseOpening = NO;
                 int status = 4;
-                @try { status = rsePresent(source, display, region,nil); } @catch (NSException *e) {}
+                @try { status = rsePresent(source, display, region,nil,nil,nil); } @catch (NSException *e) {}
                 if (status) {
                     NSAlert *alert = [NSAlert new];
                     alert.messageText = status == 2 ? rseBarText(@"显示器已变更，请重新截图",
@@ -5581,7 +5621,7 @@ int rustshot_macos_multiscreen(void) {
             rseOpening = NO;
             if (!image && !error) return;
             if (image) {
-                @try { if (rsePresent(image,0,nil,nil) == 0) return; } @catch (NSException *e) {}
+                @try { if (rsePresent(image,0,nil,nil,nil,nil) == 0) return; } @catch (NSException *e) {}
             }
             NSAlert *alert = [NSAlert new];
             alert.messageText = error ?: rseBarText(@"无法打开跨屏标注窗口。",@"Could not open the multi-display editor.");
@@ -5625,16 +5665,24 @@ int rustshot_macos_quick_region(const uint8_t *bytes, size_t length, uint32_t di
 int rustshot_macos_edit_image(const uint8_t *bytes, size_t length) {
     return rustshot_macos_editor(bytes,length,0);
 }
-int rustshot_macos_edit_pin(CGImageRef pixels, RSEPinApply apply) {
-    if (!NSThread.isMainThread || !pixels || !apply) return 4;
+int rustshot_macos_edit_document(CGImageRef pixels, RSEPinDocument *document,
+                                 RSEPinAccess *access, RSEDocumentApply apply) {
+    if (!NSThread.isMainThread || !pixels || !apply || access.revoked) return 4;
     if (rseOpening || rseWindow) return 3;
     rseOpening = YES;
     @try {
         // Reuse the displayed, orientation-corrected image. Do not reload a
         // pathname, duplicate its original PNG or inspect the pasteboard.
-        return rsePresent((__bridge id)pixels,0,nil,apply);
+        return rsePresent((__bridge id)pixels,0,nil,apply,document,access);
     } @catch (NSException *error) { return 4; }
     @finally { rseOpening = NO; }
+}
+int rustshot_macos_edit_pin(CGImageRef pixels, RSEPinApply apply) {
+    if (!apply) return 4;
+    return rustshot_macos_edit_document(pixels,nil,nil,
+        ^NSString *(CGImageRef image, NSData *png, RSEPinDocument *document, BOOL sensitive) {
+            return apply(image,png);
+        });
 }
 // Headless pin test. Exercise a cropped annotation and the same PNG encoder
 // without opening a panel or creating a live pin.
@@ -5938,7 +5986,11 @@ static int rseSmokeShapes(id source) {
         [canvas containsSelectedPoint:NSMakePoint(13,23)] || canvas.shape.info.outputWidth != 20)
         return 38;
     if ([canvas prepareSmart] || canvas.working) return 350;
-    id packed = rseRenderSelection((__bridge CGImageRef)source,canvas.selection,canvas.marks,canvas.shape,canvas.watermark);
+    RSEPinDocument *attachment = nil;
+    BOOL sensitive = rseSensitivePin(canvas.marks,canvas.shape,NO,NO,canvas.selection,canvas.full);
+    id packed = rsePinPixels((__bridge CGImageRef)source,canvas.selection,canvas.marks,canvas.shape,
+        canvas.watermark,(RSFStyle){0},RSEPin,sensitive,RSEPinDocumentLimit,&attachment);
+    if (attachment || !sensitive || !rseSensitivePin(@[],canvas.shape,NO,NO,canvas.selection,canvas.full)) return 750;
     if (!packed || !rseDecode(rseEncode(packed))) return 39;
     CGImageRef output = (__bridge CGImageRef)packed;
     if (CGImageGetWidth(output) != 20 || CGImageGetHeight(output) != 10) return 40;
@@ -7010,7 +7062,7 @@ static int rseSmokeWatermark(id source) {
 
     RSESaveProbe *view = [[RSESaveProbe alloc] initWithFrame:NSMakeRect(0,0,880,600)];
     view.source = source;
-    view.applyToPin = ^NSString *(CGImageRef image, NSData *png) { return nil; };
+    view.applyToPin = ^NSString *(CGImageRef image, NSData *png, RSEPinDocument *doc, BOOL sensitive) { return nil; };
     [view configure];
     [view commitWatermark:text];
     [view invoke:RSEApplyPin];
@@ -8544,7 +8596,7 @@ static int rseSmokeStitch(id source) {
     @try {
         RSEStitchProbe *v = [[RSEStitchProbe alloc] initWithFrame:window.contentView.bounds];
         v.source = source;
-        v.applyToPin = ^NSString *(CGImageRef image, NSData *bytes) { return @"fixture"; };
+        v.applyToPin = ^NSString *(CGImageRef image, NSData *bytes, RSEPinDocument *doc, BOOL sensitive) { return @"fixture"; };
         v.autoresizingMask = NSViewWidthSizable|NSViewHeightSizable;
         [v configure];
         window.contentView = v;
@@ -8661,12 +8713,159 @@ static int rseSmokeStitch(id source) {
     }
 }
 
+// Use real editor marks, a cropped image and the shared pin callback. Nothing
+// is ordered front, persisted to disk, or sent to a real pin or pasteboard.
+static int rseSmokePinDocument(void) {
+    CGContextRef c = rseBitmap(256,192);
+    if (!c) return 751;
+    CGRect crop = CGRectMake(64,48,128,96);
+    CGContextSetRGBFillColor(c,1,0,0,1);
+    CGContextFillRect(c,CGRectMake(0,0,256,192));
+    CGContextSetRGBFillColor(c,1,1,1,1);
+    CGContextFillRect(c,crop);
+    __attribute__((objc_precise_lifetime)) id source = CFBridgingRelease(CGBitmapContextCreateImage(c));
+    CGContextRelease(c);
+    if (!source) return 752;
+    RSECanvas *screen = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,820,580)];
+    screen.source = source;
+    [screen configure];
+    screen.selection = crop;
+    RSEMark *arrow = rseEffectFixture(RSEArrow,CGPointMake(81,70),CGPointMake(159,70));
+    arrow.arrowKind = RSEADouble;
+    arrow.bend = CGPointMake(0,-4);
+    arrow.offset = CGPointMake(2,1);
+    RSEMark *box = rseEffectFixture(RSEBox,CGPointMake(72,88),CGPointMake(96,116));
+    RSEMark *text = rseEffectFixture(RSEText,CGPointMake(108,88),CGPointMake(108,88));
+    text.fontSize = 16;
+    text.regular = YES;
+    text.label = @"Pin";
+    RSEMark *line = rseEffectFixture(RSELine,CGPointMake(72,134),CGPointMake(172,134));
+    [screen commit:arrow];
+    [screen commit:box];
+    [screen commit:text];
+    [screen commit:line];
+    RSEMark *removed = [text copy];
+    removed.label = @"Discarded";
+    [screen commit:removed];
+    [screen invoke:RSEUndo];
+    if (screen.undone.count != 1 || screen.marks.count != 4 ||
+        rseSensitivePin(screen.marks,nil,NO,NO,crop,screen.full)) return 753;
+    RSEPinDocument *doc = nil;
+    CGImageRef original = (__bridge CGImageRef)source;
+    RSFStyle plain = {0};
+    id flat = rsePinPixels(original,crop,screen.marks,nil,nil,plain,RSEPin,NO,RSEPinDocumentLimit,&doc);
+    if (!flat || !doc || doc.marks.count != 4 || doc.marks[2] == text ||
+        ![doc.marks[2].label isEqual:@"Pin"] || !doc.marks[2].regular || doc.marks[2].fontSize != 16 ||
+        doc.marks[0].arrowKind != RSEADouble || !CGPointEqualToPoint(doc.marks[0].bend,arrow.bend) ||
+        !CGPointEqualToPoint(doc.marks[0].start,CGPointMake(19,23))) return 754;
+    CGImageRef base = (__bridge CGImageRef)doc.basePixels;
+    if (!base || CGImageGetWidth(base) != 128 || CGImageGetHeight(base) != 96 ||
+        CGImageGetBytesPerRow(base) != 128*4 || doc.cost <= 128*96*4 || doc.cost > RSEPinDocumentLimit)
+        return 755;
+    NSData *contents = CFBridgingRelease(CGDataProviderCopyData(CGImageGetDataProvider(base)));
+    if (contents.length != 128*96*4) return 756;
+    const uint8_t *bytes = contents.bytes;
+    for (NSUInteger i=0; i<contents.length; ++i) if (bytes[i] != 255) return 757;
+    NSData *expected = rseFinishPixels(rseFinalPixels(original,crop,screen.marks,nil,nil,plain,RSECopy));
+    if (![expected isEqual:rseFinishPixels(flat)] || ![expected isEqual:rseFinishPixels(rseDecode(rseEncode(flat)))])
+        return 758;
+    RSEPinDocument *drop = nil;
+    id fallback = rsePinPixels(original,crop,screen.marks,nil,nil,plain,RSEPin,NO,doc.cost-1,&drop);
+    if (drop || ![expected isEqual:rseFinishPixels(fallback)]) return 759;
+    __block RSEPinDocument *saved = nil;
+    __block NSData *savedPNG = nil;
+    RSESaveProbe *v = [[RSESaveProbe alloc] initWithFrame:screen.frame];
+    v.applyToPin = ^NSString *(CGImageRef image, NSData *png, RSEPinDocument *document, BOOL sensitive) {
+        if (!image || !png.length || sensitive) return @"bad";
+        saved = document;
+        savedPNG = png;
+        return nil;
+    };
+    v.source = flat;
+    [v configure];
+    if (!rseResumePin(v,doc) || rseResumePin(v,doc) || v.tool != RSEEdit || v.marks.count != 4 ||
+        v.history.count != 4 || v.undone.count || v.marks[1] == doc.marks[1] ||
+        !CGRectEqualToRect(v.full,CGRectMake(0,0,128,96))) return 760;
+    [v invoke:RSEApplyPin];
+    if (v.emissions || !rseCurrentPinRender(v,v.editRevision,v.source,v.full,v.marks,nil,nil,plain)) return 761;
+    NSUInteger start = v.editRevision;
+    NSArray *initial = v.marks;
+    [v invoke:RSEUndo];
+    if (v.marks.count != 3 || v.undone.count != 1) return 762;
+    [v invoke:RSERedo];
+    if (rseCurrentPinRender(v,start,v.source,v.full,initial,nil,nil,plain) ||
+        ![expected isEqual:rseFinishPixels(rseComposite(base,v.full,v.marks,nil))]) return 763;
+    [v pickAt:CGPointMake(48,86) doubleClick:NO];
+    [v finishDrag:YES];
+    if (v.picked.tool != RSELine || ![v editKey:125 shift:NO] || v.picked.offset.y != 1) return 764;
+    RSEMark *replacement = [v.marks[2] copy];
+    replacement.label = @"Edit";
+    [v change:v.marks[2] to:replacement];
+    [v invoke:RSEApplyPin];
+    id changed = rsePinPixels(base,v.full,v.marks,nil,nil,plain,RSEApplyPin,NO,RSEPinDocumentLimit,&drop);
+    if (v.emissions != 1 || v.command != RSEApplyPin || !changed ||
+        v.applyToPin((__bridge CGImageRef)changed,rseEncode(changed),drop,NO) ||
+        ![saved.marks[2].label isEqual:@"Edit"] || saved.marks.lastObject.start.y != 87 ||
+        ![doc.marks[2].label isEqual:@"Pin"] || [expected isEqual:rseFinishPixels(changed)]) return 765;
+    v.picks = v.marks;
+    [v editKey:51 shift:NO];
+    [v invoke:RSEApplyPin];
+    if (v.emissions != 2 || v.marks.count || v.command != RSEApplyPin) return 766;
+    id clean = rsePinPixels(base,v.full,v.marks,nil,nil,plain,RSEApplyPin,NO,RSEPinDocumentLimit,&drop);
+    if (drop || !clean || v.applyToPin((__bridge CGImageRef)clean,rseEncode(clean),drop,NO) ||
+        saved || ![contents isEqual:rseFinishPixels(rseDecode(savedPNG))]) return 767;
+    [v invoke:RSEUndo];
+    if (v.marks.count != 4 || ![v.marks[2].label isEqual:@"Edit"]) return 768;
+
+    RSEMark *cover = rseEffectFixture(RSECover,CGPointMake(70,60),CGPointMake(115,100));
+    NSArray *maskedMarks = [screen.marks arrayByAddingObject:cover];
+    if (!rseSensitivePin(maskedMarks,nil,NO,NO,crop,screen.full) ||
+        !rseSensitivePin(screen.marks,nil,NO,YES,crop,screen.full) ||
+        !rseSensitivePin(screen.marks,nil,YES,NO,crop,screen.full)) return 769;
+    id masked = rsePinPixels(original,crop,maskedMarks,nil,nil,plain,RSEPin,YES,RSEPinDocumentLimit,&drop);
+    if (!masked || drop || !rseEffectPixel(rseFinishPixels(masked),14,15,0,0,0)) return 770;
+    for (NSNumber *tool in @[@(RSEMosaic),@(RSEMosaicBrush),@(RSEBlur),@(RSEBlurBrush),@(RSELocalFill),@(RSEFillBrush)]) {
+        RSEMark *m = [cover copy];
+        m.tool = tool.integerValue;
+        if (!rseSensitivePin(@[m],nil,NO,NO,crop,screen.full) ||
+            rseBuildPinDocument(original,crop,@[text,m],RSEPinDocumentLimit)) return 771;
+    }
+    RSEMark *partial = [text copy];
+    partial.start = CGPointMake(62,86);
+    RSEMark *opaque = [box copy];
+    opaque.filled = YES;
+    if (rseBuildPinDocument(original,crop,@[line,partial],RSEPinDocumentLimit) ||
+        rseBuildPinDocument(original,crop,@[line,opaque],RSEPinDocumentLimit) ||
+        !rseSensitivePin(@[opaque],nil,NO,NO,crop,screen.full)) return 772;
+    // Even a bare region pin is passed as a CGImage now. Its provider
+    // must not share the larger, red-bordered frame it was cropped from.
+    __attribute__((objc_precise_lifetime)) id bare =
+        rsePinPixels(original,crop,@[],nil,nil,plain,RSEPin,NO,RSEPinDocumentLimit,&drop);
+    CGImageRef bareImage = (__bridge CGImageRef)bare;
+    if (!bareImage || drop || CGImageGetWidth(bareImage) != 128 || CGImageGetHeight(bareImage) != 96 ||
+        CGImageGetBytesPerRow(bareImage) != 128*4 ||
+        CGImageGetDataProvider(bareImage) == CGImageGetDataProvider(original)) return 773;
+    NSData *bareData = CFBridgingRelease(CGDataProviderCopyData(CGImageGetDataProvider(bareImage)));
+    if (![bareData isEqual:contents]) return 774;
+    // If the underlying pin becomes private after the editor opened,
+    // neither a fresh pin nor a late writeback may escape this session.
+    NSUInteger emissions = v.emissions;
+    v.pinAccess = [RSEPinAccess new];
+    v.pinAccess.revoked = YES;
+    [v invoke:RSEPin];
+    [v invoke:RSEApplyPin];
+    if (v.emissions != emissions || rseCurrentPinRender(v,v.editRevision,v.source,v.selection,v.marks,nil,nil,plain))
+        return 775;
+    puts("Editable screenshot pins preserved annotations, crop boundaries and undo.");
+    return 0;
+}
+
 static BOOL rseSmokeApplyPin(id source) {
     RSESaveProbe *canvas = [[RSESaveProbe alloc] initWithFrame:NSMakeRect(0,0,880,600)];
     canvas.source = source;
     [canvas invoke:RSEApplyPin];
     if (canvas.command != RSESelect) return NO;
-    canvas.applyToPin = ^NSString *(CGImageRef image, NSData *png) { return nil; };
+    canvas.applyToPin = ^NSString *(CGImageRef image, NSData *png, RSEPinDocument *doc, BOOL sensitive) { return nil; };
     [canvas configure];
     NSButton *apply = nil;
     for (NSButton *button in canvas.bar.subviews) if (button.tag == RSEApplyPin) apply = button;
@@ -8710,6 +8909,8 @@ int rustshot_macos_canvas_smoke(void) {
             id source = CFBridgingRelease(CGBitmapContextCreateImage(ctx));
             CGContextRelease(ctx);
             if (!rseSmokeApplyPin(source)) return 31;
+            int pinDocument = rseSmokePinDocument();
+            if (pinDocument) return pinDocument;
             int directRegions = rseSmokeDirectRegions(source);
             if (directRegions) return directRegions;
             int lasso = rseSmokeLasso(source);

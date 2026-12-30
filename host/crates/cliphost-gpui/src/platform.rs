@@ -2279,11 +2279,17 @@ pub fn begin_host_move(
     _: &HostState,
     _: &'static str,
 ) -> Result<(), String> {
-    window.start_window_move();
-    Ok(())
+    begin_owned_move(window)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn begin_owned_move(window: &gpui::Window) -> Result<(), String> {
+    // GPUI's platform default is a no-op on the Mac. AppKit verifies the
+    // mouse-down belongs to this key window before starting the gesture.
+    macos_retained_window(window, 2)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn begin_owned_move(window: &gpui::Window) -> Result<(), String> {
     window.start_window_move();
     Ok(())

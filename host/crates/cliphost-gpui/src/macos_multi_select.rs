@@ -7,11 +7,16 @@ use crate::view::{
     ActionNotice,
 };
 use cliphost_core::{
-    host::{HostState, MacHistoryOrder, MacListPaste},
+    host::{HostState, MacHistoryOrder, MacHistoryShortcut, MacListPaste},
     i18n::tr,
 };
 use gpui::{prelude::*, App, Context, Window};
 use std::rc::Rc;
+
+enum Batch {
+    ByTime(MacHistoryOrder),
+    Text(MacHistoryShortcut),
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Binding {
@@ -26,13 +31,20 @@ pub(super) struct Binding {
 
 impl Binding {
     pub(super) fn output(&self) -> Output {
-        if self.mode.is_none() || !(2..=50).contains(&self.ids.len()) {
+        if !self.mode.is_some_and(|mode| mode.permits(false)) || !(2..=50).contains(&self.ids.len())
+        {
             Output::ClearOnly
         } else if self.target.is_some() {
             Output::Paste
         } else {
             Output::Copy
         }
+    }
+
+    fn allows_text(&self, target: Option<&Destination>) -> bool {
+        (2..=50).contains(&self.ids.len())
+            && matches!(self.mode, Some(Mode::Mixed { .. }))
+            && target.is_none_or(|requested| self.target.as_ref() == Some(requested))
     }
 
     fn order(&self, action: MultiAction) -> Option<MacHistoryOrder> {
@@ -110,11 +122,70 @@ impl ClipboardPreview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some(order), Some(mode), Some(host)) =
-            (shown.order(action), shown.mode, self.model.host())
-        else {
+        let Some(order) = shown.order(action) else {
             return;
         };
+        self.mac_run_batch(
+            Batch::ByTime(order),
+            shown.target.clone(),
+            shown,
+            window,
+            cx,
+        );
+    }
+
+    pub(in crate::view) fn mac_history_text_output(
+        &mut self,
+        target: Option<Destination>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(shown) = self
+            .mac_multi_binding(None, window, cx)
+            .filter(|binding| binding.allows_text(target.as_ref()))
+        else {
+            self.show_notice(
+                tr(
+                    "列表或回贴目标不可用，请重新选择。",
+                    "History or the paste destination is unavailable. Select the items again.",
+                )
+                .into(),
+                cx,
+            );
+            return;
+        };
+        let Some(page) = self
+            .history_shortcut_stamp
+            .clone()
+            .filter(|stamp| self.model.host().is_some_and(|host| stamp.current(&host)))
+        else {
+            self.refresh_with_delay(std::time::Duration::ZERO, cx);
+            self.show_notice(
+                tr(
+                    "历史已变化，请重新选择。",
+                    "History changed. Select the items again.",
+                )
+                .into(),
+                cx,
+            );
+            return;
+        };
+        self.cancel_native_hover();
+        self.mac_run_batch(Batch::Text(page), target, Rc::new(shown), window, cx);
+    }
+
+    fn mac_run_batch(
+        &mut self,
+        batch: Batch,
+        target: Option<Destination>,
+        shown: Rc<Binding>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(mode), Some(host)) = (shown.mode, self.model.host()) else {
+            return;
+        };
+        let plain = matches!(batch, Batch::Text(_));
         let Some(version) = HostState::macos_quick_version() else {
             self.show_notice(
                 tr("剪贴板暂不可用。", "The clipboard is unavailable.").into(),
@@ -135,12 +206,19 @@ impl ClipboardPreview {
         let worker = host.clone();
         let ids = shown.ids.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let result =
-                cx.background_executor()
-                    .spawn(async move {
-                        worker.macos_prepare_history_batch(&ids, order, version, &ticket)
-                    })
-                    .await;
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match batch {
+                        Batch::ByTime(order) => {
+                            worker.macos_prepare_history_batch(&ids, order, version, &ticket)
+                        }
+                        Batch::Text(page) => {
+                            worker.macos_prepare_history_text(&ids, page, version, &ticket)
+                        }
+                    }
+                })
+                .await;
             // Disk reads and image decoding can outlive a selection, even
             // when the underlying history page itself hasn't been replaced.
             let copy = this.update_in(cx, |view, window, cx| {
@@ -156,7 +234,9 @@ impl ClipboardPreview {
                         return None;
                     }
                 };
-                let Some(target) = shown.target.clone() else {
+                // The explicit Copy command stays copy-only even if a return
+                // target was available when the menu opened.
+                let Some(target) = target else {
                     return Some(prepared);
                 };
                 let selection = Selection {
@@ -165,7 +245,7 @@ impl ClipboardPreview {
                     mode,
                 };
                 if let Err(error) =
-                    selection.paste_with_batch(host.clone(), target, false, Some(prepared), cx)
+                    selection.paste_with_batch(host.clone(), target, plain, Some(prepared), cx)
                 {
                     view.error = Some(error);
                 }
@@ -210,6 +290,25 @@ mod tests {
             mode: Some(Mode::WithPlainText),
             target: None,
         }
+    }
+
+    #[test]
+    fn macos_history_text_multi_selection_requires_the_original_return_target() {
+        let mut shown = sample();
+        let target = Destination::test_destination(14);
+        assert!(!shown.allows_text(None));
+        shown.mode = Some(Mode::Mixed { original: false });
+        assert_eq!(shown.output(), Output::ClearOnly);
+        assert!(shown.allows_text(None));
+        assert!(!shown.allows_text(Some(&target)));
+        shown.target = Some(target.clone());
+        assert!(shown.allows_text(Some(&target)));
+        assert!(shown.allows_text(None));
+        assert!(!shown.allows_text(Some(&Destination::test_destination(15))));
+        shown.mode = Some(Mode::Mixed { original: true });
+        assert_eq!(shown.output(), Output::Paste);
+        shown.ids.pop();
+        assert!(!shown.allows_text(Some(&target)));
     }
 
     #[test]

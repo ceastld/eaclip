@@ -13,6 +13,9 @@ mod native_fixture;
 #[path = "macos_clipboard_write.rs"]
 mod macos;
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MAX_LIST_TEXT_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Format {
     Standard(u32),
@@ -379,7 +382,10 @@ impl Drop for ClipboardMemory {
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{prepare_gif_file, prepare_gif_snapshot, prepare_hover_snapshot};
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{pasteboard_version, prepare_managed_image, prepare_pinned_records, prepare_reviewed_text};
+pub(crate) use macos::{
+    pasteboard_version, prepare_history_text, prepare_managed_image, prepare_pinned_records,
+    prepare_reviewed_text,
+};
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use macos::private_search_record;
 

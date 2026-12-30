@@ -2,6 +2,7 @@
 //! returning to the original app. It never resolves a new receiver or retries.
 use super::macos_text_actions::MacTextPreview;
 use super::*;
+use crate::clipboard_payload::MAX_LIST_TEXT_BYTES;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MacHistoryOrder {
@@ -92,6 +93,53 @@ fn validate_item(item: &ClipRecord, plain: bool) -> Result<(), String> {
     }
 }
 
+// An explicit mixed-selection command takes only visible bodies. Never use
+// file/image descriptions, link titles, source URLs or a rich payload as text.
+fn mixed_history_text(rows: &[ClipRecord]) -> Result<String, String> {
+    let mut text = String::new();
+    let mut skipped_media = false;
+    for item in rows {
+        match item.kind {
+            ClipKind::FileClipItem | ClipKind::ImageClipItem => {
+                skipped_media = true;
+                continue;
+            }
+            kind if kind.is_text_like() => {}
+            _ => return Err(unsupported()),
+        }
+        let projected;
+        let body: &str = match item.body_text.as_deref().filter(|s| !s.is_empty()) {
+            Some(body) => body,
+            None if matches!(item.kind, ClipKind::HtmlClipItem | ClipKind::QQRichTextItem) => {
+                projected = item
+                    .html_data
+                    .as_deref()
+                    .and_then(crate::clipboard::macos_rich::html_text)
+                    .ok_or_else(unsupported)?;
+                &projected
+            }
+            None => return Err(unsupported()),
+        };
+        if body.is_empty() || body.contains('\0') {
+            return Err(unsupported());
+        }
+        let separator = if text.is_empty() { "" } else { "\r\n" };
+        if text.len() + separator.len() + body.len() > MAX_LIST_TEXT_BYTES {
+            return Err(tr(
+                "所选文字过大，请分批操作。",
+                "Too much text. Select fewer entries.",
+            )
+            .into());
+        }
+        text.push_str(separator);
+        text.push_str(body);
+    }
+    if !skipped_media || text.is_empty() {
+        return Err(unsupported());
+    }
+    Ok(text)
+}
+
 fn output_idle(inner: &HostInner) -> bool {
     #[cfg(target_os = "macos")]
     if inner.macos_fifo.armed() || inner.macos_quick.strong_count() != 0 {
@@ -113,6 +161,8 @@ enum Origin {
     List {
         _presentation: NativeRevealRequest,
         ticket: NativeClipboardActionRequest,
+        // Only the explicit text projection of a mixed history selection.
+        mixed_page: Option<MacHistoryShortcut>,
     },
     #[cfg(target_os = "macos")]
     Search {
@@ -242,8 +292,33 @@ impl Selection {
         let origin = Origin::List {
             _presentation: hold,
             ticket: ticket.clone(),
+            mixed_page: None,
         };
         Self::capture_origin(host, ids, favorite, plain, origin, deadline)
+    }
+
+    fn capture_history_text(
+        host: &HostState,
+        ids: &[String],
+        shown: MacHistoryShortcut,
+        ticket: &NativeClipboardActionRequest,
+        deadline: Instant,
+    ) -> Result<(Self, String), String> {
+        validate_batch(ids, false)?;
+        let origin = Origin::List {
+            _presentation: host.hold_native_reveal(ticket.clone(), None)?,
+            ticket: ticket.clone(),
+            mixed_page: Some(shown),
+        };
+        let (selection, rows) = Self::capture_origin(host, ids, false, true, origin, deadline)?;
+        Ok((selection, mixed_history_text(&rows)?))
+    }
+
+    fn mixed_page(&self) -> Option<&MacHistoryShortcut> {
+        match &self.origin {
+            Origin::List { mixed_page, .. } => mixed_page.as_ref(),
+            _ => None,
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -303,6 +378,7 @@ impl Selection {
 
     fn valid(&self, host: &HostState, inner: &HostInner) -> bool {
         if Instant::now() >= self.deadline
+            || !Arc::ptr_eq(&self.store, &inner.store)
             || inner.macos_list_generation != self.generation
             || inner.fifo_generation != self.fifo_generation
             || inner.qp.cancel_generation != self.cancel_generation
@@ -369,6 +445,11 @@ impl Selection {
         let mut bytes = 0usize;
         let db = self.store.lock();
         let before = db.change_stamp().map_err(|_| retired())?;
+        if let Some(page) = self.mixed_page() {
+            if !page.store.ptr_eq(&Arc::downgrade(&self.store)) || before != page.changes {
+                return Err(retired());
+            }
+        }
         for id in &self.ids {
             if Instant::now() >= self.deadline {
                 return Err(retired());
@@ -399,7 +480,10 @@ impl Selection {
             if item.id != *id {
                 return Err(retired());
             }
-            validate_item(&item, self.plain)?;
+            // Hash even skipped media and validate its row, without resolving
+            // paths or acquiring file handles. Only a page-bound request can
+            // project mixed content. Ordinary plain paste remains text-only.
+            validate_item(&item, self.plain && self.mixed_page().is_none())?;
             bytes += [
                 &item.title,
                 &item.body_text,
@@ -410,7 +494,7 @@ impl Selection {
             .flatten()
             .map(String::len)
             .sum::<usize>();
-            if bytes > 16 * 1024 * 1024 {
+            if bytes > MAX_LIST_TEXT_BYTES {
                 return Err(tr(
                     "所选文字过大，请分批粘贴。",
                     "Too much text. Paste a smaller selection.",
@@ -594,10 +678,42 @@ mod native {
                 && version == self.version
         }
 
+        pub fn matches_history_text(&self, ids: &[String], version: i64) -> bool {
+            self.selection.mixed_page().is_some()
+                && !self.selection.favorite
+                && self.selection.plain
+                && ids.len() >= 2
+                && ids == self.selection.ids
+                && version == self.version
+        }
+
+        // A file may be offline, missing or unrelated to this device. There
+        // is deliberately no Pin::collect or image decoding in this path.
+        pub(super) fn prepare_history_text(
+            host: &HostState,
+            ids: &[String],
+            shown: MacHistoryShortcut,
+            ticket: &NativeClipboardActionRequest,
+        ) -> Result<Self, String> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let (selection, text) =
+                Selection::capture_history_text(host, ids, shown, ticket, deadline)?;
+            let (payload, version) = crate::clipboard_payload::prepare_history_text(&text)?;
+            selection.verify(host)?;
+            Ok(Self {
+                selection,
+                pins: Vec::new(),
+                payload,
+                version,
+            })
+        }
+
         // Copy-only has no destination, simulated keystroke or usage update.
         // Perform the same final guards even when history capture is paused.
         pub(super) fn copy_history(self, host: &HostState) -> Result<(), String> {
-            if !self.matches_history(&self.selection.ids, self.version) {
+            if !self.matches_history(&self.selection.ids, self.version)
+                && !self.matches_history_text(&self.selection.ids, self.version)
+            {
                 return Err(retired());
             }
             let Self {
@@ -796,6 +912,24 @@ mod native {
             ticket: &NativeClipboardActionRequest,
         ) -> Result<MacListPaste, String> {
             self.prepare_macos_list_output(ids, false, false, Some(order), version, ticket)
+        }
+
+        pub fn macos_prepare_history_text(
+            &self,
+            ids: &[String],
+            shown: MacHistoryShortcut,
+            version: i64,
+            ticket: &NativeClipboardActionRequest,
+        ) -> Result<MacListPaste, String> {
+            self.require_external_effects("prepare history text")?;
+            if version < 0 || pasteboard_version() != Some(version) {
+                return Err(retired());
+            }
+            let prepared = MacListPaste::prepare_history_text(self, ids, shown, ticket)?;
+            if prepared.version != version || pasteboard_version() != Some(version) {
+                return Err(retired());
+            }
+            Ok(prepared)
         }
 
         pub fn macos_commit_history_copy(&self, prepared: MacListPaste) -> Result<(), String> {

@@ -3389,6 +3389,11 @@ impl NativeFavoritesView {
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if !self.host.native_clipboard_list_presented() {
+            cx.stop_propagation();
+            return;
+        }
         if event.keystroke.key == "escape" && self.drag_ui.active() {
             favorite_drag::cancel_active(window, cx);
             self.cancel_content_drag(cx);

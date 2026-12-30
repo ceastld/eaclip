@@ -14,6 +14,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_pin_direct.h");
         println!("cargo:rerun-if-changed=src/macos_pin_find.h");
         println!("cargo:rerun-if-changed=src/macos_pin_manager.h");
+        println!("cargo:rerun-if-changed=src/macos_pin_document.h");
         println!("cargo:rerun-if-changed=src/macos_pin_scan.h");
         println!("cargo:rerun-if-changed=src/macos_pin_session.h");
         println!("cargo:rerun-if-changed=src/macos_pin_resume.h");
@@ -25,6 +26,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_editor_colour.h");
         println!("cargo:rerun-if-changed=src/macos_editor_finish.h");
         println!("cargo:rerun-if-changed=src/macos_editor_find.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_document.h");
         println!("cargo:rerun-if-changed=src/macos_editor_resize.h");
         println!("cargo:rerun-if-changed=src/macos_editor_smart.h");
         println!("cargo:rerun-if-changed=src/macos_editor_eraser.h");

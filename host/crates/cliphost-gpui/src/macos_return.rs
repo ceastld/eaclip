@@ -540,6 +540,7 @@ mod native {
             || prepared.as_ref().is_some_and(|batch| {
                 let matches = if plain {
                     batch.matches_text_result(&ids, favorite, s.version)
+                        || (!favorite && batch.matches_history_text(&ids, s.version))
                 } else {
                     !favorite && batch.matches_history(&ids, s.version)
                 };

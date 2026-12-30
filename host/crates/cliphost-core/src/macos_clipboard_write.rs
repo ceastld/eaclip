@@ -150,7 +150,17 @@ pub(super) fn prepare_text(text: &str) -> Result<PreparedClipboard, String> {
 /// A reviewed result is already final, including spacing and line endings.
 /// Only this one plain representation belongs on the board.
 pub(crate) fn prepare_reviewed_text(text: &str) -> Result<(PreparedClipboard, i64), String> {
-    if text.is_empty() || text.contains('\0') || text.len() > crate::text_actions::macos::LIMIT {
+    prepare_exact_text(text, crate::text_actions::macos::LIMIT)
+}
+
+/// The list worker has already bounded and joined all visible text. Do not
+/// apply single-record formatting even if just one text body survived.
+pub(crate) fn prepare_history_text(text: &str) -> Result<(PreparedClipboard, i64), String> {
+    prepare_exact_text(text, super::MAX_LIST_TEXT_BYTES)
+}
+
+fn prepare_exact_text(text: &str, limit: usize) -> Result<(PreparedClipboard, i64), String> {
+    if text.is_empty() || text.len() > limit || text.contains('\0') {
         return Err(UNSUPPORTED.get().into());
     }
     #[cfg(not(test))]
@@ -658,6 +668,25 @@ mod tests {
         expect(&prepared, 0, RTF, b"");
         assert!(prepare_reviewed_text("").is_err());
         assert!(prepare_reviewed_text("x\0y").is_err());
+    }
+
+    #[test]
+    fn macos_history_text_private_board_writes_only_plain_unchanged_text() {
+        let body = " 甲\r\n乙\n <>&🦀  ";
+        let (payload, version) = prepare_history_text(body).unwrap();
+        let prepared = payload.macos.unwrap();
+        assert_eq!(prepared.items.len(), 1);
+        assert_eq!(prepared.items[0].len(), 1);
+        prepared.write_queue(version, || Ok(())).unwrap();
+        expect(&prepared, 0, TEXT, body.as_bytes());
+        for kind in [HTML, RTF, FILE, PNG, GIF] {
+            expect(&prepared, 0, kind, &[]);
+        }
+        assert!(prepare_history_text("").is_err());
+        assert!(prepare_history_text("a\0b").is_err());
+        let long = "z".repeat(crate::text_actions::macos::LIMIT + 1);
+        assert!(prepare_reviewed_text(&long).is_err());
+        assert!(prepare_history_text(&long).is_ok());
     }
 
     #[test]

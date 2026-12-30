@@ -147,6 +147,222 @@ fn macos_list_paste_admits_only_complete_copyable_batches() {
 }
 
 #[test]
+fn macos_history_text_projection_uses_only_bodies_in_selection_order() {
+    let first = ClipRecord::new_text("  甲\nA<&> ", "fixture");
+    let mut second = ClipRecord::new_text("乙", "fixture");
+    second.kind = ClipKind::HtmlClipItem;
+    second.html_data = Some(r#"<a href="https://invalid/">hidden</a>"#.into());
+    let mut image = ClipRecord::new_text("/private/photo.png", "fixture");
+    image.kind = ClipKind::ImageClipItem;
+    image.image_path = image.body_text.clone();
+    let mut file = ClipRecord::new_text("not a body", "fixture");
+    file.kind = ClipKind::FileClipItem;
+    file.file_paths = vec!["/private/private.txt".into()];
+    let mut link = ClipRecord::new_text("https://example.invalid/", "fixture");
+    link.kind = ClipKind::LinkClipItem;
+    link.title = Some("/private/not-body".into());
+    let mut legacy = ClipRecord::new_text("", "fixture");
+    legacy.kind = ClipKind::QQRichTextItem;
+    legacy.html_data = Some(r#"<b>丙</b>"#.into());
+    let rows = [
+        first.clone(),
+        image.clone(),
+        second,
+        file.clone(),
+        legacy,
+        link,
+        ClipRecord::new_text("乙", "fixture"),
+    ];
+    assert_eq!(
+        mixed_history_text(&rows).unwrap(),
+        "  甲\nA<&> \r\n乙\r\n丙\r\nhttps://example.invalid/\r\n乙"
+    );
+    let mut reverse = rows;
+    reverse.reverse();
+    assert_eq!(
+        mixed_history_text(&reverse).unwrap(),
+        "乙\r\nhttps://example.invalid/\r\n丙\r\n乙\r\n  甲\nA<&> "
+    );
+    assert_eq!(
+        mixed_history_text(&[file.clone(), first.clone()]).unwrap(),
+        "  甲\nA<&> "
+    );
+    assert!(mixed_history_text(&[file.clone(), image]).is_err());
+    assert!(mixed_history_text(&[first.clone()]).is_err());
+    for text in ["", "\0", "a\0b"] {
+        assert!(
+            mixed_history_text(&[file.clone(), ClipRecord::new_text(text, "fixture")]).is_err()
+        );
+    }
+    let mut action = first;
+    action.kind = ClipKind::ActionClipItem;
+    assert!(mixed_history_text(&[file, action]).is_err());
+}
+
+#[test]
+fn macos_history_text_budget_includes_the_join_separator() {
+    let mut file = ClipRecord::new_text("ignored", "fixture");
+    file.kind = ClipKind::FileClipItem;
+    let mut large = ClipRecord::new_text("", "fixture");
+    large.body_text = Some("x".repeat(MAX_LIST_TEXT_BYTES - 3));
+    let mut rows = [large, file, ClipRecord::new_text("z", "fixture")];
+    assert_eq!(
+        mixed_history_text(&rows).unwrap().len(),
+        MAX_LIST_TEXT_BYTES
+    );
+    rows[2].body_text = Some("yz".into());
+    assert!(mixed_history_text(&rows).is_err());
+}
+
+fn mixed_history_fixture(host: &HostState) -> [String; 4] {
+    // No fixture file or image exists. Reading either path would fail.
+    let mut image = ClipRecord::new_text("image note", "fixture");
+    image.kind = ClipKind::ImageClipItem;
+    image.image_path = Some("/nonexistent/missing.png".into());
+    let mut file = ClipRecord::new_text("file note", "fixture");
+    file.kind = ClipKind::FileClipItem;
+    file.file_paths = (0..51)
+        .map(|i| format!("/nonexistent/missing-{i}.txt"))
+        .collect();
+    let rows = [
+        ClipRecord::new_text("甲", "test"),
+        image,
+        ClipRecord::new_text("乙", "test"),
+        file,
+    ];
+    host.store().lock().insert_clips(&rows).unwrap();
+    rows.each_ref().map(|row| row.id.clone())
+}
+
+#[test]
+fn macos_history_text_retires_changed_hidden_missing_or_reordered_records() {
+    let (_root, host) = fixture();
+    let (_other_root, other) = fixture();
+    let mut ids = mixed_history_fixture(&host);
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    let read = |ids: &[String], page| {
+        Selection::capture_history_text(
+            &host,
+            ids,
+            page,
+            &ticket,
+            Instant::now() + Duration::from_secs(10),
+        )
+    };
+    let stamp = || host.macos_history_page(|| ()).1.unwrap();
+    let shown = stamp();
+    assert!(read(&ids, other.macos_history_page(|| ()).1.unwrap()).is_err());
+    assert!(read(&[ids[0].clone(), "missing".into()], shown.clone()).is_err());
+    assert!(read(
+        &[ids[0].clone(), ids[1].clone(), ids[0].clone()],
+        shown.clone()
+    )
+    .is_err());
+    assert!(read(&[ids[0].clone(), ids[2].clone()], shown.clone()).is_err());
+    assert!(read(&[ids[1].clone(), ids[3].clone()], shown.clone()).is_err());
+    assert!(capture(&host, &ids, false, true).is_err());
+    let (before, body) = read(&ids, shown.clone()).unwrap();
+    assert_eq!(body, "甲\r\n乙");
+    ids.reverse();
+    let (mut selection, body) = read(&ids, shown.clone()).unwrap();
+    assert_eq!(body, "乙\r\n甲");
+    assert_ne!(before.revision, selection.revision);
+    assert!(!before.current(&host));
+    assert_eq!(selection.ids, ids);
+    assert!(selection.plain && selection.opts.plain_text);
+    selection.ids.swap(0, 2);
+    assert!(selection.verify(&host).is_err());
+    selection.ids.swap(0, 2);
+    selection.verify(&host).unwrap();
+    for id in &ids {
+        let (visible, _) = read(&ids, shown.clone()).unwrap();
+        host.inner.lock().deferred_hidden.lock().insert(id.clone());
+        assert!(visible.verify(&host).is_err());
+        assert!(read(&ids, shown.clone()).is_err());
+        host.inner.lock().deferred_hidden.lock().remove(id);
+    }
+    for id in &ids {
+        let page = stamp();
+        let (live, _) = read(&ids, page.clone()).unwrap();
+        let mut item = host.store().lock().get_clip(id).unwrap();
+        item.title = Some("changed under same id".into());
+        host.store().lock().save_clip(&item).unwrap();
+        assert!(live.verify(&host).is_err());
+        assert!(read(&ids, page).is_err());
+    }
+    host.retire_native_clipboard_list_input();
+    assert!(read(&ids, stamp()).is_err());
+    drop((before, selection));
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_history_text_private_copy_and_paste_recheck_skipped_media_and_board() {
+    use std::cell::Cell;
+    let (_root, host) = fixture();
+    let ids = mixed_history_fixture(&host);
+    host.inner.lock().config.paste_with_new_line = true;
+    host.inner.lock().config.standard_paste = true;
+    host.inner.lock().config.plain_text_paste_by_default = true;
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    let page = || host.macos_history_page(|| ()).1.unwrap();
+    assert!(host
+        .macos_prepare_history_text(&ids, page(), 0, &ticket)
+        .is_err());
+    // The ordinary preference still keeps non-text items and must check them.
+    assert!(prepare(&host, &ids).is_err());
+    let plan = || MacListPaste::prepare_history_text(&host, &ids, page(), &ticket).unwrap();
+    let copy = plan();
+    assert!(host.macos_list_action_ready(Some(&copy)));
+    assert!(copy.matches_history_text(&ids, copy.version));
+    assert!(!copy.matches_history_text(&ids, copy.version + (1i64 << 32)));
+    assert!(!copy.matches_history(&ids, copy.version));
+    assert!(!copy.matches_text_result(&ids, false, copy.version));
+    let mut reordered = ids.clone();
+    reordered.swap(1, 3);
+    assert!(!copy.matches_history_text(&reordered, copy.version));
+    copy.copy_history(&host).unwrap();
+    assert_eq!(
+        host.store().lock().get_clip(&ids[0]).unwrap().usage_count,
+        0
+    );
+    let mut stale = plan();
+    stale.version += 1i64 << 32;
+    assert!(stale.copy_history(&host).is_err());
+    let changed = plan();
+    let mut skipped = host.store().lock().get_clip(&ids[1]).unwrap();
+    skipped.image_path = Some("/nonexistent/changed.png".into());
+    host.store().lock().save_clip(&skipped).unwrap();
+    assert!(changed.copy_history(&host).is_err());
+    for change in [true, false] {
+        let paste = plan();
+        let presses = Cell::new(0);
+        let result = paste.deliver(
+            &host,
+            &AtomicBool::new(false),
+            || Ok(()),
+            |_, press, gate| {
+                if !press && change {
+                    let mut file = host.store().lock().get_clip(&ids[3]).unwrap();
+                    file.file_paths.clear();
+                    file.file_paths.push("/nonexistent/replaced.txt".into());
+                    host.store().lock().save_clip(&file).unwrap();
+                }
+                if press {
+                    assert!(gate());
+                    presses.set(presses.get() + 1);
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(result.is_ok(), !change);
+        assert_eq!(presses.get(), usize::from(!change));
+    }
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+}
+
+#[test]
 fn macos_history_order_uses_copy_time_and_subindex_without_changing_selection() {
     use MacHistoryOrder::*;
     let (_root, host) = fixture();

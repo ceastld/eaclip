@@ -277,6 +277,8 @@ jobs:
           grep -F 'Quick Save folder changes preserved unsaved drafts and recent-folder privacy' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Gallery search matched dates, dimensions and multiple keywords without stale results.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Screenshot OCR find, navigation and undoable highlights passed.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Editable screenshot pins preserved annotations, crop boundaries and undo.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Layered pin editing, budget, privacy and stale writeback checks passed.' "$RUNNER_TEMP/workspace-smoke.txt"
           test -s "$RUSTSHOT_LONG_FIXTURE"
           cargo test --locked -p rustshot --lib --features embedded-host -- --ignored \
             stitch_regression_user_report_png_square_viewports_keep_full_source_height_and_pixels \
@@ -397,7 +399,7 @@ jobs:
           python3 scripts/macos_dev_bundle.py --binary target/debug/cliphost-gpui \
             --version "$version" --output "$RUNNER_TEMP/EaClip Dev.app"
 
-      - name: Exercise native list search on Metal
+      - name: Exercise native list search and window placement on Metal
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         timeout-minutes: 5
         run: |
@@ -405,6 +407,7 @@ jobs:
           EACLIP_MAC_WORKSPACE_VISUAL=1 target/debug/examples/macos_workspace_visual \
             --list-fixture light "$(uuidgen | tr '[:upper:]' '[:lower:]')" | tee "$RUNNER_TEMP/list-search.txt"
           grep -F 'GPUI list search filtered history and favorites and ignored menu input.' "$RUNNER_TEMP/list-search.txt"
+          grep -F 'Mac list restored screen-local bounds, pinning and the expanded window after folding.' "$RUNNER_TEMP/list-search.txt"
 
       - name: Check the GPUI history and workspace windows on Metal
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' && (inputs.record_demo || contains(github.event.head_commit.message, '[mac demo]')) }}
@@ -655,6 +658,13 @@ jobs:
           grep -F 'macos_favorite_image_rejects_links_mismatches_limits_and_isolation ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_summary_bounds_unicode_and_omits_paths_and_commands ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_long_text_pages_preserve_unicode_boundaries_and_middle ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_placement_reopens_folded_window_on_original_screen_with_expanded_size ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_placement_accepts_legacy_points_without_importing_another_windows_state ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_text_projection_uses_only_bodies_in_selection_order ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_text_budget_includes_the_join_separator ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_text_retires_changed_hidden_missing_or_reordered_records ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_text_private_copy_and_paste_recheck_skipped_media_and_board ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_text_private_board_writes_only_plain_unchanged_text ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_long_text_rechecks_mask_version_and_unseen_tail ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_preview_distinguishes_body_and_metadata_truncation ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_link_normalizes_only_complete_http_addresses ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -730,7 +740,7 @@ jobs:
         if: ${{ !cancelled() && steps.link.outcome == 'success' }}
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
-            -- macos_list_search_ macos_url_ macos_capture_feature_ macos_workspace_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_image_ \
+            -- macos_placement_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ macos_workspace_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_image_ \
             history_multi_select:: process::model::tests:: favorite_transfer_ macos_transfer_ macos_selection_export_ macos_history_transfer_ \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_pages_are_flat_and_every_field_has_one_destination \
             language_refresh_keeps_optimistic_values_and_form_shape \
@@ -747,6 +757,11 @@ jobs:
           grep -F 'macos_workspace_entry_and_pending_favorite_routes_are_unambiguous ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_quick_swatch_uses_complete_visible_plain_text_only ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_list_search_keeps_digits_for_history_shortcuts_until_searching ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_placement_selects_the_same_display_in_points_despite_new_display_ids ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_placement_centers_missing_displays_and_avoids_the_dock_and_menu_bar ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_history_text_menu_allows_mixed_plain_copy_and_only_explicit_return ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_history_text_multi_selection_requires_the_original_return_target ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_history_text_return_accepts_media_without_granting_extra_file_access ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_list_search_appends_after_selection_and_backspaces_whole_graphemes ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_list_search_marked_text_replaces_only_the_composition ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_workspace_shortcuts_need_a_registration_and_paste_back_opt_in ... ok' "$RUNNER_TEMP/mac-actions.txt"

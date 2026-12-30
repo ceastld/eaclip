@@ -6,6 +6,8 @@ use super::ListEditTarget;
 pub(crate) enum Mode {
     Original,
     WithPlainText,
+    // Large file groups still allow text extraction because no path is read.
+    Mixed { original: bool },
 }
 
 impl Mode {
@@ -15,7 +17,8 @@ impl Mode {
     ) -> Option<Self> {
         let mut count = 0;
         let mut files = 0usize;
-        let mut mode = Self::WithPlainText;
+        let mut text = false;
+        let mut media = false;
         for (kind, folder, file_count, paths) in rows {
             count += 1;
             if folder || count > 50 || (favorite && count > 1) {
@@ -23,23 +26,31 @@ impl Mode {
             }
             match kind {
                 "TextClipItem" | "HtmlClipItem" | "LinkClipItem" | "QQRichTextItem" | "Text"
-                | "Html" | "Link" | "QQRichText" => {}
-                "ImageClipItem" | "Image" => mode = Self::Original,
+                | "Html" | "Link" | "QQRichText" => text = true,
+                "ImageClipItem" | "Image" => media = true,
                 "FileClipItem" | "File" | "Directory" => {
-                    files = files.checked_add(paths.max(file_count.max(1) as usize))?;
-                    if files > 50 {
-                        return None;
-                    }
-                    mode = Self::Original;
+                    files = files.saturating_add(paths.max(file_count.max(1) as usize));
+                    media = true;
                 }
                 _ => return None,
             }
         }
-        (count != 0).then_some(mode)
+        match (text, media) {
+            (true, true) => Some(Self::Mixed {
+                original: files <= 50,
+            }),
+            (true, false) => Some(Self::WithPlainText),
+            (false, true) if files <= 50 => Some(Self::Original),
+            _ => None,
+        }
     }
 
-    fn permits(self, plain: bool) -> bool {
-        !plain || self == Self::WithPlainText
+    pub(super) fn permits(self, plain: bool) -> bool {
+        match self {
+            Self::Original => !plain,
+            Self::WithPlainText => true,
+            Self::Mixed { original } => plain || original,
+        }
     }
 }
 
@@ -438,6 +449,10 @@ mod native {
             else {
                 return false;
             };
+            if plain && matches!(selection.mode, Mode::Mixed { .. }) {
+                self.mac_history_text_output(Some(target.clone()), window, cx);
+                return true;
+            }
             let Some(host) = self.model.host() else {
                 return false;
             };
@@ -513,14 +528,17 @@ mod native {
                     )
                 })
                 .when_some(selection, |bar, selection| {
-                    bar.child(
-                        div()
-                            .flex_none()
-                            .text_color(color(&theme.accent))
-                            .child("⌘↩"),
-                    )
+                    bar.when(selection.mode.permits(false), |bar| {
+                        bar.child(
+                            div()
+                                .flex_none()
+                                .text_color(color(&theme.accent))
+                                .child("⌘↩"),
+                        )
+                    })
                     .when(
-                        selection.mode.permits(true) && !numbers && !double,
+                        selection.mode.permits(true)
+                            && (!selection.mode.permits(false) || (!numbers && !double)),
                         |bar| {
                             bar.child(div().flex_none().child(tr("纯文本 ⇧⌘↩", "Plain text ⇧⌘↩")))
                         },
@@ -680,6 +698,29 @@ mod tests {
     }
 
     #[test]
+    fn macos_history_text_return_accepts_media_without_granting_extra_file_access() {
+        let text = ("LinkClipItem", false, 0, 0);
+        let image = ("ImageClipItem", false, 0, 0);
+        let file = ("FileClipItem", false, 51, 1);
+        let target = ("Notes", 1);
+        let mixed = Mode::for_items(false, [image, text]).unwrap();
+        assert!(can_return(&target, Some(target), mixed, true));
+        assert!(can_return(&target, Some(target), mixed, false));
+        assert!(!can_return(&target, Some(("Notes", 2)), mixed, true));
+        assert!(!can_return(&target, None, mixed, true));
+        for rows in [[file, text], [text, file]] {
+            let mode = Mode::for_items(false, rows).unwrap();
+            assert!(mode.permits(true));
+            assert!(!mode.permits(false));
+            assert_eq!(Mode::for_items(true, rows), None);
+        }
+        assert_eq!(Mode::for_items(false, [file, image]), None);
+        assert!(!Mode::for_items(false, [image, image])
+            .unwrap()
+            .permits(true));
+    }
+
+    #[test]
     fn macos_return_menu_limits_files_records_and_plain_text() {
         let text = ("TextClipItem", false, 0, 0);
         let image = ("ImageClipItem", false, 0, 0);
@@ -690,7 +731,7 @@ mod tests {
         );
         assert_eq!(
             Mode::for_items(false, [text, file, image]),
-            Some(Mode::Original)
+            Some(Mode::Mixed { original: true })
         );
         assert_eq!(Mode::for_items(false, [text; 51]), None);
         assert_eq!(Mode::for_items(false, [file; 3]), None);
