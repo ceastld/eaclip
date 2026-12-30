@@ -1118,3 +1118,7 @@ int rustshot_inspect_controls_smoke(void) {
     }
 }
 #endif
+
+#ifdef RUSTSHOT_SMOKE
+#import "../../../scripts/macos_demo/compare.h"
+#endif

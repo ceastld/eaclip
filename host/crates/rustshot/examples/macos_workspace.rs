@@ -44,6 +44,15 @@ fn main() {
     unsafe extern "C" {
         fn rustshot_movie_countdown_smoke() -> i32;
         fn rustshot_inspect_controls_smoke() -> i32;
+        fn rustshot_editor_demo() -> i32;
+        fn rustshot_compare_demo() -> i32;
+    }
+    if std::env::var_os("EACLIP_DEMO_FRAMES").is_some() {
+        rustshot::i18n::apply(rustshot::i18n::LanguageMode::Chinese);
+        let editor = unsafe { rustshot_editor_demo() };
+        let compare = unsafe { rustshot_compare_demo() };
+        assert_eq!((editor, compare), (0, 0), "editor and comparison recording");
+        return;
     }
     // Collect independent diagnostics on the AppKit thread. A canvas error
     // must not mask a failure in another tool or starve the Vision index test.

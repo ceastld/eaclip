@@ -11,6 +11,10 @@ on:
         type: choice
         options: [macos-15, macos-26]
         default: macos-15
+      record_demo:
+        description: Record the isolated AppKit fixtures for one day
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -254,6 +258,38 @@ jobs:
             stitch_regression_user_report_png_square_viewports_keep_full_source_height_and_pixels \
             | tee "$RUNNER_TEMP/scroll-roundtrip.txt"
           grep -F 'stitch_regression_user_report_png_square_viewports_keep_full_source_height_and_pixels ... ok' "$RUNNER_TEMP/scroll-roundtrip.txt"
+
+      - name: Record isolated Mac interactions using synthetic content
+        if: inputs.record_demo || contains(github.event.head_commit.message, '[mac demo]')
+        env:
+          EACLIP_DEMO_FRAMES: ${{ runner.temp }}/mac-demo
+          RUSTSHOT_LANGUAGE: zh-CN
+        run: |
+          mkdir "$EACLIP_DEMO_FRAMES"
+          status=0
+          xcrun clang -fobjc-arc -fblocks scripts/macos_demo/quick.m \
+            -framework AppKit -framework ImageIO -o "$RUNNER_TEMP/mac-demo-quick" && \
+            "$RUNNER_TEMP/mac-demo-quick" || status=1
+          target/debug/examples/macos_workspace || status=1
+          python3 - <<'PY'
+          import os, pathlib
+          folder = pathlib.Path(os.environ["EACLIP_DEMO_FRAMES"])
+          for name, total in (("quick", 144), ("editor", 168), ("compare", 144)):
+              frames = sorted(folder.glob(name + "-*.png"))
+              print(f"{name} recorded {len(frames)} frames")
+              assert [p.name for p in frames] == [f"{name}-{i:04}.png" for i in range(total)]
+          PY
+          exit "$status"
+
+      - name: Keep only synthetic AppKit frames for review
+        if: ${{ !cancelled() && (inputs.record_demo || contains(github.event.head_commit.message, '[mac demo]')) }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac-appkit-frames
+          path: ${{ runner.temp }}/mac-demo/*.png
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Check core without opening the clipboard
         id: core
