@@ -370,6 +370,20 @@ jobs:
           python3 scripts/macos_dev_bundle.py --binary target/debug/cliphost-gpui \
             --version "$version" --output "$RUNNER_TEMP/EaClip Dev.app"
 
+      - name: Check the actual GPUI history window when the runner has a Metal device
+        if: ${{ !cancelled() && steps.bundle.outcome == 'success' && (inputs.record_demo || contains(github.event.head_commit.message, '[mac demo]')) }}
+        timeout-minutes: 2
+        run: xcrun swift scripts/macos_demo/history.swift
+
+      - name: Keep only the isolated GPUI history windows for review
+        if: ${{ !cancelled() && steps.bundle.outcome == 'success' && (inputs.record_demo || contains(github.event.head_commit.message, '[mac demo]')) }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac-gpui-history
+          path: ${{ runner.temp }}/mac-history/history-*.png
+          if-no-files-found: ignore
+          retention-days: 1
+
       - name: Verify Mac language selection and search without starting the host or opening a window
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         timeout-minutes: 2
