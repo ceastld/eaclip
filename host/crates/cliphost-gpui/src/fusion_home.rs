@@ -79,7 +79,6 @@ fn workspace_menus(style: &Value) -> &'static [Command] {
 }
 
 impl HomeSettingsPage {
-    #[cfg(windows)]
     pub(super) fn capture_switch(
         &self,
         t: &ThemeTokens,
@@ -114,7 +113,8 @@ impl HomeSettingsPage {
                 d.cursor_pointer()
                     .hover(|d| d.bg(palette.control_hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.switching_capture || this.leave_locked || !this.active {
+                        if this.switching_capture || this.leave_locked || !this.active
+                            || this.host.capture_enabled() != on {
                             return;
                         }
                         this.switching_capture = true;
@@ -122,11 +122,16 @@ impl HomeSettingsPage {
                         cx.notify();
                         let host = this.host.clone();
                         cx.spawn(async move |this, cx| {
+                            #[cfg(windows)]
                             let result = cx.background_executor()
                                 .spawn(async move { host.set_capture_enabled(!on) })
                                 .await;
+                            #[cfg(target_os = "macos")]
+                            let result = crate::macos_capture_feature::set_enabled(host, !on, cx).await;
                             let _ = this.update(cx, |this, cx| {
                                 this.switching_capture = false;
+                                #[cfg(target_os = "macos")]
+                                this.refresh_session(cx);
                                 this.message = result.err().map(|error| (true, error));
                                 cx.refresh_windows();
                                 cx.notify();
@@ -484,6 +489,8 @@ impl HomeSettingsPage {
                     .text_color(fg)
                     .child(if capture_enabled {
                         tr("素材与工具", "Media & tools")
+                    } else if cfg!(target_os = "macos") {
+                        tr("剪贴板工具", "Clipboard tools")
                     } else {
                         tr("快捷菜单", "Menus")
                     }),
@@ -492,7 +499,7 @@ impl HomeSettingsPage {
                 div().flex().items_center().gap(px(14.)).children(
                     SETTINGS
                     .into_iter()
-                    .filter(|(id, ..)| capture_enabled || *id == "trigger")
+                    .filter(|(id, ..)| capture_enabled || *id != "shot-capture")
                     .map(|(id, icon, zh, en)| {
                         div()
                             .id(SharedString::from(format!("home-link-{id}")))
@@ -540,6 +547,12 @@ impl HomeSettingsPage {
         #[cfg(target_os = "macos")]
         let workspace = workspace.when(capture_enabled, |d| {
             d.child(group(&IMAGE_COMMANDS, false)).child(group(&REGION_COMMANDS, false))
+        }).when(!capture_enabled, |d| {
+            d.child(group(&[
+                (TEXT_ACTIONS_PAGE, "edit", "文本操作", "Text actions"),
+                ("quickPaste", "clipboard", "便捷粘贴", "Quick paste"),
+                (DEVICES_PAGE, "desktop", "跨设备", "Devices"),
+            ], true))
         });
         workspace
     }

@@ -78,6 +78,27 @@ fn popup_with_version(
 type Choice = (&'static str, &'static str);
 const SEPARATOR: Choice = ("", "");
 
+fn image_command(key: &str) -> Option<ItemAction> {
+    Some(match key {
+        "pin" => ItemAction::Pin,
+        "annotate" => ItemAction::Annotate,
+        "adjust" => ItemAction::Adjust,
+        "inspect" => ItemAction::Inspect,
+        "measure" => ItemAction::Measure,
+        "barcode" => ItemAction::Barcode,
+        "table" => ItemAction::Table,
+        "split" => ItemAction::SplitImage,
+        "pdf" => ItemAction::ExportPdf,
+        _ => return None,
+    })
+}
+
+fn filter_capture_tools(items: &mut Vec<Choice>, enabled: bool) {
+    if !enabled {
+        items.retain(|(key, _)| matches!(image_command(key), None | Some(ItemAction::Inspect)));
+    }
+}
+
 fn add_return_actions(items: &mut Vec<Choice>, mode: Option<Mode>) {
     if !items.first().is_some_and(|item| item.0 == "copy-only") {
         return;
@@ -135,6 +156,12 @@ fn choices(
                     "preview-file",
                     match offer {
                         Offer::Group => tr("选择文件预览…", "Choose File to Preview…"),
+                        Offer::Single(Kind::Video) if !crate::macos_capture_feature::enabled() => {
+                            tr("预览视频…", "Preview Video…")
+                        }
+                        Offer::Single(Kind::Image) if !crate::macos_capture_feature::enabled() => {
+                            tr("查看图片…", "View Image…")
+                        }
                         Offer::Single(Kind::Video) => tr(
                             "预览视频、截帧与 GIF…",
                             "Preview Video, Extract Frame or GIF…",
@@ -508,6 +535,11 @@ impl NativeFavoritesView {
             self.has_drag_undo(),
             scope.file_preview.as_ref().map(|source| source.offer),
         );
+        let capture_epoch = crate::macos_capture_feature::epoch();
+        filter_capture_tools(
+            &mut items,
+            crate::macos_capture_feature::current(capture_epoch),
+        );
         if items.is_empty() {
             return;
         }
@@ -703,6 +735,14 @@ impl NativeFavoritesView {
                 {
                     return;
                 }
+                if let Some(action) = image_command(key) {
+                    if action == ItemAction::Inspect
+                        || crate::macos_capture_feature::current(capture_epoch)
+                    {
+                        cx.emit(FavoritesEvent::MacImageOrPin(action, capture_epoch));
+                    }
+                    return;
+                }
                 match key {
                     "export-favorites" => this.error = export_error,
                     "paste-to" | "paste-plain-to" => {
@@ -739,7 +779,7 @@ impl NativeFavoritesView {
                     },
                     "preview-file" => {
                         if let Some(Err(error)) =
-                            preview.map(|source| source.and_then(|v| v.open()))
+                            preview.map(|source| source.and_then(|v| v.open(capture_epoch)))
                         {
                             this.error = Some(error);
                         }
@@ -765,15 +805,6 @@ impl NativeFavoritesView {
                         Some(Err(message)) => this.error = Some(message.into()),
                         None => {}
                     },
-                    "pin" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::Pin)),
-                    "annotate" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::Annotate)),
-                    "adjust" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::Adjust)),
-                    "inspect" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::Inspect)),
-                    "measure" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::Measure)),
-                    "barcode" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::Barcode)),
-                    "table" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::Table)),
-                    "split" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::SplitImage)),
-                    "pdf" => cx.emit(FavoritesEvent::MacImageOrPin(ItemAction::ExportPdf)),
                     "ocr" => cx.emit(FavoritesEvent::RecognizeImage(id, ticket)),
                     "copy-as-gif" => this.run(false, cx, move |host| {
                         host.copy_macos_gif_native(&id, true, &ticket)
@@ -829,6 +860,26 @@ mod tests {
             .map(|(key, _)| key)
             .filter(|key| !key.is_empty())
             .collect()
+    }
+
+    #[test]
+    fn macos_capture_feature_favorites_keep_read_only_and_clipboard_actions() {
+        let mut image = choices(Some(("Image", false)), true, false, None);
+        let original = image.clone();
+        filter_capture_tools(&mut image, true);
+        assert_eq!(image, original);
+        filter_capture_tools(&mut image, false);
+        let keys = image.iter().map(|entry| entry.0).collect::<Vec<_>>();
+        assert_eq!(
+            &keys[..5],
+            &["copy-only", "copy-as-gif", "inspect", "ocr", "reveal-file"]
+        );
+        for kind in ["Text", "Html", "Link"] {
+            let mut text = choices(Some((kind, false)), true, false, None);
+            filter_capture_tools(&mut text, false);
+            assert!(!text.iter().any(|entry| entry.0 == "pin"));
+            assert!(text.iter().any(|entry| entry.0 == "text-tools"));
+        }
     }
 
     #[test]

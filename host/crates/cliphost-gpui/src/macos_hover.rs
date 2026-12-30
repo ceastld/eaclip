@@ -71,15 +71,15 @@ enum Action {
 }
 
 impl Row {
-    fn actions(&self, fusion: bool, pin: bool, edit: bool) -> Vec<Action> {
+    fn actions(&self, capture: bool, pin: bool, edit: bool) -> Vec<Action> {
         if self.files.is_some() {
             return Vec::new();
         }
         let mut actions = vec![Action::Copy];
-        if fusion && pin {
+        if capture && pin {
             actions.push(Action::Pin);
         }
-        if fusion && self.image && edit {
+        if capture && self.image && edit {
             actions.push(Action::Annotate);
         }
         actions
@@ -584,7 +584,7 @@ mod ui {
             }
         }
 
-        fn actions(&self, row: &Row, cx: &App) -> Vec<Action> {
+        fn actions(&self, row: &Row, cx: &App, capture: bool) -> Vec<Action> {
             let allowed = |key| match self {
                 Self::Clipboard(view) if row.image && !row.favorite => {
                     view.upgrade().is_some_and(|view| {
@@ -597,11 +597,7 @@ mod ui {
                 }
                 _ => true,
             };
-            row.actions(
-                cfg!(feature = "fusion"),
-                allowed("raishot-pin"),
-                allowed("raishot-edit"),
-            )
+            row.actions(capture, allowed("raishot-pin"), allowed("raishot-edit"))
         }
     }
 
@@ -817,6 +813,8 @@ mod ui {
             let ticket = Arc::new(request);
             let request = ticket.clone();
             let key = row.clone();
+            #[cfg(feature = "fusion")]
+            let capture_epoch = crate::macos_capture_feature::epoch();
             let masked = cx.try_global::<gpui::TextPaintMask>().is_some();
             let host = host.clone();
             let page = page.clone();
@@ -906,6 +904,8 @@ mod ui {
                     if let Some(owner) = state.upgrade() {
                         if let Some(pending) = owner.borrow_mut().as_mut() {
                             let source = Source {
+                                #[cfg(feature = "fusion")]
+                                capture_epoch,
                                 state: state.clone(),
                                 host: host.clone(),
                                 ticket: request.clone(),
@@ -939,6 +939,8 @@ mod ui {
     }
 
     struct Source {
+        #[cfg(feature = "fusion")]
+        capture_epoch: u64,
         state: Weak<RefCell<Option<Pending>>>,
         host: Arc<HostState>,
         ticket: Arc<NativeClipboardActionRequest>,
@@ -952,7 +954,11 @@ mod ui {
 
     impl Source {
         fn actions(&self, cx: &App) -> Vec<Action> {
-            let mut actions = self.page.actions(&self.row, cx);
+            #[cfg(feature = "fusion")]
+            let capture = crate::macos_capture_feature::current(self.capture_epoch);
+            #[cfg(not(feature = "fusion"))]
+            let capture = false;
+            let mut actions = self.page.actions(&self.row, cx, capture);
             if self.link.is_some() && self.masked == cx.try_global::<gpui::TextPaintMask>().is_some() {
                 actions.push(Action::OpenLink);
             }
@@ -1167,6 +1173,8 @@ mod ui {
             let host = self.source.host.clone();
             let ticket = self.source.ticket.clone();
             let row = self.source.row.clone();
+            #[cfg(feature = "fusion")]
+            let capture_epoch = self.source.capture_epoch;
             cx.spawn_in(window, async move |this, cx| {
                 // The card retains just a thumbnail or a bounded text excerpt.
                 // Recover the full original and reject edits under the same ID.
@@ -1200,6 +1208,10 @@ mod ui {
                 } else {
                     cx.background_executor()
                         .spawn(async move {
+                            #[cfg(feature = "fusion")]
+                            if !crate::macos_capture_feature::current(capture_epoch) {
+                                return Ok(None);
+                            }
                             let bytes = host.macos_rustshot_item(
                                 &row.id,
                                 row.favorite,
@@ -1308,7 +1320,7 @@ mod ui {
                             this.scroll.scroll_to_top_of_item(index);
                         }
                         Some(files::Response::Window(preview)) => {
-                            if preview.open().is_err() {
+                            if preview.open(this.source.capture_epoch).is_err() {
                                 this.status = Some(tr("无法打开预览", "Cannot open preview"));
                             }
                         }
@@ -1576,6 +1588,19 @@ mod tests {
             index: 3,
             generation: 7,
             session: 11,
+        }
+    }
+
+    #[test]
+    fn macos_capture_feature_hover_keeps_copy_for_history_and_favorites() {
+        let mut row = synthetic_row();
+        for favorite in [false, true] {
+            row.favorite = favorite;
+            for image in [false, true] {
+                row.image = image;
+                assert_eq!(row.actions(false, true, true), [Action::Copy]);
+                assert_eq!(row.copy_request(), ("hovered", favorite, image));
+            }
         }
     }
 

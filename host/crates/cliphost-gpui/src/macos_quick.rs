@@ -93,6 +93,7 @@ fn encode(
     selected: usize,
     can_arm: bool,
     can_delete: bool,
+    can_pin: bool,
 ) -> Option<Vec<u8>> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -101,6 +102,7 @@ fn encode(
         selected: usize,
         can_arm: bool,
         can_delete: bool,
+        can_pin: bool,
     }
     if selected >= rows.len() || rows.len() > MAX_ROWS {
         return None;
@@ -110,6 +112,7 @@ fn encode(
         selected,
         can_arm,
         can_delete,
+        can_pin,
     })
     .ok()?;
     (bytes.len() <= MAX_JSON).then_some(bytes)
@@ -119,7 +122,7 @@ fn encode(
 pub use native::{install, open_copy, refresh_language};
 
 #[cfg(all(target_os = "macos", feature = "fusion"))]
-pub(crate) use native::interrupt_for_mask_change;
+pub(crate) use native::{capture_feature_changed, interrupt_for_mask_change};
 
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 mod native {
@@ -170,6 +173,7 @@ mod native {
         );
         fn ec_quick_finish(session: u64, error: *const u8, len: usize);
         fn ec_quick_panel_image(session: u64, index: u32, bytes: *const u8, len: usize);
+        fn ec_quick_panel_disable_pin(session: u64);
         fn ec_quick_panel_gif(
             session: u64,
             index: u32,
@@ -190,6 +194,7 @@ mod native {
     struct Gesture {
         id: u64,
         version: i64,
+        capture_epoch: u64,
         cancelled: Arc<AtomicBool>,
         data: OnceLock<MacQuickSession>,
         image: AtomicUsize,
@@ -198,6 +203,10 @@ mod native {
     }
 
     impl Gesture {
+        fn can_pin(&self) -> bool {
+            crate::macos_capture_feature::current(self.capture_epoch)
+        }
+
         fn live(&self) -> bool {
             !self.cancelled.load(Ordering::Acquire)
         }
@@ -275,6 +284,7 @@ mod native {
                 self.active = Some(Arc::new(Gesture {
                     id,
                     version,
+                    capture_epoch: crate::macos_capture_feature::epoch(),
                     data: OnceLock::new(),
                     cancelled: Arc::new(AtomicBool::new(false)),
                     image: AtomicUsize::new(usize::MAX),
@@ -316,6 +326,7 @@ mod native {
                 (ARM, None) => Action::Arm,
                 (PIN, None)
                     if gesture.version == version
+                        && gesture.can_pin()
                         && gesture.preview_current(index)
                         && gesture.data.get().is_some_and(|s| visible_image(s, index)) =>
                 {
@@ -375,7 +386,14 @@ mod native {
             .map(|index| visible_row(&data, index))
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| tr("无法预览这组记录。", "Could not preview these items."))?;
-        let json = encode(&rows, data.selected, data.can_arm, data.can_delete).ok_or_else(|| {
+        let json = encode(
+            &rows,
+            data.selected,
+            data.can_arm,
+            data.can_delete,
+            g.can_pin(),
+        )
+        .ok_or_else(|| {
             tr(
                 "便捷粘贴列表过大或为空。",
                 "The Quick Paste list is empty or too large.",
@@ -483,6 +501,9 @@ mod native {
                 });
             }
             Action::Pin => {
+                if !g.can_pin() {
+                    return Ok(Output::Done);
+                }
                 // Reload the verified original. The AppKit thumbnail may be
                 // downscaled and is never used as the pinned content.
                 let bytes = host.macos_quick_image(data, work.index).ok_or_else(|| {
@@ -522,7 +543,12 @@ mod native {
                     data.selected as u32,
                     data.can_arm,
                     data.can_delete,
-                )
+                );
+                // The worker might have encoded the model just before a
+                // switch. Retire only this session, never its replacement.
+                if !g.can_pin() {
+                    ec_quick_panel_disable_pin(g.id);
+                }
             };
             return;
         }
@@ -545,6 +571,9 @@ mod native {
                 received,
             } = output
             {
+                if !g.can_pin() {
+                    return Ok(());
+                }
                 let data = g
                     .data
                     .get()
@@ -587,12 +616,18 @@ mod native {
                 if !g.live() {
                     continue;
                 }
+                let pinning = matches!(job.action, Action::Pin);
                 let host = worker.clone();
                 let result = cx
                     .background_executor()
                     .spawn(async move { execute(&host, job) })
                     .await;
-                complete(&worker, &g, result);
+                // Even a decoder error belongs to the original tool session.
+                if pinning && !g.can_pin() {
+                    complete(&worker, &g, Ok(Output::Done));
+                } else {
+                    complete(&worker, &g, result);
+                }
             }
         })
         .detach();
@@ -685,11 +720,17 @@ mod native {
         unsafe { ec_quick_interrupt() }
     }
 
+    pub(crate) fn capture_feature_changed() {
+        // Keep previews, links and the original clipboard destination live.
+        unsafe { ec_quick_panel_disable_pin(0) }
+    }
+
     #[test]
     fn macos_quick_gif_rejects_stale_selection_revision() {
         let gesture = Gesture {
             id: 10,
             version: 3,
+            capture_epoch: crate::macos_capture_feature::epoch(),
             data: OnceLock::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
             image: AtomicUsize::new(1),
@@ -716,6 +757,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn macos_capture_feature_quick_keeps_image_preview_and_list_commands() {
+        let image = display_row(["", "", ""], "ImageClipItem", true, false, false, false).unwrap();
+        for enabled in [true, false] {
+            let bytes = encode(std::slice::from_ref(&image), 0, true, true, enabled).unwrap();
+            let model: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(model["canPin"], enabled);
+            assert_eq!(model["canArm"], true);
+            assert_eq!(model["canDelete"], true);
+            assert_eq!(model["items"][0]["kind"], "image");
+            assert_eq!(model["items"][0]["pinned"], true);
+        }
+    }
+
+    #[test]
     fn macos_quick_display_masks_the_whole_row_and_never_sends_source_or_ids() {
         for (title, summary, source, clipped) in [
             ("密码：abc123", "private", "Notes", false),
@@ -727,7 +782,7 @@ mod tests {
                 display_row([title, summary, source], "TextClipItem", false, clipped, false, true).unwrap();
             assert_eq!(row.kind, "masked");
             assert!(row.title.is_empty() && row.preview.is_empty());
-            let json = String::from_utf8(encode(&[row], 0, false, false).unwrap()).unwrap();
+            let json = String::from_utf8(encode(&[row], 0, false, false, false).unwrap()).unwrap();
             for value in ["private", "abc123", "Notes", "source", "recordId"] {
                 assert!(!json.contains(value));
             }
@@ -741,14 +796,14 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(encode(&[row], 1, false, false).is_none());
+        assert!(encode(&[row], 1, false, false, false).is_none());
         assert!(display_row(["", "", ""], "ActionClipItem", false, false, false, false).is_none());
         let rows = (0..=MAX_ROWS)
             .map(|_| display_row(["t", "v", ""], "TextClipItem", false, false, false, false).unwrap())
             .collect::<Vec<_>>();
-        assert!(encode(&rows, 0, false, false).is_none());
+        assert!(encode(&rows, 0, false, false, false).is_none());
         let val: serde_json::Value =
-            serde_json::from_slice(&encode(&rows[..1], 0, true, true).unwrap()).unwrap();
+            serde_json::from_slice(&encode(&rows[..1], 0, true, true, true).unwrap()).unwrap();
         assert_eq!(val["canArm"], true);
         assert_eq!(val["canDelete"], true);
         assert_eq!(val["selected"], 0);
@@ -776,7 +831,7 @@ mod tests {
             let row = display_row(["caption", body, "Notes"], kind, false, false, false, true).unwrap();
             assert!(row.can_open);
             let json: serde_json::Value =
-                serde_json::from_slice(&encode(&[row], 0, false, false).unwrap()).unwrap();
+                serde_json::from_slice(&encode(&[row], 0, false, false, false).unwrap()).unwrap();
             assert_eq!(json["items"][0]["canOpen"], true);
             assert_eq!(json["items"][0]["preview"], body);
         }
@@ -813,7 +868,7 @@ mod tests {
             assert_eq!(row.kind, kind);
             assert!(!row.can_open);
             let json: serde_json::Value =
-                serde_json::from_slice(&encode(&[row], 0, false, false).unwrap()).unwrap();
+                serde_json::from_slice(&encode(&[row], 0, false, false, false).unwrap()).unwrap();
             assert_eq!(json["items"][0]["previewTruncated"], reported);
             assert_eq!(json["items"][0]["preview"], if mask { "" } else { text[1] });
         }

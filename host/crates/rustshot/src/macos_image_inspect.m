@@ -271,6 +271,8 @@ static bool copyColor(NSString *color) {
 }
 
 @interface RSInspectView : NSView
+@property(nonatomic,readonly) BOOL readOnly;
+- (instancetype)initWithFrame:(NSRect)frame readOnly:(BOOL)readOnly;
 - (void)prepareForPair:(BOOL)pair pick:(BOOL)pick;
 - (void)showImages:(NSArray *)images startPicking:(BOOL)pick;
 @end
@@ -341,6 +343,11 @@ static bool copyColor(NSString *color) {
     return self;
 }
 
+- (instancetype)initWithFrame:(NSRect)frame readOnly:(BOOL)readOnly {
+    if ((self = [self initWithFrame:frame])) _readOnly = readOnly;
+    return self;
+}
+
 - (void)prepareForPair:(BOOL)pair pick:(BOOL)pick {
     _requestedPair = pair;
     _requestedPick = pick;
@@ -348,7 +355,8 @@ static bool copyColor(NSString *color) {
 }
 
 - (void)languageChanged:(NSNotification *)notification {
-    self.window.title = inspectTitle(_requestedPair,_requestedPick);
+    self.window.title = _readOnly ? inspectText(@"EaClip · 查看图片",@"EaClip · View Image") :
+        inspectTitle(_requestedPair,_requestedPick);
     if (!_images.count) {
         _status.stringValue = _failed ? inspectText(@"无法查看。请选择静态图片，每张最多 3200 万像素。按 Esc 关闭。",
             @"Choose still images up to 32 megapixels each. Press Esc to close.") :
@@ -375,7 +383,7 @@ static bool copyColor(NSString *color) {
 }
 
 - (void)showImages:(NSArray *)images startPicking:(BOOL)pick {
-    if (!images.count) {
+    if (!images.count || (_readOnly && images.count != 1)) {
         _failed = YES;
         [self languageChanged:nil];
         return;
@@ -405,23 +413,26 @@ static bool copyColor(NSString *color) {
     _sizeLabel.autoresizingMask = NSViewMinYMargin | NSViewWidthSizable;
     _sizeLabel.alignment = NSTextAlignmentRight;
     if (self.pair) y -= 36;
-    _tools = [NSSegmentedControl segmentedControlWithLabels:@[@"",@"",@""]
-        trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(changeTool:)];
-    _tools.frame = NSMakeRect(12,y,205,27);
-    [_tools setWidth:53 forSegment:InspectPan];
-    [_tools setWidth:55 forSegment:InspectPick];
-    [_tools setWidth:79 forSegment:InspectMeasure];
-    _tools.autoresizingMask = NSViewMinYMargin;
-    _tools.selectedSegment = pick && !self.pair ? InspectPick : InspectPan;
-    [self addSubview:_tools];
-    [self button:@"−" frame:NSMakeRect(224,y,36,27) action:@selector(smaller:)];
-    [self button:@"＋" frame:NSMakeRect(260,y,36,27) action:@selector(larger:)];
-    _fitButton = [self button:@"" frame:NSMakeRect(300,y,60,27) action:@selector(fit:)];
-    _actualButton = [self button:@"1:1" frame:NSMakeRect(360,y,self.pair ? 74 : 55,27) action:@selector(actual:)];
-    _zoomLabel = [self labelAt:NSMakeRect(self.pair ? 444 : 422,y+4,self.pair ? w-458 : 80,19)];
+    if (!_readOnly) {
+        _tools = [NSSegmentedControl segmentedControlWithLabels:@[@"",@"",@""]
+            trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(changeTool:)];
+        _tools.frame = NSMakeRect(12,y,205,27);
+        [_tools setWidth:53 forSegment:InspectPan];
+        [_tools setWidth:55 forSegment:InspectPick];
+        [_tools setWidth:79 forSegment:InspectMeasure];
+        _tools.autoresizingMask = NSViewMinYMargin;
+        _tools.selectedSegment = pick && !self.pair ? InspectPick : InspectPan;
+        [self addSubview:_tools];
+        _copyButton = [self button:@"" frame:NSMakeRect(w-104,5,96,28) action:@selector(copy:)];
+        _copyButton.autoresizingMask = NSViewMinXMargin | NSViewMaxYMargin;
+    }
+    CGFloat x = _readOnly ? 12 : 224;
+    [self button:@"−" frame:NSMakeRect(x,y,36,27) action:@selector(smaller:)];
+    [self button:@"＋" frame:NSMakeRect(x+36,y,36,27) action:@selector(larger:)];
+    _fitButton = [self button:@"" frame:NSMakeRect(x+76,y,60,27) action:@selector(fit:)];
+    _actualButton = [self button:@"1:1" frame:NSMakeRect(x+136,y,self.pair ? 74 : 55,27) action:@selector(actual:)];
+    _zoomLabel = [self labelAt:NSMakeRect(self.pair ? 444 : x+198,y+4,self.pair ? w-458 : 80,19)];
     _zoomLabel.autoresizingMask = NSViewMinYMargin | (self.pair ? NSViewWidthSizable : 0);
-    _copyButton = [self button:@"" frame:NSMakeRect(w-104,5,96,28) action:@selector(copy:)];
-    _copyButton.autoresizingMask = NSViewMinXMargin | NSViewMaxYMargin;
     [self languageChanged:nil];
     [self changeTool:nil];
 }
@@ -498,7 +509,7 @@ static bool copyColor(NSString *color) {
 - (void)changeTool:(id)sender {
     [self clearMark];
     _copyButton.hidden = _tools.selectedSegment != InspectPick;
-    _status.frame = NSMakeRect(14,10,self.bounds.size.width-(_copyButton.hidden ? 28 : 125),19);
+    _status.frame = NSMakeRect(14,10,self.bounds.size.width-(!_copyButton || _copyButton.hidden ? 28 : 125),19);
     [self.window makeFirstResponder:self];
     [self refresh];
 }
@@ -608,6 +619,7 @@ static bool copyColor(NSString *color) {
 }
 
 - (void)copy:(id)sender {
+    if (_readOnly) return;
     if (!_color || !_marked || _tools.selectedSegment != InspectPick) { NSBeep(); return; }
     BOOL ok = copyColor(_color);
     _status.stringValue = [NSString stringWithFormat:@"%@    %@",_color,
@@ -665,7 +677,7 @@ static bool copyColor(NSString *color) {
     InspectLayout layout = self.inspectLayout;
     NSInteger side = sideAt(layout,p);
     if (side < 0) { [self clearMark]; [self refresh]; return; }
-    NSInteger tool = _tools.selectedSegment;
+    NSInteger tool = _readOnly ? InspectPan : _tools.selectedSegment;
     if (tool == InspectPan) {
         _gesture = self.mode == InspectSplit && fabs(p.x-self.divider) <= 10 ? InspectSliding : InspectMoving;
     } else {
@@ -812,6 +824,19 @@ static bool copyColor(NSString *color) {
     [single showImages:@[images.firstObject] startPicking:YES];
     [single beginGesture:position([single mapForSide:0],CGPointMake(.5,1.5))];
     if (single->_modes || single->_swapButton || ![single->_color isEqual:@"#0000FF80"]) return 19;
+    RSInspectView *limited = [[self alloc] initWithFrame:frame readOnly:YES];
+    [limited showImages:@[images.firstObject] startPicking:YES];
+    [limited languageChanged:nil];
+    if (!limited.readOnly || limited->_tools || limited->_copyButton ||
+        !limited->_actualButton || !limited->_fitButton) return 22;
+    CGPoint origin = position([limited mapForSide:0],CGPointMake(.5,1.5));
+    [limited beginGesture:origin];
+    [limited updateGesture:CGPointMake(origin.x+10,origin.y)];
+    if (limited->_gesture != InspectMoving || limited->_color || limited->_marked) return 23;
+    [limited actual:nil];
+    if (limited->_scale <= 0) return 24;
+    [limited fit:nil];
+    if (limited->_center.x != 1 || limited->_scale != 0) return 25;
     return 0;
 }
 #endif
@@ -831,6 +856,11 @@ static atomic_bool scanning;
 @end
 
 bool rustshot_inspect_busy(void) { return atomic_load(&decoding) || atomic_load(&scanning); }
+
+bool rustshot_inspector_idle(void) {
+    return NSThread.isMainThread && !rustshot_inspect_busy() &&
+        (!inspector || ((RSInspectView *)inspector.window.contentView).readOnly);
+}
 
 static NSArray<NSData *> *copyInputs(const InspectPart *parts, size_t count) {
     if (!parts || count < 1 || count > 2) return nil;
@@ -885,9 +915,10 @@ int rustshot_inspect_barcodes(const uint8_t *bytes, size_t length, void *context
     }
 }
 
-static int openInspector(const InspectPart *parts, size_t count, bool pick) {
+static int openInspector(const InspectPart *parts, size_t count, bool pick, bool readOnly) {
     @autoreleasepool {
         if (!NSThread.isMainThread) return 1;
+        if (readOnly && (count != 1 || pick)) return 3;
         if (atomic_exchange(&decoding, true)) return 2;
         RSInspectController *owner = nil;
         @try {
@@ -900,7 +931,7 @@ static int openInspector(const InspectPart *parts, size_t count, bool pick) {
             NSWindow *window = [[NSWindow alloc] initWithContentRect:frame styleMask:
                 NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable |
                 NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO];
-            RSInspectView *view = [[RSInspectView alloc] initWithFrame:frame];
+            RSInspectView *view = [[RSInspectView alloc] initWithFrame:frame readOnly:readOnly];
             owner = [[RSInspectController alloc] initWithWindow:window];
             if (!owner || !view || !window) { atomic_store(&decoding, false); return 3; }
             window.releasedWhenClosed = NO;
@@ -939,12 +970,12 @@ static int openInspector(const InspectPart *parts, size_t count, bool pick) {
     }
 }
 
-int rustshot_inspect_open(const InspectPart *parts, size_t count) {
-    return openInspector(parts, count, false);
+int rustshot_inspect_open(const InspectPart *parts, size_t count, bool readOnly) {
+    return openInspector(parts, count, false, readOnly);
 }
 
 int rustshot_inspect_pick(const InspectPart *part) {
-    return openInspector(part, 1, true);
+    return openInspector(part, 1, true, false);
 }
 
 // Geometry, ImageIO and bitmap tests. No application, window, pasteboard,

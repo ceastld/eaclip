@@ -1395,9 +1395,9 @@ impl ClipboardPreview {
                     }
                 }
                 #[cfg(all(target_os = "macos", feature = "fusion"))]
-                FavoritesEvent::MacImageOrPin(action) => {
+                FavoritesEvent::MacImageOrPin(action, epoch) => {
                     if this.favorites_active {
-                        this.macos_open_selected(*action, cx);
+                        this.macos_open_selected_at(*action, *epoch, cx);
                     }
                 }
                 FavoritesEvent::RecognizeImage(id, request) => this.recognize_image(id.clone(), true, request.clone(), cx),

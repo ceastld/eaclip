@@ -376,6 +376,7 @@ pub fn edit_clipboard() -> Result<(), EditorError> {
 /// Local Vision OCR on a worker thread. The caller must check the original
 /// history or favorites ticket again before presenting the draft.
 pub fn recognize_text(bytes: &[u8]) -> Result<String, String> {
+    let _reading = crate::macos_capture::recognition_guard();
     let text = read_text(bytes)?;
     if text.is_empty() {
         return Err(tr!("图片中没有识别到文字。", "No text was found in the image.").into());

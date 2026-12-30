@@ -142,6 +142,10 @@ fn capture_page(id: &str) -> bool {
 }
 // Keep the original field values and save queues intact when changing modules.
 fn capture_field(page: &str, key: &str) -> bool {
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    if macos::capture_field(page, key) {
+        return true;
+    }
     cfg!(all(windows, feature = "fusion"))
         && ((matches!(page, "trigger" | "hotkeys") && key.starts_with("HotkeyCapture"))
             || (page == "clip" && key == "ImageMenuPin"))
@@ -5210,7 +5214,7 @@ impl Render for SettingsForm {
                 }
                 let mut rows = vec![header];
                 if group.fields.is_empty() {
-                    let pin = !cfg!(all(windows, feature = "fusion")) || self.host.capture_enabled();
+                    let pin = !cfg!(all(any(windows, target_os = "macos"), feature = "fusion")) || self.host.capture_enabled();
                     rows.push(quick_paste_help::shortcuts(s, t, palette, pin).into_any_element());
                 }
                 rows.extend(group.fields.iter().map(|field|

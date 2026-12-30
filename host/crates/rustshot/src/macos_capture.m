@@ -9,6 +9,7 @@
 #import "macos_language.h"
 #import <dispatch/dispatch.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 
 // Keep in sync with Display and CaptureError in macos_capture.rs.
@@ -43,9 +44,20 @@ void rustshot_macos_language_changed(void) {
     else dispatch_async(dispatch_get_main_queue(), refresh);
 }
 
+// A granted operation may be waiting for ScreenCaptureKit on a worker.
+// A permission dialog can also run the main loop before returning.
+static atomic_uint captureRequests;
+
+bool rustshot_capture_idle_on_main(void) {
+    return NSThread.isMainThread && !atomic_load(&captureRequests);
+}
+
 bool rustshot_macos_permission(bool request) {
     if (@available(macOS 14.0, *)) {
-        return request ? CGRequestScreenCaptureAccess() : CGPreflightScreenCaptureAccess();
+        if (!request) return CGPreflightScreenCaptureAccess();
+        atomic_fetch_add(&captureRequests,1);
+        @try { return CGRequestScreenCaptureAccess(); }
+        @finally { atomic_fetch_sub(&captureRequests,1); }
     }
     return false;
 }
@@ -138,7 +150,9 @@ static int readContent(uint32_t requested, void *output, DisplaySink list, Image
 int rustshot_macos_read(uint32_t requested, void *output, DisplaySink list, ImageSink image) {
     @autoreleasepool {
         if (@available(macOS 14.0, *)) {
-            return readContent(requested, output, list, image);
+            atomic_fetch_add(&captureRequests,1);
+            @try { return readContent(requested, output, list, image); }
+            @finally { atomic_fetch_sub(&captureRequests,1); }
         }
         return RSUnsupported;
     }

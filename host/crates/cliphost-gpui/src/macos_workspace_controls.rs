@@ -86,6 +86,10 @@ impl HomeSettingsPage {
     }
 
     pub(super) fn home_actions(&self, t: &ThemeTokens, p: SettingsPalette, cx: &Context<Self>) -> Div {
+        // With capture disabled these become the three large clipboard tools.
+        if !self.host.capture_enabled() {
+            return div();
+        }
         div().flex().items_center().gap(px(8.)).flex_wrap()
             .children([
                 (TEXT_ACTIONS_PAGE, tr("文本操作", "Text actions")),

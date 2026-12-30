@@ -29,7 +29,7 @@ pub(super) struct HomeSettingsPage {
     status: Value,
     info: Value,
     message: Option<(bool, String)>,
-    #[cfg(all(windows, feature = "fusion"))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
     switching_capture: bool,
     #[cfg(all(target_os = "macos", feature = "fusion"))]
     session: Option<mac_controls::Session>,
@@ -127,7 +127,7 @@ impl HomeSettingsPage {
             palette: None,
             info: Value::Null,
             message: None,
-            #[cfg(all(windows, feature = "fusion"))]
+            #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
             switching_capture: false,
             #[cfg(all(target_os = "macos", feature = "fusion"))]
             session: mac_controls::Session::read(),
@@ -670,7 +670,7 @@ impl Render for HomeSettingsPage {
                 {widgets::description(palette).child(version)}
             </div>
         };
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         let title = title.child(self.capture_switch(&t, palette, cx));
         #[cfg(not(all(any(windows, target_os = "macos"), feature = "fusion")))]
         let title = title.child(rsx! {

@@ -279,18 +279,27 @@ mod ui {
             }
         }
 
-        pub(crate) fn open(self) -> Result<(), String> {
+        pub(crate) fn open(self, capture_epoch: u64) -> Result<(), String> {
+            // Resolve on delivery, then pin this policy to the native session.
+            // Off -> on must not upgrade a preview already requested while off.
+            let read_only = !crate::macos_capture_feature::current(capture_epoch);
             match self {
                 Self::Video(path, file) => {
-                    if !rustshot::macos_gallery::preview_video(&path, &file) {
+                    let opened = if read_only {
+                        rustshot::macos_gallery::preview_video_read_only(&path, &file)
+                    } else {
+                        rustshot::macos_gallery::preview_video(&path, &file)
+                    };
+                    if !opened {
                         return Err(tr(
-                            "无法打开视频。请先关闭已有的截帧窗口，并确认原文件仍在本机。",
-                            "Cannot preview the video. Close the previous frame window and check the local file.",
+                            "无法打开视频。请先关闭已有的视频预览或截帧窗口，并确认原文件仍在本机。",
+                            "Cannot open the video. Close the previous preview or frame window and check the local file.",
                         ).to_owned());
                     }
                 }
                 Self::Image(bytes) => {
-                    rustshot::macos_image_inspect::open(&[bytes]).map_err(|e| e.to_string())?;
+                    rustshot::macos_image_inspect::preview(&[bytes], read_only)
+                        .map_err(|e| e.to_string())?;
                 }
                 Self::Text(preview) => return preview.open(),
             }
