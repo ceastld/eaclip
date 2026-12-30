@@ -445,6 +445,7 @@ static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
 - (NSMenu *)pinMenu;
 @end
 
+@class RSPinDirect;
 @interface RSPinCanvas : NSView
 @property(nonatomic, strong) NSTrackingArea *tracking;
 @property(nonatomic) BOOL hovering;
@@ -455,13 +456,22 @@ static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
 @property(nonatomic, copy) NSString *sample;
 @property(nonatomic, strong) VNRecognizeTextRequest *readingRequest;
 @property(nonatomic, strong) RSPinReading *reading;
+@property(nonatomic, strong) RSPinDirect *direct;
+@property(nonatomic) BOOL temporaryReading, textTracking, draggedText;
+@property(nonatomic) NSTimeInterval suppressCloseUntil;
+@property(nonatomic,strong) NSObject *selectionMenuToken;
 - (BOOL)hasTextBody;
 - (void)selectTool:(RSPinOperation)tool;
 - (void)readText:(id)sender;
 - (NSMenu *)readingMenu;
+- (void)discardDirect;
+- (void)toggleDirect:(id)sender;
+- (NSRect)controlAt:(NSInteger)index;
 @end
 
 static NSMenuItem *menuAction(NSMenu *, NSString *, id, SEL);
+
+#import "macos_pin_direct.h"
 
 static NSDictionary *textStyle(CGFloat size) {
     return @{
@@ -474,8 +484,96 @@ static NSDictionary *textStyle(CGFloat size) {
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (BOOL)acceptsFirstResponder { return self.window.canBecomeKeyWindow; }
 - (BOOL)needsPanelToBecomeKey { return self.acceptsFirstResponder; }
+- (RSPinReading *)readyText {
+    return self.direct.result && pinDirectCurrent(self,self.direct) ? self.direct.result : nil;
+}
+- (void)discardDirect {
+    self.direct.cancelled = YES;
+    [self.direct.request cancel];
+    self.direct = nil;
+    if (self.temporaryReading) {
+        self.selectionMenuToken = nil;
+        self.temporaryReading = self.textTracking = NO;
+        self.reading = nil;
+        self.tool = RSNone;
+        self.needsDisplay = YES;
+    }
+    if (!self.tool) {
+        self.window.acceptsMouseMovedEvents = NO;
+        [self.window invalidateCursorRectsForView:self];
+    }
+}
+- (void)toggleDirect:(id)sender {
+#ifdef RUSTSHOT_SMOKE
+    if (pinDirectFixture) return;
+#endif
+    BOOL enabled = !pinDirectEnabled();
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:pinDirectKey];
+    for (RSPinPanel *pin in shelf().pins.copy) {
+        RSPinCanvas *canvas = (RSPinCanvas *)pin.contentView;
+        if (!enabled) [canvas discardDirect];
+        canvas.needsDisplay = YES;
+    }
+    if (enabled) pinScheduleDirect();
+}
+- (void)clearTextMode {
+    self.selectionMenuToken = nil;
+    [self.reading clearSelection];
+    self.textTracking = self.temporaryReading = NO;
+    self.reading = nil;
+    self.tool = RSNone;
+    self.window.acceptsMouseMovedEvents = self.readyText != nil;
+    [self.window invalidateCursorRectsForView:self];
+    self.needsDisplay = YES;
+}
+- (void)beginTextGesture:(NSPoint)p clicks:(NSInteger)clicks temporary:(BOOL)temporary {
+    self.selectionMenuToken = nil;
+    RSPinPanel *pin = (RSPinPanel *)self.window;
+    RSPinReading *reading = temporary ? self.readyText : self.reading;
+    NSRect frame = imageFrame(self.bounds,pin.picture.size);
+    BOOL began = [reading beginSelectionAt:p frame:frame clicks:clicks];
+    if (temporary && !began) return;
+    self.anchor = self.pointer = p;
+    self.textTracking = began;
+    self.draggedText = NO;
+    self.reading = reading;
+    self.temporaryReading = temporary;
+    self.tool = RSReadText;
+    [self.window invalidateCursorRectsForView:self];
+    self.needsDisplay = YES;
+}
+- (void)continueTextGesture:(NSEvent *)event release:(BOOL)release {
+    if (!self.textTracking) return;
+    RSPinPanel *pin = (RSPinPanel *)self.window;
+    if (self.temporaryReading && self.readyText != self.reading) { [self discardDirect]; return; }
+    self.pointer = [self convertPoint:event.locationInWindow fromView:nil];
+    if (hypot(self.pointer.x-self.anchor.x,self.pointer.y-self.anchor.y) >= 2) self.draggedText = YES;
+    if (self.draggedText)
+        [self.reading extendTo:self.pointer frame:imageFrame(self.bounds,pin.picture.size)];
+    if (release) {
+        if (self.draggedText) self.suppressCloseUntil = event.timestamp + NSEvent.doubleClickInterval;
+        self.textTracking = NO;
+        [self.reading endSelectionDrag];
+        if (self.temporaryReading && !self.reading.selectedText.length) [self clearTextMode];
+    }
+    self.needsDisplay = YES;
+}
+- (BOOL)overControl:(NSPoint)p {
+    if (self.tool || !self.hovering) return NO;
+    for (NSUInteger i=0; i<3; i++) if (NSPointInRect(p,[self controlAt:i])) return YES;
+    return NO;
+}
+- (BOOL)directHit:(NSPoint)p modifiers:(NSEventModifierFlags)flags {
+    if (self.tool || shelf().confirming || (flags & (NSEventModifierFlagOption|NSEventModifierFlagControl)) ||
+        [self overControl:p]) return NO;
+    RSPinPanel *pin = (RSPinPanel *)self.window;
+    return pin.picture && [self.readyText hasTextAt:p frame:imageFrame(self.bounds,pin.picture.size)];
+}
 - (void)selectTool:(RSPinOperation)tool {
     BOOL leavingReview = self.reading.reviewing;
+    self.selectionMenuToken = nil;
+    [self discardDirect];
+    self.textTracking = NO;
     [self.readingRequest cancel];
     self.readingRequest = nil;
     self.reading = nil;
@@ -490,7 +588,22 @@ static NSDictionary *textStyle(CGFloat size) {
 - (void)readText:(id)sender {
     RSPinPanel *pin = (RSPinPanel *)self.window;
     if (!pin.picture || pin.working || !pin.visible || pin.ignoresMouseEvents ||
-        self.tool || shelf().confirming || ![shelf().pins containsObject:pin]) return;
+        (self.tool && !self.temporaryReading) || shelf().confirming || ![shelf().pins containsObject:pin]) return;
+    RSPinReading *ready = self.readyText;
+    if (ready) {
+        self.temporaryReading = self.textTracking = NO;
+        [ready endSelectionDrag];
+        self.reading = ready;
+        self.tool = RSReadText;
+        [pin makeKeyWindow];
+        [pin makeFirstResponder:self];
+        [pin invalidateCursorRectsForView:self];
+        self.needsDisplay = YES;
+        return;
+    }
+#ifdef RUSTSHOT_SMOKE
+    if (pinDirectFixture) return;
+#endif
     if (shelf().batchActive || shelf().pending >= MaxPending) {
         [shelf() report:label(@"图片处理中，请稍后重试。", @"Images are busy. Try again shortly.")];
         return;
@@ -498,10 +611,8 @@ static NSDictionary *textStyle(CGFloat size) {
     CGImageRef image = [pin.picture CGImageForProposedRect:NULL context:nil hints:nil];
     if (!image) return;
     id pixels = CFBridgingRelease(CGImageRetain(image));
-    VNRecognizeTextRequest *request = [VNRecognizeTextRequest new];
-    request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-    request.recognitionLanguages = @[@"zh-Hans",@"en-US"];
-    request.usesLanguageCorrection = NO;
+    VNRecognizeTextRequest *request = pinReadRequest();
+    __weak NSImage *source = pin.picture;
     [self selectTool:RSReadText];
     self.readingRequest = request;
     [pin makeKeyWindow];
@@ -523,8 +634,8 @@ static NSDictionary *textStyle(CGFloat size) {
                 if (!canvas || canvas.readingRequest != request) return;
                 canvas.readingRequest = nil;
                 RSPinPanel *current = (RSPinPanel *)canvas.window;
-                if (!current.visible || ![shelf().pins containsObject:current] ||
-                    current.working || canvas.tool != RSReadText) {
+                if (!current.visible || ![shelf().pins containsObject:current] || !source ||
+                    current.picture != source || current.working || canvas.tool != RSReadText) {
                     [canvas selectTool:RSNone];
                     return;
                 }
@@ -535,19 +646,30 @@ static NSDictionary *textStyle(CGFloat size) {
                     return;
                 }
                 canvas.reading = result;
+                if (pinDirectAllowed(current)) {
+                    canvas.direct = pinDirectTicket(current);
+                    canvas.direct.result = result;
+                }
                 canvas.needsDisplay = YES;
             });
         }
     });
 }
 - (void)selectReading:(id)sender {
+    self.selectionMenuToken = nil;
+    self.textTracking = NO;
     [self.reading selectAll];
     self.needsDisplay = YES;
 }
 - (void)reviewPrivate:(id)sender {
-    if (((RSPinPanel *)self.window).locked) return;
+    if ([sender isKindOfClass:NSMenuItem.class] && (!self.selectionMenuToken ||
+        [(NSMenuItem *)sender representedObject] != self.selectionMenuToken)) return;
+    if (((RSPinPanel *)self.window).locked || (self.temporaryReading && self.readyText != self.reading)) return;
     [self.reading beginReview];
     if (self.reading.reviewing) {
+        self.textTracking = self.temporaryReading = NO;
+        self.selectionMenuToken = nil;
+        [self discardDirect];
         // Hiding or dismissing the tool can clear its preview without applying
         // masks. Keep those pixels out of recovery even after such a dismissal.
         RSPinPanel *pin = (RSPinPanel *)self.window;
@@ -574,7 +696,8 @@ static NSDictionary *textStyle(CGFloat size) {
         [shelf() refresh];
         [self.window invalidateCursorRectsForView:self];
         self.needsDisplay = YES;
-    } else [self selectTool:RSNone];
+    } else if (self.reading && self.readyText == self.reading) [self clearTextMode];
+    else [self selectTool:RSNone];
 }
 - (void)cancelOperation:(id)sender {
     RSPinPanel *pin = (RSPinPanel *)self.window;
@@ -584,6 +707,26 @@ static NSDictionary *textStyle(CGFloat size) {
     else {
         if (pin.keyWindow && !pin.working && !pin.locked && !shelf().confirming) [pin closePin:sender];
     }
+}
+- (void)useSelection:(NSMenuItem *)item {
+    RSPinPanel *pin = (RSPinPanel *)self.window;
+    if (!self.selectionMenuToken || item.representedObject != self.selectionMenuToken ||
+        self.tool != RSReadText || self.reading.reviewing || pin.working || !pin.visible ||
+        pin.finishingPin || pin.ignoresMouseEvents || shelf().confirming || ![shelf().pins containsObject:pin] ||
+        (self.temporaryReading && self.readyText != self.reading)) return;
+    self.selectionMenuToken = nil;
+    NSString *text = self.reading.selectedText;
+    if (!text.length) return;
+    if (!item.tag) { [pin copyContent:self]; return; }
+    // Explicitly create a separate, editable text pin. A cancelled redaction
+    // or private history entry must never seed a recoverable snapshot.
+    if (pin.privacy.current) return;
+    if ([shelf() addText:text] != PinOK) {
+        [shelf() report:label(@"无法新建文字贴图，请检查贴图数量。",@"Cannot create a text pin. Check the pin limit.")];
+        return;
+    }
+    RSPinPanel *created = shelf().pins.lastObject;
+    if (created != pin && [created.text isEqual:text]) [created editText:self];
 }
 - (NSMenu *)readingMenu {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
@@ -612,8 +755,17 @@ static NSDictionary *textStyle(CGFloat size) {
         menuAction(menu,label(@"取消打码预览  Esc", @"Cancel Preview  Esc"),self,@selector(exitReading:));
         return menu;
     }
-    menuAction(menu,label(@"复制所选文字  ⌘C", @"Copy Selected Text  ⌘C"),pin,
-               @selector(copyContent:)).enabled = self.reading.selectedText.length > 0;
+    self.selectionMenuToken = [NSObject new];
+    NSMenuItem *copy = menuAction(menu,label(@"复制所选文字  ⌘C", @"Copy Selected Text  ⌘C"),self,
+                                  @selector(useSelection:));
+    copy.tag = 0;
+    copy.representedObject = self.selectionMenuToken;
+    copy.enabled = self.reading.selectedText.length > 0;
+    NSMenuItem *edit = menuAction(menu,label(@"将选区贴为文字并编辑…",@"Edit Selection in a New Text Pin…"),
+                                  self,@selector(useSelection:));
+    edit.tag = 1;
+    edit.representedObject = self.selectionMenuToken;
+    edit.enabled = copy.enabled && !pin.privacy.current;
     menuAction(menu,label(@"全选文字  ⌘A", @"Select All Text  ⌘A"),self,
                @selector(selectReading:)).enabled = self.reading != nil;
     if (self.reading) {
@@ -623,10 +775,13 @@ static NSDictionary *textStyle(CGFloat size) {
         NSString *title = self.reading.canReview ?
             label(@"隐私信息打码…", @"Review Private Information…") :
             label(@"暂无可定位的隐私候选", @"No Reliable Matches");
-        menuAction(menu,title,self,@selector(reviewPrivate:)).enabled = self.reading.canReview && !pin.locked;
+        NSMenuItem *review = menuAction(menu,title,self,@selector(reviewPrivate:));
+        review.representedObject = self.selectionMenuToken;
+        review.enabled = self.reading.canReview && !pin.locked;
     }
     [menu addItem:NSMenuItem.separatorItem];
-    menuAction(menu,label(@"退出选字  Esc", @"Exit Text Selection  Esc"),self,@selector(exitReading:));
+    menuAction(menu,self.temporaryReading ? label(@"取消选择  Esc", @"Clear Selection  Esc") :
+               label(@"退出选字  Esc", @"Exit Text Selection  Esc"),self,@selector(exitReading:));
     return menu;
 }
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
@@ -689,6 +844,11 @@ static NSDictionary *textStyle(CGFloat size) {
         }
     }
     if (self.tool == RSReadText) {
+        if (self.temporaryReading && !keys && !event.isARepeat &&
+            [event.charactersIgnoringModifiers.lowercaseString isEqual:@"e"]) {
+            [self readText:self];
+            return;
+        }
         if (event.keyCode == 53) { [self exitReading:self]; return; }
         if (event.keyCode == 36 || event.keyCode == 76) { [self applyPrivate:self]; return; }
     } else if (!self.tool && !(event.modifierFlags & (NSEventModifierFlagCommand |
@@ -713,8 +873,17 @@ static NSDictionary *textStyle(CGFloat size) {
         owner:self userInfo:nil];
     [self addTrackingArea:self.tracking];
 }
-- (void)mouseEntered:(NSEvent *)event { self.hovering = YES; self.needsDisplay = YES; }
-- (void)mouseExited:(NSEvent *)event { self.hovering = NO; self.needsDisplay = YES; }
+- (void)mouseEntered:(NSEvent *)event {
+    self.hovering = YES;
+    self.needsDisplay = YES;
+    if (!self.direct && !self.tool && ((RSPinPanel *)self.window).picture) pinScheduleDirect();
+}
+- (void)mouseExited:(NSEvent *)event {
+    if (!self.tool && self.direct.result && NSCursor.currentCursor == NSCursor.IBeamCursor)
+        [NSCursor.arrowCursor set];
+    self.hovering = NO;
+    self.needsDisplay = YES;
+}
 - (NSRect)controlAt:(NSInteger)index {
     return NSMakeRect(NSMaxX(self.bounds) - 28 - 26 * index, NSMaxY(self.bounds) - 28, 23, 23);
 }
@@ -742,6 +911,7 @@ static NSDictionary *textStyle(CGFloat size) {
         [edge fill];
     } else if (pin.picture) {
         [pin.picture drawInRect:imageFrame(rect, pin.picture.size)];
+        if (!self.direct && !self.tool && !pin.working && !pin.compact) pinScheduleDirect();
     } else {
         CGFloat scale = MIN(rect.size.width / pin.natural.width, rect.size.height / pin.natural.height);
         [pin.preview drawWithRect:NSInsetRect(rect, 14 * scale, 12 * scale)
@@ -770,13 +940,17 @@ static NSDictionary *textStyle(CGFloat size) {
         } else if (self.tool == RSPick) {
             hint = self.sample ?: label(@"点击复制色值 · 右键取消", @"Click to copy HEX · Right-click cancels");
         } else if (self.tool == RSReadText) {
-            [self.reading drawInFrame:imageFrame(rect,pin.picture.size)];
+            if (self.temporaryReading) [self.reading drawSelectionInFrame:imageFrame(rect,pin.picture.size)];
+            else [self.reading drawInFrame:imageFrame(rect,pin.picture.size)];
             if (!self.reading) hint = label(@"本机识别中 · Esc 取消", @"Reading locally · Esc cancels");
             else if (self.reading.reviewing) {
                 hint = [NSString stringWithFormat:label(@"已选 %lu/%lu · 点击框选 · 回车确认 · Esc 取消",
                     @"%lu/%lu · Click to select · Return applies · Esc cancels"),
                     (unsigned long)self.reading.checkedCount,(unsigned long)self.reading.matchCount];
-            } else hint = label(@"拖选文字 · ⌘C 复制 · 右键打码 · Esc 退出",
+            } else if (self.temporaryReading)
+                hint = label(@"⌘C 复制 · E 连续选字 · 单击或 Esc 取消",
+                             @"⌘C copy · E keep selecting · Click or Esc to clear");
+            else hint = label(@"拖选文字 · ⌘C 复制 · 右键打码 · Esc 退出",
                                 @"Select text · ⌘C copy · Right-click to redact · Esc exits");
         }
         NSDictionary *style = @{NSForegroundColorAttributeName:NSColor.whiteColor,
@@ -806,6 +980,11 @@ static NSDictionary *textStyle(CGFloat size) {
     return [(RSPinPanel *)self.window pinMenu];
 }
 - (void)mouseMoved:(NSEvent *)event {
+    if (!self.tool && self.direct.result) {
+        NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+        [([self directHit:p modifiers:event.modifierFlags] ? NSCursor.IBeamCursor : NSCursor.arrowCursor) set];
+        return;
+    }
     if (self.tool == RSReadText) {
         NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
         BOOL moved = (self.pointer.y > NSMidY(self.bounds)) != (p.y > NSMidY(self.bounds));
@@ -829,10 +1008,7 @@ static NSDictionary *textStyle(CGFloat size) {
 }
 - (void)mouseDragged:(NSEvent *)event {
     if (self.tool == RSReadText) {
-        self.pointer = [self convertPoint:event.locationInWindow fromView:nil];
-        RSPinPanel *pin = (RSPinPanel *)self.window;
-        [self.reading extendTo:self.pointer frame:imageFrame(self.bounds,pin.picture.size)];
-        self.needsDisplay = YES;
+        [self continueTextGesture:event release:NO];
         return;
     }
     if (!self.draggingCrop) return;
@@ -840,6 +1016,7 @@ static NSDictionary *textStyle(CGFloat size) {
     self.needsDisplay = YES;
 }
 - (void)mouseUp:(NSEvent *)event {
+    if (self.tool == RSReadText) { [self continueTextGesture:event release:YES]; return; }
     if (!self.draggingCrop) return;
     RSPinPanel *pin = (RSPinPanel *)self.window;
     NSRect frame = imageFrame(self.bounds, pin.picture.size);
@@ -863,10 +1040,20 @@ static NSDictionary *textStyle(CGFloat size) {
     if (self.tool == RSReadText) {
         if (event.modifierFlags & NSEventModifierFlagControl)
             [NSMenu popUpContextMenu:self.readingMenu withEvent:event forView:self];
-        else {
+        else if (self.reading.reviewing) {
             self.pointer = p;
             [self.reading startAt:p frame:imageFrame(self.bounds,pin.picture.size)];
             self.needsDisplay = YES;
+        } else if (self.reading) {
+            BOOL move = (event.modifierFlags & NSEventModifierFlagOption) != 0;
+            BOOL temporary = self.temporaryReading;
+            if (move || (temporary && ![self.readyText hasTextAt:p frame:imageFrame(self.bounds,pin.picture.size)])) {
+                // Buttons that were hidden before this click cannot activate
+                // until a fresh mouse-down after the selection has cleared.
+                if (temporary) [self clearTextMode];
+                else { [self.reading clearSelection]; self.textTracking = NO; self.needsDisplay = YES; }
+                if (!pin.locked && !pin.working) [pin performWindowDragWithEvent:event];
+            } else [self beginTextGesture:p clicks:event.clickCount temporary:temporary];
         }
         return;
     }
@@ -891,11 +1078,18 @@ static NSDictionary *textStyle(CGFloat size) {
         [NSMenu popUpContextMenu:pin.pinMenu withEvent:event forView:self];
     } else if (self.hovering && NSPointInRect(p, [self controlAt:2])) {
         [pin toggleLock:self];
+    } else if ([self directHit:p modifiers:event.modifierFlags]) {
+        [self beginTextGesture:p clicks:event.clickCount temporary:YES];
     } else if (self.hasTextBody && !(event.modifierFlags & NSEventModifierFlagOption) &&
                NSPointInRect(p,NSInsetRect(self.bounds,7,7))) {
         [pin beginTextAt:event];
     } else if (!pin.locked) {
-        if (event.clickCount == 2) [pin recover:self];
+        if (event.clickCount == 2 && pin.picture && !pin.compact &&
+            !(event.modifierFlags & NSEventModifierFlagOption)) {
+            if (!pin.working && !shelf().confirming && !pin.finishingPin &&
+                (!self.suppressCloseUntil || event.timestamp > self.suppressCloseUntil))
+                [pin closePin:self];
+        } else if (event.clickCount == 2 && !(event.modifierFlags & NSEventModifierFlagOption)) [pin recover:self];
         else [pin performWindowDragWithEvent:event];
     }
 }
@@ -1351,6 +1545,19 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     return (self.picture || self.text) && !self.ignoresMouseEvents && !self.finishingPin;
 }
 - (BOOL)canBecomeMainWindow { return NO; }
+- (void)resignKeyWindow {
+    RSPinCanvas *canvas = (RSPinCanvas *)self.contentView;
+    if ([canvas isKindOfClass:RSPinCanvas.class] && canvas.textTracking) {
+        canvas.textTracking = NO;
+        [canvas.reading endSelectionDrag];
+        if (canvas.temporaryReading && !canvas.reading.selectedText.length) [canvas clearTextMode];
+    }
+    [super resignKeyWindow];
+}
+- (void)orderFrontRegardless {
+    [super orderFrontRegardless];
+    if (self.picture && !self.finishingPin) pinScheduleDirect();
+}
 - (void)concealManagerPreview {
     // Clear the live controls immediately. The next renderList is coalesced
     // on the main queue and may run after a snapshot dialog opens.
@@ -1389,9 +1596,11 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
 - (void)resetZoom:(id)sender { [self zoomBy:1 / self.zoom]; }
 - (void)toggleCompact:(id)sender {
     if (self.locked || self.working || self.finishingPin || ((RSPinCanvas *)self.contentView).tool) return;
+    [(RSPinCanvas *)self.contentView discardDirect];
     self.compact = !self.compact;
     [self invalidateCursorRectsForView:self.contentView];
     [self refit];
+    self.contentView.needsDisplay = YES;
 }
 - (void)recover:(id)sender {
     if (self.input) {
@@ -1414,7 +1623,10 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
 }
 - (void)toggleLock:(id)sender {
     if (self.input) return;
-    if (self.picture) ++self.contentEpoch;
+    if (self.picture) {
+        [(RSPinCanvas *)self.contentView discardDirect];
+        ++self.contentEpoch;
+    }
     self.locked = !self.locked;
     [self invalidateCursorRectsForView:self.contentView];
     self.contentView.needsDisplay = YES;
@@ -1472,6 +1684,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     if (self.working) return;
     RSPinCanvas *canvas = (RSPinCanvas *)self.contentView;
     if (canvas.tool == RSReadText) {
+        if (canvas.temporaryReading && canvas.readyText != canvas.reading) { [canvas discardDirect]; return; }
         NSString *selection = canvas.reading.selectedText;
         if (selection.length) [self copyHex:selection];
         else NSBeep();
@@ -1499,6 +1712,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     if (!picture) return label(@"无法处理图片。",@"Could not process this image.");
     CGFloat scale = self.natural.width/self.picture.size.width;
     if (change.privacy.current) [self concealManagerPreview];
+    [(RSPinCanvas *)self.contentView discardDirect];
     ++self.contentEpoch;
     self.history = change;
     self.png = png;
@@ -1506,6 +1720,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     self.natural = NSMakeSize(size.width*scale,size.height*scale);
     self.cost = change.cost;
     [self refit];
+    self.contentView.needsDisplay = YES;
     return nil;
 }
 - (void)editImage:(id)sender {
@@ -1993,8 +2208,13 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
         [menu addItem:NSMenuItem.separatorItem];
     }
     if (self.png) {
-        menuAction(menu, label(@"识别并选取文字…  E", @"Select Text in Image…  E"), canvas,
+        menuAction(menu, label(@"连续选字与打码…  E", @"Select Text and Redact…  E"), canvas,
                    @selector(readText:)).enabled = !self.working;
+        NSMenuItem *direct = menuAction(menu, label(@"图片贴图直接选字（本机识别）",
+            @"Select Text Directly on Image Pins (On Device)"),canvas,@selector(toggleDirect:));
+        direct.state = pinDirectEnabled() ? NSControlStateValueOn : NSControlStateValueOff;
+        direct.toolTip = label(@"拖选文字，双击选词，三击选行。⌥ 拖动贴图。较大图片请按 E。",
+            @"Drag text, double-click a word or triple-click a line. Option-drag to move. Use E for larger images.");
         menuAction(menu, label(@"标注图片…  空格", @"Annotate Image…  Space"), self, @selector(editImage:)).enabled =
             !self.locked && !self.working && !self.redacting && canvas.tool == RSNone;
         NSMenuItem *crop = menuAction(menu, label(@"拖动裁剪…", @"Drag to Crop…"), self, @selector(operate:));
@@ -2136,6 +2356,7 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
 - (void)terminating:(NSNotification *)event {
     ++self.generation;
     [self.recent terminate];
+    for (RSPinPanel *pin in self.pins.copy) [(RSPinCanvas *)pin.contentView discardDirect];
 }
 - (void)screensChanged:(NSNotification *)event {
     for (RSPinPanel *pin in self.pins.copy) {
@@ -2963,10 +3184,12 @@ bool rustshot_macos_pin_test_compact(void) {
 @interface RSPinKeyFixture : RSPinPanel
 @property NSInteger result;
 @property BOOL simulatedVisible;
+@property NSUInteger moves;
 @end
 @implementation RSPinKeyFixture
 - (BOOL)isKeyWindow { return YES; }
 - (void)makeKeyWindow {}
+- (void)performWindowDragWithEvent:(NSEvent *)event { self.moves++; }
 - (NSRect)editorBounds { return NSMakeRect(0,0,1000,700); }
 - (BOOL)isVisible { return self.simulatedVisible || [super isVisible]; }
 - (void)refit {
@@ -3035,10 +3258,178 @@ static int pinInlineSmoke(RSPinKeyFixture *pin) {
     }
 }
 
+// A hidden AppKit panel exercises real mouse, keyboard, menu and history
+// dispatch. The fixture intercepts dragging, closing and clipboard publishing.
+static int pinDirectSelectionSmoke(void) {
+    if (!pinDirectSize(NSMakeSize(2000,2000)) || pinDirectSize(NSMakeSize(2001,2000)) ||
+        pinDirectSize(NSMakeSize(4097,1)) || pinDirectSize(NSZeroSize)) return 41;
+    RSPinKeyFixture *pin = [[RSPinKeyFixture alloc] initWithContentRect:NSMakeRect(0,0,400,200)
+        styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
+        backing:NSBackingStoreBuffered defer:NO];
+    pin.releasedWhenClosed = NO;
+    RSPinCanvas *view = [[RSPinCanvas alloc] initWithFrame:pin.contentView.bounds];
+    pin.contentView = view;
+    CGContextRef ctx = pinBitmap(200,100,NULL);
+    if (!ctx) return 42;
+    CGContextSetRGBFillColor(ctx,1,1,1,1);
+    CGContextFillRect(ctx,CGRectMake(0,0,200,100));
+    id pixels = CFBridgingRelease(CGBitmapContextCreateImage(ctx));
+    CGContextRelease(ctx);
+    if (!pixels) return 42;
+    pin.natural = NSMakeSize(200,100);
+    pin.zoom = 2;
+    pin.picture = [[NSImage alloc] initWithCGImage:(__bridge CGImageRef)pixels size:pin.natural];
+    pin.png = pngData((__bridge CGImageRef)pixels);
+    pin.simulatedVisible = YES;
+    NSUInteger pending = pendingPinEdits;
+    [shelf().pins addObject:pin];
+    @try {
+        RSPinDirect *old = pinDirectTicket(pin);
+        view.direct = old;
+        pin.picture = [[NSImage alloc] initWithCGImage:(__bridge CGImageRef)pixels size:pin.natural];
+        pinDirectFinish(view,old,rsDirectReadingFixture());
+        if (view.direct) return 43;
+        view.direct = pinDirectTicket(pin);
+        ++pin.contentEpoch;
+        pinDirectFinish(view,view.direct,rsDirectReadingFixture());
+        if (view.direct) return 44;
+        RSPinDirect *ticket = pinDirectTicket(pin);
+        view.direct = ticket;
+        pinDirectFinish(view,old,rsDirectReadingFixture());
+        if (view.direct != ticket || ticket.result || pinCheckTarget(pin,pin.picture)) return 45;
+        pinDirectFinish(view,ticket,rsDirectReadingFixture());
+        if (!view.readyText || view.tool || view.reading || !sessionCaptureOne(pin) ||
+            pinCheckTarget(pin,pin.picture) || pending != pendingPinEdits) return 46;
+        NSRect frame = imageFrame(view.bounds,pin.picture.size);
+        NSPoint a = NSMakePoint(NSMinX(frame)+NSWidth(frame)*.125,NSMinY(frame)+NSHeight(frame)*.68);
+        NSPoint b = NSMakePoint(NSMidX(frame),NSMinY(frame)+NSHeight(frame)*.26);
+        NSPoint blank = NSMakePoint(NSMidX(frame),NSMidY(frame));
+        if (![view directHit:a modifiers:0] || [view directHit:a modifiers:NSEventModifierFlagOption] ||
+            [view directHit:blank modifiers:0] || [view directHit:a modifiers:NSEventModifierFlagControl])
+            return 47;
+        __block NSTimeInterval stamp = 1;
+        void (^mouse)(NSEventType, NSPoint, NSInteger, NSEventModifierFlags) =
+            ^(NSEventType type, NSPoint p, NSInteger count, NSEventModifierFlags flags) {
+                NSEvent *event = [NSEvent mouseEventWithType:type location:[view convertPoint:p toView:nil]
+                    modifierFlags:flags timestamp:stamp windowNumber:0 context:nil
+                    eventNumber:1 clickCount:count pressure:1];
+                if (type == NSEventTypeLeftMouseDown) [view mouseDown:event];
+                else if (type == NSEventTypeLeftMouseDragged) [view mouseDragged:event];
+                else [view mouseUp:event];
+            };
+        void (^click)(NSPoint, NSInteger) = ^(NSPoint p, NSInteger count) {
+            mouse(NSEventTypeLeftMouseDown,p,count,0);
+            mouse(NSEventTypeLeftMouseUp,p,count,0);
+        };
+        void (^key)(unsigned short, NSString *, NSEventModifierFlags) =
+            ^(unsigned short code, NSString *s, NSEventModifierFlags flags) {
+                NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                    modifierFlags:flags timestamp:stamp windowNumber:0 context:nil
+                    characters:s charactersIgnoringModifiers:s isARepeat:NO keyCode:code];
+                if (flags) [view performKeyEquivalent:event]; else [view keyDown:event];
+            };
+        [view mouseEntered:nil];
+        click(a,1);
+        if (view.tool || view.reading || !view.readyText || pin.moves) return 48;
+        mouse(NSEventTypeLeftMouseDown,a,1,0);
+        mouse(NSEventTypeLeftMouseDragged,b,1,0);
+        mouse(NSEventTypeLeftMouseUp,b,1,0);
+        if (!view.temporaryReading || ![view.reading.selectedText isEqual:@"Alpha 🎨\nBravo beta"] ||
+            sessionCaptureOne(pin) || !pinCheckTarget(pin,pin.picture)) return 49;
+        key(8,@"c",NSEventModifierFlagCommand);
+        if (pin.result != 1) return 50;
+        NSMenuItem *stale = [view.readingMenu itemAtIndex:0];
+        key(53,@"\x1b",0);
+        pin.result = 0;
+        [view useSelection:stale];
+        if (pin.result || view.tool || view.reading || !view.readyText || !view.hovering) return 51;
+        click(blank,2); // trailing double click after a drag cannot close
+        if (pin.result) return 52;
+        stamp += NSEvent.doubleClickInterval + 1;
+        key(1,@"s",NSEventModifierFlagCommand);
+        if (pin.result != 4) return 53;
+        key(49,@" ",0);
+        if (pin.result != 3) return 54;
+        click(a,2);
+        if (![view.reading.selectedText isEqual:@"Alpha"]) return 55;
+        click(b,3);
+        if (![view.reading.selectedText isEqual:@"Bravo beta"]) return 56;
+        click(a,1);
+        if (view.tool || !view.readyText) return 57;
+        NSRect close = [view controlAt:0];
+        pin.result = 0;
+        click(NSMakePoint(NSMidX(close),NSMidY(close)),1);
+        if (pin.result != 6) return 58;
+        pin.result = 0;
+        mouse(NSEventTypeLeftMouseDown,a,1,NSEventModifierFlagOption);
+        if (pin.moves != 1 || view.tool) return 59;
+        key(14,@"e",0);
+        click(a,1);
+        if (view.tool != RSReadText || view.temporaryReading || view.reading.selectedText) return 60;
+        click(blank,2);
+        if (pin.result || view.tool != RSReadText) return 61;
+        key(53,@"\x1b",0);
+        if (pin.result || view.tool || !view.readyText) return 62;
+        click(blank,2);
+        if (pin.result != 6) return 63;
+        pin.result = 0;
+        click(b,2);
+        key(53,@"\x1b",0);
+        if (pin.result || view.tool) return 64;
+        key(53,@"\x1b",0);
+        if (pin.result != 6) return 65;
+        pin.result = 0;
+        pin.locked = YES;
+        click(blank,2);
+        if (pin.result) return 66;
+        click(a,2);
+        click(blank,1);
+        if (view.tool || pin.moves != 1) return 67;
+        pin.locked = NO;
+        click(b,2);
+        [view reviewPrivate:nil];
+        if (view.direct || view.temporaryReading || !view.reading.reviewing || !pin.privacy.current ||
+            sessionCaptureOne(pin)) return 72;
+        [view exitReading:nil];
+        if (view.tool != RSReadText || view.reading.reviewing || view.reading.selectedText) return 73;
+        [view exitReading:nil];
+        if (view.tool || view.reading || pinDirectAllowed(pin) || sessionCaptureOne(pin)) return 74;
+        pin.history = nil;
+        view.direct = pinDirectTicket(pin);
+        pinDirectFinish(view,view.direct,rsDirectReadingFixture());
+        [view selectTool:RSPick];
+        if (view.direct || view.reading || view.tool != RSPick) return 68;
+        [view selectTool:RSNone];
+        view.direct = pinDirectTicket(pin);
+        pin.compact = YES;
+        pinDirectFinish(view,view.direct,rsDirectReadingFixture());
+        if (view.direct) return 69;
+        pin.compact = NO;
+        view.direct = pinDirectTicket(pin);
+        pin.history = pinProtectHistory(nil);
+        pinDirectFinish(view,view.direct,rsDirectReadingFixture());
+        if (view.direct || sessionCaptureOne(pin)) return 70;
+        pin.history = nil;
+        view.direct = pinDirectTicket(pin);
+        ticket = view.direct;
+        [pin orderOut:nil];
+        pinDirectFinish(view,ticket,rsDirectReadingFixture());
+        if (view.direct || view.tool || view.reading || pending != pendingPinEdits) return 71;
+        return 0;
+    } @finally {
+        pin.simulatedVisible = NO;
+        [view selectTool:RSNone];
+        [shelf().pins removeObjectIdenticalTo:pin];
+    }
+}
+
 int rustshot_pin_shortcuts_smoke(void) {
     if (!NSThread.isMainThread) return 1;
     @autoreleasepool {
+        pinDirectFixture = YES;
         @try {
+            int direct = pinDirectSelectionSmoke();
+            if (direct) return direct;
             RSPinKeyFixture *pin = [[RSPinKeyFixture alloc] initWithContentRect:NSMakeRect(0,0,400,200)
                 styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
                 backing:NSBackingStoreBuffered defer:NO];
@@ -3130,6 +3521,7 @@ int rustshot_pin_shortcuts_smoke(void) {
             if (pin.result != 6 || pin.visible) return 12;
             return 0;
         } @catch (NSException *error) { return 13; }
+        @finally { pinDirectFixture = NO; }
     }
 }
 #endif

@@ -12,6 +12,9 @@ use crate::model::{hash_files, ClipKind, ClipRecord, FavorRecord};
 mod image_identity_cache;
 #[path = "store_history_ocr.rs"]
 mod history_ocr;
+#[cfg(any(windows, target_os = "macos", test))]
+#[path = "store_history_transfer.rs"]
+mod history_transfer;
 pub(crate) use image_identity_cache::PreparedImageIdentities;
 #[path = "store_reopen.rs"]
 mod reopen_storage;

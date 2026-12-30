@@ -189,7 +189,9 @@ impl ManagementPage {
             .map(|sections| {
                 #[cfg(any(windows, target_os = "macos"))]
                 let sections = sections.when(self.embedded_data, |sections| {
-                    sections.child(view.favorite_transfer())
+                    sections
+                        .child(view.local_transfer(transfer::Package::Favorites))
+                        .child(view.local_transfer(transfer::Package::History))
                 });
                 if cfg!(all(windows, feature = "fusion")) {
                     sections.child(history).child(maintenance)

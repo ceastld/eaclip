@@ -1,5 +1,5 @@
-//! Local favorites transfers use the same retained page and leave barrier
-//! as the other data controls. A preview is never a write authorization.
+//! History and favorites share one transfer slot and the settings leave
+//! barrier. A preview is never a write authorization.
 use cliphost_core::i18n::tr;
 use std::{
     path::Path,
@@ -13,11 +13,35 @@ use std::{
 #[path = "macos_favorite_export.rs"]
 pub(crate) mod macos_favorite_export;
 
+#[path = "macos_history_transfer.rs"]
+mod history;
+
 type Ticket = Arc<AtomicBool>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Package {
+    Favorites,
+    History,
+}
+
+impl Package {
+    fn accepts(self, path: &Path) -> bool {
+        match self {
+            Self::Favorites => archive(path),
+            Self::History => history::archive(path),
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+enum LocalPlan {
+    Favorites(cliphost_core::host::LocalFavoriteTransfer),
+    History(cliphost_core::host::LocalHistoryTransfer, history::Summary),
+}
 
 #[cfg(any(windows, target_os = "macos"))]
 pub(in crate::management) struct ReviewedPlan {
-    plan: cliphost_core::host::LocalFavoriteTransfer,
+    plan: LocalPlan,
     // Reject an old preview even if a hidden settings window reused its HWND.
     #[cfg(windows)]
     picker: cliphost_core::host::NativePickerWindowRequest,
@@ -34,6 +58,8 @@ enum Phase<P> {
 pub(in crate::management) struct State<P> {
     ticket: Ticket,
     phase: Phase<P>,
+    package: Package,
+    references: bool,
     feedback: Option<Result<String, String>>,
 }
 
@@ -42,6 +68,8 @@ impl<P> Default for State<P> {
         Self {
             ticket: Arc::default(),
             phase: Phase::Idle,
+            package: Package::Favorites,
+            references: false,
             feedback: None,
         }
     }
@@ -66,12 +94,14 @@ impl<P> State<P> {
         Arc::ptr_eq(&self.ticket, ticket) && !ticket.load(Ordering::Acquire)
     }
 
-    fn begin(&mut self, shown: &Ticket) -> Option<Ticket> {
+    fn begin(&mut self, shown: &Ticket, package: Package) -> Option<Ticket> {
         if self.busy() || !self.current(shown) {
             return None;
         }
         self.ticket = Arc::default();
         self.phase = Phase::Picking;
+        self.package = package;
+        self.references = false;
         self.feedback = None;
         Some(self.ticket.clone())
     }
@@ -88,6 +118,22 @@ impl<P> State<P> {
         if self.current(ticket) && matches!(self.phase, Phase::Reading) {
             self.phase = Phase::Preview(plan);
         }
+    }
+
+    // A second review changes the meaning of confirmation. Invalidate all
+    // callbacks from the previous view, including a delayed double-click.
+    fn review_references(&mut self, ticket: &Ticket, references: bool) -> bool {
+        if self.package != Package::History
+            || !self.current(ticket)
+            || self.references == references
+            || !matches!(self.phase, Phase::Preview(_))
+        {
+            return false;
+        }
+        self.ticket.store(true, Ordering::Release);
+        self.ticket = Arc::default();
+        self.references = references;
+        true
     }
 
     fn confirm(&mut self, ticket: &Ticket) -> Option<P> {
@@ -185,6 +231,7 @@ fn pick_failed() -> String {
 fn windows_choice(
     reply: serde_json::Value,
     import: bool,
+    package: Package,
 ) -> Result<Option<Vec<std::path::PathBuf>>, String> {
     match reply["cancelled"].as_bool() {
         Some(true) => return Ok(None),
@@ -194,10 +241,16 @@ fn windows_choice(
     let path = if import && reply.get("path").is_none() {
         let paths = reply["paths"].as_array().ok_or_else(pick_failed)?;
         let [file] = paths.as_slice() else {
-            return Err(tr(
-                "请只选择一个 .eaclip-favorites 文件。",
-                "Select only one .eaclip-favorites file.",
-            )
+            return Err(match package {
+                Package::Favorites => tr(
+                    "请只选择一个 .eaclip-favorites 文件。",
+                    "Select only one .eaclip-favorites file.",
+                ),
+                Package::History => tr(
+                    "请只选择一个 .eaclip-history 文件。",
+                    "Select only one .eaclip-history file.",
+                ),
+            }
             .into());
         };
         file.as_str()
@@ -215,19 +268,54 @@ fn windows_choice(
 #[cfg(any(windows, target_os = "macos"))]
 mod native {
     use super::super::*;
-    use super::{archive, display_path, pick_failed, size_label, Phase, ReviewedPlan, Ticket};
-    use cliphost_core::host::LocalFavoriteTransfer;
+    use super::{
+        display_path, history, pick_failed, size_label, LocalPlan, Package, Phase, ReviewedPlan,
+        Ticket,
+    };
 
-    fn unavailable() -> String {
-        tr(
-            "请选择本机上的 .eaclip-favorites 文件。",
-            "Choose a local .eaclip-favorites file.",
-        )
+    fn unavailable(package: Package) -> String {
+        match package {
+            Package::Favorites => tr(
+                "请选择本机上的 .eaclip-favorites 文件。",
+                "Choose a local .eaclip-favorites file.",
+            ),
+            Package::History => tr(
+                "请选择本机上的 .eaclip-history 文件。",
+                "Choose a local .eaclip-history file.",
+            ),
+        }
         .to_owned()
     }
 
-    fn portable(plan: &LocalFavoriteTransfer) -> bool {
-        plan.folders != 0 || plan.texts != 0 || plan.images != 0
+    impl LocalPlan {
+        fn history(plan: cliphost_core::host::LocalHistoryTransfer) -> Self {
+            // Compute both projections once on the same worker as the plan.
+            let summary = history::Summary::from(&plan);
+            Self::History(plan, summary)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            match self {
+                Self::Favorites(plan) => plan.path(),
+                Self::History(plan, _) => plan.path(),
+            }
+        }
+
+        fn is_import(&self) -> bool {
+            match self {
+                Self::Favorites(plan) => plan.is_import(),
+                Self::History(plan, _) => plan.is_import(),
+            }
+        }
+
+        fn eligible(&self, references: bool) -> bool {
+            match self {
+                Self::Favorites(plan) => {
+                    !references && (plan.folders != 0 || plan.texts != 0 || plan.images != 0)
+                }
+                Self::History(_, summary) => summary.eligible(references),
+            }
+        }
     }
 
     impl ManagementPage {
@@ -252,6 +340,7 @@ mod native {
 
         fn select_transfer(
             &mut self,
+            package: Package,
             import: bool,
             shown: &Ticket,
             window: &mut Window,
@@ -266,7 +355,7 @@ mod native {
             {
                 return;
             }
-            let Some(ticket) = self.transfer.begin(shown) else {
+            let Some(ticket) = self.transfer.begin(shown, package) else {
                 return;
             };
             let owner = window.window_handle();
@@ -319,7 +408,7 @@ mod native {
                     })
                     .await
                     .map_err(|_| pick_failed())
-                    .and_then(|reply| super::windows_choice(reply, import))
+                    .and_then(|reply| super::windows_choice(reply, import, package))
                 };
                 let picked = this.update_in(cx, |page, window, cx| {
                     cx.notify();
@@ -350,10 +439,10 @@ mod native {
                     if paths.len() != 1
                         || !paths[0].is_absolute()
                         || display_path(&paths[0]).is_none()
-                        || (import && !archive(&paths[0]))
+                        || (import && !package.accepts(&paths[0]))
                     {
                         let error = if import {
-                            unavailable()
+                            unavailable(package)
                         } else {
                             tr("请选择本机上的文件夹。", "Choose a local folder.").to_owned()
                         };
@@ -370,10 +459,20 @@ mod native {
                 let result = cx
                     .background_executor()
                     .spawn(async move {
-                        if import {
-                            host.plan_favorites_import(&paths[0])
-                        } else {
-                            host.plan_favorites_export(&paths[0])
+                        let path = &paths[0];
+                        match (package, import) {
+                            (Package::Favorites, true) => {
+                                host.plan_favorites_import(path).map(LocalPlan::Favorites)
+                            }
+                            (Package::Favorites, false) => {
+                                host.plan_favorites_export(path).map(LocalPlan::Favorites)
+                            }
+                            (Package::History, true) => {
+                                host.plan_history_import(path).map(LocalPlan::history)
+                            }
+                            (Package::History, false) => {
+                                host.plan_history_export(path).map(LocalPlan::history)
+                            }
                         }
                     })
                     .await;
@@ -392,7 +491,9 @@ mod native {
                         page.transfer.finish(&ticket, None);
                     } else {
                         match result {
-                            Ok(plan) if plan.is_import() == import && archive(plan.path()) => {
+                            Ok(plan)
+                                if plan.is_import() == import && package.accepts(plan.path()) =>
+                            {
                                 page.transfer.preview(
                                     &ticket,
                                     ReviewedPlan {
@@ -402,7 +503,9 @@ mod native {
                                     },
                                 )
                             }
-                            Ok(_) => page.transfer.finish(&ticket, Some(Err(unavailable()))),
+                            Ok(_) => page
+                                .transfer
+                                .finish(&ticket, Some(Err(unavailable(package)))),
                             Err(error) => page.transfer.finish(&ticket, Some(Err(error))),
                         }
                     }
@@ -418,9 +521,10 @@ mod native {
             window: &mut Window,
             cx: &mut Context<Self>,
         ) {
+            let references = self.transfer.references;
             if !window.is_window_active()
                 || !self.transfer_allowed(cx)
-                || !matches!(&self.transfer.phase, Phase::Preview(review) if portable(&review.plan))
+                || !matches!(&self.transfer.phase, Phase::Preview(review) if review.plan.eligible(references))
             {
                 return;
             }
@@ -439,6 +543,10 @@ mod native {
                 picker,
             } = review;
             let import = plan.is_import();
+            let added = match &plan {
+                LocalPlan::History(_, summary) if import => Some(summary.added(references)),
+                _ => None,
+            };
             let name = plan
                 .path()
                 .file_name()
@@ -457,13 +565,20 @@ mod native {
                     if !host.native_picker_window_is_current(&picker) {
                         return Err(pick_failed());
                     }
-                    host.commit_favorites_transfer(plan, &cancelled)
+                    match plan {
+                        LocalPlan::Favorites(plan) => host.commit_favorites_transfer(plan, &cancelled),
+                        LocalPlan::History(plan, _) if references => host.commit_history_transfer_with_references(plan, &cancelled),
+                        LocalPlan::History(plan, _) => host.commit_history_transfer(plan, &cancelled),
+                    }
                 }).await;
                 let _ = this.update_in(cx, |page, window, cx| {
                     let visible = page.generation == generation && owner == window.window_handle()
                         && !page.data_leave_locked && page.page == "data";
                     let reply = result.map(|()| {
-                        if import {
+                        if let Some(count) = added {
+                            cliphost_core::trf!("已向剪贴板历史追加 {count} 条，已有记录保持不变。",
+                                "Added {count} items to clipboard history. Existing items are unchanged.")
+                        } else if import {
                             tr("导入完成。请到收藏总目录查看新建的「导入的收藏」。",
                                 "Import complete. Find the new Imported Favorites folder in Favorites.").to_owned()
                         } else {
@@ -478,23 +593,49 @@ mod native {
     }
 
     impl DataView<'_, '_> {
-        pub(in crate::management::data) fn favorite_transfer(&self) -> Div {
+        pub(in crate::management::data) fn local_transfer(&self, package: Package) -> Div {
             let state = &self.page.transfer;
             let tokens = &self.page.tokens.settings;
             let description = || widgets::description(self.palette);
             let mut row = widgets::row(true, false, tokens);
-            let enabled = self.page.transfer_allowed(self.cx);
+            let active = state.package == package;
+            let enabled = self.page.transfer_allowed(self.cx) && (active || !state.busy());
             let token = state.ticket.clone();
-            match &state.phase {
+            let (key, title) = match package {
+                Package::Favorites => ("favorites", tr("本地收藏迁移", "Transfer local favorites")),
+                Package::History => (
+                    "history",
+                    tr(
+                        "剪贴板历史备份与导入",
+                        "Clipboard history backup and import",
+                    ),
+                ),
+            };
+            let phase = if active { &state.phase } else { &Phase::Idle };
+            match phase {
                 Phase::Idle => {
-                    row = row.child(description().child(tr(
-                        "支持收藏夹、纯文本和 EaClip 保存的 PNG、JPEG、GIF。富文本和链接仅保留文字。",
-                        "Transfer folders, plain text and PNG, JPEG or GIF images stored by EaClip. Rich text and links become plain text.",
-                    ))).child(description().child(tr(
-                        "导出到本机文件夹，或导入本地 .eaclip-favorites 文件。文件上限 128 MiB。",
-                        "Choose a local folder to export or a local .eaclip-favorites file to import. Limit 128 MiB.",
-                    )));
-                    if let Some(reply) = &state.feedback {
+                    let (scope, limits, export, import) = match package {
+                        Package::Favorites => (
+                            tr("支持收藏夹、纯文本和 EaClip 保存的 PNG、JPEG、GIF。富文本和链接仅保留文字。",
+                                "Transfer folders, plain text and PNG, JPEG or GIF images stored by EaClip. Rich text and links become plain text."),
+                            tr("导出到本机文件夹，或导入本地 .eaclip-favorites 文件。文件上限 128 MiB。",
+                                "Choose a local folder to export or a local .eaclip-favorites file to import. Limit 128 MiB."),
+                            tr("导出收藏…", "Export favorites…"),
+                            tr("导入收藏…", "Import favorites…"),
+                        ),
+                        Package::History => (
+                            tr("备份文字、链接、富文本、EaClip 保存的 PNG、JPEG、GIF 和文件路径，保留来源、时间和置顶状态。导入仅追加新记录。",
+                                "Back up text, links, rich text, stored PNG, JPEG and GIF images, and file paths, including sources, times and pins. Import adds new items only."),
+                            tr("选择本机文件夹或 .eaclip-history 文件。备份未加密，最多 50,000 条、512 MiB。",
+                                "Choose a local folder or .eaclip-history file. Backups are unencrypted. Maximum 50,000 items and 512 MiB."),
+                            tr("备份历史…", "Back up history…"),
+                            tr("导入历史…", "Import history…"),
+                        ),
+                    };
+                    row = row
+                        .child(description().child(scope))
+                        .child(description().child(limits));
+                    if let Some(reply) = state.feedback.as_ref().filter(|_| active) {
                         let (text, ink) = match reply {
                             Ok(text) => (text, &self.theme.accent),
                             Err(text) => (text, &self.theme.error),
@@ -512,22 +653,14 @@ mod native {
                         )));
                     }
                     let buttons = [
-                        (
-                            "export-favorites",
-                            tr("导出收藏…", "Export favorites…"),
-                            false,
-                        ),
-                        (
-                            "import-favorites",
-                            tr("导入收藏…", "Import favorites…"),
-                            true,
-                        ),
+                        (format!("export-{key}"), export, false),
+                        (format!("import-{key}"), import, true),
                     ];
                     row = row.child(actions().children(buttons.into_iter().map(
                         |(id, label, import)| {
                             let token = token.clone();
                             self.data_button(id, label, Normal, enabled, move |page, window, cx| {
-                                page.select_transfer(import, &token, window, cx)
+                                page.select_transfer(package, import, &token, window, cx)
                             })
                         },
                     )));
@@ -535,7 +668,13 @@ mod native {
                 Phase::Preview(review) => {
                     let plan = &review.plan;
                     let import = plan.is_import();
-                    let (head, confirm) = if import {
+                    let references = state.references;
+                    let (head, confirm) = if references {
+                        (
+                            tr("确认恢复本机文件引用", "Review local file references"),
+                            tr("确认按原路径导入", "Import with file references"),
+                        )
+                    } else if import {
                         (
                             tr("导入预览", "Import preview"),
                             tr("确认导入", "Confirm import"),
@@ -546,51 +685,144 @@ mod native {
                             tr("确认导出", "Confirm export"),
                         )
                     };
+                    let (parts, scope, warning, images, blocked) = match plan {
+                        LocalPlan::Favorites(plan) => (
+                            vec![
+                                format!("{} {}", tr("收藏夹", "Folders"), plan.folders),
+                                format!("{} {}", tr("文本", "Texts"), plan.texts),
+                                format!("{} {}", tr("图片", "Images"), plan.images),
+                                format!("{} {}", tr("跳过", "Skipped"), plan.skipped),
+                                size_label(plan.bytes),
+                            ],
+                            if import {
+                                tr("在总目录新建「导入的收藏」，不覆盖原有收藏。若已开启同步，新内容也按现有设置同步。",
+                                    "Adds a new top-level Imported Favorites folder without overwriting favorites. Existing sync settings apply to imported items.")
+                            } else {
+                                super::export_scope()
+                            },
+                            if import {
+                                tr(
+                                    "文件未加密。请只导入来源可信的文件。",
+                                    "Unencrypted file. Import only if you trust its source.",
+                                )
+                            } else {
+                                super::export_warning()
+                            },
+                            plan.images > 0,
+                            (!review.plan.eligible(false)).then(|| {
+                                tr(
+                                    "没有可迁移的收藏。",
+                                    "No favorites are eligible for transfer.",
+                                )
+                                .to_owned()
+                            }),
+                        ),
+                        LocalPlan::History(_, summary) => (
+                            summary.counts(references),
+                            summary.scope(references),
+                            summary.warning(references),
+                            false,
+                            summary.blocked(references),
+                        ),
+                    };
                     // Wrap between counts, never between a label and its value.
                     let counts = actions()
                         .gap(px(10.))
                         .text_size(px(13.))
                         .text_color(color(&self.theme.text))
                         .children(
-                            [
-                                format!("{} {}", tr("收藏夹", "Folders"), plan.folders),
-                                format!("{} {}", tr("文本", "Texts"), plan.texts),
-                                format!("{} {}", tr("图片", "Images"), plan.images),
-                                format!("{} {}", tr("跳过", "Skipped"), plan.skipped),
-                                size_label(plan.bytes),
-                            ]
-                            .into_iter()
-                            .map(|part| div().flex_none().whitespace_nowrap().child(part)),
+                            parts
+                                .into_iter()
+                                .map(|part| div().flex_none().whitespace_nowrap().child(part)),
                         );
-                    row = row.child(self.heading("folder-open", head))
-                        .child(self.path_label("favorites-transfer-path",
-                            display_path(plan.path()).unwrap_or_default().to_owned(), "", &[]))
+                    row = row
+                        .child(self.heading("folder-open", head))
+                        .child(self.path_label(
+                            format!("{key}-transfer-path"),
+                            display_path(plan.path()).unwrap_or_default().to_owned(),
+                            "",
+                            &[],
+                        ))
                         .child(counts)
-                        .child(description().child(if import {
-                            tr("在总目录新建「导入的收藏」，不覆盖原有收藏。若已开启同步，新内容也按现有设置同步。",
-                                "Adds a new top-level Imported Favorites folder without overwriting favorites. Existing sync settings apply to imported items.")
-                        } else {
-                            super::export_scope()
-                        }))
-                        .when(plan.images > 0, |row| row.child(description().child(super::image_warning())))
-                        .child(description().text_color(color(&self.theme.error)).child(if import {
-                            tr("文件未加密。请只导入来源可信的文件。",
-                                "Unencrypted file. Import only if you trust its source.")
-                        } else {
-                            super::export_warning()
-                        }));
-                    if !portable(plan) {
-                        row = row.child(description().child(tr(
-                            "没有可迁移的收藏。",
-                            "No favorites are eligible for transfer.",
-                        )));
+                        .child(description().child(scope))
+                        .when(images, |row| {
+                            row.child(description().child(super::image_warning()))
+                        })
+                        .child(
+                            description()
+                                .text_color(color(&self.theme.error))
+                                .child(warning),
+                        );
+                    if let Some(text) = blocked {
+                        row = row.child(
+                            description()
+                                .text_color(color(&self.theme.error))
+                                .child(text),
+                        );
+                    }
+                    if let LocalPlan::History(history, summary) = plan {
+                        if references {
+                            row = row.child(
+                                div()
+                                    .id("history-transfer-reference-paths")
+                                    .w_full()
+                                    .min_w_0()
+                                    .max_h(px(140.))
+                                    .overflow_scroll()
+                                    .flex()
+                                    .flex_col()
+                                    .items_start()
+                                    .gap(px(4.))
+                                    .text_size(px(12.))
+                                    .text_color(color(&self.theme.text))
+                                    .children(history.reference_paths().enumerate().map(
+                                        |(i, path)| {
+                                            div()
+                                                .flex_none()
+                                                .whitespace_nowrap()
+                                                .child(format!("{}. {path}", i + 1))
+                                        },
+                                    )),
+                            );
+                        }
+                        if summary.has_references() {
+                            let switch = token.clone();
+                            let (id, label) = if references {
+                                (
+                                    "review-history-text",
+                                    tr("返回默认导入", "Back to paths as text"),
+                                )
+                            } else {
+                                (
+                                    "review-history-references",
+                                    tr(
+                                        "按原路径恢复文件引用并导入…",
+                                        "Restore file references and import…",
+                                    ),
+                                )
+                            };
+                            row = row.child(actions().child(self.data_button(
+                                id,
+                                label,
+                                Link,
+                                enabled,
+                                move |page, window, cx| {
+                                    if window.is_window_active()
+                                        && page.transfer_allowed(cx)
+                                        && page.transfer.review_references(&switch, !references)
+                                    {
+                                        cx.notify();
+                                    }
+                                },
+                            )));
+                        }
                     }
                     let cancel = token.clone();
                     row = row.child(
                         actions()
                             .justify_end()
                             .child(self.data_button(
-                                "cancel-favorites-transfer",
+                                format!("cancel-{key}-transfer"),
                                 tr("取消", "Cancel"),
                                 Normal,
                                 true,
@@ -604,10 +836,14 @@ mod native {
                                 },
                             ))
                             .child(self.data_button(
-                                "confirm-favorites-transfer",
+                                if references {
+                                    "confirm-history-references".to_owned()
+                                } else {
+                                    format!("confirm-{key}-transfer")
+                                },
                                 confirm,
-                                Primary,
-                                enabled && portable(plan),
+                                if references { Danger } else { Primary },
+                                enabled && plan.eligible(references),
                                 move |page, window, cx| {
                                     page.commit_transfer(&token, window, cx);
                                 },
@@ -615,8 +851,17 @@ mod native {
                     );
                 }
                 Phase::Picking | Phase::Reading | Phase::Writing => {
-                    let status = if state.writing() {
+                    let status = if !state.current(&token) {
+                        tr("正在结束当前操作…", "Finishing the current operation…")
+                    } else if package == Package::History && state.writing() {
+                        tr("正在写入，请等待完成…", "Writing history. Please wait…")
+                    } else if state.writing() {
                         tr("正在迁移收藏…", "Transferring favorites…")
+                    } else if package == Package::History && matches!(state.phase, Phase::Reading) {
+                        tr(
+                            "正在检查历史并准备预览…",
+                            "Checking history and preparing the preview…",
+                        )
                     } else if matches!(state.phase, Phase::Reading) {
                         tr(
                             "正在检查收藏并准备预览…",
@@ -626,14 +871,28 @@ mod native {
                         tr("等待选择文件或文件夹…", "Waiting for a file or folder…")
                     };
                     row = row.child(description().child(status));
+                    if package == Package::History
+                        && matches!(state.phase, Phase::Reading)
+                        && state.current(&token)
+                    {
+                        row = row.child(actions().child(self.data_button(
+                            "cancel-history-preview",
+                            tr("取消预览", "Cancel preview"),
+                            Normal,
+                            true,
+                            move |page, _, cx| {
+                                if page.transfer.current(&token)
+                                    && matches!(page.transfer.phase, Phase::Reading)
+                                {
+                                    page.transfer.retire();
+                                    cx.notify();
+                                }
+                            },
+                        )));
+                    }
                 }
             }
-            widgets::section(
-                tr("本地收藏迁移", "Transfer local favorites"),
-                tokens,
-                self.theme,
-            )
-            .child(widgets::card(
+            widgets::section(title, tokens, self.theme).child(widgets::card(
                 [row.into_any_element()],
                 tokens,
                 self.palette,
@@ -657,11 +916,16 @@ mod tests {
             (true, json!({"cancelled":false, "paths":[file]}), file),
             (false, json!({"cancelled":false, "path":folder}), folder),
         ] {
-            let picked = windows_choice(reply.clone(), import).unwrap().unwrap();
+            let picked = windows_choice(reply.clone(), import, Package::Favorites)
+                .unwrap()
+                .unwrap();
             assert_eq!(picked, [PathBuf::from(expected)]);
-            assert!(windows_choice(reply, !import).is_err());
+            assert!(windows_choice(reply, !import, Package::Favorites).is_err());
             let cancel = json!({"cancelled":true, "path":folder, "paths":[file]});
-            assert_eq!(windows_choice(cancel, import).unwrap(), None);
+            assert_eq!(
+                windows_choice(cancel, import, Package::Favorites).unwrap(),
+                None
+            );
         }
         for reply in [
             json!({"cancelled":false, "paths":[file, file]}),
@@ -672,7 +936,7 @@ mod tests {
             json!({"cancelled":false, "paths":[format!("{file} ")]}),
             json!({"paths":[file]}),
         ] {
-            assert!(windows_choice(reply, true).is_err());
+            assert!(windows_choice(reply, true, Package::Favorites).is_err());
         }
     }
 
@@ -680,9 +944,9 @@ mod tests {
     fn macos_favorite_transfer_only_confirms_the_reviewed_plan_once() {
         let mut flow = State::default();
         let shown = flow.ticket.clone();
-        let ticket = flow.begin(&shown).unwrap();
+        let ticket = flow.begin(&shown, Package::Favorites).unwrap();
         assert!(!flow.writing());
-        assert!(flow.begin(&shown).is_none());
+        assert!(flow.begin(&shown, Package::Favorites).is_none());
         assert!(flow.confirm(&ticket).is_none());
         assert!(flow.read(&ticket));
         assert!(flow.confirm(&ticket).is_none());
@@ -694,8 +958,10 @@ mod tests {
         flow.finish(&ticket, Some(Err("failed".into())));
         assert!(!flow.busy());
         assert_eq!(flow.feedback, Some(Err("failed".into())));
-        assert!(flow.begin(&shown).is_none());
-        let retry = flow.begin(&flow.ticket.clone()).unwrap();
+        assert!(flow.begin(&shown, Package::Favorites).is_none());
+        let retry = flow
+            .begin(&flow.ticket.clone(), Package::Favorites)
+            .unwrap();
         flow.finish(&ticket, Some(Ok("late".into())));
         assert!(flow.current(&retry) && flow.feedback.is_none());
     }
@@ -703,21 +969,29 @@ mod tests {
     #[test]
     fn macos_favorite_transfer_closing_or_replacing_cancels_each_stage() {
         let mut flow = State::default();
-        let picking = flow.begin(&flow.ticket.clone()).unwrap();
+        let picking = flow
+            .begin(&flow.ticket.clone(), Package::Favorites)
+            .unwrap();
         flow.retire();
         assert!(!flow.read(&picking));
-        let reading = flow.begin(&flow.ticket.clone()).unwrap();
+        let reading = flow
+            .begin(&flow.ticket.clone(), Package::Favorites)
+            .unwrap();
         assert!(flow.read(&reading));
         flow.retire();
         flow.preview(&reading, 7);
         assert!(flow.confirm(&reading).is_none());
         flow.finish(&reading, Some(Err("stale".into())));
         assert!(!flow.busy() && flow.feedback.is_none());
-        let review = flow.begin(&flow.ticket.clone()).unwrap();
+        let review = flow
+            .begin(&flow.ticket.clone(), Package::Favorites)
+            .unwrap();
         assert!(flow.read(&review));
         flow.preview(&review, 9);
         flow.retire();
-        let writing = flow.begin(&flow.ticket.clone()).unwrap();
+        let writing = flow
+            .begin(&flow.ticket.clone(), Package::Favorites)
+            .unwrap();
         assert!(flow.read(&writing));
         flow.preview(&writing, 11);
         assert!(flow.confirm(&review).is_none());
@@ -726,7 +1000,9 @@ mod tests {
         assert!(writing.load(Ordering::Acquire) && flow.writing());
         flow.finish(&writing, Some(Ok("late".into())));
         assert!(!flow.busy() && flow.feedback.is_none());
-        let final_ticket = flow.begin(&flow.ticket.clone()).unwrap();
+        let final_ticket = flow
+            .begin(&flow.ticket.clone(), Package::Favorites)
+            .unwrap();
         drop(flow);
         assert!(final_ticket.load(Ordering::Acquire));
     }
@@ -745,5 +1021,67 @@ mod tests {
         assert_eq!(size_label(0), "0 B");
         assert_eq!(size_label(1536), "1.5 KiB");
         assert_eq!(size_label(1 << 20), "1.0 MiB");
+    }
+
+    #[test]
+    fn macos_history_transfer_rejects_other_packages_and_multiple_windows_paths() {
+        use serde_json::json;
+        let history = Package::History;
+        let path = Path::new("历史备份.eaclip-history");
+        assert!(history.accepts(path));
+        assert!(!Package::Favorites.accepts(path));
+        for name in [
+            "a.eaclip-favorites",
+            "b.eaclip-history.zip",
+            "c\nd.eaclip-history",
+            "e\u{202e}f.eaclip-history",
+        ] {
+            assert!(!history.accepts(Path::new(name)));
+        }
+        let one = json!({"cancelled":false, "paths":[path]});
+        assert_eq!(
+            windows_choice(one, true, history).unwrap().unwrap(),
+            [path.to_owned()]
+        );
+        let two = json!({"cancelled":false, "paths":[path,path]});
+        assert!(windows_choice(two, true, history)
+            .unwrap_err()
+            .contains(".eaclip-history"));
+        assert!(windows_choice(json!({"cancelled":true}), true, history)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn macos_history_transfer_reference_review_invalidates_previous_buttons() {
+        let mut flow = State::default();
+        let pick = flow.begin(&flow.ticket.clone(), Package::History).unwrap();
+        assert!(!flow.references);
+        assert!(flow.begin(&pick, Package::Favorites).is_none());
+        assert!(!flow.review_references(&pick, true));
+        assert!(flow.read(&pick));
+        flow.preview(&pick, "history");
+        assert!(flow.review_references(&pick, true));
+        assert!(flow.confirm(&pick).is_none());
+        let warning = flow.ticket.clone();
+        assert!(flow.review_references(&warning, false));
+        assert!(!flow.references);
+        assert!(flow.confirm(&warning).is_none());
+        assert!(flow.review_references(&flow.ticket.clone(), true));
+        assert!(flow.confirm(&warning).is_none());
+        let confirmed = flow.ticket.clone();
+        assert_eq!(flow.confirm(&confirmed), Some("history"));
+        flow.retire();
+        assert!(confirmed.load(Ordering::Acquire));
+        assert!(flow.begin(&confirmed, Package::Favorites).is_none());
+        flow.finish(&confirmed, Some(Ok("late".into())));
+        assert!(flow.feedback.is_none());
+        let favorites = flow
+            .begin(&flow.ticket.clone(), Package::Favorites)
+            .unwrap();
+        assert!(flow.read(&favorites));
+        flow.preview(&favorites, "favorites");
+        assert!(!flow.references && !flow.review_references(&favorites, true));
+        assert_eq!(flow.confirm(&favorites), Some("favorites"));
     }
 }

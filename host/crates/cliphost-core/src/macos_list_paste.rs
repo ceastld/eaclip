@@ -42,6 +42,9 @@ fn unsupported() -> String {
 
 fn options(inner: &HostInner, plain: bool) -> PasteOptions {
     let mut opts = paste_options_from_config(&inner.config);
+    // The Windows input path has a 50 ms floor. On Mac the receiver must
+    // already be active, so zero really means no additional wait.
+    opts.delay_ms = inner.config.default_paste_delay.clamp(0, 2000);
     opts.plain_text |= plain;
     opts
 }
@@ -262,6 +265,7 @@ impl Selection {
         if self.opts.plain_text != (self.plain || cfg.plain_text_paste_by_default)
             || self.opts.standard_paste != cfg.standard_paste
             || self.opts.paste_with_new_line != cfg.paste_with_new_line
+            || self.opts.delay_ms != cfg.default_paste_delay.clamp(0, 2000)
         {
             return false;
         }
@@ -373,6 +377,36 @@ impl Selection {
         }
         Ok(())
     }
+
+    // Stay in AppKit's Arrived stage, which still owns the original receiver
+    // and pasteboard version. Check cancellation in short intervals without
+    // a host/store lock, an AX query or a clipboard write during the wait.
+    async fn wait_after_activation<F: std::future::Future>(
+        &self,
+        host: &HostState,
+        active: impl Fn() -> bool,
+        mut pause: impl FnMut(Duration) -> F,
+    ) -> Result<(), String> {
+        let mut remaining = Duration::from_millis(self.opts.delay_ms as u64);
+        if Instant::now() + remaining >= self.deadline || !active() || !self.current(host) {
+            return Err(retired());
+        }
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        while !remaining.is_zero() {
+            let slice = remaining.min(Duration::from_millis(100));
+            pause(slice).await;
+            if !active() || Instant::now() >= self.deadline {
+                return Err(retired());
+            }
+            remaining -= slice;
+        }
+        if !self.current(host) {
+            return Err(retired());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -456,6 +490,17 @@ mod native {
     }
 
     impl MacListPaste {
+        pub async fn wait_after_activation<F: std::future::Future>(
+            &self,
+            host: &HostState,
+            active: impl Fn() -> bool,
+            pause: impl FnMut(Duration) -> F,
+        ) -> Result<(), String> {
+            self.selection
+                .wait_after_activation(host, active, pause)
+                .await
+        }
+
         pub fn matches_text_result(&self, ids: &[String], favorite: bool, version: i64) -> bool {
             matches!(self.selection.origin, Origin::TextResult(_))
                 && self.selection.favorite == favorite

@@ -91,7 +91,7 @@ mod favorite_transfer;
 #[path = "macos_favorite_transfer.rs"]
 mod local_favorite_transfer;
 #[cfg(any(windows, target_os = "macos"))]
-pub use local_favorite_transfer::LocalFavoriteTransfer;
+pub use local_favorite_transfer::{LocalFavoriteTransfer, LocalHistoryTransfer};
 #[cfg(target_os = "macos")]
 pub use local_favorite_transfer::{MacFavoriteTransfer, MacSelectionExport};
 #[cfg(any(target_os = "macos", all(windows, test)))]
