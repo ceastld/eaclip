@@ -1,7 +1,6 @@
-//! One ordered command list for the home page, clipboard pop-up and tray.
+//! One ordered command list for the workspace and tray.
 //! Keep these distinct from the existing actions on a selected clipboard image.
 
-use crate::menu::{MenuAction, MenuEntry};
 use cliphost_core::{
     global_hotkey::{format_display, Command, Shortcut, SHORTCUTS},
     i18n::Text,
@@ -12,34 +11,24 @@ use serde_json::Value;
 pub(crate) struct Tool {
     pub action: &'static str,
     pub icon: &'static str,
-    menu_key: &'static str,
-    short: Text,
 }
 
-macro_rules! tool {
-    ($action:literal, $icon:literal, $zh:literal, $en:literal) => {
-        Tool {
-            action: $action,
-            icon: $icon,
-            menu_key: concat!("fusion-", $action),
-            short: Text($zh, $en),
-        }
-    };
+const fn tool(action: &'static str, icon: &'static str) -> Tool {
+    Tool { action, icon }
 }
 
-pub(crate) const CAPTURE: Tool = tool!("capture", "capture", "截图", "Capture");
+pub(crate) const CAPTURE: Tool = tool("capture", "capture");
 
-#[rustfmt::skip]
 pub(crate) const TOOLS: [Tool; 9] = [
     CAPTURE,
-    tool!("fullscreen", "desktop", "全屏截图", "Full screen"),
-    tool!("all-screens", "multi-screen", "所有屏幕", "All displays"),
-    tool!("record", "record", "录屏", "Record"),
-    tool!("ocr", "ocr", "识别并复制", "OCR & copy"),
-    tool!("pin", "pin", "贴图", "Pin"),
-    tool!("pins", "pins", "贴图管理", "Pins"),
-    tool!("history", "image", "图库", "Library"),
-    tool!("settings", "gear", "截图设置", "Settings"),
+    tool("fullscreen", "desktop"),
+    tool("all-screens", "multi-screen"),
+    tool("record", "record"),
+    tool("ocr", "ocr"),
+    tool("pin", "pin"),
+    tool("pins", "pins"),
+    tool("history", "image"),
+    tool("settings", "gear"),
 ];
 
 pub(crate) fn shortcut(statuses: &Value, binding: &str) -> Option<String> {
@@ -68,10 +57,6 @@ impl Tool {
         self.binding()
             .map_or(Text("截图设置", "Capture settings"), |b| b.label)
             .get()
-    }
-
-    pub fn short(self) -> &'static str {
-        self.short.get()
     }
 
     fn resolve_shortcut(
@@ -111,21 +96,6 @@ impl Tool {
     }
 }
 
-pub(crate) fn menu_tool(key: &str) -> Option<Tool> {
-    TOOLS.into_iter().find(|tool| tool.menu_key == key)
-}
-
-pub(crate) fn menu_entries(statuses: &Value) -> Vec<MenuEntry> {
-    let mut entries = Vec::with_capacity(TOOLS.len() + 2);
-    for tool in TOOLS {
-        if matches!(tool.action, "pin" | "settings") {
-            entries.push(MenuEntry::Separator);
-        }
-        entries.push(MenuAction::row(tool.menu_key, tool.label(statuses, "    ")));
-    }
-    entries
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,15 +108,12 @@ mod tests {
     fn all_tools_have_embedded_icons_and_distinct_actions() {
         let tokens = DesignTokens::from_json(TOKENS_JSON).unwrap();
         let mut seen = HashSet::new();
-        for entry in menu_entries(&Value::Null) {
-            if let MenuEntry::Action(item) = entry {
-                let tool = menu_tool(item.key).unwrap();
-                assert!(seen.insert(tool.action));
-                assert_eq!(tool.binding().is_some(), tool.action != "settings");
-                let asset = &tokens.icons[tool.icon];
-                assert!(crate::DesignAssets.load(asset).unwrap().is_some());
-                assert!(!item.label.is_empty());
-            }
+        for tool in TOOLS {
+            assert!(seen.insert(tool.action));
+            assert_eq!(tool.binding().is_some(), tool.action != "settings");
+            let asset = &tokens.icons[tool.icon];
+            assert!(crate::DesignAssets.load(asset).unwrap().is_some());
+            assert!(!tool.title().is_empty());
         }
         assert_eq!(seen.len(), TOOLS.len());
         assert_eq!(
@@ -158,8 +125,6 @@ mod tests {
                 assert!(seen.contains(action));
             }
         }
-        assert!(menu_tool("raishot-pin").is_none());
-        assert!(menu_tool("raishot-ocr").is_none());
     }
 
     #[test]

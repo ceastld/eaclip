@@ -66,10 +66,6 @@ mod macos_history_split;
 #[path = "macos_finder_drop.rs"]
 pub(crate) mod macos_finder_drop;
 
-#[cfg(all(windows, feature = "fusion"))]
-#[path = "fusion_toolbar.rs"]
-mod fusion_toolbar;
-
 #[path = "list_settings.rs"]
 mod list_settings;
 #[path = "filter_popover.rs"]
@@ -2557,6 +2553,8 @@ impl ClipboardPreview {
             cx.set_global(crate::settings::SettingsRuntime(runtime));
         }
         let mut events = service.subscribe();
+        #[cfg(all(windows, feature = "fusion"))]
+        let mut check_capture_intro = !service.isolated() && !cliphost_core::is_headless();
         let mut updates = crate::settings::subscribe_titlebar_update();
         self.titlebar_update = updates.borrow_and_update().clone();
         self.update_watch = Some(cx.spawn(async move |this, cx| {
@@ -2947,6 +2945,16 @@ impl ClipboardPreview {
                         } else {
                             crate::history_idle::HistoryPresence::Concealed
                         };
+                        #[cfg(all(windows, feature = "fusion"))]
+                        if check_capture_intro && presence == crate::history_idle::HistoryPresence::Presented
+                            && this.native.as_ref().is_some_and(NativeWindow::explicitly_presented)
+                        {
+                            check_capture_intro = false;
+                            let host = host.clone();
+                            cx.background_executor().spawn(async move {
+                                crate::settings::onboarding::show_capture_intro_once(&host);
+                            }).detach();
+                        }
                         // A pinned window keeps its place while someone is on it.
                         let in_use = snapshot.pointer_in_host || snapshot.is_active || snapshot.has_fake_focus;
                         let busy = snapshot.spa_modal_open || snapshot.has_open_host_overlay
@@ -3911,11 +3919,6 @@ impl ClipboardPreview {
             "paste" => ("copy-only", ids),
             _ => (key, ids),
         };
-        #[cfg(all(windows, feature = "fusion"))]
-        if let Some(tool) = crate::fusion_tools::menu_tool(key) {
-            self.launch_capture_tool(tool, cx);
-            return;
-        }
         self.action_reply_sequence = self.action_reply_sequence.wrapping_add(1);
         let Some(host) = self.model.host() else {
             return;
@@ -7127,18 +7130,12 @@ impl Render for ClipboardPreview {
         let mut strip_required: Vec<bool> =
             self.tabs.iter().map(|tab| tab.key == self.category).collect();
         strip_required.extend(process_tabs.iter().map(|tab| tab.active));
-        let strip_available = self.history_width(window)
+        let strip_available = (self.history_width(window)
             - 2.0 * l.content_padding_x
             - l.icon_button_size
             - l.toolbar_gap
-            - 4.0;
-        #[cfg(all(windows, feature = "fusion"))]
-        let capture = self.model.host().is_none_or(|host| host.capture_enabled())
-            .then(|| fusion_toolbar::ButtonLayout::new(self.history_width(window), l.icon_button_size));
-        #[cfg(all(windows, feature = "fusion"))]
-        let strip_available = capture.as_ref().map_or(strip_available, |button| {
-            (strip_available - button.width() - 2.0 * l.toolbar_gap).max(0.)
-        });
+            - 4.0)
+            .max(0.0);
         let strip_visible =
             visible_strip_entries(&strip_widths, &strip_required, strip_available, l.chip_gap);
         let tab_count = self.tabs.len();
@@ -7494,8 +7491,6 @@ impl Render for ClipboardPreview {
                 <div flex_1 />
             </div>
         };
-        #[cfg(all(windows, feature = "fusion"))]
-        let toolbar = toolbar.when_some(capture, |bar, button| bar.child(self.capture_button(button, t, cx)));
         let toolbar = toolbar.child(more_button);
         let more_menu = self.category_anchor.bounds().filter(|_| self.more_menu).map(|button| {
             self.more_menu_view(

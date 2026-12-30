@@ -95,10 +95,6 @@ impl MenuAction {
     }
 
     fn icon(&self) -> Option<&'static str> {
-        #[cfg(all(windows, feature = "fusion"))]
-        if let Some(tool) = crate::fusion_tools::menu_tool(self.key) {
-            return Some(tool.icon);
-        }
         if self.key == "pin-toggle" && self.is_unpin() {
             return Some("unpin-top");
         }

@@ -15,6 +15,8 @@ fn new_profile_stays_pending_until_dismissal_even_after_background_bootstrap() {
     complete(&paths.configs).unwrap();
     prepare(&paths).unwrap();
     assert!(!marker.exists());
+    #[cfg(all(windows, feature = "fusion"))]
+    assert!(!claim_capture_intro(&paths.configs).unwrap());
 }
 
 #[test]
@@ -26,6 +28,14 @@ fn upgrade_legacy_database_and_config_only_profiles_are_not_new() {
         fs::write(root.path().join(existing), b"existing").unwrap();
         prepare(&paths).unwrap();
         assert!(!paths.configs.join(PENDING).exists(), "{existing}");
+        #[cfg(all(windows, feature = "fusion"))]
+        {
+            // Starting in the background does not consume an existing user's tip.
+            prepare(&paths).unwrap();
+            assert!(claim_capture_intro(&paths.configs).unwrap());
+            prepare(&paths).unwrap();
+            assert!(!claim_capture_intro(&paths.configs).unwrap());
+        }
     }
 }
 
@@ -53,8 +63,7 @@ fn practice_matches_the_history_list_for_each_click() {
     }
 }
 
-#[test]
-fn setup_saves_only_edits_and_recovers_when_hotkey_registration_fails() {
+fn in_isolated_setup_process() -> bool {
     // Keep the headless flag and OS service guards out of the shared test process.
     const CHILD: &str = "EACLIP_SETUP_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
@@ -65,14 +74,52 @@ fn setup_saves_only_edits_and_recovers_when_hotkey_registration_fails() {
             .status()
             .unwrap();
         assert!(status.success());
-        return;
+        return false;
     }
+    cliphost_core::force_headless(true);
+    true
+}
 
+#[cfg(all(windows, feature = "fusion"))]
+#[test]
+fn capture_intro_only_notifies_existing_enabled_profiles_once() {
+    if !in_isolated_setup_process() { return; }
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    for (existing, enabled) in [(false, true), (true, false), (true, true)] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_data_root(root.path().into());
+        paths.ensure().unwrap();
+        if existing {
+            fs::write(paths.configs.join("GlobalConfig.json"), b"{}").unwrap();
+        }
+        prepare(&paths).unwrap();
+        let host = HostState::open(paths.clone(), 0).unwrap();
+        complete(&paths.configs).unwrap();
+        host.set_capture_enabled(enabled).unwrap();
+        assert!(host.take_toast_push().is_none());
+        show_capture_intro_once(&host);
+        let toast = host.take_toast_push();
+        assert_eq!(toast.is_some(), existing && enabled);
+        if let Some(toast) = toast {
+            assert_eq!(toast["kind"], "info");
+            assert_eq!(toast["durationMs"], 6000);
+            assert!(toast["message"].as_str().unwrap().contains(tr("工作台", "Workspace")));
+        }
+        host.set_capture_enabled(true).unwrap();
+        show_capture_intro_once(&host);
+        assert!(host.take_toast_push().is_none());
+        host.flush_for_shutdown();
+    }
+}
+
+#[test]
+fn setup_saves_only_edits_and_recovers_when_hotkey_registration_fails() {
+    if !in_isolated_setup_process() { return; }
     let root = tempfile::tempdir().unwrap();
     let paths = AppPaths::from_data_root(root.path().into());
     paths.ensure().unwrap();
     prepare(&paths).unwrap();
-    cliphost_core::force_headless(true);
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _guard = runtime.enter();
     let host = HostState::open(paths.clone(), 0).unwrap();
