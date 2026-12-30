@@ -218,6 +218,8 @@ jobs:
           grep -F 'macos_pin_session_roundtrips_text_redacted_pixels_and_layout ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'pin_annotation_rejects_stale_targets_and_roundtrips_undo_redo ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_reopen_is_single_use_and_keeps_layout_on_failed_restore ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_pin_reopen_queue_targets_stable_ids_and_preserves_other_groups ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_pin_reopen_queue_evicts_oldest_by_count_and_memory ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_reopen_discards_private_edits_and_counts_only_the_current_raster ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_session_rejects_unsafe_paths_corruption_and_over_budget_batches ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_formats_return_utf16_ranges_and_verified_ids ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -284,7 +286,7 @@ jobs:
           python3 - <<'PY'
           import os, pathlib
           folder = pathlib.Path(os.environ["EACLIP_DEMO_FRAMES"])
-          for name, total in (("quick", 144), ("editor", 168), ("compare", 144)):
+          for name, total in (("quick", 144), ("editor", 228), ("pins", 168), ("compare", 144)):
               frames = sorted(folder.glob(name + "-*.png"))
               print(f"{name} recorded {len(frames)} frames")
               assert [p.name for p in frames] == [f"{name}-{i:04}.png" for i in range(total)]
@@ -417,6 +419,16 @@ jobs:
             image_search_matches_filename_not_path_body_like_csharp image_file_names_keep_both_platforms_directories_out_of_search \
             --test-threads=1 | tee "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_ocr_reads_only_managed_verified_images_and_caches_results ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_device_sync_requires_a_live_unmasked_grant_and_never_adopts_an_old_copy ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_device_sync_rechecks_image_consent_and_keeps_replays_off_the_clipboard ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_device_sync_only_projects_visible_text_from_eligible_history ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_device_sync_only_stages_one_decoded_static_image ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_device_sync_private_board_rechecks_versions_revocation_and_feedback_marker ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_transfer_rich_formats_preserve_shared_edges_web_links_and_cf_html ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_transfer_unsafe_or_oversized_formatting_downgrades_to_v1_text ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_transfer_rejects_forged_rich_archives_even_with_valid_checksum ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_transfer_native_rich_plan_roundtrips_and_reports_fallbacks ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_selected_export_history_keeps_portable_rich_text_and_links ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_text_action_builtin_catalog_is_local_and_read_only ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_list_shortcut_rejects_changed_rows_busy_store_and_replaced_connection ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_list_shortcut_binds_search_results_before_first_paint ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -630,12 +642,22 @@ jobs:
           grep -F 'private_text_preserves_unicode_and_refuses_cancelled_or_stale_writes ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'test active_window::tests::last_visible_foreground_skips_except_and_invisible ... ok' "$RUNNER_TEMP/core-tests.txt"
 
+      - name: Confirm that pairing alone cannot start clipboard sync on Mac
+        if: ${{ !cancelled() && steps.core.outcome == 'success' }}
+        run: |
+          cargo test --locked -p cliphost-http --lib -- \
+            device_sync_loopback_tls_types_actions_retry_and_revocation \
+            device_sync_rejects_oversize_and_unauthenticated_body_before_reading \
+            --test-threads=1 | tee "$RUNNER_TEMP/mac-sync.txt"
+          grep -F 'device_sync_loopback_tls_types_actions_retry_and_revocation ... ok' "$RUNNER_TEMP/mac-sync.txt"
+          grep -F 'device_sync_rejects_oversize_and_unauthenticated_body_before_reading ... ok' "$RUNNER_TEMP/mac-sync.txt"
+
       - name: Test Mac history actions and Command shortcuts
         if: ${{ !cancelled() && steps.link.outcome == 'success' }}
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
             -- macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_image_ \
-            history_multi_select:: process::model::tests:: favorite_transfer_ macos_selection_export_ macos_history_transfer_ \
+            history_multi_select:: process::model::tests:: favorite_transfer_ macos_transfer_ macos_selection_export_ macos_history_transfer_ \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_pages_are_flat_and_every_field_has_one_destination \
             language_refresh_keeps_optimistic_values_and_form_shape \
             macos_destination::tests:: macos_star_ history_ocr::tests:: macos_editor_paste_ macos_list_edit_menu_ macos_hover_ \
@@ -649,6 +671,7 @@ jobs:
           grep -F 'macos_instance_isolation_and_socket_cleanup_do_not_touch_replacements ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_instance_secondary_reopens_same_host_then_recovers_a_crashed_owner ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'favorite_transfer_windows_picker_accepts_one_path_or_cancel_only ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_transfer_preview_separates_rich_links_and_plain_fallbacks ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_file_preview_group_limits_and_typed_names_use_no_io ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_file_preview_group_preserves_original_indices_and_disambiguates_names ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_favorites_image_confirmation_cannot_be_a_picker_reply ... ok' "$RUNNER_TEMP/mac-actions.txt"

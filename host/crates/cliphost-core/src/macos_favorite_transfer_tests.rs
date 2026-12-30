@@ -16,6 +16,103 @@ fn fixture() -> (tempfile::TempDir, HostState) {
     (dir, host)
 }
 
+fn formatted_records() -> [ClipRecord; 3] {
+    let mut html = ClipRecord::new_text("Hello 你好", "source");
+    html.kind = ClipKind::HtmlClipItem;
+    html.html_source_url = Some("https://example.org/article".into());
+    html.html_data = Some(crate::cf_html::build_clipboard_html(
+        "<p><b>Hello</b> <i>你好</i></p>",
+        html.html_source_url.as_deref(),
+    ));
+    let mut link = ClipRecord::new_text("https://example.org/page", "source");
+    link.kind = ClipKind::LinkClipItem;
+    let mut unsafe_html = ClipRecord::new_text("fallback", "source");
+    unsafe_html.kind = ClipKind::HtmlClipItem;
+    unsafe_html.html_data = Some("<img src='https://example.org/pic.png'>fallback".into());
+    [html, link, unsafe_html]
+}
+
+#[test]
+fn macos_transfer_native_rich_plan_roundtrips_and_reports_fallbacks() {
+    let (dir, host) = fixture();
+    let records = formatted_records();
+    for clip in &records {
+        host.store()
+            .lock()
+            .insert_favor(&FavorRecord::from_clip(clip, None))
+            .unwrap();
+    }
+    let plan = host.plan_favorites_export(dir.path()).unwrap();
+    assert_eq!(
+        (
+            plan.texts,
+            plan.links,
+            plan.rich_texts,
+            plan.flattened,
+            plan.skipped
+        ),
+        (3, 1, 1, 1, 0)
+    );
+    let file = plan.path().to_owned();
+    assert!(!file.exists());
+    host.commit_favorites_transfer(plan, &AtomicBool::new(false))
+        .unwrap();
+    let (_dest_dir, dest) = fixture();
+    let plan = dest.plan_favorites_import(&file).unwrap();
+    assert_eq!(
+        (plan.texts, plan.links, plan.rich_texts, plan.flattened),
+        (3, 1, 1, 0)
+    );
+    assert!(dest.store().lock().list_favors().unwrap().is_empty());
+    dest.commit_favorites_transfer(plan, &AtomicBool::new(false))
+        .unwrap();
+    let rows = dest.store().lock().list_favors().unwrap();
+    assert_eq!(rows.len(), 4);
+    let rich = rows
+        .iter()
+        .find(|r| r.kind == ClipKind::HtmlClipItem)
+        .unwrap();
+    assert_eq!(rich.html_data, records[0].html_data);
+    assert_eq!(rich.html_source_url, records[0].html_source_url);
+    assert!(rows
+        .iter()
+        .any(|r| r.kind == ClipKind::LinkClipItem && r.body_text == records[1].body_text));
+    let plain = rows
+        .iter()
+        .find(|r| r.body_text == records[2].body_text)
+        .unwrap();
+    assert_eq!(plain.kind, ClipKind::TextClipItem);
+    assert!(plain.html_data.is_none() && plain.html_source_url.is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_selected_export_history_keeps_portable_rich_text_and_links() {
+    let (dir, host) = fixture();
+    let ticket = page(&host, false);
+    let _held = host.capture_macos_menu_reveal(ticket.clone()).unwrap();
+    let records = formatted_records();
+    for item in &records {
+        host.store().lock().insert_clip(item, true).unwrap();
+    }
+    let ids = records.map(|r| r.id);
+    let plan = host
+        .macos_prepare_selection_export(&ids, false, &ticket)
+        .unwrap();
+    assert_eq!((plan.rich_texts, plan.links, plan.flattened), (1, 1, 1));
+    let bound = plan.with_directory(dir.path()).unwrap();
+    let path = host
+        .macos_commit_selection_export(bound, dir.path(), &AtomicBool::new(false))
+        .unwrap();
+    let package = Package::decode(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(package.formats(), (1, 1));
+    let items = package.materialize(|_| unreachable!()).unwrap();
+    assert_eq!(items[1].kind, ClipKind::HtmlClipItem);
+    assert_eq!(items[2].kind, ClipKind::LinkClipItem);
+    assert_eq!(items[3].kind, ClipKind::TextClipItem);
+    assert!(host.store().lock().list_favors().unwrap().is_empty());
+}
+
 #[cfg(target_os = "macos")]
 fn page(host: &HostState, favorite: bool) -> NativeClipboardActionRequest {
     {

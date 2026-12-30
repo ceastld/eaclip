@@ -415,22 +415,31 @@ static NSString *pinHex(CGImageRef image, size_t x, size_t y) {
 }
 
 @class RSPinPanel, RSSessionPin;
-// One immutable content snapshot. Never retain a window, its history or OCR.
-@interface RSClosedSlot : NSObject
-@property(nonatomic,strong) RSSessionPin *pin;
-@property(nonatomic) BOOL restoring, terminating;
-@property(nonatomic) NSUInteger revision;
+enum { AllPinGroups = -1, MaxClosedPins = 20, MaxClosedBytes = 256 * 1024 * 1024 };
+// Main-thread, session-only snapshots. Controls carry IDs, never the pixels,
+// text, window, undo history or OCR of a previously closed pin.
+@interface RSClosedPins : NSObject
+@property(nonatomic,readonly) BOOL restoring, terminating;
+@property(nonatomic,readonly) NSUInteger count;
 @property(nonatomic,readonly) NSUInteger cost;
+@property(nonatomic,readonly) NSUInteger revision;
+@property(nonatomic,readonly) NSInteger shortcutID;
+- (NSArray<RSSessionPin *> *)entriesForGroup:(NSInteger)group;
+- (RSSessionPin *)entryWithID:(NSInteger)recordID;
 - (void)remember:(RSPinPanel *)panel;
-- (BOOL)consume:(BOOL (^)(RSSessionPin *))publish;
-- (void)forget;
+- (BOOL)consume:(NSInteger)recordID publish:(BOOL (^)(RSSessionPin *))publish;
+- (BOOL)forget:(NSInteger)recordID;
+- (void)forgetGroup:(NSInteger)group;
 - (void)terminate;
 @end
 
 @interface RSPinShelf : NSObject <NSWindowDelegate>
 @property(nonatomic, strong) NSMutableArray<RSPinPanel *> *pins;
-@property(nonatomic, strong) RSClosedSlot *recent;
+@property(nonatomic, strong) RSClosedPins *recent;
 @property(nonatomic, strong) NSPanel *manager;
+@property(nonatomic, strong) NSSegmentedControl *pages;
+@property(nonatomic, strong) NSPopUpButton *closedGroup;
+@property(nonatomic, strong) NSButton *clearGroupButton, *latestButton;
 @property(nonatomic, strong) NSButton *showButton, *hideButton, *restoreButton, *closeButton;
 @property(nonatomic, strong) NSPopUpButton *arrangement;
 @property(nonatomic, copy) NSString *managerHint;
@@ -454,13 +463,18 @@ static NSString *pinHex(CGImageRef image, size_t x, size_t y) {
 - (void)closeAll:(id)sender;
 - (void)forgetClosed:(id)sender;
 - (void)reopenClosed:(id)sender;
+- (void)reopenRecord:(NSButton *)sender;
+- (void)forgetRecord:(NSButton *)sender;
+- (void)showOpenPins;
+- (void)renderList;
 - (void)refresh;
 - (void)report:(NSString *)message;
 - (BOOL)canReplace:(RSPinPanel *)pin cost:(NSUInteger)cost;
 - (void)arrange:(NSMenuItem *)sender;
 @end
 
-static int reopenClosedPin(RSPinShelf *owner);
+static int reopenClosedPin(RSPinShelf *owner, NSInteger recordID);
+static void renderClosedPins(RSPinShelf *owner, NSView *doc, NSInteger group);
 
 // A save panel or text editor can own a pending change even if the original
 // pin is closed. Count operations on the AppKit thread through file completion.
@@ -2017,7 +2031,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     self.contentView.needsDisplay = YES;
     // An ignored panel cannot receive another right click. Always leave a
     // reachable recovery button, even if the app menu isn't installed.
-    if (self.ignoresMouseEvents) [shelf() showManager:nil];
+    if (self.ignoresMouseEvents) [shelf() showOpenPins];
     [shelf() refresh];
 }
 - (void)changeOpacity:(NSMenuItem *)item {
@@ -2760,7 +2774,7 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
 - (instancetype)init {
     if ((self = [super init])) {
         _pins = [NSMutableArray array];
-        _recent = [RSClosedSlot new];
+        _recent = [RSClosedPins new];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(terminating:)
             name:NSApplicationWillTerminateNotification object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(screensChanged:)
@@ -2784,7 +2798,7 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     if (self.manager.visible && !self.manager.screen) [self.manager center];
 }
 - (void)makeManager {
-    NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 580, 400)
+    NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 580, 434)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
         backing:NSBackingStoreBuffered defer:NO];
     self.manager = panel;
@@ -2796,6 +2810,18 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     panel.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace |
                                NSWindowCollectionBehaviorFullScreenAuxiliary;
     NSView *root = panel.contentView;
+    self.pages = [NSSegmentedControl segmentedControlWithLabels:@[@"", @""]
+        trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(changePage:)];
+    self.pages.frame = NSMakeRect(12, 391, 556, 30);
+    for (NSInteger i = 0; i < 2; ++i) [self.pages setWidth:272 forSegment:i];
+    self.pages.selectedSegment = 0;
+    [root addSubview:self.pages];
+    self.closedGroup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(12, 355, 182, 30) pullsDown:NO];
+    self.closedGroup.target = self;
+    self.closedGroup.action = @selector(changePage:);
+    [root addSubview:self.closedGroup];
+    self.latestButton = button(root, NSMakeRect(198, 355, 180, 30), @"", self, @selector(reopenRecord:));
+    self.clearGroupButton = button(root, NSMakeRect(382, 355, 186, 30), @"", self, @selector(clearGroup:));
     self.showButton = button(root, NSMakeRect(12, 355, 130, 30), @"", self, @selector(showAll:));
     self.hideButton = button(root, NSMakeRect(148, 355, 130, 30), @"", self, @selector(hideAll:));
     self.restoreButton = button(root, NSMakeRect(284, 355, 144, 30), @"", self, @selector(restoreAll:));
@@ -2822,12 +2848,40 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     if (self.manager) [self updateManagerLanguage];
     if (self.manager.visible) [self renderList];
 }
+- (void)updateManagerPage {
+    BOOL closed = self.pages.selectedSegment == 1;
+    [self.pages setLabel:[NSString stringWithFormat:label(@"当前贴图 (%lu)", @"Open Pins (%lu)"),
+        (unsigned long)self.pins.count] forSegment:0];
+    [self.pages setLabel:[NSString stringWithFormat:label(@"最近关闭 (%lu)", @"Recently Closed (%lu)"),
+        (unsigned long)self.recent.count] forSegment:1];
+    self.showButton.hidden = self.hideButton.hidden = self.restoreButton.hidden = self.closeButton.hidden = closed;
+    self.arrangement.hidden = closed;
+    self.closedGroup.hidden = self.clearGroupButton.hidden = self.latestButton.hidden = !closed;
+    self.message.frame = closed ? NSMakeRect(16,10,548,18) : NSMakeRect(136,10,434,18);
+    NSString *hint = closed
+        ? label(@"仅本次运行保留，最多 20 条、256 MiB。关闭全部或退出时清空。",
+                @"Session only · up to 20 pins / 256 MiB. Cleared on Close All or quit.")
+        : label(@"右键贴图可编辑或分组。平铺保留已锁定贴图的位置。",
+                @"Right-click to edit or group. Tiling leaves locked pins in place.");
+    if (!self.managerHint || [self.message.stringValue isEqual:self.managerHint]) {
+        self.message.stringValue = hint;
+        self.message.toolTip = hint;
+        self.message.textColor = NSColor.secondaryLabelColor;
+    }
+    self.managerHint = hint;
+}
 - (void)updateManagerLanguage {
     self.manager.title = label(@"EaClip · 贴图管理", @"EaClip · Pins");
     self.showButton.title = label(@"显示全部", @"Show All");
     self.hideButton.title = label(@"隐藏全部", @"Hide All");
     self.restoreButton.title = label(@"恢复可操作", @"Unlock and Restore");
     self.closeButton.title = label(@"关闭全部…", @"Close All…");
+    NSInteger groupIndex = self.closedGroup.indexOfSelectedItem;
+    [self.closedGroup removeAllItems];
+    [self.closedGroup addItemWithTitle:label(@"所有分组", @"All Groups")];
+    for (NSInteger group = 0; group <= 3; ++group) [self.closedGroup addItemWithTitle:groupTitle(group)];
+    [self.closedGroup selectItemAtIndex:MAX(0, groupIndex)];
+    self.latestButton.title = label(@"恢复最新一条", @"Reopen Latest");
     NSPopUpButton *arrange = self.arrangement;
     [arrange removeAllItems];
     [arrange addItemWithTitle:label(@"整理贴图", @"Arrange")];
@@ -2842,20 +2896,27 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     [arrange.menu addItem:NSMenuItem.separatorItem];
     menuAction(arrange.menu, label(@"恢复最近关闭的贴图", @"Reopen Last Closed Pin"),
                self, @selector(reopenClosed:));
-    menuAction(arrange.menu, label(@"清除最近关闭记录", @"Forget Last Closed Pin"),
-               self, @selector(forgetClosed:));
-    NSString *hint = label(@"右键贴图可编辑或分组。平铺保留已锁定贴图的位置。",
-        @"Right-click to edit or group. Tiling leaves locked pins in place.");
-    if (!self.managerHint || [self.message.stringValue isEqual:self.managerHint]) self.message.stringValue = hint;
-    self.managerHint = hint;
+    menuAction(arrange.menu, label(@"清除最近关闭记录…", @"Clear Recently Closed Pins…"),
+               self, @selector(clearGroup:));
+    [self updateManagerPage];
+}
+- (void)changePage:(id)sender {
+    self.managerHint = nil;
+    [self renderList];
+    [self.list.documentView scrollPoint:NSZeroPoint];
 }
 - (void)windowWillClose:(NSNotification *)note {
     NSView *doc = self.list.documentView;
     for (NSView *child in doc.subviews.copy) [child removeFromSuperview];
 }
 - (void)renderList {
+    [self updateManagerPage];
     NSView *doc = self.list.documentView;
     for (NSView *child in doc.subviews.copy) [child removeFromSuperview];
+    if (self.pages.selectedSegment == 1) {
+        renderClosedPins(self, doc, self.closedGroup.indexOfSelectedItem - 1);
+        return;
+    }
     doc.frame = NSMakeRect(0, 0, 558, MAX(305, 62 * self.pins.count));
     if (!self.pins.count) {
         NSTextField *empty = caption(doc, NSMakeRect(15, 134, 530, 24),
@@ -2918,6 +2979,12 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     if (!self.manager.screen) [self.manager center];
     [self.manager makeKeyAndOrderFront:nil];
 }
+- (void)showOpenPins {
+    self.pages.selectedSegment = 0;
+    self.managerHint = nil;
+    [self showManager:nil];
+    [self.list.documentView scrollPoint:NSZeroPoint];
+}
 - (void)report:(NSString *)message {
     [self showManager:nil];
     self.message.textColor = NSColor.systemRedColor;
@@ -2939,24 +3006,75 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     [self refresh];
 }
 - (void)forgetClosed:(id)sender {
-    [self.recent forget];
-    if (sender) {
-        self.message.textColor = NSColor.secondaryLabelColor;
-        self.message.stringValue = label(@"已清除最近关闭记录。", @"Last closed pin forgotten.");
-        self.message.toolTip = nil;
+    [self.recent forgetGroup:AllPinGroups];
+    [self refresh];
+}
+- (void)clearGroup:(id)sender {
+    if (self.confirming || self.manager.attachedSheet || self.recent.restoring ||
+        self.recent.terminating) return;
+    NSInteger group = sender == self.clearGroupButton ? self.closedGroup.indexOfSelectedItem - 1 : AllPinGroups;
+    NSUInteger count = [self.recent entriesForGroup:group].count, revision = self.recent.revision;
+    if (!count) {
+        [self report:label(@"暂无最近关闭记录。", @"No recently closed pins.")];
+        return;
+    }
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = [NSString stringWithFormat:label(@"清除最近关闭记录（%lu 条）？",
+        @"Clear recently closed pins (%lu)?"), (unsigned long)count];
+    alert.informativeText = [NSString stringWithFormat:label(
+        @"%@ · 无法撤销。当前贴图和本机快照不受影响。",
+        @"%@ · This cannot be undone. Open pins and local snapshots won't change."),
+        group == AllPinGroups ? label(@"所有分组", @"All Groups") : groupTitle(group)];
+    [alert addButtonWithTitle:label(@"取消", @"Cancel")];
+    [alert addButtonWithTitle:label(@"清除", @"Clear")];
+    self.confirming = YES;
+    ++pendingPinEdits;
+    @try {
+        [alert beginSheetModalForWindow:self.manager completionHandler:^(NSModalResponse result) {
+            self.confirming = NO;
+            --pendingPinEdits;
+            if (result != NSAlertSecondButtonReturn || self.recent.terminating) return;
+            if (revision != self.recent.revision) {
+                [self report:label(@"记录已变化，请重新确认。", @"Recently closed pins changed. Try again.")];
+                return;
+            }
+            [self.recent forgetGroup:group];
+            [self changePage:nil];
+        }];
+    } @catch (NSException *e) {
+        self.confirming = NO;
+        --pendingPinEdits;
+        NSBeep();
     }
 }
-- (void)reopenClosed:(id)sender {
-    int status = reopenClosedPin(self);
+- (void)forgetRecord:(NSButton *)sender {
+    if (self.confirming || self.manager.attachedSheet || self.recent.restoring ||
+        self.pages.selectedSegment != 1 || sender.superview != self.list.documentView) return;
+    if (![self.recent forget:sender.tag]) NSBeep();
+    self.managerHint = nil;
+    [self renderList];
+}
+- (void)reopenID:(NSInteger)recordID {
+    int status = reopenClosedPin(self, recordID);
     if (status == PinNoClosedPin)
-        [self report:label(@"没有可恢复的贴图。", @"No recently closed pin to reopen.")];
+        [self report:label(@"无法直接恢复，请查看“最近关闭”。",
+                           @"No pin to reopen directly. See Recently Closed.")];
     else if (status != PinOK)
-        [self report:label(@"暂时无法恢复，请检查贴图数量或稍后重试。",
-                           @"Could not reopen. Check the pin count or try again later.")];
+        [self report:label(@"暂时无法恢复，请检查贴图数量、内存或稍后重试。",
+                           @"Could not reopen. Check pin count and memory or retry later.")];
+    else self.managerHint = nil;
+}
+- (void)reopenRecord:(NSButton *)sender {
+    if (self.pages.selectedSegment != 1 ||
+        (sender != self.latestButton && sender.superview != self.list.documentView)) return;
+    [self reopenID:sender.tag];
+}
+- (void)reopenClosed:(id)sender {
+    [self reopenID:self.recent.shortcutID];
 }
 - (void)closeAll:(id)sender {
     if (self.confirming || self.manager.attachedSheet || self.recent.restoring ||
-        (!self.pins.count && !self.pending && !self.recent.pin)) return;
+        (!self.pins.count && !self.pending && !self.recent.count)) return;
     for (RSPinPanel *pin in self.pins) {
         [pin.input updateDirty];
         if (pin.input.dirty) { [pin resumeText]; return; }
@@ -2966,7 +3084,7 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     NSAlert *alert = [NSAlert new];
     alert.messageText = label(@"关闭全部贴图？", @"Close all pins?");
     alert.informativeText = label(@"隐藏贴图也会关闭，最近关闭记录会清除。未保存的修改将丢失。",
-                                  @"Hidden pins will close too. The last closed pin and unsaved changes will be lost.");
+                                  @"Hidden pins will close too. All recently closed pins and unsaved changes will be lost.");
     [alert addButtonWithTitle:label(@"取消", @"Cancel")];
     [alert addButtonWithTitle:label(@"关闭全部", @"Close All")];
     [alert beginSheetModalForWindow:self.manager completionHandler:^(NSModalResponse result) {
@@ -3285,7 +3403,7 @@ int rustshot_macos_pin_command(int command) {
                 case 2: [shelf() showAll:nil]; break;
                 case 3: [shelf() restoreAll:nil]; break;
                 case 4: [shelf() closeAll:nil]; break;
-                case 5: return reopenClosedPin(shelf());
+                case 5: return reopenClosedPin(shelf(), shelf().recent.shortcutID);
                 case 6: [shelf() forgetClosed:nil]; break;
                 default: return PinInvalid;
             }
@@ -3754,6 +3872,54 @@ bool rustshot_macos_pin_test_compact(void) {
 - (void)moveHistory:(RSPinOperation)op { self.result = op == RSUndo ? 9 : op == RSRedo ? 10 : -1; }
 @end
 
+static int pinClosedPageSmoke(RSPinShelf *owner, RSPinKeyFixture *pin) {
+    RSClosedPins *recent = owner.recent;
+    pin.pinGroup = 1;
+    [recent remember:pin];
+    NSInteger first = recent.shortcutID;
+    pin.pinGroup = 0;
+    [recent remember:pin];
+    NSInteger second = recent.shortcutID;
+    if (!first || second <= first || recent.count != 2 || recent.cost != 2 * pin.cost) return 5;
+    owner.pages.selectedSegment = 1;
+    [owner.closedGroup selectItemAtIndex:2]; // group 1
+    [owner changePage:nil];
+    if (owner.manager.visible || !owner.showButton.hidden || owner.latestButton.hidden ||
+        !owner.latestButton.enabled || owner.latestButton.tag != first) return 6;
+    NSButton *forget = nil, *reopen = nil;
+    NSView *doc = owner.list.documentView;
+    for (NSView *view in doc.subviews) {
+        if ([view isKindOfClass:NSImageView.class] || ([view isKindOfClass:NSTextField.class] &&
+            [((NSTextField *)view).stringValue containsString:pin.text])) return 7;
+        if (![view isKindOfClass:NSButton.class]) continue;
+        NSButton *control = (NSButton *)view;
+        if (control.action == @selector(forgetRecord:)) forget = control;
+        if (control.action == @selector(reopenRecord:)) reopen = control;
+    }
+    if (forget.tag != first || reopen.tag != first || reopen.target != owner || forget.target != owner) return 8;
+    [owner forgetRecord:forget];
+    [owner forgetRecord:forget]; // detached controls cannot target the shifted row
+    if (owner.latestButton.enabled || recent.count != 1 || recent.shortcutID != second) return 9;
+    pin.history = pinProtectHistory(nil);
+    [recent remember:pin];
+    pin.history = nil;
+    if (recent.count != 1 || recent.shortcutID || recent.cost != pin.cost) return 10;
+    owner.textImageBudget = MaxResident - pin.cost;
+    if ([owner canReplace:nil cost:1]) return 11;
+    __block BOOL verified = NO;
+    BOOL consumed = [recent consume:second publish:^BOOL(RSSessionPin *item) {
+        verified = [owner canReplace:nil cost:pin.cost] && ![owner canReplace:nil cost:pin.cost+1] &&
+            sessionStillCurrent(owner,@[item],owner.generation);
+        [recent forgetGroup:AllPinGroups];
+        verified = verified && !sessionStillCurrent(owner,@[item],owner.generation);
+        return YES;
+    }];
+    owner.textImageBudget = 0;
+    if (consumed || !verified || recent.count || recent.cost) return 12;
+    [owner renderList];
+    return 0;
+}
+
 int rustshot_pin_language_smoke(RSUITestSwitch choose) {
     @autoreleasepool {
         RSPinShelf *fixture = [RSPinShelf new];
@@ -3770,6 +3936,8 @@ int rustshot_pin_language_smoke(RSUITestSwitch choose) {
             pin.cost = pin.text.length * 2;
             pin.zoom = 1;
             pin.simulatedVisible = YES;
+            int page = pinClosedPageSmoke(fixture,pin);
+            if (page) return page;
             [shelf().pins addObject:pin];
             [pin beginTextAt:nil];
             RSPinInput *input = pin.input;
@@ -3780,6 +3948,9 @@ int rustshot_pin_language_smoke(RSUITestSwitch choose) {
                 if (fixture.manager.visible || ![fixture.manager.title isEqual:(zh ? @"EaClip · 贴图管理" : @"EaClip · Pins")] ||
                     ![fixture.showButton.title isEqual:(zh ? @"显示全部" : @"Show All")] ||
                     ![[fixture.arrangement itemAtIndex:1].title isEqual:(zh ? @"平铺可见贴图" : @"Tile Visible Pins")]) return 1;
+                if (fixture.pages.selectedSegment != 1 || fixture.closedGroup.indexOfSelectedItem != 2 ||
+                    ![[fixture.pages labelForSegment:1] isEqual:(zh ? @"最近关闭 (0)" : @"Recently Closed (0)")] ||
+                    ![fixture.closedGroup.titleOfSelectedItem isEqual:(zh ? @"第 1 组" : @"Group 1")]) return 13;
                 if (!input || input != pin.input || !input.dirty || pendingPinEdits != pending+1 ||
                     ![pin.text isEqual:@"Original"] || ![input.string isEqual:@"草稿"] ||
                     !NSEqualRanges(input.selectedRange,NSMakeRange(0,1)) ||
@@ -4427,6 +4598,7 @@ int rustshot_pin_shortcuts_smoke(void) {
         @finally { pinDirectFixture = NO; }
     }
 }
+#import "../../../scripts/macos_demo/pins.h"
 #endif
 
 bool rustshot_macos_pin_test_tools(void) {

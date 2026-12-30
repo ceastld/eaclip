@@ -119,8 +119,16 @@ async fn device_sync_loopback_tls_types_actions_retry_and_revocation() {
             .into(),
         authorization: format!("Bearer {}", pairing["tokenForRequester"].as_str().unwrap()),
     };
-    b.device_sync_config_update(&json!({"enabled":true,"textEnabled":true,"imageEnabled":false}))
-        .unwrap();
+    let enable = json!({"enabled":true,"textEnabled":true,"imageEnabled":false});
+    if cfg!(target_os = "macos") {
+        // A real paired peer must never gain access from saved preferences,
+        // a bridge call, or a native switch without a monitoring session.
+        assert_eq!(b.device_sync_status()["enabled"], false);
+        assert!(b.device_sync_config_update(&json!({"enabled":true})).is_err());
+        assert!(b.device_sync_interactive_update(&json!({"enabled":true})).is_err());
+    } else {
+        b.device_sync_config_update(&enable).unwrap();
+    }
     let writes = Arc::new(AtomicUsize::new(0));
     let counter = writes.clone();
     b.set_clipboard_ui_runner(move |job| {
@@ -148,6 +156,12 @@ async fn device_sync_loopback_tls_types_actions_retry_and_revocation() {
     assert_eq!(unauthorized.post(event.clone()).await.0, 401);
     assert_eq!(writes.load(Ordering::SeqCst), 0);
     let (code, ack) = wire.post(event.clone()).await;
+    if cfg!(target_os = "macos") {
+        assert_eq!(code, 401, "{ack}");
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
+        assert_eq!(b.device_sync_status()["enabled"], false);
+        return;
+    }
     assert_eq!(code, 200, "{ack}");
     assert_eq!(ack["clipboard"], "applied");
     assert_eq!(writes.load(Ordering::SeqCst), 1);

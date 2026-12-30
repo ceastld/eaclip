@@ -20,6 +20,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_watermark.h");
         println!("cargo:rerun-if-changed=src/macos_selection.h");
         println!("cargo:rerun-if-changed=src/macos_editor_arrow.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_colour.h");
         println!("cargo:rerun-if-changed=src/macos_editor_finish.h");
         println!("cargo:rerun-if-changed=src/macos_editor_resize.h");
         println!("cargo:rerun-if-changed=src/macos_editor_smart.h");
@@ -28,7 +29,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_editor_toolbar.h");
         if std::env::var_os("CARGO_FEATURE_SMOKE_TESTS").is_some() {
             build.define("RUSTSHOT_SMOKE", None);
-            for header in ["frames.h", "editor.h", "compare.h"] {
+            for header in ["frames.h", "editor.h", "compare.h", "pins.h"] {
                 println!("cargo:rerun-if-changed=../../scripts/macos_demo/{header}");
             }
         }

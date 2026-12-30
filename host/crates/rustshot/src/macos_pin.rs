@@ -137,6 +137,8 @@ unsafe extern "C" {
     fn rustshot_macos_pin_test_resume(guardrails: bool) -> i32;
     #[cfg(test)]
     fn rustshot_macos_pin_test_reopen(privacy: bool) -> i32;
+    #[cfg(test)]
+    fn rustshot_macos_pin_test_closed_queue(limits: bool) -> i32;
 }
 
 /// Main thread only. Pending edits, saves and image batches must finish before quit.
@@ -253,12 +255,13 @@ pub fn close_all() -> Result<(), PinError> {
     check(unsafe { rustshot_macos_pin_command(4) })
 }
 
-/// Restore the last individually closed pin once, without reading the saved session.
+/// Restore the newest closed pin once. An unsafe close blocks implicit fallback
+/// to an earlier pin, which can still be selected explicitly in the manager.
 pub fn reopen_last() -> Result<(), PinError> {
     check(unsafe { rustshot_macos_pin_command(5) })
 }
 
-/// Drop the one in-memory recovery entry without changing the desktop or disk.
+/// Clear all in-memory closed pins without changing the desktop or disk.
 pub fn clear_last_closed() -> Result<(), PinError> {
     check(unsafe { rustshot_macos_pin_command(6) })
 }
@@ -531,6 +534,16 @@ mod tests {
     #[test]
     fn macos_pin_reopen_discards_private_edits_and_counts_only_the_current_raster() {
         assert_eq!(unsafe { rustshot_macos_pin_test_reopen(true) }, 0);
+    }
+
+    #[test]
+    fn macos_pin_reopen_queue_targets_stable_ids_and_preserves_other_groups() {
+        assert_eq!(unsafe { rustshot_macos_pin_test_closed_queue(false) }, 0);
+    }
+
+    #[test]
+    fn macos_pin_reopen_queue_evicts_oldest_by_count_and_memory() {
+        assert_eq!(unsafe { rustshot_macos_pin_test_closed_queue(true) }, 0);
     }
 
     #[test]

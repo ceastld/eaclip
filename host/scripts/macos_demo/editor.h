@@ -179,9 +179,87 @@ int rustshot_editor_demo(void) {
             !click(RSEUndo,6) || v.marks.count != 2) return 7;
         hold(4);
         if (!click(RSERedo,3) || v.marks.lastObject != mask) return 8;
+        hold(3);
+
+        // Select the arrow, then Shift-click the marker stroke. Keep the
+        // protected admission code outside both the selection and the form.
+        void (^pick)(NSPoint,int,BOOL) = ^(NSPoint p,int travel,BOOL shift) {
+            move(p,travel,NO);
+            NSEvent *event = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                location:[v convertPoint:p toView:nil] modifierFlags:shift ? NSEventModifierFlagShift : 0
+                timestamp:0 windowNumber:0 context:nil eventNumber:1 clickCount:1 pressure:1];
+            [v mouseDown:event];
+            take(YES);
+            [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,p.x,p.y)];
+            take(NO);
+        };
+        if (!click(RSEEdit,5)) return 11;
+        pick(NSMakePoint(545,319),5,NO);
+        pick(NSMakePoint(322,380),4,YES);
+        if (v.picks.count != 2 || v.picks.firstObject.tool != RSEArrow ||
+            v.picked.tool != RSEHighlight || !v.allowsCustomColour) return 12;
+        NSUInteger history = v.history.count;
+        RSEColourButton *button = (RSEColourButton *)[v.bar viewWithTag:RSEColour];
+        if (!button.enabled || button.hidden) return 13;
+        move([button convertPoint:NSMakePoint(NSWidth(button.bounds)-6,NSMidY(button.bounds)) toView:v],5,NO);
+        [button highlight:YES];
+        take(YES);
+        [button highlight:NO];
+
+        // Use the editor's form, control actions and guarded commit. Hosting
+        // it inline in the hidden native view tree avoids presenting a sheet.
+        RSEColourForm *form = [[RSEColourForm alloc] initWithColour:v.picked.colour
+            opacity:v.currentOpacity cover:NO];
+        BOOL (^commit)(RSEColourForm *) = v.colourCommit;
+        NSBox *host = [[NSBox alloc] initWithFrame:NSMakeRect(697,114,NSWidth(form.frame)+4,NSHeight(form.frame)+4)];
+        host.boxType = NSBoxCustom;
+        host.titlePosition = NSNoTitle;
+        host.contentViewMargins = NSZeroSize;
+        host.cornerRadius = 10;
+        host.fillColor = NSColor.windowBackgroundColor;
+        host.borderColor = NSColor.separatorColor;
+        host.borderWidth = 1;
+        [v addSubview:host];
+        NSView *body = host.contentView;
+        [body addSubview:form];
+        [form setFrameOrigin:NSMakePoint(NSMidX(body.bounds)-NSWidth(form.frame)/2,
+                                         NSMidY(body.bounds)-NSHeight(form.frame)/2)];
+        if (!body || form.window != window || window.visible || window.attachedSheet) return 14;
+        hold(3);
+        NSPoint (^knob)(NSSlider *) = ^NSPoint(NSSlider *slider) {
+            NSRect rect = [(NSSliderCell *)slider.cell knobRectFlipped:slider.isFlipped];
+            return [slider convertPoint:NSMakePoint(NSMidX(rect),NSMidY(rect)) toView:v];
+        };
+        void (^slide)(NSSlider *,CGFloat,int,int) = ^(NSSlider *slider,CGFloat value,int travel,int steps) {
+            move(knob(slider),travel,NO);
+            CGFloat start = slider.doubleValue;
+            for (int i=1; i<=steps; ++i) {
+                slider.doubleValue = start + (value-start)*i/steps;
+                [slider sendAction:slider.action to:slider.target];
+                pointer = knob(slider);
+                take(YES);
+            }
+        };
+        slide(form.hue,171,5,7);
+        slide(form.opacity,50,4,4);
+        if (!form.applyButton.enabled || !form.colourEdited || !form.opacityEdited || form.rgb == form.originalRGB)
+            return 15;
+        NSRect bounds = form.applyButton.bounds;
+        move([form.applyButton convertPoint:NSMakePoint(NSMidX(bounds),NSMidY(bounds)) toView:v],4,NO);
+        [form.applyButton highlight:YES];
+        take(YES);
+        [form.applyButton highlight:NO];
+        [host removeFromSuperview];
+        if (!commit(form) || v.history.count != history+1 || v.picks.count != 2 || v.marks.lastObject != mask)
+            return 16;
+        for (RSEMark *mark in v.picks)
+            if (rseColourRGB(mark.colour) != form.rgb || rseMarkOpacity(mark) != 50) return 17;
+        take(NO);
+        pick(NSMakePoint(873,445),3,NO);
+        if (v.picks.count || window.visible || window.attachedSheet) return 18;
         pointer = NSMakePoint(-1,-1);
-        hold(11);
-        return frame == 168 ? 0 : 9;
+        hold(8);
+        return frame == 228 ? 0 : 9;
     } @catch (NSException *error) {
         NSLog(@"Synthetic editor exception: %@ %@",error.name,error.reason);
         return 10;

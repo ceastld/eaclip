@@ -82,7 +82,11 @@ enum Direction {
 /// contents. The synthetic enclosing folder is not counted as an input.
 pub struct LocalFavoriteTransfer {
     pub folders: usize,
+    /// Includes links, portable HTML and entries reduced to plain text.
     pub texts: usize,
+    pub links: usize,
+    pub rich_texts: usize,
+    pub flattened: usize,
     pub images: usize,
     pub skipped: usize,
     pub bytes: usize,
@@ -363,10 +367,14 @@ impl HostState {
             return Err(selection::unsupported());
         }
         let (folders, texts, images) = package.counts();
+        let (links, rich_texts) = package.formats();
         let bytes = package.encode()?;
         Ok(LocalFavoriteTransfer {
             folders,
             texts,
+            links,
+            rich_texts,
+            flattened: package.flattened,
             images,
             skipped,
             bytes: bytes.len(),
@@ -399,6 +407,7 @@ impl HostState {
         stamp.verify(file)?;
         let package = Package::decode(&bytes)?;
         let (folders, texts, images) = package.counts();
+        let (links, rich_texts) = package.formats();
         let revision = {
             let _operation = self.settings_operation.lock();
             snapshot(&store.lock(), &paths)?.2
@@ -406,6 +415,9 @@ impl HostState {
         Ok(LocalFavoriteTransfer {
             folders,
             texts,
+            links,
+            rich_texts,
+            flattened: 0,
             images,
             skipped: 0,
             bytes: bytes.len(),

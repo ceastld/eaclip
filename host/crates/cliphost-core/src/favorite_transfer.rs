@@ -2,16 +2,21 @@
 //! account metadata, or references into the destination database. The first
 //! entry is the virtual root. Every edge and owner is a package-local index.
 //!
-//! Version 1: magic line, one JSON line per entry (followed immediately by
+//! Both versions use a magic line, one JSON line per entry (followed by
 //! the stated number of raw bytes for images), then a 64-byte lowercase
 //! SHA-256 of everything preceding it. The checksum detects damage, not trust.
+//! Only packages with a checked link or HTML fragment require version 2.
 use super::*;
 use crate::clipboard_sync::{validate_image, MAX_IMAGE_BYTES};
 use crate::image_gif::snapshot::validate_animation;
 use crate::model::sha256_hex;
 use serde::{Deserialize, Serialize};
 
+#[path = "transfer_html.rs"]
+pub(super) mod markup;
+
 const MAGIC: &[u8] = b"EaClip Favorites 1\n";
+const MAGIC_RICH: &[u8] = b"EaClip Favorites 2\n";
 pub(super) const MAX_PACKAGE: usize = 128 * 1024 * 1024;
 const MAX_ROWS: usize = 10_000;
 const MAX_EDGES: usize = 50_000;
@@ -45,11 +50,40 @@ struct Entry {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 enum Content {
     Folder(Vec<usize>),
     Text(String),
     Image(usize),
+    Link(String),
+    Html {
+        body: String,
+        fragment: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+    },
+}
+
+impl Content {
+    fn formatted(row: &FavorRecord) -> Option<Self> {
+        let body = row.body_text.as_deref()?;
+        match row.kind {
+            ClipKind::LinkClipItem if markup::link(body) => Some(Self::Link(body.to_owned())),
+            ClipKind::HtmlClipItem | ClipKind::QQRichTextItem => {
+                let (fragment, source) = markup::extract(
+                    row.html_data.as_deref()?,
+                    body,
+                    row.html_source_url.as_deref(),
+                )?;
+                Some(Self::Html {
+                    body: body.to_owned(),
+                    fragment,
+                    source,
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Entry {
@@ -125,9 +159,24 @@ pub(super) fn picture(bytes: Vec<u8>, remaining: &mut u64) -> Result<Option<Pict
 pub(super) struct Package {
     entries: Vec<Entry>,
     pictures: HashMap<usize, Picture>,
+    // Planning information only. Never trust a count supplied by the file.
+    pub(super) flattened: usize,
 }
 
 impl Package {
+    pub(super) fn formats(&self) -> (usize, usize) {
+        let mut links = 0;
+        let mut html = 0;
+        for entry in &self.entries {
+            match entry.content {
+                Content::Link(_) => links += 1,
+                Content::Html { .. } => html += 1,
+                _ => {}
+            }
+        }
+        (links, html)
+    }
+
     pub fn counts(&self) -> (usize, usize, usize) {
         let folders = self
             .entries
@@ -149,7 +198,9 @@ impl Package {
         let mut package = Self {
             entries: vec![Entry::folder(String::new())],
             pictures: HashMap::new(),
+            flattened: 0,
         };
+        let mut formats = Vec::new();
         let mut indices = HashMap::new();
         let mut remaining = MAX_PIXELS;
         let mut budget = MAX_PACKAGE;
@@ -163,6 +214,9 @@ impl Package {
                     continue;
                 };
                 budget = budget.checked_sub(body.len()).ok_or_else(limit)?;
+                if row.kind != ClipKind::TextClipItem {
+                    formats.push((index, row));
+                }
                 Content::Text(body.to_owned())
             } else if row.kind == ClipKind::ImageClipItem {
                 let Some(locator) = row.image_path.as_deref() else {
@@ -260,7 +314,43 @@ impl Package {
             }
         }
         package.validate()?;
+        package.retain_formats(formats)?;
         Ok((package, items.len() - indices.len()))
+    }
+
+    // Reserve the complete V1 representation first, including escaped JSON,
+    // numeric edges and images. Rich text cannot displace a later entry.
+    fn retain_formats(&mut self, formats: Vec<(usize, &FavorRecord)>) -> Result<(), String> {
+        if formats.is_empty() {
+            return Ok(());
+        }
+        let mut spare = MAX_PACKAGE - MAGIC_RICH.len() - 64;
+        let mut sizes = Vec::with_capacity(self.entries.len());
+        for (i, entry) in self.entries.iter().enumerate() {
+            let len = serde_json::to_vec(entry).map_err(|_| invalid())?.len();
+            if len > MAX_LINE {
+                return Err(limit());
+            }
+            let image = self.pictures.get(&i).map_or(0, |p| p.bytes.len());
+            spare = spare.checked_sub(len + 1 + image).ok_or_else(limit)?;
+            sizes.push(len);
+        }
+        for (i, row) in formats {
+            let Some(content) = Content::formatted(row) else {
+                self.flattened += 1;
+                continue;
+            };
+            let entry = &mut self.entries[i];
+            let plain = std::mem::replace(&mut entry.content, content);
+            let len = serde_json::to_vec(entry).map_err(|_| invalid())?.len();
+            if len > MAX_LINE || len > sizes[i] + spare {
+                self.flattened += 1;
+                entry.content = plain;
+            } else {
+                spare = sizes[i] + spare - len;
+            }
+        }
+        Ok(())
     }
 
     // Validate every edge, including otherwise unreachable nodes and all
@@ -283,6 +373,14 @@ impl Package {
             }
             match &row.content {
                 Content::Text(s) if s.is_empty() || s.len() > MAX_LINE || s.contains('\0') => {
+                    return Err(invalid())
+                }
+                Content::Link(body) if !markup::link(body) => return Err(invalid()),
+                Content::Html {
+                    body,
+                    fragment,
+                    source,
+                } if !markup::valid_fragment(fragment, body, source.as_deref()) => {
                     return Err(invalid())
                 }
                 Content::Image(size)
@@ -336,7 +434,12 @@ impl Package {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, String> {
-        let mut bytes = MAGIC.to_vec();
+        let magic = if self.formats() == (0, 0) {
+            MAGIC
+        } else {
+            MAGIC_RICH
+        };
+        let mut bytes = magic.to_vec();
         for (i, entry) in self.entries.iter().enumerate() {
             let line = serde_json::to_vec(entry).map_err(|_| invalid())?;
             let blob = self
@@ -361,13 +464,15 @@ impl Package {
             return Err(invalid());
         }
         let (body, hash) = bytes.split_at(bytes.len() - 64);
-        if !body.starts_with(MAGIC) || sha256_hex(body).as_bytes() != hash {
+        let rich = body.starts_with(MAGIC_RICH);
+        if (!rich && !body.starts_with(MAGIC)) || sha256_hex(body).as_bytes() != hash {
             return Err(invalid());
         }
         let mut data = &body[MAGIC.len()..];
         let mut package = Self {
             entries: Vec::new(),
             pictures: HashMap::new(),
+            flattened: 0,
         };
         let mut remaining = MAX_PIXELS;
         let mut edges = MAX_EDGES;
@@ -394,6 +499,9 @@ impl Package {
                 data = &data[size..];
             }
             package.entries.push(entry);
+        }
+        if rich != (package.formats() != (0, 0)) {
+            return Err(invalid());
         }
         package.validate()?;
         Ok(package)
@@ -431,6 +539,23 @@ impl Package {
                 Content::Text(body) => {
                     row.kind = ClipKind::TextClipItem;
                     row.body_text = Some(body.clone());
+                }
+                Content::Link(body) => {
+                    row.kind = ClipKind::LinkClipItem;
+                    row.body_text = Some(body.clone());
+                }
+                Content::Html {
+                    body,
+                    fragment,
+                    source,
+                } => {
+                    row.kind = ClipKind::HtmlClipItem;
+                    row.body_text = Some(body.clone());
+                    row.html_data = Some(crate::cf_html::build_clipboard_html(
+                        fragment,
+                        source.as_deref(),
+                    ));
+                    row.html_source_url = source.clone();
                 }
                 Content::Image(_) => {
                     row.kind = ClipKind::ImageClipItem;

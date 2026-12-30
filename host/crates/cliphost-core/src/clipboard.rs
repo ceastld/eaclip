@@ -159,6 +159,8 @@ pub struct CaptureHub {
     macos_notice: Arc<Mutex<Option<MacNoticeFactory>>>,
     on_captured: Arc<Mutex<Option<Arc<dyn Fn(ClipRecord) + Send + Sync>>>>,
     on_raw_snapshot: Arc<Mutex<Option<Arc<dyn Fn(u32, &ClipboardSnapshot) + Send + Sync>>>>,
+    #[cfg(target_os = "macos")]
+    macos_devices: Arc<Mutex<std::sync::Weak<crate::clipboard_sync::SyncRuntime>>>,
     raw_enabled: Arc<AtomicBool>,
     on_error: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
 }
@@ -174,6 +176,8 @@ impl Default for CaptureHub {
             macos_notice: Arc::new(Mutex::new(None)),
             on_captured: Arc::new(Mutex::new(None)),
             on_raw_snapshot: Arc::new(Mutex::new(None)),
+            #[cfg(target_os = "macos")]
+            macos_devices: Arc::default(),
             raw_enabled: Arc::new(AtomicBool::new(false)),
             on_error: Arc::new(Mutex::new(None)),
         }
@@ -291,6 +295,19 @@ impl CaptureHub {
     pub(crate) fn notify_raw_snapshot(&self, sequence: u32, snapshot: &ClipboardSnapshot) {
         let cb = self.on_raw_snapshot.lock().clone();
         if let Some(cb) = cb { cb(sequence, snapshot); }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_macos_devices(&self, runtime: &Arc<crate::clipboard_sync::SyncRuntime>) {
+        *self.macos_devices.lock() = Arc::downgrade(runtime);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_device_copy(&self, session: u64, version: i64, snapshot: impl FnOnce() -> ClipboardSnapshot) {
+        let Some(runtime) = self.macos_devices.lock().upgrade() else { return };
+        if runtime.devices.needs_raw_capture() && macos_clipboard_version() == Some(version) {
+            runtime.observe_macos_device_copy(session, version, &snapshot());
+        }
     }
 
     pub fn set_on_error(&self, cb: impl Fn() + Send + Sync + 'static) {
@@ -605,7 +622,7 @@ fn capture_with_raw_observer(
         let item = payload.and_then(|data| data.into_record(
             blobs, ignore_white_space, collect_quicker, text_process_expr, transform,
         ));
-        return Ok((sequence, item));
+        return Ok((sequence as u32, item));
     }
     // Manual collection freezes its foreground before potentially delayed reads too.
     let source_process = monitored_copy.map(|copy| copy.source_process.clone())
@@ -1419,35 +1436,54 @@ fn run_monitor(
         {
             // Invalidate older automatic-sync work without reading any content
             // from an excluded source. X -> excluded Y -> X remains a new copy.
+            #[cfg(not(target_os = "macos"))]
             hub.notify_raw_snapshot(seq,&ClipboardSnapshot{exclude_monitor:true,..Default::default()});
+            #[cfg(target_os = "macos")]
+            if let Some(version) = macos_clipboard_version().filter(|v| *v as u32 == seq) {
+                hub.macos_device_copy(session, version, ClipboardSnapshot::default);
+            }
             last_seq = seq;
             pending_copy = None;
             continue;
         }
         let expr = text_process_expr.lock().clone();
-        // The macOS opt-in is limited to local history. Do not send a raw
-        // snapshot to device sync, even with an imported sync preference.
+        // A distinct, session-scoped consent gates paired devices. Excluded
+        // and unsupported copies still invalidate older pending work.
+        #[cfg(target_os = "macos")]
+        let allowed = |apps: &[String]| {
+            !stop.is_stopped() && monitor_on.load(Ordering::Relaxed)
+                && macos_clipboard::native::session() == Some(session)
+                && blacklist.try_lock().is_some_and(|list| !macos_clipboard::blocked(apps, &list))
+        };
         #[cfg(target_os = "macos")]
         let capture = match macos_clipboard::native::read(Some(seq)) {
-            Ok((sequence, Some(data))) if data.has_images() => {
-                last_seq = sequence;
+            Ok((version, Some(data))) if data.has_images() => {
+                last_seq = version as u32;
                 let notification = pending_copy.take().map(|copy| copy.notification).unwrap_or_default();
-                let allowed = |apps: &[String]| {
-                    !stop.is_stopped() && monitor_on.load(Ordering::Relaxed)
-                        && macos_clipboard::native::session() == Some(session)
-                        && blacklist.try_lock().is_some_and(|list| !macos_clipboard::blocked(apps, &list))
-                };
-                if let Some(images) = data.image_batch(&data_root) {
+                if let Some(mut images) = data.image_batch(&data_root) {
+                    hub.macos_device_copy(session, version, || ClipboardSnapshot {
+                        png: allowed(&images.apps).then(|| images.sync_png.take()).flatten(),
+                        ..Default::default()
+                    });
                     let hidden = deferred_hidden.lock().clone();
                     images.publish(&store, &hub, allow_dup.load(Ordering::Relaxed), &hidden, notification,
-                        || macos_clipboard_version().is_some_and(|v| v as u32 == sequence), allowed);
+                        || macos_clipboard_version() == Some(version), allowed);
+                } else {
+                    hub.macos_device_copy(session, version, ClipboardSnapshot::default);
                 }
                 continue;
             }
-            Ok((sequence, payload)) => Ok((sequence, payload.and_then(|data| data.into_record(
-                &data_root, ignore_ws.load(Ordering::Relaxed), collect_quicker.load(Ordering::Relaxed),
-                &expr, &crate::text_actions::try_transform_clipboard_text,
-            )))),
+            Ok((version, payload)) => {
+                let apps = payload.as_ref().map(|data| data.apps.clone()).unwrap_or_default();
+                let item = payload.and_then(|data| data.into_record(
+                    &data_root, ignore_ws.load(Ordering::Relaxed), collect_quicker.load(Ordering::Relaxed),
+                    &expr, &crate::text_actions::try_transform_clipboard_text,
+                ));
+                hub.macos_device_copy(session, version, || {
+                    crate::device_sync::text_snapshot(item.as_ref().filter(|_| allowed(&apps)))
+                });
+                Ok((version as u32, item))
+            }
             Err(error) => Err(error),
         };
         #[cfg(not(target_os = "macos"))]

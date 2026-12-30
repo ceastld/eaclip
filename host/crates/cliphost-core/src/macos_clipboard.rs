@@ -319,7 +319,7 @@ pub(super) mod native {
 
     pub(in crate::clipboard) fn read(
         sequence: Option<u32>,
-    ) -> Result<(u32, Option<Payload>), ClipboardReadFailure> {
+    ) -> Result<(i64, Option<Payload>), ClipboardReadFailure> {
         let epoch = session().ok_or(ClipboardReadFailure::Unavailable)?;
         let list = BLACKLIST
             .lock()
@@ -336,7 +336,7 @@ pub(super) mod native {
             {
                 let state = STATE.lock();
                 if sequence.is_some() && !state.eligible(epoch, version) {
-                    return Ok((current, None));
+                    return Ok((version, None));
                 }
                 if let Some((_, apps)) = &state.observed {
                     payload.apps = apps.clone();
@@ -344,15 +344,15 @@ pub(super) mod native {
             }
             payload.blacklist = blacklist;
             if payload.blocked() {
-                return Ok((current, None));
+                return Ok((version, None));
             }
             let status = unsafe {
                 eaclip_clipboard_read(version, std::ptr::from_mut(&mut payload).cast(), receive)
             };
             match status {
                 -2 => Err(ClipboardReadFailure::Changed),
-                0 => Ok((current, None)),
-                1 => Ok((current, Some(payload))),
+                0 => Ok((version, None)),
+                1 => Ok((version, Some(payload))),
                 _ => {
                     set_macos_text_monitoring(false);
                     Err(ClipboardReadFailure::Unavailable)
@@ -461,6 +461,26 @@ mod tests {
         assert!(malformed
             .into_record(dir.path(), false, false, "", &|_, _| None)
             .is_none());
+    }
+
+    #[test]
+    fn macos_device_sync_only_stages_one_decoded_static_image() {
+        use image::ImageFormat::{Png, Gif, Tiff, Jpeg};
+        let dir = tempfile::tempdir().unwrap();
+        for (field, format) in [(6, Png), (7, Tiff), (8, Jpeg), (9, Gif)] {
+            let mut payload = Payload::default();
+            assert!(payload.accept(field, &image_sample(format)));
+            let batch = payload.image_batch(dir.path()).unwrap();
+            if format == Gif {
+                assert!(batch.sync_png.is_none());
+            } else {
+                assert_eq!(image::guess_format(batch.sync_png.as_ref().unwrap()).unwrap(), Png);
+            }
+        }
+        let mut pair = Payload::default();
+        assert!(pair.accept(6, &image_sample(Png)));
+        assert!(pair.accept(6, &image_sample(Png)));
+        assert!(pair.image_batch(dir.path()).unwrap().sync_png.is_none());
     }
 
     #[test]

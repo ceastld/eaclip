@@ -16,6 +16,7 @@ pub(super) struct DeviceSyncSettingsPage {
     /// Only a rejected configuration write blocks leaving; status refresh
     /// errors remain presentation-only in the returned status DTO.
     error: Option<String>,
+    session_error: Option<String>,
     switch_focus: FocusHandle,
     text_focus: FocusHandle,
     image_focus: FocusHandle,
@@ -40,6 +41,7 @@ impl DeviceSyncSettingsPage {
             leave_locked: false,
             request: 0,
             error: None,
+            session_error: None,
             switch_focus: cx.focus_handle(),
             text_focus: cx.focus_handle(),
             image_focus: cx.focus_handle(),
@@ -164,14 +166,18 @@ impl DeviceSyncSettingsPage {
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { host.device_sync_config_update(&json!({(field): value})) })
+                .spawn(async move { host.device_sync_interactive_update(&json!({(field): value})) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.saving = false;
+                this.session_error = None;
                 match result {
                     Ok(status) => {
                         this.status = status;
                         this.error = None;
+                    }
+                    Err(error) if cfg!(target_os = "macos") && field == "enabled" => {
+                        this.session_error = Some(error);
                     }
                     Err(error) => this.error = Some(error),
                 }
@@ -329,7 +335,11 @@ impl Render for DeviceSyncSettingsPage {
                     .min_w_0()
                     .text_size(px(14.0))
                     .whitespace_nowrap()
-                    .child(tr("剪贴板同步", "Clipboard sync")),
+                    .child(if cfg!(target_os = "macos") {
+                        tr("本次记录期间同步剪贴板", "Sync during this session")
+                    } else {
+                        tr("剪贴板同步", "Clipboard sync")
+                    }),
             )
             .child(switch);
         let types_row = widgets::row(false, false, s)
@@ -380,8 +390,8 @@ impl Render for DeviceSyncSettingsPage {
                     ))
                     .child(widgets::note(
                         if cfg!(target_os = "macos") {
-                            tr("Mac 版尚不支持双向自动同步。开启剪贴板记录只保存本机历史，不会自动把新复制的内容发送给其他设备。",
-                               "Two-way automatic sync is not available yet. Mac clipboard history stays local. New copies are not sent automatically.")
+                            tr("先开启记录和局域网互传，再配对设备。开启同步后，已配对设备会双向同步新复制的文字和单张静态图，接收内容会写入历史和剪贴板。暂停记录、隐藏敏感文字或更换设备后需重新开启。",
+                               "Start history and LAN sharing, then pair your devices. Sync shares new text and single still images both ways and saves incoming copies to history and the clipboard. Enable again after pausing history, masking sensitive text or changing devices.")
                         } else {
                             tr(
                                 "手动配对后自动同步。同账号设备需登录后另行开启。",
@@ -392,8 +402,9 @@ impl Render for DeviceSyncSettingsPage {
                     )),
             );
         if let Some(error) = self
-            .error
+            .session_error
             .as_deref()
+            .or(self.error.as_deref())
             .or_else(|| self.status["error"].as_str())
         {
             content = content

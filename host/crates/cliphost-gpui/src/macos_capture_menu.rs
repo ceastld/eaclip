@@ -616,7 +616,7 @@ fn set_application_menus(cx: &mut App, edit_menu: Menu) {
                     ReopenLastPin,
                 ),
                 MenuItem::action(
-                    tr("清除最近关闭记录", "Forget Last Closed Pin"),
+                    tr("清除最近关闭记录", "Clear Recently Closed Pins"),
                     ClearLastPin,
                 ),
                 MenuItem::separator(),

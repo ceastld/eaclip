@@ -46,12 +46,18 @@ fn main() {
         fn rustshot_inspect_controls_smoke() -> i32;
         fn rustshot_editor_demo() -> i32;
         fn rustshot_compare_demo() -> i32;
+        fn rustshot_pins_demo() -> i32;
     }
     if std::env::var_os("EACLIP_DEMO_FRAMES").is_some() {
         rustshot::i18n::apply(rustshot::i18n::LanguageMode::Chinese);
         let editor = unsafe { rustshot_editor_demo() };
         let compare = unsafe { rustshot_compare_demo() };
-        assert_eq!((editor, compare), (0, 0), "editor and comparison recording");
+        let pins = unsafe { rustshot_pins_demo() };
+        assert_eq!(
+            (editor, compare, pins),
+            (0, 0, 0),
+            "editor, comparison and pins recording"
+        );
         return;
     }
     // Collect independent diagnostics on the AppKit thread. A canvas error

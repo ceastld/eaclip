@@ -26,6 +26,9 @@ _Static_assert(sizeof(RSSessionLayout) == 56, "Unexpected pin layout");
 @property(nonatomic, copy) NSString *text;
 @property(nonatomic) RSSessionLayout layout;
 @property(nonatomic) NSUInteger residentCost;
+// In-memory history only. Neither field is part of RSSessionLayout on disk.
+@property(nonatomic) NSInteger recordID;
+@property(nonatomic,strong) NSDate *closedAt;
 @end
 @implementation RSSessionPin
 @end
@@ -106,42 +109,144 @@ static RSSessionPin *closedRecord(RSSessionPin *pin, NSData *currentPNG,
     return pin.residentCost <= budget && sessionLayoutOK(m) ? pin : nil;
 }
 
-@implementation RSClosedSlot
-- (NSUInteger)cost {
-    // During a synchronous restore, buildPanel already charges this object.
-    return self.restoring ? 0 : self.pin.residentCost;
+@interface RSClosedPins ()
+@property(nonatomic,strong) NSMutableArray<RSSessionPin *> *entries;
+@property(nonatomic,strong) RSSessionPin *transfer;
+@property(nonatomic) NSInteger lastID, blockedThrough;
+@property(nonatomic) NSUInteger revision;
+@property(nonatomic) BOOL terminating;
+@end
+
+@implementation RSClosedPins
+- (instancetype)init {
+    if ((self = [super init])) _entries = [NSMutableArray array];
+    return self;
 }
-- (void)forget {
+- (BOOL)restoring { return self.transfer != nil; }
+- (NSUInteger)count { return self.entries.count; }
+- (NSUInteger)cost {
+    // buildPanel charges the transferring object. Keep every other entry
+    // reserved, including when reopening a record in the middle of the list.
+    NSUInteger total = 0;
+    for (RSSessionPin *pin in self.entries) if (pin != self.transfer) total += pin.residentCost;
+    return total;
+}
+- (NSInteger)shortcutID {
+    NSInteger latest = self.entries.firstObject.recordID;
+    return latest > self.blockedThrough ? latest : 0;
+}
+- (NSArray<RSSessionPin *> *)entriesForGroup:(NSInteger)group {
+    if (group == AllPinGroups) return self.entries.copy;
+    NSMutableArray *matches = [NSMutableArray array];
+    for (RSSessionPin *pin in self.entries)
+        if ((NSInteger)pin.layout.group == group) [matches addObject:pin];
+    return matches;
+}
+- (RSSessionPin *)entryWithID:(NSInteger)recordID {
+    if (recordID > 0)
+        for (RSSessionPin *pin in self.entries) if (pin.recordID == recordID) return pin;
+    return nil;
+}
+- (BOOL)forget:(NSInteger)recordID {
+    RSSessionPin *pin = [self entryWithID:recordID];
+    if (!pin) return NO;
     ++self.revision;
-    self.pin = nil;
+    [self.entries removeObjectIdenticalTo:pin];
+    return YES;
+}
+- (void)forgetGroup:(NSInteger)group {
+    ++self.revision;
+    if (group == AllPinGroups) [self.entries removeAllObjects];
+    else [self.entries removeObjectsInArray:[self entriesForGroup:group]];
+}
+- (BOOL)insert:(RSSessionPin *)pin budget:(NSUInteger)limit {
+    if (self.terminating || self.restoring || !pin.residentCost || pin.recordID ||
+        self.lastID == NSIntegerMax || pin.residentCost > limit || limit > MaxClosedBytes) return NO;
+    pin.closedAt = NSDate.date;
+    pin.recordID = ++self.lastID;
+    ++self.revision;
+    while (self.count >= MaxClosedPins || self.cost > limit - pin.residentCost)
+        [self.entries removeLastObject];
+    [self.entries insertObject:pin atIndex:0];
+    return YES;
 }
 - (void)remember:(RSPinPanel *)panel {
-    [self forget]; // Even an ineligible close retires the preceding entry.
+    // An ineligible / private close must never make the shortcut unexpectedly
+    // display an earlier pin. Older entries remain individually selectable.
+    NSInteger previousBarrier = self.blockedThrough;
+    self.blockedThrough = self.lastID;
     if (self.terminating || self.restoring) return;
     // A nested clear or another close during AppKit access takes precedence.
-    NSUInteger revision = self.revision;
+    NSUInteger revision = ++self.revision;
     @try {
         RSSessionPin *pin = sessionCaptureOne(panel);
         if (!pin) return;
         pin = closedRecord(pin, panel.png, panel.privacy.current, panel.cost);
-        if (self.revision == revision) self.pin = pin;
+        if (self.revision == revision && [self insert:pin budget:MaxClosedBytes])
+            self.blockedThrough = previousBarrier;
     } @catch (NSException *e) {}
 }
-- (BOOL)consume:(BOOL (^)(RSSessionPin *))publish {
-    RSSessionPin *pin = self.pin;
+- (BOOL)consume:(NSInteger)recordID publish:(BOOL (^)(RSSessionPin *))publish {
+    RSSessionPin *pin = [self entryWithID:recordID];
     if (!pin || self.restoring || self.terminating) return NO;
-    self.restoring = YES;
+    self.transfer = pin;
     @try {
-        if (!publish(pin) || self.pin != pin) return NO;
-        [self forget];
-        return YES;
-    } @finally { self.restoring = NO; }
+        return publish(pin) && [self forget:recordID];
+    } @finally { self.transfer = nil; }
 }
 - (void)terminate {
     self.terminating = YES;
-    [self forget];
+    [self forgetGroup:AllPinGroups];
 }
 @end
+
+// Display metadata only. No text, thumbnails or retained snapshot objects in
+// row controls, accessibility values or tooltips, even after a record expires.
+static NSString *closedCaption(RSSessionPin *pin) {
+    NSString *kind = pin.layout.flags & SessionText ? label(@"文字贴图", @"Text pin")
+                                                   : label(@"图片贴图", @"Image pin");
+    if (!(pin.layout.flags & SessionHidden) && pin.pixels) {
+        CGImageRef pixels = (__bridge CGImageRef)pin.pixels;
+        kind = [NSString stringWithFormat:@"%@  %zu × %zu",kind,CGImageGetWidth(pixels),CGImageGetHeight(pixels)];
+    }
+    return [NSString stringWithFormat:@"#%ld  %@  ·  %@",(long)pin.recordID,kind,groupTitle(pin.layout.group)];
+}
+
+static void renderClosedPins(RSPinShelf *owner, NSView *doc, NSInteger group) {
+    NSArray<RSSessionPin *> *pins = [owner.recent entriesForGroup:group];
+    owner.latestButton.tag = pins.firstObject.recordID;
+    owner.latestButton.enabled = owner.clearGroupButton.enabled = pins.count != 0;
+    owner.clearGroupButton.title = group == AllPinGroups ? label(@"清空最近关闭…", @"Clear All…")
+                                                         : label(@"清空当前组…", @"Clear Group…");
+    doc.frame = NSMakeRect(0, 0, 558, MAX(305, 62 * pins.count));
+    if (!pins.count) {
+        NSTextField *empty = caption(doc, NSMakeRect(15,134,530,24),
+            label(@"暂无最近关闭记录", @"No recently closed pins"), 15);
+        empty.alignment = NSTextAlignmentCenter;
+        empty.textColor = NSColor.secondaryLabelColor;
+        return;
+    }
+    CGFloat y = 0;
+    for (RSSessionPin *pin in pins) {
+        caption(doc, NSMakeRect(18,y+12,334,19), closedCaption(pin), 13);
+        NSMutableArray *info = [NSMutableArray arrayWithObject:
+            [NSDateFormatter localizedStringFromDate:pin.closedAt dateStyle:NSDateFormatterShortStyle
+                                            timeStyle:NSDateFormatterMediumStyle]];
+        if (pin.layout.flags & SessionHidden) [info addObject:label(@"已隐藏", @"Hidden")];
+        if (pin.layout.flags & SessionThrough) [info addObject:label(@"穿透", @"Click-through")];
+        if (pin.layout.flags & SessionLocked) [info addObject:label(@"已锁定", @"Locked")];
+        caption(doc, NSMakeRect(18,y+32,334,18), [info componentsJoinedByString:@" · "], 11)
+            .textColor = NSColor.secondaryLabelColor;
+        button(doc, NSMakeRect(354,y+16,98,30), label(@"恢复", @"Reopen"),
+               owner, @selector(reopenRecord:)).tag = pin.recordID;
+        button(doc, NSMakeRect(455,y+16,98,30), label(@"忘记", @"Forget"),
+               owner, @selector(forgetRecord:)).tag = pin.recordID;
+        NSBox *rule = [[NSBox alloc] initWithFrame:NSMakeRect(17,y+60,534,1)];
+        rule.boxType = NSBoxSeparator;
+        [doc addSubview:rule];
+        y += 62;
+    }
+}
 
 static int sessionDirectory(NSString *root, BOOL create) {
     for (NSString *part in root.pathComponents) {
@@ -388,8 +493,10 @@ static NSScreen *sessionScreen(RSSessionLayout m) {
 }
 
 static BOOL sessionStillCurrent(RSPinShelf *owner, NSArray *pins, NSUInteger generation) {
+    RSSessionPin *transfer = owner.recent.transfer;
     return owner.generation == generation && !owner.recent.terminating &&
-        (!owner.recent.restoring || owner.recent.pin == pins.firstObject);
+        (!transfer || (pins.count == 1 && transfer == pins.firstObject &&
+                       [owner.recent entryWithID:transfer.recordID] == transfer));
 }
 
 static BOOL sessionPublish(RSPinShelf *owner, NSArray<RSSessionPin *> *pins,
@@ -439,25 +546,26 @@ static BOOL sessionPublish(RSPinShelf *owner, NSArray<RSSessionPin *> *pins,
     }
 }
 
-static int reopenClosedPin(RSPinShelf *owner) {
-    RSClosedSlot *recent = owner.recent;
-    if (!recent.pin || recent.terminating) return PinNoClosedPin;
+static int reopenClosedPin(RSPinShelf *owner, NSInteger recordID) {
+    RSClosedPins *recent = owner.recent;
+    RSSessionPin *record = [recent entryWithID:recordID];
+    if (!record || recent.terminating) return PinNoClosedPin;
     if (recent.restoring || owner.confirming || owner.pending || owner.batchActive ||
         pendingPinEdits || owner.manager.attachedSheet || owner.pins.count >= MaxPins) return PinLimit;
     if (!NSScreen.screens.count) return PinNoScreen;
-    BOOL needsManager = (recent.pin.layout.flags & (SessionHidden | SessionThrough)) != 0;
+    BOOL needsManager = (record.layout.flags & (SessionHidden | SessionThrough)) != 0;
     NSUInteger ticket = ++owner.latestTicket, generation = owner.generation;
     owner.batchActive = YES;
     ++owner.pending;
     ++pendingPinEdits;
     @try {
-        BOOL ok = [recent consume:^BOOL(RSSessionPin *pin) {
+        BOOL ok = [recent consume:recordID publish:^BOOL(RSSessionPin *pin) {
             return sessionPublish(owner, @[pin], ticket, generation);
         }];
         if (!ok) return PinUnavailable;
         // Keep hidden pins hidden. The manager offers a reachable Show or
         // Restore control even when the reopened panel ignores all clicks.
-        if (needsManager) [owner showManager:nil];
+        if (needsManager) [owner showOpenPins];
         return PinOK;
     } @catch (NSException *e) {
         return PinUnavailable;
@@ -568,7 +676,7 @@ int rustshot_macos_pin_session(int command, const uint8_t *bytes, size_t length)
                 ? label(@"所有贴图（包括隐藏贴图）的当前内容与布局将保存到本机，覆盖旧快照。文件未加密。请先确认隐私打码已应用。",
                         @"Save all pins, including hidden pins, and their layout on this Mac. This replaces the previous snapshot. The file is not encrypted. Apply any redactions first.")
                 : label(@"删除已保存的快照并清除最近关闭记录，当前贴图不变。",
-                        @"Delete the saved snapshot and forget the last closed pin. Open pins will not change.");
+                        @"Delete the saved snapshot and clear all recently closed pins. Open pins will not change.");
             [alert addButtonWithTitle:label(@"取消", @"Cancel")];
             [alert addButtonWithTitle:save ? label(@"保存", @"Save") : label(@"清除", @"Clear")];
             owner.confirming = YES;
@@ -591,39 +699,51 @@ int rustshot_macos_pin_session(int command, const uint8_t *bytes, size_t length)
     }
 }
 
+static RSSessionPin *sampleClosedText(NSString *value, uint32_t group) {
+    RSSessionPin *pin = [RSSessionPin new];
+    pin.text = value;
+    pin.layout = (RSSessionLayout){SessionText, group, 1, 0, 100, 100, 1, 1, 1};
+    return closedRecord(pin,nil,NO,MaxClosedBytes);
+}
+
 // Exercise transfer, failed publication and privacy with no panels or storage.
 int rustshot_macos_pin_test_reopen(bool privacy) {
     @autoreleasepool {
-        RSClosedSlot *slot = [RSClosedSlot new];
+        RSClosedPins *slot = [RSClosedPins new];
         RSSessionPin *text = [RSSessionPin new];
         text.text = @"多行文字 🎨\nSecond line";
         uint32_t flags = SessionText | SessionHidden | SessionThrough | SessionLocked;
         text.layout = (RSSessionLayout){flags, 2, 7, 0, -322.5, 520, 1.25, .6, 1};
         NSUInteger cost = text.text.length * 2;
         if (closedRecord(text, nil, NO, cost-1) || closedRecord(text, nil, YES, cost)) return 1;
-        slot.pin = closedRecord(text, nil, NO, cost);
-        if (!slot.pin || slot.cost != cost) return 2;
+        if (![slot insert:closedRecord(text,nil,NO,cost) budget:MaxClosedBytes] ||
+            slot.cost != cost || !slot.shortcutID) return 2;
         if (!privacy) {
             __block BOOL verified = NO;
-            BOOL consumed = [slot consume:^BOOL(RSSessionPin *p) {
+            NSInteger original = slot.shortcutID;
+            BOOL consumed = [slot consume:original publish:^BOOL(RSSessionPin *p) {
                 RSSessionLayout m = p.layout;
                 verified = p == text && m.flags == flags && m.group == 2 && m.display == 7 &&
                     m.x == -322.5 && m.y == 520 && m.zoom == 1.25 && m.opacity == .6 &&
-                    !slot.cost && ![slot consume:^BOOL(RSSessionPin *nested) { return YES; }];
+                    !slot.cost && ![slot consume:original publish:^BOOL(RSSessionPin *nested) { return YES; }];
                 return NO;
             }];
-            if (consumed || !verified || slot.restoring || slot.pin != text || slot.cost != cost) return 3;
-            if (![slot consume:^BOOL(RSSessionPin *p) { return p == text; }] ||
-                slot.pin || slot.cost || [slot consume:^BOOL(RSSessionPin *p) { return YES; }]) return 4;
-            slot.pin = text;
-            if ([slot consume:^BOOL(RSSessionPin *p) { [slot forget]; return YES; }] || slot.pin) return 5;
-            slot.pin = text;
+            if (consumed || !verified || slot.restoring || [slot entryWithID:original] != text || slot.cost != cost) return 3;
+            if (![slot consume:original publish:^BOOL(RSSessionPin *p) { return p == text; }] ||
+                slot.count || slot.cost || [slot consume:original publish:^BOOL(RSSessionPin *p) { return YES; }]) return 4;
+            if (![slot insert:sampleClosedText(text.text,2) budget:MaxClosedBytes] ||
+                [slot consume:slot.shortcutID publish:^BOOL(RSSessionPin *p) {
+                    [slot forgetGroup:AllPinGroups]; return YES;
+                }] || slot.count) return 5;
+            if (![slot insert:sampleClosedText(text.text,2) budget:MaxClosedBytes]) return 6;
             [slot terminate];
-            return slot.pin || slot.cost || !slot.terminating ? 6 : 0;
+            return slot.count || slot.cost || !slot.terminating ? 6 : 0;
         }
 
-        [slot remember:nil]; // An ineligible close cannot resurrect an earlier pin.
-        if (slot.pin || slot.cost) return 16;
+        [slot remember:nil]; // No shortcut may resurrect an earlier pin.
+        if (slot.shortcutID || slot.cost != cost || [closedCaption(text) containsString:@"Second line"]) return 16;
+        [slot forgetGroup:AllPinGroups];
+        if (slot.count || slot.cost) return 17;
         RSPinPrivacy review = {YES, YES};
         RSPinPrivacy applied = pinPrivacyAfter(review, NO, YES);
         RSPinPrivacy undone = pinPrivacyAfter(applied, YES, NO);
@@ -649,14 +769,69 @@ int rustshot_macos_pin_test_reopen(bool privacy) {
         cost = png.length + CGImageGetBytesPerRow(masked) * CGImageGetHeight(masked);
         if (!png || [png isEqual:previous] || closedRecord(image, png, NO, cost-1) ||
             closedRecord(image, previous, undone.current, MaxResident)) return 11;
-        slot.pin = closedRecord(image, png, applied.current, cost + previous.length);
-        if (slot.pin != image || slot.cost != cost || slot.pin.text || ![slot.pin.png isEqual:png]) return 12;
+        if (![slot insert:closedRecord(image,png,applied.current,cost+previous.length) budget:MaxClosedBytes]) return 12;
+        RSSessionPin *saved = [slot entryWithID:slot.shortcutID];
+        if (saved != image || slot.cost != cost || saved.text || ![saved.png isEqual:png]) return 12;
         NSData *encoded = nil;
-        CGImageRef copy = decodeImage(slot.pin.png, NO, &encoded);
+        CGImageRef copy = decodeImage(saved.png, NO, &encoded);
         if (!copy) return 13;
         BOOL ok = [pinHex(copy, 4, 4) isEqual:@"#000000"] && [pinHex(copy, 0, 0) isEqual:@"#FF0000"];
         CGImageRelease(copy);
         return ok ? 0 : 14;
+    }
+}
+
+int rustshot_macos_pin_test_closed_queue(bool limits) {
+    @autoreleasepool {
+        RSClosedPins *queue = [RSClosedPins new];
+        if (limits) {
+            for (NSUInteger i = 0; i <= MaxClosedPins; ++i) {
+                if (![queue insert:sampleClosedText(@"A",i%4) budget:MaxClosedBytes]) return 1;
+            }
+            if (queue.count != 20 || queue.cost != 40 || [queue entryWithID:1] ||
+                queue.shortcutID != 21 || [queue entriesForGroup:AllPinGroups].lastObject.recordID != 2) return 2;
+            // A smaller synthetic byte limit exercises the same eviction loop
+            // without allocating hundreds of megabytes in the test process.
+            if (![queue insert:sampleClosedText(@"BC",1) budget:8] ||
+                queue.count != 3 || queue.cost != 8 || [queue entryWithID:19]) return 3;
+            if ([queue insert:sampleClosedText(@"oversize",2) budget:8] || queue.count != 3 ||
+                queue.cost != 8 || [queue insert:sampleClosedText(@"A",2) budget:MaxClosedBytes+1]) return 4;
+            if (![queue insert:sampleClosedText(@"DEFG",0) budget:8] || queue.count != 1 ||
+                queue.cost != 8 || queue.shortcutID != 23) return 5;
+            [queue terminate];
+            if (queue.cost || queue.count || [queue insert:sampleClosedText(@"X",3) budget:8]) return 6;
+            return 0;
+        }
+        RSSessionPin *a = sampleClosedText(@"synthetic secret",1);
+        RSSessionPin *b = sampleClosedText(@"BB",0);
+        RSSessionPin *c = sampleClosedText(@"CCC",1);
+        if (![queue insert:a budget:MaxClosedBytes] || ![queue insert:b budget:MaxClosedBytes] ||
+            ![queue insert:c budget:MaxClosedBytes] || queue.shortcutID != c.recordID ||
+            ![[queue entriesForGroup:1] isEqual:@[c,a]] || ![[queue entriesForGroup:0] isEqual:@[b]] ||
+            [closedCaption(a) containsString:a.text]) return 11;
+        NSUInteger total = a.residentCost + b.residentCost + c.residentCost;
+        __block BOOL checked = NO;
+        if ([queue consume:b.recordID publish:^BOOL(RSSessionPin *p) {
+            checked = p == b && queue.cost == total - b.residentCost &&
+                ![queue consume:c.recordID publish:^BOOL(RSSessionPin *nested) { return YES; }];
+            return NO;
+        }] || !checked || queue.cost != total || queue.count != 3 || queue.restoring) return 12;
+        if (![queue consume:b.recordID publish:^BOOL(RSSessionPin *p) { return p == b; }] ||
+            queue.shortcutID != c.recordID || queue.cost != total - b.residentCost ||
+            [queue forget:b.recordID] || [queue entriesForGroup:0].count) return 13;
+        if (![queue forget:c.recordID] || queue.shortcutID != a.recordID ||
+            [queue consume:c.recordID publish:^BOOL(RSSessionPin *p) { return YES; }]) return 14;
+        [queue remember:nil];
+        if (queue.shortcutID || [queue entryWithID:a.recordID] != a) return 15;
+        RSSessionPin *next = sampleClosedText(@"synthetic secret",2);
+        if (![queue insert:next budget:MaxClosedBytes] || [queue forget:c.recordID] ||
+            queue.shortcutID != next.recordID || next.recordID <= c.recordID) return 16;
+        [queue forgetGroup:2];
+        if (queue.shortcutID || queue.count != 1 || queue.cost != a.residentCost) return 17;
+        [queue forgetGroup:AllPinGroups];
+        if (queue.count || queue.cost || ![queue insert:sampleClosedText(@"X",3) budget:MaxClosedBytes] ||
+            queue.shortcutID <= next.recordID || [queue forget:a.recordID]) return 18;
+        return 0;
     }
 }
 

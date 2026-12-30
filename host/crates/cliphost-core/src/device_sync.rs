@@ -1,6 +1,5 @@
-//! Windows peer synchronization. Trusted LAN peers synchronize by default;
-//! the master switch controls automatic effects. No clipboard contents
-//! are retained in the configuration/receipt file.
+//! Paired device synchronization. macOS additionally requires a live session
+//! granted by the native UI. Receipts never contain clipboard contents.
 use crate::{
     clipboard::ClipboardSnapshot,
     clipboard_sync::{SyncEvent, SyncKind, SyncRuntime},
@@ -21,6 +20,21 @@ pub(crate) const TTL: Duration = Duration::from_secs(120);
 
 #[path = "device_sync_image.rs"]
 mod image_identity;
+
+/// Taken before reading the request body. A slow upload cannot inherit a
+/// later grant, or overwrite a clipboard changed during the transfer.
+#[derive(Clone, Copy, Debug)]
+pub struct DeviceObservation {
+    pub(crate) sequence: Option<i64>,
+    pub(crate) revision: u64,
+    pub(crate) generation: u64,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos_device_sync.rs"]
+mod macos;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use macos::{text_snapshot, MacSyncSession};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -92,7 +106,7 @@ pub(crate) struct DevicePending {
     pub fingerprint: String,
     pub generation: u64,
     pub revision: u64,
-    pub native_sequence: Option<u32>,
+    pub native_sequence: Option<i64>,
     pub started: Instant,
     pub replay: bool,
 }
@@ -106,12 +120,14 @@ pub(crate) struct Delivery {
     pub generation: u64,
 }
 pub(crate) struct DeviceState {
+    #[cfg(any(target_os = "macos", test))]
+    pub macos: Option<MacSyncSession>,
     /// Active, opted-in account peers never enter the durable manual list.
     pub account_peers: HashSet<String>,
     pub durable: DeviceDurable,
     pub generation: u64,
     pub revision: u64,
-    pub native_sequence: Option<u32>,
+    pub native_sequence: Option<i64>,
     pub current_key: Option<String>,
     /// Only a committed local copy authorizes delivery. A matching content key
     /// alone can belong to a remote copy or an image still being prepared.
@@ -123,6 +139,20 @@ pub(crate) struct DeviceState {
     pub error: Option<String>,
 }
 impl DeviceState {
+    pub fn enabled(&self) -> bool {
+        #[cfg(any(target_os = "macos", test))]
+        if let Some(session) = &self.macos {
+            return session.active();
+        }
+        self.durable.enabled
+    }
+
+    pub fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.pending.clear();
+        self.replace_current_copy(None);
+    }
+
     pub fn replace_current_copy(&mut self, key: Option<String>) {
         self.outgoing_sequence = None;
         self.outgoing.clear();
@@ -136,7 +166,7 @@ impl DeviceState {
     // A foreground-only phone can return after the push retry window. Keep
     // exactly the current, unacknowledged copy, with all revocation checks.
     pub fn is_current_copy(&self, job: &Delivery) -> bool {
-        self.durable.enabled
+        self.enabled()
             && self.durable.allows(job.event.kind)
             && self.generation == job.generation
             && self.outgoing_sequence == Some(job.event.origin_seq)
@@ -202,6 +232,11 @@ impl DeviceSyncRuntime {
             path,
             receive_operation: Mutex::new(()),
             state: Mutex::new(DeviceState {
+                #[cfg(all(target_os = "macos", not(test)))]
+                macos: Some(MacSyncSession::new(crate::clipboard::macos_notice_session)),
+                // Protocol tests use the in-memory platform-independent transport.
+                #[cfg(test)]
+                macos: None,
                 account_peers: HashSet::new(),
                 durable,
                 generation: 1,
@@ -218,11 +253,11 @@ impl DeviceSyncRuntime {
         })
     }
     pub fn enabled(&self) -> bool {
-        self.state.lock().durable.enabled
+        self.state.lock().enabled()
     }
     pub fn needs_raw_capture(&self) -> bool {
         let state = self.state.lock();
-        state.durable.enabled
+        state.enabled()
             && (state.durable.text_enabled || state.durable.image_enabled)
             && (!state.durable.peers.is_empty() || !state.account_peers.is_empty())
     }
@@ -246,9 +281,23 @@ impl DeviceSyncRuntime {
         sequence: u32,
         snapshot: &ClipboardSnapshot,
     ) -> Result<(), String> {
+        self.observe_copy(parent, i64::from(sequence), snapshot, None)
+    }
+
+    fn observe_copy(
+        &self,
+        parent: &SyncRuntime,
+        sequence: i64,
+        snapshot: &ClipboardSnapshot,
+        _mac_epoch: Option<u64>,
+    ) -> Result<(), String> {
         let (generation, revision) = {
             let mut state = self.state.lock();
-            if !state.durable.enabled {
+            if !state.enabled() {
+                return Ok(());
+            }
+            #[cfg(any(target_os = "macos", test))]
+            if state.macos.as_ref().is_some_and(|s| !s.allows(_mac_epoch, sequence)) {
                 return Ok(());
             }
             if sequence != 0 && state.native_sequence == Some(sequence) {
@@ -271,7 +320,7 @@ impl DeviceSyncRuntime {
             }
         };
         let mut state = self.state.lock();
-        if state.generation != generation || state.revision != revision {
+        if !state.enabled() || state.generation != generation || state.revision != revision {
             return Ok(());
         }
         if snapshot.sync_origin.is_some() {
@@ -295,7 +344,13 @@ impl DeviceSyncRuntime {
         if !state.durable.allows(kind) {
             return Ok(());
         }
-        let peers: Vec<_> = state.durable.peers.keys().chain(&state.account_peers).cloned().collect();
+        let peers: Vec<_> = state.durable.peers.keys().chain(&state.account_peers)
+            .filter(|_id| {
+                #[cfg(any(target_os = "macos", test))]
+                if let Some(session) = &state.macos { return session.includes(_id); }
+                true
+            })
+            .cloned().collect();
         if peers.is_empty() {
             return Ok(());
         }
@@ -309,7 +364,7 @@ impl DeviceSyncRuntime {
             None
         };
         let mut state = self.state.lock();
-        if state.generation != generation || state.revision != revision {
+        if !state.enabled() || state.generation != generation || state.revision != revision {
             return Ok(());
         }
         let previous = state.durable.sequence;

@@ -103,7 +103,7 @@ fn socket_ip_string(addr: SocketAddr) -> String {
 }
 
 pub(super) struct HttpReq {
-    pub(super) device_sync_observation: Option<(Option<u32>,u64)>,
+    pub(super) device_sync_observation: Option<cliphost_core::device_sync::DeviceObservation>,
     pub(super) method: String,
     pub(super) path: String,
     pub(super) query: String,

@@ -41,16 +41,73 @@ impl HostState {
                 row["name"] = json!(peer.alias);
                 row["online"] = json!(peer.online && (!peer.is_pull() || peer.last_seen_at_utc >= Utc::now() - crate::lan::DISCOVERY_PEER_TTL));
                 row["lastError"] = json!(state.errors.get(&peer.device_id));
-                row["pending"] = json!(state.outgoing.contains_key(&peer.device_id));
+                row["pending"] = json!(state.enabled() && state.outgoing.contains_key(&peer.device_id));
                 row
             })
             .collect();
         rows.sort_by(|a, b| a["deviceId"].as_str().cmp(&b["deviceId"].as_str()));
-        json!({"version":1,"enabled":state.durable.enabled,"textEnabled":state.durable.text_enabled,"imageEnabled":state.durable.image_enabled,"peers":rows,"error":state.error.as_ref().or_else(||state.errors.get("capture")),
+        json!({"version":1,"enabled":state.enabled(),"textEnabled":state.durable.text_enabled,"imageEnabled":state.durable.image_enabled,"peers":rows,"error":state.error.as_ref().or_else(||state.errors.get("capture")),
             "capabilities":["text","image"],"limits":{"maxTextBytes":crate::clipboard_sync::MAX_TEXT_BYTES,"maxImageBytes":crate::clipboard_sync::MAX_IMAGE_BYTES}})
     }
     pub fn device_sync_config_update(&self, params: &Value) -> Result<Value, String> {
+        self.device_sync_update(params, false)
+    }
+
+    /// Called only by the two native settings switches, never by a bridge
+    /// request or while restoring saved settings.
+    pub fn device_sync_interactive_update(&self, params: &Value) -> Result<Value, String> {
+        self.device_sync_update(params, true)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn revoke_macos_device_sync(&self) {
+        if self.clipboard_sync.devices.state.lock().revoke_macos_sync() {
+            self.device_sync_changed();
+        }
+    }
+
+    fn device_sync_update(&self, params: &Value, _interactive: bool) -> Result<Value, String> {
         self.require_external_effects("change device clipboard synchronization")?;
+        #[cfg(all(target_os = "macos", not(test)))]
+        {
+            use crate::i18n::tr;
+            if let Some(enabled) = params.get("enabled").and_then(Value::as_bool) {
+                if !enabled {
+                    self.revoke_macos_device_sync();
+                    return Ok(self.device_sync_status());
+                }
+                if !_interactive || params.as_object().is_none_or(|o| o.len() != 1) {
+                    return Err(tr("请在 Mac 的跨设备设置中开启本次同步。",
+                        "Enable sync for this session in Devices on your Mac.").into());
+                }
+                let unavailable = tr("请先开启剪贴板记录并允许读取剪贴板。",
+                    "Start clipboard history and allow clipboard access first.");
+                let epoch = crate::clipboard::macos_notice_session().ok_or(unavailable)?;
+                let generation = self.clipboard_sync.devices.state.lock().generation;
+                // The main queue must not wait on a lock held by this worker.
+                let baseline = crate::clipboard::macos_clipboard_version().ok_or(unavailable)?;
+                {
+                    let _operation = self.settings_operation.lock();
+                    let (monitoring, masked) = {
+                        let inner = self.inner.lock();
+                        (inner.monitor_on.load(Ordering::Relaxed), inner.config.mask_sensitive_text)
+                    };
+                    let lan = self.lan.lock();
+                    let peers = lan.discovered.values()
+                        .filter(|p| p.trusted() && (p.account_key.is_none() || lan.links.sync_allowed()))
+                        .filter_map(|p| Some((p.device_id.clone(), p.inbound_token_hash.clone()?)))
+                        .collect();
+                    let mut state = self.clipboard_sync.devices.state.lock();
+                    if let Some(error) = &state.error { return Err(error.clone()); }
+                    if state.generation != generation {
+                        return Err(tr("设备设置已变更，请重新开启同步。",
+                            "Device settings changed. Enable sync again.").into());
+                    }
+                    state.grant_macos_sync(epoch, baseline, monitoring, masked, lan.enabled, peers)?;
+                }
+                return Ok(self.device_sync_changed());
+            }
+        }
         let _operation = self.settings_operation.lock();
         if let Some(error) = self.clipboard_sync.devices.state.lock().error.clone() {
             return Err(error);
@@ -96,6 +153,10 @@ impl HostState {
             .get("enabled")
             .and_then(Value::as_bool)
             .unwrap_or_else(|| self.clipboard_sync.devices.enabled());
+        #[cfg(all(target_os = "macos", not(test)))]
+        if enabling && !_interactive {
+            return Err("Use the native device settings to change an active Mac sync session.".into());
+        }
         let (text_enabled, image_enabled) = {
             let state = self.clipboard_sync.devices.state.lock();
             let global_type = |key: &str, previous| {
@@ -113,6 +174,10 @@ impl HostState {
         if !text_enabled && !image_enabled {
             return Err("Enable at least one clipboard type.".into());
         }
+        #[cfg(all(target_os = "macos", not(test)))]
+        let baseline = if enabling {
+            Some(crate::clipboard_payload::pasteboard_version().ok_or("Cannot verify the Mac clipboard.")?)
+        } else { None };
         if params.get("enabled").and_then(Value::as_bool) == Some(true) {
             self.lan_config_update(&json!({"enabled":true}))?;
         }
@@ -120,7 +185,8 @@ impl HostState {
             let runtime = &self.clipboard_sync.devices;
             let mut state = runtime.state.lock();
             let previous = state.durable.clone();
-            state.durable.enabled = enabling;
+            // A Mac grant must never be serialized, even while editing types.
+            state.durable.enabled = enabling && !cfg!(all(target_os = "macos", not(test)));
             state.durable.text_enabled = text_enabled;
             state.durable.image_enabled = image_enabled;
             if let Some(id) = manual_peer {
@@ -138,16 +204,21 @@ impl HostState {
                 state.durable = previous;
                 return Err(error);
             }
-            state.generation = state.generation.wrapping_add(1);
-            state.pending.clear();
-            state.replace_current_copy(None);
+            #[cfg(all(target_os = "macos", not(test)))]
+            if let (Some(session), Some(version)) = (&mut state.macos, baseline) {
+                session.advance_baseline(version);
+            }
+            state.invalidate();
             state.error = None;
         }
+        Ok(self.device_sync_changed())
+    }
+    fn device_sync_changed(&self) -> Value {
         self.device_sync_refresh_raw_capture();
         let _ = self.clipboard_sync.devices.changes.send(());
         let status = self.device_sync_status();
         self.push_event("deviceSyncChanged", status.clone());
-        Ok(status)
+        status
     }
     pub(super) fn device_sync_refresh_raw_capture(&self) {
         let raw = self.clipboard_sync.devices.needs_raw_capture()
@@ -174,6 +245,12 @@ impl HostState {
         if lan.discovered.get(&id).is_some_and(|peer| peer.account_key.is_some()) && !lan.links.sync_allowed() {
             return Err("Account clipboard synchronization is disabled.".into());
         }
+        #[cfg(any(target_os = "macos", test))]
+        if self.clipboard_sync.devices.state.lock().macos.as_ref().is_some_and(|s| {
+            !s.accepts_peer(&id, lan.discovered.get(&id).and_then(|p| p.inbound_token_hash.as_deref()))
+        }) {
+            return Err("Device was not paired for this session.".into());
+        }
         if let Some(peer) = lan.discovered.get_mut(&id) {
             if peer.is_pull() { peer.last_seen_at_utc = Utc::now(); peer.online = true; }
         }
@@ -193,12 +270,12 @@ impl HostState {
                 .peers
                 .insert(id.into(), crate::device_sync::DeviceSyncPolicy::default());
             // Re-pairing rotates credentials and invalidates old work.
-            state.generation = state.generation.wrapping_add(1);
-            state.pending.clear();
-            state.replace_current_copy(None);
+            #[cfg(any(target_os = "macos", test))]
+            state.revoke_macos_sync();
+            state.invalidate();
             state.errors.remove(id);
             runtime.save(&state)?;
-            state.durable.enabled
+            state.enabled()
         };
         if enabled && !self.lan.lock().enabled {
             self.lan_config_update(&json!({"enabled":true}))?;
@@ -216,6 +293,8 @@ impl HostState {
             return Ok(());
         }
         state.durable.peers.remove(id);
+        #[cfg(any(target_os = "macos", test))]
+        state.revoke_macos_sync();
         state.outgoing.remove(id);
         state
             .pending
@@ -228,6 +307,8 @@ impl HostState {
         drop(state);
         let _ = runtime.changes.send(());
         self.device_sync_refresh_raw_capture();
+        #[cfg(target_os = "macos")]
+        self.push_event("deviceSyncChanged", self.device_sync_status());
         result
     }
     pub fn device_sync_receive_begin(
@@ -248,11 +329,17 @@ impl HostState {
     }
     /// Snapshot when the request headers arrive, before a slow POST body. This
     /// keeps a delayed text transfer from replacing a newer local clipboard.
-    pub fn device_sync_observation(&self) -> (Option<u32>, u64) {
-        (
-            (!crate::clipboard::is_headless()).then(crate::clipboard::sequence_number),
-            self.clipboard_sync.devices.state.lock().revision,
-        )
+    pub fn device_sync_observation(&self) -> device_sync::DeviceObservation {
+        let (revision, generation) = {
+            let state = self.clipboard_sync.devices.state.lock();
+            (state.revision, state.generation)
+        };
+        #[cfg(target_os = "macos")]
+        let sequence = self.clipboard_sync.devices.enabled()
+            .then(crate::clipboard_payload::pasteboard_version).flatten();
+        #[cfg(not(target_os = "macos"))]
+        let sequence = (!crate::clipboard::is_headless()).then(|| i64::from(crate::clipboard::sequence_number()));
+        device_sync::DeviceObservation { sequence, revision, generation }
     }
     pub fn device_sync_receive_begin_observed(
         &self,
@@ -260,7 +347,7 @@ impl HostState {
         authorization: &str,
         event: SyncEvent,
         replay: bool,
-        observation: (Option<u32>, u64),
+        observation: device_sync::DeviceObservation,
     ) -> Result<Value, String> {
         self.require_external_effects("receive device clipboard synchronization")?;
         event.validate()?;
@@ -299,6 +386,13 @@ impl HostState {
             .transpose()?
             .unwrap_or(0);
         let mut state = runtime.state.lock();
+        if !state.enabled() || state.generation != observation.generation {
+            return Err("Device sync session changed during transfer.".into());
+        }
+        #[cfg(any(target_os = "macos", test))]
+        if state.macos.as_ref().is_some_and(|s| !s.accepts_peer(device_id, peer.inbound_token_hash.as_deref())) {
+            return Err("Device was not paired for this session.".into());
+        }
         if !state.durable.allows(event.kind) {
             return Err("Receiving this clipboard type is disabled.".into());
         }
@@ -346,7 +440,7 @@ impl HostState {
         if state.pending.len() >= 32 {
             return Err("Too many pending device sync events.".into());
         }
-        let observed_current = state.revision == observation.1;
+        let observed_current = state.revision == observation.revision;
         state.revision = state.revision.wrapping_add(1);
         let pending = DevicePending {
             event: event.clone(),
@@ -357,9 +451,9 @@ impl HostState {
             revision: if observed_current {
                 state.revision
             } else {
-                observation.1
+                observation.revision
             },
-            native_sequence: observation.0,
+            native_sequence: observation.sequence,
             started: Instant::now(),
             replay,
         };
@@ -390,8 +484,12 @@ impl HostState {
                     })
         };
         let state = self.clipboard_sync.devices.state.lock();
+        #[cfg(any(target_os = "macos", test))]
+        let paired = paired && state.macos.as_ref().is_none_or(|s| {
+            s.accepts_peer(&pending.event.origin_device_id, Some(&pending.token_hash))
+        });
         if paired
-            && state.durable.enabled
+            && state.enabled()
             && state.durable.allows(pending.event.kind)
             && state.generation == pending.generation
             && pending.started.elapsed() < TTL
@@ -403,12 +501,67 @@ impl HostState {
     }
     fn device_sync_ticket_current(&self, pending: &DevicePending) -> Result<(), String> {
         self.device_sync_ticket_authorized(pending)?;
+        #[cfg(all(target_os = "macos", not(test)))]
+        if pending.native_sequence.is_none() || pending.native_sequence != crate::clipboard_payload::pasteboard_version() {
+            return Err("The Mac clipboard changed during transfer.".into());
+        }
         if self.clipboard_sync.devices.state.lock().revision == pending.revision {
             Ok(())
         } else {
             Err("A newer clipboard event superseded this event.".into())
         }
     }
+    #[cfg(all(target_os = "macos", not(test)))]
+    fn apply_device_copy(&self, pending: &DevicePending, bytes: Option<&[u8]>, key: &str) -> Result<(), String> {
+        let _operation = self.clipboard_operation.lock();
+        self.device_sync_ticket_current(pending)?;
+        let expected = pending.native_sequence.ok_or("No Mac clipboard version.")?;
+        let prepared = match pending.event.kind {
+            SyncKind::Text => crate::clipboard_payload::prepare_text(
+                pending.event.text.as_deref().ok_or("No text in device event.")?
+            )?,
+            SyncKind::Image => crate::clipboard_payload::prepare_managed_image(
+                bytes.ok_or("No image in device event.")?.to_vec()
+            )?,
+        };
+        let version = prepared.write_macos_if_unchanged(expected, || self.device_sync_ticket_current(pending))?;
+        let mut state = self.clipboard_sync.devices.state.lock();
+        if state.enabled() && state.generation == pending.generation && state.revision == pending.revision {
+            state.native_sequence = Some(version);
+            state.replace_current_copy(Some(key.to_owned()));
+        }
+        Ok(())
+    }
+
+    #[cfg(any(not(target_os = "macos"), test))]
+    fn apply_device_copy(&self, pending: &DevicePending, bytes: Option<&[u8]>, key: &str) -> Result<(), String> {
+        let host = self.clone();
+        let ticket = pending.clone();
+        let origin = device_sync::device_origin(&pending.event, key);
+        let applied_key = if pending.event.kind == SyncKind::Image {
+            crate::clipboard_payload::sync_image_platform_key(bytes.unwrap())?
+        } else {
+            key.to_owned()
+        };
+        self.device_sync_ticket_current(pending)?;
+        self.run_clipboard_write_then_guarded(
+            || match pending.event.kind {
+                SyncKind::Text => crate::clipboard_payload::prepare_sync_text(
+                    pending.event.text.as_deref().unwrap(), &origin,
+                ),
+                SyncKind::Image => crate::clipboard_payload::prepare_sync_image(bytes.unwrap(), &origin),
+            },
+            |sequence| {
+                let mut state = self.clipboard_sync.devices.state.lock();
+                state.native_sequence = sequence.map(i64::from);
+                state.replace_current_copy(Some(applied_key));
+                Ok(())
+            },
+            pending.native_sequence.map(|seq| seq as u32),
+            Arc::new(move || host.device_sync_ticket_current(&ticket)),
+        )
+    }
+
     pub fn device_sync_receive_media(
         &self,
         device_id: &str,
@@ -516,8 +669,9 @@ impl HostState {
             let result = {
                 let _settings = self.settings_operation.lock();
                 let _history = self.history_operation.lock();
+                let mut db = store.lock();
                 self.device_sync_ticket_authorized(&pending)?;
-                store.lock().commit_device_sync_receipt_prepared(
+                db.commit_device_sync_receipt_prepared(
                     &receipt_key,
                     &serialized_receipt,
                     new_item.as_ref(),
@@ -587,48 +741,16 @@ impl HostState {
                 ack["clipboard"] = json!("duplicate");
                 ack["status"] = json!("applied");
             } else {
-                let host = self.clone();
-                let ticket = pending.clone();
-                let guard: Arc<dyn Fn() -> Result<(), String> + Send + Sync> =
-                    Arc::new(move || host.device_sync_ticket_current(&ticket));
-                let origin = device_sync::device_origin(&pending.event, &content_key);
-                let applied_key = if pending.event.kind == SyncKind::Image {
-                    crate::clipboard_payload::sync_image_platform_key(bytes.unwrap())?
-                } else {
-                    content_key.clone()
-                };
-                let result = self.device_sync_ticket_current(&pending).and_then(|_| {
-                    self.run_clipboard_write_then_guarded(
-                        || match pending.event.kind {
-                            SyncKind::Text => crate::clipboard_payload::prepare_sync_text(
-                                pending.event.text.as_deref().unwrap(),
-                                &origin,
-                            ),
-                            SyncKind::Image => crate::clipboard_payload::prepare_sync_image(
-                                bytes.unwrap(),
-                                &origin,
-                            ),
-                        },
-                        |sequence| {
-                            let mut state = runtime.state.lock();
-                            state.native_sequence = sequence;
-                            state.replace_current_copy(Some(applied_key.clone()));
-                            Ok(())
-                        },
-                        pending.native_sequence,
-                        guard,
-                    )
-                });
-                match result {
+                match self.apply_device_copy(&pending, bytes, &content_key) {
                     Ok(()) => {
                         ack["clipboard"] = json!("applied");
                         ack["status"] = json!("applied");
                     }
                     Err(error) => {
-                        let superseded = self.device_sync_ticket_current(&pending).is_err()
-                            || pending
-                                .native_sequence
-                                .is_some_and(|s| s != crate::clipboard::sequence_number());
+                        let superseded = self.device_sync_ticket_current(&pending).is_err();
+                        #[cfg(not(target_os = "macos"))]
+                        let superseded = superseded || pending.native_sequence
+                            .is_some_and(|s| s != i64::from(crate::clipboard::sequence_number()));
                         ack["clipboard"] = json!(if superseded { "superseded" } else { "failed" });
                         ack["status"] = ack["clipboard"].clone();
                         if !superseded {
@@ -682,6 +804,19 @@ impl HostState {
                 let (Some(sync), Some(lan)) = (runtime.upgrade(), lan.upgrade()) else {
                     break;
                 };
+                #[cfg(target_os = "macos")]
+                {
+                    let expired = {
+                        let mut state = sync.devices.state.lock();
+                        state.macos.as_ref().is_some_and(|s| s.expired()) && state.revoke_macos_sync()
+                    };
+                    if expired {
+                        let _ = sync.devices.changes.send(());
+                        if let Some(inner) = notifications.upgrade() {
+                            inner.lock().capture.push("deviceSyncChanged", json!({"reason":"session"}));
+                        }
+                    }
+                }
                 if !lan.lock().enabled {
                     sync.devices
                         .state
@@ -739,7 +874,15 @@ impl HostState {
                                             == expected.certificate_fingerprint
                                 })
                         });
+                        #[cfg(all(target_os = "macos", not(test)))]
+                        let version = crate::clipboard_payload::pasteboard_version();
                         let state = sync.devices.state.lock();
+                        #[cfg(all(target_os = "macos", not(test)))]
+                        let still_paired = still_paired && version.is_some() && state.native_sequence == version;
+                        #[cfg(any(target_os = "macos", test))]
+                        let still_paired = still_paired && state.macos.as_ref().is_none_or(|s| {
+                            s.accepts_peer(&id, peer.as_ref().and_then(|p| p.inbound_token_hash.as_deref()))
+                        });
                         still_paired
                             && state.delivery_current(&job)
                             && if peer.as_ref().is_some_and(|p| p.account_key.is_some()) {

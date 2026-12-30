@@ -83,7 +83,9 @@ impl Images {
         let mut batch = ImageBatch {
             items: Vec::with_capacity(validated.len()),
             apps,
+            sync_png: None,
         };
+        let single = validated.len() == 1;
         let source = batch.apps.first().map(String::as_str).unwrap_or_default();
         let time = chrono::Utc::now();
         for (gif, bytes) in validated {
@@ -104,6 +106,9 @@ impl Images {
                     .ok()?;
             item.image_path = Some(path.to_string_lossy().into_owned());
             batch.items.push(item);
+            if single && !gif {
+                batch.sync_png = Some(bytes);
+            }
         }
         Some(batch)
     }
@@ -148,7 +153,9 @@ fn normalize(format: ImageFormat, bytes: Vec<u8>, remaining: &mut u64) -> Option
 /// consent, or a duplicate, the store never takes ownership of those files.
 pub(in crate::clipboard) struct ImageBatch {
     items: Vec<ClipRecord>,
-    apps: Vec<String>,
+    pub(in crate::clipboard) apps: Vec<String>,
+    // Move the normalized bytes once. Never reopen a path for automatic sync.
+    pub(in crate::clipboard) sync_png: Option<Vec<u8>>,
 }
 
 impl Drop for ImageBatch {

@@ -82,6 +82,7 @@ fn read_history(
             &row.title,
             &row.body_text,
             &row.html_data,
+            &row.html_source_url,
             &row.qq_rich_text,
         ]
         .into_iter()

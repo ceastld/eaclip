@@ -16,6 +16,146 @@ fn folder(name: &str) -> FavorRecord {
     folder
 }
 
+fn html_row(body: &str, html: &str) -> FavorRecord {
+    let mut item = row(body, None);
+    item.kind = ClipKind::HtmlClipItem;
+    item.html_data = Some(html.to_owned());
+    item
+}
+
+#[test]
+fn macos_transfer_rich_formats_preserve_shared_edges_web_links_and_cf_html() {
+    let source = "https://example.org/doc";
+    let fragment = r#"<table><tr><th>项目</th><td style="font-weight:bold;color:rgb(1, 2, 3)">报表</td></tr></table><p><a href="https://example.org/a?a=1&amp;b=2">说明 &amp; 详情</a></p>"#;
+    let raw = crate::cf_html::build_clipboard_html(fragment, Some(source));
+    let rich = html_row("项目\t报表\n说明 & 详情", &raw);
+    let mut link = row("https://example.org/剪贴板", None);
+    link.kind = ClipKind::LinkClipItem;
+    let mut a = folder("A");
+    let mut b = folder("B");
+    a.children = vec![rich.id.clone(), link.id.clone()];
+    b.children = vec![rich.id.clone()];
+    let (package, skipped) =
+        Package::collect(&[a, b, rich, link], &[], |_| unreachable!()).unwrap();
+    assert_eq!(
+        (package.formats(), package.flattened, skipped),
+        ((1, 1), 0, 0)
+    );
+    let encoded = package.encode().unwrap();
+    assert!(encoded.starts_with(MAGIC_RICH));
+    assert!(!String::from_utf8_lossy(&encoded).contains("StartFragment:"));
+    let package = Package::decode(&encoded).unwrap();
+    assert_eq!(package.formats(), (1, 1));
+    let rows = package.materialize(|_| unreachable!()).unwrap();
+    assert_eq!(rows[1].children[0], rows[3].id);
+    assert_eq!(rows[2].children[0], rows[3].id);
+    assert_eq!(rows[3].kind, ClipKind::HtmlClipItem);
+    assert_eq!(
+        rows[3].body_text.as_deref(),
+        Some("项目\t报表\n说明 & 详情")
+    );
+    assert_eq!(rows[3].html_source_url.as_deref(), Some(source));
+    assert_eq!(rows[3].html_data.as_deref(), Some(raw.as_str()));
+    assert_eq!(rows[4].kind, ClipKind::LinkClipItem);
+    assert_eq!(
+        rows[4].body_text.as_deref(),
+        Some("https://example.org/剪贴板")
+    );
+    assert!(rows
+        .iter()
+        .all(|r| r.source_clip_id.is_none() && r.execute_param.is_empty()));
+}
+
+#[test]
+fn macos_transfer_unsafe_or_oversized_formatting_downgrades_to_v1_text() {
+    let mut items = vec![
+        html_row("plain", "<img src='file:///private/x'>plain"),
+        html_row("plain", "<script>bad()</script>plain"),
+        html_row("plain", "<p onclick='bad()'>plain</p>"),
+        html_row("plain", "<b>different text</b>"),
+        html_row(
+            "plain",
+            "<a href='https://example.org/?token=demo'>plain</a>",
+        ),
+        html_row("plain", &"x".repeat(MAX_LINE + 1)),
+        html_row(
+            "plain",
+            &format!("<b title='{}'>plain</b>", "\"".repeat(MAX_LINE / 2)),
+        ),
+    ];
+    let mut source = html_row("plain", "<b>plain</b>");
+    source.html_source_url = Some("file:///private/x".into());
+    items.push(source);
+    let mut link = row("https://user:demo@example.org", None);
+    link.kind = ClipKind::LinkClipItem;
+    items.push(link);
+    let (package, skipped) = Package::collect(&items, &[], |_| unreachable!()).unwrap();
+    assert_eq!((package.flattened, skipped), (items.len(), 0));
+    let bytes = package.encode().unwrap();
+    assert!(bytes.starts_with(MAGIC));
+    assert!(!String::from_utf8_lossy(&bytes).contains("private/x"));
+    let rows = Package::decode(&bytes)
+        .unwrap()
+        .materialize(|_| unreachable!())
+        .unwrap();
+    for (saved, original) in rows[1..].iter().zip(&items) {
+        assert_eq!(saved.kind, ClipKind::TextClipItem);
+        assert_eq!(saved.body_text, original.body_text);
+        assert!(saved.html_data.is_none() && saved.html_source_url.is_none());
+    }
+}
+
+#[test]
+fn macos_transfer_rejects_forged_rich_archives_even_with_valid_checksum() {
+    fn sealed(magic: &[u8], content: serde_json::Value) -> Vec<u8> {
+        let mut bytes = magic.to_vec();
+        let mut root = Entry::folder(String::new());
+        root.append(1).unwrap();
+        serde_json::to_writer(&mut bytes, &root).unwrap();
+        bytes.push(b'\n');
+        serde_json::to_writer(&mut bytes, &json!({"name":"x","owner":0,"content":content}))
+            .unwrap();
+        bytes.push(b'\n');
+        bytes.extend_from_slice(sha256_hex(&bytes).as_bytes());
+        bytes
+    }
+    let safe = json!({"html":{"body":"ok","fragment":"<b>ok</b>"}});
+    assert!(Package::decode(&sealed(MAGIC_RICH, safe.clone())).is_ok());
+    assert!(Package::decode(&sealed(MAGIC, safe)).is_err());
+    assert!(Package::decode(&sealed(MAGIC_RICH, json!({"text":"ok"}))).is_err());
+    for fragment in [
+        "<svg><title>ok</title></svg>",
+        "<a href='javascript&#58;bad()'>ok</a>",
+        "<a href='https://user:demo@example.org'>ok</a>",
+        "<a href='//example.org/'>ok</a>",
+        "<img src='https://example.org/a.png'>ok",
+        "<img src='data:image/png;base64,TQ=='>ok",
+        "<p style='background-image:url(file:///private/x)'>ok</p>",
+        "<p style='background:image(\"https://example.org/a\")'>ok</p>",
+        "<p style='font-size:1px' onload='bad()'>ok</p>",
+        "<p data-src='file:///private/x'>ok</p>",
+        "<!--StartFragment--><b>ok</b><!--EndFragment-->",
+        "<b>other</b>",
+        "<b>ok</i>",
+        "Version:0.9\n<b>ok</b>",
+    ] {
+        let archive = sealed(
+            MAGIC_RICH,
+            json!({"html":{"body":"ok","fragment":fragment}}),
+        );
+        assert!(Package::decode(&archive).is_err(), "{fragment}");
+    }
+    for content in [
+        json!({"link":"file:///private/x"}),
+        json!({"link":"https://example.org/?token=demo"}),
+        json!({"link":"https://example.org/ extra"}),
+        json!({"html":{"body":"ok","fragment":"<b>ok</b>","source":"file:///private/x"}}),
+        json!({"html":{"body":"ok","fragment":"<b>ok</b>","command":"run"}}),
+    ] {
+        assert!(Package::decode(&sealed(MAGIC_RICH, content)).is_err());
+    }
+}
+
 fn png() -> Vec<u8> {
     let mut out = std::io::Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(

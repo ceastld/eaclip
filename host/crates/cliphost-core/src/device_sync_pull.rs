@@ -16,18 +16,30 @@ impl HostState {
         lan.authenticate(id, Some(auth))?;
         let peer = lan.discovered.get_mut(id).ok_or("Device is not paired.")?;
         if !peer.is_pull() || !peer.trusted() { return Err("Client-pull transport is not paired.".into()); }
+        #[cfg(any(target_os = "macos", test))]
+        if self.clipboard_sync.devices.state.lock().macos.as_ref().is_some_and(|s| {
+            !s.accepts_peer(id, peer.inbound_token_hash.as_deref())
+        }) {
+            return Err("Device was not paired for this session.".into());
+        }
         peer.last_seen_at_utc = Utc::now();
         peer.online = true;
         Ok(lan)
     }
 
     pub fn device_sync_poll(&self, id: &str, auth: &str, after: u64, resuming: bool) -> Result<Value, String> {
+        #[cfg(all(target_os = "macos", not(test)))]
+        let version = self.clipboard_sync.devices.enabled().then(crate::clipboard_payload::pasteboard_version).flatten();
         let _lan = self.device_sync_pull_lan(id, auth)?;
         let mut state = self.clipboard_sync.devices.state.lock();
-        if !state.durable.enabled || !state.durable.peers.contains_key(id) {
+        if !state.enabled() || !state.durable.peers.contains_key(id) {
             return Err("Device clipboard synchronization is disabled.".into());
         }
         let cursor = state.durable.sequence;
+        #[cfg(all(target_os = "macos", not(test)))]
+        if version.is_none() || state.native_sequence != version {
+            return Ok(json!({"cursor":after,"events":[]}));
+        }
         if after > cursor { return Ok(json!({"cursor":cursor,"events":[],"reset":true})); }
         let valid = state.outgoing.get(id).is_some_and(|job| state.is_current_copy(job));
         if !valid { state.outgoing.remove(id); }
@@ -42,8 +54,14 @@ impl HostState {
     }
 
     pub fn device_sync_pull_blob(&self, id: &str, auth: &str, hash: &str) -> Result<PathBuf, String> {
+        #[cfg(all(target_os = "macos", not(test)))]
+        let version = self.clipboard_sync.devices.enabled().then(crate::clipboard_payload::pasteboard_version).flatten();
         let _lan = self.device_sync_pull_lan(id, auth)?;
         let state = self.clipboard_sync.devices.state.lock();
+        #[cfg(all(target_os = "macos", not(test)))]
+        if version.is_none() || state.native_sequence != version {
+            return Err("The clipboard changed.".into());
+        }
         let authorized = state.durable.peers.contains_key(id) && state.outgoing.get(id).is_some_and(|job| {
             state.is_current_copy(job) && job.event.kind == SyncKind::Image && job.event.sha256 == hash
         });
@@ -61,7 +79,7 @@ impl HostState {
         }
         let _lan = self.device_sync_pull_lan(id, auth)?;
         let mut state = self.clipboard_sync.devices.state.lock();
-        if !state.durable.enabled || !state.durable.peers.contains_key(id) {
+        if !state.enabled() || !state.durable.peers.contains_key(id) {
             return Err("Device clipboard synchronization is disabled.".into());
         }
         if state.outgoing.get(id).is_some_and(|job| job.event.event_id == event_id && state.is_current_copy(job)) {

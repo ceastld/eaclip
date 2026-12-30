@@ -182,10 +182,9 @@ impl HostState {
                 return;
             }
             state.account_peers = next;
-            state.generation = state.generation.wrapping_add(1);
-            state.pending.clear();
-            state.outgoing.clear();
-            state.current_key = None;
+            #[cfg(any(target_os = "macos", test))]
+            state.revoke_macos_sync();
+            state.invalidate();
         }
         self.device_sync_refresh_raw_capture();
         let _ = runtime.changes.send(());
