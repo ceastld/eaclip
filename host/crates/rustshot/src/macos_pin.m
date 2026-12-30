@@ -2739,6 +2739,7 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
 @end
 
 #import "macos_pin_session.h"
+#import "macos_pin_resume.h"
 
 int rustshot_macos_pin_png(const uint8_t *bytes, size_t length) {
     if (![NSThread isMainThread]) return PinMainThread;
@@ -2911,6 +2912,7 @@ bool rustshot_macos_pin_menu(uint64_t actions, uint64_t submenu, const uint8_t *
                 add(8388608, @"分割图片…", @"Split Image…");
                 add(1ull << 36, @"取色与测量…", @"Pick Color and Measure…");
                 add(1ull << 37, @"识别条码…", @"Read Barcodes…");
+                add(1ull << 40, @"识别表格…", @"Recognize Table…");
                 add(2048, @"识别文字并收藏…", @"Recognize Text and Save to Favorites…");
                 add(262144, @"复制为 GIF", @"Copy as GIF");
                 add(524288, @"转为 PDF…", @"Export as PDF…");
@@ -3430,6 +3432,8 @@ int rustshot_pin_shortcuts_smoke(void) {
         @try {
             int direct = pinDirectSelectionSmoke();
             if (direct) return direct;
+            int resume = pinResumeSmoke();
+            if (resume) return resume;
             RSPinKeyFixture *pin = [[RSPinKeyFixture alloc] initWithContentRect:NSMakeRect(0,0,400,200)
                 styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
                 backing:NSBackingStoreBuffered defer:NO];

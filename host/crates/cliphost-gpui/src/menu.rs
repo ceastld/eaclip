@@ -119,6 +119,7 @@ impl MenuAction {
             "image-split" => "icons/grid.svg",
             "image-measure" => "icons/eyedropper.svg",
             "image-barcode" => "icons/qr.svg",
+            "image-table" => "icons/grid.svg",
             "image-tools" => "image",
             "image-menu-settings" => "gear",
             "more-actions" => "more",

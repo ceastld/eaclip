@@ -8,18 +8,24 @@
 | --- | --- | --- |
 | [宿主](../crates/cliphost-gpui/src/main.rs)与窗口 | GPUI 启用 Mac 字体后端，支持 Dock、菜单栏、自定义会话快捷键、同一数据目录的进程锁、再次启动唤起窗口和原生文件选择 | 在有 Metal 设备的桌面实测中文输入法、Retina、焦点、快捷键冲突与多桌面。补齐开机启动 |
 | [历史采集](../crates/cliphost-core/src/macos_clipboard.rs)与[写回](../crates/cliphost-core/src/macos_clipboard_write.rs) | 每次启动默认暂停。开启后采集新复制的文字、HTML、RTF、单张或多张图片及文件 URL，按来源应用排除。复用 SQLite、去重和搜索，支持多选复制 | Finder、浏览器、办公软件的往返与授权变更。自动回贴需单独授权并复核目标 |
-| [截图](../crates/rustshot/src/macos_capture.rs)与[标注](../crates/rustshot/src/macos_editor.m) | 主屏复制、单屏和跨屏选区、套索、横向与纵向滚动截图、图形、文字、序号、取色、遮盖、局部和整项擦除、撤销重做、保存、复制和本机中英文 OCR 与扫码 | 实机授权、混合缩放下的跨屏拖动、连续滚动及识别质量 |
+| [截图](../crates/rustshot/src/macos_capture.rs)与[标注](../crates/rustshot/src/macos_editor.m) | 主屏复制、单屏和跨屏选区、套索、横向与纵向滚动截图、可定制工具栏、形状与文字、取色、遮盖、局部和整项擦除、撤销重做、保存、复制、本机中英文 OCR、表格识别和扫码 | 实机授权、混合缩放下的跨屏拖动、连续滚动及识别质量 |
 | [便捷粘贴](../crates/cliphost-core/src/macos_quick_paste.rs)、[队列](../crates/cliphost-core/src/macos_fifo.rs)和[设置](../crates/cliphost-gpui/src/settings_macos.rs) | 不抢焦点的预览、松键提交、便捷复制、记录选择记忆、队列预览和逐项粘贴 | 实测系统授权、焦点切换、不同应用的菜单语义、输入源、快捷键冲突与重启后的偏好 |
 | [聚合搜索](../crates/cliphost-gpui/src/ceabox.rs)和[结果处理](../crates/cliphost-core/src/macos_ceabox.rs) | 同时搜索本地历史和收藏，按来源筛选，复制选中记录或进入收藏夹 | 在桌面实测中文组合输入、焦点切换、长列表翻页、拖动和重复唤起 |
 | [本地文本操作](../crates/cliphost-core/src/macos_text_actions.rs)与[规则预览](../crates/cliphost-gpui/src/macos_text_tools.rs) | 单条收藏、历史多选、原文对照、确认复制或回贴结果、规则管理及样例预览 | 实测输入法、切换窗口、从窄历史窗口打开面板及旧配置兼容 |
 | [本地图库](../crates/rustshot/src/macos_gallery.m) | 已保存或手动添加的本地媒体、缩略图、搜索、分类、星标、定位、播放、视频截帧、多选管理和图片工具 | 实测外接盘断开、文件被移动、权限变更与批量导入 |
-| [贴图](../crates/rustshot/src/macos_pin.m)与[图片工具](../crates/rustshot/src/macos_image_tools.m) | 图文贴图、识字打码、分组、平铺、恢复最近关闭的贴图、手动保存和恢复快照。图片调整、对比、拼接、分割、PDF、GIF 和批量导出 | 实测全屏应用、不同色彩空间和多屏重排后的快照恢复 |
+| [贴图](../crates/rustshot/src/macos_pin.m)与[图片工具](../crates/rustshot/src/macos_image_tools.m) | 图文贴图、识字打码、分组、平铺、恢复最近关闭的贴图、手动快照和可选的启动恢复。图片调整、对比、拼接、分割、PDF、GIF 和批量导出 | 实测全屏应用、不同色彩空间和多屏重排后的快照恢复 |
 | [录屏](../crates/rustshot/src/macos_record.m) | 整屏或选区，支持实时标注、暂停和继续。可录为静音 GIF，或配置帧率、尺寸、光标和音频并保存为 H.264 MP4，也能从图库截取 GIF | 实录音画同步、暂停边界、标注图层与窗口过滤、麦克风拒权、断屏、磁盘不足和退出恢复 |
 | [本地历史迁移](../crates/cliphost-core/src/local_history_transfer.rs) | Windows 和 Mac 共享历史备份格式、预览及追加导入。核对容量与重复项，单独确认原路径恢复 | 用不同系统实际生成的文件交叉恢复，检查大批图片、磁盘不足、文件权限和数据页退出 |
 | [账号](../crates/cliphost-core/src/alinko/vault.rs)和[设备互传](../crates/cliphost-core/src/macos_history_share.rs) | 历史右键、会话点选与内部拖放走同一确认流程。入队前复查记录、原件和配对，离线重试使用经过校验的快照。Mac 文本采集不向设备同步交付原始快照 | 实测两台设备配对、收件、断线和重新配对。用 [Keychain](https://developer.apple.com/documentation/security/adding-a-password-to-the-keychain) 保存凭据，补齐授权回调、注销、离线恢复 |
 | [构建检查](../../.github/workflows/macos-probe.yml)和[打包](../scripts/macos_release_bundle.py) | 检查默认的 `fusion`、`rustshot/embedded-host` 和 `gpui/font-kit`，测试独立粘贴板，链接后组装及临时签名开发包。正式脚本默认仅离线预检 | 确认正式标识、Developer ID 签名、公证、干净系统首次安装与升级回退 |
 
 `--no-default-features` 只用于区分宿主与引擎错误。完整检查始终编译带 RustShot 的主程序。Windows 的工作进程、钩子、触发器与工作台页面保留在 Windows 后端。Mac 缺少的页面不能用空实现通过功能验收。
+
+## 表格、工具栏与启动恢复验收
+
+- **表格识别**　在编辑器、历史和收藏分别测试带框表、无框数字列和单栏段落。核对透明区和已遮盖区域不会向 Vision 提供原始内容。测试原图变化、选区失效、长表滚动、单元格修改、取消、选行与全表复制。在 Numbers、Excel 和纯文本编辑器检查空格、前导零、引号、疑似公式和 HTML 转义。自动测试用合成字框检查布局，用三行两列的合成图片实测 Vision，并用独立粘贴板检查复制。
+- **截图工具栏**　在不同屏幕宽度下调整绘制工具顺序，试验全部移到更多、分组、数字键轮换、恢复默认和取消。核对重新打开后的偏好，确保文字输入和固定输出命令不受影响。
+- **启动恢复**　在隔离数据目录测试默认关闭、开启、正常退出、再次启动、关闭全部和关闭选项。验证隐藏和锁定窗口、多屏重排、损坏文件、临时文件、未完成的打码和中途取消退出。手动存档与自动快照各自独立。
 
 ## 智能打码和录制 GIF 验收
 

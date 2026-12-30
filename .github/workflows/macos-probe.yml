@@ -57,6 +57,12 @@ jobs:
             crates/cliphost-core/src/macos_clipboard*.m crates/rustshot/src/macos_*.m \
             crates/cliphost-gpui/src/macos_*.m
 
+      - name: Edit OCR cells and verify table copies on a private pasteboard
+        run: |
+          xcrun clang -fobjc-arc -fblocks -DRUSTSHOT_TABLE_PREVIEW_SMOKE \
+            crates/rustshot/src/macos_table_preview.m -framework AppKit -o "$RUNNER_TEMP/table-review"
+          "$RUNNER_TEMP/table-review"
+
       - name: Exercise search window hide, reopen and stale presentation suppression
         run: |
           xcrun clang -fobjc-arc -fblocks -DEACLIP_CEABOX_SMOKE \
@@ -126,6 +132,14 @@ jobs:
           grep -F 'vision_index_distinguishes_blank_text_and_failed_requests ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'quick_save_keeps_existing_files_and_rejects_unsafe_destinations ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_text_image_renders_full_multiline_both_themes_and_rejects_overflow ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_table_preview_keeps_blank_and_quoted_cells_and_bounds_the_entire_grid ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_table_sorts_columns_and_preserves_blanks_zeros_and_quotes ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_table_requires_measured_separation_for_two_rows ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_table_measured_words_split_inline_columns_without_losing_inner_spaces ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_table_uses_visible_rules_for_merged_headers_and_empty_slots ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_table_rejects_paragraphs_invalid_geometry_and_incomplete_buffers ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_pin_resume_is_opt_in_single_use_and_preserves_manual_snapshots ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_pin_resume_rejects_stale_stages_unsafe_paths_and_corrupt_files ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_text_image_private_pasteboard_rejects_stale_copy_and_tags_png ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_history_text_trims_oldest_and_keeps_redo_until_edit ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_inline_selection_limits_and_history_are_independent_of_preview ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -307,6 +321,7 @@ jobs:
           launch_test=quicker_action::tests::non_windows_quicker_launch_is_unavailable
           cargo test --locked -p cliphost-core --lib --features fusion -- \
             clip_dedupe::tests:: active_window::tests:: macos_ clipboard_payload::macos::tests:: "$launch_test" \
+            image_menu_has_unique_tools_and_safe_defaults image_menu_form_saves_individual_choices_and_updates_the_live_menu \
             text_actions::tests:: text_actions_ui::tests:: clipboard::tests::monitor_capture_ remember_clipboard_tab_ \
             favorite_save::tests:: split_lines_only_splits_text_and_honors_cr split_files_requires_multiple_paths history_ocr_ \
             internal_clipboard_drag_allows_tab_change_but_rejects_retired_windows_and_leases \
@@ -320,6 +335,8 @@ jobs:
           grep -F 'macos_history_ocr_reads_only_managed_verified_images_and_caches_results ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_text_action_builtin_catalog_is_local_and_read_only ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_list_paste_admits_only_complete_copyable_batches ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'image_menu_has_unique_tools_and_safe_defaults ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'image_menu_form_saves_individual_choices_and_updates_the_live_menu ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_list_paste_delay_honors_zero_and_limits_without_holding_locks ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_list_paste_delay_retires_changed_target_page_row_policy_and_deadline ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_source_exclusion_keeps_bundle_ids_spaces_and_legacy_rules ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -573,6 +590,7 @@ jobs:
           grep -F 'macos_copy_as_gif_requires_a_single_image ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'pdf_requires_one_to_128_managed_images ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_image_tools_route_exact_counts_and_reject_mixed_records ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_table_requires_one_image_and_honors_its_own_menu_setting ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_queue_menu_supports_history_only_and_caps_explicit_selections ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_settings_search_only_indexes_visible_controls ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_settings_paste_delay_is_bounded_and_scoped_to_list_return ... ok' "$RUNNER_TEMP/mac-actions.txt"

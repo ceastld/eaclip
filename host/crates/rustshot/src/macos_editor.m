@@ -44,7 +44,7 @@ typedef NS_ENUM(NSInteger, RSETool) {
     RSERecognize, RSECode, RSEScroll, RSEMovie, RSEPin, RSESave, RSEQuickSave, RSECopy, RSECancel,
     RSEApplyPin, RSEObjects, RSEWatermark, RSESpotlight, RSELens, RSEEffect, RSEStitch, RSEArrowStyle,
     RSEMosaicBrush, RSEBlur, RSEBlurBrush, RSEFigures, RSESmart,
-    RSEEraser, RSEPixelEraser, RSELasso,
+    RSEEraser, RSEPixelEraser, RSELasso, RSETable,
     RSETriangle, RSEDiamond, RSEStar, RSEHighlightBox, RSEPolyline
 };
 typedef NS_ENUM(NSInteger, RSEObjectAction) {
@@ -1446,6 +1446,8 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 @interface RSEWindow : NSPanel
 @property(strong) RSECanvas *parked;
 @end
+#import "macos_editor_toolbar.h"
+
 @interface RSECanvas : NSView <NSWindowDelegate>
 @property(strong) id source;
 @property(strong) id opaqueSource;
@@ -1476,6 +1478,7 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 @property(strong) RSEMark *draft;
 @property NSPoint draftPointer;
 @property(strong) NSView *bar;
+@property(strong) RSEToolLayout *toolLayout;
 @property(strong) NSTextField *hint;
 @property(strong) NSArray<NSColor *> *palette;
 @property(strong) NSColor *sample;
@@ -1557,6 +1560,8 @@ static NSString *rseRecognize(id pixels, BOOL codes) {
 // The history worker passes a bounded, already authorized image. No paths,
 // network access, window creation, or pasteboard staging are needed.
 typedef void (*RSEByteSink)(void *, const uint8_t *, size_t);
+#import "macos_table.h"
+
 int rustshot_macos_recognize_text(const uint8_t *bytes, size_t length, void *context, RSEByteSink sink) {
     if (NSThread.isMainThread || !sink || !context) return 4;
     if (!bytes || !length || length > rseLimit) return 1;
@@ -1745,6 +1750,150 @@ static BOOL rseCopyString(NSString *text) {
     if (self.picked.tool == RSELens && self.picked.level) return self.picked.level;
     return self.lensFactor ?: 2;
 }
+- (BOOL)canArrangeTools {
+    return !self.working && !self.selecting && !self.editingDrag && !self.scrolling &&
+        !self.saving && !self.draft && !self.shapeDraft && !self.regionDragging && !self.eraseJob &&
+        !self.smartPass && !self.window.attachedSheet;
+}
+- (void)customizeTools:(NSMenuItem *)item {
+    RSEWindow *owner = (RSEWindow *)self.window;
+    if (!owner || owner.contentView != self || !self.canArrangeTools ||
+        item.representedObject != self.toolLayout) return;
+    CGFloat height = MIN(494,MAX(244,NSHeight(owner.screen.visibleFrame)-94));
+    RSELayoutForm *form = [[RSELayoutForm alloc] initWithProfile:self.toolLayout.profile height:height];
+    NSPanel *sheet = [[NSPanel alloc] initWithContentRect:form.frame styleMask:NSWindowStyleMaskTitled
+        backing:NSBackingStoreBuffered defer:NO];
+    sheet.releasedWhenClosed = NO;
+    sheet.title = rseBarText(@"自定义工具栏",@"Customize Toolbar");
+    sheet.contentView = form;
+    RSEToolLayout *original = self.toolLayout;
+    [owner beginSheet:sheet completionHandler:^(NSModalResponse response) {
+        if (owner.contentView != self || self.window != owner || self.toolLayout != original) return;
+        [owner makeFirstResponder:self];
+        if (response != NSModalResponseOK) return;
+        RSEToolLayout *next = form.draft;
+        next.recent = original.recent;
+        [next save];
+        self.toolLayout = next;
+        if (owner.parked) owner.parked.toolLayout = next;
+        [self refresh];
+        [self layoutSubtreeIfNeeded];
+    }];
+    [sheet makeFirstResponder:form.table];
+}
+- (void)chooseDrawingTool:(NSMenuItem *)item {
+    NSButton *button = (NSButton *)[self.bar viewWithTag:item.tag];
+    if (!self.canArrangeTools || item.representedObject != self.toolLayout ||
+        !rseDrawingTools()[@(item.tag)] || !item.enabled || !button.enabled) return;
+    [self invoke:(RSETool)item.tag];
+}
+- (NSMenu *)drawingMenuForSlot:(NSNumber *)slot {
+    NSMenu *menu = [NSMenu new];
+    menu.autoenablesItems = NO;
+    if (!slot) {
+        NSMenuItem *config = [menu addItemWithTitle:rseBarText(@"自定义工具栏…",@"Customize Toolbar…")
+            action:@selector(customizeTools:) keyEquivalent:@""];
+        config.target = self;
+        config.enabled = self.canArrangeTools;
+        config.representedObject = self.toolLayout;
+    }
+    NSArray *slots = slot ? @[slot] : self.toolLayout.available;
+    NSUInteger shown = slot ? 0 : self.toolLayout.slots.count;
+    if (!slot && slots.count > shown) [menu addItem:NSMenuItem.separatorItem];
+    for (NSUInteger i = shown; i < slots.count; i++) {
+        for (NSNumber *tool in [self.toolLayout members:slots[i]]) {
+            NSButton *button = (NSButton *)[self.bar viewWithTag:tool.integerValue];
+            NSMenuItem *item = [menu addItemWithTitle:rseToolLabel(tool) action:@selector(chooseDrawingTool:) keyEquivalent:@""];
+            item.target = self;
+            item.representedObject = self.toolLayout;
+            item.tag = tool.integerValue;
+            item.enabled = button.enabled && self.canArrangeTools;
+            item.state = self.tool == item.tag ? NSControlStateValueOn : NSControlStateValueOff;
+        }
+    }
+    return menu;
+}
+- (RSEToolButton *)drawingButton:(NSNumber *)tool {
+    NSArray *entry = rseDrawingTools()[tool];
+    RSEToolButton *button = [[RSEToolButton alloc] initWithFrame:NSZeroRect];
+    button.tag = tool.integerValue;
+    button.target = self;
+    button.action = @selector(press:);
+    button.bordered = NO;
+    button.refusesFirstResponder = YES;
+    button.focusRingType = NSFocusRingTypeNone;
+    button.font = [NSFont systemFontOfSize:10];
+    button.title = rseToolLabel(tool);
+    button.accessibilityLabel = button.title;
+    if (entry.count > 3) {
+        button.image = [NSImage imageWithSystemSymbolName:entry[3] accessibilityDescription:button.title];
+        if (button.image) button.imagePosition = NSImageOnly;
+    }
+    return button;
+}
+- (void)installToolLayout {
+    self.toolLayout = [RSEToolLayout loadLayout];
+    // These modes also remain available in the existing Figures menu.
+    for (NSNumber *tag in @[@(RSETriangle),@(RSEDiamond),@(RSEStar),@(RSEHighlightBox),@(RSEPolyline)]) {
+        RSEToolButton *extra = [self drawingButton:tag];
+        extra.baseHint = extra.title;
+        [self.bar addSubview:extra positioned:NSWindowBelow relativeTo:[self.bar viewWithTag:RSEPicker]];
+    }
+    NSString *title = rseBarText(@"更多工具与自定义工具栏",@"More Tools and Customize Toolbar");
+    NSButton *more = [NSButton buttonWithTitle:@"…" target:self action:@selector(press:)];
+    more.bordered = NO;
+    more.refusesFirstResponder = YES;
+    more.tag = RSEToolbarMore;
+    more.toolTip = title;
+    more.accessibilityLabel = title;
+    more.image = [NSImage imageWithSystemSymbolName:@"ellipsis.circle" accessibilityDescription:title];
+    if (more.image) more.imagePosition = NSImageOnly;
+    [self.bar addSubview:more positioned:NSWindowBelow relativeTo:[self.bar viewWithTag:RSEColour]];
+}
+- (NSArray<NSButton *> *)orderedButtons {
+    // Preserve all existing tags and the relative order of fixed controls,
+    // including contextual menus, commands, output and the stitched view.
+    NSArray *slots = self.toolLayout.slots;
+    NSMutableArray *draw = [NSMutableArray array];
+    __weak RSECanvas *weak = self;
+    for (NSNumber *slot in slots) {
+        NSArray *members = [self.toolLayout members:slot];
+        NSNumber *tool = [self.toolLayout preferred:slot];
+        RSEToolButton *button = (RSEToolButton *)[self.bar viewWithTag:tool.integerValue];
+        if (!button.enabled && members.count > 1) {
+            for (NSNumber *other in members) {
+                RSEToolButton *alt = (RSEToolButton *)[self.bar viewWithTag:other.integerValue];
+                if (alt.enabled) { button = alt; break; }
+            }
+        }
+        if (!button) continue;
+        NSUInteger digit = draw.count < 9 ? draw.count+1 : 0;
+        BOOL grouped = members.count > 1;
+        if (button.digit != digit || !!button.choices != grouped || !button.toolTip) {
+            button.digit = digit;
+            button.choices = nil;
+            if (grouped) button.choices = ^NSMenu *{ return [weak drawingMenuForSlot:slot]; };
+            NSString *prefix = digit ? [NSString stringWithFormat:@"%lu · ",(unsigned long)digit] : @"";
+            NSString *suffix = grouped ? rseBarText(@" · 右键展开分组",@" · Right-click for group") : @"";
+            button.toolTip = [NSString stringWithFormat:@"%@%@%@",prefix,button.baseHint,suffix];
+            button.needsDisplay = YES;
+        }
+        [draw addObject:button];
+    }
+    NSMutableArray *ordered = [NSMutableArray array];
+    NSUInteger n = 0;
+    for (NSButton *item in self.bar.subviews) {
+        if (item == self.stitchButton) continue;
+        if ([item isKindOfClass:RSEToolButton.class]) {
+            BOOL hidden = ![draw containsObject:item];
+            if (item.hidden != hidden) item.hidden = hidden;
+            if (n < draw.count) [ordered addObject:draw[n++]];
+        } else {
+            [ordered addObject:item];
+        }
+    }
+    return ordered;
+}
 - (void)configure {
     self.zoom = 1;
     self.focusFraction = NSMakePoint(.5,.5);
@@ -1804,11 +1953,15 @@ static BOOL rseCopyString(NSString *text) {
         @[@"", @"智能", @"智能打码 ⇧R · 在本机查找邮箱、电话和身份证号，逐项确认后实心遮盖"],
         @[@"", @"擦对象", @"对象橡皮擦 ⇧E · 擦除整项标注，保护层保持锁定"],
         @[@"", @"擦局部", @"局部橡皮擦 E · 仅擦除笔刷经过的标注，保护层保持锁定"],
-        @[@"lasso", @"套索", @"套索裁剪 ⇧L · 按住拖动勾勒选区，松开自动闭合"]
+        @[@"lasso", @"套索", @"套索裁剪 ⇧L · 按住拖动勾勒选区，松开自动闭合"],
+        @[@"tablecells", rseBarText(@"表格",@"Table"),
+          rseBarText(@"识别并校对选区内的表格",@"Recognize and review the selected table")]
     ];
     NSInteger i = 0;
     for (NSArray *entry in actions) {
-        NSButton *button = [NSButton buttonWithTitle:entry[1] target:self action:@selector(press:)];
+        NSNumber *tag = @(i);
+        RSEToolButton *drawing = rseDrawingTools()[tag] ? [self drawingButton:tag] : nil;
+        NSButton *button = drawing ?: [NSButton buttonWithTitle:entry[1] target:self action:@selector(press:)];
         button.tag = i++;
         if (button.tag == RSEApplyPin && !self.applyToPin) continue;
         if (!self.overlay && (button.tag == RSEScroll || button.tag == RSEMovie)) continue;
@@ -1816,8 +1969,13 @@ static BOOL rseCopyString(NSString *text) {
         if (button.tag == RSEStitch) self.stitchButton = button;
         button.focusRingType = NSFocusRingTypeNone;
         button.refusesFirstResponder = YES;
-        button.toolTip = entry[2];
-        button.accessibilityLabel = entry[1];
+        if (drawing) {
+            drawing.baseHint = rseDrawingHint(tag,entry[2]);
+            if (!drawing.image) drawing.title = entry[1];
+        } else {
+            button.toolTip = entry[2];
+            button.accessibilityLabel = entry[1];
+        }
         if ([entry[0] length]) {
             NSImage *icon = [NSImage imageWithSystemSymbolName:entry[0] accessibilityDescription:entry[1]];
             if (icon) { button.image = icon; button.imagePosition = NSImageOnly; }
@@ -1850,6 +2008,7 @@ static BOOL rseCopyString(NSString *text) {
             [self.bar addSubview:button positioned:NSWindowBelow relativeTo:self.bar.subviews.lastObject];
         else [self.bar addSubview:button];
     }
+    [self installToolLayout];
     self.hint = [NSTextField labelWithString:@""];
     [self.hint addGestureRecognizer:[[NSClickGestureRecognizer alloc]
         initWithTarget:self action:@selector(editSelectionSize:)]];
@@ -1865,7 +2024,8 @@ static BOOL rseCopyString(NSString *text) {
     if (!self.bar) return;
     NSInteger capacity = MAX(1,(NSInteger)((NSWidth(self.bounds)-32)/36));
     NSInteger span = self.stitchButton.hidden ? 0 : MIN(3,capacity);
-    NSInteger count = (NSInteger)self.bar.subviews.count - 1 + span;
+    NSArray *ordered = [self orderedButtons];
+    NSInteger count = (NSInteger)ordered.count + span;
     NSInteger columns = MAX(1,MIN(count,capacity));
     NSInteger rows = (count+columns-1)/columns;
     CGFloat width = columns*36+12, height = rows*34+10;
@@ -1881,8 +2041,7 @@ static BOOL rseCopyString(NSString *text) {
     [self.bar setFrameOrigin:NSMakePoint(x,y)];
     self.stitchButton.frame = NSMakeRect(6,5+(rows-1)*34,MAX(1,span)*36,34);
     NSInteger slot = span;
-    for (NSView *item in self.bar.subviews) {
-        if (item == self.stitchButton) continue;
+    for (NSView *item in ordered) {
         NSInteger i = slot++;
         item.frame = NSMakeRect(6+(i%columns)*36,5+(rows-1-i/columns)*34,36,34);
     }
@@ -1898,8 +2057,14 @@ static BOOL rseCopyString(NSString *text) {
     RSShapeInfo info = draft ? draft.info : (RSShapeInfo){0};
     BOOL ready = info.polygon ? info.count >= 3 : info.outputWidth != 0;
     RSETool active = self.lasso ? RSELasso : draft ? (info.polygon ? RSEPolygon : RSERegions) : self.tool;
+    [self.toolLayout remember:self.tool];
     for (NSButton *button in self.bar.subviews) {
         NSInteger i = button.tag;
+        if (i == RSEToolbarMore) {
+            button.enabled = self.canArrangeTools;
+            button.contentTintColor = NSColor.whiteColor;
+            continue;
+        }
         button.enabled = !self.working && (i == RSECancel || i == RSESelect || valid || i == RSEUndo || i == RSERedo);
         if (i == RSEPolygon || i == RSERegions) button.enabled = !self.working && !self.quickOptions;
         if (i == RSELasso) {
@@ -1927,7 +2092,7 @@ static BOOL rseCopyString(NSString *text) {
             button.enabled &= self.displayID && !self.marks.count && !self.shape && !self.watermark;
         if (draft) {
             BOOL output = i == RSECopy || i == RSEPin || i == RSEApplyPin || i == RSESave || i == RSEQuickSave ||
-                i == RSERecognize || i == RSECode || i == RSEEdit;
+                i == RSERecognize || i == RSECode || i == RSETable || i == RSEEdit;
             button.enabled = !self.working && (i == RSECancel || i == RSEPolygon || i == RSERegions ||
                 (i == RSEUndo && info.count) || (i == RSERedo && self.shapeRedo.count) || (output && ready));
             if (self.lasso) {
@@ -3800,7 +3965,7 @@ static BOOL rseCopyString(NSString *text) {
         self.hint.stringValue = @"剪贴板不可用";
         return;
     }
-    BOOL analyze = tool == RSERecognize || tool == RSECode;
+    BOOL analyze = tool == RSERecognize || tool == RSECode || tool == RSETable;
     BOOL quick = tool == RSEQuickSave;
     BOOL apply = tool == RSEApplyPin;
     self.saving = quick;
@@ -3820,13 +3985,20 @@ static BOOL rseCopyString(NSString *text) {
         @autoreleasepool {
             NSData *png = nil;
             NSString *text = nil;
+            NSArray *table = nil;
+            int tableStatus = 4;
             id pinPixels = nil;
             @try {
                 // Even an unmarked crop returned to a pin must own independent
                 // pixels, not a subimage keeping a much larger source alive.
                 id rendered = apply && !shape ? rseComposite((__bridge CGImageRef)source,crop,marks,watermark)
                                               : rseRenderSelection((__bridge CGImageRef)source,crop,marks,shape,watermark);
-                if (analyze && rendered) text = rseRecognize(rendered, tool == RSECode);
+                if (tool == RSETable && rendered) {
+                    NSMutableData *data = [NSMutableData data];
+                    tableStatus = rseReadTable(rendered,(__bridge void *)data,rseTableCollect);
+                    if (tableStatus == 0 && data.length)
+                        table = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+                } else if (analyze && rendered) text = rseRecognize(rendered, tool == RSECode);
                 else if (rendered) png = rseEncode(rendered);
                 if (apply && png.length <= rseLimit) {
                     png = [png copy];
@@ -3864,6 +4036,13 @@ static BOOL rseCopyString(NSString *text) {
                 canvas.saving = NO;
                 canvas.working = NO;
                 [canvas refresh];
+                if (tool == RSETable) {
+                    if (canvas.window.contentView != canvas || canvas.window.attachedSheet) return;
+                    if (tableStatus != 0 || !table.count ||
+                        !rustshot_macos_table_preview(canvas.window,table))
+                        canvas.hint.stringValue = rseTableError(tableStatus);
+                    return;
+                }
                 if (analyze) { [canvas showText:text]; return; }
                 if (!png.length) { canvas.hint.stringValue = @"图片生成失败"; return; }
                 if (tool == RSESave) { [canvas save:png]; return; }
@@ -4016,7 +4195,7 @@ static BOOL rseCopyString(NSString *text) {
         }
         if (tool == RSEStitch && (self.stitchBase || self.shapeDraft.info.polygon)) return;
         if (tool != RSEStitch && tool != RSECopy && tool != RSEPin && tool != RSEApplyPin && tool != RSESave && tool != RSEQuickSave &&
-            tool != RSERecognize && tool != RSECode && tool != RSEEdit) return;
+            tool != RSERecognize && tool != RSECode && tool != RSETable && tool != RSEEdit) return;
         if (![self finishShape]) return;
     }
     if (tool == RSEStitch) { [self toggleStitch]; return; }
@@ -4039,7 +4218,7 @@ static BOOL rseCopyString(NSString *text) {
         (!self.displayID || self.marks.count || self.shape || self.watermark)) return;
     // Recognition exposes source pixels too. Copying its text closes the
     // editor, so confirm before showing a potentially unredacted result.
-    BOOL recognize = tool == RSERecognize || tool == RSECode;
+    BOOL recognize = tool == RSERecognize || tool == RSECode || tool == RSETable;
     BOOL exits = tool == RSECopy || tool == RSESave || tool == RSEQuickSave || tool == RSEPin ||
         tool == RSEApplyPin || tool == RSEScroll || tool == RSEMovie || recognize;
     if (exits && !confirmed && owner.parked.hasResultEdits) {
@@ -4082,7 +4261,8 @@ static BOOL rseCopyString(NSString *text) {
             if (rseEraser(self.tool)) { [self adjustEraser:0]; return; }
             self.weightIndex = (self.weightIndex + 1) % RSEWeightCount;
             break;
-        case RSECopy: case RSESave: case RSEQuickSave: case RSEPin: case RSEApplyPin: case RSERecognize: case RSECode: {
+        case RSECopy: case RSESave: case RSEQuickSave: case RSEPin: case RSEApplyPin:
+        case RSERecognize: case RSECode: case RSETable: {
             RSQOptions *options = tool == RSEQuickSave ? (self.quickOptions ?: rsqCurrent()) : nil;
             self.quickOptions = nil;
             [self renderTool:tool quickOptions:options];
@@ -4174,6 +4354,11 @@ static BOOL rseCopyString(NSString *text) {
     return menu;
 }
 - (void)press:(NSButton *)sender {
+    if (sender.tag == RSEToolbarMore) {
+        if (sender.enabled && self.canArrangeTools)
+            [[self drawingMenuForSlot:nil] popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
+        return;
+    }
     if (sender.tag == RSEFigures) {
         if (sender.enabled && self.canChooseFigure)
             [self.figureMenu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
@@ -4273,10 +4458,42 @@ static BOOL rseCopyString(NSString *text) {
     }
     return YES;
 }
+- (void)cycleDrawingSlot:(NSUInteger)index {
+    NSArray *slots = self.toolLayout.slots;
+    if (index >= slots.count || !self.canArrangeTools || NSIsEmptyRect(self.selection)) return;
+    NSNumber *slot = slots[index];
+    NSMutableArray<NSNumber *> *options = [NSMutableArray array];
+    for (NSNumber *tool in [self.toolLayout members:slot]) {
+        NSButton *button = (NSButton *)[self.bar viewWithTag:tool.integerValue];
+        if (button.enabled) [options addObject:tool];
+    }
+    if (!options.count) return;
+    NSUInteger active = [options indexOfObject:@(self.tool)];
+    NSNumber *next;
+    if (active == NSNotFound) {
+        next = [self.toolLayout preferred:slot];
+        if (![options containsObject:next]) next = options.firstObject;
+    } else if (active+1 < options.count) {
+        next = options[active+1];
+    } else {
+        // Match the desktop toolbar: one more key press exits the group,
+        // then the next cycle starts from its first available member.
+        [self.toolLayout remember:(RSETool)options.firstObject.integerValue];
+        next = @(RSEEdit);
+    }
+    [self invoke:(RSETool)next.integerValue];
+}
 - (BOOL)toolShortcut:(NSEvent *)event {
     if (event.modifierFlags & (NSEventModifierFlagCommand|NSEventModifierFlagControl|NSEventModifierFlagOption))
         return NO;
     NSString *key = event.charactersIgnoringModifiers.lowercaseString;
+    if (key.length == 1 && !(event.modifierFlags & NSEventModifierFlagShift)) {
+        unichar digit = [key characterAtIndex:0];
+        if (digit >= '1' && digit <= '9') {
+            if (!event.isARepeat) [self cycleDrawingSlot:digit-'1'];
+            return YES;
+        }
+    }
     RSETool tool;
     if ([key isEqual:@"v"]) tool = RSEEdit;
     else if ([key isEqual:@"r"]) tool = event.modifierFlags & NSEventModifierFlagShift ? RSESmart : RSERecognize;
@@ -4632,19 +4849,28 @@ bool rustshot_macos_editor_test(void) {
 
 #ifdef RUSTSHOT_SMOKE
 extern bool rustshot_scroll_check(void);
-bool rustshot_ocr_fixture(void *context, RSEByteSink sink, bool list) {
+bool rustshot_ocr_fixture(void *context, RSEByteSink sink, uint8_t kind) {
     @autoreleasepool {
-        size_t w = list ? 592 : 900, h = list ? 2938 : 210;
+        BOOL list = kind == 1, table = kind == 2;
+        size_t w = list ? 592 : 900, h = list ? 2938 : (table ? 460 : 210);
         CGContextRef ctx = rseBitmap(w,h);
         if (!ctx) return false;
         CGContextSetRGBFillColor(ctx,1,1,1,1);
         CGContextFillRect(ctx,CGRectMake(0,0,w,h));
+        if (table) {
+            CGContextSetRGBFillColor(ctx,0,0,0,1);
+            for (int i = 0; i <= 3; ++i)
+                CGContextFillRect(ctx,CGRectMake(30,20+i*140,842,2));
+            for (int i = 0; i <= 2; ++i)
+                CGContextFillRect(ctx,CGRectMake(30+i*420,20,2,422));
+        }
         id source = CFBridgingRelease(CGBitmapContextCreateImage(ctx));
         CGContextRelease(ctx);
         if (!source) return false;
         NSMutableArray *marks = [NSMutableArray array];
         NSArray *labels = @[@"文字记录", @"图片标注", @"Clipboard", @"笔记", @"屏幕截图", @"Sample text"];
-        for (int i = 0; i < (list ? 67 : 1); i++) {
+        NSArray *cells = @[@"SAMPLE",@"COUNT",@"APPLE",@"4286",@"PEAR",@"7395"];
+        for (int i = 0; i < (list ? 67 : (table ? 6 : 1)); i++) {
             RSEMark *mark = [RSEMark new];
             mark.tool = RSEText;
             mark.start = list ? NSMakePoint(21+(i*43)%51,12+i*43+(i*13)%7) : NSMakePoint(45,55);
@@ -4652,6 +4878,11 @@ bool rustshot_ocr_fixture(void *context, RSEByteSink sink, bool list) {
             mark.label = list ? [NSString stringWithFormat:@"%02d   %@    #%06d",i,
                 labels[i%labels.count],(i*73129)%1000000] : @"SAMPLE 4286";
             mark.weight = list ? 4 : 16;
+            if (table) {
+                mark.start = NSMakePoint(75+(i%2)*420,55+(i/2)*140);
+                mark.weight = 10;
+                mark.label = cells[i];
+            }
             [marks addObject:mark];
         }
         id rendered = rseRender((__bridge CGImageRef)source,CGRectMake(0,0,w,h),marks);
@@ -5140,6 +5371,8 @@ static int rseSmokeLasso(id source) {
         ![v containsSelectedPoint:NSMakePoint(120,135)] || [v containsSelectedPoint:NSMakePoint(180,140)]) return 399;
     [v invoke:RSERecognize];
     if (v.command != RSERecognize || v.shape != closed) return 400;
+    [v invoke:RSETable];
+    if (v.command != RSETable || v.shape != closed) return 470;
     [v invoke:RSEPin];
     if (v.command != RSEPin || v.shape != closed) return 401;
     id output = rseRenderSelection((__bridge CGImageRef)source,v.selection,v.marks,v.shape,nil);
@@ -5643,6 +5876,134 @@ static int rseSmokeWatermark(id source) {
 @implementation RSEShortcutProbe
 - (void)invoke:(RSETool)tool { self.command = tool; }
 @end
+
+static BOOL rseSmokeToolbarFit(RSECanvas *view) {
+    [view refresh];
+    [view layoutSubtreeIfNeeded];
+    if (!NSContainsRect(view.bounds,view.bar.frame) || NSIsEmptyRect(view.frameForImage)) return NO;
+    NSMutableArray<NSButton *> *visible = [NSMutableArray array];
+    for (NSButton *button in view.bar.subviews) {
+        if (button.hidden) continue;
+        if (NSIsEmptyRect(button.frame) || !NSContainsRect(view.bar.bounds,button.frame)) return NO;
+        for (NSButton *other in visible) if (NSIntersectsRect(button.frame,other.frame)) return NO;
+        [visible addObject:button];
+    }
+    for (NSNumber *tag in @[@(RSECopy),@(RSEPin),@(RSESave),@(RSEQuickSave),@(RSERecognize),
+                            @(RSETable),@(RSECancel),@(RSEToolbarMore)]) {
+        NSButton *button = (NSButton *)[view.bar viewWithTag:tag.integerValue];
+        if (!button.enabled || button.hidden) return NO;
+    }
+    return YES;
+}
+
+static NSEvent *rseSmokeDigit(NSString *key, NSEventModifierFlags flags, BOOL repeat) {
+    return [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:flags
+        timestamp:0 windowNumber:0 context:nil characters:key charactersIgnoringModifiers:key isARepeat:repeat keyCode:18];
+}
+
+static int rseSmokeToolbar(id source) {
+    @try {
+        RSEToolLayout *defaults = [RSEToolLayout fromProfile:nil];
+        if (defaults.grouped || defaults.available.count != rseDrawingTools().count ||
+            ![[RSEToolLayout fromProfile:@{@"tools":@[@"future"],@"grouped":@YES}].profile
+                isEqual:defaults.profile]) return 440;
+        NSDictionary *profile = @{@"tools":@[@"pen",@"line",@"text"],@"grouped":@YES};
+        RSEToolLayout *grouped = [RSEToolLayout fromProfile:@{
+            @"tools":@[@"pen",@"line",@"unknown",@"pen",@"text"],@"grouped":@YES}];
+        if (![grouped.profile isEqual:profile] ||
+            ![grouped.slots isEqual:@[@(RSEPen),@(RSEArrow),@(RSEText)]]) return 441;
+        for (int lang=0; lang<2; ++lang) {
+            rseTestToolbarChinese = lang != 0;
+            rseTestToolbarSettings = nil;
+            RSELayoutForm *form = [[RSELayoutForm alloc] initWithProfile:defaults.profile height:lang ? 244 : 494];
+            for (NSView *part in form.subviews) {
+                if (!NSContainsRect(form.bounds,part.frame)) return 468;
+                for (NSView *other in form.subviews)
+                    if (other != part && NSIntersectsRect(other.frame,part.frame)) return 469;
+            }
+            if (form.shown != defaults.slots.count || form.rows.count != defaults.available.count ||
+                ![form.toggle.title isEqual:lang ? @"移到更多" : @"Move to More"]) return 442;
+            [form moveRow:form.later];
+            if (![form.rows[1] isEqual:@(RSEPen)]) return 443;
+            [form toggleSlot:form.toggle];
+            if ([form.draft.slots containsObject:@(RSEPen)] ||
+                ![form.toggle.title isEqual:lang ? @"添加到工具栏" : @"Add to toolbar"]) return 444;
+            [form toggleSlot:form.toggle];
+            if (![form.draft.slots.lastObject isEqual:@(RSEPen)]) return 445;
+            form.groupSwitch.state = NSControlStateValueOn;
+            [form changeGroups:nil];
+            if (!form.draft.grouped || form.shown != rseDrawingGroups().count ||
+                ![form.draft move:@(RSEBox) to:0] || ![form.draft.order.firstObject isEqual:@(RSEBox)]) return 446;
+            form.groupSwitch.state = NSControlStateValueOff;
+            [form changeGroups:nil];
+            if (form.shown != defaults.slots.count || ![form.rows[1] isEqual:@(RSEOval)] ||
+                ![form.draft move:@(RSEStar) to:0] || ![form.draft.order.firstObject isEqual:@(RSEStar)]) return 447;
+            [form reset:nil];
+            if (![form.draft.profile isEqual:defaults.profile] || rseTestToolbarSettings) return 448;
+
+            RSECanvas *view = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,480,360)];
+            view.source = source;
+            [view configure];
+            if (!rseSmokeToolbarFit(view)) return 449;
+            if (![[view.bar viewWithTag:RSELocalFill].toolTip containsString:lang ? @"实心遮盖" : @"Solid cover"])
+                return 467;
+            NSMenu *more = [view drawingMenuForSlot:nil];
+            NSMenuItem *star = [more itemWithTag:RSEStar];
+            if (!star.enabled || ![star.title isEqual:lang ? @"五角星" : @"Star"] ||
+                ![[more itemAtIndex:0].title isEqual:lang ? @"自定义工具栏…" : @"Customize Toolbar…"]) return 450;
+            [view chooseDrawingTool:star];
+            if (view.tool != RSEStar) return 451;
+            NSEvent *nine = rseSmokeDigit(@"9",0,NO);
+            [view keyDown:nine];
+            if (view.tool != RSESpotlight) return 452;
+            [view keyDown:nine];
+            if (view.tool != RSEEdit) return 453;
+            [view keyDown:rseSmokeDigit(@"0",0,NO)];
+            if (view.tool != RSESelect) return 454;
+            [grouped save];
+            view.toolLayout = [RSEToolLayout loadLayout];
+            if (![view.toolLayout.profile isEqual:profile] || !rseSmokeToolbarFit(view)) return 455;
+            [view chooseDrawingTool:star]; // An item from the old layout cannot change the active mode.
+            if (view.tool != RSESelect) return 456;
+            NSEvent *one = rseSmokeDigit(@"1",0,NO);
+            for (NSNumber *tool in @[@(RSEPen),@(RSEHighlight),@(RSEHighlightBox),@(RSESpotlight),@(RSEEdit),@(RSEPen)]) {
+                [view keyDown:one];
+                if (view.tool != tool.integerValue || !rseSmokeToolbarFit(view)) return 457;
+            }
+            RSEToolButton *pen = (RSEToolButton *)[view.bar viewWithTag:RSEPen];
+            if (!pen.choices || pen.hidden || pen.digit != 1) return 458;
+            NSMenu *marks = pen.choices();
+            if (marks.numberOfItems != 4) return 459;
+            [view chooseDrawingTool:[marks itemWithTag:RSEHighlight]];
+            [view keyDown:rseSmokeDigit(@"2",0,NO)];
+            if (view.tool != RSEArrow) return 460;
+            [view keyDown:one];
+            if (view.tool != RSEHighlight || !rseSmokeToolbarFit(view) || !pen.hidden) return 461;
+            [view keyDown:rseSmokeDigit(@"1",0,YES)];
+            if ([view toolShortcut:rseSmokeDigit(@"1",NSEventModifierFlagShift,NO)] ||
+                [view toolShortcut:rseSmokeDigit(@"1",NSEventModifierFlagCommand,NO)]) return 462;
+            view.working = YES;
+            [view keyDown:one];
+            view.working = NO;
+            view.draft = [RSEMark new];
+            [view keyDown:one];
+            view.draft = nil;
+            if (view.tool != RSEHighlight) return 463;
+            view.toolLayout = [RSEToolLayout fromProfile:@{@"tools":@[],@"grouped":@NO}];
+            if (!rseSmokeToolbarFit(view) || view.toolLayout.slots.count) return 464;
+            NSMenuItem *hidden = [[view drawingMenuForSlot:nil] itemWithTag:RSEPen];
+            [view chooseDrawingTool:hidden];
+            if (view.tool != RSEPen || !pen.hidden) return 465;
+            view.toolLayout.order = view.toolLayout.available;
+            if (!rseSmokeToolbarFit(view) || pen.hidden || pen.choices ||
+                view.toolLayout.slots.count != rseDrawingTools().count) return 466;
+        }
+        return 0;
+    } @finally {
+        rseTestToolbarSettings = nil;
+        rseTestToolbarChinese = NO;
+    }
+}
 
 static BOOL rseSmokeShortcuts(void) {
     RSEShortcutProbe *view = [[RSEShortcutProbe alloc] initWithFrame:NSMakeRect(0,0,640,480)];
@@ -6531,6 +6892,48 @@ static int rseSmokeEffects(void) {
 }
 @end
 
+// Feed deterministic Vision observations through the native/Rust boundary.
+// Exercise the actual redacted raster without invoking the machine's OCR
+// model, opening a sheet, or touching the user's pasteboard.
+static int rseSmokeTable(void) {
+    if (!CGRectEqualToRect(rseTableBox(CGRectMake(.125,.5,.25,.25),200,120),CGRectMake(25,30,50,30)) ||
+        !CGRectIsEmpty(rseTableBox(CGRectMake(.9,.3,.2,.2),200,120))) return 471;
+    CGRect frame = CGRectMake(0,0,200,140);
+    CGContextRef input = rseBitmap(200,140);
+    if (!input) return 472;
+    CGContextClearRect(input,frame);
+    CGContextSetRGBFillColor(input,1,0,0,1);
+    CGContextFillRect(input,CGRectMake(170,105,20,20));
+    id image = CFBridgingRelease(CGBitmapContextCreateImage(input));
+    CGContextRelease(input);
+    if (!image) return 473;
+    RSEMark *cover = rseEffectFixture(RSECover,NSMakePoint(170,15),NSMakePoint(190,35));
+    id rendered = rseRenderSelection((__bridge CGImageRef)image,frame,@[cover],nil,nil);
+    CGContextRef bitmap = rseTableBitmap((__bridge CGImageRef)rendered);
+    if (!bitmap) return 474;
+    @try {
+        const uint8_t *bytes = CGBitmapContextGetData(bitmap);
+        if (!bytes || CGBitmapContextGetBytesPerRow(bitmap) != 800) return 475;
+        const uint8_t *masked = bytes + (25*200+180)*4;
+        const uint8_t *cutout = bytes + (115*200+180)*4;
+        if (masked[0] > 3 || masked[1] > 3 || masked[2] > 3 || masked[3] != 255 ||
+            cutout[0] < 252 || cutout[1] < 252 || cutout[2] < 252 || cutout[3] != 255) return 476;
+        NSArray *observations = @[
+            @[@"数量",@[@120,@10,@40,@20],@[]], @[@"0012",@[@120,@50,@40,@20],@[]],
+            @[@"商品",@[@10,@10,@40,@20],@[]], @[@"A \"B\"",@[@10,@50,@40,@20],@[]],
+            @[@"甲",@[@10,@90,@40,@20],@[]]
+        ];
+        NSMutableData *data = [NSMutableData data];
+        if (rseBuildTable(bitmap,@[],(__bridge void *)data,rseTableCollect) != 2 || data.length) return 477;
+        if (rseBuildTable(bitmap,observations,(__bridge void *)data,rseTableCollect) || !data.length) return 478;
+        NSArray *rows = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+        if (![rows isEqual:@[@[@"商品",@"数量"],@[@"A \"B\"",@"0012"],@[@"甲",@""]]]) return 479;
+        return 0;
+    } @finally {
+        CGContextRelease(bitmap);
+    }
+}
+
 static int rseSmokeStitch(id source) {
     RSEWindow *window = [[RSEWindow alloc] initWithContentRect:NSMakeRect(0,0,800,530)
         styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
@@ -6617,13 +7020,19 @@ static int rseSmokeStitch(id source) {
         [v invoke:RSECode];
         if (v.prompts != 6 || v.command != RSECode) return 165;
         v.accept = NO;
+        [v invoke:RSETable];
+        if (v.prompts != 7 || v.command != RSECode || window.parked != out) return 480;
+        v.accept = YES;
+        [v invoke:RSETable];
+        if (v.prompts != 8 || v.command != RSETable) return 481;
+        v.accept = NO;
         [v invoke:RSEStitch];
         if (window.contentView != out || out.marks.firstObject != black || out.history.count != 1) return 157;
         [out invoke:RSEStitch];
         [v commit:rseEffectFixture(RSECover,NSMakePoint(40,20),NSMakePoint(50,30))];
         if ([v matchesStitch:job] || [v switchCanvas:out]) return 158;
         [v invoke:RSEStitch]; // decline replacement
-        if (v.prompts != 7 || v.working || window.parked != out) return 159;
+        if (v.prompts != 9 || v.working || window.parked != out) return 159;
         v.accept = YES;
         [v invoke:RSEStitch];
         if (!v.stitchJob || [v finishStitch:v.stitchJob image:nil] || window.parked != out) return 160;
@@ -6696,6 +7105,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (!rseSmokeApplyPin(source)) return 31;
             int lasso = rseSmokeLasso(source);
             if (lasso) return lasso;
+            int table = rseSmokeTable();
+            if (table) return table;
             int stitched = rseSmokeStitch(source);
             if (stitched) return stitched;
             int watermark = rseSmokeWatermark(source);
@@ -6716,13 +7127,16 @@ int rustshot_macos_canvas_smoke(void) {
             if (erasers) return erasers;
             int polyline = rseSmokePolyline(source);
             if (polyline) return polyline;
+            int toolbar = rseSmokeToolbar(source);
+            if (toolbar) return toolbar;
             int objects = rseSmokeObjects(source);
             if (objects) return objects;
             RSECanvas *canvas = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,880,600)];
             canvas.source = source;
             [canvas configure];
             [canvas layoutSubtreeIfNeeded];
-            if (canvas.bar.subviews.count != RSECancel+14 || NSIsEmptyRect(canvas.frameForImage)) return 3;
+            // One button per tag plus More, except Apply, Scroll and Movie.
+            if (canvas.bar.subviews.count != RSEPolyline-1 || NSIsEmptyRect(canvas.frameForImage)) return 3;
             NSRect fit = canvas.frameForImage;
             NSPoint focus = NSMakePoint(NSMidX(fit),NSMidY(fit)-12);
             [canvas zoomTo:3 at:focus];
@@ -6733,6 +7147,7 @@ int rustshot_macos_canvas_smoke(void) {
             if (fabs(NSMidX(canvas.frameForImage)-NSMidX(fit)) > .01 ||
                 fabs(NSMidY(canvas.frameForImage)-NSMidY(fit)) > .01) return 14;
             for (NSButton *button in canvas.bar.subviews) {
+                if (button.hidden) continue;
                 if (!NSContainsRect(canvas.bar.bounds,button.frame)) return 4;
                 if (button.tag >= RSEColour || button.tag == RSEPolygon || button.tag == RSERegions || button.tag == RSELasso) continue;
                 [canvas press:button];
@@ -6765,7 +7180,7 @@ int rustshot_macos_canvas_smoke(void) {
             overlay.selection = overlay.full;
             [overlay refresh];
             [overlay layoutSubtreeIfNeeded];
-            if (overlay.bar.subviews.count != RSECancel+16) return 11;
+            if (overlay.bar.subviews.count != RSEPolyline+1) return 11;
             for (NSButton *button in overlay.bar.subviews) {
                 if ((button.tag == RSEScroll || button.tag == RSEMovie) && !button.enabled) return 12;
             }

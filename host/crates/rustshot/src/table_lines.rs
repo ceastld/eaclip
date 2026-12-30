@@ -30,20 +30,22 @@ pub struct DetectedLines {
 }
 
 pub fn detect(image: &Image) -> Option<DetectedLines> {
-    let width = image.width as usize;
-    let height = image.height as usize;
+    detect_bgra(image.width as usize, image.height as usize, &image.bgra)
+}
+
+/// The Vision adapter borrows an already flattened BGRA bitmap.
+pub(crate) fn detect_bgra(width: usize, height: usize, bgra: &[u8]) -> Option<DetectedLines> {
     let pixels = width.checked_mul(height)?;
     if width < 8
         || height < 8
         || width > MAX_SIDE
         || height > MAX_SIDE
         || pixels > MAX_PIXELS
-        || image.bgra.len() != pixels.checked_mul(4)?
+        || bgra.len() != pixels.checked_mul(4)?
     {
         return None;
     }
-    let gray: Vec<u8> = image
-        .bgra
+    let gray: Vec<u8> = bgra
         .chunks_exact(4)
         .map(|pixel| {
             ((u32::from(pixel[0]) * 29 + u32::from(pixel[1]) * 150 + u32::from(pixel[2]) * 77) >> 8)

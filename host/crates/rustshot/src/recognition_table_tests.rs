@@ -1,6 +1,6 @@
 //! 保守表格复制合同的纯模型定义；本隔离稿未编译、未执行。
 use super::*;
-use crate::annotation::Point;
+use crate::geometry::Point;
 use crate::recognition::{RecognizedLine, RecognizedWord};
 
 fn geometry(rect: Rect, direction: HorizontalDirection) -> TextGeometry {

@@ -1,6 +1,6 @@
 //! 识别裁行的原图投影。四角沿阅读坐标，而不是按屏幕左上角重新排序。
 //! 几何只证明裁行映射；缺少有效字素采样证据时沿用词内估算，采样带亦非字形墨迹。
-use crate::{annotation::Point, geometry::Rect};
+use crate::geometry::{Point, Rect};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadingDirection {

@@ -110,6 +110,7 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
                             | "ImageMenuSplit"
                             | "ImageMenuMeasure"
                             | "ImageMenuBarcode"
+                            | "ImageMenuTable"
                             | "ImageMenuPdf"
                             | "ImageMenuBatch"
                             | "ImageMenuCopyGif"
