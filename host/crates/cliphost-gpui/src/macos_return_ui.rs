@@ -433,7 +433,7 @@ mod native {
             &mut self,
             event: &KeyDownEvent,
             target: &Destination,
-            window: &Window,
+            window: &mut Window,
             cx: &mut Context<Self>,
         ) -> bool {
             let Some(plain) = shortcut(
