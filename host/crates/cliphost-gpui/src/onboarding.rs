@@ -21,6 +21,8 @@ mod view;
 mod tests;
 
 const PENDING: &str = "first-run.pending";
+#[cfg(all(windows, feature = "fusion"))]
+const CAPTURE_INTRO_SEEN: &str = "capture-intro.seen";
 const TOGGLE: &str = "HotkeyClipToggle";
 
 pub(crate) fn prepare(paths: &AppPaths) -> io::Result<()> {
@@ -32,7 +34,45 @@ pub(crate) fn prepare(paths: &AppPaths) -> io::Result<()> {
     if !paths.is_data_fallback() && !paths.db.try_exists()? && fs::read_dir(&paths.configs)?.next().is_none() {
         fs::File::create_new(paths.configs.join(PENDING))?;
     }
+    // A new profile already gets the capture choice in setup. This also covers
+    // profiles created by a previous version at sign-in, before the first Show.
+    #[cfg(all(windows, feature = "fusion"))]
+    if !paths.is_data_fallback() && paths.configs.join(PENDING).is_file() {
+        claim_capture_intro(&paths.configs)?;
+    }
     Ok(())
+}
+
+// One marker per profile, independent of product version and update mechanism.
+// Claim on a background thread only after the history window actually appeared.
+#[cfg(all(windows, feature = "fusion"))]
+fn claim_capture_intro(configs: &Path) -> io::Result<bool> {
+    match fs::File::create_new(configs.join(CAPTURE_INTRO_SEEN)) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(all(windows, feature = "fusion"))]
+pub(crate) fn show_capture_intro_once(host: &HostState) {
+    if host.is_data_fallback() || pending(host) {
+        return;
+    }
+    match claim_capture_intro(&host.data_root().join("Configs")) {
+        Ok(true) if host.capture_enabled() => host.show_host_toast(
+            tr(
+                "点剪贴板底部的齿轮，打开工作台，选择「区域截图」或「录屏」。",
+                "Click the gear at the bottom of Clipboard, then choose Capture region or Record in Workspace.",
+            ),
+            "info",
+            Some(tr("EaClip 也能截图和录屏", "Screen capture in EaClip")),
+            Some(6000),
+            None,
+        ),
+        Ok(_) => {}
+        Err(error) => log::warn!("Could not save capture introduction state: {error}"),
+    }
 }
 
 pub(crate) fn pending(host: &HostState) -> bool {

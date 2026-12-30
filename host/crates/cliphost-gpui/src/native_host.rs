@@ -26,6 +26,8 @@ pub struct NativeWindow {
     last_hide_poll: Option<Instant>,
     initialized: bool,
     defer_first_show: bool,
+    #[cfg(all(windows, feature = "fusion"))]
+    explicit_show: Option<ChromeTask>,
     posted_work_pending: bool,
 }
 
@@ -72,6 +74,8 @@ impl NativeWindow {
             last_hide_poll: None,
             initialized: false,
             defer_first_show: crate::settings::onboarding::pending(host),
+            #[cfg(all(windows, feature = "fusion"))]
+            explicit_show: None,
             posted_work_pending: true,
         };
         host.set_host_hwnd(hwnd);
@@ -222,12 +226,17 @@ impl NativeWindow {
                     });
                     platform::set_clipboard_geometry(window, position, size, collapsed)?;
                     if host.chrome_command_lifecycle_allowed(command) {
+                        let explicit = host.chrome_task_explicit_presentation(task);
                         platform::show_clipboard(
                             window,
                             host,
-                            host.chrome_task_explicit_presentation(task),
+                            explicit,
                             host.should_activate_on_show(),
                         )?;
+                        #[cfg(all(windows, feature = "fusion"))]
+                        {
+                            self.explicit_show = explicit.then_some(task);
+                        }
                     }
                 }
                 ChromeCommand::Fold | ChromeCommand::Unfold => {
@@ -266,6 +275,14 @@ impl NativeWindow {
             self.remember_geometry(window, host)?;
         }
         Ok(ui)
+    }
+
+    /// Show is posted to the HWND. A failed or retired request must not use up a one-time tip.
+    #[cfg(all(windows, feature = "fusion"))]
+    pub(crate) fn explicitly_presented(&self) -> bool {
+        !self.posted_work_pending
+            && self.explicit_show.is_some_and(|task| self.host.chrome_task_explicit_presentation(task))
+            && cliphost_core::window_menu::is_window_visible(self.hwnd)
     }
 
     /// Hidden, settled HWNDs need no tick. Posted placement/show/style work
